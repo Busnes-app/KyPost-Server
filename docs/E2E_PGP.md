@@ -392,6 +392,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   cursor bound to the mailbox's source. Only received and imported mail is swept;
   drafts and Sent copies are left as they are. A message moved or deleted while a
   tick runs ends that tick without advancing the cursor, so it is never skipped.
+  Each batch reserves the key at the revision it read and holds the reservation
+  through its commits, so the key cannot be deleted or replaced while mail is
+  encrypted to it; a batch skips its tick while a replacement job holds the key.
   It is idempotent: sealed mail is skipped, and each replacement is a
   compare-and-swap on the stored bytes that keeps the row's received-bytes digest.
   Each sealed message's mail-cache entry, which holds its plaintext subject, is
