@@ -1012,10 +1012,22 @@ p95 latencies of 54–70 s and 57 503s. No other app's pool waited.
    no idle connections of its own. A statement or transaction borrows a connection and
    returns it when it ends. Opening a store, an org or a client session costs no
    connection. Only three things hold one longer, and each is bounded:
-   - a fence set, for its section, capped at half the pool;
+   - a fence set, for its section. Fence sessions across every schema take at most a
+     quarter of the pool (at least 1). Fences live on the global `state.db` only, so a nested
+     set joins its holder's session and takes no second share;
    - a role lock, one per elected role per process;
    - a backup or pairing lock, while it is held.
-4. **A bounded wait.** A borrow that finds no free connection within 10 s fails with
+4. **No hold-and-wait.** A handle borrows at its first statement, not when database/sql
+   opens it. A transaction takes a slot before it borrows (a `*sql.Conn` session's too), and transactions take at most half
+   the pool (at least 1). Fences and transactions together therefore leave at least a quarter
+   for single statements, and a statement never waits on a second borrow while holding one.
+   So a transaction or fence that needs one more connection (a catalog lookup, a second
+   store's read) always gets one: holders cannot take every connection and wait on each other
+   (`TestTransactionsLeaveRoomForStatements`, `TestNativeAdmissionSharesTheDirectoryFence`).
+   An autocommit write's own transaction counts as a statement. **Residual:** a transaction
+   that opens a second transaction on another store waits for a slot; if every slot is held
+   that way, each fails after the bounded wait below, never hangs.
+5. **A bounded wait.** A borrow that finds no free connection within 10 s fails with
    `database: no connection free in the pool` (`dbbackend.ErrPoolWait`), and the request
    answers 503, as a full PgBouncer pool would. It never waits without bound.
 
@@ -2331,7 +2343,7 @@ public images never ship multi mode on (owner, 2026-11-28). Paths are under `bac
 - **Tests:** `vol` `TestOrgKeyOwnerGuard` (cross-org, purge; PostgreSQL); `app`
   `TestObjectBodiesPlaceEachMailboxInItsOrgsCell` (cross-org, cross-cell, staff, no org) and
   `TestObjectBodiesEndToEnd` (PostgreSQL and SeaweedFS: sealed under
-  `cells/<cell>/bodies/<org>/<mailbox>/`, read back); `api` `TestBodySweepVisitsEveryMailbox`,
+  `<app>/cells/<cell>/bodies/<org>/<mailbox>/`, read back); `api` `TestBodySweepVisitsEveryMailbox`,
   `TestMaskedRelayLocalPart`, `TestMaskedCreateUsesTheOrgsCellCode`; `tenancy`
   `TestRelayCodeTableBuildGate` (both builds). Each isolation check was reverted once and its
   test failed (the PR's evidence).

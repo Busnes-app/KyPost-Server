@@ -59,7 +59,7 @@ var Shared = map[string]func(string) string{
 var MultiShared = map[string]func(string) string{"KY_CELLS": list,
 	// MH11 object storage: every replica of a cell writes one bucket with one identity.
 	"KYPOST_S3_ENDPOINT": trim, "KYPOST_S3_BUCKET": trim, "KYPOST_S3_REGION": trim, "KYPOST_S3_ACCESS_KEY": trim,
-	"KYPOST_S3_SECRET_KEY": trim, "KYPOST_S3_SECRET_KEY_FILE": trim}
+	"KYPOST_S3_SECRET_KEY": trim, "KYPOST_S3_SECRET_KEY_FILE": trim, "KYPOST_S3_PREFIX": trim}
 
 // PerHost settings may differ between replicas: listeners, logging, resources, the local
 // model service, receiving concurrency, scratch and tools, the database URL itself, test and
@@ -72,7 +72,7 @@ var PerHost = []string{
 	"CLASSIFY_PACE_MS", "EMBED_MODEL_DIR", "EMBED_MIN_CONFIDENCE",
 	"KYPOST_RECEIVING_CONCURRENCY", "KYPOST_RECEIVING_IP_CONCURRENCY", "KYPOST_RECEIVING_RATE_PER_MINUTE",
 	"KYPOST_RECEIVING_IP_RATE_PER_MINUTE", "KYPOST_BACKUP_SCRATCH_DIR", "KYPOST_RESTIC_BINARY",
-	"KYPOST_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",
+	"KYPOST_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "KYPOST_DATABASE_POOL_SIZE", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",
 	"SMTP_HOST", "SMTP_PORT", "KYPOST_REPLICAS", "KYPOST_POSTGRES_PASSWORD", "KYPOST_POSTGRES_MAX_CONNECTIONS",
 	"KYPOST_REPLICA_SUBNET", "KYPOST_PROXY_IP", "KYPOST_EDGE_TRUSTED_PROXY", // the replica overlay's Compose inputs
 	"TRUST_PROXY_HEADERS", // retired; only warned about
