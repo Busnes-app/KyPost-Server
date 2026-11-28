@@ -147,33 +147,8 @@ func (p *Poller) encryptIncomingMessage(ctx context.Context, uc userCtx, msg ima
 	source.Raw = nil
 	selected, detail := "", "incoming mail encrypted after rule evaluation"
 	if !outcome.Stopped {
-		if !uc.autoLabelEnabled {
-			selected, detail = disabledLabelingFallback(uc.allowlist), "automatic keyword labeling disabled; incoming mail encrypted"
-		} else {
-			presorted, allowlist, note := presort(uc, msg, uid)
-			guess := p.guess(uc, msg, allowlist)
-			switch {
-			case presorted != "":
-				selected = presorted
-				detail = "sender is a contact; incoming mail encrypted"
-			case guess.confident(p.embedMin):
-				selected = guess.label
-				detail = "classified by embedding sorter and encrypted incoming mail" + note
-			default:
-				if !p.allowByRate(uc.id) {
-					return errIncomingRateLimited
-				}
-				label, err := p.classifyMessage(ctx, uc, msg, allowlist)
-				if err != nil {
-					return err
-				}
-				selected = classifier.SelectLabelFromText(allowlist, label)
-				detail = "classified and encrypted incoming mail" + note
-				if selected == "" {
-					detail = "no known label returned; incoming mail encrypted" + note
-				}
-			}
-
+		if selected, detail, err = p.chooseLabel(ctx, uc, msg, uid, true, "incoming mail encrypted"); err != nil {
+			return err
 		}
 	}
 	keywords := keywordsForSelectedLabel(selected, uc.keywordMappings)
@@ -377,4 +352,34 @@ func validateIncomingActions(actions []rules.Action) error {
 		}
 	}
 	return nil
+}
+
+// chooseLabel picks msg's label before it is encrypted: the fallback when labelling is
+// off, else a known sender, a confident embedding guess or, with llm, the classifier.
+// what ends each Detail. errIncomingRateLimited means the classifier is out of quota.
+func (p *Poller) chooseLabel(ctx context.Context, uc userCtx, msg imapadapter.Message, uid int, llm bool, what string) (string, string, error) {
+	if !uc.autoLabelEnabled {
+		return disabledLabelingFallback(uc.allowlist), "automatic keyword labeling disabled; " + what, nil
+	}
+	presorted, allowlist, note := presort(uc, msg, uid)
+	guess := p.guess(uc, msg, allowlist)
+	switch {
+	case presorted != "":
+		return presorted, "sender is a contact; " + what, nil
+	case guess.confident(p.embedMin):
+		return guess.label, "classified by embedding sorter; " + what + note, nil
+	case !llm:
+		return disabledLabelingFallback(uc.allowlist), "classifier is not on this machine; " + what + note, nil
+	}
+	if !p.allowByRate(uc.id) {
+		return "", "", errIncomingRateLimited
+	}
+	label, err := p.classifyMessage(ctx, uc, msg, allowlist)
+	if err != nil {
+		return "", "", err
+	}
+	if selected := classifier.SelectLabelFromText(allowlist, label); selected != "" {
+		return selected, "classified; " + what + note, nil
+	}
+	return "", "no known label returned; " + what + note, nil
 }

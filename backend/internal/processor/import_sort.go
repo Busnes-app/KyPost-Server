@@ -1,0 +1,176 @@
+package processor
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/mail"
+	"strconv"
+	"strings"
+
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/rules"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+// SortIncoming is the import sorter (mailbox.Sorter) for received mail the seal will
+// encrypt (owner decision 3; E2E_PGP.md, "Rules and sorting at import"): the owner's
+// rules, the contact and embedding presort and the classifier read the plaintext here,
+// in memory. The classifier is asked only when it runs on this machine. Only results
+// are returned and nothing is stored: no embedding, no snippet. ok is false when the
+// mail will stay plaintext or the owner cannot be loaded; the poller sorts it then.
+func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
+	if p.globalStore != nil && p.globalStore.IncomingEncryptionOff() {
+		return mailbox.Verdict{}, false
+	}
+	u, err := p.users.GetBySSOSubIssuer(owner.Issuer, owner.Subject)
+	if err != nil || usableIncomingKey(u) != nil {
+		return mailbox.Verdict{}, false
+	}
+	parsed, err := imapadapter.ParseRawContent(raw)
+	if err != nil || parsed.Content.PGPEncrypted {
+		return mailbox.Verdict{}, false // malformed, too large or already encrypted: as today
+	}
+	head, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return mailbox.Verdict{}, false
+	}
+	uc, err := p.importSortContext(u.ID)
+	if err != nil {
+		p.log.Error("import sorting skipped; the poller files this message", "user_id", u.ID, "error", err.Error())
+		return mailbox.Verdict{}, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, perMessageTimeout)
+	defer cancel()
+	o := imapadapter.OverviewFromHeaders(0, head.Header)
+	msg := imapadapter.Message{ID: "import", Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Body: parsed.Text, BodyHTML: parsed.HTML, HasAttachments: parsed.Content.HasAttachments}
+	uc.headers = map[int]map[string][]string{0: head.Header}
+	outcome := rules.Evaluate(ctx, rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: uc.headers[0]}, uc.rules)
+	v := mailbox.Verdict{Detail: "sorted at import, then encrypted"}
+	labels := map[string]string{}
+	for _, a := range outcome.Applied {
+		value := strings.TrimSpace(a.Value)
+		switch strings.ToLower(strings.TrimSpace(a.Type)) {
+		case "keyword", "unkeyword":
+			if imapadapter.ValidateKeyword(value) != nil {
+				continue
+			}
+			if strings.EqualFold(a.Type, "keyword") {
+				labels[strings.ToLower(value)] = value
+			} else {
+				delete(labels, strings.ToLower(value))
+			}
+		case "read":
+			v.Seen = true
+		case "move":
+			if imapadapter.ValidateMailboxName(value) == nil {
+				v.Folder = value
+			}
+		case "archive":
+			v.Folder = "Archive"
+		case "spam":
+			v.Folder = "Junk"
+		case "delete":
+			v.Folder = "Trash"
+		}
+	}
+	if len(outcome.Matched) > 0 {
+		v.Detail = "rule(s) applied at import: " + strings.Join(outcome.Matched, ", ")
+	}
+	if !outcome.Stopped {
+		label, detail, err := p.chooseLabel(ctx, uc, msg, 0, p.classifier.OnMachine(), "sorted at import, then encrypted")
+		switch {
+		case errors.Is(err, errIncomingRateLimited):
+			label, detail = disabledLabelingFallback(uc.allowlist), "classifier rate limit reached; sorted at import, then encrypted"
+		case err != nil:
+			p.log.Error("import classification failed; fallback label applied", "user_id", u.ID, "error", err.Error())
+			label, detail = disabledLabelingFallback(uc.allowlist), "classifier unavailable; sorted at import, then encrypted"
+		}
+		v.Label = label
+		if len(outcome.Matched) > 0 {
+			detail = v.Detail + "; " + detail
+		}
+		v.Detail = detail
+		for _, k := range keywordsForSelectedLabel(label, uc.keywordMappings) {
+			if imapadapter.ValidateKeyword(k) == nil {
+				labels[strings.ToLower(k)] = k
+			}
+		}
+	}
+	for _, l := range labels {
+		v.Labels = append(v.Labels, l)
+	}
+	return v, true
+}
+
+// importSortContext loads what sorting one message needs, and nothing that touches the
+// mailbox: settings, runnable rules, known senders and the embedding head.
+func (p *Poller) importSortContext(userID string) (userCtx, error) {
+	primary, err := p.userStore(userID)
+	if err != nil {
+		return userCtx{}, err
+	}
+	settings, err := config.LoadUserLabelSettings(p.userSettingsPath(userID), p.currentConfig())
+	if err != nil {
+		return userCtx{}, err
+	}
+	uc := userCtx{id: userID, store: primary, primary: primary, autoLabelEnabled: settings.Labels.AutoApplyEnabled && !p.aiSortingDisabled,
+		allowlist: settings.Labels.Allowlist, keywordMappings: settings.Labels.KeywordMappings, rules: p.runnableRules(userID), guesses: map[string]sortGuess{}}
+	if b, err := vol.OpenDocument(p.userTuningPath(userID)).Read(); err == nil {
+		uc.tuning = strings.TrimSpace(string(b))
+	}
+	if cs, err := p.userContactsStore(userID); err == nil {
+		uc.knownSenders, _ = knownSenders(cs)
+	}
+	uc.head = p.userHead(userID, primary, settings.Labels)
+	return uc, nil
+}
+
+// recordImportVerdict records the decision for a message sorted at import (its rules,
+// folder, flags and labels were applied in its storing transaction) and drops the row.
+func (p *Poller) recordImportVerdict(ctx context.Context, uc userCtx, mail importVerdicts, v mailbox.ImportVerdict, notify bool) error {
+	msg := imapadapter.Message{ID: strconv.FormatInt(v.ID, 10), Sender: v.Sender, Subject: pgpmail.OuterPlaceholderSubject, PGPEncrypted: true, Keywords: v.Labels}
+	if err := uc.record(state.Decision{MessageID: msg.ID, Sender: v.Sender, Subject: pgpmail.OuterPlaceholderSubject, Label: v.Label, Status: "applied", Detail: v.Detail}); err != nil {
+		return &retryableErr{err: err}
+	}
+	if notify {
+		p.maybeSendPushNotification(uc, msg, v.Label, v.Labels)
+		p.maybeSendNativePushNotification(uc, msg, v.Label, v.Labels)
+	}
+	return mail.ClearImportVerdict(ctx, v.ID)
+}
+
+// importVerdicts is the native mailbox surface for verdicts recorded at import.
+type importVerdicts interface {
+	ImportVerdict(context.Context, int64) (mailbox.ImportVerdict, bool, error)
+	FiledImportVerdicts(context.Context) ([]mailbox.ImportVerdict, error)
+	ClearImportVerdict(context.Context, int64) error
+}
+
+// recordFiledVerdicts records verdicts for mail filed out of INBOX at import, which the
+// INBOX fetch never reaches. Best effort: a failure retries next tick.
+func (p *Poller) recordFiledVerdicts(ctx context.Context, uc userCtx) {
+	mail, ok := uc.mail.(importVerdicts)
+	if !ok {
+		return
+	}
+	filed, err := mail.FiledImportVerdicts(ctx)
+	if err != nil {
+		p.log.Error("cannot list import verdicts", "user_id", uc.id, "error", err.Error())
+		return
+	}
+	for _, v := range filed {
+		if seen, err := uc.store.Seen(strconv.FormatInt(v.ID, 10)); err == nil && seen {
+			_ = mail.ClearImportVerdict(ctx, v.ID) // recorded before a crash
+			continue
+		}
+		if err := p.recordImportVerdict(ctx, uc, mail, v, false); err != nil {
+			p.log.Error("cannot record import verdict", "user_id", uc.id, "error", err.Error())
+			return
+		}
+	}
+}

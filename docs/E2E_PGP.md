@@ -417,12 +417,33 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   cannot seal for this reason, and that message stays as received.
 - **What encrypted users lose for new mail.** Server-side body search, content
   previews, body caching and KyCalendar invitation forwarding, because the server
-  cannot read the body. Rules that match headers still run, and the poller labels
-  sealed mail with the fallback label, as it does for any encrypted mail. The
-  owner decided that rules, Junk and the local classifier run in memory at import,
-  before sealing; that is not built yet. Today the hosted scanner's Junk verdict
-  and rspamd still choose the folder before the seal, and body-based rules and
-  classification do not run on sealed mail.
+  cannot read the body. Rules and sorting still run, at import (below).
+- **Rules and sorting at import.** Mail that the seal will encrypt is sorted before
+  the seal, in memory, on the plaintext (owner decision). Sorting runs the
+  owner's rules (body rules too), the contact and embedding presort, and the
+  classifier. This happens in the receiving importer (`processor.SortIncoming`,
+  installed with `mailbox.InstallSorter`), before it takes the directory and users
+  fences, which allow no network I/O. The result is a `mailbox.Verdict`: folder
+  (Junk, Trash, Archive/<year> or an existing folder), read flag and labels. The
+  verdict is applied in the transaction that stores the sealed copy. Only results
+  are kept: an `import_verdicts` row holds the label name and decision detail
+  until the poller records the decision (with the placeholder subject) and sends
+  the content-free notification. Nothing about a sealed message runs again.
+  - A retried delivery applies its verdict once. The importer skips sorting when
+    the mailbox already holds the receipt, and a receipt replay never applies a
+    verdict.
+  - The classifier is asked only when its endpoint is on this machine: loopback,
+    `localhost` or a single-label service name such as compose's `ollama`.
+    Otherwise the fallback label is used, as it is when the classifier fails or
+    is out of quota.
+  - Nothing is cached from the plaintext: no embedding vector or sorter
+    prediction is stored for mail sorted at import.
+  - The hosted scanner's Junk verdict and rspamd still choose Junk first, and
+    such mail is not sorted again.
+  - Not sorted at import, so header rules and the fallback label apply as
+    before: mail that arrives already encrypted, mail received while no sorter
+    is installed (a receiving-only process, or the moment before the daemon's
+    poller starts), and quarantined mail released later.
 - **API.** `GET /api/pgp/incoming` reports `enabled: true` and `atImport: true`
   for a native account that is sealed at import. For such an account, `PUT` with
   `enabled: false` is `409 {"code":"incoming_encryption_required"}`.

@@ -152,3 +152,25 @@ func plaintextPublicError(host string) error {
 	return fmt.Errorf("classifier base URL %q is a public host and must use https:// — "+
 		"email content and the API key would otherwise be sent in the clear", host)
 }
+
+// OnMachine reports whether raw names this machine or a single-label service name (a
+// compose sibling such as "ollama"): the only endpoint that may see the plaintext of mail
+// encrypted at import (E2E_PGP.md, "Rules and sorting at import"). Private addresses can
+// be another host, so they do not count.
+func OnMachine(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return host != "" && !strings.Contains(host, ".")
+}
+
+// OnMachine is OnMachine for this client's endpoint.
+func (c *HTTPClient) OnMachine() bool { return c != nil && OnMachine(c.baseURL) }

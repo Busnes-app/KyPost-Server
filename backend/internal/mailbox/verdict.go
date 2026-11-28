@@ -1,0 +1,175 @@
+package mailbox
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// Verdict is what the owner's rules and classifier decided about one received message,
+// in memory and before the seal (E2E_PGP.md, "Rules and sorting at import"). Results
+// only: no text of the message. It is applied in the same transaction that stores the
+// sealed copy, and only when the copy is sealed; plaintext mail is the poller's.
+type Verdict struct {
+	// Folder is where the message lands: "" for INBOX, "Junk", "Trash", "Archive" (the
+	// Archive/<year> subfolder) or a folder the mailbox already has.
+	Folder string
+	Seen   bool
+	Labels []string
+	// Label and Detail are the decision the poller records for the message.
+	Label, Detail string
+}
+
+// Sorter computes the verdict for owner's copy of raw, or ok false to leave the
+// message to the poller. It runs outside every directory and users fence.
+type Sorter func(ctx context.Context, owner Owner, raw []byte) (v Verdict, ok bool)
+
+var sorter atomic.Pointer[Sorter]
+
+// InstallSorter installs the process's import sorter, like InstallSeal. Only a process
+// that also polls installs one: it holds the owner's rules and the classifier.
+func InstallSorter(f Sorter) (remove func()) {
+	p := &f
+	if !sorter.CompareAndSwap(nil, p) {
+		return func() {}
+	}
+	return func() { sorter.CompareAndSwap(p, nil) }
+}
+
+// Sort runs the installed sorter, if any.
+func Sort(ctx context.Context, owner Owner, raw []byte) (Verdict, bool) {
+	f := sorter.Load()
+	if f == nil {
+		return Verdict{}, false
+	}
+	return (*f)(ctx, owner, raw)
+}
+
+type verdictsKey struct{}
+
+// WithVerdicts carries verdicts, by owner, to the Import calls made with ctx.
+func WithVerdicts(ctx context.Context, v map[Owner]Verdict) context.Context {
+	return context.WithValue(ctx, verdictsKey{}, v)
+}
+
+func verdictFor(ctx context.Context, owner Owner) (Verdict, bool) {
+	all, _ := ctx.Value(verdictsKey{}).(map[Owner]Verdict)
+	v, ok := all[owner]
+	return v, ok
+}
+
+// applyVerdictTx files message id (just inserted into INBOX, dated at) as v says,
+// records v for the poller and returns the folder it landed in. A folder the mailbox
+// lacks leaves it in INBOX.
+func applyVerdictTx(ctx context.Context, tx *sql.Tx, id int64, at time.Time, v Verdict) (string, error) {
+	folder := v.Folder
+	if folder == "Archive" {
+		folder = fmt.Sprintf("Archive/%d", at.Year())
+		if _, err := tx.ExecContext(ctx, "INSERT INTO folders VALUES(?) ON CONFLICT DO NOTHING", folder); err != nil {
+			return "", err
+		}
+	}
+	if folder != "" && folder != "INBOX" {
+		var name string
+		err := tx.QueryRowContext(ctx, "SELECT name FROM folders WHERE name=?", folder).Scan(&name)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			folder = ""
+		case err != nil:
+			return "", err
+		}
+	}
+	labels := []string{}
+	seen := map[string]bool{}
+	for _, l := range v.Labels {
+		l = strings.TrimSpace(l)
+		if l == "" || seen[strings.ToLower(l)] {
+			continue
+		}
+		if err := ensureLabelTx(ctx, tx, l); err != nil {
+			return "", err
+		}
+		seen[strings.ToLower(l)] = true
+		labels = append(labels, l)
+	}
+	if len(labels) > 100 {
+		return "", errors.New("too many mailbox labels")
+	}
+	sort.Strings(labels)
+	encoded, err := json.Marshal(labels)
+	if err != nil {
+		return "", err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE messages SET seen=?,labels=? WHERE id=?", v.Seen, string(encoded), id); err != nil {
+		return "", err
+	}
+	if folder == "" {
+		folder = "INBOX"
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE messages SET folder=? WHERE id=?", folder, id); err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO import_verdicts(message_id,label,detail) VALUES(?,?,?)", id, v.Label, v.Detail)
+	return folder, err
+}
+
+// ImportVerdict is a verdict the poller has not yet recorded.
+type ImportVerdict struct {
+	ID            int64
+	Folder        string
+	Sender        string
+	Label, Detail string
+	Labels        []string
+}
+
+// ImportVerdict reports message id's unrecorded import verdict.
+func (c *Client) ImportVerdict(ctx context.Context, id int64) (ImportVerdict, bool, error) {
+	all, err := c.importVerdicts(ctx, "WHERE v.message_id=?", id)
+	if err != nil || len(all) == 0 {
+		return ImportVerdict{}, false, err
+	}
+	return all[0], true, nil
+}
+
+// FiledImportVerdicts lists unrecorded verdicts for messages outside INBOX, which the
+// poller's INBOX fetch never reaches.
+func (c *Client) FiledImportVerdicts(ctx context.Context) ([]ImportVerdict, error) {
+	return c.importVerdicts(ctx, "WHERE m.folder<>'INBOX' ORDER BY v.message_id LIMIT 100")
+}
+
+func (c *Client) importVerdicts(ctx context.Context, where string, args ...any) ([]ImportVerdict, error) {
+	if err := c.checkAccess(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := c.store.db.QueryContext(ctx, "SELECT v.message_id,m.folder,m.sender,v.label,v.detail,m.labels FROM import_verdicts v JOIN messages m ON m.id=v.message_id "+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ImportVerdict
+	for rows.Next() {
+		var v ImportVerdict
+		var labels string
+		if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &v.Label, &v.Detail, &labels); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(labels), &v.Labels)
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// ClearImportVerdict drops message id's verdict once the poller has recorded it.
+func (c *Client) ClearImportVerdict(ctx context.Context, id int64) error {
+	if err := c.checkAccess(ctx); err != nil {
+		return err
+	}
+	_, err := c.store.db.ExecContext(ctx, "DELETE FROM import_verdicts WHERE message_id=?", id)
+	return err
+}

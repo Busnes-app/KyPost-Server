@@ -1,6 +1,7 @@
 package mailbox
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync/atomic"
@@ -30,18 +31,19 @@ func InstallSeal(f Seal) (remove func()) {
 	return func() { seal.CompareAndSwap(p, nil) }
 }
 
-// sealIncoming runs the installed seal over a received or imported message.
-func (s *Store) sealIncoming(ctx context.Context, raw []byte) ([]byte, error) {
+// sealIncoming runs the installed seal over a received or imported message and reports
+// whether it encrypted it.
+func (s *Store) sealIncoming(ctx context.Context, raw []byte) (bool, []byte, error) {
 	f := seal.Load()
 	if f == nil {
-		return raw, nil
+		return false, raw, nil
 	}
 	sealed, err := (*f)(ctx, s.owner, raw)
 	if err != nil {
-		return nil, err
+		return false, nil, err
 	}
 	if int64(len(sealed)) > s.limits.MessageBytes {
-		return nil, ErrSealTooLarge
+		return false, nil, ErrSealTooLarge
 	}
-	return sealed, nil
+	return !bytes.Equal(sealed, raw), sealed, nil
 }

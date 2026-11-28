@@ -489,6 +489,8 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 	if err != nil {
 		return err
 	}
+	// Receiving in this process sorts at import with this poller's rules and classifier.
+	defer mailbox.InstallSorter(poller.SortIncoming)()
 	poller.SetConfigPath(d.configPath)
 	poller.SetKyCalendar(d.kycal)
 	if d.tenancy != nil {
@@ -723,6 +725,8 @@ func runAll(ctx context.Context, d runDeps) error {
 	if err != nil {
 		return err
 	}
+	// Receiving in this process sorts at import with this poller's rules and classifier.
+	defer mailbox.InstallSorter(poller.SortIncoming)()
 	poller.SetConfigPath(d.configPath)
 	srv := newAPIServer(d, poller.UpdateConfig)
 	poller.SetKyCalendar(d.kycal)

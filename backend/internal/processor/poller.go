@@ -902,6 +902,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	mailCache := p.warmMailCache(u.ID, a, messages)
 	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
+	p.recordFiledVerdicts(ctx, uc)
 	checkpointHeld := p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
 
 	p.checkPendingSendAsAliases(ctx, u.ID, uc.mail)
@@ -1654,6 +1655,17 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 			return &incomingEncryptionErr{err}
 		}
 		return nil
+	}
+	// Sorted at import, before the seal: record that verdict, and run nothing again.
+	if mail, ok := uc.mail.(importVerdicts); ok && msg.PGPEncrypted {
+		id, _ := strconv.ParseInt(strings.TrimSpace(msg.ID), 10, 64)
+		v, found, err := mail.ImportVerdict(ctx, id)
+		if err != nil {
+			return &retryableErr{err: err}
+		}
+		if found {
+			return p.recordImportVerdict(ctx, uc, mail, v, true)
+		}
 	}
 	// A message ListUnreadInbox flagged as too large to safely fetch (see
 	// imapadapter.Message.TooLarge and mailmsg.MaxInboundMessageBytes) skips
