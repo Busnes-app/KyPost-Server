@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgtest"
 )
 
 const orgRowsDDL = `CREATE TABLE IF NOT EXISTS org_rows (org TEXT NOT NULL, n BIGINT NOT NULL)`
@@ -364,5 +365,36 @@ func TestSessionTransactionsTakeASlot(t *testing.T) {
 		if err != nil {
 			t.Fatal("a transaction's second borrow:", err)
 		}
+	}
+}
+
+// A borrow is bounded end to end: if the server stops answering after the pool hands out a
+// connection, scoping it gives up within PoolWait, even for a caller with no deadline.
+func TestBorrowScopingIsBounded(t *testing.T) {
+	RequirePostgres(t)
+	raw := current().url
+	relay := pgtest.NewRelay(t, pgtest.Target(t, raw))
+	p, err := pgdialect.NewPool(relay.URL(t, raw), 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	wait := pgdialect.PoolWait
+	pgdialect.PoolWait = time.Second
+	t.Cleanup(func() { pgdialect.PoolWait = wait })
+	db := sql.OpenDB(pgdialect.NewConnector(p, true, ""))
+	db.SetMaxIdleConns(0)
+	t.Cleanup(func() { _ = db.Close() })
+	relay.Freeze()
+	t.Cleanup(relay.Thaw)
+	done := make(chan error, 1)
+	go func() { done <- db.QueryRowContext(context.Background(), `SELECT 1`).Scan(new(int)) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, pgdialect.ErrPoolWait) {
+			t.Fatal("a stalled scope:", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a borrow waited on a stalled server past PoolWait")
 	}
 }

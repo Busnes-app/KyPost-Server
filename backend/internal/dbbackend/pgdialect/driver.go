@@ -267,11 +267,12 @@ func (c *conn) borrow(ctx context.Context, tx bool) error {
 		return timedOut(err)
 	}
 	sc := inner.(*stdlib.Conn)
-	if err := scope(ctx, sc.Conn(), c.c.schema, c.c.readOnly); err != nil {
-		_ = sc.Conn().Close(ctx) // never reused: the pool destroys a closed connection
+	// Scoping runs within the same bound: a server that stops answering cannot keep it.
+	if err := scope(wait, sc.Conn(), c.c.schema, c.c.readOnly); err != nil {
+		_ = sc.Conn().Close(wait) // never reused: the pool destroys a closed connection
 		_ = sc.Close()
 		c.freeSlot()
-		return err
+		return timedOut(err)
 	}
 	c.inner = sc
 	return nil
