@@ -78,6 +78,7 @@ type Store struct {
 	omitBodies      bool
 	sourceIdentity  string
 	referencePrefix string
+	sealed          map[int]sealedSubject
 	// raw is the file the in-memory state was decoded from; nil once memory
 	// may differ from it (persistLocked clears it before any write lands).
 	raw      []byte
@@ -89,6 +90,17 @@ type mailCacheFile struct {
 	SourceIdentity  string                    `json:"sourceIdentity,omitempty"`
 	OmitBodies      bool                      `json:"omitBodies,omitempty"`
 	Mailboxes       map[string]*mailboxWindow `json:"mailboxes"`
+	Sealed          map[int]sealedSubject     `json:"sealed,omitempty"`
+}
+
+// sealedTTL is how long a sealed message's subject stays pinned: longer than a sync that
+// read the message's overview before it was sealed can take to write it back.
+const sealedTTL = 15 * time.Minute
+
+// sealedSubject pins the subject cached for a message sealed in place until Until.
+type sealedSubject struct {
+	Subject string `json:"subject"`
+	Until   int64  `json:"until"`
 }
 
 func New(baseDir string) (*Store, error) {
@@ -123,6 +135,7 @@ func (s *Store) applyFile(cf mailCacheFile) {
 	s.omitBodies = cf.OmitBodies
 	s.sourceIdentity = cf.SourceIdentity
 	s.referencePrefix = cf.ReferencePrefix
+	s.sealed = cf.Sealed
 }
 
 // dropStaleVerdicts clears every cached signature verdict that was computed
@@ -242,6 +255,21 @@ func (s *Store) readDiskLocked() error {
 
 func (s *Store) persistLocked() error {
 	s.raw = nil
+	now := time.Now().Unix()
+	for uid, p := range s.sealed {
+		if p.Until < now {
+			delete(s.sealed, uid)
+		}
+	}
+	// Whoever writes, a sealed message's entry keeps only its sealed subject: a sync
+	// that read it before the seal cannot bring the plaintext subject back.
+	for _, win := range s.mailboxes {
+		for i, e := range win.Entries {
+			if p, ok := s.sealed[e.UID]; ok {
+				win.Entries[i].Subject, win.Entries[i].Body, win.Entries[i].PGPProtectedSubject = p.Subject, "", ""
+			}
+		}
+	}
 	for key, win := range s.mailboxes {
 		// Bodies live once, in the base window; limit windows borrow them.
 		if s.omitBodies || windowMailbox(key) != key {
@@ -251,7 +279,7 @@ func (s *Store) persistLocked() error {
 			}
 		}
 	}
-	return vol.PersistJSON(s.document, mailCacheFile{ReferencePrefix: s.referencePrefix, SourceIdentity: s.sourceIdentity, Mailboxes: s.mailboxes, OmitBodies: s.omitBodies})
+	return vol.PersistJSON(s.document, mailCacheFile{ReferencePrefix: s.referencePrefix, SourceIdentity: s.sourceIdentity, Mailboxes: s.mailboxes, OmitBodies: s.omitBodies, Sealed: s.sealed})
 }
 
 // Snapshot returns up to limit cached entries for mailboxKey (the limit
@@ -825,8 +853,30 @@ func (s *Store) attemptOmitBodies() error {
 	return s.persistLocked()
 }
 
-// Remove drops a replaced UID from every limit window of mailbox and retains
-// its removal for delta clients.
+// Remove drops a replaced UID from every limit window of mailbox (every window
+// when mailbox is "") and retains its removal for delta clients.
+// PinSealed pins uid's cached subject to subject for sealedTTL, in every window: the
+// message was just sealed in place, and its old subject must not be cached again.
+func (s *Store) PinSealed(uid int, subject string) error {
+	return vol.Retry(func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		release, err := s.document.Lock()
+		if err != nil {
+			return err
+		}
+		defer release()
+		if err := s.refreshFromDiskLocked(); err != nil {
+			return err
+		}
+		if s.sealed == nil {
+			s.sealed = map[int]sealedSubject{}
+		}
+		s.sealed[uid] = sealedSubject{Subject: subject, Until: time.Now().Add(sealedTTL).Unix()}
+		return s.persistLocked()
+	})
+}
+
 func (s *Store) Remove(mailbox string, uid int) error {
 	return vol.Retry(func() error { return s.attemptRemove(mailbox, uid) })
 }
@@ -844,7 +894,7 @@ func (s *Store) attemptRemove(mailbox string, uid int) error {
 	}
 	changed := false
 	for key, win := range s.mailboxes {
-		if win == nil || windowMailbox(key) != mailbox {
+		if win == nil || (mailbox != "" && windowMailbox(key) != mailbox) {
 			continue
 		}
 		for i, e := range win.Entries {
