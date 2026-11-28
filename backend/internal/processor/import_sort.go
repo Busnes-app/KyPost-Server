@@ -151,8 +151,9 @@ type importVerdicts interface {
 	ClearImportVerdict(context.Context, int64) error
 }
 
-// recordFiledVerdicts records verdicts for mail filed out of INBOX at import, which the
-// INBOX fetch never reaches. Best effort: a failure retries next tick.
+// recordFiledVerdicts records verdicts for mail filed out of INBOX or marked read at
+// import, which the unread INBOX fetch never reaches. Best effort: a failure retries next
+// tick.
 func (p *Poller) recordFiledVerdicts(ctx context.Context, uc userCtx) {
 	mail, ok := uc.mail.(importVerdicts)
 	if !ok {

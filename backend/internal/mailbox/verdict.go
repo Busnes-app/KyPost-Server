@@ -137,10 +137,10 @@ func (c *Client) ImportVerdict(ctx context.Context, id int64) (ImportVerdict, bo
 	return all[0], true, nil
 }
 
-// FiledImportVerdicts lists unrecorded verdicts for messages outside INBOX, which the
-// poller's INBOX fetch never reaches.
+// FiledImportVerdicts lists unrecorded verdicts the poller's unread INBOX fetch never
+// reaches: messages outside INBOX, and read ones in it (a rule that only marks read).
 func (c *Client) FiledImportVerdicts(ctx context.Context) ([]ImportVerdict, error) {
-	return c.importVerdicts(ctx, "WHERE m.folder<>'INBOX' ORDER BY v.message_id LIMIT 100")
+	return c.importVerdicts(ctx, "WHERE (m.folder<>'INBOX' OR m.seen<>0) ORDER BY v.message_id LIMIT 100")
 }
 
 func (c *Client) importVerdicts(ctx context.Context, where string, args ...any) ([]ImportVerdict, error) {

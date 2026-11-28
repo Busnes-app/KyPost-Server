@@ -155,6 +155,39 @@ func TestSortAtImport(t *testing.T) {
 	}
 }
 
+// A rule that only marks mail read leaves it in INBOX, where the unread fetch skips it:
+// its verdict is still recorded once, not stranded.
+func TestSortAtImportMarkReadOnly(t *testing.T) {
+	p, uc, owner, store, client, _, _, _ := importSortFixture(t)
+	ctx := context.Background()
+	rs, err := p.userRulesStore(uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const readMarker = "read-only-rule-4410"
+	if _, err := rs.Upsert(rules.Rule{Name: "mark read", Enabled: true, Match: rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "body", Comparator: "contains", Value: readMarker}}}, Actions: []rules.Action{{Type: "read"}}}); err != nil {
+		t.Fatal(err)
+	}
+	id := deliver(t, store, owner, "m", importRaw("note", "a "+readMarker+" note"))
+	inbox, err := store.List(ctx, "INBOX", 0, 10)
+	if err != nil || len(inbox) != 1 || inbox[0].ID != id || !inbox[0].Seen {
+		t.Fatalf("rule did not leave the message read in INBOX: %v %+v", err, inbox)
+	}
+	if unread, _, err := client.ListUnreadInbox(ctx, ""); err != nil || len(unread) != 0 {
+		t.Fatalf("unread fetch: %v %d", err, len(unread))
+	}
+	for range 2 {
+		p.recordFiledVerdicts(ctx, uc)
+	}
+	decisions, err := uc.store.DecisionsStrict(0)
+	if err != nil || len(decisions) != 1 || !strings.Contains(decisions[0].Detail, "import") {
+		t.Fatalf("read INBOX verdict not recorded once: %v %+v", err, decisions)
+	}
+	if v, err := client.FiledImportVerdicts(ctx); err != nil || len(v) != 0 {
+		t.Fatalf("verdict stranded: %v %d", err, len(v))
+	}
+}
+
 // A retried delivery (same receipt) applies its verdict once: a second verdict for it,
 // however different, changes nothing.
 func TestSortAtImportRetryAppliesOnce(t *testing.T) {
