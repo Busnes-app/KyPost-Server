@@ -140,9 +140,22 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	if err != nil {
 		return err
 	}
-	if usableIncomingKey(u) != nil {
-		return nil
+	if usableIncomingKey(u) != nil || u.IncomingEncryptionPending {
+		return nil // no key, or a replacement job holds it: next tick
 	}
+	// Reserved at the revision read, and held through every commit below: the key cannot
+	// be deleted or replaced while mail is being encrypted to it. A crash leaves the
+	// reservation to the next tick's resumeIncomingEncryption, which releases it.
+	if u, err = p.users.ReserveIncomingEncryption(uc.id, u.PGPFingerprint, u.PGPRevision); errors.Is(err, users.ErrPGPRevisionChanged) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	defer func() {
+		if err := p.users.ReleaseIncomingEncryption(uc.id); err != nil {
+			p.log.Error("cannot release the incoming encryption key reservation", "user_id", uc.id, "error", err.Error())
+		}
+	}()
 	doc := vol.OpenDocument(filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.mailbox+".json"))
 	var cur backlogCursor
 	if body, err := doc.Read(); err == nil {

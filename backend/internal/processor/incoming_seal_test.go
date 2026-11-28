@@ -392,3 +392,54 @@ func TestSealBacklogStaleSync(t *testing.T) {
 		t.Fatalf("a stale sync cached the plaintext subject again: %v", err)
 	}
 }
+
+// replacingKey tries to delete the owner's key between the sweep's read and its commit.
+type replacingKey struct {
+	*mailbox.Client
+	try func() error
+	err error
+}
+
+func (m *replacingKey) ReplaceRawMessageCAS(ctx context.Context, folder string, uid int, sum string, raw []byte) (int, error) {
+	if m.err == nil {
+		m.err = m.try()
+	}
+	return m.Client.ReplaceRawMessageCAS(ctx, folder, uid, sum, raw)
+}
+
+// The key cannot be deleted or replaced while the sweep encrypts mail to it, and the
+// reservation is released when the sweep ends.
+func TestSealBacklogFencesKeyReplacement(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), mailbox.Owner{Issuer: "https://identity.example.test", Subject: uc.id, Mailbox: uc.id}, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	client, err := mailbox.NewClient(store, "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Import(ctx, mailbox.Receipt{Gateway: "maddy", Delivery: "f", Sender: "bob@example.com", Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}}}, bytes.NewReader(sealRaw)); err != nil {
+		t.Fatal(err)
+	}
+	mail := &replacingKey{Client: client, try: func() error {
+		_, err := p.users.ClearPGPIdentity(uc.id, nil)
+		return err
+	}}
+	uc.mail, uc.mailbox, uc.primary = mail, uc.id, uc.store
+	cache, _ := mailcache.New(t.TempDir())
+	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(mail.err, users.ErrIncomingEncryptionPending) {
+		t.Fatalf("key deleted mid-sweep: %v", mail.err)
+	}
+	if u, _ := p.users.Get(uc.id); u.IncomingEncryptionPending || u.PGPFingerprint == "" {
+		t.Fatalf("reservation left held or key lost: pending=%v", u.IncomingEncryptionPending)
+	}
+	if _, err := p.users.ClearPGPIdentity(uc.id, nil); err != nil {
+		t.Fatalf("key still fenced after the sweep: %v", err)
+	}
+}
