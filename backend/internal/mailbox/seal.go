@@ -15,7 +15,9 @@ var ErrSealTooLarge = fmt.Errorf("%w: too large to store encrypted within the ma
 // Seal encrypts one new incoming message for owner before it is stored (E2E_PGP.md,
 // "Incoming mail encryption"). It returns raw itself when owner has no usable key (the
 // mail is stored as received until the backlog sweep seals it) and an error to refuse.
-type Seal func(ctx context.Context, owner Owner, raw []byte) ([]byte, error)
+// release ends the owner's incoming key hold (users.HoldIncomingKey); the store calls it
+// once the message has committed or failed, never before.
+type Seal func(ctx context.Context, owner Owner, raw []byte) (sealed []byte, release func(), err error)
 
 var seal atomic.Pointer[Seal]
 
@@ -32,18 +34,19 @@ func InstallSeal(f Seal) (remove func()) {
 }
 
 // sealIncoming runs the installed seal over a received or imported message and reports
-// whether it encrypted it.
-func (s *Store) sealIncoming(ctx context.Context, raw []byte) (bool, []byte, error) {
+// whether it encrypted it. release is never nil.
+func (s *Store) sealIncoming(ctx context.Context, raw []byte) (bool, []byte, func(), error) {
 	f := seal.Load()
 	if f == nil {
-		return false, raw, nil
+		return false, raw, func() {}, nil
 	}
-	sealed, err := (*f)(ctx, s.owner, raw)
+	sealed, release, err := (*f)(ctx, s.owner, raw)
 	if err != nil {
-		return false, nil, err
+		return false, nil, func() {}, err
 	}
 	if int64(len(sealed)) > s.limits.MessageBytes {
-		return false, nil, ErrSealTooLarge
+		release()
+		return false, nil, func() {}, ErrSealTooLarge
 	}
-	return !bytes.Equal(sealed, raw), sealed, nil
+	return !bytes.Equal(sealed, raw), sealed, release, nil
 }

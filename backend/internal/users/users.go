@@ -520,6 +520,7 @@ type Store struct {
 	mu               sync.RWMutex
 	path             string
 	accounts         *sql.DB
+	holdSchema       string
 	activeAccounts   *sql.Tx
 	accountsContext  context.Context
 	accountsReleases []func()
@@ -623,6 +624,7 @@ func newStore(path string) *Store {
 	if mount := mountedAccounts(path); mount != nil {
 		s.accounts = mount.db
 		s.orgTable = mount.orgTable
+		s.holdSchema = mount.schema
 	}
 	return s
 }
@@ -1746,8 +1748,17 @@ func (s *Store) mutateGuarded(id string, guard func(all []User, target User) err
 					return err
 				}
 			}
-			if incomingPending && !strings.EqualFold(f.Users[i].PGPFingerprint, beforePGP.fingerprint) {
-				return ErrIncomingEncryptionPending
+			// The incoming key fence (incoming_hold.go): no key change while the IMAP
+			// replacement job's reservation or any hold is live.
+			if !strings.EqualFold(f.Users[i].PGPFingerprint, beforePGP.fingerprint) {
+				if incomingPending {
+					return ErrIncomingEncryptionPending
+				}
+				release, err := s.claimKeyChange(id)
+				if err != nil {
+					return err
+				}
+				defer release()
 			}
 			if pgpState(f.Users[i]) != beforePGP {
 				if f.Users[i].PGPRevision >= MaxPGPRevision {
@@ -2881,9 +2892,10 @@ func validateLoginSalt(salt string) error {
 	return nil
 }
 
-// ErrIncomingEncryptionPending prevents deleting/replacing a key while a
-// recoverable IMAP replacement still depends on its private material.
-var ErrIncomingEncryptionPending = errors.New("incoming mail encryption is pending; finish or reconcile it before deleting or replacing the PGP identity")
+// ErrIncomingEncryptionPending prevents deleting/replacing a key while mail is being
+// encrypted to it: an incoming key hold, or a recoverable IMAP replacement that still
+// depends on its private material.
+var ErrIncomingEncryptionPending = errors.New("incoming mail is being encrypted to this key; try again shortly, or finish or reconcile pending incoming encryption, before deleting or replacing the PGP identity")
 
 func (s *Store) ReserveIncomingEncryption(id, fingerprint string, expectedRevision uint64) (User, error) {
 	return s.mutate(id, func(u *User) error {

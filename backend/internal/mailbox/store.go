@@ -419,7 +419,11 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// the received bytes' so exact replays and import duplicates still match.
 	sealed := false
 	if gateway != "" || imported != nil {
-		if sealed, raw, err = s.sealIncoming(ctx, raw); err != nil {
+		var release func()
+		sealed, raw, release, err = s.sealIncoming(ctx, raw)
+		// Held through the commit below: the key cannot change before the message lands.
+		defer release()
+		if err != nil {
 			return 0, err
 		}
 	}

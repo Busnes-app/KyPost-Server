@@ -50,6 +50,32 @@ func LockFileGated(ctx context.Context, path string) (release func(), err error)
 	return lockGated(ctx, path, syscall.LOCK_EX)
 }
 
+// ErrLocked is TryLockFile finding path's lock held.
+var ErrLocked = errors.New("lock is held")
+
+// TryLockFile takes path's lock exclusively without waiting (ErrLocked when it is held),
+// excluding LockFileShared holders as LockFileContext does.
+func TryLockFile(path string) (release func(), err error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create dir for lock file %s: %w", path, err)
+	}
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open lock file for %s: %w", path, err)
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrLocked
+		}
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 func lockGated(ctx context.Context, path string, how int) (func(), error) {
 	pass, err := lockSibling(ctx, path, ".gate", how)
 	if err != nil {

@@ -68,11 +68,12 @@ func sealTo(u users.User, raw []byte, devices func() (*state.Store, error)) ([]b
 
 // IncomingSeal is the mailbox seal every mailbox-writing process installs (E2E_PGP.md,
 // "Incoming mail encryption"): mail for an account with a usable key is encrypted to it
-// before it is stored. global holds the admin policy; off stores mail as received.
+// before it is stored. global holds the admin policy; off stores mail as received. The
+// owner's key is read under its incoming key hold, which the store keeps until the commit.
 func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store) mailbox.Seal {
-	return func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, error) {
+	return func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, func(), error) {
 		if global != nil && global.IncomingEncryptionOff() {
-			return raw, nil
+			return raw, func() {}, nil
 		}
 		// Inside the users fence the owner comes from its snapshot: calling the Store
 		// there deadlocks. An unreadable owner refuses: the mail stays in the buffer.
@@ -80,8 +81,13 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store) m
 		if !ok || u.SSOSub != owner.Subject {
 			var err error
 			if u, err = accounts.GetBySSOSubIssuer(owner.Issuer, owner.Subject); err != nil {
-				return nil, fmt.Errorf("incoming encryption cannot read the mailbox owner: %w", err)
+				return nil, nil, fmt.Errorf("incoming encryption cannot read the mailbox owner: %w", err)
 			}
+		}
+		// The lookup above only names the account; its key is read under the hold.
+		u, release, err := accounts.HoldIncomingKey(ctx, u.ID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("incoming encryption cannot hold the owner's key: %w", err)
 		}
 		var devices *state.Store
 		sealed, err := sealTo(u, raw, func() (*state.Store, error) {
@@ -93,9 +99,13 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store) m
 			_ = devices.Close()
 		}
 		if sealed == nil && (err == nil || errors.Is(err, errNoIncomingKey)) {
-			return raw, nil
+			return raw, release, nil
 		}
-		return sealed, err
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		return sealed, release, nil
 	}
 }
 
@@ -136,26 +146,17 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	if !ok || uc.mailbox == "" || (p.globalStore != nil && p.globalStore.IncomingEncryptionOff()) {
 		return nil
 	}
-	u, err := p.users.Get(uc.id)
+	// The key is read under this sweep's own hold, kept through every commit below: the
+	// key cannot be deleted or replaced while mail is being encrypted to it, however many
+	// of the owner's mailboxes are swept at once.
+	u, release, err := p.users.HoldIncomingKey(ctx, uc.id)
 	if err != nil {
 		return err
 	}
+	defer release()
 	if usableIncomingKey(u) != nil || u.IncomingEncryptionPending {
 		return nil // no key, or a replacement job holds it: next tick
 	}
-	// Reserved at the revision read, and held through every commit below: the key cannot
-	// be deleted or replaced while mail is being encrypted to it. A crash leaves the
-	// reservation to the next tick's resumeIncomingEncryption, which releases it.
-	if u, err = p.users.ReserveIncomingEncryption(uc.id, u.PGPFingerprint, u.PGPRevision); errors.Is(err, users.ErrPGPRevisionChanged) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	defer func() {
-		if err := p.users.ReleaseIncomingEncryption(uc.id); err != nil {
-			p.log.Error("cannot release the incoming encryption key reservation", "user_id", uc.id, "error", err.Error())
-		}
-	}()
 	doc := vol.OpenDocument(filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.mailbox+".json"))
 	var cur backlogCursor
 	if body, err := doc.Read(); err == nil {
@@ -163,7 +164,12 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 			cur = backlogCursor{}
 		}
 	}
-	// Cleanup a stopped or failed tick left owed, before anything else: the message is
+	// A recreated or restored mailbox is a new ID space: start over (sealed mail is skipped).
+	// Checked first: a reused ID must never send another message's residue to cleanup.
+	if cur.Source != mail.MailSourceIdentity() {
+		cur = backlogCursor{Source: mail.MailSourceIdentity()}
+	}
+	// Cleanup a stopped or failed tick left owed, before the loop: the message is
 	// already sealed, so the loop below would skip it.
 	if cur.Pending != 0 {
 		if err := p.dropPlaintextResidue(uc, cache, cur.Pending); err != nil {
@@ -173,10 +179,6 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 		if err := saveBacklog(doc, cur); err != nil {
 			return err
 		}
-	}
-	// A recreated or restored mailbox is a new ID space: start over (sealed mail is skipped).
-	if cur.Source != mail.MailSourceIdentity() {
-		cur = backlogCursor{Source: mail.MailSourceIdentity()}
 	}
 	refs, err := mail.MessagesAfter(ctx, cur.After, backlogBatch)
 	if err != nil || len(refs) == 0 {

@@ -21,6 +21,8 @@ import (
 type accountMount struct {
 	db       *sql.DB
 	orgTable string
+	// schema is volumes.db's, where the accounts table lives (incoming key holds).
+	schema string
 }
 
 var accountMounts struct {
@@ -63,7 +65,11 @@ func mountAccounts(configDir, stateDir string, db *sql.DB) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	accountMounts.entries[root] = &accountMount{db: db, orgTable: `"` + schema + `".orgs`}
+	accounts, _, err := dbbackend.SchemaName(filepath.Join(stateDir, volumes.File))
+	if err != nil {
+		return nil, err
+	}
+	accountMounts.entries[root] = &accountMount{db: db, orgTable: `"` + schema + `".orgs`, schema: accounts}
 	return func() { accountMounts.Lock(); delete(accountMounts.entries, root); accountMounts.Unlock() }, nil
 }
 
