@@ -43,11 +43,12 @@ func (g *gatedConn) Ping(ctx context.Context) error {
 func gatedLockConn(t *testing.T) (*sql.Conn, *gatedConnector) {
 	t.Helper()
 	dbbackend.RequirePostgres(t)
-	base, err := pgdialect.NewConnector(os.Getenv(dbbackend.EnvTestURL), false, "")
+	pool, err := pgdialect.NewPool(os.Getenv(dbbackend.EnvTestURL), 4, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gc := &gatedConnector{Connector: base, entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	t.Cleanup(pool.Close)
+	gc := &gatedConnector{Connector: pgdialect.NewConnector(pool, false, ""), entered: make(chan struct{}, 1), gate: make(chan struct{})}
 	gc.open = sync.OnceFunc(func() { close(gc.gate) })
 	db := sql.OpenDB(gc)
 	t.Cleanup(func() { _ = db.Close() })
