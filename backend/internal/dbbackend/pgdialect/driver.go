@@ -239,11 +239,9 @@ func (c *connector) Connect(context.Context) (driver.Conn, error) {
 }
 
 // borrow takes a server connection from the pool and scopes it to the store, waiting at most
-// PoolWait. A transaction takes its slot first (tx), and gives it back at its end.
+// PoolWait. A transaction takes its slot first (tx), even on a connection it already holds,
+// and gives it back at its end.
 func (c *conn) borrow(ctx context.Context, tx bool) error {
-	if c.inner != nil {
-		return nil
-	}
 	wait, cancel := context.WithTimeout(ctx, PoolWait)
 	defer cancel()
 	timedOut := func(err error) error {
@@ -259,6 +257,9 @@ func (c *conn) borrow(ctx context.Context, tx bool) error {
 		case <-wait.Done():
 			return timedOut(wait.Err())
 		}
+	}
+	if c.inner != nil {
+		return nil
 	}
 	inner, err := c.c.base.Connect(wait)
 	if err != nil {

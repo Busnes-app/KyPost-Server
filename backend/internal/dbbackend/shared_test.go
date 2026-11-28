@@ -308,3 +308,61 @@ func TestTransactionsLeaveRoomForStatements(t *testing.T) {
 		}
 	}
 }
+
+// A *sql.Conn session that ran a statement before its transaction takes a slot too: two
+// such sessions in transactions, then two handles' transactions, on a pool of 4, all read
+// a second store. Without the sessions' slots the handles' would fill the pool.
+func TestSessionTransactionsTakeASlot(t *testing.T) {
+	SharedPoolForTest(t, 4, true)
+	wait := pgdialect.PoolWait
+	pgdialect.PoolWait = 3 * time.Second
+	t.Cleanup(func() { pgdialect.PoolWait = wait })
+	dir := t.TempDir()
+	var stores [2]*sql.DB
+	for i := range stores {
+		db, err := Open(orgStore(t, dir, fmt.Sprintf("org-%d", i)), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		stores[i] = db
+	}
+	ctx := context.Background()
+	read := func(tx *sql.Tx) error {
+		defer func() { _ = tx.Rollback() }()
+		time.Sleep(200 * time.Millisecond) // every transaction is open before any reads
+		return stores[1].QueryRowContext(ctx, `SELECT count(*) FROM org_rows`).Scan(new(int))
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 2 {
+		c, err := stores[0].Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.QueryRowContext(ctx, `SELECT 1`).Scan(new(int)); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := c.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() { errs <- read(tx); _ = c.Close() })
+	}
+	for range 2 {
+		wg.Go(func() {
+			tx, err := stores[0].BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err == nil {
+				err = read(tx)
+			}
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal("a transaction's second borrow:", err)
+		}
+	}
+}

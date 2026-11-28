@@ -1013,12 +1013,12 @@ p95 latencies of 54–70 s and 57 503s. No other app's pool waited.
    returns it when it ends. Opening a store, an org or a client session costs no
    connection. Only three things hold one longer, and each is bounded:
    - a fence set, for its section. Fence sessions across every schema take at most a
-     quarter of the pool (at least 1); a set nested under another schema's session takes no
-     second share;
+     quarter of the pool (at least 1). Fences live on the global `state.db` only, so a nested
+     set joins its holder's session and takes no second share;
    - a role lock, one per elected role per process;
    - a backup or pairing lock, while it is held.
 4. **No hold-and-wait.** A handle borrows at its first statement, not when database/sql
-   opens it. A transaction takes a slot before it borrows, and transactions take at most half
+   opens it. A transaction takes a slot before it borrows (a `*sql.Conn` session's too), and transactions take at most half
    the pool (at least 1). Fences and transactions together therefore leave at least a quarter
    for single statements, and a statement never waits on a second borrow while holding one.
    So a transaction or fence that needs one more connection (a catalog lookup, a second
