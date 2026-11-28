@@ -206,13 +206,14 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 	case <-wait.Done():
 		err = wait.Err()
 	}
-	if wait.Err() != nil && ctx.Err() == nil {
-		err = fmt.Errorf("%w: no fence session", ErrFenceWait)
-	}
 	if err == nil {
 		// lock_timeout backs the context up on the server; the session is discarded after. A lock
 		// timeout (55P03) or a deadlock PostgreSQL detects (40P01) is a bounded wait too.
 		_, err = conn.ExecContext(wait, `SELECT set_config('lock_timeout', $1, false)`, fmt.Sprintf("%dms", fenceWait.Milliseconds()))
+	}
+	if err != nil && wait.Err() != nil && ctx.Err() == nil {
+		// The wait ran out before the locks: for a slot, a connection or its setup.
+		err = fmt.Errorf("%w: no fence session", ErrFenceWait)
 	}
 	if err == nil {
 		err = lockFences(ctx, wait, conn, set)
