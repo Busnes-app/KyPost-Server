@@ -358,3 +358,37 @@ func TestFenceSessionsDoNotStarveTheStore(t *testing.T) {
 		t.Fatalf("the store's own query with every fence session held: %v", err)
 	}
 }
+
+// A set nested under a held session on another schema takes no fence slot: with every slot
+// held, one of the holders still takes another org's fence, rather than waiting on itself.
+func TestNestedFenceOnAnotherSchemaTakesNoSlot(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	shortFenceWait(t, 500*time.Millisecond)
+	a, _ := twoReplicas(t)
+	other, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	slots, err := fenceSlots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leaves []chan struct{}
+	defer func() {
+		for _, l := range leaves {
+			close(l)
+		}
+	}()
+	for i := range cap(slots) - 1 {
+		inside, leave, _ := hold(a, []Fence{{Name: vol.FenceMailbox + "m" + strings.Repeat("x", i+1)}})
+		<-inside
+		leaves = append(leaves, leave)
+	}
+	err = a.WithFences(context.Background(), []Fence{{Name: vol.FenceSSO}}, func(owned context.Context) error {
+		return other.WithFences(owned, []Fence{{Name: vol.FenceSSO}}, nop)
+	})
+	if err != nil {
+		t.Fatal("a nested set on another schema waited for a slot:", err)
+	}
+}
