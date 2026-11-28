@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
@@ -152,3 +154,31 @@ func plaintextPublicError(host string) error {
 	return fmt.Errorf("classifier base URL %q is a public host and must use https:// — "+
 		"email content and the API key would otherwise be sent in the clear", host)
 }
+
+// OnMachine reports whether raw names this machine or a single-label service name (a
+// compose sibling such as "ollama"): the only endpoint that may see the plaintext of mail
+// encrypted at import (E2E_PGP.md, "Rules and sorting at import"). Private addresses can
+// be another host, so they do not count.
+func OnMachine(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" {
+		return true
+	}
+	// netip, unlike net.ParseIP, parses a zoned literal (fe80::1%eth0): an IP of any
+	// form is local only when it is loopback.
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.IsLoopback()
+	}
+	// A letter is required: resolvers read an all-digit name as an IPv4 number.
+	return serviceLabel.MatchString(host) && strings.ContainsAny(host, "abcdefghijklmnopqrstuvwxyz")
+}
+
+// serviceLabel is one DNS label: what compose names a sibling service.
+var serviceLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// OnMachine is OnMachine for this client's endpoint.
+func (c *HTTPClient) OnMachine() bool { return c != nil && OnMachine(c.baseURL) }

@@ -1077,6 +1077,21 @@ func (r *receivingRuntime) importFrozen(ctx context.Context, d ingress.Delivery,
 		}
 		sources[owner] = client.MailSourceIdentity()
 	}
+	// Rules and the classifier read the plaintext here, in memory: before the seal
+	// (owner decision 3) and outside the fence below, which allows no network I/O.
+	if folder == "INBOX" {
+		verdicts := map[mailbox.Owner]mailbox.Verdict{}
+		for owner, store := range stores {
+			// A retried import already applied its verdict, or left the mail to the poller.
+			if done, err := store.HasReceipt(ctx, d.Gateway, d.ID); err != nil || done {
+				continue
+			}
+			if v, ok := mailbox.Sort(ctx, owner, d.Raw); ok {
+				verdicts[owner] = v
+			}
+		}
+		ctx = mailbox.WithVerdicts(ctx, verdicts)
+	}
 	// Import authority does not require fresh DNS: already accepted bytes are
 	// owed to the frozen owner. Refresh authorized TTLs before Claim sees them.
 	return r.frozenAuthority(ctx, true, d, nil, func(ctx context.Context, current map[string]sso.NativeAssignment) error {

@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, folde
 CREATE INDEX IF NOT EXISTS message_folder_ids ON messages(folder,id) WHERE raw IS NOT NULL;
 CREATE INDEX IF NOT EXISTS message_folder_digests ON messages(folder,digest) WHERE raw IS NOT NULL;
 CREATE TABLE IF NOT EXISTS imported (message_id INTEGER PRIMARY KEY REFERENCES messages(id));
+CREATE TABLE IF NOT EXISTS import_verdicts (message_id INTEGER PRIMARY KEY REFERENCES messages(id), label TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS receipts (gateway TEXT NOT NULL, delivery TEXT NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, message_id INTEGER NOT NULL REFERENCES messages(id), PRIMARY KEY(gateway,delivery));
 CREATE TABLE IF NOT EXISTS changes (revision INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, folder TEXT NOT NULL, removed INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY CHECK(id=1), records INTEGER NOT NULL, payload_bytes INTEGER NOT NULL);
@@ -416,15 +417,20 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	digest := hex.EncodeToString(hash[:])
 	// Received and imported mail is sealed before anything is written; digest stays
 	// the received bytes' so exact replays and import duplicates still match.
+	sealed := false
 	if gateway != "" || imported != nil {
 		var release func()
-		raw, release, err = s.sealIncoming(ctx, raw)
+		sealed, raw, release, err = s.sealIncoming(ctx, raw)
 		// Held through the commit below: the key cannot change before the message lands.
 		defer release()
 		if err != nil {
 			return 0, err
 		}
 	}
+	// The import-time verdict applies to a sealed INBOX delivery only: plaintext mail is
+	// sorted by the poller, which would otherwise act on it twice.
+	verdict, sorted := verdictFor(ctx, s.owner)
+	sorted = sorted && sealed && gateway != "" && folder == "INBOX"
 	stored, pending, err := s.stash(ctx, raw)
 	if err != nil {
 		return 0, err
@@ -499,6 +505,11 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	}
 	if imported != nil {
 		if _, err = tx.ExecContext(ctx, "INSERT INTO imported VALUES(?)", id); err != nil {
+			return 0, err
+		}
+	}
+	if sorted {
+		if folder, err = applyVerdictTx(ctx, tx, id, at, verdict); err != nil {
 			return 0, err
 		}
 	}
