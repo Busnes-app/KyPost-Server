@@ -115,6 +115,7 @@ type backlogSealer interface {
 // backlogCache is the mail cache surface the sweep scrubs.
 type backlogCache interface {
 	OmitBodies() error
+	PinSealed(uid int, subject string) error
 	Remove(mailbox string, uid int) error
 }
 
@@ -225,9 +226,14 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 }
 
 // dropPlaintextResidue removes what still names a now-sealed message in plaintext: its
-// cached entry in any folder's window (the next sync re-adds it from the sealed row),
+// cached entry in any folder's window (the next sync re-adds it from the sealed row; a
+// stale sync's write keeps only the sealed subject),
 // the subject in its decision history, and a content-preview pull notification.
 func (p *Poller) dropPlaintextResidue(uc userCtx, cache backlogCache, id int64) error {
+	// Pinned first: a sync that read the overview before the seal may still write it.
+	if err := cache.PinSealed(int(id), pgpmail.OuterPlaceholderSubject); err != nil {
+		return err
+	}
 	if err := cache.Remove("", int(id)); err != nil {
 		return err
 	}

@@ -349,3 +349,46 @@ func TestSealBacklogResidue(t *testing.T) {
 		t.Fatalf("pull notification keeps the plaintext subject or lost its reference: %s", b)
 	}
 }
+
+// A sync that read a message's overview before the sweep sealed it, and writes after the
+// sweep dropped its cache entry, cannot cache the plaintext subject again.
+func TestSealBacklogStaleSync(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), mailbox.Owner{Issuer: "https://identity.example.test", Subject: uc.id, Mailbox: uc.id}, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	client, err := mailbox.NewClient(store, "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.Import(ctx, mailbox.Receipt{Gateway: "maddy", Delivery: "s", Sender: "bob@example.com", Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}}}, bytes.NewReader(sealRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc.mail, uc.mailbox, uc.primary = client, uc.id, uc.store
+	cacheDir := t.TempDir()
+	cache, err := mailcache.New(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Read before the seal, written after it.
+	stale := mailcache.Overview{UID: int(id), Subject: sealMarker, Sender: "bob@example.com", AtUTC: "2026-09-01T10:00:00Z"}
+	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.Sync("INBOX", 50, []mailcache.Overview{stale}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Upsert("INBOX", []mailcache.Entry{{UID: int(id), MessageID: strconv.FormatInt(id, 10), Subject: sealMarker, Sender: "bob@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(cacheDir, "mailcache.json")); err != nil || bytes.Contains(b, []byte(sealMarker)) {
+		t.Fatalf("a stale sync cached the plaintext subject again: %v", err)
+	}
+}

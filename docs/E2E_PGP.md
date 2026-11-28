@@ -395,7 +395,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   It is idempotent: sealed mail is skipped, and each replacement is a
   compare-and-swap on the stored bytes that keeps the row's received-bytes digest.
   Each sealed message's mail-cache entry, which holds its plaintext subject, is
-  dropped; cache bodies were already off. The subject is also blanked in the
+  dropped, and its cached subject is pinned to the sealed placeholder for 15
+  minutes, so a sync that read the message before the seal cannot cache the old
+  subject again. Cache bodies were already off. The subject is also blanked in the
   message's classification history (`state.db` decisions) and in any queued
   content-preview pull notification. The cursor records this cleanup as owed
   before the replacement commits, so a failure or a stop after the commit is
