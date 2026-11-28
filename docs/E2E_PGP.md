@@ -395,7 +395,12 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   It is idempotent: sealed mail is skipped, and each replacement is a
   compare-and-swap on the stored bytes that keeps the row's received-bytes digest.
   Each sealed message's mail-cache entry, which holds its plaintext subject, is
-  dropped; cache bodies were already off. `mailbox.db` also runs with
+  dropped; cache bodies were already off. The subject is also blanked in the
+  message's classification history (`state.db` decisions) and in any queued
+  content-preview pull notification. The cursor records this cleanup as owed
+  before the replacement commits, so a failure or a stop after the commit is
+  cleaned up on the next tick. Sorter rows hold embedding vectors and a hash, no
+  text, and logs never carry sender or subject. `mailbox.db` also runs with
   `secure_delete`, and the sweep checkpoints and truncates its WAL. Earlier
   backups keep whatever plaintext they hold.
 - **Extra mailboxes.** An extra native mailbox is sealed to its owner's key. The

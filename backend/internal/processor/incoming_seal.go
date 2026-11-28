@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -120,6 +121,9 @@ type backlogCache interface {
 type backlogCursor struct {
 	Source string `json:"source"`
 	After  int64  `json:"after"`
+	// Pending is a message whose replacement may have committed but whose plaintext
+	// residue (cache, decisions, notifications) is not yet confirmed gone.
+	Pending int64 `json:"pending,omitempty"`
 }
 
 // sealBacklog encrypts mail a native mailbox holds in plaintext (received while its
@@ -143,6 +147,17 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	if body, err := doc.Read(); err == nil {
 		if json.Unmarshal(body, &cur) != nil {
 			cur = backlogCursor{}
+		}
+	}
+	// Cleanup a stopped or failed tick left owed, before anything else: the message is
+	// already sealed, so the loop below would skip it.
+	if cur.Pending != 0 {
+		if err := p.dropPlaintextResidue(uc, cache, cur.Pending); err != nil {
+			return err
+		}
+		cur.Pending = 0
+		if err := saveBacklog(doc, cur); err != nil {
+			return err
 		}
 	}
 	// A recreated or restored mailbox is a new ID space: start over (sealed mail is skipped).
@@ -179,6 +194,11 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 				}
 				cleared = true
 			}
+			// Owed before the replacement can commit, so a crash after it still cleans up.
+			cur.Pending = ref.ID
+			if err := saveBacklog(doc, cur); err != nil {
+				return err
+			}
 			sum := sha256.Sum256(raw)
 			_, err = mail.ReplaceRawMessageCAS(ctx, ref.Folder, int(ref.ID), hex.EncodeToString(sum[:]), sealed)
 			switch {
@@ -190,12 +210,11 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 			case err != nil:
 				return err
 			default:
-				// Drop the cached entry, in whichever folder's window it sits: it holds
-				// the plaintext subject. The next sync re-adds it from the sealed row.
-				if err := cache.Remove("", int(ref.ID)); err != nil {
+				if err := p.dropPlaintextResidue(uc, cache, ref.ID); err != nil {
 					return err
 				}
 			}
+			cur.Pending = 0
 		}
 		cur.After = ref.ID
 	}
@@ -203,6 +222,25 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 		mail.Scrub(ctx)
 	}
 	return saveBacklog(doc, cur)
+}
+
+// dropPlaintextResidue removes what still names a now-sealed message in plaintext: its
+// cached entry in any folder's window (the next sync re-adds it from the sealed row),
+// the subject in its decision history, and a content-preview pull notification.
+func (p *Poller) dropPlaintextResidue(uc userCtx, cache backlogCache, id int64) error {
+	if err := cache.Remove("", int(id)); err != nil {
+		return err
+	}
+	msgID := strconv.FormatInt(id, 10)
+	if err := uc.store.RedactDecisionSubjects(msgID); err != nil {
+		return err
+	}
+	ref := imapadapter.MessageReference(uc.mail, msgID)
+	if ref == "" {
+		return nil
+	}
+	title, body := buildNativeNotificationText(imapadapter.Message{}, false)
+	return uc.primaryStore().RedactPullNotifications(ref, title, body)
 }
 
 func saveBacklog(doc *vol.Document, cur backlogCursor) error {

@@ -3,10 +3,12 @@ package processor
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -264,5 +266,86 @@ func TestSealBacklogScope(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(cacheDir, "mailcache.json")); err != nil || bytes.Contains(b, []byte(sealMarker)) {
 		t.Fatalf("plaintext subject left in the mail cache: %v", err)
+	}
+}
+
+// failOnceCache fails its first Remove, as a crash or a full disk would after the
+// replacement committed.
+type failOnceCache struct {
+	*mailcache.Store
+	failed bool
+}
+
+func (c *failOnceCache) Remove(mailbox string, uid int) error {
+	if !c.failed {
+		c.failed = true
+		return errors.New("disk full")
+	}
+	return c.Store.Remove(mailbox, uid)
+}
+
+// Once a message is sealed nothing keeps its plaintext subject: not the mail cache (even
+// when its removal failed after the replacement committed), not the decision history,
+// not a content-preview pull notification.
+func TestSealBacklogResidue(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), mailbox.Owner{Issuer: "https://identity.example.test", Subject: uc.id, Mailbox: uc.id}, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	client, err := mailbox.NewClient(store, "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.Import(ctx, mailbox.Receipt{Gateway: "maddy", Delivery: "r", Sender: "bob@example.com", Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}}}, bytes.NewReader(sealRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgID := strconv.FormatInt(id, 10)
+	uc.mail, uc.mailbox, uc.primary = client, uc.id, uc.store
+	// What the poller recorded while the mail was plaintext.
+	if err := uc.store.AddDecision(state.Decision{MessageID: msgID, Sender: "bob@example.com", Subject: sealMarker, Label: "Primary", Status: "classified"}); err != nil {
+		t.Fatal(err)
+	}
+	ref := imapadapter.MessageReference(client, msgID)
+	if err := uc.store.EnqueuePullNotification(state.PullNotification{Title: "bob@example.com", Body: sealMarker, Data: map[string]string{"messageId": ref, "url": "/read", "subject": sealMarker, "emailSubject": sealMarker}}); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+	inner, err := mailcache.New(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inner.Upsert("INBOX", []mailcache.Entry{{UID: int(id), MessageID: msgID, Subject: sealMarker, Sender: "bob@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	cache := &failOnceCache{Store: inner}
+	if err := p.sealBacklog(ctx, uc, cache); err == nil {
+		t.Fatal("cache removal failure not reported")
+	}
+	if raw, _ := client.GetRawMessage(ctx, "INBOX", int(id)); !isSealed(raw) {
+		t.Fatal("replacement did not commit before the cache failure")
+	}
+	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(cacheDir, "mailcache.json")); err != nil || bytes.Contains(b, []byte(sealMarker)) {
+		t.Fatalf("retried sweep left the plaintext subject cached: %v", err)
+	}
+	decisions, err := uc.store.DecisionsStrict(0)
+	if err != nil || len(decisions) != 1 {
+		t.Fatalf("decisions: %v %d", err, len(decisions))
+	}
+	if strings.Contains(decisions[0].Subject, sealMarker) {
+		t.Fatal("decision history keeps the plaintext subject")
+	}
+	queued, _, err := uc.store.PullNotificationsAfterStrict("", 0)
+	if err != nil || len(queued) != 1 {
+		t.Fatalf("pull notifications: %v %d", err, len(queued))
+	}
+	if b, _ := json.Marshal(queued[0]); bytes.Contains(b, []byte(sealMarker)) || queued[0].Data["messageId"] != ref {
+		t.Fatalf("pull notification keeps the plaintext subject or lost its reference: %s", b)
 	}
 }

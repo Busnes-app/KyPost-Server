@@ -9,7 +9,8 @@ stored, for every account with a usable key, with no opt-out; the administrator 
 turn it off. Plaintext exists only in the receiving buffer, which zeroes it after
 import (SQLite; not on PostgreSQL). Mail for an account without a key is stored as
 received and swept once a key exists: the sweep replaces the stored bytes and the
-subject column and drops the message's cached subject. Until the sweep reaches a
+subject column, drops the message's cached subject, and blanks the subject in its
+decision history and in any content-preview pull notification. Until the sweep reaches a
 message, and in backups taken earlier, that mail stays plaintext. Encrypted users lose server-side body search,
 previews, body caching and KyCalendar invitation forwarding for new mail.
 

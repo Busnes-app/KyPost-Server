@@ -713,6 +713,65 @@ func (s *Store) DecisionsStrict(limit int) ([]Decision, error) {
 	return out, rows.Err()
 }
 
+// RedactDecisionSubjects blanks the subject of every decision for messageID: the
+// backlog sweep calls it once the message is encrypted, so history keeps no plaintext.
+func (s *Store) RedactDecisionSubjects(messageID string) error {
+	_, err := s.db.Exec(`UPDATE decisions SET subject = '' WHERE message_id = ? AND subject <> ''`, messageID)
+	return err
+}
+
+// RedactPullNotifications rewrites queued notifications for messageRef (the payload's
+// messageId) to title and body, keeping only the content-free data keys.
+func (s *Store) RedactPullNotifications(messageRef, title, body string) error {
+	pattern, err := json.Marshal(messageRef)
+	if err != nil {
+		return err
+	}
+	return s.tx(func(tx *sql.Tx) error {
+		// LIKE only narrows; the exact match is checked on the decoded payload.
+		rows, err := tx.Query(`SELECT seq, data FROM pull_notifications WHERE data LIKE ?`, "%"+string(pattern)+"%")
+		if err != nil {
+			return err
+		}
+		type row struct {
+			seq  int64
+			data string
+		}
+		var hits []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.seq, &r.data); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			hits = append(hits, r)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, r := range hits {
+			var data map[string]string
+			if json.Unmarshal([]byte(r.data), &data) != nil || data["messageId"] != messageRef {
+				continue
+			}
+			kept := map[string]string{}
+			for _, k := range []string{"messageId", "url", "mailbox"} {
+				if v, ok := data[k]; ok {
+					kept[k] = v
+				}
+			}
+			raw, err := json.Marshal(kept)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE pull_notifications SET title = ?, body = ?, data = ? WHERE seq = ?`, title, body, string(raw), r.seq); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // ---- subscriber id / delivery mode ----------------------------------------
 
 func (s *Store) SubscriberID() string {
