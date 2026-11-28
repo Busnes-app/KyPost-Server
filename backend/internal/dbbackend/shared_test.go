@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -400,5 +401,39 @@ func TestBorrowScopingIsBounded(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a borrow waited on a stalled server past PoolWait")
+	}
+}
+
+// A connection Ping rejects as read-only (a former primary) leaves the pool: the next borrow
+// gets a new server connection, not the rejected one back after its reset.
+func TestReadOnlyServerConnectionIsDestroyed(t *testing.T) {
+	SharedPoolForTest(t, 1, true)
+	db, err := Open(orgStore(t, t.TempDir(), "org"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after int
+	if err := c.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	// What a standby reports: every transaction read-only.
+	if _, err := c.ExecContext(ctx, `SELECT set_config('default_transaction_read_only', 'on', false)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PingContext(ctx); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatal("ping on a read-only server:", err)
+	}
+	_ = c.Close()
+	if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after == before {
+		t.Fatal("the rejected connection was lent again")
 	}
 }

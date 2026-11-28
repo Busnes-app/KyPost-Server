@@ -554,10 +554,9 @@ func (c *conn) Ping(ctx context.Context) error {
 		return nil
 	}
 	var ro string
-	if err := c.inner.Conn().QueryRow(ctx, "SHOW transaction_read_only").Scan(&ro); err != nil {
-		return driver.ErrBadConn
-	}
-	if ro == "on" {
+	if err := c.inner.Conn().QueryRow(ctx, "SHOW transaction_read_only").Scan(&ro); err != nil || ro == "on" {
+		// Closed, so the pool destroys it rather than lending a standby's connection again.
+		_ = c.inner.Conn().Close(ctx)
 		return driver.ErrBadConn
 	}
 	return nil
