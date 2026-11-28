@@ -187,7 +187,7 @@ func TestSortAtImportBounds(t *testing.T) {
 	if _, ok := p.SortIncoming(context.Background(), owner, importRaw("statement", classMarker)); ok {
 		t.Fatal("sorted mail that will be stored as received")
 	}
-	for raw, want := range map[string]bool{"http://127.0.0.1:11434": true, "http://localhost:1": true, "http://ollama:11434": true, "http://[::1]:1": true, "http://10.0.0.5:1": false, "https://llm.example.com": false} {
+	for raw, want := range map[string]bool{"http://127.0.0.1:11434": true, "http://localhost:1": true, "http://ollama:11434": true, "http://[::1]:1": true, "http://10.0.0.5:1": false, "https://llm.example.com": false, "http://[fe80::1%25eth0]:11434": false, "http://[::1%25lo]:1": true, "http://fe80::1%eth0/": false, "http://ollama_x:1": false, "http://1234:1": false} {
 		if classifier.OnMachine(raw) != want {
 			t.Errorf("OnMachine(%q) != %v", raw, want)
 		}

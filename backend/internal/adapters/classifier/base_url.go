@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
@@ -166,11 +168,17 @@ func OnMachine(raw string) bool {
 	if host == "localhost" {
 		return true
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	// netip, unlike net.ParseIP, parses a zoned literal (fe80::1%eth0): an IP of any
+	// form is local only when it is loopback.
+	if ip, err := netip.ParseAddr(host); err == nil {
 		return ip.IsLoopback()
 	}
-	return host != "" && !strings.Contains(host, ".")
+	// A letter is required: resolvers read an all-digit name as an IPv4 number.
+	return serviceLabel.MatchString(host) && strings.ContainsAny(host, "abcdefghijklmnopqrstuvwxyz")
 }
+
+// serviceLabel is one DNS label: what compose names a sibling service.
+var serviceLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // OnMachine is OnMachine for this client's endpoint.
 func (c *HTTPClient) OnMachine() bool { return c != nil && OnMachine(c.baseURL) }
