@@ -170,10 +170,17 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 		cur = backlogCursor{Source: mail.MailSourceIdentity()}
 	}
 	// Cleanup a stopped or failed tick left owed, before the loop: the message is
-	// already sealed, so the loop below would skip it.
+	// already sealed, so the loop below would skip it. A replacement that failed before
+	// its commit left it plaintext: its residue is kept, and the loop retries it.
 	if cur.Pending != 0 {
-		if err := p.dropPlaintextResidue(uc, cache, cur.Pending); err != nil {
+		committed, err := replaced(ctx, mail, cur.Pending)
+		if err != nil {
 			return err
+		}
+		if committed {
+			if err := p.dropPlaintextResidue(uc, cache, cur.Pending); err != nil {
+				return err
+			}
 		}
 		cur.Pending = 0
 		if err := saveBacklog(doc, cur); err != nil {
@@ -238,6 +245,27 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 		mail.Scrub(ctx)
 	}
 	return saveBacklog(doc, cur)
+}
+
+// replaced reports whether pending message id's replacement committed: it is stored
+// encrypted, or gone (its residue then names nothing readable).
+func replaced(ctx context.Context, mail backlogSealer, id int64) (bool, error) {
+	refs, err := mail.MessagesAfter(ctx, id-1, 1)
+	if err != nil {
+		return false, err
+	}
+	if len(refs) == 0 || refs[0].ID != id {
+		return true, nil
+	}
+	raw, err := mail.GetRawMessage(ctx, refs[0].Folder, int(id))
+	if errors.Is(err, imapadapter.ErrMessageNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	parsed, err := imapadapter.ParseRawContent(raw)
+	return err == nil && parsed.Content.PGPEncrypted, nil
 }
 
 // dropPlaintextResidue removes what still names a now-sealed message in plaintext: its

@@ -599,3 +599,41 @@ func TestSealBacklogMismatchedCursorSkipsPending(t *testing.T) {
 		}
 	}
 }
+
+// failingReplace refuses every replacement before it commits (a quota the encrypted copy
+// no longer fits, say).
+type failingReplace struct{ *mailbox.Client }
+
+func (failingReplace) ReplaceRawMessageCAS(context.Context, string, int, string, []byte) (int, error) {
+	return 0, errors.New("over quota")
+}
+
+// A replacement that failed before its commit leaves the message plaintext: the next
+// tick's owed cleanup keeps its decision subject and cache entry rather than blanking them.
+func TestSealBacklogFailedReplaceKeepsResidue(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	client := sweepMailbox(t, uc, "q")
+	refs, err := client.MessagesAfter(ctx, 0, 1)
+	if err != nil || len(refs) != 1 {
+		t.Fatalf("mailbox: %v", err)
+	}
+	msgID := strconv.FormatInt(refs[0].ID, 10)
+	uc.mail, uc.mailbox, uc.primary = failingReplace{client}, uc.id, uc.store
+	if err := uc.store.AddDecision(state.Decision{MessageID: msgID, Sender: "bob@example.com", Subject: sealMarker, Label: "Primary", Status: "classified"}); err != nil {
+		t.Fatal(err)
+	}
+	cache, _ := mailcache.New(t.TempDir())
+	for range 2 {
+		if err := p.sealBacklog(ctx, uc, cache); err == nil {
+			t.Fatal("failed replacement not reported")
+		}
+	}
+	if raw, _ := client.GetRawMessage(ctx, refs[0].Folder, int(refs[0].ID)); isSealed(raw) {
+		t.Fatal("message sealed despite the failing replacement")
+	}
+	decisions, err := uc.store.DecisionsStrict(0)
+	if err != nil || len(decisions) != 1 || decisions[0].Subject != sealMarker {
+		t.Fatalf("a plaintext message's decision subject was blanked: %v %+v", err, decisions)
+	}
+}
