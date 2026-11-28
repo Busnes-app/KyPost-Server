@@ -85,21 +85,21 @@ func applyVerdictTx(ctx context.Context, tx *sql.Tx, id int64, at time.Time, v V
 			return "", err
 		}
 	}
+	// A label the mailbox cannot take is dropped: it must never hold up delivery.
 	labels := []string{}
 	seen := map[string]bool{}
 	for _, l := range v.Labels {
 		l = strings.TrimSpace(l)
-		if l == "" || seen[strings.ToLower(l)] {
+		if l == "" || seen[strings.ToLower(l)] || len(labels) >= 100 {
 			continue
 		}
-		if err := ensureLabelTx(ctx, tx, l); err != nil {
+		if err := ensureLabelTx(ctx, tx, l); errors.Is(err, errLabelLimit) {
+			continue
+		} else if err != nil {
 			return "", err
 		}
 		seen[strings.ToLower(l)] = true
 		labels = append(labels, l)
-	}
-	if len(labels) > 100 {
-		return "", errors.New("too many mailbox labels")
 	}
 	sort.Strings(labels)
 	encoded, err := json.Marshal(labels)

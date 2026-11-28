@@ -46,6 +46,10 @@ func (s *Store) unreadAfter(ctx context.Context, after int64, limit int) ([]Mess
 	}
 	return out, rows.Err()
 }
+
+// errLabelLimit refuses a label past the mailbox's 1000.
+var errLabelLimit = errors.New("mailbox label limit reached")
+
 func ensureLabelTx(ctx context.Context, tx *sql.Tx, label string) error {
 	var exists int
 	err := tx.QueryRowContext(ctx, "SELECT count(*) FROM labels WHERE name=?", label).Scan(&exists)
@@ -60,7 +64,7 @@ func ensureLabelTx(ctx context.Context, tx *sql.Tx, label string) error {
 		return err
 	}
 	if count >= 1000 {
-		return errors.New("mailbox label limit reached")
+		return errLabelLimit
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO labels VALUES(?)", label)
 	return err

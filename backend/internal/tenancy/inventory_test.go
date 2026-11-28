@@ -43,7 +43,7 @@ var tableClass = map[string]map[string]string{
 	},
 	"mailbox": {
 		"identity": derived, "namespace": derived, "reference_generation": derived, "folders": derived,
-		"labels": derived, "messages": derived, "incoming_replacements": derived, "imported": derived,
+		"labels": derived, "messages": derived, "incoming_replacements": derived, "imported": derived, "import_verdicts": derived,
 		"receipts": derived, "usage": derived, "changes": derived,
 		"outbox": derived, "outbox_deliveries": derived, "outbox_independent": derived,
 		"bodies": derived, "body_tombstones": derived, "body_orphans": derived,
