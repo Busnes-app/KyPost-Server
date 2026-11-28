@@ -392,9 +392,13 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   cursor bound to the mailbox's source. Only received and imported mail is swept;
   drafts and Sent copies are left as they are. A message moved or deleted while a
   tick runs ends that tick without advancing the cursor, so it is never skipped.
-  Each batch reserves the key at the revision it read and holds the reservation
-  through its commits, so the key cannot be deleted or replaced while mail is
-  encrypted to it; a batch skips its tick while a replacement job holds the key.
+  Each batch takes its own hold on the key before reading it and keeps it through
+  its commits, so the key cannot be deleted or replaced while mail is encrypted to
+  it, however many of the owner's mailboxes are swept at once; a batch skips its
+  tick while a replacement job holds the key. Receiving, file import and IMAP
+  import hold the key the same way, from the owner lookup to the mailbox commit
+  (the incoming key fence, `users.HoldIncomingKey`); a key replacement or deletion
+  while any hold is live is refused with 409 and can be retried.
   It is idempotent: sealed mail is skipped, and each replacement is a
   compare-and-swap on the stored bytes that keeps the row's received-bytes digest.
   Each sealed message's mail-cache entry, which holds its plaintext subject, is

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -36,7 +37,14 @@ func TestIncomingSeal(t *testing.T) {
 	if err := p.users.LinkSSOIssuer(issuer, uc.id, "alice-sub", "alice", "alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	seal := IncomingSeal(p.users, p.stateDir, p.globalStore)
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore)
+	seal := func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, error) {
+		got, release, err := sealFn(ctx, owner, raw)
+		if release != nil {
+			release()
+		}
+		return got, err
+	}
 	ctx := context.Background()
 	owner := mailbox.Owner{Issuer: issuer, Subject: "alice-sub", Mailbox: uc.id}
 
@@ -437,9 +445,157 @@ func TestSealBacklogFencesKeyReplacement(t *testing.T) {
 		t.Fatalf("key deleted mid-sweep: %v", mail.err)
 	}
 	if u, _ := p.users.Get(uc.id); u.IncomingEncryptionPending || u.PGPFingerprint == "" {
-		t.Fatalf("reservation left held or key lost: pending=%v", u.IncomingEncryptionPending)
+		t.Fatalf("job reservation taken or key lost: pending=%v", u.IncomingEncryptionPending)
 	}
 	if _, err := p.users.ClearPGPIdentity(uc.id, nil); err != nil {
 		t.Fatalf("key still fenced after the sweep: %v", err)
+	}
+}
+
+// pausingMail stops the sweep inside its first commit until resume closes.
+type pausingMail struct {
+	*mailbox.Client
+	paused, resume chan struct{}
+	once           sync.Once
+}
+
+func (m *pausingMail) ReplaceRawMessageCAS(ctx context.Context, folder string, uid int, sum string, raw []byte) (int, error) {
+	m.once.Do(func() { close(m.paused); <-m.resume })
+	return m.Client.ReplaceRawMessageCAS(ctx, folder, uid, sum, raw)
+}
+
+// sweepMailbox opens a native mailbox for uc's owner holding one plaintext delivery.
+func sweepMailbox(t *testing.T, uc userCtx, delivery string) *mailbox.Client {
+	t.Helper()
+	store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), mailbox.Owner{Issuer: "https://identity.example.test", Subject: uc.id, Mailbox: uc.id}, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, err := store.Import(context.Background(), mailbox.Receipt{Gateway: "maddy", Delivery: delivery, Sender: "bob@example.com", Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}}}, bytes.NewReader(sealRaw)); err != nil {
+		t.Fatal(err)
+	}
+	client, err := mailbox.NewClient(store, "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// Two of an owner's mailboxes swept at once each hold the key: the one that finishes
+// first does not free it while the other is still committing mail encrypted to it.
+func TestSealBacklogConcurrentMailboxesHoldKey(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	ctx := context.Background()
+	slow := &pausingMail{Client: sweepMailbox(t, uc, "slow"), paused: make(chan struct{}), resume: make(chan struct{})}
+	primary, extra := uc, uc
+	primary.mail, primary.mailbox, primary.primary = slow, uc.id, uc.store
+	fast := sweepMailbox(t, uc, "fast")
+	extra.mail, extra.mailbox, extra.primary = fast, "extra-1", uc.store
+	cache, _ := mailcache.New(t.TempDir())
+	done := make(chan error, 1)
+	go func() { done <- p.sealBacklog(ctx, primary, cache) }()
+	<-slow.paused
+	if err := p.sealBacklog(ctx, extra, cache); err != nil {
+		t.Fatal(err)
+	}
+	// The second sweep really ran (no skip behind the first) and committed under the key.
+	if refs, err := fast.MessagesAfter(ctx, 0, 1); err != nil || len(refs) != 1 {
+		t.Fatalf("fast mailbox: %v", err)
+	} else if raw, err := fast.GetRawMessage(ctx, refs[0].Folder, int(refs[0].ID)); err != nil || !isSealed(raw) {
+		close(slow.resume)
+		<-done
+		t.Fatalf("the second mailbox's sweep did not run beside the first: %v", err)
+	}
+	if _, err := p.users.ClearPGPIdentity(uc.id, nil); !errors.Is(err, users.ErrIncomingEncryptionPending) {
+		close(slow.resume)
+		<-done
+		t.Fatalf("key deleted while another sweep was committing: %v", err)
+	}
+	close(slow.resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.users.ClearPGPIdentity(uc.id, nil); err != nil {
+		t.Fatalf("key still fenced after every sweep ended: %v", err)
+	}
+}
+
+// A file or IMAP import (Client.ImportMessage, no receiving fence) holds the owner's key
+// from the seal's lookup through the mailbox commit: replacement fails in between, and
+// succeeds once the message is stored.
+func TestImportFencesKeyReplacement(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	if err := p.users.LinkSSOIssuer(issuer, uc.id, "alice-sub", "alice", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	defer mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore))()
+	midCommit := errors.New("pool check not reached")
+	mailbox.SetPoolCheck(func(context.Context, mailbox.Owner, int64) error {
+		// Runs in append after the seal and before the commit.
+		_, midCommit = p.users.ClearPGPIdentity(uc.id, nil)
+		return nil
+	})
+	defer mailbox.SetPoolCheck(nil)
+	store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), mailbox.Owner{Issuer: issuer, Subject: "alice-sub", Mailbox: uc.id}, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	client, err := mailbox.NewClient(store, "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := client.ImportMessage(ctx, "INBOX", sealRaw, mailbox.ImportMeta{}); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(midCommit, users.ErrIncomingEncryptionPending) {
+		t.Fatalf("key replaced between the owner lookup and the import commit: %v", midCommit)
+	}
+	refs, err := client.MessagesAfter(ctx, 0, 10)
+	if err != nil || len(refs) != 1 {
+		t.Fatalf("import not stored: %v", err)
+	}
+	if raw, err := client.GetRawMessage(ctx, refs[0].Folder, int(refs[0].ID)); err != nil || !isSealed(raw) {
+		t.Fatalf("import not sealed: %v", err)
+	}
+	mailbox.SetPoolCheck(nil)
+	if _, err := p.users.ClearPGPIdentity(uc.id, nil); err != nil {
+		t.Fatalf("key still fenced after the import committed: %v", err)
+	}
+}
+
+// A cursor left by a mailbox with another source (recreated or restored, so IDs repeat)
+// is reset before its owed cleanup: an unrelated message with the reused ID keeps its
+// decision subject.
+func TestSealBacklogMismatchedCursorSkipsPending(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	uc.mail, uc.mailbox, uc.primary = sweepMailbox(t, uc, "c"), uc.id, uc.store
+	const reused = "999"
+	if err := uc.store.AddDecision(state.Decision{MessageID: reused, Sender: "carol@example.com", Subject: "unrelated-subject", Label: "Primary", Status: "classified"}); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := json.Marshal(backlogCursor{Source: "an-earlier-mailbox", After: 0, Pending: 999})
+	path := filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.mailbox+".json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache, _ := mailcache.New(t.TempDir())
+	if err := p.sealBacklog(context.Background(), uc, cache); err != nil {
+		t.Fatal(err)
+	}
+	decisions, err := uc.store.DecisionsStrict(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range decisions {
+		if d.MessageID == reused && d.Subject != "unrelated-subject" {
+			t.Fatalf("a stale cursor redacted another mailbox's message: %q", d.Subject)
+		}
 	}
 }

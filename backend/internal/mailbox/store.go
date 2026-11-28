@@ -417,7 +417,11 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// Received and imported mail is sealed before anything is written; digest stays
 	// the received bytes' so exact replays and import duplicates still match.
 	if gateway != "" || imported != nil {
-		if raw, err = s.sealIncoming(ctx, raw); err != nil {
+		var release func()
+		raw, release, err = s.sealIncoming(ctx, raw)
+		// Held through the commit below: the key cannot change before the message lands.
+		defer release()
+		if err != nil {
 			return 0, err
 		}
 	}
