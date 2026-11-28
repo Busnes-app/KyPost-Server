@@ -385,6 +385,10 @@ func TestBorrowScopingIsBounded(t *testing.T) {
 	db := sql.OpenDB(pgdialect.NewConnector(p, true, ""))
 	db.SetMaxIdleConns(0)
 	t.Cleanup(func() { _ = db.Close() })
+	// Freeze only once the connection is back in the pool, its release reset done.
+	for p.Stat().IdleConns() != 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
 	relay.Freeze()
 	t.Cleanup(relay.Thaw)
 	done := make(chan error, 1)
