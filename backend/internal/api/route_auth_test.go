@@ -125,7 +125,9 @@ var markerRequiresCall = map[string][]string{
 	// The whole credential is a signed token presented in the request — in the
 	// URL for pickup/QR, in the body for native device registration (mints the
 	// device) and native sign-on (mints a pairing token, precedes any session).
-	"withTokenAuth": {"validatePairingToken", "consumeQRToken", "decodeAndVerifyPairingToken", "verifyNativeSignOnToken", "verifySyncEvent"},
+	"withTokenAuth": {"validatePairingToken", "consumeQRToken", "decodeAndVerifyPairingToken", "verifyNativeSignOnToken", "verifySyncEvent",
+		// The SES feedback endpoint: the SNS message signature (sesfeedback.Verifier).
+		"VerifySNS"},
 	// Inspects the session itself and answers differently when anonymous.
 	"withSelfAuth": {"currentUser"},
 }

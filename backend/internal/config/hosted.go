@@ -1,0 +1,55 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+)
+
+// hostedIssuerHosts are the only issuers a hosted build serves (ky-kubernetes
+// docs/HOSTED-BUILD.md): production and the qualification cell. Exact hosts, no suffixes.
+var hostedIssuerHosts = []string{"id.zentri.me", "id.staging.zentri.me"}
+
+// hostedIssuer refuses anything but exactly https://<a hosted issuer host>.
+func hostedIssuer(issuer string) error {
+	u, err := url.Parse(issuer)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || (u.Path != "" && u.Path != "/") ||
+		u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || u.Opaque != "" ||
+		!slices.Contains(hostedIssuerHosts, strings.ToLower(u.Hostname())) {
+		return fmt.Errorf("this is a hosted build: the issuer must be https://%s, got %q",
+			strings.Join(hostedIssuerHosts, " or https://"), issuer)
+	}
+	return nil
+}
+
+// CheckBuildIssuer is the issuer check of a build that opens multi mode: the hosted issuers
+// in the hosted build, .test in the end-to-end test build (CheckTestIssuer).
+func CheckBuildIssuer(issuer string) error {
+	if HostedBuild {
+		return hostedIssuer(issuer)
+	}
+	return CheckTestIssuer(issuer)
+}
+
+// hostedCommands are what a hosted build runs besides the server modes (flags only): the
+// multi-aware receiving family, the replica handshake and the entrypoint's native migration.
+// The others (setup wizard, backup verbs, migrate-to-postgres) act on a single-tenant install.
+var hostedCommands = []string{"receiving", "accept-replica-config", "migrate-native"}
+
+// HostedCommand refuses, in a hosted build, every command outside hostedCommands and every
+// KYPOST_TENANCY but exactly multi (unset included), before any single-tenant default.
+func HostedCommand(args []string) error {
+	if !HostedBuild {
+		return nil
+	}
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") && !slices.Contains(hostedCommands, args[0]) {
+		return fmt.Errorf("%s: not available in this hosted build", args[0])
+	}
+	if os.Getenv("KYPOST_TENANCY") != TenancyMulti {
+		return errors.New("this is a hosted build: KYPOST_TENANCY=multi is required")
+	}
+	return nil
+}

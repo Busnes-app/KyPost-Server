@@ -253,6 +253,60 @@ CREATE TABLE IF NOT EXISTS send_ledger (
 );
 CREATE INDEX IF NOT EXISTS send_ledger_user ON send_ledger(user_id, at);
 
+-- SES bounce and complaint feedback; used only in the install-wide state.db.
+-- See ses_feedback.go.
+CREATE TABLE IF NOT EXISTS ses_messages (
+	message_id   TEXT PRIMARY KEY,
+	user_id      TEXT NOT NULL,
+	org_id       TEXT NOT NULL DEFAULT '',
+	at           INTEGER NOT NULL,
+	recipients   INTEGER NOT NULL,
+	-- 0 once a staff lift restarts that breaker's rates: account, org, cell
+	counted      INTEGER NOT NULL DEFAULT 1,
+	org_counted  INTEGER NOT NULL DEFAULT 1,
+	cell_counted INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS ses_messages_user ON ses_messages(user_id, at);
+CREATE INDEX IF NOT EXISTS ses_messages_org ON ses_messages(org_id, at);
+CREATE INDEX IF NOT EXISTS ses_messages_at ON ses_messages(at);
+CREATE TABLE IF NOT EXISTS ses_events (
+	id         TEXT PRIMARY KEY,
+	user_id    TEXT NOT NULL,
+	message_id TEXT NOT NULL,
+	kind       TEXT NOT NULL,
+	address    TEXT NOT NULL DEFAULT '', -- lowercased; counts distinct complainants
+	at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ses_events_message ON ses_events(message_id);
+CREATE INDEX IF NOT EXISTS ses_events_user ON ses_events(user_id, at);
+CREATE INDEX IF NOT EXISTS ses_events_at ON ses_events(at);
+CREATE TABLE IF NOT EXISTS ses_suppressions (
+	user_id TEXT NOT NULL,
+	address TEXT NOT NULL,
+	reason  TEXT NOT NULL,
+	at      INTEGER NOT NULL,
+	PRIMARY KEY (user_id, address)
+);
+CREATE TABLE IF NOT EXISTS ses_pending (
+	id         TEXT PRIMARY KEY,
+	message_id TEXT NOT NULL,
+	kind       TEXT NOT NULL,
+	address    TEXT NOT NULL,
+	at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ses_pending_message ON ses_pending(message_id);
+CREATE INDEX IF NOT EXISTS ses_pending_at ON ses_pending(at);
+CREATE INDEX IF NOT EXISTS ses_suppressions_at ON ses_suppressions(at);
+CREATE TABLE IF NOT EXISTS ses_pauses (
+	user_id   TEXT PRIMARY KEY, -- an account, org:<id> or cell
+	paused    INTEGER NOT NULL,
+	at        INTEGER NOT NULL,
+	lifted_at INTEGER NOT NULL,
+	lifts     INTEGER NOT NULL DEFAULT 0,
+	reason    TEXT NOT NULL,
+	lifted_by TEXT NOT NULL
+);
+
 -- Snoozed mail, keyed by RFC 5322 Message-ID because a move renumbers an IMAP
 -- UID. woken_at=0 means still snoozed; once woken, inbox_id is the message's
 -- id in INBOX and the row pins it to the top of the inbox. See snoozes.go.

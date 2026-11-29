@@ -43,21 +43,51 @@ func IncomingPublicKey(u users.User, devices func() (*state.Store, error)) (stri
 // RSA). Its mail is kept as received until the backlog sweep seals it.
 var errNoIncomingKey = errors.New("no usable key to encrypt incoming mail to")
 
-// sealTo returns raw encrypted to u's incoming key, or nil when raw is already
-// PGP-encrypted and stays as it is.
-func sealTo(u users.User, raw []byte, devices func() (*state.Store, error)) ([]byte, error) {
-	if usableIncomingKey(u) != nil {
+// sealTo returns raw encrypted to u's incoming key and every member's, or nil when raw is
+// already PGP-encrypted and stays as it is. With no usable key among them it is
+// errNoIncomingKey. One OpenPGP message cannot mix key versions: when the preferred keys
+// differ, each recipient uses whichever of its keys has the version of the first
+// recipient's stored key (the owner's, when the owner can read), and a member with neither
+// is left out, so no member's key can block the others' mail.
+func sealTo(u users.User, raw []byte, devices func(id string) func() (*state.Store, error), members []users.User) ([]byte, error) {
+	recipients := members
+	if usableIncomingKey(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
+		recipients = append([]users.User{u}, members...)
+	}
+	if len(recipients) == 0 {
 		return nil, errNoIncomingKey
 	}
 	if parsed, err := imapadapter.ParseRawContent(raw); err == nil && parsed.Content.PGPEncrypted {
 		return nil, nil
 	}
-	key, err := IncomingPublicKey(u, devices)
-	if err != nil {
-		return nil, err
+	keys := make([]string, 0, len(recipients))
+	versions := map[int]bool{}
+	for _, r := range recipients {
+		key, err := IncomingPublicKey(r, devices(r.ID))
+		if err != nil {
+			return nil, err
+		}
+		if len(recipients) > 1 && !pgpmail.EncryptsStrongly(key) {
+			key = r.PGPPublicKey // every recipient's stored key encrypts (checked above)
+		}
+		keys = append(keys, key)
+		versions[pgpmail.KeyVersion(key)] = true
 	}
-	sealed, err := pgpmail.EncryptStoredMIME(raw, key)
-	if errors.Is(err, pgpmail.ErrWeakRSAKey) {
+	if len(versions) > 1 {
+		want := pgpmail.KeyVersion(recipients[0].PGPPublicKey)
+		preferred := keys
+		keys = nil
+		for i, r := range recipients {
+			switch {
+			case pgpmail.KeyVersion(preferred[i]) == want:
+				keys = append(keys, preferred[i])
+			case pgpmail.KeyVersion(r.PGPPublicKey) == want:
+				keys = append(keys, r.PGPPublicKey)
+			}
+		}
+	}
+	sealed, err := pgpmail.EncryptStoredMIME(raw, keys[0], keys[1:]...)
+	if errors.Is(err, pgpmail.ErrWeakRSAKey) && len(keys) == 1 {
 		return nil, errNoIncomingKey
 	}
 	if err != nil {
@@ -70,7 +100,9 @@ func sealTo(u users.User, raw []byte, devices func() (*state.Store, error)) ([]b
 // "Incoming mail encryption"): mail for an account with a usable key is encrypted to it
 // before it is stored. global holds the admin policy; off stores mail as received. The
 // owner's key is read under its incoming key hold, which the store keeps until the commit.
-func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store) mailbox.Seal {
+// members lists a shared mailbox's members besides its owner (multi mode; nil otherwise):
+// the mail is encrypted to every member with a usable key as well (shared-mailbox fan-out).
+func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, members func(ctx context.Context, mailbox string) ([]string, error)) mailbox.Seal {
 	return func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, func(), error) {
 		if global != nil && global.IncomingEncryptionOff() {
 			return raw, func() {}, nil
@@ -84,19 +116,34 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store) m
 				return nil, nil, fmt.Errorf("incoming encryption cannot read the mailbox owner: %w", err)
 			}
 		}
+		// Members first, each under its own short hold, before the owner's hold is taken: a
+		// delivery never waits for a hold while it keeps one, so concurrent deliveries
+		// cannot fill the hold pool with owner holds and wait on each other.
+		var shared []users.User
+		if members != nil {
+			var err error
+			if shared, err = memberKeys(ctx, accounts, u, owner.Mailbox, members); err != nil {
+				return nil, nil, err
+			}
+		}
 		// The lookup above only names the account; its key is read under the hold.
 		u, release, err := accounts.HoldIncomingKey(ctx, u.ID)
 		if err != nil {
 			return nil, nil, fmt.Errorf("incoming encryption cannot hold the owner's key: %w", err)
 		}
-		var devices *state.Store
-		sealed, err := sealTo(u, raw, func() (*state.Store, error) {
-			st, err := state.OpenReadOnly(config.UserDir(stateDir, u.ID))
-			devices = st
-			return st, err
-		})
-		if devices != nil {
-			_ = devices.Close()
+		var opened []*state.Store
+		devices := func(id string) func() (*state.Store, error) {
+			return func() (*state.Store, error) {
+				st, err := state.OpenReadOnly(config.UserDir(stateDir, id))
+				if st != nil {
+					opened = append(opened, st)
+				}
+				return st, err
+			}
+		}
+		sealed, err := sealTo(u, raw, devices, shared)
+		for _, st := range opened {
+			_ = st.Close()
 		}
 		if sealed == nil && (err == nil || errors.Is(err, errNoIncomingKey)) {
 			return raw, release, nil
@@ -107,6 +154,37 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store) m
 		}
 		return sealed, release, nil
 	}
+}
+
+// memberKeys reads the shared mailbox's members as they are under each one's own incoming
+// key hold, taken and ended in turn before the owner's, so a delivery holds one key at a
+// time while it waits (the hold pool is 32 sessions in table mode). Like an edge copy, the
+// message is pinned to the keys read here. A deleted member, one of another org or one
+// without a key that encrypts (its v4 key, the mixed-version fallback, must) is left out:
+// they read nothing new until they have one and a member re-grants it.
+func memberKeys(ctx context.Context, accounts *users.Store, owner users.User, mailboxID string, members func(context.Context, string) ([]string, error)) ([]users.User, error) {
+	ids, err := members(ctx, mailboxID)
+	if err != nil {
+		return nil, fmt.Errorf("incoming encryption cannot read the mailbox members: %w", err)
+	}
+	var out []users.User
+	for _, id := range ids {
+		if id == owner.ID {
+			continue
+		}
+		m, release, err := accounts.HoldIncomingKey(ctx, id)
+		if errors.Is(err, users.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("incoming encryption cannot hold a member's key: %w", err)
+		}
+		release()
+		if m.OrgID == owner.OrgID && usableIncomingKey(m) == nil && pgpmail.EncryptsStrongly(m.PGPPublicKey) {
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 // backlogBatch bounds one tick's sweep. ponytail: a fixed count, not bytes; a backlog of
@@ -191,7 +269,9 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	if err != nil || len(refs) == 0 {
 		return err
 	}
-	devices := func() (*state.Store, error) { return uc.primary, nil }
+	devices := func(string) func() (*state.Store, error) {
+		return func() (*state.Store, error) { return uc.primary, nil }
+	}
 	cleared := false
 	for _, ref := range refs {
 		raw, err := mail.GetRawMessage(ctx, ref.Folder, int(ref.ID))
@@ -203,7 +283,7 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 		if err != nil {
 			return err
 		}
-		sealed, err := sealTo(u, raw, devices)
+		sealed, err := sealTo(u, raw, devices, nil)
 		if errors.Is(err, errNoIncomingKey) {
 			break // resume when there is a usable key
 		}

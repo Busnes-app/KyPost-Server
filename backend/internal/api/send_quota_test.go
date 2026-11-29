@@ -91,7 +91,7 @@ func TestSendQuotaHoldsThenReturnsScheduledSend(t *testing.T) {
 	at := sendTime()
 	id := f.schedule(t, at, nil)
 	setSendQuota(f.srv, 1, 100)
-	if _, err := f.srv.chargeSend(context.Background(), "earlier", f.userID, 1, time.Now()); err != nil {
+	if _, err := f.srv.chargeSend(context.Background(), "earlier", f.userID, []string{"r@example.org"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -162,7 +162,7 @@ func TestSendQuotaSkipsRefusedSend(t *testing.T) {
 			t.Fatalf("keyless refusal: %d %s", rec.Code, rec.Body)
 		}
 	}
-	if _, err := srv.chargeSend(context.Background(), "after", userID, 1, time.Now()); err != nil {
+	if _, err := srv.chargeSend(context.Background(), "after", userID, []string{"r@example.org"}, time.Now()); err != nil {
 		t.Fatal("refusals were charged:", err)
 	}
 }

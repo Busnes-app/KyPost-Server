@@ -34,7 +34,9 @@ var tableClass = map[string]map[string]string{
 	"state": {
 		"meta": platform, "backup_audit": platform,
 		"agent_tokens": derived, "scheduled_sends": derived, "send_ledger": derived,
-		"processed": derived, "decisions": derived, "notifications": derived, "native_devices": derived,
+		"ses_messages": derived, "ses_events": derived, "ses_suppressions": derived, "ses_pauses": derived,
+		"ses_pending": platform, // unmapped feedback, no account yet; expires within an hour
+		"processed":   derived, "decisions": derived, "notifications": derived, "native_devices": derived,
 		"pull_notifications": derived, "deferrals": derived, "sorter_predictions": derived,
 		"sorter_corrections": derived, "snoozes": derived, "ooo_messages": derived, "ooo_senders": derived,
 		// The replica tables (#677).
@@ -66,7 +68,7 @@ var tableClass = map[string]map[string]string{
 		"orgs": platform, "foreign_orgs": platform, "user_orgs": org, "subject_orgs": org, "receiving_gateways": platform,
 		"sender_blocks": platform, "sender_evidence": platform,
 		"org_purges": platform, "org_purge_members": platform, "address_tombstones": platform, "restore_reads": platform, "purged_mailboxes": platform,
-		"import_leases": derived, "retired_bindings": derived,
+		"import_leases": derived, "retired_bindings": derived, "mailbox_members": derived,
 		// Byte counts per org, like the orgs cache.
 		"org_storage": platform,
 	},

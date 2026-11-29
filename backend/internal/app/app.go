@@ -42,6 +42,10 @@ import (
 
 // Run dispatches the process mode and blocks until shutdown for long-running modes.
 func Run(args []string) error {
+	// Every way in, first: a hosted build has no single-tenant mode to fall back to.
+	if err := config.HostedCommand(args); err != nil {
+		return err
+	}
 	if len(args) > 0 && args[0] == "migrate-to-postgres" {
 		return runMigrateToPostgres(args[1:], os.Stdout)
 	}
@@ -228,8 +232,6 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	// Received, released and imported mail is sealed to its owner's key before storage.
-	defer mailbox.InstallSeal(processor.IncomingSeal(usersStore, paths.StateDir, store))()
 	// CheckEnv refused multi, so this only refuses a multi install started single (K1).
 	tenancyMode, staffOrg, _ := config.Tenancy()
 	if err := tenancy.Check(context.Background(), store, paths.StateDir, tenancyMode, staffOrg, func() (bool, error) {
@@ -265,6 +267,9 @@ func Run(args []string) error {
 		}
 		defer unplace()
 	}
+	// Received, released and imported mail is sealed to its owner's key, and a shared
+	// mailbox's to every member's, before storage.
+	defer mailbox.InstallSeal(processor.IncomingSeal(usersStore, paths.StateDir, store, mailboxMembers(tenancyDB)))()
 	if !dbbackend.Postgres() {
 		// Deferred after the instance lock, so it runs first: the log is folded in while this
 		// process still holds the lock and after every worker has returned.
@@ -577,6 +582,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartVersionMonitor,
 			srv.StartScheduledSendSweeper,
 			srv.StartAgentTokenSweeper,
+			srv.StartSESSweeper,
 			srv.StartOrgPoller,
 			func(ctx context.Context) {
 				cleanCoordination(ctx, d.store, func(err error) {

@@ -435,12 +435,16 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   text, and logs never carry sender or subject. `mailbox.db` also runs with
   `secure_delete`, and the sweep checkpoints and truncates its WAL. Earlier
   backups keep whatever plaintext they hold.
-- **Extra mailboxes.** An extra native mailbox is sealed to its owner's key. The
-  owner is the mailbox's only member: KyPost has no multi-member shared mailboxes
-  ([NATIVE_ADDRESSING_V2.md](NATIVE_ADDRESSING_V2.md)). When they exist, each
-  message is to be encrypted to every current member's key. A new member gets
-  future mail, an existing member can re-grant the backlog, and members without a
-  key follow the rule above.
+- **Extra and shared mailboxes.** An extra native mailbox is sealed to its owner's key. In
+  multi-tenant mode an administrator can give it members, other accounts of the owner's org
+  (at most 20, `/api/admin/mailboxes/{id}/members`). Each new message is then encrypted once
+  to the owner and every member with a usable key, as one OpenPGP message with several
+  recipients (all v4 if their key versions differ). A new member gets future mail. A removed
+  member is left out of future mail, but mail they could already read stays readable to them;
+  no re-encryption can take that back. Members without a key are left out until they have one
+  and the backlog is re-granted. Still to come: members opening the mailbox, the client-side
+  backlog grant and "re-encrypt for current members", and the backlog sweep fanning out
+  ([design](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md)).
 - **Too large to encrypt.** OpenPGP armor grows a message by about a third, so a
   message near the 25 MiB limit can fit when received but not once sealed. Such a
   delivery is quarantined in the buffer and never stored in plaintext. An

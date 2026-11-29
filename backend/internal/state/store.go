@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -29,6 +30,10 @@ type Store struct {
 	db      *sql.DB
 	// unlocked, in tests, runs as a named lock's connection is about to be discarded.
 	unlocked func()
+	// sesCellEval is when SendRefusal last read the cell's SES rates (Unix seconds).
+	sesCellEval atomic.Int64
+	// sesSwept is when SweepSES last ran (Unix seconds).
+	sesSwept atomic.Int64
 }
 
 // Native notification delivery modes. "push" (the default) sends via the

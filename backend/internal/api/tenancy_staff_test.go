@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -110,6 +111,32 @@ func (fx *orgFixture) lastAudit() int64 {
 
 func userOf(_ *orgFixture, m orgMember) string { return m.ID }
 
+// pausedUserOf turns SES feedback on and pauses m's sending (3 hard bounces in 100).
+func pausedUserOf(fx *orgFixture, m orgMember) string {
+	suppressedUserOf(fx, m)
+	ctx, now := context.Background(), time.Now().Unix()
+	check(fx, fx.srv.globalStore.RecordSESMessage(ctx, "ses-"+m.ID, m.ID, "", 100, now))
+	for i := range 3 {
+		_, err := fx.srv.globalStore.RecordSESEvent(ctx, "sns-"+m.ID+":"+strconv.Itoa(i), m.ID, "ses-"+m.ID, state.SESHard, "r"+strconv.Itoa(i)+"@example.org", now)
+		check(fx, err)
+	}
+	_, _, err := fx.srv.globalStore.EvaluateSESPause(ctx, m.ID, "", now)
+	check(fx, err)
+	return m.ID
+}
+
+// suppressedUserOf turns SES feedback on and puts a complaint on m's suppression list.
+func suppressedUserOf(fx *orgFixture, m orgMember) string {
+	if fx.srv.sesVerifier == nil {
+		v, err := sesfeedback.NewVerifier("arn:aws:sns:eu-central-1:123456789012:ses-feedback", "kypost-cell-a")
+		check(fx, err)
+		fx.srv.sesVerifier = v
+	}
+	_, err := fx.srv.globalStore.RecordSESEvent(context.Background(), "sns-c-"+m.ID, m.ID, "", state.SESComplaint, "angry@example.org", time.Now().Unix())
+	check(fx, err)
+	return m.ID
+}
+
 func aliasOf(fx *orgFixture, m orgMember) string {
 	x, err := fx.srv.ssoLifecycle.AddNativeAlias(context.Background(), fx.srv.stateDir, m.extra, "alias-"+newID(fx)[:8]+"@example.test")
 	check(fx, err)
@@ -149,9 +176,13 @@ var staffCases = map[string]struct {
 	"POST /api/users/{id}/clear-mfa":                    {seed: userOf, missing: missingUUID},
 	"PUT /api/users/{id}/key-setup":                     {seed: userOf, missing: missingUUID, body: `{"required":false}`},
 	"PUT /api/users/{id}/send-quota":                    {seed: userOf, missing: missingUUID, body: `{"sendQuota":null}`},
+	"POST /api/users/{id}/send-pause/lift":              {seed: pausedUserOf, missing: missingUUID, body: `{}`},
+	"POST /api/users/{id}/suppressions/remove":          {seed: suppressedUserOf, missing: missingUUID, body: `{"address":"angry@example.org"}`},
 	"POST /api/admin/mailboxes":                         {seed: userOf, missing: missingUUID, body: `{"user":"{id}","address":"staff-made-{n}@example.test"}`},
 	"POST /api/admin/mailboxes/{id}/disable":            {seed: extraOf, missing: mailboxHeaderCase.missing, body: `{}`},
 	"POST /api/admin/mailboxes/{id}/enable":             {seed: disabledExtraOf, missing: mailboxHeaderCase.missing, body: `{}`},
+	"GET /api/admin/mailboxes/{id}/members":             {seed: extraOf, missing: mailboxHeaderCase.missing},
+	"POST /api/admin/mailboxes/{id}/members":            {seed: extraOf, missing: mailboxHeaderCase.missing, body: `{"members":[]}`},
 	"POST /api/admin/mail-addresses":                    {seed: extraOf, missing: mailboxHeaderCase.missing, body: `{"mailbox":"{id}","address":"staff-alias-{n}@example.test"}`},
 	"DELETE /api/admin/mail-addresses/{address}":        {seed: aliasOf, missing: "never-issued@example.test", body: `{}`},
 	"POST /api/admin/mail-addresses/{address}/reassign": {seed: reservedAliasOf, missing: "never-issued@example.test", body: `{"mailbox":"{other}"}`},

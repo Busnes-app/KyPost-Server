@@ -140,8 +140,8 @@ func EncryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 // EncryptStoredMIME preserves the complete original RFC 5322 bytes inside the
 // encrypted MIME entity, including trace headers and sender signatures. It
 // does not sign on behalf of the original sender.
-func EncryptStoredMIME(plaintext []byte, publicKey string) ([]byte, error) {
-	return encryptMIME(plaintext, []string{publicKey}, nil, true)
+func EncryptStoredMIME(plaintext []byte, publicKey string, more ...string) ([]byte, error) {
+	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true)
 }
 
 func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Identity, preserveOriginal bool) ([]byte, error) {

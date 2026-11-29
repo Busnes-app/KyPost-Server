@@ -44,6 +44,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
+	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/suitepair"
@@ -216,6 +217,7 @@ type Server struct {
 	imapListSlots    chan struct{}
 	deviceLockout    *failureLockout
 	wkdLimiter       *keyedLimiter
+	sesLimiter       *keyedLimiter // POST /api/ses/sns, per client IP
 	// accountWriteLimiter meters MUTATING withAuth requests per account. Every
 	// such request is at least one whole-file users.json marshal + fsync under
 	// a global cross-process lock that every authenticated request also reads
@@ -304,6 +306,8 @@ type Server struct {
 	// rooted at the same state directory.
 	classifier  *classifier.HTTPClient
 	globalStore *state.Store
+	// sesVerifier is non-nil when SES feedback is on (KYPOST_SES_SNS_TOPIC_ARN).
+	sesVerifier *sesfeedback.Verifier
 	// shared is globalStore when this server is a PostgreSQL replica (UseSharedState): the
 	// security state every replica shares lives there. nil keeps it in memory.
 	shared *state.Store
@@ -534,6 +538,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		imapListSlots:            make(chan struct{}, maxIMAPListings),
 		deviceLockout:            newFailureLockout(deviceMaxFailures, deviceLockoutFor),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),
+		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
 		peopleLimiter:            newKeyedLimiter(30, 2),
 		kydriveLimiter:           newKeyedLimiter(kydriveBurst, kydriveRefillPerSec),
@@ -568,6 +573,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		nativeDomains:            sso.NewNativeDomainStore(configDir),
 		ssoLifecycle:             sso.NewLifecycleStore(configDir),
 	}
+	// CheckEnv refused a bad topic or configuration set at startup; nil keeps feedback off.
+	s.sesVerifier, _ = config.SESVerifier()
 	s.ssoLifecycle.Purged = s.mailboxPurged
 	if globalStore != nil {
 		bc, err := config.LoadBackupConfig()
@@ -716,6 +723,8 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/mailboxes", s.withOrgAdmin(withActionDigest(s.handleNativeMailboxes)))
 	mux.HandleFunc("POST /api/admin/mailboxes/{id}/disable", s.withOrgAdmin(withActionDigest(s.handleNativeMailboxDisable)))
 	mux.HandleFunc("POST /api/admin/mailboxes/{id}/enable", s.withOrgAdmin(withActionDigest(s.handleNativeMailboxEnable)))
+	mux.HandleFunc("GET /api/admin/mailboxes/{id}/members", s.withOrgAdmin(s.handleMailboxMembers))
+	mux.HandleFunc("POST /api/admin/mailboxes/{id}/members", s.withOrgAdmin(withActionDigest(s.handleMailboxMembers)))
 	mux.HandleFunc("GET /api/admin/receiving/quarantine", s.withPlatformAdmin(s.handleQuarantineList))
 	mux.HandleFunc("GET /api/admin/receiving/cloudflare", s.withPlatformAdmin(s.handleCloudflareReceivingStatus))
 	mux.HandleFunc("GET /api/admin/receiving/blocks", s.withPlatformAdmin(s.handleSenderBlocksList))
@@ -806,6 +815,14 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/users/{id}/clear-mfa", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUsersClearMFA))))
 	mux.HandleFunc("PUT /api/users/{id}/key-setup", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserKeySetup))))
 	mux.HandleFunc("PUT /api/users/{id}/send-quota", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserSendQuota))))
+	mux.HandleFunc("POST /api/users/{id}/send-pause/lift", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleSendPauseLift))))
+	mux.HandleFunc("POST /api/users/{id}/suppressions/remove", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserSuppressionRemove))))
+	mux.HandleFunc("GET /api/admin/send-pauses", s.withPlatformAdmin(s.handleSendPauses))
+	mux.HandleFunc("POST /api/admin/send-pauses/lift", s.withPlatformAdmin(withActionDigest(s.withAdminStepUp(s.handleBreakerLift))))
+	mux.HandleFunc("GET /api/send/suppressions", s.withAuth(s.handleOwnSuppressions))
+	mux.HandleFunc("DELETE /api/send/suppressions/{address}", s.withAuth(s.withSameOrigin(s.handleOwnSuppressionRemove)))
+	// SNS signs the body; the verifier checks it before anything else.
+	mux.HandleFunc("POST /api/ses/sns", withTokenAuth(s.withSESRateLimit(s.handleSESNotification)))
 	mux.HandleFunc("GET /api/users/{id}/imap-config", s.withRefusedAdmin(s.handleAdminUserIMAPConfig))
 	mux.HandleFunc("PUT /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))
 	mux.HandleFunc("DELETE /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))

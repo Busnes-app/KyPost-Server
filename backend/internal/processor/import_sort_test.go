@@ -62,7 +62,7 @@ func importSortFixture(t *testing.T) (*Poller, userCtx, mailbox.Owner, *mailbox.
 	}))
 	t.Cleanup(llm.Close)
 	p.classifier = classifier.NewHTTPClient(llm.URL, "", "", "", time.Second)
-	t.Cleanup(mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore)))
+	t.Cleanup(mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore, nil)))
 	t.Cleanup(mailbox.InstallSorter(p.SortIncoming))
 	dir := filepath.Join(t.TempDir(), "mailbox")
 	store, err := mailbox.Open(dir, owner, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100})

@@ -78,40 +78,57 @@ type domainRelayFile struct {
 // caller must authorize the current mailbox/address and persist the outbox job
 // before calling. ALLOW_INSECURE_SMTP never weakens this profile.
 func (c DomainRelay) Deliver(from string, recipients []string, msg []byte) error {
+	_, err := c.DeliverID(from, recipients, msg)
+	return err
+}
+
+// DeliverID is Deliver that also returns the relay's message ID from its 250
+// answer (SES's, for bounce and complaint mapping), or "" when there is none.
+// Direct mode has no relay and returns "".
+func (c DomainRelay) DeliverID(from string, recipients []string, msg []byte) (string, error) {
 	if err := c.Validate(); err != nil {
-		return err
+		return "", err
 	}
 	if err := validateSMTPEnvelope(from, recipients); err != nil {
-		return err
+		return "", err
 	}
 	_, domain, _ := strings.Cut(from, "@")
 	if !c.Sends(strings.ToLower(domain)) || len(recipients) == 0 {
-		return errors.New("domain relay sender or recipients refused; authorize the mailbox address in the configured domain")
+		return "", errors.New("domain relay sender or recipients refused; authorize the mailbox address in the configured domain")
 	}
 	normalized, err := NormalizeSMTPMessage(msg)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if c.Mode == "direct" {
 		// Never send direct mail unsigned: a missing or broken key is a definite
 		// refusal before any DNS or dial, which the outbox retries.
 		signed, err := c.dkimSign(strings.ToLower(domain), normalized)
 		if err != nil {
-			return domainRelaySubmissionError{cause: directRefusal(451)}
+			return "", domainRelaySubmissionError{cause: directRefusal(451)}
 		}
 		send := c.directDeliver
 		if directTestTransport != nil {
 			send = directTestTransport
 		}
 		if err := send(from, recipients, signed); err != nil {
-			return domainRelaySubmissionError{cause: err}
+			return "", domainRelaySubmissionError{cause: err}
 		}
-		return nil
+		return "", nil
 	}
-	if err := smtpSendWithImplicitTLS(relayDial, c.Host, c.Port, c.Username, c.Password, from, recipients, normalized, 45*time.Second, true); err != nil {
-		return domainRelaySubmissionError{cause: err}
+	if relayTestTransport != nil {
+		return relayTestTransport(from, recipients, normalized)
 	}
-	return nil
+	var id string
+	err = withImplicitTLSSMTP(context.Background(), relayDial, c.Host, c.Port, c.Username, c.Password, 45*time.Second, true, func(client *smtp.Client) error {
+		var err error
+		id, err = writeSMTPMessageReply(client, from, recipients, normalized)
+		return err
+	})
+	if err != nil {
+		return id, domainRelaySubmissionError{cause: err}
+	}
+	return id, nil
 }
 
 // Check authenticates the saved relay without sending an envelope or message.

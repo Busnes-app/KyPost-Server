@@ -500,9 +500,9 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	case reason != "":
 		return state.ScheduledReturning, reason
 	}
-	recipients := 0
+	var recipients []string
 	for _, d := range j.Job.Deliveries {
-		recipients += len(d.Recipients)
+		recipients = append(recipients, d.Recipients...)
 	}
 	current, err := s.globalStore.ScheduledNow(ctx, now())
 	if err != nil {
@@ -512,7 +512,7 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	case errors.Is(err, state.ErrSendQuota):
 		s.logger.Warn("sending quota reached", "user_id", j.UserID, "correlation_id", j.ID)
 		return retry, reasonQuota
-	case errors.Is(err, state.ErrSendTooLarge):
+	case errors.Is(err, state.ErrSendTooLarge), errors.Is(err, state.ErrSendPaused), errors.As(err, new(*state.SuppressedError)):
 		return state.ScheduledReturning, err.Error()
 	case errors.Is(err, tenancy.ErrNotServed):
 		return retry, reasonHeld

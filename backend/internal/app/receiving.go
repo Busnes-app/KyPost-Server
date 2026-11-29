@@ -560,8 +560,19 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 		r.policy = st
 	}
 	// Every import below seals mail for owners with a usable key before it is stored.
-	r.unseal = mailbox.InstallSeal(processor.IncomingSeal(r.accounts, r.stateDir, r.policy))
+	r.unseal = mailbox.InstallSeal(processor.IncomingSeal(r.accounts, r.stateDir, r.policy, mailboxMembers(r.tenancy)))
 	return r, nil
+}
+
+// mailboxMembers is the seal's member lookup: multi mode's mailbox_members, none in single
+// mode, whose mailboxes have one member (shared-mailbox fan-out design).
+func mailboxMembers(db *sql.DB) func(context.Context, string) ([]string, error) {
+	if db == nil {
+		return nil
+	}
+	return func(ctx context.Context, mailbox string) ([]string, error) {
+		return tenancy.MailboxMembers(ctx, db, mailbox)
+	}
 }
 
 // verifyDomains freshly proves each distinct recipient domain. A delivery to
