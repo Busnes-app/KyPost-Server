@@ -467,3 +467,17 @@ func TestSESRetentionSweepsQuietAccounts(t *testing.T) {
 		t.Fatalf("quiet account kept %d events and %d entries", events, entries)
 	}
 }
+
+// A held event that never gets its mapping is deleted after its hour by the
+// next recorded send, even when no other event is ever held.
+func TestSESRetentionSweepsPending(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	if err := s.HoldSESEvent(ctx, "n:0", "never-mapped", SESHard, "held@example.org", sesNow); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.RecordSESMessage(ctx, "other", "busy", "", 1, sesNow+sesPendingHold)
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM ses_pending`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d held rows past their hour (%v)", n, err)
+	}
+}
