@@ -175,8 +175,9 @@ migration:
   account, and refuses every send path in `chargeSend`. The refusal is `403`: "Sending is
   paused for this account because too much of its mail bounced or was reported as spam. Staff
   will review it; receiving mail is not affected." Out-of-office replies stop too. Receiving,
-  reading and everything else go on. Native relay retries of messages admitted before the
-  pause still finish; they were charged and checked when admitted.
+  reading and everything else go on. A native outbox retry rechecks before it submits: a paused account's queued
+  job is held and sent after the lift; a delivery whose recipient was suppressed since admission
+  is quarantined, never sent.
 - **Staff review**: `GET /api/admin/send-pauses` lists paused accounts with their reason
   (platform admin). `POST /api/users/{id}/send-pause/lift` lifts one. It is org-bound, needs
   step-up and the action digest, and is audited like the send-quota route next to it. The
