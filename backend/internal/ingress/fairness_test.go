@@ -207,6 +207,24 @@ func TestBufferFairnessBackfillsFrozenBindings(t *testing.T) {
 	if err := s.Accept(ctx, "g", "old-raw", "", strings.NewReader(strings.Repeat("r", 400))); err != nil {
 		t.Fatal(err)
 	}
+	if got, err := s.Complete(ctx, "g", "old-raw", map[string]Done{"a1": Retired}); err != nil || got != "quarantined" {
+		t.Fatalf("legacy quarantine: state=%q err=%v", got, err)
+	}
+	if !s.postgres {
+		if _, err := s.db.Exec("DROP TABLE delivery_orgs"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, limits := filepath.Dir(s.path), s.limits
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	s, err = OpenExisting(dir, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
 	if err := s.SetTenancy(ctx, func(context.Context, string, string) (string, error) { return "", nil }); err == nil {
 		t.Fatal("enabled fairness without being able to attribute a frozen binding")
 	}
