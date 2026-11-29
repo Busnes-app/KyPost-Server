@@ -113,8 +113,12 @@ func (s *Store) holdIncomingKeyTable(ctx context.Context, id string) (User, func
 	return f.Users[0], release, nil
 }
 
-// holdPools holds one pool of hold sessions per schema. A hold keeps its connection until
-// release, so it must never come from the store's own pool of four.
+// holdPools holds one handle of hold sessions per schema, over the process's shared pool
+// (dbbackend.Pool). A hold keeps its connection until release, outside the transaction and
+// fence budgets. ponytail: holds are not counted against the pool budget yet, because the
+// single-tenant import holds one key per recipient until its commit and a bounded budget
+// would stall a many-recipient delivery; the multi-mode edge holds one at a time (#781).
+// Counting them, or a revision check at commit instead, is the follow-up (KyPost H6).
 var holdPools struct {
 	sync.Mutex
 	bySchema map[string]*sql.DB

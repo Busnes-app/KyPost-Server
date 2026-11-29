@@ -142,7 +142,7 @@ func TestFenceWriterNotStarvedByReaders(t *testing.T) {
 	}
 	fencePools.Lock()
 	slots := fencePools.slots
-	fencePools.slots = make(chan struct{}, 8)
+	fencePools.slots = dbbackend.NewSlots(8)
 	fencePools.Unlock()
 	t.Cleanup(func() { fencePools.Lock(); fencePools.slots = slots; fencePools.Unlock() })
 	name := vol.FenceNativeDomains

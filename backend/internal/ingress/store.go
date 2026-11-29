@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -101,6 +102,9 @@ type Store struct {
 	path          string
 	physicalLimit int64
 	postgres      bool
+	// Multi mode only (SetTenancy): each binding's org, and the last expiry pass.
+	orgOf     func(ctx context.Context, issuer, subject string) (string, error)
+	expiredAt atomic.Int64
 }
 
 const schema = `
@@ -108,6 +112,14 @@ CREATE TABLE IF NOT EXISTS limits (id INTEGER PRIMARY KEY CHECK(id=1), message_b
 CREATE TABLE IF NOT EXISTS routes (address TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation INTEGER NOT NULL, active INTEGER NOT NULL, valid_until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS deliveries (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, created INTEGER NOT NULL, digest TEXT NOT NULL DEFAULT '', raw BLOB, state TEXT NOT NULL DEFAULT 'staged', lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(gateway,id));
 CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, address TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(gateway,id,address), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
+`
+
+// orgsSchema is multi mode's per-org fairness (KyPost H8): the orgs a delivery is bound to,
+// so each org's share of the buffer can be counted, and the tombstone age index the expiry
+// pass deletes by. Single mode never writes them. SQLite adds them after the archive
+// migration (SetTenancy); pgSchema has them.
+const orgsSchema = `CREATE TABLE IF NOT EXISTS delivery_orgs (gateway TEXT NOT NULL, id TEXT NOT NULL, org TEXT NOT NULL, PRIMARY KEY(gateway,id,org), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);
 `
 
 // Acknowledged, released and discarded deliveries become tombstones outside
@@ -518,9 +530,11 @@ func (s *Store) Bind(ctx context.Context, gateway, deliveryID, sender, recipient
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// ponytail: no age-based deletion, including staged transactions. SMTP can
-	// still be active; erasing earlier RCPT bindings would acknowledge partial
-	// delivery. Finite records refuse admission until explicit fenced cleanup.
+	// Single mode: no age-based deletion, including staged transactions; finite records
+	// refuse admission until explicit fenced cleanup. Multi mode expires (fairness.go).
+	if err := s.expire(ctx, tx); err != nil {
+		return err
+	}
 	var oldSender, state string
 	err = tx.QueryRowContext(ctx, "SELECT sender,state FROM deliveries WHERE gateway=? AND id=?", gateway, deliveryID).Scan(&oldSender, &state)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -591,6 +605,9 @@ func (s *Store) Bind(ctx context.Context, gateway, deliveryID, sender, recipient
 	if count >= 100 {
 		return ErrCapacity
 	}
+	if err := s.bindOrg(ctx, tx, gateway, deliveryID, route); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO bindings VALUES(?,?,?,?,?,?,?)", gateway, deliveryID, recipient, route.Issuer, route.Subject, route.Mailbox, route.Generation)
 	if err != nil {
 		return err
@@ -640,6 +657,9 @@ func (s *Store) Accept(ctx context.Context, gateway, id, sender string, raw io.R
 		return tx.Commit()
 	}
 	if err := s.admitPayload(ctx, tx, int64(len(data))); err != nil {
+		return err
+	}
+	if err := s.admitOrgPayload(ctx, tx, gateway, id, int64(len(data))); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending' WHERE gateway=? AND id=?", data, digest, gateway, id)

@@ -42,11 +42,12 @@ var fenceOrder = []string{"org", "settings", "native-domains", "sso", "sso-lifec
 var fencePools struct {
 	sync.Mutex
 	bySchema map[string]*sql.DB
-	slots    chan struct{}
+	slots    *dbbackend.Slots
 }
 
-// fenceSlots is the process's semaphore of fence sessions: a quarter of the pool, at least 1.
-func fenceSlots() (chan struct{}, error) {
+// fenceSlots is the process's semaphore of fence sessions: a quarter of the pool, at least 1,
+// one org at most half of it (dbbackend.Slots, KyPost H6).
+func fenceSlots() (*dbbackend.Slots, error) {
 	fencePools.Lock()
 	defer fencePools.Unlock()
 	if fencePools.slots == nil {
@@ -54,7 +55,7 @@ func fenceSlots() (chan struct{}, error) {
 		if err != nil {
 			return nil, err
 		}
-		fencePools.slots = make(chan struct{}, max(1, size/4))
+		fencePools.slots = dbbackend.NewSlots(size / 4)
 	}
 	return fencePools.slots, nil
 }
@@ -192,14 +193,12 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 		return nil, nil, err
 	}
 	var conn *sql.Conn
-	select {
-	case slots <- struct{}{}:
+	free, err := slots.Take(wait)
+	if err == nil {
 		conn, err = pool.Conn(wait)
 		if err != nil {
-			<-slots
+			free()
 		}
-	case <-wait.Done():
-		err = wait.Err()
 	}
 	if err == nil {
 		// lock_timeout backs the context up on the server; the session is discarded after. A lock
@@ -208,6 +207,7 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 	}
 	if err != nil && wait.Err() != nil && ctx.Err() == nil {
 		// The wait ran out before the locks: for a slot, a connection or its setup.
+		dbbackend.MarkBusy(ctx)
 		err = fmt.Errorf("%w: no fence session", ErrFenceWait)
 	}
 	if err == nil {
@@ -216,7 +216,7 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 	if err != nil {
 		if conn != nil {
 			discard(conn)
-			<-slots
+			free()
 		}
 		return nil, nil, err
 	}
@@ -233,7 +233,7 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 			cancel(nil)
 			<-probeDone
 			discard(conn)
-			<-slots
+			free()
 		})
 	}, nil
 }

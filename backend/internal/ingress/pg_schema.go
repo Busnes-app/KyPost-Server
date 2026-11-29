@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS deliveries (gateway TEXT NOT NULL, id TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, address TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation BIGINT NOT NULL, PRIMARY KEY(gateway,id,address), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS archived (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, recipients TEXT NOT NULL, archived_at BIGINT NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN ('imported','released','discarded','partially_released')), PRIMARY KEY(gateway,id));
 CREATE INDEX IF NOT EXISTS imported ON deliveries(gateway,id) WHERE state='imported';
+CREATE TABLE IF NOT EXISTS delivery_orgs (gateway TEXT NOT NULL, id TEXT NOT NULL, org TEXT NOT NULL, PRIMARY KEY(gateway,id,org), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);
 `
 
 // Kind is the catalog kind of an ingress.db.
