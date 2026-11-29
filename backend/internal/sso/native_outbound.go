@@ -39,6 +39,9 @@ type NativeOutbound struct {
 	Orgs interface {
 		Serve(ctx context.Context, org string) error
 	}
+	// Feedback, when set (SES feedback on), records each accepted relay
+	// message ID against its account (state.RecordSESMessage).
+	Feedback *state.Store
 }
 
 type NativeOutboundResult struct {
@@ -48,6 +51,7 @@ type NativeOutboundResult struct {
 }
 type nativeOutboundClaim struct {
 	id, token, from, source, dir string
+	userID                       string
 	sequence                     int
 	independent                  bool
 	deliveries                   int
@@ -307,7 +311,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if err != nil {
 				return err
 			}
-			claim = nativeOutboundClaim{id: id, token: token, from: job.From, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
+			claim = nativeOutboundClaim{id: id, userID: u.ID, token: token, from: job.From, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return nil
 		})
 	})
@@ -360,7 +364,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			if err != nil {
 				return err
 			}
-			claim = nativeOutboundClaim{id: id, token: token, from: job.From, sequence: sequence, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
+			claim = nativeOutboundClaim{id: id, userID: u.ID, token: token, from: job.From, sequence: sequence, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return nil
 		})
 	})
@@ -373,8 +377,14 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
-	submission := c.relay.Deliver(c.from, c.delivery.Recipients, c.delivery.Raw)
+	messageID, submission := c.relay.DeliverID(c.from, c.delivery.Recipients, c.delivery.Raw)
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
+	if result.Accepted && messageID != "" && s.Feedback != nil {
+		// The send stands either way; an unrecorded ID only leaves its feedback unmapped.
+		if err := s.Feedback.RecordSESMessage(context.WithoutCancel(ctx), messageID, c.userID, len(c.delivery.Recipients), time.Now().Unix()); err != nil && s.Logger != nil {
+			s.Logger.Error("ses message id not recorded", "correlation_id", c.id, "error", err.Error())
+		}
+	}
 	if submission != nil && s.Logger != nil {
 		// Provider text can echo credentials or correspondence. Retain only a
 		// bounded reply code and existing acceptance classification, never Error().

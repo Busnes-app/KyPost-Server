@@ -401,8 +401,9 @@ func RestoreRead(ctx context.Context, db *sql.DB, epoch string) (bool, error) {
 var PurgeCoverage = map[string]string{
 	"state.agent_tokens": "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",
 	"state.sessions": "root-state", "state.session_revocations": "root-state", "state.auth_challenges": "root-state",
-	"state.import_jobs": "root-state",
-	"state.processed":   "directories", "state.decisions": "directories", "state.notifications": "directories",
+	"state.import_jobs": "root-state", "state.ses_messages": "root-state", "state.ses_events": "root-state",
+	"state.ses_suppressions": "root-state", "state.ses_pauses": "root-state",
+	"state.processed": "directories", "state.decisions": "directories", "state.notifications": "directories",
 	"state.native_devices": "directories", "state.pull_notifications": "directories", "state.deferrals": "directories",
 	"state.sorter_predictions": "directories", "state.sorter_corrections": "directories", "state.snoozes": "directories",
 	"state.ooo_messages": "directories", "state.ooo_senders": "directories",

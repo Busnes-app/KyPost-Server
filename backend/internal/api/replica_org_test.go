@@ -59,16 +59,16 @@ func TestTwoReplicasShareOrgQuotas(t *testing.T) {
 		srv  *Server
 		user string
 	}{{a, a1}, {b, a2}, {b, a1}} {
-		if _, err := step.srv.chargeSend(ctx, "s"+string(rune('0'+i)), step.user, 1, now); err != nil {
+		if _, err := step.srv.chargeSend(ctx, "s"+string(rune('0'+i)), step.user, []string{"r@example.org"}, now); err != nil {
 			t.Fatalf("send %d of 3: %v", i+1, err)
 		}
 	}
 	for _, srv := range []*Server{a, b} {
-		if _, err := srv.chargeSend(ctx, "over-"+srv.instanceID, a2, 1, now); !errors.Is(err, state.ErrSendQuota) {
+		if _, err := srv.chargeSend(ctx, "over-"+srv.instanceID, a2, []string{"r@example.org"}, now); !errors.Is(err, state.ErrSendQuota) {
 			t.Fatalf("a fourth org send in the hour: %v", err)
 		}
 	}
-	if _, err := b.chargeSend(ctx, "other-org", b1, 1, now); err != nil {
+	if _, err := b.chargeSend(ctx, "other-org", b1, []string{"r@example.org"}, now); err != nil {
 		t.Fatalf("org B is not capped by A: %v", err)
 	}
 }

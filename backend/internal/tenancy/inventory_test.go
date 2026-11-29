@@ -34,6 +34,7 @@ var tableClass = map[string]map[string]string{
 	"state": {
 		"meta": platform, "backup_audit": platform,
 		"agent_tokens": derived, "scheduled_sends": derived, "send_ledger": derived,
+		"ses_messages": derived, "ses_events": derived, "ses_suppressions": derived, "ses_pauses": derived,
 		"processed": derived, "decisions": derived, "notifications": derived, "native_devices": derived,
 		"pull_notifications": derived, "deferrals": derived, "sorter_predictions": derived,
 		"sorter_corrections": derived, "snoozes": derived, "ooo_messages": derived, "ooo_senders": derived,
@@ -120,7 +121,7 @@ var notStores = map[string]string{
 	"state.json": "legacy, migrated into state.db", "decisions.json": "legacy, migrated into state.db",
 	"native-domain.json": "legacy single-domain file, migrated into native-domains.json",
 	"tokenizer.json":     "the embedding model, read-only", "TUNING.md": "the bundled prompt, read-only",
-	".json": "a suffix", ".lock": "a suffix", "x.db": "a probe name", "<path>.lock": "a message",
+	".json": "a suffix", ".lock": "a suffix", ".pem": "a URL suffix (SNS signing certificate)", "x.db": "a probe name", "<path>.lock": "a message",
 	"%s.%x.lock": "a lock name pattern", "snap-%d.db": "a snapshot scratch name",
 }
 

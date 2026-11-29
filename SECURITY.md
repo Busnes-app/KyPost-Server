@@ -185,6 +185,16 @@ Protected administrator challenge/import routes record fresh app-specific KyIden
 
 KyPost is honest about what it does and does not protect. Read these carefully before deploying or relying on specific features.
 
+### SES bounce and complaint feedback
+
+Off unless `KYPOST_SES_SNS_TOPIC_ARN` is set ([design](docs/superpowers/specs/2026-11-28-ses-feedback-design.md)).
+
+- **`POST /api/ses/sns` is public; the SNS signature is its credential.** A message is acted on only if its `TopicArn` is the configured one, it is under 24 hours old, and it carries a `SignatureVersion` 2 (SHA256) signature by a certificate fetched from `https://sns.<topic region>.amazonaws.com/…pem`. Any other scheme, host, port, user info or query is refused before a fetch. The fetch and the subscription confirmation go through `netguard.Dialer` (no private or reserved addresses). They follow no redirects, are bounded to 16 KiB and 10 seconds, and need a `200`. The trust anchor is that HTTPS host, as AWS documents; the certificate chain itself is not verified.
+- **Replays change nothing.** Each recipient's event is keyed by the SNS message ID and stored once, so a replay inside the window cannot re-count a bounce or bring back an entry the user removed.
+- **Nothing in the message names the account.** Feedback is mapped through the message ID SES returns in its SMTP `250` reply, recorded after acceptance. No header is added, so a relay that is not SES leaks nothing.
+- **A user cannot clear a complaint.** A complaint entry is removed only by staff, with step-up. Lifting a pause also needs step-up. Both are logged with actor and target.
+- **Each cell sees every cell's bounces.** SNS fans out to every subscribed cell. A cell keeps nothing for a message ID it did not send.
+
 ### PGP Key Custody
 
 Client-protected custody is the only supported key protection mode. See [Where your PGP private key lives](docs/PGP-KEYS.md#where-your-pgp-private-key-lives) for a complete explanation.

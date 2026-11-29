@@ -1,0 +1,39 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestInstallSendQuotaEnv(t *testing.T) {
+	saved := SendQuota{MessagesPerHour: 60, RecipientsPerDay: 1000}
+	if got := InstallSendQuota(saved); got != saved {
+		t.Fatalf("unset env changed the quota: %+v", got)
+	}
+	if got := InstallSendQuota(SendQuota{}); got != Default().SendQuota {
+		t.Fatalf("invalid saved quota: %+v", got)
+	}
+	t.Setenv("KYPOST_SEND_MESSAGES_PER_HOUR", "20")
+	t.Setenv("KYPOST_SEND_RECIPIENTS_PER_DAY", "100")
+	if got := InstallSendQuota(saved); got != (SendQuota{MessagesPerHour: 20, RecipientsPerDay: 100}) {
+		t.Fatalf("hosted env: %+v", got)
+	}
+	t.Setenv("KYPOST_SEND_RECIPIENTS_PER_DAY", "")
+	if got := InstallSendQuota(saved); got != (SendQuota{MessagesPerHour: 20, RecipientsPerDay: 1000}) {
+		t.Fatalf("one half set: %+v", got)
+	}
+}
+
+func TestCheckEnvRefusesBadSESFeedbackSettings(t *testing.T) {
+	t.Setenv("KYPOST_SEND_MESSAGES_PER_HOUR", "0")
+	t.Setenv(SESTopicARNEnv, "arn:aws:sqs:eu-central-1:123456789012:not-a-topic")
+	err := CheckEnv()
+	if err == nil || !strings.Contains(err.Error(), "KYPOST_SEND_MESSAGES_PER_HOUR") || !strings.Contains(err.Error(), SESTopicARNEnv) {
+		t.Fatalf("CheckEnv = %v", err)
+	}
+	t.Setenv("KYPOST_SEND_MESSAGES_PER_HOUR", "20")
+	t.Setenv(SESTopicARNEnv, "arn:aws:sns:eu-central-1:123456789012:ses-feedback")
+	if err := CheckEnv(); err != nil {
+		t.Fatalf("valid settings refused: %v", err)
+	}
+}

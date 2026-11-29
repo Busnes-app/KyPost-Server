@@ -23,6 +23,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 
 	"gopkg.in/yaml.v3"
@@ -95,7 +96,28 @@ var (
 	ReceivingIPConcurrency   = IntEnv{"KYPOST_RECEIVING_IP_CONCURRENCY", 2, 1, 64}
 	ReceivingRatePerMinute   = IntEnv{"KYPOST_RECEIVING_RATE_PER_MINUTE", 30, 1, 60_000}
 	ReceivingIPRatePerMinute = IntEnv{"KYPOST_RECEIVING_IP_RATE_PER_MINUTE", 10, 1, 60_000}
+	// Unset (0) keeps config.yaml's sendQuota; set, each replaces its half (InstallSendQuota).
+	SendMessagesPerHour  = IntEnv{"KYPOST_SEND_MESSAGES_PER_HOUR", 0, 1, 1_000_000}
+	SendRecipientsPerDay = IntEnv{"KYPOST_SEND_RECIPIENTS_PER_DAY", 0, 1, 10_000_000}
 )
+
+// SESTopicARNEnv turns SES bounce and complaint handling on (sesfeedback).
+const SESTopicARNEnv = "KYPOST_SES_SNS_TOPIC_ARN"
+
+// InstallSendQuota is the install-wide quota: config.yaml's q, each half
+// replaced by its env var when set, and the built-in default if still invalid.
+func InstallSendQuota(q SendQuota) SendQuota {
+	if v, err := SendMessagesPerHour.Get(); err == nil && v > 0 {
+		q.MessagesPerHour = v
+	}
+	if v, err := SendRecipientsPerDay.Get(); err == nil && v > 0 {
+		q.RecipientsPerDay = v
+	}
+	if !q.Valid() {
+		q = Default().SendQuota
+	}
+	return q
+}
 
 // Get reads e. A set but malformed or out-of-range value is an error naming the variable.
 func (e IntEnv) Get() (int, error) {
@@ -127,13 +149,18 @@ func EnvBool(key string) (bool, error) {
 // processes refuse the same bad value at startup instead of defaulting.
 func CheckEnv() error {
 	var bad []string
-	for _, e := range []IntEnv{WebPort, SMTPPort, PoWMaxNumber, UnhealthyRestartSeconds, ClassifyConcurrency, ClassifyPaceMS, ReceivingConcurrency, ReceivingIPConcurrency, ReceivingRatePerMinute, ReceivingIPRatePerMinute} {
+	for _, e := range []IntEnv{WebPort, SMTPPort, PoWMaxNumber, UnhealthyRestartSeconds, ClassifyConcurrency, ClassifyPaceMS, ReceivingConcurrency, ReceivingIPConcurrency, ReceivingRatePerMinute, ReceivingIPRatePerMinute, SendMessagesPerHour, SendRecipientsPerDay} {
 		if _, err := e.Get(); err != nil {
 			bad = append(bad, err.Error())
 		}
 	}
 	for _, key := range []string{"ALLOW_INSECURE_SMTP", "MFA_CLEAR_ALL", "KYPOST_NATIVE_RECEIVER", "KYPOST_DISABLE_AI_SORTING", "KYPOST_KYCALENDAR_ALLOW_PRIVATE"} {
 		if _, err := EnvBool(key); err != nil {
+			bad = append(bad, err.Error())
+		}
+	}
+	if arn := strings.TrimSpace(os.Getenv(SESTopicARNEnv)); arn != "" {
+		if _, err := sesfeedback.NewVerifier(arn); err != nil {
 			bad = append(bad, err.Error())
 		}
 	}

@@ -264,6 +264,10 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 		skip("already_answered")
 		return
 	}
+	if refused := p.sesRefusesOOO(ctx, u, orig.sender, now); refused != "" {
+		skip(refused)
+		return
+	}
 	if !p.admitOOO(ctx, u, key, now) {
 		skip("quota")
 		return
@@ -305,15 +309,36 @@ func (p *Poller) admitOOO(ctx context.Context, u users.User, key string, now tim
 	if p.globalStore == nil {
 		return false
 	}
-	q := p.currentConfig().SendQuota
+	q := config.InstallSendQuota(p.currentConfig().SendQuota)
 	if u.SendQuota != nil && u.SendQuota.Valid() {
 		q = *u.SendQuota
 	}
-	if !q.Valid() {
-		q = config.Default().SendQuota
-	}
 	_, err := p.globalStore.AdmitSend(ctx, "ooo-"+key, u.ID, 1, q.MessagesPerHour, q.RecipientsPerDay, now.Unix())
 	return err == nil
+}
+
+// sesRefusesOOO names why SES feedback stops this auto-reply (a paused account
+// or a suppressed sender), or "". Off unless SES feedback is configured; a
+// failed check skips the reply rather than send unchecked.
+func (p *Poller) sesRefusesOOO(ctx context.Context, u users.User, sender string, now time.Time) string {
+	if config.EnvOrDefault(config.SESTopicARNEnv, "") == "" {
+		return ""
+	}
+	if p.globalStore == nil {
+		return "quota"
+	}
+	err := p.globalStore.SendRefusal(ctx, u.ID, []string{sender}, now.Unix())
+	var suppressed *state.SuppressedError
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, state.ErrSendPaused):
+		return "send_paused"
+	case errors.As(err, &suppressed):
+		return "suppressed"
+	default:
+		return "quota"
+	}
 }
 
 // sendOOO sends the reply from the mailbox: native mail through the outbox,

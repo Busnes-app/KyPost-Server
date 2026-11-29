@@ -1,0 +1,205 @@
+package api
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+)
+
+// SES bounce and complaint feedback (docs/superpowers/specs/2026-11-28-ses-feedback-design.md).
+// Every route is 404 unless KYPOST_SES_SNS_TOPIC_ARN is set.
+
+const maxSuppressedAddress = 320
+
+func (s *Server) sesOff(w http.ResponseWriter) bool {
+	if s.sesVerifier == nil || s.globalStore == nil {
+		http.Error(w, "404 page not found", http.StatusNotFound)
+		return true
+	}
+	return false
+}
+
+// handleSESNotification is the SNS subscription endpoint. The signed body is
+// its only credential: topic, freshness, signature and certificate host are
+// all checked by the verifier before anything is read or done.
+func (s *Server) handleSESNotification(w http.ResponseWriter, r *http.Request) {
+	if s.sesOff(w) {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, sesfeedback.MaxBody+1))
+	if err != nil || len(body) > sesfeedback.MaxBody {
+		http.Error(w, "invalid notification", http.StatusBadRequest)
+		return
+	}
+	m, err := s.sesVerifier.Verify(r.Context(), body)
+	switch {
+	case errors.Is(err, sesfeedback.ErrSignature):
+		s.logger.Warn("sns message refused", "task_id", "ses-feedback", "result", "bad_signature")
+		http.Error(w, "signature not verified", http.StatusForbidden)
+		return
+	case err != nil:
+		s.logger.Warn("sns message refused", "task_id", "ses-feedback", "result", "invalid")
+		http.Error(w, "invalid notification", http.StatusBadRequest)
+		return
+	}
+	switch m.Type {
+	case "SubscriptionConfirmation":
+		if err := s.sesVerifier.Confirm(r.Context(), m); err != nil {
+			s.logger.Error("sns subscription not confirmed", "task_id", "ses-feedback", "correlation_id", m.MessageID)
+			http.Error(w, "subscription not confirmed", http.StatusBadGateway)
+			return
+		}
+		s.logger.Info("sns subscription confirmed", "task_id", "ses-feedback", "correlation_id", m.MessageID)
+	case "UnsubscribeConfirmation":
+		s.logger.Warn("sns subscription removed", "task_id", "ses-feedback", "correlation_id", m.MessageID)
+	default:
+		if err := s.applySESNotice(r, m); err != nil {
+			s.logger.Error("ses notification not recorded", "task_id", "ses-feedback", "correlation_id", m.MessageID, "error", err.Error())
+			http.Error(w, "notification not recorded; retry", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// applySESNotice records a verified notification's bounces and complaints
+// against the account that sent the message, then re-evaluates its rates.
+func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
+	notice, err := sesfeedback.ParseNotice(m.Message)
+	if err != nil || len(notice.Events) == 0 {
+		return nil // signed by AWS but not a bounce or complaint: nothing to do
+	}
+	ctx := r.Context()
+	userID, err := s.globalStore.SESMessageAccount(ctx, notice.MessageID)
+	if err != nil {
+		return err
+	}
+	if userID == "" {
+		// Sent by another cell (SNS fans out to every cell) or never recorded.
+		s.logger.Info("ses notification unmapped", "task_id", "ses-feedback", "correlation_id", m.MessageID)
+		return nil
+	}
+	now := time.Now().Unix()
+	counted := false
+	for i, e := range notice.Events {
+		if len(e.Address) > maxSuppressedAddress {
+			continue
+		}
+		added, err := s.globalStore.RecordSESEvent(ctx, m.MessageID+":"+strconv.Itoa(i), userID, e.Kind, e.Address, now)
+		if err != nil {
+			return err
+		}
+		counted = counted || added && (e.Kind == state.SESHard || e.Kind == state.SESComplaint)
+	}
+	s.logger.Info("ses notification recorded", "task_id", "ses-feedback", "user_id", userID, "correlation_id", m.MessageID, "result", strconv.Itoa(len(notice.Events)))
+	if !counted {
+		return nil
+	}
+	paused, reason, err := s.globalStore.EvaluateSESPause(ctx, userID, now)
+	if paused {
+		s.logger.Warn("sending paused for review", "task_id", "ses-feedback", "user_id", userID, "action", "send_pause", "result", reason)
+	}
+	return err
+}
+
+// handleOwnSuppressions lists the caller's suppression list.
+func (s *Server) handleOwnSuppressions(w http.ResponseWriter, r *http.Request) {
+	if s.sesOff(w) {
+		return
+	}
+	ac, _ := authFromContext(r)
+	list, err := s.globalStore.Suppressions(r.Context(), ac.UserID, time.Now().Unix())
+	if err != nil {
+		http.Error(w, "suppression list unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"suppressions": list})
+}
+
+// handleOwnSuppressionRemove removes one of the caller's bounce entries.
+func (s *Server) handleOwnSuppressionRemove(w http.ResponseWriter, r *http.Request) {
+	if s.sesOff(w) {
+		return
+	}
+	ac, _ := authFromContext(r)
+	s.removeSuppression(w, r, ac.UserID, false)
+}
+
+// handleUserSuppressionRemove is staff removing any entry, complaints included.
+func (s *Server) handleUserSuppressionRemove(w http.ResponseWriter, r *http.Request) {
+	if s.sesOff(w) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.staffTarget(r, id); err != nil {
+		writeUserStoreError(w, err)
+		return
+	}
+	s.removeSuppression(w, r, id, true)
+}
+
+func (s *Server) removeSuppression(w http.ResponseWriter, r *http.Request, userID string, staff bool) {
+	ac, _ := authFromContext(r)
+	result := "removed"
+	err := s.globalStore.RemoveSuppression(r.Context(), userID, r.PathValue("address"), staff)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case errors.Is(err, state.ErrComplaintSuppression):
+		result = "refused"
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+	case errors.Is(err, state.ErrSuppressionNotFound):
+		result = "not_found"
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+	default:
+		result = "failed"
+		http.Error(w, "suppression list unavailable", http.StatusServiceUnavailable)
+	}
+	s.logger.Info("suppression removal", "actor", ac.UserID, "task_id", "ses-feedback", "action", "remove_suppression", "target", userID, "result", result)
+}
+
+// handleSendPauses lists the paused accounts for staff review.
+func (s *Server) handleSendPauses(w http.ResponseWriter, r *http.Request) {
+	if s.sesOff(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	list, err := s.globalStore.SendPauses(r.Context())
+	if err != nil {
+		http.Error(w, "send pauses unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pauses": list})
+}
+
+// handleSendPauseLift is staff lifting a pause after review: step-up confirmed
+// and audited. Rates restart from the lift.
+func (s *Server) handleSendPauseLift(w http.ResponseWriter, r *http.Request) {
+	if s.sesOff(w) {
+		return
+	}
+	ac, _ := authFromContext(r)
+	id := r.PathValue("id")
+	if err := s.staffTarget(r, id); err != nil {
+		writeUserStoreError(w, err)
+		return
+	}
+	result := "lifted"
+	err := s.globalStore.LiftSendPause(r.Context(), id, ac.UserID, time.Now().Unix())
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case errors.Is(err, state.ErrNotPaused):
+		result = "not_paused"
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+	default:
+		result = "failed"
+		http.Error(w, "send pause unavailable", http.StatusServiceUnavailable)
+	}
+	s.logger.Info("send pause lift", "actor", ac.UserID, "task_id", "ses-feedback", "action", "lift_send_pause", "target", id, "result", result)
+}

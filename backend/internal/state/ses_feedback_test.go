@@ -1,0 +1,184 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"testing"
+)
+
+const sesNow = int64(10_000_000)
+
+func TestSESPauseDue(t *testing.T) {
+	for _, c := range []struct {
+		recipients, hard, complaints int
+		want                         bool
+	}{
+		{49, 49, 49, false}, // under the minimum volume nothing applies
+		{50, 1, 0, false},   // 2% exactly is not above 2%
+		{50, 2, 0, true},    // 4%
+		{100, 2, 0, false},  // 2%
+		{100, 3, 0, true},   // 3%
+		{1000, 1, 0, false}, // 0.1%
+		{1000, 0, 1, false}, // 0.1% exactly
+		{999, 0, 1, true},   // above 0.1%
+		{50, 0, 1, true},
+		{10_000, 0, 10, false},
+		{10_000, 0, 11, true},
+	} {
+		if got := SESPauseDue(c.recipients, c.hard, c.complaints); got != c.want {
+			t.Errorf("SESPauseDue(%d, %d, %d) = %v, want %v", c.recipients, c.hard, c.complaints, got, c.want)
+		}
+	}
+}
+
+func TestSESMessageMapping(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	if err := s.RecordSESMessage(ctx, "ses-1", "u", 3, sesNow); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.SESMessageAccount(ctx, "ses-1"); err != nil || got != "u" {
+		t.Fatalf("mapped: %q %v", got, err)
+	}
+	if got, err := s.SESMessageAccount(ctx, "other-cell"); err != nil || got != "" {
+		t.Fatalf("unmapped: %q %v", got, err)
+	}
+	// Retention: a later record sweeps rows older than 30 days.
+	if err := s.RecordSESMessage(ctx, "ses-2", "u", 1, sesNow+sesWindow); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.SESMessageAccount(ctx, "ses-1"); got != "" {
+		t.Fatal("30-day-old mapping kept")
+	}
+}
+
+func TestSESSuppressionRefusesSend(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	if added, err := s.RecordSESEvent(ctx, "n1:0", "u", SESHard, "Bob@Example.org", sesNow); err != nil || !added {
+		t.Fatal(added, err)
+	}
+	if added, _ := s.RecordSESEvent(ctx, "n1:0", "u", SESHard, "bob@example.org", sesNow); added {
+		t.Fatal("replayed event counted twice")
+	}
+	if _, err := s.RecordSESEvent(ctx, "n2:0", "u", SESSoft, "soft@example.org", sesNow); err != nil {
+		t.Fatal(err)
+	}
+	var sup *SuppressedError
+	err := s.SendRefusal(ctx, "u", []string{"carol@example.org", " BOB@example.org", "bob@example.org"}, sesNow)
+	if !errors.As(err, &sup) || len(sup.Addresses) != 1 || sup.Addresses[0] != "bob@example.org" {
+		t.Fatalf("suppressed send: %v", err)
+	}
+	if err := s.SendRefusal(ctx, "u", []string{"soft@example.org"}, sesNow); err != nil {
+		t.Fatalf("a soft bounce suppressed: %v", err)
+	}
+	if err := s.SendRefusal(ctx, "v", []string{"bob@example.org"}, sesNow); err != nil {
+		t.Fatalf("another account's list applied: %v", err)
+	}
+	// A bounce entry lapses after 365 days.
+	if err := s.SendRefusal(ctx, "u", []string{"bob@example.org"}, sesNow+sesBounceRetention); err != nil {
+		t.Fatalf("expired bounce still refused: %v", err)
+	}
+}
+
+func TestSESSuppressionRemoval(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	_, _ = s.RecordSESEvent(ctx, "n1:0", "u", SESHard, "bounced@example.org", sesNow)
+	_, _ = s.RecordSESEvent(ctx, "n2:0", "u", SESHard, "angry@example.org", sesNow)
+	_, _ = s.RecordSESEvent(ctx, "n3:0", "u", SESComplaint, "angry@example.org", sesNow)
+	_, _ = s.RecordSESEvent(ctx, "n4:0", "u", SESHard, "angry@example.org", sesNow) // never downgrades
+	list, err := s.Suppressions(ctx, "u", sesNow)
+	if err != nil || len(list) != 2 || list[0].Reason != "complaint" || list[1].Reason != "bounce" {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	if err := s.RemoveSuppression(ctx, "u", "angry@example.org", false); !errors.Is(err, ErrComplaintSuppression) {
+		t.Fatalf("user removed a complaint: %v", err)
+	}
+	if err := s.RemoveSuppression(ctx, "u", "BOUNCED@example.org", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveSuppression(ctx, "u", "bounced@example.org", false); !errors.Is(err, ErrSuppressionNotFound) {
+		t.Fatalf("second removal: %v", err)
+	}
+	if err := s.RemoveSuppression(ctx, "u", "angry@example.org", true); err != nil {
+		t.Fatalf("staff removal: %v", err)
+	}
+	// A replay of the old bounce cannot bring the entry back.
+	_, _ = s.RecordSESEvent(ctx, "n1:0", "u", SESHard, "bounced@example.org", sesNow+1)
+	if list, _ := s.Suppressions(ctx, "u", sesNow); len(list) != 0 {
+		t.Fatalf("replay restored: %+v", list)
+	}
+}
+
+func bounces(t *testing.T, s *Store, user, kind string, n int, at int64) {
+	t.Helper()
+	for i := range n {
+		if _, err := s.RecordSESEvent(context.Background(), kind+strconv.FormatInt(at, 10)+":"+strconv.Itoa(i), user, kind, "r"+strconv.Itoa(i)+"@example.org", at); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSESPauseAndLift(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	if err := s.RecordSESMessage(ctx, "m1", "u", 100, sesNow); err != nil {
+		t.Fatal(err)
+	}
+	bounces(t, s, "u", SESSoft, 10, sesNow) // soft bounces never count
+	bounces(t, s, "u", SESListed, 5, sesNow+1)
+	bounces(t, s, "u", SESHard, 2, sesNow+2)
+	if paused, _, err := s.EvaluateSESPause(ctx, "u", sesNow+2); err != nil || paused {
+		t.Fatalf("2%% paused: %v %v", paused, err)
+	}
+	bounces(t, s, "u", SESHard, 1, sesNow+3)
+	paused, reason, err := s.EvaluateSESPause(ctx, "u", sesNow+3)
+	if err != nil || !paused || reason != "3 hard bounces and 0 complaints in 100 recipients" {
+		t.Fatalf("3%%: %v %q %v", paused, reason, err)
+	}
+	if again, _, _ := s.EvaluateSESPause(ctx, "u", sesNow+3); again {
+		t.Fatal("an already paused account paused again")
+	}
+	if err := s.SendRefusal(ctx, "u", []string{"new@example.org"}, sesNow+3); !errors.Is(err, ErrSendPaused) {
+		t.Fatalf("paused account sent: %v", err)
+	}
+	if list, _ := s.SendPauses(ctx); len(list) != 1 || list[0].UserID != "u" {
+		t.Fatalf("pauses: %+v", list)
+	}
+	if err := s.LiftSendPause(ctx, "u", "staff", sesNow+4); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LiftSendPause(ctx, "u", "staff", sesNow+4); !errors.Is(err, ErrNotPaused) {
+		t.Fatalf("second lift: %v", err)
+	}
+	if err := s.SendRefusal(ctx, "u", []string{"new@example.org"}, sesNow+4); err != nil {
+		t.Fatalf("lifted account refused: %v", err)
+	}
+	// Rates restart at the lift: the old bounces and sends no longer count.
+	if paused, _, _ := s.EvaluateSESPause(ctx, "u", sesNow+5); paused {
+		t.Fatal("re-paused on pre-lift bounces")
+	}
+	if err := s.RecordSESMessage(ctx, "m2", "u", 50, sesNow+5); err != nil {
+		t.Fatal(err)
+	}
+	bounces(t, s, "u", SESComplaint, 1, sesNow+6)
+	if paused, _, _ := s.EvaluateSESPause(ctx, "u", sesNow+6); !paused {
+		t.Fatal("a complaint over 0.1% after the lift did not pause")
+	}
+}
+
+func TestSESPurgeCoversFeedbackTables(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	_ = s.RecordSESMessage(ctx, "m1", "u", 100, sesNow)
+	bounces(t, s, "u", SESHard, 3, sesNow)
+	if _, _, err := s.EvaluateSESPause(ctx, "u", sesNow); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.UserRows(ctx, []string{"u"}); err != nil || n != 8 { // 1 message, 3 events, 3 suppressions, 1 pause
+		t.Fatalf("rows before purge: %d %v", n, err)
+	}
+	if err := s.PurgeUsers(ctx, []string{"u"}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.UserRows(ctx, []string{"u"}); err != nil || n != 0 {
+		t.Fatalf("rows left after purge: %d %v", n, err)
+	}
+}

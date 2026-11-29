@@ -44,6 +44,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
+	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/suitepair"
@@ -304,6 +305,8 @@ type Server struct {
 	// rooted at the same state directory.
 	classifier  *classifier.HTTPClient
 	globalStore *state.Store
+	// sesVerifier is non-nil when SES feedback is on (KYPOST_SES_SNS_TOPIC_ARN).
+	sesVerifier *sesfeedback.Verifier
 	// shared is globalStore when this server is a PostgreSQL replica (UseSharedState): the
 	// security state every replica shares lives there. nil keeps it in memory.
 	shared *state.Store
@@ -568,6 +571,10 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		nativeDomains:            sso.NewNativeDomainStore(configDir),
 		ssoLifecycle:             sso.NewLifecycleStore(configDir),
 	}
+	if arn := config.EnvOrDefault(config.SESTopicARNEnv, ""); arn != "" {
+		// CheckEnv refused a malformed ARN at startup; a nil verifier keeps feedback off.
+		s.sesVerifier, _ = sesfeedback.NewVerifier(arn)
+	}
 	s.ssoLifecycle.Purged = s.mailboxPurged
 	if globalStore != nil {
 		bc, err := config.LoadBackupConfig()
@@ -806,6 +813,13 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/users/{id}/clear-mfa", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUsersClearMFA))))
 	mux.HandleFunc("PUT /api/users/{id}/key-setup", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserKeySetup))))
 	mux.HandleFunc("PUT /api/users/{id}/send-quota", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserSendQuota))))
+	mux.HandleFunc("POST /api/users/{id}/send-pause/lift", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleSendPauseLift))))
+	mux.HandleFunc("DELETE /api/users/{id}/suppressions/{address}", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserSuppressionRemove))))
+	mux.HandleFunc("GET /api/admin/send-pauses", s.withPlatformAdmin(s.handleSendPauses))
+	mux.HandleFunc("GET /api/send/suppressions", s.withAuth(s.handleOwnSuppressions))
+	mux.HandleFunc("DELETE /api/send/suppressions/{address}", s.withAuth(s.withSameOrigin(s.handleOwnSuppressionRemove)))
+	// SNS signs the body; the verifier checks it before anything else.
+	mux.HandleFunc("POST /api/ses/sns", withTokenAuth(s.handleSESNotification))
 	mux.HandleFunc("GET /api/users/{id}/imap-config", s.withRefusedAdmin(s.handleAdminUserIMAPConfig))
 	mux.HandleFunc("PUT /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))
 	mux.HandleFunc("DELETE /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))

@@ -132,7 +132,7 @@ func (s *Server) handleSendAsCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	// The cooldown is per address and an alias can be deleted and re-added,
 	// so the probe also spends the sending quota.
-	if !s.admitSend(w, r.Context(), ac.UserID, 1) {
+	if !s.admitSend(w, r.Context(), ac.UserID, []string{normalizedEmail}) {
 		return
 	}
 	// 7. Create the pending record before attempting to send the probe

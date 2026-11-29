@@ -244,9 +244,25 @@ and they too are unset by default.
 
 ## As built
 
-The build PR, stacked on this one, implements it: the endpoint in `backend/internal/api`, SNS
-verification in `backend/internal/sesfeedback`, the tables in `backend/internal/state`, and
-DATA reply capture in `backend/internal/mailmsg`. It also updates `SECURITY.md`,
-`docs/API.md`, `docs/CONFIGURATION.md` and the backend `AGENTS.md`. Tests cover signature
-verification (good, bad, wrong host, wrong topic), the suppression check on every send path,
-the rate maths and the pause, and the staff lift.
+- `backend/internal/sesfeedback/sns.go`: `Verifier` (topic, freshness, `SignatureVersion` 2,
+  certificate host, guarded fetch, cache) and `ParseNotice`.
+- `backend/internal/state/ses_feedback.go`: the four tables (`schema.go`, `pg_schema.go`),
+  `SESPauseDue`, `SendRefusal`, the list, removal, pause and lift. The org purge and the
+  tenancy store inventory include the tables.
+- `backend/internal/mailmsg`: `writeSMTPMessageReply` drives DATA through `smtp.Client.Text` and
+  keeps the 250 text; `DomainRelay.DeliverID` returns the ID. `Deliver` is unchanged for its
+  other callers.
+- `backend/internal/sso/native_outbound.go`: `NativeOutbound.Feedback` records the ID after an
+  accepted delivery. The API and daemon set it only when feedback is on.
+- `backend/internal/api/ses_feedback.go`: the routes. `chargeSend` now takes recipient addresses
+  and runs `SendRefusal` first, so the existing `TestEverySendPathChargesTheQuota` invariant
+  covers the check too. Out-of-office runs it in `processor.sesRefusesOOO`.
+- `backend/internal/config`: `KYPOST_SEND_MESSAGES_PER_HOUR`, `KYPOST_SEND_RECIPIENTS_PER_DAY`
+  (`InstallSendQuota`) and `KYPOST_SES_SNS_TOPIC_ARN`, all checked by `CheckEnv`. All three
+  join the replica fingerprint only when set.
+- **Not built: a web UI for the suppression list and the pause review.** Users and staff have
+  the API routes. A settings panel is a follow-up.
+- **Unproven:** a real SNS signature and certificate, and a real SES `250` reply. The tests use
+  a generated RSA key and a scripted SMTP server, because there are no AWS credentials here.
+  Before production access, the owner should confirm one live bounce reaches the mailbox and
+  the suppression list.

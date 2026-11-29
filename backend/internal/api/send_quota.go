@@ -34,22 +34,25 @@ func (s *Server) sendQuotaFor(userID string) (config.SendQuota, error) {
 	s.cfgMu.RLock()
 	q := s.cfg.SendQuota
 	s.cfgMu.RUnlock()
-	if !q.Valid() {
-		q = config.Default().SendQuota
-	}
-	return q, nil
+	return config.InstallSendQuota(q), nil
 }
 
 // chargeSend counts one message to recipients against the user's quota. id
 // keeps a retried send from being charged twice. It fails closed: without the
 // ledger nothing is sent.
-func (s *Server) chargeSend(ctx context.Context, id, userID string, recipients int, now time.Time) (time.Duration, error) {
+func (s *Server) chargeSend(ctx context.Context, id, userID string, recipients []string, now time.Time) (time.Duration, error) {
 	if s.globalStore == nil {
 		return 0, errSendQuotaUnavailable
 	}
 	q, err := s.sendQuotaFor(userID)
 	if err != nil {
 		return 0, err
+	}
+	// SES feedback: a paused account or a suppressed recipient sends nothing.
+	if s.sesVerifier != nil {
+		if err := s.globalStore.SendRefusal(ctx, userID, recipients, now.Unix()); err != nil {
+			return 0, err
+		}
 	}
 	// Multi mode: the org must be served (K "Org status"), and its caps hold too.
 	var u users.User
@@ -65,7 +68,7 @@ func (s *Server) chargeSend(ctx context.Context, id, userID string, recipients i
 			return 0, err
 		}
 	}
-	wait, err := s.globalStore.AdmitSend(ctx, id, userID, recipients, q.MessagesPerHour, q.RecipientsPerDay, now.Unix())
+	wait, err := s.globalStore.AdmitSend(ctx, id, userID, len(recipients), q.MessagesPerHour, q.RecipientsPerDay, now.Unix())
 	if err == nil && s.multiTenant() {
 		if err = s.chargeOrgSend(ctx, id, u, now, !charged); errors.Is(err, state.ErrSendQuota) {
 			wait = time.Hour // ponytail: the org window's exact wait is not computed
@@ -77,13 +80,14 @@ func (s *Server) chargeSend(ctx context.Context, id, userID string, recipients i
 // admitSend charges an immediate send, answering the client itself when the
 // send may not go out. A charged send that then fails still counts, so a
 // failing relay cannot be hammered past the quota.
-func (s *Server) admitSend(w http.ResponseWriter, ctx context.Context, userID string, recipients int) bool {
+func (s *Server) admitSend(w http.ResponseWriter, ctx context.Context, userID string, recipients []string) bool {
 	id, err := fsutil.NewUUIDv4()
 	if err != nil {
 		http.Error(w, "sending unavailable; retry later", http.StatusServiceUnavailable)
 		return false
 	}
 	wait, err := s.chargeSend(ctx, id, userID, recipients, time.Now())
+	var suppressed *state.SuppressedError
 	switch {
 	case err == nil:
 		return true
@@ -97,6 +101,10 @@ func (s *Server) admitSend(w http.ResponseWriter, ctx context.Context, userID st
 		})
 	case errors.Is(err, state.ErrSendTooLarge):
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error()})
+	case errors.Is(err, state.ErrSendPaused):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+	case errors.As(err, &suppressed):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "suppressed": suppressed.Addresses})
 	case errors.Is(err, users.ErrNotFound):
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 	case errors.Is(err, tenancy.ErrNotServed):

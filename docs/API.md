@@ -57,6 +57,16 @@ User management (admin only). Every non-GET route needs a step-up bound to the e
 - `POST /api/users/{id}/clear-mfa`
 - `PUT /api/users/{id}/key-setup` (body `{"required":true|false}`: "Require key setup", sends the user through encryption setup at their next sign-in whatever the policy; sets a flag only, audited; users list shows `keySetupRequired`)
 - `PUT /api/users/{id}/send-quota` (body `{"sendQuota":{"messagesPerHour","recipientsPerDay"}}` overrides the account's sending quota; `{"sendQuota":null}` returns it to the install-wide one)
+- `POST /api/users/{id}/send-pause/lift` (SES feedback on only: lifts an automatic sending pause after review; rates restart from the lift; audited; 404 when the account is not paused)
+- `DELETE /api/users/{id}/suppressions/{address}` (SES feedback on only: removes one suppression entry, a complaint included; audited)
+- `GET /api/admin/send-pauses` (SES feedback on only, platform admin: `{"pauses":[{userId,pausedAt,reason}]}`)
+
+SES feedback (all 404 unless `KYPOST_SES_SNS_TOPIC_ARN` is set; [design](superpowers/specs/2026-11-28-ses-feedback-design.md)):
+
+- `POST /api/ses/sns` — the SNS subscription endpoint. No session: the body must be an SNS message of the configured topic, at most 320 KiB, timestamped within 24 hours, signed with `SignatureVersion` 2 by a certificate from `https://sns.<region>.amazonaws.com/…pem`. 403 for a bad signature, 400 otherwise; 503 asks SNS to retry. A `SubscriptionConfirmation` is confirmed only for that topic and host.
+- `GET /api/send/suppressions` — the caller's suppression list, `{"suppressions":[{address,reason,at}]}`; `reason` is `bounce` (kept 365 days) or `complaint`.
+- `DELETE /api/send/suppressions/{address}` — removes one of the caller's `bounce` entries; a `complaint` entry is 403 (staff only).
+- Any send to a suppressed address is refused whole with 422 `{"error","suppressed":[…]}` and nothing charged; a paused account's sends get 403. Scheduled sends return to Drafts with the same reason.
 - `GET|PUT|DELETE /api/users/{id}/imap-config` (assign a user's IMAP/SMTP credentials; `managed: true` locks the user's own route)
 - `GET|PUT|DELETE /api/users/{id}/carddav-client` (same for the outbound CardDAV client)
 
