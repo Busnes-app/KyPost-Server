@@ -18,7 +18,7 @@ import (
 
 func (s *Server) nativeOutbound() sso.NativeOutbound {
 	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate()}
-	if s.sesVerifier != nil {
+	if s.sesVerifier != nil && s.globalStore != nil {
 		out.Feedback = s.globalStore
 	}
 	return out

@@ -44,9 +44,12 @@ type NativeOutbound struct {
 	Orgs interface {
 		Serve(ctx context.Context, org string) error
 	}
-	// Feedback, when set (SES feedback on), records each accepted relay
-	// message ID against its account (state.RecordSESMessage).
-	Feedback *state.Store
+	// Feedback, when set (SES feedback on; a *state.Store), records each
+	// accepted relay message ID and rechecks pauses and suppressions on retry.
+	Feedback interface {
+		RecordSESMessage(ctx context.Context, messageID, userID string, recipients int, now int64) error
+		SendRefusal(ctx context.Context, userID string, recipients []string, now int64) error
+	}
 }
 
 type NativeOutboundResult struct {
@@ -398,10 +401,7 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	messageID, submission := c.relay.DeliverID(c.from, c.delivery.Recipients, c.delivery.Raw)
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
 	if result.Accepted && messageID != "" && s.Feedback != nil {
-		// The send stands either way; an unrecorded ID only leaves its feedback unmapped.
-		if err := s.Feedback.RecordSESMessage(context.WithoutCancel(ctx), messageID, c.userID, len(c.delivery.Recipients), time.Now().Unix()); err != nil && s.Logger != nil {
-			s.Logger.Error("ses message id not recorded", "correlation_id", c.id, "error", err.Error())
-		}
+		s.recordSESMessage(ctx, c, messageID)
 	}
 	if submission != nil && s.Logger != nil {
 		// Provider text can echo credentials or correspondence. Retain only a
@@ -439,6 +439,27 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 		result.SentSaved = err == nil
 	}
 	return result, submission
+}
+
+// sesRecordRetries spaces the attempts to map an accepted message's SES ID.
+var sesRecordRetries = []time.Duration{0, 250 * time.Millisecond, time.Second, 4 * time.Second}
+
+// recordSESMessage maps an accepted delivery's SES message ID, retrying a
+// transient failure. With feedback on, admission and Submit needed the same
+// store moments before, so only a blip in between reaches the last attempt;
+// the send stands either way, and that message's feedback is then unmapped.
+func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundClaim, messageID string) {
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	for _, wait := range sesRecordRetries {
+		time.Sleep(wait)
+		if err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, len(c.delivery.Recipients), time.Now().Unix()); err == nil {
+			return
+		}
+	}
+	if s.Logger != nil {
+		s.Logger.Error("ses message id not recorded; its bounces and complaints will be unmapped", "correlation_id", c.id, "error", err.Error())
+	}
 }
 
 // openStorage proves immutable historical storage only. It deliberately allows

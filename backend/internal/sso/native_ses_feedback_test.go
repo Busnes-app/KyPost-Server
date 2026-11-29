@@ -100,3 +100,40 @@ func TestNativeOutboundRetryRechecksSESFeedback(t *testing.T) {
 		}
 	})
 }
+
+// flakyFeedback fails the first fails RecordSESMessage calls.
+type flakyFeedback struct {
+	*state.Store
+	fails int
+}
+
+func (f *flakyFeedback) RecordSESMessage(ctx context.Context, messageID, userID string, recipients int, now int64) error {
+	if f.fails > 0 {
+		f.fails--
+		return errors.New("transient")
+	}
+	return f.Store.RecordSESMessage(ctx, messageID, userID, recipients, now)
+}
+
+// A transient failure to map an accepted message is retried, so its feedback still maps.
+func TestNativeOutboundRetriesSESMessageRecord(t *testing.T) {
+	ctx := context.Background()
+	saved := sesRecordRetries
+	sesRecordRetries = []time.Duration{0, time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { sesRecordRetries = saved })
+	sender, u, job := outboundFixture(t)
+	store, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	sender.Feedback = &flakyFeedback{Store: store, fails: 2}
+	mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) { return "0107-ses-retried-000000", nil })
+	t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil) })
+	if _, err := sender.Send(ctx, u.ID, "33333333-3333-4333-8333-333333333333", job); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.SESMessageAccount(ctx, "0107-ses-retried-000000"); err != nil || got != u.ID {
+		t.Fatalf("mapping after two transient failures: %q %v", got, err)
+	}
+}
