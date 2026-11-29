@@ -18,7 +18,10 @@ func TestGracefulStopDrainsBeforeClosing(t *testing.T) {
 	srv.Prepare()
 	go func() { _ = srv.Serve() }()
 	base := "http://127.0.0.1:" + os.Getenv("WEB_PORT")
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 	status := func(method, path string) int {
 		req, _ := http.NewRequest(method, base+path, nil)
 		resp, err := client.Do(req)
@@ -35,23 +38,25 @@ func TestGracefulStopDrainsBeforeClosing(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	readinessDrainDelay = 2 * time.Second
-	t.Cleanup(func() { readinessDrainDelay = 5 * time.Second })
-
+	postgres := dbbackend.Postgres()
 	stopped := make(chan struct{})
+	if postgres {
+		originalDelay := readinessDrainDelay
+		readinessDrainDelay = 2 * time.Second
+		t.Cleanup(func() {
+			<-stopped
+			readinessDrainDelay = originalDelay
+		})
+	}
 	var cancelled time.Time
 	start := time.Now()
 	go func() {
 		gracefulStop(srv, func() { cancelled = time.Now() }, d.logger)
 		close(stopped)
 	}()
-	// SQLite closes at once, so a probe may find the listener already gone.
-	for c := status(http.MethodGet, "/readyz"); c != http.StatusServiceUnavailable && (c != 0 || dbbackend.Postgres()); c = status(http.MethodGet, "/readyz") {
-		if time.Since(start) > time.Second {
-			t.Fatalf("/readyz did not turn 503 at SIGTERM: %d", c)
-		}
-	}
-	if !dbbackend.Postgres() {
+	// SQLite has no readiness window. Probing while the listener closes can
+	// leave a new TCP connection that net/http waits to drain.
+	if !postgres {
 		select {
 		case <-stopped:
 		case <-time.After(5 * time.Second):
@@ -60,7 +65,15 @@ func TestGracefulStopDrainsBeforeClosing(t *testing.T) {
 		if cancelled.Sub(start) > time.Second {
 			t.Fatalf("SQLite added a drain delay: work cancelled after %v", cancelled.Sub(start))
 		}
+		if c := status(http.MethodGet, "/livez"); c != 0 {
+			t.Fatalf("listener still open after SQLite shutdown: %d", c)
+		}
 		return
+	}
+	for c := status(http.MethodGet, "/readyz"); c != http.StatusServiceUnavailable; c = status(http.MethodGet, "/readyz") {
+		if time.Since(start) > time.Second {
+			t.Fatalf("/readyz did not turn 503 at SIGTERM: %d", c)
+		}
 	}
 	for time.Since(start) < readinessDrainDelay-500*time.Millisecond {
 		if c := status(http.MethodGet, "/readyz"); c != http.StatusServiceUnavailable {
