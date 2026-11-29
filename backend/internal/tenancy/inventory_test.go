@@ -50,7 +50,7 @@ var tableClass = map[string]map[string]string{
 	},
 	"ingress": {
 		"routes": derived, "bindings": derived,
-		"deliveries": platform, "archived": platform, "limits": platform,
+		"deliveries": platform, "sealed": platform, "archived": platform, "limits": platform,
 	},
 	"cloudflare": {
 		"tables": platform, "revisions": platform, "ledger": platform, "blocks": platform, "status": platform,
