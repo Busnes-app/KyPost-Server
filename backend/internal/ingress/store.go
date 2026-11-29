@@ -112,14 +112,12 @@ CREATE TABLE IF NOT EXISTS limits (id INTEGER PRIMARY KEY CHECK(id=1), message_b
 CREATE TABLE IF NOT EXISTS routes (address TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation INTEGER NOT NULL, active INTEGER NOT NULL, valid_until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS deliveries (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, created INTEGER NOT NULL, digest TEXT NOT NULL DEFAULT '', raw BLOB, state TEXT NOT NULL DEFAULT 'staged', lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(gateway,id));
 CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, address TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(gateway,id,address), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
-`
+` + orgsTable
 
-// orgsSchema is multi mode's per-org fairness (KyPost H8): the orgs a delivery is bound to,
-// so each org's share of the buffer can be counted, and the tombstone age index the expiry
-// pass deletes by. Single mode never writes them. SQLite adds them after the archive
-// migration (SetTenancy); pgSchema has them.
-const orgsSchema = `CREATE TABLE IF NOT EXISTS delivery_orgs (gateway TEXT NOT NULL, id TEXT NOT NULL, org TEXT NOT NULL, PRIMARY KEY(gateway,id,org), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);
+// orgsTable is multi mode's per-org fairness (KyPost H8): each bound mailbox's org, so an
+// org's share of the buffer can be counted (fairness.go). Single mode never writes it.
+// openStore adds it, and the tombstone age index (archivedSchema), to older SQLite files.
+const orgsTable = `CREATE TABLE IF NOT EXISTS delivery_orgs (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, org TEXT NOT NULL, PRIMARY KEY(gateway,id,mailbox), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
 `
 
 // Acknowledged, released and discarded deliveries become tombstones outside
@@ -128,7 +126,8 @@ CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);
 // DELETE; disposition tells audit how the delivery ended. The partial index
 // keeps the per-open legacy check off the payload pages.
 const archivedSchema = `CREATE TABLE IF NOT EXISTS archived (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, recipients TEXT NOT NULL, archived_at INTEGER NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN ('imported','released','discarded','partially_released')), PRIMARY KEY(gateway,id)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS imported ON deliveries(gateway,id) WHERE state='imported';`
+CREATE INDEX IF NOT EXISTS imported ON deliveries(gateway,id) WHERE state='imported';
+CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);`
 
 // ArchivedColumns is the tombstone table shape restore validation expects.
 const ArchivedColumns = "gateway TEXT,id TEXT,sender TEXT,digest TEXT,recipients TEXT,archived_at INTEGER,disposition TEXT"
@@ -294,6 +293,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		if err == nil {
 			err = migrateArchive(context.Background(), db, pg)
 		}
+		if err == nil && !pg {
+			err = addOrgs(db)
+		}
 		if err != nil {
 			_ = db.Close()
 			return nil, err
@@ -330,6 +332,16 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// addOrgs adds delivery_orgs and the archived_at index to a SQLite file that predates them.
+func addOrgs(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('delivery_orgs','archived_at')").Scan(&n); err != nil || n == 2 {
+		return err
+	}
+	_, err := db.Exec(orgsTable + "CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);")
+	return err
+}
 
 // HeldBytes is the accepted mail still waiting to import into mailbox: what
 // it will store once imported, so admission counts it against the quota.

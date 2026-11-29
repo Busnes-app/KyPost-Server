@@ -26,9 +26,7 @@ func fairStore(t *testing.T, limits Limits, multi bool) *Store {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	if multi {
-		if err := s.SetTenancy(orgOfSubject); err != nil {
-			t.Fatal(err)
-		}
+		s.SetTenancy(orgOfSubject)
 	}
 	ctx := context.Background()
 	for _, r := range []Route{proofRoute("a1@example.test", "a1", 1), proofRoute("a2@example.test", "a2", 1), proofRoute("b1@example.test", "b1", 1)} {

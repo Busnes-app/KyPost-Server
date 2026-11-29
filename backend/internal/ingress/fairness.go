@@ -27,24 +27,13 @@ const (
 
 // SetTenancy turns on the multi-mode rules above. orgOf names a bound owner's org ("" for
 // none). Only a multi-mode receiving runtime calls it, once, before serving.
-func (s *Store) SetTenancy(orgOf func(ctx context.Context, issuer, subject string) (string, error)) error {
-	if !s.postgres {
-		var n int
-		if err := s.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('delivery_orgs','archived_at')").Scan(&n); err != nil {
-			return err
-		}
-		if n != 2 {
-			if _, err := s.db.Exec(orgsSchema); err != nil {
-				return err
-			}
-		}
-	}
+func (s *Store) SetTenancy(orgOf func(ctx context.Context, issuer, subject string) (string, error)) {
 	s.orgOf = orgOf
-	return nil
 }
 
-// bindOrg records route's org for a delivery being bound and refuses it when that org
-// already holds its share of the records. It runs inside Bind's admission transaction.
+// bindOrg records route's org for the mailbox being bound and refuses a delivery new to
+// that org once the org holds its share of the records. It runs inside Bind's admission
+// transaction.
 func (s *Store) bindOrg(ctx context.Context, tx *sql.Tx, gateway, id string, route Route) error {
 	if s.orgOf == nil {
 		return nil
@@ -54,16 +43,18 @@ func (s *Store) bindOrg(ctx context.Context, tx *sql.Tx, gateway, id string, rou
 		return err
 	}
 	var bound, held int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM delivery_orgs WHERE gateway=? AND id=? AND org=?", gateway, id, org).Scan(&bound); err != nil || bound > 0 {
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM delivery_orgs WHERE gateway=? AND id=? AND org=?", gateway, id, org).Scan(&bound); err != nil {
 		return err
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM delivery_orgs WHERE org=?", org).Scan(&held); err != nil {
-		return err
+	if bound == 0 {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM (SELECT DISTINCT gateway,id FROM delivery_orgs WHERE org=?) held", org).Scan(&held); err != nil {
+			return err
+		}
+		if held >= max(1, s.limits.Records/2) {
+			return ErrCapacity
+		}
 	}
-	if held >= max(1, s.limits.Records/2) {
-		return ErrCapacity
-	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO delivery_orgs VALUES(?,?,?)", gateway, id, org)
+	_, err = tx.ExecContext(ctx, "INSERT INTO delivery_orgs VALUES(?,?,?,?) ON CONFLICT DO NOTHING", gateway, id, route.Mailbox, org)
 	return err
 }
 
@@ -74,7 +65,7 @@ func (s *Store) admitOrgPayload(ctx context.Context, tx *sql.Tx, gateway, id str
 		return nil
 	}
 	var over int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_orgs o WHERE o.gateway=? AND o.id=? AND ?+(SELECT COALESCE(SUM(length(d.raw)),0) FROM deliveries d JOIN delivery_orgs h ON h.gateway=d.gateway AND h.id=d.id WHERE h.org=o.org) > ?`,
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT org FROM delivery_orgs WHERE gateway=? AND id=?) o WHERE ?+(SELECT COALESCE(SUM(length(d.raw)),0) FROM deliveries d WHERE EXISTS(SELECT 1 FROM delivery_orgs h WHERE h.gateway=d.gateway AND h.id=d.id AND h.org=o.org)) > ?`,
 		gateway, id, size, max(1, s.limits.PayloadBytes/2)).Scan(&over)
 	if err != nil {
 		return err

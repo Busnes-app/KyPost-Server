@@ -546,7 +546,7 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 		if err == nil {
 			// Per-org shares of the cell's buffer, and its expiry (KyPost H8).
 			tdb := r.tenancy
-			err = r.holding.SetTenancy(func(ctx context.Context, issuer, subject string) (string, error) {
+			r.holding.SetTenancy(func(ctx context.Context, issuer, subject string) (string, error) {
 				return tenancy.SubjectOrg(ctx, tdb, issuer, subject)
 			})
 		}
