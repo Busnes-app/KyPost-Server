@@ -267,3 +267,24 @@ func TestSESDrainKeepsRowsItDidNotApply(t *testing.T) {
 		t.Fatalf("held rows after the drain: %+v %v", left, err)
 	}
 }
+
+// An evaluation that read the rates before a staff lift cannot re-pause the
+// account after it: its write is conditional on the lifted_at it counted from.
+func TestSESLiftWinsOverStaleEvaluation(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	_ = s.RecordSESMessage(ctx, "m", "u", 100, sesNow)
+	bounces(t, s, "u", SESHard, 3, sesNow)
+	if paused, _, err := s.EvaluateSESPause(ctx, "u", sesNow); err != nil || !paused {
+		t.Fatal(paused, err)
+	}
+	// A second evaluation read lifted_at=0 and the 3% totals, then staff lift.
+	if err := s.LiftSendPause(ctx, "u", "staff", sesNow+1); err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := s.pauseSES(ctx, "u", 0, sesNow+2, "stale"); err != nil || paused {
+		t.Fatalf("stale evaluation re-paused after the lift: %v %v", paused, err)
+	}
+	if err := s.SendRefusal(ctx, "u", []string{"new@example.org"}, sesNow+3); err != nil {
+		t.Fatalf("lifted account refused: %v", err)
+	}
+}

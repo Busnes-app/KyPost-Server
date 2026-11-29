@@ -201,13 +201,22 @@ func (s *Store) EvaluateSESPause(ctx context.Context, userID string, now int64) 
 		return false, "", nil
 	}
 	reason := fmt.Sprintf("%d hard bounces and %d complaints in %d recipients", hard, complaints, sent)
+	paused, err := s.pauseSES(ctx, userID, lifted, now, reason)
+	return paused, reason, err
+}
+
+// pauseSES pauses userID unless it is already paused or was lifted after the
+// rates were read (lifted is the lifted_at they were counted from), so a
+// lift racing an evaluation is never undone by pre-lift totals.
+func (s *Store) pauseSES(ctx context.Context, userID string, lifted, now int64, reason string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO ses_pauses(user_id,paused,at,lifted_at,reason,lifted_by) VALUES(?,1,?,0,?,'')
-		ON CONFLICT(user_id) DO UPDATE SET paused=1, at=excluded.at, reason=excluded.reason WHERE ses_pauses.paused=0`, userID, now, reason)
+		ON CONFLICT(user_id) DO UPDATE SET paused=1, at=excluded.at, reason=excluded.reason
+		WHERE ses_pauses.paused=0 AND ses_pauses.lifted_at=?`, userID, now, reason, lifted)
 	if err != nil {
-		return false, "", err
+		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, reason, err
+	return n == 1, err
 }
 
 // SESPauseDue is the rate rule: at least 50 recipients, and hard bounces
