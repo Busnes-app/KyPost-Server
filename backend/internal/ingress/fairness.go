@@ -3,6 +3,7 @@ package ingress
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -24,10 +25,65 @@ const (
 	expiryEvery  = time.Minute
 )
 
-// SetTenancy turns on the multi-mode rules above. orgOf names a bound owner's org ("" for
-// none). Only a multi-mode receiving runtime calls it, once, before serving.
-func (s *Store) SetTenancy(orgOf func(ctx context.Context, issuer, subject string) (string, error)) {
+// SetTenancy accounts for frozen pre-upgrade bindings before enabling fairness. Only a
+// multi-mode receiving runtime calls it, before serving. Stop the old writers first.
+func (s *Store) SetTenancy(ctx context.Context, orgOf func(ctx context.Context, issuer, subject string) (string, error)) error {
+	const missing = `FROM bindings b WHERE NOT EXISTS (SELECT 1 FROM delivery_orgs h
+		WHERE h.gateway=b.gateway AND h.id=b.id AND h.mailbox=b.mailbox)`
+	var pending bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 "+missing+")").Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		type owner struct{ issuer, subject string }
+		type binding struct {
+			owner
+			gateway, id, mailbox string
+		}
+		var uncounted []binding
+		rows, err := tx.QueryContext(ctx, "SELECT DISTINCT b.issuer,b.subject,b.gateway,b.id,b.mailbox "+missing)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var b binding
+			if err := rows.Scan(&b.issuer, &b.subject, &b.gateway, &b.id, &b.mailbox); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			uncounted = append(uncounted, b)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		orgs := map[owner]string{}
+		for _, b := range uncounted {
+			org, ok := orgs[b.owner]
+			if !ok {
+				org, err = orgOf(ctx, b.issuer, b.subject)
+				if err != nil {
+					return err
+				}
+				if org == "" {
+					return errors.New("cannot account for an existing receiving binding: reconcile its org membership before retrying")
+				}
+				orgs[b.owner] = org
+			}
+			if _, err := tx.ExecContext(ctx, "INSERT INTO delivery_orgs VALUES(?,?,?,?) ON CONFLICT DO NOTHING", b.gateway, b.id, b.mailbox, org); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	s.orgOf = orgOf
+	return nil
 }
 
 // bindOrg records route's org for the mailbox being bound and refuses a delivery new to
@@ -38,8 +94,11 @@ func (s *Store) bindOrg(ctx context.Context, tx *sql.Tx, gateway, id string, rou
 		return nil
 	}
 	org, err := s.orgOf(ctx, route.Issuer, route.Subject)
-	if err != nil || org == "" {
+	if err != nil {
 		return err
+	}
+	if org == "" {
+		return ErrRoute
 	}
 	var bound, held int
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM delivery_orgs WHERE gateway=? AND id=? AND org=?", gateway, id, org).Scan(&bound); err != nil {

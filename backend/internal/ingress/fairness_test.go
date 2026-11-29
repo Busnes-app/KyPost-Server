@@ -25,10 +25,12 @@ func fairStore(t *testing.T, limits Limits, multi bool) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	if multi {
-		s.SetTenancy(orgOfSubject)
-	}
 	ctx := context.Background()
+	if multi {
+		if err := s.SetTenancy(ctx, orgOfSubject); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, r := range []Route{proofRoute("a1@example.test", "a1", 1), proofRoute("a2@example.test", "a2", 1), proofRoute("b1@example.test", "b1", 1)} {
 		if err := s.SetRoute(ctx, r); err != nil {
 			t.Fatal(err)
@@ -187,5 +189,43 @@ func TestSealedBufferFairnessAndExpiry(t *testing.T) {
 	}
 	if d, err := s.Get(ctx, "g", "shared"); err != nil || d.State != "pending" || d.Raw != nil || len(d.Copies) != 2 {
 		t.Fatalf("expiry did not preserve the accepted sealed delivery: state=%q copies=%d err=%v", d.State, len(d.Copies), err)
+	}
+}
+
+func TestBufferFairnessBackfillsFrozenBindings(t *testing.T) {
+	ctx := context.Background()
+	s := fairStore(t, Limits{MessageBytes: 1024, PayloadBytes: 4096, Records: 8}, false)
+	bind := func(id, who string) error { return s.Bind(ctx, "g", id, "", who+"@example.test") }
+	for _, id := range []string{"old-sealed", "old-raw", "old-staged"} {
+		if err := bind(id, "a1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.AcceptSealed(ctx, "g", "old-sealed", "", []byte("message"), map[string]Copy{"a1": {Raw: []byte(strings.Repeat("s", 1300)), Kind: CopyOwner}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(ctx, "g", "old-raw", "", strings.NewReader(strings.Repeat("r", 400))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetTenancy(ctx, func(context.Context, string, string) (string, error) { return "", nil }); err == nil {
+		t.Fatal("enabled fairness without being able to attribute a frozen binding")
+	}
+	if err := s.SetTenancy(ctx, orgOfSubject); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind("new-a", "a2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind("over-a", "a2"); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("old deliveries did not count against the record share: %v", err)
+	}
+	if err := s.AcceptSealed(ctx, "g", "new-a", "", []byte("message"), map[string]Copy{"a2": {Raw: []byte(strings.Repeat("s", 400)), Kind: CopyOwner}}); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("old deliveries did not count against the byte share: %v", err)
+	}
+	if err := bind("new-b", "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcceptSealed(ctx, "g", "new-b", "", []byte("message"), map[string]Copy{"b1": {Raw: []byte(strings.Repeat("s", 400)), Kind: CopyOwner}}); err != nil {
+		t.Fatalf("backfill starved the other org: %v", err)
 	}
 }

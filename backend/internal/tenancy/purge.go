@@ -399,7 +399,8 @@ func RestoreRead(ctx context.Context, db *sql.DB, epoch string) (bool, error) {
 // PostgreSQL also their schemas, "schemas"). "kept" is subject_orgs: opaque IDs that stop a
 // subject ever joining another org.
 var PurgeCoverage = map[string]string{
-	"state.agent_tokens": "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",
+	"ingress.delivery_orgs": "ingress",
+	"state.agent_tokens":    "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",
 	"state.sessions": "root-state", "state.session_revocations": "root-state", "state.auth_challenges": "root-state",
 	"state.import_jobs": "root-state",
 	"state.processed":   "directories", "state.decisions": "directories", "state.notifications": "directories",
@@ -412,7 +413,7 @@ var PurgeCoverage = map[string]string{
 	"mailbox.usage": "directories", "mailbox.changes": "directories", "mailbox.outbox": "directories",
 	"mailbox.outbox_deliveries": "directories", "mailbox.outbox_independent": "directories",
 	"mailbox.bodies": "directories", "mailbox.body_tombstones": "directories", "mailbox.body_orphans": "directories",
-	"ingress.routes": "ingress", "ingress.bindings": "ingress", "ingress.delivery_orgs": "ingress",
+	"ingress.routes": "ingress", "ingress.bindings": "ingress",
 	"tenancy.import_leases": "ingress", "tenancy.retired_bindings": "ingress", "volumes.documents": "documents", "volumes.doc_keys": "doc_keys", "volumes.accounts": "users.json",
 	"native-authority.directory": "ledger", "native-authority.directory_primary_emails": "ledger",
 	"native-authority.accounts": "ledger", "native-authority.mailboxes": "ledger", "native-authority.addresses": "ledger",
