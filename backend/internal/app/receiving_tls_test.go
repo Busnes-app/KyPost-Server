@@ -48,7 +48,7 @@ type tlsFixture struct {
 
 func multiReceivingFixture(t *testing.T) *tlsFixture {
 	t.Helper()
-	r, _ := receivingFixture(t)
+	r, created := receivingFixture(t)
 	quarantineCLI(t, r)
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
 	testOrgKeys(t)
@@ -71,6 +71,11 @@ func multiReceivingFixture(t *testing.T) *tlsFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	for _, u := range created {
+		if err := tenancy.BindSubject(context.Background(), db, u.NativeMailboxIssuer, u.SSOSub, tlsStaffOrg); err != nil {
+			t.Fatal(err)
+		}
+	}
 	key, err := receivingServerKey()
 	if err != nil {
 		t.Fatal(err)
