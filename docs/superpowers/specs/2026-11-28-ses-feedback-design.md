@@ -70,9 +70,9 @@ KyPost creates no AWS resource. The owner sets:
    which is the account's own address, so the bounce lands in the sender's mailbox. This is the
    form's "returns the bounce to the sender's mailbox" (open question 1).
 6. One HTTPS subscription per topic, to its own cell's `https://<cell API host>/api/ses/sns`,
-   with a delivery policy that retries for the full hour AWS allows. The default is 3 retries
+   with a delivery policy that retries for most of the hour AWS allows (this example spans about 40 minutes). The default is 3 retries
    20 seconds apart, so a one-minute outage would lose feedback. For example:
-   `{"healthyRetryPolicy":{"minDelayTarget":5,"maxDelayTarget":600,"numRetries":15,"numNoDelayRetries":0,"numMinDelayRetries":2,"numMaxDelayRetries":5,"backoffFunction":"exponential"}}`.
+   `{"healthyRetryPolicy":{"minDelayTarget":5,"maxDelayTarget":600,"numRetries":12,"numNoDelayRetries":0,"numMinDelayRetries":2,"numMaxDelayRetries":2,"backoffFunction":"exponential"}}`.
    Attach a dead-letter queue to the subscription so that anything undelivered after the hour is
    kept for the owner to replay.
 7. On each cell's KyPost, `KYPOST_SES_SNS_TOPIC_ARN` (its topic) and
