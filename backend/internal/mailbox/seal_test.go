@@ -182,7 +182,9 @@ func TestNoSealRefusesInMultiMode(t *testing.T) {
 // data key, and on PostgreSQL no WAL segment holds the marker. The client still reads both.
 func TestSealKeylessMultiKeepsRowsCiphertext(t *testing.T) {
 	f := objectBodiesForTest(t)
-	removeSeal := InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, func(), error) { return raw, func() {}, nil })
+	removeSeal := InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+		return raw, nil, func() {}, nil
+	})
 	t.Cleanup(removeSeal)
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "mailbox")
