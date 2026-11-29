@@ -150,8 +150,14 @@ func SESPauseDue(recipients, hard, complaints int) bool {
 }
 
 // SendRefusal is ErrSendPaused for a paused account, a *SuppressedError naming
-// every suppressed recipient, or nil.
+// every suppressed recipient, or nil. It applies the rate rule first, so an
+// account whose earlier feedback crosses the threshold once later sends lift
+// it past the minimum volume, or whose evaluation after a notification failed,
+// is paused before it sends again.
 func (s *Store) SendRefusal(ctx context.Context, userID string, recipients []string, now int64) error {
+	if _, _, err := s.EvaluateSESPause(ctx, userID, now); err != nil {
+		return err
+	}
 	var paused bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ses_pauses WHERE user_id=? AND paused=1)`, userID).Scan(&paused); err != nil {
 		return err

@@ -182,3 +182,22 @@ func TestSESPurgeCoversFeedbackTables(t *testing.T) {
 		t.Fatalf("rows left after purge: %d %v", n, err)
 	}
 }
+
+// Feedback below the minimum volume pauses once accepted sends cross it, at
+// the next send, with no further notification (and so also when the
+// evaluation after a notification was lost).
+func TestSESPauseAppliesWhenVolumeCrossesMinimum(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	_ = s.RecordSESMessage(ctx, "m1", "u", 10, sesNow)
+	bounces(t, s, "u", SESComplaint, 1, sesNow)
+	if paused, _, _ := s.EvaluateSESPause(ctx, "u", sesNow); paused {
+		t.Fatal("paused below the minimum volume")
+	}
+	if err := s.SendRefusal(ctx, "u", []string{"x@example.org"}, sesNow+1); err != nil {
+		t.Fatalf("refused below the minimum: %v", err)
+	}
+	_ = s.RecordSESMessage(ctx, "m2", "u", 40, sesNow+2)
+	if err := s.SendRefusal(ctx, "u", []string{"x@example.org"}, sesNow+3); !errors.Is(err, ErrSendPaused) {
+		t.Fatalf("1 complaint in 50 recipients not paused at the next send: %v", err)
+	}
+}
