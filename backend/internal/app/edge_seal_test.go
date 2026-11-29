@@ -9,6 +9,7 @@ import (
 	"crypto/cipher"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -121,5 +122,25 @@ func TestEdgeSealMultiAccept(t *testing.T) {
 	}
 	if got := inbox(t, r, created[1]); len(got) != 1 || got[0] != marker {
 		t.Fatalf("two's inbox %v", got)
+	}
+}
+
+// A keyless owner's copy is the message plus a GCM nonce and tag. A message that fits the
+// mailbox but whose copy does not is refused at accept, never accepted and then stranded
+// by the importer's size check.
+func TestEdgeSealRefusesACopyOverTheLimit(t *testing.T) {
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	ctx := context.Background()
+	limit := assignment(t, r, created[1]).Limits.MessageBytes
+	head := "From: " + tlsSender + "\r\nTo: two@example.test\r\nSubject: near the limit\r\n\r\n"
+	raw := []byte(head + strings.Repeat("a", int(limit)-len(head)-10))
+	if err := r.bind(ctx, "big", tlsSender, "two@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.accept(ctx, "big", tlsSender, bytes.NewReader(raw)); !errors.Is(err, errMailboxMessageLimit) {
+		t.Fatalf("accepted a copy over the mailbox limit: %v", err)
+	}
+	if s := stateOf(t, r, receivingGateway, "big"); s != "staged" {
+		t.Fatalf("delivery is %s", s)
 	}
 }

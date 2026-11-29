@@ -956,9 +956,6 @@ func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte
 			return nil, release, err
 		}
 		c := ingress.Copy{Raw: sealed, Kind: ingress.CopyOwner}
-		if encrypted && int64(len(sealed)) > a.Limits.MessageBytes {
-			return nil, release, errMailboxMessageLimit
-		}
 		if !encrypted {
 			org, err := tenancy.SubjectOrg(ctx, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
 			if err != nil {
@@ -968,6 +965,11 @@ func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte
 				return nil, release, err
 			}
 			c.Kind = ingress.CopyOrg
+		}
+		// The copy is what the importer admits (an org copy adds a GCM nonce and tag), so
+		// one over the mailbox's limit is refused here, never accepted and stranded.
+		if int64(len(c.Raw)) > a.Limits.MessageBytes {
+			return nil, release, errMailboxMessageLimit
 		}
 		if size += int64(len(c.Raw)); size > receivingLimits.PayloadBytes {
 			return nil, release, ingress.ErrCapacity
