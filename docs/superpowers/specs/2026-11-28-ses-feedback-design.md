@@ -354,7 +354,7 @@ and they too are unset by default.
   `SignatureVersion` 2, certificate host and path, guarded fetch, LRU cache, singleflight,
   fetch budget), `Ours` and `ParseNotice`.
 - `backend/internal/state/ses_feedback.go`: the five tables (`schema.go`, `pg_schema.go`),
-  `SESPauseDue`, the account, org and cell breakers (`sesRule`, `evaluateScope`),
+  the account, org and cell breakers (`sesRule`, `evaluateScope`),
   `SendRefusal`, the list, removal, pause and lift. The org purge (with the org's breaker row,
   `api.rootStateKeys`) and the tenancy store inventory include the tables.
 - `backend/internal/mailmsg/ses_header.go`: `StampSESConfigSet`, which `NativeOutbound` applies
