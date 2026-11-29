@@ -75,19 +75,28 @@ func (s *Store) admitOrgPayload(ctx context.Context, tx *sql.Tx, gateway, id str
 	return nil
 }
 
-// expire archives staged deliveries and prunes tombstones past their age, at most once a minute,
-// inside the caller's writer transaction (multi mode only). Bindings and orgs cascade.
-func (s *Store) expire(ctx context.Context, tx *sql.Tx) error {
+// expire archives staged deliveries and prunes tombstones past their age, at most once a
+// minute, in its own writer transaction before a bind (multi mode only), so a bind that
+// fails never rolls the cleanup back. Bindings and orgs cascade.
+func (s *Store) expire(ctx context.Context) error {
 	now := time.Now()
 	if s.orgOf == nil || now.Unix()-s.expiredAt.Load() < int64(expiryEvery/time.Second) {
 		return nil
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, "DELETE FROM archived WHERE archived_at < ?", now.Add(-TombstoneTTL).Unix()); err != nil {
 		return err
 	}
 	// An expired transaction keeps a tombstone, so it can never reopen with fewer recipients:
 	// a later RCPT for another recipient or its DATA is refused, and the sender retries.
 	if err := archive(ctx, tx, s.postgres, "INSERT", "discarded", "state='staged' AND created < ?", now.Add(-StagedTTL).Unix()); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.expiredAt.Store(now.Unix())

@@ -537,16 +537,16 @@ func (s *Store) Bind(ctx context.Context, gateway, deliveryID, sender, recipient
 	if !identifier(gateway) || !identifier(deliveryID) || !address(sender, true) || !address(recipient, false) {
 		return ErrConflict
 	}
+	// Single mode: no age-based deletion, including staged transactions; finite records
+	// refuse admission until explicit fenced cleanup. Multi mode expires (fairness.go).
+	if err := s.expire(ctx); err != nil {
+		return err
+	}
 	tx, err := s.admissionTx(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Single mode: no age-based deletion, including staged transactions; finite records
-	// refuse admission until explicit fenced cleanup. Multi mode expires (fairness.go).
-	if err := s.expire(ctx, tx); err != nil {
-		return err
-	}
 	var oldSender, state string
 	err = tx.QueryRowContext(ctx, "SELECT sender,state FROM deliveries WHERE gateway=? AND id=?", gateway, deliveryID).Scan(&oldSender, &state)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

@@ -103,8 +103,9 @@ func TestBufferExpiry(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.expiredAt.Store(0)
-		if err := s.Bind(ctx, "g", "trigger", "", "b1@example.test"); err != nil {
-			t.Fatal(err)
+		// The pass runs even when the bind that triggers it fails: it commits on its own.
+		if err := s.Bind(ctx, "g", "trigger", "", "nobody@example.test"); !errors.Is(err, ErrRoute) {
+			t.Fatalf("bind to an unknown address: %v", err)
 		}
 		var ids []string
 		rows, err := s.db.Query("SELECT id FROM deliveries UNION ALL SELECT id FROM archived ORDER BY 1")
@@ -119,9 +120,9 @@ func TestBufferExpiry(t *testing.T) {
 			ids = append(ids, id)
 		}
 		_ = rows.Close()
-		want := "held,kept,new,old,trigger"
+		want := "held,kept,new,old"
 		if !multi {
-			want = "gone,held,kept,new,old,trigger"
+			want = "gone,held,kept,new,old"
 		}
 		if got := strings.Join(ids, ","); got != want {
 			t.Errorf("multi=%v left %s, want %s", multi, got, want)
