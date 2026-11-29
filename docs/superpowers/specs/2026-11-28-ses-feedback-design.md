@@ -120,7 +120,7 @@ following, in order, and refuses with `400` (`403` for a bad signature) at the f
      here only for the allowlisted topic. The response body is not logged.
    - `UnsubscribeConfirmation`: logged, `200`, nothing done. Re-subscribing is the owner's
      job.
-   - `Notification`: processed as below, then `200`. A database failure gives `503`, so SNS
+   - `Notification`: processed as below, then `200` if applied or ignored, `202` if held. A database failure gives `503`, so SNS
      retries.
 
 The route sits outside the session, CSRF and org middleware (`withPublicRoute`). It has no
@@ -161,18 +161,14 @@ So an unmapped notification's events wait an hour in `ses_pending` (install-wide
 expire. An elected API worker sweeps expired rows once a minute, even when the cell is idle.
 Only this cell's events are held: a foreign notice is dropped first ("Multi-cell").
 
-Recording and holding cannot miss each other (review H12a). Each side writes its own row, then
-reads the other's: `RecordSESMessage` inserts the mapping, then drains `ses_pending` for that
-ID; `HoldSESEvent` inserts the pending row, then looks the mapping up and drains if found. Each
-statement commits before the next read, so whichever write commits second sees the first.
-A drain deletes only the rows it applied, by row ID, and `RecordSESEvent`'s key makes a double
-apply harmless.
+Recording and holding cannot miss each other (review H12a). The mapping and drain commit in
+one write transaction. Before holding each event, the notification path rechecks for a mapping
+in its own write transaction; if a mapping won the race, it applies the event immediately.
+SQLite and PostgreSQL serialize these writes. Only the held rows actually applied are removed.
 
-An unmapped notice answers `200`, like an applied one (review H12b). That is deliberate: its
-events are already held for an hour, as long as SNS can retry at all (an HTTP/S delivery
-policy's total retry time is capped at 3,600 seconds). A `5xx` would only make SNS redeliver
-what is already stored. The log line
-says `unmapped`, so the two cases stay distinct for operators.
+A notice with durably held events answers `202 Accepted` (review H12b), distinct from `200`
+for an applied or intentionally ignored notice. SNS need not redeliver feedback already held
+for reconciliation.
 
 ## The per-account suppression list
 

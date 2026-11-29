@@ -111,9 +111,14 @@ func (s *Server) handleSESNotification(w http.ResponseWriter, r *http.Request) {
 	case "UnsubscribeConfirmation":
 		s.logger.Warn("sns subscription removed", "task_id", "ses-feedback", "correlation_id", m.MessageID)
 	default:
-		if err := s.applySESNotice(r, m); err != nil {
+		held, err := s.applySESNotice(r, m)
+		if err != nil {
 			s.logger.Error("ses notification not recorded", "task_id", "ses-feedback", "correlation_id", m.MessageID, "error", err.Error())
 			http.Error(w, "notification not recorded; retry", http.StatusServiceUnavailable)
+			return
+		}
+		if held {
+			w.WriteHeader(http.StatusAccepted)
 			return
 		}
 	}
@@ -122,34 +127,40 @@ func (s *Server) handleSESNotification(w http.ResponseWriter, r *http.Request) {
 
 // applySESNotice records a verified notification's bounces and complaints
 // against the account that sent the message, then re-evaluates its rates.
-func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
+// It reports whether any events were held pending the message ID mapping.
+func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) (bool, error) {
 	notice, err := sesfeedback.ParseNotice(m.Message)
 	if err != nil || len(notice.Events) == 0 {
-		return nil // signed by AWS but not a bounce or complaint: nothing to do
+		return false, nil // signed by AWS but not a bounce or complaint: nothing to do
 	}
 	if !s.sesVerifier.Ours(notice) {
 		// Another cell's mail (owner D4), or an identity notification: never stored.
 		s.logger.Warn("ses notification dropped", "task_id", "ses-feedback", "correlation_id", m.MessageID, "result", "foreign_configuration_set")
-		return nil
+		return false, nil
 	}
 	ctx := r.Context()
 	userID, orgID, err := s.globalStore.SESMessageAccount(ctx, notice.MessageID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := time.Now().Unix()
 	if userID == "" {
 		// This cell's mail that beat its mapping: held for an hour, applied
 		// if RecordSESMessage follows.
+		var held bool
 		for _, e := range notice.Events {
 			if len(e.Address) <= maxSuppressedAddress {
-				if err := s.globalStore.HoldSESEvent(ctx, sesEventID(notice.MessageID, e), notice.MessageID, e.Kind, e.Address, now); err != nil {
-					return err
+				waiting, err := s.globalStore.HoldSESEvent(ctx, sesEventID(notice.MessageID, e), notice.MessageID, e.Kind, e.Address, now)
+				if err != nil {
+					return false, err
 				}
+				held = held || waiting
 			}
 		}
-		s.logger.Info("ses notification unmapped", "task_id", "ses-feedback", "correlation_id", m.MessageID)
-		return nil
+		if held {
+			s.logger.Info("ses notification held for mapping", "task_id", "ses-feedback", "correlation_id", m.MessageID)
+		}
+		return held, nil
 	}
 	counted := false
 	for _, e := range notice.Events {
@@ -158,19 +169,19 @@ func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
 		}
 		added, err := s.globalStore.RecordSESEvent(ctx, sesEventID(notice.MessageID, e), userID, notice.MessageID, e.Kind, e.Address, now)
 		if err != nil {
-			return err
+			return false, err
 		}
 		counted = counted || added && (e.Kind == state.SESHard || e.Kind == state.SESComplaint)
 	}
 	s.logger.Info("ses notification recorded", "task_id", "ses-feedback", "user_id", userID, "correlation_id", m.MessageID, "result", strconv.Itoa(len(notice.Events)))
 	if !counted {
-		return nil
+		return false, nil
 	}
 	scope, reason, err := s.globalStore.EvaluateSESPause(ctx, userID, orgID, now)
 	if scope != "" {
 		s.logger.Warn("sending paused for review", "task_id", "ses-feedback", "user_id", userID, "target", scope, "action", "send_pause", "result", reason)
 	}
-	return err
+	return false, err
 }
 
 // handleOwnSuppressions lists the caller's suppression list.

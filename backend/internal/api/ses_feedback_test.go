@@ -222,7 +222,7 @@ func TestSESNotificationPausesAndStaffLift(t *testing.T) {
 	if rec := sns.post(t, srv, forged); rec.Code != http.StatusForbidden {
 		t.Fatalf("forged notification: %d", rec.Code)
 	}
-	if rec := sns.post(t, srv, sesNotification("sns-2", sesBounce("other-cell-msg", "Permanent", "c@example.org"))); rec.Code != http.StatusOK {
+	if rec := sns.post(t, srv, sesNotification("sns-2", sesBounce("no-mapping", "Permanent", "c@example.org"))); rec.Code != http.StatusAccepted {
 		t.Fatalf("unmapped notification: %d", rec.Code)
 	}
 	if rec := sns.post(t, srv, sesNotification("sns-3", sesBounce("ses-msg-1", "Transient", "c@example.org"))); rec.Code != http.StatusOK {
@@ -331,8 +331,12 @@ func TestSESForeignNoticeDropped(t *testing.T) {
 	foreign := strings.Replace(sesBounce("m-foreign", "Permanent", "f@example.org"), sesTestConfigSet, "kypost-cell-b", 1)
 	identity := `{"notificationType":"Bounce","mail":{"messageId":"m-identity"},"bounce":{"bounceType":"Permanent","bouncedRecipients":[{"emailAddress":"i@example.org"}]}}`
 	for i, msg := range []string{foreign, identity, sesBounce("m-own", "Permanent", "o@example.org")} {
-		if rec := sns.post(t, srv, sesNotification("sns-d"+strconv.Itoa(i), msg)); rec.Code != http.StatusOK {
-			t.Fatalf("notice %d: %d", i, rec.Code)
+		want := http.StatusOK // foreign notices are dropped, not held
+		if i == 2 {
+			want = http.StatusAccepted
+		}
+		if rec := sns.post(t, srv, sesNotification("sns-d"+strconv.Itoa(i), msg)); rec.Code != want {
+			t.Fatalf("notice %d: %d, want %d", i, rec.Code, want)
 		}
 	}
 	now := time.Now().Unix()
