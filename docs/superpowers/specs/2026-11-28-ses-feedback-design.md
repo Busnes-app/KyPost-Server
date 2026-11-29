@@ -246,7 +246,7 @@ and they too are unset by default.
 
 - `backend/internal/sesfeedback/sns.go`: `Verifier` (topic, freshness, `SignatureVersion` 2,
   certificate host, guarded fetch, cache) and `ParseNotice`.
-- `backend/internal/state/ses_feedback.go`: the four tables (`schema.go`, `pg_schema.go`),
+- `backend/internal/state/ses_feedback.go`: the five tables (`schema.go`, `pg_schema.go`),
   `SESPauseDue`, `SendRefusal`, the list, removal, pause and lift. The org purge and the
   tenancy store inventory include the tables.
 - `backend/internal/mailmsg`: `writeSMTPMessageReply` drives DATA through `smtp.Client.Text` and

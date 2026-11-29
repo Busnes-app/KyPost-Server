@@ -193,7 +193,7 @@ Off unless `KYPOST_SES_SNS_TOPIC_ARN` is set ([design](docs/superpowers/specs/20
 - **Replays change nothing.** Each recipient's event is keyed by the SNS message ID and stored once, so a replay inside the window cannot re-count a bounce or bring back an entry the user removed.
 - **Nothing in the message names the account.** Feedback is mapped through the message ID SES returns in its SMTP `250` reply, recorded after acceptance. No header is added, so a relay that is not SES leaks nothing.
 - **A user cannot clear a complaint.** A complaint entry is removed only by staff, with step-up. Lifting a pause also needs step-up. Both are logged with actor and target.
-- **Each cell sees every cell's bounces.** SNS fans out to every subscribed cell. A cell keeps nothing for a message ID it did not send.
+- **Each cell sees every cell's bounces.** SNS fans out to every subscribed cell. A cell holds the events of a message ID it does not know (another cell's, or one that beat its record) for one hour in `ses_pending`, then deletes them.
 
 ### PGP Key Custody
 
