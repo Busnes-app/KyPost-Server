@@ -42,8 +42,8 @@ func testOrgKeys(t *testing.T) {
 	})
 	// Multi mode refuses to store mail without a seal: an explicit no-op one, so owners
 	// without a key take the org path, unless the test installed its own first.
-	unseal := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, func(), error) {
-		return raw, func() {}, nil
+	unseal := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		return raw, nil, func() {}, nil
 	})
 	t.Cleanup(func() { unseal(); remove(); sealOrg, openOrg = seal, open })
 }
@@ -59,15 +59,15 @@ func TestEdgeSealMultiAccept(t *testing.T) {
 	}
 	var failing atomic.Bool
 	// Installed before the fixture, so it is this seal and not testOrgKeys' no-op.
-	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, owner mailbox.Owner, raw []byte) ([]byte, func(), error) {
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, owner mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		if failing.Load() {
-			return nil, nil, errors.New("owner unreadable")
+			return nil, nil, nil, errors.New("owner unreadable")
 		}
 		if owner.Subject != "one" {
-			return raw, func() {}, nil // no usable key
+			return raw, nil, func() {}, nil // no usable key
 		}
 		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
-		return sealed, func() {}, err
+		return sealed, nil, func() {}, err
 	}))
 	r, created := importFixture(t, receivingOrgA, receivingOrgB)
 	ctx := context.Background()
@@ -159,12 +159,12 @@ func TestEdgeSealHoldsOneKeyAtATime(t *testing.T) {
 		t.Fatal(err)
 	}
 	var live, most atomic.Int32
-	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, func(), error) {
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		n := live.Add(1)
 		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
 		}
 		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
-		return sealed, func() { live.Add(-1) }, err
+		return sealed, nil, func() { live.Add(-1) }, err
 	}))
 	r, _ := importFixture(t, receivingOrgA, receivingOrgB)
 	deliver(t, r, "holds", "one@example.test", "two@example.test")
@@ -182,9 +182,9 @@ func TestEdgeSealQuotaCountsTheCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, func(), error) {
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
-		return sealed, func() {}, err
+		return sealed, nil, func() {}, err
 	}))
 	r, created := importFixture(t, receivingOrgA, receivingOrgB)
 	ctx := context.Background()

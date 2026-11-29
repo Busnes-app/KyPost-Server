@@ -32,9 +32,9 @@ func installSeal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	removeSeal := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, func(), error) {
+	removeSeal := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
-		return sealed, func() {}, err
+		return sealed, nil, func() {}, err
 	})
 	t.Cleanup(removeSeal)
 }
@@ -198,12 +198,12 @@ func TestSealCrashBeforeCommitLosesNothing(t *testing.T) {
 	}
 	// The process dies between bob's seal and his commit: the context ends there.
 	crash, die := context.WithCancel(context.Background())
-	removeSeal := mailbox.InstallSeal(func(_ context.Context, owner mailbox.Owner, raw []byte) ([]byte, func(), error) {
+	removeSeal := mailbox.InstallSeal(func(_ context.Context, owner mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
 		if owner.Subject == "bob" {
 			die()
 		}
-		return sealed, func() {}, err
+		return sealed, nil, func() {}, err
 	})
 	t.Cleanup(removeSeal)
 	if err := s.Import(crash, "maddy", "d", resolve); err == nil {

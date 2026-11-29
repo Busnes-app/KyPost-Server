@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS labels (name TEXT PRIMARY KEY COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, folder TEXT NOT NULL REFERENCES folders(name), raw BLOB, digest TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL, sent_to TEXT NOT NULL, cc TEXT NOT NULL, bcc TEXT NOT NULL, at_utc TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, draft INTEGER NOT NULL DEFAULT 0, labels TEXT NOT NULL DEFAULT '[]');
 CREATE INDEX IF NOT EXISTS message_folder_ids ON messages(folder,id) WHERE raw IS NOT NULL;
 CREATE INDEX IF NOT EXISTS message_folder_digests ON messages(folder,digest) WHERE raw IS NOT NULL;
+CREATE TABLE IF NOT EXISTS shared_reads (member TEXT NOT NULL, message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, PRIMARY KEY(member,message_id));
+CREATE INDEX IF NOT EXISTS shared_reads_message ON shared_reads(message_id);
 CREATE TABLE IF NOT EXISTS imported (message_id INTEGER PRIMARY KEY REFERENCES messages(id));
 CREATE TABLE IF NOT EXISTS import_verdicts (message_id INTEGER PRIMARY KEY REFERENCES messages(id), label TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS receipts (gateway TEXT NOT NULL, delivery TEXT NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, message_id INTEGER NOT NULL REFERENCES messages(id), PRIMARY KEY(gateway,delivery));
@@ -392,14 +394,19 @@ func (s *Store) Import(ctx context.Context, receipt Receipt, input io.Reader) (i
 // ImportSealed is Import for a copy the multi-mode edge already sealed to the owner's key
 // (ingress.CopyOwner): sealed is stored byte for byte, never sealed again, under digest,
 // the received bytes' SHA-256, so replays and the receipt match as for Import.
-func (s *Store) ImportSealed(ctx context.Context, receipt Receipt, sealed []byte, digest string) (int64, error) {
+func (s *Store) ImportSealed(ctx context.Context, receipt Receipt, sealed []byte, digest string, members []string) (int64, error) {
 	if len(digest) != 64 {
 		return 0, ErrConflict
 	}
-	return s.Import(context.WithValue(ctx, presealedKey{}, digest), receipt, bytes.NewReader(sealed))
+	return s.Import(context.WithValue(ctx, presealedKey{}, presealed{digest, members}), receipt, bytes.NewReader(sealed))
 }
 
 type presealedKey struct{}
+
+type presealed struct {
+	digest  string
+	members []string
+}
 
 // HasReceipt reports whether the mailbox holds delivery (gateway, delivery)'s receipt.
 func (s *Store) HasReceipt(ctx context.Context, gateway, delivery string) (bool, error) {
@@ -430,11 +437,12 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// Received and imported mail is sealed before anything is written; digest stays
 	// the received bytes' so exact replays and import duplicates still match.
 	sealed := false
-	if pre, ok := ctx.Value(presealedKey{}).(string); ok && gateway != "" {
-		sealed, digest = true, pre // ImportSealed: the edge sealed it
+	var members []string
+	if pre, ok := ctx.Value(presealedKey{}).(presealed); ok && gateway != "" {
+		sealed, digest, members = true, pre.digest, pre.members // ImportSealed: the edge sealed it
 	} else if gateway != "" || imported != nil {
 		var release func()
-		sealed, raw, release, err = s.sealIncoming(ctx, raw)
+		sealed, raw, members, release, err = s.sealIncoming(ctx, raw)
 		// Held through the commit below: the key cannot change before the message lands.
 		defer release()
 		if err != nil {
@@ -511,6 +519,13 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	var id int64
 	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft).Scan(&id); err != nil {
 		return 0, err
+	}
+	if sealed {
+		for _, member := range members {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO shared_reads(member,message_id) VALUES(?,?)", member, id); err != nil {
+				return 0, err
+			}
+		}
 	}
 	if gateway != "" {
 		if _, err = tx.ExecContext(ctx, "INSERT INTO receipts VALUES(?,?,?,?,?)", gateway, delivery, envelope, digest, id); err != nil {
@@ -748,6 +763,9 @@ func (s *Store) relocate(ctx context.Context, folder string, id int64, target st
 		return tx.Commit()
 	}
 	if target == "" {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM shared_reads WHERE message_id=?", id); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, "UPDATE messages SET raw=NULL,sender='',subject='',sent_to='',cc='',bcc='',labels='[]' WHERE id=?", id)
 		if err == nil {
 			err = s.tombstone(ctx, tx, id)

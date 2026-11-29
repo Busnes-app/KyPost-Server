@@ -11,6 +11,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
@@ -165,6 +166,18 @@ func (s *Server) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 			out = append([]clientMailbox{box}, out...)
 		} else {
 			out = append(out, box)
+		}
+	}
+	if s.multiTenant() {
+		ids, err := tenancy.SharedMailboxCandidates(r.Context(), s.tenancy, ac.UserID)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		for _, id := range ids {
+			if a, ok := s.sharedMailboxAssignment(r, ac, id); ok {
+				out = append(out, clientMailbox{ID: id, Kind: "shared", Addresses: []clientAddress{{Address: a.Address, Kind: "primary"}}})
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"mailboxes": out})

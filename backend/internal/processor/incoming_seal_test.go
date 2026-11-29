@@ -46,7 +46,7 @@ func TestIncomingSeal(t *testing.T) {
 	}
 	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, nil)
 	seal := func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, error) {
-		got, release, err := sealFn(ctx, owner, raw)
+		got, _, release, err := sealFn(ctx, owner, raw)
 		if release != nil {
 			release()
 		}
@@ -65,7 +65,7 @@ func TestIncomingSeal(t *testing.T) {
 	if _, err := seal(ctx, mailbox.Owner{Issuer: issuer, Subject: "nobody", Mailbox: "x"}, sealRaw); err == nil {
 		t.Fatal("an unreadable owner was not refused")
 	}
-	if got, err := sealTo(users.User{}, sealRaw, nil, nil); !errors.Is(err, errNoIncomingKey) || got != nil {
+	if got, _, err := sealTo(users.User{}, sealRaw, nil, nil); !errors.Is(err, errNoIncomingKey) || got != nil {
 		t.Fatalf("keyless account: %v", err)
 	}
 	if err := p.globalStore.SetSetting(state.EncryptionPolicySetting, `{"key":"required","incoming":"off"}`); err != nil {
@@ -680,7 +680,7 @@ func TestIncomingSealFansOutToMembers(t *testing.T) {
 	owner := mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}
 	readers := func() []string {
 		t.Helper()
-		sealed, release, err := sealFn(context.Background(), owner, sealRaw)
+		sealed, _, release, err := sealFn(context.Background(), owner, sealRaw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -754,7 +754,7 @@ func TestIncomingSealSkipsMemberKeyThatCannotEncrypt(t *testing.T) {
 		t.Fatal(err)
 	}
 	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(context.Context, string) ([]string, error) { return []string{signer.ID}, nil })
-	sealed, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
+	sealed, _, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
 	if err != nil {
 		t.Fatalf("a signing-only member blocked the mailbox's mail: %v", err)
 	}
@@ -802,7 +802,7 @@ func TestIncomingSealReadsMembersBeforeHoldingTheOwner(t *testing.T) {
 		}
 		return nil, nil
 	})
-	sealed, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
+	sealed, _, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +847,7 @@ func TestIncomingSealLeavesOutAMemberOfAnotherKeyVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(context.Context, string) ([]string, error) { return []string{member.ID}, nil })
-	sealed, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
+	sealed, _, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
 	if err != nil {
 		t.Fatalf("a v6 member blocked the mailbox's mail: %v", err)
 	}

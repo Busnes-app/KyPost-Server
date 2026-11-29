@@ -55,6 +55,8 @@ All files in this package. Internal storage and complete `imap.Client` implement
 
 - Object bodies (MH11, multi only): a store opened while the `objectBodies` hook is set (`SetObjectBodies`, installed by every multi process: `app.useObjectBodies`) keeps bodies of `ObjectThreshold` (128 KiB) or more in `vol.Object`; `raw` holds empty and `bodies(message_id, object, size, sha256)` names the object. Every body read goes through `Store.body`, every write through `stash` before its transaction (append) or inside it (Sent copy, incoming encryption, re-encryption), then `name` and `commitBody`. An object is deleted at once only if its row was never committed (`release`); after `Commit` is attempted the sweep decides. Expunge and replacement tombstone (`body_tombstones`); `SweepBodies` deletes after `BodyRetention` on database time, orphans after a first sighting (`body_orphans`). The `bodies` triggers keep `usage` equal to an in-row body. The three tables exist in every schema so capsule copies match; single mode never writes them.
 
+- `shared_reads` records the member account IDs actually included by the seal, in the same transaction as their ciphertext. `RawShared` joins the grant and live row and resolves the object in one snapshot. Clear grants on replacement or hard removal; legacy or unsealed mail has none.
+
 ## Work Guidance
 
 - `Client.MailSourceIdentity` binds immutable owner plus database namespace. API/daemon require the account state and cache to match before using numeric references. Only newly provisioned account state can be native; switching is refused.

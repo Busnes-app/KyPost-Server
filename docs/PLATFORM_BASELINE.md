@@ -622,6 +622,14 @@ are unchanged: without the header below every route serves the primary mailbox.
   `GET /api/mailboxes`; do not retry. Message references are per mailbox; never
   send one to another mailbox. `from` names an active address of the selected
   mailbox (omitted means its primary address).
+- Multi-tenant membership adds `kind:"shared"` (read-only, no usage) to the
+  mailbox list. Send the selected header only on `GET /api/inbox`,
+  `GET /api/inbox/folders`, `GET /api/mail/body` and `GET /api/mail/pgp-payload`.
+  The inbox uses full pages with an optional `before` reference, not a delta
+  cursor. Message payloads are OpenPGP for client-side decryption; the body
+  route never returns plaintext. A message without a grant and a missing
+  message both answer 404. Sending, search, attachment fetch, changes, import
+  and export remain owner-only. Do not show owner actions for a shared mailbox.
 - Every other route (devices, pairing, notifications, contacts, CardDAV, PGP
   keys, settings, rule definitions, labels, import status and cancel) is per
   user and ignores the header;

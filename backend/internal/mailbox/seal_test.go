@@ -25,9 +25,9 @@ func installTestSeal(t *testing.T) {
 	t.Helper()
 	id, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.test")
 	must(t, err)
-	removeSeal := InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, func(), error) {
+	removeSeal := InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
 		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
-		return sealed, func() {}, err
+		return sealed, nil, func() {}, err
 	})
 	t.Cleanup(removeSeal)
 }
@@ -109,7 +109,9 @@ func TestSealTooLargeRefuses(t *testing.T) {
 // An owner without a usable key gets the mail as received (the seal returns it), and
 // the backlog sweep's CAS replacement later seals it in place, subject column included.
 func TestSealKeylessThenBacklog(t *testing.T) {
-	removeSeal := InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, func(), error) { return raw, func() {}, nil })
+	removeSeal := InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+		return raw, nil, func() {}, nil
+	})
 	t.Cleanup(removeSeal)
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "mailbox")
