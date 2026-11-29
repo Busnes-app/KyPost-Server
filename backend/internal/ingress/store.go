@@ -687,6 +687,9 @@ func (s *Store) Accept(ctx context.Context, gateway, id, sender string, raw io.R
 }
 
 func (s *Store) admitPayload(ctx context.Context, tx *sql.Tx, size int64) error {
+	if size > s.limits.PayloadBytes {
+		return ErrCapacity
+	}
 	if err := s.checkAdmission(ctx, tx, size); err != nil {
 		return err
 	}

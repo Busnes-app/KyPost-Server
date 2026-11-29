@@ -71,7 +71,7 @@ func (s *Store) checkAdmission(ctx context.Context, tx *sql.Tx, payload int64) e
 			return err
 		}
 	}
-	if pageSize < 512 || pageSize > 65536 || pageSize&(pageSize-1) != 0 || payload < 0 || payload > s.limits.MessageBytes {
+	if pageSize < 512 || pageSize > 65536 || pageSize&(pageSize-1) != 0 || payload < 0 || payload > s.limits.PayloadBytes {
 		return errors.New("invalid receiving storage geometry; preserve mail and repair storage")
 	}
 	growth := 32*pageSize + 2*payload
