@@ -339,7 +339,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$LEG" = stores ]; then
-            pkgs=(./internal/dbbackend/... ./internal/state/... ./internal/mailbox/... ./internal/ingress/... ./internal/cfreceiving/... ./internal/sso/... ./internal/backup/... ./internal/app/... ./internal/worker/... ./internal/replica/... ./internal/mfa/... ./internal/captcha/... ./internal/kycalendar/... ./internal/suitepair/... ./internal/tenancy/... ./internal/vol/... ./internal/volumes/... ./internal/users/... ./internal/contacts/... ./internal/processor/... ./internal/health/...)
+            pkgs=(./internal/dbbackend/... ./internal/state/... ./internal/mailbox/... ./internal/ingress/... ./internal/cfreceiving/... ./internal/sso/... ./internal/backup/... ./internal/app/... ./internal/worker/... ./internal/replica/... ./internal/mfa/... ./internal/captcha/... ./internal/kycalendar/... ./internal/suitepair/... ./internal/tenancy/... ./internal/vol/... ./internal/volumes/... ./internal/users/... ./internal/contacts/... ./internal/processor/... ./internal/health/... ./internal/sendadmit/...)
             # Every package whose tests reach dbbackend (so the variable changes them),
             # but internal/api, must be in pkgs.
             go list "${pkgs[@]}" | LC_ALL=C sort > "$RUNNER_TEMP/listed"

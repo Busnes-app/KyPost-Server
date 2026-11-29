@@ -141,6 +141,29 @@ func InstallSendQuota(q SendQuota) SendQuota {
 	return q
 }
 
+// HostedSendQuota is the hosted plans' limit per account (KyPost H9): 20
+// messages an hour and 100 recipients in any rolling 24 hours.
+var HostedSendQuota = SendQuota{MessagesPerHour: 20, RecipientsPerDay: 100}
+
+// MemberSendQuota is the quota one account sends under. Single-tenant: the
+// account's valid override, else InstallSendQuota(install). Multi-tenant:
+// HostedSendQuota is both the default and the ceiling, which the env vars and
+// an override may lower but never raise (config.yaml's sendQuota is ignored).
+func MemberSendQuota(install SendQuota, override *SendQuota, multi bool) SendQuota {
+	if !multi {
+		if override != nil && override.Valid() {
+			return *override
+		}
+		return InstallSendQuota(install)
+	}
+	q := InstallSendQuota(HostedSendQuota)
+	q = SendQuota{min(q.MessagesPerHour, HostedSendQuota.MessagesPerHour), min(q.RecipientsPerDay, HostedSendQuota.RecipientsPerDay)}
+	if override != nil && override.Valid() {
+		q = SendQuota{min(q.MessagesPerHour, override.MessagesPerHour), min(q.RecipientsPerDay, override.RecipientsPerDay)}
+	}
+	return q
+}
+
 // Get reads e. A set but malformed or out-of-range value is an error naming the variable.
 func (e IntEnv) Get() (int, error) {
 	raw := strings.TrimSpace(os.Getenv(e.Key))

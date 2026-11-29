@@ -19,8 +19,10 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
+	"github.com/Busnes-app/kypost-server/backend/internal/sendadmit"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -31,6 +33,16 @@ var (
 	oooQueueNative = func(ctx context.Context, p *Poller, mailboxID, id string, job mailbox.OutboundJob) error {
 		return sso.NativeOutbound{ConfigDir: p.configDir, StateRoot: p.stateDir, SecretDir: config.SecretDir(), Accounts: p.users,
 			Domains: sso.NewNativeDomainStore(p.configDir), Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log}.Queue(ctx, mailboxID, id, job)
+	}
+	// oooAddressOrg is the org of the account owning an active native
+	// address, "" for none or on any read failure.
+	oooAddressOrg = func(p *Poller, addr string) string {
+		if owner := oooAddressOwner(p, addr); owner != "" {
+			if u, err := p.users.Get(owner); err == nil {
+				return u.OrgID
+			}
+		}
+		return ""
 	}
 	oooSuiteMember = func(ctx context.Context, p *Poller, u users.User, addr string) bool {
 		dir, ok := sso.NewStore(p.configDir).Load().SuiteDirectory()
@@ -264,12 +276,8 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 		skip("already_answered")
 		return
 	}
-	if refused := p.sesRefusesOOO(ctx, u, orig.sender, now); refused != "" {
+	if refused := p.admitOOO(ctx, u, key, orig.sender, now); refused != "" {
 		skip(refused)
-		return
-	}
-	if !p.admitOOO(ctx, u, key, now) {
-		skip("quota")
 		return
 	}
 	inReplyTo, refs := mailmsg.ReplyThreading(orig.messageID, orig.references, orig.inReplyTo)
@@ -294,7 +302,14 @@ func oooSubject(s string) string {
 // oooLocal reports whether sender is inside the organisation: at an
 // established native mail domain (native mailbox) or a suite member in
 // KyIdentity. Retired domains prove nothing: they may now belong to anyone.
+//
+// In multi mode one native domain is shared by every org, so a domain or a
+// directory match proves nothing (KyPost H1): a colleague is the owner of an
+// active native address who belongs to u's own org.
 func (p *Poller) oooLocal(ctx context.Context, uc userCtx, u users.User, sender string) bool {
+	if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil && g.DB != nil {
+		return p.oooSameOrg(u, sender)
+	}
 	if uc.mailbox != "" {
 		if set, err := sso.NewNativeDomainStore(p.configDir).ReadSet(); err == nil && set.Domains[sso.AddressDomain(sender)].Established {
 			return true
@@ -303,31 +318,44 @@ func (p *Poller) oooLocal(ctx context.Context, uc userCtx, u users.User, sender 
 	return oooSuiteMember(ctx, p, u, sender)
 }
 
-// admitOOO charges the reply to the user's send quota, keyed by the claim so
-// it is never charged twice.
-func (p *Poller) admitOOO(ctx context.Context, u users.User, key string, now time.Time) bool {
-	if p.globalStore == nil {
-		return false
-	}
-	q := config.InstallSendQuota(p.currentConfig().SendQuota)
-	if u.SendQuota != nil && u.SendQuota.Valid() {
-		q = *u.SendQuota
-	}
-	_, err := p.globalStore.AdmitSend(ctx, "ooo-"+key, u.ID, 1, q.MessagesPerHour, q.RecipientsPerDay, now.Unix())
-	return err == nil
-}
-
-// sesRefusesOOO names why SES feedback stops this auto-reply (a paused account
-// or a suppressed sender), or "". Off unless SES feedback is configured; a
-// failed check skips the reply rather than send unchecked.
-func (p *Poller) sesRefusesOOO(ctx context.Context, u users.User, sender string, now time.Time) string {
-	if v, _ := config.SESVerifier(); v == nil {
+// oooAddressOwner is the account owning addr's mailbox when addr is an
+// active native address (plus tags resolved), else "".
+func oooAddressOwner(p *Poller, addr string) string {
+	ledger := sso.NewLifecycleStore(p.configDir)
+	x, _, err := ledger.NativeAddressFor(strings.ToLower(strings.TrimSpace(addr)))
+	if err != nil || x.Mailbox == "" || x.State != "active" {
 		return ""
 	}
-	if p.globalStore == nil {
-		return "quota"
+	mailboxes, err := ledger.NativeMailboxesWithoutAddresses()
+	if err != nil {
+		return ""
 	}
-	err := p.globalStore.SendRefusal(ctx, u.ID, u.OrgID, []string{sender}, now.Unix())
+	for _, m := range mailboxes {
+		if m.ID == x.Mailbox {
+			return m.User
+		}
+	}
+	return ""
+}
+
+// oooSameOrg reports whether sender is in u's org (oooAddressOrg).
+func (p *Poller) oooSameOrg(u users.User, sender string) bool {
+	return u.OrgID != "" && oooAddressOrg(p, sender) == u.OrgID
+}
+
+// admitOOO charges the reply through the one send admission every API send
+// path uses (sendadmit: SES pauses and suppressions, the org being served,
+// the account's quota and its org's ceiling), keyed by the claim so it is
+// never charged twice. It names why the reply may not go, or "".
+func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string, now time.Time) string {
+	a := sendadmit.Admitter{Store: p.globalStore}
+	if v, _ := config.SESVerifier(); v != nil {
+		a.SES = true
+	}
+	if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil {
+		a.Tenancy, a.StaffOrg = g.DB, g.StaffOrg
+	}
+	_, err := a.Admit(ctx, "ooo-"+key, u, []string{sender}, p.currentConfig().SendQuota, now)
 	var suppressed *state.SuppressedError
 	switch {
 	case err == nil:
@@ -336,6 +364,8 @@ func (p *Poller) sesRefusesOOO(ctx context.Context, u users.User, sender string,
 		return "send_paused"
 	case errors.As(err, &suppressed):
 		return "suppressed"
+	case errors.Is(err, tenancy.ErrNotServed):
+		return "org_not_served"
 	default:
 		return "quota"
 	}

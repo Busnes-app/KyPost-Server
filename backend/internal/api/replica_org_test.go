@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,5 +116,54 @@ func TestTwoReplicasHoldOneOrgTransfer(t *testing.T) {
 		t.Fatalf("after the dead holder's lease expired: %d", status)
 	} else {
 		again()
+	}
+}
+
+// KyPost H9: the hosted limit holds across replicas whose clocks disagree.
+// Admission reads the database's clock, so a replica two hours ahead still
+// sees the hour's 20 messages and refuses the 21st.
+func TestTwoReplicasShareTheSendClock(t *testing.T) {
+	a, b, a1, _, _ := orgReplicas(t)
+	ctx, now := context.Background(), time.Now()
+	for i := range config.HostedSendQuota.MessagesPerHour {
+		if _, err := a.chargeSend(ctx, "clock-"+string(rune('a'+i)), a1, []string{"r@example.org"}, now); err != nil {
+			t.Fatalf("send %d: %v", i+1, err)
+		}
+	}
+	if _, err := b.chargeSend(ctx, "clock-skewed", a1, []string{"r@example.org"}, now.Add(2*time.Hour)); !errors.Is(err, state.ErrSendQuota) {
+		t.Fatalf("a replica with a fast clock admitted the 21st message: %v", err)
+	}
+}
+
+// Concurrent sends for different members on two replicas at the org ceiling
+// admit exactly the ceiling: every state.db write on PostgreSQL runs under
+// pgdialect's one writer lock, taken before AdmitOrgSend's statement reads.
+func TestTwoReplicasOrgCeilingUnderConcurrency(t *testing.T) {
+	a, b, a1, a2, _ := orgReplicas(t)
+	ctx, now := context.Background(), time.Now()
+	setOrg(t, a.tenancy, orgA, "active", true, `{"sendPerHour":5}`)
+	var mu sync.Mutex
+	admitted := 0
+	var wg sync.WaitGroup
+	for i := range 16 {
+		srv, user := a, a1
+		if i%2 == 1 {
+			srv, user = b, a2
+		}
+		wg.Go(func() {
+			_, err := srv.chargeSend(ctx, "race-"+strconv.Itoa(i), user, []string{"r@example.org"}, now)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				admitted++
+			case !errors.Is(err, state.ErrSendQuota):
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if admitted != 5 {
+		t.Fatalf("%d sends admitted at an org ceiling of 5", admitted)
 	}
 }

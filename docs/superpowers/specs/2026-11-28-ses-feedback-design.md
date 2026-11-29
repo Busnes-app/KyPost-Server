@@ -279,7 +279,35 @@ cluster cannot seed it. Two env vars set the install-wide quota instead:
 `KYPOST_SEND_MESSAGES_PER_HOUR` and `KYPOST_SEND_RECIPIENTS_PER_DAY`. Each is optional. When
 set, it replaces the matching `config.yaml` value. A per-account override set by staff still
 wins over both. Unset keeps today's behaviour exactly. The ky-kubernetes cell settings set
-them to 20 and 100.
+them to 20 and 100. That is single-tenant behaviour, and it stays exactly as it was.
+
+**Multi-tenant mode (KP-2, review H9).** The hosted limits no longer depend on a deployment
+setting them:
+
+- **20 and 100 are the default and the ceiling** (`config.HostedSendQuota`,
+  `config.MemberSendQuota`). The env vars and a staff override may lower an account's quota,
+  never raise it. `config.yaml`'s `sendQuota` is ignored.
+- **Every org has a ceiling.** An org's `quotas_json` caps (`sendPerHour`,
+  `recipientsPerDay`) apply to the sum of its members' sends. An org with no caps gets
+  `sendadmit.DefaultOrgQuota`, 200 messages an hour and 1,000 recipients a day (ten hosted
+  accounts' worth), until billing sets its plan's caps. The staff org has none.
+- **One admission for every sender** (`backend/internal/sendadmit`). Compose, client PGP,
+  send-as verification, scheduled sends, KyCalendar invites, KyPulse alerts (all through
+  `chargeSend`) and out-of-office replies (`processor.admitOOO`) call the same
+  `Admitter.Admit`: SES pauses and suppressions, then the org being served, then the account's
+  quota and the org's ceiling in **one** `INSERT … SELECT` (`state.AdmitOrgSend`). So the
+  account and the org are charged together or not at all; before, the account was charged
+  first and released if the org refused, and auto-replies skipped the org entirely. A retry
+  of an admitted send is admitted again without a second charge, unless the org's cap was
+  lowered below its usage since.
+- **The database's clock.** On a shared (PostgreSQL) install, admission reads the time from
+  the database (`state.SendNow`), so replicas whose clocks disagree still share one window.
+
+Out-of-office "internal" text is scoped the same way (review H1). In multi mode one native
+domain serves every org, so neither an established domain nor a suite-directory match proves
+a colleague. A sender is internal only if it is an active native address whose mailbox's owner
+is in the replier's own org (`processor.oooAddressOwner`). Everyone else gets the remote text,
+or nothing when remote replies are off.
 
 ## Multi-cell
 

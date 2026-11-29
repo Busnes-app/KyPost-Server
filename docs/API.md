@@ -56,7 +56,7 @@ User management (admin only). Every non-GET route needs a step-up bound to the e
 - `POST /api/users/{id}/reactivate`
 - `POST /api/users/{id}/clear-mfa`
 - `PUT /api/users/{id}/key-setup` (body `{"required":true|false}`: "Require key setup", sends the user through encryption setup at their next sign-in whatever the policy; sets a flag only, audited; users list shows `keySetupRequired`)
-- `PUT /api/users/{id}/send-quota` (body `{"sendQuota":{"messagesPerHour","recipientsPerDay"}}` overrides the account's sending quota; `{"sendQuota":null}` returns it to the install-wide one)
+- `PUT /api/users/{id}/send-quota` (body `{"sendQuota":{"messagesPerHour","recipientsPerDay"}}` overrides the account's sending quota; `{"sendQuota":null}` returns it to the install-wide one; in multi-tenant mode an override can only lower the hosted 20 messages an hour and 100 recipients a day)
 - `POST /api/users/{id}/send-pause/lift` (SES feedback on only: lifts an automatic sending pause after review; rates restart from the lift; audited; 404 when the account is not paused)
 - `POST /api/users/{id}/suppressions/remove` (SES feedback on only: body `{"address"}` removes one suppression entry, a complaint included; audited)
 - `GET /api/admin/send-pauses` (SES feedback on only, platform admin: `{"pauses":[{scope,userId,orgId,pausedAt,reason}]}`; `scope` is `account`, `org` or `cell`)

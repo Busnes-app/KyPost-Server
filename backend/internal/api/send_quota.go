@@ -12,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/sendadmit"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -21,61 +22,30 @@ const reasonQuota = "your sending quota was reached"
 
 var errSendQuotaUnavailable = errors.New("sending quota unavailable")
 
-// sendQuotaFor is the account's override, else the install-wide quota. A
-// hand-edited zero falls back to the default rather than to no limit.
-func (s *Server) sendQuotaFor(userID string) (config.SendQuota, error) {
-	u, err := s.users.Get(userID)
-	if err != nil {
-		return config.SendQuota{}, err
-	}
-	if u.SendQuota != nil && u.SendQuota.Valid() {
-		return *u.SendQuota, nil
-	}
+// installSendQuota is config.yaml's sendQuota, which config.MemberSendQuota reads.
+func (s *Server) installSendQuota() config.SendQuota {
 	s.cfgMu.RLock()
-	q := s.cfg.SendQuota
-	s.cfgMu.RUnlock()
-	return config.InstallSendQuota(q), nil
+	defer s.cfgMu.RUnlock()
+	return s.cfg.SendQuota
 }
 
-// chargeSend counts one message to recipients against the user's quota. id
-// keeps a retried send from being charged twice. It fails closed: without the
-// ledger nothing is sent.
+// sendAdmitter is the one send admission, shared with out-of-office replies.
+func (s *Server) sendAdmitter() sendadmit.Admitter {
+	return sendadmit.Admitter{Store: s.globalStore, Tenancy: s.tenancy, StaffOrg: s.staffOrg, SES: s.sesVerifier != nil}
+}
+
+// chargeSend counts one message to recipients against the user's quota and
+// its org's ceiling (sendadmit). id keeps a retried send from being charged
+// twice. It fails closed: without the ledger nothing is sent.
 func (s *Server) chargeSend(ctx context.Context, id, userID string, recipients []string, now time.Time) (time.Duration, error) {
 	if s.globalStore == nil {
 		return 0, errSendQuotaUnavailable
 	}
-	q, err := s.sendQuotaFor(userID)
-	if err != nil {
-		return 0, err
-	}
 	u, err := s.users.Get(userID)
 	if err != nil {
 		return 0, err
 	}
-	// SES feedback: a paused account, org or cell, or a suppressed recipient, sends nothing.
-	if s.sesVerifier != nil {
-		if err := s.globalStore.SendRefusal(ctx, userID, u.OrgID, recipients, now.Unix()); err != nil {
-			return 0, err
-		}
-	}
-	// Multi mode: the org must be served (K "Org status"), and its caps hold too.
-	charged := false
-	if s.multiTenant() {
-		err = s.orgServe(ctx, u.OrgID)
-		if err == nil {
-			charged, err = s.globalStore.SendCharged(ctx, id)
-		}
-		if err != nil {
-			return 0, err
-		}
-	}
-	wait, err := s.globalStore.AdmitSend(ctx, id, userID, len(recipients), q.MessagesPerHour, q.RecipientsPerDay, now.Unix())
-	if err == nil && s.multiTenant() {
-		if err = s.chargeOrgSend(ctx, id, u, now, !charged); errors.Is(err, state.ErrSendQuota) {
-			wait = time.Hour // ponytail: the org window's exact wait is not computed
-		}
-	}
-	return wait, err
+	return s.sendAdmitter().Admit(ctx, id, u, recipients, s.installSendQuota(), now)
 }
 
 // admitSend charges an immediate send, answering the client itself when the
