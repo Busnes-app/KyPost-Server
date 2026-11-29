@@ -279,6 +279,7 @@ CREATE TABLE IF NOT EXISTS ses_events (
 );
 CREATE INDEX IF NOT EXISTS ses_events_message ON ses_events(message_id);
 CREATE INDEX IF NOT EXISTS ses_events_user ON ses_events(user_id, at);
+CREATE INDEX IF NOT EXISTS ses_events_at ON ses_events(at);
 CREATE TABLE IF NOT EXISTS ses_suppressions (
 	user_id TEXT NOT NULL,
 	address TEXT NOT NULL,

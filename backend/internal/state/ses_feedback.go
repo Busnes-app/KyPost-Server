@@ -96,7 +96,14 @@ type SendPause struct {
 // single-tenant mode) that sent it, then applies any feedback for that ID that
 // arrived first (HoldSESEvent).
 func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_messages WHERE at<=?`, now-sesWindow); err != nil {
+	// Retention for every account, on every recorded send: a quiet account's
+	// rows expire too, not only at its next notification.
+	for _, q := range []string{`DELETE FROM ses_messages WHERE at<=?`, `DELETE FROM ses_events WHERE at<=?`} {
+		if _, err := s.db.ExecContext(ctx, q, now-sesWindow); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_suppressions WHERE reason<>'complaint' AND at<=?`, now-sesBounceRetention); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,

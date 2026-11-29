@@ -450,3 +450,20 @@ func TestSESPurgeCoversOrgBreaker(t *testing.T) {
 		t.Fatalf("rows left: %d %v", n, err)
 	}
 }
+
+// Retention holds for an account that never gets feedback again: any later
+// recorded send, by anyone, sweeps its expired events and bounce entries.
+func TestSESRetentionSweepsQuietAccounts(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	_ = s.RecordSESMessage(ctx, "m", "quiet", "", 1, sesNow)
+	bounces(t, s, "quiet", "m", SESHard, 1, sesNow)
+	_, _ = s.RecordSESEvent(ctx, "c", "quiet", "m", SESComplaint, "angry@example.org", sesNow)
+	_ = s.RecordSESMessage(ctx, "later", "busy", "", 1, sesNow+sesBounceRetention)
+	var events, entries int
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM ses_events WHERE user_id='quiet'), (SELECT count(*) FROM ses_suppressions WHERE user_id='quiet')`).Scan(&events, &entries); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 || entries != 1 { // the complaint entry stays until staff remove it
+		t.Fatalf("quiet account kept %d events and %d entries", events, entries)
+	}
+}
