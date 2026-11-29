@@ -916,9 +916,65 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if err := r.reservePoolMail(ctx, current, int64(len(raw))); err != nil {
 				return err
 			}
+			if r.tenancy != nil {
+				// Multi mode seals at the edge: only sealed copies reach the buffer. The
+				// key holds last until the copies have committed.
+				copies, release, err := r.sealCopies(ctx, d.ID, raw, current)
+				defer release()
+				if err != nil {
+					return err
+				}
+				return r.holding.AcceptSealed(ctx, r.gatewayID(), d.ID, sender, raw, copies)
+			}
 			return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
 		})
 	})
+}
+
+// sealOrg and openOrg hold a keyless owner's edge copy under its org data key. Tests
+// substitute a fixed key: the documents table holding org keys is PostgreSQL only.
+var sealOrg, openOrg = vol.SealOrg, vol.OpenOrg
+
+// sealCopies is the multi-mode edge seal (edge-seal design): each bound mailbox's copy of
+// raw, encrypted to its owner's key under the incoming key hold, which release ends after
+// the buffer commit, or, for an owner without a usable key, under the owner's org data key.
+// ponytail: every copy is in memory at once, at most 100 mailboxes of one delivery, refused
+// past the buffer's payload budget; streaming them would seal under the writer lock.
+func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte, current map[string]sso.NativeAssignment) (map[string]ingress.Copy, func(), error) {
+	var releases []func()
+	release := func() {
+		for _, f := range releases {
+			f()
+		}
+	}
+	copies := map[string]ingress.Copy{}
+	var size int64
+	for m, a := range current {
+		encrypted, sealed, done, err := mailbox.SealFor(ctx, a.Owner, raw)
+		releases = append(releases, done)
+		if err != nil {
+			return nil, release, err
+		}
+		c := ingress.Copy{Raw: sealed, Kind: ingress.CopyOwner}
+		if encrypted && int64(len(sealed)) > a.Limits.MessageBytes {
+			return nil, release, errMailboxMessageLimit
+		}
+		if !encrypted {
+			org, err := tenancy.SubjectOrg(ctx, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
+			if err != nil {
+				return nil, release, err
+			}
+			if c.Raw, err = sealOrg(ctx, r.stateDir, a.Owner.Issuer, a.Owner.Subject, org, ingress.CopyAAD(r.gatewayID(), id, m), raw); err != nil {
+				return nil, release, err
+			}
+			c.Kind = ingress.CopyOrg
+		}
+		if size += int64(len(c.Raw)); size > receivingLimits.PayloadBytes {
+			return nil, release, ingress.ErrCapacity
+		}
+		copies[m] = c
+	}
+	return copies, release, nil
 }
 
 // reservePoolMail spends each org's copies once, across every mailbox and replica.

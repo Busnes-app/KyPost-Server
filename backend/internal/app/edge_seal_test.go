@@ -1,0 +1,125 @@
+//go:build linux
+
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"errors"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+)
+
+// testOrgKeys gives every org one fixed (zero) data key for the test, in place of vol.OrgKey's
+// PostgreSQL documents table, and installs the import-side opener useObjectBodies would.
+func testOrgKeys(t *testing.T) {
+	t.Helper()
+	aead := func(string) cipher.AEAD {
+		block, _ := aes.NewCipher(make([]byte, 32))
+		a, _ := cipher.NewGCMWithRandomNonce(block)
+		return a
+	}
+	seal, open := sealOrg, openOrg
+	sealOrg = func(_ context.Context, _, _, _, org string, aad, plain []byte) ([]byte, error) {
+		return aead(org).Seal(nil, nil, plain, aad), nil
+	}
+	openOrg = func(_ context.Context, _, _, _, org string, aad, sealed []byte) ([]byte, error) {
+		return aead(org).Open(nil, nil, sealed, aad)
+	}
+	remove := ingress.InstallOrgOpener(func(ctx context.Context, owner mailbox.Owner, aad, raw []byte) ([]byte, error) {
+		return openOrg(ctx, "", owner.Issuer, owner.Subject, "", aad, raw)
+	})
+	// Multi mode refuses to store mail without a seal: an explicit no-op one, so owners
+	// without a key take the org path, unless the test installed its own first.
+	unseal := mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, func(), error) {
+		return raw, func() {}, nil
+	})
+	t.Cleanup(func() { unseal(); remove(); sealOrg, openOrg = seal, open })
+}
+
+// Multi mode seals at the edge (edge-seal design): accept writes one copy per bound
+// mailbox, to the owner's key for one (who has a key) and under the org key for two
+// (keyless), and never the received bytes. One's mailbox stores its copy byte for byte;
+// two's is opened at import. A seal that fails refuses the accept and writes nothing.
+func TestEdgeSealMultiAccept(t *testing.T) {
+	id, err := pgpmailtest.GenerateIdentity("One", "one@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failing atomic.Bool
+	// Installed before the fixture, so it is this seal and not testOrgKeys' no-op.
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, owner mailbox.Owner, raw []byte) ([]byte, func(), error) {
+		if failing.Load() {
+			return nil, nil, errors.New("owner unreadable")
+		}
+		if owner.Subject != "one" {
+			return raw, func() {}, nil // no usable key
+		}
+		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
+		return sealed, func() {}, err
+	}))
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	ctx := context.Background()
+	const marker = "edge-marker-5f1a"
+	raw := []byte("From: " + tlsSender + "\r\nTo: one@example.test\r\nSubject: " + marker + "\r\n\r\n" + marker + " body\r\n")
+	for _, address := range []string{"one@example.test", "two@example.test"} {
+		if err := r.bind(ctx, "edge", tlsSender, address); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failing.Store(true)
+	if err := r.accept(ctx, "edge", tlsSender, bytes.NewReader(raw)); err == nil {
+		t.Fatal("accept succeeded without a seal")
+	}
+	if d, err := r.holding.Get(ctx, receivingGateway, "edge"); err != nil || d.State != "staged" || d.Copies != nil {
+		t.Fatalf("a failed seal wrote: %v %v", d.State, err)
+	}
+	failing.Store(false)
+	if err := r.accept(ctx, "edge", tlsSender, bytes.NewReader(raw)); err != nil {
+		t.Fatal(err)
+	}
+	d, err := r.holding.Get(ctx, receivingGateway, "edge")
+	if err != nil || d.State != "pending" || d.Raw != nil || len(d.Copies) != 2 {
+		t.Fatalf("buffer holds %v raw=%d copies=%d %v", d.State, len(d.Raw), len(d.Copies), err)
+	}
+	one, two := assignment(t, r, created[0]).Owner.Mailbox, assignment(t, r, created[1]).Owner.Mailbox
+	if c := d.Copies[one]; c.Kind != ingress.CopyOwner || !bytes.Contains(c.Raw, []byte("BEGIN PGP MESSAGE")) {
+		t.Fatalf("one's copy is %s", c.Kind)
+	}
+	if c := d.Copies[two]; c.Kind != ingress.CopyOrg {
+		t.Fatalf("two's copy is %s", c.Kind)
+	}
+	for m, c := range d.Copies {
+		if bytes.Contains(c.Raw, []byte(marker)) {
+			t.Fatalf("%s's copy holds the plaintext", m)
+		}
+	}
+	pass(t, r, "w")
+	if s := stateOf(t, r, receivingGateway, "edge"); s != "archived" {
+		t.Fatalf("delivery is %s", s)
+	}
+	a := assignment(t, r, created[0])
+	s, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	list, err := s.List(ctx, "INBOX", 0, 10)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("one's inbox %v %v", list, err)
+	}
+	if got, err := s.Raw(ctx, "INBOX", list[0].ID); err != nil || !bytes.Equal(got, d.Copies[one].Raw) {
+		t.Fatalf("one's copy was not stored as sealed at the edge: %v", err)
+	}
+	if got := inbox(t, r, created[1]); len(got) != 1 || got[0] != marker {
+		t.Fatalf("two's inbox %v", got)
+	}
+}

@@ -73,7 +73,9 @@ type Delivery struct {
 	Raw      []byte
 	State    string
 	Bindings []Binding
-	Lease    string
+	// Copies are an edge-sealed delivery's sealed copies by mailbox; Raw is then nil.
+	Copies map[string]Copy
+	Lease  string
 	// Disposition of an archived delivery: imported, released or discarded.
 	Disposition string
 }
@@ -276,6 +278,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		if err == nil && !pg {
 			_, err = db.Exec("PRAGMA journal_mode=WAL")
 		}
+		if err == nil && !pg {
+			err = migrateSealed(db)
+		}
 		if err == nil && persisted != limits {
 			err = raiseLimits(db, limits)
 		}
@@ -292,7 +297,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	if err == nil {
 		defer func() { _ = tx.Rollback() }()
 		if !pg { // dbbackend.Open ran pgSchema
-			_, err = tx.Exec(schema)
+			_, err = tx.Exec(schema + sealedSchema)
 		}
 		if err == nil {
 			_, err = tx.Exec("INSERT OR IGNORE INTO limits VALUES(1,?,?,?)", limits.MessageBytes, limits.PayloadBytes, limits.Records)
@@ -325,14 +330,14 @@ func (s *Store) Close() error { return s.db.Close() }
 // limit (10,000 held deliveries). Index it if that limit grows.
 func (s *Store) HeldBytes(ctx context.Context, mailbox string) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, "SELECT coalesce(sum(length(d.raw)),0) FROM deliveries d JOIN bindings b ON b.gateway=d.gateway AND b.id=d.id WHERE b.mailbox=? AND d.state='pending'", mailbox).Scan(&n)
+	err := s.db.QueryRowContext(ctx, "SELECT (SELECT coalesce(sum(length(d.raw)),0) FROM deliveries d JOIN bindings b ON b.gateway=d.gateway AND b.id=d.id WHERE b.mailbox=? AND d.state='pending')+(SELECT coalesce(sum(length(c.raw)),0) FROM sealed c JOIN deliveries d ON d.gateway=c.gateway AND d.id=c.id WHERE c.mailbox=? AND d.state='pending')", mailbox, mailbox).Scan(&n)
 	return n, err
 }
 
 // HeldBytesByMailbox is HeldBytes for every mailbox with held mail, in one scan, for a
 // sum over many mailboxes.
 func (s *Store) HeldBytesByMailbox(ctx context.Context) (map[string]int64, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT b.mailbox, coalesce(sum(length(d.raw)),0) FROM deliveries d JOIN bindings b ON b.gateway=d.gateway AND b.id=d.id WHERE d.state='pending' GROUP BY b.mailbox")
+	rows, err := s.db.QueryContext(ctx, "SELECT mailbox, sum(n) FROM (SELECT b.mailbox AS mailbox, coalesce(length(d.raw),0) AS n FROM deliveries d JOIN bindings b ON b.gateway=d.gateway AND b.id=d.id WHERE d.state='pending' UNION ALL SELECT c.mailbox, length(c.raw) FROM sealed c JOIN deliveries d ON d.gateway=c.gateway AND d.id=c.id WHERE d.state='pending') t GROUP BY mailbox")
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +661,7 @@ func (s *Store) admitPayload(ctx context.Context, tx *sql.Tx, size int64) error 
 	var used int64
 	// ponytail: scan at most limits.Records rows; add transactional byte counters
 	// only if measured spool throughput makes this bounded scan a bottleneck.
-	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(length(raw)),0) FROM deliveries").Scan(&used); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT (SELECT COALESCE(SUM(length(raw)),0) FROM deliveries)+(SELECT COALESCE(SUM(length(raw)),0) FROM sealed)").Scan(&used); err != nil {
 		return err
 	}
 	if size > s.limits.PayloadBytes-used {
@@ -757,7 +762,10 @@ func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string) (Delivery
 	if err != nil {
 		return d, err
 	}
-	d.Bindings, err = readBindings(ctx, tx, gateway, id)
+	if d.Bindings, err = readBindings(ctx, tx, gateway, id); err != nil {
+		return d, err
+	}
+	d.Copies, err = readCopies(ctx, tx, gateway, id)
 	return d, err
 }
 
@@ -1062,7 +1070,7 @@ func (s *Store) ListQuarantined(ctx context.Context, after int64, limit int) ([]
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, "SELECT rowid,gateway,id,sender,created,length(raw) FROM deliveries WHERE state='quarantined' AND rowid>? ORDER BY rowid LIMIT ?", after, limit)
+	rows, err := tx.QueryContext(ctx, "SELECT d.rowid,d.gateway,d.id,d.sender,d.created,coalesce(length(d.raw),(SELECT sum(length(c.raw)) FROM sealed c WHERE c.gateway=d.gateway AND c.id=d.id),0) FROM deliveries d WHERE d.state='quarantined' AND d.rowid>? ORDER BY d.rowid LIMIT ?", after, limit)
 	if err != nil {
 		return nil, err
 	}
