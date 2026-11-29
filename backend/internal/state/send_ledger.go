@@ -52,6 +52,9 @@ func (s *Store) AdmitSend(ctx context.Context, id, userID string, recipients, me
 
 // AdmitOrgSend is AdmitSend with org's ceiling checked in the same statement
 // (KyPost H9): the account and its org are charged together or not at all.
+// Concurrent admissions cannot both pass a ceiling: SQLite has one writer,
+// and on PostgreSQL pgdialect runs every write under one advisory lock taken
+// before the statement's snapshot (TestTwoReplicasOrgCeilingUnderConcurrency).
 func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients, messagesPerHour, recipientsPerDay int, org OrgSendLimit, now int64) (time.Duration, error) {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM send_ledger WHERE user_id=? AND at<=?`, userID, now-sendDay); err != nil {
 		return 0, err

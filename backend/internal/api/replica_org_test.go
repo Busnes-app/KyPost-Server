@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,5 +132,38 @@ func TestTwoReplicasShareTheSendClock(t *testing.T) {
 	}
 	if _, err := b.chargeSend(ctx, "clock-skewed", a1, []string{"r@example.org"}, now.Add(2*time.Hour)); !errors.Is(err, state.ErrSendQuota) {
 		t.Fatalf("a replica with a fast clock admitted the 21st message: %v", err)
+	}
+}
+
+// Concurrent sends for different members on two replicas at the org ceiling
+// admit exactly the ceiling: every state.db write on PostgreSQL runs under
+// pgdialect's one writer lock, taken before AdmitOrgSend's statement reads.
+func TestTwoReplicasOrgCeilingUnderConcurrency(t *testing.T) {
+	a, b, a1, a2, _ := orgReplicas(t)
+	ctx, now := context.Background(), time.Now()
+	setOrg(t, a.tenancy, orgA, "active", true, `{"sendPerHour":5}`)
+	var mu sync.Mutex
+	admitted := 0
+	var wg sync.WaitGroup
+	for i := range 16 {
+		srv, user := a, a1
+		if i%2 == 1 {
+			srv, user = b, a2
+		}
+		wg.Go(func() {
+			_, err := srv.chargeSend(ctx, "race-"+strconv.Itoa(i), user, []string{"r@example.org"}, now)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				admitted++
+			case !errors.Is(err, state.ErrSendQuota):
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if admitted != 5 {
+		t.Fatalf("%d sends admitted at an org ceiling of 5", admitted)
 	}
 }
