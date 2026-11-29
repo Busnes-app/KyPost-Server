@@ -380,10 +380,30 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   (imported, released, discarded or purged), the WAL is checkpointed and truncated,
   so the payload is zeroed in the file and gone from the WAL. This is best effort:
   a busy reader defers it to the next archive, and it does not reach blocks the
-  filesystem or disk has already reused. PostgreSQL has no equivalent: deleted
-  rows stay in dead tuples and WAL segments until VACUUM and WAL recycling reuse
-  them. Quarantined mail stays in the buffer until an administrator assigns an
-  owner and releases it, and is sealed at that import.
+  filesystem or disk has already reused. PostgreSQL has no equivalent: a buffer
+  commit is written to the WAL first, so the received bytes reach the WAL, any
+  standby and any WAL archive or base backup, and deleted rows stay in dead
+  tuples until VACUUM. Deleting them later cannot reach those copies. On a
+  single-tenant PostgreSQL install, received mail is therefore **not** kept
+  out of the database's WAL and backups by this seal. Quarantined mail stays in
+  the buffer until an administrator assigns an owner and releases it, and is
+  sealed at that import.
+- **Multi-tenant mode seals at the edge**
+  ([design](superpowers/specs/2026-11-29-edge-seal-design.md)). The cell
+  replica that answers the MX host's `accept` encrypts one copy per bound
+  mailbox, in memory, before the buffer commit, and the buffer stores only
+  those copies: to the owner's incoming key under the incoming key fence, or,
+  for an owner without a usable key, under the owner's org data key, which
+  PostgreSQL holds only wrapped by a master key it never sees. The importer
+  stores an owner copy byte for byte and opens an org copy in memory, sealing
+  it there if the owner has a key by then. A seal that fails refuses the
+  delivery (the sender retries), and so does a sealed copy over the mailbox's
+  message limit, which is never quarantined in plaintext; nothing is stored as
+  received. In multi mode
+  incoming encryption cannot be turned off, and a process without a seal
+  refuses received mail. Still open: rules and sorting at the edge (multi
+  mode files such mail in INBOX with the fallback label), and keeping a
+  keyless account's mailbox rows out of the database's WAL.
 - **Accounts without a key.** Mail for an account with no usable key (none yet,
   expired, revoked, or an RSA key below the 2048-bit minimum) is received and
   stored as it arrived. Nothing is refused or lost. Once the account has a usable

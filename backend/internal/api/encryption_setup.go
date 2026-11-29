@@ -72,6 +72,10 @@ func (p EncryptionPolicy) requiredNames() string {
 // encryptionPolicy is the saved policy, or the default when none is saved or
 // it cannot be read: an unreadable policy never relaxes the requirement.
 func (s *Server) encryptionPolicy() EncryptionPolicy {
+	// One install-wide policy serves every org in multi mode: never anything but required.
+	if multiTenant() {
+		return shippedEncryptionPolicy
+	}
 	if s.globalStore == nil {
 		return defaultEncryptionPolicy
 	}
@@ -84,6 +88,12 @@ func (s *Server) encryptionPolicy() EncryptionPolicy {
 		s.logger.Error("encryption policy unreadable; using the default", "error", err.Error())
 	}
 	return defaultEncryptionPolicy
+}
+
+// multiTenant reports multi-tenant mode; an unreadable mode counts as multi (fail closed).
+func multiTenant() bool {
+	mode, _, err := config.Tenancy()
+	return err != nil || mode == config.TenancyMulti
 }
 
 // encryptionSetup is one account's setup state, reported by /api/auth/me.
@@ -289,6 +299,10 @@ func (s *Server) handleEncryptionPolicyPut(w http.ResponseWriter, r *http.Reques
 	}
 	if !req.valid() {
 		http.Error(w, "key must be required or optional; incoming must be required, on or off", http.StatusBadRequest)
+		return
+	}
+	if multiTenant() && req != shippedEncryptionPolicy {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "multi-tenant mode requires the encryption key and incoming encryption", "code": "multi_tenant_policy"})
 		return
 	}
 	ac, _ := authFromContext(r)

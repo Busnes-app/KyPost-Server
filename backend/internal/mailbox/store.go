@@ -389,6 +389,18 @@ func (s *Store) Import(ctx context.Context, receipt Receipt, input io.Reader) (i
 	return s.append(ctx, folder, input, receipt.Gateway, receipt.Delivery, envelope, false, nil)
 }
 
+// ImportSealed is Import for a copy the multi-mode edge already sealed to the owner's key
+// (ingress.CopyOwner): sealed is stored byte for byte, never sealed again, under digest,
+// the received bytes' SHA-256, so replays and the receipt match as for Import.
+func (s *Store) ImportSealed(ctx context.Context, receipt Receipt, sealed []byte, digest string) (int64, error) {
+	if len(digest) != 64 {
+		return 0, ErrConflict
+	}
+	return s.Import(context.WithValue(ctx, presealedKey{}, digest), receipt, bytes.NewReader(sealed))
+}
+
+type presealedKey struct{}
+
 // HasReceipt reports whether the mailbox holds delivery (gateway, delivery)'s receipt.
 func (s *Store) HasReceipt(ctx context.Context, gateway, delivery string) (bool, error) {
 	var n int
@@ -418,7 +430,9 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// Received and imported mail is sealed before anything is written; digest stays
 	// the received bytes' so exact replays and import duplicates still match.
 	sealed := false
-	if gateway != "" || imported != nil {
+	if pre, ok := ctx.Value(presealedKey{}).(string); ok && gateway != "" {
+		sealed, digest = true, pre // ImportSealed: the edge sealed it
+	} else if gateway != "" || imported != nil {
 		var release func()
 		sealed, raw, release, err = s.sealIncoming(ctx, raw)
 		// Held through the commit below: the key cannot change before the message lands.

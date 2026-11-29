@@ -155,3 +155,22 @@ func TestSealObjectBodies(t *testing.T) {
 	}
 	assertSealed(t, s, dir, "INBOX", msg)
 }
+
+// A missing seal fails closed in multi-tenant mode: received mail is refused, never
+// stored as received. Single mode (only tests run without a seal) still stores it.
+func TestNoSealRefusesInMultiMode(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	if _, err := s.Import(ctx, testReceipt("single"), bytes.NewReader(sealTestRaw(1))); err != nil {
+		t.Fatalf("single mode: %v", err)
+	}
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_STAFF_ORG_ID", "00000000-0000-4000-8000-000000000001")
+	t.Setenv("KY_CELLS", "test-1")
+	if _, err := s.Import(ctx, testReceipt("multi"), bytes.NewReader(sealTestRaw(1))); !errors.Is(err, ErrNoSeal) {
+		t.Fatalf("multi mode stored mail without a seal: %v", err)
+	}
+	if has, err := s.HasReceipt(ctx, "maddy", "multi"); err != nil || has {
+		t.Fatalf("refused mail left a receipt: %v %v", has, err)
+	}
+}

@@ -442,3 +442,34 @@ func TestDeviceRechecksAProviderNotMarkedKySignOn(t *testing.T) {
 		t.Fatal("recheck did not record the KySignOn provider")
 	}
 }
+
+// Multi-tenant mode serves every org from one policy, so it is required/required whatever
+// is stored: an admin cannot lower it (409 multi_tenant_policy), and a stored "off" is read
+// as required by the API and by the seal's policy check.
+func TestMultiTenantEncryptionPolicyIsFixed(t *testing.T) {
+	srv := newTestServer(t)
+	withAuditLog(t, srv)
+	admin := setupUser(t, srv, "policy-admin")
+	savePolicy(t, srv, EncryptionPolicy{Key: policyOptional, Incoming: policyOff})
+	if !srv.globalStore.IncomingEncryptionOff() {
+		t.Fatal("single mode should read the stored off")
+	}
+	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
+	t.Setenv("KYPOST_STAFF_ORG_ID", "00000000-0000-4000-8000-000000000001")
+	t.Setenv("KY_CELLS", "test-1")
+	if p := srv.encryptionPolicy(); p != shippedEncryptionPolicy {
+		t.Fatalf("multi mode reads %+v", p)
+	}
+	if srv.globalStore.IncomingEncryptionOff() {
+		t.Fatal("multi mode reads incoming encryption off")
+	}
+	for _, body := range []EncryptionPolicy{{Key: policyOptional, Incoming: policyOff}, {Key: policyRequired, Incoming: policyOn}} {
+		rec := adminPut(srv, admin, srv.handleEncryptionPolicyPut, "/api/admin/encryption-policy", "", body)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "multi_tenant_policy") {
+			t.Fatalf("lowered in multi mode %+v: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	if len(auditOutcomes(t, srv, "admin.encryption_policy")) != 0 {
+		t.Fatal("a refused change was audited")
+	}
+}

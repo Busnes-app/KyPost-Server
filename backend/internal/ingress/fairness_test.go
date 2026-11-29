@@ -143,3 +143,49 @@ func TestBufferExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestSealedBufferFairnessAndExpiry(t *testing.T) {
+	ctx := context.Background()
+	s := fairStore(t, Limits{MessageBytes: 1024, PayloadBytes: 4096, Records: 8}, true)
+	bind := func(id string, recipients ...string) {
+		t.Helper()
+		for _, name := range recipients {
+			if err := s.Bind(ctx, "g", id, "", name+"@example.test"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	copyOf := func(size int) Copy { return Copy{Raw: []byte(strings.Repeat("c", size)), Kind: CopyOwner} }
+	raw := []byte("received message")
+	bind("shared", "a1", "b1")
+	if err := s.AcceptSealed(ctx, "g", "shared", "", raw, map[string]Copy{"a1": copyOf(1500), "b1": copyOf(1000)}); err != nil {
+		t.Fatalf("orgs should be charged only for their own copies: %v", err)
+	}
+	bind("late", "a1", "a2")
+	copies := map[string]Copy{"a1": copyOf(300), "a2": copyOf(300)}
+	if err := s.AcceptSealed(ctx, "g", "late", "", raw, copies); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("org-a exceeded its share of ciphertext bytes: %v", err)
+	}
+	if d, err := s.Get(ctx, "g", "late"); err != nil || d.State != "staged" || len(d.Copies) != 0 || d.Raw != nil {
+		t.Fatalf("refusal left payload behind: state=%q copies=%d err=%v", d.State, len(d.Copies), err)
+	}
+	old := time.Now().Add(-StagedTTL - time.Minute).Unix()
+	if _, err := s.db.Exec("UPDATE deliveries SET created=?", old); err != nil {
+		t.Fatal(err)
+	}
+	s.expiredAt.Store(0)
+	bind("other", "b1")
+	if err := s.AcceptSealed(ctx, "g", "other", "", raw, map[string]Copy{"b1": copyOf(1000)}); err != nil {
+		t.Fatalf("org-b starved of bytes: %v", err)
+	}
+	if err := s.Bind(ctx, "g", "late", "", "b1@example.test"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expired delivery reopened: %v", err)
+	}
+	bind("late", "a1", "a2")
+	if err := s.AcceptSealed(ctx, "g", "late", "", raw, copies); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expired delivery accepted late DATA: %v", err)
+	}
+	if d, err := s.Get(ctx, "g", "shared"); err != nil || d.State != "pending" || d.Raw != nil || len(d.Copies) != 2 {
+		t.Fatalf("expiry did not preserve the accepted sealed delivery: state=%q copies=%d err=%v", d.State, len(d.Copies), err)
+	}
+}

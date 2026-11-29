@@ -1,11 +1,8 @@
 package ingress
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"time"
 
@@ -93,10 +90,6 @@ func (s *Store) ImportMailbox(ctx context.Context, d Delivery, folder string, st
 	if d.State != "pending" {
 		return ErrLease
 	}
-	hash := sha256.Sum256(d.Raw)
-	if hex.EncodeToString(hash[:]) != d.Digest {
-		return ErrConflict
-	}
 	owner := store.Owner()
 	var recipients []mailbox.Recipient
 	for _, b := range d.Bindings {
@@ -111,8 +104,7 @@ func (s *Store) ImportMailbox(ctx context.Context, d Delivery, folder string, st
 	if len(recipients) == 0 {
 		return ErrRoute
 	}
-	_, err := store.Import(ctx, mailbox.Receipt{Gateway: d.Gateway, Delivery: d.ID, Sender: d.Sender, Recipients: recipients, Folder: folder}, bytes.NewReader(d.Raw))
-	return err
+	return d.importInto(ctx, store, mailbox.Receipt{Gateway: d.Gateway, Delivery: d.ID, Sender: d.Sender, Recipients: recipients, Folder: folder})
 }
 
 // Done is one bound mailbox's obligation state, as Complete's caller read it after its
@@ -179,6 +171,14 @@ func (s *Store) Complete(ctx context.Context, gateway, id string, done map[strin
 		if done[b.Mailbox] == Imported {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM bindings WHERE gateway=? AND id=? AND address=?", gateway, id, b.Address); err != nil {
 				return "", err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM sealed WHERE gateway=? AND id=? AND mailbox=?", gateway, id, b.Mailbox); err != nil {
+				return "", err
+			}
+			if s.orgOf != nil {
+				if _, err := tx.ExecContext(ctx, "DELETE FROM delivery_orgs WHERE gateway=? AND id=? AND mailbox=?", gateway, id, b.Mailbox); err != nil {
+					return "", err
+				}
 			}
 		}
 	}

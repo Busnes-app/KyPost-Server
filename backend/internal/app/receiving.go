@@ -909,23 +909,89 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if err != nil {
 				return err
 			}
-			for id, a := range current {
+			for _, a := range current {
 				if int64(len(raw)) > a.Limits.MessageBytes {
 					return errMailboxMessageLimit
 				}
 				if mailbox.ImportValid(raw, a.Limits.MessageBytes) != nil {
 					return errUnimportable
 				}
-				if err := r.mailboxRoom(ctx, a, int64(len(raw)), copies[id]); err != nil {
+			}
+			// Multi mode seals at the edge: only sealed copies reach the buffer, and each
+			// mailbox's room is checked for what the importer stores from its copy.
+			var sealed map[string]ingress.Copy
+			if r.tenancy != nil {
+				if sealed, err = r.sealCopies(ctx, d.ID, raw, current); err != nil {
 					return err
 				}
 			}
-			if err := r.reservePoolMail(ctx, current, int64(len(raw))); err != nil {
+			size := func(id string) int64 {
+				if sealed != nil {
+					return ingress.CopySize(sealed[id])
+				}
+				return int64(len(raw))
+			}
+			largest := int64(0)
+			for id, a := range current {
+				if err := r.mailboxRoom(ctx, a, size(id), copies[id]); err != nil {
+					return err
+				}
+				largest = max(largest, size(id))
+			}
+			// ponytail: each org is charged its largest copy per mailbox; the next pool
+			// report corrects the overcount, as for any failed reservation.
+			if err := r.reservePoolMail(ctx, current, largest); err != nil {
 				return err
+			}
+			if sealed != nil {
+				return r.holding.AcceptSealed(ctx, r.gatewayID(), d.ID, sender, raw, sealed)
 			}
 			return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
 		})
 	})
+}
+
+// sealOrg and openOrg hold a keyless owner's edge copy under its org data key. Tests
+// substitute a fixed key: the documents table holding org keys is PostgreSQL only.
+var sealOrg, openOrg = vol.SealOrg, vol.OpenOrg
+
+// sealCopies is the multi-mode edge seal (edge-seal design): each bound mailbox's copy of
+// raw, encrypted to its owner's key, or, for an owner without a usable key, under the
+// owner's org data key. Each key hold ends once its copy is sealed, so a delivery holds at
+// most one (a hold is a database session in table mode); the copy is pinned from then on.
+// ponytail: every copy is in memory at once, at most 100 mailboxes of one delivery, refused
+// past the buffer's payload budget; streaming them would seal under the writer lock.
+func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte, current map[string]sso.NativeAssignment) (map[string]ingress.Copy, error) {
+	copies := map[string]ingress.Copy{}
+	var size int64
+	for m, a := range current {
+		encrypted, sealed, release, err := mailbox.SealFor(ctx, a.Owner, raw)
+		release()
+		if err != nil {
+			return nil, err
+		}
+		c := ingress.Copy{Raw: sealed, Kind: ingress.CopyOwner}
+		if !encrypted {
+			org, err := tenancy.SubjectOrg(ctx, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
+			if err != nil {
+				return nil, err
+			}
+			if c.Raw, err = sealOrg(ctx, r.stateDir, a.Owner.Issuer, a.Owner.Subject, org, ingress.CopyAAD(r.gatewayID(), id, m), raw); err != nil {
+				return nil, err
+			}
+			c.Kind = ingress.CopyOrg
+		}
+		// What the importer stores and admits: an owner copy over the mailbox's limit is
+		// refused here, never accepted and stranded.
+		if ingress.CopySize(c) > a.Limits.MessageBytes {
+			return nil, errMailboxMessageLimit
+		}
+		if size += int64(len(c.Raw)); size > receivingLimits.PayloadBytes {
+			return nil, ingress.ErrCapacity
+		}
+		copies[m] = c
+	}
+	return copies, nil
 }
 
 // reservePoolMail spends each org's copies once, across every mailbox and replica.

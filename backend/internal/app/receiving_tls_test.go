@@ -51,6 +51,7 @@ func multiReceivingFixture(t *testing.T) *tlsFixture {
 	r, _ := receivingFixture(t)
 	quarantineCLI(t, r)
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
+	testOrgKeys(t)
 	setObjectStorageEnv(t)
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", tlsStaffOrg)

@@ -57,22 +57,39 @@ func (s *Store) bindOrg(ctx context.Context, tx *sql.Tx, gateway, id string, rou
 	return err
 }
 
-// admitOrgPayload refuses size more bytes for a delivery when any org it is bound to would
-// hold more than half of the payload limit.
-func (s *Store) admitOrgPayload(ctx context.Context, tx *sql.Tx, gateway, id string, size int64) error {
+// admitOrgPayload charges each org for its own sealed copies, or once for shared raw bytes.
+func (s *Store) admitOrgPayload(ctx context.Context, tx *sql.Tx, gateway, id string, rawSize int64, copies map[string]Copy) error {
 	if s.orgOf == nil {
 		return nil
 	}
-	var over int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT org FROM delivery_orgs WHERE gateway=? AND id=?) o WHERE ?+(SELECT COALESCE(SUM(length(d.raw)),0) FROM deliveries d WHERE EXISTS(SELECT 1 FROM delivery_orgs h WHERE h.gateway=d.gateway AND h.id=d.id AND h.org=o.org)) > ?`,
-		gateway, id, size, max(1, s.limits.PayloadBytes/2)).Scan(&over)
+	rows, err := tx.QueryContext(ctx, `WITH bound AS (SELECT mailbox,org FROM delivery_orgs WHERE gateway=? AND id=?),
+		usage AS (SELECT o.org,
+			(SELECT COALESCE(SUM(length(d.raw)),0) FROM deliveries d WHERE EXISTS(
+				SELECT 1 FROM delivery_orgs h WHERE h.gateway=d.gateway AND h.id=d.id AND h.org=o.org)) +
+			(SELECT COALESCE(SUM(length(c.raw)),0) FROM sealed c JOIN delivery_orgs h
+				ON h.gateway=c.gateway AND h.id=c.id AND h.mailbox=c.mailbox WHERE h.org=o.org) AS held
+			FROM (SELECT DISTINCT org FROM bound) o)
+		SELECT b.mailbox,b.org,u.held FROM bound b JOIN usage u ON u.org=b.org`, gateway, id)
 	if err != nil {
 		return err
 	}
-	if over > 0 {
-		return ErrCapacity
+	defer rows.Close()
+	remaining := map[string]int64{}
+	for rows.Next() {
+		var mailbox, org string
+		var held int64
+		if err := rows.Scan(&mailbox, &org, &held); err != nil {
+			return err
+		}
+		if _, ok := remaining[org]; !ok {
+			remaining[org] = max(1, s.limits.PayloadBytes/2) - held - rawSize
+		}
+		remaining[org] -= int64(len(copies[mailbox].Raw))
+		if remaining[org] < 0 {
+			return ErrCapacity
+		}
 	}
-	return nil
+	return rows.Err()
 }
 
 // expire archives staged deliveries and prunes tombstones past their age, at most once a
