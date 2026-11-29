@@ -20,6 +20,19 @@ var (
 	ErrSendTooLarge = errors.New("this message has more recipients than the daily sending quota allows")
 )
 
+// SendNow is the clock send admission uses: the database's on PostgreSQL,
+// which every replica shares (KyPost H9), else ordinary, the caller's.
+func (s *Store) SendNow(ctx context.Context, ordinary time.Time) (time.Time, error) {
+	if !dbbackend.Postgres() {
+		return ordinary, nil
+	}
+	var now int64
+	if err := s.db.QueryRowContext(ctx, `SELECT CAST(extract(epoch FROM clock_timestamp()) AS bigint)`).Scan(&now); err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(now, 0), nil
+}
+
 // OrgSendLimit is an org's ceiling over the summed charges of Members (the
 // sender included). No Members means no org ceiling.
 type OrgSendLimit struct {

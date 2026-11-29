@@ -32,7 +32,7 @@ type Admitter struct {
 }
 
 // Admit charges one message from u to recipients under id, which keeps a
-// retry from counting twice, on the shared clock (state.ScheduledNow). In
+// retry from counting twice, on the shared clock (state.SendNow). In
 // order: SES pauses and suppressions, the org being served, then the
 // account's quota (config.MemberSendQuota) and its org's ceiling in one
 // statement. It fails closed. A quota refusal says how long to wait.
@@ -40,7 +40,7 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 	if a.Store == nil {
 		return 0, ErrUnavailable
 	}
-	now, err := a.Store.ScheduledNow(ctx, now)
+	now, err := a.Store.SendNow(ctx, now)
 	if err != nil {
 		return 0, err
 	}

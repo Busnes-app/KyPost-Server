@@ -289,7 +289,7 @@ setting them:
   of an admitted send is admitted again without a second charge, unless the org's cap was
   lowered below its usage since.
 - **The database's clock.** On a shared (PostgreSQL) install, admission reads the time from
-  the database (`state.ScheduledNow`), so replicas whose clocks disagree still share one window.
+  the database (`state.SendNow`), so replicas whose clocks disagree still share one window.
 
 Out-of-office "internal" text is scoped the same way (review H1). In multi mode one native
 domain serves every org, so neither an established domain nor a suite-directory match proves
