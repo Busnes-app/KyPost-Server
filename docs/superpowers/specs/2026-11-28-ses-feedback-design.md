@@ -147,7 +147,8 @@ migration:
 - **The user** reads their list (`GET /api/send/suppressions`) and removes a bounce entry
   (`DELETE /api/send/suppressions/{address}`). Removing a complaint entry gives `403` with
   "only staff can remove a complaint". Staff remove any entry with
-  `DELETE /api/users/{id}/suppressions/{address}`, which needs step-up and is audited.
+  `POST /api/users/{id}/suppressions/remove` (body `{"address"}`), which needs step-up and is
+  audited.
 - The account-level SES list still applies underneath. If a user removes an address SES has
   also suppressed, the next send to it bounces as `OnAccountSuppressionList`. That bounce
   re-adds the entry here and is not counted.
