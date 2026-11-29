@@ -224,7 +224,9 @@ migration:
   on a new account does not pause it.
 - **Pause** when `hard × 100 > 2 × recipients` (above 2%), or when
   `complaints × 1000 > recipients` (above 0.1%) **and at least two distinct recipients
-  complained** (D4). Complainants are counted by lowercased address, so one person
+  complained** (D4). SES can report several possible complainants for one report. Those
+  addresses are suppressed but do not count toward the breakers; only reports with one
+  candidate count. Complainants are counted by lowercased address, so one person
   complaining about several messages is one complainant. Soft bounces never count. The rule is
   applied after each new hard bounce or complaint, and again at every send admission. So an
   account whose earlier feedback crosses the threshold once later sends pass the minimum, or

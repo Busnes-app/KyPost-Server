@@ -417,3 +417,40 @@ func TestRootStateKeysAddOrgBreaker(t *testing.T) {
 		t.Fatalf("member purge: %v", got)
 	}
 }
+
+func TestSESComplaintCandidatesDoNotCountAsDistinctComplainants(t *testing.T) {
+	srv, _, member := adminAndMember(t)
+	sns := enableSESFeedback(t, srv)
+	ctx, now := context.Background(), time.Now().Unix()
+	post := func(id, recipients string, count int) {
+		t.Helper()
+		if err := srv.globalStore.RecordSESMessage(ctx, id, member.ID, "", count, now); err != nil {
+			t.Fatal(err)
+		}
+		payload := `{"eventType":"Complaint","mail":{"messageId":"` + id + `","tags":{"ses:configuration-set":["` + sesTestConfigSet + `"]}},"complaint":{"complainedRecipients":[` + recipients + `]}}`
+		if rec := sns.post(t, srv, sesNotification("sns-"+id, payload)); rec.Code != http.StatusOK {
+			t.Fatalf("complaint returned %d: %s", rec.Code, rec.Body)
+		}
+	}
+	const alice = `{"emailAddress":"alice@example.org"}`
+	const bob = `{"emailAddress":"bob@example.org"}`
+	post("ambiguous", alice+","+bob, 50)
+	list, err := srv.globalStore.Suppressions(ctx, member.ID, now)
+	if err != nil || len(list) != 2 || list[0].Reason != "complaint" || list[1].Reason != "complaint" {
+		t.Fatalf("candidate suppressions: %v, %v", list, err)
+	}
+	refusal := func() error {
+		return srv.globalStore.SendRefusal(ctx, member.ID, "", []string{"unrelated@example.org"}, now)
+	}
+	if err := refusal(); err != nil {
+		t.Fatalf("one ambiguous complaint paused sending: %v", err)
+	}
+	post("first", alice, 1)
+	if err := refusal(); err != nil {
+		t.Fatalf("only one distinct complainant is known: %v", err)
+	}
+	post("second", bob, 1)
+	if err := refusal(); !errors.Is(err, state.ErrSendPaused) {
+		t.Fatalf("two distinct complainants should pause sending: %v", err)
+	}
+}
