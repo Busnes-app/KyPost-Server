@@ -110,8 +110,10 @@ classification are unchanged. The domain relay returns the ID. `NativeOutbound` 
 only when feedback is configured. A reply with no ID-shaped token (`[A-Za-z0-9-]{10,100}`)
 records nothing.
 
-Recording happens after the provider accepted the message. A record failure is logged and
-does not fail the send. That message's feedback is then unmapped.
+Recording happens after the provider accepted the message. A failed record is retried four
+times over about five seconds, then logged; it never fails the send. With feedback on,
+admission and outbox retries need the same store moments before, so only a blip in between can
+exhaust the retries. That message's feedback is then unmapped.
 
 A notification can also beat the record: SES may bounce before KyPost has written the ID.
 So an unmapped notification's events wait an hour in `ses_pending` (install-wide, keyed like `ses_events`). Recording the ID applies any held events for it. Otherwise they
