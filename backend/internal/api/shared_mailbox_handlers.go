@@ -46,7 +46,7 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// Another org's account answers like a missing one.
-			if err != nil || u.ID == owner.ID || u.OrgID != owner.OrgID || u.NativeMailboxSource == "" {
+			if err != nil || u.ID == owner.ID || u.OrgID != owner.OrgID || !s.staffOrgAdmit(r, u) || u.NativeMailboxSource == "" {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "each member must be another native account of the mailbox owner's org", "code": "invalid_member"})
 				return
 			}
@@ -81,5 +81,9 @@ func (s *Server) sharedMailboxOwner(r *http.Request, id string) (users.User, err
 	if err != nil {
 		return users.User{}, err
 	}
-	return s.users.Get(ownerID)
+	u, err := s.users.Get(ownerID)
+	if err == nil && !s.staffOrgAdmit(r, u) {
+		err = users.ErrNotFound
+	}
+	return u, err
 }
