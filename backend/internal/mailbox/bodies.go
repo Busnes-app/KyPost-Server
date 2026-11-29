@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -68,9 +69,10 @@ type pendingBody struct {
 }
 
 // stash writes a large body to object storage, before its transaction so no lock waits on
-// the upload, and returns what the row keeps in raw: the body itself, or empty.
-func (s *Store) stash(ctx context.Context, raw []byte) ([]byte, *pendingBody, error) {
-	if s.objects == nil || len(raw) < ObjectThreshold {
+// the upload, and returns what the row keeps in raw: the body itself, or empty. always
+// stores it there whatever its size (a keyless owner's mail, atRest).
+func (s *Store) stash(ctx context.Context, raw []byte, always bool) ([]byte, *pendingBody, error) {
+	if s.objects == nil || len(raw) < ObjectThreshold && !always {
 		return raw, nil, nil
 	}
 	id, err := vol.NewObjectID()
@@ -81,6 +83,38 @@ func (s *Store) stash(ctx context.Context, raw []byte) ([]byte, *pendingBody, er
 		return nil, nil, fmt.Errorf("mailbox body not stored: %w", err)
 	}
 	return []byte{}, &pendingBody{object: id, size: int64(len(raw)), sum: sha256.Sum256(raw)}, nil
+}
+
+// sealedSubject marks a subject column sealed under the org data key: a keyless owner's
+// mail in multi mode keeps no plaintext subject in its row (edge-seal design, "Accounts
+// without a key"). A received subject may carry the same text; one that does not open is
+// shown as stored.
+const sealedSubject = "kyorg1:"
+
+func (s *Store) subjectPath() string { return s.bodyPrefix + "subject" }
+
+func (s *Store) sealSubject(ctx context.Context, subject string) (string, error) {
+	b, err := s.objects.SealField(ctx, s.subjectPath(), []byte(subject))
+	if err != nil {
+		return "", err
+	}
+	return sealedSubject + base64.RawStdEncoding.EncodeToString(b), nil
+}
+
+// openSubject returns a stored subject column as the client sees it.
+func (s *Store) openSubject(ctx context.Context, subject string) string {
+	rest, ok := strings.CutPrefix(subject, sealedSubject)
+	if !ok || s.objects == nil {
+		return subject
+	}
+	b, err := base64.RawStdEncoding.DecodeString(rest)
+	if err == nil {
+		b, err = s.objects.OpenField(ctx, s.subjectPath(), b)
+	}
+	if err != nil {
+		return subject
+	}
+	return string(b)
 }
 
 // name records message id's object in tx.
