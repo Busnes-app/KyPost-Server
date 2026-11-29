@@ -177,4 +177,21 @@ So the migration is for test and qualification cells.
 
 ## As built
 
-Filled in by the build PR.
+The build PR (stacked on this spec) ships the buffer, the fail-closed rules and the tests:
+
+- `ingress.Store.AcceptSealed` and the `sealed` table (`ingress/sealed.go`); the multi-mode
+  edge in `receivingRuntime.commitAccept` and `sealCopy` (`app/receiving.go`); the importer
+  through `Delivery.importInto`, which every import path (`ImportMailbox`, `Import`,
+  `Release`) uses; `mailbox.SealFor` and `mailbox.ImportSealed`; `vol.SealOrg`/`OpenOrg`
+  with the opener installed beside the object-body placement (`app/objects.go`).
+- Policy: `state.IncomingEncryptionOff` and `Server.encryptionPolicy` read required in multi
+  mode, and the PUT answers `409 multi_tenant_policy`. An unreadable tenancy mode counts as
+  multi.
+- `mailbox.ErrNoSeal`.
+- Tests: `TestEdgeSealStoresOnlyCopies` (ingress, SQLite and PostgreSQL with the WAL scan),
+  `TestEdgeSealMultiAccept`, `TestEdgeSealKeylessNearTheLimitImports`,
+  `TestEdgeSealQuotaCountsTheCopy`, `TestEdgeSealHoldsOneKeyAtATime` (app), `TestMultiTenantEncryptionPolicyIsFixed` (api),
+  `TestNoSealRefusesInMultiMode` (mailbox).
+
+Still to do: sorting at the edge (H2, Stage 2), keyless mailbox rows at rest (above), and the
+migration steps, which are operator runbook steps for test cells.
