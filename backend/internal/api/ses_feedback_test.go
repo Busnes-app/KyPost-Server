@@ -392,6 +392,8 @@ func TestSESBreakerLift(t *testing.T) {
 func TestSESEndpointRateLimited(t *testing.T) {
 	srv, _, _ := adminAndMember(t)
 	enableSESFeedback(t, srv)
+	at := time.Now()
+	srv.sesLimiter.now = func() time.Time { return at } // no refill mid-test
 	codes := map[int]int{}
 	for range sesRateBurst + 1 {
 		rec := httptest.NewRecorder()
