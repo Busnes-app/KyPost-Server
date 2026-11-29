@@ -117,7 +117,7 @@ func pausedUserOf(fx *orgFixture, m orgMember) string {
 	ctx, now := context.Background(), time.Now().Unix()
 	check(fx, fx.srv.globalStore.RecordSESMessage(ctx, "ses-"+m.ID, m.ID, 100, now))
 	for i := range 3 {
-		_, err := fx.srv.globalStore.RecordSESEvent(ctx, "sns-"+m.ID+":"+strconv.Itoa(i), m.ID, state.SESHard, "r"+strconv.Itoa(i)+"@example.org", now)
+		_, err := fx.srv.globalStore.RecordSESEvent(ctx, "sns-"+m.ID+":"+strconv.Itoa(i), m.ID, "ses-"+m.ID, state.SESHard, "r"+strconv.Itoa(i)+"@example.org", now)
 		check(fx, err)
 	}
 	_, _, err := fx.srv.globalStore.EvaluateSESPause(ctx, m.ID, now)
@@ -132,7 +132,7 @@ func suppressedUserOf(fx *orgFixture, m orgMember) string {
 		check(fx, err)
 		fx.srv.sesVerifier = v
 	}
-	_, err := fx.srv.globalStore.RecordSESEvent(context.Background(), "sns-c-"+m.ID, m.ID, state.SESComplaint, "angry@example.org", time.Now().Unix())
+	_, err := fx.srv.globalStore.RecordSESEvent(context.Background(), "sns-c-"+m.ID, m.ID, "", state.SESComplaint, "angry@example.org", time.Now().Unix())
 	check(fx, err)
 	return m.ID
 }

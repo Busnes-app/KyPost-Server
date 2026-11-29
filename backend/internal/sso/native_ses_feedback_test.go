@@ -73,7 +73,7 @@ func TestNativeOutboundRetryRechecksSESFeedback(t *testing.T) {
 		sender, user, store, sends := setup(t)
 		now := time.Now().Unix()
 		_ = store.RecordSESMessage(ctx, "m", user, 50, now)
-		if _, err := store.RecordSESEvent(ctx, "n:0", user, state.SESComplaint, "x@example.org", now); err != nil {
+		if _, err := store.RecordSESEvent(ctx, "n:0", user, "m", state.SESComplaint, "x@example.org", now); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := sender.Submit(ctx, user, id, 0); !errors.Is(err, ErrNativeOutboundHeld) || *sends != 0 {
@@ -88,7 +88,7 @@ func TestNativeOutboundRetryRechecksSESFeedback(t *testing.T) {
 	})
 	t.Run("suppressed quarantines", func(t *testing.T) {
 		sender, user, store, sends := setup(t)
-		if _, err := store.RecordSESEvent(ctx, "n:0", user, state.SESHard, "recipient@example.test", time.Now().Unix()); err != nil {
+		if _, err := store.RecordSESEvent(ctx, "n:0", user, "", state.SESHard, "recipient@example.test", time.Now().Unix()); err != nil {
 			t.Fatal(err)
 		}
 		if err := sender.Recover(ctx, user, id); !errors.Is(err, ErrNativeOutboundSuppressed) || *sends != 0 {

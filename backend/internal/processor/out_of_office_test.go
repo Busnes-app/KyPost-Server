@@ -380,14 +380,14 @@ func TestOutOfOfficeReplySESFeedback(t *testing.T) {
 	}{
 		"clean": {func(*oooHarness) {}, 1},
 		"sender suppressed": {func(h *oooHarness) {
-			if _, err := h.p.globalStore.RecordSESEvent(context.Background(), "n:0", h.userID, state.SESHard, "Alice@example.com", now); err != nil {
+			if _, err := h.p.globalStore.RecordSESEvent(context.Background(), "n:0", h.userID, "", state.SESHard, "Alice@example.com", now); err != nil {
 				t.Fatal(err)
 			}
 		}, 0},
 		"account paused": {func(h *oooHarness) {
 			ctx := context.Background()
 			_ = h.p.globalStore.RecordSESMessage(ctx, "m", h.userID, 50, now)
-			_, _ = h.p.globalStore.RecordSESEvent(ctx, "n:0", h.userID, state.SESComplaint, "other@example.com", now)
+			_, _ = h.p.globalStore.RecordSESEvent(ctx, "n:0", h.userID, "m", state.SESComplaint, "other@example.com", now)
 			if paused, _, err := h.p.globalStore.EvaluateSESPause(ctx, h.userID, now); !paused || err != nil {
 				t.Fatal(paused, err)
 			}

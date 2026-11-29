@@ -78,7 +78,7 @@ func (s *Store) drainSESPending(ctx context.Context, messageID, userID string, n
 	if err != nil {
 		return err
 	}
-	return s.applyHeldSESEvents(ctx, userID, now, held)
+	return s.applyHeldSESEvents(ctx, userID, messageID, now, held)
 }
 
 type sesHeld struct{ id, kind, address string }
@@ -102,9 +102,9 @@ func (s *Store) heldSESEvents(ctx context.Context, messageID string, now int64) 
 
 // applyHeldSESEvents records each held event, then drops that row only: a row
 // held after the read is left for its own holder's drain, never deleted unseen.
-func (s *Store) applyHeldSESEvents(ctx context.Context, userID string, now int64, held []sesHeld) error {
+func (s *Store) applyHeldSESEvents(ctx context.Context, userID, messageID string, now int64, held []sesHeld) error {
 	for _, h := range held {
-		if _, err := s.RecordSESEvent(ctx, h.id, userID, h.kind, h.address, now); err != nil {
+		if _, err := s.RecordSESEvent(ctx, h.id, userID, messageID, h.kind, h.address, now); err != nil {
 			return err
 		}
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_pending WHERE id=?`, h.id); err != nil {
@@ -146,7 +146,7 @@ func (s *Store) SESMessageAccount(ctx context.Context, messageID string) (string
 // RecordSESEvent records one recipient's bounce or complaint once per id, and
 // for a new hard bounce, listed bounce or complaint suppresses address for the
 // account. A replayed id changes nothing, so it cannot restore a removed entry.
-func (s *Store) RecordSESEvent(ctx context.Context, id, userID, kind, address string, now int64) (bool, error) {
+func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind, address string, now int64) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -155,7 +155,7 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, kind, address st
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ses_events WHERE user_id=? AND at<=?`, userID, now-sesWindow); err != nil {
 		return false, err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO ses_events(id,user_id,kind,at) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, userID, kind, now)
+	res, err := tx.ExecContext(ctx, `INSERT INTO ses_events(id,user_id,message_id,kind,at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, userID, messageID, kind, now)
 	if err != nil {
 		return false, err
 	}
@@ -193,8 +193,10 @@ func (s *Store) EvaluateSESPause(ctx context.Context, userID string, now int64) 
 	if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(recipients),0) FROM ses_messages WHERE user_id=? AND at>?`, userID, since).Scan(&sent); err != nil {
 		return false, "", err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN kind='hard' THEN 1 ELSE 0 END),0), coalesce(sum(CASE WHEN kind='complaint' THEN 1 ELSE 0 END),0)
-		FROM ses_events WHERE user_id=? AND at>?`, userID, since).Scan(&hard, &complaints); err != nil {
+	// Feedback counts by its message's send time, like the recipients, so a late
+	// complaint about mail sent before a lift stays out of the restarted rates.
+	if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN e.kind='hard' THEN 1 ELSE 0 END),0), coalesce(sum(CASE WHEN e.kind='complaint' THEN 1 ELSE 0 END),0)
+		FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.at>?`, userID, userID, since).Scan(&hard, &complaints); err != nil {
 		return false, "", err
 	}
 	if !SESPauseDue(sent, hard, complaints) {

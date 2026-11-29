@@ -107,7 +107,7 @@ func TestSESFeedbackOffByDefault(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("endpoint with feedback off: %d", rec.Code)
 	}
-	if _, err := f.srv.globalStore.RecordSESEvent(context.Background(), "n:0", f.userID, state.SESHard, "bob@example.com", time.Now().Unix()); err != nil {
+	if _, err := f.srv.globalStore.RecordSESEvent(context.Background(), "n:0", f.userID, "", state.SESHard, "bob@example.com", time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	if code := sendNow(f); code != http.StatusOK {
@@ -123,7 +123,7 @@ func TestSESSuppressionRefusesEverySendPath(t *testing.T) {
 	ctx := context.Background()
 	at := sendTime()
 	scheduled := f.schedule(t, at, nil) // to bob@example.com, charged when it goes out
-	if _, err := f.srv.globalStore.RecordSESEvent(ctx, "n:0", f.userID, state.SESHard, "Bob@Example.com", time.Now().Unix()); err != nil {
+	if _, err := f.srv.globalStore.RecordSESEvent(ctx, "n:0", f.userID, "", state.SESHard, "Bob@Example.com", time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	rec := f.post("/api/mail/send", map[string]any{"to": "carol@example.com", "bcc": "bob@example.com", "subject": "now", "body": "hi", "mode": "plain"})
@@ -131,7 +131,7 @@ func TestSESSuppressionRefusesEverySendPath(t *testing.T) {
 		t.Fatalf("compose to a suppressed address: %d %s", rec.Code, rec.Body)
 	}
 	u := convertedUser(t, f.srv)
-	if _, err := f.srv.globalStore.RecordSESEvent(ctx, "n:1", u.ID, state.SESComplaint, "bob@example.com", time.Now().Unix()); err != nil {
+	if _, err := f.srv.globalStore.RecordSESEvent(ctx, "n:1", u.ID, "", state.SESComplaint, "bob@example.com", time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	owner := f.userID
@@ -167,8 +167,8 @@ func TestSESOwnSuppressionList(t *testing.T) {
 	f := newScheduledFixture(t, "250 queued")
 	enableSESFeedback(t, f.srv)
 	ctx, now := context.Background(), time.Now().Unix()
-	_, _ = f.srv.globalStore.RecordSESEvent(ctx, "n:0", f.userID, state.SESHard, "bounced@example.com", now)
-	_, _ = f.srv.globalStore.RecordSESEvent(ctx, "n:1", f.userID, state.SESComplaint, "angry@example.com", now)
+	_, _ = f.srv.globalStore.RecordSESEvent(ctx, "n:0", f.userID, "", state.SESHard, "bounced@example.com", now)
+	_, _ = f.srv.globalStore.RecordSESEvent(ctx, "n:1", f.userID, "", state.SESComplaint, "angry@example.com", now)
 	call := func(method, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, nil)
 		authRequestAs(f.srv, req, f.userID)
@@ -262,7 +262,7 @@ func TestSESNotificationPausesAndStaffLift(t *testing.T) {
 		t.Fatalf("lifted account still refused: %v", err)
 	}
 	// Staff remove a complaint entry the user cannot (also step-up).
-	_, _ = srv.globalStore.RecordSESEvent(ctx, "n:c", member.ID, state.SESComplaint, "angry@example.org", time.Now().Unix())
+	_, _ = srv.globalStore.RecordSESEvent(ctx, "n:c", member.ID, "", state.SESComplaint, "angry@example.org", time.Now().Unix())
 	remove := "/api/users/" + member.ID + "/suppressions/remove"
 	if rec := call(http.MethodPost, remove, map[string]any{"address": "angry@example.org"}); rec.Code != http.StatusForbidden {
 		t.Fatalf("staff removal without step-up: %d", rec.Code)

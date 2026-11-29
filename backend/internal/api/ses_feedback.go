@@ -104,7 +104,7 @@ func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
 		if len(e.Address) > maxSuppressedAddress {
 			continue
 		}
-		added, err := s.globalStore.RecordSESEvent(ctx, m.MessageID+":"+strconv.Itoa(i), userID, e.Kind, e.Address, now)
+		added, err := s.globalStore.RecordSESEvent(ctx, m.MessageID+":"+strconv.Itoa(i), userID, notice.MessageID, e.Kind, e.Address, now)
 		if err != nil {
 			return err
 		}

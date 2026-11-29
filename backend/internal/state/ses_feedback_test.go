@@ -54,13 +54,13 @@ func TestSESMessageMapping(t *testing.T) {
 
 func TestSESSuppressionRefusesSend(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
-	if added, err := s.RecordSESEvent(ctx, "n1:0", "u", SESHard, "Bob@Example.org", sesNow); err != nil || !added {
+	if added, err := s.RecordSESEvent(ctx, "n1:0", "u", "", SESHard, "Bob@Example.org", sesNow); err != nil || !added {
 		t.Fatal(added, err)
 	}
-	if added, _ := s.RecordSESEvent(ctx, "n1:0", "u", SESHard, "bob@example.org", sesNow); added {
+	if added, _ := s.RecordSESEvent(ctx, "n1:0", "u", "", SESHard, "bob@example.org", sesNow); added {
 		t.Fatal("replayed event counted twice")
 	}
-	if _, err := s.RecordSESEvent(ctx, "n2:0", "u", SESSoft, "soft@example.org", sesNow); err != nil {
+	if _, err := s.RecordSESEvent(ctx, "n2:0", "u", "", SESSoft, "soft@example.org", sesNow); err != nil {
 		t.Fatal(err)
 	}
 	var sup *SuppressedError
@@ -82,10 +82,10 @@ func TestSESSuppressionRefusesSend(t *testing.T) {
 
 func TestSESSuppressionRemoval(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
-	_, _ = s.RecordSESEvent(ctx, "n1:0", "u", SESHard, "bounced@example.org", sesNow)
-	_, _ = s.RecordSESEvent(ctx, "n2:0", "u", SESHard, "angry@example.org", sesNow)
-	_, _ = s.RecordSESEvent(ctx, "n3:0", "u", SESComplaint, "angry@example.org", sesNow)
-	_, _ = s.RecordSESEvent(ctx, "n4:0", "u", SESHard, "angry@example.org", sesNow) // never downgrades
+	_, _ = s.RecordSESEvent(ctx, "n1:0", "u", "", SESHard, "bounced@example.org", sesNow)
+	_, _ = s.RecordSESEvent(ctx, "n2:0", "u", "", SESHard, "angry@example.org", sesNow)
+	_, _ = s.RecordSESEvent(ctx, "n3:0", "u", "", SESComplaint, "angry@example.org", sesNow)
+	_, _ = s.RecordSESEvent(ctx, "n4:0", "u", "", SESHard, "angry@example.org", sesNow) // never downgrades
 	list, err := s.Suppressions(ctx, "u", sesNow)
 	if err != nil || len(list) != 2 || list[0].Reason != "complaint" || list[1].Reason != "bounce" {
 		t.Fatalf("list: %+v %v", list, err)
@@ -103,16 +103,17 @@ func TestSESSuppressionRemoval(t *testing.T) {
 		t.Fatalf("staff removal: %v", err)
 	}
 	// A replay of the old bounce cannot bring the entry back.
-	_, _ = s.RecordSESEvent(ctx, "n1:0", "u", SESHard, "bounced@example.org", sesNow+1)
+	_, _ = s.RecordSESEvent(ctx, "n1:0", "u", "", SESHard, "bounced@example.org", sesNow+1)
 	if list, _ := s.Suppressions(ctx, "u", sesNow); len(list) != 0 {
 		t.Fatalf("replay restored: %+v", list)
 	}
 }
 
-func bounces(t *testing.T, s *Store, user, kind string, n int, at int64) {
+// bounces records n events of kind for user's message sent as messageID.
+func bounces(t *testing.T, s *Store, user, messageID, kind string, n int, at int64) {
 	t.Helper()
 	for i := range n {
-		if _, err := s.RecordSESEvent(context.Background(), kind+strconv.FormatInt(at, 10)+":"+strconv.Itoa(i), user, kind, "r"+strconv.Itoa(i)+"@example.org", at); err != nil {
+		if _, err := s.RecordSESEvent(context.Background(), messageID+kind+strconv.FormatInt(at, 10)+":"+strconv.Itoa(i), user, messageID, kind, "r"+strconv.Itoa(i)+"@example.org", at); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -123,13 +124,13 @@ func TestSESPauseAndLift(t *testing.T) {
 	if err := s.RecordSESMessage(ctx, "m1", "u", 100, sesNow); err != nil {
 		t.Fatal(err)
 	}
-	bounces(t, s, "u", SESSoft, 10, sesNow) // soft bounces never count
-	bounces(t, s, "u", SESListed, 5, sesNow+1)
-	bounces(t, s, "u", SESHard, 2, sesNow+2)
+	bounces(t, s, "u", "m1", SESSoft, 10, sesNow) // soft bounces never count
+	bounces(t, s, "u", "m1", SESListed, 5, sesNow+1)
+	bounces(t, s, "u", "m1", SESHard, 2, sesNow+2)
 	if paused, _, err := s.EvaluateSESPause(ctx, "u", sesNow+2); err != nil || paused {
 		t.Fatalf("2%% paused: %v %v", paused, err)
 	}
-	bounces(t, s, "u", SESHard, 1, sesNow+3)
+	bounces(t, s, "u", "m1", SESHard, 1, sesNow+3)
 	paused, reason, err := s.EvaluateSESPause(ctx, "u", sesNow+3)
 	if err != nil || !paused || reason != "3 hard bounces and 0 complaints in 100 recipients" {
 		t.Fatalf("3%%: %v %q %v", paused, reason, err)
@@ -159,7 +160,7 @@ func TestSESPauseAndLift(t *testing.T) {
 	if err := s.RecordSESMessage(ctx, "m2", "u", 50, sesNow+5); err != nil {
 		t.Fatal(err)
 	}
-	bounces(t, s, "u", SESComplaint, 1, sesNow+6)
+	bounces(t, s, "u", "m2", SESComplaint, 1, sesNow+6)
 	if paused, _, _ := s.EvaluateSESPause(ctx, "u", sesNow+6); !paused {
 		t.Fatal("a complaint over 0.1% after the lift did not pause")
 	}
@@ -168,7 +169,7 @@ func TestSESPauseAndLift(t *testing.T) {
 func TestSESPurgeCoversFeedbackTables(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
 	_ = s.RecordSESMessage(ctx, "m1", "u", 100, sesNow)
-	bounces(t, s, "u", SESHard, 3, sesNow)
+	bounces(t, s, "u", "m1", SESHard, 3, sesNow)
 	if _, _, err := s.EvaluateSESPause(ctx, "u", sesNow); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +190,7 @@ func TestSESPurgeCoversFeedbackTables(t *testing.T) {
 func TestSESPauseAppliesWhenVolumeCrossesMinimum(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
 	_ = s.RecordSESMessage(ctx, "m1", "u", 10, sesNow)
-	bounces(t, s, "u", SESComplaint, 1, sesNow)
+	bounces(t, s, "u", "m1", SESComplaint, 1, sesNow)
 	if paused, _, _ := s.EvaluateSESPause(ctx, "u", sesNow); paused {
 		t.Fatal("paused below the minimum volume")
 	}
@@ -260,7 +261,7 @@ func TestSESDrainKeepsRowsItDidNotApply(t *testing.T) {
 	if err := s.HoldSESEvent(ctx, "n2:0", "m", SESComplaint, "b@example.org", sesNow); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.applyHeldSESEvents(ctx, "u", sesNow, read); err != nil {
+	if err := s.applyHeldSESEvents(ctx, "u", "m", sesNow, read); err != nil {
 		t.Fatal(err)
 	}
 	if left, err := s.heldSESEvents(ctx, "m", sesNow); err != nil || len(left) != 1 || left[0].id != "n2:0" {
@@ -273,7 +274,7 @@ func TestSESDrainKeepsRowsItDidNotApply(t *testing.T) {
 func TestSESLiftWinsOverStaleEvaluation(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
 	_ = s.RecordSESMessage(ctx, "m", "u", 100, sesNow)
-	bounces(t, s, "u", SESHard, 3, sesNow)
+	bounces(t, s, "u", "m", SESHard, 3, sesNow)
 	if paused, _, err := s.EvaluateSESPause(ctx, "u", sesNow); err != nil || !paused {
 		t.Fatal(paused, err)
 	}
@@ -286,5 +287,30 @@ func TestSESLiftWinsOverStaleEvaluation(t *testing.T) {
 	}
 	if err := s.SendRefusal(ctx, "u", []string{"new@example.org"}, sesNow+3); err != nil {
 		t.Fatalf("lifted account refused: %v", err)
+	}
+}
+
+// A late complaint about mail sent before a lift still suppresses, but stays
+// out of the rates restarted by the lift: events count by their message's send time.
+func TestSESLateFeedbackForPreLiftMailNotCounted(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	_ = s.RecordSESMessage(ctx, "old", "u", 100, sesNow)
+	bounces(t, s, "u", "old", SESHard, 3, sesNow)
+	if paused, _, _ := s.EvaluateSESPause(ctx, "u", sesNow); !paused {
+		t.Fatal("not paused")
+	}
+	if err := s.LiftSendPause(ctx, "u", "staff", sesNow+10); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.RecordSESMessage(ctx, "new", "u", 50, sesNow+20)
+	if _, err := s.RecordSESEvent(ctx, "late:0", "u", "old", SESComplaint, "late@example.org", sesNow+30); err != nil {
+		t.Fatal(err)
+	}
+	var sup *SuppressedError
+	if err := s.SendRefusal(ctx, "u", []string{"late@example.org"}, sesNow+31); !errors.As(err, &sup) {
+		t.Fatalf("late complaint not suppressed: %v", err)
+	}
+	if err := s.SendRefusal(ctx, "u", []string{"fine@example.org"}, sesNow+31); err != nil {
+		t.Fatalf("late feedback on pre-lift mail re-paused the account: %v", err)
 	}
 }
