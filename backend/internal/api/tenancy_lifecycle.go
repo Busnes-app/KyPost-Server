@@ -11,7 +11,6 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
-	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -202,54 +201,6 @@ func (s *Server) revokeIfStopping(ctx context.Context, old tenancy.Org, next sui
 	}
 	s.logger.Info("org stopped; member sessions revoked", "action", "org_stop", "result", "committed", "count", strconv.Itoa(len(members)))
 	return nil
-}
-
-// chargeOrgSend applies the org caps after the user's own charge id is written: it sums
-// every member's charges, this one included, and drops this charge, if this call wrote
-// it, when that passes
-// sendPerHour or recipientsPerDay. Two concurrent sends can both be refused, never both
-// admitted past the cap. Single mode and the staff org have no org cap.
-func (s *Server) chargeOrgSend(ctx context.Context, id string, u users.User, now time.Time, inserted bool) error {
-	if !s.multiTenant() || u.OrgID == s.staffOrg {
-		return nil
-	}
-	o, err := tenancy.LookupOrg(ctx, s.tenancy, u.OrgID)
-	q := o.Quotas
-	if err == nil && q.SendPerHour == nil && q.RecipientsPerDay == nil {
-		return nil
-	}
-	var members []string
-	if err == nil {
-		members, err = tenancy.OrgUsers(ctx, s.tenancy, u.OrgID)
-	}
-	messages, recipients := 0, 0
-	if err == nil {
-		// The sender's own user_orgs row may still be unwritten (PR 2's repair).
-		members = append(members, u.ID)
-		messages, recipients, err = s.globalStore.OrgSendUsage(ctx, dedupe(members), now.Unix())
-	}
-	if err == nil && (q.SendPerHour != nil && int64(messages) > *q.SendPerHour || q.RecipientsPerDay != nil && int64(recipients) > *q.RecipientsPerDay) {
-		err = state.ErrSendQuota
-	}
-	// Only a charge this call wrote is released: a retry's earlier charge stays counted.
-	if err != nil && inserted {
-		if rerr := s.globalStore.ReleaseSend(ctx, id); rerr != nil {
-			return errors.Join(err, rerr)
-		}
-	}
-	return err
-}
-
-func dedupe(ids []string) []string {
-	seen := map[string]bool{}
-	out := ids[:0]
-	for _, id := range ids {
-		if !seen[id] {
-			seen[id] = true
-			out = append(out, id)
-		}
-	}
-	return out
 }
 
 // orgMailboxRoom refuses a new extra mailbox for u once its org holds its mailboxes

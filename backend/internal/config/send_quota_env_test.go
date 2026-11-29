@@ -62,3 +62,35 @@ func TestSESVerifierNeedsOneCellInMultiMode(t *testing.T) {
 		t.Fatalf("one cell: %v %v", v, err)
 	}
 }
+
+// KyPost H9: multi mode sends under 20/100 by default and as a ceiling that
+// the env vars and an account override may lower but never raise; single
+// mode is unchanged (the override wins, then the install quota).
+func TestMemberSendQuota(t *testing.T) {
+	big := &SendQuota{MessagesPerHour: 1000, RecipientsPerDay: 10_000}
+	small := &SendQuota{MessagesPerHour: 5, RecipientsPerDay: 500}
+	install := SendQuota{MessagesPerHour: 60, RecipientsPerDay: 1000}
+	for name, c := range map[string]struct {
+		override *SendQuota
+		multi    bool
+		env      [2]string
+		want     SendQuota
+	}{
+		"single install":         {nil, false, [2]string{}, install},
+		"single override wins":   {big, false, [2]string{}, *big},
+		"single env":             {nil, false, [2]string{"7", ""}, SendQuota{7, 1000}},
+		"multi default":          {nil, true, [2]string{}, HostedSendQuota},
+		"multi override capped":  {big, true, [2]string{}, HostedSendQuota},
+		"multi override lowers":  {small, true, [2]string{}, SendQuota{5, 100}},
+		"multi env lowers":       {nil, true, [2]string{"10", "50"}, SendQuota{10, 50}},
+		"multi env cannot raise": {nil, true, [2]string{"60", "1000"}, HostedSendQuota},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("KYPOST_SEND_MESSAGES_PER_HOUR", c.env[0])
+			t.Setenv("KYPOST_SEND_RECIPIENTS_PER_DAY", c.env[1])
+			if got := MemberSendQuota(install, c.override, c.multi); got != c.want {
+				t.Fatalf("got %+v, want %+v", got, c.want)
+			}
+		})
+	}
+}

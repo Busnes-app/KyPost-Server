@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,13 @@ var (
 	ErrSendTooLarge = errors.New("this message has more recipients than the daily sending quota allows")
 )
 
+// OrgSendLimit is an org's ceiling over the summed charges of Members (the
+// sender included). No Members means no org ceiling.
+type OrgSendLimit struct {
+	Members                           []string
+	MessagesPerHour, RecipientsPerDay int
+}
+
 // AdmitSend charges one message with recipients to userID unless that takes
 // the user past messagesPerHour messages in the last hour or recipientsPerDay
 // recipients in the last day; the check and the insert are one statement, so
@@ -26,18 +34,40 @@ var (
 // charged under id is admitted again without counting twice. A refusal says
 // how long until the send would fit.
 func (s *Store) AdmitSend(ctx context.Context, id, userID string, recipients, messagesPerHour, recipientsPerDay int, now int64) (time.Duration, error) {
+	return s.AdmitOrgSend(ctx, id, userID, recipients, messagesPerHour, recipientsPerDay, OrgSendLimit{}, now)
+}
+
+// AdmitOrgSend is AdmitSend with org's ceiling checked in the same statement
+// (KyPost H9): the account and its org are charged together or not at all.
+func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients, messagesPerHour, recipientsPerDay int, org OrgSendLimit, now int64) (time.Duration, error) {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM send_ledger WHERE user_id=? AND at<=?`, userID, now-sendDay); err != nil {
 		return 0, err
 	}
+	args := []any{id, userID, now, recipients, messagesPerHour, recipientsPerDay, sendHour, sendDay}
+	orgFrom, orgWhere, orgFromPG := "", "", ""
+	if len(org.Members) > 0 {
+		args = append(args, org.MessagesPerHour, org.RecipientsPerDay)
+		in := ""
+		for i, m := range org.Members {
+			if i > 0 {
+				in += ","
+			}
+			in += "?" + strconv.Itoa(len(args)+1)
+			args = append(args, m)
+		}
+		orgFrom = `, (SELECT coalesce(sum(at>?3-?7),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3-?8 AND user_id IN (` + in + `)) o`
+		orgFromPG = `, (SELECT coalesce(sum((at>?3::bigint-?7::bigint)::int),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3::bigint-?8::bigint AND user_id IN (` + in + `)) o`
+		orgWhere = ` AND o.n < ?9 AND o.r + ?4 <= ?10`
+	}
 	res, err := s.db.ExecContext(ctx, dbbackend.SQL(`INSERT INTO send_ledger(id,user_id,at,recipients)
 		SELECT ?1,?2,?3,?4 FROM (SELECT coalesce(sum(at>?3-?7),0) AS n, coalesce(sum(recipients),0) AS r
-			FROM send_ledger WHERE user_id=?2 AND at>?3-?8)
-		WHERE n < ?5 AND r + ?4 <= ?6 AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`,
+			FROM send_ledger WHERE user_id=?2 AND at>?3-?8) q`+orgFrom+`
+		WHERE q.n < ?5 AND q.r + ?4 <= ?6`+orgWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`,
 		`INSERT INTO send_ledger(id,user_id,at,recipients)
 		SELECT ?1::text,?2::text,?3::bigint,?4::bigint FROM (SELECT coalesce(sum((at>?3::bigint-?7::bigint)::int),0) AS n, coalesce(sum(recipients),0) AS r
-			FROM send_ledger WHERE user_id=?2 AND at>?3::bigint-?8::bigint) q
-		WHERE n < ?5 AND r + ?4::bigint <= ?6 AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`),
-		id, userID, now, recipients, messagesPerHour, recipientsPerDay, sendHour, sendDay)
+			FROM send_ledger WHERE user_id=?2 AND at>?3::bigint-?8::bigint) q`+orgFromPG+`
+		WHERE q.n < ?5 AND q.r + ?4::bigint <= ?6`+orgWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`),
+		args...)
 	if err != nil {
 		return 0, err
 	}
@@ -45,15 +75,29 @@ func (s *Store) AdmitSend(ctx context.Context, id, userID string, recipients, me
 		return 0, err
 	}
 	var charged bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM send_ledger WHERE id=?)`, id).Scan(&charged); err != nil || charged {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM send_ledger WHERE id=?)`, id).Scan(&charged); err != nil {
 		return 0, err
 	}
-	if recipients > recipientsPerDay {
+	if charged {
+		// A retry keeps its charge, but not past an org cap lowered since.
+		if len(org.Members) == 0 {
+			return 0, nil
+		}
+		m, r, err := s.OrgSendUsage(ctx, org.Members, now)
+		if err == nil && (m > org.MessagesPerHour || r > org.RecipientsPerDay) {
+			return time.Hour, ErrSendQuota
+		}
+		return 0, err
+	}
+	if recipients > recipientsPerDay || len(org.Members) > 0 && recipients > org.RecipientsPerDay {
 		return 0, ErrSendTooLarge
 	}
 	wait, err := s.sendQuotaWait(ctx, userID, recipients, messagesPerHour, recipientsPerDay, now)
 	if err != nil {
 		return 0, err
+	}
+	if len(org.Members) > 0 && wait <= time.Second {
+		wait = time.Hour // the org's ceiling refused it; ponytail: its exact wait is not computed
 	}
 	return wait, ErrSendQuota
 }
