@@ -247,3 +247,77 @@ func TestBufferFairnessBackfillsFrozenBindings(t *testing.T) {
 		t.Fatalf("backfill starved the other org: %v", err)
 	}
 }
+
+func TestQuarantineUnresolvedDoesNotBlockReopen(t *testing.T) {
+	ctx := context.Background()
+	s := fairStore(t, proofLimits, false)
+	orgOf := func(ctx context.Context, issuer, subject string) (string, error) {
+		if subject == "" {
+			return "", nil
+		}
+		return orgOfSubject(ctx, issuer, subject)
+	}
+	if err := s.SetTenancy(ctx, orgOf); err != nil {
+		t.Fatal(err)
+	}
+	b := Binding{Address: "unknown@example.test", Generation: 1}
+	if err := s.Quarantine(ctx, "g", "unknown", "", b, []byte("unassigned")); err != nil {
+		t.Fatal(err)
+	}
+	dir, limits := filepath.Dir(s.path), s.limits
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(dir, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.SetTenancy(ctx, orgOf); err != nil {
+		t.Fatalf("unresolved quarantine prevented reopen: %v", err)
+	}
+	if d, err := reopened.Get(ctx, "g", "unknown"); err != nil || d.State != "quarantined" || len(d.Bindings) != 1 || !d.Bindings[0].Unresolved() {
+		t.Fatalf("reopen changed the held delivery: state=%q bindings=%d err=%v", d.State, len(d.Bindings), err)
+	}
+}
+
+func TestQuarantineUsesOrgShare(t *testing.T) {
+	ctx := context.Background()
+	s := fairStore(t, Limits{MessageBytes: 1024, PayloadBytes: 2048, Records: 8}, true)
+	const address = "a1@example.test"
+	const issuer = "https://identity.example.test"
+	resolved := Binding{Address: address, Issuer: issuer, Subject: "a1", Mailbox: "a1", Generation: 1}
+	quarantine := func(id string, b Binding, n int) error {
+		return s.Quarantine(ctx, "g", id, "", b, []byte(strings.Repeat("q", n)))
+	}
+	if err := quarantine("held", resolved, 800); err != nil {
+		t.Fatal(err)
+	}
+	if err := quarantine("too-many-bytes", resolved, 300); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("resolved quarantine exceeded the org byte share: %v", err)
+	}
+	for _, id := range []string{"stage-a", "stage-b", "stage-c"} {
+		if err := s.Bind(ctx, "g", id, "", address); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := quarantine("stage-a", resolved, 300); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("staged quarantine exceeded the org byte share: %v", err)
+	}
+	if err := quarantine("too-many-records", resolved, 1); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("resolved quarantine exceeded the org record share: %v", err)
+	}
+	if err := quarantine("unknown", Binding{Address: address, Generation: 1}, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ResolveQuarantined(ctx, "g", "unknown", resolved); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("quarantine assignment exceeded the org record share: %v", err)
+	}
+	other := Binding{Address: address, Issuer: issuer, Subject: "b1", Mailbox: "b1", Generation: 2}
+	if err := s.ResolveQuarantined(ctx, "g", "unknown", other); err != nil {
+		t.Fatalf("org-b could not take the unresolved delivery: %v", err)
+	}
+	if err := quarantine("other-too-many-bytes", other, 950); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("assigned quarantine did not count against the org byte share: %v", err)
+	}
+}

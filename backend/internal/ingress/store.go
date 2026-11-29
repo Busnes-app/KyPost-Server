@@ -749,8 +749,20 @@ func (s *Store) Quarantine(ctx context.Context, gateway, id, sender string, b Bi
 		if err := s.admitPayload(ctx, tx, int64(len(raw))); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO deliveries(gateway,id,sender,created,digest,raw,state) VALUES(?,?,?,?,?,?,'quarantined')", gateway, id, sender, time.Now().Unix(), digest, raw); err != nil {
+		stored := raw
+		if s.orgOf != nil && !b.Unresolved() {
+			stored = nil
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO deliveries(gateway,id,sender,created,digest,raw,state) VALUES(?,?,?,?,?,?,'quarantined')", gateway, id, sender, time.Now().Unix(), digest, stored); err != nil {
 			return err
+		}
+		if stored == nil {
+			if err := s.admitQuarantineOrg(ctx, tx, gateway, id, b, int64(len(raw))); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=? WHERE gateway=? AND id=?", raw, gateway, id); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO bindings VALUES(?,?,?,?,?,?,?)", gateway, id, b.Address, b.Issuer, b.Subject, b.Mailbox, b.Generation); err != nil {
 			return err
@@ -778,6 +790,9 @@ func (s *Store) Quarantine(ctx context.Context, gateway, id, sender string, b Bi
 		return ErrConflict
 	}
 	if err := s.admitPayload(ctx, tx, int64(len(raw))); err != nil {
+		return err
+	}
+	if err := s.admitQuarantineOrg(ctx, tx, gateway, id, b, int64(len(raw))); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='quarantined',lease='',lease_until=0 WHERE gateway=? AND id=?", raw, digest, gateway, id); err != nil {
@@ -1088,6 +1103,12 @@ func (s *Store) ResolveQuarantined(ctx context.Context, gateway, id string, b Bi
 	}
 	if len(bindings) != 1 || bindings[0].Address != b.Address || !bindings[0].Unresolved() && bindings[0] != b {
 		return ErrConflict
+	}
+	if bindings[0] == b {
+		return tx.Commit()
+	}
+	if err := s.admitQuarantineOrg(ctx, tx, gateway, id, b, 0); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE bindings SET issuer=?,subject=?,mailbox=?,generation=? WHERE gateway=? AND id=?", b.Issuer, b.Subject, b.Mailbox, b.Generation, gateway, id); err != nil {
 		return err

@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // openHolding opens the receiving spool; nil without error when receiving was
@@ -135,6 +136,11 @@ func (s *Server) changeQuarantine(w http.ResponseWriter, r *http.Request, action
 			}
 			if body.CurrentMailbox != "" {
 				err = s.quarantineOneOrg(r.Context(), holding, gateway, id, body.CurrentMailbox)
+			}
+			if err == nil && body.ToCurrentOwner && s.multiTenant() {
+				err = holding.SetTenancy(r.Context(), func(ctx context.Context, issuer, subject string) (string, error) {
+					return tenancy.SubjectOrg(ctx, s.tenancy, issuer, subject)
+				})
 			}
 			if err == nil {
 				err = s.ssoLifecycle.ReleaseQuarantined(r.Context(), s.stateDir, issuer, s.users, holding, gateway, id, body.CurrentMailbox)

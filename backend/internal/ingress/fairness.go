@@ -28,7 +28,8 @@ const (
 // SetTenancy accounts for frozen pre-upgrade bindings before enabling fairness. Only a
 // multi-mode receiving runtime calls it, before serving. Stop the old writers first.
 func (s *Store) SetTenancy(ctx context.Context, orgOf func(ctx context.Context, issuer, subject string) (string, error)) error {
-	const missing = `FROM bindings b WHERE NOT EXISTS (SELECT 1 FROM delivery_orgs h
+	const missing = `FROM bindings b WHERE (b.issuer<>'' OR b.subject<>'' OR b.mailbox<>'')
+		AND NOT EXISTS (SELECT 1 FROM delivery_orgs h
 		WHERE h.gateway=b.gateway AND h.id=b.id AND h.mailbox=b.mailbox)`
 	var pending bool
 	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 "+missing+")").Scan(&pending); err != nil {
@@ -114,6 +115,17 @@ func (s *Store) bindOrg(ctx context.Context, tx *sql.Tx, gateway, id string, rou
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO delivery_orgs VALUES(?,?,?,?) ON CONFLICT DO NOTHING", gateway, id, route.Mailbox, org)
 	return err
+}
+
+// admitQuarantineOrg leaves an unresolved binding in the global budget until it has an owner.
+func (s *Store) admitQuarantineOrg(ctx context.Context, tx *sql.Tx, gateway, id string, b Binding, newBytes int64) error {
+	if b.Unresolved() {
+		return nil
+	}
+	if err := s.bindOrg(ctx, tx, gateway, id, Route{Issuer: b.Issuer, Subject: b.Subject, Mailbox: b.Mailbox}); err != nil {
+		return err
+	}
+	return s.admitOrgPayload(ctx, tx, gateway, id, newBytes, nil)
 }
 
 // admitOrgPayload charges each org for its own sealed copies, or once for shared raw bytes.
