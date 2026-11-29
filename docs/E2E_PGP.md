@@ -380,9 +380,16 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   (imported, released, discarded or purged), the WAL is checkpointed and truncated,
   so the payload is zeroed in the file and gone from the WAL. This is best effort:
   a busy reader defers it to the next archive, and it does not reach blocks the
-  filesystem or disk has already reused. PostgreSQL has no equivalent: deleted
-  rows stay in dead tuples and WAL segments until VACUUM and WAL recycling reuse
-  them. Quarantined mail stays in the buffer until an administrator assigns an
+  filesystem or disk has already reused. PostgreSQL has no equivalent: a buffer
+  commit is written to the WAL first, so the received bytes reach the WAL, any
+  standby and any WAL archive or base backup, and deleted rows stay in dead
+  tuples until VACUUM. Deleting them later cannot reach those copies. On a
+  PostgreSQL install, received mail is therefore **not** kept out of the
+  database's WAL and backups by this seal. Multi-tenant (hosted) mode will seal
+  at the edge instead, before the buffer commit
+  ([design](superpowers/specs/2026-11-29-edge-seal-design.md)); until that
+  ships, no claim of end-to-end confidentiality applies to a PostgreSQL buffer.
+  Quarantined mail stays in the buffer until an administrator assigns an
   owner and releases it, and is sealed at that import.
 - **Accounts without a key.** Mail for an account with no usable key (none yet,
   expired, revoked, or an RSA key below the 2048-bit minimum) is received and
