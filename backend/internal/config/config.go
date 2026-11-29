@@ -104,17 +104,17 @@ var (
 // SESTopicARNEnv turns SES bounce and complaint handling on (sesfeedback).
 const SESTopicARNEnv = "KYPOST_SES_SNS_TOPIC_ARN"
 
-// InstallSendQuota is the install-wide quota: config.yaml's q, each half
-// replaced by its env var when set, and the built-in default if still invalid.
+// InstallSendQuota is the install-wide quota: config.yaml's q (the built-in
+// default if invalid), each half then replaced by its env var when set.
 func InstallSendQuota(q SendQuota) SendQuota {
+	if !q.Valid() {
+		q = Default().SendQuota
+	}
 	if v, err := SendMessagesPerHour.Get(); err == nil && v > 0 {
 		q.MessagesPerHour = v
 	}
 	if v, err := SendRecipientsPerDay.Get(); err == nil && v > 0 {
 		q.RecipientsPerDay = v
-	}
-	if !q.Valid() {
-		q = Default().SendQuota
 	}
 	return q
 }

@@ -15,6 +15,7 @@ const (
 	sesWindow          = 30 * sendDay  // rates and the tables behind them
 	sesBounceRetention = 365 * sendDay // a bounce suppression; complaints stay
 	sesMinRecipients   = 50            // no rate applies below this volume
+	sesPendingHold     = 3600          // an unmapped event waits this long for its message ID
 )
 
 // Event kinds. SESListed is a bounce SES sent nothing for (the address was on
@@ -56,13 +57,51 @@ type SendPause struct {
 	Reason string `json:"reason"`
 }
 
-// RecordSESMessage maps a relay message ID to the account that sent it.
+// RecordSESMessage maps a relay message ID to the account that sent it, then
+// applies any feedback for that ID that arrived first (HoldSESEvent).
 func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID string, recipients int, now int64) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_messages WHERE at<=?`, now-sesWindow); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,at,recipients) VALUES(?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
-		messageID, userID, now, recipients)
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,at,recipients) VALUES(?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
+		messageID, userID, now, recipients); err != nil {
+		return err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, address FROM ses_pending WHERE message_id=? AND at>?`, messageID, now-sesPendingHold)
+	if err != nil {
+		return err
+	}
+	type held struct{ id, kind, address string }
+	var early []held
+	for rows.Next() {
+		var h held
+		if err := rows.Scan(&h.id, &h.kind, &h.address); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		early = append(early, h)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, h := range early {
+		if _, err := s.RecordSESEvent(ctx, h.id, userID, h.kind, h.address, now); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM ses_pending WHERE message_id=?`, messageID)
+	return err
+}
+
+// HoldSESEvent keeps an event whose message ID is not (yet) mapped for an
+// hour: the notification may have beaten RecordSESMessage, or another cell
+// sent the message and the row simply expires.
+func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address string, now int64) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_pending WHERE at<=?`, now-sesPendingHold); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO ses_pending(id,message_id,kind,address,at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+		id, messageID, kind, address, now)
 	return err
 }
 

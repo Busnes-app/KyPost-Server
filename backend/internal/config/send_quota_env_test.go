@@ -22,6 +22,9 @@ func TestInstallSendQuotaEnv(t *testing.T) {
 	if got := InstallSendQuota(saved); got != (SendQuota{MessagesPerHour: 20, RecipientsPerDay: 1000}) {
 		t.Fatalf("one half set: %+v", got)
 	}
+	if got := InstallSendQuota(SendQuota{}); got != (SendQuota{MessagesPerHour: 20, RecipientsPerDay: 1000}) {
+		t.Fatalf("one half set over an invalid saved quota: %+v", got)
+	}
 }
 
 func TestCheckEnvRefusesBadSESFeedbackSettings(t *testing.T) {

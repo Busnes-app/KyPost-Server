@@ -80,12 +80,20 @@ func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now().Unix()
 	if userID == "" {
-		// Sent by another cell (SNS fans out to every cell) or never recorded.
+		// Sent by another cell (SNS fans out to every cell), or it beat the
+		// mapping: held for an hour, applied if RecordSESMessage follows.
+		for i, e := range notice.Events {
+			if len(e.Address) <= maxSuppressedAddress {
+				if err := s.globalStore.HoldSESEvent(ctx, m.MessageID+":"+strconv.Itoa(i), notice.MessageID, e.Kind, e.Address, now); err != nil {
+					return err
+				}
+			}
+		}
 		s.logger.Info("ses notification unmapped", "task_id", "ses-feedback", "correlation_id", m.MessageID)
 		return nil
 	}
-	now := time.Now().Unix()
 	counted := false
 	for i, e := range notice.Events {
 		if len(e.Address) > maxSuppressedAddress {

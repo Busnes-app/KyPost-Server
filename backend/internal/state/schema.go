@@ -277,6 +277,14 @@ CREATE TABLE IF NOT EXISTS ses_suppressions (
 	at      INTEGER NOT NULL,
 	PRIMARY KEY (user_id, address)
 );
+CREATE TABLE IF NOT EXISTS ses_pending (
+	id         TEXT PRIMARY KEY,
+	message_id TEXT NOT NULL,
+	kind       TEXT NOT NULL,
+	address    TEXT NOT NULL,
+	at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ses_pending_message ON ses_pending(message_id);
 CREATE TABLE IF NOT EXISTS ses_pauses (
 	user_id   TEXT PRIMARY KEY,
 	paused    INTEGER NOT NULL,

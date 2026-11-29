@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS ses_events (id TEXT PRIMARY KEY, user_id TEXT NOT NUL
 CREATE INDEX IF NOT EXISTS ses_events_user ON ses_events(user_id, at);
 CREATE TABLE IF NOT EXISTS ses_suppressions (
  user_id TEXT NOT NULL, address TEXT NOT NULL, reason TEXT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (user_id, address));
+CREATE TABLE IF NOT EXISTS ses_pending (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, kind TEXT NOT NULL, address TEXT NOT NULL, at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS ses_pending_message ON ses_pending(message_id);
 CREATE TABLE IF NOT EXISTS ses_pauses (
  user_id TEXT PRIMARY KEY, paused BIGINT NOT NULL, at BIGINT NOT NULL, lifted_at BIGINT NOT NULL, reason TEXT NOT NULL,
  lifted_by TEXT NOT NULL);

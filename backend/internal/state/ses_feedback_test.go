@@ -201,3 +201,29 @@ func TestSESPauseAppliesWhenVolumeCrossesMinimum(t *testing.T) {
 		t.Fatalf("1 complaint in 50 recipients not paused at the next send: %v", err)
 	}
 }
+
+// A notification that beats its mapping is held, then applied when the
+// message ID is recorded; one for another cell's message expires.
+func TestSESHeldFeedbackAppliesOnMapping(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	if err := s.HoldSESEvent(ctx, "n1:0", "early", SESHard, "Gone@example.org", sesNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.HoldSESEvent(ctx, "n2:0", "other-cell", SESHard, "x@example.org", sesNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordSESMessage(ctx, "early", "u", 1, sesNow+5); err != nil {
+		t.Fatal(err)
+	}
+	var sup *SuppressedError
+	if err := s.SendRefusal(ctx, "u", []string{"gone@example.org"}, sesNow+6); !errors.As(err, &sup) {
+		t.Fatalf("held bounce not applied: %v", err)
+	}
+	// Past the hold, a late mapping finds nothing.
+	if err := s.RecordSESMessage(ctx, "other-cell", "v", 1, sesNow+sesPendingHold+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendRefusal(ctx, "v", []string{"x@example.org"}, sesNow+sesPendingHold+2); err != nil {
+		t.Fatalf("expired hold applied: %v", err)
+	}
+}
