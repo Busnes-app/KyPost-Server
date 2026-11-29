@@ -12,6 +12,7 @@ import (
 	"net/smtp"
 	"net/textproto"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -272,12 +273,23 @@ func (e *SMTPInvalidRecipientError) Unwrap() error { return e.cause }
 // writeSMTPMessage runs the MAIL/RCPT/DATA/QUIT half of a send, shared by
 // the STARTTLS and implicit-TLS paths.
 func writeSMTPMessage(client *smtp.Client, from string, recipients []string, msg []byte) error {
+	_, err := writeSMTPMessageReply(client, from, recipients, msg)
+	return err
+}
+
+// sesMessageIDPattern is the shape of the ID SES returns as "250 Ok <id>".
+var sesMessageIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]{10,100}$`)
+
+// writeSMTPMessageReply is writeSMTPMessage that also returns the last token
+// of the server's 250 answer to the body when it is ID-shaped: SES's message
+// ID, which its bounce and complaint notifications carry. Otherwise "".
+func writeSMTPMessageReply(client *smtp.Client, from string, recipients []string, msg []byte) (string, error) {
 	normalized, err := NormalizeSMTPMessage(msg)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := client.Mail(from); err != nil {
-		return err
+		return "", err
 	}
 	for _, recipient := range recipients {
 		if err := client.Rcpt(recipient); err != nil {
@@ -296,35 +308,52 @@ func writeSMTPMessage(client *smtp.Client, from string, recipients []string, msg
 						reason = "the recipient address is invalid"
 					}
 					if reason != "" {
-						return &SMTPInvalidRecipientError{Recipient: recipient, reason: reason, cause: err}
+						return "", &SMTPInvalidRecipientError{Recipient: recipient, reason: reason, cause: err}
 					}
 				}
 			}
-			return err
+			return "", err
 		}
 	}
-	writer, err := client.Data()
+	// smtp.Client.Data, driven by hand so the 250 text is kept, not discarded.
+	id, err := client.Text.Cmd("DATA")
 	if err != nil {
-		return err
+		return "", err
 	}
+	client.Text.StartResponse(id)
+	_, _, err = client.Text.ReadResponse(354)
+	client.Text.EndResponse(id)
+	if err != nil {
+		return "", err
+	}
+	writer := client.Text.DotWriter()
 	if _, err := writer.Write(normalized); err != nil {
 		_ = writer.Close()
-		return err
+		return "", err
 	}
-	// Close() returning nil is the acceptance: the server has answered 250 to
-	// the message body. Everything after this point is teardown, and a failure
-	// in teardown does not un-deliver the message.
-	if err := writer.Close(); err != nil {
+	// A 250 here is the acceptance: the server has taken the message body.
+	// Everything after this point is teardown, and a failure in teardown does
+	// not un-deliver the message.
+	err = writer.Close()
+	var answer string
+	if err == nil {
+		_, answer, err = client.Text.ReadResponse(250)
+	}
+	if err != nil {
 		var reply *textproto.Error
 		if errors.As(err, &reply) && reply.Code >= 400 && reply.Code <= 599 {
-			return err
+			return "", err
 		}
-		return smtpAcceptanceUncertainError{cause: err}
+		return "", smtpAcceptanceUncertainError{cause: err}
+	}
+	messageID := ""
+	if fields := strings.Fields(answer); len(fields) > 0 && sesMessageIDPattern.MatchString(fields[len(fields)-1]) {
+		messageID = fields[len(fields)-1]
 	}
 	if err := client.Quit(); err != nil {
-		return fmt.Errorf("%w: %w", ErrSMTPAcceptedThenFailed, err)
+		return messageID, fmt.Errorf("%w: %w", ErrSMTPAcceptedThenFailed, err)
 	}
-	return nil
+	return messageID, nil
 }
 
 // NormalizeSMTPMessage makes caller-provided message bytes safe for the SMTP

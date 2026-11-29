@@ -108,6 +108,7 @@ func (r crossOrgRoute) orgBound() bool {
 
 // crossOrgNotBound are routes with a path parameter that names no org-owned object.
 var crossOrgNotBound = map[string]string{
+	"DELETE /api/send/suppressions/{address}":  "address is looked up only in the caller's own suppression list, keyed by the session's user ID; not an object ID",
 	"PUT /api/pgp/identity/envelope/{slot}":    "slot is a fixed slot name in the caller's own key envelope, not an object ID",
 	"GET /api/pgp/identity/envelope/{slot}":    "slot is a fixed slot name in the caller's own key envelope, not an object ID",
 	"DELETE /api/pgp/identity/envelope/{slot}": "slot is a fixed slot name in the caller's own key envelope, not an object ID",

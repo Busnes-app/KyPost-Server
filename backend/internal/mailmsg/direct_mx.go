@@ -28,6 +28,19 @@ var directRoots *x509.CertPool
 // the MX conversation.
 var directTestTransport func(from string, recipients []string, wire []byte) error
 
+// relayTestTransport, when set, replaces the relay session in relay mode and
+// returns the relay's message ID.
+var relayTestTransport func(from string, recipients []string, wire []byte) (string, error)
+
+// SetRelayTransportForTest lets other packages' tests stand in for the relay;
+// nil restores it. Panics outside tests.
+func SetRelayTransportForTest(send func(from string, recipients []string, wire []byte) (string, error)) {
+	if !testing.Testing() {
+		panic("relay transport replaced outside tests")
+	}
+	relayTestTransport = send
+}
+
 // SetDirectTransportForTest lets other packages' tests capture the signed wire
 // bytes of direct delivery; nil restores MX delivery. Panics outside tests.
 func SetDirectTransportForTest(send func(from string, recipients []string, wire []byte) error) {

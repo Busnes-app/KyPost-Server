@@ -24,6 +24,7 @@ var sendSinks = map[string]bool{
 // until it is charged too.
 var sendCallers = map[string]string{
 	"mailmsg.Deliver":               "a transport sink reached from durable native claims",
+	"mailmsg.DeliverID":             "Deliver's body, also returning the relay message ID; reached from durable native claims",
 	"api.finishNativeDirectSend":    "a sink reached only from finishNativeSend; recipients charged before enqueue",
 	"api.handleMailSend":            "admitSend",
 	"api.handleMailSendPGP":         "admitSend",

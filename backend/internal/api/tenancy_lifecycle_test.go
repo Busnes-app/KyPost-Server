@@ -142,7 +142,7 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 				t.Errorf("carddav %d, mcp %d; want %d", dav, mcp, refused)
 			}
 
-			_, err = fx.srv.chargeSend(ctx, "org-status-"+strconv.Itoa(i), fx.a.ID, 1, time.Now())
+			_, err = fx.srv.chargeSend(ctx, "org-status-"+strconv.Itoa(i), fx.a.ID, []string{"r@example.org"}, time.Now())
 			if err != nil && !errors.Is(err, tenancy.ErrNotServed) {
 				t.Fatal(err)
 			}
@@ -440,7 +440,7 @@ func TestOrgQuotas(t *testing.T) {
 	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
 	now := time.Now()
 	charge := func(m orgMember, id string, recipients int) error {
-		_, err := srv.chargeSend(ctx, id, m.ID, recipients, now)
+		_, err := srv.chargeSend(ctx, id, m.ID, make([]string, recipients), now)
 		return err
 	}
 
@@ -534,7 +534,7 @@ func TestSingleTenantHasNoLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := srv.mustBootstrapUserID(t)
-	if _, err := srv.chargeSend(context.Background(), "single-1", u, 1, time.Now()); err != nil {
+	if _, err := srv.chargeSend(context.Background(), "single-1", u, []string{"r@example.org"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -583,7 +583,7 @@ func TestTwoReplicasSeeOneSuspension(t *testing.T) {
 	if _, ok, err := b.currentUser(req); ok || err != nil {
 		t.Fatalf("B after the suspension on A: %v %v", ok, err)
 	}
-	if _, err := b.chargeSend(context.Background(), "replica-send", member.ID, 1, time.Now()); !errors.Is(err, tenancy.ErrNotServed) {
+	if _, err := b.chargeSend(context.Background(), "replica-send", member.ID, []string{"r@example.org"}, time.Now()); !errors.Is(err, tenancy.ErrNotServed) {
 		t.Fatalf("B sent for a suspended org: %v", err)
 	}
 	if _, ok, _ := b.lookupSession(context.Background(), "session-token-"+member.ID); ok {

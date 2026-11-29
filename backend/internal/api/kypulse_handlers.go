@@ -314,7 +314,7 @@ func (s *Server) kypulseOutbox(ctx context.Context, u users.User) (kypulseOutbox
 // auto-generated headers, From the owner's own address. A non-empty sentText
 // replaces the body of the owner's Sent copy only.
 func (s *Server) sendKyPulseMail(ctx context.Context, u users.User, out kypulseOutbox, chargeID string, recipients []string, subject, text, sentText string) *itipRefusal {
-	wait, err := s.chargeSend(ctx, chargeID, u.ID, len(recipients), time.Now())
+	wait, err := s.chargeSend(ctx, chargeID, u.ID, recipients, time.Now())
 	switch {
 	case errors.Is(err, state.ErrSendQuota):
 		f := refuse(http.StatusTooManyRequests, "rate_limited", "the owner's sending quota is reached")
@@ -324,6 +324,10 @@ func (s *Server) sendKyPulseMail(ctx context.Context, u users.User, out kypulseO
 		f := refuse(http.StatusTooManyRequests, "rate_limited", "more recipients than the owner's daily quota")
 		f.retryAfter = int(time.Hour.Seconds())
 		return f
+	case errors.Is(err, state.ErrSendPaused):
+		return refuse(http.StatusForbidden, "send_paused", "the owner's sending is paused for review")
+	case errors.As(err, new(*state.SuppressedError)):
+		return refuse(http.StatusUnprocessableEntity, "suppressed", "a recipient is on the owner's suppression list")
 	case err != nil:
 		return errUnavailable
 	}
