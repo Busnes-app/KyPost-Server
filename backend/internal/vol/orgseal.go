@@ -9,6 +9,9 @@ import (
 
 var errOrgSeal = errors.New("vol: org-sealed data does not open")
 
+// OrgSealOverhead is what SealOrg adds to its input: the GCM random nonce and tag.
+const OrgSealOverhead = 12 + 16
+
 // SealOrg encrypts plain under org's data key (OrgKey, under root) with AES-256-GCM bound
 // to aad. The receiving edge holds a keyless owner's mail this way, so PostgreSQL holds
 // ciphertext under a key the volume master key wraps (edge-seal design). aad must name

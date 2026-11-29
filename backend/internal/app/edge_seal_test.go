@@ -127,10 +127,10 @@ func TestEdgeSealMultiAccept(t *testing.T) {
 	}
 }
 
-// A keyless owner's copy is the message plus a GCM nonce and tag. A message that fits the
-// mailbox but whose copy does not is refused at accept, never accepted and then stranded
-// by the importer's size check.
-func TestEdgeSealRefusesACopyOverTheLimit(t *testing.T) {
+// A keyless owner's copy is the message plus a GCM nonce and tag, but the mailbox stores
+// the message: one just under the mailbox's limit is accepted and imports, never refused
+// for the overhead or stranded by the importer's size check.
+func TestEdgeSealKeylessNearTheLimitImports(t *testing.T) {
 	r, created := importFixture(t, receivingOrgA, receivingOrgB)
 	ctx := context.Background()
 	limit := assignment(t, r, created[1]).Limits.MessageBytes
@@ -139,11 +139,37 @@ func TestEdgeSealRefusesACopyOverTheLimit(t *testing.T) {
 	if err := r.bind(ctx, "big", tlsSender, "two@example.test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.accept(ctx, "big", tlsSender, bytes.NewReader(raw)); !errors.Is(err, errMailboxMessageLimit) {
-		t.Fatalf("accepted a copy over the mailbox limit: %v", err)
+	if err := r.accept(ctx, "big", tlsSender, bytes.NewReader(raw)); err != nil {
+		t.Fatalf("a keyless message within the limit: %v", err)
 	}
-	if s := stateOf(t, r, receivingGateway, "big"); s != "staged" {
-		t.Fatalf("delivery is %s", s)
+	pass(t, r, "w")
+	if s := stateOf(t, r, receivingGateway, "big"); s != "archived" {
+		t.Fatalf("delivery is %s, want imported", s)
+	}
+	if got := inbox(t, r, created[1]); len(got) != 1 {
+		t.Fatalf("two's inbox %v", got)
+	}
+}
+
+// Each key hold ends once its copy is sealed: a delivery to many keyed owners holds at
+// most one at a time (in table mode a hold is a database session of a small pool).
+func TestEdgeSealHoldsOneKeyAtATime(t *testing.T) {
+	id, err := pgpmailtest.GenerateIdentity("One", "one@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var live, most atomic.Int32
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, func(), error) {
+		n := live.Add(1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
+		return sealed, func() { live.Add(-1) }, err
+	}))
+	r, _ := importFixture(t, receivingOrgA, receivingOrgB)
+	deliver(t, r, "holds", "one@example.test", "two@example.test")
+	if most.Load() != 1 || live.Load() != 0 {
+		t.Fatalf("%d holds at once, %d left live", most.Load(), live.Load())
 	}
 }
 

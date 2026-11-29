@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // Edge sealing (docs/superpowers/specs/2026-11-29-edge-seal-design.md): a multi-mode
@@ -149,12 +150,21 @@ func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string
 	return copies, rows.Err()
 }
 
-// Size is what owner's mailbox will store for d (before an import-time seal).
+// Size is what mailbox m will store for d (before an import-time seal).
 func (d Delivery) Size(m string) int64 {
 	if d.Copies != nil {
-		return int64(len(d.Copies[m].Raw))
+		return CopySize(d.Copies[m])
 	}
 	return int64(len(d.Raw))
+}
+
+// CopySize is what a mailbox stores for c: an owner copy as it is, an org copy as the
+// received bytes it opens to.
+func CopySize(c Copy) int64 {
+	if c.Kind == CopyOrg {
+		return int64(len(c.Raw)) - vol.OrgSealOverhead
+	}
+	return int64(len(c.Raw))
 }
 
 // payload is what owner's mailbox imports for d: the received bytes (checked against the
