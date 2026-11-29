@@ -321,13 +321,13 @@ func (p *Poller) admitOOO(ctx context.Context, u users.User, key string, now tim
 // or a suppressed sender), or "". Off unless SES feedback is configured; a
 // failed check skips the reply rather than send unchecked.
 func (p *Poller) sesRefusesOOO(ctx context.Context, u users.User, sender string, now time.Time) string {
-	if config.EnvOrDefault(config.SESTopicARNEnv, "") == "" {
+	if v, _ := config.SESVerifier(); v == nil {
 		return ""
 	}
 	if p.globalStore == nil {
 		return "quota"
 	}
-	err := p.globalStore.SendRefusal(ctx, u.ID, []string{sender}, now.Unix())
+	err := p.globalStore.SendRefusal(ctx, u.ID, u.OrgID, []string{sender}, now.Unix())
 	var suppressed *state.SuppressedError
 	switch {
 	case err == nil:

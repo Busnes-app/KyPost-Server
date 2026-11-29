@@ -217,6 +217,7 @@ type Server struct {
 	imapListSlots    chan struct{}
 	deviceLockout    *failureLockout
 	wkdLimiter       *keyedLimiter
+	sesLimiter       *keyedLimiter // POST /api/ses/sns, per client IP
 	// accountWriteLimiter meters MUTATING withAuth requests per account. Every
 	// such request is at least one whole-file users.json marshal + fsync under
 	// a global cross-process lock that every authenticated request also reads
@@ -537,6 +538,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		imapListSlots:            make(chan struct{}, maxIMAPListings),
 		deviceLockout:            newFailureLockout(deviceMaxFailures, deviceLockoutFor),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),
+		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
 		peopleLimiter:            newKeyedLimiter(30, 2),
 		kydriveLimiter:           newKeyedLimiter(kydriveBurst, kydriveRefillPerSec),
@@ -571,10 +573,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		nativeDomains:            sso.NewNativeDomainStore(configDir),
 		ssoLifecycle:             sso.NewLifecycleStore(configDir),
 	}
-	if arn := config.EnvOrDefault(config.SESTopicARNEnv, ""); arn != "" {
-		// CheckEnv refused a malformed ARN at startup; a nil verifier keeps feedback off.
-		s.sesVerifier, _ = sesfeedback.NewVerifier(arn)
-	}
+	// CheckEnv refused a bad topic or configuration set at startup; nil keeps feedback off.
+	s.sesVerifier, _ = config.SESVerifier()
 	s.ssoLifecycle.Purged = s.mailboxPurged
 	if globalStore != nil {
 		bc, err := config.LoadBackupConfig()
@@ -816,10 +816,11 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/users/{id}/send-pause/lift", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleSendPauseLift))))
 	mux.HandleFunc("POST /api/users/{id}/suppressions/remove", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserSuppressionRemove))))
 	mux.HandleFunc("GET /api/admin/send-pauses", s.withPlatformAdmin(s.handleSendPauses))
+	mux.HandleFunc("POST /api/admin/send-pauses/lift", s.withPlatformAdmin(withActionDigest(s.withAdminStepUp(s.handleBreakerLift))))
 	mux.HandleFunc("GET /api/send/suppressions", s.withAuth(s.handleOwnSuppressions))
 	mux.HandleFunc("DELETE /api/send/suppressions/{address}", s.withAuth(s.withSameOrigin(s.handleOwnSuppressionRemove)))
 	// SNS signs the body; the verifier checks it before anything else.
-	mux.HandleFunc("POST /api/ses/sns", withTokenAuth(s.handleSESNotification))
+	mux.HandleFunc("POST /api/ses/sns", withTokenAuth(s.withSESRateLimit(s.handleSESNotification)))
 	mux.HandleFunc("GET /api/users/{id}/imap-config", s.withRefusedAdmin(s.handleAdminUserIMAPConfig))
 	mux.HandleFunc("PUT /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))
 	mux.HandleFunc("DELETE /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))

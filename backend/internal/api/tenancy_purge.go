@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -175,7 +176,7 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope, now ti
 		func() error { return s.purgeReceiving(ctx, snap) },
 		func() error { return s.purgeStorage(ctx, scope, snap) },
 		func() error { return s.purgeLedger(ctx, scope, snap, key, gone) },
-		func() error { return s.purgeRoot(ctx, snap) },
+		func() error { return s.purgeRoot(ctx, scope, snap) },
 	}
 	for i, step := range steps {
 		if purgeStepHook != nil {
@@ -397,9 +398,10 @@ func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap
 	return h.ScrubArchived(ctx, gone)
 }
 
-// Step 5: the users' root-store rows, their users.json records, then their user_orgs rows.
-func (s *Server) purgeRoot(ctx context.Context, snap tenancy.PurgeSnapshot) error {
-	if err := s.globalStore.PurgeUsers(ctx, snap.Users); err != nil {
+// Step 5: the users' root-store rows (and an org's SES breaker), their users.json
+// records, then their user_orgs rows.
+func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
+	if err := s.globalStore.PurgeUsers(ctx, rootStateKeys(snap, scope)); err != nil {
 		return err
 	}
 	if _, err := s.users.RemoveUsers(snap.Users); err != nil {
@@ -428,6 +430,18 @@ func (s *Server) objectPrefixes(scope tenancy.PurgeScope, snap tenancy.PurgeSnap
 		}
 	}
 	return prefixes
+}
+
+// rootStateKeys are the root-state keys a purge removes: its users, and for
+// an org purge the org's SES breaker row (state.OrgPauseKey).
+func rootStateKeys(snap tenancy.PurgeSnapshot, scopes ...tenancy.PurgeScope) []string {
+	keys := slices.Clone(snap.Users)
+	for _, scope := range scopes {
+		if scope.Subject == "" && scope.Org != "" {
+			keys = append(keys, state.OrgPauseKey(scope.Org))
+		}
+	}
+	return keys
 }
 
 // purgeLeft is the final check: what of the snapshot each part still finds.
@@ -463,7 +477,7 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 		}
 	}
 
-	n, err = s.globalStore.UserRows(ctx, snap.Users)
+	n, err = s.globalStore.UserRows(ctx, rootStateKeys(snap, scopes...))
 	note("root-state", n, err)
 	dirs, err := purgeDirs(s.configDir, s.stateDir, snap.Users, snap.Mailboxes)
 	note("directories", 0, err)

@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -39,11 +40,34 @@ func TestNativeOutboundRecordsSESMessageID(t *testing.T) {
 			if result, err := sender.Send(ctx, u.ID, "11111111-1111-4111-8111-111111111111", job); err != nil || !result.Accepted {
 				t.Fatalf("send: %+v %v", result, err)
 			}
-			got, err := store.SESMessageAccount(ctx, "0107018c2f6a7b8c-ses-message-000000")
+			got, _, err := store.SESMessageAccount(ctx, "0107018c2f6a7b8c-ses-message-000000")
 			if err != nil || (got == u.ID) != tc.want || !tc.want && got != "" {
 				t.Fatalf("mapped to %q (%v), want recorded=%v", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// With feedback on, the relay path stamps the cell's configuration set and
+// drops any X-SES-* header the sender wrote, so SES feedback for the message
+// goes to this cell's topic only (owner D4).
+func TestNativeOutboundStampsSESConfigSet(t *testing.T) {
+	sender, u, job := outboundFixture(t)
+	store, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	sender.Feedback, sender.SESConfigSet = store, "kypost-cell-a"
+	job.Deliveries[0].Raw = append([]byte("X-SES-CONFIGURATION-SET: other-cell\r\n"), job.Deliveries[0].Raw...)
+	var got []byte
+	mailmsg.SetRelayTransportForTest(func(_ string, _ []string, raw []byte) (string, error) { got = raw; return "", nil })
+	t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil) })
+	if _, err := sender.Send(context.Background(), u.ID, "33333333-3333-4333-8333-333333333333", job); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(got, []byte("X-SES-CONFIGURATION-SET: kypost-cell-a\r\n")) || bytes.Contains(got, []byte("other-cell")) {
+		t.Fatalf("relay got %q", got)
 	}
 }
 
@@ -72,9 +96,11 @@ func TestNativeOutboundRetryRechecksSESFeedback(t *testing.T) {
 	t.Run("paused holds until lifted", func(t *testing.T) {
 		sender, user, store, sends := setup(t)
 		now := time.Now().Unix()
-		_ = store.RecordSESMessage(ctx, "m", user, 50, now)
-		if _, err := store.RecordSESEvent(ctx, "n:0", user, "m", state.SESComplaint, "x@example.org", now); err != nil {
-			t.Fatal(err)
+		_ = store.RecordSESMessage(ctx, "m", user, "", 50, now)
+		for i, a := range []string{"x@example.org", "y@example.org"} { // two complainants (owner D4)
+			if _, err := store.RecordSESEvent(ctx, "n:"+a, user, "m", state.SESComplaint, a, now+int64(i)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err := sender.Submit(ctx, user, id, 0); !errors.Is(err, ErrNativeOutboundHeld) || *sends != 0 {
 			t.Fatalf("paused retry: %v, %d sends", err, *sends)
@@ -107,12 +133,12 @@ type flakyFeedback struct {
 	fails int
 }
 
-func (f *flakyFeedback) RecordSESMessage(ctx context.Context, messageID, userID string, recipients int, now int64) error {
+func (f *flakyFeedback) RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error {
 	if f.fails > 0 {
 		f.fails--
 		return errors.New("transient")
 	}
-	return f.Store.RecordSESMessage(ctx, messageID, userID, recipients, now)
+	return f.Store.RecordSESMessage(ctx, messageID, userID, orgID, recipients, now)
 }
 
 // A transient failure to map an accepted message is retried, so its feedback still maps.
@@ -133,7 +159,7 @@ func TestNativeOutboundRetriesSESMessageRecord(t *testing.T) {
 	if _, err := sender.Send(ctx, u.ID, "33333333-3333-4333-8333-333333333333", job); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.SESMessageAccount(ctx, "0107-ses-retried-000000"); err != nil || got != u.ID {
+	if got, _, err := store.SESMessageAccount(ctx, "0107-ses-retried-000000"); err != nil || got != u.ID {
 		t.Fatalf("mapping after two transient failures: %q %v", got, err)
 	}
 }

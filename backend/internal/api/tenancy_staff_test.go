@@ -115,12 +115,12 @@ func userOf(_ *orgFixture, m orgMember) string { return m.ID }
 func pausedUserOf(fx *orgFixture, m orgMember) string {
 	suppressedUserOf(fx, m)
 	ctx, now := context.Background(), time.Now().Unix()
-	check(fx, fx.srv.globalStore.RecordSESMessage(ctx, "ses-"+m.ID, m.ID, 100, now))
+	check(fx, fx.srv.globalStore.RecordSESMessage(ctx, "ses-"+m.ID, m.ID, "", 100, now))
 	for i := range 3 {
 		_, err := fx.srv.globalStore.RecordSESEvent(ctx, "sns-"+m.ID+":"+strconv.Itoa(i), m.ID, "ses-"+m.ID, state.SESHard, "r"+strconv.Itoa(i)+"@example.org", now)
 		check(fx, err)
 	}
-	_, _, err := fx.srv.globalStore.EvaluateSESPause(ctx, m.ID, now)
+	_, _, err := fx.srv.globalStore.EvaluateSESPause(ctx, m.ID, "", now)
 	check(fx, err)
 	return m.ID
 }
@@ -128,7 +128,7 @@ func pausedUserOf(fx *orgFixture, m orgMember) string {
 // suppressedUserOf turns SES feedback on and puts a complaint on m's suppression list.
 func suppressedUserOf(fx *orgFixture, m orgMember) string {
 	if fx.srv.sesVerifier == nil {
-		v, err := sesfeedback.NewVerifier("arn:aws:sns:eu-central-1:123456789012:ses-feedback")
+		v, err := sesfeedback.NewVerifier("arn:aws:sns:eu-central-1:123456789012:ses-feedback", "kypost-cell-a")
 		check(fx, err)
 		fx.srv.sesVerifier = v
 	}

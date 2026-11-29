@@ -12,15 +12,17 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 const (
 	testTopic = "arn:aws:sns:eu-central-1:123456789012:ses-feedback"
-	certURL   = "https://sns.eu-central-1.amazonaws.com/SimpleNotificationService-abc.pem"
+	certURL   = "https://sns.eu-central-1.amazonaws.com/SimpleNotificationService-0123456789abcdef0123456789abcdef.pem"
 )
 
 var testNow = time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
@@ -47,7 +49,7 @@ func newSigner(t *testing.T) *signer {
 		t.Fatal(err)
 	}
 	s := &signer{key: key, pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
-	if s.v, err = NewVerifier(testTopic); err != nil {
+	if s.v, err = NewVerifier(testTopic, "kypost-cell-a"); err != nil {
 		t.Fatal(err)
 	}
 	s.v.SetFetchForTest(func(_ context.Context, u string, _ int64) ([]byte, error) {
@@ -133,6 +135,11 @@ func TestVerifyRefusesWrongCertificateHost(t *testing.T) {
 		"https://user@sns.eu-central-1.amazonaws.com/a.pem",
 		"https://sns.eu-central-1.amazonaws.com/a.pem?x=1",
 		"https://sns.eu-central-1.amazonaws.com/a.txt",
+		// H12g: only SNS's own certificate path shape.
+		"https://sns.eu-central-1.amazonaws.com/a.pem",
+		"https://sns.eu-central-1.amazonaws.com/x/SimpleNotificationService-0123456789abcdef.pem",
+		"https://sns.eu-central-1.amazonaws.com/SimpleNotificationService-0123456789ABCDEF.pem",
+		"https://sns.eu-central-1.amazonaws.com/SimpleNotificationService-0123456789abcdef.pem#x",
 	} {
 		s := newSigner(t)
 		m := notification("x")
@@ -191,11 +198,11 @@ func TestConfirmOnlyAllowedSubscribeURL(t *testing.T) {
 
 func TestNewVerifierChecksARN(t *testing.T) {
 	for _, arn := range []string{"", "arn:aws:sqs:eu-central-1:123456789012:q", "arn:aws:sns:eu-central-1:1234:t", "arn:aws:sns:EU:123456789012:t"} {
-		if _, err := NewVerifier(arn); err == nil {
+		if _, err := NewVerifier(arn, "kypost-cell-a"); err == nil {
 			t.Fatalf("%q accepted", arn)
 		}
 	}
-	v, err := NewVerifier(testTopic)
+	v, err := NewVerifier(testTopic, "kypost-cell-a")
 	if err != nil || v.host != "sns.eu-central-1.amazonaws.com" {
 		t.Fatalf("%v %v", v, err)
 	}
@@ -247,5 +254,96 @@ func TestVerifyCertificateUnavailableIsRetryable(t *testing.T) {
 	}
 	if _, err := s.v.VerifySNS(context.Background(), body); err != nil || calls != 2 {
 		t.Fatalf("retry: %v after %d fetches", err, calls)
+	}
+}
+
+// H12g: concurrent misses for one URL fetch once; misses share a budget, so a
+// stream of distinct URLs cannot drive fetches; a hot certificate survives
+// a flood of others (LRU, not a wholesale clear).
+func TestCertFetchSingleflightBudgetAndLRU(t *testing.T) {
+	s := newSigner(t)
+	var mu sync.Mutex
+	fetches := map[string]int{}
+	release := make(chan struct{})
+	now := testNow
+	s.v.SetFetchForTest(func(_ context.Context, u string, _ int64) ([]byte, error) {
+		<-release
+		mu.Lock()
+		fetches[u]++
+		mu.Unlock()
+		return s.pem, nil
+	}, func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	body := s.sign(t, notification("x"))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, err := s.v.VerifySNS(context.Background(), body); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	time.Sleep(50 * time.Millisecond) // let all eight queue on the one flight
+	close(release)
+	wg.Wait()
+	if fetches[certURL] != 1 {
+		t.Fatalf("certificate fetched %d times", fetches[certURL])
+	}
+	other := func(i int) string {
+		return fmt.Sprintf("https://sns.eu-central-1.amazonaws.com/SimpleNotificationService-%032x.pem", i)
+	}
+	verify := func(u string) error {
+		m := notification("x")
+		m["SigningCertURL"] = u
+		_, err := s.v.VerifySNS(context.Background(), s.sign(t, m))
+		return err
+	}
+	// The budget: 3 tokens left of 4 at this instant, then refusals with no fetch.
+	for i := range 5 {
+		err := verify(other(i))
+		if i < 3 && err != nil || i >= 3 && !errors.Is(err, ErrCertUnavailable) {
+			t.Fatalf("miss %d: %v", i, err)
+		}
+	}
+	if len(fetches) != 4 {
+		t.Fatalf("fetches past the budget: %v", fetches)
+	}
+	// Twenty more distinct certificates, one per refill, the hot one used between.
+	for i := 10; i < 30; i++ {
+		mu.Lock()
+		now = now.Add(fetchEvery)
+		mu.Unlock()
+		if err := verify(other(i)); err != nil {
+			t.Fatal(err)
+		}
+		if err := verify(certURL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fetches[certURL] != 1 {
+		t.Fatalf("hot certificate evicted: fetched %d times", fetches[certURL])
+	}
+}
+
+// Owner D4: only an event of this cell's configuration set is ours; an
+// identity notification (no eventType) never is, whatever its tags.
+func TestOursNeedsThisCellsConfigSet(t *testing.T) {
+	v, err := NewVerifier(testTopic, "kypost-cell-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for msg, want := range map[string]bool{
+		`{"eventType":"Bounce","mail":{"messageId":"m","tags":{"ses:configuration-set":["kypost-cell-a"]}}}`:                 true,
+		`{"eventType":"Bounce","mail":{"messageId":"m","tags":{"ses:configuration-set":["kypost-cell-b"]}}}`:                 false,
+		`{"eventType":"Bounce","mail":{"messageId":"m","tags":{"ses:configuration-set":["kypost-cell-a","kypost-cell-b"]}}}`: false,
+		`{"eventType":"Bounce","mail":{"messageId":"m"}}`:                                                                    false,
+		`{"notificationType":"Bounce","mail":{"messageId":"m","tags":{"ses:configuration-set":["kypost-cell-a"]}}}`:          false,
+	} {
+		n, err := ParseNotice(msg)
+		if err != nil || v.Ours(n) != want {
+			t.Errorf("%s: ours=%v %v, want %v", msg, v.Ours(n), err, want)
+		}
+	}
+	if _, err := NewVerifier(testTopic, ""); err == nil {
+		t.Fatal("no configuration set accepted")
 	}
 }

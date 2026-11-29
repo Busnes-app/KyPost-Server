@@ -256,21 +256,28 @@ CREATE INDEX IF NOT EXISTS send_ledger_user ON send_ledger(user_id, at);
 -- SES bounce and complaint feedback; used only in the install-wide state.db.
 -- See ses_feedback.go.
 CREATE TABLE IF NOT EXISTS ses_messages (
-	message_id TEXT PRIMARY KEY,
-	user_id    TEXT NOT NULL,
-	at         INTEGER NOT NULL,
-	recipients INTEGER NOT NULL,
-	counted    INTEGER NOT NULL DEFAULT 1 -- 0 once a staff lift restarts the rates
+	message_id   TEXT PRIMARY KEY,
+	user_id      TEXT NOT NULL,
+	org_id       TEXT NOT NULL DEFAULT '',
+	at           INTEGER NOT NULL,
+	recipients   INTEGER NOT NULL,
+	-- 0 once a staff lift restarts that breaker's rates: account, org, cell
+	counted      INTEGER NOT NULL DEFAULT 1,
+	org_counted  INTEGER NOT NULL DEFAULT 1,
+	cell_counted INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS ses_messages_user ON ses_messages(user_id, at);
+CREATE INDEX IF NOT EXISTS ses_messages_org ON ses_messages(org_id, at);
 CREATE INDEX IF NOT EXISTS ses_messages_at ON ses_messages(at);
 CREATE TABLE IF NOT EXISTS ses_events (
 	id         TEXT PRIMARY KEY,
 	user_id    TEXT NOT NULL,
 	message_id TEXT NOT NULL,
 	kind       TEXT NOT NULL,
+	address    TEXT NOT NULL DEFAULT '', -- lowercased; counts distinct complainants
 	at         INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ses_events_message ON ses_events(message_id);
 CREATE INDEX IF NOT EXISTS ses_events_user ON ses_events(user_id, at);
 CREATE TABLE IF NOT EXISTS ses_suppressions (
 	user_id TEXT NOT NULL,
@@ -288,7 +295,7 @@ CREATE TABLE IF NOT EXISTS ses_pending (
 );
 CREATE INDEX IF NOT EXISTS ses_pending_message ON ses_pending(message_id);
 CREATE TABLE IF NOT EXISTS ses_pauses (
-	user_id   TEXT PRIMARY KEY,
+	user_id   TEXT PRIMARY KEY, -- an account, org:<id> or cell
 	paused    INTEGER NOT NULL,
 	at        INTEGER NOT NULL,
 	lifted_at INTEGER NOT NULL,

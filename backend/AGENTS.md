@@ -448,7 +448,7 @@ Auth values: `no` (public), `yes` (any signed-in user), `admin` (admin role requ
 | `KYPOST_KYCALENDAR_ALLOW_PRIVATE` | `false` | `true` allows a private LAN address for KyCalendar, from env or KyIdentity; loopback always refused |
 | `APNS_RELAY_KEY` | empty | Per-server API key for iOS push relay; sent as `Authorization: Bearer` to the relay |
 | `KYPOST_SEND_MESSAGES_PER_HOUR`, `KYPOST_SEND_RECIPIENTS_PER_DAY` | empty | Install-wide send quota; each set replaces its half of `config.yaml`'s `sendQuota` (`config.InstallSendQuota`, used by `sendQuotaFor` and out-of-office) |
-| `KYPOST_SES_SNS_TOPIC_ARN` | empty (off) | SES feedback: the SNS endpoint, SES message-ID recording in `NativeOutbound`, the suppression and pause check in `chargeSend` and out-of-office |
+| `KYPOST_SES_SNS_TOPIC_ARN`, `KYPOST_SES_CONFIGURATION_SET` | empty (off) | SES feedback: the SNS endpoint, SES message-ID recording in `NativeOutbound`, the suppression and pause check in `chargeSend` and out-of-office |
 
 ### Key Data Files
 

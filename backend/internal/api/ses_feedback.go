@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +18,24 @@ import (
 // Every route is 404 unless KYPOST_SES_SNS_TOPIC_ARN is set.
 
 const maxSuppressedAddress = 320
+
+// SNS posts from many AWS addresses; one address gets a burst of 60, then
+// 10 a second. Over it the answer is 503 with Retry-After, which SNS retries.
+const (
+	sesRateBurst        = 60
+	sesRateRefillPerSec = 10
+)
+
+func (s *Server) withSESRateLimit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if ok, wait := s.sesLimiter.allow(lockoutKeyForIP(clientIP(r))); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
+			http.Error(w, "too many notifications; retry", http.StatusServiceUnavailable)
+			return
+		}
+		next(w, r)
+	}
+}
 
 func (s *Server) sesOff(w http.ResponseWriter) bool {
 	if s.sesVerifier == nil || s.globalStore == nil {
@@ -88,15 +107,20 @@ func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
 	if err != nil || len(notice.Events) == 0 {
 		return nil // signed by AWS but not a bounce or complaint: nothing to do
 	}
+	if !s.sesVerifier.Ours(notice) {
+		// Another cell's mail (owner D4), or an identity notification: never stored.
+		s.logger.Warn("ses notification dropped", "task_id", "ses-feedback", "correlation_id", m.MessageID, "result", "foreign_configuration_set")
+		return nil
+	}
 	ctx := r.Context()
-	userID, err := s.globalStore.SESMessageAccount(ctx, notice.MessageID)
+	userID, orgID, err := s.globalStore.SESMessageAccount(ctx, notice.MessageID)
 	if err != nil {
 		return err
 	}
 	now := time.Now().Unix()
 	if userID == "" {
-		// Sent by another cell (SNS fans out to every cell), or it beat the
-		// mapping: held for an hour, applied if RecordSESMessage follows.
+		// This cell's mail that beat its mapping: held for an hour, applied
+		// if RecordSESMessage follows.
 		for _, e := range notice.Events {
 			if len(e.Address) <= maxSuppressedAddress {
 				if err := s.globalStore.HoldSESEvent(ctx, sesEventID(notice.MessageID, e), notice.MessageID, e.Kind, e.Address, now); err != nil {
@@ -122,9 +146,9 @@ func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
 	if !counted {
 		return nil
 	}
-	paused, reason, err := s.globalStore.EvaluateSESPause(ctx, userID, now)
-	if paused {
-		s.logger.Warn("sending paused for review", "task_id", "ses-feedback", "user_id", userID, "action", "send_pause", "result", reason)
+	scope, reason, err := s.globalStore.EvaluateSESPause(ctx, userID, orgID, now)
+	if scope != "" {
+		s.logger.Warn("sending paused for review", "task_id", "ses-feedback", "user_id", userID, "target", scope, "action", "send_pause", "result", reason)
 	}
 	return err
 }
@@ -212,14 +236,43 @@ func (s *Server) handleSendPauseLift(w http.ResponseWriter, r *http.Request) {
 	if s.sesOff(w) {
 		return
 	}
-	ac, _ := authFromContext(r)
 	id := r.PathValue("id")
 	if err := s.staffTarget(r, id); err != nil {
 		writeUserStoreError(w, err)
 		return
 	}
+	s.liftSendPause(w, r, id)
+}
+
+// handleBreakerLift is platform staff lifting an org breaker
+// ({"scope":"org","orgId":…}) or the cell's ({"scope":"cell"}): step-up
+// confirmed and audited, like an account lift.
+func (s *Server) handleBreakerLift(w http.ResponseWriter, r *http.Request) {
+	if s.sesOff(w) {
+		return
+	}
+	var body struct {
+		Scope string `json:"scope"`
+		OrgID string `json:"orgId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil { // bounded by withActionDigest
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	switch {
+	case body.Scope == "cell" && body.OrgID == "":
+		s.liftSendPause(w, r, state.CellPauseKey)
+	case body.Scope == "org" && body.OrgID != "":
+		s.liftSendPause(w, r, state.OrgPauseKey(body.OrgID))
+	default:
+		http.Error(w, "invalid request", http.StatusBadRequest)
+	}
+}
+
+func (s *Server) liftSendPause(w http.ResponseWriter, r *http.Request, key string) {
+	ac, _ := authFromContext(r)
 	result := "lifted"
-	err := s.globalStore.LiftSendPause(r.Context(), id, ac.UserID, time.Now().Unix())
+	err := s.globalStore.LiftSendPause(r.Context(), key, ac.UserID, time.Now().Unix())
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -230,5 +283,5 @@ func (s *Server) handleSendPauseLift(w http.ResponseWriter, r *http.Request) {
 		result = "failed"
 		http.Error(w, "send pause unavailable", http.StatusServiceUnavailable)
 	}
-	s.logger.Info("send pause lift", "actor", ac.UserID, "task_id", "ses-feedback", "action", "lift_send_pause", "target", id, "result", result)
+	s.logger.Info("send pause lift", "actor", ac.UserID, "task_id", "ses-feedback", "action", "lift_send_pause", "target", key, "result", result)
 }

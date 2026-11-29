@@ -60,10 +60,13 @@ CREATE INDEX IF NOT EXISTS scheduled_sends_due ON scheduled_sends(status, send_a
 CREATE INDEX IF NOT EXISTS scheduled_sends_user ON scheduled_sends(user_id, status);
 CREATE TABLE IF NOT EXISTS send_ledger (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, at BIGINT NOT NULL, recipients BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS send_ledger_user ON send_ledger(user_id, at);
-CREATE TABLE IF NOT EXISTS ses_messages (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, at BIGINT NOT NULL, recipients BIGINT NOT NULL, counted BIGINT NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS ses_messages (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, org_id TEXT NOT NULL DEFAULT '', at BIGINT NOT NULL, recipients BIGINT NOT NULL,
+ counted BIGINT NOT NULL DEFAULT 1, org_counted BIGINT NOT NULL DEFAULT 1, cell_counted BIGINT NOT NULL DEFAULT 1);
 CREATE INDEX IF NOT EXISTS ses_messages_user ON ses_messages(user_id, at);
+CREATE INDEX IF NOT EXISTS ses_messages_org ON ses_messages(org_id, at);
 CREATE INDEX IF NOT EXISTS ses_messages_at ON ses_messages(at);
-CREATE TABLE IF NOT EXISTS ses_events (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, message_id TEXT NOT NULL, kind TEXT NOT NULL, at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS ses_events (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, message_id TEXT NOT NULL, kind TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS ses_events_message ON ses_events(message_id);
 CREATE INDEX IF NOT EXISTS ses_events_user ON ses_events(user_id, at);
 CREATE TABLE IF NOT EXISTS ses_suppressions (
  user_id TEXT NOT NULL, address TEXT NOT NULL, reason TEXT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (user_id, address));

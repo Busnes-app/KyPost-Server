@@ -48,19 +48,20 @@ func (s *Server) chargeSend(ctx context.Context, id, userID string, recipients [
 	if err != nil {
 		return 0, err
 	}
-	// SES feedback: a paused account or a suppressed recipient sends nothing.
+	u, err := s.users.Get(userID)
+	if err != nil {
+		return 0, err
+	}
+	// SES feedback: a paused account, org or cell, or a suppressed recipient, sends nothing.
 	if s.sesVerifier != nil {
-		if err := s.globalStore.SendRefusal(ctx, userID, recipients, now.Unix()); err != nil {
+		if err := s.globalStore.SendRefusal(ctx, userID, u.OrgID, recipients, now.Unix()); err != nil {
 			return 0, err
 		}
 	}
 	// Multi mode: the org must be served (K "Org status"), and its caps hold too.
-	var u users.User
 	charged := false
 	if s.multiTenant() {
-		if u, err = s.users.Get(userID); err == nil {
-			err = s.orgServe(ctx, u.OrgID)
-		}
+		err = s.orgServe(ctx, u.OrgID)
 		if err == nil {
 			charged, err = s.globalStore.SendCharged(ctx, id)
 		}

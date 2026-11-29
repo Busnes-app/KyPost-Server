@@ -101,8 +101,30 @@ var (
 	SendRecipientsPerDay = IntEnv{"KYPOST_SEND_RECIPIENTS_PER_DAY", 0, 1, 10_000_000}
 )
 
-// SESTopicARNEnv turns SES bounce and complaint handling on (sesfeedback).
-const SESTopicARNEnv = "KYPOST_SES_SNS_TOPIC_ARN"
+// SESTopicARNEnv turns SES bounce and complaint handling on (sesfeedback),
+// with SESConfigSetEnv: the cell's own topic and configuration set (owner D4).
+const (
+	SESTopicARNEnv  = "KYPOST_SES_SNS_TOPIC_ARN"
+	SESConfigSetEnv = "KYPOST_SES_CONFIGURATION_SET"
+)
+
+// SESVerifier is the SNS verifier for this cell's topic and configuration
+// set, or nil when SES feedback is off.
+func SESVerifier() (*sesfeedback.Verifier, error) {
+	arn := strings.TrimSpace(os.Getenv(SESTopicARNEnv))
+	set := strings.TrimSpace(os.Getenv(SESConfigSetEnv))
+	if arn == "" && set == "" {
+		return nil, nil
+	}
+	if mode, _, err := Tenancy(); err == nil && mode == TenancyMulti {
+		// One topic per cell: a deployment serving several cells would mix
+		// their feedback in one state.db.
+		if cells, err := Cells(os.Getenv("KY_CELLS")); err == nil && len(cells) != 1 {
+			return nil, errors.New("SES feedback (KYPOST_SES_SNS_TOPIC_ARN) needs KY_CELLS to name exactly one cell: each cell has its own SNS topic and configuration set")
+		}
+	}
+	return sesfeedback.NewVerifier(arn, set)
+}
 
 // InstallSendQuota is the install-wide quota: config.yaml's q (the built-in
 // default if invalid), each half then replaced by its env var when set.
@@ -159,10 +181,8 @@ func CheckEnv() error {
 			bad = append(bad, err.Error())
 		}
 	}
-	if arn := strings.TrimSpace(os.Getenv(SESTopicARNEnv)); arn != "" {
-		if _, err := sesfeedback.NewVerifier(arn); err != nil {
-			bad = append(bad, err.Error())
-		}
+	if _, err := SESVerifier(); err != nil {
+		bad = append(bad, err.Error())
 	}
 	if mode, _, err := Tenancy(); err != nil {
 		bad = append(bad, err.Error())

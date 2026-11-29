@@ -14,9 +14,41 @@ import (
 const (
 	sesWindow          = 30 * sendDay  // rates and the tables behind them
 	sesBounceRetention = 365 * sendDay // a bounce suppression; complaints stay
-	sesMinRecipients   = 50            // no rate applies below this volume
 	sesPendingHold     = 3600          // an unmapped event waits this long for its message ID
+	sesCellEvalEvery   = 60            // SendRefusal re-reads the cell's rates at most this often
+	sesCellKey         = "cell"        // ses_pauses key of the cell breaker
+	sesOrgKey          = "org:"        // ses_pauses key prefix of an org breaker
 )
+
+// sesRule is one breaker: no rate applies below min recipients; it trips above
+// hardPct hard bounces, or above complaintPerMille complaints once at least
+// two distinct recipients complained (owner D4: one complainant never pauses).
+type sesRule struct{ min, hardPct, complaintPerMille int }
+
+var (
+	sesAccountRule = sesRule{50, 2, 1}
+	sesOrgRule     = sesRule{50, 2, 1}
+	// The cell breaker protects the shared SES reputation below SES's own
+	// review levels (5% bounces, 0.1% complaints) once accounts and orgs have
+	// had their chance: 4% or 0.3% of at least 1,000 recipients.
+	sesCellRule = sesRule{1000, 4, 3}
+)
+
+// sesScope is the messages one breaker counts: cond filters ses_messages m.
+type sesScope struct {
+	key, cond string
+	args      []any
+	rule      sesRule
+}
+
+func accountScope(userID string) sesScope {
+	return sesScope{userID, `m.user_id=? AND m.counted=1`, []any{userID}, sesAccountRule}
+}
+func orgScope(orgID string) sesScope {
+	return sesScope{sesOrgKey + orgID, `m.org_id=? AND m.org_counted=1`, []any{orgID}, sesOrgRule}
+}
+
+var cellScope = sesScope{sesCellKey, `m.cell_counted=1`, nil, sesCellRule}
 
 // Event kinds. SESListed is a bounce SES sent nothing for (the address was on
 // the account-level list): it suppresses but is not counted.
@@ -50,21 +82,25 @@ type Suppression struct {
 	At      int64  `json:"at"`
 }
 
-// SendPause is one paused account.
+// SendPause is one paused account, org or cell. Scope is "account" (UserID
+// set), "org" (OrgID set) or "cell".
 type SendPause struct {
-	UserID string `json:"userId"`
+	Scope  string `json:"scope"`
+	UserID string `json:"userId,omitempty"`
+	OrgID  string `json:"orgId,omitempty"`
 	At     int64  `json:"pausedAt"`
 	Reason string `json:"reason"`
 }
 
-// RecordSESMessage maps a relay message ID to the account that sent it, then
-// applies any feedback for that ID that arrived first (HoldSESEvent).
-func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID string, recipients int, now int64) error {
+// RecordSESMessage maps a relay message ID to the account (and its org, "" in
+// single-tenant mode) that sent it, then applies any feedback for that ID that
+// arrived first (HoldSESEvent).
+func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_messages WHERE at<=?`, now-sesWindow); err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,at,recipients) VALUES(?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
-		messageID, userID, now, recipients); err != nil {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
+		messageID, userID, orgID, now, recipients); err != nil {
 		return err
 	}
 	return s.drainSESPending(ctx, messageID, userID, now)
@@ -126,21 +162,20 @@ func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address s
 		return err
 	}
 	// The mapping may have been recorded (and drained) since the caller looked.
-	userID, err := s.SESMessageAccount(ctx, messageID)
+	userID, _, err := s.SESMessageAccount(ctx, messageID)
 	if err != nil || userID == "" {
 		return err
 	}
 	return s.drainSESPending(ctx, messageID, userID, now)
 }
 
-// SESMessageAccount is the account that sent messageID; "" if this install did not.
-func (s *Store) SESMessageAccount(ctx context.Context, messageID string) (string, error) {
-	var userID string
-	err := s.db.QueryRowContext(ctx, `SELECT user_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&userID)
+// SESMessageAccount is the account and org that sent messageID; "" if this install did not.
+func (s *Store) SESMessageAccount(ctx context.Context, messageID string) (userID, orgID string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT user_id, org_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&userID, &orgID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	}
-	return userID, err
+	return userID, orgID, err
 }
 
 // RecordSESEvent records one recipient's bounce or complaint once per id, and
@@ -155,7 +190,7 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ses_events WHERE user_id=? AND at<=?`, userID, now-sesWindow); err != nil {
 		return false, err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO ses_events(id,user_id,message_id,kind,at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, userID, messageID, kind, now)
+	res, err := tx.ExecContext(ctx, `INSERT INTO ses_events(id,user_id,message_id,kind,address,at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, userID, messageID, kind, strings.ToLower(address), now)
 	if err != nil {
 		return false, err
 	}
@@ -178,43 +213,70 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 	return true, tx.Commit()
 }
 
-// EvaluateSESPause pauses userID when, over the last 30 days and since the
-// last lift, hard bounces exceed 2% or complaints 0.1% of at least 50
-// recipients. It reports whether this call paused the account and why.
-func (s *Store) EvaluateSESPause(ctx context.Context, userID string, now int64) (bool, string, error) {
+// EvaluateSESPause applies the account, org (orgID "" has none) and cell
+// breakers over the last 30 days. It reports the first scope this call
+// paused ("" for none) and why.
+func (s *Store) EvaluateSESPause(ctx context.Context, userID, orgID string, now int64) (string, string, error) {
+	return s.evaluateSES(ctx, userID, orgID, true, now)
+}
+
+func (s *Store) evaluateSES(ctx context.Context, userID, orgID string, cell bool, now int64) (string, string, error) {
+	scopes := []sesScope{accountScope(userID)}
+	if orgID != "" {
+		scopes = append(scopes, orgScope(orgID))
+	}
+	if cell {
+		scopes = append(scopes, cellScope)
+	}
+	for _, sc := range scopes {
+		paused, reason, err := s.evaluateScope(ctx, sc, now)
+		if err != nil || paused {
+			return sc.key, reason, err
+		}
+	}
+	return "", "", nil
+}
+
+// evaluateScope pauses sc when its rule trips. Only messages still counted
+// for sc (sent since its last lift, LiftSendPause) take part, and feedback
+// counts with its message, so a late complaint about pre-lift mail stays out
+// of the restarted rates.
+func (s *Store) evaluateScope(ctx context.Context, sc sesScope, now int64) (bool, string, error) {
 	var lifts int64
-	err := s.db.QueryRowContext(ctx, `SELECT lifts FROM ses_pauses WHERE user_id=?`, userID).Scan(&lifts)
+	err := s.db.QueryRowContext(ctx, `SELECT lifts FROM ses_pauses WHERE user_id=?`, sc.key).Scan(&lifts)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, "", err
 	}
 	since := now - sesWindow
-	var sent, hard, complaints int
-	// One statement, one snapshot: recipients and outcomes agree. Only messages
-	// still counted (sent since the last lift, LiftSendPause) take part, and
-	// feedback counts with its message, so a late complaint about pre-lift mail
-	// stays out of the restarted rates.
-	if err := s.db.QueryRowContext(ctx, `SELECT
-		(SELECT coalesce(sum(recipients),0) FROM ses_messages WHERE user_id=? AND counted=1 AND at>?),
-		(SELECT coalesce(sum(CASE WHEN e.kind='hard' THEN 1 ELSE 0 END),0) FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.counted=1 AND m.at>?),
-		(SELECT coalesce(sum(CASE WHEN e.kind='complaint' THEN 1 ELSE 0 END),0) FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.counted=1 AND m.at>?)`,
-		userID, since, userID, userID, since, userID, userID, since).Scan(&sent, &hard, &complaints); err != nil {
+	events := `FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id AND m.user_id=e.user_id WHERE ` + sc.cond + ` AND m.at>?`
+	// One statement, one snapshot: recipients and outcomes agree.
+	q := `SELECT (SELECT coalesce(sum(m.recipients),0) FROM ses_messages m WHERE ` + sc.cond + ` AND m.at>?),
+		(SELECT count(*) ` + events + ` AND e.kind='hard'),
+		(SELECT count(*) ` + events + ` AND e.kind='complaint'),
+		(SELECT count(DISTINCT e.address) ` + events + ` AND e.kind='complaint')`
+	var args []any
+	for range 4 {
+		args = append(append(args, sc.args...), since)
+	}
+	var sent, hard, complaints, complainants int
+	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&sent, &hard, &complaints, &complainants); err != nil {
 		return false, "", err
 	}
-	if !SESPauseDue(sent, hard, complaints) {
+	if !sc.rule.due(sent, hard, complaints, complainants) {
 		return false, "", nil
 	}
-	reason := fmt.Sprintf("%d hard bounces and %d complaints in %d recipients", hard, complaints, sent)
-	paused, err := s.pauseSES(ctx, userID, lifts, now, reason)
+	reason := fmt.Sprintf("%d hard bounces and %d complaints from %d complainants, in %d recipients", hard, complaints, complainants, sent)
+	paused, err := s.pauseSES(ctx, sc.key, lifts, now, reason)
 	return paused, reason, err
 }
 
-// pauseSES pauses userID unless it is already paused or was lifted after the
+// pauseSES pauses key unless it is already paused or was lifted after the
 // rates were read (lifts is the lift count they were read under), so a lift
 // racing an evaluation is never undone by pre-lift totals.
-func (s *Store) pauseSES(ctx context.Context, userID string, lifts, now int64, reason string) (bool, error) {
+func (s *Store) pauseSES(ctx context.Context, key string, lifts, now int64, reason string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO ses_pauses(user_id,paused,at,lifted_at,lifts,reason,lifted_by) VALUES(?,1,?,0,0,?,'')
 		ON CONFLICT(user_id) DO UPDATE SET paused=1, at=excluded.at, reason=excluded.reason
-		WHERE ses_pauses.paused=0 AND ses_pauses.lifts=?`, userID, now, reason, lifts)
+		WHERE ses_pauses.paused=0 AND ses_pauses.lifts=?`, key, now, reason, lifts)
 	if err != nil {
 		return false, err
 	}
@@ -222,23 +284,32 @@ func (s *Store) pauseSES(ctx context.Context, userID string, lifts, now int64, r
 	return n == 1, err
 }
 
-// SESPauseDue is the rate rule: at least 50 recipients, and hard bounces
-// above 2% or complaints above 0.1% of them.
-func SESPauseDue(recipients, hard, complaints int) bool {
-	return recipients >= sesMinRecipients && (hard*100 > 2*recipients || complaints*1000 > recipients)
+func (r sesRule) due(recipients, hard, complaints, complainants int) bool {
+	return recipients >= r.min && (hard*100 > r.hardPct*recipients ||
+		complainants >= 2 && complaints*1000 > r.complaintPerMille*recipients)
 }
 
-// SendRefusal is ErrSendPaused for a paused account, a *SuppressedError naming
-// every suppressed recipient, or nil. It applies the rate rule first, so an
-// account whose earlier feedback crosses the threshold once later sends lift
-// it past the minimum volume, or whose evaluation after a notification failed,
-// is paused before it sends again.
-func (s *Store) SendRefusal(ctx context.Context, userID string, recipients []string, now int64) error {
-	if _, _, err := s.EvaluateSESPause(ctx, userID, now); err != nil {
+// SESPauseDue is the account rule: at least 50 recipients, and hard bounces
+// above 2%, or complaints above 0.1% from at least two distinct recipients.
+func SESPauseDue(recipients, hard, complaints, complainants int) bool {
+	return sesAccountRule.due(recipients, hard, complaints, complainants)
+}
+
+// SendRefusal is ErrSendPaused when the account, its org (orgID, "" for
+// none) or the cell is paused, a *SuppressedError naming every suppressed
+// recipient, or nil. It applies the breakers first, so feedback that crosses
+// a threshold once later sends lift the volume past its minimum, or whose
+// evaluation after a notification failed, pauses before the next send. The
+// cell's rates, a scan of the whole window, are re-read once a minute per process.
+func (s *Store) SendRefusal(ctx context.Context, userID, orgID string, recipients []string, now int64) error {
+	last := s.sesCellEval.Load()
+	cell := now-last >= sesCellEvalEvery && s.sesCellEval.CompareAndSwap(last, now)
+	if _, _, err := s.evaluateSES(ctx, userID, orgID, cell, now); err != nil {
 		return err
 	}
 	var paused bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ses_pauses WHERE user_id=? AND paused=1)`, userID).Scan(&paused); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ses_pauses WHERE user_id IN (?,?,?) AND paused=1)`,
+		userID, sesOrgKey+orgID, sesCellKey).Scan(&paused); err != nil {
 		return err
 	}
 	if paused {
@@ -308,7 +379,7 @@ func (s *Store) RemoveSuppression(ctx context.Context, userID, address string, s
 	return ErrSuppressionNotFound
 }
 
-// SendPauses lists the paused accounts, oldest pause first.
+// SendPauses lists the paused accounts, orgs and cell, oldest pause first.
 func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT user_id, at, reason FROM ses_pauses WHERE paused=1 ORDER BY at, user_id`)
 	if err != nil {
@@ -321,21 +392,38 @@ func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 		if err := rows.Scan(&p.UserID, &p.At, &p.Reason); err != nil {
 			return nil, err
 		}
+		switch org, isOrg := strings.CutPrefix(p.UserID, sesOrgKey); {
+		case p.UserID == sesCellKey:
+			p.Scope, p.UserID = "cell", ""
+		case isOrg:
+			p.Scope, p.UserID, p.OrgID = "org", "", org
+		default:
+			p.Scope = "account"
+		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
-// LiftSendPause unpauses userID. In the same transaction every message sent so
-// far stops counting, so the rates restart with what follows, ordered by the
+// LiftSendPause unpauses key: an account ID, OrgPauseKey(org) or CellPauseKey.
+// In the same transaction every message sent so far stops counting for that
+// breaker only, so its rates restart with what follows, ordered by the
 // database rather than by second-precision times.
-func (s *Store) LiftSendPause(ctx context.Context, userID, by string, now int64) error {
+func (s *Store) LiftSendPause(ctx context.Context, key, by string, now int64) error {
+	reset := `UPDATE ses_messages SET counted=0 WHERE user_id=?`
+	args := []any{key}
+	switch {
+	case key == sesCellKey:
+		reset, args = `UPDATE ses_messages SET cell_counted=0`, nil
+	case strings.HasPrefix(key, sesOrgKey):
+		reset, args = `UPDATE ses_messages SET org_counted=0 WHERE org_id=?`, []any{strings.TrimPrefix(key, sesOrgKey)}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `UPDATE ses_pauses SET paused=0, lifted_at=?, lifted_by=?, lifts=lifts+1 WHERE user_id=? AND paused=1`, now, by, userID)
+	res, err := tx.ExecContext(ctx, `UPDATE ses_pauses SET paused=0, lifted_at=?, lifted_by=?, lifts=lifts+1 WHERE user_id=? AND paused=1`, now, by, key)
 	if err != nil {
 		return err
 	}
@@ -345,8 +433,13 @@ func (s *Store) LiftSendPause(ctx context.Context, userID, by string, now int64)
 		}
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE ses_messages SET counted=0 WHERE user_id=?`, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, reset, args...); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
+
+// OrgPauseKey is the ses_pauses key of org's breaker; CellPauseKey the cell's.
+func OrgPauseKey(org string) string { return sesOrgKey + org }
+
+const CellPauseKey = sesCellKey

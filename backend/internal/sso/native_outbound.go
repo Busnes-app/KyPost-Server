@@ -47,9 +47,12 @@ type NativeOutbound struct {
 	// Feedback, when set (SES feedback on; a *state.Store), records each
 	// accepted relay message ID and rechecks pauses and suppressions on retry.
 	Feedback interface {
-		RecordSESMessage(ctx context.Context, messageID, userID string, recipients int, now int64) error
-		SendRefusal(ctx context.Context, userID string, recipients []string, now int64) error
+		RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error
+		SendRefusal(ctx context.Context, userID, orgID string, recipients []string, now int64) error
 	}
+	// SESConfigSet, with Feedback, is the cell's SES configuration set, which
+	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
+	SESConfigSet string
 }
 
 type NativeOutboundResult struct {
@@ -59,7 +62,7 @@ type NativeOutboundResult struct {
 }
 type nativeOutboundClaim struct {
 	id, token, from, source, dir string
-	userID                       string
+	userID, orgID                string
 	sequence                     int
 	independent                  bool
 	deliveries                   int
@@ -319,7 +322,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if err != nil {
 				return err
 			}
-			claim = nativeOutboundClaim{id: id, userID: u.ID, token: token, from: job.From, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
+			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return nil
 		})
 	})
@@ -371,7 +374,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		// it; a newly suppressed recipient quarantines it.
 		if s.Feedback != nil && sequence < len(job.Deliveries) {
 			var suppressed *state.SuppressedError
-			switch err := s.Feedback.SendRefusal(ctx, u.ID, job.Deliveries[sequence].Recipients, time.Now().Unix()); {
+			switch err := s.Feedback.SendRefusal(ctx, u.ID, u.OrgID, job.Deliveries[sequence].Recipients, time.Now().Unix()); {
 			case errors.Is(err, state.ErrSendPaused):
 				return ErrNativeOutboundHeld
 			case errors.As(err, &suppressed):
@@ -385,7 +388,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			if err != nil {
 				return err
 			}
-			claim = nativeOutboundClaim{id: id, userID: u.ID, token: token, from: job.From, sequence: sequence, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
+			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, sequence: sequence, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return nil
 		})
 	})
@@ -398,7 +401,13 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
-	messageID, submission := c.relay.DeliverID(c.from, c.delivery.Recipients, c.delivery.Raw)
+	raw := c.delivery.Raw
+	if s.SESConfigSet != "" && c.relay.Mode != "direct" {
+		if stamped, err := mailmsg.StampSESConfigSet(raw, s.SESConfigSet); err == nil {
+			raw = stamped // else DeliverID refuses raw for the same reason
+		}
+	}
+	messageID, submission := c.relay.DeliverID(c.from, c.delivery.Recipients, raw)
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
 	if result.Accepted && messageID != "" && s.Feedback != nil {
 		s.recordSESMessage(ctx, c, messageID)
@@ -453,7 +462,7 @@ func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundCl
 	var err error
 	for _, wait := range sesRecordRetries {
 		time.Sleep(wait)
-		if err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, len(c.delivery.Recipients), time.Now().Unix()); err == nil {
+		if err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, c.orgID, len(c.delivery.Recipients), time.Now().Unix()); err == nil {
 			return
 		}
 	}

@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
 )
 
@@ -31,8 +33,12 @@ import (
 const MaxBody = 320 << 10
 
 const (
-	maxCert      = 16 << 10
-	maxCerts     = 16
+	maxCert  = 16 << 10
+	maxCerts = 16
+	// A cache miss costs an outbound fetch, so misses share one budget: a
+	// burst of 4, then one every 15 s. SNS signs with a handful of certificates.
+	fetchBurst   = 4
+	fetchEvery   = 15 * time.Second
 	maxAge       = 24 * time.Hour
 	maxSkew      = 5 * time.Minute
 	fetchTimeout = 10 * time.Second
@@ -48,6 +54,10 @@ var (
 	ErrMessage = errors.New("sns: message refused")
 
 	topicARN = regexp.MustCompile(`^arn:aws:sns:([a-z]{2}(?:-[a-z]+)+-[0-9]):[0-9]{12}:[A-Za-z0-9_-]{1,256}$`)
+	// ConfigSetName is an SES configuration set name.
+	ConfigSetName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	// certPath is the only shape of an SNS signing certificate URL's path.
+	certPath = regexp.MustCompile(`^/SimpleNotificationService-[0-9a-f]{16,64}\.pem$`)
 )
 
 // Message is a verified SNS message.
@@ -65,23 +75,36 @@ type Message struct {
 	SigningCertURL   string `json:"SigningCertURL"`
 }
 
-// Verifier accepts messages of one topic only.
+// Verifier accepts messages of one topic only, and Ours notices of one
+// configuration set: the cell's own (owner D4).
 type Verifier struct {
-	topic, host string
+	topic, host, configSet string
 	// get fetches an https URL already checked by allowedURL.
-	get   func(ctx context.Context, url string, limit int64) ([]byte, error)
-	now   func() time.Time
-	mu    sync.Mutex
-	certs map[string]*x509.Certificate
+	get     func(ctx context.Context, url string, limit int64) ([]byte, error)
+	now     func() time.Time
+	mu      sync.Mutex
+	certs   map[string]*cachedCert // LRU, at most maxCerts
+	tokens  float64                // the fetch budget, refilled from refilled
+	refill  time.Time
+	flights singleflight.Group
 }
 
-// NewVerifier checks the topic ARN, whose region fixes the only SNS host.
-func NewVerifier(arn string) (*Verifier, error) {
+type cachedCert struct {
+	c    *x509.Certificate
+	used time.Time
+}
+
+// NewVerifier checks the topic ARN, whose region fixes the only SNS host, and
+// the configuration set name the relay stamps on this cell's mail.
+func NewVerifier(arn, configSet string) (*Verifier, error) {
 	m := topicARN.FindStringSubmatch(arn)
 	if m == nil {
 		return nil, fmt.Errorf("KYPOST_SES_SNS_TOPIC_ARN=%q is not an SNS topic ARN (arn:aws:sns:<region>:<account>:<topic>)", arn)
 	}
-	return &Verifier{topic: arn, host: "sns." + m[1] + ".amazonaws.com", get: guardedGet, now: time.Now, certs: map[string]*x509.Certificate{}}, nil
+	if !ConfigSetName.MatchString(configSet) {
+		return nil, fmt.Errorf("KYPOST_SES_CONFIGURATION_SET=%q is not an SES configuration set name (1 to 64 letters, digits, - or _), and SES feedback needs one", configSet)
+	}
+	return &Verifier{topic: arn, host: "sns." + m[1] + ".amazonaws.com", configSet: configSet, get: guardedGet, now: time.Now, certs: map[string]*cachedCert{}, tokens: fetchBurst}, nil
 }
 
 // SetFetchForTest replaces the certificate and confirmation fetch and the
@@ -166,7 +189,7 @@ func (v *Verifier) VerifySNS(ctx context.Context, body []byte) (Message, error) 
 	if m.SignatureVersion != "2" {
 		return Message{}, fmt.Errorf("%w: signature version must be 2", ErrSignature)
 	}
-	if u, err := url.Parse(m.SigningCertURL); err != nil || !v.allowedURL(m.SigningCertURL) || u.RawQuery != "" || !strings.HasSuffix(u.Path, ".pem") {
+	if u, err := url.Parse(m.SigningCertURL); err != nil || !v.allowedURL(m.SigningCertURL) || u.RawQuery != "" || u.Fragment != "" || !certPath.MatchString(u.Path) {
 		return Message{}, fmt.Errorf("%w: certificate URL not allowed", ErrSignature)
 	}
 	sig, err := base64.StdEncoding.DecodeString(m.Signature)
@@ -196,14 +219,38 @@ func (v *Verifier) VerifySNS(ctx context.Context, body []byte) (Message, error) 
 	return m, nil
 }
 
-// cert returns the signing certificate at u, fetched once and cached while valid.
+// cert returns the signing certificate at u: from the LRU cache while valid,
+// else fetched once however many callers ask at the same time, within the
+// fetch budget. A fetch that fails or is over budget is ErrCertUnavailable.
 func (v *Verifier) cert(ctx context.Context, u string) (*x509.Certificate, error) {
 	now := v.now()
 	v.mu.Lock()
-	c := v.certs[u]
+	e := v.certs[u]
+	if e != nil && now.Before(e.c.NotAfter) {
+		e.used = now
+		v.mu.Unlock()
+		return e.c, nil
+	}
 	v.mu.Unlock()
-	if c != nil && now.Before(c.NotAfter) {
-		return c, nil
+	c, err, _ := v.flights.Do(u, func() (any, error) { return v.fetchCert(ctx, u) })
+	if err != nil {
+		return nil, err
+	}
+	return c.(*x509.Certificate), nil
+}
+
+func (v *Verifier) fetchCert(ctx context.Context, u string) (*x509.Certificate, error) {
+	now := v.now()
+	v.mu.Lock()
+	v.tokens = min(fetchBurst, v.tokens+now.Sub(v.refill).Seconds()/fetchEvery.Seconds())
+	v.refill = now
+	ok := v.tokens >= 1
+	if ok {
+		v.tokens--
+	}
+	v.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: fetch budget spent", ErrCertUnavailable)
 	}
 	raw, err := v.get(ctx, u, maxCert)
 	if err != nil {
@@ -213,7 +260,8 @@ func (v *Verifier) cert(ctx context.Context, u string) (*x509.Certificate, error
 	if block == nil || block.Type != "CERTIFICATE" {
 		return nil, errors.New("no certificate")
 	}
-	if c, err = x509.ParseCertificate(block.Bytes); err != nil {
+	c, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
 		return nil, err
 	}
 	if now.Before(c.NotBefore) || !now.Before(c.NotAfter) {
@@ -221,9 +269,15 @@ func (v *Verifier) cert(ctx context.Context, u string) (*x509.Certificate, error
 	}
 	v.mu.Lock()
 	if len(v.certs) >= maxCerts {
-		clear(v.certs)
+		var oldest string
+		for k, e := range v.certs {
+			if oldest == "" || e.used.Before(v.certs[oldest].used) {
+				oldest = k
+			}
+		}
+		delete(v.certs, oldest)
 	}
-	v.certs[u] = c
+	v.certs[u] = &cachedCert{c: c, used: now}
 	v.mu.Unlock()
 	return c, nil
 }
@@ -238,6 +292,13 @@ func (v *Verifier) Confirm(ctx context.Context, m Message) error {
 	return err
 }
 
+// ConfigSet is the configuration set the relay stamps on this cell's mail.
+func (v *Verifier) ConfigSet() string { return v.configSet }
+
+// Ours reports whether n came from this cell's configuration set. Anything
+// else (another cell's, an identity notification) is dropped unstored.
+func (v *Verifier) Ours(n Notice) bool { return n.ConfigSet == v.configSet }
+
 // Event is one recipient's outcome in an SES notification.
 type Event struct {
 	Kind    string // state.SESHard, SESSoft, SESComplaint or SESListed
@@ -247,6 +308,7 @@ type Event struct {
 // Notice is the part of an SES notification KyPost acts on.
 type Notice struct {
 	MessageID string // the SES message ID, as the relay's 250 answer gave it
+	ConfigSet string // the mail's ses:configuration-set tag; "" for an identity notification
 	Events    []Event
 }
 
@@ -258,7 +320,8 @@ func ParseNotice(message string) (Notice, error) {
 		NotificationType string `json:"notificationType"`
 		EventType        string `json:"eventType"`
 		Mail             struct {
-			MessageID string `json:"messageId"`
+			MessageID string              `json:"messageId"`
+			Tags      map[string][]string `json:"tags"`
 		} `json:"mail"`
 		Bounce struct {
 			BounceType        string `json:"bounceType"`
@@ -277,6 +340,9 @@ func ParseNotice(message string) (Notice, error) {
 		return Notice{}, err
 	}
 	out := Notice{MessageID: n.Mail.MessageID}
+	if set := n.Mail.Tags["ses:configuration-set"]; len(set) == 1 && n.EventType != "" {
+		out.ConfigSet = set[0]
+	}
 	switch n.NotificationType + n.EventType {
 	case "Bounce":
 		kind := "soft"
