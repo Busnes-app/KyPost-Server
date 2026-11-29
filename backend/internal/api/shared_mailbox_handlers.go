@@ -1,0 +1,85 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+)
+
+// handleMailboxMembers lists (GET) or replaces (POST {members:[userID]}) an extra
+// mailbox's members besides its owner: multi mode only. New mail to the mailbox is
+// encrypted to every member's key (shared-mailbox fan-out design). Members must be native
+// accounts of the owner's org; an unknown, foreign or other-org mailbox is 404.
+func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var body struct {
+		Members []string `json:"members"`
+	}
+	if r.Method == http.MethodPost && !s.nativeDomainGate(w, r, &body) {
+		return
+	}
+	if !s.multiTenant() {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "shared mailboxes need a multi-tenant install", "code": "multi_tenant_only"})
+		return
+	}
+	id := r.PathValue("id")
+	owner, err := s.sharedMailboxOwner(r, id)
+	if errors.Is(err, users.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "mailbox not found"})
+		return
+	}
+	if err != nil {
+		http.Error(w, "mailbox authority is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method == http.MethodPost {
+		if len(body.Members) > tenancy.MaxMailboxMembers {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": tenancy.ErrTooManyMembers.Error(), "code": "too_many_members"})
+			return
+		}
+		for _, m := range body.Members {
+			u, err := s.users.Get(m)
+			if err != nil && !errors.Is(err, users.ErrNotFound) {
+				http.Error(w, "mailbox authority is unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			// Another org's account answers like a missing one.
+			if err != nil || u.ID == owner.ID || u.OrgID != owner.OrgID || u.NativeMailboxSource == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "each member must be another native account of the mailbox owner's org", "code": "invalid_member"})
+				return
+			}
+		}
+		if err := tenancy.SetMailboxMembers(r.Context(), s.tenancy, id, body.Members); err != nil {
+			http.Error(w, "mailbox members were not saved", http.StatusServiceUnavailable)
+			return
+		}
+		ac, _ := authFromContext(r)
+		s.logger.Info("native mailbox change", "actor", ac.UserID, "action", "set_members", "target", id, "result", "ok")
+	}
+	members, err := tenancy.MailboxMembers(r.Context(), s.tenancy, id)
+	if err != nil {
+		http.Error(w, "mailbox authority is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mailbox": id, "members": members})
+}
+
+// sharedMailboxOwner is the owner of extra mailbox id in the staff-selected org; anything
+// else is users.ErrNotFound.
+func (s *Server) sharedMailboxOwner(r *http.Request, id string) (users.User, error) {
+	if !extraMailboxID.MatchString(id) {
+		return users.User{}, users.ErrNotFound
+	}
+	if ok, err := s.staffMailboxAdmit(r, id); err != nil {
+		return users.User{}, err
+	} else if !ok {
+		return users.User{}, users.ErrNotFound
+	}
+	ownerID, err := s.extraMailboxOwner(id)
+	if err != nil {
+		return users.User{}, err
+	}
+	return s.users.Get(ownerID)
+}

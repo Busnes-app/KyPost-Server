@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +18,8 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -37,7 +41,7 @@ func TestIncomingSeal(t *testing.T) {
 	if err := p.users.LinkSSOIssuer(issuer, uc.id, "alice-sub", "alice", "alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore)
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, nil)
 	seal := func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, error) {
 		got, release, err := sealFn(ctx, owner, raw)
 		if release != nil {
@@ -58,7 +62,7 @@ func TestIncomingSeal(t *testing.T) {
 	if _, err := seal(ctx, mailbox.Owner{Issuer: issuer, Subject: "nobody", Mailbox: "x"}, sealRaw); err == nil {
 		t.Fatal("an unreadable owner was not refused")
 	}
-	if got, err := sealTo(users.User{}, sealRaw, nil); !errors.Is(err, errNoIncomingKey) || got != nil {
+	if got, err := sealTo(users.User{}, sealRaw, nil, nil); !errors.Is(err, errNoIncomingKey) || got != nil {
 		t.Fatalf("keyless account: %v", err)
 	}
 	if err := p.globalStore.SetSetting(state.EncryptionPolicySetting, `{"key":"required","incoming":"off"}`); err != nil {
@@ -530,7 +534,7 @@ func TestImportFencesKeyReplacement(t *testing.T) {
 	if err := p.users.LinkSSOIssuer(issuer, uc.id, "alice-sub", "alice", "alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	defer mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore))()
+	defer mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore, nil))()
 	midCommit := errors.New("pool check not reached")
 	mailbox.SetPoolCheck(func(context.Context, mailbox.Owner, int64) error {
 		// Runs in append after the seal and before the commit.
@@ -635,5 +639,68 @@ func TestSealBacklogFailedReplaceKeepsResidue(t *testing.T) {
 	decisions, err := uc.store.DecisionsStrict(0)
 	if err != nil || len(decisions) != 1 || decisions[0].Subject != sealMarker {
 		t.Fatalf("a plaintext message's decision subject was blanked: %v %+v", err, decisions)
+	}
+}
+
+// A shared mailbox's mail is encrypted to the owner and every current member with a usable
+// key, never to an account of another org, a removed member or a keyless member.
+func TestIncomingSealFansOutToMembers(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	people := map[string]*pgpmail.Identity{}
+	ids := map[string]string{}
+	for _, x := range []struct{ name, org string }{{"owner", "org-a"}, {"carol", "org-a"}, {"dave", "org-a"}, {"erin", "org-b"}, {"keyless", "org-a"}} {
+		u, err := p.users.CreateSSOUserIssuer(issuer, x.name, users.RoleUser, x.name+"-sub", x.name, x.name+"@example.com", x.org)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[x.name] = u.ID
+		if x.name == "keyless" {
+			continue
+		}
+		id, err := pgpmailtest.GenerateIdentity(x.name, x.name+"@example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.users.SetPGPIdentityClientProtected(u.ID, id.Fingerprint, id.KeyID, id.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil); err != nil {
+			t.Fatal(err)
+		}
+		people[x.name] = id
+	}
+	members := []string{ids["carol"], ids["dave"], ids["erin"], ids["keyless"], "deleted-user"}
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(_ context.Context, mailbox string) ([]string, error) {
+		if mailbox != "mbx-shared" {
+			return nil, nil
+		}
+		return members, nil
+	})
+	owner := mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}
+	readers := func() []string {
+		t.Helper()
+		sealed, release, err := sealFn(context.Background(), owner, sealRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if !isSealed(sealed) {
+			t.Fatal("shared mailbox mail not sealed")
+		}
+		s := string(sealed)
+		armored := s[strings.Index(s, "-----BEGIN PGP MESSAGE-----"):]
+		armored = armored[:strings.Index(armored, "-----END PGP MESSAGE-----")+len("-----END PGP MESSAGE-----")]
+		var out []string
+		for _, name := range slices.Sorted(maps.Keys(people)) {
+			if _, err := pgpmailtest.DecryptMIME(armored, people[name], nil); err == nil {
+				out = append(out, name)
+			}
+		}
+		return out
+	}
+	if got := readers(); !slices.Equal(got, []string{"carol", "dave", "owner"}) {
+		t.Fatalf("readers %v", got)
+	}
+	members = []string{ids["carol"]} // dave leaves
+	if got := readers(); !slices.Equal(got, []string{"carol", "owner"}) {
+		t.Fatalf("readers after dave left %v", got)
 	}
 }
