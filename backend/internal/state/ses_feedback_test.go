@@ -468,14 +468,16 @@ func TestSESRetentionSweepsQuietAccounts(t *testing.T) {
 	}
 }
 
-// A held event that never gets its mapping is deleted after its hour by the
-// next recorded send, even when no other event is ever held.
+// The periodic pass deletes a held event that never gets its mapping, even
+// if there is no further feedback or send activity.
 func TestSESRetentionSweepsPending(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
 	if err := s.HoldSESEvent(ctx, "n:0", "never-mapped", SESHard, "held@example.org", sesNow); err != nil {
 		t.Fatal(err)
 	}
-	_ = s.RecordSESMessage(ctx, "other", "busy", "", 1, sesNow+sesPendingHold)
+	if err := s.SweepSES(ctx, sesNow+sesPendingHold); err != nil {
+		t.Fatal(err)
+	}
 	var n int
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM ses_pending`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("%d held rows past their hour (%v)", n, err)

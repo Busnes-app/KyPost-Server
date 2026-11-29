@@ -503,7 +503,7 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	if err != nil {
 		return 0, ErrOutbound
 	}
-	stored, pending, err := s.stash(ctx, job.Sent)
+	stored, pending, err := s.stash(ctx, job.Sent, false)
 	if err != nil {
 		return 0, err
 	}

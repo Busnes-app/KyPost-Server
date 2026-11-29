@@ -52,7 +52,7 @@ var tableClass = map[string]map[string]string{
 	},
 	"ingress": {
 		"routes": derived, "bindings": derived,
-		"deliveries": platform, "archived": platform, "limits": platform,
+		"deliveries": platform, "sealed": platform, "archived": platform, "limits": platform,
 	},
 	"cloudflare": {
 		"tables": platform, "revisions": platform, "ledger": platform, "blocks": platform, "status": platform,
@@ -68,7 +68,7 @@ var tableClass = map[string]map[string]string{
 		"orgs": platform, "foreign_orgs": platform, "user_orgs": org, "subject_orgs": org, "receiving_gateways": platform,
 		"sender_blocks": platform, "sender_evidence": platform,
 		"org_purges": platform, "org_purge_members": platform, "address_tombstones": platform, "restore_reads": platform, "purged_mailboxes": platform,
-		"import_leases": derived, "retired_bindings": derived,
+		"import_leases": derived, "retired_bindings": derived, "mailbox_members": derived,
 		// Byte counts per org, like the orgs cache.
 		"org_storage": platform,
 	},

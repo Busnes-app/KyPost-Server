@@ -179,8 +179,9 @@ func TestCrossCellRelayDelivers(t *testing.T) {
 	}
 	for name, c := range map[string]*cellHost{"A": a, "B": b} {
 		d, err := c.r.holding.Get(context.Background(), "mx-a", "tx-ab")
-		if err != nil || d.State != "pending" || !bytes.Equal(d.Raw, tlsMessage) {
-			t.Fatalf("cell %s holds %q (%v), want the message pending", name, d.State, err)
+		// Sealed at each cell's edge: copies only, never the received bytes.
+		if err != nil || d.State != "pending" || d.Raw != nil || len(d.Copies) == 0 {
+			t.Fatalf("cell %s holds %q (%v), want the message pending as sealed copies", name, d.State, err)
 		}
 	}
 	if got := len(mustDelivery(t, b, "tx-ab").Bindings); got != 1 {

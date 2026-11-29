@@ -7,7 +7,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
-// pgSchema is schema plus archivedSchema on Postgres, column names as on SQLite: BIGINT
+// pgSchema is schema plus archivedSchema and sealedSchema on Postgres, column names as on SQLite: BIGINT
 // for INTEGER, BYTEA for BLOB, and a rowid identity on deliveries, which the SQL pages by.
 const pgSchema = `
 CREATE TABLE IF NOT EXISTS limits (id BIGINT PRIMARY KEY CHECK(id=1), message_bytes BIGINT, payload_bytes BIGINT, records BIGINT);
@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS deliveries (gateway TEXT NOT NULL, id TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, address TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation BIGINT NOT NULL, PRIMARY KEY(gateway,id,address), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS archived (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, recipients TEXT NOT NULL, archived_at BIGINT NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN ('imported','released','discarded','partially_released')), PRIMARY KEY(gateway,id));
 CREATE INDEX IF NOT EXISTS imported ON deliveries(gateway,id) WHERE state='imported';
+CREATE TABLE IF NOT EXISTS sealed (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, raw BYTEA NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('owner','org')), PRIMARY KEY(gateway,id,mailbox), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
 `
 
 // Kind is the catalog kind of an ingress.db.

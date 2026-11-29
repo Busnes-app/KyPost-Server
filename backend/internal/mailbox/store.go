@@ -389,6 +389,18 @@ func (s *Store) Import(ctx context.Context, receipt Receipt, input io.Reader) (i
 	return s.append(ctx, folder, input, receipt.Gateway, receipt.Delivery, envelope, false, nil)
 }
 
+// ImportSealed is Import for a copy the multi-mode edge already sealed to the owner's key
+// (ingress.CopyOwner): sealed is stored byte for byte, never sealed again, under digest,
+// the received bytes' SHA-256, so replays and the receipt match as for Import.
+func (s *Store) ImportSealed(ctx context.Context, receipt Receipt, sealed []byte, digest string) (int64, error) {
+	if len(digest) != 64 {
+		return 0, ErrConflict
+	}
+	return s.Import(context.WithValue(ctx, presealedKey{}, digest), receipt, bytes.NewReader(sealed))
+}
+
+type presealedKey struct{}
+
 // HasReceipt reports whether the mailbox holds delivery (gateway, delivery)'s receipt.
 func (s *Store) HasReceipt(ctx context.Context, gateway, delivery string) (bool, error) {
 	var n int
@@ -418,7 +430,9 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// Received and imported mail is sealed before anything is written; digest stays
 	// the received bytes' so exact replays and import duplicates still match.
 	sealed := false
-	if gateway != "" || imported != nil {
+	if pre, ok := ctx.Value(presealedKey{}).(string); ok && gateway != "" {
+		sealed, digest = true, pre // ImportSealed: the edge sealed it
+	} else if gateway != "" || imported != nil {
 		var release func()
 		sealed, raw, release, err = s.sealIncoming(ctx, raw)
 		// Held through the commit below: the key cannot change before the message lands.
@@ -431,7 +445,10 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// sorted by the poller, which would otherwise act on it twice.
 	verdict, sorted := verdictFor(ctx, s.owner)
 	sorted = sorted && sealed && gateway != "" && folder == "INBOX"
-	stored, pending, err := s.stash(ctx, raw)
+	// A keyless owner's mail in multi mode: body to object storage whatever its size and
+	// the subject sealed, both under the org data key, so no row holds it in plaintext.
+	atRest := !sealed && s.objects != nil && (gateway != "" || imported != nil)
+	stored, pending, err := s.stash(ctx, raw, atRest)
 	if err != nil {
 		return 0, err
 	}
@@ -487,6 +504,12 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	if err != nil {
 		return 0, err
 	}
+	subject := headers.Get("Subject")
+	if atRest {
+		if subject, err = s.sealSubject(ctx, subject); err != nil {
+			return 0, err
+		}
+	}
 	seen, starred := folder != "INBOX" && !draft, false
 	if imported != nil {
 		seen, starred = !imported.Unseen, imported.Starred
@@ -495,7 +518,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		}
 	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft).Scan(&id); err != nil {
 		return 0, err
 	}
 	if gateway != "" {
@@ -581,6 +604,7 @@ func (s *Store) List(ctx context.Context, folder string, before int64, limit int
 		if err = rows.Scan(&m.ID, &m.Folder, &m.Sender, &m.Subject, &m.To, &m.CC, &m.BCC, &m.AtUTC, &m.Seen, &m.Starred, &m.Draft, &labels, &m.Size); err != nil {
 			return nil, err
 		}
+		m.Subject = s.openSubject(ctx, m.Subject)
 		if err = json.Unmarshal([]byte(labels), &m.Labels); err != nil {
 			return nil, err
 		}

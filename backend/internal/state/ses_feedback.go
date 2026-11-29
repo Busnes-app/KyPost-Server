@@ -97,7 +97,7 @@ type SendPause struct {
 // single-tenant mode) that sent it, then applies any feedback for that ID that
 // arrived first (HoldSESEvent).
 func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error {
-	if err := s.sweepSES(ctx, now); err != nil {
+	if err := s.SweepSES(ctx, now); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
@@ -107,11 +107,11 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID s
 	return s.drainSESPending(ctx, messageID, userID, now)
 }
 
-// sweepSES enforces every SES table's retention for all accounts, quiet ones
+// SweepSES enforces every SES table's retention for all accounts, quiet ones
 // included: messages and events after 30 days, bounce entries after 365, held
-// events after an hour. Each is an indexed range delete, run from recorded
-// sends at most once a minute per process.
-func (s *Store) sweepSES(ctx context.Context, now int64) error {
+// events after an hour. Each is an indexed range delete, run at most once a
+// minute per process by the elected API sweeper or when recording a send.
+func (s *Store) SweepSES(ctx context.Context, now int64) error {
 	last := s.sesSwept.Load()
 	if now-last < sesSweepEvery || !s.sesSwept.CompareAndSwap(last, now) {
 		return nil
@@ -126,7 +126,7 @@ func (s *Store) sweepSES(ctx context.Context, now int64) error {
 		{`DELETE FROM ses_pending WHERE at<=?`, now - sesPendingHold},
 	} {
 		if _, err := s.db.ExecContext(ctx, d.q, d.until); err != nil {
-			s.sesSwept.Store(last) // try again at the next send
+			s.sesSwept.Store(last) // retry on the next pass
 			return err
 		}
 	}

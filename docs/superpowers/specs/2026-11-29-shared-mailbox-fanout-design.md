@@ -1,0 +1,149 @@
+# Shared mailboxes: fan-out encryption to every member, design
+
+Date: 2026-11-29. Status: approved by the owner, 29 Nov 2026. An amendment to the incoming-encryption contract in
+[E2E_PGP.md](../../E2E_PGP.md#native-mail-encrypted-at-import-required), stacked on the edge-seal
+design ([2026-11-29-edge-seal-design.md](2026-11-29-edge-seal-design.md), #780/#781). Build and
+spec ship in one PR; see "As built".
+
+Owner decision of 2026-11-29 (D3): shared mailboxes get fan-out encryption to every current
+member **before launch**. The 28 Nov rule: a shared mailbox's mail is encrypted to all of its
+current members. Today KyPost has no multi-member mailboxes: an extra mailbox has one owner
+([NATIVE_ADDRESSING_V2.md](../../NATIVE_ADDRESSING_V2.md), "Out of scope: shared mailboxes").
+This design adds the smallest membership model the rule needs, and the fan-out.
+
+## Membership
+
+- A shared mailbox is an **extra mailbox** (`mbx-…`, NATIVE_ADDRESSING_V2) with members besides
+  its owner. The owner stays the account the ledger names; nothing in the ledger, its fences or its
+  backups changes.
+- **Multi-tenant mode only.** Members live in `tenancy.db`, table `mailbox_members (mailbox,
+  members)`, one JSON list per mailbox, so a replacement is one statement and concurrent
+  replacements leave one whole list. Only a multi install has the table. Single mode has no members, so its seal, its mailboxes
+  and its golden tests are unchanged byte for byte.
+- **Same org only.** A member is another native account (`NativeMailboxSource` set) whose
+  `OrgID` equals the owner's. `OrgID` is write-once, so a member cannot move orgs later. The seal
+  checks the org again for every message and leaves out anyone else.
+- **At most 20 members** besides the owner (`tenancy.MaxMailboxMembers`).
+- **Who manages it:** an org administrator, through the extra-mailbox admin routes and their
+  gates (`withOrgAdmin`, the action digest, step-up through `nativeDomainGate`, and
+  `staffMailboxAdmit`, so a mailbox of another org is a 404):
+  - `GET /api/admin/mailboxes/{id}/members` returns `{mailbox, members}`.
+  - `POST /api/admin/mailboxes/{id}/members` with `{members:[userID]}` replaces the whole list in
+    one transaction.
+  - Refusals: single mode answers `409 multi_tenant_only`; more than 20 members is
+    `400 too_many_members`; an unknown account, the owner, a non-native account or one of another
+    org is `400 invalid_member`, with one answer for all of them so it reveals nothing about
+    other orgs.
+- An org purge deletes the mailbox's member rows with its other per-mailbox tenancy rows
+  (`tenancy.PurgeImports`, checked by `ImportRows`).
+
+## Fan-out at the seal
+
+The one seal every path uses (`processor.IncomingSeal`, installed by `app.Run` and the receiving
+runtime) takes a member lookup. In multi mode, for a mailbox with members, it encrypts each
+message once to the owner's key and every member's key, as **one OpenPGP message with several
+recipients**. The members of one shared mailbox are disclosed to each other anyway, so the
+recipient key IDs leak nothing. This is unlike a delivery to several mailboxes, where the edge
+keeps one copy per mailbox so that Bcc recipients and other orgs stay hidden. The multi-mode edge
+(`sealCopies` → `mailbox.SealFor`), receiving import, file import and IMAP import all go through
+this seal, so every path fans out.
+
+- **Keys and versions.** Each recipient's key is picked as it is for an owner
+  (`IncomingPublicKey`: v6 once every paired device is ready, else the stored key). One OpenPGP
+  message cannot mix v4 and v6 recipients. If the picks differ, every recipient uses whichever of
+  their keys has the version of the first recipient's stored key (the owner's, when the owner can
+  read). A member with no key of that version is left out of that message. Versions are read from
+  the certificates themselves, never assumed from the field that holds them.
+- **Key holds.** Each member's key is read first, under that member's own `HoldIncomingKey`,
+  which is released as soon as the key has been read. Only then is the owner's key held, through
+  the commit, as before. So a delivery never waits for a hold while it keeps one. Concurrent
+  deliveries cannot fill the 32-session hold pool with owner holds and then wait on each other, and
+  the member count does not matter (the #781 one-at-a-time rule). The message is pinned to the
+  member keys read at that moment, as an edge copy is pinned (edge-seal design, "Key lookup and
+  pinning"). A member's key change while their hold is live is refused with 409 as usual.
+- **Keys that cannot encrypt.** A member is included only if their v4 key encrypts now and meets
+  the RSA minimum (`pgpmail.EncryptsStrongly`). The owner is included on the same terms when the
+  mailbox has members. With several recipients, any key that fails this is replaced by that
+  recipient's v4 key. So one member's signing-only or weak certificate never blocks the mailbox's
+  mail.
+- **Fail closed.** If the member list cannot be read, or a member's hold fails or times out, the
+  message is refused and the sender retries. A deleted member is left out. If encryption fails with
+  several recipients, the message is refused, never stored as received. (With a single recipient,
+  a weak RSA key still means "no usable key", as before.)
+
+## Members without a key
+
+A member without a usable key (none yet, expired, revoked, or weak RSA) is **left out of the
+encryption**, and so is the owner when they have no key. They read nothing new until they have a
+key and a keyed member re-grants it to them (below). Only when no one in the mailbox has a usable
+key does the mailbox fall back to the keyless rule (stored as received until a key exists, at rest
+under the org data key in multi mode).
+
+The other option was an extra copy under the org data key for keyless members. It was rejected:
+that copy is readable by any process that holds the volume master key, so every keyed member's mail
+would lose its end-to-end protection because one member has no key. Leaving keyless members out
+keeps the mailbox end to end for everyone who has a key. The cost is that a keyless member waits for
+a re-grant.
+
+## Join, leave and re-encryption
+
+- **Join.** A new member gets every message sealed after the list changes. The seal reads the
+  list for every message, with no caching.
+- **Backlog grant.** Mail sealed before someone joined is not encrypted to them. The server cannot
+  decrypt it, so the backlog is re-encrypted on the client. A keyed member's client decrypts each
+  message and re-encrypts it to the current members' keys. It stores the result through the
+  compare-and-swap replacement the v6 archive upgrade already uses (`POST` in `api/pgp_reencrypt.go`,
+  `ReplaceRawMessageCAS`), which keeps the received-bytes digest and the subject rules. A new route
+  beside it checks that the ciphertext opens for exactly the current members' keys, the way the
+  archive route checks the caller's v6 key (`pgpmail.ValidateV6ArchiveCiphertext`).
+- **Leave.** A removed member is left out of every message sealed after the change. Mail they
+  could already read stays readable to them: they may hold copies, and their key still opens those
+  ciphertexts. No re-encryption can revoke that. The same backlog re-encryption, run without them,
+  stops the stored copies from opening with their key. That protects only against later access to
+  the server's copy, not against what they already read, and the client offers it as "re-encrypt
+  for current members".
+- **Owner.** The owner cannot be removed; ownership is the ledger's and never changes.
+
+## What ships in this PR, and what is left
+
+The fan-out core, the membership store, the admin routes and the tests ship here (see "As
+built"). These are still to do before shared mailboxes are usable by members, and are the next PR:
+
+1. **Member access.** `admitMailbox` admits only the owner today. A member must be admitted to the
+   mailbox (`X-KyPost-Mailbox`) with the owner's storage, under the same org gate, and appear in
+   `GET /api/mailboxes`. Until then, a member's key is in every new message, but only the owner
+   can open the mailbox. Nothing is less private than before.
+2. **Backlog grant and "re-encrypt for current members"** in the web client, reusing the
+   key-rotation re-encryption flow (`frontend/src/api/pgpReencrypt.ts`) with the current members'
+   keys, which a member route returns.
+3. **The backlog sweep fan-out.** `Poller.sealBacklog`, which seals keyless-era mail once the owner
+   has a key, still seals to the owner only. It must seal to the members too.
+4. Native clients (Android, Mac, Linux) list shared mailboxes once member access exists.
+
+## How it is tested
+
+- `TestIncomingSealFansOutToMembers` (processor): the owner and two keyed same-org members can
+  each decrypt the message. A member of another org, a keyless member and a deleted account
+  cannot, or are skipped. After one member leaves, a new message no longer opens with their key.
+- `TestIncomingSealSkipsMemberKeyThatCannotEncrypt`: a signing-only member is left out and the
+  owner still decrypts. `TestIncomingSealReadsMembersBeforeHoldingTheOwner`: the owner's key can
+  change during the member lookup, so no owner hold is live there.
+- `TestIncomingSealLeavesOutAMemberOfAnotherKeyVersion`: a v4 owner and a member holding only a
+  v6 certificate; the owner still decrypts.
+- `TestMailboxMembersConcurrentReplace` (tenancy): two concurrent replacements never leave a
+  mix of both.
+- `TestMailboxMembersCap` (tenancy): 21 members are refused; the list replaces atomically.
+- `TestAdminMailboxMembers` (api): single mode answers 409, and in multi mode an other-org member,
+  the owner and a non-native account are refused with `invalid_member`.
+- Single mode: the existing seal tests pass with a nil member lookup.
+
+## As built
+
+- `tenancy/members.go`: `mailbox_members`, `MailboxMembers`, `SetMailboxMembers`,
+  `MaxMailboxMembers`; purge and inventory coverage beside `import_leases`.
+- `processor/incoming_seal.go`: `IncomingSeal(…, members)`, `memberKeys` (one short hold per
+  member) and `sealTo` with several recipients and the v4 fallback; `pgpmail.EncryptStoredMIME`
+  takes further keys.
+- `app`: `mailboxMembers(tenancyDB)` passed to both seal installs (nil in single mode).
+- `api/shared_mailbox_handlers.go`: the two routes.
+- Left: items 1–4 above.

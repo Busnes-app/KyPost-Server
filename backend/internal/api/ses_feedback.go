@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,6 +19,25 @@ import (
 // Every route is 404 unless KYPOST_SES_SNS_TOPIC_ARN is set.
 
 const maxSuppressedAddress = 320
+
+// StartSESSweeper expires feedback on idle cells too, on the elected API worker.
+func (s *Server) StartSESSweeper(ctx context.Context) {
+	if s.sesVerifier == nil || s.globalStore == nil {
+		return
+	}
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := s.globalStore.SweepSES(ctx, time.Now().Unix()); err != nil && ctx.Err() == nil {
+			s.logger.Warn("SES retention sweep failed", "error", err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
 
 // SNS posts from many AWS addresses; one address gets a burst of 60, then
 // 10 a second. Over it the answer is 503 with Retry-After, which SNS retries.

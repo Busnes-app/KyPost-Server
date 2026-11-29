@@ -32,7 +32,7 @@ type Store struct {
 	unlocked func()
 	// sesCellEval is when SendRefusal last read the cell's SES rates (Unix seconds).
 	sesCellEval atomic.Int64
-	// sesSwept is when sweepSES last ran (Unix seconds).
+	// sesSwept is when SweepSES last ran (Unix seconds).
 	sesSwept atomic.Int64
 }
 
