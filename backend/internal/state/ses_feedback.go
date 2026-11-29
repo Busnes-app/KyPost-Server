@@ -16,6 +16,7 @@ const (
 	sesBounceRetention = 365 * sendDay // a bounce suppression; complaints stay
 	sesPendingHold     = 3600          // an unmapped event waits this long for its message ID
 	sesCellEvalEvery   = 60            // SendRefusal re-reads the cell's rates at most this often
+	sesSweepEvery      = 60            // sweepSES runs at most this often per process
 	sesCellKey         = "cell"        // ses_pauses key of the cell breaker
 	sesOrgKey          = "org:"        // ses_pauses key prefix of an org breaker
 )
@@ -96,14 +97,7 @@ type SendPause struct {
 // single-tenant mode) that sent it, then applies any feedback for that ID that
 // arrived first (HoldSESEvent).
 func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error {
-	// Retention for every account, on every recorded send: a quiet account's
-	// rows expire too, not only at its next notification.
-	for _, q := range []string{`DELETE FROM ses_messages WHERE at<=?`, `DELETE FROM ses_events WHERE at<=?`} {
-		if _, err := s.db.ExecContext(ctx, q, now-sesWindow); err != nil {
-			return err
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_suppressions WHERE reason<>'complaint' AND at<=?`, now-sesBounceRetention); err != nil {
+	if err := s.sweepSES(ctx, now); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
@@ -111,6 +105,32 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID s
 		return err
 	}
 	return s.drainSESPending(ctx, messageID, userID, now)
+}
+
+// sweepSES enforces every SES table's retention for all accounts, quiet ones
+// included: messages and events after 30 days, bounce entries after 365, held
+// events after an hour. Each is an indexed range delete, run from recorded
+// sends at most once a minute per process.
+func (s *Store) sweepSES(ctx context.Context, now int64) error {
+	last := s.sesSwept.Load()
+	if now-last < sesSweepEvery || !s.sesSwept.CompareAndSwap(last, now) {
+		return nil
+	}
+	for _, d := range []struct {
+		q     string
+		until int64
+	}{
+		{`DELETE FROM ses_messages WHERE at<=?`, now - sesWindow},
+		{`DELETE FROM ses_events WHERE at<=?`, now - sesWindow},
+		{`DELETE FROM ses_suppressions WHERE at<=? AND reason<>'complaint'`, now - sesBounceRetention},
+		{`DELETE FROM ses_pending WHERE at<=?`, now - sesPendingHold},
+	} {
+		if _, err := s.db.ExecContext(ctx, d.q, d.until); err != nil {
+			s.sesSwept.Store(last) // try again at the next send
+			return err
+		}
+	}
+	return nil
 }
 
 // drainSESPending applies and drops the held events of a mapped message ID.

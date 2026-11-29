@@ -295,6 +295,8 @@ CREATE TABLE IF NOT EXISTS ses_pending (
 	at         INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ses_pending_message ON ses_pending(message_id);
+CREATE INDEX IF NOT EXISTS ses_pending_at ON ses_pending(at);
+CREATE INDEX IF NOT EXISTS ses_suppressions_at ON ses_suppressions(at);
 CREATE TABLE IF NOT EXISTS ses_pauses (
 	user_id   TEXT PRIMARY KEY, -- an account, org:<id> or cell
 	paused    INTEGER NOT NULL,
