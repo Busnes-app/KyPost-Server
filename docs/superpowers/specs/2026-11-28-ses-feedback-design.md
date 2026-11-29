@@ -161,8 +161,10 @@ migration:
 - **Minimum volume**: 50 recipients in the window before either rate applies, so one bounce
   on a new account does not pause it.
 - **Pause** when `hard × 100 > 2 × recipients` (above 2%) or
-  `complaints × 1000 > recipients` (above 0.1%). Soft bounces never count. The check runs after
-  each new hard bounce or complaint.
+  `complaints × 1000 > recipients` (above 0.1%). Soft bounces never count. The rule is applied
+  after each new hard bounce or complaint, and again at every send admission. So an account
+  whose earlier feedback crosses the threshold once later sends pass the minimum, or whose
+  evaluation after a notification failed, is paused before it sends again.
 - **Pausing** writes `ses_pauses` with the rates in its reason, logs a warning naming the
   account, and refuses every send path in `chargeSend`. The refusal is `403`: "Sending is
   paused for this account because too much of its mail bounced or was reported as spam. Staff
