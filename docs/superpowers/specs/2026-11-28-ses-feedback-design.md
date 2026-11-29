@@ -70,8 +70,8 @@ KyPost creates no AWS resource. The owner sets:
    which is the account's own address, so the bounce lands in the sender's mailbox. This is the
    form's "returns the bounce to the sender's mailbox" (open question 1).
 6. One HTTPS subscription per topic, to its own cell's `https://<cell API host>/api/ses/sns`,
-   with a delivery policy that retries for most of the hour AWS allows (this example spans about 40 minutes). The default is 3 retries
-   20 seconds apart, so a one-minute outage would lose feedback. For example:
+   with a delivery policy that retries for most of the hour AWS allows. The default is 3 retries
+   20 seconds apart, so an extended outage can exhaust retries. For example:
    `{"healthyRetryPolicy":{"minDelayTarget":5,"maxDelayTarget":600,"numRetries":12,"numNoDelayRetries":0,"numMinDelayRetries":2,"numMaxDelayRetries":2,"backoffFunction":"exponential"}}`.
    Attach a dead-letter queue to the subscription so that anything undelivered after the hour is
    kept for investigation. Redrive does not bypass the 24-hour freshness check: feedback
@@ -95,10 +95,12 @@ following, in order, and refuses with `400` (`403` for a bad signature) at the f
    other type is refused.
 4. **Freshness.** `Timestamp` must be within 24 hours in the past and 5 minutes in the
    future. Replays inside that window are made harmless by idempotent processing (below).
-   A genuine retry always fits: a retry keeps the original timestamp, but AWS caps an HTTP/S
-   subscription's total retry time at 3,600 seconds, a hard limit ("Amazon SNS message
-   delivery retries", SNS Developer Guide). The 23-day retry schedule applies only to
-   AWS-managed endpoints such as SQS and Lambda.
+   AWS caps the HTTP/S retry schedule at 3,600 seconds ([SNS delivery retries](https://docs.aws.amazon.com/sns/latest/dg/sns-message-delivery-retries.html));
+   the 23-day schedule is for AWS-managed endpoints such as SQS and Lambda. That cap is not
+   a delivery-latency guarantee: SNS self-throttling can queue messages before delivery,
+   and an operator can redrive a dead-letter queue later. A backlog or replay bearing a
+   timestamp older than 24 hours is refused. Monitor delivery age and the dead-letter queue;
+   recovery of aged feedback is an operator task, not an automatic replay path.
 5. **Signature.** `SignatureVersion` must be `"2"` (version 1's SHA1 is refused). The
    `SigningCertURL` must be `https`, on host `sns.<region>.amazonaws.com` exactly, with no
    user info, no port, no query, no fragment, and the path
