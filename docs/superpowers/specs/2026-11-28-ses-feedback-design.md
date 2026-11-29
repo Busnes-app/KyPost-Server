@@ -69,7 +69,12 @@ KyPost creates no AWS resource. The owner sets:
 5. **Email feedback forwarding stays on.** SES then mails each bounce to the envelope sender,
    which is the account's own address, so the bounce lands in the sender's mailbox. This is the
    form's "returns the bounce to the sender's mailbox" (open question 1).
-6. One HTTPS subscription per topic, to its own cell's `https://<cell API host>/api/ses/sns`.
+6. One HTTPS subscription per topic, to its own cell's `https://<cell API host>/api/ses/sns`,
+   with a delivery policy that retries for the full hour AWS allows. The default is 3 retries
+   20 seconds apart, so a one-minute outage would lose feedback. For example:
+   `{"healthyRetryPolicy":{"minDelayTarget":5,"maxDelayTarget":600,"numRetries":15,"numNoDelayRetries":0,"numMinDelayRetries":2,"numMaxDelayRetries":5,"backoffFunction":"exponential"}}`.
+   Attach a dead-letter queue to the subscription so that anything undelivered after the hour is
+   kept for the owner to replay.
 7. On each cell's KyPost, `KYPOST_SES_SNS_TOPIC_ARN` (its topic) and
    `KYPOST_SES_CONFIGURATION_SET` (its set). Both or neither, or startup is refused.
 8. The relay is `email-smtp.eu-central-1.amazonaws.com` on port **465** (implicit TLS), as
@@ -89,6 +94,10 @@ following, in order, and refuses with `400` (`403` for a bad signature) at the f
    other type is refused.
 4. **Freshness.** `Timestamp` must be within 24 hours in the past and 5 minutes in the
    future. Replays inside that window are made harmless by idempotent processing (below).
+   A genuine retry always fits: a retry keeps the original timestamp, but AWS caps an HTTP/S
+   subscription's total retry time at 3,600 seconds, a hard limit ("Amazon SNS message
+   delivery retries", SNS Developer Guide). The 23-day retry schedule applies only to
+   AWS-managed endpoints such as SQS and Lambda.
 5. **Signature.** `SignatureVersion` must be `"2"` (version 1's SHA1 is refused). The
    `SigningCertURL` must be `https`, on host `sns.<region>.amazonaws.com` exactly, with no
    user info, no port, no query, no fragment, and the path
@@ -156,8 +165,9 @@ A drain deletes only the rows it applied, by row ID, and `RecordSESEvent`'s key 
 apply harmless.
 
 An unmapped notice answers `200`, like an applied one (review H12b). That is deliberate: its
-events are already held for an hour, which outlasts SNS's own HTTP retries (three by default,
-about a minute). A `5xx` would only make SNS redeliver what is already stored. The log line
+events are already held for an hour, as long as SNS can retry at all (an HTTP/S delivery
+policy's total retry time is capped at 3,600 seconds). A `5xx` would only make SNS redeliver
+what is already stored. The log line
 says `unmapped`, so the two cases stay distinct for operators.
 
 ## The per-account suppression list
