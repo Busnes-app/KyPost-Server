@@ -114,8 +114,7 @@ Recording happens after the provider accepted the message. A record failure is l
 does not fail the send. That message's feedback is then unmapped.
 
 A notification can also beat the record: SES may bounce before KyPost has written the ID.
-So an unmapped notification's events wait an hour in `ses_pending` (install-wide, keyed by SNS
-message ID and recipient). Recording the ID applies any held events for it. Otherwise they
+So an unmapped notification's events wait an hour in `ses_pending` (install-wide, keyed like `ses_events`). Recording the ID applies any held events for it. Otherwise they
 expire.
 
 ## The per-account suppression list
@@ -127,14 +126,16 @@ migration:
 | Table | Key | Holds | Retention |
 |---|---|---|---|
 | `ses_messages` | message ID | account, time, recipient count | 30 days |
-| `ses_events` | SNS message ID + recipient index | account, kind (`hard`, `soft`, `complaint`), time | 30 days |
+| `ses_events` | SES message ID + kind + recipient | account, message ID, kind (`hard`, `soft`, `complaint`), time | 30 days |
 | `ses_suppressions` | account + lowercased address | reason (`bounce`, `complaint`), time | bounce: 365 days; complaint: until staff remove it |
 | `ses_pauses` | account | paused at, lifted at, reason | kept |
-| `ses_pending` | SNS message ID + recipient index | SES message ID, kind, address (no account yet) | 1 hour |
+| `ses_pending` | SES message ID + kind + recipient | SES message ID, kind, address (no account yet) | 1 hour |
 
 - **Idempotence.** An event row is inserted with `ON CONFLICT DO NOTHING`. Its suppression is
-  written only if the row was new. So an SNS retry or replay counts once, and a replay cannot
-  bring back an entry the user removed.
+  written only if the row was new. The key is the SES message, outcome and recipient, not the
+  SNS envelope. So an SNS retry, a replay, or one bounce published twice (identity notifications
+  and a configuration set on one topic) counts once, and a replay cannot bring back an entry the
+  user removed.
 - **Hard bounce** (`bounceType` `Permanent`): suppress each bounced recipient for the
   account (reason `bounce`) and record a `hard` event. A `Permanent` bounce with
   `bounceSubType` `OnAccountSuppressionList` is suppressed but not counted, because SES sent
