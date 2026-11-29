@@ -78,8 +78,8 @@ func TestSSOSettingsStore(t *testing.T) {
 		t.Fatalf("Save() error = %v", err)
 	}
 
-	// The end-to-end test build reads an issuer outside .test as unconfigured; one under
-	// .test loads in both builds.
+	// The end-to-end test and hosted builds read an issuer outside their own as unconfigured;
+	// one under .test loads in all but the hosted build.
 	got := NewStore(tmpDir).Load()
 	if taggedBuild && (got.Enabled || got.IssuerURL != "") || !taggedBuild && (!got.Enabled || got.IssuerURL != "https://auth.example.com" || got.ClientID != "kypost") {
 		t.Errorf("test build %v: unexpected loaded settings: %+v", taggedBuild, got)
@@ -88,8 +88,8 @@ func TestSSOSettingsStore(t *testing.T) {
 	if err := store.Save(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if got := NewStore(tmpDir).Load(); !got.Enabled || got.IssuerURL != "https://id.e2e.test" {
-		t.Errorf("a .test issuer did not load: %+v", got)
+	if got := NewStore(tmpDir).Load(); config.HostedBuild == (got.Enabled && got.IssuerURL == "https://id.e2e.test") {
+		t.Errorf("hosted build %v: a .test issuer: %+v", config.HostedBuild, got)
 	}
 }
 
@@ -102,7 +102,7 @@ func releaseOnly(t *testing.T) {
 		return
 	}
 	for _, issuer := range []string{"https://127.0.0.1:8443", "http://127.0.0.1:9000", "https://auth.example.com"} {
-		if err := ValidateIssuerURL(issuer, false); err == nil || !strings.Contains(err.Error(), ".test") {
+		if err, want := ValidateIssuerURL(issuer, false), config.CheckBuildIssuer(issuer); err == nil || want == nil || err.Error() != want.Error() {
 			t.Fatalf("the end-to-end test build accepted %s: %v", issuer, err)
 		}
 	}
@@ -368,11 +368,12 @@ func TestValidateIssuerURL(t *testing.T) {
 		{"empty is refused", "", false, true},
 		{"a query string is refused", "https://auth.example.com?x=1", false, true},
 		{"an https issuer under .test is fine", "https://id.e2e.test", false, false},
+		{"a hosted issuer is fine", "https://id.zentri.me", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateIssuerURL(tc.raw, tc.allowInsecure)
-			// The end-to-end test build also refuses every issuer outside .test.
-			wantErr := tc.wantErr || taggedBuild && config.CheckTestIssuer(tc.raw) != nil
+			// The end-to-end test and hosted builds also refuse every issuer outside their own.
+			wantErr := tc.wantErr || taggedBuild && config.CheckBuildIssuer(tc.raw) != nil
 			if (err != nil) != wantErr {
 				t.Errorf("ValidateIssuerURL(%q, %v) error = %v, wantErr = %v", tc.raw, tc.allowInsecure, err, wantErr)
 			}
