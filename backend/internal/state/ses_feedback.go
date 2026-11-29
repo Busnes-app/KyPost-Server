@@ -57,7 +57,9 @@ const (
 	SESHard      = "hard"
 	SESSoft      = "soft"
 	SESComplaint = "complaint"
-	SESListed    = "listed"
+	// SESComplaintUnattributed suppresses a possible complainant without counting it.
+	SESComplaintUnattributed = "complaint_unattributed"
+	SESListed                = "listed"
 )
 
 var (
@@ -225,7 +227,7 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 		return false, err
 	}
 	reason := "bounce"
-	if kind == SESComplaint {
+	if kind == SESComplaint || kind == SESComplaintUnattributed {
 		reason = "complaint"
 	}
 	if kind != SESSoft && address != "" {

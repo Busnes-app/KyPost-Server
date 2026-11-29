@@ -301,7 +301,7 @@ func (v *Verifier) Ours(n Notice) bool { return n.ConfigSet == v.configSet }
 
 // Event is one recipient's outcome in an SES notification.
 type Event struct {
-	Kind    string // state.SESHard, SESSoft, SESComplaint or SESListed
+	Kind    string // state SES event kind
 	Address string
 }
 
@@ -356,8 +356,16 @@ func ParseNotice(message string) (Notice, error) {
 			out.Events = append(out.Events, Event{Kind: kind, Address: r.EmailAddress})
 		}
 	case "Complaint":
+		// SES can list multiple candidates for one report. Suppress them, but
+		// do not treat candidates as distinct complainants for a breaker.
+		kind := "complaint"
+		if len(n.Complaint.ComplainedRecipients) != 1 {
+			kind = "complaint_unattributed"
+		}
 		for _, r := range n.Complaint.ComplainedRecipients {
-			out.Events = append(out.Events, Event{Kind: "complaint", Address: r.EmailAddress})
+			if address := strings.TrimSpace(r.EmailAddress); address != "" {
+				out.Events = append(out.Events, Event{Kind: kind, Address: address})
+			}
 		}
 	}
 	return out, nil
