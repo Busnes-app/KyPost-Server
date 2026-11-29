@@ -314,3 +314,21 @@ func TestSESLateFeedbackForPreLiftMailNotCounted(t *testing.T) {
 		t.Fatalf("late feedback on pre-lift mail re-paused the account: %v", err)
 	}
 }
+
+// A message sent in the same second as a lift belongs to the restarted rates.
+func TestSESSendInTheLiftSecondCounts(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	_ = s.RecordSESMessage(ctx, "old", "u", 100, sesNow)
+	bounces(t, s, "u", "old", SESHard, 3, sesNow)
+	if paused, _, _ := s.EvaluateSESPause(ctx, "u", sesNow); !paused {
+		t.Fatal("not paused")
+	}
+	if err := s.LiftSendPause(ctx, "u", "staff", sesNow+10); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.RecordSESMessage(ctx, "same-second", "u", 50, sesNow+10)
+	bounces(t, s, "u", "same-second", SESComplaint, 1, sesNow+11)
+	if err := s.SendRefusal(ctx, "u", []string{"x@example.org"}, sesNow+12); !errors.Is(err, ErrSendPaused) {
+		t.Fatalf("a complaint on mail sent in the lift's second did not count: %v", err)
+	}
+}

@@ -182,21 +182,23 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 // lift, hard bounces exceed 2% or complaints 0.1% of at least 50 recipients.
 // It reports whether this call paused the account and why.
 func (s *Store) EvaluateSESPause(ctx context.Context, userID string, now int64) (bool, string, error) {
-	since := now - sesWindow
+	since := now - sesWindow + 1 // inclusive below: the last 30 days
 	var lifted int64
 	err := s.db.QueryRowContext(ctx, `SELECT lifted_at FROM ses_pauses WHERE user_id=?`, userID).Scan(&lifted)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, "", err
 	}
+	// A send in the lift's own second counts on both sides (>=), never on neither.
 	since = max(since, lifted)
 	var sent, hard, complaints int
-	if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(recipients),0) FROM ses_messages WHERE user_id=? AND at>?`, userID, since).Scan(&sent); err != nil {
-		return false, "", err
-	}
-	// Feedback counts by its message's send time, like the recipients, so a late
-	// complaint about mail sent before a lift stays out of the restarted rates.
-	if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN e.kind='hard' THEN 1 ELSE 0 END),0), coalesce(sum(CASE WHEN e.kind='complaint' THEN 1 ELSE 0 END),0)
-		FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.at>?`, userID, userID, since).Scan(&hard, &complaints); err != nil {
+	// One statement, one snapshot: recipients and outcomes agree. Feedback counts
+	// by its message's send time, so a late complaint about pre-lift mail stays
+	// out of the restarted rates.
+	if err := s.db.QueryRowContext(ctx, `SELECT
+		(SELECT coalesce(sum(recipients),0) FROM ses_messages WHERE user_id=? AND at>=?),
+		(SELECT coalesce(sum(CASE WHEN e.kind='hard' THEN 1 ELSE 0 END),0) FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.at>=?),
+		(SELECT coalesce(sum(CASE WHEN e.kind='complaint' THEN 1 ELSE 0 END),0) FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.at>=?)`,
+		userID, since, userID, userID, since, userID, userID, since).Scan(&sent, &hard, &complaints); err != nil {
 		return false, "", err
 	}
 	if !SESPauseDue(sent, hard, complaints) {
