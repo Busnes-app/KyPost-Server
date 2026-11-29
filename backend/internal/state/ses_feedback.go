@@ -178,26 +178,25 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 	return true, tx.Commit()
 }
 
-// EvaluateSESPause pauses userID when, over the last 30 days or since the last
-// lift, hard bounces exceed 2% or complaints 0.1% of at least 50 recipients.
-// It reports whether this call paused the account and why.
+// EvaluateSESPause pauses userID when, over the last 30 days and since the
+// last lift, hard bounces exceed 2% or complaints 0.1% of at least 50
+// recipients. It reports whether this call paused the account and why.
 func (s *Store) EvaluateSESPause(ctx context.Context, userID string, now int64) (bool, string, error) {
-	since := now - sesWindow + 1 // inclusive below: the last 30 days
-	var lifted int64
-	err := s.db.QueryRowContext(ctx, `SELECT lifted_at FROM ses_pauses WHERE user_id=?`, userID).Scan(&lifted)
+	var lifts int64
+	err := s.db.QueryRowContext(ctx, `SELECT lifts FROM ses_pauses WHERE user_id=?`, userID).Scan(&lifts)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, "", err
 	}
-	// A send in the lift's own second counts on both sides (>=), never on neither.
-	since = max(since, lifted)
+	since := now - sesWindow
 	var sent, hard, complaints int
-	// One statement, one snapshot: recipients and outcomes agree. Feedback counts
-	// by its message's send time, so a late complaint about pre-lift mail stays
-	// out of the restarted rates.
+	// One statement, one snapshot: recipients and outcomes agree. Only messages
+	// still counted (sent since the last lift, LiftSendPause) take part, and
+	// feedback counts with its message, so a late complaint about pre-lift mail
+	// stays out of the restarted rates.
 	if err := s.db.QueryRowContext(ctx, `SELECT
-		(SELECT coalesce(sum(recipients),0) FROM ses_messages WHERE user_id=? AND at>=?),
-		(SELECT coalesce(sum(CASE WHEN e.kind='hard' THEN 1 ELSE 0 END),0) FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.at>=?),
-		(SELECT coalesce(sum(CASE WHEN e.kind='complaint' THEN 1 ELSE 0 END),0) FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.at>=?)`,
+		(SELECT coalesce(sum(recipients),0) FROM ses_messages WHERE user_id=? AND counted=1 AND at>?),
+		(SELECT coalesce(sum(CASE WHEN e.kind='hard' THEN 1 ELSE 0 END),0) FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.counted=1 AND m.at>?),
+		(SELECT coalesce(sum(CASE WHEN e.kind='complaint' THEN 1 ELSE 0 END),0) FROM ses_events e JOIN ses_messages m ON m.message_id=e.message_id WHERE e.user_id=? AND m.user_id=? AND m.counted=1 AND m.at>?)`,
 		userID, since, userID, userID, since, userID, userID, since).Scan(&sent, &hard, &complaints); err != nil {
 		return false, "", err
 	}
@@ -205,17 +204,17 @@ func (s *Store) EvaluateSESPause(ctx context.Context, userID string, now int64) 
 		return false, "", nil
 	}
 	reason := fmt.Sprintf("%d hard bounces and %d complaints in %d recipients", hard, complaints, sent)
-	paused, err := s.pauseSES(ctx, userID, lifted, now, reason)
+	paused, err := s.pauseSES(ctx, userID, lifts, now, reason)
 	return paused, reason, err
 }
 
 // pauseSES pauses userID unless it is already paused or was lifted after the
-// rates were read (lifted is the lifted_at they were counted from), so a
-// lift racing an evaluation is never undone by pre-lift totals.
-func (s *Store) pauseSES(ctx context.Context, userID string, lifted, now int64, reason string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO ses_pauses(user_id,paused,at,lifted_at,reason,lifted_by) VALUES(?,1,?,0,?,'')
+// rates were read (lifts is the lift count they were read under), so a lift
+// racing an evaluation is never undone by pre-lift totals.
+func (s *Store) pauseSES(ctx context.Context, userID string, lifts, now int64, reason string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `INSERT INTO ses_pauses(user_id,paused,at,lifted_at,lifts,reason,lifted_by) VALUES(?,1,?,0,0,?,'')
 		ON CONFLICT(user_id) DO UPDATE SET paused=1, at=excluded.at, reason=excluded.reason
-		WHERE ses_pauses.paused=0 AND ses_pauses.lifted_at=?`, userID, now, reason, lifted)
+		WHERE ses_pauses.paused=0 AND ses_pauses.lifts=?`, userID, now, reason, lifts)
 	if err != nil {
 		return false, err
 	}
@@ -327,14 +326,27 @@ func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 	return out, rows.Err()
 }
 
-// LiftSendPause unpauses userID; rates then count only what follows.
+// LiftSendPause unpauses userID. In the same transaction every message sent so
+// far stops counting, so the rates restart with what follows, ordered by the
+// database rather than by second-precision times.
 func (s *Store) LiftSendPause(ctx context.Context, userID, by string, now int64) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE ses_pauses SET paused=0, lifted_at=?, lifted_by=? WHERE user_id=? AND paused=1`, now, by, userID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 1 {
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE ses_pauses SET paused=0, lifted_at=?, lifted_by=?, lifts=lifts+1 WHERE user_id=? AND paused=1`, now, by, userID)
+	if err != nil {
 		return err
 	}
-	return ErrNotPaused
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		if err == nil {
+			err = ErrNotPaused
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE ses_messages SET counted=0 WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -60,7 +60,7 @@ CREATE INDEX IF NOT EXISTS scheduled_sends_due ON scheduled_sends(status, send_a
 CREATE INDEX IF NOT EXISTS scheduled_sends_user ON scheduled_sends(user_id, status);
 CREATE TABLE IF NOT EXISTS send_ledger (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, at BIGINT NOT NULL, recipients BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS send_ledger_user ON send_ledger(user_id, at);
-CREATE TABLE IF NOT EXISTS ses_messages (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, at BIGINT NOT NULL, recipients BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS ses_messages (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, at BIGINT NOT NULL, recipients BIGINT NOT NULL, counted BIGINT NOT NULL DEFAULT 1);
 CREATE INDEX IF NOT EXISTS ses_messages_user ON ses_messages(user_id, at);
 CREATE INDEX IF NOT EXISTS ses_messages_at ON ses_messages(at);
 CREATE TABLE IF NOT EXISTS ses_events (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, message_id TEXT NOT NULL, kind TEXT NOT NULL, at BIGINT NOT NULL);
@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS ses_suppressions (
 CREATE TABLE IF NOT EXISTS ses_pending (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, kind TEXT NOT NULL, address TEXT NOT NULL, at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS ses_pending_message ON ses_pending(message_id);
 CREATE TABLE IF NOT EXISTS ses_pauses (
- user_id TEXT PRIMARY KEY, paused BIGINT NOT NULL, at BIGINT NOT NULL, lifted_at BIGINT NOT NULL, reason TEXT NOT NULL,
+ user_id TEXT PRIMARY KEY, paused BIGINT NOT NULL, at BIGINT NOT NULL, lifted_at BIGINT NOT NULL, lifts BIGINT NOT NULL DEFAULT 0, reason TEXT NOT NULL,
  lifted_by TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS snoozes (
  message_id TEXT PRIMARY KEY, wake_at BIGINT NOT NULL, inbox_id TEXT NOT NULL DEFAULT '', woken_at BIGINT NOT NULL DEFAULT 0);

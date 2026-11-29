@@ -259,7 +259,8 @@ CREATE TABLE IF NOT EXISTS ses_messages (
 	message_id TEXT PRIMARY KEY,
 	user_id    TEXT NOT NULL,
 	at         INTEGER NOT NULL,
-	recipients INTEGER NOT NULL
+	recipients INTEGER NOT NULL,
+	counted    INTEGER NOT NULL DEFAULT 1 -- 0 once a staff lift restarts the rates
 );
 CREATE INDEX IF NOT EXISTS ses_messages_user ON ses_messages(user_id, at);
 CREATE INDEX IF NOT EXISTS ses_messages_at ON ses_messages(at);
@@ -291,6 +292,7 @@ CREATE TABLE IF NOT EXISTS ses_pauses (
 	paused    INTEGER NOT NULL,
 	at        INTEGER NOT NULL,
 	lifted_at INTEGER NOT NULL,
+	lifts     INTEGER NOT NULL DEFAULT 0,
 	reason    TEXT NOT NULL,
 	lifted_by TEXT NOT NULL
 );
