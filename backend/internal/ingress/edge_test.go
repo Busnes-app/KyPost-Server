@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"path/filepath"
@@ -70,6 +71,24 @@ func TestEdgeSealStoresOnlyCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	sealed := map[string]Copy{"alice": {Raw: alice, Kind: CopyOwner, Members: []string{"member-a"}}, "bob": {Raw: reverse(raw), Kind: CopyOrg}}
+	var walStart string
+	if s.postgres {
+		// Other test packages share this cluster and can force WAL recycling with DROP DATABASE.
+		walConn, err := s.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = walConn.Close() })
+		slot := "edge_seal_" + hex.EncodeToString(nonce)
+		if err := walConn.QueryRowContext(ctx, "SELECT lsn::text FROM pg_create_physical_replication_slot(?, true, true)", slot).Scan(&walStart); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := walConn.ExecContext(ctx, "SELECT pg_drop_replication_slot(?)", slot); err != nil {
+				t.Errorf("drop WAL retention slot: %v", err)
+			}
+		})
+	}
 	// The received bytes as a copy, a missing copy or a foreign mailbox's: refused, and
 	// nothing is written.
 	for _, bad := range []map[string]Copy{
@@ -105,7 +124,7 @@ func TestEdgeSealStoresOnlyCopies(t *testing.T) {
 	if held, err := s.HeldBytesByMailbox(ctx); err != nil || held["bob"] != int64(len(sealed["bob"].Raw)) {
 		t.Fatalf("held by mailbox %v %v", held, err)
 	}
-	noMarker(t, s, root, marker)
+	noMarker(t, s, root, marker, walStart)
 
 	stores := map[string]*mailbox.Store{}
 	done := map[string]Done{}
@@ -139,9 +158,8 @@ func TestEdgeSealStoresOnlyCopies(t *testing.T) {
 	}
 }
 
-// noMarker fails when marker is in the buffer: SQLite files, or on PostgreSQL every
-// kypost_ingress row and every WAL segment.
-func noMarker(t *testing.T, s *Store, root, marker string) {
+// noMarker checks the SQLite files or the PostgreSQL spool tables and retained WAL.
+func noMarker(t *testing.T, s *Store, root, marker, walStart string) {
 	t.Helper()
 	if !s.postgres {
 		dirHasNo(t, root, marker)
@@ -154,33 +172,30 @@ func noMarker(t *testing.T, s *Store, root, marker string) {
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM sealed WHERE position(convert_to(?, 'UTF8') in raw) > 0", marker).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("%d copies hold the plaintext: %v", n, err)
 	}
-	// The WAL is the whole cluster's; reading it needs the throwaway test superuser.
-	db := s.db
-	if _, err := db.Exec("SELECT pg_switch_wal()"); err != nil {
-		t.Skipf("WAL not readable by the test role: %v", err)
-	}
-	rows, err := db.Query("SELECT name FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'")
-	if err != nil {
+	var walEnd string
+	if err := s.db.QueryRow("SELECT pg_switch_wal()::text").Scan(&walEnd); err != nil {
 		t.Fatal(err)
 	}
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			t.Fatal(err)
-		}
-		names = append(names, name)
+	// Exercise the recycling boundary even when no other package happens to checkpoint.
+	if _, err := s.db.Exec("CHECKPOINT"); err != nil {
+		t.Fatal(err)
 	}
-	if err := rows.Close(); err != nil || len(names) == 0 {
-		t.Fatalf("no WAL segments: %v", err)
+	// Derive the filenames: a directory listing could silently omit a missing segment.
+	// pg_walfile_name maps an exact boundary to the previous file, so start one byte in.
+	var found string
+	err := s.db.QueryRow(`WITH bounds AS (
+		SELECT ?::pg_lsn AS lo, ?::pg_lsn AS hi, pg_size_bytes(current_setting('wal_segment_size')) AS step
+	), segments AS (
+		SELECT pg_walfile_name(lo + n) AS name FROM bounds, generate_series(1, (hi - lo)::bigint, step) AS g(n)
+		UNION SELECT pg_walfile_name(hi) FROM bounds
+	)
+	SELECT name FROM segments
+	WHERE position(convert_to(?, 'UTF8') in pg_read_binary_file('pg_wal/' || name)) > 0
+	LIMIT 1`, walStart, walEnd, marker).Scan(&found)
+	if err == nil {
+		t.Fatalf("plaintext in WAL segment %s", found)
 	}
-	for _, name := range names {
-		var found bool
-		if err := db.QueryRow("SELECT position(convert_to(?, 'UTF8') in pg_read_binary_file('pg_wal/' || ?)) > 0", marker, name).Scan(&found); err != nil {
-			t.Fatal(err)
-		}
-		if found {
-			t.Fatalf("plaintext in WAL segment %s", name)
-		}
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
 	}
 }

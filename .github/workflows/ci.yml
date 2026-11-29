@@ -158,7 +158,8 @@ jobs:
 
   backend-other:
     name: ci-backend-other
-    needs: [backend-checks, backend-other-test]
+    # The merge queue requires this check, not the standalone PostgreSQL aggregate.
+    needs: [backend-checks, backend-other-test, backend-postgres]
     if: (always()) && github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -270,7 +271,7 @@ jobs:
           test "$(grep -cE "$LISTED" "$RUNNER_TEMP/all")" = 4
           xargs go test -race -count=1 -timeout=20m < "$RUNNER_TEMP/mine"
 
-  # The required name; green only when every Postgres leg passed.
+  # The PostgreSQL matrix aggregate, also checked directly by the release workflows.
   backend-postgres:
     name: ci-backend-postgres
     needs: [backend-postgres-test]
