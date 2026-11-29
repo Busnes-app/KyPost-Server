@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"sync/atomic"
 
@@ -19,8 +20,9 @@ import (
 
 // Copy is one bound mailbox's sealed copy of an edge-sealed delivery.
 type Copy struct {
-	Raw  []byte
-	Kind string // CopyOwner or CopyOrg
+	Raw     []byte
+	Kind    string // CopyOwner or CopyOrg
+	Members []string
 }
 
 const (
@@ -31,7 +33,7 @@ const (
 	CopyOrg = "org"
 )
 
-const sealedSchema = `CREATE TABLE IF NOT EXISTS sealed (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, raw BLOB NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('owner','org')), PRIMARY KEY(gateway,id,mailbox), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);`
+const sealedSchema = `CREATE TABLE IF NOT EXISTS sealed (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, raw BLOB NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('owner','org')), members TEXT NOT NULL DEFAULT 'null', PRIMARY KEY(gateway,id,mailbox), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);`
 
 // CopyAAD binds a CopyOrg ciphertext to its delivery and mailbox.
 func CopyAAD(gateway, id, mailbox string) []byte {
@@ -110,6 +112,9 @@ func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, ra
 		if !bound[m] || len(c.Raw) == 0 || bytes.Equal(c.Raw, raw) || c.Kind != CopyOwner && c.Kind != CopyOrg {
 			return ErrConflict
 		}
+		if c.Kind == CopyOrg && len(c.Members) != 0 {
+			return ErrConflict
+		}
 		if int64(len(c.Raw)) > 2*s.limits.MessageBytes {
 			return ErrCapacity
 		}
@@ -122,7 +127,11 @@ func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, ra
 		return err
 	}
 	for m, c := range copies {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO sealed VALUES(?,?,?,?,?)", gateway, id, m, c.Raw, c.Kind); err != nil {
+		members, err := json.Marshal(c.Members)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO sealed(gateway,id,mailbox,raw,kind,members) VALUES(?,?,?,?,?,?)", gateway, id, m, c.Raw, c.Kind, string(members)); err != nil {
 			return err
 		}
 	}
@@ -133,16 +142,19 @@ func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, ra
 }
 
 func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string]Copy, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT mailbox,raw,kind FROM sealed WHERE gateway=? AND id=?", gateway, id)
+	rows, err := tx.QueryContext(ctx, "SELECT mailbox,raw,kind,members FROM sealed WHERE gateway=? AND id=?", gateway, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var copies map[string]Copy
 	for rows.Next() {
-		var m string
+		var m, members string
 		var c Copy
-		if err := rows.Scan(&m, &c.Raw, &c.Kind); err != nil {
+		if err := rows.Scan(&m, &c.Raw, &c.Kind, &members); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(members), &c.Members); err != nil {
 			return nil, err
 		}
 		if copies == nil {
@@ -205,7 +217,7 @@ func (d Delivery) importInto(ctx context.Context, store *mailbox.Store, receipt 
 		return err
 	}
 	if presealed {
-		_, err = store.ImportSealed(ctx, receipt, raw, d.Digest)
+		_, err = store.ImportSealed(ctx, receipt, raw, d.Digest, d.Copies[store.Owner().Mailbox].Members)
 	} else {
 		_, err = store.Import(ctx, receipt, bytes.NewReader(raw))
 	}
@@ -217,9 +229,24 @@ func (d Delivery) importInto(ctx context.Context, store *mailbox.Store, receipt 
 // skips the writer lock when it exists.
 func migrateSealed(db *sql.DB) error {
 	var n int
-	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sealed'").Scan(&n); err != nil || n == 1 {
+	if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('sealed') WHERE name='members'").Scan(&n); err != nil || n == 1 {
 		return err
 	}
-	_, err := db.Exec(sealedSchema)
-	return err
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(sealedSchema); err != nil {
+		return err
+	}
+	if err := tx.QueryRow("SELECT COUNT(*) FROM pragma_table_info('sealed') WHERE name='members'").Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.Exec("ALTER TABLE sealed ADD COLUMN members TEXT NOT NULL DEFAULT 'null'"); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

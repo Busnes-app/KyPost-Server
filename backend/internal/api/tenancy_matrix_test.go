@@ -85,7 +85,7 @@ func crossOrgRoutes(t *testing.T) []crossOrgRoute {
 		r := crossOrgRoute{method: method, pattern: path}
 		ast.Inspect(call.Args[1], func(n ast.Node) bool {
 			if s, ok := n.(*ast.SelectorExpr); ok {
-				r.mailbox = r.mailbox || s.Sel.Name == "withMailbox"
+				r.mailbox = r.mailbox || s.Sel.Name == "withMailbox" || s.Sel.Name == "withMailboxRead"
 				r.admin = r.admin || adminRouteClasses[s.Sel.Name] != "" || s.Sel.Name == "withAdmin"
 				r.class = cmp.Or(r.class, adminRouteClasses[s.Sel.Name])
 			}

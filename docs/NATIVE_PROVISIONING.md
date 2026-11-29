@@ -508,6 +508,10 @@ KyIdentity primary ([spec](NATIVE_ADDRESSING_V2.md#mailbox-storage)).
   owner's primary, `state` `active` or `disabled` (the administrator's choice)
   and `source` once prepared. Its primary address is an address record of kind
   `primary` in that mailbox. Primary mailbox IDs stay equal to user IDs.
+- **Shared reads (multi mode).** Administrators can grant native accounts in the
+  same org membership of an extra mailbox. Members see only messages the seal
+  encrypted to them; they cannot change, send from or export the mailbox. Removal
+  stops server access on the next request. See [mailbox selection](PLATFORM_BASELINE.md#native-mailbox-selection-additive).
 - **Storage.** `$STATE/mailboxes/<mailboxID>/` with `native-mailbox.json`,
   `mailbox/mailbox.db` and a mail-only `state.db` (processed, decisions,
   checkpoint, deferrals; never devices, pairing, subscribers or

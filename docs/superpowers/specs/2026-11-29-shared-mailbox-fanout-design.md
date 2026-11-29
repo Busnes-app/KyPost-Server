@@ -109,10 +109,11 @@ a re-grant.
 The fan-out core, the membership store, the admin routes and the tests ship here (see "As
 built"). These are still to do before shared mailboxes are usable by members, and are the next PR:
 
-1. **Member access.** `admitMailbox` admits only the owner today. A member must be admitted to the
-   mailbox (`X-KyPost-Mailbox`) with the owner's storage, under the same org gate, and appear in
-   `GET /api/mailboxes`. Until then, a member's key is in every new message, but only the owner
-   can open the mailbox. Nothing is less private than before.
+1. **Member access (built in the follow-up).** `GET /api/mailboxes` lists an active membership
+   as `shared`. Dedicated reads using `X-KyPost-Mailbox` check both native accounts, same-org
+   membership and a durable grant written only for recipients actually included by the seal.
+   Owners' routes and permissions are unchanged. Existing ciphertext with no grant stays
+   owner-only until a backlog grant is built; replacement of ciphertext invalidates old grants.
 2. **Backlog grant and "re-encrypt for current members"** in the web client, reusing the
    key-rotation re-encryption flow (`frontend/src/api/pgpReencrypt.ts`) with the current members'
    keys, which a member route returns.
@@ -146,4 +147,4 @@ built"). These are still to do before shared mailboxes are usable by members, an
   takes further keys.
 - `app`: `mailboxMembers(tenancyDB)` passed to both seal installs (nil in single mode).
 - `api/shared_mailbox_handlers.go`: the two routes.
-- Left: items 1–4 above.
+- With the member-read follow-up: item 1 is built; items 2–4 remain.

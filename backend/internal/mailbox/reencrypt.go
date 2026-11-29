@@ -181,6 +181,9 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 	if affected != 1 {
 		return 0, imapadapter.ErrMessageNotFound
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM shared_reads WHERE message_id=?", uid); err != nil {
+		return 0, err
+	}
 	if err := pending.name(ctx, tx, int64(uid)); err != nil {
 		return 0, err
 	}

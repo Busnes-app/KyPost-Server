@@ -976,12 +976,12 @@ func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte
 	copies := map[string]ingress.Copy{}
 	var size int64
 	for m, a := range current {
-		encrypted, sealed, release, err := mailbox.SealFor(ctx, a.Owner, raw)
+		encrypted, sealed, members, release, err := mailbox.SealFor(ctx, a.Owner, raw)
 		release()
 		if err != nil {
 			return nil, err
 		}
-		c := ingress.Copy{Raw: sealed, Kind: ingress.CopyOwner}
+		c := ingress.Copy{Raw: sealed, Kind: ingress.CopyOwner, Members: members}
 		if !encrypted {
 			org, err := tenancy.SubjectOrg(ctx, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
 			if err != nil {

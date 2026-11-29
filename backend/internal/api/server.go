@@ -856,9 +856,9 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/import/imap", s.withMailAuth(withActionDigest(s.handleIMAPImportStart)))
 	mux.HandleFunc("POST /api/import/imap/{token}/folders", s.withMailAuth(s.handleIMAPImportFolders))
 	mux.HandleFunc("POST /api/import/imap/{token}/start", s.withMailAuth(s.handleIMAPImportRun))
-	mux.HandleFunc("GET /api/inbox", s.withMailAuth(s.withMailbox(s.handleInbox)))
+	mux.HandleFunc("GET /api/inbox", s.withMailAuth(s.withMailboxRead(s.handleInbox)))
 	mux.HandleFunc("GET /api/inbox/conversations", s.withMailAuth(s.withMailbox(s.handleInboxConversations)))
-	mux.HandleFunc("GET /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
+	mux.HandleFunc("GET /api/inbox/folders", s.withMailAuth(s.withMailboxRead(s.handleInboxFolders)))
 	mux.HandleFunc("POST /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
 	mux.HandleFunc("PUT /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
 	mux.HandleFunc("DELETE /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
@@ -879,8 +879,8 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mail/send-pgp", withUploadDeadline(s.withMailAuth(s.withMailbox(s.handleMailSendPGP))))
 	// Read path for end-to-end keys: lazy per-message ciphertext fetch, since
 	// the inbox DTO cannot carry it. See pgp_client_read.go.
-	mux.HandleFunc("GET /api/mail/body", s.withMailAuth(s.withMailbox(s.handleMailBody)))
-	mux.HandleFunc("GET /api/mail/pgp-payload", s.withMailAuth(s.withMailbox(s.handlePGPPayload)))
+	mux.HandleFunc("GET /api/mail/body", s.withMailAuth(s.withMailboxRead(s.handleMailBody)))
+	mux.HandleFunc("GET /api/mail/pgp-payload", s.withMailAuth(s.withMailboxRead(s.handlePGPPayload)))
 	// Archive re-encryption (Spec A P6): client-driven v4 -> v6 ciphertext replacement.
 	mux.HandleFunc("GET /api/mail/pgp-reencrypt/candidates", s.withMailAuth(s.withMailbox(s.handlePGPReencryptCandidates)))
 	mux.HandleFunc("GET /api/mail/pgp-reencrypt/raw", s.withMailAuth(s.withMailbox(s.handlePGPReencryptRaw)))

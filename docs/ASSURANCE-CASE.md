@@ -14,8 +14,8 @@ KyPost is a self-hosted mail client and, opt-in, a mail host. Its security requi
 1. **Only the right person signs in as an account.** Passwords, second factors, sessions and
    agent tokens cannot be guessed, replayed or forged, and the server never holds a user's
    password.
-2. **A user reaches only their own mail and settings**, and only an administrator reaches
-   administration.
+2. **A user reaches only their own mail and settings**, plus read-only access to shared mail
+   sealed to them in their own org. Only an administrator reaches administration.
 3. **Hostile mail stays inert.** Mail HTML, MIME, vCards and OpenPGP packets come from strangers
    and must not run script in the app, read the session or reach the server's network.
 4. **End-to-end encrypted mail stays end to end.** A client-protected PGP private key is wrapped
@@ -111,7 +111,10 @@ Out of scope: an attacker who already runs code in the container or holds both t
   proxy is named. SMTP submission without STARTTLS is refused unless `ALLOW_INSECURE_SMTP=true`.
   Private addresses behind user-supplied hosts are refused unless allow-listed.
 - **Complete mediation.** Authorization is checked on every request, so a deactivation or
-  demotion takes effect on the next request, not at the next sign-in.
+  demotion takes effect on the next request, not at the next sign-in. Shared mailbox reads
+  recheck current native authority for both accounts, same-org membership and the seal's
+  per-message grant (`backend/internal/api/shared_mailbox_read.go`,
+  `backend/internal/mailbox/shared_read.go`). Owner actions do not accept member authority.
 - **Economy of mechanism.** One container, the standard library for HTTP and crypto primitives,
   twenty direct Go modules, four of them `golang.org/x` (`backend/go.mod`).
 - **Separation of privilege.** TOTP, recovery codes and push approval as second factors;

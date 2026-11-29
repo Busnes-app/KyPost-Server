@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, ad
 CREATE TABLE IF NOT EXISTS archived (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, recipients TEXT NOT NULL, archived_at BIGINT NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN ('imported','released','discarded','partially_released')), PRIMARY KEY(gateway,id));
 CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);
 CREATE INDEX IF NOT EXISTS imported ON deliveries(gateway,id) WHERE state='imported';
-CREATE TABLE IF NOT EXISTS sealed (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, raw BYTEA NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('owner','org')), PRIMARY KEY(gateway,id,mailbox), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS sealed (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, raw BYTEA NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('owner','org')), members TEXT NOT NULL DEFAULT 'null', PRIMARY KEY(gateway,id,mailbox), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
+ALTER TABLE sealed ADD COLUMN IF NOT EXISTS members TEXT NOT NULL DEFAULT 'null';
 `
 
 // Kind is the catalog kind of an ingress.db.

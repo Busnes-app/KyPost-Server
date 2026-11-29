@@ -442,8 +442,11 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   recipients (all v4 if their key versions differ). A new member gets future mail. A removed
   member is left out of future mail, but mail they could already read stays readable to them;
   no re-encryption can take that back. Members without a key are left out until they have one
-  and the backlog is re-granted. Still to come: members opening the mailbox, the client-side
-  backlog grant and "re-encrypt for current members", and the backlog sweep fanning out
+  and the backlog is re-granted. Current members can list and fetch only the ciphertext
+  the seal recorded for them; removal stops server access on the next request but does not
+  revoke copies they already have. Earlier mail, keyless copies and sender-encrypted mail
+  left unchanged by the seal have no grant. Still to come: the client-side backlog grant
+  and "re-encrypt for current members", and the backlog sweep fanning out
   ([design](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md)).
 - **Too large to encrypt.** OpenPGP armor grows a message by about a third, so a
   message near the 25 MiB limit can fit when received but not once sealed. Such a

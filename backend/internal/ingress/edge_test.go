@@ -61,15 +61,20 @@ func TestEdgeSealStoresOnlyCopies(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	alice, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
+	member, err := pgpmailtest.GenerateIdentity("Member", "member@example.test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed := map[string]Copy{"alice": {Raw: alice, Kind: CopyOwner}, "bob": {Raw: reverse(raw), Kind: CopyOrg}}
+	alice, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey, member.ArmoredPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := map[string]Copy{"alice": {Raw: alice, Kind: CopyOwner, Members: []string{"member-a"}}, "bob": {Raw: reverse(raw), Kind: CopyOrg}}
 	// The received bytes as a copy, a missing copy or a foreign mailbox's: refused, and
 	// nothing is written.
 	for _, bad := range []map[string]Copy{
 		{"alice": sealed["alice"], "bob": {Raw: raw, Kind: CopyOrg}},
+		{"alice": sealed["alice"], "bob": {Raw: reverse(raw), Kind: CopyOrg, Members: []string{"member-a"}}},
 		{"alice": sealed["alice"]},
 		{"alice": sealed["alice"], "carol": sealed["bob"]},
 	} {
@@ -117,6 +122,9 @@ func TestEdgeSealStoresOnlyCopies(t *testing.T) {
 	}
 	if got, err := stores["alice"].Raw(ctx, "INBOX", list[0].ID); err != nil || !bytes.Equal(got, alice) {
 		t.Fatalf("alice's copy was not stored byte for byte: %v", err)
+	}
+	if got, err := stores["alice"].RawShared(ctx, "member-a", "INBOX", list[0].ID); err != nil || !bytes.Equal(got, alice) {
+		t.Fatalf("member's grant did not survive edge spool and mailbox import: %v", err)
 	}
 	// Bob is keyless and no seal is installed: his copy opened to the received bytes.
 	if list, err = stores["bob"].List(ctx, "INBOX", 0, 10); err != nil || len(list) != 1 || list[0].Subject != marker {

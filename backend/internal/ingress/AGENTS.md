@@ -34,6 +34,8 @@ All files in this package. Opt-in app receiving commands and daemon import selec
 - **Edge sealing (multi mode, [design](../../../docs/superpowers/specs/2026-11-29-edge-seal-design.md)).** `AcceptSealed` is `Accept` for the multi-mode edge: it writes only the caller's presealed copies to `sealed` (`CopyOwner`, OpenPGP to the owner's key, imported byte for byte through `mailbox.ImportSealed`; `CopyOrg`, the received bytes under the org data key bound by `CopyAAD`, opened at import by the process's `InstallOrgOpener` and checked against the digest). `deliveries.raw` stays NULL and `digest` is the received bytes', so replays, tombstones and receipts match as for `Accept`; a copy equal to the received bytes is refused. Copies cascade with their delivery; `Complete` and `PurgeMailboxes` delete a mailbox's copy with its binding. Payload admission, `HeldBytes`, `HeldBytesByMailbox` and `ListQuarantined` count copy bytes. The SQLite spool gains the empty table on open (`migrateSealed`) so its PostgreSQL copy matches. `TestEdgeSealStoresOnlyCopies` scans the files, or on PostgreSQL the rows and every WAL segment, for the plaintext.
 - Raw mail of pending and quarantined deliveries, envelope metadata and local database backups may contain plaintext, except edge-sealed deliveries. Do not claim end-to-end confidentiality or write correspondence to application logs.
 
+- `CopyOwner` carries member grants through the buffer to the mailbox with its ciphertext. `CopyOrg` carries none.
+
 ## Work Guidance
 
 - Reuse installed SQLite and fsutil; preserve raw bytes without MIME reconstruction.

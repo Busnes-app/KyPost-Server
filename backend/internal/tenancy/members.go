@@ -48,3 +48,27 @@ func SetMailboxMembers(ctx context.Context, db *sql.DB, mailbox string, members 
 	_, err = db.ExecContext(ctx, `INSERT INTO mailbox_members(mailbox, members) VALUES(?, ?) ON CONFLICT(mailbox) DO UPDATE SET members = excluded.members`, mailbox, string(list))
 	return err
 }
+
+// SharedMailboxCandidates locates lists that could contain userID. Callers must perform
+// exact membership and org admission before using a result.
+func SharedMailboxCandidates(ctx context.Context, db *sql.DB, userID string) ([]string, error) {
+	match, err := json.Marshal(userID)
+	if err != nil {
+		return nil, err
+	}
+	// ponytail: scan the small lists; normalize to an indexed reverse lookup if measured.
+	rows, err := db.QueryContext(ctx, "SELECT mailbox FROM mailbox_members WHERE members LIKE ? ORDER BY mailbox", "%"+string(match)+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var mailbox string
+		if err := rows.Scan(&mailbox); err != nil {
+			return nil, err
+		}
+		out = append(out, mailbox)
+	}
+	return out, rows.Err()
+}
