@@ -289,12 +289,6 @@ func (r sesRule) due(recipients, hard, complaints, complainants int) bool {
 		complainants >= 2 && complaints*1000 > r.complaintPerMille*recipients)
 }
 
-// SESPauseDue is the account rule: at least 50 recipients, and hard bounces
-// above 2%, or complaints above 0.1% from at least two distinct recipients.
-func SESPauseDue(recipients, hard, complaints, complainants int) bool {
-	return sesAccountRule.due(recipients, hard, complaints, complainants)
-}
-
 // SendRefusal is ErrSendPaused when the account, its org (orgID, "" for
 // none) or the cell is paused, a *SuppressedError naming every suppressed
 // recipient, or nil. It applies the breakers first, so feedback that crosses

@@ -9,6 +9,12 @@ import (
 
 const sesNow = int64(10_000_000)
 
+// SESPauseDue is the account rule: at least 50 recipients, and hard bounces
+// above 2%, or complaints above 0.1% from at least two distinct recipients.
+func SESPauseDue(recipients, hard, complaints, complainants int) bool {
+	return sesAccountRule.due(recipients, hard, complaints, complainants)
+}
+
 func TestSESPauseDue(t *testing.T) {
 	for _, c := range []struct {
 		recipients, hard, complaints, complainants int
