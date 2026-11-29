@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -36,7 +37,7 @@ func (s *Server) handleSESNotification(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid notification", http.StatusBadRequest)
 		return
 	}
-	m, err := s.sesVerifier.Verify(r.Context(), body)
+	m, err := s.sesVerifier.VerifySNS(r.Context(), body)
 	switch {
 	case errors.Is(err, sesfeedback.ErrSignature):
 		s.logger.Warn("sns message refused", "task_id", "ses-feedback", "result", "bad_signature")
@@ -127,7 +128,7 @@ func (s *Server) handleOwnSuppressionRemove(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	ac, _ := authFromContext(r)
-	s.removeSuppression(w, r, ac.UserID, false)
+	s.removeSuppression(w, r, ac.UserID, r.PathValue("address"), false)
 }
 
 // handleUserSuppressionRemove is staff removing any entry, complaints included.
@@ -135,18 +136,25 @@ func (s *Server) handleUserSuppressionRemove(w http.ResponseWriter, r *http.Requ
 	if s.sesOff(w) {
 		return
 	}
+	var body struct {
+		Address string `json:"address"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Address == "" { // bounded by withActionDigest
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
 	id := r.PathValue("id")
 	if err := s.staffTarget(r, id); err != nil {
 		writeUserStoreError(w, err)
 		return
 	}
-	s.removeSuppression(w, r, id, true)
+	s.removeSuppression(w, r, id, body.Address, true)
 }
 
-func (s *Server) removeSuppression(w http.ResponseWriter, r *http.Request, userID string, staff bool) {
+func (s *Server) removeSuppression(w http.ResponseWriter, r *http.Request, userID, address string, staff bool) {
 	ac, _ := authFromContext(r)
 	result := "removed"
-	err := s.globalStore.RemoveSuppression(r.Context(), userID, r.PathValue("address"), staff)
+	err := s.globalStore.RemoveSuppression(r.Context(), userID, address, staff)
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})

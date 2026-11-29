@@ -126,9 +126,9 @@ func (v *Verifier) allowedURL(raw string) bool {
 	return err == nil && u.Scheme == "https" && u.Host == v.host && u.User == nil && u.Opaque == ""
 }
 
-// Verify parses body and returns it only if it is a fresh, correctly signed
+// VerifySNS parses body and returns it only if it is a fresh, correctly signed
 // message of the allowlisted topic.
-func (v *Verifier) Verify(ctx context.Context, body []byte) (Message, error) {
+func (v *Verifier) VerifySNS(ctx context.Context, body []byte) (Message, error) {
 	var m Message
 	if len(body) > MaxBody || json.Unmarshal(body, &m) != nil {
 		return Message{}, ErrMessage
@@ -222,7 +222,7 @@ func (v *Verifier) cert(ctx context.Context, u string) (*x509.Certificate, error
 	return c, nil
 }
 
-// Confirm completes a verified SubscriptionConfirmation, which Verify only
+// Confirm completes a verified SubscriptionConfirmation, which VerifySNS only
 // returns for the allowlisted topic and a SubscribeURL on its SNS host.
 func (v *Verifier) Confirm(ctx context.Context, m Message) error {
 	if m.Type != "SubscriptionConfirmation" || !v.allowedURL(m.SubscribeURL) {

@@ -263,11 +263,12 @@ func TestSESNotificationPausesAndStaffLift(t *testing.T) {
 	}
 	// Staff remove a complaint entry the user cannot (also step-up).
 	_, _ = srv.globalStore.RecordSESEvent(ctx, "n:c", member.ID, state.SESComplaint, "angry@example.org", time.Now().Unix())
-	remove := "/api/users/" + member.ID + "/suppressions/angry@example.org"
-	if rec := call(http.MethodDelete, remove, map[string]any{}); rec.Code != http.StatusForbidden {
+	remove := "/api/users/" + member.ID + "/suppressions/remove"
+	if rec := call(http.MethodPost, remove, map[string]any{"address": "angry@example.org"}); rec.Code != http.StatusForbidden {
 		t.Fatalf("staff removal without step-up: %d", rec.Code)
 	}
-	if rec := call(http.MethodDelete, remove, stepUp); rec.Code != http.StatusOK {
+	stepUp["address"] = "angry@example.org"
+	if rec := call(http.MethodPost, remove, stepUp); rec.Code != http.StatusOK {
 		t.Fatalf("staff removal: %d %s", rec.Code, rec.Body)
 	}
 }

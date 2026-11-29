@@ -814,7 +814,7 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/users/{id}/key-setup", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserKeySetup))))
 	mux.HandleFunc("PUT /api/users/{id}/send-quota", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserSendQuota))))
 	mux.HandleFunc("POST /api/users/{id}/send-pause/lift", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleSendPauseLift))))
-	mux.HandleFunc("DELETE /api/users/{id}/suppressions/{address}", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserSuppressionRemove))))
+	mux.HandleFunc("POST /api/users/{id}/suppressions/remove", s.withOrgAdmin(withActionDigest(s.withAdminStepUp(s.handleUserSuppressionRemove))))
 	mux.HandleFunc("GET /api/admin/send-pauses", s.withPlatformAdmin(s.handleSendPauses))
 	mux.HandleFunc("GET /api/send/suppressions", s.withAuth(s.handleOwnSuppressions))
 	mux.HandleFunc("DELETE /api/send/suppressions/{address}", s.withAuth(s.withSameOrigin(s.handleOwnSuppressionRemove)))

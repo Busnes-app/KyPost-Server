@@ -96,14 +96,14 @@ func notification(message string) map[string]string {
 
 func TestVerifyAcceptsSignedNotification(t *testing.T) {
 	s := newSigner(t)
-	m, err := s.v.Verify(context.Background(), s.sign(t, notification(`{"notificationType":"Bounce"}`)))
+	m, err := s.v.VerifySNS(context.Background(), s.sign(t, notification(`{"notificationType":"Bounce"}`)))
 	if err != nil || m.MessageID != "sns-1" {
 		t.Fatalf("good notification: %+v %v", m, err)
 	}
 	// Cached: a second message does not fetch the certificate again.
 	n := notification("two")
 	n["Subject"] = "Amazon SES Email Event Notification"
-	if _, err := s.v.Verify(context.Background(), s.sign(t, n)); err != nil || len(s.fetched) != 1 {
+	if _, err := s.v.VerifySNS(context.Background(), s.sign(t, n)); err != nil || len(s.fetched) != 1 {
 		t.Fatalf("second notification: %v, fetched %v", err, s.fetched)
 	}
 }
@@ -114,11 +114,11 @@ func TestVerifyRefusesBadSignature(t *testing.T) {
 	_ = json.Unmarshal(s.sign(t, notification("original")), &m)
 	m["Message"] = "tampered"
 	raw, _ := json.Marshal(m)
-	if _, err := s.v.Verify(context.Background(), raw); !errors.Is(err, ErrSignature) {
+	if _, err := s.v.VerifySNS(context.Background(), raw); !errors.Is(err, ErrSignature) {
 		t.Fatalf("tampered message: %v", err)
 	}
 	other := newSigner(t) // signed by a key whose certificate is not at certURL
-	if _, err := s.v.Verify(context.Background(), other.sign(t, notification("x"))); !errors.Is(err, ErrSignature) {
+	if _, err := s.v.VerifySNS(context.Background(), other.sign(t, notification("x"))); !errors.Is(err, ErrSignature) {
 		t.Fatalf("foreign key: %v", err)
 	}
 }
@@ -137,7 +137,7 @@ func TestVerifyRefusesWrongCertificateHost(t *testing.T) {
 		s := newSigner(t)
 		m := notification("x")
 		m["SigningCertURL"] = u
-		if _, err := s.v.Verify(context.Background(), s.sign(t, m)); !errors.Is(err, ErrSignature) || len(s.fetched) != 0 {
+		if _, err := s.v.VerifySNS(context.Background(), s.sign(t, m)); !errors.Is(err, ErrSignature) || len(s.fetched) != 0 {
 			t.Fatalf("%s: %v, fetched %v", u, err, s.fetched)
 		}
 	}
@@ -156,14 +156,14 @@ func TestVerifyRefusesWrongTopicAndShape(t *testing.T) {
 	for name, edit := range cases {
 		m := notification("x")
 		edit(m)
-		if _, err := s.v.Verify(context.Background(), s.sign(t, m)); err == nil {
+		if _, err := s.v.VerifySNS(context.Background(), s.sign(t, m)); err == nil {
 			t.Fatalf("%s accepted", name)
 		}
 	}
 	if len(s.fetched) != 0 {
 		t.Fatalf("certificate fetched for a refused message: %v", s.fetched)
 	}
-	if _, err := s.v.Verify(context.Background(), make([]byte, MaxBody+1)); err == nil {
+	if _, err := s.v.VerifySNS(context.Background(), make([]byte, MaxBody+1)); err == nil {
 		t.Fatal("oversized body accepted")
 	}
 }
@@ -173,7 +173,7 @@ func TestConfirmOnlyAllowedSubscribeURL(t *testing.T) {
 	sub := map[string]string{"Type": "SubscriptionConfirmation", "MessageId": "sns-2", "TopicArn": testTopic, "Token": "tok",
 		"Message": "confirm", "Timestamp": testNow.Format(time.RFC3339),
 		"SubscribeURL": "https://sns.eu-central-1.amazonaws.com/?Action=ConfirmSubscription&Token=tok"}
-	m, err := s.v.Verify(context.Background(), s.sign(t, sub))
+	m, err := s.v.VerifySNS(context.Background(), s.sign(t, sub))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestConfirmOnlyAllowedSubscribeURL(t *testing.T) {
 		t.Fatalf("confirm: %v %v", err, s.fetched)
 	}
 	sub["SubscribeURL"] = "https://169.254.169.254/latest/meta-data/"
-	if _, err := s.v.Verify(context.Background(), s.sign(t, sub)); !errors.Is(err, ErrMessage) {
+	if _, err := s.v.VerifySNS(context.Background(), s.sign(t, sub)); !errors.Is(err, ErrMessage) {
 		t.Fatalf("foreign subscribe URL: %v", err)
 	}
 	if err := s.v.Confirm(context.Background(), Message{Type: "SubscriptionConfirmation", SubscribeURL: sub["SubscribeURL"]}); err == nil {
