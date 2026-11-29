@@ -25,6 +25,11 @@ var ErrNativeOutboundStale = errors.New("queued sender authority changed; retain
 // (tenancy design "Org status"); it is retried, never quarantined.
 var ErrNativeOutboundHeld = errors.New("sending is held for this account; the job stays queued")
 
+// ErrNativeOutboundSuppressed refuses a queued delivery to an address that
+// went on the account's SES suppression list after the job was admitted; the
+// job is quarantined, never sent.
+var ErrNativeOutboundSuppressed = errors.New("a recipient of this queued delivery is on the account's suppression list")
+
 // NativeOutbound coordinates current authority and durable storage, shared by
 // foreground sends and recovery workers. Construction alone authorizes nothing.
 // Callers select this only in explicit native mode and preflight MIME/PGP policy.
@@ -359,6 +364,19 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil) {
 			return ErrNativeOutboundHeld
 		}
+		// SES feedback since admission: a pause holds the job until staff lift
+		// it; a newly suppressed recipient quarantines it.
+		if s.Feedback != nil && sequence < len(job.Deliveries) {
+			var suppressed *state.SuppressedError
+			switch err := s.Feedback.SendRefusal(ctx, u.ID, job.Deliveries[sequence].Recipients, time.Now().Unix()); {
+			case errors.Is(err, state.ErrSendPaused):
+				return ErrNativeOutboundHeld
+			case errors.As(err, &suppressed):
+				return ErrNativeOutboundSuppressed
+			case err != nil:
+				return err
+			}
+		}
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, sequence, relay.Generation)
 			if err != nil {
@@ -533,7 +551,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 			primaryAccepted = result.Accepted
 		}
 		if submitErr != nil {
-			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) {
+			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
 					return quarantineErr
 				}

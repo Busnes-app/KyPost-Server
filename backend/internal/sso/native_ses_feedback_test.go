@@ -2,7 +2,9 @@ package sso
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -43,4 +45,58 @@ func TestNativeOutboundRecordsSESMessageID(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A queued job retried after SES feedback paused the account stays queued
+// (held) and sends after the lift; one whose recipient was suppressed since
+// admission is quarantined and never sent.
+func TestNativeOutboundRetryRechecksSESFeedback(t *testing.T) {
+	ctx := context.Background()
+	const id = "22222222-2222-4222-8222-222222222222"
+	setup := func(t *testing.T) (NativeOutbound, string, *state.Store, *int) {
+		sender, u, job := outboundFixture(t)
+		store, err := state.New(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		sender.Feedback = store
+		sends := new(int)
+		mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) { *sends++; return "", nil })
+		t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil) })
+		if err := sender.Queue(ctx, u.ID, id, job); err != nil {
+			t.Fatal(err)
+		}
+		return sender, u.ID, store, sends
+	}
+	t.Run("paused holds until lifted", func(t *testing.T) {
+		sender, user, store, sends := setup(t)
+		now := time.Now().Unix()
+		_ = store.RecordSESMessage(ctx, "m", user, 50, now)
+		if _, err := store.RecordSESEvent(ctx, "n:0", user, state.SESComplaint, "x@example.org", now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sender.Submit(ctx, user, id, 0); !errors.Is(err, ErrNativeOutboundHeld) || *sends != 0 {
+			t.Fatalf("paused retry: %v, %d sends", err, *sends)
+		}
+		if err := store.LiftSendPause(ctx, user, "staff", now+1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sender.Submit(ctx, user, id, 0); err != nil || *sends != 1 {
+			t.Fatalf("after lift: %v, %d sends", err, *sends)
+		}
+	})
+	t.Run("suppressed quarantines", func(t *testing.T) {
+		sender, user, store, sends := setup(t)
+		if _, err := store.RecordSESEvent(ctx, "n:0", user, state.SESHard, "recipient@example.test", time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sender.Recover(ctx, user, id); !errors.Is(err, ErrNativeOutboundSuppressed) || *sends != 0 {
+			t.Fatalf("suppressed retry: %v, %d sends", err, *sends)
+		}
+		statuses, _, err := sender.Status(ctx, user, id)
+		if err != nil || len(statuses) != 1 || statuses[0].State == "queued" || statuses[0].State == "accepted" {
+			t.Fatalf("job not quarantined: %+v %v", statuses, err)
+		}
+	})
 }
