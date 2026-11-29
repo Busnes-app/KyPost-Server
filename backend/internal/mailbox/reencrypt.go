@@ -156,7 +156,7 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 		return 0, err
 	}
 	// A moved body gets a new object; the old one is tombstoned, never overwritten.
-	stored, pending, err := c.store.stash(ctx, newRaw)
+	stored, pending, err := c.store.stash(ctx, newRaw, false)
 	if err != nil {
 		return 0, err
 	}

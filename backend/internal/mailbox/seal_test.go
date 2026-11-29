@@ -176,3 +176,90 @@ func TestNoSealRefusesInMultiMode(t *testing.T) {
 		t.Fatalf("refused mail left a receipt: %v %v", has, err)
 	}
 }
+
+// A keyless owner's mail in multi mode (object storage on) keeps no plaintext in any row:
+// the body goes to the bucket whatever its size, the subject column is sealed under the org
+// data key, and on PostgreSQL no WAL segment holds the marker. The client still reads both.
+func TestSealKeylessMultiKeepsRowsCiphertext(t *testing.T) {
+	f := objectBodiesForTest(t)
+	removeSeal := InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, func(), error) { return raw, func() {}, nil })
+	t.Cleanup(removeSeal)
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "mailbox")
+	s := openTest(t, dir, testOwner, testLimits)
+	marker := "keyless-" + f.cell // unique per run: the WAL is the whole cluster's
+	raw := []byte("From: sender@outside.test\r\nTo: alice@example.test\r\nSubject: " + marker + "\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\n" + marker + " body\r\n")
+	msg, err := s.Import(ctx, testReceipt("keyless"), bytes.NewReader(raw))
+	must(t, err)
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	must(t, c.ImportMessage(ctx, "Archive", []byte(strings.Replace(string(raw), "body", "imported", 1)), ImportMeta{}))
+	if got, err := s.Raw(ctx, "INBOX", msg); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("keyless mail does not read back as received: %v", err)
+	}
+	for _, folder := range []string{"INBOX", "Archive"} {
+		list, err := s.List(ctx, folder, 0, 10)
+		if err != nil || len(list) != 1 || list[0].Subject != marker {
+			t.Fatalf("%s lists %+v %v", folder, list, err)
+		}
+	}
+	if keys := f.keys(t, testOwner); len(keys) != 2 {
+		t.Fatalf("both messages belong in object storage: %v", keys)
+	}
+	rows, err := s.db.Query("SELECT subject,raw FROM messages")
+	must(t, err)
+	for rows.Next() {
+		var subject string
+		var inRow []byte
+		must(t, rows.Scan(&subject, &inRow))
+		if strings.Contains(subject, marker) || bytes.Contains(inRow, []byte(marker)) {
+			t.Fatal("plaintext in a messages row")
+		}
+	}
+	must(t, rows.Close())
+	for _, key := range f.keys(t, testOwner) {
+		if bytes.Contains(f.raw(t, key), []byte(marker)) {
+			t.Fatal("plaintext in the object")
+		}
+	}
+	if !s.postgres {
+		must(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			b, err := os.ReadFile(path)
+			if err == nil && bytes.Contains(b, []byte(marker)) {
+				t.Errorf("plaintext in %s", path)
+			}
+			return err
+		}))
+		return
+	}
+	walHasNo(t, s, marker)
+}
+
+// walHasNo fails when any WAL segment holds marker (needs the throwaway test superuser).
+func walHasNo(t *testing.T, s *Store, marker string) {
+	t.Helper()
+	if _, err := s.db.Exec("SELECT pg_switch_wal()"); err != nil {
+		t.Skipf("WAL not readable by the test role: %v", err)
+	}
+	rows, err := s.db.Query("SELECT name FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'")
+	must(t, err)
+	var names []string
+	for rows.Next() {
+		var name string
+		must(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	if err := rows.Close(); err != nil || len(names) == 0 {
+		t.Fatalf("no WAL segments: %v", err)
+	}
+	for _, name := range names {
+		var found bool
+		must(t, s.db.QueryRow("SELECT position(convert_to(?, 'UTF8') in pg_read_binary_file('pg_wal/' || ?)) > 0", marker, name).Scan(&found))
+		if found {
+			t.Fatalf("plaintext in WAL segment %s", name)
+		}
+	}
+}

@@ -401,9 +401,12 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   message limit, which is never quarantined in plaintext; nothing is stored as
   received. In multi mode
   incoming encryption cannot be turned off, and a process without a seal
-  refuses received mail. Still open: rules and sorting at the edge (multi
-  mode files such mail in INBOX with the fallback label), and keeping a
-  keyless account's mailbox rows out of the database's WAL.
+  refuses received mail. A keyless account's received and imported mail
+  keeps no plaintext in its mailbox rows either: the body goes to object
+  storage whatever its size and the subject column is sealed, both under the
+  org data key; sender and recipients stay in the row, as for sealed mail.
+  Still open: rules and sorting at the edge (multi mode files such mail in
+  INBOX with the fallback label).
 - **Accounts without a key.** Mail for an account with no usable key (none yet,
   expired, revoked, or an RSA key below the 2048-bit minimum) is received and
   stored as it arrived. Nothing is refused or lost. Once the account has a usable

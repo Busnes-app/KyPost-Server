@@ -119,11 +119,23 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 			writeUnavailable(w)
 			return
 		}
-		parent := q.Get("parent")
+		parent := strings.TrimSpace(q.Get("parent"))
+		prefix := parent
+		if prefix != "" {
+			prefix += "/"
+		}
 		out := []inboxFolder{}
+		seen := map[string]bool{}
 		for _, folder := range folders {
-			if mailboxParentPath(folder) == parent {
-				out = append(out, inboxFolder{Path: folder})
+			rest, ok := strings.CutPrefix(folder, prefix)
+			if !ok || rest == "" {
+				continue
+			}
+			child, _, _ := strings.Cut(rest, "/")
+			path := prefix + child
+			if !seen[path] {
+				seen[path] = true
+				out = append(out, inboxFolder{Path: path})
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"parent": parent, "folders": out})

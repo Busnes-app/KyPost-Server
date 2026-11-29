@@ -104,6 +104,18 @@ func TestSharedMailboxReadsOnlySealedGrants(t *testing.T) {
 	_, uidText, _ := strings.Cut(strings.TrimPrefix(shared, "n1:"), ":")
 	uid, err := strconv.Atoi(uidText)
 	check(fx, err)
+	for _, folder := range []string{"Projects", "Projects/Client", "Private"} {
+		check(fx, st.CreateFolder(ctx, folder))
+	}
+	check(fx, st.Move(ctx, "INBOX", int64(uid), "Projects/Client"))
+	for _, tt := range []struct{ parent, want string }{{"", "Projects"}, {"Projects", "Projects/Client"}} {
+		w := fx.call(fx.other, http.MethodGet, "/api/inbox/folders?parent="+tt.parent, "", selectBox)
+		var result struct{ Folders []inboxFolder }
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Folders) != 1 || result.Folders[0].Path != tt.want {
+			t.Fatalf("cannot navigate to %q: %d %s", tt.want, w.Code, w.Body)
+		}
+	}
+	check(fx, st.Move(ctx, "Projects/Client", int64(uid), "INBOX"))
 	before, err := st.Raw(ctx, "INBOX", int64(uid))
 	check(fx, err)
 	ownerClient, err := mailbox.NewClient(st, a.Address)

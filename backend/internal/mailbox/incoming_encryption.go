@@ -166,7 +166,7 @@ func (c *Client) ReplaceIncoming(ctx context.Context, source imapadapter.Incomin
 	}
 	// Copy current flags/date, not the stale prepare snapshot. SQL retains labels
 	// verbatim; native metadata has no plaintext body index to copy.
-	stored, pending, err := c.store.stash(ctx, encrypted)
+	stored, pending, err := c.store.stash(ctx, encrypted, false)
 	if err != nil {
 		return 0, err
 	}
