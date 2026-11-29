@@ -902,29 +902,46 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if err != nil {
 				return err
 			}
-			for id, a := range current {
+			for _, a := range current {
 				if int64(len(raw)) > a.Limits.MessageBytes {
 					return errMailboxMessageLimit
 				}
 				if mailbox.ImportValid(raw, a.Limits.MessageBytes) != nil {
 					return errUnimportable
 				}
-				if err := r.mailboxRoom(ctx, a, int64(len(raw)), copies[id]); err != nil {
-					return err
-				}
 			}
-			if err := r.reservePoolMail(ctx, current, int64(len(raw))); err != nil {
-				return err
-			}
+			// Multi mode seals at the edge: only sealed copies reach the buffer, and each
+			// mailbox's room is checked for its own copy, which the importer stores. The key
+			// holds last until the copies have committed.
+			var sealed map[string]ingress.Copy
 			if r.tenancy != nil {
-				// Multi mode seals at the edge: only sealed copies reach the buffer. The
-				// key holds last until the copies have committed.
-				copies, release, err := r.sealCopies(ctx, d.ID, raw, current)
+				var release func()
+				sealed, release, err = r.sealCopies(ctx, d.ID, raw, current)
 				defer release()
 				if err != nil {
 					return err
 				}
-				return r.holding.AcceptSealed(ctx, r.gatewayID(), d.ID, sender, raw, copies)
+			}
+			size := func(id string) int64 {
+				if sealed != nil {
+					return int64(len(sealed[id].Raw))
+				}
+				return int64(len(raw))
+			}
+			largest := int64(0)
+			for id, a := range current {
+				if err := r.mailboxRoom(ctx, a, size(id), copies[id]); err != nil {
+					return err
+				}
+				largest = max(largest, size(id))
+			}
+			// ponytail: each org is charged its largest copy per mailbox; the next pool
+			// report corrects the overcount, as for any failed reservation.
+			if err := r.reservePoolMail(ctx, current, largest); err != nil {
+				return err
+			}
+			if sealed != nil {
+				return r.holding.AcceptSealed(ctx, r.gatewayID(), d.ID, sender, raw, sealed)
 			}
 			return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
 		})

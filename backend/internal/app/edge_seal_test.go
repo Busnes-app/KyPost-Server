@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -139,6 +141,51 @@ func TestEdgeSealRefusesACopyOverTheLimit(t *testing.T) {
 	}
 	if err := r.accept(ctx, "big", tlsSender, bytes.NewReader(raw)); !errors.Is(err, errMailboxMessageLimit) {
 		t.Fatalf("accepted a copy over the mailbox limit: %v", err)
+	}
+	if s := stateOf(t, r, receivingGateway, "big"); s != "staged" {
+		t.Fatalf("delivery is %s", s)
+	}
+}
+
+// Quota admission at DATA counts the sealed copy, which the importer stores, not the
+// received bytes. RCPT found room for a whole message; by DATA other mail has left room
+// for the message but not for its armored copy (about 1.37 times larger), so DATA
+// refuses with the mailbox-full exit 9 instead of accepting mail that cannot import.
+func TestEdgeSealQuotaCountsTheCopy(t *testing.T) {
+	id, err := pgpmailtest.GenerateIdentity("One", "one@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, func(), error) {
+		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
+		return sealed, func() {}, err
+	}))
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	ctx := context.Background()
+	a := assignment(t, r, created[0])
+	noise := make([]byte, a.Limits.MessageBytes/2) // random, so the seal cannot compress it
+	_, _ = rand.Read(noise)
+	raw := []byte("From: " + tlsSender + "\r\nTo: one@example.test\r\nSubject: big\r\n\r\n" + base64.StdEncoding.EncodeToString(noise) + "\r\n")
+	if err := r.bind(ctx, "big", tlsSender, "one@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	// Leave room for raw plus 64 KiB: enough for the message, not for its copy.
+	store, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := []byte("From: test@outside.test\r\nSubject: quota filler\r\n\r\n")
+	for used, target := int64(0), a.Limits.PayloadBytes-int64(len(raw))-64<<10; used < target; {
+		size := min(a.Limits.MessageBytes, target-used)
+		if _, err := store.Append(ctx, "INBOX", bytes.NewReader(append(prefix, bytes.Repeat([]byte("x"), int(size)-len(prefix))...)), false); err != nil {
+			t.Fatal(err)
+		}
+		used += size
+	}
+	_ = store.Close()
+	err = r.accept(ctx, "big", tlsSender, bytes.NewReader(raw))
+	if receivingExit(err) != 9 || !errors.Is(err, errMailboxFull) {
+		t.Fatalf("a copy past the quota: %v, want exit 9", err)
 	}
 	if s := stateOf(t, r, receivingGateway, "big"); s != "staged" {
 		t.Fatalf("delivery is %s", s)
