@@ -67,6 +67,13 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID string, 
 		messageID, userID, now, recipients); err != nil {
 		return err
 	}
+	return s.drainSESPending(ctx, messageID, userID, now)
+}
+
+// drainSESPending applies and drops the held events of a mapped message ID.
+// RecordSESMessage and HoldSESEvent each write, then drain, so whichever runs
+// second sees the other's row; RecordSESEvent's id makes a double drain harmless.
+func (s *Store) drainSESPending(ctx context.Context, messageID, userID string, now int64) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, address FROM ses_pending WHERE message_id=? AND at>?`, messageID, now-sesPendingHold)
 	if err != nil {
 		return err
@@ -100,9 +107,16 @@ func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address s
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_pending WHERE at<=?`, now-sesPendingHold); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO ses_pending(id,message_id,kind,address,at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
-		id, messageID, kind, address, now)
-	return err
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_pending(id,message_id,kind,address,at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+		id, messageID, kind, address, now); err != nil {
+		return err
+	}
+	// The mapping may have been recorded (and drained) since the caller looked.
+	userID, err := s.SESMessageAccount(ctx, messageID)
+	if err != nil || userID == "" {
+		return err
+	}
+	return s.drainSESPending(ctx, messageID, userID, now)
 }
 
 // SESMessageAccount is the account that sent messageID; "" if this install did not.

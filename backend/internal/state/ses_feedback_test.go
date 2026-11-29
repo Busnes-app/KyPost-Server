@@ -227,3 +227,20 @@ func TestSESHeldFeedbackAppliesOnMapping(t *testing.T) {
 		t.Fatalf("expired hold applied: %v", err)
 	}
 }
+
+// The race the hold must survive: the notification missed the mapping, then
+// RecordSESMessage mapped and drained before the event was held. Holding then
+// finds the mapping and applies the event itself.
+func TestSESHoldAfterMappingStillApplies(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	if err := s.RecordSESMessage(ctx, "raced", "u", 1, sesNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.HoldSESEvent(ctx, "n1:0", "raced", SESComplaint, "late@example.org", sesNow+1); err != nil {
+		t.Fatal(err)
+	}
+	var sup *SuppressedError
+	if err := s.SendRefusal(ctx, "u", []string{"late@example.org"}, sesNow+2); !errors.As(err, &sup) {
+		t.Fatalf("event held after its mapping was not applied: %v", err)
+	}
+}
