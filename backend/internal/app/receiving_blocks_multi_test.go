@@ -12,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // Multi mode keeps sender blocks and evidence in tenancy.db (RX R7) and never opens the
@@ -19,6 +20,9 @@ import (
 // bind with exit 8. The CLI and bind over TLS share the table list.
 func TestReceivingMultiModeBlocksLiveInTenancy(t *testing.T) {
 	f := multiReceivingFixture(t)
+	if err := tenancy.BindSubject(context.Background(), f.db, "https://identity.example.test", "one", tlsStaffOrg); err != nil {
+		t.Fatal(err)
+	}
 	dir := filepath.Join(f.r.stateDir, "receiving")
 	for _, name := range []string{ingress.BlocksFile, ingress.EvidenceFile} {
 		if err := os.Mkdir(filepath.Join(dir, name), 0); err != nil {
