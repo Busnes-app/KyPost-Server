@@ -5,6 +5,9 @@ import (
 	"errors"
 	"strconv"
 	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 const sesNow = int64(10_000_000)
@@ -278,6 +281,45 @@ func TestSESMappingAndPendingRollbackTogether(t *testing.T) {
 	var held, applied int
 	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM ses_pending), (SELECT count(*) FROM ses_events)`).Scan(&held, &applied); err != nil || held != 1 || applied != 0 {
 		t.Fatalf("partial drain: held=%d applied=%d err=%v", held, applied, err)
+	}
+}
+
+// The mapping writer has drained pending feedback but has not committed yet.
+// A concurrent notification must wait, not read the old snapshot and be held.
+func TestSESPostgresHoldWaitsForMappingWriter(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	s, ctx := newScheduledStore(t), t.Context()
+	other, err := New(s.baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?)`, "m", "u", "", sesNow, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := drainSESPending(ctx, tx, "m", "u", sesNow); err != nil {
+		t.Fatal(err)
+	}
+
+	waiting, cancel := context.WithTimeout(ctx, 2*time.Second)
+	held, err := other.HoldSESEvent(waiting, "e", "m", SESHard, "a@example.org", sesNow)
+	cancel()
+	if held || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("hold ran before mapping committed: held=%v err=%v", held, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := other.HoldSESEvent(ctx, "e", "m", SESHard, "a@example.org", sesNow); held || err != nil {
+		t.Fatalf("retry must apply: held=%v err=%v", held, err)
+	}
+	if got, err := s.Suppressions(ctx, "u", sesNow); err != nil || len(got) != 1 {
+		t.Fatalf("mapped suppression: %v, %v", got, err)
 	}
 }
 
