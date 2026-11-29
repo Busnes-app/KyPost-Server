@@ -51,12 +51,18 @@ this seal, so every path fans out.
   (`IncomingPublicKey`: v6 once every paired device is ready, else v4). One OpenPGP message cannot
   mix v4 and v6 recipients, so if the picks differ, every recipient gets their v4 key, which every
   account has.
-- **Key holds.** The owner's key is held through the commit, as before. Each member's key is read
-  under that member's own `HoldIncomingKey`, which is released as soon as the key has been read.
-  So a delivery holds at most two keys at once, whatever the member count, and cannot use up the
-  32-session hold pool (the #781 one-at-a-time rule). The message is pinned to the member keys read
-  at that moment, as an edge copy is pinned (edge-seal design, "Key lookup and pinning"). A
-  member's key change while their hold is live is refused with 409 as usual.
+- **Key holds.** Each member's key is read first, under that member's own `HoldIncomingKey`,
+  which is released as soon as the key has been read. Only then is the owner's key held, through
+  the commit, as before. So a delivery never waits for a hold while it keeps one. Concurrent
+  deliveries cannot fill the 32-session hold pool with owner holds and then wait on each other, and
+  the member count does not matter (the #781 one-at-a-time rule). The message is pinned to the
+  member keys read at that moment, as an edge copy is pinned (edge-seal design, "Key lookup and
+  pinning"). A member's key change while their hold is live is refused with 409 as usual.
+- **Keys that cannot encrypt.** A member is included only if their v4 key encrypts now and meets
+  the RSA minimum (`pgpmail.EncryptsStrongly`). The owner is included on the same terms when the
+  mailbox has members. With several recipients, any key that fails this is replaced by that
+  recipient's v4 key. So one member's signing-only or weak certificate never blocks the mailbox's
+  mail.
 - **Fail closed.** If the member list cannot be read, or a member's hold fails or times out, the
   message is refused and the sender retries. A deleted member is left out. If encryption fails with
   several recipients, the message is refused, never stored as received. (With a single recipient,
@@ -116,6 +122,9 @@ built"). These are still to do before shared mailboxes are usable by members, an
 - `TestIncomingSealFansOutToMembers` (processor): the owner and two keyed same-org members can
   each decrypt the message. A member of another org, a keyless member and a deleted account
   cannot, or are skipped. After one member leaves, a new message no longer opens with their key.
+- `TestIncomingSealSkipsMemberKeyThatCannotEncrypt`: a signing-only member is left out and the
+  owner still decrypts. `TestIncomingSealReadsMembersBeforeHoldingTheOwner`: the owner's key can
+  change during the member lookup, so no owner hold is live there.
 - `TestMailboxMembersCap` (tenancy): 21 members are refused; the list replaces atomically.
 - `TestAdminMailboxMembers` (api): single mode answers 409, and in multi mode an other-org member,
   the owner and a non-native account are refused with `invalid_member`.

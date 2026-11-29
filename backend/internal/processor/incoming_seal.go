@@ -49,7 +49,7 @@ var errNoIncomingKey = errors.New("no usable key to encrypt incoming mail to")
 // back to v4, since one OpenPGP message cannot mix them.
 func sealTo(u users.User, raw []byte, devices func(id string) func() (*state.Store, error), members []users.User) ([]byte, error) {
 	recipients := members
-	if usableIncomingKey(u) == nil {
+	if usableIncomingKey(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
 		recipients = append([]users.User{u}, members...)
 	}
 	if len(recipients) == 0 {
@@ -64,6 +64,9 @@ func sealTo(u users.User, raw []byte, devices func(id string) func() (*state.Sto
 		key, err := IncomingPublicKey(r, devices(r.ID))
 		if err != nil {
 			return nil, err
+		}
+		if len(recipients) > 1 && !pgpmail.EncryptsStrongly(key) {
+			key = r.PGPPublicKey // every recipient's v4 key encrypts (checked above)
 		}
 		if key != r.PGPPublicKey {
 			v6++
@@ -105,6 +108,16 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 				return nil, nil, fmt.Errorf("incoming encryption cannot read the mailbox owner: %w", err)
 			}
 		}
+		// Members first, each under its own short hold, before the owner's hold is taken: a
+		// delivery never waits for a hold while it keeps one, so concurrent deliveries
+		// cannot fill the hold pool with owner holds and wait on each other.
+		var shared []users.User
+		if members != nil {
+			var err error
+			if shared, err = memberKeys(ctx, accounts, u, owner.Mailbox, members); err != nil {
+				return nil, nil, err
+			}
+		}
 		// The lookup above only names the account; its key is read under the hold.
 		u, release, err := accounts.HoldIncomingKey(ctx, u.ID)
 		if err != nil {
@@ -118,13 +131,6 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 					opened = append(opened, st)
 				}
 				return st, err
-			}
-		}
-		var shared []users.User
-		if members != nil {
-			if shared, err = memberKeys(ctx, accounts, u, owner.Mailbox, members); err != nil {
-				release()
-				return nil, nil, err
 			}
 		}
 		sealed, err := sealTo(u, raw, devices, shared)
@@ -143,10 +149,11 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 }
 
 // memberKeys reads the shared mailbox's members as they are under each one's own incoming
-// key hold, taken and ended in turn, so a delivery holds at most the owner's and one more
-// (the hold pool is 32 sessions in table mode). Like an edge copy, the message is pinned to
-// the keys read here. A deleted member, one of another org or one without a usable key is
-// left out: they read nothing new until they have a key and a member re-grants it.
+// key hold, taken and ended in turn before the owner's, so a delivery holds one key at a
+// time while it waits (the hold pool is 32 sessions in table mode). Like an edge copy, the
+// message is pinned to the keys read here. A deleted member, one of another org or one
+// without a key that encrypts (its v4 key, the mixed-version fallback, must) is left out:
+// they read nothing new until they have one and a member re-grants it.
 func memberKeys(ctx context.Context, accounts *users.Store, owner users.User, mailboxID string, members func(context.Context, string) ([]string, error)) ([]users.User, error) {
 	ids, err := members(ctx, mailboxID)
 	if err != nil {
@@ -165,7 +172,7 @@ func memberKeys(ctx context.Context, accounts *users.Store, owner users.User, ma
 			return nil, fmt.Errorf("incoming encryption cannot hold a member's key: %w", err)
 		}
 		release()
-		if m.OrgID == owner.OrgID && usableIncomingKey(m) == nil {
+		if m.OrgID == owner.OrgID && usableIncomingKey(m) == nil && pgpmail.EncryptsStrongly(m.PGPPublicKey) {
 			out = append(out, m)
 		}
 	}

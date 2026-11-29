@@ -52,6 +52,13 @@ func EncryptsNow(armored string) bool {
 	return !key.IsRevoked(now) && !key.IsExpired(now) && key.CanEncrypt(now)
 }
 
+// EncryptsStrongly is EncryptsNow for a key the incoming seal may add beside others: it
+// must also pass the RSA minimum, or the whole message would fail to encrypt.
+func EncryptsStrongly(armored string) bool {
+	key, err := crypto.NewKeyFromArmored(armored)
+	return err == nil && EncryptsNow(armored) && requireStrongRSA(key, false) == nil
+}
+
 // SignsNow reports whether armored can sign at this moment:
 // parseable, not revoked or expired, with a currently valid signing key.
 func SignsNow(armored string) bool {
