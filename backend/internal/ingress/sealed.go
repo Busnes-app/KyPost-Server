@@ -118,6 +118,9 @@ func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, ra
 	if err := s.admitPayload(ctx, tx, size); err != nil {
 		return err
 	}
+	if err := s.admitOrgPayload(ctx, tx, gateway, id, 0, copies); err != nil {
+		return err
+	}
 	for m, c := range copies {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO sealed VALUES(?,?,?,?,?)", gateway, id, m, c.Raw, c.Kind); err != nil {
 			return err

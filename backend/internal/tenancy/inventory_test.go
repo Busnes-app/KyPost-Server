@@ -51,7 +51,7 @@ var tableClass = map[string]map[string]string{
 		"bodies": derived, "body_tombstones": derived, "body_orphans": derived,
 	},
 	"ingress": {
-		"routes": derived, "bindings": derived,
+		"routes": derived, "bindings": derived, "delivery_orgs": derived,
 		"deliveries": platform, "sealed": platform, "archived": platform, "limits": platform,
 	},
 	"cloudflare": {

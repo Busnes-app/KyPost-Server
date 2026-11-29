@@ -57,12 +57,15 @@ services:
       - /tmp:rw,noexec,nosuid,size=8m,uid=1000,gid=1000,mode=0700
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    pids_limit: 128
-    # Measured with the pinned Maddy and helper at the default 4 transactions, 25 MiB each:
-    # Maddy peaks at 236 MiB and each accept helper at 78 MiB, about 550 MiB with the tmpfs.
-    # Out of memory before 250 is a dropped session, and the sender retries.
-    mem_limit: 768m
-    memswap_limit: 768m
+    # The hosted MX profile defaults to 64 sessions (KyPost H7), each with an accept helper.
+    pids_limit: 1024
+    # Measured with the pinned Maddy and helper at 4 transactions, 25 MiB each: Maddy peaks at
+    # 236 MiB and each accept helper at 78 MiB, about 550 MiB with the tmpfs. Scaled to the
+    # hosted profile's 64 sessions (about 25 MiB of buffer plus one helper each) that is about
+    # 6.5 GiB: an estimate, not yet measured. Out of memory before 250 is a dropped session,
+    # and the sender retries.
+    mem_limit: 7g
+    memswap_limit: 7g
     restart: unless-stopped
     # Maddy's read and write timeouts are 30s each.
     stop_grace_period: 45s

@@ -109,22 +109,42 @@ func (r *receivingRuntime) writeConfig(ctx context.Context, executable, address,
 	return writeReceivingConfig(ctx, executable, r.stateDir, address, host, certPath, keyPath, spamArgs, "", "", r.destinations, output)
 }
 
+// hostedMX is the hosted MX host's default for each limit the operator leaves unset (KyPost
+// H7): one MX host answers for every org in its cells, so the home server's 4 sessions and
+// 30 messages a minute would let a few slow senders defer mail for all of them. Per-org
+// fairness is at bind (ingress, an org's share of the buffer).
+var hostedMX = map[string]int{
+	config.ReceivingConcurrency.Key:     64,
+	config.ReceivingIPConcurrency.Key:   8,
+	config.ReceivingRatePerMinute.Key:   6000,
+	config.ReceivingIPRatePerMinute.Key: 600,
+}
+
+func mxLimit(e config.IntEnv, hosted bool) (int, error) {
+	if v, ok := hostedMX[e.Key]; ok && hosted && strings.TrimSpace(os.Getenv(e.Key)) == "" {
+		return v, nil
+	}
+	return e.Get()
+}
+
 // writeReceivingConfig checks the local settings and TLS files, then renders the profile
 // around destinations' domains.
 func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, destinations func(context.Context) ([]string, error), output io.Writer) error {
-	concurrency, err := config.ReceivingConcurrency.Get()
+	// The hosted profile (an MX host, bindCodes set) serves every org in its cells.
+	hosted := bindCodes != ""
+	concurrency, err := mxLimit(config.ReceivingConcurrency, hosted)
 	if err != nil {
 		return err
 	}
-	ipConcurrency, err := config.ReceivingIPConcurrency.Get()
+	ipConcurrency, err := mxLimit(config.ReceivingIPConcurrency, hosted)
 	if err != nil {
 		return err
 	}
-	rate, err := config.ReceivingRatePerMinute.Get()
+	rate, err := mxLimit(config.ReceivingRatePerMinute, hosted)
 	if err != nil {
 		return err
 	}
-	ipRate, err := config.ReceivingIPRatePerMinute.Get()
+	ipRate, err := mxLimit(config.ReceivingIPRatePerMinute, hosted)
 	if err != nil {
 		return err
 	}

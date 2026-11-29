@@ -207,7 +207,7 @@ func (s *Server) withDAVBasicAuth(next http.Handler) http.Handler {
 			if !s.meterAccountWrite(w, r, ac.UserID) {
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authContextKey{}, ac)))
+			next.ServeHTTP(w, r.WithContext(withAuthContext(r.Context(), ac)))
 			return
 		}
 
@@ -303,7 +303,7 @@ func (s *Server) withDAVBasicAuth(next http.Handler) http.Handler {
 		if !s.meterAccountWrite(w, r, ac.UserID) {
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authContextKey{}, ac)))
+		next.ServeHTTP(w, r.WithContext(withAuthContext(r.Context(), ac)))
 	})
 }
 

@@ -70,7 +70,7 @@ func (s *Server) admitMailbox(w http.ResponseWriter, r *http.Request, id string)
 		return r, false
 	}
 	ac.Mailbox = id
-	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, ac)), true
+	return r.WithContext(withAuthContext(r.Context(), ac)), true
 }
 
 // selectedExtraMailbox reports whether ctx carries an admitted extra mailbox.

@@ -484,8 +484,15 @@ func TestReceivingTLSExitCodesAndHostedProfile(t *testing.T) {
 		strings.Count(hosted.String(), "code 14 reject 552 5.2.2") != 2 || strings.Contains(single.String(), "code 14") {
 		t.Fatal("hosted profile lacks exit codes 12 and 13 at bind and 14 at bind and accept, or the single profile has 14")
 	}
-	// Beyond codes 12, 13 and 14, only bind's peer IP (RX PR 5) differs.
-	got := strings.Replace(hosted.String(), hostedBindCodes, "", 1)
+	// The hosted MX profile's limits (KyPost H7) replace the home server's defaults.
+	hostedLimits := "all concurrency 64\n        ip concurrency 8\n        all rate 6000 1m\n        ip rate 600 1m"
+	homeLimits := "all concurrency 4\n        ip concurrency 2\n        all rate 30 1m\n        ip rate 10 1m"
+	if !strings.Contains(hosted.String(), hostedLimits) || !strings.Contains(single.String(), homeLimits) {
+		t.Fatalf("hosted profile lacks the hosted MX limits, or the single profile changed:\n%s", hosted.String())
+	}
+	// Beyond the limits and codes 12, 13 and 14, only bind's peer IP (RX PR 5) differs.
+	got := strings.Replace(hosted.String(), hostedLimits, homeLimits, 1)
+	got = strings.Replace(got, hostedBindCodes, "", 1)
 	got = strings.Replace(got, hostedAcceptCodes, "", 1)
 	got = strings.Replace(got, `"{address}" "{source_ip}" {`, `"{address}" {`, 1)
 	if got != single.String() {

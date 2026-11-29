@@ -21,6 +21,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/totp"
 	"github.com/Busnes-app/kypost-server/backend/internal/captcha"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -1145,7 +1146,7 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		if !s.meterAccountWrite(w, r, ac.UserID) {
 			return
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), authContextKey{}, ac)))
+		next(w, r.WithContext(withAuthContext(r.Context(), ac)))
 	}
 }
 
@@ -1219,7 +1220,7 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 		if !s.meterAccountWrite(w, r, ac.UserID) {
 			return
 		}
-		next(w, r.WithContext(context.WithValue(r.Context(), authContextKey{}, ac)))
+		next(w, r.WithContext(withAuthContext(r.Context(), ac)))
 	}
 }
 
@@ -1255,6 +1256,12 @@ func (s *Server) meterAccountWrite(w http.ResponseWriter, r *http.Request, userI
 }
 
 type authContextKey struct{}
+
+// withAuthContext carries ac to the handler, and its org to every database borrow so one
+// org's requests take at most their share of the shared pool (dbbackend.WithOrg, KyPost H6).
+func withAuthContext(ctx context.Context, ac AuthContext) context.Context {
+	return dbbackend.WithOrg(context.WithValue(ctx, authContextKey{}, ac), ac.OrgID)
+}
 
 // authFromContext retrieves the AuthContext injected by withAuth or
 // withDAVBasicAuth. It only returns ok=false if called on a request that

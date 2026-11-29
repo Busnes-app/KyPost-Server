@@ -539,7 +539,10 @@ one per statement or transaction. Role, backup and pairing locks and fence sessi
 from the same pool, with fence sessions capped at a quarter of it; transactions take at most half, so single
 statements always find a connection. A statement that finds no free
 connection within 10 s fails (`database: no connection free in the pool`), as a full
-PgBouncer pool would.
+PgBouncer pool would; the API answers such a request 503 with `Retry-After`. In multi-tenant
+mode one org's requests hold at most half of the transaction and fence slots, so a busy org
+leaves the rest to the others, and every statement has a 60 s `statement_timeout` unless the
+URL sets its own.
 
 Size the database side as `replicas × processes per replica × KYPOST_DATABASE_POOL_SIZE` for
 KyPost, plus every other app's pool, plus a reserve, and keep the total under

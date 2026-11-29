@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -103,6 +104,9 @@ type Store struct {
 	path          string
 	physicalLimit int64
 	postgres      bool
+	// Multi mode only (SetTenancy): each binding's org, and the last expiry pass.
+	orgOf     func(ctx context.Context, issuer, subject string) (string, error)
+	expiredAt atomic.Int64
 }
 
 const schema = `
@@ -110,6 +114,12 @@ CREATE TABLE IF NOT EXISTS limits (id INTEGER PRIMARY KEY CHECK(id=1), message_b
 CREATE TABLE IF NOT EXISTS routes (address TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation INTEGER NOT NULL, active INTEGER NOT NULL, valid_until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS deliveries (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, created INTEGER NOT NULL, digest TEXT NOT NULL DEFAULT '', raw BLOB, state TEXT NOT NULL DEFAULT 'staged', lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(gateway,id));
 CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, address TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(gateway,id,address), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
+` + orgsTable
+
+// orgsTable is multi mode's per-org fairness (KyPost H8): each bound mailbox's org, so an
+// org's share of the buffer can be counted (fairness.go). Single mode never writes it.
+// openStore adds it, and the tombstone age index (archivedSchema), to older SQLite files.
+const orgsTable = `CREATE TABLE IF NOT EXISTS delivery_orgs (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, org TEXT NOT NULL, PRIMARY KEY(gateway,id,mailbox), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
 `
 
 // Acknowledged, released and discarded deliveries become tombstones outside
@@ -118,7 +128,8 @@ CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, ad
 // DELETE; disposition tells audit how the delivery ended. The partial index
 // keeps the per-open legacy check off the payload pages.
 const archivedSchema = `CREATE TABLE IF NOT EXISTS archived (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, recipients TEXT NOT NULL, archived_at INTEGER NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN ('imported','released','discarded','partially_released')), PRIMARY KEY(gateway,id)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS imported ON deliveries(gateway,id) WHERE state='imported';`
+CREATE INDEX IF NOT EXISTS imported ON deliveries(gateway,id) WHERE state='imported';
+CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);`
 
 // ArchivedColumns is the tombstone table shape restore validation expects.
 const ArchivedColumns = "gateway TEXT,id TEXT,sender TEXT,digest TEXT,recipients TEXT,archived_at INTEGER,disposition TEXT"
@@ -287,6 +298,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		if err == nil {
 			err = migrateArchive(context.Background(), db, pg)
 		}
+		if err == nil && !pg {
+			err = addOrgs(db)
+		}
 		if err != nil {
 			_ = db.Close()
 			return nil, err
@@ -323,6 +337,16 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// addOrgs adds delivery_orgs and the archived_at index to a SQLite file that predates them.
+func addOrgs(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('delivery_orgs','archived_at')").Scan(&n); err != nil || n == 2 {
+		return err
+	}
+	_, err := db.Exec(orgsTable + "CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);")
+	return err
+}
 
 // HeldBytes is the accepted mail still waiting to import into mailbox: what
 // it will store once imported, so admission counts it against the quota.
@@ -518,14 +542,16 @@ func (s *Store) Bind(ctx context.Context, gateway, deliveryID, sender, recipient
 	if !identifier(gateway) || !identifier(deliveryID) || !address(sender, true) || !address(recipient, false) {
 		return ErrConflict
 	}
+	// Single mode: no age-based deletion, including staged transactions; finite records
+	// refuse admission until explicit fenced cleanup. Multi mode expires (fairness.go).
+	if err := s.expire(ctx); err != nil {
+		return err
+	}
 	tx, err := s.admissionTx(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// ponytail: no age-based deletion, including staged transactions. SMTP can
-	// still be active; erasing earlier RCPT bindings would acknowledge partial
-	// delivery. Finite records refuse admission until explicit fenced cleanup.
 	var oldSender, state string
 	err = tx.QueryRowContext(ctx, "SELECT sender,state FROM deliveries WHERE gateway=? AND id=?", gateway, deliveryID).Scan(&oldSender, &state)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -596,6 +622,9 @@ func (s *Store) Bind(ctx context.Context, gateway, deliveryID, sender, recipient
 	if count >= 100 {
 		return ErrCapacity
 	}
+	if err := s.bindOrg(ctx, tx, gateway, deliveryID, route); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO bindings VALUES(?,?,?,?,?,?,?)", gateway, deliveryID, recipient, route.Issuer, route.Subject, route.Mailbox, route.Generation)
 	if err != nil {
 		return err
@@ -647,6 +676,9 @@ func (s *Store) Accept(ctx context.Context, gateway, id, sender string, raw io.R
 	if err := s.admitPayload(ctx, tx, int64(len(data))); err != nil {
 		return err
 	}
+	if err := s.admitOrgPayload(ctx, tx, gateway, id, int64(len(data)), nil); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending' WHERE gateway=? AND id=?", data, digest, gateway, id)
 	if err != nil {
 		return err
@@ -655,6 +687,9 @@ func (s *Store) Accept(ctx context.Context, gateway, id, sender string, raw io.R
 }
 
 func (s *Store) admitPayload(ctx context.Context, tx *sql.Tx, size int64) error {
+	if size > s.limits.PayloadBytes {
+		return ErrCapacity
+	}
 	if err := s.checkAdmission(ctx, tx, size); err != nil {
 		return err
 	}
@@ -714,8 +749,20 @@ func (s *Store) Quarantine(ctx context.Context, gateway, id, sender string, b Bi
 		if err := s.admitPayload(ctx, tx, int64(len(raw))); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO deliveries(gateway,id,sender,created,digest,raw,state) VALUES(?,?,?,?,?,?,'quarantined')", gateway, id, sender, time.Now().Unix(), digest, raw); err != nil {
+		stored := raw
+		if s.orgOf != nil && !b.Unresolved() {
+			stored = nil
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO deliveries(gateway,id,sender,created,digest,raw,state) VALUES(?,?,?,?,?,?,'quarantined')", gateway, id, sender, time.Now().Unix(), digest, stored); err != nil {
 			return err
+		}
+		if stored == nil {
+			if err := s.admitQuarantineOrg(ctx, tx, gateway, id, b, int64(len(raw))); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=? WHERE gateway=? AND id=?", raw, gateway, id); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO bindings VALUES(?,?,?,?,?,?,?)", gateway, id, b.Address, b.Issuer, b.Subject, b.Mailbox, b.Generation); err != nil {
 			return err
@@ -743,6 +790,9 @@ func (s *Store) Quarantine(ctx context.Context, gateway, id, sender string, b Bi
 		return ErrConflict
 	}
 	if err := s.admitPayload(ctx, tx, int64(len(raw))); err != nil {
+		return err
+	}
+	if err := s.admitQuarantineOrg(ctx, tx, gateway, id, b, int64(len(raw))); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='quarantined',lease='',lease_until=0 WHERE gateway=? AND id=?", raw, digest, gateway, id); err != nil {
@@ -1053,6 +1103,12 @@ func (s *Store) ResolveQuarantined(ctx context.Context, gateway, id string, b Bi
 	}
 	if len(bindings) != 1 || bindings[0].Address != b.Address || !bindings[0].Unresolved() && bindings[0] != b {
 		return ErrConflict
+	}
+	if bindings[0] == b {
+		return tx.Commit()
+	}
+	if err := s.admitQuarantineOrg(ctx, tx, gateway, id, b, 0); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE bindings SET issuer=?,subject=?,mailbox=?,generation=? WHERE gateway=? AND id=?", b.Issuer, b.Subject, b.Mailbox, b.Generation, gateway, id); err != nil {
 		return err

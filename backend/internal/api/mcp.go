@@ -251,7 +251,7 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		ctx = context.WithValue(ctx, authContextKey{}, AuthContext{UserID: user.ID, OrgID: user.OrgID, Username: user.Username, Role: user.Role})
+		ctx = withAuthContext(ctx, AuthContext{UserID: user.ID, OrgID: user.OrgID, Username: user.Username, Role: user.Role})
 		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, mcpCallerKey{}, mcpCaller{user: user, token: tok})))
 	})
 }

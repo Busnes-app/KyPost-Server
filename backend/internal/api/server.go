@@ -646,7 +646,7 @@ func (s *Server) routes() http.Handler {
 	s.routesFrontend(mux)
 
 	// The paired KyDrive origin can change at run time, so the policy is per response.
-	return withGzip(withSecurityHeaders(withDeadline(mux, requestDeadline), s.contentSecurityPolicy, s.kydrive.Origin))
+	return withPoolBusy(withGzip(withSecurityHeaders(withDeadline(mux, requestDeadline), s.contentSecurityPolicy, s.kydrive.Origin)))
 }
 
 // routesAuth registers sign-in, session, and second-factor endpoints.

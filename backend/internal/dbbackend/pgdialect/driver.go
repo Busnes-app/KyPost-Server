@@ -194,11 +194,12 @@ func newConnector(pool *pgxpool.Pool, readOnly, rowWrites bool, schema string) d
 // while it holds one, so a transaction that needs one more connection (a catalog lookup, a
 // second store's read) always gets it: holders cannot take every connection and wait on each
 // other. A transaction takes its slot before it borrows.
-var txSlots sync.Map // *pgxpool.Pool -> chan struct{}
+// One org may hold at most half of the transaction slots (Slots).
+var txSlots sync.Map // *pgxpool.Pool -> *Slots
 
-func txSlotsFor(pool *pgxpool.Pool) chan struct{} {
-	ch, _ := txSlots.LoadOrStore(pool, make(chan struct{}, max(1, pool.Config().MaxConns/2)))
-	return ch.(chan struct{})
+func txSlotsFor(pool *pgxpool.Pool) *Slots {
+	s, _ := txSlots.LoadOrStore(pool, NewSlots(int(pool.Config().MaxConns/2)))
+	return s.(*Slots)
 }
 
 // SearchPath is a store schema's search_path: the schema, then public (citext). The
@@ -224,7 +225,7 @@ func LockKeys(schema string) (writer, migration int64) {
 
 type connector struct {
 	base      driver.Connector
-	txSlots   chan struct{}
+	txSlots   *Slots
 	readOnly  bool
 	lockKey   int64
 	rowWrites bool
@@ -246,17 +247,17 @@ func (c *conn) borrow(ctx context.Context, tx bool) error {
 	defer cancel()
 	timedOut := func(err error) error {
 		if wait.Err() != nil && ctx.Err() == nil {
+			MarkBusy(ctx)
 			return ErrPoolWait
 		}
 		return err
 	}
 	if tx {
-		select {
-		case c.c.txSlots <- struct{}{}:
-			c.txSlot = true
-		case <-wait.Done():
-			return timedOut(wait.Err())
+		release, err := c.c.txSlots.Take(wait)
+		if err != nil {
+			return timedOut(err)
 		}
+		c.txSlot = release
 	}
 	if c.inner != nil {
 		return nil
@@ -279,9 +280,9 @@ func (c *conn) borrow(ctx context.Context, tx bool) error {
 }
 
 func (c *conn) freeSlot() {
-	if c.txSlot {
-		c.txSlot = false
-		<-c.c.txSlots
+	if c.txSlot != nil {
+		c.txSlot()
+		c.txSlot = nil
 	}
 }
 
@@ -340,7 +341,7 @@ func (c *connector) Driver() driver.Driver {
 type conn struct {
 	c              *connector
 	inner          *stdlib.Conn // nil until borrow
-	txSlot         bool
+	txSlot         func()       // releases the transaction slot; nil when none is held
 	readOnly       bool
 	lockKey        int64
 	inTx           bool

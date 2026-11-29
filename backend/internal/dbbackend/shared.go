@@ -3,10 +3,12 @@ package dbbackend
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"sync/atomic"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -61,12 +63,38 @@ func sharedLocked(rawURL string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, err := pgdialect.NewPool(rawURL, n, !coldForTest.Load())
+	poolURL, err := multiTimeouts(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	p, err := pgdialect.NewPool(poolURL, n, !coldForTest.Load())
 	if err != nil {
 		return nil, err
 	}
 	pools[rawURL] = p
 	return p, nil
+}
+
+// StatementTimeout bounds every statement in multi mode (KyPost H6), so one org's runaway
+// query cannot keep a shared connection. A URL that sets statement_timeout keeps its own.
+// Single mode sets none, as before.
+const StatementTimeout = "60s"
+
+func multiTimeouts(rawURL string) (string, error) {
+	mode, _, err := config.Tenancy()
+	if err != nil || mode != config.TenancyMulti {
+		return rawURL, nil // an unreadable mode refuses startup elsewhere
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", pgdialect.ErrBadURL
+	}
+	q := u.Query()
+	if !q.Has("statement_timeout") {
+		q.Set("statement_timeout", StatementTimeout)
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
 }
 
 // facadeLocked is a handle on schema over the shared pool. It keeps no idle connection.
@@ -83,3 +111,14 @@ func facadeLocked(rawURL, schema string, readOnly, rowWrites bool) (*sql.DB, err
 	db.SetMaxIdleConns(0)
 	return db, nil
 }
+
+// Per-org fairness (pgdialect.Slots): WithOrg marks a request's org for every pool budget
+// it takes; TrackBusy reports a request whose database work timed out waiting for one.
+type Slots = pgdialect.Slots
+
+var (
+	NewSlots  = pgdialect.NewSlots
+	WithOrg   = pgdialect.WithOrg
+	TrackBusy = pgdialect.TrackBusy
+	MarkBusy  = pgdialect.MarkBusy
+)

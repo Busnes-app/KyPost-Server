@@ -400,7 +400,8 @@ func RestoreRead(ctx context.Context, db *sql.DB, epoch string) (bool, error) {
 // PostgreSQL also their schemas, "schemas"). "kept" is subject_orgs: opaque IDs that stop a
 // subject ever joining another org.
 var PurgeCoverage = map[string]string{
-	"state.agent_tokens": "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",
+	"ingress.delivery_orgs": "ingress",
+	"state.agent_tokens":    "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",
 	"state.sessions": "root-state", "state.session_revocations": "root-state", "state.auth_challenges": "root-state",
 	"state.import_jobs": "root-state", "state.ses_messages": "root-state", "state.ses_events": "root-state",
 	"state.ses_suppressions": "root-state", "state.ses_pauses": "root-state",
