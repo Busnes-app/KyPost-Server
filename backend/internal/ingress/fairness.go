@@ -11,11 +11,10 @@ import (
 //   - one org's deliveries may hold at most half of the record limit (checked at bind) and
 //     half of the payload limit (checked at accept); a busy org leaves the rest to others;
 //   - staged deliveries (RCPT bound, no DATA committed, no 250 sent) older than StagedTTL
-//     are deleted, and tombstones older than TombstoneTTL are pruned. A sender whose
-//     transaction outlives StagedTTL gets a temporary refusal at DATA and retries. StagedTTL
-//     must exceed the time a sender can take over its RCPTs (Maddy: 100 recipients at a
-//     30 s read timeout each, 50 minutes), so a delivery is never expired between two of
-//     its RCPTs and accepted for the later ones only.
+//     are archived as discarded tombstones, and tombstones older than TombstoneTTL are
+//     pruned. The tombstone refuses the ID's later RCPTs for new recipients and its DATA,
+//     so a transaction alive past StagedTTL gets a temporary refusal and retries, never an
+//     acceptance for only its later recipients. TombstoneTTL must outlive any transaction.
 //
 // ponytail: a fixed half per org; three busy orgs can still fill the buffer between them.
 // Weighted shares are the upgrade if measured load needs them.
@@ -76,17 +75,19 @@ func (s *Store) admitOrgPayload(ctx context.Context, tx *sql.Tx, gateway, id str
 	return nil
 }
 
-// expire deletes staged deliveries and tombstones past their age, at most once a minute,
+// expire archives staged deliveries and prunes tombstones past their age, at most once a minute,
 // inside the caller's writer transaction (multi mode only). Bindings and orgs cascade.
 func (s *Store) expire(ctx context.Context, tx *sql.Tx) error {
 	now := time.Now()
 	if s.orgOf == nil || now.Unix()-s.expiredAt.Load() < int64(expiryEvery/time.Second) {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM deliveries WHERE state='staged' AND created < ?", now.Add(-StagedTTL).Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM archived WHERE archived_at < ?", now.Add(-TombstoneTTL).Unix()); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM archived WHERE archived_at < ?", now.Add(-TombstoneTTL).Unix()); err != nil {
+	// An expired transaction keeps a tombstone, so it can never reopen with fewer recipients:
+	// a later RCPT for another recipient or its DATA is refused, and the sender retries.
+	if err := archive(ctx, tx, s.postgres, "INSERT", "discarded", "state='staged' AND created < ?", now.Add(-StagedTTL).Unix()); err != nil {
 		return err
 	}
 	s.expiredAt.Store(now.Unix())

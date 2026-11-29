@@ -81,7 +81,7 @@ func TestOrgShareOfTheBuffer(t *testing.T) {
 	}
 }
 
-// Multi mode deletes staged deliveries past StagedTTL and tombstones past TombstoneTTL;
+// Multi mode archives staged deliveries past StagedTTL and prunes tombstones past TombstoneTTL;
 // pending mail and newer rows stay. Single mode deletes nothing.
 func TestBufferExpiry(t *testing.T) {
 	ctx := context.Background()
@@ -119,12 +119,26 @@ func TestBufferExpiry(t *testing.T) {
 			ids = append(ids, id)
 		}
 		_ = rows.Close()
-		want := "held,kept,new,trigger"
+		want := "held,kept,new,old,trigger"
 		if !multi {
 			want = "gone,held,kept,new,old,trigger"
 		}
 		if got := strings.Join(ids, ","); got != want {
 			t.Errorf("multi=%v left %s, want %s", multi, got, want)
+		}
+		if !multi {
+			continue
+		}
+		// The expired transaction never reopens with fewer recipients: a new recipient and
+		// its DATA are refused; its own RCPT replays harmlessly.
+		if err := s.Bind(ctx, "g", "old", "", "a1@example.test"); !errors.Is(err, ErrConflict) {
+			t.Errorf("expired transaction took a new recipient: %v", err)
+		}
+		if err := s.Bind(ctx, "g", "old", "", "b1@example.test"); err != nil {
+			t.Errorf("replayed RCPT of an expired transaction: %v", err)
+		}
+		if err := s.Accept(ctx, "g", "old", "", strings.NewReader("late data")); !errors.Is(err, ErrConflict) {
+			t.Errorf("expired transaction accepted DATA: %v", err)
 		}
 	}
 }

@@ -27,7 +27,7 @@ type busyWriter struct {
 }
 
 func (b *busyWriter) WriteHeader(code int) {
-	if !b.wrote && code >= 500 && code != http.StatusServiceUnavailable && b.busy() {
+	if !b.wrote && code >= 500 && b.busy() {
 		code = http.StatusServiceUnavailable
 		b.Header().Set("Retry-After", poolBusyRetryAfter)
 	}
