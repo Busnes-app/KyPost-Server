@@ -1,0 +1,238 @@
+# SES bounce and complaint handling, and hosted send limits, design
+
+Date: 2026-11-28. Status: proposed. The build is the PR stacked on this one; see "As built".
+
+Hosted Zentri mail (`@zentrimail.com`) relays external mail through AWS SES in Frankfurt
+(`eu-central-1`). AWS grants production access only if bounces and complaints are handled. The
+owner approved this text for the AWS form, and this note makes each sentence true:
+
+> The SES account-level suppression list is enabled for bounces and complaints. Every bounce
+> notification is delivered via SNS to our platform, which verifies the SNS signature, adds
+> hard-bounced addresses to the sending account's suppression list, and returns the bounce to
+> the sender's mailbox so they can correct the address. Soft bounces are retried by SES and
+> recorded. Complaint notifications are processed the same way: the recipient is suppressed
+> for that account, and the complaint is counted against the sending account. Every account is
+> limited to 20 messages per hour and 100 recipients in any rolling 24 hours, with
+> organisation-wide caps on top. Accounts whose bounce rate exceeds 2% or complaint rate
+> exceeds 0.1% are automatically paused from sending and reviewed by staff.
+
+Paths are relative to the repository root.
+
+## Summary
+
+- **Sending is configuration.** Hosted mail goes through the native domain relay
+  (`backend/internal/mailmsg/domain_relay.go`), which speaks implicit TLS only. SES serves
+  the same SMTP host on **465** (TLS wrapper) as on 587, and `docs/DOMAIN_RELAY.md` already
+  names 465 for SES. So the hosted relay is `email-smtp.eu-central-1.amazonaws.com:465`, not
+  587 STARTTLS. Nothing about the relay changes.
+- **One new public endpoint, `POST /api/ses/sns`**, off (404) unless
+  `KYPOST_SES_SNS_TOPIC_ARN` is set. It verifies every SNS message's signature and topic
+  before reading it.
+- **Notifications map to the sender by SES message ID.** SES answers the SMTP body with
+  `250 Ok <message-id>`. KyPost records that ID against the sending account. The message
+  itself carries nothing new, so no account ID can reach a recipient.
+- **A per-account suppression list** is checked on every send path. A send to a suppressed
+  address is refused with a reason that names the address.
+- **Rates over a rolling 30 days, after 50 recipients**, pause an account above 2% hard
+  bounces or 0.1% complaints. Staff lift a pause with step-up, and the lift is audited.
+- **Hosted quota is 20 messages an hour and 100 recipients a day**. It comes from two new env
+  vars, set on the shared install. Self-hosted keeps the built-in 60 / 1,000.
+
+## SES and SNS configuration (the owner's, outside KyPost)
+
+KyPost creates no AWS resource. The owner sets:
+
+1. The SES account-level suppression list, for bounces and complaints.
+2. One SNS topic in `eu-central-1` with the topic attribute `SignatureVersion=2`, so SNS
+   signs with SHA256.
+3. The `zentrimail.com` identity's bounce and complaint notifications, sent to that topic.
+   Delivery notifications stay off.
+4. **Email feedback forwarding stays on.** SES then mails each bounce to the envelope sender,
+   which is the account's own address, so the bounce lands in the sender's mailbox. This is the
+   form's "returns the bounce to the sender's mailbox" (open question 1).
+5. One HTTPS subscription per cell to `https://<cell API host>/api/ses/sns` ("Multi-cell").
+6. `KYPOST_SES_SNS_TOPIC_ARN` on every cell's KyPost, set to the topic's ARN.
+
+## The SNS endpoint
+
+`POST /api/ses/sns` is a public route. The SNS signature is its only authentication. It does the
+following, in order, and refuses with `400` (`403` for a bad signature) at the first failure:
+
+1. **Bounded body.** At most 320 KiB, which is SNS's 256 KiB payload limit plus JSON
+   escaping. It must be one JSON object.
+2. **Allowlisted topic.** `TopicArn` must equal `KYPOST_SES_SNS_TOPIC_ARN` exactly. The ARN
+   is checked at startup (`arn:aws:sns:<region>:<12 digits>:<name>`). Its region fixes the
+   only certificate host, `sns.<region>.amazonaws.com`.
+3. **Type.** `Notification`, `SubscriptionConfirmation` or `UnsubscribeConfirmation`. Any
+   other type is refused.
+4. **Freshness.** `Timestamp` must be within 24 hours in the past and 5 minutes in the
+   future. Replays inside that window are made harmless by idempotent processing (below).
+5. **Signature.** `SignatureVersion` must be `"2"` (version 1's SHA1 is refused). The
+   `SigningCertURL` must be `https`, on host `sns.<region>.amazonaws.com` exactly, with no
+   user info, no port, no query, and a path ending `.pem`. The certificate is fetched through
+   `netguard.Dialer`, which refuses private and reserved addresses. The fetch takes 10
+   seconds at most, reads at most 16 KiB, follows no redirects and needs a `200`. The
+   certificate must be valid now. It is cached by URL, at most 16 entries, until it expires.
+   The string to sign is AWS's canonical form for the message type. The signature is
+   RSA PKCS #1 v1.5 over SHA256 with the certificate's key. A bad signature gives `403`.
+6. **Act.**
+   - `SubscriptionConfirmation`: the `SubscribeURL` must pass the same host and scheme checks
+     as the certificate URL. KyPost then GETs it through the same guarded client. It reaches
+     here only for the allowlisted topic. The response body is not logged.
+   - `UnsubscribeConfirmation`: logged, `200`, nothing done. Re-subscribing is the owner's
+     job.
+   - `Notification`: processed as below, then `200`. A database failure gives `503`, so SNS
+     retries.
+
+The route sits outside the session, CSRF and org middleware (`withPublicRoute`). It has no
+other authentication to bypass. It logs the SNS message ID and the outcome, never the
+recipients.
+
+## Mapping a notification to the sending account
+
+Two options were weighed:
+
+- **A configuration set with message tags.** KyPost would add `X-SES-CONFIGURATION-SET` and
+  `X-SES-MESSAGE-TAGS: account=<opaque>` headers, which SES strips. The tags reach only
+  configuration-set event destinations, not identity notifications. The headers are inside the
+  message KyPost builds. If an install pointed the relay at a provider that does not strip
+  them, they would reach recipients.
+- **The SES message ID from the SMTP reply (chosen).** SES answers DATA with
+  `250 Ok <message-id>`, and every bounce and complaint carries that ID as `mail.messageId`.
+  KyPost reads the reply and records `(message ID → account, recipients, time)` after an
+  accepted delivery. The message is unchanged, so nothing about the account can leak. It
+  works with identity notifications and with configuration sets. KyPost's own `Message-ID`
+  is no use: SES replaces it (`docs/DOMAIN_RELAY.md`).
+
+The ID is read in `writeSMTPMessage`, the shared MAIL/RCPT/DATA step. DATA is driven through
+`smtp.Client.Text`, so the 250 text is kept instead of discarded. Acceptance and error
+classification are unchanged. The domain relay returns the ID. `NativeOutbound` records it
+only when feedback is configured. A reply with no ID-shaped token (`[A-Za-z0-9-]{10,100}`)
+records nothing.
+
+Recording happens after the provider accepted the message. A record failure is logged and
+does not fail the send. That message's feedback is then unmapped: it is logged and dropped.
+
+## The per-account suppression list
+
+The tables live in the install-wide `state.db`, on SQLite and PostgreSQL, from the same DDL
+pattern as `send_ledger`. All four are new tables, so `CREATE TABLE IF NOT EXISTS` is their
+migration:
+
+| Table | Key | Holds | Retention |
+|---|---|---|---|
+| `ses_messages` | message ID | account, time, recipient count | 30 days |
+| `ses_events` | SNS message ID + recipient index | account, kind (`hard`, `soft`, `complaint`), time | 30 days |
+| `ses_suppressions` | account + lowercased address | reason (`bounce`, `complaint`), time | bounce: 365 days; complaint: until staff remove it |
+| `ses_pauses` | account | paused at, lifted at, reason | kept |
+
+- **Idempotence.** An event row is inserted with `ON CONFLICT DO NOTHING`. Its suppression is
+  written only if the row was new. So an SNS retry or replay counts once, and a replay cannot
+  bring back an entry the user removed.
+- **Hard bounce** (`bounceType` `Permanent`): suppress each bounced recipient for the
+  account (reason `bounce`) and record a `hard` event. A `Permanent` bounce with
+  `bounceSubType` `OnAccountSuppressionList` is suppressed but not counted, because SES sent
+  nothing.
+- **Soft bounce** (`Transient`, `Undetermined`): record a `soft` event. SES retries; there is
+  no suppression.
+- **Complaint**: suppress each complained recipient (reason `complaint`, replacing a
+  `bounce` entry) and record a `complaint` event.
+- **At send**, every recipient (To, Cc, Bcc) is checked against the account's live entries.
+  A match refuses the whole send with `422`: "Not sent: these addresses bounced or reported
+  your mail as spam, so they are on your suppression list: … Remove an address under your
+  suppression list once it is fixed." Nothing is charged. The check runs in `chargeSend`,
+  which every API send path calls: compose, client PGP, send-as verification, scheduled
+  sends, KyCalendar invites and KyPulse alerts. It also runs before out-of-office replies.
+  An auto-reply to a suppressed sender is skipped.
+- **The user** reads their list (`GET /api/send/suppressions`) and removes a bounce entry
+  (`DELETE /api/send/suppressions/{address}`). Removing a complaint entry gives `403` with
+  "only staff can remove a complaint". Staff remove any entry with
+  `DELETE /api/users/{id}/suppressions/{address}`, which needs step-up and is audited.
+- The account-level SES list still applies underneath. If a user removes an address SES has
+  also suppressed, the next send to it bounces as `OnAccountSuppressionList`. That bounce
+  re-adds the entry here and is not counted.
+
+## Rates and auto-pause
+
+- **Window**: rolling 30 days, or since the last lift if that is later.
+- **Denominator**: recipients in `ses_messages`, which counts what SES accepted for the
+  account.
+- **Minimum volume**: 50 recipients in the window before either rate applies, so one bounce
+  on a new account does not pause it.
+- **Pause** when `hard × 100 > 2 × recipients` (above 2%) or
+  `complaints × 1000 > recipients` (above 0.1%). Soft bounces never count. The check runs after
+  each new hard bounce or complaint.
+- **Pausing** writes `ses_pauses` with the rates in its reason, logs a warning naming the
+  account, and refuses every send path in `chargeSend`. The refusal is `403`: "Sending is
+  paused for this account because too much of its mail bounced or was reported as spam. Staff
+  will review it; receiving mail is not affected." Out-of-office replies stop too. Receiving,
+  reading and everything else go on. Native relay retries of messages admitted before the
+  pause still finish; they were charged and checked when admitted.
+- **Staff review**: `GET /api/admin/send-pauses` lists paused accounts with their reason
+  (platform admin). `POST /api/users/{id}/send-pause/lift` lifts one. It is org-bound, needs
+  step-up and the action digest, and is audited like the send-quota route next to it. The
+  lift sets `lifted_at`, so the rates restart from zero after review. A lift on an account that
+  is not paused is `404`.
+
+## Hosted send limits
+
+The owner's numbers are 20 messages an hour and 100 recipients in any rolling 24 hours. They
+use the existing rolling ledger (`backend/internal/state/send_ledger.go`), on top of the org
+caps K already enforces.
+
+The quota is `config.SendQuota`, but `config.yaml` lives in each install's volume, so a
+cluster cannot seed it. Two env vars set the install-wide quota instead:
+`KYPOST_SEND_MESSAGES_PER_HOUR` and `KYPOST_SEND_RECIPIENTS_PER_DAY`. Each is optional. When
+set, it replaces the matching `config.yaml` value. A per-account override set by staff still
+wins over both. Unset keeps today's behaviour exactly. The ky-kubernetes cell settings set
+them to 20 and 100.
+
+## Multi-cell
+
+SNS fans out: each cell subscribes its own API to the one topic, so every cell receives every
+notification. A cell maps `mail.messageId` in its own `state.db`. An ID it does not know was
+sent by another cell, so it logs "unmapped" and returns `200`. So:
+
+- **Which process**: the API process of each cell, at `https://<cell API host>/api/ses/sns`.
+  With several replicas any one may answer, because the tables are shared.
+- **How a notification reaches the account's cell**: SNS delivers it to every cell. Orgs
+  never move between cells, so the cell that recorded the message ID is the cell that holds
+  the account. No router is needed, no KyIdentity lookup, and the receiving workers are not
+  involved.
+- **The cost** is that each cell sees the bounce addresses of the others. They are the same
+  operator's data, and nothing is kept for an unmapped ID.
+
+## Self-hosted
+
+All of it is off unless `KYPOST_SES_SNS_TOPIC_ARN` is set. When it is off, the route is
+`404`, no SES message ID is recorded, and the suppression and pause checks do not run. The
+install's behaviour is byte-identical to today. A self-hosted install relaying through its own
+SES sets the same variable and subscribes its own URL. The send-quota env vars are separate,
+and they too are unset by default.
+
+## Open questions for the owner (built with the recommendation)
+
+1. **Who returns the bounce to the mailbox.** (a) SES email feedback forwarding, which needs
+   no code. (b) KyPost files a notice into the native mailbox itself. *Recommend (a):* SES's
+   bounce is the standard DSN that clients already understand. (b) would duplicate it. The
+   build relies on (a). Do not turn forwarding off.
+2. **Complaints at low volume.** Above 50 recipients, one complaint is over 0.1% until the
+   account has sent more than 1,000. (a) Keep 50 for both rates. (b) Use 1,000 for
+   complaints. *Recommend (a):* a hosted account that draws a complaint early is the risk AWS
+   asks about, and staff can lift the pause.
+3. **Bounce suppression retention.** (a) 365 days. (b) Until removed. *Recommend (a):*
+   mailboxes come back, and the user can remove an entry sooner.
+4. **Telling the user about a pause.** (a) Only the refusal on send. (b) Also a notice by
+   mail or push. *Recommend (a) now and (b) as a follow-up:* the refusal already explains it.
+5. **Routing across cells.** (a) SNS fan-out to every cell. (b) One central endpoint that
+   forwards using KyIdentity's org-to-cell record. *Recommend (a):* it needs no forwarding
+   hop or credentials, and an unmapped ID costs one indexed lookup.
+
+## As built
+
+The build PR, stacked on this one, implements it: the endpoint in `backend/internal/api`, SNS
+verification in `backend/internal/sesfeedback`, the tables in `backend/internal/state`, and
+DATA reply capture in `backend/internal/mailmsg`. It also updates `SECURITY.md`,
+`docs/API.md`, `docs/CONFIGURATION.md` and the backend `AGENTS.md`. Tests cover signature
+verification (good, bad, wrong host, wrong topic), the suppression check on every send path,
+the rate maths and the pause, and the staff lift.
