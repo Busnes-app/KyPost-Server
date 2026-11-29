@@ -228,3 +228,24 @@ func TestParseNotice(t *testing.T) {
 		}
 	}
 }
+
+// A certificate that cannot be fetched is retryable, not a bad signature, and
+// is not cached: the next delivery fetches again.
+func TestVerifyCertificateUnavailableIsRetryable(t *testing.T) {
+	s := newSigner(t)
+	calls := 0
+	s.v.SetFetchForTest(func(context.Context, string, int64) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("dns timeout")
+		}
+		return s.pem, nil
+	}, func() time.Time { return testNow })
+	body := s.sign(t, notification("x"))
+	if _, err := s.v.VerifySNS(context.Background(), body); !errors.Is(err, ErrCertUnavailable) || errors.Is(err, ErrSignature) {
+		t.Fatalf("fetch failure: %v", err)
+	}
+	if _, err := s.v.VerifySNS(context.Background(), body); err != nil || calls != 2 {
+		t.Fatalf("retry: %v after %d fetches", err, calls)
+	}
+}

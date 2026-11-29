@@ -287,3 +287,15 @@ func TestSESSubscriptionConfirmation(t *testing.T) {
 		t.Fatalf("other topic: %d", rec.Code)
 	}
 }
+
+// SNS retries a 5xx but not a 403, so an unreachable certificate is 503.
+func TestSESEndpointRetriesWhenCertificateUnavailable(t *testing.T) {
+	srv := newTestServer(t)
+	sns := enableSESFeedback(t, srv)
+	srv.sesVerifier.SetFetchForTest(func(context.Context, string, int64) ([]byte, error) {
+		return nil, errors.New("aws 503")
+	}, time.Now)
+	if rec := sns.post(t, srv, sesNotification("sns-x", sesBounce("m", "Permanent", "a@example.org"))); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("certificate unavailable: %d", rec.Code)
+	}
+}

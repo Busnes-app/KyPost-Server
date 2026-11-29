@@ -39,6 +39,11 @@ func (s *Server) handleSESNotification(w http.ResponseWriter, r *http.Request) {
 	}
 	m, err := s.sesVerifier.VerifySNS(r.Context(), body)
 	switch {
+	case errors.Is(err, sesfeedback.ErrCertUnavailable):
+		// SNS retries a 5xx; a 403 would drop a genuine notification for good.
+		s.logger.Warn("sns message deferred", "task_id", "ses-feedback", "result", "certificate_unavailable")
+		http.Error(w, "signing certificate unavailable; retry", http.StatusServiceUnavailable)
+		return
 	case errors.Is(err, sesfeedback.ErrSignature):
 		s.logger.Warn("sns message refused", "task_id", "ses-feedback", "result", "bad_signature")
 		http.Error(w, "signature not verified", http.StatusForbidden)

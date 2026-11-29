@@ -41,6 +41,9 @@ const (
 var (
 	// ErrSignature is a message whose signature or signing certificate fails.
 	ErrSignature = errors.New("sns: signature not verified")
+	// ErrCertUnavailable is a signing certificate that could not be fetched
+	// (network, DNS, non-200): retryable, unlike a bad signature.
+	ErrCertUnavailable = errors.New("sns: signing certificate unavailable")
 	// ErrMessage is a message refused before its signature is checked.
 	ErrMessage = errors.New("sns: message refused")
 
@@ -171,6 +174,9 @@ func (v *Verifier) VerifySNS(ctx context.Context, body []byte) (Message, error) 
 		return Message{}, ErrSignature
 	}
 	cert, err := v.cert(ctx, m.SigningCertURL)
+	if errors.Is(err, ErrCertUnavailable) {
+		return Message{}, err
+	}
 	if err != nil {
 		return Message{}, fmt.Errorf("%w: %w", ErrSignature, err)
 	}
@@ -201,7 +207,7 @@ func (v *Verifier) cert(ctx context.Context, u string) (*x509.Certificate, error
 	}
 	raw, err := v.get(ctx, u, maxCert)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrCertUnavailable, err)
 	}
 	block, _ := pem.Decode(raw)
 	if block == nil || block.Type != "CERTIFICATE" {
