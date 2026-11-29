@@ -70,11 +70,12 @@ KyPost creates no AWS resource. The owner sets:
    which is the account's own address, so the bounce lands in the sender's mailbox. This is the
    form's "returns the bounce to the sender's mailbox" (open question 1).
 6. One HTTPS subscription per topic, to its own cell's `https://<cell API host>/api/ses/sns`,
-   with a delivery policy that retries for most of the hour AWS allows (this example spans about 40 minutes). The default is 3 retries
-   20 seconds apart, so a one-minute outage would lose feedback. For example:
+   with a delivery policy that retries for most of the hour AWS allows. The default is 3 retries
+   20 seconds apart, so an extended outage can exhaust retries. For example:
    `{"healthyRetryPolicy":{"minDelayTarget":5,"maxDelayTarget":600,"numRetries":12,"numNoDelayRetries":0,"numMinDelayRetries":2,"numMaxDelayRetries":2,"backoffFunction":"exponential"}}`.
    Attach a dead-letter queue to the subscription so that anything undelivered after the hour is
-   kept for the owner to replay.
+   kept for investigation. Redrive does not bypass the 24-hour freshness check: feedback
+   older than that needs operator reconciliation, not replay to this endpoint.
 7. On each cell's KyPost, `KYPOST_SES_SNS_TOPIC_ARN` (its topic) and
    `KYPOST_SES_CONFIGURATION_SET` (its set). Both or neither, or startup is refused.
 8. The relay is `email-smtp.eu-central-1.amazonaws.com` on port **465** (implicit TLS), as
@@ -94,10 +95,12 @@ following, in order, and refuses with `400` (`403` for a bad signature) at the f
    other type is refused.
 4. **Freshness.** `Timestamp` must be within 24 hours in the past and 5 minutes in the
    future. Replays inside that window are made harmless by idempotent processing (below).
-   A genuine retry always fits: a retry keeps the original timestamp, but AWS caps an HTTP/S
-   subscription's total retry time at 3,600 seconds, a hard limit ("Amazon SNS message
-   delivery retries", SNS Developer Guide). The 23-day retry schedule applies only to
-   AWS-managed endpoints such as SQS and Lambda.
+   AWS caps the HTTP/S retry schedule at 3,600 seconds ([SNS delivery retries](https://docs.aws.amazon.com/sns/latest/dg/sns-message-delivery-retries.html));
+   the 23-day schedule is for AWS-managed endpoints such as SQS and Lambda. That cap is not
+   a delivery-latency guarantee: SNS self-throttling can queue messages before delivery,
+   and an operator can redrive a dead-letter queue later. A backlog or replay bearing a
+   timestamp older than 24 hours is refused. Monitor delivery age and the dead-letter queue;
+   recovery of aged feedback is an operator task, not an automatic replay path.
 5. **Signature.** `SignatureVersion` must be `"2"` (version 1's SHA1 is refused). The
    `SigningCertURL` must be `https`, on host `sns.<region>.amazonaws.com` exactly, with no
    user info, no port, no query, no fragment, and the path
@@ -117,7 +120,7 @@ following, in order, and refuses with `400` (`403` for a bad signature) at the f
      here only for the allowlisted topic. The response body is not logged.
    - `UnsubscribeConfirmation`: logged, `200`, nothing done. Re-subscribing is the owner's
      job.
-   - `Notification`: processed as below, then `200`. A database failure gives `503`, so SNS
+   - `Notification`: processed as below, then `200` if applied or ignored, `202` if held. A database failure gives `503`, so SNS
      retries.
 
 The route sits outside the session, CSRF and org middleware (`withPublicRoute`). It has no
@@ -155,20 +158,17 @@ exhaust the retries. That message's feedback is then unmapped.
 
 A notification can also beat the record: SES may bounce before KyPost has written the ID.
 So an unmapped notification's events wait an hour in `ses_pending` (install-wide, keyed like `ses_events`). Recording the ID applies any held events for it. Otherwise they
-expire. Only this cell's events are held: a foreign notice is dropped first ("Multi-cell").
+expire. An elected API worker sweeps expired rows once a minute, even when the cell is idle.
+Only this cell's events are held: a foreign notice is dropped first ("Multi-cell").
 
-Recording and holding cannot miss each other (review H12a). Each side writes its own row, then
-reads the other's: `RecordSESMessage` inserts the mapping, then drains `ses_pending` for that
-ID; `HoldSESEvent` inserts the pending row, then looks the mapping up and drains if found. Each
-statement commits before the next read, so whichever write commits second sees the first.
-A drain deletes only the rows it applied, by row ID, and `RecordSESEvent`'s key makes a double
-apply harmless.
+Recording and holding cannot miss each other (review H12a). The mapping and drain commit in
+one write transaction. Before holding each event, the notification path rechecks for a mapping
+in its own write transaction; if a mapping won the race, it applies the event immediately.
+SQLite and PostgreSQL serialize these writes. Only the held rows actually applied are removed.
 
-An unmapped notice answers `200`, like an applied one (review H12b). That is deliberate: its
-events are already held for an hour, as long as SNS can retry at all (an HTTP/S delivery
-policy's total retry time is capped at 3,600 seconds). A `5xx` would only make SNS redeliver
-what is already stored. The log line
-says `unmapped`, so the two cases stay distinct for operators.
+A notice with durably held events answers `202 Accepted` (review H12b), distinct from `200`
+for an applied or intentionally ignored notice. SNS need not redeliver feedback already held
+for reconciliation.
 
 ## The per-account suppression list
 
@@ -222,7 +222,9 @@ migration:
   on a new account does not pause it.
 - **Pause** when `hard × 100 > 2 × recipients` (above 2%), or when
   `complaints × 1000 > recipients` (above 0.1%) **and at least two distinct recipients
-  complained** (D4). Complainants are counted by lowercased address, so one person
+  complained** (D4). SES can report several possible complainants for one report. Those
+  addresses are suppressed but do not count toward the breakers; only reports with one
+  candidate count. Complainants are counted by lowercased address, so one person
   complaining about several messages is one complainant. Soft bounces never count. The rule is
   applied after each new hard bounce or complaint, and again at every send admission. So an
   account whose earlier feedback crosses the threshold once later sends pass the minimum, or
@@ -332,9 +334,31 @@ and they too are unset by default.
 
 ## As built
 
-The build PR, stacked on this one, implements it: the endpoint in `backend/internal/api`, SNS
-verification in `backend/internal/sesfeedback`, the tables in `backend/internal/state`, and
-DATA reply capture in `backend/internal/mailmsg`. It also updates `SECURITY.md`,
-`docs/API.md`, `docs/CONFIGURATION.md` and the backend `AGENTS.md`. Tests cover signature
-verification (good, bad, wrong host, wrong topic), the suppression check on every send path,
-the rate maths and the pause, and the staff lift.
+- `backend/internal/sesfeedback/sns.go`: `Verifier` (topic, configuration set, freshness,
+  `SignatureVersion` 2, certificate host and path, guarded fetch, LRU cache, singleflight,
+  fetch budget), `Ours` and `ParseNotice`.
+- `backend/internal/state/ses_feedback.go`: the five tables (`schema.go`, `pg_schema.go`),
+  the account, org and cell breakers (`sesRule`, `evaluateScope`),
+  `SendRefusal`, the list, removal, pause and lift. The org purge (with the org's breaker row,
+  `api.rootStateKeys`) and the tenancy store inventory include the tables.
+- `backend/internal/mailmsg/ses_header.go`: `StampSESConfigSet`, which `NativeOutbound` applies
+  on the relay path when feedback is on.
+- `backend/internal/mailmsg`: `writeSMTPMessageReply` drives DATA through `smtp.Client.Text` and
+  keeps the 250 text; `DomainRelay.DeliverID` returns the ID. `Deliver` is unchanged for its
+  other callers.
+- `backend/internal/sso/native_outbound.go`: `NativeOutbound.Feedback` records the ID after an
+  accepted delivery. The API and daemon set it only when feedback is on.
+- `backend/internal/api/ses_feedback.go`: the routes. `chargeSend` now takes recipient addresses
+  and runs `SendRefusal` first, so the existing `TestEverySendPathChargesTheQuota` invariant
+  covers the check too. Out-of-office runs it in `processor.sesRefusesOOO`.
+- `backend/internal/config`: `KYPOST_SEND_MESSAGES_PER_HOUR`, `KYPOST_SEND_RECIPIENTS_PER_DAY`
+  (`InstallSendQuota`), `KYPOST_SES_SNS_TOPIC_ARN` and `KYPOST_SES_CONFIGURATION_SET`
+  (`SESVerifier`, which also refuses a multi deployment of more than one cell), all checked by
+  `CheckEnv`. All four join the replica fingerprint only when set.
+- **Not built: a web UI for the suppression list and the pause review.** Users and staff have
+  the API routes. A settings panel is a follow-up.
+- **Unproven:** a real SNS signature and certificate, and a real SES `250` reply. The tests use
+  a generated RSA key and a scripted SMTP server, because there are no AWS credentials here.
+  Before production access, the owner should confirm one live bounce reaches the mailbox and
+  the suppression list, tagged with the cell's configuration set, and that SES removed the
+  `X-SES-CONFIGURATION-SET` header from the delivered copy.

@@ -23,6 +23,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 
 	"gopkg.in/yaml.v3"
@@ -95,7 +96,50 @@ var (
 	ReceivingIPConcurrency   = IntEnv{"KYPOST_RECEIVING_IP_CONCURRENCY", 2, 1, 64}
 	ReceivingRatePerMinute   = IntEnv{"KYPOST_RECEIVING_RATE_PER_MINUTE", 30, 1, 60_000}
 	ReceivingIPRatePerMinute = IntEnv{"KYPOST_RECEIVING_IP_RATE_PER_MINUTE", 10, 1, 60_000}
+	// Unset (0) keeps config.yaml's sendQuota; set, each replaces its half (InstallSendQuota).
+	SendMessagesPerHour  = IntEnv{"KYPOST_SEND_MESSAGES_PER_HOUR", 0, 1, 1_000_000}
+	SendRecipientsPerDay = IntEnv{"KYPOST_SEND_RECIPIENTS_PER_DAY", 0, 1, 10_000_000}
 )
+
+// SESTopicARNEnv turns SES bounce and complaint handling on (sesfeedback),
+// with SESConfigSetEnv: the cell's own topic and configuration set (owner D4).
+const (
+	SESTopicARNEnv  = "KYPOST_SES_SNS_TOPIC_ARN"
+	SESConfigSetEnv = "KYPOST_SES_CONFIGURATION_SET"
+)
+
+// SESVerifier is the SNS verifier for this cell's topic and configuration
+// set, or nil when SES feedback is off.
+func SESVerifier() (*sesfeedback.Verifier, error) {
+	arn := strings.TrimSpace(os.Getenv(SESTopicARNEnv))
+	set := strings.TrimSpace(os.Getenv(SESConfigSetEnv))
+	if arn == "" && set == "" {
+		return nil, nil
+	}
+	if mode, _, err := Tenancy(); err == nil && mode == TenancyMulti {
+		// One topic per cell: a deployment serving several cells would mix
+		// their feedback in one state.db.
+		if cells, err := Cells(os.Getenv("KY_CELLS")); err == nil && len(cells) != 1 {
+			return nil, errors.New("SES feedback (KYPOST_SES_SNS_TOPIC_ARN) needs KY_CELLS to name exactly one cell: each cell has its own SNS topic and configuration set")
+		}
+	}
+	return sesfeedback.NewVerifier(arn, set)
+}
+
+// InstallSendQuota is the install-wide quota: config.yaml's q (the built-in
+// default if invalid), each half then replaced by its env var when set.
+func InstallSendQuota(q SendQuota) SendQuota {
+	if !q.Valid() {
+		q = Default().SendQuota
+	}
+	if v, err := SendMessagesPerHour.Get(); err == nil && v > 0 {
+		q.MessagesPerHour = v
+	}
+	if v, err := SendRecipientsPerDay.Get(); err == nil && v > 0 {
+		q.RecipientsPerDay = v
+	}
+	return q
+}
 
 // Get reads e. A set but malformed or out-of-range value is an error naming the variable.
 func (e IntEnv) Get() (int, error) {
@@ -127,7 +171,7 @@ func EnvBool(key string) (bool, error) {
 // processes refuse the same bad value at startup instead of defaulting.
 func CheckEnv() error {
 	var bad []string
-	for _, e := range []IntEnv{WebPort, SMTPPort, PoWMaxNumber, UnhealthyRestartSeconds, ClassifyConcurrency, ClassifyPaceMS, ReceivingConcurrency, ReceivingIPConcurrency, ReceivingRatePerMinute, ReceivingIPRatePerMinute} {
+	for _, e := range []IntEnv{WebPort, SMTPPort, PoWMaxNumber, UnhealthyRestartSeconds, ClassifyConcurrency, ClassifyPaceMS, ReceivingConcurrency, ReceivingIPConcurrency, ReceivingRatePerMinute, ReceivingIPRatePerMinute, SendMessagesPerHour, SendRecipientsPerDay} {
 		if _, err := e.Get(); err != nil {
 			bad = append(bad, err.Error())
 		}
@@ -136,6 +180,9 @@ func CheckEnv() error {
 		if _, err := EnvBool(key); err != nil {
 			bad = append(bad, err.Error())
 		}
+	}
+	if _, err := SESVerifier(); err != nil {
+		bad = append(bad, err.Error())
 	}
 	if mode, _, err := Tenancy(); err != nil {
 		bad = append(bad, err.Error())

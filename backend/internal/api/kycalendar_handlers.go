@@ -236,7 +236,7 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 	}
 
 	// Keyed by the event ID, so a retry of a lost answer is charged once.
-	wait, err := s.chargeSend(ctx, "kycalendar:"+u.ID+":"+eventID, u.ID, len(recipients), time.Now())
+	wait, err := s.chargeSend(ctx, "kycalendar:"+u.ID+":"+eventID, u.ID, recipients, time.Now())
 	switch {
 	case errors.Is(err, state.ErrSendQuota):
 		f := refuse(http.StatusTooManyRequests, "rate_limited", "the user's sending quota is reached")
@@ -244,6 +244,10 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 		return f
 	case errors.Is(err, state.ErrSendTooLarge):
 		return refuse(http.StatusUnprocessableEntity, "too_many_recipients", "more recipients than the user's daily quota")
+	case errors.Is(err, state.ErrSendPaused):
+		return refuse(http.StatusForbidden, "send_paused", "the user's sending is paused for review")
+	case errors.As(err, new(*state.SuppressedError)):
+		return refuse(http.StatusUnprocessableEntity, "suppressed", "a recipient is on the user's suppression list")
 	case err != nil:
 		return errUnavailable
 	}

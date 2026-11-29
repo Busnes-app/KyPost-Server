@@ -42,6 +42,10 @@ import (
 
 // Run dispatches the process mode and blocks until shutdown for long-running modes.
 func Run(args []string) error {
+	// Every way in, first: a hosted build has no single-tenant mode to fall back to.
+	if err := config.HostedCommand(args); err != nil {
+		return err
+	}
 	if len(args) > 0 && args[0] == "migrate-to-postgres" {
 		return runMigrateToPostgres(args[1:], os.Stdout)
 	}
@@ -578,6 +582,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartVersionMonitor,
 			srv.StartScheduledSendSweeper,
 			srv.StartAgentTokenSweeper,
+			srv.StartSESSweeper,
 			srv.StartOrgPoller,
 			func(ctx context.Context) {
 				cleanCoordination(ctx, d.store, func(err error) {

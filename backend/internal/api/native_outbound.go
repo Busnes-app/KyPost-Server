@@ -17,7 +17,11 @@ import (
 )
 
 func (s *Server) nativeOutbound() sso.NativeOutbound {
-	return sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate()}
+	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate()}
+	if s.sesVerifier != nil && s.globalStore != nil {
+		out.Feedback, out.SESConfigSet = s.globalStore, s.sesVerifier.ConfigSet()
+	}
+	return out
 }
 
 // The existing OK response still means confirmed primary SMTP acceptance. A

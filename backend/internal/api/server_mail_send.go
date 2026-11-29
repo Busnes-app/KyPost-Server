@@ -785,7 +785,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if !s.admitSend(w, r.Context(), ac.UserID, len(recipients)) {
+		if !s.admitSend(w, r.Context(), ac.UserID, recipients) {
 			return
 		}
 		if req.CalendarReply != nil {
@@ -874,7 +874,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 	}
 	// Charged after every refusal above, which a client answers by sending
 	// again; a scheduled send is charged when it goes out.
-	if req.SendAt.IsZero() && !s.admitSend(w, r.Context(), ac.UserID, len(recipients)) {
+	if req.SendAt.IsZero() && !s.admitSend(w, r.Context(), ac.UserID, recipients) {
 		return
 	}
 

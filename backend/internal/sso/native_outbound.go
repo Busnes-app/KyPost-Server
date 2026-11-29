@@ -25,6 +25,11 @@ var ErrNativeOutboundStale = errors.New("queued sender authority changed; retain
 // (tenancy design "Org status"); it is retried, never quarantined.
 var ErrNativeOutboundHeld = errors.New("sending is held for this account; the job stays queued")
 
+// ErrNativeOutboundSuppressed refuses a queued delivery to an address that
+// went on the account's SES suppression list after the job was admitted; the
+// job is quarantined, never sent.
+var ErrNativeOutboundSuppressed = errors.New("a recipient of this queued delivery is on the account's suppression list")
+
 // NativeOutbound coordinates current authority and durable storage, shared by
 // foreground sends and recovery workers. Construction alone authorizes nothing.
 // Callers select this only in explicit native mode and preflight MIME/PGP policy.
@@ -39,6 +44,15 @@ type NativeOutbound struct {
 	Orgs interface {
 		Serve(ctx context.Context, org string) error
 	}
+	// Feedback, when set (SES feedback on; a *state.Store), records each
+	// accepted relay message ID and rechecks pauses and suppressions on retry.
+	Feedback interface {
+		RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error
+		SendRefusal(ctx context.Context, userID, orgID string, recipients []string, now int64) error
+	}
+	// SESConfigSet, with Feedback, is the cell's SES configuration set, which
+	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
+	SESConfigSet string
 }
 
 type NativeOutboundResult struct {
@@ -48,6 +62,7 @@ type NativeOutboundResult struct {
 }
 type nativeOutboundClaim struct {
 	id, token, from, source, dir string
+	userID, orgID                string
 	sequence                     int
 	independent                  bool
 	deliveries                   int
@@ -307,7 +322,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if err != nil {
 				return err
 			}
-			claim = nativeOutboundClaim{id: id, token: token, from: job.From, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
+			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return nil
 		})
 	})
@@ -355,12 +370,25 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil) {
 			return ErrNativeOutboundHeld
 		}
+		// SES feedback since admission: a pause holds the job until staff lift
+		// it; a newly suppressed recipient quarantines it.
+		if s.Feedback != nil && sequence < len(job.Deliveries) {
+			var suppressed *state.SuppressedError
+			switch err := s.Feedback.SendRefusal(ctx, u.ID, u.OrgID, job.Deliveries[sequence].Recipients, time.Now().Unix()); {
+			case errors.Is(err, state.ErrSendPaused):
+				return ErrNativeOutboundHeld
+			case errors.As(err, &suppressed):
+				return ErrNativeOutboundSuppressed
+			case err != nil:
+				return err
+			}
+		}
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, sequence, relay.Generation)
 			if err != nil {
 				return err
 			}
-			claim = nativeOutboundClaim{id: id, token: token, from: job.From, sequence: sequence, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
+			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, sequence: sequence, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return nil
 		})
 	})
@@ -373,8 +401,17 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
-	submission := c.relay.Deliver(c.from, c.delivery.Recipients, c.delivery.Raw)
+	raw := c.delivery.Raw
+	if s.SESConfigSet != "" && c.relay.Mode != "direct" {
+		if stamped, err := mailmsg.StampSESConfigSet(raw, s.SESConfigSet); err == nil {
+			raw = stamped // else DeliverID refuses raw for the same reason
+		}
+	}
+	messageID, submission := c.relay.DeliverID(c.from, c.delivery.Recipients, raw)
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
+	if result.Accepted && messageID != "" && s.Feedback != nil {
+		s.recordSESMessage(ctx, c, messageID)
+	}
 	if submission != nil && s.Logger != nil {
 		// Provider text can echo credentials or correspondence. Retain only a
 		// bounded reply code and existing acceptance classification, never Error().
@@ -411,6 +448,27 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 		result.SentSaved = err == nil
 	}
 	return result, submission
+}
+
+// sesRecordRetries spaces the attempts to map an accepted message's SES ID.
+var sesRecordRetries = []time.Duration{0, 250 * time.Millisecond, time.Second, 4 * time.Second}
+
+// recordSESMessage maps an accepted delivery's SES message ID, retrying a
+// transient failure. With feedback on, admission and Submit needed the same
+// store moments before, so only a blip in between reaches the last attempt;
+// the send stands either way, and that message's feedback is then unmapped.
+func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundClaim, messageID string) {
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	for _, wait := range sesRecordRetries {
+		time.Sleep(wait)
+		if err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, c.orgID, len(c.delivery.Recipients), time.Now().Unix()); err == nil {
+			return
+		}
+	}
+	if s.Logger != nil {
+		s.Logger.Error("ses message id not recorded; its bounces and complaints will be unmapped", "correlation_id", c.id, "error", err.Error())
+	}
 }
 
 // openStorage proves immutable historical storage only. It deliberately allows
@@ -523,7 +581,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 			primaryAccepted = result.Accepted
 		}
 		if submitErr != nil {
-			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) {
+			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
 					return quarantineErr
 				}

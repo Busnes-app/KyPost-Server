@@ -369,3 +369,41 @@ func TestOutOfOfficeSkipsMaskedDelivery(t *testing.T) {
 		}
 	}
 }
+
+// With SES feedback on, an auto-reply skips a suppressed sender and a paused account.
+func TestOutOfOfficeReplySESFeedback(t *testing.T) {
+	t.Setenv(config.SESTopicARNEnv, "arn:aws:sns:eu-central-1:123456789012:ses-feedback")
+	t.Setenv(config.SESConfigSetEnv, "kypost-cell-a")
+	now := time.Now().Unix()
+	for name, tc := range map[string]struct {
+		setup func(h *oooHarness)
+		want  int
+	}{
+		"clean": {func(*oooHarness) {}, 1},
+		"sender suppressed": {func(h *oooHarness) {
+			if _, err := h.p.globalStore.RecordSESEvent(context.Background(), "n:0", h.userID, "", state.SESHard, "Alice@example.com", now); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+		"account paused": {func(h *oooHarness) {
+			ctx := context.Background()
+			_ = h.p.globalStore.RecordSESMessage(ctx, "m", h.userID, "", 50, now)
+			_, _ = h.p.globalStore.RecordSESEvent(ctx, "n:0", h.userID, "m", state.SESComplaint, "other@example.com", now)
+			_, _ = h.p.globalStore.RecordSESEvent(ctx, "n:1", h.userID, "m", state.SESComplaint, "third@example.com", now)
+			if paused, _, err := h.p.globalStore.EvaluateSESPause(ctx, h.userID, "", now); paused == "" || err != nil {
+				t.Fatal(paused, err)
+			}
+		}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newOOOHarness(t)
+			h.member = true
+			uc := h.ctx(t, oooOn(), []byte(oooBase+"\r\nhi\r\n"))
+			tc.setup(h)
+			h.p.outOfOfficeReply(t.Context(), uc, imapadapter.Message{ID: "1", Sender: "alice@example.com"}, "bob@x.test")
+			if got := len(h.sent) + len(h.queued); got != tc.want {
+				t.Fatalf("replies %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
