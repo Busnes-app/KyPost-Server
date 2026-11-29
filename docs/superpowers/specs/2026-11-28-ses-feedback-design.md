@@ -111,12 +111,17 @@ only when feedback is configured. A reply with no ID-shaped token (`[A-Za-z0-9-]
 records nothing.
 
 Recording happens after the provider accepted the message. A record failure is logged and
-does not fail the send. That message's feedback is then unmapped: it is logged and dropped.
+does not fail the send. That message's feedback is then unmapped.
+
+A notification can also beat the record: SES may bounce before KyPost has written the ID.
+So an unmapped notification's events wait an hour in `ses_pending` (install-wide, keyed by SNS
+message ID and recipient). Recording the ID applies any held events for it. Otherwise they
+expire.
 
 ## The per-account suppression list
 
 The tables live in the install-wide `state.db`, on SQLite and PostgreSQL, from the same DDL
-pattern as `send_ledger`. All four are new tables, so `CREATE TABLE IF NOT EXISTS` is their
+pattern as `send_ledger`. All five are new tables, so `CREATE TABLE IF NOT EXISTS` is their
 migration:
 
 | Table | Key | Holds | Retention |
@@ -125,6 +130,7 @@ migration:
 | `ses_events` | SNS message ID + recipient index | account, kind (`hard`, `soft`, `complaint`), time | 30 days |
 | `ses_suppressions` | account + lowercased address | reason (`bounce`, `complaint`), time | bounce: 365 days; complaint: until staff remove it |
 | `ses_pauses` | account | paused at, lifted at, reason | kept |
+| `ses_pending` | SNS message ID + recipient index | SES message ID, kind, address (no account yet) | 1 hour |
 
 - **Idempotence.** An event row is inserted with `ON CONFLICT DO NOTHING`. Its suppression is
   written only if the row was new. So an SNS retry or replay counts once, and a replay cannot
@@ -194,7 +200,8 @@ them to 20 and 100.
 
 SNS fans out: each cell subscribes its own API to the one topic, so every cell receives every
 notification. A cell maps `mail.messageId` in its own `state.db`. An ID it does not know was
-sent by another cell, so it logs "unmapped" and returns `200`. So:
+was sent by another cell, or it arrived before the record. The cell logs "unmapped", holds
+the events for an hour (above) and returns `200`. So:
 
 - **Which process**: the API process of each cell, at `https://<cell API host>/api/ses/sns`.
   With several replicas any one may answer, because the tables are shared.
@@ -203,7 +210,7 @@ sent by another cell, so it logs "unmapped" and returns `200`. So:
   the account. No router is needed, no KyIdentity lookup, and the receiving workers are not
   involved.
 - **The cost** is that each cell sees the bounce addresses of the others. They are the same
-  operator's data, and nothing is kept for an unmapped ID.
+  operator's data. An unmapped ID's events are kept for one hour, then deleted.
 
 ## Self-hosted
 
