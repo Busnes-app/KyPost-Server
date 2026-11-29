@@ -74,7 +74,8 @@ KyPost creates no AWS resource. The owner sets:
    20 seconds apart, so a one-minute outage would lose feedback. For example:
    `{"healthyRetryPolicy":{"minDelayTarget":5,"maxDelayTarget":600,"numRetries":12,"numNoDelayRetries":0,"numMinDelayRetries":2,"numMaxDelayRetries":2,"backoffFunction":"exponential"}}`.
    Attach a dead-letter queue to the subscription so that anything undelivered after the hour is
-   kept for the owner to replay.
+   kept for investigation. Redrive does not bypass the 24-hour freshness check: feedback
+   older than that needs operator reconciliation, not replay to this endpoint.
 7. On each cell's KyPost, `KYPOST_SES_SNS_TOPIC_ARN` (its topic) and
    `KYPOST_SES_CONFIGURATION_SET` (its set). Both or neither, or startup is refused.
 8. The relay is `email-smtp.eu-central-1.amazonaws.com` on port **465** (implicit TLS), as
@@ -155,7 +156,8 @@ exhaust the retries. That message's feedback is then unmapped.
 
 A notification can also beat the record: SES may bounce before KyPost has written the ID.
 So an unmapped notification's events wait an hour in `ses_pending` (install-wide, keyed like `ses_events`). Recording the ID applies any held events for it. Otherwise they
-expire. Only this cell's events are held: a foreign notice is dropped first ("Multi-cell").
+expire. An elected API worker sweeps expired rows once a minute, even when the cell is idle.
+Only this cell's events are held: a foreign notice is dropped first ("Multi-cell").
 
 Recording and holding cannot miss each other (review H12a). Each side writes its own row, then
 reads the other's: `RecordSESMessage` inserts the mapping, then drains `ses_pending` for that
