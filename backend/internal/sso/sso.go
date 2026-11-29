@@ -115,8 +115,8 @@ func (s *Store) loadUnlocked() SSOSettings {
 	}
 
 	var cfg SSOSettings
-	// The end-to-end test build loads no issuer outside .test: it reads as unconfigured.
-	if err := json.Unmarshal(data, &cfg); err != nil || config.MultiTenantBuild && config.CheckTestIssuer(cfg.IssuerURL) != nil {
+	// A build that opens multi mode loads no issuer outside its own (CheckBuildIssuer): it reads as unconfigured.
+	if err := json.Unmarshal(data, &cfg); err != nil || config.MultiTenantBuild && config.CheckBuildIssuer(cfg.IssuerURL) != nil {
 		return SSOSettings{
 			AutoProvision: true,
 		}
@@ -282,7 +282,7 @@ func ValidateIssuerURL(raw string, allowInsecure bool) error {
 		return errors.New("issuer URL must not carry a query string or fragment")
 	}
 	if config.MultiTenantBuild {
-		if err := config.CheckTestIssuer(trimmed); err != nil {
+		if err := config.CheckBuildIssuer(trimmed); err != nil {
 			return err
 		}
 	}
