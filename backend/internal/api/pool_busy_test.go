@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -34,4 +35,48 @@ func TestPoolBusyIs503(t *testing.T) {
 			t.Errorf("busy=%v status %d: got %d Retry-After %q", c.busy, c.status, rec.Code, rec.Header().Get("Retry-After"))
 		}
 	}
+}
+
+func TestPoolBusyPreservesFlusher(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		var outer http.ResponseWriter = rec
+		if !enabled {
+			outer = struct{ http.ResponseWriter }{rec}
+		}
+		h := withPoolBusy(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, ok := w.(http.Flusher)
+			if ok != enabled {
+				t.Fatalf("Flusher exposed=%v, want %v", ok, enabled)
+			}
+			if enabled {
+				flusher.Flush()
+				if !rec.Flushed {
+					t.Fatal("flush did not reach the underlying response")
+				}
+				dbbackend.MarkBusy(r.Context())
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		h.ServeHTTP(outer, httptest.NewRequest(http.MethodGet, "/stream", nil))
+		if enabled && (rec.Code != http.StatusOK || rec.Header().Get("Retry-After") != "") {
+			t.Fatal("pool-busy handling attempted to rewrite a flushed response")
+		}
+	}
+}
+
+var errTestPoolFlush = errors.New("flush failed")
+
+type failingPoolFlusher struct{ http.ResponseWriter }
+
+func (failingPoolFlusher) Flush()            {}
+func (failingPoolFlusher) FlushError() error { return errTestPoolFlush }
+
+func TestPoolBusyPreservesFlushError(t *testing.T) {
+	h := withPoolBusy(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := http.NewResponseController(w).Flush(); !errors.Is(err, errTestPoolFlush) {
+			t.Fatalf("controller flush error = %v", err)
+		}
+	}))
+	h.ServeHTTP(failingPoolFlusher{httptest.NewRecorder()}, httptest.NewRequest(http.MethodGet, "/stream", nil))
 }

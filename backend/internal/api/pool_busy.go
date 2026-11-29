@@ -16,7 +16,12 @@ const poolBusyRetryAfter = "5"
 func withPoolBusy(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, busy := dbbackend.TrackBusy(r.Context())
-		next.ServeHTTP(&busyWriter{ResponseWriter: w, busy: busy}, r.WithContext(ctx))
+		bw := &busyWriter{ResponseWriter: w, busy: busy}
+		var wrapped http.ResponseWriter = bw
+		if _, ok := w.(http.Flusher); ok {
+			wrapped = &flushingBusyWriter{bw}
+		}
+		next.ServeHTTP(wrapped, r.WithContext(ctx))
 	})
 }
 
@@ -42,3 +47,12 @@ func (b *busyWriter) Write(p []byte) (int, error) {
 
 // Unwrap lets http.ResponseController reach the connection's deadlines and flusher.
 func (b *busyWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter }
+
+type flushingBusyWriter struct{ *busyWriter }
+
+func (b *flushingBusyWriter) Flush() { _ = b.FlushError() }
+
+func (b *flushingBusyWriter) FlushError() error {
+	b.wrote = true
+	return http.NewResponseController(b.ResponseWriter).Flush()
+}
