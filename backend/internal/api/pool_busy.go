@@ -18,8 +18,8 @@ func withPoolBusy(next http.Handler) http.Handler {
 		ctx, busy := dbbackend.TrackBusy(r.Context())
 		bw := &busyWriter{ResponseWriter: w, busy: busy}
 		var wrapped http.ResponseWriter = bw
-		if _, ok := w.(http.Flusher); ok {
-			wrapped = &flushingBusyWriter{bw}
+		if f, ok := w.(interface{ Flush() }); ok {
+			wrapped = &flushingBusyWriter{bw, f.Flush}
 		}
 		next.ServeHTTP(wrapped, r.WithContext(ctx))
 	})
@@ -48,11 +48,18 @@ func (b *busyWriter) Write(p []byte) (int, error) {
 // Unwrap lets http.ResponseController reach the connection's deadlines and flusher.
 func (b *busyWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter }
 
-type flushingBusyWriter struct{ *busyWriter }
+type flushingBusyWriter struct {
+	*busyWriter
+	flush func()
+}
 
 func (b *flushingBusyWriter) Flush() { _ = b.FlushError() }
 
 func (b *flushingBusyWriter) FlushError() error {
 	b.wrote = true
-	return http.NewResponseController(b.ResponseWriter).Flush()
+	if f, ok := b.ResponseWriter.(interface{ FlushError() error }); ok {
+		return f.FlushError()
+	}
+	b.flush()
+	return nil
 }
