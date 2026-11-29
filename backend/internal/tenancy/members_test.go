@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -46,5 +47,38 @@ func TestMailboxMembersCap(t *testing.T) {
 	}
 	if n, err := ImportRows(ctx, db, []string{"mbx-a"}); err != nil || n != 0 {
 		t.Fatalf("the purge check counts %d rows: %v", n, err)
+	}
+}
+
+// Concurrent replacements leave one whole list, never a mix of two.
+func TestMailboxMembersConcurrentReplace(t *testing.T) {
+	db, err := Open(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	lists := [2][]string{}
+	for i := range MaxMailboxMembers {
+		lists[0] = append(lists[0], fmt.Sprint("a", i))
+		lists[1] = append(lists[1], fmt.Sprint("b", i))
+	}
+	for range 20 {
+		var wg sync.WaitGroup
+		for _, l := range lists {
+			wg.Go(func() {
+				if err := SetMailboxMembers(ctx, db, "mbx-a", l); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		got, err := MailboxMembers(ctx, db, "mbx-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, slices.Sorted(slices.Values(lists[0]))) && !slices.Equal(got, slices.Sorted(slices.Values(lists[1]))) {
+			t.Fatalf("a mixed list: %v", got)
+		}
 	}
 }

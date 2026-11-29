@@ -59,6 +59,15 @@ func EncryptsStrongly(armored string) bool {
 	return err == nil && EncryptsNow(armored) && requireStrongRSA(key, false) == nil
 }
 
+// KeyVersion is armored's OpenPGP key version (4 or 6), 0 when it does not parse.
+func KeyVersion(armored string) int {
+	key, err := crypto.NewKeyFromArmored(armored)
+	if err != nil {
+		return 0
+	}
+	return key.GetVersion()
+}
+
 // SignsNow reports whether armored can sign at this moment:
 // parseable, not revoked or expired, with a currently valid signing key.
 func SignsNow(armored string) bool {

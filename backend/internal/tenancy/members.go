@@ -3,6 +3,7 @@ package tenancy
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
 )
@@ -17,41 +18,33 @@ var ErrTooManyMembers = errors.New("a shared mailbox has at most 20 members besi
 
 // MailboxMembers lists mailbox's members besides its owner, sorted.
 func MailboxMembers(ctx context.Context, db *sql.DB, mailbox string) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT user_id FROM mailbox_members WHERE mailbox = ? ORDER BY user_id`, mailbox)
+	var list string
+	err := db.QueryRowContext(ctx, `SELECT members FROM mailbox_members WHERE mailbox = ?`, mailbox).Scan(&list)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []string{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
+	var out []string
+	if err := json.Unmarshal([]byte(list), &out); err != nil || len(out) > MaxMailboxMembers {
+		return nil, errors.New("tenancy: a shared mailbox's member list is damaged")
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// SetMailboxMembers replaces mailbox's members in one transaction. The caller has checked
-// each is an account of the owner's org.
+// SetMailboxMembers replaces mailbox's members. The list is one row, so a replacement is a
+// single statement: concurrent replacements leave one of them, never a mix. The caller has
+// checked each is an account of the owner's org.
 func SetMailboxMembers(ctx context.Context, db *sql.DB, mailbox string, members []string) error {
 	members = slices.Compact(slices.Sorted(slices.Values(members)))
 	if len(members) > MaxMailboxMembers {
 		return ErrTooManyMembers
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	list, err := json.Marshal(members)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM mailbox_members WHERE mailbox = ?`, mailbox); err != nil {
-		return err
-	}
-	for _, id := range members {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO mailbox_members(mailbox, user_id) VALUES(?, ?)`, mailbox, id); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	_, err = db.ExecContext(ctx, `INSERT INTO mailbox_members(mailbox, members) VALUES(?, ?) ON CONFLICT(mailbox) DO UPDATE SET members = excluded.members`, mailbox, string(list))
+	return err
 }

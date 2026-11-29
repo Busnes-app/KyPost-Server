@@ -45,8 +45,10 @@ var errNoIncomingKey = errors.New("no usable key to encrypt incoming mail to")
 
 // sealTo returns raw encrypted to u's incoming key and every member's, or nil when raw is
 // already PGP-encrypted and stays as it is. With no usable key among them it is
-// errNoIncomingKey. Members' keys are usable (memberKeys); keys of mixed versions all fall
-// back to v4, since one OpenPGP message cannot mix them.
+// errNoIncomingKey. One OpenPGP message cannot mix key versions: when the preferred keys
+// differ, each recipient uses whichever of its keys has the version of the first
+// recipient's stored key (the owner's, when the owner can read), and a member with neither
+// is left out, so no member's key can block the others' mail.
 func sealTo(u users.User, raw []byte, devices func(id string) func() (*state.Store, error), members []users.User) ([]byte, error) {
 	recipients := members
 	if usableIncomingKey(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
@@ -59,23 +61,29 @@ func sealTo(u users.User, raw []byte, devices func(id string) func() (*state.Sto
 		return nil, nil
 	}
 	keys := make([]string, 0, len(recipients))
-	v6 := 0
+	versions := map[int]bool{}
 	for _, r := range recipients {
 		key, err := IncomingPublicKey(r, devices(r.ID))
 		if err != nil {
 			return nil, err
 		}
 		if len(recipients) > 1 && !pgpmail.EncryptsStrongly(key) {
-			key = r.PGPPublicKey // every recipient's v4 key encrypts (checked above)
-		}
-		if key != r.PGPPublicKey {
-			v6++
+			key = r.PGPPublicKey // every recipient's stored key encrypts (checked above)
 		}
 		keys = append(keys, key)
+		versions[pgpmail.KeyVersion(key)] = true
 	}
-	if v6 != 0 && v6 != len(keys) {
+	if len(versions) > 1 {
+		want := pgpmail.KeyVersion(recipients[0].PGPPublicKey)
+		preferred := keys
+		keys = nil
 		for i, r := range recipients {
-			keys[i] = r.PGPPublicKey
+			switch {
+			case pgpmail.KeyVersion(preferred[i]) == want:
+				keys = append(keys, preferred[i])
+			case pgpmail.KeyVersion(r.PGPPublicKey) == want:
+				keys = append(keys, r.PGPPublicKey)
+			}
 		}
 	}
 	sealed, err := pgpmail.EncryptStoredMIME(raw, keys[0], keys[1:]...)

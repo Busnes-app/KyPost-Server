@@ -17,7 +17,8 @@ This design adds the smallest membership model the rule needs, and the fan-out.
   its owner. The owner stays the account the ledger names; nothing in the ledger, its fences or its
   backups changes.
 - **Multi-tenant mode only.** Members live in `tenancy.db`, table `mailbox_members (mailbox,
-  user_id)`, which only a multi install has. Single mode has no members, so its seal, its mailboxes
+  members)`, one JSON list per mailbox, so a replacement is one statement and concurrent
+  replacements leave one whole list. Only a multi install has the table. Single mode has no members, so its seal, its mailboxes
   and its golden tests are unchanged byte for byte.
 - **Same org only.** A member is another native account (`NativeMailboxSource` set) whose
   `OrgID` equals the owner's. `OrgID` is write-once, so a member cannot move orgs later. The seal
@@ -48,9 +49,11 @@ keeps one copy per mailbox so that Bcc recipients and other orgs stay hidden. Th
 this seal, so every path fans out.
 
 - **Keys and versions.** Each recipient's key is picked as it is for an owner
-  (`IncomingPublicKey`: v6 once every paired device is ready, else v4). One OpenPGP message cannot
-  mix v4 and v6 recipients, so if the picks differ, every recipient gets their v4 key, which every
-  account has.
+  (`IncomingPublicKey`: v6 once every paired device is ready, else the stored key). One OpenPGP
+  message cannot mix v4 and v6 recipients. If the picks differ, every recipient uses whichever of
+  their keys has the version of the first recipient's stored key (the owner's, when the owner can
+  read). A member with no key of that version is left out of that message. Versions are read from
+  the certificates themselves, never assumed from the field that holds them.
 - **Key holds.** Each member's key is read first, under that member's own `HoldIncomingKey`,
   which is released as soon as the key has been read. Only then is the owner's key held, through
   the commit, as before. So a delivery never waits for a hold while it keeps one. Concurrent
@@ -125,6 +128,10 @@ built"). These are still to do before shared mailboxes are usable by members, an
 - `TestIncomingSealSkipsMemberKeyThatCannotEncrypt`: a signing-only member is left out and the
   owner still decrypts. `TestIncomingSealReadsMembersBeforeHoldingTheOwner`: the owner's key can
   change during the member lookup, so no owner hold is live there.
+- `TestIncomingSealLeavesOutAMemberOfAnotherKeyVersion`: a v4 owner and a member holding only a
+  v6 certificate; the owner still decrypts.
+- `TestMailboxMembersConcurrentReplace` (tenancy): two concurrent replacements never leave a
+  mix of both.
 - `TestMailboxMembersCap` (tenancy): 21 members are refused; the list replaces atomically.
 - `TestAdminMailboxMembers` (api): single mode answers 409, and in multi mode an other-org member,
   the owner and a non-native account are refused with `invalid_member`.

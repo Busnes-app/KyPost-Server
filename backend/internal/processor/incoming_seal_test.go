@@ -814,3 +814,48 @@ func TestIncomingSealReadsMembersBeforeHoldingTheOwner(t *testing.T) {
 		t.Fatalf("not sealed to the key read under the hold: %v", err)
 	}
 }
+
+// A v4 owner and a member whose stored key is a v6 certificate: the versions cannot mix,
+// so the member is left out and the owner still gets sealed mail.
+func TestIncomingSealLeavesOutAMemberOfAnotherKeyVersion(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	owner, err := p.users.CreateSSOUserIssuer(issuer, "owner", users.RoleUser, "owner-sub", "owner", "owner@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := pgpmailtest.GenerateIdentity("owner", "owner@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.users.SetPGPIdentityClientProtected(owner.ID, id.Fingerprint, id.KeyID, id.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+	member, err := p.users.CreateSSOUserIssuer(issuer, "six", users.RoleUser, "six-sub", "six", "six@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v6, err := pgpmailtest.GenerateV6PublicKey("six", "six@example.com", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := pgpmail.InspectPQCKey(v6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.users.SetPGPIdentityClientProtected(member.ID, info.Fingerprint, info.Fingerprint[len(info.Fingerprint)-16:], v6, `{"v":1}`, "imported", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(context.Context, string) ([]string, error) { return []string{member.ID}, nil })
+	sealed, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
+	if err != nil {
+		t.Fatalf("a v6 member blocked the mailbox's mail: %v", err)
+	}
+	release()
+	s := string(sealed)
+	a := s[strings.Index(s, "-----BEGIN PGP MESSAGE-----"):]
+	a = a[:strings.Index(a, "-----END PGP MESSAGE-----")+len("-----END PGP MESSAGE-----")]
+	if _, err := pgpmailtest.DecryptMIME(a, id, nil); err != nil {
+		t.Fatalf("owner cannot decrypt: %v", err)
+	}
+}
