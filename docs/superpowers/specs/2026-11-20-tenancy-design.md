@@ -164,7 +164,7 @@ K6). "Multi-only" means the store or column exists only in a multi install (K3).
 | Root `state.db` `agent_tokens` | `state/schema.go:269` | D (`user_id`, via `user_orgs`) | Suspension refuses them through the org check. The purge deletes them for the snapshot's users. |
 | Root `state.db` `scheduled_sends` | `state/scheduled_sends.go`, `state/schema.go` | D (`user_id`, via `user_orgs`) | Keyed by `user_id` and `mailbox`. A suspended org's due sends are held (open question 6). |
 | Root `state.db` `send_ledger` | `state/send_ledger.go:27-38` | D (`user_id`, via `user_orgs`) | Counts the per-user quota today (`api/send_quota.go:25`). Per-org quotas sum it through `user_orgs`. |
-| Root `state.db` `ses_messages`, `ses_events`, `ses_suppressions`, `ses_pauses` | `state/ses_feedback.go`, `state/schema.go` | D (`user_id`, via `user_orgs`) | SES feedback (`2026-11-28-ses-feedback-design.md`). The purge deletes them with the other root-store rows. |
+| Root `state.db` `ses_messages`, `ses_events`, `ses_suppressions`, `ses_pauses` | `state/ses_feedback.go`, `state/schema.go` | D (`user_id`, via `user_orgs`; an org breaker is `ses_pauses` row `org:<org id>`) | SES feedback (`2026-11-28-ses-feedback-design.md`). The purge deletes them with the other root-store rows, and an org purge the org's breaker row. |
 | New `tenancy.db` `user_orgs` | (multi-only) `tenancy/tenancy.go` | O | K3. The user root: one row per account, written once with `users.User.OrgID`. |
 | Root `state.db` `backup_audit` | `state/schema.go` | P | Whole-install backups. |
 | New `tenancy.db` `orgs` cache | (multi-only) `tenancy/tenancy.go` | P | K8. The registry every org check reads. |

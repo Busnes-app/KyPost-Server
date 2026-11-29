@@ -322,11 +322,15 @@ and they too are unset by default.
 
 ## As built
 
-- `backend/internal/sesfeedback/sns.go`: `Verifier` (topic, freshness, `SignatureVersion` 2,
-  certificate host, guarded fetch, cache) and `ParseNotice`.
+- `backend/internal/sesfeedback/sns.go`: `Verifier` (topic, configuration set, freshness,
+  `SignatureVersion` 2, certificate host and path, guarded fetch, LRU cache, singleflight,
+  fetch budget), `Ours` and `ParseNotice`.
 - `backend/internal/state/ses_feedback.go`: the five tables (`schema.go`, `pg_schema.go`),
-  `SESPauseDue`, `SendRefusal`, the list, removal, pause and lift. The org purge and the
-  tenancy store inventory include the tables.
+  `SESPauseDue`, the account, org and cell breakers (`sesRule`, `evaluateScope`),
+  `SendRefusal`, the list, removal, pause and lift. The org purge (with the org's breaker row,
+  `api.rootStateKeys`) and the tenancy store inventory include the tables.
+- `backend/internal/mailmsg/ses_header.go`: `StampSESConfigSet`, which `NativeOutbound` applies
+  on the relay path when feedback is on.
 - `backend/internal/mailmsg`: `writeSMTPMessageReply` drives DATA through `smtp.Client.Text` and
   keeps the 250 text; `DomainRelay.DeliverID` returns the ID. `Deliver` is unchanged for its
   other callers.
@@ -336,11 +340,13 @@ and they too are unset by default.
   and runs `SendRefusal` first, so the existing `TestEverySendPathChargesTheQuota` invariant
   covers the check too. Out-of-office runs it in `processor.sesRefusesOOO`.
 - `backend/internal/config`: `KYPOST_SEND_MESSAGES_PER_HOUR`, `KYPOST_SEND_RECIPIENTS_PER_DAY`
-  (`InstallSendQuota`) and `KYPOST_SES_SNS_TOPIC_ARN`, all checked by `CheckEnv`. All three
-  join the replica fingerprint only when set.
+  (`InstallSendQuota`), `KYPOST_SES_SNS_TOPIC_ARN` and `KYPOST_SES_CONFIGURATION_SET`
+  (`SESVerifier`, which also refuses a multi deployment of more than one cell), all checked by
+  `CheckEnv`. All four join the replica fingerprint only when set.
 - **Not built: a web UI for the suppression list and the pause review.** Users and staff have
   the API routes. A settings panel is a follow-up.
 - **Unproven:** a real SNS signature and certificate, and a real SES `250` reply. The tests use
   a generated RSA key and a scripted SMTP server, because there are no AWS credentials here.
   Before production access, the owner should confirm one live bounce reaches the mailbox and
-  the suppression list.
+  the suppression list, tagged with the cell's configuration set, and that SES removed the
+  `X-SES-CONFIGURATION-SET` header from the delivered copy.
