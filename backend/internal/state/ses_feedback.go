@@ -16,7 +16,7 @@ const (
 	sesBounceRetention = 365 * sendDay // a bounce suppression; complaints stay
 	sesPendingHold     = 3600          // an unmapped event waits this long for its message ID
 	sesCellEvalEvery   = 60            // SendRefusal re-reads the cell's rates at most this often
-	sesSweepEvery      = 60            // sweepSES runs at most this often per process
+	sesSweepEvery      = 60            // SweepSES runs at most this often per process
 	sesCellKey         = "cell"        // ses_pauses key of the cell breaker
 	sesOrgKey          = "org:"        // ses_pauses key prefix of an org breaker
 )
@@ -102,11 +102,23 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID s
 	if err := s.SweepSES(ctx, now); err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
 		messageID, userID, orgID, now, recipients); err != nil {
 		return err
 	}
-	return s.drainSESPending(ctx, messageID, userID, now)
+	// Use the stored owner, even when a retry found an existing mapping.
+	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&userID); err != nil {
+		return err
+	}
+	if err := drainSESPending(ctx, tx, messageID, userID, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SweepSES enforces every SES table's retention for all accounts, quiet ones
@@ -135,67 +147,65 @@ func (s *Store) SweepSES(ctx context.Context, now int64) error {
 	return nil
 }
 
-// drainSESPending applies and drops the held events of a mapped message ID.
-// RecordSESMessage and HoldSESEvent each write, then drain, so whichever runs
-// second sees the other's row; RecordSESEvent's id makes a double drain harmless.
-func (s *Store) drainSESPending(ctx context.Context, messageID, userID string, now int64) error {
-	held, err := s.heldSESEvents(ctx, messageID, now)
+// drainSESPending runs in the mapping's write transaction, serialized against
+// HoldSESEvent on both SQLite and PostgreSQL. The mapping, suppressions and
+// pending deletes commit together, or all roll back.
+func drainSESPending(ctx context.Context, tx *sql.Tx, messageID, userID string, now int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, kind, address FROM ses_pending WHERE message_id=? AND at>?`, messageID, now-sesPendingHold)
 	if err != nil {
 		return err
 	}
-	return s.applyHeldSESEvents(ctx, userID, messageID, now, held)
-}
-
-type sesHeld struct{ id, kind, address string }
-
-func (s *Store) heldSESEvents(ctx context.Context, messageID string, now int64) ([]sesHeld, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, address FROM ses_pending WHERE message_id=? AND at>?`, messageID, now-sesPendingHold)
-	if err != nil {
-		return nil, err
-	}
 	defer rows.Close()
-	var out []sesHeld
+	type heldEvent struct{ id, kind, address string }
+	var held []heldEvent
 	for rows.Next() {
-		var h sesHeld
+		var h heldEvent
 		if err := rows.Scan(&h.id, &h.kind, &h.address); err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, rows.Err()
-}
-
-// applyHeldSESEvents records each held event, then drops that row only: a row
-// held after the read is left for its own holder's drain, never deleted unseen.
-func (s *Store) applyHeldSESEvents(ctx context.Context, userID, messageID string, now int64, held []sesHeld) error {
-	for _, h := range held {
-		if _, err := s.RecordSESEvent(ctx, h.id, userID, messageID, h.kind, h.address, now); err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_pending WHERE id=?`, h.id); err != nil {
+		held = append(held, h)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, h := range held {
+		if _, err := recordSESEvent(ctx, tx, h.id, userID, messageID, h.kind, h.address, now); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM ses_pending WHERE id=?`, h.id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// HoldSESEvent keeps an event whose message ID is not (yet) mapped for an
-// hour: the notification may have beaten RecordSESMessage, or another cell
-// sent the message and the row simply expires.
-func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address string, now int64) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_pending WHERE at<=?`, now-sesPendingHold); err != nil {
-		return err
+// HoldSESEvent reports whether feedback was held pending a mapping (true) or
+// applied to the owner (false). Check inside the write transaction: a mapping
+// may have been recorded since the caller's read.
+func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address string, now int64) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO ses_pending(id,message_id,kind,address,at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
-		id, messageID, kind, address, now); err != nil {
-		return err
+	defer func() { _ = tx.Rollback() }()
+	var userID string
+	err = tx.QueryRowContext(ctx, `SELECT user_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&userID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// Renew an expired copy only if SNS sends the event again.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ses_pending(id,message_id,kind,address,at) VALUES(?,?,?,?,?)
+			ON CONFLICT(id) DO UPDATE SET at=excluded.at WHERE ses_pending.at<=?`,
+			id, messageID, kind, address, now, now-sesPendingHold); err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
+	case err != nil:
+		return false, err
 	}
-	// The mapping may have been recorded (and drained) since the caller looked.
-	userID, _, err := s.SESMessageAccount(ctx, messageID)
-	if err != nil || userID == "" {
-		return err
+	if _, err := recordSESEvent(ctx, tx, id, userID, messageID, kind, address, now); err != nil {
+		return false, err
 	}
-	return s.drainSESPending(ctx, messageID, userID, now)
+	return false, tx.Commit()
 }
 
 // SESMessageAccount is the account and org that sent messageID; "" if this install did not.
@@ -216,6 +226,14 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	added, err := recordSESEvent(ctx, tx, id, userID, messageID, kind, address, now)
+	if err != nil {
+		return false, err
+	}
+	return added, tx.Commit()
+}
+
+func recordSESEvent(ctx context.Context, tx *sql.Tx, id, userID, messageID, kind, address string, now int64) (bool, error) {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ses_events WHERE user_id=? AND at<=?`, userID, now-sesWindow); err != nil {
 		return false, err
 	}
@@ -239,7 +257,7 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 			return false, err
 		}
 	}
-	return true, tx.Commit()
+	return true, nil
 }
 
 // EvaluateSESPause applies the account, org (orgID "" has none) and cell

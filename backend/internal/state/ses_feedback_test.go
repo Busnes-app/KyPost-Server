@@ -214,14 +214,14 @@ func TestSESPauseAppliesWhenVolumeCrossesMinimum(t *testing.T) {
 }
 
 // A notification that beats its mapping is held, then applied when the
-// message ID is recorded; one for another cell's message expires.
+// message ID is recorded; a same-cell event with no mapping expires.
 func TestSESHeldFeedbackAppliesOnMapping(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
-	if err := s.HoldSESEvent(ctx, "n1:0", "early", SESHard, "Gone@example.org", sesNow); err != nil {
-		t.Fatal(err)
+	if held, err := s.HoldSESEvent(ctx, "n1:0", "early", SESHard, "Gone@example.org", sesNow); err != nil || !held {
+		t.Fatalf("hold: %v, %v", held, err)
 	}
-	if err := s.HoldSESEvent(ctx, "n2:0", "other-cell", SESHard, "x@example.org", sesNow); err != nil {
-		t.Fatal(err)
+	if held, err := s.HoldSESEvent(ctx, "n2:0", "other-cell", SESHard, "x@example.org", sesNow); err != nil || !held {
+		t.Fatalf("hold: %v, %v", held, err)
 	}
 	if err := s.RecordSESMessage(ctx, "early", "u", "", 1, sesNow+5); err != nil {
 		t.Fatal(err)
@@ -247,8 +247,8 @@ func TestSESHoldAfterMappingStillApplies(t *testing.T) {
 	if err := s.RecordSESMessage(ctx, "raced", "u", "", 1, sesNow); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.HoldSESEvent(ctx, "n1:0", "raced", SESComplaint, "late@example.org", sesNow+1); err != nil {
-		t.Fatal(err)
+	if held, err := s.HoldSESEvent(ctx, "n1:0", "raced", SESComplaint, "late@example.org", sesNow+1); err != nil || held {
+		t.Fatalf("hold: %v, %v", held, err)
 	}
 	var sup *SuppressedError
 	if err := s.SendRefusal(ctx, "u", "", []string{"late@example.org"}, sesNow+2); !errors.As(err, &sup) {
@@ -256,26 +256,28 @@ func TestSESHoldAfterMappingStillApplies(t *testing.T) {
 	}
 }
 
-// A drain removes only the rows it applied: an event held for the same message
-// after a drain read the list survives for the next drain.
-func TestSESDrainKeepsRowsItDidNotApply(t *testing.T) {
+// A failed drain must not leave a committed mapping with stranded feedback.
+func TestSESMappingAndPendingRollbackTogether(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
-	if err := s.HoldSESEvent(ctx, "n1:0", "m", SESHard, "a@example.org", sesNow); err != nil {
+	if err := s.RecordSESMessage(ctx, "warm-sweep", "u", "", 1, sesNow); err != nil {
 		t.Fatal(err)
 	}
-	read, err := s.heldSESEvents(ctx, "m", sesNow)
-	if err != nil || len(read) != 1 {
-		t.Fatal(read, err)
+	if held, err := s.HoldSESEvent(ctx, "n:0", "waiting", SESHard, "a@example.org", sesNow); err != nil || !held {
+		t.Fatalf("hold: %v, %v", held, err)
 	}
-	// n2:0 lands between the drain's read and its deletes.
-	if err := s.HoldSESEvent(ctx, "n2:0", "m", SESComplaint, "b@example.org", sesNow); err != nil {
+	// Force an apply failure after inserting the mapping in this isolated store.
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE ses_suppressions`); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.applyHeldSESEvents(ctx, "u", "m", sesNow, read); err != nil {
-		t.Fatal(err)
+	if err := s.RecordSESMessage(ctx, "waiting", "u", "", 1, sesNow+1); err == nil {
+		t.Fatal("drain unexpectedly succeeded")
 	}
-	if left, err := s.heldSESEvents(ctx, "m", sesNow); err != nil || len(left) != 1 || left[0].id != "n2:0" {
-		t.Fatalf("held rows after the drain: %+v %v", left, err)
+	if u, _, err := s.SESMessageAccount(ctx, "waiting"); err != nil || u != "" {
+		t.Fatalf("mapping committed despite failed drain: %q, %v", u, err)
+	}
+	var held, applied int
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM ses_pending), (SELECT count(*) FROM ses_events)`).Scan(&held, &applied); err != nil || held != 1 || applied != 0 {
+		t.Fatalf("partial drain: held=%d applied=%d err=%v", held, applied, err)
 	}
 }
 
@@ -472,8 +474,8 @@ func TestSESRetentionSweepsQuietAccounts(t *testing.T) {
 // if there is no further feedback or send activity.
 func TestSESRetentionSweepsPending(t *testing.T) {
 	s, ctx := newScheduledStore(t), context.Background()
-	if err := s.HoldSESEvent(ctx, "n:0", "never-mapped", SESHard, "held@example.org", sesNow); err != nil {
-		t.Fatal(err)
+	if held, err := s.HoldSESEvent(ctx, "n:0", "never-mapped", SESHard, "held@example.org", sesNow); err != nil || !held {
+		t.Fatalf("hold: %v, %v", held, err)
 	}
 	if err := s.SweepSES(ctx, sesNow+sesPendingHold); err != nil {
 		t.Fatal(err)
