@@ -497,18 +497,18 @@ describe("the failure taxonomy", () => {
       await userEvent.clear(field);
       await userEvent.type(field, await codeFor(HONEST_KEY));
       if (i === 0) await userEvent.type(screen.getByLabelText("Account password"), "hunter2");
-      const submit = screen.queryByRole("button", { name: "Verify and enroll" });
-      if (submit) await userEvent.click(submit);
+      const submit = screen.getByRole("button", { name: "Verify and enroll" });
+      expect(submit.hasAttribute("disabled")).toBe(false);
+      await userEvent.click(submit);
+      await screen.findByText(/not the key on that device/i);
+      // The mismatch disables submit even after the async diagnosis finishes.
+      await vi.waitFor(() =>
+        expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(false)
+      );
     }
 
-    // Wait for the abort message, then for `busy` to clear, before trusting
-    // the absence of the PUT — same reasoning as the gate's "issues no PUT"
-    // test: the Cancel button disables on `busy` alone, so it is the
-    // observable that proves `submit` ran its `finally`.
-    expect(await screen.findByText(/start enrollment again on the device/i)).toBeTruthy();
-    await vi.waitFor(() =>
-      expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(false)
-    );
+    expect(screen.getByText(/start enrollment again on the device/i)).toBeTruthy();
+    expect(requireUnlockedKey).toHaveBeenCalledTimes(3);
     expect(putDeviceEnvelope).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Verify and enroll" })).toBeNull();
   });
