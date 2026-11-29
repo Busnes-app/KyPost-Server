@@ -223,10 +223,11 @@ func DocumentRows(ctx context.Context, stateDir string, ids []string) (int, erro
 	return total, nil
 }
 
-// importTables are receiving import's per-mailbox rows (imports.go).
-var importTables = []string{"import_leases", "retired_bindings"}
+// importTables are the per-mailbox rows: receiving import's (imports.go) and shared
+// mailbox members (members.go).
+var importTables = []string{"import_leases", "retired_bindings", "mailbox_members"}
 
-// PurgeImports deletes the mailboxes' import leases and retired-binding records.
+// PurgeImports deletes the mailboxes' import leases, retired-binding records and members.
 func PurgeImports(ctx context.Context, db *sql.DB, mailboxes []string) error {
 	for _, table := range importTables {
 		for _, m := range mailboxes {
@@ -413,7 +414,7 @@ var PurgeCoverage = map[string]string{
 	"mailbox.outbox_deliveries": "directories", "mailbox.outbox_independent": "directories",
 	"mailbox.bodies": "directories", "mailbox.body_tombstones": "directories", "mailbox.body_orphans": "directories",
 	"ingress.routes": "ingress", "ingress.bindings": "ingress",
-	"tenancy.import_leases": "ingress", "tenancy.retired_bindings": "ingress", "volumes.documents": "documents", "volumes.doc_keys": "doc_keys", "volumes.accounts": "users.json",
+	"tenancy.import_leases": "ingress", "tenancy.retired_bindings": "ingress", "tenancy.mailbox_members": "ingress", "volumes.documents": "documents", "volumes.doc_keys": "doc_keys", "volumes.accounts": "users.json",
 	"native-authority.directory": "ledger", "native-authority.directory_primary_emails": "ledger",
 	"native-authority.accounts": "ledger", "native-authority.mailboxes": "ledger", "native-authority.addresses": "ledger",
 	"native-authority.address_history": "ledger", "native-authority.routes_pending": "ledger",

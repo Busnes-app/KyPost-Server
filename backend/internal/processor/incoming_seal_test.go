@@ -3,11 +3,14 @@ package processor
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,8 +19,12 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
 )
 
 const sealMarker = "merger-terms-91c4"
@@ -37,7 +44,7 @@ func TestIncomingSeal(t *testing.T) {
 	if err := p.users.LinkSSOIssuer(issuer, uc.id, "alice-sub", "alice", "alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore)
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, nil)
 	seal := func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, error) {
 		got, release, err := sealFn(ctx, owner, raw)
 		if release != nil {
@@ -58,7 +65,7 @@ func TestIncomingSeal(t *testing.T) {
 	if _, err := seal(ctx, mailbox.Owner{Issuer: issuer, Subject: "nobody", Mailbox: "x"}, sealRaw); err == nil {
 		t.Fatal("an unreadable owner was not refused")
 	}
-	if got, err := sealTo(users.User{}, sealRaw, nil); !errors.Is(err, errNoIncomingKey) || got != nil {
+	if got, err := sealTo(users.User{}, sealRaw, nil, nil); !errors.Is(err, errNoIncomingKey) || got != nil {
 		t.Fatalf("keyless account: %v", err)
 	}
 	if err := p.globalStore.SetSetting(state.EncryptionPolicySetting, `{"key":"required","incoming":"off"}`); err != nil {
@@ -530,7 +537,7 @@ func TestImportFencesKeyReplacement(t *testing.T) {
 	if err := p.users.LinkSSOIssuer(issuer, uc.id, "alice-sub", "alice", "alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	defer mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore))()
+	defer mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore, nil))()
 	midCommit := errors.New("pool check not reached")
 	mailbox.SetPoolCheck(func(context.Context, mailbox.Owner, int64) error {
 		// Runs in append after the seal and before the commit.
@@ -635,5 +642,220 @@ func TestSealBacklogFailedReplaceKeepsResidue(t *testing.T) {
 	decisions, err := uc.store.DecisionsStrict(0)
 	if err != nil || len(decisions) != 1 || decisions[0].Subject != sealMarker {
 		t.Fatalf("a plaintext message's decision subject was blanked: %v %+v", err, decisions)
+	}
+}
+
+// A shared mailbox's mail is encrypted to the owner and every current member with a usable
+// key, never to an account of another org, a removed member or a keyless member.
+func TestIncomingSealFansOutToMembers(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	people := map[string]*pgpmail.Identity{}
+	ids := map[string]string{}
+	for _, x := range []struct{ name, org string }{{"owner", "org-a"}, {"carol", "org-a"}, {"dave", "org-a"}, {"erin", "org-b"}, {"keyless", "org-a"}} {
+		u, err := p.users.CreateSSOUserIssuer(issuer, x.name, users.RoleUser, x.name+"-sub", x.name, x.name+"@example.com", x.org)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[x.name] = u.ID
+		if x.name == "keyless" {
+			continue
+		}
+		id, err := pgpmailtest.GenerateIdentity(x.name, x.name+"@example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.users.SetPGPIdentityClientProtected(u.ID, id.Fingerprint, id.KeyID, id.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil); err != nil {
+			t.Fatal(err)
+		}
+		people[x.name] = id
+	}
+	members := []string{ids["carol"], ids["dave"], ids["erin"], ids["keyless"], "deleted-user"}
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(_ context.Context, mailbox string) ([]string, error) {
+		if mailbox != "mbx-shared" {
+			return nil, nil
+		}
+		return members, nil
+	})
+	owner := mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}
+	readers := func() []string {
+		t.Helper()
+		sealed, release, err := sealFn(context.Background(), owner, sealRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if !isSealed(sealed) {
+			t.Fatal("shared mailbox mail not sealed")
+		}
+		s := string(sealed)
+		armored := s[strings.Index(s, "-----BEGIN PGP MESSAGE-----"):]
+		armored = armored[:strings.Index(armored, "-----END PGP MESSAGE-----")+len("-----END PGP MESSAGE-----")]
+		var out []string
+		for _, name := range slices.Sorted(maps.Keys(people)) {
+			if _, err := pgpmailtest.DecryptMIME(armored, people[name], nil); err == nil {
+				out = append(out, name)
+			}
+		}
+		return out
+	}
+	if got := readers(); !slices.Equal(got, []string{"carol", "dave", "owner"}) {
+		t.Fatalf("readers %v", got)
+	}
+	members = []string{ids["carol"]} // dave leaves
+	if got := readers(); !slices.Equal(got, []string{"carol", "owner"}) {
+		t.Fatalf("readers after dave left %v", got)
+	}
+}
+
+// signingOnlyKey is an armored public certificate with no encryption key.
+func signingOnlyKey(t *testing.T, email string) (armored, fingerprint, keyID string) {
+	t.Helper()
+	e, err := openpgp.NewEntity("Signer", "", email, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Subkeys = nil
+	var b bytes.Buffer
+	w, err := armor.Encode(&b, openpgp.PublicKeyType, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Serialize(w); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.String(), strings.ToUpper(hex.EncodeToString(e.PrimaryKey.Fingerprint)), e.PrimaryKey.KeyIdString()
+}
+
+// A member whose certificate cannot encrypt is left out; the owner still gets sealed mail.
+func TestIncomingSealSkipsMemberKeyThatCannotEncrypt(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	owner, err := p.users.CreateSSOUserIssuer(issuer, "owner", users.RoleUser, "owner-sub", "owner", "owner@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := pgpmailtest.GenerateIdentity("owner", "owner@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.users.SetPGPIdentityClientProtected(owner.ID, id.Fingerprint, id.KeyID, id.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := p.users.CreateSSOUserIssuer(issuer, "signer", users.RoleUser, "signer-sub", "signer", "signer@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	armored, fp, keyID := signingOnlyKey(t, "signer@example.com")
+	if _, err := p.users.SetPGPIdentityClientProtected(signer.ID, fp, keyID, armored, `{"v":1}`, "generated", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(context.Context, string) ([]string, error) { return []string{signer.ID}, nil })
+	sealed, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
+	if err != nil {
+		t.Fatalf("a signing-only member blocked the mailbox's mail: %v", err)
+	}
+	release()
+	if !isSealed(sealed) {
+		t.Fatal("not sealed")
+	}
+	s := string(sealed)
+	a := s[strings.Index(s, "-----BEGIN PGP MESSAGE-----"):]
+	a = a[:strings.Index(a, "-----END PGP MESSAGE-----")+len("-----END PGP MESSAGE-----")]
+	if _, err := pgpmailtest.DecryptMIME(a, id, nil); err != nil {
+		t.Fatalf("owner cannot decrypt: %v", err)
+	}
+}
+
+// The members are read before the owner's key hold is taken: a delivery never waits for a
+// member's hold while it keeps the owner's, so concurrent deliveries cannot fill the hold
+// pool with owner holds. Shown by changing the owner's key from inside the member lookup,
+// which a live owner hold would refuse.
+func TestIncomingSealReadsMembersBeforeHoldingTheOwner(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	owner, err := p.users.CreateSSOUserIssuer(issuer, "owner", users.RoleUser, "owner-sub", "owner", "owner@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current *pgpmail.Identity
+	setKey := func() error {
+		id, err := pgpmailtest.GenerateIdentity("owner", "owner@example.com")
+		if err != nil {
+			return err
+		}
+		_, err = p.users.SetPGPIdentityClientProtected(owner.ID, id.Fingerprint, id.KeyID, id.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil)
+		if err == nil {
+			current = id
+		}
+		return err
+	}
+	if err := setKey(); err != nil {
+		t.Fatal(err)
+	}
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(context.Context, string) ([]string, error) {
+		if err := setKey(); err != nil {
+			t.Errorf("the owner's key was held during the member lookup: %v", err)
+		}
+		return nil, nil
+	})
+	sealed, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	s := string(sealed)
+	a := s[strings.Index(s, "-----BEGIN PGP MESSAGE-----"):]
+	a = a[:strings.Index(a, "-----END PGP MESSAGE-----")+len("-----END PGP MESSAGE-----")]
+	if _, err := pgpmailtest.DecryptMIME(a, current, nil); err != nil {
+		t.Fatalf("not sealed to the key read under the hold: %v", err)
+	}
+}
+
+// A v4 owner and a member whose stored key is a v6 certificate: the versions cannot mix,
+// so the member is left out and the owner still gets sealed mail.
+func TestIncomingSealLeavesOutAMemberOfAnotherKeyVersion(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	owner, err := p.users.CreateSSOUserIssuer(issuer, "owner", users.RoleUser, "owner-sub", "owner", "owner@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := pgpmailtest.GenerateIdentity("owner", "owner@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.users.SetPGPIdentityClientProtected(owner.ID, id.Fingerprint, id.KeyID, id.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+	member, err := p.users.CreateSSOUserIssuer(issuer, "six", users.RoleUser, "six-sub", "six", "six@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v6, err := pgpmailtest.GenerateV6PublicKey("six", "six@example.com", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := pgpmail.InspectPQCKey(v6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.users.SetPGPIdentityClientProtected(member.ID, info.Fingerprint, info.Fingerprint[len(info.Fingerprint)-16:], v6, `{"v":1}`, "imported", "now", nil); err != nil {
+		t.Fatal(err)
+	}
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(context.Context, string) ([]string, error) { return []string{member.ID}, nil })
+	sealed, release, err := sealFn(context.Background(), mailbox.Owner{Issuer: issuer, Subject: "owner-sub", Mailbox: "mbx-shared"}, sealRaw)
+	if err != nil {
+		t.Fatalf("a v6 member blocked the mailbox's mail: %v", err)
+	}
+	release()
+	s := string(sealed)
+	a := s[strings.Index(s, "-----BEGIN PGP MESSAGE-----"):]
+	a = a[:strings.Index(a, "-----END PGP MESSAGE-----")+len("-----END PGP MESSAGE-----")]
+	if _, err := pgpmailtest.DecryptMIME(a, id, nil); err != nil {
+		t.Fatalf("owner cannot decrypt: %v", err)
 	}
 }

@@ -1,0 +1,50 @@
+package tenancy
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+)
+
+// MaxMailboxMembers bounds a shared mailbox's members besides its owner. Every seal reads
+// each member's key under its own short hold, one after another (shared-mailbox fan-out
+// design), so the bound caps the work per message, never the hold pool.
+const MaxMailboxMembers = 20
+
+// ErrTooManyMembers refuses a member list over MaxMailboxMembers.
+var ErrTooManyMembers = errors.New("a shared mailbox has at most 20 members besides its owner")
+
+// MailboxMembers lists mailbox's members besides its owner, sorted.
+func MailboxMembers(ctx context.Context, db *sql.DB, mailbox string) ([]string, error) {
+	var list string
+	err := db.QueryRowContext(ctx, `SELECT members FROM mailbox_members WHERE mailbox = ?`, mailbox).Scan(&list)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(list), &out); err != nil || len(out) > MaxMailboxMembers {
+		return nil, errors.New("tenancy: a shared mailbox's member list is damaged")
+	}
+	return out, nil
+}
+
+// SetMailboxMembers replaces mailbox's members. The list is one row, so a replacement is a
+// single statement: concurrent replacements leave one of them, never a mix. The caller has
+// checked each is an account of the owner's org.
+func SetMailboxMembers(ctx context.Context, db *sql.DB, mailbox string, members []string) error {
+	members = slices.Compact(slices.Sorted(slices.Values(members)))
+	if len(members) > MaxMailboxMembers {
+		return ErrTooManyMembers
+	}
+	list, err := json.Marshal(members)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `INSERT INTO mailbox_members(mailbox, members) VALUES(?, ?) ON CONFLICT(mailbox) DO UPDATE SET members = excluded.members`, mailbox, string(list))
+	return err
+}

@@ -716,6 +716,8 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/mailboxes", s.withOrgAdmin(withActionDigest(s.handleNativeMailboxes)))
 	mux.HandleFunc("POST /api/admin/mailboxes/{id}/disable", s.withOrgAdmin(withActionDigest(s.handleNativeMailboxDisable)))
 	mux.HandleFunc("POST /api/admin/mailboxes/{id}/enable", s.withOrgAdmin(withActionDigest(s.handleNativeMailboxEnable)))
+	mux.HandleFunc("GET /api/admin/mailboxes/{id}/members", s.withOrgAdmin(s.handleMailboxMembers))
+	mux.HandleFunc("POST /api/admin/mailboxes/{id}/members", s.withOrgAdmin(withActionDigest(s.handleMailboxMembers)))
 	mux.HandleFunc("GET /api/admin/receiving/quarantine", s.withPlatformAdmin(s.handleQuarantineList))
 	mux.HandleFunc("GET /api/admin/receiving/cloudflare", s.withPlatformAdmin(s.handleCloudflareReceivingStatus))
 	mux.HandleFunc("GET /api/admin/receiving/blocks", s.withPlatformAdmin(s.handleSenderBlocksList))
