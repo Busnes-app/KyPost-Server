@@ -244,3 +244,26 @@ func TestSESHoldAfterMappingStillApplies(t *testing.T) {
 		t.Fatalf("event held after its mapping was not applied: %v", err)
 	}
 }
+
+// A drain removes only the rows it applied: an event held for the same message
+// after a drain read the list survives for the next drain.
+func TestSESDrainKeepsRowsItDidNotApply(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	if err := s.HoldSESEvent(ctx, "n1:0", "m", SESHard, "a@example.org", sesNow); err != nil {
+		t.Fatal(err)
+	}
+	read, err := s.heldSESEvents(ctx, "m", sesNow)
+	if err != nil || len(read) != 1 {
+		t.Fatal(read, err)
+	}
+	// n2:0 lands between the drain's read and its deletes.
+	if err := s.HoldSESEvent(ctx, "n2:0", "m", SESComplaint, "b@example.org", sesNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.applyHeldSESEvents(ctx, "u", sesNow, read); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := s.heldSESEvents(ctx, "m", sesNow); err != nil || len(left) != 1 || left[0].id != "n2:0" {
+		t.Fatalf("held rows after the drain: %+v %v", left, err)
+	}
+}

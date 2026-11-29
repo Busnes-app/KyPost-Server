@@ -74,30 +74,44 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID string, 
 // RecordSESMessage and HoldSESEvent each write, then drain, so whichever runs
 // second sees the other's row; RecordSESEvent's id makes a double drain harmless.
 func (s *Store) drainSESPending(ctx context.Context, messageID, userID string, now int64) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, address FROM ses_pending WHERE message_id=? AND at>?`, messageID, now-sesPendingHold)
+	held, err := s.heldSESEvents(ctx, messageID, now)
 	if err != nil {
 		return err
 	}
-	type held struct{ id, kind, address string }
-	var early []held
+	return s.applyHeldSESEvents(ctx, userID, now, held)
+}
+
+type sesHeld struct{ id, kind, address string }
+
+func (s *Store) heldSESEvents(ctx context.Context, messageID string, now int64) ([]sesHeld, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, address FROM ses_pending WHERE message_id=? AND at>?`, messageID, now-sesPendingHold)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []sesHeld
 	for rows.Next() {
-		var h held
+		var h sesHeld
 		if err := rows.Scan(&h.id, &h.kind, &h.address); err != nil {
-			_ = rows.Close()
-			return err
+			return nil, err
 		}
-		early = append(early, h)
+		out = append(out, h)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
-	for _, h := range early {
+	return out, rows.Err()
+}
+
+// applyHeldSESEvents records each held event, then drops that row only: a row
+// held after the read is left for its own holder's drain, never deleted unseen.
+func (s *Store) applyHeldSESEvents(ctx context.Context, userID string, now int64, held []sesHeld) error {
+	for _, h := range held {
 		if _, err := s.RecordSESEvent(ctx, h.id, userID, h.kind, h.address, now); err != nil {
 			return err
 		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM ses_pending WHERE id=?`, h.id); err != nil {
+			return err
+		}
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM ses_pending WHERE message_id=?`, messageID)
-	return err
+	return nil
 }
 
 // HoldSESEvent keeps an event whose message ID is not (yet) mapped for an
