@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
@@ -23,6 +24,13 @@ func (s *Server) sesOff(w http.ResponseWriter) bool {
 		return true
 	}
 	return false
+}
+
+// sesEventID keys one recipient's outcome of one sent message, not the SNS
+// envelope: the same bounce published twice (identity notifications and a
+// configuration set on one topic) or replayed is recorded once.
+func sesEventID(messageID string, e sesfeedback.Event) string {
+	return messageID + ":" + e.Kind + ":" + strings.ToLower(strings.TrimSpace(e.Address))
 }
 
 // handleSESNotification is the SNS subscription endpoint. The signed body is
@@ -89,9 +97,9 @@ func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
 	if userID == "" {
 		// Sent by another cell (SNS fans out to every cell), or it beat the
 		// mapping: held for an hour, applied if RecordSESMessage follows.
-		for i, e := range notice.Events {
+		for _, e := range notice.Events {
 			if len(e.Address) <= maxSuppressedAddress {
-				if err := s.globalStore.HoldSESEvent(ctx, m.MessageID+":"+strconv.Itoa(i), notice.MessageID, e.Kind, e.Address, now); err != nil {
+				if err := s.globalStore.HoldSESEvent(ctx, sesEventID(notice.MessageID, e), notice.MessageID, e.Kind, e.Address, now); err != nil {
 					return err
 				}
 			}
@@ -100,11 +108,11 @@ func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) error {
 		return nil
 	}
 	counted := false
-	for i, e := range notice.Events {
+	for _, e := range notice.Events {
 		if len(e.Address) > maxSuppressedAddress {
 			continue
 		}
-		added, err := s.globalStore.RecordSESEvent(ctx, m.MessageID+":"+strconv.Itoa(i), userID, notice.MessageID, e.Kind, e.Address, now)
+		added, err := s.globalStore.RecordSESEvent(ctx, sesEventID(notice.MessageID, e), userID, notice.MessageID, e.Kind, e.Address, now)
 		if err != nil {
 			return err
 		}

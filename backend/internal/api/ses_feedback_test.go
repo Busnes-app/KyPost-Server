@@ -299,3 +299,21 @@ func TestSESEndpointRetriesWhenCertificateUnavailable(t *testing.T) {
 		t.Fatalf("certificate unavailable: %d", rec.Code)
 	}
 }
+
+// One bounce delivered in two SNS messages (identity notifications and a
+// configuration set on the same topic) counts once.
+func TestSESSameBounceTwoEnvelopesCountsOnce(t *testing.T) {
+	srv, _, member := adminAndMember(t)
+	sns := enableSESFeedback(t, srv)
+	ctx := context.Background()
+	_ = srv.globalStore.RecordSESMessage(ctx, "ses-dup", member.ID, 100, time.Now().Unix())
+	for _, env := range []string{"sns-identity", "sns-configset"} {
+		if rec := sns.post(t, srv, sesNotification(env, sesBounce("ses-dup", "Permanent", "a@example.org", "b@example.org"))); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d", env, rec.Code)
+		}
+	}
+	// 2 of 100 is 2%, not above it; counted twice it would be 4% and pause.
+	if err := srv.globalStore.SendRefusal(ctx, member.ID, []string{"new@example.org"}, time.Now().Unix()); err != nil {
+		t.Fatalf("duplicate envelopes double-counted: %v", err)
+	}
+}
