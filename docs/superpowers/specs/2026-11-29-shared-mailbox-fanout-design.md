@@ -1,6 +1,6 @@
 # Shared mailboxes: fan-out encryption to every member, design
 
-Date: 2026-11-29. Status: proposed. An amendment to the incoming-encryption contract in
+Date: 2026-11-29. Status: approved by the owner, 29 Nov 2026. An amendment to the incoming-encryption contract in
 [E2E_PGP.md](../../E2E_PGP.md#native-mail-encrypted-at-import-required), stacked on the edge-seal
 design ([2026-11-29-edge-seal-design.md](2026-11-29-edge-seal-design.md), #780/#781). Build and
 spec ship in one PR; see "As built".
