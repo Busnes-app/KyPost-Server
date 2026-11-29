@@ -41,7 +41,10 @@ func TestMailboxMembersCap(t *testing.T) {
 	if err := PurgeImports(ctx, db, []string{"mbx-a"}); err != nil {
 		t.Fatal(err)
 	}
+	if got, err := MailboxMembers(ctx, db, "mbx-a"); err != nil || len(got) != 0 {
+		t.Fatalf("members survived the purge: %v %v", got, err)
+	}
 	if n, err := ImportRows(ctx, db, []string{"mbx-a"}); err != nil || n != 0 {
-		t.Fatalf("%d member rows survived the purge: %v", n, err)
+		t.Fatalf("the purge check counts %d rows: %v", n, err)
 	}
 }
