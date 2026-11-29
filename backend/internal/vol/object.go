@@ -128,6 +128,45 @@ func binding(path string) []byte {
 	return b
 }
 
+// SealField seals a short row field (a keyless message's subject) under path's org key,
+// bound to path, so the row holds ciphertext as the body object does (edge-seal design).
+func (o *Object) SealField(ctx context.Context, path string, plain []byte) ([]byte, error) {
+	aead, err := o.fieldAEAD(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return aead.Seal(nil, nil, plain, fieldBinding(path)), nil
+}
+
+// OpenField reverses SealField.
+func (o *Object) OpenField(ctx context.Context, path string, sealed []byte) ([]byte, error) {
+	aead, err := o.fieldAEAD(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := aead.Open(nil, nil, sealed, fieldBinding(path))
+	if err != nil {
+		return nil, errObject
+	}
+	return plain, nil
+}
+
+func (o *Object) fieldAEAD(ctx context.Context, path string) (cipher.AEAD, error) {
+	org, err := o.scope(path)
+	if err != nil {
+		return nil, err
+	}
+	if org == "" {
+		return nil, ErrPath
+	}
+	return o.aead(ctx, org)
+}
+
+func fieldBinding(path string) []byte {
+	b, _ := json.Marshal([]string{"kypost:field:1", path})
+	return b
+}
+
 // Read opens a body; revision 1 means present. A missing object is fs.ErrNotExist.
 func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	org, err := o.scope(path)

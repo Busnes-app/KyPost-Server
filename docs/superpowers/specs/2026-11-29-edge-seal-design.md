@@ -194,5 +194,19 @@ The build PR (stacked on this spec) ships the buffer, the fail-closed rules and 
   `TestEdgeSealQuotaCountsTheCopy`, `TestEdgeSealHoldsOneKeyAtATime` (app),
   `TestMultiTenantEncryptionPolicyIsFixed` (api), `TestNoSealRefusesInMultiMode` (mailbox).
 
-Still to do: sorting at the edge (H2, Stage 2), keyless mailbox rows at rest (above), and the
-migration steps, which are operator runbook steps for test cells.
+Keyless mailbox rows at rest (the follow-up PR, stacked on the build): in multi mode, where
+every store has object bodies, `mailbox.Store.append` sends a keyless owner's received or
+imported mail to object storage whatever its size (`stash`'s `always`) and seals the subject
+column under the same org data key (`vol.Object.SealField`, bound to the mailbox's body prefix;
+stored as `kyorg1:` + base64). `List`, `metadata` and `unreadAfter` open it, so clients see the
+real subject and nothing changes on the wire. This replaces the placeholder subject proposed
+above: a plaintext message with a placeholder subject would read wrong in every client. A
+received subject that only looks sealed and does not open is shown as stored. Test:
+`TestSealKeylessMultiKeepsRowsCiphertext` (mailbox; SQLite files, and on PostgreSQL every
+`messages` row and every WAL segment). Not changed: the derived stores. Multi mode runs no
+sorting today (H2), and the edge sorter must follow the sealed-mail rules when it lands. Also
+not changed: the backlog sweep tombstoning the replaced object (M7), and mail stored before
+the upgrade, which stays in its rows until the sweep seals it.
+
+Still to do: sorting at the edge (H2, Stage 2) and the migration steps, which are operator
+runbook steps for test cells.
