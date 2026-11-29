@@ -3,8 +3,11 @@ package mailbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
 
 // ErrSealTooLarge refuses incoming mail whose encrypted form would exceed the mailbox's
@@ -33,14 +36,32 @@ func InstallSeal(f Seal) (remove func()) {
 	return func() { seal.CompareAndSwap(p, nil) }
 }
 
+// ErrNoSeal refuses received or imported mail in multi-tenant mode when no seal is
+// installed: a missing seal never stores mail as received there (edge-seal design).
+var ErrNoSeal = errors.New("no incoming seal installed; multi-tenant mode refuses to store mail as received")
+
+// SealFor runs the installed seal for owner, as a store would, and reports whether it
+// encrypted raw. The multi-mode receiving edge seals with it before the buffer commit.
+// release is never nil.
+func SealFor(ctx context.Context, owner Owner, raw []byte) (encrypted bool, sealed []byte, release func(), err error) {
+	f := seal.Load()
+	if f == nil {
+		if mode, _, err := config.Tenancy(); err != nil || mode == config.TenancyMulti {
+			return false, nil, func() {}, errors.Join(ErrNoSeal, err)
+		}
+		return false, raw, func() {}, nil
+	}
+	sealed, release, err = (*f)(ctx, owner, raw)
+	if err != nil {
+		return false, nil, func() {}, err
+	}
+	return !bytes.Equal(sealed, raw), sealed, release, nil
+}
+
 // sealIncoming runs the installed seal over a received or imported message and reports
 // whether it encrypted it. release is never nil.
 func (s *Store) sealIncoming(ctx context.Context, raw []byte) (bool, []byte, func(), error) {
-	f := seal.Load()
-	if f == nil {
-		return false, raw, func() {}, nil
-	}
-	sealed, release, err := (*f)(ctx, s.owner, raw)
+	encrypted, sealed, release, err := SealFor(ctx, s.owner, raw)
 	if err != nil {
 		return false, nil, func() {}, err
 	}
@@ -48,5 +69,5 @@ func (s *Store) sealIncoming(ctx context.Context, raw []byte) (bool, []byte, fun
 		release()
 		return false, nil, func() {}, ErrSealTooLarge
 	}
-	return !bytes.Equal(sealed, raw), sealed, release, nil
+	return encrypted, sealed, release, nil
 }

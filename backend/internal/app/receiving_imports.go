@@ -168,7 +168,7 @@ func (r *receivingRuntime) importObligation(ctx context.Context, holder string, 
 	}
 	// Bytes permanent storage refuses can import nowhere: quarantine the delivery, as
 	// importDeliveryTo does.
-	if mailbox.ImportValid(d.Raw, receivingLimits.MessageBytes) != nil {
+	if d.Copies == nil && mailbox.ImportValid(d.Raw, receivingLimits.MessageBytes) != nil {
 		return true, r.holding.QuarantinePending(ctx, d.Gateway, d.ID)
 	}
 	if err := r.writeObligation(ctx, holder, d, m); errors.Is(err, mailbox.ErrSealTooLarge) {
@@ -215,7 +215,7 @@ func (r *receivingRuntime) writeObligation(ctx context.Context, holder string, d
 // writes nothing and cannot overtake the mailbox's new holder.
 func (r *receivingRuntime) writeMailbox(ctx context.Context, holder string, d ingress.Delivery, owner mailbox.Owner, mine []ingress.Binding) error {
 	a, found, err := r.life.NativeMailboxAssignment(owner.Mailbox)
-	if err != nil || !found || a.Owner != owner || int64(len(d.Raw)) > a.Limits.MessageBytes {
+	if err != nil || !found || a.Owner != owner || d.Size(owner.Mailbox) > a.Limits.MessageBytes {
 		return sso.ErrNativeProvisioning
 	}
 	store, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), owner, a.Limits, a.Source)

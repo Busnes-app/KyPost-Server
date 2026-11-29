@@ -33,6 +33,7 @@ func multiRuntime(t *testing.T, r *receivingRuntime, db *sql.DB) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	r.tenancy, r.state = db, st
+	testOrgKeys(t)
 	grantPool(t, db, receivingOrgA, 1<<40, time.Hour)
 	grantPool(t, db, receivingOrgB, 1<<40, time.Hour)
 }

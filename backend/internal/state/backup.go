@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
@@ -193,8 +194,12 @@ func (s backupSettingsTx) Delete(k string) error {
 const EncryptionPolicySetting = "encryption_policy"
 
 // IncomingEncryptionOff reports whether the administrator turned incoming encryption
-// off. A missing or unreadable policy is the default, required: never off.
+// off. A missing or unreadable policy is the default, required: never off. Multi-tenant
+// mode is never off, whatever is stored: one install-wide policy serves every org.
 func (s *Store) IncomingEncryptionOff() bool {
+	if mode, _, err := config.Tenancy(); err != nil || mode == config.TenancyMulti {
+		return false
+	}
 	raw, err := s.Setting(EncryptionPolicySetting)
 	var p struct{ Key, Incoming string }
 	return err == nil && json.Unmarshal([]byte(raw), &p) == nil && p.Incoming == "off" && (p.Key == "required" || p.Key == "optional")
