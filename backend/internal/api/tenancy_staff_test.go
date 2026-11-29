@@ -181,6 +181,8 @@ var staffCases = map[string]struct {
 	"POST /api/admin/mailboxes":                         {seed: userOf, missing: missingUUID, body: `{"user":"{id}","address":"staff-made-{n}@example.test"}`},
 	"POST /api/admin/mailboxes/{id}/disable":            {seed: extraOf, missing: mailboxHeaderCase.missing, body: `{}`},
 	"POST /api/admin/mailboxes/{id}/enable":             {seed: disabledExtraOf, missing: mailboxHeaderCase.missing, body: `{}`},
+	"GET /api/admin/mailboxes/{id}/members":             {seed: extraOf, missing: mailboxHeaderCase.missing},
+	"POST /api/admin/mailboxes/{id}/members":            {seed: extraOf, missing: mailboxHeaderCase.missing, body: `{"members":[]}`},
 	"POST /api/admin/mail-addresses":                    {seed: extraOf, missing: mailboxHeaderCase.missing, body: `{"mailbox":"{id}","address":"staff-alias-{n}@example.test"}`},
 	"DELETE /api/admin/mail-addresses/{address}":        {seed: aliasOf, missing: "never-issued@example.test", body: `{}`},
 	"POST /api/admin/mail-addresses/{address}/reassign": {seed: reservedAliasOf, missing: "never-issued@example.test", body: `{"mailbox":"{other}"}`},

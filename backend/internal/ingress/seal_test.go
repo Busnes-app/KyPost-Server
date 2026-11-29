@@ -60,6 +60,11 @@ func acceptSealed(t *testing.T, s *Store, id string) {
 // journals. On Postgres the files are not there, and the row checks below carry it.
 func noPlaintext(t *testing.T, dir string) {
 	t.Helper()
+	dirHasNo(t, dir, sealMarker)
+}
+
+func dirHasNo(t *testing.T, dir, marker string) {
+	t.Helper()
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -68,7 +73,7 @@ func noPlaintext(t *testing.T, dir string) {
 		if err != nil {
 			return err
 		}
-		if bytes.Contains(b, []byte(sealMarker)) {
+		if bytes.Contains(b, []byte(marker)) {
 			t.Errorf("plaintext in %s", path)
 		}
 		return nil

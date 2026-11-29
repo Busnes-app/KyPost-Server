@@ -52,6 +52,9 @@ func (s *Store) PurgeMailboxes(ctx context.Context, mailboxes []string) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM bindings WHERE mailbox=?", m); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sealed WHERE mailbox=?", m); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM routes WHERE mailbox=?", m); err != nil {
 			return err
 		}

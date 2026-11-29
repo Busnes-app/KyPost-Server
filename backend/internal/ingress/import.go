@@ -1,10 +1,7 @@
 package ingress
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"sort"
 	"time"
@@ -40,10 +37,6 @@ func (s *Store) deliver(ctx context.Context, gateway, id string, release bool, f
 	if err != nil {
 		return err
 	}
-	hash := sha256.Sum256(d.Raw)
-	if hex.EncodeToString(hash[:]) != d.Digest {
-		return ErrConflict
-	}
 	groups := map[mailbox.Owner][]mailbox.Recipient{}
 	for _, b := range d.Bindings {
 		owner := mailbox.Owner{Issuer: b.Issuer, Subject: b.Subject, Mailbox: b.Mailbox}
@@ -76,7 +69,7 @@ func (s *Store) deliver(ctx context.Context, gateway, id string, release bool, f
 			return mailbox.ErrOwner
 		}
 		receipt := mailbox.Receipt{Gateway: d.Gateway, Delivery: d.ID, Sender: d.Sender, Recipients: groups[owner], Folder: folder}
-		if _, err = store.Import(ctx, receipt, bytes.NewReader(d.Raw)); err != nil {
+		if err := d.importInto(ctx, store, receipt); err != nil {
 			return err
 		}
 	}

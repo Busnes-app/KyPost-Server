@@ -28,6 +28,7 @@ func (s *Store) metadata(ctx context.Context, folder string, id int64) (Message,
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, ErrNotFound
 	}
+	m.Subject = s.openSubject(ctx, m.Subject)
 	return m, err
 }
 func (s *Store) unreadAfter(ctx context.Context, after int64, limit int) ([]Message, error) {
@@ -42,6 +43,7 @@ func (s *Store) unreadAfter(ctx context.Context, after int64, limit int) ([]Mess
 		if err != nil {
 			return nil, err
 		}
+		m.Subject = s.openSubject(ctx, m.Subject)
 		out = append(out, m)
 	}
 	return out, rows.Err()

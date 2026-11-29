@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/s3"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -64,6 +65,14 @@ func useObjectBodies(client *s3.Client, staffOrg string, cells []string, stateDi
 		return nil, nil, err
 	}
 	mailbox.SetObjectBodies(placeBodies(client, app, db, staffOrg, cells, stateDir))
+	// The edge's keyless copies open under the same org data key, in memory, at import.
+	placing.unopen = ingress.InstallOrgOpener(func(ctx context.Context, owner mailbox.Owner, aad, raw []byte) ([]byte, error) {
+		org, err := tenancy.SubjectOrg(ctx, db, owner.Issuer, owner.Subject)
+		if err != nil {
+			return nil, err
+		}
+		return openOrg(ctx, stateDir, owner.Issuer, owner.Subject, org, aad, raw)
+	})
 	placing.n, placing.all, placing.db = 1, all, db
 	return all, releaseObjectBodies, nil
 }
@@ -93,9 +102,10 @@ func placeBodies(client *s3.Client, app string, db *sql.DB, staffOrg string, cel
 
 var placing struct {
 	sync.Mutex
-	n   int
-	all *vol.Object
-	db  *sql.DB
+	n      int
+	all    *vol.Object
+	db     *sql.DB
+	unopen func()
 }
 
 func releaseObjectBodies() {
@@ -103,6 +113,7 @@ func releaseObjectBodies() {
 	defer placing.Unlock()
 	if placing.n--; placing.n == 0 {
 		mailbox.SetObjectBodies(nil)
+		placing.unopen()
 		_ = placing.db.Close()
 		placing.all, placing.db = nil, nil
 	}

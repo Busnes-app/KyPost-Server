@@ -380,10 +380,33 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   (imported, released, discarded or purged), the WAL is checkpointed and truncated,
   so the payload is zeroed in the file and gone from the WAL. This is best effort:
   a busy reader defers it to the next archive, and it does not reach blocks the
-  filesystem or disk has already reused. PostgreSQL has no equivalent: deleted
-  rows stay in dead tuples and WAL segments until VACUUM and WAL recycling reuse
-  them. Quarantined mail stays in the buffer until an administrator assigns an
-  owner and releases it, and is sealed at that import.
+  filesystem or disk has already reused. PostgreSQL has no equivalent: a buffer
+  commit is written to the WAL first, so the received bytes reach the WAL, any
+  standby and any WAL archive or base backup, and deleted rows stay in dead
+  tuples until VACUUM. Deleting them later cannot reach those copies. On a
+  single-tenant PostgreSQL install, received mail is therefore **not** kept
+  out of the database's WAL and backups by this seal. Quarantined mail stays in
+  the buffer until an administrator assigns an owner and releases it, and is
+  sealed at that import.
+- **Multi-tenant mode seals at the edge**
+  ([design](superpowers/specs/2026-11-29-edge-seal-design.md)). The cell
+  replica that answers the MX host's `accept` encrypts one copy per bound
+  mailbox, in memory, before the buffer commit, and the buffer stores only
+  those copies: to the owner's incoming key under the incoming key fence, or,
+  for an owner without a usable key, under the owner's org data key, which
+  PostgreSQL holds only wrapped by a master key it never sees. The importer
+  stores an owner copy byte for byte and opens an org copy in memory, sealing
+  it there if the owner has a key by then. A seal that fails refuses the
+  delivery (the sender retries), and so does a sealed copy over the mailbox's
+  message limit, which is never quarantined in plaintext; nothing is stored as
+  received. In multi mode
+  incoming encryption cannot be turned off, and a process without a seal
+  refuses received mail. A keyless account's received and imported mail
+  keeps no plaintext in its mailbox rows either: the body goes to object
+  storage whatever its size and the subject column is sealed, both under the
+  org data key; sender and recipients stay in the row, as for sealed mail.
+  Still open: rules and sorting at the edge (multi mode files such mail in
+  INBOX with the fallback label).
 - **Accounts without a key.** Mail for an account with no usable key (none yet,
   expired, revoked, or an RSA key below the 2048-bit minimum) is received and
   stored as it arrived. Nothing is refused or lost. Once the account has a usable
@@ -412,12 +435,16 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   text, and logs never carry sender or subject. `mailbox.db` also runs with
   `secure_delete`, and the sweep checkpoints and truncates its WAL. Earlier
   backups keep whatever plaintext they hold.
-- **Extra mailboxes.** An extra native mailbox is sealed to its owner's key. The
-  owner is the mailbox's only member: KyPost has no multi-member shared mailboxes
-  ([NATIVE_ADDRESSING_V2.md](NATIVE_ADDRESSING_V2.md)). When they exist, each
-  message is to be encrypted to every current member's key. A new member gets
-  future mail, an existing member can re-grant the backlog, and members without a
-  key follow the rule above.
+- **Extra and shared mailboxes.** An extra native mailbox is sealed to its owner's key. In
+  multi-tenant mode an administrator can give it members, other accounts of the owner's org
+  (at most 20, `/api/admin/mailboxes/{id}/members`). Each new message is then encrypted once
+  to the owner and every member with a usable key, as one OpenPGP message with several
+  recipients (all v4 if their key versions differ). A new member gets future mail. A removed
+  member is left out of future mail, but mail they could already read stays readable to them;
+  no re-encryption can take that back. Members without a key are left out until they have one
+  and the backlog is re-granted. Still to come: members opening the mailbox, the client-side
+  backlog grant and "re-encrypt for current members", and the backlog sweep fanning out
+  ([design](superpowers/specs/2026-11-29-shared-mailbox-fanout-design.md)).
 - **Too large to encrypt.** OpenPGP armor grows a message by about a third, so a
   message near the 25 MiB limit can fit when received but not once sealed. Such a
   delivery is quarantined in the buffer and never stored in plaintext. An
