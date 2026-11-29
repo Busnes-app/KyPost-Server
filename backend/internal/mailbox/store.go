@@ -445,7 +445,10 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	// sorted by the poller, which would otherwise act on it twice.
 	verdict, sorted := verdictFor(ctx, s.owner)
 	sorted = sorted && sealed && gateway != "" && folder == "INBOX"
-	stored, pending, err := s.stash(ctx, raw)
+	// A keyless owner's mail in multi mode: body to object storage whatever its size and
+	// the subject sealed, both under the org data key, so no row holds it in plaintext.
+	atRest := !sealed && s.objects != nil && (gateway != "" || imported != nil)
+	stored, pending, err := s.stash(ctx, raw, atRest)
 	if err != nil {
 		return 0, err
 	}
@@ -501,6 +504,12 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	if err != nil {
 		return 0, err
 	}
+	subject := headers.Get("Subject")
+	if atRest {
+		if subject, err = s.sealSubject(ctx, subject); err != nil {
+			return 0, err
+		}
+	}
 	seen, starred := folder != "INBOX" && !draft, false
 	if imported != nil {
 		seen, starred = !imported.Unseen, imported.Starred
@@ -509,7 +518,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		}
 	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft).Scan(&id); err != nil {
 		return 0, err
 	}
 	if gateway != "" {
@@ -595,6 +604,7 @@ func (s *Store) List(ctx context.Context, folder string, before int64, limit int
 		if err = rows.Scan(&m.ID, &m.Folder, &m.Sender, &m.Subject, &m.To, &m.CC, &m.BCC, &m.AtUTC, &m.Seen, &m.Starred, &m.Draft, &labels, &m.Size); err != nil {
 			return nil, err
 		}
+		m.Subject = s.openSubject(ctx, m.Subject)
 		if err = json.Unmarshal([]byte(labels), &m.Labels); err != nil {
 			return nil, err
 		}
