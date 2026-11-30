@@ -54,6 +54,6 @@ func writeNameRefusal(w http.ResponseWriter, err error) bool {
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, status, map[string]string{"error": "name_unavailable", "error_description": tenancy.NameUnavailableMessage})
+	writeJSON(w, status, map[string]string{"code": "name_unavailable", "error": tenancy.NameUnavailableMessage})
 	return true
 }

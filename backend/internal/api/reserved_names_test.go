@@ -20,7 +20,7 @@ import (
 )
 
 const nameDecision = "40a070fa-81ec-4ef5-bc61-0d0cfbb0dd27"
-const neutralNameError = `{"error":"name_unavailable","error_description":"This name isn’t available. Choose another or contact support."}` + "\n"
+const neutralNameError = `{"code":"name_unavailable","error":"This name isn’t available. Choose another or contact support."}` + "\n"
 
 type suiteNameRequest struct {
 	Org    string              `json:"org_id"`
@@ -48,15 +48,8 @@ func namePolicyFixture(t *testing.T, srv *Server, handler func(w http.ResponseWr
 	}))
 	t.Cleanup(idp.Close)
 	settings := srv.ssoStore.Load()
-	original := settings
-	t.Cleanup(func() {
-		if err := srv.ssoStore.Save(original); err != nil {
-			t.Error(err)
-		}
-	})
-	settings.Enabled, settings.ClientID, settings.ClientSecret = true, "kypost", testSyncKey
-	if settings.IssuerURL == "" {
-		settings.IssuerURL = "https://idp.example"
+	if _, ok := settings.SuiteDirectory(); !ok || settings.ClientID != "kypost" || settings.ClientSecret != testSyncKey {
+		t.Fatal("test server must have its suite client configured before starting the policy fixture")
 	}
 	testURL := must1(url.Parse(idp.URL))
 	var prior http.RoundTripper
@@ -72,9 +65,6 @@ func namePolicyFixture(t *testing.T, srv *Server, handler func(w http.ResponseWr
 		return idp.Client().Transport.RoundTrip(r)
 	}))
 	t.Cleanup(func() { sso.SetTransport(prior) })
-	if err := srv.ssoStore.Save(settings); err != nil {
-		t.Fatal(err)
-	}
 	return idp
 }
 
@@ -168,7 +158,7 @@ func TestHostedSendAsNamePolicy(t *testing.T) {
 	srv := f.srv
 	srv.pairingSecret = testSyncKey
 	settings := srv.ssoStore.Load()
-	settings.Enabled, settings.IssuerURL = true, "https://idp.example"
+	settings.Enabled, settings.IssuerURL, settings.ClientID, settings.ClientSecret = true, "https://idp.example", "kypost", testSyncKey
 	if err := srv.ssoStore.Save(settings); err != nil {
 		t.Fatal(err)
 	}

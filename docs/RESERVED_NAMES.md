@@ -17,7 +17,7 @@ The name check runs before the address ledger lock; the ledger still enforces it
 own ownership, domain, uniqueness and tombstone rules. An accepted write logs the
 decision ID alongside its local identifier, not the address or label.
 
-KyPost returns `409` with `error: "name_unavailable"` for an unavailable name,
+KyPost returns `409` with `code: "name_unavailable"` for an unavailable name,
 including an occupied native alias. A failed or unusable KyIdentity check returns
 `503` with the same neutral text; invalid claims can return `400`. None returns
 the matched rule or an upstream error. Existing active aliases, stored sender identities, and single-tenant
