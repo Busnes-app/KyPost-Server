@@ -18,6 +18,8 @@ non-prerelease version.
 
 ## Unreleased
 
+- On PostgreSQL account stores, retries wait for in-flight account writes before rechecking the last-active-admin rule. If the retry budget runs out, the API reports account update contention, not a credential verification backlog.
+
 - Multi-tenant mode (test build only): KyPost runs on a versioned bucket that ignores conditional writes, as Hetzner Object Storage does. Message bodies are written with a plain PUT under fresh random keys; the database receipt decides "already stored", and every read checks the row's size and SHA-256. The start probe no longer needs `If-None-Match`; it checks put, read back, a delete marker over the kept version and erasure, and refuses an unversioned bucket. CI's S3 fixture is now MinIO with a versioned and an unversioned bucket.
 - Qualified self-hosted forwarding now supports copy-only filter and Sieve redirects, shows 30-day outcomes, and restores saved settings without rearming old mail or backing up queued copies.
 
