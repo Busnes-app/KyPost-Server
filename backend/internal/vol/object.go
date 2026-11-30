@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/s3"
 )
@@ -230,12 +231,13 @@ func (o *Object) Write(ctx context.Context, path string, body []byte, rev int64)
 	return 1, nil
 }
 
-// Remove deletes every version of path, so a versioned bucket keeps no old bytes.
+// Remove hides the current object with a delete marker. Only the bucket lifecycle expires versions.
 func (o *Object) Remove(ctx context.Context, path string, rev int64) error {
 	if _, err := o.scope(path); err != nil {
 		return err
 	}
-	return o.c.DeleteAllVersions(ctx, path)
+	_, err := o.c.Delete(ctx, path, "")
+	return err
 }
 
 // List returns every key under a slash-terminated prefix, sorted.
@@ -261,12 +263,35 @@ func (o *Object) List(ctx context.Context, prefix string) ([]string, error) {
 	return nil, errors.New("vol: object listing did not end")
 }
 
-// RemoveAll deletes every version under a slash-terminated prefix (the purge).
+// RemoveAll hides the current objects under a slash-terminated prefix (the purge).
 func (o *Object) RemoveAll(ctx context.Context, prefix string) error {
 	if err := o.checkPrefix(prefix); err != nil {
 		return err
 	}
-	return o.c.DeletePrefix(ctx, prefix)
+	first := ""
+	for range 1 << 20 {
+		// Restart the listing after deleting a page; its continuation token can refer to removed keys.
+		page, err := o.c.ListObjects(ctx, prefix, "")
+		if err != nil {
+			return err
+		}
+		if len(page.Objects) == 0 {
+			return nil
+		}
+		if page.Objects[0].Key == first {
+			return errors.New("vol: object purge did not advance")
+		}
+		first = page.Objects[0].Key
+		for _, obj := range page.Objects {
+			if err := o.Remove(ctx, obj.Key, 1); err != nil {
+				return err
+			}
+		}
+		if page.Next == "" {
+			return nil
+		}
+	}
+	return errors.New("vol: object purge did not end")
 }
 
 // checkPrefix admits <app>/cells/<cell>/bodies/<org>/ and .../<org>/<mailbox>/ only.
@@ -293,8 +318,7 @@ var ErrUnversioned = errors.New("object storage probe: bucket versioning is off;
 
 // Probe proves in every served cell what KyPost needs from the bucket: a put reads back, a
 // plain delete leaves a delete marker over the retained version (versioning is on, or
-// ErrUnversioned), the key then reads as missing, and its versions can be erased, as Remove
-// does. It needs no conditional write.
+// ErrUnversioned), and the key then reads as missing. The probe versions expire by lifecycle.
 func (o *Object) Probe(ctx context.Context) error {
 	for _, cell := range o.cells {
 		id, err := NewObjectID()
@@ -303,23 +327,33 @@ func (o *Object) Probe(ctx context.Context) error {
 		}
 		path := o.app + "/cells/" + cell + "/probe/" + id
 		if err := o.probe(ctx, path, id); err != nil {
-			_ = o.c.DeleteAllVersions(context.WithoutCancel(ctx), path)
 			return err
 		}
 	}
 	return nil
 }
 
-func (o *Object) probe(ctx context.Context, path, id string) error {
+func (o *Object) probe(ctx context.Context, path, id string) (err error) {
+	marked := false
+	defer func() {
+		if !marked {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if cleanupErr := o.Remove(cleanup, path, 1); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("object storage probe cleanup: %w", cleanupErr))
+			}
+		}
+	}()
 	if _, err := o.Write(ctx, path, []byte(id), 0); err != nil {
 		return fmt.Errorf("object storage probe write: %w", err)
 	}
 	if got, _, err := o.Read(ctx, path); err != nil || string(got) != id {
 		return errors.New("object storage probe: read back failed")
 	}
-	if _, err := o.c.Delete(ctx, path, ""); err != nil {
+	if err := o.Remove(ctx, path, 1); err != nil {
 		return fmt.Errorf("object storage probe delete: %w", err)
 	}
+	marked = true
 	page, err := o.c.ListObjectVersions(ctx, path, s3.VersionCursor{})
 	if err != nil {
 		return fmt.Errorf("object storage probe versions: %w", err)
@@ -336,9 +370,6 @@ func (o *Object) probe(ctx context.Context, path, id string) error {
 	}
 	if _, _, err := o.Read(ctx, path); !errors.Is(err, s3.ErrNotFound) {
 		return errors.New("object storage probe: a deleted key still reads")
-	}
-	if err := o.Remove(ctx, path, 1); err != nil {
-		return fmt.Errorf("object storage probe erase: %w", err)
 	}
 	return nil
 }

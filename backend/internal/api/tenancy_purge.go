@@ -54,11 +54,31 @@ func (s *Server) runPurges(ctx context.Context, now time.Time) error {
 		return errors.Join(append(errs, err)...)
 	}
 	for _, scope := range live {
-		if err := s.purge(ctx, scope, now); err != nil {
+		if err := s.purge(ctx, scope); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Server) handlePurgeStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	query := r.URL.Query()
+	org := query.Get("org")
+	if !config.ValidOrgID(org) {
+		http.Error(w, "invalid org", http.StatusBadRequest)
+		return
+	}
+	status, err := tenancy.ReadPurgeStatus(r.Context(), s.tenancy, tenancy.PurgeScope{Org: org, Subject: query.Get("subject")})
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
 }
 
 // beginPurge snapshots scope and records its row, once. The staff org is never purged.
@@ -142,10 +162,10 @@ func purgeOwners(subjects []tenancy.Subject) []sso.PurgeOwner {
 }
 
 // purge runs scope's steps from the first, then the final check, then records it done.
-func (s *Server) purge(ctx context.Context, scope tenancy.PurgeScope, now time.Time) error {
+func (s *Server) purge(ctx context.Context, scope tenancy.PurgeScope) error {
 	return s.withAccountOrgFence(ctx, scope.Org, false, func(ctx context.Context) error {
 		for range 5 {
-			err := s.purgePass(ctx, scope, now)
+			err := s.purgePass(ctx, scope)
 			if !errors.Is(err, errPurgeGrew) {
 				return err
 			}
@@ -156,7 +176,7 @@ func (s *Server) purge(ctx context.Context, scope tenancy.PurgeScope, now time.T
 
 var errPurgeGrew = errors.New("purge snapshot grew; repeat member steps")
 
-func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope, now time.Time) error {
+func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error {
 	snap, err := tenancy.PurgeMembers(ctx, s.tenancy, scope)
 	if err != nil {
 		return err
@@ -226,11 +246,18 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope, now ti
 	if scope.Subject != "" {
 		scopeName = "member"
 	}
-	if err := s.backup.Audit("tenancy.purge", "system", "org:"+scope.Org, "completed", map[string]any{
-		"scope": scopeName, "accounts": len(snap.Users), "mailboxes": len(snap.Mailboxes), "subjects": len(snap.Subjects)}); err != nil {
+	doneAt := time.Now().UTC().Truncate(time.Second)
+	details := map[string]any{
+		"scope": scopeName, "accounts": len(snap.Users), "mailboxes": len(snap.Mailboxes), "subjects": len(snap.Subjects),
+	}
+	var storageErasureDueAt time.Time
+	if s.objects != nil {
+		storageErasureDueAt = doneAt.Add(35 * 24 * time.Hour)
+	}
+	if err := s.backup.Audit("tenancy.purge", "system", "org:"+scope.Org, "verified", details); err != nil {
 		return err
 	}
-	return tenancy.FinishPurge(ctx, s.tenancy, scope, now)
+	return tenancy.FinishPurge(ctx, s.tenancy, scope, doneAt, storageErasureDueAt)
 }
 
 // Step 1: end every session, delete agent tokens and scheduled sends, cancel imports.
@@ -333,7 +360,7 @@ func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, sna
 	if err := PurgeStorage(ctx, s.configDir, s.stateDir, snap.Users, snap.Mailboxes); err != nil {
 		return err
 	}
-	// Immediate, every version: a purge is not an expunge's late delete (MH11).
+	// Purge hides current objects now; only the bucket lifecycle expires older versions.
 	for _, prefix := range s.objectPrefixes(scope, snap) {
 		if err := s.objects.RemoveAll(ctx, prefix); err != nil {
 			return err
@@ -440,19 +467,19 @@ func (s *Server) purgeRoot(ctx context.Context, scope tenancy.PurgeScope, snap t
 // derived store of the classification to one of them.
 var purgeChecks = []string{"users.json", "user_orgs", "root-state", "directories", "schemas", "pickup", "ingress", "ledger", "documents", "doc_keys", "objects"}
 
-// objectPrefixes are the snapshot's message-body prefixes in every served cell: each
-// mailbox's, and the org's own for an org purge. None without object storage.
+// objectPrefixes selects the whole org or only the snapshot's mailboxes in each served cell.
 func (s *Server) objectPrefixes(scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) []string {
 	if s.objects == nil {
 		return nil
 	}
 	var prefixes []string
 	for _, cell := range s.cells {
-		for _, mailbox := range snap.Mailboxes {
-			prefixes = append(prefixes, s.objects.BodyPrefix(cell, scope.Org, mailbox))
-		}
 		if scope.Subject == "" {
 			prefixes = append(prefixes, s.objects.BodyPrefix(cell, scope.Org))
+			continue
+		}
+		for _, mailbox := range snap.Mailboxes {
+			prefixes = append(prefixes, s.objects.BodyPrefix(cell, scope.Org, mailbox))
 		}
 	}
 	return prefixes

@@ -709,8 +709,8 @@ resumable**:
 - A resumed purge re-runs every step from the start. Each step deletes whatever still exists,
   re-listing schemas, directories and rows for the snapshot's IDs rather than trusting the
   progress row.
-- Before the purge is marked done, a final check walks the store classification and confirms that
-  nothing of the org remains.
+- Before the purge is marked done, a final check verifies that no live data remains. In hosted
+  object storage it checks current objects only; retained versions are intentionally noncurrent.
 - No worker can write for the org once it is `deleted` (the Background workers rule in
   Isolation), so nothing reappears between steps.
 
@@ -755,6 +755,14 @@ Steps:
 6. **Record the purge.** Run the final check over the snapshot. Write a platform audit line with
    the org ID and the row and file counts, and no content. In one transaction, mark the
    `org_purges` row done and delete its `org_purge_members` snapshot.
+   **Hosted object erasure:** per ky-kubernetes `docs/HOSTED-BACKUPS.md` (§9 #5), this
+   supersedes version erasure in the original MH11 design. Both org purge and member
+   erasure hide current objects with delete markers; app credentials never delete versions.
+   Bucket lifecycle expires noncurrent versions after 35 days. Record the expected end of
+   that window with `done_at` in `org_purges.storage_erasure_due_at`, exposed to platform
+   staff by `GET /api/admin/tenancy/purge-status`. The audit reports verification before
+   the transaction commits, not completion. `done_at` is the live-data purge, not a receipt
+   for physical erasure.
 
 - **One-way.** Step 4 is the only write that touches rows the authority triggers protect. It needs
   a named trigger exception keyed on a live `org_purges` row. It cannot be undone, which is the

@@ -299,6 +299,8 @@ One failing mailbox never blocks other users; global health flips unhealthy only
 
 ### API Contract (consumed by frontend)
 
+- Hosted `GET /api/admin/tenancy/purge-status` is platform staff only. Read the committed `org_purges` row for the exact org and optional subject. `done_at` marks completion of the live-data purge; `storage_erasure_due_at` estimates when retained object versions age out under the bucket lifecycle.
+
 Auth values: `no` (public), `yes` (any signed-in user), `admin` (admin role required; non-admin gets 403). All `yes` routes that touch mailbox/notification/tuning data operate on the calling user's own resources.
 
 | Route | Auth | Notes |

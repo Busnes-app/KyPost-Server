@@ -14,6 +14,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
 )
 
 // TestMemberErasurePurgesOnlyThatMember: a household member's signed user.erased removes
@@ -51,6 +53,15 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 		check(px.orgFixture, holding.AcceptSettling(ctx, purgeGateway, id, sender, []byte("From: "+sender+"\r\n\r\nsynthetic mail\r\n"), nil, d.Bindings, map[string]ingress.MailBlockScope{m.ID: scope}, ingress.ScanUnknown))
 	}
 	aDigest := px.orgDigest(px.a)
+	cell := objecttest.Cell()
+	objects, client := objecttest.NewFake(t, true, cell)
+	srv.objects, srv.cells = objects, []string{cell}
+	erasedKey := objects.BodyPrefix(cell, orgA, px.other.extra) + "erase-me"
+	keepKey := objects.BodyPrefix(cell, orgA, px.a.extra) + "keep-me"
+	for _, key := range []string{erasedKey, keepKey} {
+		_, err := objects.Write(ctx, key, []byte("body"), 0)
+		check(px.orgFixture, err)
+	}
 	if w := postDirectory(t, srv, testSyncKey, "user.erased", "ev-erase", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
 		t.Fatal("user.erased", w.Code, w.Body)
 	}
@@ -59,6 +70,11 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	}
 	if err := srv.runPurges(ctx, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	assertPurgeBodyMarked(t, client, erasedKey)
+	px.assertErasureWindow(t, px.other.SSOSub)
+	if keys, err := objects.List(ctx, vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA)); err != nil || len(keys) != 1 || keys[0] != keepKey {
+		t.Fatal("member erasure touched another mailbox or left a body current:", keys, err)
 	}
 	if _, err := srv.users.Get(px.other.ID); !errors.Is(err, users.ErrNotFound) {
 		t.Fatal("the erased member's account survived", err)

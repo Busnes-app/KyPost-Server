@@ -17,11 +17,15 @@ import (
 
 // Fake is an in-memory S3 bucket that ignores If-None-Match, as Hetzner Object Storage does on
 // a versioned bucket. versioned keeps every PUT as a version and turns a plain DELETE into a
-// delete marker; otherwise a PUT replaces and a DELETE removes.
+// delete marker; otherwise a PUT replaces and a DELETE removes. The app may not delete versions.
 func Fake(t testing.TB, versioned bool) *s3.Client {
 	t.Helper()
-	f := &fake{versioned: versioned, keys: map[string][]fakeVersion{}}
-	srv := httptest.NewTLSServer(f)
+	return newFakeClient(t, &fake{t: t, versioned: versioned, keys: map[string][]fakeVersion{}})
+}
+
+func newFakeClient(t testing.TB, handler http.Handler) *s3.Client {
+	t.Helper()
+	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
 	c, err := s3.New(s3.Config{Endpoint: srv.URL, Bucket: "b", AccessKey: "a", SecretKey: "s", HTTP: srv.Client()})
 	if err != nil {
@@ -48,6 +52,7 @@ type fakeVersion struct {
 }
 
 type fake struct {
+	t         testing.TB
 	mu        sync.Mutex
 	versioned bool
 	next      int
@@ -81,9 +86,9 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.keys[key] = []fakeVersion{v}
 		}
 		w.Header().Set("ETag", `"x"`)
-	case r.Method == http.MethodDelete && q.Has("versionId"):
-		f.keys[key] = slices.DeleteFunc(vs, func(v fakeVersion) bool { return v.id == q.Get("versionId") })
-		w.WriteHeader(http.StatusNoContent)
+	case (r.Method == http.MethodDelete && q.Has("versionId")) || (r.Method == http.MethodPost && q.Has("delete")):
+		f.t.Error("hosted delete must not target versions or use a bulk delete request")
+		w.WriteHeader(http.StatusForbidden)
 	case r.Method == http.MethodDelete && f.versioned:
 		f.next++
 		id := fmt.Sprint(f.next)

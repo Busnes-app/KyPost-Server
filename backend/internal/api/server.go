@@ -704,6 +704,9 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 // health, users, config, logs, tuning, the classifier/Ollama controls, and
 // the pre-login setup hint.
 func (s *Server) routesAdmin(mux *http.ServeMux) {
+	if s.multiTenant() {
+		mux.HandleFunc("GET /api/admin/tenancy/purge-status", s.withPlatformAdmin(s.handlePurgeStatus))
+	}
 	mux.HandleFunc("GET /api/admin/backup/status", s.withPlatformAdmin(s.handleBackupStatus))
 	mux.HandleFunc("GET /api/admin/kycalendar", s.withPlatformAdmin(s.handleAdminKyCalendar))
 	mux.HandleFunc("GET /api/admin/kydrive", s.withPlatformAdmin(s.handleAdminKyDrive))

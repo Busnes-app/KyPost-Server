@@ -149,8 +149,10 @@ CREATE TABLE IF NOT EXISTS org_storage (org_id TEXT PRIMARY KEY, seq BIGINT NOT 
 
 `
 
+const pgStorageErasureMigration = `ALTER TABLE org_purges ADD COLUMN IF NOT EXISTS storage_erasure_due_at BIGINT;`
+
 func init() {
-	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgSchema, CreateSQLite: func(path string) error {
+	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgSchema + pgStorageErasureMigration, CreateSQLite: func(path string) error {
 		db, err := openSQLite(path, true)
 		if err == nil {
 			err = db.Close()
@@ -174,7 +176,7 @@ func Open(stateDir string, create bool) (*sql.DB, error) {
 	if !pg {
 		return openSQLite(path, create)
 	}
-	db, err := dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: create})
+	db, err := dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + pgStorageErasureMigration, Create: create})
 	if errors.Is(err, dbbackend.ErrNotFound) {
 		return nil, fmt.Errorf("%w: %s", os.ErrNotExist, File)
 	}
@@ -196,11 +198,36 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Exec(sqliteSchema); err != nil {
+	if err := prepareSQLite(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+func prepareSQLite(db *sql.DB) error {
+	if _, err := db.Exec(sqliteSchema); err != nil {
+		return err
+	}
+	const column = `SELECT count(*) FROM pragma_table_info('org_purges') WHERE name='storage_erasure_due_at'`
+	var n int
+	if err := db.QueryRow(column).Scan(&n); err != nil || n != 0 {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRow(column).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.Exec(`ALTER TABLE org_purges ADD COLUMN storage_erasure_due_at INTEGER`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Errors of Check. None names a value: the staff org is an identifier we do not log.

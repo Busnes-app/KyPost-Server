@@ -170,6 +170,28 @@ silent until someone needs them:
 
 Only once that passes should you upgrade to a newer version, as a separate step.
 
+## Hosted object retention
+
+Hosted KyPost hides objects with S3 delete markers, including startup probe objects.
+Configure the bucket to expire noncurrent versions after **35 days** and remove expired
+markers under the entire KyPost app prefix, including `bodies/` and `probe/`. The app key
+needs current-object deletes and version listing for the probe. It must not have
+`DeleteObjectVersion` or permission to change the bucket's versioning or lifecycle. The
+startup probe checks versioning, not the lifecycle policy or permissions. Before serving a
+cell, read back the enabled lifecycle rule for the app prefix and verify that the app key
+cannot delete a version. Configure short current-object expiry scoped only to each cell's
+`probe/` prefix, for interrupted probes that cannot leave a marker (ky-kubernetes
+`docs/HOSTED-BACKUPS.md`, sections 2, 3 and 9).
+
+Org purge and member erasure hide current objects during the purge. The purge completes
+when live application data is gone. The [staff purge status](API.md#api-highlights) shows
+when the 35-day lifecycle window ends, not whether the provider has physically removed the
+versions. The provider controls when it processes eligible versions. This is
+not a deadline for separate backups or replicas. Ordinary message expunge still waits
+for the existing 30-day capsule window and the body sweep before S3 marks the object;
+its noncurrent-version clock starts at the marker, not at expunge. Single-tenant KyPost
+keeps bodies in its database and refuses S3 configuration, even for a versioned bucket.
+
 ## Table documents under development
 
 MH2 adds `volumes.db` for table-mode settings, contacts, photos and other document stores. Each derived body is encrypted with an org data key wrapped under provisioned `SECRET_DIR/documents.key`. Capsules carry the database and every required key; restore authenticates both document encryption and any nested mail/contact-sync credential encryption before using them. Whole-org purge removes documents and its wrapped key; removing one member preserves the other members' key.

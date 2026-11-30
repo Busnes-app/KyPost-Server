@@ -2,6 +2,7 @@ package tenancy
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -110,6 +111,40 @@ func TestMultiRecord(t *testing.T) {
 	if !present(t, dir) { // on SQLite the file is gone; Postgres keeps its schema
 		if err := Check(ctx, st, dir, config.TenancyMulti, staffA, empty); !errors.Is(err, ErrDamaged) {
 			t.Fatalf("a record without its store: %v", err)
+		}
+	}
+}
+
+func TestStorageErasureMigrationKeepsLegacyPurge(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, File)
+	var db *sql.DB
+	var err error
+	if dbbackend.Postgres() {
+		db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: true})
+	} else {
+		db, err = sql.Open("sqlite", path)
+		if err == nil {
+			_, err = db.Exec(sqliteSchema)
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO org_purges(org_id, subject, step, started_at, done_at) VALUES(?, '', 5, 1, 2)`, staffA)
+	if closeErr := db.Close(); err != nil || closeErr != nil {
+		t.Fatalf("seed legacy purge: %v %v", err, closeErr)
+	}
+	for range 2 {
+		db, err := Open(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var done int64
+		var due sql.NullInt64
+		err = db.QueryRow(`SELECT done_at, storage_erasure_due_at FROM org_purges WHERE org_id=? AND subject=''`, staffA).Scan(&done, &due)
+		if closeErr := db.Close(); err != nil || closeErr != nil || done != 2 || due.Valid {
+			t.Fatalf("legacy purge changed: done=%d due=%v (%v, %v)", done, due, err, closeErr)
 		}
 	}
 }

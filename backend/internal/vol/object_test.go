@@ -182,17 +182,60 @@ func TestObjectRemoveAll(t *testing.T) {
 	}
 }
 
-// The start probe passes on the versioned fixture and leaves nothing behind; it fails on an
-// unversioned bucket and on wrong credentials.
+func TestObjectDeleteKeepsOriginalVersion(t *testing.T) {
+	for name, newBucket := range map[string]func(*testing.T, string) (*vol.Object, *s3.Client){
+		"fake":  func(t *testing.T, cell string) (*vol.Object, *s3.Client) { return objecttest.NewFake(t, true, cell) },
+		"minio": func(t *testing.T, cell string) (*vol.Object, *s3.Client) { return objecttest.New(t, cell) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cell := objecttest.Cell()
+			o, c := newBucket(t, cell)
+			ctx := context.Background()
+			for _, remove := range []func(string) error{
+				func(k string) error { return o.Remove(ctx, k, 1) },
+				func(string) error { return o.RemoveAll(ctx, o.BodyPrefix(cell, orgA, "mb1")) },
+			} {
+				key := bodyKey(t, cell, orgA, "mb1")
+				if _, err := o.Write(ctx, key, []byte("stored body"), 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := remove(key); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := o.Read(ctx, key); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("current read after delete: %v", err)
+				}
+				assertMarkerAndVersion(t, c, key)
+			}
+		})
+	}
+}
+
+func assertMarkerAndVersion(t *testing.T, c *s3.Client, prefix string) {
+	t.Helper()
+	page, err := c.ListObjectVersions(context.Background(), prefix, s3.VersionCursor{})
+	if err != nil || len(page.Objects) != 2 {
+		t.Fatalf("want exactly one marker and one retained version, got %+v (%v)", page.Objects, err)
+	}
+	if page.Objects[0].DeleteMarker == page.Objects[1].DeleteMarker {
+		t.Fatalf("want a marker and a body version, got %+v", page.Objects)
+	}
+	for _, v := range page.Objects {
+		if v.IsLatest != v.DeleteMarker || v.VersionID == "" || v.VersionID == "null" {
+			t.Fatalf("unexpected version after delete: %+v", v)
+		}
+	}
+}
+
+// The start probe leaves only a retained version under a marker in the versioned fixture.
+// It fails on an unversioned bucket and on wrong credentials.
 func TestObjectProbe(t *testing.T) {
 	cell := objecttest.Cell()
 	o, c := objecttest.New(t, cell)
 	if err := o.Probe(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if page, err := c.ListObjectVersions(context.Background(), vol.DefaultAppPrefix+"/cells/"+cell+"/", s3.VersionCursor{}); err != nil || len(page.Objects) != 0 {
-		t.Fatal("probe left", page.Objects, err)
-	}
+	assertMarkerAndVersion(t, c, vol.DefaultAppPrefix+"/cells/"+cell+"/probe/")
 	t.Setenv("KY_TEST_S3_BUCKET", os.Getenv("KY_TEST_S3_PLAIN_BUCKET"))
 	plain, _ := objecttest.New(t, cell)
 	if err := plain.Probe(context.Background()); !errors.Is(err, vol.ErrUnversioned) {
