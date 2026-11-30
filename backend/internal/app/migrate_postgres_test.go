@@ -111,6 +111,55 @@ func migrateFixture(t *testing.T, root string) (stateDir, configDir string, sour
 	return stateDir, configDir, source
 }
 
+func migrateForwardFixture(t *testing.T, stateDir string) {
+	t.Helper()
+	ctx := t.Context()
+	const owner, sender, recipient = "one", "a@outside.test", "one@example.test"
+	const authority, destination, returnPath = "migrate-test-stamp", "target@outside.test", "return@relay.test"
+	key := bytes.Repeat([]byte{91}, 32)
+	holding, err := ingress.OpenExisting(filepath.Join(stateDir, "receiving"), ingress.ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holding.Close()
+	conf, err := holding.RequestForwardConfirmation(ctx, owner, "", destination, authority, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, err := holding.ForwardChallenge(ctx, conf.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holding.ConfirmForwardDestination(ctx, conf.Token, challenge, authority); err != nil {
+		t.Fatal(err)
+	}
+	if err := holding.UpdateForwardConsent(ctx, owner, conf.DestinationID, authority, true, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := holding.SetRoute(ctx, ingress.Route{Address: recipient, Issuer: migrateOwner.Issuer, Subject: migrateOwner.Subject,
+		Mailbox: owner, Generation: 1, Active: true, ValidUntil: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	scope := ingress.ForwardScope{Cell: "install", Gateway: ingress.LocalSMTPGateway, Delivery: "migrating-forward", Owner: owner,
+		Mailbox: owner, Destination: conf.DestinationID, Revision: 1}
+	if err := holding.BindNativeSMTP(ctx, scope.Delivery, sender, recipient, owner); err != nil {
+		t.Fatal(err)
+	}
+	job, err := ingress.SealForwardJob(scope, key, migrateRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holding.AcceptSettling(ctx, scope.Gateway, scope.Delivery, sender, migrateRaw, nil, nil, nil, ingress.ScanClean, job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holding.BeginForwardAttempt(ctx, scope, authority, returnPath, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := holding.FinishForwardAttempt(ctx, scope, returnPath, "pre-data-retry"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // databaseFiles maps every store database under the dirs to its SHA-256.
 func databaseFiles(t *testing.T, dirs ...string) map[string]string {
 	t.Helper()
@@ -216,6 +265,7 @@ func TestMigrateToPostgres(t *testing.T) {
 	t.Run("fixture on SQLite", func(t *testing.T) {
 		dbbackend.SetURLForTest(t, "")
 		stateDir, configDir, source = migrateFixture(t, root)
+		migrateForwardFixture(t, stateDir)
 	})
 	hashes := databaseFiles(t, stateDir, configDir)
 	dbbackend.FreshDatabaseForTest(t)
@@ -225,7 +275,9 @@ func TestMigrateToPostgres(t *testing.T) {
 	}
 	for _, line := range []string{"state/state.db\tdecisions\t1", "state/users/one/mailbox/mailbox.db\tmessages\t1", "state/users/one/mailbox/mailbox.db\toutbox\t1",
 		"state/users/one/state.db\tnative_devices\t1", "state/users/two/state.db\tdecisions\t1", "state/mailboxes/sales/mailbox/mailbox.db\tidentity\t1",
-		"state/receiving/ingress.db\tlimits\t1", "state/receiving/cloudflare.db\tstatus\t1", "copied "} {
+		"state/receiving/ingress.db\tlimits\t1", "state/receiving/ingress.db\tforward_arrivals\t1",
+		"state/receiving/ingress.db\tforward_jobs\t1", "state/receiving/ingress.db\tforward_attempts\t1",
+		"state/receiving/cloudflare.db\tstatus\t1", "copied "} {
 		if !strings.Contains(out.String(), line) {
 			t.Fatalf("output lacks %q:\n%s", line, out.String())
 		}

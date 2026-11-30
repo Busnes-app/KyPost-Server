@@ -10,7 +10,7 @@ All files in this package. Opt-in app receiving commands and daemon import selec
 
 ## Local Contracts
 
-- On Postgres `ingress.db` is the `kypost_ingress` schema (`pg_schema.go`, `archived` and its index created up front). Physical admission counts the schema's relation sizes; the WAL checkpoint and the local free-space reserve do not apply.
+- On PostgreSQL `ingress.db` is the `kypost_ingress` schema. `pgIngressDDL` is shared by live startup and `dbbackend.Register` so conversion and restore see the same tables. Physical admission counts the schema's relation sizes; the WAL checkpoint and local free-space reserve do not apply.
 
 - Callers are trusted local receiver/importer processes with exclusive access to an owner-only directory. Gateway IDs are supplied by authenticated transport configuration, never SMTP headers. This package is not a network authentication boundary.
 - Route writers must verify KyIdentity provenance before calling `SetRoute`. Versions are the ledger address generation, monotonic per address; same-version refresh cannot change ownership or activation. `DeactivateRoutes` is the ledger writer's release/disable/reassign path under the directory fence: it writes existing routes inactive at a never-lower generation, refuses a lower one, and is a no-op without a store or route.

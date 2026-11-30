@@ -23,11 +23,13 @@ CREATE TABLE IF NOT EXISTS sealed (gateway TEXT NOT NULL, id TEXT NOT NULL, mail
 ALTER TABLE sealed ADD COLUMN IF NOT EXISTS members TEXT NOT NULL DEFAULT 'null';
 `
 
+const pgIngressDDL = pgSchema + mailBlocksSchema + pgScanMigration + pgForwardQueueSchema + forwardConsentSchema + forwardAttemptSchema + forwardArrivalSchema
+
 // Kind is the catalog kind of an ingress.db.
 const Kind = "ingress"
 
 func init() {
-	dbbackend.Register(dbbackend.Kind{Name: Kind, File: "ingress.db", DDL: pgSchema + mailBlocksSchema + pgScanMigration + pgForwardQueueSchema + forwardConsentSchema + forwardAttemptSchema, CreateSQLite: createSQLite})
+	dbbackend.Register(dbbackend.Kind{Name: Kind, File: "ingress.db", DDL: pgIngressDDL, CreateSQLite: createSQLite})
 }
 
 // createSQLite creates or brings up to date the SQLite ingress database at path for the

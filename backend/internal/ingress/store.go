@@ -253,7 +253,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	}
 	var db *sql.DB
 	if pg {
-		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + mailBlocksSchema + pgScanMigration + pgForwardQueueSchema + forwardConsentSchema + forwardAttemptSchema, Create: !existing}); err != nil {
+		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgIngressDDL, Create: !existing}); err != nil {
 			return nil, err
 		}
 	} else {
