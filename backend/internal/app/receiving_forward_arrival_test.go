@@ -63,7 +63,7 @@ func TestNativeReceivingWitnessesForwardConsentAtRCPT(t *testing.T) {
 		}
 		withAuthority(func(ctx context.Context, stamp string) error {
 			got, err := other.holding.BeginForwardAttempt(ctx, scope, stamp, returnPath, key)
-			if id == before && !(errors.Is(err, ingress.ErrForwardAttempt) && len(got) == 0) {
+			if id == before && (!errors.Is(err, ingress.ErrForwardAttempt) || len(got) != 0) {
 				t.Fatalf("a repeated RCPT armed a pre-consent delivery: %v", err)
 			}
 			if id == after && (err != nil || !bytes.Equal(got, raw)) {
