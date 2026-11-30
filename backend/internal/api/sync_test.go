@@ -21,6 +21,19 @@ import (
 
 const testSyncKey = "directory-sync-secret-32-bytes!!"
 
+func TestAccountWriteContentionRemainsRetryable(t *testing.T) {
+	err := fmt.Errorf("account operation: %w", users.ErrAccountWriteContention)
+	rec := httptest.NewRecorder()
+	writeUserStoreError(rec, err)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" || !strings.Contains(rec.Body.String(), "account update is busy") {
+		t.Fatal(rec.Code, rec.Header(), rec.Body.String())
+	}
+	status, refusal := syncErrStatus(err, "failed to set role")
+	if status != http.StatusServiceUnavailable || !strings.Contains(refusal.Error(), "retry later") {
+		t.Fatal(status, refusal)
+	}
+}
+
 // scimUser builds the SCIM User a KySignOn directory event carries.
 func scimUser(sub, username string, active bool, roles ...any) map[string]any {
 	if roles == nil {

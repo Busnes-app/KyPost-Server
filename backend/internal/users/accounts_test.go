@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,7 +16,9 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func accountStores(t *testing.T) (*Store, *Store, *sql.DB) {
@@ -280,8 +281,8 @@ func TestTableAccountSerializationRetryBoundPreservesAccount(t *testing.T) {
 	if _, err = db.Exec(`CREATE TRIGGER refuse_update BEFORE UPDATE ON accounts FOR EACH ROW EXECUTE FUNCTION refuse_account_update()`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.Deactivate(u.ID); !errors.Is(err, ErrKDFBusy) {
-		t.Fatal("retry bound did not answer busy", err)
+	if _, err = a.Deactivate(u.ID); !errors.Is(err, ErrAccountWriteContention) || errors.Is(err, ErrKDFBusy) {
+		t.Fatal("retry budget did not report account contention", err)
 	}
 	var attempts int
 	if err = db.QueryRow(`SELECT last_value FROM retry_attempts`).Scan(&attempts); err != nil || attempts != 5 {
@@ -290,6 +291,69 @@ func TestTableAccountSerializationRetryBoundPreservesAccount(t *testing.T) {
 	got, err := a.Get(u.ID)
 	if err != nil || !got.Active {
 		t.Fatal("failed attempts changed the account", got, err)
+	}
+}
+
+func TestTableAccountRetryWaitsForDemotionCommit(t *testing.T) {
+	a, b, db := accountStores(t)
+	first, err := a.CreateSSOUser("pending-demotion", RoleAdmin, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := a.CreateSSOUser("retry-demotion", RoleAdmin, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	first.Role = RoleUser
+	raw, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE accounts SET record=? WHERE id=?`, raw, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := b.mutateGuarded(second.ID, guardNotLastActiveAdmin, func(*User) error {
+			return &pgconn.PgError{Code: "40001"}
+		})
+		result <- err
+	}()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		var waiting bool
+		if err = db.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM pg_locks WHERE relation='accounts'::regclass AND mode='ShareLock' AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-result:
+			t.Fatal("retry returned before the preceding demotion committed:", err)
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrLastActiveAdmin) {
+			t.Fatal("retry did not see the committed demotion:", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }
 

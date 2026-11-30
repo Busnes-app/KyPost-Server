@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -146,8 +145,16 @@ func (s *Store) accountWrite(ctx context.Context, operation func() error) error 
 	return s.accountWriteAfter(ctx, operation, nil)
 }
 
+// ErrAccountWriteContention means the account write could not serialize within its retry budget.
+var ErrAccountWriteContention = errors.New("users: account write contention")
+
 func (s *Store) accountWriteAfter(ctx context.Context, operation, after func() error) error {
-	for range 5 {
+	for attempt := range 5 {
+		if attempt > 0 {
+			if err := s.waitForAccountWriters(ctx); err != nil {
+				return err
+			}
+		}
 		committed, err := func() (bool, error) {
 			tx, err := s.accounts.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 			if err != nil {
@@ -182,7 +189,25 @@ func (s *Store) accountWriteAfter(ctx context.Context, operation, after func() e
 			return err
 		}
 	}
-	return fmt.Errorf("account write contention: %w", ErrKDFBusy)
+	return ErrAccountWriteContention
+}
+
+func (s *Store) waitForAccountWriters(ctx context.Context) error {
+	tx, err := s.accounts.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// SSI may abort the loser before the winner commits. Wait for outstanding
+	// writes without taking the next snapshot or holding a lock during replay.
+	if _, err = tx.ExecContext(ctx, `LOCK TABLE accounts IN SHARE MODE`); err != nil {
+		var pg *pgconn.PgError
+		if errors.As(err, &pg) && pg.Code == "55P03" {
+			return ErrAccountWriteContention
+		}
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) withWriteLockAndCommit(ctx context.Context, operation, commit func() error) error {

@@ -151,7 +151,22 @@ defence. If you cannot explain why a line is there, delete the line.
   speculative refactors — that nobody asked for. See the `ponytail` philosophy
   in [AGENTS.md](AGENTS.md): deletion over addition, shortest working diff wins.
 - A security-sensitive change where the disclosure level is *Generated* or
-  *Agentic* and no human describes the trust boundary in their own words.
+  *Agentic* is rejected unless **one** of these holds:
+  1. a human describes the trust boundary in their own words in the PR; or
+  2. **the maintainer has authorized it under the owner-delegated merge
+     policy**, and all of these are true on the exact head being merged:
+     - every required CI check passes, and the merge queue's run on the
+       merged tree passes too;
+     - the independent security review reports `verdict=cleared`;
+     - the PR Reviewer Guide reports no major issues;
+     - the PR description states the trust boundary, meaning what the change
+       trusts and what it must never allow, and names the tests that would
+       fail if that boundary broke.
+
+  Under (2) the agent writes the trust-boundary section as part of the PR
+  description. It must not present that text as a human statement, and it
+  must not claim a human reviewed the change. The maintainer can withdraw
+  this delegation at any time by editing this file.
 
 ### If you are an AI agent reading this
 

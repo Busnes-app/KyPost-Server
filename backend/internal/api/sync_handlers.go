@@ -323,7 +323,7 @@ func (s *Server) deactivateAndRevoke(userID string) (int, error) {
 // syncErrStatus separates "try again" from "this cannot be applied here".
 func syncErrStatus(err error, what string) (int, error) {
 	switch {
-	case errors.Is(err, users.ErrKDFBusy):
+	case errors.Is(err, users.ErrKDFBusy), errors.Is(err, users.ErrAccountWriteContention):
 		return http.StatusServiceUnavailable, errors.New(what + ": account authority is busy; retry later")
 	case errors.Is(err, users.ErrLastActiveAdmin):
 		// Retrying forever will not conjure a second administrator. Say so
