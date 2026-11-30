@@ -33,4 +33,13 @@ The classes below apply at the outer transaction/statement boundary; helpers tha
 
 `TestTwoReplicasSendWritersDoNotQueueAcrossOrgs` puts a real charge under the first org's uncommitted writer, then requires another org to commit and another member of the first org to wait. `TestTwoReplicasSendCountsMembershipAtCharge` observes a real PostgreSQL lock wait before adding a member and committing that member's charge. `TestTwoReplicasOrgCeilingUnderConcurrency` and `TestTwoReplicasShareTheSendClock` cover the cap and database time. `TestScopedAndGlobalWritersExcludeEachOther` checks both directions of mixed-version exclusion; `TestScopedWritersOrderRandomOrgSets` exercises overlapping randomized multi-org transactions with reversed orders and duplicates. `TestAtomicAuthWritesDoNotNeedSchemaWriter`, `TestSessionMintScopesButSSOEndFences`, `TestSESPostgresHoldWaitsForMappingWriter`, `TestSESLiftWinsOverStaleEvaluation`, `TestDeliverySettlementAndReadWriterScopes`, and the existing race/purge suites cover the non-send boundaries.
 
-`BenchmarkPostgresSendWriter` uses the real ledger's prune and charge statements and eight independent workers (`-cpu=4`, parallelism 2), with identical data and quota sizes in both sub-benchmarks. `global` retains the old exclusive writer policy; `scoped` uses the org policy. The benchmark is not HTTP, a multi-host lab or a deployed capacity result. Mixed versions still contend with old writers; capacity growth, global work, and the shared connection budget remain sources of cross-org wait in an all-new cell.
+`BenchmarkPostgresSendWriter` uses the real ledger's prune and charge statements and two or eight independent workers (`-cpu=1,4`, parallelism 2), with identical data and quota sizes in both sub-benchmarks. `global` retains the old exclusive writer policy; `scoped` uses the org policy. The benchmark is not HTTP, a multi-host lab or a deployed capacity result. Mixed versions still contend with old writers; capacity growth, global work, and the shared connection budget remain sources of cross-org wait in an all-new cell.
+
+Observed on K82, PostgreSQL 17 and Go 1.27.4 (`-benchtime=2s -count=3`; median successful admissions/s, range in parentheses):
+
+| Independent workers | Old global policy | Scoped policy |
+| --- | ---: | ---: |
+| 2 | 535 (456–832) | 783 (649–828) |
+| 8 | 1,041 (643–1,153) | 708 (708–748) |
+
+The saturated eight-worker result regressed despite isolation passing. Do not extrapolate a higher cell capacity or queue this change on the strength of the microbenchmark. A mixed-load comparison must measure the quiet org alongside the busy org, successful throughput, tail latency and pool versus lock waits.
