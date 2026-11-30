@@ -204,5 +204,5 @@ func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, ra
 	if copies == nil {
 		copies = map[string]Copy{}
 	}
-	return s.AcceptSettling(ctx, gateway, id, sender, raw, copies, nil, nil)
+	return s.AcceptSettling(ctx, gateway, id, sender, raw, copies, nil, nil, ScanUnknown)
 }

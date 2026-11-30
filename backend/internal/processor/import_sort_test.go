@@ -155,6 +155,47 @@ func TestSortAtImport(t *testing.T) {
 	}
 }
 
+func TestSortAtImportForwardSafety(t *testing.T) {
+	p, uc, owner, _, _, _, _, _ := importSortFixture(t)
+	for _, tc := range []struct {
+		name  string
+		raw   []byte
+		clean bool
+	}{
+		{"ordinary", importRaw("Statement", "Hello from Bob"), true},
+		{"junk-rule", importRaw("Statement", junkMarker), false},
+		{"phishing", importRaw("Notice", "kypost://native-pair?sub=someone"), false},
+		{"inline-pgp", importRaw("Encrypted", "-----BEGIN PGP MESSAGE-----\r\nopaque\r\n-----END PGP MESSAGE-----"), false},
+		{"smime", append([]byte("Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n"), importRaw("Encrypted", "opaque")...), false},
+		{"duplicate-from", append([]byte("From: other@example.com\r\n"), importRaw("Notice", "Hello")...), false},
+		{"malformed-mime", append([]byte("Content-Type: multipart/mixed\r\n"), importRaw("Notice", "Hello")...), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, ok := p.SortIncoming(t.Context(), owner, tc.raw)
+			if tc.clean && !ok || v.ForwardClean != tc.clean {
+				t.Fatalf("sort produced clean=%t, available=%t, detail=%q", v.ForwardClean, ok, v.Detail)
+			}
+		})
+	}
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(unavailable.Close)
+	p.classifier = classifier.NewHTTPClient(unavailable.URL, "", "", "", time.Second)
+	v, ok := p.SortIncoming(t.Context(), owner, importRaw("Statement", "Classifier offline"))
+	if !ok || v.ForwardClean || !strings.Contains(v.Detail, "classifier unavailable") {
+		t.Fatalf("classifier failure became a clean or lost local decision: %+v %t", v, ok)
+	}
+	p.DisableAISorting()
+	if err := os.WriteFile(filepath.Join(p.userStateDir(uc.id), "rules.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, ok = p.SortIncoming(t.Context(), owner, importRaw("Statement", "Rules unreadable"))
+	if !ok || v.ForwardClean {
+		t.Fatalf("incomplete rules became a clean or lost local decision: %+v %t", v, ok)
+	}
+}
+
 // A rule that only marks mail read leaves it in INBOX, where the unread fetch skips it:
 // its verdict is still recorded once, not stranded.
 func TestSortAtImportMarkReadOnly(t *testing.T) {

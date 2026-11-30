@@ -42,7 +42,7 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 		check(px.orgFixture, holding.Bind(ctx, purgeGateway, id, sender, address))
 		d, err := holding.Get(ctx, purgeGateway, id)
 		check(px.orgFixture, err)
-		check(px.orgFixture, holding.AcceptSettling(ctx, purgeGateway, id, sender, []byte("From: "+sender+"\r\n\r\nsynthetic mail\r\n"), nil, d.Bindings, map[string]ingress.MailBlockScope{m.ID: scope}))
+		check(px.orgFixture, holding.AcceptSettling(ctx, purgeGateway, id, sender, []byte("From: "+sender+"\r\n\r\nsynthetic mail\r\n"), nil, d.Bindings, map[string]ingress.MailBlockScope{m.ID: scope}, ingress.ScanUnknown))
 	}
 	aDigest := px.orgDigest(px.a)
 	if w := postDirectory(t, srv, testSyncKey, "user.erased", "ev-erase", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {

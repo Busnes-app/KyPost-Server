@@ -881,7 +881,7 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 	}
 	// Only a direct scan fills auth (receivingAuthentication); hosted
 	// gateways and an absent scanner leave it empty, so they feed nothing.
-	var auth ingress.Authentication
+	var scan receivingScan
 	if enabled && d.State == "staged" {
 		if d.Sender != sender || r.gatewayID() != cloudflareGateway && len(peer) != 2 || r.gatewayID() == cloudflareGateway && len(peer) != 0 {
 			return &receivingCommandError{err: errors.New("rspamd requires the bound sender and receiver-supplied IP/HELO"), code: 5}
@@ -891,23 +891,26 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 			ip, helo = peer[0], peer[1]
 		}
 		var err error
-		if auth, err = scanReceivingSpam(ctx, raw, d, ip, helo, receivingRspamdURL); errors.Is(err, errSpamReject) {
-			r.senderEvidence(ctx, d.ID, auth, true)
+		if scan, err = scanReceivingSpam(ctx, raw, d, ip, helo, receivingRspamdURL); errors.Is(err, errSpamReject) {
+			r.senderEvidence(ctx, d.ID, scan.Authentication, true)
 		}
 		if err != nil {
 			return err
 		}
 	}
-	if err := r.commitAccept(ctx, d, sender, raw, proofs); err != nil {
+	if r.gatewayID() != receivingGateway || r.tenancy != nil {
+		scan.verdict = ingress.ScanUnknown
+	}
+	if err := r.commitAccept(ctx, d, sender, raw, proofs, scan.verdict); err != nil {
 		return err
 	}
-	r.senderEvidence(ctx, d.ID, auth, false)
+	r.senderEvidence(ctx, d.ID, scan.Authentication, false)
 	return nil
 }
 
 // commitAccept stores scanned bytes for a staged delivery under its frozen
 // owners' current authority and their per-message limits.
-func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain) error {
+func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict) error {
 	return r.frozenAuthority(ctx, true, d, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
@@ -933,7 +936,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				}
 			}
 			if len(current) == 0 {
-				return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, nil, d.Bindings, drops)
+				return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, nil, d.Bindings, drops, ingress.ScanUnknown)
 			}
 			copies, err := r.sameOrgCopies(ctx, current)
 			if err != nil {
@@ -973,7 +976,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if err := r.reservePoolMail(ctx, current, largest); err != nil {
 				return err
 			}
-			return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, sealed, d.Bindings, drops)
+			return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, sealed, d.Bindings, drops, scan)
 		})
 	})
 }
@@ -1187,6 +1190,7 @@ func (r *receivingRuntime) importFrozen(ctx context.Context, d ingress.Delivery,
 				continue
 			}
 			if v, ok := mailbox.Sort(ctx, owner, d.Raw); ok {
+				v.ForwardClean = r.forwardPreSealClean(d, v)
 				verdicts[owner] = v
 			}
 		}
@@ -1210,4 +1214,9 @@ func (r *receivingRuntime) importFrozen(ctx context.Context, d ingress.Delivery,
 			})
 		})
 	})
+}
+
+func (r *receivingRuntime) forwardPreSealClean(d ingress.Delivery, sorted mailbox.Verdict) bool {
+	return sorted.ForwardClean && d.Gateway == receivingGateway && d.State == "pending" &&
+		r.tenancy == nil && d.Scan == ingress.ScanClean && d.Sender != ""
 }

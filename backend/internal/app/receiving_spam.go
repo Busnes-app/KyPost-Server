@@ -33,11 +33,14 @@ func receivingRspamdEnabled() (bool, error) {
 
 var errSpamReject = errors.New("message rejected by configured spam policy")
 
-// Scan before holding.Accept and outside authority locks. Raw MIME remains
-// unchanged; neither sender-written spam headers nor verdicts grant authority.
-// For direct SMTP it also returns the scanner's own SPF/DKIM result, computed
-// from the real peer IP and envelope (receivingAuthentication).
-func scanReceivingSpam(ctx context.Context, raw []byte, delivery ingress.Delivery, ip, helo, endpoint string) (auth ingress.Authentication, resultErr error) {
+type receivingScan struct {
+	ingress.Authentication
+	verdict ingress.ScanVerdict
+}
+
+// Scan before holding.Accept and outside authority locks. A non-reject SMTP
+// action isn't necessarily clean; only trusted scanner output can set clean.
+func scanReceivingSpam(ctx context.Context, raw []byte, delivery ingress.Delivery, ip, helo, endpoint string) (scan receivingScan, resultErr error) {
 	defer func() {
 		outcome := "allowed"
 		if resultErr != nil {
@@ -49,13 +52,13 @@ func scanReceivingSpam(ctx context.Context, raw []byte, delivery ingress.Deliver
 	address, err := netip.ParseAddr(ip)
 	cloudflare := delivery.Gateway == cloudflareGateway || delivery.Gateway == cfGateway
 	if cloudflare && (ip != "" || helo != "") || !cloudflare && (err != nil || address.Zone() != "" || len(helo) > 253 || strings.ContainsFunc(helo, func(c rune) bool { return c < 32 || c > 126 })) {
-		return auth, failure
+		return scan, failure
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return auth, failure
+		return scan, failure
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	if cloudflare {
@@ -77,42 +80,56 @@ func scanReceivingSpam(ctx context.Context, raw []byte, delivery ingress.Deliver
 	client := &http.Client{Transport: transport, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return auth, failure
+		return scan, failure
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return auth, failure
+		return scan, failure
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (256<<10)+1))
 	if err != nil || len(body) > 256<<10 {
-		return auth, failure
+		return scan, failure
 	}
 	var result struct {
-		Action  string          `json:"action"`
-		Skipped *bool           `json:"is_skipped"`
-		Error   json.RawMessage `json:"error"`
-		Symbols json.RawMessage `json:"symbols"`
+		Action        string          `json:"action"`
+		Score         json.RawMessage `json:"score"`
+		RequiredScore json.RawMessage `json:"required_score"`
+		Skipped       *bool           `json:"is_skipped"`
+		Error         json.RawMessage `json:"error"`
+		Symbols       json.RawMessage `json:"symbols"`
 	}
 	if json.Unmarshal(body, &result) != nil || (len(result.Error) != 0 && string(result.Error) != "null") {
-		return auth, failure
+		return scan, failure
 	}
 	// GTUBE intentionally skips the remaining checks while forcing rejection.
 	// A skipped scan can refuse mail, but cannot authorize acceptance.
 	if result.Action != "reject" && (result.Skipped == nil || *result.Skipped) {
-		return auth, failure
+		return scan, failure
 	}
 	if !cloudflare {
-		auth = receivingAuthentication(raw, delivery.Sender, result.Symbols)
+		scan.Authentication = receivingAuthentication(raw, delivery.Sender, result.Symbols)
 	}
 	switch result.Action {
-	case "no action", "add header", "rewrite subject":
-		return auth, nil
+	case "no action":
+		var symbols map[string]json.RawMessage
+		var score, threshold *float64
+		if !cloudflare && json.Unmarshal(result.Score, &score) == nil && score != nil &&
+			json.Unmarshal(result.RequiredScore, &threshold) == nil && threshold != nil && *score < *threshold &&
+			json.Unmarshal(result.Symbols, &symbols) == nil && symbols != nil {
+			scan.verdict = ingress.ScanClean
+		}
+		return scan, nil
+	case "add header", "rewrite subject":
+		if !cloudflare {
+			scan.verdict = ingress.ScanSuspect
+		}
+		return scan, nil
 	case "reject":
-		return auth, &receivingCommandError{err: errSpamReject, code: 4}
+		return scan, &receivingCommandError{err: errSpamReject, code: 4}
 	case "soft reject", "greylist":
-		return auth, &receivingCommandError{err: errors.New("spam policy temporarily deferred this message; retry later"), code: 5}
+		return scan, &receivingCommandError{err: errors.New("spam policy temporarily deferred this message; retry later"), code: 5}
 	default:
-		return auth, failure
+		return scan, failure
 	}
 }
 

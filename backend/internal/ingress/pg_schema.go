@@ -27,7 +27,7 @@ ALTER TABLE sealed ADD COLUMN IF NOT EXISTS members TEXT NOT NULL DEFAULT 'null'
 const Kind = "ingress"
 
 func init() {
-	dbbackend.Register(dbbackend.Kind{Name: Kind, File: "ingress.db", DDL: pgSchema + mailBlocksSchema, CreateSQLite: createSQLite})
+	dbbackend.Register(dbbackend.Kind{Name: Kind, File: "ingress.db", DDL: pgSchema + mailBlocksSchema + pgScanMigration, CreateSQLite: createSQLite})
 }
 
 // createSQLite creates or brings up to date the SQLite ingress database at path for the

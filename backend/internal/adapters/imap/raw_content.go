@@ -17,9 +17,10 @@ var ErrMalformedMIME = errors.New("mail MIME cannot be parsed; original mail ret
 // ParsedContent reuses IMAP's rendering, signer binding and PGP candidate rules
 // for permanent raw mail. It never decrypts or reconstructs signed MIME.
 type ParsedContent struct {
-	Content     MessageContent
-	Text, HTML  string
-	Attachments []mailmsg.Attachment
+	Content      MessageContent
+	Text, HTML   string
+	Attachments  []mailmsg.Attachment
+	MIMEWarnings bool
 }
 
 // OverviewFromHeaders decodes metadata without reading a stored body BLOB.
@@ -119,7 +120,7 @@ func ParseRawContent(raw []byte) (ParsedContent, error) {
 	if body == "" && isPGPMIMERootContentType(m.Header.Get("Content-Type")) {
 		payload = pgpEnvelopePayload(e.Attachments)
 	}
-	result := ParsedContent{Content: MessageContent{Body: body, BodyMode: mode, Sender: singleMailboxSender(e), HasAttachments: len(e.Attachments) > 0, PGPEncryptedPayload: payload, PGPEncrypted: payload != "", PGPSignaturePayload: ""}, Text: text, HTML: html, Attachments: []mailmsg.Attachment{}}
+	result := ParsedContent{Content: MessageContent{Body: body, BodyMode: mode, Sender: singleMailboxSender(e), HasAttachments: len(e.Attachments) > 0, PGPEncryptedPayload: payload, PGPEncrypted: payload != "", PGPSignaturePayload: ""}, Text: text, HTML: html, Attachments: []mailmsg.Attachment{}, MIMEWarnings: len(env.Errors) > 0}
 	if payload != "" {
 		result.Content.HasAttachments = false
 	} else if body != "" {

@@ -95,7 +95,7 @@ func TestMailBlockSettlement(t *testing.T) {
 		if err != nil || len(match) != 1 || match["one"] != scope {
 			t.Fatalf("policy matched wrong scope: %v, %v", match, err)
 		}
-		if err := s.AcceptSettling(ctx, gateway, id, sender, raw, nil, d.Bindings, map[string]MailBlockScope{"one": scope}); err != nil {
+		if err := s.AcceptSettling(ctx, gateway, id, sender, raw, nil, d.Bindings, map[string]MailBlockScope{"one": scope}, ScanUnknown); err != nil {
 			t.Fatal(err)
 		}
 		for _, address := range recipients {

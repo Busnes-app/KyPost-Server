@@ -6,16 +6,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
-	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 )
 
 func TestReceivingRspamdProtocol(t *testing.T) {
@@ -102,13 +106,16 @@ func TestNativeReceivingRspamdRetentionAndAuthority(t *testing.T) {
 		t.Fatal("test scanner port occupied", err)
 	}
 	revoke := false
+	var response atomic.Value
+	const clean = `{"action":"no action","score":-0.1,"required_score":15,"symbols":{},"is_skipped":false}`
+	response.Store(clean)
 	scanner := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if revoke {
 			if _, err := r.accounts.Deactivate(created[0].ID); err != nil {
 				t.Error(err)
 			}
 		}
-		_, _ = w.Write([]byte(`{"action":"no action","is_skipped":false}`))
+		_, _ = w.Write([]byte(response.Load().(string)))
 	}))
 	scanner.Listener = listener
 	scanner.Start()
@@ -154,12 +161,81 @@ func TestNativeReceivingRspamdRetentionAndAuthority(t *testing.T) {
 		t.Fatal("outage silently bypassed scanner")
 	}
 	got, err := r.holding.Get(ctx, receivingGateway, "replay")
-	if err != nil || !bytes.Equal(got.Raw, raw) || got.State != "pending" {
+	if err != nil || !bytes.Equal(got.Raw, raw) || got.State != "pending" || got.Scan != ingress.ScanClean {
 		t.Fatal("accepted mail changed", err)
 	}
 	got, err = r.holding.Get(ctx, receivingGateway, "outage")
 	if err != nil || got.State != "staged" || len(got.Raw) != 0 {
 		t.Fatal("outage published mail", err)
+	}
+}
+
+func TestNativeReceivingForwardScanVerdict(t *testing.T) {
+	lockReceivingRspamdProof(t)
+	r, _ := receivingFixture(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:11333")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const clean = `{"action":"no action","score":0,"required_score":15,"symbols":{},"is_skipped":false}`
+	var response atomic.Value
+	response.Store(clean)
+	scanner := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(response.Load().(string)))
+	}))
+	scanner.Listener = listener
+	scanner.Start()
+	defer scanner.Close()
+	ctx := t.Context()
+	const sender = "sender@outside.test"
+	raw := []byte("From: " + sender + "\r\nX-Spam-Flag: No\r\nAuthentication-Results: fake.test; dmarc=pass\r\n\r\npayload\r\n")
+	for _, tc := range []struct {
+		id, body string
+		want     ingress.ScanVerdict
+	}{
+		{"clean", clean, ingress.ScanClean},
+		{"tagged", strings.Replace(clean, "no action", "add header", 1), ingress.ScanSuspect},
+		{"rewritten", strings.Replace(clean, "no action", "rewrite subject", 1), ingress.ScanSuspect},
+		{"no-metrics", `{"action":"no action","is_skipped":false}`, ingress.ScanUnknown},
+		{"bad-metrics", strings.Replace(clean, `"score":0`, `"score":"0"`, 1), ingress.ScanUnknown},
+		{"no-symbols", strings.Replace(clean, `"symbols":{}`, `"symbols":null`, 1), ingress.ScanUnknown},
+		{"high-score", strings.Replace(clean, `"score":0`, `"score":16`, 1), ingress.ScanUnknown},
+		{"disabled", "", ingress.ScanUnknown},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			t.Setenv("KYPOST_RECEIVING_RSPAMD", strconv.FormatBool(tc.body != ""))
+			response.Store(tc.body)
+			if err := r.bind(ctx, tc.id, sender, "one@example.test"); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.accept(ctx, tc.id, sender, bytes.NewReader(raw), "192.0.2.2", "mx.outside.test"); err != nil {
+				t.Fatal(err)
+			}
+			assertVerdict := func(want ingress.ScanVerdict, state string) {
+				t.Helper()
+				d, err := r.holding.Get(ctx, receivingGateway, tc.id)
+				if err != nil || d.Scan != want || d.State != state || !bytes.Equal(d.Raw, raw) {
+					t.Fatalf("receipt: verdict=%v state=%s sameBytes=%t err=%v", d.Scan, d.State, bytes.Equal(d.Raw, raw), err)
+				}
+				if got := r.forwardPreSealClean(d, mailbox.Verdict{ForwardClean: true}); got != (want == ingress.ScanClean && state == "pending") {
+					t.Fatalf("combined clean verdict=%t for scanner=%v state=%s", got, want, state)
+				}
+				if r.forwardPreSealClean(d, mailbox.Verdict{}) {
+					t.Fatal("missing final sort treated as clean")
+				}
+			}
+			assertVerdict(tc.want, "pending")
+			t.Setenv("KYPOST_RECEIVING_RSPAMD", "true")
+			response.Store(clean)
+			if err := r.accept(ctx, tc.id, sender, bytes.NewReader(raw), "192.0.2.2", "mx.outside.test"); err != nil {
+				t.Fatal(err)
+			}
+			assertVerdict(tc.want, "pending")
+			if err := r.holding.QuarantinePending(ctx, receivingGateway, tc.id); err != nil {
+				t.Fatal(err)
+			}
+			assertVerdict(ingress.ScanUnknown, "quarantined")
+		})
 	}
 }
 

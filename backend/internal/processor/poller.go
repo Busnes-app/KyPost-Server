@@ -1020,15 +1020,20 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 // read: rules move, mark as spam and delete, so a list this tick cannot
 // confirm is not one to act on.
 func (p *Poller) runnableRules(userID string) []rules.Rule {
+	list, _ := p.checkedRules(userID)
+	return list
+}
+
+func (p *Poller) checkedRules(userID string) ([]rules.Rule, bool) {
 	rulesStore, err := p.userRulesStore(userID)
 	if err != nil {
 		p.log.Error("failed to open user rules store, skipping rule evaluation", "user_id", userID, "error", err.Error())
-		return nil
+		return nil, false
 	}
 	activeRules, err := rulesStore.List()
 	if err != nil {
 		p.log.Error("failed to read user rules, skipping rule evaluation", "user_id", userID, "error", err.Error())
-		return nil
+		return nil, false
 	}
 	// rules.json is a plain file that predates ValidateRule, so the API's write
 	// boundaries cannot be the only gate. An unexecutable rule would otherwise
@@ -1038,7 +1043,7 @@ func (p *Poller) runnableRules(userID string) []rules.Rule {
 	for _, why := range rejected {
 		p.log.Error("skipping unexecutable rule", "user_id", userID, "reason", why)
 	}
-	return activeRules
+	return activeRules, len(rejected) == 0
 }
 
 // fetchUnread reads the checkpoint and fetches the unread batch above it.

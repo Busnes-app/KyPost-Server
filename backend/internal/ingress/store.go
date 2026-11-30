@@ -74,6 +74,7 @@ type Delivery struct {
 	Raw      []byte
 	State    string
 	Bindings []Binding
+	Scan     ScanVerdict
 	// Copies are an edge-sealed delivery's sealed copies by mailbox; Raw is then nil.
 	Copies map[string]Copy
 	Lease  string
@@ -252,7 +253,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	}
 	var db *sql.DB
 	if pg {
-		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + mailBlocksSchema, Create: !existing}); err != nil {
+		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + mailBlocksSchema + pgScanMigration, Create: !existing}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -300,6 +301,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 			err = migrateMailBlocks(db, pg)
 		}
 		if err == nil {
+			err = migrateScanVerdict(db, pg)
+		}
+		if err == nil {
 			err = migrateArchive(context.Background(), db, pg)
 		}
 		if err == nil && !pg {
@@ -329,6 +333,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	}
 	if err == nil {
 		err = migrateArchive(context.Background(), db, pg)
+	}
+	if err == nil {
+		err = migrateScanVerdict(db, pg)
 	}
 	if err == nil {
 		err = fsutil.SyncDir(dir)
@@ -655,7 +662,7 @@ func (s *Store) Accept(ctx context.Context, gateway, id, sender string, raw io.R
 	if len(data) == 0 || int64(len(data)) > s.limits.MessageBytes {
 		return ErrCapacity
 	}
-	return s.AcceptSettling(ctx, gateway, id, sender, data, nil, nil, nil)
+	return s.AcceptSettling(ctx, gateway, id, sender, data, nil, nil, nil, ScanUnknown)
 }
 
 func (s *Store) admitPayload(ctx context.Context, tx *sql.Tx, size int64) error {
@@ -775,7 +782,7 @@ func (s *Store) Quarantine(ctx context.Context, gateway, id, sender string, b Bi
 
 func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string) (Delivery, error) {
 	d := Delivery{Gateway: gateway, ID: id}
-	err := tx.QueryRowContext(ctx, "SELECT sender,digest,raw,state,lease FROM deliveries WHERE gateway=? AND id=?", gateway, id).Scan(&d.Sender, &d.Digest, &d.Raw, &d.State, &d.Lease)
+	err := tx.QueryRowContext(ctx, "SELECT sender,digest,raw,state,lease,CASE WHEN state='pending' THEN scan_verdict ELSE 0 END FROM deliveries WHERE gateway=? AND id=?", gateway, id).Scan(&d.Sender, &d.Digest, &d.Raw, &d.State, &d.Lease, &d.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		t, err := archivedDelivery(ctx, tx, gateway, id)
 		d.Sender, d.Digest, d.State, d.Disposition = t.sender, t.digest, "archived", t.disposition
@@ -917,7 +924,7 @@ func (s *Store) claim(ctx context.Context, gateway, id string, duration time.Dur
 		if err := tx.Commit(); err != nil {
 			return d, err
 		}
-		d.State = "quarantined"
+		d.State, d.Scan = "quarantined", ScanUnknown
 		return d, ErrRoute
 	}
 	if release && len(drops) > 0 {
