@@ -447,6 +447,11 @@ storage: the Worker from the signed table, Maddy in its RCPT bind check (550).
   duration. Block state is durable, in sealed backups, and audited without message
   content.
 
+Personal blocks are separate from those installation-wide refusals. They stay in KyPost, never in the
+signed Worker table. At pickup KyPost checks the frozen owner and settles a matching delivery locally
+before requesting digest-matched R2 deletion. Repeating pickup after that commit does not count or
+file it twice. See [personal sender blocks](NATIVE_PROVISIONING.md#personal-sender-blocks).
+
 ## Security and trust
 
 - Cloudflare and its account administrators can read ordinary mail in transit and in

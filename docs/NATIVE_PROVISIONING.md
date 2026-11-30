@@ -1164,6 +1164,33 @@ and the list re-read; an unanswered or mismatched answer locks until reload.
 With native mail off (404) the tab says so. A delivery whose gateway or ID is
 a URL dot segment (`.` or `..`) is CLI-only.
 
+### Personal sender blocks
+
+In the message reader, open **More actions** and choose **Block address…** or **Block domain…**.
+**Settings → Mail → Blocked senders** lists the caller's blocks, adds and removes entries, and shows the
+last 30 UTC daily counts without a per-message history. Changes need fresh confirmation. The message
+already in the mailbox does not change.
+
+Native Maddy, the hosted edge and continuous Cloudflare pickup check the trusted envelope sender or a
+parsed top-level From address. This is address matching, not identity verification. Domains match exactly
+(no subdomains); domain names use IDNA and `+` stays part of a sender address. This does not filter mail
+fetched from an external IMAP server or the one-message Cloudflare pilot.
+
+For admitted mail, a personal match settles the recipient's obligation without filing an Inbox, Junk or
+Trash copy or sending a bounce. Other recipients keep their own normal result, and installation-wide
+refusals and spam scoring are unchanged. Aliases of the same frozen mailbox count once. An owner can
+block on their primary and extra personal mailboxes; shared mailboxes ignore personal blocks. Policy
+read errors defer unsettled mail. Removing a block admits new mail but does not recover discarded mail,
+and another block or spam rule may still apply. A quarantine release rechecks the admitted recipient’s
+blocks rather than bypassing them. If a sealed item lacks the original headers needed to rule
+out a match, release stays deferred rather than decrypting the body to inspect it.
+
+Customer org block management is not exposed until there is current signed KyIdentity customer
+org-admin authority. There is no staff access to a member's list or counts. Forwarding is not enabled
+by this feature. Backups of the receiving store include the current list and retained counts. Upgrade all
+receiving writers together: older builds do not enforce these lists and cannot reconcile the new settled
+RCPT replay metadata. A Cloudflare provider backup is outside KyPost's deletion boundary.
+
 ### Sender blocks
 
 Administrators block an envelope sender address or domain manually, through

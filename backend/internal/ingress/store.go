@@ -105,8 +105,9 @@ type Store struct {
 	physicalLimit int64
 	postgres      bool
 	// Multi mode only (SetTenancy): each binding's org, and the last expiry pass.
-	orgOf     func(ctx context.Context, issuer, subject string) (string, error)
-	expiredAt atomic.Int64
+	orgOf          func(ctx context.Context, issuer, subject string) (string, error)
+	expiredAt      atomic.Int64
+	prunedBlocksAt atomic.Int64
 }
 
 const schema = `
@@ -138,10 +139,10 @@ const ArchivedColumns = "gateway TEXT,id TEXT,sender TEXT,digest TEXT,recipients
 // writer transaction; bindings cascade with the delivery row. insert is
 // "INSERT" (a duplicate is a bug) or "INSERT OR IGNORE" (legacy).
 func archive(ctx context.Context, tx *sql.Tx, pg bool, insert, disposition, where string, args ...any) error {
-	recipients := "(SELECT group_concat(b.address,char(10)) FROM bindings b WHERE b.gateway=d.gateway AND b.id=d.id)"
-	if pg {
-		recipients = "(SELECT string_agg(b.address,chr(10) ORDER BY b.address) FROM bindings b WHERE b.gateway=d.gateway AND b.id=d.id)"
-	}
+	const rcpts = `(SELECT address FROM bindings b WHERE b.gateway=d.gateway AND b.id=d.id
+		UNION ALL SELECT recipient FROM mail_block_rcpts b WHERE b.gateway=d.gateway AND b.id=d.id) AS rcpts`
+	recipients := pick(pg, "(SELECT group_concat(address,char(10)) FROM "+rcpts+")",
+		"(SELECT string_agg(address,chr(10) ORDER BY address) FROM "+rcpts+")")
 	_, err := tx.ExecContext(ctx, insert+` INTO archived(gateway,id,sender,digest,recipients,archived_at,disposition) SELECT gateway,id,sender,digest,`+recipients+`,unixepoch(),? FROM deliveries d WHERE `+where, append([]any{disposition}, args...)...)
 	if err == nil {
 		_, err = tx.ExecContext(ctx, "DELETE FROM deliveries WHERE "+where, args...)
@@ -251,7 +252,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	}
 	var db *sql.DB
 	if pg {
-		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: !existing}); err != nil {
+		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + mailBlocksSchema, Create: !existing}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -296,6 +297,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 			err = raiseLimits(db, limits)
 		}
 		if err == nil {
+			err = migrateMailBlocks(db, pg)
+		}
+		if err == nil {
 			err = migrateArchive(context.Background(), db, pg)
 		}
 		if err == nil && !pg {
@@ -311,7 +315,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	if err == nil {
 		defer func() { _ = tx.Rollback() }()
 		if !pg { // dbbackend.Open ran pgSchema
-			_, err = tx.Exec(schema + sealedSchema)
+			_, err = tx.Exec(schema + sealedSchema + mailBlocksSchema)
 		}
 		if err == nil {
 			_, err = tx.Exec("INSERT OR IGNORE INTO limits VALUES(1,?,?,?)", limits.MessageBytes, limits.PayloadBytes, limits.Records)
@@ -552,8 +556,8 @@ func (s *Store) Bind(ctx context.Context, gateway, deliveryID, sender, recipient
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var oldSender, state string
-	err = tx.QueryRowContext(ctx, "SELECT sender,state FROM deliveries WHERE gateway=? AND id=?", gateway, deliveryID).Scan(&oldSender, &state)
+	var oldSender, state, digest string
+	err = tx.QueryRowContext(ctx, "SELECT sender,state,digest FROM deliveries WHERE gateway=? AND id=?", gateway, deliveryID).Scan(&oldSender, &state, &digest)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -561,7 +565,7 @@ func (s *Store) Bind(ctx context.Context, gateway, deliveryID, sender, recipient
 		// An archived delivery is complete: replay its exact RCPT, never reopen it.
 		t, errArchived := archivedDelivery(ctx, tx, gateway, deliveryID)
 		if errArchived == nil {
-			if t.sender != sender || !slices.Contains(t.recipients, recipient) {
+			if !t.matchesSender(sender) || !t.matchesRecipient(recipient) {
 				return ErrConflict
 			}
 			return tx.Commit()
@@ -582,7 +586,13 @@ func (s *Store) Bind(ctx context.Context, gateway, deliveryID, sender, recipient
 			return tx.Commit()
 		}
 		if state != "staged" {
-			return ErrConflict
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM mail_block_rcpts WHERE gateway=? AND id=? AND recipient=?`, gateway, deliveryID, blockReplayToken(digest, recipient)).Scan(&exists); err != nil {
+				return err
+			}
+			if exists == 0 {
+				return ErrConflict
+			}
+			return tx.Commit()
 		}
 	}
 	if err := s.checkAdmission(ctx, tx, 0); err != nil {
@@ -645,45 +655,7 @@ func (s *Store) Accept(ctx context.Context, gateway, id, sender string, raw io.R
 	if len(data) == 0 || int64(len(data)) > s.limits.MessageBytes {
 		return ErrCapacity
 	}
-	hash := sha256.Sum256(data)
-	digest := hex.EncodeToString(hash[:])
-	tx, err := s.admissionTx(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var oldSender, oldDigest, state string
-	err = tx.QueryRowContext(ctx, "SELECT sender,digest,state FROM deliveries WHERE gateway=? AND id=?", gateway, id).Scan(&oldSender, &oldDigest, &state)
-	if errors.Is(err, sql.ErrNoRows) {
-		t, err := archivedDelivery(ctx, tx, gateway, id)
-		if err != nil || t.sender != sender || t.digest != digest {
-			return ErrConflict
-		}
-		return tx.Commit()
-	}
-	if err != nil {
-		return err
-	}
-	if oldSender != sender {
-		return ErrConflict
-	}
-	if state != "staged" {
-		if oldDigest != digest {
-			return ErrConflict
-		}
-		return tx.Commit()
-	}
-	if err := s.admitPayload(ctx, tx, int64(len(data))); err != nil {
-		return err
-	}
-	if err := s.admitOrgPayload(ctx, tx, gateway, id, int64(len(data)), nil); err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending' WHERE gateway=? AND id=?", data, digest, gateway, id)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.AcceptSettling(ctx, gateway, id, sender, data, nil, nil, nil)
 }
 
 func (s *Store) admitPayload(ctx context.Context, tx *sql.Tx, size int64) error {
@@ -731,7 +703,7 @@ func (s *Store) Quarantine(ctx context.Context, gateway, id, sender string, b Bi
 	if errors.Is(err, sql.ErrNoRows) {
 		t, err := archivedDelivery(ctx, tx, gateway, id)
 		if err == nil {
-			if t.sender != sender || t.digest != digest {
+			if !t.matchesSender(sender) || t.digest != digest {
 				return ErrConflict
 			}
 			return tx.Commit()
@@ -900,13 +872,13 @@ func currentBindings(ctx context.Context, tx *sql.Tx, gateway, id string) (bool,
 // Claim fences competing importers. A stale owner binding is retained in
 // quarantine, never replaced with the address's current owner.
 func (s *Store) Claim(ctx context.Context, gateway, id string, duration time.Duration) (Delivery, error) {
-	return s.claim(ctx, gateway, id, duration, false)
+	return s.claim(ctx, gateway, id, duration, false, nil, nil)
 }
 
 // claim leases a pending delivery, or for release a quarantined one: release
 // skips the route check because the caller has re-admitted the frozen owners.
 // The delivery stays quarantined while leased, so the importer never sees it.
-func (s *Store) claim(ctx context.Context, gateway, id string, duration time.Duration, release bool) (Delivery, error) {
+func (s *Store) claim(ctx context.Context, gateway, id string, duration time.Duration, release bool, expected []Binding, drops map[string]MailBlockScope) (Delivery, error) {
 	want := "pending"
 	if release {
 		want = "quarantined"
@@ -947,6 +919,31 @@ func (s *Store) claim(ctx context.Context, gateway, id string, duration time.Dur
 		}
 		d.State = "quarantined"
 		return d, ErrRoute
+	}
+	if release && len(drops) > 0 {
+		if !slices.Equal(expected, d.Bindings) {
+			return d, ErrConflict
+		}
+		if err := settleMailBlocks(ctx, tx, gateway, id, d.Digest, d.Bindings, drops); err != nil {
+			return d, err
+		}
+		d.Bindings = slices.DeleteFunc(d.Bindings, func(b Binding) bool {
+			_, blocked := drops[b.Mailbox]
+			return blocked
+		})
+		if len(d.Bindings) == 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET sender=? WHERE gateway=? AND id=?`, blockReplayToken(d.Digest, d.Sender), gateway, id); err != nil {
+				return d, err
+			}
+			if err := archive(ctx, tx, s.postgres, "INSERT", "released", "gateway=? AND id=? AND state='quarantined'", gateway, id); err != nil {
+				return d, err
+			}
+			if err := tx.Commit(); err != nil {
+				return d, err
+			}
+			s.scrub(ctx)
+			return Delivery{State: "archived", Disposition: "released"}, nil
+		}
 	}
 	d.Lease, err = fsutil.NewUUIDv4()
 	if err != nil {

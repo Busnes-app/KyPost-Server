@@ -51,7 +51,12 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err := tenancy.SetMailboxMembers(r.Context(), s.tenancy, id, body.Members); err != nil {
+		ctx, release, err := s.ssoLifecycle.LockDirectoryContext(r.Context())
+		if err == nil {
+			err = tenancy.SetMailboxMembers(ctx, s.tenancy, id, body.Members)
+			release()
+		}
+		if err != nil {
 			http.Error(w, "mailbox members were not saved", http.StatusServiceUnavailable)
 			return
 		}

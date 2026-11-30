@@ -91,6 +91,13 @@ drive the design:
 | K9 | Hosted mail domains, the platform primary domain(s) and the relay domain (M D2) are **platform assets**: staff configure, prove, sign and retire them through today's admin routes. No customer configures a domain in v1. | No customer administrators (decision 4). Per-customer custom domains come later (M "Per-customer custom domains"). |
 | K10 | Org deletion **scrubs** rather than deletes in the authority database. Account and mailbox rows stay as tombstones with storage removed and no personal fields. Addresses become keyed hashes, as M open question 4 recommends. Everything else the org owns is deleted. | `authority_v3.go:89-99` forbids deletes, so that "never reuse" holds. M D5 needs the tombstone and the privacy rule needs the content gone. One named purge path with its own migration is the only exception to those triggers (open question 9, confirmed by the owner). |
 
+The [personal sender-block contract](../../NATIVE_PROVISIONING.md#personal-sender-blocks) derives policy
+from the verified org and immutable local user, never `X-Ky-Org`. New side tables in the cell's ingress
+store hold settings, replay metadata and 30-day daily counts; purge erases settings and counts by the same
+scope. Additional shared mailbox members exclude the owner's personal rules. The approved future customer
+admin flow needs a distinct signed KyIdentity role before any org policy route can be exposed; K7's staff
+role does not grant it.
+
 ## Plans and orgs (owner decisions, 2026-11-23)
 
 | Plan | Org members | Pooled storage, all apps (owner decision of 2026-11-23 on storage) | Install |
@@ -181,6 +188,8 @@ K6). "Multi-only" means the store or column exists only in a multi install (K3).
 | `native-authority.db` `addresses`, `address_history`, `routes_pending` | `sso/authority_v3.go:65-76` | D (via `mailbox`) | Address keys are global (M D4). The purge deletes an org's rows after writing their hashes to `address_tombstones` (K10). |
 | New `tenancy.db` `address_tombstones` | (multi-only) `tenancy/tenancy.go`, `tenancy/purge.go`; not in `native-authority.db`, whose exact-schema check refuses an extra table | P | K10. HMACs of every address a deleted org held, under the tombstone key. No org or owner, never deleted, consulted first by the conflict check. |
 | `native-authority.db` `meta`, `directory_events`, `logouts`, `sign_ons`, floors, barriers, `lifecycle_records` | `sso/authority_v3.go:77-88` | P | Replay and recovery ledgers keyed by event or JTI. Restore authority is whole-install. |
+| `ingress.db` `mail_blocks`, `mail_block_days` | `ingress/mail_blocks.go` | D (org and local account) | Owner-scoped policy and daily counters. Member erasure uses the snapshot’s immutable local account IDs, not the IdP subject. |
+| `ingress.db` `mail_block_rcpts` | `ingress/mail_blocks.go` | P | Opaque replay identifiers; copied to the existing receipt tombstone on completion. |
 | `ingress.db` `routes`, `bindings` | `ingress/store.go:108,110` | D (`mailbox`) | Recipient bindings name the mailbox. |
 | `ingress.db` `deliveries`, `archived`, `limits` | `ingress/store.go:107,109,117` | P, with org found through `bindings` | The receiving buffer and quarantine. A delivery can bind several recipients in several orgs, so it has no single org. Staff-only (Admin surface). |
 | `cloudflare.db` | `cfreceiving/state.go:30`, `cfreceiving/pg_schema.go:11-15` | P | One Worker and one credential set per install (`app/receiving_cfcontinuous.go:73`). |

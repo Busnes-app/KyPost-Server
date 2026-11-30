@@ -29,6 +29,9 @@ import { ListSplitter } from "./read/ListSplitter";
 import { useReadingPane } from "./read/readingPane";
 import { SnoozeDialog } from "./read/SnoozeDialog";
 import { FlagDialog } from "./read/FlagDialog";
+import { ReaderMoreActions } from "./read/ReaderMoreActions";
+import { listMailBlocks } from "../api/mailBlocks";
+import { useAuth } from "../auth";
 import { sortTime } from "../lib/snooze";
 import { ConversationCards } from "./read/ConversationCards";
 import { conversationOf, groupRows, openTarget, rowCount, rowIds, rowNewest, rowSenders, type Conversation, type ListRow, type SentMember } from "./read/conversations";
@@ -91,7 +94,22 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin = "", chatOrigin = "" }: ReadPageProps) {
-  const readerActionsId = useId();
+  const auth = useAuth();
+  const blockUserId = auth.authenticated && (auth.ssoSession || auth.hasPassword !== false) ? auth.userId : undefined;
+  const [blocksAvailableFor, setBlocksAvailableFor] = useState("");
+  useEffect(() => {
+    if (!blockUserId) return;
+    let live = true;
+    void listMailBlocks(blockUserId).then((data) => {
+      if (live) setBlocksAvailableFor(data ? blockUserId : "");
+    }, () => {
+      if (live) setBlocksAvailableFor("");
+    });
+    return () => { live = false; };
+  }, [blockUserId]);
+  const blockSession = blockUserId && blocksAvailableFor === blockUserId
+    ? { userId: blockUserId, kySignOn: auth.ssoSession === true, hasPassword: auth.hasPassword !== false }
+    : null;
   const searchScopeName = useId();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const readingPane = useReadingPane();
@@ -2078,15 +2096,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 <TrashIcon />
                 Delete
               </button>
-              <button type="button" popoverTarget={readerActionsId}>More actions</button>
-              <div id={readerActionsId} popover="auto" className="email-reader-tools suite-action-menu"
-                onToggle={(event) => {
-                  readerMenuOpenRef.current = event.newState === "open";
-                }}
-                onClickCapture={(event) => {
-                  if (event.target instanceof Element && event.target.closest("button:not([data-keep-open])")) event.currentTarget.hidePopover?.();
-                }}>
-                <p className="suite-action-menu-title">Message actions</p>
+              <ReaderMoreActions key={JSON.stringify([selected.messageId, blockUserId, auth.ssoSession])}
+                sender={selected.sender || ""} session={blockSession} menuOpen={readerMenuOpenRef}>
                 {[
                   { id: "archive", label: "Archive", icon: <ArchiveIcon />, onClick: () => applyInboxAction("archive", [selected.messageId], { closeModal: true }) },
                   { id: "snooze", label: "Snooze", icon: <ClockIcon />, onClick: () => setSnoozeTarget({ ids: [selected.messageId], fromReader: true }) },
@@ -2119,7 +2130,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     <span className="inbox-action-text">{label}</span>
                   </button>
                 ))}
-              </div>
+              </ReaderMoreActions>
             </div>
 
             <div className="email-reader-content">

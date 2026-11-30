@@ -33,6 +33,21 @@ func MailboxMembers(ctx context.Context, db *sql.DB, mailbox string) ([]string, 
 	return out, nil
 }
 
+// MailBlockOwner resolves the install's org and shared-mailbox policy scope.
+func MailBlockOwner(db *sql.DB) func(context.Context, string, string, string) (string, bool, error) {
+	if db == nil {
+		return nil
+	}
+	return func(ctx context.Context, issuer, subject, mailbox string) (string, bool, error) {
+		org, err := SubjectOrg(ctx, db, issuer, subject)
+		if err != nil {
+			return "", false, err
+		}
+		members, err := MailboxMembers(ctx, db, mailbox)
+		return org, len(members) != 0, err
+	}
+}
+
 // SetMailboxMembers replaces mailbox's members. The list is one row, so a replacement is a
 // single statement: concurrent replacements leave one of them, never a mix. The caller has
 // checked each is an account of the owner's org.

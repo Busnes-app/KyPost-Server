@@ -26,19 +26,23 @@ export function stepUpChallenge(error: unknown): string | null {
  * one and runs it again with the grant. `run` must send the identical
  * request both times, because the grant is bound to it.
  */
-export async function withSSOStepUp<T>(run: (headers: Record<string, string>) => Promise<T>, purpose?: string): Promise<T> {
+export async function withSSOStepUp<T>(run: (headers: Record<string, string>) => Promise<T>, purpose?: string, scope?: StepUpScope): Promise<T> {
   try {
     return await run({});
   } catch (error) {
     const challenge = stepUpChallenge(error);
     if (!challenge) throw error;
-    await confirmSSOAction(challenge, purpose);
+    scope?.signal.throwIfAborted();
+    await confirmSSOAction(challenge, purpose, scope);
+    scope?.signal.throwIfAborted();
     return run({ [STEP_UP_HEADER]: challenge });
   }
 }
 
 /** How long the user has to finish the sign-in; matches the server's challenge life. */
 const CONFIRMATION_WINDOW_MS = 5 * 60_000;
+
+type StepUpScope = { headers: Record<string, string>; signal: AbortSignal };
 
 /**
  * Walks the user through proving one action to KySignOn. Opens the popup
@@ -47,7 +51,8 @@ const CONFIRMATION_WINDOW_MS = 5 * 60_000;
  * challenge verified. Cancelling or timing out drops the
  * challenge on the server.
  */
-export async function confirmSSOAction(challenge: string, purpose?: string): Promise<void> {
+export async function confirmSSOAction(challenge: string, purpose?: string, scope?: StepUpScope): Promise<void> {
+  scope?.signal.throwIfAborted();
   const endpoint = `/api/auth/oidc/step-up/${encodeURIComponent(challenge)}`;
   let popup: Window | null = null;
   let cancelled = false;
@@ -87,6 +92,18 @@ export async function confirmSSOAction(challenge: string, purpose?: string): Pro
   frame.append(head, body);
   dialog.append(frame);
   document.body.append(dialog);
+  const abort = () => {
+    cancelled = true;
+    popup?.close();
+    dialog.close();
+    dialog.remove();
+  };
+  let stopWaiting: (() => void) | undefined;
+  const abortConfirmation = () => {
+    abort();
+    stopWaiting?.();
+  };
+  scope?.signal.addEventListener("abort", abortConfirmation, { once: true });
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -94,6 +111,7 @@ export async function confirmSSOAction(challenge: string, purpose?: string): Pro
         cancelled = true;
         reject(new Error("confirmation cancelled"));
       };
+      stopWaiting = stop;
       dialog.addEventListener("cancel", (event) => {
         event.preventDefault();
         stop();
@@ -117,7 +135,10 @@ export async function confirmSSOAction(challenge: string, purpose?: string): Pro
       cancelled = true;
     };
 
-    const { authorizeUrl } = await postJSON<{ authorizeUrl: string }>("/api/auth/oidc/step-up", { challenge });
+    const { authorizeUrl } = scope
+      ? await postJSON<{ authorizeUrl: string }>("/api/auth/oidc/step-up", { challenge }, scope.headers)
+      : await postJSON<{ authorizeUrl: string }>("/api/auth/oidc/step-up", { challenge });
+    scope?.signal.throwIfAborted();
     const target = new URL(authorizeUrl);
     if (target.protocol !== "https:" && !(target.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname))) {
       throw new Error("the sign-in URL is not secure");
@@ -130,8 +151,11 @@ export async function confirmSSOAction(challenge: string, purpose?: string): Pro
     // on the cross-origin navigation, so it reports closed while the user signs in.
     const deadline = Date.now() + CONFIRMATION_WINDOW_MS;
     while (!cancelled && Date.now() < deadline) {
-      const status = await getJSON<{ verified: boolean }>(endpoint);
-      if (status.verified) {
+      const status = scope
+        ? await getJSON<{ verified: boolean }>(endpoint, scope.headers)
+        : await getJSON<{ verified: boolean }>(endpoint);
+      scope?.signal.throwIfAborted();
+      if (status.verified && !cancelled) {
         verified = true;
         return;
       }
@@ -139,9 +163,10 @@ export async function confirmSSOAction(challenge: string, purpose?: string): Pro
     }
     throw new Error("confirmation cancelled or expired");
   } finally {
-    (popup as Window | null)?.close();
-    dialog.close();
-    dialog.remove();
-    if (!verified) await deleteJSON(endpoint).catch(() => undefined);
+    scope?.signal.removeEventListener("abort", abortConfirmation);
+    abort();
+    if (!verified && !scope?.signal.aborted) {
+      await (scope ? deleteJSON(endpoint, undefined, scope.headers) : deleteJSON(endpoint)).catch(() => undefined);
+    }
   }
 }

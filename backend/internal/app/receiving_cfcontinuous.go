@@ -142,6 +142,7 @@ func startCloudflareReceiving(ctx context.Context, d runDeps) (<-chan struct{}, 
 		for {
 			mark := cfChangeMark(r)
 			if time.Since(last) >= cfInterval || mark != seen {
+				r.pruneBlockCounts(ctx, d.logger)
 				last, seen = time.Now(), mark
 				if err := l.cycle(ctx); err != nil && ctx.Err() == nil {
 					d.logger.Error("cloudflare receiving cycle deferred; provider copies retained", "error", err.Error())

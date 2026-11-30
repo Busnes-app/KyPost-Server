@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -22,6 +23,27 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	px := newPurgeFixture(t)
 	ctx := context.Background()
 	srv := px.srv
+	if px.other.ID == px.other.SSOSub {
+		t.Fatal("the fixture needs distinct account and subject IDs")
+	}
+	holding, err := srv.openHolding()
+	check(px.orgFixture, err)
+	defer holding.Close()
+	blockScope := func(m orgMember) ingress.MailBlockScope {
+		return ingress.MailBlockScope{Org: m.OrgID, Account: m.ID}
+	}
+	for _, m := range []orgMember{px.a, px.other} {
+		const sender = "sender@blocked.test"
+		scope := blockScope(m)
+		_, err := holding.PutMailBlock(ctx, scope, "address", sender)
+		check(px.orgFixture, err)
+		address, id := m.SSOSub+"@example.test", "blocked-"+m.SSOSub
+		check(px.orgFixture, holding.SetRoute(ctx, ingress.Route{Address: address, Issuer: srv.ssoStore.Load().IssuerURL, Subject: m.SSOSub, Mailbox: m.ID, Generation: 1, Active: true, ValidUntil: time.Now().Add(time.Hour)}))
+		check(px.orgFixture, holding.Bind(ctx, purgeGateway, id, sender, address))
+		d, err := holding.Get(ctx, purgeGateway, id)
+		check(px.orgFixture, err)
+		check(px.orgFixture, holding.AcceptSettling(ctx, purgeGateway, id, sender, []byte("From: "+sender+"\r\n\r\nsynthetic mail\r\n"), nil, d.Bindings, map[string]ingress.MailBlockScope{m.ID: scope}))
+	}
 	aDigest := px.orgDigest(px.a)
 	if w := postDirectory(t, srv, testSyncKey, "user.erased", "ev-erase", 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusOK {
 		t.Fatal("user.erased", w.Code, w.Body)
@@ -43,6 +65,12 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	for _, a := range []string{"member-a2@example.test", "member-a2-box@example.test"} {
 		if _, err := srv.ssoLifecycle.AddNativeAlias(ctx, srv.stateDir, px.b.extra, a); !errors.Is(err, sso.ErrNativeAddressConflict) {
 			t.Fatalf("erased %s reissued: %v", a, err)
+		}
+	}
+	for i, member := range []orgMember{px.other, px.a} {
+		blocks, days, err := holding.MailBlocks(ctx, blockScope(member))
+		if err != nil || len(blocks) != i || len(days) != 30 || days[29].Count != int64(i) {
+			t.Fatalf("member erase retained or removed the wrong sender blocks/counts: want %d, got %d/%v (%v)", i, len(blocks), days, err)
 		}
 	}
 	// The other member and org B are untouched.

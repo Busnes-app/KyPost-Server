@@ -21,7 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
-const cloudflareGateway = "cloudflare-worker"
+const cloudflareGateway = ingress.CloudflarePilotGateway
 
 // A route is a historical expectation, never continuing access authority.
 // Revision carries the recipient's address generation; the wire name stays

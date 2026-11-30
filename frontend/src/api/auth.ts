@@ -17,12 +17,13 @@ import { deriveAuthSecret, type LoginParams } from "../lib/authSecret";
  * shape whether or not the account exists (the server returns a stable
  * synthetic salt otherwise), so this cannot be used to enumerate accounts.
  */
-export async function getLoginParams(username: string): Promise<LoginParams> {
+export async function getLoginParams(username: string, headers?: Record<string, string>): Promise<LoginParams> {
   // An empty username asks the server to answer for the authenticated caller,
   // which is what the re-authentication flows want: they already hold a session,
   // and echoing their own username back would let a caller pass someone else's.
   const q = username ? `?username=${encodeURIComponent(username)}` : "";
-  return getJSON<LoginParams>(`/api/auth/login-params${q}`);
+  const path = `/api/auth/login-params${q}`;
+  return headers ? getJSON<LoginParams>(path, headers) : getJSON<LoginParams>(path);
 }
 
 /** The derived credential for an account password; the password itself stays here. */
@@ -37,8 +38,8 @@ export function credentialFields(credential: Credential, prefix = ""): Record<st
 }
 
 /** Derives the credential for username/password. */
-export async function deriveCredential(username: string, password: string): Promise<Credential> {
-  return { authSecret: await deriveAuthSecret(password, await getLoginParams(username)) };
+export async function deriveCredential(username: string, password: string, headers?: Record<string, string>): Promise<Credential> {
+  return { authSecret: await deriveAuthSecret(password, await getLoginParams(username, headers)) };
 }
 
 /**

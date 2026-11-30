@@ -173,7 +173,7 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope, now ti
 	}
 	steps := []func() error{
 		func() error { return s.purgeBlock(ctx, snap) },
-		func() error { return s.purgeReceiving(ctx, snap) },
+		func() error { return s.purgeReceiving(ctx, scope, snap) },
 		func() error { return s.purgeStorage(ctx, scope, snap) },
 		func() error { return s.purgeLedger(ctx, scope, snap, key, gone) },
 		func() error { return s.purgeRoot(ctx, scope, snap) },
@@ -256,16 +256,39 @@ func (s *Server) purgeBlock(ctx context.Context, snap tenancy.PurgeSnapshot) err
 
 // Step 2: the org's routes and bindings, before storage, so no pending delivery is left
 // that an import could write back; then the mailboxes' import leases and retired records.
-func (s *Server) purgeReceiving(ctx context.Context, snap tenancy.PurgeSnapshot) error {
+func (s *Server) purgeReceiving(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
 	h, err := s.openHolding()
 	if err != nil {
 		return err
 	}
 	err = PurgeReceiving(ctx, h, s.tenancy, snap.Mailboxes)
-	if h != nil {
-		err = errors.Join(err, h.Close())
+	if h == nil {
+		return err
 	}
-	return err
+	if err == nil {
+		var blocks []ingress.MailBlockScope
+		blocks, err = mailBlockPurgeScopes(scope, snap.Users)
+		for _, blockScope := range blocks {
+			if err = h.PurgeMailBlockScope(ctx, blockScope); err != nil {
+				break
+			}
+		}
+	}
+	return errors.Join(err, h.Close())
+}
+
+func mailBlockPurgeScopes(scope tenancy.PurgeScope, localIDs []string) ([]ingress.MailBlockScope, error) {
+	if scope.Subject == "" {
+		return []ingress.MailBlockScope{{Org: scope.Org}}, nil
+	}
+	out := make([]ingress.MailBlockScope, 0, len(localIDs))
+	for _, id := range localIDs {
+		if id == "" {
+			return nil, errors.New("sender block purge needs a nonempty local account ID")
+		}
+		out = append(out, ingress.MailBlockScope{Org: scope.Org, Account: id})
+	}
+	return out, nil
 }
 
 // PurgeReceiving is purge step 2 over the ingress store h (nil when receiving was never
@@ -521,7 +544,16 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 		note("ingress", 0, err)
 	} else if h != nil {
 		n, err = h.PurgeLeft(ctx, snap.Mailboxes, gone)
-		note("ingress", n, errors.Join(err, h.Close()))
+		note("ingress", n, err)
+		for _, scope := range scopes {
+			blocks, err := mailBlockPurgeScopes(scope, snap.Users)
+			note("ingress", 0, err)
+			for _, blockScope := range blocks {
+				n, err := h.MailBlockRows(ctx, blockScope)
+				note("ingress", n, err)
+			}
+		}
+		note("ingress", 0, h.Close())
 	}
 	n, err = tenancy.ImportRows(ctx, s.tenancy, snap.Mailboxes)
 	note("ingress", n, err)

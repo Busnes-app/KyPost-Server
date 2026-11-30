@@ -420,6 +420,40 @@ with open(sys.argv[2], "w") as out:
 	if rows, err := r.holding.List(context.Background(), receivingGateway, 0, 100); err != nil || len(rows) != 0 {
 		t.Fatal("blocked sender created a binding", rows, err)
 	}
+	if mode == "direct" || mode == "configured-limits" {
+		ctx := context.Background()
+		scope := ingress.MailBlockScope{Account: created[0].ID}
+		if _, err := r.holding.PutMailBlock(ctx, scope, "domain", "personal.test"); err != nil {
+			t.Fatal(err)
+		}
+		personal := newTLSClient()
+		if err := personal.Mail(""); err != nil {
+			t.Fatal(err)
+		}
+		if err := personal.Rcpt("one@example.test"); err != nil {
+			t.Fatalf("personal block must not reject RCPT: %v", err)
+		}
+		w, err := personal.Data()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, "From: p@personal.test\r\nSubject: do not file\r\n\r\nbody\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("personal block must return SMTP success: %v", err)
+		}
+		if err := personal.Quit(); err != nil {
+			t.Fatal(err)
+		}
+		if rows, err := r.holding.List(ctx, receivingGateway, 0, 100); err != nil || len(rows) != 0 {
+			t.Fatalf("blocked SMTP mail has a remaining obligation: %v %v", rows, err)
+		}
+		_, days, err := r.holding.MailBlocks(ctx, scope)
+		if err != nil || len(days) != 30 || days[29].Count != 1 {
+			t.Fatalf("SMTP reply preceded durable block count: %v %v", days, err)
+		}
+	}
 	if err := client.Rcpt("unknown@example.test"); !errors.As(err, &rejection) || rejection.Code != 550 {
 		t.Fatalf("unknown recipient must be permanently refused: %v", err)
 	}

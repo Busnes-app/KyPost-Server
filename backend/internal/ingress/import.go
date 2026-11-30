@@ -14,28 +14,28 @@ import (
 // Callers own stores and their lifetimes. Partial failures resume via receipts.
 // The opt-in app importer holds current authority through this bridge.
 func (s *Store) Import(ctx context.Context, gateway, id string, resolve func(mailbox.Owner) (*mailbox.Store, error)) error {
-	return s.deliver(ctx, gateway, id, false, "INBOX", resolve)
+	return s.deliver(ctx, gateway, id, false, "INBOX", resolve, nil, nil)
 }
 
 // ImportTo is Import into folder, "INBOX" or "Junk". A hosted gateway files
 // mail its scanner rejected after the provider accepted it into Junk; the
 // caller keeps that verdict durable until the delivery is archived.
 func (s *Store) ImportTo(ctx context.Context, gateway, id, folder string, resolve func(mailbox.Owner) (*mailbox.Store, error)) error {
-	return s.deliver(ctx, gateway, id, false, folder, resolve)
+	return s.deliver(ctx, gateway, id, false, folder, resolve, nil, nil)
 }
 
-// Release is Import for a quarantined delivery: the same frozen owners and
-// mailbox receipts, ending in a released tombstone. It skips the address
-// route check, so the caller must re-admit every frozen owner under the same
-// authority fences first. An interrupted release resumes via the receipts.
-func (s *Store) Release(ctx context.Context, gateway, id string, resolve func(mailbox.Owner) (*mailbox.Store, error)) error {
-	return s.deliver(ctx, gateway, id, true, "INBOX", resolve)
+// ReleaseSettling also settles blocked obligations without opening their payload.
+func (s *Store) ReleaseSettling(ctx context.Context, gateway, id string, resolve func(mailbox.Owner) (*mailbox.Store, error), expected []Binding, drops map[string]MailBlockScope) error {
+	return s.deliver(ctx, gateway, id, true, "INBOX", resolve, expected, drops)
 }
 
-func (s *Store) deliver(ctx context.Context, gateway, id string, release bool, folder string, resolve func(mailbox.Owner) (*mailbox.Store, error)) error {
-	d, err := s.claim(ctx, gateway, id, 5*time.Minute, release)
+func (s *Store) deliver(ctx context.Context, gateway, id string, release bool, folder string, resolve func(mailbox.Owner) (*mailbox.Store, error), expected []Binding, drops map[string]MailBlockScope) error {
+	d, err := s.claim(ctx, gateway, id, 5*time.Minute, release, expected, drops)
 	if err != nil {
 		return err
+	}
+	if d.State == "archived" && d.Disposition == "released" {
+		return nil
 	}
 	groups := map[mailbox.Owner][]mailbox.Recipient{}
 	for _, b := range d.Bindings {

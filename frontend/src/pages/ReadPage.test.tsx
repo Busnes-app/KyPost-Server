@@ -18,13 +18,13 @@ import { MemoryRouter } from "react-router";
 const getJSON = vi.fn();
 const postJSON = vi.fn();
 
-vi.mock("../api/client", () => ({
-  getJSON: (url: string) => getJSON(url),
+vi.mock("../api/client", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/client")>(),
+  getJSON: (url: string, headers?: Record<string, string>) => headers ? getJSON(url, headers) : getJSON(url),
   selectedMailboxId: () => "",
   mailboxHeaders: () => ({}),
-  postJSON: (url: string, body: unknown) => postJSON(url, body),
-  toErrorMessage: (_e: unknown, fallback: string) => fallback,
-  HttpError: class extends Error {}
+  postJSON: (url: string, body: unknown, headers?: Record<string, string>) => headers ? postJSON(url, body, headers) : postJSON(url, body),
+  toErrorMessage: (_e: unknown, fallback: string) => fallback
 }));
 
 const getPGPMessagePayload = vi.fn();
@@ -57,6 +57,8 @@ vi.mock("../components/PgpUnlockDialog", () => ({
 import { ReadPage } from "./ReadPage";
 import { ReadingPane } from "../settings/sections/ReadingPane";
 import { forgetChatPeople } from "../api/kymessage";
+import { HttpError } from "../api/client";
+import { AuthContext } from "../auth";
 
 // Testing Library only registers auto-cleanup when vitest runs with globals
 // enabled, which this project does not. Without it each test inherits the
@@ -717,6 +719,64 @@ describe("reader layout", () => {
     expect(toggle.getAttribute("title")).toBe("Hide Remote Content");
   });
 });
+
+describe("reader sender blocks", () => {
+  const auth = { authenticated: true, userId: "member-a", ssoSession: true, hasPassword: false };
+  const days = Array.from({ length: 30 }, (_, i) => ({ date: `2026-11-${String(i + 1).padStart(2, "0")}`, count: 0 }));
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockEndpoints();
+  });
+
+  it("uses the parsed sender, names the exact target safely, and leaves the message open", async () => {
+    const sender = '"<img src=x> ‮ fake@elsewhere.example" <news͏+tag@publisher.example>';
+    const get = getJSON.getMockImplementation();
+    getJSON.mockImplementation((url: string) => {
+      if (url === "/api/mail/blocks") return Promise.resolve({ blocks: [], days });
+      if (url.startsWith("/api/inbox?")) return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [{ ...newsletter, sender }] } });
+      return get?.(url);
+    });
+    postJSON.mockResolvedValue({ block: { id: "b".repeat(32), kind: "domain", value: "publisher.example" } });
+    render(<MemoryRouter><AuthContext.Provider value={auth}><ReadPage /></AuthContext.Provider></MemoryRouter>);
+    const user = userEvent.setup();
+    await user.click(await screen.findByText("Weekly Digest"));
+    expect(getJSON).toHaveBeenCalledWith("/api/mail/blocks", { "X-KyPost-User": "member-a" });
+    const reader = await screen.findByRole("dialog", { name: "Weekly Digest" });
+    await user.click(within(reader).getByRole("button", { name: "More actions" }));
+    await user.click(within(reader).getByRole("button", { name: "Block address…", hidden: true }));
+    const address = await screen.findByRole("dialog", { name: "Block address" });
+    expect(within(address).getByText("news[U+034F]+tag@publisher.example")).toBeDefined();
+    expect(address.textContent).not.toContain("fake@elsewhere.example");
+    expect(address.querySelector("img")).toBeNull();
+    fireNativeCancel(address);
+    expect(screen.queryByRole("dialog", { name: "Block address" })).toBeNull();
+    expect(postJSON).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(within(reader).getByRole("button", { name: "More actions" }));
+
+    await user.click(within(reader).getByRole("button", { name: "Block domain…", hidden: true }));
+    const domain = within(await screen.findByRole("dialog", { name: "Block domain" }));
+    expect(domain.getByText("publisher.example")).toBeDefined();
+    expect(domain.getByText(/Only this exact domain matches, not its subdomains/)).toBeDefined();
+    await user.click(domain.getByRole("button", { name: "Confirm with KySignOn" }));
+    expect(await within(reader).findByText("Sender block added.")).toBeDefined();
+    expect(within(reader).getByRole("heading", { name: "Weekly Digest" })).toBeDefined();
+    expect(postJSON.mock.calls).toEqual([["/api/mail/blocks", { kind: "domain", value: "publisher.example" }, { "X-KyPost-User": "member-a" }]]);
+  });
+
+  it("does not offer blocking for an unavailable account", async () => {
+    const get = getJSON.getMockImplementation();
+    getJSON.mockImplementation((url: string) => url === "/api/mail/blocks"
+      ? Promise.reject(new HttpError("not found", 404, undefined)) : get?.(url));
+    render(<MemoryRouter><AuthContext.Provider value={auth}><ReadPage /></AuthContext.Provider></MemoryRouter>);
+    await userEvent.click(await screen.findByText("Weekly Digest"));
+    const reader = await screen.findByRole("dialog", { name: "Weekly Digest" });
+    expect(within(reader).queryByRole("button", { name: /^Block (address|domain)/, hidden: true })).toBeNull();
+  });
+});
+
+function fireNativeCancel(dialog: HTMLElement) {
+  act(() => { dialog.dispatchEvent(new Event("cancel", { cancelable: true, bubbles: true })); });
+}
 
 describe("page head", () => {
   beforeEach(() => {
