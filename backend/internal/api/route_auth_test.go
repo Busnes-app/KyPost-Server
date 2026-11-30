@@ -127,7 +127,7 @@ var markerRequiresCall = map[string][]string{
 	// device) and native sign-on (mints a pairing token, precedes any session).
 	"withTokenAuth": {"validatePairingToken", "consumeQRToken", "decodeAndVerifyPairingToken", "verifyNativeSignOnToken", "verifySyncEvent",
 		// The SES feedback endpoint: the SNS message signature (sesfeedback.Verifier).
-		"VerifySNS"},
+		"VerifySNS", "verifyForwardReporter"},
 	// Inspects the session itself and answers differently when anonymous.
 	"withSelfAuth": {"currentUser"},
 }
@@ -144,6 +144,8 @@ var markerRequiresCall = map[string][]string{
 // or the caller cannot have a session yet because obtaining one is what the
 // route is for.
 var publicRoutes = map[string]string{
+	"GET /forwarding/confirm":                "static destination confirmation page; no account or challenge data and no state change",
+	"POST /api/forwarding/confirm":           "destination may have no account; a one-use challenge authorizes verification only, not activation or a session",
 	"GET /api/installer/network":             "anonymous edge self-check; only this request client IP, proxy trust and effective security scheme, no settings or account data",
 	"POST /api/auth/login":                   "issues the session; by definition has none yet",
 	"POST /api/notifications/review-pairing": "Play reviewer has no session; handler is disabled by default and verifies only the operator-named demo account or prefix",

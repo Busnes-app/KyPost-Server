@@ -12,6 +12,7 @@ import { Signatures } from "../../settings/sections/Signatures";
 import { SendDelay } from "../../settings/sections/SendDelay";
 import { OutOfOffice } from "../../settings/sections/OutOfOffice";
 import { BlockedSenders } from "../../settings/sections/BlockedSenders";
+import { Forwarding } from "../../settings/sections/Forwarding";
 
 /**
  * Everything about getting mail in and out: the server it comes from, the
@@ -28,7 +29,7 @@ export function MailPanel() {
     <section className="panel">
       <div className="config-header">
         <h2 className="visually-hidden">Mail</h2>
-        <p>Your mail server, conversation grouping, mailbox storage, the addresses you send as and their signatures, plus and masked addresses, your out-of-office reply, KyCalendar invitations, KyPulse alerts, contact sync and mailbox rules.</p>
+        <p>Your mail server, conversation grouping, mailbox storage, the addresses you send as and their signatures, plus and masked addresses, your out-of-office reply, forwarding, KyCalendar invitations, KyPulse alerts, contact sync and mailbox rules.</p>
       </div>
       <PanelTabs
         ariaLabel="Mail sections"
@@ -41,6 +42,7 @@ export function MailPanel() {
           { id: "signatures", label: "Signatures", body: <Signatures /> },
           { id: "send-delay", label: "Send delay", body: <SendDelay /> },
           { id: "out-of-office", label: "Out of office", body: <OutOfOffice /> },
+          { id: "forwarding", label: "Forwarding", body: <Forwarding /> },
           { id: "kycalendar", label: "KyCalendar", body: <KyCalendar /> },
           { id: "kypulse", label: "KyPulse", body: <KyPulse /> },
           { id: "carddav-client", label: "CardDAV client", body: <CardDavClient /> },

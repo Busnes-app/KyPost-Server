@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"mime"
 	"net/mail"
 	"strconv"
 	"strings"
@@ -24,6 +25,17 @@ import (
 // are returned and nothing is stored: no embedding, no snippet. ok is false when the
 // mail will stay plaintext or the owner cannot be loaded; the poller sorts it then.
 func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
+	return p.sortIncoming(ctx, owner, raw, false)
+}
+
+// SortForwardCandidate runs only a conclusive local rules/labeling decision.
+// The SMTP receiver must not start extra classifier requests on the DATA path.
+func (p *Poller) SortForwardCandidate(ctx context.Context, owner mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
+	v, ok := p.sortIncoming(ctx, owner, raw, true)
+	return v, ok && v.ForwardClean
+}
+
+func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte, forward bool) (mailbox.Verdict, bool) {
 	if p.globalStore != nil && p.globalStore.IncomingEncryptionOff() {
 		return mailbox.Verdict{}, false
 	}
@@ -39,7 +51,7 @@ func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if err != nil {
 		return mailbox.Verdict{}, false
 	}
-	uc, err := p.importSortContext(u.ID)
+	uc, rulesComplete, err := p.importSortContext(u.ID, forward)
 	if err != nil {
 		p.log.Error("import sorting skipped; the poller files this message", "user_id", u.ID, "error", err.Error())
 		return mailbox.Verdict{}, false
@@ -51,6 +63,10 @@ func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	uc.headers = map[int]map[string][]string{0: head.Header}
 	outcome := rules.Evaluate(ctx, rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: uc.headers[0]}, uc.rules)
 	v := mailbox.Verdict{Detail: "sorted at import, then encrypted"}
+	if forward && !outcome.Stopped && uc.autoLabelEnabled {
+		return mailbox.Verdict{}, false
+	}
+	classified := outcome.Stopped
 	labels := map[string]string{}
 	for _, a := range outcome.Applied {
 		value := strings.TrimSpace(a.Value)
@@ -82,7 +98,7 @@ func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 		v.Detail = "rule(s) applied at import: " + strings.Join(outcome.Matched, ", ")
 	}
 	if !outcome.Stopped {
-		label, detail, err := p.chooseLabel(ctx, uc, msg, 0, p.classifier.OnMachine(), "sorted at import, then encrypted")
+		label, detail, decided, err := p.chooseLabel(ctx, uc, msg, 0, p.classifier.OnMachine(), "sorted at import, then encrypted")
 		switch {
 		case errors.Is(err, errIncomingRateLimited):
 			label, detail = disabledLabelingFallback(uc.allowlist), "classifier rate limit reached; sorted at import, then encrypted"
@@ -90,6 +106,7 @@ func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 			p.log.Error("import classification failed; fallback label applied", "user_id", u.ID, "error", err.Error())
 			label, detail = disabledLabelingFallback(uc.allowlist), "classifier unavailable; sorted at import, then encrypted"
 		}
+		classified = decided
 		v.Label = label
 		if len(outcome.Matched) > 0 {
 			detail = v.Detail + "; " + detail
@@ -104,22 +121,72 @@ func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	for _, l := range labels {
 		v.Labels = append(v.Labels, l)
 	}
+	v.ForwardClean = rulesComplete && classified && ctx.Err() == nil && !parsed.MIMEWarnings &&
+		!forbiddenForwardMIME(head.Header, parsed) && !unsafeForwardLabel(v.Folder) && !unsafeForwardLabel(v.Label) &&
+		scanForAppImpersonation(msg.Subject, msg.Body, msg.BodyHTML).Reason == ""
+	for _, label := range v.Labels {
+		v.ForwardClean = v.ForwardClean && !unsafeForwardLabel(label)
+	}
 	return v, true
+}
+
+func unsafeForwardLabel(label string) bool {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(label), "$")) {
+	case "junk", "spam", "trash", "phishing":
+		return true
+	}
+	return false
+}
+
+func forbiddenForwardMIME(header mail.Header, parsed imapadapter.ParsedContent) bool {
+	from, err := header.AddressList("From")
+	if err != nil || len(from) != 1 || len(header["From"]) != 1 || len(header["Content-Type"]) > 1 {
+		return true
+	}
+	if value := header.Get("Content-Type"); value != "" {
+		media, _, err := mime.ParseMediaType(value)
+		if err != nil || unsafeForwardMediaType(media) {
+			return true
+		}
+	}
+	for _, attachment := range parsed.Attachments {
+		if unsafeForwardMediaType(attachment.MimeType) {
+			return true
+		}
+	}
+	return strings.Contains(parsed.Text, "-----BEGIN PGP MESSAGE-----") || strings.Contains(parsed.HTML, "-----BEGIN PGP MESSAGE-----")
+}
+
+func unsafeForwardMediaType(media string) bool {
+	switch strings.ToLower(media) {
+	case "application/pkcs7-mime", "application/x-pkcs7-mime", "application/pgp-encrypted", "multipart/encrypted":
+		return true
+	}
+	return false
 }
 
 // importSortContext loads what sorting one message needs, and nothing that touches the
 // mailbox: settings, runnable rules, known senders and the embedding head.
-func (p *Poller) importSortContext(userID string) (userCtx, error) {
+func (p *Poller) importSortContext(userID string, forward bool) (userCtx, bool, error) {
 	primary, err := p.userStore(userID)
 	if err != nil {
-		return userCtx{}, err
+		return userCtx{}, false, err
 	}
-	settings, err := config.LoadUserLabelSettings(p.userSettingsPath(userID), p.currentConfig())
+	var settings config.UserSettings
+	if forward {
+		settings, err = config.LoadUserSettings(p.userSettingsPath(userID))
+		if !settings.Labels.Seeded {
+			config.SeedUserLabels(&settings, p.currentConfig())
+		}
+	} else {
+		settings, err = config.LoadUserLabelSettings(p.userSettingsPath(userID), p.currentConfig())
+	}
 	if err != nil {
-		return userCtx{}, err
+		return userCtx{}, false, err
 	}
+	activeRules, rulesComplete := p.checkedRules(userID)
 	uc := userCtx{id: userID, store: primary, primary: primary, autoLabelEnabled: settings.Labels.AutoApplyEnabled && !p.aiSortingDisabled,
-		allowlist: settings.Labels.Allowlist, keywordMappings: settings.Labels.KeywordMappings, rules: p.runnableRules(userID), guesses: map[string]sortGuess{}}
+		allowlist: settings.Labels.Allowlist, keywordMappings: settings.Labels.KeywordMappings, rules: activeRules, guesses: map[string]sortGuess{}}
 	if b, err := vol.OpenDocument(p.userTuningPath(userID)).Read(); err == nil {
 		uc.tuning = strings.TrimSpace(string(b))
 	}
@@ -127,7 +194,7 @@ func (p *Poller) importSortContext(userID string) (userCtx, error) {
 		uc.knownSenders, _ = knownSenders(cs)
 	}
 	uc.head = p.userHead(userID, primary, settings.Labels)
-	return uc, nil
+	return uc, rulesComplete, nil
 }
 
 // recordImportVerdict records the decision for a message sorted at import (its rules,

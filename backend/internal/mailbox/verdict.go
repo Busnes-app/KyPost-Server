@@ -24,6 +24,9 @@ type Verdict struct {
 	Labels []string
 	// Label and Detail are the decision the poller records for the message.
 	Label, Detail string
+	// ForwardClean is only the per-mailbox sorting result. It says nothing about
+	// the ingress scanner, the delivery state, consent or transport.
+	ForwardClean bool
 }
 
 // Sorter computes the verdict for owner's copy of raw, or ok false to leave the

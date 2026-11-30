@@ -213,11 +213,13 @@ type Server struct {
 	// imapLoginLockout bounds failed provider sign-ins for mail import, keyed
 	// on the user across every grant; imapListSlots bounds listings dialling
 	// out at once.
-	imapLoginLockout *failureLockout
-	imapListSlots    chan struct{}
-	deviceLockout    *failureLockout
-	wkdLimiter       *keyedLimiter
-	sesLimiter       *keyedLimiter // POST /api/ses/sns, per client IP
+	imapLoginLockout      *failureLockout
+	imapListSlots         chan struct{}
+	deviceLockout         *failureLockout
+	wkdLimiter            *keyedLimiter
+	forwardConfirmLimiter *keyedLimiter
+	forwardConfirmation   *forwardingConfirmation
+	sesLimiter            *keyedLimiter // POST /api/ses/sns, per client IP
 	// accountWriteLimiter meters MUTATING withAuth requests per account. Every
 	// such request is at least one whole-file users.json marshal + fsync under
 	// a global cross-process lock that every authenticated request also reads
@@ -538,6 +540,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		imapListSlots:            make(chan struct{}, maxIMAPListings),
 		deviceLockout:            newFailureLockout(deviceMaxFailures, deviceLockoutFor),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),
+		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
 		peopleLimiter:            newKeyedLimiter(30, 2),
@@ -892,6 +895,14 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/mail/blocks", s.withAuth(s.handleMailBlocks))
 	mux.HandleFunc("POST /api/mail/blocks", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailBlocks))))
 	mux.HandleFunc("DELETE /api/mail/blocks/{id}", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailBlocks))))
+	mux.HandleFunc("GET /api/mail/forwarding", s.withAuth(s.handleMailForwarding))
+	mux.HandleFunc("PUT /api/mail/forwarding", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailForwarding))))
+	mux.HandleFunc("POST /api/mail/forwarding/destinations", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailForwarding))))
+	mux.HandleFunc("POST /api/mail/forwarding/destinations/{id}/resend", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailForwarding))))
+	mux.HandleFunc("DELETE /api/mail/forwarding/destinations/{id}", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailForwarding))))
+	mux.HandleFunc("GET /forwarding/confirm", withPublicRoute(s.handleForwardingPage))
+	mux.HandleFunc("POST /api/forwarding/confirm", withPublicRoute(s.handleForwardingConfirm))
+	mux.HandleFunc("POST /api/forwarding/feedback", withTokenAuth(s.handleForwardFeedback))
 	mux.HandleFunc("GET /api/mail/signatures", s.withMailAuth(s.handleSignatures))
 	mux.HandleFunc("PUT /api/mail/signatures", s.withAuth(s.handleSignatures))
 	mux.HandleFunc("GET /api/mail/send-delay", s.withMailAuth(s.handleSendDelay))

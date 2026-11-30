@@ -348,6 +348,8 @@ its SSO-only users then meet `kysignon_required` at key creation.
 
 ### Native mail: encrypted at import (required)
 
+[Self-hosted automatic forwarding](FORWARDING.md) is a separate opt-in export of new clean SMTP mail before mailbox encryption. The qualified relay and destination can read that copy. It does not forward sender-encrypted or previously sealed mail. A retained KyPost copy still uses the normal incoming seal; no-copy keeps an owner-key-sealed original until definitive relay acceptance.
+
 Decided by the owner on 2026-11-28. Mail KyPost receives into a native mailbox is
 encrypted to the owner's public key before anything is committed to the mailbox
 database or object storage. It is mandatory for every account with a usable key,

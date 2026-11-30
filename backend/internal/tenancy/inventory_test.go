@@ -53,6 +53,8 @@ var tableClass = map[string]map[string]string{
 	"ingress": {
 		"routes": derived, "bindings": derived, "delivery_orgs": derived,
 		"mail_blocks": derived, "mail_block_days": derived, "mail_block_rcpts": platform,
+		"forward_destinations": derived, "forward_settings": derived, "forward_audit": derived,
+		"forward_confirmation_admissions": derived, "forward_jobs": derived, "forward_attempts": derived, "forward_arrivals": derived,
 		"deliveries": platform, "sealed": platform, "archived": platform, "limits": platform,
 	},
 	"cloudflare": {
@@ -112,6 +114,7 @@ var fileClass = map[string]string{
 	"apns_relay_key": platform, "notifications-vapid-private.pem": platform, "cloudflare-receiving.json": platform,
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
 	"imap-import.key": platform, "receiving-tls.key": platform, TombstoneKeyFile: platform,
+	"forwarding.json": absent, // operator-provisioned dedicated-install relay and keys
 	// The databases, classified table by table above.
 	"state.db": platform, "mailbox.db": derived, "ingress.db": platform, "cloudflare.db": platform,
 	"native-authority.db": platform, File: platform, volumes.File: platform,

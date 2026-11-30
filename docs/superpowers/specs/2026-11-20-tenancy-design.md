@@ -190,6 +190,7 @@ K6). "Multi-only" means the store or column exists only in a multi install (K3).
 | `native-authority.db` `meta`, `directory_events`, `logouts`, `sign_ons`, floors, barriers, `lifecycle_records` | `sso/authority_v3.go:77-88` | P | Replay and recovery ledgers keyed by event or JTI. Restore authority is whole-install. |
 | `ingress.db` `mail_blocks`, `mail_block_days` | `ingress/mail_blocks.go` | D (org and local account) | Owner-scoped policy and daily counters. Member erasure uses the snapshot’s immutable local account IDs, not the IdP subject. |
 | `ingress.db` `mail_block_rcpts` | `ingress/mail_blocks.go` | P | Opaque replay identifiers; copied to the existing receipt tombstone on completion. |
+| `ingress.db` `forward_destinations`, `forward_settings`, `forward_audit`, `forward_confirmation_admissions`, `forward_jobs`, `forward_attempts`, `forward_arrivals` | `ingress/forward_consent.go`, `ingress/forward_queue.go`, `ingress/forward_attempt.go`, `ingress/forward_arrival.go` | D (immutable local account) | Self-hosted forwarding staging and first-RCPT consent evidence. No hosted grants or production SMTP dispatcher. |
 | `ingress.db` `routes`, `bindings` | `ingress/store.go:108,110` | D (`mailbox`) | Recipient bindings name the mailbox. |
 | `ingress.db` `deliveries`, `archived`, `limits` | `ingress/store.go:107,109,117` | P, with org found through `bindings` | The receiving buffer and quarantine. A delivery can bind several recipients in several orgs, so it has no single org. Staff-only (Admin surface). |
 | `cloudflare.db` | `cfreceiving/state.go:30`, `cfreceiving/pg_schema.go:11-15` | P | One Worker and one credential set per install (`app/receiving_cfcontinuous.go:73`). |
@@ -208,6 +209,7 @@ K6). "Multi-only" means the store or column exists only in a multi install (K3).
 | `native-domains.json` | `sso/native_domain.go:25-27,68-74` | P | Platform domains only (K9). |
 | `native-relay.json` (relay credentials and every domain's DKIM private key) | `api/native_relay_handlers.go:47`, `mailmsg/domain_relay.go:28-42` | P | One relay profile for the platform domains. |
 | `wkd-domains.json` | `wkdpublish/store.go:74` | P | WKD on platform domains, staff-run. |
+| `SECRET_DIR/forwarding.json` | `app/forwarding.go` | `-` | Operator-provisioned relay credentials and separate forwarding/feedback keys; dedicated installs only. |
 | `receiving.conf`, `sender-blocks.json`, `sender-evidence.json`, `quota-<id>` locks | `api/native_recovery_handlers.go:364`, `ingress/blocks.go:23`, `ingress/autoblocks.go:26-31`, `app/receiving.go:37-82` | P (quota locks D, per mailbox; the two sender files `-` in multi mode, receiving tier PR 3) | Sender blocks stay platform-wide (Mail). Multi mode keeps them in `tenancy.db` instead. |
 | Per-user `config.yaml` (settings, signatures, masked records) | `config/config.go:199-245,410` | D (user) | M D8 moves masked records out in hosted mode. |
 | Per-user `imap-config.json`, `tuning.md` | `config/config.go:402,406` | – / D | No external-IMAP source in multi mode (K6). `tuning.md` is derived. |

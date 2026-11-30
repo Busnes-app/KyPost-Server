@@ -24,6 +24,7 @@ type Copy struct {
 	Raw     []byte
 	Kind    string // CopyOwner or CopyOrg
 	Members []string
+	Verdict *mailbox.Verdict
 }
 
 const (
@@ -59,7 +60,11 @@ var errNoOpener = errors.New("no org key opener installed; the sealed copy stays
 
 // AcceptSettling commits only the allowed copies. A nil copies map selects the
 // single-mode raw spool. The frozen snapshot must still match before dropping.
-func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope) error {
+func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope, verdict ScanVerdict, forwards ...ForwardJob) error {
+	localSeal := copies != nil && verdict == ScanClean && gateway == LocalSMTPGateway && s.orgOf == nil && len(forwards) != 0 && len(copies) == 1
+	if verdict > ScanSuspect || copies != nil && verdict != ScanUnknown && !localSeal {
+		return ErrConflict
+	}
 	if !identifier(gateway) || !identifier(id) || !address(sender, true) {
 		return ErrConflict
 	}
@@ -136,8 +141,13 @@ func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, 
 		if err := s.admitOrgPayload(ctx, tx, gateway, id, size, nil); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending' WHERE gateway=? AND id=?", raw, digest, gateway, id); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", raw, digest, verdict, gateway, id); err != nil {
 			return err
+		}
+		if len(forwards) > 0 && verdict == ScanClean && sender != "" && gateway == LocalSMTPGateway && s.orgOf == nil {
+			if err := s.saveOptionalForwards(ctx, tx, gateway, id, bound, forwards); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}
@@ -145,6 +155,9 @@ func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, 
 	for m, c := range copies {
 		// One copy per bound mailbox, and never the received bytes.
 		if !bound[m] || len(c.Raw) == 0 || bytes.Equal(c.Raw, raw) || c.Kind != CopyOwner && c.Kind != CopyOrg {
+			return ErrConflict
+		}
+		if localSeal && (c.Kind != CopyOwner || len(c.Members) != 0 || c.Verdict == nil || !c.Verdict.ForwardClean) || !localSeal && c.Verdict != nil {
 			return ErrConflict
 		}
 		if c.Kind == CopyOrg && len(c.Members) != 0 {
@@ -166,30 +179,42 @@ func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, 
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO sealed(gateway,id,mailbox,raw,kind,members) VALUES(?,?,?,?,?,?)", gateway, id, m, c.Raw, c.Kind, string(members)); err != nil {
+		verdictJSON, err := json.Marshal(c.Verdict)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO sealed(gateway,id,mailbox,raw,kind,members,forward_verdict) VALUES(?,?,?,?,?,?,?)", gateway, id, m, c.Raw, c.Kind, string(members), string(verdictJSON)); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=NULL,digest=?,state='pending' WHERE gateway=? AND id=?", digest, gateway, id); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=NULL,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", digest, verdict, gateway, id); err != nil {
 		return err
+	}
+	if localSeal {
+		if err := s.saveOptionalForwards(ctx, tx, gateway, id, bound, forwards); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
 
 func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string]Copy, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT mailbox,raw,kind,members FROM sealed WHERE gateway=? AND id=?", gateway, id)
+	rows, err := tx.QueryContext(ctx, "SELECT mailbox,raw,kind,members,forward_verdict FROM sealed WHERE gateway=? AND id=?", gateway, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var copies map[string]Copy
 	for rows.Next() {
-		var m, members string
+		var m, members, verdict string
 		var c Copy
-		if err := rows.Scan(&m, &c.Raw, &c.Kind, &members); err != nil {
+		if err := rows.Scan(&m, &c.Raw, &c.Kind, &members, &verdict); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(members), &c.Members); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(verdict), &c.Verdict); err != nil {
 			return nil, err
 		}
 		if copies == nil {

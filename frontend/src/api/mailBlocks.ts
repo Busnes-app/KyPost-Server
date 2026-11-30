@@ -13,9 +13,9 @@ export type MailBlock = BlockTarget & { id: string };
 export type MailBlocks = { blocks: MailBlock[]; days: { date: string; count: number }[] };
 export type MailBlockSession = { userId: string; kySignOn: boolean; hasPassword: boolean };
 export type MailBlockAction = { type: "add"; target: BlockTarget } | { type: "remove"; target: MailBlock };
-type Confirmation = { kind: "sso" } | { kind: "local"; password: string; code: string };
+export type MailActionConfirmation = { kind: "sso" } | { kind: "local"; password: string; code: string };
 
-const userHeaders = (userId: string) => ({ "X-KyPost-User": userId });
+export const mailUserHeaders = (userId: string) => ({ "X-KyPost-User": userId });
 const isKind = (kind: unknown): kind is BlockTarget["kind"] => kind === "address" || kind === "domain";
 
 // Screen out incomplete or decorated input before asking for credentials. The
@@ -65,7 +65,7 @@ function readDay(value: unknown): MailBlocks["days"][number] {
 export async function listMailBlocks(userId: string): Promise<MailBlocks | null> {
   let data: unknown;
   try {
-    data = await getJSON<unknown>(endpoint, userHeaders(userId));
+    data = await getJSON<unknown>(endpoint, mailUserHeaders(userId));
   } catch (error) {
     if (error instanceof HttpError && error.status === 404) return null;
     throw error;
@@ -85,7 +85,7 @@ export async function listMailBlocks(userId: string): Promise<MailBlocks | null>
 }
 
 export async function mailBlockMFAEnabled(userId: string): Promise<boolean> {
-  const data = await getJSON<unknown>("/api/mfa/status", userHeaders(userId));
+  const data = await getJSON<unknown>("/api/mfa/status", mailUserHeaders(userId));
   if (typeof data !== "object" || data === null || !("totpEnabled" in data) || typeof data.totpEnabled !== "boolean") {
     throw new Error("Invalid two-factor status.");
   }
@@ -94,33 +94,41 @@ export async function mailBlockMFAEnabled(userId: string): Promise<boolean> {
 
 export class UnverifiedMailBlockChange extends Error {}
 
-export async function changeMailBlock({ userId, action, confirmation, signal, purpose }: {
-  userId: string; action: MailBlockAction; confirmation: Confirmation; signal: AbortSignal; purpose: string;
-}): Promise<void> {
-  const headers = userHeaders(userId);
+export type MailActionProof = {
+  userId: string; confirmation: MailActionConfirmation; signal: AbortSignal; purpose: string;
+};
+
+export async function withConfirmedMailAction({ userId, confirmation, signal, purpose }: MailActionProof,
+  request: (credential: Record<string, string>, headers: Record<string, string>) => Promise<void>,
+): Promise<void> {
+  const headers = mailUserHeaders(userId);
   signal.throwIfAborted();
   const credential = confirmation.kind === "local"
     ? { ...credentialFields(await deriveCredential("", confirmation.password, headers)), ...(confirmation.code && { code: confirmation.code }) }
     : {};
-  const { kind, value } = action.target;
-  const body = action.type === "add" ? { kind, value, ...credential } : credential;
-  const send = async (grant: Record<string, string>) => {
+  const send = (grant: Record<string, string>) => {
     signal.throwIfAborted();
-    const bound = { ...headers, ...grant };
+    return request(credential, { ...headers, ...grant });
+  };
+  if (confirmation.kind === "sso") await withSSOStepUp(send, purpose, { headers, signal });
+  else await send({});
+  signal.throwIfAborted();
+}
+
+export async function changeMailBlock({ action, ...proof }: MailActionProof & { action: MailBlockAction }): Promise<void> {
+  await withConfirmedMailAction(proof, async (credential, headers) => {
+    const { kind, value } = action.target;
     try {
       if (action.type === "add") {
-        const reply = await postJSON<unknown>(endpoint, body, bound);
+        const reply = await postJSON<unknown>(endpoint, { kind, value, ...credential }, headers);
         if (typeof reply === "object" && reply !== null && "block" in reply && matchesBlock(action.target, readBlock(reply.block))) return;
       } else if (blockId.test(action.target.id)) {
-        const reply = await deleteJSON<unknown>(`${endpoint}/${action.target.id}`, body, bound);
+        const reply = await deleteJSON<unknown>(`${endpoint}/${action.target.id}`, credential, headers);
         if (typeof reply === "object" && reply !== null && "removed" in reply && reply.removed === true) return;
       }
     } catch (error) {
       if (error instanceof HttpError && error.status < 500) throw error;
     }
     throw new UnverifiedMailBlockChange();
-  };
-  if (confirmation.kind === "sso") await withSSOStepUp(send, purpose, { headers, signal });
-  else await send({});
-  signal.throwIfAborted();
+  });
 }

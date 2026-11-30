@@ -631,7 +631,7 @@ func (l *cfLoop) capture(ctx context.Context, env cfreceiving.Envelope, raw []by
 	}
 	proofs, err := r.verifyDomains(ctx, []string{env.Recipient})
 	if err == nil {
-		err = r.commitAccept(ctx, d, env.Sender, raw, proofs)
+		err = r.commitAccept(ctx, d, env.Sender, raw, proofs, ingress.ScanUnknown)
 	}
 	if err != nil {
 		return l.unbound(ctx, env, raw, binding, err)

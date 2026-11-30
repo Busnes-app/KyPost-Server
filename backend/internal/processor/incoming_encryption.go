@@ -147,7 +147,7 @@ func (p *Poller) encryptIncomingMessage(ctx context.Context, uc userCtx, msg ima
 	source.Raw = nil
 	selected, detail := "", "incoming mail encrypted after rule evaluation"
 	if !outcome.Stopped {
-		if selected, detail, err = p.chooseLabel(ctx, uc, msg, uid, true, "incoming mail encrypted"); err != nil {
+		if selected, detail, _, err = p.chooseLabel(ctx, uc, msg, uid, true, "incoming mail encrypted"); err != nil {
 			return err
 		}
 	}
@@ -357,29 +357,29 @@ func validateIncomingActions(actions []rules.Action) error {
 // chooseLabel picks msg's label before it is encrypted: the fallback when labelling is
 // off, else a known sender, a confident embedding guess or, with llm, the classifier.
 // what ends each Detail. errIncomingRateLimited means the classifier is out of quota.
-func (p *Poller) chooseLabel(ctx context.Context, uc userCtx, msg imapadapter.Message, uid int, llm bool, what string) (string, string, error) {
+func (p *Poller) chooseLabel(ctx context.Context, uc userCtx, msg imapadapter.Message, uid int, llm bool, what string) (string, string, bool, error) {
 	if !uc.autoLabelEnabled {
-		return disabledLabelingFallback(uc.allowlist), "automatic keyword labeling disabled; " + what, nil
+		return disabledLabelingFallback(uc.allowlist), "automatic keyword labeling disabled; " + what, true, nil
 	}
 	presorted, allowlist, note := presort(uc, msg, uid)
 	guess := p.guess(uc, msg, allowlist)
 	switch {
 	case presorted != "":
-		return presorted, "sender is a contact; " + what, nil
+		return presorted, "sender is a contact; " + what, true, nil
 	case guess.confident(p.embedMin):
-		return guess.label, "classified by embedding sorter; " + what + note, nil
+		return guess.label, "classified by embedding sorter; " + what + note, true, nil
 	case !llm:
-		return disabledLabelingFallback(uc.allowlist), "classifier is not on this machine; " + what + note, nil
+		return disabledLabelingFallback(uc.allowlist), "classifier is not on this machine; " + what + note, false, nil
 	}
 	if !p.allowByRate(uc.id) {
-		return "", "", errIncomingRateLimited
+		return "", "", false, errIncomingRateLimited
 	}
 	label, err := p.classifyMessage(ctx, uc, msg, allowlist)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if selected := classifier.SelectLabelFromText(allowlist, label); selected != "" {
-		return selected, "classified; " + what + note, nil
+		return selected, "classified; " + what + note, true, nil
 	}
-	return "", "no known label returned; " + what + note, nil
+	return "", "no known label returned; " + what + note, false, nil
 }

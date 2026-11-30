@@ -48,6 +48,23 @@ function readCsrfToken(): string {
   return match ? decodeURIComponent(match[1]) : "";
 }
 
+export class BrowserSessionChanged extends Error {}
+
+// A different tab can sign in as the same user with a new cookie. Use the
+// captured CSRF token so the server refuses a write even if the cookie changes
+// after the last browser-side check but before the request arrives.
+export function captureBrowserSession() {
+  const token = readCsrfToken();
+  const isCurrent = () => token !== "" && readCsrfToken() === token;
+  return {
+    isCurrent,
+    writeJSON<T>(method: "POST" | "PUT" | "DELETE", path: string, body: unknown, headers: Record<string, string>): Promise<T> {
+      if (!isCurrent()) throw new BrowserSessionChanged();
+      return requestJSON<T>(path, { method, headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) }, token);
+    },
+  };
+}
+
 const MAILBOX_HEADER = "X-KyPost-Mailbox";
 // The webmail routes the server wraps with withMailbox (server.go routesMail,
 // routesRules). /api/decisions and /api/export/folders honour it too, but
@@ -76,7 +93,7 @@ export function mailboxHeaders(id: string): Record<string, string> {
   return { [MAILBOX_HEADER]: id };
 }
 
-async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
+async function requestResponse(path: string, init?: RequestInit, capturedCsrfToken?: string): Promise<Response> {
   const method = (init?.method ?? "GET").toUpperCase();
   const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
   const mailbox = MAILBOX_HEADER in headers ? headers[MAILBOX_HEADER] : mailboxScoped.test(path) ? selectedMailbox : "";
@@ -85,7 +102,7 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
     headers[MAILBOX_HEADER] = mailbox;
   }
   if (method !== "GET" && method !== "HEAD") {
-    const csrfToken = readCsrfToken();
+    const csrfToken = capturedCsrfToken ?? readCsrfToken();
     if (csrfToken) {
       headers["X-CSRF-Token"] = csrfToken;
     }
@@ -148,8 +165,8 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
   return response;
 }
 
-async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
- const response = await requestResponse(path, init);
+async function requestJSON<T>(path: string, init?: RequestInit, capturedCsrfToken?: string): Promise<T> {
+ const response = await requestResponse(path, init, capturedCsrfToken);
  if (response.status === 204) {
     // No body to parse (e.g. DELETE endpoints that answer 204 No Content).
     // response.json() would throw on the empty body, so short-circuit here.

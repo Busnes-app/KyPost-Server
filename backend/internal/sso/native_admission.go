@@ -66,6 +66,10 @@ func (s *LifecycleStore) withNativeMailAccess(ctx context.Context, lock func(con
 		return err
 	}
 	defer release()
+	return s.withNativeMailAccessHeld(ctx, stateRoot, issuer, accounts, mailboxIDs, action)
+}
+
+func (s *LifecycleStore) withNativeMailAccessHeld(ctx context.Context, stateRoot, issuer string, accounts *users.Store, mailboxIDs []string, action func(context.Context, map[string]NativeAssignment) error) error {
 	return accounts.WithCurrentUsers(ctx, func(current []users.User) error {
 		byID := make(map[string]users.User, len(current))
 		for _, u := range current {

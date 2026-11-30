@@ -32,7 +32,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
-const receivingGateway = "maddy-local"
+const receivingGateway = ingress.LocalSMTPGateway
 
 var receivingLimits = ingress.ReceivingLimits
 
@@ -216,7 +216,11 @@ type receivingRuntime struct {
 	// unseal removes the incoming seal this runtime installed (none when the daemon's is).
 	unseal func()
 	// unplace releases the multi process's object-body placement (useObjectBodies).
-	unplace func()
+	unplace          func()
+	forwarding       *forwardProfile
+	forwardState     *state.Store
+	forwardSort      func(context.Context, mailbox.Owner, []byte) (mailbox.Verdict, bool)
+	closeForwardSort func()
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
@@ -253,6 +257,10 @@ func (r *receivingRuntime) close() error {
 	}
 	if r.policy != nil {
 		err = errors.Join(err, r.policy.Close())
+	}
+	if r.forwardState != nil {
+		r.closeForwardSort()
+		err = errors.Join(err, r.forwardState.Close())
 	}
 	return err
 }
@@ -428,6 +436,26 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 	go func() {
 		defer close(done)
 		defer r.close()
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for ctx.Err() == nil {
+				if err := r.holding.PruneForwardJobs(ctx); err != nil && ctx.Err() == nil {
+					d.logger.Warn("forwarding queue cleanup deferred")
+				}
+				if err := r.dispatchForwards(ctx); err != nil && ctx.Err() == nil {
+					d.logger.Warn("forwarding dispatch deferred; local receipt retained")
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+		defer func() { <-workerDone }()
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -563,6 +591,7 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 	}
 	// Every import below seals mail for owners with a usable key before it is stored.
 	r.unseal = mailbox.InstallSeal(processor.IncomingSeal(r.accounts, r.stateDir, r.policy, mailboxMembers(r.tenancy)))
+	r.openForwarding()
 	return r, nil
 }
 
@@ -740,6 +769,9 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 		if err := r.refreshRoute(ctx, admitted, x, false); err != nil {
 			return err
 		}
+		if r.tenancy == nil && r.gatewayID() == receivingGateway && expected == nil && admitted.UserID() == admitted.Owner.Mailbox {
+			return r.holding.BindNativeSMTP(ctx, id, sender, recipient, admitted.UserID())
+		}
 		return r.holding.Bind(ctx, r.gatewayID(), id, sender, recipient)
 	})
 }
@@ -881,7 +913,7 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 	}
 	// Only a direct scan fills auth (receivingAuthentication); hosted
 	// gateways and an absent scanner leave it empty, so they feed nothing.
-	var auth ingress.Authentication
+	var scan receivingScan
 	if enabled && d.State == "staged" {
 		if d.Sender != sender || r.gatewayID() != cloudflareGateway && len(peer) != 2 || r.gatewayID() == cloudflareGateway && len(peer) != 0 {
 			return &receivingCommandError{err: errors.New("rspamd requires the bound sender and receiver-supplied IP/HELO"), code: 5}
@@ -891,23 +923,35 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 			ip, helo = peer[0], peer[1]
 		}
 		var err error
-		if auth, err = scanReceivingSpam(ctx, raw, d, ip, helo, receivingRspamdURL); errors.Is(err, errSpamReject) {
-			r.senderEvidence(ctx, d.ID, auth, true)
+		if scan, err = scanReceivingSpam(ctx, raw, d, ip, helo, receivingRspamdURL); errors.Is(err, errSpamReject) {
+			r.senderEvidence(ctx, d.ID, scan.Authentication, true)
 		}
 		if err != nil {
 			return err
 		}
 	}
-	if err := r.commitAccept(ctx, d, sender, raw, proofs); err != nil {
+	if r.gatewayID() != receivingGateway || r.tenancy != nil {
+		scan.verdict = ingress.ScanUnknown
+	}
+	if err := r.commitAccept(ctx, d, sender, raw, proofs, scan.verdict); err != nil {
 		return err
 	}
-	r.senderEvidence(ctx, d.ID, auth, false)
+	r.senderEvidence(ctx, d.ID, scan.Authentication, false)
 	return nil
 }
 
 // commitAccept stores scanned bytes for a staged delivery under its frozen
 // owners' current authority and their per-message limits.
-func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain) error {
+func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict) error {
+	// Optional classification has its own short deadline. It must not use the
+	// time reserved for acknowledging the ordinary receiving transaction.
+	forwardCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	prepared := r.prepareForwards(forwardCtx, d, raw, scan)
+	var forwards []ingress.ForwardJob
+	for _, f := range prepared {
+		forwards = append(forwards, f.job)
+	}
+	cancel()
 	return r.frozenAuthority(ctx, true, d, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
@@ -933,7 +977,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				}
 			}
 			if len(current) == 0 {
-				return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, nil, d.Bindings, drops)
+				return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, nil, d.Bindings, drops, ingress.ScanUnknown)
 			}
 			copies, err := r.sameOrgCopies(ctx, current)
 			if err != nil {
@@ -954,6 +998,13 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				if sealed, err = r.sealCopies(ctx, d.ID, raw, current); err != nil {
 					return err
 				}
+			} else if len(current) == 1 && len(prepared) == 1 && !prepared[0].KeepCopy {
+				f := prepared[0]
+				if a, ok := current[f.Scope.Mailbox]; ok {
+					if c, ok := r.forwardLocalCopy(ctx, a, raw, f.verdict); ok {
+						sealed = map[string]ingress.Copy{a.Owner.Mailbox: c}
+					}
+				}
 			}
 			size := func(id string) int64 {
 				if sealed != nil {
@@ -973,7 +1024,11 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if err := r.reservePoolMail(ctx, current, largest); err != nil {
 				return err
 			}
-			return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, sealed, d.Bindings, drops)
+			err = r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, sealed, d.Bindings, drops, scan, forwards...)
+			if r.tenancy == nil && sealed != nil && errors.Is(err, ingress.ErrCapacity) {
+				return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, nil, d.Bindings, drops, scan, forwards...)
+			}
+			return err
 		})
 	})
 }
@@ -1094,7 +1149,7 @@ func (r *receivingRuntime) importDeliveryTo(ctx context.Context, id, folder stri
 	}
 	// Accepted before acceptance checked importability: it can never import,
 	// so quarantine it (before any claim) where an administrator can discard it.
-	if d.State == "pending" && mailbox.ImportValid(d.Raw, receivingLimits.MessageBytes) != nil {
+	if d.State == "pending" && d.Copies == nil && mailbox.ImportValid(d.Raw, receivingLimits.MessageBytes) != nil {
 		if err := r.holding.QuarantinePending(ctx, r.gatewayID(), d.ID); err != nil {
 			return err
 		}
@@ -1182,11 +1237,16 @@ func (r *receivingRuntime) importFrozen(ctx context.Context, d ingress.Delivery,
 	if folder == "INBOX" {
 		verdicts := map[mailbox.Owner]mailbox.Verdict{}
 		for owner, store := range stores {
+			if v := d.Copies[owner.Mailbox].Verdict; v != nil {
+				verdicts[owner] = *v
+				continue
+			}
 			// A retried import already applied its verdict, or left the mail to the poller.
 			if done, err := store.HasReceipt(ctx, d.Gateway, d.ID); err != nil || done {
 				continue
 			}
 			if v, ok := mailbox.Sort(ctx, owner, d.Raw); ok {
+				v.ForwardClean = r.forwardPreSealClean(d, v)
 				verdicts[owner] = v
 			}
 		}
@@ -1201,13 +1261,22 @@ func (r *receivingRuntime) importFrozen(ctx context.Context, d ingress.Delivery,
 			}
 		}
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
-			return r.holding.ImportTo(ctx, r.gatewayID(), id, folder, func(owner mailbox.Owner) (*mailbox.Store, error) {
+			resolve := func(owner mailbox.Owner) (*mailbox.Store, error) {
 				store := stores[owner]
 				if store == nil {
 					return nil, ingress.ErrRoute
 				}
 				return store, nil
-			})
+			}
+			if r.forwarding != nil && r.gatewayID() == receivingGateway && folder == "INBOX" {
+				return r.holding.ImportForwarding(ctx, id, folder, resolve)
+			}
+			return r.holding.ImportTo(ctx, r.gatewayID(), id, folder, resolve)
 		})
 	})
+}
+
+func (r *receivingRuntime) forwardPreSealClean(d ingress.Delivery, sorted mailbox.Verdict) bool {
+	return sorted.ForwardClean && d.Gateway == receivingGateway && d.State == "pending" &&
+		r.tenancy == nil && d.Scan == ingress.ScanClean && d.Sender != ""
 }
