@@ -225,54 +225,72 @@ func newVerificationCode() (string, error) {
 // to lowercase before storing) with the given displayName, generating a
 // random VerificationCode and setting ExpiresAt to pendingExpiry from now.
 func (s *Store) Create(userID, email, displayName string) (Alias, error) {
-	return s.create(userID, email, displayName, false)
+	return s.CreateChecked(userID, email, displayName, false, nil)
 }
 
-// CreateAuto is Create for a record the server initiated on the user's behalf
-// (see Alias.Auto). Identical in every respect except the Auto flag, which
-// changes how SweepTerminal treats the record once it fails.
+// CreateAuto is Create for a record the server initiated on the user's behalf.
 func (s *Store) CreateAuto(userID, email string) (Alias, error) {
-	return s.create(userID, email, "", true)
+	return s.CreateChecked(userID, email, "", true, nil)
 }
 
-func (s *Store) create(userID, email, displayName string, auto bool) (Alias, error) {
-	var created Alias
-	err := s.update(func() error {
-		id, err := fsutil.NewUUIDv4()
-		if err != nil {
-			return err
+// CreateChecked runs policy admission against the exact new record before
+// persisting it, without holding the alias store lock across admission.
+func (s *Store) CreateChecked(userID, email, displayName string, auto bool, admit func(Alias) error) (Alias, error) {
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return Alias{}, err
+	}
+	code, err := newVerificationCode()
+	if err != nil {
+		return Alias{}, err
+	}
+	now := time.Now().UTC()
+	email = strings.ToLower(email)
+	created := Alias{
+		ID:               id,
+		UserID:           userID,
+		Email:            email,
+		DisplayName:      displayName,
+		VerificationCode: code,
+		ProbeMessageID:   "<" + strings.ToLower(rand.Text()) + "@" + email[strings.LastIndex(email, "@")+1:] + ">",
+		Status:           "pending",
+		CreatedAt:        now.Format(time.RFC3339),
+		ExpiresAt:        now.Add(pendingExpiry).Format(time.RFC3339),
+		Auto:             auto,
+	}
+	if admit != nil {
+		if err := admit(created); err != nil {
+			return Alias{}, err
 		}
-		code, err := newVerificationCode()
-		if err != nil {
-			return err
-		}
-		now := time.Now().UTC()
-		email = strings.ToLower(email)
-		// Checked under the update, so of two hosts that both saw the probe due, one mails it.
+	}
+	if err := s.update(func() error {
+		// Two hosts that saw the same auto-probe due must not both mail it.
 		for _, a := range s.aliases {
 			if auto && strings.EqualFold(strings.TrimSpace(a.Email), email) && a.Status != "failed" {
 				return ErrProbeOnRecord
 			}
 		}
-		created = Alias{
-			ID:               id,
-			UserID:           userID,
-			Email:            email,
-			DisplayName:      displayName,
-			VerificationCode: code,
-			ProbeMessageID:   "<" + strings.ToLower(rand.Text()) + "@" + email[strings.LastIndex(email, "@")+1:] + ">",
-			Status:           "pending",
-			CreatedAt:        now.Format(time.RFC3339),
-			ExpiresAt:        now.Add(pendingExpiry).Format(time.RFC3339),
-			Auto:             auto,
-		}
 		s.aliases = append(s.aliases, created)
 		return s.persistLocked()
-	})
-	if err != nil {
+	}); err != nil {
 		return Alias{}, err
 	}
 	return created, nil
+}
+
+func (a Alias) awaitingCode() bool {
+	expires, err := time.Parse(time.RFC3339, a.ExpiresAt)
+	return a.Status == "pending" && err == nil && expires.After(time.Now())
+}
+
+func (a Alias) matchesCode(code string) bool {
+	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(code)), []byte(a.VerificationCode)) == 1
+}
+
+// CanConfirm is a preflight for policy admission. Confirm rechecks both
+// conditions under the store lock before changing the record.
+func (a Alias) CanConfirm(code string) bool {
+	return a.awaitingCode() && a.matchesCode(code)
 }
 
 // MarkVerified records the DKIM proof: Status "verified", VerifiedBy DKIM,
@@ -280,7 +298,12 @@ func (s *Store) create(userID, email, displayName string, auto bool) (Alias, err
 // success (the daemon may match twice). On a record the user confirmed by
 // code it upgrades the proof, which is why the daemon keeps checking those
 // until they expire. Returns an error if no record with that ID exists.
-func (s *Store) MarkVerified(id string) error {
+func (s *Store) MarkVerified(id string) error { return s.markVerified(id, false) }
+
+// MarkVerifiedIfLive rechecks the proof window after a hosted policy call.
+func (s *Store) MarkVerifiedIfLive(id string) error { return s.markVerified(id, true) }
+
+func (s *Store) markVerified(id string, liveOnly bool) error {
 	return s.update(func() error {
 		for i, a := range s.aliases {
 			if a.ID != id {
@@ -288,6 +311,12 @@ func (s *Store) MarkVerified(id string) error {
 			}
 			if a.DomainProven() {
 				return nil
+			}
+			if liveOnly {
+				expires, err := time.Parse(time.RFC3339, a.ExpiresAt)
+				if err != nil || !expires.After(time.Now()) || (a.Status != "pending" && (a.Status != "verified" || a.VerifiedBy != VerifiedByCode)) {
+					return ErrNotPending
+				}
 			}
 			s.aliases[i].Status = "verified"
 			s.aliases[i].VerifiedBy = VerifiedByDKIM
@@ -308,11 +337,10 @@ func (s *Store) Confirm(id, code string) error {
 			if a.ID != id {
 				continue
 			}
-			expiresAt, err := time.Parse(time.RFC3339, a.ExpiresAt)
-			if a.Status != "pending" || err != nil || !expiresAt.After(time.Now()) {
+			if !a.awaitingCode() {
 				return ErrNotPending
 			}
-			if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(code)), []byte(a.VerificationCode)) != 1 {
+			if !a.matchesCode(code) {
 				s.aliases[i].ConfirmAttempts++
 				if s.aliases[i].ConfirmAttempts >= maxConfirmAttempts {
 					s.aliases[i].Status = "failed"

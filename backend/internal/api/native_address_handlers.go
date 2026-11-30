@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -52,7 +53,19 @@ func (s *Server) handleNativeMailAddresses(w http.ResponseWriter, r *http.Reques
 		s.answerNativeAddress(w, r, "add_alias", "", sso.NativeAddress{}, cmp.Or(err, sso.ErrNativeAddressUnknown))
 		return
 	}
-	x, err := s.ssoLifecycle.AddNativeAlias(r.Context(), s.stateDir, body.Mailbox, body.Address)
+	if s.multiTenant() && sso.PlusBase(body.Address) != body.Address {
+		s.answerNativeAddress(w, r, "add_alias", body.Mailbox, sso.NativeAddress{}, sso.ErrNativeAddressInvalid)
+		return
+	}
+	org, _ := r.Context().Value(staffOrgKey{}).(string)
+	decision, err := s.checkNativeName(r.Context(), org, body.Address)
+	var x sso.NativeAddress
+	if err == nil {
+		x, err = s.ssoLifecycle.AddNativeAlias(r.Context(), s.stateDir, body.Mailbox, body.Address)
+		if err == nil || errors.Is(err, sso.ErrNativeRoutesPending) {
+			s.auditNameDecision(decision, "add_alias", body.Mailbox)
+		}
+	}
 	s.answerNativeAddress(w, r, "add_alias", body.Mailbox, x, err)
 }
 
@@ -108,7 +121,15 @@ func (s *Server) handleNativeMailAddressReassign(w http.ResponseWriter, r *http.
 		s.answerNativeAddress(w, r, "reassign_alias", body.Mailbox, sso.NativeAddress{}, err)
 		return
 	}
-	x, err := s.ssoLifecycle.ReassignNativeAddress(r.Context(), s.stateDir, r.PathValue("address"), body.Mailbox)
+	org, _ := r.Context().Value(staffOrgKey{}).(string)
+	decision, err := s.checkNativeName(r.Context(), org, r.PathValue("address"))
+	var x sso.NativeAddress
+	if err == nil {
+		x, err = s.ssoLifecycle.ReassignNativeAddress(r.Context(), s.stateDir, r.PathValue("address"), body.Mailbox)
+		if err == nil || errors.Is(err, sso.ErrNativeRoutesPending) {
+			s.auditNameDecision(decision, "reassign_alias", body.Mailbox)
+		}
+	}
 	s.answerNativeAddress(w, r, "reassign_alias", body.Mailbox, x, err)
 }
 
@@ -147,7 +168,10 @@ func (s *Server) answerNativeAddress(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	result = "refused"
-	if nativeMigrationRefused(w, err) {
+	if s.multiTenant() && (errors.Is(err, sso.ErrNativeAddressConflict) || errors.Is(err, sso.ErrNativeAddressDirectory)) && (action == "add_alias" || action == "reassign_alias") {
+		err = tenancy.ErrNameUnavailable
+	}
+	if writeNameRefusal(w, err) || nativeMigrationRefused(w, err) {
 		return
 	}
 	switch {

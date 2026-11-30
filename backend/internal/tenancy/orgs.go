@@ -250,6 +250,7 @@ func OrgUsers(ctx context.Context, db *sql.DB, org string) ([]string, error) {
 type Gate struct {
 	DB       *sql.DB
 	StaffOrg string
+	Cells    []string
 	Now      func() time.Time
 }
 

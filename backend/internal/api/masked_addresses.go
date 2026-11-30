@@ -345,6 +345,9 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 		return false
 	}
 	result = "refused"
+	if writeNameRefusal(w, err) {
+		return true
+	}
 	switch {
 	case errors.Is(err, errMaskedNote):
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -428,6 +431,13 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 			} else if x.Address != "" {
 				continue
 			}
+			decision, err := s.checkNativeName(r.Context(), ac.OrgID, address)
+			if errors.Is(err, tenancy.ErrNameUnavailable) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
 			created = config.MaskedAddress{Address: address, Note: note, State: "active", CreatedAt: now.Unix()}
 			if lifetime > 0 {
 				created.ExpiresAt = now.Add(lifetime).Unix()
@@ -440,12 +450,16 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 			}
 			_, err = s.ssoLifecycle.AddNativeAlias(context.WithoutCancel(r.Context()), s.stateDir, mailboxID, address)
 			if err == nil || errors.Is(err, sso.ErrNativeRoutesPending) {
+				s.auditNameDecision(decision, "create_masked", mailboxID)
 				return nil
 			}
 			st.MaskedAddresses = st.MaskedAddresses[:len(st.MaskedAddresses)-1]
 			if saveErr := save(); saveErr != nil || !errors.Is(err, sso.ErrNativeAddressConflict) {
 				return err
 			}
+		}
+		if s.multiTenant() {
+			return tenancy.ErrNameUnavailable
 		}
 		return sso.ErrNativeAddressConflict
 	})

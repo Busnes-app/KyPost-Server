@@ -78,6 +78,15 @@ func (s SSOSettings) SuiteDirectory() (dir suitedir.Client, ok bool) {
 	return suitedir.Client{Issuer: s.IssuerURL, ClientID: s.ClientID, ClientSecret: s.ClientSecret}, true
 }
 
+// NameCheckDirectory uses the issuer's provider transport for name admission.
+func (s SSOSettings) NameCheckDirectory() suitedir.Client {
+	dir, ok := s.SuiteDirectory()
+	if ok {
+		dir.HTTP = httpClient()
+	}
+	return dir
+}
+
 // Store handles persisting SSOSettings to disk.
 type Store struct {
 	path     string

@@ -193,6 +193,7 @@ var staffCases = map[string]struct {
 // one, changes nothing of B's, and writes audit rows naming A only.
 func TestCrossOrgMatrixStaff(t *testing.T) {
 	fx, logs, staff := staffFixture(t)
+	namePolicyFixture(t, fx.srv, allowTestName)
 	covered := 0
 	for _, r := range crossOrgRoutes(t) {
 		if r.class != "org-bound" {
