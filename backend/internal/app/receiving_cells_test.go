@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -186,6 +187,30 @@ func TestCrossCellRelayDelivers(t *testing.T) {
 	}
 	if got := len(mustDelivery(t, b, "tx-ab").Bindings); got != 1 {
 		t.Fatalf("cell B bound %d recipients, want only its own", got)
+	}
+
+	ctx := context.Background()
+	scope := ingress.MailBlockScope{Org: receivingOrgA, Account: a.created[0].ID}
+	if _, err := a.r.holding.PutMailBlock(ctx, scope, "address", tlsSender); err != nil {
+		t.Fatal(err)
+	}
+	for _, rcpt := range []string{a.masked, b.masked} {
+		if code := helperBind("tx-block-in-a", rcpt, probeSource); code != 0 {
+			t.Fatalf("personal block changed the RCPT reply: %d", code)
+		}
+	}
+	for range 2 {
+		if code := helperAccept("tx-block-in-a"); code != 0 {
+			t.Fatalf("silent settlement in A changed the combined DATA reply: %d", code)
+		}
+	}
+	stateA, stateB := a.state(t, "mx-a", "tx-block-in-a"), b.state(t, "mx-a", "tx-block-in-a")
+	if stateA != "archived" || stateB != "pending" {
+		t.Fatalf("cell-local block affected wrong obligation: A %s B %s", stateA, stateB)
+	}
+	_, days, err := a.r.holding.MailBlocks(ctx, scope)
+	if err != nil || len(days) != 30 || days[29].Count != 1 {
+		t.Fatalf("cross-cell DATA replay counted twice: %v %v", days, err)
 	}
 }
 

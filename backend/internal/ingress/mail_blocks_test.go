@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -34,12 +35,19 @@ func TestSenderBlockCanonicalOrigins(t *testing.T) {
 			}
 		})
 	}
+	const header = "From: one@example.test\n\n"
+	if got := topLevelHeader([]byte(header + "From: not-a-header@outside.test\r\n\r\n")); string(got) != header {
+		t.Fatalf("read body text as headers: %q", got)
+	}
+	if got := topLevelHeader([]byte("X-Long: " + strings.Repeat("x", 64<<10) + "\r\n\r\n")); got != nil {
+		t.Fatal("read beyond the bounded header")
+	}
 	for _, value := range []string{"*.example.test", "example..test", "\x00example.test", "example.test.", "a@b.test", "[127.0.0.1]", "-bad.test"} {
 		if _, err := NormalizeMailBlock("domain", value); err == nil {
 			t.Errorf("accepted invalid domain %q", value)
 		}
 	}
-	for _, value := range []string{"a‮@b.test", "a @b.test", "someone <a@b.test>", "bad@@b.test"} {
+	for _, value := range []string{"a\u202e@b.test", "a\u00a0@b.test", "someone <a@b.test>", "bad@@b.test"} {
 		if _, err := NormalizeMailBlock("address", value); err == nil {
 			t.Errorf("accepted invalid mailbox %q", value)
 		}

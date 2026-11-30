@@ -53,15 +53,11 @@ func senderMatches(envelope string, raw []byte) map[senderMatch]bool {
 		}
 	}
 	add(envelope)
-	header := raw[:min(len(raw), 64<<10)]
-	end := bytes.Index(header, []byte("\n\n"))
-	if crlf := bytes.Index(header, []byte("\r\n\r\n")); crlf >= 0 && (end < 0 || crlf < end) {
-		end = crlf + 2
-	}
-	if end < 0 {
+	header := topLevelHeader(raw)
+	if header == nil {
 		return matches
 	}
-	m, err := mail.ReadMessage(bytes.NewReader(header[:end+2]))
+	m, err := mail.ReadMessage(bytes.NewReader(header))
 	if err != nil || len(m.Header["From"]) != 1 {
 		return matches
 	}
@@ -72,4 +68,19 @@ func senderMatches(envelope string, raw []byte) map[senderMatch]bool {
 		}
 	}
 	return matches
+}
+
+func topLevelHeader(raw []byte) []byte {
+	raw = raw[:min(len(raw), 64<<10)]
+	for offset := 0; offset < len(raw); {
+		n := bytes.IndexByte(raw[offset:], '\n')
+		if n < 0 {
+			break
+		}
+		if n == 0 || n == 1 && raw[offset] == '\r' {
+			return raw[:offset+n+1]
+		}
+		offset += n + 1
+	}
+	return nil
 }
