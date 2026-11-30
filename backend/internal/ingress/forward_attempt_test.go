@@ -40,17 +40,17 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 	if err := s.UpdateForwardConsent(ctx, owner, c.DestinationID, stamp, true, false, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetRoute(ctx, proofRoute(source, "alice", 1)); err != nil {
+	if err := s.SetRoute(ctx, proofRoute(source, owner, 1)); err != nil {
 		t.Fatal(err)
 	}
-	accept := func(i int) ForwardScope {
+	accept := func(i int, revision int64) ForwardScope {
 		t.Helper()
-		scope := ForwardScope{Cell: "install", Owner: owner, Mailbox: "alice", Gateway: LocalSMTPGateway, Delivery: fmt.Sprintf("inbound-%d", i), Destination: c.DestinationID, Revision: 1}
+		scope := ForwardScope{Cell: "install", Owner: owner, Mailbox: owner, Gateway: LocalSMTPGateway, Delivery: fmt.Sprintf("inbound-%d", i), Destination: c.DestinationID, Revision: revision}
 		job, err := SealForwardJob(scope, key, outbound)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Bind(ctx, scope.Gateway, scope.Delivery, sender, source); err != nil {
+		if err := s.BindNativeSMTP(ctx, scope.Delivery, sender, source, owner); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.AcceptSettling(ctx, scope.Gateway, scope.Delivery, sender, original, nil, nil, nil, ScanClean, job); err != nil {
@@ -58,7 +58,7 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 		}
 		return scope
 	}
-	first := accept(0)
+	first := accept(0, 1)
 	if _, err := s.BeginForwardAttempt(ctx, first, "changed-route", "return-0@example.test", key); !errors.Is(err, ErrForwardAttempt) {
 		t.Fatalf("attempt began after source or target generation changed: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 		t.Fatalf("uncertain attempt lost the original obligation: %v", err)
 	}
 	for i := 1; i < 9; i++ {
-		scope := accept(i)
+		scope := accept(i, 1)
 		ret := fmt.Sprintf("return-%d@example.test", i)
 		if _, err := s.BeginForwardAttempt(ctx, scope, stamp, ret, key); err != nil {
 			t.Fatalf("allowed spend %d: %v", i, err)
@@ -106,7 +106,7 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ninth, tenth := accept(9), accept(10)
+	ninth, tenth := accept(9, 1), accept(10, 1)
 	for _, claim := range []struct {
 		store *Store
 		scope ForwardScope
@@ -128,7 +128,7 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 	if took != 1 {
 		t.Fatalf("%d replicas spent the same last budget slot", took)
 	}
-	blocked := accept(11)
+	blocked := accept(11, 1)
 	ret := "return-11@example.test"
 	if _, err := s.db.ExecContext(ctx, `UPDATE forward_attempts SET began=unixepoch()-3600`); err != nil {
 		t.Fatal(err)
@@ -145,11 +145,14 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 	if d, err := s.Get(ctx, blocked.Gateway, blocked.Delivery); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, original) {
 		t.Fatalf("revocation discarded the local obligation: %v", err)
 	}
-	queued := accept(12)
+	if err := s.UpdateForwardConsent(ctx, owner, c.DestinationID, stamp, true, false, 2); err != nil {
+		t.Fatal(err)
+	}
+	queued := accept(12, 3)
 	if _, err := s.RequestForwardConfirmation(ctx, "foreign-owner", "", "foreign@external.test", stamp, key); err != nil {
 		t.Fatal(err)
 	}
-	tables := []string{"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts"}
+	tables := []string{"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts", "forward_arrivals"}
 	for _, table := range tables {
 		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE owner=?", owner).Scan(&left); err != nil || left == 0 {
 			t.Fatalf("no %s row to erase: %d, %v", table, left, err)

@@ -28,7 +28,7 @@ func forwardReturnTag(address string) string {
 // fences while recomputing currentAuthority and calling this method, and must
 // drop them before sending. No caller may retry a begun attempt after a crash.
 func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, currentAuthority, returnPath string, key []byte) ([]byte, error) {
-	if s.orgOf != nil || scope.Org != "" || !address(returnPath, false) || !identifier(currentAuthority) {
+	if s.orgOf != nil || scope.Org != "" || scope.Gateway != LocalSMTPGateway || scope.Owner != scope.Mailbox || !address(returnPath, false) || !identifier(currentAuthority) {
 		return nil, ErrForwardAttempt
 	}
 	aad, err := scope.associated()
@@ -50,6 +50,8 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	  JOIN deliveries d ON d.gateway=j.gateway AND d.id=j.delivery
 	  JOIN forward_settings s ON s.owner=j.owner AND s.destination=j.destination AND s.revision=j.revision
 	  JOIN forward_destinations a ON a.owner=j.owner AND a.id=j.destination AND a.revision=s.dest_revision
+	  JOIN forward_arrivals w ON w.gateway=j.gateway AND w.id=j.delivery AND w.owner=j.owner
+	    AND w.revision=j.revision AND w.destination=j.destination AND w.authority=a.authority AND w.expires>unixepoch()
 	  WHERE j.gateway=? AND j.delivery=? AND j.mailbox=? AND j.destination=? AND j.cell=? AND j.org='' AND j.owner=? AND j.revision=?
 	  AND j.expires>unixepoch() AND d.state='pending' AND d.scan_verdict=? AND s.enabled=1 AND a.authority=? AND a.verified_until>unixepoch()
 	  AND NOT EXISTS (SELECT 1 FROM forward_attempts x WHERE x.gateway=j.gateway AND x.delivery=j.delivery AND x.mailbox=j.mailbox AND x.destination=j.destination)`,

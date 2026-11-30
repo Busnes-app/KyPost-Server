@@ -743,6 +743,9 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 		if err := r.refreshRoute(ctx, admitted, x, false); err != nil {
 			return err
 		}
+		if r.tenancy == nil && r.gatewayID() == receivingGateway && expected == nil && admitted.UserID() == admitted.Owner.Mailbox {
+			return r.holding.BindNativeSMTP(ctx, id, sender, recipient, admitted.UserID())
+		}
 		return r.holding.Bind(ctx, r.gatewayID(), id, sender, recipient)
 	})
 }

@@ -328,7 +328,7 @@ func (s *Store) RemoveForwardDestination(ctx context.Context, owner, id string) 
 }
 
 var forwardOwnerTables = [...]string{
-	"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts",
+	"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts", "forward_arrivals",
 }
 
 func (s *Store) PurgeForwardOwners(ctx context.Context, owners []string) error {
