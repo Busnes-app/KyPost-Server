@@ -1,9 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"slices"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
@@ -22,10 +26,18 @@ var (
 	errRuleProof   = errors.New("forwarding confirmation response already written")
 )
 
+func readRulesChange(body io.Reader, out any, protected func() bool) bool {
+	raw, err := io.ReadAll(io.LimitReader(body, 1<<20))
+	if err != nil || json.NewDecoder(bytes.NewReader(raw)).Decode(out) != nil {
+		return false
+	}
+	return !protected() || readForwardJSON(bytes.NewReader(raw), out)
+}
+
 func (s *Server) ruleForwardGuard(w http.ResponseWriter, r *http.Request, consent *ruleForwardConsent) rules.EditGuard {
 	return func(before, after []rules.Rule, revision, next int64, persist func() error) error {
-		ids := rules.RedirectDestinations(after)
-		if len(ids) == 0 && len(rules.RedirectDestinations(before)) == 0 {
+		beforeIDs, afterIDs := rules.RedirectDestinations(before, false), rules.RedirectDestinations(after, false)
+		if len(beforeIDs) == 0 && len(afterIDs) == 0 {
 			return persist()
 		}
 		hash := rules.ForwardRoutingHash(after)
@@ -43,7 +55,14 @@ func (s *Server) ruleForwardGuard(w http.ResponseWriter, r *http.Request, consen
 		if err != nil || !s.nativeMail || s.multiTenant() || ac.ExportOnly || u.NativeMailboxSource == "" || !s.orgAdmit(ac, u) {
 			return ingress.ErrForwardDestination
 		}
-		if len(ids) != 0 && s.forwardingOrigin() == "" {
+		ids := rules.RedirectDestinations(after, true)
+		var newDormant []string
+		for _, id := range afterIDs {
+			if !slices.Contains(ids, id) && !slices.Contains(beforeIDs, id) {
+				newDormant = append(newDormant, id)
+			}
+		}
+		if len(ids)+len(newDormant) != 0 && s.forwardingOrigin() == "" {
 			return ingress.ErrForwardDestination
 		}
 		if !s.confirmForwardingActor(w, r, u, forwardChange{AuthSecret: consent.AuthSecret, Code: consent.Code}) {
@@ -54,12 +73,23 @@ func (s *Server) ruleForwardGuard(w http.ResponseWriter, r *http.Request, consen
 			return err
 		}
 		if holding == nil {
-			if len(ids) == 0 {
+			if len(ids)+len(newDormant) == 0 {
 				return persist()
 			}
 			return ingress.ErrForwardDestination
 		}
 		defer holding.Close()
+		if len(newDormant) != 0 {
+			settings, err := holding.ForwardSettings(r.Context(), u.ID)
+			if err != nil {
+				return err
+			}
+			for _, id := range newDormant {
+				if !slices.ContainsFunc(settings.Destinations, func(d ingress.ForwardDestination) bool { return d.ID == id && d.Verified }) {
+					return ingress.ErrForwardDestination
+				}
+			}
+		}
 		authority := make(map[string]string, len(ids))
 		for _, id := range ids {
 			address, err := holding.ForwardDestination(r.Context(), u.ID, id)
@@ -91,7 +121,7 @@ func writeRuleEditError(w http.ResponseWriter, err error, reason string) {
 
 // Sieve uses addresses; the stored ruleset uses only account-owned destination IDs.
 func (s *Server) resolveSieveRedirects(r *http.Request, rule *rules.Rule, toIDs bool) error {
-	if len(rules.RedirectDestinations([]rules.Rule{*rule})) == 0 {
+	if len(rules.RedirectDestinations([]rules.Rule{*rule}, false)) == 0 {
 		return nil
 	}
 	ac, _ := authFromContext(r)

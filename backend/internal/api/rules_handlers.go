@@ -96,7 +96,9 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"rules": out, "revision": revision})
 	case http.MethodPost:
 		var payload rulePayload
-		if !readForwardJSON(r.Body, &payload) {
+		if !readRulesChange(r.Body, &payload, func() bool {
+			return payload.ForwardConsent != nil || len(rules.RedirectDestinations([]rules.Rule{ruleFromPayload(payload)}, false)) != 0
+		}) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
@@ -155,7 +157,9 @@ func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var payload rulePayload
-		if !readForwardJSON(r.Body, &payload) {
+		if !readRulesChange(r.Body, &payload, func() bool {
+			return payload.ForwardConsent != nil || len(rules.RedirectDestinations([]rules.Rule{ruleFromPayload(payload)}, false)) != 0
+		}) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
@@ -187,7 +191,7 @@ func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ForwardConsent *ruleForwardConsent `json:"forwardConsent"`
 		}
-		if r.ContentLength != 0 && !readForwardJSON(r.Body, &req) {
+		if r.ContentLength != 0 && !readRulesChange(r.Body, &req, func() bool { return req.ForwardConsent != nil }) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
@@ -218,7 +222,7 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 		IDs            []string            `json:"ids"`
 		ForwardConsent *ruleForwardConsent `json:"forwardConsent"`
 	}
-	if !readForwardJSON(r.Body, &req) {
+	if !readRulesChange(r.Body, &req, func() bool { return req.ForwardConsent != nil }) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -273,7 +277,7 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 			Script         string              `json:"script"`
 			ForwardConsent *ruleForwardConsent `json:"forwardConsent"`
 		}
-		if !readForwardJSON(r.Body, &req) {
+		if !readRulesChange(r.Body, &req, func() bool { return req.ForwardConsent != nil }) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
@@ -480,7 +484,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		actionResults := rules.ApplyOutcome(r.Context(), mailClient, mailbox, input, outcome)
 		failed, ranLocal := false, false
 		for _, ar := range actionResults {
-			ranLocal = ranLocal || ar.Action.Type != "stop"
+			ranLocal = ranLocal || ar.Action.Type != "stop" && ar.Action.Type != "redirect"
 			if ar.Err != nil {
 				failed = true
 				break

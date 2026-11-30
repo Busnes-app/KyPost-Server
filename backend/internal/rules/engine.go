@@ -175,10 +175,8 @@ func ApplyOutcome(ctx context.Context, c imapadapter.Client, mailbox string, inp
 			err = c.ApplyInboxAction(ctx, messageID, "spam", mailbox, "")
 		case "delete":
 			err = c.ApplyInboxAction(ctx, messageID, "delete", mailbox, "")
-		case "redirect":
-			continue
-		case "stop":
-			// Pure control flow.
+		case "redirect", "stop":
+			// Redirect has no local action; only pre-seal ingress may send it.
 		default:
 			err = fmt.Errorf("unsupported action type %q", action.Type)
 		}

@@ -180,7 +180,6 @@ func TestForwardConfirmAndConsentHTTP(t *testing.T) {
 	status(call("PUT", path, put, origin, "exact", true, true), http.StatusNoContent)
 	status(call("PUT", path, put, origin, "exact", true, true), http.StatusConflict)
 	checkForwardRuleHTTP(t, call, origin, id, foreign.DestinationID, address)
-	status(call("DELETE", add+"/"+id, `{}`, origin, "exact", true, true), http.StatusNoContent)
 	status(call("DELETE", add+"/"+id, `{}`, origin, "exact", true, true), http.StatusNotFound)
 	w = call("GET", path, "", "", "", true, false)
 	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || view.Enabled || view.DestinationID != "" || !view.KeepCopy || len(view.Destinations) != 0 {
@@ -251,7 +250,11 @@ func checkForwardRuleHTTP(t *testing.T, call func(string, string, string, string
 	changed := scriptBody(strings.Replace(script.Script, "receipt", "invoice", 1))
 	send("PUT", sieve, changed, "", true, http.StatusConflict)
 	send("PUT", sieve, protected(changed, 3), "exact", true, http.StatusOK)
-	send("DELETE", base+"/"+id, `{"forwardConsent":{"revision":4,"version":1}}`, "exact", true, http.StatusOK)
+	send("DELETE", "/api/mail/forwarding/destinations/"+destination, `{}`, "exact", true, http.StatusNoContent)
+	disabled := strings.Replace(redirect, `"enabled":true`, `"enabled":false`, 1)
+	send("PUT", base+"/"+id, protected(disabled, 4), "exact", true, http.StatusOK)
+	send("POST", base, unrelated, "", true, http.StatusOK)
+	send("DELETE", base+"/"+id, `{"forwardConsent":{"revision":6,"version":1}}`, "exact", true, http.StatusOK)
 }
 
 func TestForwardingUnavailableInMulti(t *testing.T) {

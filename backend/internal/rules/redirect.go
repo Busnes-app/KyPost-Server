@@ -10,10 +10,13 @@ import (
 
 var redirectID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
-func RedirectDestinations(list []Rule) []string {
+func RedirectDestinations(list []Rule, activeOnly bool) []string {
 	var ids []string
 	seen := map[string]bool{}
 	for _, r := range list {
+		if activeOnly && !r.Enabled {
+			continue
+		}
 		for _, a := range r.Actions {
 			if a.Type == "redirect" && !seen[a.Value] {
 				seen[a.Value] = true
@@ -28,7 +31,7 @@ func RedirectDestinations(list []Rule) []string {
 func ForwardRoutingHash(list []Rule) string {
 	var relevant []Rule
 	for _, r := range list {
-		if !r.Enabled && len(RedirectDestinations([]Rule{r})) == 0 {
+		if !r.Enabled && len(RedirectDestinations([]Rule{r}, false)) == 0 {
 			continue
 		}
 		var actions []Action

@@ -28,7 +28,7 @@ var allowedCapabilities = map[string]bool{
 // appears in the script.
 func CompileRule(r Rule) (string, error) {
 	var caps []string
-	if len(RedirectDestinations([]Rule{r})) > 0 {
+	if len(RedirectDestinations([]Rule{r}, false)) > 0 {
 		caps = append(caps, "copy")
 	}
 	if usesCapability(r, "fileinto") {
