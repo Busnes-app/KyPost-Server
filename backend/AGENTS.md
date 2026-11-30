@@ -610,6 +610,7 @@ Auth values: `no` (public), `yes` (any signed-in user), `admin` (admin role requ
 
 This list is the CI gate. `ci-backend-checks` runs the static steps, the release-build check and the fuzz smoke; the race tests run beside it in parallel legs (the `api` package in 4 shards by test name, every other package in 2 groups, each under both profiles). The required `ci-backend-api` and `ci-backend-other` pass only when the checks and all their legs pass, so a lint failure still fails both.
 
+- `TestForwardSMTPWireFixture` uses the pinned Maddy binary and `RSPAMD_PROOF=true` to verify original DKIM, envelope SRS, SPF and DMARC at a loopback receiver. It qualifies wire handling only; it does not qualify production feedback, consent, or automatic delivery.
 - `gofmt -l .` must print nothing
 - `go vet ./...` must pass
 - `go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2 run ./...` must report `0 issues` — **staticcheck is enabled**, so it rejects things `go vet` accepts (an `if cond { return true }; return false` tail, for one). It is the step most likely to fail a change that passed every other gate locally, because it is the one nothing else approximates
