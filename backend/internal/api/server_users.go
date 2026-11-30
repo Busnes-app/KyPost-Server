@@ -329,6 +329,14 @@ func writeUserStoreError(w http.ResponseWriter, err error) {
 		writeKDFBusy(w)
 		return
 	}
+	if errors.Is(err, users.ErrAccountWriteContention) {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":             "account update is busy, try again shortly",
+			"retryAfterSeconds": 1,
+		})
+		return
+	}
 	if errors.Is(err, users.ErrNotFound) {
 		http.Error(w, "user not found", http.StatusNotFound)
 		return

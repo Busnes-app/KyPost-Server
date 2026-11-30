@@ -18,6 +18,8 @@ non-prerelease version.
 
 ## Unreleased
 
+- On PostgreSQL account stores, retries wait for in-flight account writes before rechecking the last-active-admin rule. If the retry budget runs out, the API reports account update contention, not a credential verification backlog.
+
 - Qualified self-hosted forwarding now supports copy-only filter and Sieve redirects, shows 30-day outcomes, and restores saved settings without rearming old mail or backing up queued copies.
 
 - Add opt-in [automatic forwarding](docs/FORWARDING.md) for qualified dedicated local SMTP installations, with separate destination verification, encrypted dispatch, acceptance-only no-copy settlement and authenticated relay feedback. Hosted forwarding remains off.
