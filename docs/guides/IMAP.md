@@ -111,6 +111,12 @@ stays on disk. KyPost will not deactivate or demote the last active admin.
 Authentik, Keycloak). It requires `SERVER_BASE_URL`. SSO only signs people in; each user
 still connects their own mailbox.
 
+With SSO enabled, the web sign-in page asks for an email first. A domain configured in
+KyIdentity opens the single sign-on step; other domains get the usual username and
+password form. A local account on an SSO domain can choose **Use a password instead**
+and enter its local username. Other OpenID Connect providers keep a manual single
+sign-on link. With SSO off, sign in with your username as before.
+
 ### Default Mail Server
 
 **Server → Default Mail Server** sets **IMAP Host**, **IMAP Port**, **SMTP Host** and

@@ -1,6 +1,6 @@
-import { FormEvent, useEffect, useId, useState } from "react";
+import { FormEvent, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { credentialFields, deriveCredential } from "../api/auth";
-import { useNavigate } from "react-router";
+import { Navigate, useLocation, useNavigate } from "react-router";
 import { getJSON, HttpError, postJSON } from "../api/client";
 import type { AuthState } from "../auth";
 import { CaptchaWidget, type CaptchaProvider } from "../components/CaptchaWidget";
@@ -42,14 +42,188 @@ type CaptchaConfig = {
   siteKey: string;
 };
 
-type SSOConfig = {
-  enabled: boolean;
-  issuerUrl: string;
-};
+export function LoginPage(props: LoginPageProps) {
+  if (props.mode === "password") return <PasswordLogin {...props} />;
+  if (props.auth.authenticated && !props.auth.mustChangePassword) return <Navigate to="/read" replace />;
+  return <SignInEntry {...props} />;
+}
 
-export function LoginPage({ auth, onAuthChanged, mode = "login" }: LoginPageProps) {
+const ssoStart = "/api/auth/oidc/login";
+
+type SignInConfig =
+  | { kind: "loading" }
+  | { kind: "unavailable" }
+  | { kind: "ready"; hosted: boolean; enabled: boolean };
+
+type SignInStep =
+  | { kind: "email" }
+  | { kind: "sso"; email: string }
+  | { kind: "password"; username: string; manualSSO: boolean };
+
+function SignInEntry(props: LoginPageProps) {
+  const location = useLocation();
   const navigate = useNavigate();
-  const [username, setUsername] = useState("");
+  const fieldId = useId();
+  const [config, setConfig] = useState<SignInConfig>({ kind: "loading" });
+  const [reload, setReload] = useState(0);
+  const [step, setStep] = useState<SignInStep>({ kind: "email" });
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const redirected = useRef(false);
+  const query = new URLSearchParams(location.search);
+  const entry: unknown = location.state;
+  const previousPath = entry && typeof entry === "object" && "returnTo" in entry && typeof entry.returnTo === "string" ? entry.returnTo : "/read";
+  const returnTo = query.get("returnTo") ?? previousPath;
+  const ssoError = query.has("ssoError");
+  const signedOut = query.has("signedOut");
+  const hosted = config.kind === "ready" && config.hosted;
+
+  useEffect(() => {
+    let cancelled = false;
+    getJSON<unknown>("/api/auth/sso-config")
+      .then((value) => {
+        if (cancelled) return;
+        if (!value || typeof value !== "object" || !("enabled" in value) || typeof value.enabled !== "boolean") {
+          setConfig({ kind: "unavailable" });
+          return;
+        }
+        setConfig({ kind: "ready", enabled: value.enabled, hosted: "hosted" in value && value.hosted === true });
+      })
+      .catch(() => { if (!cancelled) setConfig({ kind: "unavailable" }); });
+    return () => { cancelled = true; };
+  }, [reload]);
+
+  useEffect(() => {
+    if (hosted && !ssoError && !signedOut && !redirected.current) {
+      redirected.current = true;
+      window.location.replace(`${ssoStart}?${new URLSearchParams({ returnTo })}`);
+    }
+  }, [hosted, returnTo, signedOut, ssoError]);
+
+  async function routeEmail(event: FormEvent) {
+    event.preventDefault();
+    const submittedEmail = email.trim();
+    setBusy(true);
+    setError("");
+    try {
+      const result = await postJSON<unknown>("/api/auth/login-route", { email: submittedEmail });
+      if (result && typeof result === "object" && "method" in result) {
+        if (result.method === "sso") {
+          setStep({ kind: "sso", email: submittedEmail });
+          return;
+        }
+        if (result.method === "password") {
+          setStep({ kind: "password", username: submittedEmail, manualSSO: "manualSSO" in result && result.manualSSO === true });
+          return;
+        }
+      }
+      setError("KyPost could not check your sign-in method. Try again.");
+    } catch (cause) {
+      setError(cause instanceof HttpError && cause.status === 429
+        ? "Too many sign-in attempts. Wait a moment and try again."
+        : "KyPost could not check your sign-in method. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function continueWithSSO(loginHint?: string) {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await postJSON<unknown>(ssoStart, { returnTo, loginHint });
+      if (result && typeof result === "object" && "authorizeUrl" in result && typeof result.authorizeUrl === "string") {
+        const url = new URL(result.authorizeUrl);
+        if (url.protocol === "https:" || url.protocol === "http:") {
+          window.location.replace(url.href);
+          return;
+        }
+      }
+    } catch {
+      // The body can be a proxy error. Keep the action and recovery local.
+    }
+    setError("Could not open single sign-on. Try again.");
+    setBusy(false);
+  }
+
+  function usePassword() {
+    setStep({ kind: "password", username: email.trim(), manualSSO: false });
+  }
+
+  if (step.kind === "password") {
+    return <PasswordLogin {...props} initialUsername={step.username} manualSSOReturn={step.manualSSO ? returnTo : undefined} />;
+  }
+  if (!hosted && (props.auth.mustChangePassword || (config.kind === "ready" && !config.enabled))) {
+    return <PasswordLogin {...props} />;
+  }
+  if (config.kind === "loading" || (hosted && !ssoError && !signedOut)) {
+    return <main className="ky-auth"><p className="ky-auth-body" role="status">{hosted ? "Opening single sign-on…" : "Checking sign-in…"}</p></main>;
+  }
+  if (config.kind === "unavailable") {
+    return (
+      <LoginFrame>
+        <h2 role="alert">Sign-in is temporarily unavailable</h2>
+        <button type="button" className="ky-auth-submit" onClick={() => {
+          setConfig({ kind: "loading" });
+          setReload((n) => n + 1);
+        }}>Try again</button>
+      </LoginFrame>
+    );
+  }
+  if (hosted || (config.enabled && ssoError)) {
+    return (
+      <LoginFrame hosted={hosted}>
+        {ssoError ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of KyPost</h2>}
+        {hosted ? (
+          <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void continueWithSSO()}>
+            {ssoError ? "Try again" : "Continue to sign in"}
+          </button>
+        ) : (
+          <button type="button" className="ky-auth-submit" onClick={() => {
+            navigate(`/login?${new URLSearchParams({ returnTo })}`, { replace: true });
+          }}>Try again</button>
+        )}
+        {error ? <p className="auth-status" role="alert">{error}</p> : null}
+      </LoginFrame>
+    );
+  }
+  if (step.kind === "sso") {
+    return (
+      <LoginFrame>
+        <h2>Sign in with your identity provider</h2>
+        <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void continueWithSSO(step.email)}>
+          Continue with single sign-on
+        </button>
+        <button type="button" className="auth-alt" disabled={busy} onClick={usePassword}>Use a password instead</button>
+        {error ? <p className="auth-status" role="alert">{error}</p> : null}
+      </LoginFrame>
+    );
+  }
+  return (
+    <LoginFrame>
+      <form onSubmit={routeEmail}>
+        <div className="ky-auth-field">
+          <label htmlFor={fieldId}>Email address</label>
+          <input id={fieldId} type="email" autoComplete="email" value={email} required maxLength={254}
+            autoCapitalize="none" spellCheck={false} autoFocus onChange={(event) => setEmail(event.target.value)} />
+        </div>
+        <button type="submit" className="ky-auth-submit" disabled={busy}>{busy ? "Checking…" : "Continue"}</button>
+      </form>
+      {error ? <>
+        <p className="auth-status" role="alert">{error}</p>
+        <button type="button" className="auth-alt" onClick={usePassword}>Use a password instead</button>
+      </> : null}
+    </LoginFrame>
+  );
+}
+
+function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = "", manualSSOReturn }: LoginPageProps & {
+  initialUsername?: string;
+  manualSSOReturn?: string;
+}) {
+  const navigate = useNavigate();
+  const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState("");
   const [needsPasswordChange, setNeedsPasswordChange] = useState(false);
   const [status, setStatus] = useState("");
@@ -69,7 +243,6 @@ export function LoginPage({ auth, onAuthChanged, mode = "login" }: LoginPageProp
   // notification, so it is not a secret; this is, and it never leaves this tab.
   const [mfaFinishSecret, setMfaFinishSecret] = useState("");
   const [captchaConfig, setCaptchaConfig] = useState<CaptchaConfig | null>(null);
-  const [ssoConfig, setSSOConfig] = useState<SSOConfig | null>(null);
   const [captchaToken, setCaptchaToken] = useState("");
   const [captchaNonce, setCaptchaNonce] = useState(0);
   const passwordMode = mode === "password";
@@ -88,11 +261,6 @@ export function LoginPage({ auth, onAuthChanged, mode = "login" }: LoginPageProp
         // CAPTCHA is an operator opt-in; if the config fetch fails, log in
         // proceeds without it rather than blocking the whole form.
       });
-    getJSON<SSOConfig>("/api/auth/sso-config")
-      .then((cfg) => {
-        if (!cancelled) setSSOConfig(cfg);
-      })
-      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -446,10 +614,10 @@ export function LoginPage({ auth, onAuthChanged, mode = "login" }: LoginPageProp
         {busy ? "Signing in…" : "Sign in"}
       </button>
 
-      {ssoConfig?.enabled ? (
+      {manualSSOReturn ? (
         <>
           <hr className="ky-auth-divider" />
-          <a href="/api/auth/oidc/login" className="ky-auth-sso">Continue with single sign-on</a>
+          <a href={`${ssoStart}?${new URLSearchParams({ returnTo: manualSSOReturn })}`} className="ky-auth-sso">Continue with single sign-on</a>
         </>
       ) : null}
     </form>
@@ -493,6 +661,10 @@ export function LoginPage({ auth, onAuthChanged, mode = "login" }: LoginPageProp
     );
   }
 
+  return <LoginFrame>{body}{notice}</LoginFrame>;
+}
+
+function LoginFrame({ children, hosted = false }: { children: ReactNode; hosted?: boolean }) {
   return (
     <main className="ky-auth">
       <div className="ky-auth-theme"><ThemeSwitcher /></div>
@@ -500,12 +672,9 @@ export function LoginPage({ auth, onAuthChanged, mode = "login" }: LoginPageProp
         <div className="ky-auth-brand">
           <AppMark size={56} />
           <h1>KyPost</h1>
-          <p>Your mail, on your own server.</p>
+          {!hosted ? <p>Your mail, on your own server.</p> : null}
         </div>
-        <div className="ky-auth-card">
-          {body}
-          {notice}
-        </div>
+        <div className="ky-auth-card">{children}</div>
       </div>
     </main>
   );

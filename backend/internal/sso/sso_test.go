@@ -51,7 +51,7 @@ func exchange(t *testing.T, idp *ssotest.IdP) (*SSOTokenClaims, error) {
 	if err != nil {
 		t.Fatalf("RandomToken() error = %v", err)
 	}
-	code, _ := idp.Authorize(t, p.AuthCodeURL("state-abc", nonce, challenge, false))
+	code, _ := idp.Authorize(t, p.AuthCodeURL("state-abc", nonce, challenge, false, ""))
 	return p.Exchange(context.Background(), code, verifier, nonce)
 }
 
