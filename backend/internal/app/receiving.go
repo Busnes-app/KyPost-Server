@@ -32,7 +32,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
-const receivingGateway = "maddy-local"
+const receivingGateway = ingress.LocalSMTPGateway
 
 var receivingLimits = ingress.ReceivingLimits
 
@@ -432,6 +432,9 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 		defer ticker.Stop()
 		for {
 			r.pruneBlockCounts(ctx, d.logger)
+			if err := r.holding.PruneForwardJobs(ctx); err != nil && ctx.Err() == nil {
+				d.logger.Warn("forwarding queue cleanup deferred")
+			}
 			for _, gateway := range []string{receivingGateway, cloudflareGateway} {
 				scoped := *r
 				scoped.gateway = gateway

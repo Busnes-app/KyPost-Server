@@ -196,6 +196,86 @@ smtp tcp://%s {
 		}
 		verifyForwardRelayAuthentication(t, got, origin, returns, record, destination)
 	})
+	t.Run("feedback", func(t *testing.T) {
+		proveForwardFeedback(t, got, returns, forwardKey)
+	})
+}
+
+func proveForwardFeedback(t *testing.T, delivered forwardWireReceipt, returnDomain string, key []byte) {
+	t.Helper()
+	now := time.Now()
+	scope := mailmsg.ForwardFeedbackScope{ReturnPath: delivered.sender, Recipient: delivered.recipients[0]}
+	foreignPath, err := mailmsg.ForwardSRS("two@origin.test", returnDomain, key, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounce := "Reporting-MTA: dns; recipient.test\r\n\r\nFinal-Recipient: rfc822; " + scope.Recipient + "\r\nAction: failed\r\nStatus: 5.1.1"
+	complaint := "Feedback-Type: abuse\r\nUser-Agent: Loopback fixture\r\nVersion: 1\r\nOriginal-Rcpt-To: " + scope.Recipient
+	for _, tc := range []struct {
+		name, report, fields, from, to, want string
+		at                                   time.Time
+	}{
+		{"bounce", "delivery-status", bounce, "", scope.ReturnPath, "bounce", now},
+		{"complaint", "feedback-report", complaint, "feedback@recipient.test", scope.ReturnPath, "complaint", now},
+		{"foreign-attempt", "delivery-status", bounce, "", foreignPath, "", now},
+		{"foreign-recipient", "delivery-status", strings.ReplaceAll(bounce, scope.Recipient, "other@recipient.test"), "", scope.ReturnPath, "", now},
+		{"duplicate-recipient", "feedback-report", complaint + "\r\nOriginal-Rcpt-To: other@recipient.test", "feedback@recipient.test", scope.ReturnPath, "", now},
+		{"non-null-bounce", "delivery-status", bounce, "feedback@recipient.test", scope.ReturnPath, "", now},
+		{"expired", "delivery-status", bounce, "", scope.ReturnPath, "", now.Add(7 * 24 * time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			observed := make(chan forwardWireReceipt, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					observed <- forwardWireReceipt{err: err}
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				observed <- receiveForwardProof(conn)
+			}()
+			conn, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			client, err := smtp.NewClient(conn, "recipient.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if err := client.Mail(tc.from); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Rcpt(tc.to); err != nil {
+				t.Fatal(err)
+			}
+			writer, err := client.Data()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fmt.Fprintf(writer, "From: feedback@recipient.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=%s; boundary=notice\r\n\r\n--notice\r\nContent-Type: text/plain\r\n\r\nFixture feedback\r\n--notice\r\nContent-Type: message/%s\r\n\r\n%s\r\n--notice--\r\n", tc.report, tc.report, tc.fields); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got := <-observed
+			if got.err != nil || len(got.recipients) != 1 {
+				t.Fatalf("feedback receipt invalid: %v", got.err)
+			}
+			if result := mailmsg.ForwardFeedback(scope, got.sender, got.recipients[0], returnDomain, key, tc.at, got.raw); result != tc.want {
+				t.Fatalf("feedback = %q, want %q", result, tc.want)
+			}
+		})
+	}
 }
 
 func connectForwardProof(ctx context.Context, address string, exited <-chan struct{}) (*smtp.Client, error) {

@@ -59,7 +59,7 @@ var errNoOpener = errors.New("no org key opener installed; the sealed copy stays
 
 // AcceptSettling commits only the allowed copies. A nil copies map selects the
 // single-mode raw spool. The frozen snapshot must still match before dropping.
-func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope, verdict ScanVerdict) error {
+func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope, verdict ScanVerdict, forwards ...ForwardJob) error {
 	if verdict > ScanSuspect || copies != nil && verdict != ScanUnknown {
 		return ErrConflict
 	}
@@ -141,6 +141,11 @@ func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, 
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", raw, digest, verdict, gateway, id); err != nil {
 			return err
+		}
+		if len(forwards) > 0 && verdict == ScanClean && sender != "" && gateway == LocalSMTPGateway && s.orgOf == nil {
+			if err := s.saveOptionalForwards(ctx, tx, gateway, id, bound, forwards); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}

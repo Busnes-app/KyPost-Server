@@ -253,7 +253,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	}
 	var db *sql.DB
 	if pg {
-		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + mailBlocksSchema + pgScanMigration, Create: !existing}); err != nil {
+		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + mailBlocksSchema + pgScanMigration + pgForwardQueueSchema + forwardConsentSchema + forwardAttemptSchema, Create: !existing}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -304,6 +304,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 			err = migrateScanVerdict(db, pg)
 		}
 		if err == nil {
+			err = migrateForwardQueue(db, pg)
+		}
+		if err == nil {
 			err = migrateArchive(context.Background(), db, pg)
 		}
 		if err == nil && !pg {
@@ -336,6 +339,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	}
 	if err == nil {
 		err = migrateScanVerdict(db, pg)
+	}
+	if err == nil {
+		err = migrateForwardQueue(db, pg)
 	}
 	if err == nil {
 		err = fsutil.SyncDir(dir)
@@ -675,7 +681,8 @@ func (s *Store) admitPayload(ctx context.Context, tx *sql.Tx, size int64) error 
 	var used int64
 	// ponytail: scan at most limits.Records rows; add transactional byte counters
 	// only if measured spool throughput makes this bounded scan a bottleneck.
-	if err := tx.QueryRowContext(ctx, "SELECT (SELECT COALESCE(SUM(length(raw)),0) FROM deliveries)+(SELECT COALESCE(SUM(length(raw)),0) FROM sealed)").Scan(&used); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT COALESCE(SUM(length(raw)),0) FROM deliveries)
+		+(SELECT COALESCE(SUM(length(raw)),0) FROM sealed)+(SELECT COALESCE(SUM(length(payload)),0) FROM forward_jobs)`).Scan(&used); err != nil {
 		return err
 	}
 	if size > s.limits.PayloadBytes-used {
