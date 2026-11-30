@@ -26,20 +26,7 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 	key := bytes.Repeat([]byte{13}, 32)
 	original := []byte("From: " + sender + "\r\n\r\nWhat the local mailbox is owed.\r\n")
 	outbound := []byte("From: " + sender + "\r\n\r\nPrepared for one destination.\r\n")
-	c, err := s.RequestForwardConfirmation(ctx, owner, "", address, stamp, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	challenge, err := s.ForwardChallenge(ctx, c.Token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.ConfirmForwardDestination(ctx, c.Token, challenge, stamp); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.UpdateForwardConsent(ctx, owner, c.DestinationID, stamp, true, false, 0); err != nil {
-		t.Fatal(err)
-	}
+	c := activateTestForward(t, s, owner, address, stamp, key)
 	if err := s.SetRoute(ctx, proofRoute(source, owner, 1)); err != nil {
 		t.Fatal(err)
 	}
@@ -177,5 +164,121 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 	}
 	if d, err := s.Get(ctx, queued.Gateway, queued.Delivery); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, original) {
 		t.Fatalf("purging forwarding state discarded the local obligation: %v", err)
+	}
+}
+
+func activateTestForward(t *testing.T, s *Store, owner, address, stamp string, key []byte) ForwardConfirmation {
+	t.Helper()
+	ctx := t.Context()
+	c, err := s.RequestForwardConfirmation(ctx, owner, "", address, stamp, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, err := s.ForwardChallenge(ctx, c.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ConfirmForwardDestination(ctx, c.Token, challenge, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateForwardConsent(ctx, owner, c.DestinationID, stamp, true, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestForwardRetryRequiresDefinitePreDATA(t *testing.T) {
+	ctx := t.Context()
+	home := filepath.Join(t.TempDir(), "holding")
+	s, err := Open(home, proofLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	other, err := OpenExisting(home, proofLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	const owner, source = "alice", "alice@example.test"
+	const stamp, sender = "admitted-restore-and-route", "sender@outside.test"
+	key := bytes.Repeat([]byte{71}, 32)
+	c := activateTestForward(t, s, owner, "target@external.test", stamp, key)
+	if err := s.SetRoute(ctx, proofRoute(source, owner, 1)); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte("From: " + sender + "\r\n\r\nLocal original.\r\n")
+	scope := ForwardScope{Cell: "install", Owner: owner, Mailbox: owner, Gateway: LocalSMTPGateway, Delivery: "retry", Destination: c.DestinationID, Revision: 1}
+	job, err := SealForwardJob(scope, key, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BindNativeSMTP(ctx, scope.Delivery, sender, source, owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcceptSettling(ctx, scope.Gateway, scope.Delivery, sender, raw, nil, nil, nil, ScanClean, job); err != nil {
+		t.Fatal(err)
+	}
+	refuse := func(path string) {
+		t.Helper()
+		if data, err := other.BeginForwardAttempt(ctx, scope, stamp, path, key); !errors.Is(err, ErrForwardAttempt) || len(data) != 0 {
+			t.Fatalf("an attempt not due or already in flight yielded payload: %v", err)
+		}
+	}
+	for n := 1; n <= 3; n++ {
+		path := fmt.Sprintf("return-%d@relay.test", n)
+		if data, err := s.BeginForwardAttempt(ctx, scope, stamp, path, key); err != nil || !bytes.Equal(data, raw) {
+			t.Fatalf("attempt %d could not begin: %v", n, err)
+		}
+		refuse("unknown-result@relay.test")
+		if err := s.FinishForwardAttempt(ctx, scope, path, "pre-data-retry"); err != nil {
+			t.Fatal(err)
+		}
+		refuse("too-soon@relay.test")
+		if err := other.FinishForwardAttempt(ctx, scope, path, "accepted"); !errors.Is(err, ErrForwardAttempt) {
+			t.Fatalf("late completion altered an earlier retry: %v", err)
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE forward_attempts SET retry_after=unixepoch() WHERE attempt=?`, n); err != nil {
+			t.Fatal(err)
+		}
+		refuse(path)
+	}
+	refuse("exhausted@relay.test")
+	var charged, queued, exhausted int
+	if err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM forward_attempts), (SELECT count(*) FROM forward_jobs),
+	  (SELECT count(*) FROM forward_attempts WHERE attempt=3 AND outcome='failed')`).Scan(&charged, &queued, &exhausted); err != nil || charged != 3 || queued != 0 || exhausted != 1 {
+		t.Fatalf("after exhaustion: charges=%d queued=%d failed=%d err=%v", charged, queued, exhausted, err)
+	}
+	if d, err := other.Get(ctx, scope.Gateway, scope.Delivery); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, raw) {
+		t.Fatalf("attempt exhaustion lost the local obligation: %v", err)
+	}
+}
+
+func TestForwardRetryMigratesExistingAttempts(t *testing.T) {
+	ctx := t.Context()
+	home := filepath.Join(t.TempDir(), "holding")
+	s, err := Open(home, proofLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.db.ExecContext(ctx, `DROP TABLE forward_attempts;
+CREATE TABLE forward_attempts (gateway TEXT NOT NULL, delivery TEXT NOT NULL, mailbox TEXT NOT NULL, destination TEXT NOT NULL,
+ cell TEXT NOT NULL, owner TEXT NOT NULL, revision BIGINT NOT NULL, return_tag TEXT NOT NULL UNIQUE,
+ began BIGINT NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(gateway,delivery,mailbox,destination));
+CREATE INDEX forward_attempt_clock ON forward_attempts(began);
+INSERT INTO forward_attempts VALUES ('maddy-local','old','owner','target','install','owner',7,'existing-tag',100,'begun');`)
+	closeErr := s.Close()
+	if err := errors.Join(err, closeErr); err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenExisting(home, proofLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	var outcome string
+	var attempt, began, due int64
+	if err := s.db.QueryRowContext(ctx, `SELECT outcome,attempt,began,retry_after FROM forward_attempts WHERE return_tag='existing-tag'`).Scan(&outcome, &attempt, &began, &due); err != nil || outcome != "begun" || attempt != 1 || began != 100 || due != 0 {
+		t.Fatalf("migration changed an in-flight attempt: outcome=%q attempt=%d began=%d retry_after=%d err=%v", outcome, attempt, began, due, err)
 	}
 }

@@ -11,10 +11,38 @@ import (
 const forwardAttemptSchema = `
 CREATE TABLE IF NOT EXISTS forward_attempts (
   gateway TEXT NOT NULL, delivery TEXT NOT NULL, mailbox TEXT NOT NULL, destination TEXT NOT NULL,
-  cell TEXT NOT NULL, owner TEXT NOT NULL, revision BIGINT NOT NULL, return_tag TEXT NOT NULL UNIQUE,
-  began BIGINT NOT NULL, outcome TEXT NOT NULL CHECK (outcome IN ('begun','accepted','failed','uncertain')),
-  PRIMARY KEY(gateway,delivery,mailbox,destination));
+  cell TEXT NOT NULL, owner TEXT NOT NULL, revision BIGINT NOT NULL, return_tag TEXT NOT NULL,
+  began BIGINT NOT NULL, outcome TEXT NOT NULL CHECK (outcome IN ('begun','accepted','failed','uncertain','pre-data-retry')),
+  attempt BIGINT NOT NULL CHECK (attempt BETWEEN 1 AND 3), retry_after BIGINT NOT NULL DEFAULT 0,
+  CONSTRAINT forward_attempt_slot PRIMARY KEY(gateway,delivery,mailbox,destination,attempt),
+  CONSTRAINT forward_attempt_return UNIQUE(return_tag));
 CREATE INDEX IF NOT EXISTS forward_attempt_clock ON forward_attempts(began);`
+
+func migrateForwardAttemptRetries(db *sql.DB, pg bool) error {
+	query := pick(pg, `SELECT count(*) FROM pragma_table_info('forward_attempts') WHERE name='attempt'`,
+		`SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='forward_attempts' AND column_name='attempt'`)
+	var n int
+	if err := db.QueryRow(query).Scan(&n); err != nil || n == 1 {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRow(query).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.Exec(`ALTER TABLE forward_attempts RENAME TO forward_attempts_legacy; DROP INDEX forward_attempt_clock;` + forwardAttemptSchema + `
+INSERT INTO forward_attempts(gateway,delivery,mailbox,destination,cell,owner,revision,return_tag,began,outcome,attempt)
+ SELECT gateway,delivery,mailbox,destination,cell,owner,revision,return_tag,began,outcome,1 FROM forward_attempts_legacy;
+DROP TABLE forward_attempts_legacy;`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
 
 var ErrForwardAttempt = errors.New("forwarding attempt is no longer authorized")
 
@@ -45,17 +73,19 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	}
 	defer func() { _ = tx.Rollback() }()
 	var payload []byte
-	var now int64
-	err = tx.QueryRowContext(ctx, `SELECT j.payload,unixepoch() FROM forward_jobs j
+	var now, attempt int64
+	err = tx.QueryRowContext(ctx, `SELECT j.payload,unixepoch(),COALESCE(x.attempt,0)+1 FROM forward_jobs j
 	  JOIN deliveries d ON d.gateway=j.gateway AND d.id=j.delivery
 	  JOIN forward_settings s ON s.owner=j.owner AND s.destination=j.destination AND s.revision=j.revision
 	  JOIN forward_destinations a ON a.owner=j.owner AND a.id=j.destination AND a.revision=s.dest_revision
 	  JOIN forward_arrivals w ON w.gateway=j.gateway AND w.id=j.delivery AND w.owner=j.owner
 	    AND w.revision=j.revision AND w.destination=j.destination AND w.authority=a.authority AND w.expires>unixepoch()
+	  LEFT JOIN forward_attempts x ON x.gateway=j.gateway AND x.delivery=j.delivery AND x.mailbox=j.mailbox AND x.destination=j.destination
+	    AND x.attempt=(SELECT MAX(y.attempt) FROM forward_attempts y WHERE y.gateway=j.gateway AND y.delivery=j.delivery AND y.mailbox=j.mailbox AND y.destination=j.destination)
 	  WHERE j.gateway=? AND j.delivery=? AND j.mailbox=? AND j.destination=? AND j.cell=? AND j.org='' AND j.owner=? AND j.revision=?
 	  AND j.expires>unixepoch() AND d.state='pending' AND d.scan_verdict=? AND s.enabled=1 AND a.authority=? AND a.verified_until>unixepoch()
-	  AND NOT EXISTS (SELECT 1 FROM forward_attempts x WHERE x.gateway=j.gateway AND x.delivery=j.delivery AND x.mailbox=j.mailbox AND x.destination=j.destination)`,
-		scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, scope.Owner, scope.Revision, ScanClean, currentAuthority).Scan(&payload, &now)
+	  AND (x.attempt IS NULL OR (x.outcome='pre-data-retry' AND x.retry_after<=unixepoch() AND x.attempt<3 AND x.revision=j.revision AND x.cell=j.cell AND x.owner=j.owner))`,
+		scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, scope.Owner, scope.Revision, ScanClean, currentAuthority).Scan(&payload, &now, &attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrForwardAttempt
 	}
@@ -77,9 +107,9 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	if err != nil {
 		return nil, err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO forward_attempts(gateway,delivery,mailbox,destination,cell,owner,revision,return_tag,began,outcome)
-	  VALUES (?,?,?,?,?,?,?,?,?,'begun') ON CONFLICT DO NOTHING`, scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination,
-		scope.Cell, scope.Owner, scope.Revision, forwardReturnTag(returnPath), now)
+	res, err := tx.ExecContext(ctx, `INSERT INTO forward_attempts(gateway,delivery,mailbox,destination,cell,owner,revision,return_tag,began,outcome,attempt)
+	  VALUES (?,?,?,?,?,?,?,?,?,'begun',?) ON CONFLICT DO NOTHING`, scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination,
+		scope.Cell, scope.Owner, scope.Revision, forwardReturnTag(returnPath), now, attempt)
 	if err != nil {
 		clear(raw)
 		return nil, err
@@ -95,10 +125,11 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	return raw, nil
 }
 
-// FinishForwardAttempt removes the outbound payload. It never discards the
-// original receiving obligation; local settlement is a separate decision.
+// FinishForwardAttempt purges terminal payloads. Only the transport's definite
+// pre-DATA result can retain ciphertext for another attempt.
 func (s *Store) FinishForwardAttempt(ctx context.Context, scope ForwardScope, returnPath, outcome string) error {
-	if s.orgOf != nil || scope.Org != "" || (outcome != "accepted" && outcome != "failed" && outcome != "uncertain") {
+	const retry = "pre-data-retry"
+	if s.orgOf != nil || scope.Org != "" || (outcome != "accepted" && outcome != "failed" && outcome != "uncertain" && outcome != retry) {
 		return ErrForwardAttempt
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -106,14 +137,21 @@ func (s *Store) FinishForwardAttempt(ctx context.Context, scope ForwardScope, re
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `UPDATE forward_attempts SET outcome=? WHERE gateway=? AND delivery=? AND mailbox=? AND destination=?
-	  AND cell=? AND owner=? AND revision=? AND return_tag=? AND outcome='begun'`, outcome, scope.Gateway, scope.Delivery, scope.Mailbox,
-		scope.Destination, scope.Cell, scope.Owner, scope.Revision, forwardReturnTag(returnPath))
+	var terminal string
+	err = tx.QueryRowContext(ctx, `UPDATE forward_attempts
+	  SET outcome=CASE WHEN ?='pre-data-retry' AND attempt=3 THEN 'failed' ELSE ? END,
+	      retry_after=CASE WHEN ?='pre-data-retry' AND attempt<3 THEN unixepoch()+30*attempt ELSE 0 END
+	  WHERE gateway=? AND delivery=? AND mailbox=? AND destination=?
+	  AND cell=? AND owner=? AND revision=? AND return_tag=? AND outcome='begun' RETURNING outcome`, outcome, outcome, outcome,
+		scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, scope.Owner, scope.Revision, forwardReturnTag(returnPath)).Scan(&terminal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrForwardAttempt
+	}
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return errors.Join(ErrForwardAttempt, err)
+	if terminal == retry {
+		return tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_jobs WHERE gateway=? AND delivery=? AND mailbox=? AND destination=? AND cell=? AND owner=? AND revision=?`,
 		scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, scope.Owner, scope.Revision); err != nil {

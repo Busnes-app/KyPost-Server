@@ -26,8 +26,11 @@ func migrateForwardQueue(db *sql.DB, pg bool) error {
 	query := pick(pg, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('forward_jobs','forward_audit','forward_attempts')",
 		"SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename IN ('forward_jobs','forward_audit','forward_attempts')")
 	var n int
-	if err := db.QueryRow(query).Scan(&n); err != nil || n == 3 {
+	if err := db.QueryRow(query).Scan(&n); err != nil {
 		return err
+	}
+	if n == 3 {
+		return migrateForwardAttemptRetries(db, pg)
 	}
 	tx, err := db.Begin()
 	if err != nil {
