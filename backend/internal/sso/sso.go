@@ -673,14 +673,11 @@ func discoverProvider(ctx context.Context, cfg SSOSettings, redirectURI string) 
 // freshLogin asks the provider to authenticate again right now rather than
 // reuse its session, which is what an action-bound step-up needs; FreshProof
 // checks it was honoured.
-func (p *Provider) AuthCodeURL(state, nonce, challenge string, freshLogin bool, loginHint string) string {
+func (p *Provider) AuthCodeURL(state, nonce, challenge string, freshLogin bool) string {
 	opts := []oauth2.AuthCodeOption{
 		oidc.Nonce(nonce),
 		oauth2.SetAuthURLParam("code_challenge", challenge),
 		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
-	}
-	if loginHint != "" {
-		opts = append(opts, oauth2.SetAuthURLParam("login_hint", loginHint))
 	}
 	if freshLogin {
 		opts = append(opts,

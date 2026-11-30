@@ -78,7 +78,7 @@ describe("App when KyPost is unavailable", () => {
         if (down) throw new HttpError(503);
         return { authenticated: false };
       }
-      if (url === "/api/auth/sso-config") return { enabled: false };
+      if (url === "/api/auth/sso-config?browser=1") return { enabled: false };
       return {};
     });
     renderApp();
@@ -120,7 +120,7 @@ describe("App when KyPost is unavailable", () => {
   it("treats a proxy's 401 as signed out", async () => {
     getJSON.mockImplementation(async (url: string) => {
       if (url === "/api/auth/me") throw new HttpError(401);
-      if (url === "/api/auth/sso-config") return { enabled: false };
+      if (url === "/api/auth/sso-config?browser=1") return { enabled: false };
       return {};
     });
     renderApp();
@@ -134,7 +134,7 @@ it("carries the original protected route through the hosted sign-in hand-off", a
   vi.stubGlobal("location", { ...window.location, replace });
   getJSON.mockImplementation(async (url: string) => {
     if (url === "/api/auth/me") throw new HttpError(401);
-    if (url === "/api/auth/sso-config") return { enabled: true, hosted: true };
+    if (url === "/api/auth/sso-config?browser=1") return { enabled: true, hosted: true };
     return {};
   });
   render(

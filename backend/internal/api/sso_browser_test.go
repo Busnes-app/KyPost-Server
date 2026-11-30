@@ -2,11 +2,16 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
@@ -76,7 +81,7 @@ func TestHostedBrowserSSOStartAndCallback(t *testing.T) {
 		switch c.Name {
 		case "kypost_sso_state":
 			stateCookie = c
-		case "kypost_sso_recent":
+		case ssoRecentCookie:
 			recentCookie = c
 		}
 	}
@@ -90,20 +95,38 @@ func TestHostedBrowserSSOStartAndCallback(t *testing.T) {
 		if w.Code != http.StatusFound || w.Header().Get("Location") != returnTo || sessionCookieFrom(w) == nil {
 			t.Fatalf("callback: %d %q (%s), want a session and exact %q", w.Code, w.Header().Get("Location"), w.Body, returnTo)
 		}
+		for _, c := range w.Result().Cookies() {
+			if c.Name == ssoRecentCookie && c.MaxAge < 0 && c.Path == "/" && c.Secure {
+				return
+			}
+		}
+		t.Fatal("successful callback did not clear the loop cookie")
 	})
 	t.Run("stop at a retry screen for provider refusal or missing state", func(t *testing.T) {
 		assertStopped(t, request(http.MethodGet, callbackPath+"?error=access_denied", "", stateCookie), returnTo)
 		assertStopped(t, request(http.MethodGet, callbackPath+"?error=access_denied", ""), "/read")
 	})
 	t.Run("throttle auto-redirect, permit an explicit retry", func(t *testing.T) {
-		if recentCookie == nil || !recentCookie.HttpOnly || recentCookie.MaxAge < 1 || recentCookie.MaxAge > 60 {
+		if recentCookie == nil || !recentCookie.HttpOnly || !recentCookie.Secure || recentCookie.Domain != "" ||
+			recentCookie.Path != "/" || recentCookie.SameSite != http.SameSiteLaxMode || recentCookie.MaxAge != int(ssoroute.LoopWindow/time.Second) {
 			t.Fatalf("missing or unbounded automatic redirect guard: %+v", recentCookie)
 		}
 		assertStopped(t, request(http.MethodGet, startWithReturn, "", recentCookie), returnTo)
+		assertStopped(t, request(http.MethodGet, startWithReturn, "", &http.Cookie{Name: ssoRecentCookie, Value: "invalid"}), returnTo)
 		w := request(http.MethodPost, startPath, `{"returnTo":"/read"}`, recentCookie)
 		var retry struct{ AuthorizeURL string }
 		if err := json.Unmarshal(w.Body.Bytes(), &retry); err != nil || w.Code != http.StatusOK || !strings.HasPrefix(retry.AuthorizeURL, idp.URL()+"/oauth/authorize?") {
 			t.Fatalf("explicit retry did not restart SSO: %d %s", w.Code, w.Body)
+		}
+	})
+	t.Run("expired authentic loop marker allows auto-redirect", func(t *testing.T) {
+		marker, err := ssoroute.NewLoopMarker(srv.ssoLoopKey(), time.Now().Add(-ssoroute.LoopWindow))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := request(http.MethodGet, startWithReturn, "", &http.Cookie{Name: ssoRecentCookie, Value: marker})
+		if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), idp.URL()+"/oauth/authorize?") {
+			t.Fatalf("expired marker prevented automatic sign-in: %d %q", w.Code, w.Header().Get("Location"))
 		}
 	})
 }
@@ -118,7 +141,7 @@ func TestSelfHostedBrowserSSODomainRouting(t *testing.T) {
 	if err := srv.ssoStore.Save(settings); err != nil {
 		t.Fatal(err)
 	}
-	domains := ssotest.SuiteEmailDomains(t, idp.URL(), settings.ClientID, settings.ClientSecret, "example.test")
+	domains := ssotest.SuiteEmailDomains(t, idp.URL(), settings.ClientID, settings.ClientSecret, "example.test", "xn--bcher-kva.test")
 	previous := sso.SetTransport(namePolicyTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path == "/api/suite/email-domains" {
 			return domains.RoundTrip(r)
@@ -139,6 +162,7 @@ func TestSelfHostedBrowserSSODomainRouting(t *testing.T) {
 	for _, tc := range []struct{ email, method string }{
 		{"known@example.test", "sso"},
 		{"unknown@EXAMPLE.TEST", "sso"},
+		{"unknown@bücher.test", "sso"},
 		{"unknown@other.test", "password"},
 		{"unknown@notexample.test", "password"},
 	} {
@@ -158,6 +182,17 @@ func TestSelfHostedBrowserSSODomainRouting(t *testing.T) {
 			t.Fatalf("invalid provider parameters: %q (%v)", start.AuthorizeURL, err)
 		}
 	})
+	t.Run("overlong optional hint does not block sign-in", func(t *testing.T) {
+		w := post("/api/auth/oidc/login", `{"returnTo":"/contacts","loginHint":"`+strings.Repeat("a", 255)+`"}`)
+		var start struct{ AuthorizeURL string }
+		if err := json.Unmarshal(w.Body.Bytes(), &start); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("SSO start: %d %s", w.Code, w.Body)
+		}
+		u, err := url.Parse(start.AuthorizeURL)
+		if err != nil || u.Query().Has("login_hint") || u.Query().Get("state") == "" {
+			t.Fatal("start did not omit the overlong hint or lost its state")
+		}
+	})
 	t.Run("rate limited by source rather than email", func(t *testing.T) {
 		srv.loginParamsLimiter = newKeyedLimiter(1, 0.01)
 		if w := post(routePath, `{"email":"known@example.test"}`); w.Code != http.StatusOK {
@@ -167,4 +202,64 @@ func TestSelfHostedBrowserSSODomainRouting(t *testing.T) {
 			t.Fatalf("second route lookup: %d %s", w.Code, w.Body)
 		}
 	})
+}
+
+func TestExistingSelfHostedSSOWithoutSuiteDomains(t *testing.T) {
+	srv, idp := setupSSOTestServer(t)
+	// Old settings have no recorded KySignOn capability or new routing settings.
+	idp.KySignOn = true
+	idp.SetClaims(map[string]any{"sub": "existing", "preferred_username": "existing"})
+	if _, err := srv.users.CreateSSOUserIssuer(idp.URL(), "existing", users.RoleUser, "existing", "existing", "existing@example.test", ""); err != nil {
+		t.Fatal(err)
+	}
+	routes := srv.routes()
+	for _, tc := range []struct {
+		name   string
+		status int
+		answer string
+	}{
+		{"configured", http.StatusOK, `{"domains":["example.test"]}`},
+		{"empty", http.StatusOK, `{"domains":[]}`},
+		{"older directory", http.StatusNotFound, ""},
+		{"unavailable", http.StatusServiceUnavailable, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := sso.SetTransport(namePolicyTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/api/suite/email-domains" {
+					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.answer))}, nil
+				}
+				return idp.Transport().RoundTrip(r)
+			}))
+			defer sso.SetTransport(previous)
+			get := func(path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(http.MethodGet, "http://"+ssoTestHost+path, nil)
+				for _, cookie := range cookies {
+					r.AddCookie(cookie)
+				}
+				w := httptest.NewRecorder()
+				routes.ServeHTTP(w, r)
+				return w
+			}
+			policy := get("/api/auth/sso-config?browser=1")
+			want := fmt.Sprintf(`"domainRouting":%t`, tc.name == "configured")
+			if policy.Code != http.StatusOK || !strings.Contains(policy.Body.String(), want) {
+				t.Fatalf("browser policy: %d %s, want %s", policy.Code, policy.Body, want)
+			}
+			if native := get("/api/auth/sso-config"); strings.Contains(native.Body.String(), "domainRouting") {
+				t.Fatal("browser policy changed the native discovery response")
+			}
+			if tc.name == "configured" {
+				return
+			}
+			start := get("/api/auth/oidc/login?returnTo=%2Fcontacts")
+			if start.Code != http.StatusFound {
+				t.Fatalf("manual SSO start: %d %s", start.Code, start.Body)
+			}
+			code, state := idp.Authorize(t, start.Header().Get("Location"))
+			callback := get("/api/auth/oidc/callback?"+url.Values{"code": {code}, "state": {state}}.Encode(), start.Result().Cookies()...)
+			if callback.Code != http.StatusFound || callback.Header().Get("Location") != "/contacts" || sessionCookieFrom(callback) == nil {
+				t.Fatalf("existing user could not finish manual SSO: %d %q", callback.Code, callback.Header().Get("Location"))
+			}
+		})
+	}
 }
