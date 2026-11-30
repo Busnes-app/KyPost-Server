@@ -229,11 +229,10 @@ func TestObjectBodyRefusalReleasesObject(t *testing.T) {
 	}
 }
 
-// An expunge tombstones the object and stops counting it; the sweep deletes it only after
-// the retention, so a capsule taken before the expunge restores the body.
+// An expunge waits out capsule retention before the sweep hides the object with a marker.
 func TestObjectBodyExpungeLateDelete(t *testing.T) {
 	ctx := context.Background()
-	f := objectBodiesForTest(t)
+	f := objectBodiesOnHetzner(t)
 	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
 	big := largeRaw("expunged")
 	id, err := s.Import(ctx, testReceipt("one"), bytes.NewReader(big))
@@ -251,10 +250,15 @@ func TestObjectBodyExpungeLateDelete(t *testing.T) {
 	if d, err := s.SweepBodies(ctx); err != nil || d != 0 || len(f.keys(t, testOwner)) != 1 {
 		t.Fatalf("early sweep deleted %d: %v", d, err)
 	}
+	key := f.keys(t, testOwner)[0]
 	_, err = s.db.Exec("UPDATE body_tombstones SET at=at-?", int64(BodyRetention.Seconds()))
 	must(t, err)
 	if d, err := s.SweepBodies(ctx); err != nil || d != 1 || len(f.keys(t, testOwner)) != 0 {
 		t.Fatalf("late sweep deleted %d: %v", d, err)
+	}
+	page, err := f.c.ListObjectVersions(ctx, key, s3.VersionCursor{})
+	if err != nil || len(page.Objects) != 2 {
+		t.Fatalf("want a marker and the retained body after the sweep: %+v (%v)", page.Objects, err)
 	}
 }
 

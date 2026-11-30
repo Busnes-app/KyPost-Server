@@ -84,6 +84,11 @@ Out of scope: an attacker who already runs code in the container or holds both t
    sender proof (`backend/internal/tenancy/reserved_names.go`, [contract](RESERVED_NAMES.md)).
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
+4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and
+    prefix scope and never deletes a version. Removing a current object leaves a marker over
+    retained ciphertext. The bucket's [35-day lifecycle and scoped credentials](STORAGE-AND-RECOVERY.md#hosted-object-retention)
+    enforce retention and eventual erasure. The app cannot prove the provider applied either
+    policy; the purge status records a deadline, not a deletion receipt.
 5. **KyPost → AI agents.** `/mcp` accepts only a bearer agent token and refuses any request that
    carries an `Origin` header.
 6. **KyPulse → KyPost.** `POST /api/suite/kypulse/alert` takes no session: a `syncauth`

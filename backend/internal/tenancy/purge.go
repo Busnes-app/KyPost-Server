@@ -91,6 +91,33 @@ func PurgeMembers(ctx context.Context, db *sql.DB, scope PurgeScope) (PurgeSnaps
 	return snap, rows.Err()
 }
 
+// PurgeStatus distinguishes live-data completion from the object lifecycle's expected expiry.
+type PurgeStatus struct {
+	Step                int        `json:"step"`
+	StartedAt           time.Time  `json:"started_at"`
+	DoneAt              *time.Time `json:"done_at,omitempty"`
+	StorageErasureDueAt *time.Time `json:"storage_erasure_due_at,omitempty"`
+}
+
+func ReadPurgeStatus(ctx context.Context, db *sql.DB, scope PurgeScope) (PurgeStatus, error) {
+	var status PurgeStatus
+	var started int64
+	var done, due sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT step, started_at, done_at, storage_erasure_due_at FROM org_purges WHERE org_id=? AND subject=?`, scope.Org, scope.Subject).Scan(&status.Step, &started, &done, &due); err != nil {
+		return status, err
+	}
+	status.StartedAt = time.Unix(started, 0).UTC()
+	if done.Valid {
+		at := time.Unix(done.Int64, 0).UTC()
+		status.DoneAt = &at
+	}
+	if due.Valid {
+		at := time.Unix(due.Int64, 0).UTC()
+		status.StorageErasureDueAt = &at
+	}
+	return status, nil
+}
+
 // LivePurges lists the purges not yet marked done.
 func LivePurges(ctx context.Context, db *sql.DB) ([]PurgeScope, error) {
 	rows, err := db.QueryContext(ctx, `SELECT org_id, subject FROM org_purges WHERE done_at IS NULL ORDER BY org_id, subject`)
@@ -135,14 +162,18 @@ func MarkPurgeStep(ctx context.Context, db *sql.DB, scope PurgeScope, step int) 
 }
 
 // FinishPurge marks scope done, records its mailboxes as purged and deletes its snapshot,
-// in one transaction.
-func FinishPurge(ctx context.Context, db *sql.DB, scope PurgeScope, now time.Time) error {
+// in one transaction. A nonzero erasure deadline records the bucket policy, not observed expiry.
+func FinishPurge(ctx context.Context, db *sql.DB, scope PurgeScope, now, storageErasureDueAt time.Time) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `UPDATE org_purges SET done_at = ? WHERE org_id = ? AND subject = ? AND done_at IS NULL`, now.Unix(), scope.Org, scope.Subject); err != nil {
+	var due sql.NullInt64
+	if !storageErasureDueAt.IsZero() {
+		due = sql.NullInt64{Int64: storageErasureDueAt.Unix(), Valid: true}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE org_purges SET done_at = ?, storage_erasure_due_at = ? WHERE org_id = ? AND subject = ? AND done_at IS NULL`, now.Unix(), due, scope.Org, scope.Subject); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO purged_mailboxes(mailbox, org_id, subject, purged_at)
@@ -344,13 +375,12 @@ func FenceRestored(stateDir string) (err error) {
 	} else if err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path}).String()+"?mode=rw&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path}).String()+"?mode=rw&_txlock=immediate&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	// A capsule from before PR 6 lacks the purge tables; the schema adds them.
-	if _, err := db.Exec(sqliteSchema); err != nil {
+	if err := prepareSQLite(db); err != nil {
 		return err
 	}
 	return ForgetRestored(context.Background(), db)
