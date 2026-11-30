@@ -53,7 +53,7 @@ func (s *Server) handleNativeMailAddresses(w http.ResponseWriter, r *http.Reques
 		s.answerNativeAddress(w, r, "add_alias", "", sso.NativeAddress{}, cmp.Or(err, sso.ErrNativeAddressUnknown))
 		return
 	}
-	if sso.PlusBase(body.Address) != body.Address {
+	if s.multiTenant() && sso.PlusBase(body.Address) != body.Address {
 		s.answerNativeAddress(w, r, "add_alias", body.Mailbox, sso.NativeAddress{}, sso.ErrNativeAddressInvalid)
 		return
 	}

@@ -121,6 +121,9 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 			}
 		}
 	}
+	if w := add("Ordinary+tag@EXAMPLE.TEST"); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "bare ASCII dot-atom") {
+		t.Errorf("hosted plus alias must be rejected before calling the checker: %d %s", w.Code, w.Body)
+	}
 	for _, address := range []string{"Blocked@EXAMPLE.TEST", "occupied@example.test"} {
 		w := add(address)
 		if w.Code != http.StatusConflict || w.Body.String() != neutralNameError {
