@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { HttpError, SessionExpiredError } from "../api/client";
-import { changeMailBlock, mailBlockMFAEnabled, UnverifiedMailBlockChange, type MailBlockAction, type MailBlockSession } from "../api/mailBlocks";
+import { changeMailBlock, mailBlockMFAEnabled, mailBlockScopeNote, UnverifiedMailBlockChange, type MailBlockAction, type MailBlockSession } from "../api/mailBlocks";
 import { visible } from "../lib/visibleText";
 
 export function MailBlockDialog({ action, session, onSaved, onDismiss }: {
@@ -25,7 +25,7 @@ export function MailBlockDialog({ action, session, onSaved, onDismiss }: {
   const { kind, value } = action.target;
   const title = adding ? `Block ${kind}` : "Remove block";
   const explanation = adding
-    ? `New incoming mail matching this ${kind} will be silently discarded and cannot be recovered. Existing messages are not changed.${kind === "domain" ? " Only this exact domain matches, not its subdomains." : ""}`
+    ? `Matching new mail on supported receiving paths is silently discarded and cannot be recovered. Existing messages are not changed. ${mailBlockScopeNote}${kind === "domain" ? " Only this exact domain matches, not its subdomains." : ""}`
     : "Previously discarded mail cannot be recovered. Other blocks or spam controls can still apply to new mail.";
 
   useLayoutEffect(() => {

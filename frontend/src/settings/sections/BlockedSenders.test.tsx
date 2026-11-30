@@ -62,6 +62,7 @@ describe("Settings → Mail → Blocked senders", () => {
     render(view(alice));
     expect(screen.getByRole("tab", { name: "Blocked senders", selected: true })).toBeDefined();
     await screen.findByText("No blocked senders.");
+    expect(screen.getByText(/one-message Cloudflare pilot and external IMAP are not affected/)).toBeDefined();
     await userEvent.click(screen.getByText("Discarded mail by day · Last 30 days (UTC)"));
     const table = within(screen.getByRole("table"));
     expect(table.getAllByRole("row")).toHaveLength(31);
@@ -120,6 +121,7 @@ describe("Settings → Mail → Blocked senders", () => {
     await userEvent.click(add.getByRole("button", { name: "Confirm with KySignOn" }));
     const confirm = within(await screen.findByRole("dialog", { name: "Confirm it is you" }));
     expect(confirm.getByText((text) => text.startsWith(`Block address: ${address}.`))).toBeDefined();
+    expect(confirm.getByText(/one-message Cloudflare pilot and external IMAP are not affected/)).toBeDefined();
     await userEvent.click(confirm.getByRole("button", { name: "Continue to KySignOn" }));
     await screen.findByText("Sender block added.");
 

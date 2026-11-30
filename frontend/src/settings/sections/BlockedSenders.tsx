@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { isBlockValue, listMailBlocks, type BlockTarget, type MailBlockAction, type MailBlocks, type MailBlockSession } from "../../api/mailBlocks";
+import { isBlockValue, listMailBlocks, mailBlockScopeNote, type BlockTarget, type MailBlockAction, type MailBlocks, type MailBlockSession } from "../../api/mailBlocks";
 import { useAuth } from "../../auth";
 import { MailBlockDialog } from "../../components/MailBlockDialog";
 import { visible } from "../../lib/visibleText";
@@ -63,7 +63,7 @@ function SenderBlockSettings({ session }: { session: MailBlockSession }) {
       <button type="button" onClick={() => { heading.current?.focus(); reload(); }}>Reload list</button>
     </>}
     {list.state === "ready" && <>
-      <p>New incoming mail matching these addresses or exact domains is silently discarded, with no recovery. This applies to your own mailboxes, not shared mailboxes.</p>
+      <p>Matching mail is silently discarded, with no recovery. {mailBlockScopeNote}</p>
       {canChange ? <form className="config-actions mail-block-form" onSubmit={add}>
         <label>
           <div>Match</div>

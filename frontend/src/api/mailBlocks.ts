@@ -6,6 +6,8 @@ const endpoint = "/api/mail/blocks";
 const dayMs = 86_400_000;
 const blockId = /^[0-9a-f]{32}$/;
 
+export const mailBlockScopeNote = "Only personal mail received through native SMTP or continuous Cloudflare pickup is covered. The one-message Cloudflare pilot and external IMAP are not affected.";
+
 export type BlockTarget = { kind: "address" | "domain"; value: string };
 export type MailBlock = BlockTarget & { id: string };
 export type MailBlocks = { blocks: MailBlock[]; days: { date: string; count: number }[] };
