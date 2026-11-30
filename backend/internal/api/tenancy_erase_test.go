@@ -32,6 +32,12 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	blockScope := func(m orgMember) ingress.MailBlockScope {
 		return ingress.MailBlockScope{Org: m.OrgID, Account: m.ID}
 	}
+	forwarding := map[string]ingress.ForwardConfirmation{}
+	for _, m := range []orgMember{px.a, px.other, px.b} {
+		c, err := holding.RequestForwardConfirmation(ctx, m.ID, "", m.SSOSub+"@outside.test", "fixture-authority", make([]byte, 32))
+		check(px.orgFixture, err)
+		forwarding[m.ID] = c
+	}
 	for _, m := range []orgMember{px.a, px.other} {
 		const sender = "sender@blocked.test"
 		scope := blockScope(m)
@@ -71,6 +77,20 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 		blocks, days, err := holding.MailBlocks(ctx, blockScope(member))
 		if err != nil || len(blocks) != i || len(days) != 30 || days[29].Count != int64(i) {
 			t.Fatalf("member erase retained or removed the wrong sender blocks/counts: want %d, got %d/%v (%v)", i, len(blocks), days, err)
+		}
+	}
+	for _, member := range []orgMember{px.other, px.a, px.b} {
+		want := 3
+		if member.ID == px.other.ID {
+			want = 0
+		}
+		n, err := holding.ForwardOwnerRows(ctx, []string{member.ID})
+		if err != nil || n != want {
+			t.Fatalf("member erase left %d forwarding rows, want %d: %v", n, want, err)
+		}
+		_, err = holding.ForwardChallenge(ctx, forwarding[member.ID].Token)
+		if want == 0 && !errors.Is(err, ingress.ErrForwardChallenge) || want != 0 && err != nil {
+			t.Fatalf("member erase changed the wrong forwarding challenge: %v", err)
 		}
 	}
 	// The other member and org B are untouched.

@@ -145,4 +145,34 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 	if d, err := s.Get(ctx, blocked.Gateway, blocked.Delivery); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, original) {
 		t.Fatalf("revocation discarded the local obligation: %v", err)
 	}
+	queued := accept(12)
+	if _, err := s.RequestForwardConfirmation(ctx, "foreign-owner", "", "foreign@external.test", stamp, key); err != nil {
+		t.Fatal(err)
+	}
+	tables := []string{"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts"}
+	for _, table := range tables {
+		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE owner=?", owner).Scan(&left); err != nil || left == 0 {
+			t.Fatalf("no %s row to erase: %d, %v", table, left, err)
+		}
+	}
+	if err := other.PurgeForwardOwners(ctx, []string{owner, ""}); !errors.Is(err, ErrForwardDestination) {
+		t.Fatalf("purge accepted an empty owner: %v", err)
+	}
+	if rows, err := s.ForwardOwnerRows(ctx, []string{owner}); err != nil || rows == 0 {
+		t.Fatalf("invalid scope did not roll back: %d, %v", rows, err)
+	}
+	if err := other.PurgeForwardOwners(ctx, []string{owner}); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range tables {
+		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE owner=?", owner).Scan(&left); err != nil || left != 0 {
+			t.Fatalf("purged owner retained %d %s rows: %v", left, table, err)
+		}
+	}
+	if rows, err := s.ForwardOwnerRows(ctx, []string{"foreign-owner"}); err != nil || rows != 3 {
+		t.Fatalf("purge changed another owner's %d rows: %v", rows, err)
+	}
+	if d, err := s.Get(ctx, queued.Gateway, queued.Delivery); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, original) {
+		t.Fatalf("purging forwarding state discarded the local obligation: %v", err)
+	}
 }

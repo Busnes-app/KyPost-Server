@@ -327,6 +327,49 @@ func (s *Store) RemoveForwardDestination(ctx context.Context, owner, id string) 
 	return tx.Commit()
 }
 
+var forwardOwnerTables = [...]string{
+	"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts",
+}
+
+func (s *Store) PurgeForwardOwners(ctx context.Context, owners []string) error {
+	if len(owners) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, owner := range owners {
+		if !identifier(owner) {
+			return ErrForwardDestination
+		}
+		for _, table := range forwardOwnerTables {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE owner=?", owner); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ForwardOwnerRows(ctx context.Context, owners []string) (int, error) {
+	var total int
+	for _, owner := range owners {
+		if !identifier(owner) {
+			return 0, ErrForwardDestination
+		}
+		for _, table := range forwardOwnerTables {
+			var n int
+			if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM "+table+" WHERE owner=?", owner).Scan(&n); err != nil {
+				return 0, err
+			}
+			total += n
+		}
+	}
+	return total, nil
+}
+
 func forwardAudit(ctx context.Context, tx *sql.Tx, owner, destination, action string, revision, now int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_audit WHERE changed<=?`, now-90*86400); err != nil {
 		return err
