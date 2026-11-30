@@ -122,12 +122,9 @@ smtp tcp://%s {
 		data, _ := os.ReadFile(out.Name())
 		t.Fatalf("Maddy startup: %v\n%s", err, data)
 	}
-	defer client.Close()
+	_ = client.Close()
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
-	if err := client.StartTLS(&tls.Config{RootCAs: pool, ServerName: leaf.DNSNames[0], MinVersion: tls.VersionTLS12}); err != nil {
-		t.Fatal(err)
-	}
 	const from, origin, returns = "one@origin.test", "origin.test", "returns.example.test"
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -143,24 +140,11 @@ smtp tcp://%s {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Mail(returnPath); err != nil {
-		t.Fatal(err)
+	if got := mailmsg.SendForwardSMTP(ctx, address, "wrong-identity.test", pool, nil, returnPath, destination, wire); got != mailmsg.ForwardSMTPFailed {
+		t.Fatalf("relay with the wrong identity was not refused: %s", got)
 	}
-	if err := client.Rcpt(destination); err != nil {
-		t.Fatal(err)
-	}
-	writer, err := client.Data()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := writer.Write(wire); err != nil {
-		t.Fatal(err)
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Quit(); err != nil {
-		t.Fatal(err)
+	if got := mailmsg.SendForwardSMTP(ctx, address, leaf.DNSNames[0], pool, nil, returnPath, destination, wire); got != mailmsg.ForwardSMTPAccepted {
+		t.Fatalf("qualified relay attempt was not accepted: %s", got)
 	}
 	var got forwardWireReceipt
 	select {
@@ -199,6 +183,111 @@ smtp tcp://%s {
 	t.Run("feedback", func(t *testing.T) {
 		proveForwardFeedback(t, got, returns, forwardKey)
 	})
+}
+
+func TestForwardSMTPAttempts(t *testing.T) {
+	certFile, keyFile, leaf := receivingTestCertificate(t, t.TempDir())
+	certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	for _, tc := range []struct {
+		name, rcpt, final string
+		startTLS          bool
+		want              mailmsg.ForwardSMTPResult
+	}{
+		{"starttls-required", "", "", false, mailmsg.ForwardSMTPFailed},
+		{"temporary-recipient-failure", "450 wait", "", true, mailmsg.ForwardSMTPRetry},
+		{"permanent-recipient-failure", "550 refused", "", true, mailmsg.ForwardSMTPFailed},
+		{"lost-final-reply", "250 ok", "", true, mailmsg.ForwardSMTPUncertain},
+		{"negative-final-reply", "250 ok", "450 refused", true, mailmsg.ForwardSMTPFailed},
+		{"accepted-without-quit", "250 ok", "250 accepted", true, mailmsg.ForwardSMTPAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			if err := ln.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			wire := []byte("From: sender@origin.test\r\n\r\n.leading dot\r\n")
+			server := make(chan error, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					server <- err
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				server <- answerForwardSMTPAttempt(conn, certificate, tc.startTLS, tc.rcpt, tc.final, wire)
+			}()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if got := mailmsg.SendForwardSMTP(ctx, ln.Addr().String(), leaf.DNSNames[0], pool, nil, "sender@origin.test", "dest@recipient.test", wire); got != tc.want {
+				t.Errorf("SMTP outcome = %s, want %s", got, tc.want)
+			}
+			if err := <-server; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func answerForwardSMTPAttempt(conn net.Conn, cert tls.Certificate, startTLS bool, rcpt, final string, want []byte) error {
+	txt := textproto.NewConn(conn)
+	if err := txt.PrintfLine("220 relay.test"); err != nil {
+		return err
+	}
+	step := func(prefix, reply string) error {
+		line, err := txt.ReadLine()
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(line, prefix) {
+			return fmt.Errorf("unexpected SMTP command: expected %s", prefix)
+		}
+		return txt.PrintfLine("%s", reply)
+	}
+	if !startTLS {
+		if err := step("EHLO ", "250 relay.test"); err != nil {
+			return err
+		}
+		if _, err := txt.ReadLine(); err != io.EOF {
+			return fmt.Errorf("SMTP client did not close the unencrypted session")
+		}
+		return nil
+	}
+	if err := step("EHLO ", "250-relay.test\r\n250 STARTTLS"); err != nil {
+		return err
+	}
+	if err := step("STARTTLS", "220 TLS ready"); err != nil {
+		return err
+	}
+	txt = textproto.NewConn(tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}))
+	for _, exchange := range [][2]string{{"EHLO ", "250 relay.test"}, {"MAIL FROM:<sender@origin.test>", "250 ok"}, {"RCPT TO:<dest@recipient.test>", rcpt}} {
+		if err := step(exchange[0], exchange[1]); err != nil {
+			return err
+		}
+	}
+	if rcpt != "250 ok" {
+		return nil
+	}
+	if err := step("DATA", "354 continue"); err != nil {
+		return err
+	}
+	body, err := txt.ReadDotBytes()
+	if err != nil || !bytes.Equal(body, bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))) {
+		return fmt.Errorf("SMTP DATA changed: %w", err)
+	}
+	if final == "" {
+		return nil
+	}
+	return txt.PrintfLine("%s", final)
 }
 
 func proveForwardFeedback(t *testing.T, delivered forwardWireReceipt, returnDomain string, key []byte) {
