@@ -134,47 +134,47 @@ func (s *Store) saveOptionalForwards(ctx context.Context, tx *sql.Tx, gateway, d
 	return err
 }
 
-// saveForwardJobs runs only in the first-accept writer transaction. Two
-// selections per mailbox are the most that forward-all plus redirect can add.
-// If either selection cannot queue, neither queues for that mailbox.
+// saveForwardJobs runs only in the first-accept writer transaction. Only
+// forward-all has a pre-DATA witness; redirects need their own rule revision.
 func (s *Store) saveForwardJobs(ctx context.Context, tx *sql.Tx, gateway, delivery string, bound map[string]bool, jobs []ForwardJob) error {
 	byMailbox := map[string][]ForwardJob{}
 	for _, job := range jobs {
-		scope := job.scope
-		if scope.Org != "" || scope.Gateway != gateway || scope.Delivery != delivery || !bound[scope.Mailbox] {
-			continue
+		k := job.scope
+		if k.Org == "" && k.Gateway == gateway && k.Delivery == delivery && k.Mailbox == k.Owner && bound[k.Mailbox] {
+			byMailbox[k.Mailbox] = append(byMailbox[k.Mailbox], job)
 		}
-		byMailbox[scope.Mailbox] = append(byMailbox[scope.Mailbox], job)
 	}
 	for _, group := range byMailbox {
-		first := group[0].scope
-		if len(group) > 2 || len(group) == 2 && (group[1].scope.Destination == first.Destination ||
-			group[1].scope.Cell != first.Cell || group[1].scope.Owner != first.Owner || group[1].scope.Revision != first.Revision) {
+		if len(group) != 1 {
 			continue
 		}
-		var size int64
-		valid := true
-		for _, job := range group {
-			n := int64(len(job.payload))
-			if n < 29 || n > s.limits.MessageBytes+28 {
-				valid = false
-				break
-			}
-			size += n
-		}
-		if !valid {
+		job := group[0]
+		k, size := job.scope, int64(len(job.payload))
+		if size < 29 || size > s.limits.MessageBytes+28 {
 			continue
+		}
+		var expires int64
+		err := tx.QueryRowContext(ctx, `SELECT w.expires FROM forward_arrivals w
+		  JOIN forward_settings s ON s.owner=w.owner AND s.revision=w.revision AND s.destination=w.destination
+		  JOIN forward_destinations a ON a.owner=s.owner AND a.id=s.destination AND a.revision=s.dest_revision AND a.authority=w.authority
+		  WHERE w.gateway=? AND w.id=? AND w.owner=? AND w.destination=? AND w.revision=? AND s.enabled=1
+		    AND w.expires>unixepoch() AND a.verified_until>unixepoch()`, k.Gateway, k.Delivery, k.Owner, k.Destination, k.Revision).Scan(&expires)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
 		}
 		var ownerN, ownerBytes, queueN, queueBytes int64
-		err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(SUM(length(payload)),0),
+		err = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(SUM(length(payload)),0),
 		  count(CASE WHEN owner=? THEN 1 END),
 		  COALESCE(SUM(CASE WHEN owner=? THEN length(payload) ELSE 0 END),0) FROM forward_jobs`,
-			first.Owner, first.Owner).Scan(&queueN, &queueBytes, &ownerN, &ownerBytes)
+			k.Owner, k.Owner).Scan(&queueN, &queueBytes, &ownerN, &ownerBytes)
 		if err != nil {
 			return err
 		}
 		// In single mode the whole install also counts as one org.
-		if ownerN+int64(len(group)) > 8 || ownerBytes+size > 50<<20 || queueN+int64(len(group)) > 40 || queueBytes+size > 250<<20 {
+		if ownerN >= 8 || ownerBytes+size > 50<<20 || queueN >= 40 || queueBytes+size > 250<<20 {
 			continue
 		}
 		if err = s.admitPayload(ctx, tx, size); errors.Is(err, ErrCapacity) {
@@ -182,12 +182,9 @@ func (s *Store) saveForwardJobs(ctx context.Context, tx *sql.Tx, gateway, delive
 		} else if err != nil {
 			return err
 		}
-		for _, job := range group {
-			k := job.scope
-			if _, err := tx.ExecContext(ctx, `INSERT INTO forward_jobs(gateway,delivery,mailbox,destination,cell,org,owner,revision,expires,payload)
-			  VALUES (?,?,?,?,?,?,?,?,unixepoch()+900,?)`, k.Gateway, k.Delivery, k.Mailbox, k.Destination, k.Cell, k.Org, k.Owner, k.Revision, job.payload); err != nil {
-				return err
-			}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO forward_jobs(gateway,delivery,mailbox,destination,cell,org,owner,revision,expires,payload)
+		  VALUES (?,?,?,?,?,?,?,?,?,?)`, k.Gateway, k.Delivery, k.Mailbox, k.Destination, k.Cell, k.Org, k.Owner, k.Revision, expires, job.payload); err != nil {
+			return err
 		}
 	}
 	return nil

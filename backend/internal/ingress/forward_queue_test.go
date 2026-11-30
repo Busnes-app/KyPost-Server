@@ -21,6 +21,7 @@ func TestForwardQueueEncryptedFirstAccept(t *testing.T) {
 	raw := []byte("From: " + sender + "\r\n\r\nOriginal local bytes.\r\n")
 	forward := []byte("From: " + sender + "\r\n\r\n" + marker + "\r\n")
 	key := bytes.Repeat([]byte{91}, 32)
+	target := activateTestForward(t, s, "alice", "target@external.test", "current-authority", key).DestinationID
 	if err := s.SetRoute(ctx, proofRoute(recipient, "alice", 1)); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +31,7 @@ func TestForwardQueueEncryptedFirstAccept(t *testing.T) {
 	}
 	prepare := func(gateway, id, destination string) ForwardJob {
 		t.Helper()
-		job, err := SealForwardJob(ForwardScope{Cell: "install", Owner: "account-a", Mailbox: "alice", Gateway: gateway, Delivery: id, Destination: destination, Revision: 7}, key, forward)
+		job, err := SealForwardJob(ForwardScope{Cell: "install", Owner: "alice", Mailbox: "alice", Gateway: gateway, Delivery: id, Destination: destination, Revision: 1}, key, forward)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -46,7 +47,13 @@ func TestForwardQueueEncryptedFirstAccept(t *testing.T) {
 	}
 	accept := func(gateway, id string, verdict ScanVerdict, jobs ...ForwardJob) {
 		t.Helper()
-		if err := s.Bind(ctx, gateway, id, sender, recipient); err != nil {
+		var err error
+		if gateway == LocalSMTPGateway {
+			err = s.BindNativeSMTP(ctx, id, sender, recipient, "alice")
+		} else {
+			err = s.Bind(ctx, gateway, id, sender, recipient)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		if err := s.AcceptSettling(ctx, gateway, id, sender, raw, nil, nil, nil, verdict, jobs...); err != nil {
@@ -54,7 +61,7 @@ func TestForwardQueueEncryptedFirstAccept(t *testing.T) {
 		}
 	}
 	const gateway = LocalSMTPGateway
-	job := prepare(gateway, "first", "target-a")
+	job := prepare(gateway, "first", target)
 	accept(gateway, "first", ScanClean, job)
 	accept(gateway, "first", ScanClean, prepare(gateway, "first", "added-after-replay"))
 	if n := count("first"); n != 1 {
@@ -62,10 +69,10 @@ func TestForwardQueueEncryptedFirstAccept(t *testing.T) {
 	}
 	var ciphertext []byte
 	var ttl int64
-	if err := s.db.QueryRowContext(ctx, `SELECT payload,expires-unixepoch() FROM forward_jobs WHERE gateway=? AND delivery=? AND mailbox=? AND destination=?`, gateway, "first", "alice", "target-a").Scan(&ciphertext, &ttl); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT payload,expires-unixepoch() FROM forward_jobs WHERE gateway=? AND delivery=? AND mailbox=? AND destination=?`, gateway, "first", "alice", target).Scan(&ciphertext, &ttl); err != nil {
 		t.Fatal(err)
 	}
-	if ttl < 890 || ttl > 900 || bytes.Contains(ciphertext, []byte(marker)) {
+	if ttl < 870 || ttl > 900 || bytes.Contains(ciphertext, []byte(marker)) {
 		t.Fatal("job is not an expiring ciphertext")
 	}
 	if !s.postgres {
@@ -98,26 +105,26 @@ func TestForwardQueueEncryptedFirstAccept(t *testing.T) {
 			t.Fatalf("ciphertext opened under a changed scope: %+v", other)
 		}
 	}
-	accept(gateway, "no-verdict", ScanUnknown, prepare(gateway, "no-verdict", "target-a"))
-	accept(gateway, "no-verdict", ScanClean, prepare(gateway, "no-verdict", "target-a"))
-	accept("other", "other-gateway", ScanClean, prepare("other", "other-gateway", "target-a"))
+	accept(gateway, "no-verdict", ScanUnknown, prepare(gateway, "no-verdict", target))
+	accept(gateway, "no-verdict", ScanClean, prepare(gateway, "no-verdict", target))
+	accept("other", "other-gateway", ScanClean, prepare("other", "other-gateway", target))
 	for _, id := range []string{"no-verdict", "other-gateway"} {
 		if n := count(id); n != 0 {
 			t.Fatalf("ineligible receipt %q has %d jobs", id, n)
 		}
 	}
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 7; i++ {
 		id := fmt.Sprintf("member-fill-%d", i)
-		accept(gateway, id, ScanClean, prepare(gateway, id, "target-a"))
+		accept(gateway, id, ScanClean, prepare(gateway, id, target))
 		if n := count(id); n != 1 {
 			t.Fatalf("allowed receipt %q has %d jobs", id, n)
 		}
 	}
-	accept(gateway, "both-or-neither", ScanClean, prepare(gateway, "both-or-neither", "target-a"), prepare(gateway, "both-or-neither", "target-b"))
-	if n := count("both-or-neither"); n != 0 {
-		t.Fatalf("partially queued a two-destination plan: %d jobs", n)
+	accept(gateway, "full-owner", ScanClean, prepare(gateway, "full-owner", target))
+	if n := count("full-owner"); n != 0 {
+		t.Fatalf("over-budget receipt gained %d jobs", n)
 	}
-	if d, err := s.Get(ctx, gateway, "both-or-neither"); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, raw) {
+	if d, err := s.Get(ctx, gateway, "full-owner"); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, raw) {
 		t.Fatalf("over-budget forwarding lost the normal local fallback: %v", err)
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE forward_jobs SET expires=unixepoch() WHERE delivery='first'`); err != nil {
@@ -131,14 +138,14 @@ func TestForwardQueueEncryptedFirstAccept(t *testing.T) {
 	}
 
 	fault := pick(s.postgres,
-		`CREATE TRIGGER fail_queue BEFORE INSERT ON forward_jobs WHEN NEW.destination='target-error' BEGIN SELECT RAISE(ABORT,'queue unavailable'); END`,
-		`ALTER TABLE forward_jobs ADD CONSTRAINT fail_queue CHECK(destination<>'target-error')`)
+		`CREATE TRIGGER fail_queue BEFORE INSERT ON forward_jobs WHEN NEW.delivery='with-fault' BEGIN SELECT RAISE(ABORT,'queue unavailable'); END`,
+		`ALTER TABLE forward_jobs ADD CONSTRAINT fail_queue CHECK(delivery<>'with-fault')`)
 	if _, err := s.db.ExecContext(ctx, fault); err != nil {
 		t.Fatal(err)
 	}
-	accept(gateway, "with-fault", ScanClean, prepare(gateway, "with-fault", "target-a"), prepare(gateway, "with-fault", "target-error"))
+	accept(gateway, "with-fault", ScanClean, prepare(gateway, "with-fault", target))
 	if n := count("with-fault"); n != 0 {
-		t.Fatalf("queue failure committed part of the group: %d jobs", n)
+		t.Fatalf("queue failure left ciphertext behind: %d jobs", n)
 	}
 	if d, err := s.Get(ctx, gateway, "with-fault"); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, raw) {
 		t.Fatalf("a queue write fault lost the original receipt: %v", err)

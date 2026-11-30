@@ -114,8 +114,20 @@ func TestForwardAttemptRequiresFirstRCPTConsent(t *testing.T) {
 			if err := other.AcceptSettling(ctx, LocalSMTPGateway, id, sender, original, nil, nil, nil, ScanClean, job); err != nil {
 				t.Fatal(err)
 			}
+			eligible := c.change == "" && !c.bindBeforeConsent
+			if !eligible {
+				var queued bool
+				if err := other.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM forward_jobs)`).Scan(&queued); err != nil || queued {
+					t.Fatalf("staged ciphertext without valid first-RCPT consent: %v", err)
+				}
+				// Verify durable begin also refuses a stale row independently of acceptance.
+				if _, err := other.db.ExecContext(ctx, `INSERT INTO forward_jobs(gateway,delivery,mailbox,destination,cell,org,owner,revision,expires,payload)
+				  VALUES (?,?,?,?,?,'',?,?,unixepoch()+900,?)`, scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, owner, scope.Revision, job.payload); err != nil {
+					t.Fatal(err)
+				}
+			}
 			raw, err := s.BeginForwardAttempt(ctx, scope, stamp, path, key)
-			if c.change == "" && !c.bindBeforeConsent {
+			if eligible {
 				if err != nil || !bytes.Equal(raw, payload) {
 					t.Fatalf("current RCPT consent did not authorize the matching payload: %v", err)
 				}
