@@ -43,8 +43,8 @@ type CaptchaConfig = {
 };
 
 export function LoginPage(props: LoginPageProps) {
-  if (props.mode === "password" || props.auth.mustChangePassword) return <PasswordLogin {...props} />;
-  if (props.auth.authenticated) return <Navigate to="/read" replace />;
+  if (props.mode === "password") return <PasswordLogin {...props} />;
+  if (props.auth.authenticated && !props.auth.mustChangePassword) return <Navigate to="/read" replace />;
   return <SignInEntry {...props} />;
 }
 
@@ -151,6 +151,12 @@ function SignInEntry(props: LoginPageProps) {
     setStep({ kind: "password", username: email.trim(), manualSSO: false });
   }
 
+  if (step.kind === "password") {
+    return <PasswordLogin {...props} initialUsername={step.username} manualSSOReturn={step.manualSSO ? returnTo : undefined} />;
+  }
+  if (!hosted && (props.auth.mustChangePassword || (config.kind === "ready" && !config.enabled))) {
+    return <PasswordLogin {...props} />;
+  }
   if (config.kind === "loading" || (hosted && !ssoError && !signedOut)) {
     return <main className="ky-auth"><p className="ky-auth-body" role="status">{hosted ? "Opening single sign-on…" : "Checking sign-in…"}</p></main>;
   }
@@ -181,10 +187,6 @@ function SignInEntry(props: LoginPageProps) {
         {error ? <p className="auth-status" role="alert">{error}</p> : null}
       </LoginFrame>
     );
-  }
-  if (!config.enabled) return <PasswordLogin {...props} />;
-  if (step.kind === "password") {
-    return <PasswordLogin {...props} initialUsername={step.username} manualSSOReturn={step.manualSSO ? returnTo : undefined} />;
   }
   if (step.kind === "sso") {
     return (

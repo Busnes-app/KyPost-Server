@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -179,8 +180,14 @@ it("shows only one status region when a login that requires a password change is
   // finishSignIn) stayed on screen underneath the form's own validation
   // status, producing two simultaneous role="status" regions.
   stubFetch(jsonResponse(200, { ok: true, mustChangePassword: true }));
+  function FirstSignIn() {
+    const [session, setSession] = useState(auth);
+    return <LoginPage auth={session} onAuthChanged={() => {
+      setSession({ authenticated: true, username: "alice", mustChangePassword: true });
+    }} />;
+  }
   const user = userEvent.setup();
-  renderLoginPage();
+  render(<MemoryRouter initialEntries={["/login"]}><FirstSignIn /></MemoryRouter>);
 
   await submit(user);
 
