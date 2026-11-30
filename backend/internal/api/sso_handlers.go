@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -65,6 +66,11 @@ func (s *Server) handleSSOConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.multiTenant() {
 		view["hosted"] = true
+	} else if settings.Enabled && r.URL.Query().Get("browser") == "1" {
+		if s.ssoRateLimited(w, r) {
+			return
+		}
+		view["domainRouting"] = len(s.ssoLoginDomains(r.Context(), settings)) > 0
 	}
 	writeJSON(w, http.StatusOK, view)
 }
@@ -291,6 +297,7 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		returnTo, loginHint = req.ReturnTo, req.LoginHint
 	}
 	hosted := s.multiTenant()
+	var loopMarker string
 	if post || query.Has("returnTo") {
 		if !validSSOReturn(returnTo) {
 			if !post {
@@ -302,17 +309,26 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		if !post {
 			w = ssoBrowserWriter(w, r, returnTo)
 		}
-		if hosted && !post {
-			if _, err := r.Cookie(ssoRecentCookie); err == nil {
-				http.Error(w, "sign-in already attempted", http.StatusConflict)
+		if hosted {
+			if loginHint != "" {
+				http.Error(w, "invalid login hint", http.StatusBadRequest)
 				return
 			}
+			key, now := s.ssoLoopKey(), time.Now()
+			var marker string
+			if cookie, err := r.Cookie(ssoRecentCookie); err == nil {
+				marker = cookie.Value
+				if marker == "" {
+					marker = "invalid"
+				}
+			}
+			if !post && !ssoroute.ShouldAutoRedirect(key, marker, now, false) {
+				http.Error(w, "automatic sign-in stopped", http.StatusConflict)
+				return
+			}
+			loopMarker, _ = ssoroute.NewLoopMarker(key, now)
 		}
 		mode = ssoBrowserMode + base64.RawURLEncoding.EncodeToString([]byte(returnTo))
-		if loginHint != "" && (hosted || !validSSOEmail(loginHint)) {
-			http.Error(w, "invalid login hint", http.StatusBadRequest)
-			return
-		}
 	}
 
 	settings := s.ssoStore.Load()
@@ -342,8 +358,8 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return // startSSOFlow wrote the response
 	}
 	s.ssoStates.add(state, time.Now())
-	if hosted && mode != "" {
-		setRecentSSORedirect(w, r)
+	if loopMarker != "" {
+		writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
 	}
 	if post {
 		writeJSON(w, http.StatusOK, map[string]string{"authorizeUrl": authorizeURL})
@@ -483,7 +499,14 @@ func (s *Server) startSSOFlow(w http.ResponseWriter, r *http.Request, settings s
 		MaxAge:   300, // 5 minutes
 	})
 
-	return provider.AuthCodeURL(state, nonce, challenge, freshLogin, loginHint), state, true
+	authorizeURL = provider.AuthCodeURL(state, nonce, challenge, freshLogin)
+	if loginHint != "" {
+		// Omit an invalid hint or one the shared policy won't send to this provider.
+		if withHint, err := ssoroute.WithLoginHint(authorizeURL, loginHint); err == nil {
+			authorizeURL = withHint
+		}
+	}
+	return authorizeURL, state, true
 }
 
 // handleSSOCallback processes the authorization code callback from the OIDC IdP.
@@ -694,7 +717,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if browser && s.multiTenant() {
-		setRecentSSORedirect(w, r)
+		writeSSOLoopCookie(w, "", -1)
 	}
 	if exportOnly {
 		http.Redirect(w, r, exportOnlyLanding, http.StatusFound)

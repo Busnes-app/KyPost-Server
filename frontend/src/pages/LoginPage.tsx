@@ -53,7 +53,7 @@ const ssoStart = "/api/auth/oidc/login";
 type SignInConfig =
   | { kind: "loading" }
   | { kind: "unavailable" }
-  | { kind: "ready"; hosted: boolean; enabled: boolean };
+  | { kind: "ready"; hosted: boolean; enabled: boolean; domainRouting: boolean };
 
 type SignInStep =
   | { kind: "email" }
@@ -81,14 +81,19 @@ function SignInEntry(props: LoginPageProps) {
 
   useEffect(() => {
     let cancelled = false;
-    getJSON<unknown>("/api/auth/sso-config")
+    getJSON<unknown>("/api/auth/sso-config?browser=1")
       .then((value) => {
         if (cancelled) return;
         if (!value || typeof value !== "object" || !("enabled" in value) || typeof value.enabled !== "boolean") {
           setConfig({ kind: "unavailable" });
           return;
         }
-        setConfig({ kind: "ready", enabled: value.enabled, hosted: "hosted" in value && value.hosted === true });
+        setConfig({
+          kind: "ready",
+          enabled: value.enabled,
+          hosted: "hosted" in value && value.hosted === true,
+          domainRouting: "domainRouting" in value && value.domainRouting === true,
+        });
       })
       .catch(() => { if (!cancelled) setConfig({ kind: "unavailable" }); });
     return () => { cancelled = true; };
@@ -187,6 +192,9 @@ function SignInEntry(props: LoginPageProps) {
         {error ? <p className="auth-status" role="alert">{error}</p> : null}
       </LoginFrame>
     );
+  }
+  if (!config.domainRouting) {
+    return <PasswordLogin {...props} manualSSOReturn={returnTo} />;
   }
   if (step.kind === "sso") {
     return (

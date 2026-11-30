@@ -67,7 +67,7 @@ function stubFetch(loginResponse: Response) {
     "fetch",
     vi.fn((input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/sso-config") return Promise.resolve(jsonResponse(200, { enabled: false }));
+      if (url === "/api/auth/sso-config?browser=1") return Promise.resolve(jsonResponse(200, { enabled: false }));
       if (url === "/api/auth/password") {
         return Promise.resolve(jsonResponse(200, { pgpRevision: 0, protection: "", wrappedPrivateKey: "", mustChangePassword: true }));
       }
@@ -211,7 +211,7 @@ it("redeems an approved push challenge with the login response's finishSecret", 
     "fetch",
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/sso-config") return Promise.resolve(jsonResponse(200, { enabled: false }));
+      if (url === "/api/auth/sso-config?browser=1") return Promise.resolve(jsonResponse(200, { enabled: false }));
       if (url.startsWith("/api/auth/captcha-config")) {
         return Promise.resolve(jsonResponse(404, { error: "not found" }));
       }
@@ -257,7 +257,7 @@ it("signs in with the derived secret only, never the typed password", async () =
     "fetch",
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/sso-config") return Promise.resolve(jsonResponse(200, { enabled: false }));
+      if (url === "/api/auth/sso-config?browser=1") return Promise.resolve(jsonResponse(200, { enabled: false }));
       if (url.startsWith("/api/auth/login-params")) {
         return Promise.resolve(jsonResponse(200, LOGIN_PARAMS));
       }
@@ -281,11 +281,11 @@ it("signs in with the derived secret only, never the typed password", async () =
 });
 
 describe("browser SSO sign-in", () => {
-  function setupSSO({ hosted = false, method = "sso", manualSSO = false } = {}) {
+  function setupSSO({ hosted = false, domainRouting = true, method = "sso", manualSSO = false } = {}) {
     const replace = vi.fn();
     vi.stubGlobal("location", { ...window.location, replace });
     const fetchStub = vi.fn(async (url: string, _init?: RequestInit) => {
-      if (url === "/api/auth/sso-config") return jsonResponse(200, { enabled: true, hosted });
+      if (url === "/api/auth/sso-config?browser=1") return jsonResponse(200, { enabled: true, hosted, domainRouting });
       if (url === "/api/auth/login-route") return jsonResponse(200, { method, manualSSO });
       if (url === "/api/auth/oidc/login") return jsonResponse(200, { authorizeUrl: "https://identity.example.test/authorize" });
       if (url.startsWith("/api/auth/login-params")) return jsonResponse(200, LOGIN_PARAMS);
@@ -316,7 +316,7 @@ describe("browser SSO sign-in", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
-    expect(fetchStub.mock.calls.map(([path]) => path)).toEqual(["/api/auth/sso-config"]);
+    expect(fetchStub.mock.calls.map(([path]) => path)).toEqual(["/api/auth/sso-config?browser=1"]);
   });
 
   it.each([
@@ -371,7 +371,17 @@ describe("browser SSO sign-in", () => {
     expect(replace).not.toHaveBeenCalled();
   });
 
-  it("keeps the manual sign-on link for a generic OIDC issuer", async () => {
+  it("starts with password and SSO when there is no suite domain policy", async () => {
+    const { fetchStub } = setupSSO({ domainRouting: false });
+    renderLoginPage();
+    expect(await screen.findByLabelText("Password")).toBeTruthy();
+    expect(screen.queryByLabelText("Email address")).toBeNull();
+    const link = screen.getByRole("link", { name: "Continue with single sign-on" });
+    expect(link.getAttribute("href")).toBe("/api/auth/oidc/login?returnTo=%2Fread");
+    expect(fetchStub.mock.calls.some(([path]) => path === "/api/auth/login-route")).toBe(false);
+  });
+
+  it("keeps the manual sign-on link when the domain list disappears after page load", async () => {
     setupSSO({ method: "password", manualSSO: true });
     renderLoginPage();
     await enterEmail();

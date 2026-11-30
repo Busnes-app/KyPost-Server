@@ -1,29 +1,39 @@
 package api
 
 import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"net/mail"
 	"net/url"
 	"path"
-	"slices"
 	"strings"
+	"time"
 
+	"github.com/Busnes-app/ky-primitives/ssoroute"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
 const (
 	ssoBrowserMode  = "web:"
-	ssoRecentCookie = "kypost_sso_recent"
+	ssoRecentCookie = "__Host-kypost_sso_recent"
 )
 
-func validSSOEmail(email string) bool {
-	if len(email) > 254 {
-		return false
+func (s *Server) ssoLoginDomains(ctx context.Context, settings sso.SSOSettings) []string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if !settings.KySignOn {
+		if ok, _ := s.detectKySignOn(ctx, settings); !ok {
+			return nil
+		}
 	}
-	address, err := mail.ParseAddress(email)
-	return err == nil && address.Address == email
+	domains, err := settings.SuiteEmailDomains(ctx)
+	if err != nil {
+		return nil
+	}
+	return domains
 }
 
 func (s *Server) handleSSOLoginRoute(w http.ResponseWriter, r *http.Request) {
@@ -43,55 +53,41 @@ func (s *Server) handleSSOLoginRoute(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
-	email := strings.TrimSpace(req.Email)
-	if !validSSOEmail(email) {
-		http.Error(w, "enter a valid email address", http.StatusBadRequest)
-		return
-	}
-
-	// Older settings may not have a recorded provider capability. Generic OIDC
-	// still supports manual SSO, but does not supply a suite domain policy.
-	kySignOn := settings.KySignOn
-	if !kySignOn {
-		var err error
-		kySignOn, err = s.detectKySignOn(r.Context(), settings)
-		if err != nil {
-			writeUnavailable(w)
-			return
-		}
-	}
+	domains := s.ssoLoginDomains(r.Context(), settings)
 	method := "password"
-	if kySignOn {
-		domains, err := settings.SuiteEmailDomains(r.Context())
-		if err != nil {
-			writeUnavailable(w)
-			return
-		}
-		if slices.Contains(domains, sso.AddressDomain(email)) {
-			method = "sso"
-		}
+	if ssoroute.Decide(strings.TrimSpace(req.Email), domains) == ssoroute.SSO {
+		method = "sso"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"method": method, "manualSSO": !kySignOn})
+	writeJSON(w, http.StatusOK, map[string]any{"method": method, "manualSSO": len(domains) == 0})
 }
 
 func validSSOReturn(raw string) bool {
-	if len(raw) > 1536 || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.ContainsAny(raw, "\\\t\r\n") {
+	if _, ok := ssoroute.SafeReturnPath(raw); !ok {
 		return false
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host != "" || u.IsAbs() || strings.HasPrefix(u.Path, "//") || strings.ContainsAny(u.Path, "\\\x00\t\r\n") {
+	if err != nil {
 		return false
 	}
-	// An auth endpoint is not a landing page: it could re-enter OIDC even
-	// after a successful sign-in. Check the normalized, decoded path.
+	// Auth endpoints can re-enter OIDC even after successful sign-in.
 	p := strings.ToLower(path.Clean(u.Path)) + "/"
 	return !strings.HasPrefix(p, "/login/") && !strings.HasPrefix(p, "/api/") && !strings.HasPrefix(p, "/auth/")
 }
 
-func setRecentSSORedirect(w http.ResponseWriter, r *http.Request) {
+func (s *Server) ssoLoopKey() []byte {
+	if s.pairingSecret == "" {
+		return nil
+	}
+	// Derive a separate purpose key from the installation secret shared by replicas.
+	mac := hmac.New(sha256.New, []byte(s.pairingSecret))
+	_, _ = mac.Write([]byte("kypost:sso-loop:v1"))
+	return mac.Sum(nil)
+}
+
+func writeSSOLoopCookie(w http.ResponseWriter, marker string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
-		Name: ssoRecentCookie, Value: "1", Path: "/api/auth/oidc/login", MaxAge: 30,
-		HttpOnly: true, Secure: isRequestSecure(r), SameSite: http.SameSiteLaxMode,
+		Name: ssoRecentCookie, Value: marker, Path: "/", MaxAge: maxAge,
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
 	})
 }
 
@@ -121,6 +117,8 @@ type ssoBrowserResponse struct {
 	returnTo string
 	failed   bool
 }
+
+func (w *ssoBrowserResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *ssoBrowserResponse) WriteHeader(status int) {
 	if status < http.StatusBadRequest {
