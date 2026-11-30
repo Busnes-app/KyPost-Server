@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 )
 
@@ -425,4 +427,57 @@ func TestDeactivateRoutesNeverLowersOrReactivates(t *testing.T) {
 
 func (s *Store) Release(ctx context.Context, gateway, id string, resolve func(mailbox.Owner) (*mailbox.Store, error)) error {
 	return s.deliver(ctx, gateway, id, true, false, "INBOX", resolve, nil, nil)
+}
+
+func TestDeliverySettlementAndReadWriterScopes(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "holding"), proofLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetRoute(ctx, proofRoute("user@example.test", "user", 1)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"first", "second"} {
+		if err := s.Bind(ctx, "g", id, "", "user@example.test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Accept(ctx, "g", id, "", strings.NewReader("From: sender@example.test\r\n\r\nbody\r\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.IngressDelivery.Key("g", "first")), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	other, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	claimed, err := s.Claim(other, "g", "second", time.Minute)
+	if err != nil {
+		t.Fatalf("independent claim queued: %v", err)
+	}
+	if err := s.Acknowledge(other, "g", "second", claimed.Lease, claimed.Digest); err != nil {
+		t.Fatalf("independent acknowledgement queued: %v", err)
+	}
+	same, end := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer end()
+	if _, err := s.Claim(same, "g", "first", time.Minute); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("same delivery's claim did not wait: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	global, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer global.Rollback()
+	read, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if got, err := s.Get(read, "g", "second"); err != nil || got.State != "archived" {
+		t.Fatalf("archived read crossed the writer gate: state=%q err=%v", got.State, err)
+	}
 }

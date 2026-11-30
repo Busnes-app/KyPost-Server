@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -51,7 +52,7 @@ func (s *Store) AddScheduledSend(ctx context.Context, r ScheduledSend, limit int
 		return err
 	}
 	r.CreatedAt = created.Unix()
-	res, err := s.db.ExecContext(ctx, dbbackend.SQL(`INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,sealed,summary,created_at)
+	res, err := s.db.ExecContext(pgdialect.ScopedWrite(ctx, pgdialect.ScheduledUser.Key(r.UserID)), dbbackend.SQL(`INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,sealed,summary,created_at)
 		SELECT ?1,?2,?3,?4,'scheduled',?5,?6,?7 FROM (SELECT count(*) AS n, coalesce(sum(length(sealed)),0) AS bytes
 			FROM scheduled_sends WHERE user_id=?2 AND status IN ('scheduled','sending','returning'))
 		WHERE n < ?8 AND bytes + coalesce(length(?5),0) <= ?9`,

@@ -1,0 +1,61 @@
+package pgdialect
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"slices"
+	"strings"
+)
+
+// WriteScope separates invariants that use the same identifiers. SES takes a
+// message key before an account key because the mapping supplies the account.
+type WriteScope uint8
+
+// Append scopes without renumbering: replicas can run different versions.
+const (
+	SendOrg WriteScope = iota + 1
+	SessionUser
+	SESMessage
+	SESAccount
+	IngressDelivery
+	ScheduledUser
+)
+
+// WriteKey uses PostgreSQL's two-int key space, disjoint from LockKeys.
+type WriteKey uint64
+
+func (scope WriteScope) Key(parts ...string) WriteKey {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return WriteKey(uint64(scope)<<56 | binary.BigEndian.Uint64(sum[:8])&((1<<56)-1))
+}
+
+func (k WriteKey) args() (int32, int32) { return int32(k >> 32), int32(k) }
+
+type writeKeysKey struct{}
+type atomicWriteKey struct{}
+
+// ScopedWrite selects the keys for one BeginTx or standalone statement.
+// Pass the returned context only to that call, never to nested store work.
+// Empty keys keep the exclusive schema writer. SQLite ignores this policy.
+func ScopedWrite(ctx context.Context, keys ...WriteKey) context.Context {
+	keys = slices.Clone(keys)
+	slices.Sort(keys)
+	return context.WithValue(ctx, writeKeysKey{}, slices.Compact(keys))
+}
+
+// LockWriteKey adds a higher-ranked key to an already scoped PostgreSQL
+// transaction, before touching any rows that key protects.
+func LockWriteKey(ctx context.Context, tx *sql.Tx, key WriteKey) error {
+	hi, lo := key.args()
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?::int,?::int)`, hi, lo)
+	return err
+}
+
+// AtomicWrite selects a standalone statement whose SQL enforces its invariant
+// without coordinating with any schema-wide transaction. The borrow uses only
+// the store's schema (no public fallback) and READ COMMITTED.
+func AtomicWrite(ctx context.Context) context.Context {
+	return context.WithValue(ctx, atomicWriteKey{}, true)
+}

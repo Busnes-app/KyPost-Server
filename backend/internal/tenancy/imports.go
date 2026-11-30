@@ -7,12 +7,13 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // Receiving import in multi mode (RX R8): one obligation per bound mailbox, done when the
 // mailbox holds the receipt or its binding is in retired_bindings, and one worker per
-// mailbox at a time under an import_leases row. Every write is one statement, which the
-// store's single writer serializes, so two workers cannot both take a free lease.
+// mailbox at a time under an import_leases row. The owner and expiry predicates are
+// checked under the row lock; competing workers cannot both take a free lease.
 
 // ImportLease is how long a taken or renewed lease lasts.
 const ImportLease = 60 * time.Second
@@ -24,7 +25,7 @@ func TakeImportLease(ctx context.Context, db *sql.DB, mailbox, holder string) (b
 	if db == nil || mailbox == "" || holder == "" {
 		return false, ErrOrgMismatch
 	}
-	res, err := db.ExecContext(ctx, `INSERT INTO import_leases(mailbox, holder, lease_until) VALUES(?, ?, unixepoch() + ?)
+	res, err := db.ExecContext(pgdialect.AtomicWrite(ctx), `INSERT INTO import_leases(mailbox, holder, lease_until) VALUES(?, ?, unixepoch() + ?)
  ON CONFLICT(mailbox) DO UPDATE SET holder = excluded.holder, lease_until = excluded.lease_until
  WHERE import_leases.lease_until <= unixepoch() OR import_leases.holder = excluded.holder`,
 		mailbox, holder, int64(ImportLease/time.Second))
@@ -37,7 +38,7 @@ func TakeImportLease(ctx context.Context, db *sql.DB, mailbox, holder string) (b
 
 // ReleaseImportLease gives up holder's lease on mailbox. Another holder's is kept.
 func ReleaseImportLease(ctx context.Context, db *sql.DB, mailbox, holder string) error {
-	_, err := db.ExecContext(ctx, `DELETE FROM import_leases WHERE mailbox = ? AND holder = ?`, mailbox, holder)
+	_, err := db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM import_leases WHERE mailbox = ? AND holder = ?`, mailbox, holder)
 	return err
 }
 

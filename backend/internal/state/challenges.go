@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // One-time authority shared by PostgreSQL replicas (auth_challenges): MFA login challenges,
@@ -29,7 +31,7 @@ func (s *Store) Challenge(ctx context.Context, key string) (data []byte, ok bool
 
 // SwapChallenge replaces a live row's data if it still holds old.
 func (s *Store) SwapChallenge(ctx context.Context, key string, old, data []byte) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE auth_challenges SET data = ? WHERE key = ? AND data = ? AND expires_at > `+nowMillis(), data, key, old)
+	res, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE auth_challenges SET data = ? WHERE key = ? AND data = ? AND expires_at > `+nowMillis(), data, key, old)
 	return oneRow(res, err)
 }
 
@@ -37,16 +39,16 @@ func (s *Store) SwapChallenge(ctx context.Context, key string, old, data []byte)
 // reports whether this call deleted it.
 func (s *Store) TakeChallenge(ctx context.Context, key string, old []byte) (bool, error) {
 	if old == nil {
-		res, err := s.db.ExecContext(ctx, `DELETE FROM auth_challenges WHERE key = ? AND expires_at > `+nowMillis(), key)
+		res, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM auth_challenges WHERE key = ? AND expires_at > `+nowMillis(), key)
 		return oneRow(res, err)
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_challenges WHERE key = ? AND data = ? AND expires_at > `+nowMillis(), key, old)
+	res, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM auth_challenges WHERE key = ? AND data = ? AND expires_at > `+nowMillis(), key, old)
 	return oneRow(res, err)
 }
 
 // DropChallenge deletes a row, live or not.
 func (s *Store) DropChallenge(ctx context.Context, key string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_challenges WHERE key = ?`, key)
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM auth_challenges WHERE key = ?`, key)
 	return err
 }
 
@@ -71,7 +73,7 @@ func (s *Store) UserChallenges(ctx context.Context, prefix, userID string) (map[
 
 // DropUserChallenges deletes every row of userID whose key starts with prefix.
 func (s *Store) DropUserChallenges(ctx context.Context, prefix, userID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_challenges WHERE user_id = ? AND substr(key, 1, ?) = ?`, userID, len(prefix), prefix)
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM auth_challenges WHERE user_id = ? AND substr(key, 1, ?) = ?`, userID, len(prefix), prefix)
 	return err
 }
 

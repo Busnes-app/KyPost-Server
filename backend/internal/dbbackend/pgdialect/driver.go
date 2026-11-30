@@ -19,16 +19,9 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// The single writer. SQLite lets one writer in at a time and the store's correctness rests
-// on that, so on Postgres every read-write transaction takes one transaction-scoped
-// advisory lock right after BEGIN, and every write statement outside a transaction is run
-// in its own transaction under the same lock. Writes are therefore serialised across every
-// replica sharing the database; reads take no lock.
-//
-// KyPost keeps SQLite's one writer per file: each store schema derives its own key from
-// its name (LockKeys), so writers on two stores never queue on each other. writerLockKey
-// is the key of a connection with no search_path: the catalog and the whole-database
-// copies of migrate-to-postgres and restore.
+// The default writer keeps SQLite's one writer per store schema. Scoped writes
+// take the same gate in shared mode, then lock only their invariant's keys.
+// The catalog and whole-database copies use the unscoped writerLockKey.
 const writerLockKey int64 = 0x4b79_506f_0001 // "KyPo", 1
 
 func init() { sql.Register("kypg", Driver{}) }
@@ -269,13 +262,15 @@ func (c *conn) borrow(ctx context.Context, tx bool) error {
 	}
 	sc := inner.(*stdlib.Conn)
 	// Scoping runs within the same bound: a server that stops answering cannot keep it.
-	if err := scope(wait, sc.Conn(), c.c.schema, c.c.readOnly); err != nil {
+	atomic, _ := ctx.Value(atomicWriteKey{}).(bool)
+	atomic = atomic && !tx && !c.readOnly && !c.rowWrites && c.c.schema != ""
+	if err := scope(wait, sc.Conn(), c.c.schema, c.c.readOnly, atomic); err != nil {
 		_ = sc.Conn().Close(wait) // never reused: the pool destroys a closed connection
 		_ = sc.Close()
 		c.freeSlot()
 		return timedOut(err)
 	}
-	c.inner = sc
+	c.inner, c.atomic = sc, atomic
 	return nil
 }
 
@@ -292,7 +287,7 @@ var ErrScope = errors.New("database: a pooled connection is not scoped to its st
 // scope sets a borrowed connection's search_path and read-only default for one store, in
 // one round trip, and checks them: the effective schema must be the store's, so a missing
 // schema cannot fall through to public. The release reset clears both.
-func scope(ctx context.Context, c *pgx.Conn, schema string, readOnly bool) error {
+func scope(ctx context.Context, c *pgx.Conn, schema string, readOnly, atomic bool) error {
 	path, ro := SearchPath(schema), "off"
 	if path == "" {
 		path = "public"
@@ -301,11 +296,16 @@ func scope(ctx context.Context, c *pgx.Conn, schema string, readOnly bool) error
 		ro = "on"
 	}
 	var b pgx.Batch
-	b.Queue(`SELECT set_config('search_path', $1, false), set_config('default_transaction_read_only', $2, false)`, path, ro)
+	if atomic {
+		path = schema
+		b.Queue(`SELECT set_config('search_path', $1, false), set_config('default_transaction_read_only', $2, false), set_config('default_transaction_isolation', 'read committed', false)`, path, ro)
+	} else {
+		b.Queue(`SELECT set_config('search_path', $1, false), set_config('default_transaction_read_only', $2, false)`, path, ro)
+	}
 	b.Queue(`SELECT current_setting('search_path'), COALESCE(current_schema(), ''), current_setting('default_transaction_read_only')`)
 	r := c.SendBatch(ctx, &b)
-	var p1, r1, p2, cur, r2 string
-	err := r.QueryRow().Scan(&p1, &r1)
+	var p2, cur, r2 string
+	_, err := r.Exec()
 	if err == nil {
 		err = r.QueryRow().Scan(&p2, &cur, &r2)
 	}
@@ -344,28 +344,45 @@ type conn struct {
 	txSlot         func()       // releases the transaction slot; nil when none is held
 	readOnly       bool
 	lockKey        int64
+	atomic         bool // borrowed with the store-only search path
 	inTx           bool
 	rowWrites      bool
 	requiredSchema string
 }
 
 func (c *conn) lock(ctx context.Context) error {
-	if _, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}}); err != nil {
-		return err
-	}
-	if c.requiredSchema != "" {
+	// Resolve the effective namespace after the lock, not an MVCC catalog row.
+	const namespace = `SELECT COALESCE(current_schema()=$1,false)`
+	check := func(row pgx.Row) error {
 		var present bool
-		// Resolve the effective write namespace, not an MVCC catalog row:
-		// REPEATABLE READ/SERIALIZABLE may still see a dropped pg_namespace row.
-		// Keep this after the lock; a stale waiter must observe its new target.
-		if err := c.inner.Conn().QueryRow(ctx, `SELECT COALESCE(current_schema()=$1,false)`, c.requiredSchema).Scan(&present); err != nil {
+		if err := row.Scan(&present); err != nil {
 			return err
 		}
 		if !present {
 			return ErrSchemaGone
 		}
+		return nil
 	}
-	return nil
+	keys, _ := ctx.Value(writeKeysKey{}).([]WriteKey)
+	if len(keys) == 0 {
+		if _, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}}); err != nil {
+			return err
+		}
+		if c.requiredSchema != "" {
+			return check(c.inner.Conn().QueryRow(ctx, namespace, c.requiredSchema))
+		}
+		return nil
+	}
+	var batch pgx.Batch
+	batch.Queue("SELECT pg_advisory_xact_lock_shared($1)", c.lockKey)
+	for _, key := range keys {
+		hi, lo := key.args()
+		batch.Queue("SELECT pg_advisory_xact_lock($1, $2)", hi, lo)
+	}
+	if c.requiredSchema != "" {
+		batch.Queue(namespace, c.requiredSchema).QueryRow(check)
+	}
+	return c.inner.Conn().SendBatch(ctx, &batch).Close()
 }
 
 func (c *conn) Prepare(query string) (driver.Stmt, error) {
@@ -393,6 +410,11 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 // beginTx begins a transaction; slot is false for a statement's own (autoWrap), which holds
 // its connection no longer than a statement does.
 func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions, slot bool) (driver.Tx, error) {
+	if keys, _ := ctx.Value(writeKeysKey{}).([]WriteKey); len(keys) != 0 &&
+		!c.readOnly && !opts.ReadOnly && !c.rowWrites &&
+		sql.IsolationLevel(opts.Isolation) != sql.LevelDefault && sql.IsolationLevel(opts.Isolation) != sql.LevelReadCommitted {
+		return nil, errors.New("scoped writes require READ COMMITTED")
+	}
 	if err := c.borrow(ctx, slot); err != nil {
 		return nil, err
 	}
@@ -442,7 +464,10 @@ func (t *txn) Rollback() error {
 
 // autoWrap reports whether a statement must run in its own locked transaction: a write
 // outside a transaction on a read-write pool.
-func (c *conn) autoWrap(query string) bool {
+func (c *conn) autoWrap(ctx context.Context, query string) bool {
+	if atomic, _ := ctx.Value(atomicWriteKey{}).(bool); atomic && c.atomic {
+		return false
+	}
 	return !c.inTx && !c.readOnly && !c.rowWrites && !IsRead(query)
 }
 
@@ -468,7 +493,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 			return res, nil
 		}
 	}
-	if !c.autoWrap(query) {
+	if !c.autoWrap(ctx, query) {
 		return run()
 	}
 	tx, err := c.beginTx(ctx, driver.TxOptions{}, false)
@@ -488,7 +513,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		return nil, err
 	}
 	query = Translate(query)
-	if !c.autoWrap(query) {
+	if !c.autoWrap(ctx, query) {
 		return c.inner.QueryContext(ctx, query, args)
 	}
 	tx, err := c.beginTx(ctx, driver.TxOptions{}, false)

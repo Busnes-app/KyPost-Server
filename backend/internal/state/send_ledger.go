@@ -2,12 +2,14 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 const (
@@ -33,9 +35,11 @@ func (s *Store) SendNow(ctx context.Context, ordinary time.Time) (time.Time, err
 	return time.Unix(now, 0), nil
 }
 
-// OrgSendLimit is an org's ceiling over the summed charges of Members (the
-// sender included). No Members means no org ceiling.
+// OrgSendLimit is an org's ceiling over its members' charges (sender included).
+// PostgreSQL reads the membership table in the charge statement's snapshot.
+// SQLite takes the caller's Members, as before. Neither source means no org ceiling.
 type OrgSendLimit struct {
+	OrgID, MembershipSchema           string
 	Members                           []string
 	MessagesPerHour, RecipientsPerDay int
 }
@@ -52,30 +56,39 @@ func (s *Store) AdmitSend(ctx context.Context, id, userID string, recipients, me
 
 // AdmitOrgSend is AdmitSend with org's ceiling checked in the same statement
 // (KyPost H9): the account and its org are charged together or not at all.
-// Concurrent admissions cannot both pass a ceiling: SQLite has one writer,
-// and on PostgreSQL pgdialect runs every write under one advisory lock taken
-// before the statement's snapshot (TestTwoReplicasOrgCeilingUnderConcurrency).
+// Concurrent admissions see previous charges before taking their snapshot:
+// SQLite has one writer; PostgreSQL locks the canonical org (or the schema
+// for non-hosted sends).
 func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients, messagesPerHour, recipientsPerDay int, org OrgSendLimit, now int64) (time.Duration, error) {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM send_ledger WHERE user_id=? AND at<=?`, userID, now-sendDay); err != nil {
+	var db interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	} = s.db
+	var tx *sql.Tx
+	if org.OrgID != "" && dbbackend.Postgres() {
+		var err error
+		write := pgdialect.ScopedWrite(pgdialect.WithOrg(ctx, org.OrgID), pgdialect.SendOrg.Key(org.OrgID))
+		tx, err = s.db.BeginTx(write, nil)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		db = tx
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM send_ledger WHERE user_id=? AND at<=?`, userID, now-sendDay); err != nil {
 		return 0, err
 	}
 	args := []any{id, userID, now, recipients, messagesPerHour, recipientsPerDay, sendHour, sendDay}
 	orgFrom, orgWhere, orgFromPG := "", "", ""
-	if len(org.Members) > 0 {
+	hasOrgLimit := len(org.Members) > 0 || org.MembershipSchema != ""
+	if hasOrgLimit {
 		args = append(args, org.MessagesPerHour, org.RecipientsPerDay)
-		in := ""
-		for i, m := range org.Members {
-			if i > 0 {
-				in += ","
-			}
-			in += "?" + strconv.Itoa(len(args)+1)
-			args = append(args, m)
-		}
+		in, members := org.membersSQL("?2", len(args))
+		args = append(args, members...)
 		orgFrom = `, (SELECT coalesce(sum(at>?3-?7),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3-?8 AND user_id IN (` + in + `)) o`
 		orgFromPG = `, (SELECT coalesce(sum((at>?3::bigint-?7::bigint)::int),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3::bigint-?8::bigint AND user_id IN (` + in + `)) o`
 		orgWhere = ` AND o.n < ?9 AND o.r + ?4 <= ?10`
 	}
-	res, err := s.db.ExecContext(ctx, dbbackend.SQL(`INSERT INTO send_ledger(id,user_id,at,recipients)
+	res, err := db.ExecContext(ctx, dbbackend.SQL(`INSERT INTO send_ledger(id,user_id,at,recipients)
 		SELECT ?1,?2,?3,?4 FROM (SELECT coalesce(sum(at>?3-?7),0) AS n, coalesce(sum(recipients),0) AS r
 			FROM send_ledger WHERE user_id=?2 AND at>?3-?8) q`+orgFrom+`
 		WHERE q.n < ?5 AND q.r + ?4 <= ?6`+orgWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`,
@@ -87,6 +100,11 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 	if err != nil {
 		return 0, err
 	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+	}
 	if n, err := res.RowsAffected(); err != nil || n == 1 {
 		return 0, err
 	}
@@ -96,23 +114,23 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 	}
 	if charged {
 		// A retry keeps its charge, but not past an org cap lowered since.
-		if len(org.Members) == 0 {
+		if !hasOrgLimit {
 			return 0, nil
 		}
-		m, r, err := s.OrgSendUsage(ctx, org.Members, now)
+		m, r, err := s.orgSendUsage(ctx, org, userID, now)
 		if err == nil && (m > org.MessagesPerHour || r > org.RecipientsPerDay) {
 			return time.Hour, ErrSendQuota
 		}
 		return 0, err
 	}
-	if recipients > recipientsPerDay || len(org.Members) > 0 && recipients > org.RecipientsPerDay {
+	if recipients > recipientsPerDay || hasOrgLimit && recipients > org.RecipientsPerDay {
 		return 0, ErrSendTooLarge
 	}
 	wait, err := s.sendQuotaWait(ctx, userID, recipients, messagesPerHour, recipientsPerDay, now)
 	if err != nil {
 		return 0, err
 	}
-	if len(org.Members) > 0 && wait <= time.Second {
+	if hasOrgLimit && wait <= time.Second {
 		wait = time.Hour // the org's ceiling refused it; ponytail: its exact wait is not computed
 	}
 	return wait, ErrSendQuota
@@ -189,14 +207,37 @@ func (s *Store) OrgSendUsage(ctx context.Context, members []string, now int64) (
 	if len(members) == 0 {
 		return 0, 0, nil
 	}
+	return s.orgSendUsage(ctx, OrgSendLimit{Members: members}, "", now)
+}
+
+func (s *Store) orgSendUsage(ctx context.Context, org OrgSendLimit, sender string, now int64) (messages, recipients int, err error) {
 	args := []any{now - sendHour, now - sendDay}
-	in := "?" + strings.Repeat(",?", len(members)-1)
-	for _, m := range members {
+	if org.MembershipSchema != "" {
+		args = append(args, sender)
+	}
+	in, members := org.membersSQL("?3", len(args))
+	args = append(args, members...)
+	err = s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN at > ?1 THEN 1 ELSE 0 END),0), coalesce(sum(recipients),0)
+		FROM send_ledger WHERE at > ?2 AND user_id IN (`+in+`)`, args...).Scan(&messages, &recipients)
+	return messages, recipients, err
+}
+
+func (org OrgSendLimit) membersSQL(senderParam string, offset int) (string, []any) {
+	if org.MembershipSchema != "" {
+		return `SELECT user_id FROM ` + dbbackend.QuoteIdent(org.MembershipSchema) + `.user_orgs WHERE org_id=?` +
+			strconv.Itoa(offset+1) + ` UNION ALL SELECT ` + senderParam + `::text`, []any{org.OrgID}
+	}
+	var in strings.Builder
+	args := make([]any, 0, len(org.Members))
+	for i, m := range org.Members {
+		if i > 0 {
+			in.WriteByte(',')
+		}
+		in.WriteByte('?')
+		in.WriteString(strconv.Itoa(offset + i + 1))
 		args = append(args, m)
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN at > ? THEN 1 ELSE 0 END),0), coalesce(sum(recipients),0)
-		FROM send_ledger WHERE at > ? AND user_id IN (`+in+`)`, args...).Scan(&messages, &recipients)
-	return messages, recipients, err
+	return in.String(), args
 }
 
 // SendCharged reports whether id is already in the ledger.

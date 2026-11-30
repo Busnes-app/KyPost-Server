@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	_ "modernc.org/sqlite"
 )
@@ -850,7 +851,11 @@ func readBindings(ctx context.Context, tx *sql.Tx, gateway, id string) ([]Bindin
 
 // Get is for a trusted local operator/importer, never a user-facing mail API.
 func (s *Store) Get(ctx context.Context, gateway, id string) (Delivery, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	var opts *sql.TxOptions
+	if s.postgres {
+		opts = &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return Delivery{}, err
 	}
@@ -866,7 +871,7 @@ func (s *Store) Get(ctx context.Context, gateway, id string) (Delivery, error) {
 // The trusted caller holds current directory/users authority. An active claim
 // cannot be invalidated by a second importer that has not acquired its lease.
 func (s *Store) QuarantinePending(ctx context.Context, gateway, id string) error {
-	result, err := s.db.ExecContext(ctx, "UPDATE deliveries SET state='quarantined',lease='',lease_until=0 WHERE gateway=? AND id=? AND state='pending' AND (lease='' OR lease_until<=?)", gateway, id, time.Now().Unix())
+	result, err := s.db.ExecContext(pgdialect.ScopedWrite(ctx, pgdialect.IngressDelivery.Key(gateway, id)), "UPDATE deliveries SET state='quarantined',lease='',lease_until=0 WHERE gateway=? AND id=? AND state='pending' AND (lease='' OR lease_until<=?)", gateway, id, time.Now().Unix())
 	if err != nil {
 		return err
 	}
@@ -926,7 +931,11 @@ func (s *Store) claim(ctx context.Context, gateway, id string, duration time.Dur
 	if duration < time.Second || duration > 5*time.Minute {
 		return Delivery{}, ErrLease
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	write := ctx
+	if len(drops) == 0 {
+		write = pgdialect.ScopedWrite(ctx, pgdialect.IngressDelivery.Key(gateway, id))
+	}
+	tx, err := s.db.BeginTx(write, nil)
 	if err != nil {
 		return Delivery{}, err
 	}
@@ -1011,7 +1020,7 @@ func (s *Store) acknowledge(ctx context.Context, gateway, id, lease, digest stri
 	if lease == "" || digest == "" {
 		return ErrLease
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.IngressDelivery.Key(gateway, id)), nil)
 	if err != nil {
 		return err
 	}
@@ -1070,7 +1079,7 @@ func (s *Store) acknowledge(ctx context.Context, gateway, id, lease, digest stri
 // some frozen mailboxes may already hold the mail, so the tombstone says
 // partially_released. Repeating a discard succeeds.
 func (s *Store) Discard(ctx context.Context, gateway, id string) (string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.IngressDelivery.Key(gateway, id)), nil)
 	if err != nil {
 		return "", err
 	}
@@ -1158,7 +1167,11 @@ func (s *Store) ListQuarantined(ctx context.Context, after int64, limit int) ([]
 	if after < 0 || limit < 1 || limit > 100 {
 		return nil, ErrConflict
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	var opts *sql.TxOptions
+	if s.postgres {
+		opts = &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}
+	}
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
