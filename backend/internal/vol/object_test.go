@@ -6,10 +6,8 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"net/http"
-	"net/http/httptest"
+	"os"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/s3"
@@ -129,32 +127,24 @@ func TestObjectRefusesOtherCells(t *testing.T) {
 	}
 }
 
-// Objects are written once: of racing creates exactly one wins, and no write replaces it.
+// Writes are at revision 0 only; a write over an existing key (which fresh random keys never
+// make) keeps the old bytes as a version of the versioned bucket.
 func TestObjectWriteOnce(t *testing.T) {
 	cell := objecttest.Cell()
-	o, _ := objecttest.New(t, cell)
+	o, c := objecttest.New(t, cell)
 	ctx := context.Background()
 	key := bodyKey(t, cell, orgA, "mb1")
-	var wg sync.WaitGroup
-	errs := make([]error, 8)
-	for i := range errs {
-		wg.Go(func() { _, errs[i] = o.Write(ctx, key, []byte{byte('a' + i)}, 0) })
+	if _, err := o.Write(ctx, key, []byte("z"), 1); !errors.Is(err, vol.ErrWriteOnce) {
+		t.Fatalf("overwrite: %v", err)
 	}
-	wg.Wait()
-	won := 0
-	for _, err := range errs {
-		switch {
-		case err == nil:
-			won++
-		case !errors.Is(err, vol.ErrStale):
+	for _, b := range []string{"first", "second"} {
+		if _, err := o.Write(ctx, key, []byte(b), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if won != 1 {
-		t.Fatalf("%d creates won", won)
-	}
-	if _, err := o.Write(ctx, key, []byte("z"), 1); !errors.Is(err, vol.ErrWriteOnce) {
-		t.Fatalf("overwrite: %v", err)
+	page, err := c.ListObjectVersions(ctx, key, s3.VersionCursor{})
+	if err != nil || len(page.Objects) != 2 {
+		t.Fatalf("versions %v %v", page.Objects, err)
 	}
 }
 
@@ -192,15 +182,21 @@ func TestObjectRemoveAll(t *testing.T) {
 	}
 }
 
-// The start probe passes on the fixture and fails on wrong credentials.
+// The start probe passes on the versioned fixture and leaves nothing behind; it fails on an
+// unversioned bucket and on wrong credentials.
 func TestObjectProbe(t *testing.T) {
 	cell := objecttest.Cell()
-	o, _ := objecttest.New(t, cell)
+	o, c := objecttest.New(t, cell)
 	if err := o.Probe(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if keys, err := o.List(context.Background(), vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA)); err != nil || len(keys) != 0 {
-		t.Fatal(keys, err)
+	if page, err := c.ListObjectVersions(context.Background(), vol.DefaultAppPrefix+"/cells/"+cell+"/", s3.VersionCursor{}); err != nil || len(page.Objects) != 0 {
+		t.Fatal("probe left", page.Objects, err)
+	}
+	t.Setenv("KY_TEST_S3_BUCKET", os.Getenv("KY_TEST_S3_PLAIN_BUCKET"))
+	plain, _ := objecttest.New(t, cell)
+	if err := plain.Probe(context.Background()); !errors.Is(err, vol.ErrUnversioned) {
+		t.Fatalf("unversioned bucket: %v", err)
 	}
 	t.Setenv("KY_TEST_S3_SECRET_KEY", "wrong-secret")
 	bad, _ := objecttest.New(t, cell)
@@ -210,39 +206,15 @@ func TestObjectProbe(t *testing.T) {
 	}
 }
 
-// ignoringProvider is an S3 endpoint that accepts every PUT, conditional or not.
-func ignoringProvider(t *testing.T) *s3.Client {
-	var mu sync.Mutex
-	objects := map[string][]byte{}
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch {
-		case r.Method == http.MethodPut:
-			b, _ := io.ReadAll(r.Body)
-			objects[r.URL.Path] = b
-			w.Header().Set("ETag", `"x"`)
-		case r.Method == http.MethodGet && r.URL.Query().Has("versions"):
-			w.Write([]byte(`<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>`))
-		case r.Method == http.MethodGet:
-			w.Write(objects[r.URL.Path])
-		}
-	}))
-	t.Cleanup(srv.Close)
-	c, err := s3.New(s3.Config{Endpoint: srv.URL, Bucket: "b", AccessKey: "a", SecretKey: "s", HTTP: srv.Client()})
-	if err != nil {
+// On a provider that ignores If-None-Match (Hetzner, versioned) the probe passes, and an
+// unversioned one fails it closed. Runs anywhere.
+func TestObjectProbeNeedsVersioningNotConditionalWrites(t *testing.T) {
+	versioned, _ := objecttest.NewFake(t, true, "cell-a")
+	if err := versioned.Probe(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	return c
-}
-
-// A provider that ignores If-None-Match fails the start probe: replicas could overwrite.
-func TestObjectProbeRefusesUnconditionalProvider(t *testing.T) {
-	o, err := vol.NewObject(ignoringProvider(t), vol.DefaultAppPrefix, []string{"cell-a"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := o.Probe(context.Background()); err == nil || !strings.Contains(err.Error(), "If-None-Match") {
+	plain, _ := objecttest.NewFake(t, false, "cell-a")
+	if err := plain.Probe(context.Background()); !errors.Is(err, vol.ErrUnversioned) {
 		t.Fatal(err)
 	}
 }

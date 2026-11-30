@@ -1129,7 +1129,7 @@ practice. MH8 (self-hosted migration), MH9 (cells) and MH10 (cross-region relay 
     purge's prefix delete and check, `body_tombstones` and the late delete, and the start refusal for missing or wrong credentials. **A prerequisite of K's runtime wiring** (owner decision of 2026-11-23: no volume fallback; amended 2026-11-27,
     "MH11 object storage, amended", which overrides this item where they differ).
     Tests: a body over the threshold lands in the bucket sealed and reads back; under it stays in
-    `raw`; `usage` is equal either way; a conditional put that loses a race is refused; a tampered,
+    `raw`; `usage` is equal either way; concurrent duplicate deliveries store one body and one row (the receipt decides, no conditional put); a tampered,
     missing or other-org object fails the read, never returns empty; a body copied to another
     mailbox's key fails to open; the purge leaves an empty prefix; an orphan is swept; a capsule taken
     before an expunge and older than several sweep cycles restores with every body readable; restoring an older capsule
@@ -2204,11 +2204,14 @@ Built from the amendment above, on its defaults (threshold 128 KiB, body retenti
 
 - **`vol.Object`** (`vol/object.go`), the third `vol.Vol`, over ky-primitives `s3` (v0.12.0, no
   new dependency). It checks a key's shape and cell before any request (`ErrPath`, `ErrCell`).
-  Write is `PutIfAbsent` at revision 0 only, and a lost race is `ErrStale`. Bodies are sealed
+  Write is a plain PUT at revision 0 only, under fresh random keys (amended 2026-11-30: Hetzner
+  ignores `If-None-Match` on a versioned bucket, which hosted cells require, so the database
+  receipt and each read's size and SHA-256 check carry "already stored" and "never replaced"). Bodies are sealed
   with AES-256-GCM (`NewGCMWithRandomNonce`, a version byte, 29 bytes of overhead) under the
   org key the caller supplies, with associated data naming the full key. `Remove` and
-  `RemoveAll` use `DeleteAllVersions` and `DeletePrefix`. `Probe` writes, re-creates (which
-  must be refused), reads and deletes `<app>/cells/<cell>/probe/<id>` in every cell.
+  `RemoveAll` use `DeleteAllVersions` and `DeletePrefix`. `Probe` writes, reads back, deletes
+  (a delete marker over the kept version must appear, else `ErrUnversioned`) and erases
+  `<app>/cells/<cell>/probe/<id>` in every cell.
 - **Mailbox** (`mailbox/bodies.go`). The `objectBodies` hook places each store opened by `Open` or
   `OpenExisting` (never the capsule copies' SQLite form); a store it cannot place refuses to
   open. The four writers stash the body and name it in the row's transaction. `append` stashes

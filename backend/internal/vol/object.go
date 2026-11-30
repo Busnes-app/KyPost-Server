@@ -23,7 +23,10 @@ import (
 // amended"). Keys are <app>/cells/<cell>/bodies/<org>/<mailbox>/<object>, where app is the
 // per-app prefix (KYPOST_S3_PREFIX), so the suite's apps can share a bucket. Each object is sealed with
 // its org's data key, bound to its full key, so the bucket holds no plaintext and a copied
-// object never opens. Objects are written once: revision 0 creates, nothing overwrites.
+// object never opens. Each object is written once, under a fresh random key; correctness never
+// rests on the store refusing an existing key, since Hetzner ignores If-None-Match on a
+// versioned bucket. The database owns "already stored": a receipt or row names one object, and
+// every read checks it against the row's size and SHA-256.
 type Object struct {
 	c     *s3.Client
 	app   string
@@ -199,7 +202,9 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	return body, 1, nil
 }
 
-// Write creates path with If-None-Match: *; a lost race is ErrStale.
+// Write stores path at revision 0 with a plain PUT. Callers write only fresh NewObjectID keys;
+// on the versioned bucket a hosted cell requires, a write over an existing key keeps the old
+// bytes as a version, and the row's digest refuses the new ones.
 func (o *Object) Write(ctx context.Context, path string, body []byte, rev int64) (int64, error) {
 	if rev != 0 {
 		return 0, ErrWriteOnce
@@ -219,11 +224,7 @@ func (o *Object) Write(ctx context.Context, path string, body []byte, rev int64)
 		}
 		sealed = aead.Seal([]byte{objectVersion}, nil, body, binding(path))
 	}
-	_, err = o.c.PutIfAbsent(ctx, path, bytes.NewReader(sealed), int64(len(sealed)))
-	if errors.Is(err, s3.ErrAlreadyExists) {
-		return 0, ErrStale
-	}
-	if err != nil {
+	if _, err = o.c.Put(ctx, path, bytes.NewReader(sealed), int64(len(sealed))); err != nil {
 		return 0, err
 	}
 	return 1, nil
@@ -287,8 +288,13 @@ func (o *Object) checkPrefix(prefix string) error {
 	return nil
 }
 
-// Probe proves the credentials and conditional creates work in every served cell: it writes
-// a random probe key, requires a second create to be refused, reads it back and deletes it.
+// ErrUnversioned is a bucket without versioning: a hosted cell refuses to start on one.
+var ErrUnversioned = errors.New("object storage probe: bucket versioning is off; hosted KyPost requires a versioned bucket (ky-kubernetes docs/HOSTED-BACKUPS.md, section 3)")
+
+// Probe proves in every served cell what KyPost needs from the bucket: a put reads back, a
+// plain delete leaves a delete marker over the retained version (versioning is on, or
+// ErrUnversioned), the key then reads as missing, and its versions can be erased, as Remove
+// does. It needs no conditional write.
 func (o *Object) Probe(ctx context.Context) error {
 	for _, cell := range o.cells {
 		id, err := NewObjectID()
@@ -296,20 +302,43 @@ func (o *Object) Probe(ctx context.Context) error {
 			return err
 		}
 		path := o.app + "/cells/" + cell + "/probe/" + id
-		if _, err := o.Write(ctx, path, []byte(id), 0); err != nil {
-			return fmt.Errorf("object storage probe write: %w", err)
+		if err := o.probe(ctx, path, id); err != nil {
+			_ = o.c.DeleteAllVersions(context.WithoutCancel(ctx), path)
+			return err
 		}
-		_, err = o.Write(ctx, path, []byte("x"), 0)
-		got, _, readErr := o.Read(ctx, path)
-		removeErr := o.Remove(ctx, path, 1)
-		switch {
-		case !errors.Is(err, ErrStale):
-			return errors.New("object storage probe: the provider does not refuse an existing key (If-None-Match)")
-		case readErr != nil || string(got) != id:
-			return errors.New("object storage probe: read back failed")
-		case removeErr != nil:
-			return fmt.Errorf("object storage probe delete: %w", removeErr)
+	}
+	return nil
+}
+
+func (o *Object) probe(ctx context.Context, path, id string) error {
+	if _, err := o.Write(ctx, path, []byte(id), 0); err != nil {
+		return fmt.Errorf("object storage probe write: %w", err)
+	}
+	if got, _, err := o.Read(ctx, path); err != nil || string(got) != id {
+		return errors.New("object storage probe: read back failed")
+	}
+	if _, err := o.c.Delete(ctx, path, ""); err != nil {
+		return fmt.Errorf("object storage probe delete: %w", err)
+	}
+	page, err := o.c.ListObjectVersions(ctx, path, s3.VersionCursor{})
+	if err != nil {
+		return fmt.Errorf("object storage probe versions: %w", err)
+	}
+	marker, kept := false, false
+	for _, v := range page.Objects {
+		if v.Key == path {
+			marker = marker || v.DeleteMarker && v.IsLatest
+			kept = kept || !v.DeleteMarker && !v.IsLatest
 		}
+	}
+	if !marker || !kept {
+		return ErrUnversioned
+	}
+	if _, _, err := o.Read(ctx, path); !errors.Is(err, s3.ErrNotFound) {
+		return errors.New("object storage probe: a deleted key still reads")
+	}
+	if err := o.Remove(ctx, path, 1); err != nil {
+		return fmt.Errorf("object storage probe erase: %w", err)
 	}
 	return nil
 }

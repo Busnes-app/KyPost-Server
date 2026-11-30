@@ -10,6 +10,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Busnes-app/ky-primitives/s3"
@@ -35,8 +36,23 @@ type bodyFixture struct {
 // each owner (default: one org in the fixture's cell).
 func objectBodiesForTest(t *testing.T) *bodyFixture {
 	t.Helper()
-	f := &bodyFixture{cell: objecttest.Cell()}
-	f.o, f.c = objecttest.New(t, f.cell)
+	cell := objecttest.Cell()
+	o, c := objecttest.New(t, cell)
+	return objectBodiesOn(t, cell, o, c)
+}
+
+// objectBodiesOnHetzner is objectBodiesForTest over a versioned bucket that ignores
+// If-None-Match, as Hetzner's does. It runs anywhere.
+func objectBodiesOnHetzner(t *testing.T) *bodyFixture {
+	t.Helper()
+	cell := objecttest.Cell()
+	o, c := objecttest.NewFake(t, true, cell)
+	return objectBodiesOn(t, cell, o, c)
+}
+
+func objectBodiesOn(t *testing.T, cell string, o *vol.Object, c *s3.Client) *bodyFixture {
+	t.Helper()
+	f := &bodyFixture{cell: cell, o: o, c: c}
 	f.scope = func(Owner) BodyScope { return BodyScope{Cell: f.cell, Org: bodyOrg} }
 	objectBodies = func(o Owner) (*vol.Object, BodyScope, error) { return f.o, f.scope(o), nil }
 	t.Cleanup(func() { objectBodies = nil })
@@ -356,5 +372,70 @@ func TestObjectBodyVanishedBetweenReadsIsNotFound(t *testing.T) {
 	must(t, err)
 	if got, err := s.Raw(ctx, "INBOX", id); !errors.Is(err, ErrNotFound) || got != nil {
 		t.Fatalf("read after the body vanished: %q %v", got, err)
+	}
+}
+
+// Bodies never rely on conditional writes. Concurrent deliveries of one message store exactly
+// one body and one row, every racer gets that row's ID, and a replay returns it again, on a
+// versioned bucket that ignores If-None-Match and on the fixture.
+func TestObjectBodyConcurrentDuplicateDelivery(t *testing.T) {
+	for name, setup := range map[string]func(*testing.T) *bodyFixture{"hetzner": objectBodiesOnHetzner, "fixture": objectBodiesForTest} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := setup(t)
+			s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+			big := largeRaw("racing-delivery")
+			ids := make([]int64, 8)
+			var wg sync.WaitGroup
+			for i := range ids {
+				wg.Go(func() {
+					var err error
+					for range 20 { // a racer that lost the receipt's insert retries, as receiving does
+						if ids[i], err = s.Import(ctx, testReceipt("one"), bytes.NewReader(big)); err == nil {
+							return
+						}
+					}
+					t.Error(err)
+				})
+			}
+			wg.Wait()
+			replay, err := s.Import(ctx, testReceipt("one"), bytes.NewReader(big))
+			must(t, err)
+			for _, id := range ids {
+				if id != replay {
+					t.Fatalf("racers got %v, replay %d", ids, replay)
+				}
+			}
+			var rows, bodies int
+			must(t, s.db.QueryRow("SELECT (SELECT count(*) FROM messages),(SELECT count(*) FROM bodies)").Scan(&rows, &bodies))
+			if rows != 1 || bodies != 1 || len(f.keys(t, testOwner)) != 1 {
+				t.Fatalf("%d rows, %d bodies, %d objects", rows, bodies, len(f.keys(t, testOwner)))
+			}
+			if got, err := s.Raw(ctx, "INBOX", replay); err != nil || !bytes.Equal(got, big) {
+				t.Fatalf("read back: %v", err)
+			}
+		})
+	}
+}
+
+// A write over a stored body's key, even one sealed for that very key, never replaces what
+// the mailbox reads: the row's digest refuses it, and the versioned bucket keeps the original.
+func TestObjectBodyOverwriteCannotReplace(t *testing.T) {
+	ctx := context.Background()
+	f := objectBodiesOnHetzner(t)
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	big := largeRaw("original-body")
+	id, err := s.Import(ctx, testReceipt("one"), bytes.NewReader(big))
+	must(t, err)
+	var object string
+	must(t, s.db.QueryRow("SELECT object FROM bodies").Scan(&object))
+	key := vol.BodyPrefix(vol.DefaultAppPrefix, f.cell, bodyOrg, testOwner.Mailbox) + object
+	_, err = f.o.Write(ctx, key, largeRaw("forged-body"), 0)
+	must(t, err)
+	if got, err := s.Raw(ctx, "INBOX", id); !errors.Is(err, errBody) || got != nil {
+		t.Fatalf("read after overwrite: %v", err)
+	}
+	if page, err := f.c.ListObjectVersions(ctx, key, s3.VersionCursor{}); err != nil || len(page.Objects) != 2 {
+		t.Fatal("the original version is gone:", page.Objects, err)
 	}
 }
