@@ -120,6 +120,7 @@ describe("App when KyPost is unavailable", () => {
   it("treats a proxy's 401 as signed out", async () => {
     getJSON.mockImplementation(async (url: string) => {
       if (url === "/api/auth/me") throw new HttpError(401);
+      if (url === "/api/auth/sso-config") return { enabled: false };
       return {};
     });
     renderApp();
