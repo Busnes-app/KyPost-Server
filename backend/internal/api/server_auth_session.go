@@ -1091,8 +1091,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 			writeUserStoreError(w, err)
 			return
 		}
-		if errors.Is(err, users.ErrKDFBusy) {
-			writeKDFBusy(w)
+		if errors.Is(err, users.ErrKDFBusy) || errors.Is(err, users.ErrAccountWriteContention) {
+			writeUserStoreError(w, err)
 			return
 		}
 		if errors.Is(err, users.ErrAuthSecretMalformed) || errors.Is(err, users.ErrNotClientProtected) {
