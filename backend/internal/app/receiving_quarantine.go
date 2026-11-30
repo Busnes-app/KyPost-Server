@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 const quarantineUsage = "usage: receiving quarantine list [<after-sequence>] | receiving quarantine release|discard <gateway> <id> --confirm <id> | receiving quarantine release-to-current-owner <gateway> <id> <current-mailbox-as-listed> --confirm <id>"
@@ -88,7 +89,7 @@ func runReceivingQuarantine(args []string, output io.Writer) (result error) {
 		// The second form is for unresolved deliveries only: today's owner
 		// of the address, not proven to be the original.
 		status = "released"
-		return r.life.ReleaseQuarantined(ctx, r.stateDir, sso.NewStore(r.configDir).Load().IssuerURL, r.accounts, r.holding, args[1], args[2], reviewed, r.tenancy)
+		return r.life.ReleaseQuarantined(ctx, r.stateDir, sso.NewStore(r.configDir).Load().IssuerURL, r.accounts, r.holding, args[1], args[2], reviewed, tenancy.MailBlockOwner(r.tenancy))
 	default:
 		status, err = r.holding.Discard(ctx, args[1], args[2])
 		if err == nil {

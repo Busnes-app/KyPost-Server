@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 )
 
 var proofLimits = Limits{MessageBytes: 1 << 20, PayloadBytes: 4 << 20, Records: 20}
@@ -419,4 +421,8 @@ func TestDeactivateRoutesNeverLowersOrReactivates(t *testing.T) {
 	if err := s.SetRoute(ctx, proofRoute("one@example.test", "one", 5)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (s *Store) Release(ctx context.Context, gateway, id string, resolve func(mailbox.Owner) (*mailbox.Store, error)) error {
+	return s.deliver(ctx, gateway, id, true, "INBOX", resolve, nil, nil)
 }

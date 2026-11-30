@@ -2,7 +2,6 @@ package sso
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -135,7 +134,7 @@ func (f nativeAssignments) currentOwner(address string) (ingress.Binding, error)
 // all owners or none; a capacity or crash failure during the commits can leave
 // some owners with the mail, which a retry completes without duplicates. A
 // repeated release of a released delivery succeeds.
-func (s *LifecycleStore) ReleaseQuarantined(ctx context.Context, stateRoot, issuer string, accounts *users.Store, holding *ingress.Store, gateway, id, reviewedMailbox string, tenantDB ...*sql.DB) error {
+func (s *LifecycleStore) ReleaseQuarantined(ctx context.Context, stateRoot, issuer string, accounts *users.Store, holding *ingress.Store, gateway, id, reviewedMailbox string, resolver ...MailBlockOwnerResolver) error {
 	toCurrentOwner := reviewedMailbox != ""
 	if err := RequireNativeRestoreReleased(stateRoot); err != nil {
 		return err
@@ -242,11 +241,11 @@ func (s *LifecycleStore) ReleaseQuarantined(ctx context.Context, stateRoot, issu
 				return err
 			}
 		}
-		var db *sql.DB
-		if len(tenantDB) > 0 {
-			db = tenantDB[0]
+		var resolve MailBlockOwnerResolver
+		if len(resolver) > 0 {
+			resolve = resolver[0]
 		}
-		scopes, err := MailBlockScopes(ctx, db, current)
+		scopes, err := MailBlockScopes(ctx, current, resolve)
 		if err != nil {
 			return err
 		}

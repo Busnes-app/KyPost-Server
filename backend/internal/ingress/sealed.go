@@ -57,17 +57,6 @@ func InstallOrgOpener(f OrgOpener) (remove func()) {
 
 var errNoOpener = errors.New("no org key opener installed; the sealed copy stays in the buffer")
 
-// AcceptSealed is Accept for a multi-mode edge: it writes copies, one sealed copy for each
-// bound mailbox, and raw's digest, never raw. raw is the received message, held only in
-// the caller's memory. The caller seals before this call: the admission transaction holds
-// the buffer's writer lock, which no seal may wait under. Replays ignore copies.
-func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy) error {
-	if copies == nil {
-		copies = map[string]Copy{}
-	}
-	return s.AcceptSettling(ctx, gateway, id, sender, raw, copies, nil, nil)
-}
-
 // AcceptSettling commits only the allowed copies. A nil copies map selects the
 // single-mode raw spool. The frozen snapshot must still match before dropping.
 func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope) error {

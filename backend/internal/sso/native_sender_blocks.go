@@ -2,32 +2,29 @@ package sso
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
-	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
-// MailBlockScopes translates already-admitted assignments, not SMTP aliases,
-// into the personal/organization policy namespaces used by the receiving store.
-func MailBlockScopes(ctx context.Context, db *sql.DB, current map[string]NativeAssignment) (map[string]ingress.MailBlockScope, error) {
+// MailBlockOwnerResolver gets the org and shared status for an admitted owner.
+// Single-tenant receiving has neither and supplies no resolver.
+type MailBlockOwnerResolver func(ctx context.Context, issuer, subject, mailbox string) (org string, shared bool, err error)
+
+// MailBlockScopes uses admitted assignments rather than aliases or SMTP input.
+func MailBlockScopes(ctx context.Context, current map[string]NativeAssignment, resolve MailBlockOwnerResolver) (map[string]ingress.MailBlockScope, error) {
 	scopes := make(map[string]ingress.MailBlockScope, len(current))
 	for id, a := range current {
 		scope := ingress.MailBlockScope{Account: a.UserID()}
-		if db != nil {
-			org, err := tenancy.SubjectOrg(ctx, db, a.Owner.Issuer, a.Owner.Subject)
+		if resolve != nil {
+			org, shared, err := resolve(ctx, a.Owner.Issuer, a.Owner.Subject, id)
 			if err != nil {
 				return nil, err
 			}
 			if org == "" {
-				return nil, tenancy.ErrNotServed
+				return nil, ErrNativeProvisioning
 			}
 			scope.Org = org
-			members, err := tenancy.MailboxMembers(ctx, db, id)
-			if err != nil {
-				return nil, err
-			}
-			if len(members) != 0 {
+			if shared {
 				scope.Account = ""
 			}
 		}

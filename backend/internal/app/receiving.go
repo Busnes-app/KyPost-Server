@@ -918,7 +918,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if latest.State != "staged" {
 				return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
 			}
-			scopes, err := sso.MailBlockScopes(ctx, r.tenancy, current)
+			scopes, err := sso.MailBlockScopes(ctx, current, tenancy.MailBlockOwner(r.tenancy))
 			if err != nil {
 				return err
 			}

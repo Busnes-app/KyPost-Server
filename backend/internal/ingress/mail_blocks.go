@@ -141,7 +141,7 @@ func (s *Store) PutMailBlock(ctx context.Context, scope MailBlockScope, kind, va
 		return MailBlock{}, ErrBlockFull
 	}
 	var nonce [16]byte
-	rand.Read(nonce[:])
+	_, _ = rand.Read(nonce[:])
 	id := hex.EncodeToString(nonce[:])
 	res, err := tx.ExecContext(ctx, `INSERT INTO mail_blocks(org,account,id,kind,value) VALUES(?,?,?,?,?) ON CONFLICT(org,account,kind,value) DO NOTHING`, scope.Org, scope.Account, id, kind, value)
 	if err != nil {

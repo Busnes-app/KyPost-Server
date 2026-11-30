@@ -24,14 +24,6 @@ func (s *Store) ImportTo(ctx context.Context, gateway, id, folder string, resolv
 	return s.deliver(ctx, gateway, id, false, folder, resolve, nil, nil)
 }
 
-// Release is Import for a quarantined delivery: the same frozen owners and
-// mailbox receipts, ending in a released tombstone. It skips the address
-// route check, so the caller must re-admit every frozen owner under the same
-// authority fences first. An interrupted release resumes via the receipts.
-func (s *Store) Release(ctx context.Context, gateway, id string, resolve func(mailbox.Owner) (*mailbox.Store, error)) error {
-	return s.deliver(ctx, gateway, id, true, "INBOX", resolve, nil, nil)
-}
-
 // ReleaseSettling also settles blocked obligations without opening their payload.
 func (s *Store) ReleaseSettling(ctx context.Context, gateway, id string, resolve func(mailbox.Owner) (*mailbox.Store, error), expected []Binding, drops map[string]MailBlockScope) error {
 	return s.deliver(ctx, gateway, id, true, "INBOX", resolve, expected, drops)

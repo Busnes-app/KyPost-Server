@@ -199,3 +199,10 @@ func noMarker(t *testing.T, s *Store, root, marker, walStart string) {
 		t.Fatal(err)
 	}
 }
+
+func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy) error {
+	if copies == nil {
+		copies = map[string]Copy{}
+	}
+	return s.AcceptSettling(ctx, gateway, id, sender, raw, copies, nil, nil)
+}
