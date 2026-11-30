@@ -21,7 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
-const cloudflareGateway = "cloudflare-worker"
+const cloudflareGateway = ingress.CloudflarePilotGateway
 
 // A route is a historical expectation, never continuing access authority.
 // Revision carries the recipient's address generation; the wire name stays
@@ -227,7 +227,9 @@ func (r *receivingRuntime) pickupCloudflare(ctx context.Context, m cloudflareMes
 	if err := r.bindExpected(ctx, m.ID, m.Sender, m.Route.Recipient, m.Route.matches); err != nil {
 		return err
 	}
-	if err := r.accept(ctx, m.ID, m.Sender, bytes.NewReader(raw)); err != nil {
+	pilot := *r
+	pilot.pilotPickup = true
+	if err := pilot.accept(ctx, m.ID, m.Sender, bytes.NewReader(raw)); err != nil {
 		return err
 	}
 	// No provider ACK/delete in the pilot. Durable local receipts still make a

@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// CloudflarePilotGateway is the local one-message pickup namespace.
+const CloudflarePilotGateway = "cloudflare-worker"
+
 const mailBlocksSchema = `
 CREATE TABLE IF NOT EXISTS mail_blocks (org TEXT NOT NULL, account TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('address','domain')), value TEXT NOT NULL,
   PRIMARY KEY(org,account,id), UNIQUE(org,account,kind,value));

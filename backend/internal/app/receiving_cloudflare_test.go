@@ -21,6 +21,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
@@ -70,6 +71,10 @@ func TestCloudflarePickupPermanentReceiptReplayAndNamespace(t *testing.T) {
 	m, raw := cloudflareFixtureMessage(t, r)
 	scanner := startCloudflareTestScanner(t, nil)
 	ctx := context.Background()
+	scope := ingress.MailBlockScope{Account: created[0].ID}
+	if _, err := r.holding.PutMailBlock(ctx, scope, "address", m.Sender); err != nil {
+		t.Fatal(err)
+	}
 	// Capture can outlive its route window: pickup uses fresh current authority.
 	m.Route.ValidUntil = time.Now().Add(-time.Hour).Unix()
 	m.CapturedAt = m.Route.ValidUntil - 1

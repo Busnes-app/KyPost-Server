@@ -245,13 +245,16 @@ func (s *LifecycleStore) ReleaseQuarantined(ctx context.Context, stateRoot, issu
 		if len(resolver) > 0 {
 			resolve = resolver[0]
 		}
-		scopes, err := MailBlockScopes(ctx, current, resolve)
-		if err != nil {
-			return err
-		}
-		drops, err := holding.BlockedMailboxes(ctx, scopes, d.Sender, d.Raw)
-		if err != nil {
-			return err
+		var drops map[string]ingress.MailBlockScope
+		if resolve != nil || gateway != ingress.CloudflarePilotGateway {
+			scopes, err := MailBlockScopes(ctx, current, resolve)
+			if err != nil {
+				return err
+			}
+			drops, err = holding.BlockedMailboxes(ctx, scopes, d.Sender, d.Raw)
+			if err != nil {
+				return err
+			}
 		}
 		return holding.ReleaseSettling(ctx, gateway, id, func(owner mailbox.Owner) (*mailbox.Store, error) {
 			if stores[owner] == nil {

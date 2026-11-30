@@ -196,13 +196,14 @@ func (r *receivingRuntime) sameOrgCopies(ctx context.Context, current map[string
 }
 
 type receivingRuntime struct {
-	gateway   string
-	configDir string
-	stateDir  string
-	accounts  *users.Store
-	life      *sso.LifecycleStore
-	domains   *sso.NativeDomainStore
-	holding   *ingress.Store
+	pilotPickup bool
+	gateway     string
+	configDir   string
+	stateDir    string
+	accounts    *users.Store
+	life        *sso.LifecycleStore
+	domains     *sso.NativeDomainStore
+	holding     *ingress.Store
 	// senders is the sender block list: the files in single mode, tenancy.db's tables in
 	// multi mode (receiving tier R7). tenancy is that store, nil in single mode.
 	senders ingress.SenderStore
@@ -918,16 +919,19 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if latest.State != "staged" {
 				return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
 			}
-			scopes, err := sso.MailBlockScopes(ctx, current, tenancy.MailBlockOwner(r.tenancy))
-			if err != nil {
-				return err
-			}
-			drops, err := r.holding.BlockedMailboxes(ctx, scopes, sender, raw)
-			if err != nil {
-				return err
-			}
-			for id := range drops {
-				delete(current, id)
+			var drops map[string]ingress.MailBlockScope
+			if !r.pilotPickup {
+				scopes, err := sso.MailBlockScopes(ctx, current, tenancy.MailBlockOwner(r.tenancy))
+				if err != nil {
+					return err
+				}
+				drops, err = r.holding.BlockedMailboxes(ctx, scopes, sender, raw)
+				if err != nil {
+					return err
+				}
+				for id := range drops {
+					delete(current, id)
+				}
 			}
 			if len(current) == 0 {
 				return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, nil, d.Bindings, drops)
