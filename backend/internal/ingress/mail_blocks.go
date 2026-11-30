@@ -292,6 +292,18 @@ func (s *Store) PurgeMailBlockScope(ctx context.Context, scope MailBlockScope) e
 	return tx.Commit()
 }
 
+// MailBlockRows checks that erasure removed policy settings and their counts.
+func (s *Store) MailBlockRows(ctx context.Context, scope MailBlockScope) (int, error) {
+	if !scope.valid() {
+		return 0, ErrBlockInvalid
+	}
+	const scopeFilter = ` WHERE org=? AND (account=? OR ?='')`
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM mail_blocks`+scopeFilter+`)+(SELECT count(*) FROM mail_block_days`+scopeFilter+`)`,
+		scope.Org, scope.Account, scope.Account, scope.Org, scope.Account, scope.Account).Scan(&n)
+	return n, err
+}
+
 // PruneMailBlockDays also runs when no new message is blocked.
 func (s *Store) PruneMailBlockDays(ctx context.Context) error {
 	now := time.Now().Unix()

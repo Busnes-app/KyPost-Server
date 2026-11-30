@@ -52,6 +52,7 @@ var tableClass = map[string]map[string]string{
 	},
 	"ingress": {
 		"routes": derived, "bindings": derived, "delivery_orgs": derived,
+		"mail_blocks": derived, "mail_block_days": derived, "mail_block_rcpts": platform,
 		"deliveries": platform, "sealed": platform, "archived": platform, "limits": platform,
 	},
 	"cloudflare": {

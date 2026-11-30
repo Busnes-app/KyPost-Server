@@ -119,7 +119,7 @@ describe("Settings → Mail → Blocked senders", () => {
     expect(add.queryByLabelText("Account password")).toBeNull();
     await userEvent.click(add.getByRole("button", { name: "Confirm with KySignOn" }));
     const confirm = within(await screen.findByRole("dialog", { name: "Confirm it is you" }));
-    expect(confirm.getByText(new RegExp(`Block address: ${address.replace(/[+.]/g, "\\$&")}`))).toBeDefined();
+    expect(confirm.getByText((text) => text.startsWith(`Block address: ${address}.`))).toBeDefined();
     await userEvent.click(confirm.getByRole("button", { name: "Continue to KySignOn" }));
     await screen.findByText("Sender block added.");
 
