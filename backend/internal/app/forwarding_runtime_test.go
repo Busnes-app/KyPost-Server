@@ -72,6 +72,10 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			}
 			defer p.Stop()
 			p.DisableAISorting()
+			settingsPath := config.UserSettingsPath(r.configDir, u.ID)
+			if settings, err := config.LoadUserSettings(settingsPath); err != nil || settings.Labels.Seeded {
+				t.Fatal("test requires an unseeded account", err)
+			}
 			r.forwardSort, r.forwardState = p.SortForwardCandidate, st
 			remove := mailbox.InstallSeal(processor.IncomingSeal(r.accounts, r.stateDir, st, nil))
 			defer remove()
@@ -172,6 +176,12 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkLocal(tc.wantLocal)
+			if err := config.UpdateUserSettings(settingsPath, func(settings *config.UserSettings) error {
+				config.SeedUserLabels(settings, config.Default())
+				return nil
+			}); err != nil {
+				t.Fatal("settings remained locked after receiving", err)
+			}
 			if d, err = r.holding.Get(ctx, d.Gateway, d.ID); err != nil || d.State != "archived" {
 				t.Fatalf("receipt was not settled: %s, %v", d.State, err)
 			}
