@@ -169,17 +169,17 @@ Mail:
 
 [Automatic forwarding](FORWARDING.md) (dedicated local SMTP installs only):
 
-- `GET|PUT /api/mail/forwarding`, `POST /api/mail/forwarding/destinations`, `POST /api/mail/forwarding/destinations/{id}/resend`, `DELETE /api/mail/forwarding/destinations/{id}` — browser session, own destinations, CSRF and exact-action step-up on writes. Request destination verification with `{address}`. Activation is a separate conditional write with `{destinationId,enabled,keepCopy,revision,consentVersion}`; verifying the destination never activates it.
+- `GET|PUT /api/mail/forwarding`, `POST /api/mail/forwarding/destinations`, `POST /api/mail/forwarding/destinations/{id}/resend`, `DELETE /api/mail/forwarding/destinations/{id}` — browser session, own destinations, CSRF and exact-action step-up on writes. Request destination verification with `{address}`. Activation is a separate conditional write with `{destinationId,enabled,keepCopy,revision,consentVersion}`; verifying the destination never activates it. GET also returns account-scoped 30-day `outcomes: {relayed,failed,uncertain,pending,noScan,suspect,keptLocal}`; counts are per arrival, not per attempt.
 - `GET /forwarding/confirm`, `POST /api/forwarding/confirm` — neutral no-store confirmation page and explicit same-origin redemption with `{token}`. GET cannot consume a challenge and verification confers no session.
 - `POST /api/forwarding/feedback` — qualified relay bearer credential on HTTPS, not a user session. Body `{from,to,recipient,report}` where `report` is base64-encoded MIME and `recipient` is the actual attempted envelope destination. An authenticated acknowledgment is not proof an event matched. No bounce is relayed to the original sender.
 
 Filter Rules (the caller's own rules):
 
-- `GET|POST /api/rules`
+- `GET|POST /api/rules` — GET returns `{rules,revision}`. JSON redirect actions use `{type:"redirect",value:"<verified destination ID>"}`. A write that affects redirect reach (including order and preceding stops) requires `forwardConsent: {revision,version:1,authSecret?,code?}`, browser session, CSRF and fresh exact-action step-up. Missing or stale consent returns 409.
 - `PUT|DELETE /api/rules/{id}`
 - `POST /api/rules/reorder`
-- `GET|PUT /api/rules/{id}/sieve` (view and edit the raw Sieve script)
-- `POST /api/rules/run` (runs the rules on demand)
+- `GET|PUT /api/rules/{id}/sieve` (view and edit the raw Sieve script; only `redirect :copy` to a verified, owned address is accepted)
+- `POST /api/rules/run` (runs local actions on demand; `arrivalOnly` counts matching messages whose redirect was skipped)
 
 PGP:
 

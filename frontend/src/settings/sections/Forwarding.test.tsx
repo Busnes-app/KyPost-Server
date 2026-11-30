@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MailForwarding } from "../../api/mailForwarding";
 import { AuthContext, type AuthState } from "../../auth";
+import { Filters } from "./Filters";
 import { MailPanel } from "../../pages/settings/MailPanel";
 
 const endpoint = "/api/mail/forwarding";
@@ -158,8 +159,8 @@ describe("Settings → Mail → Forwarding", () => {
   });
 
   it("reports forwarding off while unavailable but lets the user disable and remove saved settings", async () => {
-    let state: MailForwarding = { ...initial, available: false, reason: "The relay is not qualified.", enabled: true,
-      destinationId: destination.id, destinations: [destination], days: [{ day: "2026-11-29", count: 0 }] };
+    let state = { ...initial, available: false, reason: "The relay is not qualified.", enabled: true,
+      destinationId: destination.id, destinations: [destination], outcomes: { relayed: 5, failed: 0, uncertain: 0, pending: 0, noScan: 2, suspect: 0, keptLocal: 0 } };
     fetchMock.mockImplementation(async (url, init) => {
       if (url === endpoint && !init.method) return Response.json(state);
       if (url === endpoint && init.method === "PUT") { state = { ...state, enabled: false, revision: 6 }; return noContent(); }
@@ -174,8 +175,9 @@ describe("Settings → Mail → Forwarding", () => {
     expect(screen.getByText(/The relay is not qualified/)).toBeDefined();
     expect(screen.getByText(/Verified, not forwarding/)).toBeDefined();
     expect(screen.queryByRole("button", { name: /enable forwarding|verify|resend/i })).toBeNull();
-    await userEvent.click(screen.getByText("Forwarding counts by day (UTC)"));
-    expect(screen.getByRole("row", { name: "2026-11-29 0" })).toBeDefined();
+    await userEvent.click(screen.getByText("Forwarding outcomes (last 30 days)"));
+    expect(screen.getByRole("row", { name: "Accepted by the relay 5" })).toBeDefined();
+    expect(screen.getByRole("row", { name: "Kept locally: no trusted scan verdict 2" })).toBeDefined();
     await userEvent.click(screen.getByRole("button", { name: "Disable forwarding…" }));
     const disable = within(screen.getByRole("dialog", { name: "Disable forwarding" }));
     expect(disable.getByText(/does not recall mail already sent or in flight/)).toBeDefined();
@@ -234,5 +236,42 @@ describe("Settings → Mail → Forwarding", () => {
       expect(writes().map(([url, init]) => [url, init.method, init.body, new Headers(init.headers).get("X-KyPost-Step-Up")]))
         .toEqual([[endpoint, "PUT", body, null], [endpoint, "PUT", body, challenge]]);
     }
+  });
+});
+
+
+it("shows the copy-only filter warning and sends the selected ID with fresh ruleset consent", async () => {
+  const rule = { id: "rule-a", name: "Invoices", enabled: true, order: 0, scope: {}, rev: 1, createdAt: "", updatedAt: "",
+    guiEditable: true, match: { op: "allof", conditions: [{ field: "subject", comparator: "contains", value: "Invoice" }] },
+    actions: [{ type: "archive" }] };
+  fetchMock.mockImplementation(async (url, init) => {
+    if (url === "/api/rules") return Response.json({ rules: [rule], revision: 8 });
+    if (url === endpoint) return Response.json({ ...initial, destinations: [destination, { ...destination, id: "pending", verified: false }] });
+    if (url === "/api/labels") return Response.json({ configured: [] });
+    if (url === "/api/rules/rule-a" && init.method === "PUT") return Response.json(rule);
+    return credentialEndpoint(url);
+  });
+  render(<AuthContext.Provider value={alice}><Filters /></AuthContext.Provider>);
+  await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const type = screen.getByDisplayValue("archive");
+  await screen.findByRole("option", { name: "Redirect and keep a copy" });
+  await userEvent.selectOptions(type, "redirect");
+  const chooser = screen.getByLabelText("Verified forwarding destination");
+  expect(within(chooser).getAllByRole("option")).toHaveLength(2);
+  await userEvent.selectOptions(chooser, destination.id);
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Confirm filter change" }));
+  expect(dialog.getByText(/always keep a copy in KyPost/)).toBeDefined();
+  expect(dialog.getByText(displayedAddress)).toBeDefined();
+  await enterPassword(dialog);
+  const confirm = dialog.getByRole("button", { name: "Confirm filter change" });
+  expect(confirm.hasAttribute("disabled")).toBe(true);
+  await userEvent.click(dialog.getByRole("checkbox", { name: /not end-to-end encrypted/ }));
+  await userEvent.click(confirm);
+  await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url === "/api/rules/rule-a")).toBe(true));
+  const edit = fetchMock.mock.calls.find(([url]) => url === "/api/rules/rule-a");
+  expect(JSON.parse(String(edit?.[1].body))).toMatchObject({
+    actions: [{ type: "redirect", value: destination.id }],
+    forwardConsent: { revision: 8, version: 1, authSecret: expect.stringMatching(/^[a-f0-9]{64}$/) },
   });
 });

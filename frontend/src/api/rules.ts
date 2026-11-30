@@ -1,4 +1,4 @@
-import { getJSON, postJSON, putJSON, deleteJSON } from "./client";
+import { getJSON, postJSON, putJSON, deleteJSON, type captureBrowserSession } from "./client";
 
 export type RuleScope = {
   folders?: string[];
@@ -40,29 +40,36 @@ export type Rule = {
   guiEditable: boolean;
 };
 
-type RulesListResponse = {
-  rules: Rule[];
+type RulesListResponse = { rules: Rule[]; revision?: number };
+
+export type ProtectedRuleEdit = {
+  write: ReturnType<typeof captureBrowserSession>["writeJSON"];
+  headers: Record<string, string>;
+  consent: Record<string, string | number>;
 };
 
-export async function listRules(): Promise<Rule[]> {
+export async function listRules(): Promise<RulesListResponse> {
   const res = await getJSON<RulesListResponse>("/api/rules");
-  return res.rules ?? [];
+  return { rules: res.rules ?? [], revision: res.revision };
 }
 
 export function createRule(rule: Partial<Rule>): Promise<Rule> {
   return postJSON<Rule>("/api/rules", rule);
 }
 
-export function updateRule(id: string, rule: Partial<Rule>): Promise<Rule> {
-  return putJSON<Rule>(`/api/rules/${encodeURIComponent(id)}`, rule);
+export function updateRule(id: string, rule: Partial<Rule>, edit?: ProtectedRuleEdit): Promise<Rule> {
+  const path = `/api/rules/${encodeURIComponent(id)}`;
+  return edit ? edit.write("PUT", path, { ...rule, forwardConsent: edit.consent }, edit.headers) : putJSON<Rule>(path, rule);
 }
 
-export function deleteRule(id: string): Promise<{ ok: boolean; removed: boolean }> {
-  return deleteJSON<{ ok: boolean; removed: boolean }>(`/api/rules/${encodeURIComponent(id)}`);
+export function deleteRule(id: string, edit?: ProtectedRuleEdit): Promise<{ ok: boolean; removed: boolean }> {
+  const path = `/api/rules/${encodeURIComponent(id)}`;
+  return edit ? edit.write("DELETE", path, { forwardConsent: edit.consent }, edit.headers) : deleteJSON(path);
 }
 
-export function reorderRules(ids: string[]): Promise<{ ok: boolean }> {
-  return postJSON<{ ok: boolean }>("/api/rules/reorder", { ids });
+export function reorderRules(ids: string[], edit?: ProtectedRuleEdit): Promise<{ ok: boolean }> {
+  const path = "/api/rules/reorder";
+  return edit ? edit.write("POST", path, { ids, forwardConsent: edit.consent }, edit.headers) : postJSON(path, { ids });
 }
 
 export async function getRuleSieve(id: string): Promise<string> {
@@ -70,8 +77,9 @@ export async function getRuleSieve(id: string): Promise<string> {
   return res.script;
 }
 
-export function putRuleSieve(id: string, script: string): Promise<Rule> {
-  return putJSON<Rule>(`/api/rules/${encodeURIComponent(id)}/sieve`, { script });
+export function putRuleSieve(id: string, script: string, edit?: ProtectedRuleEdit): Promise<Rule> {
+  const path = `/api/rules/${encodeURIComponent(id)}/sieve`;
+  return edit ? edit.write("PUT", path, { script, forwardConsent: edit.consent }, edit.headers) : putJSON(path, { script });
 }
 
 export type RunRulesResult = {
@@ -79,6 +87,7 @@ export type RunRulesResult = {
   matched: number;
   applied: number;
   failed: number;
+  arrivalOnly?: number;
 };
 
 export function runRulesNow(mailbox: string): Promise<RunRulesResult> {

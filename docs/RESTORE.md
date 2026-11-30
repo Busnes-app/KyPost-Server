@@ -52,6 +52,8 @@ This resolver also sees IMAP, SMTP and WKD lookups. Verify container DNS with
 
 ## What a capsule carries
 
+[Forwarding](FORWARDING.md#after-a-restore) restores preferences, rules and recent outcomes, not send authority. Capsules and bulk mail snapshots exclude queued ciphertext and the operator’s `forwarding.json`; older snapshots are fenced before publication. Pending originals can still file locally.
+
 - Encrypted domain relay configuration and its matching dedicated master key. Collection and drills decrypt the collected bytes and check the historical domain/issuer binding. A missing or corrupt key refuses backup; see [relay recovery](DOMAIN_RELAY.md#storage-recovery-and-activation).
 
 - Configuration and accounts, including opaque client-wrapped PGP keys.

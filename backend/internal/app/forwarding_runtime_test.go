@@ -38,12 +38,19 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 		changeRule bool
 		result     int
 		wantLocal  bool
+		redirect   string
 	}{
-		{"keep-copy", ingress.ScanClean, true, true, false, 250, true},
-		{"no-copy-only-on-acceptance", ingress.ScanClean, false, true, false, 250, false},
-		{"no-copy-uncertain-falls-back", ingress.ScanClean, false, true, false, 0, true},
-		{"unknown-scanner-verdict", ingress.ScanUnknown, false, false, false, 0, true},
-		{"mutated-rules-before-dispatch", ingress.ScanClean, false, false, true, 0, true},
+		{"keep-copy", ingress.ScanClean, true, true, false, 250, true, ""},
+		{"no-copy-only-on-acceptance", ingress.ScanClean, false, true, false, 250, false, ""},
+		{"no-copy-uncertain-falls-back", ingress.ScanClean, false, true, false, 0, true, ""},
+		{"unknown-scanner-verdict", ingress.ScanUnknown, false, false, false, 0, true, ""},
+		{"mutated-rules-before-dispatch", ingress.ScanClean, false, false, true, 0, true, ""},
+		{"redirect-only-keeps-copy", ingress.ScanClean, false, true, false, 250, true, "only"},
+		{"global-duplicate-redirect-keeps-copy", ingress.ScanClean, false, true, false, 250, true, "dedupe"},
+		{"preceding-stop-prevents-redirect", ingress.ScanClean, false, false, false, 0, true, "stop"},
+		{"first-rcpt-before-grant-keeps-local", ingress.ScanClean, false, false, false, 0, true, "late"},
+		{"redirect-edit-cancels-before-dispatch", ingress.ScanClean, false, false, true, 0, true, "only"},
+		{"final-junk-prevents-redirect", ingress.ScanClean, false, false, false, 0, true, "junk"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, owners := receivingFixture(t)
@@ -82,6 +89,11 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			profile, observed := forwardRuntimeRelay(t, tc.result)
 			r.forwarding = profile
 			tagKey := profile.key("confirmation")
+			if tc.redirect == "late" {
+				if err := r.bind(ctx, "runtime-forward", sender, source); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := r.life.WithNativeForwardingAccess(ctx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, u.ID, target, func(ctx context.Context, stamp string) error {
 				c, err := r.holding.RequestForwardConfirmation(ctx, u.ID, "", target, stamp, tagKey[:])
 				if err != nil {
@@ -93,6 +105,33 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				}
 				if err := r.holding.ConfirmForwardDestination(ctx, c.Token, challenge, stamp); err != nil {
 					return err
+				}
+				if tc.redirect != "" {
+					store, err := rules.New(config.UserDir(r.stateDir, u.ID))
+					if err != nil {
+						return err
+					}
+					match := rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "subject", Comparator: "contains", Value: subject}}}
+					if tc.redirect == "stop" {
+						if _, err := store.Upsert(rules.Rule{Name: "Stop first", Enabled: true, Match: match, Actions: []rules.Action{{Type: "stop"}}}); err != nil {
+							return err
+						}
+					}
+					if _, err := store.Upsert(rules.Rule{Name: "Redirect", Enabled: true, Match: match, Actions: []rules.Action{{Type: "redirect", Value: c.DestinationID}}}); err != nil {
+						return err
+					}
+					if tc.redirect == "junk" {
+						if _, err := store.Upsert(rules.Rule{Name: "Final junk", Enabled: true, Match: match, Actions: []rules.Action{{Type: "spam"}}}); err != nil {
+							return err
+						}
+					}
+					list, rev, err := store.Snapshot()
+					if err != nil {
+						return err
+					}
+					if err := r.holding.SetForwardRedirects(ctx, u.ID, rev, rules.ForwardRoutingHash(list), map[string]string{c.DestinationID: stamp}, nil); err != nil || tc.redirect != "dedupe" {
+						return err
+					}
 				}
 				return r.holding.UpdateForwardConsent(ctx, u.ID, c.DestinationID, stamp, true, tc.keep, 0)
 			}); err != nil {
@@ -113,13 +152,13 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			jobs, err := r.holding.ReadyForwardAttempts(ctx)
-			if err != nil || (len(jobs) == 1) != (tc.scan == ingress.ScanClean) {
+			if err != nil || (len(jobs) == 1) != (tc.send || tc.changeRule) {
 				t.Fatalf("first accept staged %d jobs for verdict %d: %v", len(jobs), tc.scan, err)
 			}
 			if d, err = r.holding.Get(ctx, receivingGateway, d.ID); err != nil {
 				t.Fatal(err)
 			}
-			if !tc.keep && tc.scan == ingress.ScanClean && (len(d.Raw) != 0 || d.Copies[u.ID].Kind != ingress.CopyOwner || bytes.Contains(d.Copies[u.ID].Raw, []byte(subject))) {
+			if tc.redirect == "" && !tc.keep && tc.scan == ingress.ScanClean && (len(d.Raw) != 0 || d.Copies[u.ID].Kind != ingress.CopyOwner || bytes.Contains(d.Copies[u.ID].Raw, []byte(subject))) {
 				t.Fatal("no-copy did not retain an owner-key-sealed original")
 			}
 			if tc.changeRule {
@@ -149,7 +188,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 					t.Fatalf("local copy = %t, want %t: %v", got, want, err)
 				}
 			}
-			checkLocal(tc.keep || tc.scan != ingress.ScanClean)
+			checkLocal(tc.keep || tc.scan != ingress.ScanClean || tc.redirect != "")
 			if err := r.dispatchForwards(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -185,6 +224,13 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			if d, err = r.holding.Get(ctx, d.Gateway, d.ID); err != nil || d.State != "archived" {
 				t.Fatalf("receipt was not settled: %s, %v", d.State, err)
 			}
+			outcomes, err := r.holding.ForwardOutcomes(ctx, u.ID)
+			if err != nil || outcomes.Relayed != boolCount(tc.send && tc.result == 250) || outcomes.Uncertain != boolCount(tc.send && tc.result == 0) || outcomes.NoScan != boolCount(tc.scan == ingress.ScanUnknown) {
+				t.Fatal("unexpected forwarding totals", outcomes, err)
+			}
+			if other, err := r.holding.ForwardOutcomes(ctx, owners[1].ID); err != nil || other != (ingress.ForwardOutcomes{}) {
+				t.Fatal("another owner saw the forwarding totals", other, err)
+			}
 			if tc.name == "no-copy-only-on-acceptance" {
 				if err := r.holding.RemoveForwardDestination(ctx, u.ID, jobs[0].Destination); err != nil {
 					t.Fatal(err)
@@ -200,12 +246,22 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 						t.Fatalf("feedback mapped outside its attempt or lost its consent-independent scope: %v", err)
 					}
 				}
+				if got, err := r.holding.ForwardOutcomes(ctx, u.ID); err != nil || got.Relayed != 0 || got.Failed != 1 {
+					t.Fatal("late authenticated bounce did not update exactly one outcome", got, err)
+				}
 				if other, err := st.Suppressions(ctx, owners[1].ID, time.Now().Unix()); err != nil || len(other) != 0 {
 					t.Fatal("feedback changed a different owner", err)
 				}
 			}
 		})
 	}
+}
+
+func boolCount(v bool) int64 {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 func forwardRuntimeRelay(t *testing.T, result int) (*forwardProfile, <-chan forwardWireReceipt) {

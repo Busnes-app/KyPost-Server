@@ -236,7 +236,7 @@ func (s *Store) UpdateForwardConsent(ctx context.Context, owner, destination, cu
 		owner, destination, destRevision, active, keep, revision, now); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_jobs WHERE owner=? AND revision<>?`, owner, revision); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_jobs WHERE owner=? AND revision>0 AND revision<>?`, owner, revision); err != nil {
 		return err
 	}
 	if err := forwardAudit(ctx, tx, owner, destination, action, revision, now); err != nil {
@@ -328,7 +328,7 @@ func (s *Store) RemoveForwardDestination(ctx context.Context, owner, id string) 
 }
 
 var forwardOwnerTables = [...]string{
-	"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts", "forward_arrivals",
+	"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts", "forward_arrivals", "forward_receipts", "forward_redirect_arrivals", "forward_redirect_grants",
 }
 
 func (s *Store) PurgeForwardOwners(ctx context.Context, owners []string) error {

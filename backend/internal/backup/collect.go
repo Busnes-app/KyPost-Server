@@ -141,7 +141,7 @@ func (s *Service) collect(ctx context.Context) (recoveryclient.Payload, error) {
 	// Snapshot receiving before any mailbox: a delivery archived after this
 	// snapshot is still pending in it and re-imports idempotently, whereas a
 	// tombstone captured before its mailbox commit would lose that mail.
-	const ingressRel = "receiving/ingress.db"
+	const ingressRel = ingressBackupPath
 	ingressPath := filepath.Join(s.dirs.State, filepath.FromSlash(ingressRel))
 	ingressHeld := false
 	if dbbackend.Postgres() {
@@ -157,7 +157,7 @@ func (s *Service) collect(ctx context.Context) (recoveryclient.Payload, error) {
 			err = bulk.snapshot(ctx, ingressPath, "state/"+ingressRel)
 		} else {
 			var raw []byte
-			if raw, err = state.SnapshotDB(ctx, ingressPath, scratch); err == nil {
+			if raw, err = snapshotIngress(ctx, ingressPath, scratch); err == nil {
 				err = add("state/"+ingressRel, raw)
 			}
 		}
@@ -195,7 +195,7 @@ func (s *Service) collect(ctx context.Context) (recoveryclient.Payload, error) {
 					}
 					return fmt.Errorf("backup directory is not a directory")
 				}
-				if d.IsDir() || r.prefix == "state" && rel == ingressRel {
+				if d.IsDir() || r.prefix == "state" && rel == ingressRel || r.prefix == "private" && rel == forwardProfileName {
 					return nil
 				}
 				if snapshotDatabase(d.Name()) {

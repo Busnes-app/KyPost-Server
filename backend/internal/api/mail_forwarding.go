@@ -124,7 +124,7 @@ func (s *Server) handleMailForwarding(w http.ResponseWriter, r *http.Request) {
 	}
 	if holding == nil {
 		if read {
-			writeJSON(w, http.StatusOK, forwardingView(ingress.ForwardSettings{KeepCopy: true, Destinations: []ingress.ForwardDestination{}}, false))
+			writeJSON(w, http.StatusOK, forwardingView(ingress.ForwardSettings{KeepCopy: true, Destinations: []ingress.ForwardDestination{}}, ingress.ForwardOutcomes{}, false))
 		} else {
 			writeUnavailable(w)
 		}
@@ -134,6 +134,7 @@ func (s *Server) handleMailForwarding(w http.ResponseWriter, r *http.Request) {
 
 	var confirmation ingress.ForwardConfirmation
 	var settings ingress.ForwardSettings
+	var outcomes ingress.ForwardOutcomes
 	address := change.Address
 	if r.Method == http.MethodPost && id != "" || r.Method == http.MethodPut && *change.Enabled {
 		if r.Method == http.MethodPut {
@@ -146,6 +147,9 @@ func (s *Server) handleMailForwarding(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case read:
 				settings, err = holding.ForwardSettings(ctx, u.ID)
+				if err == nil {
+					outcomes, err = holding.ForwardOutcomes(ctx, u.ID)
+				}
 				return err
 			case r.Method == http.MethodDelete:
 				return holding.RemoveForwardDestination(ctx, u.ID, id)
@@ -168,7 +172,7 @@ func (s *Server) handleMailForwarding(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeUnavailable(w)
 	case read:
-		writeJSON(w, http.StatusOK, forwardingView(settings, origin != ""))
+		writeJSON(w, http.StatusOK, forwardingView(settings, outcomes, origin != ""))
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -226,12 +230,13 @@ func readForwardJSON(body io.Reader, out any) bool {
 	return d.Decode(out) == nil && d.Decode(new(any)) == io.EOF
 }
 
-func forwardingView(settings ingress.ForwardSettings, available bool) any {
+func forwardingView(settings ingress.ForwardSettings, outcomes ingress.ForwardOutcomes, available bool) any {
 	result := struct {
 		ingress.ForwardSettings
-		Available bool   `json:"available"`
-		Reason    string `json:"reason,omitempty"`
-	}{ForwardSettings: settings, Available: available}
+		Outcomes  ingress.ForwardOutcomes `json:"outcomes"`
+		Available bool                    `json:"available"`
+		Reason    string                  `json:"reason,omitempty"`
+	}{ForwardSettings: settings, Outcomes: outcomes, Available: available}
 	if !available {
 		result.Reason = "Automatic forwarding requires a qualified self-hosted receiving and relay configuration."
 	}

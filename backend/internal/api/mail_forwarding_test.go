@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -178,6 +179,7 @@ func TestForwardConfirmAndConsentHTTP(t *testing.T) {
 	status(call("PUT", path, put, origin, "wrong", true, true), http.StatusForbidden)
 	status(call("PUT", path, put, origin, "exact", true, true), http.StatusNoContent)
 	status(call("PUT", path, put, origin, "exact", true, true), http.StatusConflict)
+	checkForwardRuleHTTP(t, call, origin, id, foreign.DestinationID, address)
 	status(call("DELETE", add+"/"+id, `{}`, origin, "exact", true, true), http.StatusNoContent)
 	status(call("DELETE", add+"/"+id, `{}`, origin, "exact", true, true), http.StatusNotFound)
 	w = call("GET", path, "", "", "", true, false)
@@ -191,6 +193,65 @@ func TestForwardConfirmAndConsentHTTP(t *testing.T) {
 		}
 	}
 	t.Fatal("public confirmation redemption was not rate-limited")
+}
+
+func checkForwardRuleHTTP(t *testing.T, call func(string, string, string, string, string, bool, bool) *httptest.ResponseRecorder,
+	origin, destination, foreign, address string) {
+	t.Helper()
+	send := func(method, path, body, proof string, csrf bool, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := call(method, path, body, origin, proof, true, csrf)
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d want %d: %s", method, path, w.Code, want, w.Body)
+		}
+		return w
+	}
+	const base = "/api/rules"
+	const match = `"match":{"op":"allof","conditions":[{"field":"subject","comparator":"contains","value":"receipt"}]}`
+	stop := `{"name":"Stop receipts","enabled":true,` + match + `,"actions":[{"type":"stop"}]}`
+	getID := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var rule rulePayload
+		if err := json.Unmarshal(w.Body.Bytes(), &rule); err != nil || rule.ID == "" {
+			t.Fatal("invalid rule response", err)
+		}
+		return rule.ID
+	}
+	stopID := getID(send("POST", base, stop, "", true, http.StatusOK))
+	redirect := `{"name":"Redirect receipts","enabled":true,` + match + `,"actions":[{"type":"redirect","value":"` + destination + `"}]}`
+	protected := func(body string, revision int) string {
+		return strings.TrimSuffix(body, "}") + fmt.Sprintf(`,"forwardConsent":{"revision":%d,"version":1}}`, revision)
+	}
+	send("POST", base, redirect, "", true, http.StatusConflict)
+	send("POST", base, protected(redirect, 1), "exact", false, http.StatusForbidden)
+	send("POST", base, protected(redirect, 1), "wrong", true, http.StatusForbidden)
+	send("POST", base, protected(strings.Replace(redirect, destination, foreign, 1), 1), "exact", true, http.StatusNotFound)
+	id := getID(send("POST", base, protected(redirect, 1), "exact", true, http.StatusOK))
+	send("DELETE", base+"/"+stopID, "", "", true, http.StatusConflict)
+	send("PUT", base+"/"+stopID, strings.Replace(stop, `"enabled":true`, `"enabled":false`, 1), "", true, http.StatusConflict)
+	send("POST", base+"/reorder", `{"ids":["`+id+`","`+stopID+`"]}`, "", true, http.StatusConflict)
+	send("PUT", base+"/"+stopID, protected(stop, 1), "exact", true, http.StatusConflict)
+	unrelated := `{"name":"Mark read","enabled":true,` + match + `,"actions":[{"type":"read"}]}`
+	send("POST", base, unrelated, "", true, http.StatusOK)
+	sieve := base + "/" + id + "/sieve"
+	var script struct{ Script string }
+	if err := json.Unmarshal(send("GET", sieve, "", "", false, http.StatusOK).Body.Bytes(), &script); err != nil ||
+		!strings.Contains(script.Script, `redirect :copy "`+address+`";`) || strings.Contains(script.Script, destination) {
+		t.Fatalf("Sieve did not compile the owned literal address: %+v, %v", script, err)
+	}
+	scriptBody := func(source string) string {
+		t.Helper()
+		b, err := json.Marshal(map[string]string{"script": source})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	send("PUT", sieve, scriptBody(strings.Replace(script.Script, "redirect :copy", "redirect", 1)), "", true, http.StatusBadRequest)
+	changed := scriptBody(strings.Replace(script.Script, "receipt", "invoice", 1))
+	send("PUT", sieve, changed, "", true, http.StatusConflict)
+	send("PUT", sieve, protected(changed, 3), "exact", true, http.StatusOK)
+	send("DELETE", base+"/"+id, `{"forwardConsent":{"revision":4,"version":1}}`, "exact", true, http.StatusOK)
 }
 
 func TestForwardingUnavailableInMulti(t *testing.T) {

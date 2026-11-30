@@ -168,12 +168,13 @@ function ForwardingView({ data, canChange, start }: { data: MailForwarding; canC
         <button type="submit">Send verification email…</button>
       </form>)}
     {addressError && <p role="alert" className="notice notice-error">{addressError}</p>}
-    {!!data.days?.length && <details>
-      <summary>Forwarding counts by day (UTC)</summary>
+    {data.outcomes && <details>
+      <summary>Forwarding outcomes (last 30 days)</summary>
+      <p>Relay acceptance does not guarantee delivery to the destination inbox.</p>
       <table className="mail-block-days">
-        <thead><tr><th scope="col">Date (UTC)</th><th scope="col">Count</th></tr></thead>
-        <tbody>{data.days.map(({ day, count }) => <tr key={day}>
-          <th scope="row"><time dateTime={day}>{day}</time></th><td>{count.toLocaleString()}</td>
+        <thead><tr><th scope="col">Outcome</th><th scope="col">Messages</th></tr></thead>
+        <tbody>{data.outcomes.map(({ key, label, count }) => <tr key={key}>
+          <th scope="row">{label}</th><td>{count.toLocaleString()}</td>
         </tr>)}</tbody>
       </table>
     </details>}

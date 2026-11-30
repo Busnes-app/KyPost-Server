@@ -108,8 +108,11 @@ func Evaluate(ctx context.Context, input EvalInput, activeRules []Rule) Outcome 
 			continue
 		}
 		outcome.Matched = append(outcome.Matched, r.Name)
-		outcome.Applied = append(outcome.Applied, r.Actions...)
 		for _, a := range r.Actions {
+			if a.Type == "redirect" && outcome.Stopped {
+				continue
+			}
+			outcome.Applied = append(outcome.Applied, a)
 			if a.Type == "stop" {
 				outcome.Stopped = true
 			}
@@ -172,8 +175,10 @@ func ApplyOutcome(ctx context.Context, c imapadapter.Client, mailbox string, inp
 			err = c.ApplyInboxAction(ctx, messageID, "spam", mailbox, "")
 		case "delete":
 			err = c.ApplyInboxAction(ctx, messageID, "delete", mailbox, "")
+		case "redirect":
+			continue
 		case "stop":
-			// pure control flow, no call.
+			// Pure control flow.
 		default:
 			err = fmt.Errorf("unsupported action type %q", action.Type)
 		}

@@ -26,4 +26,12 @@ A no-copy forward requires one frozen recipient mailbox and an original that KyP
 
 To disable forwarding for the install, stop all three processes, remove the profile from `SECRET_DIR`, and restart. Pending originals file locally when ordinary import resumes. Verify the spool has drained before rolling back to a binary that does not understand the sealed fallback. Do not restore the profile from a mailbox backup and assume a pending job or old consent can authorize new sends. Requalify the operator profile separately after recovery.
 
-Copy-only rule redirects and their Sieve representation are not available yet. The full design and launch gates are in [the approved spec](superpowers/specs/2026-11-29-blocks-and-forwarding-design.md).
+In **Settings → Filters**, choose **Redirect and keep a copy** and select a verified destination. This is independent of the forward-all switch. Confirm the change with your account credential (and second factor if enrolled) or KySignOn. The Sieve editor uses `redirect :copy "address@example.test";` with `require "copy";`. Only the first matching redirect applies; `stop` can prevent it. If forward-all chooses the same address, KyPost sends once and keeps the local copy even if the global keep-copy switch is off. Historical mail, manual runs and quarantine releases never redirect.
+
+In **Settings → Mail → Forwarding**, expand **Forwarding outcomes (last 30 days)**. Counts are for arrivals, not attempts, and appear for mail observed by this version. They distinguish relay acceptance, reported failure, uncertain acceptance, waiting for the relay, and mail kept locally without egress (including when no trusted scan verdict was available). A message sent to two destinations counts once; failure or uncertainty on one affects that message’s outcome. The relay's acceptance is not proof of inbox delivery.
+
+### After a restore
+
+New capsules and restic snapshots contain saved destinations, filter rules, recent outcomes and ordinary receipt obligations. They exclude pending forwarding ciphertext, old confirmation challenges and the operator’s `forwarding.json` (including its keys and relay credential). The restore also strips pending jobs and consent from older snapshots before publication. Still-pending originals stay on the ordinary local path; already-discarded no-copy originals cannot be recovered. Requalify and provision the operator profile separately, then reverify the destination and explicitly enable forward-all or confirm the saved redirect rules again. Re-enabling cannot send mail already in the restored buffer.
+
+The full design and launch gates are in [the approved spec](superpowers/specs/2026-11-29-blocks-and-forwarding-design.md).

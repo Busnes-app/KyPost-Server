@@ -1088,12 +1088,12 @@ func (s *Server) routesNotifications(mux *http.ServeMux) {
 // routesRules registers the filter-rule builder and the Sieve editor.
 func (s *Server) routesRules(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/rules", s.withMailAuth(s.handleRules))
-	mux.HandleFunc("POST /api/rules", s.withAuth(s.handleRules))
-	mux.HandleFunc("PUT /api/rules/{id}", s.withAuth(s.handleRuleByID))
-	mux.HandleFunc("DELETE /api/rules/{id}", s.withAuth(s.handleRuleByID))
-	mux.HandleFunc("POST /api/rules/reorder", s.withAuth(s.handleRulesReorder))
+	mux.HandleFunc("POST /api/rules", s.withAuth(s.withSameOrigin(withActionDigestLimit(1<<20, s.handleRules))))
+	mux.HandleFunc("PUT /api/rules/{id}", s.withAuth(s.withSameOrigin(withActionDigestLimit(1<<20, s.handleRuleByID))))
+	mux.HandleFunc("DELETE /api/rules/{id}", s.withAuth(s.withSameOrigin(withActionDigestLimit(1<<20, s.handleRuleByID))))
+	mux.HandleFunc("POST /api/rules/reorder", s.withAuth(s.withSameOrigin(withActionDigestLimit(1<<20, s.handleRulesReorder))))
 	mux.HandleFunc("GET /api/rules/{id}/sieve", s.withMailAuth(s.handleRuleSieve))
-	mux.HandleFunc("PUT /api/rules/{id}/sieve", s.withAuth(s.handleRuleSieve))
+	mux.HandleFunc("PUT /api/rules/{id}/sieve", s.withAuth(s.withSameOrigin(withActionDigestLimit(1<<20, s.handleRuleSieve))))
 	mux.HandleFunc("POST /api/rules/run", s.withMailAuth(s.withMailbox(s.handleRulesRun)))
 }
 

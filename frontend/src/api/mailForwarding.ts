@@ -7,8 +7,8 @@ const destinationIdPattern = /^[\w-]{1,128}$/;
 
 type Destination = { id: string; address: string; verified: boolean };
 type ForwardingSettings = { destinationId: string; enabled: boolean; keepCopy: boolean; revision: number };
-type Day = { day: string; count: number };
-export type MailForwarding = ForwardingSettings & { available: boolean; reason?: string; destinations: Destination[]; days?: Day[] };
+type Outcome = { key: string; label: string; count: number };
+export type MailForwarding = ForwardingSettings & { available: boolean; reason?: string; destinations: Destination[]; outcomes?: Outcome[] };
 export type ForwardingAction =
   | { kind: "update"; settings: ForwardingSettings }
   | { kind: "add"; address: string }
@@ -23,13 +23,23 @@ function readDestination(value: unknown): Destination {
   return { id: value.id, address: value.address, verified: value.verified };
 }
 
-function readDay(value: unknown): Day {
-  if (typeof value !== "object" || value === null || !("day" in value) || typeof value.day !== "string" ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(value.day) || !("count" in value) || typeof value.count !== "number" ||
-      !Number.isSafeInteger(value.count) || value.count < 0) invalid();
-  const time = Date.parse(value.day);
-  if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== value.day) invalid();
-  return { day: value.day, count: value.count };
+const outcomeLabels = {
+  relayed: "Accepted by the relay",
+  failed: "Forwarding failed",
+  uncertain: "Relay acceptance uncertain",
+  pending: "Waiting for the relay",
+  noScan: "Kept locally: no trusted scan verdict",
+  suspect: "Kept locally: scan did not clear the message",
+  keptLocal: "Kept locally: other forwarding checks",
+};
+
+function readOutcomes(value: unknown): Outcome[] {
+  if (typeof value !== "object" || value === null) invalid();
+  return Object.entries(outcomeLabels).map(([key, label]) => {
+    const count: unknown = Reflect.get(value, key);
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) invalid();
+    return { key, label, count };
+  });
 }
 
 export async function readMailForwarding(userId: string): Promise<MailForwarding | null> {
@@ -48,14 +58,11 @@ export async function readMailForwarding(userId: string): Promise<MailForwarding
       !("destinations" in data) || !Array.isArray(data.destinations) || data.destinations.length > maxForwardingDestinations) invalid();
   const reason = "reason" in data ? data.reason : undefined;
   if (reason !== undefined && typeof reason !== "string") invalid();
-  const rawDays = "days" in data ? data.days : undefined;
-  if (rawDays !== undefined && (!Array.isArray(rawDays) || rawDays.length > 30)) invalid();
-  const days = rawDays?.map(readDay).sort((a, b) => b.day.localeCompare(a.day));
+  const outcomes = "outcomes" in data ? readOutcomes(data.outcomes) : undefined;
   const destinations = data.destinations.map(readDestination);
-  if (new Set(destinations.map(({ id }) => id)).size !== destinations.length ||
-      (days && new Set(days.map(({ day }) => day)).size !== days.length)) invalid();
+  if (new Set(destinations.map(({ id }) => id)).size !== destinations.length) invalid();
   return { available: data.available, reason, enabled: data.enabled, keepCopy: data.keepCopy,
-    revision: data.revision, destinationId: data.destinationId, destinations, days };
+    revision: data.revision, destinationId: data.destinationId, destinations, outcomes };
 }
 
 export class UnverifiedForwardingChange extends Error {}

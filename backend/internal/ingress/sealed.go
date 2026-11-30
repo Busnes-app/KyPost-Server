@@ -144,8 +144,8 @@ func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, 
 		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", raw, digest, verdict, gateway, id); err != nil {
 			return err
 		}
-		if len(forwards) > 0 && verdict == ScanClean && sender != "" && gateway == LocalSMTPGateway && s.orgOf == nil {
-			if err := s.saveOptionalForwards(ctx, tx, gateway, id, bound, forwards); err != nil {
+		if sender != "" && gateway == LocalSMTPGateway && s.orgOf == nil {
+			if err := s.saveOptionalForwards(ctx, tx, gateway, id, bound, verdict, forwards); err != nil {
 				return err
 			}
 		}
@@ -191,7 +191,7 @@ func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, 
 		return err
 	}
 	if localSeal {
-		if err := s.saveOptionalForwards(ctx, tx, gateway, id, bound, forwards); err != nil {
+		if err := s.saveOptionalForwards(ctx, tx, gateway, id, bound, verdict, forwards); err != nil {
 			return err
 		}
 	}

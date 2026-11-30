@@ -43,6 +43,9 @@ func witnessForwardConsent(ctx context.Context, tx *sql.Tx, gateway, id, address
 	  WHERE s.owner=? AND s.enabled=1 AND a.verified_until>unixepoch()
 	  AND NOT EXISTS (SELECT 1 FROM bindings b WHERE b.gateway=? AND b.id=? AND b.mailbox=s.owner AND b.address<>?)`,
 		gateway, id, address, owner, gateway, id, address)
+	if err == nil {
+		err = witnessForwardRedirects(ctx, tx, gateway, id, address, owner)
+	}
 	if err != nil {
 		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT forward_arrival`); rollbackErr != nil {
 			return errors.Join(err, rollbackErr)
@@ -62,9 +65,7 @@ func (s *Store) ForwardArrivals(ctx context.Context, id string) ([]ForwardArriva
 	if s.orgOf != nil {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT w.owner,w.destination,w.revision,s.keep_copy FROM forward_arrivals w
-     JOIN forward_settings s ON s.owner=w.owner AND s.revision=w.revision AND s.destination=w.destination
-	 WHERE w.gateway=? AND w.id=? AND w.expires>unixepoch() AND s.enabled=1`, LocalSMTPGateway, id)
+	rows, err := s.db.QueryContext(ctx, liveForwardWitnesses+`SELECT owner,destination,revision,keep_copy,rules_hash FROM forward_witnesses WHERE gateway=? AND id=? ORDER BY revision DESC`, LocalSMTPGateway, id)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +74,7 @@ func (s *Store) ForwardArrivals(ctx context.Context, id string) ([]ForwardArriva
 	for rows.Next() {
 		k := ForwardScope{Cell: "install", Gateway: LocalSMTPGateway, Delivery: id}
 		var keep bool
-		if err := rows.Scan(&k.Owner, &k.Destination, &k.Revision, &keep); err != nil {
+		if err := rows.Scan(&k.Owner, &k.Destination, &k.Revision, &keep, &k.RulesHash); err != nil {
 			return nil, err
 		}
 		k.Mailbox = k.Owner

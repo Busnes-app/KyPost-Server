@@ -218,18 +218,20 @@ func QuarantineNativeRestore(dir string) (bool, error) {
 		return true, fmt.Errorf("cannot persist native restore epoch; preserve held staging and keep workers stopped: %w", err)
 	}
 	native, checkErr := nativeSnapshot(dir)
-	if !native && checkErr == nil && priorErr == nil && !prior {
+	if checkErr != nil {
+		return true, fmt.Errorf("restored native data is unqualified; keep workers stopped and preserve the staging files for reconciliation: %w", checkErr)
+	}
+	// Old queue and profile data are fenced before either restore path publishes.
+	if err := fenceRestoredForwarding(dir); err != nil {
+		return true, fmt.Errorf("cannot fence restored forwarding; keep workers stopped and preserve staging: %w", err)
+	}
+	if !native && priorErr == nil && !prior {
 		doc := vol.OpenDocument(path)
 		if err := vol.RemoveFile(path); err != nil {
 			return true, err
 		}
 		return false, doc.SyncDir()
 	}
-	if checkErr != nil {
-		return true, fmt.Errorf("restored native data is unqualified; keep workers stopped and preserve the staging files for reconciliation: %w", checkErr)
-	}
-	// Validation above is read-only. Only now mutate private, stopped staging;
-	// restored queue evidence cannot authorize a future provider submission.
 	if err := filepath.WalkDir(filepath.Join(dir, "state"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err

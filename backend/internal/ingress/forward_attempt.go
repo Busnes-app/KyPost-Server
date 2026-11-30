@@ -78,18 +78,16 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	var payload []byte
 	var recipient string
 	var now, attempt int64
-	err = tx.QueryRowContext(ctx, `SELECT j.payload,unixepoch(),COALESCE(x.attempt,0)+1,a.address FROM forward_jobs j
+	err = tx.QueryRowContext(ctx, liveForwardWitnesses+`SELECT j.payload,unixepoch(),COALESCE(x.attempt,0)+1,w.address FROM forward_jobs j
 	  JOIN deliveries d ON d.gateway=j.gateway AND d.id=j.delivery
-	  JOIN forward_settings s ON s.owner=j.owner AND s.destination=j.destination AND s.revision=j.revision
-	  JOIN forward_destinations a ON a.owner=j.owner AND a.id=j.destination AND a.revision=s.dest_revision
-	  JOIN forward_arrivals w ON w.gateway=j.gateway AND w.id=j.delivery AND w.owner=j.owner
-	    AND w.revision=j.revision AND w.destination=j.destination AND w.authority=a.authority AND w.expires>unixepoch()
+	  JOIN forward_witnesses w ON w.gateway=j.gateway AND w.id=j.delivery AND w.owner=j.owner
+	    AND w.revision=j.revision AND w.destination=j.destination
 	  LEFT JOIN forward_attempts x ON x.gateway=j.gateway AND x.delivery=j.delivery AND x.mailbox=j.mailbox AND x.destination=j.destination
 	    AND x.attempt=(SELECT MAX(y.attempt) FROM forward_attempts y WHERE y.gateway=j.gateway AND y.delivery=j.delivery AND y.mailbox=j.mailbox AND y.destination=j.destination)
 	  WHERE j.gateway=? AND j.delivery=? AND j.mailbox=? AND j.destination=? AND j.cell=? AND j.org='' AND j.owner=? AND j.revision=?
-	  AND j.expires>unixepoch() AND d.state='pending' AND d.scan_verdict=? AND s.enabled=1 AND a.authority=? AND a.verified_until>unixepoch()
+	  AND j.expires>unixepoch() AND d.state='pending' AND d.scan_verdict=? AND w.authority=? AND w.rules_hash=?
 	  AND (x.attempt IS NULL OR (x.outcome='pre-data-retry' AND x.retry_after<=unixepoch() AND x.attempt<3 AND x.revision=j.revision AND x.cell=j.cell AND x.owner=j.owner))`,
-		scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, scope.Owner, scope.Revision, ScanClean, currentAuthority).Scan(&payload, &now, &attempt, &recipient)
+		scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, scope.Owner, scope.Revision, ScanClean, currentAuthority, scope.RulesHash).Scan(&payload, &now, &attempt, &recipient)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrForwardAttempt
 	}

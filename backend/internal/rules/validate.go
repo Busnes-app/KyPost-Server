@@ -36,6 +36,7 @@ var knownActionTypes = map[string]bool{
 	"keyword":   true,
 	"unkeyword": true,
 	"move":      true,
+	"redirect":  true,
 	"read":      true,
 	"archive":   true,
 	"spam":      true,
@@ -49,6 +50,7 @@ var actionsNeedingValue = map[string]bool{
 	"keyword":   true,
 	"unkeyword": true,
 	"move":      true,
+	"redirect":  true,
 }
 
 // IsVisibilityChanging reports whether an action can remove a message from the
@@ -111,6 +113,9 @@ func ValidateRule(r Rule) error {
 		}
 		if actionsNeedingValue[a.Type] && strings.TrimSpace(a.Value) == "" {
 			return fmt.Errorf("action %q requires a value", a.Type)
+		}
+		if a.Type == "redirect" && !redirectID.MatchString(a.Value) {
+			return fmt.Errorf("redirect requires a verified destination ID")
 		}
 		if !IsVisibilityChanging(a.Type) {
 			continue

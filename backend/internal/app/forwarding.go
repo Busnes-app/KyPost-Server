@@ -24,6 +24,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
+	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -152,8 +153,10 @@ func (p *forwardProfile) feedback(d runDeps) func(context.Context, *ingress.Stor
 				if _, err := store.RecordSESEvent(ctx, id+":"+kind, owner, id, kind, recipient, now.Unix()); err != nil {
 					return err
 				}
-				_, _, err := store.EvaluateSESPause(ctx, owner, "", now.Unix())
-				return err
+				if _, _, err := store.EvaluateSESPause(ctx, owner, "", now.Unix()); err != nil {
+					return err
+				}
+				return holding.RecordForwardFeedbackOutcome(ctx, owner, to)
 			})
 		if errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, ingress.ErrForwardDestination) {
 			return nil
@@ -192,45 +195,62 @@ func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delive
 	if _, err := mailmsg.ForwardSRS(d.Sender, p.ReturnDomain, srsKey[:], time.Now()); err != nil {
 		return nil
 	}
-	var jobs []stagedForward
+	byOwner := map[string][]ingress.ForwardArrival{}
 	for _, arrival := range possible {
-		k := arrival.Scope
-		a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
+		byOwner[arrival.Scope.Owner] = append(byOwner[arrival.Scope.Owner], arrival)
+	}
+	var jobs []stagedForward
+	for owner, arrivals := range byOwner {
+		a, found, err := r.life.NativeMailboxAssignment(owner)
 		if err != nil || !found || !forwardSource(d, a) {
 			continue
 		}
-		to, err := r.holding.ForwardDestination(ctx, k.Owner, k.Destination)
-		if err != nil || r.forwardRefusal(ctx, k, a, d.Sender, raw, to) != nil {
-			continue
-		}
 		var verdict mailbox.Verdict
-		unlock, err := fsutil.LockFileContext(ctx, config.UserSettingsPath(r.configDir, k.Owner))
+		unlock, err := fsutil.LockFileContext(ctx, config.UserSettingsPath(r.configDir, owner))
 		if err != nil {
 			continue
 		}
-		_ = r.withForwardRules(ctx, k.Owner, func() bool {
+		_ = r.withForwardRules(ctx, owner, func() bool {
 			var clean bool
 			verdict, clean = r.forwardSort(ctx, a.Owner, raw)
 			return clean
-		}, func(policy string) error {
-			wire, err := mailmsg.PrepareForwardMIME(raw, k.Mailbox, a.Address, to, traceKey[:])
-			if err != nil {
-				return err
+		}, func(policy, rulesHash string) error {
+			for _, arrival := range arrivals {
+				k := arrival.Scope
+				if k.Revision < 0 && (k.Destination != verdict.ForwardRedirect || k.RulesHash != rulesHash) {
+					continue
+				}
+				// A matching redirect wins keep-copy, including the shared target.
+				arrival.KeepCopy = arrival.KeepCopy || verdict.ForwardRedirect != ""
+				if k.Revision < 0 && len(jobs) > 0 {
+					last := jobs[len(jobs)-1].Scope
+					if last.Owner == k.Owner && last.Destination == k.Destination {
+						continue
+					}
+				}
+				to, err := r.holding.ForwardDestination(ctx, k.Owner, k.Destination)
+				if err != nil || r.forwardRefusal(ctx, k, a, d.Sender, raw, to) != nil {
+					continue
+				}
+				wire, err := mailmsg.PrepareForwardMIME(raw, k.Mailbox, a.Address, to, traceKey[:])
+				if err != nil {
+					continue
+				}
+				k.Policy = policy
+				job, err := ingress.SealForwardJob(k, payloadKey[:], wire)
+				clear(wire)
+				if err == nil {
+					jobs = append(jobs, stagedForward{ForwardArrival: arrival, job: job, verdict: verdict})
+				}
 			}
-			defer clear(wire)
-			k.Policy = policy
-			job, err := ingress.SealForwardJob(k, payloadKey[:], wire)
-			if err == nil {
-				jobs = append(jobs, stagedForward{ForwardArrival: arrival, job: job, verdict: verdict})
-			}
-			return err
+			return nil
 		})
 		unlock()
 	}
 	return jobs
 }
 
-func (r *receivingRuntime) withForwardRules(ctx context.Context, owner string, prepare func() bool, run func(string) error) error {
+func (r *receivingRuntime) withForwardRules(ctx context.Context, owner string, prepare func() bool, run func(string, string) error) error {
 	rulesPath := filepath.Join(config.UserDir(r.stateDir, owner), "rules.json")
 	release, err := fsutil.LockFileContext(ctx, rulesPath)
 	if err != nil {
@@ -244,15 +264,22 @@ func (r *receivingRuntime) withForwardRules(ctx context.Context, owner string, p
 	// The sorter may initialize a missing rules file. Bind the resulting
 	// snapshot under the same locks used by the writers.
 	stamp := sha256.New()
+	var rulesHash string
 	for _, path := range []string{rulesPath, settingsPath} {
 		b, err := os.ReadFile(path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		if path == rulesPath {
+			rulesHash, err = rules.ForwardRoutingFileHash(b)
+			if err != nil {
+				return err
+			}
+		}
 		hash := sha256.Sum256(b)
 		_, _ = stamp.Write(hash[:])
 	}
-	return run(hex.EncodeToString(stamp.Sum(nil)))
+	return run(hex.EncodeToString(stamp.Sum(nil)), rulesHash)
 }
 
 func forwardSource(d ingress.Delivery, a sso.NativeAssignment) bool {
@@ -326,27 +353,27 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 	if err != nil {
 		return err
 	}
-	err = r.life.WithNativeForwardingAccess(attemptCtx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, k.Owner, to, func(ctx context.Context, stamp string) error {
-		a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
-		if err != nil {
-			return err
-		}
-		if !found || !forwardSource(d, a) {
-			return ingress.ErrForwardAttempt
-		}
-		for _, b := range d.Bindings {
-			if b.Mailbox != k.Mailbox {
-				continue
-			}
-			x, err := r.life.NativeAddress(b.Address)
+	err = r.withForwardRules(attemptCtx, k.Owner, nil, func(policy, rulesHash string) error {
+		return r.life.WithNativeForwardingAccess(attemptCtx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, k.Owner, to, func(ctx context.Context, stamp string) error {
+			a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
 			if err != nil {
 				return err
 			}
-			if x.Mailbox != k.Mailbox || x.Generation != b.Generation || x.State != "active" {
+			if !found || !forwardSource(d, a) {
 				return ingress.ErrForwardAttempt
 			}
-		}
-		return r.withForwardRules(ctx, k.Owner, nil, func(policy string) error {
+			for _, b := range d.Bindings {
+				if b.Mailbox != k.Mailbox {
+					continue
+				}
+				x, err := r.life.NativeAddress(b.Address)
+				if err != nil {
+					return err
+				}
+				if x.Mailbox != k.Mailbox || x.Generation != b.Generation || x.State != "active" {
+					return ingress.ErrForwardAttempt
+				}
+			}
 			original := d.Raw
 			if copy := d.Copies[k.Mailbox]; copy.Kind == ingress.CopyOwner {
 				original = copy.Raw
@@ -355,6 +382,9 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 				return err
 			}
 			k.Policy = policy
+			if k.Revision < 0 {
+				k.RulesHash = rulesHash
+			}
 			raw, err = r.holding.BeginForwardAttempt(ctx, k, stamp, from, payloadKey[:])
 			return err
 		})

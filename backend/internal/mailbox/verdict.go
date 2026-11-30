@@ -26,7 +26,8 @@ type Verdict struct {
 	Label, Detail string
 	// ForwardClean is only the per-mailbox sorting result. It says nothing about
 	// the ingress scanner, the delivery state, consent or transport.
-	ForwardClean bool
+	ForwardClean    bool
+	ForwardRedirect string `json:"-"`
 }
 
 // Sorter computes the verdict for owner's copy of raw, or ok false to leave the

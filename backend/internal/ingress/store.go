@@ -310,7 +310,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 			err = migrateForwardArrivals(db, pg)
 		}
 		if err == nil {
-			err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg))
+			err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg))
 		}
 		if err == nil {
 			err = migrateArchive(context.Background(), db, pg)
@@ -353,7 +353,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		err = migrateForwardArrivals(db, pg)
 	}
 	if err == nil {
-		err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg))
+		err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg))
 	}
 	if err == nil {
 		err = fsutil.SyncDir(dir)
