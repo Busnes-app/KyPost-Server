@@ -994,7 +994,7 @@ export function App() {
           <Route path="/login" element={<LoginPage auth={auth} onAuthChanged={refreshAuth} />} />
           <Route path="/compose" element={composeLinkRoute(location.search, auth.authenticated)} />
           <Route path="/password" element={protect(<LoginPage auth={auth} onAuthChanged={refreshAuth} mode="password" />)} />
-              <Route path="/read" element={mailPage(<ReadPage key={selectedMailbox} onOpenDraft={compose.openDraftInCompose} onCompose={compose.openComposeWindow} folders={mailboxFolders} calendarOrigin={meetingOrigin} chatOrigin={elementOrigin} />)} />
+              <Route path="/read" element={mailPage(<ReadPage key={JSON.stringify([auth.userId, selectedMailbox])} onOpenDraft={compose.openDraftInCompose} onCompose={compose.openComposeWindow} folders={mailboxFolders} calendarOrigin={meetingOrigin} chatOrigin={elementOrigin} />)} />
           {/* Retired settings paths. They redirect rather than 404: they appear
               in docs and bookmarks, and in service workers cached inside
               installed PWAs, which can send a notification tap here long after

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync/atomic"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -61,6 +62,15 @@ var errNoOpener = errors.New("no org key opener installed; the sealed copy stays
 // the caller's memory. The caller seals before this call: the admission transaction holds
 // the buffer's writer lock, which no seal may wait under. Replays ignore copies.
 func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy) error {
+	if copies == nil {
+		copies = map[string]Copy{}
+	}
+	return s.AcceptSettling(ctx, gateway, id, sender, raw, copies, nil, nil)
+}
+
+// AcceptSettling commits only the allowed copies. A nil copies map selects the
+// single-mode raw spool. The frozen snapshot must still match before dropping.
+func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope) error {
 	if !identifier(gateway) || !identifier(id) || !address(sender, true) {
 		return ErrConflict
 	}
@@ -78,7 +88,7 @@ func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, ra
 	err = tx.QueryRowContext(ctx, "SELECT sender,digest,state FROM deliveries WHERE gateway=? AND id=?", gateway, id).Scan(&oldSender, &oldDigest, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		t, err := archivedDelivery(ctx, tx, gateway, id)
-		if err != nil || t.sender != sender || t.digest != digest {
+		if err != nil || !t.matchesSender(sender) || t.digest != digest {
 			return ErrConflict
 		}
 		return tx.Commit()
@@ -103,8 +113,44 @@ func (s *Store) AcceptSealed(ctx context.Context, gateway, id, sender string, ra
 	for _, b := range bindings {
 		bound[b.Mailbox] = true
 	}
-	if len(bound) == 0 || len(bound) != len(copies) {
+	if len(bound) == 0 || expected != nil && !slices.Equal(bindings, expected) {
 		return ErrConflict
+	}
+	for m := range drops {
+		if !bound[m] {
+			return ErrConflict
+		}
+		delete(bound, m)
+	}
+	if copies != nil && len(bound) != len(copies) {
+		return ErrConflict
+	}
+	if len(drops) > 0 {
+		if err := settleMailBlocks(ctx, tx, gateway, id, digest, bindings, drops); err != nil {
+			return err
+		}
+	}
+	if len(bound) == 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET sender=?,digest=? WHERE gateway=? AND id=?`, blockReplayToken(digest, sender), digest, gateway, id); err != nil {
+			return err
+		}
+		if err := archive(ctx, tx, s.postgres, "INSERT", "imported", "gateway=? AND id=? AND state='staged'", gateway, id); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if copies == nil {
+		size := int64(len(raw))
+		if err := s.admitPayload(ctx, tx, size); err != nil {
+			return err
+		}
+		if err := s.admitOrgPayload(ctx, tx, gateway, id, size, nil); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending' WHERE gateway=? AND id=?", raw, digest, gateway, id); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	var size int64
 	for m, c := range copies {

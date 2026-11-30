@@ -11,6 +11,7 @@ import { Conversations } from "../../settings/sections/Conversations";
 import { Signatures } from "../../settings/sections/Signatures";
 import { SendDelay } from "../../settings/sections/SendDelay";
 import { OutOfOffice } from "../../settings/sections/OutOfOffice";
+import { BlockedSenders } from "../../settings/sections/BlockedSenders";
 
 /**
  * Everything about getting mail in and out: the server it comes from, the
@@ -19,8 +20,8 @@ import { OutOfOffice } from "../../settings/sections/OutOfOffice";
  *
  * Import and export live under Security, behind its re-authentication.
  *
- * Tabbed rather than stacked — twelve sections, each with its own save action,
- * is more than one scroll can present clearly.
+ * Tabbed rather than stacked — the sections each have their own controls, and
+ * there are more than one scroll can present clearly.
  */
 export function MailPanel() {
   return (
@@ -43,7 +44,8 @@ export function MailPanel() {
           { id: "kycalendar", label: "KyCalendar", body: <KyCalendar /> },
           { id: "kypulse", label: "KyPulse", body: <KyPulse /> },
           { id: "carddav-client", label: "CardDAV client", body: <CardDavClient /> },
-          { id: "rules", label: "Mailbox rules", body: <Filters /> }
+          { id: "rules", label: "Mailbox rules", body: <Filters /> },
+          { id: "blocked-senders", label: "Blocked senders", body: <BlockedSenders /> }
         ]}
       />
     </section>

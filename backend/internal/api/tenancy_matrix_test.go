@@ -174,7 +174,8 @@ type crossOrgCase struct {
 	// -1 only that it answers unlike a missing object, and -2 that the route confirms the
 	// caller's credential (a live step-up) before it reads the object, so no control can
 	// be reached here and B's object and a missing one are compared only.
-	control int
+	control   int
+	confirmed bool
 }
 
 func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httptest.ResponseRecorder {
@@ -190,7 +191,11 @@ func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httpt
 	if c.header != "" {
 		header = map[string]string{c.header: id}
 	}
-	return fx.call(fx.a, r.method, path, strings.ReplaceAll(c.body, "{id}", id), header)
+	body := strings.ReplaceAll(c.body, "{id}", id)
+	if c.confirmed {
+		return fx.staffCallGrant(fx.a.User, r.method, path, body, "", func(*ssoStepUp) {})
+	}
+	return fx.call(fx.a, r.method, path, body, header)
 }
 
 // mailboxHeaderCase is every withMailbox route: the header names another org's mailbox.
@@ -351,6 +356,7 @@ var crossOrgCases = map[string]crossOrgCase{
 	"POST /api/import/imap/{token}/start":                       {seed: seedImport(true), missing: missingUUID, body: `{"password":"x"}`, control: -1},
 	"GET /api/mail/outbox/{id}":                                 {seed: extraOf, header: mailboxHeader, missing: mailboxHeaderCase.missing, control: -1},
 	"POST /api/scheduled/{id}/cancel":                           {seed: extraOf, header: mailboxHeader, missing: mailboxHeaderCase.missing, control: -1},
+	"DELETE /api/mail/blocks/{id}":                              {seed: seedMailBlock, missing: "00000000000000000000000000000000", body: `{}`, confirmed: true},
 	"DELETE /api/mail/send-as/{id}":                             {seed: seedSendAs, missing: missingUUID},
 	"POST /api/mail/send-as/{id}/confirm":                       {seed: seedSendAs, missing: missingUUID, body: `{"code":"000000"}`, control: -1},
 	"PUT /api/agent-tokens/{id}":                                {seed: seedOrgAgentToken, missing: missingUUID, body: `{"scope":"mcp:organize"}`, control: -1},
@@ -404,7 +410,7 @@ func (fx *orgFixture) orgDigest(m orgMember) string {
 		parts = append(parts, name+"="+hex.EncodeToString(h[:8]))
 	}
 	// m's own reads first: they open stores, which may create files.
-	for _, path := range []string{"/api/contacts", "/api/groups", "/api/rules", "/api/mail/send-as", "/api/agent-tokens", "/api/addresses/masked", "/api/pgp/discovery/suppressions", "/api/notifications/native/devices"} {
+	for _, path := range []string{"/api/contacts", "/api/groups", "/api/rules", "/api/mail/send-as", "/api/mail/blocks", "/api/agent-tokens", "/api/addresses/masked", "/api/pgp/discovery/suppressions", "/api/notifications/native/devices"} {
 		w := fx.call(m, http.MethodGet, path, "", nil)
 		sum(path, append([]byte(strconv.Itoa(w.Code)), w.Body.Bytes()...))
 	}

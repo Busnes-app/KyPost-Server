@@ -91,6 +91,13 @@ drive the design:
 | K9 | Hosted mail domains, the platform primary domain(s) and the relay domain (M D2) are **platform assets**: staff configure, prove, sign and retire them through today's admin routes. No customer configures a domain in v1. | No customer administrators (decision 4). Per-customer custom domains come later (M "Per-customer custom domains"). |
 | K10 | Org deletion **scrubs** rather than deletes in the authority database. Account and mailbox rows stay as tombstones with storage removed and no personal fields. Addresses become keyed hashes, as M open question 4 recommends. Everything else the org owns is deleted. | `authority_v3.go:89-99` forbids deletes, so that "never reuse" holds. M D5 needs the tombstone and the privacy rule needs the content gone. One named purge path with its own migration is the only exception to those triggers (open question 9, confirmed by the owner). |
 
+The [personal sender-block contract](../../NATIVE_PROVISIONING.md#personal-sender-blocks) derives policy
+from the verified org and immutable local user, never `X-Ky-Org`. New side tables in the cell's ingress
+store hold settings, replay metadata and 30-day daily counts; purge erases settings and counts by the same
+scope. Additional shared mailbox members exclude the owner's personal rules. The approved future customer
+admin flow needs a distinct signed KyIdentity role before any org policy route can be exposed; K7's staff
+role does not grant it.
+
 ## Plans and orgs (owner decisions, 2026-11-23)
 
 | Plan | Org members | Pooled storage, all apps (owner decision of 2026-11-23 on storage) | Install |

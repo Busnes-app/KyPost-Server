@@ -173,7 +173,7 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope, now ti
 	}
 	steps := []func() error{
 		func() error { return s.purgeBlock(ctx, snap) },
-		func() error { return s.purgeReceiving(ctx, snap) },
+		func() error { return s.purgeReceiving(ctx, scope, snap) },
 		func() error { return s.purgeStorage(ctx, scope, snap) },
 		func() error { return s.purgeLedger(ctx, scope, snap, key, gone) },
 		func() error { return s.purgeRoot(ctx, scope, snap) },
@@ -256,14 +256,14 @@ func (s *Server) purgeBlock(ctx context.Context, snap tenancy.PurgeSnapshot) err
 
 // Step 2: the org's routes and bindings, before storage, so no pending delivery is left
 // that an import could write back; then the mailboxes' import leases and retired records.
-func (s *Server) purgeReceiving(ctx context.Context, snap tenancy.PurgeSnapshot) error {
+func (s *Server) purgeReceiving(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
 	h, err := s.openHolding()
 	if err != nil {
 		return err
 	}
 	err = PurgeReceiving(ctx, h, s.tenancy, snap.Mailboxes)
 	if h != nil {
-		err = errors.Join(err, h.Close())
+		err = errors.Join(err, h.PurgeMailBlockScope(ctx, ingress.MailBlockScope{Org: scope.Org, Account: scope.Subject}), h.Close())
 	}
 	return err
 }

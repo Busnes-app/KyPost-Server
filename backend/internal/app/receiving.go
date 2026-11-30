@@ -414,6 +414,7 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 			defer close(done)
 			defer r.close()
 			for {
+				r.pruneBlockCounts(ctx, d.logger)
 				r.sweepCompletions(ctx, d.logger)
 				select {
 				case <-ctx.Done():
@@ -430,6 +431,7 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
+			r.pruneBlockCounts(ctx, d.logger)
 			for _, gateway := range []string{receivingGateway, cloudflareGateway} {
 				scoped := *r
 				scoped.gateway = gateway
@@ -916,6 +918,20 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if latest.State != "staged" {
 				return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
 			}
+			scopes, err := sso.MailBlockScopes(ctx, r.tenancy, current)
+			if err != nil {
+				return err
+			}
+			drops, err := r.holding.BlockedMailboxes(ctx, scopes, sender, raw)
+			if err != nil {
+				return err
+			}
+			for id := range drops {
+				delete(current, id)
+			}
+			if len(current) == 0 {
+				return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, nil, d.Bindings, drops)
+			}
 			copies, err := r.sameOrgCopies(ctx, current)
 			if err != nil {
 				return err
@@ -954,10 +970,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if err := r.reservePoolMail(ctx, current, largest); err != nil {
 				return err
 			}
-			if sealed != nil {
-				return r.holding.AcceptSealed(ctx, r.gatewayID(), d.ID, sender, raw, sealed)
-			}
-			return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
+			return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, sealed, d.Bindings, drops)
 		})
 	})
 }

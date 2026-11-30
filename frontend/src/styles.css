@@ -1406,6 +1406,24 @@ pre {
   gap: 8px;
 }
 
+.mail-block-form { align-items: end; }
+.mail-block-list { margin: 12px 0; padding: 0; list-style: none; }
+.mail-block-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ky-space-2);
+  padding: var(--ky-space-2) 0;
+  border-bottom: 1px solid var(--line);
+}
+.mail-block-value { overflow-wrap: anywhere; }
+.mail-block-days { margin-block: var(--ky-space-2); font-variant-numeric: tabular-nums; }
+.mail-block-days :is(th, td) { padding: var(--ky-space-1) var(--ky-space-2); text-align: start; }
+.mail-block-days :last-child:is(th, td) { text-align: end; }
+.mail-block-days tbody th { font-weight: normal; }
+.mail-block-reader-status { flex-basis: 100%; grid-column: 1 / -1; }
+.mail-block-reader-status:empty { position: absolute; }
+
 .config-status-card {
   margin-top: 12px;
   border: 1px solid var(--line);

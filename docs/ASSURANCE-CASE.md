@@ -100,6 +100,13 @@ Out of scope: an attacker who already runs code in the container or holds both t
    refusal before provider requests, strong signing and cached-token continuity
    (`worker/src/fcm-workerd-key-floor.test.mts`); hosted TLS policy is separate.
 
+**Sender blocks.** A browser session can change only the personal scope derived from its admitted identity
+(`backend/internal/api/mail_blocks.go`); it cannot select a different account, mailbox or organization.
+Receiving uses the current frozen mailbox assignment (`backend/internal/sso/native_sender_blocks.go`)
+and commits suppressed obligations and daily counts together (`backend/internal/ingress/mail_blocks.go`).
+A personal match adds no mailbox payload or key grant; continuous Worker policy never carries these lists.
+No customer org route is granted by the staff role or an org header.
+
 ## Secure design principles applied
 
 - **Least privilege.** The runtime user owns `/kypost` and nothing else; `/opt/kypost`, which

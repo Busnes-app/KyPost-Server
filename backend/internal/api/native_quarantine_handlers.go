@@ -143,7 +143,7 @@ func (s *Server) changeQuarantine(w http.ResponseWriter, r *http.Request, action
 				})
 			}
 			if err == nil {
-				err = s.ssoLifecycle.ReleaseQuarantined(r.Context(), s.stateDir, issuer, s.users, holding, gateway, id, body.CurrentMailbox)
+				err = s.ssoLifecycle.ReleaseQuarantined(r.Context(), s.stateDir, issuer, s.users, holding, gateway, id, body.CurrentMailbox, s.tenancy)
 			}
 		} else if err = sso.RequireNativeRestoreReleased(s.stateDir); err == nil {
 			// partially_released: an interrupted release may have reached

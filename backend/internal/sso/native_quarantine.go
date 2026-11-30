@@ -2,6 +2,7 @@ package sso
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -134,7 +135,7 @@ func (f nativeAssignments) currentOwner(address string) (ingress.Binding, error)
 // all owners or none; a capacity or crash failure during the commits can leave
 // some owners with the mail, which a retry completes without duplicates. A
 // repeated release of a released delivery succeeds.
-func (s *LifecycleStore) ReleaseQuarantined(ctx context.Context, stateRoot, issuer string, accounts *users.Store, holding *ingress.Store, gateway, id, reviewedMailbox string) error {
+func (s *LifecycleStore) ReleaseQuarantined(ctx context.Context, stateRoot, issuer string, accounts *users.Store, holding *ingress.Store, gateway, id, reviewedMailbox string, tenantDB ...*sql.DB) error {
 	toCurrentOwner := reviewedMailbox != ""
 	if err := RequireNativeRestoreReleased(stateRoot); err != nil {
 		return err
@@ -241,12 +242,24 @@ func (s *LifecycleStore) ReleaseQuarantined(ctx context.Context, stateRoot, issu
 				return err
 			}
 		}
-		return holding.Release(ctx, gateway, id, func(owner mailbox.Owner) (*mailbox.Store, error) {
+		var db *sql.DB
+		if len(tenantDB) > 0 {
+			db = tenantDB[0]
+		}
+		scopes, err := MailBlockScopes(ctx, db, current)
+		if err != nil {
+			return err
+		}
+		drops, err := holding.BlockedMailboxes(ctx, scopes, d.Sender, d.Raw)
+		if err != nil {
+			return err
+		}
+		return holding.ReleaseSettling(ctx, gateway, id, func(owner mailbox.Owner) (*mailbox.Store, error) {
 			if stores[owner] == nil {
 				return nil, ErrQuarantineRelease
 			}
 			return stores[owner], nil
-		})
+		}, bindings, drops)
 	})
 	if errors.Is(err, ErrQuarantineAddressInactive) || errors.Is(err, ErrQuarantineOwnerChanged) {
 		return err
