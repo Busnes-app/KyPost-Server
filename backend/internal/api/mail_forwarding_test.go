@@ -3,12 +3,16 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,11 +92,21 @@ func TestForwardConfirmAndConsentHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	var links []string
-	s.forwardConfirmation = &forwardingConfirmation{key: [32]byte{11}, send: func(ctx context.Context, owner, to, link string) error {
-		if owner != u.ID || to != address || !strings.HasPrefix(link, origin+"/forwarding/confirm#") {
-			t.Fatal("confirmation used untrusted host or the wrong owner/address")
+	const from = "confirm@mail.example.test"
+	s.forwardConfirmation = &forwardingConfirmation{key: [32]byte{11}, from: from, send: func(ctx context.Context, owner, sender, to string, raw []byte) error {
+		if owner != u.ID || sender != from || to != address {
+			t.Fatal("confirmation used the wrong envelope owner, sender, or recipient")
 		}
-		_, fragment, _ := strings.Cut(link, "#")
+		msg, err := mail.ReadMessage(bytes.NewReader(raw))
+		if err != nil || msg.Header.Get("From") != from || msg.Header.Get("To") != address || msg.Header.Get("Auto-Submitted") != "auto-generated" {
+			t.Fatal("confirmation is not fixed, single-recipient automatic mail")
+		}
+		body, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, msg.Body))
+		_, after, found := strings.Cut(string(body), origin+"/forwarding/confirm#")
+		fragment, _, terminated := strings.Cut(after, "\r\n")
+		if err != nil || !found || !terminated || strings.Contains(string(body), "untrusted-host.test") {
+			t.Fatal("confirmation did not use the configured origin and a fragment-only token")
+		}
 		if _, err := holding.ForwardChallenge(ctx, fragment); err != nil {
 			t.Fatal("confirmation transport ran before the challenge commit")
 		}
@@ -182,7 +196,7 @@ func TestForwardConfirmAndConsentHTTP(t *testing.T) {
 func TestForwardingUnavailableInMulti(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	fx.srv.serverBaseURL = "https://mail.example.test"
-	fx.srv.forwardConfirmation = &forwardingConfirmation{key: [32]byte{11}, send: func(context.Context, string, string, string) error {
+	fx.srv.forwardConfirmation = &forwardingConfirmation{key: [32]byte{11}, from: "confirm@mail.example.test", send: func(context.Context, string, string, string, []byte) error {
 		t.Fatal("hosted request reached confirmation delivery")
 		return nil
 	}}

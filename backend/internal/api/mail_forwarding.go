@@ -11,18 +11,23 @@ import (
 	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 type forwardingConfirmation struct {
 	key  [32]byte
-	send func(ctx context.Context, owner, address, link string) error
+	from string
+	send func(ctx context.Context, owner, from, recipient string, raw []byte) error
 }
 
 func (s *Server) forwardingOrigin() string {
 	origin := canonicalOrigin(s.serverBaseURL)
-	if s.multiTenant() || !s.nativeMail || s.forwardConfirmation == nil || !strings.HasPrefix(origin, "https://") {
+	if s.multiTenant() || !s.nativeMail || s.forwardConfirmation == nil || s.forwardConfirmation.send == nil || !strings.HasPrefix(origin, "https://") {
+		return ""
+	}
+	if from, err := ingress.CanonicalForwardAddress(s.forwardConfirmation.from); err != nil || from != s.forwardConfirmation.from {
 		return ""
 	}
 	return origin
@@ -101,8 +106,7 @@ func (s *Server) handleMailForwarding(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if err == nil && confirmation.Token != "" {
-		// The admission charge and hash are durable; never log the transport's SMTP text.
-		err = s.forwardConfirmation.send(r.Context(), u.ID, confirmation.Address, origin+"/forwarding/confirm#"+confirmation.Token)
+		err = s.forwardConfirmation.deliver(r.Context(), u.ID, origin, confirmation)
 	}
 	switch {
 	case errors.Is(err, ingress.ErrForwardDestination), errors.Is(err, sso.ErrNativeProvisioning):
@@ -117,6 +121,25 @@ func (s *Server) handleMailForwarding(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
+
+func (c *forwardingConfirmation) deliver(ctx context.Context, owner, origin string, confirmation ingress.ForwardConfirmation) error {
+	link := origin + "/forwarding/confirm#" + confirmation.Token
+	raw := mailmsg.Message{
+		From: c.from, To: []string{confirmation.Address}, Subject: "Confirm a KyPost forwarding address",
+		Body: "Confirm that this address may receive forwarded mail:\r\n\r\n" + link +
+			"\r\n\r\nThis link expires in 30 minutes. Confirming does not turn on forwarding.\r\n" +
+			"If you did not expect this request, ignore this message. For help, visit " + origin + "/\r\n",
+		AutoSource: "forwarding-confirmation",
+	}.Build()
+	defer clear(raw)
+	// Transport errors must not expose relay diagnostics or the recipient.
+	if err := c.send(ctx, owner, c.from, confirmation.Address, raw); err != nil {
+		return errForwardConfirmationDelivery
+	}
+	return nil
+}
+
+var errForwardConfirmationDelivery = errors.New("confirmation relay unavailable")
 
 type forwardChange struct {
 	Address        string `json:"address"`
