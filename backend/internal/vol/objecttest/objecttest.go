@@ -1,4 +1,4 @@
-// Package objecttest connects tests to the disposable S3 fixture CI runs (SeaweedFS), through
+// Package objecttest connects tests to the disposable S3 fixture CI runs (MinIO, versioned), through
 // a verified TLS proxy, since the shared client accepts only HTTPS.
 package objecttest
 
@@ -37,7 +37,7 @@ func Client(t testing.TB) *s3.Client {
 	t.Helper()
 	endpoint := os.Getenv("KY_TEST_S3_ENDPOINT")
 	if endpoint == "" {
-		const need = "needs KY_TEST_S3_ENDPOINT, KY_TEST_S3_BUCKET, KY_TEST_S3_ACCESS_KEY and KY_TEST_S3_SECRET_KEY"
+		const need = "needs KY_TEST_S3_ENDPOINT, KY_TEST_S3_BUCKET, KY_TEST_S3_PLAIN_BUCKET, KY_TEST_S3_ACCESS_KEY and KY_TEST_S3_SECRET_KEY"
 		if os.Getenv("CI") != "" {
 			t.Fatal(need + " (CI must start scripts/ci-start-s3.sh)")
 		}
