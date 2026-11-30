@@ -127,3 +127,29 @@ func TestSenderBlockCloudflareSettlement(t *testing.T) {
 		t.Fatal("quarantine release bypassed the active block")
 	}
 }
+
+func TestSenderBlockPilotQuarantineReleaseUnchanged(t *testing.T) {
+	r, users := importFixture(t, receivingOrgA, receivingOrgB)
+	ctx := context.Background()
+	a := assignment(t, r, users[0])
+	policy := ingress.MailBlockScope{Org: receivingOrgA, Account: users[0].ID}
+	if _, err := r.holding.PutMailBlock(ctx, policy, "address", tlsSender); err != nil {
+		t.Fatal(err)
+	}
+	const gateway = ingress.CloudflarePilotGateway
+	if tenancy.ValidGatewayID(gateway) {
+		t.Fatal("the pilot namespace must not be enrollable by a hosted gateway")
+	}
+	const id = "pilot-q"
+	raw := []byte("From: " + tlsSender + "\r\nSubject: release from the pilot\r\n\r\nbody\r\n")
+	b := ingress.Binding{Address: a.Address, Issuer: a.Owner.Issuer, Subject: a.Owner.Subject, Mailbox: a.Owner.Mailbox, Generation: 1}
+	if err := r.holding.Quarantine(ctx, gateway, id, tlsSender, b, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.life.ReleaseQuarantined(ctx, r.stateDir, a.Owner.Issuer, r.accounts, r.holding, gateway, id, "", tenancy.MailBlockOwner(r.tenancy)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(inbox(t, r, users[0]), []string{"release from the pilot"}) {
+		t.Fatal("pilot quarantine release was affected by a personal block")
+	}
+}

@@ -191,6 +191,12 @@ func TestMailBlockPolicyFailsClosedAndErases(t *testing.T) {
 	if block, _, err := s.MailBlocks(ctx, two); err != nil || len(block) != 1 {
 		t.Fatalf("org erase affected a different org: %v %v", block, err)
 	}
+	if _, err := s.BlockedMailboxes(ctx, map[string]MailBlockScope{"m": two}, "a@other.test", nil); err == nil {
+		t.Fatal("quarantine with no readable sender headers bypassed personal policy")
+	}
+	if blocked, err := s.BlockedMailboxes(ctx, map[string]MailBlockScope{"m": two}, "a@independent.test", nil); err != nil || blocked["m"] != two {
+		t.Fatalf("an envelope match did not settle without opening quarantine: %v %v", blocked, err)
+	}
 	if _, err := s.db.Exec(`DROP TABLE mail_blocks`); err != nil {
 		t.Fatal(err)
 	}

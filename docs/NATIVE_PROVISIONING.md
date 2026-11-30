@@ -1181,7 +1181,9 @@ Trash copy or sending a bounce. Other recipients keep their own normal result, a
 refusals and spam scoring are unchanged. Aliases of the same frozen mailbox count once. An owner can
 block on their primary and extra personal mailboxes; shared mailboxes ignore personal blocks. Policy
 read errors defer unsettled mail. Removing a block admits new mail but does not recover discarded mail,
-and another block or spam rule may still apply.
+and another block or spam rule may still apply. A quarantine release rechecks the admitted recipient’s
+blocks rather than bypassing them. If a sealed item lacks the original headers needed to rule
+out a match, release stays deferred rather than decrypting the body to inspect it.
 
 Customer org block management is not exposed until there is current signed KyIdentity customer
 org-admin authority. There is no staff access to a member's list or counts. Forwarding is not enabled

@@ -196,14 +196,13 @@ func (r *receivingRuntime) sameOrgCopies(ctx context.Context, current map[string
 }
 
 type receivingRuntime struct {
-	pilotPickup bool
-	gateway     string
-	configDir   string
-	stateDir    string
-	accounts    *users.Store
-	life        *sso.LifecycleStore
-	domains     *sso.NativeDomainStore
-	holding     *ingress.Store
+	gateway   string
+	configDir string
+	stateDir  string
+	accounts  *users.Store
+	life      *sso.LifecycleStore
+	domains   *sso.NativeDomainStore
+	holding   *ingress.Store
 	// senders is the sender block list: the files in single mode, tenancy.db's tables in
 	// multi mode (receiving tier R7). tenancy is that store, nil in single mode.
 	senders ingress.SenderStore
@@ -920,7 +919,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
 			}
 			var drops map[string]ingress.MailBlockScope
-			if !r.pilotPickup {
+			if r.gatewayID() != cloudflareGateway {
 				scopes, err := sso.MailBlockScopes(ctx, current, tenancy.MailBlockOwner(r.tenancy))
 				if err != nil {
 					return err

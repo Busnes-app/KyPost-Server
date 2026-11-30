@@ -246,7 +246,7 @@ func (s *LifecycleStore) ReleaseQuarantined(ctx context.Context, stateRoot, issu
 			resolve = resolver[0]
 		}
 		var drops map[string]ingress.MailBlockScope
-		if resolve != nil || gateway != ingress.CloudflarePilotGateway {
+		if gateway != ingress.CloudflarePilotGateway {
 			scopes, err := MailBlockScopes(ctx, current, resolve)
 			if err != nil {
 				return err
