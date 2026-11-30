@@ -129,7 +129,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					if err := r.holding.SetForwardRedirects(ctx, u.ID, rev, rules.ForwardRoutingHash(list), map[string]string{c.DestinationID: stamp}, nil); err != nil || tc.redirect != "dedupe" {
+					if err := r.holding.SetForwardRedirects(ctx, u.ID, rev, rules.ForwardRoutingHash(list), map[string]ingress.ForwardRedirectProof{c.DestinationID: {Authority: stamp, Required: true}}, nil); err != nil || tc.redirect != "dedupe" {
 						return err
 					}
 				}

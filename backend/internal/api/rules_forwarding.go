@@ -56,13 +56,9 @@ func (s *Server) ruleForwardGuard(w http.ResponseWriter, r *http.Request, consen
 			return ingress.ErrForwardDestination
 		}
 		ids := rules.RedirectDestinations(after, true)
-		var newDormant []string
-		for _, id := range afterIDs {
-			if !slices.Contains(ids, id) && !slices.Contains(beforeIDs, id) {
-				newDormant = append(newDormant, id)
-			}
-		}
-		if len(ids)+len(newDormant) != 0 && s.forwardingOrigin() == "" {
+		required := newRedirectIDs(before, after, beforeIDs, afterIDs, ids)
+		qualified := s.forwardingOrigin() != ""
+		if len(required) != 0 && !qualified {
 			return ingress.ErrForwardDestination
 		}
 		if !s.confirmForwardingActor(w, r, u, forwardChange{AuthSecret: consent.AuthSecret, Code: consent.Code}) {
@@ -73,38 +69,69 @@ func (s *Server) ruleForwardGuard(w http.ResponseWriter, r *http.Request, consen
 			return err
 		}
 		if holding == nil {
-			if len(ids)+len(newDormant) == 0 {
+			if len(required) == 0 {
 				return persist()
 			}
 			return ingress.ErrForwardDestination
 		}
 		defer holding.Close()
-		if len(newDormant) != 0 {
-			settings, err := holding.ForwardSettings(r.Context(), u.ID)
-			if err != nil {
-				return err
-			}
-			for _, id := range newDormant {
-				if !slices.ContainsFunc(settings.Destinations, func(d ingress.ForwardDestination) bool { return d.ID == id && d.Verified }) {
-					return ingress.ErrForwardDestination
+		settings, err := holding.ForwardSettings(r.Context(), u.ID)
+		if err != nil {
+			return err
+		}
+		verified := make(map[string]string, len(settings.Destinations))
+		if qualified {
+			for _, d := range settings.Destinations {
+				if d.Verified {
+					verified[d.ID] = d.Address
 				}
 			}
 		}
-		authority := make(map[string]string, len(ids))
+		for id := range required {
+			if verified[id] == "" {
+				return ingress.ErrForwardDestination
+			}
+		}
+		authority := make(map[string]ingress.ForwardRedirectProof, len(ids))
 		for _, id := range ids {
-			address, err := holding.ForwardDestination(r.Context(), u.ID, id)
-			if err != nil {
-				return err
+			address, ok := verified[id]
+			if !ok {
+				continue
 			}
 			if err := s.withForwardingAuthority(r.Context(), u.ID, address, func(_ context.Context, stamp string) error {
-				authority[id] = stamp
+				authority[id] = ingress.ForwardRedirectProof{Authority: stamp, Required: required[id]}
 				return nil
 			}); err != nil {
-				return err
+				if required[id] || !errors.Is(err, ingress.ErrForwardDestination) && !errors.Is(err, sso.ErrNativeProvisioning) {
+					return err
+				}
 			}
 		}
 		return holding.SetForwardRedirects(r.Context(), u.ID, next, hash, authority, persist)
 	}
+}
+
+// An old unavailable rule may remain inert while another rule is cleaned up.
+// A new use of the same destination must still prove current ownership.
+func newRedirectIDs(before, after []rules.Rule, beforeIDs, afterIDs, activeIDs []string) map[string]bool {
+	required := map[string]bool{}
+	for _, id := range afterIDs {
+		if !slices.Contains(activeIDs, id) && !slices.Contains(beforeIDs, id) {
+			required[id] = true
+		}
+	}
+	previous := make(map[string][]string, len(before))
+	for _, rule := range before {
+		previous[rule.ID] = rules.RedirectDestinations([]rules.Rule{rule}, true)
+	}
+	for _, rule := range after {
+		for _, id := range rules.RedirectDestinations([]rules.Rule{rule}, true) {
+			if !slices.Contains(previous[rule.ID], id) {
+				required[id] = true
+			}
+		}
+	}
+	return required
 }
 
 func writeRuleEditError(w http.ResponseWriter, err error, reason string) {

@@ -72,7 +72,7 @@ func TestForwardingSealedRestoreNeverRearmsOldMail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := g.SetForwardRedirects(ctx, u.ID, seq, rules.ForwardRoutingHash(list), map[string]string{confirmation.DestinationID: stamp}, nil); err != nil {
+	if err := g.SetForwardRedirects(ctx, u.ID, seq, rules.ForwardRoutingHash(list), map[string]ingress.ForwardRedirectProof{confirmation.DestinationID: {Authority: stamp, Required: true}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	pending, err := g.RequestForwardConfirmation(ctx, u.ID, "", "pending@example.net", stamp, queueKey)

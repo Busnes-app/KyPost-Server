@@ -250,11 +250,14 @@ func checkForwardRuleHTTP(t *testing.T, call func(string, string, string, string
 	changed := scriptBody(strings.Replace(script.Script, "receipt", "invoice", 1))
 	send("PUT", sieve, changed, "", true, http.StatusConflict)
 	send("PUT", sieve, protected(changed, 3), "exact", true, http.StatusOK)
+	second := getID(send("POST", base, protected(redirect, 4), "exact", true, http.StatusOK))
 	send("DELETE", "/api/mail/forwarding/destinations/"+destination, `{}`, "exact", true, http.StatusNoContent)
 	disabled := strings.Replace(redirect, `"enabled":true`, `"enabled":false`, 1)
-	send("PUT", base+"/"+id, protected(disabled, 4), "exact", true, http.StatusOK)
+	send("PUT", base+"/"+id, protected(disabled, 5), "exact", true, http.StatusOK)
+	send("PUT", base+"/"+id, protected(redirect, 6), "exact", true, http.StatusNotFound)
+	send("DELETE", base+"/"+second, `{"forwardConsent":{"revision":6,"version":1}}`, "exact", true, http.StatusOK)
 	send("POST", base, unrelated, "", true, http.StatusOK)
-	send("DELETE", base+"/"+id, `{"forwardConsent":{"revision":6,"version":1}}`, "exact", true, http.StatusOK)
+	send("DELETE", base+"/"+id, `{"forwardConsent":{"revision":8,"version":1}}`, "exact", true, http.StatusOK)
 }
 
 func TestForwardingUnavailableInMulti(t *testing.T) {

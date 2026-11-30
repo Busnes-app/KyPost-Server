@@ -24,10 +24,15 @@ func migrateForwardRedirects(db *sql.DB, pg bool) error {
 		forwardRedirectSchema, forwardRedirectSchema)
 }
 
+type ForwardRedirectProof struct {
+	Authority string
+	Required  bool
+}
+
 // SetForwardRedirects replaces every grant for the same owner and rules snapshot.
 // The caller holds the rules document lock across this transaction and publication.
-func (s *Store) SetForwardRedirects(ctx context.Context, owner string, revision int64, rulesHash string, authority map[string]string, publish func() error) error {
-	if s.orgOf != nil || !identifier(owner) || revision <= 0 || len(rulesHash) != 64 || len(authority) > 3 {
+func (s *Store) SetForwardRedirects(ctx context.Context, owner string, revision int64, rulesHash string, proofs map[string]ForwardRedirectProof, publish func() error) error {
+	if s.orgOf != nil || !identifier(owner) || revision <= 0 || len(rulesHash) != 64 || len(proofs) > 3 {
 		return ErrForwardDestination
 	}
 	tx, err := s.admissionTx(ctx)
@@ -38,15 +43,15 @@ func (s *Store) SetForwardRedirects(ctx context.Context, owner string, revision 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_redirect_grants WHERE owner=?`, owner); err != nil {
 		return err
 	}
-	for id, stamp := range authority {
+	for id, proof := range proofs {
 		res, err := tx.ExecContext(ctx, `INSERT INTO forward_redirect_grants(owner,destination,revision,dest_revision,rules_hash)
 		 SELECT owner,id,?,revision,? FROM forward_destinations WHERE owner=? AND id=? AND authority=? AND verified_until>unixepoch()`,
-			-revision, rulesHash, owner, id, stamp)
+			-revision, rulesHash, owner, id, proof.Authority)
 		if err != nil {
 			return err
 		}
 		n, err := res.RowsAffected()
-		if err != nil || n != 1 {
+		if err != nil || n != 1 && proof.Required {
 			return errors.Join(ErrForwardDestination, err)
 		}
 	}
