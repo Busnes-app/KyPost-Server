@@ -236,7 +236,92 @@ func (s *Store) UpdateForwardConsent(ctx context.Context, owner, destination, cu
 		owner, destination, destRevision, active, keep, revision, now); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_jobs WHERE owner=? AND revision<>?`, owner, revision); err != nil {
+		return err
+	}
 	if err := forwardAudit(ctx, tx, owner, destination, action, revision, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type ForwardDestination struct {
+	ID       string `json:"id"`
+	Address  string `json:"address"`
+	Verified bool   `json:"verified"`
+}
+
+type ForwardSettings struct {
+	DestinationID string               `json:"destinationId"`
+	Enabled       bool                 `json:"enabled"`
+	KeepCopy      bool                 `json:"keepCopy"`
+	Revision      int64                `json:"revision"`
+	Destinations  []ForwardDestination `json:"destinations"`
+}
+
+func (s *Store) ForwardSettings(ctx context.Context, owner string) (ForwardSettings, error) {
+	out := ForwardSettings{KeepCopy: true, Destinations: []ForwardDestination{}}
+	if s.orgOf != nil || !identifier(owner) {
+		return out, ErrForwardDestination
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id,a.address,a.verified_until>unixepoch(),
+	  COALESCE(f.destination,''),COALESCE(f.enabled,0),COALESCE(f.keep_copy,1),COALESCE(f.revision,0)
+	  FROM (SELECT CAST(? AS TEXT) AS owner) u LEFT JOIN forward_settings f ON f.owner=u.owner
+	  LEFT JOIN forward_destinations a ON a.owner=u.owner ORDER BY a.id`, owner)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, address sql.NullString
+		var verified sql.NullBool
+		if err := rows.Scan(&id, &address, &verified, &out.DestinationID, &out.Enabled, &out.KeepCopy, &out.Revision); err != nil {
+			return out, err
+		}
+		if id.Valid {
+			out.Destinations = append(out.Destinations, ForwardDestination{ID: id.String, Address: address.String, Verified: verified.Bool})
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ForwardDestination(ctx context.Context, owner, id string) (string, error) {
+	if s.orgOf != nil || !identifier(owner) || !identifier(id) {
+		return "", ErrForwardDestination
+	}
+	var address string
+	err := s.db.QueryRowContext(ctx, `SELECT address FROM forward_destinations WHERE owner=? AND id=?`, owner, id).Scan(&address)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrForwardDestination
+	}
+	return address, err
+}
+
+func (s *Store) RemoveForwardDestination(ctx context.Context, owner, id string) error {
+	if s.orgOf != nil || !identifier(owner) || !identifier(id) {
+		return ErrForwardDestination
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var revision, now int64
+	err = tx.QueryRowContext(ctx, `DELETE FROM forward_destinations WHERE owner=? AND id=? RETURNING revision,unixepoch()`, owner, id).Scan(&revision, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrForwardDestination
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE forward_settings SET destination='',dest_revision=0,enabled=0,keep_copy=1,revision=revision+1,changed=?
+	  WHERE owner=? AND destination=?`, now, owner, id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM forward_jobs WHERE owner=? AND destination=?`, owner, id); err != nil {
+		return err
+	}
+	if err = forwardAudit(ctx, tx, owner, id, "remove", revision, now); err != nil {
 		return err
 	}
 	return tx.Commit()

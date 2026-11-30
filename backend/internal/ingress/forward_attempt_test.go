@@ -139,4 +139,10 @@ func TestForwardAttemptScopeAndBudget(t *testing.T) {
 	if _, err := other.BeginForwardAttempt(ctx, blocked, stamp, ret, key); !errors.Is(err, ErrForwardAttempt) {
 		t.Fatalf("revoked consent started an attempt: %v", err)
 	}
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM forward_jobs WHERE owner=?`, owner).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("revoked consent retained ciphertext: %d, %v", left, err)
+	}
+	if d, err := s.Get(ctx, blocked.Gateway, blocked.Delivery); err != nil || d.State != "pending" || !bytes.Equal(d.Raw, original) {
+		t.Fatalf("revocation discarded the local obligation: %v", err)
+	}
 }
