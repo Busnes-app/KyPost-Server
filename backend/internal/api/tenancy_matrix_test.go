@@ -524,6 +524,9 @@ func runCrossOrgMatrix(t *testing.T, fx *orgFixture, logs *syncBuffer) {
 		covered++
 		t.Run(r.key(), func(t *testing.T) {
 			fx.t = t
+			if strings.HasPrefix(r.pattern, "/api/addresses/masked/") {
+				namePolicyFixture(t, fx.srv, allowTestName)
+			}
 			seed := c.seed
 			if seed == nil {
 				seed = extraOf

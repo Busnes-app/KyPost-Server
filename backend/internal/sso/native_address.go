@@ -300,15 +300,24 @@ func everydayOwner(a nativeLedgerAccount, d DirectoryState, address string, dire
 	return nil
 }
 
-// changeNativeAddress holds domain -> directory locks (the retirement order)
-// so the domain check and the ledger write are one decision.
-func (s *LifecycleStore) changeNativeAddress(ctx context.Context, stateRoot, address string, change func(nativeAssignments, NativeDomainSet, map[string]DirectoryState, nativeLedgerAddress, bool) (nativeLedgerAddress, error)) (NativeAddress, error) {
+// CanonicalNativeAddress validates an address exactly as the native ledger does.
+func CanonicalNativeAddress(address string) (string, error) {
 	if !strings.Contains(address, "@") {
-		return NativeAddress{}, ErrNativeAddressInvalid
+		return "", ErrNativeAddressInvalid
 	}
 	address, err := nativeAddress(address, AddressDomain(address))
 	if err != nil || !nativeDomain(AddressDomain(address)) {
-		return NativeAddress{}, ErrNativeAddressInvalid
+		return "", ErrNativeAddressInvalid
+	}
+	return address, nil
+}
+
+// changeNativeAddress holds domain -> directory locks (the retirement order)
+// so the domain check and the ledger write are one decision.
+func (s *LifecycleStore) changeNativeAddress(ctx context.Context, stateRoot, address string, change func(nativeAssignments, NativeDomainSet, map[string]DirectoryState, nativeLedgerAddress, bool) (nativeLedgerAddress, error)) (NativeAddress, error) {
+	address, err := CanonicalNativeAddress(address)
+	if err != nil {
+		return NativeAddress{}, err
 	}
 	if err := RequireNativeRestoreReleased(stateRoot); err != nil {
 		return NativeAddress{}, err

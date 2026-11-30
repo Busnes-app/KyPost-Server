@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"context"
 	"errors"
 	"net/mail"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // selfProbeRetryInterval is how long to wait before re-probing the account's
@@ -108,12 +110,20 @@ func (p *Poller) ensureOwnAddressProven(userID string) {
 	// first: the store keeps only the current state per address, and leaving
 	// the old failure behind would make the list read as two conflicting
 	// answers for one address.
-	if stale != "" {
+	hosted := p.orgGate != nil
+	clearStale := func() error {
+		if stale == "" {
+			return nil
+		}
 		if err := store.Delete(stale); err != nil {
 			p.log.Error("failed to clear stale own-address probe",
 				"user_id", userID, "error", err.Error())
-			return
+			return err
 		}
+		return nil
+	}
+	if !hosted && clearStale() != nil {
+		return
 	}
 
 	smtpHost, smtpPort, addr, err := mailmsg.ResolveSMTPTarget(payload)
@@ -121,7 +131,23 @@ func (p *Poller) ensureOwnAddressProven(userID string) {
 		return
 	}
 
-	alias, err := store.CreateAuto(userID, ownAddress)
+	var decision string
+	var alias sendas.Alias
+	if hosted {
+		alias, err = store.CreateChecked(userID, ownAddress, "", true, func(a sendas.Alias) error {
+			var err error
+			decision, err = p.checkSendAsName(context.Background(), a)
+			if err == nil {
+				err = clearStale()
+			}
+			return err
+		})
+	} else {
+		alias, err = store.CreateAuto(userID, ownAddress)
+	}
+	if errors.Is(err, tenancy.ErrNameUnavailable) || errors.Is(err, tenancy.ErrNameCheck) {
+		return
+	}
 	if errors.Is(err, sendas.ErrProbeOnRecord) {
 		return // another host's probe is out
 	}
@@ -132,6 +158,9 @@ func (p *Poller) ensureOwnAddressProven(userID string) {
 	}
 
 	from := mailmsg.SanitizeHeaderValue(payload.Username)
+	if hosted {
+		from = ownAddress
+	}
 	msg := mailmsg.Message{
 		From:      from,
 		To:        []string{ownAddress},
@@ -155,6 +184,7 @@ func (p *Poller) ensureOwnAddressProven(userID string) {
 			"user_id", userID, "error", err.Error())
 		return
 	}
+	p.logSendAsDecision(decision, "create_send_as_probe", alias.ID)
 	p.log.Info("sent own-address verification probe so this key can be published",
 		"user_id", userID)
 }
