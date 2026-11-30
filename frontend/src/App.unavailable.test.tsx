@@ -44,6 +44,7 @@ function renderApp() {
 afterEach(() => {
   cleanup();
   getJSON.mockReset();
+  vi.unstubAllGlobals();
 });
 
 describe("App when KyPost is unavailable", () => {
@@ -77,6 +78,7 @@ describe("App when KyPost is unavailable", () => {
         if (down) throw new HttpError(503);
         return { authenticated: false };
       }
+      if (url === "/api/auth/sso-config") return { enabled: false };
       return {};
     });
     renderApp();
@@ -124,4 +126,23 @@ describe("App when KyPost is unavailable", () => {
     expect(await screen.findByRole("button", { name: /sign in/i })).toBeTruthy();
     expect(screen.queryByText("KyPost is temporarily unavailable")).toBeNull();
   });
+});
+
+it("carries the original protected route through the hosted sign-in hand-off", async () => {
+  const replace = vi.fn();
+  vi.stubGlobal("location", { ...window.location, replace });
+  getJSON.mockImplementation(async (url: string) => {
+    if (url === "/api/auth/me") throw new HttpError(401);
+    if (url === "/api/auth/sso-config") return { enabled: true, hosted: true };
+    return {};
+  });
+  render(
+    <MemoryRouter initialEntries={["/settings/account?tab=export#history"]}>
+      <App />
+    </MemoryRouter>
+  );
+  await waitFor(() => expect(replace).toHaveBeenCalledWith(
+    "/api/auth/oidc/login?returnTo=%2Fsettings%2Faccount%3Ftab%3Dexport%23history"
+  ));
+  expect(screen.queryByLabelText("Password")).toBeNull();
 });

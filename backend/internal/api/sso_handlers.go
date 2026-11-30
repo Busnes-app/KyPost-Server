@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -51,14 +52,21 @@ func ssoSessionTag(r *http.Request) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// handleSSOConfig returns public SSO configuration (enabled, issuerUrl, clientId) for frontend UI login buttons.
+// handleSSOConfig is shared by the browser and native clients.
 func (s *Server) handleSSOConfig(w http.ResponseWriter, r *http.Request) {
 	settings := s.ssoStore.Load()
-	writeJSON(w, http.StatusOK, map[string]any{
+	if settings.Enabled || s.multiTenant() {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	view := map[string]any{
 		"enabled":   settings.Enabled,
 		"issuerUrl": settings.IssuerURL,
 		"clientId":  settings.ClientID,
-	})
+	}
+	if s.multiTenant() {
+		view["hosted"] = true
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 // adminSSOView is the settings an administrator reads: the client secret is
@@ -267,6 +275,46 @@ func (s *Server) ssoMeter(w http.ResponseWriter, r *http.Request) (bool, int64) 
 
 // handleSSOLogin initiates an OpenID Connect authorization code flow with PKCE.
 func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	returnTo, loginHint, mode := query.Get("returnTo"), "", ""
+	post := r.Method == http.MethodPost
+	if post {
+		w.Header().Set("Cache-Control", "no-store")
+		var req struct {
+			ReturnTo  string `json:"returnTo"`
+			LoginHint string `json:"loginHint"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+			http.Error(w, "invalid sign-in request", http.StatusBadRequest)
+			return
+		}
+		returnTo, loginHint = req.ReturnTo, req.LoginHint
+	}
+	hosted := s.multiTenant()
+	if post || query.Has("returnTo") {
+		if !validSSOReturn(returnTo) {
+			if !post {
+				w = ssoBrowserWriter(w, r, "/read")
+			}
+			http.Error(w, "invalid return path", http.StatusBadRequest)
+			return
+		}
+		if !post {
+			w = ssoBrowserWriter(w, r, returnTo)
+		}
+		if hosted && !post {
+			if _, err := r.Cookie(ssoRecentCookie); err == nil {
+				http.Error(w, "sign-in already attempted", http.StatusConflict)
+				return
+			}
+		}
+		mode = ssoBrowserMode + base64.RawURLEncoding.EncodeToString([]byte(returnTo))
+		if loginHint != "" && (hosted || !validSSOEmail(loginHint)) {
+			http.Error(w, "invalid login hint", http.StatusBadRequest)
+			return
+		}
+	}
+
 	settings := s.ssoStore.Load()
 	if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" {
 		http.Error(w, "Single Sign-On is not configured or disabled", http.StatusServiceUnavailable)
@@ -283,17 +331,24 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 	// a sign-in: with AutoProvision on, an unlinked subject falling through to
 	// this path is provisioned a NEW account and handed a session for it, so
 	// the user meaning to link ends up signed in as somebody else entirely.
-	if r.URL.Query().Has("link") {
+	if query.Has("link") {
 		http.Error(w, "linking moved to POST /api/settings/sso/link, which requires the account credential",
 			http.StatusBadRequest)
 		return
 	}
 
-	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, "", false)
+	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, mode, false, loginHint)
 	if !ok {
 		return // startSSOFlow wrote the response
 	}
 	s.ssoStates.add(state, time.Now())
+	if hosted && mode != "" {
+		setRecentSSORedirect(w, r)
+	}
+	if post {
+		writeJSON(w, http.StatusOK, map[string]string{"authorizeUrl": authorizeURL})
+		return
+	}
 	http.Redirect(w, r, authorizeURL, http.StatusFound)
 }
 
@@ -369,7 +424,7 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 	// The flow is built BEFORE the grant, so a failure here — discovery, PKCE,
 	// the token generator — leaves no live grant behind for the next link-mode
 	// callback to spend.
-	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, ssoModeLink+":"+ssoSessionTag(r), false)
+	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, ssoModeLink+":"+ssoSessionTag(r), false, "")
 	if !ok {
 		return // startSSOFlow wrote the response
 	}
@@ -386,7 +441,7 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 // error response; the caller decides between a redirect and a JSON body, and
 // handleSSOLinkStart needs the state to bind its grant to this flow and nothing
 // else.
-func (s *Server) startSSOFlow(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, mode string, freshLogin bool) (authorizeURL, flowState string, ok bool) {
+func (s *Server) startSSOFlow(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, mode string, freshLogin bool, loginHint string) (authorizeURL, flowState string, ok bool) {
 	verifier, challenge, err := sso.GeneratePKCE()
 	if err != nil {
 		http.Error(w, "failed to generate PKCE challenge", http.StatusInternalServerError)
@@ -428,11 +483,29 @@ func (s *Server) startSSOFlow(w http.ResponseWriter, r *http.Request, settings s
 		MaxAge:   300, // 5 minutes
 	})
 
-	return provider.AuthCodeURL(state, nonce, challenge, freshLogin), state, true
+	return provider.AuthCodeURL(state, nonce, challenge, freshLogin, loginHint), state, true
 }
 
 // handleSSOCallback processes the authorization code callback from the OIDC IdP.
 func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
+	cookie, cookieErr := r.Cookie(ssoCookieName)
+	var parts []string
+	if cookieErr == nil {
+		parts = strings.Split(cookie.Value, "|")
+	}
+	returnTo, browser := "/read", false
+	if len(parts) >= 4 {
+		if target, ok := browserSSOReturn(parts[3]); ok {
+			returnTo, browser = target, true
+		}
+	} else if strings.Contains(r.Header.Get("Accept"), "text/html") {
+		// A browser with expired state still needs a way back to sign-in.
+		browser = true
+	}
+	if browser {
+		w = ssoBrowserWriter(w, r, returnTo)
+	}
+
 	epoch, err := s.currentSSOEpoch(r.Context()) // before the settings it vouches for
 	if err != nil {
 		writeUnavailable(w)
@@ -444,8 +517,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cookie, err := r.Cookie(ssoCookieName)
-	if err != nil || cookie.Value == "" {
+	if cookieErr != nil || cookie.Value == "" {
 		http.Error(w, "missing or expired SSO session state cookie", http.StatusBadRequest)
 		return
 	}
@@ -460,7 +532,6 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 	})
 
-	parts := strings.Split(cookie.Value, "|")
 	if len(parts) < 4 {
 		http.Error(w, "corrupted SSO state cookie", http.StatusBadRequest)
 		return
@@ -622,8 +693,16 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if browser && s.multiTenant() {
+		setRecentSSORedirect(w, r)
+	}
 	if exportOnly {
 		http.Redirect(w, r, exportOnlyLanding, http.StatusFound)
+		return
+	}
+	if browser {
+		w.Header().Set("Location", returnTo)
+		w.WriteHeader(http.StatusFound)
 		return
 	}
 	http.Redirect(w, r, "/read", http.StatusFound)

@@ -59,16 +59,16 @@ const AutomationPanel = lazy(() => import("./pages/settings/AutomationPanel").th
 const ServerPanel = lazy(() => import("./pages/admin/ServerPanel").then((m) => ({ default: m.ServerPanel })));
 const DiagnosticsPanel = lazy(() => import("./pages/admin/DiagnosticsPanel").then((m) => ({ default: m.DiagnosticsPanel })));
 
-/** /compose?to=&subject=&body=: keeps the link for the signed-in app, then signs in or reads. */
-function composeLinkRoute(search: string, authenticated: boolean) {
+/** /compose?to=&subject=&body=: keeps the link for the signed-in app, then reads. */
+function composeLinkRoute(search: string) {
   holdComposeLink(parseComposeLink(search));
-  return <Navigate to={authenticated ? "/read" : "/login"} replace />;
+  return <Navigate to="/read" replace />;
 }
 
 export function App() {
   const location = useLocation();
   const navigate = useNavigate();
-  const [auth, setAuth] = useState<AuthState | null>(null);
+  const [auth, setAuth] = useState<(AuthState & { locallySignedOut?: boolean }) | null>(null);
   // The session lookup got no answer, a 5xx or a 429: not signed out, unavailable.
   const [unavailable, setUnavailable] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -393,7 +393,7 @@ export function App() {
       // A held send's copy for reopening is the same kind of buffer. The
       // server still holds and sends it.
       compose.resetHeldSends();
-      setAuth({ authenticated: false });
+      setAuth({ authenticated: false, locallySignedOut: true });
     }
   }
 
@@ -637,17 +637,20 @@ export function App() {
   // do inside it made the front door read as a broken mail client. /password is
   // deliberately NOT here: that route is reached from inside the app and stays
   // an ordinary in-app panel.
-  if (location.pathname === "/login") {
+  if (location.pathname.replace(/\/+$/, "").toLowerCase() === "/login") {
     return <LoginPage auth={auth} onAuthChanged={refreshAuth} />;
+  }
+  if (!auth.authenticated) {
+    if (location.pathname === "/compose") holdComposeLink(parseComposeLink(location.search));
+    const returnTo = location.pathname + location.search + location.hash;
+    const entry = auth.locallySignedOut ? "/login?signedOut=1" : "/login";
+    return <Navigate to={entry} replace state={{ returnTo }} />;
   }
 
   // ReactElement, not the global JSX.Element: @types/react 19 stopped
   // declaring a global JSX namespace, so the old spelling only resolved while
   // the types lagged a major behind the react 19 runtime we actually ship.
   function protect(element: ReactElement, adminOnly = false) {
-    if (!auth?.authenticated) {
-      return <Navigate to="/login" replace />;
-    }
     if (adminOnly && !isAdmin) {
       return <Navigate to="/read" replace />;
     }
@@ -990,9 +993,8 @@ export function App() {
         ) : null}
         <Suspense fallback={<p>Loading&hellip;</p>}>
         <Routes>
-            <Route path="/" element={<Navigate to={auth.authenticated ? "/read" : "/login"} replace />} />
-          <Route path="/login" element={<LoginPage auth={auth} onAuthChanged={refreshAuth} />} />
-          <Route path="/compose" element={composeLinkRoute(location.search, auth.authenticated)} />
+          <Route path="/" element={<Navigate to="/read" replace />} />
+          <Route path="/compose" element={composeLinkRoute(location.search)} />
           <Route path="/password" element={protect(<LoginPage auth={auth} onAuthChanged={refreshAuth} mode="password" />)} />
               <Route path="/read" element={mailPage(<ReadPage key={JSON.stringify([auth.userId, selectedMailbox])} onOpenDraft={compose.openDraftInCompose} onCompose={compose.openComposeWindow} folders={mailboxFolders} calendarOrigin={meetingOrigin} chatOrigin={elementOrigin} />)} />
           {/* Retired settings paths. They redirect rather than 404: they appear

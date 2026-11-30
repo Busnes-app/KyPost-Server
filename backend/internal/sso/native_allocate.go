@@ -159,9 +159,19 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 // ponytail: suitedir has no email-domains reader yet; reuse the SSO transport policy.
 func (s *LifecycleStore) hostedMailDomains(ctx context.Context, issuer string) ([]string, error) {
 	settings := NewStore(filepath.Dir(s.path)).Load()
-	if dir, ok := settings.SuiteDirectory(); !ok || dir.Issuer != issuer {
+	if settings.IssuerURL != issuer {
 		return nil, ErrNativeDomain
 	}
+	return settings.SuiteEmailDomains(ctx)
+}
+
+// SuiteEmailDomains reads the issuer's app-wide domain policy, not any account's email.
+func (settings SSOSettings) SuiteEmailDomains(ctx context.Context) ([]string, error) {
+	dir, ok := settings.SuiteDirectory()
+	if !ok {
+		return nil, ErrNativeDomain
+	}
+	issuer := dir.Issuer
 	base, err := url.Parse(issuer)
 	if err != nil || requireSafeURL("suite issuer", issuer, false) != nil || base.RawQuery != "" || base.Fragment != "" {
 		return nil, ErrNativeDomain

@@ -27,9 +27,9 @@ afterEach(() => {
 
 const auth: AuthState = { authenticated: false };
 
-function renderLoginPage() {
+function renderLoginPage(path = "/login") {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[path]}>
       <LoginPage auth={auth} onAuthChanged={() => {}} />
     </MemoryRouter>
   );
@@ -66,6 +66,7 @@ function stubFetch(loginResponse: Response) {
     "fetch",
     vi.fn((input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/sso-config") return Promise.resolve(jsonResponse(200, { enabled: false }));
       if (url === "/api/auth/password") {
         return Promise.resolve(jsonResponse(200, { pgpRevision: 0, protection: "", wrappedPrivateKey: "", mustChangePassword: true }));
       }
@@ -203,6 +204,7 @@ it("redeems an approved push challenge with the login response's finishSecret", 
     "fetch",
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/sso-config") return Promise.resolve(jsonResponse(200, { enabled: false }));
       if (url.startsWith("/api/auth/captcha-config")) {
         return Promise.resolve(jsonResponse(404, { error: "not found" }));
       }
@@ -248,6 +250,7 @@ it("signs in with the derived secret only, never the typed password", async () =
     "fetch",
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/sso-config") return Promise.resolve(jsonResponse(200, { enabled: false }));
       if (url.startsWith("/api/auth/login-params")) {
         return Promise.resolve(jsonResponse(200, LOGIN_PARAMS));
       }
@@ -270,21 +273,103 @@ it("signs in with the derived secret only, never the typed password", async () =
   expect(loginBodies[0]).not.toContain("whatever");
 });
 
-describe("single sign-on button", () => {
-  it("names Single Sign On once, on the button", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((input: RequestInfo | URL) =>
-        Promise.resolve(
-          String(input).startsWith("/api/auth/sso-config") ? jsonResponse(200, { enabled: true }) : jsonResponse(404, {})
-        )
-      )
-    );
-    renderLoginPage();
+describe("browser SSO sign-in", () => {
+  function setupSSO({ hosted = false, method = "sso", manualSSO = false } = {}) {
+    const replace = vi.fn();
+    vi.stubGlobal("location", { ...window.location, replace });
+    const fetchStub = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === "/api/auth/sso-config") return jsonResponse(200, { enabled: true, hosted });
+      if (url === "/api/auth/login-route") return jsonResponse(200, { method, manualSSO });
+      if (url === "/api/auth/oidc/login") return jsonResponse(200, { authorizeUrl: "https://identity.example.test/authorize" });
+      if (url.startsWith("/api/auth/login-params")) return jsonResponse(200, LOGIN_PARAMS);
+      if (url === "/api/auth/login") return plainTextResponse(401, "invalid credentials");
+      return jsonResponse(404, { error: "not found" });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    return { replace, fetchStub };
+  }
 
+  async function enterEmail() {
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Email address"), "alice@example.test");
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    return user;
+  }
+
+  it("hands off a hosted sign-in before rendering any prompt", async () => {
+    const { replace, fetchStub } = setupSSO({ hosted: true });
+    renderLoginPage("/login?returnTo=%2Fread%3Ffolder%3DArchive%23m1");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    await waitFor(() => expect(replace).toHaveBeenCalledOnce());
+    const [destination] = replace.mock.calls[0];
+    const url = new URL(destination, "https://post.example.test");
+    expect(url.pathname).toBe("/api/auth/oidc/login");
+    expect(url.searchParams.get("returnTo")).toBe("/read?folder=Archive#m1");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(fetchStub.mock.calls.map(([path]) => path)).toEqual(["/api/auth/sso-config"]);
+  });
+
+  it.each([
+    ["ssoError=1", "Try again"],
+    ["signedOut=1", "Continue to sign in"]
+  ])("stays put on %s until explicitly asked to start", async (query, label) => {
+    const { replace, fetchStub } = setupSSO({ hosted: true });
+    renderLoginPage(`/login?${query}&returnTo=%2Fscheduled`);
+    const action = await screen.findByRole("button", { name: label });
+    expect(replace).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    await userEvent.click(action);
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("https://identity.example.test/authorize"));
+    expect(fetchStub.mock.calls.find(([path]) => path === "/api/auth/oidc/login")?.[1]?.body).toBe('{"returnTo":"/scheduled"}');
+  });
+
+  it("continues with SSO and sends the selected email as the hint", async () => {
+    const { replace, fetchStub } = setupSSO();
+    renderLoginPage();
+    const user = await enterEmail();
+    expect(fetchStub.mock.calls.find(([path]) => path === "/api/auth/login-route")?.[1]?.body).toBe('{"email":"alice@example.test"}');
+    const next = await screen.findByRole("button", { name: "Continue with single sign-on" });
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    await user.click(next);
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("https://identity.example.test/authorize"));
+    expect(fetchStub.mock.calls.find(([path]) => path === "/api/auth/oidc/login")?.[1]?.body)
+      .toBe('{"returnTo":"/read","loginHint":"alice@example.test"}');
+  });
+
+  it("shows the existing username and password form for an ordinary domain", async () => {
+    const { replace } = setupSSO({ method: "password" });
+    renderLoginPage();
+    await enterEmail();
+    expect(await screen.findByLabelText("Password")).toBeTruthy();
+    expect(screen.getByLabelText("Username")).toHaveProperty("value", "alice@example.test");
+    expect(screen.queryByText("Continue with single sign-on")).toBeNull();
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("lets a local user in an SSO domain choose the password form instead", async () => {
+    const { replace, fetchStub } = setupSSO();
+    renderLoginPage();
+    const user = await enterEmail();
+    await user.click(await screen.findByRole("button", { name: "Use a password instead" }));
+    const username = await screen.findByLabelText("Username");
+    await user.clear(username);
+    await user.type(username, "local-admin");
+    await user.type(screen.getByLabelText("Password"), "local-password");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByText("invalid credentials");
+    expect(fetchStub.mock.calls.find(([path]) => path === "/api/auth/login")?.[1]?.body).toContain('"username":"local-admin"');
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it("keeps the manual sign-on link for a generic OIDC issuer", async () => {
+    setupSSO({ method: "password", manualSSO: true });
+    renderLoginPage();
+    await enterEmail();
     const link = await screen.findByRole("link", { name: "Continue with single sign-on" });
-    expect(link.getAttribute("href")).toBe("/api/auth/oidc/login");
-    expect(screen.getAllByText(/single sign[- ]on/i)).toHaveLength(1);
+    expect(link.getAttribute("href")).toBe("/api/auth/oidc/login?returnTo=%2Fread");
   });
 });
 
@@ -296,6 +381,7 @@ describe("sign-in screen", () => {
     const username = (await screen.findByLabelText("Username")) as HTMLInputElement;
     expect(document.activeElement).toBe(username);
     expect(username.value).toBe("");
+    expect(screen.queryByLabelText("Email address")).toBeNull();
     expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("");
     const check = document.querySelector(".ky-auth-card .ky-auth-check");
     expect(check?.textContent).toBe("");
