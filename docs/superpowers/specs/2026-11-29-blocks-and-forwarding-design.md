@@ -1,6 +1,6 @@
 # KyPost: sender blocks and automatic forwarding
 
-2026-11-29 · Proposed, held for owner approval. This document does not enable a feature or change a launch gate.
+2026-11-29 · Approved by the owner, 29 Nov 2026. This document does not enable a feature or change a launch gate.
 
 ## Starting point
 
@@ -321,3 +321,18 @@ Use actual receiving, sealed storage and SMTP capture rather than only handler m
    proves SRS, recipient-observed DKIM, and per-cell feedback without weakening the current SES controls. Start
    with the proposed forwarding ceilings, keep ARC out of v1, and qualify Cloudflare separately rather than
    substituting a weaker spam gate.
+
+### Owner answers — 29 Nov 2026
+
+1. Apply silent deletion to native Maddy, the hosted edge and continuous Cloudflare pickup, not external IMAP
+   or the one-message pilot. Match exact domains, cap lists at 500 entries per member and 2,000 per org, and
+   retain 30 days of counts without address history.
+2. Apply only installation and org blocks to shared mailboxes. Do not forward from shared mailboxes in v1.
+3. Provision forwarding Off on every plan, including Business. A verified customer org admin can explicitly
+   permit forwarding to the org's own domains or permit external destinations. External stays off until opted in.
+4. Use one global destination and keep a copy by default. Rule-based redirects always keep a copy. File the
+   local copy unless the relay definitively accepted the forward. Do not forward sender-encrypted mail in v1,
+   and never decrypt old sealed mail to forward it.
+5. Keep hosted forwarding disabled until a relay proves SRS, DKIM that recipients can verify, and per-cell
+   feedback. Start with the specified budgets, leave ARC out of v1, and qualify Cloudflare separately. A
+   qualified self-hosted installation may use forwarding.
