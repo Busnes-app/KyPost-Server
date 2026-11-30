@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,9 +18,60 @@ import (
 )
 
 type forwardingConfirmation struct {
-	key  [32]byte
-	from string
-	send func(ctx context.Context, owner, from, recipient string, raw []byte) error
+	key           [32]byte
+	from          string
+	send          func(ctx context.Context, owner, from, recipient string, raw []byte) error
+	feedbackToken string
+	feedback      func(context.Context, *ingress.Store, string, string, []byte) error
+}
+
+// UseForwardingRelay is set at startup only, for a dedicated self-hosted install.
+func (s *Server) UseForwardingRelay(key [32]byte, from, token string, send func(context.Context, string, string, string, []byte) error,
+	feedback func(context.Context, *ingress.Store, string, string, []byte) error) {
+	s.forwardConfirmation = &forwardingConfirmation{key: key, from: from, send: send, feedbackToken: token, feedback: feedback}
+}
+
+func (s *Server) verifyForwardReporter(r *http.Request) bool {
+	c := s.forwardConfirmation
+	if c == nil || c.feedback == nil || c.feedbackToken == "" || s.forwardingOrigin() == "" {
+		return false
+	}
+	return len(r.Header.Values("Authorization")) == 1 &&
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+c.feedbackToken)) == 1
+}
+
+func (s *Server) handleForwardFeedback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.verifyForwardReporter(r) {
+		http.NotFound(w, r)
+		return
+	}
+	if ok, _ := s.forwardConfirmLimiter.allow("forward-relay-feedback"); !ok {
+		http.Error(w, "feedback rate limited", http.StatusTooManyRequests)
+		return
+	}
+	var body struct {
+		From, To string
+		Report   []byte
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 360<<10))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF || len(body.Report) > 256<<10 {
+		http.Error(w, "invalid feedback", http.StatusBadRequest)
+		return
+	}
+	defer clear(body.Report)
+	holding, err := s.openHolding()
+	if err != nil || holding == nil {
+		writeUnavailable(w)
+		return
+	}
+	defer holding.Close()
+	if s.forwardConfirmation.feedback(r.Context(), holding, body.From, body.To, body.Report) != nil {
+		writeUnavailable(w)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) forwardingOrigin() string {

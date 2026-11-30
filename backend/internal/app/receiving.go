@@ -216,7 +216,11 @@ type receivingRuntime struct {
 	// unseal removes the incoming seal this runtime installed (none when the daemon's is).
 	unseal func()
 	// unplace releases the multi process's object-body placement (useObjectBodies).
-	unplace func()
+	unplace          func()
+	forwarding       *forwardProfile
+	forwardState     *state.Store
+	forwardSort      func(context.Context, mailbox.Owner, []byte) bool
+	closeForwardSort func()
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
@@ -253,6 +257,10 @@ func (r *receivingRuntime) close() error {
 	}
 	if r.policy != nil {
 		err = errors.Join(err, r.policy.Close())
+	}
+	if r.forwardState != nil {
+		r.closeForwardSort()
+		err = errors.Join(err, r.forwardState.Close())
 	}
 	return err
 }
@@ -435,6 +443,9 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 			if err := r.holding.PruneForwardJobs(ctx); err != nil && ctx.Err() == nil {
 				d.logger.Warn("forwarding queue cleanup deferred")
 			}
+			if err := r.dispatchForwards(ctx); err != nil && ctx.Err() == nil {
+				d.logger.Warn("forwarding dispatch deferred; local receipt retained")
+			}
 			for _, gateway := range []string{receivingGateway, cloudflareGateway} {
 				scoped := *r
 				scoped.gateway = gateway
@@ -566,6 +577,7 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 	}
 	// Every import below seals mail for owners with a usable key before it is stored.
 	r.unseal = mailbox.InstallSeal(processor.IncomingSeal(r.accounts, r.stateDir, r.policy, mailboxMembers(r.tenancy)))
+	r.openForwarding()
 	return r, nil
 }
 
@@ -917,6 +929,11 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 // commitAccept stores scanned bytes for a staged delivery under its frozen
 // owners' current authority and their per-message limits.
 func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict) error {
+	// Optional classification has its own short deadline. It must not use the
+	// time reserved for acknowledging the ordinary receiving transaction.
+	forwardCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	forwards := r.prepareForwards(forwardCtx, d, raw, scan)
+	cancel()
 	return r.frozenAuthority(ctx, true, d, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
@@ -982,7 +999,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if err := r.reservePoolMail(ctx, current, largest); err != nil {
 				return err
 			}
-			return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, sealed, d.Bindings, drops, scan)
+			return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, sealed, d.Bindings, drops, scan, forwards...)
 		})
 	})
 }

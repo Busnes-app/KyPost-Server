@@ -25,6 +25,17 @@ import (
 // are returned and nothing is stored: no embedding, no snippet. ok is false when the
 // mail will stay plaintext or the owner cannot be loaded; the poller sorts it then.
 func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
+	return p.sortIncoming(ctx, owner, raw, false)
+}
+
+// SortForwardCandidate runs only a conclusive local rules/labeling decision.
+// The SMTP receiver must not start extra classifier requests on the DATA path.
+func (p *Poller) SortForwardCandidate(ctx context.Context, owner mailbox.Owner, raw []byte) bool {
+	v, ok := p.sortIncoming(ctx, owner, raw, true)
+	return ok && v.ForwardClean
+}
+
+func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte, forward bool) (mailbox.Verdict, bool) {
 	if p.globalStore != nil && p.globalStore.IncomingEncryptionOff() {
 		return mailbox.Verdict{}, false
 	}
@@ -52,6 +63,9 @@ func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	uc.headers = map[int]map[string][]string{0: head.Header}
 	outcome := rules.Evaluate(ctx, rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: uc.headers[0]}, uc.rules)
 	v := mailbox.Verdict{Detail: "sorted at import, then encrypted"}
+	if forward && !outcome.Stopped && uc.autoLabelEnabled {
+		return mailbox.Verdict{}, false
+	}
 	classified := outcome.Stopped
 	labels := map[string]string{}
 	for _, a := range outcome.Applied {

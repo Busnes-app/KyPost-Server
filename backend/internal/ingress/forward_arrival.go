@@ -51,3 +51,26 @@ func witnessForwardConsent(ctx context.Context, tx *sql.Tx, gateway, id, address
 	_, err = tx.ExecContext(ctx, `RELEASE SAVEPOINT forward_arrival`)
 	return err
 }
+
+// ForwardArrivals reads possible first-RCPT grants without arming any of them.
+func (s *Store) ForwardArrivals(ctx context.Context, id string) ([]ForwardScope, error) {
+	if s.orgOf != nil {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT owner,destination,revision FROM forward_arrivals
+	 WHERE gateway=? AND id=? AND expires>unixepoch()`, LocalSMTPGateway, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ForwardScope
+	for rows.Next() {
+		k := ForwardScope{Cell: "install", Gateway: LocalSMTPGateway, Delivery: id}
+		if err := rows.Scan(&k.Owner, &k.Destination, &k.Revision); err != nil {
+			return nil, err
+		}
+		k.Mailbox = k.Owner
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}

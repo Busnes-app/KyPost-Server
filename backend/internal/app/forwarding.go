@@ -1,0 +1,373 @@
+package app
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/smtp"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+)
+
+type forwardProfile struct {
+	Relay, From, ReturnDomain, Username, Password, Key, FeedbackToken string
+	Qualified                                                         bool
+	host                                                              string
+	master                                                            []byte
+	roots                                                             *x509.CertPool
+}
+
+// A missing or unqualified profile leaves both egress and confirmation off.
+func readForwardProfile() *forwardProfile {
+	mode, _, err := config.Tenancy()
+	if err != nil || mode == config.TenancyMulti || config.HostedBuild || users.TableMode(config.ConfigDir()) {
+		return nil
+	}
+	if scan, err := receivingRspamdEnabled(); err != nil || !scan {
+		return nil
+	}
+	origin, err := url.Parse(os.Getenv("SERVER_BASE_URL"))
+	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil || origin.RawQuery != "" || origin.Fragment != "" {
+		return nil
+	}
+	path := filepath.Join(config.SecretDir(), "forwarding.json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > 4096 {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var p forwardProfile
+	dec := json.NewDecoder(io.LimitReader(f, 4097))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF || !p.Qualified {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(p.Relay)
+	if err != nil || host == "" || (p.Username == "") != (p.Password == "") {
+		return nil
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return nil
+	}
+	if addr, err := ingress.CanonicalForwardAddress(p.From); err != nil || addr != p.From {
+		return nil
+	}
+	if addr, err := ingress.CanonicalForwardAddress("return@" + p.ReturnDomain); err != nil || addr != "return@"+p.ReturnDomain {
+		return nil
+	}
+	p.master, err = hex.DecodeString(p.Key)
+	if err != nil || len(p.master) != 32 {
+		return nil
+	}
+	feedback, err := hex.DecodeString(p.FeedbackToken)
+	if err != nil || len(feedback) != 32 || hmac.Equal(feedback, p.master) {
+		return nil
+	}
+	clear(feedback)
+	p.host, p.Key = host, ""
+	return &p
+}
+
+func (p *forwardProfile) key(purpose string) [32]byte {
+	mac := hmac.New(sha256.New, p.master)
+	_, _ = io.WriteString(mac, "kypost-forwarding-v1/"+purpose)
+	return [32]byte(mac.Sum(nil))
+}
+
+func (p *forwardProfile) send(ctx context.Context, from, to string, raw []byte) mailmsg.ForwardSMTPResult {
+	var auth smtp.Auth
+	if p.Username != "" {
+		auth = smtp.PlainAuth("", p.Username, p.Password, p.host)
+	}
+	return mailmsg.SendForwardSMTP(ctx, p.Relay, p.host, p.roots, auth, from, to, raw)
+}
+
+func (p *forwardProfile) confirm(store *state.Store) func(context.Context, string, string, string, []byte) error {
+	return func(ctx context.Context, owner, from, to string, raw []byte) error {
+		if err := store.SendRefusal(ctx, owner, "", []string{to}, time.Now().Unix()); err != nil {
+			return err
+		}
+		if p.send(ctx, from, to, raw) != mailmsg.ForwardSMTPAccepted {
+			return ingress.ErrForwardAttempt
+		}
+		return nil
+	}
+}
+
+func (p *forwardProfile) feedback(store *state.Store) func(context.Context, *ingress.Store, string, string, []byte) error {
+	return func(ctx context.Context, holding *ingress.Store, from, to string, raw []byte) error {
+		now, key := time.Now(), p.key("srs")
+		if !mailmsg.ValidForwardSRS(to, p.ReturnDomain, key[:], now) {
+			return nil
+		}
+		owner, recipient, err := holding.ForwardFeedbackAttempt(ctx, to)
+		if errors.Is(err, ingress.ErrForwardAttempt) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		scope := mailmsg.ForwardFeedbackScope{ReturnPath: to, Recipient: recipient}
+		var kind string
+		switch mailmsg.ForwardFeedback(scope, from, to, p.ReturnDomain, key[:], now, raw) {
+		case "bounce":
+			kind = state.SESHard
+		case "complaint":
+			kind = state.SESComplaint
+		default:
+			return nil
+		}
+		id := ingress.ForwardFeedbackID(to)
+		if err := store.RecordSESMessage(ctx, id, owner, "", 1, now.Unix()); err != nil {
+			return err
+		}
+		if _, err := store.RecordSESEvent(ctx, id+":"+kind, owner, id, kind, recipient, now.Unix()); err != nil {
+			return err
+		}
+		_, _, err = store.EvaluateSESPause(ctx, owner, "", now.Unix())
+		return err
+	}
+}
+
+func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delivery, raw []byte, scan ingress.ScanVerdict) []ingress.ForwardJob {
+	p := r.forwarding
+	if p == nil || r.forwardSort == nil || r.tenancy != nil || d.Gateway != receivingGateway || d.State != "staged" || d.Sender == "" || scan != ingress.ScanClean {
+		return nil
+	}
+	possible, err := r.holding.ForwardArrivals(ctx, d.ID)
+	if err != nil || len(possible) == 0 {
+		return nil
+	}
+	payloadKey, traceKey, srsKey := p.key("payload"), p.key("trace"), p.key("srs")
+	if _, err := mailmsg.ForwardSRS(d.Sender, p.ReturnDomain, srsKey[:], time.Now()); err != nil {
+		return nil
+	}
+	var jobs []ingress.ForwardJob
+	for _, k := range possible {
+		a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
+		if err != nil || !found || !forwardSource(d, a) {
+			continue
+		}
+		to, err := r.holding.ForwardDestination(ctx, k.Owner, k.Destination)
+		if err != nil || r.forwardRefusal(ctx, k, a, d.Sender, raw, to) != nil {
+			continue
+		}
+		_ = r.withForwardRules(ctx, k.Owner, func() bool { return r.forwardSort(ctx, a.Owner, raw) }, func(policy string) error {
+			wire, err := mailmsg.PrepareForwardMIME(raw, k.Mailbox, a.Address, to, traceKey[:])
+			if err != nil {
+				return err
+			}
+			defer clear(wire)
+			k.Policy = policy
+			job, err := ingress.SealForwardJob(k, payloadKey[:], wire)
+			if err == nil {
+				jobs = append(jobs, job)
+			}
+			return err
+		})
+	}
+	return jobs
+}
+
+func (r *receivingRuntime) withForwardRules(ctx context.Context, owner string, prepare func() bool, run func(string) error) error {
+	rulesPath := filepath.Join(config.UserDir(r.stateDir, owner), "rules.json")
+	release, err := fsutil.LockFileContext(ctx, rulesPath)
+	if err != nil {
+		return err
+	}
+	defer release()
+	settingsPath := config.UserSettingsPath(r.configDir, owner)
+	unlock, err := fsutil.LockFileContext(ctx, settingsPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if prepare != nil && !prepare() {
+		return nil
+	}
+	// The sorter may initialize a missing rules file. Bind the resulting
+	// snapshot under the same locks used by the writers.
+	stamp := sha256.New()
+	for _, path := range []string{rulesPath, settingsPath} {
+		b, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		hash := sha256.Sum256(b)
+		_, _ = stamp.Write(hash[:])
+	}
+	return run(hex.EncodeToString(stamp.Sum(nil)))
+}
+
+func forwardSource(d ingress.Delivery, a sso.NativeAssignment) bool {
+	if a.Source == "" || a.Owner.Mailbox != a.UserID() {
+		return false
+	}
+	for _, b := range d.Bindings {
+		if b.Mailbox == a.Owner.Mailbox && b.Issuer == a.Owner.Issuer && b.Subject == a.Owner.Subject {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *receivingRuntime) forwardRefusal(ctx context.Context, k ingress.ForwardScope, a sso.NativeAssignment, from string, raw []byte, to string) error {
+	if r.forwardState == nil {
+		return ingress.ErrForwardAttempt
+	}
+	blocked, err := r.holding.BlockedMailboxes(ctx, map[string]ingress.MailBlockScope{a.Owner.Mailbox: {Account: k.Owner}}, from, raw)
+	if err != nil {
+		return err
+	}
+	if len(blocked) != 0 {
+		return ingress.ErrForwardAttempt
+	}
+	return r.forwardState.SendRefusal(ctx, k.Owner, "", []string{to}, time.Now().Unix())
+}
+
+func (r *receivingRuntime) dispatchForwards(ctx context.Context) error {
+	if r.forwarding == nil || r.tenancy != nil {
+		return nil
+	}
+	jobs, err := r.holding.ReadyForwardAttempts(ctx)
+	if err != nil {
+		return err
+	}
+	for _, k := range jobs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := r.dispatchForward(ctx, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.ForwardScope) error {
+	p := r.forwarding
+	d, err := r.holding.Get(ctx, k.Gateway, k.Delivery)
+	if err != nil {
+		return err
+	}
+	to, err := r.holding.ForwardDestination(ctx, k.Owner, k.Destination)
+	if errors.Is(err, ingress.ErrForwardDestination) {
+		return r.holding.CancelForwardJob(ctx, k)
+	}
+	if err != nil {
+		return err
+	}
+	srsKey, payloadKey := p.key("srs"), p.key("payload")
+	from, err := mailmsg.ForwardSRS(d.Sender, p.ReturnDomain, srsKey[:], time.Now())
+	if err != nil {
+		return r.holding.CancelForwardJob(ctx, k)
+	}
+	var raw []byte
+	defer func() { clear(raw) }()
+	err = r.life.WithNativeForwardingAccess(ctx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, k.Owner, to, func(ctx context.Context, stamp string) error {
+		a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
+		if err != nil {
+			return err
+		}
+		if !found || !forwardSource(d, a) {
+			return ingress.ErrForwardAttempt
+		}
+		for _, b := range d.Bindings {
+			if b.Mailbox != k.Mailbox {
+				continue
+			}
+			x, err := r.life.NativeAddress(b.Address)
+			if err != nil {
+				return err
+			}
+			if x.Mailbox != k.Mailbox || x.Generation != b.Generation || x.State != "active" {
+				return ingress.ErrForwardAttempt
+			}
+		}
+		return r.withForwardRules(ctx, k.Owner, nil, func(policy string) error {
+			if err := r.forwardRefusal(ctx, k, a, d.Sender, d.Raw, to); err != nil {
+				return err
+			}
+			k.Policy = policy
+			raw, err = r.holding.BeginForwardAttempt(ctx, k, stamp, from, payloadKey[:])
+			return err
+		})
+	})
+	var suppressed *state.SuppressedError
+	if errors.Is(err, ingress.ErrForwardAttempt) || errors.Is(err, ingress.ErrCapacity) || errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, ingress.ErrForwardDestination) || errors.Is(err, state.ErrSendPaused) || errors.As(err, &suppressed) {
+		return r.holding.CancelForwardJob(ctx, k)
+	}
+	if err != nil {
+		return err
+	}
+	outcome := p.send(ctx, from, to, raw)
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := r.holding.FinishForwardAttempt(finish, k, from, string(outcome)); err != nil {
+		return err
+	}
+	if outcome == mailmsg.ForwardSMTPAccepted {
+		return r.forwardState.RecordSESMessage(finish, ingress.ForwardFeedbackID(from), k.Owner, "", 1, time.Now().Unix())
+	}
+	return nil
+}
+
+func (r *receivingRuntime) openForwarding() {
+	if r.tenancy != nil || r.policy == nil {
+		return
+	}
+	p := readForwardProfile()
+	if p == nil {
+		return
+	}
+	cfg, err := config.Load(filepath.Join(r.configDir, "config.yaml"))
+	if err != nil {
+		return
+	}
+	log, err := logging.New()
+	if err != nil {
+		return
+	}
+	noAI, err := config.AISortingDisabled()
+	if err != nil {
+		return
+	}
+	// In the receiver no model runs. Only decisions not requiring a model can
+	// make a forwarding grant; deferred classification stays on the local path.
+	sorter, err := processor.New(cfg, log, r.policy, r.accounts, r.stateDir, r.configDir, nil, nil, nil)
+	if err != nil {
+		return
+	}
+	if noAI {
+		sorter.DisableAISorting()
+	}
+	st, err := state.New(r.stateDir)
+	if err != nil {
+		sorter.Stop()
+		return
+	}
+	r.forwarding, r.forwardState, r.forwardSort, r.closeForwardSort = p, st, sorter.SortForwardCandidate, sorter.Stop
+}

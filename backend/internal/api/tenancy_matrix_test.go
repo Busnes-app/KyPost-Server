@@ -109,6 +109,7 @@ func (r crossOrgRoute) orgBound() bool {
 // crossOrgNotBound are routes with a path parameter that names no org-owned object.
 var crossOrgNotBound = map[string]string{
 	"POST /api/mail/forwarding/destinations/{id}/resend": "self-hosted only; TestForwardingUnavailableInMulti proves the hosted refusal",
+	"POST /api/forwarding/feedback":                      "dedicated relay token only; absent when forwarding is gated off in multi mode",
 	"DELETE /api/mail/forwarding/destinations/{id}":      "self-hosted only; TestForwardingUnavailableInMulti proves the hosted refusal",
 	"DELETE /api/send/suppressions/{address}":            "address is looked up only in the caller's own suppression list, keyed by the session's user ID; not an object ID",
 	"PUT /api/pgp/identity/envelope/{slot}":              "slot is a fixed slot name in the caller's own key envelope, not an object ID",

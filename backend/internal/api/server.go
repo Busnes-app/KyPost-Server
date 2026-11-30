@@ -902,6 +902,7 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/mail/forwarding/destinations/{id}", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailForwarding))))
 	mux.HandleFunc("GET /forwarding/confirm", withPublicRoute(s.handleForwardingPage))
 	mux.HandleFunc("POST /api/forwarding/confirm", withPublicRoute(s.handleForwardingConfirm))
+	mux.HandleFunc("POST /api/forwarding/feedback", withTokenAuth(s.handleForwardFeedback))
 	mux.HandleFunc("GET /api/mail/signatures", s.withMailAuth(s.handleSignatures))
 	mux.HandleFunc("PUT /api/mail/signatures", s.withAuth(s.handleSignatures))
 	mux.HandleFunc("GET /api/mail/send-delay", s.withMailAuth(s.handleSendDelay))

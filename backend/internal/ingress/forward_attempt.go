@@ -105,7 +105,7 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	}
 	raw, err := gcm.Open(nil, nil, payload, aad)
 	if err != nil {
-		return nil, err
+		return nil, ErrForwardAttempt
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO forward_attempts(gateway,delivery,mailbox,destination,cell,owner,revision,return_tag,began,outcome,attempt)
 	  VALUES (?,?,?,?,?,?,?,?,?,'begun',?) ON CONFLICT DO NOTHING`, scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination,
@@ -158,4 +158,62 @@ func (s *Store) FinishForwardAttempt(ctx context.Context, scope ForwardScope, re
 		return err
 	}
 	return tx.Commit()
+}
+
+// ReadyForwardAttempts returns ciphertext jobs whose next attempt is due, not a send grant.
+func (s *Store) ReadyForwardAttempts(ctx context.Context) ([]ForwardScope, error) {
+	if s.orgOf != nil {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT j.delivery,j.owner,j.destination,j.revision FROM forward_jobs j
+	 JOIN deliveries d ON d.gateway=j.gateway AND d.id=j.delivery
+	 LEFT JOIN forward_attempts x ON x.gateway=j.gateway AND x.delivery=j.delivery AND x.mailbox=j.mailbox AND x.destination=j.destination
+	  AND x.attempt=(SELECT MAX(y.attempt) FROM forward_attempts y WHERE y.gateway=j.gateway AND y.delivery=j.delivery AND y.mailbox=j.mailbox AND y.destination=j.destination)
+	 WHERE j.gateway=? AND j.cell='install' AND j.org='' AND j.mailbox=j.owner AND d.state='pending' AND j.expires>unixepoch()
+	  AND (x.attempt IS NULL OR (x.outcome='pre-data-retry' AND x.retry_after<=unixepoch() AND x.attempt<3))
+	 ORDER BY j.expires,j.delivery,j.owner LIMIT 40`, LocalSMTPGateway)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ForwardScope
+	for rows.Next() {
+		k := ForwardScope{Cell: "install", Gateway: LocalSMTPGateway}
+		if err := rows.Scan(&k.Delivery, &k.Owner, &k.Destination, &k.Revision); err != nil {
+			return nil, err
+		}
+		k.Mailbox = k.Owner
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// CancelForwardJob drops payload only before DATA can have started.
+func (s *Store) CancelForwardJob(ctx context.Context, k ForwardScope) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM forward_jobs WHERE gateway=? AND delivery=? AND mailbox=? AND destination=?
+	 AND cell=? AND org=? AND owner=? AND revision=? AND NOT EXISTS (SELECT 1 FROM forward_attempts x
+	 WHERE x.gateway=forward_jobs.gateway AND x.delivery=forward_jobs.delivery AND x.mailbox=forward_jobs.mailbox
+	 AND x.destination=forward_jobs.destination AND x.outcome='begun')`,
+		k.Gateway, k.Delivery, k.Mailbox, k.Destination, k.Cell, k.Org, k.Owner, k.Revision)
+	return err
+}
+
+// ForwardFeedbackID namespaces the durable attempt in the shared reputation ledger.
+func ForwardFeedbackID(returnPath string) string { return "forward:" + forwardReturnTag(returnPath) }
+
+// ForwardFeedbackAttempt maps only this dedicated install's own definite or
+// possibly accepted attempt. A scoped result, not a reported From, selects the owner.
+func (s *Store) ForwardFeedbackAttempt(ctx context.Context, returnPath string) (owner, recipient string, err error) {
+	if s.orgOf != nil {
+		return "", "", ErrForwardAttempt
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT x.owner,a.address FROM forward_attempts x
+	 JOIN forward_destinations a ON a.owner=x.owner AND a.id=x.destination
+	 WHERE x.return_tag=? AND x.cell='install' AND x.gateway=? AND x.owner=x.mailbox
+	 AND x.outcome IN ('begun','accepted','uncertain') AND x.began>unixepoch()-604800`,
+		forwardReturnTag(returnPath), LocalSMTPGateway).Scan(&owner, &recipient)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrForwardAttempt
+	}
+	return owner, recipient, err
 }

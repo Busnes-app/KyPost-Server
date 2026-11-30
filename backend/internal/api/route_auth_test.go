@@ -127,7 +127,7 @@ var markerRequiresCall = map[string][]string{
 	// device) and native sign-on (mints a pairing token, precedes any session).
 	"withTokenAuth": {"validatePairingToken", "consumeQRToken", "decodeAndVerifyPairingToken", "verifyNativeSignOnToken", "verifySyncEvent",
 		// The SES feedback endpoint: the SNS message signature (sesfeedback.Verifier).
-		"VerifySNS"},
+		"VerifySNS", "verifyForwardReporter"},
 	// Inspects the session itself and answers differently when anonymous.
 	"withSelfAuth": {"currentUser"},
 }

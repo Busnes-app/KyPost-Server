@@ -48,6 +48,7 @@ func migrateForwardQueue(db *sql.DB, pg bool) error {
 type ForwardScope struct {
 	Cell, Org, Owner, Mailbox, Gateway, Delivery, Destination string
 	Revision                                                  int64
+	Policy                                                    string `json:",omitempty"`
 }
 
 func (s ForwardScope) associated() ([]byte, error) {
