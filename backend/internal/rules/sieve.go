@@ -18,6 +18,7 @@ var allowedCapabilities = map[string]bool{
 	"regex":      true, // :regex match comparator (RFC 3894)
 	"imap4flags": true, // addflag/removeflag/hasflag (RFC 5232)
 	"kymail":     true, // invented markread/archive/markspam actions
+	"copy":       true, // RFC 3894
 	"subaddress": true, // address :user / :detail (RFC 5233)
 }
 
@@ -27,6 +28,9 @@ var allowedCapabilities = map[string]bool{
 // appears in the script.
 func CompileRule(r Rule) (string, error) {
 	var caps []string
+	if len(RedirectDestinations([]Rule{r}, false)) > 0 {
+		caps = append(caps, "copy")
+	}
 	if usesCapability(r, "fileinto") {
 		caps = append(caps, "fileinto")
 	}
@@ -217,6 +221,8 @@ func comparatorTag(comparator string) string {
 
 func compileAction(a Action) (string, error) {
 	switch a.Type {
+	case "redirect":
+		return fmt.Sprintf("redirect :copy %s;", sieveQuote(a.Value)), nil
 	case "keyword":
 		return fmt.Sprintf("addflag %s;", sieveQuote(a.Value)), nil
 	case "unkeyword":
@@ -748,6 +754,16 @@ func (p *sieveParser) parseAction() (Action, error) {
 	name := strings.ToLower(t.text)
 	p.next()
 	switch name {
+	case "redirect":
+		copy := p.next()
+		if copy.kind != tokColonTag || !strings.EqualFold(copy.text, "copy") {
+			return Action{}, fmt.Errorf("line %d: redirect requires :copy", t.line)
+		}
+		v, err := p.expect(tokString, "destination address")
+		if err != nil {
+			return Action{}, err
+		}
+		return Action{Type: "redirect", Value: v.text}, p.expectSemicolon()
 	case "fileinto":
 		v, err := p.expect(tokString, "folder string")
 		if err != nil {

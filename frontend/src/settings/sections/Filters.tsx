@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { getJSON, toErrorMessage } from "../../api/client";
+import { BrowserSessionChanged, captureBrowserSession, getJSON, HttpError, toErrorMessage } from "../../api/client";
 import {
   type Action,
   type Condition,
   type MatchGroup,
+  type ProtectedRuleEdit,
   type Rule,
   type RunRulesResult,
   createRule,
@@ -17,6 +18,11 @@ import {
 } from "../../api/rules";
 import { mailboxName, useMailboxes } from "../../app/mailboxes";
 import { RulesHelpModal } from "../../components/RulesHelpModal";
+import { MailActionDialog } from "../../components/MailBlockDialog";
+import { withConfirmedMailAction, type MailActionProof } from "../../api/mailBlocks";
+import { readMailForwarding, type MailForwarding } from "../../api/mailForwarding";
+import { useAuth } from "../../auth";
+import { visible } from "../../lib/visibleText";
 import { ACTION_TYPES, ruleActionsError } from "../../lib/ruleActions";
 
 const FIELD_OPTIONS = ["from", "to", "cc", "bcc", "subject", "body", "keyword", "header"] as const;
@@ -26,7 +32,7 @@ const EXISTS_FIELDS: readonly string[] = ["from", "to", "cc", "bcc", "subject", 
 // Plus-address parts (Sieve subaddress) apply to address fields only.
 const ADDRESS_FIELDS: readonly string[] = ["from", "to", "cc", "bcc"];
 const PART_LABELS = { "": "whole address", user: "name before +", detail: "tag after +" } as const;
-const ACTION_TYPE_OPTIONS = ACTION_TYPES;
+type ConfirmRuleEdit = { title: string; write: (proof: MailActionProof) => Promise<void>; after: () => void };
 
 function actionNeedsValue(type: string): boolean {
   return type === "keyword" || type === "unkeyword" || type === "move";
@@ -54,6 +60,8 @@ function summarizeAction(a: Action): string {
       return `remove keyword "${a.value ?? ""}"`;
     case "move":
       return `move to "${a.value ?? ""}"`;
+    case "redirect":
+      return "redirect and keep a copy";
     case "read":
       return "mark as read";
     case "archive":
@@ -87,7 +95,21 @@ function blankRule(): Partial<Rule> {
 }
 
 export function Filters() {
+  const { userId, ssoSession, hasPassword, mustChangePassword, exportOnly } = useAuth();
+  const session = userId && !mustChangePassword && !exportOnly
+    ? { userId, kySignOn: ssoSession === true, hasPassword: hasPassword !== false }
+    : null;
+  const [forwarding, setForwarding] = useState<{ owner: string; view: MailForwarding } | null>(null);
+  const [confirmation, setConfirmation] = useState<ConfirmRuleEdit | null>(null);
+  const [revision, setRevision] = useState<number>();
+  const [draftRevision, setDraftRevision] = useState<number>();
+  const [scriptRevision, setScriptRevision] = useState<Record<string, number | undefined>>({});
   const [rules, setRules] = useState<Rule[]>([]);
+  const hasRedirects = rules.some((rule) => rule.actions.some((action) => action.type === "redirect"));
+  const forwardingView = forwarding?.owner === userId ? forwarding?.view : undefined;
+  const verified = forwardingView?.destinations.filter((item) => item.verified) ?? [];
+  const canRedirect = forwardingView?.available === true && verified.length > 0 && revision !== undefined;
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -115,7 +137,9 @@ export function Filters() {
     setError("");
     try {
       const list = await listRules();
-      setRules(list);
+      setRules(list.rules);
+      setRevision(list.revision);
+      return list.revision;
     } catch (e) {
       setError(toErrorMessage(e, "failed to load rules"));
     } finally {
@@ -133,13 +157,39 @@ export function Filters() {
       .catch(() => setAvailableKeywords([]));
   }, []);
 
+  useEffect(() => {
+    if (!userId) return;
+    let active = true;
+    void readMailForwarding(userId).then((view) => {
+      if (active && view) setForwarding({ owner: userId, view });
+    }, () => {});
+    return () => { active = false; };
+  }, [userId]);
+
+  async function editRule(title: string, write: (edit?: ProtectedRuleEdit) => Promise<unknown>,
+    after: () => void, expected = revision, introducesRedirect = false) {
+    if (!hasRedirects && !introducesRedirect) {
+      await write();
+      after();
+      return;
+    }
+    if (!session || (!session.hasPassword && !session.kySignOn) || expected === undefined) {
+      throw new Error("Sign in again and reload filters before changing rules that redirect mail.");
+    }
+    const browserSession = captureBrowserSession();
+    setConfirmation({ title, after, write: (proof) => withConfirmedMailAction(proof, async (credential, headers) => {
+      await write({ write: browserSession.writeJSON, headers, consent: { revision: expected, version: 1, ...credential } });
+    }) });
+  }
+
   async function handleCreateRule() {
     if (creatingRule) return;
     setCreatingRule(true);
     setError("");
     try {
       const created = await createRule(blankRule());
-      await loadRules();
+      const savedRevision = await loadRules();
+      setDraftRevision(savedRevision);
       setExpandedId(created.id);
       setDraft(created);
     } catch (e) {
@@ -152,23 +202,23 @@ export function Filters() {
   async function handleToggleEnabled(rule: Rule) {
     setError("");
     try {
-      await updateRule(rule.id, { ...rule, enabled: !rule.enabled });
-      await loadRules();
+      await editRule("Confirm rule change", (edit) => updateRule(rule.id, { ...rule, enabled: !rule.enabled }, edit), () => { void loadRules(); });
     } catch (e) {
       setError(toErrorMessage(e, "failed to update rule"));
     }
   }
 
   async function handleDeleteRule(id: string) {
-    if (!window.confirm("Delete this rule?")) return;
+    if (!hasRedirects && !window.confirm("Delete this rule?")) return;
     setError("");
     try {
-      await deleteRule(id);
-      if (expandedId === id) {
-        setExpandedId(null);
-        setDraft(null);
-      }
-      await loadRules();
+      await editRule("Confirm rule deletion", (edit) => deleteRule(id, edit), () => {
+        if (expandedId === id) {
+          setExpandedId(null);
+          setDraft(null);
+        }
+        void loadRules();
+      });
     } catch (e) {
       setError(toErrorMessage(e, "failed to delete rule"));
     }
@@ -182,8 +232,7 @@ export function Filters() {
     ids.splice(target, 0, moved);
     setError("");
     try {
-      await reorderRules(ids);
-      await loadRules();
+      await editRule("Confirm rule order", (edit) => reorderRules(ids, edit), () => { void loadRules(); });
     } catch (e) {
       setError(toErrorMessage(e, "failed to reorder rules"));
     }
@@ -192,6 +241,7 @@ export function Filters() {
   function beginEdit(rule: Rule) {
     setExpandedId(rule.id);
     setDraft(structuredClone(rule));
+    setDraftRevision(revision);
   }
 
   function updateDraftMatch(next: MatchGroup) {
@@ -243,10 +293,11 @@ export function Filters() {
     if (!draft) return;
     setError("");
     try {
-      await updateRule(draft.id, draft);
-      setExpandedId(null);
-      setDraft(null);
-      await loadRules();
+      await editRule("Confirm filter change", (edit) => updateRule(draft.id, draft, edit), () => {
+        setExpandedId(null);
+        setDraft(null);
+        void loadRules();
+      }, draftRevision, draft.actions.some((action) => action.type === "redirect"));
     } catch (e) {
       setError(toErrorMessage(e, "failed to save rule"));
     }
@@ -261,6 +312,7 @@ export function Filters() {
     try {
       const script = await getRuleSieve(rule.id);
       setScriptText((current) => ({ ...current, [rule.id]: script }));
+      setScriptRevision((current) => ({ ...current, [rule.id]: revision }));
     } catch (e) {
       setScriptError((current) => ({ ...current, [rule.id]: toErrorMessage(e, "failed to load script") }));
     } finally {
@@ -273,13 +325,13 @@ export function Filters() {
     setScriptBusy((current) => ({ ...current, [rule.id]: true }));
     setScriptError((current) => ({ ...current, [rule.id]: "" }));
     try {
-      await putRuleSieve(rule.id, text);
-      await loadRules();
-      // Keep the user's text in view (don't discard on success either) —
-      // reload from the server's canonical re-compile so formatting
-      // normalizes.
-      const recompiled = await getRuleSieve(rule.id);
-      setScriptText((current) => ({ ...current, [rule.id]: recompiled }));
+      await editRule("Confirm Sieve change", (edit) => putRuleSieve(rule.id, text, edit), () => {
+        void loadRules().then(async (savedRevision) => {
+          const recompiled = await getRuleSieve(rule.id);
+          setScriptText((current) => ({ ...current, [rule.id]: recompiled }));
+          setScriptRevision((current) => ({ ...current, [rule.id]: savedRevision }));
+        }).catch((error: unknown) => setScriptError((current) => ({ ...current, [rule.id]: toErrorMessage(error, "failed to reload script") })));
+      }, scriptRevision[rule.id], /\bredirect\b/i.test(text));
     } catch (e) {
       // A parse error must NOT discard the user's edits — leave scriptText
       // exactly as they typed it, just show the error.
@@ -313,6 +365,14 @@ export function Filters() {
       </header>
 
       <RulesHelpModal isOpen={helpOpen} onClose={() => setHelpOpen(false)} />
+      {confirmation && session && <MailActionDialog title={confirmation.title} session={session}
+        target={verified.map(({ address }) => address).join(", ") || "Your saved forwarding destinations"}
+        explanation="KyPost sends matching new mail, including attachments, before encrypting your KyPost copy. The destination mail service can read it. Rule redirects always keep a copy in KyPost and do not forward old mail."
+        consentLabel="I understand that redirected mail is not end-to-end encrypted by KyPost."
+        change={confirmation.write} refreshMessage={(error) => error instanceof BrowserSessionChanged ||
+          (error instanceof HttpError && (error.status === 409 || error.status === 404)) ? "Reload filters and check the verified destinations before trying again." : undefined}
+        onDismiss={(refresh) => { setConfirmation(null); if (refresh) void loadRules(); }}
+        onSaved={() => { setConfirmation(null); confirmation.after(); }} />}
 
       {error ? <p className="security-muted">{error}</p> : null}
 
@@ -488,14 +548,21 @@ export function Filters() {
                       <div>Actions</div>
                       {draft.actions.map((a, i) => (
                         <div className="rule-action-row" key={i}>
-                          <select value={a.type} onChange={(e) => updateDraftAction(i, { type: e.target.value })}>
-                            {ACTION_TYPE_OPTIONS.map((t) => (
+                          <select value={a.type} onChange={(e) => updateDraftAction(i, { type: e.target.value, value: "" })}>
+                            {ACTION_TYPES.filter((t) => t !== "redirect" || canRedirect || a.type === "redirect").map((t) => (
                               <option key={t} value={t}>
-                                {t}
+                                {t === "redirect" ? "Redirect and keep a copy" : t}
                               </option>
                             ))}
                           </select>
-                          {actionNeedsValue(a.type) ? (
+                          {a.type === "redirect" ? (
+                            <select aria-label="Verified forwarding destination" value={a.value ?? ""}
+                              onChange={(e) => updateDraftAction(i, { value: e.target.value })}>
+                              <option value="">Choose a verified address</option>
+                              {a.value && !verified.some(({ id }) => id === a.value) && <option value={a.value}>Destination unavailable</option>}
+                              {verified.map(({ id, address }) => <option key={id} value={id}>{visible(address)}</option>)}
+                            </select>
+                          ) : actionNeedsValue(a.type) ? (
                             <input
                               type="text"
                               value={a.value ?? ""}
@@ -574,6 +641,7 @@ export function Filters() {
                 <li>Matched: {runResult.matched}</li>
                 <li>Applied: {runResult.applied}</li>
                 <li>Failed: {runResult.failed}</li>
+                {!!runResult.arrivalOnly && <li>Redirect skipped for {runResult.arrivalOnly} messages: redirects run only on new arrivals.</li>}
               </ul>
             ) : null}
           </div>

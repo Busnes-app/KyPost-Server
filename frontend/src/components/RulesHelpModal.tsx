@@ -107,6 +107,7 @@ export function RulesHelpModal({ isOpen, onClose }: RulesHelpModalProps) {
               <tr><td><code>archive</code></td><td>Archive the message</td></tr>
               <tr><td><code>spam</code></td><td>Mark the message as spam</td></tr>
               <tr><td><code>delete</code></td><td>Delete the message</td></tr>
+              <tr><td><code>redirect</code></td><td>Send matching new mail to a verified forwarding address and always keep a local copy. In Sieve, use <code>redirect :copy</code>. Run rules now skips this action.</td></tr>
               <tr><td><code>stop</code></td><td>Stop evaluating any further rules for this message</td></tr>
             </tbody>
           </table>

@@ -89,7 +89,7 @@ func (b *bulkStage) snapshot(ctx context.Context, live, rel string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
 		return err
 	}
-	if err := state.SnapshotDBToFile(ctx, live, dest); err != nil {
+	if err := snapshotMailDB(ctx, live, dest); err != nil {
 		return err
 	}
 	b.files = append(b.files, rel)

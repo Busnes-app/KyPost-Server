@@ -21,6 +21,7 @@ export const MAX_ACTIONS_PER_RULE = 20;
 export const ACTION_TYPES = [
   "keyword",
   "unkeyword",
+  "redirect",
   "move",
   "read",
   "archive",
@@ -41,7 +42,7 @@ export function isVisibilityChanging(type: string): boolean {
 }
 
 function actionNeedsValue(type: string): boolean {
-  return type === "keyword" || type === "unkeyword" || type === "move";
+  return type === "keyword" || type === "unkeyword" || type === "move" || type === "redirect";
 }
 
 /**
@@ -62,7 +63,7 @@ export function ruleActionsError(actions: Action[]): string {
     if (actionNeedsValue(a.type) && !(a.value ?? "").trim()) {
       return a.type === "move"
         ? "The “move” action needs a target folder."
-        : `The “${a.type}” action needs a keyword.`;
+        : a.type === "redirect" ? "Choose a verified forwarding destination." : `The “${a.type}” action needs a keyword.`;
     }
     if (!isVisibilityChanging(a.type)) continue;
     if (visibilityAt >= 0) {

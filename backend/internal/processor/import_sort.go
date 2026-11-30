@@ -80,6 +80,10 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 			} else {
 				delete(labels, strings.ToLower(value))
 			}
+		case "redirect":
+			if forward && v.ForwardRedirect == "" {
+				v.ForwardRedirect = value
+			}
 		case "read":
 			v.Seen = true
 		case "move":

@@ -49,10 +49,11 @@ type ForwardScope struct {
 	Cell, Org, Owner, Mailbox, Gateway, Delivery, Destination string
 	Revision                                                  int64
 	Policy                                                    string `json:",omitempty"`
+	RulesHash                                                 string `json:",omitempty"`
 }
 
 func (s ForwardScope) associated() ([]byte, error) {
-	if s.Revision < 1 || s.Org != "" && !identifier(s.Org) {
+	if s.Revision == 0 || (s.Revision < 0) != (len(s.RulesHash) == 64) || s.Org != "" && !identifier(s.Org) {
 		return nil, ErrConflict
 	}
 	for _, v := range []string{s.Cell, s.Owner, s.Mailbox, s.Gateway, s.Delivery, s.Destination} {
@@ -106,7 +107,7 @@ func (s *Store) PruneForwardJobs(ctx context.Context) error {
 	 AND x.destination=forward_jobs.destination AND x.outcome='begun' AND x.began<=unixepoch()-40)`
 	const oldAttempt = `began<=unixepoch()-2592000`
 	var pending bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM forward_jobs WHERE `+where+`) OR EXISTS (SELECT 1 FROM forward_attempts WHERE `+oldAttempt+`)`).Scan(&pending); err != nil || !pending {
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM forward_jobs WHERE `+where+`) OR EXISTS (SELECT 1 FROM forward_attempts WHERE `+oldAttempt+`) OR EXISTS (SELECT 1 FROM forward_receipts WHERE arrived<=unixepoch()-2592000)`).Scan(&pending); err != nil || !pending {
 		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -123,25 +124,31 @@ func (s *Store) PruneForwardJobs(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_attempts WHERE `+oldAttempt); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_receipts WHERE arrived<=unixepoch()-2592000`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
-func (s *Store) saveOptionalForwards(ctx context.Context, tx *sql.Tx, gateway, delivery string, bound map[string]bool, jobs []ForwardJob) error {
+func (s *Store) saveOptionalForwards(ctx context.Context, tx *sql.Tx, gateway, delivery string, bound map[string]bool, scan ScanVerdict, jobs []ForwardJob) error {
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT optional_forward_jobs`); err != nil {
 		return err
 	}
-	if err := s.saveForwardJobs(ctx, tx, gateway, delivery, bound, jobs); err != nil {
+	err := addForwardReceipts(ctx, tx, gateway, delivery, scan)
+	if err == nil && scan == ScanClean && len(jobs) != 0 {
+		err = s.saveForwardJobs(ctx, tx, gateway, delivery, bound, jobs)
+	}
+	if err != nil {
 		// Queue failures must not undo the normal inbound receipt.
 		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT optional_forward_jobs`); rollbackErr != nil {
 			return errors.Join(err, rollbackErr)
 		}
 	}
-	_, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT optional_forward_jobs`)
+	_, err = tx.ExecContext(ctx, `RELEASE SAVEPOINT optional_forward_jobs`)
 	return err
 }
 
-// saveForwardJobs runs only in the first-accept writer transaction. Only
-// forward-all has a pre-DATA witness; redirects need their own rule revision.
+// saveForwardJobs runs only in the first-accept writer transaction. Each destination needs its own pre-DATA witness.
 func (s *Store) saveForwardJobs(ctx context.Context, tx *sql.Tx, gateway, delivery string, bound map[string]bool, jobs []ForwardJob) error {
 	byMailbox := map[string][]ForwardJob{}
 	for _, job := range jobs {
@@ -151,46 +158,43 @@ func (s *Store) saveForwardJobs(ctx context.Context, tx *sql.Tx, gateway, delive
 		}
 	}
 	for _, group := range byMailbox {
-		if len(group) != 1 {
+		if len(group) > 2 || len(group) == 2 && group[0].scope.Destination == group[1].scope.Destination {
 			continue
 		}
-		job := group[0]
-		k, size := job.scope, int64(len(job.payload))
-		if size < 29 || size > s.limits.MessageBytes+28 {
-			continue
-		}
-		var expires int64
-		err := tx.QueryRowContext(ctx, `SELECT w.expires FROM forward_arrivals w
-		  JOIN forward_settings s ON s.owner=w.owner AND s.revision=w.revision AND s.destination=w.destination
-		  JOIN forward_destinations a ON a.owner=s.owner AND a.id=s.destination AND a.revision=s.dest_revision AND a.authority=w.authority
-		  WHERE w.gateway=? AND w.id=? AND w.owner=? AND w.destination=? AND w.revision=? AND s.enabled=1
-		    AND w.expires>unixepoch() AND a.verified_until>unixepoch()`, k.Gateway, k.Delivery, k.Owner, k.Destination, k.Revision).Scan(&expires)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		var ownerN, ownerBytes, queueN, queueBytes int64
-		err = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(SUM(length(payload)),0),
+		for _, job := range group {
+			k, size := job.scope, int64(len(job.payload))
+			if size < 29 || size > s.limits.MessageBytes+28 {
+				continue
+			}
+			var expires int64
+			err := tx.QueryRowContext(ctx, liveForwardWitnesses+`SELECT expires FROM forward_witnesses WHERE gateway=? AND id=? AND owner=? AND destination=? AND revision=? AND rules_hash=?`, k.Gateway, k.Delivery, k.Owner, k.Destination, k.Revision, k.RulesHash).Scan(&expires)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			var ownerN, ownerBytes, queueN, queueBytes int64
+			err = tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(SUM(length(payload)),0),
 		  count(CASE WHEN owner=? THEN 1 END),
 		  COALESCE(SUM(CASE WHEN owner=? THEN length(payload) ELSE 0 END),0) FROM forward_jobs`,
-			k.Owner, k.Owner).Scan(&queueN, &queueBytes, &ownerN, &ownerBytes)
-		if err != nil {
-			return err
-		}
-		// In single mode the whole install also counts as one org.
-		if ownerN >= 8 || ownerBytes+size > 50<<20 || queueN >= 40 || queueBytes+size > 250<<20 {
-			continue
-		}
-		if err = s.admitPayload(ctx, tx, size); errors.Is(err, ErrCapacity) {
-			continue
-		} else if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO forward_jobs(gateway,delivery,mailbox,destination,cell,org,owner,revision,expires,payload)
+				k.Owner, k.Owner).Scan(&queueN, &queueBytes, &ownerN, &ownerBytes)
+			if err != nil {
+				return err
+			}
+			// In single mode the whole install also counts as one org.
+			if ownerN >= 8 || ownerBytes+size > 50<<20 || queueN >= 40 || queueBytes+size > 250<<20 {
+				continue
+			}
+			if err = s.admitPayload(ctx, tx, size); errors.Is(err, ErrCapacity) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO forward_jobs(gateway,delivery,mailbox,destination,cell,org,owner,revision,expires,payload)
 		  VALUES (?,?,?,?,?,?,?,?,?,?)`, k.Gateway, k.Delivery, k.Mailbox, k.Destination, k.Cell, k.Org, k.Owner, k.Revision, expires, job.payload); err != nil {
-			return err
+				return err
+			}
 		}
 	}
 	return nil

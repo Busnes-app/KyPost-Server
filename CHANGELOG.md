@@ -18,6 +18,8 @@ non-prerelease version.
 
 ## Unreleased
 
+- Qualified self-hosted forwarding now supports copy-only filter and Sieve redirects, shows 30-day outcomes, and restores saved settings without rearming old mail or backing up queued copies.
+
 - Add opt-in [automatic forwarding](docs/FORWARDING.md) for qualified dedicated local SMTP installations, with separate destination verification, encrypted dispatch, acceptance-only no-copy settlement and authenticated relay feedback. Hosted forwarding remains off.
 - Web: native mail users can block an exact sender address or domain from the reader, review 30 days of drop counts and unblock in Settings → Mail. Matching future mail to their own personal mailboxes is discarded without a bounce. Shared mailboxes and the installation-wide block controls are unchanged.
 - Multi-tenant mode (test build only): every send, out-of-office replies included, passes one admission that charges the account and its org together, on the database's clock. Accounts send at most 20 messages an hour and 100 recipients a day, which an override can lower but not raise, and an org without send caps gets 200 and 1,000. Out-of-office "internal" text goes only to senders in the replier's own org.

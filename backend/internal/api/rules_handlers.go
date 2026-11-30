@@ -20,17 +20,18 @@ import (
 const maxRulesPerUser = 100
 
 type rulePayload struct {
-	ID          string           `json:"id"`
-	Name        string           `json:"name"`
-	Enabled     bool             `json:"enabled"`
-	Order       int              `json:"order"`
-	Scope       rules.RuleScope  `json:"scope"`
-	Match       rules.MatchGroup `json:"match"`
-	Actions     []rules.Action   `json:"actions"`
-	Rev         int64            `json:"rev"`
-	CreatedAt   string           `json:"createdAt"`
-	UpdatedAt   string           `json:"updatedAt"`
-	GUIEditable bool             `json:"guiEditable"`
+	ID             string              `json:"id"`
+	Name           string              `json:"name"`
+	Enabled        bool                `json:"enabled"`
+	Order          int                 `json:"order"`
+	Scope          rules.RuleScope     `json:"scope"`
+	Match          rules.MatchGroup    `json:"match"`
+	Actions        []rules.Action      `json:"actions"`
+	Rev            int64               `json:"rev"`
+	CreatedAt      string              `json:"createdAt"`
+	UpdatedAt      string              `json:"updatedAt"`
+	GUIEditable    bool                `json:"guiEditable"`
+	ForwardConsent *ruleForwardConsent `json:"forwardConsent,omitempty"`
 }
 
 // ruleIsGUIEditable reports whether r's Match tree is flat enough for the
@@ -83,7 +84,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		list, err := store.List()
+		list, revision, err := store.Snapshot()
 		if err != nil {
 			http.Error(w, "failed to read rules", documentStatus(err, http.StatusInternalServerError))
 			return
@@ -92,10 +93,12 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		for _, rl := range list {
 			out = append(out, ruleToPayload(rl))
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"rules": out})
+		writeJSON(w, http.StatusOK, map[string]any{"rules": out, "revision": revision})
 	case http.MethodPost:
 		var payload rulePayload
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&payload); err != nil {
+		if !readRulesChange(r.Body, &payload, func() bool {
+			return payload.ForwardConsent != nil || len(rules.RedirectDestinations([]rules.Rule{ruleFromPayload(payload)}, false)) != 0
+		}) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
@@ -119,9 +122,9 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		created, err := store.Upsert(ruleFromPayload(payload))
+		created, err := store.Upsert(ruleFromPayload(payload), s.ruleForwardGuard(w, r, payload.ForwardConsent))
 		if err != nil {
-			http.Error(w, "failed to create rule", documentStatus(err, http.StatusInternalServerError))
+			writeRuleEditError(w, err, "failed to create rule")
 			return
 		}
 		writeJSON(w, http.StatusOK, ruleToPayload(created))
@@ -154,7 +157,9 @@ func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var payload rulePayload
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&payload); err != nil {
+		if !readRulesChange(r.Body, &payload, func() bool {
+			return payload.ForwardConsent != nil || len(rules.RedirectDestinations([]rules.Rule{ruleFromPayload(payload)}, false)) != 0
+		}) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
@@ -176,16 +181,23 @@ func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		updated, err := store.Upsert(ruleFromPayload(payload))
+		updated, err := store.Upsert(ruleFromPayload(payload), s.ruleForwardGuard(w, r, payload.ForwardConsent))
 		if err != nil {
-			http.Error(w, "failed to update rule", documentStatus(err, http.StatusInternalServerError))
+			writeRuleEditError(w, err, "failed to update rule")
 			return
 		}
 		writeJSON(w, http.StatusOK, ruleToPayload(updated))
 	case http.MethodDelete:
-		removed, err := store.Delete(id)
+		var req struct {
+			ForwardConsent *ruleForwardConsent `json:"forwardConsent"`
+		}
+		if r.ContentLength != 0 && !readRulesChange(r.Body, &req, func() bool { return req.ForwardConsent != nil }) {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		removed, err := store.Delete(id, s.ruleForwardGuard(w, r, req.ForwardConsent))
 		if err != nil {
-			http.Error(w, "failed to delete rule", documentStatus(err, http.StatusInternalServerError))
+			writeRuleEditError(w, err, "failed to delete rule")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
@@ -207,9 +219,10 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		IDs []string `json:"ids"`
+		IDs            []string            `json:"ids"`
+		ForwardConsent *ruleForwardConsent `json:"forwardConsent"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if !readRulesChange(r.Body, &req, func() bool { return req.ForwardConsent != nil }) {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
@@ -217,8 +230,8 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ids is required", http.StatusBadRequest)
 		return
 	}
-	if err := store.Reorder(req.IDs); err != nil {
-		http.Error(w, "failed to reorder rules", documentStatus(err, http.StatusInternalServerError))
+	if err := store.Reorder(req.IDs, s.ruleForwardGuard(w, r, req.ForwardConsent)); err != nil {
+		writeRuleEditError(w, err, "failed to reorder rules")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -248,6 +261,11 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
+		w.Header().Set("Cache-Control", "no-store")
+		if err := s.resolveSieveRedirects(r, &existing, false); err != nil {
+			writeRuleEditError(w, err, "failed to read rule destinations")
+			return
+		}
 		script, err := rules.CompileRule(existing)
 		if err != nil {
 			http.Error(w, "failed to compile rule", documentStatus(err, http.StatusInternalServerError))
@@ -256,9 +274,10 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"script": script})
 	case http.MethodPut:
 		var req struct {
-			Script string `json:"script"`
+			Script         string              `json:"script"`
+			ForwardConsent *ruleForwardConsent `json:"forwardConsent"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		if !readRulesChange(r.Body, &req, func() bool { return req.ForwardConsent != nil }) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
@@ -277,13 +296,17 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 		// the caps the other two paths enforce trivially bypassable. The
 		// parser's own action grammar covers action TYPES, but not their count,
 		// their sizes, or the visibility ordering ValidateRule requires.
+		if err := s.resolveSieveRedirects(r, &parsed, true); err != nil {
+			writeRuleEditError(w, err, "failed to check rule destinations")
+			return
+		}
 		if err := rules.ValidateRule(parsed); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		updated, err := store.Upsert(parsed)
+		updated, err := store.Upsert(parsed, s.ruleForwardGuard(w, r, req.ForwardConsent))
 		if err != nil {
-			http.Error(w, "failed to save rule", documentStatus(err, http.StatusInternalServerError))
+			writeRuleEditError(w, err, "failed to save rule")
 			return
 		}
 		writeJSON(w, http.StatusOK, ruleToPayload(updated))
@@ -294,10 +317,11 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 
 // rulesRunResult is the wire response of POST /api/rules/run.
 type rulesRunResult struct {
-	Scanned int `json:"scanned"`
-	Matched int `json:"matched"`
-	Applied int `json:"applied"`
-	Failed  int `json:"failed"`
+	Scanned     int `json:"scanned"`
+	Matched     int `json:"matched"`
+	Applied     int `json:"applied"`
+	Failed      int `json:"failed"`
+	ArrivalOnly int `json:"arrivalOnly,omitempty"`
 }
 
 // handleRulesRun is the manual "run rules now" backfill: it lists the
@@ -449,9 +473,18 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		result.Matched++
+		var skippedRedirect bool
+		for _, a := range outcome.Applied {
+			if a.Type == "redirect" {
+				skippedRedirect = true
+				result.ArrivalOnly++
+				break
+			}
+		}
 		actionResults := rules.ApplyOutcome(r.Context(), mailClient, mailbox, input, outcome)
-		failed := false
+		failed, ranLocal := false, false
 		for _, ar := range actionResults {
+			ranLocal = ranLocal || ar.Action.Type != "stop" && ar.Action.Type != "redirect"
 			if ar.Err != nil {
 				failed = true
 				break
@@ -459,7 +492,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		}
 		if failed {
 			result.Failed++
-		} else {
+		} else if ranLocal || !skippedRedirect {
 			result.Applied++
 		}
 	}

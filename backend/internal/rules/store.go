@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -74,15 +75,20 @@ func (s *Store) persistLocked() error {
 // their messages for as long as rules.json stayed unreadable. Callers must skip
 // evaluation on an error rather than act on a list they cannot confirm.
 func (s *Store) List() ([]Rule, error) {
+	list, _, err := s.Snapshot()
+	return list, err
+}
+
+func (s *Store) Snapshot() ([]Rule, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.refreshFromDiskLocked(); err != nil {
-		return nil, fmt.Errorf("read rules: %w", err)
+		return nil, 0, fmt.Errorf("read rules: %w", err)
 	}
 	out := make([]Rule, len(s.rules))
 	copy(out, s.rules)
-	sort.Slice(out, func(i, j int) bool { return out[i].Order < out[j].Order })
-	return out, nil
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
+	return out, s.seq, nil
 }
 
 // Get returns a rule by ID.
@@ -100,20 +106,27 @@ func (s *Store) Get(id string) (Rule, bool, error) {
 	return Rule{}, false, nil
 }
 
-// Upsert creates (when r.ID is empty) or replaces a rule, stamping a new
-// Rev/UpdatedAt (and CreatedAt/Order on create — Order defaults to the next
-// slot at the end of the list unless the caller already set one).
-func (s *Store) Upsert(r Rule) (Rule, error) {
-	var result0 Rule
-	retryErr := vol.Retry(func() error {
-		var callErr error
-		result0, callErr = s.attemptUpsert(r)
-		return callErr
-	})
-	return result0, retryErr
+// EditGuard runs after the new ruleset is assembled, under the document lock.
+type EditGuard func(before, after []Rule, beforeRevision, afterRevision int64, persist func() error) error
+
+func (s *Store) persistEdit(before []Rule, beforeRevision int64, guards []EditGuard) error {
+	if len(guards) != 0 {
+		return guards[0](before, s.rules, beforeRevision, s.seq, s.persistLocked)
+	}
+	return s.persistLocked()
 }
 
-func (s *Store) attemptUpsert(r Rule) (Rule, error) {
+func (s *Store) Upsert(r Rule, guards ...EditGuard) (Rule, error) {
+	var result Rule
+	err := vol.Retry(func() error {
+		var err error
+		result, err = s.attemptUpsert(r, guards)
+		return err
+	})
+	return result, err
+}
+
+func (s *Store) attemptUpsert(r Rule, guards []EditGuard) (Rule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	release, err := s.document.Lock()
@@ -125,6 +138,7 @@ func (s *Store) attemptUpsert(r Rule) (Rule, error) {
 		return Rule{}, err
 	}
 
+	before, beforeRevision := slices.Clone(s.rules), s.seq
 	now := time.Now().UTC().Format(time.RFC3339)
 	s.seq++
 	r.Rev = s.seq
@@ -141,7 +155,7 @@ func (s *Store) attemptUpsert(r Rule) (Rule, error) {
 			r.Order = len(s.rules)
 		}
 		s.rules = append(s.rules, r)
-		if err := s.persistLocked(); err != nil {
+		if err := s.persistEdit(before, beforeRevision, guards); err != nil {
 			return Rule{}, err
 		}
 		return r, nil
@@ -153,7 +167,7 @@ func (s *Store) attemptUpsert(r Rule) (Rule, error) {
 				r.CreatedAt = existing.CreatedAt
 			}
 			s.rules[i] = r
-			if err := s.persistLocked(); err != nil {
+			if err := s.persistEdit(before, beforeRevision, guards); err != nil {
 				return Rule{}, err
 			}
 			return r, nil
@@ -162,7 +176,7 @@ func (s *Store) attemptUpsert(r Rule) (Rule, error) {
 
 	r.CreatedAt = now
 	s.rules = append(s.rules, r)
-	if err := s.persistLocked(); err != nil {
+	if err := s.persistEdit(before, beforeRevision, guards); err != nil {
 		return Rule{}, err
 	}
 	return r, nil
@@ -170,17 +184,17 @@ func (s *Store) attemptUpsert(r Rule) (Rule, error) {
 
 // Delete removes a rule outright (rules aren't sync-tracked by any other
 // consumer, so no tombstone/GC machinery is needed).
-func (s *Store) Delete(id string) (bool, error) {
+func (s *Store) Delete(id string, guards ...EditGuard) (bool, error) {
 	var result0 bool
 	retryErr := vol.Retry(func() error {
 		var callErr error
-		result0, callErr = s.attemptDelete(id)
+		result0, callErr = s.attemptDelete(id, guards)
 		return callErr
 	})
 	return result0, retryErr
 }
 
-func (s *Store) attemptDelete(id string) (bool, error) {
+func (s *Store) attemptDelete(id string, guards []EditGuard) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	release, err := s.document.Lock()
@@ -195,8 +209,10 @@ func (s *Store) attemptDelete(id string) (bool, error) {
 		if r.ID != id {
 			continue
 		}
+		before, beforeRevision := slices.Clone(s.rules), s.seq
+		s.seq++
 		s.rules = append(s.rules[:i], s.rules[i+1:]...)
-		if err := s.persistLocked(); err != nil {
+		if err := s.persistEdit(before, beforeRevision, guards); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -207,11 +223,11 @@ func (s *Store) attemptDelete(id string) (bool, error) {
 // Reorder assigns Order = index in ids to each named rule (bumping Rev on
 // each), leaving any rule ID not present in ids untouched. Unknown IDs in
 // ids are ignored.
-func (s *Store) Reorder(ids []string) error {
-	return vol.Retry(func() error { return s.attemptReorder(ids) })
+func (s *Store) Reorder(ids []string, guards ...EditGuard) error {
+	return vol.Retry(func() error { return s.attemptReorder(ids, guards) })
 }
 
-func (s *Store) attemptReorder(ids []string) error {
+func (s *Store) attemptReorder(ids []string, guards []EditGuard) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	release, err := s.document.Lock()
@@ -222,6 +238,7 @@ func (s *Store) attemptReorder(ids []string) error {
 	if err := s.refreshFromDiskLocked(); err != nil {
 		return err
 	}
+	before, beforeRevision := slices.Clone(s.rules), s.seq
 	now := time.Now().UTC().Format(time.RFC3339)
 	position := map[string]int{}
 	for i, id := range ids {
@@ -237,5 +254,5 @@ func (s *Store) attemptReorder(ids []string) error {
 		s.rules[i].Rev = s.seq
 		s.rules[i].UpdatedAt = now
 	}
-	return s.persistLocked()
+	return s.persistEdit(before, beforeRevision, guards)
 }

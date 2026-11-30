@@ -8,11 +8,11 @@ vi.mock("../../api/client", () => ({
 }));
 vi.mock("../../app/mailboxes", () => ({ mailboxName: () => "", useMailboxes: () => ({ mailboxes: [], selected: "" }) }));
 vi.mock("../../api/rules", () => ({
-  listRules: async () => [{
+  listRules: async () => ({ rules: [{
     id: "r1", name: "Receipts", enabled: true, order: 0, scope: {}, rev: 1, createdAt: "", updatedAt: "", guiEditable: true,
     match: { op: "allof", conditions: [{ field: "to", comparator: "is", value: "receipts", part: "detail" }] },
     actions: [{ type: "move", value: "Receipts" }],
-  }],
+  }], revision: 1 }),
 }));
 
 afterEach(cleanup);
