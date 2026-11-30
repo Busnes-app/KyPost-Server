@@ -512,7 +512,7 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 	poller.SetConfigPath(d.configPath)
 	poller.SetKyCalendar(d.kycal)
 	if d.tenancy != nil {
-		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg})
+		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 	}
 	if d.nativeMail {
 		poller.EnableNativeMail()
@@ -752,7 +752,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	srv := newAPIServer(d, poller.UpdateConfig)
 	poller.SetKyCalendar(d.kycal)
 	if d.tenancy != nil {
-		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg})
+		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)
 	}
 	if d.nativeMail {

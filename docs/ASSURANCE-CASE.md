@@ -77,6 +77,11 @@ Out of scope: an attacker who already runs code in the container or holds both t
    on the private network are **not** address-checked: the Ollama classifier (which instead
    refuses cleartext to a public host, `backend/internal/adapters/classifier/base_url.go`) and
    the SSO issuer (`backend/internal/sso/sso.go`, no redirects, bounded responses).
+3a. **KyPost → KyIdentity name policy (multi-tenant).** KyPost authenticates as the configured
+   `kypost` suite client using the admitted org and its cached home cell. A fresh decision binds
+   the requested alias or pending sender ID. Unavailable or unusable answers refuse the write,
+   without interrupting previously active identities. The decision is not address ownership or
+   sender proof (`backend/internal/tenancy/reserved_names.go`, [contract](RESERVED_NAMES.md)).
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
 5. **KyPost → AI agents.** `/mcp` accepts only a bearer agent token and refuses any request that

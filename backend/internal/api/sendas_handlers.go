@@ -132,18 +132,39 @@ func (s *Server) handleSendAsCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	// The cooldown is per address and an alias can be deleted and re-added,
 	// so the probe also spends the sending quota.
-	if !s.admitSend(w, r.Context(), ac.UserID, []string{normalizedEmail}) {
+	if !s.multiTenant() && !s.admitSend(w, r.Context(), ac.UserID, []string{normalizedEmail}) {
 		return
 	}
 	// 7. Create the pending record before attempting to send the probe
 	// email. Do not roll this back if sending fails (step 9) — a send
 	// failure just means the record sits pending until the daemon's expiry
 	// logic marks it failed.
-	alias, err := store.Create(ac.UserID, normalizedEmail, strings.TrimSpace(req.DisplayName))
+	var decision string
+	var alias sendas.Alias
+	quotaRefused := false
+	label := strings.TrimSpace(req.DisplayName)
+	if s.multiTenant() {
+		alias, err = store.CreateChecked(ac.UserID, normalizedEmail, label, false, func(a sendas.Alias) error {
+			var checkErr error
+			decision, checkErr = s.checkSendAsName(r.Context(), ac.OrgID, a)
+			if checkErr == nil && !s.admitSend(w, r.Context(), ac.UserID, []string{normalizedEmail}) {
+				quotaRefused = true
+				return errSendQuotaUnavailable
+			}
+			return checkErr
+		})
+	} else {
+		alias, err = store.Create(ac.UserID, normalizedEmail, label)
+	}
+	if quotaRefused || writeNameRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		http.Error(w, "failed to create alias", documentStatus(err, http.StatusInternalServerError))
 		return
 	}
+
+	s.auditNameDecision(decision, "create_send_as", alias.ID)
 
 	// 8. Resolve the SMTP target.
 	smtpHost, smtpPort, addr, err := mailmsg.ResolveSMTPTarget(imapCfg)
@@ -205,9 +226,22 @@ func (s *Server) handleSendAsConfirm(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var decision string
+	if s.multiTenant() && record.CanConfirm(req.Code) {
+		ac, _ := authFromContext(r)
+		var err error
+		decision, err = s.checkSendAsName(r.Context(), ac.OrgID, record)
+		if err != nil {
+			if !writeNameRefusal(w, err) {
+				writeUnavailable(w)
+			}
+			return
+		}
+	}
 	err := store.Confirm(record.ID, req.Code)
 	switch {
 	case err == nil:
+		s.auditNameDecision(decision, "confirm_send_as", record.ID)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "verified", "verifiedBy": sendas.VerifiedByCode})
 	case errors.Is(err, sendas.ErrCodeMismatch):
 		http.Error(w, "that code did not match", http.StatusBadRequest)

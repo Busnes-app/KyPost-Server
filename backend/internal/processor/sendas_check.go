@@ -13,6 +13,8 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // verifyDKIMCoversHeader and dkimSignedHeaders indirect the imap adapter so
@@ -47,6 +49,28 @@ func (p *Poller) userSendAsStore(userID string) (*sendas.Store, error) {
 	}
 	p.sendAsStores[userID] = st
 	return st, nil
+}
+
+func (p *Poller) checkSendAsName(ctx context.Context, alias sendas.Alias) (string, error) {
+	if p.orgGate == nil {
+		return "", nil
+	}
+	gate, ok := p.orgGate.(*tenancy.Gate)
+	if !ok || gate == nil || p.users == nil {
+		return "", tenancy.ErrNameCheck
+	}
+	u, err := p.users.Get(alias.UserID)
+	if err != nil || !u.Active {
+		return "", tenancy.ErrNameCheck
+	}
+	dir := sso.NewStoreWithState(p.configDir, p.stateDir).Load().NameCheckDirectory()
+	return tenancy.CheckReservedNames(ctx, gate.DB, gate.Cells, dir, u.OrgID, alias.ID, tenancy.SendAsNameClaims(alias.Email, alias.DisplayName))
+}
+
+func (p *Poller) logSendAsDecision(decision, action, target string) {
+	if decision != "" {
+		p.log.Info("reserved name admission committed", "correlation_id", decision, "action", action, "target", target)
+	}
 }
 
 // checkPendingSendAsAliases advances every one of userID's pending send-as
@@ -134,10 +158,21 @@ func (p *Poller) checkPendingSendAsAliases(ctx context.Context, userID string, m
 				"user_id", userID, "alias_id", alias.ID)
 			continue
 		}
-		if err := store.MarkVerified(alias.ID); err != nil {
+		decision, err := p.checkSendAsName(ctx, alias)
+		if err != nil {
+			continue
+		}
+		if p.orgGate != nil {
+			err = store.MarkVerifiedIfLive(alias.ID)
+		} else {
+			err = store.MarkVerified(alias.ID)
+		}
+		if err != nil {
 			p.log.Error("failed to mark send-as alias verified",
 				"user_id", userID, "alias_id", alias.ID, "error", err.Error())
+			continue
 		}
+		p.logSendAsDecision(decision, "verify_send_as_dkim", alias.ID)
 	}
 
 	if err := store.SweepTerminal(24 * time.Hour); err != nil {
