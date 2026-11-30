@@ -69,7 +69,7 @@ func (p *Poller) checkSendAsName(ctx context.Context, alias sendas.Alias) (strin
 
 func (p *Poller) logSendAsDecision(decision, action, target string) {
 	if decision != "" {
-		p.log.Info("reserved name admission committed", "decision_id", decision, "action", action, "target", target)
+		p.log.Info("reserved name admission committed", "correlation_id", decision, "action", action, "target", target)
 	}
 }
 

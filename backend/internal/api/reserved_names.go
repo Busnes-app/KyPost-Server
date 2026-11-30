@@ -37,7 +37,7 @@ func (s *Server) checkSendAsName(ctx context.Context, org string, a sendas.Alias
 
 func (s *Server) auditNameDecision(decision, action, target string) {
 	if decision != "" {
-		s.logger.Info("reserved name admission committed", "decision_id", decision, "action", action, "target", target)
+		s.logger.Info("reserved name admission committed", "correlation_id", decision, "action", action, "target", target)
 	}
 }
 

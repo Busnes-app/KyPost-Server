@@ -15,7 +15,8 @@ check must return HTTP 200 with both a decision ID and a policy revision. KyPost
 neither follows redirects nor uses an earlier approval when KyIdentity is down.
 The name check runs before the address ledger lock; the ledger still enforces its
 own ownership, domain, uniqueness and tombstone rules. An accepted write logs the
-decision ID alongside its local identifier, not the address or label.
+decision ID as `correlation_id` alongside its local identifier, not the address
+or label.
 
 KyPost returns `409` with `code: "name_unavailable"` for an unavailable name,
 including an occupied native alias. A failed or unusable KyIdentity check returns
