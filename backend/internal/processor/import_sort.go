@@ -30,9 +30,9 @@ func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 
 // SortForwardCandidate runs only a conclusive local rules/labeling decision.
 // The SMTP receiver must not start extra classifier requests on the DATA path.
-func (p *Poller) SortForwardCandidate(ctx context.Context, owner mailbox.Owner, raw []byte) bool {
+func (p *Poller) SortForwardCandidate(ctx context.Context, owner mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
 	v, ok := p.sortIncoming(ctx, owner, raw, true)
-	return ok && v.ForwardClean
+	return v, ok && v.ForwardClean
 }
 
 func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte, forward bool) (mailbox.Verdict, bool) {
@@ -51,7 +51,7 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if err != nil {
 		return mailbox.Verdict{}, false
 	}
-	uc, rulesComplete, err := p.importSortContext(u.ID)
+	uc, rulesComplete, err := p.importSortContext(u.ID, forward)
 	if err != nil {
 		p.log.Error("import sorting skipped; the poller files this message", "user_id", u.ID, "error", err.Error())
 		return mailbox.Verdict{}, false
@@ -167,12 +167,20 @@ func unsafeForwardMediaType(media string) bool {
 
 // importSortContext loads what sorting one message needs, and nothing that touches the
 // mailbox: settings, runnable rules, known senders and the embedding head.
-func (p *Poller) importSortContext(userID string) (userCtx, bool, error) {
+func (p *Poller) importSortContext(userID string, forward bool) (userCtx, bool, error) {
 	primary, err := p.userStore(userID)
 	if err != nil {
 		return userCtx{}, false, err
 	}
-	settings, err := config.LoadUserLabelSettings(p.userSettingsPath(userID), p.currentConfig())
+	var settings config.UserSettings
+	if forward {
+		settings, err = config.LoadUserSettings(p.userSettingsPath(userID))
+		if !settings.Labels.Seeded {
+			config.SeedUserLabels(&settings, p.currentConfig())
+		}
+	} else {
+		settings, err = config.LoadUserLabelSettings(p.userSettingsPath(userID), p.currentConfig())
+	}
 	if err != nil {
 		return userCtx{}, false, err
 	}

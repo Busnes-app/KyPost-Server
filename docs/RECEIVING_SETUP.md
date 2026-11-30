@@ -291,6 +291,8 @@ Its manual pickup uses content/DKIM scanning without original peer metadata;
 provider bytes remain retained after refusal or import. Continuous hosted
 reception and provider cleanup are not implemented.
 
+For an operator-qualified relay on a dedicated install, see [Automatic forwarding](FORWARDING.md). Enabling Rspamd alone does not enable forwarding.
+
 ## Receiver sizing
 
 The bundled receiver retains its conservative defaults (4 active transactions overall,

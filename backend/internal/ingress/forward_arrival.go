@@ -52,25 +52,32 @@ func witnessForwardConsent(ctx context.Context, tx *sql.Tx, gateway, id, address
 	return err
 }
 
+type ForwardArrival struct {
+	Scope    ForwardScope
+	KeepCopy bool
+}
+
 // ForwardArrivals reads possible first-RCPT grants without arming any of them.
-func (s *Store) ForwardArrivals(ctx context.Context, id string) ([]ForwardScope, error) {
+func (s *Store) ForwardArrivals(ctx context.Context, id string) ([]ForwardArrival, error) {
 	if s.orgOf != nil {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT owner,destination,revision FROM forward_arrivals
-	 WHERE gateway=? AND id=? AND expires>unixepoch()`, LocalSMTPGateway, id)
+	rows, err := s.db.QueryContext(ctx, `SELECT w.owner,w.destination,w.revision,s.keep_copy FROM forward_arrivals w
+     JOIN forward_settings s ON s.owner=w.owner AND s.revision=w.revision AND s.destination=w.destination
+	 WHERE w.gateway=? AND w.id=? AND w.expires>unixepoch() AND s.enabled=1`, LocalSMTPGateway, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []ForwardScope
+	var out []ForwardArrival
 	for rows.Next() {
 		k := ForwardScope{Cell: "install", Gateway: LocalSMTPGateway, Delivery: id}
-		if err := rows.Scan(&k.Owner, &k.Destination, &k.Revision); err != nil {
+		var keep bool
+		if err := rows.Scan(&k.Owner, &k.Destination, &k.Revision, &keep); err != nil {
 			return nil, err
 		}
 		k.Mailbox = k.Owner
-		out = append(out, k)
+		out = append(out, ForwardArrival{Scope: k, KeepCopy: keep})
 	}
 	return out, rows.Err()
 }

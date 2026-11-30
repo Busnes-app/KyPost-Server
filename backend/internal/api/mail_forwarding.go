@@ -22,18 +22,18 @@ type forwardingConfirmation struct {
 	from          string
 	send          func(ctx context.Context, owner, from, recipient string, raw []byte) error
 	feedbackToken string
-	feedback      func(context.Context, *ingress.Store, string, string, []byte) error
+	feedback      func(context.Context, *ingress.Store, string, string, string, []byte) error
 }
 
 // UseForwardingRelay is set at startup only, for a dedicated self-hosted install.
 func (s *Server) UseForwardingRelay(key [32]byte, from, token string, send func(context.Context, string, string, string, []byte) error,
-	feedback func(context.Context, *ingress.Store, string, string, []byte) error) {
+	feedback func(context.Context, *ingress.Store, string, string, string, []byte) error) {
 	s.forwardConfirmation = &forwardingConfirmation{key: key, from: from, send: send, feedbackToken: token, feedback: feedback}
 }
 
 func (s *Server) verifyForwardReporter(r *http.Request) bool {
 	c := s.forwardConfirmation
-	if c == nil || c.feedback == nil || c.feedbackToken == "" || s.forwardingOrigin() == "" {
+	if c == nil || c.feedback == nil || c.feedbackToken == "" || s.forwardingOrigin() == "" || !isRequestSecure(r) {
 		return false
 	}
 	return len(r.Header.Values("Authorization")) == 1 &&
@@ -51,8 +51,8 @@ func (s *Server) handleForwardFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		From, To string
-		Report   []byte
+		From, To, Recipient string
+		Report              []byte
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 360<<10))
 	dec.DisallowUnknownFields()
@@ -67,7 +67,7 @@ func (s *Server) handleForwardFeedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer holding.Close()
-	if s.forwardConfirmation.feedback(r.Context(), holding, body.From, body.To, body.Report) != nil {
+	if s.forwardConfirmation.feedback(r.Context(), holding, body.From, body.To, body.Recipient, body.Report) != nil {
 		writeUnavailable(w)
 		return
 	}

@@ -101,7 +101,9 @@ func forwardGCM(key []byte) (cipher.AEAD, error) {
 
 // PruneForwardJobs removes ciphertext without touching the original receipt.
 func (s *Store) PruneForwardJobs(ctx context.Context) error {
-	where := `expires<=unixepoch() OR NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.gateway=forward_jobs.gateway AND d.id=forward_jobs.delivery AND d.state='pending')`
+	where := `expires<=unixepoch() OR NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.gateway=forward_jobs.gateway AND d.id=forward_jobs.delivery AND d.state='pending') OR EXISTS (SELECT 1 FROM forward_attempts x
+	 WHERE x.gateway=forward_jobs.gateway AND x.delivery=forward_jobs.delivery AND x.mailbox=forward_jobs.mailbox
+	 AND x.destination=forward_jobs.destination AND x.outcome='begun' AND x.began<=unixepoch()-40)`
 	const oldAttempt = `began<=unixepoch()-2592000`
 	var pending bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM forward_jobs WHERE `+where+`) OR EXISTS (SELECT 1 FROM forward_attempts WHERE `+oldAttempt+`)`).Scan(&pending); err != nil || !pending {
@@ -113,6 +115,9 @@ func (s *Store) PruneForwardJobs(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_jobs WHERE `+where); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE forward_attempts SET outcome='uncertain' WHERE outcome='begun' AND began<=unixepoch()-40`); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_attempts WHERE `+oldAttempt); err != nil {
@@ -189,4 +194,35 @@ func (s *Store) saveForwardJobs(ctx context.Context, tx *sql.Tx, gateway, delive
 		}
 	}
 	return nil
+}
+
+const pgForwardFallbackVerdict = `ALTER TABLE sealed ADD COLUMN IF NOT EXISTS forward_verdict TEXT NOT NULL DEFAULT 'null';`
+
+func migrateForwardFallback(db *sql.DB, pg bool) error {
+	return migrateForwardColumn(db, pg,
+		`SELECT count(*) FROM pragma_table_info('sealed') WHERE name='forward_verdict'`,
+		`SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='sealed' AND column_name='forward_verdict'`,
+		`ALTER TABLE sealed ADD COLUMN forward_verdict TEXT NOT NULL DEFAULT 'null';`, pgForwardFallbackVerdict)
+}
+
+func migrateForwardColumn(db *sql.DB, pg bool, sqliteCheck, pgCheck, sqliteAdd, pgAdd string) error {
+	query := pick(pg, sqliteCheck, pgCheck)
+	var n int
+	if err := db.QueryRow(query).Scan(&n); err != nil || n == 1 {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRow(query).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.Exec(pick(pg, sqliteAdd, pgAdd)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

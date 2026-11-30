@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS sealed (gateway TEXT NOT NULL, id TEXT NOT NULL, mail
 ALTER TABLE sealed ADD COLUMN IF NOT EXISTS members TEXT NOT NULL DEFAULT 'null';
 `
 
-const pgIngressDDL = pgSchema + mailBlocksSchema + pgScanMigration + pgForwardQueueSchema + forwardConsentSchema + forwardAttemptSchema + forwardArrivalSchema
+const pgIngressDDL = pgSchema + mailBlocksSchema + pgScanMigration + pgForwardQueueSchema + forwardConsentSchema + forwardAttemptSchema + forwardArrivalSchema + pgForwardFallbackVerdict + pgForwardAttemptRecipient
 
 // Kind is the catalog kind of an ingress.db.
 const Kind = "ingress"

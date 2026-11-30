@@ -1,0 +1,263 @@
+//go:build linux
+
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"net"
+	"net/textproto"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
+	"github.com/Busnes-app/kypost-server/backend/internal/rules"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+)
+
+func TestForwardRuntimeDelivery(t *testing.T) {
+	const sender, source, target = "one@origin.test", "one@example.test", "dest@recipient.test"
+	const subject = "private forward runtime marker"
+	raw := []byte("From: " + sender + "\r\nTo: " + source + "\r\nSubject: " + subject + "\r\n\r\nbody\r\n")
+	for _, tc := range []struct {
+		name       string
+		scan       ingress.ScanVerdict
+		keep, send bool
+		changeRule bool
+		result     int
+		wantLocal  bool
+	}{
+		{"keep-copy", ingress.ScanClean, true, true, false, 250, true},
+		{"no-copy-only-on-acceptance", ingress.ScanClean, false, true, false, 250, false},
+		{"no-copy-uncertain-falls-back", ingress.ScanClean, false, true, false, 0, true},
+		{"unknown-scanner-verdict", ingress.ScanUnknown, false, false, false, 0, true},
+		{"mutated-rules-before-dispatch", ingress.ScanClean, false, false, true, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, owners := receivingFixture(t)
+			u := owners[0]
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			key, err := pgpmailtest.GenerateIdentity("One", source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.accounts.SetPGPIdentityClientProtected(u.ID, key.Fingerprint, key.KeyID, key.ArmoredPublicKey, `{"v":1}`, "test", time.Now().Format(time.RFC3339), nil); err != nil {
+				t.Fatal(err)
+			}
+			st, err := state.New(r.stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			log, err := logging.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := processor.New(config.Default(), log, st, r.accounts, r.stateDir, r.configDir, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Stop()
+			p.DisableAISorting()
+			r.forwardSort, r.forwardState = p.SortForwardCandidate, st
+			remove := mailbox.InstallSeal(processor.IncomingSeal(r.accounts, r.stateDir, st, nil))
+			defer remove()
+			profile, observed := forwardRuntimeRelay(t, tc.result)
+			r.forwarding = profile
+			tagKey := profile.key("confirmation")
+			if err := r.life.WithNativeForwardingAccess(ctx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, u.ID, target, func(ctx context.Context, stamp string) error {
+				c, err := r.holding.RequestForwardConfirmation(ctx, u.ID, "", target, stamp, tagKey[:])
+				if err != nil {
+					return err
+				}
+				challenge, err := r.holding.ForwardChallenge(ctx, c.Token)
+				if err != nil {
+					return err
+				}
+				if err := r.holding.ConfirmForwardDestination(ctx, c.Token, challenge, stamp); err != nil {
+					return err
+				}
+				return r.holding.UpdateForwardConsent(ctx, u.ID, c.DestinationID, stamp, true, tc.keep, 0)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.bind(ctx, "runtime-forward", sender, source); err != nil {
+				t.Fatal(err)
+			}
+			d, err := r.holding.Get(ctx, receivingGateway, "runtime-forward")
+			if err != nil {
+				t.Fatal(err)
+			}
+			proofs, err := r.verifyDomains(ctx, []string{source})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.commitAccept(ctx, d, sender, raw, proofs, tc.scan); err != nil {
+				t.Fatal(err)
+			}
+			jobs, err := r.holding.ReadyForwardAttempts(ctx)
+			if err != nil || (len(jobs) == 1) != (tc.scan == ingress.ScanClean) {
+				t.Fatalf("first accept staged %d jobs for verdict %d: %v", len(jobs), tc.scan, err)
+			}
+			if d, err = r.holding.Get(ctx, receivingGateway, d.ID); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.keep && tc.scan == ingress.ScanClean && (len(d.Raw) != 0 || d.Copies[u.ID].Kind != ingress.CopyOwner || bytes.Contains(d.Copies[u.ID].Raw, []byte(subject))) {
+				t.Fatal("no-copy did not retain an owner-key-sealed original")
+			}
+			if tc.changeRule {
+				store, err := rules.New(config.UserDir(r.stateDir, u.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.Upsert(rules.Rule{Name: "New rule", Enabled: true, Match: rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "subject", Comparator: "contains", Value: subject}}}, Actions: []rules.Action{{Type: "spam"}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := r.importDelivery(ctx, d.ID); err != nil {
+				t.Fatal(err)
+			}
+			a, found, err := r.life.NativeMailboxAssignment(u.ID)
+			if err != nil || !found {
+				t.Fatal("missing source assignment", err)
+			}
+			box, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer box.Close()
+			checkLocal := func(want bool) {
+				t.Helper()
+				if got, err := box.HasReceipt(ctx, d.Gateway, d.ID); err != nil || got != want {
+					t.Fatalf("local copy = %t, want %t: %v", got, want, err)
+				}
+			}
+			checkLocal(tc.keep || tc.scan != ingress.ScanClean)
+			if err := r.dispatchForwards(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var delivered forwardWireReceipt
+			if tc.send {
+				select {
+				case got := <-observed:
+					delivered = got
+					srs := profile.key("srs")
+					if got.err != nil || !mailmsg.ValidForwardSRS(got.sender, profile.ReturnDomain, srs[:], time.Now()) || len(got.recipients) != 1 || got.recipients[0] != target || !bytes.Contains(got.raw, []byte(subject)) {
+						t.Fatal("recipient did not observe scoped SRS and forward MIME", got.err)
+					}
+				case <-ctx.Done():
+					t.Fatal("worker did not submit to TLS relay", ctx.Err())
+				}
+			} else {
+				select {
+				case <-observed:
+					t.Fatal("refused forward reached the relay")
+				default:
+				}
+			}
+			if err := r.importDelivery(ctx, d.ID); err != nil {
+				t.Fatal(err)
+			}
+			checkLocal(tc.wantLocal)
+			if d, err = r.holding.Get(ctx, d.Gateway, d.ID); err != nil || d.State != "archived" {
+				t.Fatalf("receipt was not settled: %s, %v", d.State, err)
+			}
+			if tc.name == "no-copy-only-on-acceptance" {
+				if err := r.holding.RemoveForwardDestination(ctx, u.ID, jobs[0].Destination); err != nil {
+					t.Fatal(err)
+				}
+				feedback := profile.feedback(runDeps{store: st, users: r.accounts, configDir: r.configDir, stateDir: r.stateDir})
+				for _, recipient := range []string{"other@recipient.test", target, target} {
+					report := []byte(fmt.Sprintf("From: feedback@recipient.test\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=proof\r\n\r\n--proof\r\nContent-Type: text/plain\r\n\r\nSynthetic local report\r\n--proof\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; recipient.test\r\n\r\nFinal-Recipient: rfc822; %s\r\nAction: failed\r\nStatus: 5.1.1\r\n--proof--\r\n", recipient))
+					if err := feedback(ctx, r.holding, "", delivered.sender, recipient, report); err != nil {
+						t.Fatal(err)
+					}
+					suppressed, err := st.Suppressions(ctx, u.ID, time.Now().Unix())
+					if err != nil || (recipient == target && (len(suppressed) != 1 || suppressed[0].Address != target)) || (recipient != target && len(suppressed) != 0) {
+						t.Fatalf("feedback mapped outside its attempt or lost its consent-independent scope: %v", err)
+					}
+				}
+				if other, err := st.Suppressions(ctx, owners[1].ID, time.Now().Unix()); err != nil || len(other) != 0 {
+					t.Fatal("feedback changed a different owner", err)
+				}
+			}
+		})
+	}
+}
+
+func forwardRuntimeRelay(t *testing.T, result int) (*forwardProfile, <-chan forwardWireReceipt) {
+	t.Helper()
+	cert, key, leaf := receivingTestCertificate(t, t.TempDir())
+	certification, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, done := make(chan forwardWireReceipt, 1), make(chan struct{})
+	t.Cleanup(func() { _ = ln.Close(); <-done })
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		p := textproto.NewConn(conn)
+		if p.PrintfLine("220 relay.test") != nil {
+			return
+		}
+		if _, err := p.ReadLine(); err != nil || p.PrintfLine("250-relay.test\r\n250 STARTTLS") != nil {
+			return
+		}
+		if _, err := p.ReadLine(); err != nil || p.PrintfLine("220 TLS ready") != nil {
+			return
+		}
+		p = textproto.NewConn(tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certification}, MinVersion: tls.VersionTLS12}))
+		var got forwardWireReceipt
+		for {
+			line, err := p.ReadLine()
+			if err != nil {
+				return
+			}
+			switch {
+			case strings.HasPrefix(line, "MAIL FROM:<"):
+				got.sender = strings.SplitN(strings.TrimPrefix(line, "MAIL FROM:<"), ">", 2)[0]
+			case strings.HasPrefix(line, "RCPT TO:<"):
+				got.recipients = append(got.recipients, strings.SplitN(strings.TrimPrefix(line, "RCPT TO:<"), ">", 2)[0])
+			case line == "DATA":
+				if p.PrintfLine("354 fixture") != nil {
+					return
+				}
+				got.raw, got.err = p.ReadDotBytes()
+				if result != 0 {
+					_ = p.PrintfLine("%d fixture", result)
+				}
+				observed <- got
+				return
+			}
+			if p.PrintfLine("250 fixture") != nil {
+				return
+			}
+		}
+	}()
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	return &forwardProfile{Relay: ln.Addr().String(), ReturnDomain: "return.example.test", From: "verify@example.test", host: leaf.DNSNames[0], roots: pool, master: bytes.Repeat([]byte{31}, 32)}, observed
+}

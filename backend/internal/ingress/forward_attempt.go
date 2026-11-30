@@ -2,10 +2,13 @@ package ingress
 
 import (
 	"context"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"strings"
 )
 
 const forwardAttemptSchema = `
@@ -73,8 +76,9 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	}
 	defer func() { _ = tx.Rollback() }()
 	var payload []byte
+	var recipient string
 	var now, attempt int64
-	err = tx.QueryRowContext(ctx, `SELECT j.payload,unixepoch(),COALESCE(x.attempt,0)+1 FROM forward_jobs j
+	err = tx.QueryRowContext(ctx, `SELECT j.payload,unixepoch(),COALESCE(x.attempt,0)+1,a.address FROM forward_jobs j
 	  JOIN deliveries d ON d.gateway=j.gateway AND d.id=j.delivery
 	  JOIN forward_settings s ON s.owner=j.owner AND s.destination=j.destination AND s.revision=j.revision
 	  JOIN forward_destinations a ON a.owner=j.owner AND a.id=j.destination AND a.revision=s.dest_revision
@@ -85,7 +89,7 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	  WHERE j.gateway=? AND j.delivery=? AND j.mailbox=? AND j.destination=? AND j.cell=? AND j.org='' AND j.owner=? AND j.revision=?
 	  AND j.expires>unixepoch() AND d.state='pending' AND d.scan_verdict=? AND s.enabled=1 AND a.authority=? AND a.verified_until>unixepoch()
 	  AND (x.attempt IS NULL OR (x.outcome='pre-data-retry' AND x.retry_after<=unixepoch() AND x.attempt<3 AND x.revision=j.revision AND x.cell=j.cell AND x.owner=j.owner))`,
-		scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, scope.Owner, scope.Revision, ScanClean, currentAuthority).Scan(&payload, &now, &attempt)
+		scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination, scope.Cell, scope.Owner, scope.Revision, ScanClean, currentAuthority).Scan(&payload, &now, &attempt, &recipient)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrForwardAttempt
 	}
@@ -107,9 +111,9 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	if err != nil {
 		return nil, ErrForwardAttempt
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO forward_attempts(gateway,delivery,mailbox,destination,cell,owner,revision,return_tag,began,outcome,attempt)
-	  VALUES (?,?,?,?,?,?,?,?,?,'begun',?) ON CONFLICT DO NOTHING`, scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination,
-		scope.Cell, scope.Owner, scope.Revision, forwardReturnTag(returnPath), now, attempt)
+	res, err := tx.ExecContext(ctx, `INSERT INTO forward_attempts(gateway,delivery,mailbox,destination,cell,owner,revision,return_tag,began,outcome,attempt,recipient_tag)
+	  VALUES (?,?,?,?,?,?,?,?,?,'begun',?,?) ON CONFLICT DO NOTHING`, scope.Gateway, scope.Delivery, scope.Mailbox, scope.Destination,
+		scope.Cell, scope.Owner, scope.Revision, forwardReturnTag(returnPath), now, attempt, forwardRecipientTag(key, recipient))
 	if err != nil {
 		clear(raw)
 		return nil, err
@@ -201,19 +205,47 @@ func (s *Store) CancelForwardJob(ctx context.Context, k ForwardScope) error {
 // ForwardFeedbackID namespaces the durable attempt in the shared reputation ledger.
 func ForwardFeedbackID(returnPath string) string { return "forward:" + forwardReturnTag(returnPath) }
 
-// ForwardFeedbackAttempt maps only this dedicated install's own definite or
-// possibly accepted attempt. A scoped result, not a reported From, selects the owner.
-func (s *Store) ForwardFeedbackAttempt(ctx context.Context, returnPath string) (owner, recipient string, err error) {
-	if s.orgOf != nil {
-		return "", "", ErrForwardAttempt
+func forwardRecipientTag(payloadKey []byte, recipient string) string {
+	key, _ := hkdf.Key(sha256.New, payloadKey, nil, "kypost/forward-recipient", 32)
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(strings.ToLower(recipient)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// ForwardFeedbackAttempt maps only this install's own possibly accepted attempt
+// and verifies its attempted recipient without keeping a second address list.
+func (s *Store) ForwardFeedbackAttempt(ctx context.Context, returnPath, recipient string, key []byte) (owner string, err error) {
+	if s.orgOf != nil || len(key) != 32 || !address(recipient, false) {
+		return "", ErrForwardAttempt
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT x.owner,a.address FROM forward_attempts x
-	 JOIN forward_destinations a ON a.owner=x.owner AND a.id=x.destination
-	 WHERE x.return_tag=? AND x.cell='install' AND x.gateway=? AND x.owner=x.mailbox
+	err = s.db.QueryRowContext(ctx, `SELECT x.owner FROM forward_attempts x
+	 WHERE x.return_tag=? AND x.recipient_tag=? AND x.cell='install' AND x.gateway=? AND x.owner=x.mailbox
 	 AND x.outcome IN ('begun','accepted','uncertain') AND x.began>unixepoch()-604800`,
-		forwardReturnTag(returnPath), LocalSMTPGateway).Scan(&owner, &recipient)
+		forwardReturnTag(returnPath), forwardRecipientTag(key, recipient), LocalSMTPGateway).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrForwardAttempt
 	}
-	return owner, recipient, err
+	return owner, err
+}
+
+const pgForwardAttemptRecipient = `ALTER TABLE forward_attempts ADD COLUMN IF NOT EXISTS recipient_tag TEXT NOT NULL DEFAULT '';`
+
+func migrateForwardAttemptRecipient(db *sql.DB, pg bool) error {
+	return migrateForwardColumn(db, pg,
+		`SELECT count(*) FROM pragma_table_info('forward_attempts') WHERE name='recipient_tag'`,
+		`SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='forward_attempts' AND column_name='recipient_tag'`,
+		`ALTER TABLE forward_attempts ADD COLUMN recipient_tag TEXT NOT NULL DEFAULT '';`, pgForwardAttemptRecipient)
+}
+
+// A queued/retried job retains the original. Only accepted plus the same
+// still-enabled no-copy revision can omit it. Read both in one snapshot.
+func (s *Store) forwardLocalDisposition(ctx context.Context, d Delivery, mailbox string) (wait, omit bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT
+	 EXISTS(SELECT 1 FROM forward_jobs j WHERE j.gateway=? AND j.delivery=? AND j.mailbox=? AND j.expires>unixepoch()),
+	 EXISTS(SELECT 1 FROM forward_attempts x
+		JOIN forward_settings s ON s.owner=x.owner AND s.destination=x.destination AND s.revision=x.revision
+		WHERE x.gateway=? AND x.delivery=? AND x.mailbox=? AND x.owner=x.mailbox AND x.cell='install'
+		AND x.outcome='accepted' AND s.enabled=1 AND s.keep_copy=0)`,
+		d.Gateway, d.ID, mailbox, d.Gateway, d.ID, mailbox).Scan(&wait, &omit)
+	return wait, omit, err
 }

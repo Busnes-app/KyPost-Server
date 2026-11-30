@@ -675,7 +675,7 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	}
 	if d.nativeMail && d.nativeReceiving && d.tenancy == nil && d.store != nil {
 		if p := readForwardProfile(); p != nil {
-			srv.UseForwardingRelay(p.key("confirmation"), p.From, p.FeedbackToken, p.confirm(d.store), p.feedback(d.store))
+			srv.UseForwardingRelay(p.key("confirmation"), p.From, p.FeedbackToken, p.confirm(d.store), p.feedback(d))
 		}
 	}
 	if dbbackend.Postgres() {

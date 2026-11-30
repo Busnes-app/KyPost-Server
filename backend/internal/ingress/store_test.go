@@ -424,5 +424,5 @@ func TestDeactivateRoutesNeverLowersOrReactivates(t *testing.T) {
 }
 
 func (s *Store) Release(ctx context.Context, gateway, id string, resolve func(mailbox.Owner) (*mailbox.Store, error)) error {
-	return s.deliver(ctx, gateway, id, true, "INBOX", resolve, nil, nil)
+	return s.deliver(ctx, gateway, id, true, false, "INBOX", resolve, nil, nil)
 }

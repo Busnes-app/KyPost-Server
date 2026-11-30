@@ -167,6 +167,12 @@ Mail:
 - `GET|PUT /api/mail/signatures` (the caller's email signatures, plain text, with the default, per-address choices and whether replies and forwards get one. GET also takes a paired device's credentials; PUT replaces the whole set and needs a web session. Contract: [SIGNATURES.md](SIGNATURES.md))
 - `GET|POST /api/mail/send-as`, `POST /api/mail/send-as/{id}/confirm` and `DELETE /api/mail/send-as/{id}` (alias addresses. A new alias is unusable until the user confirms the mailed code or a DKIM-signed copy from its own domain reaches the inbox; only the DKIM proof makes it publishable. The list never returns the code. In multi-tenant mode new send-as claims and confirmations use [KyIdentity name admission](RESERVED_NAMES.md), as do new native aliases and reassignments.)
 
+[Automatic forwarding](FORWARDING.md) (dedicated local SMTP installs only):
+
+- `GET|PUT /api/mail/forwarding`, `POST /api/mail/forwarding/destinations`, `POST /api/mail/forwarding/destinations/{id}/resend`, `DELETE /api/mail/forwarding/destinations/{id}` — browser session, own destinations, CSRF and exact-action step-up on writes. Request destination verification with `{address}`. Activation is a separate conditional write with `{destinationId,enabled,keepCopy,revision,consentVersion}`; verifying the destination never activates it.
+- `GET /forwarding/confirm`, `POST /api/forwarding/confirm` — neutral no-store confirmation page and explicit same-origin redemption with `{token}`. GET cannot consume a challenge and verification confers no session.
+- `POST /api/forwarding/feedback` — qualified relay bearer credential on HTTPS, not a user session. Body `{from,to,recipient,report}` where `report` is base64-encoded MIME and `recipient` is the actual attempted envelope destination. An authenticated acknowledgment is not proof an event matched. No bounce is relayed to the original sender.
+
 Filter Rules (the caller's own rules):
 
 - `GET|POST /api/rules`

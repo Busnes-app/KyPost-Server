@@ -21,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -117,13 +118,14 @@ func (p *forwardProfile) confirm(store *state.Store) func(context.Context, strin
 	}
 }
 
-func (p *forwardProfile) feedback(store *state.Store) func(context.Context, *ingress.Store, string, string, []byte) error {
-	return func(ctx context.Context, holding *ingress.Store, from, to string, raw []byte) error {
+func (p *forwardProfile) feedback(d runDeps) func(context.Context, *ingress.Store, string, string, string, []byte) error {
+	return func(ctx context.Context, holding *ingress.Store, from, to, recipient string, raw []byte) error {
 		now, key := time.Now(), p.key("srs")
 		if !mailmsg.ValidForwardSRS(to, p.ReturnDomain, key[:], now) {
 			return nil
 		}
-		owner, recipient, err := holding.ForwardFeedbackAttempt(ctx, to)
+		payloadKey := p.key("payload")
+		owner, err := holding.ForwardFeedbackAttempt(ctx, to, recipient, payloadKey[:])
 		if errors.Is(err, ingress.ErrForwardAttempt) {
 			return nil
 		}
@@ -141,18 +143,43 @@ func (p *forwardProfile) feedback(store *state.Store) func(context.Context, *ing
 			return nil
 		}
 		id := ingress.ForwardFeedbackID(to)
-		if err := store.RecordSESMessage(ctx, id, owner, "", 1, now.Unix()); err != nil {
-			return err
+		store := d.store
+		err = sso.NewLifecycleStore(d.configDir).WithNativeForwardingAccess(ctx, d.stateDir, d.configDir,
+			sso.NewStore(d.configDir), sso.NewNativeDomainStore(d.configDir), d.users, owner, "", func(ctx context.Context, _ string) error {
+				if err := store.RecordSESMessage(ctx, id, owner, "", 1, now.Unix()); err != nil {
+					return err
+				}
+				if _, err := store.RecordSESEvent(ctx, id+":"+kind, owner, id, kind, recipient, now.Unix()); err != nil {
+					return err
+				}
+				_, _, err := store.EvaluateSESPause(ctx, owner, "", now.Unix())
+				return err
+			})
+		if errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, ingress.ErrForwardDestination) {
+			return nil
 		}
-		if _, err := store.RecordSESEvent(ctx, id+":"+kind, owner, id, kind, recipient, now.Unix()); err != nil {
-			return err
-		}
-		_, _, err = store.EvaluateSESPause(ctx, owner, "", now.Unix())
 		return err
 	}
 }
 
-func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delivery, raw []byte, scan ingress.ScanVerdict) []ingress.ForwardJob {
+type stagedForward struct {
+	ingress.ForwardArrival
+	job     ingress.ForwardJob
+	verdict mailbox.Verdict
+}
+
+func (r *receivingRuntime) forwardLocalCopy(ctx context.Context, a sso.NativeAssignment, raw []byte, v mailbox.Verdict) (ingress.Copy, bool) {
+	sealed, wire, members, release, err := mailbox.SealFor(ctx, a.Owner, raw)
+	defer release()
+	copy := ingress.Copy{Raw: wire, Kind: ingress.CopyOwner, Verdict: &v}
+	if err != nil || !sealed || len(members) != 0 || ingress.CopySize(copy) > a.Limits.MessageBytes ||
+		int64(len(wire)) > receivingLimits.PayloadBytes || r.mailboxRoom(ctx, a, ingress.CopySize(copy), 0) != nil {
+		return ingress.Copy{}, false
+	}
+	return copy, true
+}
+
+func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delivery, raw []byte, scan ingress.ScanVerdict) []stagedForward {
 	p := r.forwarding
 	if p == nil || r.forwardSort == nil || r.tenancy != nil || d.Gateway != receivingGateway || d.State != "staged" || d.Sender == "" || scan != ingress.ScanClean {
 		return nil
@@ -165,8 +192,9 @@ func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delive
 	if _, err := mailmsg.ForwardSRS(d.Sender, p.ReturnDomain, srsKey[:], time.Now()); err != nil {
 		return nil
 	}
-	var jobs []ingress.ForwardJob
-	for _, k := range possible {
+	var jobs []stagedForward
+	for _, arrival := range possible {
+		k := arrival.Scope
 		a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
 		if err != nil || !found || !forwardSource(d, a) {
 			continue
@@ -175,7 +203,16 @@ func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delive
 		if err != nil || r.forwardRefusal(ctx, k, a, d.Sender, raw, to) != nil {
 			continue
 		}
-		_ = r.withForwardRules(ctx, k.Owner, func() bool { return r.forwardSort(ctx, a.Owner, raw) }, func(policy string) error {
+		var verdict mailbox.Verdict
+		unlock, err := fsutil.LockFileContext(ctx, config.UserSettingsPath(r.configDir, k.Owner))
+		if err != nil {
+			continue
+		}
+		_ = r.withForwardRules(ctx, k.Owner, func() bool {
+			var clean bool
+			verdict, clean = r.forwardSort(ctx, a.Owner, raw)
+			return clean
+		}, func(policy string) error {
 			wire, err := mailmsg.PrepareForwardMIME(raw, k.Mailbox, a.Address, to, traceKey[:])
 			if err != nil {
 				return err
@@ -184,10 +221,11 @@ func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delive
 			k.Policy = policy
 			job, err := ingress.SealForwardJob(k, payloadKey[:], wire)
 			if err == nil {
-				jobs = append(jobs, job)
+				jobs = append(jobs, stagedForward{ForwardArrival: arrival, job: job, verdict: verdict})
 			}
 			return err
 		})
+		unlock()
 	}
 	return jobs
 }
@@ -200,11 +238,6 @@ func (r *receivingRuntime) withForwardRules(ctx context.Context, owner string, p
 	}
 	defer release()
 	settingsPath := config.UserSettingsPath(r.configDir, owner)
-	unlock, err := fsutil.LockFileContext(ctx, settingsPath)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	if prepare != nil && !prepare() {
 		return nil
 	}
@@ -285,9 +318,15 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 	if err != nil {
 		return r.holding.CancelForwardJob(ctx, k)
 	}
+	attemptCtx, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
 	var raw []byte
 	defer func() { clear(raw) }()
-	err = r.life.WithNativeForwardingAccess(ctx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, k.Owner, to, func(ctx context.Context, stamp string) error {
+	unlock, err := fsutil.LockFileContext(attemptCtx, config.UserSettingsPath(r.configDir, k.Owner))
+	if err != nil {
+		return err
+	}
+	err = r.life.WithNativeForwardingAccess(attemptCtx, r.stateDir, r.configDir, sso.NewStore(r.configDir), r.domains, r.accounts, k.Owner, to, func(ctx context.Context, stamp string) error {
 		a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
 		if err != nil {
 			return err
@@ -308,7 +347,11 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 			}
 		}
 		return r.withForwardRules(ctx, k.Owner, nil, func(policy string) error {
-			if err := r.forwardRefusal(ctx, k, a, d.Sender, d.Raw, to); err != nil {
+			original := d.Raw
+			if copy := d.Copies[k.Mailbox]; copy.Kind == ingress.CopyOwner {
+				original = copy.Raw
+			}
+			if err := r.forwardRefusal(ctx, k, a, d.Sender, original, to); err != nil {
 				return err
 			}
 			k.Policy = policy
@@ -316,6 +359,7 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 			return err
 		})
 	})
+	unlock()
 	var suppressed *state.SuppressedError
 	if errors.Is(err, ingress.ErrForwardAttempt) || errors.Is(err, ingress.ErrCapacity) || errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, ingress.ErrForwardDestination) || errors.Is(err, state.ErrSendPaused) || errors.As(err, &suppressed) {
 		return r.holding.CancelForwardJob(ctx, k)
@@ -323,7 +367,7 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 	if err != nil {
 		return err
 	}
-	outcome := p.send(ctx, from, to, raw)
+	outcome := p.send(attemptCtx, from, to, raw)
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := r.holding.FinishForwardAttempt(finish, k, from, string(outcome)); err != nil {

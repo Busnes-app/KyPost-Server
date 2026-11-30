@@ -165,6 +165,7 @@ No customer org route is granted by the staff role or an org header.
 | Prompt injection through mail | Agents cannot send, delete or move mail to Trash; encrypted mail reaches them as metadata only; the README warns before granting write access | `backend/internal/api/mcp*.go`, [README](../README.md#connect-an-ai-agent) |
 | Secrets in logs | A field allowlist, a redaction pass (fuzzed in CI) and a source-harvesting test of every log key | [LOGGING.md](../LOGGING.md), `backend/internal/redaction`, `backend/internal/api/log_privacy_test.go` |
 | Vulnerable dependencies | Dependabot for Go, npm, Actions and base images; `govulncheck` and `npm audit --omit=dev --audit-level=low` in CI | `.github/dependabot.yml`, `.github/workflows/ci.yml` |
+| Unauthorized automatic forwarding | Hosted and unqualified installs do not dispatch; the dedicated worker needs pre-DATA consent, a final clean verdict and a current authority check at durable begin. A no-copy original is sealed to its owner, and an ambiguous SMTP result keeps it. Feedback needs an authenticated relay and matches only the recorded attempt. | [Forwarding policy and relay qualification](FORWARDING.md); `backend/internal/app/forwarding.go`, `backend/internal/ingress/forward_attempt.go` |
 | Supply-chain tampering | Actions pinned by commit and checked by CI; base images pinned by digest; release images attested and built only from a commit that passed CI; the server binary rebuilds to the same bytes | [VERIFYING-RELEASES.md](VERIFYING-RELEASES.md) |
 
 ## Residual risk

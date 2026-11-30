@@ -37,6 +37,7 @@ var Targets = map[string]Target{
 	"native-domains.json": TargetDocuments, "native-relay.json": TargetDocuments, "wkd-domains.json": TargetDocuments,
 	"receiving.conf": TargetAbsent, "quota-": TargetFence,
 	"sender-blocks.json": TargetAbsent, "sender-evidence.json": TargetAbsent, "sender-evidence.damaged.json": TargetAbsent,
+	"forwarding.json":  TargetAbsent,
 	"imap-config.json": TargetDocuments, "tuning.md": TargetDocuments, "carddav-auth.json": TargetDocuments, "carddav-client.json": TargetDocuments,
 	"contacts.json": TargetDocuments, "groups.json": TargetDocuments, "rules.json": TargetDocuments, "send_as_aliases.json": TargetDocuments,
 	"pgp-discovery.json": TargetDocuments, "pgp-discovery-suppressions.json": TargetDocuments,

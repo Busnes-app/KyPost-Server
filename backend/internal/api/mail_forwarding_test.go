@@ -220,3 +220,50 @@ func TestForwardingUnavailableInMulti(t *testing.T) {
 		t.Fatalf("hosted confirmation page returned %d", w.Code)
 	}
 }
+
+func TestForwardFeedbackRequiresQualifiedReporter(t *testing.T) {
+	const envelope = `{"from":"","to":"return@relay.test","recipient":"target@recipient.test","report":"dGVzdA=="}`
+	const token = "test-only-relay-reporter-credential"
+	s := newNativeRuntimeServer(t)
+	s.serverBaseURL = "https://mail.example.test"
+	var hit int
+	deploy := func() {
+		s.UseForwardingRelay([32]byte{}, "verify@example.test", token,
+			func(context.Context, string, string, string, []byte) error { return nil },
+			func(_ context.Context, _ *ingress.Store, from, to, recipient string, report []byte) error {
+				hit++
+				if from != "" || to != "return@relay.test" || recipient != "target@recipient.test" || string(report) != "test" {
+					t.Fatal("trusted report envelope changed")
+				}
+				return nil
+			})
+	}
+	holding, err := ingress.Open(filepath.Join(s.stateDir, "receiving"), ingress.ReceivingLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holding.Close()
+	call := func(scheme, body string, bearer []string, want int) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, scheme+"://mail.example.test/api/forwarding/feedback", strings.NewReader(body))
+		for _, value := range bearer {
+			r.Header.Add("Authorization", "Bearer "+value)
+		}
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("feedback got %d, want %d", w.Code, want)
+		}
+	}
+	call("https", envelope, []string{token}, http.StatusNotFound)
+	deploy()
+	call("https", envelope, nil, http.StatusNotFound)
+	call("https", envelope, []string{"wrong"}, http.StatusNotFound)
+	call("https", envelope, []string{token, token}, http.StatusNotFound)
+	call("http", envelope, []string{token}, http.StatusNotFound)
+	call("https", envelope+envelope, []string{token}, http.StatusBadRequest)
+	call("https", envelope, []string{token}, http.StatusNoContent)
+	if hit != 1 {
+		t.Fatalf("unauthorized inputs reached the relay handler: %d", hit)
+	}
+}
