@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -425,12 +426,53 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if present := r.URL.Query().Get("present"); present != "" {
+		s.serveInboxPresent(w, r.Context(), mailClient, mailbox, present)
+		return
+	}
 	if before := strings.TrimSpace(r.URL.Query().Get("before")); before != "" {
 		s.serveInboxBefore(w, r.Context(), ac.UserID, mailClient, mailbox, before, limit)
 		return
 	}
 
 	s.serveInbox(w, r.Context(), ac.UserID, mailClient, cache, cfg, mailbox, limit, since, cursorSync, withBodies, withPreview)
+}
+
+// serveInboxPresent answers `present=<messageId>,...`: which of those messages
+// are still in mailbox. Deltas and snapshots cover the cursor window only, so
+// this is how a device learns that mail it paged in or kept after it aged out
+// was deleted or moved elsewhere. A reference that no longer resolves is not
+// present. An older server ignores the parameter and answers without
+// `present`, which a client must read as "cannot tell".
+func (s *Server) serveInboxPresent(w http.ResponseWriter, ctx context.Context, mailClient imapadapter.Client, mailbox, raw string) {
+	refs := strings.Split(raw, ",")
+	if len(refs) > maxInboxLimit {
+		http.Error(w, "too many present message references; send at most 500", http.StatusBadRequest)
+		return
+	}
+	byUID := make(map[int]string, len(refs))
+	for _, ref := range refs {
+		id, err := imapadapter.ResolveMessageReference(mailClient, ref)
+		if uid, convErr := strconv.Atoi(id); err == nil && convErr == nil && uid > 0 && strconv.Itoa(uid) == id {
+			byUID[uid] = ref
+		}
+	}
+	found, err := imapadapter.PresentUIDs(ctx, mailClient, mailbox, slices.Sorted(maps.Keys(byUID)))
+	if err != nil {
+		if errors.Is(err, imapadapter.ErrUnsafeMailbox) {
+			writeMailboxError(w, err)
+			return
+		}
+		http.Error(w, "failed to check mailbox", http.StatusBadGateway)
+		return
+	}
+	present := make([]string, 0, len(found))
+	for _, uid := range found {
+		if ref, ok := byUID[uid]; ok {
+			present = append(present, ref)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"present": present})
 }
 
 // serveInboxBefore answers `before=<messageId>`: the next page of mail older

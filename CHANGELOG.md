@@ -20,6 +20,7 @@ version.
 ## Unreleased
 
 - Every image is also published without Ollama, as `-slim` tags (`:main-slim`, `:<version>-slim`, `:stable-slim`): about 400 MB unpacked instead of about 4.3 GB, with the same signing, attestation and SBOM. Existing tags keep Ollama, so upgrades change nothing. Without Ollama, and with `OLLAMA_BASE_URL` on loopback, AI sorting is off instead of failing against the missing Ollama, and Server → Application → AI sorting says what the server can sort with.
+- Mobile sync: `GET /api/inbox?present=<id>,...` reports which of those messages are still in the mailbox. A phone could otherwise never learn that older mail it had paged in, or that newer mail pushed out of its sync window, was deleted or moved on the web.
 
 - PostgreSQL: unrelated hosted orgs no longer share an exclusive writer lock for send-quota checks. Session creation, SES feedback, and receiving settlement also use narrower locks; the shared buffer limits and global revocation and purge gates stay serialized.
 
