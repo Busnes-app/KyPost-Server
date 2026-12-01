@@ -12,11 +12,14 @@ Dependabot changes ship as `MAJOR.MINOR.PATCH.N` releases (`v0.4.2.1`,
 generated release notes and no entry here.
 
 Each release publishes an immutable `ghcr.io/<owner>/kypost-server:<version>`
-image. `:stable` is moved to that image only after its build attestation has
-been published *and* verified, and only when the release is the newest published
-non-prerelease version.
+image, and `<version>-slim` without Ollama. `:stable` (and `:stable-slim`) is
+moved to that image only after its build attestation has been published *and*
+verified, and only when the release is the newest published non-prerelease
+version.
 
 ## Unreleased
+
+- Every image is also published without Ollama, as `-slim` tags (`:main-slim`, `:<version>-slim`, `:stable-slim`): about 400 MB unpacked instead of about 4.3 GB, with the same signing, attestation and SBOM. Existing tags keep Ollama, so upgrades change nothing. Without Ollama, and with `OLLAMA_BASE_URL` on loopback, AI sorting is off instead of failing against the missing Ollama, and Server → Application → AI sorting says what the server can sort with.
 
 - PostgreSQL: unrelated hosted orgs no longer share an exclusive writer lock for send-quota checks. Session creation, SES feedback, and receiving settlement also use narrower locks; the shared buffer limits and global revocation and purge gates stay serialized.
 

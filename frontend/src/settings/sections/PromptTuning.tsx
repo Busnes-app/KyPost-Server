@@ -17,6 +17,8 @@ type TuningSaveResponse = {
 type OllamaVersionResponse = {
   /** Set instead of the version fields when the server disabled AI sorting. */
   disabled?: boolean;
+  /** Why it is disabled: "setting" or "no-ollama" (config.AISortingOff). */
+  reason?: string;
   installedVersion: string;
   latestVersion: string;
   upgradeAvailable: boolean;
@@ -138,8 +140,10 @@ export function PromptTuning() {
           </label>
           {aiSortingDisabled ? (
             <p className="notice notice-warning">
-              AI sorting is disabled on this server by the administrator (KYPOST_DISABLE_AI_SORTING). New mail is
-              tagged by your filter rules and default label only.
+              {ollamaVersion?.reason === "no-ollama"
+                ? "AI sorting is off on this server: it runs without Ollama."
+                : "AI sorting is disabled on this server by the administrator (KYPOST_DISABLE_AI_SORTING)."}{" "}
+              New mail is tagged by your filter rules and default label only.
             </p>
           ) : null}
           <p className="config-muted">

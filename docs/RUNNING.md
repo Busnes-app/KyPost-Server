@@ -35,8 +35,11 @@ Optional for local development (outside Docker):
    docker compose pull && docker compose up -d
    ```
 
-   This runs `ghcr.io/busnes-app/kypost-server:stable`. To pin a release, set
-   `KYPOST_VERSION=0.6.0` (no `v`) in `.env` first. Verify the image before
+   This runs `ghcr.io/busnes-app/kypost-server:stable`, which bundles Ollama for
+   AI sorting. Every tag also comes without Ollama as `<tag>-slim` (`:stable-slim`,
+   `:0.6.0-slim`, `:main-slim`), about 2.2 GB smaller; see
+   [Running without AI sorting](AI-SORTING.md#running-without-ai-sorting). To pin a
+   release, set `KYPOST_VERSION=0.6.0` (no `v`, or `0.6.0-slim`) in `.env` first. Verify the image before
    relying on it: [Verifying an image by hand](OPERATIONS.md#verifying-an-image-by-hand).
    Building from source (`docker compose up --build -d`) still works, but
    `scripts/update-host.sh` refuses a locally built image; see
