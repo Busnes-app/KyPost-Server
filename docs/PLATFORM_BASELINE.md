@@ -456,6 +456,16 @@ message through `/api/mail/body`. `hasMore` says older mail remains;
 page has no `cursor`/`delta`/`removed`, ignores `since`, and never changes the
 cursor window. A malformed or stale reference answers 400; refresh the window.
 
+**Mail below the window.** No delta or snapshot speaks for mail a client holds
+below its window (paged in, or reported `agedOut`), so a delete or move made
+elsewhere never reaches it. `GET /api/inbox?mailbox=<path>&present=<id>,<id>`
+(at most 500 references, exactly as list rows gave them) answers
+`{"present": [...]}`: the references still in that mailbox. Drop held
+below-window rows it leaves out; never drop a window row this way. A reference
+that no longer resolves is not present. A server without this answers with its
+listing and no `present` key: treat that as "cannot tell" and keep the rows.
+Clients should also send `limit=1&bodies=0`, so that answer stays small.
+
 **Cursor deltas (`since=<cursor>`, external IMAP).** Each `limit` keeps its own
 window and cursor, so clients asking for different limits do not reset each
 other; a client must keep using the limit its cursor came from. Delta fields:
