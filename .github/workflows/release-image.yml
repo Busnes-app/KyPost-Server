@@ -1,7 +1,8 @@
 name: publish release image
 
 # A published release vX.Y.Z (or vX.Y.Z.N, from dependency-release.yml) publishes
-# the immutable :X.Y.Z[.N] image, attests and verifies it, then moves :stable.
+# the immutable :X.Y.Z[.N] image, attests and verifies it, then moves :stable;
+# and the same without Ollama as :X.Y.Z[.N]-slim and :stable-slim.
 #
 # A release created by a workflow's GITHUB_TOKEN raises no release event, so
 # dependency-release.yml dispatches this workflow on the release's tag instead.
@@ -24,6 +25,15 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Two images per release: X.Y.Z[.N] and :stable with Ollama, the same tags
+    # with -slim without it. Each leg gates, checks, attests, verifies and
+    # promotes its own digest.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {ollama: "true", suffix: ""}
+          - {ollama: "false", suffix: "-slim"}
     permissions:
       contents: read
       packages: write
@@ -217,7 +227,9 @@ jobs:
           context: .
           load: true
           tags: kypost-server:release-check
-          build-args: VERSION=${{ steps.version.outputs.value }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.value }}
+            INSTALL_OLLAMA=${{ matrix.ollama }}
           cache-from: type=gha
       - name: Require a release build
         run: scripts/check-release-image.sh kypost-server:release-check
@@ -238,12 +250,14 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.value }}
-          build-args: VERSION=${{ steps.version.outputs.value }}
+          tags: ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.value }}${{ matrix.suffix }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.value }}
+            INSTALL_OLLAMA=${{ matrix.ollama }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ matrix.ollama == 'true' && 'type=gha,mode=max' || '' }}
 
       # The pushed digest too, before it is attested or reaches :stable.
       - name: Require the pushed image to be a release build
@@ -345,9 +359,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.value }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          SUFFIX: ${{ matrix.suffix }}
         run: |
           set -euo pipefail
           docker buildx imagetools create \
-            --tag "${IMAGE_NAME}:stable" \
+            --tag "${IMAGE_NAME}:stable${SUFFIX}" \
             "${IMAGE_NAME}@${DIGEST}"
-          echo "stable now points at ${IMAGE_NAME}@${DIGEST} (${VERSION})"
+          echo "stable${SUFFIX} now points at ${IMAGE_NAME}@${DIGEST} (${VERSION})"

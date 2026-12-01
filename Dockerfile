@@ -113,10 +113,11 @@ RUN apt-get update \
 # touched the frontend. Nothing here depends on the COPYs; the apt step above
 # is what supplies curl, ca-certificates, zstd and tar.
 #
-# INSTALL_OLLAMA=false leaves Ollama out of the image (about 1.7 GB smaller),
-# for operators who run with KYPOST_DISABLE_AI_SORTING=true or an external
-# OLLAMA_BASE_URL. scripts/entrypoint.sh notices the missing binary and does
-# not start the ollama programs. Anything but true or false is refused.
+# INSTALL_OLLAMA=false leaves Ollama out of the image (about 2.2 GB smaller):
+# the published `-slim` tags, which hosted cells run. scripts/entrypoint.sh
+# notices the missing binary and does not start the ollama programs, and
+# KYPOST_BUNDLED_OLLAMA (below) turns AI sorting off unless OLLAMA_BASE_URL
+# names an external Ollama. Anything but true or false is refused.
 ARG INSTALL_OLLAMA=true
 ARG OLLAMA_VERSION=0.40.18
 ARG OLLAMA_SHA256_AMD64=b82649006cb5b54ed1237fa2d1a26a7f939a4fd03150033759acbff7ff315adf
@@ -182,6 +183,8 @@ ENV KYPOST_NATIVE_RECEIVER=false
 # the image has Ollama; set here only so supervisord's %(ENV_…)s expansion
 # never sees it unset. Not an operator setting.
 ENV KYPOST_START_OLLAMA=true
+# Whether this image has Ollama; config.AISortingOff reads it. Not an operator setting.
+ENV KYPOST_BUNDLED_OLLAMA=${INSTALL_OLLAMA}
 ENV WEB_PORT=5866
 ENV TZ=America/New_York
 ENV OLLAMA_BASE_URL=http://127.0.0.1:11434

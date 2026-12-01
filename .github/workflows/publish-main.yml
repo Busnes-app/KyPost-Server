@@ -25,6 +25,14 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Two images per commit: :main with Ollama, :main-slim without (hosted runs
+    # it). Each is gated, checked, attested and verified on its own.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {ollama: "true", suffix: ""}
+          - {ollama: "false", suffix: "-slim"}
     permissions:
       contents: read
       packages: write
@@ -128,6 +136,7 @@ jobs:
           context: .
           load: true
           tags: kypost-server:release-check
+          build-args: INSTALL_OLLAMA=${{ matrix.ollama }}
           cache-from: type=gha
       - name: Require a release build
         if: steps.gate.outputs.publish == 'true'
@@ -140,11 +149,14 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ env.IMAGE_NAME }}:main
+          tags: ${{ env.IMAGE_NAME }}:main${{ matrix.suffix }}
+          build-args: INSTALL_OLLAMA=${{ matrix.ollama }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # One writer: the slim layers are a prefix of these, and two legs
+          # writing the same cache scope would race.
+          cache-to: ${{ matrix.ollama == 'true' && 'type=gha,mode=max' || '' }}
 
       - name: Publish GitHub image attestation
         if: steps.gate.outputs.publish == 'true'
