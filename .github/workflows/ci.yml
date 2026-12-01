@@ -778,10 +778,11 @@ jobs:
           grep -q 'KYPOST_DISABLE_AI_SORTING must be true or false' /tmp/ai.err \
             || { echo "refused, but not by the flag check:" >&2; cat /tmp/ai.err >&2; exit 1; }
 
-      # The INSTALL_OLLAMA=false variant differs only in the Ollama layer, so
-      # every other layer comes from the build above. It must still boot
-      # healthy, with neither ollama program started: in an image without the
-      # binary, starting them would go FATAL and take the container down.
+      # The INSTALL_OLLAMA=false variant (the published -slim tags) differs
+      # only in the Ollama layer, so every other layer comes from the build
+      # above. With no AI setting at all it must boot healthy with neither
+      # ollama program started (they would go FATAL and take the container
+      # down), AI sorting off, and nothing ever calling the missing Ollama.
       - name: docker build without Ollama
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -792,13 +793,14 @@ jobs:
           build-args: INSTALL_OLLAMA=false
           cache-from: type=gha
 
-      - name: image without Ollama starts healthy with AI sorting disabled
+      - name: image without Ollama starts healthy with AI sorting off
         run: |
           if docker run --rm --entrypoint sh kypost-server:ci-no-ollama -c 'command -v ollama'; then
             echo "INSTALL_OLLAMA=false image still contains ollama" >&2
             exit 1
           fi
-          docker run -d --name kypost-ci-no-ollama -e KYPOST_BIND=127.0.0.1 -e KYPOST_DISABLE_AI_SORTING=true kypost-server:ci-no-ollama
+          scripts/check-release-image.sh kypost-server:ci-no-ollama
+          docker run -d --name kypost-ci-no-ollama -e KYPOST_BIND=127.0.0.1 kypost-server:ci-no-ollama
           for i in $(seq 1 90); do
             status="$(docker inspect -f '{{.State.Health.Status}}' kypost-ci-no-ollama 2>/dev/null || echo starting)"
             if [ "$status" = "healthy" ]; then
@@ -809,6 +811,11 @@ jobs:
                 [ "$result" -eq 3 ]
                 printf '%s\n' "$out" | grep -qE "^${prog}[[:space:]]+STOPPED[[:space:]]+Not started$"
               done
+              docker exec kypost-ci-no-ollama grep -q 'AI sorting off: this image has no Ollama' /kypost/logs/daemon.err.log
+              if docker exec kypost-ci-no-ollama sh -c 'grep -h 11434 /kypost/logs/api*.log /kypost/logs/daemon*.log'; then
+                echo "the image without Ollama still calls it" >&2
+                exit 1
+              fi
               exit 0
             fi
             if [ "$(docker inspect -f '{{.State.Running}}' kypost-ci-no-ollama)" != "true" ]; then
@@ -834,3 +841,38 @@ jobs:
         run: |
           docker logs kypost-ci 2>&1 | tail -80 || true
           docker logs kypost-ci-no-ollama 2>&1 | tail -40 || true
+
+  # Both variants on arm64, natively (Hetzner CAX, Oracle Ampere). Proves the
+  # arm64 Ollama pin (the build runs `ollama --version`) and that each image
+  # boots; publishing stays amd64.
+  docker-arm64:
+    name: ci-docker-arm64
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ollama: ["true", "false"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: docker build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: kypost-server:arm64
+          build-args: INSTALL_OLLAMA=${{ matrix.ollama }}
+      - name: starts healthy
+        run: |
+          docker run -d --name kypost-arm64 -e KYPOST_BIND=127.0.0.1 -e KYPOST_DISABLE_AI_SORTING=true kypost-server:arm64
+          [ "$(docker exec kypost-arm64 uname -m)" = aarch64 ]
+          for _ in $(seq 1 90); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' kypost-arm64)" = healthy ] && exit 0
+            [ "$(docker inspect -f '{{.State.Running}}' kypost-arm64)" = true ] || break
+            sleep 2
+          done
+          docker logs kypost-arm64 2>&1 | tail -40
+          exit 1

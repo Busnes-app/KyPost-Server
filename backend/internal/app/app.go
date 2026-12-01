@@ -148,7 +148,7 @@ func Run(args []string) error {
 	if _, err := config.NativeRestoreReleaseEnabled(); err != nil {
 		return err
 	}
-	aiSortingDisabled, err := config.AISortingDisabled()
+	aiSortingOffCause, err := config.AISortingOff()
 	if err != nil {
 		return err
 	}
@@ -295,7 +295,7 @@ func Run(args []string) error {
 	deps := runDeps{
 		nativeMail:        nativeMail,
 		nativeReceiving:   nativeReceiving,
-		aiSortingDisabled: aiSortingDisabled,
+		aiSortingOffCause: aiSortingOffCause,
 		kycal:             kycal,
 		kydrive:           drive,
 		kymessage:         chat,
@@ -357,7 +357,7 @@ func Run(args []string) error {
 type runDeps struct {
 	nativeMail        bool
 	nativeReceiving   bool
-	aiSortingDisabled bool
+	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
 	kycal             *kycalendar.Client
 	kydrive           *kydrive.Client
 	kymessage         *suitepair.Client
@@ -1078,12 +1078,17 @@ func warmupClassifierOnStartup(ctx context.Context, logger *logging.Logger, clie
 }
 
 // startClassifier configures the embedding sorter and starts the Ollama warmup,
-// unless KYPOST_DISABLE_AI_SORTING is set: then the poller labels by filter
+// unless AI sorting is off (config.AISortingOff): then the poller labels by filter
 // rules and the fallback label only, and nothing ever calls Ollama. The
 // returned channel is closed when there is no warmup to wait for.
 func startClassifier(ctx context.Context, d runDeps, client *classifier.HTTPClient, poller *processor.Poller) (<-chan struct{}, error) {
-	if d.aiSortingDisabled {
+	switch d.aiSortingOffCause {
+	case config.AIOffSetting:
 		d.logger.Info("AI sorting disabled by KYPOST_DISABLE_AI_SORTING; new mail gets the fallback label")
+	case config.AIOffNoOllama:
+		d.logger.Info("AI sorting off: this image has no Ollama; point OLLAMA_BASE_URL at an external one to turn it on. New mail gets the fallback label")
+	}
+	if d.aiSortingOffCause != "" {
 		poller.DisableAISorting()
 		done := make(chan struct{})
 		close(done)
@@ -1099,8 +1104,8 @@ func startClassifier(ctx context.Context, d runDeps, client *classifier.HTTPClie
 // and queue stats. With AI sorting disabled it gets none, so the monitor never
 // probes Ollama or emails the admin about Ollama updates.
 func attachClassifier(srv *api.Server, d runDeps, client *classifier.HTTPClient) {
-	if d.aiSortingDisabled {
-		srv.DisableAISorting()
+	if d.aiSortingOffCause != "" {
+		srv.DisableAISorting(d.aiSortingOffCause)
 		return
 	}
 	srv.SetClassifier(client)

@@ -159,13 +159,13 @@ func TestAISortingDisabledIsReported(t *testing.T) {
 	if body := get(); body["aiSortingDisabled"] != nil || body["allowlist"] == nil {
 		t.Fatalf("enabled: got %v, want the label settings and no aiSortingDisabled", body)
 	}
-	srv.DisableAISorting()
+	srv.DisableAISorting("no-ollama")
 	if body := get(); body["aiSortingDisabled"] != true || body["allowlist"] == nil {
 		t.Fatalf("disabled: got %v, want aiSortingDisabled=true beside the label settings", body)
 	}
 	rec := httptest.NewRecorder()
 	srv.handleOllamaVersion(rec, authedRequestForTest(httptest.NewRequest(http.MethodGet, "/api/ollama/version", nil), u))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"disabled":true`) {
-		t.Fatalf("ollama version: %d %s, want 200 disabled", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"disabled":true`) || !strings.Contains(rec.Body.String(), `"reason":"no-ollama"`) {
+		t.Fatalf("ollama version: %d %s, want 200 disabled for no-ollama", rec.Code, rec.Body.String())
 	}
 }

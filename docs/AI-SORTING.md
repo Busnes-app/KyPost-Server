@@ -51,12 +51,18 @@ Set `KYPOST_DISABLE_AI_SORTING=true` in `.env` to turn off automatic labels for
 every account. Filter rules still run, and all other new mail gets the default
 label (Primary). Ollama is not started, no model is pulled, and the server never
 contacts Ollama. Releases up to and including 0.4.2 ignore this variable and
-always start Ollama. To drop Ollama from the image as well (about 1.7 GB smaller),
-build it yourself:
+always start Ollama.
+
+To drop Ollama from the image as well (about 2.2 GB smaller), run a `-slim` tag:
+set `KYPOST_VERSION=stable-slim` (or `<version>-slim`) in `.env`. Every
+published tag has a `-slim` twin with the same signing, attestation and SBOM;
+the tags without the suffix keep Ollama. To build one yourself:
 
 ```bash
 docker compose build --build-arg INSTALL_OLLAMA=false
 ```
 
-An image built that way never starts Ollama. If you leave AI sorting on with it,
-point `OLLAMA_BASE_URL` at an Ollama running elsewhere.
+An image without Ollama never starts it. With `OLLAMA_BASE_URL` left on this
+host's loopback (the default), AI sorting is off exactly as above, and the
+admin page (Server → Application → AI sorting) says so. Point `OLLAMA_BASE_URL`
+at an Ollama running elsewhere to sort with it instead.

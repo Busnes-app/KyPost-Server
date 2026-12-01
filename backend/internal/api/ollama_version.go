@@ -143,7 +143,7 @@ func (s *Server) refreshOllamaVersionStatus(ctx context.Context) {
 // reads the in-memory cache rather than checking live on every request.
 func (s *Server) handleOllamaVersion(w http.ResponseWriter, r *http.Request) {
 	if s.aiDisabled {
-		writeJSON(w, http.StatusOK, map[string]any{"disabled": true})
+		writeJSON(w, http.StatusOK, map[string]any{"disabled": true, "reason": s.aiOffReason})
 		return
 	}
 	status := s.getOllamaStatus()

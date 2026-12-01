@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import { ApplicationRuntime } from "./ApplicationRuntime";
+import { ApplicationRuntime, aiSortingText } from "./ApplicationRuntime";
 
 const getJSON = vi.fn();
 const putJSON = vi.fn();
@@ -50,5 +50,23 @@ describe("ApplicationRuntime — load failure", () => {
 
     resolveConfig({});
     await waitFor(() => expect(screen.getByLabelText(/timezone/i)).toBeTruthy());
+  });
+});
+
+describe("ApplicationRuntime — AI sorting", () => {
+  it("says plainly that a -slim image has no Ollama", async () => {
+    getJSON.mockImplementation((url: string) =>
+      Promise.resolve(url === "/api/ollama/version" ? { disabled: true, reason: "no-ollama" } : {})
+    );
+
+    render(<ApplicationRuntime />);
+
+    await screen.findByText(/this image has no Ollama/);
+  });
+
+  it("names each state", () => {
+    expect(aiSortingText({ disabled: true, reason: "setting" })).toMatch(/KYPOST_DISABLE_AI_SORTING/);
+    expect(aiSortingText({ installedVersion: "0.40.18" })).toBe("On, with Ollama 0.40.18.");
+    expect(aiSortingText(null)).toMatch(/not answered yet/);
   });
 });

@@ -12,14 +12,16 @@ Dependabot changes ship as `MAJOR.MINOR.PATCH.N` releases (`v0.4.2.1`,
 generated release notes and no entry here.
 
 Each release publishes an immutable `ghcr.io/<owner>/kypost-server:<version>`
-image. `:stable` is moved to that image only after its build attestation has
-been published *and* verified, and only when the release is the newest published
-non-prerelease version.
+image, and `<version>-slim` without Ollama. `:stable` (and `:stable-slim`) is
+moved to that image only after its build attestation has been published *and*
+verified, and only when the release is the newest published non-prerelease
+version.
 
 ## Unreleased
 
 - Multi-tenant mode (test build only): `receiving init` now works on a replica. It reads the PostgreSQL-held accounts as `receiving serve` does, and running it again, or after a crash halfway, reuses the cell's buffer. A replica with fresh local state recreates its owner-only receiving directory once init has run. Before then, startup with receiving on refuses and names `receiving init` (Run 6a P3).
 
+- Every image is also published without Ollama, as `-slim` tags (`:main-slim`, `:<version>-slim`, `:stable-slim`): about 400 MB unpacked instead of about 4.3 GB, with the same signing, attestation and SBOM. Existing tags keep Ollama, so upgrades change nothing. Without Ollama, and with `OLLAMA_BASE_URL` on loopback, AI sorting is off instead of failing against the missing Ollama, and Server → Application → AI sorting says what the server can sort with.
 - Mobile sync: `GET /api/inbox?present=<id>,...` reports which of those messages are still in the mailbox. A phone could otherwise never learn that older mail it had paged in, or that newer mail pushed out of its sync window, was deleted or moved on the web.
 
 - PostgreSQL: unrelated hosted orgs no longer share an exclusive writer lock for send-quota checks. Session creation, SES feedback, and receiving settlement also use narrower locks; the shared buffer limits and global revocation and purge gates stay serialized.
