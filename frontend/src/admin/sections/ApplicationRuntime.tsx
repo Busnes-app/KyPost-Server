@@ -13,12 +13,29 @@ type ServerVersionResponse = {
   error?: string;
 };
 
+type AISortingStatus = { disabled?: boolean; reason?: string; installedVersion?: string };
+
+/** What the server can sort with, in one sentence (GET /api/ollama/version). */
+export function aiSortingText(status: AISortingStatus | null): string {
+  if (status?.disabled && status.reason === "no-ollama") {
+    return "Off: this image has no Ollama (a -slim image). Filter rules still run and new mail gets the default label. To turn AI sorting on, point OLLAMA_BASE_URL at an external Ollama or run the image without -slim.";
+  }
+  if (status?.disabled) {
+    return "Off: KYPOST_DISABLE_AI_SORTING is set. Filter rules still run and new mail gets the default label.";
+  }
+  if (status?.installedVersion) {
+    return `On, with Ollama ${status.installedVersion}.`;
+  }
+  return "On. Ollama has not answered yet.";
+}
+
 export function ApplicationRuntime() {
   const [cfg, setCfg] = useState<AppConfig | null>(null);
   const [configStatus, setConfigStatus] = useState("");
   const [selectedTheme, setSelectedTheme] = useState<ThemeName>(getStoredTheme());
   const [serverVersion, setServerVersion] = useState<ServerVersionResponse | null>(null);
   const [serverVersionError, setServerVersionError] = useState("");
+  const [aiSorting, setAISorting] = useState<AISortingStatus | null>(null);
 
   const configStatusTone = configStatus.toLowerCase().includes("failed") ? "notice notice-error" : "notice notice-success";
 
@@ -65,6 +82,13 @@ export function ApplicationRuntime() {
         }
       } catch {
         if (!cancelled) setServerVersionError("Version check has not completed yet.");
+      }
+
+      try {
+        const status = await getJSON<AISortingStatus>("/api/ollama/version");
+        if (!cancelled) setAISorting(status);
+      } catch {
+        // 503 until Ollama first answers; aiSortingText says so.
       }
     };
 
@@ -228,6 +252,10 @@ export function ApplicationRuntime() {
         <p className="config-muted">
           Update from the host with <code>./scripts/update-host.sh</code>. To enable automatic updates, install the optional systemd timer described in the documentation.
         </p>
+      </div>
+      <div className="config-card" style={{ marginTop: 16 }}>
+        <h3>AI sorting</h3>
+        <p>{aiSortingText(aiSorting)}</p>
       </div>
       {configStatus ? <p className={configStatusTone}>{configStatus}</p> : null}
     </div>

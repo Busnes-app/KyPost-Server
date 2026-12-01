@@ -24,3 +24,33 @@ func TestMailboxQuotaBytes(t *testing.T) {
 		}
 	}
 }
+
+// An image without Ollama, still pointed at the loopback one, has AI sorting
+// off; the operator's flag wins the reason; an external Ollama keeps it on.
+func TestAISortingOff(t *testing.T) {
+	for _, c := range []struct{ disable, bundled, url, classifier, want string }{
+		{"", "", "", "", ""},
+		{"", "true", "http://127.0.0.1:11434", "", ""},
+		{"true", "", "", "", AIOffSetting},
+		{"true", "false", "", "", AIOffSetting},
+		{"", "false", "http://127.0.0.1:11434", "", AIOffNoOllama},
+		{"", "false", " http://localhost:11434 ", "", AIOffNoOllama},
+		{"", "false", "", "", AIOffNoOllama},
+		{"", "false", "", "https://ollama.example", ""},
+		{"", "false", "https://ollama.example", "", ""},
+	} {
+		t.Setenv("KYPOST_DISABLE_AI_SORTING", c.disable)
+		t.Setenv("KYPOST_BUNDLED_OLLAMA", c.bundled)
+		t.Setenv("OLLAMA_BASE_URL", c.url)
+		t.Setenv("CLASSIFIER_BASE_URL", c.classifier)
+		got, err := AISortingOff()
+		off, _ := AISortingDisabled()
+		if err != nil || got != c.want || off != (c.want != "") {
+			t.Fatalf("%+v: got %q, %v, %v", c, got, off, err)
+		}
+	}
+	t.Setenv("KYPOST_BUNDLED_OLLAMA", "no")
+	if _, err := AISortingOff(); err == nil {
+		t.Fatal("KYPOST_BUNDLED_OLLAMA=no accepted")
+	}
+}

@@ -113,13 +113,9 @@ jobs:
           # Take the SHAs from the release's own sha256sum.txt rather than
           # downloading 3 GB just to hash them.
           #
-          # These two are not checked equally hard, and that asymmetry is worth
-          # stating. ci-docker builds amd64, so a wrong amd64 value fails CI
-          # rather than users. Nothing in CI builds arm64 yet, so a wrong arm64
-          # value survives to the first person who builds on arm64 — where the
-          # Dockerfile's own `sha256sum -c` still refuses it. It fails closed
-          # and loudly; it just fails later, and on someone else's machine.
-          # Adding arm64 to ci-docker closes that.
+          # Both are checked by a real build: ci-docker builds amd64 and
+          # ci-docker-arm64 builds arm64, so a wrong value fails CI, where the
+          # Dockerfile's own `sha256sum -c` refuses it, rather than users.
           curl -fsSL -o "$RUNNER_TEMP/sha256sum.txt" \
             "https://github.com/ollama/ollama/releases/download/v${VERSION}/sha256sum.txt"
 

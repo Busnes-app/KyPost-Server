@@ -342,6 +342,7 @@ type Server struct {
 	suitePeople     suitePeopleCache
 	driveStatuses   sync.Map // user ID -> driveStatusEntry
 	aiDisabled      bool
+	aiOffReason     string
 	ssoLifecycle    *sso.LifecycleStore
 	ollamaMu        sync.Mutex
 	ollamaStatus    ollamaVersionStatus

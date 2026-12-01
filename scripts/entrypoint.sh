@@ -40,7 +40,7 @@ case "${KYPOST_DISABLE_AI_SORTING:-}" in
 			KYPOST_START_OLLAMA=true
 		else
 			KYPOST_START_OLLAMA=false
-			echo "this image has no bundled Ollama; set KYPOST_DISABLE_AI_SORTING=true, or point OLLAMA_BASE_URL at an external Ollama" >&2
+			echo "this image has no bundled Ollama, so AI sorting is off; point OLLAMA_BASE_URL at an external Ollama to turn it on" >&2
 		fi
 		;;
 	*)
