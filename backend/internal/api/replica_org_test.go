@@ -12,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -136,8 +137,7 @@ func TestTwoReplicasShareTheSendClock(t *testing.T) {
 }
 
 // Concurrent sends for different members on two replicas at the org ceiling
-// admit exactly the ceiling: every state.db write on PostgreSQL runs under
-// pgdialect's one writer lock, taken before AdmitOrgSend's statement reads.
+// admit exactly the ceiling: the org writer lock precedes the quota snapshot.
 func TestTwoReplicasOrgCeilingUnderConcurrency(t *testing.T) {
 	a, b, a1, a2, _ := orgReplicas(t)
 	ctx, now := context.Background(), time.Now()
@@ -165,5 +165,92 @@ func TestTwoReplicasOrgCeilingUnderConcurrency(t *testing.T) {
 	wg.Wait()
 	if admitted != 5 {
 		t.Fatalf("%d sends admitted at an org ceiling of 5", admitted)
+	}
+}
+
+func TestTwoReplicasSendWritersDoNotQueueAcrossOrgs(t *testing.T) {
+	a, b, a1, a2, b1 := orgReplicas(t)
+	ctx, now := t.Context(), time.Now()
+	db, err := dbbackend.Open(filepath.Join(a.stateDir, "state.db"), dbbackend.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SendOrg.Key(orgA)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO send_ledger (id,user_id,at,recipients) VALUES(?,?,?,1)`, "in-flight", a1, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	other, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := b.chargeSend(other, "org-b", b1, []string{"r@example.org"}, now); err != nil {
+		t.Fatalf("org B could not commit while org A wrote: %v", err)
+	}
+	same, cancelSame := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancelSame()
+	if _, err := b.chargeSend(same, "org-a", a2, []string{"r@example.org"}, now); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("same-org writer did not wait: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.chargeSend(ctx, "org-a", a2, []string{"r@example.org"}, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTwoReplicasSendCountsMembershipAtCharge(t *testing.T) {
+	a, b, _, a2, _ := orgReplicas(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	setOrg(t, a.tenancy, orgA, "active", true, `{"sendPerHour":1}`)
+	db, err := dbbackend.Open(filepath.Join(a.stateDir, "state.db"), dbbackend.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SendOrg.Key(orgA)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var holder int
+	if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&holder); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	result := make(chan error, 1)
+	go func() {
+		_, err := b.chargeSend(ctx, "waiting", a2, []string{"r@example.org"}, now)
+		result <- err
+	}()
+	for {
+		var waiting bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND ?=ANY(pg_blocking_pids(pid)))`, holder).Scan(&waiting); err != nil {
+			t.Fatalf("send never waited for its org: %v", err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-result:
+			t.Fatalf("send finished before the org writer: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err := tenancy.BindUser(ctx, a.tenancy, "new-member", orgA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO send_ledger (id,user_id,at,recipients) VALUES(?,?,?,1)`, "first", "new-member", now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, state.ErrSendQuota) {
+		t.Fatalf("send missed the new member's committed charge: %v", err)
 	}
 }

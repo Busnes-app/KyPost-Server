@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -60,6 +61,7 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 				return 0, err
 			}
 		}
+		org.OrgID = u.OrgID
 	}
 	q := config.MemberSendQuota(install, u.SendQuota, multi)
 	return a.Store.AdmitOrgSend(ctx, id, u.ID, len(recipients), q.MessagesPerHour, q.RecipientsPerDay, org, now.Unix())
@@ -72,14 +74,21 @@ func (a Admitter) orgLimit(ctx context.Context, u users.User) (state.OrgSendLimi
 	if err != nil {
 		return state.OrgSendLimit{}, err
 	}
-	members, err := tenancy.OrgUsers(ctx, a.Tenancy, u.OrgID)
-	if err != nil {
-		return state.OrgSendLimit{}, err
+	limit := state.OrgSendLimit{OrgID: u.OrgID, MessagesPerHour: DefaultOrgQuota.MessagesPerHour, RecipientsPerDay: DefaultOrgQuota.RecipientsPerDay}
+	if dbbackend.Postgres() {
+		if err := a.Tenancy.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&limit.MembershipSchema); err != nil {
+			return state.OrgSendLimit{}, err
+		}
+	} else {
+		members, err := tenancy.OrgUsers(ctx, a.Tenancy, u.OrgID)
+		if err != nil {
+			return state.OrgSendLimit{}, err
+		}
+		if !slices.Contains(members, u.ID) {
+			members = append(members, u.ID)
+		}
+		limit.Members = members
 	}
-	if !slices.Contains(members, u.ID) {
-		members = append(members, u.ID)
-	}
-	limit := state.OrgSendLimit{Members: members, MessagesPerHour: DefaultOrgQuota.MessagesPerHour, RecipientsPerDay: DefaultOrgQuota.RecipientsPerDay}
 	if q := o.Quotas.SendPerHour; q != nil {
 		limit.MessagesPerHour = int(min(*q, 1<<31-1))
 	}

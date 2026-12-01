@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"golang.org/x/sys/unix"
 )
 
@@ -47,7 +48,7 @@ expires_at = CASE WHEN security_windows.expires_at <= ` + now + ` THEN ` + now +
 RETURNING hits, expires_at, expires_at - ` + now
 	var hits, ms int64
 	w := window.Milliseconds()
-	if err := s.db.QueryRowContext(ctx, q, key, w, limit, w).Scan(&hits, &gen, &ms); err != nil {
+	if err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), q, key, w, limit, w).Scan(&hits, &gen, &ms); err != nil {
 		return 0, 0, false, err
 	}
 	return gen, time.Duration(ms) * time.Millisecond, hits <= int64(limit), nil
@@ -57,14 +58,14 @@ RETURNING hits, expires_at, expires_at - ` + now
 // that refused attempts holds limit+1; its refund leaves limit-1, so exactly one more is
 // admitted.
 func (s *Store) ReleaseAttempt(ctx context.Context, key string, limit int, gen int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE security_windows SET hits = CASE WHEN hits > ? THEN ? - 1 ELSE hits - 1 END
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE security_windows SET hits = CASE WHEN hits > ? THEN ? - 1 ELSE hits - 1 END
 WHERE key = ? AND expires_at = ? AND hits > 0`, limit, limit, key, gen)
 	return err
 }
 
 // ClearAttempts forgets key's window: a success clears its strikes.
 func (s *Store) ClearAttempts(ctx context.Context, key string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM security_windows WHERE key = ?`, key)
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM security_windows WHERE key = ?`, key)
 	return err
 }
 
@@ -97,7 +98,7 @@ func (s *Store) SpendChallenge(ctx context.Context, salt string, expiresMs int64
 		return false, errInvalidKey
 	}
 	var got string
-	err := s.db.QueryRowContext(ctx, `INSERT INTO spent_challenges (salt, expires_at) VALUES (?, ?)
+	err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO spent_challenges (salt, expires_at) VALUES (?, ?)
 ON CONFLICT (salt) DO UPDATE SET expires_at = excluded.expires_at WHERE spent_challenges.expires_at <= `+nowMillis()+`
 RETURNING salt`, salt, expiresMs).Scan(&got)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -114,7 +115,7 @@ func (s *Store) RecordReplay(ctx context.Context, id, attempt string, window tim
 	}
 	now := nowMillis()
 	var got string
-	err := s.db.QueryRowContext(ctx, `INSERT INTO replay_ids (id, attempt, expires_at) VALUES (?, ?, `+now+` + ?)
+	err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO replay_ids (id, attempt, expires_at) VALUES (?, ?, `+now+` + ?)
 ON CONFLICT (id) DO UPDATE SET expires_at = excluded.expires_at, attempt = excluded.attempt WHERE replay_ids.expires_at <= `+now+`
 RETURNING id`, id, attempt, window.Milliseconds()).Scan(&got)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -131,7 +132,7 @@ func (s *Store) TakeLease(ctx context.Context, key, holder string, window time.D
 	}
 	now := nowMillis()
 	var got string
-	err := s.db.QueryRowContext(ctx, `INSERT INTO replay_ids (id, attempt, expires_at) VALUES (?, ?, `+now+` + ?)
+	err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO replay_ids (id, attempt, expires_at) VALUES (?, ?, `+now+` + ?)
 ON CONFLICT (id) DO UPDATE SET expires_at = excluded.expires_at, attempt = excluded.attempt
 WHERE replay_ids.expires_at <= `+now+` OR replay_ids.attempt = excluded.attempt
 RETURNING id`, key, holder, window.Milliseconds()).Scan(&got)
@@ -165,7 +166,7 @@ func renewLease(ctx context.Context, e interface {
 // UndoReplay releases id only if attempt wrote its record: an attempt whose outcome is
 // unknown never releases an earlier request's record.
 func (s *Store) UndoReplay(ctx context.Context, id, attempt string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM replay_ids WHERE id = ? AND attempt = ?`, id, attempt)
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM replay_ids WHERE id = ? AND attempt = ?`, id, attempt)
 	return err
 }
 

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // SES bounce and complaint feedback, in the install-wide state.db (design:
@@ -102,7 +105,7 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID s
 	if err := s.SweepSES(ctx, now); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SESMessage.Key(messageID)), nil)
 	if err != nil {
 		return err
 	}
@@ -168,6 +171,11 @@ func drainSESPending(ctx context.Context, tx *sql.Tx, messageID, userID string, 
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	if len(held) > 0 {
+		if err := lockSESAccount(ctx, tx, userID); err != nil {
+			return err
+		}
+	}
 	for _, h := range held {
 		if _, err := recordSESEvent(ctx, tx, h.id, userID, messageID, h.kind, h.address, now); err != nil {
 			return err
@@ -183,7 +191,7 @@ func drainSESPending(ctx context.Context, tx *sql.Tx, messageID, userID string, 
 // applied to the owner (false). Check inside the write transaction: a mapping
 // may have been recorded since the caller's read.
 func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address string, now int64) (bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SESMessage.Key(messageID)), nil)
 	if err != nil {
 		return false, err
 	}
@@ -200,6 +208,9 @@ func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address s
 		}
 		return true, tx.Commit()
 	case err != nil:
+		return false, err
+	}
+	if err := lockSESAccount(ctx, tx, userID); err != nil {
 		return false, err
 	}
 	if _, err := recordSESEvent(ctx, tx, id, userID, messageID, kind, address, now); err != nil {
@@ -221,7 +232,7 @@ func (s *Store) SESMessageAccount(ctx context.Context, messageID string) (userID
 // for a new hard bounce, listed bounce or complaint suppresses address for the
 // account. A replayed id changes nothing, so it cannot restore a removed entry.
 func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind, address string, now int64) (bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SESAccount.Key(userID)), nil)
 	if err != nil {
 		return false, err
 	}
@@ -231,6 +242,13 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 		return false, err
 	}
 	return added, tx.Commit()
+}
+
+func lockSESAccount(ctx context.Context, tx *sql.Tx, userID string) error {
+	if !dbbackend.Postgres() {
+		return nil
+	}
+	return pgdialect.LockWriteKey(ctx, tx, pgdialect.SESAccount.Key(userID))
 }
 
 func recordSESEvent(ctx context.Context, tx *sql.Tx, id, userID, messageID, kind, address string, now int64) (bool, error) {
@@ -321,7 +339,7 @@ func (s *Store) evaluateScope(ctx context.Context, sc sesScope, now int64) (bool
 // rates were read (lifts is the lift count they were read under), so a lift
 // racing an evaluation is never undone by pre-lift totals.
 func (s *Store) pauseSES(ctx context.Context, key string, lifts, now int64, reason string) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO ses_pauses(user_id,paused,at,lifted_at,lifts,reason,lifted_by) VALUES(?,1,?,0,0,?,'')
+	res, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `INSERT INTO ses_pauses(user_id,paused,at,lifted_at,lifts,reason,lifted_by) VALUES(?,1,?,0,0,?,'')
 		ON CONFLICT(user_id) DO UPDATE SET paused=1, at=excluded.at, reason=excluded.reason
 		WHERE ses_pauses.paused=0 AND ses_pauses.lifts=?`, key, now, reason, lifts)
 	if err != nil {
@@ -403,7 +421,7 @@ func (s *Store) RemoveSuppression(ctx context.Context, userID, address string, s
 		q += ` AND reason<>'complaint'`
 	}
 	address = strings.ToLower(strings.TrimSpace(address))
-	res, err := s.db.ExecContext(ctx, q, userID, address)
+	res, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), q, userID, address)
 	if err != nil {
 		return err
 	}
@@ -411,7 +429,7 @@ func (s *Store) RemoveSuppression(ctx context.Context, userID, address string, s
 		return err
 	}
 	var complaint bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ses_suppressions WHERE user_id=? AND address=?)`, userID, address).Scan(&complaint); err != nil {
+	if err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `SELECT EXISTS(SELECT 1 FROM ses_suppressions WHERE user_id=? AND address=?)`, userID, address).Scan(&complaint); err != nil {
 		return err
 	}
 	if complaint {

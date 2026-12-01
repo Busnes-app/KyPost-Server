@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 const sesNow = int64(10_000_000)
@@ -294,7 +295,7 @@ func TestSESPostgresHoldWaitsForMappingWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SESMessage.Key("m")), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +307,12 @@ func TestSESPostgresHoldWaitsForMappingWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waiting, cancel := context.WithTimeout(ctx, 2*time.Second)
+	unrelated, done := context.WithTimeout(ctx, 2*time.Second)
+	defer done()
+	if held, err := other.HoldSESEvent(unrelated, "other-event", "other-message", SESHard, "b@example.org", sesNow); err != nil || !held {
+		t.Fatalf("unrelated feedback queued behind mapping: held=%v err=%v", held, err)
+	}
+	waiting, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	held, err := other.HoldSESEvent(waiting, "e", "m", SESHard, "a@example.org", sesNow)
 	cancel()
 	if held || !errors.Is(err, context.DeadlineExceeded) {

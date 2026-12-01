@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // Shared sessions for PostgreSQL replicas, in the global state.db. A session row is keyed by
@@ -33,7 +35,7 @@ type SessionFence struct {
 // insert share one write transaction, which serialises against RevokeUserSessions and
 // EndSSOSessions.
 func (s *Store) PutSession(ctx context.Context, tokenHash, userID, ssoSubject, data string, expiresMs int64, fence SessionFence) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SessionUser.Key(userID)), nil)
 	if err != nil {
 		return err
 	}
@@ -73,7 +75,7 @@ func (s *Store) Session(ctx context.Context, tokenHash string) (data string, ok 
 // UpdateSession rewrites a session's data if it still holds old and returns whether it did:
 // a compare-and-swap, so a one-time grant on the session is spent once across replicas.
 func (s *Store) UpdateSession(ctx context.Context, tokenHash, old, data string, expiresMs int64) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET data = ?, expires_at = ? WHERE token_hash = ? AND data = ?`, data, expiresMs, tokenHash, old)
+	res, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE sessions SET data = ?, expires_at = ? WHERE token_hash = ? AND data = ?`, data, expiresMs, tokenHash, old)
 	if err != nil {
 		return false, err
 	}
@@ -83,7 +85,7 @@ func (s *Store) UpdateSession(ctx context.Context, tokenHash, old, data string, 
 
 // DeleteSession ends one session.
 func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
 	return err
 }
 

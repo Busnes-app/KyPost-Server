@@ -18,6 +18,8 @@ non-prerelease version.
 
 ## Unreleased
 
+- PostgreSQL: unrelated hosted orgs no longer share an exclusive writer lock for send-quota checks. Session creation, SES feedback, and receiving settlement also use narrower locks; the shared buffer limits and global revocation and purge gates stay serialized.
+
 - Self-hosted SSO keeps the password form and manual sign-on link when KyIdentity has no suite email domains or its domain list is unavailable. Hosted sign-in still opens SSO directly.
 
 - On PostgreSQL account stores, retries wait for in-flight account writes before rechecking the last-active-admin rule. If the retry budget runs out, the API reports account update contention, not a credential verification backlog.

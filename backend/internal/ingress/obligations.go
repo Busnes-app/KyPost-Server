@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // Multi-mode import (receiving tier R8): a pending delivery is one obligation per bound
@@ -123,7 +125,7 @@ const (
 // returns the delivery's state. One writer transaction, so of two callers finishing the
 // last two obligations at once, one ends it and the other finds it ended.
 func (s *Store) Complete(ctx context.Context, gateway, id string, done map[string]Done) (string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.IngressDelivery.Key(gateway, id)), nil)
 	if err != nil {
 		return "", err
 	}
