@@ -18,6 +18,8 @@ non-prerelease version.
 
 ## Unreleased
 
+- Mobile sync: `GET /api/inbox?present=<id>,...` reports which of those messages are still in the mailbox. A phone could otherwise never learn that older mail it had paged in, or that newer mail pushed out of its sync window, was deleted or moved on the web.
+
 - PostgreSQL: unrelated hosted orgs no longer share an exclusive writer lock for send-quota checks. Session creation, SES feedback, and receiving settlement also use narrower locks; the shared buffer limits and global revocation and purge gates stay serialized.
 
 - Self-hosted SSO keeps the password form and manual sign-on link when KyIdentity has no suite email domains or its domain list is unavailable. Hosted sign-in still opens SSO directly.
