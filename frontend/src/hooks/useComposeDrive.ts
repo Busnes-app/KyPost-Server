@@ -20,6 +20,7 @@ import {
 } from "../api/kydrive";
 import { formatBytes, MAX_ATTACHMENT_BYTES, readFileAsAttachment } from "../app/compose";
 import type { ComposeAttachment } from "../app/types";
+import { APP_NAME, DRIVE_NAME } from "../brand";
 
 /** An upload to KyDrive, or (loaded undefined) a copy being fetched from it. */
 export type DriveUpload = { id: number; name: string; loaded?: number; size: number };
@@ -29,7 +30,7 @@ export type DriveOutside = { addresses: string[]; unverified: boolean; canAttach
 export type DriveGuestStepUp = { days: number; sendAt?: Date; snapshot: string };
 /** The draft's recipients and subject as one string, read fresh each call. */
 export type DraftKey = () => string;
-const CHANGED = "The message changed while KyPost was making the guest links. Check it and send again.";
+const CHANGED = `The message changed while ${APP_NAME} was making the guest links. Check it and send again.`;
 
 /** KyDrive in compose (docs/KYDRIVE.md "KyPost side"): offer, upload, link, and the send-time check. */
 export function useComposeDrive({
@@ -84,7 +85,7 @@ export function useComposeDrive({
     const at = q.getSelection()?.index ?? Math.max(0, q.getLength() - 1);
     const until = expires ? `link expires ${new Date(expires).toLocaleDateString()}` : "link does not expire";
     q.insertText(at, name, { link: url }, "user");
-    q.insertText(at + name.length, ` (${formatBytes(size)}, KyDrive, ${until})\n`, { link: false }, "user");
+    q.insertText(at + name.length, ` (${formatBytes(size)}, ${DRIVE_NAME}, ${until})\n`, { link: false }, "user");
   }
 
   /** Uploads one file and links it. A failure leaves the draft as it was. */
@@ -108,7 +109,7 @@ export function useComposeDrive({
       fileIds.current.set(link.url, saved.file_id);
       return true;
     } catch (e) {
-      if (!abort.signal.aborted && gen === generation.current) setError(`Upload to KyDrive failed: ${driveMessage(e)}`);
+      if (!abort.signal.aborted && gen === generation.current) setError(`Upload to ${DRIVE_NAME} failed: ${driveMessage(e)}`);
       return false;
     } finally {
       aborts.current.delete(id);
@@ -133,7 +134,7 @@ export function useComposeDrive({
     try {
       picked = await pickFromDrive(origin, mode);
     } catch (e) {
-      setError(toErrorMessage(e, "KyDrive could not be opened."));
+      setError(toErrorMessage(e, `${DRIVE_NAME} could not be opened.`));
       return;
     }
     if (gen !== generation.current) return;
@@ -158,7 +159,7 @@ export function useComposeDrive({
         total += a.size;
         setAttachments((current) => [...current, a]);
       } catch (e) {
-        if (!abort.signal.aborted && gen === generation.current) setError(`Copy from KyDrive failed: ${driveErrorCode(e) === "too_large" ? "the file is over the attachment limit; share a link instead." : driveMessage(e)}`);
+        if (!abort.signal.aborted && gen === generation.current) setError(`Copy from ${DRIVE_NAME} failed: ${driveErrorCode(e) === "too_large" ? "the file is over the attachment limit; share a link instead." : driveMessage(e)}`);
       } finally {
         aborts.current.delete(id);
         setDriveUploads((u) => u.filter((x) => x.id !== id));
@@ -322,16 +323,16 @@ export function useComposeDrive({
 }
 
 const driveMessages: Record<string, string> = {
-  too_large: "the file is larger than KyDrive accepts.",
-  quota: "your KyDrive is full.",
+  too_large: `the file is larger than ${DRIVE_NAME} accepts.`,
+  quota: `your ${DRIVE_NAME} is full.`,
   too_many_tickets: "too many uploads at once; wait for one to finish.",
-  sharing_off: "KyPost is not allowed to save to your KyDrive. Turn it on in KyDrive settings.",
-  kydrive_off: "KyDrive is not available for your account.",
-  bad_body: "KyDrive refused that file name.",
-  not_found: "that file is no longer in your KyDrive, or you cannot read it.",
-  guest_links_off: "KyDrive does not allow guest links for you now. Check KyDrive settings."
+  sharing_off: `${APP_NAME} is not allowed to save to your ${DRIVE_NAME}. Turn it on in ${DRIVE_NAME} settings.`,
+  kydrive_off: `${DRIVE_NAME} is not available for your account.`,
+  bad_body: `${DRIVE_NAME} refused that file name.`,
+  not_found: `that file is no longer in your ${DRIVE_NAME}, or you cannot read it.`,
+  guest_links_off: `${DRIVE_NAME} does not allow guest links for you now. Check ${DRIVE_NAME} settings.`
 };
 
 function driveMessage(e: unknown): string {
-  return driveMessages[driveErrorCode(e)] ?? toErrorMessage(e, "KyDrive could not be reached.");
+  return driveMessages[driveErrorCode(e)] ?? toErrorMessage(e, `${DRIVE_NAME} could not be reached.`);
 }

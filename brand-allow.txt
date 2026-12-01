@@ -1,0 +1,38 @@
+# Old Ky names that check-brand (frontend/src/ky-ui/check-brand.mjs, run by `npm test`) must
+# accept. Format: path-regex:line-regex  # reason. Display names come from ky-ui's brand.json
+# (frontend/src/brand.ts, backend/internal/brand); everything here is an identifier, a name of
+# the self-hosted Ky server, or a known follow-up.
+
+# Identifiers and data: renaming these breaks restores, clients or old mail.
+backend/internal/backup/backup.go:AppName = "KyPost"  # KyRecovery capsule identity, pinned per token (backup_test.go pins it)
+.*:X-KyPost-  # wire headers (X-KyPost-Mailbox, -User, -Incoming, -Envelope, -Classical-Recipients)
+.*:KYPOST_  # environment variables
+frontend/src/pages/read/invite.ts:PRODID:-//KyPost//  # iCalendar PRODID, a protocol identifier
+frontend/src/lib/pgpClient.ts:LEGACY_OUTER_PLACEHOLDER_SUBJECT = "\[Encrypted\] Email Sent by KyPost"  # outer subject of pre-rename mail, still recognised
+frontend/src/api/kydrive.ts:const LINK_NOTE = .*KyDrive\|  # drafts written before the rename carry "KyDrive" link notes
+backend/.*:\bKySignOn\b *(bool|\(\)|=|\{| \|\|)|\.KySignOn\b|SSOKySignOn|[a-z]KySignOn  # Go identifiers for the KySignOn-provider flag (json "kySignOn"), not text
+backend/internal/config/config.go:\bKyCalendar\b \*bool|\.KyCalendar\b  # config field (yaml kyCalendar)
+backend/internal/agentskill/agentskill.go:var KyPost \[\]byte  # Go identifier of the embedded agent skill
+backend/internal/api/mcp.go:agentskill\.KyPost  # Go identifier of the embedded agent skill
+frontend/src/settings/sections/KyCalendar.tsx:export function KyCalendar\(  # component identifier
+frontend/src/pages/settings/MailPanel.tsx:\{ KyCalendar \}|<KyCalendar />  # component identifier
+backend/internal/api/kymessage_handlers.go:KyMessagePeer = suitepair\.Peer\{ID: "kymessage", Name: "KyMessages"  # suite peer name shown to administrators (Ky server)
+
+# The self-hosted server and its repositories stay Ky.
+.*:KyPost-(Server|for-Android|for-Mac|for-Linux)\b  # repository names in release URLs and the admin update notice
+frontend/src/admin/sections/ApplicationRuntime.tsx:KyPost  # admin update notice names the server (in-flight PR #804-#806/#798, follow-up)
+
+# Operator and administrator copy about the self-hosted Ky server and its Ky peers.
+frontend/src/admin/sections/(EncryptionPolicy|KyCalendarStatus|KyDriveStatus|KyMessagesStatus|MailAddresses|MailDomain|SSOConfig)\.tsx:\b(KyPost|KyIdentity|KySignOn|KyDrive|KyCalendar|KyMessages)\b  # Server admin panel: names the self-hosted Ky servers and the KySignOn provider type
+frontend/src/pages/admin/ServerPanel.tsx:label: "Ky(Calendar|Drive|Messages)"  # Server admin tabs for the Ky peer servers
+frontend/src/settings/sections/KyCalendar.tsx:Server → KyCalendar  # points at the admin tab of that name
+backend/internal/(app|config|dbbackend|replica|state|tenancy|vol|sso|backup|ingress|kydrive|kycalendar|suitepair)/.*:.  # operator, CLI and admin-API text about the self-hosted server and its Ky peers
+backend/internal/api/(native_dkim_handlers|native_domain_handlers|native_provisioning_worker|native_recovery_handlers|native_relay_handlers|tenancy_restore|encryption_setup|mail_export)\.go:.  # administrator and proxy-operator text about the self-hosted server
+backend/internal/mailmsg/deliverability.go:KyPost (has no usable|does not evaluate|cannot observe)|not KyPost's key|signed by KyPost|matches KyPost's key  # admin DNS/DKIM check results about the server
+backend/internal/api/lifecycle.go:KyDrive upload and fetch budgets  # internal route-budget label
+backend/third_party/go-imap/idle.go:KyPost patch  # comment marking a vendored patch
+backend/internal/processor/kycalendar_forward.go:// KyCalendar.s tenancy design  # trailing code comment citing the peer spec
+
+# Follow-up: in-app server text that names a product, not yet routed through brand.
+backend/internal/api/(kydrive_handlers|kydrive_office|kycalendar_handlers|flag_tasks|kymessage_handlers|kymessage_status|kypulse_handlers|mcp|mcp_out_of_office|pgp_stepup|sso_stepup|sso_handlers|native_signon)\.go:.  # follow-up: Go error text and MCP agent text naming suite products
+backend/internal/(pgpmail/keypolicy|users/pgp_device_delivery)\.go:.  # follow-up: Go error text naming the app

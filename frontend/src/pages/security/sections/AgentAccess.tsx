@@ -12,6 +12,7 @@ import {
 } from "../../../api/agentTokens";
 import { useAuth } from "../../../auth";
 import { holdForSecret, releaseSecretHold } from "../../../lib/secretHold";
+import { ACCOUNT_NAME } from "../../../brand";
 
 const ORGANIZE_WARNING =
   "The agent can label, move and archive your mail and save drafts. Anyone who can email you or message the agent can try to make it do so.";
@@ -200,7 +201,7 @@ export function AgentAccess({ onRevealedTokenChange }: AgentAccessProps = {}) {
       ))}
       {scope === "mcp:organize" ? <p className="notice notice-warning">{ORGANIZE_WARNING}</p> : null}
       {ssoSession ? (
-        <p className="sec-muted">Creating a token and changing its access are confirmed with KySignOn.</p>
+        <p className="sec-muted">Creating a token and changing its access are confirmed with {ACCOUNT_NAME}.</p>
       ) : (
         <label className="sec-label">
           <span>Account password to create a token or change its access</span>

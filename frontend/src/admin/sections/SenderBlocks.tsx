@@ -6,6 +6,7 @@ import { blockReasons, readSenderBlockAdded, readSenderBlockRemoved, readSenderB
 import { withSSOStepUp } from "../../api/stepup";
 import { visible } from "../../lib/visibleText";
 import { localDateTimeValue } from "../../lib/localDateTime";
+import { ACCOUNT_NAME } from "../../brand";
 
 const time = (ms: number) => new Date(ms).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
 const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1);
@@ -209,7 +210,7 @@ function SenderBlocksForm() {
     {!blocks && <p>{error ? "Sender blocks unavailable. Reload this page before making changes." : "Loading sender blocks…"}</p>}
     <fieldset className="config-card config-grid" disabled={busy || !blocks}>
       <legend>Confirm each action</legend>
-      {ssoSession ? <p>Confirm each action with KySignOn.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
+      {ssoSession ? <p>Confirm each action with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
     </fieldset>
     <fieldset className="config-card config-grid" disabled={busy || !blocks}>
       <legend>Add a block</legend>

@@ -4,6 +4,7 @@ import { HttpError, postJSON, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { visible } from "../../lib/visibleText";
 import type { ImportStatus } from "./MailImport";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
 type RemoteFolder = { name: string; path: string[]; attributes: string[] };
 
@@ -87,7 +88,7 @@ export function MailImportAccount({ mailbox, ssoSession, disabled, onStarted }: 
   const canList = host.trim() !== "" && username.trim() !== "" && providerPassword !== "" && (ssoSession || token !== "" || accountPassword !== "");
   return <>
     {error && <p className="notice notice-error" role="alert">{error}</p>}
-    <p>KyPost's server signs in to your other mail provider and copies the folders you choose. The password is used only for this import: it is kept encrypted until the import starts, for 10 minutes at most, and never saved after that. Gmail, iCloud and Outlook usually need an app password, created in that account's security settings. Nothing is changed on the other account: folders are opened read-only, and messages keep their read and flagged state and their received date. Importing again skips the messages already there.</p>
+    <p>{APP_NAME}'s server signs in to your other mail provider and copies the folders you choose. The password is used only for this import: it is kept encrypted until the import starts, for 10 minutes at most, and never saved after that. Gmail, iCloud and Outlook usually need an app password, created in that account's security settings. Nothing is changed on the other account: folders are opened read-only, and messages keep their read and flagged state and their received date. Importing again skips the messages already there.</p>
     <fieldset className="config-card config-grid" disabled={busy || disabled}>
       <legend>Other mail account</legend>
       <label>Server<input aria-label="Server" placeholder="imap.example.com" autoComplete="off" value={host} onChange={edit(setHost)} /></label>
@@ -100,7 +101,7 @@ export function MailImportAccount({ mailbox, ssoSession, disabled, onStarted }: 
       <label>Port (993 for TLS, 143 for STARTTLS)<input aria-label="Port" inputMode="numeric" value={port} onChange={edit(setPort)} /></label>
       <label>Username<input aria-label="Username" autoComplete="off" value={username} onChange={edit(setUsername)} /></label>
       <label>Password or app password<input aria-label="Provider password" type="password" autoComplete="new-password" value={providerPassword} onChange={e => setProviderPassword(e.target.value)} /></label>
-      {!token && (ssoSession ? <p>You will confirm with KySignOn.</p> : <label>Account password<input type="password" autoComplete="current-password" value={accountPassword} onChange={e => setAccountPassword(e.target.value)} /></label>)}
+      {!token && (ssoSession ? <p>You will confirm with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={accountPassword} onChange={e => setAccountPassword(e.target.value)} /></label>)}
       <button className="button" disabled={!mailbox || !canList} onClick={() => void listFolders()}>List folders</button>
     </fieldset>
     {folders && <fieldset className="config-card config-grid" disabled={busy || disabled}>

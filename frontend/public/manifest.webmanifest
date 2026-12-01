@@ -1,6 +1,6 @@
 {
-  "name": "KyPost",
-  "short_name": "KyPost",
+  "name": "Zentri.me Mail",
+  "short_name": "Mail",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

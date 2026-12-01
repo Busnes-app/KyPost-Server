@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
@@ -76,7 +77,7 @@ func (s *Server) admitNativeSignOn(w http.ResponseWriter, claims *sso.SSOTokenCl
 		return nil, "", false // resolveSSOUser wrote the response
 	}
 	if !user.Active {
-		http.Error(w, "Access denied: your KyPost account is deactivated.", http.StatusForbidden)
+		http.Error(w, "Access denied: your "+brand.Name()+" account is deactivated.", http.StatusForbidden)
 		return nil, "", false
 	}
 	identity := sso.SessionIdentity{

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { selectedMailboxId, toErrorMessage } from "../api/client";
 import { cancelScheduled, listScheduled, type ScheduledMessage } from "../api/scheduled";
-import { OUTER_PLACEHOLDER_SUBJECT } from "../lib/pgpClient";
+import { isOuterPlaceholderSubject } from "../lib/pgpClient";
 
 const STATUS: Record<string, string> = {
   scheduled: "Waiting",
@@ -59,7 +59,7 @@ export function ScheduledPage() {
               <tr key={row.id}>
                 <td>{new Date(row.sendAt).toLocaleString()}</td>
                 <td>{row.to.join(", ")}</td>
-                <td>{row.subject === OUTER_PLACEHOLDER_SUBJECT ? "(encrypted)" : row.subject}</td>
+                <td>{isOuterPlaceholderSubject(row.subject) ? "(encrypted)" : row.subject}</td>
                 <td>
                   {STATUS[row.status] ?? row.status}
                   {row.delayed ? <div className="config-muted">Send delay</div> : null}

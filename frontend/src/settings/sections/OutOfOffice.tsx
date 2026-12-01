@@ -8,6 +8,7 @@ import {
   type RemoteMode
 } from "../../api/outOfOffice";
 import { localDateTimeValue } from "../../lib/localDateTime";
+import { CALENDAR_NAME } from "../../brand";
 
 const toInput = (iso: string) => (iso ? localDateTimeValue(new Date(iso)) : "");
 const fromInput = (value: string) => (value ? new Date(value).toISOString() : "");
@@ -57,7 +58,7 @@ export function OutOfOffice() {
     try {
       const saved = await putOutOfOffice({ ...settings, start: fromInput(start), end: fromInput(end), timeZone: browserZone() });
       load(saved);
-      setMessage(saved.calendarSync === "failed" ? "Automatic reply saved, but KyCalendar did not take it. Save again to retry." : "Automatic reply saved.");
+      setMessage(saved.calendarSync === "failed" ? `Automatic reply saved, but ${CALENDAR_NAME} did not take it. Save again to retry.` : "Automatic reply saved.");
     } catch (error: unknown) {
       setMessage(`Could not save your automatic reply: ${toErrorMessage(error, "unknown error")}`);
     } finally {
@@ -90,7 +91,7 @@ export function OutOfOffice() {
         <div className="signature-switches">
           <label className="config-checkbox">
             <input type="checkbox" checked={settings.calendarAway} onChange={(event) => update({ calendarAway: event.target.checked, calendarTentative: event.target.checked && settings.calendarTentative })} />
-            <span>Show me as away in KyCalendar (needs a start and an end)</span>
+            <span>Show me as away in {CALENDAR_NAME} (needs a start and an end)</span>
           </label>
           <label className="config-checkbox">
             <input type="checkbox" checked={settings.calendarTentative} disabled={!settings.calendarAway} onChange={(event) => update({ calendarTentative: event.target.checked })} />

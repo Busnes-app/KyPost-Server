@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } f
 import { HttpError, SessionExpiredError } from "../api/client";
 import { changeMailBlock, mailBlockMFAEnabled, mailBlockScopeNote, UnverifiedMailBlockChange, type MailActionProof, type MailBlockAction, type MailBlockSession } from "../api/mailBlocks";
 import { visible } from "../lib/visibleText";
+import { ACCOUNT_NAME } from "../brand";
 
 type MailActionDialogProps = {
   title: string;
@@ -141,7 +142,7 @@ export function MailActionDialog({ title, target, explanation, consentLabel, ses
             <div className="sec-actions">
               <button type="button" className="contacts-action" disabled={busy} autoFocus={kySignOn} onClick={dismiss}>{needsRefresh ? "Close" : "Cancel"}</button>
               {!needsRefresh && <button type="submit" disabled={busy || !ready}>
-                {busy ? "Confirming…" : kySignOn ? "Confirm with KySignOn" : title}
+                {busy ? "Confirming…" : kySignOn ? `Confirm with ${ACCOUNT_NAME}` : title}
               </button>}
             </div>
           </form>

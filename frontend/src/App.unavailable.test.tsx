@@ -3,7 +3,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
-// AC6: when the session lookup gets no answer, a 5xx or a 429, the shell says KyPost is
+// AC6: when the session lookup gets no answer, a 5xx or a 429, the shell says Zentri.me Mail is
 // unavailable and offers Try again, never the sign-in form; a real signed-out answer still
 // renders sign-in.
 
@@ -59,7 +59,7 @@ describe("App when KyPost is unavailable", () => {
         return {};
       });
       renderApp();
-      expect(await screen.findByText("KyPost is temporarily unavailable")).toBeTruthy();
+      expect(await screen.findByText("Zentri.me Mail is temporarily unavailable")).toBeTruthy();
       expect(screen.getByText(/You have not been signed out/)).toBeTruthy();
       expect(screen.queryByLabelText(/password/i)).toBeNull();
       expect(screen.queryByRole("button", { name: /sign in/i })).toBeNull();
@@ -82,10 +82,10 @@ describe("App when KyPost is unavailable", () => {
       return {};
     });
     renderApp();
-    await screen.findByText("KyPost is temporarily unavailable");
+    await screen.findByText("Zentri.me Mail is temporarily unavailable");
     down = false;
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-    await waitFor(() => expect(screen.queryByText("KyPost is temporarily unavailable")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Zentri.me Mail is temporarily unavailable")).toBeNull());
     expect(await screen.findByRole("button", { name: /sign in/i })).toBeTruthy();
   });
 
@@ -98,9 +98,9 @@ describe("App when KyPost is unavailable", () => {
       return new Promise((_, reject) => { fail = reject; });
     });
     renderApp();
-    await screen.findByText("KyPost is temporarily unavailable");
+    await screen.findByText("Zentri.me Mail is temporarily unavailable");
     // The sign-in page's brand and card, and an alert that does not re-announce the button.
-    expect(screen.getByRole("heading", { name: "KyPost" }).closest(".ky-auth-brand")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Zentri.me Mail" }).closest(".ky-auth-brand")).toBeTruthy();
     const alert = screen.getByRole("alert");
     expect(alert.closest(".ky-auth-card")).toBeTruthy();
     expect(alert.querySelector("button")).toBeNull();
@@ -125,7 +125,7 @@ describe("App when KyPost is unavailable", () => {
     });
     renderApp();
     expect(await screen.findByRole("button", { name: /sign in/i })).toBeTruthy();
-    expect(screen.queryByText("KyPost is temporarily unavailable")).toBeNull();
+    expect(screen.queryByText("Zentri.me Mail is temporarily unavailable")).toBeNull();
   });
 });
 

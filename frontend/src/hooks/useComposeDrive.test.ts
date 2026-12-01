@@ -67,7 +67,7 @@ it("offers KyDrive for an oversize pick only when it is available, and links the
   await act(() => view.result.current.drive.acceptDriveOffer());
   expect(api.ticket).toHaveBeenCalledWith("big.bin", 10);
   expect(quill.inserted[0]).toEqual(["big.bin", { link: "https://drive.example.com/l/#tok" }]);
-  expect(String(quill.inserted[1][0])).toMatch(/^ \(10 B, KyDrive, link expires .+\)\n$/);
+  expect(String(quill.inserted[1][0])).toMatch(/^ \(10 B, Zentri.me Drive, link expires .+\)\n$/);
   expect(view.result.current.drive.driveUploads).toEqual([]);
 
   api.status = { available: false };
@@ -83,7 +83,7 @@ it("leaves the draft as it was when an upload fails, and keeps the attachment", 
   await waitFor(() => expect(view.result.current.drive.driveStatus.available).toBe(true));
   api.upload.mockRejectedValueOnce(new Error("network down"));
   await act(() => view.result.current.drive.attachmentToDrive(0));
-  expect(setError).toHaveBeenCalledWith("Upload to KyDrive failed: network down");
+  expect(setError).toHaveBeenCalledWith("Upload to Zentri.me Drive failed: network down");
   expect(quill.inserted).toEqual([]);
   expect(view.result.current.attachments).toEqual([attachment]);
 
@@ -232,7 +232,7 @@ it("makes guest links at send time and says they expire", async () => {
   const a = quill.root.querySelector("a") as HTMLAnchorElement;
   expect(a.getAttribute("href")).toBe("https://drive.example.com/g/#guest");
   // The fake editor drops insertLink's note, so a new one is added (toGuestLinks's own test covers replacing it).
-  expect(a.nextSibling?.textContent).toMatch(/^ \(KyDrive guest link, expires .+\)$/);
+  expect(a.nextSibling?.textContent).toMatch(/^ \(Zentri.me Drive guest link, expires .+\)$/);
   expect(view.result.current.drive.driveOutside).toBeNull();
 });
 
@@ -294,7 +294,7 @@ it("never makes guest links for the next draft after compose is reset", async ()
 });
 
 it("sends nothing when the draft changes while guest links are made or the step-up runs", async () => {
-  // Recipients changed while KyDrive was making the link.
+  // Recipients changed while Zentri.me Drive was making the link.
   const { quill, setError, view } = await heldForOutsider();
   let made!: (l: { url: string; expires: string }) => void;
   api.link.mockImplementationOnce(() => new Promise((r) => { made = r; }));
@@ -339,7 +339,7 @@ it("links picked files, or attaches copies of them, from KyDrive's picker", asyn
   await act(() => view.result.current.drive.attachFromDrive("link"));
   expect(api.pick).toHaveBeenLastCalledWith("https://drive.example.com", "link");
   expect(quill.inserted[0]).toEqual(["plan.pdf", { link: "https://drive.example.com/l/#p" }]);
-  expect(String(quill.inserted[1][0])).toBe(" (2 KB, KyDrive, link does not expire)\n");
+  expect(String(quill.inserted[1][0])).toBe(" (2 KB, Zentri.me Drive, link does not expire)\n");
 
   api.pick.mockResolvedValueOnce([{ name: "a.pdf", size: 3, fileId: "f-a" }, { name: "huge.bin", size: 1 << 30, fileId: "f-h" }]);
   await act(() => view.result.current.drive.attachFromDrive("copy"));

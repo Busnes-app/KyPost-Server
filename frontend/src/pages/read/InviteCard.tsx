@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getBytes, postJSON } from "../../api/client";
 import type { AttachmentInfo } from "./types";
 import { answerByMail, answerThroughKyCalendar, parseInvite, partType, priorAnswer, recordAnswer, rsvpAttendee, rsvpMail, type Invite, type InviteEvent, type Partstat, type PriorAnswer } from "./invite";
+import { CALENDAR_NAME } from "../../brand";
 
 type Props = {
   attachment: AttachmentInfo;
@@ -93,7 +94,7 @@ export function InviteCard({ attachment, query, messageId, folder, sender, phish
     if (result.kind === "answered") {
       remember(partstat);
       setPhase("done");
-      setStatus("Answered through KyCalendar.");
+      setStatus(`Answered through ${CALENDAR_NAME}.`);
     } else if (result.kind === "off") {
       setNoEvent(result.noEvent === true);
       setPhase("confirm");
@@ -145,7 +146,7 @@ export function InviteCard({ attachment, query, messageId, folder, sender, phish
       {offersRsvp && phase === "confirm" ? (
         <div className="invite-card-actions">
           <p className="invite-card-note">
-            {noEvent ? "KyCalendar has no event for this invitation" : "KyCalendar is not in use for this mailbox"}, so your answer goes to {e.organizer} as an unencrypted, unsigned email.
+            {noEvent ? `${CALENDAR_NAME} has no event for this invitation` : `${CALENDAR_NAME} is not in use for this mailbox`}, so your answer goes to {e.organizer} as an unencrypted, unsigned email.
           </p>
           <button type="button" onClick={() => void sendByMail()}>Send answer</button>
           <button type="button" onClick={() => setPhase("idle")}>Cancel</button>

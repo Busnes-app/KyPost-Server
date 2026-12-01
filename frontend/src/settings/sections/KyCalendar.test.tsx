@@ -10,7 +10,7 @@ it("turns KyCalendar sending on", async () => {
     init?.method === "PUT" ? json({ available: true, enabled: true }) : json({ available: true, enabled: false }));
   vi.stubGlobal("fetch", fetchMock);
   render(<KyCalendar />);
-  const box = await screen.findByRole("checkbox", { name: /Let KyCalendar send invitations from this mailbox/ });
+  const box = await screen.findByRole("checkbox", { name: /Let Zentri.me Calendar send invitations from this mailbox/ });
   expect((box as HTMLInputElement).checked).toBe(false);
   fireEvent.click(box);
   await waitFor(() => expect((box as HTMLInputElement).checked).toBe(true));
@@ -22,6 +22,6 @@ it("turns KyCalendar sending on", async () => {
 it("says when invitation mail is not set up on the server", async () => {
   vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => json({ available: false, enabled: false })));
   render(<KyCalendar />);
-  expect(await screen.findByText("Invitation mail with KyCalendar is not connected on this server. Your administrator can see why under Server → KyCalendar. It lets KyCalendar send and receive meeting invitations through your mailbox; it does not sync your calendars.")).toBeTruthy();
+  expect(await screen.findByText("Invitation mail with Zentri.me Calendar is not connected on this server. Your administrator can see why under Server → KyCalendar. It lets Zentri.me Calendar send and receive meeting invitations through your mailbox; it does not sync your calendars.")).toBeTruthy();
   expect(screen.queryByRole("checkbox")).toBeNull();
 });

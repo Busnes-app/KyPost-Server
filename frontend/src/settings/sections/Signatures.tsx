@@ -10,6 +10,7 @@ import {
   type SignatureSettings
 } from "../../api/signatures";
 import { useMailboxes } from "../../app/mailboxes";
+import { APP_NAME } from "../../brand";
 
 // getRandomValues rather than randomUUID: the latter exists only in secure
 // contexts, and an operator may serve KyPost over plain HTTP on a LAN.
@@ -115,7 +116,7 @@ export function Signatures() {
     <div className="config-card signatures-settings">
       <h3>Signatures</h3>
       <p className="config-muted">
-        Plain text added below what you write. Saved to your account, so the KyPost apps on your other devices use the
+        Plain text added below what you write. Saved to your account, so the {APP_NAME} apps on your other devices use the
         same signatures.
       </p>
 

@@ -1,4 +1,5 @@
 import { deleteJSON, getJSON, HttpError, postJSON } from "./client";
+import { ACCOUNT_NAME } from "../brand";
 
 /**
  * Action-bound re-authentication for sessions signed in through KySignOn.
@@ -74,13 +75,13 @@ export async function confirmSSOAction(challenge: string, purpose?: string, scop
   body.className = "rules-help-body";
   const explanation = document.createElement("p");
   explanation.className = "contacts-muted";
-  explanation.textContent = "Sign in again with KySignOn to authorize only the action you just requested.";
+  explanation.textContent = `Sign in again with ${ACCOUNT_NAME} to authorize only the action you just requested.`;
   // Names what is being granted, so the confirmation never reads as a generic "an app wants access".
   const what = document.createElement("p");
   what.textContent = purpose ?? "";
   const proceed = document.createElement("button");
   proceed.type = "button";
-  proceed.textContent = "Continue to KySignOn";
+  proceed.textContent = `Continue to ${ACCOUNT_NAME}`;
   const cancel = document.createElement("button");
   cancel.type = "button";
   cancel.className = "contacts-action";
@@ -120,13 +121,13 @@ export async function confirmSSOAction(challenge: string, purpose?: string, scop
       proceed.onclick = () => {
         popup = window.open("about:blank", "_blank", "popup,width=600,height=750");
         if (!popup) {
-          reject(new Error("allow the KySignOn sign-in window to confirm this action"));
+          reject(new Error(`allow the ${ACCOUNT_NAME} sign-in window to confirm this action`));
           return;
         }
         // Detached: the sign-in window must not be able to reach this one.
         popup.opener = null;
         proceed.disabled = true;
-        explanation.textContent = "Complete the sign-in in the KySignOn window, then come back here; the action continues on its own. Cancel stops it.";
+        explanation.textContent = `Complete the sign-in in the ${ACCOUNT_NAME} window, then come back here; the action continues on its own. Cancel stops it.`;
         resolve();
       };
       dialog.showModal();

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { getJSON, toErrorMessage } from "../api/client";
 import { reauthenticate, reauthenticateWithSSO } from "../api/auth";
 import { useAuth } from "../auth";
+import { ACCOUNT_NAME } from "../brand";
 
 /**
  * Holds back a screen until the person at the keyboard re-proves the account
@@ -136,7 +137,7 @@ export function ReauthGate({ what, children }: Props) {
         <div className="sec-card">
           <p className="sec-muted">
             This page shows your key fingerprints and paired devices, and can hand out a backup of your private key.
-            Being signed in is not enough to see it — sign in again with KySignOn to continue.
+            Being signed in is not enough to see it — sign in again with {ACCOUNT_NAME} to continue.
           </p>
           {error ? (
             <p className="sec-verdict sec-verdict-risk" role="alert">
@@ -145,7 +146,7 @@ export function ReauthGate({ what, children }: Props) {
           ) : null}
           <div className="sec-actions">
             <button type="button" className="btn-primary" disabled={busy} onClick={() => void confirmWithSSO()}>
-              {busy ? "Confirming…" : "Confirm with KySignOn"}
+              {busy ? "Confirming…" : `Confirm with ${ACCOUNT_NAME}`}
             </button>
           </div>
         </div>

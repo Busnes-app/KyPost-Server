@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { saveAttachmentToDrive, driveErrorCode, type DriveSaved } from "../../api/kydrive";
 import { toErrorMessage } from "../../api/client";
+import { APP_NAME, DRIVE_NAME } from "../../brand";
 
 const refusals: Record<string, string> = {
-  too_large: "This file is larger than KyDrive accepts.",
-  quota: "Your KyDrive is full.",
-  sharing_off: "KyPost is not allowed to save to your KyDrive. Turn it on in KyDrive settings.",
-  kydrive_off: "KyDrive is not available for your account."
+  too_large: `This file is larger than ${DRIVE_NAME} accepts.`,
+  quota: `Your ${DRIVE_NAME} is full.`,
+  sharing_off: `${APP_NAME} is not allowed to save to your ${DRIVE_NAME}. Turn it on in ${DRIVE_NAME} settings.`,
+  kydrive_off: `${DRIVE_NAME} is not available for your account.`
 };
 
 /** "Save to KyDrive" for one received attachment; KyPost's server copies the part. */
@@ -16,8 +17,8 @@ export function SaveToDrive({ messageId, folder, index, name }: { messageId: str
   if (typeof state === "object") {
     return (
       <span className="email-attachment-drive" role="status">
-        Saved to KyDrive in {state.folder} as {state.name}.{" "}
-        {state.appUrl?.startsWith("https://") ? <a href={state.appUrl} target="_blank" rel="noopener noreferrer">Open KyDrive</a> : null}
+        Saved to {DRIVE_NAME} in {state.folder} as {state.name}.{" "}
+        {state.appUrl?.startsWith("https://") ? <a href={state.appUrl} target="_blank" rel="noopener noreferrer">Open {DRIVE_NAME}</a> : null}
       </span>
     );
   }
@@ -26,7 +27,7 @@ export function SaveToDrive({ messageId, folder, index, name }: { messageId: str
       <button
         type="button"
         className="btn-ghost"
-        aria-label={`Save ${name} to KyDrive`}
+        aria-label={`Save ${name} to ${DRIVE_NAME}`}
         disabled={state === "saving"}
         onClick={() => {
           setState("saving");
@@ -35,11 +36,11 @@ export function SaveToDrive({ messageId, folder, index, name }: { messageId: str
             .then(setState)
             .catch((e: unknown) => {
               setState("idle");
-              setError(refusals[driveErrorCode(e)] ?? toErrorMessage(e, "Could not save to KyDrive."));
+              setError(refusals[driveErrorCode(e)] ?? toErrorMessage(e, `Could not save to ${DRIVE_NAME}.`));
             });
         }}
       >
-        {state === "saving" ? "Saving to KyDrive…" : "Save to KyDrive"}
+        {state === "saving" ? `Saving to ${DRIVE_NAME}…` : `Save to ${DRIVE_NAME}`}
       </button>
       {error ? <span className="email-attachments-error" role="alert"> {error}</span> : null}
     </span>

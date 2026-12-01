@@ -51,6 +51,7 @@ import { listContacts, type Contact } from "../../../api/contacts";
 
 import { useAuth } from "../../../auth";
 import { lastRecoveryDrill, recordRecoveryDrill } from "../../../lib/recoveryDrill";
+import { ACCOUNT_NAME, APP_NAME } from "../../../brand";
 
 export type PreparedRecoveryBackup = { backup: RecoveryBackup; expectedRevision: number };
 
@@ -155,12 +156,12 @@ export function MailKeys({
   async function askNewPassphrase(): Promise<string | null> {
     if (!ssoSession) {
       // Only KySignOn can confirm a key change for an account with no password.
-      setPgpStatus("This account has no password. Sign in with KySignOn to set up email encryption.");
+      setPgpStatus(`This account has no password. Sign in with ${ACCOUNT_NAME} to set up email encryption.`);
       return null;
     }
     const first = await askPassword(
       `Choose an encryption passphrase of at least ${MIN_PASSPHRASE_LENGTH} characters.\n\n` +
-        "Your account signs in with KySignOn and has no password, so this passphrase encrypts your private key before it " +
+        `Your account signs in with ${ACCOUNT_NAME} and has no password, so this passphrase encrypts your private key before it ` +
         "leaves this browser. You will enter it to read or send encrypted mail. This server cannot recover it.",
       "Encryption passphrase"
     );
@@ -317,7 +318,7 @@ export function MailKeys({
         setPgpStatus("Configure your mail account first — the key needs your email address as its User ID.");
         return;
       }
-      const name = selfContact?.fn?.trim() || session.bootstrap?.displayName || "KyPost user";
+      const name = selfContact?.fn?.trim() || session.bootstrap?.displayName || `${APP_NAME} user`;
       const generated = await generateIdentity(name, addresses[0], addresses.slice(1));
       const wrapped = await wrapPrivateKey(generated.armoredPrivateKey, password);
       // The same password is the step-up credential: replacing an existing
@@ -872,7 +873,7 @@ export function MailKeys({
                     <h4>{passphraseMode ? "Change your encryption passphrase" : "Re-encrypt your key"}</h4>
                     <p className="sec-muted">
                       {passphraseMode
-                        ? `Enter the passphrase your key is encrypted under now, then the new one (at least ${MIN_PASSPHRASE_LENGTH} characters). KySignOn confirms the change.`
+                        ? `Enter the passphrase your key is encrypted under now, then the new one (at least ${MIN_PASSPHRASE_LENGTH} characters). ${ACCOUNT_NAME} confirms the change.`
                         : "If your key stopped opening with your current password, a past password change saved only half-way. Enter the password your key was last encrypted under, plus your current one, and it will be re-encrypted to match."}
                     </p>
                     <label>
@@ -1128,7 +1129,7 @@ export function MailKeys({
               <div className="sec-inline-form">
                 <h4>Store this recovery secret</h4>
                 <p className="sec-muted">
-                  The recovery copy is useless without this secret. KyPost does not store the secret. Keep it separately from the file. Anyone with both can decrypt your historical mail.
+                  The recovery copy is useless without this secret. {APP_NAME} does not store the secret. Keep it separately from the file. Anyone with both can decrypt your historical mail.
                 </p>
                 <p className="sec-fingerprint"><code>{recoverySecret}</code></p>
                 <div className="sec-actions">

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getJSON, toErrorMessage } from "../../api/client";
+import { CALENDAR_NAME } from "../../brand";
 
 type Status = { source?: string; connected: boolean; url?: string; reason?: string };
 
@@ -22,11 +23,11 @@ export function KyCalendarStatus() {
     {!status && !error && <p>Loading…</p>}
     {status?.connected && status.source === "kyidentity" && <>
       <p role="status">Connected via KyIdentity to {status.url}.</p>
-      <p>Invitation mail is on for every user who signs in through KyIdentity, unless they turn it off under Settings → Mail → KyCalendar.</p>
+      <p>Invitation mail is on for every user who signs in through KyIdentity, unless they turn it off under Settings → Mail → {CALENDAR_NAME}.</p>
     </>}
     {status?.connected && status.source !== "kyidentity" && <>
       <p role="status">Connected via environment settings to {status.url}.</p>
-      <p>KYPOST_KYCALENDAR_URL and KYPOST_KYCALENDAR_SECRET_FILE pair this server. Each user turns invitation mail on under Settings → Mail → KyCalendar.</p>
+      <p>KYPOST_KYCALENDAR_URL and KYPOST_KYCALENDAR_SECRET_FILE pair this server. Each user turns invitation mail on under Settings → Mail → {CALENDAR_NAME}.</p>
     </>}
     {status && !status.connected && <>
       <p role="status">Not connected{status.reason ? `: ${status.reason}` : ""}.</p>

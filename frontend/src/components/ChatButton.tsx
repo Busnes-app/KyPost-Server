@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { isChatPerson, openChat } from "../api/kymessage";
+import { CHAT_NAME } from "../brand";
 
 /**
  * "Chat" with the person at address on KyMessages (docs/KYMESSAGES.md).
@@ -27,7 +28,7 @@ export function ChatButton({ address, origin, onMessage, className = "btn-ghost"
       <button
         type="button"
         className={className}
-        title="Chat on KyMessages"
+        title={`Chat on ${CHAT_NAME}`}
         disabled={busy}
         onClick={() => {
           setBusy(true);

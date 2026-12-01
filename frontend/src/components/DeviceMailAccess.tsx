@@ -14,6 +14,7 @@ import {
   verifyEnrollmentCode,
   type EnrollmentFailure
 } from "../lib/deviceEnrollment";
+import { APP_NAME } from "../brand";
 
 /**
  * Whether a paired device can read encrypted mail — the browser half of device
@@ -160,7 +161,7 @@ export function DeviceMailPanel({
     const converted = pgpSessionState().bootstrap?.keyring != null;
     if (deviceEnvelopeVersion(converted, device.enrollmentEnvelopeVersions ?? []) === null) {
       return <div className="sec-inline-form">
-        <p>KyPost on this device is too old for encrypted-mail setup. Update KyPost on that device, start encryption setup on it again, then check here.</p>
+        <p>{APP_NAME} on this device is too old for encrypted-mail setup. Update {APP_NAME} on that device, start encryption setup on it again, then check here.</p>
         <button type="button" onClick={onClose}>Close</button>
       </div>;
     }
@@ -282,9 +283,9 @@ function EnrollPanel({
       // the code against the same key immediately before sealing.
       const version = deviceEnvelopeVersion(keyring != null, versions);
       if (bootstrap?.publicKeyV6 && (version !== 6 || !openpgp.includes("v6") || !openpgp.includes("rfc9980"))) {
-        throw new Error("Update KyPost on this device for post-quantum keys and X-Wing enrollment, then try again.");
+        throw new Error(`Update ${APP_NAME} on this device for post-quantum keys and X-Wing enrollment, then try again.`);
       }
-      if (version === null) throw new Error("KyPost on this device is too old for encrypted-mail setup. Update KyPost on that device, then try again.");
+      if (version === null) throw new Error(`${APP_NAME} on this device is too old for encrypted-mail setup. Update ${APP_NAME} on that device, then try again.`);
       const envelope = keyring && bootstrap
         ? await sealKeyringForDevice({
             publicKeyB64: publicKey, deviceId: device.deviceId, typedCode: code, raw: material,

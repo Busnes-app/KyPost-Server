@@ -3,6 +3,7 @@ import { isBlockValue, listMailBlocks, mailBlockScopeNote, type BlockTarget, typ
 import { useAuth } from "../../auth";
 import { MailBlockDialog } from "../../components/MailBlockDialog";
 import { visible } from "../../lib/visibleText";
+import { ACCOUNT_NAME } from "../../brand";
 
 type List = { state: "loading" | "unavailable" | "error" } | { state: "ready"; data: MailBlocks };
 
@@ -78,7 +79,7 @@ function SenderBlockSettings({ session }: { session: MailBlockSession }) {
             maxLength={320} value={value} required onChange={(event) => { setValue(event.target.value); setError(""); }} />
         </label>
         <button type="submit">Add block…</button>
-      </form> : <p>Sign in with KySignOn or an account password to change these blocks.</p>}
+      </form> : <p>Sign in with {ACCOUNT_NAME} or an account password to change these blocks.</p>}
       {error && <p role="alert" className="notice notice-error">{error}</p>}
       {list.data.blocks.length === 0 ? <p>No blocked senders.</p> : <ul className="mail-block-list">
         {list.data.blocks.map((block) => <li key={block.id}>

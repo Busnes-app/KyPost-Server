@@ -6,6 +6,7 @@ import { readQuarantine, readQuarantineChange, type QuarantinedDelivery } from "
 import { listUsers } from "../../api/users";
 import { withSSOStepUp } from "../../api/stepup";
 import { visible } from "../../lib/visibleText";
+import { ACCOUNT_NAME } from "../../brand";
 
 const PAGE = 100;
 const ownerChanged = "mailbox gone or owner changed; release will be refused";
@@ -169,7 +170,7 @@ function QuarantineForm() {
     {!deliveries && <p>{error ? "Quarantine unavailable. Reload this page before making changes." : "Loading quarantine…"}</p>}
     <fieldset className="config-card config-grid" disabled={busy || !deliveries}>
       <legend>Confirm each action</legend>
-      {ssoSession ? <p>Confirm each action with KySignOn.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
+      {ssoSession ? <p>Confirm each action with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
     </fieldset>
     <fieldset className="config-card config-grid" disabled={busy || !deliveries}>
       <legend>Quarantined mail</legend>

@@ -1,6 +1,7 @@
 import { useRef } from "react";
 import { useDialogOpen } from "../../hooks/useDialogOpen";
 import { flagDueChoices } from "../../lib/flag";
+import { CALENDAR_NAME } from "../../brand";
 
 type Props = {
   open: boolean;
@@ -35,7 +36,7 @@ export function FlagDialog({ open, busy, tasks, onFlag, onCancel }: Props) {
             <h3>When is it due?</h3>
           </div>
           <div className="rules-help-body">
-            {tasks ? <p className="sec-muted">Also adds a task in KyCalendar.</p> : null}
+            {tasks ? <p className="sec-muted">Also adds a task in {CALENDAR_NAME}.</p> : null}
             <div className="due-choices">
               {flagDueChoices(new Date()).map((choice) => (
                 <button key={choice.label} type="button" disabled={busy} onClick={() => onFlag(choice.due)}>

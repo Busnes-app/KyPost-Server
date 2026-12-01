@@ -130,7 +130,7 @@ describe("ContactsPage", () => {
     expect(buttons).toHaveLength(1);
     expect(fetchMock.mock.calls.filter(([url]) => url === "/api/kymessage/people")).toHaveLength(1);
     await userEvent.click(buttons[0]);
-    expect(await screen.findByText("This person isn't on KyMessages yet.")).toBeDefined();
+    expect(await screen.findByText("This person isn't on Zentri.me Chat yet.")).toBeDefined();
     expect(tab.close).toHaveBeenCalled();
   });
 });

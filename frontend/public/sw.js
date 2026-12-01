@@ -63,7 +63,7 @@ self.addEventListener("push", (event) => {
     }
   }
 
-  const title = typeof payload.title === "string" && payload.title.trim() ? payload.title : "KyPost";
+  const title = typeof payload.title === "string" && payload.title.trim() ? payload.title : "Zentri.me Mail";
   const body = typeof payload.body === "string" ? payload.body : "You have a new notification.";
   // Notification settings are a tab on Configuration. A push that names no url
   // is a push with nowhere better to go, so it lands there.

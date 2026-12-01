@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ScheduledPage } from "./ScheduledPage";
-import { OUTER_PLACEHOLDER_SUBJECT } from "../lib/pgpClient";
+import { LEGACY_OUTER_PLACEHOLDER_SUBJECT, OUTER_PLACEHOLDER_SUBJECT } from "../lib/pgpClient";
 
 const waiting = { id: "row-1", status: "scheduled", reason: "", sendAt: "2026-11-02T09:30:00Z", subject: "quarterly report", to: ["bob@example.com", "carol@example.com"] };
 const returned = { id: "row-2", status: "returned", reason: "your PGP keys changed; review it and send again", sendAt: "2026-11-03T10:00:00Z", subject: OUTER_PLACEHOLDER_SUBJECT, to: ["dave@example.com"] };
@@ -32,6 +32,17 @@ describe("ScheduledPage", () => {
     expect(second.textContent).toContain("Returned to Drafts");
     expect(second.textContent).toContain(returned.reason);
     expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+  });
+
+  it("hides the outer subject of both new and pre-rename encrypted sends", async () => {
+    expect(OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email sent by Zentri.me Mail");
+    list = [{ ...returned, id: "new", subject: OUTER_PLACEHOLDER_SUBJECT }, { ...returned, id: "old", subject: LEGACY_OUTER_PLACEHOLDER_SUBJECT, to: ["erin@example.com"] }];
+    render(<ScheduledPage />);
+    for (const to of ["dave@example.com", "erin@example.com"]) {
+      const row = (await screen.findByText(to)).closest("tr")!;
+      expect(row.textContent).toContain("(encrypted)");
+      expect(row.textContent).not.toContain("[Encrypted]");
+    }
   });
 
   it("cancels through the API and refreshes the list", async () => {

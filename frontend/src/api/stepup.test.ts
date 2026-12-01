@@ -84,7 +84,7 @@ describe("withSSOStepUp", () => {
     const run = vi.fn().mockRejectedValueOnce(refusal()).mockResolvedValueOnce("done");
     const pending = withSSOStepUp(run);
     const proceed = await vi.waitFor(() => {
-      const button = [...document.querySelectorAll("dialog button")].find((b) => b.textContent === "Continue to KySignOn");
+      const button = [...document.querySelectorAll("dialog button")].find((b) => b.textContent === "Continue to Zentri.me Account");
       if (!button) throw new Error("dialog not shown");
       return button as HTMLButtonElement;
     });
@@ -133,7 +133,7 @@ describe("confirmation polling", () => {
     const run = vi.fn().mockRejectedValueOnce(refusal()).mockResolvedValueOnce("done");
     const pending = withSSOStepUp(run);
     pending.catch(() => undefined);
-    (await button("Continue to KySignOn")).click();
+    (await button("Continue to Zentri.me Account")).click();
     await vi.waitFor(() => expect(getJSON).toHaveBeenCalled());
     // Wrapped: returning the promise itself would make `await started()` wait for it.
     return { pending };

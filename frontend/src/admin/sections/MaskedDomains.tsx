@@ -3,6 +3,7 @@ import { HttpError, getJSON, putJSON, toErrorMessage } from "../../api/client";
 import { readMailDomains } from "../../api/nativeMail";
 import { confirmedAdmin } from "../../api/users";
 import { useAuth } from "../../auth";
+import { ACCOUNT_NAME } from "../../brand";
 
 const ROUTE = "/api/admin/masked-domains";
 
@@ -76,7 +77,7 @@ export function MaskedDomains() {
       {error ? <p className="notice notice-error" role="alert">{error}</p> : null}
       <div className="field-group">
         {ssoSession ? (
-          <p className="muted">Saving asks you to confirm with KySignOn.</p>
+          <p className="muted">Saving asks you to confirm with {ACCOUNT_NAME}.</p>
         ) : (
           <>
             <label htmlFor="masked_confirm_password">Your account password</label>

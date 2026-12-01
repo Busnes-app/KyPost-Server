@@ -122,7 +122,7 @@ describe("ReauthGate", () => {
     expect(screen.queryByText("secret settings")).toBeNull();
     expect(getJSON).not.toHaveBeenCalled();
 
-    await userEvent.click(screen.getByRole("button", { name: "Confirm with KySignOn" }));
+    await userEvent.click(screen.getByRole("button", { name: "Confirm with Zentri.me Account" }));
     await waitFor(() => expect(screen.getByText("secret settings")).toBeTruthy());
     expect(reauthenticateWithSSO).toHaveBeenCalledOnce();
     expect(reauthenticate).not.toHaveBeenCalled();
@@ -137,7 +137,7 @@ describe("ReauthGate", () => {
         </ReauthGate>
       </AuthContext.Provider>
     );
-    await userEvent.click(screen.getByRole("button", { name: "Confirm with KySignOn" }));
+    await userEvent.click(screen.getByRole("button", { name: "Confirm with Zentri.me Account" }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("confirmation cancelled"));
     expect(screen.queryByText("secret settings")).toBeNull();
   });

@@ -14,6 +14,7 @@ import {
 import type { SendQuota } from "../../api/config";
 import { useAuth, type Role } from "../../auth";
 import { AssignMailbox } from "./AssignMailbox";
+import { ACCOUNT_NAME } from "../../brand";
 
 function formatJoined(value: string): string {
   const when = new Date(value);
@@ -243,7 +244,7 @@ export function Users() {
       <fieldset className="config-card config-grid">
         <legend>Confirm each change</legend>
         {ssoSession ? (
-          <p>Confirm each change with KySignOn.</p>
+          <p>Confirm each change with {ACCOUNT_NAME}.</p>
         ) : (
           <label>
             <div>Your account password</div>

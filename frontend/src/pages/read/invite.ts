@@ -4,6 +4,7 @@
 // sender-controlled bytes; the card renders the results as text only.
 import { HttpError } from "../../api/client";
 import type { AttachmentInfo } from "./types";
+import { CALENDAR_NAME } from "../../brand";
 
 export const MAX_INVITE_BYTES = 256 * 1024;
 const MAX_EVENTS = 50;
@@ -441,7 +442,7 @@ export async function answerThroughKyCalendar(
 ): Promise<CalendarAnswer> {
   try {
     const res = await post<{ outcome?: string }>("/api/calendar/rsvp", req);
-    return res.outcome === "answered" ? { kind: "answered" } : { kind: "idle", message: "KyCalendar did not confirm the answer; try again." };
+    return res.outcome === "answered" ? { kind: "answered" } : { kind: "idle", message: `${CALENDAR_NAME} did not confirm the answer; try again.` };
   } catch (e) {
     const code = codeOf(e);
     if (code === "kycalendar_off") return { kind: "off" };
@@ -449,7 +450,7 @@ export async function answerThroughKyCalendar(
     // encrypted): the organizer can still be answered by mail.
     if (code === "no_event") return { kind: "off", noEvent: true };
     if (code === "conflict") return { kind: "conflict", message: "The event changed since this invitation. Reload it and answer again." };
-    return { kind: "idle", message: errorOf(e, "KyCalendar could not be reached; try again.") };
+    return { kind: "idle", message: errorOf(e, `${CALENDAR_NAME} could not be reached; try again.`) };
   }
 }
 

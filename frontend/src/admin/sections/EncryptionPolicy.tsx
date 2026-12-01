@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { getJSON, putJSON, toErrorMessage } from "../../api/client";
 import { confirmedAdmin } from "../../api/users";
 import { useAuth } from "../../auth";
+import { ACCOUNT_NAME } from "../../brand";
 
 type KeyPolicy = "required" | "optional";
 type IncomingPolicy = "required" | "on" | "off";
@@ -128,7 +129,7 @@ export function EncryptionPolicy() {
 
       <div className="field-group">
         {ssoSession ? (
-          <p className="muted">Saving asks you to confirm with KySignOn.</p>
+          <p className="muted">Saving asks you to confirm with {ACCOUNT_NAME}.</p>
         ) : (
           <>
             <label htmlFor="policy_confirm_password">Your account password</label>

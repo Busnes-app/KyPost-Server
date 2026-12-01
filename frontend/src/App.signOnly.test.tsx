@@ -48,7 +48,7 @@ vi.mock("./lib/pgpClient", () => ({
   openSealedToSelf: async (t: string) => t,
   decryptMessage: vi.fn(),
   verifySignedMessage: vi.fn(),
-  OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email Sent by KyPost"
+  OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Zentri.me Mail"
 }));
 
 vi.mock("./components/PgpUnlockDialog", () => ({ PgpUnlockDialog: () => null }));

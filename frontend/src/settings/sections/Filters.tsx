@@ -24,6 +24,7 @@ import { readMailForwarding, type MailForwarding } from "../../api/mailForwardin
 import { useAuth } from "../../auth";
 import { visible } from "../../lib/visibleText";
 import { ACTION_TYPES, ruleActionsError } from "../../lib/ruleActions";
+import { APP_NAME } from "../../brand";
 
 const FIELD_OPTIONS = ["from", "to", "cc", "bcc", "subject", "body", "keyword", "header"] as const;
 const COMPARATOR_OPTIONS = ["contains", "is", "matches", "regex"] as const;
@@ -367,8 +368,8 @@ export function Filters() {
       <RulesHelpModal isOpen={helpOpen} onClose={() => setHelpOpen(false)} />
       {confirmation && session && <MailActionDialog title={confirmation.title} session={session}
         target={verified.map(({ address }) => address).join(", ") || "Your saved forwarding destinations"}
-        explanation="KyPost sends matching new mail, including attachments, before encrypting your KyPost copy. The destination mail service can read it. Rule redirects always keep a copy in KyPost and do not forward old mail."
-        consentLabel="I understand that redirected mail is not end-to-end encrypted by KyPost."
+        explanation={`${APP_NAME} sends matching new mail, including attachments, before encrypting your ${APP_NAME} copy. The destination mail service can read it. Rule redirects always keep a copy in ${APP_NAME} and do not forward old mail.`}
+        consentLabel={`I understand that redirected mail is not end-to-end encrypted by ${APP_NAME}.`}
         change={confirmation.write} refreshMessage={(error) => error instanceof BrowserSessionChanged ||
           (error instanceof HttpError && (error.status === 409 || error.status === 404)) ? "Reload filters and check the verified destinations before trying again." : undefined}
         onDismiss={(refresh) => { setConfirmation(null); if (refresh) void loadRules(); }}

@@ -60,7 +60,7 @@ describe("flag", () => {
     await user.click(await screen.findByLabelText("Select email Plans Mail"));
     await user.click(screen.getByRole("button", { name: "Flag" }));
     const dialog = screen.getByRole("dialog", { name: "Flag" });
-    expect(within(dialog).queryByText(/KyCalendar/)).toBeNull();
+    expect(within(dialog).queryByText(/Zentri.me Calendar/)).toBeNull();
     expect(within(dialog).getByRole("button", { name: /^Next week · \S+ \d+$/ })).toBeDefined();
     await user.click(within(dialog).getByRole("button", { name: "Tomorrow" }));
 
@@ -80,12 +80,12 @@ describe("flag", () => {
     await user.click(await screen.findByLabelText("Select email Plans Mail"));
     await user.click(screen.getByRole("button", { name: "Flag" }));
     // Linked: the dialog says what else happens.
-    await within(screen.getByRole("dialog", { name: "Flag" })).findByText("Also adds a task in KyCalendar.");
+    await within(screen.getByRole("dialog", { name: "Flag" })).findByText("Also adds a task in Zentri.me Calendar.");
     await user.click(within(screen.getByRole("dialog", { name: "Flag" })).getByRole("button", { name: "No date" }));
 
     await waitFor(() => expect(postJSON).toHaveBeenCalled());
     expect((postJSON.mock.calls[0][1] as { due?: string }).due).toBeUndefined();
-    expect(await screen.findByText(/KyCalendar could not make the task/)).toBeDefined();
+    expect(await screen.findByText(/Zentri.me Calendar could not make the task/)).toBeDefined();
     expect(screen.getByText("Flagged")).toBeDefined();
   });
 

@@ -4,6 +4,7 @@ import { useAuth } from "../../auth";
 import { credentialFields, deriveCredential } from "../../api/auth";
 import { getJSON, postJSON, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
 type Mailbox = { id: string; addresses: { address: string }[] };
 type Format = "mbox" | "eml-zip";
@@ -15,7 +16,7 @@ const exportURL = /^\/api\/export\/[0-9a-f]{64}$/;
 const refusals: Record<string, string> = {
   expired: "That download link expired or was already used. Start the export again.",
   busy: "Another export is still running. Retry in a moment.",
-  proxy: "The mbox download was refused: the reverse proxy in front of KyPost uses HTTP/1.0, where a cut-off download looks complete. Ask your administrator to set proxy_http_version 1.1 (nginx), or choose the EML zip format.",
+  proxy: `The mbox download was refused: the reverse proxy in front of ${APP_NAME} uses HTTP/1.0, where a cut-off download looks complete. Ask your administrator to set proxy_http_version 1.1 (nginx), or choose the EML zip format.`,
   unavailable: "The export could not start: the mailbox or folder is no longer available. Start the export again.",
 };
 
@@ -82,7 +83,7 @@ export function MailExport() {
       {retryURL && <> <button className="button secondary" onClick={() => window.location.assign(retryURL)}>Retry</button></>}
     </p>}
     {notice && <p className="notice" role="status">{notice}</p>}
-    {mailboxes.length === 0 ? <p>Export is available for mailboxes KyPost hosts. If your mail is with another provider, use that provider's export.</p> : <>
+    {mailboxes.length === 0 ? <p>Export is available for mailboxes {APP_NAME} hosts. If your mail is with another provider, use that provider's export.</p> : <>
       <p>Download a copy of your mail exactly as stored, to keep or to move to another mail app. Encrypted messages stay encrypted: you need your own key to read them. Flags and labels are not included.</p>
       <p className="notice notice-warning">The file holds your private mail. Store it somewhere safe and delete copies you no longer need.</p>
       <fieldset className="config-card config-grid" disabled={busy}>
@@ -100,7 +101,7 @@ export function MailExport() {
         </label>
         <label className="config-checkbox"><input type="radio" name="export-format" checked={format === "mbox"} onChange={() => setFormat("mbox")} /><span>One mbox file (Thunderbird and most mail apps)</span></label>
         <label className="config-checkbox"><input type="radio" name="export-format" checked={format === "eml-zip"} onChange={() => setFormat("eml-zip")} /><span>A zip of .eml files, one per message</span></label>
-        {ssoSession ? <p>You will confirm with KySignOn.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
+        {ssoSession ? <p>You will confirm with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
         <button className="button" disabled={!mailbox || (!ssoSession && !password)} onClick={() => void start()}>Export mail</button>
       </fieldset>
     </>}

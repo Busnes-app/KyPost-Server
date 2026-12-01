@@ -7,6 +7,7 @@ import { CaptchaWidget, type CaptchaProvider } from "../components/CaptchaWidget
 import { ChangePasswordForm } from "../components/ChangePasswordForm";
 import { ThemeSwitcher } from "../components/ThemeSwitcher";
 import { AppMark, LoginIcon } from "./read/icons";
+import { APP_NAME, TECHNOLOGY_LINE } from "../brand";
 
 // /api/auth/login's 401 body is always one of: "invalid credentials",
 // "captcha verification failed", "security check expired, please try
@@ -123,11 +124,11 @@ function SignInEntry(props: LoginPageProps) {
           return;
         }
       }
-      setError("KyPost could not check your sign-in method. Try again.");
+      setError(`${APP_NAME} could not check your sign-in method. Try again.`);
     } catch (cause) {
       setError(cause instanceof HttpError && cause.status === 429
         ? "Too many sign-in attempts. Wait a moment and try again."
-        : "KyPost could not check your sign-in method. Try again.");
+        : `${APP_NAME} could not check your sign-in method. Try again.`);
     } finally {
       setBusy(false);
     }
@@ -179,7 +180,7 @@ function SignInEntry(props: LoginPageProps) {
   if (hosted || (config.enabled && ssoError)) {
     return (
       <LoginFrame hosted={hosted}>
-        {ssoError ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of KyPost</h2>}
+        {ssoError ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of {APP_NAME}</h2>}
         {hosted ? (
           <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void continueWithSSO()}>
             {ssoError ? "Try again" : "Continue to sign in"}
@@ -461,7 +462,7 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
           <p className="auth-lede">
             {mfaMatchDigits
               ? "Tap this number on your paired device."
-              : "Open KyPost on your paired device to approve."}
+              : `Open ${APP_NAME} on your paired device to approve.`}
           </p>
         </header>
 
@@ -679,10 +680,11 @@ function LoginFrame({ children, hosted = false }: { children: ReactNode; hosted?
       <div className="ky-auth-body">
         <div className="ky-auth-brand">
           <AppMark size={56} />
-          <h1>KyPost</h1>
+          <h1>{APP_NAME}</h1>
           {!hosted ? <p>Your mail, on your own server.</p> : null}
         </div>
         <div className="ky-auth-card">{children}</div>
+        <p className="ky-auth-legal">{TECHNOLOGY_LINE}</p>
       </div>
     </main>
   );

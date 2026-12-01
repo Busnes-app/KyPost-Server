@@ -118,11 +118,11 @@ describe("Settings → Mail → Blocked senders", () => {
     render(view(signed));
     const add = await openAdd();
     expect(add.queryByLabelText("Account password")).toBeNull();
-    await userEvent.click(add.getByRole("button", { name: "Confirm with KySignOn" }));
+    await userEvent.click(add.getByRole("button", { name: "Confirm with Zentri.me Account" }));
     const confirm = within(await screen.findByRole("dialog", { name: "Confirm it is you" }));
     expect(confirm.getByText((text) => text.startsWith(`Block address: ${address}.`))).toBeDefined();
     expect(confirm.getByText(/one-message Cloudflare pilot and external IMAP are not affected/)).toBeDefined();
-    await userEvent.click(confirm.getByRole("button", { name: "Continue to KySignOn" }));
+    await userEvent.click(confirm.getByRole("button", { name: "Continue to Zentri.me Account" }));
     await screen.findByText("Sender block added.");
 
     const writes = mutations();
@@ -145,8 +145,8 @@ describe("Settings → Mail → Blocked senders", () => {
     });
     const { rerender } = render(view(signed));
     const add = await openAdd();
-    await userEvent.click(add.getByRole("button", { name: "Confirm with KySignOn" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Continue to KySignOn" }));
+    await userEvent.click(add.getByRole("button", { name: "Confirm with Zentri.me Account" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Continue to Zentri.me Account" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url === `${oidc}/${challenge}`)).toBe(true));
 
     rerender(view(bob));
@@ -181,9 +181,9 @@ describe("Settings → Mail → Blocked senders", () => {
     fetchMock.mockImplementation(async (_url, init) => requestMethod(init) === "GET" ? list() : Response.json({ block: { ...block, value: "wrong@example.test" } }, { status: 201 }));
     render(view(signed));
     const add = await openAdd();
-    await userEvent.click(add.getByRole("button", { name: "Confirm with KySignOn" }));
+    await userEvent.click(add.getByRole("button", { name: "Confirm with Zentri.me Account" }));
     expect((await add.findByRole("alert")).textContent).toContain("Could not verify whether the change was saved");
-    expect(add.queryByRole("button", { name: "Confirm with KySignOn" })).toBeNull();
+    expect(add.queryByRole("button", { name: "Confirm with Zentri.me Account" })).toBeNull();
     await userEvent.click(add.getByRole("button", { name: "Close" }));
     await screen.findByText("No blocked senders.");
     expect(mutations()).toHaveLength(1);

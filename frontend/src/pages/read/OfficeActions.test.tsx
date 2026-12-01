@@ -31,7 +31,7 @@ it("edits through save-attachment and opens the editor", async () => {
   const fetchMock = vi.fn<typeof fetch>(async () => json({ fileId: "f1", editUrl: "https://drive.example/editor.html?file=f1" }, 201));
   vi.stubGlobal("fetch", fetchMock);
   render(<OfficeActions messageId="5" folder="" index={0} name="plan.docx" origin="https://drive.example" />);
-  fireEvent.click(screen.getByRole("button", { name: "Edit plan.docx in KyDrive" }));
+  fireEvent.click(screen.getByRole("button", { name: "Edit plan.docx in Zentri.me Drive" }));
   await waitFor(() => expect(tab.location.replace).toHaveBeenCalledWith("https://drive.example/editor.html?file=f1"));
   expect(fetchMock.mock.calls[0][0]).toBe("/api/kydrive/save-attachment");
   expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ messageId: "5", mailbox: "", index: 0, edit: true });

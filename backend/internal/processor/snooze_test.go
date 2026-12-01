@@ -12,6 +12,7 @@ import (
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -158,7 +159,7 @@ func TestWakeSnoozedKeepsEncryptedMailOutOfPush(t *testing.T) {
 		t.Fatalf("notifications = %d, %v; want 1", len(queued), err)
 	}
 	n := queued[0]
-	if n.Title != "KyPost" || n.Body != "You have a new email." {
+	if n.Title != brand.Name() || n.Body != "You have a new email." {
 		t.Fatalf("encrypted wake push = %q / %q; want the generic text", n.Title, n.Body)
 	}
 	for k, v := range n.Data {

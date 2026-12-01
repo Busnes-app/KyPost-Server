@@ -3,6 +3,7 @@ import { toErrorMessage } from "../../api/client";
 import { generateDAVPassword, getDAVPasswordStatus, revokeDAVPassword, type DAVPasswordStatus } from "../../api/contacts";
 import { useAuth } from "../../auth";
 import { holdForSecret, releaseSecretHold } from "../../lib/secretHold";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
 type CardDavAccessProps = {
   // Optional: when a caller (ConfigPage) has a page-level status banner,
@@ -170,7 +171,7 @@ export function CardDavAccess({ setConfigStatus, onRevealedPasswordChange }: Car
     <div className="config-card">
       <h3>CardDAV Access</h3>
       <p className="config-muted">
-        Point a CardDAV-capable app (iOS/macOS Contacts, Nextcloud, Thunderbird, or the KyPost mobile app) at
+        Point a CardDAV-capable app (iOS/macOS Contacts, Nextcloud, Thunderbird, or the {APP_NAME} mobile app) at
         the address below using an app-specific password — never your account login password.
       </p>
       {davURL ? (
@@ -211,7 +212,7 @@ export function CardDavAccess({ setConfigStatus, onRevealedPasswordChange }: Car
         </div>
       ) : null}
       {ssoSession ? (
-        <p className="config-muted">Generating a password is confirmed with KyIdentity.</p>
+        <p className="config-muted">Generating a password is confirmed with {ACCOUNT_NAME}.</p>
       ) : (
         <label className="sec-label">
           <span>Account password to generate an app password</span>

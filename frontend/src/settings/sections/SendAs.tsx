@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { toErrorMessage } from "../../api/client";
 import { confirmSendAsAlias, createSendAsAlias, deleteSendAsAlias, listSendAsAliases, type SendAsAlias } from "../../api/sendas";
 import { formatWhen, sendAsStatusLabel, sendAsStatusTone } from "../../pages/config/settings";
+import { APP_NAME } from "../../brand";
 
 export function SendAs() {
   const [sendAsAliases, setSendAsAliases] = useState<SendAsAlias[]>([]);
@@ -94,7 +95,7 @@ export function SendAs() {
     <div className="config-card">
       <h3>Send-As Addresses</h3>
       <p className="config-muted">
-        Add a secondary email address you also control. KyPost sends a one-time code to that address, as that
+        Add a secondary email address you also control. {APP_NAME} sends a one-time code to that address, as that
         address, through your outgoing mail server. Enter the code here to use it as a From address. If the
         message also lands in this inbox signed by the address&apos;s domain, the address is proven to the
         domain as well and your key can be published for it over WKD.
@@ -143,7 +144,7 @@ export function SendAs() {
                     {alias.status === "failed"
                       ? " — this is your account address, checked automatically so your public key can be published for it." +
                         " Your key is not being published while this check is failing, which usually means your mail provider" +
-                        " does not DKIM-sign the mail you send. KyPost retries weekly."
+                        ` does not DKIM-sign the mail you send. ${APP_NAME} retries weekly.`
                       : " — your account address, checked automatically so your public key can be published for it."}
                   </span>
                 ) : null}

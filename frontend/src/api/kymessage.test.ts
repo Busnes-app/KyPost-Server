@@ -65,10 +65,10 @@ describe("openChat", () => {
 
   it("closes the tab and says why on a refusal or a link off Element's origin", async () => {
     for (const [answer, message] of [
-      [json({ error: "x", code: "no_target" }, 404), "This person isn't on KyMessages yet."],
-      [json({ error: "x", code: "kymessage_unavailable" }, 502), "Could not open KyMessages. Try again."],
-      [json({ url: "https://evil.example/#/user/@bob:example.com" }), "Could not open KyMessages. Try again."],
-      [json({ url: "javascript:alert(1)" }), "Could not open KyMessages. Try again."]
+      [json({ error: "x", code: "no_target" }, 404), "This person isn't on Zentri.me Chat yet."],
+      [json({ error: "x", code: "kymessage_unavailable" }, 502), "Could not open Zentri.me Chat. Try again."],
+      [json({ url: "https://evil.example/#/user/@bob:example.com" }), "Could not open Zentri.me Chat. Try again."],
+      [json({ url: "javascript:alert(1)" }), "Could not open Zentri.me Chat. Try again."]
     ] as const) {
       const tab = fakeTab();
       vi.spyOn(window, "open").mockReturnValue(tab as unknown as Window);
