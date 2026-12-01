@@ -673,6 +673,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Plants dummy secrets in a scratch copy and fails if any reach the
+      # build context through .dockerignore.
+      - name: build context excludes secrets
+        run: scripts/check-docker-context.sh Dockerfile backend frontend scripts
+
       - name: private data roots and real entrypoint
         run: python3 scripts/check-private-roots.py kypost-server:ci
 
