@@ -65,6 +65,8 @@ func (c *APIClient) applyToUIDs(ctx context.Context, uids []int, action, mailbox
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Both selection helpers use SELECT, not EXAMINE. Re-select the source
+	// read-write even when this connection previously examined it.
 	d, err := c.ensureConnectedLocked()
 	if err != nil {
 		return err
@@ -80,11 +82,11 @@ func (c *APIClient) applyToUIDs(ctx context.Context, uids []int, action, mailbox
 	set := uidSet(uids)
 	quoted := func(folder string) string { return `"` + goimap.AddSlashes.Replace(folder) + `"` }
 	move := func(set, folder string) error {
-		_, err := d.Exec("UID MOVE "+set+" "+quoted(folder), true, goimap.RetryCount, nil)
+		_, err := d.Exec("UID MOVE "+set+" "+quoted(folder), false, goimap.RetryCount, nil)
 		return err
 	}
 	store := func(flags string) error {
-		_, err := d.Exec("UID STORE "+set+" "+flags, true, goimap.RetryCount, nil)
+		_, err := d.Exec("UID STORE "+set+" "+flags, false, goimap.RetryCount, nil)
 		return err
 	}
 	// moveToSpecial routes to the folder the SERVER says serves this purpose

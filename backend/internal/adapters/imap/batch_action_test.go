@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -38,7 +39,32 @@ func TestApplyInboxActionsOneCommandPerSet(t *testing.T) {
 			server := newFakeIMAPServer(t, "/", true, []fakeFolder{
 				{name: "INBOX"}, {name: "Trash", attrs: `\Trash`}, {name: "Junk", attrs: `\Junk`}, {name: "Archive", attrs: `\Archive`},
 			})
+			// Start read-only and let the server reject writes until the client
+			// sends SELECT. Exec's buildResponse flag cannot change selection.
+			var readOnly atomic.Bool
+			server.commandHook = func(tag, command string) (string, bool) {
+				switch firstWord(command) {
+				case "EXAMINE":
+					readOnly.Store(true)
+					return strings.Replace(server.respond(tag, command), "[READ-WRITE]", "[READ-ONLY]", 1), true
+				case "SELECT":
+					readOnly.Store(false)
+				case "UID":
+					if readOnly.Load() && !strings.HasPrefix(command, "UID FETCH ") {
+						return tag + " NO [READ-ONLY] Select the mailbox read-write first\r\n", true
+					}
+				}
+				return "", false
+			}
 			client := server.client("INBOX")
+			d, err := client.ensureConnectedLocked()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.ExamineFolder(tc.mailbox); err != nil {
+				t.Fatal(err)
+			}
+			before := len(server.commandsMatching("SELECT"))
 			for i, err := range client.ApplyInboxActions(context.Background(), ids, tc.action, tc.mailbox, "") {
 				if err != nil {
 					t.Fatalf("id %s: %v", ids[i], err)
@@ -47,7 +73,7 @@ func TestApplyInboxActionsOneCommandPerSet(t *testing.T) {
 			if got := server.commandsMatching("UID"); strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
 				t.Fatalf("UID commands:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(tc.want, "\n"))
 			}
-			if selects := len(server.commandsMatching("SELECT")); selects > 2 {
+			if selects := len(server.commandsMatching("SELECT")) - before; selects < 1 || selects > 2 {
 				t.Fatalf("%d SELECTs for one batch", selects)
 			}
 		})
