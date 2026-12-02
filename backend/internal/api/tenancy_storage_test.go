@@ -278,7 +278,11 @@ func TestOrgStoragePool(t *testing.T) {
 // orgUsageNow is org's usage as the write check computes it.
 func orgUsageNow(t *testing.T, srv *Server, org string) int64 {
 	t.Helper()
-	n, err := srv.orgUsage(context.Background(), org, func(string) (int64, error) { return 0, nil })
+	ids, err := tenancy.OrgUsers(t.Context(), srv.tenancy, org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := srv.orgUsage(ids, func(string) (int64, error) { return 0, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/netallow"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // followInterval is how often a PostgreSQL replica re-reads what another replica may have
@@ -27,29 +28,37 @@ func (s *Server) StartConfigFollower(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		s.followConfig()
+		s.followConfigContext(ctx)
 		s.followExemptNetworks()
 	}
 }
 
-// followConfig reloads config.yaml when its size, modification time or inode changed since
-// this process last read or wrote it. Values Run derives at start (timezone, label allowlist)
-// and the server-owned VAPID material are carried over.
-func (s *Server) followConfig() {
-	stamp := fileIdentityOf(s.configPath)
+func (s *Server) followConfig() { s.followConfigContext(context.Background()) }
+
+// Config reads the body only on a new table revision or file identity. Values
+// derived at startup and the server-owned VAPID material are carried over.
+func (s *Server) followConfigContext(ctx context.Context) {
 	s.cfgMu.RLock()
-	same := stamp == s.cfgStamp
+	previous := s.cfgStamp
 	s.cfgMu.RUnlock()
-	if same || !stamp.ok {
+	rev, table, err := vol.OpenDocument(s.configPath).TableRevision(ctx)
+	stamp := fileIdentity{revision: rev, ok: err == nil}
+	if !table {
+		stamp = fileIdentityOf(s.configPath)
+	}
+	if stamp == previous || !stamp.ok {
 		return
 	}
-	next, err := config.Load(s.configPath)
+	next, err := config.LoadContext(ctx, s.configPath)
 	if err != nil {
 		s.logger.Error("config.yaml changed but could not be read; keeping the settings in use", "error", err.Error())
 		return
 	}
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+	if s.cfgStamp != previous {
+		return
+	}
 	if next.Timezone == "" {
 		next.Timezone = s.cfg.Timezone
 	}

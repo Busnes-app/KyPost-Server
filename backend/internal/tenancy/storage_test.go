@@ -325,6 +325,52 @@ func TestOverrunMarks(t *testing.T) {
 	}
 }
 
+func TestStorageReportSnapshotRefreshesMembershipAndPreservesReservations(t *testing.T) {
+	g := openCache(t)
+	ctx, db := t.Context(), g.DB
+	now := time.Now()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, status := range map[string]string{orgOne: "active", orgTwo: "suspended", staffA: "active", "1a2b3c4d-0000-4000-8000-00000000000c": "deleted"} {
+		check(ApplyOrg(ctx, db, suitedir.Org{ID: id, Status: status, Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`)}, now))
+	}
+	check(BindUser(ctx, db, "removed", orgOne))
+	seq, _, err := NextStorageSeq(ctx, db, orgOne)
+	check(err)
+	grant := Grant{Ceiling: 100, Expires: now.Add(time.Minute)}
+	check(SetGrant(ctx, db, orgOne, seq, grant))
+	reserve := func(bytes int64) {
+		t.Helper()
+		if ok, err := ReserveStorage(ctx, db, orgOne, bytes, now); !ok || err != nil {
+			t.Fatalf("reserve %d: %v %v", bytes, ok, err)
+		}
+	}
+	reserve(10)
+	read := func(user string, watermark int64) {
+		t.Helper()
+		snapshot, err := StorageReportOrgs(ctx, db, staffA)
+		check(err)
+		if len(snapshot) != 2 || snapshot[0].ID != orgOne || len(snapshot[0].UserIDs) != 1 || snapshot[0].UserIDs[0] != user || snapshot[0].Admitted != watermark || snapshot[1].ID != orgTwo || len(snapshot[1].UserIDs) != 0 {
+			t.Fatalf("snapshot = %+v, want member %q and watermark %d, plus the empty org", snapshot, user, watermark)
+		}
+	}
+	read("removed", 10)
+	check(RemoveUserOrgs(ctx, db, []string{"removed"}))
+	check(BindUser(ctx, db, "added", orgOne))
+	reserve(20)
+	grant.Admitted = 10 // The first snapshot did not include the new member or its reservation.
+	check(SetGrant(ctx, db, orgOne, seq, grant))
+	got, err := StorageGrant(ctx, db, orgOne)
+	if err != nil || got.Used != 20 {
+		t.Fatalf("report erased a new member's reservation: %+v %v", got, err)
+	}
+	read("added", 30)
+}
+
 // Reservations serialize per org, and a report answer never erases growth admitted
 // while it measured usage or waited for KyIdentity. Failed writes stay conservative.
 func TestStorageReservationsSurviveReport(t *testing.T) {

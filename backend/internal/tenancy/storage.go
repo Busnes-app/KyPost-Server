@@ -265,22 +265,41 @@ func ReserveMail(ctx context.Context, db *sql.DB, reservations []MailReservation
 	return answer, tx.Commit()
 }
 
-// ReportableOrgs lists the cached orgs KyPost reports for: every one not deleted.
-func ReportableOrgs(ctx context.Context, db *sql.DB) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id FROM orgs WHERE status <> 'deleted' ORDER BY id`)
+// StorageReportOrg holds one report's membership and pre-scan reservation watermark.
+// It is not an authorization cache.
+type StorageReportOrg struct {
+	ID       string
+	UserIDs  []string
+	Admitted int64
+}
+
+// StorageReportOrgs reads the membership and watermark in the same snapshot.
+// Writes that reserve bytes after this read must remain charged by SetGrant,
+// even when their account was only bound after the snapshot.
+func StorageReportOrgs(ctx context.Context, db *sql.DB, staff string) ([]StorageReportOrg, error) {
+	rows, err := db.QueryContext(ctx, `SELECT o.id, u.user_id, COALESCE(g.admitted_bytes, 0)
+FROM orgs o LEFT JOIN user_orgs u ON u.org_id = o.id LEFT JOIN org_storage g ON g.org_id = o.id
+WHERE o.status <> 'deleted' AND o.id <> ? ORDER BY o.id, u.user_id`, staff)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []string
+	var orgs []StorageReportOrg
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var org StorageReportOrg
+		var user sql.NullString
+		if err := rows.Scan(&org.ID, &user, &org.Admitted); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		if len(orgs) == 0 || orgs[len(orgs)-1].ID != org.ID {
+			orgs = append(orgs, org)
+		}
+		if user.Valid {
+			last := &orgs[len(orgs)-1]
+			last.UserIDs = append(last.UserIDs, user.String)
+		}
 	}
-	return ids, rows.Err()
+	return orgs, rows.Err()
 }
 
 // StorageReport is one org's entry in a report.

@@ -199,6 +199,21 @@ func (s *Store) InterruptScheduledSends(ctx context.Context, live func(ctx conte
 
 const ScheduledInterrupted = "the server stopped while sending; check with your recipients before sending again"
 
+// ScheduledWake reads the next eligible time and whether recovery may be needed
+// in one read. Claims still check the clock and status atomically when due.
+func (s *Store) ScheduledWake(ctx context.Context, ordinary time.Time) (now int64, due sql.NullInt64, inFlight bool, err error) {
+	clock := "?"
+	args := []any{ordinary.Unix()}
+	if s.scheduledTableMode() {
+		clock, args = "unixepoch()", nil
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT `+clock+`,
+		(SELECT min(CASE WHEN status='returning' OR next_attempt > send_at THEN next_attempt ELSE send_at END)
+		 FROM scheduled_sends WHERE status IN ('scheduled','returning')),
+		EXISTS(SELECT 1 FROM scheduled_sends WHERE status IN ('sending','drafting'))`, args...).Scan(&now, &due, &inFlight)
+	return
+}
+
 // HasScheduledWork reports whether any row is waiting to send or to return.
 func (s *Store) HasScheduledWork(ctx context.Context) (bool, error) {
 	var pending bool

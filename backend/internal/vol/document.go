@@ -245,6 +245,20 @@ func (d *Document) Version() (revision int64, table bool, err error) {
 	return d.revision, true, err
 }
 
+// TableRevision checks for changes without reading the body or granting access to it.
+// Callers must still use Read to load and validate changed content.
+func (d *Document) TableRevision(ctx context.Context) (revision int64, table bool, err error) {
+	t, ok := d.volume.(*Table)
+	if !ok {
+		return d.Version()
+	}
+	if err := CheckPath(d.path); err != nil {
+		return 0, true, err
+	}
+	err = t.db.QueryRowContext(ctx, `SELECT revision FROM documents WHERE root = ? AND path = ?`, t.root, d.path).Scan(&revision)
+	return revision, true, err
+}
+
 // Update runs a store's complete read-modify-write callback, retrying a stale CAS.
 // Existing file stores retain their original inter-process lock.
 func (d *Document) Update(operation func() error) error {
