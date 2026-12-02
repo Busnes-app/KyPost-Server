@@ -31,6 +31,9 @@ func TestHostedMXWire(t *testing.T) {
 		t.Fatalf("cannot use unqualified Maddy: %v", err)
 	}
 	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cert, key, leaf := receivingTestCertificate(t, root)
 	check := filepath.Join(root, "check")
 	// The stand-in only acknowledges complete input and checks the forwarded peer.
