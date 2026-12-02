@@ -62,7 +62,7 @@ import type { InboxDeltaResponse } from "./read/inboxDelta";
 import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
-import { applyInboxDelta, messageIDsIn, withoutMessages } from "./read/inboxDelta";
+import { applyInboxDelta, messageIDsIn, withRestored, withoutMessages } from "./read/inboxDelta";
 import { formatBytes, formatTimestamp, formatInboxListTime, formatReaderTime, formatUpdatedLabel, senderName } from "./read/format";
 import {
   ensureSubjectPrefix,
@@ -1040,11 +1040,15 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       const message = toErrorMessage(e, "failed to apply inbox action");
       if (removes) {
         // A refused request moved nothing; a partial one names what it kept.
+        // Into the list as it is now, so rows loaded meanwhile survive.
         const back = new Set(failed.length > 0 ? failed : messageIds);
-        const done = messageIds.filter((id) => !back.has(id));
-        setByTab(withoutMessages(prior.byTab, done));
-        setSearchResults(prior.search.filter((item) => !done.includes(item.messageId)));
-        setSelectedMessageIds(prior.selection.filter((id) => !done.includes(id)));
+        setByTab((current) =>
+          Object.fromEntries(
+            [...new Set([...Object.keys(prior.byTab), ...Object.keys(current)])].map((tab) => [tab, withRestored(current[tab] ?? [], prior.byTab[tab] ?? [], back)])
+          )
+        );
+        setSearchResults((current) => withRestored(current, prior.search, back));
+        setSelectedMessageIds((current) => [...current, ...prior.selection.filter((id) => back.has(id) && !current.includes(id))]);
         const count = back.size === 1 ? "1 message" : `${back.size} messages`;
         const verb = { delete: "deleted", archive: "archived", spam: "moved to Spam" }[action as string] ?? "snoozed";
         setActionError(`${count} could not be ${verb} and ${back.size === 1 ? "is" : "are"} back in the list: ${message}`);

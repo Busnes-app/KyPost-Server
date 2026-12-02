@@ -83,3 +83,12 @@ export function withoutMessages(
   });
   return next;
 }
+
+// withRestored puts the named rows from `before` back into the list as it is
+// now: they keep their old place, and rows that arrived in between stay.
+export function withRestored(current: InboxEmail[], before: InboxEmail[], ids: Set<string>): InboxEmail[] {
+  const now = new Map(current.map((item) => [item.messageId, item]));
+  const kept = before.flatMap((item) => now.get(item.messageId) ?? (ids.has(item.messageId) ? [item] : []));
+  const seen = new Set(kept.map((item) => item.messageId));
+  return [...kept, ...current.filter((item) => !seen.has(item.messageId))];
+}
