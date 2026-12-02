@@ -7,6 +7,7 @@ const icon = (d: string) => () => (
   </svg>
 );
 
+export const LockIcon = icon("M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4");
 export const TrashIcon = icon("M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6");
 export const ArchiveIcon = icon("M3 4h18v5H3zM5 9v11h14V9M10 13h4");
 export const WarningIcon = icon("M12 3 2 21h20L12 3zM12 10v5M12 18h.01");

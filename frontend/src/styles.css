@@ -5442,6 +5442,27 @@ html:root:not([data-theme]):not([data-ky-theme]) {
 .suite-action-menu .inbox-action-text { display: inline; }
 .email-reader-details > summary { cursor: pointer; padding-block: 8px; font-size: var(--ky-type-meta); color: var(--ink); }
 
+.email-reader-protection {
+  color: var(--ink);
+  font-size: var(--ky-type-meta);
+}
+
+.email-reader-protection > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--ky-space-2);
+  width: fit-content;
+  min-height: var(--ky-control-size);
+  padding-inline: var(--ky-space-1);
+  cursor: pointer;
+}
+
+.email-reader-protection > summary:hover span { text-decoration: underline; }
+.email-reader-protection > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.email-reader-protection .nav-chevron { transition: none; }
+.email-reader-protection[open] > summary .nav-chevron { transform: rotate(90deg); }
+.email-reader-protection > p { max-width: 65ch; margin: 0 0 var(--ky-space-2); }
+
 .email-reader-details .email-keyword-editor { margin-top: 12px; }
 .email-reader-raw { font-family: var(--mono); }
 .inbox-selected-count { white-space: nowrap; font-size: var(--ky-type-meta); color: var(--ink); }

@@ -364,7 +364,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   mail and are unchanged. The seal (`processor.IncomingSeal`) resolves the owner's
   account by its frozen issuer and subject and encrypts with
   `pgpmail.EncryptStoredMIME`: the complete original message inside, a placeholder
-  outer subject, routing headers outside. It uses the v6 key only once every
+  outer subject, routing headers outside. At the hosted edge, `pgpmail.EncryptArrivalMIME`
+  adds a marker inside that ciphertext (see [Message protection](#message-protection-in-the-web-reader)).
+  It uses the v6 key only once every
   enrolled device can read v6 (`processor.IncomingPublicKey`), and the v4 key until
   then. Mail that is already PGP-encrypted is stored as received. If the seal
   cannot read the owner's account, it refuses the import; the mail stays in the
@@ -1505,7 +1507,30 @@ v4/v6 keys. No delivery contains both v6 and v3 PKESKs.
 
 Compose marks classical recipients **Not quantum-safe**. The encrypted Sent entity
 carries `X-KyPost-Classical-Recipients` inside its protected content, so a PQ Sent
-copy still names classical deliveries without exposing Bcc on the wire. After local
-decryption, the reader also marks ciphertext with a classical PKESK as not
-quantum-safe. The packet classification makes no claim of sender trust. Existing
-archives remain as received until P6; outside v6 publication remains P5.
+copy still names classical deliveries without exposing Bcc on the wire. The web
+reader instead shows provenance as described below. Existing archives remain as
+received until P6; outside v6 publication remains P5.
+
+## Message protection in the web reader
+
+After local OpenPGP decryption, the web reader can distinguish **Encrypted on arrival**
+from **End-to-end encrypted by sender**. The lock opens a short explanation and is
+not a signature or identity verdict. If the source is ambiguous (for example, an
+older locally sealed message), the reader still says it is encrypted without
+claiming who encrypted it.
+
+The hosted pre-persistence seal writes `x-kypost-seal="arrival-v1"` as a Content-Type
+parameter on the encrypted root `multipart/mixed; protected-headers="v1"` wrapper
+with a `pgpmail-` boundary. The complete original message stays intact inside
+the wrapper, including originals without a Subject. The marker is not in the
+outer envelope, database metadata or API fields. Late imports and backlog seals
+do not get an arrival marker, and already encrypted mail is not rewrapped.
+
+Clients inspect the root only after decryption. A recognized arrival marker takes
+precedence; absent one, an intact RFC 5322 entity with From, an older app wrapper,
+or inline text is ambiguous unless a packet signature verified against the
+sender. Ordinary decrypted MIME with an outer sender and no such ambiguity is
+sender-encrypted. An encrypted correspondent can imitate an arrival marker, but
+it conveys no trust, does not bypass verification and cannot turn arrival-sealed
+mail into a sender-encrypted message. Android, Mac and Linux can keep reading the
+mail without interpreting the marker.

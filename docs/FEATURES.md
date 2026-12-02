@@ -53,6 +53,7 @@ The full feature list; [README.md](../README.md#features) has the summary.
 - Compose flow with SMTP send and IMAP draft save; invalid-recipient relay refusals name the address to correct and keep the message open.
 - Flag: flag mail from the reader or the list, with a due choice (Today, Tomorrow, This week, Next week, No date). The flag is IMAP `\Flagged`, so other mail apps see it. With KyCalendar paired, a flag becomes a task in the user's KyCalendar Inbox list, and finishing, reopening or deleting the task clears or sets the flag again. The task links back to the message, or says the message is no longer available.
 - Snooze: hide an email in a `Snoozed` folder until a chosen time, then return it to the inbox unread, with a notification, at the top of the list for 30 days (in KyPost; other mail apps show its original date). Wake is accurate to one poll interval.
+- A message-header lock distinguishes sender encryption from hosted arrival sealing after the browser decrypts the message. Expand it to see when that protection began. See [message protection](E2E_PGP.md#message-protection-in-the-web-reader).
 - PGP mail encryption and signing. Signing defaults on with an unlocked browser key; compose labels unsigned mail, and the reader distinguishes encrypted but unsigned mail from a verified signature. Generate or import a key, search for recipient keys on keys.openpgp.org, and check recipient key status before you send. KyPost has two key-protection modes. Read [Where your PGP private key lives](PGP-KEYS.md#where-your-pgp-private-key-lives) before you rely on this.
 - Email encryption for SSO-only accounts: an account with no password seals its PGP key under a separate encryption passphrase and confirms key changes with KySignOn
 - Contacts address book with groups, dedupe, bulk delete, CSV and vCard import and export, and photo support. Mobile clients bringing kept contacts may explicitly ask the relay to import a contact without a key its validator refuses; ordinary key writes stay strict. A key learned from a correspondent's mail (Autocrypt) signs as "not confirmed" until you compare its fingerprint with them and choose Confirm key in their contact details (password or KyIdentity confirmation).
@@ -107,6 +108,6 @@ Security → Encryption adds a v6 30/35 certificate through gopenpgp WASM after 
 checked complete recovery backup. V4 stays active and publicly interoperable.
 Every paired device must report v6/RFC 9980 and confirm the current X-Wing ring
 before incoming encryption, Sent and drafts use v6. Browser delivery groups split
-PQ and classical copies, with matching signatures and each Bcc alone. Compose and
-opened classical messages are marked **Not quantum-safe**; Sent retains classical
+PQ and classical copies, with matching signatures and each Bcc alone. Compose marks
+classical recipients **Not quantum-safe**; Sent retains classical
 delivery addresses inside its ciphertext. [Wire and rollout contract](E2E_PGP.md#browser-pq-upgrade-spec-a-p4).

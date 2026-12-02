@@ -41,6 +41,17 @@ func InstallSeal(f Seal) (remove func()) {
 // installed: a missing seal never stores mail as received there (edge-seal design).
 var ErrNoSeal = errors.New("no incoming seal installed; multi-tenant mode refuses to store mail as received")
 
+type arrivalSealKey struct{}
+
+// SealAtArrival identifies the receiving edge, not a later import or backlog sweep.
+func SealAtArrival(ctx context.Context) context.Context {
+	return context.WithValue(ctx, arrivalSealKey{}, true)
+}
+
+func IsArrivalSeal(ctx context.Context) bool {
+	return ctx.Value(arrivalSealKey{}) == true
+}
+
 // SealFor runs the installed seal for owner, as a store would, and reports whether it
 // encrypted raw. The multi-mode receiving edge seals with it before the buffer commit.
 // release is never nil.
