@@ -171,4 +171,14 @@ func TestOrgSenderBlocksPortal(t *testing.T) {
 	if err != nil || len(blocks) != 0 {
 		t.Fatalf("remove did not commit: %v %v", blocks, err)
 	}
+	stage(fx.a, `{"action":"list"}`, validStep)
+	ctx := context.Background()
+	scope := ingress.MailBlockScope{Org: orgA, Account: fx.a.ID}
+	if rows, err := holding.MailBlockRows(ctx, scope); err != nil || rows != 4 {
+		t.Fatalf("expected personal block, two audit records and pending request: rows=%d %v", rows, err)
+	}
+	check(fx, holding.PurgeMailBlockScope(ctx, scope))
+	if rows, err := holding.MailBlockRows(ctx, scope); err != nil || rows != 0 {
+		t.Fatalf("purge left org sender-block administration data: rows=%d %v", rows, err)
+	}
 }
