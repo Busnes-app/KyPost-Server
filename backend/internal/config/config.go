@@ -132,6 +132,10 @@ func InstallSendQuota(q SendQuota) SendQuota {
 	if !q.Valid() {
 		q = Default().SendQuota
 	}
+	return sendQuotaWithEnv(q)
+}
+
+func sendQuotaWithEnv(q SendQuota) SendQuota {
 	if v, err := SendMessagesPerHour.Get(); err == nil && v > 0 {
 		q.MessagesPerHour = v
 	}
@@ -141,23 +145,21 @@ func InstallSendQuota(q SendQuota) SendQuota {
 	return q
 }
 
-// HostedSendQuota is the hosted plans' limit per account (KyPost H9): 20
-// messages an hour and 100 recipients in any rolling 24 hours.
+// HostedSendQuota is the per-account fallback when the org feed has no entitlement.
 var HostedSendQuota = SendQuota{MessagesPerHour: 20, RecipientsPerDay: 100}
 
-// MemberSendQuota is the quota one account sends under. Single-tenant: the
-// account's valid override, else InstallSendQuota(install). Multi-tenant:
-// HostedSendQuota is both the default and the ceiling, which the env vars and
-// an override may lower but never raise (config.yaml's sendQuota is ignored).
-func MemberSendQuota(install SendQuota, override *SendQuota, multi bool) SendQuota {
-	if !multi {
+// MemberSendQuota uses the valid override or install quota in single mode.
+// In multi mode, env settings and a valid override can only lower the hosted
+// ceiling; a zero in that ceiling refuses new sends.
+func MemberSendQuota(install SendQuota, override, hosted *SendQuota) SendQuota {
+	if hosted == nil {
 		if override != nil && override.Valid() {
 			return *override
 		}
 		return InstallSendQuota(install)
 	}
-	q := InstallSendQuota(HostedSendQuota)
-	q = SendQuota{min(q.MessagesPerHour, HostedSendQuota.MessagesPerHour), min(q.RecipientsPerDay, HostedSendQuota.RecipientsPerDay)}
+	q := sendQuotaWithEnv(*hosted)
+	q = SendQuota{min(q.MessagesPerHour, hosted.MessagesPerHour), min(q.RecipientsPerDay, hosted.RecipientsPerDay)}
 	if override != nil && override.Valid() {
 		q = SendQuota{min(q.MessagesPerHour, override.MessagesPerHour), min(q.RecipientsPerDay, override.RecipientsPerDay)}
 	}

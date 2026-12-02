@@ -270,27 +270,29 @@ migration:
 
 ## Hosted send limits
 
-The owner's numbers are 20 messages an hour and 100 recipients in any rolling 24 hours. They
-use the existing rolling ledger (`backend/internal/state/send_ledger.go`), on top of the org
-caps K already enforces.
-
-The quota is `config.SendQuota`, but `config.yaml` lives in each install's volume, so a
-cluster cannot seed it. Two env vars set the install-wide quota instead:
-`KYPOST_SEND_MESSAGES_PER_HOUR` and `KYPOST_SEND_RECIPIENTS_PER_DAY`. Each is optional. When
-set, it replaces the matching `config.yaml` value. A per-account override set by staff still
-wins over both. Unset keeps today's behaviour exactly. The ky-kubernetes cell settings set
-them to 20 and 100. That is single-tenant behaviour, and it stays exactly as it was.
+Send admission uses the existing rolling ledger (`backend/internal/state/send_ledger.go`).
+The two optional environment settings are `KYPOST_SEND_MESSAGES_PER_HOUR` and
+`KYPOST_SEND_RECIPIENTS_PER_DAY`. In single mode, each set value replaces the matching
+`config.yaml` value; a valid per-account override takes precedence. Single mode is unchanged.
 
 **Multi-tenant mode (KP-2, review H9).** The hosted limits no longer depend on a deployment
 setting them:
 
-- **20 and 100 are the default and the ceiling** (`config.HostedSendQuota`,
-  `config.MemberSendQuota`). The env vars and a staff override may lower an account's quota,
-  never raise it. `config.yaml`'s `sendQuota` is ignored.
-- **Every org has a ceiling.** An org's `quotas_json` caps (`sendPerHour`,
+- **The account ceiling comes from KyIdentity's org feed.** As of the 2 December decision,
+  KyIdentity derives top-level `memberSendPerHour` and `memberRecipientsPerDay` from the org's
+  plan: Business gets 60 and 1,000; all other plans get 20 and 100. KyPost ignores copies inside
+  editable `quotas`. A missing field falls back to 20/hour or 100/day; the hard maximum is
+  60/hour and 1,000/day. The env vars and a staff account override can only lower those limits;
+  `config.yaml`'s `sendQuota` is ignored. The next new send after the poll uses the updated
+  entitlements without resetting usage. The cache stores limits with their org revision: a newer
+  row written by an older poller uses the fallback, not the earlier plan's limits.
+- **Rollout order:** Upgrade all serving KyIdentity replicas first. The KyPost cache upgrade
+  starts its next complete org poll at revision zero to seed existing orgs. Keep the old cell
+  environment clamps until that poll and the new KyPost rollout are verified.
+- **Every customer org has a separate ceiling.** Its `quotas_json` caps (`sendPerHour`,
   `recipientsPerDay`) apply to the sum of its members' sends. An org with no caps gets
-  `sendadmit.DefaultOrgQuota`, 200 messages an hour and 1,000 recipients a day (ten hosted
-  accounts' worth), until billing sets its plan's caps. The staff org has none.
+  `sendadmit.DefaultOrgQuota`, 200 messages an hour and 1,000 recipients a day. The staff
+  org has no org ceiling and keeps the 20/100 per-account default.
 - **One admission for every sender** (`backend/internal/sendadmit`). Compose, client PGP,
   send-as verification, scheduled sends, KyCalendar invites, KyPulse alerts (all through
   `chargeSend`) and out-of-office replies (`processor.admitOOO`) call the same
