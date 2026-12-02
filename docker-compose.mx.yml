@@ -60,8 +60,8 @@ services:
     pids_limit: 1024
     # Allow room for concurrent near-limit messages, not only small-message throughput.
     # Sizing evidence and limits: docs/RECEIVING_SETUP.md, "Hosted MX sizing".
-    mem_limit: 12g
-    memswap_limit: 12g
+    mem_limit: 14g
+    memswap_limit: 14g
     restart: unless-stopped
     # Maddy's read and write timeouts are 30s each.
     stop_grace_period: 45s

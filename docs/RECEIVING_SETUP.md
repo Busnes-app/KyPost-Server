@@ -594,7 +594,7 @@ hosted build on the replicas; public release images refuse multi mode:
 
 ### Hosted MX sizing
 
-Use a dedicated **16 GiB host per MX** with the profile's **12 GiB no-swap**
+Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**
 container limit. The profile allows 64 simultaneous TCP sessions including before
 `MAIL`, and eight per IPv4 address or IPv6 /64 by default. Explicit limits below
 64/8 sessions or 6,000/600 transactions per minute (global/peer) are refused. A
@@ -612,12 +612,13 @@ reply is lost after a replica committed, existing SMTP retry semantics apply.
 Local sizing on 2026-12-02 used Maddy 0.9.5, the Go 1.27.4 release-style
 proxy and helpers, and a disposable loopback hybrid-TLS replica stub that
 acknowledged complete messages after a 200 ms delay. Peak aggregate process RSS
-was **2,526 MiB** for eight waves of 64 × 2 MiB (512/512 accepted) and **2,435 MiB**
-for four waves of 16 × 24 MiB (64/64 accepted). The proxy peaked at **31 MiB**
-(rounded up). RSS sums include shared pages and exclude kernel socket memory.
-The near-limit run scales to about 9.5 GiB at 64 if RSS grows linearly; 12 GiB
-allows headroom, but all 64 sending near-limit messages together and real
-cross-cell latency are **unproven**. Qualify peak cgroup memory and SMTP deferrals
+was **4,916 MiB** over 55 seconds at 64 × 2 MiB (5,760/5,760 accepted) and
+**2,981 MiB** over 39 seconds at 16 × 24 MiB (720/720 accepted). The proxy peaked
+at **33 MiB** (rounded up). RSS sums include shared pages and exclude kernel
+socket memory. The near-limit run scales to about 11.6 GiB at 64 if RSS grows
+linearly; 14 GiB allows about 20% headroom, but all 64 sending near-limit
+messages together and real cross-cell latency are **unproven**. Qualify peak
+cgroup memory and SMTP deferrals
 with representative traffic before raising admission limits. No live cell was used.
 
 ## Verify and roll back
