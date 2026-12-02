@@ -67,8 +67,12 @@ func (s *LifecycleStore) NativeAddresses() (map[string]NativeAddress, error) {
 
 // NativeAddress reads one ledger address, the zero value when it has none.
 // Callers that act on the answer hold the directory lock.
-func (s *LifecycleStore) NativeAddress(address string) (a NativeAddress, err error) {
-	err = s.authority().View(context.Background(), func(r authorityReader) error {
+func (s *LifecycleStore) NativeAddress(address string) (NativeAddress, error) {
+	return s.nativeAddress(context.Background(), address)
+}
+
+func (s *LifecycleStore) nativeAddress(ctx context.Context, address string) (a NativeAddress, err error) {
+	err = s.authority().View(ctx, func(r authorityReader) error {
 		x, ok, err := r.Address(address)
 		if ok {
 			a = x.public(address)
@@ -102,13 +106,18 @@ func (s *LifecycleStore) NativeAddressMailboxes(address string) (held []string, 
 // new addresses refused "+" keeps its owner, and an inactive one refuses
 // rather than falling to the base's owner); otherwise the part before the
 // first +. tagged reports that the tag was dropped; no record is the zero value.
-func (s *LifecycleStore) NativeAddressFor(address string) (x NativeAddress, tagged bool, err error) {
-	x, err = s.NativeAddress(address)
+func (s *LifecycleStore) NativeAddressFor(address string) (NativeAddress, bool, error) {
+	return s.NativeAddressForContext(context.Background(), address)
+}
+
+// NativeAddressForContext applies NativeAddressFor's rule within the caller's deadline.
+func (s *LifecycleStore) NativeAddressForContext(ctx context.Context, address string) (x NativeAddress, tagged bool, err error) {
+	x, err = s.nativeAddress(ctx, address)
 	base := PlusBase(address)
 	if err != nil || x.Address != "" || base == address {
 		return x, false, err
 	}
-	x, err = s.NativeAddress(base)
+	x, err = s.nativeAddress(ctx, base)
 	return x, true, err
 }
 

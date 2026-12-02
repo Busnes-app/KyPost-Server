@@ -3,6 +3,7 @@ package ingress
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"os"
@@ -102,6 +103,14 @@ func TestHoldingStore(t *testing.T) {
 	require(err)
 	if !bytes.Equal(d.Raw, raw) || len(d.Bindings) != 2 || d.Bindings[0].Mailbox != "alice" {
 		t.Fatalf("reopen binding/MIME: %+v", d)
+	}
+	meta, err := s.GetMetadata(ctx, "maddy", "old")
+	require(err)
+	if meta.Raw != nil || meta.State != d.State || meta.Digest != d.Digest || len(meta.Bindings) != len(d.Bindings) {
+		t.Fatal("metadata probe read payload or lost the receipt")
+	}
+	if _, err := s.GetMetadata(ctx, "unbound-gateway", "old"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("metadata probe escaped gateway scope: %v", err)
 	}
 	// Age both accepted and live staged mail: a new RCPT must not sweep either
 	// to make room, because age is not evidence of SMTP abandonment.

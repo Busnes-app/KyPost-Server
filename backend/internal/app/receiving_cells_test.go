@@ -7,12 +7,23 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"net/smtp"
+	"net/textproto"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,8 +45,10 @@ type cellHost struct {
 	addr    string
 	pin     string
 	conns   atomic.Int32
+	down    atomic.Bool
 	limit   atomic.Int32 // above this many connections the cell drops them unanswered; 0 never
 	masked  string
+	gate    atomic.Pointer[func()]
 }
 
 func newCellHost(t *testing.T, masked string) *cellHost {
@@ -68,9 +81,12 @@ func newCellHost(t *testing.T, masked string) *cellHost {
 	go func() {
 		defer close(done)
 		_ = serveReceiving(serveCtx, ln, func(conn net.Conn) {
-			if n := c.conns.Add(1); c.limit.Load() > 0 && n > c.limit.Load() {
+			if n := c.conns.Add(1); c.down.Load() || c.limit.Load() > 0 && n > c.limit.Load() {
 				_ = conn.Close()
 				return
+			}
+			if gate := c.gate.Load(); gate != nil {
+				(*gate)()
 			}
 			r.serveTLS(conn, r.tenancy, cert)
 		})
@@ -103,10 +119,7 @@ func cellsHelper(t *testing.T) (a, b *cellHost, mxKey, mxPin string, remote func
 	t.Setenv("PUSH_RELAY_URL", "")
 	t.Setenv("APNS_RELAY_URL", "")
 	previous := relayCellFor
-	relayCellFor = func(code byte) (string, bool) {
-		cell, ok := map[byte]string{'a': "cell-a", 'b': "cell-b", 'c': "cell-c"}[code]
-		return cell, ok
-	}
+	relayCellFor = fixtureRelayCell
 	t.Cleanup(func() { relayCellFor = previous })
 	a, b = newCellHost(t, "calm.raven.ak7q2xm@example.test"), newCellHost(t, "quiet.otter.bk7q2xm@example.test")
 	keys := t.TempDir()
@@ -140,12 +153,17 @@ func cellsHelper(t *testing.T) (a, b *cellHost, mxKey, mxPin string, remote func
 	return a, b, mxKey, mxPin, remote
 }
 
+func fixtureRelayCell(code byte) (string, bool) {
+	cell, ok := map[byte]string{'a': "cell-a", 'b': "cell-b", 'c': "cell-c"}[code]
+	return cell, ok
+}
+
 func helperBind(id, rcpt, source string) int {
 	return exitCode(runReceivingCommand([]string{"bind", id, tlsSender, rcpt, source}, nil))
 }
 
-func helperAccept(id string) int {
-	return exitCode(runReceivingCommand([]string{"accept", id, tlsSender}, bytes.NewReader(tlsMessage)))
+func helperAccept(id string, recipients ...string) int {
+	return exitCode(runReceivingCommand([]string{"accept", id, tlsSender, probeSource, "fixture.test", strings.Join(recipients, "\n")}, bytes.NewReader(tlsMessage)))
 }
 
 // An address of cell B received at cell A's MX host lands in B, and only B gets the
@@ -158,7 +176,7 @@ func TestCrossCellRelayDelivers(t *testing.T) {
 	if a.state(t, "mx-a", "tx-b") != "gone" || b.state(t, "mx-a", "tx-b") != "staged" {
 		t.Fatalf("bind landed A %s, B %s; want only B", a.state(t, "mx-a", "tx-b"), b.state(t, "mx-a", "tx-b"))
 	}
-	if code := helperAccept("tx-b"); code != 0 {
+	if code := helperAccept("tx-b", b.masked); code != 0 {
 		t.Fatalf("accept: exit %d", code)
 	}
 	if a.state(t, "mx-a", "tx-b") != "gone" || b.state(t, "mx-a", "tx-b") != "pending" {
@@ -169,13 +187,16 @@ func TestCrossCellRelayDelivers(t *testing.T) {
 	if code := helperBind("tx-tag", tagged, probeSource); code != 0 || b.state(t, "mx-a", "tx-tag") != "staged" || a.state(t, "mx-a", "tx-tag") != "gone" {
 		t.Fatalf("bind %s: exit %d, A %s, B %s; want it staged in B only", tagged, code, a.state(t, "mx-a", "tx-tag"), b.state(t, "mx-a", "tx-tag"))
 	}
+	if code := helperAccept("tx-tag", tagged); code != 0 {
+		t.Fatalf("accept tagged recipient: %d", code)
+	}
 
 	for _, rcpt := range []string{a.masked, b.masked, "one@example.test"} {
 		if code := helperBind("tx-ab", rcpt, probeSource); code != 0 {
 			t.Fatalf("bind %s: exit %d", rcpt, code)
 		}
 	}
-	if code := helperAccept("tx-ab"); code != 0 {
+	if code := helperAccept("tx-ab", a.masked, b.masked, "one@example.test"); code != 0 {
 		t.Fatalf("accept to both cells: exit %d", code)
 	}
 	for name, c := range map[string]*cellHost{"A": a, "B": b} {
@@ -183,6 +204,10 @@ func TestCrossCellRelayDelivers(t *testing.T) {
 		// Sealed at each cell's edge: copies only, never the received bytes.
 		if err != nil || d.State != "pending" || d.Raw != nil || len(d.Copies) == 0 {
 			t.Fatalf("cell %s holds %q (%v), want the message pending as sealed copies", name, d.State, err)
+		}
+		meta, err := c.r.holding.GetMetadata(context.Background(), "mx-a", "tx-ab")
+		if err != nil || meta.State != "pending" || meta.Raw != nil || len(meta.Copies) != 0 {
+			t.Fatalf("cell %s probe loaded sealed copies or lost metadata: %v", name, err)
 		}
 	}
 	if got := len(mustDelivery(t, b, "tx-ab").Bindings); got != 1 {
@@ -200,7 +225,7 @@ func TestCrossCellRelayDelivers(t *testing.T) {
 		}
 	}
 	for range 2 {
-		if code := helperAccept("tx-block-in-a"); code != 0 {
+		if code := helperAccept("tx-block-in-a", a.masked, b.masked); code != 0 {
 			t.Fatalf("silent settlement in A changed the combined DATA reply: %d", code)
 		}
 	}
@@ -230,25 +255,277 @@ func mustDelivery(t *testing.T, c *cellHost, id string) (d struct{ Bindings []st
 // second copy, at least once.
 func TestCrossCellRelayFailureInOneCellIsTemporary(t *testing.T) {
 	a, b, _, _, _ := cellsHelper(t)
+	var aDNSDown atomic.Bool
+	a.r.domains.SetLookupForTest(func(context.Context, string) ([]string, error) {
+		if aDNSDown.Load() {
+			return nil, errors.New("test DNS unavailable")
+		}
+		d, err := a.r.domains.Read()
+		return []string{d.RecordValue()}, err
+	})
 	for _, rcpt := range []string{a.masked, b.masked} {
 		if code := helperBind("tx-fail", rcpt, probeSource); code != 0 {
 			t.Fatalf("bind %s: exit %d", rcpt, code)
 		}
 	}
 	b.limit.Store(b.conns.Load() + 1) // B answers held, then drops the accept
-	if code := helperAccept("tx-fail"); code != 1 {
+	if code := helperAccept("tx-fail", a.masked, b.masked); code != 1 {
 		t.Fatalf("accept with B failing: exit %d, want 1 (451)", code)
 	}
 	if a.state(t, "mx-a", "tx-fail") != "pending" || b.state(t, "mx-a", "tx-fail") != "staged" {
 		t.Fatalf("A %s, B %s; want A committed and B still staged", a.state(t, "mx-a", "tx-fail"), b.state(t, "mx-a", "tx-fail"))
 	}
-	// B down before held: nothing is sent anywhere, and the answer is still 451.
+	// A replay of the same DATA transaction completes B without recreating A.
+	b.limit.Store(0)
+	aDNSDown.Store(true)
+	if code := helperAccept("tx-fail", a.masked, b.masked); code != 0 {
+		t.Fatalf("exact replay must not require another proof from the committed cell: exit %d", code)
+	}
+	aDNSDown.Store(false)
+	for _, c := range []*cellHost{a, b} {
+		pass(t, c.r, "import")
+		if got := inbox(t, c.r, c.created[0]); len(got) != 1 {
+			t.Fatalf("%s: got %v, want one mailbox delivery", c.masked, got)
+		}
+	}
+	if code := helperAccept("tx-fail", a.masked, b.masked); code != 0 {
+		t.Fatalf("archived DATA retry: exit %d", code)
+	}
+	for _, c := range []*cellHost{a, b} {
+		if c.state(t, "mx-a", "tx-fail") != "archived" {
+			t.Fatalf("%s: exact replay reopened the delivery", c.masked)
+		}
+	}
+
+	// A cell that bound a recipient but is lost before DATA is not irrelevant.
 	if code := helperBind("tx-down", a.masked, probeSource); code != 0 {
 		t.Fatal(code)
 	}
+	if code := helperBind("tx-down", b.masked, probeSource); code != 0 {
+		t.Fatal(code)
+	}
 	b.limit.Store(b.conns.Load())
-	if code := helperAccept("tx-down"); code != 1 || a.state(t, "mx-a", "tx-down") != "staged" {
-		t.Fatalf("B unreachable: exit %d, A %s; want 1 and A untouched", code, a.state(t, "mx-a", "tx-down"))
+	if code := helperAccept("tx-down", a.masked, b.masked); code != 1 || a.state(t, "mx-a", "tx-down") != "staged" {
+		t.Fatalf("B unreachable after RCPT: exit %d, A %s; want 1 and A untouched", code, a.state(t, "mx-a", "tx-down"))
+	}
+
+	if code := helperBind("tx-healthy", b.masked, probeSource); code != 1 {
+		t.Fatalf("B unreachable at RCPT: exit %d, want 1 (451)", code)
+	}
+	if code := helperBind("tx-healthy", a.masked, probeSource); code != 0 {
+		t.Fatal(code)
+	}
+	before := b.conns.Load()
+	if code := helperAccept("tx-healthy", a.masked); code != 0 || b.conns.Load() != before {
+		t.Fatalf("healthy DATA exit %d, irrelevant cell contacted %d times", code, b.conns.Load()-before)
+	}
+
+}
+
+func TestCrossCellProbesAreParallel(t *testing.T) {
+	a, b, _, _, _ := cellsHelper(t)
+	for _, rcpt := range []string{a.masked, b.masked} {
+		if code := helperBind("parallel", rcpt, probeSource); code != 0 {
+			t.Fatal(code)
+		}
+	}
+	aDial, bDial, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer close(done)
+	gate := func(c *cellHost, here chan struct{}, peer <-chan struct{}) {
+		f := sync.OnceFunc(func() {
+			close(here)
+			select {
+			case <-peer:
+			case <-done:
+			}
+		})
+		c.gate.Store(&f)
+	}
+	gate(a, aDial, bDial)
+	gate(b, bDial, aDial)
+	if code := helperAccept("parallel", a.masked, b.masked); code != 0 {
+		t.Fatalf("DATA did not have both metadata probes in flight: %d", code)
+	}
+}
+
+func TestCrossCellRejectsEnvelopeMismatch(t *testing.T) {
+	a, _, _, _, _ := cellsHelper(t)
+	for _, addr := range []string{a.masked, "one@example.test"} {
+		if code := helperBind("mismatch", addr, probeSource); code != 0 {
+			t.Fatal(code)
+		}
+	}
+	if code := helperAccept("mismatch", a.masked); code != 1 || a.state(t, "mx-a", "mismatch") != "staged" {
+		t.Fatalf("holder probe accepted an extra unconfirmed binding: exit %d", code)
+	}
+	c, err := loadReceivingRemote()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	code, _, err := c.call(ctx, []string{"accept", "mismatch", tlsSender, probeSource, "fixture.test", a.masked}, tlsMessage)
+	if err != nil || code != 3 || a.state(t, "mx-a", "mismatch") != "staged" {
+		t.Fatalf("DATA accepted a changed binding snapshot: exit %d, %v", code, err)
+	}
+}
+
+func TestCrossCellCommandHelper(t *testing.T) {
+	if os.Getenv("KYPOST_TEST_CROSS_CELL_HELPER") != "true" {
+		return
+	}
+	relayCellFor = fixtureRelayCell
+	i := slices.Index(os.Args, "--")
+	if i < 0 || len(os.Args) < i+3 || os.Args[i+1] != "receiving" {
+		os.Exit(1)
+	}
+	err := runReceivingCommand(os.Args[i+2:], os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+	code := exitCode(err)
+	if code < 0 {
+		code = 1
+	}
+	os.Exit(code)
+}
+
+func TestCrossCellMaddyOutage(t *testing.T) {
+	binary := os.Getenv("MADDY_PROOF_BINARY")
+	if binary == "" {
+		t.Skip("set MADDY_PROOF_BINARY to pinned Maddy 0.9.5")
+	}
+	data, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(data)
+	if hex.EncodeToString(hash[:]) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
+		t.Fatal("unqualified receiving binary")
+	}
+	a, b, _, _, _ := cellsHelper(t)
+	root := t.TempDir()
+	t.Setenv("STATE_DIR", root)
+	t.Setenv("KYPOST_TEST_CROSS_CELL_HELPER", "true")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := l.Addr().String()
+	_ = l.Close()
+	cert, key, leaf := receivingTestCertificate(t, root)
+	var generated bytes.Buffer
+	if err := runReceivingConfig([]string{address, leaf.DNSNames[0], cert, key}, &generated); err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := strconv.Quote(executable)
+	profile := strings.ReplaceAll(generated.String(), prefix+" receiving", prefix+" -test.run=^TestCrossCellCommandHelper$ -- receiving")
+	path := filepath.Join(root, "maddy.conf")
+	if err := os.WriteFile(path, []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.Create(filepath.Join(root, "maddy.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	cmd := exec.Command(binary, "--config", path, "run")
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if t.Failed() {
+			logs, _ := os.ReadFile(log.Name())
+			t.Log(string(logs))
+		}
+	}()
+	var conn net.Conn
+	for until := time.Now().Add(5 * time.Second); ; {
+		conn, err = net.DialTimeout("tcp", address, time.Second)
+		if err == nil {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal(err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(25 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	smtp, err := smtp.NewClient(conn, leaf.DNSNames[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	if err := smtp.StartTLS(&tls.Config{RootCAs: roots, ServerName: leaf.DNSNames[0], MinVersion: tls.VersionTLS12}); err != nil {
+		t.Fatal(err)
+	}
+	dataTo := func(rcpt string) {
+		t.Helper()
+		if err := smtp.Rcpt(rcpt); err != nil {
+			t.Fatal(err)
+		}
+		w, err := smtp.Data()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(tlsMessage); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.down.Store(true)
+	if err := smtp.Mail(tlsSender); err != nil {
+		t.Fatal(err)
+	}
+	var rejection *textproto.Error
+	before := a.conns.Load()
+	if err := smtp.Rcpt("outside@unconfigured.test"); !errors.As(err, &rejection) || rejection.Code < 500 || a.conns.Load() != before {
+		t.Fatalf("an unconfigured destination reached bind: %v", err)
+	}
+	if err := smtp.Rcpt(b.masked); !errors.As(err, &rejection) || rejection.Code != 451 {
+		t.Fatalf("down cell RCPT must get 451: %v", err)
+	}
+	before = b.conns.Load()
+	dataTo(a.masked)
+	if b.conns.Load() != before {
+		t.Fatal("healthy recipient's DATA contacted the down cell")
+	}
+	pass(t, a.r, "import")
+	if got := inbox(t, a.r, a.created[0]); len(got) != 1 {
+		t.Fatalf("healthy cell inbox: %v", got)
+	}
+	if got := inbox(t, b.r, b.created[0]); len(got) != 0 {
+		t.Fatalf("down cell inbox: %v", got)
+	}
+
+	b.down.Store(false)
+	before = a.conns.Load()
+	if err := smtp.Mail(tlsSender); err != nil {
+		t.Fatal(err)
+	}
+	dataTo(b.masked)
+	if a.conns.Load() != before {
+		t.Fatal("retry to recovered cell contacted the original recipient's cell")
+	}
+	for _, c := range []*cellHost{a, b} {
+		pass(t, c.r, "import")
+		if got := inbox(t, c.r, c.created[0]); len(got) != 1 {
+			t.Fatalf("%s: want one delivery after sender retries B, got %v", c.masked, got)
+		}
 	}
 }
 
