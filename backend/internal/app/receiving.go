@@ -21,6 +21,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -299,6 +300,19 @@ func runReceivingCommand(args []string, input io.Reader) error {
 		if err, served := forwardReceiving(ctx, args, &input); served {
 			return err
 		}
+	} else {
+		// Init opens the stores as serve and the daemon do: in table mode the
+		// accounts and documents live in PostgreSQL (Run 6a P3).
+		mode, _, err := config.Tenancy()
+		if err != nil {
+			return &receivingCommandError{err: err, code: 1}
+		}
+		release, err := startDocuments(ctx, config.ConfigDir(), config.StateDir(), config.SecretDir(), mode)
+		if err != nil {
+			logReceiving(receivingGateway, args, false, err)
+			return &receivingCommandError{err: err, code: 1}
+		}
+		defer release()
 	}
 	r, err := openReceivingRuntime(ctx, args[0] == "init")
 	if err != nil {
@@ -494,6 +508,12 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 	return done, nil
 }
 
+// errReceivingUninitialised refuses a start before the receiving buffer exists.
+var errReceivingUninitialised = errors.New("receiving storage is not initialised; run `kypost-server receiving init` once")
+
+// newNativeDomains is the receiving runtime's domain store; tests stub its DNS.
+var newNativeDomains = sso.NewNativeDomainStore
+
 func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRuntime, error) {
 	native, err := config.NativeMailEnabled()
 	if err != nil {
@@ -524,7 +544,7 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 		return nil, err
 	}
 	r.life = sso.NewLifecycleStore(r.configDir)
-	r.domains = sso.NewNativeDomainStore(r.configDir)
+	r.domains = newNativeDomains(r.configDir)
 	settings := sso.NewStore(r.configDir).Load()
 	domains, err := r.domains.ReadSet()
 	established := []string{}
@@ -537,6 +557,22 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 		return nil, sso.ErrNativeDomain
 	}
 	path := filepath.Join(r.stateDir, "receiving")
+	mode, _, modeErr := config.Tenancy()
+	// The multi buffer is PostgreSQL-held and its local directory holds no mail, so
+	// every replica, whose state is ephemeral, recreates it owner-only once init ran.
+	pgMulti := modeErr == nil && mode == config.TenancyMulti && dbbackend.Postgres()
+	if pgMulti {
+		held, err := dbbackend.Exists(filepath.Join(path, "ingress.db"))
+		if err != nil {
+			return nil, err
+		}
+		if !held && !initialize {
+			return nil, errReceivingUninitialised
+		}
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			return nil, err
+		}
+	}
 	if initialize {
 		// One currently proven domain suffices; a lapsed one never blocks others.
 		proven := false
@@ -549,13 +585,18 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 		if !proven {
 			return nil, sso.ErrNativeDomain
 		}
-		// Explicit initialization never repairs a lost acknowledged holding root.
-		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		// Explicit initialization never repairs a lost acknowledged holding root. In
+		// multi mode Open reuses an existing buffer, so init may run again, also after
+		// a crash halfway.
+		if _, err := os.Lstat(path); !pgMulti && !errors.Is(err, os.ErrNotExist) {
 			return nil, errors.New("receiving directory already exists; open or reconcile it instead of initializing")
 		}
 		r.holding, err = ingress.Open(path, receivingLimits)
 	} else {
 		r.holding, err = ingress.OpenExisting(path, receivingLimits)
+		if errors.Is(err, os.ErrNotExist) {
+			err = fmt.Errorf("%w: %w", errReceivingUninitialised, err)
+		}
 	}
 	if err != nil {
 		return nil, err
