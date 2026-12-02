@@ -121,10 +121,21 @@ var hostedMX = map[string]int{
 }
 
 func mxLimit(e config.IntEnv, hosted bool) (int, error) {
-	if v, ok := hostedMX[e.Key]; ok && hosted && strings.TrimSpace(os.Getenv(e.Key)) == "" {
-		return v, nil
+	if !hosted {
+		return e.Get()
 	}
-	return e.Get()
+	minHosted := hostedMX[e.Key]
+	if strings.TrimSpace(os.Getenv(e.Key)) == "" {
+		return minHosted, nil
+	}
+	v, err := e.Get()
+	if err == nil && v < minHosted {
+		err = fmt.Errorf("%s must be at least %d on a hosted MX", e.Key, minHosted)
+	}
+	if err == nil && e.Key == config.ReceivingIPConcurrency.Key && v > hostedMX[config.ReceivingConcurrency.Key]/2 {
+		err = fmt.Errorf("%s cannot exceed half the hosted MX session limit", e.Key)
+	}
+	return v, err
 }
 
 // writeReceivingConfig checks the local settings and TLS files, then renders the profile
@@ -185,9 +196,15 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 		return err
 	}
 	// The hosted profile's bind carries the peer IP for the relay domain's probe budget.
-	bindSource := ""
-	if bindCodes != "" {
+	bindSource, proxy := "", ""
+	endpoint := "tcp://" + address
+	if hosted {
+		if err := checkMXSocketDir(stateDir); err != nil {
+			return err
+		}
 		bindSource = ` "{source_ip}"`
+		endpoint = `"unix://` + mxSocket(stateDir) + `"`
+		proxy = "\n    proxy_protocol"
 	}
 	config := fmt.Sprintf(`hostname %s
 state_dir "%s"
@@ -196,7 +213,7 @@ tls file "%s" "%s" {
     protocols tls1.2 tls1.3
 }
 log stderr
-smtp tcp://%s {
+smtp %s {%s
     defer_sender_reject false
     max_message_size 25M
     max_header_size 128K
@@ -238,7 +255,7 @@ smtp tcp://%s {
     destination %s { deliver_to dummy }
     default_destination { reject }
 }
-`, host, stateDir, stateDir, certPath, keyPath, address, concurrency, ipConcurrency, rate, ipRate, executable, bindSource, bindCodes, executable, spamArgs, acceptCodes, strings.Join(domains, " "))
+`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, concurrency, ipConcurrency, rate, ipRate, executable, bindSource, bindCodes, executable, spamArgs, acceptCodes, strings.Join(domains, " "))
 	_, err = io.WriteString(output, config)
 	return err
 }

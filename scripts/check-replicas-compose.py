@@ -238,12 +238,12 @@ for missing in mx_env:
 result = compose(["docker-compose.mx.yml"], base_env | mx_env)
 assert result.returncode == 0, result.stderr
 doc = json.loads(result.stdout)
-assert list(doc["services"]) == ["mx"] and not doc.get("volumes"), "an MX host runs more than Maddy or keeps a volume"
+assert list(doc["services"]) == ["mx"] and not doc.get("volumes"), "an MX host runs an extra service or keeps a volume"
 mx = doc["services"]["mx"]
 assert all(v["type"] == "bind" and v["read_only"] for v in mx["volumes"]), "an MX host mounts something writable"
 assert mx["read_only"] and mx["cap_drop"] == ["ALL"] and mx["init"] and mx["user"] == "1000:1000"
 assert mx["environment"]["KYPOST_RECEIVING_REMOTE"] == "/kypost/mx/remote.json" and mx["environment"]["KYPOST_TENANCY"] == "multi"
 assert not any(k in mx["environment"] for k in ("KYPOST_DATABASE_URL", "KYPOST_NATIVE_MAIL", "KYPOST_RECEIVING_RSPAMD")), "an MX host is given state or a scanner"
 assert [(p["host_ip"], p["published"], p["target"]) for p in mx["ports"]] == [(mx_env["KYPOST_SMTP_BIND"], "25", 2525)], mx["ports"]
-assert mx["mem_limit"] == mx["memswap_limit"] == str(7 << 30), "an MX host is not held to its hosted-profile memory, without swap"
+assert mx["mem_limit"] == mx["memswap_limit"] == str(12 << 30), "an MX host is not held to its hosted-profile memory, without swap"
 print("PASS hosted: the MX host holds nothing, mounts read-only, and forwards to the replicas")

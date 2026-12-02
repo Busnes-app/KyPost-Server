@@ -1,0 +1,198 @@
+//go:build linux
+
+package app
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net"
+	"net/smtp"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestHostedMXWire(t *testing.T) {
+	binary := os.Getenv("MADDY_PROOF_BINARY")
+	if binary == "" {
+		t.Skip("set MADDY_PROOF_BINARY to the pinned Maddy")
+	}
+	b, err := os.ReadFile(binary)
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(b)) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
+		t.Fatalf("cannot use unqualified Maddy: %v", err)
+	}
+	root := t.TempDir()
+	cert, key, leaf := receivingTestCertificate(t, root)
+	check := filepath.Join(root, "check")
+	// The stand-in only acknowledges complete input and checks the forwarded peer.
+	if err := os.WriteFile(check, []byte("#!/bin/sh\ncase \"$2\" in\n  bind) [ \"$6\" = 127.0.0.2 ];;\n  accept) exec dd of=/dev/null status=none;;\nesac\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var profile bytes.Buffer
+	if err := writeReceivingConfig(context.Background(), check, root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, "", hostedBindCodes, hostedAcceptCodes, func(context.Context) ([]string, error) {
+		return []string{"example.test"}, nil
+	}, &profile); err != nil {
+		t.Fatal(err)
+	}
+	// Shorter test clocks, same directives and binary as the hosted profile.
+	cfg := strings.Replace(profile.String(), "read_timeout 30s", "read_timeout 500ms", 1)
+	conf := filepath.Join(root, "maddy.conf")
+	if err := os.WriteFile(conf, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logFile, err := os.Create(filepath.Join(root, "maddy.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	cmd := exec.Command(binary, "--config", conf, "run")
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if t.Failed() {
+			log, _ := os.ReadFile(logFile.Name())
+			t.Logf("Maddy: %s", log)
+		}
+	}()
+	limit := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(mxSocket(root)); err == nil {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("pinned Maddy did not open its Unix socket")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	const lifetime = 2 * time.Second
+	go func() { _ = serveMXProxy(ln, mxSocket(root), 4, 1, lifetime) }()
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	connect := func(t *testing.T) *smtp.Client {
+		t.Helper()
+		dial := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}, Timeout: time.Second}
+		conn, err := dial.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		c, err := smtp.NewClient(conn, leaf.DNSNames[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.StartTLS(&tls.Config{RootCAs: roots, ServerName: leaf.DNSNames[0], MinVersion: tls.VersionTLS12}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	data := func(t *testing.T, c *smtp.Client) io.WriteCloser {
+		t.Helper()
+		if err := c.Mail("sender@outside.test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Rcpt("recipient@example.test"); err != nil {
+			t.Fatal("RCPT or forwarded peer check failed:", err)
+		}
+		w, err := c.Data()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, "From: sender@outside.test\r\nSubject: fixture\r\n\r\nBody\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	t.Run("complete", func(t *testing.T) {
+		c := connect(t)
+		if err := data(t, c).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Quit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("peer-share", func(t *testing.T) {
+		ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() { _ = serveMXProxy(ln, mxSocket(root), 4, 1, lifetime) }()
+		greet := func(peer byte) (string, error) {
+			t.Helper()
+			dial := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, peer)}, Timeout: time.Second}
+			conn, err := dial.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				return "", err
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			return bufio.NewReader(conn).ReadString('\n')
+		}
+		if line, err := greet(3); err != nil || !strings.HasPrefix(line, "220 ") {
+			t.Fatal("first peer was refused:", line, err)
+		}
+		if line, _ := greet(3); line != "" {
+			t.Fatal("second connection from the busy peer reached Maddy:", line)
+		}
+		if line, err := greet(4); err != nil || !strings.HasPrefix(line, "220 ") {
+			t.Fatal("another peer could not connect:", line, err)
+		}
+	})
+	t.Run("data", func(t *testing.T) {
+		c := connect(t)
+		w := data(t, c)
+		if err := c.Text.W.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		// Keep the connection busy with bounded fixture bytes. Maddy must end
+		// the incomplete DATA before the otherwise independent session cap.
+		done := make(chan struct{})
+		defer func() { _ = c.Close(); <-done }()
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(70 * time.Millisecond)
+			defer ticker.Stop()
+			for range 12 {
+				<-ticker.C
+				if _, err := io.WriteString(w, "fixture\r\n"); err != nil || c.Text.W.Flush() != nil {
+					return
+				}
+			}
+		}()
+		code, reply, err := c.Text.ReadResponse(0)
+		if elapsed := time.Since(start); elapsed < 200*time.Millisecond || elapsed > 1200*time.Millisecond || err != nil || code < 400 || code > 499 {
+			t.Fatalf("incomplete DATA did not get a timely temporary failure: %s %d %s %v", elapsed, code, reply, err)
+		}
+	})
+	t.Run("session", func(t *testing.T) {
+		start := time.Now()
+		c := connect(t)
+		for c.Noop() == nil {
+			time.Sleep(60 * time.Millisecond)
+		}
+		if elapsed := time.Since(start); elapsed < lifetime-250*time.Millisecond || elapsed > lifetime+750*time.Millisecond {
+			t.Fatalf("session expiry not independent of command progress: %s", elapsed)
+		}
+	})
+}

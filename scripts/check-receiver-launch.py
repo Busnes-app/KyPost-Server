@@ -39,18 +39,20 @@ print("ok: partial flags, wrong hash, symlink and writable engine refuse before 
 
 # The MX loop, on a copy of the launcher whose engine hash and tick are the only changes:
 # a changed profile restarts the engine, an unchanged or failed fetch does not, a dead
-# engine exits nonzero, and SIGTERM stops the engine and exits 0.
+# engine or proxy exits nonzero, and SIGTERM stops both and exits 0.
 with tempfile.TemporaryDirectory(prefix="kypost-mx-loop-") as directory:
     root = Path(directory)
     config, bin_dir = root / "config", root / "bin"
     config.mkdir(mode=0o700)
     bin_dir.mkdir()
-    starts, profile = root / "starts", root / "profile"
+    starts, profile, proxy_pid = root / "starts", root / "profile", root / "proxy"
     engine = root / "engine"
-    engine.write_text(f"#!/bin/sh\necho start >> {starts}\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n")
+    engine.write_text(f"#!/bin/sh\necho $$ >> {starts}\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n")
     engine.chmod(0o555)
     helper = bin_dir / "kypost-server"
-    helper.write_text(f"#!/bin/sh\n[ -f {profile} ] && cat {profile}\n")
+    helper.write_text(f"#!/bin/sh\nif [ \"$2\" = mx-proxy ]; then\n"
+                      f"  echo $$ > {proxy_pid}\n  trap 'exit 0' TERM\n  while :; do sleep 0.1; done\nfi\n"
+                      f"[ -f {profile} ] && cat {profile}\n")
     helper.chmod(0o555)
     digest = hashlib.sha256(engine.read_bytes()).hexdigest()
     text = launcher.read_text()
@@ -68,27 +70,50 @@ with tempfile.TemporaryDirectory(prefix="kypost-mx-loop-") as directory:
             assert time.monotonic() < deadline, what
             time.sleep(0.05)
 
-    count = lambda: len(starts.read_text().splitlines()) if starts.exists() else 0
-    proc = subprocess.Popen(["/bin/sh", str(copy)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    wait_for(lambda: count() == 1, "engine did not start")
-    time.sleep(4)  # more than one 60-tick refresh with the same profile
-    assert count() == 1, "an unchanged profile restarted the engine"
-    profile.unlink()  # a failed fetch keeps the running profile
-    time.sleep(4)
-    assert count() == 1 and (config / "receiving.conf").read_text() == "v1\n", "a failed fetch changed the engine"
-    profile.write_text("v2\n")
-    wait_for(lambda: count() == 2, "a changed profile did not restart the engine")
-    assert (config / "receiving.conf").read_text() == "v2\n"
-    proc.send_signal(signal.SIGTERM)
-    assert proc.wait(timeout=10) == 0, proc.stderr.read()
-    assert not [p for p in config.iterdir() if p.name != "receiving.conf"], "temporary profile left behind"
+    def count():
+        return len(starts.read_text().splitlines()) if starts.exists() else 0
 
-    starts.unlink()
-    proc = subprocess.Popen(["/bin/sh", str(copy)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    wait_for(lambda: count() == 1, "engine did not start")
-    for line in subprocess.run(["ps", "-o", "pid=,args=", "--ppid", str(proc.pid)], capture_output=True, text=True).stdout.splitlines():
-        pid, _, args = line.strip().partition(" ")
-        if "sleep" not in args:
-            os.kill(int(pid), signal.SIGKILL)
-    assert proc.wait(timeout=10) != 0 and "Maddy exited" in proc.stderr.read(), "a dead engine did not stop the launcher"
-print("ok: the MX loop restarts only on a changed profile, keeps it on a failed fetch, exits with the engine and on SIGTERM")
+    def launch():
+        proc = subprocess.Popen(["/bin/sh", str(copy)], env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        processes.append(proc)
+        wait_for(lambda: count() == 1 and proxy_pid.exists(), "MX children did not start")
+        return proc
+
+    def gone(pid):
+        return not Path(f"/proc/{pid}").exists()
+
+    processes = []
+    try:
+        proc = launch()
+        proxy = int(proxy_pid.read_text())
+        time.sleep(4)  # more than one 60-tick refresh with the same profile
+        assert count() == 1, "an unchanged profile restarted the engine"
+        profile.unlink()  # a failed fetch keeps the running profile
+        time.sleep(4)
+        assert count() == 1 and (config / "receiving.conf").read_text() == "v1\n", "a failed fetch changed the engine"
+        profile.write_text("v2\n")
+        wait_for(lambda: count() == 2, "a changed profile did not restart the engine")
+        assert (config / "receiving.conf").read_text() == "v2\n"
+        assert proxy == int(proxy_pid.read_text()), "Maddy restart also restarted proxy"
+        engine_pid = int(starts.read_text().splitlines()[-1])
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0, proc.stderr.read()
+        assert gone(proxy) and gone(engine_pid), "launcher left a child running"
+        assert not [p for p in config.iterdir() if p.name != "receiving.conf"], "temporary profile left behind"
+
+        for name in ("Maddy", "MX proxy"):
+            starts.unlink()
+            proxy_pid.unlink()
+            proc = launch()
+            engine_pid = int(starts.read_text())
+            proxy = int(proxy_pid.read_text())
+            os.kill(engine_pid if name == "Maddy" else proxy, signal.SIGKILL)
+            assert proc.wait(timeout=10) != 0 and f"{name} exited" in proc.stderr.read()
+            assert gone(proxy) and gone(engine_pid), "launcher left a sibling running"
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+print("ok: MX reload keeps the proxy; either child exiting or SIGTERM stops both")
