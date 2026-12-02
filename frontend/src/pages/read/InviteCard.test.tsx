@@ -59,7 +59,7 @@ describe("InviteCard", () => {
     client.postJSON.mockResolvedValue({ outcome: "answered" });
     render(<InviteCard {...props} />);
     fireEvent.click(await screen.findByRole("button", { name: "Maybe" }));
-    expect(await screen.findByText("Answered through KyCalendar.")).toBeDefined();
+    expect(await screen.findByText("Answered through Krotri Calendar.")).toBeDefined();
     expect(client.postJSON).toHaveBeenCalledTimes(1);
     expect(client.postJSON).toHaveBeenCalledWith("/api/calendar/rsvp", { messageId: "42", mailbox: "", index: 1, partstat: "TENTATIVE" });
     expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
@@ -81,7 +81,7 @@ describe("InviteCard", () => {
     client.postJSON.mockRejectedValueOnce(refusal(404, "no_event")).mockResolvedValueOnce({ ok: true, calendarReply: true });
     render(<InviteCard {...props} />);
     fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
-    expect(await screen.findByText(/KyCalendar has no event for this invitation, so your answer goes to alice@example.com/)).toBeDefined();
+    expect(await screen.findByText(/Krotri Calendar has no event for this invitation, so your answer goes to alice@example.com/)).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
     expect(await screen.findByText("Your answer was sent to alice@example.com.")).toBeDefined();
     expect(client.postJSON.mock.calls[1][0]).toBe("/api/mail/send");
@@ -118,7 +118,7 @@ describe("InviteCard", () => {
     client.postJSON.mockResolvedValue({ outcome: "answered" });
     const first = render(<InviteCard {...props} />);
     fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
-    await screen.findByText("Answered through KyCalendar.");
+    await screen.findByText("Answered through Krotri Calendar.");
     await vi.waitFor(() => expect(window.localStorage.getItem("kypost.invite-answers.v1")).toContain("ACCEPTED"));
     // Nothing readable is stored: no title, place, address or UID.
     for (const secret of ["Room 1", "alice@example.com", "bob@example.net", "u1", "img"]) {
@@ -150,7 +150,7 @@ describe("InviteCard", () => {
   });
 
   it("shows a Join button for an https CONFERENCE only", async () => {
-    client.getBytes.mockResolvedValue(invite("REQUEST", "CONFERENCE;VALUE=URI;FEATURE=VIDEO;LABEL=KyMessages:https://chat.example.com/#/room/!abc:example\r\n"));
+    client.getBytes.mockResolvedValue(invite("REQUEST", "CONFERENCE;VALUE=URI;FEATURE=VIDEO;LABEL=Krotri Chat:https://chat.example.com/#/room/!abc:example\r\n"));
     const { unmount } = render(<InviteCard {...props} />);
     const join = await screen.findByRole("link", { name: /Join meeting/ });
     expect(join.textContent).toBe("Join meeting (chat.example.com)");

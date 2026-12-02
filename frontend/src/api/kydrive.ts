@@ -5,6 +5,7 @@
 
 import { getJSON, HttpError, postJSON } from "./client";
 import type { ComposeAttachment } from "../app/types";
+import { DRIVE_NAME } from "../brand";
 
 export type DriveStatus = {
   available: boolean; freeBytes?: number; maxFileBytes?: number; appUrl?: string; origin?: string;
@@ -102,7 +103,7 @@ export async function openInDrive(mode: "view" | "edit", messageId: string, mail
     const body = mode === "view" ? { messageId, mailbox, index } : { messageId, mailbox, index, edit: true };
     const answer = await postJSON<{ viewUrl?: unknown; editUrl?: unknown }>(path, body);
     const url = mode === "view" ? answer.viewUrl : answer.editUrl;
-    if (typeof url !== "string" || httpsOrigin(url) !== origin || !origin) throw new Error("KyDrive gave an unusable address");
+    if (typeof url !== "string" || httpsOrigin(url) !== origin || !origin) throw new Error(`${DRIVE_NAME} gave an unusable address`);
     if (tab) tab.location.replace(url);
     else window.open(url, "_blank", "noopener,noreferrer");
   } catch (e) {
@@ -131,7 +132,7 @@ export async function uploadToTicket(ticket: DriveTicket, blob: Blob, onProgress
     const answer = await putChunk(ticket.uploadUrl, blob.slice(offset, end), range, (n) => onProgress(offset + n), signal);
     if (end >= size) {
       const file = answer as Partial<DriveFile> | undefined;
-      if (typeof file?.file_id !== "string" || !file.file_id) throw new Error("KyDrive did not confirm the upload.");
+      if (typeof file?.file_id !== "string" || !file.file_id) throw new Error(`${DRIVE_NAME} did not confirm the upload.`);
       return { file_id: file.file_id, name: typeof file.name === "string" ? file.name : "", size: typeof file.size === "number" ? file.size : size };
     }
   }
@@ -149,13 +150,13 @@ function putChunk(url: string, body: Blob, range: string, onProgress: (loaded: n
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     if (range) xhr.setRequestHeader("Content-Range", range);
     xhr.upload.onprogress = (e) => onProgress(e.loaded);
-    xhr.onerror = () => reject(new Error("The upload to KyDrive failed; check your connection and try again."));
+    xhr.onerror = () => reject(new Error(`The upload to ${DRIVE_NAME} failed; check your connection and try again.`));
     xhr.onabort = () => reject(new DOMException("upload cancelled", "AbortError"));
     xhr.onload = () => {
       let data: unknown;
       try { data = JSON.parse(xhr.responseText); } catch { data = undefined; }
       if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new HttpError(`KyDrive refused the upload: ${xhr.status}`, xhr.status, data));
+        reject(new HttpError(`${DRIVE_NAME} refused the upload: ${xhr.status}`, xhr.status, data));
         return;
       }
       resolve(data);
@@ -208,7 +209,8 @@ export function guestDayChoices(max: number): number[] {
   return [...new Set([1, 7, 14, 30, 60, 90, 180, 365].filter((d) => d < max).concat(max))];
 }
 
-const LINK_NOTE = /^ \(([^()]*), KyDrive, link (?:expires [^()]*|does not expire)\)/;
+// Drafts written before the rename say "KyDrive" in the note; recognise both.
+const LINK_NOTE = new RegExp(`^ \\(([^()]*), (?:KyDrive|${DRIVE_NAME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}), link (?:expires [^()]*|does not expire)\\)`);
 
 /**
  * Points each organisation link in root at its guest link and says when that
@@ -222,8 +224,8 @@ export function toGuestLinks(root: HTMLElement, guest: Map<string, DriveLink>) {
     const until = link.expires ? `expires ${new Date(link.expires).toLocaleDateString()}` : "expires";
     const next = a.nextSibling;
     const m = next?.nodeType === Node.TEXT_NODE ? LINK_NOTE.exec(next.textContent ?? "") : null;
-    if (m && next) next.textContent = ` (${m[1]}, KyDrive guest link, ${until})` + (next.textContent ?? "").slice(m[0].length);
-    else a.after(document.createTextNode(` (KyDrive guest link, ${until})`));
+    if (m && next) next.textContent = ` (${m[1]}, ${DRIVE_NAME} guest link, ${until})` + (next.textContent ?? "").slice(m[0].length);
+    else a.after(document.createTextNode(` (${DRIVE_NAME} guest link, ${until})`));
   }
 }
 
@@ -276,7 +278,7 @@ export function pickFromDrive(origin: string, mode: PickMode): Promise<PickedLin
   url.searchParams.set("origin", window.location.origin);
   url.searchParams.set("mode", mode);
   const popup = window.open(url.href, "kydrive-picker", "popup,width=760,height=640");
-  if (!popup) return Promise.reject(new Error("Allow the KyDrive window to open, then try again."));
+  if (!popup) return Promise.reject(new Error(`Allow the ${DRIVE_NAME} window to open, then try again.`));
   return new Promise((resolve) => {
     let settled = false;
     const done = (files: PickedLink[] | PickedCopy[]) => {
@@ -300,6 +302,6 @@ export function pickFromDrive(origin: string, mode: PickMode): Promise<PickedLin
 /** Fetches a picked file through KyPost (contract I2) as a compose attachment. */
 export async function copyFromDrive(fileId: string): Promise<ComposeAttachment> {
   const a = await postJSON<Record<string, unknown>>("/api/kydrive/copies", { fileId });
-  if (typeof a.name !== "string" || typeof a.dataBase64 !== "string" || typeof a.size !== "number") throw new Error("KyDrive gave an unusable file.");
+  if (typeof a.name !== "string" || typeof a.dataBase64 !== "string" || typeof a.size !== "number") throw new Error(`${DRIVE_NAME} gave an unusable file.`);
   return { name: a.name, mimeType: typeof a.mimeType === "string" ? a.mimeType : "application/octet-stream", dataBase64: a.dataBase64, size: a.size };
 }

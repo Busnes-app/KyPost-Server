@@ -1,15 +1,16 @@
 import { useState } from "react";
 import { driveErrorCode, openInDrive } from "../../api/kydrive";
 import { toErrorMessage } from "../../api/client";
+import { APP_NAME, DRIVE_NAME } from "../../brand";
 
 const refusals: Record<string, string> = {
-  too_large: "This file is larger than KyDrive accepts.",
-  quota: "Your KyDrive is full.",
-  sharing_off: "KyPost is not allowed to use your KyDrive. Turn it on in KyDrive settings.",
-  kydrive_off: "KyDrive is not available for your account.",
+  too_large: `This file is larger than ${DRIVE_NAME} accepts.`,
+  quota: `Your ${DRIVE_NAME} is full.`,
+  sharing_off: `${APP_NAME} is not allowed to use your ${DRIVE_NAME}. Turn it on in ${DRIVE_NAME} settings.`,
+  kydrive_off: `${DRIVE_NAME} is not available for your account.`,
   encrypted: "Attachments of encrypted mail stay on your device.",
-  unsupported_type: "This attachment cannot be opened in KyDrive.",
-  editor_off: "KyDrive has no document viewer.",
+  unsupported_type: `This attachment cannot be opened in ${DRIVE_NAME}.`,
+  editor_off: `${DRIVE_NAME} has no document viewer.`,
   too_many_tickets: "Close another opened attachment first."
 };
 
@@ -25,7 +26,7 @@ export function OfficeActions({ messageId, folder, index, name, origin }: { mess
     setBusy(mode);
     setError("");
     openInDrive(mode, messageId, folder, index, origin)
-      .catch((e: unknown) => setError(refusals[driveErrorCode(e)] ?? toErrorMessage(e, "Could not open it in KyDrive.")))
+      .catch((e: unknown) => setError(refusals[driveErrorCode(e)] ?? toErrorMessage(e, `Could not open it in ${DRIVE_NAME}.`)))
       .finally(() => setBusy(""));
   };
   return (
@@ -33,8 +34,8 @@ export function OfficeActions({ messageId, folder, index, name, origin }: { mess
       <button type="button" className="btn-ghost" aria-label={`Open ${name} read-only`} disabled={busy !== ""} onClick={() => run("view")}>
         {busy === "view" ? "Opening…" : "Open"}
       </button>
-      <button type="button" className="btn-ghost" aria-label={`Edit ${name} in KyDrive`} disabled={busy !== ""} onClick={() => run("edit")}>
-        {busy === "edit" ? "Saving to KyDrive…" : "Edit in KyDrive"}
+      <button type="button" className="btn-ghost" aria-label={`Edit ${name} in ${DRIVE_NAME}`} disabled={busy !== ""} onClick={() => run("edit")}>
+        {busy === "edit" ? `Saving to ${DRIVE_NAME}…` : `Edit in ${DRIVE_NAME}`}
       </button>
       {error ? <span className="email-attachments-error" role="alert"> {error}</span> : null}
     </span>

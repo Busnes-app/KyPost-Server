@@ -29,7 +29,7 @@ it("shows each mailbox's usage, warning at 80% and 95%", async () => {
 
 it("explains mailboxes KyPost does not host, and read failures", async () => {
   serve({ mailboxes: [] });
-  expect(await screen.findByText(/Storage is shown for mailboxes KyPost hosts/)).toBeTruthy();
+  expect(await screen.findByText(/Storage is shown for mailboxes Krotri Mail hosts/)).toBeTruthy();
   cleanup();
   serve("down", 503);
   expect((await screen.findByRole("alert")).textContent).not.toBe("");

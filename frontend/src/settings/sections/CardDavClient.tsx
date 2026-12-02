@@ -7,6 +7,7 @@ import {
   syncCardDAVClient,
   type CardDAVClientConfig
 } from "../../api/contacts";
+import { APP_NAME } from "../../brand";
 
 export function CardDavClient() {
   const [clientConfig, setClientConfig] = useState<CardDAVClientConfig | null>(null);
@@ -100,7 +101,7 @@ export function CardDavClient() {
       <h3>CardDAV Client</h3>
       <p className="config-muted">
         Pull contacts down from an external CardDAV server (iCloud, Google, Nextcloud, Fastmail, etc.) into your
-        KyPost address book. Imported contacts then reach the mobile app the same way locally-added ones do.
+        {APP_NAME} address book. Imported contacts then reach the mobile app the same way locally-added ones do.
       </p>
       {managed ? (
         <p className="notice notice-success">

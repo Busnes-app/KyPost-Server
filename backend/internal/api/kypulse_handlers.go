@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -591,11 +592,11 @@ func kypulseTokenSubject(userID, nonce, addr string) string {
 	return userID + "|" + nonce + "|" + hex.EncodeToString(sum[:16])
 }
 
-const kypulseConfirmPage = `<!doctype html><html><head><meta charset="utf-8">` +
+var kypulseConfirmPage = `<!doctype html><html><head><meta charset="utf-8">` +
 	`<title>KyPulse alert mail</title><meta name="robots" content="noindex,nofollow"></head>` +
 	`<body style="font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px">` +
 	`<h1>KyPulse alert mail</h1>{{if .Token}}` +
-	`<p>Confirm to let KyPulse alerts from a KyPost mailbox be sent to this address.</p>` +
+	`<p>Confirm to let KyPulse alerts from a ` + brand.Name() + ` mailbox be sent to this address.</p>` +
 	`<form method="post" action="/kypulse/confirm?t={{.Token}}">` +
 	`<button type="submit" style="font-size:1rem;padding:10px 18px;cursor:pointer">Confirm</button></form>` +
 	`<p style="color:#666">If you did not expect this, close this page: nothing is sent to this address unless you confirm.</p>` +

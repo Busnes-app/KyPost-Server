@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -325,5 +326,5 @@ func (s *Server) currentSSOEpoch(ctx context.Context) (uint64, error) {
 // caller is not signed out, the service is.
 func writeUnavailable(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", strconv.Itoa(int(sharedTimeout.Seconds())))
-	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "unavailable", "error": "KyPost is temporarily unavailable; you have not been signed out. Try again shortly."})
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "unavailable", "error": brand.Name() + " is temporarily unavailable; you have not been signed out. Try again shortly."})
 }

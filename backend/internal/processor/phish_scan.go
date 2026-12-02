@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -34,10 +35,12 @@ import (
 // Reason strings reach both the user (as the client warning banner) and the
 // audit log (the Decision's Detail, via GET /api/decisions), so they are
 // phrased for a person rather than as error codes.
-const (
+// The app name comes from brand.json; the kypost:// scheme is an identifier
+// and stays.
+var (
 	reasonAppDeepLink       = "contains a kypost:// app link"
-	reasonSensitiveEndpoint = "links to a KyPost pairing or pickup endpoint"
-	reasonSystemNotice      = "impersonates a KyPost system notice"
+	reasonSensitiveEndpoint = "links to a " + brand.Name() + " pairing or pickup endpoint"
+	reasonSystemNotice      = "impersonates a " + brand.Name() + " system notice"
 )
 
 // phishFinding is the scan result. An empty Reason means clean -- there is no

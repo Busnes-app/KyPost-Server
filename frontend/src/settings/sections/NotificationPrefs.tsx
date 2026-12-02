@@ -11,6 +11,7 @@ import {
 } from "../../pages/config/notifications";
 import type { LabelsResponse } from "../../pages/config/settings";
 import { ContentPreviewWarningDialog } from "../../components/ContentPreviewWarningDialog";
+import { APP_NAME } from "../../brand";
 
 // cfg and labelsFromImap looked like candidates to share with ConfigPage
 // (the admin-only Labels tab and EmailServer's post-save refresh both touch
@@ -121,7 +122,7 @@ export function NotificationPrefs() {
     try {
       await registerDeviceForPush();
       const result = await postJSON<NotificationTestResponse>("/api/notifications/test", {
-        title: "KyPost Test Notification",
+        title: `${APP_NAME} Test Notification`,
         body: "This test notification was sent to all of your subscribed devices."
       });
       const nativeDevices = result.nativeDevices ?? 0;

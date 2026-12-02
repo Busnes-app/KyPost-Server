@@ -11,7 +11,8 @@
     "test:browser": "playwright test",
     "lint": "node lint/node_modules/eslint/bin/eslint.js --config lint/eslint.config.js src",
     "prebuild": "node src/ky-ui/check-vendor.mjs",
-    "pretest": "node src/ky-ui/check-vendor.mjs",
+    "pretest": "node src/ky-ui/check-vendor.mjs && npm run check-brand",
+    "check-brand": "cd .. && node frontend/src/ky-ui/check-brand.mjs frontend backend",
     "build:pgp-wasm": "bash ../scripts/build-pgp-wasm.sh"
   },
   "dependencies": {

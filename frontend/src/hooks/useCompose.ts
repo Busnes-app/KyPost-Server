@@ -46,6 +46,7 @@ import {
   saveDraftSnapshot
 } from "../app/draftAutosave";
 import { useComposeDrive } from "./useComposeDrive";
+import { APP_NAME } from "../brand";
 
 // loadQuill pulls the editor and its theme CSS in one chunk. The module is
 // cached after the first call, so reopening compose costs nothing.
@@ -687,7 +688,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     await postJSON<{ ok: boolean }>("/api/mail/send", {
       from: composeFrom,
       to: address,
-      subject: "[Encrypted] Email Sent by KyPost",
+      subject: OUTER_PLACEHOLDER_SUBJECT,
       body:
         "You've received a message that was sent encrypted.\n\n" +
         "Since there's no PGP key on file for your address, you can read it once at the link below. " +
@@ -936,7 +937,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
       return;
     }
     if (composeFromRequired && !composeFrom) {
-      setComposeError("Choose the address to reply from: KyPost could not tell which of your addresses received this message.");
+      setComposeError(`Choose the address to reply from: ${APP_NAME} could not tell which of your addresses received this message.`);
       return;
     }
     setComposeSending(true);

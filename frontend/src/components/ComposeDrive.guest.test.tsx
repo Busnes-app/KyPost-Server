@@ -64,7 +64,7 @@ async function atStepUp() {
   await act(async () => { await drive.driveRecipientsOk(root.innerHTML, ["dana@partner.example"]); });
   api.link.mockRejectedValueOnce(new HttpError("step up", 403, { code: "step_up_required" }));
   fireEvent.click(screen.getByRole("button", { name: "Send a guest link instead" }));
-  await screen.findByText(/confirm it is you before KyPost makes them/);
+  await screen.findByText(/confirm it is you before Krotri Mail makes them/);
   fireEvent.change(document.querySelector('.compose-drive-stepup input[type="password"]') as HTMLInputElement, { target: { value: "pw" } });
 }
 

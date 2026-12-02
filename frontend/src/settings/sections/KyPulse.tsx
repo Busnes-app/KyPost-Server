@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { deleteJSON, getJSON, postJSON, putJSON, toErrorMessage } from "../../api/client";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
 type State = {
   available: boolean;
@@ -47,7 +48,7 @@ export function KyPulse() {
     <h3>KyPulse</h3>
     {error && <p className="notice notice-error" role="alert">{error}</p>}
     {!state && !error && <p>Loading…</p>}
-    {state && !state.available && <p>Alert mail with KyPulse is not connected on this server. It needs KyPulse and KyPost to sign in through KyIdentity, which pairs them. It lets KyPulse send monitoring alerts from your mailbox to addresses you list.</p>}
+    {state && !state.available && <p>Alert mail with KyPulse is not connected on this server. It needs KyPulse and {APP_NAME} to sign in through {ACCOUNT_NAME}, which pairs them. It lets KyPulse send monitoring alerts from your mailbox to addresses you list.</p>}
     {state?.available && <>
       <label>
         <input type="checkbox" checked={state.enabled} disabled={busy}

@@ -16,6 +16,8 @@ import (
 	"github.com/emersion/go-msgauth/dkim"
 	"github.com/emersion/go-msgauth/dmarc"
 	"golang.org/x/net/publicsuffix"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 )
 
 // DNSResolver is the system resolver as the deliverability check uses it;
@@ -209,7 +211,7 @@ func checkDKIMKey(q dnsQuery, k DKIMKey) DNSCheck {
 // fetched record. Nothing is sent.
 func dkimSelfTest(k DKIMKey, record string) bool {
 	domain := k.Domain
-	msg := "From: dkim-check@" + domain + "\r\nTo: dkim-check@" + domain + "\r\nSubject: KyPost DKIM check\r\nDate: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\nMessage-ID: <dkim-check@" + domain + ">\r\n\r\nKyPost DKIM self-test. Never sent.\r\n"
+	msg := "From: dkim-check@" + domain + "\r\nTo: dkim-check@" + domain + "\r\nSubject: " + brand.Name() + " DKIM check\r\nDate: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\nMessage-ID: <dkim-check@" + domain + ">\r\n\r\n" + brand.Name() + " DKIM self-test. Never sent.\r\n"
 	signed, err := k.sign([]byte(msg))
 	if err != nil {
 		return false

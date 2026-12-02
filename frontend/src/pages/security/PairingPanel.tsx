@@ -10,6 +10,7 @@ import {
   pairingBarColor
 } from "./format";
 import { buildNativePairingLink } from "./pairingLink";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
 /**
  * "Pair a new device" — the QR code, its expiry bar, and the desktop deep link.
@@ -270,7 +271,7 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
             and works once.
           </p>
           {!needConfirm ? null : ssoSession ? (
-            <p className="sec-muted">You will confirm with KySignOn.</p>
+            <p className="sec-muted">You will confirm with {ACCOUNT_NAME}.</p>
           ) : (
             <label className="sec-label">
               <span>Account password</span>
@@ -307,7 +308,7 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
     <div className="sec-pairing">
       {approvals}
       <p className="sec-muted">
-        Scan this from the KyPost app to pair a device. The app receives the server URL automatically.
+        Scan this from the {APP_NAME} app to pair a device. The app receives the server URL automatically.
         This code is good for {Math.round(ttlMs / 1000)} seconds and works once. The device can
         read mail only after you approve it here.
       </p>

@@ -4,6 +4,7 @@ import { credentialFields, deriveCredential } from "../../api/auth";
 import { getJSON, postJSON, toErrorMessage, uploadWithProgress } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { MailImportAccount } from "./MailImportAccount";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
 type Mailbox = { id: string; addresses: { address: string }[] };
 export type ImportStatus = {
@@ -136,7 +137,7 @@ export function MailImport() {
     <h3>Import mail</h3>
     {error && <p className="notice notice-error" role="alert">{error}</p>}
     {notice && <p className="notice" role="status">{notice}</p>}
-    {mailboxes.length === 0 ? <p>Import is available for mailboxes KyPost hosts.</p> : <>
+    {mailboxes.length === 0 ? <p>Import is available for mailboxes {APP_NAME} hosts.</p> : <>
       <p className="notice notice-warning">Imported mail is not scanned for spam, not run through your rules, and sends no notifications. Only import mail you trust. Imported mail is encrypted to your key like delivered mail, once you have one.</p>
       <fieldset className="config-card config-grid" disabled={busy || running}>
         <legend>Import from</legend>
@@ -149,7 +150,7 @@ export function MailImport() {
         </label>}
       </fieldset>
       {mode === "account" ? <MailImportAccount mailbox={mailbox} ssoSession={ssoSession} disabled={running} onStarted={s => { setError(""); setNotice(""); setLost(false); setStatus(old => ({ ...old, ...s })); }} /> : <>
-      <p>Bring mail from another app: an mbox file (Thunderbird, Apple Mail, Google Takeout, or a KyPost export), a single .eml message, or a zip of .eml files. Messages are stored as parsed from the file, marked read, in the folder you choose. Importing the same file again skips the messages already there.{limits}</p>
+      <p>Bring mail from another app: an mbox file (Thunderbird, Apple Mail, Google Takeout, or a {APP_NAME} export), a single .eml message, or a zip of .eml files. Messages are stored as parsed from the file, marked read, in the folder you choose. Importing the same file again skips the messages already there.{limits}</p>
       <fieldset className="config-card config-grid" disabled={busy || running}>
         <legend>What to import</legend>
         <label>Folder (existing or new)
@@ -160,7 +161,7 @@ export function MailImport() {
         <label>File (.mbox, .eml, .zip, or an mbox without an extension)
           <input aria-label="File" type="file" onChange={e => setFile(e.target.files?.[0] ?? null)} />
         </label>
-        {ssoSession ? <p>You will confirm with KySignOn.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
+        {ssoSession ? <p>You will confirm with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
         <button className="button" disabled={!mailbox || !file || (!ssoSession && !password)} onClick={() => void start()}>Import mail</button>
       </fieldset>
       </>}

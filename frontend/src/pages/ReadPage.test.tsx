@@ -762,7 +762,7 @@ describe("reader sender blocks", () => {
     const domain = within(await screen.findByRole("dialog", { name: "Block domain" }));
     expect(domain.getByText("publisher.example")).toBeDefined();
     expect(domain.getByText(/Only this exact domain matches, not its subdomains/)).toBeDefined();
-    await user.click(domain.getByRole("button", { name: "Confirm with KySignOn" }));
+    await user.click(domain.getByRole("button", { name: "Confirm with Krotri Account" }));
     expect(await within(reader).findByText("Sender block added.")).toBeDefined();
     expect(within(reader).getByRole("heading", { name: "Weekly Digest" })).toBeDefined();
     expect(postJSON.mock.calls).toEqual([["/api/mail/blocks", { kind: "domain", value: "publisher.example" }, { "X-KyPost-User": "member-a" }]]);
