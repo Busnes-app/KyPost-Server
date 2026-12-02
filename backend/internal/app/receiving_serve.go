@@ -126,6 +126,11 @@ func runReceivingServe(args []string) error {
 		return err
 	}
 	defer r.close()
+	if r.tenancy != nil {
+		if err := r.openHostedSorter(); err != nil {
+			return err
+		}
+	}
 	ln, err := listenReceiving(receivingSocket())
 	if err != nil {
 		return err

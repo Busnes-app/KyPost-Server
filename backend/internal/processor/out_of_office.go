@@ -30,9 +30,12 @@ import (
 // directory lookup.
 var (
 	oooSendSMTP    = mailmsg.SMTPDeliver
-	oooQueueNative = func(ctx context.Context, p *Poller, mailboxID, id string, job mailbox.OutboundJob) error {
+	oooQueueNative = func(ctx context.Context, p *Poller, domains *sso.NativeDomainStore, mailboxID, id string, job mailbox.OutboundJob) error {
+		if domains == nil {
+			domains = sso.NewNativeDomainStore(p.configDir)
+		}
 		return sso.NativeOutbound{ConfigDir: p.configDir, StateRoot: p.stateDir, SecretDir: config.SecretDir(), Accounts: p.users,
-			Domains: sso.NewNativeDomainStore(p.configDir), Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log}.Queue(ctx, mailboxID, id, job)
+			Domains: domains, Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log}.Queue(ctx, mailboxID, id, job)
 	}
 	// oooAddressOrg is the org of the account owning an active native
 	// address, "" for none or on any read failure.
@@ -249,22 +252,19 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 		skip(reason)
 		return
 	}
+	p.sendOutOfOffice(ctx, uc, orig, account, "Automatic reply: "+oooSubject(msg.Subject), msg.ID, now, skip, p.currentConfig(), nil)
+}
+
+func (p *Poller) sendOutOfOffice(ctx context.Context, uc userCtx, orig oooOriginal, account, subject, logID string, now time.Time, skip func(string), cfg config.Config, domains *sso.NativeDomainStore) {
 	u, err := p.users.Get(uc.id)
 	if err != nil || !u.Active {
 		skip("account")
 		return
 	}
-	text := uc.ooo.LocalMessage
-	if !p.oooLocal(ctx, uc, u, orig.sender) {
-		switch {
-		case !p.currentConfig().OutOfOfficeRemote || uc.ooo.RemoteMode() == config.RemoteOff:
-			skip("remote_off")
-			return
-		case uc.ooo.RemoteMode() == config.RemoteContacts && !uc.knownSenders[orig.sender]:
-			skip("not_contact")
-			return
-		}
-		text = uc.ooo.RemoteMessage
+	text, reason := p.oooText(ctx, uc, u, orig.sender, cfg)
+	if reason != "" {
+		skip(reason)
+		return
 	}
 	if strings.TrimSpace(text) == "" {
 		skip("no_text")
@@ -276,18 +276,39 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 		skip("already_answered")
 		return
 	}
-	if refused := p.admitOOO(ctx, u, key, orig.sender, now); refused != "" {
+	if refused := p.admitOOO(ctx, u, key, orig.sender, now, cfg.SendQuota); refused != "" {
 		skip(refused)
 		return
 	}
-	inReplyTo, refs := mailmsg.ReplyThreading(orig.messageID, orig.references, orig.inReplyTo)
-	reply := mailmsg.Message{From: account, To: []string{orig.sender}, Subject: "Automatic reply: " + oooSubject(msg.Subject),
+	var inReplyTo string
+	var refs []string
+	if domains == nil {
+		inReplyTo, refs = mailmsg.ReplyThreading(orig.messageID, orig.references, orig.inReplyTo)
+	}
+	reply := mailmsg.Message{From: account, To: []string{orig.sender}, Subject: subject,
 		Body: text, Mode: "plain", InReplyTo: inReplyTo, References: refs, AutoReplied: true}.Stamp().Build()
-	if err := p.sendOOO(ctx, uc, u, account, orig.sender, reply); err != nil {
-		p.log.Error("out-of-office reply failed", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
+	if err := p.sendOOO(ctx, uc, u, account, orig.sender, reply, domains); err != nil {
+		if domains != nil {
+			p.log.Error("out-of-office reply failed", "user_id", uc.id, "message_id", logID)
+		} else {
+			p.log.Error("out-of-office reply failed", "user_id", uc.id, "message_id", logID, "error", err.Error())
+		}
 		return
 	}
-	p.log.Info("out-of-office reply sent", "user_id", uc.id, "message_id", msg.ID)
+	p.log.Info("out-of-office reply sent", "user_id", uc.id, "message_id", logID)
+}
+
+func (p *Poller) oooText(ctx context.Context, uc userCtx, u users.User, sender string, cfg config.Config) (string, string) {
+	if p.oooLocal(ctx, uc, u, sender) {
+		return uc.ooo.LocalMessage, ""
+	}
+	if !cfg.OutOfOfficeRemote || uc.ooo.RemoteMode() == config.RemoteOff {
+		return "", "remote_off"
+	}
+	if uc.ooo.RemoteMode() == config.RemoteContacts && !uc.knownSenders[sender] {
+		return "", "not_contact"
+	}
+	return uc.ooo.RemoteMessage, ""
 }
 
 // oooSubject is the original subject, header-sanitised and cut.
@@ -347,7 +368,7 @@ func (p *Poller) oooSameOrg(u users.User, sender string) bool {
 // path uses (sendadmit: SES pauses and suppressions, the org being served,
 // the account's quota and its org's ceiling), keyed by the claim so it is
 // never charged twice. It names why the reply may not go, or "".
-func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string, now time.Time) string {
+func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string, now time.Time, install config.SendQuota) string {
 	a := sendadmit.Admitter{Store: p.globalStore}
 	if v, _ := config.SESVerifier(); v != nil {
 		a.SES = true
@@ -355,7 +376,7 @@ func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string,
 	if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil {
 		a.Tenancy, a.StaffOrg = g.DB, g.StaffOrg
 	}
-	_, err := a.Admit(ctx, "ooo-"+key, u, []string{sender}, p.currentConfig().SendQuota, now)
+	_, err := a.Admit(ctx, "ooo-"+key, u, []string{sender}, install, now)
 	var suppressed *state.SuppressedError
 	switch {
 	case err == nil:
@@ -373,7 +394,7 @@ func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string,
 
 // sendOOO sends the reply from the mailbox: native mail through the outbox,
 // which files Sent; an external account through its SMTP server, then Sent.
-func (p *Poller) sendOOO(ctx context.Context, uc userCtx, u users.User, from, to string, raw []byte) error {
+func (p *Poller) sendOOO(ctx context.Context, uc userCtx, u users.User, from, to string, raw []byte, domains *sso.NativeDomainStore) error {
 	if uc.mailbox != "" {
 		wire, err := mailmsg.NormalizeSMTPMessage(raw)
 		if err != nil {
@@ -388,7 +409,7 @@ func (p *Poller) sendOOO(ctx context.Context, uc userCtx, u users.User, from, to
 		if u.PGPKeyring != nil {
 			job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 		}
-		return oooQueueNative(ctx, p, uc.mailbox, id, job)
+		return oooQueueNative(ctx, p, domains, uc.mailbox, id, job)
 	}
 	payload, exists, err := mailmsg.ReadIMAPConfigPayload(p.userIMAPConfigPath(uc.id), p.imapKeyPath)
 	if err != nil || !exists {

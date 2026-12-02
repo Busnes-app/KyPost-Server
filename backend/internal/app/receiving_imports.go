@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -50,6 +51,12 @@ func startLeasedImport(ctx context.Context, d runDeps) (<-chan struct{}, error) 
 	if err != nil {
 		return nil, err
 	}
+	r.hostedPoller, err = processor.New(d.cfg, d.logger, r.state, r.accounts, r.stateDir, r.configDir, nil, nil, nil)
+	if err != nil {
+		_ = r.close()
+		return nil, err
+	}
+	r.hostedPoller.SetOrgGate(&tenancy.Gate{DB: r.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 	var wg sync.WaitGroup
 	for range importWorkers {
 		holder, err := fsutil.NewUUIDv4()
@@ -232,7 +239,12 @@ func (r *receivingRuntime) writeMailbox(ctx context.Context, holder string, d in
 	for _, b := range mine {
 		addresses = append(addresses, b.Address)
 	}
-	return r.withAuthority(ctx, true, []string{owner.Mailbox}, addresses, nil, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
+	copy := d.Copies[owner.Mailbox]
+	if v := copy.Verdict; v != nil {
+		ctx = mailbox.WithVerdicts(ctx, map[mailbox.Owner]mailbox.Verdict{owner: *v})
+	}
+	var replyFrom string
+	err = r.withAuthority(ctx, true, []string{owner.Mailbox}, addresses, nil, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
 		admitted := current[owner.Mailbox]
 		if admitted.Owner != owner {
 			return errBindingRetired
@@ -260,9 +272,27 @@ func (r *receivingRuntime) writeMailbox(ctx context.Context, holder string, d in
 			if ok, err := tenancy.TakeImportLease(ctx, r.tenancy, owner.Mailbox, holder); err != nil || !ok {
 				return errors.Join(errLeaseLost, err)
 			}
-			return r.holding.ImportMailbox(ctx, d, "INBOX", store)
+			reply := r.hostedPoller != nil && copy.Kind == ingress.CopyOwner && copy.Verdict != nil && copy.Verdict.AutoReplyPeriod != ""
+			if reply {
+				if found, err := store.HasReceipt(ctx, d.Gateway, d.ID); err != nil || found {
+					return err
+				}
+			}
+			if err := r.holding.ImportMailbox(ctx, d, "INBOX", store); err != nil {
+				return err
+			}
+			if reply {
+				replyFrom = admitted.Address
+			}
+			return nil
 		})
 	})
+	if err == nil && replyFrom != "" {
+		replyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		r.hostedPoller.SendHostedReply(replyCtx, owner, replyFrom, copy.Verdict.AutoReplyPeriod, addresses, copy.Raw, r.domains)
+	}
+	return err
 }
 
 // obligationDone reads mailbox m's obligation for delivery (gateway, id): retired when

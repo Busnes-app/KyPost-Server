@@ -222,6 +222,8 @@ type receivingRuntime struct {
 	forwardState     *state.Store
 	forwardSort      func(context.Context, mailbox.Owner, []byte) (mailbox.Verdict, bool)
 	closeForwardSort func()
+	hostedPoller     *processor.Poller
+	hostedLookupTXT  func(context.Context, string) ([]string, error)
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
@@ -243,6 +245,9 @@ func (r *receivingRuntime) placeBodies() error {
 }
 
 func (r *receivingRuntime) close() error {
+	if r.hostedPoller != nil {
+		r.hostedPoller.Stop()
+	}
 	if r.unplace != nil {
 		r.unplace()
 	}
@@ -320,6 +325,11 @@ func runReceivingCommand(args []string, input io.Reader) error {
 		return &receivingCommandError{err: err, code: receivingExit(err)}
 	}
 	defer r.close()
+	if r.tenancy != nil && args[0] == "accept" {
+		if err := r.openHostedSorter(); err != nil {
+			return &receivingCommandError{err: err, code: 1}
+		}
+	}
 	return r.run(ctx, args, input)
 }
 
@@ -971,7 +981,7 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 			return err
 		}
 	}
-	if r.gatewayID() != receivingGateway || r.tenancy != nil {
+	if r.tenancy == nil && r.gatewayID() != receivingGateway {
 		scan.verdict = ingress.ScanUnknown
 	}
 	if err := r.commitAccept(ctx, d, sender, raw, proofs, scan.verdict); err != nil {
@@ -993,6 +1003,10 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 		forwards = append(forwards, f.job)
 	}
 	cancel()
+	verdicts, err := r.hostedVerdicts(ctx, d, raw, scan)
+	if err != nil {
+		return err
+	}
 	return r.frozenAuthority(ctx, true, d, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
@@ -1039,6 +1053,18 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				if sealed, err = r.sealCopies(ctx, d.ID, raw, current); err != nil {
 					return err
 				}
+				for id, c := range sealed {
+					if scan == ingress.ScanSuspect {
+						c.Verdict = &mailbox.Verdict{Hosted: true, Folder: "Junk", Detail: "receiving scanner filed in Junk"}
+					} else if v, ok := verdicts[current[id].Owner]; ok {
+						if c.Kind != ingress.CopyOwner {
+							v.AutoReplyPeriod = ""
+						}
+						c.Verdict = &v
+					}
+					sealed[id] = c
+				}
+				scan = ingress.ScanUnknown // never grants forwarding authority in hosted mode
 			} else if len(current) == 1 && len(prepared) == 1 && !prepared[0].KeepCopy {
 				f := prepared[0]
 				if a, ok := current[f.Scope.Mailbox]; ok {

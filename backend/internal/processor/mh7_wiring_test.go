@@ -67,7 +67,7 @@ func TestPollerSetOrgGatePassedToOOOQueueNative(t *testing.T) {
 	}
 	// Verify oooQueueNative runs with p.orgGate wired (with nil Accounts, Queue stops before
 	// org check only on invalid mailbox; check wiring directly by inspecting error path).
-	err := oooQueueNative(context.Background(), p, "nonexistent", "ooo-1", mailbox.OutboundJob{})
+	err := oooQueueNative(context.Background(), p, nil, "nonexistent", "ooo-1", mailbox.OutboundJob{})
 	if err == nil {
 		t.Fatal("expected error queueing to nonexistent mailbox")
 	}
