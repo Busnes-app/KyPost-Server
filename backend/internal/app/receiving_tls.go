@@ -344,6 +344,9 @@ func runReceivingServeTLS(address string) error {
 		return err
 	}
 	defer r.close()
+	if err := r.openHostedSorter(); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", addr.String())
 	if err != nil {
 		return err

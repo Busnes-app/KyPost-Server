@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -25,48 +26,68 @@ import (
 // are returned and nothing is stored: no embedding, no snippet. ok is false when the
 // mail will stay plaintext or the owner cannot be loaded; the poller sorts it then.
 func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
-	return p.sortIncoming(ctx, owner, raw, false)
+	v, ok, _ := p.sortIncoming(ctx, owner, raw, false, nil)
+	return v, ok
 }
 
 // SortForwardCandidate runs only a conclusive local rules/labeling decision.
 // The SMTP receiver must not start extra classifier requests on the DATA path.
 func (p *Poller) SortForwardCandidate(ctx context.Context, owner mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
-	v, ok := p.sortIncoming(ctx, owner, raw, true)
+	v, ok, _ := p.sortIncoming(ctx, owner, raw, true, nil)
 	return v, ok && v.ForwardClean
 }
 
-func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte, forward bool) (mailbox.Verdict, bool) {
-	if p.globalStore != nil && p.globalStore.IncomingEncryptionOff() {
-		return mailbox.Verdict{}, false
+type hostedSort struct {
+	optional  context.Context
+	autoReply func(context.Context, users.User, userCtx, mail.Header) string
+}
+
+func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte, forward bool, hosted *hostedSort) (mailbox.Verdict, bool, error) {
+	if hosted == nil && p.globalStore != nil && p.globalStore.IncomingEncryptionOff() {
+		return mailbox.Verdict{}, false, nil
 	}
 	u, err := p.users.GetBySSOSubIssuer(owner.Issuer, owner.Subject)
-	if err != nil || usableIncomingKey(u) != nil {
-		return mailbox.Verdict{}, false
+	if err != nil {
+		return mailbox.Verdict{}, false, err
+	}
+	if hosted == nil && usableIncomingKey(u) != nil {
+		return mailbox.Verdict{}, false, nil
 	}
 	parsed, err := imapadapter.ParseRawContent(raw)
 	if err != nil || parsed.Content.PGPEncrypted {
-		return mailbox.Verdict{}, false // malformed, too large or already encrypted: as today
+		return mailbox.Verdict{}, false, nil // malformed, too large or already encrypted: as today
 	}
 	head, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
-		return mailbox.Verdict{}, false
+		return mailbox.Verdict{}, false, nil
 	}
-	uc, rulesComplete, err := p.importSortContext(u.ID, forward)
+	uc, rulesComplete, err := p.importSortContext(u.ID, forward || hosted != nil)
 	if err != nil {
-		p.log.Error("import sorting skipped; the poller files this message", "user_id", u.ID, "error", err.Error())
-		return mailbox.Verdict{}, false
+		if hosted == nil {
+			p.log.Error("import sorting skipped; the poller files this message", "user_id", u.ID, "error", err.Error())
+		}
+		return mailbox.Verdict{}, false, err
 	}
+	uc.receiptOnly = hosted != nil
 	ctx, cancel := context.WithTimeout(ctx, perMessageTimeout)
 	defer cancel()
 	o := imapadapter.OverviewFromHeaders(0, head.Header)
 	msg := imapadapter.Message{ID: "import", Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Body: parsed.Text, BodyHTML: parsed.HTML, HasAttachments: parsed.Content.HasAttachments}
 	uc.headers = map[int]map[string][]string{0: head.Header}
 	outcome := rules.Evaluate(ctx, rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: uc.headers[0]}, uc.rules)
-	v := mailbox.Verdict{Detail: "sorted at import, then encrypted"}
-	if forward && !outcome.Stopped && uc.autoLabelEnabled {
-		return mailbox.Verdict{}, false
+	if hosted != nil {
+		if err := ctx.Err(); err != nil {
+			return mailbox.Verdict{}, false, err
+		}
+		if !rulesComplete {
+			return mailbox.Verdict{}, false, errors.New("hosted receive could not read all mailbox rules")
+		}
 	}
-	classified := outcome.Stopped
+	v := mailbox.Verdict{Detail: "sorted at import, then encrypted", Hosted: hosted != nil}
+	if forward && !outcome.Stopped && uc.autoLabelEnabled {
+		return mailbox.Verdict{}, false, nil
+	}
+	classified, discard := outcome.Stopped, false
 	labels := map[string]string{}
 	for _, a := range outcome.Applied {
 		value := strings.TrimSpace(a.Value)
@@ -93,21 +114,33 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 		case "archive":
 			v.Folder = "Archive"
 		case "spam":
-			v.Folder = "Junk"
+			v.Folder, discard = "Junk", true
 		case "delete":
-			v.Folder = "Trash"
+			v.Folder, discard = "Trash", true
 		}
 	}
 	if len(outcome.Matched) > 0 {
 		v.Detail = "rule(s) applied at import: " + strings.Join(outcome.Matched, ", ")
 	}
 	if !outcome.Stopped {
-		label, detail, decided, err := p.chooseLabel(ctx, uc, msg, 0, p.classifier.OnMachine(), "sorted at import, then encrypted")
+		decisionCtx := ctx
+		if hosted != nil {
+			decisionCtx = hosted.optional
+		}
+		label, detail, decided := disabledLabelingFallback(uc.allowlist), "sorting time budget reached", false
+		var err error
+		if hosted == nil || decisionCtx.Err() == nil {
+			label, detail, decided, err = p.chooseLabel(decisionCtx, uc, msg, 0, p.classifier.OnMachine(), "sorted at import, then encrypted")
+		}
 		switch {
 		case errors.Is(err, errIncomingRateLimited):
 			label, detail = disabledLabelingFallback(uc.allowlist), "classifier rate limit reached; sorted at import, then encrypted"
 		case err != nil:
-			p.log.Error("import classification failed; fallback label applied", "user_id", u.ID, "error", err.Error())
+			if hosted == nil {
+				p.log.Error("import classification failed; fallback label applied", "user_id", u.ID, "error", err.Error())
+			} else {
+				p.log.Error("edge classification failed; fallback label applied", "user_id", u.ID)
+			}
 			label, detail = disabledLabelingFallback(uc.allowlist), "classifier unavailable; sorted at import, then encrypted"
 		}
 		classified = decided
@@ -125,13 +158,20 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	for _, l := range labels {
 		v.Labels = append(v.Labels, l)
 	}
-	v.ForwardClean = rulesComplete && classified && ctx.Err() == nil && !parsed.MIMEWarnings &&
+	clean := rulesComplete && ctx.Err() == nil && !parsed.MIMEWarnings &&
 		!forbiddenForwardMIME(head.Header, parsed) && !unsafeForwardLabel(v.Folder) && !unsafeForwardLabel(v.Label) &&
 		scanForAppImpersonation(msg.Subject, msg.Body, msg.BodyHTML).Reason == ""
 	for _, label := range v.Labels {
-		v.ForwardClean = v.ForwardClean && !unsafeForwardLabel(label)
+		clean = clean && !unsafeForwardLabel(label)
 	}
-	return v, true
+	if hosted != nil {
+		if clean && !discard && hosted.optional.Err() == nil {
+			v.AutoReplyPeriod = hosted.autoReply(hosted.optional, u, uc, head.Header)
+		}
+	} else {
+		v.ForwardClean = clean && classified
+	}
+	return v, true, nil
 }
 
 func unsafeForwardLabel(label string) bool {
@@ -171,13 +211,13 @@ func unsafeForwardMediaType(media string) bool {
 
 // importSortContext loads what sorting one message needs, and nothing that touches the
 // mailbox: settings, runnable rules, known senders and the embedding head.
-func (p *Poller) importSortContext(userID string, forward bool) (userCtx, bool, error) {
+func (p *Poller) importSortContext(userID string, readOnly bool) (userCtx, bool, error) {
 	primary, err := p.userStore(userID)
 	if err != nil {
 		return userCtx{}, false, err
 	}
 	var settings config.UserSettings
-	if forward {
+	if readOnly {
 		settings, err = config.LoadUserSettings(p.userSettingsPath(userID))
 		if !settings.Labels.Seeded {
 			config.SeedUserLabels(&settings, p.currentConfig())

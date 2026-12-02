@@ -188,6 +188,8 @@ type userCtx struct {
 	kycalOrg string
 	// ooo is the user's out-of-office reply; zero for an extra mailbox.
 	ooo config.OutOfOffice
+	// receiptOnly suppresses the polling health and AI-credit writes.
+	receiptOnly bool
 }
 
 var errIncomingEncryptionExtraMailbox = errors.New("incoming encryption is on for the owner of an extra mailbox; disable it or the mailbox")
@@ -1209,7 +1211,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
 		}
 		p.forwardInvitation(ctx, uc, msg)
-		if !phish {
+		if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
 			p.outOfOfficeReply(ctx, uc, msg, ownAddress)
 		}
 		if headersErr != nil {
@@ -1656,14 +1658,8 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 	if msg.ParseError {
 		return imapadapter.ErrMalformedMIME
 	}
-	if uc.encryptIncoming && !msg.PGPEncrypted && !msg.TooLarge {
-		if err := p.encryptIncomingMessage(ctx, uc, msg); err != nil {
-			return &incomingEncryptionErr{err}
-		}
-		return nil
-	}
 	// Sorted at import, before the seal: record that verdict, and run nothing again.
-	if mail, ok := uc.mail.(importVerdicts); ok && msg.PGPEncrypted {
+	if mail, ok := uc.mail.(importVerdicts); ok && (msg.PGPEncrypted || p.orgGate != nil) {
 		id, _ := strconv.ParseInt(strings.TrimSpace(msg.ID), 10, 64)
 		v, found, err := mail.ImportVerdict(ctx, id)
 		if err != nil {
@@ -1672,6 +1668,12 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		if found {
 			return p.recordImportVerdict(ctx, uc, mail, v, true)
 		}
+	}
+	if uc.encryptIncoming && !msg.PGPEncrypted && !msg.TooLarge {
+		if err := p.encryptIncomingMessage(ctx, uc, msg); err != nil {
+			return &incomingEncryptionErr{err}
+		}
+		return nil
 	}
 	// A message ListUnreadInbox flagged as too large to safely fetch (see
 	// imapadapter.Message.TooLarge and mailmsg.MaxInboundMessageBytes) skips
@@ -2488,6 +2490,9 @@ func (p *Poller) classifyMessage(ctx context.Context, uc userCtx, msg imapadapte
 	var noLabel *classifier.NoAllowedLabelError
 	if errors.As(err, &noLabel) {
 		label, err = noLabel.Output, nil
+	}
+	if uc.receiptOnly {
+		return label, err
 	}
 	if err != nil {
 		if errors.Is(err, classifier.ErrCreditsExhausted) {

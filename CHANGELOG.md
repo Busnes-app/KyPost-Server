@@ -20,6 +20,8 @@ version.
 ## Unreleased
 
 - Hosted MX: an unreachable recipient cell is deferred at `RCPT TO`. The message body goes only to cells for accepted recipients, and replaying the same internal transaction does not deliver twice. Single-tenant reception is unchanged.
+- Hosted incoming mail now applies Junk, mailbox rules and classification before encryption. Out-of-office can answer newly sealed mail with a valid From-aligned DKIM signature without copying the original subject or body.
+
 - Deleting, archiving, moving or marking many messages on the web is fast. The selected rows leave the list at once and come back with a message if the server refuses. On an IMAP account the server now sends one command for the whole selection instead of two to five per message: 20 deletes at 30 ms to the mail server took 1.4 s and now take about 0.14 s. A native mailbox checks access once per request instead of once per message.
 - Multi-tenant mode (test build only): `receiving init` now works on a replica. It reads the PostgreSQL-held accounts as `receiving serve` does, and running it again, or after a crash halfway, reuses the cell's buffer. A replica with fresh local state recreates its owner-only receiving directory once init has run. Before then, startup with receiving on refuses and names `receiving init` (Run 6a P3).
 
