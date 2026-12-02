@@ -69,9 +69,8 @@ export function messageIDsIn(byTab: Record<string, InboxEmail[]>): Set<string> {
   return ids;
 }
 
-// withoutMessages drops every named message from every tab — the optimistic
-// half of an inbox action, applied the moment the server accepts it rather
-// than after a reload confirms it.
+// withoutMessages drops every named message from every tab at the start of an
+// optimistic inbox action.
 export function withoutMessages(
   byTab: Record<string, InboxEmail[]>,
   messageIds: string[]
@@ -84,11 +83,19 @@ export function withoutMessages(
   return next;
 }
 
-// withRestored puts the named rows from `before` back into the list as it is
-// now: they keep their old place, and rows that arrived in between stay.
+// Insert refused rows before their next surviving neighbour (or at the end).
+// Leave the order and data of every current row untouched.
 export function withRestored(current: InboxEmail[], before: InboxEmail[], ids: Set<string>): InboxEmail[] {
-  const now = new Map(current.map((item) => [item.messageId, item]));
-  const kept = before.flatMap((item) => now.get(item.messageId) ?? (ids.has(item.messageId) ? [item] : []));
-  const seen = new Set(kept.map((item) => item.messageId));
-  return [...kept, ...current.filter((item) => !seen.has(item.messageId))];
+  const existing = new Set(current.map((item) => item.messageId));
+  const inserts = new Map<string, InboxEmail[]>();
+  let pending: InboxEmail[] = [];
+  for (const item of before) {
+    if (existing.has(item.messageId)) {
+      if (pending.length > 0) inserts.set(item.messageId, pending);
+      pending = [];
+    } else if (ids.has(item.messageId)) {
+      pending.push(item);
+    }
+  }
+  return [...current.flatMap((item) => [...(inserts.get(item.messageId) ?? []), item]), ...pending];
 }
