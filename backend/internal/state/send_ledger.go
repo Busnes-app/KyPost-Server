@@ -126,6 +126,9 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 	if recipients > recipientsPerDay || hasOrgLimit && recipients > org.RecipientsPerDay {
 		return 0, ErrSendTooLarge
 	}
+	if messagesPerHour <= 0 {
+		return time.Hour, ErrSendQuota
+	}
 	wait, err := s.sendQuotaWait(ctx, userID, recipients, messagesPerHour, recipientsPerDay, now)
 	if err != nil {
 		return 0, err

@@ -460,7 +460,7 @@ Auth values: `no` (public), `yes` (any signed-in user), `admin` (admin role requ
 | `KYPOST_KYMESSAGE_URL`, `KYPOST_KYMESSAGE_SECRET_FILE`, `KYPOST_KYMESSAGE_ALLOW_PRIVATE` | empty, empty, `false` | KyMessages console pairing, the same rules ([contract](../docs/KYMESSAGES.md)) |
 | `KYPOST_KYCALENDAR_ALLOW_PRIVATE` | `false` | `true` allows a private LAN address for KyCalendar, from env or KyIdentity; loopback always refused |
 | `APNS_RELAY_KEY` | empty | Per-server API key for iOS push relay; sent as `Authorization: Bearer` to the relay |
-| `KYPOST_SEND_MESSAGES_PER_HOUR`, `KYPOST_SEND_RECIPIENTS_PER_DAY` | empty | Install-wide send quota; each set replaces its half of `config.yaml`'s `sendQuota` (`config.InstallSendQuota`, used by `sendQuotaFor` and out-of-office) |
+| `KYPOST_SEND_MESSAGES_PER_HOUR`, `KYPOST_SEND_RECIPIENTS_PER_DAY` | empty | Single mode: each replaces its half of `config.yaml`'s `sendQuota`. Multi: each can only lower the per-account ceiling from the org's cached KyIdentity entitlements (`memberSendPerHour`, `memberRecipientsPerDay`; absent 20/100, hard maximum 60/1000). Staff account overrides also only lower; org caps still apply. |
 | `KYPOST_SES_SNS_TOPIC_ARN`, `KYPOST_SES_CONFIGURATION_SET` | empty (off) | SES feedback: the SNS endpoint, SES message-ID recording in `NativeOutbound`, the suppression and pause check in `chargeSend` and out-of-office |
 
 ### Key Data Files

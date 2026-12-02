@@ -20,8 +20,7 @@ import (
 // ErrUnavailable is a send refused because there is no ledger to charge.
 var ErrUnavailable = errors.New("sending quota unavailable")
 
-// DefaultOrgQuota is an org's ceiling in multi mode when its quotas_json sets
-// none: ten hosted accounts' worth. Billing's caps replace it.
+// DefaultOrgQuota is an org's ceiling in multi mode when quotas_json sets no org caps.
 var DefaultOrgQuota = config.SendQuota{MessagesPerHour: 200, RecipientsPerDay: 1000}
 
 // Admitter admits sends. Tenancy is the org cache in multi mode, nil in single.
@@ -50,30 +49,29 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 			return 0, err
 		}
 	}
-	multi := a.Tenancy != nil
 	var org state.OrgSendLimit
-	if multi {
-		if err := (&tenancy.Gate{DB: a.Tenancy, StaffOrg: a.StaffOrg}).Serve(ctx, u.OrgID); err != nil {
+	var hosted *config.SendQuota
+	if a.Tenancy != nil {
+		o, err := (&tenancy.Gate{DB: a.Tenancy, StaffOrg: a.StaffOrg}).ServedOrg(ctx, u.OrgID)
+		if err != nil {
 			return 0, err
 		}
+		ceiling := o.MemberSendCeiling()
+		hosted = &ceiling
 		if u.OrgID != a.StaffOrg {
-			if org, err = a.orgLimit(ctx, u); err != nil {
+			if org, err = a.orgLimit(ctx, u, o.Quotas); err != nil {
 				return 0, err
 			}
 		}
 		org.OrgID = u.OrgID
 	}
-	q := config.MemberSendQuota(install, u.SendQuota, multi)
+	q := config.MemberSendQuota(install, u.SendQuota, hosted)
 	return a.Store.AdmitOrgSend(ctx, id, u.ID, len(recipients), q.MessagesPerHour, q.RecipientsPerDay, org, now.Unix())
 }
 
 // orgLimit is u's org ceiling: its quotas_json caps, DefaultOrgQuota for any
 // it leaves unset, over every member and u (whose user_orgs row may lag).
-func (a Admitter) orgLimit(ctx context.Context, u users.User) (state.OrgSendLimit, error) {
-	o, err := tenancy.LookupOrg(ctx, a.Tenancy, u.OrgID)
-	if err != nil {
-		return state.OrgSendLimit{}, err
-	}
+func (a Admitter) orgLimit(ctx context.Context, u users.User, quotas tenancy.Quotas) (state.OrgSendLimit, error) {
 	limit := state.OrgSendLimit{OrgID: u.OrgID, MessagesPerHour: DefaultOrgQuota.MessagesPerHour, RecipientsPerDay: DefaultOrgQuota.RecipientsPerDay}
 	if dbbackend.Postgres() {
 		if err := a.Tenancy.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&limit.MembershipSchema); err != nil {
@@ -89,10 +87,10 @@ func (a Admitter) orgLimit(ctx context.Context, u users.User) (state.OrgSendLimi
 		}
 		limit.Members = members
 	}
-	if q := o.Quotas.SendPerHour; q != nil {
+	if q := quotas.SendPerHour; q != nil {
 		limit.MessagesPerHour = int(min(*q, 1<<31-1))
 	}
-	if q := o.Quotas.RecipientsPerDay; q != nil {
+	if q := quotas.RecipientsPerDay; q != nil {
 		limit.RecipientsPerDay = int(min(*q, 1<<31-1))
 	}
 	return limit, nil
