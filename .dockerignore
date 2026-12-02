@@ -1,37 +1,35 @@
-# Everything here is sent to the Docker daemon before the first instruction
-# runs, so anything large and unused is pure latency on every single build.
-#
-# The big one is share/ollama/models: it is the default bind-mount target for
-# OLLAMA_MODELS_HOST_DIR, so any machine that has run this stack has tens of
-# gigabytes of model blobs sitting there. A local `docker build` was uploading
-# a 33.88 GB context to produce an image that never touches it — the models
-# arrive at runtime through the volume, never through a COPY. (CI never
-# noticed: the directory is gitignored, so a fresh checkout has none of it.)
-share/
+# Allowlist: the build context is exactly what the Dockerfile COPYs, so a
+# local .env, key, .git or share/ollama/models (tens of GB of model blobs,
+# mounted at runtime, never COPY'd) never leaves the machine. A new COPY
+# needs a new line here. scripts/check-docker-context.sh (CI) proves it.
+*
+!backend/
+!frontend/
+!scripts/
+!TUNING.md
+!supervisord.conf
 
+# Never, even inside the directories above.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/secrets/
 **/node_modules
-.git
-.github
 
-# Produced by the frontend-builder stage inside the image. A stale local copy
-# is never wanted and can only mask a broken build.
+# Built inside the image. A stale local copy can only mask a broken build.
 frontend/dist/
 frontend/.pgp-wasm/
 
-# Go binaries a local build leaves in backend/ (see .gitignore).
-/backend/main
-/backend/modeleval
-/backend/cmd/cmd
-
-# Tooling, editor and agent scratch directories.
-.playwright-mcp/
-.claude/
-.superpowers/
-.ua/
-
-# Not referenced by any build stage (TUNING.md is COPY'd, so it stays).
-fonts/
-docs/
+# Local Go build output and model-evaluation results (see .gitignore).
+backend/bin/
+backend/.cache/
+backend/main
+backend/modeleval
+backend/cmd/cmd
+backend/cmd/modeleval/results/
 
 # Developer-only native-mail harness (docs/DEVELOPMENT.md); not part of the image.
 scripts/dev

@@ -673,6 +673,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Plants dummy secrets in a scratch copy and fails if any reach the
+      # build context through .dockerignore. Both variants (with and without
+      # Ollama) build this Dockerfile from this context, differing only in the
+      # INSTALL_OLLAMA build arg, so one probe covers both. A second Dockerfile
+      # (or a Dockerfile.dockerignore) needs its own probe line here.
+      - name: build context excludes secrets
+        run: scripts/check-docker-context.sh Dockerfile backend frontend scripts
+
       - name: private data roots and real entrypoint
         run: python3 scripts/check-private-roots.py kypost-server:ci
 
