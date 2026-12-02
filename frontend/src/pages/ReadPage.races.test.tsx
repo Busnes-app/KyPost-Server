@@ -205,6 +205,32 @@ describe("ReadPage request ordering", () => {
     expect(screen.queryByText("Old result")).toBeNull();
   });
 
+  it.each(["before", "after"])("keeps a moved message out of a search that replies %s the move", async (order) => {
+    const deleting = deferred<unknown>();
+    const newerSearch = deferred<unknown>();
+    postJSON.mockReturnValue(deleting.promise);
+    const hit = { ...msgA, subject: "Search hit to delete" };
+    const other = { ...msgB, subject: "Search hit to keep" };
+    routes["/api/mail/search"] = (url) => url.includes("q=old") ? Promise.resolve({ results: [hit] }) : newerSearch.promise;
+    const user = userEvent.setup();
+    renderPage();
+
+    const input = screen.getByRole("searchbox", { name: "Search mail" });
+    await user.type(input, "old{Enter}");
+    await user.click(await screen.findByText(hit.subject));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.clear(input);
+    await user.type(input, "new{Enter}");
+    expect(getJSON).toHaveBeenCalledWith(expect.stringMatching(/\/api\/mail\/search\?q=new/));
+
+    const reply = () => act(async () => newerSearch.resolve({ results: [hit, other] }));
+    if (order === "before") await reply();
+    await act(async () => deleting.resolve({ ok: true, failed: [] }));
+    if (order === "after") await reply();
+    expect(screen.queryByText(hit.subject)).toBeNull();
+    expect(screen.getByText(other.subject)).toBeTruthy();
+  });
+
   it("keeps both of two quick keyword removals", async () => {
     const calls: Array<ReturnType<typeof deferred<unknown>>> = [];
     postJSON.mockImplementation(() => {

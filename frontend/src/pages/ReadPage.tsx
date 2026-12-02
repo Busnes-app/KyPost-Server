@@ -1011,8 +1011,19 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         due: options?.due || undefined
       });
       if (startedIn !== folderGeneration.current) return false;
-      if (response.failed.length > 0) {
-        failed = response.failed.map((f) => f.messageId);
+      failed = response.failed.map((f) => f.messageId);
+      if (removes) {
+        // A poll or search may have listed these rows while the move was pending.
+        const refused = new Set(failed);
+        const moved = messageIds.filter((id) => !refused.has(id));
+        const gone = new Set(moved);
+        for (const id of moved) searchMovesRef.current?.add(id);
+        setByTab((current) => withoutMessages(current, moved));
+        setSearchResults((current) => current.filter((item) => !gone.has(item.messageId)));
+        setSelectedMessageIds((current) => current.filter((id) => !gone.has(id)));
+        setSelected((current) => current && gone.has(current.messageId) ? null : current);
+      }
+      if (failed.length > 0) {
         const first = response.failed[0];
         throw new Error(first?.error || "some messages could not be updated");
       }
@@ -1148,6 +1159,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   // Only the newest search (or clear) may write results.
   const searchIdRef = useRef(0);
+  // Exclude rows moved after the active search request began. A later search
+  // starts with a clean set, so messages moved back can appear again.
+  const searchMovesRef = useRef<Set<string> | null>(null);
   // A new query may be fetching while the previous results still show. A
   // rollback belongs to the displayed results, not to the in-flight query.
   const searchViewRef = useRef(0);
@@ -1161,11 +1175,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     const searchId = ++searchIdRef.current;
     lastSearchKeyRef.current = searchKey;
     if (!searchQuery.trim()) {
+      searchMovesRef.current = null;
       setSearching(false);
       setSearchMode(false);
       replaceSearchResults([]);
       return;
     }
+    const movedDuringSearch = new Set<string>();
+    searchMovesRef.current = movedDuringSearch;
     setSearching(true);
     setActionError("");
     try {
@@ -1173,14 +1190,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100`
       );
       if (searchId !== searchIdRef.current) return;
-      replaceSearchResults(response.results ?? []);
+      replaceSearchResults((response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId)));
       setSearchMode(true);
     } catch (e) {
       if (searchId !== searchIdRef.current) return;
       const message = toErrorMessage(e, "search failed");
       setActionError(message);
     } finally {
-      if (searchId === searchIdRef.current) setSearching(false);
+      if (searchId === searchIdRef.current) {
+        searchMovesRef.current = null;
+        setSearching(false);
+      }
     }
   }
 
@@ -1194,6 +1214,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   function clearSearch() {
     searchIdRef.current++;
+    searchMovesRef.current = null;
     lastSearchKeyRef.current = "";
     setSearching(false);
     setSearchMode(false);
