@@ -1,11 +1,13 @@
 package dbbackend
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -110,6 +112,38 @@ func facadeLocked(rawURL, schema string, readOnly, rowWrites bool) (*sql.DB, err
 	db := sql.OpenDB(c)
 	db.SetMaxIdleConns(0)
 	return db, nil
+}
+
+// Key holds use the shared pool but outlive statements, like the state fences.
+var keyHoldSlots sync.Map // *pgxpool.Pool -> *Slots
+
+// TakeKeyHoldSlot budgets multi-mode incoming-key sessions before they borrow.
+func TakeKeyHoldSlot(ctx context.Context, org string) (func(), error) {
+	s := current()
+	if s.err != nil {
+		return nil, s.err
+	}
+	mu.Lock()
+	p, err := sharedLocked(s.url)
+	mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	budget, ok := keyHoldSlots.Load(p)
+	if !ok {
+		size := int(p.Config().MaxConns)
+		limit := 1
+		if size >= 7 { // two holds and still one connection past the tx/fence shares at 7
+			limit = min(32, max(2, size/8))
+		}
+		budget, _ = keyHoldSlots.LoadOrStore(p, NewSlots(limit))
+	}
+	free, err := budget.(*Slots).Take(WithOrg(ctx, org))
+	if err != nil {
+		MarkBusy(ctx)
+		return nil, fmt.Errorf("%w: incoming key hold", ErrPoolWait)
+	}
+	return free, nil
 }
 
 // Per-org fairness (pgdialect.Slots): WithOrg marks a request's org for every pool budget

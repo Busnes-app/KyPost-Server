@@ -526,11 +526,19 @@ func LoadUserLabelSettings(path string, house Config) (UserSettings, error) {
 // LoadUserSettings reads a per-user settings file, returning defaults if it
 // does not exist yet.
 func LoadUserSettings(path string) (UserSettings, error) {
-	return loadUserSettings(vol.OpenDocument(path))
+	return LoadUserSettingsContext(context.Background(), path)
+}
+
+func LoadUserSettingsContext(ctx context.Context, path string) (UserSettings, error) {
+	return loadUserSettingsContext(ctx, vol.OpenDocument(path))
 }
 
 func loadUserSettings(doc *vol.Document) (UserSettings, error) {
-	b, err := doc.Read()
+	return loadUserSettingsContext(context.Background(), doc)
+}
+
+func loadUserSettingsContext(ctx context.Context, doc *vol.Document) (UserSettings, error) {
+	b, err := doc.ReadContext(ctx)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return DefaultUserSettings(), nil
@@ -782,7 +790,11 @@ var redactionDefaultsV01 = []Pattern{
 // misspelled setting cannot silently run on its default. Keys older versions
 // wrote are dropped first, so an upgrade still starts.
 func Load(path string) (Config, error) {
-	raw, err := vol.OpenDocument(path).Read()
+	return LoadContext(context.Background(), path)
+}
+
+func LoadContext(ctx context.Context, path string) (Config, error) {
+	raw, err := vol.OpenDocument(path).ReadContext(ctx)
 	if err != nil {
 		return Config{}, err
 	}

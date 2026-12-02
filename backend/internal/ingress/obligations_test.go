@@ -29,7 +29,7 @@ func TestObligations(t *testing.T) {
 	if gw, err := s.PendingGateways(ctx); err != nil || !slices.Equal(gw, []string{"maddy"}) {
 		t.Fatalf("pending gateways %v %v", gw, err)
 	}
-	if m, err := s.PendingMailboxes(ctx); err != nil || !slices.Equal(m, []string{"alice", "bob"}) {
+	if m, err := s.PendingMailboxes(ctx); err != nil || !slices.Equal(m, []PendingMailbox{{Mailbox: "alice"}, {Mailbox: "bob"}}) {
 		t.Fatalf("pending mailboxes %v %v", m, err)
 	}
 	page, err := s.Obligations(ctx, "alice", 0, 100)

@@ -5,6 +5,9 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // checkIncomingKeyHolds: every hold is its own. A key change fails while any hold is
@@ -67,4 +70,54 @@ func TestTableIncomingKeyHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkIncomingKeyHolds(t, a, b, u.ID)
+}
+
+func TestHostedIncomingKeyHoldBudget(t *testing.T) {
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_STAFF_ORG_ID", "00000000-0000-4000-8000-000000000001")
+	t.Setenv("KY_CELLS", "test-1")
+	t.Setenv(dbbackend.EnvPoolSize, "16")
+	dbbackend.FreshDatabaseForTest(t)
+	a, b, _ := accountStores(t)
+	create := func(name, org string) User {
+		t.Helper()
+		u, err := a.CreateSSOUserIssuer("https://issuer.example", name, RoleUser, name, "", "", org)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	one := create("one", "org-customer")
+	two := create("two", "org-customer")
+	other := create("other", "org-staff")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, release, err := a.HoldIncomingKey(ctx, one.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// Hold both slots simultaneously. The second store must charge the account's
+	// org, not a request tag, and release its claim if the wait is canceled.
+	_, releaseOther, err := b.HoldIncomingKey(ctx, other.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseOther()
+	wait, stop := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer stop()
+	tagged, busy := dbbackend.TrackBusy(dbbackend.WithOrg(wait, other.OrgID))
+	_, unexpected, err := b.HoldIncomingKey(tagged, two.ID)
+	if unexpected != nil {
+		unexpected()
+	}
+	if !errors.Is(err, dbbackend.ErrPoolWait) || !busy() {
+		t.Fatalf("same org bypassed its incoming-key share: %v, busy=%v", err, busy())
+	}
+	release()
+	_, again, err := b.HoldIncomingKey(ctx, two.ID)
+	if err != nil {
+		t.Fatal("released hold did not free its slot:", err)
+	}
+	again()
 }

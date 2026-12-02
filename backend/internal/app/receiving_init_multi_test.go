@@ -32,7 +32,8 @@ import (
 // may run again (also after a crash halfway), and a replica with an empty local state
 // directory then starts, receives and imports. Before init, startup refuses and names it.
 func TestReceivingInitMultiOnPostgres(t *testing.T) {
-	dbbackend.RequirePostgres(t)
+	t.Setenv(dbbackend.EnvPoolSize, "7")
+	dbbackend.FreshDatabaseForTest(t)
 	ctx := context.Background()
 	root := t.TempDir()
 	configDir, stateDir, secretDir := filepath.Join(root, "config"), filepath.Join(root, "state"), filepath.Join(root, "private")
@@ -191,8 +192,12 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 	if got := stateOf(t, r, receivingGateway, "p3-message"); got != "pending" {
 		t.Fatal("buffered state", got)
 	}
-	if err := r.importDelivery(ctx, "p3-message"); err != nil {
-		t.Fatal("import:", err)
+	batch, err := r.holding.PendingMailboxes(ctx)
+	if err != nil || len(batch) != 1 || batch[0].Org != receivingOrgA {
+		t.Fatalf("pending mailbox org: %v %v", batch, err)
+	}
+	if _, err := r.importMailbox(ctx, "p3-worker", batch[0], testLogger(t)); err != nil {
+		t.Fatal("leased import:", err)
 	}
 	if got := inbox(t, r, one); !slices.Equal(got, []string{"p3"}) {
 		t.Fatal("inbox after import", got)

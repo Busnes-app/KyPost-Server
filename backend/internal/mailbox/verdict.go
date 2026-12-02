@@ -24,6 +24,10 @@ type Verdict struct {
 	Labels []string
 	// Label and Detail are the decision the poller records for the message.
 	Label, Detail string
+	// Hosted distinguishes a verdict already made on an org-sealed copy from live polling.
+	Hosted bool `json:",omitempty"`
+	// AutoReplyPeriod is a hosted grant valid only in the original out-of-office period.
+	AutoReplyPeriod string `json:",omitempty"`
 	// ForwardClean is only the per-mailbox sorting result. It says nothing about
 	// the ingress scanner, the delivery state, consent or transport.
 	ForwardClean    bool
