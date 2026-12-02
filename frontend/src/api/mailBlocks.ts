@@ -28,7 +28,7 @@ export function isBlockValue(kind: BlockTarget["kind"], value: string): boolean 
     domain !== "" && !/[*\/?#%]/.test(domain);
 }
 
-function readBlock(value: unknown): MailBlock {
+export function readBlock(value: unknown): MailBlock {
   if (typeof value !== "object" || value === null || !("id" in value) || !("kind" in value) || !("value" in value) ||
       typeof value.id !== "string" || !blockId.test(value.id) || !isKind(value.kind) ||
       typeof value.value !== "string" || !isBlockValue(value.kind, value.value)) {
@@ -37,7 +37,7 @@ function readBlock(value: unknown): MailBlock {
   return { id: value.id, kind: value.kind, value: value.value };
 }
 
-function matchesBlock(target: BlockTarget, block: MailBlock): boolean {
+export function matchesBlock(target: BlockTarget, block: MailBlock): boolean {
   if (target.kind !== block.kind) return false;
   const lowerASCII = (part: string) => part.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   const at = target.value.lastIndexOf("@");

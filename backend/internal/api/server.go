@@ -161,6 +161,8 @@ type Server struct {
 	relayIdentity       ed25519.PrivateKey
 	tlsPinLimiter       *keyedLimiter
 	serverBaseURL       string
+	orgBlocksPortal     string
+	orgBlockBootFloor   int64
 	baseURLFallbackWarn sync.Once
 	pairingBaseURLWarn  sync.Once
 	pairingSecretWarn   sync.Once
@@ -515,6 +517,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		stepUps:                  map[string]ssoStepUp{},
 		singleUse:                newSingleUseTokens(),
 		serverBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("SERVER_BASE_URL")), "/"),
+		orgBlocksPortal:          orgBlocksPortalURL(strings.TrimSpace(os.Getenv("KYPOST_ORG_BLOCKS_PORTAL_URL"))),
+		orgBlockBootFloor:        time.Now().Unix(),
 		nativePushDispatcher:     processor.NewNativePushDispatcher(logger, cfg.Notifications.PublicKey, cfg.Notifications.PrivateKeyPath),
 		pickupStore:              pgpmail.NewPickupStore(filepath.Join(stateDir, "pickup"), pickupStoreKeyPath),
 		userStores:               map[string]*state.Store{},
@@ -642,6 +646,7 @@ func (s *Server) routes() http.Handler {
 	s.routesAuth(mux)
 	s.routesAdmin(mux)
 	s.routesMail(mux)
+	s.routesOrgMailBlocks(mux)
 	s.routesContacts(mux)
 	s.routesPGP(mux)
 	s.routesNotifications(mux)

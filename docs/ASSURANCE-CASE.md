@@ -115,7 +115,7 @@ Out of scope: an attacker who already runs code in the container or holds both t
 Receiving uses the current frozen mailbox assignment (`backend/internal/sso/native_sender_blocks.go`)
 and commits suppressed obligations and daily counts together (`backend/internal/ingress/mail_blocks.go`).
 A personal match adds no mailbox payload or key grant; continuous Worker policy never carries these lists.
-No customer org route is granted by the staff role or an org header.
+Hosted org list access additionally requires a one-minute, holder-only KyIdentity grant for the same subject, org and served cell. Adds and removals also require exact-action KySignOn step-up. A staff role or org header cannot substitute (`backend/internal/api/org_mail_blocks.go`). The durable spend and audit commit with a successful operation (`backend/internal/ingress/org_mail_blocks.go`); pre-start and pre-restore approvals are rejected after failover.
 
 ## Secure design principles applied
 

@@ -911,6 +911,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if ac.ExportOnly {
 		me["exportOnly"] = true
 	}
+	if s.orgBlockRoutesEnabled() && !ac.ExportOnly && ac.SSOSession && ac.OrgID != s.staffOrg && u.NativeMailboxSource != "" {
+		me["orgSenderBlocks"] = true
+	}
 	writeJSON(w, http.StatusOK, me)
 }
 

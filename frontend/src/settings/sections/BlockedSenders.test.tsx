@@ -49,6 +49,59 @@ afterEach(() => {
 });
 
 describe("Settings → Mail → Blocked senders", () => {
+  it("keeps the org list hidden until portal approval and stages the exact confirmed write", async () => {
+    const base = "/api/org/mail/blocks/requests";
+    const read = "b".repeat(64);
+    const write = "c".repeat(64);
+    const approval = (request: string) => Response.json({ request, portalUrl: `https://portal.example.test/approve#request=${request}` }, { status: 202 });
+    let approved = false;
+    vi.spyOn(window, "open").mockImplementation(() => Object.assign(Object.create(null), { opener: window, location: { href: "" }, close: vi.fn() }));
+    fetchMock.mockImplementation(async (url, init) => {
+      if (url === endpoint) return list();
+      if (url === base && init.body === JSON.stringify({ action: "list" })) return approval(read);
+      if (url === `${base}/${read}/finish`) return approved ? Response.json({ blocks: [] }) : Response.json({}, { status: 403 });
+      if (url === oidc) return Response.json({ authorizeUrl: "https://identity.example.test/authorize" });
+      if (url === `${oidc}/${challenge}`) return Response.json({ verified: true });
+      if (url === base && new Headers(init.headers).has("X-KyPost-Step-Up")) return approval(write);
+      if (url === base) return Response.json({ error: "sso_step_up_required", challenge }, { status: 403 });
+      if (url === `${base}/${write}/finish`) return Response.json({ block });
+      throw new Error(`Unexpected ${requestMethod(init)} ${url}`);
+    });
+    const { rerender } = render(view(signed));
+    expect(screen.queryByRole("region", { name: "Organization blocked senders" })).toBeNull();
+    rerender(view({ ...signed, orgSenderBlocks: true }));
+    const org = within(screen.getByRole("region", { name: "Organization blocked senders" }));
+    await userEvent.click(org.getByRole("button", { name: "Load organization list" }));
+    const link = await org.findByRole("link", { name: "Open customer portal (new tab)" });
+    expect(link.getAttribute("href")).toBe(`https://portal.example.test/approve#request=${read}`);
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    await userEvent.click(org.getByRole("button", { name: "Finish approved request" }));
+    expect(await org.findByRole("alert")).toHaveTextContent("Approval is not available");
+    expect(org.queryByRole("button", { name: "Add organization block…" })).toBeNull();
+    approved = true;
+    await userEvent.click(org.getByRole("button", { name: "Finish approved request" }));
+    await org.findByText("No organization blocks.");
+
+    fireEvent.change(org.getByRole("textbox", { name: "Organization sender address" }), { target: { value: address } });
+    await userEvent.click(org.getByRole("button", { name: "Add organization block…" }));
+    const dialog = within(org.getByRole("dialog", { name: "Add organization block" }));
+    expect(dialog.getByText(address)).toBeDefined();
+    await userEvent.click(dialog.getByRole("button", { name: "Confirm with Krotri Account" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Continue to Krotri Account" }));
+    await userEvent.click(await org.findByRole("button", { name: "Finish approved request" }));
+    await org.findByText(block.value);
+    const writes = fetchMock.mock.calls.filter(([url, req]) => url === base && req.body !== JSON.stringify({ action: "list" }));
+    expect(writes.map(([, req]) => req.body)).toEqual(Array.from({ length: 2 }, () => JSON.stringify({ action: "add", kind: "address", value: address })));
+    expect(writes.map(([, req]) => new Headers(req.headers).get("X-KyPost-Step-Up"))).toEqual([null, challenge]);
+    for (const [url, req] of fetchMock.mock.calls.filter(([url]) => url.startsWith(base))) {
+      expect(url).not.toContain("@");
+      const headers = new Headers(req.headers);
+      expect(headers.get("X-KyPost-User")).toBe("alice");
+      expect(headers.get("X-CSRF-Token")).toBe("testing");
+      expect(headers.has("Authorization")).toBe(false);
+    }
+  });
+
   it("confirms local add and remove with a derived credential and MFA; retains all 30 UTC buckets including zero", async () => {
     let blocks: unknown[] = [];
     fetchMock.mockImplementation(async (url, init) => {

@@ -302,6 +302,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 			err = migrateMailBlocks(db, pg)
 		}
 		if err == nil {
+			err = migrateOrgMailBlocks(db, pg)
+		}
+		if err == nil {
 			err = migrateScanVerdict(db, pg)
 		}
 		if err == nil {
@@ -329,7 +332,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	if err == nil {
 		defer func() { _ = tx.Rollback() }()
 		if !pg { // dbbackend.Open ran pgSchema
-			_, err = tx.Exec(schema + sealedSchema + mailBlocksSchema)
+			_, err = tx.Exec(schema + sealedSchema + mailBlocksSchema + orgMailBlocksSchema)
 		}
 		if err == nil {
 			_, err = tx.Exec("INSERT OR IGNORE INTO limits VALUES(1,?,?,?)", limits.MessageBytes, limits.PayloadBytes, limits.Records)

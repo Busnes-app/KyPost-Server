@@ -56,7 +56,7 @@ var Shared = map[string]func(string) string{
 
 // MultiShared are shared settings only multi mode sets (KY_CELLS, the cells this deployment
 // serves). Each joins the fingerprint only when set, so a single-tenant record never changes.
-var MultiShared = map[string]func(string) string{"KY_CELLS": list,
+var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_BLOCKS_PORTAL_URL": trim,
 	// MH11 object storage: every replica of a cell writes one bucket with one identity.
 	"KYPOST_S3_ENDPOINT": trim, "KYPOST_S3_BUCKET": trim, "KYPOST_S3_REGION": trim, "KYPOST_S3_ACCESS_KEY": trim,
 	"KYPOST_S3_SECRET_KEY": trim, "KYPOST_S3_SECRET_KEY_FILE": trim, "KYPOST_S3_PREFIX": trim,

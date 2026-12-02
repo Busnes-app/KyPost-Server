@@ -444,7 +444,8 @@ type Provider struct {
 	// because go-oidc has no notion of token purpose: it would accept an ID
 	// token as a logout and, worse, a logout token as an ID token.
 	// oidcverify.VerifyLogout refuses anything but a `logout+jwt`.
-	logout *oidcverify.Verifier
+	logout        *oidcverify.Verifier
+	orgBlocksKeys *remoteJWKSKeySet
 	// kySignOn: see KySignOn.
 	kySignOn bool
 }
@@ -648,9 +649,16 @@ func discoverProvider(ctx context.Context, cfg SSOSettings, redirectURI string) 
 	jwksClient.Transport = strongJWKSTransport{base: baseTransport}
 	keySet := newRemoteJWKSKeySet(extra.JWKSURI, &jwksClient, allowedSigningAlgs)
 
+	kySignOn := slices.Contains(extra.ACRValues, KySignOnPasswordACR) && slices.Contains(extra.Claims, "roles")
+	var orgBlocksKeys *remoteJWKSKeySet
+	if kySignOn && strings.HasPrefix(issuer, "https://") && extra.JWKSURI == issuer+"/.well-known/jwks.json" {
+		orgBlocksKeys = newRemoteJWKSKeySet(extra.JWKSURI, &jwksClient, []string{oidc.RS256})
+		orgBlocksKeys.uniqueKeyIDs = true
+	}
 	return &Provider{
-		kySignOn: slices.Contains(extra.ACRValues, KySignOnPasswordACR) && slices.Contains(extra.Claims, "roles"),
-		logout:   logout,
+		kySignOn:      kySignOn,
+		logout:        logout,
+		orgBlocksKeys: orgBlocksKeys,
 		oauth: &oauth2.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: cfg.ClientSecret,
@@ -695,11 +703,7 @@ func (p *Provider) AuthCodeURL(state, nonce, challenge string, freshLogin bool) 
 // or of MFA backed by a second factor. Token issuance is never a substitute
 // for authentication, and a recovery-code sign-in never counts.
 func (c *SSOTokenClaims) FreshProof(start, now time.Time) bool {
-	if c == nil || c.AuthTime == 0 {
-		return false
-	}
-	at := time.Unix(c.AuthTime, 0)
-	if at.Before(start.Truncate(time.Second)) || at.After(now) || at.After(time.Unix(c.IssuedAt, 0)) {
+	if !c.freshAuthTime(start, now) {
 		return false
 	}
 	pwd, mfa, factor := false, false, false
@@ -716,6 +720,20 @@ func (c *SSOTokenClaims) FreshProof(start, now time.Time) bool {
 		}
 	}
 	return pwd && (c.ACR == KySignOnPasswordACR || (c.ACR == "urn:kysignon:acr:mfa" && mfa && factor))
+}
+
+// FreshPasskeyProof accepts KyIdentity's passwordless WebAuthn result, not a device assertion or recovery sign-in.
+func (c *SSOTokenClaims) FreshPasskeyProof(start, now time.Time) bool {
+	return c.freshAuthTime(start, now) && c.ACR == "urn:kysignon:acr:mfa" &&
+		slices.Equal(c.AMR, []string{"urn:kysignon:amr:webauthn", "mfa"})
+}
+
+func (c *SSOTokenClaims) freshAuthTime(start, now time.Time) bool {
+	if c == nil || c.AuthTime == 0 {
+		return false
+	}
+	at := time.Unix(c.AuthTime, 0)
+	return !at.Before(start.Truncate(time.Second)) && !at.After(now) && !at.After(time.Unix(c.IssuedAt, 0))
 }
 
 // Exchange redeems the authorization code and returns claims only from an ID

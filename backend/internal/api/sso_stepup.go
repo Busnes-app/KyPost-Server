@@ -40,13 +40,14 @@ const (
 )
 
 type ssoStepUp struct {
-	Session  string    `json:"session"` // sessionHash of the session it belongs to
-	Action   string    `json:"action"`
-	Org      string    `json:"org,omitempty"` // staff org selected when minted (multi mode)
-	Created  time.Time `json:"created"`
-	Expires  time.Time `json:"expires"`
-	Started  bool      `json:"started"`
-	Verified bool      `json:"verified"`
+	Session      string    `json:"session"` // sessionHash of the session it belongs to
+	Action       string    `json:"action"`
+	Org          string    `json:"org,omitempty"` // staff org selected when minted (multi mode)
+	Created      time.Time `json:"created"`
+	Expires      time.Time `json:"expires"`
+	Started      bool      `json:"started"`
+	Verified     bool      `json:"verified"`
+	AllowPasskey bool      `json:"allowPasskey,omitempty"`
 }
 
 type actionDigestKey struct{}
@@ -104,6 +105,10 @@ func (s *Server) confirmActor(w http.ResponseWriter, r *http.Request, userID, au
 // confirmSSOStepUp spends the verified grant the request names, or mints a
 // challenge and answers 403 so the client can go and earn one.
 func (s *Server) confirmSSOStepUp(w http.ResponseWriter, r *http.Request, sessionToken string) bool {
+	return s.confirmSSOStepUpWithPolicy(w, r, sessionToken, false)
+}
+
+func (s *Server) confirmSSOStepUpWithPolicy(w http.ResponseWriter, r *http.Request, sessionToken string, allowPasskey bool) bool {
 	action, _ := r.Context().Value(actionDigestKey{}).(string)
 	if action == "" {
 		// The route forgot withActionDigest; refusing is the safe answer.
@@ -127,7 +132,7 @@ func (s *Server) confirmSSOStepUp(w http.ResponseWriter, r *http.Request, sessio
 		})
 		if otherOrg {
 			// The org switched since the step-up: ask for a new one, for this org.
-			return s.mintSSOStepUp(w, sessionToken, action, org, now)
+			return s.mintSSOStepUp(w, sessionToken, action, org, now, allowPasskey)
 		}
 		if !ok {
 			http.Error(w, "the KySignOn confirmation is expired, spent or for a different action; try again", http.StatusForbidden)
@@ -136,18 +141,18 @@ func (s *Server) confirmSSOStepUp(w http.ResponseWriter, r *http.Request, sessio
 		s.logger.Info("SSO step-up consumed", "challenge_id", id)
 		return true
 	}
-	return s.mintSSOStepUp(w, sessionToken, action, org, now)
+	return s.mintSSOStepUp(w, sessionToken, action, org, now, allowPasskey)
 }
 
 // mintSSOStepUp records a challenge for action and org and answers 403 sso_step_up_required.
-func (s *Server) mintSSOStepUp(w http.ResponseWriter, sessionToken, action, org string, now time.Time) bool {
+func (s *Server) mintSSOStepUp(w http.ResponseWriter, sessionToken, action, org string, now time.Time, allowPasskey bool) bool {
 	id, err := sso.RandomToken(16)
 	if err != nil {
 		http.Error(w, "reauthentication unavailable", http.StatusInternalServerError)
 		return false
 	}
 	id = "rea_" + id
-	if err := s.putStepUp(id, ssoStepUp{Session: sessionHash(sessionToken), Action: action, Org: org, Created: now, Expires: now.Add(ssoStepUpTTL)}); err != nil {
+	if err := s.putStepUp(id, ssoStepUp{Session: sessionHash(sessionToken), Action: action, Org: org, Created: now, Expires: now.Add(ssoStepUpTTL), AllowPasskey: allowPasskey}); err != nil {
 		writeUnavailable(w)
 		return false
 	}
@@ -262,7 +267,7 @@ func (s *Server) completeSSOStepUp(w http.ResponseWriter, r *http.Request, id st
 		switch {
 		case mine && c.Started && !c.Verified && now.Before(c.Expires) &&
 			claims.Issuer == sess.SSO.Issuer && claims.Sub == sess.SSO.Subject &&
-			claims.FreshProof(c.Created, now):
+			(claims.FreshProof(c.Created, now) || c.AllowPasskey && claims.FreshPasskeyProof(c.Created, now)):
 			c.Verified = true
 			if grant := now.Add(ssoStepUpGrantTTL); grant.Before(c.Expires) {
 				c.Expires = grant
