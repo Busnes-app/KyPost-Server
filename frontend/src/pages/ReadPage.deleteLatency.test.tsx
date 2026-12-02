@@ -173,3 +173,67 @@ describe("the inbox list syncs by cursor instead of refetching the window", () =
     expect(screen.getByText("Keep This")).toBeDefined();
   });
 });
+
+describe("a bulk delete removes rows before the server answers", () => {
+  const third = { ...doomed, messageId: "12", subject: "Delete Too" };
+
+  // Only the first load answers: rows that come back must come from the
+  // rollback, not from a reload.
+  function serveInbox() {
+    let loads = 0;
+    getJSON.mockImplementation((url: string) => {
+      if (url.startsWith("/api/inbox?")) {
+        loads += 1;
+        if (loads > 1) return new Promise(() => {});
+        return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [keeper, doomed, third] }, delta: false, cursor: 100, removed: [] });
+      }
+      if (url.startsWith("/api/labels")) return Promise.resolve({ configured: [], imap: [] });
+      return Promise.resolve({});
+    });
+  }
+
+  async function deleteBoth() {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <ReadPage />
+      </MemoryRouter>
+    );
+    await screen.findByText("Delete This");
+    await user.click(screen.getByLabelText("Select email Delete This"));
+    await user.click(screen.getByLabelText("Select email Delete Too"));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    serveInbox();
+  });
+
+  it("drops the rows while the request is still in flight", async () => {
+    postJSON.mockReturnValue(new Promise(() => {}));
+    await deleteBoth();
+    expect(screen.queryByText("Delete This")).toBeNull();
+    expect(screen.queryByText("Delete Too")).toBeNull();
+    expect(screen.getByText("Keep This")).toBeDefined();
+  });
+
+  it("puts every row back and says so when the request fails", async () => {
+    let fail: (e: Error) => void = () => {};
+    postJSON.mockReturnValue(new Promise((_, reject) => (fail = reject)));
+    await deleteBoth();
+    expect(screen.queryByText("Delete This")).toBeNull();
+    fail(new Error("offline"));
+    expect(await screen.findByText("Delete This")).toBeDefined();
+    expect(screen.getByText("Delete Too")).toBeDefined();
+    expect(screen.getByRole("alert").textContent).toContain("2 messages could not be deleted");
+  });
+
+  it("puts back only the rows the server refused", async () => {
+    postJSON.mockResolvedValue({ ok: false, action: "delete", processed: 1, failed: [{ messageId: "12", error: "imap said no" }] });
+    await deleteBoth();
+    expect(await screen.findByText("Delete Too")).toBeDefined();
+    expect(screen.queryByText("Delete This")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("1 message could not be deleted");
+  });
+});

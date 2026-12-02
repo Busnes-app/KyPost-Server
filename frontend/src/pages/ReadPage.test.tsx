@@ -694,14 +694,19 @@ describe("reader layout", () => {
     postJSON.mockResolvedValue({ ok: true, failed: [], processed: 1 });
     const user = userEvent.setup();
     renderReadPage();
-    await user.click(await screen.findByText("Weekly Digest"));
+    const row = (await screen.findByLabelText("Select email Weekly Digest")).closest("tr");
+    expect(row?.classList.contains("inbox-row-unread")).toBe(false);
+    await user.click(screen.getByText("Weekly Digest"));
     await user.click(screen.getByRole("button", { name: "Mark as unread", hidden: true }));
     await waitFor(() => expect(postJSON).toHaveBeenCalledWith("/api/inbox/actions", expect.objectContaining({ action: "unread", messageIds: [newsletter.messageId] })));
     const read = await screen.findByRole("button", { name: "Mark as Read", hidden: true });
     expect(screen.getByRole("dialog", { name: "Weekly Digest" })).toBeDefined();
+    expect(row?.classList.contains("inbox-row-unread")).toBe(true);
     await user.click(read);
     await waitFor(() => expect(postJSON).toHaveBeenCalledWith("/api/inbox/actions", expect.objectContaining({ action: "read", messageIds: [newsletter.messageId] })));
     expect(await screen.findByRole("button", { name: "Mark as unread", hidden: true })).toBeDefined();
+    expect(row?.classList.contains("inbox-row-unread")).toBe(false);
+    expect(getJSON.mock.calls.filter(([url]) => String(url).startsWith("/api/inbox?"))).toHaveLength(1);
   });
 
   it("keeps the remote-content tool identity when its label flips", async () => {

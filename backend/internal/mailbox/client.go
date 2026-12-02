@@ -584,10 +584,30 @@ func (c *Client) RemoveLabel(ctx context.Context, id, label string) error {
 	return c.store.editFlags(ctx, "", uid, nil, strings.TrimSpace(label), false)
 }
 func (c *Client) ApplyInboxAction(ctx context.Context, id, action, folder, target string) error {
+	return c.ApplyInboxActions(ctx, []string{id}, action, folder, target)[0]
+}
+
+// ApplyInboxActions admits once for the batch, then applies the action to each
+// message; it returns one error per id, in order.
+func (c *Client) ApplyInboxActions(ctx context.Context, ids []string, action, folder, target string) []error {
 	defer runtime.KeepAlive(c)
+	errs := make([]error, len(ids))
 	if err := c.checkAccess(ctx); err != nil {
-		return err
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
 	}
+	for i, id := range ids {
+		if errs[i] = ctx.Err(); errs[i] == nil {
+			errs[i] = c.applyAction(ctx, id, action, folder, target)
+		}
+	}
+	return errs
+}
+
+// applyAction requires an admitted batch.
+func (c *Client) applyAction(ctx context.Context, id, action, folder, target string) error {
 	folder, err := normalizeFolder(folder)
 	if err != nil {
 		return err
@@ -612,7 +632,7 @@ func (c *Client) ApplyInboxAction(ctx context.Context, id, action, folder, targe
 			return err
 		}
 		target = fmt.Sprintf("Archive/%d", at.Year())
-		if _, err = c.CreateFolder(ctx, "Archive", strconv.Itoa(at.Year())); err != nil {
+		if err = c.store.createFolder(ctx, "Archive", target); err != nil {
 			return err
 		}
 	case "spam":

@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type TouchEvent } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type TouchEvent } from "react";
 import { OutOfOfficeBar } from "../components/OutOfOfficeBar";
 import { Link, useSearchParams } from "react-router";
 import { escapeHtmlText, processEmailHtml, resolveBodyMode } from "../lib/emailHtml";
@@ -62,7 +62,7 @@ import type { InboxDeltaResponse } from "./read/inboxDelta";
 import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
-import { applyInboxDelta, messageIDsIn, withoutMessages } from "./read/inboxDelta";
+import { applyInboxDelta, messageIDsIn, withRestored, withoutMessages } from "./read/inboxDelta";
 import { formatBytes, formatTimestamp, formatInboxListTime, formatReaderTime, formatUpdatedLabel, senderName } from "./read/format";
 import {
   ensureSubjectPrefix,
@@ -125,6 +125,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const folder = (searchParams.get("mailbox") || "").trim();
   const staleFolder = folder !== "" && (searchParams.get("box") ?? "") !== box;
   const mailbox = staleFolder ? "" : folder;
+  // Invalidate pending actions at the folder commit, even if we return to
+  // the same folder before the server answers. IMAP UIDs are folder-local.
+  const folderGeneration = useRef(0);
+  useLayoutEffect(() => {
+    const next = folderGeneration.current + 1;
+    return () => { folderGeneration.current = next; };
+  }, [mailbox]);
   useEffect(() => {
     if (!staleFolder) return;
     setSearchParams((current) => {
@@ -584,6 +591,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
   // Timers and listeners load with the current render's state, not the one they were set up in.
   const reloadInbox = useEffectEvent(loadInbox);
+  const resetFolderSearch = useEffectEvent(clearSearch);
 
   useEffect(() => {
     // ponytail: clear stale mailbox data synchronously so switching between
@@ -600,7 +608,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSnoozeUntil({});
     setError("");
     // Results, and any search still in flight, belong to the folder we left.
-    clearSearch();
+    resetFolderSearch();
     // A cursor describes one mailbox's window. Carrying it across a mailbox
     // switch would ask the server to diff the new folder against the old
     // folder's state, so the first load in any mailbox is a full snapshot.
@@ -979,6 +987,21 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     if (action === "delete" && !options?.confirmed && !confirmPermanentDelete(messageIds.length)) return false;
     setActionLoading(true);
     setActionError("");
+    // Actions that take mail out of this list drop the rows at the click, not
+    // when the server answers, and put back whatever it refused.
+    const removes = !["flag", "unflag", "read", "unread"].includes(action) && !(action === "snooze" && isSnoozedMailbox);
+    const startedIn = folderGeneration.current;
+    const searchView = searchViewRef.current;
+    const prior = { byTab: byTabRef.current, search: searchResults };
+    if (removes) {
+      // A poll already in flight predates the action and would bring the rows back.
+      loadIdRef.current += 1;
+      setSelectedMessageIds((current) => current.filter((id) => !messageIds.includes(id)));
+      setByTab((current) => withoutMessages(current, messageIds));
+      setSearchResults((current) => current.filter((item) => !messageIds.includes(item.messageId)));
+      if (options?.closeModal) setSelected(null);
+    }
+    let failed: string[] = [];
     try {
       const response = await postJSON<InboxActionResponse>("/api/inbox/actions", {
         action,
@@ -987,7 +1010,20 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         wakeAt: options?.wakeAt,
         due: options?.due || undefined
       });
-      if (response.failed.length > 0) {
+      if (startedIn !== folderGeneration.current) return false;
+      failed = response.failed.map((f) => f.messageId);
+      if (removes) {
+        // A poll or search may have listed these rows while the move was pending.
+        const refused = new Set(failed);
+        const moved = messageIds.filter((id) => !refused.has(id));
+        const gone = new Set(moved);
+        for (const id of moved) searchMovesRef.current?.add(id);
+        setByTab((current) => withoutMessages(current, moved));
+        setSearchResults((current) => current.filter((item) => !gone.has(item.messageId)));
+        setSelectedMessageIds((current) => current.filter((id) => !gone.has(id)));
+        setSelected((current) => current && gone.has(current.messageId) ? null : current);
+      }
+      if (failed.length > 0) {
         const first = response.failed[0];
         throw new Error(first?.error || "some messages could not be updated");
       }
@@ -1018,28 +1054,36 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           if (!current || !updated.has(current.messageId)) return current;
           return { ...current, status: action };
         });
-      } else {
-        setSelectedMessageIds((current) => current.filter((id) => !messageIds.includes(id)));
-        // The server has already accepted the move. Dropping the rows now is
-        // what makes delete feel immediate — awaiting the reload first left
-        // them on screen, and the action bar disabled, for the whole round
-        // trip. loadInbox still runs (and bumps loadIdRef, discarding any
-        // poll that was in flight before the delete), it just no longer
-        // stands between the click and the row leaving.
-        setByTab((current) => withoutMessages(current, messageIds));
-        setSearchResults((current) => current.filter((item) => !messageIds.includes(item.messageId)));
-        void loadInbox();
       }
-      if (options?.closeModal) {
+      if (options?.closeModal && !removes) {
         setSelected(null);
       }
       return true;
     } catch (e) {
+      if (startedIn !== folderGeneration.current) return false;
       const message = toErrorMessage(e, "failed to apply inbox action");
-      setActionError(message);
+      if (removes) {
+        // A refused request moved nothing; a partial one names what it kept.
+        // Into the list as it is now, so rows loaded meanwhile survive.
+        const back = new Set(failed.length > 0 ? failed : messageIds);
+        setByTab((current) =>
+          Object.fromEntries(
+            [...new Set([...Object.keys(prior.byTab), ...Object.keys(current)])].map((tab) => [tab, withRestored(current[tab] ?? [], prior.byTab[tab] ?? [], back)])
+          )
+        );
+        if (searchView === searchViewRef.current) {
+          setSearchResults((current) => withRestored(current, prior.search, back));
+        }
+        const count = back.size === 1 ? "1 message" : `${back.size} messages`;
+        const verb = action === "delete" ? "deleted" : action === "archive" ? "archived" : action === "spam" ? "moved to Spam" : "snoozed";
+        setActionError(`${count} could not be ${verb}: ${message}`);
+      } else {
+        setActionError(message);
+      }
       return false;
     } finally {
       setActionLoading(false);
+      if (removes && startedIn === folderGeneration.current) void loadInbox();
     }
   }
 
@@ -1115,17 +1159,30 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   // Only the newest search (or clear) may write results.
   const searchIdRef = useRef(0);
+  // Exclude rows moved after the active search request began. A later search
+  // starts with a clean set, so messages moved back can appear again.
+  const searchMovesRef = useRef<Set<string> | null>(null);
+  // A new query may be fetching while the previous results still show. A
+  // rollback belongs to the displayed results, not to the in-flight query.
+  const searchViewRef = useRef(0);
+  function replaceSearchResults(results: InboxEmail[]) {
+    searchViewRef.current++;
+    setSearchResults(results);
+  }
   const searchKey = searchQuery.trim() ? `${searchField}\n${searchQuery}` : "";
   const lastSearchKeyRef = useRef("");
   async function performSearch() {
     const searchId = ++searchIdRef.current;
     lastSearchKeyRef.current = searchKey;
     if (!searchQuery.trim()) {
+      searchMovesRef.current = null;
       setSearching(false);
       setSearchMode(false);
-      setSearchResults([]);
+      replaceSearchResults([]);
       return;
     }
+    const movedDuringSearch = new Set<string>();
+    searchMovesRef.current = movedDuringSearch;
     setSearching(true);
     setActionError("");
     try {
@@ -1133,14 +1190,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100`
       );
       if (searchId !== searchIdRef.current) return;
-      setSearchResults(response.results ?? []);
+      replaceSearchResults((response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId)));
       setSearchMode(true);
     } catch (e) {
       if (searchId !== searchIdRef.current) return;
       const message = toErrorMessage(e, "search failed");
       setActionError(message);
     } finally {
-      if (searchId === searchIdRef.current) setSearching(false);
+      if (searchId === searchIdRef.current) {
+        searchMovesRef.current = null;
+        setSearching(false);
+      }
     }
   }
 
@@ -1154,11 +1214,12 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   function clearSearch() {
     searchIdRef.current++;
+    searchMovesRef.current = null;
     lastSearchKeyRef.current = "";
     setSearching(false);
     setSearchMode(false);
     setSearchQuery("");
-    setSearchResults([]);
+    replaceSearchResults([]);
   }
 
   function updateSwipeState(messageId: string, offset: number, width: number, ratioOverride?: number) {
@@ -1268,6 +1329,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
 
   async function handleSwipeEnd() {
+    const startedIn = folderGeneration.current;
     const session = swipeSessionRef.current;
     swipeSessionRef.current = null;
     if (!isTouchSwipeEnabled || !session) {
@@ -1297,7 +1359,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           phase: "snapback"
         }
       }));
-      window.setTimeout(() => clearSwipeRow(session.messageId), 320);
+      window.setTimeout(() => {
+        if (startedIn === folderGeneration.current) clearSwipeRow(session.messageId);
+      }, 320);
       return;
     }
 
@@ -1312,14 +1376,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       }
     }));
 
-    window.setTimeout(() => {
+    const hideTimer = window.setTimeout(() => {
+      if (startedIn !== folderGeneration.current) return;
       markSwipeRemoved(session.ids, true);
       setRefillAnimationTick((tick) => tick + 1);
     }, 170);
 
     const action: InboxAction = state.tone === "delete" ? "delete" : "archive";
     const ok = await applyInboxAction(action, session.ids, { confirmed: true });
+    if (startedIn !== folderGeneration.current) return;
     if (!ok) {
+      window.clearTimeout(hideTimer);
       markSwipeRemoved(session.ids, false);
       setSwipeRows((current) => ({
         ...current,
@@ -1329,11 +1396,15 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           phase: "snapback"
         }
       }));
-      window.setTimeout(() => clearSwipeRow(session.messageId), 320);
+      window.setTimeout(() => {
+        if (startedIn === folderGeneration.current) clearSwipeRow(session.messageId);
+      }, 320);
       return;
     }
 
-    window.setTimeout(() => clearSwipeRow(session.messageId), 260);
+    window.setTimeout(() => {
+      if (startedIn === folderGeneration.current) clearSwipeRow(session.messageId);
+    }, 260);
   }
 
   const emptyBodyText =
@@ -1736,7 +1807,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
       {isInboxMailbox ? <OutOfOfficeBar /> : null}
       {error ? <p className="notice notice-error">Failed to load inbox: {error}</p> : null}
-      {actionError ? <p className="notice notice-error">Inbox action failed: {actionError}</p> : null}
+      {actionError ? <p className="notice notice-error" role="alert">Inbox action failed: {actionError}</p> : null}
 
       <div className="read-layout" data-pane={readingPane}>
       <div className="read-list">

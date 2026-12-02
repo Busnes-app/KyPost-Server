@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyInboxDelta, messageIDsIn, withoutMessages } from "./inboxDelta";
+import { applyInboxDelta, messageIDsIn, withRestored, withoutMessages } from "./inboxDelta";
 import type { InboxEmail } from "./types";
 
 function email(messageId: string, over: Partial<InboxEmail> = {}): InboxEmail {
@@ -88,6 +88,16 @@ describe("withoutMessages", () => {
     const next = withoutMessages({ Primary: [email("1"), email("2")], Receipts: [email("3")] }, ["2", "3"]);
     expect(next.Primary.map((e) => e.messageId)).toEqual(["1"]);
     expect(next.Receipts).toEqual([]);
+  });
+});
+
+describe("withRestored", () => {
+  it("puts back only refused rows, without moving a newly arrived first row", () => {
+    const before = [email("1"), email("2"), email("3"), email("4")];
+    const now = [email("9"), email("1", { status: "unread" }), email("4")];
+    const next = withRestored(now, before, new Set(["2"]));
+    expect(next.map((e) => e.messageId)).toEqual(["9", "1", "2", "4"]);
+    expect(next[1].status).toBe("unread");
   });
 });
 
