@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
@@ -102,7 +103,7 @@ func (r *receivingRuntime) importPass(ctx context.Context, holder string, skip m
 		if ctx.Err() != nil {
 			break
 		}
-		if skip[m] {
+		if skip[m.Mailbox] {
 			continue
 		}
 		more, err := r.importMailbox(ctx, holder, m, logger)
@@ -110,7 +111,7 @@ func (r *receivingRuntime) importPass(ctx context.Context, holder string, skip m
 			logger.Error("receiving import deferred; holding bytes retained", "error", err.Error())
 		}
 		if more {
-			next[m] = true
+			next[m.Mailbox] = true
 		}
 	}
 	return next
@@ -121,7 +122,12 @@ func (r *receivingRuntime) importPass(ctx context.Context, holder string, skip m
 // before each. An obligation that fails is logged and retried next pass, as the single
 // mode importer does. An org that is deleted or not cached stops the whole mailbox. more
 // reports a batch cut short by its bound.
-func (r *receivingRuntime) importMailbox(ctx context.Context, holder, m string, logger *logging.Logger) (more bool, err error) {
+func (r *receivingRuntime) importMailbox(ctx context.Context, holder string, pending ingress.PendingMailbox, logger *logging.Logger) (more bool, err error) {
+	m := pending.Mailbox
+	if pending.Org == "" {
+		return false, errImportWait
+	}
+	ctx = dbbackend.WithOrg(ctx, pending.Org)
 	start := time.Now()
 	ok, err := tenancy.TakeImportLease(ctx, r.tenancy, m, holder)
 	if err != nil || !ok {

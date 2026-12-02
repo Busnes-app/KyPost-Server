@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -35,31 +36,32 @@ var (
 // orgReceives is K's org check after the assignment: a suspended, disabled or uncached
 // org is exit 12 (451 4.2.1), deletion_scheduled and deleted the unknown-address 550.
 // The staff org always receives (K8).
-func (r *receivingRuntime) orgReceives(ctx context.Context, a sso.NativeAssignment) error {
+func (r *receivingRuntime) orgReceives(ctx context.Context, a sso.NativeAssignment) (context.Context, error) {
 	if r.tenancy == nil {
-		return nil
+		return ctx, nil
 	}
 	org, err := tenancy.SubjectOrg(ctx, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
 	if err != nil {
-		return err
+		return ctx, err
 	}
+	ctx = dbbackend.WithOrg(ctx, org)
 	if _, staff, err := config.Tenancy(); err != nil || org != "" && org == staff {
-		return err
+		return ctx, err
 	}
 	if org == "" {
-		return errOrgUnavailable
+		return ctx, errOrgUnavailable
 	}
 	o, err := tenancy.LookupOrg(ctx, r.tenancy, org)
 	if err != nil {
-		return err
+		return ctx, err
 	}
 	switch o.Receiving() {
 	case tenancy.ReceiveAccept:
-		return nil
+		return ctx, nil
 	case tenancy.ReceiveUnknown:
-		return ingress.ErrRoute
+		return ctx, ingress.ErrRoute
 	}
-	return errOrgUnavailable
+	return ctx, errOrgUnavailable
 }
 
 // probeBudget applies the budget to a relay-domain recipient: past it, exit 13 for live

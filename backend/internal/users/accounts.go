@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -127,7 +128,15 @@ func (s *Store) accountSnapshot(ctx context.Context, action func([]User) error) 
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = action(f.Users); err != nil {
+	if pgdialect.OrgFrom(ctx) != "" {
+		// This observation is not a commit fence. Free the tagged slot before
+		// the callback opens another transaction for the same org.
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		return action(f.Users)
+	}
+	if err := action(f.Users); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -118,6 +118,7 @@ func SetURLForTest(t testing.TB, rawURL string) {
 		// The test's own shared pool goes with it.
 		mu.Lock()
 		p := pools[rawURL]
+		keyHoldSlots.Delete(pools[rawURL])
 		delete(pools, rawURL)
 		mu.Unlock()
 		if p != nil {

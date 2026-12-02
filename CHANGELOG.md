@@ -19,6 +19,7 @@ version.
 
 ## Unreleased
 
+- Hosted receiving: a slow SMTP sender cannot renew its connection indefinitely, and key holds, recipient admission and mailbox imports count against the recipient org’s shared PostgreSQL budget. The hosted MX profile now has a 14 GiB no-swap limit; use a 16 GiB host. Self-hosted receiving is unchanged.
 - Hosted MX: an unreachable recipient cell is deferred at `RCPT TO`. The message body goes only to cells for accepted recipients, and replaying the same internal transaction does not deliver twice. Single-tenant reception is unchanged.
 - Hosted incoming mail now applies Junk, mailbox rules and classification before encryption. Out-of-office can answer newly sealed mail with a valid From-aligned DKIM signature without copying the original subject or body.
 

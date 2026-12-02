@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
@@ -87,15 +88,46 @@ func (s *Store) holdName(id string) string {
 }
 
 func (s *Store) holdIncomingKeyTable(ctx context.Context, id string) (User, func(), error) {
+	mode, _, err := config.Tenancy()
+	if err != nil {
+		return User{}, nil, err
+	}
+	var org string
+	if mode == config.TenancyMulti {
+		// OrgID is write-once. The key itself must still come from the held session.
+		u, ok := fencedUser(ctx, id)
+		if !ok {
+			f, err := readAccounts(ctx, s.accounts, "WHERE id=?", id)
+			if err != nil {
+				return User{}, nil, err
+			}
+			if len(f.Users) != 1 {
+				return User{}, nil, ErrNotFound
+			}
+			u = f.Users[0]
+		}
+		org = u.OrgID
+		if org == "" {
+			return User{}, nil, ErrNotFound
+		}
+	}
 	pool, err := holdPool(s.holdSchema)
 	if err != nil {
 		return User{}, nil, err
 	}
+	free := func() {}
+	if org != "" {
+		free, err = dbbackend.TakeKeyHoldSlot(ctx, org)
+		if err != nil {
+			return User{}, nil, err
+		}
+	}
 	conn, err := pool.Conn(ctx)
 	if err != nil {
+		free()
 		return User{}, nil, err
 	}
-	release := sync.OnceFunc(func() { discard(conn) })
+	release := sync.OnceFunc(func() { discard(conn); free() })
 	if _, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock_shared(`+holdKey+`)`, s.holdName(id)); err != nil {
 		release()
 		return User{}, nil, err
@@ -103,7 +135,7 @@ func (s *Store) holdIncomingKeyTable(ctx context.Context, id string) (User, func
 	// Read on the hold's own session: a WithCurrentUsers snapshot here predates the hold,
 	// and the store's small pool may be held by the caller's own snapshot.
 	f, err := readAccounts(ctx, conn, "WHERE id=?", id)
-	if err == nil && len(f.Users) != 1 {
+	if err == nil && (len(f.Users) != 1 || org != "" && f.Users[0].OrgID != org) {
 		err = ErrNotFound
 	}
 	if err != nil {
@@ -113,12 +145,8 @@ func (s *Store) holdIncomingKeyTable(ctx context.Context, id string) (User, func
 	return f.Users[0], release, nil
 }
 
-// holdPools holds one handle of hold sessions per schema, over the process's shared pool
-// (dbbackend.Pool). A hold keeps its connection until release, outside the transaction and
-// fence budgets. ponytail: holds are not counted against the pool budget yet, because the
-// single-tenant import holds one key per recipient until its commit and a bounded budget
-// would stall a many-recipient delivery; the multi-mode edge holds one at a time (#781).
-// Counting them, or a revision check at commit instead, is the follow-up (KyPost H6).
+// holdPools keeps handles, not idle sessions. Single-mode import can hold multiple
+// recipient keys at once, unlike the hosted edge, which seals one key at a time.
 var holdPools struct {
 	sync.Mutex
 	bySchema map[string]*sql.DB
