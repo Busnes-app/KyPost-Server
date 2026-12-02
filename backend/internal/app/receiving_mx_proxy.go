@@ -46,11 +46,7 @@ func runMXProxy(args []string) error {
 	if remote == nil {
 		return errors.New("MX proxy requires the hosted receiving profile")
 	}
-	global, err := mxLimit(config.ReceivingConcurrency, true)
-	if err != nil {
-		return err
-	}
-	perIP, err := mxLimit(config.ReceivingIPConcurrency, true)
+	global, perIP, err := mxConcurrency(true)
 	if err != nil {
 		return err
 	}

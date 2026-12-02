@@ -17,8 +17,25 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"golang.org/x/sys/unix"
 )
+
+func TestHostedMXConcurrency(t *testing.T) {
+	t.Setenv(config.ReceivingConcurrency.Key, "64")
+	t.Setenv(config.ReceivingIPConcurrency.Key, "33")
+	if _, _, err := mxConcurrency(true); err == nil {
+		t.Fatal("a peer could consume more than half of all TCP sessions")
+	}
+	limit := config.ReceivingConcurrency.Max
+	t.Cleanup(func() { config.ReceivingConcurrency.Max = limit })
+	config.ReceivingConcurrency.Max = 128
+	t.Setenv(config.ReceivingConcurrency.Key, "128")
+	t.Setenv(config.ReceivingIPConcurrency.Key, "48")
+	if global, peer, err := mxConcurrency(true); err != nil || global != 128 || peer != 48 {
+		t.Fatalf("valid share of a larger global budget was refused: %d/%d %v", global, peer, err)
+	}
+}
 
 func TestNativeReceivingConfigUsesConfiguredLimits(t *testing.T) {
 	r, _ := receivingFixture(t)

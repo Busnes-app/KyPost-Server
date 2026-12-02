@@ -132,10 +132,19 @@ func mxLimit(e config.IntEnv, hosted bool) (int, error) {
 	if err == nil && v < minHosted {
 		err = fmt.Errorf("%s must be at least %d on a hosted MX", e.Key, minHosted)
 	}
-	if err == nil && e.Key == config.ReceivingIPConcurrency.Key && v > hostedMX[config.ReceivingConcurrency.Key]/2 {
-		err = fmt.Errorf("%s cannot exceed half the hosted MX session limit", e.Key)
-	}
 	return v, err
+}
+
+func mxConcurrency(hosted bool) (int, int, error) {
+	global, err := mxLimit(config.ReceivingConcurrency, hosted)
+	if err != nil {
+		return 0, 0, err
+	}
+	peer, err := mxLimit(config.ReceivingIPConcurrency, hosted)
+	if err == nil && hosted && peer > global/2 {
+		err = fmt.Errorf("%s cannot exceed half the hosted MX session limit", config.ReceivingIPConcurrency.Key)
+	}
+	return global, peer, err
 }
 
 // writeReceivingConfig checks the local settings and TLS files, then renders the profile
@@ -143,11 +152,7 @@ func mxLimit(e config.IntEnv, hosted bool) (int, error) {
 func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, destinations func(context.Context) ([]string, error), output io.Writer) error {
 	// The hosted profile (an MX host, bindCodes set) serves every org in its cells.
 	hosted := bindCodes != ""
-	concurrency, err := mxLimit(config.ReceivingConcurrency, hosted)
-	if err != nil {
-		return err
-	}
-	ipConcurrency, err := mxLimit(config.ReceivingIPConcurrency, hosted)
+	concurrency, ipConcurrency, err := mxConcurrency(hosted)
 	if err != nil {
 		return err
 	}
