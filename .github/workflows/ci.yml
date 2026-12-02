@@ -90,6 +90,9 @@ jobs:
           MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
             go test -race -count=1 -timeout=5m ./internal/app \
               -run '^TestNativeReceivingMaddyRuntime/(direct|configured-limits)$'
+          MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
+            go test -p 2 -race -count=1 -timeout=5m ./internal/app \
+              -run '^TestCrossCellMaddyOutage$'
           MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" RSPAMD_PROOF=true \
             go test -p 2 -race -count=1 -timeout=5m ./internal/app \
               -run '^TestForwardSMTPWireFixture$'

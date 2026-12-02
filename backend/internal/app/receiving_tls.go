@@ -518,23 +518,31 @@ func (c *receivingRemote) own() receivingEndpoint { return receivingEndpoint{c.S
 // as bind resolves it); everything else, and a code that names no cell this host forwards
 // to, goes to this host's own cell, which answers it. The bind still carries the recipient
 // as received.
-func (c *receivingRemote) route(recipient string) receivingEndpoint {
+func (c *receivingRemote) route(recipient string) string {
 	recipient = sso.PlusBase(recipient)
 	at := strings.LastIndexByte(recipient, '@')
 	if len(c.Cells) == 0 || at < 0 || !strings.EqualFold(recipient[at+1:], c.RelayDomain) {
-		return c.own()
+		return ""
 	}
 	local := strings.ToLower(recipient[:at])
 	random := local[strings.LastIndexByte(local, '.')+1:]
 	if strings.Count(local, ".") != 2 || len(random) != 7 || strings.Trim(random, tenancy.RelayAlphabet) != "" {
-		return c.own()
+		return ""
 	}
 	if cell, ok := relayCellFor(random[0]); ok {
-		if r, ok := c.Cells[cell]; ok {
-			return receivingEndpoint{r.Servers, r.tls}
+		if _, ok := c.Cells[cell]; ok {
+			return cell
 		}
 	}
-	return c.own()
+	return ""
+}
+
+func (c *receivingRemote) endpoint(cell string) receivingEndpoint {
+	if cell == "" {
+		return c.own()
+	}
+	r := c.Cells[cell]
+	return receivingEndpoint{r.Servers, r.tls}
 }
 
 // pinVerifiedClientTLS is the helper's TLS: no CA and no name, because the server's key
@@ -613,6 +621,9 @@ func (c *receivingRemote) forward(ctx context.Context, args []string, input io.R
 	}
 	var body []byte
 	if args[0] == "accept" {
+		if (len(args) == 6) != (len(c.Cells) > 0) {
+			return &receivingCommandError{err: errors.New("accept profile does not match MX cell routing; regenerate the receiver configuration"), code: 1}
+		}
 		raw, err := readReceivingMessage(ctx, input)
 		if err != nil {
 			return &receivingCommandError{err: err, code: receivingExit(err)}
@@ -623,7 +634,7 @@ func (c *receivingRemote) forward(ctx context.Context, args []string, input io.R
 	var err error
 	switch {
 	case args[0] == "bind":
-		code, _, err = c.route(args[3]).call(ctx, args, body)
+		code, _, err = c.endpoint(c.route(args[3])).call(ctx, args, body)
 	case len(c.Cells) > 0:
 		code, err = c.acceptAcross(ctx, args, body)
 	default:
@@ -638,35 +649,36 @@ func (c *receivingRemote) forward(ctx context.Context, args []string, input io.R
 	return nil
 }
 
-// acceptAcross completes one message in every cell that bound a recipient (MH10). It asks
-// each cell whether it holds the transaction (held, no body) and sends the message only to
-// those, so no cell receives mail it has no recipient for. The answer is 250 only when every
-// holder committed. A cell that cannot answer, or holders that disagree, answer 451: the
-// sender retries, and a cell that committed keeps a second copy (at least once, as RX's lost
-// answer already is). If no cell holds it, the own cell answers as it always has.
+// acceptAcross probes only the cells Maddy accepted RCPTs for; a failed probe
+// must not let a partial transaction proceed to DATA commits.
 func (c *receivingRemote) acceptAcross(ctx context.Context, args []string, body []byte) (byte, error) {
-	targets := []receivingEndpoint{c.own()}
-	for _, cell := range slices.Sorted(maps.Keys(c.Cells)) {
-		targets = append(targets, receivingEndpoint{c.Cells[cell].Servers, c.Cells[cell].tls})
+	holders := map[string][]string{}
+	for rcpt := range strings.SplitSeq(args[5], "\n") {
+		cell := c.route(rcpt)
+		holders[cell] = append(holders[cell], rcpt)
 	}
-	var holders []receivingEndpoint
-	for _, t := range targets {
-		code, _, err := t.call(ctx, []string{"held", args[1]}, nil)
-		switch {
-		case err != nil:
-			return 1, err
-		case code == 0:
-			holders = append(holders, t)
-		case code != 3:
-			return 1, errors.New("a receiving cell could not say whether it holds the message")
+	cells := slices.Sorted(maps.Keys(holders))
+	probes := make(chan bool, len(cells))
+	for _, cell := range cells {
+		go func() {
+			code, _, err := c.endpoint(cell).call(ctx, []string{"held", args[1], strings.Join(holders[cell], "\n")}, nil)
+			probes <- err == nil && code == 0
+		}()
+	}
+	allHeld := true
+	for range cells {
+		if !<-probes {
+			allHeld = false
 		}
 	}
-	if len(holders) == 0 {
-		holders = targets[:1]
+	if !allHeld {
+		return 1, errors.New("a recipient cell could not confirm its staged delivery")
 	}
 	var first byte
-	for i, h := range holders {
-		code, _, err := h.call(ctx, args, body)
+	for i, cell := range cells {
+		cellArgs := slices.Clone(args)
+		cellArgs[5] = strings.Join(holders[cell], "\n")
+		code, _, err := c.endpoint(cell).call(ctx, cellArgs, body)
 		if err != nil {
 			code = 1
 		}

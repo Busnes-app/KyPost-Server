@@ -2034,24 +2034,26 @@ The two MH9 rows left by "MH9 cells as built".
   own cell, which answers as today, counting an unknown relay address against the source's
   probe budget. That includes primary domains, malformed or short segments, a code with no
   cell, and a cell missing from `cells`.
-- **Completion across cells.** The MX host keeps no state (RX R2), and Maddy's `accept` names no
-  recipients, so the helper asks every cell first.
-  - A new protocol 3 command, `held <id>` (no body), answers 0 when the caller's gateway has
-    the transaction in that cell and 3 when it has nothing.
-  - `accept` and its body go only to the holders, so no cell receives a message it has no
-    recipient for.
-  - The answer is `250` only when every holder answers 0. If any `held` or `accept` call fails
-    or cannot be reached, or holders answer differently, the answer is exit 1 (`451`), and a
-    cell that committed keeps a second copy on the retry (at least once, as "Mail per
-    region" says). If no cell holds it, the own cell answers as before.
-  - With no `cells`, nothing changes: no `held` is sent.
-- **Decision taken here** (the design named the behaviour, not the mechanism): the body-less
-  `held` query, so a stateless helper can find the cells that bound recipients without sending
-  the body everywhere, and `relay_domain` in the remote file, so the helper can tell relay
-  addresses from primary ones without asking a replica.
+- **Completion across cells (H5 launch scope).** An unreachable cell's `bind` defers that
+  `RCPT TO`, not the transaction. Maddy's outer check sees attempted recipients, including
+  refusals; the nested delivery pipeline supplies only accepted recipients from the envelope.
+  The stateless helper groups them by the original routing rule, then probes those cells in
+  parallel (`held <id> <accepted recipients>`, no body). The gateway-scoped probe reads
+  frozen metadata, not raw MIME or sealed copies. A mismatch or missing holder defers DATA
+  without sending the body. A staged commit rechecks the envelope against the frozen binding
+  snapshot; existing authority, quotas and edge sealing still apply.
+- **Acknowledgment.** `250` means all accepted holders committed. The same authenticated
+  gateway, transaction ID, sender and bytes replay the existing receipt, including after
+  archive, without creating another delivery. A new public SMTP transaction is not a replay:
+  a lost `250` or an outage after RCPT can still produce duplicates on sender retry. Before
+  a second production cell, add durable edge-sealed intake for mixed-cell DATA. With no
+  `cells`, the original profile bypasses `held` and carries no recipient list.
 - **Tests** (`app`, fixtures for the codes, cells and endpoints; push relays empty):
   - `TestCrossCellRelayDelivers`: A to B, and one message to A and B.
-  - `TestCrossCellRelayFailureInOneCellIsTemporary`: B fails after `held`; B unreachable.
+  - `TestCrossCellMaddyOutage`: pinned wire drill; `451` at B's RCPT, successful A DATA, then B recovery.
+  - `TestCrossCellRelayFailureInOneCellIsTemporary`: loss after RCPT, same-transaction replay.
+  - `TestCrossCellProbesAreParallel` and `TestCrossCellRejectsEnvelopeMismatch`: concurrent
+    holder checks and no commit when the accepted envelope differs from staging.
   - `TestCrossCellRelayUnknownCodeIsCountedHere`: unknown codes count in A until exit 13, and B
     is never contacted.
   - `TestCrossCellRelayUnpinnedGatewayRefused`.

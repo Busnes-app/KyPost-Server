@@ -526,12 +526,19 @@ Then:
   `adjective.animal.` ([CELL-RECOVERY.md](CELL-RECOVERY.md#region-codes)). Primary-domain
   addresses, and a code that names no cell in the file, go to the host's own cell, which
   refuses an unknown one and counts it against the source's budget.
-- Before `accept`, the helper asks every cell whether it holds the transaction (`held`, no
-  message), and sends the message only to the cells that do.
-- `250` comes only when all of them have committed. If one fails or cannot be reached, the
-  answer is `451`, and the sender's retry gives a cell that already committed a second copy.
-- A cell that has not enrolled the host refuses it in the handshake, and that cell's
-  recipients get `451`.
+- An unreachable or unenrolled cell gets a temporary `451` at `RCPT TO`. Senders can still
+  deliver to accepted recipients and retry just the deferred addresses.
+- Before sending DATA to the replicas, the MX checks only the cells of accepted recipients,
+  in parallel, without sending or reading message content. `250` still requires every
+  accepted cell to commit. If an accepted cell fails after RCPT, DATA can still get a
+  transaction-wide `451`. An identical internal replay is idempotent; a fresh SMTP attempt
+  after a lost `250` or partial mixed-cell commit can duplicate accepted mail.
+- Upgrade the receiving replicas before a routed MX, then regenerate the Maddy profile from
+  the updated helper. A helper and generated profile that disagree about cell routing defer
+  DATA rather than guessing recipients. Single-cell MX and self-hosted profiles are unchanged.
+
+Launch uses one cell. Before adding a second production cell, qualify a durable edge-sealed
+intake queue so that a cell lost after RCPT cannot strand a mixed-cell transaction.
 
 Rotation: generate a new key on the host and `add` it under the same ID (at most two live pins
 per ID). Switch the host's remote file to it, then `receiving gateway revoke <id> <old-pin>`.

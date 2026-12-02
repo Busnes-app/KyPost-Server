@@ -63,7 +63,7 @@ func runReceivingConfig(args []string, output io.Writer) (result error) {
 		return err
 	}
 	if remote != nil {
-		return writeReceivingConfig(ctx, executable, config.StateDir(), address.String(), host, args[2], args[3], ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, remote.destinations, output)
+		return writeReceivingConfig(ctx, executable, config.StateDir(), address.String(), host, args[2], args[3], ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, len(remote.Cells) != 0, remote.destinations, output)
 	}
 	r, err := openReceivingRuntime(ctx, false)
 	if err != nil {
@@ -106,7 +106,7 @@ func checkReceivingHost(host string) error {
 // writeConfig renders the profile after the runtime's storage, TLS and fresh
 // domain checks. Every configured domain is a Maddy destination.
 func (r *receivingRuntime) writeConfig(ctx context.Context, executable, address, host, certPath, keyPath, spamArgs string, output io.Writer) error {
-	return writeReceivingConfig(ctx, executable, r.stateDir, address, host, certPath, keyPath, spamArgs, "", "", r.destinations, output)
+	return writeReceivingConfig(ctx, executable, r.stateDir, address, host, certPath, keyPath, spamArgs, "", "", false, r.destinations, output)
 }
 
 // hostedMX is the hosted MX host's default for each limit the operator leaves unset (KyPost
@@ -129,7 +129,7 @@ func mxLimit(e config.IntEnv, hosted bool) (int, error) {
 
 // writeReceivingConfig checks the local settings and TLS files, then renders the profile
 // around destinations' domains.
-func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, destinations func(context.Context) ([]string, error), output io.Writer) error {
+func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, routed bool, destinations func(context.Context) ([]string, error), output io.Writer) error {
 	// The hosted profile (an MX host, bindCodes set) serves every org in its cells.
 	hosted := bindCodes != ""
 	concurrency, err := mxLimit(config.ReceivingConcurrency, hosted)
@@ -189,6 +189,39 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 	if bindCodes != "" {
 		bindSource = ` "{source_ip}"`
 	}
+	if routed {
+		spamArgs += ` "{rcpts}"`
+	}
+	bodyCheck := fmt.Sprintf(`        command "%s" receiving accept "{msg_id}" "{sender}"%s {
+            run_on body
+            code 1 reject 451 4.3.0 "Receiving storage unavailable"
+            code 3 reject 451 4.3.0 "Routing unavailable"
+            code 4 reject 550 5.7.1 "Message rejected by spam policy"
+            code 5 reject 451 4.7.0 "Spam check temporarily deferred; retry later"
+            code 9 reject 452 4.2.2 "Mailbox full"
+            code 11 reject 554 5.6.0 "Message headers cannot be stored"
+            code 10 reject 452 4.3.1 "Insufficient system storage"%s
+        }
+`, executable, spamArgs, acceptCodes)
+	bindCheck := fmt.Sprintf(`        command "%s" receiving bind "{msg_id}" "{sender}" "{address}"%s {
+            run_on rcpt
+            code 1 reject 451 4.3.0 "Receiving storage unavailable"
+            code 3 reject 550 5.1.1 "Recipient unavailable"
+            code 6 reject 550 5.7.1 "Sender blocked"
+            code 7 reject 550 5.1.7 "Sender address not accepted"
+            code 8 reject 451 4.3.0 "Sender blocks unreadable"
+            code 9 reject 452 4.2.2 "Mailbox full"
+            code 10 reject 452 4.3.1 "Insufficient system storage"%s
+        }
+`, executable, bindSource, bindCodes)
+	domainsArg := strings.Join(domains, " ")
+	destination, pipeline := "    destination "+domainsArg+" { deliver_to dummy }\n", ""
+	if routed {
+		// Bind only after destination selection. Only successful RCPTs reach the DATA pipeline.
+		destination = fmt.Sprintf("    destination %s {\n        check {\n            %s\n        }\n        deliver_to &kypost_data\n    }\n", domainsArg, strings.ReplaceAll(strings.TrimSpace(bindCheck), "\n", "\n    "))
+		pipeline = "\nmsgpipeline kypost_data {\n    check {\n" + bodyCheck + "    }\n    deliver_to dummy\n}\n"
+		bindCheck, bodyCheck = "", ""
+	}
 	config := fmt.Sprintf(`hostname %s
 state_dir "%s"
 runtime_dir "%s"
@@ -214,31 +247,10 @@ smtp tcp://%s {
     }
     check {
         require_tls
-        command "%s" receiving bind "{msg_id}" "{sender}" "{address}"%s {
-            run_on rcpt
-            code 1 reject 451 4.3.0 "Receiving storage unavailable"
-            code 3 reject 550 5.1.1 "Recipient unavailable"
-            code 6 reject 550 5.7.1 "Sender blocked"
-            code 7 reject 550 5.1.7 "Sender address not accepted"
-            code 8 reject 451 4.3.0 "Sender blocks unreadable"
-            code 9 reject 452 4.2.2 "Mailbox full"
-            code 10 reject 452 4.3.1 "Insufficient system storage"%s
-        }
-        command "%s" receiving accept "{msg_id}" "{sender}"%s {
-            run_on body
-            code 1 reject 451 4.3.0 "Receiving storage unavailable"
-            code 3 reject 451 4.3.0 "Routing unavailable"
-            code 4 reject 550 5.7.1 "Message rejected by spam policy"
-            code 5 reject 451 4.7.0 "Spam check temporarily deferred; retry later"
-            code 9 reject 452 4.2.2 "Mailbox full"
-            code 11 reject 554 5.6.0 "Message headers cannot be stored"
-            code 10 reject 452 4.3.1 "Insufficient system storage"%s
-        }
-    }
-    destination %s { deliver_to dummy }
-    default_destination { reject }
+%s%s    }
+%s    default_destination { reject }
 }
-`, host, stateDir, stateDir, certPath, keyPath, address, concurrency, ipConcurrency, rate, ipRate, executable, bindSource, bindCodes, executable, spamArgs, acceptCodes, strings.Join(domains, " "))
+%s`, host, stateDir, stateDir, certPath, keyPath, address, concurrency, ipConcurrency, rate, ipRate, bindCheck, bodyCheck, destination, pipeline)
 	_, err = io.WriteString(output, config)
 	return err
 }
