@@ -33,6 +33,11 @@ func multiRuntime(t *testing.T, r *receivingRuntime, db *sql.DB) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	r.tenancy, r.state = db, st
+	if err := r.holding.SetTenancy(context.Background(), func(ctx context.Context, issuer, subject string) (string, error) {
+		return tenancy.SubjectOrg(ctx, db, issuer, subject)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	testOrgKeys(t)
 	grantPool(t, db, receivingOrgA, 1<<40, time.Hour)
 	grantPool(t, db, receivingOrgB, 1<<40, time.Hour)

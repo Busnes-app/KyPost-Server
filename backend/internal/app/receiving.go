@@ -775,7 +775,8 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	if !found {
 		return ingress.ErrRoute
 	}
-	if err := r.orgReceives(ctx, a); err != nil {
+	ctx, err = r.orgReceives(ctx, a)
+	if err != nil {
 		return err
 	}
 	// A disabled or reserved address is an unknown recipient (550), decided
