@@ -20,7 +20,7 @@ const (
 // retry or a second worker never claims the same reply twice.
 func (s *Store) ClaimOutOfOfficeReply(ctx context.Context, messageKey, sender, period string, now int64) (bool, error) {
 	claimed := false
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.txContext(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM ooo_messages WHERE at <= ?`, now-oooMessageKeep); err != nil {
 			return err
 		}

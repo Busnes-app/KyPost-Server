@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -126,6 +125,11 @@ func runReceivingServe(args []string) error {
 		return err
 	}
 	defer r.close()
+	if r.tenancy != nil {
+		if err := r.openHostedSorter(); err != nil {
+			return err
+		}
+	}
 	ln, err := listenReceiving(receivingSocket())
 	if err != nil {
 		return err
@@ -230,7 +234,7 @@ func (r *receivingRuntime) answer(conn net.Conn, protocol int) {
 		if args[0] == "config" {
 			code, reply = r.configReply(ctx)
 		} else {
-			code = r.held(ctx, args[1])
+			code = r.held(ctx, args[1], args[2:]...)
 		}
 		return
 	}
@@ -251,20 +255,22 @@ func (r *receivingRuntime) answer(conn net.Conn, protocol int) {
 	}
 }
 
-// held answers an MX host's question before a cross-cell accept (MH10): 0 when this cell
-// holds the transaction id under the caller's gateway, staged or done, and 3 when it holds
-// nothing, so the message body goes only to cells that bound a recipient.
-func (r *receivingRuntime) held(ctx context.Context, id string) byte {
-	if id == "" || len(id) > 256 || strings.ContainsAny(id, "\x00\r\n") {
+// held checks gateway-scoped frozen metadata before the MX sends a body.
+func (r *receivingRuntime) held(ctx context.Context, id string, recipients ...string) byte {
+	if !ingress.ValidIdentifier(id) || len(recipients) == 1 && !validReceivingRecipients(recipients[0]) {
 		return 1
 	}
-	switch _, err := r.holding.Get(ctx, r.gatewayID(), id); {
-	case err == nil:
-		return 0
-	case errors.Is(err, sql.ErrNoRows):
+	d, err := r.holding.GetMetadata(ctx, r.gatewayID(), id)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 3
 	}
-	return 1
+	if err != nil {
+		return 1
+	}
+	if len(recipients) == 1 && d.State == "staged" && r.checkAcceptedRecipients(ctx, d, recipients[0]) != nil {
+		return 1
+	}
+	return 0
 }
 
 // parseReceivingRequest checks a header line. Protocol 2 carries an absolute deadline;
@@ -273,7 +279,7 @@ func (r *receivingRuntime) held(ctx context.Context, id string) byte {
 func parseReceivingRequest(line []byte, protocol int, limit time.Time) (args []string, deadline time.Time, length int64, ok bool) {
 	if protocol == receivingProtocol {
 		var req receivingRequest
-		if json.Unmarshal(line, &req) != nil || req.V != receivingProtocol || len(req.Args) == 0 || (req.Args[0] != "bind" && req.Args[0] != "accept") {
+		if json.Unmarshal(line, &req) != nil || req.V != receivingProtocol || len(req.Args) == 0 || (req.Args[0] != "bind" && req.Args[0] != "accept") || req.Args[0] == "accept" && len(req.Args) == 6 {
 			return nil, time.Time{}, 0, false
 		}
 		deadline = time.Unix(0, req.Deadline)
@@ -286,7 +292,7 @@ func parseReceivingRequest(line []byte, protocol int, limit time.Time) (args []s
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || req.V != receivingRemoteProtocol || req.BudgetMS < 1 || req.BudgetMS > 30_000 || len(req.Args) == 0 ||
-		(req.Args[0] != "bind" && req.Args[0] != "accept" && (req.Args[0] != "config" || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) != 2)) {
+		(req.Args[0] != "bind" && req.Args[0] != "accept" && (req.Args[0] != "config" || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) < 2 || len(req.Args) > 3)) {
 		return nil, time.Time{}, 0, false
 	}
 	if _, err := dec.Token(); err != io.EOF {

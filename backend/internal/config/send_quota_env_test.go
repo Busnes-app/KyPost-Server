@@ -63,32 +63,30 @@ func TestSESVerifierNeedsOneCellInMultiMode(t *testing.T) {
 	}
 }
 
-// KyPost H9: multi mode sends under 20/100 by default and as a ceiling that
-// the env vars and an account override may lower but never raise; single
-// mode is unchanged (the override wins, then the install quota).
 func TestMemberSendQuota(t *testing.T) {
 	big := &SendQuota{MessagesPerHour: 1000, RecipientsPerDay: 10_000}
 	small := &SendQuota{MessagesPerHour: 5, RecipientsPerDay: 500}
-	install := SendQuota{MessagesPerHour: 60, RecipientsPerDay: 1000}
+	business := &SendQuota{MessagesPerHour: 60, RecipientsPerDay: 1000}
+	install := SendQuota{MessagesPerHour: 61, RecipientsPerDay: 1001}
 	for name, c := range map[string]struct {
 		override *SendQuota
-		multi    bool
+		hosted   *SendQuota
 		env      [2]string
 		want     SendQuota
 	}{
-		"single install":         {nil, false, [2]string{}, install},
-		"single override wins":   {big, false, [2]string{}, *big},
-		"single env":             {nil, false, [2]string{"7", ""}, SendQuota{7, 1000}},
-		"multi default":          {nil, true, [2]string{}, HostedSendQuota},
-		"multi override capped":  {big, true, [2]string{}, HostedSendQuota},
-		"multi override lowers":  {small, true, [2]string{}, SendQuota{5, 100}},
-		"multi env lowers":       {nil, true, [2]string{"10", "50"}, SendQuota{10, 50}},
-		"multi env cannot raise": {nil, true, [2]string{"60", "1000"}, HostedSendQuota},
+		"single install":         {nil, nil, [2]string{}, install},
+		"single override wins":   {big, nil, [2]string{}, *big},
+		"single env":             {nil, nil, [2]string{"7", ""}, SendQuota{7, 1001}},
+		"multi personal":         {nil, &HostedSendQuota, [2]string{}, SendQuota{20, 100}},
+		"multi personal clamped": {small, &HostedSendQuota, [2]string{"60", "1000"}, SendQuota{5, 100}},
+		"multi business clamped": {big, business, [2]string{"1000", "10000"}, SendQuota{60, 1000}},
+		"multi business lowered": {small, business, [2]string{"4", "600"}, SendQuota{4, 500}},
+		"multi blocked":          {big, &SendQuota{0, 1000}, [2]string{"60", "1000"}, SendQuota{0, 1000}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("KYPOST_SEND_MESSAGES_PER_HOUR", c.env[0])
 			t.Setenv("KYPOST_SEND_RECIPIENTS_PER_DAY", c.env[1])
-			if got := MemberSendQuota(install, c.override, c.multi); got != c.want {
+			if got := MemberSendQuota(install, c.override, c.hosted); got != c.want {
 				t.Fatalf("got %+v, want %+v", got, c.want)
 			}
 		})

@@ -132,6 +132,10 @@ func InstallSendQuota(q SendQuota) SendQuota {
 	if !q.Valid() {
 		q = Default().SendQuota
 	}
+	return sendQuotaWithEnv(q)
+}
+
+func sendQuotaWithEnv(q SendQuota) SendQuota {
 	if v, err := SendMessagesPerHour.Get(); err == nil && v > 0 {
 		q.MessagesPerHour = v
 	}
@@ -141,23 +145,21 @@ func InstallSendQuota(q SendQuota) SendQuota {
 	return q
 }
 
-// HostedSendQuota is the hosted plans' limit per account (KyPost H9): 20
-// messages an hour and 100 recipients in any rolling 24 hours.
+// HostedSendQuota is the per-account fallback when the org feed has no entitlement.
 var HostedSendQuota = SendQuota{MessagesPerHour: 20, RecipientsPerDay: 100}
 
-// MemberSendQuota is the quota one account sends under. Single-tenant: the
-// account's valid override, else InstallSendQuota(install). Multi-tenant:
-// HostedSendQuota is both the default and the ceiling, which the env vars and
-// an override may lower but never raise (config.yaml's sendQuota is ignored).
-func MemberSendQuota(install SendQuota, override *SendQuota, multi bool) SendQuota {
-	if !multi {
+// MemberSendQuota uses the valid override or install quota in single mode.
+// In multi mode, env settings and a valid override can only lower the hosted
+// ceiling; a zero in that ceiling refuses new sends.
+func MemberSendQuota(install SendQuota, override, hosted *SendQuota) SendQuota {
+	if hosted == nil {
 		if override != nil && override.Valid() {
 			return *override
 		}
 		return InstallSendQuota(install)
 	}
-	q := InstallSendQuota(HostedSendQuota)
-	q = SendQuota{min(q.MessagesPerHour, HostedSendQuota.MessagesPerHour), min(q.RecipientsPerDay, HostedSendQuota.RecipientsPerDay)}
+	q := sendQuotaWithEnv(*hosted)
+	q = SendQuota{min(q.MessagesPerHour, hosted.MessagesPerHour), min(q.RecipientsPerDay, hosted.RecipientsPerDay)}
 	if override != nil && override.Valid() {
 		q = SendQuota{min(q.MessagesPerHour, override.MessagesPerHour), min(q.RecipientsPerDay, override.RecipientsPerDay)}
 	}
@@ -524,11 +526,19 @@ func LoadUserLabelSettings(path string, house Config) (UserSettings, error) {
 // LoadUserSettings reads a per-user settings file, returning defaults if it
 // does not exist yet.
 func LoadUserSettings(path string) (UserSettings, error) {
-	return loadUserSettings(vol.OpenDocument(path))
+	return LoadUserSettingsContext(context.Background(), path)
+}
+
+func LoadUserSettingsContext(ctx context.Context, path string) (UserSettings, error) {
+	return loadUserSettingsContext(ctx, vol.OpenDocument(path))
 }
 
 func loadUserSettings(doc *vol.Document) (UserSettings, error) {
-	b, err := doc.Read()
+	return loadUserSettingsContext(context.Background(), doc)
+}
+
+func loadUserSettingsContext(ctx context.Context, doc *vol.Document) (UserSettings, error) {
+	b, err := doc.ReadContext(ctx)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return DefaultUserSettings(), nil
@@ -780,7 +790,11 @@ var redactionDefaultsV01 = []Pattern{
 // misspelled setting cannot silently run on its default. Keys older versions
 // wrote are dropped first, so an upgrade still starts.
 func Load(path string) (Config, error) {
-	raw, err := vol.OpenDocument(path).Read()
+	return LoadContext(context.Background(), path)
+}
+
+func LoadContext(ctx context.Context, path string) (Config, error) {
+	raw, err := vol.OpenDocument(path).ReadContext(ctx)
 	if err != nil {
 		return Config{}, err
 	}

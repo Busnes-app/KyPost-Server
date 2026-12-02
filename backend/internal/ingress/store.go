@@ -817,9 +817,14 @@ func (s *Store) Quarantine(ctx context.Context, gateway, id, sender string, b Bi
 	return tx.Commit()
 }
 
-func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string) (Delivery, error) {
+func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string, metadataOnly bool) (Delivery, error) {
 	d := Delivery{Gateway: gateway, ID: id}
-	err := tx.QueryRowContext(ctx, "SELECT sender,digest,raw,state,lease,CASE WHEN state='pending' THEN scan_verdict ELSE 0 END FROM deliveries WHERE gateway=? AND id=?", gateway, id).Scan(&d.Sender, &d.Digest, &d.Raw, &d.State, &d.Lease, &d.Scan)
+	const tail = ",state,lease,CASE WHEN state='pending' THEN scan_verdict ELSE 0 END FROM deliveries WHERE gateway=? AND id=?"
+	query := "SELECT sender,digest,raw" + tail
+	if metadataOnly {
+		query = "SELECT sender,digest,NULL" + tail
+	}
+	err := tx.QueryRowContext(ctx, query, gateway, id).Scan(&d.Sender, &d.Digest, &d.Raw, &d.State, &d.Lease, &d.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		t, err := archivedDelivery(ctx, tx, gateway, id)
 		d.Sender, d.Digest, d.State, d.Disposition = t.sender, t.digest, "archived", t.disposition
@@ -831,7 +836,9 @@ func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string) (Delivery
 	if d.Bindings, err = readBindings(ctx, tx, gateway, id); err != nil {
 		return d, err
 	}
-	d.Copies, err = readCopies(ctx, tx, gateway, id)
+	if !metadataOnly {
+		d.Copies, err = readCopies(ctx, tx, gateway, id)
+	}
 	return d, err
 }
 
@@ -852,8 +859,32 @@ func readBindings(ctx context.Context, tx *sql.Tx, gateway, id string) ([]Bindin
 	return bindings, rows.Err()
 }
 
+// MatchesReplay only acknowledges a completed write from a trusted receipt snapshot.
+func (d Delivery) MatchesReplay(sender string, raw []byte) bool {
+	if d.State == "staged" || d.Digest == "" {
+		return false
+	}
+	sum := sha256.Sum256(raw)
+	if d.Digest != hex.EncodeToString(sum[:]) {
+		return false
+	}
+	if d.State == "archived" {
+		return (tombstone{sender: d.Sender, digest: d.Digest}).matchesSender(sender)
+	}
+	return d.Sender == sender
+}
+
 // Get is for a trusted local operator/importer, never a user-facing mail API.
 func (s *Store) Get(ctx context.Context, gateway, id string) (Delivery, error) {
+	return s.get(ctx, gateway, id, false)
+}
+
+// GetMetadata omits the raw message and sealed copies from the snapshot.
+func (s *Store) GetMetadata(ctx context.Context, gateway, id string) (Delivery, error) {
+	return s.get(ctx, gateway, id, true)
+}
+
+func (s *Store) get(ctx context.Context, gateway, id string, metadataOnly bool) (Delivery, error) {
 	var opts *sql.TxOptions
 	if s.postgres {
 		opts = &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}
@@ -863,7 +894,7 @@ func (s *Store) Get(ctx context.Context, gateway, id string) (Delivery, error) {
 		return Delivery{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	d, err := readDelivery(ctx, tx, gateway, id)
+	d, err := readDelivery(ctx, tx, gateway, id, metadataOnly)
 	if err != nil {
 		return d, err
 	}
@@ -943,7 +974,7 @@ func (s *Store) claim(ctx context.Context, gateway, id string, duration time.Dur
 		return Delivery{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	d, err := readDelivery(ctx, tx, gateway, id)
+	d, err := readDelivery(ctx, tx, gateway, id, false)
 	if err != nil {
 		return d, err
 	}

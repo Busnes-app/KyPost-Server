@@ -103,7 +103,7 @@ func TestOOOAdmissionIsTheSendAdmission(t *testing.T) {
 	}
 	for user, want := range map[string]string{"a1": "quota", "b1": "", "c1": "org_not_served"} {
 		u := users.User{ID: user, OrgID: map[string]string{"a1": orgA, "b1": orgB, "c1": orgC}[user]}
-		if got := h.p.admitOOO(ctx, u, "k-"+user, "alice@example.com", now); got != want {
+		if got := h.p.admitOOO(ctx, u, "k-"+user, "alice@example.com", now, h.p.currentConfig().SendQuota); got != want {
 			t.Errorf("%s: %q, want %q", user, got, want)
 		}
 	}

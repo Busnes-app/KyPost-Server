@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -490,13 +491,31 @@ func TestReceivingTLSExitCodesAndHostedProfile(t *testing.T) {
 	if !strings.Contains(hosted.String(), hostedLimits) || !strings.Contains(single.String(), homeLimits) {
 		t.Fatalf("hosted profile lacks the hosted MX limits, or the single profile changed:\n%s", hosted.String())
 	}
-	// Beyond the limits and codes 12, 13 and 14, only bind's peer IP (RX PR 5) differs.
+	// Single mode is unchanged: no proxy socket and no trusted PROXY header.
 	got := strings.Replace(hosted.String(), hostedLimits, homeLimits, 1)
+	got = strings.Replace(got, `smtp "unix://`+mxSocket(config.StateDir())+`" {`+"\n    proxy_protocol", "smtp tcp://127.0.0.1:2525 {", 1)
 	got = strings.Replace(got, hostedBindCodes, "", 1)
 	got = strings.Replace(got, hostedAcceptCodes, "", 1)
 	got = strings.Replace(got, `"{address}" "{source_ip}" {`, `"{address}" {`, 1)
 	if got != single.String() {
 		t.Fatalf("hosted profile differs beyond codes 12, 13 and 14 and bind's peer IP:\n%s\n---\n%s", got, single.String())
+	}
+	for _, env := range []config.IntEnv{config.ReceivingConcurrency, config.ReceivingIPConcurrency, config.ReceivingRatePerMinute, config.ReceivingIPRatePerMinute} {
+		t.Setenv(env.Key, strconv.Itoa(env.Default))
+		if err := runReceivingConfig([]string{"127.0.0.1:2525", leaf.DNSNames[0], cert, certKey}, io.Discard); err == nil || !strings.Contains(err.Error(), env.Key) {
+			t.Fatalf("hosted accepted the home default for %s: %v", env.Key, err)
+		}
+		t.Setenv(env.Key, "")
+	}
+	stateDir := config.StateDir()
+	if err := os.Chmod(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := runReceivingConfig([]string{"127.0.0.1:2525", leaf.DNSNames[0], cert, certKey}, io.Discard); err == nil || !strings.Contains(err.Error(), "owner-only") {
+		t.Fatalf("a shared PROXY socket directory was accepted: %v", err)
+	}
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
 	if !strings.Contains(hosted.String(), "destination example.test {") {
 		t.Fatal("hosted profile lacks the replica's domain")

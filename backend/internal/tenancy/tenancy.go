@@ -151,8 +151,15 @@ CREATE TABLE IF NOT EXISTS org_storage (org_id TEXT PRIMARY KEY, seq BIGINT NOT 
 
 const pgStorageErasureMigration = `ALTER TABLE org_purges ADD COLUMN IF NOT EXISTS storage_erasure_due_at BIGINT;`
 
+const pgMemberSendMigration = `ALTER TABLE orgs
+ ADD COLUMN IF NOT EXISTS member_send_revision BIGINT NOT NULL DEFAULT -1,
+ ADD COLUMN IF NOT EXISTS member_send_per_hour BIGINT NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS member_recipients_per_day BIGINT NOT NULL DEFAULT 0;`
+
+const pgDDL = pgSchema + pgStorageErasureMigration + pgMemberSendMigration
+
 func init() {
-	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgSchema + pgStorageErasureMigration, CreateSQLite: func(path string) error {
+	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgDDL, CreateSQLite: func(path string) error {
 		db, err := openSQLite(path, true)
 		if err == nil {
 			err = db.Close()
@@ -176,7 +183,7 @@ func Open(stateDir string, create bool) (*sql.DB, error) {
 	if !pg {
 		return openSQLite(path, create)
 	}
-	db, err := dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + pgStorageErasureMigration, Create: create})
+	db, err := dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgDDL, Create: create})
 	if errors.Is(err, dbbackend.ErrNotFound) {
 		return nil, fmt.Errorf("%w: %s", os.ErrNotExist, File)
 	}
@@ -199,6 +206,10 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := prepareSQLite(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := migrateSQLiteMemberSend(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -226,6 +237,28 @@ func prepareSQLite(db *sql.DB) error {
 		if _, err := tx.Exec(`ALTER TABLE org_purges ADD COLUMN storage_erasure_due_at INTEGER`); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+func migrateSQLiteMemberSend(db *sql.DB) error {
+	const installed = `SELECT EXISTS(SELECT 1 FROM pragma_table_info('orgs') WHERE name='member_send_revision')`
+	var exists bool
+	if err := db.QueryRow(installed).Scan(&exists); err != nil || exists {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRow(installed).Scan(&exists); err != nil || exists {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE orgs ADD COLUMN member_send_revision INTEGER NOT NULL DEFAULT -1;
+		ALTER TABLE orgs ADD COLUMN member_send_per_hour INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE orgs ADD COLUMN member_recipients_per_day INTEGER NOT NULL DEFAULT 0;`); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

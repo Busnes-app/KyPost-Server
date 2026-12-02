@@ -42,13 +42,27 @@ type Quotas struct {
 // Org is one cached org. HomeRegion is its cell (KyIdentity tenancy spec, Cells, C1), one of
 // this deployment's; MH11's object keys start with it ("<app>/cells/<home_region>/").
 type Org struct {
-	Known      bool
-	Status     string
-	Revision   int64
-	Enabled    bool
-	Quotas     Quotas
-	PolledAt   time.Time
-	HomeRegion string
+	Known                  bool
+	Status                 string
+	Revision               int64
+	Enabled                bool
+	Quotas                 Quotas
+	PolledAt               time.Time
+	HomeRegion             string
+	MemberSendPerHour      int
+	MemberRecipientsPerDay int
+}
+
+// MemberSendCeiling uses the feed's top-level entitlements, not editable quotas_json.
+func (o Org) MemberSendCeiling() config.SendQuota {
+	limit := config.HostedSendQuota
+	if o.MemberSendPerHour != 0 {
+		limit.MessagesPerHour = min(max(o.MemberSendPerHour, 0), 60)
+	}
+	if o.MemberRecipientsPerDay != 0 {
+		limit.RecipientsPerDay = min(max(o.MemberRecipientsPerDay, 0), 1000)
+	}
+	return limit
 }
 
 // Fresh reports whether the last good poll that confirmed o is within StaleAfter. A
@@ -92,12 +106,15 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 		return Org{}, ErrOrgMismatch
 	}
 	var (
-		o       Org
-		enabled int64
-		quotas  string
-		polled  int64
+		o              Org
+		enabled        int64
+		quotas         string
+		polled         int64
+		memberRevision int64
 	)
-	err := db.QueryRowContext(ctx, `SELECT status, revision, enabled, quotas_json, polled_at, home_region FROM orgs WHERE id = ?`, org).Scan(&o.Status, &o.Revision, &enabled, &quotas, &polled, &o.HomeRegion)
+	err := db.QueryRowContext(ctx, `SELECT status, revision, enabled, quotas_json, polled_at, home_region,
+	 member_send_revision, member_send_per_hour, member_recipients_per_day FROM orgs WHERE id = ?`, org).
+		Scan(&o.Status, &o.Revision, &enabled, &quotas, &polled, &o.HomeRegion, &memberRevision, &o.MemberSendPerHour, &o.MemberRecipientsPerDay)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Org{}, nil
 	}
@@ -105,6 +122,9 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 		return Org{}, err
 	}
 	o.Known, o.Enabled, o.PolledAt, o.Quotas = true, enabled == 1, time.Unix(polled, 0), parseQuotas(quotas)
+	if memberRevision != o.Revision {
+		o.MemberSendPerHour, o.MemberRecipientsPerDay = 0, 0
+	}
 	return o, nil
 }
 
@@ -142,8 +162,13 @@ func parseQuotas(raw string) Quotas {
 // are listed again (an equal revision applies as the same state), or 0 with an empty cache.
 func OrgCursor(ctx context.Context, db *sql.DB) (int64, error) {
 	var top sql.NullInt64
-	if err := db.QueryRowContext(ctx, `SELECT MAX(revision) FROM (SELECT revision FROM orgs UNION ALL SELECT revision FROM foreign_orgs) AS listed`).Scan(&top); err != nil {
+	var needsSeed bool
+	if err := db.QueryRowContext(ctx, `SELECT MAX(revision), EXISTS(SELECT 1 FROM orgs WHERE member_send_revision = -1)
+	 FROM (SELECT revision FROM orgs UNION ALL SELECT revision FROM foreign_orgs) AS listed`).Scan(&top, &needsSeed); err != nil {
 		return 0, err
+	}
+	if needsSeed {
+		return 0, nil
 	}
 	return max(top.Int64-1, 0), nil
 }
@@ -188,10 +213,14 @@ func ApplyOrg(ctx context.Context, db *sql.DB, o suitedir.Org, now time.Time) er
 	if quotas == "" {
 		quotas = "{}"
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO orgs(id, status, revision, enabled, quotas_json, polled_at, home_region) VALUES(?, ?, ?, ?, ?, ?, ?)
+	_, err := db.ExecContext(ctx, `INSERT INTO orgs(id, status, revision, enabled, quotas_json, polled_at, home_region,
+ member_send_revision, member_send_per_hour, member_recipients_per_day) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET status = excluded.status, revision = excluded.revision, enabled = excluded.enabled,
- quotas_json = excluded.quotas_json, polled_at = excluded.polled_at, home_region = excluded.home_region
-WHERE excluded.revision >= orgs.revision AND orgs.status <> 'deleted'`, o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion)
+ quotas_json = excluded.quotas_json, polled_at = excluded.polled_at, home_region = excluded.home_region,
+ member_send_revision = excluded.member_send_revision, member_send_per_hour = excluded.member_send_per_hour,
+ member_recipients_per_day = excluded.member_recipients_per_day
+WHERE excluded.revision >= orgs.revision AND orgs.status <> 'deleted'`,
+		o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion, o.Revision, o.MemberSendPerHour, o.MemberRecipientsPerDay)
 	return err
 }
 
@@ -223,7 +252,10 @@ func Foreign(ctx context.Context, db *sql.DB, org string) (bool, error) {
 // ponytail: one UPDATE over every row each minute; a separate poll-stamp row is the
 // upgrade if the org count makes this slow.
 func MarkPolled(ctx context.Context, db *sql.DB, now time.Time) error {
-	_, err := db.ExecContext(ctx, `UPDATE orgs SET polled_at = ? WHERE polled_at < ?`, now.Unix(), now.Unix())
+	// A completed snapshot needs no replay for old rows the feed did not list.
+	_, err := db.ExecContext(ctx, `UPDATE orgs SET polled_at = CASE WHEN polled_at < ?1 THEN ?1 ELSE polled_at END,
+	 member_send_revision = CASE WHEN member_send_revision = -1 THEN -2 ELSE member_send_revision END
+	 WHERE polled_at < ?1 OR member_send_revision = -1`, now.Unix())
 	return err
 }
 
@@ -257,15 +289,22 @@ type Gate struct {
 // Serve is nil when org's members may sign in and send now, ErrNotServed when not, and
 // the read error when the cache cannot be read.
 func (g *Gate) Serve(ctx context.Context, org string) error {
+	_, err := g.ServedOrg(ctx, org)
+	return err
+}
+
+// ServedOrg returns the same cache row that passed the serving check. The
+// staff org bypasses the cache and has no cached quotas here.
+func (g *Gate) ServedOrg(ctx context.Context, org string) (Org, error) {
 	if g == nil || g.DB == nil || org == "" {
-		return ErrNotServed
+		return Org{}, ErrNotServed
 	}
-	if g.StaffOrg != "" && org == g.StaffOrg {
-		return nil
+	if org == g.StaffOrg {
+		return Org{}, nil
 	}
 	o, err := LookupOrg(ctx, g.DB, org)
 	if err != nil {
-		return err
+		return Org{}, err
 	}
 	now := time.Now
 	if g.Now != nil {
@@ -273,12 +312,12 @@ func (g *Gate) Serve(ctx context.Context, org string) error {
 	}
 	switch {
 	case o.Served(now()):
+		return o, nil
 	case o.Known && o.Status == suitedir.OrgActive && o.Enabled:
-		return ErrStale
+		return Org{}, ErrStale
 	default:
-		return ErrNotServed
+		return Org{}, ErrNotServed
 	}
-	return nil
 }
 
 // ErrOrgCell refuses a mailbox or address of an org this deployment cannot place: no org,
