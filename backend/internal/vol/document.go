@@ -145,7 +145,11 @@ func (d *Document) Mkdir(mode os.FileMode) error {
 }
 
 func (d *Document) Read() ([]byte, error) {
-	body, rev, err := d.volume.Read(context.Background(), d.path)
+	return d.ReadContext(context.Background())
+}
+
+func (d *Document) ReadContext(ctx context.Context) ([]byte, error) {
+	body, rev, err := d.volume.Read(ctx, d.path)
 	if err == nil || errors.Is(err, os.ErrNotExist) {
 		d.revision = rev
 	}

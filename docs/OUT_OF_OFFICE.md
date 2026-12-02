@@ -41,18 +41,18 @@ be abused in these ways:
   - Native mail whose delivery receipt names a masked address, whatever To/Cc say.
   - There is no single From address, or no well-formed `Message-ID`.
 
-  Every reply carries `Auto-Submitted: auto-replied`, `In-Reply-To`, `References`, and
-  the subject `Automatic reply: <original>`. The original subject goes through
-  `mailmsg.SanitizeHeaderValue` and is cut to 200 characters. The original body is never
-  quoted.
+  Every reply carries `Auto-Submitted: auto-replied`. The single-tenant reply
+  includes threading headers and a sanitized, at most 200-character original
+  subject. A hosted reply to mail sealed at receipt uses `Automatic reply` and
+  copies no subject, body or thread headers from the original.
 - **Junk.** No reply when any of these hold:
   - One of the user's filter rules would move the message to Junk or delete it.
   - `X-Spam-Flag: YES`, or `X-Spam` / `X-Spam-Status` starts with `yes`. These are an
     upstream provider's verdict. A sender can forge the header, but forging it only
     suppresses a reply, so it is safe to trust.
 
-  Native mail that rspamd rejects never reaches INBOX. Mail it tags as "add header" is
-  accepted unmarked, which the DMARC rule below covers.
+  Native mail that rspamd rejects never reaches INBOX. Hosted mail it tags as
+  suspect goes straight to Junk and never gets a reply.
 - **DMARC.** KyPost records no per-message DMARC verdict: IMAP accounts have none, and
   native mail does not keep rspamd's. So "failed DMARC" is enforced the strict way: KyPost
   replies only when a DKIM signature whose `d=` equals the From domain verifies and covers
@@ -61,7 +61,14 @@ be abused in these ways:
   misaligned mail gets no reply. This is stricter than "not failed": an SPF-only DMARC
   pass gets no reply. That is chosen because it is the one check that proves the sender
   address is real, which is what stops backscatter. Major providers DKIM-sign everything.
-  Owner question 1.
+  For hosted owner-key mail the receiver checks the original before sealing. A
+  single aligned signature must cover From, Message-ID and any To, Cc and Date
+  headers present.
+  Only the eligibility verdict, tied to the active settings period, follows the copy; after import commits the worker
+  rechecks current settings, same-org membership and send admission before
+  queueing to From (never Reply-To or MAIL FROM). It does not open ciphertext.
+  Like other automatic replies this is best effort: a stop after import but
+  before queueing may lose the reply, but does not undo delivery.
 - **Rate.** Each sender gets one reply per 4 days, or one per out-of-office period if the
   period is shorter. A new period starts whenever the user turns the reply on or changes
   its start or end. Every reply is also charged to the user's normal send quota (one

@@ -157,7 +157,10 @@ func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, 
 		if !bound[m] || len(c.Raw) == 0 || bytes.Equal(c.Raw, raw) || c.Kind != CopyOwner && c.Kind != CopyOrg {
 			return ErrConflict
 		}
-		if localSeal && (c.Kind != CopyOwner || len(c.Members) != 0 || c.Verdict == nil || !c.Verdict.ForwardClean) || !localSeal && c.Verdict != nil {
+		if localSeal && (c.Kind != CopyOwner || len(c.Members) != 0 || c.Verdict == nil || !c.Verdict.ForwardClean || c.Verdict.Hosted || c.Verdict.AutoReplyPeriod != "") {
+			return ErrConflict
+		}
+		if !localSeal && c.Verdict != nil && (s.orgOf == nil || !c.Verdict.Hosted || c.Verdict.ForwardClean || c.Verdict.ForwardRedirect != "" || c.Verdict.AutoReplyPeriod != "" && c.Kind != CopyOwner) {
 			return ErrConflict
 		}
 		if c.Kind == CopyOrg && len(c.Members) != 0 {

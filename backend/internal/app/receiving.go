@@ -222,6 +222,8 @@ type receivingRuntime struct {
 	forwardState     *state.Store
 	forwardSort      func(context.Context, mailbox.Owner, []byte) (mailbox.Verdict, bool)
 	closeForwardSort func()
+	hostedPoller     *processor.Poller
+	hostedLookupTXT  func(context.Context, string) ([]string, error)
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
@@ -243,6 +245,9 @@ func (r *receivingRuntime) placeBodies() error {
 }
 
 func (r *receivingRuntime) close() error {
+	if r.hostedPoller != nil {
+		r.hostedPoller.Stop()
+	}
 	if r.unplace != nil {
 		r.unplace()
 	}
@@ -296,6 +301,9 @@ func runReceivingCommand(args []string, input io.Reader) error {
 	if remote != nil {
 		return remote.forward(ctx, args, input)
 	}
+	if args[0] == "accept" && len(args) == 6 {
+		return &receivingCommandError{err: errors.New("routed accept requires the hosted MX profile"), code: 1}
+	}
 	if args[0] != "init" {
 		if err, served := forwardReceiving(ctx, args, &input); served {
 			return err
@@ -320,6 +328,11 @@ func runReceivingCommand(args []string, input io.Reader) error {
 		return &receivingCommandError{err: err, code: receivingExit(err)}
 	}
 	defer r.close()
+	if r.tenancy != nil && args[0] == "accept" {
+		if err := r.openHostedSorter(); err != nil {
+			return &receivingCommandError{err: err, code: 1}
+		}
+	}
 	return r.run(ctx, args, input)
 }
 
@@ -327,9 +340,10 @@ func runReceivingCommand(args []string, input io.Reader) error {
 func checkReceivingArgs(args []string) error {
 	// The hosted profile's bind carries the peer IP (RX "The masked relay domain");
 	// a single-tenant bind never does.
+	routedAccept := len(args) == 6 && args[0] == "accept" && receivingMultiEnv() == nil
 	hostedBind := len(args) == 5 && args[0] == "bind" && receivingMultiEnv() == nil
 	if len(args) == 0 || (args[0] != "init" && args[0] != "bind" && args[0] != "accept") ||
-		(args[0] == "init" && len(args) != 1) || (args[0] == "bind" && len(args) != 4 && !hostedBind) || (args[0] == "accept" && len(args) != 3 && len(args) != 5) {
+		(args[0] == "init" && len(args) != 1) || (args[0] == "bind" && len(args) != 4 && !hostedBind) || (args[0] == "accept" && len(args) != 3 && len(args) != 5 && !routedAccept) {
 		return errors.New("usage: receiving init | receiving bind <receiver-id> <sender> <recipient> | receiving accept <receiver-id> <sender> [<peer-ip> <helo>]")
 	}
 	if len(args) > 1 {
@@ -358,7 +372,23 @@ func checkReceivingArgs(args []string) error {
 			}
 		}
 	}
+	if routedAccept && !validReceivingRecipients(args[5]) {
+		return errors.New("invalid accepted recipient list")
+	}
 	return nil
+}
+
+func validReceivingRecipients(list string) bool {
+	if len(list) > 321*100 || strings.Count(list, "\n") >= 100 || strings.ContainsAny(list, "\x00\r") {
+		return false
+	}
+	for addr := range strings.SplitSeq(list, "\n") {
+		parsed, err := mail.ParseAddress(addr)
+		if err != nil || parsed.Name != "" || parsed.Address != addr || len(addr) > 320 {
+			return false
+		}
+	}
+	return true
 }
 
 // run executes a checked command on an open runtime: in this process, or in
@@ -368,14 +398,18 @@ func (r *receivingRuntime) run(ctx context.Context, args []string, input io.Read
 	replayed := false
 	// Archived is terminal, so checking first cannot mislabel new mail.
 	if args[0] != "init" {
-		d, errGet := r.holding.Get(ctx, r.gatewayID(), args[1])
+		d, errGet := r.holding.GetMetadata(ctx, r.gatewayID(), args[1])
 		replayed = errGet == nil && d.State == "archived"
 	}
 	switch args[0] {
 	case "bind":
 		err = r.bindFrom(ctx, args[1], args[2], args[3], strings.Join(args[4:], ""))
 	case "accept":
-		err = r.accept(ctx, args[1], args[2], input, args[3:]...)
+		if len(args) == 6 {
+			err = r.acceptWithRecipients(ctx, args[1], args[2], input, args[5], args[3:5]...)
+		} else {
+			err = r.accept(ctx, args[1], args[2], input, args[3:]...)
+		}
 	}
 	actor := receivingGateway // single-tenant log lines stay as they were
 	if tenancy.ValidGatewayID(r.gateway) {
@@ -928,6 +962,10 @@ func readReceivingMessage(ctx context.Context, input io.Reader) ([]byte, error) 
 }
 
 func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input io.Reader, peer ...string) error {
+	return r.acceptWithRecipients(ctx, id, sender, input, "", peer...)
+}
+
+func (r *receivingRuntime) acceptWithRecipients(ctx context.Context, id, sender string, input io.Reader, recipients string, peer ...string) error {
 	enabled, err := receivingRspamdEnabled()
 	if err != nil {
 		return err
@@ -941,9 +979,20 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 	if err != nil {
 		return err
 	}
-	d, err := r.holding.Get(ctx, r.gatewayID(), id)
+	d, err := r.holding.GetMetadata(ctx, r.gatewayID(), id)
 	if err != nil {
 		return err
+	}
+	if recipients != "" {
+		if d.State != "staged" {
+			if d.MatchesReplay(sender, raw) {
+				return nil
+			}
+			return ingress.ErrConflict
+		}
+		if err := r.checkAcceptedRecipients(ctx, d, recipients); err != nil {
+			return err
+		}
 	}
 	if d.State == "archived" {
 		// Completed delivery: only an exact replay succeeds; nothing is written.
@@ -972,13 +1021,42 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 			return err
 		}
 	}
-	if r.gatewayID() != receivingGateway || r.tenancy != nil {
+	if r.tenancy == nil && r.gatewayID() != receivingGateway {
 		scan.verdict = ingress.ScanUnknown
 	}
 	if err := r.commitAccept(ctx, d, sender, raw, proofs, scan.verdict); err != nil {
 		return err
 	}
 	r.senderEvidence(ctx, d.ID, scan.Authentication, false)
+	return nil
+}
+
+// The MX envelope is a routing hint, never permission to replace a frozen binding.
+func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingress.Delivery, list string) error {
+	want := make(map[string]struct{})
+	for addr := range strings.SplitSeq(list, "\n") {
+		addr = strings.ToLower(addr)
+		if addr != sso.PlusBase(addr) {
+			x, _, err := r.life.NativeAddressForContext(ctx, addr)
+			if err != nil {
+				return err
+			}
+			if x.State != "active" {
+				return ingress.ErrRoute
+			}
+			addr = x.Address
+		}
+		want[addr] = struct{}{}
+	}
+	for _, b := range d.Bindings {
+		if _, ok := want[b.Address]; !ok {
+			return ingress.ErrRoute
+		}
+		delete(want, b.Address)
+	}
+	if len(want) != 0 {
+		return ingress.ErrRoute
+	}
 	return nil
 }
 
@@ -994,15 +1072,22 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 		forwards = append(forwards, f.job)
 	}
 	cancel()
+	verdicts, err := r.hostedVerdicts(ctx, d, raw, scan)
+	if err != nil {
+		return err
+	}
 	return r.frozenAuthority(ctx, true, d, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
-			latest, err := r.holding.Get(ctx, r.gatewayID(), d.ID)
+			latest, err := r.holding.GetMetadata(ctx, r.gatewayID(), d.ID)
 			if err != nil {
 				return err
 			}
 			if latest.State != "staged" {
-				return r.holding.Accept(ctx, r.gatewayID(), d.ID, sender, bytes.NewReader(raw))
+				if latest.MatchesReplay(sender, raw) {
+					return nil
+				}
+				return ingress.ErrConflict
 			}
 			var drops map[string]ingress.MailBlockScope
 			if r.gatewayID() != cloudflareGateway {
@@ -1040,6 +1125,18 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				if sealed, err = r.sealCopies(ctx, d.ID, raw, current); err != nil {
 					return err
 				}
+				for id, c := range sealed {
+					if scan == ingress.ScanSuspect {
+						c.Verdict = &mailbox.Verdict{Hosted: true, Folder: "Junk", Detail: "receiving scanner filed in Junk"}
+					} else if v, ok := verdicts[current[id].Owner]; ok {
+						if c.Kind != ingress.CopyOwner {
+							v.AutoReplyPeriod = ""
+						}
+						c.Verdict = &v
+					}
+					sealed[id] = c
+				}
+				scan = ingress.ScanUnknown // never grants forwarding authority in hosted mode
 			} else if len(current) == 1 && len(prepared) == 1 && !prepared[0].KeepCopy {
 				f := prepared[0]
 				if a, ok := current[f.Scope.Mailbox]; ok {
