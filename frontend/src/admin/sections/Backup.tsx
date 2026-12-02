@@ -11,7 +11,6 @@ import {
   putJSON,
   toErrorMessage,
 } from "../../api/client";
-import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
 type Status = {
   keyId?: string;
@@ -142,7 +141,7 @@ export function Backup() {
         const href = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = href;
-        a.download = `${APP_NAME}.kycap`;
+        a.download = "KyPost.kycap";
         a.click();
         setTimeout(() => URL.revokeObjectURL(href), 1000);
         setNotice("Sealed capsule downloaded.");
@@ -281,7 +280,7 @@ export function Backup() {
         <legend>Confirm each action</legend>
         {ssoSession ? (
           <p>
-            Each action asks you to sign in again with {ACCOUNT_NAME} before it
+            Each action asks you to sign in again with KySignOn before it
             runs. Never enter recovery shares here.
           </p>
         ) : (

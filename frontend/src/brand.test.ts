@@ -20,7 +20,7 @@ describe("brand", () => {
 
   it("writes the new encrypted subject and still recognises the old one", () => {
     expect(OUTER_PLACEHOLDER_SUBJECT).toBe(ENCRYPTED_SUBJECT);
-    expect(OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email sent by Zentri.me Mail");
+    expect(OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email sent by Krotri Mail");
     expect(LEGACY_OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email Sent by KyPost");
     expect(isOuterPlaceholderSubject(OUTER_PLACEHOLDER_SUBJECT)).toBe(true);
     expect(isOuterPlaceholderSubject(LEGACY_OUTER_PLACEHOLDER_SUBJECT)).toBe(true);
@@ -30,5 +30,6 @@ describe("brand", () => {
   it("keeps the Ky identifiers clients and data depend on", () => {
     expect(read("./api/client.ts")).toContain('const MAILBOX_HEADER = "X-KyPost-Mailbox";');
     expect(read("./pages/read/invite.ts")).toContain('"PRODID:-//KyPost//Web//EN"');
+    expect(read("./admin/sections/Backup.tsx")).toContain('a.download = "KyPost.kycap";');
   });
 });

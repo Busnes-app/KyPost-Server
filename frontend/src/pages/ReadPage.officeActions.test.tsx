@@ -3,8 +3,8 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
-// Open and Edit in Zentri.me Drive appear for a viewable attachment of plain mail
-// only: never for an encrypted message, never when Zentri.me Drive has no viewer.
+// Open and Edit in Krotri Drive appear for a viewable attachment of plain mail
+// only: never for an encrypted message, never when Krotri Drive has no viewer.
 
 const getJSON = vi.fn();
 vi.mock("../api/client", () => ({
@@ -52,16 +52,16 @@ beforeEach(() => {
 async function open(subject: string) {
   render(<MemoryRouter initialEntries={["/"]}><ReadPage onOpenDraft={() => {}} /></MemoryRouter>);
   await userEvent.setup().click(await screen.findByText(subject));
-  await screen.findByRole("button", { name: "Save plan.docx to Zentri.me Drive" });
+  await screen.findByRole("button", { name: "Save plan.docx to Krotri Drive" });
 }
 
 it("offers Open and Edit for a viewable attachment of plain mail", async () => {
   await open("Plain plan");
   expect(screen.getByRole("button", { name: "Open plan.docx read-only" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Edit plan.docx in Zentri.me Drive" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Edit plan.docx in Krotri Drive" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Open page.html read-only" })).toBeNull();
   // Sender-chosen extensions naming Object.prototype keys neither crash the reader nor get actions.
-  expect(screen.getByRole("button", { name: "Save x.constructor to Zentri.me Drive" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Save x.constructor to Krotri Drive" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Open x.constructor read-only" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Open y.__proto__ read-only" })).toBeNull();
 });
@@ -69,7 +69,7 @@ it("offers Open and Edit for a viewable attachment of plain mail", async () => {
 it("never offers them on encrypted mail", async () => {
   await open("Sealed plan");
   expect(screen.queryByRole("button", { name: "Open plan.docx read-only" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "Edit plan.docx in Zentri.me Drive" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Edit plan.docx in Krotri Drive" })).toBeNull();
 });
 
 it("hides them when KyDrive has no viewer", async () => {

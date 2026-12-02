@@ -641,7 +641,7 @@ it("refuses a device without v4, before asking for anything, with an update inst
     cleanup();
     render(<Harness dev={device({ enrollmentPublicKey: HONEST_KEY, enrollmentEnvelopeVersions: versions })} />);
     await startCeremony();
-    expect(screen.getByText(/Update Zentri.me Mail on that device/)).toBeTruthy();
+    expect(screen.getByText(/Update Krotri Mail on that device/)).toBeTruthy();
     expect(screen.queryByLabelText("Account password")).toBeNull();
     expect(screen.queryByRole("button", { name: "Verify and enroll" })).toBeNull();
   }
@@ -684,7 +684,7 @@ describe("a converted account", () => {
       cleanup();
       render(<Harness dev={device({ enrollmentPublicKey: HONEST_KEY, enrollmentEnvelopeVersions: versions })} />);
       await startCeremony();
-      expect(await screen.findByText(/Update Zentri.me Mail on that device/)).toBeTruthy();
+      expect(await screen.findByText(/Update Krotri Mail on that device/)).toBeTruthy();
       expect(screen.queryByLabelText("Code from your device")).toBeNull();
     }
     expect(sealKeyringSpy).not.toHaveBeenCalled();

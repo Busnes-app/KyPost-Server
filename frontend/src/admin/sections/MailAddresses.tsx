@@ -6,7 +6,6 @@ import { readMailAddresses, readMailAddressChange, readMailboxChange, readMailSt
 import { formatStorage, usageLevel, usageText } from "../../lib/mailboxUsage";
 import { listUsers } from "../../api/users";
 import { withSSOStepUp } from "../../api/stepup";
-import { ACCOUNT_NAME } from "../../brand";
 
 type Change =
   | { action: "add"; address: string; mailbox: string }
@@ -157,7 +156,7 @@ function MailAddressesForm() {
     {mailboxes && storage && <StorageSummary storage={storage} />}
     <fieldset className="config-card config-grid" disabled={busy || !mailboxes}>
       <legend>Confirm each action</legend>
-      {ssoSession ? <p>Confirm each action with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
+      {ssoSession ? <p>Confirm each action with KySignOn.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
     </fieldset>
     <label>Show mailboxes of<select value={owner} disabled={!mailboxes} onChange={e => setOwner(e.target.value)}>
       <option value="">All users</option>

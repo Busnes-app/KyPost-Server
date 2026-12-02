@@ -11,14 +11,12 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/totp"
-	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
-// mfaTOTPIssuer is the issuer label shown by authenticator apps. Only new
-// enrolments get it; existing authenticator entries keep the label they have.
-var mfaTOTPIssuer = brand.Name()
+// mfaTOTPIssuer is the issuer label shown by authenticator apps.
+const mfaTOTPIssuer = "KyPost"
 
 // recoveryCodeCount is how many one-time recovery codes are minted at
 // enrollment and on regeneration.

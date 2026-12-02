@@ -51,7 +51,7 @@ vi.mock("../lib/pgpClient", () => ({
   buildSignedDelivery: vi.fn(),
   sealToSelf: (text: string) => sealToSelf(text),
   encryptedAttachmentBudget: () => 1 << 20,
-  OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Zentri.me Mail"
+  OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Krotri Mail"
 }));
 
 import { useCompose } from "./useCompose";

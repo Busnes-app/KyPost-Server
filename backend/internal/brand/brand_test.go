@@ -19,8 +19,8 @@ func TestEmbeddedCopyMatchesFrontend(t *testing.T) {
 
 func TestValues(t *testing.T) {
 	for got, want := range map[string]string{
-		Name():                 "Zentri.me Mail",
-		EncryptedMailSubject(): "[Encrypted] Email sent by Zentri.me Mail",
+		Name():                 "Krotri Mail",
+		EncryptedMailSubject(): "[Encrypted] Email sent by Krotri Mail",
 	} {
 		if got != want {
 			t.Errorf("got %q, want %q", got, want)

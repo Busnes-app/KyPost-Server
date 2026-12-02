@@ -1395,7 +1395,7 @@ nothing on the server to decrypt with.
    relays the bytes verbatim and synthesizes nothing. It now rejects a
    delivery missing any of those rather than sending malformed mail. Put the
    real subject inside the encrypted part as a protected header and use the
-   placeholder `[Encrypted] Email sent by Zentri.me Mail` (ky-ui `brand.json`
+   placeholder `[Encrypted] Email sent by Krotri Mail` (ky-ui `brand.json`
    `strings.encryptedMailSubject`) outside, matching both other send paths.
    Mail sent before the rename carries `[Encrypted] Email Sent by KyPost`;
    anything that recognises the placeholder must accept both. The client owns `Message-ID` too: server-built messages

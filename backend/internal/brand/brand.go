@@ -31,7 +31,7 @@ func init() {
 	}
 }
 
-// Name is this app's display name ("Zentri.me Mail").
+// Name is this app's display name ("Krotri Mail").
 func Name() string { return config.Products["kypost"].Name }
 
 // EncryptedMailSubject is the outer Subject of new encrypted mail.

@@ -5,6 +5,7 @@
 
 # Identifiers and data: renaming these breaks restores, clients or old mail.
 backend/internal/backup/backup.go:AppName = "KyPost"  # KyRecovery capsule identity, pinned per token (backup_test.go pins it)
+backend/internal/api/mfa_handlers.go:^const mfaTOTPIssuer = "KyPost"$  # authenticator account issuer stays stable
 .*:X-KyPost-  # wire headers (X-KyPost-Mailbox, -User, -Incoming, -Envelope, -Classical-Recipients)
 .*:KYPOST_  # environment variables
 frontend/src/pages/read/invite.ts:PRODID:-//KyPost//  # iCalendar PRODID, a protocol identifier
@@ -24,6 +25,8 @@ frontend/src/admin/sections/ApplicationRuntime.tsx:KyPost  # admin update notice
 
 # Operator and administrator copy about the self-hosted Ky server and its Ky peers.
 frontend/src/admin/sections/(EncryptionPolicy|KyCalendarStatus|KyDriveStatus|KyMessagesStatus|MailAddresses|MailDomain|SSOConfig)\.tsx:\b(KyPost|KyIdentity|KySignOn|KyDrive|KyCalendar|KyMessages)\b  # Server admin panel: names the self-hosted Ky servers and the KySignOn provider type
+frontend/src/admin/sections/(Backup|MaskedDomains|OfficeNetworks|Quarantine|SenderBlocks|Users)\.tsx:with KySignOn\b  # Server admin panel: KySignOn step-up instructions
+frontend/src/admin/sections/Backup\.tsx:a\.download = "KyPost\.kycap"  # Server admin panel: sealed capsule filename
 frontend/src/pages/admin/ServerPanel.tsx:label: "Ky(Calendar|Drive|Messages)"  # Server admin tabs for the Ky peer servers
 frontend/src/settings/sections/KyCalendar.tsx:Server → KyCalendar  # points at the admin tab of that name
 backend/internal/(app|config|dbbackend|replica|state|tenancy|vol|sso|backup|ingress|kydrive|kycalendar|suitepair)/.*:.  # operator, CLI and admin-API text about the self-hosted server and its Ky peers

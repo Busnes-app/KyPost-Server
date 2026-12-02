@@ -63,7 +63,7 @@ describe("pairing step-up", () => {
     vi.mocked(mintPairing).mockRejectedValueOnce(stale());
     render(<PairingPanel onDevicesMayHaveChanged={() => {}} onStatus={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "Show pairing code" }));
-    await screen.findByText("You will confirm with Zentri.me Account.");
+    await screen.findByText("You will confirm with Krotri Account.");
     expect(screen.queryByLabelText("Account password")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Show pairing code" }));
     await waitFor(() => expect(mintPairing).toHaveBeenLastCalledWith({ ssoSession: true, accountPassword: "" }));
@@ -96,7 +96,7 @@ describe("device approval", () => {
     deviceName: "Pixel 9",
     platform: "android",
     osVersion: "Android 16",
-    appVersion: "Zentri.me Mail for Android v0.6.0",
+    appVersion: "Krotri Mail for Android v0.6.0",
     requestIp: "203.0.113.7",
     approvalCode: "048213"
   };
@@ -116,7 +116,7 @@ describe("device approval", () => {
     vi.mocked(listPendingDevices).mockResolvedValue([phone]);
     await showCode();
     await screen.findByText("Pixel 9 wants to pair");
-    expect(screen.getByText("Android 16 · Zentri.me Mail for Android v0.6.0")).toBeTruthy();
+    expect(screen.getByText("Android 16 · Krotri Mail for Android v0.6.0")).toBeTruthy();
     expect(screen.getByText("From 203.0.113.7")).toBeTruthy();
     expect(screen.getByText("048213")).toBeTruthy();
     expect(decidePendingDevice).not.toHaveBeenCalled();

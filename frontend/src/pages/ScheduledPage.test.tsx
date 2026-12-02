@@ -35,7 +35,7 @@ describe("ScheduledPage", () => {
   });
 
   it("hides the outer subject of both new and pre-rename encrypted sends", async () => {
-    expect(OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email sent by Zentri.me Mail");
+    expect(OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email sent by Krotri Mail");
     list = [{ ...returned, id: "new", subject: OUTER_PLACEHOLDER_SUBJECT }, { ...returned, id: "old", subject: LEGACY_OUTER_PLACEHOLDER_SUBJECT, to: ["erin@example.com"] }];
     render(<ScheduledPage />);
     for (const to of ["dave@example.com", "erin@example.com"]) {

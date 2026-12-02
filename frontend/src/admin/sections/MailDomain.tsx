@@ -5,7 +5,6 @@ import { credentialFields, deriveCredential } from "../../api/auth";
 import { deleteJSON, getJSON, HttpError, postJSON, putJSON, toErrorMessage } from "../../api/client";
 import { loadNativeMail, readDeliverability, readDkimWarning, readMailRelayCheck, type Deliverability, type MailDomainEntry, type MailRelay, type NativeMailSetup } from "../../api/nativeMail";
 import { withSSOStepUp } from "../../api/stepup";
-import { ACCOUNT_NAME } from "../../brand";
 
 type Action = "claim" | "rotate" | "verify" | "retire" | "relay" | "domains" | "check" | DkimAction;
 
@@ -299,7 +298,7 @@ function MailDomainForm() {
     {!setup && <p>{error ? "Setup status unavailable. Reload this page before making changes." : "Loading mail setup…"}</p>}
     <fieldset className="config-card config-grid" disabled={busy || !setup}>
       <legend>Confirm each action</legend>
-      {ssoSession ? <p>Confirm each action with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
+      {ssoSession ? <p>Confirm each action with KySignOn.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></label>}
       <h4>1. Prove domain ownership</h4>
       {claim?.kind === "configured" ? <>
         <p>Domain: <strong>{claim.domain}</strong><br />Identity issuer: <code>{claim.issuer}</code></p>

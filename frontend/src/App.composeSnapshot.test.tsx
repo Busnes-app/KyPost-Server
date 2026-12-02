@@ -49,7 +49,7 @@ vi.mock("./lib/pgpClient", () => ({
   encryptedAttachmentBudget: () => 1 << 20,
   decryptMessage: vi.fn(),
   verifySignedMessage: vi.fn(),
-  OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Zentri.me Mail"
+  OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Krotri Mail"
 }));
 
 vi.mock("./components/PgpUnlockDialog", () => ({

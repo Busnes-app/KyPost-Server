@@ -13,7 +13,7 @@ import (
 // carries the old one. Both must still yield the protected subject.
 func TestOuterSubjectNewAndLegacy(t *testing.T) {
 	const legacy = "[Encrypted] Email Sent by KyPost"
-	const newSubject = "[Encrypted] Email sent by Zentri.me Mail"
+	const newSubject = "[Encrypted] Email sent by Krotri Mail"
 	if pgpmail.OuterPlaceholderSubject != newSubject {
 		t.Fatalf("OuterPlaceholderSubject = %q, want %q", pgpmail.OuterPlaceholderSubject, newSubject)
 	}

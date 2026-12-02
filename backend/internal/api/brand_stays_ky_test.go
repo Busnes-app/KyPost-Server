@@ -7,19 +7,17 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 )
 
-// The Zentri.me rename changes display names only. These identifiers stay Ky:
+// The Krotri rename changes display names only. These identifiers stay Ky:
 // renaming them orphans backups, clients or mail (ky-ui brand spec §6).
 func TestBrandRenameKeepsKyIdentifiers(t *testing.T) {
-	for got, want := range map[string]string{
-		backup.AppName: "KyPost",           // KyRecovery capsule identity
-		mailboxHeader:  "X-KyPost-Mailbox", // wire header the clients send
-	} {
-		if got != want {
-			t.Errorf("identifier changed: got %q, want %q", got, want)
-		}
+	if backup.AppName != "KyPost" {
+		t.Errorf("backup capsule app name = %q, want KyPost", backup.AppName)
 	}
-	if mfaTOTPIssuer != brand.Name() {
-		t.Errorf("new TOTP enrolments: issuer %q, want %q", mfaTOTPIssuer, brand.Name())
+	if mailboxHeader != "X-KyPost-Mailbox" {
+		t.Errorf("mailbox header = %q, want X-KyPost-Mailbox", mailboxHeader)
+	}
+	if mfaTOTPIssuer != "KyPost" {
+		t.Errorf("TOTP issuer = %q, want KyPost", mfaTOTPIssuer)
 	}
 }
 

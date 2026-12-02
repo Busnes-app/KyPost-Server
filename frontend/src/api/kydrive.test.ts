@@ -112,17 +112,17 @@ it("rewrites organisation links into guest links with their expiry", () => {
   expect(guestDayChoices(1)).toEqual([1]);
   expect(guestDayChoices(30)).toEqual([1, 7, 14, 30]);
   const root = document.createElement("div");
-  root.innerHTML = `<p><a href="${origin}/l/#a">a.pdf</a> (2 MB, Zentri.me Drive, link expires 1/1/2027)</p><p><a href="${origin}/l/#b">b.pdf</a> edited</p><p><a href="${origin}/l/#c">c</a></p>`;
+  root.innerHTML = `<p><a href="${origin}/l/#a">a.pdf</a> (2 MB, Krotri Drive, link expires 1/1/2027)</p><p><a href="${origin}/l/#b">b.pdf</a> edited</p><p><a href="${origin}/l/#c">c</a></p>`;
   toGuestLinks(root, new Map([[`${origin}/l/#a`, { url: `${origin}/g/#ga`, expires: "" }], [`${origin}/l/#b`, { url: `${origin}/g/#gb`, expires: "" }]]));
-  expect(root.innerHTML).toBe(`<p><a href="${origin}/g/#ga">a.pdf</a> (2 MB, Zentri.me Drive guest link, expires)</p><p><a href="${origin}/g/#gb">b.pdf</a> (Zentri.me Drive guest link, expires) edited</p><p><a href="${origin}/l/#c">c</a></p>`);
+  expect(root.innerHTML).toBe(`<p><a href="${origin}/g/#ga">a.pdf</a> (2 MB, Krotri Drive guest link, expires)</p><p><a href="${origin}/g/#gb">b.pdf</a> (Krotri Drive guest link, expires) edited</p><p><a href="${origin}/l/#c">c</a></p>`);
 });
 
 it("replaces link notes written before and after the rename", () => {
-  for (const name of ["KyDrive", "Zentri.me Drive"]) {
+  for (const name of ["KyDrive", "Krotri Drive"]) {
     const root = document.createElement("div");
     root.innerHTML = `<p><a href="${origin}/l/#a">a.pdf</a> (2 MB, ${name}, link does not expire)</p>`;
     toGuestLinks(root, new Map([[`${origin}/l/#a`, { url: `${origin}/g/#ga`, expires: "" }]]));
-    expect(root.innerHTML).toBe(`<p><a href="${origin}/g/#ga">a.pdf</a> (2 MB, Zentri.me Drive guest link, expires)</p>`);
+    expect(root.innerHTML).toBe(`<p><a href="${origin}/g/#ga">a.pdf</a> (2 MB, Krotri Drive guest link, expires)</p>`);
   }
 });
 
@@ -182,5 +182,5 @@ it("resolves empty when the picker is closed, and refuses a blocked popup", asyn
   await expect(picked).resolves.toEqual([]);
   vi.useRealTimers();
   vi.stubGlobal("open", vi.fn(() => null));
-  await expect(pickFromDrive(origin, "link")).rejects.toThrow(/Allow the Zentri.me Drive window/);
+  await expect(pickFromDrive(origin, "link")).rejects.toThrow(/Allow the Krotri Drive window/);
 });
