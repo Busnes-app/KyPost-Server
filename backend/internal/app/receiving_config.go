@@ -217,9 +217,10 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 	domainsArg := strings.Join(domains, " ")
 	destination, pipeline := "    destination "+domainsArg+" { deliver_to dummy }\n", ""
 	if routed {
-		// Bind only after destination selection. Only successful RCPTs reach the DATA pipeline.
-		destination = fmt.Sprintf("    destination %s {\n        check {\n            %s\n        }\n        deliver_to &kypost_data\n    }\n", domainsArg, strings.ReplaceAll(strings.TrimSpace(bindCheck), "\n", "\n    "))
-		pipeline = "\nmsgpipeline kypost_data {\n    check {\n" + bodyCheck + "    }\n    deliver_to dummy\n}\n"
+		// A destination check can replay earlier RCPTs; a delivery target sees only its own.
+		destination = "    destination " + domainsArg + " { deliver_to &kypost_bind }\n"
+		pipeline = "\nmsgpipeline kypost_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_data\n}\n" +
+			"\nmsgpipeline kypost_data {\n    check {\n" + bodyCheck + "    }\n    deliver_to dummy\n}\n"
 		bindCheck, bodyCheck = "", ""
 	}
 	config := fmt.Sprintf(`hostname %s
