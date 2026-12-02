@@ -511,7 +511,11 @@ key against a pin (SHA-256 of its SubjectPublicKeyInfo). There is no CA and no h
 4. On the MX host, set `KYPOST_RECEIVING_REMOTE` to its remote file
    ([configuration](CONFIGURATION.md)). Then run `kypost-server receiving config <IP:port>
    <hostname> <cert> <key>` to build its Maddy profile from the replicas' domains.
-5. On each replica: `kypost-server receiving serve --tls <private-IP:port>`.
+5. Once a native domain is proven, on one replica: `kypost-server receiving init`. It creates
+   the cell's buffer in PostgreSQL and is safe to run again. Until it has run, `receiving serve`
+   and replicas with `KYPOST_NATIVE_RECEIVING=true` refuse to start and say so. Each replica
+   then recreates its own owner-only `STATE_DIR/receiving` directory, which holds no mail.
+6. On each replica: `kypost-server receiving serve --tls <private-IP:port>`.
 
 **Other cells (MH10).** An MX host also serves the hosted relay domain for every cell. To
 forward to other cells, enrol its key in each of them (step 3 on one of that cell's replicas,
