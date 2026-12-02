@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -45,6 +46,7 @@ func TestRuntimeClientAdmissionCoversEveryOperation(t *testing.T) {
 		"apply-label":        func() error { return c.ApplyLabel(ctx, "1", "Primary") },
 		"remove-label":       func() error { return c.RemoveLabel(ctx, "1", "Primary") },
 		"action":             func() error { return c.ApplyInboxAction(ctx, "1", "read", "INBOX", "") },
+		"actions":            func() error { return c.ApplyInboxActions(ctx, []string{"1", "2"}, "delete", "INBOX", "")[1] },
 		"folders":            func() error { _, err := c.ListSubfolders(ctx, "INBOX"); return err },
 		"create-folder":      func() error { _, err := c.CreateFolder(ctx, "INBOX", "test"); return err },
 		"rename-folder":      func() error { _, err := c.RenameFolder(ctx, "INBOX/test", "new"); return err },
@@ -59,6 +61,21 @@ func TestRuntimeClientAdmissionCoversEveryOperation(t *testing.T) {
 				t.Fatalf("operation bypassed admission: %v", err)
 			}
 		})
+	}
+}
+
+// A batch admits once, not once per message: admission reads shared state
+// under a lock, and a 20-message delete paid it 20 times.
+func TestRuntimeClientBatchAdmitsOnce(t *testing.T) {
+	admits := 0
+	c := runtimeTestClient(t, func(context.Context) error { admits++; return nil })
+	ids := make([]string, 20)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i + 1)
+	}
+	errs := c.ApplyInboxActions(context.Background(), ids, "archive", "INBOX", "")
+	if admits != 1 || len(errs) != len(ids) {
+		t.Fatalf("admits = %d, errors = %d; want 1 admission and one error slot per id", admits, len(errs))
 	}
 }
 

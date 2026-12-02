@@ -117,3 +117,54 @@ func TestInboxActionsLabelUsesTheMessagesFolder(t *testing.T) {
 		t.Fatalf("labelled %v (default-folder calls %d), want %v", fake.labelled, len(fake.appliedLabels)+len(fake.removedLabels), want)
 	}
 }
+
+// batchingMail is a client that takes a whole batch in one call.
+type batchingMail struct {
+	fakeMailClient
+	batches [][]string
+}
+
+func (b *batchingMail) ApplyInboxActions(_ context.Context, ids []string, _, _, _ string) []error {
+	b.batches = append(b.batches, ids)
+	errs := make([]error, len(ids))
+	for i, id := range ids {
+		if id == "7" {
+			errs[i] = fmt.Errorf("refused %s", id)
+		}
+	}
+	return errs
+}
+
+// n1202: the handler hands a client that can batch the whole selection in one
+// call, and maps per-message failures back to the ids the browser sent.
+func TestInboxActionsBatchOneCall(t *testing.T) {
+	fake := &batchingMail{}
+	srv, userID := mailBodyServer(t, &fakeMailClient{})
+	srv.userMu.Lock()
+	srv.userMail[userID] = &serverMailEntry{client: fake, updatedAt: "test"}
+	srv.userMu.Unlock()
+	ids := make([]string, 20)
+	for i := range ids {
+		ids[i] = fmt.Sprint(i + 1)
+	}
+	body, _ := json.Marshal(map[string]any{"action": "delete", "mailbox": "INBOX", "messageIds": ids})
+	req := httptest.NewRequest(http.MethodPost, "/api/inbox/actions", bytes.NewReader(body))
+	authRequestAs(srv, req, userID)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	var out struct {
+		Processed int `json:"processed"`
+		Failed    []struct {
+			MessageID string `json:"messageId"`
+		} `json:"failed"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if len(fake.batches) != 1 || !slices.Equal(fake.batches[0], ids) || len(fake.inboxActions) != 0 {
+		t.Fatalf("batches = %v, single actions = %v; want one call with all 20", fake.batches, fake.inboxActions)
+	}
+	if out.Processed != 19 || len(out.Failed) != 1 || out.Failed[0].MessageID != "7" {
+		t.Fatalf("processed %d, failed %+v; want 19 and only 7", out.Processed, out.Failed)
+	}
+}

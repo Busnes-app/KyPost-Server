@@ -1316,7 +1316,33 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 	failures := make([]inboxActionFailure, 0)
 	processed := 0
 	var labelled []string
-	for _, messageID := range uniqueIDs {
+	internalIDs := make([]string, len(uniqueIDs))
+	errs := make([]error, len(uniqueIDs))
+	for i, messageID := range uniqueIDs {
+		internalIDs[i], errs[i] = imapadapter.ResolveMessageReference(mailClient, messageID)
+	}
+	// One call for the whole batch where the client can (one IMAP command per
+	// UID set, one native admission). label, unlabel and snooze stay per
+	// message.
+	batch, _ := mailClient.(imapadapter.InboxBatcher)
+	if action == "label" || action == "unlabel" || action == "snooze" {
+		batch = nil
+	}
+	if batch != nil {
+		var at []int
+		var refs []string
+		for i, err := range errs {
+			if err == nil {
+				at, refs = append(at, i), append(refs, internalIDs[i])
+			}
+		}
+		if len(refs) > 0 {
+			for j, err := range batch.ApplyInboxActions(r.Context(), refs, action, mailbox, targetMailbox) {
+				errs[at[j]] = err
+			}
+		}
+	}
+	for i, messageID := range uniqueIDs {
 		// A cancelled request must stop taking the client's operation lock.
 		// The adapter's own ctx check only fails the one call, which this
 		// loop records as a per-message failure and carries on, so without
@@ -1325,22 +1351,18 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			break
 		}
-		// label/unlabel bypass ApplyInboxAction's switch entirely (it has no
-		// concept of a keyword parameter) and call the dedicated keyword
-		// methods directly, keeping ApplyInboxAction's folder-fallback logic
-		// for the other actions untouched.
-		internalID, err := imapadapter.ResolveMessageReference(mailClient, messageID)
-		if err != nil {
-			failures = append(failures, inboxActionFailure{MessageID: messageID, Error: err.Error()})
-			continue
-		}
-		switch action {
-		case "label", "unlabel":
-			err = setLabelIn(r.Context(), mailClient, mailbox, internalID, keyword, action == "label")
-		case "snooze":
-			err = snoozeMessage(r.Context(), mailClient, snoozeStore, internalID, mailbox, wakeAt)
-		default:
-			err = mailClient.ApplyInboxAction(r.Context(), internalID, action, mailbox, targetMailbox)
+		internalID, err := internalIDs[i], errs[i]
+		if batch == nil && err == nil {
+			// label/unlabel call the dedicated keyword methods directly;
+			// ApplyInboxAction has no keyword parameter.
+			switch action {
+			case "label", "unlabel":
+				err = setLabelIn(r.Context(), mailClient, mailbox, internalID, keyword, action == "label")
+			case "snooze":
+				err = snoozeMessage(r.Context(), mailClient, snoozeStore, internalID, mailbox, wakeAt)
+			default:
+				err = mailClient.ApplyInboxAction(r.Context(), internalID, action, mailbox, targetMailbox)
+			}
 		}
 		if err != nil {
 			failures = append(failures, inboxActionFailure{MessageID: messageID, Error: err.Error()})

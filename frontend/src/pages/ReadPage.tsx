@@ -978,6 +978,19 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     if (action === "delete" && !options?.confirmed && !confirmPermanentDelete(messageIds.length)) return false;
     setActionLoading(true);
     setActionError("");
+    // Actions that take mail out of this list drop the rows at the click, not
+    // when the server answers, and put back whatever it refused.
+    const removes = !["flag", "unflag", "read", "unread"].includes(action) && !(action === "snooze" && isSnoozedMailbox);
+    const prior = { byTab: byTabRef.current, search: searchResults, selection: selectedMessageIds };
+    if (removes) {
+      // A poll already in flight predates the action and would bring the rows back.
+      loadIdRef.current += 1;
+      setSelectedMessageIds((current) => current.filter((id) => !messageIds.includes(id)));
+      setByTab((current) => withoutMessages(current, messageIds));
+      setSearchResults((current) => current.filter((item) => !messageIds.includes(item.messageId)));
+      if (options?.closeModal) setSelected(null);
+    }
+    let failed: string[] = [];
     try {
       const response = await postJSON<InboxActionResponse>("/api/inbox/actions", {
         action,
@@ -987,6 +1000,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         due: options?.due || undefined
       });
       if (response.failed.length > 0) {
+        failed = response.failed.map((f) => f.messageId);
         const first = response.failed[0];
         throw new Error(first?.error || "some messages could not be updated");
       }
@@ -1017,17 +1031,6 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           if (!current || !updated.has(current.messageId)) return current;
           return { ...current, status: action };
         });
-      } else {
-        setSelectedMessageIds((current) => current.filter((id) => !messageIds.includes(id)));
-        // The server has already accepted the move. Dropping the rows now is
-        // what makes delete feel immediate — awaiting the reload first left
-        // them on screen, and the action bar disabled, for the whole round
-        // trip. loadInbox still runs (and bumps loadIdRef, discarding any
-        // poll that was in flight before the delete), it just no longer
-        // stands between the click and the row leaving.
-        setByTab((current) => withoutMessages(current, messageIds));
-        setSearchResults((current) => current.filter((item) => !messageIds.includes(item.messageId)));
-        void loadInbox();
       }
       if (options?.closeModal) {
         setSelected(null);
@@ -1035,10 +1038,23 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       return true;
     } catch (e) {
       const message = toErrorMessage(e, "failed to apply inbox action");
-      setActionError(message);
+      if (removes) {
+        // A refused request moved nothing; a partial one names what it kept.
+        const back = new Set(failed.length > 0 ? failed : messageIds);
+        const done = messageIds.filter((id) => !back.has(id));
+        setByTab(withoutMessages(prior.byTab, done));
+        setSearchResults(prior.search.filter((item) => !done.includes(item.messageId)));
+        setSelectedMessageIds(prior.selection.filter((id) => !done.includes(id)));
+        const count = back.size === 1 ? "1 message" : `${back.size} messages`;
+        const verb = { delete: "deleted", archive: "archived", spam: "moved to Spam" }[action as string] ?? "snoozed";
+        setActionError(`${count} could not be ${verb} and ${back.size === 1 ? "is" : "are"} back in the list: ${message}`);
+      } else {
+        setActionError(message);
+      }
       return false;
     } finally {
       setActionLoading(false);
+      if (removes) void loadInbox();
     }
   }
 
@@ -1735,7 +1751,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
       {isInboxMailbox ? <OutOfOfficeBar /> : null}
       {error ? <p className="notice notice-error">Failed to load inbox: {error}</p> : null}
-      {actionError ? <p className="notice notice-error">Inbox action failed: {actionError}</p> : null}
+      {actionError ? <p className="notice notice-error" role="alert">Inbox action failed: {actionError}</p> : null}
 
       <div className="read-layout" data-pane={readingPane}>
       <div className="read-list">

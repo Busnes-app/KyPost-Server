@@ -535,6 +535,12 @@ type Client interface {
 	FetchRawMessage(ctx context.Context, mailbox string, uid int) ([]byte, error)
 }
 
+// InboxBatcher is a Client that applies one inbox action to many messages in
+// one folder at once, returning one error per id in order.
+type InboxBatcher interface {
+	ApplyInboxActions(ctx context.Context, ids []string, action, mailbox, targetMailbox string) []error
+}
+
 type APIClient struct {
 	mu       sync.Mutex
 	opMu     sync.Mutex
@@ -1495,162 +1501,10 @@ func (c *APIClient) GetMessageBodies(ctx context.Context, mailbox string, uids [
 }
 
 func (c *APIClient) ApplyInboxAction(ctx context.Context, messageID, action, mailbox, targetMailbox string) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	uid, err := strconv.Atoi(strings.TrimSpace(messageID))
-	if err != nil || uid <= 0 {
-		return fmt.Errorf("invalid message id %q", messageID)
-	}
-	action = strings.ToLower(strings.TrimSpace(action))
-	targetMailbox = strings.TrimSpace(targetMailbox)
-
-	d, err := c.ensureConnectedLocked()
-	if err != nil {
-		return err
-	}
-	mailbox = strings.TrimSpace(mailbox)
-	if err := c.selectMailboxLocked(d, mailbox); err != nil {
-		return err
-	}
-	// targetMailbox reaches UID MOVE via moveToFolder/ensureFolderThenRun
-	// (which also CREATEs it), so it is a protocol sink in its own right and
-	// is not covered by the select above.
-	if err := validateOptionalMailboxName(targetMailbox); err != nil {
-		return err
-	}
-
-	moveToFolder := func(folder string) error {
-		return ensureFolderThenRun(d, folder, func(folder string) error {
-			return d.MoveEmail(uid, folder)
-		})
-	}
-
-	// moveToSpecial routes to the folder the SERVER says serves this purpose,
-	// which is the whole point: the previous candidate lists ("Trash",
-	// "INBOX/Trash", "INBOX.Trash") were unreachable past their first entry,
-	// because the helper behind them created the missing folder and returned
-	// success. A server whose trash was INBOX.Trash therefore got a brand-new
-	// top-level Trash that nothing else on the account looks at.
-	moveToSpecial := func(use string) error {
-		folder, err := c.specialFolderLocked(d, use)
-		if err != nil {
-			return err
-		}
-		return d.MoveEmail(uid, folder)
-	}
-
-	// Does `mailbox` already name the account's trash? Asked of the resolved
-	// folder rather than a hardcoded list of spellings, so it stays true for a
-	// server that calls it something else entirely.
-	isTrashMailbox := func(name string) bool {
-		clean := strings.TrimSpace(name)
-		if clean == "" {
-			return false
-		}
-		// Deliberately the non-creating lookup: this only decides whether the
-		// message is ALREADY in the trash, and an account with no trash folder
-		// should not acquire one because something asked a question about it.
-		trash, ok := c.existingSpecialFolderLocked(d, useTrash)
-		return ok && strings.EqualFold(clean, trash)
-	}
-
-	switch action {
-	case "read":
-		if err := d.MarkSeen(uid); err != nil {
-			return fmt.Errorf("imap mark seen uid %d: %w", uid, err)
-		}
-		return nil
-	case "unread":
-		if err := d.SetFlags(uid, goimap.Flags{Seen: goimap.FlagRemove}); err != nil {
-			return fmt.Errorf("imap mark unseen uid %d: %w", uid, err)
-		}
-		return nil
-	case "flag", "unflag":
-		set := goimap.FlagAdd
-		if action == "unflag" {
-			set = goimap.FlagRemove
-		}
-		if err := d.SetFlags(uid, goimap.Flags{Flagged: set}); err != nil {
-			return fmt.Errorf("imap %s uid %d: %w", action, uid, err)
-		}
-		return nil
-	case "archive":
-		year := time.Now().Year()
-		emails, err := d.GetEmails(uid)
-		if err == nil {
-			if email := emails[uid]; email != nil {
-				ts := email.Sent
-				if ts.IsZero() {
-					ts = email.Received
-				}
-				if !ts.IsZero() {
-					year = ts.UTC().Year()
-				}
-			}
-		}
-		// The year lives under the account's own archive folder, spelled with
-		// the server's own hierarchy delimiter — the pair of "Archive/%d" and
-		// "Archive.%d" candidates was guessing at that delimiter, and only ever
-		// reached the first guess.
-		folder, err := c.childOfSpecialFolderLocked(d, useArchive, strconv.Itoa(year))
-		if err != nil {
-			return fmt.Errorf("imap move uid %d to yearly archive: %w", uid, err)
-		}
-		if err := d.MoveEmail(uid, folder); err != nil {
-			return fmt.Errorf("imap move uid %d to %q: %w", uid, folder, err)
-		}
-		return nil
-	case "spam":
-		if err := moveToSpecial(useJunk); err != nil {
-			return fmt.Errorf("imap move uid %d to the junk folder: %w", uid, err)
-		}
-		return nil
-	case "delete":
-		if isTrashMailbox(mailbox) {
-			// Delete in Trash is permanent. \Deleted alone leaves the message
-			// on any server that does not expunge by itself, listed again on
-			// the next refresh; only this UID is expunged, because a
-			// mailbox-wide EXPUNGE also removes what other clients marked.
-			ok, err := supportsUIDExpunge(d)
-			if err != nil {
-				return fmt.Errorf("imap capability: %w", err)
-			}
-			if !ok {
-				return errors.New("this mail server cannot permanently delete one message (no UIDPLUS); empty Trash with your mail provider")
-			}
-			if err := d.DeleteEmail(uid); err != nil {
-				return fmt.Errorf("imap delete uid %d from Trash: %w", uid, err)
-			}
-			if err := uidExpunge(d, uid); err != nil {
-				return fmt.Errorf("imap expunge uid %d from Trash: %w", uid, err)
-			}
-			return nil
-		}
-		if err := moveToSpecial(useTrash); err != nil {
-			return fmt.Errorf("imap move uid %d to the trash folder: %w", uid, err)
-		}
-		return nil
-	case "move":
-		if targetMailbox == "" {
-			return errors.New("target mailbox is required")
-		}
-		if strings.EqualFold(strings.TrimSpace(mailbox), targetMailbox) {
-			return nil
-		}
-		if err := moveToFolder(targetMailbox); err != nil {
-			return fmt.Errorf("imap move uid %d to %q: %w", uid, targetMailbox, err)
-		}
-		return nil
-	default:
-		return fmt.Errorf("unsupported inbox action %q", action)
-	}
+	return c.ApplyInboxActions(ctx, []string{messageID}, action, mailbox, targetMailbox)[0]
 }
 
-// supportsUIDExpunge reports whether the server can expunge one UID (UIDPLUS
+// supportsUIDExpunge reports whether the server can expunge by UID (UIDPLUS
 // or IMAP4rev2).
 func supportsUIDExpunge(d *goimap.Dialer) (bool, error) {
 	capability, err := d.Exec("CAPABILITY", true, 0, nil)
@@ -1665,16 +1519,16 @@ func supportsUIDExpunge(d *goimap.Dialer) (bool, error) {
 	return false, nil
 }
 
-// uidExpunge removes one message already flagged \Deleted, from a read-write
-// selection like DeleteEmail's.
-func uidExpunge(d *goimap.Dialer, uid int) error {
+// uidExpunge removes the messages in a UID set already flagged \Deleted, from
+// a read-write selection like DeleteEmail's.
+func uidExpunge(d *goimap.Dialer, set string) error {
 	readOnly := d.ReadOnly
 	if readOnly {
 		if err := d.SelectFolder(d.Folder); err != nil {
 			return err
 		}
 	}
-	_, err := d.Exec(fmt.Sprintf("UID EXPUNGE %d", uid), false, 0, nil)
+	_, err := d.Exec("UID EXPUNGE "+set, false, 0, nil)
 	if readOnly {
 		if e := d.ExamineFolder(d.Folder); e != nil && err == nil {
 			err = e
