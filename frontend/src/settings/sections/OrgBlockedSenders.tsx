@@ -77,7 +77,7 @@ export function OrgBlockedSenders({ session }: { session: MailBlockSession }) {
       <div className="config-actions">
         <a href={pending.portalUrl} target="_blank" rel="noopener noreferrer">Open customer portal (new tab)</a>
         <button type="button" disabled={busy} onClick={() => void complete()}>Finish approved request</button>
-        <button type="button" className="btn-ghost" disabled={busy} onClick={() => { setPending(null); setError(""); heading.current?.focus(); }}>Cancel request</button>
+        <button type="button" className="btn-ghost" disabled={busy} onClick={() => { setPending(null); setError(""); heading.current?.focus(); }}>Close request</button>
       </div>
     </> : <>
       {blocks !== null && <>

@@ -76,7 +76,7 @@ describe("Settings → Mail → Blocked senders", () => {
     expect(link.getAttribute("href")).toBe(`https://portal.example.test/approve#request=${read}`);
     expect(link.getAttribute("rel")).toBe("noopener noreferrer");
     await userEvent.click(org.getByRole("button", { name: "Finish approved request" }));
-    expect(await org.findByRole("alert")).toHaveTextContent("Approval is not available");
+    expect((await org.findByRole("alert")).textContent).toContain("Approval is not available");
     expect(org.queryByRole("button", { name: "Add organization block…" })).toBeNull();
     approved = true;
     await userEvent.click(org.getByRole("button", { name: "Finish approved request" }));
