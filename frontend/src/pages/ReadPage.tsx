@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type TouchEvent } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type TouchEvent } from "react";
 import { OutOfOfficeBar } from "../components/OutOfOfficeBar";
 import { Link, useSearchParams } from "react-router";
 import { escapeHtmlText, processEmailHtml, resolveBodyMode } from "../lib/emailHtml";
@@ -124,6 +124,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const folder = (searchParams.get("mailbox") || "").trim();
   const staleFolder = folder !== "" && (searchParams.get("box") ?? "") !== box;
   const mailbox = staleFolder ? "" : folder;
+  // Invalidate pending actions at the folder commit, even if we return to
+  // the same folder before the server answers. IMAP UIDs are folder-local.
+  const folderGeneration = useRef(0);
+  useLayoutEffect(() => {
+    const next = folderGeneration.current + 1;
+    return () => { folderGeneration.current = next; };
+  }, [mailbox]);
   useEffect(() => {
     if (!staleFolder) return;
     setSearchParams((current) => {
@@ -583,6 +590,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
   // Timers and listeners load with the current render's state, not the one they were set up in.
   const reloadInbox = useEffectEvent(loadInbox);
+  const resetFolderSearch = useEffectEvent(clearSearch);
 
   useEffect(() => {
     // ponytail: clear stale mailbox data synchronously so switching between
@@ -599,7 +607,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSnoozeUntil({});
     setError("");
     // Results, and any search still in flight, belong to the folder we left.
-    clearSearch();
+    resetFolderSearch();
     // A cursor describes one mailbox's window. Carrying it across a mailbox
     // switch would ask the server to diff the new folder against the old
     // folder's state, so the first load in any mailbox is a full snapshot.
@@ -981,7 +989,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     // Actions that take mail out of this list drop the rows at the click, not
     // when the server answers, and put back whatever it refused.
     const removes = !["flag", "unflag", "read", "unread"].includes(action) && !(action === "snooze" && isSnoozedMailbox);
-    const prior = { byTab: byTabRef.current, search: searchResults, selection: selectedMessageIds };
+    const startedIn = folderGeneration.current;
+    const searchView = searchViewRef.current;
+    const prior = { byTab: byTabRef.current, search: searchResults };
     if (removes) {
       // A poll already in flight predates the action and would bring the rows back.
       loadIdRef.current += 1;
@@ -999,6 +1009,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         wakeAt: options?.wakeAt,
         due: options?.due || undefined
       });
+      if (startedIn !== folderGeneration.current) return false;
       if (response.failed.length > 0) {
         failed = response.failed.map((f) => f.messageId);
         const first = response.failed[0];
@@ -1032,11 +1043,12 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           return { ...current, status: action };
         });
       }
-      if (options?.closeModal) {
+      if (options?.closeModal && !removes) {
         setSelected(null);
       }
       return true;
     } catch (e) {
+      if (startedIn !== folderGeneration.current) return false;
       const message = toErrorMessage(e, "failed to apply inbox action");
       if (removes) {
         // A refused request moved nothing; a partial one names what it kept.
@@ -1047,18 +1059,19 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             [...new Set([...Object.keys(prior.byTab), ...Object.keys(current)])].map((tab) => [tab, withRestored(current[tab] ?? [], prior.byTab[tab] ?? [], back)])
           )
         );
-        setSearchResults((current) => withRestored(current, prior.search, back));
-        setSelectedMessageIds((current) => [...current, ...prior.selection.filter((id) => back.has(id) && !current.includes(id))]);
+        if (searchView === searchViewRef.current) {
+          setSearchResults((current) => withRestored(current, prior.search, back));
+        }
         const count = back.size === 1 ? "1 message" : `${back.size} messages`;
-        const verb = { delete: "deleted", archive: "archived", spam: "moved to Spam" }[action as string] ?? "snoozed";
-        setActionError(`${count} could not be ${verb} and ${back.size === 1 ? "is" : "are"} back in the list: ${message}`);
+        const verb = action === "delete" ? "deleted" : action === "archive" ? "archived" : action === "spam" ? "moved to Spam" : "snoozed";
+        setActionError(`${count} could not be ${verb}: ${message}`);
       } else {
         setActionError(message);
       }
       return false;
     } finally {
       setActionLoading(false);
-      if (removes) void loadInbox();
+      if (removes && startedIn === folderGeneration.current) void loadInbox();
     }
   }
 
@@ -1134,6 +1147,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   // Only the newest search (or clear) may write results.
   const searchIdRef = useRef(0);
+  // A new query may be fetching while the previous results still show. A
+  // rollback belongs to the displayed results, not to the in-flight query.
+  const searchViewRef = useRef(0);
+  function replaceSearchResults(results: InboxEmail[]) {
+    searchViewRef.current++;
+    setSearchResults(results);
+  }
   const searchKey = searchQuery.trim() ? `${searchField}\n${searchQuery}` : "";
   const lastSearchKeyRef = useRef("");
   async function performSearch() {
@@ -1142,7 +1162,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     if (!searchQuery.trim()) {
       setSearching(false);
       setSearchMode(false);
-      setSearchResults([]);
+      replaceSearchResults([]);
       return;
     }
     setSearching(true);
@@ -1152,7 +1172,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100`
       );
       if (searchId !== searchIdRef.current) return;
-      setSearchResults(response.results ?? []);
+      replaceSearchResults(response.results ?? []);
       setSearchMode(true);
     } catch (e) {
       if (searchId !== searchIdRef.current) return;
@@ -1177,7 +1197,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSearching(false);
     setSearchMode(false);
     setSearchQuery("");
-    setSearchResults([]);
+    replaceSearchResults([]);
   }
 
   function updateSwipeState(messageId: string, offset: number, width: number, ratioOverride?: number) {
@@ -1287,6 +1307,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
 
   async function handleSwipeEnd() {
+    const startedIn = folderGeneration.current;
     const session = swipeSessionRef.current;
     swipeSessionRef.current = null;
     if (!isTouchSwipeEnabled || !session) {
@@ -1316,7 +1337,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           phase: "snapback"
         }
       }));
-      window.setTimeout(() => clearSwipeRow(session.messageId), 320);
+      window.setTimeout(() => {
+        if (startedIn === folderGeneration.current) clearSwipeRow(session.messageId);
+      }, 320);
       return;
     }
 
@@ -1331,14 +1354,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       }
     }));
 
-    window.setTimeout(() => {
+    const hideTimer = window.setTimeout(() => {
+      if (startedIn !== folderGeneration.current) return;
       markSwipeRemoved(session.ids, true);
       setRefillAnimationTick((tick) => tick + 1);
     }, 170);
 
     const action: InboxAction = state.tone === "delete" ? "delete" : "archive";
     const ok = await applyInboxAction(action, session.ids, { confirmed: true });
+    if (startedIn !== folderGeneration.current) return;
     if (!ok) {
+      window.clearTimeout(hideTimer);
       markSwipeRemoved(session.ids, false);
       setSwipeRows((current) => ({
         ...current,
@@ -1348,11 +1374,15 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           phase: "snapback"
         }
       }));
-      window.setTimeout(() => clearSwipeRow(session.messageId), 320);
+      window.setTimeout(() => {
+        if (startedIn === folderGeneration.current) clearSwipeRow(session.messageId);
+      }, 320);
       return;
     }
 
-    window.setTimeout(() => clearSwipeRow(session.messageId), 260);
+    window.setTimeout(() => {
+      if (startedIn === folderGeneration.current) clearSwipeRow(session.messageId);
+    }, 260);
   }
 
   const emptyBodyText =

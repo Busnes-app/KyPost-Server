@@ -1,7 +1,7 @@
 // Out-of-order responses: each test holds a request open, lets a newer one
 // finish, then releases the old one and checks it changed nothing.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useNavigate } from "react-router";
 
@@ -127,6 +127,82 @@ describe("ReadPage request ordering", () => {
     await act(async () => inboxSearch.resolve({ results: [msgA] }));
 
     expect(screen.queryByText(/^Found/)).toBeNull();
+  });
+
+  it("does not restore old rows or reload the old folder after navigation", async () => {
+    const deleting = deferred<unknown>();
+    postJSON.mockReturnValue(deleting.promise);
+    routes["/api/inbox?"] = async (url) => ({
+      tabs: ["Primary"],
+      byTab: { Primary: [url.includes("mailbox=Archive") ? msgB : msgA] }
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("checkbox", { name: "Select email Message A" }));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.queryByText("Message A")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Go to Archive" }));
+    await screen.findByText("Message B");
+    const requests = getJSON.mock.calls.filter(([url]) => String(url).startsWith("/api/inbox?")).length;
+
+    await act(async () => deleting.resolve({ ok: false, failed: [{ messageId: "1", error: "refused" }] }));
+    expect(screen.queryByText("Message A")).toBeNull();
+    expect(screen.getByText("Message B")).toBeTruthy();
+    expect(screen.queryByRole("toolbar", { name: "Selected messages" })).toBeNull();
+    expect(getJSON.mock.calls.filter(([url]) => String(url).startsWith("/api/inbox?"))).toHaveLength(requests);
+  });
+
+  it("does not hide a matching UID in the next folder after a swipe", async () => {
+    const deleting = deferred<unknown>();
+    postJSON.mockReturnValue(deleting.promise);
+    routes["/api/inbox?"] = async (url) => ({
+      tabs: ["Primary"],
+      byTab: { Primary: [url.includes("mailbox=Archive") ? { ...msgA, subject: "Different message, same UID" } : msgA] }
+    });
+    const matchMedia = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({ ...matchMedia(query), matches: query === "(pointer: coarse)" }));
+    try {
+      renderPage();
+      const row = (await screen.findByRole("checkbox", { name: "Select email Message A" })).closest("tr");
+      if (!row) throw new Error("Missing inbox row");
+      vi.useFakeTimers();
+      fireEvent.touchStart(row, { touches: [{ clientX: 0, clientY: 0 }] });
+      fireEvent.touchMove(row, { touches: [{ clientX: 300, clientY: 0 }] });
+      fireEvent.touchEnd(row);
+      expect(postJSON).toHaveBeenCalledWith("/api/inbox/actions", expect.objectContaining({ action: "delete", messageIds: ["1"] }));
+
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Go to Archive" })));
+      await act(async () => vi.advanceTimersByTimeAsync(180));
+      expect(screen.getByText("Different message, same UID")).toBeTruthy();
+      await act(async () => deleting.resolve({ ok: true, failed: [] }));
+    } finally {
+      vi.useRealTimers();
+      media.mockRestore();
+    }
+  });
+
+  it("does not restore a failed delete into a newer search's results", async () => {
+    const deleting = deferred<unknown>();
+    postJSON.mockReturnValue(deleting.promise);
+    const oldHit = { ...msgA, subject: "Old result" };
+    const newHit = { ...msgB, subject: "New result" };
+    routes["/api/mail/search"] = async (url) => ({ results: [url.includes("q=old") ? oldHit : newHit] });
+    const user = userEvent.setup();
+    renderPage();
+
+    const input = screen.getByRole("searchbox", { name: "Search mail" });
+    await user.type(input, "old{Enter}");
+    await user.click(await screen.findByText("Old result"));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.queryByText("Old result")).toBeNull();
+    await user.clear(input);
+    await user.type(input, "new{Enter}");
+    await screen.findByText("New result");
+
+    await act(async () => deleting.resolve({ ok: false, failed: [{ messageId: "1", error: "refused" }] }));
+    expect(screen.getByText("New result")).toBeTruthy();
+    expect(screen.queryByText("Old result")).toBeNull();
   });
 
   it("keeps both of two quick keyword removals", async () => {
