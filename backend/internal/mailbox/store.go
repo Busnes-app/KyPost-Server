@@ -449,13 +449,13 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 			return 0, err
 		}
 	}
-	// The import-time verdict applies to a sealed INBOX delivery only: plaintext mail is
-	// sorted by the poller, which would otherwise act on it twice.
+	// Only sealed deliveries carry a verdict. Hosted keyless deliveries can also
+	// carry one when their body and subject are stored under the org key.
 	verdict, sorted := verdictFor(ctx, s.owner)
-	sorted = sorted && sealed && gateway != "" && folder == "INBOX"
 	// A keyless owner's mail in multi mode: body to object storage whatever its size and
 	// the subject sealed, both under the org data key, so no row holds it in plaintext.
 	atRest := !sealed && s.objects != nil && (gateway != "" || imported != nil)
+	sorted = sorted && (sealed || atRest && verdict.Hosted) && gateway != "" && folder == "INBOX"
 	stored, pending, err := s.stash(ctx, raw, atRest)
 	if err != nil {
 		return 0, err

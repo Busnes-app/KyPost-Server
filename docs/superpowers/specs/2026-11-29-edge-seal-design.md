@@ -120,14 +120,15 @@ plaintext on any path.
 
 The owner's rules, Junk and the classifier read plaintext, so they run at the edge, in memory,
 before the seal, and the result travels as a `mailbox.Verdict` next to the copy. That is the
-#777 contract with the call moved from the importer to `accept`. It needs the sorter installed in
-`receiving serve`, which today runs no poller. That is KyPost H2 (multi-mode sorting), a separate
-Stage 2 PR stacked after this build. Until it lands, multi mode files edge-sealed mail in INBOX
-with the fallback label, which is what multi mode does today (H2). Single mode keeps sorting at
-import.
+#777 contract with the call moved from the importer to `accept`. `receiving serve` uses the existing sort engine without running a polling
+loop. A trusted Rspamd suspect verdict files directly to Junk. Single mode
+keeps sorting at import.
 
-The verdict holds results only (folder, read flag, labels, decision label), never text, so it can
-be stored beside the copy without weakening the seal.
+The verdict holds results only (folder, read flag, labels, decision label and
+a DKIM-backed out-of-office eligibility verdict bound to the settings period), never original subject/body text.
+The leased importer consumes it with the copy, and may queue a reply only
+after the receipt commits. `TestHostedPresealVerdicts` covers sealing, Junk,
+rule and classifier results, valid and bad DKIM, replay and the WAL.
 
 ## Accounts without a key
 
@@ -203,10 +204,8 @@ real subject and nothing changes on the wire. This replaces the placeholder subj
 above: a plaintext message with a placeholder subject would read wrong in every client. A
 received subject that only looks sealed and does not open is shown as stored. Test:
 `TestSealKeylessMultiKeepsRowsCiphertext` (mailbox; SQLite files, and on PostgreSQL every
-`messages` row and every WAL segment). Not changed: the derived stores. Multi mode runs no
-sorting today (H2), and the edge sorter must follow the sealed-mail rules when it lands. Also
-not changed: the backlog sweep tombstoning the replaced object (M7), and mail stored before
+`messages` row and every WAL segment). Not changed: the
+backlog sweep tombstoning the replaced object (M7), or mail stored before
 the upgrade, which stays in its rows until the sweep seals it.
 
-Still to do: sorting at the edge (H2, Stage 2) and the migration steps, which are operator
-runbook steps for test cells.
+Still to do: the migration steps, which are operator runbook steps for test cells.

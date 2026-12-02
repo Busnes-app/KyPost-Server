@@ -190,6 +190,14 @@ func readBoundedBody(r io.Reader) ([]byte, error) {
 // error text an endpoint returns.
 const maxErrorBodyBytes = 2048
 
+// DisableProxy confines a trusted local classifier connection to its configured endpoint.
+// Call it before sharing the client.
+func (c *HTTPClient) DisableProxy() {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	c.client.Transport = transport
+}
+
 // clipErrorBody bounds an upstream body for inclusion in an error string and
 // flattens the newlines that would otherwise let a hostile endpoint forge
 // whole records in a line-oriented log.
