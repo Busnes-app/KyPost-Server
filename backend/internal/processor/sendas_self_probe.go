@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
@@ -166,7 +167,7 @@ func (p *Poller) ensureOwnAddressProven(userID string) {
 		To:        []string{ownAddress},
 		Subject:   "Verify send-as: " + alias.VerificationCode,
 		MessageID: alias.ProbeMessageID,
-		Body: "This is an automated verification message from KyPost, confirming that mail addressed to this account really arrives here. " +
+		Body: "This is an automated verification message from " + brand.Name() + ", confirming that mail addressed to this account really arrives here. " +
 			"It is what lets your public key be published for this address. No action is needed — this check completes automatically.",
 		Mode: "plain",
 	}.Build()

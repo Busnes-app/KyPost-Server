@@ -1,6 +1,7 @@
 import { AuthContext, type AuthState } from "../auth";
 import { postJSON } from "../api/client";
 import { AppMark } from "./read/icons";
+import { APP_NAME } from "../brand";
 import { MailExport } from "../settings/sections/MailExport";
 
 /**
@@ -21,12 +22,12 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
       <div className="ky-auth-body">
         <div className="ky-auth-brand">
           <AppMark size={56} />
-          <h1>KyPost</h1>
+          <h1>{APP_NAME}</h1>
         </div>
         <div className="ky-auth-card">
           <div role="status">
             <h2>This account is being deleted</h2>
-            <p>Download a copy of your mail now. When the deletion completes, it cannot be recovered. Nothing else in KyPost is available.</p>
+            <p>Download a copy of your mail now. When the deletion completes, it cannot be recovered. Nothing else in {APP_NAME} is available.</p>
           </div>
           {/* MailExport reads the session as signed in; the server admits only the export. */}
           <AuthContext.Provider value={{ ...auth, authenticated: true }}>

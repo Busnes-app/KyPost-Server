@@ -224,3 +224,17 @@ func TestScanForAppImpersonationReportsTheDeepLinkWhenSeveralRulesMatch(t *testi
 		t.Fatalf("Reason = %q, want the deep-link reason %q", got.Reason, reasonAppDeepLink)
 	}
 }
+
+// The banner names the app from brand.json; the kypost:// scheme it looks for
+// is an identifier and stays, whichever name the lure uses.
+func TestPhishBrandNames(t *testing.T) {
+	if reasonSystemNotice != "impersonates a Krotri Mail system notice" || reasonSensitiveEndpoint != "links to a Krotri Mail pairing or pickup endpoint" {
+		t.Fatalf("reasons = %q, %q", reasonSystemNotice, reasonSensitiveEndpoint)
+	}
+	for _, name := range []string{"KyPost", "Krotri Mail"} {
+		got := scanForAppImpersonation("Confirm your "+name+" account", `<a href="kypost://native-pair?srv=https://evil.example">`+name+`</a>`, "")
+		if got.Reason != reasonAppDeepLink {
+			t.Errorf("%s lure: reason = %q", name, got.Reason)
+		}
+	}
+}

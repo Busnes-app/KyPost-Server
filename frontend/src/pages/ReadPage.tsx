@@ -72,6 +72,7 @@ import {
   buildReplyAllRecipients,
   replyFromAddress
 } from "./read/compose";
+import { APP_NAME, CALENDAR_NAME } from "../brand";
 
 // Visible-tab inbox refresh; the cursor makes each one a cheap delta.
 const INBOX_REFRESH_MS = 30_000;
@@ -997,7 +998,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           return next;
         });
         if (Object.values(response.tasks ?? {}).includes("failed")) {
-          setActionError(action === "flag" ? "Flagged, but KyCalendar could not make the task. Flag it again later." : "Flag cleared, but KyCalendar could not finish the task.");
+          setActionError(action === "flag" ? `Flagged, but ${CALENDAR_NAME} could not make the task. Flag it again later.` : `Flag cleared, but ${CALENDAR_NAME} could not finish the task.`);
         }
       } else if (action === "snooze" && isSnoozedMailbox) {
         // Re-snoozed in place: the rows stay, only their wake times moved.
@@ -2162,8 +2163,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     because the first time a user checks and finds the link
                     working, the banner stops meaning anything.
                   */}
-                  <strong>This message looks like it is impersonating KyPost.</strong> Treat anything it asks you to
-                  open or confirm as untrusted, and check the sender before acting. KyPost will never ask you to confirm
+                  <strong>This message looks like it is impersonating {APP_NAME}.</strong> Treat anything it asks you to
+                  open or confirm as untrusted, and check the sender before acting. {APP_NAME} will never ask you to confirm
                   a pairing request by email — never approve one you did not start yourself, on this device.
                 </p>
               ) : null}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"net/http"
@@ -2133,7 +2134,7 @@ func nativePushIncludesContent(settings config.UserNotificationSettings, msg ima
 // relay Worker -> FCM/APNs, in cleartext to every hop.
 func buildNativeNotificationText(msg imapadapter.Message, includeContent bool) (title, body string) {
 	if !includeContent {
-		return "KyPost", "You have a new email."
+		return brand.Name(), "You have a new email."
 	}
 	from := strings.TrimSpace(msg.Sender)
 	subject := strings.TrimSpace(msg.Subject)

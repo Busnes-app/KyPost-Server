@@ -7,6 +7,7 @@ import { guestDayChoices } from "../api/kydrive";
 import { reauthenticate, reauthenticateWithSSO } from "../api/auth";
 import { toErrorMessage } from "../api/client";
 import { useAuth } from "../auth";
+import { ACCOUNT_NAME, APP_NAME, DRIVE_NAME } from "../brand";
 
 const list = (items: string[]) => items.join(", ");
 
@@ -42,7 +43,7 @@ export function ComposeDrive({ compose }: { compose: Compose }) {
             {list(driveOffer.map((f) => f.name))} {driveOffer.length === 1 ? "is" : "are"} over the {formatBytes(MAX_ATTACHMENT_BYTES)} attachment limit.
           </p>
           <div className="compose-drive-actions">
-            <button type="button" onClick={() => void drive.acceptDriveOffer()}>Upload to KyDrive and send a link</button>
+            <button type="button" onClick={() => void drive.acceptDriveOffer()}>Upload to {DRIVE_NAME} and send a link</button>
             <button type="button" className="btn-ghost" onClick={() => drive.setDriveOffer([])}>Cancel</button>
           </div>
         </div>
@@ -52,12 +53,12 @@ export function ComposeDrive({ compose }: { compose: Compose }) {
           <span className="compose-attachment-name">{u.name}</span>
           {u.loaded === undefined ? (
             <>
-              <progress aria-label={`Copying ${u.name} from KyDrive`} />
-              <span className="compose-attachment-size">Copying from KyDrive</span>
+              <progress aria-label={`Copying ${u.name} from ${DRIVE_NAME}`} />
+              <span className="compose-attachment-size">Copying from {DRIVE_NAME}</span>
             </>
           ) : (
             <>
-              <progress max={u.size || 1} value={u.loaded} aria-label={`Uploading ${u.name} to KyDrive`} />
+              <progress max={u.size || 1} value={u.loaded} aria-label={`Uploading ${u.name} to ${DRIVE_NAME}`} />
               <span className="compose-attachment-size">{formatBytes(u.loaded)} of {formatBytes(u.size)}</span>
             </>
           )}
@@ -68,8 +69,8 @@ export function ComposeDrive({ compose }: { compose: Compose }) {
         <div className="notice notice-warning compose-drive" role="alert">
           <p>
             {driveOutside.unverified
-              ? `KyPost could not check whether ${list(driveOutside.addresses)} can open the KyDrive links in this message.`
-              : `${list(driveOutside.addresses)} ${driveOutside.addresses.length === 1 ? "is" : "are"} not in your organisation and cannot open the KyDrive links in this message.`}
+              ? `${APP_NAME} could not check whether ${list(driveOutside.addresses)} can open the ${DRIVE_NAME} links in this message.`
+              : `${list(driveOutside.addresses)} ${driveOutside.addresses.length === 1 ? "is" : "are"} not in your organisation and cannot open the ${DRIVE_NAME} links in this message.`}
           </p>
           <div className="compose-drive-actions">
             <button
@@ -90,7 +91,7 @@ export function ComposeDrive({ compose }: { compose: Compose }) {
           </div>
           {driveOutside.canGuest ? (
             <div className="compose-drive-guest">
-              <p>A guest link lets anyone who has it view and download the file, without signing in, until it expires. You can revoke it in KyDrive.</p>
+              <p>A guest link lets anyone who has it view and download the file, without signing in, until it expires. You can revoke it in {DRIVE_NAME}.</p>
               <div className="compose-drive-actions">
                 <label>
                   Guest links expire after{" "}
@@ -150,10 +151,10 @@ function GuestStepUp({ compose, latest, draftKey }: { compose: Compose; latest: 
   };
   return (
     <div className="notice notice-warning compose-drive" role="alert">
-      <p>Guest links reach people outside your organisation, so confirm it is you before KyPost makes them.</p>
+      <p>Guest links reach people outside your organisation, so confirm it is you before {APP_NAME} makes them.</p>
       {sso ? (
         <div className="compose-drive-actions">
-          <button type="button" disabled={busy || composeSending} onClick={() => void confirm(reauthenticateWithSSO)}>Confirm with KySignOn</button>
+          <button type="button" disabled={busy || composeSending} onClick={() => void confirm(reauthenticateWithSSO)}>Confirm with {ACCOUNT_NAME}</button>
           <button type="button" className="btn-ghost" onClick={drive.cancelGuest}>Cancel</button>
         </div>
       ) : (
@@ -181,9 +182,9 @@ export function DriveAttachMenu({ onPick, disabled }: { onPick: (mode: PickMode)
   return (
     <div className="ky-menu compose-drive-menu">
       <button ref={button} type="button" className="compose-attach" aria-haspopup="menu" aria-expanded="false" aria-controls="compose-drive-menu" disabled={disabled}>
-        Attach from KyDrive
+        Attach from {DRIVE_NAME}
       </button>
-      <div className="ky-menu-list" id="compose-drive-menu" role="menu" aria-label="Attach from KyDrive" hidden>
+      <div className="ky-menu-list" id="compose-drive-menu" role="menu" aria-label={`Attach from ${DRIVE_NAME}`} hidden>
         <button type="button" role="menuitem" tabIndex={-1} onClick={() => onPick("link")}>Share a link</button>
         <button type="button" role="menuitem" tabIndex={-1} onClick={() => onPick("copy")}>Attach a copy</button>
       </div>

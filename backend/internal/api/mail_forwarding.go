@@ -7,10 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -181,7 +183,7 @@ func (s *Server) handleMailForwarding(w http.ResponseWriter, r *http.Request) {
 func (c *forwardingConfirmation) deliver(ctx context.Context, owner, origin string, confirmation ingress.ForwardConfirmation) error {
 	link := origin + "/forwarding/confirm#" + confirmation.Token
 	raw := mailmsg.Message{
-		From: c.from, To: []string{confirmation.Address}, Subject: "Confirm a KyPost forwarding address",
+		From: c.from, To: []string{confirmation.Address}, Subject: "Confirm a " + brand.Name() + " forwarding address",
 		Body: "Confirm that this address may receive forwarded mail:\r\n\r\n" + link +
 			"\r\n\r\nThis link expires in 30 minutes. Confirming does not turn on forwarding.\r\n" +
 			"If you did not expect this request, ignore this message. For help, visit " + origin + "/\r\n",
@@ -291,7 +293,7 @@ func (s *Server) handleForwardingPage(w http.ResponseWriter, r *http.Request) {
 	hash := sha256.Sum256([]byte(forwardingPageScript))
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; script-src 'sha256-"+base64.StdEncoding.EncodeToString(hash[:])+"'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Confirm forwarding address</title><body><main><h1>Confirm forwarding address</h1><p>Confirm only if you expect KyPost to verify this address.</p><button type="button" disabled>Confirm address</button><p id="status" role="status"></p></main><script>`+forwardingPageScript+`</script></body></html>`)
+	_, _ = io.WriteString(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Confirm forwarding address</title><body><main><h1>Confirm forwarding address</h1><p>Confirm only if you expect `+html.EscapeString(brand.Name())+` to verify this address.</p><button type="button" disabled>Confirm address</button><p id="status" role="status"></p></main><script>`+forwardingPageScript+`</script></body></html>`)
 }
 
 func (s *Server) handleForwardingConfirm(w http.ResponseWriter, r *http.Request) {

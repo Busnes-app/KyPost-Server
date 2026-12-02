@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -196,7 +197,7 @@ func (b *contactsDAVBackend) ListAddressBooks(ctx context.Context) ([]carddav.Ad
 	return []carddav.AddressBook{{
 		Path:        b.addressBookPath(ac),
 		Name:        "Contacts",
-		Description: "KyPost contacts",
+		Description: brand.Name() + " contacts",
 	}}, nil
 }
 

@@ -5,6 +5,7 @@ import { changeMailForwarding, maxForwardingDestinations, readMailForwarding, Un
 import { useAuth } from "../../auth";
 import { MailActionDialog } from "../../components/MailBlockDialog";
 import { visible } from "../../lib/visibleText";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
 type View = { state: "loading" | "unavailable" | "error" | "session-changed" } | { state: "ready"; data: MailForwarding };
 type Action = { request: ForwardingAction; title: string; target: string; explanation: string };
@@ -69,7 +70,7 @@ function ForwardingSettings({ session }: { session: MailBlockSession }) {
       {(view.state === "ready" || view.state === "error") &&
         <button type="button" className="btn-ghost" onClick={reload}>Refresh forwarding settings</button>}
       {action && <MailActionDialog title={action.title} target={action.target} explanation={action.explanation}
-        consentLabel={activating ? "I understand that forwarded mail is not end-to-end encrypted by KyPost." : undefined}
+        consentLabel={activating ? `I understand that forwarded mail is not end-to-end encrypted by ${APP_NAME}.` : undefined}
         session={session} change={(proof) => changeMailForwarding({ ...proof, action: action.request, browserSession })}
         refreshMessage={(error) => {
           if (error instanceof BrowserSessionChanged) return sessionChangedNote;
@@ -103,7 +104,7 @@ function ForwardingView({ data, canChange, start }: { data: MailForwarding; canC
     if (!data.available || !selected || (active?.id === selected.id && keepCopy === data.keepCopy)) return;
     start({ request: { kind: "update", settings: { destinationId: selected.id, enabled: true, keepCopy, revision: data.revision } },
       title: active ? "Save forwarding changes" : "Enable forwarding", target: selected.address,
-      explanation: `KyPost will send matching incoming mail, including attachments, to ${visible(selected.address)} before encrypting your KyPost copy. The other mail service can read it. This does not forward old mail. If you turn off ‘Keep a copy’, mail accepted by the relay might not be recoverable in KyPost. A later delivery failure notice cannot restore a copy discarded after relay acceptance. ${stopNote} ${keepCopy ? "Keep a copy is on." : "Keep a copy is off for this change."}` });
+      explanation: `${APP_NAME} will send matching incoming mail, including attachments, to ${visible(selected.address)} before encrypting your ${APP_NAME} copy. The other mail service can read it. This does not forward old mail. If you turn off ‘Keep a copy’, mail accepted by the relay might not be recoverable in ${APP_NAME}. A later delivery failure notice cannot restore a copy discarded after relay acceptance. ${stopNote} ${keepCopy ? "Keep a copy is on." : "Keep a copy is off for this change."}` });
   }
 
   function verify(event: FormEvent) {
@@ -119,7 +120,7 @@ function ForwardingView({ data, canChange, start }: { data: MailForwarding; canC
 
   return <>
     <h4>Forward all incoming mail</h4>
-    {active ? <p>On — forwarding to <strong className="mail-block-value"><bdi dir="ltr">{visible(active.address)}</bdi></strong>. {data.keepCopy ? "Keeping a copy in KyPost." : "Keeping a copy only if forwarding fails or acceptance is uncertain."}</p>
+    {active ? <p>On — forwarding to <strong className="mail-block-value"><bdi dir="ltr">{visible(active.address)}</bdi></strong>. {data.keepCopy ? `Keeping a copy in ${APP_NAME}.` : "Keeping a copy only if forwarding fails or acceptance is uncertain."}</p>
       : <p>Off.{data.available && data.enabled && " The saved destination is not verified."}</p>}
     {!data.available && <p className="notice notice-warning mail-block-value">Forwarding is unavailable. {data.reason ? visible(data.reason) : "The current policy or mail transport does not allow it."}</p>}
     {!active && savedDestination && <p>Saved destination: <bdi className="mail-block-value" dir="ltr">{visible(savedDestination.address)}</bdi>.</p>}
@@ -137,13 +138,13 @@ function ForwardingView({ data, canChange, start }: { data: MailForwarding; canC
             <bdi dir="ltr">{visible(address)}</bdi>
           </label>)}
         </fieldset>
-        <label className="config-checkbox"><input type="checkbox" checked={keepCopy} onChange={(event) => setKeepCopy(event.target.checked)} />Keep a copy in KyPost</label>
+        <label className="config-checkbox"><input type="checkbox" checked={keepCopy} onChange={(event) => setKeepCopy(event.target.checked)} />Keep a copy in {APP_NAME}</label>
         <div><button type="submit" disabled={!selected || (selected.id === active?.id && keepCopy === data.keepCopy)}>
           {active ? "Save forwarding changes…" : "Enable forwarding…"}
         </button></div>
       </form>)}
     <h4>Destinations</h4>
-    {!canChange && <p>Sign in with KySignOn or an account password to change forwarding settings.</p>}
+    {!canChange && <p>Sign in with {ACCOUNT_NAME} or an account password to change forwarding settings.</p>}
     {data.destinations.length === 0 ? <p>No forwarding destinations.</p> : <ul className="mail-block-list">
       {data.destinations.map(({ id, address, verified }) => <li key={id}>
         <span className="mail-block-value"><bdi dir="ltr">{visible(address)}</bdi> <span className="config-muted">· {id === active?.id ? "Verified, forwarding" : verified ? "Verified, not forwarding" : "Awaiting verification"}</span></span>

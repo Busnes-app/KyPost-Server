@@ -127,7 +127,7 @@ describe("the Sent copy is encrypted to the sender's own key (run-4 M5)", () => 
       expect(sentCopy).not.toContain("the actual message");
       expect(sentCopy).not.toContain("Quarterly numbers");
       expect(sentCopy).toContain("multipart/encrypted");
-      expect(sentCopy).toContain("[Encrypted] Email Sent by KyPost");
+      expect(sentCopy).toContain("[Encrypted] Email sent by Krotri Mail");
 
       // And the sender must still be able to read their own outbox.
       const armored = sentCopy.slice(
@@ -541,7 +541,7 @@ describe("encrypted drafts and sealed state", () => {
       // Bcc never appears outside the ciphertext.
       const [outerHeaders] = draft.split("\r\n\r\n");
       expect(outerHeaders).not.toContain("hidden@example.com");
-      expect(outerHeaders).toContain("Subject: [Encrypted] Email Sent by KyPost");
+      expect(outerHeaders).toContain("Subject: [Encrypted] Email sent by Krotri Mail");
 
       const result = await decryptMessage(draft, [], "me@example.com");
       expect(result.protectedHeaders).toEqual({

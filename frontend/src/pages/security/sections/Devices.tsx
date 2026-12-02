@@ -11,6 +11,7 @@ import { DeviceList } from "../DeviceList";
 import { PairingPanel } from "../PairingPanel";
 import type { DeviceRow } from "../deviceJoin";
 import type { MfaStatus } from "../types";
+import { ACCOUNT_NAME } from "../../../brand";
 
 const noop = () => {};
 const noopAsync = async () => {};
@@ -231,7 +232,7 @@ export function Devices({
           ) : (
             <>
               {ssoSession ? (
-                <p className="sec-muted">Changes to sign-in approval are confirmed with KySignOn.</p>
+                <p className="sec-muted">Changes to sign-in approval are confirmed with {ACCOUNT_NAME}.</p>
               ) : (
                 <label className="sec-label">
                   <span>Account password to change sign-in approval</span>

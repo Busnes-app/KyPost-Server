@@ -4,6 +4,7 @@ import { BrowserRouter } from "react-router";
 import { App } from "./App";
 import { applyStoredTheme } from "./theme";
 import { watchForUpdate } from "./ky-ui/update.js";
+import { APP_NAME } from "./brand";
 import "./styles.css";
 import "./ky-ui/tokens.css";
 import "./ky-ui/shell.css";
@@ -12,7 +13,7 @@ import "./ky-ui/appearance.css";
 import "./ky-ui/appearance-themes.css";
 
 applyStoredTheme();
-watchForUpdate({ name: "KyPost" });
+watchForUpdate({ name: APP_NAME });
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {

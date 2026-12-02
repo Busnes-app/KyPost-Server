@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"html"
 	"io"
 	"net/http"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
@@ -277,5 +279,6 @@ func (s *Server) completeSSOStepUp(w http.ResponseWriter, r *http.Request, id st
 	}
 	s.logger.Info("SSO step-up verified", "challenge_id", id)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, "<!doctype html><html lang=en><meta charset=utf-8><title>KyPost confirmation</title><p>Identity confirmed. Return to KyPost to finish the action.</p></html>")
+	name := html.EscapeString(brand.Name())
+	_, _ = io.WriteString(w, "<!doctype html><html lang=en><meta charset=utf-8><title>"+name+" confirmation</title><p>Identity confirmed. Return to "+name+" to finish the action.</p></html>")
 }

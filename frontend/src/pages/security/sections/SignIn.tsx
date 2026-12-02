@@ -5,6 +5,7 @@ import { credentialFields, deriveCredential } from "../../../api/auth";
 import { useAuth } from "../../../auth";
 import type { MfaStatus, TotpSetup } from "../types";
 import { Password } from "./Password";
+import { ACCOUNT_NAME, APP_NAME } from "../../../brand";
 
 type ConfirmResponse = {
   ok: boolean;
@@ -249,7 +250,7 @@ export function SignIn({
         <div className="sec-card">
           <div className="sec-card-head">
             <p className="sec-eyebrow">Single Sign-On</p>
-            <h3>KySignOn / OpenID Connect</h3>
+            <h3>{ACCOUNT_NAME} / OpenID Connect</h3>
           </div>
           <div className="sec-section">
             <p className="sec-muted">
@@ -264,13 +265,13 @@ export function SignIn({
         <div className={`sec-card ${ssoLinked ? "sec-card-on" : ""}`}>
           <div className="sec-card-head">
             <p className="sec-eyebrow">Single Sign-On</p>
-            <h3>KySignOn / OpenID Connect</h3>
+            <h3>{ACCOUNT_NAME} / OpenID Connect</h3>
           </div>
           <div className="sec-section">
             {ssoLinked ? (
               <div>
                 <p className="sec-muted" style={{ marginBottom: "0.75rem" }}>
-                  Your KyPost mailbox is paired to your central SSO identity.
+                  Your {APP_NAME} mailbox is paired to your central SSO identity.
                 </p>
                 <div
                   style={{
@@ -305,7 +306,7 @@ export function SignIn({
                 <p className="sec-muted" style={{ marginBottom: "0.75rem" }}>
                   {auth.ssoLinkRevoked
                     ? "This link was revoked when the account's credentials were reset, and cannot sign you in. Confirm your password to authorize it again."
-                    : "Connect your central KySignOn / Authentik identity for 1-click single sign-on."}
+                    : `Connect your central ${ACCOUNT_NAME} / Authentik identity for 1-click single sign-on.`}
                 </p>
                 <form onSubmit={submitLinkSSO}>
                   <div>Confirm your password</div>

@@ -13,6 +13,7 @@ import { CloseIcon } from "../pages/read/icons";
 import type { UserMailbox } from "../app/mailboxes";
 import { openNewMeeting } from "../lib/meetingLink";
 import { ComposeDrive, DriveAttachMenu } from "./ComposeDrive";
+import { DRIVE_NAME } from "../brand";
 
 /** The compose dialog. All state lives in useCompose, which App owns so pages can open it. */
 export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { compose: Compose; mailboxes: UserMailbox[]; calendarOrigin?: string }) {
@@ -187,8 +188,8 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                       <button
                         type="button"
                         className="compose-attachment-remove"
-                        aria-label={`Upload ${attachment.name} to KyDrive and send a link`}
-                        title="Upload to KyDrive and send a link"
+                        aria-label={`Upload ${attachment.name} to ${DRIVE_NAME} and send a link`}
+                        title={`Upload to ${DRIVE_NAME} and send a link`}
                         onClick={() => void drive.attachmentToDrive(index)}
                         disabled={composeSending || composeSavingDraft}
                       >

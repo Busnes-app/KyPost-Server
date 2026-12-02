@@ -32,6 +32,7 @@ import type {
 } from "./app/types";
 import { setupDismissed } from "./lib/setupDismissal";
 import { bodyHtml, holdComposeLink, parseComposeLink, takeComposeLink } from "./lib/composeLink";
+import { APP_NAME, TECHNOLOGY_LINE } from "./brand";
 import { clearDraftSnapshot, hasDraftSnapshot } from "./app/draftAutosave";
 import { mailboxLabel, standardMailboxKind, standardMailboxPath, type StandardMailboxKind } from "./app/mailboxKind";
 import {
@@ -594,11 +595,11 @@ export function App() {
         <div className="ky-auth-body">
           <div className="ky-auth-brand">
             <AppMark size={56} />
-            <h1>KyPost</h1>
+            <h1>{APP_NAME}</h1>
           </div>
           <div className="ky-auth-card ky-unavailable">
             <div role="alert">
-              <h2>KyPost is temporarily unavailable</h2>
+              <h2>{APP_NAME} is temporarily unavailable</h2>
               <p>You have not been signed out. Try again in a moment.</p>
             </div>
             {/* aria-disabled, not disabled: focus stays on the button while it retries. */}
@@ -720,7 +721,7 @@ export function App() {
         <div className="ky-mobile-head">
           <div className="ky-brand">
             <AppMark size={28} />
-            <span>KyPost</span>
+            <span>{APP_NAME}</span>
           </div>
           {auth.authenticated ? (
             <div className="ky-mobile-actions" onClickCapture={guardNavigation}>
@@ -1054,7 +1055,7 @@ export function App() {
       <dialog
         ref={licenseDialogRef}
         className="ky-about"
-        aria-label="About KyPost"
+        aria-label={`About ${APP_NAME}`}
         onClose={() => setLicenseOpen(false)}
         onClick={(event) => {
           if (event.target === licenseDialogRef.current) {
@@ -1064,8 +1065,8 @@ export function App() {
       >
         <div className="ky-about-head">
           <div>
-            <h2 className="ky-about-name">KyPost {appVersion ? <span className="ky-about-version">v{appVersion}</span> : null}</h2>
-            <p className="ky-about-meta">Developed by Busnes.app</p>
+            <h2 className="ky-about-name">{APP_NAME} {appVersion ? <span className="ky-about-version">v{appVersion}</span> : null}</h2>
+            <p className="ky-about-meta">{TECHNOLOGY_LINE}</p>
             <p className="ky-about-meta">&copy; {new Date().getFullYear()} &middot; Licensed under the MIT License</p>
           </div>
           <button type="button" className="ky-about-close" onClick={() => setLicenseOpen(false)}>

@@ -12,6 +12,7 @@ import (
 
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpprofile"
 )
@@ -80,8 +81,10 @@ func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 // carried inside the encrypted payload via protected headers (protectContent)
 // and restored by the reading client. Also reused
 // for the outer subject of pickup notifications so the real subject never
-// travels in cleartext.
-const OuterPlaceholderSubject = "[Encrypted] Email Sent by KyPost"
+// travels in cleartext. It comes from ky-ui's brand.json; mail sent before the
+// rename carries "[Encrypted] Email Sent by KyPost", and nothing here compares
+// against either, so both read the same.
+var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 
 // protectContent wraps an inner MIME content part (a Content-Type header line
 // plus body, as produced by splitMessage) in a Protected Headers v1 structure —

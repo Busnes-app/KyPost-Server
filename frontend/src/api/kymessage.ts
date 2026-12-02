@@ -5,6 +5,7 @@
 
 import type { SuiteApp } from "../components/AppRail";
 import { HttpError, postJSON } from "./client";
+import { CHAT_NAME } from "../brand";
 
 const KNOWN_FOR_MS = 5 * 60_000;
 const BATCH = 100;
@@ -60,8 +61,8 @@ export function forgetChatPeople() {
 }
 
 const refusals: Record<string, string> = {
-  no_target: "This person isn't on KyMessages yet.",
-  no_user: "You have no KyMessages account yet.",
+  no_target: `This person isn't on ${CHAT_NAME} yet.`,
+  no_user: `You have no ${CHAT_NAME} account yet.`,
   rate_limited: "Too many chat requests. Try again shortly.",
   kymessage_off: "Chat is not available for your account."
 };
@@ -83,7 +84,7 @@ export async function openChat(address: string, origin: string): Promise<string>
   } catch (e) {
     tab?.close();
     const code = e instanceof HttpError ? (e.body as { code?: unknown } | undefined)?.code : undefined;
-    return (typeof code === "string" && refusals[code]) || "Could not open KyMessages. Try again.";
+    return (typeof code === "string" && refusals[code]) || `Could not open ${CHAT_NAME}. Try again.`;
   }
 }
 

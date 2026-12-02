@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/ssoroute"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -688,7 +689,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !user.Active {
-		http.Error(w, "Access denied: your KyPost account is deactivated.", http.StatusForbidden)
+		http.Error(w, "Access denied: your "+brand.Name()+" account is deactivated.", http.StatusForbidden)
 		return
 	}
 
@@ -750,7 +751,7 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 	// elsewhere could be attached a second time, and GetBySSOSub would then
 	// resolve a login to whichever of the two happened to be indexed.
 	if existing, err := s.users.GetBySSOSub(claims.Sub); err == nil && existing.ID != userID {
-		http.Error(w, "that SSO identity is already linked to another KyPost account", http.StatusConflict)
+		http.Error(w, "that SSO identity is already linked to another "+brand.Name()+" account", http.StatusConflict)
 		return
 	} else if err != nil && !errors.Is(err, users.ErrNotFound) {
 		http.Error(w, "failed to check existing SSO links", http.StatusInternalServerError)
@@ -843,7 +844,7 @@ func (s *Server) resolveSSOUser(w http.ResponseWriter, settings sso.SSOSettings,
 	}
 	// Multi mode writes an account only from a signed directory event, never from a token.
 	if !settings.AutoProvision || s.multiTenant() {
-		http.Error(w, "Access denied: your SSO identity is not linked to an existing KyPost account. "+
+		http.Error(w, "Access denied: your SSO identity is not linked to an existing "+brand.Name()+" account. "+
 			"Sign in locally and link it from Settings.", http.StatusForbidden)
 		return users.User{}, errors.New("not provisioned")
 	}

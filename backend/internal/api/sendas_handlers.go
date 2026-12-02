@@ -9,6 +9,7 @@ import (
 	"net/mail"
 	"strings"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 )
@@ -186,11 +187,11 @@ func (s *Server) handleSendAsCreate(w http.ResponseWriter, r *http.Request) {
 		To:        []string{normalizedEmail},
 		Subject:   "Verify send-as: " + alias.VerificationCode,
 		MessageID: alias.ProbeMessageID,
-		Body: "KyPost account " + imapCfg.Username + " asked to send mail as this address.\r\n\r\n" +
+		Body: brand.Name() + " account " + imapCfg.Username + " asked to send mail as this address.\r\n\r\n" +
 			"Your verification code is: " + alias.VerificationCode + "\r\n\r\n" +
 			"Whoever has this code can send mail from this address through that account. " +
 			"Do not share it, forward it or reply with it unless that account is yours. " +
-			"If it is, enter the code in KyPost under Settings → Mail → Send-As Addresses within 30 minutes. " +
+			"If it is, enter the code in " + brand.Name() + " under Settings → Mail → Send-As Addresses within 30 minutes. " +
 			"If you did not request this, ignore it.",
 		Mode: "plain",
 	}.Build()

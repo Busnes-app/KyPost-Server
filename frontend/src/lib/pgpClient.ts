@@ -5,6 +5,7 @@
 // The gopenpgp WebAssembly library runs behind lib/pgpEngine.ts and is loaded lazily: it is large and no page needs it until
 // the user actually touches PGP.
 
+import { ENCRYPTED_SUBJECT } from "../brand";
 import { type BoundSignerKey } from "../api/pgp";
 import { requireUnlockedKeyMaterial } from "./keyVault";
 import { pgpEngine, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
@@ -568,8 +569,12 @@ export async function openSealedToSelf(armored: string): Promise<string> {
 }
 
 // Matches pgpmail.OuterPlaceholderSubject so both send paths look identical
-// on the wire.
-export const OUTER_PLACEHOLDER_SUBJECT = "[Encrypted] Email Sent by KyPost";
+// on the wire. New mail gets brand.json's subject; mail and scheduled sends
+// from before the rename carry the legacy one, so recognise both.
+export const OUTER_PLACEHOLDER_SUBJECT = ENCRYPTED_SUBJECT;
+export const LEGACY_OUTER_PLACEHOLDER_SUBJECT = "[Encrypted] Email Sent by KyPost";
+export const isOuterPlaceholderSubject = (subject: string) =>
+  subject === OUTER_PLACEHOLDER_SUBJECT || subject === LEGACY_OUTER_PLACEHOLDER_SUBJECT;
 
 /**
  * Wraps the real content in an RFC 5322 protected-headers part carrying the

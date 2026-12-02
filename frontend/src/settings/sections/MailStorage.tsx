@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getJSON, toErrorMessage } from "../../api/client";
 import { usageLevel, usageNotice, usageText } from "../../lib/mailboxUsage";
+import { APP_NAME } from "../../brand";
 
 type Mailbox = { id: string; addresses: { address: string }[]; usedBytes?: unknown; quotaBytes?: unknown };
 
@@ -23,7 +24,7 @@ export function MailStorage() {
   return <div className="config-section">
     <h3>Storage</h3>
     {error && <p className="notice notice-error" role="alert">{error}</p>}
-    {!error && mailboxes.length === 0 && <p>Storage is shown for mailboxes KyPost hosts. If your mail is with another provider, check there.</p>}
+    {!error && mailboxes.length === 0 && <p>Storage is shown for mailboxes {APP_NAME} hosts. If your mail is with another provider, check there.</p>}
     {mailboxes.map(m => {
       const name = m.addresses[0]?.address ?? m.id;
       const used = bytes(m.usedBytes), quota = bytes(m.quotaBytes);

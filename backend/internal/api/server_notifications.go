@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -229,7 +230,7 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 	title := strings.TrimSpace(payload.Title)
 	body := strings.TrimSpace(payload.Body)
 	if title == "" {
-		title = "KyPost Test Notification"
+		title = brand.Name() + " Test Notification"
 	}
 	if body == "" {
 		body = "Push delivery is working across all subscribed devices."

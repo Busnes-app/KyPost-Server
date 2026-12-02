@@ -1,6 +1,8 @@
 package api
 
 import (
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+
 	"bytes"
 	"context"
 	"errors"
@@ -181,7 +183,7 @@ func withDeadline(next http.Handler, d time.Duration) http.Handler {
 			tw.timedOut = true
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "request_timeout",
-				"error": "KyPost could not finish this request in time. It may still take effect; check before retrying."})
+				"error": brand.Name() + " could not finish this request in time. It may still take effect; check before retrying."})
 		}
 	})
 }

@@ -143,7 +143,7 @@ it("aborts the upload on cancel and refuses an unexpected link or an oversized f
 it("explains import is for KyPost-hosted mailboxes when there are none", async () => {
   fetchMock.mockImplementation(async (url) => json(url === "/api/import" ? idle : { mailboxes: [] }));
   view();
-  expect(await screen.findByText(/Import is available for mailboxes KyPost hosts/)).toBeTruthy();
+  expect(await screen.findByText(/Import is available for mailboxes Krotri Mail hosts/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Import mail" })).toBeNull();
 });
 
@@ -240,7 +240,7 @@ it("confirms an account import with KySignOn and starts over when the grant expi
   view({ ...user, ssoSession: true });
   await fillAccount();
   expect(screen.queryByLabelText("Account password")).toBeNull();
-  expect(screen.getByText("You will confirm with KySignOn.")).toBeTruthy();
+  expect(screen.getByText("You will confirm with Krotri Account.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "List folders" }));
   expect((await screen.findByRole("alert")).textContent).toMatch(/expired/);
   expect(vi.mocked(withSSOStepUp)).toHaveBeenCalledTimes(1);

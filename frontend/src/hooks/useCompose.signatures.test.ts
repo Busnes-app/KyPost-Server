@@ -40,7 +40,7 @@ vi.mock("../lib/pgpClient", () => ({
   buildSignedDelivery: vi.fn(),
   sealToSelf: vi.fn(),
   encryptedAttachmentBudget: () => 1 << 20,
-  OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email Sent by KyPost"
+  OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Krotri Mail"
 }));
 
 const signatures: { current: SignatureSettings } = {
