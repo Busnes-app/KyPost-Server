@@ -42,6 +42,7 @@ export type AuthState = {
   // organisation is scheduled for deletion. The app treats it as signed out except
   // for the export page.
   exportOnly?: boolean;
+  orgSenderBlocks?: boolean;
 };
 
 export const AuthContext = createContext<AuthState>({ authenticated: false });

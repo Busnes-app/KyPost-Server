@@ -409,8 +409,8 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   keeps no plaintext in its mailbox rows either: the body goes to object
   storage whatever its size and the subject column is sealed, both under the
   org data key; sender and recipients stay in the row, as for sealed mail.
-  Still open: rules and sorting at the edge (multi mode files such mail in
-  INBOX with the fallback label).
+  Rules and sorting run on the original bytes before this first write; the
+  leased importer applies only the verdict for that sealed copy.
 - **Accounts without a key.** Mail for an account with no usable key (none yet,
   expired, revoked, or an RSA key below the 2048-bit minimum) is received and
   stored as it arrived. Nothing is refused or lost. Once the account has a usable
@@ -464,8 +464,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
 - **Rules and sorting at import.** Mail that the seal will encrypt is sorted before
   the seal, in memory, on the plaintext (owner decision). Sorting runs the
   owner's rules (body rules too), the contact and embedding presort, and the
-  classifier. This happens in the receiving importer (`processor.SortIncoming`,
-  installed with `mailbox.InstallSorter`), before it takes the directory and users
+  classifier. This happens in the receiving importer in single mode
+  (`processor.SortIncoming`) and at the receiving edge in multi mode
+  (`processor.SortHostedIncoming`). Both run before the directory and users
   fences, which allow no network I/O. The result is a `mailbox.Verdict`: folder
   (Junk, Trash, Archive/<year> or an existing folder), read flag and labels. The
   verdict is applied in the transaction that stores the sealed copy. Only results
@@ -481,8 +482,8 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
     is out of quota.
   - Nothing is cached from the plaintext: no embedding vector or sorter
     prediction is stored for mail sorted at import.
-  - The hosted scanner's Junk verdict and rspamd still choose Junk first, and
-    such mail is not sorted again.
+  - The hosted receiver files a trusted rspamd suspect verdict directly to Junk,
+    ahead of user rules. A sender-written header cannot make this decision.
   - Not sorted at import, so header rules and the fallback label apply as
     before: mail that arrives already encrypted, mail received while no sorter
     is installed (a receiving-only process, or the moment before the daemon's

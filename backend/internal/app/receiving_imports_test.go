@@ -248,6 +248,71 @@ func TestLeasedImportTwoReplicasKeepOrder(t *testing.T) {
 	}
 }
 
+// One org occupies its share of the real pool, while the other binds and imports
+// a batch. Saturate only DB slots here, not the global admission writer lock.
+func TestLeasedImportAndBindUseOrgShare(t *testing.T) {
+	t.Setenv(dbbackend.EnvPoolSize, "7") // one tagged transaction per org
+	dbbackend.FreshDatabaseForTest(t)
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	for i := range 8 {
+		deliver(t, r, fmt.Sprintf("a-%d", i), "one@example.test")
+		deliver(t, r, fmt.Sprintf("b-%d", i), "two@example.test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tx, err := r.tenancy.BeginTx(dbbackend.WithOrg(ctx, receivingOrgA), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	batch, err := r.holding.PendingMailboxes(ctx)
+	if err != nil || len(batch) != 2 {
+		t.Fatalf("pending mailboxes: %v %v", batch, err)
+	}
+	if batch[0].Mailbox != created[0].ID {
+		batch[0], batch[1] = batch[1], batch[0]
+	}
+	if batch[0].Org != receivingOrgA || batch[1].Org != receivingOrgB {
+		t.Fatalf("wrong frozen orgs: %v", batch)
+	}
+	logger := testLogger(t)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		wait, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		if err := r.bind(wait, "saturated-a", tlsSender, "one@example.test"); err == nil {
+			t.Error("org A bound mail with its DB share saturated")
+		}
+	})
+	wg.Go(func() {
+		wait, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		if _, err := r.importMailbox(wait, "w-a", batch[0], logger); err == nil {
+			t.Error("org A imported with its DB share saturated")
+		}
+	})
+	if err := r.bind(ctx, "available-b", tlsSender, "two@example.test"); err != nil {
+		t.Error("quiet org could not bind:", err)
+	}
+	if _, err := r.importMailbox(ctx, "w-b", batch[1], logger); err != nil {
+		t.Error("quiet org could not import:", err)
+	}
+	wg.Wait()
+	if got := inbox(t, r, created[1]); len(got) != 8 {
+		t.Errorf("quiet org imported %d of 8 messages: %v", len(got), got)
+	}
+	if got := inbox(t, r, created[0]); len(got) != 0 {
+		t.Errorf("org A imported despite its pool use: %v", got)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	pass(t, r, "retry-a")
+	if got := inbox(t, r, created[0]); len(got) != 8 {
+		t.Errorf("org A did not resume after releasing capacity: %v", got)
+	}
+}
+
 // One delivery to orgs A and B, B deleted before import: A imports at once and keeps
 // importing; B's obligation waits only for its purge, then the delivery is archived.
 func TestLeasedImportDeletedOrgWaitsForItsPurge(t *testing.T) {

@@ -432,6 +432,7 @@ func RestoreRead(ctx context.Context, db *sql.DB, epoch string) (bool, error) {
 var PurgeCoverage = map[string]string{
 	"ingress.delivery_orgs": "ingress",
 	"ingress.mail_blocks":   "ingress", "ingress.mail_block_days": "ingress",
+	"ingress.org_block_requests": "ingress", "ingress.org_block_audit": "ingress",
 	"ingress.forward_destinations": "ingress", "ingress.forward_settings": "ingress", "ingress.forward_confirmation_admissions": "ingress",
 	"ingress.forward_audit": "ingress", "ingress.forward_jobs": "ingress", "ingress.forward_attempts": "ingress", "ingress.forward_arrivals": "ingress", "ingress.forward_receipts": "ingress", "ingress.forward_redirect_arrivals": "ingress", "ingress.forward_redirect_grants": "ingress",
 	"state.agent_tokens": "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",

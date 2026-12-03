@@ -123,7 +123,7 @@ func newOOOHarness(t *testing.T) *oooHarness {
 		h.sent = append(h.sent, oooSent{from, to, raw})
 		return nil
 	}
-	oooQueueNative = func(_ context.Context, _ *Poller, _, _ string, job mailbox.OutboundJob) error {
+	oooQueueNative = func(_ context.Context, _ *Poller, _ *sso.NativeDomainStore, _, _ string, job mailbox.OutboundJob) error {
 		h.queued = append(h.queued, job)
 		return nil
 	}

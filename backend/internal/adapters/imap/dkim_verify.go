@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"net/mail"
 	"net/textproto"
+	"slices"
 	"strings"
 
 	"github.com/emersion/go-msgauth/dkim"
@@ -57,6 +58,10 @@ func DKIMSignedHeaders(raw []byte, domain string) map[string]string {
 // DKIMSignedHeadersWithLookup is DKIMSignedHeaders with the DNS TXT lookup
 // injected, for tests; nil uses DNS.
 func DKIMSignedHeadersWithLookup(raw []byte, domain string, lookupTXT func(string) ([]string, error)) map[string]string {
+	return dkimSignedHeaders(raw, domain, lookupTXT, nil)
+}
+
+func dkimSignedHeaders(raw []byte, domain string, lookupTXT func(string) ([]string, error), required []string) map[string]string {
 	out := map[string]string{}
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	if domain == "" || len(raw) == 0 {
@@ -77,6 +82,9 @@ func DKIMSignedHeadersWithLookup(raw []byte, domain string, lookupTXT func(strin
 		if v.Err != nil || !strings.EqualFold(strings.TrimSpace(v.Domain), domain) {
 			continue
 		}
+		if !coversHeaders(v.HeaderKeys, fields, required) {
+			continue
+		}
 		for _, signed := range v.HeaderKeys {
 			name := strings.ToLower(strings.TrimSpace(signed))
 			if vals := fields[name]; len(vals) == 1 {
@@ -85,6 +93,17 @@ func DKIMSignedHeadersWithLookup(raw []byte, domain string, lookupTXT func(strin
 		}
 	}
 	return out
+}
+
+func coversHeaders(signed []string, fields map[string][]string, required []string) bool {
+	for _, name := range required {
+		if len(fields[name]) != 1 || !slices.ContainsFunc(signed, func(key string) bool {
+			return strings.EqualFold(strings.TrimSpace(key), name)
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // dkimHeaderFields splits raw's header block the way go-msgauth's verifier
@@ -121,8 +140,9 @@ func dkimHeaderFields(raw []byte) (map[string][]string, error) {
 // valid DKIM signature whose d= is exactly that address's domain and whose
 // signed headers include From (occurring once), and "" otherwise. The address
 // is read from the signed From instance; a From naming more than one mailbox
-// is refused. nil lookupTXT uses DNS.
-func DKIMAlignedFrom(raw []byte, lookupTXT func(string) ([]string, error)) string {
+// is refused. Additional lowercased names must be covered by the same signature.
+// nil lookupTXT uses DNS.
+func DKIMAlignedFrom(raw []byte, lookupTXT func(string) ([]string, error), required ...string) string {
 	fields, err := dkimHeaderFields(raw)
 	if err != nil || len(fields["from"]) != 1 {
 		return ""
@@ -136,7 +156,7 @@ func DKIMAlignedFrom(raw []byte, lookupTXT func(string) ([]string, error)) strin
 	if !ok || domain == "" {
 		return ""
 	}
-	signed, ok := DKIMSignedHeadersWithLookup(raw, domain, lookupTXT)["from"]
+	signed, ok := dkimSignedHeaders(raw, domain, lookupTXT, append([]string{"from"}, required...))["from"]
 	if !ok || signed != fields["from"][0] {
 		return ""
 	}

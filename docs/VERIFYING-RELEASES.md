@@ -60,6 +60,8 @@ To read the SBOM:
 docker buildx imagetools inspect ghcr.io/busnes-app/kypost-server@$d --format '{{ json .SBOM }}'
 ```
 
+For a private hosted build, do not enable the [organization sender-block portal](NATIVE_PROVISIONING.md#hosted-organization-sender-blocks) until an account holder can approve a read and a stepped-up write end to end and a member without a grant is refused. An image attestation does not verify portal integration.
+
 ## Rebuild the binary and compare
 
 The Dockerfile builds `kypost-server` with `-trimpath` and `CGO_ENABLED=0`, and the build context

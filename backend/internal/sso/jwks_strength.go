@@ -102,9 +102,10 @@ const maxJWKSCacheTTL = 5 * time.Minute
 // coreos/go-oidc v3.21.0's RemoteKeySet drops JWKs whose "alg" is not in its
 // hardcoded classical map before unmarshaling.
 type remoteJWKSKeySet struct {
-	jwksURL string
-	client  *http.Client
-	algs    []jose.SignatureAlgorithm
+	jwksURL      string
+	client       *http.Client
+	algs         []jose.SignatureAlgorithm
+	uniqueKeyIDs bool
 
 	mu          sync.RWMutex
 	cachedKeys  []jose.JSONWebKey
@@ -271,12 +272,20 @@ func (r *remoteJWKSKeySet) fetchKeys(ctx context.Context) ([]jose.JSONWebKey, er
 		return nil, errors.New("invalid OIDC JWKS")
 	}
 	keys := make([]jose.JSONWebKey, 0, len(rawSet.Keys))
+	seen := map[string]bool{}
 	for _, rawKey := range rawSet.Keys {
 		var meta struct {
 			Alg string `json:"alg"`
+			ID  string `json:"kid"`
 		}
 		if err := josejson.Unmarshal(rawKey, &meta); err != nil {
 			return nil, errors.New("invalid OIDC JWK")
+		}
+		if r.uniqueKeyIDs && meta.ID != "" {
+			if seen[meta.ID] {
+				return nil, errors.New("ambiguous OIDC key ID")
+			}
+			seen[meta.ID] = true
 		}
 		if meta.Alg != "" && !r.allowsAlg(meta.Alg) {
 			continue

@@ -115,7 +115,7 @@ Out of scope: an attacker who already runs code in the container or holds both t
 Receiving uses the current frozen mailbox assignment (`backend/internal/sso/native_sender_blocks.go`)
 and commits suppressed obligations and daily counts together (`backend/internal/ingress/mail_blocks.go`).
 A personal match adds no mailbox payload or key grant; continuous Worker policy never carries these lists.
-No customer org route is granted by the staff role or an org header.
+Hosted org list access additionally requires a one-minute, holder-only KyIdentity grant for the same subject, org and served cell. Adds and removals also require exact-action KySignOn step-up. A staff role or org header cannot substitute (`backend/internal/api/org_mail_blocks.go`). The durable spend and audit commit with a successful operation (`backend/internal/ingress/org_mail_blocks.go`); pre-start and pre-restore approvals are rejected after failover.
 
 ## Secure design principles applied
 
@@ -170,6 +170,7 @@ No customer org route is granted by the staff role or an org header.
 | Prompt injection through mail | Agents cannot send, delete or move mail to Trash; encrypted mail reaches them as metadata only; the README warns before granting write access | `backend/internal/api/mcp*.go`, [README](../README.md#connect-an-ai-agent) |
 | Secrets in logs | A field allowlist, a redaction pass (fuzzed in CI) and a source-harvesting test of every log key | [LOGGING.md](../LOGGING.md), `backend/internal/redaction`, `backend/internal/api/log_privacy_test.go` |
 | Vulnerable dependencies | Dependabot for Go, npm, Actions and base images; `govulncheck` and `npm audit --omit=dev --audit-level=low` in CI | `.github/dependabot.yml`, `.github/workflows/ci.yml` |
+| Hosted receive exposes plaintext or reflects a forged sender | The receiver sorts original MIME only in memory, stores a result beside the sealed copy, and requires a valid From-aligned DKIM signature before granting a reply. The leased importer queues only after the receipt and current send admission; it never copies the original subject or body to the reply. | `backend/internal/app/receiving_verdicts.go`, `backend/internal/processor/hosted_receipt.go`, `TestHostedPresealVerdicts` |
 | Unauthorized automatic forwarding | Hosted and unqualified installs do not dispatch; the dedicated worker needs pre-DATA consent, a final clean verdict and a current authority check at durable begin. A no-copy original is sealed to its owner, and an ambiguous SMTP result keeps it. Redirects require whole-ruleset consent and always keep a copy. Backups discard pending outbound bytes and restored rules cannot re-arm. Feedback needs an authenticated relay and matches only the recorded attempt. | [Forwarding policy and relay qualification](FORWARDING.md); `backend/internal/app/forwarding.go`, `backend/internal/ingress/forward_attempt.go` |
 | Supply-chain tampering | Actions pinned by commit and checked by CI; base images pinned by digest; release images attested and built only from a commit that passed CI; the server binary rebuilds to the same bytes | [VERIFYING-RELEASES.md](VERIFYING-RELEASES.md) |
 

@@ -39,8 +39,13 @@ render() {
 render
 mv "$receiver_config_tmp" "$CONFIG_DIR/receiving.conf"
 trap - EXIT HUP INT TERM
+# The hosted proxy may splice both directions, using up to six descriptors per session.
 # shellcheck disable=SC3045 # the image's /bin/sh is dash, which supports -n
-ulimit -n 256
+if [ -n "${KYPOST_RECEIVING_REMOTE:-}" ]; then
+    ulimit -n 1024
+else
+    ulimit -n 256
+fi
 # The pinned binary's DefaultGODEBUG turns Go's X25519MLKEM768 hybrid off on STARTTLS (its
 # go.mod predates Go 1.24). Turn it back on; classical senders still connect.
 # Append, so an operator GODEBUG (the strong-crypto overlay's fips140=on) still reaches the helpers.
@@ -51,8 +56,19 @@ export GODEBUG="${GODEBUG:+$GODEBUG,}tlsmlkem=1" # pqc-tls:allow: enables the hy
 # Maddy only when the profile changed. A failed fetch keeps the running profile; Maddy
 # exiting exits too, so the container restarts.
 maddy=
-stop() { [ -z "$maddy" ] || { kill "$maddy" 2>/dev/null; wait "$maddy"; }; exit 0; }
-trap stop HUP INT TERM
+proxy=
+stop_children() {
+    for child in "$maddy" "$proxy"; do
+        if [ -n "$child" ]; then
+            kill "$child" 2>/dev/null || true
+            wait "$child" || true
+        fi
+    done
+}
+trap stop_children EXIT
+trap 'exit 0' HUP INT TERM
+kypost-server receiving mx-proxy "${KYPOST_RECEIVING_LISTEN:-0.0.0.0:2525}" 9<&- &
+proxy=$!
 while :; do
     /proc/self/fd/9 --config "$CONFIG_DIR/receiving.conf" run &
     maddy=$!
@@ -60,6 +76,7 @@ while :; do
     while :; do
         sleep 5 &
         wait $! || true
+        kill -0 "$proxy" 2>/dev/null || refuse 'MX proxy exited'
         kill -0 "$maddy" 2>/dev/null || { wait "$maddy" || true; refuse 'Maddy exited'; }
         ticks=$((ticks + 1))
         [ "$ticks" -ge 60 ] || continue
@@ -69,6 +86,7 @@ while :; do
             mv "$receiver_config_tmp" "$CONFIG_DIR/receiving.conf"
             kill "$maddy"
             wait "$maddy" || true
+            maddy=
             break
         fi
         rm -f "$receiver_config_tmp"

@@ -257,7 +257,11 @@ func (s *Store) decisionsPath() string { return filepath.Join(s.baseDir, "decisi
 // process's, which is what the old file lock plus read-refresh-mutate-write
 // dance only approximated.
 func (s *Store) tx(fn func(tx *sql.Tx) error) error {
-	t, err := s.db.Begin()
+	return s.txContext(context.Background(), fn)
+}
+
+func (s *Store) txContext(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	t, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
