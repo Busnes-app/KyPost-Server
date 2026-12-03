@@ -1,6 +1,10 @@
 package processor
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+)
 
 // The attack this whole file exists for: a message body carrying this app's
 // own pairing deep link, which each client registers itself as the system
@@ -228,7 +232,7 @@ func TestScanForAppImpersonationReportsTheDeepLinkWhenSeveralRulesMatch(t *testi
 // The banner names the app from brand.json; the kypost:// scheme it looks for
 // is an identifier and stays, whichever name the lure uses.
 func TestPhishBrandNames(t *testing.T) {
-	if reasonSystemNotice != "impersonates a KyPost system notice" || reasonSensitiveEndpoint != "links to a KyPost pairing or pickup endpoint" {
+	if reasonSystemNotice != "impersonates a "+brand.Name()+" system notice" || reasonSensitiveEndpoint != "links to a "+brand.Name()+" pairing or pickup endpoint" {
 		t.Fatalf("reasons = %q, %q", reasonSystemNotice, reasonSensitiveEndpoint)
 	}
 	for _, name := range []string{"KyPost", "Krotri Mail"} {
