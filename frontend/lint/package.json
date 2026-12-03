@@ -10,6 +10,6 @@
     "typescript-eslint": "8.73.0"
   },
   "overrides": {
-    "minimatch": "11.0.3"
+    "minimatch": "11.0.8"
   }
 }
