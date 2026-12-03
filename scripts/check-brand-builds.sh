@@ -16,7 +16,8 @@ check() { # profile dist title manifest-name manifest-short-name foreign-pattern
   grep -q "<title>$3</title>" "$2/index.html" || { echo "::error::$2/index.html: title is not $3" >&2; exit 1; }
   node -e 'const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (m.name !== process.argv[2] || m.short_name !== process.argv[3]) throw new Error(process.argv[1] + ": " + m.name + " / " + m.short_name)' "$2/manifest.webmanifest" "$4" "$5"
   grep -qF "payload.title : \"$3\";" "$2/sw.js" || { echo "::error::$2/sw.js: notification title is not $3" >&2; exit 1; }
-  if sed 's/\[Encrypted\] Email sent by Krotri Mail//g' "$2"/assets/*.js | grep -q "$6"; then echo "::error::the $1 bundle names $6" >&2; exit 1; fi
+  # grep reads the whole stream: with pipefail, `grep -q` could stop sed early (SIGPIPE) and hide a match.
+  if sed 's/\[Encrypted\] Email sent by Krotri Mail//g' "$2"/assets/*.js | grep -- "$6" >/dev/null; then echo "::error::the $1 bundle names $6" >&2; exit 1; fi
   grep -q "$7" "$2"/assets/*.js || { echo "::error::the $1 bundle never names $3" >&2; exit 1; }
 }
 check ky frontend/dist KyPost KyPost KyPost 'Krotri' 'kypost:{name:.KyPost.'
