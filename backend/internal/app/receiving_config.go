@@ -121,10 +121,30 @@ var hostedMX = map[string]int{
 }
 
 func mxLimit(e config.IntEnv, hosted bool) (int, error) {
-	if v, ok := hostedMX[e.Key]; ok && hosted && strings.TrimSpace(os.Getenv(e.Key)) == "" {
-		return v, nil
+	if !hosted {
+		return e.Get()
 	}
-	return e.Get()
+	minHosted := hostedMX[e.Key]
+	if strings.TrimSpace(os.Getenv(e.Key)) == "" {
+		return minHosted, nil
+	}
+	v, err := e.Get()
+	if err == nil && v < minHosted {
+		err = fmt.Errorf("%s must be at least %d on a hosted MX", e.Key, minHosted)
+	}
+	return v, err
+}
+
+func mxConcurrency(hosted bool) (int, int, error) {
+	global, err := mxLimit(config.ReceivingConcurrency, hosted)
+	if err != nil {
+		return 0, 0, err
+	}
+	peer, err := mxLimit(config.ReceivingIPConcurrency, hosted)
+	if err == nil && hosted && peer > global/2 {
+		err = fmt.Errorf("%s cannot exceed half the hosted MX session limit", config.ReceivingIPConcurrency.Key)
+	}
+	return global, peer, err
 }
 
 // writeReceivingConfig checks the local settings and TLS files, then renders the profile
@@ -132,11 +152,7 @@ func mxLimit(e config.IntEnv, hosted bool) (int, error) {
 func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, routed bool, destinations func(context.Context) ([]string, error), output io.Writer) error {
 	// The hosted profile (an MX host, bindCodes set) serves every org in its cells.
 	hosted := bindCodes != ""
-	concurrency, err := mxLimit(config.ReceivingConcurrency, hosted)
-	if err != nil {
-		return err
-	}
-	ipConcurrency, err := mxLimit(config.ReceivingIPConcurrency, hosted)
+	concurrency, ipConcurrency, err := mxConcurrency(hosted)
 	if err != nil {
 		return err
 	}
@@ -185,9 +201,15 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 		return err
 	}
 	// The hosted profile's bind carries the peer IP for the relay domain's probe budget.
-	bindSource := ""
-	if bindCodes != "" {
+	bindSource, proxy := "", ""
+	endpoint := "tcp://" + address
+	if hosted {
+		if err := checkMXSocketDir(stateDir); err != nil {
+			return err
+		}
 		bindSource = ` "{source_ip}"`
+		endpoint = `"unix://` + mxSocket(stateDir) + `"`
+		proxy = "\n    proxy_protocol"
 	}
 	if routed {
 		spamArgs += ` "{rcpts}"`
@@ -230,7 +252,7 @@ tls file "%s" "%s" {
     protocols tls1.2 tls1.3
 }
 log stderr
-smtp tcp://%s {
+smtp %s {%s
     defer_sender_reject false
     max_message_size 25M
     max_header_size 128K
@@ -251,7 +273,7 @@ smtp tcp://%s {
 %s%s    }
 %s    default_destination { reject }
 }
-%s`, host, stateDir, stateDir, certPath, keyPath, address, concurrency, ipConcurrency, rate, ipRate, bindCheck, bodyCheck, destination, pipeline)
+%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, concurrency, ipConcurrency, rate, ipRate, bindCheck, bodyCheck, destination, pipeline)
 	_, err = io.WriteString(output, config)
 	return err
 }

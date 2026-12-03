@@ -1,0 +1,27 @@
+Subject: Notes for our next meeting
+From: Morgan <morgan@example.test>
+To: lock-fixture@example.test
+Date: Wed, 2 Dec 2026 16:21:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=c79a8c1ee24a4eb52643124b1ab6345d00cbe8df49fb3dab3f240878c06d
+
+--c79a8c1ee24a4eb52643124b1ab6345d00cbe8df49fb3dab3f240878c06d
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--c79a8c1ee24a4eb52643124b1ab6345d00cbe8df49fb3dab3f240878c06d
+Content-Disposition: inline; filename="encrypted.asc"
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+wV4DsgOS2JeBt4MSAQdA3+ZlNKsfGDN7w3WxH0lwpTxEevCToLXsGR0WGJTbaE0w
+63nRJbtFWPRw2+sTVW7KO9AOnoU6ABxb4MawiQ26VDWKIuNvTYlUKrZpSnn+N4mY
+0qIBmEkGcW4PJo3JYPldOsnClIXRQTQLAPOVLrcGRHAAzlB7r0iQrO0O2Ojeifj3
+hEMvxwQJ+zPP5Vf/61Hi4KZijJ6EdB/5cAsP0DUak7dbU/81b3h7gV3zqf5PmRo6
+5dxY8qMrZFBXTmlj/ATftPFfwZNkUkpyqWClci62OtMlag8TVjcIN71wdc/pByem
+ZAajEARkuEVTrF7w5hzsqZx/JZU=
+=1bO7
+-----END PGP MESSAGE-----
+--c79a8c1ee24a4eb52643124b1ab6345d00cbe8df49fb3dab3f240878c06d--

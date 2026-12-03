@@ -34,7 +34,7 @@ var orgGates = []string{"orgAdmit", "peerOrgAdmit", "sameOrgPeople", "addressOne
 // authSources return the caller's own AuthContext; ownIDSources return, first, the ID of
 // the account whose credential the request presented.
 var (
-	authSources  = []string{"authFromContext", "authContextFromContext", "currentUser", "resolveMailAuthContext", "agentTokenOwner", "userAndStore"}
+	authSources  = []string{"authFromContext", "authContextFromContext", "currentUser", "resolveMailAuthContext", "agentTokenOwner", "userAndStore", "orgBlockSession"}
 	ownIDSources = []string{"deviceAuthFromRequest", "deviceAuthSnapshot"}
 )
 

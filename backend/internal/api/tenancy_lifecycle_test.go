@@ -433,6 +433,74 @@ func TestStaffKeepTheConsoleWithThePollerFailing(t *testing.T) {
 	}
 }
 
+func listedWithSendEntitlements(id string, revision int64, quotas string, hourly, daily int) suitedir.Org {
+	o := listed(id, "active", revision, quotas)
+	o.MemberSendPerHour, o.MemberRecipientsPerDay = hourly, daily
+	return o
+}
+
+func TestPolledMemberSendEntitlements(t *testing.T) {
+	t.Setenv(config.SendMessagesPerHour.Key, "")
+	t.Setenv(config.SendRecipientsPerDay.Key, "")
+	fx, _ := newOrgFixture(t)
+	srv := fx.srv
+	idp := newOrgsIdP(t)
+	pointAtOrgs(t, srv, idp, "suite-secret")
+	ctx, now := t.Context(), time.Now()
+	const editable = `{"memberSendPerHour":500,"memberRecipientsPerDay":5000,"recipientsPerDay":2000}`
+	plan := func(org string, revision int64, hourly, daily int) suitedir.Org {
+		return listedWithSendEntitlements(org, revision, editable, hourly, daily)
+	}
+	poll := func(orgs ...suitedir.Org) {
+		t.Helper()
+		idp.set(0, orgs...)
+		if err := srv.pollOrgs(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seq := 0
+	charge := func(m orgMember, recipients int, want error) {
+		t.Helper()
+		seq++
+		_, err := srv.chargeSend(ctx, strconv.Itoa(seq), m.ID, make([]string, recipients), now)
+		if !errors.Is(err, want) {
+			t.Fatalf("send %d with %d recipients: got %v, want %v", seq, recipients, err, want)
+		}
+	}
+
+	poll(plan(orgA, 10, 0, 0), plan(orgB, 11, 20, 100))
+	for range 20 {
+		charge(fx.a, 1, nil)
+	}
+	charge(fx.a, 1, state.ErrSendQuota)
+	charge(fx.other, 100, nil)
+	charge(fx.other, 1, state.ErrSendQuota)
+	charge(fx.b, 100, nil)
+	charge(fx.b, 1, state.ErrSendQuota)
+
+	poll(plan(orgA, 12, 60, 1000))
+	charge(fx.a, 1, nil)
+	// An old poller can update the org revision without writing the entitlement columns.
+	if _, err := srv.tenancy.ExecContext(ctx, `UPDATE orgs SET revision=13 WHERE id=?`, orgA); err != nil {
+		t.Fatal(err)
+	}
+	charge(fx.a, 1, state.ErrSendQuota)
+	poll(plan(orgA, 13, 20, 100))
+	charge(fx.a, 1, state.ErrSendQuota)
+	poll(plan(orgA, 14, 60, 1000))
+	for range 39 {
+		charge(fx.a, 1, nil)
+	}
+	charge(fx.a, 1, state.ErrSendQuota)
+	charge(fx.other, 500, nil)
+	charge(fx.other, 400, nil)
+	charge(fx.other, 1, state.ErrSendQuota)
+	charge(fx.b, 1, state.ErrSendQuota)
+
+	poll(plan(orgB, 15, -1, 1000))
+	charge(fx.b, 1, state.ErrSendQuota)
+}
+
 // Each quota from quotas_json: the org send caps (summed over members, refusing without
 // charging), the mailboxes cap, and the parse rules. A lowered quota keeps what exists.
 func TestOrgQuotas(t *testing.T) {
@@ -444,7 +512,9 @@ func TestOrgQuotas(t *testing.T) {
 		return err
 	}
 
-	setOrg(t, db, orgA, "active", true, `{"sendPerHour":2}`)
+	if err := tenancy.ApplyOrg(ctx, db, listedWithSendEntitlements(orgA, 10, `{"sendPerHour":2}`, 60, 1000), now); err != nil {
+		t.Fatal(err)
+	}
 	if err := charge(fx.a, "q1", 1); err != nil {
 		t.Fatal(err)
 	}

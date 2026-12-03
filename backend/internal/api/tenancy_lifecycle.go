@@ -153,29 +153,40 @@ func (s *Server) applyOrgs(ctx context.Context, orgs []suitedir.Org, now time.Ti
 		}
 	}
 	for _, o := range orgs {
-		old, err := tenancy.LookupOrg(ctx, s.tenancy, o.ID)
-		if err != nil {
-			return err
-		}
-		// An org of another cell is never cached (C5), so every way in answers it as an org
-		// the cache does not hold; a cached one stops like a suspension. Staff are in every cell.
-		if o.ID != s.staffOrg && !slices.Contains(s.cells, o.HomeRegion) {
-			stopped := o
-			stopped.Status = suitedir.OrgSuspended
-			if old.Known {
-				err = s.revokeIfStopping(ctx, old, stopped)
-			}
-			if err == nil {
-				err = tenancy.ApplyForeignOrg(ctx, s.tenancy, o)
-			}
-		} else if err = s.revokeIfStopping(ctx, old, o); err == nil {
-			err = tenancy.ApplyOrg(ctx, s.tenancy, o, now)
+		apply := func(ctx context.Context) error { return s.applyOrg(ctx, o, now) }
+		var err error
+		if s.orgBlockRoutesEnabled() {
+			err = s.withAccountOrgFence(ctx, o.ID, false, apply)
+		} else {
+			err = apply(ctx)
 		}
 		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Server) applyOrg(ctx context.Context, o suitedir.Org, now time.Time) error {
+	old, err := tenancy.LookupOrg(ctx, s.tenancy, o.ID)
+	if err != nil {
+		return err
+	}
+	// A cached org that belongs to another cell now stops like a suspension.
+	if o.ID != s.staffOrg && !slices.Contains(s.cells, o.HomeRegion) {
+		stopped := o
+		stopped.Status = suitedir.OrgSuspended
+		if old.Known {
+			if err := s.revokeIfStopping(ctx, old, stopped); err != nil {
+				return err
+			}
+		}
+		return tenancy.ApplyForeignOrg(ctx, s.tenancy, o)
+	}
+	if err := s.revokeIfStopping(ctx, old, o); err != nil {
+		return err
+	}
+	return tenancy.ApplyOrg(ctx, s.tenancy, o, now)
 }
 
 // revokeIfStopping revokes every session of next's members when next stops an org that

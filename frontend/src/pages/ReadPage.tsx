@@ -5,6 +5,7 @@ import { escapeHtmlText, processEmailHtml, resolveBodyMode } from "../lib/emailH
 import { EmailBodyFrame, FRAME_SANDBOX } from "./read/EmailBodyFrame";
 import { DecryptedAttachments, inlineImageMap } from "./read/DecryptedAttachments";
 import { EncryptionCell } from "./read/EncryptionCell";
+import { MessageProtectionDetails } from "./read/MessageProtectionDetails";
 import { SignatureBadge } from "./read/SignatureBadge";
 import { OtpCard } from "./read/OtpCard";
 import { InviteCard } from "./read/InviteCard";
@@ -320,8 +321,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             attachments: result.attachments,
             attachmentsOmitted: result.attachmentsOmitted,
             subject: result.protectedHeaders.subject,
-            quantumSafe: result.quantumSafe,
-            classicalRecipients: result.protectedHeaders.classicalRecipients
+            protection: result.protection
           }
         }));
       } catch (e) {
@@ -2252,8 +2252,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                   return null;
                 }
                 return (
-                  <p style={{ margin: 0 }}>
-                    {selected.pgpEncrypted ? (
+                  <div>
+                    {selected.pgpEncrypted && !decryptFailed && local?.protection ? (
+                      <MessageProtectionDetails key={selected.messageId} protection={local.protection} />
+                    ) : null}
+                    {selected.pgpEncrypted && (!local?.protection || decryptFailed) ? (
                       <span className="ky-status" data-ky-status={decryptingNow ? undefined : decryptFailed ? "danger" : "success"}>
                         {decryptingNow
                           ? "PGP: decrypting…"
@@ -2261,9 +2264,6 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                             ? "PGP: could not decrypt"
                             : "PGP: encrypted"}
                       </span>
-                    ) : null}
-                    {((local && !local.error && (local.quantumSafe === false || local.classicalRecipients)) || (!selected.pgpEncrypted && selected.pgpSigned)) ? (
-                      <span className="ky-status" data-ky-status="warning">Not quantum-safe{local?.classicalRecipients ? `: delivery to ${local.classicalRecipients}` : selected.pgpEncrypted ? ": classical encryption" : ": unencrypted message"}</span>
                     ) : null}
                     {/*
                       Suppressed while an encrypted message is still closed:
@@ -2306,7 +2306,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                         Unlock to read
                       </button>
                     ) : null}
-                  </p>
+                  </div>
                 );
               })()}
               <div className="email-reader-facts email-reader-from">

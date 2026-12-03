@@ -59,12 +59,15 @@ func TestEdgeSealMultiAccept(t *testing.T) {
 	}
 	var failing atomic.Bool
 	// Installed before the fixture, so it is this seal and not testOrgKeys' no-op.
-	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, owner mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+	t.Cleanup(mailbox.InstallSeal(func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		if failing.Load() {
 			return nil, nil, nil, errors.New("owner unreadable")
 		}
 		if owner.Subject != "one" {
 			return raw, nil, func() {}, nil // no usable key
+		}
+		if !mailbox.IsArrivalSeal(ctx) {
+			t.Error("hosted edge did not identify the arrival seal")
 		}
 		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
 		return sealed, nil, func() {}, err

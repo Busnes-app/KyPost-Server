@@ -1,11 +1,10 @@
 # Hosted receiving profile, MX host side (multi-tenant only). Its own project, alone on a
-# small host that holds no mail: no data volume, no database, no Rspamd (which runs beside
+# dedicated MX host that holds no mail: no data volume, no database, no Rspamd (which runs beside
 # each receiving server, docker-compose.hosted.yml). Pinned Maddy answers SMTP and forwards
 # each bind and accept over pinned TLS to the replicas; it answers 250 only after a replica
 # committed the message. Operator guide: docs/RECEIVING_SETUP.md, "Hosted receiving tier".
 #
-# NOT STARTABLE YET: release replicas refuse KYPOST_TENANCY=multi (tenancy design, "The
-# hosted launch gate"), so every bind is answered 451 until then.
+# Use a qualified hosted replica build. Public release images do not serve multi tenants.
 #
 # KYPOST_MX_DIR holds, owner-only (0600, owned by uid 1000): mx.key from
 # `kypost-server receiving gateway keygen`, and remote.json naming it as
@@ -16,7 +15,7 @@ services:
   mx:
     image: ${KYPOST_IMAGE:-ghcr.io/busnes-app/kypost-server}:${KYPOST_VERSION:-stable}
     user: "1000:1000"
-    # A real PID 1 forwards SIGTERM to the start script, which stops Maddy.
+    # A real PID 1 forwards SIGTERM to the start script, which stops the proxy and Maddy.
     init: true
     entrypoint: ["/bin/sh", "/opt/kypost/scripts/start-receiving.sh"]
     environment:
@@ -59,13 +58,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     # The hosted MX profile defaults to 64 sessions (KyPost H7), each with an accept helper.
     pids_limit: 1024
-    # Measured with the pinned Maddy and helper at 4 transactions, 25 MiB each: Maddy peaks at
-    # 236 MiB and each accept helper at 78 MiB, about 550 MiB with the tmpfs. Scaled to the
-    # hosted profile's 64 sessions (about 25 MiB of buffer plus one helper each) that is about
-    # 6.5 GiB: an estimate, not yet measured. Out of memory before 250 is a dropped session,
-    # and the sender retries.
-    mem_limit: 7g
-    memswap_limit: 7g
+    # Allow room for concurrent near-limit messages, not only small-message throughput.
+    # Sizing evidence and limits: docs/RECEIVING_SETUP.md, "Hosted MX sizing".
+    mem_limit: 14g
+    memswap_limit: 14g
     restart: unless-stopped
     # Maddy's read and write timeouts are 30s each.
     stop_grace_period: 45s

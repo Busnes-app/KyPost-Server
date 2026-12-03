@@ -89,7 +89,7 @@ jobs:
           tar --zstd -xf "$receiver/maddy.tar.zst" -C "$receiver" ./maddy-0.9.5-x86_64-linux-musl/maddy
           MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
             go test -race -count=1 -timeout=5m ./internal/app \
-              -run '^TestNativeReceivingMaddyRuntime/(direct|configured-limits)$'
+              -run '^(TestNativeReceivingMaddyRuntime|TestHostedMXWire)$/^(direct|configured-limits|complete|peer-share|data|session)$'
           MADDY_PROOF_BINARY="$receiver/maddy-0.9.5-x86_64-linux-musl/maddy" \
             go test -p 2 -race -count=1 -timeout=5m ./internal/app \
               -run '^TestCrossCellMaddyOutage$'

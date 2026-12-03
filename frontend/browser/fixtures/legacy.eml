@@ -1,0 +1,36 @@
+From: Casey <casey@example.test>
+To: lock-fixture@example.test
+Subject: [Encrypted] Email sent by Krotri Mail
+Date: Wed, 2 Dec 2026 16:21:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=f7509d5ab648b52e07f04d8c4603dcc5beff98a3a08fad0510de78bddb80
+
+--f7509d5ab648b52e07f04d8c4603dcc5beff98a3a08fad0510de78bddb80
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--f7509d5ab648b52e07f04d8c4603dcc5beff98a3a08fad0510de78bddb80
+Content-Disposition: inline; filename="encrypted.asc"
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+wV4DsgOS2JeBt4MSAQdABtBGW9S8hN/nO1AU+VYzmsJv+w1fuXQpM+CrHfebDlkw
+T49hVAIwdV96r5GpIJF48FRmm37kQoETMRKcMuin0OhZI5TOdEPzh6AenedCvb+n
+0ukBczvxyFiHTjXpp7CTuGOXEH4/jCjni84Ns8BW+ePOJAUR8WinguLTLsAaNIWT
+XjTfRVAkmZ2LTWSDoTkw2R/NgOFdQfq9lNbcQpevMsgciE5KrhY4lF38XMIL0nfg
+Vs/brhkiy/UN2cFSKys03vYpqdIYum9rkh+feCrop7REqI9vA9Fs1wVUI07tN3NZ
+WY1CqPagmOeVSLDb7ItuSe0yl9dDyXeOECPrVBqb3uZlDZI3UneCuMRwJGpl0olc
+Ewrwhmq7cyJU8vjPnJqA+USyl/G1VFtCqESieAsEFWsRzgKjNfzk2bQXCW382dXg
+YypaZeRNtMFqvd/pbAO/5p0jR7EadYX8QaogTQSx6Yu7i+y31Yp8fvgxNJWDggga
+FlRh4Bc7Un857EnGUeiU4VqS78W6yvzxeMyq3YmkPcMLArVWJIEEB9jSrEZBlYfk
+F2WMlUWIaOvirtc25jIbZIKnsckZGF2xkIXs6b7qw6VgOShfcvBWl0ZvJ0qnwgZp
+ucsCvHkob3FpUBc3HEedS4jKzbLafMZodU1fEGNujZZNmLUc2ixmQbW1IHRgXahO
+TRSv4xIW5RcpI9Uxd3JQCijfgop9czzmmnjxNGqIPC8kr5XKvnuPfDxRBkJ+Vr5f
+C60iT+0Ibh4nukhmjhDDSDt1bmlnz2KmMB3ltaMWBImetWFedumoKAkfBIRqRjM2
+XfamCftJ56NNlrU1+KbKwdXc0MPPag9B6XmlCL6V3Nprv1aHpx+PqQlaFyJDbF9P
+7hDjcLL5gx4BEN+HsyiKrD8NQRCfGVpTJTm6RYsDj53LJ79N
+=Ef18
+-----END PGP MESSAGE-----
+--f7509d5ab648b52e07f04d8c4603dcc5beff98a3a08fad0510de78bddb80--

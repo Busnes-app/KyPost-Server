@@ -111,11 +111,9 @@ role does not grant it.
 Every plan sells all seven apps (email, contacts, calendar, tasks, notes, drive, messages), so
 KyPost is in every one.
 
-- **KyPost is plan-blind.** The suite directory gives KyPost an org's `id`, `status`, `revision`,
-  `enabled` and its own opaque `quotas` only (ky-primitives `suitedir/client.go:185-191` at the
-  `backend/go.mod` pin). KyPost never sees a plan, an org kind or a seat count, and no rule in this
-  note branches on one. Each rule is about one account, one mailbox or the whole org. What a plan
-  allows reaches KyPost only as `quotas_json` (Abuse limits per org).
+- **KyPost is plan-blind.** KyIdentity publishes numeric entitlements, not a plan name, org
+  kind or seat count. The KyPost-scoped suite directory supplies the per-member sending limits
+  as top-level fields, separate from the editable `quotas` object and the storage pool.
 - **Storage is one pool per org, held by KyIdentity** (owner decision, 2026-11-23, required for
   launch). The number a customer buys is shared by every member and every app. KyPost checks the
   pool before a write that adds bytes and reports its own usage ("Quotas"). It still sees no plan:
@@ -614,17 +612,14 @@ this update chooses no new tier, quota, UI or external integration contract.
 
 ### Abuse limits per org
 
-Every limit an org can be sold, except the storage pool (KyIdentity's, "Quotas"), is a key in
-that org's KyPost `quotas_json` (T `org_apps`), so a
-plan, or one org, can be given any value without a code change. Today's per-user and install-wide
-limits stay: they are the only limits in single-tenant mode (self-hosted and Enterprise), and in
-multi mode they remain the per-account and per-mailbox layer under the org caps and the default
-when a key is missing. Lines are at `origin/main` `e46f01c2`.
+Org-wide caps come from the app's `quotas_json` (T `org_apps`). The separate per-member send
+entitlements and the storage pool come from top-level org feed fields owned by KyIdentity.
+Single-tenant (self-hosted and Enterprise) per-user and install-wide limits stay unchanged.
 
-| Limit | Today, and where it stays | Per-org keys in `quotas_json` | A missing key |
+| Limit | Single mode | Hosted entitlement or `quotas_json` key | A missing key |
 |---|---|---|---|
-| Sending, per account | 60 messages an hour and 1000 recipients a day, install-wide (`config/config.go:573`), with an optional per-account override (`users.User.SendQuota`, `users/users.go:65-66`; `sendQuotaFor`, `api/send_quota.go:26`). Kept in both modes. | `memberSendPerHour`, `memberRecipientsPerDay`: the per-account limit for that org's members, in place of the install default. A per-account override set by staff still wins. Not built (the hosted launch gate). | The install default |
-| Sending, whole org | None | `sendPerHour`, `recipientsPerDay`, summed from `send_ledger` through `user_orgs` (built in PR 5, `chargeOrgSend`, `api/tenancy_lifecycle.go:173`) | No org cap (`:179-181`) |
+| Sending, per account | Single mode: 60 messages/hour and 1,000 recipients/day by default; a valid per-account override still wins. | `memberSendPerHour`, `memberRecipientsPerDay`: KyIdentity derives 60/1,000 for Business and 20/100 otherwise. KyPost caps them at 60/1,000; env limits and a staff account override can only lower them. | 20/hour or 100/day for the missing key |
+| Sending, whole org | None | `sendPerHour`, `recipientsPerDay`, summed from `send_ledger` through `user_orgs` in the same admission as the account check. | 200/hour or 1,000/day for the missing key; no shared cap for the staff org |
 | Masked creation | Per user, 100 live and 20 a day (`api/masked_addresses.go:31-37`). Kept as the single-tenant limit and the hosted default. | M D7: `maskedPerUser`, `maskedPerDay`, `maskedPerOrg`, plus M's platform-wide circuit breaker. Not built (the hosted launch gate). | 100 and 20 per user; no org cap |
 | Mailbox storage | Per mailbox, the install's `KYPOST_MAILBOX_QUOTA_BYTES`, 256 MiB to 1 TiB (`config/native_mail.go:33-52`). Kept, and in multi mode it is the **ceiling**: receiving checks the mailbox's own limit first (`a.Limits`, `app/receiving.go:82`), then the org's (`:85`). That `a.Limits` always carries the install quota, which `app/app.go:159-163` reads at start, is unverified. | **The org's storage pool, from KyIdentity** (owner decision of 2026-11-23 on storage, "Quotas"): the number the customer buys. Under it, two optional safety keys stay: `mailboxBytes` per mailbox and `storageBytes`, KyPost's own share across the org, counting mail held for import (built in PR 5, `orgRoom`, `app/receiving.go:98`). Billing does not set them for a plan. No org value can raise a mailbox past the install's. That ceiling bounds one mailbox, not the pool, so a hosted install sets `KYPOST_MAILBOX_QUOTA_BYTES` to the largest single mailbox it allows, at most 1 TiB. A larger pool (Business from about 35 seats at 30 GB each) stays usable across the team's mailboxes, but no one mailbox grows past the ceiling. That is a per-mailbox safety limit the plan terms must state. | The pool has its own default ("Quotas"). A missing safety key: the install quota only. |
 | Extra mailboxes | Administrator's choice | `mailboxes` (built in PR 5, `orgMailboxRoom`, `api/tenancy_lifecycle.go:220`) | No cap |
@@ -633,11 +628,10 @@ when a key is missing. Lines are at `origin/main` `e46f01c2`.
 | Inbound connections | Maddy per IP and install-wide (`app/receiving_config.go:184-189`) | None. Recipients are per address, not per org, and M adds a refused-recipient budget per source. | — |
 | Sender blocks | Install-wide, manual and automatic (`ingress/blocks.go:22-23`, `ingress/autoblocks.go:36-57`) | None. Platform-wide, staff only, no per-org blocks in v1 (no customer administrators). | — |
 
-The quota names are proposals for KyIdentity's opaque `quotas_json` (T "Entitlements"). The
-billing service sets them per plan, and staff may set them for one org. Parsing is PR 5's
-(`parseQuotas`, `tenancy/orgs.go:111`): a known key that is not a whole non-negative number reads as
-0, which refuses new mail and creations, never existing data. The hosted launch gate adds the new keys to
-`tenancy.Quotas` (`tenancy/orgs.go:33-38`) with the same rule.
+KyIdentity derives the two per-member send keys from the org's plan in its KyPost-scoped
+feed; billing or staff cannot raise them by setting `quotas_json`. Other org caps remain
+separate. KyPost's quota parser treats a known key that is not a whole non-negative number
+as 0, which refuses new mail and creations, never existing data.
 
 **Storage is pooled in every plan** (owner decision, 2026-11-23; this answers open question 13).
 The pool is KyIdentity's, not a KyPost `quotas_json` key ("Quotas"). A per-member allowance

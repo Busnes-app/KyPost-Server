@@ -4,14 +4,18 @@ import { useAuth } from "../../auth";
 import { MailBlockDialog } from "../../components/MailBlockDialog";
 import { visible } from "../../lib/visibleText";
 import { ACCOUNT_NAME } from "../../brand";
+import { OrgBlockedSenders } from "./OrgBlockedSenders";
 
 type List = { state: "loading" | "unavailable" | "error" } | { state: "ready"; data: MailBlocks };
 
 export function BlockedSenders() {
-  const { authenticated, userId, ssoSession, hasPassword } = useAuth();
+  const { authenticated, userId, ssoSession, hasPassword, orgSenderBlocks } = useAuth();
   if (!authenticated || !userId) return null;
   const session = { userId, kySignOn: ssoSession === true, hasPassword: hasPassword !== false };
-  return <SenderBlockSettings key={JSON.stringify(session)} session={session} />;
+  return <>
+    <SenderBlockSettings key={JSON.stringify(session)} session={session} />
+    {orgSenderBlocks === true && session.kySignOn && <OrgBlockedSenders key={userId} session={session} />}
+  </>;
 }
 
 function SenderBlockSettings({ session }: { session: MailBlockSession }) {

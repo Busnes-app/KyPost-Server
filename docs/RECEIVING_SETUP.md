@@ -574,8 +574,8 @@ retry, so nothing is lost.
 
 ### Compose profile
 
-Two files, both rendered by `scripts/check-replicas-compose.py` and neither startable until
-multi mode is (tenancy design, "The hosted launch gate"):
+Two files, both checked by `scripts/check-replicas-compose.py`. Use a qualified
+hosted build on the replicas; public release images refuse multi mode:
 
 - **Replica host:** add `docker-compose.hosted.yml` after `docker-compose.yml` and
   `docker-compose.replicas.yml`. It runs two receiving servers (`receiving-a`, `receiving-b`),
@@ -592,11 +592,41 @@ multi mode is (tenancy design, "The hosted launch gate"):
   `mx.key` (step 2) and `remote.json` naming `/kypost/mx/mx.key`, both `0600` and owned by uid
   1000. The host keeps Maddy's state and its profile in memory only. `start-receiving.sh`
   fetches the profile from a replica at start and every 5 minutes, and restarts Maddy only when
-  it changed. A failed fetch keeps the running profile. If Maddy exits, the container restarts.
-  The container is capped at 768 MiB with no swap, measured for the default 4 transactions of
-  25 MiB. If you raise `KYPOST_RECEIVING_CONCURRENCY`, raise `mem_limit` and `memswap_limit` by
-  about 140 MiB per extra transaction. Run two MX hosts per cell, at equal MX preference
+  it changed. A failed fetch keeps the running profile. Either child exiting restarts the
+  container. Only the TCP proxy publishes a port; Maddy accepts PROXY headers on an
+  owner-only Unix socket. STARTTLS is between the SMTP client and the same pinned Maddy
+  binary, and the proxy supplies the socket peer address. Keep the state directory private.
+  Run two MX hosts per cell, at equal MX preference
   ([per-cell design](superpowers/specs/2026-11-28-receiving-worker-cells-design.md)).
+
+### Hosted MX sizing
+
+Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**
+container limit. The profile allows 64 simultaneous TCP sessions including before
+`MAIL`, and eight per IPv4 address or IPv6 /64 by default. Explicit limits below
+64/8 sessions or 6,000/600 transactions per minute (global/peer) are refused. A
+peer can never be configured for more than half the TCP sessions. Excess TCP
+connections close without an SMTP acceptance; senders retry. The TCP cap is not
+tenant-aware before `RCPT`. The receiving buffer caps each org's staged records
+at bind, and PostgreSQL charges bind and mailbox import work to the resolved org.
+
+A connection lasts at most **120 seconds** from TCP accept, including STARTTLS,
+all transactions, and BDAT chunks. The pinned receiver also has an absolute
+**30-second read budget from the `DATA` command** for the body; receiving more
+bytes does not reset it. An incomplete body does not get `250`. If the final
+reply is lost after a replica committed, existing SMTP retry semantics apply.
+
+Local sizing on 2026-12-02 used Maddy 0.9.5, the Go 1.27.4 release-style
+proxy and helpers, and a disposable loopback hybrid-TLS replica stub that
+acknowledged complete messages after a 200 ms delay. Peak aggregate process RSS
+was **4,916 MiB** over 55 seconds at 64 × 2 MiB (5,760/5,760 accepted) and
+**2,981 MiB** over 39 seconds at 16 × 24 MiB (720/720 accepted). The proxy peaked
+at **33 MiB** (rounded up). RSS sums include shared pages and exclude kernel
+socket memory. The near-limit run scales to about 11.6 GiB at 64 if RSS grows
+linearly; 14 GiB allows about 20% headroom, but all 64 sending near-limit
+messages together and real cross-cell latency are **unproven**. Qualify peak
+cgroup memory and SMTP deferrals
+with representative traffic before raising admission limits. No live cell was used.
 
 ## Verify and roll back
 

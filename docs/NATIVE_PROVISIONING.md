@@ -1185,11 +1185,38 @@ and another block or spam rule may still apply. A quarantine release rechecks th
 blocks rather than bypassing them. If a sealed item lacks the original headers needed to rule
 out a match, release stays deferred rather than decrypting the body to inspect it.
 
-Customer org block management is not exposed until there is current signed KyIdentity customer
-org-admin authority. There is no staff access to a member's list or counts. Forwarding is not enabled
-by this feature. Backups of the receiving store include the current list and retained counts. Upgrade all
-receiving writers together: older builds do not enforce these lists and cannot reconcile the new settled
-RCPT replay metadata. A Cloudflare provider backup is outside KyPost's deletion boundary.
+There is no staff access to a member's list or counts. Forwarding is not enabled by this feature.
+Backups of the receiving store include the current list and retained counts. Upgrade all receiving writers
+before enabling a block-management path they don't enforce. A Cloudflare provider backup is outside
+KyPost's deletion boundary.
+
+### Hosted organization sender blocks
+
+When the customer portal integration is enabled, **Settings → Mail → Blocked senders** also has an
+**Organization blocked senders** section. The verified account holder can list, add or remove up to 2,000
+exact-address or exact-domain blocks. Start the action in Mail, approve it in the customer portal, then
+return to the same Mail session and finish. Adds and removals also require fresh KySignOn confirmation of
+that specific action. A platform administrator or regular org member session alone cannot list or change
+org blocks. There are no allow overrides. An org match silently settles both personal and shared mailbox
+deliveries in that org, without filing a copy or bouncing the message. The native SMTP and continuous
+Cloudflare pickup paths apply the list before payload persistence in KyPost. It does not cover external IMAP
+or the one-message Cloudflare pilot.
+
+**Portal integration.** Leave `KYPOST_ORG_BLOCKS_PORTAL_URL` unset until this flow is qualified. Set it to the
+fixed HTTPS approval page on every hosted API replica, and accept it as a shared replica-config change.
+The page receives `request` and `mail_origin` in its URL fragment. Remove the fragment from browser history,
+resolve `mail_origin` only through a server-owned allowlist of Mail deployments, and require an explicit,
+CSRF-protected approval by the holder signed into the customer portal with KyIdentity. Use the holder's
+portal access token and a separate `kypost:org_blocks` platform token to request a fresh KyIdentity grant
+from `POST /platform/v1/orgs/{id}/kypost/org-blocks-grant`. The portal backend immediately calls
+`POST /api/org/mail/blocks/approve` on the allowed Mail deployment with `{ "request": "…" }` and
+`Authorization: Bearer <grant>` (no browser cookie or Origin). On `204` tell the holder to return to Mail and
+finish. Never put the portal access token, platform token or grant in the browser, a URL or a log. The
+request ID is not authority. KyPost requires the same issuer, subject, org, home cell and original live Mail
+session, and consumes the grant atomically with the result and mutation audit. Retry a failed or expired
+operation from Mail to get a new request and grant. Restart all API replicas after lossy database promotion;
+pending requests issued before startup or restore completion are refused. Removing the portal URL closes
+management but keeps existing blocks in effect.
 
 ### Sender blocks
 

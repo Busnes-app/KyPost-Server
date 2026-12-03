@@ -29,11 +29,30 @@ func (s *Store) PendingGateways(ctx context.Context) ([]string, error) {
 	return s.strings(ctx, "SELECT DISTINCT gateway FROM deliveries WHERE state='pending' ORDER BY gateway")
 }
 
-// PendingMailboxes lists every mailbox bound to a pending delivery.
-// ponytail: scans bindings, unindexed by mailbox and bounded by the record limit (RX open
-// question 4).
-func (s *Store) PendingMailboxes(ctx context.Context) ([]string, error) {
-	return s.strings(ctx, "SELECT DISTINCT b.mailbox FROM bindings b JOIN deliveries d ON d.gateway=b.gateway AND d.id=b.id WHERE d.state='pending' ORDER BY b.mailbox")
+// PendingMailbox is a pending mailbox and its org as frozen at bind.
+type PendingMailbox struct{ Mailbox, Org string }
+
+// PendingMailboxes lists mailboxes bound to pending deliveries. A retired mailbox
+// keeps its org until its last binding is cleared. An unattributed mailbox is not
+// eligible for hosted import.
+func (s *Store) PendingMailboxes(ctx context.Context) ([]PendingMailbox, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT b.mailbox, COALESCE(h.org,'')
+		FROM bindings b JOIN deliveries d ON d.gateway=b.gateway AND d.id=b.id
+		LEFT JOIN delivery_orgs h ON h.gateway=b.gateway AND h.id=b.id AND h.mailbox=b.mailbox
+		WHERE d.state='pending' ORDER BY b.mailbox`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []PendingMailbox
+	for rows.Next() {
+		var m PendingMailbox
+		if err := rows.Scan(&m.Mailbox, &m.Org); err != nil {
+			return nil, err
+		}
+		result = append(result, m)
+	}
+	return result, rows.Err()
 }
 
 func (s *Store) strings(ctx context.Context, query string) ([]string, error) {

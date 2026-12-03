@@ -2,12 +2,16 @@ package tenancy
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 const orgOne = "1a2b3c4d-0000-4000-8000-00000000000a"
@@ -166,6 +170,76 @@ func TestParseQuotas(t *testing.T) {
 		if got != want {
 			t.Errorf("%s: %v, want %v", raw, got, want)
 		}
+	}
+}
+
+func TestMemberSendCeiling(t *testing.T) {
+	for values, want := range map[[2]int]config.SendQuota{
+		{0, 0}:       {MessagesPerHour: 20, RecipientsPerDay: 100},
+		{20, 100}:    {MessagesPerHour: 20, RecipientsPerDay: 100},
+		{60, 1000}:   {MessagesPerHour: 60, RecipientsPerDay: 1000},
+		{100, 10000}: {MessagesPerHour: 60, RecipientsPerDay: 1000},
+		{60, 0}:      {MessagesPerHour: 60, RecipientsPerDay: 100},
+		{-1, -1}:     {},
+	} {
+		o := Org{MemberSendPerHour: values[0], MemberRecipientsPerDay: values[1]}
+		if got := o.MemberSendCeiling(); got != want {
+			t.Errorf("%v: got %+v, want %+v", values, got, want)
+		}
+	}
+}
+
+func TestMemberSendCacheUpgrade(t *testing.T) {
+	ctx, now := t.Context(), time.Now()
+	dir := t.TempDir()
+	path := filepath.Join(dir, File)
+	var old *sql.DB
+	var err error
+	if dbbackend.Postgres() {
+		old, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema + pgStorageErasureMigration, Create: true})
+	} else {
+		old, err = sql.Open("sqlite", path)
+		if err == nil {
+			_, err = old.ExecContext(ctx, sqliteSchema)
+		}
+	}
+	if old != nil {
+		t.Cleanup(func() { _ = old.Close() })
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.ExecContext(ctx, `INSERT INTO orgs(id,status,revision,enabled,quotas_json,polled_at) VALUES
+	 (?, 'active', 5, 1, '{"memberSendPerHour":60,"memberRecipientsPerDay":1000}', 1), (?, 'deleted', 10, 0, '{}', 1)`, orgOne, staffA); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if cursor, err := OrgCursor(ctx, db); err != nil || cursor != 0 {
+		t.Fatalf("first poll cursor = %d, %v; want full replay", cursor, err)
+	}
+	g := &Gate{DB: db}
+	if got := lookup1(t, g).MemberSendCeiling(); got != (config.SendQuota{MessagesPerHour: 20, RecipientsPerDay: 100}) {
+		t.Fatalf("old cache JSON granted send capacity: %+v", got)
+	}
+	if err := ApplyOrg(ctx, db, suitedir.Org{ID: orgOne, Status: suitedir.OrgActive, Revision: 5, Enabled: true,
+		MemberSendPerHour: 60, MemberRecipientsPerDay: 1000}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkPolled(ctx, db, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookup1(t, g).MemberSendCeiling(); got != (config.SendQuota{MessagesPerHour: 60, RecipientsPerDay: 1000}) {
+		t.Fatalf("snapshot did not populate existing org: %+v", got)
+	}
+	if cursor, err := OrgCursor(ctx, db); err != nil || cursor != 9 {
+		t.Fatalf("later poll cursor = %d, %v; want incremental replay", cursor, err)
 	}
 }
 
