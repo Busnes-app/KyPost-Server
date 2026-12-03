@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// These assertions name the hosted (Krotri) products; brand.test.ts covers the public Ky profile.
+vi.mock("../../ky-ui/brand.json", async () => ({ default: (await import("../../ky-ui/brand-krotri.json")).default }));
 import { AuthContext, type AuthState } from "../../auth";
 import { MailPanel } from "../../pages/settings/MailPanel";
 

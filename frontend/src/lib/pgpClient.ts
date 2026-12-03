@@ -571,12 +571,14 @@ export async function openSealedToSelf(armored: string): Promise<string> {
 }
 
 // Matches pgpmail.OuterPlaceholderSubject so both send paths look identical
-// on the wire. New mail gets brand.json's subject; mail and scheduled sends
-// from before the rename carry the legacy one, so recognise both.
+// on the wire. New mail gets the build profile's subject. Every build reads
+// both profiles' subjects (ky-ui README "Mail vectors"); the Ky one is also
+// what mail and scheduled sends from before the rename carry.
 export const OUTER_PLACEHOLDER_SUBJECT = ENCRYPTED_SUBJECT;
 export const LEGACY_OUTER_PLACEHOLDER_SUBJECT = "[Encrypted] Email Sent by KyPost";
+export const HOSTED_OUTER_PLACEHOLDER_SUBJECT = "[Encrypted] Email sent by Krotri Mail";
 export const isOuterPlaceholderSubject = (subject: string) =>
-  subject === OUTER_PLACEHOLDER_SUBJECT || subject === LEGACY_OUTER_PLACEHOLDER_SUBJECT;
+  subject === OUTER_PLACEHOLDER_SUBJECT || subject === LEGACY_OUTER_PLACEHOLDER_SUBJECT || subject === HOSTED_OUTER_PLACEHOLDER_SUBJECT;
 
 /**
  * Wraps the real content in an RFC 5322 protected-headers part carrying the

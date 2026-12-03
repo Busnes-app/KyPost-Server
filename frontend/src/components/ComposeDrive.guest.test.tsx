@@ -1,6 +1,8 @@
 // Guest links through the real ComposeDrive and useComposeDrive (contract K): the
 // send that follows a step-up uses the compose as it is then, and Cancel stops it.
 import { afterEach, expect, it, vi } from "vitest";
+// These assertions name the hosted (Krotri) products; brand.test.ts covers the public Ky profile.
+vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import type Quill from "quill";

@@ -1,38 +1,53 @@
-// Package brand holds the user-visible product names from ky-ui's brand.json.
+// Package brand holds the user-visible product names from ky-ui's brand profiles.
 //
-// brand.json here is a byte-for-byte copy of frontend/src/ky-ui/brand.json
-// (brand_test.go enforces it); after a ky-ui sync, copy it again. Display names
-// only: identifiers (capsule AppName, X-KyPost-* headers, KYPOST_* env, the
-// kypost:// scheme) stay Ky.
+// brand.json (Ky) and brand-krotri.json (Krotri) are byte-for-byte copies of
+// frontend/src/ky-ui/ (brand_test.go enforces it); after a ky-ui sync, copy them
+// again. Only the private hosted build (config.HostedBuild) selects Krotri; every
+// other build is Ky (ky-ui README "Brand"), never a runtime setting. Display
+// names only: identifiers (capsule AppName, X-KyPost-* headers, KYPOST_* env,
+// the kypost:// scheme) stay Ky.
 package brand
 
 import (
 	_ "embed"
 	"encoding/json"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
 
-//go:embed brand.json
-var raw []byte
+var (
+	//go:embed brand.json
+	kyProfile []byte
+	//go:embed brand-krotri.json
+	hostedProfile []byte
+)
 
-type product struct {
-	Name string `json:"name"`
-}
-
-var config struct {
+type profile struct {
 	Strings struct {
 		EncryptedMailSubject string `json:"encryptedMailSubject"`
 	} `json:"strings"`
-	Products map[string]product `json:"products"`
+	Products map[string]struct {
+		Name string `json:"name"`
+	} `json:"products"`
 }
 
-func init() {
-	if err := json.Unmarshal(raw, &config); err != nil {
+// load parses the hosted build's profile, or Ky's for every other build.
+func load(hosted bool) profile {
+	raw := kyProfile
+	if hosted {
+		raw = hostedProfile
+	}
+	var p profile
+	if err := json.Unmarshal(raw, &p); err != nil {
 		panic("brand: " + err.Error())
 	}
+	return p
 }
 
-// Name is this app's display name ("Krotri Mail").
-func Name() string { return config.Products["kypost"].Name }
+var selected = load(config.HostedBuild)
+
+// Name is this app's display name ("KyPost"; "Krotri Mail" in the hosted build).
+func Name() string { return selected.Products["kypost"].Name }
 
 // EncryptedMailSubject is the outer Subject of new encrypted mail.
-func EncryptedMailSubject() string { return config.Strings.EncryptedMailSubject }
+func EncryptedMailSubject() string { return selected.Strings.EncryptedMailSubject }

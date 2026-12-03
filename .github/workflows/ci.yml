@@ -462,6 +462,9 @@ jobs:
       - name: build
         run: npm run build
 
+      - name: Ky and Krotri builds name their own brand (ky-ui check-brand --built)
+        run: ../scripts/check-brand-builds.sh
+
   relay:
     name: ci-relay
     if: github.event.pull_request.draft != true

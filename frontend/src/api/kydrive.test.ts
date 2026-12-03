@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
+// These assertions name the hosted (Krotri) products; brand.test.ts covers the public Ky profile.
+vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import { driveLinksIn, guestDayChoices, isDriveLink, isGuestLink, loadDriveStatus, parsePicked, pickFromDrive, toGuestLinks, uploadToTicket } from "./kydrive";
 
 afterEach(() => vi.unstubAllGlobals());

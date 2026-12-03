@@ -19,6 +19,7 @@ version.
 
 ## Unreleased
 
+- The public build is KyPost again: page title, install name, notifications and server mail name KyPost, and new encrypted mail carries `[Encrypted] Email Sent by KyPost`. Only our private hosted build is Krotri Mail. Either build recognises both encrypted placeholders. The theme picker follows ky-ui 0.17.0: Keystone replaces Ocean and Damson replaces Ky, and a saved Ocean or Ky choice moves to its replacement.
 - The web reader now explains whether a message was end-to-end encrypted by the sender or encrypted on arrival. Older mail with uncertain origins keeps a generic encrypted indicator. The hosted arrival marker stays inside the ciphertext.
 
 - Hosted Mail settings support organization-wide sender blocks with account-holder approval through a configured customer portal. Matching new deliveries to org mailboxes are silently discarded; other orgs are unaffected. The feature remains off until the portal is configured.

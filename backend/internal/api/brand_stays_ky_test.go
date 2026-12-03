@@ -22,9 +22,10 @@ func TestBrandRenameKeepsKyIdentifiers(t *testing.T) {
 }
 
 // The reader shows the protected subject when there is one, whatever outer
-// placeholder (pre- or post-rename) the message carries.
+// placeholder the message carries: Ky's (also the pre-rename one), the hosted
+// build's Krotri one, or this build's (ky-ui README "Mail vectors").
 func TestInboxSubjectOldAndNewPlaceholder(t *testing.T) {
-	for _, outer := range []string{"[Encrypted] Email Sent by KyPost", brand.EncryptedMailSubject()} {
+	for _, outer := range []string{"[Encrypted] Email Sent by KyPost", "[Encrypted] Email sent by Krotri Mail", brand.EncryptedMailSubject()} {
 		if got := inboxSubject(outer, "quarterly report"); got != "quarterly report" {
 			t.Errorf("%q: got %q", outer, got)
 		}

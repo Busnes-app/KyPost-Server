@@ -1,6 +1,6 @@
 {
-  "name": "Krotri Mail",
-  "short_name": "Mail",
+  "name": "KyPost",
+  "short_name": "KyPost",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

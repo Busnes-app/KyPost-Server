@@ -102,7 +102,7 @@ func TestForwardConfirmAndConsentHTTP(t *testing.T) {
 		if err != nil || msg.Header.Get("From") != from || msg.Header.Get("To") != address || msg.Header.Get("Auto-Submitted") != "auto-generated" {
 			t.Fatal("confirmation is not fixed, single-recipient automatic mail")
 		}
-		if got := msg.Header.Get("Subject"); got != "Confirm a Krotri Mail forwarding address" {
+		if got := msg.Header.Get("Subject"); got != "Confirm a KyPost forwarding address" {
 			t.Errorf("confirmation subject = %q", got)
 		}
 		body, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, msg.Body))
