@@ -10,6 +10,8 @@ The Cloudflare Workers that deliver KyPost push notifications for every self-hos
 
 ## Local Contracts
 
+- Both Worker packages override `ws` to 8.23.1 for GHSA-37g9-w4hg-h9qr while Miniflare pins an affected version. Keep the override until the upstream pin is patched.
+
 - FCM signs new service-account assertions only with an actual RSA modulus of at least 2048 bits. `worker/src/fcm.ts` measures the exported JWK public modulus because workerd byte-rounds `algorithm.modulusLength`, then reimports a non-extractable signing key. Keep errors credential-free and valid cached-token delivery available; this policy does not establish hosted TLS policy.
 
 - Deployed by the maintainer, not by self-hosters. `worker/wrangler.toml` and `worker-apns/wrangler.toml` are gitignored; the `.example` files are the checked-in truth.
