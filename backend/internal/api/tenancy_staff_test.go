@@ -66,7 +66,7 @@ func (fx *orgFixture) staffCallGrant(staff users.User, method, path, body, org s
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.AddCookie(&http.Cookie{Name: "kypost_session", Value: staffToken})
 	req.Header.Set("X-CSRF-Token", "staff-csrf")
-	req.Header.Set("Origin", "http://example.com")
+	req.Header.Set("Origin", fx.srv.ownOrigin(req))
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}

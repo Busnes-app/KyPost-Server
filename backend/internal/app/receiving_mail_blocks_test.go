@@ -6,6 +6,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
@@ -60,17 +61,29 @@ func TestSenderBlockFrozenRecipients(t *testing.T) {
 	if !slices.Equal(inbox(t, r, users[0]), []string{"new-after-unblock"}) {
 		t.Fatal("unblock did not admit new mail")
 	}
-	org := ingress.MailBlockScope{Org: receivingOrgA}
-	if _, err := r.holding.PutMailBlock(ctx, org, "address", tlsSender); err != nil {
-		t.Fatal(err)
-	}
-	deliver(t, r, "org-block", "shared@example.test")
-	if got := stateOf(t, r, receivingGateway, "org-block"); got != "archived" {
-		t.Fatalf("org block did not settle shared mail; state=%s", got)
-	}
 	_, days, err := r.holding.MailBlocks(ctx, scope)
 	if err != nil || len(days) != 30 || days[29].Count != 2 {
 		t.Fatalf("personal stats should count two owned mailboxes, not shared: %+v %v", days, err)
+	}
+	const issuer, request, session = "issuer", "org-request", "session-hash"
+	now := time.Now().Unix()
+	if err := r.holding.StageOrgBlock(ctx, scope, session, request, ingress.OrgBlockAction{Action: "add", Kind: "address", Value: tlsSender}, 60); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.holding.ApproveOrgBlock(ctx, scope, request, issuer, "grant-id", now, now+60, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.holding.FinishOrgBlock(ctx, scope, session, request, issuer, 0); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, r, "org-block", "one@example.test", "shared@example.test")
+	if got := stateOf(t, r, receivingGateway, "org-block"); got != "archived" {
+		t.Fatalf("org block did not settle ordinary and shared mail after personal unblock; state=%s", got)
+	}
+	deliver(t, r, "org-mixed", "one@example.test", "two@example.test")
+	d, err = r.holding.Get(ctx, receivingGateway, "org-mixed")
+	if err != nil || len(d.Bindings) != 1 || len(d.Copies) != 1 || d.Copies[two].Kind == "" || len(d.Raw) != 0 {
+		t.Fatalf("org block affected the other org or admitted blocked payload: %v %v", d.Bindings, err)
 	}
 }
 

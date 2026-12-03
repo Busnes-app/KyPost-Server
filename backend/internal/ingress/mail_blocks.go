@@ -132,6 +132,14 @@ func (s *Store) PutMailBlock(ctx context.Context, scope MailBlockScope, kind, va
 		return MailBlock{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	block, err := putMailBlock(ctx, tx, scope, kind, value)
+	if err != nil {
+		return MailBlock{}, err
+	}
+	return block, tx.Commit()
+}
+
+func putMailBlock(ctx context.Context, tx *sql.Tx, scope MailBlockScope, kind, value string) (MailBlock, error) {
 	var n int
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM mail_blocks WHERE org=? AND account=?", scope.Org, scope.Account).Scan(&n); err != nil {
 		return MailBlock{}, err
@@ -155,20 +163,25 @@ func (s *Store) PutMailBlock(ctx context.Context, scope MailBlockScope, kind, va
 	} else if n != 1 {
 		return MailBlock{}, ErrMailBlockExists
 	}
-	if err := tx.Commit(); err != nil {
-		return MailBlock{}, err
-	}
 	return MailBlock{ID: id, Kind: kind, Value: value}, nil
 }
 
+type mailBlockExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 func (s *Store) RemoveMailBlock(ctx context.Context, scope MailBlockScope, id string) error {
+	return removeMailBlock(ctx, s.db, scope, id)
+}
+
+func removeMailBlock(ctx context.Context, db mailBlockExecutor, scope MailBlockScope, id string) error {
 	if !scope.valid() {
 		return ErrBlockInvalid
 	}
 	if len(id) != 32 {
 		return ErrMailBlockNotFound
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM mail_blocks WHERE org=? AND account=? AND id=?`, scope.Org, scope.Account, id)
+	res, err := db.ExecContext(ctx, `DELETE FROM mail_blocks WHERE org=? AND account=? AND id=?`, scope.Org, scope.Account, id)
 	if err != nil {
 		return err
 	}
@@ -284,7 +297,7 @@ func (s *Store) PurgeMailBlockScope(ctx context.Context, scope MailBlockScope) e
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, table := range []string{"mail_blocks", "mail_block_days"} {
+	for _, table := range []string{"mail_blocks", "mail_block_days", "org_block_requests", "org_block_audit"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE org=? AND (account=? OR ?='')", scope.Org, scope.Account, scope.Account); err != nil {
 			return err
 		}
@@ -299,7 +312,9 @@ func (s *Store) MailBlockRows(ctx context.Context, scope MailBlockScope) (int, e
 	}
 	const scopeFilter = ` WHERE org=? AND (account=? OR ?='')`
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM mail_blocks`+scopeFilter+`)+(SELECT count(*) FROM mail_block_days`+scopeFilter+`)`,
+	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM mail_blocks`+scopeFilter+`)+(SELECT count(*) FROM mail_block_days`+scopeFilter+`)`+
+		`+(SELECT count(*) FROM org_block_requests`+scopeFilter+`)+(SELECT count(*) FROM org_block_audit`+scopeFilter+`)`,
+		scope.Org, scope.Account, scope.Account, scope.Org, scope.Account, scope.Account,
 		scope.Org, scope.Account, scope.Account, scope.Org, scope.Account, scope.Account).Scan(&n)
 	return n, err
 }
@@ -310,7 +325,18 @@ func (s *Store) PruneMailBlockDays(ctx context.Context) error {
 	if now-s.prunedBlocksAt.Load() < int64(time.Hour/time.Second) {
 		return nil
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM mail_block_days WHERE day<unixepoch()/86400-29`); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mail_block_days WHERE day<unixepoch()/86400-29`); err != nil {
+		return err
+	}
+	if err := pruneOrgBlockRequests(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.prunedBlocksAt.Store(now)

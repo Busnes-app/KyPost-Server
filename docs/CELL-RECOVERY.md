@@ -133,7 +133,7 @@ Start the replicas and receiving servers with:
   `receiving-tls.key`, so the MX hosts' pins of the receiving servers stay valid).
 - **The new primary**: `KYPOST_DATABASE_URL` points at it with `sslmode=verify-full`.
 
-The gateway pins live in `kypost_tenancy`, so the MX hosts stay enrolled.
+The gateway pins live in `kypost_tenancy`, so the MX hosts stay enrolled. Restart every API replica against the promoted database before admitting customers: the org sender-block grant cutoff uses process startup to refuse approvals whose spends might have been lost on the standby. Customers must restart pending approvals.
 
 A replica started with other shared settings, another key or another cell list refuses to start
 and names the setting (rehearsed in single mode: another `totp-secret.key` is refused against the
