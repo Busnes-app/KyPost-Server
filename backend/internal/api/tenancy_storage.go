@@ -23,13 +23,8 @@ const minStorageWant = 256 << 20
 // readOrgMailboxUsage is the report's storage-read seam; writes never call it.
 var readOrgMailboxUsage = mailbox.ReadUsage
 
-// orgUsage measures only this org's member mailboxes and photos, during a report.
-// Ownership is queried per member, never through the install-wide ledger.
-func (s *Server) orgUsage(ctx context.Context, org string, held func(mailbox string) (int64, error)) (int64, error) {
-	ids, err := tenancy.OrgUsers(ctx, s.tenancy, org)
-	if err != nil {
-		return 0, err
-	}
+// orgUsage measures only the supplied members' mailboxes and photos, during a report.
+func (s *Server) orgUsage(ids []string, held func(mailbox string) (int64, error)) (int64, error) {
 	var total int64
 	for _, id := range ids {
 		photos, err := s.contactPhotoBytesUsed(id)
@@ -108,7 +103,7 @@ func (s *Server) StoragePoolCheck(ctx context.Context, owner mailbox.Owner, add 
 // slow answer only shortens it. A stale answer keeps the current grant; an unknown org's
 // grant is zeroed. A failed batch is retried at the next poll.
 func (s *Server) reportStorage(ctx context.Context) error {
-	orgs, err := tenancy.ReportableOrgs(ctx, s.tenancy)
+	orgs, err := tenancy.StorageReportOrgs(ctx, s.tenancy, s.staffOrg)
 	if err != nil {
 		return err
 	}
@@ -160,26 +155,18 @@ func (s *Server) reportStorage(ctx context.Context) error {
 		// when its grant expires; the others are still reported.
 		skipped := 0
 		for _, org := range orgs {
-			if org == s.staffOrg {
-				continue
-			}
-			snapshot, err := tenancy.StorageGrant(ctx, s.tenancy, org)
+			n, err := s.orgUsage(org.UserIDs, heldOf)
 			if err != nil {
 				skipped++
 				continue
 			}
-			n, err := s.orgUsage(ctx, org, heldOf)
+			seq, last, err := tenancy.NextStorageSeq(ctx, s.tenancy, org.ID)
 			if err != nil {
 				skipped++
 				continue
 			}
-			seq, last, err := tenancy.NextStorageSeq(ctx, s.tenancy, org)
-			if err != nil {
-				skipped++
-				continue
-			}
-			used[org] = tenancy.Grant{Used: n, Admitted: snapshot.Admitted}
-			batch = append(batch, tenancy.StorageReport{OrgID: org, UsedBytes: n, Seq: seq, WantBytes: max(minStorageWant, 2*(n-last.Reported))})
+			used[org.ID] = tenancy.Grant{Used: n, Admitted: org.Admitted}
+			batch = append(batch, tenancy.StorageReport{OrgID: org.ID, UsedBytes: n, Seq: seq, WantBytes: max(minStorageWant, 2*(n-last.Reported))})
 			if len(batch) == tenancy.MaxStorageReports {
 				if err := flush(); err != nil {
 					return err

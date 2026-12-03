@@ -265,7 +265,7 @@ func TestForeignOrg(t *testing.T) {
 	if known, err := KnownOrg(ctx, g.DB, orgOne); err != nil || known {
 		t.Fatalf("staff can select a foreign org: %v %v", known, err)
 	}
-	if ids, err := ReportableOrgs(ctx, g.DB); err != nil || len(ids) != 0 {
+	if ids, err := StorageReportOrgs(ctx, g.DB, ""); err != nil || len(ids) != 0 {
 		t.Fatalf("a foreign org is reported for: %v %v", ids, err)
 	}
 	if is, err := Foreign(ctx, g.DB, orgOne); err != nil || !is {

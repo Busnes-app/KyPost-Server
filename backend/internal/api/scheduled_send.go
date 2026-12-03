@@ -368,6 +368,10 @@ func (s *Server) StartScheduledSendSweeper(ctx context.Context) {
 	if s.globalStore == nil {
 		return
 	}
+	if s.multiTenant() {
+		s.runHostedScheduledSends(ctx)
+		return
+	}
 	s.interruptScheduled(ctx)
 	ticker := time.NewTicker(scheduledSweepInterval)
 	defer ticker.Stop()
@@ -379,6 +383,50 @@ func (s *Server) StartScheduledSendSweeper(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// runHostedScheduledSends never claims or decrypts future jobs. The five-second
+// read catches inserts on other replicas and interrupted claims without relying
+// on a session-bound notification or changing the owner election.
+func (s *Server) runHostedScheduledSends(ctx context.Context) {
+	var pruneAt int64
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		started := time.Now()
+		delay := s.hostedScheduledSweep(ctx, &pruneAt)
+		timer.Reset(max(time.Millisecond, delay-time.Since(started)))
+	}
+}
+
+func (s *Server) hostedScheduledSweep(ctx context.Context, pruneAt *int64) time.Duration {
+	now, due, inFlight, err := s.globalStore.ScheduledWake(ctx, time.Now())
+	if err == nil && inFlight {
+		s.interruptScheduled(ctx)
+		// Recovery can make an interrupted draft due now.
+		now, due, _, err = s.globalStore.ScheduledWake(ctx, time.Now())
+	}
+	if err != nil {
+		return scheduledSweepInterval
+	}
+	if now >= *pruneAt {
+		if err := s.globalStore.PruneScheduledSends(ctx, now-int64(scheduledRetention/time.Second)); err == nil {
+			*pruneAt = now + int64(time.Minute/time.Second)
+		}
+	}
+	if due.Valid {
+		if due.Int64 <= now {
+			s.workScheduledSends(ctx, time.Now)
+		} else if seconds := due.Int64 - now; seconds < int64(scheduledSweepInterval/time.Second) {
+			return time.Duration(seconds) * time.Second
+		}
+	}
+	return scheduledSweepInterval
 }
 
 // sweepScheduledSends sends every due row, then saves returning drafts. Times
@@ -395,10 +443,19 @@ func (s *Server) sweepScheduledSends(ctx context.Context, now func() time.Time) 
 		}
 		return
 	}
+	if !s.workScheduledSends(ctx, now) {
+		return
+	}
+	if current, err := s.globalStore.ScheduledNow(ctx, now()); err == nil {
+		_ = s.globalStore.PruneScheduledSends(ctx, current.Add(-scheduledRetention).Unix())
+	}
+}
+
+func (s *Server) workScheduledSends(ctx context.Context, now func() time.Time) bool {
 	key, err := s.scheduledSendKey()
 	if err != nil {
 		s.logger.Error("scheduled send key unavailable", "error", err.Error())
-		return
+		return false
 	}
 	var wg sync.WaitGroup
 	for range scheduledWorkers {
@@ -435,9 +492,7 @@ func (s *Server) sweepScheduledSends(ctx context.Context, now func() time.Time) 
 		close(work)
 		wg.Wait()
 	}
-	if current, err := s.globalStore.ScheduledNow(ctx, now()); err == nil {
-		_ = s.globalStore.PruneScheduledSends(ctx, current.Add(-scheduledRetention).Unix())
-	}
+	return true
 }
 
 // runScheduled finishes one claimed row; it never leaves it in sending.

@@ -187,6 +187,21 @@ func TestTableDocumentConfigFollower(t *testing.T) {
 	if got != 137 {
 		t.Fatal("replica kept stale root config", got)
 	}
+	if err := vol.OpenDocument(s.configPath).Replace([]byte("not: [valid yaml")); err != nil {
+		t.Fatal(err)
+	}
+	s.followConfig()
+	if got := s.cfg.Scan.IntervalSeconds; got != 137 {
+		t.Fatal("invalid changed content replaced the last good config", got)
+	}
+	next.Scan.IntervalSeconds = 141
+	if err := config.Save(s.configPath, next); err != nil {
+		t.Fatal(err)
+	}
+	s.followConfig()
+	if got := s.cfg.Scan.IntervalSeconds; got != 141 {
+		t.Fatal("replica did not recover after a valid revision", got)
+	}
 }
 
 func TestTablePickupConsumeIsOnceAcrossReplicas(t *testing.T) {

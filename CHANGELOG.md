@@ -331,6 +331,8 @@ lost.
 
 ### Performance
 
+- Hosted API replicas skip unchanged configuration bodies, start scheduled-send workers only when mail is due, and read org membership once per storage report. Delivery checks, grant renewal and replica election are unchanged.
+
 - Native authority (the SSO lifecycle and the native mailbox ledger) moves into
   one SQLite database, `native-authority.db`, so each mail-client operation reads
   only its own account's rows instead of the two whole JSON files: admission

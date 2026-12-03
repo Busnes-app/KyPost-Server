@@ -87,6 +87,9 @@ func TestTableScheduledClaimsUseDatabaseClock(t *testing.T) {
 	if next < before+300 || next > after+300 {
 		t.Fatal("relative retry used host clock", before, after, next)
 	}
+	if clock, due, inFlight, err := other.ScheduledWake(t.Context(), time.Unix(1, 0)); err != nil || clock < after || !due.Valid || due.Int64 != next || inFlight {
+		t.Fatal("wake did not follow the committed retry deadline and database clock", clock, due, inFlight, err)
+	}
 	if moved, err := s.DelayScheduledSend(t.Context(), "future", ScheduledWaiting, ScheduledReturning, "cancelled", 2*time.Minute, time.Unix(1, 0)); err != nil || !moved {
 		t.Fatal(moved, err)
 	}
