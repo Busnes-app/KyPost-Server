@@ -5,6 +5,7 @@
 import { chromium, expect } from '@playwright/test';
 
 export const PORT = 5391;
+export const PROTECTION_IMAP_PORT = PORT + 1;
 export const ADMIN = { user: 'admin', initial: 'BrowserInitial-123!', password: 'BrowserUpdated-456!' };
 export const STORAGE_STATE = 'test-results/admin-state.json';
 

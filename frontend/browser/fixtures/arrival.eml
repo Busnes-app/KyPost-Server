@@ -1,0 +1,38 @@
+From: Jordan <jordan@example.test>
+To: lock-fixture@example.test
+Subject: [Encrypted] Email sent by Krotri Mail
+Date: Wed, 2 Dec 2026 16:21:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=06ddbfc5c19ac36a8fb07b9f3296cdf9fa0efbb4ca606ec16dfeb37e37b2
+
+--06ddbfc5c19ac36a8fb07b9f3296cdf9fa0efbb4ca606ec16dfeb37e37b2
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--06ddbfc5c19ac36a8fb07b9f3296cdf9fa0efbb4ca606ec16dfeb37e37b2
+Content-Disposition: inline; filename="encrypted.asc"
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+wV4DsgOS2JeBt4MSAQdAe1lTtwqztasi5F5ATTsJ7zugWsuJP7yjcLt7s//jlGUw
+hBnViNNSJpA2yezBqKza09n26h8k++gtkWe3bBXdZHdnW54PXTRV+yGvj3bV065S
+0ukBeaekAkX1vAsNBS3AFiuQt69aoFYFMZrvpjKlqbk+aOQrEnxyckCiXtriPpXH
+NpANIe0/9LiHGD9X4T7h2DV0U5+152V/9DXw79OslR9Msf9ZXRyw7a6+VGk3+AEz
+twuB7VL94jb0Yc3Y57NfBbRvjiBC4OidOnFG7T/Fgkv/ODLxXblHbONo36AnlUHM
+aZNW7gu+wOUJpsBCygSxwFWa5TE8OxxOId0mrLHcx0kZVcfrR8L+lN0hlEyiWf8g
+cm/SYk6Eb7nvQY+7ziidQllMRP3d9lTPVCnIkG42ffHc8RgcojS7Z0DLvCQ3nDRd
+WlVKFj+rVWdzrNNagSIqLVrcvysRdSWTVVO92fNLW84QzJ87kmX8rs2dCdSFkldT
+VdwASkoxXIYStHs7AKCoXBFC+9vK3CZ8s2SA4wBFoLSkbgUR2JZagDizT4ypmtAA
+l2Qm0J/WwUSYz1VT0keDYRdvwSD26jP7+f+xUUcTN9cLc6+UNM/c1hVi62PRM5nC
+I1Xaq9J0RPJSLpqVnN9WkQ6SkgDE6sX0lvs85nxW9IZjF7LRUJmYmTMdXkZBeFff
+CH0gCO3BfnvWe1Y5Bu8ZqDv9UZ/hMCepuLLIK3RaPrqbmhhadK6QUj3GSflgl3rl
+Ndm8Dh6C/6hyyThhBfX6esXjcZUvvqYfqTPDYpGzTWAkGKFOxf6iMrMypL5hppgE
+ZjpujG3aF9+uwRMLTKAc29UEab1OioVkbAZ/HDhmKgnOKbjUny6BXyx7GbJ5pxHb
+S7HA+7NAKHj9XhML5XNlLmkSpnGCYZiN6EVskMGpTI8ohphcW5sRibFMQeWcp/9J
+McbwIS92eumc0SkDo0VJVfoLjaWJMES0h8uhhVsG5Bl3gxgWslelUoJCqI9a+cRq
++ECWhA==
+=1ZjC
+-----END PGP MESSAGE-----
+--06ddbfc5c19ac36a8fb07b9f3296cdf9fa0efbb4ca606ec16dfeb37e37b2--

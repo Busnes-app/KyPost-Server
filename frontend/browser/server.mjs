@@ -2,12 +2,13 @@
 // (frontend/.browser/server) serving the prebuilt frontend/dist, with an owned
 // temporary data directory removed on exit. Builds nothing itself.
 import { mkdirSync, openSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { ADMIN, PORT } from './setup.mjs';
+import { createServer } from 'node:tls';
+import { ADMIN, PORT, PROTECTION_IMAP_PORT } from './setup.mjs';
 
 const bin = fileURLToPath(new URL('../.browser/server', import.meta.url));
 const dir = await mkdtemp(join(tmpdir(), 'kypost-browser-'));
@@ -20,6 +21,32 @@ const env = {
   WEB_PORT: String(PORT),
 };
 const remove = () => rm(dir, { recursive: true, force: true });
+
+if (process.env.KYPOST_BROWSER_IMAP_REPO) {
+  try {
+    const demo = (file) => import(pathToFileURL(join(process.env.KYPOST_BROWSER_IMAP_REPO, 'src', file)).href);
+    const { ensureCert } = await demo('tls.js');
+    const { store, addMessage } = await demo('store.js');
+    const { createImapSession } = await demo('imap.js');
+    const publishDir = join(dir, 'imap-certs');
+    const tls = ensureCert({ keyDir: join(dir, 'imap-key'), publishDir, hostnames: ['localhost'], ips: ['127.0.0.1'], log: () => {} });
+    env.SSL_CERT_FILE = join(publishDir, 'kypost-demo-mail.crt');
+    env.SANDBOX_PRIVATE_HOSTS = 'localhost';
+    const mailbox = store.forUser('lock-fixture');
+    for (const name of ['arrival', 'sender', 'legacy']) {
+      const wire = await readFile(new URL(`fixtures/${name}.eml`, import.meta.url), 'utf8');
+      addMessage(mailbox, 'INBOX', wire.replace(/\r?\n/g, '\r\n'));
+    }
+    const imap = createServer(tls, (socket) => {
+      socket.on('error', () => {});
+      createImapSession(socket, { log: () => {}, allowLogin: (user, pass) => user === 'lock-fixture@example.test' && pass === 'browser-fixture' });
+    });
+    await new Promise((resolve, reject) => imap.once('error', reject).listen(PROTECTION_IMAP_PORT, '127.0.0.1', resolve));
+  } catch (error) {
+    await remove();
+    throw error;
+  }
+}
 
 // First-run admin exactly as the container entrypoint seeds it (MUST_CHANGE_PASSWORD=true).
 const seeded = spawnSync(bin, ['--mode', 'bootstrap-admin'], {

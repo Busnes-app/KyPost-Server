@@ -1183,6 +1183,7 @@ var sealOrg, openOrg = vol.SealOrg, vol.OpenOrg
 // ponytail: every copy is in memory at once, at most 100 mailboxes of one delivery, refused
 // past the buffer's payload budget; streaming them would seal under the writer lock.
 func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte, current map[string]sso.NativeAssignment) (map[string]ingress.Copy, error) {
+	ctx = mailbox.SealAtArrival(ctx)
 	copies := map[string]ingress.Copy{}
 	var size int64
 	for m, a := range current {

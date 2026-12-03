@@ -45,6 +45,8 @@ export type ProtectedHeaders = {
   bcc?: string;
 };
 
+export type MessageProtection = "arrival" | "sender";
+
 export type MimeContent = {
   body: string;
   mode: BodyMode;
@@ -425,6 +427,24 @@ export function parseMimeContent(raw: string, limits: MimeLimits = DEFAULT_MIME_
     attachmentsOmitted: 0,
     protectedHeaders
   };
+}
+
+/** Classify only the root of a successfully opened ciphertext, never a nested part. */
+export function messageProtection(raw: string, senderAddress: string, verified: boolean): MessageProtection | undefined {
+  const { headers } = splitHeaders(raw);
+  const contentType = headers.get("content-type") ?? "";
+  const storedWrapper = mediaType(contentType) === "multipart/mixed" &&
+    contentTypeParam(contentType, "protected-headers") === "v1" &&
+    contentTypeParam(contentType, "boundary").startsWith("pgpmail-");
+  if (storedWrapper && contentTypeParam(contentType, "x-kypost-seal") === "arrival-v1") {
+    return "arrival";
+  }
+  // Legacy wrappers and intact RFC 5322 messages may have been sealed locally.
+  // Don't promise sender encryption without evidence that excludes those cases.
+  if (verified || (senderAddress && contentType && !storedWrapper && !headers.has("from"))) {
+    return "sender";
+  }
+  return undefined;
 }
 
 /**

@@ -49,7 +49,7 @@ var errNoIncomingKey = errors.New("no usable key to encrypt incoming mail to")
 // differ, each recipient uses whichever of its keys has the version of the first
 // recipient's stored key (the owner's, when the owner can read), and a member with neither
 // is left out, so no member's key can block the others' mail.
-func sealTo(u users.User, raw []byte, devices func(id string) func() (*state.Store, error), members []users.User) ([]byte, []string, error) {
+func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id string) func() (*state.Store, error), members []users.User) ([]byte, []string, error) {
 	recipients := members
 	if usableIncomingKey(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
 		recipients = append([]users.User{u}, members...)
@@ -93,7 +93,11 @@ func sealTo(u users.User, raw []byte, devices func(id string) func() (*state.Sto
 			}
 		}
 	}
-	sealed, err := pgpmail.EncryptStoredMIME(raw, keys[0], keys[1:]...)
+	encrypt := pgpmail.EncryptStoredMIME
+	if mailbox.IsArrivalSeal(ctx) {
+		encrypt = pgpmail.EncryptArrivalMIME
+	}
+	sealed, err := encrypt(raw, keys[0], keys[1:]...)
 	if errors.Is(err, pgpmail.ErrWeakRSAKey) && len(keys) == 1 {
 		return nil, nil, errNoIncomingKey
 	}
@@ -148,7 +152,7 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 				return st, err
 			}
 		}
-		sealed, granted, err := sealTo(u, raw, devices, shared)
+		sealed, granted, err := sealTo(ctx, u, raw, devices, shared)
 		for _, st := range opened {
 			_ = st.Close()
 		}
@@ -290,7 +294,7 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 		if err != nil {
 			return err
 		}
-		sealed, _, err := sealTo(u, raw, devices, nil)
+		sealed, _, err := sealTo(ctx, u, raw, devices, nil)
 		if errors.Is(err, errNoIncomingKey) {
 			break // resume when there is a usable key
 		}

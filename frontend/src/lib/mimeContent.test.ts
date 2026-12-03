@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { decodeRFC2047, parseMimeContent } from "./mimeContent";
+import { decodeRFC2047, messageProtection, parseMimeContent } from "./mimeContent";
 
 // What a client-protected account's mail goes through. Before it existed,
 // decryptMessage handed the reader the whole MIME entity — headers, boundaries
@@ -361,5 +361,28 @@ describe("detached PGP signature detection", () => {
     // No boundary/signature bytes: presence detection must never imply verification.
     const parsed = parseMimeContent(`Content-Type: ${contentType}\r\n\r\nordinary body`);
     expect(Boolean(parsed?.hasDetachedSignature)).toBe(expected);
+  });
+});
+
+
+describe("messageProtection", () => {
+  const arrival = 'Content-Type: multipart/mixed; boundary="pgpmail-test"; protected-headers="v1"; x-kypost-seal="arrival-v1"';
+  const sender = 'Content-Type: multipart/mixed; boundary="sender"; protected-headers="v1"';
+  const from = "sender@example.test";
+
+  it.each([
+    ["edge wrapper", `${arrival}\r\n\r\n`, from, false, "arrival"],
+    ["edge wrapper without a subject", `${arrival}\r\n\r\n--pgpmail-test\r\nFrom: ${from}`, "", false, "arrival"],
+    ["verified packet signature", "Text-only inline OpenPGP", from, true, "sender"],
+    ["standard sender MIME", `${sender}\r\n\r\n`, from, false, "sender"],
+    ["nested marker", `${sender}\r\n\r\n--sender\r\n${arrival}\r\n\r\n`, from, false, "sender"],
+    ["marker outside the app wrapper", `${sender}; x-kypost-seal="arrival-v1"\r\n\r\n`, from, false, "sender"],
+    ["older stored wrapper", arrival.replace('; x-kypost-seal="arrival-v1"', ""), from, false, undefined],
+    ["unrecognized marker version", arrival.replace("arrival-v1", "arrival-v2"), from, false, undefined],
+    ["subjectless original", `From: ${from}\r\nContent-Type: text/plain\r\n\r\nPlaintext`, from, false, undefined],
+    ["missing sender", "Content-Type: text/plain\r\n\r\nPlaintext", "", false, undefined],
+    ["ambiguous inline content", "Unmarked plaintext", from, false, undefined]
+  ])("classifies %s without making a stronger claim", (_label, raw, address, verified, expected) => {
+    expect(messageProtection(raw, address, verified)).toBe(expected);
   });
 });

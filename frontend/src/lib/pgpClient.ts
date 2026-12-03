@@ -10,7 +10,7 @@ import { type BoundSignerKey } from "../api/pgp";
 import { requireUnlockedKeyMaterial } from "./keyVault";
 import { pgpEngine, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
 import { parseKeyring } from "./pgpKeyring";
-import { parseMimeContent, type BodyMode, type MimeAttachment, type ProtectedHeaders } from "./mimeContent";
+import { messageProtection, parseMimeContent, type BodyMode, type MessageProtection, type MimeAttachment, type ProtectedHeaders } from "./mimeContent";
 
 /** Every ring member, armored, for the engine to try. */
 async function ringKeys(): Promise<string[]> {
@@ -74,6 +74,7 @@ export async function importIdentity(
 
 export type DecryptedMessage = {
   quantumSafe?: boolean;
+  protection?: MessageProtection;
   body: string;
   /**
    * Which MIME part `body` came from, read off the decrypted entity's own
@@ -250,6 +251,7 @@ export async function decryptMessage(
 
   return {
     body: parsed ? parsed.body : raw,
+    protection: messageProtection(raw, senderAddress, verdict.verified),
     quantumSafe: result.quantumSafe === true,
     bodyMode: parsed?.mode,
     // MIME detached signatures are present but unchecked; only the packet

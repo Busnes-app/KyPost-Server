@@ -65,7 +65,7 @@ func TestIncomingSeal(t *testing.T) {
 	if _, err := seal(ctx, mailbox.Owner{Issuer: issuer, Subject: "nobody", Mailbox: "x"}, sealRaw); err == nil {
 		t.Fatal("an unreadable owner was not refused")
 	}
-	if got, _, err := sealTo(users.User{}, sealRaw, nil, nil); !errors.Is(err, errNoIncomingKey) || got != nil {
+	if got, _, err := sealTo(ctx, users.User{}, sealRaw, nil, nil); !errors.Is(err, errNoIncomingKey) || got != nil {
 		t.Fatalf("keyless account: %v", err)
 	}
 	if err := p.globalStore.SetSetting(state.EncryptionPolicySetting, `{"key":"required","incoming":"off"}`); err != nil {
@@ -73,6 +73,50 @@ func TestIncomingSeal(t *testing.T) {
 	}
 	if got, err := seal(ctx, owner, sealRaw); err != nil || !bytes.Equal(got, sealRaw) {
 		t.Fatalf("policy off still sealed: %v", err)
+	}
+}
+
+func TestArrivalSealProvenance(t *testing.T) {
+	identity, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := users.User{Active: true, PGPPublicKey: identity.ArmoredPublicKey, PGPFingerprint: identity.Fingerprint, PGPPrivateKeyWrapped: `{"v":1}`}
+	const marker = `x-kypost-seal="arrival-v1"`
+	// No real Subject: even this mail needs a protected outer wrapper. A
+	// sender's header stays intact inside the original and does not set provenance.
+	raw := []byte("From: bob@example.com\r\nX-KyPost-Seal: forged\r\nContent-Type: text/plain\r\n\r\nArrival test body.\r\n")
+	for _, arrival := range []bool{true, false} {
+		ctx := context.Background()
+		if arrival {
+			ctx = mailbox.SealAtArrival(ctx)
+		}
+		sealed, _, err := sealTo(ctx, u, raw, func(string) func() (*state.Store, error) { return nil }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(sealed, []byte(marker)) || bytes.Contains(sealed, raw) {
+			t.Fatal("arrival marker or original escaped the ciphertext")
+		}
+		armored, err := pgpmail.ExtractPGPMIMEEncryptedPayload(sealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened, err := pgpmailtest.DecryptMIME(armored, identity, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, _, _ := bytes.Cut(opened.Content, []byte("\r\n\r\n"))
+		if bytes.Contains(head, []byte(marker)) != arrival || !bytes.Contains(opened.Content, raw) {
+			t.Fatalf("arrival=%v: wrong provenance or original changed", arrival)
+		}
+		body, _, _, err := pgpmailtest.ParseContent(opened.Content)
+		if err != nil || strings.TrimSpace(body) != "Arrival test body." {
+			t.Fatalf("arrival=%v: body=%q err=%v", arrival, body, err)
+		}
+		if got, _, err := sealTo(mailbox.SealAtArrival(ctx), u, sealed, nil, nil); got != nil || err != nil {
+			t.Fatalf("encrypted mail was not left unchanged: %v", err)
+		}
 	}
 }
 

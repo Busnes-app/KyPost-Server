@@ -98,7 +98,7 @@ var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 // Scope is deliberately Subject-only (LAMPS baseline). Hand-assembled rather
 // than via a mime/multipart.Writer: CreatePart injects its own header
 // separator and would corrupt the byte-verbatim nested content.
-func protectContent(content []byte, subject string) []byte {
+func protectContent(content []byte, subject string, arrival bool) []byte {
 	subject = mailmsg.FoldEncodedWords(mailmsg.SanitizeHeaderValue(subject))
 	boundary := randomBoundary()
 
@@ -106,8 +106,11 @@ func protectContent(content []byte, subject string) []byte {
 	if subject != "" {
 		msg.WriteString("Subject: " + subject + "\r\n")
 	}
-	msg.WriteString(`Content-Type: multipart/mixed; boundary="` + boundary + `"; protected-headers="v1"` + "\r\n")
-	msg.WriteString("\r\n")
+	msg.WriteString(`Content-Type: multipart/mixed; boundary="` + boundary + `"; protected-headers="v1"`)
+	if arrival {
+		msg.WriteString(`; x-kypost-seal="arrival-v1"`)
+	}
+	msg.WriteString("\r\n\r\n")
 
 	if subject != "" {
 		msg.WriteString("--" + boundary + "\r\n")
@@ -137,17 +140,22 @@ func protectContent(content []byte, subject string) []byte {
 // non-nil signer signs the content before encryption, so the recipient
 // verifies it while decrypting.
 func EncryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Identity) ([]byte, error) {
-	return encryptMIME(plaintext, recipientArmoredPubKeys, signer, false)
+	return encryptMIME(plaintext, recipientArmoredPubKeys, signer, false, false)
 }
 
 // EncryptStoredMIME preserves the complete original RFC 5322 bytes inside the
 // encrypted MIME entity, including trace headers and sender signatures. It
 // does not sign on behalf of the original sender.
 func EncryptStoredMIME(plaintext []byte, publicKey string, more ...string) ([]byte, error) {
-	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true)
+	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true, false)
 }
 
-func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Identity, preserveOriginal bool) ([]byte, error) {
+// EncryptArrivalMIME adds a protection label only inside the new edge ciphertext.
+func EncryptArrivalMIME(plaintext []byte, publicKey string, more ...string) ([]byte, error) {
+	return encryptMIME(plaintext, append([]string{publicKey}, more...), nil, true, true)
+}
+
+func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Identity, preserveOriginal, arrival bool) ([]byte, error) {
 	if len(recipientArmoredPubKeys) == 0 {
 		return nil, errors.New("pgpmail: at least one recipient key required")
 	}
@@ -158,9 +166,12 @@ func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 	if preserveOriginal {
 		content = plaintext
 	}
-	if realSubject := envelope.Get("Subject"); realSubject != "" {
+	realSubject := envelope.Get("Subject")
+	if realSubject != "" {
 		envelope.Set("Subject", OuterPlaceholderSubject)
-		content = protectContent(content, realSubject)
+	}
+	if realSubject != "" || arrival {
+		content = protectContent(content, realSubject, arrival)
 	}
 
 	recipients, err := crypto.NewKeyRing(nil)
