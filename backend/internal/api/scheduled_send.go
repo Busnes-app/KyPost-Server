@@ -563,7 +563,7 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	if err != nil {
 		return retry, ""
 	}
-	switch _, err := s.chargeSend(ctx, j.ID, j.UserID, recipients, current); {
+	switch _, err := s.chargeSend(ctx, j.ID, j.UserID, recipients, current, j.Native); {
 	case errors.Is(err, state.ErrSendQuota):
 		s.logger.Warn("sending quota reached", "user_id", j.UserID, "correlation_id", j.ID)
 		return retry, reasonQuota
@@ -585,6 +585,10 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 				_ = s.nativeOutbound().Recover(ctx, j.Mailbox, j.ID)
 			}
 			return "queued", "handed to the outbox for delivery"
+		case errors.Is(err, state.ErrSendQuota):
+			return retry, reasonQuota
+		case errors.Is(err, state.ErrSendTooLarge), errors.Is(err, state.ErrSendPaused), errors.As(err, new(*state.SuppressedError)):
+			return state.ScheduledReturning, err.Error()
 		case errors.Is(err, sso.ErrNativeOutboundStale):
 			return state.ScheduledReturning, reasonSender
 		case errors.Is(err, state.ErrNativeSendDevice):

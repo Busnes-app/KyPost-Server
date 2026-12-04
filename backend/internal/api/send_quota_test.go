@@ -1,15 +1,56 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
+
+func TestExternalSendRefusedAtNativeEnqueue(t *testing.T) {
+	s := newNativeRuntimeServer(t)
+	db := makeMultiTenant(t, s)
+	resource := runtimeDirectoryUser(true)
+	resource["org_id"] = orgA
+	resource["emails"] = []map[string]any{{"value": "one@example.test", "type": "mailbox"}}
+	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "payment-enqueue", 1, resource))
+	u, err := s.users.GetBySSOSub("native-runtime-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, now := context.Background(), time.Now()
+	if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(s.configDir, "native-relay.json"), filepath.Join(config.SecretDir(), "native-relay.key"), mailmsg.DomainRelay{Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "127.0.0.1", Port: 1, Username: "test", Password: "test-only"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: orgA, Status: "active", Revision: 100, Enabled: true, HomeRegion: testCell}, now); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("POST", "/api/mail/send", nil)
+	rec := httptest.NewRecorder()
+	s.finishNativeSend(rec, request, AuthContext{UserID: u.ID, NativeSendEpoch: u.NativeSendEpoch}, u, "one@example.test", []mailbox.OutboundDelivery{{Recipients: []string{"outside@other.test"}, Raw: []byte("From: one@example.test\r\nTo: outside@other.test\r\nSubject: unchanged\r\n\r\nbody\r\n")}}, nil, false, nil, 0, "")
+	var answer struct {
+		Code       string `json:"code"`
+		Billing    string `json:"billingUrl"`
+		Recipients []struct {
+			Recipient string `json:"recipient"`
+		} `json:"recipientErrors"`
+	}
+	if rec.Code != 403 || json.Unmarshal(rec.Body.Bytes(), &answer) != nil || answer.Code != "external_send_blocked" || answer.Billing != "https://billing.krotri.app/billing" || len(answer.Recipients) != 1 || answer.Recipients[0].Recipient != "outside@other.test" || bytes.Contains(rec.Body.Bytes(), []byte("outboxId")) {
+		t.Fatalf("enqueue refusal: %d %s", rec.Code, rec.Body)
+	}
+}
 
 func setSendQuota(s *Server, messagesPerHour, recipientsPerDay int) {
 	s.cfgMu.Lock()

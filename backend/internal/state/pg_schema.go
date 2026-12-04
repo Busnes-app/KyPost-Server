@@ -60,6 +60,7 @@ CREATE INDEX IF NOT EXISTS scheduled_sends_due ON scheduled_sends(status, send_a
 CREATE INDEX IF NOT EXISTS scheduled_sends_user ON scheduled_sends(user_id, status);
 CREATE TABLE IF NOT EXISTS send_ledger (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, at BIGINT NOT NULL, recipients BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS send_ledger_user ON send_ledger(user_id, at);
+ALTER TABLE send_ledger ADD COLUMN IF NOT EXISTS external_recipients BIGINT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS ses_messages (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, org_id TEXT NOT NULL DEFAULT '', at BIGINT NOT NULL, recipients BIGINT NOT NULL,
  counted BIGINT NOT NULL DEFAULT 1, org_counted BIGINT NOT NULL DEFAULT 1, cell_counted BIGINT NOT NULL DEFAULT 1);
 CREATE INDEX IF NOT EXISTS ses_messages_user ON ses_messages(user_id, at);
@@ -109,7 +110,7 @@ CREATE TABLE IF NOT EXISTS import_jobs (
 CREATE TABLE IF NOT EXISTS replica_instances (
  instance_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL, volume_id TEXT NOT NULL, role TEXT NOT NULL,
  started_at BIGINT NOT NULL);
-`
+` + pgExternalCellSchema
 
 // Kind is the catalog kind of a state.db.
 const Kind = "state"

@@ -131,29 +131,36 @@ func (s *Server) pollOrgsFrom(ctx context.Context, dir suitedir.Client, since in
 	// A call cut short at its page bound returns a cursor below its last revision; keep
 	// listing, so MarkPolled never stamps fresh an org whose change is still unread.
 	for {
-		orgs, next, err := dir.Orgs(ctx, since)
+		orgs, next, err := tenancy.ListOrgs(ctx, dir, since)
 		if err != nil {
 			return err
 		}
-		if err := s.applyOrgs(ctx, orgs, now); err != nil {
+		if err := s.applyListedOrgs(ctx, orgs, now); err != nil {
 			return err
 		}
 		if len(orgs) == 0 || next >= orgs[len(orgs)-1].Revision {
+			// Domain-policy failure cannot refresh an old exemption or stop lifecycle
+			// processing. Unknown outside destinations remain payment-gated.
+			if domains, err := s.ssoStore.Load().SuiteEmailDomains(ctx); err == nil {
+				if err := tenancy.SetSendDomains(ctx, s.tenancy, domains, now); err != nil {
+					return err
+				}
+			}
 			return tenancy.MarkPolled(ctx, s.tenancy, now)
 		}
 		since = next
 	}
 }
 
-func (s *Server) applyOrgs(ctx context.Context, orgs []suitedir.Org, now time.Time) error {
+func (s *Server) applyListedOrgs(ctx context.Context, orgs []tenancy.ListedOrg, now time.Time) error {
 	// A malformed entry fails the poll before any session is revoked.
 	for _, o := range orgs {
-		if err := tenancy.ValidOrg(o); err != nil {
+		if err := tenancy.ValidOrg(o.Org); err != nil {
 			return err
 		}
 	}
 	for _, o := range orgs {
-		apply := func(ctx context.Context) error { return s.applyOrg(ctx, o, now) }
+		apply := func(ctx context.Context) error { return s.applyOrg(ctx, o.Org, now, o.ExternalSend) }
 		var err error
 		if s.orgBlockRoutesEnabled() {
 			err = s.withAccountOrgFence(ctx, o.ID, false, apply)
@@ -167,7 +174,7 @@ func (s *Server) applyOrgs(ctx context.Context, orgs []suitedir.Org, now time.Ti
 	return nil
 }
 
-func (s *Server) applyOrg(ctx context.Context, o suitedir.Org, now time.Time) error {
+func (s *Server) applyOrg(ctx context.Context, o suitedir.Org, now time.Time, payment ...tenancy.ExternalSend) error {
 	old, err := tenancy.LookupOrg(ctx, s.tenancy, o.ID)
 	if err != nil {
 		return err
@@ -186,7 +193,7 @@ func (s *Server) applyOrg(ctx context.Context, o suitedir.Org, now time.Time) er
 	if err := s.revokeIfStopping(ctx, old, o); err != nil {
 		return err
 	}
-	return tenancy.ApplyOrg(ctx, s.tenancy, o, now)
+	return tenancy.ApplyOrg(ctx, s.tenancy, o, now, payment...)
 }
 
 // revokeIfStopping revokes every session of next's members when next stops an org that

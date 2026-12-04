@@ -21,14 +21,18 @@ import (
 var ErrUnavailable = errors.New("sending quota unavailable")
 
 // DefaultOrgQuota is an org's ceiling in multi mode when quotas_json sets no org caps.
-var DefaultOrgQuota = config.SendQuota{MessagesPerHour: 200, RecipientsPerDay: 1000}
+const MaxOrgRecipientsPerDay = 1000
+
+var DefaultOrgQuota = config.SendQuota{MessagesPerHour: 200, RecipientsPerDay: MaxOrgRecipientsPerDay}
 
 // Admitter admits sends. Tenancy is the org cache in multi mode, nil in single.
 type Admitter struct {
-	Store    *state.Store
-	Tenancy  *sql.DB
-	StaffOrg string
-	SES      bool // SES feedback on: pauses and suppressions refuse first
+	Store        *state.Store
+	Tenancy      *sql.DB
+	StaffOrg     string
+	SES          bool     // SES feedback on: pauses and suppressions refuse first
+	LocalDomains []string // established domains served by this cell, from local authority
+	CheckOnly    bool     // hosted native callers defer the charge to the immutable outbox job
 }
 
 // Admit charges one message from u to recipients under id, which keeps a
@@ -39,6 +43,9 @@ type Admitter struct {
 func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients []string, install config.SendQuota, now time.Time) (time.Duration, error) {
 	if a.Store == nil {
 		return 0, ErrUnavailable
+	}
+	if err := config.CheckRecipientCount(len(recipients), a.Tenancy != nil); err != nil {
+		return 0, err
 	}
 	now, err := a.Store.SendNow(ctx, now)
 	if err != nil {
@@ -52,7 +59,8 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 	var org state.OrgSendLimit
 	var hosted *config.SendQuota
 	if a.Tenancy != nil {
-		o, err := (&tenancy.Gate{DB: a.Tenancy, StaffOrg: a.StaffOrg}).ServedOrg(ctx, u.OrgID)
+		gate := &tenancy.Gate{DB: a.Tenancy, StaffOrg: a.StaffOrg, Now: func() time.Time { return now }}
+		o, err := gate.ServedOrg(ctx, u.OrgID)
 		if err != nil {
 			return 0, err
 		}
@@ -64,15 +72,24 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 			}
 		}
 		org.OrgID = u.OrgID
+		external, outside, err := gate.CheckExternal(ctx, u.OrgID, recipients, a.LocalDomains, now)
+		if err != nil {
+			return 0, err
+		}
+		org.ExternalRecipients = len(external)
+		org.ExternalMessagesPerHour, org.ExternalRecipientsPerDay = outside.MessagesPerHour, outside.RecipientsPerDay
 	}
 	q := config.MemberSendQuota(install, u.SendQuota, hosted)
+	if a.CheckOnly {
+		return 0, nil
+	}
 	return a.Store.AdmitOrgSend(ctx, id, u.ID, len(recipients), q.MessagesPerHour, q.RecipientsPerDay, org, now.Unix())
 }
 
 // orgLimit is u's org ceiling: its quotas_json caps, DefaultOrgQuota for any
 // it leaves unset, over every member and u (whose user_orgs row may lag).
 func (a Admitter) orgLimit(ctx context.Context, u users.User, quotas tenancy.Quotas) (state.OrgSendLimit, error) {
-	limit := state.OrgSendLimit{OrgID: u.OrgID, MessagesPerHour: DefaultOrgQuota.MessagesPerHour, RecipientsPerDay: DefaultOrgQuota.RecipientsPerDay}
+	limit := state.OrgSendLimit{OrgID: u.OrgID, MessagesPerHour: DefaultOrgQuota.MessagesPerHour, RecipientsPerDay: min(DefaultOrgQuota.RecipientsPerDay, MaxOrgRecipientsPerDay)}
 	if dbbackend.Postgres() {
 		if err := a.Tenancy.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&limit.MembershipSchema); err != nil {
 			return state.OrgSendLimit{}, err
@@ -91,7 +108,7 @@ func (a Admitter) orgLimit(ctx context.Context, u users.User, quotas tenancy.Quo
 		limit.MessagesPerHour = int(min(*q, 1<<31-1))
 	}
 	if q := quotas.RecipientsPerDay; q != nil {
-		limit.RecipientsPerDay = int(min(*q, 1<<31-1))
+		limit.RecipientsPerDay = int(min(*q, int64(MaxOrgRecipientsPerDay)))
 	}
 	return limit, nil
 }

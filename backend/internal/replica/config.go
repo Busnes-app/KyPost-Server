@@ -14,8 +14,10 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
@@ -62,7 +64,8 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	"KYPOST_S3_SECRET_KEY": trim, "KYPOST_S3_SECRET_KEY_FILE": trim, "KYPOST_S3_PREFIX": trim,
 	// SES feedback and the install's send quota (either mode): one topic and one limit per
 	// install. Joining only when set leaves every existing record unchanged.
-	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim}
+	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,
+	config.ExternalCellRecipientsPerDay.Key: trim}
 
 // PerHost settings may differ between replicas: listeners, logging, resources, the local
 // model service, receiving concurrency, scratch and tools, the database URL itself, test and
@@ -151,7 +154,11 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		out[name] = sum(name, canon(getenv(name)))
 	}
 	for name, canon := range MultiShared {
-		if v := canon(getenv(name)); v != "" {
+		v := canon(getenv(name))
+		if name == config.ExternalCellRecipientsPerDay.Key && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
+			v = strconv.Itoa(config.ExternalCellRecipientsPerDay.Default)
+		}
+		if v != "" {
 			out[name] = sum(name, v)
 		}
 	}

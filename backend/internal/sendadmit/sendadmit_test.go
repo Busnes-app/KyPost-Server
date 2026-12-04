@@ -34,7 +34,7 @@ func fixture(t *testing.T, quotas string) (Admitter, *sql.DB) {
 	t.Cleanup(func() { _ = db.Close() })
 	ctx, now := context.Background(), time.Now()
 	for _, o := range []string{orgA, staff} {
-		if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: o, Status: "active", Revision: 1, Enabled: true, Quotas: json.RawMessage(quotas), HomeRegion: "cell-a"}, now); err != nil {
+		if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: o, Status: "active", Revision: 1, Enabled: true, Quotas: json.RawMessage(quotas), HomeRegion: "cell-a"}, now, tenancy.ExternalSend{State: "plan", Since: now.Add(-8 * 24 * time.Hour).Unix(), PerHour: 30, RecipientsPerDay: 200}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -105,7 +105,7 @@ func TestAdmitOrgCeilingDefaultAndAtomic(t *testing.T) {
 func TestAdmitRefusesUnservedOrg(t *testing.T) {
 	a, db := fixture(t, `{}`)
 	ctx, now := context.Background(), time.Now()
-	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: orgA, Status: "suspended", Revision: 2, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "cell-a"}, now); err != nil {
+	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: orgA, Status: "suspended", Revision: 2, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "cell-a"}, now, tenancy.ExternalSend{State: "plan", Since: now.Add(-8 * 24 * time.Hour).Unix(), PerHour: 30, RecipientsPerDay: 200}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Admit(ctx, "x", users.User{ID: "a1", OrgID: orgA}, []string{"r@x.test"}, install, now); !errors.Is(err, tenancy.ErrNotServed) {

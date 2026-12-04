@@ -150,6 +150,10 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			seenRecipients[key] = true
 		}
 		all = append(all, recipients...)
+		if len(all) > s.recipientLimit() {
+			http.Error(w, "too many recipients", http.StatusUnprocessableEntity)
+			return
+		}
 		if err := validateClientDeliveryShape(strings.TrimSpace(delivery.Ciphertext)); err != nil {
 			http.Error(w, fmt.Sprintf("delivery %d: %s", i, err), http.StatusBadRequest)
 			return
@@ -163,6 +167,9 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(all) == 0 {
 		http.Error(w, "no deliveries supplied", http.StatusBadRequest)
+		return
+	}
+	if !s.preflightHostedRecipients(w, r, all) {
 		return
 	}
 	inReplyTo, references, ok := s.replyThreadingFor(w, r, strings.TrimSpace(req.ReplyToMessageID), strings.TrimSpace(req.ReplyToMailbox))

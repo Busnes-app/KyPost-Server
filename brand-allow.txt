@@ -42,3 +42,7 @@ backend/internal/processor/kycalendar_forward.go:// KyCalendar.s tenancy design 
 # Follow-up: in-app server text that names a product, not yet routed through brand.
 backend/internal/api/(kydrive_handlers|kydrive_office|kycalendar_handlers|flag_tasks|kymessage_handlers|kymessage_status|kypulse_handlers|mcp|mcp_out_of_office|pgp_stepup|sso_stepup|sso_handlers|native_signon)\.go:.  # follow-up: Go error text and MCP agent text naming suite products
 backend/internal/(pgpmail/keypolicy|users/pgp_device_delivery)\.go:.  # follow-up: Go error text naming the app
+
+# Hosted payment policy uses fixed service origins, not user-visible product names.
+backend/internal/api/send_quota\.go:case "https://id\.staging\.|return "https://billing\.(staging\.)?krotri\.app/billing"  # exact hosted issuer/billing routing identifiers
+frontend/src/app/compose\.ts:body\.billingUrl === "https://billing\.(staging\.)?krotri\.app/billing"  # fixed billing-link allowlist, never display copy

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
@@ -37,6 +38,9 @@ type NativeOutbound struct {
 	ConfigDir, StateRoot, SecretDir string
 	Logger                          *logging.Logger
 	Accounts                        *users.Store
+	SendLedger                      *state.Store
+	Admission                       func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error)
+	Now                             func() time.Time // ordinary budget clock; PostgreSQL uses its shared clock
 	Domains                         *NativeDomainStore
 	Settings                        *Store
 	// Orgs gates an org-bound (multi-tenant) owner's sends (tenancy.Gate); nil holds
@@ -57,6 +61,7 @@ type NativeOutbound struct {
 
 type NativeOutboundResult struct {
 	Accepted, SentSaved bool
+	Queued              bool
 	Independent         bool
 	Deliveries          int
 }
@@ -287,6 +292,13 @@ func DeviceAuthorityCurrent(u users.User, job mailbox.OutboundJob, device state.
 func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, claimPrimary bool) (nativeOutboundClaim, error) {
 	var claim nativeOutboundClaim
 	err := s.withAuthority(ctx, mailboxID, job.From, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, box *mailbox.Store, key []byte, unproven error) error {
+		var recipients []string
+		for _, delivery := range job.Deliveries {
+			recipients = append(recipients, delivery.Recipients...)
+		}
+		if err := s.checkExternal(ctx, u.OrgID, recipients); err != nil {
+			return err
+		}
 		if job.NativeSendEpoch != u.NativeSendEpoch || job.PGPRevision != u.PGPRevision {
 			return ErrNativeOutboundStale
 		}
@@ -312,11 +324,17 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 		job.FromGeneration = x.Generation
 		job.PGPFingerprint = u.PGPFingerprint
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
+			if err := s.admitHostedJob(ctx, u, id, recipients); err != nil {
+				return err
+			}
 			if err := box.QueueOutbound(ctx, key, id, job); err != nil {
 				return err
 			}
 			if !claimPrimary {
 				return nil
+			}
+			if err := s.spendCellBudget(ctx, u.OrgID, id, 0, job.Deliveries[0].Recipients); err != nil {
+				return err
 			}
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, 0, relay.Generation)
 			if err != nil {
@@ -327,6 +345,84 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 		})
 	})
 	return claim, err
+}
+
+// checkExternal rechecks payment policy at enqueue and every retry. An org
+// gate lacking recipient admission grants no hosted send, even if it serves.
+func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipients []string) error {
+	if err := config.CheckRecipientCount(len(recipients), org != ""); err != nil {
+		return err
+	}
+	if org == "" {
+		return nil
+	}
+	gate, ok := s.Orgs.(interface {
+		CheckExternal(context.Context, string, []string, []string, time.Time) ([]string, config.SendQuota, error)
+	})
+	if !ok {
+		return ErrNativeOutboundHeld
+	}
+	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
+	_, _, err := gate.CheckExternal(ctx, org, recipients, s.Domains.InternalSendDomains(), now)
+	return err
+}
+
+// Every hosted retry re-admits the entire immutable message. An expired quota
+// ID is charged again in the current window; within a window it counts once.
+func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id string, recipients []string) error {
+	if u.OrgID == "" {
+		return nil
+	}
+	if s.Admission == nil {
+		return &state.SendAdmissionError{Cause: errors.New("sending quota unavailable")}
+	}
+	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
+	if err := s.SendLedger.EnsureExternalCellBudget(ctx, now); err != nil {
+		return &state.SendAdmissionError{Cause: err}
+	}
+	wait, err := s.Admission(ctx, "native:"+id, u, recipients, config.SendQuota{}, now)
+	if err != nil {
+		return &state.SendAdmissionError{Cause: err, Wait: wait}
+	}
+	return nil
+}
+
+func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, sequence int, recipients []string) error {
+	if org == "" {
+		return nil
+	}
+	gate, ok := s.Orgs.(interface {
+		CheckExternal(context.Context, string, []string, []string, time.Time) ([]string, config.SendQuota, error)
+	})
+	if !ok {
+		return ErrNativeOutboundHeld
+	}
+	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
+	external, _, err := gate.CheckExternal(ctx, org, recipients, s.Domains.InternalSendDomains(), now)
+	if err != nil {
+		return err
+	}
+	if len(external) == 0 {
+		return nil
+	}
+	limit, err := config.ExternalCellRecipientsPerDay.Get()
+	if err != nil {
+		return err
+	}
+	budget, err := s.SendLedger.SpendExternalCell(ctx, "delivery:"+id+":"+strconv.Itoa(sequence), len(external), limit, now)
+	if budget.Alert > 0 && s.Logger != nil {
+		s.Logger.Warn("outside sending cell budget alert", "task_id", "external-send-budget", "target", "cell", "result", strconv.Itoa(budget.Alert)+"_percent", "recipient_count", strconv.Itoa(budget.Used), "limit", strconv.Itoa(limit))
+	}
+	return err
 }
 
 // Queue persists intent without contacting the provider. It is never a send
@@ -341,7 +437,7 @@ func (s NativeOutbound) Queue(ctx context.Context, mailboxID, id string, job mai
 func (s NativeOutbound) Send(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob) (NativeOutboundResult, error) {
 	claim, err := s.queue(ctx, mailboxID, id, job, true)
 	if err != nil {
-		return NativeOutboundResult{}, err
+		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget)}, err
 	}
 	return s.deliver(ctx, claim)
 }
@@ -364,10 +460,23 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if err != nil {
 			return err
 		}
+		total := 0
+		for _, delivery := range job.Deliveries {
+			total += len(delivery.Recipients)
+		}
+		if err := config.CheckRecipientCount(total, u.OrgID != ""); err != nil {
+			return err
+		}
 		if !job.Independent && sequence > 0 && (len(statuses) == 0 || statuses[0].State != "accepted") {
 			return mailbox.ErrOutbound
 		}
 		if u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil) {
+			return ErrNativeOutboundHeld
+		}
+		if sequence < 0 || sequence >= len(job.Deliveries) {
+			return mailbox.ErrOutbound
+		}
+		if err := s.checkExternal(ctx, u.OrgID, job.Deliveries[sequence].Recipients); err != nil {
 			return ErrNativeOutboundHeld
 		}
 		// SES feedback since admission: a pause holds the job until staff lift
@@ -384,6 +493,16 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			}
 		}
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
+			var recipients []string
+			for _, delivery := range job.Deliveries {
+				recipients = append(recipients, delivery.Recipients...)
+			}
+			if err := s.admitHostedJob(ctx, u, id, recipients); err != nil {
+				return err
+			}
+			if err := s.spendCellBudget(ctx, u.OrgID, id, sequence, job.Deliveries[sequence].Recipients); err != nil {
+				return err
+			}
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, sequence, relay.Generation)
 			if err != nil {
 				return err
@@ -393,7 +512,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		})
 	})
 	if err != nil {
-		return NativeOutboundResult{}, err
+		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget)}, err
 	}
 	return s.deliver(ctx, claim)
 }
@@ -574,7 +693,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 			continue
 		}
 		result, submitErr := s.Submit(ctx, mailboxID, id, status.Sequence)
-		if errors.Is(submitErr, ErrNativeOutboundHeld) {
+		if errors.Is(submitErr, ErrNativeOutboundHeld) || errors.Is(submitErr, state.ErrExternalCellBudget) || errors.Is(submitErr, state.ErrSendQuota) {
 			return filingErr
 		}
 		if status.Sequence == 0 {

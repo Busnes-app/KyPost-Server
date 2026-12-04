@@ -33,6 +33,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 func TestNativeOutboundAPIProcess(t *testing.T) {
@@ -56,7 +57,14 @@ func TestNativeOutboundAPIProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "outbound-create", 1, runtimeDirectoryUser(true)))
+	resource := runtimeDirectoryUser(true)
+	var paymentDB *sql.DB
+	if strings.Contains(mode, "hosted-") {
+		paymentDB = makeMultiTenant(t, s)
+		resource["org_id"] = orgA
+		resource["emails"] = []map[string]any{{"value": "one@example.test", "type": "mailbox"}}
+	}
+	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "outbound-create", 1, resource))
 	u, err := s.users.GetBySSOSubIssuer("https://idp.example", "native-runtime-one")
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +135,119 @@ func TestNativeOutboundAPIProcess(t *testing.T) {
 		return w
 	}
 	if deviceMode {
-		deviceID, deviceSecret = qualifyNativeDeviceReceiving(t, s, u.ID, request)
+		if paymentDB != nil {
+			deviceID, deviceSecret = pairNativeDevice(t, s, u.ID, "payment-native")
+		} else {
+			deviceID, deviceSecret = qualifyNativeDeviceReceiving(t, s, u.ID, request)
+		}
+	}
+	if paymentDB != nil {
+		ctx, now := context.Background(), time.Now()
+		o := listed(orgA, "active", 100)
+		if err := tenancy.ApplyOrg(ctx, paymentDB, o, now, tenancy.ExternalSend{State: "none"}); err != nil {
+			t.Fatal(err)
+		}
+		// A forged client grant cannot authorize the mixed list. Any accidental
+		// partial delivery also fails the actual SMTP fixture's recipient census.
+		blocked := request("POST", path, []byte(`{"to":"friend@example.test,visible@outside.test","bcc":"hidden@outside.test","subject":"blocked","body":"not sent","external_send":"plan","external_send_since":1}`))
+		if blocked.Code != 403 || !bytes.Contains(blocked.Body.Bytes(), []byte(`"code":"external_send_blocked"`)) || !bytes.Contains(blocked.Body.Bytes(), []byte("visible@outside.test")) || !bytes.Contains(blocked.Body.Bytes(), []byte("hidden@outside.test")) || bytes.Contains(blocked.Body.Bytes(), []byte("friend@example.test")) {
+			t.Fatalf("mixed/forged refusal: %d %s", blocked.Code, blocked.Body)
+		}
+		if err := tenancy.ApplyOrg(ctx, paymentDB, o, now, tenancy.ExternalSend{State: "ramp", Since: now.Add(-time.Hour).Unix()}); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(mode, "hosted-budget") {
+			t.Setenv(config.ExternalCellRecipientsPerDay.Key, "2")
+			many := make([]string, 101)
+			for i := range many {
+				many[i] = fmt.Sprintf("cap%d@example.test", i)
+			}
+			invalid, _ := json.Marshal(map[string]any{"to": strings.Join(many, ","), "subject": "too many", "body": "unchanged", "recipientLimit": 999999})
+			refused := request("POST", "/api/mail/send", invalid)
+			if refused.Code != 400 || !strings.Contains(refused.Body.String(), "too many recipients") {
+				t.Fatalf("hosted plain cap: %d %s", refused.Code, refused.Body)
+			}
+			wire := scheduledPGPDelivery("one@example.test", now)
+			invalid, _ = json.Marshal(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{{Recipients: many[:60], Ciphertext: wire}, {Recipients: many[60:], Ciphertext: wire}}})
+			refused = request("POST", "/api/mail/send-pgp", invalid)
+			if refused.Code != 422 || !strings.Contains(refused.Body.String(), "too many recipients") {
+				t.Fatalf("hosted PGP batch cap: %d %s", refused.Code, refused.Body)
+			}
+			if _, err := s.globalStore.SpendExternalCell(ctx, "old-cell-send", 2, 2, now); err != nil {
+				t.Fatal(err)
+			}
+			var forged map[string]any
+			_ = json.Unmarshal(body, &forged)
+			forged["externalCellRecipientsPerDay"] = 999999
+			forged["sendQuota"] = map[string]int{"recipientsPerDay": 999999}
+			attempt, _ := json.Marshal(forged)
+			queued := request("POST", path, attempt)
+			var answer struct {
+				Queued bool   `json:"queued"`
+				ID     string `json:"outboxId"`
+				OK     bool   `json:"ok"`
+			}
+			if queued.Code != 202 || json.Unmarshal(queued.Body.Bytes(), &answer) != nil || !answer.Queued || answer.OK || answer.ID == "" {
+				t.Fatalf("budget hold: %d %s", queued.Code, queued.Body)
+			}
+			sender := s.nativeOutbound()
+			for range 10 {
+				if err := sender.Recover(ctx, u.ID, answer.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			statuses, _, err := sender.Status(ctx, u.ID, answer.ID)
+			if err != nil || len(statuses) != 1 || statuses[0].Attempts != 0 || statuses[0].State != "queued" {
+				t.Fatal("budget hold consumed transport attempts", statuses, err)
+			}
+			if messages, recipients, err := s.globalStore.OrgSendUsage(ctx, []string{u.ID}, now.Unix()); err != nil || messages != 1 || recipients != 2 {
+				t.Fatal("same-window retries double charged message", messages, recipients, err)
+			}
+			// Cross the entire daily window and the six-attempt transport budget.
+			// Pending rows have no age expiry; independent sender security is unchanged.
+			future := now.Add(49 * time.Hour)
+			if err := tenancy.MarkPolled(ctx, paymentDB, future); err != nil {
+				t.Fatal(err)
+			}
+			sender.Now = func() time.Time { return future }
+			sender.Orgs = &tenancy.Gate{DB: paymentDB, Now: sender.Now}
+			outside := make([]string, 50)
+			for i := range outside {
+				outside[i] = fmt.Sprintf("new%d@outside.test", i)
+			}
+			if _, err := s.chargeSend(ctx, "day3-member-sends", u.ID, outside, future); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.globalStore.SpendExternalCell(ctx, "day3-cell-sends", 2, 2, future); err != nil {
+				t.Fatal(err)
+			}
+			for range 10 {
+				if err := sender.Recover(ctx, u.ID, answer.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			statuses, _, err = sender.Status(ctx, u.ID, answer.ID)
+			if err != nil || statuses[0].Attempts != 0 || statuses[0].State != "queued" {
+				t.Fatal("member backlog hold consumed attempts", statuses, err)
+			}
+			future = future.Add(25 * time.Hour)
+			if err := tenancy.MarkPolled(ctx, paymentDB, future); err != nil {
+				t.Fatal(err)
+			}
+			if err := sender.Recover(ctx, u.ID, answer.ID); err != nil {
+				t.Fatal(err)
+			}
+			statuses, saved, err := sender.Status(ctx, u.ID, answer.ID)
+			if err != nil || len(statuses) != 1 || statuses[0].State != "accepted" || statuses[0].Attempts != 1 || !saved {
+				t.Fatal("queued mail was lost or not released", statuses, saved, err)
+			}
+			return
+		}
+		sent := request("POST", path, body)
+		if sent.Code != 200 || !bytes.Contains(sent.Body.Bytes(), []byte(`"sentSaved":true`)) {
+			t.Fatalf("paid real send: %d %s", sent.Code, sent.Body)
+		}
+		return
 	}
 	anonymous := httptest.NewRequest("GET", "/api/mail/outbox/00000000-0000-0000-0000-000000000000", nil)
 	unauthorized := httptest.NewRecorder()
@@ -311,7 +431,7 @@ func TestNativeOutboundAPIActualTLSAndPGP(t *testing.T) {
 	certServer := httptest.NewTLSServer(nil)
 	certificate := certServer.TLS.Certificates[0]
 	certServer.Close()
-	modes := []string{"plain", "pgp", "device-plain", "device-pgp", "lost-ack", "refused", "recovery", "scheduled", "kycalendar", "kycalendar-refused", "kycalendar-lost-ack"}
+	modes := []string{"plain", "pgp", "device-plain", "device-pgp", "lost-ack", "refused", "recovery", "scheduled", "kycalendar", "kycalendar-refused", "kycalendar-lost-ack", "hosted-payment", "device-hosted-payment", "hosted-budget", "device-hosted-budget"}
 	if os.Getenv("KYPOST_NATIVE_ANDROID_TEST_SERIAL") != "" {
 		modes = append(modes, "device-android")
 	}
