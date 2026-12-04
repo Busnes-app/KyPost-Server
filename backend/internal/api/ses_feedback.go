@@ -11,18 +11,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 // SES bounce and complaint feedback (docs/superpowers/specs/2026-11-28-ses-feedback-design.md).
-// Every route is 404 unless KYPOST_SES_SNS_TOPIC_ARN is set.
+// Account safety routes are also available with outbound scanning enabled.
 
 const maxSuppressedAddress = 320
 
 // StartSESSweeper expires feedback on idle cells too, on the elected API worker.
 func (s *Server) StartSESSweeper(ctx context.Context) {
-	if s.sesVerifier == nil || s.globalStore == nil {
+	scanning, _ := config.OutboundScanning()
+	if s.sesVerifier == nil && !scanning.Enabled || s.globalStore == nil {
 		return
 	}
 	ticker := time.NewTicker(time.Minute)
@@ -58,7 +60,8 @@ func (s *Server) withSESRateLimit(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) sesOff(w http.ResponseWriter) bool {
-	if s.sesVerifier == nil || s.globalStore == nil {
+	scanning, _ := config.OutboundScanning()
+	if s.sesVerifier == nil && !scanning.Enabled || s.globalStore == nil {
 		http.Error(w, "404 page not found", http.StatusNotFound)
 		return true
 	}
@@ -76,6 +79,10 @@ func sesEventID(messageID string, e sesfeedback.Event) string {
 // its only credential: topic, freshness, signature and certificate host are
 // all checked by the verifier before anything is read or done.
 func (s *Server) handleSESNotification(w http.ResponseWriter, r *http.Request) {
+	if s.sesVerifier == nil {
+		http.NotFound(w, r)
+		return
+	}
 	if s.sesOff(w) {
 		return
 	}

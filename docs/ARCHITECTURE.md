@@ -55,6 +55,8 @@ Classification flow:
 
 ## Project Structure
 
+- `backend/internal/outboundscan/`: the private Rspamd client and the whole-message policy (links only to outside recipients, 1 MB opaque cap). `sso.NativeOutbound.CheckSafety` runs outside authority fences before native queue admission and retry claims; existing sealed outbox intent is the scanner-outage hold. [Contract](OUTBOUND_SCANNING.md).
+
 - `backend/internal/sso/hr_mailbox.go` and `backend/internal/api/hr_mailbox.go`: signed pre-identity HR address reservations in native authority storage. KyIdentity owns HR source mapping, account creation and email writeback. See [contract](NATIVE_PROVISIONING.md#hr-address-reservations).
 
 - `docker-compose.replicas.yml` and `deploy/replicas/haproxy.cfg`: PostgreSQL replicas on one Docker host behind HAProxy, with one shared Ollama; see [Replicas on one host](RUNNING.md#replicas-on-one-host). `backend/internal/replica/` refuses a topology the shared flocks cannot cover and checks the shared settings; `backend/internal/worker/` runs each background role on one replica.

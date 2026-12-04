@@ -1,5 +1,7 @@
 # API Highlights
 
+Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to outside recipients, opaque mail over 1 MB) return `422 {"ok":false,"code":"send_safety","error":"…"}` with no outbox job. A scanner outage returns `503 {"ok":false,"queued":true,"outboxId":"…"}`: the message is held for checks, so don't resubmit it. With scanning on, `GET /api/me` adds `outboundFiles: {localDomains, allowed}` so clients can apply the file rule before encrypting. See [outbound scanning](OUTBOUND_SCANNING.md).
+
 - Public `GET /api/installer/network` returns only client IP, proxy trust and the effective security scheme for edge verification. It uses the product’s configured-origin security fallback; see [installer setup](INSTALLER_SETUP.md).
 
 - Admin backup routes: `GET /api/admin/backup/status`; `POST` to `run`, `export-capsule`, `drill`, `pair-remote`, `pin-key`; `DELETE pairing`; `PUT schedule` under `/api/admin/backup/`. Mutations require the current account credential and CSRF protection, or, for a session signed in through KySignOn, a fresh KySignOn confirmation of that exact action.

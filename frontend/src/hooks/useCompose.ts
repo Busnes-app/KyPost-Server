@@ -28,6 +28,9 @@ import { plusBase } from "../lib/addressText";
 import type { ComposeAttachment, DraftComposePayload } from "../app/types";
 import {
   MAX_ATTACHMENT_BYTES,
+  FILES_WARMUP,
+  outboundFilesRefusal,
+  type OutboundFiles,
   readFileAsAttachment,
   formatBytes,
   keylessRecipientsFrom409,
@@ -85,7 +88,8 @@ class SendNeedsUnlock extends Error {}
 type SendResult = { warning?: string; delayed?: boolean; id?: string; sendAt?: string };
 
 /** Compose state, autosave, PGP send paths and draft saving; rendered by ComposeWindow. */
-export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: UserMailbox[] }) {
+export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: string; mailboxes: UserMailbox[]; outboundFiles?: OutboundFiles }) {
+  const composeFilesBlocked = outboundFiles && !outboundFiles.allowed ? FILES_WARMUP : "";
   // Compose stays on the mailbox it was opened in, whatever happens to the selection.
   const [composeMailbox, setComposeMailbox] = useState("");
   const [composeOpen, setComposeOpen] = useState(false);
@@ -275,6 +279,10 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     const files = Array.from(event.target.files ?? []);
     event.target.value = ""; // allow re-picking the same file
     if (files.length === 0) return;
+    if (composeFilesBlocked) {
+      setComposeError(composeFilesBlocked);
+      return;
+    }
     setComposeError("");
     const total = [...composeAttachments, ...files].reduce((sum, a) => sum + a.size, 0);
     if (total > MAX_ATTACHMENT_BYTES && drive.offerDrive(files)) return;
@@ -951,6 +959,8 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     const stale = () => sendOwner.current !== owner || sendOwnerStale();
     try {
       const recipients = [to, serializeRecipientField(composeCc), serializeRecipientField(composeBcc)].flatMap(splitAddressList);
+      const filesRefused = outboundFilesRefusal(outboundFiles, recipients, composeAttachments.length);
+      if (filesRefused) throw new Error(filesRefused);
       if (!driveChecked && !(await drive.driveRecipientsOk(body, recipients, sendAt))) return;
       // The account's Send delay decides whether Send asks the server to hold
       // the message. Unreadable means not sent, never sent without the delay.
@@ -1213,7 +1223,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     composeOpen, composeSending, composeSavingDraft, composeError, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
-    composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick,
+    composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, setComposeSign, composeSignOverridden,
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,

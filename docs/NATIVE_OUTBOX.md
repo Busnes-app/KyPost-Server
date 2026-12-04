@@ -10,6 +10,8 @@ The local TLS/PGP checks below are qualification, not live AWS/Cloudflare delive
 
 ## Current admission and client responses
 
+With [outbound scanning](OUTBOUND_SCANNING.md) on (required in hosted builds), the whole message passes safety checks before outbox admission and again before a retry claim. Spam, files to outside recipients and opaque mail over 1 MB are refused before a new job exists. Scanner outages are the exception to pre-admission content scanning: only sealed intent is queued, no SMTP claim is taken, and recovery must obtain a fresh safety verdict before delivery. A `503` with `queued:true` and `outboxId` means this hold, never successful sending. Existing jobs receive the same checks; legacy queued bytes have no exemption.
+
 Before queueing or claiming, perform fresh issuer-bound DNS verification of the
 `From` domain, then hold domain, settings, directory and users fences in that
 order. Admit the current signed subject, activity, role, primary address,

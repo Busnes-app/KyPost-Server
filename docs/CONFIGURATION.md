@@ -19,6 +19,8 @@ Environment variables the server reads. `docker-compose.yml` passes the ones `.e
 
 Common variables:
 
+- Native outbound safety: `KYPOST_OUTBOUND_SCAN` is off by default in public builds and required in hosted builds. `KYPOST_OUTBOUND_RSPAMD_URL` (`http://<private-service>:11333/checkv2`) enables it. `KYPOST_OUTBOUND_REJECT_SCORE` defaults to 15 (above 0, at most 1000), `KYPOST_OUTBOUND_SPAM_STRIKES` to 3 (1–1000 within 30 days), and `KYPOST_OUTBOUND_SCAN_TIMEOUT_SECONDS` to 10 (1–30). With scanning on, outside recipients get no files and their end-to-end mail is capped at 1 MB. See [outbound scanning](OUTBOUND_SCANNING.md).
+
 - The host-side setup wizard accepts `ENV_FILE` (default repository `.env`) for an owned regular mode-`0600` file. It saves public setup inputs only; provider/account credentials stay in the protected admin UI. This is a wizard input, not a backend setting.
 
 - `KYPOST_NATIVE_MAIL` (default `false`): opt-in KyIdentity native provisioning and local mailbox API/polling. Requires domain proof; preserves existing IMAP accounts. Direct receiving qualification additionally requires `KYPOST_NATIVE_RECEIVING=true`; compose/client-PGP sending from the primary or an administrator-assigned alias requires the configured operator relay; pickup/system sending remains pending. See [native runtime setup and rollback](NATIVE_PROVISIONING.md#opt-in-native-runtime).

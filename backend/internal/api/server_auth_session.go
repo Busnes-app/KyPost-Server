@@ -21,6 +21,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/totp"
 	"github.com/Busnes-app/kypost-server/backend/internal/captcha"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -913,6 +914,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.orgBlockRoutesEnabled() && !ac.ExportOnly && ac.SSOSession && ac.OrgID != s.staffOrg && u.NativeMailboxSource != "" {
 		me["orgSenderBlocks"] = true
+	}
+	if scan, err := config.OutboundScanning(); err == nil && scan.Enabled {
+		if local, warmup, err := sso.FilePolicy(s.nativeDomains); err == nil {
+			me["outboundFiles"] = map[string]any{"localDomains": local, "allowed": !warmup}
+		}
 	}
 	writeJSON(w, http.StatusOK, me)
 }

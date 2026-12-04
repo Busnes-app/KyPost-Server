@@ -1,0 +1,297 @@
+// Package outboundscan checks native wire deliveries without retaining correspondence.
+// Outside recipients get links, not files: visible MIME may carry only a body, and an
+// opaque PGP/MIME delivery is capped at MaxOpaqueBytes. See docs/OUTBOUND_SCANNING.md.
+package outboundscan
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/mail"
+	"net/netip"
+	"net/textproto"
+	"sort"
+	"strings"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+)
+
+// MaxOpaqueBytes caps end-to-end encrypted mail the server cannot inspect: too small
+// for meaningful files. A modified client can still send this much opaque data.
+const MaxOpaqueBytes = 1 << 20
+
+var (
+	ErrPending    = errors.New("safety checks are temporarily unavailable; your message is queued and will be checked again before sending; do not resubmit")
+	ErrSpam       = errors.New("not sent: this message was blocked by the sending safety policy; review the content, links and recipient list before trying again, or contact support")
+	ErrMetadata   = errors.New("not sent: this message exceeds the sending safety limits; reduce its size or recipients before trying again")
+	ErrFiles      = errors.New("not sent: files can't be attached to mail for outside recipients, or to any mail during a new account's first week; remove them and share them with Drive instead")
+	ErrOpaqueSize = errors.New("not sent: encrypted mail to outside recipients is limited to 1 MB; remove any files and share them with Drive instead")
+)
+
+// Four scans bound parser and engine pressure independently of mailbox workers.
+var slots = make(chan struct{}, 4)
+
+// Outside reports whether any recipient is outside the local domains.
+// localDomains must come from retained domain authority, never the sender's MIME.
+func Outside(recipients, localDomains []string) bool {
+	for _, r := range recipients {
+		_, domain, _ := strings.Cut(r, "@")
+		local := false
+		for _, own := range localDomains {
+			local = local || strings.EqualFold(domain, own)
+		}
+		if !local {
+			return true
+		}
+	}
+	return false
+}
+
+// Check applies the policy to the entire message, before any delivery is admitted.
+// warmup refuses files to every recipient, local ones included.
+func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbox.OutboundDelivery, localDomains []string, warmup bool) (string, error) {
+	if !c.Enabled {
+		return "disabled", nil
+	}
+	total, outside, opaque := 0, false, true
+	var scan [][]byte
+	seen := map[[32]byte]bool{}
+	for _, d := range deliveries {
+		total += len(d.Recipients)
+		if len(d.Raw) == 0 || int64(len(d.Raw)) > mailmsg.MaxInboundMessageBytes {
+			return "metadata", ErrMetadata
+		}
+		for _, r := range d.Recipients {
+			if a, err := mail.ParseAddress(r); err != nil || a.Address != r || !strings.Contains(r, "@") {
+				return "metadata", ErrMetadata
+			}
+		}
+		out := Outside(d.Recipients, localDomains)
+		outside = outside || out
+		if encrypted(d.Raw) {
+			if (out || warmup) && len(d.Raw) > MaxOpaqueBytes {
+				return "opaque_size", ErrOpaqueSize
+			}
+			continue
+		}
+		opaque = false
+		if out || warmup {
+			if err := bodyOnly(d.Raw); err != nil {
+				return "files", err
+			}
+		}
+		if hash := sha256.Sum256(d.Raw); out && !seen[hash] {
+			seen[hash] = true
+			scan = append(scan, d.Raw)
+		}
+	}
+	if total == 0 || total > 100 {
+		return "metadata", ErrMetadata
+	}
+	switch {
+	case !outside:
+		return "internal", nil
+	case opaque && total < 5:
+		return "encrypted_small", nil
+	case opaque:
+		// Metadata only: size above, sending rate, suppression and pause in admission.
+		return "encrypted_metadata", nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		return "unavailable", ErrPending
+	}
+	for _, raw := range scan {
+		if rules, err := rspamd(ctx, c, raw); err != nil {
+			if errors.Is(err, ErrSpam) {
+				return rules, err
+			}
+			return "unavailable", ErrPending
+		}
+	}
+	return "clean", nil
+}
+
+func encrypted(raw []byte) bool {
+	message, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil || len(message.Header["Content-Type"]) != 1 {
+		return false
+	}
+	_, params, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
+	if err != nil || params["boundary"] == "" {
+		return false
+	}
+	body, err := io.ReadAll(message.Body)
+	if err != nil {
+		return false
+	}
+	boundary := []byte("--" + params["boundary"])
+	first, last := bytes.Index(body, boundary), bytes.LastIndex(body, append(append([]byte{}, boundary...), '-', '-'))
+	if first < 0 || last < first || len(bytes.TrimSpace(body[:first])) != 0 || len(bytes.TrimSpace(body[last+len(boundary)+2:])) != 0 {
+		return false
+	}
+	armored, err := pgpmail.ExtractPGPMIMEEncryptedPayload(raw)
+	if err != nil {
+		return false
+	}
+	_, err = pgpmail.InspectEncryptedPackets(armored)
+	return err == nil
+}
+
+// bodyOnly refuses any file: a named or attachment part, or any leaf that is not
+// body text, a calendar alternative or signature data.
+func bodyOnly(raw []byte) error {
+	message, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return ErrMetadata
+	}
+	parts := 0
+	return walk(textproto.MIMEHeader(message.Header), message.Body, 0, &parts)
+}
+
+func walk(h textproto.MIMEHeader, body io.Reader, depth int, parts *int) error {
+	*parts++
+	if depth > 20 || *parts > 1000 {
+		return ErrMetadata
+	}
+	typ, params, err := "text/plain", map[string]string{}, error(nil)
+	if raw := h.Get("Content-Type"); raw != "" {
+		if typ, params, err = mime.ParseMediaType(raw); err != nil {
+			return ErrMetadata
+		}
+	}
+	disposition, details, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
+	if disposition == "attachment" || details["filename"] != "" || params["name"] != "" {
+		return ErrFiles
+	}
+	switch typ {
+	case "text/plain", "text/html", "text/calendar", "text/rfc822-headers", "application/pgp-signature", "application/pkcs7-signature", "application/pgp-encrypted":
+		return nil
+	}
+	if !strings.HasPrefix(typ, "multipart/") || params["boundary"] == "" {
+		return ErrFiles
+	}
+	reader := multipart.NewReader(body, params["boundary"])
+	for {
+		part, err := reader.NextRawPart()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return ErrMetadata
+		}
+		err = walk(part.Header, part, depth+1, parts)
+		_ = part.Close()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// Resolve once, then dial only private addresses. No proxy, redirect or public DNS target.
+func privateDial(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, ErrPending
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil, ErrPending
+	}
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ip.IsPrivate() && !ip.IsLoopback() || ip.Zone() != "" {
+			return nil, ErrPending
+		}
+	}
+	var dialer net.Dialer
+	for _, ip := range ips {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(netip.Addr(ip).String(), port))
+		if err == nil {
+			return conn, nil
+		}
+	}
+	return nil, ErrPending
+}
+
+func rspamd(ctx context.Context, c config.OutboundScanConfig, raw []byte) (string, error) {
+	transport := &http.Transport{Proxy: nil, DialContext: privateDial, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Rspamd, bytes.NewReader(raw))
+	if err != nil {
+		return "", ErrPending
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Pass", "all")
+	response, err := client.Do(req)
+	if err != nil {
+		return "", ErrPending
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", ErrPending
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, (256<<10)+1))
+	if err != nil || len(body) > 256<<10 {
+		return "", ErrPending
+	}
+	var verdict struct {
+		Score   *float64                   `json:"score"`
+		Action  string                     `json:"action"`
+		Skipped *bool                      `json:"is_skipped"`
+		Error   json.RawMessage            `json:"error"`
+		Symbols map[string]json.RawMessage `json:"symbols"`
+	}
+	if json.Unmarshal(body, &verdict) != nil || verdict.Score == nil || verdict.Error != nil && string(verdict.Error) != "null" {
+		return "", ErrPending
+	}
+	if *verdict.Score >= c.RejectScore {
+		var rules []string
+		for id := range verdict.Symbols {
+			if safeRule(id) {
+				rules = append(rules, id)
+			}
+		}
+		sort.Strings(rules)
+		if len(rules) > 32 {
+			rules = rules[:32]
+		}
+		return strings.Join(rules, ","), ErrSpam
+	}
+	if verdict.Skipped == nil || *verdict.Skipped {
+		return "", ErrPending
+	}
+	switch verdict.Action {
+	case "no action", "add header", "rewrite subject", "reject":
+		return "", nil
+	default:
+		return "", ErrPending
+	}
+}
+
+func safeRule(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		if c != '_' && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}

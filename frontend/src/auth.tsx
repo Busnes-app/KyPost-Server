@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import type { OutboundFiles } from "./app/compose";
 
 export type Role = "admin" | "user";
 
@@ -43,6 +44,8 @@ export type AuthState = {
   // for the export page.
   exportOnly?: boolean;
   orgSenderBlocks?: boolean;
+  // Present while outbound scanning is on: which domains are local, and whether files are allowed.
+  outboundFiles?: OutboundFiles;
 };
 
 export const AuthContext = createContext<AuthState>({ authenticated: false });

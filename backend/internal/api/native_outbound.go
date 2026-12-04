@@ -12,12 +12,13 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 func (s *Server) nativeOutbound() sso.NativeOutbound {
-	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate()}
+	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), Safety: s.globalStore}
 	if s.sesVerifier != nil && s.globalStore != nil {
 		out.Feedback, out.SESConfigSet = s.globalStore, s.sesVerifier.ConfigSet()
 	}
@@ -40,6 +41,14 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	// The selected mailbox sends and files Sent; a primary's ID is its user's.
 	mailboxID := cmp.Or(ac.Mailbox, ac.UserID)
 	first, sendErr := sender.Send(r.Context(), mailboxID, id, job)
+	if sso.Refused(sendErr) {
+		writeSafetyRefusal(w, sendErr)
+		return
+	}
+	if errors.Is(sendErr, outboundscan.ErrPending) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": outboundscan.ErrPending.Error(), "outboxId": id, "queued": true, "ok": false})
+		return
+	}
 	if first.Independent {
 		s.finishNativeDirectSend(w, r, sender, mailboxID, id, first, len(sent) > 0, warning)
 		return
@@ -219,4 +228,31 @@ func (s *Server) handleNativeOutboxStatus(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"outboxId": id, "deliveries": statuses, "sentSaved": sentSaved})
+}
+
+// filesRefused applies the links-only file rule to recipients the server can see.
+func (s *Server) filesRefused(recipients []string) error {
+	c, err := config.OutboundScanning()
+	if err != nil {
+		return outboundscan.ErrPending
+	}
+	if !c.Enabled {
+		return nil
+	}
+	local, warmup, err := sso.FilePolicy(s.nativeDomains)
+	if err != nil {
+		return err
+	}
+	if warmup || outboundscan.Outside(recipients, local) {
+		return outboundscan.ErrFiles
+	}
+	return nil
+}
+
+func writeSafetyRefusal(w http.ResponseWriter, err error) {
+	if sso.Refused(err) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "send_safety", "ok": false})
+		return
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": outboundscan.ErrPending.Error(), "ok": false})
 }

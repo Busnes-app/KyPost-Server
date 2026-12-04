@@ -82,7 +82,7 @@ export function App() {
   const [suiteApps, setSuiteApps] = useState<SuiteApp[]>([]);
   const meetingOrigin = calendarOrigin(suiteApps);
   const elementOrigin = chatOrigin(suiteApps);
-  const compose = useCompose({ userId: auth?.userId, mailboxes });
+  const compose = useCompose({ userId: auth?.userId, mailboxes, outboundFiles: auth?.outboundFiles });
   // The compose deep link (lib/composeLink.ts): /compose holds it, and the first
   // signed-in page opens it as a new draft.
   // A link never autosaves over the tab's earlier unsent draft (it opens with autosave off instead).

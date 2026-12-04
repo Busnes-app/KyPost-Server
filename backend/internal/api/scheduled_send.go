@@ -251,6 +251,10 @@ func (s *Server) scheduleSend(w http.ResponseWriter, r *http.Request, ac AuthCon
 	j.ID, j.UserID, j.Mailbox = id, ac.UserID, cmp.Or(ac.Mailbox, ac.UserID)
 	j.Job.PGPFingerprint = u.PGPFingerprint
 	if j.Native {
+		if err := s.nativeOutbound().CheckSafety(r.Context(), j.Mailbox, id, j.Job); sso.Refused(err) {
+			writeSafetyRefusal(w, err)
+			return
+		}
 		// Frozen so a released and re-added alias cannot inherit the job.
 		fromAddress, _, err := s.ssoLifecycle.NativeAddressFor(j.Job.From)
 		if err != nil {
@@ -585,6 +589,8 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 				_ = s.nativeOutbound().Recover(ctx, j.Mailbox, j.ID)
 			}
 			return "queued", "handed to the outbox for delivery"
+		case sso.Refused(err):
+			return state.ScheduledReturning, err.Error()
 		case errors.Is(err, sso.ErrNativeOutboundStale):
 			return state.ScheduledReturning, reasonSender
 		case errors.Is(err, state.ErrNativeSendDevice):

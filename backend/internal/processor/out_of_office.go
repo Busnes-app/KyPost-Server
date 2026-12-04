@@ -35,7 +35,7 @@ var (
 			domains = sso.NewNativeDomainStore(p.configDir)
 		}
 		return sso.NativeOutbound{ConfigDir: p.configDir, StateRoot: p.stateDir, SecretDir: config.SecretDir(), Accounts: p.users,
-			Domains: domains, Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log}.Queue(ctx, mailboxID, id, job)
+			Domains: domains, Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log, Safety: p.globalStore}.Queue(ctx, mailboxID, id, job)
 	}
 	// oooAddressOrg is the org of the account owning an active native
 	// address, "" for none or on any read failure.

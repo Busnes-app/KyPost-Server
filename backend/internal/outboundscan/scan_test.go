@@ -1,0 +1,213 @@
+package outboundscan
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+)
+
+const (
+	cleanVerdict = `{"score":0,"action":"no action","is_skipped":false,"symbols":{}}`
+	gtube        = "XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X"
+	eicar        = `X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*`
+)
+
+// fixture answers like Rspamd: GTUBE in the body scores as spam.
+func fixture(t *testing.T, answer string) (config.OutboundScanConfig, *atomic.Int32) {
+	t.Helper()
+	calls := new(atomic.Int32)
+	httpd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte(gtube)) {
+			_, _ = io.WriteString(w, `{"score":1000,"action":"reject","is_skipped":true,"symbols":{"GTUBE":{},"private name":{}}}`)
+			return
+		}
+		_, _ = io.WriteString(w, answer)
+	}))
+	t.Cleanup(httpd.Close)
+	return config.OutboundScanConfig{Enabled: true, Rspamd: httpd.URL + "/checkv2", RejectScore: 15, Timeout: time.Second}, calls
+}
+
+func plain(body string) []byte {
+	return []byte("From: b@local.test\r\nTo: a@outside.test\r\n\r\n" + body + "\r\n")
+}
+
+func withFile(name, typ, content string) []byte {
+	return []byte("From: b@local.test\r\nTo: a@outside.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhello\r\n--x\r\nContent-Type: " + typ + "\r\nContent-Disposition: attachment; filename=\"" + name + "\"\r\n\r\n" + content + "\r\n--x--\r\n")
+}
+
+func one(to string, raw []byte) []mailbox.OutboundDelivery {
+	return []mailbox.OutboundDelivery{{Recipients: []string{to}, Raw: raw}}
+}
+
+func TestContentVerdicts(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, body string
+		want               error
+	}{
+		{"clean", cleanVerdict, "hello", nil},
+		{"gtube", cleanVerdict, gtube, ErrSpam},
+		{"skipped", `{"score":0,"action":"no action","is_skipped":true}`, "hello", ErrPending},
+		{"missing score", `{"action":"no action","is_skipped":false}`, "hello", ErrPending},
+		{"engine error", `{"score":0,"action":"no action","is_skipped":false,"error":"x"}`, "hello", ErrPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := fixture(t, tc.answer)
+			rules, err := Check(context.Background(), c, one("a@outside.test", plain(tc.body)), []string{"local.test"}, false)
+			if err != tc.want {
+				t.Fatalf("verdict %q: %v, want %v", rules, err, tc.want)
+			}
+			if tc.want == ErrSpam && rules != "GTUBE" {
+				t.Fatalf("unsafe rules %q", rules)
+			}
+		})
+	}
+}
+
+func TestOutsideFilesRefusedByContent(t *testing.T) {
+	c, calls := fixture(t, cleanVerdict)
+	for _, raw := range [][]byte{
+		withFile("eicar.com", "application/octet-stream", eicar),
+		withFile("report.pdf", "application/pdf", "MZ\x90\x00 an exe renamed pdf"),
+		withFile("notes.txt", "text/plain", "an innocent text file"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: image/png\r\n\r\nPNG\r\n--x--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: multipart/mixed; boundary=y\r\n\r\n--y\r\nContent-Type: text/plain; name=\"a.zip\"\r\n\r\nPK\r\n--y--\r\n--x--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: message/rfc822\r\n\r\nFrom: x@y.test\r\n\r\nforwarded\r\n"),
+	} {
+		if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err != ErrFiles {
+			t.Fatalf("outside file: %v\n%s", err, raw)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("refused file reached the scanner")
+	}
+	// Krotri-to-Krotri attachments are unaffected outside warm-up; warm-up refuses them too.
+	raw := withFile("notes.txt", "text/plain", "x")
+	if verdict, err := Check(context.Background(), c, one("a@local.test", raw), []string{"local.test"}, false); err != nil || verdict != "internal" {
+		t.Fatalf("internal attachment: %s %v", verdict, err)
+	}
+	if _, err := Check(context.Background(), c, one("a@local.test", raw), []string{"local.test"}, true); err != ErrFiles {
+		t.Fatalf("warm-up internal attachment: %v", err)
+	}
+	if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, true); err != ErrFiles {
+		t.Fatalf("warm-up outside attachment: %v", err)
+	}
+	// A body with a calendar alternative and signature data is not a file.
+	signed := []byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nhi\r\n--a\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\n--a--\r\n--s\r\nContent-Type: application/pgp-signature\r\n\r\nsig\r\n--s--\r\n")
+	if _, err := Check(context.Background(), c, one("a@outside.test", signed), []string{"local.test"}, true); err != nil {
+		t.Fatalf("body-only message refused: %v", err)
+	}
+}
+
+func TestWholeMessagePolicy(t *testing.T) {
+	identity, err := pgpmailtest.GenerateIdentity("Scanner test", "a@outside.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := plain("hello")
+	cipher, err := pgpmail.EncryptMIME(raw, []string{identity.ArmoredPublicKey}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !encrypted(cipher) || encrypted(append(append([]byte{}, cipher...), []byte("plaintext epilogue")...)) || encrypted([]byte(strings.Replace(string(cipher), "\r\n\r\n", "\r\n\r\nplaintext preamble\r\n", 1))) {
+		t.Fatal("ciphertext exemption admitted visible plaintext or refused valid OpenPGP")
+	}
+	for _, tc := range []struct {
+		name             string
+		n                int
+		plaintext, local bool
+		want             string
+		calls            int
+	}{
+		{"four encrypted", 4, false, false, "encrypted_small", 0},
+		{"five encrypted", 5, false, false, "encrypted_metadata", 0},
+		{"mixed", 4, true, false, "clean", 1},
+		{"internal", 5, true, true, "internal", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, calls := fixture(t, cleanVerdict)
+			domain := "outside.test"
+			if tc.local {
+				domain = "local.test"
+			}
+			var deliveries []mailbox.OutboundDelivery
+			for i := range tc.n {
+				body := cipher
+				if tc.plaintext && i == 0 {
+					body = raw
+				}
+				deliveries = append(deliveries, mailbox.OutboundDelivery{Recipients: []string{fmt.Sprintf("r%d@%s", i, domain)}, Raw: body})
+			}
+			verdict, err := Check(context.Background(), c, deliveries, []string{"local.test"}, false)
+			if err != nil || verdict != tc.want || int(calls.Load()) != tc.calls {
+				t.Fatalf("verdict=%s error=%v calls=%d", verdict, err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestOpaqueOutsideMailCapped(t *testing.T) {
+	identity, err := pgpmailtest.GenerateIdentity("Scanner test", "a@outside.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	big, err := pgpmail.EncryptMIME(plain(strings.Repeat("y", MaxOpaqueBytes)), []string{identity.ArmoredPublicKey}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, calls := fixture(t, cleanVerdict)
+	if _, err := Check(context.Background(), c, one("a@outside.test", big), []string{"local.test"}, false); err != ErrOpaqueSize {
+		t.Fatalf("opaque outside over 1 MB: %v", err)
+	}
+	if verdict, err := Check(context.Background(), c, one("a@local.test", big), []string{"local.test"}, false); err != nil || verdict != "internal" {
+		t.Fatalf("opaque internal: %s %v", verdict, err)
+	}
+	if _, err := Check(context.Background(), c, one("a@local.test", big), []string{"local.test"}, true); err != ErrOpaqueSize {
+		t.Fatalf("opaque internal during warm-up: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("opaque mail reached the scanner")
+	}
+}
+
+func TestMetadataAndScannerRefusal(t *testing.T) {
+	c, _ := fixture(t, cleanVerdict)
+	var many []mailbox.OutboundDelivery
+	for i := range 101 {
+		many = append(many, mailbox.OutboundDelivery{Recipients: []string{fmt.Sprintf("r%d@outside.test", i)}, Raw: plain("x")})
+	}
+	if _, err := Check(context.Background(), c, many, nil, false); err != ErrMetadata {
+		t.Fatalf("recipient bound: %v", err)
+	}
+	c.Rspamd = "http://127.0.0.1:1/checkv2"
+	if _, err := Check(context.Background(), c, one("a@outside.test", plain("x")), nil, false); err != ErrPending {
+		t.Fatalf("down: %v", err)
+	}
+	if _, err := privateDial(context.Background(), "tcp", "192.0.2.1:1234"); err != ErrPending {
+		t.Fatal("public scanner allowed")
+	}
+}
+
+func FuzzScannerPolicy(f *testing.F) {
+	f.Add("From: a@local.test\r\nContent-Type: text/plain\r\n\r\nhello")
+	f.Fuzz(func(t *testing.T, raw string) {
+		if len(raw) > 1<<16 {
+			t.Skip()
+		}
+		_ = encrypted([]byte(raw))
+		_ = bodyOnly([]byte(raw))
+	})
+}

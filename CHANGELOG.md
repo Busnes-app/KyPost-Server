@@ -19,6 +19,8 @@ version.
 
 ## Unreleased
 
+- Outbound safety checks for native mail, required in hosted builds and off by default when self-hosted. Mail to outside recipients can't carry files (share them with Drive), opaque end-to-end mail to them is capped at 1 MB, and plaintext is scored by a private Rspamd before it enters the outbox. Spam refusals count toward the account pause. A scanner outage queues mail rather than sending it unchecked. Hosted accounts can't add files at all until the first-payment signal is wired in. See `docs/OUTBOUND_SCANNING.md`.
+
 - The private hosted image gets the Krotri Mail web app. The Dockerfile's frontend stage takes a `KY_BRAND` build argument, which is empty (KyPost) in every public build, and the hosted pipeline sets it to `krotri`. A hosted server refuses to start with any other web app. Public images are checked to serve KyPost. Self-hosted installs need no change.
 
 - The public build is KyPost again: page title, install name, notifications and server mail name KyPost, and new encrypted mail carries `[Encrypted] Email Sent by KyPost`. Only our private hosted build is Krotri Mail. Either build recognises both encrypted placeholders. The theme picker follows ky-ui 0.17.0: Keystone replaces Ocean and Damson replaces Ky, and a saved Ocean or Ky choice moves to its replacement.

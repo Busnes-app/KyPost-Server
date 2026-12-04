@@ -336,6 +336,9 @@ func (s *Server) sendNativeITIP(ctx context.Context, feature string, u users.Use
 		}
 		return nil
 	}
+	if sso.Refused(sendErr) {
+		return refuse(http.StatusUnprocessableEntity, "send_safety", sendErr.Error())
+	}
 	f := refuse(http.StatusServiceUnavailable, "smtp_failed", "the mail relay did not accept the message; retry later")
 	if first.Deliveries == 0 && nativeRefusedBeforeQueue(sendErr) {
 		return f

@@ -28,6 +28,7 @@ func TestInstallSendQuotaEnv(t *testing.T) {
 }
 
 func TestCheckEnvRefusesBadSESFeedbackSettings(t *testing.T) {
+	hostedScannerEnv(t)
 	t.Setenv("KYPOST_SEND_MESSAGES_PER_HOUR", "0")
 	t.Setenv(SESTopicARNEnv, "arn:aws:sqs:eu-central-1:123456789012:not-a-topic")
 	err := CheckEnv()

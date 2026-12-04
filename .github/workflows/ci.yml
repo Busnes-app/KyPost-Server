@@ -149,6 +149,7 @@ jobs:
           go test -run='^$' -fuzz='^FuzzParseRuleText$' -fuzztime=20s ./internal/rules/
           go test -run='^$' -fuzz='^FuzzDefaultPatterns$' -fuzztime=20s ./internal/redaction/
           go test -run='^$' -fuzz='^FuzzReplyThreading$' -fuzztime=20s ./internal/mailmsg/
+          go test -run='^$' -fuzz='^FuzzScannerPolicy$' -fuzztime=20s ./internal/outboundscan/
           go test -run='^$' -fuzz='^FuzzParseHeaderFieldsRecords$' -fuzztime=20s ./internal/adapters/imap/
 
   # The required names. Each is green only when the checks and every one of its

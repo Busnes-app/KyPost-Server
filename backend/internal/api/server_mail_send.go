@@ -709,6 +709,13 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		References:  references,
 		Calendar:    req.CalendarReply,
 	}, bccList)
+	// Links only: refused before the server could encrypt files out of sight.
+	if len(req.Attachments) > 0 {
+		if err := s.filesRefused(recipients); err != nil {
+			writeSafetyRefusal(w, err)
+			return
+		}
+	}
 
 	// Signing on the user's behalf needs a private key this server can open, and
 	// no account has one any more: client custody keeps it in the browser, and

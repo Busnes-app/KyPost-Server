@@ -14,6 +14,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -53,6 +54,7 @@ type NativeOutbound struct {
 	// SESConfigSet, with Feedback, is the cell's SES configuration set, which
 	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
 	SESConfigSet string
+	Safety       *state.Store
 }
 
 type NativeOutboundResult struct {
@@ -285,6 +287,10 @@ func DeviceAuthorityCurrent(u users.User, job mailbox.OutboundJob, device state.
 // queue holds current authority through both enqueue and the primary claim so
 // a worker cannot win the first attempt between the foreground's transactions.
 func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, claimPrimary bool) (nativeOutboundClaim, error) {
+	scanErr := s.CheckSafety(ctx, mailboxID, id, job)
+	if scanErr != nil && !errors.Is(scanErr, outboundscan.ErrPending) {
+		return nativeOutboundClaim{}, scanErr
+	}
 	var claim nativeOutboundClaim
 	err := s.withAuthority(ctx, mailboxID, job.From, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, box *mailbox.Store, key []byte, unproven error) error {
 		if job.NativeSendEpoch != u.NativeSendEpoch || job.PGPRevision != u.PGPRevision {
@@ -315,7 +321,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if err := box.QueueOutbound(ctx, key, id, job); err != nil {
 				return err
 			}
-			if !claimPrimary {
+			if !claimPrimary || scanErr != nil {
 				return nil
 			}
 			delivery, token, err := box.ClaimOutbound(ctx, key, id, 0, relay.Generation)
@@ -326,6 +332,9 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			return nil
 		})
 	})
+	if err == nil && claimPrimary {
+		err = scanErr
+	}
 	return claim, err
 }
 
@@ -356,6 +365,9 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	stored, _, _, err := box.ReadOutbound(ctx, key, id)
 	_ = box.Close()
 	if err != nil {
+		return NativeOutboundResult{}, err
+	}
+	if err := s.CheckSafety(ctx, mailboxID, id, stored); err != nil {
 		return NativeOutboundResult{}, err
 	}
 	var claim nativeOutboundClaim
@@ -581,7 +593,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 			primaryAccepted = result.Accepted
 		}
 		if submitErr != nil {
-			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) {
+			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) || Refused(submitErr) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
 					return quarantineErr
 				}

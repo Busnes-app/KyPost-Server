@@ -10,6 +10,8 @@ All code under `backend/`. Produces the `kypost-server` binary consumed by the c
 
 ## Local Contracts
 
+- **Native outbound safety:** read [OUTBOUND_SCANNING.md](../docs/OUTBOUND_SCANNING.md) before changing native queue or claim admission, the ciphertext test, the file rule or spam strikes. `NativeOutbound.CheckSafety` checks the whole job outside the authority fences. An unavailable scanner may store sealed intent but never claims SMTP. `sso.FilePolicy` is the only source of local domains and warm-up. Logs stay content-free.
+
 - **PostgreSQL writer scope:** read the [writer inventory](../docs/superpowers/specs/2026-11-30-kypost-per-org-locks.md) before changing send admission, shared session/SES writes, or ingress settlement. Send admission takes the canonical org key and reads membership in the charge snapshot. Preserve the global revocation, capacity and purge gates.
 
 - Table-mode scheduled-job execution uses the database clock for send/retry/draft admission, relative retry/cancel delays, execution/return deadlines and final-row retention. `ScheduledNow` refuses a failed read; it never falls back to host time. A clock refusal at either the initial or dispatch read retains the prior quota/held reason and byte-identical sealed job/summary while setting its database retry delay; an empty transient retry reason never clears that retained reason. Status CAS, claimant recovery and uncertain-send refusal remain unchanged. Ordinary stores retain caller clocks. `TestTableScheduledClaimsUseDatabaseClock` covers skew, competing claims and no fallback; `TestTableScheduledSweepIgnoresReplicaClock` exercises the real sweeper with a transient SMTP refusal. Request-time scheduling/Send-delay admission and remaining MH4 jobs still require their clock audit.
