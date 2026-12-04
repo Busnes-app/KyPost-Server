@@ -463,6 +463,15 @@ jobs:
       - name: build
         run: npm run build
 
+      - name: install the locked Chromium test browser
+        run: npx --no-install playwright install --with-deps chromium
+
+      - name: hosted payment refusal in the real compose page
+        working-directory: backend
+        env:
+          KYPOST_BROWSER_PAYMENT_PROOF: "1"
+        run: go test -race -count=1 -p 2 -timeout=5m ./internal/api -run '^TestExternalSendBrowserProof$'
+
       - name: Ky and Krotri builds name their own brand (ky-ui check-brand --built)
         run: ../scripts/check-brand-builds.sh
 
