@@ -409,10 +409,10 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 			raw = stamped // else DeliverID refuses raw for the same reason
 		}
 	}
-	var messageID string
+	var messageID, directID string
 	var submission error
 	if c.relay.Mode == "direct" && (s.Feedback != nil || c.orgID != "") {
-		submission = s.deliverDirect(ctx, c, raw)
+		directID, submission = s.deliverDirect(ctx, c, raw)
 	} else {
 		messageID, submission = c.relay.DeliverID(c.from, c.delivery.Recipients, raw)
 	}
@@ -445,8 +445,18 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	defer box.Close()
 	// Without the key the outcome is still recorded; only compaction and Sent wait.
 	key, keyErr := cryptutil.LoadKey(s.keyPath())
-	if err := box.CompleteOutbound(finish, key, c.id, c.sequence, c.token, submission); err != nil {
+	if directID != "" {
+		err = box.CompleteTrackedOutbound(finish, key, c.id, c.sequence, c.token, submission, directID)
+	} else {
+		err = box.CompleteOutbound(finish, key, c.id, c.sequence, c.token, submission)
+	}
+	if err != nil {
 		return result, mailbox.ErrOutbound
+	}
+	if directID != "" && result.Accepted {
+		if err := s.reconcileOutboundFeedback(finish, box, key, c.id); err != nil && s.Logger != nil {
+			s.Logger.Error("direct acceptance accounting deferred", "correlation_id", c.id, "result", "ledger_unavailable")
+		}
 	}
 	if result.Accepted {
 		err := keyErr
@@ -458,40 +468,42 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	return result, submission
 }
 
-func (s NativeOutbound) deliverDirect(ctx context.Context, c nativeOutboundClaim, raw []byte) error {
+func (s NativeOutbound) deliverDirect(ctx context.Context, c nativeOutboundClaim, raw []byte) (string, error) {
 	refused := &textproto.Error{Code: 451, Msg: "direct delivery attribution or egress identity unavailable"}
 	if s.Feedback == nil || len(c.delivery.Recipients) != 1 || c.orgID != "" && (c.relay.SourceIP == "" || c.relay.FeedbackDomain == "") {
-		return refused
+		return "", refused
 	}
 	key, err := cryptutil.LoadKey(s.keyPath())
 	if err != nil {
-		return refused
+		return "", refused
 	}
 	id := mailmsg.DirectDeliveryID(key, c.source, c.id, c.sequence)
 	registration, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	err = s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
 	cancel()
 	if err != nil {
-		return refused
+		return "", refused
 	}
-	err = c.relay.DeliverDirect(c.from, c.delivery.Recipients, raw, id)
-	if err == nil || errors.Is(err, mailmsg.ErrSMTPAcceptedThenFailed) {
-		// Failure to count acceptance cannot erase the pre-network attribution or
-		// turn accepted mail into retryable mail. A later report counts it too.
-		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		var recordErr error
-		for _, wait := range []time.Duration{0, 100 * time.Millisecond, time.Second} {
-			time.Sleep(wait)
-			if recordErr = s.Feedback.AcceptDirectDelivery(finish, id); recordErr == nil || finish.Err() != nil {
-				break
-			}
+	return id, c.relay.DeliverDirect(c.from, c.delivery.Recipients, raw, id)
+}
+
+func (s NativeOutbound) reconcileOutboundFeedback(ctx context.Context, box *mailbox.Store, key []byte, id string) error {
+	pending, err := box.PendingOutboundFeedback(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, f := range pending {
+		if s.Feedback == nil {
+			return state.ErrDirectFeedback
 		}
-		if recordErr != nil && s.Logger != nil {
-			s.Logger.Error("direct acceptance accounting deferred", "correlation_id", c.id, "result", "ledger_unavailable")
+		if err := s.Feedback.AcceptDirectDelivery(ctx, f.ID); err != nil {
+			return err
+		}
+		if err := box.AcknowledgeOutboundFeedback(ctx, key, id, f.Sequence, f.ID); err != nil {
+			return err
 		}
 	}
-	return err
+	return nil
 }
 
 // sesRecordRetries spaces the attempts to map an accepted message's SES ID.
@@ -589,6 +601,10 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 		return err
 	}
 	job, statuses, sent, err := box.ReadOutbound(ctx, key, id)
+	var accountingErr error
+	if err == nil {
+		accountingErr = s.reconcileOutboundFeedback(ctx, box, key, id)
+	}
 	_ = box.Close()
 	if err != nil {
 		return err
@@ -603,9 +619,9 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 			accepted = accepted || status.State == "accepted"
 		}
 	}
-	var filingErr error
+	filingErr := accountingErr
 	if accepted && len(job.Sent) > 0 && sent == 0 {
-		filingErr = s.FileSent(ctx, mailboxID, id)
+		filingErr = errors.Join(filingErr, s.FileSent(ctx, mailboxID, id))
 	}
 	for _, status := range statuses {
 		if ctx.Err() != nil {

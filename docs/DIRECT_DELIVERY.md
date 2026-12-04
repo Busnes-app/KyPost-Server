@@ -207,7 +207,8 @@ provision the collector, a provider subscription or a wildcard receiving mailbox
 ordinary native reception is not automatically redirected to this API. Retries on
 503 are safe; a 204 acknowledges processing, not a match or inbox delivery.
 
-The endpoint requires:
+The endpoint bounds outer headers to 16 KiB and 64 continuation lines before
+MIME or DKIM parsing. The endpoint requires:
 
 - A valid outer DKIM signature from the enrolled signer covering From, Date,
   Content-Type and the complete report body. `Authentication-Results`, envelope
@@ -232,8 +233,13 @@ a replay cannot restore a suppression staff removed. Attribution and events expi
 with the existing 30-day message window; bounce suppressions stay 365 days and
 complaint suppressions until staff remove them. User erasure cascades to attribution.
 
-SMTP acceptance counts each recipient once; a pre-DNS attempt alone does not
-inflate the rate denominator. An authenticated downstream report can count an
+SMTP acceptance commits a durable mailbox-local accounting marker in the same
+transaction as its accepted status. It stays discoverable, even without a Sent
+copy or after Sent filing, until the idempotent root-ledger count succeeds and
+is acknowledged. Compaction waits for that acknowledgment. A prolonged ledger
+outage or coordinator restart therefore retries accounting, never SMTP. SMTP
+acceptance counts each recipient once; a pre-DNS attempt alone does not inflate
+the rate denominator. An authenticated downstream report can count an
 otherwise uncertain delivery for reputation policy, but **never changes its outbox
 state or authorizes a retry**. Failed attribution persistence refuses before network.
 

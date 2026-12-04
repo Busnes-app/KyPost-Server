@@ -448,7 +448,7 @@ var PurgeCoverage = map[string]string{
 	"mailbox.shared_reads":          "directories",
 	"mailbox.incoming_replacements": "directories", "mailbox.imported": "directories", "mailbox.import_verdicts": "directories", "mailbox.receipts": "directories",
 	"mailbox.usage": "directories", "mailbox.changes": "directories", "mailbox.outbox": "directories",
-	"mailbox.outbox_deliveries": "directories", "mailbox.outbox_independent": "directories",
+	"mailbox.outbox_deliveries": "directories", "mailbox.outbox_independent": "directories", "mailbox.outbox_feedback": "directories",
 	"mailbox.bodies": "directories", "mailbox.body_tombstones": "directories", "mailbox.body_orphans": "directories",
 	"ingress.routes": "ingress", "ingress.bindings": "ingress",
 	"tenancy.import_leases": "ingress", "tenancy.retired_bindings": "ingress", "tenancy.mailbox_members": "ingress", "volumes.documents": "documents", "volumes.doc_keys": "doc_keys", "volumes.accounts": "users.json",

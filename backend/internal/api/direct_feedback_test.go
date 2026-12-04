@@ -96,6 +96,8 @@ func TestDirectFeedbackAuthenticatesReporterAndFrozenTenant(t *testing.T) {
 		code int
 	}{
 		{"unsigned DSN", []byte(raw), 403},
+		{"excessive outer folding", append([]byte("Subject: x\r\n"+strings.Repeat(" x\r\n", 65)), valid...), 400},
+		{"oversized outer header", append([]byte("Subject: "+strings.Repeat("x", 16<<10)+"\r\n"), valid...), 400},
 		{"customer mailbox with genuine provider DKIM", sign(strings.Replace(raw, "reports@reporter.example", "customer@reporter.example", 1)), 403},
 		{"reporter From prepended to customer-signed mail", append([]byte("From: reports@reporter.example\r\n"), sign(strings.Replace(raw, "reports@reporter.example", "customer@reporter.example", 1))...), 400},
 		{"forged Authentication-Results", []byte("Authentication-Results: trusted; dkim=pass header.d=reporter.example\r\n" + raw), 403},

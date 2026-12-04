@@ -16,6 +16,25 @@ import (
 )
 
 const MaxReport = 256 << 10
+const maxOuterHeader = 16 << 10
+const maxOuterFolds = 64
+
+func boundedOuterHeader(raw []byte) bool {
+	end := bytes.Index(raw, []byte("\r\n\r\n"))
+	if lf := bytes.Index(raw, []byte("\n\n")); lf >= 0 && (end < 0 || lf < end) {
+		end = lf
+	}
+	if end < 0 || end > maxOuterHeader {
+		return false
+	}
+	folds := 0
+	for line := range bytes.SplitSeq(raw[:end], []byte("\n")) {
+		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
+			folds++
+		}
+	}
+	return folds <= maxOuterFolds
+}
 
 var ErrReport = errors.New("invalid direct delivery report")
 var idPattern = regexp.MustCompile(`^[0-9a-f]{48}$`)
@@ -81,7 +100,7 @@ func ValidID(id string) bool { return idPattern.MatchString(id) }
 // delivery ID in the same outer body. Neither Message-ID nor X-Ky-Org is authority.
 func Parse(raw []byte) (Report, error) {
 	var out Report
-	if len(raw) > MaxReport {
+	if len(raw) > MaxReport || !boundedOuterHeader(raw) {
 		return out, ErrReport
 	}
 	m, err := mail.ReadMessage(bytes.NewReader(raw))

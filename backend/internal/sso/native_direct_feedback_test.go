@@ -17,6 +17,59 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
+type directCountOutage struct {
+	*state.Store
+	unavailable bool
+	calls       int
+}
+
+func (f *directCountOutage) AcceptDirectDelivery(ctx context.Context, id string) error {
+	f.calls++
+	if f.unavailable {
+		return errors.New("accounting outage")
+	}
+	return f.Store.AcceptDirectDelivery(ctx, id)
+}
+
+func TestNativeDirectAccountingSurvivesOutageWithoutSentOrReport(t *testing.T) {
+	ctx := context.Background()
+	sender, u, job := outboundFixture(t)
+	ledger, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	feedback := &directCountOutage{Store: ledger, unavailable: true}
+	sender.Feedback = feedback
+	if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(sender.ConfigDir, "native-relay.json"), sender.keyPath(), mailmsg.DomainRelay{Mode: "direct", Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "mail.example.test"}); err != nil {
+		t.Fatal(err)
+	}
+	job.Sent = nil
+	sends := 0
+	mailmsg.SetDirectTransportForTest(func(string, []string, []byte) error { sends++; return nil })
+	t.Cleanup(func() { mailmsg.SetDirectTransportForTest(nil) })
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := sender.Send(ctx, u.ID, id, job); err != nil || !result.Accepted || sends != 1 {
+		t.Fatal(result, err, sends)
+	}
+	pending, err := sender.Pending(ctx, u.ID, 10)
+	if err != nil || len(pending) != 1 || pending[0] != id {
+		t.Fatal("accepted accounting work disappeared after the outage", pending, err)
+	}
+	// A new coordinator opens the durable accepted work, not another SMTP claim.
+	restarted := sender
+	feedback.unavailable = false
+	if err := restarted.Recover(ctx, u.ID, id); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := restarted.Pending(ctx, u.ID, 10); err != nil || len(pending) != 0 || sends != 1 || feedback.calls < 2 {
+		t.Fatal("accounting did not reconcile independently of SMTP", pending, err, sends, feedback.calls)
+	}
+}
+
 type transientDirectCount struct {
 	*state.Store
 	calls int
@@ -77,14 +130,14 @@ func TestNativeDirectFeedbackAttributionPrecedesWireAndCannotRetryUncertainty(t 
 	if err := sender.Recover(ctx, u.ID, id); !errors.Is(err, mailmsg.ErrSMTPAcceptanceUncertain) || len(seen) != 2 || seen[0] == seen[1] {
 		t.Fatal("independent direct attempts", seen, err)
 	}
-	if feedback.calls != 2 {
-		t.Fatal("transient accounting failure was not retried", feedback.calls)
+	if feedback.calls != 1 {
+		t.Fatal("accepted accounting attempt missing", feedback.calls)
 	}
 	if _, err := ledger.ApplyDirectFeedback(ctx, seen[0], "one@example.net", state.SESHard, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if err := sender.Recover(ctx, u.ID, id); err != nil || len(seen) != 2 {
-		t.Fatal("report retried uncertain or accepted delivery", err, len(seen))
+	if err := sender.Recover(ctx, u.ID, id); err != nil || len(seen) != 2 || feedback.calls != 2 {
+		t.Fatal("accounting recovery retried uncertain or accepted delivery", err, len(seen), feedback.calls)
 	}
 	statuses, _, err := sender.Status(ctx, u.ID, id)
 	if err != nil || len(statuses) != 2 || statuses[0].State != "uncertain" || statuses[1].State != "accepted" {
