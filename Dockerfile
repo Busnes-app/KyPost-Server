@@ -47,6 +47,10 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend .
 COPY --from=backend-builder /app/pgp-wasm .pgp-wasm
+# Empty is the public Ky web app. Only the private hosted pipeline builds this stage with
+# KY_BRAND=krotri (ky-ui README "Brand"); a hosted binary refuses any other web app, and
+# scripts/check-release-image.sh refuses a public image that is not Ky.
+ARG KY_BRAND=
 RUN npm run build
 
 # Nothing in the runtime path is JavaScript: the frontend is static files from

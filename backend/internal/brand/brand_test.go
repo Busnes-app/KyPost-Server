@@ -45,3 +45,20 @@ func TestBuildSelectsProfile(t *testing.T) {
 		t.Fatalf("Name() = %q, EncryptedMailSubject() = %q", Name(), EncryptedMailSubject())
 	}
 }
+
+// Only a web app titled with the build's name passes; a missing one fails too.
+func TestCheckFrontend(t *testing.T) {
+	dir := t.TempDir()
+	if err := checkFrontend(dir, "Krotri Mail"); err == nil {
+		t.Fatal("a missing web app passed")
+	}
+	if err := os.WriteFile(dir+"/index.html", []byte("<title>KyPost</title>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkFrontend(dir, "Krotri Mail"); err == nil {
+		t.Fatal("the Ky web app passed as Krotri Mail")
+	}
+	if err := checkFrontend(dir, "KyPost"); err != nil {
+		t.Fatal(err)
+	}
+}

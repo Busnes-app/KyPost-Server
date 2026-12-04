@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: check-release-image.sh <image>
-# Fails unless the image is a release build: its binary carries no end-to-end or hosted build tag, and a
-# complete multi-tenant configuration still meets the refusal, both at the entrypoint's bootstrap
+# Fails unless the image is a release build: it serves the Ky web app, its binary carries no
+# end-to-end or hosted build tag, and a complete multi-tenant configuration still meets the refusal, both at the entrypoint's bootstrap
 # and in the server process (KyCalendar docs/superpowers/specs/2026-11-24-multi-tenant-e2e-design.md,
 # Mechanism).
 set -euo pipefail
@@ -11,6 +11,14 @@ cid=$(docker create "$image")
 run=kypost-release-check-$$
 trap 'docker rm -f "$cid" "$run" >/dev/null 2>&1; rm -rf "$dir"' EXIT
 docker cp -q "$cid:/usr/local/bin/kypost-server" "$dir/kypost-server"
+docker cp -q "$cid:/opt/kypost/frontend" "$dir/frontend"
+
+# The public image serves the Ky web app; only the private hosted image is Krotri.
+grep -qF '<title>KyPost</title>' "$dir/frontend/index.html" ||
+  { echo "::error::$image: the web app is not titled KyPost" >&2; exit 1; }
+if grep -l Krotri "$dir/frontend/index.html" "$dir/frontend/manifest.webmanifest" "$dir/frontend/sw.js"; then
+  echo "::error::$image: the public web app names Krotri" >&2; exit 1
+fi
 
 info=$(go version -m "$dir/kypost-server")
 grep -q -P '^\t(mod|dep)\tgithub.com/Busnes-app/kypost-server/backend\t' <<<"$info" ||

@@ -1720,7 +1720,7 @@ func (s *Server) handleFrontend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	frontendDir := config.EnvOrDefault("FRONTEND_DIR", "/opt/kypost/frontend")
+	frontendDir := config.FrontendDir()
 	indexPath := filepath.Join(frontendDir, "index.html")
 
 	requestPath := path.Clean("/" + r.URL.Path)
