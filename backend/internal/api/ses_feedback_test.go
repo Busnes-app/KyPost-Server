@@ -102,9 +102,10 @@ func sesBounce(sesID, kind string, addrs ...string) string {
 	return `{"eventType":"Bounce","mail":{"messageId":"` + sesID + `","tags":{"ses:configuration-set":["` + sesTestConfigSet + `"]}},"bounce":{"bounceType":"` + kind + `","bouncedRecipients":[` + strings.Join(r, ",") + `]}}`
 }
 
-// Off unless KYPOST_SES_SNS_TOPIC_ARN is set: the endpoint is 404 and a
-// recorded suppression does not stop a send.
-func TestSESFeedbackOffByDefault(t *testing.T) {
+// Transport configuration cannot disable retained suppression and pause policy.
+func TestFeedbackWithoutSES(t *testing.T) {
+	t.Setenv("KYPOST_SES_SNS_TOPIC_ARN", "")
+	t.Setenv("KYPOST_SES_CONFIGURATION_SET", "")
 	f := newScheduledFixture(t, "250 queued")
 	rec := httptest.NewRecorder()
 	f.srv.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/ses/sns", strings.NewReader(`{}`)))
@@ -114,8 +115,23 @@ func TestSESFeedbackOffByDefault(t *testing.T) {
 	if _, err := f.srv.globalStore.RecordSESEvent(context.Background(), "n:0", f.userID, "", state.SESHard, "bob@example.com", time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if code := sendNow(f); code != http.StatusOK {
-		t.Fatalf("send with feedback off: %d", code)
+	if code := sendNow(f); code != http.StatusUnprocessableEntity {
+		t.Fatalf("send to retained suppression without SES: %d", code)
+	}
+	ctx, now := context.Background(), time.Now().Unix()
+	if err := f.srv.globalStore.RecordSESMessage(ctx, "historical", f.userID, "", 50, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{"a@example.com", "b@example.com"} {
+		if _, err := f.srv.globalStore.RecordSESEvent(ctx, address, f.userID, "historical", state.SESHard, address, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := f.post("/api/mail/send", map[string]any{"to": "new@example.com", "subject": "x", "body": "x", "mode": "plain"}).Code; code != http.StatusForbidden {
+		t.Fatalf("send from paused account without SES: %d", code)
+	}
+	if _, data := f.smtp.counts(); data != 0 {
+		t.Fatalf("%d messages reached SMTP", data)
 	}
 }
 
@@ -123,7 +139,6 @@ func TestSESFeedbackOffByDefault(t *testing.T) {
 // before charging or dialling.
 func TestSESSuppressionRefusesEverySendPath(t *testing.T) {
 	f := newScheduledFixture(t, "250 queued")
-	enableSESFeedback(t, f.srv)
 	ctx := context.Background()
 	at := sendTime()
 	scheduled := f.schedule(t, at, nil) // to bob@example.com, charged when it goes out
@@ -169,7 +184,6 @@ func TestSESSuppressionRefusesEverySendPath(t *testing.T) {
 
 func TestSESOwnSuppressionList(t *testing.T) {
 	f := newScheduledFixture(t, "250 queued")
-	enableSESFeedback(t, f.srv)
 	ctx, now := context.Background(), time.Now().Unix()
 	_, _ = f.srv.globalStore.RecordSESEvent(ctx, "n:0", f.userID, "", state.SESHard, "bounced@example.com", now)
 	_, _ = f.srv.globalStore.RecordSESEvent(ctx, "n:1", f.userID, "", state.SESComplaint, "angry@example.com", now)

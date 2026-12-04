@@ -65,14 +65,20 @@ User management (admin only). Every non-GET route needs a step-up bound to the e
 - `POST /api/users/{id}/clear-mfa`
 - `PUT /api/users/{id}/key-setup` (body `{"required":true|false}`: "Require key setup", sends the user through encryption setup at their next sign-in whatever the policy; sets a flag only, audited; users list shows `keySetupRequired`)
 - `PUT /api/users/{id}/send-quota` (body `{"sendQuota":{"messagesPerHour","recipientsPerDay"}}` overrides the account's sending quota; `{"sendQuota":null}` returns it to the install-wide one; in multi-tenant mode an override can only lower the hosted 20 messages an hour and 100 recipients a day)
-- `POST /api/users/{id}/send-pause/lift` (SES feedback on only: lifts an automatic sending pause after review; rates restart from the lift; audited; 404 when the account is not paused)
-- `POST /api/users/{id}/suppressions/remove` (SES feedback on only: body `{"address"}` removes one suppression entry, a complaint included; audited)
-- `GET /api/admin/send-pauses` (SES feedback on only, platform admin: `{"pauses":[{scope,userId,orgId,pausedAt,reason}]}`; `scope` is `account`, `org` or `cell`)
-- `POST /api/admin/send-pauses/lift` (SES feedback on only, platform admin, step-up: body `{"scope":"org","orgId"}` or `{"scope":"cell"}` lifts an org or the cell breaker; that breaker's rates restart from the lift; audited; 404 when not paused)
+- `POST /api/users/{id}/send-pause/lift` (lifts an automatic sending pause after review; rates restart from the lift; audited; 404 when the account is not paused)
+- `POST /api/users/{id}/suppressions/remove` (body `{"address"}` removes one suppression entry, a complaint included; audited)
+- `GET /api/admin/send-pauses` (platform admin: `{"pauses":[{scope,userId,orgId,pausedAt,reason}]}`; `scope` is `account`, `org` or `cell`)
+- `POST /api/admin/send-pauses/lift` (platform admin, step-up: body `{"scope":"org","orgId"}` or `{"scope":"cell"}` lifts an org or the cell breaker; that breaker's rates restart from the lift; audited; 404 when not paused)
 
-SES feedback (all 404 unless `KYPOST_SES_SNS_TOPIC_ARN` is set; [design](superpowers/specs/2026-11-28-ses-feedback-design.md)):
+Outbound feedback policy is always enabled with the shared ledger, independent of SES. Historical records and the existing staff authorization/step-up rules are retained. Intake transports are optional:
+
+- `POST /api/feedback/direct` — exact raw RFC 5322 DSN/ARF MIME, at most 256 KiB; no session credential. Requires a configured `KYPOST_DIRECT_REPORTERS` rule and a valid outer DKIM signature covering From, Date, Content-Type and the entire report body. The returned original must contain the server-stamped per-recipient delivery ID. The enrolled reporting mailbox, signer, report kind and frozen recipient domain must match. 404 with no enrollment, 400 malformed/oversized, 403 unverified/outside enrollment, 503 retryable signing-key lookup/storage/restore/clock failure; 204 for processed or unknown/nonmatching attribution, without disclosure. Replays cannot restore removed suppressions. See [direct report trust and enrollment](DIRECT_DELIVERY.md#authenticated-delivery-reports).
+
+SES/SNS intake ([design](superpowers/specs/2026-11-28-ses-feedback-design.md)):
 
 - `POST /api/ses/sns` — the SNS subscription endpoint. No session: the body must be an SNS message of the configured topic, at most 320 KiB, timestamped within 24 hours, signed with `SignatureVersion` 2 by a certificate from `https://sns.<region>.amazonaws.com/SimpleNotificationService-<hex>.pem`. 403 for a bad signature, 400 otherwise; 503 (a database failure, a signing certificate that could not be fetched, the certificate fetch budget, or more than a burst of 60 then 10 a second from one address) asks SNS to retry. A `SubscriptionConfirmation` is confirmed only for that topic and host. A bounce or complaint not tagged with this cell's configuration set is dropped unstored. An event held pending a message-ID mapping returns 202; an applied or ignored notification returns 200.
+Provider-independent management (503 if the ledger is unavailable):
+
 - `GET /api/send/suppressions` — the caller's suppression list, `{"suppressions":[{address,reason,at}]}`; `reason` is `bounce` (kept 365 days) or `complaint`.
 - `DELETE /api/send/suppressions/{address}` — removes one of the caller's `bounce` entries; a `complaint` entry is 403 (staff only).
 - Any send to a suppressed address is refused whole with 422 `{"error","suppressed":[…]}` and nothing charged; a paused account's sends get 403. Scheduled sends return to Drafts with the same reason.

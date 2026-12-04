@@ -33,7 +33,7 @@ func (s *Server) relayStatus(c mailmsg.DomainRelay, exists bool) map[string]any 
 	status := map[string]any{
 		"configured": exists, "domain": domain, "domains": append([]string{}, c.Domains...),
 		"retiredDomains": append([]string{}, c.RetiredDomains...), "issuer": c.Issuer,
-		"host": c.Host, "port": c.Port, "generation": c.Generation, "mode": c.Mode,
+		"host": c.Host, "sourceIP": c.SourceIP, "feedbackDomain": c.FeedbackDomain, "port": c.Port, "generation": c.Generation, "mode": c.Mode,
 		"transport": map[bool]string{true: "mx-starttls", false: "implicit-tls"}[c.Mode == "direct"], "authRequired": c.Mode != "direct", "sendingEnabled": s.nativeMail && exists,
 		"dkim": c.DKIMRecords(s.dkimNow()),
 	}
@@ -58,14 +58,16 @@ func (s *Server) handleNativeMailRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Mode         string   `json:"mode"`
-		Host         string   `json:"host"`
-		Port         int      `json:"port"`
-		SMTPUsername string   `json:"smtpUsername"`
-		SMTPPassword string   `json:"smtpPassword"`
-		Domains      []string `json:"domains"`
-		Password     string   `json:"password"`
-		AuthSecret   string   `json:"authSecret"`
+		Mode           string   `json:"mode"`
+		Host           string   `json:"host"`
+		SourceIP       string   `json:"sourceIP"`
+		FeedbackDomain string   `json:"feedbackDomain"`
+		Port           int      `json:"port"`
+		SMTPUsername   string   `json:"smtpUsername"`
+		SMTPPassword   string   `json:"smtpPassword"`
+		Domains        []string `json:"domains"`
+		Password       string   `json:"password"`
+		AuthSecret     string   `json:"authSecret"`
 	}
 	if !s.nativeDomainGate(w, r, &body) {
 		return
@@ -80,7 +82,7 @@ func (s *Server) handleNativeMailRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Domains alone change only the set and keep the relay generation.
-	domainsOnly := body.Mode == "" && body.Domains != nil && body.Host == "" && body.Port == 0 && body.SMTPUsername == "" && body.SMTPPassword == ""
+	domainsOnly := body.Mode == "" && body.Domains != nil && body.Host == "" && body.SourceIP == "" && body.FeedbackDomain == "" && body.Port == 0 && body.SMTPUsername == "" && body.SMTPPassword == ""
 	prior, exists, err := mailmsg.ReadDomainRelay(path, keyPath)
 	if err != nil {
 		http.Error(w, mailmsg.ErrDomainRelay.Error(), http.StatusConflict)
@@ -166,7 +168,7 @@ func (s *Server) handleNativeMailRelay(w http.ResponseWriter, r *http.Request) {
 			body.Port = 465
 		}
 		c, err = mailmsg.SaveDomainRelay(ctx, path, keyPath, mailmsg.DomainRelay{
-			Mode: body.Mode, Domains: domains, Issuer: settings.IssuerURL, Host: body.Host, Port: body.Port, Username: body.SMTPUsername, Password: body.SMTPPassword,
+			Mode: body.Mode, Domains: domains, Issuer: settings.IssuerURL, Host: body.Host, SourceIP: body.SourceIP, FeedbackDomain: body.FeedbackDomain, Port: body.Port, Username: body.SMTPUsername, Password: body.SMTPPassword,
 		})
 	}
 	if err != nil {
