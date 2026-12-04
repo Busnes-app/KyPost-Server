@@ -10,7 +10,9 @@ import (
 func TestDomainRelayDirectProtectedRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path, keyPath := filepath.Join(dir, "relay"), filepath.Join(dir, "key")
-	profile, err := SaveDomainRelay(context.Background(), path, keyPath, directTestProfile())
+	configured := directTestProfile()
+	configured.SourceIP, configured.FeedbackDomain = "8.8.4.4", "feedback.example.test"
+	profile, err := SaveDomainRelay(context.Background(), path, keyPath, configured)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +27,7 @@ func TestDomainRelayDirectProtectedRoundTrip(t *testing.T) {
 	if err = saved.Check(context.Background()); err == nil {
 		t.Fatal("direct profile reported SMTP AUTH ready")
 	}
-	for _, mutate := range []func(*DomainRelay){func(c *DomainRelay) { c.Password = "credential" }, func(c *DomainRelay) { c.Port = 465 }, func(c *DomainRelay) { c.Mode = "unknown" }, func(c *DomainRelay) { c.Host = "127.0.0.1" }} {
+	for _, mutate := range []func(*DomainRelay){func(c *DomainRelay) { c.Password = "credential" }, func(c *DomainRelay) { c.Port = 465 }, func(c *DomainRelay) { c.Mode = "unknown" }, func(c *DomainRelay) { c.Host = "127.0.0.1" }, func(c *DomainRelay) { c.SourceIP = "127.0.0.1" }, func(c *DomainRelay) { c.SourceIP = "not-an-ip" }, func(c *DomainRelay) { c.FeedbackDomain = "not-a-domain" }, func(c *DomainRelay) { c.Mode = "" }} {
 		bad := saved
 		mutate(&bad)
 		if bad.Validate() == nil {

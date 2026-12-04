@@ -310,7 +310,7 @@ type Server struct {
 	// rooted at the same state directory.
 	classifier  *classifier.HTTPClient
 	globalStore *state.Store
-	// sesVerifier is non-nil when SES feedback is on (KYPOST_SES_SNS_TOPIC_ARN).
+	// sesVerifier enables SNS intake only; feedback policy uses globalStore.
 	sesVerifier *sesfeedback.Verifier
 	// shared is globalStore when this server is a PostgreSQL replica (UseSharedState): the
 	// security state every replica shares lives there. nil keeps it in memory.
@@ -837,6 +837,7 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/send/suppressions/{address}", s.withAuth(s.withSameOrigin(s.handleOwnSuppressionRemove)))
 	// SNS signs the body; the verifier checks it before anything else.
 	mux.HandleFunc("POST /api/ses/sns", withTokenAuth(s.withSESRateLimit(s.handleSESNotification)))
+	mux.HandleFunc("POST /api/feedback/direct", withTokenAuth(s.withSESRateLimit(s.handleDirectFeedback)))
 	mux.HandleFunc("GET /api/users/{id}/imap-config", s.withRefusedAdmin(s.handleAdminUserIMAPConfig))
 	mux.HandleFunc("PUT /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))
 	mux.HandleFunc("DELETE /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))

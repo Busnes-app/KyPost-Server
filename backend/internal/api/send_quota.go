@@ -31,7 +31,7 @@ func (s *Server) installSendQuota() config.SendQuota {
 
 // sendAdmitter is the one send admission, shared with out-of-office replies.
 func (s *Server) sendAdmitter() sendadmit.Admitter {
-	return sendadmit.Admitter{Store: s.globalStore, Tenancy: s.tenancy, StaffOrg: s.staffOrg, SES: s.sesVerifier != nil}
+	return sendadmit.Admitter{Store: s.globalStore, Tenancy: s.tenancy, StaffOrg: s.staffOrg}
 }
 
 // chargeSend counts one message to recipients against the user's quota and

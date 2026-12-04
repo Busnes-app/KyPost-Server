@@ -370,10 +370,10 @@ func TestOutOfOfficeSkipsMaskedDelivery(t *testing.T) {
 	}
 }
 
-// With SES feedback on, an auto-reply skips a suppressed sender and a paused account.
-func TestOutOfOfficeReplySESFeedback(t *testing.T) {
-	t.Setenv(config.SESTopicARNEnv, "arn:aws:sns:eu-central-1:123456789012:ses-feedback")
-	t.Setenv(config.SESConfigSetEnv, "kypost-cell-a")
+// Auto-replies enforce retained feedback even without a notification provider.
+func TestOutOfOfficeReplyFeedbackWithoutSES(t *testing.T) {
+	t.Setenv(config.SESTopicARNEnv, "")
+	t.Setenv(config.SESConfigSetEnv, "")
 	now := time.Now().Unix()
 	for name, tc := range map[string]struct {
 		setup func(h *oooHarness)

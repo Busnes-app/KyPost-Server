@@ -15,21 +15,21 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
-// SES bounce and complaint feedback (docs/superpowers/specs/2026-11-28-ses-feedback-design.md).
-// Every route is 404 unless KYPOST_SES_SNS_TOPIC_ARN is set.
+// Feedback enforcement and management use the shared ledger, independently of
+// notification transport. Only SNS intake requires SES configuration.
 
 const maxSuppressedAddress = 320
 
-// StartSESSweeper expires feedback on idle cells too, on the elected API worker.
-func (s *Server) StartSESSweeper(ctx context.Context) {
-	if s.sesVerifier == nil || s.globalStore == nil {
+// StartFeedbackSweeper expires feedback on idle cells too, on the elected API worker.
+func (s *Server) StartFeedbackSweeper(ctx context.Context) {
+	if s.globalStore == nil {
 		return
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		if err := s.globalStore.SweepSES(ctx, time.Now().Unix()); err != nil && ctx.Err() == nil {
-			s.logger.Warn("SES retention sweep failed", "error", err.Error())
+			s.logger.Warn("feedback retention sweep failed", "error", err.Error())
 		}
 		select {
 		case <-ctx.Done():
@@ -57,9 +57,9 @@ func (s *Server) withSESRateLimit(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) sesOff(w http.ResponseWriter) bool {
-	if s.sesVerifier == nil || s.globalStore == nil {
-		http.Error(w, "404 page not found", http.StatusNotFound)
+func (s *Server) feedbackOff(w http.ResponseWriter) bool {
+	if s.globalStore == nil {
+		http.Error(w, "feedback ledger unavailable; retry", http.StatusServiceUnavailable)
 		return true
 	}
 	return false
@@ -76,7 +76,11 @@ func sesEventID(messageID string, e sesfeedback.Event) string {
 // its only credential: topic, freshness, signature and certificate host are
 // all checked by the verifier before anything is read or done.
 func (s *Server) handleSESNotification(w http.ResponseWriter, r *http.Request) {
-	if s.sesOff(w) {
+	if s.sesVerifier == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if s.feedbackOff(w) {
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, sesfeedback.MaxBody+1))
@@ -186,7 +190,7 @@ func (s *Server) applySESNotice(r *http.Request, m sesfeedback.Message) (bool, e
 
 // handleOwnSuppressions lists the caller's suppression list.
 func (s *Server) handleOwnSuppressions(w http.ResponseWriter, r *http.Request) {
-	if s.sesOff(w) {
+	if s.feedbackOff(w) {
 		return
 	}
 	ac, _ := authFromContext(r)
@@ -200,7 +204,7 @@ func (s *Server) handleOwnSuppressions(w http.ResponseWriter, r *http.Request) {
 
 // handleOwnSuppressionRemove removes one of the caller's bounce entries.
 func (s *Server) handleOwnSuppressionRemove(w http.ResponseWriter, r *http.Request) {
-	if s.sesOff(w) {
+	if s.feedbackOff(w) {
 		return
 	}
 	ac, _ := authFromContext(r)
@@ -209,7 +213,7 @@ func (s *Server) handleOwnSuppressionRemove(w http.ResponseWriter, r *http.Reque
 
 // handleUserSuppressionRemove is staff removing any entry, complaints included.
 func (s *Server) handleUserSuppressionRemove(w http.ResponseWriter, r *http.Request) {
-	if s.sesOff(w) {
+	if s.feedbackOff(w) {
 		return
 	}
 	var body struct {
@@ -249,7 +253,7 @@ func (s *Server) removeSuppression(w http.ResponseWriter, r *http.Request, userI
 
 // handleSendPauses lists the paused accounts for staff review.
 func (s *Server) handleSendPauses(w http.ResponseWriter, r *http.Request) {
-	if s.sesOff(w) {
+	if s.feedbackOff(w) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -264,7 +268,7 @@ func (s *Server) handleSendPauses(w http.ResponseWriter, r *http.Request) {
 // handleSendPauseLift is staff lifting a pause after review: step-up confirmed
 // and audited. Rates restart from the lift.
 func (s *Server) handleSendPauseLift(w http.ResponseWriter, r *http.Request) {
-	if s.sesOff(w) {
+	if s.feedbackOff(w) {
 		return
 	}
 	id := r.PathValue("id")
@@ -279,7 +283,7 @@ func (s *Server) handleSendPauseLift(w http.ResponseWriter, r *http.Request) {
 // ({"scope":"org","orgId":…}) or the cell's ({"scope":"cell"}): step-up
 // confirmed and audited, like an account lift.
 func (s *Server) handleBreakerLift(w http.ResponseWriter, r *http.Request) {
-	if s.sesOff(w) {
+	if s.feedbackOff(w) {
 		return
 	}
 	var body struct {

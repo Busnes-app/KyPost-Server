@@ -70,7 +70,7 @@ type DNSRecord struct {
 var dkimSelector = regexp.MustCompile(`^kypost-[0-9a-f]{8}$`)
 
 // Signed when present (RFC 6376 section 5.4.1). Bcc never reaches the wire.
-var dkimSignedHeaders = []string{"From", "To", "Cc", "Subject", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References", "MIME-Version", "Content-Type", "Content-Transfer-Encoding"}
+var dkimSignedHeaders = []string{"From", "To", "Cc", "Subject", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References", "MIME-Version", "Content-Type", "Content-Transfer-Encoding", "X-KyPost-Delivery-ID"}
 
 // at is the stored form of a time: UTC, whole seconds, so re-sealing is stable.
 func at(t time.Time) time.Time { return t.UTC().Truncate(time.Second) }
