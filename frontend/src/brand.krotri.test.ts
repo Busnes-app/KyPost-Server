@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LegalFooter } from "./components/LegalFooter";
 // The hosted (Krotri) profile, as KY_BRAND=krotri selects it at build; brand.test.ts covers Ky.
 vi.mock("./ky-ui/brand.json", async () => ({ default: (await import("./ky-ui/brand-krotri.json")).default }));
-import { APP_NAME, ENCRYPTED_SUBJECT } from "./brand";
+vi.mock("./ky-ui/brand-build.json", async () => ({ default: (await import("./ky-ui/brand-build-krotri.json")).default }));
+import { APP_NAME, ENCRYPTED_SUBJECT, LEGAL_LINKS, OPERATOR_LINE } from "./brand";
 import { LEGACY_OUTER_PLACEHOLDER_SUBJECT, OUTER_PLACEHOLDER_SUBJECT, isOuterPlaceholderSubject } from "./lib/pgpClient";
 
 describe("brand (Krotri)", () => {
@@ -12,6 +16,23 @@ describe("brand (Krotri)", () => {
     expect(isOuterPlaceholderSubject(OUTER_PLACEHOLDER_SUBJECT)).toBe(true);
     expect(isOuterPlaceholderSubject(LEGACY_OUTER_PLACEHOLDER_SUBJECT)).toBe(true);
     expect(isOuterPlaceholderSubject("[Encrypted] Email sent by someone")).toBe(false);
+  });
+
+  it("keeps the build's legal links and nonbreaking operator phrases", () => {
+    expect(OPERATOR_LINE).toBe("Krotri is operated by busnes.app LLC. Built on Ky Technologies.");
+    expect(LEGAL_LINKS).toEqual({ eula: "https://krotri.com/eula.html", privacy: "https://krotri.com/privacy.html" });
+  });
+
+  it("renders safe new-tab legal links above the exact operator text", () => {
+    const node = document.createElement("div");
+    node.innerHTML = renderToStaticMarkup(createElement(LegalFooter));
+    const links = [...node.querySelectorAll("a")];
+    expect(links.map((link) => [link.textContent, link.getAttribute("href"), link.target, link.rel])).toEqual([
+      ["EULA", LEGAL_LINKS?.eula, "_blank", "noopener noreferrer"],
+      ["Privacy Policy", LEGAL_LINKS?.privacy, "_blank", "noopener noreferrer"],
+    ]);
+    expect(node.querySelector(".ky-legal-line")?.textContent).toBe(OPERATOR_LINE);
+    expect(node.querySelector("footer")?.lastElementChild?.className).toBe("ky-legal-line");
   });
 
   it("names the Krotri product", () => {
