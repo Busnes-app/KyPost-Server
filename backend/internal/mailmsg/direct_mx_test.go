@@ -56,8 +56,11 @@ func TestDirectMXSMTPRecipientEvidence(t *testing.T) {
 			}
 			defer ln.Close()
 			attempts := 0
-			directDial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			directDial = func(ctx context.Context, network, address, sourceIP string) (net.Conn, error) {
 				attempts++
+				if sourceIP != "8.8.4.4" {
+					t.Errorf("dedicated source identity lost: %q", sourceIP)
+				}
 				switch address {
 				case "8.8.4.4:25":
 					return nil, errors.New("controlled connection refusal")
@@ -155,7 +158,9 @@ func TestDirectMXSMTPRecipientEvidence(t *testing.T) {
 					}
 				}
 			}()
-			err = directTestProfile().Deliver("mailbox@example.test", []string{"visible@Example.Test"}, []byte(relayProofMIME))
+			profile := directTestProfile()
+			profile.SourceIP = "8.8.4.4"
+			err = profile.Deliver("mailbox@example.test", []string{"visible@Example.Test"}, []byte(relayProofMIME))
 			var code *textproto.Error
 			switch mode {
 			case "accepted":
@@ -239,7 +244,7 @@ func TestDirectMXDNSAndDestinationRefusals(t *testing.T) {
 				}
 				return []net.IP{net.ParseIP("127.0.0.1")}, nil
 			}
-			directDial = func(context.Context, string, string) (net.Conn, error) {
+			directDial = func(context.Context, string, string, string) (net.Conn, error) {
 				t.Error("refused destination dialed")
 				return nil, errors.New("unexpected dial")
 			}

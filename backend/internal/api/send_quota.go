@@ -32,7 +32,7 @@ func (s *Server) installSendQuota() config.SendQuota {
 
 // sendAdmitter is the one send admission, shared with out-of-office replies.
 func (s *Server) sendAdmitter() sendadmit.Admitter {
-	a := sendadmit.Admitter{Store: s.globalStore, Tenancy: s.tenancy, StaffOrg: s.staffOrg, SES: s.sesVerifier != nil}
+	a := sendadmit.Admitter{Store: s.globalStore, Tenancy: s.tenancy, StaffOrg: s.staffOrg}
 	if s.multiTenant() {
 		a.LocalDomains = s.nativeDomains.InternalSendDomains()
 	}

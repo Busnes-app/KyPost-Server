@@ -30,14 +30,13 @@ type Admitter struct {
 	Store        *state.Store
 	Tenancy      *sql.DB
 	StaffOrg     string
-	SES          bool     // SES feedback on: pauses and suppressions refuse first
 	LocalDomains []string // established domains served by this cell, from local authority
 	CheckOnly    bool     // hosted native callers defer the charge to the immutable outbox job
 }
 
 // Admit charges one message from u to recipients under id, which keeps a
 // retry from counting twice, on the shared clock (state.SendNow). In
-// order: SES pauses and suppressions, the org being served, then the
+// order: feedback pauses and suppressions, the org being served, then the
 // account's quota (config.MemberSendQuota) and its org's ceiling in one
 // statement. It fails closed. A quota refusal says how long to wait.
 func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients []string, install config.SendQuota, now time.Time) (time.Duration, error) {
@@ -51,10 +50,8 @@ func (a Admitter) Admit(ctx context.Context, id string, u users.User, recipients
 	if err != nil {
 		return 0, err
 	}
-	if a.SES {
-		if err := a.Store.SendRefusal(ctx, u.ID, u.OrgID, recipients, now.Unix()); err != nil {
-			return 0, err
-		}
+	if err := a.Store.SendRefusal(ctx, u.ID, u.OrgID, recipients, now.Unix()); err != nil {
+		return 0, err
 	}
 	var org state.OrgSendLimit
 	var hosted *config.SendQuota

@@ -230,6 +230,9 @@ func CheckEnv() error {
 	if _, err := SESVerifier(); err != nil {
 		bad = append(bad, err.Error())
 	}
+	if _, err := DirectReporters(); err != nil {
+		bad = append(bad, err.Error())
+	}
 	if mode, _, err := Tenancy(); err != nil {
 		bad = append(bad, err.Error())
 	} else if mode == TenancyMulti && !MultiTenantBuild {

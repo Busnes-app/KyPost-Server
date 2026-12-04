@@ -1,11 +1,18 @@
 # SES bounce and complaint handling, and hosted send limits, design
 
 Date: 2026-11-28, amended 2026-11-29 for owner decision D4 and the hosted-launch review
-(KyPost H12). Status: proposed. The build is the PR stacked on this one; see "As built".
+(KyPost H12). The historical SES design and build are retained below.
 
-Hosted Zentri mail (`@zentrimail.com`) relays external mail through AWS SES in Frankfurt
-(`eu-central-1`). AWS grants production access only if bounces and complaints are handled. The
-owner approved this text for the AWS form, and this note makes each sentence true:
+**2026-12-04 supersession:** hosted user mail uses operated direct-to-MX delivery from a
+dedicated egress identity, rather than SES. Suppression, account/org/cell breakers, management and retention are provider-neutral
+and always use the shared ledger. Every statement below that makes those controls depend on
+SES configuration is historical, not the current enablement contract. SES/SNS remains an
+optional self-hosted adapter only. Current direct attribution, DSN/ARF authentication, exact
+reporter enrollment and qualification limits: [direct delivery](../../DIRECT_DELIVERY.md#authenticated-delivery-reports).
+The numeric send limits and D4 breaker rules below remain authoritative.
+
+The following was the owner-approved text for the historical AWS form, not a claim of
+current hosted infrastructure or provider authorization:
 
 > The SES account-level suppression list is enabled for bounces and complaints. Every bounce
 > notification is delivered via SNS to our platform, which verifies the SNS signature, adds

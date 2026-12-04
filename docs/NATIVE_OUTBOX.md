@@ -3,8 +3,8 @@
 Native sending from the primary or an owned alias, of the primary or an extra mailbox, is available with `KYPOST_NATIVE_MAIL=true` and
 an admin-configured operator-owned relay, or explicit [direct MX delivery](DIRECT_DELIVERY.md). Ordinary compose, public-key encrypted
 compose and client-prepared PGP use the same durable admission/claim boundary.
-API and daemon processes recover due definite-refusal attempts and accepted Sent
-obligations; SQLite claims arbitrate competing processes. External IMAP behavior
+API and daemon processes recover due definite-refusal attempts, accepted direct
+feedback accounting and accepted Sent obligations; SQLite claims arbitrate competing processes. External IMAP behavior
 is unchanged. Native pickup notifications, applicable system/probe mail, and provider readiness UI remain pending; restore-hold release is [opt-in](RESTORE.md#releasing-the-hold).
 The local TLS/PGP checks below are qualification, not live AWS/Cloudflare delivery.
 
@@ -115,7 +115,7 @@ receipt under the same key holding only `From`, relay generation, delivery
 count, the intent digest and the Sent copy's digest, so exact replay, status,
 Sent retry and snapshot validation still work and no MIME or recipients remain.
 `queued`, `submitting`, `retryable`, `uncertain` and `quarantined` jobs, and
-jobs whose Sent copy is unfiled, stay whole. Jobs finished before compaction
+jobs whose Sent copy or direct-feedback accounting is unfinished, stay whole. Jobs finished before compaction
 existed are not rewritten. No mail is evicted; representative capacity remains an operating gate.
 
 Wire MIME, envelope addresses and Sent intent are encrypted together using
@@ -173,6 +173,14 @@ in one transaction with the exact message and immutable filing receipt. Retry
 returns the same numeric ID even after move/deletion. Missing Sent folders or
 filing failure preserve the accepted job; retry filing never submits SMTP again.
 Discovery finds accepted Sent obligations independently of delivery retries.
+Tracked direct acceptances additionally commit an `outbox_feedback` marker in
+that same completion transaction. It keeps the job discoverable and whole until
+the root ledger counts the recipient and the mailbox acknowledges it. This work
+survives a root-ledger outage and process restart, including jobs with no Sent
+copy and those whose Sent copy is already filed. Accounting retries never grant
+another SMTP claim; an acknowledgment lost after counting simply repeats the
+idempotent count. Historical snapshots without the additive marker table remain
+valid.
 No existing client response is changed to mean merely queued. Direct responses retain primary acceptance and add per-recipient counts; see [direct API semantics](DIRECT_DELIVERY.md#recipient-outcomes-and-api-semantics).
 
 ## Backup and restore
@@ -204,13 +212,13 @@ qualification and current authority remain separate [restore gates](RESTORE.md).
 From `backend/`:
 
 ```sh
-GOTOOLCHAIN=go1.26.9 go test -race ./internal/mailbox ./internal/backup ./internal/cryptutil -run 'TestNativeOutbox|TestOpenRefusesMalformedNonce' -count=1 -timeout=5m
+GOTOOLCHAIN=go1.27.4 go test -p 2 -race ./internal/mailbox ./internal/backup ./internal/cryptutil -run 'TestNativeOutbox|TestOpenRefusesMalformedNonce' -count=1 -timeout=5m
 ```
 
 Add the runtime check:
 
 ```sh
-GOTOOLCHAIN=go1.26.9 go test -race ./internal/api ./internal/sso ./internal/mailbox ./internal/app -run '^TestNativeOutbound|TestNativeOutboxDiscovery' -count=1 -timeout=5m
+GOTOOLCHAIN=go1.27.4 go test -p 2 -race ./internal/api ./internal/sso ./internal/mailbox ./internal/app -run '^TestNativeOutbound|TestNativeOutboxDiscovery' -count=1 -timeout=5m
 ```
 
 Runtime checks exercise authenticated native HTTP over actual trusted loopback

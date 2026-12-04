@@ -24,8 +24,11 @@ func (s *Server) nativeOutbound() sso.NativeOutbound {
 		a := s.sendAdmitter()
 		out.Admission = a.Admit
 	}
-	if s.sesVerifier != nil && s.globalStore != nil {
-		out.Feedback, out.SESConfigSet = s.globalStore, s.sesVerifier.ConfigSet()
+	if s.globalStore != nil {
+		out.Feedback = s.globalStore
+	}
+	if s.sesVerifier != nil {
+		out.SESConfigSet = s.sesVerifier.ConfigSet()
 	}
 	return out
 }

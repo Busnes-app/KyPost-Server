@@ -12,7 +12,7 @@ Pair KyIdentity, enable native mail and prove the sending domains first. Through
 `PUT /api/admin/mail-relay`, submit an administrator-confirmed request:
 
 ```json
-{"mode":"direct","host":"mail.sender.example","domains":["sender.example"],"authSecret":"<administrator derived credential>"}
+{"mode":"direct","host":"mail.sender.example","sourceIP":"<dedicated public IP assigned to this outbound host>","feedbackDomain":"feedback.sender.example","domains":["sender.example"],"authSecret":"<administrator derived credential>"}
 ```
 
 `host` is the operator's public SMTP EHLO name. Use a bare lowercase ASCII dotted
@@ -20,10 +20,10 @@ DNS name, not an IP, URL or port. Omit `port`, `smtpUsername` and `smtpPassword`
 combining direct mode with relay credentials or a port is refused. The domains
 have the same fresh issuer-bound proof and ownership gates as relay setup.
 CSRF and action-bound KyIdentity step-up remain mandatory where applicable.
-No endpoint is added and configuring a profile sends no mail.
+Configuring a profile sends no mail. `sourceIP` is a canonical public IPv4 or IPv6 address already assigned locally, not merely the address of a NAT gateway. Every connection binds it; an unavailable address fails rather than falling back to the host default. One configured address selects one address family. `feedbackDomain` is the operator-controlled bounce domain; enroll its report intake separately. Both fields are optional for historical single-tenant profiles, which retain OS-selected egress and their original envelope sender; org-bound direct sends require both. A full transport edit rotates the generation; domain-only edits preserve these fields.
 
 GET returns `mode:"direct"`, `transport:"mx-starttls"`, `authRequired:false`,
-`host`, `port:0`, its generation, the `dkim` records and `recommended` SPF and
+`host`, `sourceIP`, `feedbackDomain`, `port:0`, its generation, the `dkim` records and `recommended` SPF and
 DMARC records. The existing Mail domain browser form configures relay profiles;
 direct mode is currently configured through this API, and the form then shows
 its DNS records and check.
@@ -71,7 +71,7 @@ rotate only when an administrator rotates them (below).
 Every direct message gets one `DKIM-Signature` (`a=rsa-sha256`,
 `c=relaxed/relaxed`, `d=` the From domain, no `l=`) over From (oversigned), To,
 Cc, Subject, Date, Message-ID, Reply-To, In-Reply-To, References, MIME-Version,
-Content-Type and Content-Transfer-Encoding when present; never Bcc. The signature
+Content-Type, Content-Transfer-Encoding and the server-stamped X-KyPost-Delivery-ID when present; never Bcc. The signature
 is prepended at each attempt; the stored outbox bytes are not changed. A missing
 or unusable key is a definite 451 before any DNS lookup or connection, so direct
 mail is never sent unsigned. Relay profiles are never signed by KyPost.
@@ -133,8 +133,9 @@ step. Every step logs `dkim rotation` with domain, selectors, phase and trigger
 Each recipient has a separate durable delivery claim. A refused, uncertain or
 crashed attempt for one recipient cannot prevent unrelated recipients from
 progressing, and accepted recipients are not automatically sent again. Exact
-wire MIME, Date, Message-ID and PGP bytes are retained across retries (each
-attempt prepends a fresh DKIM-Signature); Bcc stays
+stored MIME, Date, Message-ID and PGP bytes are retained across retries. Each
+attempt replaces any sender-written delivery-ID field with the stable per-recipient
+server token, then prepends a fresh DKIM-Signature; Bcc stays
 in the envelope/private Sent copy and never enters the wire headers.
 
 The existing `ok:true` send contract still means primary SMTP acceptance,
@@ -168,6 +169,87 @@ refused before SMTP; no limit is raised or quota bypassed. Per-recipient claims
 also add SMTP connections and persistent records. Measure those costs under
 realistic mail sizes before making capacity claims.
 
+## Authenticated delivery reports
+
+Suppression, account/org/cell breakers, their management APIs and the elected
+retention sweeper use the shared ledger regardless of SES configuration. Historical
+`ses_*` table names are retained, not migrated away. Account and org policy is
+unchanged: above 2% hard bounces or 0.1% complaints from two distinct recipients,
+over at least 50 recipients in 30 days; the cell threshold is 4% or 0.3% over
+at least 1,000 recipients. Only staff lift pauses or remove complaint suppressions.
+
+Before direct SMTP, KyPost commits an opaque 192-bit HMAC-derived delivery ID,
+immutable account/org/mailbox/job/sequence and its one envelope recipient. Each
+recipient gets a different ID, stable across retries. The wire's
+`X-KyPost-Delivery-ID` replaces every sender-supplied copy, including folded copies,
+and is DKIM-signed. When `feedbackDomain` is set, MAIL FROM becomes
+`b+<delivery-id>@<feedbackDomain>`; the visible From and its DKIM domain remain the
+owned sending address. The ID is correlation, **not a report credential**.
+
+Configure `KYPOST_DIRECT_REPORTERS` from verified enrollment evidence, for example
+(this is a placeholder, not Microsoft's or Yahoo's production identity):
+
+```json
+[{"signer":"reports.provider.example","from":"complaints@reports.provider.example","recipientDomain":"recipient.example","kind":"complaint"}]
+```
+
+Each rule pins the **provider-controlled reporting mailbox**, its DKIM signing
+domain, the exact recipient domain and `hard` (DSN) or `complaint` (ARF). A signing
+domain alone is insufficient: an ordinary customer mailbox may send DKIM-signed
+mail from that domain. Use separate rules for each supported recipient domain;
+there are no wildcard domains or inferred Gmail per-recipient complaints.
+Malformed rules refuse startup, and replicas must agree on the setting.
+
+The operator's report collector must retain the original signed RFC 5322 MIME and
+POST those bytes over HTTPS to `/api/feedback/direct`. Configure the bounce-domain
+MX and the Microsoft JMRP/Yahoo CFL destination to that collector. KyPost does not
+provision the collector, a provider subscription or a wildcard receiving mailbox;
+ordinary native reception is not automatically redirected to this API. Retries on
+503 are safe; a 204 acknowledges processing, not a match or inbox delivery.
+
+The endpoint bounds outer headers to 16 KiB and 64 continuation lines before
+MIME or DKIM parsing. The endpoint requires:
+
+- A valid outer DKIM signature from the enrolled signer covering From, Date,
+  Content-Type and the complete report body. `Authentication-Results`, envelope
+  addresses and sender-written org/account/Message-ID fields grant no authority.
+- A bounded three-part `multipart/report`: text, a DSN `message/delivery-status`
+  with `Action: failed` and a 5.x.x status, or ARF `message/feedback-report` with
+  `Feedback-Type: abuse`, then returned original headers/message carrying exactly
+  one server-stamped delivery ID. Encoded/nested or other report formats are refused.
+- A live local attribution record, enrollment for its **frozen recipient domain**,
+  and a signed Date no more than five minutes ahead or five minutes before that
+  attempt. A supplied recipient must match the frozen destination. Redacted ARF
+  may omit it because the token already names exactly one recipient.
+
+A transient signing-key DNS failure returns 503 for collector retry; a missing key
+or invalid signature is refused. DNS queries are bounded, absolute and limited to
+the enrolled signer's DKIM namespace.
+
+Unsigned DSNs and unqualified reporter formats do not change policy. They need
+operator investigation, not a weaker fallback. The report MIME and diagnostics
+are not persisted or logged. Applied outcomes deduplicate per delivery/kind;
+a replay cannot restore a suppression staff removed. Attribution and events expire
+with the existing 30-day message window; bounce suppressions stay 365 days and
+complaint suppressions until staff remove them. User erasure cascades to attribution.
+
+SMTP acceptance commits a durable mailbox-local accounting marker in the same
+transaction as its accepted status. It stays discoverable, even without a Sent
+copy or after Sent filing, until the idempotent root-ledger count succeeds and
+is acknowledged. Compaction waits for that acknowledgment. A prolonged ledger
+outage or coordinator restart therefore retries accounting, never SMTP. SMTP
+acceptance counts each recipient once; a pre-DNS attempt alone does not inflate
+the rate denominator. An authenticated downstream report can count an
+otherwise uncertain delivery for reputation policy, but **never changes its outbox
+state or authorizes a retry**. Failed attribution persistence refuses before network.
+
+For Microsoft, enroll the owned IP in SNDS/JMRP and verify the actual reporting
+mailbox, signer and report format from enrollment evidence. For Yahoo, enroll each
+DKIM signing domain in CFL and verify the same facts. These provider enrollments,
+their real signed reports and collector delivery are **unproven by local fixtures**.
+Gmail Postmaster Tools supplies aggregate reputation/authentication monitoring;
+there is no Gmail per-recipient complaint adapter here.
+
 ## Acceptance and operations
 
 Before public activation, qualify reachable outbound port 25 and recipient
@@ -175,6 +257,30 @@ receipt/inbox placement, and publish the DNS records below. There is no DNS
 installer: KyPost shows the records and checks them; you publish them. Preserve native ownership/revocation, restore holds,
 existing backups, sending quotas and inbound/background processing. Include
 receiver, scanner, inference and storage budgets in workforce tests.
+
+For a dedicated outbound identity, publish and independently verify:
+
+1. PTR for the selected public source IP to `host` (EHLO), with that hostname's A
+   or AAAA pointing back to the same IP. Publish IPv6 only when its egress and PTR
+   are qualified; this profile never substitutes an unconfigured source family.
+2. One SPF TXT record on each sending domain and on `feedbackDomain`, authorizing
+   only the actual IP (`v=spf1 ip4:<address> -all`, or `ip6:`). The API's older
+   `a:<host>` recommendation is equivalent only when the hostname resolves solely
+   to the intended sender. It is not evidence of actual public egress through NAT.
+3. Each sending domain's active selector TXT exactly as returned by KyPost. Keep
+   retiring DKIM selectors published until their retention dates.
+4. `_dmarc.<sending-domain>` with the approved `p=quarantine` or `p=reject` policy
+   and aligned DKIM. The separate bounce domain may not satisfy strict SPF
+   alignment; DMARC must pass through the visible From domain's DKIM signature.
+5. The bounce domain's MX to the qualified report collector. Verify its storage,
+   bounded retries and HTTPS delivery into this cell's endpoint before use.
+6. Port-25 permission, firewall rules, dedicated-IP ownership and observed egress
+   on the designated outbound host, never by opening cell-wide SMTP egress.
+
+Warm up only with wanted traffic, monitor deferrals, account/org/cell pauses and
+queue age, and maintain an abuse desk and compromised-account response. Public
+sending remains held until real receiver delivery, DNS, enrollment and collection
+are qualified. Local tests do not establish any of these facts.
 
 Tests use controlled recipients and injected package-test DNS/dial seams; no
 production egress exception exists. Public Internet delivery, physical clients,

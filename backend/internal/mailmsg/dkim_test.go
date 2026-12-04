@@ -303,7 +303,10 @@ func TestDirectDeliverFailsClosedWithoutUsableKey(t *testing.T) {
 			calls := 0
 			directLookupMX = func(context.Context, string) ([]*net.MX, error) { calls++; return nil, errors.New("unexpected") }
 			directLookupIP = func(context.Context, string, string) ([]net.IP, error) { calls++; return nil, errors.New("unexpected") }
-			directDial = func(context.Context, string, string) (net.Conn, error) { calls++; return nil, errors.New("unexpected") }
+			directDial = func(context.Context, string, string, string) (net.Conn, error) {
+				calls++
+				return nil, errors.New("unexpected")
+			}
 			c := directTestProfile()
 			c.DKIM = keys
 			if name == "other-domain" {

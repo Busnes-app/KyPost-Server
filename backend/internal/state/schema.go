@@ -386,7 +386,7 @@ CREATE TABLE IF NOT EXISTS replica_instances (
 	role        TEXT NOT NULL,
 	started_at  INTEGER NOT NULL
 );
-` + sqliteExternalCellSchema
+` + sqliteExternalCellSchema + directFeedbackSchema
 
 func openDB(path, existingSource string) (*sql.DB, error) {
 	pg := dbbackend.Postgres()

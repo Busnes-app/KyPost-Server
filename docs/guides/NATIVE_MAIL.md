@@ -55,7 +55,7 @@ rollback, and change production MX only under your own approved plan.
   [reverse proxy networking](../Reverse_Proxy_Networking.md).
 - A KyIdentity (KySignOn) instance you administer.
 - A domain whose DNS you control. For profile A, its zone must be on Cloudflare.
-- An outgoing relay account that is authorized to send for that domain.
+- An outgoing relay account authorized for that domain, or the explicit [direct-delivery profile](../DIRECT_DELIVERY.md) with a dedicated source IP, matching EHLO/PTR/forward DNS, SPF, DKIM, DMARC and qualified report collection. Direct delivery retains strict TLS and needs separate port-25 permission and public-delivery qualification. Suppression and sending pauses remain enforced with no SES settings.
 - For profile B: a Linux x86_64 host, inbound TCP 25 reachable from the
   internet, and a certificate for the receiving hostname.
 - A separate, local (non-SSO) KyPost administrator account. Keep it: after a

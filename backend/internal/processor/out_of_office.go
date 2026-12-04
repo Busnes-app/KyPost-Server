@@ -369,13 +369,9 @@ func (p *Poller) oooSameOrg(u users.User, sender string) bool {
 	return u.OrgID != "" && oooAddressOrg(p, sender) == u.OrgID
 }
 
-// oooAdmitter wires the same policy as API and native-worker admission.
 // Hosted native charges use the immutable outbox ID, including later retries.
 func (p *Poller) oooAdmitter() sendadmit.Admitter {
 	a := sendadmit.Admitter{Store: p.globalStore}
-	if v, _ := config.SESVerifier(); v != nil {
-		a.SES = true
-	}
 	if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil {
 		a.Tenancy, a.StaffOrg = g.DB, g.StaffOrg
 		a.LocalDomains = sso.NewNativeDomainStore(p.configDir).InternalSendDomains()
