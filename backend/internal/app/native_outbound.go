@@ -25,8 +25,11 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 	if d.tenancy != nil {
 		sender.Orgs = &tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg}
 	}
-	if v, _ := config.SESVerifier(); v != nil && d.store != nil {
-		sender.Feedback, sender.SESConfigSet = d.store, v.ConfigSet()
+	if d.store != nil {
+		sender.Feedback = d.store
+	}
+	if v, _ := config.SESVerifier(); v != nil {
+		sender.SESConfigSet = v.ConfigSet()
 	}
 	return startNativeOutboundRuntime(ctx, d, sender)
 }

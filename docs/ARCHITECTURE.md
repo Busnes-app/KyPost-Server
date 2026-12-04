@@ -67,6 +67,7 @@ Classification flow:
 - `backend/internal/agentskill/`: the AI agent skill (`kypost/SKILL.md`), embedded and served at `/agent/skills/kypost/SKILL.md`; the MCP endpoint itself is `backend/internal/api/mcp.go`.
 - `backend/internal/mailmsg/`: shared MIME/SMTP helpers and encrypted domain relay profile. Strict native implicit-TLS transport is internally qualified; native primary sending uses fresh admission and the durable outbox; provider readiness and pickup/system paths remain pending.
 
+- `backend/internal/directfeedback/`: bounded DSN/ARF MIME and enrollment parsing. `api/direct_feedback.go` authenticates the outer DKIM signature; `state/direct_feedback.go` binds it to the pre-SMTP per-recipient ledger and existing suppression/breaker policy. [Trust and deployment contract](DIRECT_DELIVERY.md#authenticated-delivery-reports).
 - `backend/internal/sso/`: signed directory lifecycle, admin mail-domain DNS proof, native reservations, opt-in prepare-before-publication account allocation and shared native outbound admission/recovery. See [provisioning contract](NATIVE_PROVISIONING.md).
 
 - `backend/internal/cfreceiving/`: KyPost side of the continuous Cloudflare wire contract: pickup credentials, signed routing tables and rotations, the bounded Worker client and local pickup state. See [continuous receiving](CLOUDFLARE_CONTINUOUS_RECEIVING.md#kypost-side).

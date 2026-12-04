@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -33,6 +35,8 @@ type DomainRelay struct {
 	RetiredDomains []string
 	Issuer         string
 	Host           string
+	SourceIP       string
+	FeedbackDomain string
 	Port           int
 	Username       string
 	Password       string
@@ -51,7 +55,7 @@ func (c DomainRelay) Historical(domain string) bool {
 }
 
 func (c DomainRelay) Equal(o DomainRelay) bool {
-	return c.Mode == o.Mode && c.Generation == o.Generation && slices.Equal(c.Domains, o.Domains) && slices.Equal(c.RetiredDomains, o.RetiredDomains) && c.Issuer == o.Issuer && c.Host == o.Host && c.Port == o.Port && c.Username == o.Username && c.Password == o.Password && slices.EqualFunc(c.DKIM, o.DKIM, DKIMKey.equal)
+	return c.Mode == o.Mode && c.Generation == o.Generation && slices.Equal(c.Domains, o.Domains) && slices.Equal(c.RetiredDomains, o.RetiredDomains) && c.Issuer == o.Issuer && c.Host == o.Host && c.SourceIP == o.SourceIP && c.FeedbackDomain == o.FeedbackDomain && c.Port == o.Port && c.Username == o.Username && c.Password == o.Password && slices.EqualFunc(c.DKIM, o.DKIM, DKIMKey.equal)
 }
 
 // Each DKIM key adds about 2.2 KiB sealed, so this fits hundreds of domains.
@@ -68,6 +72,8 @@ type domainRelayFile struct {
 	RetiredDomains []string  `json:"retiredDomains"`
 	Issuer         string    `json:"issuer"`
 	Host           string    `json:"host"`
+	SourceIP       string    `json:"sourceIP,omitempty"`
+	FeedbackDomain string    `json:"feedbackDomain,omitempty"`
 	Port           int       `json:"port"`
 	Username       string    `json:"smtpUsername"`
 	Password       string    `json:"smtpPassword"`
@@ -86,6 +92,20 @@ func (c DomainRelay) Deliver(from string, recipients []string, msg []byte) error
 // answer (SES's, for bounce and complaint mapping), or "" when there is none.
 // Direct mode has no relay and returns "".
 func (c DomainRelay) DeliverID(from string, recipients []string, msg []byte) (string, error) {
+	return c.deliverID(from, recipients, msg, "")
+}
+
+// DeliverDirect binds wire attribution and the bounce envelope to an ID already
+// committed by NativeOutbound. A sender-supplied header is never used as the ID.
+func (c DomainRelay) DeliverDirect(from string, recipients []string, msg []byte, id string) error {
+	if c.Mode != "direct" || !directfeedback.ValidID(id) {
+		return ErrDomainRelay
+	}
+	_, err := c.deliverID(from, recipients, msg, id)
+	return err
+}
+
+func (c DomainRelay) deliverID(from string, recipients []string, msg []byte, directID string) (string, error) {
 	if err := c.Validate(); err != nil {
 		return "", err
 	}
@@ -101,6 +121,16 @@ func (c DomainRelay) DeliverID(from string, recipients []string, msg []byte) (st
 		return "", err
 	}
 	if c.Mode == "direct" {
+		if directID != "" {
+			normalized, err = stampDirectID(normalized, directID)
+			if err != nil {
+				return "", err
+			}
+		}
+		envelopeFrom := from
+		if directID != "" && c.FeedbackDomain != "" {
+			envelopeFrom = "b+" + directID + "@" + c.FeedbackDomain
+		}
 		// Never send direct mail unsigned: a missing or broken key is a definite
 		// refusal before any DNS or dial, which the outbox retries.
 		signed, err := c.dkimSign(strings.ToLower(domain), normalized)
@@ -111,7 +141,7 @@ func (c DomainRelay) DeliverID(from string, recipients []string, msg []byte) (st
 		if directTestTransport != nil {
 			send = directTestTransport
 		}
-		if err := send(from, recipients, signed); err != nil {
+		if err := send(envelopeFrom, recipients, signed); err != nil {
 			return "", domainRelaySubmissionError{cause: err}
 		}
 		return "", nil
@@ -203,12 +233,21 @@ func (c DomainRelay) Validate() error {
 		return ErrDomainRelay
 	}
 	if c.Mode == "direct" {
+		if c.SourceIP != "" {
+			ip := net.ParseIP(c.SourceIP)
+			if ip == nil || ip.String() != c.SourceIP || netguard.IsPrivateOrReserved(ip) {
+				return ErrDomainRelay
+			}
+		}
+		if c.FeedbackDomain != "" && (!relayDNSName(c.FeedbackDomain) || net.ParseIP(c.FeedbackDomain) != nil || len(c.FeedbackDomain) > 253) {
+			return ErrDomainRelay
+		}
 		if len(c.Generation) != 36 || !fsutil.SafePathComponent(c.Generation) || !relayDNSName(c.Host) || net.ParseIP(c.Host) != nil || c.Port != 0 || c.Username != "" || c.Password != "" || c.Issuer == "" || len(c.Issuer) > 2048 || strings.ContainsAny(c.Issuer, "\r\n\x00") {
 			return ErrDomainRelay
 		}
 		return nil
 	}
-	if c.Mode != "" {
+	if c.Mode != "" || c.SourceIP != "" || c.FeedbackDomain != "" {
 		return ErrDomainRelay
 	}
 	if len(c.Generation) != 36 || !fsutil.SafePathComponent(c.Generation) || !relayDNSName(c.Host) || c.Issuer == "" || len(c.Issuer) > 2048 || strings.ContainsAny(c.Issuer, "\r\n\x00") || c.Port < 1 || c.Port > 65535 || c.Username == "" || len(c.Username) > 512 || c.Password == "" || len(c.Password) > 4096 || strings.ContainsAny(c.Username+c.Password, "\r\n\x00") {
@@ -233,7 +272,7 @@ func DecodeDomainRelay(raw, key []byte) (DomainRelay, int, error) {
 	if err != nil || json.Unmarshal(plain, &f) != nil {
 		return DomainRelay{}, 0, ErrDomainRelay
 	}
-	c := DomainRelay{Mode: f.Mode, Generation: f.Generation, Domains: f.Domains, RetiredDomains: f.RetiredDomains, Issuer: f.Issuer, Host: f.Host, Port: f.Port, Username: f.Username, Password: f.Password, DKIM: f.DKIM}
+	c := DomainRelay{Mode: f.Mode, Generation: f.Generation, Domains: f.Domains, RetiredDomains: f.RetiredDomains, Issuer: f.Issuer, Host: f.Host, SourceIP: f.SourceIP, FeedbackDomain: f.FeedbackDomain, Port: f.Port, Username: f.Username, Password: f.Password, DKIM: f.DKIM}
 	switch {
 	case f.Version == 1 && f.Domains == nil && f.RetiredDomains == nil && f.DKIM == nil:
 		c.Domains = []string{f.Domain}
@@ -252,7 +291,7 @@ func SealDomainRelay(c DomainRelay, key []byte) ([]byte, error) {
 	if c.Validate() != nil {
 		return nil, ErrDomainRelay
 	}
-	plain, err := json.Marshal(domainRelayFile{Mode: c.Mode, Version: 2, Generation: c.Generation, Domains: c.Domains, RetiredDomains: append([]string{}, c.RetiredDomains...), Issuer: c.Issuer, Host: c.Host, Port: c.Port, Username: c.Username, Password: c.Password, DKIM: c.DKIM})
+	plain, err := json.Marshal(domainRelayFile{Mode: c.Mode, Version: 2, Generation: c.Generation, Domains: c.Domains, RetiredDomains: append([]string{}, c.RetiredDomains...), Issuer: c.Issuer, Host: c.Host, SourceIP: c.SourceIP, FeedbackDomain: c.FeedbackDomain, Port: c.Port, Username: c.Username, Password: c.Password, DKIM: c.DKIM})
 	if err != nil {
 		return nil, err
 	}

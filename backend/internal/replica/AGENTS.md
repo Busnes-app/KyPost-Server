@@ -15,6 +15,7 @@ The PostgreSQL replica startup checks: one volume set, one host, no single-consu
 - Logs are per container in the replica profile, so LOG_DIR carries no volume ID.
 - The fingerprint is HMAC-SHA256 per shared setting under the HKDF subkey `kypost:replica-config` of `totp-secret.key`, stored as meta `replica_config_fingerprint`. Refusals name settings, never values; a different key is reported alone. A setting the record lacks is merged in (upgrade); one the build no longer knows is ignored.
 - In table mode (`app.provisionedKeys`, MH5) `CheckConfig` and `Accept` also take every provisioned key file by name: its entry is the HMAC of the file's SHA-256, so a host with a different key is refused naming the key, never a value, and an offline `accept-replica-config` records a rotation. Single mode passes none, so its record is unchanged.
+- `KYPOST_DIRECT_REPORTERS` joins the shared fingerprint only when set; replicas must use the same exact report enrollment rules. Historical empty settings do not rewrite a single-tenant fingerprint.
 - Every environment variable the docs, `.env.example` or the backend's own reads name is in `Shared` or `PerHost`; `TestEveryEnvironmentVariableIsClassified` enforces it. Network lists compare parsed and masked.
 - `KYPOST_TENANCY` and `KYPOST_STAFF_ORG_ID` are `PerHost` on purpose: adding them to `Shared` would merge two entries into every upgraded install's record. A multi-tenant install's own `meta` record (`internal/tenancy`) refuses a replica with another mode or staff org, and takes the same `replica-config` lock.
 

@@ -385,6 +385,10 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 // retry automatically, with six total attempts and bounded backoff. A definite
 // outcome may finish the job, which is then compacted with master.
 func (s *Store) CompleteOutbound(ctx context.Context, master []byte, id string, sequence int, claim string, submission error) error {
+	return s.completeOutbound(ctx, master, id, sequence, claim, submission, "")
+}
+
+func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, sequence int, claim string, submission error, feedbackID string) error {
 	if !outboundID(id) || !outboundID(claim) {
 		return ErrOutbound
 	}
@@ -428,6 +432,15 @@ func (s *Store) CompleteOutbound(ctx context.Context, master []byte, id string, 
 	if _, err = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state=?,next_attempt="+nextAttempt+" WHERE job=? AND sequence=?", outcome, retryAt, id, sequence); err != nil {
 		return err
 	}
+	if outcome == "accepted" && feedbackID != "" {
+		var independent bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox_independent WHERE job=?)", id).Scan(&independent); err != nil || !independent {
+			return ErrOutbound
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO outbox_feedback(job,sequence,id) VALUES(?,?,?)", id, sequence, feedbackID); err != nil {
+			return err
+		}
+	}
 	if outcome == "accepted" || outcome == "failed" {
 		s.compactOutbound(ctx, tx, master, id)
 	}
@@ -445,6 +458,10 @@ func (s *Store) CompleteOutbound(ctx context.Context, master []byte, id string, 
 // digest that readOutbound checks. Any failure keeps the job whole: it never
 // blocks the outcome or Sent filing it follows.
 func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, id string) {
+	var pending bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox_feedback WHERE job=?)", id).Scan(&pending); err != nil || pending {
+		return
+	}
 	job, statuses, sent, err := s.readOutbound(ctx, tx, master, id)
 	if err != nil || job.intent != nil || (len(job.Sent) > 0 && sent == 0) {
 		return
@@ -557,7 +574,7 @@ func ValidateOutboundSnapshot(ctx context.Context, path string, master []byte, r
 		return false, err
 	}
 	var orphaned int
-	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_foreign_key_check WHERE "table" IN ('outbox','outbox_deliveries','outbox_independent')`).Scan(&orphaned); err != nil || orphaned != 0 {
+	if err = db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_foreign_key_check WHERE "table" IN ('outbox','outbox_deliveries','outbox_independent','outbox_feedback')`).Scan(&orphaned); err != nil || orphaned != 0 {
 		return true, ErrOutbound
 	}
 	var deliveries int
@@ -619,7 +636,16 @@ func ValidateOutboundSnapshot(ctx context.Context, path string, master []byte, r
 	if err != nil {
 		return true, err
 	}
+	var hasFeedback int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='outbox_feedback'").Scan(&hasFeedback); err != nil {
+		return true, err
+	}
 	for _, id := range ids {
+		if hasFeedback != 0 {
+			if _, err := s.PendingOutboundFeedback(ctx, id); err != nil {
+				return true, err
+			}
+		}
 		job, statuses, sent, err := s.ReadOutbound(ctx, master, id)
 		if err != nil {
 			return true, err
@@ -749,7 +775,7 @@ func HasPendingOutbound(ctx context.Context, dir string) (bool, error) {
 
 const pendingOutboundSelect = `SELECT DISTINCT o.id,o.created_at FROM outbox o JOIN outbox_deliveries d ON d.job=o.id
  WHERE (d.state IN ('queued','retryable') AND d.next_attempt<=`
-const pendingOutboundRest = ` AND (EXISTS (SELECT 1 FROM outbox_independent i WHERE i.job=o.id) OR d.sequence=0 OR EXISTS (SELECT 1 FROM outbox_deliveries p WHERE p.job=o.id AND p.sequence=0 AND p.state='accepted'))) OR (d.state='accepted' AND o.sent_reserved=1)
+const pendingOutboundRest = ` AND (EXISTS (SELECT 1 FROM outbox_independent i WHERE i.job=o.id) OR d.sequence=0 OR EXISTS (SELECT 1 FROM outbox_deliveries p WHERE p.job=o.id AND p.sequence=0 AND p.state='accepted'))) OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS(SELECT 1 FROM outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))
  ORDER BY o.created_at,o.id LIMIT ?`
 const pendingOutboundSQL = pendingOutboundSelect + "?" + pendingOutboundRest
 const tablePendingOutboundSQL = pendingOutboundSelect + "unixepoch()" + pendingOutboundRest
