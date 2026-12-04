@@ -3,11 +3,15 @@
   "brand": "zentri",
   "suite": "Krotri",
   "defaultTheme": "heather-pair",
-  "operator": "busnes.app LLC",
+  "operator": "busnes.app LLC",
   "technology": "Ky Technologies",
   "site": "https://krotri.com",
+  "legal": {
+    "eula": "https://krotri.com/eula.html",
+    "privacy": "https://krotri.com/privacy.html"
+  },
   "strings": {
-    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
     "technologyLine": "Built on Ky Technologies.",
     "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail"
   },
