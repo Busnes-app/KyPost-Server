@@ -9,8 +9,12 @@
 package brand
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
@@ -51,3 +55,19 @@ func Name() string { return selected.Products["kypost"].Name }
 
 // EncryptedMailSubject is the outer Subject of new encrypted mail.
 func EncryptedMailSubject() string { return selected.Strings.EncryptedMailSubject }
+
+// CheckFrontend refuses a web app in dir whose page title is not this build's name. The
+// hosted build runs it at startup, so a hosted image that carries the Ky web app (built
+// without KY_BRAND=krotri) never serves it.
+func CheckFrontend(dir string) error { return checkFrontend(dir, Name()) }
+
+func checkFrontend(dir, name string) error {
+	index, err := os.ReadFile(filepath.Join(dir, "index.html"))
+	if err != nil {
+		return fmt.Errorf("the web app: %w", err)
+	}
+	if !bytes.Contains(index, []byte("<title>"+name+"</title>")) {
+		return fmt.Errorf("%s is not the %s web app", filepath.Join(dir, "index.html"), name)
+	}
+	return nil
+}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	"github.com/Busnes-app/kypost-server/backend/internal/api"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
@@ -45,6 +46,12 @@ func Run(args []string) error {
 	// Every way in, first: a hosted build has no single-tenant mode to fall back to.
 	if err := config.HostedCommand(args); err != nil {
 		return err
+	}
+	// The server modes of a hosted build serve only the Krotri web app (ky-ui README "Brand").
+	if config.HostedBuild && (len(args) == 0 || strings.HasPrefix(args[0], "-")) {
+		if err := brand.CheckFrontend(config.FrontendDir()); err != nil {
+			return err
+		}
 	}
 	if len(args) > 0 && args[0] == "migrate-to-postgres" {
 		return runMigrateToPostgres(args[1:], os.Stdout)

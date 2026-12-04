@@ -19,6 +19,8 @@ version.
 
 ## Unreleased
 
+- The private hosted image gets the Krotri Mail web app. The Dockerfile's frontend stage takes a `KY_BRAND` build argument, which is empty (KyPost) in every public build, and the hosted pipeline sets it to `krotri`. A hosted server refuses to start with any other web app. Public images are checked to serve KyPost. Self-hosted installs need no change.
+
 - The public build is KyPost again: page title, install name, notifications and server mail name KyPost, and new encrypted mail carries `[Encrypted] Email Sent by KyPost`. Only our private hosted build is Krotri Mail. Either build recognises both encrypted placeholders. The theme picker follows ky-ui 0.17.0: Keystone replaces Ocean and Damson replaces Ky, and a saved Ocean or Ky choice moves to its replacement.
 
 - Update the lint minimatch override to 11.0.8 and the push Worker ws overrides to 8.23.1 for published dependency advisories. Prepare application version 0.6.2; no account, key, database or configuration migration is required.

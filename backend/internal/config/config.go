@@ -69,6 +69,9 @@ func SecretFile(envKey, name string) string {
 
 // EnvOrDefault returns the trimmed value of the environment variable key, or
 // fallback if it is unset or blank after trimming.
+// FrontendDir is the built web app the server serves.
+func FrontendDir() string { return EnvOrDefault("FRONTEND_DIR", "/opt/kypost/frontend") }
+
 func EnvOrDefault(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v

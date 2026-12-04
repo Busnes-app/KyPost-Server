@@ -2,7 +2,11 @@
 
 package app
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
 // Run checks the hosted build's mode and command before anything else, so no way in reaches
 // a single-tenant default. Each command line is malformed, so without the check it fails fast
@@ -22,6 +26,28 @@ func TestHostedBuildRun(t *testing.T) {
 	for _, cmd := range []string{"apply-setup", "setup-status", "migrate-to-postgres", "restore"} {
 		if err := Run([]string{cmd, "-no-such-flag", "x"}); err == nil || err.Error() != cmd+": not available in this hosted build" {
 			t.Errorf("%s: %v", cmd, err)
+		}
+	}
+}
+
+// A hosted server mode refuses the Ky web app before anything else runs, and lets the Krotri
+// one through to the next check (here the bad flag or the absent database).
+func TestHostedBuildRefusesKyWebApp(t *testing.T) {
+	for _, k := range []string{"CONFIG_DIR", "STATE_DIR", "SECRET_DIR"} {
+		t.Setenv(k, t.TempDir())
+	}
+	t.Setenv("KYPOST_TENANCY", "multi")
+	dir := t.TempDir()
+	t.Setenv("FRONTEND_DIR", dir)
+	for title, refused := range map[string]bool{"KyPost": true, "Krotri Mail": false} {
+		if err := os.WriteFile(dir+"/index.html", []byte("<title>"+title+"</title>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"-no-such-flag"}, {"--mode", "server", "-no-such-flag"}} {
+			err := Run(args)
+			if got := err != nil && strings.Contains(err.Error(), "is not the Krotri Mail web app"); got != refused {
+				t.Errorf("%s %q: %v", title, args, err)
+			}
 		}
 	}
 }

@@ -679,6 +679,25 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # The web app the private hosted pipeline builds: this Dockerfile's frontend stage with
+      # KY_BRAND=krotri must be Krotri. (check-release-image.sh below requires Ky in the public image.)
+      - name: docker build hosted web app (KY_BRAND=krotri)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: frontend-builder
+          build-args: KY_BRAND=krotri
+          push: false
+          load: true
+          tags: kypost-frontend:krotri
+          cache-from: type=gha
+      - name: Hosted web app is Krotri
+        run: |
+          cid=$(docker create kypost-frontend:krotri)
+          docker cp -q "$cid:/frontend/dist" "$RUNNER_TEMP/krotri"
+          docker rm "$cid" >/dev/null
+          scripts/check-brand-builds.sh --krotri "$RUNNER_TEMP/krotri"
+
       # Plants dummy secrets in a scratch copy and fails if any reach the
       # build context through .dockerignore. Both variants (with and without
       # Ollama) build this Dockerfile from this context, differing only in the
