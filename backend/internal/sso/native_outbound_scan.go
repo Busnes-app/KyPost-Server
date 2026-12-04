@@ -80,7 +80,7 @@ func (s NativeOutbound) CheckSafety(ctx context.Context, mailboxID, id string, j
 			if err != nil {
 				result = "refused"
 			}
-			s.Logger.Info("outbound safety verdict", "user_id", u.ID, "correlation_id", id, "result", result, "verdict", verdict)
+			s.Logger.Info("outbound safety verdict", "user_id", u.ID, "correlation_id", id, "result", result, "reason", verdict)
 		}
 	}
 	// Malicious links score as spam in Rspamd, so one strike path covers both.
