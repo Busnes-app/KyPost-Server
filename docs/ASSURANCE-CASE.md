@@ -117,6 +117,18 @@ and commits suppressed obligations and daily counts together (`backend/internal/
 A personal match adds no mailbox payload or key grant; continuous Worker policy never carries these lists.
 Hosted org list access additionally requires a one-minute, holder-only KyIdentity grant for the same subject, org and served cell. Adds and removals also require exact-action KySignOn step-up. A staff role or org header cannot substitute (`backend/internal/api/org_mail_blocks.go`). The durable spend and audit commit with a successful operation (`backend/internal/ingress/org_mail_blocks.go`); pre-start and pre-restore approvals are rejected after failover.
 
+**Outbound feedback.** Suppression and pause checks are independent of SES configuration
+(`backend/internal/sendadmit/sendadmit.go`, `api/native_outbound.go`, `app/native_outbound.go`).
+Direct SMTP commits per-recipient job/account/org attribution before network, overwrites
+sender-written delivery IDs and binds any configured source IP without fallback
+(`sso/native_outbound.go`, `mailmsg/direct_feedback.go`, `mailmsg/direct_mx.go`). The DSN/ARF
+endpoint verifies the outer DKIM body and required headers, an enrolled provider-controlled
+mailbox/signer, kind and frozen recipient domain before policy writes (`api/direct_feedback.go`).
+An ID, unsigned report or Authentication-Results header is insufficient. Reports never retry
+uncertain SMTP; live provider enrollment and report collection remain unproven. Tests:
+`TestFeedbackWithoutSES`, `TestDirectFeedbackAuthenticatesReporterAndFrozenTenant`,
+`TestNativeDirectFeedbackAttributionPrecedesWireAndCannotRetryUncertainty`.
+
 ## Secure design principles applied
 
 - **Least privilege.** The runtime user owns `/kypost` and nothing else; `/opt/kypost`, which

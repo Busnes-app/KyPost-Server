@@ -34,7 +34,7 @@ var tableClass = map[string]map[string]string{
 	"state": {
 		"meta": platform, "backup_audit": platform,
 		"agent_tokens": derived, "scheduled_sends": derived, "send_ledger": derived,
-		"ses_messages": derived, "ses_events": derived, "ses_suppressions": derived, "ses_pauses": derived,
+		"ses_messages": derived, "ses_events": derived, "ses_suppressions": derived, "ses_pauses": derived, "direct_deliveries": derived,
 		"ses_pending": platform, // unmapped feedback, no account yet; expires within an hour
 		"processed":   derived, "decisions": derived, "notifications": derived, "native_devices": derived,
 		"pull_notifications": derived, "deferrals": derived, "sorter_predictions": derived,
@@ -47,7 +47,7 @@ var tableClass = map[string]map[string]string{
 		"identity": derived, "namespace": derived, "reference_generation": derived, "folders": derived,
 		"labels": derived, "messages": derived, "incoming_replacements": derived, "imported": derived, "import_verdicts": derived,
 		"receipts": derived, "usage": derived, "changes": derived,
-		"outbox": derived, "outbox_deliveries": derived, "outbox_independent": derived,
+		"outbox": derived, "outbox_deliveries": derived, "outbox_independent": derived, "outbox_feedback": derived,
 		"shared_reads": derived, "bodies": derived, "body_tombstones": derived, "body_orphans": derived,
 	},
 	"ingress": {

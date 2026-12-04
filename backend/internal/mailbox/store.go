@@ -150,7 +150,7 @@ CREATE TABLE IF NOT EXISTS body_orphans (object TEXT PRIMARY KEY, seen_at INTEGE
 CREATE TRIGGER IF NOT EXISTS body_insert AFTER INSERT ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes+NEW.size WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS body_update AFTER UPDATE OF size ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes-OLD.size+NEW.size WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS body_delete AFTER DELETE ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes-OLD.size WHERE id=1; END;
-`
+` + outboxFeedbackSchema
 
 func Open(dir string, owner Owner, limits Limits) (*Store, error) {
 	return placed(open(dir, owner, limits, "", dbbackend.Postgres()))
