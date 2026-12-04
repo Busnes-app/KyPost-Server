@@ -4,16 +4,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 )
 
-// New mail carries brand.json's outer subject; mail sent before the rename
-// carries the old one. Both must still yield the protected subject.
+// New mail carries the build profile's outer subject (ky-ui README "Mail
+// vectors"): Ky's, which is also the pre-rename one, or the hosted build's
+// Krotri one. Either build must still yield the protected subject from both.
 func TestOuterSubjectNewAndLegacy(t *testing.T) {
 	const legacy = "[Encrypted] Email Sent by KyPost"
-	const newSubject = "[Encrypted] Email sent by Krotri Mail"
+	const hosted = "[Encrypted] Email sent by Krotri Mail"
+	newSubject := brand.EncryptedMailSubject()
 	if pgpmail.OuterPlaceholderSubject != newSubject {
 		t.Fatalf("OuterPlaceholderSubject = %q, want %q", pgpmail.OuterPlaceholderSubject, newSubject)
 	}
@@ -30,10 +33,10 @@ func TestOuterSubjectNewAndLegacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(encrypted), "Subject: "+newSubject+"\r\n") || strings.Contains(string(encrypted), legacy) {
-		t.Fatal("new mail must carry only the new outer subject")
+	if !strings.Contains(string(encrypted), "Subject: "+newSubject+"\r\n") || strings.Count(string(encrypted), "[Encrypted]") != 1 {
+		t.Fatal("new mail must carry only the build's outer subject")
 	}
-	for _, outer := range []string{newSubject, legacy} {
+	for _, outer := range []string{legacy, hosted} {
 		raw := []byte(strings.Replace(string(encrypted), "Subject: "+newSubject, "Subject: "+outer, 1))
 		armored, ok := extractOctetStreamPart(t, raw)
 		if !ok {

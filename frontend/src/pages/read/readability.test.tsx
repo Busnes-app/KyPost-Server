@@ -3,7 +3,11 @@ import { render, cleanup } from "@testing-library/react";
 import { EmailBodyFrame } from "./EmailBodyFrame";
 import { processEmailHtml, resolveBodyMode } from "../../lib/emailHtml";
 import { escapeHtml } from "./compose";
-import { THEME_OPTIONS, applyTheme, type ThemeName } from "../../theme";
+import { THEME_CATALOG } from "../../ky-ui/themes";
+import { applyTheme, type ThemeName } from "../../theme";
+
+// Every half of both brand builds (THEME_OPTIONS is this build's): Heather ships only in Krotri.
+const THEME_OPTIONS = THEME_CATALOG.map((theme) => theme.name);
 
 // Can a message actually be READ, in every theme the app ships, in both of the
 // two shapes a body arrives in?
@@ -72,8 +76,8 @@ function frameColours(): { ink: string; bg: string } {
 // that says "dark mode" should be checking a theme that is actually dark, and
 // because the light/dark split is exactly what the old system-colour-keyword bug
 // was invisible in: it only broke on the dark ones.
-const DARK_THEMES: ThemeName[] = ["Matter Dark", "Ocean Dark"];
-const LIGHT_THEMES: ThemeName[] = ["Matter Light", "Ocean Light"];
+const DARK_THEMES: ThemeName[] = ["Matter Dark", "Keystone Dark"];
+const LIGHT_THEMES: ThemeName[] = ["Matter Light", "Keystone Light"];
 
 function isDark(theme: ThemeName): boolean {
   applyTheme(theme);

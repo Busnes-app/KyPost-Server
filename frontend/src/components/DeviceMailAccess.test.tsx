@@ -2,6 +2,8 @@ import xwingFixture from "../../../testdata/device-envelope-xwing.json";
 import { acceptCommittedPGPKey } from "../lib/pgpSession";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// These assertions name the hosted (Krotri) products; brand.test.ts covers the public Ky profile.
+vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { DeviceMailAccessStatus, DeviceMailPanel, type MailPanel } from "./DeviceMailAccess";

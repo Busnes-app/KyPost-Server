@@ -81,9 +81,9 @@ func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 // carried inside the encrypted payload via protected headers (protectContent)
 // and restored by the reading client. Also reused
 // for the outer subject of pickup notifications so the real subject never
-// travels in cleartext. It comes from ky-ui's brand.json; mail sent before the
-// rename carries "[Encrypted] Email Sent by KyPost", and nothing here compares
-// against either, so both read the same.
+// travels in cleartext. It comes from the build's ky-ui brand profile (Ky's
+// "[Encrypted] Email Sent by KyPost", also the pre-rename subject, or the hosted
+// build's Krotri one), and nothing here compares against any, so all read the same.
 var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 
 // protectContent wraps an inner MIME content part (a Content-Type header line

@@ -1,14 +1,17 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import build from "./ky-ui/brand-build.json";
-import { APP_NAME, ENCRYPTED_SUBJECT } from "./brand";
-import { LEGACY_OUTER_PLACEHOLDER_SUBJECT, OUTER_PLACEHOLDER_SUBJECT, isOuterPlaceholderSubject } from "./lib/pgpClient";
+import { ACCOUNT_NAME, APP_NAME, CALENDAR_NAME, CHAT_NAME, DRIVE_NAME, ENCRYPTED_SUBJECT, TECHNOLOGY_LINE, profile } from "./brand";
+import { OUTER_PLACEHOLDER_SUBJECT, isOuterPlaceholderSubject } from "./lib/pgpClient";
+import { THEME_CHOICES, THEME_OPTIONS } from "./theme";
 
 const kypost = build.products.kypost;
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 
-// index.html, the manifest and sw.js hold the name as text so it shows without
-// JS (ky-ui brand spec §1.2); this keeps them equal to the vendored config.
+// The default (public) build is Ky; only KY_BRAND=krotri at build selects Krotri
+// (brand.krotri.test.ts). index.html, the manifest and sw.js hold the Ky name as
+// text so it shows without JS (ky-ui brand spec §1.2); this keeps them equal to the
+// vendored config, and vite.config.ts writes the selected profile's into the build.
 describe("brand", () => {
   it("static files match ky-ui's brand-build.json", () => {
     expect(read("../index.html")).toContain(`<title>${kypost.title}</title>`);
@@ -18,13 +21,20 @@ describe("brand", () => {
     expect(APP_NAME).toBe(kypost.title);
   });
 
-  it("writes the new encrypted subject and still recognises the old one", () => {
+  it("names the Ky products, writes the Ky subject and reads both profiles' subjects", () => {
+    expect(profile).toBe("ky");
+    expect([APP_NAME, DRIVE_NAME, CALENDAR_NAME, CHAT_NAME, ACCOUNT_NAME]).toEqual(["KyPost", "KyDrive", "KyCalendar", "KyMessages", "KyIdentity"]);
+    expect(TECHNOLOGY_LINE).toBe("Built on Ky Technologies.");
     expect(OUTER_PLACEHOLDER_SUBJECT).toBe(ENCRYPTED_SUBJECT);
-    expect(OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email sent by Krotri Mail");
-    expect(LEGACY_OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email Sent by KyPost");
-    expect(isOuterPlaceholderSubject(OUTER_PLACEHOLDER_SUBJECT)).toBe(true);
-    expect(isOuterPlaceholderSubject(LEGACY_OUTER_PLACEHOLDER_SUBJECT)).toBe(true);
+    expect(OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email Sent by KyPost");
+    expect(isOuterPlaceholderSubject("[Encrypted] Email Sent by KyPost")).toBe(true);
+    expect(isOuterPlaceholderSubject("[Encrypted] Email sent by Krotri Mail")).toBe(true);
     expect(isOuterPlaceholderSubject("[Encrypted] Email sent by someone")).toBe(false);
+  });
+
+  it("never offers Heather in a Ky build", () => {
+    expect(THEME_CHOICES.map(({ pair }) => pair.name)).toEqual(["Busnes", "Matter", "Keystone", "Forest", "Damson", "Nord"]);
+    expect(THEME_OPTIONS.filter((name) => name.startsWith("Heather"))).toEqual([]);
   });
 
   it("keeps the Ky identifiers clients and data depend on", () => {
