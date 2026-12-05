@@ -20,6 +20,15 @@ loaded; a pin restored without its sealed record is recorded from `recovery.pub`
 first start. Sign in again after the restore; the first replica start records new volume
 IDs and settings.
 
+A hosted snapshot also receives a **24-hour outside-sending hold from restore time**.
+The snapshot cannot include deliveries made after it was taken, so its old counters
+cannot safely grant more outside sending. Messages remain queued without spending
+transport attempts; raising the operator ceiling does not bypass the hold. The budget
+status reports `holdUntil`; expiry is checked against the shared clock, without a timer.
+This does not release other native recovery holds, affect receiving or Krotri-only mail,
+or add a sending restriction to self-hosted restores. Existing hosted restore/startup
+qualification gates remain in force.
+
 Set `KYPOST_BACKUP_DIR=/kypost/state/backups` for local copies on the existing volume,
 or mount a separate writable host directory outside the data roots. Backups on the
 same disk do not protect against disk loss. Retention defaults to seven own-prefix

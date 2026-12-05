@@ -435,7 +435,7 @@ export function sendClientEncryptedMail(payload: {
   draftCopy?: string;
   /** Hold it for the account's Send delay; needs draftCopy, and deliveries dated now. */
   sendDelay?: boolean;
-}, headers: Record<string, string> = {}): Promise<{ ok?: boolean; scheduled?: boolean; delayed?: boolean; id?: string; sendAt?: string; sentSaved?: boolean; warning?: string }> {
+}, headers: Record<string, string> = {}): Promise<{ ok?: boolean; scheduled?: boolean; delayed?: boolean; id?: string; sendAt?: string; sentSaved?: boolean; warning?: string; queued?: boolean; message?: string; outboxId?: string }> {
   return postJSON("/api/mail/send-pgp", payload, headers);
 }
 

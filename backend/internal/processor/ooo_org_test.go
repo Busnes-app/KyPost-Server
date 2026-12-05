@@ -48,7 +48,7 @@ func multiGate(t *testing.T) *sql.DB {
 func applyOrg(t *testing.T, db *sql.DB, org, status, quotas string) {
 	t.Helper()
 	ctx, now := context.Background(), time.Now()
-	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: org, Status: status, Revision: now.UnixNano(), Enabled: true, Quotas: json.RawMessage(quotas), HomeRegion: "cell-a"}, now); err != nil {
+	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: org, Status: status, Revision: now.UnixNano(), Enabled: true, Quotas: json.RawMessage(quotas), HomeRegion: "cell-a"}, now, tenancy.ExternalSend{State: "plan", Since: now.Add(-8 * 24 * time.Hour).Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tenancy.MarkPolled(ctx, db, now); err != nil {
@@ -109,6 +109,26 @@ func TestOOOAdmissionIsTheSendAdmission(t *testing.T) {
 	}
 	if m, _, err := h.p.globalStore.OrgSendUsage(ctx, []string{"a1"}, now.Unix()); err != nil || m != 0 {
 		t.Fatalf("the refused reply was charged: %d %v", m, err)
+	}
+}
+
+func TestOOOTrialExternalAdmission(t *testing.T) {
+	h := newOOOHarness(t)
+	db := multiGate(t)
+	h.p.SetOrgGate(&tenancy.Gate{DB: db})
+	now, ctx := time.Now(), context.Background()
+	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: orgA, Status: "active", Enabled: true, Revision: 1}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := tenancy.SetSendDomains(ctx, db, []string{"krotri.test"}, now); err != nil {
+		t.Fatal(err)
+	}
+	u := users.User{ID: "a1", OrgID: orgA}
+	if got := h.p.admitOOO(ctx, u, "trial", "outside@other.test", now, h.p.currentConfig().SendQuota); got != "external_send_blocked" {
+		t.Fatalf("trial OOO: %s", got)
+	}
+	if got := h.p.admitOOO(ctx, u, "internal", "member@krotri.test", now, h.p.currentConfig().SendQuota); got != "" {
+		t.Fatalf("Krotri OOO: %s", got)
 	}
 }
 

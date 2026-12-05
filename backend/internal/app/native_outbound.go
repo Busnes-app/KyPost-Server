@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/sendadmit"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -21,7 +22,7 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 		close(done)
 		return done
 	}
-	sender := sso.NativeOutbound{ConfigDir: d.configDir, StateRoot: d.stateDir, SecretDir: config.SecretDir(), Accounts: d.users, Domains: sso.NewNativeDomainStore(d.configDir), Settings: sso.NewStore(d.configDir), Logger: d.logger}
+	sender := sso.NativeOutbound{ConfigDir: d.configDir, StateRoot: d.stateDir, SecretDir: config.SecretDir(), Accounts: d.users, Domains: sso.NewNativeDomainStore(d.configDir), Settings: sso.NewStore(d.configDir), Logger: d.logger, SendLedger: d.store, Install: d.cfg.SendQuota}
 	if d.tenancy != nil {
 		sender.Orgs = &tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg}
 	}
@@ -30,6 +31,12 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 	}
 	if v, _ := config.SESVerifier(); v != nil {
 		sender.SESConfigSet = v.ConfigSet()
+	}
+	if d.tenancy != nil {
+		sender.Admission = func(ctx context.Context, id string, u users.User, recipients []string, install config.SendQuota, now time.Time) (time.Duration, error) {
+			a := sendadmit.Admitter{Store: d.store, Tenancy: d.tenancy, StaffOrg: d.staffOrg, LocalDomains: sender.Domains.InternalSendDomains()}
+			return a.Admit(ctx, id, u, recipients, install, now)
+		}
 	}
 	return startNativeOutboundRuntime(ctx, d, sender)
 }

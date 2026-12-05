@@ -5,7 +5,27 @@
 import { HttpError, toErrorMessage } from "../api/client";
 import type { ComposeAttachment } from "./types";
 
+export function externalSendRefusal(error: unknown): { message: string; billingURL: string } | null {
+  if (!(error instanceof HttpError) || error.status !== 403) return null;
+  const body = error.body;
+  if (typeof body !== "object" || body === null || !("code" in body) || body.code !== "external_send_blocked" ||
+      !("error" in body) || typeof body.error !== "string" || !body.error.trim()) return null;
+  const recipients: string[] = [];
+  if ("recipientErrors" in body && Array.isArray(body.recipientErrors)) {
+    for (const entry of body.recipientErrors) {
+      if (typeof entry === "object" && entry !== null && "recipient" in entry && typeof entry.recipient === "string") {
+        recipients.push(entry.recipient);
+      }
+    }
+  }
+  const billingURL = "billingUrl" in body && (body.billingUrl === "https://billing.krotri.app/billing" ||
+    body.billingUrl === "https://billing.staging.krotri.app/billing") ? body.billingUrl : "";
+  return { message: `${body.error}.${recipients.length ? ` Not sent to: ${recipients.join(", ")}.` : ""} Nothing was sent.`, billingURL };
+}
+
 export function mailSendErrorMessage(error: unknown): string {
+  const external = externalSendRefusal(error);
+  if (external) return external.message;
   if (error instanceof HttpError && error.status === 422) {
     const body = error.body;
     if (typeof body === "object" && body !== null && "code" in body && body.code === "invalid_recipient" &&

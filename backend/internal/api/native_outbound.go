@@ -13,11 +13,17 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 func (s *Server) nativeOutbound() sso.NativeOutbound {
-	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate()}
+	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), SendLedger: s.globalStore, Install: s.installSendQuota()}
+	if s.multiTenant() {
+		a := s.sendAdmitter()
+		out.Admission = a.Admit
+	}
 	if s.globalStore != nil {
 		out.Feedback = s.globalStore
 	}
@@ -43,11 +49,29 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	// The selected mailbox sends and files Sent; a primary's ID is its user's.
 	mailboxID := cmp.Or(ac.Mailbox, ac.UserID)
 	first, sendErr := sender.Send(r.Context(), mailboxID, id, job)
+	if first.Queued {
+		writeJSON(w, http.StatusAccepted, map[string]any{"ok": false, "queued": true, "outboxId": id, "message": "Queued: outside sending budget is full. Delivery will retry automatically."})
+		return
+	}
 	if first.Independent {
 		s.finishNativeDirectSend(w, r, sender, mailboxID, id, first, len(sent) > 0, warning)
 		return
 	}
 	if !first.Accepted {
+		var admission *state.SendAdmissionError
+		if errors.As(sendErr, &admission) {
+			s.writeSendRefusal(w, u.ID, admission.Wait, admission.Cause)
+			return
+		}
+		if errors.Is(sendErr, tenancy.ErrMessageRecipientLimit) || errors.Is(sendErr, state.ErrExternalCellTooLarge) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": sendErr.Error()})
+			return
+		}
+		var external *tenancy.ExternalSendError
+		if errors.As(sendErr, &external) {
+			s.writeExternalSendRefusal(w, external)
+			return
+		}
 		if s.refuseNativeAdministrator(w, r, ac.UserID, sendErr) {
 			return
 		}
@@ -67,8 +91,10 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		warning = joinWarnings(warning, "relay accepted the primary message but completion failed; do not resubmit it")
 	}
 	unconfirmed := 0
+	queued := false
 	for sequence := 1; sequence < len(deliveries); sequence++ {
 		result, err := sender.Submit(r.Context(), mailboxID, id, sequence)
+		queued = queued || result.Queued
 		if !result.Accepted || err != nil {
 			unconfirmed++
 		}
@@ -84,7 +110,12 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	if !first.SentSaved && len(sent) > 0 {
 		warning = joinWarnings(warning, "email accepted but Sent filing remains pending; sending it again will not repair Sent")
 	}
-	writeJSON(w, http.StatusOK, withCalendarReplyAck(r, map[string]any{"ok": true, "sentSaved": first.SentSaved, "warning": warning, "outboxId": id}))
+	response := map[string]any{"ok": true, "sentSaved": first.SentSaved, "warning": warning, "outboxId": id}
+	if queued {
+		response["queued"] = true
+		response["message"] = "Some recipients are queued until outside sending capacity is available; other recipients may already have received this message."
+	}
+	writeJSON(w, http.StatusOK, withCalendarReplyAck(r, response))
 }
 
 // Each direct recipient is attempted independently; an earlier refusal must
@@ -93,12 +124,14 @@ func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, 
 	accepted := make([]bool, first.Deliveries)
 	accepted[0] = first.Accepted
 	saved := first.SentSaved
+	queued := false
 	for sequence := 1; sequence < first.Deliveries; sequence++ {
 		if r.Context().Err() != nil {
 			break
 		}
 		result, _ := sender.Submit(r.Context(), mailboxID, id, sequence)
 		accepted[sequence] = result.Accepted
+		queued = queued || result.Queued
 		saved = saved || result.SentSaved
 	}
 	// A background worker may have won a follow-on claim. Its durable receipt
@@ -137,6 +170,10 @@ func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, 
 		warning = joinWarnings(warning, "Sent filing remains pending; do not resend to repair Sent")
 	}
 	response["warning"] = warning
+	if queued {
+		response["queued"] = true
+		response["message"] = "Some recipients are queued until outside sending capacity is available; other recipients may already have received this message."
+	}
 	writeJSON(w, status, withCalendarReplyAck(r, response))
 }
 

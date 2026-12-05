@@ -122,17 +122,17 @@ func TestTwoReplicasHoldOneOrgTransfer(t *testing.T) {
 
 // KyPost H9: the hosted limit holds across replicas whose clocks disagree.
 // Admission reads the database's clock, so a replica two hours ahead still
-// sees the hour's 20 messages and refuses the 21st.
+// sees the hour's10 outside messages and refuses the11th.
 func TestTwoReplicasShareTheSendClock(t *testing.T) {
 	a, b, a1, _, _ := orgReplicas(t)
 	ctx, now := context.Background(), time.Now()
-	for i := range config.HostedSendQuota.MessagesPerHour {
+	for i := range 10 {
 		if _, err := a.chargeSend(ctx, "clock-"+string(rune('a'+i)), a1, []string{"r@example.org"}, now); err != nil {
 			t.Fatalf("send %d: %v", i+1, err)
 		}
 	}
 	if _, err := b.chargeSend(ctx, "clock-skewed", a1, []string{"r@example.org"}, now.Add(2*time.Hour)); !errors.Is(err, state.ErrSendQuota) {
-		t.Fatalf("a replica with a fast clock admitted the 21st message: %v", err)
+		t.Fatalf("a replica with a fast clock admitted the11th outside message: %v", err)
 	}
 }
 

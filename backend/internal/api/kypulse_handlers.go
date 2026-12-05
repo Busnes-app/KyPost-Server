@@ -315,7 +315,7 @@ func (s *Server) kypulseOutbox(ctx context.Context, u users.User) (kypulseOutbox
 // auto-generated headers, From the owner's own address. A non-empty sentText
 // replaces the body of the owner's Sent copy only.
 func (s *Server) sendKyPulseMail(ctx context.Context, u users.User, out kypulseOutbox, chargeID string, recipients []string, subject, text, sentText string) *itipRefusal {
-	wait, err := s.chargeSend(ctx, chargeID, u.ID, recipients, time.Now())
+	wait, err := s.chargeSend(ctx, chargeID, u.ID, recipients, time.Now(), true)
 	switch {
 	case errors.Is(err, state.ErrSendQuota):
 		f := refuse(http.StatusTooManyRequests, "rate_limited", "the owner's sending quota is reached")

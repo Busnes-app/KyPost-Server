@@ -277,6 +277,37 @@ For a dedicated outbound identity, publish and independently verify:
 6. Port-25 permission, firewall rules, dedicated-IP ownership and observed egress
    on the designated outbound host, never by opening cell-wide SMTP egress.
 
+### Cell-exclusive egress preflight
+
+Hosted sending IPs are **cell-exclusive** (coordinator decision, 5 Dec 2026): each
+public sending IP belongs to exactly one cell. The InterServer IP serves one cell;
+every later cell needs its own sending IP. A second cell must never reuse it,
+including through NAT, failover or a shared provider pool. All outside senders on
+an assigned IP must use that cell's shared ledger. At the initial
+`KYPOST_EXTERNAL_CELL_RECIPIENTS_PER_DAY=500`, the aggregate cell budget also bounds
+each of its sending IPs; separate cells need no shared ledger because their IPs
+never overlap. Raising the budget changes that bound and needs operator approval.
+
+Before enabling a cell, or changing an outbound/failover route:
+
+1. Compare the operator's cell-to-public-IP allocation with the effective relay
+   `sourceIP`, outbound-host addresses, NAT/routing rules and failover configuration
+   for **every** cell. Include every enabled address family and replica path.
+   Each IP must have exactly one cell owner; no unrelated sender may bypass its ledger.
+2. In a separately approved bounded delivery qualification to an operator-controlled
+   SMTP receiver, record the receiver-observed source IP for each outbound path,
+   including failover, and compare it with that allocation. Use the actual sending
+   transport; an HTTP IP lookup, DNS/PTR check or local bind alone is insufficient.
+3. Keep rollout closed if any path is shared, unexpected or unverified. Give the
+   new cell a different dedicated IP before repeating the qualification. Retain the
+   allocation and observed receipts in the operator's rollout record.
+4. Confirm the effective 500 budget on every replica, durable queueing at capacity,
+   and routing of the `external-send-budget` 80%/100% warnings to the alert sink.
+
+These are operator acceptance checks, not automated IP-ownership enforcement.
+Local tests prove the shared counter, not public egress or ownership. The cell
+configuration runbook is `ky-kubernetes/docs/CELL-SIZING.md`, "KyPost send limits".
+
 Warm up only with wanted traffic, monitor deferrals, account/org/cell pauses and
 queue age, and maintain an abuse desk and compromised-account response. Public
 sending remains held until real receiver delivery, DNS, enrollment and collection

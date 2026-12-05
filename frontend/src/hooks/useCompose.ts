@@ -32,6 +32,7 @@ import {
   formatBytes,
   keylessRecipientsFrom409,
   mailSendErrorMessage,
+  externalSendRefusal,
   keyChangedRecipientsFrom409,
   deliverSealedPickupLinks,
   combineWarnings,
@@ -82,7 +83,7 @@ class SendSessionChanged extends Error {}
 class SendNeedsUnlock extends Error {}
 
 /** What the send routes answer; delayed, id and sendAt describe a Send delay hold. */
-type SendResult = { warning?: string; delayed?: boolean; id?: string; sendAt?: string };
+type SendResult = { warning?: string; delayed?: boolean; id?: string; sendAt?: string; queued?:boolean; message?:string };
 
 /** Compose state, autosave, PGP send paths and draft saving; rendered by ComposeWindow. */
 export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: UserMailbox[] }) {
@@ -118,6 +119,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
   const [composeSendLinkForKeyless, setComposeSendLinkForKeyless] = useState(false);
   const [composeSavingDraft, setComposeSavingDraft] = useState(false);
   const [composeError, setComposeError] = useState("");
+  const [composeBillingURL, setComposeBillingURL] = useState("");
   const [composeSuccess, setComposeSuccess] = useState("");
   const [composeNotice, setComposeNotice] = useState("");
   const [composeAutosaveFailed, setComposeAutosaveFailed] = useState(false);
@@ -246,6 +248,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     setComposeHtmlBody("");
     setComposeSending(false);
     setComposeError("");
+    setComposeBillingURL("");
     setComposeSuccess("");
     if (composeNoticeTimeoutRef.current) {
       clearTimeout(composeNoticeTimeoutRef.current);
@@ -276,6 +279,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     event.target.value = ""; // allow re-picking the same file
     if (files.length === 0) return;
     setComposeError("");
+    setComposeBillingURL("");
     const total = [...composeAttachments, ...files].reduce((sum, a) => sum + a.size, 0);
     if (total > MAX_ATTACHMENT_BYTES && drive.offerDrive(files)) return;
     try {
@@ -437,6 +441,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     resetComposeForm();
     pinComposeMailbox();
     setComposeError("");
+    setComposeBillingURL("");
     setComposeSuccess("");
     setComposeNotice("");
     setComposeOpen(true);
@@ -538,6 +543,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     setComposeHtmlBody(payload.body ?? "");
     setComposeAttachments(payload.attachments ?? []);
     setComposeError("");
+    setComposeBillingURL("");
     setComposeSuccess("");
     if (payload.keepSnapshot) setComposeNotice("Your earlier unsent draft is kept; this message is not saved automatically. Use Save Draft to keep it.");
     setComposeOpen(true);
@@ -942,6 +948,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     }
     setComposeSending(true);
     setComposeError("");
+    setComposeBillingURL("");
     setComposeSuccess("");
     const body = quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody;
     // Bound before any await: a sign-in change while this send is pending
@@ -1021,6 +1028,8 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
       if (held) {
         setComposeHolds((holds) => [...holds, held]);
         setComposeOpen(false);
+      } else if (result.queued) {
+        setComposeNotice(result.message ?? "Queued: outside sending capacity is unavailable. Delivery will retry automatically.");
       } else if (sendAt) {
         setComposeSuccess(`Scheduled for ${sendAt.toLocaleString()}. It is listed under Scheduled until it goes out.`);
       } else if (warning) {
@@ -1046,6 +1055,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
           : keyless !== null
             ? `No PGP key on file for: ${keyless.join(", ")}. Tick "Secure link if no key" to send those recipients a one-time pickup link instead (stored on this server in plaintext for 7 days), or remove them from the recipients.`
             : mailSendErrorMessage(e);
+      setComposeBillingURL(externalSendRefusal(e)?.billingURL ?? "");
       setComposeError(`Send failed: ${message}`);
     } finally {
       setComposeSending(false);
@@ -1109,6 +1119,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
     }
     setComposeSavingDraft(true);
     setComposeError("");
+    setComposeBillingURL("");
     setComposeSuccess("");
     const body = quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody;
     try {
@@ -1210,7 +1221,7 @@ export function useCompose({ userId, mailboxes }: { userId?: string; mailboxes: 
   }
 
   return {
-    composeOpen, composeSending, composeSavingDraft, composeError, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
+    composeOpen, composeSending, composeSavingDraft, composeError, composeBillingURL, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick,

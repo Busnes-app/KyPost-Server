@@ -102,7 +102,25 @@ var (
 	// Unset (0) keeps config.yaml's sendQuota; set, each replaces its half (InstallSendQuota).
 	SendMessagesPerHour  = IntEnv{"KYPOST_SEND_MESSAGES_PER_HOUR", 0, 1, 1_000_000}
 	SendRecipientsPerDay = IntEnv{"KYPOST_SEND_RECIPIENTS_PER_DAY", 0, 1, 10_000_000}
+	// Operator-only cell aggregate, never an org/user or HTTP setting.
+	ExternalCellRecipientsPerDay = IntEnv{"KYPOST_EXTERNAL_CELL_RECIPIENTS_PER_DAY", 500, 1, 10_000_000}
 )
+
+const HostedRecipientLimit = 100
+const SingleRecipientLimit = 500
+
+var ErrMessageRecipientLimit = errors.New("too many message recipients")
+
+func CheckRecipientCount(count int, hosted bool) error {
+	limit := SingleRecipientLimit
+	if hosted {
+		limit = HostedRecipientLimit
+	}
+	if count > limit {
+		return fmt.Errorf("%w (maximum %d)", ErrMessageRecipientLimit, limit)
+	}
+	return nil
+}
 
 // SESTopicARNEnv turns SES bounce and complaint handling on (sesfeedback),
 // with SESConfigSetEnv: the cell's own topic and configuration set (owner D4).
@@ -199,7 +217,7 @@ func EnvBool(key string) (bool, error) {
 // processes refuse the same bad value at startup instead of defaulting.
 func CheckEnv() error {
 	var bad []string
-	for _, e := range []IntEnv{WebPort, SMTPPort, PoWMaxNumber, UnhealthyRestartSeconds, ClassifyConcurrency, ClassifyPaceMS, ReceivingConcurrency, ReceivingIPConcurrency, ReceivingRatePerMinute, ReceivingIPRatePerMinute, SendMessagesPerHour, SendRecipientsPerDay} {
+	for _, e := range []IntEnv{WebPort, SMTPPort, PoWMaxNumber, UnhealthyRestartSeconds, ClassifyConcurrency, ClassifyPaceMS, ReceivingConcurrency, ReceivingIPConcurrency, ReceivingRatePerMinute, ReceivingIPRatePerMinute, SendMessagesPerHour, SendRecipientsPerDay, ExternalCellRecipientsPerDay} {
 		if _, err := e.Get(); err != nil {
 			bad = append(bad, err.Error())
 		}

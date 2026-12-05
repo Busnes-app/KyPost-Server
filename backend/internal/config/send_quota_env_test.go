@@ -63,6 +63,26 @@ func TestSESVerifierNeedsOneCellInMultiMode(t *testing.T) {
 	}
 }
 
+func TestExternalCellBudgetOperatorSettingsAndMessageCaps(t *testing.T) {
+	t.Setenv(ExternalCellRecipientsPerDay.Key, "")
+	if n, err := ExternalCellRecipientsPerDay.Get(); err != nil || n != 500 {
+		t.Fatal(n, err)
+	}
+	for _, bad := range []string{"0", "-1", "not-a-number"} {
+		t.Setenv(ExternalCellRecipientsPerDay.Key, bad)
+		if err := CheckEnv(); err == nil || !strings.Contains(err.Error(), ExternalCellRecipientsPerDay.Key) {
+			t.Fatal(bad, err)
+		}
+	}
+	t.Setenv(ExternalCellRecipientsPerDay.Key, "750")
+	if n, err := ExternalCellRecipientsPerDay.Get(); err != nil || n != 750 {
+		t.Fatal(n, err)
+	}
+	if CheckRecipientCount(100, true) != nil || CheckRecipientCount(101, true) == nil || CheckRecipientCount(500, false) != nil || CheckRecipientCount(501, false) == nil {
+		t.Fatal("hosted100/selfhost500 cap changed")
+	}
+}
+
 func TestMemberSendQuota(t *testing.T) {
 	big := &SendQuota{MessagesPerHour: 1000, RecipientsPerDay: 10_000}
 	small := &SendQuota{MessagesPerHour: 5, RecipientsPerDay: 500}

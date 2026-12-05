@@ -38,7 +38,7 @@ func setOrg(t *testing.T, db *sql.DB, org, status string, enabled bool, quotas s
 	if _, err := db.ExecContext(ctx, `DELETE FROM orgs WHERE id = ?`, org); err != nil {
 		t.Fatal(err)
 	}
-	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: org, Status: status, Revision: rev, Enabled: enabled, Quotas: json.RawMessage(quotas), HomeRegion: testCell}, time.Now()); err != nil {
+	if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: org, Status: status, Revision: rev, Enabled: enabled, Quotas: json.RawMessage(quotas), HomeRegion: testCell}, time.Now(), tenancy.ExternalSend{State: "plan", Since: time.Now().Add(-8 * 24 * time.Hour).Unix()}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -462,7 +462,7 @@ func TestPolledMemberSendEntitlements(t *testing.T) {
 	charge := func(m orgMember, recipients int, want error) {
 		t.Helper()
 		seq++
-		_, err := srv.chargeSend(ctx, strconv.Itoa(seq), m.ID, make([]string, recipients), now)
+		_, err := srv.chargeSend(ctx, strconv.Itoa(seq), m.ID, slices.Repeat([]string{"inside@example.test"}, recipients), now)
 		if !errors.Is(err, want) {
 			t.Fatalf("send %d with %d recipients: got %v, want %v", seq, recipients, err, want)
 		}
@@ -492,8 +492,11 @@ func TestPolledMemberSendEntitlements(t *testing.T) {
 		charge(fx.a, 1, nil)
 	}
 	charge(fx.a, 1, state.ErrSendQuota)
-	charge(fx.other, 500, nil)
-	charge(fx.other, 400, nil)
+	// The fixed whole-org ceiling is now 1,000/day and one message is at most100.
+	for range 8 {
+		charge(fx.other, 100, nil)
+	}
+	charge(fx.other, 40, nil)
 	charge(fx.other, 1, state.ErrSendQuota)
 	charge(fx.b, 1, state.ErrSendQuota)
 
@@ -508,7 +511,8 @@ func TestOrgQuotas(t *testing.T) {
 	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
 	now := time.Now()
 	charge := func(m orgMember, id string, recipients int) error {
-		_, err := srv.chargeSend(ctx, id, m.ID, make([]string, recipients), now)
+		now = time.Now()
+		_, err := srv.chargeSend(ctx, id, m.ID, slices.Repeat([]string{"inside@example.test"}, recipients), now)
 		return err
 	}
 
