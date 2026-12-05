@@ -48,6 +48,8 @@ Out of scope: an attacker who already runs code in the container or holds both t
 
 ## Trust boundaries
 
+Native outbound scanning trusts an operator-controlled private Rspamd with plaintext, not with sender authority. `sso.NativeOutbound.CheckSafety` checks whole jobs before native admission and before retry claims, and authority is rechecked after the scan. `TestNativeOutboundSafetyAdmissionAndRecovery` proves no enqueue on refusal, no SMTP while the scanner is down, a strike pause and log privacy. `TestOutsideFilesRefusedByContent`, `TestOpaqueOutsideMailCapped`, `TestWholeMessagePolicy` and `TestMailSendRefusesOutsideFiles` cover the file and encryption rules. The server can't see inside ciphertext, so a modified client can still send up to 1 MB of opaque data. [Policy](OUTBOUND_SCANNING.md).
+
 1. **Browser and apps → KyPost.** KyPost serves plain HTTP unless `TLS_CERT_FILE` is set. The
    entrypoint refuses a non-loopback cleartext publish without `ALLOW_INSECURE_HTTP=true`
    (`scripts/entrypoint.sh`, proved by the `ci-docker` job). Forwarded headers are read only

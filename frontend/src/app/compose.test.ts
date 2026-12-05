@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  FILES_WARMUP,
   MAX_ATTACHMENT_BYTES,
+  outboundFilesRefusal,
   mailSendErrorMessage,
   externalSendRefusal,
   combineWarnings,
@@ -209,5 +211,18 @@ describe("mailSendErrorMessage", () => {
     }
     expect(mailSendErrorMessage(new Error("smtp: acceptance uncertain"))).toBe("smtp: acceptance uncertain");
     expect(mailSendErrorMessage(null)).toBe("failed to send email");
+  });
+});
+
+describe("outboundFilesRefusal", () => {
+  const rule = { localDomains: ["Krotri.test"], allowed: true };
+  it("allows no files, local recipients and an absent rule", () => {
+    expect(outboundFilesRefusal(rule, ["bob@outside.test"], 0)).toBe("");
+    expect(outboundFilesRefusal(rule, ["ann@krotri.TEST"], 2)).toBe("");
+    expect(outboundFilesRefusal(undefined, ["bob@outside.test"], 2)).toBe("");
+  });
+  it("names outside recipients, and refuses everyone in warm-up", () => {
+    expect(outboundFilesRefusal(rule, ["ann@krotri.test", "bob@outside.test"], 1)).toMatch(/\(bob@outside.test\)/);
+    expect(outboundFilesRefusal({ ...rule, allowed: false }, ["ann@krotri.test"], 1)).toBe(FILES_WARMUP);
   });
 });

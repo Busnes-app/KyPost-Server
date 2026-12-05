@@ -184,7 +184,7 @@ if a job is genuinely flaky, that is a bug to fix in the job.
 | Job | What it runs |
 |---|---|
 | `ci-backend-api` | `gofmt -l`, `go vet`, two builds of the release binary that must be byte-identical, `golangci-lint`, `govulncheck`, `deadcode` (nothing unreachable from `cmd/` beyond `backend/deadcode.allow`), `go test -race ./internal/api/...`, then again with `GODEBUG=fips140=on` ([strong-key profile](docs/STRONG-CRYPTO.md)) |
-| `ci-backend-other` | Same lint gates, `go test -race` on every other backend package, again with `GODEBUG=fips140=on`, then 20-second fuzz runs for rules, redaction, reply threading and IMAP header records |
+| `ci-backend-other` | Same lint gates, `go test -race` on every other backend package, again with `GODEBUG=fips140=on`, then 20-second fuzz runs for rules, redaction, reply threading, outbound scanner MIME policy and IMAP header records |
 | `ci-backend-postgres` | `go test -race` on the store, backup, restore and migration packages, the poller (`internal/processor`), `internal/health` and `internal/api` (two shards) with every store on a digest-pinned `postgres:18` service (UTF8, C locale) through `KYPOST_TEST_DATABASE_URL`; the stores leg fails when a package whose tests import `dbbackend` is not on its list; green only when every leg (`ci-backend-postgres (stores)`, `(api-1)`, `(api-2)`) passed |
 | `ci-frontend` | `npm audit --omit=dev --audit-level=low` (blocking), `tsc --noEmit`, ESLint (rules-of-hooks errors block), `vitest`, `vite build` |
 | `ci-relay` | Typecheck both relay Workers, `node --test` on the relay and one-message receiving Worker behaviour suites, disposable workerd/R2 capture and pickup qualification |

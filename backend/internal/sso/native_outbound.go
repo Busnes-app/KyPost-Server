@@ -15,6 +15,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -60,6 +61,7 @@ type NativeOutbound struct {
 	// SESConfigSet, with Feedback, is the cell's SES configuration set, which
 	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
 	SESConfigSet string
+	Safety       *state.Store
 }
 
 type NativeOutboundResult struct {
@@ -293,6 +295,10 @@ func DeviceAuthorityCurrent(u users.User, job mailbox.OutboundJob, device state.
 // queue holds current authority through both enqueue and the primary claim so
 // a worker cannot win the first attempt between the foreground's transactions.
 func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, claimPrimary bool) (nativeOutboundClaim, error) {
+	scanErr := s.CheckSafety(ctx, mailboxID, id, job)
+	if scanErr != nil && !errors.Is(scanErr, outboundscan.ErrPending) {
+		return nativeOutboundClaim{}, scanErr
+	}
 	var claim nativeOutboundClaim
 	err := s.withAuthority(ctx, mailboxID, job.From, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, box *mailbox.Store, key []byte, unproven error) error {
 		var recipients []string
@@ -333,7 +339,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if err := box.QueueOutbound(ctx, key, id, job); err != nil {
 				return err
 			}
-			if !claimPrimary {
+			if !claimPrimary || scanErr != nil {
 				return nil
 			}
 			if err := s.spendCellBudget(ctx, u.OrgID, id, 0, job.Deliveries[0].Recipients); err != nil {
@@ -347,6 +353,9 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			return nil
 		})
 	})
+	if err == nil && claimPrimary {
+		err = scanErr
+	}
 	return claim, err
 }
 
@@ -382,6 +391,15 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 		return state.ErrExternalCellTooLarge
 	}
 	return nil
+}
+
+// payGate is checkExternal; a retry holds the job instead, unless no cap can ever admit it.
+func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []string, retry bool) error {
+	err := s.checkExternal(ctx, org, recipients)
+	if err != nil && retry && !errors.Is(err, state.ErrExternalCellTooLarge) {
+		return ErrNativeOutboundHeld
+	}
+	return err
 }
 
 // Every hosted retry re-admits the entire immutable message. An expired quota
@@ -468,6 +486,12 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	if err != nil {
 		return NativeOutboundResult{}, err
 	}
+	if sequence < 0 || sequence >= len(stored.Deliveries) {
+		return NativeOutboundResult{}, mailbox.ErrOutbound
+	}
+	if err := s.checkSafety(ctx, mailboxID, id, stored, stored.Deliveries[sequence].Recipients, true); err != nil {
+		return NativeOutboundResult{}, err
+	}
 	var claim nativeOutboundClaim
 	err = s.withAuthority(ctx, mailboxID, stored.From, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, box *mailbox.Store, key []byte, unproven error) error {
 		job, statuses, _, err := box.ReadOutbound(ctx, key, id)
@@ -490,11 +514,8 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if sequence < 0 || sequence >= len(job.Deliveries) {
 			return mailbox.ErrOutbound
 		}
-		if err := s.checkExternal(ctx, u.OrgID, job.Deliveries[sequence].Recipients); err != nil {
-			if errors.Is(err, state.ErrExternalCellTooLarge) {
-				return err
-			}
-			return ErrNativeOutboundHeld
+		if err := s.payGate(ctx, u.OrgID, job.Deliveries[sequence].Recipients, true); err != nil {
+			return err
 		}
 		// Feedback since admission: a pause holds the job until staff lift
 		// it; a newly suppressed recipient quarantines it.
@@ -780,7 +801,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 			primaryAccepted = result.Accepted
 		}
 		if submitErr != nil {
-			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) || tooLarge(submitErr) {
+			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) || tooLarge(submitErr) || Refused(submitErr) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
 					return quarantineErr
 				}

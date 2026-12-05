@@ -45,6 +45,7 @@ func TestTenancy(t *testing.T) {
 // Until hosted mail lands, every process refuses multi mode at startup in a release build;
 // only the end-to-end test build lets it through (taggedBuild, from the build tag).
 func TestCheckEnvRefusesMulti(t *testing.T) {
+	hostedScannerEnv(t)
 	t.Setenv("KYPOST_TENANCY", "multi")
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")

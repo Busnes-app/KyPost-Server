@@ -21,7 +21,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     composeOpen, composeSending, composeSavingDraft, composeError, composeBillingURL, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
-    composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick,
+    composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, setComposeSign, composeSignOverridden,
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
@@ -275,8 +275,10 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 <button type="button" className="compose-send btn-primary" onClick={() => void sendComposeEmail()} disabled={composeSending || composeSavingDraft || uploading}>{composeSending ? "Sending..." : "Send"}</button>
                 <button type="button" className="compose-save-draft" onClick={() => setScheduleOpen(true)} disabled={composeSending || composeSavingDraft || uploading}>Schedule…</button>
                 <button type="button" className="compose-save-draft" onClick={() => void saveComposeDraft()} disabled={composeSending || composeSavingDraft}>Save Draft</button>
-                <button type="button" className="compose-attach" onClick={() => attachmentInputRef.current?.click()} disabled={composeSending || composeSavingDraft}>Attach</button>
-                {drive.driveStatus.available ? <DriveAttachMenu onPick={(mode) => void drive.attachFromDrive(mode)} disabled={composeSending || composeSavingDraft} /> : null}
+                <button type="button" className="compose-attach" onClick={() => attachmentInputRef.current?.click()} disabled={composeSending || composeSavingDraft || composeFilesBlocked !== ""} title={composeFilesBlocked || undefined}>Attach</button>
+                {composeFilesBlocked ? <span className="compose-files-blocked">{composeFilesBlocked}</span> : null}
+                {/* Warm-up allows no files at all, Drive links included (owner, 4 Dec). */}
+                {drive.driveStatus.available && !composeFilesBlocked ? <DriveAttachMenu onPick={(mode) => void drive.attachFromDrive(mode)} disabled={composeSending || composeSavingDraft} /> : null}
                 <button type="button" className="compose-attach" onClick={() => setContactPickerOpen(true)} disabled={composeSending || composeSavingDraft}>Contacts</button>
                 {calendarOrigin ? (
                   <button type="button" className="compose-attach" onClick={() => openNewMeeting(calendarOrigin, {

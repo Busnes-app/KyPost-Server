@@ -35,7 +35,7 @@ var (
 			domains = sso.NewNativeDomainStore(p.configDir)
 		}
 		sender := sso.NativeOutbound{ConfigDir: p.configDir, StateRoot: p.stateDir, SecretDir: config.SecretDir(), Accounts: p.users,
-			Domains: domains, Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log, SendLedger: p.globalStore}
+			Domains: domains, Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log, SendLedger: p.globalStore, Safety: p.globalStore}
 		a := p.oooAdmitter()
 		if a.Tenancy != nil {
 			sender.Admission = a.Admit
@@ -414,7 +414,7 @@ func (p *Poller) sendOOO(ctx context.Context, uc userCtx, u users.User, from, to
 			return err
 		}
 		job := mailbox.OutboundJob{From: from, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{to}, Raw: wire}}, Sent: raw,
-			NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision}
+			NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, AutoReply: true}
 		if u.PGPKeyring != nil {
 			job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 		}

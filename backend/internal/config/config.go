@@ -230,6 +230,9 @@ func CheckEnv() error {
 	if _, err := SESVerifier(); err != nil {
 		bad = append(bad, err.Error())
 	}
+	if _, err := OutboundScanning(); err != nil {
+		bad = append(bad, err.Error())
+	}
 	if _, err := DirectReporters(); err != nil {
 		bad = append(bad, err.Error())
 	}

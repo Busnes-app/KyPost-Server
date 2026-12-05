@@ -428,3 +428,44 @@ func TestReplicaWithOtherCellsRefused(t *testing.T) {
 		t.Fatalf("the same cell: %v", err)
 	}
 }
+
+// Outbound scanning is compared even when unset: a replica without it never starts beside one
+// that scans, in either order, and unset agrees with the explicit defaults.
+func TestScannerSettingsComparedWhenUnset(t *testing.T) {
+	key := fingerprintKey(t)
+	on := map[string]string{"KYPOST_OUTBOUND_RSPAMD_URL": "http://rspamd:11333/checkv2"}
+	unset, _ := Fingerprint(key, env(map[string]string{}), nil)
+	scanning, _ := Fingerprint(key, env(on), nil)
+	if got := Diff(unset, scanning); !slices.Equal(got, []string{"KYPOST_OUTBOUND_RSPAMD_URL"}) {
+		t.Errorf("unset then scanning: diff %v", got)
+	}
+	if got := Diff(scanning, unset); !slices.Equal(got, []string{"KYPOST_OUTBOUND_RSPAMD_URL"}) {
+		t.Errorf("scanning then unset: diff %v", got)
+	}
+	explicit, _ := Fingerprint(key, env(map[string]string{"KYPOST_OUTBOUND_SCAN": "true", "KYPOST_OUTBOUND_RSPAMD_URL": "http://rspamd:11333/checkv2"}), nil)
+	if got := Diff(scanning, explicit); len(got) != 0 {
+		t.Errorf("the same scanner with the flag spelled out differs: %v", got)
+	}
+	defaults, _ := Fingerprint(key, env(map[string]string{"KYPOST_OUTBOUND_SCAN": "false", "KYPOST_OUTBOUND_REJECT_SCORE": "15.0",
+		"KYPOST_OUTBOUND_SPAM_STRIKES": "3", "KYPOST_OUTBOUND_SCAN_TIMEOUT_SECONDS": " 10"}), nil)
+	if got := Diff(unset, defaults); len(got) != 0 {
+		t.Errorf("explicit defaults differ from unset: %v", got)
+	}
+	if !dbbackend.OnPostgresTest() {
+		return
+	}
+	ctx := context.Background()
+	for _, order := range [][2]map[string]string{{on, {}}, {{}, on}} {
+		dir := t.TempDir()
+		for k, v := range order[0] {
+			t.Setenv(k, v)
+		}
+		if err := CheckConfig(ctx, globalStore(t, dir), key, nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("KYPOST_OUTBOUND_RSPAMD_URL", order[1]["KYPOST_OUTBOUND_RSPAMD_URL"])
+		if err := CheckConfig(ctx, globalStore(t, dir), key, nil); !errors.Is(err, ErrConfigMismatch) || !strings.Contains(err.Error(), "KYPOST_OUTBOUND_RSPAMD_URL") {
+			t.Fatalf("mixed scanning replicas: %v", err)
+		}
+	}
+}
