@@ -209,6 +209,28 @@ func TestNativeOutboundAPIProcess(t *testing.T) {
 			if messages, recipients, err := s.globalStore.OrgSendUsage(ctx, []string{u.ID}, now.Unix()); err != nil || messages != 1 || recipients != 2 {
 				t.Fatal("same-window retries double charged message", messages, recipients, err)
 			}
+			// A job queued before the operator lowered a cap can never fit:
+			// retry quarantines it instead of holding it forever.
+			queueHeld := func() string {
+				held := request("POST", path, body)
+				var job struct {
+					ID string `json:"outboxId"`
+				}
+				if held.Code != 202 || json.Unmarshal(held.Body.Bytes(), &job) != nil {
+					t.Fatalf("budget hold: %d %s", held.Code, held.Body)
+				}
+				return job.ID
+			}
+			settled := func(id, cap string) {
+				t.Setenv(cap, "1")
+				_ = sender.Recover(ctx, u.ID, id)
+				if statuses, _, err := sender.Status(ctx, u.ID, id); err != nil || statuses[0].State != "quarantined" || statuses[0].Attempts != 0 {
+					t.Fatal("never-fitting queued job stays queued", cap, statuses, err)
+				}
+			}
+			settled(queueHeld(), config.ExternalCellRecipientsPerDay.Key)
+			t.Setenv(config.ExternalCellRecipientsPerDay.Key, "2")
+			lowered := queueHeld()
 			// Cross the entire daily window and the six-attempt transport budget.
 			// Pending rows have no age expiry; independent sender security is unchanged.
 			future := now.Add(49 * time.Hour)
@@ -217,6 +239,9 @@ func TestNativeOutboundAPIProcess(t *testing.T) {
 			}
 			sender.Now = func() time.Time { return future }
 			sender.Orgs = &tenancy.Gate{DB: paymentDB, Now: sender.Now}
+			// The member charge expired, so a lowered daily cap now applies.
+			settled(lowered, config.SendRecipientsPerDay.Key)
+			t.Setenv(config.SendRecipientsPerDay.Key, "")
 			outside := make([]string, 50)
 			for i := range outside {
 				outside[i] = fmt.Sprintf("new%d@outside.test", i)

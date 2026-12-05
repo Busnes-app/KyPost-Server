@@ -491,6 +491,9 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			return mailbox.ErrOutbound
 		}
 		if err := s.checkExternal(ctx, u.OrgID, job.Deliveries[sequence].Recipients); err != nil {
+			if errors.Is(err, state.ErrExternalCellTooLarge) {
+				return err
+			}
 			return ErrNativeOutboundHeld
 		}
 		// Feedback since admission: a pause holds the job until staff lift
@@ -726,6 +729,11 @@ func (s NativeOutbound) Quarantine(ctx context.Context, mailboxID, id string, se
 
 // Recover attempts only due, definitely unsent work. A primary must be accepted
 // before follow-ons; ambiguous/crashed attempts never authorize an automatic retry.
+// tooLarge is a job larger than a lowered operator cap; retrying would hold it forever.
+func tooLarge(err error) bool {
+	return errors.Is(err, state.ErrExternalCellTooLarge) || errors.Is(err, state.ErrSendTooLarge)
+}
+
 func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error {
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
@@ -772,7 +780,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 			primaryAccepted = result.Accepted
 		}
 		if submitErr != nil {
-			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) {
+			if errors.Is(submitErr, ErrNativeOutboundStale) || errors.Is(submitErr, ErrNativeProvisioning) || errors.Is(submitErr, state.ErrNativeSendDevice) || errors.Is(submitErr, ErrNativeOutboundSuppressed) || tooLarge(submitErr) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
 					return quarantineErr
 				}
