@@ -418,6 +418,10 @@ func TestScannerSettingsComparedWhenUnset(t *testing.T) {
 	if got := Diff(scanning, unset); !slices.Equal(got, []string{"KYPOST_OUTBOUND_RSPAMD_URL"}) {
 		t.Errorf("scanning then unset: diff %v", got)
 	}
+	explicit, _ := Fingerprint(key, env(map[string]string{"KYPOST_OUTBOUND_SCAN": "true", "KYPOST_OUTBOUND_RSPAMD_URL": "http://rspamd:11333/checkv2"}), nil)
+	if got := Diff(scanning, explicit); len(got) != 0 {
+		t.Errorf("the same scanner with the flag spelled out differs: %v", got)
+	}
 	defaults, _ := Fingerprint(key, env(map[string]string{"KYPOST_OUTBOUND_SCAN": "false", "KYPOST_OUTBOUND_REJECT_SCORE": "15.0",
 		"KYPOST_OUTBOUND_SPAM_STRIKES": "3", "KYPOST_OUTBOUND_SCAN_TIMEOUT_SECONDS": " 10"}), nil)
 	if got := Diff(unset, defaults); len(got) != 0 {

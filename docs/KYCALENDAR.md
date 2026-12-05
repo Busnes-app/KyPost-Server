@@ -111,7 +111,7 @@ Checks run in this order. Every refusal is `{"error","code"}`; codes are
 | 422 | `too_many_recipients` | More recipients than the user's daily quota allows at all. |
 | 503 | `unavailable` | Storage unreadable; retry. |
 | 503 | `smtp_failed` | The user's SMTP server (native: the domain relay) did not accept; retry. |
-| 202 | `sent` (as `outcome`) | Delivered and a copy saved to Sent. |
+| 202 | `sent` (as `outcome`) | Delivered and a copy saved to Sent; or, from a native mailbox, accepted into the outbox, which finishes it (direct-mode follow-on recipients, or a message held while [outbound safety checks](OUTBOUND_SCANNING.md) are unavailable). |
 
 The message is a fixed template: From the user's address (with the display
 name of a send-as alias, when `from` is one), To the recipients, Subject the

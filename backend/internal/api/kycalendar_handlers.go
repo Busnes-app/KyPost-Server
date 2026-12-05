@@ -21,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -338,6 +339,12 @@ func (s *Server) sendNativeITIP(ctx context.Context, feature string, u users.Use
 	}
 	if sso.Refused(sendErr) {
 		return refuse(http.StatusUnprocessableEntity, "send_safety", sendErr.Error())
+	}
+	if errors.Is(sendErr, outboundscan.ErrPending) {
+		// Durably queued for the safety checks: accepted, as direct-mode leftovers
+		// the workers finish are; the event ID stays in the replay guard.
+		s.logger.Info(feature+" native send queued for safety checks", "correlation_id", id)
+		return nil
 	}
 	f := refuse(http.StatusServiceUnavailable, "smtp_failed", "the mail relay did not accept the message; retry later")
 	if first.Deliveries == 0 && nativeRefusedBeforeQueue(sendErr) {

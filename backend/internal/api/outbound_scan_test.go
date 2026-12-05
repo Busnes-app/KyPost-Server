@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
@@ -96,6 +98,18 @@ func TestMailSendRefusesOutsideFiles(t *testing.T) {
 	// The scanner is down: body-only mail is queued, and says so as a success so it isn't resent.
 	if rec := send(s, u.ID, map[string]any{"to": "bob@outside.test", "subject": "hi", "body": "hello"}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"queued":true`) {
 		t.Fatalf("body-only mail while the scanner is down: %d %s", rec.Code, rec.Body.String())
+	}
+	// A KyCalendar invitation held by the outage is accepted, not reported as a relay failure.
+	s.SetKyCalendar(kycalendar.New(&url.URL{Scheme: "https", Host: "cal.example.com"}, kycalSecret, http.DefaultTransport))
+	on := true
+	if err := config.UpdateUserSettings(s.userSettingsPath(u.ID), func(st *config.UserSettings) error { st.KyCalendar = &on; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	ics := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:q1@example.test\r\nSUMMARY:Plan\r\nORGANIZER:mailto:one@example.test\r\nATTENDEE:mailto:bob@outside.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	itip := signedSend(t, s, kycalSecret, kycalendar.EventSend, "ev-queued", map[string]any{"sub": "native-runtime-one", "issuer": "https://idp.example",
+		"from": "one@example.test", "recipients": []string{"bob@outside.test"}, "method": "REQUEST", "ics": ics})
+	if itip.Code != http.StatusAccepted || answerCode(itip) != "sent" {
+		t.Fatalf("invitation while the scanner is down: %d %s", itip.Code, itip.Body.String())
 	}
 	me := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	authRequestAs(s, me, u.ID)
