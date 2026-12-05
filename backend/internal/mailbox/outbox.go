@@ -47,6 +47,9 @@ type OutboundJob struct {
 	FromGeneration     int64
 	RequiresEnrollment bool
 	ExpiresAt          int64
+	// AutoReply marks a server-built out-of-office reply, whose subject an
+	// outside sender chooses: a spam verdict refuses it but is no strike.
+	AutoReply bool `json:",omitempty"`
 	// intent is set only on a compacted job (see compactOutbound): the
 	// SHA-256 of its original intent. Such a job has no MIME, recipients,
 	// Sent copy or frozen authority left, and is never claimable.

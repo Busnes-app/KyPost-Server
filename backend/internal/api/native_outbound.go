@@ -12,6 +12,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/outboundscan"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -19,7 +20,7 @@ import (
 )
 
 func (s *Server) nativeOutbound() sso.NativeOutbound {
-	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), SendLedger: s.globalStore, Install: s.installSendQuota()}
+	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), SendLedger: s.globalStore, Install: s.installSendQuota(), Safety: s.globalStore}
 	if s.multiTenant() {
 		a := s.sendAdmitter()
 		out.Admission = a.Admit
@@ -49,6 +50,16 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	// The selected mailbox sends and files Sent; a primary's ID is its user's.
 	mailboxID := cmp.Or(ac.Mailbox, ac.UserID)
 	first, sendErr := sender.Send(r.Context(), mailboxID, id, job)
+	if sso.Refused(sendErr) {
+		writeSafetyRefusal(w, sendErr)
+		return
+	}
+	if errors.Is(sendErr, outboundscan.ErrPending) {
+		// Durably queued: a success, so the composer clears it and never sends it twice.
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "queued": true, "outboxId": id,
+			"warning": "safety checks are temporarily unavailable; it is queued and goes out once they pass, so don't send it again"})
+		return
+	}
 	if first.Queued {
 		writeJSON(w, http.StatusAccepted, map[string]any{"ok": false, "queued": true, "outboxId": id, "message": "Queued: outside sending budget is full. Delivery will retry automatically."})
 		return
@@ -259,4 +270,34 @@ func (s *Server) handleNativeOutboxStatus(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"outboxId": id, "deliveries": statuses, "sentSaved": sentSaved})
+}
+
+// filesRefused applies the links-only file rule to recipients the server can see.
+func (s *Server) filesRefused(recipients []string) error {
+	c, err := config.OutboundScanning()
+	if err != nil {
+		return outboundscan.ErrPending
+	}
+	if !c.Enabled {
+		return nil
+	}
+	local, warmup, err := sso.FilePolicy(s.nativeDomains)
+	if err != nil {
+		return err
+	}
+	if warmup {
+		return outboundscan.ErrWarmupFiles
+	}
+	if outboundscan.Outside(recipients, local) {
+		return outboundscan.ErrFiles
+	}
+	return nil
+}
+
+func writeSafetyRefusal(w http.ResponseWriter, err error) {
+	if sso.Refused(err) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "send_safety", "ok": false})
+		return
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "not sent: safety checks are temporarily unavailable; try again shortly", "ok": false})
 }

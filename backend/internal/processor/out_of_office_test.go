@@ -287,7 +287,7 @@ func TestOutOfOfficeReplyNativeQueues(t *testing.T) {
 		t.Fatalf("queued %d, smtp %d", len(h.queued), len(h.sent))
 	}
 	j := h.queued[0]
-	if j.From != "bob@x.test" || len(j.Deliveries) != 1 || j.Deliveries[0].Recipients[0] != "alice@example.com" || len(j.Sent) == 0 {
+	if j.From != "bob@x.test" || len(j.Deliveries) != 1 || j.Deliveries[0].Recipients[0] != "alice@example.com" || len(j.Sent) == 0 || !j.AutoReply {
 		t.Fatalf("job %+v", j)
 	}
 }

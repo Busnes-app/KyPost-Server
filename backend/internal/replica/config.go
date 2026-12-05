@@ -54,6 +54,11 @@ var Shared = map[string]func(string) string{
 	"IMAP_CONFIG_FILE": trim, "IMAP_CONFIG_KEY_FILE": trim, "TOTP_SECRET_KEY_FILE": trim, "PGP_PRIVATE_KEY_FILE": trim,
 	"PICKUP_STORE_KEY_FILE": trim, "RELAY_IDENTITY_KEY_FILE": trim,
 	"CONFIG_DIR": trim, "SECRET_DIR": trim, "STATE_DIR": trim,
+	// Outbound scanning is compared even when unset, so a replica without it never shares an
+	// outbox with one that scans. Each compares as its effective value.
+	"KYPOST_OUTBOUND_RSPAMD_URL":   trim,
+	"KYPOST_OUTBOUND_REJECT_SCORE": number("15"), "KYPOST_OUTBOUND_SPAM_STRIKES": number("3"),
+	"KYPOST_OUTBOUND_SCAN_TIMEOUT_SECONDS": number("10"),
 }
 
 // MultiShared are shared settings only multi mode sets (KY_CELLS, the cells this deployment
@@ -85,6 +90,9 @@ var PerHost = []string{
 	// Guarded by the tenancy record in meta instead (tenancy design K1): adding them to the
 	// fingerprint would rewrite every upgraded install's record.
 	"KYPOST_TENANCY", "KYPOST_STAFF_ORG_ID",
+	// Whether outbound scanning is on follows the build and KYPOST_OUTBOUND_RSPAMD_URL (shared):
+	// this flag set against the URL refuses startup, so it can only restate it.
+	"KYPOST_OUTBOUND_SCAN",
 	// Receiving through Maddy is single-container; the replica profile refuses it (O2).
 	"KYPOST_NATIVE_RECEIVER", "KYPOST_MADDY_BINARY", "KYPOST_RECEIVER_BINARY", "KYPOST_RECEIVING_CERT",
 	"KYPOST_RECEIVING_KEY", "KYPOST_RECEIVING_LISTEN", "KYPOST_RECEIVING_HOSTNAME", "KYPOST_RECEIVING_TLS_DIR",
@@ -106,6 +114,19 @@ var PerHost = []string{
 
 func trim(v string) string  { return strings.TrimSpace(v) }
 func lower(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+
+// number compares a numeric setting as its parsed value, unset as its default.
+func number(def string) func(string) string {
+	return func(v string) string {
+		if v = trim(v); v == "" {
+			v = def
+		}
+		if n, err := strconv.ParseFloat(v, 64); err == nil {
+			return strconv.FormatFloat(n, 'g', -1, 64)
+		}
+		return v
+	}
+}
 
 // list is a comma- or space-separated list sorted and deduplicated, so two replicas naming
 // the same items in another order or spacing agree.

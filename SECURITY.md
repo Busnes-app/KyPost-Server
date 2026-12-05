@@ -57,6 +57,10 @@ We acknowledge security researchers and community members who help us improve. I
 
 ## Known Limitations & Trust Boundaries
 
+### Native outbound scanning
+
+Hosted builds require a private Rspamd. Self-hosted native mail can opt in. Rspamd receives plaintext MIME in memory, and a compromised scanner could read it or falsify verdicts. The server refuses visible attachments to outside recipients and caps opaque OpenPGP mail to them at 1 MB. It can't see inside ciphertext, so a modified client can still send up to 1 MB of opaque data. Outages queue mail without an SMTP claim. [Policy](docs/OUTBOUND_SCANNING.md).
+
 ### Periodic device-index maintenance
 
 The API device-index sweep validates each owner's current native storage before

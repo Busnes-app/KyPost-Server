@@ -37,6 +37,7 @@ func TestIntEnvRefusesMalformedValues(t *testing.T) {
 }
 
 func TestCheckEnvNamesEveryBadVariable(t *testing.T) {
+	hostedScannerEnv(t)
 	if err := CheckEnv(); err != nil {
 		t.Fatalf("unset environment: %v", err)
 	}

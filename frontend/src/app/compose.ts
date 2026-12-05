@@ -4,6 +4,26 @@
 
 import { HttpError, toErrorMessage } from "../api/client";
 import type { ComposeAttachment } from "./types";
+import { DRIVE_NAME } from "../brand";
+
+/** The server's file rule (GET /api/me outboundFiles); absent while outbound scanning is off. */
+export type OutboundFiles = { localDomains: string[]; allowed: boolean };
+
+export const FILES_WARMUP = "New accounts can't send files until 7 days after their first payment.";
+
+/**
+ * Why these files can't go to these recipients, or "" when they can. Checked
+ * before anything is encrypted: once it is, the server can't see the files.
+ */
+export function outboundFilesRefusal(rule: OutboundFiles | undefined, recipients: string[], files: number): string {
+  if (!rule || files === 0) return "";
+  if (!rule.allowed) return FILES_WARMUP;
+  const local = new Set(rule.localDomains.map((d) => d.toLowerCase()));
+  const outside = recipients.filter((r) => !local.has(r.slice(r.lastIndexOf("@") + 1).toLowerCase()));
+  return outside.length > 0
+    ? `Files can't be sent to outside recipients (${outside.join(", ")}). Remove them and share them with ${DRIVE_NAME} instead.`
+    : "";
+}
 
 export function externalSendRefusal(error: unknown): { message: string; billingURL: string } | null {
   if (!(error instanceof HttpError) || error.status !== 403) return null;
@@ -28,7 +48,7 @@ export function mailSendErrorMessage(error: unknown): string {
   if (external) return external.message;
   if (error instanceof HttpError && error.status === 422) {
     const body = error.body;
-    if (typeof body === "object" && body !== null && "code" in body && body.code === "invalid_recipient" &&
+    if (typeof body === "object" && body !== null && "code" in body && (body.code === "invalid_recipient" || body.code === "send_safety") &&
         "error" in body && typeof body.error === "string" && body.error.trim()) {
       return body.error;
     }

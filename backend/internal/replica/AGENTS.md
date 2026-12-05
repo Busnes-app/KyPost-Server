@@ -21,6 +21,8 @@ The PostgreSQL replica startup checks: one volume set, one host, no single-consu
 - Every environment variable the docs, `.env.example` or the backend's own reads name is in `Shared` or `PerHost`; `TestEveryEnvironmentVariableIsClassified` enforces it. Network lists compare parsed and masked.
 - `KYPOST_TENANCY` and `KYPOST_STAFF_ORG_ID` are `PerHost` on purpose: adding them to `Shared` would merge two entries into every upgraded install's record. A multi-tenant install's own `meta` record (`internal/tenancy`) refuses a replica with another mode or staff org, and takes the same `replica-config` lock.
 
+- Outbound scanner settings are `Shared` and compared as their effective values (unset is the default; `KYPOST_OUTBOUND_SCAN` is `PerHost` because the build and the shared URL decide it), so a replica without scanning is refused beside one that scans, in either start order. Upgraded records merge the five entries once.
+
 ## Verification
 
 - `go test -race ./internal/replica/` checks the classification on any driver; with `KYPOST_TEST_DATABASE_URL` also every refusal and allowed start of `TestTopologyGuard`, `TestReplicaConfigRecordsAndRefuses`, `TestProvisionedKeysAreFingerprinted` and `TestFirstStartsRaceThroughTheRecord`.

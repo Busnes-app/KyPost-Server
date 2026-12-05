@@ -149,6 +149,7 @@ jobs:
           go test -run='^$' -fuzz='^FuzzParseRuleText$' -fuzztime=20s ./internal/rules/
           go test -run='^$' -fuzz='^FuzzDefaultPatterns$' -fuzztime=20s ./internal/redaction/
           go test -run='^$' -fuzz='^FuzzReplyThreading$' -fuzztime=20s ./internal/mailmsg/
+          go test -run='^$' -fuzz='^FuzzScannerPolicy$' -fuzztime=20s ./internal/outboundscan/
           go test -run='^$' -fuzz='^FuzzParseHeaderFieldsRecords$' -fuzztime=20s ./internal/adapters/imap/
           go test -p 2 -parallel=2 -run='^$' -fuzz='^FuzzDirectFeedbackReport$' -fuzztime=20s ./internal/api/
 
@@ -347,7 +348,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$LEG" = stores ]; then
-            pkgs=(./internal/dbbackend/... ./internal/state/... ./internal/mailbox/... ./internal/ingress/... ./internal/cfreceiving/... ./internal/sso/... ./internal/backup/... ./internal/app/... ./internal/worker/... ./internal/replica/... ./internal/mfa/... ./internal/captcha/... ./internal/kycalendar/... ./internal/suitepair/... ./internal/tenancy/... ./internal/vol/... ./internal/volumes/... ./internal/users/... ./internal/contacts/... ./internal/processor/... ./internal/health/... ./internal/sendadmit/...)
+            pkgs=(./internal/dbbackend/... ./internal/state/... ./internal/mailbox/... ./internal/ingress/... ./internal/cfreceiving/... ./internal/sso/... ./internal/backup/... ./internal/app/... ./internal/worker/... ./internal/replica/... ./internal/mfa/... ./internal/captcha/... ./internal/kycalendar/... ./internal/suitepair/... ./internal/tenancy/... ./internal/vol/... ./internal/volumes/... ./internal/users/... ./internal/contacts/... ./internal/processor/... ./internal/health/... ./internal/sendadmit/... ./internal/outboundscan/...)
             # Every package whose tests reach dbbackend (so the variable changes them),
             # but internal/api, must be in pkgs.
             go list "${pkgs[@]}" | LC_ALL=C sort > "$RUNNER_TEMP/listed"
