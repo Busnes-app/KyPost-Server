@@ -106,6 +106,9 @@ func TestMailSendRefusesOutsideFiles(t *testing.T) {
 	if rec.Code == http.StatusUnprocessableEntity {
 		t.Fatalf("external account lost attachments: %s", rec.Body.String())
 	}
+	if strings.Contains(doJSONAuth(external, external.handleMe, http.MethodGet, "/api/me", nil, userID).Body.String(), "outboundFiles") {
+		t.Fatal("external account got the native file rule")
+	}
 	t.Setenv("KYPOST_OUTBOUND_SCAN", "")
 	t.Setenv("KYPOST_OUTBOUND_RSPAMD_URL", "")
 	if strings.Contains(doJSONAuth(external, external.handleMe, http.MethodGet, "/api/me", nil, userID).Body.String(), "outboundFiles") && !config.HostedBuild {

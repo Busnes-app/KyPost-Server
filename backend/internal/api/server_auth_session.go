@@ -915,7 +915,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if s.orgBlockRoutesEnabled() && !ac.ExportOnly && ac.SSOSession && ac.OrgID != s.staffOrg && u.NativeMailboxSource != "" {
 		me["orgSenderBlocks"] = true
 	}
-	if scan, err := config.OutboundScanning(); err == nil && scan.Enabled {
+	// Native mail only: external IMAP/SMTP accounts are outside the policy.
+	if scan, err := config.OutboundScanning(); err == nil && scan.Enabled && u.NativeMailboxSource != "" {
 		if local, warmup, err := sso.FilePolicy(s.nativeDomains); err == nil {
 			me["outboundFiles"] = map[string]any{"localDomains": local, "allowed": !warmup}
 		}
