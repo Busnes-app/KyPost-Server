@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
@@ -52,13 +53,16 @@ var Shared = map[string]func(string) string{
 	"IMAP_CONFIG_FILE": trim, "IMAP_CONFIG_KEY_FILE": trim, "TOTP_SECRET_KEY_FILE": trim, "PGP_PRIVATE_KEY_FILE": trim,
 	"PICKUP_STORE_KEY_FILE": trim, "RELAY_IDENTITY_KEY_FILE": trim,
 	"CONFIG_DIR": trim, "SECRET_DIR": trim, "STATE_DIR": trim,
+	// Outbound scanning is compared even when unset, so a replica without it never shares an
+	// outbox with one that scans. Each compares as its effective value.
+	"KYPOST_OUTBOUND_SCAN": scanOn, "KYPOST_OUTBOUND_RSPAMD_URL": trim,
+	"KYPOST_OUTBOUND_REJECT_SCORE": number("15"), "KYPOST_OUTBOUND_SPAM_STRIKES": number("3"),
+	"KYPOST_OUTBOUND_SCAN_TIMEOUT_SECONDS": number("10"),
 }
 
 // MultiShared are shared settings only multi mode sets (KY_CELLS, the cells this deployment
 // serves). Each joins the fingerprint only when set, so a single-tenant record never changes.
 var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_BLOCKS_PORTAL_URL": trim,
-	"KYPOST_OUTBOUND_SCAN": lower, "KYPOST_OUTBOUND_RSPAMD_URL": trim,
-	"KYPOST_OUTBOUND_REJECT_SCORE": trim, "KYPOST_OUTBOUND_SPAM_STRIKES": trim, "KYPOST_OUTBOUND_SCAN_TIMEOUT_SECONDS": trim,
 	// MH11 object storage: every replica of a cell writes one bucket with one identity.
 	"KYPOST_S3_ENDPOINT": trim, "KYPOST_S3_BUCKET": trim, "KYPOST_S3_REGION": trim, "KYPOST_S3_ACCESS_KEY": trim,
 	"KYPOST_S3_SECRET_KEY": trim, "KYPOST_S3_SECRET_KEY_FILE": trim, "KYPOST_S3_PREFIX": trim,
@@ -106,6 +110,27 @@ var PerHost = []string{
 
 func trim(v string) string  { return strings.TrimSpace(v) }
 func lower(v string) string { return strings.ToLower(strings.TrimSpace(v)) }
+
+// scanOn treats unset as false, as config.EnvBool does.
+func scanOn(v string) string {
+	if v = lower(v); v == "" {
+		return "false"
+	}
+	return v
+}
+
+// number compares a numeric setting as its parsed value, unset as its default.
+func number(def string) func(string) string {
+	return func(v string) string {
+		if v = trim(v); v == "" {
+			v = def
+		}
+		if n, err := strconv.ParseFloat(v, 64); err == nil {
+			return strconv.FormatFloat(n, 'g', -1, 64)
+		}
+		return v
+	}
+}
 
 // list is a comma- or space-separated list sorted and deduplicated, so two replicas naming
 // the same items in another order or spacing agree.
