@@ -46,3 +46,4 @@ backend/internal/(pgpmail/keypolicy|users/pgp_device_delivery)\.go:.  # follow-u
 # Hosted payment policy uses fixed service origins, not user-visible product names.
 backend/internal/api/send_quota\.go:case "https://id\.staging\.|return "https://billing\.(staging\.)?krotri\.app/billing"  # exact hosted issuer/billing routing identifiers
 frontend/src/app/compose\.ts:body\.billingUrl === "https://billing\.(staging\.)?krotri\.app/billing"  # fixed billing-link allowlist, never display copy
+frontend/browser/external-send-proof\.mjs:Sending outside Krotri unlocks|https://billing\.krotri\.app/billing  # canonical hosted warning and billing destination asserted by the disposable browser proof

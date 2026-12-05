@@ -511,6 +511,7 @@ func TestOrgQuotas(t *testing.T) {
 	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
 	now := time.Now()
 	charge := func(m orgMember, id string, recipients int) error {
+		now = time.Now()
 		_, err := srv.chargeSend(ctx, id, m.ID, slices.Repeat([]string{"inside@example.test"}, recipients), now)
 		return err
 	}
