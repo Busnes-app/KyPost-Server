@@ -365,14 +365,11 @@ func (p *Poller) oooSameOrg(u users.User, sender string) bool {
 }
 
 // admitOOO charges the reply through the one send admission every API send
-// path uses (sendadmit: SES pauses and suppressions, the org being served,
+// path uses (sendadmit: feedback pauses and suppressions, the org being served,
 // the account's quota and its org's ceiling), keyed by the claim so it is
 // never charged twice. It names why the reply may not go, or "".
 func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string, now time.Time, install config.SendQuota) string {
 	a := sendadmit.Admitter{Store: p.globalStore}
-	if v, _ := config.SESVerifier(); v != nil {
-		a.SES = true
-	}
 	if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil {
 		a.Tenancy, a.StaffOrg = g.DB, g.StaffOrg
 	}

@@ -46,6 +46,7 @@ administrator's request.
 | Cloudflare continuous receiving | Ed25519 routing-table signatures, 32-byte pickup tokens | Fixed sizes. Classical: the Worker runtime has no ML-DSA ([per-cell receiving design](superpowers/specs/2026-11-28-receiving-worker-cells-design.md)); hosted installs never use it. |
 | Direct-delivery DKIM | One signing RSA-2048 key per sending domain, generated with `crypto/rand`, signing `rsa-sha256`; sealed in `native-relay.json` with the domain-relay key. Rotation is recommended at 180 days and done by an administrator; the old key is destroyed 7 days after the switch (at once after an emergency rotation) | Only server-generated; there is no import path or size choice (`backend/internal/mailmsg/dkim.go`, `dkim_rotation.go`). |
 | TOTP | 20 random bytes (HMAC-SHA1, RFC 6238) | Only server-generated and sealed; there is no import path. HMAC-SHA1 is a keyed PRF here; no collision resistance is relied on. |
+| Direct delivery attribution | 192-bit truncated HMAC-SHA256 under the retained native-relay key, with a fixed purpose prefix and immutable mailbox source/job/recipient sequence | Correlation only, not a feedback credential. Outer report DKIM and enrolled reporter authorization are independently required (`backend/internal/mailmsg/direct_feedback.go`, `api/direct_feedback.go`). |
 | Generated tokens | Session and CSRF tokens 192 random bits; relay API keys 256, stored as SHA-256 | Not operator-supplied. |
 
 Passwords are not keys: the browser derives an auth secret with PBKDF2-SHA256

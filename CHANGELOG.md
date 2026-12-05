@@ -20,6 +20,8 @@ version.
 ## Unreleased
 
 - The private hosted build (`-tags kyhosted`) now accepts only the Krotri identity provider, `https://id.krotri.app` and the qualification cell `https://id.staging.krotri.app`, matching KyIdentity. The old Zentri issuers are refused. Public and end-to-end test builds are unchanged.
+- Sending suppressions, account/org/cell pauses, management APIs and retention no longer depend on SES configuration. Native direct mail can bind an explicit source IP and feedback domain; server-stamped per-recipient attribution and enrolled, DKIM-authenticated DSN/ARF intake feed the existing policy. Historical records, strict TLS and uncertain-delivery safeguards are retained. Public delivery and provider enrollment still require operator qualification.
+
 - The private hosted image gets the Krotri Mail web app. The Dockerfile's frontend stage takes a `KY_BRAND` build argument, which is empty (KyPost) in every public build, and the hosted pipeline sets it to `krotri`. A hosted server refuses to start with any other web app. Public images are checked to serve KyPost. Self-hosted installs need no change.
 
 - The public build is KyPost again: page title, install name, notifications and server mail name KyPost, and new encrypted mail carries `[Encrypted] Email Sent by KyPost`. Only our private hosted build is Krotri Mail. Either build recognises both encrypted placeholders. The theme picker follows ky-ui 0.17.0: Keystone replaces Ocean and Damson replaces Ky, and a saved Ocean or Ky choice moves to its replacement.

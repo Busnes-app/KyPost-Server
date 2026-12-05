@@ -21,7 +21,13 @@ import (
 // resolves recipient MXs and dials the checked public IP, never the name again.
 var directLookupMX = net.DefaultResolver.LookupMX
 var directLookupIP = net.DefaultResolver.LookupIP
-var directDial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+var directDial = func(ctx context.Context, network, address, sourceIP string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: 5 * time.Second}
+	if sourceIP != "" {
+		d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(sourceIP)}
+	}
+	return d.DialContext(ctx, network, address)
+}
 var directRoots *x509.CertPool
 
 // directTestTransport, when set, receives signed direct wire bytes instead of
@@ -133,7 +139,7 @@ func (c DomainRelay) directDeliver(from string, recipients []string, raw []byte)
 func (c DomainRelay) directClient(ctx context.Context, host string, ip net.IP) (*smtp.Client, error) {
 	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, err := directDial(attempt, "tcp", net.JoinHostPort(ip.String(), "25"))
+	conn, err := directDial(attempt, "tcp", net.JoinHostPort(ip.String(), "25"), c.SourceIP)
 	if err != nil {
 		return nil, err
 	}

@@ -150,6 +150,7 @@ jobs:
           go test -run='^$' -fuzz='^FuzzDefaultPatterns$' -fuzztime=20s ./internal/redaction/
           go test -run='^$' -fuzz='^FuzzReplyThreading$' -fuzztime=20s ./internal/mailmsg/
           go test -run='^$' -fuzz='^FuzzParseHeaderFieldsRecords$' -fuzztime=20s ./internal/adapters/imap/
+          go test -p 2 -parallel=2 -run='^$' -fuzz='^FuzzDirectFeedbackReport$' -fuzztime=20s ./internal/api/
 
   # The required names. Each is green only when the checks and every one of its
   # test legs passed; publish-main.yml and release-image.yml gate on these names.

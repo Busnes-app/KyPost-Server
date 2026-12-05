@@ -169,7 +169,7 @@ K6). "Multi-only" means the store or column exists only in a multi install (K3).
 | Root `state.db` `agent_tokens` | `state/schema.go:269` | D (`user_id`, via `user_orgs`) | Suspension refuses them through the org check. The purge deletes them for the snapshot's users. |
 | Root `state.db` `scheduled_sends` | `state/scheduled_sends.go`, `state/schema.go` | D (`user_id`, via `user_orgs`) | Keyed by `user_id` and `mailbox`. A suspended org's due sends are held (open question 6). |
 | Root `state.db` `send_ledger` | `state/send_ledger.go:27-38` | D (`user_id`, via `user_orgs`) | Counts the per-user quota today (`api/send_quota.go:25`). Per-org quotas sum it through `user_orgs`. |
-| Root `state.db` `ses_messages`, `ses_events`, `ses_suppressions`, `ses_pauses` | `state/ses_feedback.go`, `state/schema.go` | D (`user_id`, via `user_orgs`; an org breaker is `ses_pauses` row `org:<org id>`) | SES feedback (`2026-11-28-ses-feedback-design.md`). The purge deletes them with the other root-store rows, and an org purge the org's breaker row. |
+| Root `state.db` `ses_messages`, `ses_events`, `ses_suppressions`, `ses_pauses`, `direct_deliveries` | `state/ses_feedback.go`, `state/direct_feedback.go`, `state/schema.go` | D (`user_id`, via `user_orgs`; an org breaker is `ses_pauses` row `org:<org id>`) | Provider-independent feedback policy; historical table names remain. `direct_deliveries` binds a message to one immutable mailbox/job/sequence/recipient and inherits retention and purge through its `ses_messages` FK. The purge deletes the accounts' rows and an org's breaker row. |
 | New `tenancy.db` `user_orgs` | (multi-only) `tenancy/tenancy.go` | O | K3. The user root: one row per account, written once with `users.User.OrgID`. |
 | Root `state.db` `backup_audit` | `state/schema.go` | P | Whole-install backups. |
 | New `tenancy.db` `orgs` cache | (multi-only) `tenancy/tenancy.go` | P | K8. The registry every org check reads. |
@@ -528,8 +528,12 @@ own spec:
   manual (`mailmsg/dkim_rotation.go:12-19`). The relay domain's and primary domains' keys sign
   every customer's mail, so a compromise covers all of them. M recommends relay mode, where the
   provider signs, over direct mode.
-- **Bounces and complaints.** Handled as M "Bounces" and M open question 8. KyPost ingests no
-  provider feedback today (unverified that nothing exists).
+- **Bounces and complaints.** Suppression, sending pauses and retention use the shared ledger
+  independently of SES. Direct attempts commit per-recipient account/org/mailbox/job attribution
+  before network; DSN/ARF intake requires an enrolled provider-controlled reporting mailbox and
+  verified outer DKIM. Owner decision 2026-12-04 replaces hosted SES with direct delivery from a
+  dedicated egress identity. [Current contract](../../DIRECT_DELIVERY.md#authenticated-delivery-reports);
+  enrollment, collection and live delivery remain launch qualification gates.
 
 ### Quarantine
 
