@@ -369,7 +369,10 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	if err != nil {
 		return NativeOutboundResult{}, err
 	}
-	if err := s.CheckSafety(ctx, mailboxID, id, stored); err != nil {
+	if sequence < 0 || sequence >= len(stored.Deliveries) {
+		return NativeOutboundResult{}, mailbox.ErrOutbound
+	}
+	if err := s.checkSafety(ctx, mailboxID, id, stored, stored.Deliveries[sequence].Recipients); err != nil {
 		return NativeOutboundResult{}, err
 	}
 	var claim nativeOutboundClaim

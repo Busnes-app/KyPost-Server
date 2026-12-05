@@ -154,9 +154,9 @@ func TestWholeMessagePolicy(t *testing.T) {
 		want             string
 		calls            int
 	}{
-		{"four encrypted", 4, false, false, "encrypted_small", 0},
-		{"five encrypted", 5, false, false, "encrypted_metadata", 0},
-		{"mixed", 4, true, false, "clean", 1},
+		{"four encrypted", 4, false, false, "encrypted_small", 1},
+		{"five encrypted", 5, false, false, "encrypted_metadata", 1},
+		{"mixed", 4, true, false, "clean", 2},
 		{"internal", 5, true, true, "internal", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -271,7 +271,19 @@ func TestEncryptedOuterSubjectIsPlaceholder(t *testing.T) {
 	if _, err := Check(context.Background(), c, one("a@outside.test", spammy), []string{"local.test"}, false); err != ErrMetadata {
 		t.Fatalf("visible subject on encrypted mail: %v", err)
 	}
-	if calls.Load() != 0 {
-		t.Fatal("encrypted mail reached the scanner")
+	// Only the visible headers are scanned, never the ciphertext; a spammy display name is spam.
+	if calls.Load() != 1 {
+		t.Fatalf("scanner calls: %d", calls.Load())
+	}
+	var named []string
+	for _, line := range strings.Split(header, "\r\n") {
+		if strings.HasPrefix(strings.ToLower(line), "from:") {
+			line = "From: \"" + gtube + "\" <b@local.test>"
+		}
+		named = append(named, line)
+	}
+	phish := []byte(strings.Join(named, "\r\n") + "\r\n\r\n" + body)
+	if _, err := Check(context.Background(), c, one("a@outside.test", phish), []string{"local.test"}, false); err != ErrSpam {
+		t.Fatalf("spam display name on encrypted mail: %v", err)
 	}
 }

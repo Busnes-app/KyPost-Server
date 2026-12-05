@@ -40,6 +40,16 @@ func FilePolicy(store *NativeDomainStore) (local []string, warmup bool, err erro
 // CheckSafety checks a whole message before scheduling or queue admission.
 // Scanner network I/O precedes authority fences; queue/claim recheck authority afterward.
 func (s NativeOutbound) CheckSafety(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob) error {
+	var recipients []string
+	for _, d := range job.Deliveries {
+		recipients = append(recipients, d.Recipients...)
+	}
+	return s.checkSafety(ctx, mailboxID, id, job, recipients)
+}
+
+// checkSafety scans the whole job but applies suppression only to recipients: a
+// retry of one delivery isn't refused because another delivery's recipient bounced.
+func (s NativeOutbound) checkSafety(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, recipients []string) error {
 	c, err := config.OutboundScanning()
 	if err != nil {
 		return outboundscan.ErrPending
@@ -61,10 +71,6 @@ func (s NativeOutbound) CheckSafety(ctx context.Context, mailboxID, id string, j
 	local, warmup, err := FilePolicy(s.Domains)
 	if err != nil {
 		return err
-	}
-	var recipients []string
-	for _, d := range job.Deliveries {
-		recipients = append(recipients, d.Recipients...)
 	}
 	if err := s.Safety.SendRefusal(ctx, u.ID, u.OrgID, recipients, time.Now().Unix()); err != nil {
 		var suppressed *state.SuppressedError

@@ -84,8 +84,18 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 			if (out || warmup) && len(d.Raw) > MaxOpaqueBytes {
 				return "opaque_size", ErrOpaqueSize
 			}
-			// The ciphertext isn't scanned, so its visible Subject can't carry text either.
+			// The ciphertext isn't scanned, so its visible Subject can't carry text either,
+			// and every other visible header (display names, Reply-To) goes to Rspamd.
 			if (out || warmup) && !placeholderSubject(d.Raw) {
+				return "metadata", ErrMetadata
+			}
+			if head, _, ok := bytes.Cut(d.Raw, []byte("\r\n\r\n")); ok && out {
+				headers := append(append([]byte{}, head...), "\r\n\r\n"...)
+				if hash := sha256.Sum256(headers); !seen[hash] {
+					seen[hash] = true
+					scan = append(scan, headers)
+				}
+			} else if out {
 				return "metadata", ErrMetadata
 			}
 			continue
@@ -107,14 +117,15 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 	if total == 0 || total > 100 {
 		return "metadata", ErrMetadata
 	}
+	verdict := "clean"
 	switch {
 	case !outside:
 		return "internal", nil
 	case opaque && total < 5:
-		return "encrypted_small", nil
+		verdict = "encrypted_small"
 	case opaque:
-		// Metadata only: size above, sending rate, suppression and pause in admission.
-		return "encrypted_metadata", nil
+		// Visible headers only: size above, sending rate, suppression and pause in admission.
+		verdict = "encrypted_metadata"
 	}
 	wait, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
@@ -136,7 +147,7 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 			return "unavailable", ErrPending
 		}
 	}
-	return "clean", nil
+	return verdict, nil
 }
 
 func encrypted(raw []byte) bool {
