@@ -40,6 +40,7 @@ type NativeOutbound struct {
 	Accounts                        *users.Store
 	SendLedger                      *state.Store
 	Admission                       func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error)
+	Install                         config.SendQuota // install quota handed to Admission; hosted mode applies KYPOST_SEND_* caps itself
 	Now                             func() time.Time // ordinary budget clock; PostgreSQL uses its shared clock
 	Domains                         *NativeDomainStore
 	Settings                        *Store
@@ -399,7 +400,7 @@ func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id str
 	if err := s.SendLedger.EnsureExternalCellBudget(ctx, now); err != nil {
 		return &state.SendAdmissionError{Cause: err}
 	}
-	wait, err := s.Admission(ctx, "native:"+id, u, recipients, config.SendQuota{}, now)
+	wait, err := s.Admission(ctx, "native:"+id, u, recipients, s.Install, now)
 	if err != nil {
 		return &state.SendAdmissionError{Cause: err, Wait: wait}
 	}

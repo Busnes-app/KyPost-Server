@@ -249,6 +249,12 @@ func TestNativeOutboundAPIProcess(t *testing.T) {
 			}
 			return
 		}
+		// A lowered operator cap holds on the hosted native outbox charge.
+		t.Setenv(config.SendRecipientsPerDay.Key, "1")
+		if capped := request("POST", path, body); capped.Code != 422 || !strings.Contains(capped.Body.String(), "daily sending quota") {
+			t.Fatalf("hosted env cap: %d %s", capped.Code, capped.Body)
+		}
+		t.Setenv(config.SendRecipientsPerDay.Key, "")
 		sent := request("POST", path, body)
 		if sent.Code != 200 || !bytes.Contains(sent.Body.Bytes(), []byte(`"sentSaved":true`)) {
 			t.Fatalf("paid real send: %d %s", sent.Code, sent.Body)
