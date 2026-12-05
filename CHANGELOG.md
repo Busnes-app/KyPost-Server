@@ -19,6 +19,7 @@ version.
 
 ## Unreleased
 
+- The private hosted build (`-tags kyhosted`) now accepts only the Krotri identity provider, `https://id.krotri.app` and the qualification cell `https://id.staging.krotri.app`, matching KyIdentity. The old Zentri issuers are refused. Public and end-to-end test builds are unchanged.
 - Sending suppressions, account/org/cell pauses, management APIs and retention no longer depend on SES configuration. Native direct mail can bind an explicit source IP and feedback domain; server-stamped per-recipient attribution and enrolled, DKIM-authenticated DSN/ARF intake feed the existing policy. Historical records, strict TLS and uncertain-delivery safeguards are retained. Public delivery and provider enrollment still require operator qualification.
 
 - Outbound safety checks for native mail, required in hosted builds and off by default when self-hosted. Mail to outside recipients can't carry files (share them with Drive), opaque end-to-end mail to them is capped at 1 MB, and plaintext is scored by a private Rspamd before it enters the outbox. Spam refusals count toward the account pause. A scanner outage queues mail rather than sending it unchecked. Hosted accounts can't add files at all until the first-payment signal is wired in. See `docs/OUTBOUND_SCANNING.md`.

@@ -7,7 +7,8 @@ import { CaptchaWidget, type CaptchaProvider } from "../components/CaptchaWidget
 import { ChangePasswordForm } from "../components/ChangePasswordForm";
 import { ThemeSwitcher } from "../components/ThemeSwitcher";
 import { AppMark, LoginIcon } from "./read/icons";
-import { APP_NAME, TECHNOLOGY_LINE } from "../brand";
+import { APP_NAME } from "../brand";
+import { LegalFooter } from "../components/LegalFooter";
 
 // /api/auth/login's 401 body is always one of: "invalid credentials",
 // "captcha verification failed", "security check expired, please try
@@ -164,7 +165,7 @@ function SignInEntry(props: LoginPageProps) {
     return <PasswordLogin {...props} />;
   }
   if (config.kind === "loading" || (hosted && !ssoError && !signedOut)) {
-    return <main className="ky-auth"><p className="ky-auth-body" role="status">{hosted ? "Opening single sign-on…" : "Checking sign-in…"}</p></main>;
+    return <main className="ky-auth"><div className="ky-auth-theme" /><p className="ky-auth-body" role="status">{hosted ? "Opening single sign-on…" : "Checking sign-in…"}</p><LegalFooter /></main>;
   }
   if (config.kind === "unavailable") {
     return (
@@ -684,8 +685,8 @@ function LoginFrame({ children, hosted = false }: { children: ReactNode; hosted?
           {!hosted ? <p>Your mail, on your own server.</p> : null}
         </div>
         <div className="ky-auth-card">{children}</div>
-        <p className="ky-auth-legal">{TECHNOLOGY_LINE}</p>
       </div>
+      <LegalFooter />
     </main>
   );
 }

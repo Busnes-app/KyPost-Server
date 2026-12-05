@@ -290,6 +290,21 @@ body {
   letter-spacing: -0.01em;
 }
 
+/* Keep the auth grid's track within the viewport under text-only zoom. */
+.ky-auth { grid-template-columns: minmax(0, 1fr); }
+
+/* Page content grows above the shared, normal-flow legal footer. */
+.ky-app > .ky-content {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+
+@media (max-width: 720px) {
+  .ky-app:has(> .ky-content) { display: flex; flex-direction: column; min-height: 100dvh; }
+  .ky-app > .ky-content { flex: 1; }
+}
+
 /* The mail and contacts workspaces fill the viewport, full-bleed: their .ky-content becomes the column. */
 .ky-content:has(> .read-page-panel, > .contacts-page) {
   display: flex;
@@ -297,7 +312,7 @@ body {
   max-width: none;
   height: 100vh;
   height: 100dvh;
-  padding-bottom: var(--ky-space-4);
+  padding-bottom: 0;
 }
 
 .read-page-panel {

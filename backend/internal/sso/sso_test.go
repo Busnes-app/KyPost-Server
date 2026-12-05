@@ -368,7 +368,7 @@ func TestValidateIssuerURL(t *testing.T) {
 		{"empty is refused", "", false, true},
 		{"a query string is refused", "https://auth.example.com?x=1", false, true},
 		{"an https issuer under .test is fine", "https://id.e2e.test", false, false},
-		{"a hosted issuer is fine", "https://id.zentri.me", false, false},
+		{"a hosted issuer is fine", "https://id.krotri.app", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateIssuerURL(tc.raw, tc.allowInsecure)

@@ -65,7 +65,7 @@ func TestHostedSendAsNamePolicyPoller(t *testing.T) {
 	t.Cleanup(idp.Close)
 	issuer := "https://name-policy.test"
 	if config.HostedBuild {
-		issuer = "https://id.staging.zentri.me"
+		issuer = "https://id.staging.krotri.app"
 	}
 	fixtureURL := must1(url.Parse(idp.URL))
 	prior := sso.SetTransport(testNameCheckTransport(func(r *http.Request) (*http.Response, error) {
