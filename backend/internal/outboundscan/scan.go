@@ -34,8 +34,10 @@ var (
 	ErrPending    = errors.New("safety checks are temporarily unavailable; your message is queued and will be checked again before sending; do not resubmit")
 	ErrSpam       = errors.New("not sent: this message was blocked by the sending safety policy; review the content, links and recipient list before trying again, or contact support")
 	ErrMetadata   = errors.New("not sent: this message exceeds the sending safety limits; reduce its size or recipients before trying again")
-	ErrFiles      = errors.New("not sent: files can't be attached to mail for outside recipients, or to any mail during a new account's first week; remove them and share them with Drive instead")
-	ErrOpaqueSize = errors.New("not sent: encrypted mail to outside recipients is limited to 1 MB; remove any files and share them with Drive instead")
+	ErrFiles      = errors.New("not sent: files can't be attached to mail for outside recipients; remove them and share them with Drive instead")
+	ErrOpaqueSize = errors.New("not sent: encrypted mail to outside recipients, or any encrypted mail from a new account, is limited to 1 MB; remove any files")
+	// Warm-up allows no files at all, Drive links included (owner, 4 Dec), so it offers no Drive.
+	ErrWarmupFiles = errors.New("not sent: new accounts can't send files until 7 days after their first payment; remove them")
 )
 
 // Four scans bound parser and engine pressure independently of mailbox workers.
@@ -87,6 +89,9 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 		opaque = false
 		if out || warmup {
 			if err := bodyOnly(d.Raw); err != nil {
+				if warmup && errors.Is(err, ErrFiles) {
+					err = ErrWarmupFiles
+				}
 				return "files", err
 			}
 		}

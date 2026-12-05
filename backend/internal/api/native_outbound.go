@@ -49,7 +49,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		return
 	}
 	if errors.Is(sendErr, outboundscan.ErrPending) {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": outboundscan.ErrPending.Error(), "outboxId": id, "queued": true, "ok": false})
+		// Durably queued: a success, so the composer clears it and never sends it twice.
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "queued": true, "outboxId": id,
+			"warning": "safety checks are temporarily unavailable; it is queued and goes out once they pass, so don't send it again"})
 		return
 	}
 	if first.Independent {
@@ -246,7 +248,10 @@ func (s *Server) filesRefused(recipients []string) error {
 	if err != nil {
 		return err
 	}
-	if warmup || outboundscan.Outside(recipients, local) {
+	if warmup {
+		return outboundscan.ErrWarmupFiles
+	}
+	if outboundscan.Outside(recipients, local) {
 		return outboundscan.ErrFiles
 	}
 	return nil

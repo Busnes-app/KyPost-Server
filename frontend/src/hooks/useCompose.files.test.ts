@@ -114,6 +114,15 @@ describe("outbound file rule", () => {
     expect(postJSON).toHaveBeenCalledTimes(1);
   });
 
+  it("treats a send queued for safety checks as done, so it can't go twice", async () => {
+    postJSON.mockResolvedValueOnce({ ok: true, queued: true, outboxId: "o1", warning: "safety checks are temporarily unavailable" });
+    const result = compose(undefined, "bob@outside.test", false);
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeNotice).toMatch(/^Queued — safety checks/);
+    expect(result.current.composeError).toBe("");
+    expect(result.current.composeSubject).toBe("");
+  });
+
   it("blocks files to everyone during warm-up and says why", async () => {
     const result = compose({ ...rule, allowed: false }, "ann@krotri.test", false);
     await act(() => result.current.sendComposeEmail());

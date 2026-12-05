@@ -85,7 +85,7 @@ class SendSessionChanged extends Error {}
 class SendNeedsUnlock extends Error {}
 
 /** What the send routes answer; delayed, id and sendAt describe a Send delay hold. */
-type SendResult = { warning?: string; delayed?: boolean; id?: string; sendAt?: string };
+type SendResult = { warning?: string; delayed?: boolean; queued?: boolean; id?: string; sendAt?: string };
 
 /** Compose state, autosave, PGP send paths and draft saving; rendered by ComposeWindow. */
 export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: string; mailboxes: UserMailbox[]; outboundFiles?: OutboundFiles }) {
@@ -1033,6 +1033,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
         setComposeOpen(false);
       } else if (sendAt) {
         setComposeSuccess(`Scheduled for ${sendAt.toLocaleString()}. It is listed under Scheduled until it goes out.`);
+      } else if (result.queued) {
+        // Held for the outbound safety checks: already cleared above, so it can't go twice.
+        setComposeNotice(`Queued — ${warning}`);
       } else if (warning) {
         setComposeNotice(`Sent — ${warning}`);
       } else {

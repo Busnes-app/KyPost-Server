@@ -275,6 +275,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 <button type="button" className="compose-save-draft" onClick={() => void saveComposeDraft()} disabled={composeSending || composeSavingDraft}>Save Draft</button>
                 <button type="button" className="compose-attach" onClick={() => attachmentInputRef.current?.click()} disabled={composeSending || composeSavingDraft || composeFilesBlocked !== ""} title={composeFilesBlocked || undefined}>Attach</button>
                 {composeFilesBlocked ? <span className="compose-files-blocked">{composeFilesBlocked}</span> : null}
+                {/* Warm-up allows no files at all, Drive links included (owner, 4 Dec). */}
                 {drive.driveStatus.available && !composeFilesBlocked ? <DriveAttachMenu onPick={(mode) => void drive.attachFromDrive(mode)} disabled={composeSending || composeSavingDraft} /> : null}
                 <button type="button" className="compose-attach" onClick={() => setContactPickerOpen(true)} disabled={composeSending || composeSavingDraft}>Contacts</button>
                 {calendarOrigin ? (

@@ -106,7 +106,7 @@ func (s NativeOutbound) CheckSafety(ctx context.Context, mailboxID, id string, j
 
 // Refused reports a definite safety refusal, as opposed to a retryable outage.
 func Refused(err error) bool {
-	for _, target := range []error{outboundscan.ErrSpam, outboundscan.ErrMetadata, outboundscan.ErrFiles, outboundscan.ErrOpaqueSize} {
+	for _, target := range []error{outboundscan.ErrSpam, outboundscan.ErrMetadata, outboundscan.ErrFiles, outboundscan.ErrWarmupFiles, outboundscan.ErrOpaqueSize} {
 		if errors.Is(err, target) {
 			return true
 		}

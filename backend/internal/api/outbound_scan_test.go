@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
 func TestOutboundScanPausesWithoutSES(t *testing.T) {
@@ -87,8 +89,13 @@ func TestMailSendRefusesOutsideFiles(t *testing.T) {
 			t.Fatalf("encrypt=%t: %d %s", encrypt, rec.Code, rec.Body.String())
 		}
 	}
-	if rec := send(s, u.ID, map[string]any{"to": "bob@outside.test", "subject": "hi", "body": "hello"}); rec.Code == http.StatusUnprocessableEntity {
-		t.Fatalf("body-only mail refused: %s", rec.Body.String())
+	// A relay on a closed port: with the scanner down SMTP is never reached.
+	if _, err := mailmsg.SaveDomainRelay(context.Background(), filepath.Join(s.configDir, "native-relay.json"), filepath.Join(config.SecretDir(), "native-relay.key"), mailmsg.DomainRelay{Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "127.0.0.1", Port: 1, Username: "u", Password: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	// The scanner is down: body-only mail is queued, and says so as a success so it isn't resent.
+	if rec := send(s, u.ID, map[string]any{"to": "bob@outside.test", "subject": "hi", "body": "hello"}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"queued":true`) {
+		t.Fatalf("body-only mail while the scanner is down: %d %s", rec.Code, rec.Body.String())
 	}
 	me := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	authRequestAs(s, me, u.ID)

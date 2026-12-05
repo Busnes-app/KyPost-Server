@@ -99,10 +99,10 @@ func TestOutsideFilesRefusedByContent(t *testing.T) {
 	if verdict, err := Check(context.Background(), c, one("a@local.test", raw), []string{"local.test"}, false); err != nil || verdict != "internal" {
 		t.Fatalf("internal attachment: %s %v", verdict, err)
 	}
-	if _, err := Check(context.Background(), c, one("a@local.test", raw), []string{"local.test"}, true); err != ErrFiles {
+	if _, err := Check(context.Background(), c, one("a@local.test", raw), []string{"local.test"}, true); err != ErrWarmupFiles {
 		t.Fatalf("warm-up internal attachment: %v", err)
 	}
-	if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, true); err != ErrFiles {
+	if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, true); err != ErrWarmupFiles {
 		t.Fatalf("warm-up outside attachment: %v", err)
 	}
 	// A body with a calendar alternative and signature data is not a file.
