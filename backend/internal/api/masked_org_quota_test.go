@@ -27,9 +27,12 @@ func TestMaskedOrgQuota(t *testing.T) {
 		return *v.MaskedOrgPerDay
 	}
 
-	// A missing key is the hosted default.
+	// A missing key is the hosted default, and so is an org with no cached row (the staff org).
 	if got := orgCap(fx.a); got != int64(tenancy.DefaultMaskedPerOrg) {
 		t.Fatalf("default org cap %v, want %d", got, tenancy.DefaultMaskedPerOrg)
+	}
+	if caps, err := fx.srv.maskedCapsFor(t.Context(), staffOrg); err != nil || caps.live != maskedLimit || caps.perDay != maskedPerDay || caps.orgPerDay == nil || *caps.orgPerDay != tenancy.DefaultMaskedPerOrg {
+		t.Fatalf("uncached staff org: %+v %v", caps, err)
 	}
 
 	// Two members of A race for A's 3; B's 100 must not help them.

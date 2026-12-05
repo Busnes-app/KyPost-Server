@@ -292,7 +292,8 @@ type maskedCaps struct {
 
 // maskedCapsFor reads org's caps (M D7): today's per-member limits in single mode; in
 // multi mode its quotas_json keys, with those limits and tenancy.DefaultMaskedPerOrg for
-// a missing key. org is AuthContext.OrgID, so only the caller's own org's keys apply.
+// a missing key. org is AuthContext.OrgID, so only the caller's own org's keys apply. An org
+// with no cached row (the staff org can have none) reads as no keys: the defaults.
 func (s *Server) maskedCapsFor(ctx context.Context, org string) (maskedCaps, error) {
 	caps := maskedCaps{live: maskedLimit, perDay: maskedPerDay}
 	if !s.multiTenant() {
