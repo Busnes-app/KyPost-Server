@@ -475,6 +475,23 @@ jobs:
       - name: Ky and Krotri builds name their own brand (ky-ui check-brand --built)
         run: ../scripts/check-brand-builds.sh
 
+      # The screen gallery: sign-in, inbox and Appearance for each build at light/dark x 390/1280,
+      # each checked for its own title, operator line and default theme (browser/brand.spec.mjs).
+      - name: brand gallery, Ky then Krotri
+        run: |
+          (cd ../backend && go build -buildvcs=false -trimpath -o ../frontend/.browser/server ./cmd)
+          SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test brand.spec.mjs
+          KY_BRAND=krotri npx vite build --logLevel warn
+          KY_BRAND=krotri SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test brand.spec.mjs
+
+      - name: upload the brand gallery
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: brand-gallery
+          path: ${{ runner.temp }}/brand-gallery
+          if-no-files-found: ignore
+
   relay:
     name: ci-relay
     if: github.event.pull_request.draft != true
