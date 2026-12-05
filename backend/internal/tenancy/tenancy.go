@@ -40,7 +40,8 @@ const (
 // qualification no longer requires. import_leases and retired_bindings are receiving import's per-mailbox
 // leases and done-records (imports.go, RX R8). org_storage is each org's storage pool
 // grant from KyIdentity, the sequence of KyPost's usage reports, the pool and the
-// receiving grace dates of an overrun (storage.go).
+// receiving grace dates of an overrun (storage.go). masked_creations is each org's
+// masked-address creations of the last 24 hours (masked.go).
 // Shared volume documents live separately in volumes.db (MH2).
 const sqliteSchema = `
 CREATE TABLE IF NOT EXISTS orgs (
@@ -91,6 +92,8 @@ CREATE TABLE IF NOT EXISTS mailbox_members (mailbox TEXT PRIMARY KEY, members TE
 -- org_storage is new in this unreleased series; multi startup is gated, so it has no prior shape.
 CREATE TABLE IF NOT EXISTS org_storage (org_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, used_bytes INTEGER NOT NULL, admitted_bytes INTEGER NOT NULL DEFAULT 0, reported_bytes INTEGER NOT NULL DEFAULT 0, grant_revision INTEGER NOT NULL DEFAULT 0, ceiling_bytes INTEGER NOT NULL, expires_at INTEGER NOT NULL,
  pool_bytes INTEGER NOT NULL DEFAULT 0, org_used_bytes INTEGER NOT NULL DEFAULT 0, over_since INTEGER NOT NULL DEFAULT 0, first_over INTEGER NOT NULL DEFAULT 0, grace_end INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS masked_creations (org_id TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS masked_creations_org ON masked_creations(org_id, at);
 
 `
 
@@ -146,6 +149,8 @@ CREATE TABLE IF NOT EXISTS mailbox_members (mailbox TEXT PRIMARY KEY, members TE
 -- org_storage is new in this unreleased series; multi startup is gated, so it has no prior shape.
 CREATE TABLE IF NOT EXISTS org_storage (org_id TEXT PRIMARY KEY, seq BIGINT NOT NULL, used_bytes BIGINT NOT NULL, admitted_bytes BIGINT NOT NULL DEFAULT 0, reported_bytes BIGINT NOT NULL DEFAULT 0, grant_revision BIGINT NOT NULL DEFAULT 0, ceiling_bytes BIGINT NOT NULL, expires_at BIGINT NOT NULL,
  pool_bytes BIGINT NOT NULL DEFAULT 0, org_used_bytes BIGINT NOT NULL DEFAULT 0, over_since BIGINT NOT NULL DEFAULT 0, first_over BIGINT NOT NULL DEFAULT 0, grace_end BIGINT NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS masked_creations (org_id TEXT NOT NULL, at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS masked_creations_org ON masked_creations(org_id, at);
 
 `
 

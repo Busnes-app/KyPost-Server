@@ -624,7 +624,7 @@ Single-tenant (self-hosted and Enterprise) per-user and install-wide limits stay
 |---|---|---|---|
 | Sending, per account | Single mode: 60 messages/hour and 1,000 recipients/day by default; a valid per-account override still wins. | `memberSendPerHour`, `memberRecipientsPerDay`: KyIdentity derives 60/1,000 for Business and 20/100 otherwise. KyPost caps them at 60/1,000; env limits and a staff account override can only lower them. | 20/hour or 100/day for the missing key |
 | Sending, whole org | None | `sendPerHour`, `recipientsPerDay`, summed from `send_ledger` through `user_orgs` in the same admission as the account check. | 200/hour or 1,000/day for the missing key; no shared cap for the staff org |
-| Masked creation | Per user, 100 live and 20 a day (`api/masked_addresses.go:31-37`). Kept as the single-tenant limit and the hosted default. | M D7: `maskedPerUser`, `maskedPerDay`, `maskedPerOrg`, plus M's platform-wide circuit breaker. Not built (the hosted launch gate). | 100 and 20 per user; no org cap |
+| Masked creation | Per user, 100 live and 20 a day (`api/masked_addresses.go:31-37`). Kept as the single-tenant limit and the hosted default. | M D7: `maskedPerUser` (live per member), `maskedPerDay` (creations per member in any 24 hours) and `maskedPerOrg` (creations across the org in any 24 hours, deleted ones included), read from the caller's own org (`maskedCapsFor`). The org cap is charged last, after the member's own checks, in one statement on `tenancy.db`'s `masked_creations` (`tenancy.AdmitMaskedCreation`, a per-org lock on PostgreSQL), so concurrent creations on any replica never pass it; a creation that then fails keeps its charge. Over a cap: `429` naming the cap, shown as is in Settings. M's platform-wide circuit breaker is not built. | 100 and 20 per member; `maskedPerOrg` 100 a day (`tenancy.DefaultMaskedPerOrg`), the staff org included |
 | Mailbox storage | Per mailbox, the install's `KYPOST_MAILBOX_QUOTA_BYTES`, 256 MiB to 1 TiB (`config/native_mail.go:33-52`). Kept, and in multi mode it is the **ceiling**: receiving checks the mailbox's own limit first (`a.Limits`, `app/receiving.go:82`), then the org's (`:85`). That `a.Limits` always carries the install quota, which `app/app.go:159-163` reads at start, is unverified. | **The org's storage pool, from KyIdentity** (owner decision of 2026-11-23 on storage, "Quotas"): the number the customer buys. Under it, two optional safety keys stay: `mailboxBytes` per mailbox and `storageBytes`, KyPost's own share across the org, counting mail held for import (built in PR 5, `orgRoom`, `app/receiving.go:98`). Billing does not set them for a plan. No org value can raise a mailbox past the install's. That ceiling bounds one mailbox, not the pool, so a hosted install sets `KYPOST_MAILBOX_QUOTA_BYTES` to the largest single mailbox it allows, at most 1 TiB. A larger pool (Business from about 35 seats at 30 GB each) stays usable across the team's mailboxes, but no one mailbox grows past the ceiling. That is a per-mailbox safety limit the plan terms must state. | The pool has its own default ("Quotas"). A missing safety key: the install quota only. |
 | Extra mailboxes | Administrator's choice | `mailboxes` (built in PR 5, `orgMailboxRoom`, `api/tenancy_lifecycle.go:220`) | No cap |
 | Import and export | 2 at a time per process and 1 per user (`api/mail_import.go:34-35`, `api/mail_export.go:30-31`). Kept. | `transfersPerOrg`: imports and exports one org may run at once. Not built (the hosted launch gate). | 1 per org, so one org cannot hold a server's slots |
@@ -1884,7 +1884,7 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
 - **Not built, by phase.**
   - **Import and export, one per org at a time** (Abuse limits). It is not a `quotas_json` key,
     and today's slots are per process. The hosted launch gate.
-  - **Masked-address quotas** (M D7): the hosted launch gate.
+  - **Masked-address quotas** (M D7): built (Abuse limits per org, `TestMaskedOrgQuota`, `tenancy` `TestAdmitMaskedCreation`); M's platform-wide circuit breaker is not.
   - **`receiving bind` refusing by org status:** RX PR 5 (built).
   - **The org gate in the daemon's outbox worker and out-of-office replies:** wired ("Multi-tenant runtime wiring as built").
   - **The admin UI's org selector:** still not built. No screen changed, so there are no
@@ -2398,9 +2398,8 @@ keeps its own name; none is the runtime wiring above.
 - **Per-member send quotas** `memberSendPerHour`, `memberRecipientsPerDay` (Quotas).
 - **`transfersPerOrg`**: one org's imports and exports at once (Abuse limits).
 - **Masked records per org** (M D8: a table with `org_id` instead of every `config.yaml`) and
-  **masked quotas** (M D7: `maskedPerUser`, `maskedPerDay`, `maskedPerOrg`, the platform-wide
-  circuit breaker), with their tests: the cross-org matrix for masked routes and the per-org
-  masked quota test.
+  M's platform-wide masked creation circuit breaker. The per-member and per-org masked quotas
+  (M D7) are built (Abuse limits per org).
 - **The storage report's restore runbook** (Org storage pool, "a restore").
 - **KyIdentity publishing the storage pool** (open question 15).
 - **The container two-host harness** (two containers, separate volumes, one database) and the

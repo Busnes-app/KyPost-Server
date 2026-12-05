@@ -30,13 +30,17 @@ var ErrNotServed = errors.New("this account's organisation is not served")
 var ErrStale = fmt.Errorf("%w: the entitlement cache is stale", ErrNotServed)
 
 // Quotas are the quotas_json keys KyPost enforces (K "Abuse limits per org"). A missing
-// key is nil: today's default applies. The masked-address keys (M D7) are the hosted launch gate's.
+// key is nil: today's default applies. The masked-address keys are M D7's: live addresses
+// and creations a day per member, and creations a day across the org.
 type Quotas struct {
 	SendPerHour      *int64 `json:"sendPerHour"`
 	RecipientsPerDay *int64 `json:"recipientsPerDay"`
 	MailboxBytes     *int64 `json:"mailboxBytes"`
 	StorageBytes     *int64 `json:"storageBytes"`
 	Mailboxes        *int64 `json:"mailboxes"`
+	MaskedPerUser    *int64 `json:"maskedPerUser"`
+	MaskedPerDay     *int64 `json:"maskedPerDay"`
+	MaskedPerOrg     *int64 `json:"maskedPerOrg"`
 }
 
 // Org is one cached org. HomeRegion is its cell (KyIdentity tenancy spec, Cells, C1), one of
@@ -142,7 +146,8 @@ func parseQuotas(raw string) Quotas {
 	zero := int64(0)
 	var q Quotas
 	fields := map[string]**int64{"sendPerHour": &q.SendPerHour, "recipientsPerDay": &q.RecipientsPerDay,
-		"mailboxBytes": &q.MailboxBytes, "storageBytes": &q.StorageBytes, "mailboxes": &q.Mailboxes}
+		"mailboxBytes": &q.MailboxBytes, "storageBytes": &q.StorageBytes, "mailboxes": &q.Mailboxes,
+		"maskedPerUser": &q.MaskedPerUser, "maskedPerDay": &q.MaskedPerDay, "maskedPerOrg": &q.MaskedPerOrg}
 	if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
 		for _, f := range fields {
 			*f = &zero

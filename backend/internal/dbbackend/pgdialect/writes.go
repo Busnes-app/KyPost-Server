@@ -21,6 +21,7 @@ const (
 	SESAccount
 	IngressDelivery
 	ScheduledUser
+	MaskedOrg
 )
 
 // WriteKey uses PostgreSQL's two-int key space, disjoint from LockKeys.
