@@ -1603,7 +1603,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	// a loopback or bridge address means every user shares one lockout key.
 	resp["clientIp"] = clientIP(r)
 	resp["proxyHeadersTrusted"] = proxyHeadersTrusted(r)
-	if ac, ok := authFromContext(r); ok && s.multiTenant() && ac.Role == users.RoleAdmin {
+	if ac, ok := authFromContext(r); ok && s.multiTenant() && ac.Role == users.RoleAdmin && s.isStaff(ac) {
 		resp["externalSendBudget"] = map[string]any{"scope": "cell", "available": false}
 		if limit, err := config.ExternalCellRecipientsPerDay.Get(); err == nil {
 			if budget, err := s.globalStore.ExternalCellUsage(r.Context(), limit, time.Now()); err == nil {
