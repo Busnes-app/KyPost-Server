@@ -76,6 +76,9 @@ func TestMalformedHashIsFalseNotError(t *testing.T) {
 
 // A failure against an older-cost hash does a current-cost verify's work, so it
 // stays hidden without relying on the measured floor, which lags under load.
+// It compares CPU time, not wall time: on a loaded host a waiting thread costs no
+// CPU, so contention cannot fake or hide the work. Samples alternate so any
+// slowdown that remains hits both kinds alike.
 func TestOlderCostFailureCostsACurrentVerify(t *testing.T) {
 	ctx := context.Background()
 	older, err := password.HashWith("right", fastParams())
@@ -89,20 +92,22 @@ func TestOlderCostFailureCostsACurrentVerify(t *testing.T) {
 	if !NeedsRehash(older) || NeedsRehash(current) {
 		t.Fatal("fixtures are not older-cost and current-cost")
 	}
-	fastestFailure := func(h string) time.Duration {
-		best := time.Duration(1<<63 - 1)
-		for range 3 {
-			start := time.Now()
-			if ok, err := VerifySecretHash(ctx, h, "wrong"); ok || err != nil {
-				t.Fatalf("wrong password: ok=%v err=%v", ok, err)
-			}
-			best = min(best, time.Since(start))
+	cpu := func() time.Duration { return processCPU(t) }
+	failure := func(h string) time.Duration {
+		start := cpu()
+		if ok, err := VerifySecretHash(ctx, h, "wrong"); ok || err != nil {
+			t.Fatalf("wrong password: ok=%v err=%v", ok, err)
 		}
-		return best
+		return cpu() - start
 	}
-	cur, old := fastestFailure(current), fastestFailure(older)
+	failure(older) // derives the dummy hash once, outside the samples
+	cur, old := time.Duration(1<<63-1), time.Duration(1<<63-1)
+	for range 3 {
+		cur, old = min(cur, failure(current)), min(old, failure(older))
+	}
+	t.Logf("CPU per failure: current-cost %v, older-cost %v (ratio %.3f)", cur, old, float64(old)/float64(cur))
 	if old < cur*2/3 {
-		t.Fatalf("older-cost failure took %v, current-cost %v: timing marks the older hash", old, cur)
+		t.Fatalf("older-cost failure used %v CPU, current-cost %v: timing marks the older hash", old, cur)
 	}
 	if ok, err := VerifySecretHash(ctx, older, "right"); !ok || err != nil {
 		t.Fatalf("right password on older-cost hash: ok=%v err=%v", ok, err)
