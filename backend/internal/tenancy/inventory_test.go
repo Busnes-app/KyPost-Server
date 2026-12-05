@@ -75,6 +75,8 @@ var tableClass = map[string]map[string]string{
 		"import_leases": derived, "retired_bindings": derived, "mailbox_members": derived,
 		// Byte counts per org, like the orgs cache.
 		"org_storage": platform,
+		// Creation counts per org, like org_storage.
+		"masked_creations": platform,
 	},
 	"volumes": {
 		"documents": derived, "doc_keys": org, "accounts": org,

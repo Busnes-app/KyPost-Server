@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -43,8 +44,8 @@ var (
 	errMaskedUnknown = errors.New("masked address not found")
 	errMaskedDeleted = errors.New("a deleted masked address stays reserved and cannot be used again")
 	errMaskedExpired = errors.New("this disposable address has expired")
-	errMaskedLimit   = errors.New("masked address limit reached (" + strconv.Itoa(maskedLimit) + "); delete one you no longer use")
-	errMaskedRate    = errors.New("too many masked addresses made today (" + strconv.Itoa(maskedPerDay) + " per 24 hours); try again later")
+	errMaskedLimit   = errors.New("masked address limit reached")
+	errMaskedRate    = errors.New("too many masked addresses made today")
 	errMaskedNote    = errors.New("note must be at most 100 characters")
 )
 
@@ -274,24 +275,61 @@ func (s *Server) maskedHeld(address string) (bool, error) {
 }
 
 type addressesView struct {
-	PlusAddressing bool                   `json:"plusAddressing"`
-	MaskedDomains  []string               `json:"maskedDomains"`
-	Masked         []config.MaskedAddress `json:"masked"`
-	MaskedLimit    int                    `json:"maskedLimit"`
-	MaskedPerDay   int                    `json:"maskedPerDay"`
+	PlusAddressing  bool                   `json:"plusAddressing"`
+	MaskedDomains   []string               `json:"maskedDomains"`
+	Masked          []config.MaskedAddress `json:"masked"`
+	MaskedLimit     int64                  `json:"maskedLimit"`
+	MaskedPerDay    int64                  `json:"maskedPerDay"`
+	MaskedOrgPerDay *int64                 `json:"maskedOrgPerDay,omitempty"`
+}
+
+// maskedCaps are a member's live masked addresses, its creations a day and, in multi mode
+// only, its org's creations a day (nil in single mode).
+type maskedCaps struct {
+	live, perDay int64
+	orgPerDay    *int64
+}
+
+// maskedCapsFor reads org's caps (M D7): today's per-member limits in single mode; in
+// multi mode its quotas_json keys, with those limits and tenancy.DefaultMaskedPerOrg for
+// a missing key. org is AuthContext.OrgID, so only the caller's own org's keys apply.
+func (s *Server) maskedCapsFor(ctx context.Context, org string) (maskedCaps, error) {
+	caps := maskedCaps{live: maskedLimit, perDay: maskedPerDay}
+	if !s.multiTenant() {
+		return caps, nil
+	}
+	o, err := tenancy.LookupOrg(ctx, s.tenancy, org)
+	if err != nil {
+		return caps, err
+	}
+	q := o.Quotas
+	if q.MaskedPerUser != nil {
+		caps.live = *q.MaskedPerUser
+	}
+	if q.MaskedPerDay != nil {
+		caps.perDay = *q.MaskedPerDay
+	}
+	orgPerDay := int64(tenancy.DefaultMaskedPerOrg)
+	if q.MaskedPerOrg != nil {
+		orgPerDay = *q.MaskedPerOrg
+	}
+	caps.orgPerDay = &orgPerDay
+	return caps, nil
 }
 
 // writeAddresses answers the caller's address settings. A record the ledger
 // does not route is shown paused (Resume repairs it), an expired one deleted.
-func (s *Server) writeAddresses(w http.ResponseWriter, userID string) {
+func (s *Server) writeAddresses(w http.ResponseWriter, r *http.Request, userID string) {
 	st, err := config.LoadUserSettings(s.userSettingsPath(userID))
 	domains, domainErr := s.maskedDomains()
-	if err != nil || domainErr != nil {
+	ac, _ := authFromContext(r)
+	caps, capsErr := s.maskedCapsFor(r.Context(), ac.OrgID)
+	if err != nil || domainErr != nil || capsErr != nil {
 		http.Error(w, "address settings unreadable", http.StatusServiceUnavailable)
 		return
 	}
 	now := time.Now()
-	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: maskedLimit, MaskedPerDay: maskedPerDay}
+	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay}
 	for _, m := range st.MaskedAddresses {
 		switch x, err := s.ssoLifecycle.NativeAddress(m.Address); {
 		case m.State == "active" && m.ExpiresAt != 0 && now.Unix() >= m.ExpiresAt:
@@ -327,7 +365,7 @@ func (s *Server) handleAddresses(w http.ResponseWriter, r *http.Request) {
 		}
 		s.logger.Info("plus addressing switched", "actor", userID, "action", "set_plus_addressing", "result", strconv.FormatBool(*req.Enabled))
 	}
-	s.writeAddresses(w, userID)
+	s.writeAddresses(w, r, userID)
 }
 
 func maskedNote(note string) (string, bool) {
@@ -353,7 +391,7 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, errMaskedUnknown):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, errMaskedLimit), errors.Is(err, errMaskedRate):
+	case errors.Is(err, errMaskedLimit), errors.Is(err, errMaskedRate), errors.Is(err, tenancy.ErrMaskedOrgQuota):
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
 	case errors.Is(err, errMaskedDeleted), errors.Is(err, errMaskedExpired), errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeRestoreHold), errors.Is(err, sso.ErrNativeAddressDomain):
 		http.Error(w, err.Error(), http.StatusConflict)
@@ -403,6 +441,11 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 		s.answerMasked(w, userID, "create_masked", err)
 		return
 	}
+	caps, err := s.maskedCapsFor(r.Context(), ac.OrgID)
+	if err != nil {
+		s.answerMasked(w, userID, "create_masked", err)
+		return
+	}
 	var created config.MaskedAddress
 	err = s.withMaskedSettings(userID, func(st *config.UserSettings, save func() error) error {
 		now := time.Now()
@@ -415,11 +458,20 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 				recent++
 			}
 		}
-		if live >= maskedLimit {
-			return errMaskedLimit
+		if int64(live) >= caps.live {
+			return fmt.Errorf("%w (%d); delete one you no longer use", errMaskedLimit, caps.live)
 		}
-		if recent >= maskedPerDay {
-			return errMaskedRate
+		if int64(recent) >= caps.perDay {
+			return fmt.Errorf("%w (%d per 24 hours); try again later", errMaskedRate, caps.perDay)
+		}
+		// The org's cap last, so a member's own refusal spends none of it.
+		if caps.orgPerDay != nil {
+			if err := tenancy.AdmitMaskedCreation(r.Context(), s.tenancy, ac.OrgID, *caps.orgPerDay, now); err != nil {
+				if errors.Is(err, tenancy.ErrMaskedOrgQuota) {
+					return fmt.Errorf("%w (%d per 24 hours); try again later", err, *caps.orgPerDay)
+				}
+				return err
+			}
 		}
 		for range 5 {
 			address, err := randomMaskedAddress(domain, code)

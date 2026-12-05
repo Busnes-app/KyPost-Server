@@ -159,14 +159,14 @@ func TestParseQuotas(t *testing.T) {
 		}
 		return *q
 	}
-	for raw, want := range map[string][5]any{
-		`{}`: {nil, nil, nil, nil, nil},
-		`{"sendPerHour":10,"recipientsPerDay":100,"mailboxBytes":5,"storageBytes":9,"mailboxes":2,"maskedPerOrg":1}`: {int64(10), int64(100), int64(5), int64(9), int64(2)},
-		`{"sendPerHour":-1,"mailboxes":"3","storageBytes":1.5}`:                                                      {int64(0), nil, nil, int64(0), int64(0)},
-		`not json`: {int64(0), int64(0), int64(0), int64(0), int64(0)},
+	for raw, want := range map[string][8]any{
+		`{}`: {nil, nil, nil, nil, nil, nil, nil, nil},
+		`{"sendPerHour":10,"recipientsPerDay":100,"mailboxBytes":5,"storageBytes":9,"mailboxes":2,"maskedPerOrg":1}`: {int64(10), int64(100), int64(5), int64(9), int64(2), nil, nil, int64(1)},
+		`{"sendPerHour":-1,"mailboxes":"3","storageBytes":1.5,"maskedPerUser":7,"maskedPerDay":-2}`:                  {int64(0), nil, nil, int64(0), int64(0), int64(7), int64(0), nil},
+		`not json`: {int64(0), int64(0), int64(0), int64(0), int64(0), int64(0), int64(0), int64(0)},
 	} {
 		q := parseQuotas(raw)
-		got := [5]any{n(q.SendPerHour), n(q.RecipientsPerDay), n(q.MailboxBytes), n(q.StorageBytes), n(q.Mailboxes)}
+		got := [8]any{n(q.SendPerHour), n(q.RecipientsPerDay), n(q.MailboxBytes), n(q.StorageBytes), n(q.Mailboxes), n(q.MaskedPerUser), n(q.MaskedPerDay), n(q.MaskedPerOrg)}
 		if got != want {
 			t.Errorf("%s: %v, want %v", raw, got, want)
 		}

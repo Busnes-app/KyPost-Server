@@ -55,3 +55,13 @@ it("explains when no masked domain is set and when the mailbox is not hosted", a
   render(<Addresses />);
   expect(await screen.findByText(/available for mailboxes hosted on this server/)).toBeTruthy();
 });
+
+it("shows the organisation's daily cap and its refusal", async () => {
+  const refusal = "your organisation has made as many masked addresses today as its plan allows (3 per 24 hours); try again later";
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (_url, init) =>
+    init?.method === "POST" ? new Response(refusal + "\n", { status: 429 }) : json({ ...base, maskedOrgPerDay: 3 })));
+  render(<Addresses />);
+  expect(await screen.findByText("1 of 100 in use; up to 20 new ones a day. Your organisation can make 3 a day in total.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Create address" }));
+  expect((await screen.findByRole("alert")).textContent).toBe(`request failed: 429 - ${refusal}`);
+});

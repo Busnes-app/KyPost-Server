@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { HttpError, deleteJSON, getJSON, postJSON, putJSON, toErrorMessage } from "../../api/client";
 
 export type MaskedAddress = { address: string; note: string; state: "active" | "paused" | "deleted"; createdAt: number; expiresAt?: number };
-type State = { plusAddressing: boolean; maskedDomains: string[]; masked: MaskedAddress[]; maskedLimit: number; maskedPerDay: number };
+type State = { plusAddressing: boolean; maskedDomains: string[]; masked: MaskedAddress[]; maskedLimit: number; maskedPerDay: number; maskedOrgPerDay?: number };
 
 const EXPIRY = [
   { value: "", label: "Masked: lasts until you delete it" },
@@ -118,7 +118,7 @@ export function Addresses() {
           </label>
           <button type="button" onClick={create} disabled={busy || current.length >= state.maskedLimit}>Create address</button>
         </div>
-        <p className="config-muted">{current.length} of {state.maskedLimit} in use; up to {state.maskedPerDay} new ones a day.</p>
+        <p className="config-muted">{current.length} of {state.maskedLimit} in use; up to {state.maskedPerDay} new ones a day.{state.maskedOrgPerDay !== undefined && <> Your organisation can make {state.maskedOrgPerDay} a day in total.</>}</p>
       </>}
       {current.length > 0 && <div className="config-status-card">
         {current.map((m) => <div key={m.address} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 0" }}>
