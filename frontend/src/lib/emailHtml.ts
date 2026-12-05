@@ -93,23 +93,73 @@ function isAllowedUri(href: string): boolean {
 // forgetting the argument fails closed (a missing image) rather than open (a
 // fired tracking pixel). Five call sites turn email HTML into DOM and only one
 // of them is the read view that owns the toggle.
-export function sanitizeEmailHtml(html: string, blockRemoteContent = true): string {
-  return DOMPurify.sanitize(
+//
+// Links and images are handled by hooks on DOMPurify's own tree, never by a
+// separate parse. A pass over another parse misses whatever the two parsers
+// disagree on: <math><mtext><table><mglyph><style><img src=https://tracker>
+// is raw text to DOMParser and a real <img> after DOMPurify's parse, so a
+// pre-pass found no image to block and the tracker loaded (audit F-2-04).
+export function sanitizeEmailHtml(html: string, blockRemoteContent = true, inlineImages?: InlineImages): string {
+  // A fresh instance per call: hooks on the shared one would reach every other caller.
+  const purify = DOMPurify(window);
+  purify.addHook("uponSanitizeElement", (node, data) => {
+    if (!(node instanceof Element)) return;
+    const doc = node.ownerDocument;
+    // Every element a click navigates: <a> (HTML, and SVG's, whose link may be
+    // xlink:href) and image-map <area>. Sanitizing alone strips the href and
+    // leaves the anchor: styled like a link, silently doing nothing when
+    // clicked. Replace it with a visible refusal, as [Image Blocked] does below.
+    if (data.tagName === "a" || data.tagName === "area") {
+      const href = node.getAttribute("href") ?? node.getAttribute("xlink:href");
+      if (href !== null && !isAllowedUri(href)) {
+        const scheme = href.replace(attrWhitespace, "").match(leadingScheme)?.[1]?.toLowerCase();
+        node.replaceWith(doc.createTextNode(`[Blocked link: ${scheme ? `${scheme}:` : "unrecognized address"}]`));
+      }
+      return;
+    }
+    if (data.tagName !== "img") return;
+    // A cid: reference the message itself carried is not remote content: the
+    // bytes came out of the ciphertext with the body, so it renders under the
+    // remote-content block. Any other image is refused while blocking.
+    const src = (node.getAttribute("src") ?? "").replace(attrWhitespace, "");
+    let ref = src.slice(4);
+    try {
+      ref = decodeURIComponent(ref);
+    } catch {
+      // A malformed escape is just a reference nothing will match.
+    }
+    const dataUrl = /^cid:/i.test(src) ? inlineImages?.get(ref.replace(/^<|>$/g, "")) : undefined;
+    if (dataUrl) {
+      node.setAttribute("src", dataUrl);
+    } else if (blockRemoteContent) {
+      node.replaceWith(doc.createTextNode("[Image Blocked]"));
+    }
+  });
+  // target and rel are overwritten on every surviving link, never taken from the
+  // sender: a sender's rel="opener" or named target would hand the opened page a
+  // window.opener, which COOP no longer severs while KyDrive is paired
+  // (security_headers.go). DOMPurify drops a sender's target by default.
+  purify.addHook("afterSanitizeAttributes", (node) => {
+    if ((node.nodeName.toLowerCase() === "a" || node.nodeName.toLowerCase() === "area") &&
+      (node.hasAttribute("href") || node.hasAttribute("xlink:href"))) {
+      node.setAttribute("target", "_blank");
+      node.setAttribute("rel", "noopener noreferrer");
+    }
+  });
+  return purify.sanitize(
     html,
     blockRemoteContent
       ? {
-          ADD_ATTR: ["target"],
           ALLOWED_URI_REGEXP: allowedUriSchemes,
           // srcset and sizes are not URI-safe attributes in DOMPurify, so they
           // fall under allowedUriSchemes, which permits https. An inlined cid:
-          // image now survives to this point, and a srcset candidate wins over
-          // src, so without this an attached image is a remote fetch under
-          // the block. Attribute-level so a <picture><source> sibling is
-          // covered too.
+          // image survives, and a srcset candidate wins over src, so without
+          // this an attached image is a remote fetch under the block.
+          // Attribute-level so a <picture><source> sibling is covered too.
           FORBID_ATTR: [...forbiddenAttrs, "background", "srcset", "sizes"],
           FORBID_TAGS: [...forbiddenTags, "svg", "video", "audio"]
         }
-      : { ADD_ATTR: ["target"], ALLOWED_URI_REGEXP: allowedUriSchemes, FORBID_ATTR: forbiddenAttrs, FORBID_TAGS: forbiddenTags }
+      : { ALLOWED_URI_REGEXP: allowedUriSchemes, FORBID_ATTR: forbiddenAttrs, FORBID_TAGS: forbiddenTags }
   );
 }
 
@@ -184,70 +234,7 @@ export function resolveBodyMode(body: string, mode?: string): "html" | "plain" {
 export type InlineImages = ReadonlyMap<string, string>;
 
 export function processEmailHtml(html: string, showImages: boolean, inlineImages?: InlineImages): string {
-  // Parse the whole thing as a document and work on its <body>. Never wrap in an
-  // element and read that element's innerHTML back: the HTML parser closes the
-  // wrapper on the first stray "</div>" in the message, so everything after it
-  // becomes a sibling of the wrapper and is dropped — truncating the mail, and
-  // skipping the anchor pass below for every link that landed outside.
-  // Unbalanced div nesting is routine in real email.
-  //
-  // DOMParser also replaces the regex that used to cut content out of
-  // <body>...</body>, which a "</body>" inside a comment or an attribute value
-  // re-cut. document.body always exists here, full document or fragment.
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(html, "text/html");
-  const root = doc.body;
-
-  // Every element a click navigates: <a> (HTML, and SVG's, whose link may be
-  // xlink:href) and image-map <area>. Each gets target and rel overwritten: a
-  // sender's rel="opener" or named target would hand the opened page a
-  // window.opener, which COOP no longer severs while KyDrive is paired
-  // (security_headers.go).
-  root.querySelectorAll("a, area").forEach((anchor) => {
-    const href = anchor.getAttribute("href") ?? anchor.getAttribute("xlink:href");
-    if (href === null) return;
-    // Sanitizing alone strips the href and leaves the anchor: styled like a
-    // link, indistinguishable from one, silently doing nothing when clicked. A
-    // user who just read "Confirm your account" learns nothing from that and
-    // goes looking for another way to comply. Replace it with a visible
-    // refusal, as [Image Blocked] does below.
-    if (!isAllowedUri(href)) {
-      const scheme = href.replace(attrWhitespace, "").match(leadingScheme)?.[1]?.toLowerCase();
-      anchor.replaceWith(doc.createTextNode(`[Blocked link: ${scheme ? `${scheme}:` : "unrecognized address"}]`));
-      return;
-    }
-    anchor.setAttribute("target", "_blank");
-    anchor.setAttribute("rel", "noopener noreferrer");
-  });
-
-  // A cid: reference the message itself carried is not remote content: the
-  // bytes came out of the ciphertext with the body, so it renders under the
-  // remote-content block. One the message did not carry stays blocked.
-  const inlined = new Set<Element>();
-  root.querySelectorAll("img[src]").forEach((image) => {
-    const src = (image.getAttribute("src") ?? "").replace(attrWhitespace, "");
-    if (!/^cid:/i.test(src)) return;
-    let ref = src.slice(4);
-    try {
-      ref = decodeURIComponent(ref);
-    } catch {
-      // A malformed escape is just a reference nothing will match.
-    }
-    const dataUrl = inlineImages?.get(ref.replace(/^<|>$/g, ""));
-    if (dataUrl) {
-      image.setAttribute("src", dataUrl);
-      inlined.add(image);
-    }
-  });
-
-  if (!showImages) {
-    root.querySelectorAll("img").forEach((image) => {
-      if (inlined.has(image)) return;
-      image.replaceWith(doc.createTextNode("[Image Blocked]"));
-    });
-  }
-
-  return sanitizeEmailHtml(root.innerHTML, !showImages);
+  return sanitizeEmailHtml(html, !showImages, inlineImages);
 }
 
 /**
