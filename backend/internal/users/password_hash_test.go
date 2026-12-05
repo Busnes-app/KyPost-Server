@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -93,13 +92,7 @@ func TestOlderCostFailureCostsACurrentVerify(t *testing.T) {
 	if !NeedsRehash(older) || NeedsRehash(current) {
 		t.Fatal("fixtures are not older-cost and current-cost")
 	}
-	cpu := func() time.Duration {
-		var ru syscall.Rusage
-		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
-			t.Fatal(err)
-		}
-		return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
-	}
+	cpu := func() time.Duration { return processCPU(t) }
 	failure := func(h string) time.Duration {
 		start := cpu()
 		if ok, err := VerifySecretHash(ctx, h, "wrong"); ok || err != nil {
