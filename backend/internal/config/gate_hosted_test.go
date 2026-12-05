@@ -57,26 +57,35 @@ func TestHostedBuildCommands(t *testing.T) {
 // The hosted build serves exactly the compiled-in issuer hosts, nothing near them.
 func TestHostedBuildIssuer(t *testing.T) {
 	for issuer, ok := range map[string]bool{
-		"https://id.zentri.me":             true,
-		"https://id.zentri.me/":            true,
-		"https://ID.Zentri.ME":             true,
-		"https://id.staging.zentri.me":     true,
-		"":                                 false,
-		"https://id.e2e.test":              false,
-		"https://zentri.me":                false,
-		"https://evil.id.zentri.me":        false,
-		"https://id.zentri.me.example.com": false,
-		"https://id.zentri.me:8443":        false,
-		"https://id.zentri.me:443":         false,
-		"http://id.zentri.me":              false,
-		"https://user@id.zentri.me":        false,
-		"https://id.zentri.me/realm":       false,
-		"https://id.zentri.me?x=1":         false,
-		"https://id.zentri.me#x":           false,
-		"://bad":                           false,
+		"https://id.krotri.app":             true,
+		"https://id.krotri.app/":            true,
+		"https://ID.Krotri.APP":             true,
+		"https://id.staging.krotri.app":     true,
+		"":                                  false,
+		"https://id.e2e.test":               false,
+		"https://krotri.app":                false,
+		"https://evil.id.krotri.app":        false,
+		"https://id.krotri.app.example.com": false,
+		"https://id.krotri.app:8443":        false,
+		"https://id.krotri.app:443":         false,
+		"http://id.krotri.app":              false,
+		"https://user@id.krotri.app":        false,
+		"https://id.krotri.app/realm":       false,
+		"https://id.krotri.app?x=1":         false,
+		"https://id.krotri.app#x":           false,
+		"://bad":                            false,
 	} {
 		if err := CheckBuildIssuer(issuer); (err == nil) != ok {
 			t.Errorf("%q: %v, want ok=%v", issuer, err, ok)
+		}
+	}
+}
+
+// The suite moved from Zentri to Krotri (2 Dec 2026): the old issuer hosts are refused.
+func TestHostedBuildRefusesZentri(t *testing.T) {
+	for _, issuer := range []string{"https://id.zentri.me", "https://id.zentri.me/", "https://id.staging.zentri.me"} {
+		if err := CheckBuildIssuer(issuer); err == nil {
+			t.Errorf("%q accepted", issuer)
 		}
 	}
 }
