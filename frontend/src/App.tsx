@@ -33,6 +33,7 @@ import type {
 import { setupDismissed } from "./lib/setupDismissal";
 import { bodyHtml, holdComposeLink, parseComposeLink, takeComposeLink } from "./lib/composeLink";
 import { APP_NAME, TECHNOLOGY_LINE } from "./brand";
+import { LegalFooter } from "./components/LegalFooter";
 import { clearDraftSnapshot, hasDraftSnapshot } from "./app/draftAutosave";
 import { mailboxLabel, standardMailboxKind, standardMailboxPath, type StandardMailboxKind } from "./app/mailboxKind";
 import {
@@ -609,6 +610,7 @@ export function App() {
             <p role="status">{stillUnavailable ? "Still unavailable." : ""}</p>
           </div>
         </div>
+        <LegalFooter />
       </main>
     );
   }
@@ -622,6 +624,7 @@ export function App() {
         <div className="ky-auth-body">
           <p className="ky-auth-help">Checking your session…</p>
         </div>
+        <LegalFooter />
       </main>
     );
   }
@@ -1051,6 +1054,7 @@ export function App() {
             &copy; {new Date().getFullYear()} &middot; MIT License
           </button>
         </footer>
+        <LegalFooter />
       </main>
       <dialog
         ref={licenseDialogRef}

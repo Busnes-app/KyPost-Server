@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { LegalFooter } from "./components/LegalFooter";
 import { describe, expect, it } from "vitest";
 import build from "./ky-ui/brand-build.json";
-import { ACCOUNT_NAME, APP_NAME, CALENDAR_NAME, CHAT_NAME, DRIVE_NAME, ENCRYPTED_SUBJECT, TECHNOLOGY_LINE, profile } from "./brand";
+import { ACCOUNT_NAME, APP_NAME, CALENDAR_NAME, CHAT_NAME, DRIVE_NAME, ENCRYPTED_SUBJECT, TECHNOLOGY_LINE, OPERATOR_LINE, LEGAL_LINKS, profile } from "./brand";
 import { OUTER_PLACEHOLDER_SUBJECT, isOuterPlaceholderSubject } from "./lib/pgpClient";
 import { THEME_CHOICES, THEME_OPTIONS } from "./theme";
 
@@ -25,11 +28,17 @@ describe("brand", () => {
     expect(profile).toBe("ky");
     expect([APP_NAME, DRIVE_NAME, CALENDAR_NAME, CHAT_NAME, ACCOUNT_NAME]).toEqual(["KyPost", "KyDrive", "KyCalendar", "KyMessages", "KyIdentity"]);
     expect(TECHNOLOGY_LINE).toBe("Built on Ky Technologies.");
+    expect(OPERATOR_LINE).toBe(build.strings.operatorLine);
+    expect(LEGAL_LINKS).toBeUndefined();
     expect(OUTER_PLACEHOLDER_SUBJECT).toBe(ENCRYPTED_SUBJECT);
     expect(OUTER_PLACEHOLDER_SUBJECT).toBe("[Encrypted] Email Sent by KyPost");
     expect(isOuterPlaceholderSubject("[Encrypted] Email Sent by KyPost")).toBe(true);
     expect(isOuterPlaceholderSubject("[Encrypted] Email sent by Krotri Mail")).toBe(true);
     expect(isOuterPlaceholderSubject("[Encrypted] Email sent by someone")).toBe(false);
+  });
+
+  it("renders only the operator line, without hosted legal links", () => {
+    expect(renderToStaticMarkup(createElement(LegalFooter))).toBe(`<footer class="ky-legal-footer"><p class="ky-legal-line">${build.strings.operatorLine}</p></footer>`);
   });
 
   it("never offers Heather in a Ky build", () => {

@@ -2,6 +2,7 @@ import { AuthContext, type AuthState } from "../auth";
 import { postJSON } from "../api/client";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
+import { LegalFooter } from "../components/LegalFooter";
 import { MailExport } from "../settings/sections/MailExport";
 
 /**
@@ -36,6 +37,7 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
           <button type="button" className="button secondary" onClick={() => void signOut()}>Sign out</button>
         </div>
       </div>
+      <LegalFooter />
     </main>
   );
 }
