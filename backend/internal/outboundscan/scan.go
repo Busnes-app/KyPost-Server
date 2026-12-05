@@ -84,6 +84,10 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 			if (out || warmup) && len(d.Raw) > MaxOpaqueBytes {
 				return "opaque_size", ErrOpaqueSize
 			}
+			// The ciphertext isn't scanned, so its visible Subject can't carry text either.
+			if (out || warmup) && !placeholderSubject(d.Raw) {
+				return "metadata", ErrMetadata
+			}
 			continue
 		}
 		opaque = false
@@ -329,7 +333,8 @@ func rspamd(ctx context.Context, c config.OutboundScanConfig, raw []byte) (strin
 		return "", ErrPending
 	}
 	switch verdict.Action {
-	case "no action", "add header", "rewrite subject":
+	// greylist scores under the reject threshold: below it, the message is not spam.
+	case "no action", "add header", "rewrite subject", "greylist":
 		return "", nil
 	default:
 		return "", ErrPending
@@ -347,3 +352,23 @@ func safeRule(id string) bool {
 	}
 	return true
 }
+
+// placeholderSubject reports whether encrypted mail's outer Subject is empty or a
+// known encrypted-mail placeholder: this build's, Ky's pre-rename one, or "...".
+func placeholderSubject(raw []byte) bool {
+	message, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil || len(message.Header["Subject"]) > 1 {
+		return false
+	}
+	subject, err := new(mime.WordDecoder).DecodeHeader(message.Header.Get("Subject"))
+	if err != nil {
+		return false
+	}
+	switch strings.TrimSpace(subject) {
+	case "", "...", pgpmail.OuterPlaceholderSubject, legacyPlaceholderSubject:
+		return true
+	}
+	return false
+}
+
+const legacyPlaceholderSubject = "[Encrypted] Email Sent by KyPost"

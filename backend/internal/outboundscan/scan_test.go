@@ -242,3 +242,36 @@ func TestRspamdRejectActionIsSpam(t *testing.T) {
 		t.Fatalf("low-score reject: %v", err)
 	}
 }
+
+// Encrypted mail skips content scanning, so its visible Subject must be a placeholder.
+func TestEncryptedOuterSubjectIsPlaceholder(t *testing.T) {
+	identity, err := pgpmailtest.GenerateIdentity("Scanner test", "a@outside.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := pgpmail.EncryptMIME(plain("hello"), []string{identity.ArmoredPublicKey}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, calls := fixture(t, cleanVerdict)
+	if verdict, err := Check(context.Background(), c, one("a@outside.test", cipher), []string{"local.test"}, false); err != nil || verdict != "encrypted_small" {
+		t.Fatalf("placeholder subject: %s %v", verdict, err)
+	}
+	header, body, _ := strings.Cut(string(cipher), "\r\n\r\n")
+	var lines []string
+	for _, line := range strings.Split(header, "\r\n") {
+		if !strings.HasPrefix(strings.ToLower(line), "subject:") {
+			lines = append(lines, line)
+		}
+	}
+	spammy := []byte(strings.Join(append(lines, "Subject: "+gtube), "\r\n") + "\r\n\r\n" + body)
+	if !encrypted(spammy) {
+		t.Fatal("test message should still pass the ciphertext test")
+	}
+	if _, err := Check(context.Background(), c, one("a@outside.test", spammy), []string{"local.test"}, false); err != ErrMetadata {
+		t.Fatalf("visible subject on encrypted mail: %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("encrypted mail reached the scanner")
+	}
+}
