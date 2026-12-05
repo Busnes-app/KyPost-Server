@@ -108,7 +108,7 @@ func (s NativeOutbound) checkSafety(ctx context.Context, mailboxID, id string, j
 		}
 	}
 	// Malicious links score as spam in Rspamd, so one strike path covers both.
-	if errors.Is(err, outboundscan.ErrSpam) {
+	if errors.Is(err, outboundscan.ErrSpam) && !job.AutoReply {
 		if recordErr := s.Safety.RecordSpamStrike(ctx, u.ID, id, c.Strikes, time.Now()); recordErr != nil && s.Logger != nil {
 			s.Logger.Error("outbound spam strike could not be recorded; message remains refused; restore account safety storage", "user_id", u.ID, "correlation_id", id)
 		}

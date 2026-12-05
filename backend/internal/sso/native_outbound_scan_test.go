@@ -21,7 +21,7 @@ import (
 )
 
 func TestNativeOutboundSafetyAdmissionAndRecovery(t *testing.T) {
-	for _, mode := range []string{"clean", "spam", "files", "unavailable", "unavailable-spam"} {
+	for _, mode := range []string{"clean", "spam", "files", "unavailable", "unavailable-spam", "autoreply"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			sender, u, job := outboundFixture(t)
@@ -45,7 +45,7 @@ func TestNativeOutboundSafetyAdmissionAndRecovery(t *testing.T) {
 			}
 			var engineDown atomic.Bool
 			var scans atomic.Int32
-			engineDown.Store(strings.HasPrefix(mode, "unavailable"))
+			engineDown.Store(strings.HasPrefix(mode, "unavailable") || mode == "autoreply")
 			spam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				scans.Add(1)
@@ -53,7 +53,7 @@ func TestNativeOutboundSafetyAdmissionAndRecovery(t *testing.T) {
 					w.WriteHeader(503)
 					return
 				}
-				if strings.Contains(mode, "spam") {
+				if strings.Contains(mode, "spam") || mode == "autoreply" {
 					_, _ = io.WriteString(w, `{"score":1000,"action":"reject","is_skipped":true,"symbols":{"GTUBE":{}}}`)
 				} else {
 					_, _ = io.WriteString(w, `{"score":0,"action":"no action","is_skipped":false,"symbols":{}}`)
@@ -66,7 +66,28 @@ func TestNativeOutboundSafetyAdmissionAndRecovery(t *testing.T) {
 			sends := 0
 			mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) { sends++; return "", nil })
 			defer mailmsg.SetRelayTransportForTest(nil)
-			id := map[string]string{"clean": "22222222-2222-4222-8222-222222222221", "spam": "22222222-2222-4222-8222-222222222222", "files": "22222222-2222-4222-8222-222222222223", "unavailable": "22222222-2222-4222-8222-222222222224", "unavailable-spam": "22222222-2222-4222-8222-222222222225"}[mode]
+			id := map[string]string{"clean": "22222222-2222-4222-8222-222222222221", "spam": "22222222-2222-4222-8222-222222222222", "files": "22222222-2222-4222-8222-222222222223", "unavailable": "22222222-2222-4222-8222-222222222224", "unavailable-spam": "22222222-2222-4222-8222-222222222225", "autoreply": "22222222-2222-4222-8222-222222222226"}[mode]
+			if mode == "autoreply" {
+				// An outside sender picks an out-of-office reply's subject: refused, never a strike.
+				job.AutoReply = true
+				if err = sender.Queue(ctx, u.ID, id, job); err != nil {
+					t.Fatal(err)
+				}
+				engineDown.Store(false)
+				if err = sender.Recover(ctx, u.ID, id); !errors.Is(err, outboundscan.ErrSpam) || sends != 0 {
+					t.Fatalf("auto-reply retry: %v sends=%d", err, sends)
+				}
+				if statuses, _, err := sender.Status(ctx, u.ID, id); err != nil || statuses[0].State != "quarantined" {
+					t.Fatalf("auto-reply not quarantined: %+v %v", statuses, err)
+				}
+				if _, err = sender.Send(ctx, u.ID, strings.Replace(id, "22222222-2222", "44444444-4444", 1), job); !errors.Is(err, outboundscan.ErrSpam) {
+					t.Fatalf("auto-reply send: %v", err)
+				}
+				if err = store.SendRefusal(ctx, u.ID, "", nil, time.Now().Unix()); err != nil {
+					t.Fatalf("auto-reply refusal struck the account: %v", err)
+				}
+				return
+			}
 			result, err := sender.Send(ctx, u.ID, id, job)
 			switch mode {
 			case "clean":
