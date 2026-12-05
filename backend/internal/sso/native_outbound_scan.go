@@ -2,7 +2,12 @@ package sso
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -71,7 +76,14 @@ func (s NativeOutbound) CheckSafety(ctx context.Context, mailboxID, id string, j
 		}
 		return outboundscan.ErrPending
 	}
+	sum := jobSum(id, job, warmup)
+	if cleanRecently(sum) {
+		return nil
+	}
 	verdict, err := outboundscan.Check(ctx, c, job.Deliveries, local, warmup)
+	if err == nil {
+		rememberClean(sum)
+	}
 	if s.Logger != nil {
 		if errors.Is(err, outboundscan.ErrPending) {
 			s.Logger.Error("outbound safety scanner unavailable; queued mail must not be sent; restore scanner service", "user_id", u.ID, "correlation_id", id, "result", "unavailable")
@@ -100,4 +112,46 @@ func Refused(err error) bool {
 		}
 	}
 	return false
+}
+
+// Send, Submit and Recover each check the whole job; a clean verdict for the same
+// bytes is reused briefly so N deliveries cost one scan, not N+1. Memory only.
+var clean = struct {
+	sync.Mutex
+	until map[[32]byte]time.Time
+}{until: map[[32]byte]time.Time{}}
+
+const cleanFor = time.Minute
+
+func jobSum(id string, job mailbox.OutboundJob, warmup bool) [32]byte {
+	h := sha256.New()
+	part := func(b []byte) {
+		_ = binary.Write(h, binary.BigEndian, uint64(len(b)))
+		h.Write(b)
+	}
+	part([]byte(id))
+	part([]byte(strconv.FormatBool(warmup)))
+	for _, d := range job.Deliveries {
+		part([]byte(strings.Join(d.Recipients, "\x00")))
+		part(d.Raw)
+	}
+	return [32]byte(h.Sum(nil))
+}
+
+func cleanRecently(sum [32]byte) bool {
+	clean.Lock()
+	defer clean.Unlock()
+	return time.Now().Before(clean.until[sum])
+}
+
+func rememberClean(sum [32]byte) {
+	clean.Lock()
+	defer clean.Unlock()
+	now := time.Now()
+	for k, t := range clean.until {
+		if now.After(t) {
+			delete(clean.until, k)
+		}
+	}
+	clean.until[sum] = now.Add(cleanFor)
 }

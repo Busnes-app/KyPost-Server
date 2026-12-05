@@ -44,9 +44,11 @@ func TestNativeOutboundSafetyAdmissionAndRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			var engineDown atomic.Bool
+			var scans atomic.Int32
 			engineDown.Store(strings.HasPrefix(mode, "unavailable"))
 			spam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
+				scans.Add(1)
 				if engineDown.Load() {
 					w.WriteHeader(503)
 					return
@@ -64,12 +66,16 @@ func TestNativeOutboundSafetyAdmissionAndRecovery(t *testing.T) {
 			sends := 0
 			mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) { sends++; return "", nil })
 			defer mailmsg.SetRelayTransportForTest(nil)
-			const id = "22222222-2222-4222-8222-222222222222"
+			id := map[string]string{"clean": "22222222-2222-4222-8222-222222222221", "spam": "22222222-2222-4222-8222-222222222222", "files": "22222222-2222-4222-8222-222222222223", "unavailable": "22222222-2222-4222-8222-222222222224", "unavailable-spam": "22222222-2222-4222-8222-222222222225"}[mode]
 			result, err := sender.Send(ctx, u.ID, id, job)
 			switch mode {
 			case "clean":
 				if err != nil || !result.Accepted || sends != 1 {
 					t.Fatalf("clean: %+v %v sends=%d", result, err, sends)
+				}
+				// Send checked the job once; a recheck of the same bytes reuses it.
+				if err = sender.CheckSafety(ctx, u.ID, id, job); err != nil || scans.Load() != 1 {
+					t.Fatalf("clean recheck: %v scans=%d", err, scans.Load())
 				}
 			case "spam", "files":
 				want := outboundscan.ErrSpam

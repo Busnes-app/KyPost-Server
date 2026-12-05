@@ -257,5 +257,5 @@ func writeSafetyRefusal(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "send_safety", "ok": false})
 		return
 	}
-	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": outboundscan.ErrPending.Error(), "ok": false})
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "not sent: safety checks are temporarily unavailable; try again shortly", "ok": false})
 }

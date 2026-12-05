@@ -60,33 +60,55 @@ func TestOutboundScanPausesWithoutSES(t *testing.T) {
 }
 
 // Links only: the server refuses files for outside recipients before it would
-// encrypt them, and /api/me tells the composer the rule.
+// encrypt them, and /api/me tells the composer the rule. External IMAP/SMTP
+// accounts are outside the native policy and keep their attachments.
 func TestMailSendRefusesOutsideFiles(t *testing.T) {
-	srv := newTestServer(t)
-	userID := srv.mustBootstrapUserID(t)
-	writeUnreachableSMTPIMAPConfig(t, srv, userID, "alice@example.com")
 	t.Setenv("KYPOST_OUTBOUND_SCAN", "true")
 	t.Setenv("KYPOST_OUTBOUND_RSPAMD_URL", "http://127.0.0.1:1/checkv2")
+	s := newNativeRuntimeServer(t)
+	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "files-create", 1, runtimeDirectoryUser(true)))
+	u, err := s.users.GetBySSOSubIssuer("https://idp.example", "native-runtime-one")
+	if err != nil || u.NativeMailboxSource == "" {
+		t.Fatalf("native user: %+v %v", u, err)
+	}
+	send := func(srv *Server, userID string, payload map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		r := httptest.NewRequest(http.MethodPost, "/api/mail/send", bytes.NewReader(raw))
+		r.Header.Set("Content-Type", "application/json")
+		authRequestAs(srv, r, userID)
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, r)
+		return rec
+	}
 	file := []map[string]string{{"name": "a.pdf", "mimeType": "application/pdf", "dataBase64": "cGRm"}}
 	for _, encrypt := range []bool{false, true} {
-		rec := doJSONAuth(srv, srv.withAuth(srv.handleMailSend), http.MethodPost, "/api/mail/send",
-			map[string]any{"to": "bob@example.com", "subject": "hi", "body": "hello", "attachments": file, "encrypt": encrypt}, userID)
+		rec := send(s, u.ID, map[string]any{"to": "bob@outside.test", "subject": "hi", "body": "hello", "attachments": file, "encrypt": encrypt})
 		if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "share them with Drive") {
 			t.Fatalf("encrypt=%t: %d %s", encrypt, rec.Code, rec.Body.String())
 		}
 	}
-	rec := doJSONAuth(srv, srv.withAuth(srv.handleMailSend), http.MethodPost, "/api/mail/send",
-		map[string]any{"to": "bob@example.com", "subject": "hi", "body": "hello"}, userID)
-	if rec.Code == http.StatusUnprocessableEntity {
+	if rec := send(s, u.ID, map[string]any{"to": "bob@outside.test", "subject": "hi", "body": "hello"}); rec.Code == http.StatusUnprocessableEntity {
 		t.Fatalf("body-only mail refused: %s", rec.Body.String())
 	}
-	me := doJSONAuth(srv, srv.handleMe, http.MethodGet, "/api/me", nil, userID)
-	if !strings.Contains(me.Body.String(), `"outboundFiles"`) {
-		t.Fatalf("me lacks the file rule: %s", me.Body.String())
+	me := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	authRequestAs(s, me, u.ID)
+	meRec := httptest.NewRecorder()
+	s.routes().ServeHTTP(meRec, me)
+	if !strings.Contains(meRec.Body.String(), `"outboundFiles"`) {
+		t.Fatalf("me lacks the file rule: %s", meRec.Body.String())
+	}
+
+	external := newTestServer(t)
+	userID := external.mustBootstrapUserID(t)
+	writeUnreachableSMTPIMAPConfig(t, external, userID, "alice@example.com")
+	rec := doJSONAuth(external, external.withAuth(external.handleMailSend), http.MethodPost, "/api/mail/send",
+		map[string]any{"to": "bob@example.com", "subject": "hi", "body": "hello", "attachments": file}, userID)
+	if rec.Code == http.StatusUnprocessableEntity {
+		t.Fatalf("external account lost attachments: %s", rec.Body.String())
 	}
 	t.Setenv("KYPOST_OUTBOUND_SCAN", "")
 	t.Setenv("KYPOST_OUTBOUND_RSPAMD_URL", "")
-	if strings.Contains(doJSONAuth(srv, srv.handleMe, http.MethodGet, "/api/me", nil, userID).Body.String(), "outboundFiles") && !config.HostedBuild {
+	if strings.Contains(doJSONAuth(external, external.handleMe, http.MethodGet, "/api/me", nil, userID).Body.String(), "outboundFiles") && !config.HostedBuild {
 		t.Fatal("self-hosted default exposes the rule")
 	}
 }

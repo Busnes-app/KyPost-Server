@@ -710,7 +710,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		Calendar:    req.CalendarReply,
 	}, bccList)
 	// Links only: refused before the server could encrypt files out of sight.
-	if len(req.Attachments) > 0 {
+	if native && len(req.Attachments) > 0 {
 		if err := s.filesRefused(recipients); err != nil {
 			writeSafetyRefusal(w, err)
 			return
