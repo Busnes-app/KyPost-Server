@@ -104,7 +104,7 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 		}
 		opaque = false
 		if out || warmup {
-			if err := bodyOnly(d.Raw, warmup); err != nil {
+			if err := bodyOnly(d.Raw); err != nil {
 				if warmup && errors.Is(err, ErrFiles) {
 					err = ErrWarmupFiles
 				}
@@ -180,12 +180,12 @@ func encrypted(raw []byte) bool {
 
 // bodyOnly refuses any file: a named or attachment part, or any leaf that is not
 // body text, a calendar alternative or signature data.
-func bodyOnly(raw []byte, warmup bool) error {
+func bodyOnly(raw []byte) error {
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return ErrMetadata
 	}
-	w := walker{control: maxControlBytes, warmup: warmup}
+	w := walker{control: maxControlBytes}
 	return w.walk(textproto.MIMEHeader(message.Header), message.Body, "", 0)
 }
 
@@ -199,7 +199,6 @@ const (
 type walker struct {
 	parts   int
 	control int64
-	warmup  bool
 }
 
 // spend reads a control part, counting it against the shared budget and its own cap.
@@ -216,9 +215,9 @@ func (w *walker) spend(body io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// calendarFile reports an iCalendar ATTACH that carries a file: inline binary
-// always, and during warm-up any ATTACH (no files, Drive links included).
-func calendarFile(h textproto.MIMEHeader, data []byte, warmup bool) error {
+// calendarFile refuses any iCalendar ATTACH: outside recipients get no files,
+// links included, so no parameter or value parsing is needed.
+func calendarFile(h textproto.MIMEHeader, data []byte) error {
 	var r io.Reader = bytes.NewReader(data)
 	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
 	case "base64":
@@ -232,13 +231,9 @@ func calendarFile(h textproto.MIMEHeader, data []byte, warmup bool) error {
 	}
 	text := strings.NewReplacer("\r\n ", "", "\r\n\t", "", "\n ", "", "\n\t", "").Replace(string(decoded))
 	for _, line := range strings.Split(text, "\n") {
-		name, rest, _ := strings.Cut(strings.TrimRight(line, "\r"), ":")
-		prop, params, _ := strings.Cut(name, ";")
-		if !strings.EqualFold(strings.TrimSpace(prop), "ATTACH") {
-			continue
-		}
-		upper := strings.ToUpper(params)
-		if warmup || strings.Contains(upper, "VALUE=BINARY") || strings.Contains(upper, "ENCODING=") || !strings.Contains(rest, ":") {
+		name, _, _ := strings.Cut(line, ":")
+		prop, _, _ := strings.Cut(name, ";")
+		if strings.EqualFold(strings.TrimSpace(prop), "ATTACH") {
 			return ErrFiles
 		}
 	}
@@ -266,8 +261,14 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 		return ErrMetadata
 	}
 	// A repeated header could hide a second, different value from this check.
-	if len(h.Values("Content-Type")) > 1 || len(h.Values("Content-Disposition")) > 1 {
+	if len(h.Values("Content-Type")) > 1 || len(h.Values("Content-Disposition")) > 1 || len(h.Values("Content-Transfer-Encoding")) > 1 {
 		return ErrMetadata
+	}
+	// An encoding this check can't read could hide a file from it.
+	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
+	case "", "7bit", "8bit", "binary", "base64", "quoted-printable":
+	default:
+		return ErrFiles
 	}
 	typ, params, err := "text/plain", map[string]string{}, error(nil)
 	if raw := h.Get("Content-Type"); raw != "" {
@@ -292,7 +293,7 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 		if err != nil {
 			return err
 		}
-		return calendarFile(h, data, w.warmup)
+		return calendarFile(h, data)
 	case "text/rfc822-headers":
 		_, err := w.spend(body, maxControlBytes)
 		return err

@@ -26,6 +26,7 @@ func FilePolicy(store *NativeDomainStore) (local []string, warmup bool, err erro
 	if err != nil {
 		return nil, false, outboundscan.ErrPending
 	}
+	local = []string{} // /api/me sends [] rather than null when none is established
 	for domain, d := range domains.Domains {
 		if d.Established {
 			local = append(local, domain)

@@ -231,8 +231,7 @@ func FuzzScannerPolicy(f *testing.F) {
 			t.Skip()
 		}
 		_ = encrypted([]byte(raw))
-		_ = bodyOnly([]byte(raw), false)
-		_ = bodyOnly([]byte(raw), true)
+		_ = bodyOnly([]byte(raw))
 	})
 }
 
@@ -303,19 +302,40 @@ func TestCalendarAttachRefused(t *testing.T) {
 		return []byte("From: b@local.test\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nhi\r\n--a\r\n" + header + "\r\n" + body + "--a--\r\n")
 	}
 	binary := "ATTACH;ENCODING=BASE64;VALUE=BINARY;FMTTYPE=application/x-msdownload:\r\n TVqQAAMAAAAEAAAA"
-	for _, raw := range [][]byte{cal(binary, ""), cal(binary, "base64"), cal("ATTACH:TVqQAAMAAAAEAAAA", "")} {
+	quoted := `ATTACH;X-A="a:b";VALUE=BINARY;ENCODING=BASE64:TVqQAAMAAAAEAAAA`
+	link := "ATTACH;FMTTYPE=application/pdf:https://drive.example/s/abc"
+	for _, raw := range [][]byte{cal(binary, ""), cal(binary, "base64"), cal("ATTACH:TVqQAAMAAAAEAAAA", ""), cal(quoted, ""), cal(link, ""), cal("attach:data:,x", "base64")} {
 		if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err != ErrFiles {
-			t.Fatalf("inline calendar file: %v\n%s", err, raw)
+			t.Fatalf("calendar ATTACH outside: %v\n%s", err, raw)
 		}
 	}
-	link := cal("ATTACH;FMTTYPE=application/pdf:https://drive.example/s/abc", "")
-	if _, err := Check(context.Background(), c, one("a@outside.test", link), []string{"local.test"}, false); err != nil {
-		t.Fatalf("calendar link outside warm-up: %v", err)
-	}
-	if _, err := Check(context.Background(), c, one("a@outside.test", link), []string{"local.test"}, true); err != ErrWarmupFiles {
+	if _, err := Check(context.Background(), c, one("a@outside.test", cal(link, "")), []string{"local.test"}, true); err != ErrWarmupFiles {
 		t.Fatalf("calendar link in warm-up: %v", err)
 	}
-	if calls.Load() != 1 {
+	// Local recipients aren't checked for files outside warm-up.
+	if _, err := Check(context.Background(), c, one("a@local.test", cal(link, "")), []string{"local.test"}, false); err != nil {
+		t.Fatalf("calendar link to local: %v", err)
+	}
+	if calls.Load() != 0 {
 		t.Fatalf("scanner calls: %d", calls.Load())
+	}
+}
+
+// An encoding the scanner can't read could hide a file (here base64 "ATTACH:x"), so it refuses it.
+func TestUnknownTransferEncodingRefused(t *testing.T) {
+	c, _ := fixture(t, cleanVerdict)
+	for _, cte := range []string{"x-uuencode", "base64 x", "Content-Transfer-Encoding: base64\r\nContent-Transfer-Encoding: 7bit"} {
+		header := "Content-Transfer-Encoding: " + cte
+		if strings.HasPrefix(cte, "Content-") {
+			header = cte
+		}
+		raw := []byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: text/calendar\r\n" + header + "\r\n\r\nQVRUQUNIOng=\r\n--a--\r\n")
+		if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err == nil {
+			t.Fatalf("encoding %q admitted", cte)
+		}
+	}
+	plain := []byte("From: b@local.test\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: Quoted-Printable\r\n\r\nhi=20\r\n")
+	if _, err := Check(context.Background(), c, one("a@outside.test", plain), []string{"local.test"}, false); err != nil {
+		t.Fatalf("quoted-printable body: %v", err)
 	}
 }
