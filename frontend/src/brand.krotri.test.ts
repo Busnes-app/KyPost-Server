@@ -19,7 +19,7 @@ describe("brand (Krotri)", () => {
   });
 
   it("keeps the build's legal links and nonbreaking operator phrases", () => {
-    expect(OPERATOR_LINE).toBe("Krotri is operated by busnes.app LLC. Built on Ky Technologies.");
+    expect(OPERATOR_LINE).toBe("Krotri, built on Ky Technologies.");
     expect(LEGAL_LINKS).toEqual({ eula: "https://krotri.com/eula.html", privacy: "https://krotri.com/privacy.html" });
   });
 
