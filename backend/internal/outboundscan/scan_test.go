@@ -87,6 +87,10 @@ func TestOutsideFilesRefusedByContent(t *testing.T) {
 		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: image/png\r\n\r\nPNG\r\n--x--\r\n"),
 		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: multipart/mixed; boundary=y\r\n\r\n--y\r\nContent-Type: text/plain; name=\"a.zip\"\r\n\r\nPK\r\n--y--\r\n--x--\r\n"),
 		[]byte("From: b@local.test\r\nContent-Type: message/rfc822\r\n\r\nFrom: x@y.test\r\n\r\nforwarded\r\n"),
+		// An untyped digest part is message/rfc822 (RFC 2046 5.1.5), which can carry its own files.
+		[]byte("From: b@local.test\r\nContent-Type: multipart/digest; boundary=d\r\n\r\n--d\r\n\r\nFrom: x@y.test\r\nContent-Type: multipart/mixed; boundary=z\r\n\r\n--z\r\nContent-Type: application/octet-stream\r\n\r\nMZ\r\n--z--\r\n--d--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: multipart/digest; boundary=d\r\n\r\n--d\r\n\r\nhi\r\n--d--\r\n--x--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/parallel; boundary=d\r\n\r\n--d\r\n\r\nhi\r\n--d--\r\n"),
 	} {
 		if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err != ErrFiles {
 			t.Fatalf("outside file: %v\n%s", err, raw)

@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +53,17 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	sender.SendLedger = ledger
 	a := sendadmit.Admitter{Store: ledger, Tenancy: cache, LocalDomains: []string{"example.test"}}
 	sender.Admission = a.Admit
+	// Scanning on: the pay gate must refuse before the scanner ever sees the mail.
+	sender.Safety = ledger
+	var scans atomic.Int32
+	scanner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		scans.Add(1)
+		_, _ = io.WriteString(w, `{"score":0,"action":"no action","is_skipped":false,"symbols":{}}`)
+	}))
+	defer scanner.Close()
+	t.Setenv("KYPOST_OUTBOUND_SCAN", "true")
+	t.Setenv("KYPOST_OUTBOUND_RSPAMD_URL", scanner.URL+"/checkv2")
 	apply := func(status string, rev int64) {
 		if err := tenancy.ApplyOrg(ctx, cache, suitedir.Org{ID: heldOrg, Status: status, Revision: rev, Enabled: true, Quotas: json.RawMessage(`{}`)}, time.Now()); err != nil {
 			t.Fatal(err)
@@ -116,8 +131,12 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	scanned := scans.Load()
 	if err := sender.Queue(ctx, u.ID, externalID, externalJob); err == nil {
 		t.Fatal("trial queued outside mail")
+	}
+	if scans.Load() != scanned {
+		t.Fatal("unpaid outside mail reached the scanner")
 	}
 	now := time.Now()
 	if err := tenancy.ApplyOrg(ctx, cache, suitedir.Org{ID: heldOrg, Status: "active", Enabled: true, Revision: 4}, now, tenancy.ExternalSend{State: "ramp", Since: now.Add(-time.Hour).Unix()}); err != nil {
@@ -127,8 +146,12 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 		t.Fatal(err)
 	}
 	apply("active", 5) // A missing grant on a later revision revokes outside sending.
+	scanned = scans.Load()
 	if _, err := sender.Submit(ctx, u.ID, externalID, 0); !errors.Is(err, ErrNativeOutboundHeld) {
 		t.Fatalf("revoked queued external send: %v", err)
+	}
+	if scans.Load() != scanned {
+		t.Fatal("a revoked retry reached the scanner")
 	}
 	statuses, _, err = sender.Status(ctx, u.ID, externalID)
 	if err != nil || len(statuses) != 1 || statuses[0].Attempts != 0 {

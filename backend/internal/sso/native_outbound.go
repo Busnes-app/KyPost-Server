@@ -393,6 +393,15 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	return nil
 }
 
+// payGate is checkExternal; a retry holds the job instead, unless no cap can ever admit it.
+func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []string, retry bool) error {
+	err := s.checkExternal(ctx, org, recipients)
+	if err != nil && retry && !errors.Is(err, state.ErrExternalCellTooLarge) {
+		return ErrNativeOutboundHeld
+	}
+	return err
+}
+
 // Every hosted retry re-admits the entire immutable message. An expired quota
 // ID is charged again in the current window; within a window it counts once.
 func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id string, recipients []string) error {
@@ -480,7 +489,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	if sequence < 0 || sequence >= len(stored.Deliveries) {
 		return NativeOutboundResult{}, mailbox.ErrOutbound
 	}
-	if err := s.checkSafety(ctx, mailboxID, id, stored, stored.Deliveries[sequence].Recipients); err != nil {
+	if err := s.checkSafety(ctx, mailboxID, id, stored, stored.Deliveries[sequence].Recipients, true); err != nil {
 		return NativeOutboundResult{}, err
 	}
 	var claim nativeOutboundClaim
@@ -505,11 +514,8 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if sequence < 0 || sequence >= len(job.Deliveries) {
 			return mailbox.ErrOutbound
 		}
-		if err := s.checkExternal(ctx, u.OrgID, job.Deliveries[sequence].Recipients); err != nil {
-			if errors.Is(err, state.ErrExternalCellTooLarge) {
-				return err
-			}
-			return ErrNativeOutboundHeld
+		if err := s.payGate(ctx, u.OrgID, job.Deliveries[sequence].Recipients, true); err != nil {
+			return err
 		}
 		// Feedback since admission: a pause holds the job until staff lift
 		// it; a newly suppressed recipient quarantines it.

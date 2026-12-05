@@ -304,7 +304,14 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 		_, err := w.spend(body, maxSignatureBytes)
 		return err
 	}
-	if !strings.HasPrefix(typ, "multipart/") || params["boundary"] == "" {
+	// Only the containers compose builds: digest (and the like) give untyped
+	// parts another default type, which could carry an embedded message's files.
+	switch typ {
+	case "multipart/mixed", "multipart/alternative", "multipart/related", "multipart/signed":
+	default:
+		return ErrFiles
+	}
+	if params["boundary"] == "" {
 		return ErrFiles
 	}
 	reader := multipart.NewReader(body, params["boundary"])
