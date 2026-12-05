@@ -112,16 +112,20 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 		// Metadata only: size above, sending rate, suppression and pause in admission.
 		return "encrypted_metadata", nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	wait, cancel := context.WithTimeout(ctx, c.Timeout)
 	defer cancel()
 	select {
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
-	case <-ctx.Done():
+	case <-wait.Done():
 		return "unavailable", ErrPending
 	}
+	// Each delivery gets its own timeout, so many distinct deliveries can't exhaust one budget.
 	for _, raw := range scan {
-		if rules, err := rspamd(ctx, c, raw); err != nil {
+		one, cancelOne := context.WithTimeout(ctx, c.Timeout)
+		rules, err := rspamd(one, c, raw)
+		cancelOne()
+		if err != nil {
 			if errors.Is(err, ErrSpam) {
 				return rules, err
 			}
@@ -173,13 +177,22 @@ func walk(h textproto.MIMEHeader, body io.Reader, depth int, parts *int) error {
 	if depth > 20 || *parts > 1000 {
 		return ErrMetadata
 	}
+	// A repeated header could hide a second, different value from this check.
+	if len(h.Values("Content-Type")) > 1 || len(h.Values("Content-Disposition")) > 1 {
+		return ErrMetadata
+	}
 	typ, params, err := "text/plain", map[string]string{}, error(nil)
 	if raw := h.Get("Content-Type"); raw != "" {
 		if typ, params, err = mime.ParseMediaType(raw); err != nil {
 			return ErrMetadata
 		}
 	}
-	disposition, details, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
+	disposition, details := "", map[string]string{}
+	if raw := h.Get("Content-Disposition"); raw != "" {
+		if disposition, details, err = mime.ParseMediaType(raw); err != nil {
+			return ErrFiles
+		}
+	}
 	if disposition == "attachment" || details["filename"] != "" || params["name"] != "" {
 		return ErrFiles
 	}

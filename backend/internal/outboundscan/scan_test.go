@@ -91,6 +91,16 @@ func TestOutsideFilesRefusedByContent(t *testing.T) {
 			t.Fatalf("outside file: %v\n%s", err, raw)
 		}
 	}
+	// An unparsable or repeated disposition can't smuggle a file past the rule.
+	for _, raw := range [][]byte{
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"a.exe\"; ;=\r\n\r\nMZ\r\n--x--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\nContent-Disposition: inline\r\nContent-Disposition: attachment; filename=\"a.exe\"\r\n\r\nMZ\r\n--x--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\nContent-Type: application/octet-stream\r\n\r\nMZ\r\n--x--\r\n"),
+	} {
+		if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err != ErrFiles && err != ErrMetadata {
+			t.Fatalf("smuggled file: %v\n%s", err, raw)
+		}
+	}
 	if calls.Load() != 0 {
 		t.Fatal("refused file reached the scanner")
 	}
