@@ -168,13 +168,39 @@ func bodyOnly(raw []byte) error {
 	if err != nil {
 		return ErrMetadata
 	}
-	parts := 0
-	return walk(textproto.MIMEHeader(message.Header), message.Body, 0, &parts)
+	w := walker{control: maxControlBytes}
+	return w.walk(textproto.MIMEHeader(message.Header), message.Body, "", 0)
 }
 
-func walk(h textproto.MIMEHeader, body io.Reader, depth int, parts *int) error {
-	*parts++
-	if depth > 20 || *parts > 1000 {
+// Calendar, header and signature parts are not body text: together they may carry
+// at most maxControlBytes, and a signature only as part of multipart/signed.
+const (
+	maxControlBytes   = 256 << 10
+	maxSignatureBytes = 16 << 10
+)
+
+type walker struct {
+	parts   int
+	control int64
+}
+
+// spend reads a control part, counting it against the shared budget and its own cap.
+func (w *walker) spend(body io.Reader, limit int64) error {
+	limit = min(limit, w.control)
+	n, err := io.Copy(io.Discard, io.LimitReader(body, limit+1))
+	if err != nil {
+		return ErrMetadata
+	}
+	if n > limit {
+		return ErrFiles
+	}
+	w.control -= n
+	return nil
+}
+
+func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, depth int) error {
+	w.parts++
+	if depth > 20 || w.parts > 1000 {
 		return ErrMetadata
 	}
 	// A repeated header could hide a second, different value from this check.
@@ -197,8 +223,15 @@ func walk(h textproto.MIMEHeader, body io.Reader, depth int, parts *int) error {
 		return ErrFiles
 	}
 	switch typ {
-	case "text/plain", "text/html", "text/calendar", "text/rfc822-headers", "application/pgp-signature", "application/pkcs7-signature", "application/pgp-encrypted":
+	case "text/plain", "text/html":
 		return nil
+	case "text/calendar", "text/rfc822-headers":
+		return w.spend(body, maxControlBytes)
+	case "application/pgp-signature", "application/pkcs7-signature":
+		if parent != "multipart/signed" {
+			return ErrFiles
+		}
+		return w.spend(body, maxSignatureBytes)
 	}
 	if !strings.HasPrefix(typ, "multipart/") || params["boundary"] == "" {
 		return ErrFiles
@@ -212,7 +245,7 @@ func walk(h textproto.MIMEHeader, body io.Reader, depth int, parts *int) error {
 		if err != nil {
 			return ErrMetadata
 		}
-		err = walk(part.Header, part, depth+1, parts)
+		err = w.walk(part.Header, part, typ, depth+1)
 		_ = part.Close()
 		if err != nil {
 			return err
@@ -278,7 +311,8 @@ func rspamd(ctx context.Context, c config.OutboundScanConfig, raw []byte) (strin
 	if json.Unmarshal(body, &verdict) != nil || verdict.Score == nil || verdict.Error != nil && string(verdict.Error) != "null" {
 		return "", ErrPending
 	}
-	if *verdict.Score >= c.RejectScore {
+	// Rspamd's own reject (for example force_actions) is spam whatever the score.
+	if *verdict.Score >= c.RejectScore || verdict.Action == "reject" {
 		var rules []string
 		for id := range verdict.Symbols {
 			if safeRule(id) {
@@ -295,7 +329,7 @@ func rspamd(ctx context.Context, c config.OutboundScanConfig, raw []byte) (strin
 		return "", ErrPending
 	}
 	switch verdict.Action {
-	case "no action", "add header", "rewrite subject", "reject":
+	case "no action", "add header", "rewrite subject":
 		return "", nil
 	default:
 		return "", ErrPending

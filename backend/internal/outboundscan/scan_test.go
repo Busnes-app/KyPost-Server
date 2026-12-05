@@ -101,6 +101,18 @@ func TestOutsideFilesRefusedByContent(t *testing.T) {
 			t.Fatalf("smuggled file: %v\n%s", err, raw)
 		}
 	}
+	// Signature and control parts can't carry a payload: wrong parent, or over the byte budget.
+	big := strings.Repeat("A", 2<<20)
+	for _, raw := range [][]byte{
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pgp-signature\r\n\r\nsig\r\n--x--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature\r\n\r\n" + big + "\r\n--s--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nhi\r\n--a\r\nContent-Type: text/calendar\r\n\r\n" + big + "\r\n--a--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--x--\r\n"),
+	} {
+		if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err != ErrFiles && err != ErrMetadata {
+			t.Fatalf("control-part payload: %v\n%.200s", err, raw)
+		}
+	}
 	if calls.Load() != 0 {
 		t.Fatal("refused file reached the scanner")
 	}
@@ -220,4 +232,13 @@ func FuzzScannerPolicy(f *testing.F) {
 		_ = encrypted([]byte(raw))
 		_ = bodyOnly([]byte(raw))
 	})
+}
+
+// Rspamd's own reject is spam even when its score is under KYPOST_OUTBOUND_REJECT_SCORE.
+func TestRspamdRejectActionIsSpam(t *testing.T) {
+	c, _ := fixture(t, `{"score":3,"action":"reject","is_skipped":false,"symbols":{"FORCED":{}}}`)
+	raw := []byte("From: b@local.test\r\nContent-Type: text/plain\r\n\r\nhello\r\n")
+	if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err != ErrSpam {
+		t.Fatalf("low-score reject: %v", err)
+	}
 }
