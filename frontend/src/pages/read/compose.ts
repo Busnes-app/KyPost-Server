@@ -1,10 +1,9 @@
 // Building reply/forward bodies and reply-all recipient lists from a message.
 //
-// Quoting routes through processEmailHtml, NOT sanitizeEmailHtml: it must use
-// the same pipeline the read view does (link blocking, img -> "[Image
-// Blocked]", remote-content-blocking sanitize). sanitizeEmailHtml alone does
-// not strip <img>, so quoting a message whose images the user chose not to
-// unblock would fire its tracking pixels the moment they pressed Reply.
+// Quoting routes through processEmailHtml with images off, the read view's own
+// pipeline (link blocking, img -> "[Image Blocked]", remote-content-blocking
+// sanitize), so quoting a message whose images the user chose not to unblock
+// does not fire its tracking pixels the moment they press Reply.
 
 import { processEmailHtml } from "../../lib/emailHtml";
 import { displayBody } from "./body";
@@ -44,11 +43,7 @@ export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): st
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
   const isHtml = quoted.mode === "html" && Boolean(body);
-  // processEmailHtml, not sanitizeEmailHtml: quoting must go through the same
-  // pipeline the read view uses (link blocking + img -> "[Image Blocked]" +
-  // remote-content-blocking sanitize). sanitizeEmailHtml alone does not strip
-  // <img>, so quoting a message the user chose not to unblock used to fire its
-  // tracking pixels the moment they pressed Reply.
+  // The read view's pipeline with images off (see the header comment).
   const rendered = isHtml ? processEmailHtml(body, false) : `<pre style=\"white-space: pre-wrap; margin: 0;\">${escapeHtml(body)}</pre>`;
   return [
     "<p><br /></p>",
@@ -68,11 +63,7 @@ export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView): 
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
   const isHtml = quoted.mode === "html" && Boolean(body);
-  // processEmailHtml, not sanitizeEmailHtml: quoting must go through the same
-  // pipeline the read view uses (link blocking + img -> "[Image Blocked]" +
-  // remote-content-blocking sanitize). sanitizeEmailHtml alone does not strip
-  // <img>, so quoting a message the user chose not to unblock used to fire its
-  // tracking pixels the moment they pressed Reply.
+  // The read view's pipeline with images off (see the header comment).
   const rendered = isHtml ? processEmailHtml(body, false) : `<pre style=\"white-space: pre-wrap; margin: 0;\">${escapeHtml(body)}</pre>`;
   return [
     "<p><br /></p>",

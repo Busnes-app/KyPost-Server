@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { escapeHtmlText, processEmailHtml, resolveBodyMode, sanitizeEmailHtml } from "./emailHtml";
+import auditPayloads from "./testdata/audit-r2-1-payloads.json";
 
 // This is the function standing between a hostile email and the user's
 // session. It had a careful doc comment explaining why it matters and zero
@@ -9,7 +10,7 @@ describe("sanitizeEmailHtml", () => {
   it.each([
     ["inline script", "<script>alert(1)</script>", "alert"],
     ["img error handler", '<img src=x onerror="alert(1)">', "onerror"],
-    ["javascript: href", '<a href="javascript:alert(1)">x</a>', "javascript:"],
+    ["javascript: href", '<a href="javascript:alert(1)">x</a>', 'href="javascript:'],
     ["iframe", '<iframe src="https://evil.example"></iframe>', "<iframe"],
     ["object embed", '<object data="https://evil.example"></object>', "<object"],
     ["form action", '<form action="https://evil.example"><input name=a></form>', "<form"],
@@ -540,5 +541,31 @@ describe("escapeHtmlText", () => {
     const root = document.createElement("div");
     root.innerHTML = escapeHtmlText("5 > 3 && 2 < 4, \"quoted\"");
     expect(root.textContent).toBe("5 > 3 && 2 < 4, \"quoted\"");
+  });
+});
+
+// Audit F-2-04: the run 2 audit's R2-1 payloads (src/lib/testdata). A pass over a
+// separate parse missed <img> and <a> that DOMPurify's own parse makes real
+// (<math><mtext><table><mglyph><style><img ...>), so a tracker loaded with images off
+// and a sender's target/rel survived.
+describe("audit R2-1 payloads with images off", () => {
+  const parse = (html: string) => new DOMParser().parseFromString(html, "text/html").body;
+  it.each(auditPayloads as string[])("%s", (payload) => {
+    const out = parse(processEmailHtml(payload, false));
+    expect(out.querySelectorAll("img, image").length).toBe(0);
+    out.querySelectorAll("a, area").forEach((link) => {
+      if (link.hasAttribute("href") || link.hasAttribute("xlink:href")) {
+        expect(link.getAttribute("target")).toBe("_blank");
+        expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+      } else {
+        expect(link.hasAttribute("target")).toBe(false);
+      }
+    });
+  });
+
+  it("sanitizeEmailHtml itself blocks images and keeps an inlined cid: one", () => {
+    expect(sanitizeEmailHtml('<img src="https://tracker.example/p.gif">')).toBe("[Image Blocked]");
+    const out = sanitizeEmailHtml('<img src="cid:a@b">', true, new Map([["a@b", "data:image/png;base64,AAAA"]]));
+    expect(parse(out).querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AAAA");
   });
 });
