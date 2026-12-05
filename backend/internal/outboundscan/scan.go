@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
+	"mime/quotedprintable"
 	"net"
 	"net/http"
 	"net/mail"
@@ -102,7 +104,7 @@ func Check(ctx context.Context, c config.OutboundScanConfig, deliveries []mailbo
 		}
 		opaque = false
 		if out || warmup {
-			if err := bodyOnly(d.Raw); err != nil {
+			if err := bodyOnly(d.Raw, warmup); err != nil {
 				if warmup && errors.Is(err, ErrFiles) {
 					err = ErrWarmupFiles
 				}
@@ -178,12 +180,12 @@ func encrypted(raw []byte) bool {
 
 // bodyOnly refuses any file: a named or attachment part, or any leaf that is not
 // body text, a calendar alternative or signature data.
-func bodyOnly(raw []byte) error {
+func bodyOnly(raw []byte, warmup bool) error {
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return ErrMetadata
 	}
-	w := walker{control: maxControlBytes}
+	w := walker{control: maxControlBytes, warmup: warmup}
 	return w.walk(textproto.MIMEHeader(message.Header), message.Body, "", 0)
 }
 
@@ -197,20 +199,65 @@ const (
 type walker struct {
 	parts   int
 	control int64
+	warmup  bool
 }
 
 // spend reads a control part, counting it against the shared budget and its own cap.
-func (w *walker) spend(body io.Reader, limit int64) error {
+func (w *walker) spend(body io.Reader, limit int64) ([]byte, error) {
 	limit = min(limit, w.control)
-	n, err := io.Copy(io.Discard, io.LimitReader(body, limit+1))
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, ErrMetadata
+	}
+	if int64(len(data)) > limit {
+		return nil, ErrFiles
+	}
+	w.control -= int64(len(data))
+	return data, nil
+}
+
+// calendarFile reports an iCalendar ATTACH that carries a file: inline binary
+// always, and during warm-up any ATTACH (no files, Drive links included).
+func calendarFile(h textproto.MIMEHeader, data []byte, warmup bool) error {
+	var r io.Reader = bytes.NewReader(data)
+	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
+	case "base64":
+		r = base64.NewDecoder(base64.StdEncoding, newlineStripper{r})
+	case "quoted-printable":
+		r = quotedprintable.NewReader(r)
+	}
+	decoded, err := io.ReadAll(r)
 	if err != nil {
 		return ErrMetadata
 	}
-	if n > limit {
-		return ErrFiles
+	text := strings.NewReplacer("\r\n ", "", "\r\n\t", "", "\n ", "", "\n\t", "").Replace(string(decoded))
+	for _, line := range strings.Split(text, "\n") {
+		name, rest, _ := strings.Cut(strings.TrimRight(line, "\r"), ":")
+		prop, params, _ := strings.Cut(name, ";")
+		if !strings.EqualFold(strings.TrimSpace(prop), "ATTACH") {
+			continue
+		}
+		upper := strings.ToUpper(params)
+		if warmup || strings.Contains(upper, "VALUE=BINARY") || strings.Contains(upper, "ENCODING=") || !strings.Contains(rest, ":") {
+			return ErrFiles
+		}
 	}
-	w.control -= n
 	return nil
+}
+
+// newlineStripper drops CR and LF so base64 bodies wrapped at 76 columns decode.
+type newlineStripper struct{ r io.Reader }
+
+func (n newlineStripper) Read(p []byte) (int, error) {
+	k, err := n.r.Read(p)
+	j := 0
+	for _, c := range p[:k] {
+		if c != '\r' && c != '\n' {
+			p[j] = c
+			j++
+		}
+	}
+	return j, err
 }
 
 func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, depth int) error {
@@ -240,13 +287,21 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 	switch typ {
 	case "text/plain", "text/html":
 		return nil
-	case "text/calendar", "text/rfc822-headers":
-		return w.spend(body, maxControlBytes)
+	case "text/calendar":
+		data, err := w.spend(body, maxControlBytes)
+		if err != nil {
+			return err
+		}
+		return calendarFile(h, data, w.warmup)
+	case "text/rfc822-headers":
+		_, err := w.spend(body, maxControlBytes)
+		return err
 	case "application/pgp-signature", "application/pkcs7-signature":
 		if parent != "multipart/signed" {
 			return ErrFiles
 		}
-		return w.spend(body, maxSignatureBytes)
+		_, err := w.spend(body, maxSignatureBytes)
+		return err
 	}
 	if !strings.HasPrefix(typ, "multipart/") || params["boundary"] == "" {
 		return ErrFiles

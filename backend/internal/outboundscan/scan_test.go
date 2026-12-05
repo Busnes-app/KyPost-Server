@@ -3,6 +3,7 @@ package outboundscan
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -230,7 +231,8 @@ func FuzzScannerPolicy(f *testing.F) {
 			t.Skip()
 		}
 		_ = encrypted([]byte(raw))
-		_ = bodyOnly([]byte(raw))
+		_ = bodyOnly([]byte(raw), false)
+		_ = bodyOnly([]byte(raw), true)
 	})
 }
 
@@ -285,5 +287,35 @@ func TestEncryptedOuterSubjectIsPlaceholder(t *testing.T) {
 	phish := []byte(strings.Join(named, "\r\n") + "\r\n\r\n" + body)
 	if _, err := Check(context.Background(), c, one("a@outside.test", phish), []string{"local.test"}, false); err != ErrSpam {
 		t.Fatalf("spam display name on encrypted mail: %v", err)
+	}
+}
+
+// A calendar part can't carry a file: inline binary ATTACH is refused, any ATTACH in warm-up.
+func TestCalendarAttachRefused(t *testing.T) {
+	c, calls := fixture(t, cleanVerdict)
+	cal := func(attach, cte string) []byte {
+		body := "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\n" + attach + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		header := "Content-Type: text/calendar; method=REQUEST\r\n"
+		if cte == "base64" {
+			enc := base64.StdEncoding.EncodeToString([]byte(body))
+			body, header = enc[:40]+"\r\n"+enc[40:]+"\r\n", header+"Content-Transfer-Encoding: base64\r\n"
+		}
+		return []byte("From: b@local.test\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nhi\r\n--a\r\n" + header + "\r\n" + body + "--a--\r\n")
+	}
+	binary := "ATTACH;ENCODING=BASE64;VALUE=BINARY;FMTTYPE=application/x-msdownload:\r\n TVqQAAMAAAAEAAAA"
+	for _, raw := range [][]byte{cal(binary, ""), cal(binary, "base64"), cal("ATTACH:TVqQAAMAAAAEAAAA", "")} {
+		if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err != ErrFiles {
+			t.Fatalf("inline calendar file: %v\n%s", err, raw)
+		}
+	}
+	link := cal("ATTACH;FMTTYPE=application/pdf:https://drive.example/s/abc", "")
+	if _, err := Check(context.Background(), c, one("a@outside.test", link), []string{"local.test"}, false); err != nil {
+		t.Fatalf("calendar link outside warm-up: %v", err)
+	}
+	if _, err := Check(context.Background(), c, one("a@outside.test", link), []string{"local.test"}, true); err != ErrWarmupFiles {
+		t.Fatalf("calendar link in warm-up: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("scanner calls: %d", calls.Load())
 	}
 }
