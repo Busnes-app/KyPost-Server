@@ -11,7 +11,7 @@ import (
 
 // hostedIssuerHosts are the only issuers a hosted build serves (ky-kubernetes
 // docs/HOSTED-BUILD.md): production and the qualification cell. Exact hosts, no suffixes.
-var hostedIssuerHosts = []string{"id.zentri.me", "id.staging.zentri.me"}
+var hostedIssuerHosts = []string{"id.krotri.app", "id.staging.krotri.app"}
 
 // hostedIssuer refuses anything but exactly https://<a hosted issuer host>.
 func hostedIssuer(issuer string) error {
