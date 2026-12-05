@@ -103,6 +103,14 @@ func TestNativeOutboundSafetyAdmissionAndRecovery(t *testing.T) {
 				if err = sender.Recover(ctx, u.ID, id); !errors.Is(err, outboundscan.ErrPending) || sends != 0 {
 					t.Fatalf("down recovery sent: %v sends=%d", err, sends)
 				}
+				// Scheduled dispatch uses Queue: nil means "handed to the outbox", never a resend.
+				later := strings.Replace(id, "22222222-2222", "33333333-3333", 1)
+				if err = sender.Queue(ctx, u.ID, later, job); err != nil || sends != 0 {
+					t.Fatalf("down Queue: %v sends=%d", err, sends)
+				}
+				if statuses, _, err := sender.Status(ctx, u.ID, later); err != nil || statuses[0].State != "queued" {
+					t.Fatalf("down Queue not held in the outbox: %+v %v", statuses, err)
+				}
 				engineDown.Store(false)
 				if mode == "unavailable-spam" {
 					if err = sender.Recover(ctx, u.ID, id); !errors.Is(err, outboundscan.ErrSpam) || sends != 0 {
