@@ -22,6 +22,16 @@ var (
 	ErrSendTooLarge = errors.New("this message has more recipients than the daily sending quota allows")
 )
 
+// SendAdmissionError preserves the ordinary API refusal after native admission
+// moves to the immutable job boundary. Its cause still supports errors.Is/As.
+type SendAdmissionError struct {
+	Cause error
+	Wait  time.Duration
+}
+
+func (e *SendAdmissionError) Error() string { return e.Cause.Error() }
+func (e *SendAdmissionError) Unwrap() error { return e.Cause }
+
 // SendNow is the clock send admission uses: the database's on PostgreSQL,
 // which every replica shares (KyPost H9), else ordinary, the caller's.
 func (s *Store) SendNow(ctx context.Context, ordinary time.Time) (time.Time, error) {
@@ -42,6 +52,10 @@ type OrgSendLimit struct {
 	OrgID, MembershipSchema           string
 	Members                           []string
 	MessagesPerHour, RecipientsPerDay int
+	// Outside-recipient accounting shares the same atomic charge. Its ceilings
+	// apply only when outside recipients are present; zero then refuses sending.
+	ExternalRecipients                                int
+	ExternalMessagesPerHour, ExternalRecipientsPerDay int
 }
 
 // AdmitSend charges one message with recipients to userID unless that takes
@@ -64,9 +78,13 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 		ExecContext(context.Context, string, ...any) (sql.Result, error)
 	} = s.db
 	var tx *sql.Tx
-	if org.OrgID != "" && dbbackend.Postgres() {
+	nativeRetry := org.OrgID != "" && strings.HasPrefix(id, "native:")
+	if org.OrgID != "" && (dbbackend.Postgres() || nativeRetry) {
 		var err error
-		write := pgdialect.ScopedWrite(pgdialect.WithOrg(ctx, org.OrgID), pgdialect.SendOrg.Key(org.OrgID))
+		write := ctx
+		if dbbackend.Postgres() {
+			write = pgdialect.ScopedWrite(pgdialect.WithOrg(ctx, org.OrgID), pgdialect.SendOrg.Key(org.OrgID))
+		}
 		tx, err = s.db.BeginTx(write, nil)
 		if err != nil {
 			return 0, err
@@ -76,6 +94,25 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM send_ledger WHERE user_id=? AND at<=?`, userID, now-sendDay); err != nil {
 		return 0, err
+	}
+	refreshed := false
+	if nativeRetry {
+		var owner string
+		var priorRecipients int
+		err := tx.QueryRowContext(ctx, `SELECT user_id,recipients FROM send_ledger WHERE id=? AND at<=?`, id, now-sendHour).Scan(&owner, &priorRecipients)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if err == nil {
+			if owner != userID || priorRecipients != recipients {
+				return 0, errors.New("sending quota message ID changed")
+			}
+			// Hourly admission follows actual retries, not when a held job was queued.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM send_ledger WHERE id=?`, id); err != nil {
+				return 0, err
+			}
+			refreshed = true
+		}
 	}
 	args := []any{id, userID, now, recipients, messagesPerHour, recipientsPerDay, sendHour, sendDay}
 	orgFrom, orgWhere, orgFromPG := "", "", ""
@@ -88,50 +125,112 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 		orgFromPG = `, (SELECT coalesce(sum((at>?3::bigint-?7::bigint)::int),0) AS n, coalesce(sum(recipients),0) AS r FROM send_ledger WHERE at>?3::bigint-?8::bigint AND user_id IN (` + in + `)) o`
 		orgWhere = ` AND o.n < ?9 AND o.r + ?4 <= ?10`
 	}
-	res, err := db.ExecContext(ctx, dbbackend.SQL(`INSERT INTO send_ledger(id,user_id,at,recipients)
-		SELECT ?1,?2,?3,?4 FROM (SELECT coalesce(sum(at>?3-?7),0) AS n, coalesce(sum(recipients),0) AS r
+	externalParam := "?" + strconv.Itoa(len(args)+1)
+	args = append(args, org.ExternalRecipients)
+	externalWhere := ""
+	outsideLimited := org.ExternalRecipients > 0
+	if outsideLimited {
+		hourParam, dayParam := "?"+strconv.Itoa(len(args)+1), "?"+strconv.Itoa(len(args)+2)
+		args = append(args, org.ExternalMessagesPerHour, org.ExternalRecipientsPerDay)
+		externalWhere = " AND q.external_n < " + hourParam + " AND q.external_r + " + externalParam + " <= " + dayParam
+	}
+	res, err := db.ExecContext(ctx, dbbackend.SQL(`INSERT INTO send_ledger(id,user_id,at,recipients,external_recipients)
+		SELECT ?1,?2,?3,?4,`+externalParam+` FROM (SELECT coalesce(sum(at>?3-?7),0) AS n, coalesce(sum(recipients),0) AS r,
+   coalesce(sum(CASE WHEN external_recipients>0 AND at>?3-?7 THEN 1 ELSE 0 END),0) AS external_n, coalesce(sum(external_recipients),0) AS external_r
 			FROM send_ledger WHERE user_id=?2 AND at>?3-?8) q`+orgFrom+`
-		WHERE q.n < ?5 AND q.r + ?4 <= ?6`+orgWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`,
-		`INSERT INTO send_ledger(id,user_id,at,recipients)
-		SELECT ?1::text,?2::text,?3::bigint,?4::bigint FROM (SELECT coalesce(sum((at>?3::bigint-?7::bigint)::int),0) AS n, coalesce(sum(recipients),0) AS r
+		WHERE q.n < ?5 AND q.r + ?4 <= ?6`+orgWhere+externalWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`,
+		`INSERT INTO send_ledger(id,user_id,at,recipients,external_recipients)
+		SELECT ?1::text,?2::text,?3::bigint,?4::bigint,`+externalParam+`::bigint FROM (SELECT coalesce(sum((at>?3::bigint-?7::bigint)::int),0) AS n, coalesce(sum(recipients),0) AS r,
+   coalesce(sum(CASE WHEN external_recipients>0 AND at>?3::bigint-?7::bigint THEN 1 ELSE 0 END),0) AS external_n, coalesce(sum(external_recipients),0) AS external_r
 			FROM send_ledger WHERE user_id=?2 AND at>?3::bigint-?8::bigint) q`+orgFromPG+`
-		WHERE q.n < ?5 AND q.r + ?4::bigint <= ?6`+orgWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`),
+		WHERE q.n < ?5 AND q.r + ?4::bigint <= ?6`+orgWhere+externalWhere+` AND NOT EXISTS (SELECT 1 FROM send_ledger WHERE id=?1)`),
 		args...)
 	if err != nil {
 		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if refreshed && n != 1 {
+		return time.Hour, ErrSendQuota
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
 			return 0, err
 		}
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 1 {
-		return 0, err
+	if n == 1 {
+		return 0, nil
 	}
-	var charged bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM send_ledger WHERE id=?)`, id).Scan(&charged); err != nil {
-		return 0, err
+	var chargedUser string
+	var chargedRecipients, chargedExternal int
+	lookupErr := s.db.QueryRowContext(ctx, `SELECT user_id,recipients,external_recipients FROM send_ledger WHERE id=?`, id).Scan(&chargedUser, &chargedRecipients, &chargedExternal)
+	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+		return 0, lookupErr
 	}
-	if charged {
-		// A retry keeps its charge, but not past an org cap lowered since.
-		if !hasOrgLimit {
-			return 0, nil
+	if lookupErr == nil {
+		if org.OrgID == "" {
+			if !hasOrgLimit {
+				return 0, nil
+			}
+			m, r, err := s.orgSendUsage(ctx, org, userID, now)
+			if err == nil && (m > org.MessagesPerHour || r > org.RecipientsPerDay) {
+				return time.Hour, ErrSendQuota
+			}
+			return 0, err
 		}
-		m, r, err := s.orgSendUsage(ctx, org, userID, now)
-		if err == nil && (m > org.MessagesPerHour || r > org.RecipientsPerDay) {
+		if chargedUser != userID || chargedRecipients != recipients {
+			return 0, errors.New("sending quota message ID changed")
+		}
+		// A changed domain policy cannot turn an old internal charge into free
+		// outside mail. Wait for its prior window to expire and charge it afresh.
+		if chargedExternal < org.ExternalRecipients {
 			return time.Hour, ErrSendQuota
 		}
-		return 0, err
+		m, r, err := s.OrgSendUsage(ctx, []string{userID}, now)
+		if err != nil {
+			return 0, err
+		}
+		if m > messagesPerHour || r > recipientsPerDay {
+			return time.Hour, ErrSendQuota
+		}
+		if org.ExternalRecipients > 0 {
+			var outsideMessages, outsideRecipients int
+			if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN external_recipients>0 AND at>? THEN 1 ELSE 0 END),0),coalesce(sum(external_recipients),0) FROM send_ledger WHERE user_id=? AND at>?`, now-sendHour, userID, now-sendDay).Scan(&outsideMessages, &outsideRecipients); err != nil {
+				return 0, err
+			}
+			if outsideMessages > org.ExternalMessagesPerHour || outsideRecipients > org.ExternalRecipientsPerDay {
+				return time.Hour, ErrSendQuota
+			}
+		}
+		if hasOrgLimit {
+			m, r, err = s.orgSendUsage(ctx, org, userID, now)
+			if err != nil {
+				return 0, err
+			}
+			if m > org.MessagesPerHour || r > org.RecipientsPerDay {
+				return time.Hour, ErrSendQuota
+			}
+		}
+		return 0, nil
 	}
-	if recipients > recipientsPerDay || hasOrgLimit && recipients > org.RecipientsPerDay {
+	if recipients > recipientsPerDay || hasOrgLimit && recipients > org.RecipientsPerDay || outsideLimited && org.ExternalRecipients > org.ExternalRecipientsPerDay {
 		return 0, ErrSendTooLarge
 	}
 	if messagesPerHour <= 0 {
 		return time.Hour, ErrSendQuota
 	}
-	wait, err := s.sendQuotaWait(ctx, userID, recipients, messagesPerHour, recipientsPerDay, now)
+	wait, err := s.sendQuotaWait(ctx, userID, recipients, messagesPerHour, recipientsPerDay, now, false)
 	if err != nil {
 		return 0, err
+	}
+	if outsideLimited {
+		externalWait, err := s.sendQuotaWait(ctx, userID, org.ExternalRecipients, org.ExternalMessagesPerHour, org.ExternalRecipientsPerDay, now, true)
+		if err != nil {
+			return 0, err
+		}
+		wait = max(wait, externalWait)
 	}
 	if hasOrgLimit && wait <= time.Second {
 		wait = time.Hour // the org's ceiling refused it; ponytail: its exact wait is not computed
@@ -140,8 +239,12 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 }
 
 // sendQuotaWait finds when enough earlier sends age out of both windows.
-func (s *Store) sendQuotaWait(ctx context.Context, userID string, recipients, messagesPerHour, recipientsPerDay int, now int64) (time.Duration, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT at, recipients FROM send_ledger WHERE user_id=? AND at>? ORDER BY at`, userID, now-sendDay)
+func (s *Store) sendQuotaWait(ctx context.Context, userID string, recipients, messagesPerHour, recipientsPerDay int, now int64, external bool) (time.Duration, error) {
+	column, predicate := "recipients", ""
+	if external {
+		column, predicate = "external_recipients", " AND external_recipients > 0"
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT at, `+column+` FROM send_ledger WHERE user_id=? AND at>?`+predicate+` ORDER BY at`, userID, now-sendDay)
 	if err != nil {
 		return 0, err
 	}

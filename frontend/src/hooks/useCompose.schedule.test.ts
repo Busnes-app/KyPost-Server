@@ -94,6 +94,42 @@ function composeTo(encrypt: boolean) {
   return result;
 }
 
+describe("queued cell budget", () => {
+  it.each([false,true])("reports queued, never Sent, without retaining a duplicate draft (encrypted=%s)",async(encrypted)=>{
+    session.clientProtected=encrypted;
+    const result=composeTo(encrypted);
+    const response={scheduled:false,queued:true,message:"Queued: outside sending budget is full. Delivery will retry automatically."};
+    if(encrypted)sendClientEncryptedMail.mockResolvedValueOnce(response);else postJSON.mockResolvedValueOnce(response);
+    await act(()=>result.current.sendComposeEmail());
+    expect(result.current.composeNotice).toContain("Queued:");
+    expect(result.current.composeNotice).not.toContain("Sent");
+    expect(result.current.composeTo.draft).toBe("");
+    expect(result.current.composeSubject).toBe("");
+    expect(result.current.composeError).toBe("");
+  });
+});
+
+describe("payment-gated external send", () => {
+  it.each([false, true])("keeps an unsent draft and explains billing (encrypted=%s)", async (encrypted) => {
+    session.clientProtected = encrypted;
+    const result = composeTo(encrypted);
+    const error = new HttpError("request failed: 403", 403, {
+      code: "external_send_blocked", error: "Sending outside Krotri unlocks when your subscription starts",
+      billingUrl: "https://billing.krotri.app/billing",
+      recipientErrors: [{ recipient: "bob@example.com", error: "subscription not started" }]
+    });
+    if (encrypted) sendClientEncryptedMail.mockRejectedValueOnce(error);
+    else postJSON.mockRejectedValueOnce(error);
+    await act(() => result.current.sendComposeEmail());
+    expect(result.current.composeError).toContain("Sending outside Krotri unlocks when your subscription starts");
+    expect(result.current.composeError).toContain("Not sent to: bob@example.com");
+    expect(result.current.composeBillingURL).toBe("https://billing.krotri.app/billing");
+    expect(result.current.composeTo.draft).toBe("bob@example.com");
+    expect(result.current.composeSubject).toBe("later");
+    expect(result.current.composeSending).toBe(false);
+  });
+});
+
 describe("scheduled send", () => {
   const sendAt = new Date(Date.now() + 2 * 3_600_000);
 

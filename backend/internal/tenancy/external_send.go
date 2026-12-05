@@ -1,0 +1,179 @@
+package tenancy
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"slices"
+	"strings"
+	"time"
+)
+
+const ExternalRamp = 7 * 24 * time.Hour
+const HostedRecipientLimit = config.HostedRecipientLimit
+
+var ErrMessageRecipientLimit = config.ErrMessageRecipientLimit
+
+// ExternalSend is KyIdentity's KyPost-only, top-level payment entitlement.
+// It is never read from editable quotas or from a sending client's claims.
+type ExternalSend struct {
+	State            string `json:"external_send"`
+	Since            int64  `json:"external_send_since,omitempty"`
+	PerHour          int    `json:"externalSendPerHour,omitempty"`
+	RecipientsPerDay int    `json:"externalRecipientsPerDay,omitempty"`
+}
+
+// ExternalSendError identifies every refused outside recipient. The entire send
+// is refused, so a mixed list is never silently shortened or partly submitted.
+type ExternalSendError struct{ Recipients []string }
+
+func (*ExternalSendError) Error() string {
+	return "Sending outside Krotri unlocks when your subscription starts"
+}
+
+func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
+	if !o.Served(now) || o.External.Since <= 0 || o.External.Since > now.Unix() {
+		return false, false
+	}
+	age := now.Sub(time.Unix(o.External.Since, 0))
+	switch o.External.State {
+	case "ramp":
+		return true, age < ExternalRamp
+	case "plan":
+		return age >= ExternalRamp, false
+	default:
+		return false, false
+	}
+}
+
+// Ceiling is the plan's outside allowance, conservatively defaulted and
+// bounded independently of the Krotri allowance and editable quotas.
+func (e ExternalSend) Ceiling(ramp bool) config.SendQuota {
+	q := config.SendQuota{MessagesPerHour: 10, RecipientsPerDay: 50}
+	if e.PerHour != 0 {
+		q.MessagesPerHour = min(max(e.PerHour, 0), 30)
+	}
+	if e.RecipientsPerDay != 0 {
+		q.RecipientsPerDay = min(max(e.RecipientsPerDay, 0), 200)
+	}
+	if ramp {
+		q.MessagesPerHour = min(q.MessagesPerHour, 10)
+		q.RecipientsPerDay = min(q.RecipientsPerDay, 50)
+	}
+	return q
+}
+
+// SetSendDomains stores only the authenticated suite domain policy. A stale
+// policy grants no cross-cell exemption; established local domains remain local.
+func SetSendDomains(ctx context.Context, db *sql.DB, domains []string, now time.Time) error {
+	raw, err := json.Marshal(domains)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `INSERT INTO send_domains(id, domains_json, polled_at) VALUES(1, ?, ?)
+ ON CONFLICT(id) DO UPDATE SET domains_json=excluded.domains_json, polled_at=excluded.polled_at`, string(raw), now.Unix())
+	return err
+}
+
+// ExternalRecipients classifies exact domains, never suffixes, display names or
+// client-supplied internal flags. Callers pass parsed SMTP envelope addresses.
+func ExternalRecipients(ctx context.Context, db *sql.DB, recipients, localDomains []string, now time.Time) ([]string, error) {
+	var raw string
+	var polled int64
+	err := db.QueryRowContext(ctx, `SELECT domains_json, polled_at FROM send_domains WHERE id=1`).Scan(&raw, &polled)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	var domains []string
+	age := now.Sub(time.Unix(polled, 0))
+	if err == nil && age >= 0 && age <= StaleAfter {
+		if err := json.Unmarshal([]byte(raw), &domains); err != nil {
+			return nil, err
+		}
+	}
+	var external []string
+	for _, recipient := range recipients {
+		at := strings.LastIndexByte(recipient, '@')
+		if at <= 0 {
+			external = append(external, recipient)
+			continue
+		}
+		domain := strings.ToLower(recipient[at+1:])
+		if !slices.Contains(localDomains, domain) && !slices.Contains(domains, domain) {
+			external = append(external, recipient)
+		}
+	}
+	return external, nil
+}
+
+// CheckExternal returns the outside recipients and their current ceiling from
+// the same payment snapshot. Existing org admission remains independent.
+func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localDomains []string, now time.Time) ([]string, config.SendQuota, error) {
+	empty := config.SendQuota{}
+	if g == nil || g.DB == nil {
+		return nil, empty, ErrNotServed
+	}
+	if err := config.CheckRecipientCount(len(recipients), true); err != nil {
+		return nil, empty, err
+	}
+	if g.Now != nil {
+		now = g.Now()
+	}
+	if dbbackend.Postgres() {
+		var unix int64
+		if err := g.DB.QueryRowContext(ctx, `SELECT CAST(extract(epoch FROM clock_timestamp()) AS bigint)`).Scan(&unix); err != nil {
+			return nil, empty, err
+		}
+		now = time.Unix(unix, 0)
+	}
+	external, err := ExternalRecipients(ctx, g.DB, recipients, localDomains, now)
+	if err != nil || len(external) == 0 {
+		return external, empty, err
+	}
+	o, err := LookupOrg(ctx, g.DB, org)
+	if err != nil {
+		return nil, empty, err
+	}
+	allowed, ramp := o.ExternalAllowed(now)
+	ceiling := o.External.Ceiling(ramp)
+	if !allowed || ceiling.MessagesPerHour <= 0 || ceiling.RecipientsPerDay <= 0 {
+		return external, empty, &ExternalSendError{Recipients: external}
+	}
+	return external, ceiling, nil
+}
+
+const pgExternalSendMigration = `ALTER TABLE orgs
+ ADD COLUMN IF NOT EXISTS external_send_revision BIGINT NOT NULL DEFAULT -1,
+ ADD COLUMN IF NOT EXISTS external_send TEXT NOT NULL DEFAULT '',
+ ADD COLUMN IF NOT EXISTS external_send_since BIGINT NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS external_send_per_hour BIGINT NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS external_recipients_per_day BIGINT NOT NULL DEFAULT 0;
+ CREATE TABLE IF NOT EXISTS send_domains(id BIGINT PRIMARY KEY CHECK(id=1), domains_json TEXT NOT NULL, polled_at BIGINT NOT NULL);`
+
+func migrateSQLiteExternalSend(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('orgs') WHERE name='external_send_revision')`).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		if _, err := tx.Exec(`ALTER TABLE orgs ADD COLUMN external_send_revision INTEGER NOT NULL DEFAULT -1;
+ ALTER TABLE orgs ADD COLUMN external_send TEXT NOT NULL DEFAULT '';
+ ALTER TABLE orgs ADD COLUMN external_send_since INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE orgs ADD COLUMN external_send_per_hour INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE orgs ADD COLUMN external_recipients_per_day INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS send_domains(id INTEGER PRIMARY KEY CHECK(id=1), domains_json TEXT NOT NULL, polled_at INTEGER NOT NULL)`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

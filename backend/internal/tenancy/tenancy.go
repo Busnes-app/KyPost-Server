@@ -156,7 +156,7 @@ const pgMemberSendMigration = `ALTER TABLE orgs
  ADD COLUMN IF NOT EXISTS member_send_per_hour BIGINT NOT NULL DEFAULT 0,
  ADD COLUMN IF NOT EXISTS member_recipients_per_day BIGINT NOT NULL DEFAULT 0;`
 
-const pgDDL = pgSchema + pgStorageErasureMigration + pgMemberSendMigration
+const pgDDL = pgSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration
 
 func init() {
 	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgDDL, CreateSQLite: func(path string) error {
@@ -210,6 +210,10 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := migrateSQLiteMemberSend(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := migrateSQLiteExternalSend(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

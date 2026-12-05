@@ -164,6 +164,7 @@ func TestHostedPresealVerdicts(t *testing.T) {
 		{"forged", "forged@outside.test", "move-me", "Projects", false, true, false, 0},
 		{"scanner", "scanner@outside.test", "move-me", "Junk", true, false, false, 0},
 		{"rule-junk", "rule@outside.test", "junk-me", "Junk", false, false, false, 0},
+		{"trial", "trial@outside.test", "plain", "INBOX", false, false, true, 0},
 		{"valid", "valid@outside.test", "plain", "INBOX", false, false, true, 1},
 		{"unsigned-to", "unsigned@outside.test", "plain", "INBOX", false, false, false, 1},
 		{"old-period", "old@outside.test", "plain", "INBOX", false, false, true, 1},
@@ -171,6 +172,16 @@ func TestHostedPresealVerdicts(t *testing.T) {
 		{"suspended", "suspended@outside.test", "plain", "INBOX", false, false, true, 1},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
+			if tc.id == "valid" {
+				old, err := tenancy.LookupOrg(ctx, r.tenancy, receivingOrgA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now()
+				if err := tenancy.ApplyOrg(ctx, r.tenancy, suitedir.Org{ID: receivingOrgA, Status: suitedir.OrgActive, Enabled: true, Revision: old.Revision + 1, HomeRegion: old.HomeRegion}, now, tenancy.ExternalSend{State: "plan", Since: now.Add(-8 * 24 * time.Hour).Unix()}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.id == "other-org" {
 				cfg.OutOfOfficeRemote = false
 				if err := config.Save(configPath, cfg); err != nil {

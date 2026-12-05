@@ -34,8 +34,13 @@ var (
 		if domains == nil {
 			domains = sso.NewNativeDomainStore(p.configDir)
 		}
-		return sso.NativeOutbound{ConfigDir: p.configDir, StateRoot: p.stateDir, SecretDir: config.SecretDir(), Accounts: p.users,
-			Domains: domains, Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log, Safety: p.globalStore}.Queue(ctx, mailboxID, id, job)
+		sender := sso.NativeOutbound{ConfigDir: p.configDir, StateRoot: p.stateDir, SecretDir: config.SecretDir(), Accounts: p.users,
+			Domains: domains, Settings: sso.NewStore(p.configDir), Orgs: p.orgGate, Logger: p.log, SendLedger: p.globalStore, Safety: p.globalStore}
+		a := p.oooAdmitter()
+		if a.Tenancy != nil {
+			sender.Admission = a.Admit
+		}
+		return sender.Queue(ctx, mailboxID, id, job)
 	}
 	// oooAddressOrg is the org of the account owning an active native
 	// address, "" for none or on any read failure.
@@ -364,20 +369,27 @@ func (p *Poller) oooSameOrg(u users.User, sender string) bool {
 	return u.OrgID != "" && oooAddressOrg(p, sender) == u.OrgID
 }
 
-// admitOOO charges the reply through the one send admission every API send
-// path uses (sendadmit: feedback pauses and suppressions, the org being served,
-// the account's quota and its org's ceiling), keyed by the claim so it is
-// never charged twice. It names why the reply may not go, or "".
-func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string, now time.Time, install config.SendQuota) string {
+// Hosted native charges use the immutable outbox ID, including later retries.
+func (p *Poller) oooAdmitter() sendadmit.Admitter {
 	a := sendadmit.Admitter{Store: p.globalStore}
 	if g, ok := p.orgGate.(*tenancy.Gate); ok && g != nil {
 		a.Tenancy, a.StaffOrg = g.DB, g.StaffOrg
+		a.LocalDomains = sso.NewNativeDomainStore(p.configDir).InternalSendDomains()
 	}
+	return a
+}
+
+func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string, now time.Time, install config.SendQuota) string {
+	a := p.oooAdmitter()
+	a.CheckOnly = a.Tenancy != nil && u.NativeMailboxSource != ""
 	_, err := a.Admit(ctx, "ooo-"+key, u, []string{sender}, install, now)
+	var external *tenancy.ExternalSendError
 	var suppressed *state.SuppressedError
 	switch {
 	case err == nil:
 		return ""
+	case errors.As(err, &external):
+		return "external_send_blocked"
 	case errors.Is(err, state.ErrSendPaused):
 		return "send_paused"
 	case errors.As(err, &suppressed):

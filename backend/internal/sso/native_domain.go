@@ -89,6 +89,25 @@ type NativeDomainSet struct {
 	Retired  []string
 }
 
+// InternalSendDomains names established domains served by this cell. Read
+// failures confer no exemption; unknown destinations still need paid authority.
+func (s *NativeDomainStore) InternalSendDomains() []string {
+	if s == nil {
+		return nil
+	}
+	set, err := s.ReadSet()
+	if err != nil {
+		return nil
+	}
+	var domains []string
+	for name, domain := range set.Domains {
+		if domain.Established {
+			domains = append(domains, name)
+		}
+	}
+	return domains
+}
+
 // Known reports a configured or retired domain.
 func (s NativeDomainSet) Known(domain string) bool {
 	_, ok := s.Domains[domain]

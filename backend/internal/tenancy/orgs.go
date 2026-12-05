@@ -51,6 +51,7 @@ type Org struct {
 	HomeRegion             string
 	MemberSendPerHour      int
 	MemberRecipientsPerDay int
+	External               ExternalSend
 }
 
 // MemberSendCeiling uses the feed's top-level entitlements, not editable quotas_json.
@@ -106,15 +107,17 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 		return Org{}, ErrOrgMismatch
 	}
 	var (
-		o              Org
-		enabled        int64
-		quotas         string
-		polled         int64
-		memberRevision int64
+		o                Org
+		enabled          int64
+		quotas           string
+		polled           int64
+		memberRevision   int64
+		externalRevision int64
 	)
 	err := db.QueryRowContext(ctx, `SELECT status, revision, enabled, quotas_json, polled_at, home_region,
-	 member_send_revision, member_send_per_hour, member_recipients_per_day FROM orgs WHERE id = ?`, org).
-		Scan(&o.Status, &o.Revision, &enabled, &quotas, &polled, &o.HomeRegion, &memberRevision, &o.MemberSendPerHour, &o.MemberRecipientsPerDay)
+	 member_send_revision, member_send_per_hour, member_recipients_per_day,
+ external_send_revision, external_send, external_send_since, external_send_per_hour, external_recipients_per_day FROM orgs WHERE id = ?`, org).
+		Scan(&o.Status, &o.Revision, &enabled, &quotas, &polled, &o.HomeRegion, &memberRevision, &o.MemberSendPerHour, &o.MemberRecipientsPerDay, &externalRevision, &o.External.State, &o.External.Since, &o.External.PerHour, &o.External.RecipientsPerDay)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Org{}, nil
 	}
@@ -124,6 +127,9 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 	o.Known, o.Enabled, o.PolledAt, o.Quotas = true, enabled == 1, time.Unix(polled, 0), parseQuotas(quotas)
 	if memberRevision != o.Revision {
 		o.MemberSendPerHour, o.MemberRecipientsPerDay = 0, 0
+	}
+	if externalRevision != o.Revision {
+		o.External = ExternalSend{}
 	}
 	return o, nil
 }
@@ -163,7 +169,7 @@ func parseQuotas(raw string) Quotas {
 func OrgCursor(ctx context.Context, db *sql.DB) (int64, error) {
 	var top sql.NullInt64
 	var needsSeed bool
-	if err := db.QueryRowContext(ctx, `SELECT MAX(revision), EXISTS(SELECT 1 FROM orgs WHERE member_send_revision = -1)
+	if err := db.QueryRowContext(ctx, `SELECT MAX(revision), EXISTS(SELECT 1 FROM orgs WHERE member_send_revision = -1 OR external_send_revision = -1)
 	 FROM (SELECT revision FROM orgs UNION ALL SELECT revision FROM foreign_orgs) AS listed`).Scan(&top, &needsSeed); err != nil {
 		return 0, err
 	}
@@ -190,7 +196,11 @@ func ValidOrg(o suitedir.Org) error {
 // ApplyOrg writes one listed org of this deployment's cells (K "one transaction per org").
 // A lower revision than the cached one is stale and changes nothing, and deleted is
 // terminal (T "Account holder guard"). An entry that is not canonical is refused.
-func ApplyOrg(ctx context.Context, db *sql.DB, o suitedir.Org, now time.Time) error {
+func ApplyOrg(ctx context.Context, db *sql.DB, o suitedir.Org, now time.Time, payment ...ExternalSend) error {
+	var external ExternalSend
+	if len(payment) == 1 {
+		external = payment[0]
+	}
 	if err := ValidOrg(o); err != nil {
 		return err
 	}
@@ -214,13 +224,17 @@ func ApplyOrg(ctx context.Context, db *sql.DB, o suitedir.Org, now time.Time) er
 		quotas = "{}"
 	}
 	_, err := db.ExecContext(ctx, `INSERT INTO orgs(id, status, revision, enabled, quotas_json, polled_at, home_region,
- member_send_revision, member_send_per_hour, member_recipients_per_day) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ member_send_revision, member_send_per_hour, member_recipients_per_day,
+ external_send_revision, external_send, external_send_since, external_send_per_hour, external_recipients_per_day) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET status = excluded.status, revision = excluded.revision, enabled = excluded.enabled,
  quotas_json = excluded.quotas_json, polled_at = excluded.polled_at, home_region = excluded.home_region,
  member_send_revision = excluded.member_send_revision, member_send_per_hour = excluded.member_send_per_hour,
- member_recipients_per_day = excluded.member_recipients_per_day
+ member_recipients_per_day = excluded.member_recipients_per_day,
+ external_send_revision = excluded.external_send_revision, external_send = excluded.external_send,
+ external_send_since = excluded.external_send_since,
+ external_send_per_hour = excluded.external_send_per_hour, external_recipients_per_day = excluded.external_recipients_per_day
 WHERE excluded.revision >= orgs.revision AND orgs.status <> 'deleted'`,
-		o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion, o.Revision, o.MemberSendPerHour, o.MemberRecipientsPerDay)
+		o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion, o.Revision, o.MemberSendPerHour, o.MemberRecipientsPerDay, o.Revision, external.State, external.Since, external.PerHour, external.RecipientsPerDay)
 	return err
 }
 
@@ -254,8 +268,9 @@ func Foreign(ctx context.Context, db *sql.DB, org string) (bool, error) {
 func MarkPolled(ctx context.Context, db *sql.DB, now time.Time) error {
 	// A completed snapshot needs no replay for old rows the feed did not list.
 	_, err := db.ExecContext(ctx, `UPDATE orgs SET polled_at = CASE WHEN polled_at < ?1 THEN ?1 ELSE polled_at END,
-	 member_send_revision = CASE WHEN member_send_revision = -1 THEN -2 ELSE member_send_revision END
-	 WHERE polled_at < ?1 OR member_send_revision = -1`, now.Unix())
+	 member_send_revision = CASE WHEN member_send_revision = -1 THEN -2 ELSE member_send_revision END,
+ external_send_revision = CASE WHEN external_send_revision = -1 THEN -2 ELSE external_send_revision END
+	 WHERE polled_at < ?1 OR member_send_revision = -1 OR external_send_revision = -1`, now.Unix())
 	return err
 }
 

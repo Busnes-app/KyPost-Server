@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -10,12 +11,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/ky-primitives/recoverykey"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 func TestRestoreCLIUsesCustodianSharesAndRefusesOverwrite(t *testing.T) {
@@ -198,7 +202,31 @@ func TestRestoreCLIFencesTheOrgCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, _, err := recoveryclient.Seal(recoveryclient.Payload{ServiceName: backup.AppName, AppVersion: "test", Files: []recoveryclient.File{{Path: "state/" + tenancy.File, Data: raw, Mode: 0600}}}, recoveryclient.RecoveryKey{Public: key.Public(), Threshold: 2, TotalShares: 3})
+	root, err := state.New(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.RecordTenancy(config.TenancyMulti, org); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rootSnapshot, err := os.ReadFile(filepath.Join(src, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err = state.New(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := root.SpendExternalCell(context.Background(), "after-backup", 500, 500, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sealed, _, err := recoveryclient.Seal(recoveryclient.Payload{ServiceName: backup.AppName, AppVersion: "test", Files: []recoveryclient.File{{Path: "state/" + tenancy.File, Data: raw, Mode: 0600}, {Path: "state/state.db", Data: rootSnapshot, Mode: 0600}}}, recoveryclient.RecoveryKey{Public: key.Public(), Threshold: 2, TotalShares: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,6 +236,17 @@ func TestRestoreCLIFencesTheOrgCache(t *testing.T) {
 	}
 	if err := runRestore([]string{path, target}, strings.NewReader(shares[0].String()+"\n"+shares[1].String()+"\n"), io.Discard); err != nil {
 		t.Fatal(err)
+	}
+	restoredRoot, err := state.New(filepath.Join(target, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredRoot.Close()
+	if _, err := restoredRoot.SpendExternalCell(context.Background(), "after-restore", 1, 1000, time.Now()); !errors.Is(err, state.ErrExternalCellBudget) {
+		t.Fatalf("restored older counters permitted outside sending, even after raising the cap: %v", err)
+	}
+	if usage, err := restoredRoot.ExternalCellUsage(context.Background(), 1000, time.Now()); err != nil || usage.Available {
+		t.Fatal("restore fence was not visible in budget status", usage, err)
 	}
 	restored, err := sql.Open("sqlite", "file:"+filepath.Join(target, "state", tenancy.File)+"?mode=ro")
 	if err != nil {

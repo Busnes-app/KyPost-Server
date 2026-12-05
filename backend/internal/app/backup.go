@@ -215,6 +215,9 @@ func runRestore(rest []string, stdin io.Reader, stdout io.Writer) error {
 	if err := state.FenceRestoredScheduledSends(filepath.Join(staging, "state")); err != nil {
 		return fmt.Errorf("cannot return restored scheduled mail to Drafts; preserve private staging %s for inspection: %w", stage, err)
 	}
+	if err := state.FenceRestoredExternalCellBudget(filepath.Join(staging, "state")); err != nil {
+		return fmt.Errorf("cannot fence restored outside sending counters; preserve private staging %s for inspection: %w", stage, err)
+	}
 	if err := state.FenceRestoredAgentTokens(filepath.Join(staging, "state")); err != nil {
 		return fmt.Errorf("cannot revoke restored AI agent tokens; preserve private staging %s for inspection: %w", stage, err)
 	}

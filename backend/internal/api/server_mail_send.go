@@ -11,11 +11,13 @@ import (
 	"io"
 	"net/http"
 	"net/mail"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -27,7 +29,7 @@ import (
 
 // maxRecipientsPerSend bounds one outbound message's recipient count, well
 // above any real send and far below what the 25 MiB body could carry.
-const maxRecipientsPerSend = 500
+const maxRecipientsPerSend = config.SingleRecipientLimit
 
 // countRecipients counts comma-separated entries without allocating a parsed
 // list, so an oversized request is refused before any per-address work.
@@ -69,7 +71,11 @@ func parseRecipientList(raw string) ([]string, error) {
 // decodeMailRequest decodes and validates the shared to/cc/bcc/subject/body/
 // mode/attachments JSON body used by both the send and draft-save endpoints.
 // On error it returns the client-facing error message alongside the error.
-func decodeMailRequest(r *http.Request) (mailRequest, string, error) {
+func decodeMailRequest(r *http.Request, limits ...int) (mailRequest, string, error) {
+	limit := maxRecipientsPerSend
+	if len(limits) == 1 {
+		limit = limits[0]
+	}
 	var raw struct {
 		To          string `json:"to"`
 		CC          string `json:"cc"`
@@ -143,8 +149,8 @@ func decodeMailRequest(r *http.Request) (mailRequest, string, error) {
 	// file per address, so an unbounded list made one 25 MiB request into hours
 	// of uninterruptible O(addresses x contacts) work that a client disconnect
 	// could not stop.
-	if n := countRecipients(raw.To, raw.CC, raw.BCC); n > maxRecipientsPerSend {
-		return mailRequest{}, "too many recipients", fmt.Errorf("too many recipients: %d (limit %d)", n, maxRecipientsPerSend)
+	if n := countRecipients(raw.To, raw.CC, raw.BCC); n > limit {
+		return mailRequest{}, "too many recipients", fmt.Errorf("too many recipients: %d (limit %d)", n, limit)
 	}
 
 	toList, err := parseRecipientList(raw.To)
@@ -582,9 +588,12 @@ func (s *Server) replyThreadingFor(w http.ResponseWriter, r *http.Request, refer
 }
 
 func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
-	req, errMsg, err := decodeMailRequest(r)
+	req, errMsg, err := decodeMailRequest(r, s.recipientLimit())
 	if err != nil {
 		http.Error(w, errMsg, http.StatusBadRequest)
+		return
+	}
+	if !s.preflightHostedRecipients(w, r, slices.Concat(req.To, req.CC, req.BCC)) {
 		return
 	}
 	// Send only: drafts ignore calendarReply.

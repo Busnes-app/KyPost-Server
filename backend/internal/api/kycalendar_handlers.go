@@ -25,6 +25,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -237,7 +238,7 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 	}
 
 	// Keyed by the event ID, so a retry of a lost answer is charged once.
-	wait, err := s.chargeSend(ctx, "kycalendar:"+u.ID+":"+eventID, u.ID, recipients, time.Now())
+	wait, err := s.chargeSend(ctx, "kycalendar:"+u.ID+":"+eventID, u.ID, recipients, time.Now(), true)
 	switch {
 	case errors.Is(err, state.ErrSendQuota):
 		f := refuse(http.StatusTooManyRequests, "rate_limited", "the user's sending quota is reached")
@@ -323,6 +324,28 @@ func (s *Server) sendNativeITIP(ctx context.Context, feature string, u users.Use
 	}
 	sender := s.nativeOutbound()
 	first, sendErr := sender.Send(ctx, mailboxID, id, job)
+	if first.Queued {
+		f := refuse(http.StatusAccepted, "queued", "queued until outside sending capacity is available; delivery will retry automatically")
+		f.keep = true
+		return f
+	}
+	var admission *state.SendAdmissionError
+	if errors.As(sendErr, &admission) {
+		switch {
+		case errors.Is(sendErr, state.ErrSendQuota):
+			f := refuse(http.StatusTooManyRequests, "rate_limited", "the user's sending quota is reached")
+			f.retryAfter = max(1, int(admission.Wait.Seconds()))
+			return f
+		case errors.Is(sendErr, state.ErrSendTooLarge), errors.Is(sendErr, config.ErrMessageRecipientLimit):
+			return refuse(http.StatusUnprocessableEntity, "too_many_recipients", sendErr.Error())
+		case errors.Is(sendErr, state.ErrSendPaused):
+			return refuse(http.StatusForbidden, "send_paused", "the user's sending is paused for review")
+		case errors.As(sendErr, new(*state.SuppressedError)):
+			return refuse(http.StatusUnprocessableEntity, "suppressed", "a recipient is on the user's suppression list")
+		default:
+			return errUnavailable
+		}
+	}
 	// Direct mode: one delivery per recipient; workers finish any left over.
 	for seq := 1; first.Independent && seq < first.Deliveries && ctx.Err() == nil; seq++ {
 		_, _ = sender.Submit(ctx, mailboxID, id, seq)
@@ -361,6 +384,11 @@ func (s *Server) sendNativeITIP(ctx context.Context, feature string, u users.Use
 // nativeRefusedBeforeQueue reports an authority refusal, which the outbox
 // returns only before it stores the job.
 func nativeRefusedBeforeQueue(err error) bool {
+	var external *tenancy.ExternalSendError
+	var admission *state.SendAdmissionError
+	if errors.As(err, &admission) || errors.As(err, &external) || errors.Is(err, tenancy.ErrMessageRecipientLimit) {
+		return true
+	}
 	for _, target := range []error{sso.ErrNativeProvisioning, sso.ErrNativeOutboundStale, sso.ErrNativeDomain, sso.ErrNativeRestoreHold, mailmsg.ErrDomainRelay} {
 		if errors.Is(err, target) {
 			return true

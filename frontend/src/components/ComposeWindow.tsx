@@ -18,7 +18,7 @@ import { DRIVE_NAME } from "../brand";
 /** The compose dialog. All state lives in useCompose, which App owns so pages can open it. */
 export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { compose: Compose; mailboxes: UserMailbox[]; calendarOrigin?: string }) {
   const {
-    composeOpen, composeSending, composeSavingDraft, composeError, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
+    composeOpen, composeSending, composeSavingDraft, composeError, composeBillingURL, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
@@ -77,7 +77,9 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
               <p className="compose-pgp-warning">{composeRecipientKeyWarning}</p>
             ) : null}
 
-            {composeError ? <p className="notice notice-error" style={{ margin: 0 }}>{composeError}</p> : null}
+            {composeError ? <p className="notice notice-error" role="alert" style={{ margin: 0 }}>
+              {composeError}{composeBillingURL ? <> <a href={composeBillingURL} target="_blank" rel="noopener noreferrer">Open billing</a></> : null}
+            </p> : null}
             <PgpUnlockDialog
               open={composeUnlockOpen}
               reason={composeSnapshotPending.current ? "to restore your unsent draft" : "to sign and encrypt this message"}

@@ -4,6 +4,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   outboundFilesRefusal,
   mailSendErrorMessage,
+  externalSendRefusal,
   combineWarnings,
   deliverSealedPickupLinks,
   formatBytes,
@@ -177,6 +178,19 @@ describe("keyChangedRecipientsFrom409", () => {
   });
 });
 
+
+describe("externalSendRefusal", () => {
+  it("uses per-recipient text and only the fixed HTTPS billing portals", () => {
+    const body = { code: "external_send_blocked", error: "Subscription not started", billingUrl: "https://billing.staging.krotri.app/billing", recipientErrors: [{ recipient: "outside@example.com" }] };
+    const refusal = externalSendRefusal(new HttpError("403", 403, body));
+    expect(refusal?.message).toContain("outside@example.com");
+    expect(refusal?.billingURL).toBe(body.billingUrl);
+    for (const billingUrl of ["javascript:alert(1)", "https://billing.krotri.app.evil.test/billing", "https://billing.krotri.app/billing?return=evil", "/billing"]) {
+      expect(externalSendRefusal(new HttpError("403", 403, { ...body, billingUrl }))?.billingURL).toBe("");
+    }
+    expect(externalSendRefusal(new HttpError("502", 502, body))).toBeNull();
+  });
+});
 
 describe("mailSendErrorMessage", () => {
   it("shows the recipient correction without an HTTP status prefix", () => {

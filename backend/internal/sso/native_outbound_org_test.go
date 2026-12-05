@@ -12,6 +12,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/sendadmit"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -39,17 +41,30 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cache.Close()
+	ledger, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	sender.SendLedger = ledger
+	a := sendadmit.Admitter{Store: ledger, Tenancy: cache, LocalDomains: []string{"example.test"}}
+	sender.Admission = a.Admit
 	apply := func(status string, rev int64) {
 		if err := tenancy.ApplyOrg(ctx, cache, suitedir.Org{ID: heldOrg, Status: status, Revision: rev, Enabled: true, Quotas: json.RawMessage(`{}`)}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
+	apply("active", 0)
+	sender.Orgs = &tenancy.Gate{DB: cache}
 	job := heldJob(u)
 	id, err := fsutil.NewUUIDv4()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = sender.Queue(ctx, u.ID, id, job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.Exec(`DELETE FROM orgs`); err != nil {
 		t.Fatal(err)
 	}
 	queued := func(when string) {
@@ -93,6 +108,31 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	statuses, _, err := sender.Status(ctx, u.ID, id)
 	if err != nil || len(statuses) != 1 || statuses[0].Attempts != 1 {
 		t.Fatalf("resumed send was not attempted: %+v %v", statuses, err)
+	}
+	// Every retry rechecks payment independently of the original quota charge.
+	externalJob := heldJob(u)
+	externalJob.Deliveries[0].Recipients = []string{"outside@elsewhere.test"}
+	externalID, err := fsutil.NewUUIDv4()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.Queue(ctx, u.ID, externalID, externalJob); err == nil {
+		t.Fatal("trial queued outside mail")
+	}
+	now := time.Now()
+	if err := tenancy.ApplyOrg(ctx, cache, suitedir.Org{ID: heldOrg, Status: "active", Enabled: true, Revision: 4}, now, tenancy.ExternalSend{State: "ramp", Since: now.Add(-time.Hour).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.Queue(ctx, u.ID, externalID, externalJob); err != nil {
+		t.Fatal(err)
+	}
+	apply("active", 5) // A missing grant on a later revision revokes outside sending.
+	if _, err := sender.Submit(ctx, u.ID, externalID, 0); !errors.Is(err, ErrNativeOutboundHeld) {
+		t.Fatalf("revoked queued external send: %v", err)
+	}
+	statuses, _, err = sender.Status(ctx, u.ID, externalID)
+	if err != nil || len(statuses) != 1 || statuses[0].Attempts != 0 {
+		t.Fatal("payment refusal claimed delivery", statuses, err)
 	}
 }
 
