@@ -20,6 +20,7 @@ type OutboundScanConfig struct {
 
 func OutboundScanning() (OutboundScanConfig, error) {
 	c := OutboundScanConfig{Enabled: HostedBuild, RejectScore: 15, Strikes: 3, Timeout: 10 * time.Second}
+	disabled := false
 	if raw := strings.TrimSpace(os.Getenv("KYPOST_OUTBOUND_SCAN")); raw != "" {
 		on, err := EnvBool("KYPOST_OUTBOUND_SCAN")
 		if err != nil {
@@ -29,10 +30,11 @@ func OutboundScanning() (OutboundScanConfig, error) {
 			return c, errors.New("hosted builds require KYPOST_OUTBOUND_SCAN=true")
 		}
 		c.Enabled = on
+		disabled = !on
 	}
 	c.Rspamd = strings.TrimSpace(os.Getenv("KYPOST_OUTBOUND_RSPAMD_URL"))
 	if c.Rspamd != "" {
-		if strings.TrimSpace(os.Getenv("KYPOST_OUTBOUND_SCAN")) == "false" {
+		if disabled {
 			return c, errors.New("KYPOST_OUTBOUND_SCAN=false conflicts with KYPOST_OUTBOUND_RSPAMD_URL; remove it to disable self-hosted scanning")
 		}
 		c.Enabled = true
