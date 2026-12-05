@@ -41,6 +41,8 @@ To run just the real mail-reader regression and capture both lock states: `KYPOS
 
 - `pqc-upgrade.spec.mjs` creates a disposable ordinary user through the real admin API, saves loopback mail configuration, generates v4 and completes the recovery-first P4 UI upgrade. It requires v4 retention, both v2 active certificates and browser-only readiness, and captures matching before/after light 1280px views with recovery secrets masked. It also checks the compose warning for a classical-only contact. It never tests production credentials or contacts a production relay.
 
+- `legal-footer.spec.mjs` verifies the actual built Ky or Krotri artifact (`KY_BRAND=krotri` must match the build): sign-in, Inbox and encryption first-run, both project themes and widths, plus 320px at 200% text size. It checks exact `textContent`, build-only links with safe new-tab attributes, bottom placement, no clipping and unbroken U+00A0 phrases. `SHOTS_DIR` receives before/after views; `FOOTER_BEFORE=1` is capture-only for the pre-change artifact.
+
 ## Child DOX Index
 
 None.

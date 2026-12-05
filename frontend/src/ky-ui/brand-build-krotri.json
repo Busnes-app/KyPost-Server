@@ -1,8 +1,12 @@
 {
   "suite": "Krotri",
+  "legal": {
+    "eula": "https://krotri.com/eula.html",
+    "privacy": "https://krotri.com/privacy.html"
+  },
   "defaultTheme": "heather-pair",
   "strings": {
-    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
+    "operatorLine": "Krotri is operated by busnes.app LLC. Built on Ky Technologies.",
     "technologyLine": "Built on Ky Technologies.",
     "encryptedMailSubject": "[Encrypted] Email sent by Krotri Mail"
   },
