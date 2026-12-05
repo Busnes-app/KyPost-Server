@@ -173,6 +173,12 @@ func TestNativeOutboundAPIProcess(t *testing.T) {
 			if refused.Code != 422 || !strings.Contains(refused.Body.String(), "too many recipients") {
 				t.Fatalf("hosted PGP batch cap: %d %s", refused.Code, refused.Body)
 			}
+			// A message larger than the whole cell budget is refused, never queued forever.
+			t.Setenv(config.ExternalCellRecipientsPerDay.Key, "1")
+			if huge := request("POST", path, body); huge.Code != 422 || !strings.Contains(huge.Body.String(), "fewer outside recipients") {
+				t.Fatalf("oversized cell delivery: %d %s", huge.Code, huge.Body)
+			}
+			t.Setenv(config.ExternalCellRecipientsPerDay.Key, "2")
 			if _, err := s.globalStore.SpendExternalCell(ctx, "old-cell-send", 2, 2, now); err != nil {
 				t.Fatal(err)
 			}

@@ -63,7 +63,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 			s.writeSendRefusal(w, u.ID, admission.Wait, admission.Cause)
 			return
 		}
-		if errors.Is(sendErr, tenancy.ErrMessageRecipientLimit) {
+		if errors.Is(sendErr, tenancy.ErrMessageRecipientLimit) || errors.Is(sendErr, state.ErrExternalCellTooLarge) {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": sendErr.Error()})
 			return
 		}

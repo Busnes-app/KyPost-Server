@@ -14,6 +14,9 @@ import (
 // Dedicated egress per cell or a shared gateway ledger is required for that claim.
 var ErrExternalCellBudget = errors.New("outside sending budget is full; the message stays queued and will be retried")
 
+// ErrExternalCellTooLarge refuses a message that could never fit the cell budget.
+var ErrExternalCellTooLarge = errors.New("this message has more outside recipients than the cell's daily outside sending budget; send it to fewer outside recipients")
+
 type ExternalCellBudget struct {
 	Scope     string `json:"scope"`
 	Limit     int    `json:"limit"`

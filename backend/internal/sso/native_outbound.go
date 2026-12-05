@@ -368,8 +368,19 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	if s.Now != nil {
 		now = s.Now()
 	}
-	_, _, err := gate.CheckExternal(ctx, org, recipients, s.Domains.InternalSendDomains(), now)
-	return err
+	external, _, err := gate.CheckExternal(ctx, org, recipients, s.Domains.InternalSendDomains(), now)
+	if err != nil || len(external) == 0 {
+		return err
+	}
+	// More outside recipients than the whole cell budget could never be released.
+	limit, err := config.ExternalCellRecipientsPerDay.Get()
+	if err != nil {
+		return err
+	}
+	if len(external) > limit {
+		return state.ErrExternalCellTooLarge
+	}
+	return nil
 }
 
 // Every hosted retry re-admits the entire immutable message. An expired quota
