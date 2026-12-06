@@ -233,8 +233,10 @@ jobs:
           RACE: ${{ matrix.race }}
         run: |
           set -euo pipefail
-          # Keep compiled test binaries on disk (GOTMPDIR) and put ephemeral
-          # t.TempDir() stores on tmpfs when /dev/shm has headroom.
+          # Put ephemeral t.TempDir() stores and Go build work on tmpfs when /dev/shm has
+          # >= 2 GiB free (well above the ~300 MiB per-leg -race test binary footprint),
+          # otherwise /tmp/k. Both paths stay short for Linux's 107-byte Unix socket sun_path
+          # limit; leave GOTMPDIR unset so Go 1.26 does not override TMPDIR for t.TempDir().
           if [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
             export TMPDIR=/dev/shm/k
           else
