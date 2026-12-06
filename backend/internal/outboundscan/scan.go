@@ -270,14 +270,16 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 	default:
 		return ErrFiles
 	}
-	typ, params, err := "text/plain", map[string]string{}, error(nil)
+	typ, params := "text/plain", map[string]string{}
 	if raw := h.Get("Content-Type"); raw != "" {
+		var err error
 		if typ, params, err = mime.ParseMediaType(raw); err != nil {
 			return ErrMetadata
 		}
 	}
 	disposition, details := "", map[string]string{}
 	if raw := h.Get("Content-Disposition"); raw != "" {
+		var err error
 		if disposition, details, err = mime.ParseMediaType(raw); err != nil {
 			return ErrFiles
 		}

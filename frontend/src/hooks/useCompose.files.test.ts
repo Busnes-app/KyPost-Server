@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import { createElement } from "react";
-import { HttpError } from "../api/client";
 import { ComposeWindow } from "../components/ComposeWindow";
 
 // Links only: files never reach an encryptor or the server for outside recipients.
