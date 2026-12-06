@@ -519,7 +519,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		serverBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("SERVER_BASE_URL")), "/"),
 		orgBlocksPortal:          orgBlocksPortalURL(strings.TrimSpace(os.Getenv("KYPOST_ORG_BLOCKS_PORTAL_URL"))),
 		orgBlockBootFloor:        time.Now().Unix(),
-		nativePushDispatcher:     processor.NewNativePushDispatcher(logger, cfg.Notifications.PublicKey, cfg.Notifications.PrivateKeyPath),
+		nativePushDispatcher:     processor.NewNativePushDispatcher(logger, cfg.Notifications.PublicKey, cfg.Notifications.PrivateKeyPath, globalStore),
 		pickupStore:              pgpmail.NewPickupStore(filepath.Join(stateDir, "pickup"), pickupStoreKeyPath),
 		userStores:               map[string]*state.Store{},
 		userContacts:             map[string]*contacts.Store{},

@@ -184,7 +184,8 @@ type userCtx struct {
 	// kycalSub and kycalIssuer name the user to KyCalendar; empty when
 	// invitations are not forwarded for them (kyCalendarIdentity).
 	kycalSub, kycalIssuer string
-	// kycalOrg is the account's org_id, sent on KyCalendar bodies; empty in single mode.
+	// kycalOrg is the account's org_id, sent on KyCalendar bodies and charged by the direct
+	// FCM per-org push limit; empty in single mode.
 	kycalOrg string
 	// ooo is the user's out-of-office reply; zero for an extra mailbox.
 	ooo config.OutOfOffice
@@ -218,7 +219,7 @@ func New(cfg config.Config, log *logging.Logger, globalStore *state.Store, users
 		health:               healthSvc,
 		classifier:           classifierClient,
 		redaction:            re,
-		nativePushDispatcher: NewNativePushDispatcher(log, cfg.Notifications.PublicKey, cfg.Notifications.PrivateKeyPath),
+		nativePushDispatcher: NewNativePushDispatcher(log, cfg.Notifications.PublicKey, cfg.Notifications.PrivateKeyPath, globalStore),
 		wkdStore:             wkdStore,
 		stateDir:             stateDir,
 		configDir:            configDir,
@@ -2011,7 +2012,7 @@ func (p *Poller) maybeSendNativePushNotification(uc userCtx, msg imapadapter.Mes
 	// title/body are duplicated into data so a mobile client that renders its
 	// own notification from the data payload shows the sender and subject
 	// instead of a generic fallback.
-	notification := NativePushMessage{Title: title, Body: body, Data: data}
+	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg}
 
 	outcome, err := SendNativePush(p.lifetimeCtx(), p.nativePushDispatcher, p.health, uc.primaryStore(), notification, func(device state.NativeDevice, platform string, sendErr error) {
 		// This fires only after sendWithRetry has spent its attempts — transient

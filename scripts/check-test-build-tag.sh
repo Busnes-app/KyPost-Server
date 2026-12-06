@@ -64,6 +64,7 @@ go vet -tags kyhosted ./...
 go test -count=1 -tags kyhosted ./internal/config/ ./internal/tenancy/
 go test -count=1 -tags kyhosted -run '^(TestSSOSettingsStore|TestValidateIssuerURL)$' ./internal/sso/
 go test -count=1 -tags kyhosted -run '^TestHostedBuild' ./internal/app/
+go test -count=1 -tags kyhosted -run '^TestPushConfig$' ./internal/processor/
 if out=$(go build -tags "$tag",kyhosted ./internal/config/ 2>&1); then
   echo "::error::kye2e and kyhosted together compiled; they must not" >&2; exit 1
 fi

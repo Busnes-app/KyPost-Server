@@ -307,10 +307,18 @@ func (s *Server) dispatchPushChallenge(userID, challengeID string, ctx loginCont
 		}
 	}
 
+	// The org is charged by the direct FCM per-org limit; an account that cannot be read is
+	// not sent to, so a multi-tenant push never escapes its org's limit.
+	u, err := s.users.Get(userID)
+	if err != nil {
+		s.logger.Error("push mfa: read account failed", "user_id", userID, "error", err.Error())
+		return
+	}
 	message := processor.NativePushMessage{
 		Title: "Approve sign-in",
 		Body:  "Tap to approve or deny a sign-in to your account.",
 		Data:  data,
+		Org:   u.OrgID,
 	}
 	_, err = processor.SendNativePushToDevices(context.Background(), s.nativePushDispatcher, s.health, store, filteredDevices, message,
 		func(device state.NativeDevice, platform string, sendErr error) {

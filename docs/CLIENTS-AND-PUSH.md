@@ -83,7 +83,7 @@ Native registration behavior:
 
 Firebase credential guidance:
 
-- The backend never holds Firebase credentials. It never reads `google-services.json`.
+- A self-hosted backend never holds Firebase credentials. It never reads `google-services.json`. The one exception is [direct FCM](#direct-fcm-hosted), which the hosted install uses.
 - A central **push relay** (a Cloudflare Worker) delivers native push. The relay holds the one Firebase service account that the published mobile app is built against. This lets anyone run their own server with the same app, with no Firebase account and no recompile.
 - `google-services.json` belongs in the mobile project, usually at `app/google-services.json` in the Android app module. Never commit it.
 
@@ -120,3 +120,41 @@ Two things are worth knowing before you rely on it:
 Self-hosters need no Firebase account and no Apple Developer account. You never recompile the app.
 
 Relay operators deploy both Workers and can still mint keys by hand. See [`worker/README.md`](../worker/README.md) and [`worker-apns/README.md`](../worker-apns/README.md) for setup, secrets, and key management.
+
+## Direct FCM (hosted)
+
+The hosted install sends Android pushes to Firebase itself, so push never goes
+through Cloudflare. A self-hosted server can do the same, but needs a service
+account in the Firebase project the app is built against.
+
+- Set `KYPOST_FCM_SERVICE_ACCOUNT_FILE` to a Firebase service-account key file
+  (JSON). Give the account the Firebase Cloud Messaging role only. The file must
+  be a regular file, at most 16 KiB, readable only by its owner or group and
+  writable only by its owner (a Kubernetes Secret mounted 0400 or 0440 works).
+  The key must be RSA of at least 2048 bits.
+- `PUSH_RELAY_URL` must then be empty: the server refuses to start with both.
+  iPhone and Mac pushes still go through `APNS_RELAY_URL` when it is set.
+- The server sends what the relay sends: a data-only, high-priority FCM v1
+  message with the same `data`. Each replica signs an RS256 token request with
+  the messaging scope only and caches the access token until five minutes before
+  it expires. A `404 UNREGISTERED` from FCM removes the device, as the relay's
+  `410` does.
+- Direct sends are limited, as the relay limits them: **300 per org per hour**
+  and **20,000 per install per day**, counted in the shared state database
+  across every replica. A push over a limit is skipped and logged without its
+  token; the mail still syncs and App Pull still works.
+- Errors and logs carry an HTTP status and Google's error code, never a token,
+  the key or a response body.
+
+**The hosted build** (`-tags kyhosted`) refuses to start with `PUSH_RELAY_URL` or
+`APNS_RELAY_URL` set. Hosted push is direct FCM, or nothing.
+
+### Browser push on several replicas
+
+Browser (Web Push) notifications are signed with one VAPID key for the whole
+install, `notifications-vapid-private.pem` in `SECRET_DIR`. A multi-tenant or
+table-mode install never creates it: startup refuses until the file is
+provisioned, and every replica must mount the same file (from a Kubernetes
+Secret, for example). Each replica derives the public key from it, so a browser
+that subscribed through one replica is reached from any other. A single-tenant
+install creates the key on first start, as before.
