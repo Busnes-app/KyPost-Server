@@ -51,3 +51,26 @@ func TestHostedBuildRefusesKyWebApp(t *testing.T) {
 		}
 	}
 }
+
+// A hosted server mode refuses a push relay before any store opens: hosted push is direct
+// FCM or none. With both relays empty it goes on to the next check (here the bad flag).
+func TestHostedBuildRefusesPushRelays(t *testing.T) {
+	for _, k := range []string{"CONFIG_DIR", "STATE_DIR", "SECRET_DIR", "FRONTEND_DIR"} {
+		t.Setenv(k, t.TempDir())
+	}
+	t.Setenv("KYPOST_TENANCY", "multi")
+	if err := os.WriteFile(os.Getenv("FRONTEND_DIR")+"/index.html", []byte("<title>Krotri Mail</title>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const refusal = "this is a hosted build: push never goes through a relay"
+	for _, c := range []struct{ relay, apns string }{{"https://fcm.relay.kypost.busnes.app", ""}, {"", "https://apn.relay.kypost.busnes.app"}, {"", ""}} {
+		t.Setenv("PUSH_RELAY_URL", c.relay)
+		t.Setenv("APNS_RELAY_URL", c.apns)
+		for _, args := range [][]string{{"-no-such-flag"}, {"--mode", "daemon", "-no-such-flag"}} {
+			err := Run(args)
+			if got := err != nil && strings.Contains(err.Error(), refusal); got != (c.relay != "" || c.apns != "") {
+				t.Errorf("%+v %q: %v", c, args, err)
+			}
+		}
+	}
+}

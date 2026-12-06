@@ -1,10 +1,13 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 )
 
 // run-4 hardening note 7: the VAPID private key was written to CONFIG_DIR while
@@ -92,5 +95,39 @@ func TestVAPIDKeyIsStableAcrossCalls(t *testing.T) {
 	}
 	if first.Notifications.PublicKey != second.Notifications.PublicKey {
 		t.Fatal("the VAPID identity changed between calls")
+	}
+}
+
+// Browser push on several replicas (docs/CLIENTS-AND-PUSH.md): with SECRET_DIR provisioned, as
+// table mode marks it, a missing VAPID key is refused rather than created per replica, and two
+// replicas with their own config dirs mounting one provisioned key sign as one identity.
+func TestProvisionedVAPIDKeyIsSharedAcrossReplicas(t *testing.T) {
+	secretDir := t.TempDir()
+	release := cryptutil.ProvisionKeys(secretDir)
+	defer func() { release() }()
+
+	var missing Config
+	if _, err := ensureNotificationKeyMaterial(t.TempDir(), secretDir, &missing); !errors.Is(err, cryptutil.ErrKeyNotProvisioned) {
+		t.Fatalf("missing provisioned key: %v, want ErrKeyNotProvisioned", err)
+	}
+	if entries, _ := os.ReadDir(secretDir); len(entries) != 0 {
+		t.Fatalf("a replica created %v in the provisioned SECRET_DIR", entries)
+	}
+
+	release()
+	var seed Config
+	if _, err := ensureNotificationKeyMaterial(t.TempDir(), secretDir, &seed); err != nil {
+		t.Fatal(err)
+	}
+	release = cryptutil.ProvisionKeys(secretDir)
+
+	var a, b Config
+	for _, cfg := range []*Config{&a, &b} {
+		if _, err := ensureNotificationKeyMaterial(t.TempDir(), secretDir, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.Notifications.PublicKey == "" || a.Notifications.PublicKey != b.Notifications.PublicKey || a.Notifications.PublicKey != seed.Notifications.PublicKey {
+		t.Fatalf("replicas derived different VAPID public keys: %q %q %q", seed.Notifications.PublicKey, a.Notifications.PublicKey, b.Notifications.PublicKey)
 	}
 }

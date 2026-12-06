@@ -291,6 +291,7 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 			Title: title,
 			Body:  body,
 			Data:  map[string]string{"url": "/config?tab=notifications"},
+			Org:   ac.OrgID,
 		}
 		outcome, err := processor.SendNativePush(r.Context(), s.nativePushDispatcher, s.health, store, nativeMessage, func(device state.NativeDevice, platform string, sendErr error) {
 			// "sent_via", not "sender" — this names the delivery path, not an

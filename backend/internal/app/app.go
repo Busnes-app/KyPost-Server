@@ -53,6 +53,13 @@ func Run(args []string) error {
 			return err
 		}
 	}
+	// The server modes send push: a relay in a hosted build, or an FCM key that does not load,
+	// stops them before any store opens.
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		if err := processor.CheckPushConfig(); err != nil {
+			return err
+		}
+	}
 	if len(args) > 0 && args[0] == "migrate-to-postgres" {
 		return runMigrateToPostgres(args[1:], os.Stdout)
 	}

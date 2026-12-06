@@ -49,6 +49,9 @@ type NativePushMessage struct {
 	Title string
 	Body  string
 	Data  map[string]string
+	// Org is the account's org, for the direct FCM per-org limit; empty in single mode.
+	// It is never sent.
+	Org string
 }
 
 // RelaySender forwards native push requests to the central Cloudflare Worker
@@ -509,27 +512,94 @@ func (e *relayStatusError) Error() string { return e.err.Error() }
 func (e *relayStatusError) Unwrap() error { return e.err }
 
 // NativePushDispatcher routes native push notifications to the appropriate transport:
-// UnifiedPush (direct HTTPS POST), FCM relay, or APNs relay.
+// UnifiedPush (direct HTTPS POST), FCM (direct or relay), or the APNs relay.
 type NativePushDispatcher struct {
 	fcmSender         *RelaySender
+	fcmDirect         nativeSender
 	apnsSender        *RelaySender
 	unifiedPushSender *UnifiedPushSender
 }
 
-// NewNativePushDispatcher constructs a dispatcher with FCM (PUSH_RELAY_*),
-// APNs (APNS_RELAY_*), and UnifiedPush senders. Relay senders may be nil if not
-// configured. The VAPID pair is the browser-push one (cfg.Notifications), reused
-// here to encrypt UnifiedPush payloads — see NewUnifiedPushSender.
-func NewNativePushDispatcher(log *logging.Logger, vapidPublicKey, vapidPrivateKeyPath string) *NativePushDispatcher {
-	return &NativePushDispatcher{
-		fcmSender:         newRelaySenderFromEnvWithPrefix(log, "PUSH_RELAY"),
-		apnsSender:        newRelaySenderFromEnvWithPrefix(log, "APNS_RELAY"),
-		unifiedPushSender: NewUnifiedPushSender(log, vapidPublicKey, vapidPrivateKeyPath),
+// NewNativePushDispatcher constructs a dispatcher with FCM (PUSH_RELAY_*, or direct with
+// FCMServiceAccountFileEnv), APNs (APNS_RELAY_*), and UnifiedPush senders. Relay senders may
+// be nil if not configured. The VAPID pair is the browser-push one (cfg.Notifications), reused
+// here to encrypt UnifiedPush payloads — see NewUnifiedPushSender. limits is the global state
+// store the direct FCM limits count in.
+func NewNativePushDispatcher(log *logging.Logger, vapidPublicKey, vapidPrivateKeyPath string, limits *state.Store) *NativePushDispatcher {
+	d := &NativePushDispatcher{unifiedPushSender: NewUnifiedPushSender(log, vapidPublicKey, vapidPrivateKeyPath)}
+	// CheckPushConfig refused a bad configuration at startup; this error is a file changed
+	// since, and leaves FCM and APNs unconfigured.
+	fcm, err := loadFCMSender()
+	if err != nil {
+		logNativeSenderError(log, "push configuration unusable", err.Error())
+		return d
 	}
+	d.apnsSender = newRelaySenderFromEnvWithPrefix(log, "APNS_RELAY")
+	switch {
+	case fcm != nil:
+		d.fcmDirect = budgetedSender{fcm: fcm, budget: pushBudget{store: limits}}
+	default:
+		d.fcmSender = newRelaySenderFromEnvWithPrefix(log, "PUSH_RELAY")
+	}
+	return d
+}
+
+// FCMServiceAccountFileEnv names the Firebase service-account key file. Set, Android pushes
+// go to FCM directly and the FCM relay is not used. KyIdentity's is KYIDENTITY_FCM_SERVICE_ACCOUNT_FILE.
+const FCMServiceAccountFileEnv = "KYPOST_FCM_SERVICE_ACCOUNT_FILE"
+
+// CheckPushConfig refuses, at startup, a push configuration that cannot be used: a hosted
+// build with a relay URL (hosted push stays off Cloudflare: direct, or none), both the direct
+// sender and the FCM relay, or a service-account file that does not load.
+func CheckPushConfig() error {
+	_, err := loadFCMSender()
+	return err
+}
+
+func loadFCMSender() (*FCMSender, error) {
+	set := func(env string) bool { return strings.TrimSpace(os.Getenv(env)) != "" }
+	if config.HostedBuild && (set("PUSH_RELAY_URL") || set("APNS_RELAY_URL")) {
+		return nil, errors.New("this is a hosted build: push never goes through a relay; set PUSH_RELAY_URL and APNS_RELAY_URL empty (Android pushes go direct with " + FCMServiceAccountFileEnv + ")")
+	}
+	path := strings.TrimSpace(os.Getenv(FCMServiceAccountFileEnv))
+	if path == "" {
+		return nil, nil
+	}
+	if set("PUSH_RELAY_URL") {
+		return nil, errors.New(FCMServiceAccountFileEnv + " and PUSH_RELAY_URL are both set; keep one")
+	}
+	raw, err := readPrivateFile(path, 16<<10)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", FCMServiceAccountFileEnv, err)
+	}
+	s, err := NewFCMSender(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", FCMServiceAccountFileEnv, err)
+	}
+	return s, nil
+}
+
+// readPrivateFile reads a nonempty file of at most max bytes that only its owner may write
+// and only owner or group may read (a Kubernetes Secret with fsGroup). Errors never quote it.
+func readPrivateFile(path string, max int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("cannot open the service account file")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o027 != 0 {
+		return nil, errors.New("expected a regular file readable only by owner or group and writable only by owner")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil || int64(len(raw)) > max || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, fmt.Errorf("expected a nonempty file of at most %d KiB", max>>10)
+	}
+	return raw, nil
 }
 
 // nativeSender is implemented by every native push transport (*RelaySender,
-// *UnifiedPushSender), letting selectSender return one without a type switch
+// *UnifiedPushSender, budgetedSender), letting selectSender return one without a type switch
 // at each call site.
 type nativeSender interface {
 	Send(ctx context.Context, device state.NativeDevice, message NativePushMessage) error
@@ -559,6 +629,9 @@ func (d *NativePushDispatcher) selectSender(device state.NativeDevice) (nativeSe
 		}
 		return nil, fmt.Errorf("APNs relay not configured")
 	case "fcm":
+		if d.fcmDirect != nil {
+			return d.fcmDirect, nil
+		}
 		if d.fcmSender != nil {
 			return d.fcmSender, nil
 		}
