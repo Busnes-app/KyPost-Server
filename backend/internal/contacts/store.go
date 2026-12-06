@@ -406,7 +406,7 @@ func pinConfirms(fingerprint, pin, key string) bool {
 }
 
 func (s *Store) upsertLocked(c Contact) (Contact, error) {
-	out, err := s.applyUpsertLocked(c, nil)
+	out, err := s.applyUpsertLocked(c)
 	if err != nil {
 		return Contact{}, err
 	}
@@ -414,44 +414,6 @@ func (s *Store) upsertLocked(c Contact) (Contact, error) {
 		return Contact{}, err
 	}
 	return out, nil
-}
-
-// batchIndex accelerates ApplyBatch from O(N^2) scans to O(N) lookups while
-// preserving identical semantics with single-contact mutations.
-type batchIndex struct {
-	byUID map[string]int
-	live  int
-}
-
-func newBatchIndex(contacts []Contact) *batchIndex {
-	idx := &batchIndex{byUID: make(map[string]int, len(contacts))}
-	for i, c := range contacts {
-		if _, dup := idx.byUID[c.UID]; !dup {
-			idx.byUID[c.UID] = i
-		}
-		if !c.Deleted {
-			idx.live++
-		}
-	}
-	return idx
-}
-
-func (s *Store) findIndexLocked(uid string, idx *batchIndex) int {
-	if uid == "" {
-		return -1
-	}
-	if idx != nil {
-		if i, ok := idx.byUID[uid]; ok {
-			return i
-		}
-		return -1
-	}
-	for i := range s.contacts {
-		if s.contacts[i].UID == uid {
-			return i
-		}
-	}
-	return -1
 }
 
 // applyUpsertLocked is upsertLocked without the write.
@@ -471,23 +433,12 @@ func (s *Store) findIndexLocked(uid string, idx *batchIndex) int {
 // product limit.
 const MaxContactsPerUser = 10_000
 
-func (s *Store) applyUpsertLocked(c Contact, idx *batchIndex) (Contact, error) {
-	existingIdx := s.findIndexLocked(c.UID, idx)
-	exists := existingIdx >= 0
-	var existing Contact
-	if exists {
-		existing = s.contacts[existingIdx]
-	}
-
+func (s *Store) applyUpsertLocked(c Contact) (Contact, error) {
 	// Bound growth, not editing: an existing contact (and a tombstone being
 	// revived) must stay writable at the cap, or a full address book becomes
 	// read-only and the user cannot even delete their way out of it.
-	if c.UID == "" || !exists || existing.Deleted {
-		live := s.liveContactCountLocked()
-		if idx != nil {
-			live = idx.live
-		}
-		if live >= MaxContactsPerUser {
+	if existing, exists := s.getLocked(c.UID); c.UID == "" || !exists || existing.Deleted {
+		if s.liveContactCountLocked() >= MaxContactsPerUser {
 			return Contact{}, fmt.Errorf("contact limit reached (maximum %d)", MaxContactsPerUser)
 		}
 	}
@@ -495,6 +446,7 @@ func (s *Store) applyUpsertLocked(c Contact, idx *batchIndex) (Contact, error) {
 	// Never persist secret key material, whichever writer supplied it.
 	c.PGPKey = publicPGPKey(c.PGPKey)
 	c.PGPKeyV6 = publicPGPKey(c.PGPKeyV6)
+	existing, exists := s.getLocked(c.UID)
 	if err := splitV6Slot(&c, existing, exists && !existing.Deleted); err != nil {
 		return Contact{}, err
 	}
@@ -524,8 +476,8 @@ func (s *Store) applyUpsertLocked(c Contact, idx *batchIndex) (Contact, error) {
 	// same reason the TOFU pin is set here rather than at the handlers that
 	// remembered to: three of the eleven writers live in the daemon process and
 	// can never call a handler-level helper.
-	if exists {
-		s.bumpPGPKeyGenIfBindingChanged(existing, c)
+	if before, ok := s.getLocked(c.UID); ok {
+		s.bumpPGPKeyGenIfBindingChanged(before, c)
 	} else if c.PGPKey != "" {
 		s.pgpKeyGen++
 	}
@@ -544,68 +496,57 @@ func (s *Store) applyUpsertLocked(c Contact, idx *batchIndex) (Contact, error) {
 		c.UID = uid
 		c.CreatedAt = now
 		s.contacts = append(s.contacts, c)
-		if idx != nil {
-			idx.byUID[c.UID] = len(s.contacts) - 1
-			idx.live++
-		}
 		return c, nil
 	}
 
-	if exists {
-		if c.CreatedAt == "" {
-			c.CreatedAt = existing.CreatedAt
+	for i, existing := range s.contacts {
+		if existing.UID == c.UID {
+			if c.CreatedAt == "" {
+				c.CreatedAt = existing.CreatedAt
+			}
+			c.IsSelf = existing.IsSelf
+			// PhotoRef names a file this server wrote; it is set by the photo
+			// upload handler and cleared by the delete handler, never by a
+			// contact write. Carrying it forward here — rather than letting
+			// callers echo it back — means no write path can drop a photo by
+			// omitting the field, and none can point it somewhere else.
+			c.PhotoRef = existing.PhotoRef
+			// DiscoveryCreated records how the contact came to exist, which an
+			// edit does not change. Most writers (CardDAV PUT, mobile sync, vCard)
+			// never send it, and dropping it would promote a stranger harvested
+			// from Autocrypt to a known sender (processor/presort.go).
+			c.DiscoveryCreated = c.DiscoveryCreated || existing.DiscoveryCreated
+			s.contacts[i] = c
+			return c, nil
 		}
-		c.IsSelf = existing.IsSelf
-		// PhotoRef names a file this server wrote; it is set by the photo
-		// upload handler and cleared by the delete handler, never by a
-		// contact write. Carrying it forward here — rather than letting
-		// callers echo it back — means no write path can drop a photo by
-		// omitting the field, and none can point it somewhere else.
-		c.PhotoRef = existing.PhotoRef
-		// DiscoveryCreated records how the contact came to exist, which an
-		// edit does not change. Most writers (CardDAV PUT, mobile sync, vCard)
-		// never send it, and dropping it would promote a stranger harvested
-		// from Autocrypt to a known sender (processor/presort.go).
-		c.DiscoveryCreated = c.DiscoveryCreated || existing.DiscoveryCreated
-		s.contacts[existingIdx] = c
-		if idx != nil && existing.Deleted {
-			idx.live++
-		}
-		return c, nil
 	}
 
 	// UID was supplied but not found (e.g. mobile client offline-created a
 	// contact and assigned its own UID) — treat as a create under that UID.
 	c.CreatedAt = now
 	s.contacts = append(s.contacts, c)
-	if idx != nil {
-		idx.byUID[c.UID] = len(s.contacts) - 1
-		idx.live++
-	}
 	return c, nil
 }
 
 // applyDeleteLocked is Delete's tombstoning without the write. Returns false if
 // no contact with that UID exists.
-func (s *Store) applyDeleteLocked(uid string, idx *batchIndex) bool {
-	i := s.findIndexLocked(uid, idx)
-	if i < 0 {
-		return false
+func (s *Store) applyDeleteLocked(uid string) bool {
+	for i, c := range s.contacts {
+		if c.UID != uid {
+			continue
+		}
+		s.seq++
+		before := c
+		c.tombstone()
+		// tombstone() clears the key, so a deleted contact stops being an anchor
+		// for its addresses — the same class of change as replacing the key.
+		s.bumpPGPKeyGenIfBindingChanged(before, c)
+		c.Rev = s.seq
+		c.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		s.contacts[i] = c
+		return true
 	}
-	s.seq++
-	before := s.contacts[i]
-	c := before
-	c.tombstone()
-	// tombstone() clears the key, so a deleted contact stops being an anchor
-	// for its addresses — the same class of change as replacing the key.
-	s.bumpPGPKeyGenIfBindingChanged(before, c)
-	c.Rev = s.seq
-	c.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	s.contacts[i] = c
-	if idx != nil && !before.Deleted {
-		idx.live--
-	}
-	return true
+	return false
 }
 
 // Delete tombstones a contact (clearing its PII fields, keeping only
@@ -632,7 +573,7 @@ func (s *Store) attemptDelete(uid string) (bool, error) {
 	if err := s.refreshFromDiskLocked(); err != nil {
 		return false, err
 	}
-	if !s.applyDeleteLocked(uid, nil) {
+	if !s.applyDeleteLocked(uid) {
 		return false, nil
 	}
 	if err := s.persistLocked(); err != nil {
@@ -1052,16 +993,15 @@ func (s *Store) attemptApplyBatch(ops []BatchOp) error {
 		s.seq = prevSeq
 	}
 
-	idx := newBatchIndex(s.contacts)
 	for _, op := range ops {
 		if op.Delete {
 			// A delete of an unknown UID is not an error: the client is telling
 			// us about a contact that is already gone, which is the desired
 			// end state.
-			s.applyDeleteLocked(op.UID, idx)
+			s.applyDeleteLocked(op.UID)
 			continue
 		}
-		if _, err := s.applyUpsertLocked(op.Contact, idx); err != nil {
+		if _, err := s.applyUpsertLocked(op.Contact); err != nil {
 			rollback()
 			return err
 		}
@@ -1143,7 +1083,7 @@ func (s *Store) attemptStripPrivatePGPKeys() error {
 			continue
 		}
 		// Same key, so the pin and provenance are kept; the sink strips it.
-		if _, err := s.applyUpsertLocked(c, nil); err != nil {
+		if _, err := s.applyUpsertLocked(c); err != nil {
 			return err
 		}
 		n++

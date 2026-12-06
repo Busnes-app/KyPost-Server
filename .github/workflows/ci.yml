@@ -576,7 +576,7 @@ jobs:
         working-directory: backend
         env:
           KYPOST_BROWSER_PAYMENT_PROOF: "1"
-        run: go test -count=1 -p 2 -timeout=5m ./internal/api -run '^TestExternalSendBrowserProof$'
+        run: go test -race -count=1 -p 2 -timeout=5m ./internal/api -run '^TestExternalSendBrowserProof$'
 
       # Check each built profile with ky-ui check-brand --built and capture the
       # screen gallery (sign-in, inbox and Appearance at light/dark x 390/1280)
