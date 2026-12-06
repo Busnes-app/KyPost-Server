@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -33,16 +34,42 @@ type child struct {
 	done chan error
 }
 
-// buildServer builds the kypost-server binary for the process tests.
+var (
+	builtServerOnce sync.Once
+	builtServerDir  string
+	builtServerBin  string
+	builtServerErr  error
+)
+
+func cleanupBuiltServer() {
+	if builtServerDir != "" {
+		_ = os.RemoveAll(builtServerDir)
+	}
+}
+
+// buildServer builds the kypost-server binary once per test binary invocation.
 func buildServer(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "kypost-server")
-	build := exec.Command("go", "build", "-o", bin, "../../cmd")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
+	builtServerOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "kypost-server-test-bin-*")
+		if err != nil {
+			builtServerErr = err
+			return
+		}
+		builtServerDir = dir
+		bin := filepath.Join(dir, "kypost-server")
+		build := exec.Command("go", "build", "-o", bin, "../../cmd")
+		build.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := build.CombinedOutput(); err != nil {
+			builtServerErr = fmt.Errorf("go build: %w\n%s", err, out)
+			return
+		}
+		builtServerBin = bin
+	})
+	if builtServerErr != nil {
+		t.Fatal(builtServerErr)
 	}
-	return bin
+	return builtServerBin
 }
 
 // replicaEnv is one deployment's environment: shared volumes and a database URL, and

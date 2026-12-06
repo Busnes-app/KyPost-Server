@@ -84,7 +84,7 @@ func TestMailSendCalendarReply(t *testing.T) {
 		userID := srv.mustBootstrapUserID(t)
 		host, port, got := captureSMTPDelivery(t)
 		if err := writeIMAPConfigPayload(srv.userIMAPConfigPath(userID), srv.imapConfigKeyPath, imapConfigPayload{
-			Host: "imap.example.com", Port: 993, Username: "alice@example.com", Password: "pw", Mailbox: "INBOX", SMTPHost: host, SMTPPort: port,
+			Host: "127.0.0.1", Port: 1, Username: "alice@example.com", Password: "pw", Mailbox: "INBOX", SMTPHost: host, SMTPPort: port,
 		}); err != nil {
 			t.Fatal(err)
 		}

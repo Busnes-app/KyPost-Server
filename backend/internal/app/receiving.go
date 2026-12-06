@@ -451,6 +451,8 @@ func receivingExit(err error) int {
 	return 1
 }
 
+var receivingImportInterval = 5 * time.Second
+
 // startReceivingImport uses the daemon's cancellation/drain ownership. Missing
 // state refuses startup; accepted mail is never replaced with an empty spool.
 func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, error) {
@@ -487,7 +489,7 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 		workerDone := make(chan struct{})
 		go func() {
 			defer close(workerDone)
-			ticker := time.NewTicker(5 * time.Second)
+			ticker := time.NewTicker(receivingImportInterval)
 			defer ticker.Stop()
 			for ctx.Err() == nil {
 				if err := r.holding.PruneForwardJobs(ctx); err != nil && ctx.Err() == nil {
@@ -504,7 +506,7 @@ func startReceivingImport(ctx context.Context, d runDeps) (<-chan struct{}, erro
 			}
 		}()
 		defer func() { <-workerDone }()
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(receivingImportInterval)
 		defer ticker.Stop()
 		for {
 			r.pruneBlockCounts(ctx, d.logger)
