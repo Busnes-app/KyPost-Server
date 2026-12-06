@@ -235,8 +235,6 @@ jobs:
           set -euo pipefail
           # Keep compiled test binaries on disk (GOTMPDIR) and put ephemeral
           # t.TempDir() stores on tmpfs when /dev/shm has headroom.
-          mkdir -p "$RUNNER_TEMP/go-tmp"
-          export GOTMPDIR="$RUNNER_TEMP/go-tmp"
           if [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
             export TMPDIR=/dev/shm/k
           else
@@ -331,8 +329,6 @@ jobs:
           RACE: ${{ matrix.race }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/go-tmp"
-          export GOTMPDIR="$RUNNER_TEMP/go-tmp"
           if [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
             export TMPDIR=/dev/shm/k
           else
@@ -435,8 +431,6 @@ jobs:
           LEG: ${{ matrix.leg }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/go-tmp"
-          export GOTMPDIR="$RUNNER_TEMP/go-tmp"
           if [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
             export TMPDIR=/dev/shm/k
           else
