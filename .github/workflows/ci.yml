@@ -146,12 +146,28 @@ jobs:
       # them. A failure prints the input: commit it under that package's testdata/fuzz.
       - name: fuzz smoke (20s per target)
         run: |
-          go test -run='^$' -fuzz='^FuzzParseRuleText$' -fuzztime=20s ./internal/rules/
-          go test -run='^$' -fuzz='^FuzzDefaultPatterns$' -fuzztime=20s ./internal/redaction/
-          go test -run='^$' -fuzz='^FuzzReplyThreading$' -fuzztime=20s ./internal/mailmsg/
-          go test -run='^$' -fuzz='^FuzzScannerPolicy$' -fuzztime=20s ./internal/outboundscan/
-          go test -run='^$' -fuzz='^FuzzParseHeaderFieldsRecords$' -fuzztime=20s ./internal/adapters/imap/
-          go test -p 2 -parallel=2 -run='^$' -fuzz='^FuzzDirectFeedbackReport$' -fuzztime=20s ./internal/api/
+          set -euo pipefail
+          run_fuzz() {
+            local name="$1"; shift
+            local log="$RUNNER_TEMP/fuzz-${name}.log"
+            if ! "$@" >"$log" 2>&1; then
+              echo "::error::fuzz target ${name} failed" >&2
+              cat "$log" >&2
+              return 1
+            fi
+            printf '=== %s ===\n' "$name"
+            tail -n 3 "$log"
+          }
+          rc=0
+          run_fuzz rules go test -parallel=1 -run='^$' -fuzz='^FuzzParseRuleText$' -fuzztime=20s ./internal/rules/ & p1=$!
+          run_fuzz redaction go test -parallel=1 -run='^$' -fuzz='^FuzzDefaultPatterns$' -fuzztime=20s ./internal/redaction/ & p2=$!
+          run_fuzz mailmsg go test -parallel=1 -run='^$' -fuzz='^FuzzReplyThreading$' -fuzztime=20s ./internal/mailmsg/ & p3=$!
+          run_fuzz api go test -p 2 -parallel=1 -run='^$' -fuzz='^FuzzDirectFeedbackReport$' -fuzztime=20s ./internal/api/ & p4=$!
+          for p in "$p1" "$p2" "$p3"; do wait "$p" || rc=1; done
+          run_fuzz outboundscan go test -parallel=1 -run='^$' -fuzz='^FuzzScannerPolicy$' -fuzztime=20s ./internal/outboundscan/ & p5=$!
+          run_fuzz imap go test -parallel=1 -run='^$' -fuzz='^FuzzParseHeaderFieldsRecords$' -fuzztime=20s ./internal/adapters/imap/ & p6=$!
+          for p in "$p4" "$p5" "$p6"; do wait "$p" || rc=1; done
+          exit "$rc"
 
   # The required names. Each is green only when the checks and every one of its
   # test legs passed; publish-main.yml and release-image.yml gate on these names.
@@ -174,22 +190,28 @@ jobs:
     steps:
       - run: test "${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}" = true
 
-  # internal/api is one package of ~1,000 serial tests (TestMain sets global
-  # hash parameters), so it is split by test name: sorted, then dealt round-robin
-  # across the shards. Each shard is its own process with its own TestMain, and
-  # a test added later lands in a shard without editing this file.
+  # internal/api is one package of ~1,400 serial tests (TestMain sets global
+  # hash parameters), so the -race default profile is split by test name:
+  # sorted, then dealt round-robin across 4 shards. Each shard is its own
+  # process with its own TestMain, and a test added later lands in a shard
+  # without editing this file.
   # Both profiles run every test: strong-key is docs/STRONG-CRYPTO.md
-  # (GODEBUG=fips140=on).
+  # (GODEBUG=fips140=on) and runs without duplicate -race instrumentation in a
+  # single leg (race detection is already covered by default + Postgres).
   backend-api-test:
-    name: ci-backend-api (${{ matrix.profile }}, ${{ matrix.shard }}/4)
+    name: ci-backend-api (${{ matrix.profile }}, ${{ matrix.shard }}/${{ matrix.shards }})
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        profile: [default, strong-key]
-        shard: [1, 2, 3, 4]
+        include:
+          - { profile: default, shard: 1, shards: 4, race: "-race" }
+          - { profile: default, shard: 2, shards: 4, race: "-race" }
+          - { profile: default, shard: 3, shards: 4, race: "-race" }
+          - { profile: default, shard: 4, shards: 4, race: "-race" }
+          - { profile: strong-key, shard: 1, shards: 1, race: "" }
     env:
       GODEBUG: ${{ matrix.profile == 'strong-key' && 'fips140=on' || '' }}
     defaults:
@@ -204,20 +226,38 @@ jobs:
 
       - name: start the S3-compatible fixture
         run: ../scripts/ci-start-s3.sh
-      - name: go test -race (api package, one shard)
+      - name: go test (api package)
         env:
           SHARD: ${{ matrix.shard }}
-          SHARDS: 4
+          SHARDS: ${{ matrix.shards }}
+          RACE: ${{ matrix.race }}
         run: |
           set -euo pipefail
-          go test -race -list . ./internal/api/ | grep -E '^(Test|Example|Fuzz)' | LC_ALL=C sort > "$RUNNER_TEMP/all"
+          # Put ephemeral t.TempDir() stores and Go build work on tmpfs when /dev/shm has
+          # >= 2 GiB free (well above the ~300 MiB per-leg -race test binary footprint),
+          # otherwise /tmp/k. Both paths stay short for Linux's 107-byte Unix socket sun_path
+          # limit; leave GOTMPDIR unset so Go 1.26 does not override TMPDIR for t.TempDir().
+          if [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
+            export TMPDIR=/dev/shm/k
+          else
+            export TMPDIR=/tmp/k
+          fi
+          mkdir -p "$TMPDIR"
+          race_args=()
+          if [ -n "$RACE" ]; then race_args=("$RACE"); fi
+          if [ "$SHARDS" = 1 ]; then
+            go test "${race_args[@]}" -count=1 -timeout=20m ./internal/api/
+            exit 0
+          fi
+          go test "${race_args[@]}" -list . ./internal/api/ | grep -E '^(Test|Example|Fuzz)' | LC_ALL=C sort > "$RUNNER_TEMP/all"
           awk -v s="$SHARD" -v n="$SHARDS" 'NR % n == s % n' "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine"
           echo "$(wc -l < "$RUNNER_TEMP/mine") of $(wc -l < "$RUNNER_TEMP/all") top-level tests"
           test -s "$RUNNER_TEMP/mine"
-          go test -race -count=1 -timeout=20m -run "^($(paste -sd'|' "$RUNNER_TEMP/mine"))\$" ./internal/api/
+          go test "${race_args[@]}" -count=1 -timeout=20m -run "^($(paste -sd'|' "$RUNNER_TEMP/mine"))\$" ./internal/api/
 
-  # Every other package, split into two package groups per profile. The heavy
-  # group is listed by name; anything new lands in the other group.
+  # Every other package: split into two -race package groups for default, and a
+  # single non-race leg for strong-key (GODEBUG=fips140=on). The heavy group is
+  # listed by name; anything new lands in the other group.
   backend-other-test:
     name: ci-backend-other (${{ matrix.profile }}, ${{ matrix.group }})
     if: github.event.pull_request.draft != true
@@ -226,8 +266,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [default, strong-key]
-        group: [listed, rest]
+        include:
+          - { profile: default, group: listed, race: "-race" }
+          - { profile: default, group: rest, race: "-race" }
+          - { profile: strong-key, group: all, race: "" }
     env:
       GODEBUG: ${{ matrix.profile == 'strong-key' && 'fips140=on' || '' }}
       LISTED: '/internal/(sso|ingress|contacts|processor)$'
@@ -259,25 +301,52 @@ jobs:
             "$(pin EMBED_TOKENIZER_SHA256)" "$dir/tokenizer.json" | sha256sum -c -
           echo "EMBED_MODEL_DIR=$dir" >> "$GITHUB_ENV"
 
-      # Mail bulk backup tests run the real restic CLI and fail without it in CI.
-      # Built through the Go module proxy (checksum-verified): the runners
-      # cannot always resolve the Ubuntu mirrors apt needs.
+      # Mail bulk backup tests (internal/backup, outside listed) run the real
+      # restic CLI and fail without it in CI. Built through the Go module proxy
+      # (checksum-verified) and cached across runs.
+      - name: cache restic
+        if: matrix.group != 'listed'
+        id: restic-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kypost-restic-v0.18.1
+          key: ${{ runner.os }}-restic-v0.18.1
       - name: install restic
-        run: |
-          GOBIN="$RUNNER_TEMP/bin" go install github.com/restic/restic/cmd/restic@v0.18.1
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-
-      - name: start the S3-compatible fixture
-        run: ../scripts/ci-start-s3.sh
-      - name: go test -race (one package group)
-        env:
-          GROUP: ${{ matrix.group }}
+        if: matrix.group != 'listed'
         run: |
           set -euo pipefail
+          bin_dir="$HOME/.cache/kypost-restic-v0.18.1"
+          if [ ! -x "$bin_dir/restic" ]; then
+            mkdir -p "$bin_dir"
+            GOBIN="$bin_dir" go install github.com/restic/restic/cmd/restic@v0.18.1
+          fi
+          echo "$bin_dir" >> "$GITHUB_PATH"
+
+      - name: start the S3-compatible fixture
+        if: matrix.group != 'listed'
+        run: ../scripts/ci-start-s3.sh
+      - name: go test (package group)
+        env:
+          GROUP: ${{ matrix.group }}
+          RACE: ${{ matrix.race }}
+        run: |
+          set -euo pipefail
+          if [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
+            export TMPDIR=/dev/shm/k
+          else
+            export TMPDIR=/tmp/k
+          fi
+          mkdir -p "$TMPDIR"
           go list ./... | grep -v '/internal/api$' > "$RUNNER_TEMP/all"
-          if [ "$GROUP" = listed ]; then grep -E "$LISTED" "$RUNNER_TEMP/all"; else grep -vE "$LISTED" "$RUNNER_TEMP/all"; fi > "$RUNNER_TEMP/mine"
           test "$(grep -cE "$LISTED" "$RUNNER_TEMP/all")" = 4
-          xargs go test -race -count=1 -timeout=20m < "$RUNNER_TEMP/mine"
+          case "$GROUP" in
+            listed) grep -E "$LISTED" "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine" ;;
+            rest)   grep -vE "$LISTED" "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine" ;;
+            all)    cp "$RUNNER_TEMP/all" "$RUNNER_TEMP/mine" ;;
+          esac
+          race_args=()
+          if [ -n "$RACE" ]; then race_args=("$RACE"); fi
+          xargs go test "${race_args[@]}" -count=1 -timeout=20m < "$RUNNER_TEMP/mine"
 
   # The PostgreSQL matrix aggregate, also checked directly by the release workflows.
   backend-postgres:
@@ -325,17 +394,34 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      - name: cache restic
+        if: matrix.leg == 'stores'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kypost-restic-v0.18.1
+          key: ${{ runner.os }}-restic-v0.18.1
       - name: install restic
+        if: matrix.leg == 'stores'
         run: |
-          GOBIN="$RUNNER_TEMP/bin" go install github.com/restic/restic/cmd/restic@v0.18.1
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      # Every open store holds a small pool and two packages run at once: the stock 100
-      # connections is too tight. A service takes no server flags, so set it and restart.
-      - name: raise max_connections
+          set -euo pipefail
+          bin_dir="$HOME/.cache/kypost-restic-v0.18.1"
+          if [ ! -x "$bin_dir/restic" ]; then
+            mkdir -p "$bin_dir"
+            GOBIN="$bin_dir" go install github.com/restic/restic/cmd/restic@v0.18.1
+          fi
+          echo "$bin_dir" >> "$GITHUB_PATH"
+      # Every open store holds a small pool and packages run concurrently: the
+      # stock 100 connections is too tight. Also disable disk fsync on this
+      # disposable CI Postgres container to avoid Azure disk flush overhead.
+      - name: tune disposable Postgres
         env:
           PG: ${{ job.services.postgres.id }}
         run: |
-          docker exec "$PG" psql -U postgres -c 'ALTER SYSTEM SET max_connections = 400'
+          docker exec "$PG" psql -U postgres \
+            -c 'ALTER SYSTEM SET max_connections = 400' \
+            -c 'ALTER SYSTEM SET fsync = off' \
+            -c 'ALTER SYSTEM SET synchronous_commit = off' \
+            -c 'ALTER SYSTEM SET full_page_writes = off'
           docker restart "$PG"
           timeout 60 sh -c "until docker exec $PG pg_isready -U postgres; do sleep 1; done"
           test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_connections')" = 400
@@ -347,6 +433,12 @@ jobs:
           LEG: ${{ matrix.leg }}
         run: |
           set -euo pipefail
+          if [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
+            export TMPDIR=/dev/shm/k
+          else
+            export TMPDIR=/tmp/k
+          fi
+          mkdir -p "$TMPDIR"
           if [ "$LEG" = stores ]; then
             pkgs=(./internal/dbbackend/... ./internal/state/... ./internal/mailbox/... ./internal/ingress/... ./internal/cfreceiving/... ./internal/sso/... ./internal/backup/... ./internal/app/... ./internal/worker/... ./internal/replica/... ./internal/mfa/... ./internal/captcha/... ./internal/kycalendar/... ./internal/suitepair/... ./internal/tenancy/... ./internal/vol/... ./internal/volumes/... ./internal/users/... ./internal/contacts/... ./internal/processor/... ./internal/health/... ./internal/sendadmit/... ./internal/outboundscan/...)
             # Every package whose tests reach dbbackend (so the variable changes them),
@@ -361,7 +453,7 @@ jobs:
               echo "::error::not in the Postgres stores leg: $missing"
               exit 1
             fi
-            go test -race -count=1 -timeout=30m -p 2 "${pkgs[@]}"
+            go test -race -count=1 -timeout=30m -p 3 "${pkgs[@]}"
             exit
           fi
           go test -race -list . ./internal/api/ | grep -E '^(Test|Example|Fuzz)' | LC_ALL=C sort > "$RUNNER_TEMP/all"
@@ -464,8 +556,21 @@ jobs:
       - name: build
         run: npm run build
 
+      - name: cache the locked Chromium test browser
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('frontend/package-lock.json') }}
+
       - name: install the locked Chromium test browser
-        run: npx --no-install playwright install --with-deps chromium
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            npx --no-install playwright install --with-deps chromium
+          else
+            npx --no-install playwright install-deps chromium
+          fi
 
       - name: hosted payment refusal in the real compose page
         working-directory: backend
@@ -473,17 +578,18 @@ jobs:
           KYPOST_BROWSER_PAYMENT_PROOF: "1"
         run: go test -race -count=1 -p 2 -timeout=5m ./internal/api -run '^TestExternalSendBrowserProof$'
 
-      - name: Ky and Krotri builds name their own brand (ky-ui check-brand --built)
-        run: ../scripts/check-brand-builds.sh
-
-      # The screen gallery: sign-in, inbox and Appearance for each build at light/dark x 390/1280,
-      # each checked for its own title, operator line and default theme (browser/brand.spec.mjs).
-      - name: brand gallery, Ky then Krotri
+      # Check each built profile with ky-ui check-brand --built and capture the
+      # screen gallery (sign-in, inbox and Appearance at light/dark x 390/1280)
+      # without building Krotri twice.
+      - name: brand checks and gallery, Ky then Krotri
         run: |
+          set -euo pipefail
+          ../scripts/check-brand-builds.sh --ky frontend/dist
           (cd ../backend && go build -buildvcs=false -trimpath -o ../frontend/.browser/server ./cmd)
-          SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test brand.spec.mjs
+          SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test --workers=2 brand.spec.mjs
           KY_BRAND=krotri npx vite build --logLevel warn
-          KY_BRAND=krotri SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test brand.spec.mjs
+          ../scripts/check-brand-builds.sh --krotri frontend/dist
+          KY_BRAND=krotri SHOTS_DIR="$RUNNER_TEMP/brand-gallery" npx --no-install playwright test --workers=2 brand.spec.mjs
 
       - name: upload the brand gallery
         if: always()
@@ -491,6 +597,7 @@ jobs:
         with:
           name: brand-gallery
           path: ${{ runner.temp }}/brand-gallery
+          retention-days: 7
           if-no-files-found: ignore
 
   relay:
@@ -888,14 +995,25 @@ jobs:
           echo "container never became healthy" >&2
           exit 1
 
-      - name: replica cutover (SQLite -> PostgreSQL -> two replicas)
-        run: bash scripts/check-replica-cutover.sh kypost-server:ci
-
-      # The replica overlay's PostgreSQL, seeded on 17 with the previous compose files, moves
-      # to 18 on the next up -d over the running 17; a dump beside a live 17 refuses; passwords
-      # from another container; rollback, rerun, a bad dump and a fresh install. Needs no image.
-      - name: replica PostgreSQL 17 -> 18 upgrade
-        run: bash scripts/test-postgres-17-to-18.sh
+      # Both drills use disjoint Compose projects, volumes and subnets, so run
+      # them concurrently on this runner.
+      - name: replica cutover and PostgreSQL 17 -> 18 upgrade
+        run: |
+          set -euo pipefail
+          cutover_log="$RUNNER_TEMP/replica-cutover.log"
+          pg18_log="$RUNNER_TEMP/pg-17-to-18.log"
+          bash scripts/check-replica-cutover.sh kypost-server:ci >"$cutover_log" 2>&1 &
+          p_cutover=$!
+          bash scripts/test-postgres-17-to-18.sh >"$pg18_log" 2>&1 &
+          p_pg18=$!
+          rc=0
+          wait "$p_cutover" || rc=1
+          echo "=== replica cutover ==="
+          cat "$cutover_log"
+          wait "$p_pg18" || rc=1
+          echo "=== replica PostgreSQL 17 -> 18 upgrade ==="
+          cat "$pg18_log"
+          exit "$rc"
 
       - name: container logs
         if: always()
@@ -905,35 +1023,51 @@ jobs:
 
   # Both variants on arm64, natively (Hetzner CAX, Oracle Ampere). Proves the
   # arm64 Ollama pin (the build runs `ollama --version`) and that each image
-  # boots; publishing stays amd64.
+  # boots; publishing stays amd64. Built on one runner so the slim image reuses
+  # the full image's buildx layers instead of occupying two arm64 runners.
   docker-arm64:
     name: ci-docker-arm64
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        ollama: ["true", "false"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: docker build
+      - name: docker build (with Ollama)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false
           load: true
           tags: kypost-server:arm64
-          build-args: INSTALL_OLLAMA=${{ matrix.ollama }}
-      - name: starts healthy
+          build-args: INSTALL_OLLAMA=true
+      - name: starts healthy (with Ollama)
         run: |
           docker run -d --name kypost-arm64 -e KYPOST_BIND=127.0.0.1 -e KYPOST_DISABLE_AI_SORTING=true kypost-server:arm64
           [ "$(docker exec kypost-arm64 uname -m)" = aarch64 ]
           for _ in $(seq 1 90); do
-            [ "$(docker inspect -f '{{.State.Health.Status}}' kypost-arm64)" = healthy ] && exit 0
+            [ "$(docker inspect -f '{{.State.Health.Status}}' kypost-arm64)" = healthy ] && { docker rm -f kypost-arm64 >/dev/null; exit 0; }
             [ "$(docker inspect -f '{{.State.Running}}' kypost-arm64)" = true ] || break
             sleep 2
           done
           docker logs kypost-arm64 2>&1 | tail -40
+          exit 1
+      - name: docker build (without Ollama)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: kypost-server:arm64-no-ollama
+          build-args: INSTALL_OLLAMA=false
+      - name: starts healthy (without Ollama)
+        run: |
+          docker run -d --name kypost-arm64-no-ollama -e KYPOST_BIND=127.0.0.1 -e KYPOST_DISABLE_AI_SORTING=true kypost-server:arm64-no-ollama
+          [ "$(docker exec kypost-arm64-no-ollama uname -m)" = aarch64 ]
+          for _ in $(seq 1 90); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' kypost-arm64-no-ollama)" = healthy ] && { docker rm -f kypost-arm64-no-ollama >/dev/null; exit 0; }
+            [ "$(docker inspect -f '{{.State.Running}}' kypost-arm64-no-ollama)" = true ] || break
+            sleep 2
+          done
+          docker logs kypost-arm64-no-ollama 2>&1 | tail -40
           exit 1

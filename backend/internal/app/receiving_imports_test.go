@@ -684,6 +684,10 @@ func TestLeasedImportLeases(t *testing.T) {
 // Single mode starts no leased import, never creates tenancy.db, and keeps the daemon
 // importer's all-or-nothing import.
 func TestSingleModeKeepsTheDaemonImporter(t *testing.T) {
+	prevInterval := receivingImportInterval
+	receivingImportInterval = 20 * time.Millisecond
+	t.Cleanup(func() { receivingImportInterval = prevInterval })
+
 	r, created := receivingFixture(t)
 	quarantineCLI(t, r)
 	t.Setenv("KYPOST_TENANCY", "")

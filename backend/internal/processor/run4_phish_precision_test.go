@@ -124,20 +124,3 @@ func TestScanStillFlagsImpersonatedNoticeSubjects(t *testing.T) {
 		t.Fatalf("reason = %q, want %q", got.Reason, reasonSystemNotice)
 	}
 }
-
-// A body full of URLs must not become a scanning cost of its own.
-func TestScanBoundsHowManyURLsItInspects(t *testing.T) {
-	body := ""
-	for i := 0; i < maxScannedURLs*4; i++ {
-		body += "https://example.com/harmless/" + string(rune('a'+i%26)) + " "
-	}
-	body += "https://evil.example/pickup/x?t=y"
-
-	// Past the cap the trailing hostile link is not seen. That is the accepted
-	// trade — the alternative is letting a message dictate how much work this
-	// scan does on every poll tick — and it costs an advisory banner, never a
-	// protection: the client-side scheme allowlist is unaffected.
-	if got := scanForAppImpersonation("x", body, ""); got.Reason != "" {
-		t.Logf("flagged anyway (%q) — acceptable, the cap is a ceiling not a guarantee", got.Reason)
-	}
-}

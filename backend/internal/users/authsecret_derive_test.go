@@ -7,12 +7,20 @@ import (
 	"testing"
 )
 
-// TestMain lowers the server-side PBKDF2 cost to the floor so the many Create
-// calls here finish; TestDeriveAuthSecretMatchesTheBrowser pins the algorithm.
+// initialHashParams records hashParams before TestMain lowers it so
+// TestHashPasswordUsesCurrentCost still verifies the production default.
+var initialHashParams = hashParams
+
+// TestMain lowers PBKDF2 and Argon2id cost to the library floor so the many
+// Create calls here finish quickly; TestDeriveAuthSecretMatchesTheBrowser pins
+// the PBKDF2 algorithm, and the production-cost tests in rehash_test.go and
+// password_hash_test.go restore password.DefaultParams().
 func TestMain(m *testing.M) {
+	restoreParams := SetHashParamsForTest(fastParams())
 	restore := SetLoginIterationsForTest(MinLoginIterations)
 	code := m.Run()
 	restore()
+	restoreParams()
 	os.Exit(code)
 }
 

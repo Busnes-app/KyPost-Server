@@ -12,13 +12,12 @@ import (
 
 // TestHashPasswordUsesCurrentCost pins the format AND the cost new hashes are
 // written with under production params: Argon2id at hashParams, which starts
-// as password.DefaultParams() and is changed only by SetHashParamsForTest —
-// so a test that never calls it (this one) runs at real production strength.
+// as password.DefaultParams() and is changed only by SetHashParamsForTest.
 func TestHashPasswordUsesCurrentCost(t *testing.T) {
-	if hashParams != password.DefaultParams() {
-		t.Fatalf("hashParams = %+v, want the production default %+v — some other test in this "+
-			"package leaked an override", hashParams, password.DefaultParams())
+	if initialHashParams != password.DefaultParams() {
+		t.Fatalf("initial hashParams = %+v, want the production default %+v", initialHashParams, password.DefaultParams())
 	}
+	defer SetHashParamsForTest(password.DefaultParams())()
 	hash, err := HashPassword(context.Background(), "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
@@ -65,6 +64,7 @@ func withSegment(hash string, index int, replacement string) string {
 // operator who deliberately raised only one of them would have it silently
 // downgraded back down on the next login.
 func TestNeedsRehashOnlyUpgrades(t *testing.T) {
+	defer SetHashParamsForTest(password.DefaultParams())()
 	atCurrent := mintArgon2(t, password.DefaultParams())
 	cases := []struct {
 		name    string
@@ -78,16 +78,16 @@ func TestNeedsRehashOnlyUpgrades(t *testing.T) {
 		{"argon2id at current", atCurrent, false},
 		// Deliberately stronger than the current default on every axis: leave
 		// it alone.
-		{"argon2id stronger", mintArgon2(t, password.Params{Memory: 131072, Time: 5, Threads: 4}), false},
+		{"argon2id stronger", withSegment(atCurrent, 3, "m=131072,t=5,p=4"), false},
 		// Stronger ONLY on the thread axis: the axis most likely to regress if
 		// the comparison were symmetric ("!=" instead of "<") rather than
 		// directional. Must not report true either.
-		{"argon2id more threads is not a downgrade", mintArgon2(t, password.Params{Memory: 65536, Time: 3, Threads: 8}), false},
+		{"argon2id more threads is not a downgrade", withSegment(atCurrent, 3, "m=65536,t=3,p=8"), false},
 		// Stronger on memory, WEAKER on time. Rehashed, and the doc comment
 		// says so: "weaker on any axis" is not the negation of "stronger on
 		// any axis", and 256 MiB at one pass is not stronger than 64 MiB at
 		// three in the direction that matters.
-		{"argon2id 256 MiB but t=1 is weaker on time", mintArgon2(t, password.Params{Memory: 262144, Time: 1, Threads: 4}), true},
+		{"argon2id 256 MiB but t=1 is weaker on time", withSegment(atCurrent, 3, "m=262144,t=1,p=4"), true},
 		// A hash this package's own dependency would refuse to read is not
 		// ours to rehash on a guess.
 		{"argon2id wrong version segment", withSegment(atCurrent, 2, "v=13"), false},
@@ -122,6 +122,7 @@ func TestNeedsRehashOnlyUpgrades(t *testing.T) {
 // TestRehashPasswordUpgradesInPlace covers the upgrade itself: same password,
 // stronger hash, nothing else touched.
 func TestRehashPasswordUpgradesInPlace(t *testing.T) {
+	defer SetHashParamsForTest(password.DefaultParams())()
 	dir := t.TempDir()
 	store, err := LoadOrMigrate(context.Background(), dir, filepath.Join(dir, "admin.env"))
 	if err != nil {

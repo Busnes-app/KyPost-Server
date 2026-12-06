@@ -281,6 +281,9 @@ func TestLocalFlagsSurviveWithoutTaskSync(t *testing.T) {
 	}
 }
 func TestBulkFlagTaskSyncSharesDeadline(t *testing.T) {
+	prevTimeout := flagTaskTimeout
+	flagTaskTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { flagTaskTimeout = prevTimeout })
 	for _, timeout := range []bool{false, true} {
 		t.Run(fmt.Sprintf("timeout=%t", timeout), func(t *testing.T) {
 			f := newKyCalFixture(t)

@@ -525,12 +525,6 @@ const (
 	tickTimeout       = 8 * time.Minute
 	perMessageTimeout = 4 * time.Minute
 
-	// daemonHeartbeatInterval is how often the poller publishes its health to
-	// shared state for the API process to serve. Comfortably under
-	// health.DaemonHeartbeatMaxAge (5m). Poll/maintenance work cannot hold the
-	// publisher's loop; a failed or blocked state write can still age out.
-	daemonHeartbeatInterval = 30 * time.Second
-
 	// stateCleanupInterval is how often processed-message IDs and decisions are
 	// trimmed. Against a 30-day window, a longer gap only means state.db
 	// carries a few extra hours of entries past the cutoff.
@@ -539,6 +533,15 @@ const (
 	// the processed and decisions tables.
 	stateRetentionDays = 30
 )
+
+// daemonHeartbeatInterval is how often the poller publishes its health to
+// shared state for the API process to serve. Comfortably under
+// health.DaemonHeartbeatMaxAge (5m). Poll/maintenance work cannot hold the
+// publisher's loop; a failed or blocked state write can still age out.
+var daemonHeartbeatInterval = 30 * time.Second
+
+// classifyRetryInterval is the backoff between transient classifier attempts.
+var classifyRetryInterval = 5 * time.Second
 
 // cleanupAllUsers trims expired state for every active user. Errors are logged
 // per user and never abort the sweep — one unreadable state directory must not
@@ -2184,7 +2187,7 @@ func buildNativePushData(msg imapadapter.Message, messageKeywords []string, titl
 
 func classifyWithRetry(ctx context.Context, c *classifier.HTTPClient, labels []string, sender, subject, body, tuning string) (string, error) {
 	return retry.Loop(ctx, 3, func(attempt int) time.Duration {
-		return 5 * time.Second
+		return classifyRetryInterval
 	}, func(attempt int) (string, error, bool) {
 		out, err := c.Classify(ctx, labels, sender, subject, body, tuning)
 		if err == nil && out != "" {

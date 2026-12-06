@@ -10,6 +10,10 @@ import (
 )
 
 func TestDaemonHeartbeatContinuesDuringBlockedTick(t *testing.T) {
+	prevHeartbeat := daemonHeartbeatInterval
+	daemonHeartbeatInterval = 50 * time.Millisecond
+	t.Cleanup(func() { daemonHeartbeatInterval = prevHeartbeat })
+
 	mail := &blockingMailbox{entered: make(chan struct{}, 1)}
 	p, user := newTickTestPoller(t, mail)
 	p.cfg.Scan.IntervalSeconds = 1

@@ -572,6 +572,8 @@ func (c *receivingRemote) call(ctx context.Context, args []string, body []byte) 
 	return c.own().call(ctx, args, body)
 }
 
+var receivingAnswerMargin = 5 * time.Second
+
 func (e receivingEndpoint) call(ctx context.Context, args []string, body []byte) (byte, []byte, error) {
 	lost := errors.New("receiving server did not answer")
 	deadline, ok := ctx.Deadline()
@@ -586,7 +588,7 @@ func (e receivingEndpoint) call(ctx context.Context, args []string, body []byte)
 			continue
 		}
 		defer conn.Close()
-		budget := time.Until(deadline) - 5*time.Second
+		budget := time.Until(deadline) - receivingAnswerMargin
 		if budget < time.Millisecond || conn.SetDeadline(deadline) != nil {
 			return 1, nil, lost
 		}

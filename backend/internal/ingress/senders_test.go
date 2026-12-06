@@ -65,16 +65,29 @@ func (h *home) exec(t *testing.T, query string, args ...any) {
 	}
 }
 
-// insertRows inserts rows in batches of 200 (one statement each).
+// insertRows inserts rows in batches of 200 inside one transaction.
 func (h *home) insertRows(t *testing.T, table, cols string, rows [][]any) {
 	t.Helper()
+	if len(rows) == 0 {
+		return
+	}
+	tx, err := h.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	marks := "(" + strings.TrimSuffix(strings.Repeat("?, ", strings.Count(cols, ",")+1), ", ") + ")"
 	for batch := range slices.Chunk(rows, 200) {
 		var args []any
 		for _, r := range batch {
 			args = append(args, r...)
 		}
-		h.exec(t, `INSERT INTO `+table+`(`+cols+`) VALUES `+strings.TrimSuffix(strings.Repeat(marks+", ", len(batch)), ", "), args...)
+		if _, err := tx.Exec(`INSERT INTO `+table+`(`+cols+`) VALUES `+strings.TrimSuffix(strings.Repeat(marks+", ", len(batch)), ", "), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 

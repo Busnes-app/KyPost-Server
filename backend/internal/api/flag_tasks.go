@@ -24,10 +24,11 @@ import (
 
 // Flagged mail makes KyCalendar tasks (docs/KYCALENDAR.md, Tasks).
 const (
-	flagTaskPath    = "/api/tasks/flag"
-	maxFlagSubject  = 255
-	flagTaskTimeout = 5 * time.Second
+	flagTaskPath   = "/api/tasks/flag"
+	maxFlagSubject = 255
 )
+
+var flagTaskTimeout = 5 * time.Second
 
 // flagTaskUser is the user whose flags KyCalendar follows: paired, their KyCalendar switch on
 // and a live SSO link. nil when task sync does not apply.

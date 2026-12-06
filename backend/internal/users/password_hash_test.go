@@ -80,6 +80,7 @@ func TestMalformedHashIsFalseNotError(t *testing.T) {
 // CPU, so contention cannot fake or hide the work. Samples alternate so any
 // slowdown that remains hits both kinds alike.
 func TestOlderCostFailureCostsACurrentVerify(t *testing.T) {
+	defer SetHashParamsForTest(password.DefaultParams())()
 	ctx := context.Background()
 	older, err := password.HashWith("right", fastParams())
 	if err != nil {

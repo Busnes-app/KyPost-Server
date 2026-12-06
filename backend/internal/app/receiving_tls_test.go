@@ -382,6 +382,10 @@ func TestReceivingTLSRefusesBadFrames(t *testing.T) {
 // A replica that accepts the connection and never answers gives exit 1 within the
 // helper's own budget.
 func TestReceivingTLSHungReplica(t *testing.T) {
+	prevMargin := receivingAnswerMargin
+	receivingAnswerMargin = 100 * time.Millisecond
+	t.Cleanup(func() { receivingAnswerMargin = prevMargin })
+
 	f := multiReceivingFixture(t)
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{f.cert}, ClientAuth: tls.RequireAnyClientCert})
 	if err != nil {
@@ -404,12 +408,12 @@ func TestReceivingTLSHungReplica(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	err = remote.forward(ctx, []string{"bind", "hung", tlsSender, "one@example.test"}, nil)
-	if code := exitCode(err); code != 1 || time.Since(start) > 7500*time.Millisecond {
-		t.Fatalf("exit %d after %v, want 1 within the 7s budget", code, time.Since(start))
+	if code := exitCode(err); code != 1 || time.Since(start) > 1500*time.Millisecond {
+		t.Fatalf("exit %d after %v, want 1 within the budget", code, time.Since(start))
 	}
 }
 
