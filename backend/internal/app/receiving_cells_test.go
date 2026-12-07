@@ -153,8 +153,13 @@ func cellsHelper(t *testing.T) (a, b *cellHost, mxKey, mxPin string, remote func
 	return a, b, mxKey, mxPin, remote
 }
 
-func fixtureRelayCell(code byte) (string, bool) {
-	cell, ok := map[byte]string{'a': "cell-a", 'b': "cell-b", 'c': "cell-c"}[code]
+func fixtureRelayCell(code string) (string, bool) {
+	cell, ok := map[string]string{
+		"a":  "cell-a",
+		"b":  "cell-b",
+		"c":  "cell-c",
+		"7b": "cell-ext",
+	}[code]
 	return cell, ok
 }
 
@@ -528,6 +533,80 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 		if got := inbox(t, c.r, c.created[0]); len(got) != 1 {
 			t.Fatalf("%s: want one delivery after sender retries B, got %v", c.masked, got)
 		}
+	}
+}
+
+// An extended 2-character region code (7-prefixed) routes to its cell with the 6 random
+// characters intact, including with a +tag, while bare '7', reserved '77', wrong-length
+// tails and unknown extended codes fall back to the own cell (never contacting the extended
+// cell) and count against the probe budget.
+func TestCrossCellRelayExtendedCode(t *testing.T) {
+	a, b, mxKey, mxPin, _ := cellsHelper(t)
+	ext := newCellHost(t, "bright.falcon.7bk7q2xm@example.test")
+	ext.enrol(t, "mx-a", mxPin)
+	raw, err := json.Marshal(map[string]any{
+		"key": mxKey, "servers": []string{a.addr}, "server_pins": []string{a.pin},
+		"relay_domain": "example.test",
+		"cells": map[string]any{
+			"cell-b":   map[string]any{"servers": []string{b.addr}, "server_pins": []string{b.pin}},
+			"cell-ext": map[string]any{"servers": []string{ext.addr}, "server_pins": []string{ext.pin}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(mxKey), "remote-ext.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KYPOST_RECEIVING_REMOTE", path)
+
+	if code := helperBind("tx-ext", ext.masked, probeSource); code != 0 {
+		t.Fatalf("bind extended-code address %s: exit %d", ext.masked, code)
+	}
+	if a.state(t, "mx-a", "tx-ext") != "gone" || b.state(t, "mx-a", "tx-ext") != "gone" || ext.state(t, "mx-a", "tx-ext") != "staged" {
+		t.Fatalf("extended bind landed A=%s B=%s ext=%s; want only ext staged",
+			a.state(t, "mx-a", "tx-ext"), b.state(t, "mx-a", "tx-ext"), ext.state(t, "mx-a", "tx-ext"))
+	}
+	if code := helperAccept("tx-ext", ext.masked); code != 0 {
+		t.Fatalf("accept extended-code address: exit %d", code)
+	}
+	if ext.state(t, "mx-a", "tx-ext") != "pending" || a.state(t, "mx-a", "tx-ext") != "gone" {
+		t.Fatalf("accept left A=%s ext=%s; want ext pending and nothing in A",
+			a.state(t, "mx-a", "tx-ext"), ext.state(t, "mx-a", "tx-ext"))
+	}
+
+	// Plus-tagged extended address still routes by "7b".
+	tagged := strings.Replace(ext.masked, "@", "+news@", 1)
+	if code := helperBind("tx-ext-tag", tagged, probeSource); code != 0 || ext.state(t, "mx-a", "tx-ext-tag") != "staged" || a.state(t, "mx-a", "tx-ext-tag") != "gone" {
+		t.Fatalf("bind tagged extended %s: exit %d A=%s ext=%s", tagged, code, a.state(t, "mx-a", "tx-ext-tag"), ext.state(t, "mx-a", "tx-ext-tag"))
+	}
+	if code := helperAccept("tx-ext-tag", tagged); code != 0 {
+		t.Fatalf("accept tagged extended: exit %d", code)
+	}
+
+	// Bare '7', reserved '77', wrong random length and unknown extended codes go to own cell A.
+	const badSource = "192.0.2.78"
+	beforeB, beforeExt := b.conns.Load(), ext.conns.Load()
+	badAddrs := []string{
+		"bare.bear.7k7q2xm@example.test",   // bare 7 + 6 random (invalid)
+		"res.ram.77k7q2xm@example.test",    // reserved 77 + 6 random
+		"short.seal.7bk7q2x@example.test",  // 7b + only 5 random
+		"long.lark.7bk7q2xm4@example.test", // 7b + 7 random
+		"unk.urchin.7zk7q2xm@example.test", // unassigned extended code 7z
+	}
+	for i := range probeLimit {
+		rcpt := badAddrs[i%len(badAddrs)]
+		if code := helperBind(fmt.Sprint("bad-ext-", i), rcpt, badSource); code != 3 {
+			t.Fatalf("bad extended %d (%s): exit %d, want 3", i, rcpt, code)
+		}
+	}
+	if code := helperBind("bad-ext-limit", a.masked, badSource); code != 13 {
+		t.Fatalf("past probe budget for bad extended addresses: exit %d, want 13", code)
+	}
+	if b.conns.Load() != beforeB || ext.conns.Load() != beforeExt {
+		t.Fatalf("remote cells contacted for invalid/unknown extended codes: B=%d ext=%d",
+			b.conns.Load()-beforeB, ext.conns.Load()-beforeExt)
 	}
 }
 

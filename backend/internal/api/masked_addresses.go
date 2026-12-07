@@ -64,12 +64,12 @@ func randomPick(list []string) (string, error) {
 	return list[n.Int64()], nil
 }
 
-// randomMaskedAddress draws a local part on domain. code 0 is today's
-// "<adjective>.<animal>.<4 digits>". In multi mode code is the org's cell's relay region code
-// (tenancy.RelayCode) and the local part is masked addresses spec D3 with it in front:
-// "<adjective>.<animal>.<code><6 base32>", so the MX host routes it to that cell (MH10) and
-// the 6 random characters keep the full guessing space.
-func randomMaskedAddress(domain string, code byte) (string, error) {
+// randomMaskedAddress draws a local part on domain. code "" is today's
+// "<adjective>.<animal>.<4 digits>". In multi mode code is the org's cell's prefix-free
+// relay region code (tenancy.RelayCode) and the local part is masked addresses spec D3 with
+// it in front: "<adjective>.<animal>.<code><6 base32>", so the MX host routes it to that
+// cell (MH10) and the 6 random characters keep the full guessing space.
+func randomMaskedAddress(domain, code string) (string, error) {
 	adjective, err := randomPick(maskedAdjectives)
 	if err != nil {
 		return "", err
@@ -78,9 +78,13 @@ func randomMaskedAddress(domain string, code byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if code != 0 {
-		tail := []byte{code}
-		for range 6 {
+	if code != "" {
+		if !tenancy.ValidRelayCode(code) {
+			return "", fmt.Errorf("invalid masked relay region code %q", code)
+		}
+		tail := make([]byte, 0, len(code)+tenancy.RelayRandomLen)
+		tail = append(tail, code...)
+		for range tenancy.RelayRandomLen {
 			n, err := rand.Int(rand.Reader, big.NewInt(int64(len(tenancy.RelayAlphabet))))
 			if err != nil {
 				return "", err
@@ -99,20 +103,20 @@ func randomMaskedAddress(domain string, code byte) (string, error) {
 // relayCode is tenancy.RelayCode; tests give it a cell's code.
 var relayCode = tenancy.RelayCode
 
-// maskedRelayCode is 0 in single mode, else the relay region code of the caller's org's cell
+// maskedRelayCode is "" in single mode, else the relay region code of the caller's org's cell
 // (org is AuthContext.OrgID). A cell with no code refuses creation, so no hosted address
 // lacks its region.
-func (s *Server) maskedRelayCode(ctx context.Context, org string) (byte, error) {
+func (s *Server) maskedRelayCode(ctx context.Context, org string) (string, error) {
 	if s.tenancy == nil {
-		return 0, nil
+		return "", nil
 	}
 	cell, err := tenancy.OrgCell(ctx, s.tenancy, org, s.staffOrg, s.cells)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
 	code, ok := relayCode(cell)
-	if !ok {
-		return 0, tenancy.ErrNoRelayCode
+	if !ok || !tenancy.ValidRelayCode(code) {
+		return "", tenancy.ErrNoRelayCode
 	}
 	return code, nil
 }

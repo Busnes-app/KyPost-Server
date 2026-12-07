@@ -14,12 +14,15 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
-// testRelayCode is the throwaway relay code of the test servers' cell; tenancy's live table
-// stays empty (tenancy.relayCodes).
-const testRelayCode = 'q'
+// testRelayCode and testExtendedRelayCode are throwaway relay codes for test cells; the live
+// table (tenancy.relayCodes) carries only released launch cells.
+const (
+	testRelayCode         = "q"
+	testExtendedRelayCode = "7q"
+)
 
 func init() {
-	relayCode = func(cell string) (byte, bool) {
+	relayCode = func(cell string) (string, bool) {
 		if cell == testCell {
 			return testRelayCode, true
 		}
@@ -28,28 +31,73 @@ func init() {
 }
 
 var (
-	relayShape  = regexp.MustCompile(`^[a-z]+\.[a-z]+\.q[a-z2-7]{6}@relay\.test$`)
-	singleShape = regexp.MustCompile(`^[a-z]+\.[a-z]+\.[1-9][0-9]{3}@relay\.test$`)
+	relayShape    = regexp.MustCompile(`^[a-z]+\.[a-z]+\.q[a-z2-7]{6}@relay\.test$`)
+	extRelayShape = regexp.MustCompile(`^[a-z]+\.[a-z]+\.7q[a-z2-7]{6}@relay\.test$`)
+	singleShape   = regexp.MustCompile(`^[a-z]+\.[a-z]+\.[1-9][0-9]{3}@relay\.test$`)
 )
 
-// D3 with the cell's code (MH10 routes on it): the code is the seventh-from-last character,
-// outside the 6 random ones, and single mode keeps 4 digits.
+// D3 with the cell's variable-length code (MH10 routes on it): both 1-char and 7-prefixed
+// 2-char codes keep the 6 random base32 characters after the code and round-trip through
+// tenancy.ParseRelayCode, invalid codes (including bare "7") are refused, and single mode
+// keeps 4 digits.
 func TestMaskedRelayLocalPart(t *testing.T) {
-	seen := map[string]bool{}
+	seen, seenExt := map[string]bool{}, map[string]bool{}
 	for range 200 {
 		a, err := randomMaskedAddress("relay.test", testRelayCode)
 		if err != nil || !relayShape.MatchString(a) {
 			t.Fatalf("relay address %q: %v", a, err)
 		}
 		local := a[:strings.IndexByte(a, '@')]
-		seen[local[strings.LastIndexByte(local, '.')+2:]] = true
-		s, err := randomMaskedAddress("relay.test", 0)
+		seg := local[strings.LastIndexByte(local, '.')+1:]
+		if got, ok := tenancy.ParseRelayCode(seg); !ok || got != testRelayCode {
+			t.Fatalf("round-trip 1-char address %q: ParseRelayCode(%q) = (%q, %v)", a, seg, got, ok)
+		}
+		seen[seg[len(testRelayCode):]] = true
+
+		ext, err := randomMaskedAddress("relay.test", testExtendedRelayCode)
+		if err != nil || !extRelayShape.MatchString(ext) {
+			t.Fatalf("extended relay address %q: %v", ext, err)
+		}
+		extLocal := ext[:strings.IndexByte(ext, '@')]
+		extSeg := extLocal[strings.LastIndexByte(extLocal, '.')+1:]
+		if got, ok := tenancy.ParseRelayCode(extSeg); !ok || got != testExtendedRelayCode {
+			t.Fatalf("round-trip 2-char address %q: ParseRelayCode(%q) = (%q, %v)", ext, extSeg, got, ok)
+		}
+		seenExt[extSeg[len(testExtendedRelayCode):]] = true
+
+		s, err := randomMaskedAddress("relay.test", "")
 		if err != nil || !singleShape.MatchString(s) {
 			t.Fatalf("single-tenant address %q: %v", s, err)
 		}
 	}
 	if len(seen) < 190 {
-		t.Fatalf("6 random characters drew only %d distinct tails in 200", len(seen))
+		t.Fatalf("6 random characters (1-char code) drew only %d distinct tails in 200", len(seen))
+	}
+	if len(seenExt) < 190 {
+		t.Fatalf("6 random characters (2-char code) drew only %d distinct tails in 200", len(seenExt))
+	}
+	// Live cell round trip: eu-central-1 -> "a" -> address -> ParseRelayCode -> RelayCell -> eu-central-1.
+	liveCode, ok := tenancy.RelayCode("eu-central-1")
+	if !ok || liveCode != "a" {
+		t.Fatalf("RelayCode(eu-central-1) = (%q, %v), want (\"a\", true)", liveCode, ok)
+	}
+	liveAddr, err := randomMaskedAddress("relay.test", liveCode)
+	if err != nil {
+		t.Fatalf("randomMaskedAddress(eu-central-1): %v", err)
+	}
+	liveLocal := liveAddr[:strings.IndexByte(liveAddr, '@')]
+	parsedCode, ok := tenancy.ParseRelayCode(liveLocal[strings.LastIndexByte(liveLocal, '.')+1:])
+	if !ok || parsedCode != liveCode {
+		t.Fatalf("live address %q parsed code = (%q, %v), want %q", liveAddr, parsedCode, ok, liveCode)
+	}
+	if cell, ok := tenancy.RelayCell(parsedCode); !ok || cell != "eu-central-1" {
+		t.Fatalf("RelayCell(%q) = (%q, %v), want eu-central-1", parsedCode, cell, ok)
+	}
+	// Bare '7', reserved '77', and malformed codes cannot generate a relay address.
+	for _, bad := range []string{"7", "77", "77a", "aa", "A", "1"} {
+		if a, err := randomMaskedAddress("relay.test", bad); err == nil {
+			t.Errorf("randomMaskedAddress(%q) = %q, want error", bad, a)
+		}
 	}
 }
 
@@ -99,6 +147,24 @@ func TestMaskedCreateUsesTheOrgsCellCode(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Extended 2-char relay code through the route: keeps the 6 random chars and round-trips.
+	prevRelayCode := relayCode
+	relayCode = func(cell string) (string, bool) {
+		if cell == testCell {
+			return testExtendedRelayCode, true
+		}
+		return prevRelayCode(cell)
+	}
+	t.Cleanup(func() { relayCode = prevRelayCode })
+	if code, extAddr := create(); code != 200 || !regexp.MustCompile(`^[a-z]+\.[a-z]+\.7q[a-z2-7]{6}@example\.test$`).MatchString(extAddr) {
+		t.Fatalf("extended-code masked address %d %q, want cell %s's code %q", code, extAddr, testCell, testExtendedRelayCode)
+	} else {
+		extLocal := extAddr[:strings.IndexByte(extAddr, '@')]
+		if parsed, ok := tenancy.ParseRelayCode(extLocal[strings.LastIndexByte(extLocal, '.')+1:]); !ok || parsed != testExtendedRelayCode {
+			t.Fatalf("created extended address %q did not round-trip: (%q, %v)", extAddr, parsed, ok)
+		}
+	}
+	relayCode = prevRelayCode
 	// A served cell with no code.
 	fx.srv.cells = []string{"nocode-1", testCell}
 	setRegion("nocode-1")

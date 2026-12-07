@@ -676,9 +676,16 @@ section is B.
 - **The masked relay domain stays one domain** (owner decision 7), served by MX hosts in every
   region. Its addresses carry their region:
   - M D3's relay local part is `adjective.animal.` plus 6 random base32 characters. In multi
-    mode a seventh character, placed right after `adjective.animal.` and before the 6, is the cell's code from a fixed table (base32, so at most
-    32 regions). The 6 random characters stay, so the guessing space is unchanged. K's runtime wiring
-    builds D3 with this from the first hosted masked address (K, "Multi-tenant runtime wiring as built"), so no address lacks a region.
+    mode a prefix-free region code from a fixed table sits right after `adjective.animal.` and
+    before the 6 random characters. **Owner decision (2026-12-07):** reserve `7` as the
+    extended-code marker and assign `eu-central-1` = `a` as the first live entry. A region code
+    is either one lowercase base32 character other than `7` (`a`–`z`, `2`–`6`: 31 cells), or
+    `7` followed by one non-`7` base32 character (`7a`–`7z`, `72`–`76`: 31 more cells), leaving
+    `77` reserved so a further tier (`77` + a character, and so on) can open later while staying
+    prefix-free and changing no address already issued. The 6 random characters stay (full
+    32-character base32 alphabet), so the guessing space is unchanged. K's runtime wiring builds
+    D3 with this from the first hosted masked address (K, "Multi-tenant runtime wiring as
+    built"), so no address lacks a region.
   - A cell allocates only under its own code, so two cells never allocate one address, and each
     cell's tombstones cover only its own code.
   - The MX helper reads the code and forwards `bind` and `accept` to that cell's receiving
@@ -1986,11 +1993,14 @@ deployment serves a list of them, `KY_CELLS`, instead of one `KYPOST_REGION`. Wh
 The two MH9 rows left by "MH9 cells as built".
 
 - **Region code table.** `tenancy.relayCodes` maps each cell (KyIdentity `home_region` slug) to
-  its masked relay region code: one lowercase RFC 4648 base32 character (masked addresses spec
-  D3), so at most 32 cells, matching `config.MaxCells`. The code sits right after
-  `adjective.animal.` on the one hosted relay domain ("Mail per region"), and this PR changes
-  neither. `checkRelayTable` refuses a code outside the alphabet, a malformed cell, and a code or
-  cell listed twice.
+  its prefix-free masked relay region code (owner decision, 2026-12-07): either one lowercase
+  RFC 4648 base32 character other than `7` (`a`–`z`, `2`–`6`: 31 cells), or `7` followed by one
+  non-`7` base32 character (`7a`–`7z`, `72`–`76`: 31 more cells; `77` stays reserved for further
+  extension such as `77` + a character without changing issued addresses). The code sits right
+  after `adjective.animal.` and before the 6 random base32 characters on the one hosted relay
+  domain ("Mail per region"). `checkRelayTable` refuses bare `7`, `77`, codes outside the
+  prefix-free grammar, malformed cells, and duplicate codes or cells. `tenancy.ParseRelayCode`
+  extracts the variable-length code and enforces the 6 random base32 characters after it.
   - **The table is append only.** An entry, once released, is never changed, removed or reused,
     and a closed cell keeps its entry: its addresses still exist. `TestRelayCodeTableIsStableAndUnique`
     holds every released entry (`releasedRelayCodes`) as a prefix of the table, and
@@ -2002,12 +2012,11 @@ The two MH9 rows left by "MH9 cells as built".
     address without a code (`maskedRelayCode` refuses one too).
   - **The reverse lookup** (code to cell, with an unknown code going to the MX host's own cell) is
     MH10's: `tenancy.RelayCell` ("MH10 cross-region relay routing as built").
-- **No cell has a code yet: owner decision.** No production cell is configured or documented. The
-  only cells anywhere are the e2e suite's `e2e-1` and `e2e-2` (KyCalendar
-  `e2e/suite/compose/compose.yml`) and spec examples. Until the owner names the launch cells and
-  their codes, every release multi start refuses. The suite's e2e cells have throwaway test
-  codes in kye2e builds only (owner, 2026-11-28: `7` and `6`, `tenancy/relaycodes_kye2e.go`),
-  never in the live table; they take none of the 32 permanently.
+- **First live code assigned (owner decision, 2026-12-07):** `eu-central-1` = `a` is the first
+  entry in `relayCodes` and `releasedRelayCodes`. Any other unassigned cell is still refused at
+  startup. The suite's e2e cells have throwaway extended test codes in `-tags kye2e` builds only
+  (`76` → `e2e-1` and `75` → `e2e-2` in `tenancy/relaycodes_kye2e.go`, moved off `7` when `7`
+  became the extension marker), never in the live table or release/hosted builds.
 - **Runbook.** `docs/CELL-RECOVERY.md`: region-code rules and opening a cell, and regional disaster
   recovery under "Failover and split brain between regions" option 2, with capsules as the floor.
   The order is fixed: record the loss window, fence the old cell, promote, check the promoted
@@ -2029,11 +2038,11 @@ The two MH9 rows left by "MH9 cells as built".
   its own replicas. A cell that has not refuses the handshake (`GatewayFor`, unchanged), so its
   recipients get `451`.
 - **Routing.** `receivingRemote.route` sends `bind` for an address on `relay_domain` whose last
-  local-part segment is 7 base32 characters to the cell its first character names:
-  `tenancy.RelayCell`, the append-only table, still unassigned. Everything else goes to the
-  own cell, which answers as today, counting an unknown relay address against the source's
-  probe budget. That includes primary domains, malformed or short segments, a code with no
-  cell, and a cell missing from `cells`.
+  local-part segment parses via `tenancy.ParseRelayCode` (a prefix-free 1-char `[a-z2-6]` or
+  2-char `7[a-z2-6]` code followed by 6 base32 characters) to the cell `tenancy.RelayCell` names.
+  Everything else goes to the own cell, which answers as today, counting an unknown relay address
+  against the source's probe budget. That includes primary domains, malformed or wrong-length
+  segments, bare `7` or `77`, a code with no cell, and a cell missing from `cells`.
 - **Completion across cells (H5 launch scope).** An unreachable cell's `bind` defers that
   `RCPT TO`, not the transaction. Maddy's outer check sees attempted recipients, including
   refusals; the nested delivery pipeline supplies only accepted recipients from the envelope.

@@ -522,7 +522,7 @@ forward to other cells, enrol its key in each of them (step 3 on one of that cel
 under the same ID), and add `relay_domain` and a `cells` entry per other cell, with that cell's
 replica addresses and `server-pin`, to the remote file ([configuration](CONFIGURATION.md)).
 Then:
-- `bind` for a relay address goes to the cell whose region code is the character after
+- `bind` for a relay address goes to the cell whose prefix-free region code sits right after
   `adjective.animal.` ([CELL-RECOVERY.md](CELL-RECOVERY.md#region-codes)). Primary-domain
   addresses, and a code that names no cell in the file, go to the host's own cell, which
   refuses an unknown one and counts it against the source's budget.

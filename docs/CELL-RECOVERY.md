@@ -21,26 +21,47 @@ no cells and need nothing here: their recovery is [RESTORE.md](RESTORE.md).
 
 ## Region codes
 
-A masked address on the hosted relay domain carries its cell: the character right after
-`adjective.animal.` is the cell's **region code**, one lowercase base32 character (`a`–`z`,
-`2`–`7`). There is one relay domain for every cell. The MX helper reads the code to find the
-cell (MH10).
+A masked address on the hosted relay domain carries its cell: the prefix-free **region code**
+sits right after `adjective.animal.` and before the 6 random lowercase RFC 4648 base32
+characters (`a`–`z`, `2`–`7`). There is one relay domain for every cell. The MX helper parses
+the code (`tenancy.ParseRelayCode`) to find the cell (MH10).
 
-The table is `relayCodes` in `backend/internal/tenancy/relaycodes.go`.
+**Extension scheme (owner decision, 7 Dec 2026):** `7` is reserved as the extended-code marker,
+so codes stay prefix-free and a parser always knows where the code ends:
+
+- **1-character codes (31 cells):** any lowercase base32 character other than `7` (`a`–`z`, `2`–`6`).
+- **2-character extended codes (31 more cells):** `7` followed by any lowercase base32 character
+  other than `7` (`7a`–`7z`, `72`–`76`).
+- **Further extension:** `77` is left unassigned so a future third tier (`77` + a non-`7` base32
+  character, and so on) can open without breaking prefix-freeness or changing any address already
+  issued.
+- The 6 random characters after the code always stay (drawn from the full 32-character base32
+  alphabet, `7` included), so the guessing space is unchanged for every code length.
+
+The live table is `relayCodes` in `backend/internal/tenancy/relaycodes.go`.
 
 | Rule | Why |
 |---|---|
-| One code per cell, one cell per code, at most 32 | The code is a single base32 character |
+| One code per cell, one cell per code | Unambiguous routing and no cross-cell collisions |
+| Prefix-free: `[a-z2-6]` or `7[a-z2-6]`; bare `7` and `77` refused | `7` is the extension marker; keeping codes prefix-free lets parsers find the end of any code and leaves `77` + a character open later |
 | Append only: never change, remove or reuse an entry | Every address allocated under a code keeps it |
 | A closed cell keeps its entry | Its addresses still exist, and a reused code would deliver them to another cell |
 | A cell with no code cannot start | A multi start refuses: `KY_CELLS names a cell with no masked relay region code: <cell>` |
 
-**No cell has a code yet.** The owner names the launch cells and their codes. Until then every
-multi start refuses at this check, test builds included.
+**Assigned live codes:**
+
+| Code | Cell | Assigned |
+|---|---|---|
+| `a` | `eu-central-1` | 2026-12-07 (owner decision) |
+
+Throwaway end-to-end test cells (`e2e-1` = `76`, `e2e-2` = `75`, at the end of the extended
+range) live only in `backend/internal/tenancy/relaycodes_kye2e.go` (`-tags kye2e` builds) and
+are never present in release or hosted builds.
 
 To open a cell:
 
-1. Choose the next unused code. Never reuse one, even a closed cell's.
+1. Choose the next unused code (`b`–`z`, `2`–`6`, then `7a`–`7z`, `72`–`76`). Never assign bare
+   `7` or `77`, and never reuse a code, even a closed cell's.
 2. Add `{code, cell}` to `relayCodes` and the same entry to `releasedRelayCodes` in
    `relaycodes_test.go`, in one reviewed PR. `TestRelayCodeTableIsStableAndUnique` fails if an
    earlier entry changed. `TestRelayCodeTableRefuses` covers the rules.

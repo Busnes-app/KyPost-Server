@@ -57,7 +57,7 @@ pkgs=(./internal/config/ ./internal/tenancy/ ./internal/app/ ./internal/sso/...)
 go vet -tags "$tag" "${pkgs[@]}"
 go test -count=1 -timeout 20m -tags "$tag" "${pkgs[@]}"
 
-# The hosted build compiles, runs only multi with its own issuers, keeps the relay codes empty,
+# The hosted build compiles, runs only multi with its own issuers, keeps the test relay codes out,
 # and does not compile together with kye2e. The rest of sso's suite uses .test issuers, which
 # the hosted build refuses by design.
 go vet -tags kyhosted ./...
