@@ -909,6 +909,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"ssoLinkedAt":        u.SSOLinkedAt,
 		"ssoLinkRevoked":     u.SSOLinkRevoked(),
 	}
+	if s.multiTenant() {
+		me["nativeOnly"] = true
+	}
 	if ac.ExportOnly {
 		me["exportOnly"] = true
 	}

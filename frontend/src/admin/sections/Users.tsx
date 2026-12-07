@@ -384,14 +384,16 @@ export function Users() {
                             >
                               Send Quota
                             </button>
-                            <button
-                              type="button"
-                              className="users-action"
-                              onClick={() => setAssignId(assignId === user.id ? "" : user.id)}
-                              disabled={busy}
-                            >
-                              {assignId === user.id ? "Hide Mailbox" : "Mailbox"}
-                            </button>
+                            {auth.nativeOnly ? null : (
+                              <button
+                                type="button"
+                                className="users-action"
+                                onClick={() => setAssignId(assignId === user.id ? "" : user.id)}
+                                disabled={busy}
+                              >
+                                {assignId === user.id ? "Hide Mailbox" : "Mailbox"}
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="users-action"
@@ -422,7 +424,7 @@ export function Users() {
                           </div>
                         </td>
                         </tr>
-                        {assignId === user.id ? (
+                        {!auth.nativeOnly && assignId === user.id ? (
                           <tr>
                             <td colSpan={4}>
                               <AssignMailbox user={user} unlocked={unlocked} takeConfirm={takeConfirm} onClose={() => setAssignId("")} />

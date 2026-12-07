@@ -23,6 +23,12 @@ func TestHostedBuildRun(t *testing.T) {
 		}
 	}
 	t.Setenv("KYPOST_TENANCY", "multi")
+	for _, args := range [][]string{{"--mode", "server", "-no-such-flag"}, {"--mode", "daemon", "-no-such-flag"}, {"accept-replica-config"}} {
+		if err := Run(args); err == nil || err.Error() != "this is a hosted build: KYPOST_NATIVE_MAIL=true is required" {
+			t.Errorf("%q without KYPOST_NATIVE_MAIL: %v", args, err)
+		}
+	}
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	for _, cmd := range []string{"apply-setup", "setup-status", "migrate-to-postgres", "restore"} {
 		if err := Run([]string{cmd, "-no-such-flag", "x"}); err == nil || err.Error() != cmd+": not available in this hosted build" {
 			t.Errorf("%s: %v", cmd, err)
@@ -37,6 +43,7 @@ func TestHostedBuildRefusesKyWebApp(t *testing.T) {
 		t.Setenv(k, t.TempDir())
 	}
 	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	dir := t.TempDir()
 	t.Setenv("FRONTEND_DIR", dir)
 	for title, refused := range map[string]bool{"KyPost": true, "Krotri Mail": false} {
@@ -59,6 +66,7 @@ func TestHostedBuildRefusesPushRelays(t *testing.T) {
 		t.Setenv(k, t.TempDir())
 	}
 	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	if err := os.WriteFile(os.Getenv("FRONTEND_DIR")+"/index.html", []byte("<title>Krotri Mail</title>"), 0o644); err != nil {
 		t.Fatal(err)
 	}

@@ -159,6 +159,9 @@ func (s *Server) suggestedKeyUserIDs(userID string) []string {
 			return out
 		}
 	}
+	if s.multiTenant() {
+		return out
+	}
 	payload, exists, err := mailmsg.ReadIMAPConfigPayload(s.userIMAPConfigPath(userID), s.imapConfigKeyPath)
 	if err != nil || !exists || strings.TrimSpace(payload.Username) == "" {
 		return out
@@ -187,6 +190,9 @@ func (s *Server) accountAddresses(userID string) []string {
 		if native {
 			return []string{a.Address}
 		}
+	}
+	if s.multiTenant() {
+		return out
 	}
 	payload, exists, err := mailmsg.ReadIMAPConfigPayload(s.userIMAPConfigPath(userID), s.imapConfigKeyPath)
 	if err != nil {

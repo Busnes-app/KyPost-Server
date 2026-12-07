@@ -10,8 +10,12 @@ vi.mock("../../api/mailDefaults", () => ({
   putMailDefaults: (d: unknown) => putMailDefaults(d)
 }));
 
+const auth = vi.hoisted(() => ({ value: { authenticated: true } as { authenticated: boolean; nativeOnly?: boolean } }));
+vi.mock("../../auth", () => ({ useAuth: () => auth.value }));
+
 afterEach(cleanup);
 beforeEach(() => {
+  auth.value = { authenticated: true };
   getMailDefaults.mockReset();
   putMailDefaults.mockReset();
   getMailDefaults.mockResolvedValue({ host: "imap.home.test", port: 993, smtpHost: "", smtpPort: 0 });
@@ -36,5 +40,21 @@ describe("MailDefaults", () => {
     getMailDefaults.mockRejectedValue(new Error("boom"));
     render(<MailDefaults />);
     expect(await screen.findByText(/failed to load current defaults/i)).toBeTruthy();
+  });
+
+  it("hides the defaults form in hosted native-only mode", () => {
+    auth.value = { authenticated: true, nativeOnly: true };
+    render(<MailDefaults />);
+    expect(screen.getByRole("status").textContent).toMatch(/disabled in hosted native mail mode/i);
+    expect(screen.queryByRole("button", { name: /save defaults/i })).toBeNull();
+    expect(getMailDefaults).not.toHaveBeenCalled();
+  });
+
+  it("hides the defaults form when /api/mail-defaults answers 404", async () => {
+    getMailDefaults.mockReset();
+    getMailDefaults.mockRejectedValue(Object.assign(new Error("404 page not found"), { status: 404 }));
+    render(<MailDefaults />);
+    expect((await screen.findByRole("status")).textContent).toMatch(/disabled in hosted native mail mode/i);
+    expect(screen.queryByRole("button", { name: /save defaults/i })).toBeNull();
   });
 });

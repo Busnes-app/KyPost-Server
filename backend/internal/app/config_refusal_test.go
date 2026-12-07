@@ -46,6 +46,7 @@ func TestRunRefusesMultiTenancy(t *testing.T) {
 	t.Setenv("KYPOST_TENANCY", "multi")
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	setObjectStorageEnv(t)
 	for _, mode := range []string{"server", "daemon", "all", "bootstrap-admin"} {
 		err := Run([]string{"--mode", mode})
@@ -82,6 +83,7 @@ func TestRunRefusesMultiWithoutObjectStorage(t *testing.T) {
 	t.Setenv("KYPOST_TENANCY", "multi")
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	t.Setenv("KYPOST_S3_ACCESS_KEY", "test-access")
 	t.Setenv("KYPOST_S3_SECRET_KEY", "test-secret-value")
 	for _, mode := range []string{"server", "daemon", "all"} {
@@ -92,5 +94,34 @@ func TestRunRefusesMultiWithoutObjectStorage(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(configDir, "users.json")); !os.IsNotExist(err) {
 		t.Errorf("users.json was written: %v", err)
+	}
+}
+
+// K2: multi-tenant mode refuses to start in every server mode without KYPOST_NATIVE_MAIL=true,
+// before writing any config or user store.
+func TestRunRefusesMultiWithoutNativeMail(t *testing.T) {
+	for _, val := range []string{"", "false"} {
+		t.Run("native="+val, func(t *testing.T) {
+			configDir := t.TempDir()
+			t.Setenv("CONFIG_DIR", configDir)
+			t.Setenv("STATE_DIR", t.TempDir())
+			t.Setenv("SECRET_DIR", t.TempDir())
+			t.Setenv("KYPOST_TENANCY", "multi")
+			t.Setenv("KY_CELLS", "test-1")
+			t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+			t.Setenv("KYPOST_NATIVE_MAIL", val)
+			setObjectStorageEnv(t)
+			for _, mode := range []string{"server", "daemon", "all"} {
+				err := Run([]string{"--mode", mode})
+				if err == nil || taggedBuild && !strings.Contains(err.Error(), "KYPOST_NATIVE_MAIL=true") {
+					t.Fatalf("%s, test build %v: %v", mode, taggedBuild, err)
+				}
+			}
+			for _, f := range []string{"users.json", "config.yaml"} {
+				if _, err := os.Stat(filepath.Join(configDir, f)); !os.IsNotExist(err) {
+					t.Errorf("%s was written: %v", f, err)
+				}
+			}
+		})
 	}
 }

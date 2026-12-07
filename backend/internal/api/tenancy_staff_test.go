@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -384,12 +386,13 @@ func TestTenancyK6RefusalsAnswer404(t *testing.T) {
 			t.Errorf("%s as staff: %d %s", r.key(), w.Code, w.Body)
 		}
 	}
-	if refused != 9 {
-		t.Errorf("found %d refused routes, want 9", refused)
+	if refused != 10 {
+		t.Errorf("found %d refused routes, want 10", refused)
 	}
 	for _, c := range []struct{ method, path string }{
 		{"POST", "/api/auth/login"}, {"GET", "/api/auth/login-params?username=x"},
 		{"POST", "/api/notifications/review-pairing"},
+		{"GET", "/api/mail-defaults"},
 		{"GET", "/api/imap/config"}, {"POST", "/api/imap/config"}, {"DELETE", "/api/imap/config"}, {"POST", "/api/imap/test"},
 	} {
 		if w := fx.call(fx.a, c.method, c.path, `{}`, nil); w.Code != http.StatusNotFound || strings.TrimSpace(w.Body.String()) != "404 page not found" {
@@ -407,6 +410,81 @@ func TestTenancyK6RefusalsAnswer404(t *testing.T) {
 	}
 	if fx.srv.ssoStore.Load().AutoProvision {
 		t.Error("AutoProvision was stored in multi mode")
+	}
+}
+
+// K2/K6: multi mode reports nativeOnly=true on /api/auth/me (absent in single mode),
+// refuses direct IMAP/mail-defaults handler calls with 404, and never falls back to
+// imap-config.json in PGP bootstrap or outbound mail config.
+func TestMultiTenantNativeOnlyAndNoIMAPFallback(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	fx.srv.imapConfigKeyPath = filepath.Join(t.TempDir(), "imap-config.key")
+	// Even if a leftover imap-config.json exists on disk for a non-native account (staff has no
+	// native mailbox), multi mode must ignore it completely.
+	if err := writeIMAPConfigPayload(fx.srv.userIMAPConfigPath(staff.ID), fx.srv.imapConfigKeyPath, imapConfigPayload{
+		Host: "imap.outside.test", Port: 993, Username: "alice@outside.test", Password: "secret", Mailbox: "INBOX",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := fx.call(fx.a, http.MethodGet, "/api/auth/me", "", nil); w.Code != http.StatusOK {
+		t.Fatalf("multi /api/auth/me: %d %s", w.Code, w.Body)
+	} else {
+		var me map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &me); err != nil {
+			t.Fatal(err)
+		}
+		if me["nativeOnly"] != true {
+			t.Errorf("multi /api/auth/me nativeOnly = %v, want true", me["nativeOnly"])
+		}
+	}
+	if w := fx.staffCall(staff, http.MethodGet, "/api/pgp/bootstrap", "", ""); w.Code != http.StatusOK {
+		t.Fatalf("multi /api/pgp/bootstrap: %d %s", w.Code, w.Body)
+	} else {
+		var boot struct {
+			SuggestedUserIDs []string `json:"suggestedUserIDs"`
+			AccountAddresses []string `json:"accountAddresses"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &boot); err != nil {
+			t.Fatal(err)
+		}
+		if len(boot.SuggestedUserIDs) != 0 || len(boot.AccountAddresses) != 0 {
+			t.Errorf("multi /api/pgp/bootstrap leaked IMAP config: %+v", boot)
+		}
+	}
+	if _, _, err := fx.srv.outboundMailConfig(staff.ID); !errors.Is(err, errNativeRelayUnavailable) {
+		t.Errorf("multi outboundMailConfig: got %v, want errNativeRelayUnavailable", err)
+	}
+	// Defense in depth: handlers refuse directly even if invoked without offInMulti.
+	for _, fn := range []struct {
+		name string
+		h    http.HandlerFunc
+	}{
+		{"handleIMAPConfig", fx.srv.handleIMAPConfig},
+		{"handleIMAPTest", fx.srv.handleIMAPTest},
+		{"handleMailDefaults", fx.srv.handleMailDefaults},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		w := httptest.NewRecorder()
+		fn.h(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s direct in multi mode: %d, want 404", fn.name, w.Code)
+		}
+	}
+	// Single-tenant /api/auth/me omits nativeOnly completely.
+	single, _, member := adminAndMember(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	authRequestAs(single, req, member.ID)
+	w := httptest.NewRecorder()
+	single.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("single /api/auth/me: %d %s", w.Code, w.Body)
+	}
+	var singleMe map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &singleMe); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := singleMe["nativeOnly"]; present {
+		t.Errorf("single /api/auth/me must omit nativeOnly, got %v", singleMe["nativeOnly"])
 	}
 }
 
