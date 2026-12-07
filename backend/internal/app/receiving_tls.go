@@ -517,10 +517,10 @@ func validRemoteRoute(servers, pins []string) bool {
 func (c *receivingRemote) own() receivingEndpoint { return receivingEndpoint{c.Servers, c.tls} }
 
 // route is the cell a recipient's bind goes to (MH10): on the relay domain, the cell whose
-// region code is the character after adjective.animal., read without a +tag (sso.PlusBase,
-// as bind resolves it); everything else, and a code that names no cell this host forwards
-// to, goes to this host's own cell, which answers it. The bind still carries the recipient
-// as received.
+// prefix-free region code sits right after adjective.animal. (followed by 6 base32 chars),
+// read without a +tag (sso.PlusBase, as bind resolves it); everything else, and a code that
+// names no cell this host forwards to, goes to this host's own cell, which answers it. The
+// bind still carries the recipient as received.
 func (c *receivingRemote) route(recipient string) string {
 	recipient = sso.PlusBase(recipient)
 	at := strings.LastIndexByte(recipient, '@')
@@ -528,11 +528,14 @@ func (c *receivingRemote) route(recipient string) string {
 		return ""
 	}
 	local := strings.ToLower(recipient[:at])
-	random := local[strings.LastIndexByte(local, '.')+1:]
-	if strings.Count(local, ".") != 2 || len(random) != 7 || strings.Trim(random, tenancy.RelayAlphabet) != "" {
+	if strings.Count(local, ".") != 2 {
 		return ""
 	}
-	if cell, ok := relayCellFor(random[0]); ok {
+	code, ok := tenancy.ParseRelayCode(local[strings.LastIndexByte(local, '.')+1:])
+	if !ok {
+		return ""
+	}
+	if cell, ok := relayCellFor(code); ok {
 		if _, ok := c.Cells[cell]; ok {
 			return cell
 		}

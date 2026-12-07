@@ -7,40 +7,104 @@ import (
 	"strings"
 )
 
-// RelayAlphabet is RFC 4648 base32, lowercase (masked addresses spec D3), so at most 32 cells.
+// RelayAlphabet is RFC 4648 base32, lowercase (masked addresses spec D3).
 const RelayAlphabet = "abcdefghijklmnopqrstuvwxyz234567"
 
+// RelayExtendMarker is reserved as the prefix for extended masked relay region codes
+// (owner decision, 2026-12-07). A code is zero or more RelayExtendMarker bytes followed by
+// one non-marker character from RelayAlphabet (currently 1 or 2 characters: [a-z2-6] or
+// 7[a-z2-6]), so codes stay prefix-free and further tiers (77 + character, ...) can open
+// without changing any address already issued.
+const RelayExtendMarker byte = '7'
+
+// RelayRandomLen is the number of random base32 characters after the region code (M D3).
+const RelayRandomLen = 6
+
+// maxRelayCodeLen is the maximum length of a currently-opened relay code tier (1 = [a-z2-6],
+// 2 = 7[a-z2-6]). Raising this constant opens 77 + char without changing any issued address.
+const maxRelayCodeLen = 2
+
 // relayCode is one cell's masked relay region code (multi-host spec, "Mail per region", MH9):
-// the character right after `adjective.animal.` in a relay-domain masked address.
+// the prefix-free code right after `adjective.animal.` and before the 6 random base32
+// characters in a relay-domain masked address.
 type relayCode struct {
-	code byte
+	code string
 	cell string
 }
 
 // relayCodes is the masked relay region code table, and the one place the live allocation
 // goes. Append only: an entry, once released, is never changed, removed or reused, because
-// every address allocated under it keeps the code. A closed cell keeps its entry. No cell has
-// one yet: the owner assigns the launch cells (multi-host spec, "MH9 region codes and
-// recovery as built"), and until then no release can start multi mode. The throwaway test
-// codes are in the package's end-to-end build file, never here.
-var relayCodes = []relayCode{}
+// every address allocated under it keeps the code. A closed cell keeps its entry. The
+// throwaway test codes are in the package's end-to-end build file, never here.
+var relayCodes = []relayCode{
+	{"a", "eu-central-1"},
+}
 
 var cellSlug = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 
-// checkRelayTable refuses a table with a code outside RelayAlphabet, a cell that is not a
-// KyIdentity home region slug, or a code or cell listed twice.
+// ValidRelayCode reports whether code is a valid prefix-free masked relay region code:
+// one lowercase base32 character other than RelayExtendMarker ('7'), or RelayExtendMarker
+// followed by one non-marker character from RelayAlphabet. Refusing bare "7" and "77" keeps
+// codes prefix-free and leaves "77" + a character open for a future third tier.
+func ValidRelayCode(code string) bool {
+	if len(code) < 1 || len(code) > maxRelayCodeLen {
+		return false
+	}
+	for i := range len(code) - 1 {
+		if code[i] != RelayExtendMarker {
+			return false
+		}
+	}
+	last := code[len(code)-1]
+	return last != RelayExtendMarker && strings.IndexByte(RelayAlphabet, last) >= 0
+}
+
+// ParseRelayCode reads the prefix-free masked relay region code from segment, the part of a
+// relay-domain local part after "adjective.animal." ("<code><6 base32>"). Leading
+// RelayExtendMarker bytes extend the code until the first non-marker character, and exactly
+// RelayRandomLen lowercase base32 characters must follow.
+func ParseRelayCode(segment string) (string, bool) {
+	if len(segment) < 1+RelayRandomLen || len(segment) > maxRelayCodeLen+RelayRandomLen {
+		return "", false
+	}
+	for i := range len(segment) {
+		if strings.IndexByte(RelayAlphabet, segment[i]) < 0 {
+			return "", false
+		}
+	}
+	codeLen := 1
+	for codeLen < len(segment) && segment[codeLen-1] == RelayExtendMarker {
+		codeLen++
+	}
+	if len(segment) != codeLen+RelayRandomLen {
+		return "", false
+	}
+	code := segment[:codeLen]
+	if !ValidRelayCode(code) {
+		return "", false
+	}
+	return code, true
+}
+
+// checkRelayTable refuses a table with an invalid or non-prefix-free code, a cell that is
+// not a KyIdentity home region slug, or a code or cell listed twice.
 func checkRelayTable(table []relayCode) error {
-	codes, cells := map[byte]bool{}, map[string]bool{}
+	codes, cells := map[string]bool{}, map[string]bool{}
 	for _, e := range table {
 		switch {
-		case !strings.ContainsRune(RelayAlphabet, rune(e.code)):
-			return fmt.Errorf("tenancy: masked relay code %q for %s is not a lowercase base32 character", e.code, e.cell)
+		case !ValidRelayCode(e.code):
+			return fmt.Errorf("tenancy: masked relay code %q for %s is not a valid prefix-free base32 region code", e.code, e.cell)
 		case !cellSlug.MatchString(e.cell):
 			return fmt.Errorf("tenancy: masked relay code %q names %q, not a KyIdentity home region slug", e.code, e.cell)
 		case codes[e.code]:
 			return fmt.Errorf("tenancy: masked relay code %q is assigned twice", e.code)
 		case cells[e.cell]:
 			return fmt.Errorf("tenancy: cell %s has two masked relay codes", e.cell)
+		}
+		for seen := range codes {
+			if strings.HasPrefix(e.code, seen) || strings.HasPrefix(seen, e.code) {
+				return fmt.Errorf("tenancy: masked relay code %q conflicts with prefix %q", e.code, seen)
+			}
 		}
 		codes[e.code], cells[e.cell] = true, true
 	}
@@ -75,7 +139,7 @@ func checkCellCodes(table []relayCode, cells []string) error {
 // RelayCell is the cell whose masked relay region code is code, if the table has one. An MX
 // host sends a relay address with no such cell to its own cell, which answers it as unknown
 // (MH10).
-func RelayCell(code byte) (string, bool) {
+func RelayCell(code string) (string, bool) {
 	for _, e := range relayCodes {
 		if e.code == code {
 			return e.cell, true
@@ -85,11 +149,11 @@ func RelayCell(code byte) (string, bool) {
 }
 
 // RelayCode is cell's masked relay region code, if the table has one.
-func RelayCode(cell string) (byte, bool) {
+func RelayCode(cell string) (string, bool) {
 	for _, e := range relayCodes {
 		if e.cell == cell {
 			return e.code, true
 		}
 	}
-	return 0, false
+	return "", false
 }
