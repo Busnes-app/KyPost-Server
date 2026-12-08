@@ -252,3 +252,20 @@ Next integration must route pickup notifications and applicable system/probe mai
 all PGP/device gates and the send-success meaning. Live tests need an operator
 account, authorized sender and controlled recipient; use the
 [provider matrix](TURNKEY_MAIL_STACK_PLAN.md#operator-owned-relay-test-matrix).
+
+## Same-cell local delivery
+
+A recipient on an established native domain whose address resolves to an active
+mailbox in this install's ledger is delivered by a direct handoff into that
+mailbox, with no SMTP hop and no `native-relay.json`. Each local recipient is its
+own outbox slot (`OutboundDelivery.Local`); external recipients keep the relay
+path, so a send mixing both still needs the relay and fails closed without it.
+
+- Sender authority, send quota and the paid-before-external-send rule run
+  unchanged at enqueue. Local slots spend no cell external-send budget.
+- The recipient side re-checks a fresh domain proof, directory, active mailbox,
+  recipient org receiving status, cell membership and the org storage pool
+  (`tenancy.Gate.ReceiveLocal`), the mailbox quota, incoming PGP sealing and
+  sender blocks. Refusals are bounded SMTP-equivalent codes: 4xx retries, 5xx ends.
+- Replays are idempotent through the `native-local` receipt gateway
+  (`<outbox id>:<sequence>`), checked before the pool is charged.

@@ -20,9 +20,9 @@ const (
 	livePins    = 2
 )
 
-// ReservedGateways are the single-tenant ingress gateway IDs. They can never be enrolled,
+// ReservedGateways are the internal/single-tenant ingress gateway IDs. They can never be enrolled,
 // and a pin row naming one is refused.
-var ReservedGateways = []string{"maddy-local", "cloudflare-worker", "cloudflare-continuous"}
+var ReservedGateways = []string{"maddy-local", "cloudflare-worker", "cloudflare-continuous", "native-local"}
 
 var (
 	gatewayIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -31,7 +31,7 @@ var (
 
 // Errors of the gateway functions. None names a key.
 var (
-	ErrGatewayID       = errors.New("a gateway ID is 1-63 lowercase letters, digits and hyphens, and maddy-local, cloudflare-worker and cloudflare-continuous are reserved")
+	ErrGatewayID       = errors.New("a gateway ID is 1-63 lowercase letters, digits and hyphens, and maddy-local, cloudflare-worker, cloudflare-continuous and native-local are reserved")
 	ErrGatewaySPKI     = errors.New("a pin is the key's SPKI SHA-256 as 64 lowercase hex digits")
 	ErrGatewayRetired  = errors.New("this gateway ID is retired and takes no new pins")
 	ErrGatewayKeyUsed  = errors.New("this key was enrolled before; generate a new key")

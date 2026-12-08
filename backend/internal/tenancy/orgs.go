@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/textproto"
 	"slices"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // The entitlement cache (K8, K "Lifecycle"). One elected poller writes it from
@@ -362,4 +364,67 @@ func OrgCell(ctx context.Context, db *sql.DB, org, staffOrg string, cells []stri
 		return cells[0], nil
 	}
 	return "", ErrOrgCell
+}
+
+// ReceiveLocal enforces recipient org status, cell membership and the org storage pool for
+// same-cell native-to-native delivery (without SMTP/MX). It returns ctx bound to the
+// recipient's org (dbbackend.WithOrg) for per-org database pool fairness, and maps refusals
+// to bounded SMTP-equivalent *textproto.Error codes:
+// 550 (deletion_scheduled/deleted or foreign cell), 451 (suspended/disabled/stale/store error),
+// 452 (storage pool temporary grace exceeded), 552 (storage pool hard refusal).
+func (g *Gate) ReceiveLocal(ctx context.Context, issuer, subject string, bytes int64) (context.Context, func(), error) {
+	ctx, reserved, err := g.receiveLocal(ctx, issuer, subject, bytes)
+	if err != nil || reserved == "" {
+		return ctx, func() {}, err
+	}
+	// Call when the message was not stored, so a retry is not charged twice.
+	return ctx, func() { _ = ReleaseMail(context.WithoutCancel(ctx), g.DB, reserved, bytes) }, nil
+}
+
+func (g *Gate) receiveLocal(ctx context.Context, issuer, subject string, bytes int64) (context.Context, string, error) {
+	if g == nil || g.DB == nil {
+		return ctx, "", &textproto.Error{Code: 451, Msg: "recipient organisation gate unavailable"}
+	}
+	org, err := SubjectOrg(ctx, g.DB, issuer, subject)
+	if err != nil {
+		return ctx, "", &textproto.Error{Code: 451, Msg: "recipient organisation state unavailable"}
+	}
+	if org != "" {
+		ctx = dbbackend.WithOrg(ctx, org)
+	}
+	if org != "" && org == g.StaffOrg {
+		return ctx, "", nil
+	}
+	if org == "" {
+		return ctx, "", &textproto.Error{Code: 451, Msg: "recipient organisation temporarily unavailable"}
+	}
+	o, err := LookupOrg(ctx, g.DB, org)
+	if err != nil {
+		return ctx, "", &textproto.Error{Code: 451, Msg: "recipient organisation state unavailable"}
+	}
+	if len(g.Cells) > 0 && o.Known && !slices.Contains(g.Cells, o.HomeRegion) {
+		return ctx, "", &textproto.Error{Code: 550, Msg: "unknown recipient"}
+	}
+	switch o.Receiving() {
+	case ReceiveAccept:
+	case ReceiveUnknown:
+		return ctx, "", &textproto.Error{Code: 550, Msg: "unknown recipient"}
+	default:
+		return ctx, "", &textproto.Error{Code: 451, Msg: "recipient organisation temporarily unavailable"}
+	}
+	now := time.Now
+	if g.Now != nil {
+		now = g.Now
+	}
+	answer, err := ReserveMail(ctx, g.DB, []MailReservation{{Org: org, Bytes: bytes, Limit: o.Quotas.StorageBytes}}, now())
+	if err != nil {
+		return ctx, "", &textproto.Error{Code: 451, Msg: "recipient organisation storage unavailable"}
+	}
+	if answer == PoolMailTemporary {
+		return ctx, "", &textproto.Error{Code: 452, Msg: "recipient organisation storage temporarily full"}
+	}
+	if answer == PoolMailRefuse {
+		return ctx, "", &textproto.Error{Code: 552, Msg: "recipient organisation storage full"}
+	}
+	return ctx, org, nil
 }

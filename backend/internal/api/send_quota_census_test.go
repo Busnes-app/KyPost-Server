@@ -14,7 +14,7 @@ import (
 // is charged by their callers instead (admitSend, chargeSend).
 var sendSinks = map[string]bool{
 	"SMTPDeliver": true, "SMTPDeliverPrepared": true, "Deliver": true, "NativeOutbound": true,
-	"directDeliver": true, "deliverDirect": true, "DeliverID": true, "DeliverDirect": true, "deliverID": true, "finishNativeDirectSend": true,
+	"directDeliver": true, "deliverDirect": true, "deliverLocal": true, "DeliverID": true, "DeliverDirect": true, "deliverID": true, "finishNativeDirectSend": true,
 	"nativeOutbound": true, "finishMailSend": true, "finishNativeSend": true, "deliverIMAP": true,
 	"sendPickupNotifications": true, "sendPickupNotification": true,
 }
@@ -28,6 +28,7 @@ var sendCallers = map[string]string{
 	"mailmsg.DeliverDirect":         "tracked transport wrapper reached from charged durable native claims",
 	"mailmsg.deliverID":             "shared transport body reached only through the two transport wrappers",
 	"sso.deliverDirect":             "per-recipient transport after the same charged outbox claim as sso.deliver",
+	"sso.deliverLocal":              "same-cell local handoff after the same charged outbox claim as sso.deliver",
 	"api.finishNativeDirectSend":    "a sink reached only from finishNativeSend; recipients charged before enqueue",
 	"api.handleMailSend":            "admitSend",
 	"api.handleMailSendPGP":         "admitSend",

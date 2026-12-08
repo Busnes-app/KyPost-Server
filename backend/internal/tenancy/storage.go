@@ -265,6 +265,14 @@ func ReserveMail(ctx context.Context, db *sql.DB, reservations []MailReservation
 	return answer, tx.Commit()
 }
 
+// ReleaseMail returns bytes ReserveMail took when the message was then not stored.
+func ReleaseMail(ctx context.Context, db *sql.DB, org string, bytes int64) error {
+	_, err := db.ExecContext(ctx, `UPDATE org_storage SET
+    used_bytes = CASE WHEN used_bytes > ? THEN used_bytes - ? ELSE 0 END,
+    admitted_bytes = CASE WHEN admitted_bytes > ? THEN admitted_bytes - ? ELSE 0 END WHERE org_id = ?`, bytes, bytes, bytes, bytes, org)
+	return err
+}
+
 // StorageReportOrg holds one report's membership and pre-scan reservation watermark.
 // It is not an authorization cache.
 type StorageReportOrg struct {
