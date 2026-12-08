@@ -1,3 +1,4 @@
+import { useAuth } from "../../auth";
 import { PanelTabs } from "../../components/PanelTabs";
 import { ApplicationRuntime } from "../../admin/sections/ApplicationRuntime";
 import { SSOConfig } from "../../admin/sections/SSOConfig";
@@ -31,6 +32,7 @@ import { SenderBlocks } from "../../admin/sections/SenderBlocks";
  * account's OWN labels live on Email Labels and are not affected by it.
  */
 export function ServerPanel() {
+  const { nativeOnly } = useAuth();
   return (
     <section className="panel">
       <div className="config-header">
@@ -52,7 +54,7 @@ export function ServerPanel() {
           { id: "mail-addresses", label: "Mail addresses", body: <><MailAddresses /><MaskedDomains /></> },
           { id: "quarantine", label: "Quarantine", body: <Quarantine /> },
           { id: "sender-blocks", label: "Sender blocks", body: <SenderBlocks /> },
-          { id: "mail-defaults", label: "Default Mail Server", body: <MailDefaults /> },
+          ...(nativeOnly ? [] : [{ id: "mail-defaults", label: "Default Mail Server", body: <MailDefaults /> }]),
           { id: "label-rules", label: "Default Labels", body: <LabelRules /> },
           { id: "wkd-domains", label: "WKD Domains", body: <WkdDomains /> },
           { id: "users", label: "Manage Users", body: <Users /> }

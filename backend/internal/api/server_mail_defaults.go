@@ -39,6 +39,10 @@ func (s *Server) loadMailDefaults() (mailDefaults, error) {
 }
 
 func (s *Server) handleMailDefaults(w http.ResponseWriter, r *http.Request) {
+	if s.multiTenant() {
+		http.NotFound(w, r)
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		d, err := s.loadMailDefaults()

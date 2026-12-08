@@ -17,9 +17,13 @@ vi.mock("../../api/client", () => ({
 const getMailDefaults = vi.fn();
 vi.mock("../../api/mailDefaults", () => ({ getMailDefaults: () => getMailDefaults() }));
 
+const auth = vi.hoisted(() => ({ value: { authenticated: true } as { authenticated: boolean; nativeOnly?: boolean } }));
+vi.mock("../../auth", () => ({ useAuth: () => auth.value }));
+
 afterEach(cleanup);
 
 beforeEach(() => {
+  auth.value = { authenticated: true };
   getJSON.mockReset();
   postJSON.mockReset();
   deleteJSON.mockReset();
@@ -112,6 +116,23 @@ describe("EmailServer", () => {
         })
       )
     );
+  });
+  it("hides the IMAP form in hosted native-only mode without fetching /api/imap/config", () => {
+    auth.value = { authenticated: true, nativeOnly: true };
+    render(<EmailServer />);
+    expect(screen.getByRole("status").textContent).toMatch(/managed automatically/i);
+    expect(screen.queryByLabelText(/^host$/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Test connection" })).toBeNull();
+    expect(getJSON).not.toHaveBeenCalled();
+  });
+
+  it("hides the IMAP form when /api/imap/config answers 404", async () => {
+    getJSON.mockRejectedValue(Object.assign(new Error("404 page not found"), { status: 404 }));
+    render(<EmailServer />);
+    expect((await screen.findByRole("status")).textContent).toMatch(/managed automatically/i);
+    expect(screen.queryByLabelText(/^host$/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
 });
 

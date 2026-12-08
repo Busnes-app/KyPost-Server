@@ -1,10 +1,17 @@
 import { useEffect, useState } from "react";
 import { deleteJSON, getJSON, postJSON, toErrorMessage } from "../../api/client";
 import { getMailDefaults } from "../../api/mailDefaults";
+import { useAuth } from "../../auth";
 import type { IMAPConfigStatus, IMAPForm } from "../../pages/config/settings";
+
+function isNotFound(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "status" in error && (error as { status?: unknown }).status === 404;
+}
 
 /** onSaved: called after the account is saved (encryption setup reloads its addresses). */
 export function EmailServer({ onSaved }: { onSaved?: () => void } = {}) {
+  const { nativeOnly } = useAuth();
+  const [imapUnavailable, setImapUnavailable] = useState(false);
   const [imapStatus, setImapStatus] = useState<IMAPConfigStatus | null>(null);
   const [imapForm, setImapForm] = useState<IMAPForm>({
     host: "",
@@ -46,8 +53,15 @@ export function EmailServer({ onSaved }: { onSaved?: () => void } = {}) {
   }
 
   useEffect(() => {
-    void refreshIMAPStatus().catch(() => undefined);
-  }, []);
+    if (nativeOnly) {
+      return;
+    }
+    void refreshIMAPStatus().catch((error: unknown) => {
+      if (isNotFound(error)) {
+        setImapUnavailable(true);
+      }
+    });
+  }, [nativeOnly]);
 
   async function saveIMAPConfig() {
     setImapBusy(true);
@@ -106,6 +120,16 @@ export function EmailServer({ onSaved }: { onSaved?: () => void } = {}) {
     } finally {
       setImapBusy(false);
     }
+  }
+
+  if (nativeOnly || imapUnavailable) {
+    return (
+      <div className="config-card">
+        <p className="notice" role="status">
+          Your mailbox is managed automatically. External IMAP and SMTP server settings are not used here.
+        </p>
+      </div>
+    );
   }
 
   const managed = imapStatus?.managed === true;

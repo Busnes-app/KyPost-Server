@@ -40,6 +40,7 @@ func TestHostedBuildMode(t *testing.T) {
 // acts on a single-tenant install is refused.
 func TestHostedBuildCommands(t *testing.T) {
 	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	for _, args := range [][]string{nil, {"--mode", "server"}, {"--mode", "daemon"}, {"-mode", "bootstrap-admin"},
 		{"receiving", "serve", "--tls"}, {"receiving", "gateway"}, {"accept-replica-config", "x"}, {"migrate-native"}} {
 		if err := HostedCommand(args); err != nil {
@@ -51,6 +52,35 @@ func TestHostedBuildCommands(t *testing.T) {
 		if err := HostedCommand([]string{cmd}); err == nil || err.Error() != cmd+": not available in this hosted build" {
 			t.Errorf("%q: got %v, want the hosted refusal", cmd, err)
 		}
+	}
+}
+
+// K2: the hosted build refuses server modes and accept-replica-config unless KYPOST_NATIVE_MAIL=true,
+// while stateless MX receiving commands and migrate-native remain allowed without it.
+func TestHostedBuildRequiresNativeMail(t *testing.T) {
+	t.Setenv("KYPOST_TENANCY", "multi")
+	const want = "this is a hosted build: KYPOST_NATIVE_MAIL=true is required"
+	for _, v := range []string{"unset", "", "false"} {
+		t.Run(v, func(t *testing.T) {
+			t.Setenv("KYPOST_NATIVE_MAIL", v)
+			if v == "unset" {
+				os.Unsetenv("KYPOST_NATIVE_MAIL")
+			}
+			for _, args := range [][]string{nil, {"--mode", "server"}, {"--mode", "daemon"}, {"accept-replica-config"}} {
+				if err := HostedCommand(args); err == nil || err.Error() != want {
+					t.Errorf("%q: got %v, want %q", args, err, want)
+				}
+			}
+			for _, args := range [][]string{{"receiving", "serve", "--tls"}, {"receiving", "gateway"}, {"migrate-native"}} {
+				if err := HostedCommand(args); err != nil {
+					t.Errorf("%q should not require KYPOST_NATIVE_MAIL: %v", args, err)
+				}
+			}
+		})
+	}
+	t.Setenv("KYPOST_NATIVE_MAIL", "bogus")
+	if err := HostedCommand([]string{"--mode", "server"}); err == nil {
+		t.Error("bogus KYPOST_NATIVE_MAIL accepted")
 	}
 }
 

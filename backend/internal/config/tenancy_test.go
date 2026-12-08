@@ -49,6 +49,7 @@ func TestCheckEnvRefusesMulti(t *testing.T) {
 	t.Setenv("KYPOST_TENANCY", "multi")
 	t.Setenv("KY_CELLS", "test-1")
 	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	setS3(t)
 	if err := CheckEnv(); taggedBuild && err != nil || !taggedBuild && (err == nil || !strings.Contains(err.Error(), ErrMultiTenancyUnavailable.Error())) {
 		t.Fatalf("multi, test build %v: %v", taggedBuild, err)
@@ -61,10 +62,35 @@ func TestCheckEnvRefusesMulti(t *testing.T) {
 		t.Setenv("KYPOST_TENANCY", v)
 		t.Setenv("KYPOST_STAFF_ORG_ID", "")
 		t.Setenv("KY_CELLS", "")
+		t.Setenv("KYPOST_NATIVE_MAIL", "")
 		clearS3(t)
 		if err := CheckEnv(); err != nil {
 			t.Fatalf("%q: %v", v, err)
 		}
+	}
+}
+
+// K2: multi-tenant mode requires KYPOST_NATIVE_MAIL=true; unset, false or invalid values
+// are refused at startup, while single-tenant installs keep native mail opt-in.
+func TestCheckEnvMultiRequiresNativeMail(t *testing.T) {
+	hostedScannerEnv(t)
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KY_CELLS", "test-1")
+	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+	setS3(t)
+	for _, v := range []string{"", "false", "bogus"} {
+		t.Setenv("KYPOST_NATIVE_MAIL", v)
+		err := CheckEnv()
+		if err == nil {
+			t.Fatalf("multi with KYPOST_NATIVE_MAIL=%q accepted", v)
+		}
+		if taggedBuild && !strings.Contains(err.Error(), "KYPOST_NATIVE_MAIL") {
+			t.Fatalf("multi with KYPOST_NATIVE_MAIL=%q: got %v, want KYPOST_NATIVE_MAIL refusal", v, err)
+		}
+	}
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
+	if err := CheckEnv(); taggedBuild && err != nil {
+		t.Fatalf("multi with KYPOST_NATIVE_MAIL=true: %v", err)
 	}
 }
 

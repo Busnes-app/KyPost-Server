@@ -3,10 +3,12 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Users } from "./Users";
 
-vi.mock("../../auth", () => ({ useAuth: () => ({ authenticated: true, userId: "admin", ssoSession: false }) }));
+const auth = vi.hoisted(() => ({ value: { authenticated: true, userId: "admin", ssoSession: false } as { authenticated: boolean; userId: string; ssoSession: boolean; nativeOnly?: boolean } }));
+vi.mock("../../auth", () => ({ useAuth: () => auth.value }));
 vi.mock("./AssignMailbox", () => ({ AssignMailbox: () => null }));
+const listUsers = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 vi.mock("../../api/users", () => ({
-  listUsers: vi.fn().mockResolvedValue([]),
+  listUsers,
   createUser: vi.fn().mockResolvedValue({ id: "u2", username: "opti" }),
   resetUserPassword: vi.fn(),
   setUserRole: vi.fn(),
@@ -15,7 +17,11 @@ vi.mock("../../api/users", () => ({
   userAction: vi.fn()
 }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  auth.value = { authenticated: true, userId: "admin", ssoSession: false };
+  listUsers.mockResolvedValue([]);
+});
 
 it("shows a created user as a success, not an error", async () => {
   render(<Users />);
@@ -33,4 +39,12 @@ it("draws success notices in the success colour, not the accent errors share", a
   const rule = /\.notice-success \{([^}]*)\}/.exec(css)?.[1] ?? "";
   expect(rule).toContain("--ky-success");
   expect(rule).not.toContain("--accent");
+});
+
+it("hides per-user IMAP Mailbox assignment in hosted native-only mode", async () => {
+  listUsers.mockResolvedValue([{ id: "u1", username: "alice", role: "user", active: true, totpEnabled: false, keySetupRequired: false }]);
+  auth.value = { authenticated: true, userId: "admin", ssoSession: true, nativeOnly: true };
+  render(<Users />);
+  expect(await screen.findByText("alice")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Mailbox" })).toBeNull();
 });

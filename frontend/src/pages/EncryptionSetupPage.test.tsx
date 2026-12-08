@@ -97,3 +97,13 @@ it("sets up a missing mail account inside setup, then reloads the key's addresse
   expect(screen.queryByRole("heading", { name: "Set up your mail account" })).toBeNull();
   expect(screen.getByRole("heading", { name: "Set up email encryption" })).toBeTruthy();
 });
+
+it("never shows external IMAP setup in hosted native-only mode when addresses are missing", () => {
+  auth.value = { authenticated: true, userId: "u1", nativeOnly: true, encryptionSetup: base };
+  renderPage();
+  emitSession(1, []);
+  expect(screen.queryByRole("heading", { name: "Set up your mail account" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "save mail account" })).toBeNull();
+  expect(screen.getByRole("heading", { name: "Your mailbox address is not ready yet" })).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toMatch(/does not use external IMAP/i);
+});

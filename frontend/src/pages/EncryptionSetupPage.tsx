@@ -14,7 +14,7 @@ import { EmailServer } from "../settings/sections/EmailServer";
  * decides when setup is complete and holds mail until then if it is required.
  */
 export function EncryptionSetupPage({ onRefresh }: { onRefresh: () => Promise<void> }) {
-  const { userId = "", encryptionSetup: setup } = useAuth();
+  const { userId = "", encryptionSetup: setup, nativeOnly } = useAuth();
   const [pgpIdentity, setPgpIdentity] = useState<PGPIdentity | null>(null);
   const [pgpLoading, setPgpLoading] = useState(true);
   const [pgpSession, setPgpSession] = useState<PGPSessionState | null>(null);
@@ -91,14 +91,26 @@ export function EncryptionSetupPage({ onRefresh }: { onRefresh: () => Promise<vo
       </ol>
 
       {pgpSession?.bootstrap && (pgpSession.bootstrap.suggestedUserIDs ?? []).length === 0 ? (
-        <section className="sec-card" aria-labelledby="setup-mail-account-heading">
-          <div className="sec-card-head">
-            <p className="sec-eyebrow">First</p>
-            <h3 id="setup-mail-account-heading">Set up your mail account</h3>
-          </div>
-          <p className="sec-muted">Your key needs your email address. Connect your mail account here, then create your key below.</p>
-          <EmailServer onSaved={() => void loadPGPSession()} />
-        </section>
+        nativeOnly ? (
+          <section className="sec-card" aria-labelledby="setup-mail-account-heading">
+            <div className="sec-card-head">
+              <p className="sec-eyebrow">Mailbox provisioning</p>
+              <h3 id="setup-mail-account-heading">Your mailbox address is not ready yet</h3>
+            </div>
+            <p className="notice" role="status">
+              Your hosted mailbox is configured automatically and does not use external IMAP settings. Reload in a moment, or contact support if your address still does not appear.
+            </p>
+          </section>
+        ) : (
+          <section className="sec-card" aria-labelledby="setup-mail-account-heading">
+            <div className="sec-card-head">
+              <p className="sec-eyebrow">First</p>
+              <h3 id="setup-mail-account-heading">Set up your mail account</h3>
+            </div>
+            <p className="sec-muted">Your key needs your email address. Connect your mail account here, then create your key below.</p>
+            <EmailServer onSaved={() => void loadPGPSession()} />
+          </section>
+        )
       ) : null}
 
       <div className="sec-layout">

@@ -39,6 +39,9 @@ export type AuthState = {
   ssoLinkRevoked?: boolean;
   // Absent on older servers: no setup step.
   encryptionSetup?: EncryptionSetup;
+  // Hosted multi-tenant mode: only managed native mailboxes exist; external IMAP/SMTP
+  // setup UI and APIs are disabled.
+  nativeOnly?: boolean;
   // Hosted mode only: a session that may only export its mail while the account's
   // organisation is scheduled for deletion. The app treats it as signed out except
   // for the export page.
