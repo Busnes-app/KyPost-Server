@@ -79,4 +79,16 @@ func TestAcceptReplicaConfig(t *testing.T) {
 	if err := runAcceptReplicaConfig(nil, &out); err == nil || !strings.Contains(err.Error(), replica.KeyField) {
 		t.Fatalf("different key: %v", err)
 	}
+	// K2: accept-replica-config refuses KYPOST_TENANCY=multi without KYPOST_NATIVE_MAIL=true.
+	t.Run("MultiRequiresNativeMail", func(t *testing.T) {
+		t.Setenv("KYPOST_TENANCY", "multi")
+		t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+		t.Setenv("KY_CELLS", "eu-central-1")
+		for _, v := range []string{"", "false"} {
+			t.Setenv("KYPOST_NATIVE_MAIL", v)
+			if err := runAcceptReplicaConfig(nil, &out); err == nil || !strings.Contains(err.Error(), "KYPOST_NATIVE_MAIL=true") {
+				t.Fatalf("multi with KYPOST_NATIVE_MAIL=%q: got %v, want KYPOST_NATIVE_MAIL=true refusal", v, err)
+			}
+		}
+	})
 }

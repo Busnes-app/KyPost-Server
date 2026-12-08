@@ -244,6 +244,11 @@ func CheckEnv() error {
 		if _, err := ObjectStorage(); err != nil {
 			bad = append(bad, err.Error())
 		}
+		if native, err := NativeMailEnabled(); err != nil {
+			bad = append(bad, err.Error())
+		} else if !native {
+			bad = append(bad, "KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true")
+		}
 	}
 	if len(bad) > 0 {
 		// One line: the logger escapes newlines.

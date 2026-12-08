@@ -41,6 +41,7 @@ var hostedCommands = []string{"receiving", "accept-replica-config", "migrate-nat
 
 // HostedCommand refuses, in a hosted build, every command outside hostedCommands and every
 // KYPOST_TENANCY but exactly multi (unset included), before any single-tenant default.
+// Server modes and accept-replica-config also require KYPOST_NATIVE_MAIL=true (K2).
 func HostedCommand(args []string) error {
 	if !HostedBuild {
 		return nil
@@ -50,6 +51,17 @@ func HostedCommand(args []string) error {
 	}
 	if os.Getenv("KYPOST_TENANCY") != TenancyMulti {
 		return errors.New("this is a hosted build: KYPOST_TENANCY=multi is required")
+	}
+	// Stateless MX hosts run `receiving` without KYPOST_NATIVE_MAIL; server modes and
+	// accept-replica-config require native mail unconditionally.
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") || args[0] == "accept-replica-config" {
+		native, err := NativeMailEnabled()
+		if err != nil {
+			return err
+		}
+		if !native {
+			return errors.New("this is a hosted build: KYPOST_NATIVE_MAIL=true is required")
+		}
 	}
 	return nil
 }

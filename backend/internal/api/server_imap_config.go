@@ -21,6 +21,10 @@ import (
 )
 
 func (s *Server) handleIMAPConfig(w http.ResponseWriter, r *http.Request) {
+	if s.multiTenant() {
+		http.NotFound(w, r)
+		return
+	}
 	ac, ok := authFromContext(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
@@ -145,6 +149,10 @@ func (s *Server) imapConfigManaged(path string) (bool, error) {
 }
 
 func (s *Server) handleIMAPTest(w http.ResponseWriter, r *http.Request) {
+	if s.multiTenant() {
+		http.NotFound(w, r)
+		return
+	}
 	ac, ok := authFromContext(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})

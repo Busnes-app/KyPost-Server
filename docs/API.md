@@ -116,7 +116,7 @@ Config and data:
 - `GET|PUT /api/labels/preferences` (the caller's own label list, auto-apply preference and optional label descriptions for the embedding sorter. `PUT` replaces the whole block.)
 - `GET /api/decisions` (the caller's own decisions)
 - `GET|PUT /api/tuning` (the caller's own tuning prompt)
-- `GET /api/mail-defaults` (any user) / `PUT /api/mail-defaults` (admin): instance-wide host and port defaults, no credentials
+- `GET /api/mail-defaults` (any user) / `PUT /api/mail-defaults` (admin): instance-wide host and port defaults, no credentials (404 in multi-tenant mode)
 
 IMAP and inbox:
 
