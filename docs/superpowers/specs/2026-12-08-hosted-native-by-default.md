@@ -142,7 +142,7 @@ Every allocation (`backend/internal/sso/native_allocate.go:72-75`), receive (`ba
    - Call `POST /api/admin/mail-domains/krotrimail.com/verify` (confirms live DNS TXT and marks `krotrimail.com` `established: true`).
    - Confirm `krotrimail.com` is in KyIdentity's `PUT /api/admin/suite-settings/email-domains` (read by `sso/native_allocate.go:64-70,169-185` via `GET /api/suite/email-domains`).
 
-### Default (Option B: isolated staging subdomain, recommended)
+### Default (Option B: isolated staging subdomain; owner chose this on 8 Dec)
 If the owner prefers not to put a staging token on the apex `krotrimail.com` zone, configure `staging.krotrimail.com` as the staging suite email domain in both KyIdentity and KyPost and publish:
 - **Type:** `TXT`
 - **Name (FQDN):** `_kypost-mail.staging.krotrimail.com.`
