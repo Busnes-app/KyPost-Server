@@ -127,11 +127,21 @@ func (s *Store) holdIncomingKeyTable(ctx context.Context, id string) (User, func
 		free()
 		return User{}, nil, err
 	}
-	release := sync.OnceFunc(func() { discard(conn); free() })
+	locked := false
+	release := sync.OnceFunc(func() {
+		// Closing the socket frees the lock only when the server notices, after release
+		// returns. Unlock on the session first so a key change right after sees it freed.
+		if locked {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock_all()`)
+		}
+		discard(conn)
+		free()
+	})
 	if _, err = conn.ExecContext(ctx, `SELECT pg_advisory_lock_shared(`+holdKey+`)`, s.holdName(id)); err != nil {
 		release()
 		return User{}, nil, err
 	}
+	locked = true
 	// Read on the hold's own session: a WithCurrentUsers snapshot here predates the hold,
 	// and the store's small pool may be held by the caller's own snapshot.
 	f, err := readAccounts(ctx, conn, "WHERE id=?", id)
