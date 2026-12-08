@@ -77,7 +77,7 @@ Allow any native account in a cell to send mail to any active native address in 
      - If `AddressDomain(rcpt)` is an **established** domain in `current.Domains` AND `r.Address(rcpt)` (or `r.Address(PlusBase(rcpt))`) resolves to a mailbox record owned by `current.Issuer` in this cell's ledger: classify `rcpt` as **local** (`Local: true`), split into its own single-recipient `OutboundDelivery`.
      - Otherwise (external domain, OR an established domain whose address is not in this cell's ledger — e.g. another cell in a multi-cell deployment): classify as **remote** (`Local: false`).
    - **Relay requirement:**
-     - If **all** deliveries are `Local: true`: `native-relay.json` is **not required**. Set `job.RelayGeneration = LocalDeliveryGeneration` and `job.Independent = true` when there are multiple deliveries (or keep single-delivery semantics when 1 delivery; wait — setting `job.Independent = true` whenever a job has `Local` deliveries AND >1 delivery, or whenever `relay.Mode == "direct"`, ensures one full/blocked local recipient never blocks another recipient's delivery!).
+     - If **all** deliveries are `Local: true`: `native-relay.json` is **not required**. Set `job.RelayGeneration = LocalDeliveryGeneration`. Set `job.Independent = true` when the job holds more than one delivery, or when it has any remote slot and `relay.Mode == "direct"`, so one full or blocked local recipient never blocks another.
      - If **any** delivery is `Local: false`: require `native-relay.json` bound to `current.Issuer` with `relay.Sends(fromDomain)` exactly as today (`native_outbound.go:184-190`), and use `relay.Generation`.
      - If an address on an established domain is **not** in this cell's ledger AND no relay is configured, enqueue fails cleanly with `mailmsg.ErrDomainRelay` (cannot route off-cell without an outbound relay).
 3. **Lock-free handoff in `NativeOutbound.deliver` (`native_outbound.go:558-624`):**
@@ -99,6 +99,7 @@ Allow any native account in a cell to send mail to any active native address in 
             - `o.Receiving()`: `ReceiveUnknown` (`deletion_scheduled`, `deleted`) -> permanent **550** (owner decision: mail during scheduled deletion gets 550 and is lost); `ReceiveDefer` (`suspended`, `disabled`, stale cache) -> retryable **451**.
             - Org storage pool: `tenancy.ReserveMail(ctx, db, []tenancy.MailReservation{{Org: recipientOrg, Bytes: int64(len(raw)), Limit: o.Quotas.StorageBytes}}, now)`: `PoolMailTemporary` (3-day grace window past cap) -> retryable **452**; `PoolMailRefuse` (hard stop) -> permanent **552**; `PoolMailAllow` -> continue.
      5. **Personal & org sender blocks (`ingress.Store.BlockedMailboxes`):**
+        - Store lookup: in multi-tenant Postgres mode check the catalog (`dbbackend.Exists` on `ingress.db`, as `receiving.go` does), never the replica-local `receiving` directory, which is ephemeral. A store that exists but cannot be opened or read gives a retryable **451** and no import. Skip the check only when the store was never created anywhere.
         - If `LocalBlocks` (backed by existing `ingress.db`, if initialized) reports that the recipient or recipient's org has blocked `c.from` / `raw`: record the drop and return `nil` (accepted) without importing into the recipient's mailbox, matching `receiving.go:1094-1105` so blocked senders learn nothing.
      6. **Pre-seal sorting (outside mailbox write transaction, before fences if needed):**
         - Call `mailbox.Sort(ctx, recipientOwner, raw)` outside the authority fences and pass `mailbox.WithVerdicts(ctx, verdicts)` when a sorter is installed (matches `app/receiving.go:1380-1396`).
@@ -119,7 +120,9 @@ Allow any native account in a cell to send mail to any active native address in 
 ### Why no DNS bypass flag
 Every allocation (`backend/internal/sso/native_allocate.go:72-75`), receive (`backend/internal/app/receiving.go:796`), and send (`backend/internal/sso/native_outbound.go:113`) calls `NativeDomainStore.VerifyDomain` (`backend/internal/sso/native_domain.go:457-538`) via live `net.DefaultResolver.LookupTXT` (`native_domain.go:142-144`). Adding a runtime bypass flag to hosted builds would weaken the domain-ownership trust boundary. Instead, staging should publish a real DNS TXT record — which has **zero effect** on `krotrimail.com` MX routing (`mxext{1..4}.mailbox.org`).
 
-### Exact DNS record the owner must add (Option A: `krotrimail.com` — recommended for current staging)
+### Exact DNS record the owner must add (Option A: production apex `krotrimail.com` — not recommended)
+
+> **Warning:** the staging issuer would hold KyPost's ownership proof for the production mail domain, so staging could allocate any `@krotrimail.com` local part and any relay set up there would be authorised to send as it. Prefer Option B below. If Option A is used, removing the staging TXT value before production launch is a required step.
 1. **Prerequisite on `fsn1` (after rollout of native-mail-on):** Clear the stale Dec 1 native documents bound to `https://id.staging.zentri.test` (`config/native-domains.json`, `config/native-domain.json`, `config/native-relay.json`, see Section 4), then call `PUT /api/admin/mail-domain` with `{"domain": "krotrimail.com"}` (using a staff admin session). KyPost generates and returns the 64-hex verification token `<TOKEN>`.
 2. **Exact public DNS record to publish in the `krotrimail.com` zone:**
 
@@ -135,14 +138,14 @@ Every allocation (`backend/internal/sso/native_allocate.go:72-75`), receive (`ba
    - Call `POST /api/admin/mail-domains/krotrimail.com/verify` (confirms live DNS TXT and marks `krotrimail.com` `established: true`).
    - Confirm `krotrimail.com` is in KyIdentity's `PUT /api/admin/suite-settings/email-domains` (read by `sso/native_allocate.go:64-70,169-185` via `GET /api/suite/email-domains`).
 
-### Alternative (Option B: isolated staging subdomain)
+### Default (Option B: isolated staging subdomain, recommended)
 If the owner prefers not to put a staging token on the apex `krotrimail.com` zone, configure `staging.krotrimail.com` as the staging suite email domain in both KyIdentity and KyPost and publish:
 - **Type:** `TXT`
 - **Name (FQDN):** `_kypost-mail.staging.krotrimail.com.`
 - **Value:** `kypost-mail-verify=<64-hex-token-from-kypost>`
 - **TTL:** `300`
 
-*(If production later shares `krotrimail.com` on a different KyIdentity issuer `https://id.krotri.app`, DNS TXT records support multiple values on `_kypost-mail.krotrimail.com` simultaneously, because `VerifyDomain` scans every TXT value returned for an exact match — or staging can move to `staging.krotrimail.com`.)*
+*Each production mail domain carries only the production issuer's token. Before production launch, query `_kypost-mail.krotrimail.com` from a public resolver and confirm it returns only that token; if Option A was used for staging, remove the staging value first. Option B needs no such cleanup.*
 
 ---
 
@@ -152,7 +155,7 @@ If the owner prefers not to put a staging token on the apex `krotrimail.com` zon
 - `backend/internal/api/native_provisioning_worker.go:75-78` explicitly skips existing accounts where `NativeMailboxIssuer == "" && NativeMailboxSource == ""` so single-tenant IMAP accounts and administrators are never silently converted.
 - `backend/internal/users/users.go:1514-1516` (`PublishPreparedSSOUser`) returns `ErrSSOSubTaken` if an account already exists for `(issuer, subject)`.
 - In multi-tenant mode, `kypost_tenancy.user_orgs` and `users.User.OrgID` are write-once (`docs/superpowers/specs/2026-11-20-tenancy-design.md:85`), and a non-native account has no prepared `kypost_native_authority.accounts` row, no `kypost_native_authority.addresses` row, and no mailbox schema.
-- Once PR 2 lands (multi mode refuses `KYPOST_NATIVE_MAIL=false`), **no new multi-tenant deployment can ever create a non-native account again**.
+- Once PR 1 (#847) lands (multi mode refuses `KYPOST_NATIVE_MAIL=false`), **no new multi-tenant deployment can ever create a non-native account again**.
 
 ### Exact staging reset procedure for `fsn1` (stale Dec 1 docs + `yoshitest2@krotrimail.com`)
 With `kypost` and `kypost-daemon` scaled to `0` (replicas stopped, matching `accept-replica-config`):
@@ -201,4 +204,4 @@ With `kypost` and `kypost-daemon` scaled to `0` (replicas stopped, matching `acc
 | **Plan PR** (draft) | `KyPost-Server` | This spec (`docs/superpowers/specs/2026-12-08-hosted-native-by-default.md`) | File:line audit against `origin/main` & `ky-kubernetes` `origin/master` |
 | **PR 1** (launch blocker) | `KyPost-Server` | Multi mode refuses startup / `accept-replica-config` without `KYPOST_NATIVE_MAIL=true`; K6 refusal on `/api/mail-defaults` + handler guards on `/api/imap/*` + no IMAP fallback in `pgp_bootstrap.go` / `outboundMailConfig`; `/api/auth/me` `nativeOnly: true`; frontend hides/blocks `EmailServer`, `MailDefaults`, `AssignMailbox`, and `/setup/encryption` IMAP form | Go unit/API tests (SQLite + Postgres) and Vitest tests that fail when each guard is reverted; `kyhosted`/`kye2e`/release build checks |
 | **PR 2** (follow-up) | `KyPost-Server` | Same-cell native-to-native local delivery in `NativeOutbound` without `native-relay.json`, respecting E2EE incoming seal, per-mailbox & org storage quotas, paid-before-external-send, org receiving gate/cells, plus/masked addresses, sender blocks, and idempotent `"native-local"` receipts | Go unit/integration tests (SQLite + Postgres) covering pure-local without relay, unpaid trial allowed locally / blocked externally, mixed local+external, E2EE sealing + keyless at-rest sealing, quota/org-pool 452/552, deleted-org 550, blocked sender drop, self-send deadlock check, and revert-fail verification |
-| **Render PR** (separate repo) | `ky-kubernetes` | Set `KYPOST_NATIVE_MAIL="true"` unconditionally at `cell/apps/render.py:447`; keep `KYPOST_NATIVE_RECEIVING` / `kypost-receiving` / `kypost-mx` gated on `c["kypost_mx"]` | `render.py` + `check-cell-db-sizing.py` checks on `fsn1.json` |
+| **Render PR** (separate repo; must roll out before or together with PR 1, which makes multi cells without `KYPOST_NATIVE_MAIL=true` refuse to start) | `ky-kubernetes` | Set `KYPOST_NATIVE_MAIL="true"` unconditionally at `cell/apps/render.py:447`; keep `KYPOST_NATIVE_RECEIVING` / `kypost-receiving` / `kypost-mx` gated on `c["kypost_mx"]` | `render.py` + `check-cell-db-sizing.py` checks on `fsn1.json` |
