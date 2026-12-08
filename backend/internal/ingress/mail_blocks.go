@@ -238,6 +238,31 @@ func (s *Store) BlockedMailboxes(ctx context.Context, scopes map[string]MailBloc
 	return blocked, nil
 }
 
+// RecordMailBlockDrop records one personal/org sender-block drop outside the ingress
+// delivery queue (used by same-cell native-to-native local delivery).
+func (s *Store) RecordMailBlockDrop(ctx context.Context, scope MailBlockScope) error {
+	if scope.Account == "" {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var today int64
+	if err := tx.QueryRowContext(ctx, "SELECT unixepoch()/86400").Scan(&today); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mail_block_days WHERE day<?`, today-29); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO mail_block_days(org,account,day,count) VALUES(?,?,?,1)
+		ON CONFLICT(org,account,day) DO UPDATE SET count=mail_block_days.count+1`, scope.Org, scope.Account, today); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func blockReplayToken(digest, address string) string {
 	sum := sha256.Sum256([]byte(digest + "\x00" + address))
 	return "#" + hex.EncodeToString(sum[:])
