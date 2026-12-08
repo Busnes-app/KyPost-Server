@@ -35,7 +35,7 @@ During the owner's staging test on `fsn1` (`https://mail.staging.krotri.app`), o
 ## 1. Hosted cell native-mail enforcement (no IMAP path ever)
 
 ### Backend startup & replica gates
-- **`backend/internal/config/config.go` (`CheckEnv`, lines 239-247):** When `mode == TenancyMulti` (after the `!MultiTenantBuild` release gate so release builds keep returning `ErrMultiTenancyUnavailable` as asserted by `scripts/check-release-image.sh:38`), parse `NativeMailEnabled()`. Refuse startup with `"KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true"` whenever `KYPOST_NATIVE_MAIL` is unset, `false`, or invalid.
+- **`backend/internal/config/config.go` (`CheckEnv`, lines 239-247):** When `mode == TenancyMulti` (after the `!MultiTenantBuild` release gate so release builds keep returning `ErrMultiTenancyUnavailable` as asserted by `scripts/check-release-image.sh:38`), parse `NativeMailEnabled()`. Refuse startup with `"KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true"` whenever `KYPOST_NATIVE_MAIL` is unset, `false`, or invalid. `CheckEnv` runs only on the server path (`backend/internal/app/app.go:134`), after `receiving` (`app.go:80`) and `migrate-native` (`app.go:107`) have already returned, so MX hosts never reach it. Landed in #847.
 - **`backend/internal/config/hosted.go` (`HostedCommand`, lines 44-55):** For server invocations (`len(args) == 0 || strings.HasPrefix(args[0], "-")`) and `accept-replica-config`, refuse unless `NativeMailEnabled()` is `true`. Leave `receiving` and `migrate-native` exempt because stateless MX hosts (`docker-compose.mx.yml:21-29`) run `receiving` commands without `KYPOST_NATIVE_MAIL`.
 - **`backend/internal/app/app.go` (`Run`, lines 154-164):** Belt-and-suspenders check immediately after `config.NativeMailEnabled()`: refuse when `tmode == config.TenancyMulti && !nativeMail`.
 - **`backend/internal/app/replica.go` (`runAcceptReplicaConfig`, lines 203-215):** Refuse accepting shared replica config with `KYPOST_NATIVE_MAIL != true` when `KYPOST_TENANCY=multi`.
@@ -158,6 +158,8 @@ If the owner prefers not to put a staging token on the apex `krotrimail.com` zon
 - Once PR 1 (#847) lands (multi mode refuses `KYPOST_NATIVE_MAIL=false`), **no new multi-tenant deployment can ever create a non-native account again**.
 
 ### Exact staging reset procedure for `fsn1` (stale Dec 1 docs + `yoshitest2@krotrimail.com`)
+This procedure assumes **Option A** (apex `krotrimail.com` verified on staging), because the retained directory address `yoshitest2@krotrimail.com` is on the apex and allocation needs an established domain. **With Option B**, skip step 2 and sign up a new test user on `@staging.krotrimail.com` after steps 1 and 3. Verify `staging.krotrimail.com` in step 3 instead of `krotrimail.com`. The old `yoshitest2@krotrimail.com` account stays unprovisioned on staging; delete it in KyIdentity if it gets in the way.
+
 With `kypost` and `kypost-daemon` scaled to `0` (replicas stopped, matching `accept-replica-config`):
 1. **Clear stale Dec 1 native config docs** bound to the retired issuer `https://id.staging.zentri.test` (which otherwise block `PUT /api/admin/mail-domain` with `409 ErrNativeDomain`, `backend/internal/sso/native_domain.go:404-406`, `backend/internal/api/native_domain_handlers.go:56-62,138-145`):
    - Delete `config/native-domains.json`, `config/native-domain.json`, and `config/native-relay.json` from `kypost_volumes.documents`.
