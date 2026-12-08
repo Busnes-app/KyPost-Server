@@ -53,9 +53,6 @@ var errNativeRelayUnavailable = errors.New("native sending requires an administr
 // All outbound configuration consumers share this refusal. Installing an IMAP
 // credential file cannot make a native account send through a legacy path.
 func (s *Server) outboundMailConfig(userID string) (mailmsg.IMAPConfigPayload, bool, error) {
-	if s.multiTenant() {
-		return mailmsg.IMAPConfigPayload{}, false, errNativeRelayUnavailable
-	}
 	if s.users != nil {
 		u, err := s.users.Get(userID)
 		if err != nil {

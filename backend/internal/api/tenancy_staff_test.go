@@ -451,8 +451,8 @@ func TestMultiTenantNativeOnlyAndNoIMAPFallback(t *testing.T) {
 			t.Errorf("multi /api/pgp/bootstrap leaked IMAP config: %+v", boot)
 		}
 	}
-	if _, _, err := fx.srv.outboundMailConfig(staff.ID); !errors.Is(err, errNativeRelayUnavailable) {
-		t.Errorf("multi outboundMailConfig: got %v, want errNativeRelayUnavailable", err)
+	if _, _, err := fx.srv.outboundMailConfig(fx.a.ID); !errors.Is(err, errNativeRelayUnavailable) {
+		t.Errorf("multi native outboundMailConfig: got %v, want errNativeRelayUnavailable", err)
 	}
 	// Defense in depth: handlers refuse directly even if invoked without offInMulti.
 	for _, fn := range []struct {
