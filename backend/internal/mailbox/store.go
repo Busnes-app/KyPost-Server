@@ -501,8 +501,9 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	}
 	// Delivered mail (a gateway receipt) was checked against the reserve when
 	// the receiving buffer accepted it and is already on disk there; refusing
-	// its move here would only strand it. Everything else is new growth.
-	if err := s.checkReserve(int64(len(raw)), gateway != ""); err != nil {
+	// its move here would only strand it. Same-cell local handoffs (native-local)
+	// bypass the receiving buffer, so they still check the drive reserve here.
+	if err := s.checkReserve(int64(len(raw)), gateway != "" && gateway != LocalDeliveryGateway); err != nil {
 		return 0, err
 	}
 	if err := s.checkPool(ctx, int64(len(raw)), gateway != ""); err != nil {

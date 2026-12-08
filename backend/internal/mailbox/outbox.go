@@ -71,9 +71,18 @@ type outboundReceipt struct {
 
 var outboundReceiptPrefix = []byte(`{"Receipt":1,`)
 
+// LocalDeliveryGeneration is the sentinel RelayGeneration used for pure same-cell
+// native-to-native outbox jobs that require no external SMTP relay configuration.
+const LocalDeliveryGeneration = "00000000-0000-0000-0000-000000000000"
+
+// LocalDeliveryGateway is the reserved mailbox receipt gateway ID for same-cell
+// native-to-native local handoffs.
+const LocalDeliveryGateway = "native-local"
+
 type OutboundDelivery struct {
 	Recipients []string
 	Raw        []byte
+	Local      bool `json:",omitempty"`
 }
 type OutboundStatus struct {
 	Sequence    int    `json:"sequence"`
@@ -115,7 +124,7 @@ func (s *Store) validateOutbound(job OutboundJob) error {
 	}
 	recipients := map[string]bool{}
 	for _, delivery := range job.Deliveries {
-		if job.Independent && len(delivery.Recipients) != 1 {
+		if (job.Independent || delivery.Local) && len(delivery.Recipients) != 1 {
 			return ErrOutbound
 		}
 		if len(delivery.Recipients) == 0 || len(delivery.Recipients) > 100 || int64(len(delivery.Raw)) > s.limits.MessageBytes {

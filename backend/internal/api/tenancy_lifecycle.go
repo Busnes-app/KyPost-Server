@@ -50,7 +50,7 @@ func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 }
 
 func (s *Server) orgGate() *tenancy.Gate {
-	return &tenancy.Gate{DB: s.tenancy, StaffOrg: s.staffOrg}
+	return &tenancy.Gate{DB: s.tenancy, StaffOrg: s.staffOrg, Cells: s.cells}
 }
 
 // orgServe is nil when org's members may sign in, hold a credential and send now.
