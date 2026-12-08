@@ -74,15 +74,23 @@ func TestGateReceiveLocal(t *testing.T) {
 	}
 
 	// Served org within pool succeeds, binds recipient org on ctx, and reserves bytes.
-	gotCtx, err := gate.ReceiveLocal(ctx, issuer, "sub-ok", 60)
+	gotCtx, release, err := gate.ReceiveLocal(ctx, issuer, "sub-ok", 60)
 	if err != nil {
 		t.Fatalf("served org within pool: %v", err)
 	}
 	if pgdialect.OrgFrom(gotCtx) != orgOK {
 		t.Fatalf("ReceiveLocal org context = %q, want %q", pgdialect.OrgFrom(gotCtx), orgOK)
 	}
+	// A released reservation frees the bytes, so a retried delivery is not charged twice.
+	release()
+	if g, err := StorageGrant(ctx, db, orgOK); err != nil || g.Used != 0 || g.Admitted != 0 {
+		t.Fatalf("after release: grant=%+v err=%v, want 0 used and admitted", g, err)
+	}
+	if _, _, err := gate.ReceiveLocal(ctx, issuer, "sub-ok", 60); err != nil {
+		t.Fatalf("re-reserve after release: %v", err)
+	}
 	// Staff org bypasses cache and pool while still binding staff org on ctx.
-	staffCtx, err := gate.ReceiveLocal(ctx, issuer, "sub-staff", 1<<30)
+	staffCtx, _, err := gate.ReceiveLocal(ctx, issuer, "sub-staff", 1<<30)
 	if err != nil {
 		t.Fatalf("staff org: %v", err)
 	}
@@ -92,7 +100,7 @@ func TestGateReceiveLocal(t *testing.T) {
 
 	expectCode := func(t *testing.T, sub string, size int64, want int) {
 		t.Helper()
-		_, err := gate.ReceiveLocal(ctx, issuer, sub, size)
+		_, _, err := gate.ReceiveLocal(ctx, issuer, sub, size)
 		var te *textproto.Error
 		if !errors.As(err, &te) || te.Code != want {
 			t.Fatalf("sub=%s size=%d: got %v, want SMTP %d", sub, size, err, want)

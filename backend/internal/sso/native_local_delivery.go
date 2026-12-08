@@ -23,7 +23,7 @@ import (
 // receiving status, cell membership and org storage pool for same-cell local
 // delivery, returning a context bound to the recipient's org.
 type receiveLocalGate interface {
-	ReceiveLocal(ctx context.Context, issuer, subject string, bytes int64) (context.Context, error)
+	ReceiveLocal(ctx context.Context, issuer, subject string, bytes int64) (context.Context, func(), error)
 }
 
 func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
@@ -231,6 +231,7 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 				return nil
 			}
 			// Multi-tenant org receiving gate, cell check and org storage pool.
+			release := func() {}
 			if ru.OrgID != "" {
 				gate, ok := s.Orgs.(receiveLocalGate)
 				if !ok {
@@ -238,13 +239,14 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 					return nil
 				}
 				var gateErr error
-				importCtx, gateErr = gate.ReceiveLocal(ctx, ra.Owner.Issuer, ra.Owner.Subject, int64(len(raw)))
+				importCtx, release, gateErr = gate.ReceiveLocal(ctx, ra.Owner.Issuer, ra.Owner.Subject, int64(len(raw)))
 				if gateErr != nil {
 					result = gateErr
 					return nil
 				}
 			}
 			if _, err := rcptBox.Import(importCtx, receipt, bytes.NewReader(raw)); err != nil {
+				release() // not stored: a retry must not be charged again
 				switch {
 				case errors.Is(err, mailbox.ErrSealTooLarge):
 					result = &textproto.Error{Code: 552, Msg: "message too large to store encrypted"}

@@ -557,6 +557,29 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 		t.Fatalf("unpaid external send: got %v, want *tenancy.ExternalSendError", err)
 	}
 
+	// A delivery that fails after the pool reservation gives the bytes back.
+	before, err := tenancy.StorageGrant(ctx, cache, orgB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remove := mailbox.InstallSeal(func(context.Context, mailbox.Owner, []byte) ([]byte, []string, func(), error) {
+		return nil, nil, func() {}, mailbox.ErrSealTooLarge
+	})
+	idFail, _ := fsutil.NewUUIDv4()
+	_, err = sender.Send(ctx, alice.ID, idFail, mailbox.OutboundJob{
+		From:            "alice@example.test",
+		NativeSendEpoch: alice.NativeSendEpoch,
+		PGPRevision:     alice.PGPRevision,
+		Deliveries:      []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: rawLocal}},
+	})
+	remove()
+	if err == nil {
+		t.Fatal("failed import was accepted")
+	}
+	if after, err := tenancy.StorageGrant(ctx, cache, orgB); err != nil || after.Used != before.Used || after.Admitted != before.Admitted {
+		t.Fatalf("failed import kept its pool reservation: before=%+v after=%+v err=%v", before, after, err)
+	}
+
 	// Recipient org suspended -> retryable 451.
 	applyOrg(orgB, suitedir.OrgSuspended, "eu-central-1", 2)
 	idSusp, _ := fsutil.NewUUIDv4()
