@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -23,8 +24,23 @@ const minStorageWant = 256 << 20
 // readOrgMailboxUsage is the report's storage-read seam; writes never call it.
 var readOrgMailboxUsage = mailbox.ReadUsage
 
+// reportMailboxes reads the ledger's mailbox rows once for a whole report and answers each
+// member from them. It only sizes storage and grants nothing. If the one read fails, each
+// member is read on its own, so a bad row skips one org as before.
+func (s *Server) reportMailboxes() func(id string) ([]sso.NativeMailbox, error) {
+	all, err := s.ssoLifecycle.NativeMailboxesWithoutAddresses()
+	if err != nil {
+		return s.ssoLifecycle.NativeMailboxesOf
+	}
+	byUser := map[string][]sso.NativeMailbox{}
+	for _, m := range all {
+		byUser[m.User] = append(byUser[m.User], m)
+	}
+	return func(id string) ([]sso.NativeMailbox, error) { return byUser[id], nil }
+}
+
 // orgUsage measures only the supplied members' mailboxes and photos, during a report.
-func (s *Server) orgUsage(ids []string, held func(mailbox string) (int64, error)) (int64, error) {
+func (s *Server) orgUsage(ids []string, held func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
 	var total int64
 	for _, id := range ids {
 		photos, err := s.contactPhotoBytesUsed(id)
@@ -32,7 +48,7 @@ func (s *Server) orgUsage(ids []string, held func(mailbox string) (int64, error)
 			return 0, err
 		}
 		total += photos
-		boxes, err := s.ssoLifecycle.NativeMailboxesOf(id)
+		boxes, err := mailboxesOf(id)
 		if err != nil {
 			return 0, err
 		}
@@ -119,6 +135,7 @@ func (s *Server) reportStorage(ctx context.Context) error {
 			}
 			return h.HeldBytes(ctx, id)
 		}
+		mailboxesOf := s.reportMailboxes()
 		var batch []tenancy.StorageReport
 		used := map[string]tenancy.Grant{}
 		flush := func() error {
@@ -155,7 +172,7 @@ func (s *Server) reportStorage(ctx context.Context) error {
 		// when its grant expires; the others are still reported.
 		skipped := 0
 		for _, org := range orgs {
-			n, err := s.orgUsage(org.UserIDs, heldOf)
+			n, err := s.orgUsage(org.UserIDs, heldOf, mailboxesOf)
 			if err != nil {
 				skipped++
 				continue

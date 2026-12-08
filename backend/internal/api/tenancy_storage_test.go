@@ -282,7 +282,7 @@ func orgUsageNow(t *testing.T, srv *Server, org string) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := srv.orgUsage(ids, func(string) (int64, error) { return 0, nil })
+	n, err := srv.orgUsage(ids, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -538,5 +538,29 @@ func TestOrgStorageWantTracksReportedGrowth(t *testing.T) {
 	check(fx, srv.reportStorage(ctx))
 	if rep, _ := idp.report(orgA); rep.WantBytes != minStorageWant {
 		t.Fatalf("idle report repeated old growth: %+v", rep)
+	}
+}
+
+// A report answers every member from one ledger read, and the answers are the ones a read
+// per member gives; a member with no mailboxes has none.
+func TestReportMailboxesMatchPerMemberReads(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	snapshot := fx.srv.reportMailboxes()
+	for _, id := range []string{fx.a.ID, fx.b.ID, "no-such-member"} {
+		want, err := fx.srv.ssoLifecycle.NativeMailboxesOf(id)
+		check(fx, err)
+		got, err := snapshot(id)
+		check(fx, err)
+		if len(got) != len(want) {
+			t.Fatalf("%s: snapshot has %d mailboxes, a member read %d", id, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].ID != want[i].ID || got[i].Dir != want[i].Dir || got[i].User != want[i].User {
+				t.Fatalf("%s: snapshot %+v, member read %+v", id, got[i], want[i])
+			}
+		}
+		if id != "no-such-member" && len(want) == 0 {
+			t.Fatalf("%s has no mailbox in the fixture; the comparison proves nothing", id)
+		}
 	}
 }
