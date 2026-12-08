@@ -1,6 +1,9 @@
 # Hosted Native Mail by Default (No IMAP Path, Same-Cell Local Delivery, Staging DNS & Render)
 
-- **Status:** Draft plan (2026-12-08, launch blocker)
+- **Status:** Plan (2026-12-08, launch blocker). File:line references are as of the SHAs below, written before PR 1 landed.
+  - **PR 1, #847** (Section 1, multi mode requires native mail): merged as `b8b9263e`.
+  - **PR 2, #848** (Section 2, same-cell local delivery): open. Its `deliverLocal`, not Section 2, is the authority on lock order: it re-checks the recipient under its own locks before importing.
+  - **Sequencing:** until PR 2 and the Section 5 render change are both on a cell with `kypost_mx: null` (such as fsn1), every send there fails with `ErrDomainRelay` (503). The Section 4 staging test waits for both.
 - **Repos:** `Busnes-app/KyPost-Server` (`origin/main` @ `9f6ef6e3`), `Busnes-app/ky-kubernetes` (`origin/master` @ `492220e`)
 - **Related specs:** [Tenancy design](2026-11-20-tenancy-design.md) (K2, K6, paid-before-external-send, Quotas), [Hosted receiving tier](2026-11-21-hosted-receiving-tier-design.md), [Multi-host replicas](2026-11-22-multi-host-replicas-design.md)
 
@@ -35,7 +38,7 @@ During the owner's staging test on `fsn1` (`https://mail.staging.krotri.app`), o
 ## 1. Hosted cell native-mail enforcement (no IMAP path ever)
 
 ### Backend startup & replica gates
-- **`backend/internal/config/config.go` (`CheckEnv`, lines 239-247):** When `mode == TenancyMulti` (after the `!MultiTenantBuild` release gate so release builds keep returning `ErrMultiTenancyUnavailable` as asserted by `scripts/check-release-image.sh:38`), parse `NativeMailEnabled()`. Refuse startup with `"KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true"` whenever `KYPOST_NATIVE_MAIL` is unset, `false`, or invalid. `CheckEnv` runs only on the server path (`backend/internal/app/app.go:134`), after `receiving` (`app.go:80`) and `migrate-native` (`app.go:107`) have already returned, so MX hosts never reach it. Landed in #847.
+- **`backend/internal/config/config.go` (`CheckEnv`, lines 239-247):** When `mode == TenancyMulti` (after the `!MultiTenantBuild` release gate so release builds keep returning `ErrMultiTenancyUnavailable` as asserted by `scripts/check-release-image.sh:38`), parse `NativeMailEnabled()`. Refuse startup with `"KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true"` whenever `KYPOST_NATIVE_MAIL` is unset, `false`, or invalid. `CheckEnv` runs only on the server path (`backend/internal/app/app.go:134`), after `receiving` (`app.go:80`) and `migrate-native` (`app.go:107`) have already returned, so MX hosts never reach it. Landed in #847 (see Status).
 - **`backend/internal/config/hosted.go` (`HostedCommand`, lines 44-55):** For server invocations (`len(args) == 0 || strings.HasPrefix(args[0], "-")`) and `accept-replica-config`, refuse unless `NativeMailEnabled()` is `true`. Leave `receiving` and `migrate-native` exempt because stateless MX hosts (`docker-compose.mx.yml:21-29`) run `receiving` commands without `KYPOST_NATIVE_MAIL`.
 - **`backend/internal/app/app.go` (`Run`, lines 154-164):** Belt-and-suspenders check immediately after `config.NativeMailEnabled()`: refuse when `tmode == config.TenancyMulti && !nativeMail`.
 - **`backend/internal/app/replica.go` (`runAcceptReplicaConfig`, lines 203-215):** Refuse accepting shared replica config with `KYPOST_NATIVE_MAIL != true` when `KYPOST_TENANCY=multi`.
