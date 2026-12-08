@@ -199,22 +199,24 @@ func TestMailboxImporterSurvivesKilledWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	deadline := time.Now().Add(10 * time.Second)
+	// The helper blocks forever once it has committed, so an exit before the
+	// ready file is the only failure; a loaded runner just takes longer.
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
 	for {
 		if _, err = os.Stat(ready); err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			t.Fatalf("helper did not commit: %s", output.String())
+		select {
+		case werr := <-exited:
+			t.Fatalf("helper exited before it committed: %v: %s", werr, output.String())
+		case <-time.After(10 * time.Millisecond):
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	if err = cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	_ = cmd.Wait()
+	<-exited
 	s, err = Open(filepath.Join(root, "holding"), proofLimits)
 	if err != nil {
 		t.Fatal(err)
