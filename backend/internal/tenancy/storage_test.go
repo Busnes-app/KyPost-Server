@@ -557,7 +557,7 @@ func TestStorageMailPostgresSeparateConnections(t *testing.T) {
 	defer ticker.Stop()
 	for {
 		var waiting bool
-		if err := held.QueryRowContext(ctx, `SELECT COALESCE(wait_event_type = 'Lock' AND wait_event = 'advisory', false) FROM pg_stat_activity WHERE pid = ?`, pidB).Scan(&waiting); err != nil {
+		if err := held.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' AND datname = current_database() AND pid <> pg_backend_pid())`).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
 		if waiting {

@@ -152,6 +152,9 @@ func TestExemptNetworkKeepsThePerAccountLockout(t *testing.T) {
 // The instance-wide derivation budget still applies to the office.
 func TestExemptNetworkKeepsTheInstanceBudget(t *testing.T) {
 	srv := officeServer(t)
+	// A frozen clock: refill during a slow run must not outpace the drain.
+	frozen := time.Now()
+	srv.loginRateLimiter.now = func() time.Time { return frozen }
 	resetInstanceBudget(t, srv)
 	for i := range loginRateBurst + 5 {
 		rec := loginAttempt(srv, "budget"+strconv.Itoa(i), "wrong-password-here", officeIP+":1234")
