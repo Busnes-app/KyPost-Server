@@ -1,0 +1,306 @@
+package sso
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/textproto"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+// receiveLocalGate is implemented by tenancy.Gate to enforce recipient org
+// receiving status, cell membership and org storage pool for same-cell local
+// delivery, returning a context bound to the recipient's org.
+type receiveLocalGate interface {
+	ReceiveLocal(ctx context.Context, issuer, subject string, bytes int64) (context.Context, error)
+}
+
+func jobDeliveryKinds(job mailbox.OutboundJob) (hasRemote, hasLocal bool) {
+	for _, d := range job.Deliveries {
+		if d.Local {
+			hasLocal = true
+		} else {
+			hasRemote = true
+		}
+	}
+	return hasRemote, hasLocal
+}
+
+// deliverLocal performs a same-cell native-to-native handoff directly into the
+// recipient's mailbox without external SMTP or MX reachability. All sender
+// authority locks have already been released before deliver() calls this, so
+// self-send cannot deadlock. Every refusal returns a bounded *textproto.Error
+// (4xx retryable in the outbox, 5xx definite refusal).
+func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim, raw []byte) error {
+	if len(c.delivery.Recipients) != 1 {
+		return &textproto.Error{Code: 550, Msg: "invalid local recipient"}
+	}
+	if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
+		return &textproto.Error{Code: 451, Msg: "local delivery temporarily held"}
+	}
+	rcpt := strings.ToLower(strings.TrimSpace(c.delivery.Recipients[0]))
+	rcptDomain := AddressDomain(rcpt)
+	if rcptDomain == "" || !strings.Contains(rcpt, "@") {
+		return &textproto.Error{Code: 550, Msg: "unknown recipient"}
+	}
+
+	// Fresh live DNS proof of the recipient domain before acquiring any lock.
+	proof, err := s.Domains.VerifyDomain(ctx, rcptDomain)
+	if err != nil {
+		if set, rerr := s.Domains.ReadSet(); rerr == nil {
+			if d, ok := set.Domains[rcptDomain]; !ok || !d.Established {
+				return &textproto.Error{Code: 550, Msg: "recipient domain not served"}
+			}
+		}
+		return &textproto.Error{Code: 451, Msg: "recipient domain verification unavailable"}
+	}
+
+	deliverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	deliverCtx, expire := context.WithDeadline(deliverCtx, time.Unix(proof.VerifiedUntil, 0))
+	defer expire()
+
+	life := NewLifecycleStore(s.ConfigDir)
+
+	// Pre-seal sorting (rules/classifier) runs outside the authority fences so
+	// no network I/O runs while locks are held.
+	if previewAddr, _, aerr := life.NativeAddressFor(rcpt); aerr == nil && previewAddr.Mailbox != "" {
+		if preview, ok, merr := life.NativeMailboxAssignment(previewAddr.Mailbox); merr == nil && ok {
+			if v, sorted := mailbox.Sort(deliverCtx, preview.Owner, raw); sorted {
+				deliverCtx = mailbox.WithVerdicts(deliverCtx, map[mailbox.Owner]mailbox.Verdict{preview.Owner: v})
+			}
+		}
+	}
+
+	// Canonical lock order: native-domains (shared) -> settings -> sso-lifecycle (shared) -> users -> recipient mailbox.
+	deliverCtx, releaseDomains, err := vol.Lock(deliverCtx, filepath.Join(s.ConfigDir, NativeDomainsFile), vol.FenceNativeDomains, vol.Shared)
+	if err != nil {
+		return &textproto.Error{Code: 451, Msg: "domain lock unavailable"}
+	}
+	defer releaseDomains()
+	current, err := s.Domains.ReadSet()
+	if err != nil {
+		return &textproto.Error{Code: 451, Msg: "domain configuration unavailable"}
+	}
+	if d, ok := current.Domains[rcptDomain]; !ok || !d.Established {
+		return &textproto.Error{Code: 550, Msg: "recipient domain not served"}
+	}
+	if !current.CurrentProof(proof) {
+		return &textproto.Error{Code: 451, Msg: "recipient domain proof changed"}
+	}
+
+	var result error
+	settingsErr := s.Settings.WithCurrentSettings(deliverCtx, func(ctx context.Context, settings SSOSettings) error {
+		if !settings.Enabled || settings.IssuerURL != current.Issuer {
+			result = &textproto.Error{Code: 451, Msg: "identity settings unavailable"}
+			return nil
+		}
+		ctx, releaseDir, err := life.lockDirectoryShared(ctx)
+		if err != nil {
+			result = &textproto.Error{Code: 451, Msg: "directory lock unavailable"}
+			return nil
+		}
+		defer releaseDir()
+		return s.Accounts.WithCurrentUsers(ctx, func(all []users.User) error {
+			var ra NativeAssignment
+			var rx NativeAddress
+			var ru users.User
+			var tagged bool
+			viewErr := life.authority().View(ctx, func(r authorityReader) error {
+				addrKey := rcpt
+				x, ok, err := r.Address(rcpt)
+				if err == nil && !ok && PlusBase(rcpt) != rcpt {
+					addrKey = PlusBase(rcpt)
+					x, ok, err = r.Address(addrKey)
+					tagged = true
+				}
+				if err != nil {
+					result = &textproto.Error{Code: 451, Msg: "address lookup unavailable"}
+					return nil
+				}
+				if !ok || x.State != "active" || x.Mailbox == "" {
+					result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
+					return nil
+				}
+				rx = x.public(addrKey)
+				ma, mbx, ok, err := r.Mailbox(x.Mailbox)
+				if err != nil {
+					result = &textproto.Error{Code: 451, Msg: "mailbox lookup unavailable"}
+					return nil
+				}
+				if !ok || ma.Owner.Issuer != current.Issuer || mbx.State != "active" {
+					result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
+					return nil
+				}
+				foundUser := false
+				for _, u := range all {
+					if u.ID == ma.UserID() {
+						ru = u
+						foundUser = true
+						break
+					}
+				}
+				if !foundUser || !ru.Active || ru.Role == users.RoleAdmin {
+					result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
+					return nil
+				}
+				admitted, err := life.admitNativeMailbox(ctx, r, s.StateRoot, current.Issuer, ru, x.Mailbox, nil)
+				if err != nil {
+					if errors.Is(err, ErrNativeMailboxUnknown) || errors.Is(err, ErrNativeAdministrator) {
+						result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
+					} else {
+						result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
+					}
+					return nil
+				}
+				ra = admitted
+				return nil
+			})
+			if viewErr != nil {
+				result = &textproto.Error{Code: 451, Msg: "authority store unavailable"}
+				return nil
+			}
+			if result != nil {
+				return nil
+			}
+			now := time.Now()
+			if s.Now != nil {
+				now = s.Now()
+			}
+			userSettings, err := config.LoadUserSettings(config.UserSettingsPath(s.ConfigDir, ru.ID))
+			if err != nil {
+				result = &textproto.Error{Code: 451, Msg: "recipient settings unavailable"}
+				return nil
+			}
+			if userSettings.RefusesAddress(rx.Address, tagged, now) {
+				result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
+				return nil
+			}
+			if int64(len(raw)) > ra.Limits.MessageBytes {
+				result = &textproto.Error{Code: 552, Msg: "message exceeds recipient size limit"}
+				return nil
+			}
+			if mailbox.ImportValid(raw, ra.Limits.MessageBytes) != nil {
+				result = &textproto.Error{Code: 550, Msg: "message is not importable"}
+				return nil
+			}
+			// Check personal/org sender blocks before charging the recipient's org pool.
+			blocked, err := s.isLocalBlocked(ctx, ra, ru.OrgID, c.from, raw)
+			if err != nil {
+				result = &textproto.Error{Code: 451, Msg: "recipient sender blocks unavailable"}
+				return nil
+			}
+			if blocked {
+				return nil // silently accepted without storing, matching receiving.go
+			}
+			if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
+				result = &textproto.Error{Code: 451, Msg: "local delivery temporarily held"}
+				return nil
+			}
+			rcptBox, err := mailbox.OpenExisting(filepath.Join(ra.Dir(s.StateRoot), "mailbox"), ra.Owner, ra.Limits, ra.Source)
+			if err != nil {
+				result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
+				return nil
+			}
+			defer rcptBox.Close()
+			receipt := mailbox.Receipt{
+				Gateway:    mailbox.LocalDeliveryGateway,
+				Delivery:   c.id + ":" + strconv.Itoa(c.sequence),
+				Sender:     c.from,
+				Recipients: []mailbox.Recipient{{Address: rx.Address, Generation: rx.Generation}},
+				Folder:     "INBOX",
+			}
+			// Check idempotent receipt before charging the recipient's org storage pool so
+			// replayed deliveries never double-count pool bytes.
+			importCtx := dbbackend.WithOrg(ctx, ru.OrgID)
+			if done, err := rcptBox.HasReceipt(importCtx, receipt.Gateway, receipt.Delivery); err != nil {
+				result = &textproto.Error{Code: 451, Msg: "recipient receipt check unavailable"}
+				return nil
+			} else if done {
+				return nil
+			}
+			// Multi-tenant org receiving gate, cell check and org storage pool.
+			if ru.OrgID != "" {
+				gate, ok := s.Orgs.(receiveLocalGate)
+				if !ok {
+					result = &textproto.Error{Code: 451, Msg: "recipient organisation gate unavailable"}
+					return nil
+				}
+				var gateErr error
+				importCtx, gateErr = gate.ReceiveLocal(ctx, ra.Owner.Issuer, ra.Owner.Subject, int64(len(raw)))
+				if gateErr != nil {
+					result = gateErr
+					return nil
+				}
+			}
+			if _, err := rcptBox.Import(importCtx, receipt, bytes.NewReader(raw)); err != nil {
+				switch {
+				case errors.Is(err, mailbox.ErrSealTooLarge):
+					result = &textproto.Error{Code: 552, Msg: "message too large to store encrypted"}
+				case errors.Is(err, mailbox.ErrCapacity):
+					result = &textproto.Error{Code: 452, Msg: "recipient mailbox full"}
+				case errors.Is(err, mailbox.ErrUnimportable):
+					result = &textproto.Error{Code: 550, Msg: "message is not importable"}
+				default:
+					result = &textproto.Error{Code: 451, Msg: "local delivery storage error"}
+				}
+			}
+			return nil
+		})
+	})
+	if settingsErr != nil {
+		return &textproto.Error{Code: 451, Msg: "local delivery authority unavailable"}
+	}
+	return result
+}
+
+func (s NativeOutbound) isLocalBlocked(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
+	if s.LocalBlocked != nil {
+		return s.LocalBlocked(ctx, recipient, orgID, from, raw)
+	}
+	return CheckLocalMailBlock(ctx, s.StateRoot, recipient, orgID, from, raw)
+}
+
+// CheckLocalMailBlock checks the optional receiving ingress store for personal or
+// org sender blocks matching (from, raw). When no receiving store has been
+// initialized yet, no blocks exist. Matching deliveries increment mail_block_days
+// and report blocked=true so the caller drops them silently.
+func CheckLocalMailBlock(ctx context.Context, stateRoot string, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
+	dir := filepath.Join(stateRoot, "receiving")
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	holding, err := ingress.OpenExisting(dir, ingress.ReceivingLimits)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer holding.Close()
+	scope := ingress.MailBlockScope{Org: orgID, Account: recipient.UserID()}
+	blocked, err := holding.BlockedMailboxes(ctx, map[string]ingress.MailBlockScope{recipient.Owner.Mailbox: scope}, from, raw)
+	if err != nil {
+		return false, err
+	}
+	if _, hit := blocked[recipient.Owner.Mailbox]; !hit {
+		return false, nil
+	}
+	if err := holding.RecordMailBlockDrop(ctx, scope); err != nil {
+		return false, err
+	}
+	return true, nil
+}

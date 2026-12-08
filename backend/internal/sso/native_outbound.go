@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/textproto"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -62,6 +63,9 @@ type NativeOutbound struct {
 	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
 	SESConfigSet string
 	Safety       *state.Store
+	// LocalBlocked optionally overrides the default receiving-store sender-block
+	// lookup for same-cell native-to-native local delivery.
+	LocalBlocked func(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error)
 }
 
 type NativeOutboundResult struct {
@@ -91,7 +95,7 @@ func (s NativeOutbound) keyPath() string { return filepath.Join(s.SecretDir, "na
 // withJobAuthority refuses to commit (the job stays for retry). x is the
 // current ledger record of from (zero when unknown), read under the fence.
 // mailboxID selects the sending mailbox; a primary one's ID is its user's.
-func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from string, action func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, box *mailbox.Store, key []byte, unproven error) error) error {
+func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from string, localCheck []string, action func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, relayErr error, localSet map[string]bool, box *mailbox.Store, key []byte, unproven error) error) error {
 	if s.Accounts == nil || s.Domains == nil || s.Settings == nil || s.ConfigDir == "" || s.StateRoot == "" || s.SecretDir == "" || !fsutil.SafePathComponent(mailboxID) || !strings.Contains(from, "@") || action == nil {
 		return ErrNativeProvisioning
 	}
@@ -152,6 +156,10 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				var a NativeAssignment
 				var fromAddress NativeAddress
 				var d DirectoryState
+				var localSet map[string]bool
+				if len(localCheck) > 0 {
+					localSet = make(map[string]bool, len(localCheck))
+				}
 				err := life.authority().View(ctx, func(r authorityReader) error {
 					var err error
 					if a, err = life.admitNativeMailbox(ctx, r, s.StateRoot, current.Issuer, u, mailboxID, nil); err != nil {
@@ -176,19 +184,56 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					if d, known, err = r.Directory(current.Issuer, u.SSOSub); err != nil || !known {
 						return ErrNativeProvisioning
 					}
+					for _, rcpt := range localCheck {
+						canonical := strings.ToLower(strings.TrimSpace(rcpt))
+						if canonical == "" || !strings.Contains(canonical, "@") {
+							continue
+						}
+						rcptDomain := AddressDomain(canonical)
+						dom, configured := current.Domains[rcptDomain]
+						if !configured || !dom.Established {
+							continue
+						}
+						rx, ok, rerr := r.Address(canonical)
+						if rerr == nil && !ok && PlusBase(canonical) != canonical {
+							rx, ok, rerr = r.Address(PlusBase(canonical))
+						}
+						if rerr != nil {
+							return rerr
+						}
+						if !ok || rx.Mailbox == "" {
+							continue
+						}
+						ma, _, ok, rerr := r.Mailbox(rx.Mailbox)
+						if rerr != nil {
+							return rerr
+						}
+						if ok && ma.Owner.Issuer == current.Issuer {
+							localSet[canonical] = true
+						}
+					}
 					return nil
 				})
 				if err != nil {
 					return err
 				}
-				relay, exists, err := mailmsg.ReadDomainRelay(filepath.Join(s.ConfigDir, "native-relay.json"), s.keyPath())
-				if err != nil || !exists || relay.Issuer != current.Issuer {
+				relay, exists, readErr := mailmsg.ReadDomainRelay(filepath.Join(s.ConfigDir, "native-relay.json"), s.keyPath())
+				if readErr != nil {
 					return mailmsg.ErrDomainRelay
 				}
-				if !relay.Sends(domain) {
-					return ErrNativeOutboundStale
+				var relayErr error
+				switch {
+				case !exists || relay.Issuer != current.Issuer:
+					relay = mailmsg.DomainRelay{}
+					relayErr = mailmsg.ErrDomainRelay
+				case !relay.Sends(domain):
+					relay = mailmsg.DomainRelay{}
+					relayErr = ErrNativeOutboundStale
 				}
 				key, err := cryptutil.LoadKey(s.keyPath())
+				if errors.Is(err, os.ErrNotExist) && !exists {
+					key, err = cryptutil.LoadOrCreateKey(s.keyPath())
+				}
 				if err != nil {
 					return mailmsg.ErrDomainRelay
 				}
@@ -200,7 +245,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
 					return err
 				}
-				return action(ctx, u, a, fromAddress, d, relay, box, key, unproven)
+				return action(ctx, u, a, fromAddress, d, relay, relayErr, localSet, box, key, unproven)
 			}
 			return ErrNativeProvisioning
 		})
@@ -237,7 +282,14 @@ func (s NativeOutbound) withJobAuthority(ctx context.Context, u users.User, a Na
 	if job.From != from.Address || from.Mailbox != a.Owner.Mailbox || from.State != "active" || job.FromGeneration != from.Generation && (job.FromGeneration != 0 || job.From != a.Address) {
 		return ErrNativeOutboundStale
 	}
-	if job.Independent != (relay.Mode == "direct") || job.RelayGeneration != relay.Generation || job.DirectoryRevision != d.Revision {
+	hasRemote, hasLocal := jobDeliveryKinds(job)
+	pureLocal := len(job.Deliveries) > 0 && !hasRemote
+	wantGen := relay.Generation
+	if pureLocal {
+		wantGen = mailbox.LocalDeliveryGeneration
+	}
+	wantIndependent := (!pureLocal && relay.Mode == "direct") || (hasLocal && len(job.Deliveries) > 1)
+	if job.Independent != wantIndependent || job.RelayGeneration != wantGen || job.DirectoryRevision != d.Revision {
 		return ErrNativeOutboundStale
 	}
 	if err := SenderAuthorityCurrent(u, job); err != nil {
@@ -299,41 +351,81 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 	if scanErr != nil && !errors.Is(scanErr, outboundscan.ErrPending) {
 		return nativeOutboundClaim{}, scanErr
 	}
+	var allRecipients []string
+	for _, delivery := range job.Deliveries {
+		allRecipients = append(allRecipients, delivery.Recipients...)
+	}
 	var claim nativeOutboundClaim
-	err := s.withAuthority(ctx, mailboxID, job.From, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, box *mailbox.Store, key []byte, unproven error) error {
-		var recipients []string
-		for _, delivery := range job.Deliveries {
-			recipients = append(recipients, delivery.Recipients...)
-		}
-		if err := s.checkExternal(ctx, u.OrgID, recipients); err != nil {
+	err := s.withAuthority(ctx, mailboxID, job.From, allRecipients, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, relayErr error, localSet map[string]bool, box *mailbox.Store, key []byte, unproven error) error {
+		if err := s.checkExternal(ctx, u.OrgID, allRecipients); err != nil {
 			return err
 		}
 		if job.NativeSendEpoch != u.NativeSendEpoch || job.PGPRevision != u.PGPRevision {
 			return ErrNativeOutboundStale
 		}
-		// A scheduled job arrives with its From generation and fingerprint
-		// frozen at schedule time; foreground sends leave them unset.
-		if job.RelayGeneration != "" && job.RelayGeneration != relay.Generation || job.FromGeneration != 0 && job.FromGeneration != x.Generation || job.PGPFingerprint != "" && job.PGPFingerprint != u.PGPFingerprint {
-			return ErrNativeOutboundStale
-		}
-		if relay.Mode == "direct" {
-			var recipients []mailbox.OutboundDelivery
-			for _, delivery := range job.Deliveries {
-				for _, recipient := range delivery.Recipients {
-					recipients = append(recipients, mailbox.OutboundDelivery{Recipients: []string{recipient}, Raw: delivery.Raw})
+		var split []mailbox.OutboundDelivery
+		hasRemote, hasLocal := false, false
+		for _, delivery := range job.Deliveries {
+			var remote []string
+			for _, recipient := range delivery.Recipients {
+				if localSet[strings.ToLower(strings.TrimSpace(recipient))] {
+					hasLocal = true
+					split = append(split, mailbox.OutboundDelivery{Recipients: []string{recipient}, Raw: delivery.Raw, Local: true})
+				} else {
+					hasRemote = true
+					remote = append(remote, recipient)
 				}
 			}
-			job.Deliveries = recipients
-			job.Independent = true
-		} else if job.Independent {
+			if len(remote) > 0 {
+				if relayErr == nil && relay.Mode == "direct" {
+					for _, recipient := range remote {
+						split = append(split, mailbox.OutboundDelivery{Recipients: []string{recipient}, Raw: delivery.Raw})
+					}
+				} else {
+					split = append(split, mailbox.OutboundDelivery{Recipients: remote, Raw: delivery.Raw})
+				}
+			}
+		}
+		if hasRemote && relayErr != nil {
+			return relayErr
+		}
+		if !hasRemote && !hasLocal && relayErr != nil {
+			return relayErr
+		}
+		wantGen := mailbox.LocalDeliveryGeneration
+		if hasRemote || !hasLocal {
+			wantGen = relay.Generation
+		}
+		// A scheduled job arrives with its From generation and fingerprint
+		// frozen at schedule time; foreground sends leave them unset.
+		if job.RelayGeneration != "" && job.RelayGeneration != wantGen || job.FromGeneration != 0 && job.FromGeneration != x.Generation || job.PGPFingerprint != "" && job.PGPFingerprint != u.PGPFingerprint {
 			return ErrNativeOutboundStale
 		}
-		job.RelayGeneration = relay.Generation
+		wantIndependent := (hasRemote && relay.Mode == "direct") || (hasLocal && len(split) > 1)
+		if !wantIndependent && job.Independent {
+			return ErrNativeOutboundStale
+		}
+		if wantIndependent {
+			var expanded []mailbox.OutboundDelivery
+			for _, delivery := range split {
+				if len(delivery.Recipients) <= 1 {
+					expanded = append(expanded, delivery)
+					continue
+				}
+				for _, recipient := range delivery.Recipients {
+					expanded = append(expanded, mailbox.OutboundDelivery{Recipients: []string{recipient}, Raw: delivery.Raw, Local: delivery.Local})
+				}
+			}
+			split = expanded
+		}
+		job.Deliveries = split
+		job.Independent = wantIndependent
+		job.RelayGeneration = wantGen
 		job.DirectoryRevision = d.Revision
 		job.FromGeneration = x.Generation
 		job.PGPFingerprint = u.PGPFingerprint
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
-			if err := s.admitHostedJob(ctx, u, id, recipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, allRecipients); err != nil {
 				return err
 			}
 			if err := box.QueueOutbound(ctx, key, id, job); err != nil {
@@ -342,10 +434,12 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if !claimPrimary || scanErr != nil {
 				return nil
 			}
-			if err := s.spendCellBudget(ctx, u.OrgID, id, 0, job.Deliveries[0].Recipients); err != nil {
-				return err
+			if !job.Deliveries[0].Local {
+				if err := s.spendCellBudget(ctx, u.OrgID, id, 0, job.Deliveries[0].Recipients); err != nil {
+					return err
+				}
 			}
-			delivery, token, err := box.ClaimOutbound(ctx, key, id, 0, relay.Generation)
+			delivery, token, err := box.ClaimOutbound(ctx, key, id, 0, job.RelayGeneration)
 			if err != nil {
 				return err
 			}
@@ -493,10 +587,14 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		return NativeOutboundResult{}, err
 	}
 	var claim nativeOutboundClaim
-	err = s.withAuthority(ctx, mailboxID, stored.From, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, box *mailbox.Store, key []byte, unproven error) error {
+	err = s.withAuthority(ctx, mailboxID, stored.From, nil, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, relayErr error, _ map[string]bool, box *mailbox.Store, key []byte, unproven error) error {
 		job, statuses, _, err := box.ReadOutbound(ctx, key, id)
 		if err != nil {
 			return err
+		}
+		hasRemote, _ := jobDeliveryKinds(job)
+		if (hasRemote || len(job.Deliveries) == 0) && relayErr != nil {
+			return relayErr
 		}
 		total := 0
 		for _, delivery := range job.Deliveries {
@@ -538,10 +636,12 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			if err := s.admitHostedJob(ctx, u, id, recipients); err != nil {
 				return err
 			}
-			if err := s.spendCellBudget(ctx, u.OrgID, id, sequence, job.Deliveries[sequence].Recipients); err != nil {
-				return err
+			if !job.Deliveries[sequence].Local {
+				if err := s.spendCellBudget(ctx, u.OrgID, id, sequence, job.Deliveries[sequence].Recipients); err != nil {
+					return err
+				}
 			}
-			delivery, token, err := box.ClaimOutbound(ctx, key, id, sequence, relay.Generation)
+			delivery, token, err := box.ClaimOutbound(ctx, key, id, sequence, job.RelayGeneration)
 			if err != nil {
 				return err
 			}
@@ -559,17 +659,21 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
 	raw := c.delivery.Raw
-	if s.SESConfigSet != "" && c.relay.Mode != "direct" {
-		if stamped, err := mailmsg.StampSESConfigSet(raw, s.SESConfigSet); err == nil {
-			raw = stamped // else DeliverID refuses raw for the same reason
-		}
-	}
 	var messageID, directID string
 	var submission error
-	if c.relay.Mode == "direct" && (s.Feedback != nil || c.orgID != "") {
-		directID, submission = s.deliverDirect(ctx, c, raw)
+	if c.delivery.Local {
+		submission = s.deliverLocal(ctx, c, raw)
 	} else {
-		messageID, submission = c.relay.DeliverID(c.from, c.delivery.Recipients, raw)
+		if s.SESConfigSet != "" && c.relay.Mode != "direct" {
+			if stamped, err := mailmsg.StampSESConfigSet(raw, s.SESConfigSet); err == nil {
+				raw = stamped // else DeliverID refuses raw for the same reason
+			}
+		}
+		if c.relay.Mode == "direct" && (s.Feedback != nil || c.orgID != "") {
+			directID, submission = s.deliverDirect(ctx, c, raw)
+		} else {
+			messageID, submission = c.relay.DeliverID(c.from, c.delivery.Recipients, raw)
+		}
 	}
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
 	if result.Accepted && messageID != "" && s.Feedback != nil {
