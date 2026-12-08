@@ -276,11 +276,21 @@ func (s NativeOutbound) isLocalBlocked(ctx context.Context, recipient NativeAssi
 
 // CheckLocalMailBlock checks the optional receiving ingress store for personal or
 // org sender blocks matching (from, raw). When no receiving store has been
-// initialized yet, no blocks exist. Matching deliveries increment mail_block_days
+// initialized anywhere, no blocks exist; any other read error is returned so the
+// delivery retries instead of skipping blocks. Matching deliveries increment mail_block_days
 // and report blocked=true so the caller drops them silently.
 func CheckLocalMailBlock(ctx context.Context, stateRoot string, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
 	dir := filepath.Join(stateRoot, "receiving")
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+	if dbbackend.Postgres() {
+		// Replica state is ephemeral: blocks live in Postgres, so ask the catalog.
+		held, err := dbbackend.Exists(filepath.Join(dir, "ingress.db"))
+		if err != nil || !held {
+			return false, err
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return false, err
+		}
+	} else if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	} else if err != nil {
 		return false, err

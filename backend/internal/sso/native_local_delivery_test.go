@@ -635,3 +635,25 @@ func TestNativeLocalDeliveryRefusesUnauthenticatedSender(t *testing.T) {
 		t.Fatalf("refused sends landed in bob INBOX: count=%d", n)
 	}
 }
+
+// An unreadable block store retries the delivery (451) instead of skipping blocks.
+func TestNativeLocalDeliveryBlockStoreErrorRetries(t *testing.T) {
+	ctx := context.Background()
+	fx := newLocalPairFixture(t, nativeLimits)
+	fx.sender.LocalBlocked = func(context.Context, NativeAssignment, string, string, []byte) (bool, error) {
+		return false, errors.New("block store unreadable")
+	}
+	raw := makeRaw("alice@example.test", "bob@example.test", "hi", "body")
+	id, _ := fsutil.NewUUIDv4()
+	_, err := fx.sender.Send(ctx, fx.alice.ID, id, mailbox.OutboundJob{
+		From: "alice@example.test", NativeSendEpoch: fx.alice.NativeSendEpoch, PGPRevision: fx.alice.PGPRevision,
+		Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: raw}},
+	})
+	var te *textproto.Error
+	if !errors.As(err, &te) || te.Code != 451 {
+		t.Fatalf("block store error: got %v, want 451", err)
+	}
+	if n, _ := inboxCountAndBody(t, openBox(t, fx.stateRoot, fx.bobBox), "INBOX"); n != 0 {
+		t.Fatalf("message imported despite unreadable block store: count=%d", n)
+	}
+}
