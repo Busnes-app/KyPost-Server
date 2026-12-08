@@ -80,8 +80,9 @@ Allow any native account in a cell to send mail to any active native address in 
      - If `AddressDomain(rcpt)` is an **established** domain in `current.Domains` AND `r.Address(rcpt)` (or `r.Address(PlusBase(rcpt))`) resolves to a mailbox record owned by `current.Issuer` in this cell's ledger: classify `rcpt` as **local** (`Local: true`), split into its own single-recipient `OutboundDelivery`.
      - Otherwise (external domain, OR an established domain whose address is not in this cell's ledger — e.g. another cell in a multi-cell deployment): classify as **remote** (`Local: false`).
    - **Relay requirement:**
-     - If **all** deliveries are `Local: true`: `native-relay.json` is **not required**. Set `job.RelayGeneration = LocalDeliveryGeneration`. Set `job.Independent = true` when the job holds more than one delivery, or when it has any remote slot and `relay.Mode == "direct"`, so one full or blocked local recipient never blocks another.
+     - If **all** deliveries are `Local: true`: `native-relay.json` is **not required**. Set `job.RelayGeneration = LocalDeliveryGeneration`. 
      - If **any** delivery is `Local: false`: require `native-relay.json` bound to `current.Issuer` with `relay.Sends(fromDomain)` exactly as today (`native_outbound.go:184-190`), and use `relay.Generation`.
+     - **Either case:** `job.Independent` is true when the job has a remote slot and `relay.Mode == "direct"`, or has a local slot and more than one delivery (`native_outbound.go:404`), so one full or blocked recipient never blocks another.
      - If an address on an established domain is **not** in this cell's ledger AND no relay is configured, enqueue fails cleanly with `mailmsg.ErrDomainRelay` (cannot route off-cell without an outbound relay).
 3. **Lock-free handoff in `NativeOutbound.deliver` (`native_outbound.go:558-624`):**
    - `deliver()` runs **after** `withAuthority` has released all sender locks (domain, settings, directory, users, sender mailbox). Therefore, local delivery into the recipient's mailbox **cannot deadlock**, including on self-send (`alice@krotrimail.com` -> `alice@krotrimail.com`).
@@ -161,20 +162,20 @@ If the owner prefers not to put a staging token on the apex `krotrimail.com` zon
 - In multi-tenant mode, `kypost_tenancy.user_orgs` and `users.User.OrgID` are write-once (`docs/superpowers/specs/2026-11-20-tenancy-design.md:85`), and a non-native account has no prepared `kypost_native_authority.accounts` row, no `kypost_native_authority.addresses` row, and no mailbox schema.
 - Once PR 1 (#847) lands (multi mode refuses `KYPOST_NATIVE_MAIL=false`), **no new multi-tenant deployment can ever create a non-native account again**.
 
-### Exact staging reset procedure for `fsn1` (stale Dec 1 docs + `yoshitest2@krotrimail.com`)
-This procedure assumes **Option A** (apex `krotrimail.com` verified on staging), because the retained directory address `yoshitest2@krotrimail.com` is on the apex and allocation needs an established domain. **With Option B**, skip step 2 and sign up a new test user on `@staging.krotrimail.com` after steps 1 and 3. Verify `staging.krotrimail.com` in step 3 instead of `krotrimail.com`. The old `yoshitest2@krotrimail.com` account stays unprovisioned on staging; delete it in KyIdentity if it gets in the way.
-
+### Staging procedure for `fsn1` (Option B, owner's choice)
 With `kypost` and `kypost-daemon` scaled to `0` (replicas stopped, matching `accept-replica-config`):
 1. **Clear stale Dec 1 native config docs** bound to the retired issuer `https://id.staging.zentri.test` (which otherwise block `PUT /api/admin/mail-domain` with `409 ErrNativeDomain`, `backend/internal/sso/native_domain.go:404-406`, `backend/internal/api/native_domain_handlers.go:56-62,138-145`):
    - Delete `config/native-domains.json`, `config/native-domain.json`, and `config/native-relay.json` from `kypost_volumes.documents`.
-2. **Reset the non-native staging account `yoshitest2@krotrimail.com`** (`id = 0b392295-b322-42e1-982b-a41b7a9e9aff`, `subject = 77464843-577a-4862-86b5-d21b016c3e17`):
-   - Pre-check (read-only): confirm `kypost_native_authority.accounts` and `kypost_native_authority.addresses` have **0 rows** for this subject, and `kypost_volumes.accounts` holds only the non-native row (`native_mailbox_source = ''`).
-   - Delete the stale non-native rows for `0b392295-b322-42e1-982b-a41b7a9e9aff` from `kypost_volumes.accounts`, `kypost_tenancy.user_orgs`, `kypost_volumes.documents` (`path LIKE 'users/0b392295-b322-42e1-982b-a41b7a9e9aff/%'`), and any sessions in `kypost_state.sessions` for that user ID.
-   - **Keep** `kypost_native_authority.directory` (which already holds `revision = 2`, `active = 1`, `emails` with `type: "mailbox"` = `yoshitest2@krotrimail.com`) and `kypost_tenancy.subject_orgs` (`org_id = 90c158cc-4789-4227-a4cf-3f87eda5c879`) untouched.
-3. **Accept updated replica config & start:**
-   - Run `kypost-server accept-replica-config` (via rendered `--accept-job kypost`) with `KYPOST_NATIVE_MAIL=true`.
-   - Start `kypost` and `kypost-daemon`, configure and DNS-verify `krotrimail.com` (Section 3).
-   - Within 1 minute, `StartNativeProvisioning` (`backend/internal/api/native_provisioning_worker.go:143-178`) reconciles the retained directory record, allocates the native mailbox for `yoshitest2@krotrimail.com`, publishes the native account row, and binds `user_orgs`. (Alternatively, signing up a brand-new test user after step 1 & step 3 requires zero account-row deletion.)
+2. **Accept the native-mail config and start:** run `kypost-server accept-replica-config` (rendered `--accept-job kypost`) with `KYPOST_NATIVE_MAIL=true` (ky-kubernetes #67). Then start `kypost` and `kypost-daemon` on an image that contains #848.
+3. **The staging mail domain:** add `staging.krotrimail.com` to KyIdentity's suite email domains (`PUT /api/admin/suite-settings/email-domains`). Configure it in KyPost (`PUT /api/admin/mail-domain`) to get the token. The owner publishes `_kypost-mail.staging.krotrimail.com` TXT (Section 3, Option B). Then verify with `POST /api/admin/mail-domains/staging.krotrimail.com/verify`. **Never** verify the apex `krotrimail.com` on staging.
+4. **Staging sign-ups:** set staging billing's `ZB_TRIAL_MAIL_DOMAIN=staging.krotrimail.com`, so a normal staging sign-up creates `name@staging.krotrimail.com`. The customer never picks a domain. Within a minute, `StartNativeProvisioning` (`backend/internal/api/native_provisioning_worker.go:143-178`) allocates the native mailbox.
+5. **`yoshitest2@krotrimail.com`** is on the apex, so staging never provisions it. Leave it, or delete it in KyIdentity.
+
+**Option A only (not chosen):** verify the apex instead in step 3, and reset the old account before step 2:
+  - **Reset the non-native staging account `yoshitest2@krotrimail.com`** (`id = 0b392295-b322-42e1-982b-a41b7a9e9aff`, `subject = 77464843-577a-4862-86b5-d21b016c3e17`):
+     - Pre-check (read-only): confirm `kypost_native_authority.accounts` and `kypost_native_authority.addresses` have **0 rows** for this subject, and `kypost_volumes.accounts` holds only the non-native row (`native_mailbox_source = ''`).
+     - Delete the stale non-native rows for `0b392295-b322-42e1-982b-a41b7a9e9aff` from `kypost_volumes.accounts`, `kypost_tenancy.user_orgs`, `kypost_volumes.documents` (`path LIKE 'users/0b392295-b322-42e1-982b-a41b7a9e9aff/%'`), and any sessions in `kypost_state.sessions` for that user ID.
+     - **Keep** `kypost_native_authority.directory` (which already holds `revision = 2`, `active = 1`, `emails` with `type: "mailbox"` = `yoshitest2@krotrimail.com`) and `kypost_tenancy.subject_orgs` (`org_id = 90c158cc-4789-4227-a4cf-3f87eda5c879`) untouched.
 
 ---
 
