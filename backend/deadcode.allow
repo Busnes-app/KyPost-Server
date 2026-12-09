@@ -58,3 +58,7 @@ github.com/Busnes-app/kypost-server/backend/internal/backup.SetImportHooksForTes
 
 # Test-only: fences a root's locks while its documents stay files (MH4 fence audit).
 github.com/Busnes-app/kypost-server/backend/internal/vol.FenceRootForTest
+
+# The single-org forms of the storage report's batch calls; other packages' tests draw one org's sequence and grant with them.
+github.com/Busnes-app/kypost-server/backend/internal/tenancy.NextStorageSeq
+github.com/Busnes-app/kypost-server/backend/internal/tenancy.SetGrant
