@@ -95,7 +95,7 @@ func newForwardPoller(t *testing.T) (*Poller, *fakeKyCalendar) {
 	t.Cleanup(srv.Close)
 	base, _ := url.Parse(srv.URL)
 	receiver = kycalendar.New(base, secret, srv.Client().Transport)
-	p := &Poller{log: logger, stateDir: t.TempDir()}
+	p := &Poller{log: logger, stateDir: t.TempDir(), configDir: t.TempDir()}
 	p.SetKyCalendar(kycalendar.New(base, secret, srv.Client().Transport))
 	return p, fake
 }

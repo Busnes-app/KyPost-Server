@@ -8,9 +8,11 @@ import (
 	"errors"
 	"mime"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -41,6 +43,8 @@ type itipForwarder struct {
 	client  *kycalendar.Client
 	mu      sync.Mutex
 	pending []pendingForward
+	// e2ee caches kycalendar.E2EEMarker once set: it is never unset while running.
+	e2ee atomic.Bool
 }
 
 type pendingForward struct {
@@ -147,10 +151,20 @@ func (p *Poller) askInboxKey(ctx context.Context, uc userCtx) (kycalendar.InboxK
 		return kycalendar.InboxKey{}, inboxRetry
 	case status == http.StatusNotFound && kycalendar.Outcome(answer) == "no_user":
 		return kycalendar.InboxKey{}, inboxNoUser
+	case status == http.StatusNotFound && kycalendar.Outcome(answer) == "e2ee_off":
+		return kycalendar.InboxKey{}, inboxLegacy
 	case status == http.StatusNotFound:
+		// A KyCalendar from before end-to-end encryption has no such route. Once this install
+		// has seen the route answer, a bare 404 is a proxy, a deploy or a fault: hold.
+		if p.sawE2EE() {
+			return kycalendar.InboxKey{}, inboxRetry
+		}
 		return kycalendar.InboxKey{}, inboxLegacy
 	case json.Unmarshal(answer, &a) != nil || a.Enrolled == nil:
 		return kycalendar.InboxKey{}, inboxRetry
+	}
+	p.markE2EE()
+	switch {
 	case !*a.Enrolled:
 		return kycalendar.InboxKey{}, inboxDefer
 	case uc.kycalOrg != "" && a.OrgID != uc.kycalOrg:
@@ -158,6 +172,28 @@ func (p *Poller) askInboxKey(ctx context.Context, uc userCtx) (kycalendar.InboxK
 		return kycalendar.InboxKey{}, inboxRetry
 	}
 	return a.InboxKey, inboxKey
+}
+
+// sawE2EE reports whether KyCalendar has ever answered the inbox-key route on this install.
+func (p *Poller) sawE2EE() bool {
+	if p.itip.e2ee.Load() {
+		return true
+	}
+	if kycalendar.OpenE2EEMarker(p.configDir).Seen() {
+		p.itip.e2ee.Store(true)
+		return true
+	}
+	return false
+}
+
+func (p *Poller) markE2EE() {
+	if p.itip.e2ee.Load() {
+		return
+	}
+	if err := kycalendar.OpenE2EEMarker(p.configDir).Mark(time.Now()); err != nil {
+		p.log.Error("kycalendar end-to-end marker not written")
+	}
+	p.itip.e2ee.Store(true)
 }
 
 // kycalBody names the user to KyCalendar, with the org in multi-tenant mode (D10).
@@ -218,7 +254,7 @@ func (p *Poller) hold(ctx context.Context, uc userCtx, item kycalendar.DeferredI
 	err := p.deferred(uc).Hold(item, time.Now(), due)
 	switch {
 	case errors.Is(err, kycalendar.ErrDeferFull):
-		p.noticeDeferredFailed(ctx, uc, item)
+		p.noticeDeferredFull(ctx, uc, item)
 	case err != nil:
 		p.log.Error("kycalendar invitation not held", "user_id", uc.id, "event_id", item.EventID)
 	default:
@@ -267,29 +303,67 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 }
 
 // noticeDeferredFailed tells the recipient, in their own inbox, that an invitation never
-// reached their calendar. It names the sender and nothing from the invitation.
+// reached their calendar. It names the sender only as noticeSender allows, and nothing from
+// the invitation.
 func (p *Poller) noticeDeferredFailed(ctx context.Context, uc userCtx, item kycalendar.DeferredItem) bool {
+	return p.appendNotice(ctx, uc, item.EventID, "An invitation couldn't be added to your calendar",
+		"An invitation from "+noticeSender(item.From)+" couldn't be added to your calendar because you hadn't set up "+
+			"KyCalendar within 30 days. The original message is still in your mailbox.\r\n")
+}
+
+// noticeDeferredFull tells the recipient, at most once a day, that invitations are being
+// turned away because too many are waiting. It names no sender: whoever filled the queue
+// chose that text.
+func (p *Poller) noticeDeferredFull(ctx context.Context, uc userCtx, item kycalendar.DeferredItem) {
+	if claimed, err := p.deferred(uc).ClaimFullNotice(time.Now()); err != nil || !claimed {
+		p.log.Info("kycalendar invitation not held; queue full", "user_id", uc.id, "event_id", item.EventID)
+		return
+	}
+	p.appendNotice(ctx, uc, item.EventID, "Invitations couldn't be added to your calendar",
+		"Some invitations couldn't be kept for your calendar because too many are waiting for you to set up "+
+			"KyCalendar. The original messages are still in your mailbox.\r\n")
+}
+
+// appendNotice puts a KyPost-written notice in the user's inbox; false asks to try again.
+func (p *Poller) appendNotice(ctx context.Context, uc userCtx, eventID, subject, body string) bool {
 	own := ownAddressOf(p, uc.id)
 	appender, ok := uc.mail.(interface {
 		AppendInbox(context.Context, []byte) error
 	})
 	if !ok || own == "" {
-		p.log.Error("kycalendar held invitation expired without a notice", "user_id", uc.id, "event_id", item.EventID)
+		p.log.Error("kycalendar notice not possible for this mailbox", "user_id", uc.id, "event_id", eventID)
 		return true
 	}
-	raw := mailmsg.Message{
-		From:    "KyCalendar <" + own + ">",
-		To:      []string{own},
-		Subject: "An invitation couldn't be added to your calendar",
-		Body: "An invitation from " + item.From + " couldn't be added to your calendar because you hadn't set up " +
-			"KyCalendar within 30 days. The original message is still in your mailbox.\r\n",
-	}.Build()
+	raw := mailmsg.Message{From: "KyCalendar <" + own + ">", To: []string{own}, Subject: subject, Body: body}.Build()
 	if err := appender.AppendInbox(ctx, raw); err != nil {
-		p.log.Error("kycalendar expiry notice not delivered", "user_id", uc.id, "event_id", item.EventID)
+		p.log.Error("kycalendar notice not delivered", "user_id", uc.id, "event_id", eventID)
 		return false
 	}
-	p.log.Info("kycalendar held invitation expired; recipient told", "user_id", uc.id, "event_id", item.EventID)
+	p.log.Info("kycalendar notice delivered", "user_id", uc.id, "event_id", eventID)
 	return true
+}
+
+var (
+	plainLocal  = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+/=?^_{|}~-]+(\.[A-Za-z0-9!#$%&'*+/=?^_{|}~-]+)*$`)
+	plainDomain = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$`)
+)
+
+// noticeSender is how a KyPost-written notice names an outside sender: the address only when
+// it is plain (an unquoted dot-atom local part and a host name, 254 bytes at most), else its
+// domain, else no name at all. A quoted local part can carry any text the sender likes.
+func noticeSender(from string) string {
+	at := strings.LastIndexByte(from, '@')
+	if at < 0 {
+		return "an outside sender"
+	}
+	local, domain := from[:at], from[at+1:]
+	switch {
+	case !plainDomain.MatchString(domain) || len(domain) > 253:
+		return "an outside sender"
+	case len(from) <= 254 && len(local) <= 64 && plainLocal.MatchString(local):
+		return from
+	}
+	return "a sender at " + domain
 }
 
 // postForward sends one forward, queueing it for a later tick when

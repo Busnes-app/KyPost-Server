@@ -160,6 +160,10 @@ const (
 	DeferCheckEvery  = 15 * time.Minute
 	maxDeferredItems = 200
 	maxDeferredBytes = 8 << 20
+	// maxDeferredPerDomain keeps one sending domain from filling a user's queue.
+	maxDeferredPerDomain = 20
+	// fullNoticeEvery is how often a full queue may tell the recipient.
+	fullNoticeEvery = 24 * time.Hour
 )
 
 // Deferred is one user's held inbound invitations, kycalendar-deferred.json in their state
@@ -182,8 +186,15 @@ type deferredFile struct {
 	// Due asks the next tick to try delivery now (set at enrollment or after a failure).
 	Due bool `json:"due,omitempty"`
 	// Checked is when KyCalendar was last asked for the inbox key.
-	Checked int64          `json:"checked,omitempty"`
-	Items   []DeferredItem `json:"items"`
+	Checked int64 `json:"checked,omitempty"`
+	// FullNoticed is when the recipient was last told the queue was full.
+	FullNoticed int64          `json:"full_noticed,omitempty"`
+	Items       []DeferredItem `json:"items"`
+}
+
+// senderDomain is the lower-cased domain of a held item's From.
+func senderDomain(from string) string {
+	return strings.ToLower(from[strings.LastIndexByte(from, '@')+1:])
 }
 
 // DeferredKeyPath is the server key held invitations are encrypted under: the scheduled-send
@@ -229,7 +240,68 @@ func (d Deferred) update(fn func(*deferredFile) error) error {
 	})
 }
 
-// ErrDeferFull is a hold refused because the user's queue is full.
+// absent reports that nothing was ever held, reading through the document store (in table
+// mode the file lives in the database, not on this host's disk), so a tick writes nothing.
+func (d Deferred) absent() (bool, error) {
+	_, err := vol.OpenDocument(d.path).Read()
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, err
+}
+
+// ClaimFullNotice reports whether the recipient may be told now that the queue is full, at
+// most once per fullNoticeEvery, and records it.
+func (d Deferred) ClaimFullNotice(now time.Time) (bool, error) {
+	claimed := false
+	err := d.update(func(f *deferredFile) error {
+		if now.Unix()-f.FullNoticed >= int64(fullNoticeEvery/time.Second) {
+			f.FullNoticed, claimed = now.Unix(), true
+		}
+		return nil
+	})
+	return claimed && err == nil, err
+}
+
+// E2EEMarker records, install-wide, that KyCalendar has answered the inbox-key route. After
+// that a 404 without code e2ee_off is a fault to wait out, never a reason to forward an
+// invitation in plaintext. Only an operator removing the file undoes it.
+type E2EEMarker struct{ path string }
+
+// OpenE2EEMarker names the marker in configDir ("" keeps nothing on disk).
+func OpenE2EEMarker(configDir string) E2EEMarker {
+	if configDir == "" {
+		return E2EEMarker{}
+	}
+	return E2EEMarker{path: filepath.Join(configDir, "kycalendar-e2ee.json")}
+}
+
+// Seen reports whether the marker is set; an unreadable marker counts as set.
+func (m E2EEMarker) Seen() bool {
+	if m.path == "" {
+		return false
+	}
+	_, err := vol.OpenDocument(m.path).Read()
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// Mark sets the marker.
+func (m E2EEMarker) Mark(now time.Time) error {
+	if m.path == "" {
+		return nil
+	}
+	doc := vol.OpenDocument(m.path)
+	return doc.Update(func() error {
+		if _, err := doc.Read(); err == nil {
+			return nil
+		}
+		raw, _ := json.Marshal(map[string]int64{"since": now.Unix()})
+		return doc.Write(raw)
+	})
+}
+
+// ErrDeferFull is a hold refused because the user's queue, or its sender domain's share of
+// it, is full.
 var ErrDeferFull = errors.New("kycalendar: deferred invitations full")
 
 // Hold keeps item, encrypting its object; due asks the next tick to try again at once. An
@@ -258,11 +330,14 @@ func (d Deferred) Hold(item DeferredItem, now time.Time, due bool) error {
 		if slices.ContainsFunc(f.Items, func(i DeferredItem) bool { return i.EventID == item.EventID }) {
 			return nil
 		}
-		size := len(item.Sealed)
+		size, domain, fromDomain := len(item.Sealed), senderDomain(item.From), 0
 		for _, i := range f.Items {
 			size += len(i.Sealed)
+			if senderDomain(i.From) == domain {
+				fromDomain++
+			}
 		}
-		if len(f.Items) >= maxDeferredItems || size > maxDeferredBytes {
+		if len(f.Items) >= maxDeferredItems || size > maxDeferredBytes || fromDomain >= maxDeferredPerDomain {
 			return ErrDeferFull
 		}
 		f.Items = append(f.Items, item)
@@ -272,8 +347,8 @@ func (d Deferred) Hold(item DeferredItem, now time.Time, due bool) error {
 
 // MarkDue asks the next tick to deliver now, and reports whether anything is held.
 func (d Deferred) MarkDue() (held bool, err error) {
-	if _, err := os.Stat(d.path); errors.Is(err, os.ErrNotExist) {
-		return false, nil
+	if none, err := d.absent(); none || err != nil {
+		return false, err
 	}
 	err = d.update(func(f *deferredFile) error {
 		held = len(f.Items) > 0
@@ -287,8 +362,8 @@ func (d Deferred) MarkDue() (held bool, err error) {
 // checked DeferCheckEvery ago, the live ones too (then marking it checked and not due). A
 // caller that can't finish an item gives it back with Hold. Nothing held: no file is written.
 func (d Deferred) Take(now time.Time) (expired, live []DeferredItem, err error) {
-	if _, err := os.Stat(d.path); errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil
+	if none, err := d.absent(); none || err != nil {
+		return nil, nil, err
 	}
 	key, err := d.key()
 	if err != nil {

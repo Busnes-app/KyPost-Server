@@ -11,6 +11,7 @@ import (
 	"net/mail"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -199,6 +200,8 @@ func TestInboundDeferralExpiryTellsRecipient(t *testing.T) {
 	}
 	item := expired[0]
 	item.At, item.Expires = time.Now().Add(-31*24*time.Hour).Unix(), time.Now().Add(-time.Hour).Unix()
+	// The sender chose a quoted local part: the notice names only the domain.
+	item.From = `"Your account is locked, call 555"@example.com`
 	if err := d.Hold(item, time.Now(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -214,9 +217,8 @@ func TestInboundDeferralExpiryTellsRecipient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, _ := io.ReadAll(msg.Body)
-	body, _ := base64.StdEncoding.DecodeString(strings.ReplaceAll(string(encoded), "\r\n", ""))
-	if !strings.Contains(string(body), "alice@example.com") || msg.Header.Get("To") != "bob@x.test" ||
+	body := []byte(noticeBody(t, f.appended[0]))
+	if !strings.Contains(string(body), "An invitation from a sender at example.com couldn't") || strings.Contains(string(body), "locked") || msg.Header.Get("To") != "bob@x.test" ||
 		!strings.Contains(msg.Header.Get("Subject"), "couldn't be added to your calendar") ||
 		bytes.Contains(f.appended[0], []byte(deferMarker)) || bytes.Contains(body, []byte(deferMarker)) {
 		t.Fatalf("notice:\n%s\n%s", f.appended[0], body)
@@ -247,4 +249,89 @@ func TestInboundHeldWhileKyCalendarFails(t *testing.T) {
 		t.Fatalf("delivered %d after recovery", len(f.fake.bodies))
 	}
 	f.checkSealed(t, f.fake.bodies[0], f.fake.ids[0])
+}
+
+func TestNoticeSender(t *testing.T) {
+	for from, want := range map[string]string{
+		"alice@example.com":                "alice@example.com",
+		"a.b+tag@mail.example.co.uk":       "a.b+tag@mail.example.co.uk",
+		`"Call 555 now"@example.com`:       "a sender at example.com",
+		"two  spaces@example.com":          "a sender at example.com",
+		"a@b":                              "an outside sender",
+		"x@exa mple.com":                   "an outside sender",
+		"no-at-sign":                       "an outside sender",
+		strings.Repeat("a", 65) + "@x.com": "a sender at x.com",
+	} {
+		if got := noticeSender(from); got != want {
+			t.Errorf("noticeSender(%q) = %q, want %q", from, got, want)
+		}
+	}
+}
+
+// Once this install has seen KyCalendar answer the inbox-key route, a bare 404 (a proxy, a
+// half-done deploy) holds the invitation; only an explicit e2ee_off sends plaintext.
+func TestInboundBare404AfterE2EEHolds(t *testing.T) {
+	f := newDeferFixture(t)
+	f.uc.mail.(appendingClient).raw[8] = inviteMail("alice@example.com", strings.Replace(deferICS, "UID:d1@", "UID:d2@", 1))
+	f.uc.mail.(appendingClient).raw[9] = inviteMail("alice@example.com", strings.Replace(deferICS, "UID:d1@", "UID:d3@", 1))
+	f.forward(t) // enrolled:false: held, and the install now knows KyCalendar is end-to-end
+	f.fake.inboxKey = func() (int, string) { return http.StatusNotFound, "<html>404 Not Found</html>" }
+	f.p.forwardInvitation(t.Context(), f.uc, imapadapter.Message{ID: "8", HasAttachments: true})
+	if len(f.fake.bodies) != 0 {
+		t.Fatal("a bare 404 after end-to-end answers sent the invitation", f.fake.bodies)
+	}
+	_, live, err := f.p.deferred(f.uc).Take(time.Now().Add(kycalendar.DeferCheckEvery))
+	if err != nil || len(live) != 2 {
+		t.Fatal("not held", live, err)
+	}
+	// A fresh poller (a restart) reads the marker from disk.
+	p2, fake2 := newForwardPoller(t)
+	p2.configDir = f.p.configDir
+	fake2.inboxKey = func() (int, string) { return http.StatusNotFound, "" }
+	p2.forwardInvitation(t.Context(), f.uc, imapadapter.Message{ID: "9", HasAttachments: true})
+	if len(fake2.bodies) != 0 {
+		t.Fatal("a restarted poller forgot the marker", fake2.bodies)
+	}
+	// An explicit e2ee_off is KyCalendar saying so: the plaintext forward applies.
+	f.fake.inboxKey = func() (int, string) { return http.StatusNotFound, `{"error":"off","code":"e2ee_off"}` }
+	f.p.forwardInvitation(t.Context(), f.uc, imapadapter.Message{ID: "9", HasAttachments: true})
+	if len(f.fake.bodies) != 1 || f.fake.bodies[0]["ics"] == nil {
+		t.Fatal("e2ee_off did not forward", f.fake.bodies)
+	}
+}
+
+// One sending domain can't fill the queue, and a full queue tells the recipient once a day
+// without naming whoever filled it.
+func TestInboundQueueFullNoticeOnceADay(t *testing.T) {
+	f := newDeferFixture(t)
+	for n := range 25 {
+		f.p.hold(t.Context(), f.uc, kycalendar.DeferredItem{EventID: "ev-" + strconv.Itoa(n), From: `"Pay now"@spam.example`, Method: "REQUEST", ICS: []byte(deferICS)}, false)
+	}
+	f.p.hold(t.Context(), f.uc, kycalendar.DeferredItem{EventID: "real", From: "alice@example.com", Method: "REQUEST", ICS: []byte(deferICS)}, false)
+	_, live, err := f.p.deferred(f.uc).Take(time.Now().Add(kycalendar.DeferCheckEvery))
+	if err != nil || len(live) != 21 || live[20].EventID != "real" {
+		t.Fatalf("held %d %v", len(live), err)
+	}
+	if len(f.appended) != 1 {
+		t.Fatalf("notices %d, want 1", len(f.appended))
+	}
+	body := noticeBody(t, f.appended[0])
+	if !strings.Contains(body, "too many are waiting") || strings.Contains(body, "spam.example") || strings.Contains(body, "Pay") {
+		t.Fatalf("full notice names the sender:\n%s", body)
+	}
+}
+
+// noticeBody decodes a KyPost-written notice's base64 text body.
+func noticeBody(t *testing.T, raw []byte) string {
+	t.Helper()
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := io.ReadAll(msg.Body)
+	body, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(string(encoded), "\r\n", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
 }

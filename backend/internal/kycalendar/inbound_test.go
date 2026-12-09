@@ -2,16 +2,21 @@ package kycalendar
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/xwing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 const inboundMarker = "CONTENT-7c1e"
@@ -165,19 +170,120 @@ func TestDeferredFull(t *testing.T) {
 	d, _ := newTestDeferred(t)
 	now := time.Unix(1_800_000_000, 0)
 	for n := range maxDeferredItems {
-		if err := d.Hold(DeferredItem{EventID: "ev-" + strconv.Itoa(n), ICS: []byte("x")}, now, false); err != nil {
+		from := "a@d" + strconv.Itoa(n%maxDeferredItems/maxDeferredPerDomain) + ".example"
+		if err := d.Hold(DeferredItem{EventID: "ev-" + strconv.Itoa(n), From: from, ICS: []byte("x")}, now, false); err != nil {
 			t.Fatal(n, err)
 		}
 	}
-	if err := d.Hold(DeferredItem{EventID: "one-more", ICS: []byte("x")}, now, false); !errors.Is(err, ErrDeferFull) {
+	if err := d.Hold(DeferredItem{EventID: "one-more", From: "a@fresh.example", ICS: []byte("x")}, now, false); !errors.Is(err, ErrDeferFull) {
 		t.Fatal("over the item cap", err)
 	}
 	d2, _ := newTestDeferred(t)
 	big := bytes.Repeat([]byte("x"), maxDeferredBytes/2)
-	if err := d2.Hold(DeferredItem{EventID: "a", ICS: big}, now, false); err != nil {
+	if err := d2.Hold(DeferredItem{EventID: "a", From: "a@one.example", ICS: big}, now, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := d2.Hold(DeferredItem{EventID: "b", ICS: big}, now, false); !errors.Is(err, ErrDeferFull) {
+	if err := d2.Hold(DeferredItem{EventID: "b", From: "b@two.example", ICS: big}, now, false); !errors.Is(err, ErrDeferFull) {
 		t.Fatal("over the byte cap", err)
+	}
+}
+
+func TestDeferredDomainCap(t *testing.T) {
+	d, _ := newTestDeferred(t)
+	now := time.Unix(1_800_000_000, 0)
+	for n := range maxDeferredPerDomain {
+		if err := d.Hold(DeferredItem{EventID: "ev-" + strconv.Itoa(n), From: "x" + strconv.Itoa(n) + "@Spam.example", ICS: []byte("x")}, now, false); err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	if err := d.Hold(DeferredItem{EventID: "over", From: "y@spam.EXAMPLE", ICS: []byte("x")}, now, false); !errors.Is(err, ErrDeferFull) {
+		t.Fatal("over the domain cap", err)
+	}
+	if err := d.Hold(DeferredItem{EventID: "other", From: "alice@example.com", ICS: []byte("x")}, now, false); err != nil {
+		t.Fatal("another domain refused", err)
+	}
+	if ok, err := d.ClaimFullNotice(now); !ok || err != nil {
+		t.Fatal("first full notice", ok, err)
+	}
+	if ok, err := d.ClaimFullNotice(now.Add(23 * time.Hour)); ok || err != nil {
+		t.Fatal("second full notice within a day", ok, err)
+	}
+	if ok, err := d.ClaimFullNotice(now.Add(24 * time.Hour)); !ok || err != nil {
+		t.Fatal("full notice a day later", ok, err)
+	}
+}
+
+func TestE2EEMarker(t *testing.T) {
+	dir := t.TempDir()
+	m := OpenE2EEMarker(dir)
+	if m.Seen() {
+		t.Fatal("fresh marker seen")
+	}
+	if err := m.Mark(time.Unix(1_800_000_000, 0)); err != nil || !m.Seen() || !OpenE2EEMarker(dir).Seen() {
+		t.Fatal("marker not kept", err)
+	}
+	if none := OpenE2EEMarker(""); none.Seen() || none.Mark(time.Now()) != nil {
+		t.Fatal("an unconfigured marker kept something")
+	}
+}
+
+// memVol is a table-mode volume in memory: nothing it holds is on this host's disk.
+type memVol struct {
+	mu   sync.Mutex
+	docs map[string][]byte
+	revs map[string]int64
+}
+
+func (v *memVol) Read(_ context.Context, path string) ([]byte, int64, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	body, ok := v.docs[path]
+	if !ok {
+		return nil, 0, fs.ErrNotExist
+	}
+	return append([]byte(nil), body...), v.revs[path], nil
+}
+
+func (v *memVol) Write(_ context.Context, path string, body []byte, rev int64) (int64, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.revs[path] != rev {
+		return 0, vol.ErrStale
+	}
+	v.docs[path], v.revs[path] = append([]byte(nil), body...), rev+1
+	return rev + 1, nil
+}
+
+func (v *memVol) Remove(_ context.Context, path string, rev int64) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.docs, path)
+	delete(v.revs, path)
+	return nil
+}
+
+func (v *memVol) List(context.Context, string) ([]string, error) { return nil, nil }
+
+// In table mode (multi-tenant, or a migrated install) the held file lives in the database:
+// enrollment and the tick must still find it.
+func TestDeferredInTableMode(t *testing.T) {
+	d, dir := newTestDeferred(t)
+	release, err := vol.Mount(dir, &memVol{docs: map[string][]byte{}, revs: map[string]int64{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	now := time.Unix(1_800_000_000, 0)
+	if err := d.Hold(DeferredItem{EventID: "ev-1", From: "a@b.example", ICS: []byte(inboundICS)}, now, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "kycalendar-deferred.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("table mode wrote a host file", err)
+	}
+	if held, err := d.MarkDue(); !held || err != nil {
+		t.Fatal("enrollment found nothing held", held, err)
+	}
+	if _, live, err := d.Take(now.Add(time.Second)); err != nil || len(live) != 1 || string(live[0].ICS) != inboundICS {
+		t.Fatal("tick found nothing held", live, err)
 	}
 }
