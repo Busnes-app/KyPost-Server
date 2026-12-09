@@ -243,6 +243,8 @@ export type PGPBootstrap = {
    * is often not an email address.
    */
   suggestedUserIDs: string[];
+  /** Why suggestedUserIDs is empty; absent on an older server (treat as pending). */
+  mailbox?: "ready" | "pending" | "none" | "administrator" | "unavailable";
   displayName: string;
   /** Absent on a server older than the payload endpoint. */
   payloadEndpoint?: string;

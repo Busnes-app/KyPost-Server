@@ -290,3 +290,18 @@ func TestSSOStepUpGatesBackupRoutesForSSOAdmins(t *testing.T) {
 		t.Fatalf("schedule with a spent grant: %d", rec.Code)
 	}
 }
+
+// The success page closes itself with a same-origin script: script-src 'self'
+// forbids an inline one, and nothing on it may carry the code or state.
+func TestStepUpDonePageClosesWithoutInlineScript(t *testing.T) {
+	page := stepUpDonePage("KyPost")
+	if !strings.Contains(page, `<script src="/stepup-done.js"></script>`) {
+		t.Fatal("success page does not load the closing script")
+	}
+	if strings.Count(page, "<script") != 1 || strings.Contains(page, "window.close") || strings.Contains(page, "onload") {
+		t.Fatal("success page carries inline script")
+	}
+	if !strings.Contains(page, "You can close this window") {
+		t.Fatal("success page lost its fallback text")
+	}
+}
