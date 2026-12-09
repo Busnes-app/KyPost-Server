@@ -69,3 +69,13 @@ it("ServerPanel hides Default Mail Server in native-only mode and keeps it in se
   render(<MemoryRouter initialEntries={["/admin/server"]}><ServerPanel /></MemoryRouter>);
   expect(screen.getByRole("tab", { name: "Default Mail Server" })).toBeTruthy();
 });
+
+it("MailPanel hides the CardDAV client for hosted accounts only", () => {
+  auth.value = { authenticated: true, nativeOnly: true };
+  render(<MemoryRouter initialEntries={["/settings/mail"]}><MailPanel /></MemoryRouter>);
+  expect(screen.queryByRole("tab", { name: "CardDAV client" })).toBeNull();
+  cleanup();
+  auth.value = { authenticated: true };
+  render(<MemoryRouter initialEntries={["/settings/mail"]}><MailPanel /></MemoryRouter>);
+  expect(screen.getByRole("tab", { name: "CardDAV client" })).toBeTruthy();
+});

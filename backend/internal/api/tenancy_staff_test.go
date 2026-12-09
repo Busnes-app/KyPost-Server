@@ -614,3 +614,16 @@ func TestStepUpGrantWithoutOrgKeepsItsBytes(t *testing.T) {
 		t.Fatalf("%s %v", b, err)
 	}
 }
+
+// Hosted accounts must not mint a long-lived CardDAV credential, even with a valid
+// step-up body; hiding the tab is not access control.
+func TestMultiTenantRefusesCardDAVPasswordMint(t *testing.T) {
+	fx, _, _ := staffFixture(t)
+	w := fx.call(fx.a, http.MethodPost, "/api/contacts/dav-password", `{"authSecret":"x"}`, nil)
+	if w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), `"password"`) {
+		t.Fatalf("multi-tenant dav-password POST: %d %s, want 404 and no password", w.Code, w.Body)
+	}
+	if _, exists, _ := fx.srv.readDAVPassword(fx.a.ID); exists {
+		t.Fatal("multi-tenant request stored a CardDAV password")
+	}
+}

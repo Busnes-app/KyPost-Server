@@ -2,6 +2,7 @@ import { PanelTabs } from "../../components/PanelTabs";
 import { EmailServer } from "../../settings/sections/EmailServer";
 import { SendAs } from "../../settings/sections/SendAs";
 import { Addresses } from "../../settings/sections/Addresses";
+import { HOSTED_CARDDAV_ENABLED } from "../security/tabs";
 import { CardDavClient } from "../../settings/sections/CardDavClient";
 import { Filters } from "../../settings/sections/Filters";
 import { MailStorage } from "../../settings/sections/MailStorage";
@@ -40,7 +41,7 @@ export function MailPanel() {
     { id: "forwarding", label: "Forwarding", body: <Forwarding /> },
     { id: "kycalendar", label: CALENDAR_NAME, body: <KyCalendar /> },
     { id: "kypulse", label: "KyPulse", body: <KyPulse /> },
-    { id: "carddav-client", label: "CardDAV client", body: <CardDavClient /> },
+    ...(nativeOnly && !HOSTED_CARDDAV_ENABLED ? [] : [{ id: "carddav-client", label: "CardDAV client", body: <CardDavClient /> }]),
     { id: "rules", label: "Mailbox rules", body: <Filters /> },
     { id: "blocked-senders", label: "Blocked senders", body: <BlockedSenders /> }
   ];

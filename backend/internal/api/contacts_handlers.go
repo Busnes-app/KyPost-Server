@@ -504,6 +504,12 @@ func (s *Server) handleContactsDAVPassword(w http.ResponseWriter, r *http.Reques
 		}
 		writeJSON(w, http.StatusOK, resp)
 	case http.MethodPost:
+		// Hosted contacts sync through the account provider's own apps, so no
+		// long-lived CardDAV credential is minted in multi-tenant mode.
+		if s.multiTenant() {
+			http.NotFound(w, r)
+			return
+		}
 		// The password outlives this session and logout, so minting it takes
 		// the same step-up as an agent token: a stolen cookie alone must not
 		// turn into a lasting contacts credential.

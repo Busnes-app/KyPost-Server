@@ -61,7 +61,7 @@ export function Devices({
   pgpClientProtected = false,
   pgpUnlocked = false,
   setUnlockOpen = noop,
-  onGoToSignIn = noop
+  onGoToSignIn
 }: DevicesProps = {}) {
   const { ssoSession = false } = useAuth();
   const [busy, setBusy] = useState(false);
@@ -223,9 +223,13 @@ export function Devices({
           {!status?.totpEnabled ? (
             <p className="sec-muted">
               Sign-in approval needs an authenticator app first — set one up on the{" "}
-              <button type="button" className="sec-link-button" onClick={onGoToSignIn}>
-                Sign-in tab
-              </button>
+              {onGoToSignIn ? (
+                <button type="button" className="sec-link-button" onClick={onGoToSignIn}>
+                  Sign-in tab
+                </button>
+              ) : (
+                "Sign-in tab"
+              )}
               . Push approval always keeps a code as its fallback, so it can only be turned on once
               that is active.
             </p>

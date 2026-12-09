@@ -168,7 +168,7 @@ async function enterAccountPassword() {
   await userEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
 }
 
-function renderPage(tab = "mail", auth: { hasPassword?: boolean } = {}) {
+function renderPage(tab = "mail", auth: { hasPassword?: boolean; nativeOnly?: boolean } = {}) {
   return render(
     <MemoryRouter initialEntries={[`/security?tab=${tab}`]}>
       <AuthContext.Provider value={{ authenticated: true, userId: "user-1", ...auth }}><SecurityPage /></AuthContext.Provider>
@@ -883,4 +883,24 @@ describe("Security tabs", () => {
     await user.keyboard("{ArrowLeft}{ArrowLeft}");
     expect(document.activeElement).toBe(tab("Export Mail"));
   });
+});
+
+it("hosted accounts see no Sign-in, Encryption or CardDAV tab, and a link to Account", async () => {
+  const originalGet = getJSON.getMockImplementation();
+  getJSON.mockImplementation((url: string) => url === "/api/auth/sso-config"
+    ? Promise.resolve({ enabled: true, issuerUrl: "https://account.example.test" })
+    : originalGet?.(url));
+  renderPage("mail", { nativeOnly: true });
+  await screen.findByRole("tab", { name: "Devices" });
+  expect((await screen.findByRole("link", { name: "KyIdentity" })).getAttribute("href")).toBe("https://account.example.test");
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Devices", "AI agents", "Import Mail", "Export Mail"]);
+  expect(screen.getByRole("tab", { name: "Devices" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByTestId("hosted-signin-note").textContent).toContain("Manage your sign-in in KyIdentity");
+});
+
+it("self-hosted accounts still see every tab", async () => {
+  renderPage("mail");
+  await screen.findByRole("tab", { name: "Sign-in" });
+  expect(screen.getAllByRole("tab")).toHaveLength(7);
+  expect(screen.queryByTestId("hosted-signin-note")).toBeNull();
 });
