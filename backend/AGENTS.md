@@ -469,6 +469,7 @@ Auth values: `no` (public), `yes` (any signed-in user), `admin` (admin role requ
 | `APNS_RELAY_URL` | empty | Base URL of the central iOS push relay (Cloudflare Worker) that delivers native push via APNs. Must be `https://` (http is accepted only for loopback). When set with `APNS_RELAY_KEY`, enables iOS native push |
 | `KYPOST_KYCALENDAR_URL` | empty | KyCalendar's `https://host`; with the secret file, pairs KyCalendar and overrides KyIdentity pairing ([contract](../docs/KYCALENDAR.md)) |
 | `KYPOST_KYCALENDAR_SECRET_FILE` | empty | File with the shared KyCalendar secret (≥ 32 bytes trimmed) |
+| `KYPOST_CALENDAR_SENDING_KEYS_FILE` | empty | KyPost's sending keys for sealed KyCalendar invitations (`kypost-sending-keys/1`); unset answers `sealed_off`, unusable refuses startup |
 | `KYPOST_KYDRIVE_URL`, `KYPOST_KYDRIVE_SECRET_FILE`, `KYPOST_KYDRIVE_ALLOW_PRIVATE` | empty, empty, `false` | KyDrive pairing, the same rules as KyCalendar's ([contract](../docs/KYDRIVE.md)) |
 | `KYPOST_KYMESSAGE_URL`, `KYPOST_KYMESSAGE_SECRET_FILE`, `KYPOST_KYMESSAGE_ALLOW_PRIVATE` | empty, empty, `false` | KyMessages console pairing, the same rules ([contract](../docs/KYMESSAGES.md)) |
 | `KYPOST_KYCALENDAR_ALLOW_PRIVATE` | `false` | `true` allows a private LAN address for KyCalendar, from env or KyIdentity; loopback always refused |
