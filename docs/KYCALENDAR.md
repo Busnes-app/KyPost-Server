@@ -3,7 +3,8 @@
 Server-to-server contract between KyPost and KyCalendar. KyCalendar sends
 invitations, cancellations and replies through the user's own KyPost mailbox,
 and KyPost hands KyCalendar the invitations that arrive there. KyCalendar's
-half is already built; change both sides together.
+half is already built; change both sides together. An end-to-end encrypted KyCalendar
+adds the sealed send and inbound deferral of [calendar-sealed-send.md](calendar-sealed-send.md).
 
 ## Pairing
 
