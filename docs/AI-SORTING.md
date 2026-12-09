@@ -48,8 +48,10 @@ mkdir -p share/ollama/models
 ### Running without AI sorting
 
 Set `KYPOST_DISABLE_AI_SORTING=true` in `.env` to turn off automatic labels for
-every account. Filter rules still run, and all other new mail gets the default
-label (Primary). Ollama is not started, no model is pulled, and the server never
+every account. Filter rules still run, and all other new mail is sorted by fixed
+rules into Primary, Updates, Promotions or Social (list and bulk headers, sender
+domain, contacts; `backend/internal/rulesort`). An account that turned automatic
+labels off still gets the default label (Primary). Ollama is not started, no model is pulled, and the server never
 contacts Ollama. Releases up to and including 0.4.2 ignore this variable and
 always start Ollama.
 
@@ -66,3 +68,9 @@ An image without Ollama never starts it. With `OLLAMA_BASE_URL` left on this
 host's loopback (the default), AI sorting is off exactly as above, and the
 admin page (Server → Application → AI sorting) says so. Point `OLLAMA_BASE_URL`
 at an Ollama running elsewhere to sort with it instead.
+
+### Default labels
+
+An account with no labels of its own starts with Primary, Updates, Promotions
+and Social, once. Accounts that already have labels (or an admin house list)
+keep them, and a default label a user deletes is not brought back.

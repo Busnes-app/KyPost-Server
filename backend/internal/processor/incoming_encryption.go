@@ -359,6 +359,9 @@ func validateIncomingActions(actions []rules.Action) error {
 // what ends each Detail. errIncomingRateLimited means the classifier is out of quota.
 func (p *Poller) chooseLabel(ctx context.Context, uc userCtx, msg imapadapter.Message, uid int, llm bool, what string) (string, string, bool, error) {
 	if !uc.autoLabelEnabled {
+		if l := ruleLabel(uc, msg, uid); l != "" {
+			return l, "sorted by rules; " + what, true, nil
+		}
 		return disabledLabelingFallback(uc.allowlist), "automatic keyword labeling disabled; " + what, true, nil
 	}
 	presorted, allowlist, note := presort(uc, msg, uid)
