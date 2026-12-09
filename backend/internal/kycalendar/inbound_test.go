@@ -100,8 +100,8 @@ func TestDeferredHoldsEncrypted(t *testing.T) {
 	if held, err := d.MarkDue(); held || err != nil {
 		t.Fatal("empty mark due", held, err)
 	}
-	if ex, live, err := d.Take(now); ex != nil || live != nil || err != nil {
-		t.Fatal("empty take", ex, live, err)
+	if ex, live, err := d.Pending(now); ex != nil || live != nil || err != nil {
+		t.Fatal("empty pending", ex, live, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "kycalendar-deferred.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("nothing held but a file was written", err)
@@ -121,35 +121,36 @@ func TestDeferredHoldsEncrypted(t *testing.T) {
 	if err := json.Unmarshal(raw, &stored); err != nil || len(stored.Items) != 1 || bytes.Contains(stored.Items[0].Sealed, []byte(inboundMarker)) {
 		t.Fatalf("held item readable: %v %+v", err, stored.Items)
 	}
-	// Just checked by the hold: a tick before DeferCheckEvery takes nothing.
-	if ex, live, err := d.Take(now.Add(DeferCheckEvery - time.Second)); len(ex)+len(live) != 0 || err != nil {
-		t.Fatal("taken before the check interval", ex, live, err)
+	// Just checked by the hold: a tick before DeferCheckEvery gets nothing.
+	if ex, live, err := d.Pending(now.Add(DeferCheckEvery - time.Second)); len(ex)+len(live) != 0 || err != nil {
+		t.Fatal("pending before the check interval", ex, live, err)
 	}
-	_, live, err := d.Take(now.Add(DeferCheckEvery))
+	_, live, err := d.Pending(now.Add(DeferCheckEvery))
 	if err != nil || len(live) != 1 || string(live[0].ICS) != inboundICS || live[0].Expires != now.Add(DeferRetention).Unix() {
-		t.Fatal("take after the interval", live, err)
+		t.Fatal("pending after the interval", live, err)
 	}
-	// Given back, it keeps its expiry; marked due, the next tick takes it at once.
-	if err := d.Hold(live[0], now.Add(time.Hour), false); err != nil {
-		t.Fatal(err)
+	// Not finished (say the process died mid-delivery): still held, and checked just now.
+	if _, live, err := d.Pending(now.Add(DeferCheckEvery + time.Second)); err != nil || len(live) != 0 {
+		t.Fatal("pending again before the next interval", live, err)
 	}
+	// Marked due, the next tick gets it at once, with its expiry.
 	if held, err := d.MarkDue(); !held || err != nil {
 		t.Fatal("mark due", held, err)
 	}
-	_, live, err = d.Take(now.Add(DeferCheckEvery + time.Second))
+	_, live, err = d.Pending(now.Add(DeferCheckEvery + 2*time.Second))
 	if err != nil || len(live) != 1 || live[0].Expires != now.Add(DeferRetention).Unix() {
-		t.Fatal("due take", live, err)
+		t.Fatal("due pending", live, err)
 	}
 	// Retention ends: expired whether or not the queue is due.
-	if err := d.Hold(live[0], now, false); err != nil {
+	ex, live, err := d.Pending(now.Add(DeferRetention))
+	if err != nil || len(ex) != 1 || len(live) != 0 || string(ex[0].ICS) != inboundICS {
+		t.Fatal("expired pending", ex, live, err)
+	}
+	if err := d.Done(ex[0].EventID); err != nil {
 		t.Fatal(err)
 	}
-	ex, live, err := d.Take(now.Add(DeferRetention))
-	if err != nil || len(ex) != 1 || len(live) != 0 || string(ex[0].ICS) != inboundICS {
-		t.Fatal("expired take", ex, live, err)
-	}
 	if held, err := d.MarkDue(); held || err != nil {
-		t.Fatal("expired item still held", held, err)
+		t.Fatal("finished item still held", held, err)
 	}
 }
 
@@ -160,7 +161,7 @@ func TestDeferredKeyIsPerUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := OpenDeferred(dir, "u2", d.keyPath) // another user's key over this user's file
-	_, live, err := other.Take(now)
+	_, live, err := other.Pending(now)
 	if err != nil || len(live) != 1 || live[0].ICS != nil {
 		t.Fatal("another user's key opened the item", live, err)
 	}
@@ -283,7 +284,7 @@ func TestDeferredInTableMode(t *testing.T) {
 	if held, err := d.MarkDue(); !held || err != nil {
 		t.Fatal("enrollment found nothing held", held, err)
 	}
-	if _, live, err := d.Take(now.Add(time.Second)); err != nil || len(live) != 1 || string(live[0].ICS) != inboundICS {
+	if _, live, err := d.Pending(now.Add(time.Second)); err != nil || len(live) != 1 || string(live[0].ICS) != inboundICS {
 		t.Fatal("tick found nothing held", live, err)
 	}
 }

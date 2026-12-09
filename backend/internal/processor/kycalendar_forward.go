@@ -214,9 +214,7 @@ func (p *Poller) deliverInbound(ctx context.Context, uc userCtx, item kycalendar
 	case inboxNoUser:
 		return
 	case inboxLegacy:
-		body := uc.kycalBody()
-		body["from"], body["dkim_aligned"], body["ics"] = item.From, true, string(item.ICS)
-		p.postForward(ctx, pendingForward{userID: uc.id, eventID: item.EventID, body: body})
+		p.forwardPlain(ctx, uc, item)
 		return
 	case inboxKey:
 		if p.postSealed(ctx, uc, key, item) {
@@ -224,6 +222,14 @@ func (p *Poller) deliverInbound(ctx context.Context, uc userCtx, item kycalendar
 		}
 	}
 	p.hold(ctx, uc, item, answer != inboxDefer)
+}
+
+// forwardPlain is KYCALENDAR.md's plaintext forward, for a KyCalendar without end-to-end
+// encryption.
+func (p *Poller) forwardPlain(ctx context.Context, uc userCtx, item kycalendar.DeferredItem) {
+	body := uc.kycalBody()
+	body["from"], body["dkim_aligned"], body["ics"] = item.From, true, string(item.ICS)
+	p.postForward(ctx, pendingForward{userID: uc.id, eventID: item.EventID, body: body})
 }
 
 // postSealed posts item sealed to key (contract section 4b) and reports whether KyCalendar
@@ -263,42 +269,53 @@ func (p *Poller) hold(ctx context.Context, uc userCtx, item kycalendar.DeferredI
 }
 
 // processDeferred fails expired held invitations visibly and, when due, delivers the rest
-// (contract section 4c). Runs on the user's primary mailbox tick.
+// (contract section 4c). Runs on the user's primary mailbox tick. An item leaves the queue
+// only once it is delivered or its recipient was told; anything else stays for a later tick.
 func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 	d := p.deferred(uc)
-	now := time.Now()
-	expired, live, err := d.Take(now)
+	expired, live, err := d.Pending(time.Now())
 	if err != nil {
 		p.log.Error("kycalendar held invitations unreadable", "user_id", uc.id)
 		return
 	}
+	var done []string
 	for _, item := range expired {
-		if !p.noticeDeferredFailed(ctx, uc, item) && item.ICS != nil {
-			_ = d.Hold(item, now, false) // try the notice again next tick
+		if p.noticeDeferredFailed(ctx, uc, item) {
+			done = append(done, item.EventID)
 		}
 	}
-	if len(live) == 0 {
-		return
-	}
-	key, answer := p.askInboxKey(ctx, uc)
-	for n, item := range live {
-		switch {
-		case item.ICS == nil:
-			p.log.Error("kycalendar held invitation unreadable; dropped", "user_id", uc.id, "event_id", item.EventID)
-			continue
-		case answer == inboxKey && p.postSealed(ctx, uc, key, item):
-			continue
-		case answer == inboxLegacy || answer == inboxNoUser:
-			// KyCalendar changed under the hold: hand it over as a new arrival would be.
-			p.deliverInbound(ctx, uc, item)
-			continue
-		}
-		for _, rest := range live[n:] {
-			if rest.ICS != nil {
-				_ = d.Hold(rest, now, answer == inboxKey || answer == inboxRetry)
+	if len(live) > 0 {
+		key, answer := p.askInboxKey(ctx, uc)
+	deliver:
+		for _, item := range live {
+			switch {
+			case item.ICS == nil:
+				p.log.Error("kycalendar held invitation unreadable; dropped", "user_id", uc.id, "event_id", item.EventID)
+			case answer == inboxKey:
+				if !p.postSealed(ctx, uc, key, item) {
+					if _, err := d.MarkDue(); err != nil {
+						p.log.Error("kycalendar held invitations not marked due", "user_id", uc.id)
+					}
+					break deliver
+				}
+			case answer == inboxLegacy:
+				// KyCalendar runs without end-to-end encryption now: forward as a new arrival.
+				p.forwardPlain(ctx, uc, item)
+			case answer == inboxNoUser:
+				// No KyCalendar account: nothing to deliver to, as for a new arrival.
+			case answer == inboxRetry:
+				if _, err := d.MarkDue(); err != nil {
+					p.log.Error("kycalendar held invitations not marked due", "user_id", uc.id)
+				}
+				break deliver
+			default: // still not enrolled
+				break deliver
 			}
+			done = append(done, item.EventID)
 		}
-		return
+	}
+	if err := d.Done(done...); err != nil {
+		p.log.Error("kycalendar finished invitations not removed", "user_id", uc.id)
 	}
 }
 

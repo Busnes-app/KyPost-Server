@@ -49,6 +49,8 @@ type fakeKyCalendar struct {
 	// without end-to-end encryption does.
 	inboxKey func() (int, string)
 	keyAsks  int
+	// onPost, when set, chooses each inbound post's status.
+	onPost func() int
 }
 
 func newForwardPoller(t *testing.T) (*Poller, *fakeKyCalendar) {
@@ -89,7 +91,11 @@ func newForwardPoller(t *testing.T) (*Poller, *fakeKyCalendar) {
 		fake.bodies = append(fake.bodies, v)
 		fake.ids = append(fake.ids, ev.ID)
 		receiver.Forget(ev.ID) // so a retry is seen, not deduplicated
-		w.WriteHeader(fake.status)
+		status := fake.status
+		if fake.onPost != nil {
+			status = fake.onPost()
+		}
+		w.WriteHeader(status)
 		_, _ = w.Write([]byte(`{"outcome":"applied"}`))
 	}))
 	t.Cleanup(srv.Close)

@@ -48,7 +48,7 @@ func TestCalendarEnrolledMarksHeldInvitationsDue(t *testing.T) {
 		t.Fatalf("replay: %d %s", rec.Code, rec.Body)
 	}
 	// Due: the very next tick takes it, without waiting out the check interval.
-	if _, live, err := d.Take(now.Add(time.Second)); err != nil || len(live) != 1 {
+	if _, live, err := d.Pending(now.Add(time.Second)); err != nil || len(live) != 1 {
 		t.Fatal("not due after enrollment", live, err)
 	}
 

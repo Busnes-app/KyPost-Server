@@ -3,6 +3,7 @@ package processor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -46,11 +47,16 @@ type appendingClient struct {
 	inviteMailClient
 	mu       *sync.Mutex
 	appended *[][]byte
+	failures *int // appends to refuse first
 }
 
 func (c appendingClient) AppendInbox(_ context.Context, raw []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failures != nil && *c.failures > 0 {
+		*c.failures--
+		return errors.New("mailbox unavailable")
+	}
 	*c.appended = append(*c.appended, raw)
 	return nil
 }
@@ -62,6 +68,8 @@ type deferFixture struct {
 	priv     xwing.PrivateKey
 	enrolled bool
 	appended [][]byte
+	// appendFailures makes the next appends fail.
+	appendFailures int
 }
 
 func newDeferFixture(t *testing.T) *deferFixture {
@@ -86,7 +94,7 @@ func newDeferFixture(t *testing.T) *deferFixture {
 		return http.StatusOK, string(b)
 	}
 	mu := &sync.Mutex{}
-	mail := appendingClient{inviteMailClient{&noopMailClient{}, map[int][]byte{7: inviteMail("alice@example.com", deferICS)}}, mu, &f.appended}
+	mail := appendingClient{inviteMailClient{&noopMailClient{}, map[int][]byte{7: inviteMail("alice@example.com", deferICS)}}, mu, &f.appended, &f.appendFailures}
 	f.uc = userCtx{id: "u1", kycalSub: "sub-1", kycalIssuer: "iss", mail: mail}
 	return f
 }
@@ -194,9 +202,9 @@ func TestInboundDeferralExpiryTellsRecipient(t *testing.T) {
 	f.forward(t)
 	// Age the held item past its 30 days.
 	d := f.p.deferred(f.uc)
-	expired, live, err := d.Take(time.Now().Add(kycalendar.DeferRetention + time.Minute))
-	if err != nil || len(expired) != 1 || len(live) != 0 {
-		t.Fatal("take", expired, live, err)
+	expired, live, err := d.Pending(time.Now().Add(kycalendar.DeferRetention + time.Minute))
+	if err != nil || len(expired) != 1 || len(live) != 0 || d.Done(expired[0].EventID) != nil {
+		t.Fatal("pending", expired, live, err)
 	}
 	item := expired[0]
 	item.At, item.Expires = time.Now().Add(-31*24*time.Hour).Unix(), time.Now().Add(-time.Hour).Unix()
@@ -280,7 +288,7 @@ func TestInboundBare404AfterE2EEHolds(t *testing.T) {
 	if len(f.fake.bodies) != 0 {
 		t.Fatal("a bare 404 after end-to-end answers sent the invitation", f.fake.bodies)
 	}
-	_, live, err := f.p.deferred(f.uc).Take(time.Now().Add(kycalendar.DeferCheckEvery))
+	_, live, err := f.p.deferred(f.uc).Pending(time.Now().Add(kycalendar.DeferCheckEvery))
 	if err != nil || len(live) != 2 {
 		t.Fatal("not held", live, err)
 	}
@@ -308,7 +316,7 @@ func TestInboundQueueFullNoticeOnceADay(t *testing.T) {
 		f.p.hold(t.Context(), f.uc, kycalendar.DeferredItem{EventID: "ev-" + strconv.Itoa(n), From: `"Pay now"@spam.example`, Method: "REQUEST", ICS: []byte(deferICS)}, false)
 	}
 	f.p.hold(t.Context(), f.uc, kycalendar.DeferredItem{EventID: "real", From: "alice@example.com", Method: "REQUEST", ICS: []byte(deferICS)}, false)
-	_, live, err := f.p.deferred(f.uc).Take(time.Now().Add(kycalendar.DeferCheckEvery))
+	_, live, err := f.p.deferred(f.uc).Pending(time.Now().Add(kycalendar.DeferCheckEvery))
 	if err != nil || len(live) != 21 || live[20].EventID != "real" {
 		t.Fatalf("held %d %v", len(live), err)
 	}
@@ -334,4 +342,58 @@ func noticeBody(t *testing.T, raw []byte) string {
 		t.Fatal(err)
 	}
 	return string(body)
+}
+
+// An item leaves the queue only once delivered: KyCalendar failing on the second of three
+// leaves it and the third held, due for the next tick.
+func TestInboundHeldUntilDelivered(t *testing.T) {
+	f := newDeferFixture(t)
+	d := f.p.deferred(f.uc)
+	for _, id := range []string{"ev-1", "ev-2", "ev-3"} {
+		if err := d.Hold(kycalendar.DeferredItem{EventID: id, From: "alice@example.com", Method: "REQUEST", ICS: []byte(deferICS)}, time.Now(), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.enrolled = true
+	posts := 0
+	f.fake.status = http.StatusOK
+	f.fake.onPost = func() int {
+		posts++
+		if posts == 2 {
+			return http.StatusServiceUnavailable
+		}
+		return http.StatusOK
+	}
+	f.p.processDeferred(t.Context(), f.uc)
+	_, live, err := d.Pending(time.Now())
+	if err != nil || len(live) != 2 || live[0].EventID != "ev-2" || live[1].EventID != "ev-3" {
+		t.Fatalf("held after a failed delivery: %+v %v", live, err)
+	}
+	if held, err := d.MarkDue(); !held || err != nil {
+		t.Fatal(held, err)
+	}
+	f.p.processDeferred(t.Context(), f.uc)
+	if held, err := d.MarkDue(); held || err != nil {
+		t.Fatal("delivered items still held", held, err)
+	}
+}
+
+// An expired item whose notice can't be delivered stays held and is told on a later tick.
+func TestInboundExpiryNoticeRetried(t *testing.T) {
+	f := newDeferFixture(t)
+	d := f.p.deferred(f.uc)
+	item := kycalendar.DeferredItem{EventID: "old", From: "alice@example.com", Method: "REQUEST", ICS: []byte(deferICS),
+		At: time.Now().Add(-31 * 24 * time.Hour).Unix(), Expires: time.Now().Add(-time.Hour).Unix()}
+	if err := d.Hold(item, time.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	f.appendFailures = 1
+	f.p.processDeferred(t.Context(), f.uc)
+	if held, err := d.MarkDue(); !held || err != nil || len(f.appended) != 0 {
+		t.Fatal("an undelivered notice dropped the item", held, err, len(f.appended))
+	}
+	f.p.processDeferred(t.Context(), f.uc)
+	if held, err := d.MarkDue(); held || err != nil || len(f.appended) != 1 {
+		t.Fatal("notice not retried", held, err, len(f.appended))
+	}
 }

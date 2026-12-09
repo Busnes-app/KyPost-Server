@@ -240,6 +240,17 @@ func (d Deferred) update(fn func(*deferredFile) error) error {
 	})
 }
 
+// Done removes the named items, once they are delivered or their recipient was told.
+func (d Deferred) Done(eventIDs ...string) error {
+	if len(eventIDs) == 0 {
+		return nil
+	}
+	return d.update(func(f *deferredFile) error {
+		f.Items = slices.DeleteFunc(f.Items, func(i DeferredItem) bool { return slices.Contains(eventIDs, i.EventID) })
+		return nil
+	})
+}
+
 // absent reports that nothing was ever held, reading through the document store (in table
 // mode the file lives in the database, not on this host's disk), so a tick writes nothing.
 func (d Deferred) absent() (bool, error) {
@@ -358,10 +369,11 @@ func (d Deferred) MarkDue() (held bool, err error) {
 	return held, err
 }
 
-// Take removes and returns, decrypted, the expired items and, when the queue is due or last
-// checked DeferCheckEvery ago, the live ones too (then marking it checked and not due). A
-// caller that can't finish an item gives it back with Hold. Nothing held: no file is written.
-func (d Deferred) Take(now time.Time) (expired, live []DeferredItem, err error) {
+// Pending returns, decrypted, the expired items and, when the queue is due or was last
+// checked DeferCheckEvery ago, the live ones too (then marking it checked and not due). It
+// removes nothing: the caller calls Done for each item it finished, so a crash or a failed
+// delivery leaves the item held. Nothing held: no file is written.
+func (d Deferred) Pending(now time.Time) (expired, live []DeferredItem, err error) {
 	if none, err := d.absent(); none || err != nil {
 		return nil, nil, err
 	}
@@ -371,21 +383,17 @@ func (d Deferred) Take(now time.Time) (expired, live []DeferredItem, err error) 
 	}
 	err = d.update(func(f *deferredFile) error {
 		check := f.Due || now.Unix()-f.Checked >= int64(DeferCheckEvery/time.Second)
-		var keep []DeferredItem
 		for _, i := range f.Items {
 			switch {
 			case now.Unix() >= i.Expires:
 				expired = append(expired, i)
 			case check:
 				live = append(live, i)
-			default:
-				keep = append(keep, i)
 			}
 		}
 		if check && len(live) > 0 {
 			f.Due, f.Checked = false, now.Unix()
 		}
-		f.Items = keep
 		return nil
 	})
 	if err != nil {
