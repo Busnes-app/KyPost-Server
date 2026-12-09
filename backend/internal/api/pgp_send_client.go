@@ -284,7 +284,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	accountAddr := strings.TrimSpace(payload.Username)
-	headerFrom, envelopeFrom, status, msg := resolveMailFrom(accountAddr, req.From, func() (*sendas.Store, error) {
+	headerFrom, envelopeFrom, status, msg := s.resolveSendFrom(accountAddr, req.From, func() (*sendas.Store, error) {
 		return s.sendAsFor(r)
 	})
 	if status != 0 {

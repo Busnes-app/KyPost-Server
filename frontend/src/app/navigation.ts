@@ -35,7 +35,10 @@ const ADMIN_TABS: ReadonlyArray<SettingsTab> = [
   { to: "/admin/diagnostics", label: "Diagnostics" }
 ];
 
-/** An admin loses Status because Diagnostics is the same page without the trimming. */
-export function visibleSettingsTabs(isAdmin: boolean): ReadonlyArray<SettingsTab> {
-  return [...PERSONAL_TABS, ...MAIL_TABS, ...(isAdmin ? ADMIN_TABS : [STATUS_TAB])];
+/**
+ * An admin loses Status because Diagnostics is the same page without the trimming.
+ * Hosted accounts have no Status: the install's health is not theirs to watch.
+ */
+export function visibleSettingsTabs(isAdmin: boolean, hosted = false): ReadonlyArray<SettingsTab> {
+  return [...PERSONAL_TABS, ...MAIL_TABS, ...(isAdmin ? ADMIN_TABS : hosted ? [] : [STATUS_TAB])];
 }

@@ -15,9 +15,12 @@ type CardDavAccessProps = {
   // on screen and unrecoverable if lost, so it can block navigation that
   // would unmount this component and destroy the only copy of it.
   onRevealedPasswordChange?: (revealed: boolean) => void;
+  // Hosted accounts can no longer mint a password but an older one still
+  // works: show only its status and Revoke, and nothing when none exists.
+  revokeOnly?: boolean;
 };
 
-export function CardDavAccess({ setConfigStatus, onRevealedPasswordChange }: CardDavAccessProps = {}) {
+export function CardDavAccess({ setConfigStatus, onRevealedPasswordChange, revokeOnly = false }: CardDavAccessProps = {}) {
   const auth = useAuth();
   const [davStatus, setDavStatus] = useState<DAVPasswordStatus | null>(null);
   const [davBusy, setDavBusy] = useState(false);
@@ -165,6 +168,24 @@ export function CardDavAccess({ setConfigStatus, onRevealedPasswordChange }: Car
     setRevealedPassword("");
     setPasswordAcknowledged(false);
     setCopyStatus("");
+  }
+
+  if (revokeOnly) {
+    if (!davStatus?.configured) return null;
+    return (
+      <div className="config-card" data-testid="carddav-revoke-only">
+        <h3>CardDAV app password</h3>
+        <p className="config-muted">
+          An app password for CardDAV is still active on your account. Revoke it if you no longer use it.
+        </p>
+        <div className="config-actions">
+          <button type="button" onClick={() => void revokeDavPassword()} disabled={davBusy}>
+            Revoke
+          </button>
+        </div>
+        {davMessage ? <p className="config-muted">{davMessage}</p> : null}
+      </div>
+    );
   }
 
   return (

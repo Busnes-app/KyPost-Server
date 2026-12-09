@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SECURITY_TABS, SECURITY_TAB_LABELS, resolveSecurityTab } from "./tabs";
+import { SECURITY_TABS, SECURITY_TAB_LABELS, resolveSecurityTab, visibleSecurityTabs } from "./tabs";
 
 describe("resolveSecurityTab", () => {
   it("opens each real tab", () => {
@@ -30,5 +30,21 @@ describe("resolveSecurityTab", () => {
   it("shows the PGP tab as Encryption while keeping its mail slug", () => {
     expect(SECURITY_TAB_LABELS.mail).toBe("Encryption");
     expect(resolveSecurityTab("mail")).toBe("mail");
+  });
+});
+
+describe("hosted tabs", () => {
+  it("shows hosted accounts only Devices, AI agents, Import and Export", () => {
+    expect(visibleSecurityTabs(true)).toEqual(["devices", "agents", "import", "export"]);
+  });
+  it("shows self-hosted accounts every tab", () => {
+    expect(visibleSecurityTabs(false)).toEqual([...SECURITY_TABS]);
+    expect(resolveSecurityTab("signin")).toBe("signin");
+  });
+  it("sends a link to a hidden tab to the first visible one", () => {
+    for (const hidden of ["signin", "mail", "carddav", "nonsense", null]) {
+      expect(resolveSecurityTab(hidden, true)).toBe("devices");
+    }
+    expect(resolveSecurityTab("export", true)).toBe("export");
   });
 });

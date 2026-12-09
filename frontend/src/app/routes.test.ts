@@ -22,6 +22,8 @@ describe("legacySettingsRedirect", () => {
   it("splits health by role, because Status is the trimmed view", () => {
     expect(legacySettingsRedirect("/health", false)).toBe("/settings/status");
     expect(legacySettingsRedirect("/health", true)).toBe("/admin/diagnostics");
+    expect(legacySettingsRedirect("/health", true, true)).toBe("/admin/diagnostics");
+    expect(legacySettingsRedirect("/health", false, true)).toBe("/settings/mail");
   });
 
   it("leaves live paths alone", () => {

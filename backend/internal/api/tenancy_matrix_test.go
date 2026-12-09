@@ -361,7 +361,7 @@ var crossOrgCases = map[string]crossOrgCase{
 	"POST /api/scheduled/{id}/cancel":                           {seed: extraOf, header: mailboxHeader, missing: mailboxHeaderCase.missing, control: -1},
 	"DELETE /api/mail/blocks/{id}":                              {seed: seedMailBlock, missing: "00000000000000000000000000000000", body: `{}`, confirmed: true},
 	"DELETE /api/mail/send-as/{id}":                             {seed: seedSendAs, missing: missingUUID},
-	"POST /api/mail/send-as/{id}/confirm":                       {seed: seedSendAs, missing: missingUUID, body: `{"code":"000000"}`, control: -1},
+	"POST /api/mail/send-as/{id}/confirm":                       {seed: seedSendAs, missing: missingUUID, body: `{"code":"000000"}`, control: http.StatusForbidden}, // hosted refuses send-as confirm outright
 	"PUT /api/agent-tokens/{id}":                                {seed: seedOrgAgentToken, missing: missingUUID, body: `{"scope":"mcp:organize"}`, control: -1},
 	"DELETE /api/agent-tokens/{id}":                             {seed: seedOrgAgentToken, missing: missingUUID},
 	"GET /api/contacts/{id}":                                    {seed: seedContact, missing: missingUUID},

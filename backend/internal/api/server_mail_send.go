@@ -488,6 +488,9 @@ func resolveMailFrom(accountAddr, requestedFrom string, aliasStoreFn func() (*se
 		return accountAddr, accountAddr, 0, ""
 	}
 	aliasStore, aerr := aliasStoreFn()
+	if errors.Is(aerr, errSendAsHosted) {
+		return "", "", http.StatusForbidden, errSendAsHosted.Error()
+	}
 	if aerr != nil {
 		return "", "", http.StatusInternalServerError, "failed to check send-as aliases"
 	}
@@ -504,6 +507,18 @@ func resolveMailFrom(accountAddr, requestedFrom string, aliasStoreFn func() (*se
 	headerFrom = sanitizeHeaderValue((&mail.Address{Name: alias.DisplayName, Address: alias.Email}).String())
 	envelopeFrom = sanitizeHeaderValue(alias.Email)
 	return headerFrom, envelopeFrom, 0, ""
+}
+
+// errSendAsHosted refuses send-as in multi-tenant mode: hosted native mail has
+// no user SMTP to verify an alias against, so only the account address sends.
+var errSendAsHosted = errors.New("send-as addresses are not available on hosted accounts")
+
+// resolveSendFrom is resolveMailFrom with the hosted rule applied.
+func (s *Server) resolveSendFrom(accountAddr, requestedFrom string, aliasStoreFn func() (*sendas.Store, error)) (string, string, int, string) {
+	if s.multiTenant() {
+		aliasStoreFn = func() (*sendas.Store, error) { return nil, errSendAsHosted }
+	}
+	return resolveMailFrom(accountAddr, requestedFrom, aliasStoreFn)
 }
 
 // composeSend stamps one compose intent and returns the wire bytes, the Sent
@@ -676,7 +691,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		}
 		var fromStatus int
 		var fromMsg string
-		headerFrom, envelopeFrom, fromStatus, fromMsg = resolveMailFrom(accountAddr, req.From, func() (*sendas.Store, error) {
+		headerFrom, envelopeFrom, fromStatus, fromMsg = s.resolveSendFrom(accountAddr, req.From, func() (*sendas.Store, error) {
 			return s.sendAsFor(r)
 		})
 		if fromStatus != 0 {
