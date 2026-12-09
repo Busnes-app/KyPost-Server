@@ -101,14 +101,16 @@ Checks run in this order:
 | 200 | `duplicate` (as `outcome`) | KyPost already took this message ID. Nothing is sent. |
 | 429 | `rate_limited` | The user's sending quota; `Retry-After` set. Charged once per message ID. |
 | 422 | `too_many_recipients`, `suppressed`, `send_safety` | As KYCALENDAR.md send. |
-| 403 | `send_paused` | As KYCALENDAR.md send. |
+| 403 | `send_paused` | As KYCALENDAR.md send: the account's sending is paused for review. Retryable (below). |
 | 503 | `unavailable`, `smtp_failed` | Retry. |
 | 202 | `sent` (as `outcome`) | Delivered, or accepted into KyPost's outbox, which finishes it. |
 
 **KyCalendar deletes the payload** on `202`, on either `duplicate`, on `410`, and on every other
-4xx except `429`. It keeps it, unchanged, and retries the same body on `429`, `5xx` and network
-errors, until `expires`. At `expires` it deletes it whatever the state, including while
-delivery is paused (a suspended org answers `503` or `403`). It never re-seals a payload.
+4xx except `429` and `403 send_paused`. It keeps it, unchanged, and retries the same body on
+`429`, `403 send_paused`, `5xx` and network errors, until `expires`. `403 external_send_blocked`
+is final. At `expires` it deletes it whatever the state, including while delivery is paused (a
+suspended org answers `503 unavailable`, a paused account `403 send_paused`). It never re-seals a
+payload.
 
 **What KyPost does with it:**
 
@@ -150,7 +152,8 @@ Event type `kypost.calendar.inbox_key`, a fresh event ID each time. Body `{"sub"
 | 200 `{"enrolled":true,"cell":"…","org_id":"…","account":"…","inbox_key_version":4,"inbox_key":"<X-Wing public key>"}` | Seal to this key (4b). |
 | 200 `{"enrolled":false}` | The account has no inbox key yet: defer (4c). |
 | 404 `no_user` | No KyCalendar account: nothing is sent, as today. |
-| 404 with any other body | A KyCalendar without end-to-end encryption: the plaintext forward of KYCALENDAR.md applies. |
+| 404 `e2ee_off` | This KyCalendar runs without end-to-end encryption: the plaintext forward of KYCALENDAR.md applies. |
+| 404 with any other body | A KyCalendar from before this contract has no such route, so the plaintext forward applies, **but only until KyPost has once seen this route answer** `200` (`enrolled` true or false). KyPost records that install-wide (`kycalendar-e2ee.json` in its config directory); from then on such a 404 is a proxy, a half-done deploy or a fault and is treated as the row below. Only an operator removing the file undoes it. |
 | anything else | Hold the invitation as in 4c, marked due, and try again on the next tick. An end-to-end encrypted KyCalendar never gets the plaintext while it fails. |
 
 The key comes from KyCalendar's server, so a server that substitutes it could read inbound mail
@@ -201,19 +204,26 @@ KyPost holds the invitation for that account.
   in is, which stays in the mailbox under that mailbox's own encryption setting. The event ID,
   From address, method and times are readable in the state file. Nothing goes to logs beyond the
   user ID, the event ID and the result. The org purge deletes the file with the user's state.
-- **Bounds:** 30 days per item; at most 200 items or 8 MiB (encrypted) per user. A full queue
-  keeps the older items and fails the new one visibly at once (below). An event ID already held
-  is kept once.
+- **Bounds:** 30 days per item; at most 200 items or 8 MiB (encrypted) per user, and at most 20
+  items from one sender domain (the From's domain, case-folded), so one sender can't take the
+  queue. A full queue keeps the older items and refuses the new one; the recipient is told at
+  most once a day: "Some invitations couldn't be kept for your calendar because too many are
+  waiting for you to set up KyCalendar. The original messages are still in your mailbox." That
+  notice names no sender. An event ID already held is kept once.
 - **Delivery:** at enrollment KyCalendar calls the hand-off route (4d). KyPost then asks for the
   inbox key (4a), seals each held item (4b) and posts it, oldest first, deleting each item when
   KyCalendar is done with it (any answer but 409, 429 or 5xx). As a safety net it also asks 4a
   for each user with held items at most every 15 minutes on that user's primary mailbox poll tick.
-  If KyCalendar has turned end-to-end encryption off or the account is gone, held items are handed
-  over as a new arrival would be (plaintext forward, or nothing).
+  If KyCalendar answers `404 e2ee_off` (or, before the marker above, a bare 404) or the account is
+  gone (`no_user`), held items are handed over as a new arrival would be (plaintext forward, or
+  nothing).
 - **Retention end:** an item still held after 30 days is deleted, and KyPost puts a notice in the
   recipient's inbox: "An invitation from alice@example.com couldn't be added to your calendar
   because you hadn't set up KyCalendar within 30 days. The original message is still in your
-  mailbox." The notice names the sender and nothing from the invitation. The outside sender is
+  mailbox." The notice names nothing from the invitation, and names the sender only as KyPost can
+  vouch for the text: the address when it is plain (an unquoted dot-atom local part of at most 64
+  bytes and a host name, 254 bytes in all), else "a sender at <domain>", else "an outside
+  sender". A quoted local part can carry any words the sender likes. The outside sender is
   not told (owner decision, 9 Dec 2026: the failure is visible **to the recipient**; the
   KyCalendar spec's EE23 says "to the sender" and needs the same edit).
 
