@@ -444,6 +444,10 @@ type UserLabelSettings struct {
 	// in on the next load, forever.
 	Seeded bool `yaml:"seeded" json:"seeded"`
 
+	// DefaultsSeeded records that the four default labels were offered once.
+	// A user who deletes them must not get them back, so it is never reset.
+	DefaultsSeeded bool `yaml:"defaultsSeeded" json:"defaultsSeeded"`
+
 	// Allowlist is this account's own label set — the labels the classifier
 	// may choose from, applied as IMAP keywords verbatim.
 	Allowlist []string `yaml:"allowlist" json:"allowlist"`
@@ -497,6 +501,23 @@ func SeedUserLabels(s *UserSettings, house Config) bool {
 	return true
 }
 
+// DefaultLabels are the labels a mailbox starts with when the house list gives it none.
+var DefaultLabels = []string{"Primary", "Updates", "Promotions", "Social"}
+
+// SeedDefaultLabels gives an account with no labels the DefaultLabels, once. An
+// account that already has labels (the house list, or its own) keeps exactly
+// those; either way it is marked, so a label deleted later stays deleted.
+func SeedDefaultLabels(s *UserSettings) bool {
+	if s.Labels.DefaultsSeeded {
+		return false
+	}
+	s.Labels.DefaultsSeeded = true
+	if len(s.Labels.Allowlist) == 0 {
+		s.Labels.Allowlist = append([]string{}, DefaultLabels...)
+	}
+	return true
+}
+
 // SafeUserPathComponent keeps malformed or legacy IDs inside the directory they
 // name an entry of. Valid IDs are opaque UUIDs, but path construction must not
 // rely on that surviving hand-edited or migrated users.json files.
@@ -537,19 +558,21 @@ func LoadUserLabelSettings(path string, house Config) (UserSettings, error) {
 	if err != nil {
 		return UserSettings{}, err
 	}
-	if s.Labels.Seeded {
+	if s.Labels.Seeded && s.Labels.DefaultsSeeded {
 		return s, nil
 	}
 	// Re-seed inside the lock rather than saving the copy read above: another
 	// process may have seeded between the read and here.
 	if err := UpdateUserSettings(path, func(locked *UserSettings) error {
 		SeedUserLabels(locked, house)
+		SeedDefaultLabels(locked)
 		return nil
 	}); err != nil {
 		// Seeding is a convenience, not a precondition. Answer with the
 		// in-memory seed so classification still works on a read-only or
 		// full disk; the next call will try to persist again.
 		SeedUserLabels(&s, house)
+		SeedDefaultLabels(&s)
 		return s, err
 	}
 	return LoadUserSettings(path)

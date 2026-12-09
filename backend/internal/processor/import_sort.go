@@ -219,9 +219,8 @@ func (p *Poller) importSortContext(userID string, readOnly bool) (userCtx, bool,
 	var settings config.UserSettings
 	if readOnly {
 		settings, err = config.LoadUserSettings(p.userSettingsPath(userID))
-		if !settings.Labels.Seeded {
-			config.SeedUserLabels(&settings, p.currentConfig())
-		}
+		config.SeedUserLabels(&settings, p.currentConfig())
+		config.SeedDefaultLabels(&settings)
 	} else {
 		settings, err = config.LoadUserLabelSettings(p.userSettingsPath(userID), p.currentConfig())
 	}
@@ -229,7 +228,7 @@ func (p *Poller) importSortContext(userID string, readOnly bool) (userCtx, bool,
 		return userCtx{}, false, err
 	}
 	activeRules, rulesComplete := p.checkedRules(userID)
-	uc := userCtx{id: userID, store: primary, primary: primary, autoLabelEnabled: settings.Labels.AutoApplyEnabled && !p.aiSortingDisabled,
+	uc := userCtx{id: userID, store: primary, primary: primary, autoLabelEnabled: settings.Labels.AutoApplyEnabled && !p.aiSortingDisabled, ruleSort: settings.Labels.AutoApplyEnabled && p.aiSortingDisabled,
 		allowlist: settings.Labels.Allowlist, keywordMappings: settings.Labels.KeywordMappings, rules: activeRules, guesses: map[string]sortGuess{}}
 	if b, err := vol.OpenDocument(p.userTuningPath(userID)).Read(); err == nil {
 		uc.tuning = strings.TrimSpace(string(b))

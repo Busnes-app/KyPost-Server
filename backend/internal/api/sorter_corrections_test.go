@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -167,5 +168,23 @@ func TestAISortingDisabledIsReported(t *testing.T) {
 	srv.handleOllamaVersion(rec, authedRequestForTest(httptest.NewRequest(http.MethodGet, "/api/ollama/version", nil), u))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"disabled":true`) || !strings.Contains(rec.Body.String(), `"reason":"no-ollama"`) {
 		t.Fatalf("ollama version: %d %s, want 200 disabled for no-ollama", rec.Code, rec.Body.String())
+	}
+}
+
+// A new mailbox lists the four default labels, and a user who saves an empty list
+// does not get them back on the next read.
+func TestNewMailboxHasDefaultLabelsAndEmptiedListStaysEmpty(t *testing.T) {
+	srv, u := newTestServerWithUser(t)
+	if got := srv.userLabels(u.ID).Allowlist; !slices.Equal(got, config.DefaultLabels) {
+		t.Fatalf("new mailbox labels = %v, want %v", got, config.DefaultLabels)
+	}
+	req := authedRequestForTest(httptest.NewRequest(http.MethodPut, "/api/labels/preferences", strings.NewReader(`{"allowlist":[]}`)), u)
+	rec := httptest.NewRecorder()
+	srv.handleLabelPreferences(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := srv.userLabels(u.ID).Allowlist; len(got) != 0 {
+		t.Fatalf("labels after emptying = %v, want none", got)
 	}
 }
