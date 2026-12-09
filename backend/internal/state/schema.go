@@ -332,6 +332,17 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
 );
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 
+-- KyCalendar sealed sends (calendar_sealed.go): the client's random message ID, the
+-- native outbox job that carries it (mailbox '' for an IMAP send, which keeps nothing) and
+-- the payload's expiry in Unix seconds. No content. Deduplicates until expires_at, then the
+-- sweeper ends and compacts the job and deletes the row.
+CREATE TABLE IF NOT EXISTS calendar_sealed_sends (
+	message_id TEXT PRIMARY KEY,
+	mailbox    TEXT NOT NULL,
+	job        TEXT NOT NULL,
+	expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS calendar_sealed_sends_expiry ON calendar_sealed_sends(expires_at);
 -- Out-of-office replies: one row per original message answered (key is a
 -- hash of the mailbox and Message-ID) and per sender last answered. See
 -- out_of_office.go.

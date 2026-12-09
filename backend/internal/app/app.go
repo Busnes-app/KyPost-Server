@@ -176,6 +176,10 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
+	sealedKeys, err := kycalendar.LoadSealedKeys()
+	if err != nil {
+		return err
+	}
 	drive, err := kydrive.FromEnv()
 	if err != nil {
 		return err
@@ -317,6 +321,7 @@ func Run(args []string) error {
 		nativeReceiving:   nativeReceiving,
 		aiSortingOffCause: aiSortingOffCause,
 		kycal:             kycal,
+		sealedKeys:        sealedKeys,
 		kydrive:           drive,
 		kymessage:         chat,
 		kypulse:           pulse,
@@ -379,6 +384,7 @@ type runDeps struct {
 	nativeReceiving   bool
 	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
 	kycal             *kycalendar.Client
+	sealedKeys        *kycalendar.SealedKeys
 	kydrive           *kydrive.Client
 	kymessage         *suitepair.Client
 	kypulse           *suitepair.Client
@@ -601,6 +607,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartBodySweeper,
 			srv.StartVersionMonitor,
 			srv.StartScheduledSendSweeper,
+			srv.StartSealedSendSweeper,
 			srv.StartAgentTokenSweeper,
 			srv.StartFeedbackSweeper,
 			srv.StartOrgPoller,
@@ -687,6 +694,7 @@ func runServer(ctx context.Context, d runDeps) error {
 func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	srv := api.NewServer(d.cfg, d.logger, d.health, d.users, onConfigUpdated, d.wkdStore)
 	srv.SetKyCalendar(d.kycal)
+	srv.SetSealedKeys(d.sealedKeys)
 	srv.SetKyDrive(d.kydrive)
 	srv.SetKyMessage(d.kymessage)
 	srv.SetKyPulse(d.kypulse)
