@@ -1013,6 +1013,7 @@ from nothing:
 | `payloadEndpoint` | where to fetch ciphertext; absent on older servers |
 | `envelopeSlots` | names of every sealing that exists for this identity (e.g. `password`, `recovery`, `device:*`) — always an array, never `null` |
 | `suggestedUserIDs` | the User IDs a newly generated key must carry: the account login (even when it is not an address) or native address, then every domain-proven send-as alias. Key generation, WKD and Autocrypt only; empty with no mail account |
+| `mailbox` | why `suggestedUserIDs` is empty, for this account only: `ready` (it is not), `pending` (hosted mailbox still provisioning; reloading can help), `none` (no hosted mailbox, ever), `administrator` (administrators get none by design), `unavailable` (the server could not check; logged). Absent on older servers: treat as `pending` |
 | `accountAddresses` | the addresses this account sends as, for leaving its own addresses out of Reply All: the From the relay uses when none is named (native address, or the IMAP login only when it is an address), then every verified send-as alias — including code-verified ones, which authorize From but are not domain-proven — de-duplicated case-insensitively. Always an array, possibly empty; absent on older servers, where clients fall back to `suggestedUserIDs` |
 
 Doing this as separate calls gives four chances to render a

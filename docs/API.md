@@ -214,7 +214,7 @@ PGP:
 - `GET|PUT|DELETE /api/pgp/identity/envelope/{slot}` (session-only wrapped recovery/device copies; PUT and DELETE require the current account credential. PUT accepts `expectedFingerprint`; GET includes the identity fingerprint and public key from the same snapshot.)
 - `POST /api/pgp/identity/export-legacy` (one-time export of a server-held key, so it can be migrated or backed up)
 - `GET|PUT|DELETE /api/pgp/identity/envelope/{slot}` (per-slot key envelopes)
-- `GET /api/pgp/bootstrap` (everything the browser needs to unlock a client-protected identity in one call; `accountAddresses` lists the addresses this account sends as, for leaving them out of Reply All)
+- `GET /api/pgp/bootstrap` (everything the browser needs to unlock a client-protected identity in one call; `accountAddresses` lists the addresses this account sends as, for leaving them out of Reply All; `mailbox` says why `suggestedUserIDs` is empty: `pending`, `none`, `administrator` or `unavailable`)
 - `GET /api/pgp/keyserver/lookup` (queries keys.openpgp.org; a key outside the [allowlist](STRONG-CRYPTO.md) answers 422 with the reason)
 - `POST /api/pgp/recipients/check` (key status for a set of recipients before you send; optional `sign` as for resolve; each usable result adds `capability`: `pq`, `v6` or `v4`)
 - `POST /api/pgp/recipients/resolve` (resolves the key actually used for each recipient; each result adds `capability`, the best key class the recipient offers: `pq` (an ML-KEM-768+X25519 encryption key), `v6` or `v4`. Client-protected senders get a usable v6 `publicKey` when one exists, except that `sign: true` from a sender without a v6 certificate keeps the v4 key; server-custody senders always keep v4. See [E2E_PGP.md](E2E_PGP.md#contact-keys-one-v4-and-one-v6))
