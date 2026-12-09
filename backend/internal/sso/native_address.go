@@ -186,6 +186,11 @@ func nativeMailboxes(f nativeAssignments, keep func(user string) bool) []NativeM
 // from the rule (for example after a retired domain is re-added), so a
 // healthy ledger is not rewritten; it always retries routes_pending.
 func (s *LifecycleStore) ReconcileNativeAddresses(ctx context.Context) error {
+	// The pass runs every minute and almost always changes nothing: decide that under the
+	// shared fence, so only a real change takes the exclusive one sign-in waits behind.
+	if idle, err := s.addressesSettled(ctx); err == nil && idle {
+		return nil
+	}
 	ctx, release, err := s.LockDirectoryContext(ctx)
 	if err != nil {
 		return err
@@ -212,6 +217,39 @@ func (s *LifecycleStore) ReconcileNativeAddresses(ctx context.Context) error {
 		}
 		return s.writeNative(w, f, nil, true)
 	})
+}
+
+// addressesSettled reports whether a reconcile would write nothing: no address changes
+// state and none is waiting for its route to go inactive. Any read failure is "not settled".
+func (s *LifecycleStore) addressesSettled(ctx context.Context) (bool, error) {
+	ctx, release, err := s.lockDirectoryShared(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	settled := false
+	err = s.authority().View(ctx, func(r authorityReader) error {
+		if err := r.Check(); err != nil {
+			return err
+		}
+		f, directory, err := r.Snapshot()
+		if err != nil {
+			return err
+		}
+		if len(f.Accounts) == 0 {
+			settled = true
+			return nil
+		}
+		l := f.ledger(directory)
+		before := maps.Clone(l.Addresses)
+		inactive, err := s.syncAddressStates(&l, directory)
+		if err != nil {
+			return err
+		}
+		settled = len(inactive) == 0 && maps.EqualFunc(before, l.Addresses, func(a, b nativeLedgerAddress) bool { return a.State == b.State && a.Generation == b.Generation })
+		return nil
+	})
+	return settled, err
 }
 
 // AddNativeAlias gives an everyday identity's mailbox a new address. Records
