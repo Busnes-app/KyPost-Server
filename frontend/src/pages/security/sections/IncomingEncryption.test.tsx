@@ -3,17 +3,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IncomingEncryption } from "./IncomingEncryption";
 import { getIncomingEncryption, setIncomingEncryption, type PGPIdentity } from "../../../api/pgp";
 
-const auth = vi.hoisted(() => ({ ssoSession: false, hasPassword: true as boolean | undefined, encryptionSetup: undefined as { incomingPolicy: string } | undefined }));
+const auth = vi.hoisted(() => ({ ssoSession: false, hasPassword: true as boolean | undefined, nativeOnly: false as boolean | undefined, encryptionSetup: undefined as { incomingPolicy: string } | undefined }));
 vi.mock("../../../auth", () => ({ useAuth: () => auth }));
 vi.mock("../../../api/pgp", () => ({ getIncomingEncryption: vi.fn(), setIncomingEncryption: vi.fn() }));
 const identity: PGPIdentity = { pgpRevision: 4, fingerprint: "fingerprint", keyId: "key", publicKey: "public", source: "generated", createdAt: "now" };
 afterEach(cleanup);
 beforeEach(() => {
-  vi.clearAllMocks(); auth.ssoSession = false; auth.hasPassword = true; auth.encryptionSetup = undefined;
+  vi.clearAllMocks(); auth.ssoSession = false; auth.hasPassword = true; auth.nativeOnly = false; auth.encryptionSetup = undefined;
   vi.mocked(getIncomingEncryption).mockResolvedValue({ enabled: false, pending: false });
   vi.mocked(setIncomingEncryption).mockResolvedValue(undefined);
 });
 describe("incoming encryption opt-in", () => {
+  // A hosted mailbox has no outside mail provider, so the copy must not mention one.
+  it("names no mail provider for a hosted mailbox and says the policy is the service's", async () => {
+    auth.nativeOnly = true;
+    auth.encryptionSetup = { incomingPolicy: "required" };
+    const { container } = render(<IncomingEncryption identity={identity} clientProtected />);
+    await screen.findAllByText(/Always on for hosted mailboxes\./);
+    expect(container.textContent).not.toMatch(/mail provider|The provider|provider backups|your administrator/i);
+    expect(container.textContent).toMatch(/sees each message only as it arrives/);
+  });
+  it("keeps the provider wording for a self-hosted mailbox", async () => {
+    render(<IncomingEncryption identity={identity} clientProtected />);
+    await screen.findByLabelText("Encrypt incoming mail after classification");
+    expect(document.body.textContent).toMatch(/Your mail provider and .* still see each message/);
+  });
   it("requires a backup acknowledgment and password before saving", async () => {
     render(<IncomingEncryption identity={identity} clientProtected />);
     const enabled = await screen.findByLabelText("Encrypt incoming mail after classification");
