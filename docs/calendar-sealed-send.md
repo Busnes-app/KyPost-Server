@@ -90,14 +90,15 @@ Checks run in this order:
 | 404 | `sealed_off` | No sending key for `cell` on this KyPost. |
 | 400 | `bad_body` | Malformed JSON, a missing field, a field outside the rules above, `method` not `REQUEST`, `CANCEL` or `REPLY`, or `expires` more than 24 hours and 5 minutes ahead. |
 | 410 | `expired` | `expires` has passed. |
-| 200 | `duplicate` (as `outcome`) | KyPost already took this message ID (kept 25 hours). Nothing is sent. |
 | 404 | `no_user` | As KYCALENDAR.md send. |
 | 409 | `sending_off`, `no_mailbox`, `bad_from` | As KYCALENDAR.md send: `from` must be the user's own address. |
 | 422 | `bad_seal` | Unknown or retired key version, or the payload doesn't open under the bound fields. |
 | 422 | `bad_ics` | The opened object breaks the `bad_ics` rules or its `METHOD` isn't `method`. |
 | 409 | `bad_recipient` | `REQUEST`/`CANCEL`: `from` is not the `ORGANIZER`, or `recipient` is not an `ATTENDEE`. `REPLY`: `from` is not an `ATTENDEE`, or `recipient` is not the `ORGANIZER`. |
 | 409 | `no_invitation` | `REPLY` only: no recorded invitation (KYCALENDAR.md, Provenance). |
+| 503 | `unavailable` | Multi-tenant: the org is not served now (suspended, or its status unknown). |
 | 403 | `external_send_blocked` | Multi-tenant: the org hasn't paid, so it may send only to addresses on Krotri (paid-before-external-send). |
+| 200 | `duplicate` (as `outcome`) | KyPost already took this message ID. Nothing is sent. |
 | 429 | `rate_limited` | The user's sending quota; `Retry-After` set. Charged once per message ID. |
 | 422 | `too_many_recipients`, `suppressed`, `send_safety` | As KYCALENDAR.md send. |
 | 403 | `send_paused` | As KYCALENDAR.md send. |
@@ -119,12 +120,16 @@ delivery is paused (a suspended org answers `503` or `403`). It never re-seals a
 - From a native mailbox the message goes through the native outbox, under the same admission,
   outbound scanning, quota and relay rules as any send. The outbox keeps the message encrypted
   under its server-held key (NATIVE_OUTBOX.md) only until it finishes. At delivery the job is
-  compacted to a receipt with no MIME and no recipients. At `expires` an unfinished job is
-  ended and compacted the same way, whether delivery is pending, retrying, held for a suspended
-  org or quarantined.
-- The dedupe record is `kycalendar-sealed:` plus the message ID, with no content, kept 25 hours.
-  It is written before sending and removed again only when KyPost refused before anything could
-  go out, so a retry after an uncertain answer is a `duplicate`, never a second copy.
+  compacted to a receipt with no MIME and no recipients. Within five minutes after `expires`
+  an unfinished job is ended and compacted the same way, whether delivery is queued, retrying,
+  held for a suspended org, quarantined or uncertain. A submission already in flight gets 15
+  minutes to finish first; the outbox never starts one after `expires`.
+- The dedupe record is one row in the state store's `calendar_sealed_sends`: the message ID,
+  the outbox job and `expires`, with no content. It is written just before sending and removed
+  again only when KyPost refused before anything could go out, so a retry after an uncertain
+  answer is a `duplicate`, never a second copy. After `expires` the row goes, and KyPost answers
+  `410` from then on.
+- Every refusal's `error` text is a fixed sentence per code, never a parser's or relay's text.
 
 The recipient gets the same template KYCALENDAR.md describes: From the user, To the recipient,
 the Subject from `SUMMARY`, a one-line body and the object as `text/calendar`.
