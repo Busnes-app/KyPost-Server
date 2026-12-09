@@ -37,6 +37,8 @@ var sendCallers = map[string]string{
 	"api.scheduleSend":              "checks safety only; no outbox enqueue, claim or SMTP; dispatchScheduled charges when due",
 	"api.sendITIP":                  "chargeSend, keyed by the KyCalendar event ID",
 	"api.sendNativeITIP":            "a sink, reached only from sendITIP and sendKyPulseMail after chargeSend",
+	"api.sendNativeITIPJob":         "sendNativeITIP's body with a chosen job ID and expiry; reached only from sendITIP (sealed send) and sendNativeITIP, after chargeSend",
+	"api.sweepSealedSends":          "only Expire: ends and compacts an expired sealed job, never sends",
 	"api.kypulseOutbox":             "builds the sender only; sendKyPulseMail calls it after chargeSend",
 	"api.finishMailSend":            "a sink, reached only from handleMailSend",
 	"api.finishNativeSend":          "a sink, reached only from the two send handlers",
