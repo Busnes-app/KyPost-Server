@@ -217,9 +217,12 @@ func (p *Poller) deliverInbound(ctx context.Context, uc userCtx, item kycalendar
 		p.forwardPlain(ctx, uc, item)
 		return
 	case inboxKey:
-		if p.postSealed(ctx, uc, key, item) {
+		done, transient := p.postSealed(ctx, uc, key, item)
+		if done {
 			return
 		}
+		p.hold(ctx, uc, item, transient)
+		return
 	}
 	p.hold(ctx, uc, item, answer != inboxDefer)
 }
@@ -233,11 +236,12 @@ func (p *Poller) forwardPlain(ctx context.Context, uc userCtx, item kycalendar.D
 }
 
 // postSealed posts item sealed to key (contract section 4b) and reports whether KyCalendar
-// is done with it: taken, or refused for good.
-func (p *Poller) postSealed(ctx context.Context, uc userCtx, key kycalendar.InboxKey, item kycalendar.DeferredItem) bool {
+// is done with it (taken, or refused for good) and, if not, whether the answer was transient
+// (409, 429, 5xx) so the queue is worth retrying at once. Any other answer waits for DeferCheckEvery.
+func (p *Poller) postSealed(ctx context.Context, uc userCtx, key kycalendar.InboxKey, item kycalendar.DeferredItem) (done, transient bool) {
 	sealed, err := kycalendar.SealInbound(key, item.From, item.EventID, item.ICS)
 	if err != nil {
-		return false
+		return false, false
 	}
 	body := uc.kycalBody()
 	body["from"], body["dkim_aligned"], body["method"] = item.From, true, item.Method
@@ -245,10 +249,11 @@ func (p *Poller) postSealed(ctx context.Context, uc userCtx, key kycalendar.Inbo
 	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
 	status, answer, err := p.itip.client.Post(ctx, "/api/itip/inbound", kycalendar.EventInbound, item.EventID, body)
-	done := err == nil && sealedDone(status, kycalendar.Outcome(answer))
+	done = err == nil && sealedDone(status, kycalendar.Outcome(answer))
+	transient = err == nil && (status == http.StatusConflict || status == http.StatusTooManyRequests || status >= 500)
 	p.log.Info("kycalendar sealed invitation forwarded", "user_id", uc.id, "event_id", item.EventID,
 		"result", strconv.Itoa(status)+" "+kycalendar.Outcome(answer))
-	return done
+	return done, transient
 }
 
 // sealedDone reports whether KyCalendar's answer to a sealed inbound post ends it: taken
@@ -309,9 +314,11 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 				p.log.Error("kycalendar held invitation unreadable; kept for its expiry notice", "user_id", uc.id, "event_id", item.EventID)
 				continue
 			case answer == inboxKey:
-				if !p.postSealed(ctx, uc, key, item) {
-					if _, err := d.MarkDue(); err != nil {
-						p.log.Error("kycalendar held invitations not marked due", "user_id", uc.id)
+				if ok, transient := p.postSealed(ctx, uc, key, item); !ok {
+					if transient {
+						if _, err := d.MarkDue(); err != nil {
+							p.log.Error("kycalendar held invitations not marked due", "user_id", uc.id)
+						}
 					}
 					break deliver
 				}

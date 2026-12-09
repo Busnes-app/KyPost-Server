@@ -451,3 +451,43 @@ func TestInboundUnreadableItemKeptForNotice(t *testing.T) {
 		t.Fatal("unreadable item not expiring", expired, err)
 	}
 }
+
+// Only a transient answer (409, 429, 5xx) marks the queue due; any other refusal waits for
+// DeferCheckEvery instead of retrying on every tick (contract section 4b). Covers both the
+// new-arrival path and the queue sweep, and a 429 is never retried within its tick.
+func TestSealedPostFailureDueOnlyWhenTransient(t *testing.T) {
+	for status, due := range map[int]bool{
+		http.StatusUnauthorized: false, http.StatusForbidden: false, http.StatusNotFound: false,
+		http.StatusConflict: true, http.StatusTooManyRequests: true, http.StatusInternalServerError: true, http.StatusBadGateway: true,
+	} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			// New arrival.
+			f := newDeferFixture(t)
+			f.enrolled = true
+			f.fake.onPost = func() int { return status }
+			f.forward(t)
+			_, live, err := f.p.deferred(f.uc).Pending(time.Now())
+			if err != nil || (len(live) == 1) != due {
+				t.Fatalf("arrival: due=%v want %v, %v", len(live) == 1, due, err)
+			}
+			// Queue sweep: due now, so the first post fails and the rest wait.
+			f = newDeferFixture(t)
+			d := f.p.deferred(f.uc)
+			for _, id := range []string{"ev-1", "ev-2"} {
+				if err := d.Hold(kycalendar.DeferredItem{EventID: id, From: "alice@example.com", Method: "REQUEST", ICS: []byte(deferICS)}, time.Now(), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.enrolled = true
+			posts := 0
+			f.fake.onPost = func() int { posts++; return status }
+			f.p.processDeferred(t.Context(), f.uc)
+			if posts != 1 {
+				t.Fatalf("posted %d in one tick", posts)
+			}
+			if _, live, err = d.Pending(time.Now()); err != nil || (len(live) == 2) != due {
+				t.Fatalf("sweep: due=%v want %v, %v", len(live) == 2, due, err)
+			}
+		})
+	}
+}
