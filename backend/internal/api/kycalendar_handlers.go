@@ -176,7 +176,7 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 			return refuse(http.StatusConflict, "no_mailbox", "the user has no outgoing mail server configured")
 		}
 		var status int
-		headerFrom, envelopeFrom, status, _ = resolveMailFrom(accountAddr, req.From, func() (*sendas.Store, error) {
+		headerFrom, envelopeFrom, status, _ = s.resolveSendFrom(accountAddr, req.From, func() (*sendas.Store, error) {
 			return s.userSendAsStore(u.ID)
 		})
 		if status == http.StatusInternalServerError {

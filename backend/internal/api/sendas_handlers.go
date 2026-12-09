@@ -56,6 +56,10 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 // checks reject bad requests before anything touches the rate limiter or the
 // network — and must not be reordered.
 func (s *Server) handleSendAsCreate(w http.ResponseWriter, r *http.Request) {
+	if s.multiTenant() {
+		http.Error(w, errSendAsHosted.Error(), http.StatusForbidden)
+		return
+	}
 	var req struct {
 		Email       string `json:"email"`
 		DisplayName string `json:"displayName"`
@@ -216,6 +220,10 @@ func (s *Server) handleSendAsCreate(w http.ResponseWriter, r *http.Request) {
 // The result authorizes the From header only (sendas.Alias.DomainProven): the
 // code went through the user's own SMTP server, so it is not domain proof.
 func (s *Server) handleSendAsConfirm(w http.ResponseWriter, r *http.Request) {
+	if s.multiTenant() {
+		http.Error(w, errSendAsHosted.Error(), http.StatusForbidden)
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}

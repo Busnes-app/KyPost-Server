@@ -634,6 +634,7 @@ export function App() {
   }
 
   const isAdmin = auth.role === "admin";
+  const hosted = Boolean(auth.nativeOnly);
 
   // Sign-in gets its own full-page layout rather than the app shell. Everything
   // in that shell — the mailbox list, the folder tree — is mail
@@ -687,7 +688,7 @@ export function App() {
           </div>
         </header>
         <nav className="ky-settings-tabs" aria-label="Settings sections" onClickCapture={guardNavigation}>
-          {visibleSettingsTabs(isAdmin).map(({ to, label }) => (
+          {visibleSettingsTabs(isAdmin, hosted).map(({ to, label }) => (
             <Link
               key={to}
               to={to}
@@ -709,7 +710,7 @@ export function App() {
   // Each placement has its own menu id; the gear opens a menu of the Settings tabs.
   const accountActions = (menuId: string) => (
     <>
-      <SettingsMenu id={menuId} tabs={visibleSettingsTabs(isAdmin)} pathname={location.pathname} onSettings={onSettings} icon={<SettingsIcon />} />
+      <SettingsMenu id={menuId} tabs={visibleSettingsTabs(isAdmin, hosted)} pathname={location.pathname} onSettings={onSettings} icon={<SettingsIcon />} />
       <button type="button" className="ky-icon-button" aria-label="Sign out" title="Sign out" onClick={logout}>
         <LogoutIcon />
       </button>
@@ -1008,7 +1009,7 @@ export function App() {
               keeps the old query (Security's ?tab=, mail export's &export=),
               which Navigate would drop. */}
           {LEGACY_SETTINGS_PATHS.map((path) => {
-            const target = legacySettingsRedirect(path, isAdmin) ?? "/read";
+            const target = legacySettingsRedirect(path, isAdmin, hosted) ?? "/read";
             return (
               <Route
                 key={path}
@@ -1028,7 +1029,7 @@ export function App() {
           {/* A bare /settings (old links, bookmarks) skips Account's password check. */}
           <Route path="/settings" element={<Navigate to={SETTINGS_LANDING} replace />} />
           <Route path="/settings/mail" element={protect(settingsPage(<MailPanel />))} />
-          <Route path="/settings/status" element={protect(settingsPage(<StatusPanel />))} />
+          <Route path="/settings/status" element={hosted && !isAdmin ? <Navigate to="/settings/mail" replace /> : protect(settingsPage(<StatusPanel />))} />
           <Route path="/settings/automation" element={protect(settingsPage(<AutomationPanel />))} />
           <Route path="/settings/notifications" element={protect(settingsPage(<NotificationsPanel />))} />
           <Route

@@ -79,3 +79,18 @@ it("MailPanel hides the CardDAV client for hosted accounts only", () => {
   render(<MemoryRouter initialEntries={["/settings/mail"]}><MailPanel /></MemoryRouter>);
   expect(screen.getByRole("tab", { name: "CardDAV client" })).toBeTruthy();
 });
+
+it("MailPanel hides Send-as addresses and KyPulse, and their intro words, for hosted accounts only", () => {
+  auth.value = { authenticated: true, nativeOnly: true };
+  render(<MemoryRouter initialEntries={["/settings/mail"]}><MailPanel /></MemoryRouter>);
+  expect(screen.queryByRole("tab", { name: "Send-as addresses" })).toBeNull();
+  expect(screen.queryByRole("tab", { name: "KyPulse" })).toBeNull();
+  expect(document.body.textContent).not.toContain("KyPulse");
+  expect(document.body.textContent).not.toContain("you send as");
+  cleanup();
+  auth.value = { authenticated: true };
+  render(<MemoryRouter initialEntries={["/settings/mail"]}><MailPanel /></MemoryRouter>);
+  expect(screen.getByRole("tab", { name: "Send-as addresses" })).toBeTruthy();
+  expect(screen.getByRole("tab", { name: "KyPulse" })).toBeTruthy();
+  expect(document.body.textContent).toContain("KyPulse alerts");
+});

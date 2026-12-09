@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/sesfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -625,5 +626,40 @@ func TestMultiTenantRefusesCardDAVPasswordMint(t *testing.T) {
 	}
 	if _, exists, _ := fx.srv.readDAVPassword(fx.a.ID); exists {
 		t.Fatal("multi-tenant request stored a CardDAV password")
+	}
+}
+
+// Hosted native mail has no user SMTP to verify an alias against, so send-as
+// create and confirm are refused and only the account address may send.
+func TestMultiTenantRefusesSendAs(t *testing.T) {
+	fx, _, _ := staffFixture(t)
+	for _, c := range []struct{ path, body string }{
+		{"/api/mail/send-as", `{"email":"bob@example.com"}`},
+		{"/api/mail/send-as/00000000-0000-4000-8000-000000000000/confirm", `{"code":"000000"}`},
+	} {
+		w := fx.call(fx.a, http.MethodPost, c.path, c.body, nil)
+		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "not available on hosted") {
+			t.Fatalf("multi-tenant POST %s: %d %s, want 403 hosted refusal", c.path, w.Code, w.Body)
+		}
+	}
+}
+
+func TestResolveSendFromHostedAcceptsOnlyAccountAddress(t *testing.T) {
+	fx, _, _ := staffFixture(t)
+	store, err := sendas.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := func() (*sendas.Store, error) { return store, nil }
+	hosted := fx.srv
+	if h, _, st, _ := hosted.resolveSendFrom("alice@example.com", "ALICE@example.com", fn); st != 0 || h != "alice@example.com" {
+		t.Fatalf("hosted own address: %q %d", h, st)
+	}
+	if _, _, st, msg := hosted.resolveSendFrom("alice@example.com", "bob@example.com", fn); st != http.StatusForbidden || !strings.Contains(msg, "hosted") {
+		t.Fatalf("hosted alias: %d %q, want 403 hosted refusal", st, msg)
+	}
+	single := newTestServer(t)
+	if _, _, st, _ := single.resolveSendFrom("alice@example.com", "bob@example.com", fn); st != http.StatusForbidden {
+		t.Fatalf("single-tenant unverified alias: %d, want the normal 403", st)
 	}
 }

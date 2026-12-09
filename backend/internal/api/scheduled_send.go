@@ -677,7 +677,7 @@ func (s *Server) scheduledSMTPAccount(j scheduledJob) (smtpAccount, string, erro
 	if err != nil {
 		return smtpAccount{}, reasonMail, nil
 	}
-	_, envelopeFrom, status, _ := resolveMailFrom(j.Username, j.RequestedFrom, func() (*sendas.Store, error) {
+	_, envelopeFrom, status, _ := s.resolveSendFrom(j.Username, j.RequestedFrom, func() (*sendas.Store, error) {
 		return s.userSendAsStore(j.UserID)
 	})
 	if status == http.StatusInternalServerError {

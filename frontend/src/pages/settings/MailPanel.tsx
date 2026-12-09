@@ -33,14 +33,14 @@ export function MailPanel() {
     ...(nativeOnly ? [] : [{ id: "email-server", label: "Email settings", body: <EmailServer /> }]),
     { id: "conversations", label: "Conversations", body: <Conversations /> },
     { id: "storage", label: "Storage", body: <MailStorage /> },
-    { id: "send-as", label: "Send-as addresses", body: <SendAs /> },
+    ...(nativeOnly ? [] : [{ id: "send-as", label: "Send-as addresses", body: <SendAs /> }]),
     { id: "addresses", label: "Masked & plus addresses", body: <Addresses /> },
     { id: "signatures", label: "Signatures", body: <Signatures /> },
     { id: "send-delay", label: "Send delay", body: <SendDelay /> },
     { id: "out-of-office", label: "Out of office", body: <OutOfOffice /> },
     { id: "forwarding", label: "Forwarding", body: <Forwarding /> },
     { id: "kycalendar", label: CALENDAR_NAME, body: <KyCalendar /> },
-    { id: "kypulse", label: "KyPulse", body: <KyPulse /> },
+    ...(nativeOnly ? [] : [{ id: "kypulse", label: "KyPulse", body: <KyPulse /> }]),
     ...(nativeOnly && !HOSTED_CARDDAV_ENABLED ? [] : [{ id: "carddav-client", label: "CardDAV client", body: <CardDavClient /> }]),
     { id: "rules", label: "Mailbox rules", body: <Filters /> },
     { id: "blocked-senders", label: "Blocked senders", body: <BlockedSenders /> }
@@ -49,7 +49,7 @@ export function MailPanel() {
     <section className="panel">
       <div className="config-header">
         <h2 className="visually-hidden">Mail</h2>
-        <p>{nativeOnly ? "Conversation grouping" : "Your mail server, conversation grouping"}, mailbox storage, the addresses you send as and their signatures, plus and masked addresses, your out-of-office reply, forwarding, {CALENDAR_NAME} invitations, KyPulse alerts, contact sync and mailbox rules.</p>
+        <p>{nativeOnly ? "Conversation grouping" : "Your mail server, conversation grouping"}, mailbox storage, {nativeOnly ? "your signatures" : "the addresses you send as and their signatures"}, plus and masked addresses, your out-of-office reply, forwarding, {CALENDAR_NAME} invitations, {nativeOnly ? "" : "KyPulse alerts, "}contact sync and mailbox rules.</p>
       </div>
       <PanelTabs
         ariaLabel="Mail sections"
