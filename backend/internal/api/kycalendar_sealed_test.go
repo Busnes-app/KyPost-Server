@@ -282,3 +282,26 @@ func TestITIPSealedNeedsPaidOrgForOutside(t *testing.T) {
 		t.Fatalf("paid org outside: %d %s", rec.Code, rec.Body)
 	}
 }
+
+// Unsetting the sending keys stops new sealed sends, not the expiry of ones already taken.
+func TestSealedSweeperRunsWithoutKeys(t *testing.T) {
+	f := newSealedFixture(t)
+	ctx := context.Background()
+	if fresh, err := f.srv.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: "Z0Zx1Yw2Vv3Uu4Tt5Ss6Rr", UserID: f.userID, Job: "j", ExpiresAt: time.Now().Add(-time.Minute).Unix()}); err != nil || !fresh {
+		t.Fatal(fresh, err)
+	}
+	f.srv.SetSealedKeys(nil)
+	running, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { f.srv.StartSealedSendSweeper(running); close(done) }() // it sweeps at once
+	defer func() { cancel(); <-done }()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		rows, err := f.srv.globalStore.ExpiredSealedSends(ctx, time.Now().Unix(), 10)
+		if err == nil && len(rows) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expired row kept with the keys unset", rows, err)
+		}
+	}
+}

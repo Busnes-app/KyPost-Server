@@ -179,7 +179,9 @@ func (s *Server) admitSealed(ctx context.Context, u users.User, recipients []str
 // StartSealedSendSweeper ends and compacts each sealed send's native job once its payload
 // expired, whatever the job's state, then deletes the row. Runs on the api-sweepers owner.
 func (s *Server) StartSealedSendSweeper(ctx context.Context) {
-	if s.globalStore == nil || s.sealedKeys == nil {
+	// Not gated on the sending keys: with them unset (a rollback, a retired file) the jobs
+	// already queued must still end at their expiry.
+	if s.globalStore == nil {
 		return
 	}
 	t := time.NewTicker(sealedSweepInterval)
