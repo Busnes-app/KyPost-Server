@@ -49,7 +49,7 @@ var sealedText = map[string]string{
 	"bad_ics":               "the opened object is not a valid iTIP message",
 	"bad_recipient":         "the sender or recipient does not match the object",
 	"no_invitation":         "this mailbox holds no verified invitation for that event from that organizer",
-	"external_send_blocked": "sending outside Krotri unlocks when the subscription starts",
+	"external_send_blocked": "sending to outside addresses unlocks when the subscription starts",
 	"rate_limited":          "the user's sending quota is reached",
 	"too_many_recipients":   "more recipients than the user's quota allows",
 	"suppressed":            "the recipient is on the user's suppression list",
