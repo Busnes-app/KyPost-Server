@@ -62,7 +62,9 @@ export function EncryptionSetupPage({ onRefresh }: { onRefresh: () => Promise<vo
         <p>
           {setup.required
             ? "Your administrator requires an encryption key. Your mail opens once these steps are done."
-            : "Protect your mail with your own encryption key. You can also do this later in Security → Encryption."}
+            : nativeOnly
+              ? "Protect your mail with your own encryption key."
+              : "Protect your mail with your own encryption key. You can also do this later in Security → Encryption."}
         </p>
       </header>
 
@@ -82,7 +84,7 @@ export function EncryptionSetupPage({ onRefresh }: { onRefresh: () => Promise<vo
             <li>Senders who don&apos;t use encryption send it to us in plaintext. We encrypt it on arrival; we can&apos;t stop the sending server from seeing it.</li>
             <li>Server search and body filter rules can only use headers once mail is encrypted; AI labels are applied as mail arrives, before it is encrypted.</li>
           </ul>
-          <p>{incomingRequired ? "" : "You can change this later in Security → Encryption."}</p>
+          <p>{incomingRequired || nativeOnly ? "" : "You can change this later in Security → Encryption."}</p>
         </li>
         <li>
           <p className="sec-eyebrow">4. Publish</p>

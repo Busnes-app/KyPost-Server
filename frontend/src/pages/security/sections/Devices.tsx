@@ -222,15 +222,18 @@ export function Devices({
         <div className="sec-section">
           {!status?.totpEnabled ? (
             <p className="sec-muted">
-              Sign-in approval needs an authenticator app first — set one up on the{" "}
               {onGoToSignIn ? (
-                <button type="button" className="sec-link-button" onClick={onGoToSignIn}>
-                  Sign-in tab
-                </button>
+                <>
+                  Sign-in approval needs an authenticator app first — set one up on the{" "}
+                  <button type="button" className="sec-link-button" onClick={onGoToSignIn}>
+                    Sign-in tab
+                  </button>
+                  .
+                </>
               ) : (
-                "Sign-in tab"
-              )}
-              . Push approval always keeps a code as its fallback, so it can only be turned on once
+                <>Sign-in approval needs an authenticator app first — set one up in {ACCOUNT_NAME}.</>
+              )}{" "}
+              Push approval always keeps a code as its fallback, so it can only be turned on once
               that is active.
             </p>
           ) : (

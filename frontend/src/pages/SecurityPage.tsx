@@ -31,6 +31,8 @@ export function SecurityPage() {
   // In the URL so the prose elsewhere ("pair a device on Security's Devices
   // tab") can be a link, and so a reload keeps you where you were.
   const [searchParams, setSearchParams] = useSearchParams();
+  // /api/auth/me sets nativeOnly exactly when the server is multi-tenant, the
+  // same switch that refuses CardDAV passwords server-side.
   const hosted = Boolean(useAuth().nativeOnly);
   const activeTab = resolveSecurityTab(searchParams.get("tab"), hosted);
   const tabs = visibleSecurityTabs(hosted);
@@ -344,6 +346,7 @@ export function SecurityPage() {
             setUnlockOpen={setUnlockOpen}
             onGoToSignIn={hosted ? undefined : () => setActiveTab("signin")}
           />
+          {hosted ? <CardDavAccess revokeOnly /> : null}
         </Tabs.Panel>
         {tabs.includes("carddav") ? (
           <Tabs.Panel value="carddav" className="sec-layout">

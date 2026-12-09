@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { AuthContext } from "../auth";
@@ -903,4 +903,29 @@ it("self-hosted accounts still see every tab", async () => {
   await screen.findByRole("tab", { name: "Sign-in" });
   expect(screen.getAllByRole("tab")).toHaveLength(7);
   expect(screen.queryByTestId("hosted-signin-note")).toBeNull();
+});
+
+it("hosted accounts with a leftover CardDAV password get a revoke-only view, never Generate", async () => {
+  const originalGet = getJSON.getMockImplementation();
+  getJSON.mockImplementation((url: string) => url === "/api/contacts/dav-password"
+    ? Promise.resolve({ configured: true })
+    : originalGet?.(url));
+  deleteJSON.mockResolvedValue({ ok: true });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  renderPage("devices", { nativeOnly: true });
+  const revoke = await screen.findByRole("button", { name: "Revoke" });
+  expect(screen.queryByRole("button", { name: /generate/i })).toBeNull();
+  fireEvent.click(revoke);
+  await waitFor(() => expect(deleteJSON).toHaveBeenCalledWith("/api/contacts/dav-password", undefined));
+});
+
+it("hosted accounts without a CardDAV password see no CardDAV card", async () => {
+  const originalGet = getJSON.getMockImplementation();
+  getJSON.mockImplementation((url: string) => url === "/api/contacts/dav-password"
+    ? Promise.resolve({ configured: false })
+    : originalGet?.(url));
+  renderPage("devices", { nativeOnly: true });
+  await screen.findByRole("tab", { name: "Devices" });
+  await waitFor(() => expect(getJSON).toHaveBeenCalledWith("/api/contacts/dav-password"));
+  expect(screen.queryByTestId("carddav-revoke-only")).toBeNull();
 });
