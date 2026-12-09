@@ -163,7 +163,7 @@ func (s *Server) admitSealed(ctx context.Context, u users.User, recipients []str
 			return errUnavailable
 		}
 	}
-	fresh, err := s.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: sealed.mail.MessageID, Mailbox: sealed.mailbox, Job: sealed.job, ExpiresAt: sealed.mail.Expires})
+	fresh, err := s.globalStore.ClaimSealedSend(ctx, state.SealedSend{MessageID: sealed.mail.MessageID, UserID: u.ID, Mailbox: sealed.mailbox, Job: sealed.job, ExpiresAt: sealed.mail.Expires})
 	switch {
 	case err != nil:
 		return errUnavailable

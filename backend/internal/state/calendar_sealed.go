@@ -9,22 +9,22 @@ import (
 )
 
 // SealedSend is one KyCalendar sealed send (docs/calendar-sealed-send.md): the client's
-// message ID, the native outbox job carrying it (Mailbox "" for an IMAP send) and the
+// message ID, its user, the native outbox job carrying it (Mailbox "" for an IMAP send) and the
 // payload's expiry, Unix seconds. It holds no content.
 type SealedSend struct {
-	MessageID, Mailbox, Job string
-	ExpiresAt               int64
+	MessageID, UserID, Mailbox, Job string
+	ExpiresAt                       int64
 }
 
 // ClaimSealedSend records a sealed send before anything goes out and reports false when the
 // message ID was already taken: a retry, answered as a duplicate.
 func (s *Store) ClaimSealedSend(ctx context.Context, r SealedSend) (bool, error) {
-	if r.MessageID == "" || r.Job == "" || r.ExpiresAt <= 0 {
+	if r.MessageID == "" || r.UserID == "" || r.Job == "" || r.ExpiresAt <= 0 {
 		return false, errInvalidKey
 	}
 	var got string
-	err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO calendar_sealed_sends (message_id, mailbox, job, expires_at) VALUES (?, ?, ?, ?)
-ON CONFLICT (message_id) DO NOTHING RETURNING message_id`, r.MessageID, r.Mailbox, r.Job, r.ExpiresAt).Scan(&got)
+	err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO calendar_sealed_sends (message_id, user_id, mailbox, job, expires_at) VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (message_id) DO NOTHING RETURNING message_id`, r.MessageID, r.UserID, r.Mailbox, r.Job, r.ExpiresAt).Scan(&got)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -39,7 +39,7 @@ func (s *Store) ReleaseSealedSend(ctx context.Context, messageID, job string) er
 
 // ExpiredSealedSends lists up to limit sends whose payload expired at or before now.
 func (s *Store) ExpiredSealedSends(ctx context.Context, now int64, limit int) ([]SealedSend, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id, mailbox, job, expires_at FROM calendar_sealed_sends WHERE expires_at <= ? ORDER BY expires_at LIMIT ?`, now, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id, user_id, mailbox, job, expires_at FROM calendar_sealed_sends WHERE expires_at <= ? ORDER BY expires_at LIMIT ?`, now, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func (s *Store) ExpiredSealedSends(ctx context.Context, now int64, limit int) ([
 	var out []SealedSend
 	for rows.Next() {
 		var r SealedSend
-		if err := rows.Scan(&r.MessageID, &r.Mailbox, &r.Job, &r.ExpiresAt); err != nil {
+		if err := rows.Scan(&r.MessageID, &r.UserID, &r.Mailbox, &r.Job, &r.ExpiresAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
