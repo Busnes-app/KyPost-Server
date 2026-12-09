@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
@@ -284,6 +285,24 @@ func (s *Server) completeSSOStepUp(w http.ResponseWriter, r *http.Request, id st
 	}
 	s.logger.Info("SSO step-up verified", "challenge_id", id)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	name := html.EscapeString(brand.Name())
-	_, _ = io.WriteString(w, "<!doctype html><html lang=en><meta charset=utf-8><title>"+name+" confirmation</title><p>Identity confirmed. Return to "+name+" to finish the action.</p></html>")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, stepUpDonePage(html.EscapeString(brand.Name())))
+}
+
+// Ky-ui token values, as tokens.css defines them, for the two flavours.
+const (
+	stepUpTokensKy     = ":root{--bg:#f8f6f0;--panel:#fff;--ink:#566461;--strong:#182326;--accent:#bf3f18;--line:rgba(24,35,38,.22)}@media(prefers-color-scheme:dark){:root{--bg:#182326;--panel:#1f2b2e;--ink:#b3bcb8;--strong:#f2efe8;--accent:#f5865f;--line:rgba(242,239,232,.24)}}"
+	stepUpTokensHosted = ":root{--bg:#f3f4f7;--panel:#fff;--ink:#4c5061;--strong:#1b1e2b;--accent:#5b4482;--line:#c8cbd6}@media(prefers-color-scheme:dark){:root{--bg:#1e212b;--panel:#282c38;--ink:#bcc1d4;--strong:#eff1f7;--accent:#baa6e3;--line:#43485c}}"
+	stepUpPageStyle    = "body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font-family:\"Space Grotesk\",system-ui,sans-serif}main{max-width:26rem;margin:1rem;padding:1.5rem 2rem;background:var(--panel);border:1px solid var(--line);border-radius:10px;border-top:4px solid var(--accent)}h1{margin:0 0 .5rem;font-size:1.25rem;color:var(--strong)}p{margin:0}"
+)
+
+// stepUpDonePage is the success page. The script is a same-origin file, never
+// inline (script-src 'self'). It carries no code, state or challenge id.
+func stepUpDonePage(name string) string {
+	tokens := stepUpTokensKy
+	if config.HostedBuild {
+		tokens = stepUpTokensHosted
+	}
+	return "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=referrer content=no-referrer><title>" + name + " confirmation</title><style>" + tokens + stepUpPageStyle +
+		"</style><main><h1>Identity confirmed</h1><p>You can close this window. " + name + " continues on its own.</p></main><script src=\"/stepup-done.js\"></script></html>"
 }

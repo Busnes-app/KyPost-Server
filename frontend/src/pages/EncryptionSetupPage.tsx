@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useState } from "react";
 import { Navigate } from "react-router";
 import { getPGPIdentity, type PGPIdentity } from "../api/pgp";
 import { useAuth } from "../auth";
+import { APP_NAME } from "../brand";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { loadPGPSession, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
 import { dismissSetup } from "../lib/setupDismissal";
@@ -94,15 +95,7 @@ export function EncryptionSetupPage({ onRefresh }: { onRefresh: () => Promise<vo
 
       {pgpSession?.bootstrap && (pgpSession.bootstrap.suggestedUserIDs ?? []).length === 0 ? (
         nativeOnly ? (
-          <section className="sec-card" aria-labelledby="setup-mail-account-heading">
-            <div className="sec-card-head">
-              <p className="sec-eyebrow">Mailbox provisioning</p>
-              <h3 id="setup-mail-account-heading">Your mailbox address is not ready yet</h3>
-            </div>
-            <p className="notice" role="status">
-              Your hosted mailbox is configured automatically and does not use external IMAP settings. Reload in a moment, or contact support if your address still does not appear.
-            </p>
-          </section>
+          <MailboxCard reason={pgpSession.bootstrap.mailbox} />
         ) : (
           <section className="sec-card" aria-labelledby="setup-mail-account-heading">
             <div className="sec-card-head">
@@ -156,6 +149,38 @@ export function EncryptionSetupPage({ onRefresh }: { onRefresh: () => Promise<vo
         onUnlocked={() => setUnlockOpen(false)}
         onCancel={() => setUnlockOpen(false)}
       />
+    </section>
+  );
+}
+
+const MAILBOX_CARDS = {
+  pending: {
+    heading: "Your mailbox address is not ready yet",
+    text: "Your hosted mailbox is configured automatically and does not use external IMAP settings. Reload in a moment, or contact support if your address still does not appear.",
+  },
+  none: {
+    heading: `No ${APP_NAME} mailbox on this account`,
+    text: "This account has no hosted mailbox. Sign in with your everyday account.",
+  },
+  administrator: {
+    heading: `No ${APP_NAME} mailbox on this account`,
+    text: "This account has no hosted mailbox. Sign in with your everyday account.",
+  },
+  unavailable: {
+    heading: "Your mailbox could not be checked",
+    text: "The server could not check your hosted mailbox. Try again later, or contact support if this continues.",
+  },
+};
+
+function MailboxCard({ reason }: { reason?: string }) {
+  const card = MAILBOX_CARDS[reason as keyof typeof MAILBOX_CARDS] ?? MAILBOX_CARDS.pending;
+  return (
+    <section className="sec-card" aria-labelledby="setup-mail-account-heading">
+      <div className="sec-card-head">
+        <p className="sec-eyebrow">Mailbox provisioning</p>
+        <h3 id="setup-mail-account-heading">{card.heading}</h3>
+      </div>
+      <p className="notice" role="status">{card.text}</p>
     </section>
   );
 }
