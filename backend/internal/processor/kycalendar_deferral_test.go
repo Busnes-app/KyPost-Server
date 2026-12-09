@@ -427,3 +427,27 @@ func TestInboundHeldThroughBadSignature(t *testing.T) {
 		t.Fatal("a 401 dropped the held invitation", held, err)
 	}
 }
+
+// A held item KyPost can no longer open (its key changed) is never delivered, and stays
+// held so that at the retention end its recipient is told.
+func TestInboundUnreadableItemKeptForNotice(t *testing.T) {
+	f := newDeferFixture(t)
+	// Held under another user's key: this user's key can't open it.
+	other := kycalendar.OpenDeferred(f.p.userStateDir(f.uc.id), "someone-else", kycalendar.DeferredKeyPath())
+	if err := other.Hold(kycalendar.DeferredItem{EventID: "ev-x", From: "alice@example.com", Method: "REQUEST", ICS: []byte(deferICS)}, time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	f.enrolled = true
+	f.p.processDeferred(t.Context(), f.uc)
+	if len(f.fake.bodies) != 0 {
+		t.Fatal("an unreadable item was posted", f.fake.bodies)
+	}
+	d := f.p.deferred(f.uc)
+	if held, err := d.MarkDue(); !held || err != nil {
+		t.Fatal("an unreadable item was dropped without a notice", held, err)
+	}
+	expired, _, err := d.Pending(time.Now().Add(kycalendar.DeferRetention + time.Minute))
+	if err != nil || len(expired) != 1 || expired[0].ICS != nil {
+		t.Fatal("unreadable item not expiring", expired, err)
+	}
+}

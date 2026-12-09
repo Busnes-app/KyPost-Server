@@ -304,7 +304,10 @@ func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
 		for _, item := range live {
 			switch {
 			case item.ICS == nil:
-				p.log.Error("kycalendar held invitation unreadable; dropped", "user_id", uc.id, "event_id", item.EventID)
+				// Unreadable (the server key changed since the hold): kept, so at the
+				// retention end its recipient is told, as for any invitation that never arrived.
+				p.log.Error("kycalendar held invitation unreadable; kept for its expiry notice", "user_id", uc.id, "event_id", item.EventID)
+				continue
 			case answer == inboxKey:
 				if !p.postSealed(ctx, uc, key, item) {
 					if _, err := d.MarkDue(); err != nil {
