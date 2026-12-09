@@ -22,8 +22,8 @@ vi.mock("../lib/pgpSession", () => ({
   loadPGPSession: () => { pgp.load(); return Promise.resolve(undefined); },
   subscribePGPSession: (listener: (state: unknown) => void) => { pgp.listener = listener; return () => {}; }
 }));
-const emitSession = (pgpRevision: number, suggestedUserIDs = ["ana@example.com"]) =>
-  act(() => pgp.listener?.({ bootstrap: { pgpRevision, suggestedUserIDs } }));
+const emitSession = (pgpRevision: number, suggestedUserIDs = ["ana@example.com"], mailbox?: string) =>
+  act(() => pgp.listener?.({ bootstrap: { pgpRevision, suggestedUserIDs, mailbox } }));
 
 const base: EncryptionSetup = { required: true, offered: false, hasKey: false, hasRecovery: false, incomingEnabled: false, keyPolicy: "required", incomingPolicy: "on" };
 
@@ -106,4 +106,18 @@ it("never shows external IMAP setup in hosted native-only mode when addresses ar
   expect(screen.queryByRole("button", { name: "save mail account" })).toBeNull();
   expect(screen.getByRole("heading", { name: "Your mailbox address is not ready yet" })).toBeTruthy();
   expect(screen.getByRole("status").textContent).toMatch(/does not use external IMAP/i);
+});
+
+it.each([
+  ["pending", "Your mailbox address is not ready yet", /Reload in a moment/],
+  ["none", /No .* mailbox on this account/, /no hosted mailbox\. Sign in with your everyday account/i],
+  ["administrator", /No .* mailbox on this account/, /no hosted mailbox\. Sign in with your everyday account/i],
+  ["unavailable", "Your mailbox could not be checked", /could not check/],
+])("says the right thing for a %s mailbox", (mailbox, heading, text) => {
+  auth.value = { authenticated: true, userId: "u1", nativeOnly: true, encryptionSetup: base };
+  renderPage();
+  emitSession(1, [], mailbox);
+  expect(screen.getByRole("heading", { name: heading })).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toMatch(text);
+  expect(/Reload in a moment/.test(screen.getByRole("status").textContent ?? "")).toBe(mailbox === "pending");
 });

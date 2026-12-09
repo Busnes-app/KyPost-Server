@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/mail"
 	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -130,7 +132,9 @@ func (s *Server) handlePGPBootstrap(w http.ResponseWriter, r *http.Request) {
 	// in question, so a client generating a key needs this and must not
 	// guess — the login name is frequently not an email address at all.
 	// Mirrors handlePGPIdentityGenerate's own derivation.
-	resp["suggestedUserIDs"] = s.suggestedKeyUserIDs(ac.UserID)
+	suggested, mailbox := s.suggestedKeyUserIDsWhy(ac.UserID)
+	resp["suggestedUserIDs"] = suggested
+	resp["mailbox"] = mailbox
 	// The addresses this account sends as, so a client can leave its own
 	// addresses out of Reply All. Separate from suggestedUserIDs, which has
 	// key-generation semantics and keeps a login that is not an address.
@@ -145,30 +149,62 @@ func (s *Server) handlePGPBootstrap(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// suggestedKeyUserIDs returns the addresses a key generated for userID should
-// carry, primary address first. Empty when no mail account is configured —
-// the caller surfaces that rather than minting a key with no usable User ID.
-func (s *Server) suggestedKeyUserIDs(userID string) []string {
+// Why suggestedKeyUserIDs has no (or has) an address: what the client should say.
+const (
+	mailboxReady         = "ready"
+	mailboxPending       = "pending"       // still provisioning; reloading can help
+	mailboxNone          = "none"          // no hosted mailbox, ever (legacy account)
+	mailboxAdministrator = "administrator" // administrators get no mailbox by design
+	mailboxUnavailable   = "unavailable"   // admission failed; logged
+)
+
+// suggestedKeyUserIDsWhy returns the addresses a key generated for userID should
+// carry, primary address first, and why the list is empty when it is. The
+// reason is about this account only. The caller surfaces an empty list rather
+// than minting a key with no usable User ID.
+func (s *Server) suggestedKeyUserIDsWhy(userID string) ([]string, string) {
 	out := []string{}
 	if s.users != nil {
 		a, native, err := s.nativeMailAssignment(context.Background(), userID)
-		if native || err != nil {
-			if err == nil {
-				return []string{a.Address}
-			}
-			return out
+		switch {
+		case err == nil && native:
+			return []string{a.Address}, mailboxReady
+		case errors.Is(err, sso.ErrNativeAdministrator):
+			return out, mailboxAdministrator
+		case errors.Is(err, sso.ErrNativeMailDisabled):
+			s.logger.Error("native mailbox refused for key user IDs", "user_id", userID, "error", err.Error())
+			return out, mailboxUnavailable
+		case errors.Is(err, sso.ErrNativeProvisioning):
+			return out, mailboxPending
+		case err != nil:
+			s.logger.Error("failed to resolve native mailbox for key user IDs", "user_id", userID, "error", err.Error())
+			return out, mailboxUnavailable
+		}
+	}
+	if s.nativeMail && s.users != nil {
+		if u, err := s.users.Get(userID); err == nil && u.Role == users.RoleAdmin {
+			return out, mailboxAdministrator
 		}
 	}
 	if s.multiTenant() {
-		return out
+		return out, mailboxNone
 	}
 	payload, exists, err := mailmsg.ReadIMAPConfigPayload(s.userIMAPConfigPath(userID), s.imapConfigKeyPath)
-	if err != nil || !exists || strings.TrimSpace(payload.Username) == "" {
-		return out
+	if err != nil {
+		s.logger.Error("failed to read imap config for key user IDs", "user_id", userID, "error", err.Error())
+		return out, mailboxUnavailable
+	}
+	if !exists || strings.TrimSpace(payload.Username) == "" {
+		return out, mailboxNone
 	}
 	out = append(out, strings.TrimSpace(payload.Username))
 
-	return s.appendVerifiedAliases(userID, out, sendas.Alias.DomainProven)
+	return s.appendVerifiedAliases(userID, out, sendas.Alias.DomainProven), mailboxReady
+}
+
+func (s *Server) suggestedKeyUserIDs(userID string) []string {
+	ids, _ := s.suggestedKeyUserIDsWhy(userID)
+	return ids
 }
 
 // accountAddresses returns the addresses this account sends as, primary
