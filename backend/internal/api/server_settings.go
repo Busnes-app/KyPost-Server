@@ -224,7 +224,7 @@ func (s *Server) handleLabelPreferences(w http.ResponseWriter, r *http.Request) 
 		// A caller that saved a list has one, whatever it contains — including
 		// an empty one. Without this an account that deliberately cleared every
 		// label would be re-seeded from the house list on the next read.
-		prefs.Seeded = true
+		prefs.Seeded, prefs.DefaultsSeeded = true, true
 		if err := config.UpdateUserSettings(path, func(settings *config.UserSettings) error {
 			settings.Labels = prefs
 			return nil

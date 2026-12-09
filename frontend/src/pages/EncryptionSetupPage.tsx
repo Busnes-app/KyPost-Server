@@ -77,7 +77,7 @@ export function EncryptionSetupPage({ onRefresh }: { onRefresh: () => Promise<vo
           <p>Your key is locked with your password, so a forgotten password means unreadable mail. Download a recovery backup, keep its recovery code somewhere safe, then confirm you saved it to store the server copy. Setup cannot finish without it.</p>
         </li>
         <li>
-          <p className="sec-eyebrow">3. Encrypt all incoming mail {incomingRequired ? "· required by your administrator" : ""}{setup.incomingEnabled ? " · on" : ""}</p>
+          <p className="sec-eyebrow">3. Encrypt all incoming mail {incomingRequired ? (nativeOnly ? "· always on for hosted mailboxes" : "· required by your administrator") : ""}{setup.incomingEnabled ? " · on" : ""}</p>
           <ul>
             <li>Mail is encrypted to your key as soon as it arrives. It&apos;s stored encrypted, and only your devices can read it.</li>
             <li>Senders who don&apos;t use encryption send it to us in plaintext. We encrypt it on arrival; we can&apos;t stop the sending server from seeing it.</li>
