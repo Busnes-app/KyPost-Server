@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -53,10 +54,14 @@ func TestHealthAndStatusReportDatabaseBackend(t *testing.T) {
 			if !strings.Contains(body, `"databaseBackend":"postgres"`) {
 				t.Fatalf("%s: %s", path, body)
 			}
-			for _, secret := range []string{"hunter2-secret", "db.internal.example", "6432", "postgres://"} {
+			for _, secret := range []string{"hunter2-secret", "db.internal.example", "postgres://"} {
 				if strings.Contains(body, secret) {
 					t.Fatalf("%s leaks %q: %s", path, secret, body)
 				}
+			}
+			// The port as a whole number: a byte count such as stateDiskBytes 786432 isn't it.
+			if regexp.MustCompile(`\b6432\b`).MatchString(body) {
+				t.Fatalf("%s leaks the port: %s", path, body)
 			}
 		}
 	})
