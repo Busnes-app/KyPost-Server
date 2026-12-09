@@ -205,6 +205,9 @@ func TestITIPSealedRefusals(t *testing.T) {
 		"bad ics":        {ics: "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nX:" + sealedMarker + "\r\n", status: 422, code: "bad_ics"},
 		"method differs": {mail: func(m *kycalendar.SealedMail) { m.Method = "CANCEL" }, status: 422, code: "bad_ics"},
 		"not attendee":   {mail: func(m *kycalendar.SealedMail) { m.Recipient = "dave@x.test" }, status: 409, code: "bad_recipient"},
+		// The user owns team@example.com, but the sealed object's ORGANIZER is alice: only the
+		// organizer sends a REQUEST.
+		"not organizer": {mail: func(m *kycalendar.SealedMail) { m.From = "team@example.com" }, status: 409, code: "bad_recipient"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSealedFixture(t)
