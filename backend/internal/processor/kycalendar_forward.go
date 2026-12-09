@@ -245,10 +245,24 @@ func (p *Poller) postSealed(ctx context.Context, uc userCtx, key kycalendar.Inbo
 	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
 	status, answer, err := p.itip.client.Post(ctx, "/api/itip/inbound", kycalendar.EventInbound, item.EventID, body)
-	done := err == nil && status < 500 && status != http.StatusTooManyRequests && status != http.StatusConflict
+	done := err == nil && sealedDone(status, kycalendar.Outcome(answer))
 	p.log.Info("kycalendar sealed invitation forwarded", "user_id", uc.id, "event_id", item.EventID,
 		"result", strconv.Itoa(status)+" "+kycalendar.Outcome(answer))
 	return done
+}
+
+// sealedDone reports whether KyCalendar's answer to a sealed inbound post ends it: taken
+// (2xx), no such account (404 no_user), or refused for good on its content (400, 422). A 401
+// (a secret rotation), 403, any other 404 (a proxy, a deploy), 409 stale_key, 429 and 5xx hold
+// it, and at the retention end the recipient is told.
+func sealedDone(status int, code string) bool {
+	switch {
+	case status >= 200 && status < 300:
+		return true
+	case status == http.StatusNotFound:
+		return code == "no_user"
+	}
+	return status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
 }
 
 func (p *Poller) deferred(uc userCtx) kycalendar.Deferred {

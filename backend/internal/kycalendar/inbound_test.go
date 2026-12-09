@@ -179,14 +179,23 @@ func TestDeferredFull(t *testing.T) {
 	if err := d.Hold(DeferredItem{EventID: "one-more", From: "a@fresh.example", ICS: []byte("x")}, now, false); !errors.Is(err, ErrDeferFull) {
 		t.Fatal("over the item cap", err)
 	}
+	// The byte cap across domains: 1 MiB objects from distinct domains, each under its own
+	// domain's share, still stop at 8 MiB stored.
 	d2, _ := newTestDeferred(t)
-	big := bytes.Repeat([]byte("x"), maxDeferredBytes/2)
-	if err := d2.Hold(DeferredItem{EventID: "a", From: "a@one.example", ICS: big}, now, false); err != nil {
-		t.Fatal(err)
+	big := bytes.Repeat([]byte("x"), 1<<20)
+	for n := range 8 {
+		err := d2.Hold(DeferredItem{EventID: "b" + strconv.Itoa(n), From: "a@d" + strconv.Itoa(n) + ".example", ICS: big}, now, false)
+		if errors.Is(err, ErrDeferFull) {
+			if n < 4 {
+				t.Fatal("refused before the byte cap", n)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := d2.Hold(DeferredItem{EventID: "b", From: "b@two.example", ICS: big}, now, false); !errors.Is(err, ErrDeferFull) {
-		t.Fatal("over the byte cap", err)
-	}
+	t.Fatal("over the byte cap")
 }
 
 func TestDeferredDomainCap(t *testing.T) {
@@ -286,5 +295,64 @@ func TestDeferredInTableMode(t *testing.T) {
 	}
 	if _, live, err := d.Pending(now.Add(time.Second)); err != nil || len(live) != 1 || string(live[0].ICS) != inboundICS {
 		t.Fatal("tick found nothing held", live, err)
+	}
+}
+
+// One sender domain's share is bounded by size too: a few large invitations can't fill the
+// 8 MiB queue for everyone else.
+func TestDeferredDomainByteCap(t *testing.T) {
+	d, _ := newTestDeferred(t)
+	now := time.Unix(1_800_000_000, 0)
+	big := bytes.Repeat([]byte("x"), 1<<20)
+	var refused bool
+	for n := range 8 {
+		err := d.Hold(DeferredItem{EventID: "big-" + strconv.Itoa(n), From: "a@one.example", ICS: big}, now, false)
+		if errors.Is(err, ErrDeferFull) {
+			refused = true
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !refused {
+		t.Fatal("one domain held 8 MiB")
+	}
+	if err := d.Hold(DeferredItem{EventID: "other", From: "b@two.example", ICS: big}, now, false); err != nil {
+		t.Fatal("another domain refused", err)
+	}
+}
+
+// A queue that empties is removed, and a tick with nothing to change writes nothing.
+func TestDeferredWritesOnlyChanges(t *testing.T) {
+	d, dir := newTestDeferred(t)
+	path := filepath.Join(dir, "kycalendar-deferred.json")
+	now := time.Unix(1_800_000_000, 0)
+	if err := d.Hold(DeferredItem{EventID: "ev-1", From: "a@b.example", ICS: []byte("x")}, now, false); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if _, _, err := d.Pending(now.Add(time.Minute)); err != nil { // not due: nothing to change
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(path); err != nil || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("an idle tick rewrote the queue", err)
+	}
+	if err := d.Done("ev-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("an empty queue kept its file", err)
+	}
+}
+
+func TestSkeletonAcceptsBareLF(t *testing.T) {
+	lf := strings.ReplaceAll(inboundICS, "\r\n", "\n")
+	if got, want := string(Skeleton([]byte(lf))), string(Skeleton([]byte(inboundICS))); got != want || got == "" {
+		t.Fatalf("LF skeleton:\n%s\nwant:\n%s", got, want)
 	}
 }

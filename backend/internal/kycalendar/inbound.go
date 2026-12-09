@@ -85,7 +85,10 @@ func Skeleton(ics []byte) []byte {
 	var out strings.Builder
 	var stack []string // components open; "" marks a dropped one
 	kept := func() bool { return len(stack) > 0 && stack[len(stack)-1] != "" }
-	for _, line := range strings.Split(strings.ReplaceAll(strings.ReplaceAll(string(ics), "\r\n ", ""), "\r\n\t", ""), "\r\n") {
+	// mailmsg.ParseITIP already joins lines with CRLF; bare LF is accepted too, so a
+	// different caller can't turn the whole object into one dropped line.
+	text := strings.ReplaceAll(string(ics), "\r\n", "\n")
+	for _, line := range strings.Split(strings.ReplaceAll(strings.ReplaceAll(text, "\n ", ""), "\n\t", ""), "\n") {
 		name, params, value, ok := splitLine(line)
 		if !ok {
 			continue
@@ -160,8 +163,10 @@ const (
 	DeferCheckEvery  = 15 * time.Minute
 	maxDeferredItems = 200
 	maxDeferredBytes = 8 << 20
-	// maxDeferredPerDomain keeps one sending domain from filling a user's queue.
-	maxDeferredPerDomain = 20
+	// maxDeferredPerDomain and maxDeferredDomainBytes keep one sending domain from filling
+	// a user's queue, by count or by size.
+	maxDeferredPerDomain   = 20
+	maxDeferredDomainBytes = maxDeferredBytes / 4
 	// fullNoticeEvery is how often a full queue may tell the recipient.
 	fullNoticeEvery = 24 * time.Hour
 )
@@ -214,7 +219,9 @@ func (d Deferred) key() ([]byte, error) {
 	return hkdf.Key(sha256.New, master, nil, "kypost/kycalendar-deferred/v1\x00"+d.userID, 32)
 }
 
-func (d Deferred) update(fn func(*deferredFile) error) error {
+// update applies fn under the document lock and writes only when fn reports a change; a
+// queue left empty is removed, so a tick with nothing held reads and writes nothing.
+func (d Deferred) update(fn func(*deferredFile) (bool, error)) error {
 	doc := vol.OpenDocument(d.path)
 	if err := doc.Mkdir(0o700); err != nil {
 		return err
@@ -222,7 +229,8 @@ func (d Deferred) update(fn func(*deferredFile) error) error {
 	return doc.Update(func() error {
 		var f deferredFile
 		raw, err := doc.Read()
-		if err == nil {
+		exists := err == nil
+		if exists {
 			err = json.Unmarshal(raw, &f)
 		} else if errors.Is(err, os.ErrNotExist) {
 			err = nil
@@ -230,8 +238,18 @@ func (d Deferred) update(fn func(*deferredFile) error) error {
 		if err != nil {
 			return err
 		}
-		if err := fn(&f); err != nil {
+		changed, err := fn(&f)
+		if err != nil || !changed {
 			return err
+		}
+		if len(f.Items) == 0 {
+			if !exists {
+				return nil
+			}
+			if err := doc.Remove(); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			return nil
 		}
 		if raw, err = json.Marshal(f); err != nil {
 			return err
@@ -245,9 +263,10 @@ func (d Deferred) Done(eventIDs ...string) error {
 	if len(eventIDs) == 0 {
 		return nil
 	}
-	return d.update(func(f *deferredFile) error {
+	return d.update(func(f *deferredFile) (bool, error) {
+		n := len(f.Items)
 		f.Items = slices.DeleteFunc(f.Items, func(i DeferredItem) bool { return slices.Contains(eventIDs, i.EventID) })
-		return nil
+		return len(f.Items) != n, nil
 	})
 }
 
@@ -265,11 +284,11 @@ func (d Deferred) absent() (bool, error) {
 // most once per fullNoticeEvery, and records it.
 func (d Deferred) ClaimFullNotice(now time.Time) (bool, error) {
 	claimed := false
-	err := d.update(func(f *deferredFile) error {
-		if now.Unix()-f.FullNoticed >= int64(fullNoticeEvery/time.Second) {
+	err := d.update(func(f *deferredFile) (bool, error) {
+		if len(f.Items) > 0 && now.Unix()-f.FullNoticed >= int64(fullNoticeEvery/time.Second) {
 			f.FullNoticed, claimed = now.Unix(), true
 		}
-		return nil
+		return claimed, nil
 	})
 	return claimed && err == nil, err
 }
@@ -333,26 +352,29 @@ func (d Deferred) Hold(item DeferredItem, now time.Time, due bool) error {
 		item.At, item.Expires = now.Unix(), now.Add(DeferRetention).Unix()
 	}
 	item.ICS = nil
-	return d.update(func(f *deferredFile) error {
-		f.Due = f.Due || due
-		if f.Checked == 0 {
-			f.Checked = now.Unix() // the first hold follows an inbox-key ask
-		}
+	return d.update(func(f *deferredFile) (bool, error) {
 		if slices.ContainsFunc(f.Items, func(i DeferredItem) bool { return i.EventID == item.EventID }) {
-			return nil
+			changed := due && !f.Due
+			f.Due = f.Due || due
+			return changed, nil
 		}
-		size, domain, fromDomain := len(item.Sealed), senderDomain(item.From), 0
+		size, domain, fromDomain, domainSize := len(item.Sealed), senderDomain(item.From), 0, len(item.Sealed)
 		for _, i := range f.Items {
 			size += len(i.Sealed)
 			if senderDomain(i.From) == domain {
 				fromDomain++
+				domainSize += len(i.Sealed)
 			}
 		}
-		if len(f.Items) >= maxDeferredItems || size > maxDeferredBytes || fromDomain >= maxDeferredPerDomain {
-			return ErrDeferFull
+		if len(f.Items) >= maxDeferredItems || size > maxDeferredBytes || fromDomain >= maxDeferredPerDomain || domainSize > maxDeferredDomainBytes {
+			return false, ErrDeferFull
+		}
+		f.Due = f.Due || due
+		if f.Checked == 0 {
+			f.Checked = now.Unix() // the first hold follows an inbox-key ask
 		}
 		f.Items = append(f.Items, item)
-		return nil
+		return true, nil
 	})
 }
 
@@ -361,10 +383,11 @@ func (d Deferred) MarkDue() (held bool, err error) {
 	if none, err := d.absent(); none || err != nil {
 		return false, err
 	}
-	err = d.update(func(f *deferredFile) error {
+	err = d.update(func(f *deferredFile) (bool, error) {
 		held = len(f.Items) > 0
+		changed := held && !f.Due
 		f.Due = f.Due || held
-		return nil
+		return changed, nil
 	})
 	return held, err
 }
@@ -381,7 +404,7 @@ func (d Deferred) Pending(now time.Time) (expired, live []DeferredItem, err erro
 	if err != nil {
 		return nil, nil, err
 	}
-	err = d.update(func(f *deferredFile) error {
+	err = d.update(func(f *deferredFile) (bool, error) {
 		check := f.Due || now.Unix()-f.Checked >= int64(DeferCheckEvery/time.Second)
 		for _, i := range f.Items {
 			switch {
@@ -393,8 +416,9 @@ func (d Deferred) Pending(now time.Time) (expired, live []DeferredItem, err erro
 		}
 		if check && len(live) > 0 {
 			f.Due, f.Checked = false, now.Unix()
+			return true, nil
 		}
-		return nil
+		return false, nil
 	})
 	if err != nil {
 		return nil, nil, err

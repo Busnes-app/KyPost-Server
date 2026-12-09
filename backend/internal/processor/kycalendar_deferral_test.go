@@ -397,3 +397,33 @@ func TestInboundExpiryNoticeRetried(t *testing.T) {
 		t.Fatal("notice not retried", held, err, len(f.appended))
 	}
 }
+
+func TestSealedDone(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+		done   bool
+	}{
+		{200, "applied", true}, {202, "", true}, {404, "no_user", true}, {422, "bad_itip", true}, {400, "bad_body", true},
+		{401, "bad_signature", false}, {403, "", false}, {404, "", false}, {409, "stale_key", false}, {429, "rate_limited", false}, {503, "", false},
+	} {
+		if got := sealedDone(tc.status, tc.code); got != tc.done {
+			t.Errorf("sealedDone(%d, %q) = %v", tc.status, tc.code, got)
+		}
+	}
+}
+
+// A 401 (say, during a pair-secret rotation) keeps a held invitation for a later tick.
+func TestInboundHeldThroughBadSignature(t *testing.T) {
+	f := newDeferFixture(t)
+	d := f.p.deferred(f.uc)
+	if err := d.Hold(kycalendar.DeferredItem{EventID: "ev-1", From: "alice@example.com", Method: "REQUEST", ICS: []byte(deferICS)}, time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	f.enrolled = true
+	f.fake.onPost = func() int { return http.StatusUnauthorized }
+	f.p.processDeferred(t.Context(), f.uc)
+	if held, err := d.MarkDue(); !held || err != nil {
+		t.Fatal("a 401 dropped the held invitation", held, err)
+	}
+}
