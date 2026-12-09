@@ -843,6 +843,18 @@ func (s NativeOutbound) FileSent(ctx context.Context, mailboxID, id string) erro
 	_, err = box.FileOutboundSent(ctx, key, id)
 	return err
 }
+
+// Expire ends and compacts an expired job (mailbox.Store.ExpireOutbound); done reports the
+// job is compacted or gone.
+func (s NativeOutbound) Expire(ctx context.Context, mailboxID, id string, now time.Time) (bool, error) {
+	box, key, err := s.openStorage(mailboxID)
+	if err != nil {
+		return false, err
+	}
+	defer box.Close()
+	return box.ExpireOutbound(ctx, key, id, now)
+}
+
 func (s NativeOutbound) Quarantine(ctx context.Context, mailboxID, id string, sequence int) error {
 	box, _, err := s.openStorage(mailboxID)
 	if err != nil {
