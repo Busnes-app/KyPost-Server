@@ -79,7 +79,7 @@ func (s *Server) handleITIPSend(w http.ResponseWriter, r *http.Request) {
 		writeITIP(w, http.StatusUnauthorized, "bad_signature", "Bad signature")
 		return
 	}
-	if f := s.sendITIP(r.Context(), ev.ID, body); f != nil {
+	if f := s.sendITIP(r.Context(), ev.ID, body, nil); f != nil {
 		if !f.keep {
 			s.kycal.Forget(ev.ID)
 		}
@@ -100,7 +100,10 @@ func refuse(status int, code, msg string) *itipRefusal {
 
 var errUnavailable = refuse(http.StatusServiceUnavailable, "unavailable", "storage unavailable; retry later")
 
-func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *itipRefusal {
+// sendITIP sends KyCalendar's iTIP object, or with sealed set, the object sealed opens to
+// (sealed send, docs/calendar-sealed-send.md): then no Sent copy is filed, the native job
+// expires with the payload, and the message ID is claimed once.
+func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, sealed *sealedITIP) *itipRefusal {
 	var req struct {
 		Sub        string   `json:"sub"`
 		Issuer     string   `json:"issuer"`
@@ -109,7 +112,10 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 		Method     string   `json:"method"`
 		ICS        string   `json:"ics"`
 	}
-	if json.Unmarshal(body, &req) != nil || req.Sub == "" || req.Issuer == "" || req.From == "" || req.ICS == "" ||
+	if sealed != nil {
+		req.Sub, req.Issuer, req.From, req.Method = sealed.sub, sealed.issuer, sealed.mail.From, sealed.mail.Method
+		req.Recipients = []string{sealed.mail.Recipient}
+	} else if json.Unmarshal(body, &req) != nil || req.Sub == "" || req.Issuer == "" || req.From == "" || req.ICS == "" ||
 		len(req.Recipients) == 0 || len(req.Recipients) > maxRecipientsPerSend {
 		return refuse(http.StatusBadRequest, "bad_body", "malformed request or missing fields")
 	}
@@ -162,7 +168,13 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 		if f != nil {
 			return f
 		}
+		if sealed != nil {
+			sealed.mailbox = mailboxID
+		}
 		deliver = func(wire, sent []byte) *itipRefusal {
+			if sealed != nil {
+				return s.sendNativeITIPJob(ctx, "kycalendar", u, mailboxID, sealed.job, sealed.mail.Expires, envelopeFrom, recipients, wire, nil)
+			}
 			return s.sendNativeITIP(ctx, "kycalendar", u, mailboxID, envelopeFrom, recipients, wire, sent)
 		}
 	default:
@@ -192,6 +204,9 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 				f.keep = errors.Is(err, mailmsg.ErrSMTPAcceptanceUncertain)
 				return f
 			}
+			if sealed != nil {
+				return nil // a sealed send keeps nothing, not even Sent
+			}
 			if mailClient, err := s.userMailClient(u.ID); err == nil {
 				if err := mailClient.SaveSent(ctx, imapadapter.DraftMessage{To: recipients, Raw: sent}); err != nil {
 					s.logger.Error("kycalendar send not saved to Sent", "event_id", eventID)
@@ -201,6 +216,13 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 		}
 	}
 
+	if sealed != nil {
+		plain, err := s.sealedKeys.Open(sealed.mail, sealed.payload, sealed.now)
+		if err != nil {
+			return refuse(http.StatusUnprocessableEntity, "bad_seal", "the payload does not open")
+		}
+		req.ICS = string(plain)
+	}
 	it, ics, err := mailmsg.ParseITIP(req.ICS, req.Method)
 	if err != nil {
 		return refuse(http.StatusUnprocessableEntity, "bad_ics", err.Error())
@@ -237,6 +259,11 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte) *iti
 		}
 	}
 
+	if sealed != nil {
+		if f := s.admitSealed(ctx, u, recipients, sealed); f != nil {
+			return f
+		}
+	}
 	// Keyed by the event ID, so a retry of a lost answer is charged once.
 	wait, err := s.chargeSend(ctx, "kycalendar:"+u.ID+":"+eventID, u.ID, recipients, time.Now(), true)
 	switch {
@@ -306,6 +333,16 @@ func (s *Server) nativeITIPMailbox(ctx context.Context, userID string, primary s
 // delivery failed for good. Otherwise a retry of the same event would queue a
 // second copy.
 func (s *Server) sendNativeITIP(ctx context.Context, feature string, u users.User, mailboxID, from string, recipients []string, wire, sent []byte) *itipRefusal {
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return errUnavailable
+	}
+	return s.sendNativeITIPJob(ctx, feature, u, mailboxID, id, 0, from, recipients, wire, sent)
+}
+
+// sendNativeITIPJob is sendNativeITIP under a chosen job ID, with an expiry (0 for none)
+// after which the outbox never sends the job and ExpireOutbound compacts it.
+func (s *Server) sendNativeITIPJob(ctx context.Context, feature string, u users.User, mailboxID, id string, expiresAt int64, from string, recipients []string, wire, sent []byte) *itipRefusal {
 	raw, err := mailmsg.NormalizeSMTPMessage(wire)
 	if err != nil {
 		if feature != "kycalendar" {
@@ -313,12 +350,8 @@ func (s *Server) sendNativeITIP(ctx context.Context, feature string, u users.Use
 		}
 		return refuse(http.StatusUnprocessableEntity, "bad_ics", "the invitation cannot be sent as mail")
 	}
-	id, err := fsutil.NewUUIDv4()
-	if err != nil {
-		return errUnavailable
-	}
 	job := mailbox.OutboundJob{From: from, Deliveries: []mailbox.OutboundDelivery{{Recipients: recipients, Raw: raw}}, Sent: sent,
-		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision}
+		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, ExpiresAt: expiresAt}
 	if u.PGPKeyring != nil {
 		job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 	}

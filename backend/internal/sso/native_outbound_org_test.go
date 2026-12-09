@@ -79,6 +79,16 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 	if err = sender.Queue(ctx, u.ID, id, job); err != nil {
 		t.Fatal(err)
 	}
+	// A sealed calendar send (docs/calendar-sealed-send.md): its job expires with the payload.
+	sealedJob := heldJob(u)
+	sealedJob.ExpiresAt = time.Now().Add(time.Hour).Unix()
+	sealedID, err := fsutil.NewUUIDv4()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = sender.Queue(ctx, u.ID, sealedID, sealedJob); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cache.Exec(`DELETE FROM orgs`); err != nil {
 		t.Fatal(err)
 	}
@@ -114,6 +124,26 @@ func TestNativeOutboundHoldsANotServedOrg(t *testing.T) {
 			t.Fatalf("%s: Recover %v; a held job is not an error", status, err)
 		}
 		queued(status)
+	}
+	// Paused delivery doesn't keep a sealed send past its expiry: the sweep's Expire ends and
+	// compacts the held job, so nothing readable stays while the org is suspended.
+	if _, err := sender.Submit(ctx, u.ID, sealedID, 0); !errors.Is(err, ErrNativeOutboundHeld) {
+		t.Fatalf("sealed job: Submit %v, want held", err)
+	}
+	if done, err := sender.Expire(ctx, u.ID, sealedID, time.Unix(sealedJob.ExpiresAt, 0)); !done || err != nil {
+		t.Fatalf("held sealed job not expired: %v %v", done, err)
+	}
+	if statuses, _, err := sender.Status(ctx, u.ID, sealedID); err != nil || len(statuses) != 1 || statuses[0].State != "failed" {
+		t.Fatalf("held sealed job after expiry: %+v %v", statuses, err)
+	}
+	box, key, err := sender.openStorage(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, _, _, err := box.ReadOutbound(ctx, key, sealedID)
+	box.Close()
+	if err != nil || expired.Deliveries[0].Raw != nil || expired.Deliveries[0].Recipients != nil {
+		t.Fatalf("expired sealed job still readable: %+v %v", expired, err)
 	}
 	// Resumed: the job is claimed again (the closed port then refuses it).
 	apply("active", 3)
