@@ -82,6 +82,7 @@ var orgAdmitExempt = map[string]string{
 	"rescanSubscriberIndex":         orgExemptWorker,
 	"resyncOOOCalendars":            orgExemptWorker,
 	"StartNativeProvisioning":       orgExemptWorker + " (the ledger's subjects)",
+	"repairPass":                    orgExemptWorker + " (the ledger's subjects; moved out of StartNativeProvisioning)",
 	"deactivateAndRevoke":           "revokes the account a signed, org-checked directory event (bindDirectoryOrg) deactivates",
 	// Peers.
 	"handleHRMailbox": "answers 404 in multi mode before any lookup (K6)",

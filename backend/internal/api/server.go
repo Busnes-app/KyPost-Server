@@ -355,6 +355,10 @@ type Server struct {
 
 	// releaseFloorLogged names subjects whose floor refusal was already logged.
 	releaseFloorLogged sync.Map
+	// provisionKick wakes the provisioning worker; inlineProvision and inlineProvisionRate bound provisioning done inside a directory event.
+	provisionKick       chan struct{}
+	inlineProvision     chan struct{}
+	inlineProvisionRate *keyedLimiter
 
 	linuxClientMu     sync.Mutex
 	linuxClientStatus linuxClientStatus
@@ -501,6 +505,9 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 	}
 
 	s := &Server{
+		provisionKick:            make(chan struct{}, 1),
+		inlineProvision:          make(chan struct{}, inlineProvisionSlots),
+		inlineProvisionRate:      newKeyedLimiter(inlineProvisionBurst, 1),
 		cfg:                      cfg,
 		onConfigUpdated:          onConfigUpdated,
 		logger:                   logger,

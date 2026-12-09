@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -146,33 +147,96 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	full := true
 	for {
 		settings := s.ssoStore.Load()
-		if sso.RequireNativeRestoreReleased(s.stateDir) == nil {
+		if full && sso.RequireNativeRestoreReleased(s.stateDir) == nil {
 			if err := s.ssoLifecycle.ReconcileNativeAddresses(ctx); err != nil {
 				s.logger.Error("native address reconcile pending", "error", err.Error())
 			}
 			s.sweepMaskedAddresses(ctx)
 		}
 		if settings.Enabled {
-			subjects, err := s.ssoLifecycle.NativeDirectoryRepairSubjects(ctx, settings.IssuerURL, s.users)
-			if err != nil {
-				s.logger.Error("native directory repair unavailable", "error", err.Error())
-			} else {
-				for _, subject := range subjects {
-					if ctx.Err() != nil {
-						return
-					}
-					if err := s.reconcileNativeSubject(ctx, settings.IssuerURL, subject); err != nil {
-						s.logger.Error("native mailbox repair pending", "error", err.Error())
-					}
-				}
-			}
+			s.repairPass(ctx, settings.IssuerURL)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			full = true
+		case <-s.provisionKick:
+			full = false
 		}
 	}
 }
+
+// repairPass reconciles every subject with unfinished work, repairWorkers at a time, so a
+// burst of directory events is drained in one pass instead of one subject at a time.
+func (s *Server) repairPass(ctx context.Context, issuer string) {
+	subjects, err := s.ssoLifecycle.NativeDirectoryRepairSubjects(ctx, issuer, s.users)
+	if err != nil {
+		s.logger.Error("native directory repair unavailable", "error", err.Error())
+		return
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, repairWorkers)
+	for _, subject := range subjects {
+		if ctx.Err() != nil {
+			break
+		}
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := s.reconcileNativeSubject(ctx, issuer, subject); err != nil {
+				s.logger.Error("native mailbox repair pending", "error", err.Error())
+			}
+		})
+	}
+	wg.Wait()
+}
+
+const repairWorkers = 4
+
+// kickProvisioning asks the sweepers' provisioning worker, if this replica runs it, to pass now.
+// Any other replica's worker finds the work at its next minute.
+func (s *Server) kickProvisioning() {
+	select {
+	case s.provisionKick <- struct{}{}:
+	default:
+	}
+}
+
+// Inline provisioning during a directory event: a few at a time, each bounded, so a burst
+// of events is acknowledged at the rate it arrives and the worker drains the backlog.
+const (
+	inlineProvisionSlots = 4
+	inlineProvisionBurst = 16 // then one a second
+)
+
+var inlineProvisionBudget = time.Second
+
+// provisionInline reconciles subject within the event's request when a slot is free and the
+// budget allows. Otherwise the worker owns it and the answer is "pending".
+func (s *Server) provisionInline(ctx context.Context, reconcile func(context.Context, string, string) error, issuer, subject string) error {
+	// Past a few a second, events are a burst: acknowledge them at once, provision later.
+	if ok, _ := s.inlineProvisionRate.allow("inline"); !ok {
+		s.kickProvisioning()
+		return errProvisioningDeferred
+	}
+	select {
+	case s.inlineProvision <- struct{}{}:
+		defer func() { <-s.inlineProvision }()
+	default:
+		s.kickProvisioning()
+		return errProvisioningDeferred
+	}
+	ctx, cancel := context.WithTimeout(ctx, inlineProvisionBudget)
+	defer cancel()
+	err := reconcile(ctx, issuer, subject)
+	if err != nil {
+		s.kickProvisioning()
+	}
+	return err
+}
+
+var errProvisioningDeferred = errors.New("native mailbox provisioning deferred to the worker")
