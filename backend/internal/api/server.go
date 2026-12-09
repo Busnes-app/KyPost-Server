@@ -355,6 +355,8 @@ type Server struct {
 
 	// releaseFloorLogged names subjects whose floor refusal was already logged.
 	releaseFloorLogged sync.Map
+	// maskedIdle is when each account was last seen without masked addresses.
+	maskedIdle sync.Map
 
 	linuxClientMu     sync.Mutex
 	linuxClientStatus linuxClientStatus

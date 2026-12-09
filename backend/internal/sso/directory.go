@@ -318,22 +318,17 @@ func (s *LifecycleStore) Directory(issuer, subject string) (st DirectoryState, o
 // access; every returned subject still needs fresh reconciliation. Nothing is
 // retained across passes, and discovery never replays access over local revocation.
 func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issuer string, accounts *users.Store) ([]string, error) {
-	ctx, release, err := s.LockDirectoryContext(ctx)
+	// The fence covers the snapshot only: the account reads below are not authority, and
+	// holding the directory fence across them stalls every sign-in behind a large cell.
+	f, assignments, err := s.repairSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
-	var f lifecycleFile
-	var assignments nativeAssignments
-	err = s.authority().View(ctx, func(r authorityReader) error {
-		if f, err = r.Lifecycle(); err != nil {
-			return err
-		}
-		assignments, _, err = r.Snapshot()
-		return err
-	})
-	if err != nil {
-		return nil, err
+	// A failed read leaves every subject as work for the normal path, as a failed lookup did.
+	linked, _ := readLinkedAccounts(accounts, issuer)
+	bySub := make(map[string]users.User, len(linked))
+	for _, u := range linked {
+		bySub[u.SSOSub] = u
 	}
 	var subjects []string
 	for key, d := range f.Directory {
@@ -343,8 +338,9 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 		if d.Resource == nil || key != directoryKey(issuer, d.Resource.ID) {
 			continue
 		}
-		u, lookupErr := accounts.GetBySSOSubIssuer(issuer, d.Resource.ID)
-		if lookupErr == nil {
+		// An account missing here, or one another issuer's mailbox owns, is work for the
+		// normal path, as a failed lookup was.
+		if u, found := bySub[d.Resource.ID]; found && (u.NativeMailboxSource == "" || u.NativeMailboxIssuer == issuer) {
 			if u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
 				continue // Existing external/admin accounts never migrate through repair.
 			}
@@ -359,4 +355,24 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 		subjects = append(subjects, d.Resource.ID)
 	}
 	return subjects, nil
+}
+
+// readLinkedAccounts is the account read of repair discovery, a seam for the test that it
+// runs without the directory fence.
+var readLinkedAccounts = func(a *users.Store, issuer string) ([]users.User, error) { return a.ListBySSOIssuer(issuer) }
+
+func (s *LifecycleStore) repairSnapshot(ctx context.Context) (f lifecycleFile, assignments nativeAssignments, err error) {
+	ctx, release, err := s.LockDirectoryContext(ctx)
+	if err != nil {
+		return f, assignments, err
+	}
+	defer release()
+	err = s.authority().View(ctx, func(r authorityReader) error {
+		if f, err = r.Lifecycle(); err != nil {
+			return err
+		}
+		assignments, _, err = r.Snapshot()
+		return err
+	})
+	return f, assignments, err
 }

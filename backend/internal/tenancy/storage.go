@@ -90,6 +90,44 @@ ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING seq, used_
 	return seq, g, err
 }
 
+// NextStorageSeqs is NextStorageSeq for many orgs in one statement, in orgs' order. orgs
+// must be distinct.
+func NextStorageSeqs(ctx context.Context, db *sql.DB, orgs []string) ([]int64, []Grant, error) {
+	if len(orgs) == 0 {
+		return nil, nil, nil
+	}
+	args := make([]any, len(orgs))
+	for i, o := range orgs {
+		args[i] = o
+	}
+	rows, err := db.QueryContext(ctx, `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES `+strings.TrimSuffix(strings.Repeat("(?, 1, 0, 0, 0),", len(orgs)), ",")+`
+ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING org_id, seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, grant_revision`, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	at := make(map[string]int, len(orgs))
+	for i, o := range orgs {
+		at[o] = i
+	}
+	seqs, grants := make([]int64, len(orgs)), make([]Grant, len(orgs))
+	for rows.Next() {
+		var org string
+		var seq, expires int64
+		var g Grant
+		if err := rows.Scan(&org, &seq, &g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.Revision); err != nil {
+			return nil, nil, err
+		}
+		i, ok := at[org]
+		if !ok {
+			return nil, nil, errors.New("tenancy: unexpected org in sequence draw")
+		}
+		g.Expires = time.Unix(expires, 0)
+		seqs[i], grants[i] = seq, g
+	}
+	return seqs, grants, rows.Err()
+}
+
 // SetGrant preserves reservations since g.Admitted (the pre-scan watermark). See the
 // report-overlap bound in the tenancy design; failed writes stay charged until a report.
 // SetGrant records the answer to report seq: the grant and the pool. A newer report
@@ -97,6 +135,37 @@ ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING seq, used_
 // answer with the org back within its pool ends the overrun, so the next one gets a
 // fresh grace window.
 func SetGrant(ctx context.Context, db *sql.DB, org string, seq int64, g Grant) error {
+	return setGrant(ctx, db, org, seq, g)
+}
+
+// GrantWrite is one org's answer to a report, for SetGrants.
+type GrantWrite struct {
+	Org   string
+	Seq   int64
+	Grant Grant
+}
+
+// SetGrants records many answers in one transaction, each as SetGrant does.
+func SetGrants(ctx context.Context, db *sql.DB, writes []GrantWrite) error {
+	if len(writes) == 0 {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, w := range writes {
+		if err := setGrant(ctx, tx, w.Org, w.Seq, w.Grant); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func setGrant(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, org string, seq int64, g Grant) error {
 	within := 0
 	if g.OverSince.IsZero() && g.OrgUsed <= g.PoolBytes {
 		within = 1
@@ -279,13 +348,14 @@ type StorageReportOrg struct {
 	ID       string
 	UserIDs  []string
 	Admitted int64
+	Expires  int64 // the org's grant expiry, unix seconds; 0 when it has none
 }
 
 // StorageReportOrgs reads the membership and watermark in the same snapshot.
 // Writes that reserve bytes after this read must remain charged by SetGrant,
 // even when their account was only bound after the snapshot.
 func StorageReportOrgs(ctx context.Context, db *sql.DB, staff string) ([]StorageReportOrg, error) {
-	rows, err := db.QueryContext(ctx, `SELECT o.id, u.user_id, COALESCE(g.admitted_bytes, 0)
+	rows, err := db.QueryContext(ctx, `SELECT o.id, u.user_id, COALESCE(g.admitted_bytes, 0), COALESCE(g.expires_at, 0)
 FROM orgs o LEFT JOIN user_orgs u ON u.org_id = o.id LEFT JOIN org_storage g ON g.org_id = o.id
 WHERE o.status <> 'deleted' AND o.id <> ? ORDER BY o.id, u.user_id`, staff)
 	if err != nil {
@@ -296,7 +366,7 @@ WHERE o.status <> 'deleted' AND o.id <> ? ORDER BY o.id, u.user_id`, staff)
 	for rows.Next() {
 		var org StorageReportOrg
 		var user sql.NullString
-		if err := rows.Scan(&org.ID, &user, &org.Admitted); err != nil {
+		if err := rows.Scan(&org.ID, &user, &org.Admitted, &org.Expires); err != nil {
 			return nil, err
 		}
 		if len(orgs) == 0 || orgs[len(orgs)-1].ID != org.ID {

@@ -680,3 +680,35 @@ func TestStaleOverrunProbeCannotUndoRecovery(t *testing.T) {
 		}
 	}
 }
+
+// The batch draw and write give each org what NextStorageSeq and SetGrant give it alone.
+func TestStorageBatchMatchesSingleOrg(t *testing.T) {
+	ctx := context.Background()
+	db := openCache(t).DB
+	s1, _, err := NextStorageSeq(ctx, db, orgOne) // orgOne already has a row; orgTwo does not
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqs, lasts, err := NextStorageSeqs(ctx, db, []string{orgTwo, orgOne})
+	if err != nil || len(seqs) != 2 || seqs[0] != 1 || seqs[1] != s1+1 || len(lasts) != 2 {
+		t.Fatalf("seqs %v %v", seqs, err)
+	}
+	again, _, err := NextStorageSeqs(ctx, db, []string{orgOne})
+	if err != nil || again[0] != s1+2 {
+		t.Fatalf("a second draw reused a sequence: %v %v", again, err)
+	}
+	exp := time.Now().Add(time.Hour)
+	err = SetGrants(ctx, db, []GrantWrite{
+		{Org: orgTwo, Seq: seqs[0], Grant: Grant{Used: 5, Ceiling: 100, Expires: exp, PoolBytes: 1000}},
+		{Org: orgOne, Seq: seqs[1], Grant: Grant{Used: 7, Ceiling: 200, Expires: exp, PoolBytes: 1000}}, // stale: seq s1+2 was drawn since
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := StorageGrant(ctx, db, orgTwo); g.Ceiling != 100 || g.Used != 5 {
+		t.Fatalf("org two: %+v", g)
+	}
+	if g, _ := StorageGrant(ctx, db, orgOne); g.Ceiling == 200 {
+		t.Fatalf("a stale answer overwrote the newer draw: %+v", g)
+	}
+}
