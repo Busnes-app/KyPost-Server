@@ -461,7 +461,7 @@ var PurgeCoverage = map[string]string{
 	"carddav-auth.json": "directories", "carddav-client.json": "directories", "contacts.json": "directories",
 	"groups.json": "directories", "rules.json": "directories", "send_as_aliases.json": "directories",
 	"pgp-discovery.json": "directories", "pgp-discovery-suppressions.json": "directories",
-	"kycalendar-invitations.json": "directories", "kycalendar-flags.json": "directories",
+	"kycalendar-invitations.json": "directories", "kycalendar-flags.json": "directories", "kycalendar-deferred.json": "directories",
 	"incoming-encryption.json": "directories", "mailcache.json": "directories", "native-mailbox.json": "directories",
 	"outbox-idle": "directories", "mailbox.db": "directories", "pickup": "pickup",
 	// An upload lives only while its job runs; the purge cancels the job, whose own exit

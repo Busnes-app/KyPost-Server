@@ -782,6 +782,7 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/sync/webhook", withTokenAuth(s.handleSyncWebhook))
 	mux.HandleFunc("POST /api/sync/hr-mailbox", withTokenAuth(s.handleHRMailbox))
 	mux.HandleFunc("POST /api/calendar/itip/send", withPublicRoute(s.handleITIPSend))
+	mux.HandleFunc("POST /api/calendar/enrolled", withPublicRoute(s.handleCalendarEnrolled))
 	mux.HandleFunc("POST /api/calendar/itip/sealed", withPublicRoute(s.handleITIPSealed))
 	mux.HandleFunc("POST /api/calendar/rsvp", s.withMailAuth(s.withMailbox(s.handleCalendarRSVP)))
 	mux.HandleFunc("POST /api/calendar/tasks/state", withPublicRoute(s.handleTaskState))
