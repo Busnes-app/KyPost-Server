@@ -105,10 +105,19 @@ Checks run in this order:
 | 503 | `unavailable`, `smtp_failed` | Retry. |
 | 202 | `sent` (as `outcome`) | Delivered, or accepted into KyPost's outbox, which finishes it. |
 
-**KyCalendar deletes the payload** on `202`, on either `duplicate`, on `410`, and on every other
-4xx except `429` and `403 send_paused`. It keeps it, unchanged, and retries the same body on
-`429`, `403 send_paused`, `5xx` and network errors, until `expires`. `403 external_send_blocked`
-is final. At `expires` it deletes it whatever the state, including while delivery is paused (a
+**KyCalendar keeps the payload**, unchanged, and retries the same body until `expires` on:
+`429`, `5xx`, network errors, and refusals that come from either server's configuration or
+sync state and clear on their own: `401 bad_signature` (a pair-secret rotation or re-pair),
+`404 kycalendar_off`, `404 sealed_off` (sending keys unset or mid-deploy), `404 no_user` (the
+account's sync is behind) and `403 send_paused`. Nothing was claimed or sent for any of them,
+so a retry can't send twice.
+
+**KyCalendar deletes the payload** on `202`, on either `duplicate`, on `410`, and on every
+refusal about the payload or the message itself, which a retry of the same body can't change:
+`400 bad_body`, `409 bad_from`, `409 sending_off` (the user turned KyCalendar off), `422
+bad_seal`, `422 bad_ics`, `409 bad_recipient`, `409 no_invitation`, `403
+external_send_blocked`, `422 too_many_recipients`, `422 suppressed` and `422 send_safety`. A
+code not listed in either rule is treated as retryable. At `expires` it deletes it whatever the state, including while delivery is paused (a
 suspended org answers `503 unavailable`, a paused account `403 send_paused`). It never re-seals a
 payload.
 
