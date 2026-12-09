@@ -1,11 +1,37 @@
 package processor
 
 import (
+	"strconv"
 	"strings"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/rulesort"
 )
+
+func msgUID(msg imapadapter.Message) int {
+	n, _ := strconv.Atoi(strings.TrimSpace(msg.ID))
+	return n
+}
+
+// ruleLabel is the label the fixed rules pick when AI sorting is off, or "" when
+// they do not apply: not enabled, encrypted mail (never read), or a label the
+// account no longer has. A contact is Primary, as in presort.
+func ruleLabel(uc userCtx, msg imapadapter.Message, uid int) string {
+	if !uc.ruleSort || msg.PGPEncrypted || msg.TooLarge {
+		return ""
+	}
+	want := rulesort.Classify(uc.headers[uid], msg.Sender, msg.Subject, msg.Body)
+	if uc.knownSenders[parseFromAddress(msg.Sender)] {
+		want = rulesort.Primary
+	}
+	for _, l := range uc.allowlist {
+		if strings.EqualFold(strings.TrimSpace(l), want) {
+			return strings.TrimSpace(l)
+		}
+	}
+	return ""
+}
 
 // presortHeaderNames are fetched for every unread message: the signals that
 // it was sent to a list or by a machine rather than written to this user.

@@ -2,6 +2,7 @@ package config
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -121,5 +122,73 @@ func TestSeedUserLabelsIsIdempotent(t *testing.T) {
 	}
 	if SeedUserLabels(&s, houseConfig()) {
 		t.Fatal("second seed reported a change; seeding is not idempotent")
+	}
+}
+
+func TestDefaultLabelsSeededOnceForANewAccount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for i := 0; i < 2; i++ {
+		got, err := LoadUserLabelSettings(path, Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Labels.Allowlist, []string{"Primary", "Updates", "Promotions", "Social"}) {
+			t.Fatalf("load %d: allowlist = %v", i, got.Labels.Allowlist)
+		}
+	}
+}
+
+func TestDeletedDefaultLabelStaysDeleted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if _, err := LoadUserLabelSettings(path, Default()); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateUserSettings(path, func(s *UserSettings) error {
+		s.Labels.Allowlist = []string{"Primary"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := LoadUserLabelSettings(path, Default())
+	if !reflect.DeepEqual(got.Labels.Allowlist, []string{"Primary"}) {
+		t.Fatalf("allowlist = %v, want the deleted defaults to stay deleted", got.Labels.Allowlist)
+	}
+	if err := UpdateUserSettings(path, func(s *UserSettings) error { s.Labels.Allowlist = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = LoadUserLabelSettings(path, Default()); len(got.Labels.Allowlist) != 0 {
+		t.Fatalf("allowlist = %v, want it to stay empty", got.Labels.Allowlist)
+	}
+}
+
+// An account created before the defaults existed, with no labels, gets them on
+// its next open; one with labels of its own keeps exactly those.
+func TestDefaultLabelsReachExistingAccounts(t *testing.T) {
+	dir := t.TempDir()
+	empty, custom := filepath.Join(dir, "a.yaml"), filepath.Join(dir, "b.yaml")
+	for path, list := range map[string][]string{empty: {}, custom: {"Bills"}} {
+		s := DefaultUserSettings()
+		s.Labels.Seeded, s.Labels.Allowlist = true, list
+		if err := SaveUserSettings(path, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := LoadUserLabelSettings(empty, Default())
+	if len(got.Labels.Allowlist) != 4 {
+		t.Fatalf("empty account: %v", got.Labels.Allowlist)
+	}
+	got, _ = LoadUserLabelSettings(custom, Default())
+	if !reflect.DeepEqual(got.Labels.Allowlist, []string{"Bills"}) {
+		t.Fatalf("custom account: %v", got.Labels.Allowlist)
+	}
+	if !got.Labels.DefaultsSeeded {
+		t.Fatal("not marked, so deleting its labels would bring the defaults back")
+	}
+}
+
+func TestHouseListBeatsDefaults(t *testing.T) {
+	got, _ := LoadUserLabelSettings(filepath.Join(t.TempDir(), "c.yaml"), houseConfig())
+	if !reflect.DeepEqual(got.Labels.Allowlist, []string{"Primary", "Promotions"}) {
+		t.Fatalf("allowlist = %v", got.Labels.Allowlist)
 	}
 }

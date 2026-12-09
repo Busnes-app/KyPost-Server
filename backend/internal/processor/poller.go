@@ -160,8 +160,11 @@ type userCtx struct {
 	// classification entirely and tags every message with the account's
 	// default label instead (disabledLabelingFallback).
 	autoLabelEnabled bool
-	encryptIncoming  bool
-	incomingPending  bool
+	// ruleSort: the user wants automatic labels but AI sorting is off on this
+	// instance, so the fixed rules (rulesort) label instead of the fallback.
+	ruleSort        bool
+	encryptIncoming bool
+	incomingPending bool
 	// allowlist and keywordMappings are this account's own label set, seeded
 	// from the house list the first time the account is seen. Per-user, not
 	// per-instance: two accounts on one server sort their mail differently.
@@ -987,6 +990,7 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 		tuning:           tuning,
 		settings:         settings.Notifications,
 		autoLabelEnabled: settings.Labels.AutoApplyEnabled && !p.aiSortingDisabled,
+		ruleSort:         settings.Labels.AutoApplyEnabled && p.aiSortingDisabled,
 		encryptIncoming:  settings.EncryptIncoming && mailboxID == "",
 		incomingPending:  u.IncomingEncryptionPending && mailboxID == "",
 		allowlist:        settings.Labels.Allowlist,
@@ -2324,6 +2328,9 @@ func applySingleKeywordWithRetry(ctx context.Context, c imapadapter.Client, mess
 // labels keeps it: stacking the fallback on top would show it in two tabs.
 func (p *Poller) tagWithFallbackLabel(ctx context.Context, uc userCtx, cfg config.Config, msg imapadapter.Message, reason string) error {
 	label := existingLabel(msg.Keywords, uc.allowlist, uc.keywordMappings)
+	if label == "" {
+		label = ruleLabel(uc, msg, msgUID(msg))
+	}
 	if label == "" {
 		label = disabledLabelingFallback(uc.allowlist)
 	}
