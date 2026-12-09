@@ -151,7 +151,7 @@ Event type `kypost.calendar.inbox_key`, a fresh event ID each time. Body `{"sub"
 | 200 `{"enrolled":false}` | The account has no inbox key yet: defer (4c). |
 | 404 `no_user` | No KyCalendar account: nothing is sent, as today. |
 | 404 with any other body | A KyCalendar without end-to-end encryption: the plaintext forward of KYCALENDAR.md applies. |
-| anything else | Retry on a later tick, as KYCALENDAR.md's inbound retries. |
+| anything else | Hold the invitation as in 4c, marked due, and try again on the next tick. An end-to-end encrypted KyCalendar never gets the plaintext while it fails. |
 
 The key comes from KyCalendar's server, so a server that substitutes it could read inbound mail
 invitations. That is accepted: mail from outside is plaintext on the wire and KyPost reads it
@@ -183,26 +183,33 @@ Event type `kypost.itip.inbound` (unchanged), event ID `kypost-inbound-…` as t
   the stored one as the server's, not the sender's (untrusted, EE8).
 
 KyCalendar answers as KYCALENDAR.md "Inbound" lists, plus 409 `stale_key` when
-`inbox_key_version` isn't the account's current inbox key: KyPost asks for the key again and
-re-seals, once per tick.
+`inbox_key_version` isn't the account's current inbox key. A 409, a 429 or a 5xx holds the
+item as in 4c, marked due: the next tick asks for the key again and re-seals.
 
 ### 4c. Deferral for an account that hasn't enrolled
 
-When 4a answers `enrolled:false`, KyPost holds the invitation for that account.
+When 4a answers `enrolled:false`, or KyPost can't deliver it sealed now (4a or 4b failing),
+KyPost holds the invitation for that account.
 
 - **What it holds**, per item, in the user's state (`kycalendar-deferred.json`): the event ID,
-  the DKIM-aligned From address, the time it arrived, the time it expires, and the object as
-  mailed, encrypted with AES-256-GCM under a key derived from KyPost's server secret for this
-  purpose and bound to the user and the event ID. **Readable where:** the object is readable to
-  whoever holds both KyPost's state and its secret directory, as the mail it came in is, which
-  stays in the mailbox under that mailbox's own encryption setting. The From address and the
-  times are readable in the state file. Nothing goes to logs beyond the event ID and the result.
-- **Bounds:** 30 days per item; at most 200 items or 8 MiB per user. A full queue keeps the
-  older items and fails the new one visibly at once (below).
+  the DKIM-aligned From address, the iTIP method, the time it arrived, the time it expires, and
+  the object as mailed, encrypted with AES-256-GCM under
+  `HKDF-SHA256(scheduled-send.key, "kypost/kycalendar-deferred/v1\x00" + user ID)` with the event
+  ID as associated data. `scheduled-send.key` is the server key already provisioned on every
+  replica for scheduled send; the label keeps the two uses apart. **Readable where:** the object
+  is readable to whoever holds both KyPost's state and its secret directory, as the mail it came
+  in is, which stays in the mailbox under that mailbox's own encryption setting. The event ID,
+  From address, method and times are readable in the state file. Nothing goes to logs beyond the
+  user ID, the event ID and the result. The org purge deletes the file with the user's state.
+- **Bounds:** 30 days per item; at most 200 items or 8 MiB (encrypted) per user. A full queue
+  keeps the older items and fails the new one visibly at once (below). An event ID already held
+  is kept once.
 - **Delivery:** at enrollment KyCalendar calls the hand-off route (4d). KyPost then asks for the
   inbox key (4a), seals each held item (4b) and posts it, oldest first, deleting each item when
-  KyCalendar answers 200. As a safety net it also asks 4a for each user with held items at most
-  every 15 minutes on that user's poll tick.
+  KyCalendar is done with it (any answer but 409, 429 or 5xx). As a safety net it also asks 4a
+  for each user with held items at most every 15 minutes on that user's primary mailbox poll tick.
+  If KyCalendar has turned end-to-end encryption off or the account is gone, held items are handed
+  over as a new arrival would be (plaintext forward, or nothing).
 - **Retention end:** an item still held after 30 days is deleted, and KyPost puts a notice in the
   recipient's inbox: "An invitation from alice@example.com couldn't be added to your calendar
   because you hadn't set up KyCalendar within 30 days. The original message is still in your
