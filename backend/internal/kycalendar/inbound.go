@@ -1,0 +1,330 @@
+package kycalendar
+
+import (
+	"crypto/hkdf"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/xwing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+// Inbound iTIP for an end-to-end encrypted KyCalendar (docs/calendar-sealed-send.md section 4):
+// KyPost seals an invitation that arrived by mail to the recipient's inbox key, with a
+// readable skeleton, or holds it until the account enrolls.
+
+// Event types of the inbound flow.
+const (
+	EventInboxKey = "kypost.calendar.inbox_key"
+	EventEnrolled = "kycalendar.account.enrolled"
+)
+
+// InboundInfo is the HPKE info of an invitation sealed at KyPost's edge.
+const InboundInfo = "kycalendar/e2ee/v2/kypost-inbound"
+
+// InboxKey is an enrolled account's current inbox key, as KyCalendar answered it.
+type InboxKey struct {
+	Cell    string `json:"cell"`
+	OrgID   string `json:"org_id"`
+	Account string `json:"account"`
+	Version uint64 `json:"inbox_key_version"`
+	Key     []byte `json:"inbox_key"`
+}
+
+// SealInbound seals the object as mailed to k, bound to bind(cell, org_id, account, from,
+// event ID, inbox key version).
+func SealInbound(k InboxKey, from, eventID string, ics []byte) ([]byte, error) {
+	pub, err := xwing.ParsePublicKey(k.Key)
+	if err != nil || k.Version == 0 || k.Cell == "" || k.OrgID == "" || k.Account == "" {
+		return nil, errors.New("kycalendar: unusable inbox key")
+	}
+	return xwing.Seal(pub, []byte(InboundInfo), bind(k.Cell, k.OrgID, k.Account, from, eventID, strconv.FormatUint(k.Version, 10)), ics)
+}
+
+func bind(fields ...string) []byte {
+	var b []byte
+	for _, f := range fields {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(f)))
+		b = append(b, f...)
+	}
+	return b
+}
+
+// The readable set: KyCalendar's readableV2 (internal/skeleton/v2.go) without X- properties.
+// Every other component, property and parameter is content and is dropped.
+var (
+	eventProps = []string{"UID", "DTSTART", "DTEND", "DUE", "DURATION", "RRULE", "RDATE", "EXDATE", "RECURRENCE-ID",
+		"SEQUENCE", "DTSTAMP", "CREATED", "LAST-MODIFIED", "STATUS", "TRANSP", "CLASS", "PRIORITY", "COMPLETED",
+		"PERCENT-COMPLETE", "ORGANIZER", "ATTENDEE"}
+	zoneRule = []string{"DTSTART", "TZOFFSETFROM", "TZOFFSETTO", "RRULE", "RDATE"}
+	readable = map[string][]string{
+		"VCALENDAR": {"VERSION", "PRODID", "CALSCALE", "METHOD"},
+		"VEVENT":    eventProps, "VTODO": eventProps,
+		"VTIMEZONE": {"TZID", "LAST-MODIFIED"},
+		"STANDARD":  zoneRule, "DAYLIGHT": zoneRule,
+	}
+	// parents names where each readable component may sit.
+	parents         = map[string]string{"VCALENDAR": "", "VEVENT": "VCALENDAR", "VTODO": "VCALENDAR", "VTIMEZONE": "VCALENDAR", "STANDARD": "VTIMEZONE", "DAYLIGHT": "VTIMEZONE"}
+	schedulingParam = []string{"PARTSTAT", "ROLE", "RSVP", "CUTYPE", "SCHEDULE-AGENT", "SCHEDULE-STATUS"}
+)
+
+// Skeleton cuts an iCalendar object (already checked by mailmsg.ParseITIP) down to the
+// readable set. Lines are unfolded; a component outside the set drops with everything in it.
+func Skeleton(ics []byte) []byte {
+	var out strings.Builder
+	var stack []string // components open; "" marks a dropped one
+	kept := func() bool { return len(stack) > 0 && stack[len(stack)-1] != "" }
+	for _, line := range strings.Split(strings.ReplaceAll(strings.ReplaceAll(string(ics), "\r\n ", ""), "\r\n\t", ""), "\r\n") {
+		name, params, value, ok := splitLine(line)
+		if !ok {
+			continue
+		}
+		switch name {
+		case "BEGIN":
+			comp := strings.ToUpper(value)
+			parent := ""
+			if len(stack) > 0 {
+				parent = stack[len(stack)-1]
+			}
+			if p, ok := parents[comp]; !ok || p != parent || (len(stack) > 0 && !kept()) {
+				comp = ""
+			}
+			stack = append(stack, comp)
+			if comp != "" {
+				out.WriteString("BEGIN:" + comp + "\r\n")
+			}
+			continue
+		case "END":
+			if len(stack) == 0 {
+				continue
+			}
+			if kept() {
+				out.WriteString("END:" + stack[len(stack)-1] + "\r\n")
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		if !kept() || !slices.Contains(readable[stack[len(stack)-1]], name) {
+			continue
+		}
+		out.WriteString(name)
+		for _, p := range params {
+			pname, _, _ := strings.Cut(p, "=")
+			if (name == "ORGANIZER" || name == "ATTENDEE") && !slices.Contains(schedulingParam, strings.ToUpper(pname)) {
+				continue
+			}
+			out.WriteString(";" + p)
+		}
+		out.WriteString(":" + value + "\r\n")
+	}
+	return []byte(out.String())
+}
+
+// splitLine splits a content line into its upper-case name, its parameters and its value,
+// honouring quoted parameter values, which may hold ':' and ';'.
+func splitLine(line string) (name string, params []string, value string, ok bool) {
+	quoted, start := false, 0
+	var parts []string
+	for i, r := range line {
+		switch {
+		case r == '"':
+			quoted = !quoted
+		case !quoted && r == ';':
+			parts = append(parts, line[start:i])
+			start = i + 1
+		case !quoted && r == ':':
+			parts = append(parts, line[start:i])
+			if parts[0] == "" {
+				return "", nil, "", false
+			}
+			return strings.ToUpper(parts[0]), parts[1:], line[i+1:], true
+		}
+	}
+	return "", nil, "", false
+}
+
+// Deferral bounds (contract section 4c).
+const (
+	DeferRetention   = 30 * 24 * time.Hour
+	DeferCheckEvery  = 15 * time.Minute
+	maxDeferredItems = 200
+	maxDeferredBytes = 8 << 20
+)
+
+// Deferred is one user's held inbound invitations, kycalendar-deferred.json in their state
+// directory. Each object is encrypted under a key derived from the server's deferral key for
+// this user; the sender, times and event ID are readable.
+type Deferred struct{ path, userID, keyPath string }
+
+// DeferredItem is one held invitation.
+type DeferredItem struct {
+	EventID string `json:"event_id"`
+	From    string `json:"from"`
+	Method  string `json:"method"`
+	At      int64  `json:"at"`
+	Expires int64  `json:"expires"`
+	ICS     []byte `json:"-"`
+	Sealed  []byte `json:"sealed"`
+}
+
+type deferredFile struct {
+	// Due asks the next tick to try delivery now (set at enrollment or after a failure).
+	Due bool `json:"due,omitempty"`
+	// Checked is when KyCalendar was last asked for the inbox key.
+	Checked int64          `json:"checked,omitempty"`
+	Items   []DeferredItem `json:"items"`
+}
+
+// DeferredKeyPath is the server key held invitations are encrypted under: the scheduled-send
+// key, already provisioned on every replica, with this purpose's own HKDF label.
+func DeferredKeyPath() string { return filepath.Join(config.SecretDir(), "scheduled-send.key") }
+
+// OpenDeferred names a user's held invitations; keyPath is the server's deferral key file.
+func OpenDeferred(userStateDir, userID, keyPath string) Deferred {
+	return Deferred{path: filepath.Join(userStateDir, "kycalendar-deferred.json"), userID: userID, keyPath: keyPath}
+}
+
+func (d Deferred) key() ([]byte, error) {
+	master, err := cryptutil.LoadOrCreateKey(d.keyPath)
+	if err != nil {
+		return nil, err
+	}
+	return hkdf.Key(sha256.New, master, nil, "kypost/kycalendar-deferred/v1\x00"+d.userID, 32)
+}
+
+func (d Deferred) update(fn func(*deferredFile) error) error {
+	doc := vol.OpenDocument(d.path)
+	if err := doc.Mkdir(0o700); err != nil {
+		return err
+	}
+	return doc.Update(func() error {
+		var f deferredFile
+		raw, err := doc.Read()
+		if err == nil {
+			err = json.Unmarshal(raw, &f)
+		} else if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := fn(&f); err != nil {
+			return err
+		}
+		if raw, err = json.Marshal(f); err != nil {
+			return err
+		}
+		return doc.Write(raw)
+	})
+}
+
+// ErrDeferFull is a hold refused because the user's queue is full.
+var ErrDeferFull = errors.New("kycalendar: deferred invitations full")
+
+// Hold keeps item, encrypting its object; due asks the next tick to try again at once. An
+// event ID already held is kept as it is.
+func (d Deferred) Hold(item DeferredItem, now time.Time, due bool) error {
+	key, err := d.key()
+	if err != nil {
+		return err
+	}
+	env, err := cryptutil.SealAssociated(item.ICS, key, []byte(item.EventID))
+	if err != nil {
+		return err
+	}
+	if item.Sealed, err = json.Marshal(env); err != nil {
+		return err
+	}
+	if item.At == 0 {
+		item.At, item.Expires = now.Unix(), now.Add(DeferRetention).Unix()
+	}
+	item.ICS = nil
+	return d.update(func(f *deferredFile) error {
+		f.Due = f.Due || due
+		if f.Checked == 0 {
+			f.Checked = now.Unix() // the first hold follows an inbox-key ask
+		}
+		if slices.ContainsFunc(f.Items, func(i DeferredItem) bool { return i.EventID == item.EventID }) {
+			return nil
+		}
+		size := len(item.Sealed)
+		for _, i := range f.Items {
+			size += len(i.Sealed)
+		}
+		if len(f.Items) >= maxDeferredItems || size > maxDeferredBytes {
+			return ErrDeferFull
+		}
+		f.Items = append(f.Items, item)
+		return nil
+	})
+}
+
+// MarkDue asks the next tick to deliver now, and reports whether anything is held.
+func (d Deferred) MarkDue() (held bool, err error) {
+	if _, err := os.Stat(d.path); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	err = d.update(func(f *deferredFile) error {
+		held = len(f.Items) > 0
+		f.Due = f.Due || held
+		return nil
+	})
+	return held, err
+}
+
+// Take removes and returns, decrypted, the expired items and, when the queue is due or last
+// checked DeferCheckEvery ago, the live ones too (then marking it checked and not due). A
+// caller that can't finish an item gives it back with Hold. Nothing held: no file is written.
+func (d Deferred) Take(now time.Time) (expired, live []DeferredItem, err error) {
+	if _, err := os.Stat(d.path); errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	key, err := d.key()
+	if err != nil {
+		return nil, nil, err
+	}
+	err = d.update(func(f *deferredFile) error {
+		check := f.Due || now.Unix()-f.Checked >= int64(DeferCheckEvery/time.Second)
+		var keep []DeferredItem
+		for _, i := range f.Items {
+			switch {
+			case now.Unix() >= i.Expires:
+				expired = append(expired, i)
+			case check:
+				live = append(live, i)
+			default:
+				keep = append(keep, i)
+			}
+		}
+		if check && len(live) > 0 {
+			f.Due, f.Checked = false, now.Unix()
+		}
+		f.Items = keep
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	open := func(items []DeferredItem) {
+		for n := range items {
+			var env cryptutil.EncryptedPayload
+			if json.Unmarshal(items[n].Sealed, &env) == nil {
+				items[n].ICS, _ = cryptutil.OpenAssociated(env, key, []byte(items[n].EventID))
+			}
+		}
+	}
+	open(expired)
+	open(live)
+	return expired, live, nil
+}

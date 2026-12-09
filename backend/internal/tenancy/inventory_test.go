@@ -99,7 +99,7 @@ var fileClass = map[string]string{
 	"imap-config.json": absent, "tuning.md": derived, "carddav-auth.json": derived, "carddav-client.json": derived,
 	"contacts.json": derived, "groups.json": derived, "rules.json": derived, "send_as_aliases.json": derived,
 	"pgp-discovery.json": derived, "pgp-discovery-suppressions.json": derived,
-	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "incoming-encryption.json": derived,
+	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "kycalendar-deferred.json": derived, "incoming-encryption.json": derived,
 	// Per mailbox.
 	"mailcache.json": derived, "native-mailbox.json": derived, "outbox-idle": derived,
 	// Owner-keyed records in install directories.

@@ -531,6 +531,16 @@ func (c *Client) SaveDraft(ctx context.Context, draft imapadapter.DraftMessage) 
 	}
 	return c.save(ctx, draft, "Drafts")
 }
+
+// AppendInbox adds a message KyPost wrote for the user (a notice) to their INBOX, unread.
+func (c *Client) AppendInbox(ctx context.Context, raw []byte) error {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return err
+	}
+	_, err := c.store.Append(ctx, "INBOX", bytes.NewReader(raw), false)
+	return err
+}
 func (c *Client) SaveSent(ctx context.Context, draft imapadapter.DraftMessage) error {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {

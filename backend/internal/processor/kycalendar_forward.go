@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"mime"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +15,7 @@ import (
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -28,6 +32,9 @@ const (
 
 // dkimAlignedFrom is the alignment check, a var so tests need no DNS.
 var dkimAlignedFrom = func(raw []byte) string { return imapadapter.DKIMAlignedFrom(raw, nil) }
+
+// ownAddressOf is the user's own address, a var so tests need no sealed IMAP config.
+var ownAddressOf = func(p *Poller, userID string) string { return p.accountAddress(userID) }
 
 // itipForwarder holds what the poller needs to forward invitations.
 type itipForwarder struct {
@@ -107,15 +114,182 @@ func (p *Poller) forwardInvitation(ctx context.Context, uc userCtx, msg imapadap
 		}
 	}
 	sum := sha256.Sum256([]byte(uc.id + "\x00" + uc.mailbox + "\x00" + msg.ID))
-	body := map[string]any{"sub": uc.kycalSub, "issuer": uc.kycalIssuer, "from": from, "dkim_aligned": true, "ics": string(ics)}
-	if uc.kycalOrg != "" {
-		body["org_id"] = uc.kycalOrg // KyCalendar's tenancy design D10
+	item := kycalendar.DeferredItem{EventID: "kypost-inbound-" + hex.EncodeToString(sum[:16]), From: from, Method: it.Method, ICS: ics}
+	p.deliverInbound(ctx, uc, item)
+}
+
+// inboxAnswer is what KyCalendar said about the account's inbox key.
+type inboxAnswer int
+
+const (
+	inboxLegacy inboxAnswer = iota // a KyCalendar without end-to-end encryption: plaintext forward
+	inboxNoUser                    // no KyCalendar account: nothing to do
+	inboxDefer                     // not enrolled yet: hold
+	inboxKey                       // seal to the key
+	inboxRetry                     // unreachable or failing: hold and try again
+)
+
+// askInboxKey asks KyCalendar for the account's inbox key (contract section 4a).
+func (p *Poller) askInboxKey(ctx context.Context, uc userCtx) (kycalendar.InboxKey, inboxAnswer) {
+	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
+	defer cancel()
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return kycalendar.InboxKey{}, inboxRetry
 	}
-	p.postForward(ctx, pendingForward{
-		userID:  uc.id,
-		eventID: "kypost-inbound-" + hex.EncodeToString(sum[:16]),
-		body:    body,
+	status, answer, err := p.itip.client.Post(ctx, "/api/kypost/inbox-key", kycalendar.EventInboxKey, "kypost-inbox-key-"+id, uc.kycalBody())
+	var a struct {
+		kycalendar.InboxKey
+		Enrolled *bool `json:"enrolled"`
+	}
+	switch {
+	case err != nil || status != http.StatusOK && status != http.StatusNotFound:
+		return kycalendar.InboxKey{}, inboxRetry
+	case status == http.StatusNotFound && kycalendar.Outcome(answer) == "no_user":
+		return kycalendar.InboxKey{}, inboxNoUser
+	case status == http.StatusNotFound:
+		return kycalendar.InboxKey{}, inboxLegacy
+	case json.Unmarshal(answer, &a) != nil || a.Enrolled == nil:
+		return kycalendar.InboxKey{}, inboxRetry
+	case !*a.Enrolled:
+		return kycalendar.InboxKey{}, inboxDefer
+	case uc.kycalOrg != "" && a.OrgID != uc.kycalOrg:
+		// Multi-tenant: a key for another org is never used.
+		return kycalendar.InboxKey{}, inboxRetry
+	}
+	return a.InboxKey, inboxKey
+}
+
+// kycalBody names the user to KyCalendar, with the org in multi-tenant mode (D10).
+func (uc userCtx) kycalBody() map[string]any {
+	body := map[string]any{"sub": uc.kycalSub, "issuer": uc.kycalIssuer}
+	if uc.kycalOrg != "" {
+		body["org_id"] = uc.kycalOrg
+	}
+	return body
+}
+
+// deliverInbound hands one invitation to KyCalendar: sealed to the inbox key, in plaintext
+// to a KyCalendar without end-to-end encryption, or held when the account hasn't enrolled
+// or KyCalendar can't take it now. An end-to-end encrypted KyCalendar never gets plaintext.
+func (p *Poller) deliverInbound(ctx context.Context, uc userCtx, item kycalendar.DeferredItem) {
+	key, answer := p.askInboxKey(ctx, uc)
+	switch answer {
+	case inboxNoUser:
+		return
+	case inboxLegacy:
+		body := uc.kycalBody()
+		body["from"], body["dkim_aligned"], body["ics"] = item.From, true, string(item.ICS)
+		p.postForward(ctx, pendingForward{userID: uc.id, eventID: item.EventID, body: body})
+		return
+	case inboxKey:
+		if p.postSealed(ctx, uc, key, item) {
+			return
+		}
+	}
+	p.hold(ctx, uc, item, answer != inboxDefer)
+}
+
+// postSealed posts item sealed to key (contract section 4b) and reports whether KyCalendar
+// is done with it: taken, or refused for good.
+func (p *Poller) postSealed(ctx context.Context, uc userCtx, key kycalendar.InboxKey, item kycalendar.DeferredItem) bool {
+	sealed, err := kycalendar.SealInbound(key, item.From, item.EventID, item.ICS)
+	if err != nil {
+		return false
+	}
+	body := uc.kycalBody()
+	body["from"], body["dkim_aligned"], body["method"] = item.From, true, item.Method
+	body["skeleton"], body["inbox_key_version"], body["sealed"] = string(kycalendar.Skeleton(item.ICS)), key.Version, sealed
+	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
+	defer cancel()
+	status, answer, err := p.itip.client.Post(ctx, "/api/itip/inbound", kycalendar.EventInbound, item.EventID, body)
+	done := err == nil && status < 500 && status != http.StatusTooManyRequests && status != http.StatusConflict
+	p.log.Info("kycalendar sealed invitation forwarded", "user_id", uc.id, "event_id", item.EventID,
+		"result", strconv.Itoa(status)+" "+kycalendar.Outcome(answer))
+	return done
+}
+
+func (p *Poller) deferred(uc userCtx) kycalendar.Deferred {
+	return kycalendar.OpenDeferred(p.userStateDir(uc.id), uc.id, kycalendar.DeferredKeyPath())
+}
+
+// hold keeps item for a later tick; a full queue fails it visibly at once.
+func (p *Poller) hold(ctx context.Context, uc userCtx, item kycalendar.DeferredItem, due bool) {
+	err := p.deferred(uc).Hold(item, time.Now(), due)
+	switch {
+	case errors.Is(err, kycalendar.ErrDeferFull):
+		p.noticeDeferredFailed(ctx, uc, item)
+	case err != nil:
+		p.log.Error("kycalendar invitation not held", "user_id", uc.id, "event_id", item.EventID)
+	default:
+		p.log.Info("kycalendar invitation held", "user_id", uc.id, "event_id", item.EventID)
+	}
+}
+
+// processDeferred fails expired held invitations visibly and, when due, delivers the rest
+// (contract section 4c). Runs on the user's primary mailbox tick.
+func (p *Poller) processDeferred(ctx context.Context, uc userCtx) {
+	d := p.deferred(uc)
+	now := time.Now()
+	expired, live, err := d.Take(now)
+	if err != nil {
+		p.log.Error("kycalendar held invitations unreadable", "user_id", uc.id)
+		return
+	}
+	for _, item := range expired {
+		if !p.noticeDeferredFailed(ctx, uc, item) && item.ICS != nil {
+			_ = d.Hold(item, now, false) // try the notice again next tick
+		}
+	}
+	if len(live) == 0 {
+		return
+	}
+	key, answer := p.askInboxKey(ctx, uc)
+	for n, item := range live {
+		switch {
+		case item.ICS == nil:
+			p.log.Error("kycalendar held invitation unreadable; dropped", "user_id", uc.id, "event_id", item.EventID)
+			continue
+		case answer == inboxKey && p.postSealed(ctx, uc, key, item):
+			continue
+		case answer == inboxLegacy || answer == inboxNoUser:
+			// KyCalendar changed under the hold: hand it over as a new arrival would be.
+			p.deliverInbound(ctx, uc, item)
+			continue
+		}
+		for _, rest := range live[n:] {
+			if rest.ICS != nil {
+				_ = d.Hold(rest, now, answer == inboxKey || answer == inboxRetry)
+			}
+		}
+		return
+	}
+}
+
+// noticeDeferredFailed tells the recipient, in their own inbox, that an invitation never
+// reached their calendar. It names the sender and nothing from the invitation.
+func (p *Poller) noticeDeferredFailed(ctx context.Context, uc userCtx, item kycalendar.DeferredItem) bool {
+	own := ownAddressOf(p, uc.id)
+	appender, ok := uc.mail.(interface {
+		AppendInbox(context.Context, []byte) error
 	})
+	if !ok || own == "" {
+		p.log.Error("kycalendar held invitation expired without a notice", "user_id", uc.id, "event_id", item.EventID)
+		return true
+	}
+	raw := mailmsg.Message{
+		From:    "KyCalendar <" + own + ">",
+		To:      []string{own},
+		Subject: "An invitation couldn't be added to your calendar",
+		Body: "An invitation from " + item.From + " couldn't be added to your calendar because you hadn't set up " +
+			"KyCalendar within 30 days. The original message is still in your mailbox.\r\n",
+	}.Build()
+	if err := appender.AppendInbox(ctx, raw); err != nil {
+		p.log.Error("kycalendar expiry notice not delivered", "user_id", uc.id, "event_id", item.EventID)
+		return false
+	}
+	p.log.Info("kycalendar held invitation expired; recipient told", "user_id", uc.id, "event_id", item.EventID)
+	return true
 }
 
 // postForward sends one forward, queueing it for a later tick when

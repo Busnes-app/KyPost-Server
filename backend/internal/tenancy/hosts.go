@@ -41,7 +41,7 @@ var Targets = map[string]Target{
 	"imap-config.json": TargetDocuments, "tuning.md": TargetDocuments, "carddav-auth.json": TargetDocuments, "carddav-client.json": TargetDocuments,
 	"contacts.json": TargetDocuments, "groups.json": TargetDocuments, "rules.json": TargetDocuments, "send_as_aliases.json": TargetDocuments,
 	"pgp-discovery.json": TargetDocuments, "pgp-discovery-suppressions.json": TargetDocuments,
-	"kycalendar-invitations.json": TargetDocuments, "kycalendar-flags.json": TargetDocuments, "incoming-encryption.json": TargetDocuments,
+	"kycalendar-invitations.json": TargetDocuments, "kycalendar-flags.json": TargetDocuments, "kycalendar-deferred.json": TargetDocuments, "incoming-encryption.json": TargetDocuments,
 	"mailcache.json": TargetDocuments, "native-mailbox.json": TargetDocuments, "outbox-idle": TargetAbsent,
 	"pickup": TargetDocuments, "imports": TargetHost, "contact-photos": TargetDocuments,
 	"native-restore-hold.json": TargetDocuments, "native-restore-qualification.json": TargetDocuments,
