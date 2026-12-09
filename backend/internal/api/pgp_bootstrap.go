@@ -181,13 +181,8 @@ func (s *Server) suggestedKeyUserIDsWhy(userID string) ([]string, string) {
 			return out, mailboxUnavailable
 		}
 	}
-	if s.nativeMail && s.users != nil {
-		if u, err := s.users.Get(userID); err == nil && u.Role == users.RoleAdmin {
-			return out, mailboxAdministrator
-		}
-	}
 	if s.multiTenant() {
-		return out, mailboxNone
+		return out, s.noMailboxReason(userID)
 	}
 	payload, exists, err := mailmsg.ReadIMAPConfigPayload(s.userIMAPConfigPath(userID), s.imapConfigKeyPath)
 	if err != nil {
@@ -195,11 +190,22 @@ func (s *Server) suggestedKeyUserIDsWhy(userID string) ([]string, string) {
 		return out, mailboxUnavailable
 	}
 	if !exists || strings.TrimSpace(payload.Username) == "" {
-		return out, mailboxNone
+		return out, s.noMailboxReason(userID)
 	}
 	out = append(out, strings.TrimSpace(payload.Username))
 
 	return s.appendVerifiedAliases(userID, out, sendas.Alias.DomainProven), mailboxReady
+}
+
+// noMailboxReason runs only after the IMAP fall-through found nothing, so a
+// local administrator with IMAP keeps its suggested User ID.
+func (s *Server) noMailboxReason(userID string) string {
+	if s.nativeMail && s.users != nil {
+		if u, err := s.users.Get(userID); err == nil && u.Role == users.RoleAdmin {
+			return mailboxAdministrator
+		}
+	}
+	return mailboxNone
 }
 
 func (s *Server) suggestedKeyUserIDs(userID string) []string {

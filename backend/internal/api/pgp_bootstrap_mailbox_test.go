@@ -68,6 +68,17 @@ func TestBootstrapMailboxReason(t *testing.T) {
 			t.Fatalf("mailbox = %q ids %v", got, ids)
 		}
 	})
+	t.Run("a local administrator with IMAP keeps its suggested ID on a native deployment", func(t *testing.T) {
+		s, u := newTestServerWithUser(t)
+		if _, err := s.users.SetRole(u.ID, users.RoleAdmin); err != nil {
+			t.Fatal(err)
+		}
+		s.nativeMail = true
+		writeUnreachableSMTPIMAPConfig(t, s, u.ID, "a@example.com")
+		if ids, why := s.suggestedKeyUserIDsWhy(u.ID); why != "ready" || len(ids) != 1 || ids[0] != "a@example.com" {
+			t.Fatalf("reason = %q ids %v", why, ids)
+		}
+	})
 	t.Run("unavailable on an unreadable IMAP config", func(t *testing.T) {
 		s, u := newTestServerWithUser(t)
 		writeUnreachableSMTPIMAPConfig(t, s, u.ID, "a@example.com")
