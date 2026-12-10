@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"io"
 	"math"
 	"net/http"
@@ -102,6 +103,18 @@ type Session struct {
 	// SSO names the provider login this session was minted from, so a
 	// back-channel logout token can find it. Zero for a password login.
 	SSO sso.SessionIdentity
+	// The hosted keyring handoff (keyring_sso.go). KeyringBinding is the single-use record
+	// the browser claims within keyringhandoff.BindingTTL of KeyringBindingAt;
+	// KeyringDelivered is KyIdentity's own evidence that it handed over a key.
+	KeyringBinding   *keyringhandoff.Binding `json:",omitempty"`
+	KeyringBindingAt time.Time               `json:",omitempty"`
+	KeyringDelivered bool                    `json:",omitempty"`
+	// InitialKey* is the 60-second, single-use allowance for the first key's two writes: with
+	// no fingerprint it allows the v4 write; once that records the fingerprint and revision it
+	// created, it allows the v6 write against them, which clears it.
+	InitialKeyUntil time.Time `json:",omitempty"`
+	InitialKeyFP    string    `json:",omitempty"`
+	InitialKeyRev   uint64    `json:",omitempty"`
 }
 
 const (

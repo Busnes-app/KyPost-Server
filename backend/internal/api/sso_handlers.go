@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"io"
 	"net/http"
 	"strconv"
@@ -285,17 +286,31 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	returnTo, loginHint, mode := query.Get("returnTo"), "", ""
 	post := r.Method == http.MethodPost
+	// keyring_pk travels in a POST body only, so it never reaches an access log.
+	if query.Has(keyringhandoff.Param) {
+		http.Error(w, "keyring_pk must be sent in a POST body", http.StatusBadRequest)
+		return
+	}
+	keyringPK := ""
 	if post {
 		w.Header().Set("Cache-Control", "no-store")
 		var req struct {
 			ReturnTo  string `json:"returnTo"`
 			LoginHint string `json:"loginHint"`
+			KeyringPK string `json:"keyring_pk"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
 			http.Error(w, "invalid sign-in request", http.StatusBadRequest)
 			return
 		}
 		returnTo, loginHint = req.ReturnTo, req.LoginHint
+		if req.KeyringPK != "" && s.multiTenant() {
+			if keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil || !keyringReturnOK(returnTo) {
+				http.Error(w, "invalid keyring sign-in request", http.StatusBadRequest)
+				return
+			}
+			keyringPK = req.KeyringPK
+		}
 	}
 	hosted := s.multiTenant()
 	var loopMarker string
@@ -354,7 +369,7 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, mode, false, loginHint)
+	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, mode, false, loginHint, keyringPK)
 	if !ok {
 		return // startSSOFlow wrote the response
 	}
@@ -441,7 +456,7 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 	// The flow is built BEFORE the grant, so a failure here — discovery, PKCE,
 	// the token generator — leaves no live grant behind for the next link-mode
 	// callback to spend.
-	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, ssoModeLink+":"+ssoSessionTag(r), false, "")
+	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, ssoModeLink+":"+ssoSessionTag(r), false, "", "")
 	if !ok {
 		return // startSSOFlow wrote the response
 	}
@@ -458,7 +473,7 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 // error response; the caller decides between a redirect and a JSON body, and
 // handleSSOLinkStart needs the state to bind its grant to this flow and nothing
 // else.
-func (s *Server) startSSOFlow(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, mode string, freshLogin bool, loginHint string) (authorizeURL, flowState string, ok bool) {
+func (s *Server) startSSOFlow(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, mode string, freshLogin bool, loginHint, keyringPK string) (authorizeURL, flowState string, ok bool) {
 	verifier, challenge, err := sso.GeneratePKCE()
 	if err != nil {
 		http.Error(w, "failed to generate PKCE challenge", http.StatusInternalServerError)
@@ -490,17 +505,26 @@ func (s *Server) startSSOFlow(w http.ResponseWriter, r *http.Request, settings s
 	// and linked whatever it named, so anyone who knew a victim's user id
 	// could set the cookie themselves, run the flow with their own IdP
 	// account, and bind their identity to that victim's account.
+	cookieParts, maxAge := []string{state, verifier, nonce, mode}, 300 // 5 minutes
+	authorizeURL = provider.AuthCodeURL(state, nonce, challenge, freshLogin)
+	if keyringPK != "" {
+		// The same TTL as KyIdentity's handoff interaction, so the cookie outlives its unlock screen.
+		withPK, err := keyringhandoff.WithKeyringPK(authorizeURL, keyringPK)
+		if err != nil {
+			http.Error(w, "invalid keyring sign-in request", http.StatusBadRequest)
+			return "", "", false
+		}
+		authorizeURL, cookieParts, maxAge = withPK, append(cookieParts, keyringPK), int(keyringFlowTTL/time.Second)
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     ssoCookieName,
-		Value:    strings.Join([]string{state, verifier, nonce, mode}, "|"),
+		Value:    strings.Join(cookieParts, "|"),
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   isRequestSecure(r),
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   300, // 5 minutes
+		MaxAge:   maxAge,
 	})
-
-	authorizeURL = provider.AuthCodeURL(state, nonce, challenge, freshLogin)
 	if loginHint != "" {
 		// Omit an invalid hint or one the shared policy won't send to this provider.
 		if withHint, err := ssoroute.WithLoginHint(authorizeURL, loginHint); err == nil {
@@ -712,7 +736,15 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.mintSession(w, r, Session{UserID: user.ID, SSO: identity, SSOAppAdmin: !exportOnly && s.ssoAppAdmin(claims, settings, org), SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, ExportOnly: exportOnly}); err != nil {
+	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: !exportOnly && s.ssoAppAdmin(claims, settings, org), SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, ExportOnly: exportOnly}
+	if len(parts) >= 5 && browser && s.multiTenant() && !exportOnly && keyringhandoff.ValidatePublicKey(parts[4]) == nil && keyringReturnOK(returnTo) {
+		// handoff_expected and delivered come from the verified token, never the browser.
+		present, delivered := claims.KeyringDelivery(org)
+		sess.KeyringBinding = &keyringhandoff.Binding{HandoffExpected: present, Issuer: claims.Issuer, OrgID: org,
+			UserID: claims.Sub, ClientID: settings.ClientID, RedirectURI: s.ssoRedirectURI(), Code: code, Nonce: nonce, KeyringPK: parts[4]}
+		sess.KeyringBindingAt, sess.KeyringDelivered = time.Now(), present && delivered
+	}
+	if err := s.mintSession(w, r, sess); err != nil {
 		http.Error(w, "failed to initialize session", http.StatusInternalServerError)
 		return
 	}

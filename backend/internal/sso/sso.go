@@ -349,6 +349,24 @@ type SSOTokenClaims struct {
 	// "Identity binding"), kept raw so single mode never parses them: see TenantClaims.
 	OrgID      json.RawMessage `json:"org_id"`
 	ExportOnly json.RawMessage `json:"export_only"`
+
+	// KeyringHandoff is KyIdentity's keyring_handoff claim, present only on a token for an
+	// authorization that carried keyring_pk. Kept raw: see KeyringDelivery.
+	KeyringHandoff json.RawMessage `json:"keyring_handoff"`
+}
+
+// KeyringDelivery reads the keyring_handoff claim. present is false when it is absent or
+// malformed or names another org; delivered is KyIdentity's own verdict that it handed the
+// browser a key, never a browser assertion.
+func (c *SSOTokenClaims) KeyringDelivery(org string) (present, delivered bool) {
+	var k struct {
+		OrgID     string `json:"org_id"`
+		Delivered bool   `json:"delivered"`
+	}
+	if len(c.KeyringHandoff) == 0 || json.Unmarshal(c.KeyringHandoff, &k) != nil || k.OrgID == "" || k.OrgID != org {
+		return false, false
+	}
+	return true, k.Delivered
 }
 
 // TenantClaims returns the token's org_id and whether it is an export-only token. Only

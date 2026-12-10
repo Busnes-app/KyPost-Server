@@ -1,5 +1,7 @@
 github.com/Busnes-app/ky-primitives v0.13.2-0.20261202181421-28b56c45b98e h1:diO9SLjCvw993GZFzHGdPYquPqcQRQKAv2g5H+uAn+g=
 github.com/Busnes-app/ky-primitives v0.13.2-0.20261202181421-28b56c45b98e/go.mod h1:DLGdlvbsdvL95amS07tqBxzBBWDJ5O+kxnZm9LNK7sc=
+github.com/Busnes-app/ky-primitives v0.13.2-0.20261209190041-8a0bebe82fae h1:sHn8NJdqaiV+AKGPUJiwE8qeB2OhqzM+PQSO0Ts5SBo=
+github.com/Busnes-app/ky-primitives v0.13.2-0.20261209190041-8a0bebe82fae/go.mod h1:S0h1FBj9ne6as9xqDSAB0TQnF2KXq/u62kMX3T4LrB0=
 github.com/ProtonMail/go-crypto v1.5.2 h1:cucYnvqcY7UOXVD//mSyjeaPY0SSN3v5cDkYPxumINk=
 github.com/ProtonMail/go-crypto v1.5.2/go.mod h1:/RaSu30DaKO4RY+XdV/ACcCcZkGr7AhUIduq5sjzzCo=
 github.com/ProtonMail/gopenpgp/v3 v3.5.2 h1:XZ+sUVQbwFuXKW/dMyjvg8l3soRx/+HQ1XEzbBpsMxg=
