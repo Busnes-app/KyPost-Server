@@ -42,6 +42,9 @@ export type AuthState = {
   // Hosted multi-tenant mode: only managed native mailboxes exist; external IMAP/SMTP
   // setup UI and APIs are disabled.
   nativeOnly?: boolean;
+  // A hosted member: the mail key comes from the suite keyring (lib/hostedKeyring.ts).
+  // Absent for admin, staff, export-only and every self-hosted session.
+  keyring?: { issuer: string; orgId: string; userId: string; clientId: string };
   // Hosted mode only: a session that may only export its mail while the account's
   // organisation is scheduled for deletion. The app treats it as signed out except
   // for the export page.

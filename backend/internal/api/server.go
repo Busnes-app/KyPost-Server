@@ -684,6 +684,7 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/auth/oidc/login", withPublicRoute(s.handleSSOLogin))
 	mux.HandleFunc("POST /api/auth/oidc/login", withPublicRoute(s.withSameOrigin(s.handleSSOLogin)))
 	mux.HandleFunc("GET /auth/sso/login", withPublicRoute(s.handleSSOLogin))
+	mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.withAuth(s.withSameOrigin(s.handleKeyringBinding)))
 	mux.HandleFunc("GET /api/auth/oidc/callback", withPublicRoute(s.handleSSOCallback))
 	mux.HandleFunc("GET /auth/sso/callback", withPublicRoute(s.handleSSOCallback))
 	mux.HandleFunc("POST /api/auth/oidc/backchannel-logout", withPublicRoute(s.handleSSOBackchannelLogout))

@@ -199,7 +199,7 @@ func (s *Server) handleSSOStepUpStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown or already started confirmation; restart the action", http.StatusForbidden)
 		return
 	}
-	authorizeURL, _, ok := s.startSSOFlow(w, r, settings, ssoModeStepUp+":"+req.Challenge, true, "")
+	authorizeURL, _, ok := s.startSSOFlow(w, r, settings, ssoModeStepUp+":"+req.Challenge, true, "", "")
 	if !ok {
 		return // startSSOFlow wrote the response
 	}
