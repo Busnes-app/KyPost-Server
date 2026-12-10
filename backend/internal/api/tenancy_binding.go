@@ -21,6 +21,8 @@ func (s *Server) multiTenant() bool { return s.tenancy != nil }
 
 var errTokenOrg = errors.New("the identity token has no valid org_id, or is export-only where that is refused")
 
+var errKeyringOrg = errors.New("the keyring_handoff claim is malformed or names another org")
+
 // tokenOrg is a verified ID token's org and whether it carries the export_only claim (K
 // open question 4 (a)). A missing, malformed or non-canonical org_id is refused.
 func tokenOrg(c *sso.SSOTokenClaims) (org string, exportOnly bool, err error) {

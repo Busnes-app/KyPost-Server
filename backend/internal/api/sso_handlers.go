@@ -658,6 +658,11 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 			s.ssoFailure(w, "exchange", err)
 			return
 		}
+		// A keyring_handoff for another org is a confused or forged token: no session, no binding.
+		if _, _, ok := claims.KeyringDelivery(org); !ok {
+			s.ssoFailure(w, "keyring", errKeyringOrg)
+			return
+		}
 		// An export-only token signs in to an export-only session, or re-proves an action
 		// for one; it never links (K "Export").
 		if exportOnly && (linkUserID != "" || strings.HasPrefix(mode, ssoModeStepUp+":") && !s.exportOnlySession(r)) {
@@ -736,10 +741,13 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: !exportOnly && s.ssoAppAdmin(claims, settings, org), SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, ExportOnly: exportOnly}
+	appAdmin := !exportOnly && s.ssoAppAdmin(claims, settings, org)
+	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, ExportOnly: exportOnly}
 	if len(parts) >= 5 && browser && s.multiTenant() && !exportOnly && keyringhandoff.ValidatePublicKey(parts[4]) == nil && keyringReturnOK(returnTo) {
 		// handoff_expected and delivered come from the verified token, never the browser.
-		present, delivered := claims.KeyringDelivery(org)
+		// Admin, staff and export-only sessions hold no suite key: never expected, never allowed.
+		present, delivered, _ := claims.KeyringDelivery(org)
+		present = present && !appAdmin && user.Role != users.RoleAdmin && org != s.staffOrg
 		sess.KeyringBinding = &keyringhandoff.Binding{HandoffExpected: present, Issuer: claims.Issuer, OrgID: org,
 			UserID: claims.Sub, ClientID: settings.ClientID, RedirectURI: s.ssoRedirectURI(), Code: code, Nonce: nonce, KeyringPK: parts[4]}
 		sess.KeyringBindingAt, sess.KeyringDelivered = time.Now(), present && delivered

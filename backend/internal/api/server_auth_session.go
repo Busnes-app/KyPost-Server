@@ -107,12 +107,12 @@ type Session struct {
 	// the browser claims within keyringhandoff.BindingTTL of KeyringBindingAt;
 	// KeyringDelivered is KyIdentity's own evidence that it handed over a key.
 	KeyringBinding   *keyringhandoff.Binding `json:",omitempty"`
-	KeyringBindingAt time.Time               `json:",omitempty"`
+	KeyringBindingAt time.Time               `json:",omitzero"`
 	KeyringDelivered bool                    `json:",omitempty"`
 	// InitialKey* is the 60-second, single-use allowance for the first key's two writes: with
 	// no fingerprint it allows the v4 write; once that records the fingerprint and revision it
 	// created, it allows the v6 write against them, which clears it.
-	InitialKeyUntil time.Time `json:",omitempty"`
+	InitialKeyUntil time.Time `json:",omitzero"`
 	InitialKeyFP    string    `json:",omitempty"`
 	InitialKeyRev   uint64    `json:",omitempty"`
 }
@@ -1361,6 +1361,9 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	if now.Sub(sess.ExpiresAt.Add(-sessionIdleTimeout)) >= sessionSlideGranularity {
 		if _, err := s.changeSession(r.Context(), cookie.Value, func(cur *Session) bool {
 			cur.ExpiresAt = now.Add(sessionIdleTimeout)
+			if cur.KeyringBinding != nil && now.Sub(cur.KeyringBindingAt) >= keyringhandoff.BindingTTL {
+				cur.KeyringBinding, cur.KeyringBindingAt, cur.KeyringDelivered = nil, time.Time{}, false // never claimed
+			}
 			return true
 		}); err != nil {
 			return AuthContext{}, false, err

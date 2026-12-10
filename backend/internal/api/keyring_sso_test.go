@@ -238,14 +238,76 @@ func TestKeyringBindingRefusals(t *testing.T) {
 		t.Error("an expired binding opened the allowance")
 	}
 
-	// A token for another org, or without the claim, is never handoff_expected.
-	other := hostedClaims(true)
-	other["keyring_handoff"] = map[string]any{"org_id": orgB, "delivered": true}
-	cookie, _ = keyringSignIn(t, srv, idp, other, pk)
+	// A token without the claim is never handoff_expected.
+	none := hostedClaims(true)
+	delete(none, "keyring_handoff")
+	cookie, _ = keyringSignIn(t, srv, idp, none, pk)
 	var b keyringhandoff.Binding
 	_ = json.Unmarshal(claimBinding(t, srv, cookie).Body.Bytes(), &b)
 	if b.HandoffExpected {
-		t.Error("a claim for another org set handoff_expected")
+		t.Error("a missing claim set handoff_expected")
+	}
+}
+
+// A keyring_handoff for another org (or malformed) fails the callback: no session, no binding.
+func TestKeyringHandoffOrgMismatchRefusesSignIn(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+	for name, claim := range map[string]any{
+		"another org": map[string]any{"org_id": orgB, "delivered": true},
+		"no org":      map[string]any{"delivered": true},
+		"malformed":   "x",
+	} {
+		c := hostedClaims(true)
+		c["keyring_handoff"] = claim
+		cookie, rec := keyringSignIn(t, srv, idp, c, pk)
+		if cookie != nil || rec.Code == http.StatusFound {
+			t.Errorf("%s: callback %d, session %v; want a refusal and no session", name, rec.Code, cookie != nil)
+		}
+	}
+}
+
+// An admin or staff session is never handoff_expected and never gets the allowance, even when
+// KyIdentity says it delivered a key.
+func TestKeyringAdminSessionGetsNoAllowance(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	provisionMember(t, srv, db, "boss", staffOrg, "kypost.admin")
+	pk := testKeyringPK(t)
+	c := map[string]any{"sub": "boss", "preferred_username": "u_boss", "roles": []string{"kypost.admin"}, "org_id": staffOrg,
+		"keyring_handoff": map[string]any{"org_id": staffOrg, "delivered": true}}
+	cookie, rec := keyringSignIn(t, srv, idp, c, pk)
+	if cookie == nil {
+		t.Fatalf("sign-in: %d %s", rec.Code, rec.Body)
+	}
+	var b keyringhandoff.Binding
+	_ = json.Unmarshal(claimBinding(t, srv, cookie).Body.Bytes(), &b)
+	if b.HandoffExpected {
+		t.Error("an admin session was handoff_expected")
+	}
+	if sessionOfCookie(t, srv, cookie).InitialKeyUntil.After(time.Now()) {
+		t.Error("an admin session opened the allowance")
+	}
+}
+
+// A binding nobody claimed leaves the session row once past its TTL.
+func TestKeyringUnclaimedBindingIsDropped(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	cookie, _ := keyringSignIn(t, srv, idp, hostedClaims(true), testKeyringPK(t))
+	if ok, err := srv.changeSession(context.Background(), cookie.Value, func(s *Session) bool {
+		s.KeyringBindingAt = time.Now().Add(-keyringhandoff.BindingTTL - time.Second)
+		s.ExpiresAt = time.Now().Add(sessionIdleTimeout - 2*sessionSlideGranularity)
+		return true
+	}); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.Host = ssoTestHost
+	req.AddCookie(cookie)
+	srv.routes().ServeHTTP(httptest.NewRecorder(), req)
+	if sess := sessionOfCookie(t, srv, cookie); sess.KeyringBinding != nil || sess.KeyringDelivered {
+		t.Error("an expired, unclaimed binding stayed on the session")
 	}
 }
 
@@ -312,10 +374,10 @@ func TestKeyringAllowanceCoversTheOrderedPairOnly(t *testing.T) {
 		t.Fatal("an expired allowance wrote")
 	}
 	grant(time.Minute)
-	if w := call("/api/pgp/identity/client", map[string]any{"publicKey": v4.ArmoredPublicKey, "wrapped": `{"v":2}`, "source": "generated"}); w.Code == 200 {
+	if w := call("/api/pgp/identity/client", map[string]any{"publicKey": v4.ArmoredPublicKey, "wrapped": `{"v":2}`, "source": "generated", "expectedRevision": 0}); w.Code == 200 {
 		t.Fatal("the allowance accepted a password-wrapped key")
 	}
-	if w := call("/api/pgp/identity/client", map[string]any{"publicKey": v4.ArmoredPublicKey, "wrapped": keyringEnvelope(), "source": "imported"}); w.Code == 200 {
+	if w := call("/api/pgp/identity/client", map[string]any{"publicKey": v4.ArmoredPublicKey, "wrapped": keyringEnvelope(), "source": "imported", "expectedRevision": 0}); w.Code == 200 {
 		t.Fatal("the allowance accepted an imported key")
 	}
 	// The v6 write cannot come first.
@@ -381,7 +443,9 @@ func TestKeyringAllowanceCoversTheOrderedPairOnly(t *testing.T) {
 	// A fresh allowance is stage 0: it covers no v6 write and no replacement of the key.
 	grant(time.Minute)
 	stepUp("v6 write at stage 0", call("/api/pgp/identity/pqc", pqc(cur.PGPRevision, cur.PGPFingerprint, keyringEnvelope())))
-	stepUp("replacing a stored key", call("/api/pgp/identity/client", first))
+	// The current revision, so only the insert-only rule can refuse it.
+	replace := map[string]any{"publicKey": v4.ArmoredPublicKey, "wrapped": keyringEnvelope(), "source": "generated", "expectedRevision": cur.PGPRevision}
+	stepUp("replacing a stored key", call("/api/pgp/identity/client", replace))
 	if ok, err := s.changeSession(context.Background(), cookie.Value, func(x *Session) bool {
 		x.InitialKeyUntil, x.InitialKeyFP, x.InitialKeyRev = atStage1.InitialKeyUntil, atStage1.InitialKeyFP, atStage1.InitialKeyRev
 		return true
@@ -401,12 +465,17 @@ func TestKeyringAllowanceCoversTheOrderedPairOnly(t *testing.T) {
 
 func TestKeyringClaimParsing(t *testing.T) {
 	c := &sso.SSOTokenClaims{KeyringHandoff: json.RawMessage(`{"org_id":"o","delivered":true}`)}
-	if p, d := c.KeyringDelivery("o"); !p || !d {
+	if p, d, ok := c.KeyringDelivery("o"); !p || !d || !ok {
 		t.Fatal("matching claim")
 	}
-	for _, raw := range []string{``, `null`, `"x"`, `{"org_id":"p","delivered":true}`, `{"delivered":true}`} {
-		if p, d := (&sso.SSOTokenClaims{KeyringHandoff: json.RawMessage(raw)}).KeyringDelivery("o"); p || d {
-			t.Errorf("%q read as present", raw)
+	for _, raw := range []string{``, `null`} {
+		if p, d, ok := (&sso.SSOTokenClaims{KeyringHandoff: json.RawMessage(raw)}).KeyringDelivery("o"); p || d || !ok {
+			t.Errorf("%q: absent claim must be ok and not present", raw)
+		}
+	}
+	for _, raw := range []string{`"x"`, `{"org_id":"p","delivered":true}`, `{"delivered":true}`} {
+		if p, d, ok := (&sso.SSOTokenClaims{KeyringHandoff: json.RawMessage(raw)}).KeyringDelivery("o"); p || d || ok {
+			t.Errorf("%q read as acceptable", raw)
 		}
 	}
 }

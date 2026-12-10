@@ -30,6 +30,7 @@ let calls: Call[];
 let user: PGPBootstrap;
 let binding: Record<string, unknown> | null;
 let failPqc: boolean;
+let failClient: boolean;
 
 vi.mock("../api/client", async (original) => ({
   ...(await original<object>()),
@@ -43,6 +44,7 @@ vi.mock("../api/client", async (original) => ({
       return b;
     }
     if (path === "/api/pgp/identity/client") {
+      if (failClient) throw new Error("network");
       const info = await wasmEngine.inspect(body.publicKey as string);
       user = { ...user, hasIdentity: true, protection: "client", fingerprint: info.fingerprint, publicKey: body.publicKey as string, wrappedPrivateKey: body.wrapped as string, pgpRevision: 1 };
       return { fingerprint: info.fingerprint, publicKey: body.publicKey, pgpRevision: 1 };
@@ -66,7 +68,7 @@ const loc = { origin: "https://mail.example.test", pathname: "/read", search: ""
 
 beforeEach(() => {
   vi.resetModules();
-  calls = []; binding = null; failPqc = false;
+  calls = []; binding = null; failPqc = false; failClient = false;
   seeds.clear(); kekRecord = undefined; store.clear(); loc.hash = ""; loc.replace.mockClear();
   user = { hasIdentity: false, protection: "", fingerprint: "", keyId: "", publicKey: "", keySource: "", createdAt: "", wrappedPrivateKey: "", unlockRequired: false,
     canDecryptServerSide: false, migrationAvailable: false, signerKeys: [], suggestedUserIDs: ["member@example.test"], displayName: "Member", pgpRevision: 0 };
@@ -144,34 +146,53 @@ describe("hosted keyring", () => {
     expect((await import("./pgpSession")).pgpSessionState().unlocked).toBe(true);
   });
 
-  it("leaves the retry screen after a failure between the two writes, restarting sign-in once", async () => {
+  it("goes straight to the retry screen after a failure between the two writes, with no restart", async () => {
     const { mod } = await handoff();
     failPqc = true;
     await mod.bringUpHostedKeyring(SCOPE);
-    // The key exists without v6; the first failure restarts the handoff once.
     expect(user.hasIdentity && !user.publicKeyV6).toBe(true);
-    expect(loc.replace).toHaveBeenCalledTimes(2); // the sign-in, then the restart
-    // Second failure: stop on the retry screen, never a passphrase or a second key.
-    const { mod: again } = await handoff();
-    await again.bringUpHostedKeyring(SCOPE);
-    expect(again.keyringStatus()).toMatchObject({ status: "retry" });
-    expect(calls.filter((c) => c.path === "/api/pgp/identity/client")).toHaveLength(1);
+    expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+    expect(loc.replace).toHaveBeenCalledTimes(1); // the sign-in only
     // The retry screen runs step 2 alone, and finishes.
     failPqc = false;
-    await again.retryHostedSetup(SCOPE);
-    expect(again.keyringStatus()).toEqual({ status: "ready" });
+    await mod.retryHostedSetup(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
     expect(user.publicKeyV6).toBeTruthy();
     expect(calls.filter((c) => c.path === "/api/pgp/identity/client")).toHaveLength(1);
   });
 
+  it("restarts sign-in once when the first write itself fails, then stops on the retry screen", async () => {
+    const { mod } = await handoff();
+    failClient = true;
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(loc.replace).toHaveBeenCalledTimes(2); // the sign-in, then the restart
+    const { mod: again } = await handoff();
+    await again.bringUpHostedKeyring(SCOPE);
+    expect(again.keyringStatus()).toMatchObject({ status: "retry" });
+  });
+
   it("lands on the retry screen, not a stuck check, when the restart itself fails", async () => {
     const { mod } = await handoff();
-    failPqc = true;
+    failClient = true;
     loc.replace.mockImplementationOnce(() => {
       throw new Error("navigation blocked");
     });
     await mod.bringUpHostedKeyring(SCOPE);
     expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+  });
+
+  it("shows the retry screen, and writes nothing, on a cached-key reload with v4 and no v6", async () => {
+    const { mod } = await handoff();
+    failPqc = true;
+    await mod.bringUpHostedKeyring(SCOPE);
+    failPqc = false;
+    calls.length = 0;
+    clearPGPSession();
+    vi.resetModules();
+    const again = await import("./hostedKeyring");
+    await again.bringUpHostedKeyring(SCOPE);
+    expect(again.keyringStatus()).toMatchObject({ status: "retry", message: "Finish email encryption setup." });
+    expect(calls).toEqual([]);
   });
 
   it.each([
@@ -193,6 +214,7 @@ describe("hosted keyring", () => {
     await mod.bringUpHostedKeyring(SCOPE);
     expect(mod.keyringStatus()).toEqual({ status: "locked", code: "binding_expired" });
     expect(kekRecord).toBeUndefined();
+    expect(seeds.size).toBe(0);
     expect(calls.some((c) => c.path.startsWith("/api/pgp/"))).toBe(false);
   });
 

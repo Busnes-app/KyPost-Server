@@ -355,18 +355,21 @@ type SSOTokenClaims struct {
 	KeyringHandoff json.RawMessage `json:"keyring_handoff"`
 }
 
-// KeyringDelivery reads the keyring_handoff claim. present is false when it is absent or
-// malformed or names another org; delivered is KyIdentity's own verdict that it handed the
-// browser a key, never a browser assertion.
-func (c *SSOTokenClaims) KeyringDelivery(org string) (present, delivered bool) {
+// KeyringDelivery reads the keyring_handoff claim. present is false when it is absent; delivered
+// is KyIdentity's own verdict that it handed the browser a key, never a browser assertion. ok is
+// false for a claim that is malformed or names another org: the sign-in must be refused.
+func (c *SSOTokenClaims) KeyringDelivery(org string) (present, delivered, ok bool) {
+	if len(c.KeyringHandoff) == 0 || string(c.KeyringHandoff) == "null" {
+		return false, false, true
+	}
 	var k struct {
 		OrgID     string `json:"org_id"`
 		Delivered bool   `json:"delivered"`
 	}
-	if len(c.KeyringHandoff) == 0 || json.Unmarshal(c.KeyringHandoff, &k) != nil || k.OrgID == "" || k.OrgID != org {
-		return false, false
+	if json.Unmarshal(c.KeyringHandoff, &k) != nil || k.OrgID == "" || k.OrgID != org {
+		return false, false, false
 	}
-	return true, k.Delivered
+	return true, k.Delivered, true
 }
 
 // TenantClaims returns the token's org_id and whether it is an export-only token. Only
