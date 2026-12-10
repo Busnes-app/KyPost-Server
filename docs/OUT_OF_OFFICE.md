@@ -148,7 +148,7 @@ reply is on and inside its period. Only then does it fetch the raw message.
 | Route | Auth | Notes |
 |---|---|---|
 | `GET /api/mail/out-of-office` | session or paired device (`withMailAuth`) | `{settings…, active, remoteAllowed}`. `no-store`. |
-| `PUT /api/mail/out-of-office` | session + CSRF (`withAuth`), confirmed (`withSettingStepUp`) | Whole document, 32 KiB body limit, unknown fields refused. Needs the account credential (`authSecret` in the body) or, for a KySignOn session, an action-bound KySignOn confirmation (`403 sso_step_up_required`, replay with `X-Kypost-Step-Up`). Exception: a save that leaves the reply off with its texts and audience unchanged (the inbox Turn off) needs none. A change puts a notice in the user's own inbox. Answers the stored document. |
+| `PUT /api/mail/out-of-office` | session + CSRF (`withAuth`), confirmed (`withSettingStepUp`) | Whole document, 32 KiB body limit, unknown fields refused. Needs the account credential (`authSecret` in the body) or, for a KySignOn session, an action-bound KySignOn confirmation (`403 sso_step_up_required`, replay with `X-Kypost-Step-Up`). Exception: a save that only turns a live reply off, with every other field as stored when the save runs (the inbox Turn off), needs none; any other difference needs the confirmation. A change is queued with the save and the poller puts a notice in the user's own inbox, retrying until it arrives. Answers the stored document. |
 | MCP `get_out_of_office` | any agent token | |
 | MCP `set_out_of_office` | `mcp:organize` | Rules above. |
 

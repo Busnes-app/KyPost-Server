@@ -12,7 +12,7 @@ separate from these, and never read this API.
 whole document. Signatures go out in the user's name, so PUT is confirmed
 (`withSettingStepUp`): the account credential as `authSecret` in the body, or for a
 KySignOn session an action-bound KySignOn confirmation (`403 sso_step_up_required`,
-replayed with `X-Kypost-Step-Up`). A change puts a notice in the user's own inbox.
+replayed with `X-Kypost-Step-Up`). A change is queued with the save and the poller puts a notice in the user's own inbox, retrying until it arrives.
 The body is 256 KiB at most:
 
 ```json

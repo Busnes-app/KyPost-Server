@@ -325,6 +325,29 @@ type UserSettings struct {
 	// MaskedAddresses are the user's own masked and disposable addresses,
 	// never removed: a deleted one stays here and reserved in the ledger.
 	MaskedAddresses []MaskedAddress `yaml:"maskedAddresses,omitempty" json:"-"`
+	// PendingNotices are change notices written with the change and not yet
+	// in the user's inbox; the poller delivers and removes them.
+	PendingNotices []PendingNotice `yaml:"pendingNotices,omitempty" json:"-"`
+}
+
+// PendingNotice says that What, a setting that goes out in the user's name,
+// changed at At (unix seconds).
+type PendingNotice struct {
+	ID   string `yaml:"id"`
+	What string `yaml:"what"`
+	At   int64  `yaml:"at"`
+}
+
+// MaxPendingNotices bounds PendingNotices; past it the oldest is dropped.
+const MaxPendingNotices = 20
+
+// QueueNotice records, in the settings write that changes what, the notice
+// the user is owed. Call it inside UpdateUserSettings.
+func (s *UserSettings) QueueNotice(what string) {
+	s.PendingNotices = append(s.PendingNotices, PendingNotice{ID: crand.Text(), What: what, At: time.Now().Unix()})
+	if n := len(s.PendingNotices) - MaxPendingNotices; n > 0 {
+		s.PendingNotices = s.PendingNotices[n:]
+	}
 }
 
 // MaskedAddress is a user-made address on the owner's primary mailbox, a

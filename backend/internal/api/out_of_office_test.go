@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +16,10 @@ import (
 func oooPut(t *testing.T, srv *Server, u users.User, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	srv.handleOutOfOffice(rec, authedRequestForTest(httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", strings.NewReader(body)), u))
+	req := authedRequestForTest(httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", strings.NewReader(body)), u)
+	// As if withSettingStepUp had confirmed the caller.
+	req = req.WithContext(context.WithValue(req.Context(), settingConfirmKey{}, func() bool { return true }))
+	srv.handleOutOfOffice(rec, req)
 	return rec
 }
 

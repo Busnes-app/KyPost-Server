@@ -376,17 +376,15 @@ func (s *Server) handleSignatures(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		changed := false
 		if err := config.UpdateUserSettings(path, func(settings *config.UserSettings) error {
-			changed = !reflect.DeepEqual(settings.Signatures, prefs)
+			if !reflect.DeepEqual(settings.Signatures, prefs) {
+				settings.QueueNotice("email signatures")
+			}
 			settings.Signatures = prefs
 			return nil
 		}); err != nil {
 			http.Error(w, "failed to save signatures", documentStatus(err, http.StatusInternalServerError))
 			return
-		}
-		if changed {
-			s.noticeSettingChanged(r.Context(), ac.UserID, "email signatures")
 		}
 		writeJSON(w, http.StatusOK, prefs)
 	}

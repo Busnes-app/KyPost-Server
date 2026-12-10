@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -133,17 +132,34 @@ func (s *Server) loadOutOfOffice(userID string) (config.OutOfOffice, error) {
 	return st.OutOfOffice, err
 }
 
+// errOOOConfirm: an unconfirmed save asked for more than turning the reply off.
+var errOOOConfirm = errors.New("out-of-office change needs confirming")
+
 // saveOutOfOffice applies change to the stored setting under the settings
-// lock and validates the result.
+// lock, validates the result and queues the change notice in the same write.
 func (s *Server) saveOutOfOffice(userID string, change func(prev config.OutOfOffice) (config.OutOfOffice, error)) (config.OutOfOffice, error) {
+	return s.saveOOO(userID, false, change)
+}
+
+// saveOOO is saveOutOfOffice; with unconfirmed set it refuses, under the same
+// lock, anything but turning the live reply off with every other
+// user-controlled field as stored (errOOOConfirm).
+func (s *Server) saveOOO(userID string, unconfirmed bool, change func(prev config.OutOfOffice) (config.OutOfOffice, error)) (config.OutOfOffice, error) {
 	var saved config.OutOfOffice
 	err := config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
-		next, err := change(st.OutOfOffice)
+		prev := st.OutOfOffice
+		next, err := change(prev)
 		if err != nil {
 			return oooInputError{err}
 		}
-		if next, err = config.NormalizeOutOfOffice(st.OutOfOffice, next, s.oooRemoteAllowed()); err != nil {
+		if next, err = config.NormalizeOutOfOffice(prev, next, s.oooRemoteAllowed()); err != nil {
 			return oooInputError{err}
+		}
+		if unconfirmed && !oooTurnOff(prev, next) {
+			return errOOOConfirm
+		}
+		if !oooSame(prev, next) {
+			st.QueueNotice("out-of-office reply")
 		}
 		st.OutOfOffice, saved = next, next
 		return nil
@@ -151,34 +167,17 @@ func (s *Server) saveOutOfOffice(userID string, change func(prev config.OutOfOff
 	return saved, err
 }
 
+// oooTurnOff reports whether next only turns prev off: no other
+// user-controlled field differs, so it can put no new words in anyone's mailbox.
+func oooTurnOff(prev, next config.OutOfOffice) bool {
+	prev.Remote, prev.Enabled = prev.RemoteMode(), false
+	return !next.Enabled && reflect.DeepEqual(prev, next)
+}
+
 // oooSame reports whether a and b are the same reply as the user set it.
 func oooSame(a, b config.OutOfOffice) bool {
 	a.Period, a.CalendarRemoteTexts, b.Period, b.CalendarRemoteTexts = "", nil, "", nil
 	return reflect.DeepEqual(a, b)
-}
-
-// noticeOOOChange tells the user when their out-of-office reply changed.
-func (s *Server) noticeOOOChange(ctx context.Context, userID string, prev, saved config.OutOfOffice) {
-	if !oooSame(prev, saved) {
-		s.noticeSettingChanged(ctx, userID, "out-of-office reply")
-	}
-}
-
-// oooTurnOffOnly is withSettingStepUp's free pass for the out-of-office PUT:
-// a request that leaves the reply off and keeps its texts and audience as
-// stored can put no new words in anyone's mailbox, so the one-click Turn off
-// needs no confirmation.
-func (s *Server) oooTurnOffOnly(userID string, body []byte) bool {
-	var req config.OutOfOffice
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	prev, err := s.loadOutOfOffice(userID)
-	if err != nil || dec.Decode(&req) != nil {
-		return false
-	}
-	next, err := config.NormalizeOutOfOffice(prev, req, s.oooRemoteAllowed())
-	return err == nil && !next.Enabled && next.LocalMessage == prev.LocalMessage &&
-		next.Remote == prev.RemoteMode() && next.RemoteMessage == prev.RemoteMessage
 }
 
 // handleOutOfOffice reads (session or paired device) and replaces (session,
@@ -218,8 +217,21 @@ func (s *Server) handleOutOfOffice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid out-of-office payload"})
 		return
 	}
-	var prev config.OutOfOffice
-	saved, err := s.saveOutOfOffice(ac.UserID, func(p config.OutOfOffice) (config.OutOfOffice, error) { prev = p; return req, nil })
+	put := func(unconfirmed bool) (config.OutOfOffice, error) {
+		return s.saveOOO(ac.UserID, unconfirmed, func(config.OutOfOffice) (config.OutOfOffice, error) { return req, nil })
+	}
+	confirm, _ := r.Context().Value(settingConfirmKey{}).(func() bool)
+	if confirm == nil {
+		http.Error(w, "this action cannot be confirmed", http.StatusInternalServerError)
+		return
+	}
+	saved, err := put(true)
+	if errors.Is(err, errOOOConfirm) {
+		if !confirm() {
+			return
+		}
+		saved, err = put(false)
+	}
 	switch {
 	case errors.Is(err, errOOOInput):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -229,7 +241,6 @@ func (s *Server) handleOutOfOffice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logger.Info("out-of-office settings saved", "user_id", ac.UserID)
-	s.noticeOOOChange(r.Context(), ac.UserID, prev, saved)
 	view := s.oooView(ac.UserID, saved)
 	view.CalendarSync = s.syncOOOCalendar(r.Context(), ac.UserID, saved)
 	s.syncOOOMessages(r.Context(), ac.UserID, saved)

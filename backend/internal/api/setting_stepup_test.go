@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -45,10 +46,24 @@ func settingStepUpUser(t *testing.T) (*Server, users.User, *noticeMail) {
 	return srv, u, mail
 }
 
+// queued is the change notices waiting for the poller to deliver.
+func queued(t *testing.T, srv *Server, userID string) []string {
+	t.Helper()
+	st, err := config.LoadUserSettings(srv.userSettingsPath(userID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, n := range st.PendingNotices {
+		out = append(out, n.What)
+	}
+	return out
+}
+
 // Changing what goes out in the user's name takes the account password now,
 // not just a session, and the user is told in their inbox when it changed.
 func TestSignatureAndOOOWritesNeedTheCredential(t *testing.T) {
-	srv, u, mail := settingStepUpUser(t)
+	srv, u, _ := settingStepUpUser(t)
 	good := authSecretFor(srv, "pw-gwen-testpassword")
 	sig := map[string]any{"signatures": []map[string]string{{"id": "a", "name": "A", "text": "See https://example.org"}}, "defaultId": "a", "byAddress": map[string]string{}, "onReply": true, "onForward": true}
 	ooo := map[string]any{"enabled": true, "localMessage": "Away, see https://example.org", "remote": "off"}
@@ -67,24 +82,24 @@ func TestSignatureAndOOOWritesNeedTheCredential(t *testing.T) {
 			}
 			return doJSONAuth(srv, srv.routes().ServeHTTP, http.MethodPut, c.path, body, u.ID).Code
 		}
-		before := len(mail.notices)
+		before := len(queued(t, srv, u.ID))
 		if code := put(""); code != http.StatusForbidden {
 			t.Fatalf("%s: a session alone saved: %d", c.path, code)
 		}
 		if code := put(authSecretFor(srv, "not-the-password")); code != http.StatusForbidden {
 			t.Fatalf("%s: a wrong password saved: %d", c.path, code)
 		}
-		if len(mail.notices) != before {
-			t.Fatalf("%s: a refused write sent a notice", c.path)
+		if len(queued(t, srv, u.ID)) != before {
+			t.Fatalf("%s: a refused write queued a notice", c.path)
 		}
 		if code := put(good); code != http.StatusOK {
 			t.Fatalf("%s: the owner's password was refused: %d", c.path, code)
 		}
-		if len(mail.notices) != before+1 || !strings.Contains(mail.notices[before], "Subject: Your "+c.what+" changed") {
-			t.Fatalf("%s: notices = %q, want one for the change", c.path, mail.notices[before:])
+		if q := queued(t, srv, u.ID); len(q) != before+1 || q[before] != c.what {
+			t.Fatalf("%s: queued = %q, want one for the change", c.path, q[before:])
 		}
-		if code := put(good); code != http.StatusOK || len(mail.notices) != before+1 {
-			t.Fatalf("%s: unchanged save: %d, %d notices, want 200 and no new one", c.path, code, len(mail.notices)-before)
+		if code := put(good); code != http.StatusOK || len(queued(t, srv, u.ID)) != before+1 {
+			t.Fatalf("%s: unchanged save: %d, %d queued, want 200 and no new one", c.path, code, len(queued(t, srv, u.ID))-before-1)
 		}
 	}
 	o, _ := srv.loadOutOfOffice(u.ID)
@@ -97,7 +112,7 @@ func TestSignatureAndOOOWritesNeedTheCredential(t *testing.T) {
 // The one-click Turn off needs no password, but only while it changes nothing
 // anyone would read.
 func TestOOOTurnOffIsFree(t *testing.T) {
-	srv, u, mail := settingStepUpUser(t)
+	srv, u, _ := settingStepUpUser(t)
 	if _, err := srv.saveOutOfOffice(u.ID, func(o config.OutOfOffice) (config.OutOfOffice, error) {
 		o.Enabled, o.LocalMessage = true, "Away."
 		return o, nil
@@ -119,8 +134,72 @@ func TestOOOTurnOffIsFree(t *testing.T) {
 	if o, _ := srv.loadOutOfOffice(u.ID); o.Enabled || o.LocalMessage != "Away." {
 		t.Fatalf("after turn off: %+v", o)
 	}
-	if len(mail.notices) != 1 {
-		t.Fatalf("turn off sent %d notices, want 1", len(mail.notices))
+	if q := queued(t, srv, u.ID); len(q) != 2 {
+		t.Fatalf("queued %q, want the setup's notice and the turn off's", q)
+	}
+}
+
+// The free Turn off may change nothing but Enabled: a period, time zone or
+// calendar change smuggled into it needs the password.
+func TestOOOTurnOffCannotSmuggleOtherFields(t *testing.T) {
+	srv, u, _ := settingStepUpUser(t)
+	live := map[string]any{"enabled": true, "localMessage": "Away.", "remote": "off",
+		"start": "2026-12-20T00:00:00Z", "end": "2026-12-30T00:00:00Z", "timeZone": "Europe/Berlin", "calendarAway": true}
+	if _, err := srv.saveOutOfOffice(u.ID, func(config.OutOfOffice) (config.OutOfOffice, error) {
+		return config.OutOfOffice{Enabled: true, LocalMessage: "Away.", Start: "2026-12-20T00:00:00Z", End: "2026-12-30T00:00:00Z", TimeZone: "Europe/Berlin", CalendarAway: true}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(edit map[string]any) int {
+		body := map[string]any{}
+		for k, v := range live {
+			body[k] = v
+		}
+		body["enabled"] = false
+		for k, v := range edit {
+			body[k] = v
+		}
+		return doJSONAuth(srv, srv.routes().ServeHTTP, http.MethodPut, "/api/mail/out-of-office", body, u.ID).Code
+	}
+	for name, edit := range map[string]map[string]any{
+		"start": {"start": "2026-12-01T00:00:00Z"}, "end": {"end": "2027-06-01T00:00:00Z"},
+		"timeZone": {"timeZone": "Asia/Tokyo"}, "calendarAway": {"calendarAway": false},
+		"calendarTentative": {"calendarTentative": true},
+	} {
+		if code := put(edit); code != http.StatusForbidden {
+			t.Fatalf("a turn off changing %s passed unconfirmed: %d", name, code)
+		}
+		if o, _ := srv.loadOutOfOffice(u.ID); !o.Enabled || o.TimeZone != "Europe/Berlin" || o.Start != "2026-12-20T00:00:00Z" || o.End != "2026-12-30T00:00:00Z" || !o.CalendarAway || o.CalendarTentative {
+			t.Fatalf("%s: a refused turn off still changed the reply: %+v", name, o)
+		}
+	}
+	if code := put(nil); code != http.StatusOK {
+		t.Fatalf("a plain turn off: %d", code)
+	}
+}
+
+// The turn-off is judged against the live value under the settings lock: one
+// built from a snapshot that a newer confirmed save has since replaced is
+// refused, and overwrites nothing.
+func TestOOOTurnOffRefusedAfterNewerSave(t *testing.T) {
+	srv, u, _ := settingStepUpUser(t)
+	if _, err := srv.saveOutOfOffice(u.ID, func(config.OutOfOffice) (config.OutOfOffice, error) {
+		return config.OutOfOffice{Enabled: true, LocalMessage: "Away."}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stale := config.OutOfOffice{LocalMessage: "Away."}
+	if _, err := srv.saveOutOfOffice(u.ID, func(config.OutOfOffice) (config.OutOfOffice, error) {
+		return config.OutOfOffice{Enabled: true, LocalMessage: "Newer text", TimeZone: "Asia/Tokyo"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := srv.saveOOO(u.ID, true, func(config.OutOfOffice) (config.OutOfOffice, error) { return stale, nil })
+	if !errors.Is(err, errOOOConfirm) {
+		t.Fatalf("a stale turn off: err = %v, want errOOOConfirm", err)
+	}
+	if o, _ := srv.loadOutOfOffice(u.ID); !o.Enabled || o.LocalMessage != "Newer text" || o.TimeZone != "Asia/Tokyo" {
+		t.Fatalf("the stale turn off overwrote the newer save: %+v", o)
 	}
 }
 

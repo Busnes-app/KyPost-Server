@@ -56,9 +56,7 @@ func (t mcpTools) setOutOfOffice(ctx context.Context, _ *mcp.CallToolRequest, in
 	if ok, _ := t.s.accountWriteLimiter.allow(t.caller.user.ID); !ok {
 		return nil, oooAgentView{}, errors.New(msgSlowDown)
 	}
-	var before config.OutOfOffice
 	saved, err := t.s.saveOutOfOffice(t.caller.user.ID, func(prev config.OutOfOffice) (config.OutOfOffice, error) {
-		before = prev
 		if in.Enabled && prev.RemoteMode() != config.RemoteOff {
 			return prev, errors.New(msgRemoteOOO)
 		}
@@ -80,7 +78,6 @@ func (t mcpTools) setOutOfOffice(ctx context.Context, _ *mcp.CallToolRequest, in
 		}
 		return nil, oooAgentView{}, errors.New("settings unavailable")
 	}
-	t.s.noticeOOOChange(ctx, t.caller.user.ID, before, saved)
 	t.s.syncOOOCalendar(ctx, t.caller.user.ID, saved)
 	t.s.syncOOOMessages(ctx, t.caller.user.ID, saved)
 	t.log("out_of_office", "1", "0")
