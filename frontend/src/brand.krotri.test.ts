@@ -23,7 +23,7 @@ describe("brand (Krotri)", () => {
     expect(LEGAL_LINKS).toEqual({ eula: "https://krotri.com/eula.html", privacy: "https://krotri.com/privacy.html" });
   });
 
-  it("renders safe new-tab legal links above the exact operator text", () => {
+  it("renders safe new-tab legal links above the exact operator text and the code notice", () => {
     const node = document.createElement("div");
     node.innerHTML = renderToStaticMarkup(createElement(LegalFooter));
     const links = [...node.querySelectorAll("a")];
@@ -31,7 +31,10 @@ describe("brand (Krotri)", () => {
       ["EULA", LEGAL_LINKS?.eula, "_blank", "noopener noreferrer"],
       ["Privacy Policy", LEGAL_LINKS?.privacy, "_blank", "noopener noreferrer"],
     ]);
-    expect(node.querySelector(".ky-legal-line")?.textContent).toBe(OPERATOR_LINE);
+    expect([...node.querySelectorAll(".ky-legal-line")].map((p) => [p.textContent, p.getAttribute("role")])).toEqual([
+      [OPERATOR_LINE, null],
+      ["Code not verified: you're trusting Krotri's server for this page.", "note"],
+    ]);
     expect(node.querySelector("footer")?.lastElementChild?.className).toBe("ky-legal-line");
   });
 

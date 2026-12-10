@@ -1765,8 +1765,7 @@ func (s *Server) handleFrontend(w http.ResponseWriter, r *http.Request) {
 					if strings.HasPrefix(relPath, "assets/") {
 						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 					} else if relPath == "index.html" {
-						w.Header().Set("Cache-Control", "no-cache")
-						w.Header().Set("Content-Security-Policy", appShellPolicy(s.contentSecurityPolicy()))
+						s.setAppShellHeaders(w)
 					}
 					// http.ServeContent falls back to mime.TypeByExtension,
 					// whose builtin table has no .woff2 and whose only other
@@ -1790,13 +1789,25 @@ func (s *Server) handleFrontend(w http.ResponseWriter, r *http.Request) {
 	// index.html names the current hashed bundles: browsers revalidate it, so a
 	// tab opened after an upgrade loads the new build.
 	if _, err := os.Stat(indexPath); err == nil {
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Content-Security-Policy", appShellPolicy(s.contentSecurityPolicy()))
+		s.setAppShellHeaders(w)
 		http.ServeFile(w, r, indexPath)
 		return
 	}
 
 	http.Error(w, "frontend assets not found; build frontend and set FRONTEND_DIR", http.StatusNotFound)
+}
+
+// appShellIntegrityPolicy refuses, in the hosted build, any script the app shell loads without
+// SRI: that build is one script hashed into index.html (frontend vite.config.ts ky-sri). Other
+// builds load unhashed, code-split chunks and send no policy.
+var appShellIntegrityPolicy = map[bool]string{true: "blocked-destinations=(script)"}[config.HostedBuild]
+
+func (s *Server) setAppShellHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Security-Policy", appShellPolicy(s.contentSecurityPolicy()))
+	if appShellIntegrityPolicy != "" {
+		w.Header().Set("Integrity-Policy", appShellIntegrityPolicy)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

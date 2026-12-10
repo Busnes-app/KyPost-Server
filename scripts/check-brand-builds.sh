@@ -20,13 +20,36 @@ check() { # profile dist title manifest-name manifest-short-name foreign-pattern
   if sed 's/\[Encrypted\] Email sent by Krotri Mail//g' "$2"/assets/*.js | grep -- "$6" >/dev/null; then echo "::error::the $1 bundle names $6" >&2; exit 1; fi
   grep -q "$7" "$2"/assets/*.js || { echo "::error::the $1 bundle never names $3" >&2; exit 1; }
 }
+# The hosted (Krotri) build is served with an enforcing Integrity-Policy: its index.html loads one
+# script and one stylesheet, each with the SHA-384 of the file as built, and the script pins every
+# Wasm module it fetches (frontend vite.config.ts ky-sri). The Ky build carries no integrity at all.
+sri() { # dist hosted(1|0)
+  node -e '
+    const fs = require("fs"), crypto = require("crypto"), [dir, hosted] = process.argv.slice(1);
+    const hash = (f) => "sha384-" + crypto.createHash("sha384").update(fs.readFileSync(dir + "/" + f)).digest("base64");
+    const html = fs.readFileSync(dir + "/index.html", "utf8");
+    const fail = (m) => { console.error("::error::" + dir + ": " + m); process.exit(1); };
+    if (hosted !== "1") { if (html.includes(" integrity=")) fail("the Ky build carries SRI"); process.exit(0); }
+    const tags = html.match(/<script\b[^>]*>|<link\b[^>]*rel="(?:stylesheet|modulepreload)"[^>]*>/g) ?? [];
+    const scripts = tags.filter((t) => t.startsWith("<script"));
+    if (scripts.length !== 1 || tags.length !== 2 || /modulepreload|<script>/.test(html)) fail("want one script and one stylesheet tag, no preload or inline script");
+    for (const t of tags) {
+      const file = /(?:src|href)="\/([^"]+)"/.exec(t)?.[1], sri = / integrity="([^"]+)"/.exec(t)?.[1];
+      if (!file || sri !== hash(file)) fail("integrity does not match " + file);
+    }
+    const js = fs.readFileSync(dir + "/" + /src="\/([^"]+)"/.exec(scripts[0])[1], "utf8");
+    for (const w of fs.readdirSync(dir + "/assets").filter((f) => f.endsWith(".wasm"))) if (!js.includes(hash("assets/" + w))) fail("the script does not pin " + w);
+  ' "$1" "$2"
+}
 case "${1:-}" in
   --ky)
     check ky "${2:?usage: check-brand-builds.sh --ky DIR}" KyPost KyPost KyPost 'Krotri' 'kypost:{name:.KyPost.'
+    sri "$2" 0
     echo "check-brand-builds: Ky build clean"
     ;;
   --krotri)
     check krotri "${2:?usage: check-brand-builds.sh --krotri DIR}" 'Krotri Mail' 'Krotri Mail' Mail 'name:.KyPost.' 'kypost:{name:.Krotri Mail.'
+    sri "$2" 1
     echo "check-brand-builds: Krotri build clean"
     ;;
   "")
@@ -35,6 +58,8 @@ case "${1:-}" in
     (cd frontend && KY_BRAND=krotri npx vite build --outDir "$krotri" --emptyOutDir --logLevel warn)
     check ky frontend/dist KyPost KyPost KyPost 'Krotri' 'kypost:{name:.KyPost.'
     check krotri "$krotri" 'Krotri Mail' 'Krotri Mail' Mail 'name:.KyPost.' 'kypost:{name:.Krotri Mail.'
+    sri frontend/dist 0
+    sri "$krotri" 1
     echo "check-brand-builds: Ky and Krotri builds clean"
     ;;
   *)

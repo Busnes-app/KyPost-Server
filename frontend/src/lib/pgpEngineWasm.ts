@@ -1,6 +1,7 @@
 // The gopenpgp WebAssembly engine. scripts/build-pgp-wasm.sh writes the module
 // and its toolchain's wasm_exec.js to .pgp-wasm/; Vite gives both hashed names.
 import type { KeyInfo, PgpEngine, SignatureCheck } from "./pgpEngine";
+import { fetchPinned } from "./wasmPin";
 
 type Result = { error?: string } & Record<string, unknown>;
 type Bridge = Record<string, (req: Record<string, unknown>) => Result>;
@@ -25,7 +26,10 @@ async function start(): Promise<Bridge> {
   await import("../../.pgp-wasm/wasm_exec.js");
   const go = new globalThis.Go!();
   const url = new URL("../../.pgp-wasm/kypost-pgp.wasm", import.meta.url);
-  const { instance } = await WebAssembly.instantiateStreaming(fetch(url), go.importObject);
+  // Streaming compiles while it downloads; the hosted build checks the bytes first.
+  const { instance } = __PGP_WASM_PIN__
+    ? await WebAssembly.instantiate(await fetchPinned(url, __PGP_WASM_PIN__), go.importObject)
+    : await WebAssembly.instantiateStreaming(fetch(url), go.importObject);
   void go.run(instance); // main registers kypostPGP, then blocks in select{}
   if (!globalThis.kypostPGP) throw new Error("kypostPGP not registered");
   return globalThis.kypostPGP;
