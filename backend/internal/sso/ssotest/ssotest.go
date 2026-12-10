@@ -43,7 +43,7 @@ type IdP struct {
 	PadDiscovery  int    // pad the discovery document with this many bytes
 
 	// KySignOn makes discovery advertise what KySignOn's does: the password
-	// ACR and the roles claim (sso.Provider.KySignOn).
+	// and MFA ACRs and the roles claim (sso.Provider.KySignOn).
 	KySignOn bool
 
 	// UserInfo, when set, is served from the userinfo endpoint. UserInfoSub

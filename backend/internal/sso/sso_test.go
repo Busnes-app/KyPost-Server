@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
+	"golang.org/x/oauth2"
 )
 
 const testClientID = "kypost-test"
@@ -442,45 +444,6 @@ func TestExchangeMergesUserInfo(t *testing.T) {
 	})
 }
 
-func TestClaimsFreshProof(t *testing.T) {
-	start := time.Unix(1000, 0)
-	now := time.Unix(1100, 0)
-	base := func() SSOTokenClaims {
-		return SSOTokenClaims{AuthTime: 1050, IssuedAt: 1060, ACR: "urn:kysignon:acr:password", AMR: []string{"pwd"}}
-	}
-	cases := []struct {
-		name   string
-		mutate func(c *SSOTokenClaims)
-		want   bool
-	}{
-		{"password", func(c *SSOTokenClaims) {}, true},
-		{"auth_time at the challenge second", func(c *SSOTokenClaims) { c.AuthTime = 1000 }, true},
-		{"mfa with otp", func(c *SSOTokenClaims) { c.ACR, c.AMR = "urn:kysignon:acr:mfa", []string{"pwd", "mfa", "otp"} }, true},
-		{"mfa with webauthn", func(c *SSOTokenClaims) {
-			c.ACR, c.AMR = "urn:kysignon:acr:mfa", []string{"pwd", "mfa", "urn:kysignon:amr:webauthn"}
-		}, true},
-		{"before the challenge", func(c *SSOTokenClaims) { c.AuthTime = 999 }, false},
-		{"in the future", func(c *SSOTokenClaims) { c.AuthTime, c.IssuedAt = 1101, 1101 }, false},
-		{"after issuance", func(c *SSOTokenClaims) { c.AuthTime = 1070 }, false},
-		{"missing auth_time", func(c *SSOTokenClaims) { c.AuthTime = 0 }, false},
-		{"recovery", func(c *SSOTokenClaims) { c.AMR = []string{"pwd", "urn:kysignon:amr:recovery"} }, false},
-		{"no password method", func(c *SSOTokenClaims) { c.AMR = []string{"otp"} }, false},
-		{"mfa without factor", func(c *SSOTokenClaims) { c.ACR, c.AMR = "urn:kysignon:acr:mfa", []string{"pwd", "mfa"} }, false},
-		{"recovery assurance", func(c *SSOTokenClaims) { c.ACR = "urn:kysignon:acr:recovery" }, false},
-	}
-	for _, tc := range cases {
-		c := base()
-		tc.mutate(&c)
-		if got := c.FreshProof(start, now); got != tc.want {
-			t.Errorf("%s: FreshProof = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-	var nilClaims *SSOTokenClaims
-	if nilClaims.FreshProof(start, now) {
-		t.Error("nil claims proved something")
-	}
-}
-
 func TestVerifyIDTokenRunsTheExchangeChecks(t *testing.T) {
 	releaseOnly(t)
 	provider := func(idp *ssotest.IdP) *Provider {
@@ -563,5 +526,63 @@ func TestIDTokenIssuedAtBoundsBothVerificationPaths(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestClaimsFactorProof(t *testing.T) {
+	start := time.Unix(1000, 0)
+	now := time.Unix(1100, 0)
+	base := func() SSOTokenClaims {
+		return SSOTokenClaims{AuthTime: 1050, IssuedAt: 1060, ACR: KySignOnMFAACR, AMR: []string{"pwd", "otp", "mfa"}}
+	}
+	cases := []struct {
+		name   string
+		mutate func(c *SSOTokenClaims)
+		want   bool
+	}{
+		{"password then totp", func(c *SSOTokenClaims) {}, true},
+		{"auth_time at the challenge second", func(c *SSOTokenClaims) { c.AuthTime = 1000 }, true},
+		{"password then push", func(c *SSOTokenClaims) { c.AMR = []string{"pwd", "urn:kysignon:amr:push", "mfa"} }, true},
+		{"password then passkey", func(c *SSOTokenClaims) { c.AMR = []string{"pwd", "urn:kysignon:amr:webauthn", "mfa"} }, true},
+		{"passkey only", func(c *SSOTokenClaims) { c.AMR = []string{"urn:kysignon:amr:webauthn", "mfa"} }, true},
+		{"password only", func(c *SSOTokenClaims) { c.ACR, c.AMR = "urn:kysignon:acr:password", []string{"pwd"} }, false},
+		{"password acr with factor methods", func(c *SSOTokenClaims) { c.ACR = "urn:kysignon:acr:password" }, false},
+		{"mfa without a factor", func(c *SSOTokenClaims) { c.AMR = []string{"pwd", "mfa"} }, false},
+		{"factor without mfa", func(c *SSOTokenClaims) { c.AMR = []string{"pwd", "otp"} }, false},
+		{"recovery", func(c *SSOTokenClaims) {
+			c.ACR, c.AMR = "urn:kysignon:acr:recovery", []string{"pwd", "urn:kysignon:amr:recovery"}
+		}, false},
+		{"recovery among factors", func(c *SSOTokenClaims) { c.AMR = append(c.AMR, "urn:kysignon:amr:recovery") }, false},
+		{"device acr", func(c *SSOTokenClaims) { c.ACR = "urn:kysignon:acr:device" }, false},
+		{"before the challenge", func(c *SSOTokenClaims) { c.AuthTime = 999 }, false},
+		{"in the future", func(c *SSOTokenClaims) { c.AuthTime, c.IssuedAt = 1101, 1101 }, false},
+		{"after issuance", func(c *SSOTokenClaims) { c.AuthTime = 1070 }, false},
+		{"missing auth_time", func(c *SSOTokenClaims) { c.AuthTime = 0 }, false},
+	}
+	for _, tc := range cases {
+		c := base()
+		tc.mutate(&c)
+		if got := c.FactorProof(start, now); got != tc.want {
+			t.Errorf("%s: FactorProof = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	var nilClaims *SSOTokenClaims
+	if nilClaims.FactorProof(start, now) {
+		t.Error("nil claims proved something")
+	}
+}
+
+func TestAuthCodeURLFreshLoginRequestsMFA(t *testing.T) {
+	p := &Provider{oauth: &oauth2.Config{ClientID: "c", Endpoint: oauth2.Endpoint{AuthURL: "https://idp.example/authorize"}}}
+	q, err := url.Parse(p.AuthCodeURL("s", "n", "ch", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := q.Query()
+	if v.Get("acr_values") != KySignOnMFAACR || v.Get("prompt") != "login" || v.Get("max_age") != "0" {
+		t.Fatalf("fresh login authorize URL = %s", q)
+	}
+	if plain, _ := url.Parse(p.AuthCodeURL("s", "n", "ch", false)); plain.Query().Has("acr_values") {
+		t.Fatalf("ordinary sign-in asked for an assurance: %s", plain)
 	}
 }

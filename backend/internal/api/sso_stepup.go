@@ -21,7 +21,8 @@ import (
 // An SSO session has no account password to re-enter, so the step-ups that
 // ask for one (the Security page gate, the backup routes) send it to KySignOn
 // instead: the server mints a challenge bound to the exact request that was
-// attempted, the browser proves a fresh ordinary login in a popup, and the
+// attempted, the browser proves a fresh login with a second factor in a
+// popup (a password alone never counts), and the
 // request is replayed carrying the challenge. The grant is spent once, only
 // by the session that minted it, and only for that same action.
 
@@ -41,14 +42,13 @@ const (
 )
 
 type ssoStepUp struct {
-	Session      string    `json:"session"` // sessionHash of the session it belongs to
-	Action       string    `json:"action"`
-	Org          string    `json:"org,omitempty"` // staff org selected when minted (multi mode)
-	Created      time.Time `json:"created"`
-	Expires      time.Time `json:"expires"`
-	Started      bool      `json:"started"`
-	Verified     bool      `json:"verified"`
-	AllowPasskey bool      `json:"allowPasskey,omitempty"`
+	Session  string    `json:"session"` // sessionHash of the session it belongs to
+	Action   string    `json:"action"`
+	Org      string    `json:"org,omitempty"` // staff org selected when minted (multi mode)
+	Created  time.Time `json:"created"`
+	Expires  time.Time `json:"expires"`
+	Started  bool      `json:"started"`
+	Verified bool      `json:"verified"`
 }
 
 type actionDigestKey struct{}
@@ -90,7 +90,7 @@ func (s *Server) sessionOf(r *http.Request) (Session, string, bool) {
 // confirmActor is the step-up a sensitive action takes: a fresh action-bound
 // KySignOn authorization for a session KySignOn signed in, the account
 // credential for every other session. A session from a generic provider is
-// deliberately on the credential side: FreshProof speaks KySignOn's
+// deliberately on the credential side: FactorProof speaks KySignOn's
 // assurance vocabulary and nothing else, so sending such a session to its
 // provider would refuse it forever, while the credential check fails closed
 // on its own for an account that has none. It writes the response and
@@ -106,10 +106,6 @@ func (s *Server) confirmActor(w http.ResponseWriter, r *http.Request, userID, au
 // confirmSSOStepUp spends the verified grant the request names, or mints a
 // challenge and answers 403 so the client can go and earn one.
 func (s *Server) confirmSSOStepUp(w http.ResponseWriter, r *http.Request, sessionToken string) bool {
-	return s.confirmSSOStepUpWithPolicy(w, r, sessionToken, false)
-}
-
-func (s *Server) confirmSSOStepUpWithPolicy(w http.ResponseWriter, r *http.Request, sessionToken string, allowPasskey bool) bool {
 	action, _ := r.Context().Value(actionDigestKey{}).(string)
 	if action == "" {
 		// The route forgot withActionDigest; refusing is the safe answer.
@@ -133,7 +129,7 @@ func (s *Server) confirmSSOStepUpWithPolicy(w http.ResponseWriter, r *http.Reque
 		})
 		if otherOrg {
 			// The org switched since the step-up: ask for a new one, for this org.
-			return s.mintSSOStepUp(w, sessionToken, action, org, now, allowPasskey)
+			return s.mintSSOStepUp(w, sessionToken, action, org, now)
 		}
 		if !ok {
 			http.Error(w, "the KySignOn confirmation is expired, spent or for a different action; try again", http.StatusForbidden)
@@ -142,18 +138,18 @@ func (s *Server) confirmSSOStepUpWithPolicy(w http.ResponseWriter, r *http.Reque
 		s.logger.Info("SSO step-up consumed", "challenge_id", id)
 		return true
 	}
-	return s.mintSSOStepUp(w, sessionToken, action, org, now, allowPasskey)
+	return s.mintSSOStepUp(w, sessionToken, action, org, now)
 }
 
 // mintSSOStepUp records a challenge for action and org and answers 403 sso_step_up_required.
-func (s *Server) mintSSOStepUp(w http.ResponseWriter, sessionToken, action, org string, now time.Time, allowPasskey bool) bool {
+func (s *Server) mintSSOStepUp(w http.ResponseWriter, sessionToken, action, org string, now time.Time) bool {
 	id, err := sso.RandomToken(16)
 	if err != nil {
 		http.Error(w, "reauthentication unavailable", http.StatusInternalServerError)
 		return false
 	}
 	id = "rea_" + id
-	if err := s.putStepUp(id, ssoStepUp{Session: sessionHash(sessionToken), Action: action, Org: org, Created: now, Expires: now.Add(ssoStepUpTTL), AllowPasskey: allowPasskey}); err != nil {
+	if err := s.putStepUp(id, ssoStepUp{Session: sessionHash(sessionToken), Action: action, Org: org, Created: now, Expires: now.Add(ssoStepUpTTL)}); err != nil {
 		writeUnavailable(w)
 		return false
 	}
@@ -245,7 +241,7 @@ func (s *Server) handleSSOStepUpCancel(w http.ResponseWriter, r *http.Request) {
 
 // completeSSOStepUp is the callback's answer to a step-up round trip: it
 // verifies the token as the same identity the session was minted for, with
-// authentication fresh since the challenge was minted, and marks the
+// authentication by a second factor since the challenge was minted, and marks the
 // challenge verified. It signs nobody in. A failed proof discards the
 // challenge, so the action has to be restarted rather than retried.
 func (s *Server) completeSSOStepUp(w http.ResponseWriter, r *http.Request, id string, claims *sso.SSOTokenClaims) {
@@ -268,7 +264,7 @@ func (s *Server) completeSSOStepUp(w http.ResponseWriter, r *http.Request, id st
 		switch {
 		case mine && c.Started && !c.Verified && now.Before(c.Expires) &&
 			claims.Issuer == sess.SSO.Issuer && claims.Sub == sess.SSO.Subject &&
-			(claims.FreshProof(c.Created, now) || c.AllowPasskey && claims.FreshPasskeyProof(c.Created, now)):
+			claims.FactorProof(c.Created, now):
 			c.Verified = true
 			if grant := now.Add(ssoStepUpGrantTTL); grant.Before(c.Expires) {
 				c.Expires = grant
@@ -280,7 +276,7 @@ func (s *Server) completeSSOStepUp(w http.ResponseWriter, r *http.Request, id st
 		return rowKeep, false
 	})
 	if !proven {
-		http.Error(w, "fresh KySignOn authentication was not proven for this session; restart the action", http.StatusForbidden)
+		http.Error(w, "a fresh KySignOn sign-in with a second factor (passkey, authenticator code or push) was not proven for this session; restart the action", http.StatusForbidden)
 		return
 	}
 	s.logger.Info("SSO step-up verified", "challenge_id", id)

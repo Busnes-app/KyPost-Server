@@ -326,9 +326,10 @@ password users are still held, and the admin page asks for Optional.
 
 **Detecting KySignOn** happens at configuration time from the issuer's OIDC
 discovery document (`sso.Provider.KySignOn`): it must advertise
-`urn:kysignon:acr:password` in `acr_values_supported` and `roles` in
+`urn:kysignon:acr:mfa` in `acr_values_supported` and `roles` in
 `claims_supported`. That is the exact capability the guard protects: a PGP
-step-up asks for that ACR (`AuthCodeURL`) and `FreshProof` accepts it, and the
+step-up asks for that ACR (`AuthCodeURL`) and `FactorProof` accepts only a
+sign-in that proved a second factor, and the
 `roles` claim is what marks a session as KySignOn's. KyIdentity publishes both;
 Authentik and Keycloak publish neither by default. The KySignOn preset in the
 admin UI only fills fields in the browser and is never stored, so it cannot be

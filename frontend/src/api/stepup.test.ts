@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // These assertions name the hosted (Krotri) products; brand.test.ts covers the public Ky profile.
 vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import { HttpError } from "./client";
-import { STEP_UP_HEADER, stepUpChallenge, withSSOStepUp } from "./stepup";
+import { NO_FACTOR, STEP_UP_HEADER, stepUpChallenge, withSSOStepUp } from "./stepup";
 
 const postJSON = vi.fn();
 const getJSON = vi.fn();
@@ -171,5 +171,12 @@ describe("confirmation polling", () => {
     await expect(pending).rejects.toThrow("confirmation cancelled or expired");
     expect(getJSON).toHaveBeenCalledTimes(1);
     expect(deleteJSON).toHaveBeenCalledWith("/api/auth/oidc/step-up/rea_1");
+  });
+
+  it("says a second factor is needed when the server drops a refused proof", async () => {
+    getJSON.mockResolvedValueOnce({ verified: false }).mockRejectedValueOnce(new HttpError("request failed: 404", 404, "unknown or expired confirmation"));
+    const { pending } = await started();
+    await expect(pending).rejects.toThrow(NO_FACTOR);
+    expect(NO_FACTOR).toContain("second factor");
   });
 });
