@@ -210,6 +210,16 @@ describe("hosted keyring", () => {
     expect((await import("./keyVault")).isUnlocked()).toBe(false);
   });
 
+  it("binds the X-Wing packet to its AAD in the shared WASM", async () => {
+    const bridge = await loadBridge();
+    const pair = bridge.xwingGenerate({}) as { seed: Uint8Array; publicKey: Uint8Array };
+    const info = new TextEncoder().encode("info");
+    const sealed = bridge.xwingSeal({ publicKey: pair.publicKey, info, aad: new TextEncoder().encode("one"), plaintext: new Uint8Array(32).fill(7) }) as { enc: Uint8Array; ct: Uint8Array };
+    const open = (aad: string) => bridge.xwingOpen({ seed: new Uint8Array(pair.seed), info, aad: new TextEncoder().encode(aad), enc: sealed.enc, ct: sealed.ct });
+    expect(open("two").error).toBeTruthy();
+    expect((open("one").plaintext as Uint8Array)[0]).toBe(7);
+  });
+
   it("forgets the key on sign-out", async () => {
     const { mod } = await handoff();
     await mod.bringUpHostedKeyring(SCOPE);
