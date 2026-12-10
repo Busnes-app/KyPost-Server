@@ -1,0 +1,231 @@
+// @vitest-environment node
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HttpError } from "../api/client";
+import type { PGPBootstrap } from "../api/pgp";
+import { handoffTranscript, type CachedKek, type KeyringStore } from "../ky-ui/keyring.js";
+import { loadBridge, wasmEngine } from "./pgpEngineWasm";
+import { parseKeyring } from "./pgpKeyring";
+import { clearPGPSession } from "./pgpSession";
+
+const ISSUER = "https://id.example.test";
+const SCOPE = { issuer: ISSUER, orgId: "1a2b3c4d-0000-4000-8000-00000000000a", userId: "member-1", clientId: "kypost-client" };
+const REDIRECT = "https://mail.example.test/api/auth/oidc/callback";
+
+// In-memory IndexedDB stand-in that outlives a simulated reload.
+const seeds = new Map<string, { keyring_pk: string; seed: Uint8Array; expiresAt: number }>();
+let kekRecord: CachedKek | undefined;
+const memStore: KeyringStore = {
+  putSeed: async (r) => void seeds.set(r.keyring_pk, r),
+  getSeed: async (pk) => seeds.get(pk),
+  deleteSeed: async (pk) => void seeds.delete(pk),
+  purgeSeeds: async (now) => { for (const [k, v] of seeds) if (v.expiresAt <= now) seeds.delete(k); },
+  putKek: async (r) => void (kekRecord = r),
+  getKek: async () => kekRecord,
+  deleteKek: async () => void (kekRecord = undefined),
+};
+vi.mock("../ky-ui/keyring.js", async (original) => ({ ...(await original<object>()), openKeyringStore: () => memStore }));
+
+type Call = { path: string; body: Record<string, unknown> };
+let calls: Call[];
+let user: PGPBootstrap;
+let binding: Record<string, unknown> | null;
+let failPqc: boolean;
+
+vi.mock("../api/client", async (original) => ({
+  ...(await original<object>()),
+  postJSON: vi.fn(async (path: string, body: Record<string, unknown>) => {
+    calls.push({ path, body });
+    if (path === "/api/auth/oidc/login") return { authorizeUrl: `${ISSUER}/oauth/authorize?keyring_pk=${body.keyring_pk}` };
+    if (path === "/api/auth/sso/keyring-binding") {
+      if (!binding) throw new HttpError("gone", 404, null);
+      const b = binding;
+      binding = null; // single use
+      return b;
+    }
+    if (path === "/api/pgp/identity/client") {
+      const info = await wasmEngine.inspect(body.publicKey as string);
+      user = { ...user, hasIdentity: true, protection: "client", fingerprint: info.fingerprint, publicKey: body.publicKey as string, wrappedPrivateKey: body.wrapped as string, pgpRevision: 1 };
+      return { fingerprint: info.fingerprint, publicKey: body.publicKey, pgpRevision: 1 };
+    }
+    throw new Error(`unexpected ${path}`);
+  }),
+}));
+vi.mock("../api/pgp", async (original) => ({
+  ...(await original<object>()),
+  getPGPBootstrap: vi.fn(async () => user),
+  upgradePGPToPQC: vi.fn(async (input: Record<string, unknown>) => {
+    calls.push({ path: "/api/pgp/identity/pqc", body: input });
+    if (failPqc) throw new Error("network");
+    user = { ...user, publicKeyV6: input.publicKeyV6 as string, wrappedPrivateKey: input.wrapped as string, keyring: input.keyring as never, pgpRevision: 2 };
+    return { ok: true, pgpRevision: 2 };
+  }),
+}));
+
+const store = new Map<string, string>();
+const loc = { origin: "https://mail.example.test", pathname: "/read", search: "", hash: "", replace: vi.fn() };
+
+beforeEach(() => {
+  vi.resetModules();
+  calls = []; binding = null; failPqc = false;
+  seeds.clear(); kekRecord = undefined; store.clear(); loc.hash = ""; loc.replace.mockClear();
+  user = { hasIdentity: false, protection: "", fingerprint: "", keyId: "", publicKey: "", keySource: "", createdAt: "", wrappedPrivateKey: "", unlockRequired: false,
+    canDecryptServerSide: false, migrationAvailable: false, signerKeys: [], suggestedUserIDs: ["member@example.test"], displayName: "Member", pgpRevision: 0 };
+  vi.stubGlobal("location", loc);
+  vi.stubGlobal("history", { state: null, replaceState: (_s: unknown, _t: string, url: string) => { loc.hash = url.includes("#") ? url.slice(url.indexOf("#")) : ""; } });
+  vi.stubGlobal("sessionStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
+});
+afterEach(() => { clearPGPSession(); vi.unstubAllGlobals(); });
+
+const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
+const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
+
+/** Plays KyIdentity: seals `subkey` to the browser's key with the transcript the app will rebuild. */
+async function handoff(opts: { subkey?: Uint8Array; khPk?: string; tamperCode?: boolean; omitFragment?: boolean } = {}) {
+  const { startHostedSignIn } = await import("./hostedKeyring");
+  await startHostedSignIn("/read#/settings/devices", ISSUER);
+  const pk = String(calls[0].body.keyring_pk);
+  const publicKey = Uint8Array.from(Buffer.from(pk, "base64url"));
+  const subkey = opts.subkey ?? crypto.getRandomValues(new Uint8Array(32));
+  const coordinates = { issuer: ISSUER, org_id: SCOPE.orgId, user_id: SCOPE.userId, client_id: SCOPE.clientId, redirect_uri: REDIRECT, code: "the-code", nonce: "the-nonce", keyring_pk: pk };
+  const kh_rv = "11111111-2222-4333-8444-555555555555";
+  const { info, aad } = handoffTranscript({ ...coordinates, handoff_expected: true } as never, { kh_kv: 1, kh_rv });
+  const sealed = (await loadBridge()).xwingSeal({ publicKey, info, aad, plaintext: subkey }) as { enc: Uint8Array; ct: Uint8Array };
+  const packet = Buffer.concat([Buffer.from([1]), sealed.enc, sealed.ct]);
+  binding = { ...coordinates, code: opts.tamperCode ? "other-code" : "the-code", handoff_expected: true };
+  loc.hash = opts.omitFragment ? "" : `#kh=${packet.toString("base64url")}&kh_pk=${encodeURIComponent(opts.khPk ?? "xwing:1")}&kh_kv=1&kh_rv=${kh_rv}`;
+  const mod = await import("./hostedKeyring");
+  mod.captureHandoffFragment();
+  expect(loc.hash).toBe("");
+  return { mod, subkey };
+}
+
+describe("hosted keyring", () => {
+  it("opens, writes the v4/v6 pair under keyring/1, and reloads from the cached key with no KyIdentity call", async () => {
+    const { mod, subkey } = await handoff();
+    expect(calls[0].body).toMatchObject({ returnTo: "/read" }); // the hash waits in sessionStorage
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
+
+    const paths = calls.map((c) => c.path);
+    expect(paths).toEqual(["/api/auth/oidc/login", "/api/auth/sso/keyring-binding", "/api/pgp/identity/client", "/api/pgp/identity/pqc"]);
+    const pqc = calls[3].body as { wrapped: string; recoveryEnvelope: string; publicKeyV6: string };
+    expect(calls[2].body.wrapped).toMatch(/^keyring\/1:/);
+    expect(pqc.wrapped).toMatch(/^keyring\/1:/);
+    expect(pqc.recoveryEnvelope).toMatch(/^keyring\/1:/);
+    expect(pqc.publicKeyV6).toContain("BEGIN PGP PUBLIC KEY");
+    expect(calls[2].body.source).toBe("generated");
+
+    // §7.2: no raw subkey in any request, and the cached key is not extractable.
+    const wire = JSON.stringify(calls);
+    for (const form of [b64(subkey), Buffer.from(subkey).toString("base64url"), hex(subkey)]) expect(wire).not.toContain(form);
+    expect(wire).not.toContain("#kh=");
+    expect(kekRecord!.kek.extractable).toBe(false);
+    expect([...store.values()].join()).not.toContain(Buffer.from(subkey).toString("base64url"));
+
+    // The stored copies open to v4+v6 and fail under a wrong user or key version.
+    const ring = await parseKeyring(await mod.openWrapped(SCOPE, kekRecord!, pqc.wrapped));
+    expect(ring.activeKeys.map((k) => k.info.version).sort()).toEqual([4, 6]);
+    expect(await mod.openWrapped(SCOPE, kekRecord!, pqc.recoveryEnvelope, "mail-recovery")).toBe(await mod.openWrapped(SCOPE, kekRecord!, pqc.wrapped));
+    await expect(mod.openWrapped({ ...SCOPE, userId: "someone-else" }, kekRecord!, pqc.wrapped)).rejects.toThrow();
+    await expect(mod.openWrapped(SCOPE, { ...kekRecord!, key_version: 2 }, pqc.wrapped)).rejects.toThrow();
+    await expect(mod.openWrapped(SCOPE, kekRecord!, pqc.recoveryEnvelope)).rejects.toThrow(); // purposes differ
+
+    // Reload: nothing in the address bar, no pending flag, key cached.
+    const before = calls.length;
+    clearPGPSession();
+    vi.resetModules();
+    const again = await import("./hostedKeyring");
+    await again.bringUpHostedKeyring(SCOPE);
+    expect(again.keyringStatus()).toEqual({ status: "ready" });
+    expect(calls.length).toBe(before);
+    const vault = await import("./keyVault");
+    const reopened = await parseKeyring(vault.requireUnlockedKeyMaterial());
+    expect(reopened.activeKeys.map((k) => k.info.version).sort()).toEqual([4, 6]);
+    expect((await import("./pgpSession")).pgpSessionState().unlocked).toBe(true);
+  });
+
+  it("leaves the retry screen after a failure between the two writes, restarting sign-in once", async () => {
+    const { mod } = await handoff();
+    failPqc = true;
+    await mod.bringUpHostedKeyring(SCOPE);
+    // The key exists without v6; the first failure restarts the handoff once.
+    expect(user.hasIdentity && !user.publicKeyV6).toBe(true);
+    expect(loc.replace).toHaveBeenCalledTimes(2); // the sign-in, then the restart
+    // Second failure: stop on the retry screen, never a passphrase or a second key.
+    const { mod: again } = await handoff();
+    await again.bringUpHostedKeyring(SCOPE);
+    expect(again.keyringStatus()).toMatchObject({ status: "retry" });
+    expect(calls.filter((c) => c.path === "/api/pgp/identity/client")).toHaveLength(1);
+    // The retry screen runs step 2 alone, and finishes.
+    failPqc = false;
+    await again.retryHostedSetup(SCOPE);
+    expect(again.keyringStatus()).toEqual({ status: "ready" });
+    expect(user.publicKeyV6).toBeTruthy();
+    expect(calls.filter((c) => c.path === "/api/pgp/identity/client")).toHaveLength(1);
+  });
+
+  it.each([
+    ["continued without key", { omitFragment: true }, "continued_without_key"],
+    ["downgrade", { khPk: "xwing:2" }, "downgrade_refused"],
+    ["tampered coordinate", { tamperCode: true }, "decrypt_failed"],
+  ])("stays locked and writes nothing: %s", async (_name, opts, code) => {
+    const { mod } = await handoff(opts);
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "locked", code });
+    expect(calls.some((c) => c.path.startsWith("/api/pgp/"))).toBe(false);
+    expect(kekRecord).toBeUndefined();
+    expect(seeds.size).toBe(0);
+  });
+
+  it("refuses a replayed binding and an expired seed", async () => {
+    const { mod } = await handoff();
+    binding = null; // already claimed
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "locked", code: "binding_expired" });
+    expect(kekRecord).toBeUndefined();
+    expect(calls.some((c) => c.path.startsWith("/api/pgp/"))).toBe(false);
+  });
+
+  it("never writes a first key from a cached key alone: it restarts sign-in once, then stops", async () => {
+    const { mod } = await handoff({ omitFragment: true });
+    // A key cached from an earlier sign-in, but nothing on the server and no delivered handoff.
+    kekRecord = { scope: [SCOPE.issuer, SCOPE.orgId, SCOPE.userId, SCOPE.clientId], keyring_version: "k", key_version: 1,
+      kek: await crypto.subtle.importKey("raw", crypto.getRandomValues(new Uint8Array(32)), "HKDF", false, ["deriveKey", "deriveBits"]), cachedAt: 1 };
+    binding = null;
+    calls.length = 0;
+    store.delete("kypost-keyring-pending");
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(calls.some((c) => c.path.startsWith("/api/pgp/"))).toBe(false);
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/oidc/login"]); // the one restart
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+    expect(calls.some((c) => c.path.startsWith("/api/pgp/"))).toBe(false);
+  });
+
+  it("shows the locked screen, never a passphrase, for a key it did not wrap", async () => {
+    const { mod } = await handoff();
+    user = { ...user, hasIdentity: true, protection: "client", fingerprint: "F", wrappedPrivateKey: '{"v":2,"kdf":"PBKDF2-SHA256"}', pgpRevision: 1 };
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "locked", code: "decrypt_failed" });
+    expect((await import("./keyVault")).isUnlocked()).toBe(false);
+  });
+
+  it("forgets the key on sign-out", async () => {
+    const { mod } = await handoff();
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(kekRecord).toBeDefined();
+    await mod.forgetHostedKeyring();
+    expect(kekRecord).toBeUndefined();
+  });
+
+  it("aborts a sign-in whose authorize URL names another origin or key", async () => {
+    const { postJSON } = await import("../api/client");
+    const { startHostedSignIn } = await import("./hostedKeyring");
+    vi.mocked(postJSON).mockResolvedValueOnce({ authorizeUrl: "https://evil.example.test/oauth/authorize?keyring_pk=x" });
+    await expect(startHostedSignIn("/read", ISSUER)).rejects.toMatchObject({ code: "invalid_authorize_url" });
+    vi.mocked(postJSON).mockResolvedValueOnce({ authorizeUrl: `${ISSUER}/oauth/authorize?keyring_pk=other` });
+    await expect(startHostedSignIn("/read", ISSUER)).rejects.toMatchObject({ code: "invalid_authorize_url" });
+    expect(loc.replace).not.toHaveBeenCalled();
+    await expect(startHostedSignIn("https://evil.example.test/", ISSUER)).rejects.toMatchObject({ code: "invalid_return_to" });
+  });
+});

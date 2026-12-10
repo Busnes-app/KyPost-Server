@@ -154,6 +154,50 @@ func TestKeyringSignInBindingAndAllowance(t *testing.T) {
 	}
 }
 
+// /api/auth/me names the cached-key scope for a hosted member only: never for an admin or staff session.
+func TestKeyringScopeInMe(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	provisionMember(t, srv, db, "boss", staffOrg, "kypost.admin")
+	me := func(c *http.Cookie) map[string]any {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+		req.Host = ssoTestHost
+		req.AddCookie(c)
+		srv.routes().ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	member := me(signInWith(t, srv, idp, hostedClaims(true)))
+	if got, _ := member["keyring"].(map[string]any); got["userId"] != "alice" || got["orgId"] != orgA || got["clientId"] != idp.ClientID || got["issuer"] != idp.URL() {
+		t.Fatalf("member keyring scope = %v", member["keyring"])
+	}
+	boss := me(signInWith(t, srv, idp, map[string]any{"sub": "boss", "preferred_username": "u_boss", "roles": []string{"kypost.admin"}, "org_id": staffOrg}))
+	if _, ok := boss["keyring"]; ok {
+		t.Fatalf("a staff session was given a keyring scope: %v", boss["keyring"])
+	}
+}
+
+// Single-tenant parity: a self-hosted install never carries a keyring scope, a key request or a binding.
+func TestKeyringIsHostedOnly(t *testing.T) {
+	srv, idp := setupSSOTestServer(t)
+	cookie, rec := keyringSignIn(t, srv, idp, map[string]any{"sub": "sso-sub-12345", "preferred_username": "u", "roles": []string{}}, testKeyringPK(t))
+	if cookie == nil || rec.Code != http.StatusFound {
+		t.Fatalf("sign-in: %d %s", rec.Code, rec.Body)
+	}
+	if r := claimBinding(t, srv, cookie); r.Code != http.StatusNotFound {
+		t.Errorf("a single-tenant sign-in left a binding: %d", r.Code)
+	}
+	me := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.AddCookie(cookie)
+	srv.routes().ServeHTTP(me, req)
+	if strings.Contains(me.Body.String(), `"keyring"`) {
+		t.Errorf("a single-tenant /api/auth/me carries a keyring scope: %s", me.Body)
+	}
+}
+
 func TestKeyringBindingRefusals(t *testing.T) {
 	srv, idp, db := multiSSOServer(t)
 	provisionMember(t, srv, db, "alice", orgA)

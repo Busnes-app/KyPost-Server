@@ -990,6 +990,30 @@ Storage failure is reported separately from a successful drill. Server-held
 legacy keys still use export-legacy to create the same tested offline file;
 they cannot have a client recovery slot until migration.
 
+### Hosted keyring
+
+In multi-tenant mode a hosted member's key is held by the suite keyring, not a passphrase
+(`docs/superpowers/specs/2026-12-07-app-keyring-integration-design.md` in KyIdentity-server, row 7).
+Self-hosted installs keep everything above unchanged.
+
+- **Sign-in.** `POST /api/auth/oidc/login` takes `keyring_pk` (an X-Wing public key, validated with
+  `ky-primitives/keyringhandoff`) and a same-origin relative `returnTo` with no fragment. A GET start with
+  `keyring_pk` is refused, so the key never reaches an access log. The flow cookie then lives 10 minutes.
+- **Binding.** The callback records the verified coordinates on the session; the browser claims them once,
+  within 60 seconds, with `POST /api/auth/sso/keyring-binding` (404 on replay or expiry), strips `#kh=`
+  and opens it with its seed. The browser caches only a non-extractable HKDF key.
+- **Envelopes.** `wrapped` is a `keyring/1:<base64>` envelope (`0x01 || key_version || nonce || ct || tag`,
+  info bound to org, user, purpose and key version); `recoveryEnvelope` is the same plaintext under another
+  purpose. The server checks only that framing, never the content.
+- **First write.** Under the ID token's `keyring_handoff.delivered` (set by KyIdentity, never the browser) the
+  session gets a 60-second allowance that skips the step-up for exactly two writes, in order:
+  `POST /api/pgp/identity/client` for an account with no key, then `POST /api/pgp/identity/pqc` against the
+  fingerprint and revision the first write created. Both must carry `keyring/1` envelopes and neither may be
+  `imported`. A failure between them leaves no recovery slot, so `KeySetupGate` stays set and
+  `/setup/encryption` is a retry-only screen that finishes the v6 write under the normal step-up.
+- **Reload.** `/api/auth/me` carries `keyring` (issuer, org, user, client) for hosted members only; the browser
+  opens `wrapped` with the cached key and makes no call to KyIdentity.
+
 ### Cold start
 
 A client cannot keep the unwrapped private key across restarts — the web

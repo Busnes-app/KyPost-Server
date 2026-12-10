@@ -10,6 +10,7 @@ import { ComposeWindow } from "./components/ComposeWindow";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
+import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -183,6 +184,7 @@ export function App() {
         return true;
       }
       setUnavailable(false);
+      void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
       setAuth({ authenticated: false });
       return false;
     }
@@ -199,6 +201,11 @@ export function App() {
     }
   }
 
+  const keyring = useHostedKeyring(auth);
+  // The server clears KeySetupGate once the pair is written; re-read it so mail opens.
+  const keyringReady = keyring?.status === "ready" && Boolean(auth?.encryptionSetup?.required);
+  const reloadAuth = useEffectEvent(() => { void refreshAuth(); });
+  useEffect(() => { if (keyringReady) reloadAuth(); }, [keyringReady]);
   const initializeAuth = useEffectEvent(() => { void refreshAuth(); });
   useEffect(() => {
     initializeAuth();
@@ -382,6 +389,7 @@ export function App() {
       // Drop the unwrapped private key with the session. Leaving it in memory
       // after logout would let the next person at this browser read mail.
       clearPGPSession();
+      void forgetKeyring();
       // Same reasoning for the security page's re-auth: it is keyed to the
       // username, so a second sign-in as someone else could not inherit it, but
       // signing back in as the SAME user within the window would have walked
@@ -651,6 +659,17 @@ export function App() {
     const entry = auth.locallySignedOut ? "/login?signedOut=1" : "/login";
     return <Navigate to={entry} replace state={{ returnTo }} />;
   }
+  // A hosted member without the mail key sees only this: no mail, no plaintext writes.
+  if (auth.keyring && keyring && (keyring.status === "checking" || keyring.status === "locked")) {
+    return (
+      <main className="ky-auth">
+        <div className="ky-auth-theme" />
+        {keyring.status === "checking"
+          ? <p className="ky-auth-body" role="status">Opening your mailbox…</p>
+          : <KeyringLockedPage code={keyring.code} scope={auth.keyring} onSignOut={() => void logout()} />}
+      </main>
+    );
+  }
 
   // ReactElement, not the global JSX.Element: @types/react 19 stopped
   // declaring a global JSX namespace, so the old spelling only resolved while
@@ -665,6 +684,9 @@ export function App() {
   // Mail pages wait for first sign-in encryption setup: always while the
   // server requires it (it refuses the mail anyway), once while it is offered.
   function mailPage(element: ReactElement) {
+    if (keyring?.status === "retry") {
+      return <Navigate to="/setup/encryption" replace />;
+    }
     const setup = auth?.encryptionSetup;
     if (auth?.authenticated && !auth.mustChangePassword && setup && (setup.required || (setup.offered && !setupDismissed(auth.userId ?? "")))) {
       return <Navigate to="/setup/encryption" replace />;
@@ -1042,7 +1064,7 @@ export function App() {
           />
           <Route path="/contacts" element={protect(<ContactsPage calendarOrigin={meetingOrigin} chatOrigin={elementOrigin} />)} />
           <Route path="/scheduled" element={mailPage(<ScheduledPage key={selectedMailbox} />)} />
-          <Route path="/setup/encryption" element={protect(<EncryptionSetupPage onRefresh={refreshAuth} />)} />
+          <Route path="/setup/encryption" element={protect(auth.keyring && keyring ? <KeyringRetryPage status={keyring} scope={auth.keyring} onRefresh={refreshAuth} /> : <EncryptionSetupPage onRefresh={refreshAuth} />)} />
           {/* The admin panels. protect(..., true) redirects non-admins to
               /read; the server enforces every one of these regardless. */}
           <Route path="/admin/server" element={protect(settingsPage(<ServerPanel />), true)} />
