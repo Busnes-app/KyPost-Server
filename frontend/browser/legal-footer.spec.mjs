@@ -22,7 +22,9 @@ for (const route of ['signin', 'main', 'first-run']) {
       const footer = view.locator('.ky-legal-footer');
       await expect(footer).toHaveCount(1);
       // textContent, not innerText: layout whitespace normalization hides NBSP regressions.
-      expect(await footer.locator('.ky-legal-line').textContent()).toBe(build.strings.operatorLine);
+      expect(await footer.locator('.ky-legal-line').first().textContent()).toBe(build.strings.operatorLine);
+      // The hosted build's "Code not verified" notice follows the operator line; other builds have none.
+      expect(await footer.locator('.ky-legal-line[role="note"]').allTextContents()).toEqual(build.legal ? [`Code not verified: you're trusting ${build.suite}'s server for this page.`] : []);
       const links = footer.locator('a');
       await expect(links).toHaveCount(build.legal ? 2 : 0);
       if (build.legal) {

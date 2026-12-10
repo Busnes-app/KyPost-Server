@@ -27,6 +27,7 @@ var (
 )
 
 type profile struct {
+	Suite   string `json:"suite"`
 	Strings struct {
 		EncryptedMailSubject string `json:"encryptedMailSubject"`
 	} `json:"strings"`
@@ -52,6 +53,9 @@ var selected = load(config.HostedBuild)
 
 // Name is this app's display name ("KyPost"; "Krotri Mail" in the hosted build).
 func Name() string { return selected.Products["kypost"].Name }
+
+// Suite is the suite's name ("Ky"; "Krotri" in the hosted build).
+func Suite() string { return selected.Suite }
 
 // EncryptedMailSubject is the outer Subject of new encrypted mail.
 func EncryptedMailSubject() string { return selected.Strings.EncryptedMailSubject }

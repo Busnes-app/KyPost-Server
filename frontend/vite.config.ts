@@ -2,6 +2,7 @@
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -43,9 +44,45 @@ const precompressWasm: Plugin = {
   }
 };
 
+// The hosted build is served with `Integrity-Policy: blocked-destinations=(script)` (backend
+// handleFrontend), so every script the page loads needs SRI: dynamic imports are inlined into one
+// entry script, and index.html gets the SHA-384 of that script and the stylesheet as written. The
+// OpenPGP Wasm is fetched, which SRI does not cover, so its SHA-384 goes into the entry script
+// (lib/wasmPin.ts). Same approach as KyMessages-Native and kynotes-server.
+const hostedSRI = (): Plugin => ({
+  name: "ky-sri",
+  apply: "build",
+  // Only a hosted build pins the Wasm; the dev server and tests keep the null pin and stream it.
+  config: () => ({ define: { __PGP_WASM_PIN__: JSON.stringify(wasmPinSlot) } }),
+  generateBundle(_options, bundle) {
+    const files = Object.values(bundle);
+    const entry = files.filter((f) => f.type === "chunk" && f.isEntry);
+    if (entry.length !== 1 || entry[0].type !== "chunk" || files.some((f) => f.type === "chunk" && !f.isEntry)) throw new Error("ky-sri: the hosted build must be one script");
+    const wasm = files.filter((f) => f.type === "asset" && f.fileName.endsWith(".wasm"));
+    if (wasm.length !== 1 || wasm[0].type !== "asset" || !entry[0].code.includes(wasmPinSlot)) throw new Error("ky-sri: expected one Wasm module and its pin slot");
+    entry[0].code = entry[0].code.replaceAll(wasmPinSlot, `sha384-${createHash("sha384").update(wasm[0].source).digest("base64")}`);
+  },
+  writeBundle({ dir = "dist" }) {
+    const page = join(dir, "index.html");
+    const sri = (file: string) => ` integrity="sha384-${createHash("sha384").update(readFileSync(join(dir, file))).digest("base64")}"`;
+    const html = readFileSync(page, "utf8").replace(/<(?:script\b[^>]*\bsrc|link\b[^>]*\brel="stylesheet"[^>]*\bhref)="\/([^"]+)"[^>]*>/gi, (tag, file: string) => {
+      if (tag.includes(" integrity=")) throw new Error(`ky-sri: unexpected ${tag}`);
+      return tag.replace(/>$/, `${sri(file)}>`);
+    });
+    if (/modulepreload|<script\s*>/i.test(html) || (html.match(/<script\b/gi) ?? []).length !== 1 || (html.match(/ integrity="/g) ?? []).length !== 2) {
+      throw new Error("ky-sri: hosted index.html needs one hashed script, one hashed stylesheet and no preload or inline script");
+    }
+    writeFileSync(page, html);
+  }
+});
+const wasmPinSlot = "__KY_PIN_PGP_WASM__";
+
 export default defineConfig({
-  plugins: [react(), precompressWasm, staticBrand],
-  define: { __KY_BRAND__: JSON.stringify(profile) },
+  plugins: [react(), precompressWasm, staticBrand, ...(suffix ? [hostedSRI()] : [])],
+  // ky-sri sets the pin in a hosted build; elsewhere it is null and the check is compiled out.
+  define: { __KY_BRAND__: JSON.stringify(profile), __PGP_WASM_PIN__: "null" },
+  // One ~1.5 MB script in the hosted build (ky-sri), so its size warning starts above that.
+  ...(suffix ? { build: { chunkSizeWarningLimit: 2000, rolldownOptions: { output: { codeSplitting: false } } } } : {}),
   resolve: { alias: suffix ? [{ find: /^(.*\/ky-ui\/brand(?:-build)?)\.json$/, replacement: `$1${suffix}.json` }] : [] },
   server: {
     port: 5173

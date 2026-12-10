@@ -3,6 +3,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LegalFooter } from "./components/LegalFooter";
 // The hosted (Krotri) profile, as KY_BRAND=krotri selects it at build; brand.test.ts covers Ky.
+// Vitest exposes vite.config.ts's define as globals, so the build profile is set here as well.
+vi.hoisted(() => { (globalThis as Record<string, unknown>).__KY_BRAND__ = "krotri"; });
 vi.mock("./ky-ui/brand.json", async () => ({ default: (await import("./ky-ui/brand-krotri.json")).default }));
 vi.mock("./ky-ui/brand-build.json", async () => ({ default: (await import("./ky-ui/brand-build-krotri.json")).default }));
 import { APP_NAME, ENCRYPTED_SUBJECT, LEGAL_LINKS, OPERATOR_LINE } from "./brand";
@@ -23,7 +25,7 @@ describe("brand (Krotri)", () => {
     expect(LEGAL_LINKS).toEqual({ eula: "https://krotri.com/eula.html", privacy: "https://krotri.com/privacy.html" });
   });
 
-  it("renders safe new-tab legal links above the exact operator text", () => {
+  it("renders safe new-tab legal links above the exact operator text and the code notice", () => {
     const node = document.createElement("div");
     node.innerHTML = renderToStaticMarkup(createElement(LegalFooter));
     const links = [...node.querySelectorAll("a")];
@@ -31,7 +33,10 @@ describe("brand (Krotri)", () => {
       ["EULA", LEGAL_LINKS?.eula, "_blank", "noopener noreferrer"],
       ["Privacy Policy", LEGAL_LINKS?.privacy, "_blank", "noopener noreferrer"],
     ]);
-    expect(node.querySelector(".ky-legal-line")?.textContent).toBe(OPERATOR_LINE);
+    expect([...node.querySelectorAll(".ky-legal-line")].map((p) => [p.textContent, p.getAttribute("role")])).toEqual([
+      [OPERATOR_LINE, null],
+      ["Code not verified: you're trusting Krotri's server for this page.", "note"],
+    ]);
     expect(node.querySelector("footer")?.lastElementChild?.className).toBe("ky-legal-line");
   });
 

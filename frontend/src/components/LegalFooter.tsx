@@ -1,4 +1,4 @@
-import { LEGAL_LINKS, OPERATOR_LINE } from "../brand";
+import { CODE_NOTICE, LEGAL_LINKS, OPERATOR_LINE } from "../brand";
 
 export function LegalFooter() {
   return (
@@ -11,6 +11,7 @@ export function LegalFooter() {
         </nav>
       ) : null}
       <p className="ky-legal-line">{OPERATOR_LINE}</p>
+      {CODE_NOTICE ? <p className="ky-legal-line" role="note">{CODE_NOTICE}</p> : null}
     </footer>
   );
 }

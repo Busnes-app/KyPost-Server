@@ -195,6 +195,9 @@ browser instead:
    fragment, so the key does not reach the server on the fetch.
 4. The recipient's page (`/pickup-decrypt.js`) reads `location.hash` and
    decrypts locally, then strips the key from the address bar.
+   On the hosted server the page loads that script with a SHA-384 `integrity`
+   attribute and `Integrity-Policy: blocked-destinations=(script)`, and says
+   "Code not verified: you're trusting Krotri's server for this page."
 
 `?t=` still authenticates the fetch, as before. The key is separate and rides
 only in the fragment.

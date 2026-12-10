@@ -282,7 +282,13 @@ func (s *Server) completeSSOStepUp(w http.ResponseWriter, r *http.Request, id st
 	s.logger.Info("SSO step-up verified", "challenge_id", id)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = io.WriteString(w, stepUpDonePage(html.EscapeString(brand.Name())))
+	integrity, notice, err := pinnedPageScript(w, "stepup-done.js")
+	if err != nil {
+		s.logger.Error("failed to read stepup-done.js", "error", err.Error())
+		http.Error(w, "identity confirmed; close this window", http.StatusInternalServerError)
+		return
+	}
+	_, _ = io.WriteString(w, stepUpDonePage(html.EscapeString(brand.Name()), integrity, html.EscapeString(notice)))
 }
 
 // Ky-ui token values, as tokens.css defines them, for the two flavours.
@@ -293,12 +299,27 @@ const (
 )
 
 // stepUpDonePage is the success page. The script is a same-origin file, never
-// inline (script-src 'self'). It carries no code, state or challenge id.
-func stepUpDonePage(name string) string {
+// inline (script-src 'self'). It carries no code, state or challenge id. In the
+// hosted build integrity pins that file and notice says whose code it is.
+func stepUpDonePage(name, integrity, notice string) string {
 	tokens := stepUpTokensKy
 	if config.HostedBuild {
 		tokens = stepUpTokensHosted
 	}
 	return "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=referrer content=no-referrer><title>" + name + " confirmation</title><style>" + tokens + stepUpPageStyle +
-		"</style><main><h1>Identity confirmed</h1><p>You can close this window. " + name + " continues on its own.</p></main><script src=\"/stepup-done.js\"></script></html>"
+		"</style><main><h1>Identity confirmed</h1><p>You can close this window. " + name + " continues on its own.</p>" + noticeHTML(notice) + "</main><script src=\"/stepup-done.js\"" + integrityAttrs(integrity) + "></script></html>"
+}
+
+func noticeHTML(notice string) string {
+	if notice == "" {
+		return ""
+	}
+	return "<p role=note>" + notice + "</p>"
+}
+
+func integrityAttrs(integrity string) string {
+	if integrity == "" {
+		return ""
+	}
+	return " integrity=\"" + integrity + "\" crossorigin=anonymous"
 }

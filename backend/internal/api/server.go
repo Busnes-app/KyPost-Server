@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha512"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,6 +30,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	"github.com/Busnes-app/kypost-server/backend/internal/appversion"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/captcha"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
@@ -481,7 +484,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		captchaCfg.MaxNumber, maxNumberErr = config.PoWMaxNumber.Get()
 	}
 	captchaVerifier, err := captcha.NewVerifier(captchaCfg)
-	if err = cmp.Or(maxNumberErr, err); err != nil {
+	if err = cmp.Or(maxNumberErr, err, hostedCaptchaRefusal(captchaProvider)); err != nil {
 		// Misconfigured CAPTCHA must fail closed on login (see handleLogin)
 		// rather than silently running unprotected, but must not prevent the
 		// server itself from starting.
@@ -1765,8 +1768,7 @@ func (s *Server) handleFrontend(w http.ResponseWriter, r *http.Request) {
 					if strings.HasPrefix(relPath, "assets/") {
 						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 					} else if relPath == "index.html" {
-						w.Header().Set("Cache-Control", "no-cache")
-						w.Header().Set("Content-Security-Policy", appShellPolicy(s.contentSecurityPolicy()))
+						s.setAppShellHeaders(w)
 					}
 					// http.ServeContent falls back to mime.TypeByExtension,
 					// whose builtin table has no .woff2 and whose only other
@@ -1790,13 +1792,50 @@ func (s *Server) handleFrontend(w http.ResponseWriter, r *http.Request) {
 	// index.html names the current hashed bundles: browsers revalidate it, so a
 	// tab opened after an upgrade loads the new build.
 	if _, err := os.Stat(indexPath); err == nil {
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Content-Security-Policy", appShellPolicy(s.contentSecurityPolicy()))
+		s.setAppShellHeaders(w)
 		http.ServeFile(w, r, indexPath)
 		return
 	}
 
 	http.Error(w, "frontend assets not found; build frontend and set FRONTEND_DIR", http.StatusNotFound)
+}
+
+// appShellIntegrityPolicy refuses, in the hosted build, any script the app shell loads without
+// SRI: that build is one script hashed into index.html (frontend vite.config.ts ky-sri). Other
+// builds load unhashed, code-split chunks and send no policy.
+var appShellIntegrityPolicy = map[bool]string{true: "blocked-destinations=(script)"}[config.HostedBuild]
+
+func (s *Server) setAppShellHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Security-Policy", appShellPolicy(s.contentSecurityPolicy()))
+	if appShellIntegrityPolicy != "" {
+		w.Header().Set("Integrity-Policy", appShellIntegrityPolicy)
+	}
+}
+
+// pinnedPageScript is, in the hosted build, the SRI value of the static script file a
+// server-rendered page loads and that page's code notice; it sets the page's Integrity-Policy.
+// Elsewhere both are "". An unreadable file is an error: no pin, no page.
+func pinnedPageScript(w http.ResponseWriter, file string) (integrity, notice string, err error) {
+	if appShellIntegrityPolicy == "" {
+		return "", "", nil
+	}
+	js, err := os.ReadFile(filepath.Join(config.FrontendDir(), file))
+	if err != nil {
+		return "", "", err
+	}
+	sum := sha512.Sum384(js)
+	w.Header().Set("Integrity-Policy", appShellIntegrityPolicy)
+	return "sha384-" + base64.StdEncoding.EncodeToString(sum[:]), "Code not verified: you're trusting " + brand.Suite() + "'s server for this page.", nil
+}
+
+// hostedCaptchaRefusal refuses Turnstile in the hosted build: its loader is unversioned, so it
+// cannot carry SRI, and the hosted Integrity-Policy would block it in the browser anyway.
+func hostedCaptchaRefusal(p captcha.Provider) error {
+	if appShellIntegrityPolicy != "" && p == captcha.ProviderTurnstile {
+		return errors.New("CAPTCHA_PROVIDER=turnstile is not available in the hosted build: its script cannot be pinned; use pow or friendly")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
