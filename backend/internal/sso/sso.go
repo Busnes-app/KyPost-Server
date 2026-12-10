@@ -389,7 +389,7 @@ func (c *SSOTokenClaims) TenantClaims() (org string, exportOnly bool) {
 // KySignOn reports whether the token speaks the KySignOn contract: it
 // carries the app-role claim, which KySignOn always sends and generic
 // providers never do. Only such a token's session can prove an action to
-// KySignOn again later; FreshProof's assurance vocabulary is KySignOn's.
+// KySignOn again later; FactorProof's assurance vocabulary is KySignOn's.
 func (c *SSOTokenClaims) KySignOn() bool { return c != nil && c.Roles != nil }
 
 // GrantsAdmin reports whether a NEW account for this token is an administrator.
@@ -471,11 +471,11 @@ type Provider struct {
 	kySignOn bool
 }
 
-// KySignOnPasswordACR is the assurance step-up requests and FreshProof accepts.
-const KySignOnPasswordACR = "urn:kysignon:acr:password"
+// KySignOnMFAACR is the assurance a step-up requests and FactorProof accepts.
+const KySignOnMFAACR = "urn:kysignon:acr:mfa"
 
 // KySignOn reports whether the issuer's discovery document advertises what
-// KyPost relies on KySignOn for: the password ACR a PGP step-up requests and
+// KyPost relies on KySignOn for: the MFA ACR every step-up requests and
 // the `roles` claim that marks a session as KySignOn's. A generic provider
 // advertises neither, so its SSO-only users could never confirm a key write.
 func (p *Provider) KySignOn() bool { return p.kySignOn }
@@ -670,7 +670,7 @@ func discoverProvider(ctx context.Context, cfg SSOSettings, redirectURI string) 
 	jwksClient.Transport = strongJWKSTransport{base: baseTransport}
 	keySet := newRemoteJWKSKeySet(extra.JWKSURI, &jwksClient, allowedSigningAlgs)
 
-	kySignOn := slices.Contains(extra.ACRValues, KySignOnPasswordACR) && slices.Contains(extra.Claims, "roles")
+	kySignOn := slices.Contains(extra.ACRValues, KySignOnMFAACR) && slices.Contains(extra.Claims, "roles")
 	var orgBlocksKeys *remoteJWKSKeySet
 	if kySignOn && strings.HasPrefix(issuer, "https://") && extra.JWKSURI == issuer+"/.well-known/jwks.json" {
 		orgBlocksKeys = newRemoteJWKSKeySet(extra.JWKSURI, &jwksClient, []string{oidc.RS256})
@@ -700,8 +700,8 @@ func discoverProvider(ctx context.Context, cfg SSOSettings, redirectURI string) 
 // AuthCodeURL builds the authorization request, binding it to this browser
 // with state, to this token with nonce, and to this exchange with PKCE.
 // freshLogin asks the provider to authenticate again right now rather than
-// reuse its session, which is what an action-bound step-up needs; FreshProof
-// checks it was honoured.
+// reuse its session and to prove a second factor, which is what an
+// action-bound step-up needs; FactorProof checks it was honoured.
 func (p *Provider) AuthCodeURL(state, nonce, challenge string, freshLogin bool) string {
 	opts := []oauth2.AuthCodeOption{
 		oidc.Nonce(nonce),
@@ -712,26 +712,24 @@ func (p *Provider) AuthCodeURL(state, nonce, challenge string, freshLogin bool) 
 		opts = append(opts,
 			oauth2.SetAuthURLParam("prompt", "login"),
 			oauth2.SetAuthURLParam("max_age", "0"),
-			oauth2.SetAuthURLParam("acr_values", KySignOnPasswordACR),
+			oauth2.SetAuthURLParam("acr_values", KySignOnMFAACR),
 		)
 	}
 	return p.oauth.AuthCodeURL(state, opts...)
 }
 
-// FreshProof reports whether the token proves an ordinary authentication
-// performed between start and now: auth_time inside that window and no later
-// than issuance, a password among the methods, and an assurance of password
-// or of MFA backed by a second factor. Token issuance is never a substitute
-// for authentication, and a recovery-code sign-in never counts.
-func (c *SSOTokenClaims) FreshProof(start, now time.Time) bool {
-	if !c.freshAuthTime(start, now) {
+// FactorProof reports whether the token proves an authentication performed
+// between start and now that included a second factor: auth_time inside that
+// window and no later than issuance, MFA assurance, and a TOTP, push or
+// WebAuthn method among the methods. A password alone never counts, nor does
+// a recovery-code sign-in. A passkey-only sign-in ([webauthn, mfa]) counts.
+func (c *SSOTokenClaims) FactorProof(start, now time.Time) bool {
+	if !c.freshAuthTime(start, now) || c.ACR != KySignOnMFAACR {
 		return false
 	}
-	pwd, mfa, factor := false, false, false
+	mfa, factor := false, false
 	for _, m := range c.AMR {
 		switch m {
-		case "pwd":
-			pwd = true
 		case "mfa":
 			mfa = true
 		case "otp", "urn:kysignon:amr:push", "urn:kysignon:amr:webauthn":
@@ -740,13 +738,7 @@ func (c *SSOTokenClaims) FreshProof(start, now time.Time) bool {
 			return false
 		}
 	}
-	return pwd && (c.ACR == KySignOnPasswordACR || (c.ACR == "urn:kysignon:acr:mfa" && mfa && factor))
-}
-
-// FreshPasskeyProof accepts KyIdentity's passwordless WebAuthn result, not a device assertion or recovery sign-in.
-func (c *SSOTokenClaims) FreshPasskeyProof(start, now time.Time) bool {
-	return c.freshAuthTime(start, now) && c.ACR == "urn:kysignon:acr:mfa" &&
-		slices.Equal(c.AMR, []string{"urn:kysignon:amr:webauthn", "mfa"})
+	return mfa && factor
 }
 
 func (c *SSOTokenClaims) freshAuthTime(start, now time.Time) bool {
