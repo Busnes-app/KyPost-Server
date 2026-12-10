@@ -10,6 +10,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 func TestNativeRepairDiscoveryPendingAndIndependentChanges(t *testing.T) {
@@ -122,5 +124,30 @@ func TestNativeRepairDiscoveryErrorsAndCancellation(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// Discovery reads accounts after letting go of the directory fence: with the fence held across
+// the reads, one large cell's discovery stalled every sign-in behind it.
+func TestNativeRepairDiscoveryReadsAccountsWithoutTheDirectoryFence(t *testing.T) {
+	f := newAddressFixture(t, "one")
+	old := readLinkedAccounts
+	var fenceFree error
+	readLinkedAccounts = func(a *users.Store, issuer string) ([]users.User, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		_, release, err := f.life.LockDirectoryContext(ctx)
+		if err == nil {
+			release()
+		}
+		fenceFree = err
+		return old(a, issuer)
+	}
+	t.Cleanup(func() { readLinkedAccounts = old })
+	if _, err := f.life.NativeDirectoryRepairSubjects(context.Background(), nativeIssuer, f.accounts); err != nil {
+		t.Fatal(err)
+	}
+	if fenceFree != nil {
+		t.Fatalf("the directory fence was held while accounts were read: %v", fenceFree)
 	}
 }
