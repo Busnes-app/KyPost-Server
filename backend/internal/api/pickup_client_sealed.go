@@ -2,20 +2,14 @@ package api
 
 import (
 	"bytes"
-	"crypto/sha512"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html/template"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/brand"
-	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -258,19 +252,11 @@ func (s *Server) servePickupDecryptPage(w http.ResponseWriter, id, token string)
 	// this runs, but the template escapes them regardless rather than relying
 	// on that remaining true.
 	page := struct{ PickupID, PickupToken, Integrity, Notice string }{PickupID: id, PickupToken: token}
-	if appShellIntegrityPolicy != "" {
-		// The hosted build pins the decrypting script as it pins the app shell's, and says
-		// whose code it is. No pin, no page: an unpinned script is what the policy refuses.
-		js, err := os.ReadFile(filepath.Join(config.FrontendDir(), "pickup-decrypt.js"))
-		if err != nil {
-			s.logger.Error("failed to read pickup-decrypt.js", "error", err.Error())
-			http.Error(w, "failed to render pickup page", http.StatusInternalServerError)
-			return
-		}
-		sum := sha512.Sum384(js)
-		page.Integrity = "sha384-" + base64.StdEncoding.EncodeToString(sum[:])
-		page.Notice = "Code not verified: you're trusting " + brand.Suite() + "'s server for this page."
-		w.Header().Set("Integrity-Policy", appShellIntegrityPolicy)
+	var err error
+	if page.Integrity, page.Notice, err = pinnedPageScript(w, "pickup-decrypt.js"); err != nil {
+		s.logger.Error("failed to read pickup-decrypt.js", "error", err.Error())
+		http.Error(w, "failed to render pickup page", http.StatusInternalServerError)
+		return
 	}
 	var buf bytes.Buffer
 	if err := clientSealedPickupTemplate.Execute(&buf, page); err != nil {

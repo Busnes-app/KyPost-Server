@@ -7,11 +7,12 @@ import build from "./ky-ui/brand-build.json";
 const footer: { suite: string; strings: { operatorLine: string }; legal?: { eula: string; privacy: string } } = build;
 export const OPERATOR_LINE = footer.strings.operatorLine;
 export const LEGAL_LINKS = footer.legal;
-/** The hosted (Krotri) build's notice, where the server also serves the key pages' code; shown with its legal links. */
-export const CODE_NOTICE = `Code not verified: you're trusting ${footer.suite}'s server for this page.`;
 
 /** The build's profile: 'krotri' only when vite.config.ts selected it from KY_BRAND. */
 export const profile = __KY_BRAND__;
+
+/** The hosted (Krotri) build's notice, where the server also serves the key pages' code; undefined in every other build. */
+export const CODE_NOTICE = profile !== "ky" ? `Code not verified: you're trusting ${footer.suite}'s server for this page.` : undefined;
 
 export const APP_NAME = brand.products.kypost.name;
 export const DRIVE_NAME = brand.products.kydrive.name;

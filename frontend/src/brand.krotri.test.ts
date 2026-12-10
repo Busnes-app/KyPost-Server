@@ -3,6 +3,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { LegalFooter } from "./components/LegalFooter";
 // The hosted (Krotri) profile, as KY_BRAND=krotri selects it at build; brand.test.ts covers Ky.
+// Vitest exposes vite.config.ts's define as globals, so the build profile is set here as well.
+vi.hoisted(() => { (globalThis as Record<string, unknown>).__KY_BRAND__ = "krotri"; });
 vi.mock("./ky-ui/brand.json", async () => ({ default: (await import("./ky-ui/brand-krotri.json")).default }));
 vi.mock("./ky-ui/brand-build.json", async () => ({ default: (await import("./ky-ui/brand-build-krotri.json")).default }));
 import { APP_NAME, ENCRYPTED_SUBJECT, LEGAL_LINKS, OPERATOR_LINE } from "./brand";
