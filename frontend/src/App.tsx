@@ -32,7 +32,7 @@ import type {
 } from "./app/types";
 import { setupDismissed } from "./lib/setupDismissal";
 import { bodyHtml, holdComposeLink, parseComposeLink, takeComposeLink } from "./lib/composeLink";
-import { APP_NAME, TECHNOLOGY_LINE } from "./brand";
+import { APP_NAME, profile, TECHNOLOGY_LINE } from "./brand";
 import { LegalFooter } from "./components/LegalFooter";
 import { clearDraftSnapshot, hasDraftSnapshot } from "./app/draftAutosave";
 import { mailboxLabel, standardMailboxKind, standardMailboxPath, type StandardMailboxKind } from "./app/mailboxKind";
@@ -972,7 +972,9 @@ export function App() {
             <div className="ky-user">
               <div className="ky-user-copy">
                 <p className="ky-user-name">{auth.username}</p>
-                <p className="ky-user-role">{isAdmin ? "Administrator" : "Everyday account"}</p>
+                {isAdmin || profile !== "krotri" ? (
+                  <p className="ky-user-role">{isAdmin ? "Administrator" : "Everyday account"}</p>
+                ) : null}
               </div>
               <div className="ky-user-actions" onClickCapture={guardNavigation}>
                 {accountActions("settings-menu-footer")}
