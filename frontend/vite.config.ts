@@ -63,11 +63,11 @@ const hostedSRI = (): Plugin => ({
   writeBundle({ dir = "dist" }) {
     const page = join(dir, "index.html");
     const sri = (file: string) => ` integrity="sha384-${createHash("sha384").update(readFileSync(join(dir, file))).digest("base64")}"`;
-    const html = readFileSync(page, "utf8").replace(/<(?:script\b[^>]*\bsrc|link\b[^>]*\brel="stylesheet"[^>]*\bhref)="\/([^"]+)"[^>]*>/g, (tag, file: string) => {
+    const html = readFileSync(page, "utf8").replace(/<(?:script\b[^>]*\bsrc|link\b[^>]*\brel="stylesheet"[^>]*\bhref)="\/([^"]+)"[^>]*>/gi, (tag, file: string) => {
       if (tag.includes(" integrity=")) throw new Error(`ky-sri: unexpected ${tag}`);
       return tag.replace(/>$/, `${sri(file)}>`);
     });
-    if (/modulepreload|<script>/.test(html) || (html.match(/<script\b/g) ?? []).length !== 1 || (html.match(/ integrity="/g) ?? []).length !== 2) {
+    if (/modulepreload|<script\s*>/i.test(html) || (html.match(/<script\b/gi) ?? []).length !== 1 || (html.match(/ integrity="/g) ?? []).length !== 2) {
       throw new Error("ky-sri: hosted index.html needs one hashed script, one hashed stylesheet and no preload or inline script");
     }
     writeFileSync(page, html);

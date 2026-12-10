@@ -30,9 +30,9 @@ sri() { # dist hosted(1|0)
     const html = fs.readFileSync(dir + "/index.html", "utf8");
     const fail = (m) => { console.error("::error::" + dir + ": " + m); process.exit(1); };
     if (hosted !== "1") { if (html.includes(" integrity=")) fail("the Ky build carries SRI"); process.exit(0); }
-    const tags = html.match(/<script\b[^>]*>|<link\b[^>]*rel="(?:stylesheet|modulepreload)"[^>]*>/g) ?? [];
-    const scripts = tags.filter((t) => t.startsWith("<script"));
-    if (scripts.length !== 1 || tags.length !== 2 || /modulepreload|<script>/.test(html)) fail("want one script and one stylesheet tag, no preload or inline script");
+    const tags = html.match(/<script\b[^>]*>|<link\b[^>]*rel="(?:stylesheet|modulepreload)"[^>]*>/gi) ?? [];
+    const scripts = tags.filter((t) => /^<script/i.test(t));
+    if (scripts.length !== 1 || tags.length !== 2 || /modulepreload|<script\s*>/i.test(html)) fail("want one script and one stylesheet tag, no preload or inline script");
     for (const t of tags) {
       const file = /(?:src|href)="\/([^"]+)"/.exec(t)?.[1], sri = / integrity="([^"]+)"/.exec(t)?.[1];
       if (!file || sri !== hash(file)) fail("integrity does not match " + file);
