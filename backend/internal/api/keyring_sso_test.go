@@ -479,3 +479,15 @@ func TestKeyringClaimParsing(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyringReturnOK(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"/read": true, "/read?x=1": true,
+		"//evil.example/x": false, `/\evil.example/x`: false, `/a\b`: false,
+		"https://evil.test/": false, "/read#x": false, "": false,
+	} {
+		if got := keyringReturnOK(raw); got != want {
+			t.Errorf("keyringReturnOK(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}

@@ -34,7 +34,7 @@ func keyringEnvelopeOK(e string) bool {
 // follows any fragment-free Location, so an absolute, protocol-relative or backslash form
 // would hand the key to another origin.
 func keyringReturnOK(raw string) bool {
-	if !strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "\\#") {
+	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, `/\`) || strings.ContainsAny(raw, "\\#") {
 		return false
 	}
 	for _, c := range raw {

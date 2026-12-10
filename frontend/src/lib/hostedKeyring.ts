@@ -16,7 +16,6 @@ import {
   restoreReturnHash,
   sealEnvelope,
   stashReturnTo,
-  wipeSeed,
   type CachedKek,
   type HandoffBinding,
   type KeyringErrorCode,
