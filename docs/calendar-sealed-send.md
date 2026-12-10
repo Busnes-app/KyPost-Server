@@ -7,7 +7,8 @@ EE23, build steps P5 and P6). It adds to [KYCALENDAR.md](KYCALENDAR.md), whose p
 Both sides change together; this file is the one copy of the contract.
 
 Status: sections 1 to 4 are built (P5). Section 5, booking mail, was agreed with KyCalendar on
-9 Dec 2026 (P6); KyPost's half is built, KyCalendar's sending call comes later.
+9 Dec 2026 (P6), and its AAD was widened after KyPost #869's security review (agreed on MySlop
+`kycalendar-e2ee` 16185/16189). KyPost's half is built; KyCalendar's sending call comes later.
 
 Three flows:
 
@@ -286,7 +287,12 @@ its choosing.
   address, or as another kind. The hold page knows the email the visitor typed and the host's
   address; the manage page seals a fresh payload for its own reschedule or cancel. `message_id`
   and `expires` aren't bound because KyCalendar's server picks them after sealing, so a stored
-  payload can be resent, but only as the same mail to the same visitor. This is wider than
+  payload can be resent, but only as the same mail to the same visitor. Each field is the call's
+  value byte for byte: `from` and `recipient` exactly as sent in the call (lower-case
+  addr-specs, compared exactly, never normalised by KyPost), `kind` as in 5b, and
+  `key version` in decimal ASCII with no leading zeros (`3`). At hold time `from` is the booking
+  page's `organizer` and `recipient` the visitor's email, trimmed and lower-cased. For a
+  reschedule or cancel the manage page gets both from the server. This is wider than
   EE14's `bind(org_id, UID)` (PR security review of KyPost #869), and the KyCalendar spec needs
   the same edit.
 - **UID:** the booking's UID, 1 to 128 characters of `[A-Za-z0-9-]`, equal to the call's `uid`.
