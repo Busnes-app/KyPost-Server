@@ -165,8 +165,15 @@ export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
   } catch (e) {
     if (e instanceof KeyringError) return set({ status: "locked", code: e.code });
     // A failing first write restarts the sign-in once, then stops on the retry screen.
-    if (fresh) return await restartOnce(scope, "Email encryption setup did not finish.");
-    set({ status: "retry", message: "Email encryption setup did not finish." });
+    const message = "Email encryption setup did not finish.";
+    if (fresh) {
+      try {
+        return await restartOnce(scope, message);
+      } catch {
+        // A restart that cannot start must not leave the page on "checking".
+      }
+    }
+    set({ status: "retry", message });
   }
 }
 

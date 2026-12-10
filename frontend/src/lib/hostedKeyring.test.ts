@@ -164,6 +164,16 @@ describe("hosted keyring", () => {
     expect(calls.filter((c) => c.path === "/api/pgp/identity/client")).toHaveLength(1);
   });
 
+  it("lands on the retry screen, not a stuck check, when the restart itself fails", async () => {
+    const { mod } = await handoff();
+    failPqc = true;
+    loc.replace.mockImplementationOnce(() => {
+      throw new Error("navigation blocked");
+    });
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+  });
+
   it.each([
     ["continued without key", { omitFragment: true }, "continued_without_key"],
     ["downgrade", { khPk: "xwing:2" }, "downgrade_refused"],

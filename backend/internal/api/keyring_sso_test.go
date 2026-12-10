@@ -102,7 +102,7 @@ func writeClientKey(t *testing.T, srv *Server, c *http.Cookie, wrapped string) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := json.Marshal(map[string]any{"publicKey": id.ArmoredPublicKey, "wrapped": wrapped, "source": "generated"})
+	body, _ := json.Marshal(map[string]any{"publicKey": id.ArmoredPublicKey, "wrapped": wrapped, "source": "generated", "expectedRevision": 0})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/pgp/identity/client", bytes.NewReader(body))
 	req.Host = ssoTestHost
@@ -304,7 +304,7 @@ func TestKeyringAllowanceCoversTheOrderedPairOnly(t *testing.T) {
 		return w
 	}
 	v4, _ := pgpmailtest.GenerateIdentity("Ring", address)
-	first := map[string]any{"publicKey": v4.ArmoredPublicKey, "wrapped": keyringEnvelope(), "source": "generated"}
+	first := map[string]any{"publicKey": v4.ArmoredPublicKey, "wrapped": keyringEnvelope(), "source": "generated", "expectedRevision": 0}
 
 	// Expired, password-wrapped or imported: refused.
 	grant(-time.Second)
@@ -322,6 +322,11 @@ func TestKeyringAllowanceCoversTheOrderedPairOnly(t *testing.T) {
 	pq, _ := pgpmailtest.GenerateV6PublicKey("Ring", address, true)
 	if w := call("/api/pgp/identity/pqc", map[string]any{"publicKeyV6": pq, "wrapped": keyringEnvelope(), "recoveryEnvelope": keyringEnvelope(), "expectedRevision": 0, "expectedFingerprint": ""}); w.Code != http.StatusForbidden && w.Code != http.StatusTooManyRequests {
 		t.Fatalf("the v6 write ran before the v4 write: %d", w.Code)
+	}
+	// Without the revision the write is not pinned to "no key yet" at write time, so the allowance does not apply.
+	noRev := map[string]any{"publicKey": v4.ArmoredPublicKey, "wrapped": keyringEnvelope(), "source": "generated"}
+	if w := call("/api/pgp/identity/client", noRev); w.Code != http.StatusForbidden && w.Code != http.StatusTooManyRequests {
+		t.Fatalf("a first write without expectedRevision was allowed: %d", w.Code)
 	}
 	if w := call("/api/pgp/identity/client", first); w.Code != 200 {
 		t.Fatalf("v4 write: %d %s", w.Code, w.Body)

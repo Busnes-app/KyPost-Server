@@ -97,11 +97,16 @@ func (s *Server) initialKeyWrite(r *http.Request, u users.User, stage int, sourc
 			return false
 		}
 	}
+	// Both stages need the client's expectedRevision to equal the revision just read: the store
+	// re-checks it at the write, so "no key yet" holds at the moment of writing, not only when read.
+	if revision == nil || *revision != u.PGPRevision {
+		return false
+	}
 	if stage == 0 {
 		return u.PGPFingerprint == "" && u.PGPPrivateKeyWrapped == ""
 	}
 	return sess.InitialKeyFP != "" && strings.EqualFold(u.PGPFingerprint, sess.InitialKeyFP) &&
-		u.PGPRevision == sess.InitialKeyRev && revision != nil && *revision == sess.InitialKeyRev && u.PGPPublicKeyV6 == ""
+		u.PGPRevision == sess.InitialKeyRev && u.PGPPublicKeyV6 == ""
 }
 
 // advanceInitialKey records the first write (bound to what it created) or, with
