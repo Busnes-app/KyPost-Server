@@ -58,14 +58,22 @@ func stepUpStatus(t *testing.T, srv *Server, c *http.Cookie, id string) (int, bo
 	return rec.Code, body.Verified
 }
 
-// freshClaims is what KySignOn answers a prompt=login round trip with.
+// freshClaims is what KySignOn answers a step-up round trip with: a fresh
+// password sign-in finished with an authenticator code.
 func freshClaims(sub, sid string) map[string]any {
 	return map[string]any{
 		"sub": sub, "preferred_username": sub, "sid": sid,
 		"auth_time": time.Now().Unix(),
-		"acr":       "urn:kysignon:acr:password",
-		"amr":       []string{"pwd"},
+		"acr":       "urn:kysignon:acr:mfa",
+		"amr":       []string{"pwd", "otp", "mfa"},
 	}
+}
+
+// passwordOnlyClaims is a fresh sign-in with the password and nothing else.
+func passwordOnlyClaims(sub, sid string) map[string]any {
+	c := freshClaims(sub, sid)
+	c["acr"], c["amr"] = "urn:kysignon:acr:password", []string{"pwd"}
+	return c
 }
 
 // proveStepUp starts the provider round trip for a challenge and completes it
@@ -76,7 +84,7 @@ func proveStepUp(t *testing.T, srv *Server, idp *ssotest.IdP, c *http.Cookie, ch
 	if start.Code != http.StatusOK {
 		t.Fatalf("step-up start: status = %d: %s", start.Code, start.Body.String())
 	}
-	for _, want := range []string{"prompt=login", "max_age=0", "acr_values=urn%3Akysignon%3Aacr%3Apassword"} {
+	for _, want := range []string{"prompt=login", "max_age=0", "acr_values=urn%3Akysignon%3Aacr%3Amfa"} {
 		if !strings.Contains(start.Body.String(), want) {
 			t.Fatalf("authorize URL lacks %s: %s", want, start.Body.String())
 		}
@@ -190,9 +198,20 @@ func TestSSOStepUpRefusesStaleOrWeakProof(t *testing.T) {
 			delete(c, "auth_time")
 			return c
 		}},
+		{"password only", func() map[string]any { return passwordOnlyClaims("alice", "s") }},
 		{"recovery code sign-in", func() map[string]any {
 			c := freshClaims("alice", "s")
-			c["amr"] = []string{"pwd", "urn:kysignon:amr:recovery"}
+			c["acr"], c["amr"] = "urn:kysignon:acr:recovery", []string{"pwd", "urn:kysignon:amr:recovery"}
+			return c
+		}},
+		{"recovery among factor methods", func() map[string]any {
+			c := freshClaims("alice", "s")
+			c["amr"] = []string{"pwd", "otp", "mfa", "urn:kysignon:amr:recovery"}
+			return c
+		}},
+		{"factor without mfa", func() map[string]any {
+			c := freshClaims("alice", "s")
+			c["amr"] = []string{"pwd", "otp"}
 			return c
 		}},
 		{"mfa assurance without a second factor", func() map[string]any {
@@ -222,17 +241,24 @@ func TestSSOStepUpRefusesStaleOrWeakProof(t *testing.T) {
 			}
 		})
 	}
-	// MFA assurance with a real second factor is fine.
-	challenge := challengeFrom(t, gatedCall(t, srv, cookie, http.MethodPost, "/api/auth/step-up", "{}", ""))
-	c := freshClaims("alice", "s")
-	c["acr"], c["amr"] = "urn:kysignon:acr:mfa", []string{"pwd", "mfa", "otp"}
-	if rec := proveStepUp(t, srv, idp, cookie, challenge, c); rec.Code != http.StatusOK {
-		t.Fatalf("mfa proof: %d %s", rec.Code, rec.Body.String())
+	// MFA assurance with a real second factor is fine, passkey-only included.
+	for _, amr := range [][]string{
+		{"pwd", "otp", "mfa"},
+		{"pwd", "urn:kysignon:amr:push", "mfa"},
+		{"pwd", "urn:kysignon:amr:webauthn", "mfa"},
+		{"urn:kysignon:amr:webauthn", "mfa"},
+	} {
+		challenge := challengeFrom(t, gatedCall(t, srv, cookie, http.MethodPost, "/api/auth/step-up", "{}", ""))
+		c := freshClaims("alice", "s")
+		c["amr"] = amr
+		if rec := proveStepUp(t, srv, idp, cookie, challenge, c); rec.Code != http.StatusOK {
+			t.Fatalf("mfa proof %v: %d %s", amr, rec.Code, rec.Body.String())
+		}
 	}
 }
 
 // A session from Authentik or Keycloak cannot prove anything to KySignOn:
-// FreshProof speaks KySignOn's vocabulary only. Such a session keeps the
+// FactorProof speaks KySignOn's vocabulary only. Such a session keeps the
 // password step-up, which fails closed by itself for an account without
 // a credential, rather than being refused forever.
 func TestStepUpKeepsThePasswordForGenericProviderSessions(t *testing.T) {
