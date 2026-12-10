@@ -56,7 +56,7 @@ func (s *Server) noticeSettingChanged(ctx context.Context, userID, what string) 
 		AppendInbox(context.Context, []byte) error
 	})
 	if err != nil || !ok || len(addrs) == 0 {
-		s.logger.Info("setting change notice not possible for this mailbox", "user_id", userID, "setting", what)
+		s.logger.Info("setting change notice not possible for this mailbox", "user_id", userID, "target", what)
 		return
 	}
 	own := addrs[0]
@@ -70,8 +70,8 @@ func (s *Server) noticeSettingChanged(ctx context.Context, userID, what string) 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	if err := appender.AppendInbox(ctx, raw); err != nil {
-		s.logger.Error("setting change notice not delivered", "user_id", userID, "setting", what)
+		s.logger.Error("setting change notice not delivered", "user_id", userID, "target", what)
 		return
 	}
-	s.logger.Info("setting change notice delivered", "user_id", userID, "setting", what)
+	s.logger.Info("setting change notice delivered", "user_id", userID, "target", what)
 }
