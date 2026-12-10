@@ -151,8 +151,22 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		if s.multiTenant() && users.TableMode(s.configDir) {
 			reconcile = s.reconcileNativeSubjectHeld
 		}
-		if err := reconcile(r.Context(), settings.IssuerURL, u.ID); err != nil {
-			s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", err.Error())
+		// Multi-tenant: a replay has nothing new to provision (the worker finishes any earlier
+		// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
+		var err error
+		switch {
+		case !s.multiTenant():
+			err = reconcile(r.Context(), settings.IssuerURL, u.ID)
+		case status == sso.DirectoryAlreadyApplied:
+			s.kickProvisioning()
+			err = errProvisioningDeferred
+		default:
+			err = s.provisionInline(r.Context(), reconcile, settings.IssuerURL, u.ID)
+		}
+		if err != nil {
+			if !errors.Is(err, errProvisioningDeferred) {
+				s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", err.Error())
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version, "mailboxStatus": "pending"})
 			return
 		}
