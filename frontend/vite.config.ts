@@ -52,6 +52,8 @@ const precompressWasm: Plugin = {
 const hostedSRI = (): Plugin => ({
   name: "ky-sri",
   apply: "build",
+  // Only a hosted build pins the Wasm; the dev server and tests keep the null pin and stream it.
+  config: () => ({ define: { __PGP_WASM_PIN__: JSON.stringify(wasmPinSlot) } }),
   generateBundle(_options, bundle) {
     const files = Object.values(bundle);
     const entry = files.filter((f) => f.type === "chunk" && f.isEntry);
@@ -77,8 +79,8 @@ const wasmPinSlot = "__KY_PIN_PGP_WASM__";
 
 export default defineConfig({
   plugins: [react(), precompressWasm, staticBrand, ...(suffix ? [hostedSRI()] : [])],
-  // Only the hosted build pins the Wasm; elsewhere the pin is null and the check is compiled out.
-  define: { __KY_BRAND__: JSON.stringify(profile), __PGP_WASM_PIN__: suffix ? JSON.stringify(wasmPinSlot) : "null" },
+  // ky-sri sets the pin in a hosted build; elsewhere it is null and the check is compiled out.
+  define: { __KY_BRAND__: JSON.stringify(profile), __PGP_WASM_PIN__: "null" },
   // One ~1.5 MB script in the hosted build (ky-sri), so its size warning starts above that.
   ...(suffix ? { build: { chunkSizeWarningLimit: 2000, rolldownOptions: { output: { codeSplitting: false } } } } : {}),
   resolve: { alias: suffix ? [{ find: /^(.*\/ky-ui\/brand(?:-build)?)\.json$/, replacement: `$1${suffix}.json` }] : [] },
