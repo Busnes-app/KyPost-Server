@@ -32,6 +32,54 @@ func (t *Table) directoryBytes(ctx context.Context, db keyReader, prefix string)
 	return total.Int64, err
 }
 
+// directorySizeExpr is the per-row size directoryBytes sums.
+func (t *Table) directorySizeExpr() string {
+	text := `convert_from(body,'UTF8')::jsonb->>'ciphertext'`
+	return `CASE WHEN owner IS NULL THEN octet_length(body) ELSE octet_length(decode(` + text + `,'base64'))-16 END`
+}
+
+// DirectoryBytesMany is DirectoryBytes for many directories, in one query on a table volume;
+// a directory with no files is 0. File volumes and snapshots read each in turn.
+func DirectoryBytesMany(dirs []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(dirs))
+	if len(dirs) == 0 {
+		return out, nil
+	}
+	table, ok := OpenDocument(filepath.Join(dirs[0], ".quota")).volume.(*Table)
+	if !ok || table.snapshot {
+		for _, d := range dirs {
+			n, err := DirectoryBytes(d)
+			if err != nil {
+				return nil, err
+			}
+			out[d] = n
+		}
+		return out, nil
+	}
+	prefixes := make([]string, len(dirs))
+	byPrefix := make(map[string]string, len(dirs))
+	for i, d := range dirs {
+		prefixes[i] = filepath.ToSlash(filepath.Dir(OpenDocument(filepath.Join(d, ".quota")).path))
+		byPrefix[prefixes[i]] = d
+		out[d] = 0
+	}
+	rows, err := table.db.QueryContext(context.Background(), `SELECT p.prefix, sum(`+table.directorySizeExpr()+`)
+FROM unnest(?::text[]) AS p(prefix) JOIN documents ON root=? AND path>p.prefix||'/' AND path<p.prefix||'0' GROUP BY p.prefix`, prefixes, table.root)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var prefix string
+		var n sql.NullInt64
+		if err := rows.Scan(&prefix, &n); err != nil {
+			return nil, err
+		}
+		out[byPrefix[prefix]] = n.Int64
+	}
+	return out, rows.Err()
+}
+
 // DirectoryBytes totals the stored plaintext lengths without fetching photo bodies
 // across the network. File stores retain their existing directory metadata calculation.
 func DirectoryBytes(dir string) (int64, error) {

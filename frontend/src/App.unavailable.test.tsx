@@ -131,6 +131,9 @@ describe("App when KyPost is unavailable", () => {
   });
 });
 
+const startHostedSignIn = vi.hoisted(() => vi.fn());
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), startHostedSignIn }));
+
 it("carries the original protected route through the hosted sign-in hand-off", async () => {
   const replace = vi.fn();
   vi.stubGlobal("location", { ...window.location, replace });
@@ -144,8 +147,7 @@ it("carries the original protected route through the hosted sign-in hand-off", a
       <App />
     </MemoryRouter>
   );
-  await waitFor(() => expect(replace).toHaveBeenCalledWith(
-    "/api/auth/oidc/login?returnTo=%2Fsettings%2Faccount%3Ftab%3Dexport%23history"
-  ));
+  await waitFor(() => expect(startHostedSignIn).toHaveBeenCalledWith("/settings/account?tab=export#history", ""));
+  expect(replace).not.toHaveBeenCalled();
   expect(screen.queryByLabelText("Password")).toBeNull();
 });

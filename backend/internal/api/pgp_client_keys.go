@@ -85,7 +85,14 @@ func (s *Server) handlePGPIdentityClient(w http.ResponseWriter, r *http.Request)
 	// session: the new public key outlives the session, gets published through
 	// WKD and Autocrypt, and redirects every future correspondent to it. First
 	// -time setup is not gated — see pgp_stepup.go.
-	if !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
+	cur, uerr := s.users.Get(ac.UserID)
+	if uerr != nil {
+		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		return
+	}
+	// The hosted first key skips the step-up exactly once (keyring_sso.go); else normal.
+	allowance := s.initialKeyWrite(r, cur, 0, strings.TrimSpace(req.Source), req.ExpectedRevision, strings.TrimSpace(req.Wrapped))
+	if !allowance && !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
 		return
 	}
 	wrapped := strings.TrimSpace(req.Wrapped)
@@ -130,6 +137,9 @@ func (s *Server) handlePGPIdentityClient(w http.ResponseWriter, r *http.Request)
 	// handlePGPDeviceEnvelope iterates WrappedEnvelopes() directly and never
 	// reads it. If that ever changes, reconcile the clear conditions first.
 	s.clearDeviceEnrollmentsFor(u.ID, "client-protected identity "+source)
+	if allowance {
+		s.advanceInitialKey(r, u, false)
+	}
 	s.logger.Info("pgp identity stored with client-side protection",
 		"user_id", u.ID, "fingerprint", u.PGPFingerprint, "source", source)
 	// The identity shape, not users.Public: this endpoint returns the identity

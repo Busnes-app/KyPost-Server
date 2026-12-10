@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -728,6 +729,67 @@ func (s *Store) QuarantineOutbound(ctx context.Context, id string, sequence int)
 	}
 	return nil
 }
+
+// ExpireOutbound ends a job whose ExpiresAt has passed and compacts it, so no MIME or
+// recipients remain: KyCalendar's sealed sends (docs/calendar-sealed-send.md). Every
+// delivery not yet accepted or failed becomes failed, whatever its state: queued, retryable,
+// held, quarantined or uncertain. A delivery still submitting is left to its claim until
+// submittingGrace after expiry; the submission's own deadline is the expiry. done is true
+// once the job is compacted or never existed. Jobs without ExpiresAt, or with a Sent copy,
+// are never touched.
+func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, now time.Time) (done bool, err error) {
+	if !outboundID(id) {
+		return false, ErrOutbound
+	}
+	release, err := s.clearOutboundIdle()
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?)", id).Scan(&exists); err != nil || !exists {
+		return err == nil, err
+	}
+	job, statuses, _, err := s.readOutbound(ctx, tx, master, id)
+	if err != nil {
+		return false, err
+	}
+	if job.intent != nil {
+		return true, nil
+	}
+	if job.ExpiresAt == 0 || len(job.Sent) > 0 || now.Unix() < job.ExpiresAt {
+		return false, ErrOutbound
+	}
+	ending := "'queued','retryable','quarantined','uncertain'"
+	if now.Unix() >= job.ExpiresAt+int64(submittingGrace/time.Second) {
+		ending += ",'submitting'"
+	} else if slices.ContainsFunc(statuses, func(st OutboundStatus) bool { return st.State == "submitting" }) {
+		return false, nil
+	}
+	// A failed delivery carries a claim and an attempt (readOutbound); one never tried gets a
+	// fresh claim that no submission holds.
+	claim, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state='failed',next_attempt=0,attempts=CASE WHEN attempts=0 THEN 1 ELSE attempts END,claim=CASE WHEN claim='' THEN ? ELSE claim END WHERE job=? AND state IN ("+ending+")", claim, id); err != nil {
+		return false, err
+	}
+	s.compactOutbound(ctx, tx, master, id)
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	job, _, _, err = s.ReadOutbound(ctx, master, id)
+	return err == nil && job.intent != nil, err
+}
+
+// submittingGrace is how long after expiry an in-flight submission may still finish.
+const submittingGrace = 15 * time.Minute
 
 // HasPendingOutbound is a scheduling hint for a ledger-selected mailbox directory.
 // It grants no storage or send authority, never writes mailbox.db and creates no

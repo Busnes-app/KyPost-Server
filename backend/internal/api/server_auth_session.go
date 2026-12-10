@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"io"
 	"math"
 	"net/http"
@@ -102,6 +103,18 @@ type Session struct {
 	// SSO names the provider login this session was minted from, so a
 	// back-channel logout token can find it. Zero for a password login.
 	SSO sso.SessionIdentity
+	// The hosted keyring handoff (keyring_sso.go). KeyringBinding is the single-use record
+	// the browser claims within keyringhandoff.BindingTTL of KeyringBindingAt;
+	// KeyringDelivered is KyIdentity's own evidence that it handed over a key.
+	KeyringBinding   *keyringhandoff.Binding `json:",omitempty"`
+	KeyringBindingAt time.Time               `json:",omitzero"`
+	KeyringDelivered bool                    `json:",omitempty"`
+	// InitialKey* is the 60-second, single-use allowance for the first key's two writes: with
+	// no fingerprint it allows the v4 write; once that records the fingerprint and revision it
+	// created, it allows the v6 write against them, which clears it.
+	InitialKeyUntil time.Time `json:",omitzero"`
+	InitialKeyFP    string    `json:",omitempty"`
+	InitialKeyRev   uint64    `json:",omitempty"`
 }
 
 const (
@@ -915,6 +928,13 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	if ac.ExportOnly {
 		me["exportOnly"] = true
 	}
+	// A hosted member's mail key is held by the browser from the suite keyring (keyring_sso.go);
+	// the scope names the cached key it may use. Admin, staff and export-only sessions have none.
+	if s.multiTenant() && ac.SSOSession && !ac.ExportOnly {
+		if sess, _, ok := s.sessionOf(r); ok && !sess.SSOAppAdmin && sess.SSO.Subject != "" {
+			me["keyring"] = map[string]string{"issuer": sess.SSO.Issuer, "orgId": u.OrgID, "userId": sess.SSO.Subject, "clientId": sess.SSO.ClientID}
+		}
+	}
 	if s.orgBlockRoutesEnabled() && !ac.ExportOnly && ac.SSOSession && ac.OrgID != s.staffOrg && u.NativeMailboxSource != "" {
 		me["orgSenderBlocks"] = true
 	}
@@ -1341,6 +1361,9 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	if now.Sub(sess.ExpiresAt.Add(-sessionIdleTimeout)) >= sessionSlideGranularity {
 		if _, err := s.changeSession(r.Context(), cookie.Value, func(cur *Session) bool {
 			cur.ExpiresAt = now.Add(sessionIdleTimeout)
+			if cur.KeyringBinding != nil && now.Sub(cur.KeyringBindingAt) >= keyringhandoff.BindingTTL {
+				cur.KeyringBinding, cur.KeyringBindingAt, cur.KeyringDelivered = nil, time.Time{}, false // never claimed
+			}
 			return true
 		}); err != nil {
 			return AuthContext{}, false, err

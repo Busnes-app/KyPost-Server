@@ -912,6 +912,9 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	mailCache := p.warmMailCache(u.ID, a, messages)
 	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
+	if mailboxID == "" && uc.kycalSub != "" {
+		p.processDeferred(ctx, uc)
+	}
 	p.recordFiledVerdicts(ctx, uc)
 	checkpointHeld := p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
 

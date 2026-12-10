@@ -9,6 +9,8 @@ import { ThemeSwitcher } from "../components/ThemeSwitcher";
 import { AppMark, LoginIcon } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
+import { KeyringError } from "../ky-ui/keyring.js";
+import { startHostedSignIn } from "../lib/hostedKeyring";
 
 // /api/auth/login's 401 body is always one of: "invalid credentials",
 // "captcha verification failed", "security check expired, please try
@@ -55,7 +57,7 @@ const ssoStart = "/api/auth/oidc/login";
 type SignInConfig =
   | { kind: "loading" }
   | { kind: "unavailable" }
-  | { kind: "ready"; hosted: boolean; enabled: boolean; domainRouting: boolean };
+  | { kind: "ready"; hosted: boolean; enabled: boolean; domainRouting: boolean; issuerUrl: string };
 
 type SignInStep =
   | { kind: "email" }
@@ -95,6 +97,7 @@ function SignInEntry(props: LoginPageProps) {
           enabled: value.enabled,
           hosted: "hosted" in value && value.hosted === true,
           domainRouting: "domainRouting" in value && value.domainRouting === true,
+          issuerUrl: "issuerUrl" in value && typeof value.issuerUrl === "string" ? value.issuerUrl : "",
         });
       })
       .catch(() => { if (!cancelled) setConfig({ kind: "unavailable" }); });
@@ -104,9 +107,25 @@ function SignInEntry(props: LoginPageProps) {
   useEffect(() => {
     if (hosted && !ssoError && !signedOut && !redirected.current) {
       redirected.current = true;
-      window.location.replace(`${ssoStart}?${new URLSearchParams({ returnTo })}`);
+      void hostedSignIn();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hosted, returnTo, signedOut, ssoError]);
+
+  // A hosted sign-in carries this browser's key request (POST only, never in a URL). If the
+  // key request cannot be made, stop: a sign-in without it would leave the mailbox locked.
+  async function hostedSignIn() {
+    setBusy(true);
+    setError("");
+    try {
+      await startHostedSignIn(returnTo, config.kind === "ready" ? config.issuerUrl : "");
+    } catch (cause) {
+      setError(cause instanceof KeyringError && cause.code === "storage_unavailable"
+        ? "Allow site storage for this page, then try again."
+        : "Could not open single sign-on. Try again.");
+      setBusy(false);
+    }
+  }
 
   async function routeEmail(event: FormEvent) {
     event.preventDefault();
@@ -136,6 +155,7 @@ function SignInEntry(props: LoginPageProps) {
   }
 
   async function continueWithSSO(loginHint?: string) {
+    if (hosted) return hostedSignIn();
     setBusy(true);
     setError("");
     try {
@@ -164,7 +184,7 @@ function SignInEntry(props: LoginPageProps) {
   if (!hosted && (props.auth.mustChangePassword || (config.kind === "ready" && !config.enabled))) {
     return <PasswordLogin {...props} />;
   }
-  if (config.kind === "loading" || (hosted && !ssoError && !signedOut)) {
+  if (config.kind === "loading" || (hosted && !ssoError && !signedOut && !error)) {
     return <main className="ky-auth"><div className="ky-auth-theme" /><p className="ky-auth-body" role="status">{hosted ? "Opening single sign-on…" : "Checking sign-in…"}</p><LegalFooter /></main>;
   }
   if (config.kind === "unavailable") {
@@ -181,10 +201,10 @@ function SignInEntry(props: LoginPageProps) {
   if (hosted || (config.enabled && ssoError)) {
     return (
       <LoginFrame hosted={hosted}>
-        {ssoError ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of {APP_NAME}</h2>}
+        {ssoError || error ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of {APP_NAME}</h2>}
         {hosted ? (
           <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void continueWithSSO()}>
-            {ssoError ? "Try again" : "Continue to sign in"}
+            {ssoError || error ? "Try again" : "Continue to sign in"}
           </button>
         ) : (
           <button type="button" className="ky-auth-submit" onClick={() => {

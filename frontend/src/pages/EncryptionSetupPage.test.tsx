@@ -108,6 +108,13 @@ it("never shows external IMAP setup in hosted native-only mode when addresses ar
   expect(screen.getByRole("status").textContent).toMatch(/does not use external IMAP/i);
 });
 
+it("hosted setup does not send people to Security → Encryption, which is hidden", () => {
+  auth.value = { authenticated: true, userId: "u1", nativeOnly: true, encryptionSetup: { ...base, required: false, offered: true, keyPolicy: "optional", incomingPolicy: "off" } };
+  renderPage();
+  emitSession(1);
+  expect(document.body.textContent).not.toContain("Security → Encryption");
+});
+
 it.each([
   ["pending", "Your mailbox address is not ready yet", /Reload in a moment/],
   ["none", /No .* mailbox on this account/, /no hosted mailbox\. Sign in with your everyday account/i],

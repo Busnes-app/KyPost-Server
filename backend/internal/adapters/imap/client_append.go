@@ -76,3 +76,17 @@ func (c *APIClient) SaveDraft(ctx context.Context, draft DraftMessage) error {
 func (c *APIClient) SaveSent(ctx context.Context, draft DraftMessage) error {
 	return c.saveMessage(ctx, draft, useSent, []string{"\\Seen"}, "save sent mail")
 }
+
+// AppendInbox adds a message KyPost wrote for the user (a notice) to their INBOX, unread.
+func (c *APIClient) AppendInbox(ctx context.Context, raw []byte) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	d, err := c.ensureConnectedLocked()
+	if err != nil {
+		return err
+	}
+	return d.Append("INBOX", nil, time.Now(), raw)
+}

@@ -38,7 +38,7 @@ var tableClass = map[string]map[string]string{
 		"ses_pending": platform, // unmapped feedback, no account yet; expires within an hour
 		"processed":   derived, "decisions": derived, "notifications": derived, "native_devices": derived,
 		"pull_notifications": derived, "deferrals": derived, "sorter_predictions": derived,
-		"sorter_corrections": derived, "snoozes": derived, "ooo_messages": derived, "ooo_senders": derived,
+		"sorter_corrections": derived, "snoozes": derived, "ooo_messages": derived, "ooo_senders": derived, "calendar_sealed_sends": derived,
 		// The replica tables (#677).
 		"sessions": derived, "session_revocations": derived, "auth_challenges": derived, "import_jobs": derived,
 		"security_windows": platform, "spent_challenges": platform, "replay_ids": platform, "replica_instances": platform,
@@ -91,7 +91,7 @@ var fileClass = map[string]string{
 	// Install settings; config.yaml is also the per-user settings file (D), see perUser.
 	"config.yaml": platform, "mail-defaults.json": platform, "sso.json": platform,
 	"sso-lifecycle.json": platform, "native-provisioning.json": platform,
-	"native-domains.json": platform, "native-relay.json": platform, "wkd-domains.json": platform,
+	"native-domains.json": platform, "native-relay.json": platform, "wkd-domains.json": platform, "kycalendar-e2ee.json": platform,
 	"receiving.conf": platform, "quota-": derived,
 	// Single mode only: multi mode keeps them in tenancy.db (receiving tier R7).
 	"sender-blocks.json": absent, "sender-evidence.json": absent, "sender-evidence.damaged.json": absent,
@@ -99,7 +99,7 @@ var fileClass = map[string]string{
 	"imap-config.json": absent, "tuning.md": derived, "carddav-auth.json": derived, "carddav-client.json": derived,
 	"contacts.json": derived, "groups.json": derived, "rules.json": derived, "send_as_aliases.json": derived,
 	"pgp-discovery.json": derived, "pgp-discovery-suppressions.json": derived,
-	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "incoming-encryption.json": derived,
+	"kycalendar-invitations.json": derived, "kycalendar-flags.json": derived, "kycalendar-deferred.json": derived, "incoming-encryption.json": derived,
 	// Per mailbox.
 	"mailcache.json": derived, "native-mailbox.json": derived, "outbox-idle": derived,
 	// Owner-keyed records in install directories.

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { AuthContext } from "../auth";
@@ -168,7 +168,7 @@ async function enterAccountPassword() {
   await userEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
 }
 
-function renderPage(tab = "mail", auth: { hasPassword?: boolean } = {}) {
+function renderPage(tab = "mail", auth: { hasPassword?: boolean; nativeOnly?: boolean } = {}) {
   return render(
     <MemoryRouter initialEntries={[`/security?tab=${tab}`]}>
       <AuthContext.Provider value={{ authenticated: true, userId: "user-1", ...auth }}><SecurityPage /></AuthContext.Provider>
@@ -883,4 +883,49 @@ describe("Security tabs", () => {
     await user.keyboard("{ArrowLeft}{ArrowLeft}");
     expect(document.activeElement).toBe(tab("Export Mail"));
   });
+});
+
+it("hosted accounts see no Sign-in, Encryption or CardDAV tab, and a link to Account", async () => {
+  const originalGet = getJSON.getMockImplementation();
+  getJSON.mockImplementation((url: string) => url === "/api/auth/sso-config"
+    ? Promise.resolve({ enabled: true, issuerUrl: "https://account.example.test" })
+    : originalGet?.(url));
+  renderPage("mail", { nativeOnly: true });
+  await screen.findByRole("tab", { name: "Devices" });
+  expect((await screen.findByRole("link", { name: "KyIdentity" })).getAttribute("href")).toBe("https://account.example.test");
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Devices", "AI agents", "Import Mail", "Export Mail"]);
+  expect(screen.getByRole("tab", { name: "Devices" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByTestId("hosted-signin-note").textContent).toContain("Manage your sign-in in KyIdentity");
+});
+
+it("self-hosted accounts still see every tab", async () => {
+  renderPage("mail");
+  await screen.findByRole("tab", { name: "Sign-in" });
+  expect(screen.getAllByRole("tab")).toHaveLength(7);
+  expect(screen.queryByTestId("hosted-signin-note")).toBeNull();
+});
+
+it("hosted accounts with a leftover CardDAV password get a revoke-only view, never Generate", async () => {
+  const originalGet = getJSON.getMockImplementation();
+  getJSON.mockImplementation((url: string) => url === "/api/contacts/dav-password"
+    ? Promise.resolve({ configured: true })
+    : originalGet?.(url));
+  deleteJSON.mockResolvedValue({ ok: true });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  renderPage("devices", { nativeOnly: true });
+  const revoke = await screen.findByRole("button", { name: "Revoke" });
+  expect(screen.queryByRole("button", { name: /generate/i })).toBeNull();
+  fireEvent.click(revoke);
+  await waitFor(() => expect(deleteJSON).toHaveBeenCalledWith("/api/contacts/dav-password", undefined));
+});
+
+it("hosted accounts without a CardDAV password see no CardDAV card", async () => {
+  const originalGet = getJSON.getMockImplementation();
+  getJSON.mockImplementation((url: string) => url === "/api/contacts/dav-password"
+    ? Promise.resolve({ configured: false })
+    : originalGet?.(url));
+  renderPage("devices", { nativeOnly: true });
+  await screen.findByRole("tab", { name: "Devices" });
+  await waitFor(() => expect(getJSON).toHaveBeenCalledWith("/api/contacts/dav-password"));
+  expect(screen.queryByTestId("carddav-revoke-only")).toBeNull();
 });

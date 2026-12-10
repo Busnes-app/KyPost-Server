@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
+import { ACCOUNT_NAME } from "../brand";
+import { useAuth } from "../auth";
 import { getJSON, toErrorMessage } from "../api/client";
 import { listNativeDevices, type NativeDeliveryMode, type NativeDevice } from "../api/devices";
 import { getPGPIdentity, type PGPIdentity } from "../api/pgp";
@@ -12,7 +14,7 @@ import type { PreparedRecoveryBackup } from "./security/sections/MailKeys";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { countApprovers, countMailEnrolled, joinDeviceRows } from "./security/deviceJoin";
 import { Tabs } from "@base-ui/react/tabs";
-import { SECURITY_TABS, SECURITY_TAB_LABELS, resolveSecurityTab, type SecurityTab } from "./security/tabs";
+import { SECURITY_TAB_LABELS, resolveSecurityTab, visibleSecurityTabs, type SecurityTab } from "./security/tabs";
 import type { MfaStatus, TotpSetup } from "./security/types";
 import { SignIn } from "./security/sections/SignIn";
 import { Devices } from "./security/sections/Devices";
@@ -29,7 +31,19 @@ export function SecurityPage() {
   // In the URL so the prose elsewhere ("pair a device on Security's Devices
   // tab") can be a link, and so a reload keeps you where you were.
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = resolveSecurityTab(searchParams.get("tab"));
+  // /api/auth/me sets nativeOnly exactly when the server is multi-tenant, the
+  // same switch that refuses CardDAV passwords server-side.
+  const hosted = Boolean(useAuth().nativeOnly);
+  const activeTab = resolveSecurityTab(searchParams.get("tab"), hosted);
+  const tabs = visibleSecurityTabs(hosted);
+  // Hosted sign-in is managed at the account provider; link to it when known.
+  const [issuerUrl, setIssuerUrl] = useState("");
+  useEffect(() => {
+    if (!hosted) return;
+    getJSON<{ issuerUrl?: string }>("/api/auth/sso-config")
+      .then((res) => setIssuerUrl(/^https:\/\//.test(res.issuerUrl ?? "") ? res.issuerUrl! : ""))
+      .catch(() => setIssuerUrl(""));
+  }, [hosted]);
 
   // A generated CardDAV app password is shown once and is not re-fetchable, so
   // unmounting the CardDAV tab while one is on screen destroys the only copy.
@@ -210,7 +224,7 @@ export function SecurityPage() {
       {/* Where you stand, stated as consequences rather than as feature names —
           the consequence is the part the reader is actually deciding about. */}
       <ul className="sec-custody">
-        <li>
+        {hosted ? null : <li>
           <p className="sec-eyebrow">Sign-in</p>
           <span className="sec-custody-state">
             <span className={`sec-pip ${totpOn ? "sec-pip-on" : ""}`} aria-hidden="true" />
@@ -221,7 +235,7 @@ export function SecurityPage() {
               ? "Signing in needs a code from your authenticator as well as your password."
               : "Anyone who learns your password can sign in as you."}
           </p>
-        </li>
+        </li>}
         <li>
           <p className="sec-eyebrow">Devices</p>
           <span className="sec-custody-state">
@@ -238,7 +252,7 @@ export function SecurityPage() {
                 : "Sign-ins are confirmed with a code, not a device."}
           </p>
         </li>
-        <li>
+        {hosted ? null : <li>
           <p className="sec-eyebrow">Encryption</p>
           <span className="sec-custody-state">
             <span
@@ -271,7 +285,7 @@ export function SecurityPage() {
                   ? "Nobody can send you encrypted mail until you set up a PGP key."
                   : "Reading your key's custody."}
           </p>
-        </li>
+        </li>}
       </ul>
 
       {/* Base UI Tabs: arrows move focus along the strip, Enter or Space opens
@@ -279,7 +293,7 @@ export function SecurityPage() {
           switch (a one-time secret on screen); the value stays where it was. */}
       <Tabs.Root value={activeTab} onValueChange={(tab) => setActiveTab(tab as SecurityTab)}>
         <Tabs.List className="sec-tabs" aria-label="Security sections">
-          {SECURITY_TABS.map((tab) => (
+          {tabs.map((tab) => (
             <Tabs.Tab key={tab} value={tab} className={`sec-tab${activeTab === tab ? " active" : ""}`}>
               {SECURITY_TAB_LABELS[tab]}
             </Tabs.Tab>
@@ -291,7 +305,19 @@ export function SecurityPage() {
           </p>
         ) : null}
 
-        <Tabs.Panel value="signin" className="sec-layout">
+        {hosted ? (
+          <p className="sec-muted" data-testid="hosted-signin-note">
+            Manage your sign-in in{" "}
+            {issuerUrl ? (
+              <a href={issuerUrl} target="_blank" rel="noopener noreferrer">{ACCOUNT_NAME}</a>
+            ) : (
+              ACCOUNT_NAME
+            )}
+            .
+          </p>
+        ) : null}
+
+        {hosted ? null : <Tabs.Panel value="signin" className="sec-layout">
           <SignIn
             status={status}
             refreshStatus={refreshStatus}
@@ -301,7 +327,7 @@ export function SecurityPage() {
             setup={totpSetup}
             setSetup={setTotpSetup}
           />
-        </Tabs.Panel>
+        </Tabs.Panel>}
         <Tabs.Panel value="devices" className="sec-layout">
           <Devices
             status={status}
@@ -318,16 +344,19 @@ export function SecurityPage() {
             pgpClientProtected={keyCustody === "client"}
             pgpUnlocked={pgpSession?.unlocked ?? false}
             setUnlockOpen={setUnlockOpen}
-            onGoToSignIn={() => setActiveTab("signin")}
+            onGoToSignIn={hosted ? undefined : () => setActiveTab("signin")}
           />
+          {hosted ? <CardDavAccess revokeOnly /> : null}
         </Tabs.Panel>
-        <Tabs.Panel value="carddav" className="sec-layout">
-          <CardDavAccess onRevealedPasswordChange={setDavPasswordRevealed} />
-        </Tabs.Panel>
+        {tabs.includes("carddav") ? (
+          <Tabs.Panel value="carddav" className="sec-layout">
+            <CardDavAccess onRevealedPasswordChange={setDavPasswordRevealed} />
+          </Tabs.Panel>
+        ) : null}
         <Tabs.Panel value="agents" className="sec-layout">
           <AgentAccess onRevealedTokenChange={setAgentTokenRevealed} />
         </Tabs.Panel>
-        <Tabs.Panel value="mail" className="sec-layout">
+        {hosted ? null : <Tabs.Panel value="mail" className="sec-layout">
           <MailKeys
             pgpIdentity={pgpIdentity}
             setPgpIdentity={setPgpIdentity}
@@ -339,7 +368,7 @@ export function SecurityPage() {
             recoverySecret={recoverySecret}
             setRecoverySecret={setRecoverySecret}
           />
-        </Tabs.Panel>
+        </Tabs.Panel>}
         <Tabs.Panel value="import" className="sec-layout">
           <MailImport />
         </Tabs.Panel>

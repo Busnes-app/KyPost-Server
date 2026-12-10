@@ -10,6 +10,7 @@ import { ComposeWindow } from "./components/ComposeWindow";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
+import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -32,7 +33,7 @@ import type {
 } from "./app/types";
 import { setupDismissed } from "./lib/setupDismissal";
 import { bodyHtml, holdComposeLink, parseComposeLink, takeComposeLink } from "./lib/composeLink";
-import { APP_NAME, TECHNOLOGY_LINE } from "./brand";
+import { APP_NAME, profile, TECHNOLOGY_LINE } from "./brand";
 import { LegalFooter } from "./components/LegalFooter";
 import { clearDraftSnapshot, hasDraftSnapshot } from "./app/draftAutosave";
 import { mailboxLabel, standardMailboxKind, standardMailboxPath, type StandardMailboxKind } from "./app/mailboxKind";
@@ -183,6 +184,7 @@ export function App() {
         return true;
       }
       setUnavailable(false);
+      void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
       setAuth({ authenticated: false });
       return false;
     }
@@ -199,6 +201,11 @@ export function App() {
     }
   }
 
+  const keyring = useHostedKeyring(auth);
+  // The server clears KeySetupGate once the pair is written; re-read it so mail opens.
+  const keyringReady = keyring?.status === "ready" && Boolean(auth?.encryptionSetup?.required);
+  const reloadAuth = useEffectEvent(() => { void refreshAuth(); });
+  useEffect(() => { if (keyringReady) reloadAuth(); }, [keyringReady]);
   const initializeAuth = useEffectEvent(() => { void refreshAuth(); });
   useEffect(() => {
     initializeAuth();
@@ -382,6 +389,7 @@ export function App() {
       // Drop the unwrapped private key with the session. Leaving it in memory
       // after logout would let the next person at this browser read mail.
       clearPGPSession();
+      void forgetKeyring();
       // Same reasoning for the security page's re-auth: it is keyed to the
       // username, so a second sign-in as someone else could not inherit it, but
       // signing back in as the SAME user within the window would have walked
@@ -634,6 +642,7 @@ export function App() {
   }
 
   const isAdmin = auth.role === "admin";
+  const hosted = Boolean(auth.nativeOnly);
 
   // Sign-in gets its own full-page layout rather than the app shell. Everything
   // in that shell — the mailbox list, the folder tree — is mail
@@ -650,6 +659,17 @@ export function App() {
     const entry = auth.locallySignedOut ? "/login?signedOut=1" : "/login";
     return <Navigate to={entry} replace state={{ returnTo }} />;
   }
+  // A hosted member without the mail key sees only this: no mail, no plaintext writes.
+  if (auth.keyring && keyring && (keyring.status === "checking" || keyring.status === "locked")) {
+    return (
+      <main className="ky-auth">
+        <div className="ky-auth-theme" />
+        {keyring.status === "checking"
+          ? <p className="ky-auth-body" role="status">Opening your mailbox…</p>
+          : <KeyringLockedPage code={keyring.code} scope={auth.keyring} onSignOut={() => void logout()} />}
+      </main>
+    );
+  }
 
   // ReactElement, not the global JSX.Element: @types/react 19 stopped
   // declaring a global JSX namespace, so the old spelling only resolved while
@@ -664,6 +684,9 @@ export function App() {
   // Mail pages wait for first sign-in encryption setup: always while the
   // server requires it (it refuses the mail anyway), once while it is offered.
   function mailPage(element: ReactElement) {
+    if (keyring?.status === "retry") {
+      return <Navigate to="/setup/encryption" replace />;
+    }
     const setup = auth?.encryptionSetup;
     if (auth?.authenticated && !auth.mustChangePassword && setup && (setup.required || (setup.offered && !setupDismissed(auth.userId ?? "")))) {
       return <Navigate to="/setup/encryption" replace />;
@@ -687,7 +710,7 @@ export function App() {
           </div>
         </header>
         <nav className="ky-settings-tabs" aria-label="Settings sections" onClickCapture={guardNavigation}>
-          {visibleSettingsTabs(isAdmin).map(({ to, label }) => (
+          {visibleSettingsTabs(isAdmin, hosted).map(({ to, label }) => (
             <Link
               key={to}
               to={to}
@@ -709,7 +732,7 @@ export function App() {
   // Each placement has its own menu id; the gear opens a menu of the Settings tabs.
   const accountActions = (menuId: string) => (
     <>
-      <SettingsMenu id={menuId} tabs={visibleSettingsTabs(isAdmin)} pathname={location.pathname} onSettings={onSettings} icon={<SettingsIcon />} />
+      <SettingsMenu id={menuId} tabs={visibleSettingsTabs(isAdmin, hosted)} pathname={location.pathname} onSettings={onSettings} icon={<SettingsIcon />} />
       <button type="button" className="ky-icon-button" aria-label="Sign out" title="Sign out" onClick={logout}>
         <LogoutIcon />
       </button>
@@ -971,7 +994,9 @@ export function App() {
             <div className="ky-user">
               <div className="ky-user-copy">
                 <p className="ky-user-name">{auth.username}</p>
-                <p className="ky-user-role">{isAdmin ? "Administrator" : "Everyday account"}</p>
+                {isAdmin || profile !== "krotri" ? (
+                  <p className="ky-user-role">{isAdmin ? "Administrator" : "Everyday account"}</p>
+                ) : null}
               </div>
               <div className="ky-user-actions" onClickCapture={guardNavigation}>
                 {accountActions("settings-menu-footer")}
@@ -1008,7 +1033,7 @@ export function App() {
               keeps the old query (Security's ?tab=, mail export's &export=),
               which Navigate would drop. */}
           {LEGACY_SETTINGS_PATHS.map((path) => {
-            const target = legacySettingsRedirect(path, isAdmin) ?? "/read";
+            const target = legacySettingsRedirect(path, isAdmin, hosted) ?? "/read";
             return (
               <Route
                 key={path}
@@ -1028,7 +1053,7 @@ export function App() {
           {/* A bare /settings (old links, bookmarks) skips Account's password check. */}
           <Route path="/settings" element={<Navigate to={SETTINGS_LANDING} replace />} />
           <Route path="/settings/mail" element={protect(settingsPage(<MailPanel />))} />
-          <Route path="/settings/status" element={protect(settingsPage(<StatusPanel />))} />
+          <Route path="/settings/status" element={hosted && !isAdmin ? <Navigate to="/settings/mail" replace /> : protect(settingsPage(<StatusPanel />))} />
           <Route path="/settings/automation" element={protect(settingsPage(<AutomationPanel />))} />
           <Route path="/settings/notifications" element={protect(settingsPage(<NotificationsPanel />))} />
           <Route
@@ -1041,7 +1066,7 @@ export function App() {
           />
           <Route path="/contacts" element={protect(<ContactsPage calendarOrigin={meetingOrigin} chatOrigin={elementOrigin} />)} />
           <Route path="/scheduled" element={mailPage(<ScheduledPage key={selectedMailbox} />)} />
-          <Route path="/setup/encryption" element={protect(<EncryptionSetupPage onRefresh={refreshAuth} />)} />
+          <Route path="/setup/encryption" element={protect(auth.keyring && keyring ? <KeyringRetryPage status={keyring} scope={auth.keyring} onRefresh={refreshAuth} /> : <EncryptionSetupPage onRefresh={refreshAuth} />)} />
           {/* The admin panels. protect(..., true) redirects non-admins to
               /read; the server enforces every one of these regardless. */}
           <Route path="/admin/server" element={protect(settingsPage(<ServerPanel />), true)} />

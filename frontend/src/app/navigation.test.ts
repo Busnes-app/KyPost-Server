@@ -14,6 +14,12 @@ describe("visibleSettingsTabs", () => {
     ]);
   });
 
+  it("hides Status from hosted non-admins and keeps Diagnostics for hosted admins", () => {
+    expect(visibleSettingsTabs(false, true).map((t) => t.label)).not.toContain("Status");
+    expect(visibleSettingsTabs(true, true).map((t) => t.label)).toContain("Diagnostics");
+    expect(visibleSettingsTabs(false, false).map((t) => t.label)).toContain("Status");
+  });
+
   it("gives an admin Server and Diagnostics instead of Status", () => {
     const labels = visibleSettingsTabs(true).map((t) => t.label);
     expect(labels.slice(-2)).toEqual(["Server", "Diagnostics"]);

@@ -468,7 +468,7 @@ func TestNativeOutboundAPIActualTLSAndPGP(t *testing.T) {
 	certServer := httptest.NewTLSServer(nil)
 	certificate := certServer.TLS.Certificates[0]
 	certServer.Close()
-	modes := []string{"plain", "pgp", "device-plain", "device-pgp", "lost-ack", "refused", "recovery", "scheduled", "kycalendar", "kycalendar-refused", "kycalendar-lost-ack", "hosted-payment", "device-hosted-payment", "hosted-budget", "device-hosted-budget"}
+	modes := []string{"plain", "pgp", "device-plain", "device-pgp", "lost-ack", "refused", "recovery", "scheduled", "kycalendar", "kycalendar-refused", "kycalendar-lost-ack", "kycalendar-sealed", "kycalendar-sealed-lost-ack", "hosted-payment", "device-hosted-payment", "hosted-budget", "device-hosted-budget"}
 	if os.Getenv("KYPOST_NATIVE_ANDROID_TEST_SERIAL") != "" {
 		modes = append(modes, "device-android")
 	}
@@ -551,7 +551,7 @@ func TestNativeOutboundAPIActualTLSAndPGP(t *testing.T) {
 							break
 						}
 						wantRecipients := 2
-						if mode == "pgp" || mode == "device-pgp" || mode == "recovery" {
+						if mode == "pgp" || mode == "device-pgp" || mode == "recovery" || strings.HasPrefix(mode, "kycalendar-sealed") {
 							wantRecipients = 1
 						}
 						if rcpts != wantRecipients || bytes.Contains(raw.Bytes(), []byte("hidden@outside.test")) {

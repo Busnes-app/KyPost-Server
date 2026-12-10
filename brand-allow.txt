@@ -13,6 +13,7 @@ frontend/src/lib/pgpClient.ts:LEGACY_OUTER_PLACEHOLDER_SUBJECT = "\[Encrypted\] 
 frontend/src/lib/pgpClient\.ts:^export const HOSTED_OUTER_PLACEHOLDER_SUBJECT = "\[Encrypted\] Email sent by Krotri Mail";$  # the Krotri outer subject every build still recognises (ky-ui README "Mail vectors"), never written by Ky
 frontend/vite\.config\.ts:^const (profile|suffix) = .*"krotri"  # the build profile ID that KY_BRAND selects (ky-ui README "Brand"), not copy
 frontend/src/vite-env\.d\.ts:^declare const __KY_BRAND__: 'ky' \| 'krotri';$  # the build profile ID type, not copy
+frontend/src/App\.tsx:profile !== "krotri"  # the build profile ID, not copy
 frontend/src/api/kydrive.ts:const LINK_NOTE = .*KyDrive\|  # drafts written before the rename carry "KyDrive" link notes
 backend/.*:\bKySignOn\b *(bool|\(\)|=|\{| \|\|)|\.KySignOn\b|SSOKySignOn|[a-z]KySignOn  # Go identifiers for the KySignOn-provider flag (json "kySignOn"), not text
 backend/internal/config/config.go:\bKyCalendar\b \*bool|\.KyCalendar\b  # config field (yaml kyCalendar)

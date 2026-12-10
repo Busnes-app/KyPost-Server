@@ -439,7 +439,8 @@ var PurgeCoverage = map[string]string{
 	"state.sessions": "root-state", "state.session_revocations": "root-state", "state.auth_challenges": "root-state",
 	"state.import_jobs": "root-state", "state.ses_messages": "root-state", "state.ses_events": "root-state",
 	"state.ses_suppressions": "root-state", "state.ses_pauses": "root-state", "state.direct_deliveries": "root-state",
-	"state.processed": "directories", "state.decisions": "directories", "state.notifications": "directories",
+	"state.calendar_sealed_sends": "root-state",
+	"state.processed":             "directories", "state.decisions": "directories", "state.notifications": "directories",
 	"state.native_devices": "directories", "state.pull_notifications": "directories", "state.deferrals": "directories",
 	"state.sorter_predictions": "directories", "state.sorter_corrections": "directories", "state.snoozes": "directories",
 	"state.ooo_messages": "directories", "state.ooo_senders": "directories",
@@ -460,7 +461,7 @@ var PurgeCoverage = map[string]string{
 	"carddav-auth.json": "directories", "carddav-client.json": "directories", "contacts.json": "directories",
 	"groups.json": "directories", "rules.json": "directories", "send_as_aliases.json": "directories",
 	"pgp-discovery.json": "directories", "pgp-discovery-suppressions.json": "directories",
-	"kycalendar-invitations.json": "directories", "kycalendar-flags.json": "directories",
+	"kycalendar-invitations.json": "directories", "kycalendar-flags.json": "directories", "kycalendar-deferred.json": "directories",
 	"incoming-encryption.json": "directories", "mailcache.json": "directories", "native-mailbox.json": "directories",
 	"outbox-idle": "directories", "mailbox.db": "directories", "pickup": "pickup",
 	// An upload lives only while its job runs; the purge cancels the job, whose own exit

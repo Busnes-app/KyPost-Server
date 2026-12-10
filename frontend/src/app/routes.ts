@@ -32,9 +32,9 @@ export const LEGACY_SETTINGS_PATHS: ReadonlyArray<string> = [...Object.keys(REDI
  * /health splits on role because Status is the trimmed view and Diagnostics is
  * the full one; everything else maps the same way for everyone.
  */
-export function legacySettingsRedirect(path: string, isAdmin: boolean): string | null {
+export function legacySettingsRedirect(path: string, isAdmin: boolean, hosted = false): string | null {
   if (path === "/health") {
-    return isAdmin ? "/admin/diagnostics" : "/settings/status";
+    return isAdmin ? "/admin/diagnostics" : hosted ? "/settings/mail" : "/settings/status";
   }
   return REDIRECTS[path] ?? null;
 }

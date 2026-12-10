@@ -43,7 +43,8 @@ func (s *Server) handlePGPUpgradePQC(w http.ResponseWriter, r *http.Request) {
 		writeUserStoreError(w, err)
 		return
 	}
-	if !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
+	allowance := s.initialKeyWrite(r, u, 1, "generated", req.ExpectedRevision, req.Wrapped, req.RecoveryEnvelope)
+	if !allowance && !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
 		return
 	}
 	if req.ExpectedRevision == nil || req.Keyring.Version != 2 || req.PublicKeyV6 == "" ||
@@ -88,6 +89,9 @@ func (s *Server) handlePGPUpgradePQC(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeUserStoreError(w, err)
 		return
+	}
+	if allowance {
+		s.advanceInitialKey(r, u, true)
 	}
 	// Keep previous device records until they acknowledge their replacement ring.
 	// The material-generation comparison closes their gates immediately.

@@ -333,10 +333,12 @@ type Server struct {
 	staffOrg string
 	cells    []string
 	// objects holds the cells' message bodies (MH11); nil in single mode.
-	objects   *vol.Object
-	kycal     *kycalendar.Client
-	kydrive   *kydrive.Client
-	kymessage *suitepair.Client
+	objects *vol.Object
+	kycal   *kycalendar.Client
+	// sealedKeys are KyPost's calendar sending keys (docs/calendar-sealed-send.md); nil is off.
+	sealedKeys *kycalendar.SealedKeys
+	kydrive    *kydrive.Client
+	kymessage  *suitepair.Client
 	// kymessageStatus caches colleagues' status from KyMessages for a minute.
 	kymessageStatus statusCache
 	kypulse         *suitepair.Client
@@ -353,6 +355,13 @@ type Server struct {
 
 	// releaseFloorLogged names subjects whose floor refusal was already logged.
 	releaseFloorLogged sync.Map
+	// provisionKick wakes the provisioning worker; inlineProvision and inlineProvisionRate bound provisioning done inside a directory event.
+	provisionKick       chan struct{}
+	inlineProvision     chan struct{}
+	inlineProvisionRate *keyedLimiter
+
+	// maskedIdle is when each account was last seen without masked addresses.
+	maskedIdle sync.Map
 
 	linuxClientMu     sync.Mutex
 	linuxClientStatus linuxClientStatus
@@ -499,6 +508,9 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 	}
 
 	s := &Server{
+		provisionKick:            make(chan struct{}, 1),
+		inlineProvision:          make(chan struct{}, inlineProvisionSlots),
+		inlineProvisionRate:      newKeyedLimiter(inlineProvisionBurst, 1),
 		cfg:                      cfg,
 		onConfigUpdated:          onConfigUpdated,
 		logger:                   logger,
@@ -672,6 +684,7 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/auth/oidc/login", withPublicRoute(s.handleSSOLogin))
 	mux.HandleFunc("POST /api/auth/oidc/login", withPublicRoute(s.withSameOrigin(s.handleSSOLogin)))
 	mux.HandleFunc("GET /auth/sso/login", withPublicRoute(s.handleSSOLogin))
+	mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.withAuth(s.withSameOrigin(s.handleKeyringBinding)))
 	mux.HandleFunc("GET /api/auth/oidc/callback", withPublicRoute(s.handleSSOCallback))
 	mux.HandleFunc("GET /auth/sso/callback", withPublicRoute(s.handleSSOCallback))
 	mux.HandleFunc("POST /api/auth/oidc/backchannel-logout", withPublicRoute(s.handleSSOBackchannelLogout))
@@ -780,6 +793,9 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/sync/webhook", withTokenAuth(s.handleSyncWebhook))
 	mux.HandleFunc("POST /api/sync/hr-mailbox", withTokenAuth(s.handleHRMailbox))
 	mux.HandleFunc("POST /api/calendar/itip/send", withPublicRoute(s.handleITIPSend))
+	mux.HandleFunc("POST /api/calendar/enrolled", withPublicRoute(s.handleCalendarEnrolled))
+	mux.HandleFunc("POST /api/calendar/itip/sealed", withPublicRoute(s.handleITIPSealed))
+	mux.HandleFunc("POST /api/calendar/booking/sealed", withPublicRoute(s.handleBookingSealed))
 	mux.HandleFunc("POST /api/calendar/rsvp", s.withMailAuth(s.withMailbox(s.handleCalendarRSVP)))
 	mux.HandleFunc("POST /api/calendar/tasks/state", withPublicRoute(s.handleTaskState))
 	mux.HandleFunc("GET /api/mail/flags", s.withMailAuth(s.withMailbox(s.handleListFlags)))

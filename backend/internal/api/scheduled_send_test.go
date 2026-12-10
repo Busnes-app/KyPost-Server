@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -733,5 +735,42 @@ func TestSendAcceptedThenQuitFailedIsSent(t *testing.T) {
 	f.srv.sweepScheduledSends(context.Background(), clockAt(at))
 	if row := f.row(t, id); row.Status != "sent" || row.Reason != "" {
 		t.Fatalf("scheduled row: %+v", row)
+	}
+}
+
+// A hosted account sends only as its account address. A verified alias record
+// cannot arise there (verification needs the user's own SMTP), so one that is
+// present is refused, for an immediate send and for a queued job alike.
+func TestHostedVerifiedAliasIsRefusedForImmediateAndScheduledSends(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	aliases, err := f.srv.userSendAsStore(f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, err := aliases.Create(f.userID, "alias@example.com", "Alias")
+	if err == nil {
+		err = aliases.MarkVerified(alias.ID)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := func() (*sendas.Store, error) { return f.srv.userSendAsStore(f.userID) }
+	job := scheduledJob{UserID: f.userID, Username: "alice@example.com", RequestedFrom: alias.Email}
+	job.Job.From = alias.Email
+
+	// Single-tenant: the verified alias sends (control).
+	if _, _, st, _ := f.srv.resolveSendFrom("alice@example.com", alias.Email, store); st != 0 {
+		t.Fatalf("self-hosted verified alias: %d, want it allowed", st)
+	}
+	if _, reason, err := f.srv.scheduledSMTPAccount(job); err != nil || reason != "" {
+		t.Fatalf("self-hosted scheduled alias: %q %v, want it allowed", reason, err)
+	}
+
+	f.srv.tenancy = new(sql.DB) // hosted: only multiTenant() is read here
+	if _, _, st, msg := f.srv.resolveSendFrom("alice@example.com", alias.Email, store); st != http.StatusForbidden || !strings.Contains(msg, "not available on hosted") {
+		t.Fatalf("hosted immediate send: %d %q, want 403 hosted refusal", st, msg)
+	}
+	if _, reason, err := f.srv.scheduledSMTPAccount(job); err != nil || reason != reasonFrom {
+		t.Fatalf("hosted scheduled job: %q %v, want %q", reason, err, reasonFrom)
 	}
 }

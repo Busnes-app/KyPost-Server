@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
@@ -280,12 +280,18 @@ it("signs in with the derived secret only, never the typed password", async () =
   expect(loginBodies[0]).not.toContain("whatever");
 });
 
+// A hosted sign-in carries the browser's key request in a POST (lib/hostedKeyring.test.ts covers
+// the request itself); here only that the page hands it the issuer and the return path.
+const startHostedSignIn = vi.hoisted(() => vi.fn());
+vi.mock("../lib/hostedKeyring", async (original) => ({ ...(await original<object>()), startHostedSignIn }));
+
 describe("browser SSO sign-in", () => {
+  beforeEach(() => { startHostedSignIn.mockReset().mockResolvedValue(undefined); });
   function setupSSO({ hosted = false, domainRouting = true, method = "sso", manualSSO = false } = {}) {
     const replace = vi.fn();
     vi.stubGlobal("location", { ...window.location, replace });
     const fetchStub = vi.fn(async (url: string, _init?: RequestInit) => {
-      if (url === "/api/auth/sso-config?browser=1") return jsonResponse(200, { enabled: true, hosted, domainRouting });
+      if (url === "/api/auth/sso-config?browser=1") return jsonResponse(200, { enabled: true, hosted, domainRouting, issuerUrl: "https://identity.example.test" });
       if (url === "/api/auth/login-route") return jsonResponse(200, { method, manualSSO });
       if (url === "/api/auth/oidc/login") return jsonResponse(200, { authorizeUrl: "https://identity.example.test/authorize" });
       if (url.startsWith("/api/auth/login-params")) return jsonResponse(200, LOGIN_PARAMS);
@@ -308,11 +314,9 @@ describe("browser SSO sign-in", () => {
     const { replace, fetchStub } = setupSSO({ hosted: true });
     renderLoginPage("/login?returnTo=%2Fread%3Ffolder%3DArchive%23m1");
     expect(screen.queryByRole("textbox")).toBeNull();
-    await waitFor(() => expect(replace).toHaveBeenCalledOnce());
-    const [destination] = replace.mock.calls[0];
-    const url = new URL(destination, "https://post.example.test");
-    expect(url.pathname).toBe("/api/auth/oidc/login");
-    expect(url.searchParams.get("returnTo")).toBe("/read?folder=Archive#m1");
+    await waitFor(() => expect(startHostedSignIn).toHaveBeenCalledOnce());
+    expect(startHostedSignIn).toHaveBeenCalledWith("/read?folder=Archive#m1", "https://identity.example.test");
+    expect(replace).not.toHaveBeenCalled(); // never a GET start, which cannot carry keyring_pk
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
@@ -329,8 +333,8 @@ describe("browser SSO sign-in", () => {
     expect(replace).not.toHaveBeenCalled();
     expect(screen.queryByLabelText("Password")).toBeNull();
     await userEvent.click(action);
-    await waitFor(() => expect(replace).toHaveBeenCalledWith("https://identity.example.test/authorize"));
-    expect(fetchStub.mock.calls.find(([path]) => path === "/api/auth/oidc/login")?.[1]?.body).toBe('{"returnTo":"/scheduled"}');
+    await waitFor(() => expect(startHostedSignIn).toHaveBeenCalledWith("/scheduled", "https://identity.example.test"));
+    expect(fetchStub.mock.calls.some(([path]) => path === "/api/auth/oidc/login")).toBe(false);
   });
 
   it("continues with SSO and sends the selected email as the hint", async () => {

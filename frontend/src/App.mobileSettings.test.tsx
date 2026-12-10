@@ -28,12 +28,13 @@ function json(status: number, body: unknown) {
 }
 
 let role = "user";
+let nativeOnly = false;
 let originalScrollIntoView: typeof Element.prototype.scrollIntoView;
 
 beforeEach(() => {
   originalScrollIntoView = Element.prototype.scrollIntoView;
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url === "/api/auth/me") return json(200, { authenticated: true, userId: "u1", username: "gwen", role });
+    if (url === "/api/auth/me") return json(200, { authenticated: true, userId: "u1", username: "gwen", role, ...(nativeOnly ? { nativeOnly: true } : {}) });
     if (url === "/api/mailboxes") return json(200, { mailboxes: [] });
     if (url.startsWith("/api/inbox/folders")) return json(200, { folders: [] });
     if (url.startsWith("/api/inbox?")) {
@@ -53,6 +54,7 @@ afterEach(() => {
   Element.prototype.scrollIntoView = originalScrollIntoView;
   window.sessionStorage.clear();
   role = "user";
+  nativeOnly = false;
 });
 
 function Where() {
@@ -85,6 +87,17 @@ describe("the Settings gear's menu", () => {
     const phoneGear = within(document.querySelector(".ky-mobile-actions") as HTMLElement).getByRole("button", { name: "Settings" });
     expect(phoneGear.getAttribute("aria-controls")).not.toBe(gear.getAttribute("aria-controls"));
     expect(menuLabels(document.getElementById(phoneGear.getAttribute("aria-controls")!)!)).toEqual(menuLabels(menu));
+  });
+
+  it("gives a hosted account no Status, and /settings/status neither mounts nor polls", async () => {
+    nativeOnly = true;
+    const footer = await renderAt("/settings/status", <Where />);
+    const gear = await within(footer).findByRole("button", { name: "Settings" });
+    const menu = document.getElementById(gear.getAttribute("aria-controls")!)!;
+    expect(menuLabels(menu).join()).not.toContain("Status");
+    await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/settings/mail"));
+    const urls = vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
+    expect(urls.includes("/api/health")).toBe(false);
   });
 
   it("gives an administrator Server and Diagnostics in place of Status", async () => {

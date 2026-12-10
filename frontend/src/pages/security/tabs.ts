@@ -33,8 +33,30 @@ export const SECURITY_TAB_LABELS: Record<SecurityTab, string> = {
   export: "Export Mail"
 };
 
-/** Falls back to Sign-in for anything unrecognised, so a bad link still renders. */
-export function resolveSecurityTab(raw: string | null): SecurityTab {
+/**
+ * Hosted (multi-tenant) accounts: sign-in lives in the account provider, and
+ * encryption keys are set up automatically, so those tabs are hidden.
+ */
+const HOSTED_HIDDEN_TABS: readonly SecurityTab[] = ["signin", "mail"];
+
+/**
+ * The one switch for CardDAV on hosted accounts (this tab and the Mail
+ * settings "CardDAV client" entry). Flip to true to bring it back; the server
+ * refuses minting a CardDAV password in multi-tenant mode too, so lift that
+ * with it.
+ */
+export const HOSTED_CARDDAV_ENABLED = false;
+
+/** The tabs this flavour shows, in order. */
+export function visibleSecurityTabs(hosted: boolean): SecurityTab[] {
+  return SECURITY_TABS.filter(
+    (tab) => !hosted || (!HOSTED_HIDDEN_TABS.includes(tab) && (tab !== "carddav" || HOSTED_CARDDAV_ENABLED))
+  );
+}
+
+/** Falls back to the first visible tab for anything unrecognised or hidden, so a bad link still renders. */
+export function resolveSecurityTab(raw: string | null, hosted = false): SecurityTab {
   const value = (raw ?? "").trim();
-  return SECURITY_TABS.includes(value as SecurityTab) ? (value as SecurityTab) : "signin";
+  const visible = visibleSecurityTabs(hosted);
+  return visible.includes(value as SecurityTab) ? (value as SecurityTab) : visible[0];
 }

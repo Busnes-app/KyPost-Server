@@ -29,7 +29,11 @@ export function PgpUnlockDialog({ open, reason, onUnlocked, onCancel }: Props) {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const secretName = useAuth().hasPassword === false ? "encryption passphrase" : "account password";
+  const auth = useAuth();
+  const secretName = auth.hasPassword === false ? "encryption passphrase" : "account password";
+  // A hosted member's key opens from the suite keyring, never from a typed secret.
+  const hostedKeyring = Boolean(auth.keyring);
+  useEffect(() => { if (open && hostedKeyring) onCancel(); }, [open, hostedKeyring, onCancel]);
 
   useDialogOpen(dialogRef, open);
   // Each submit is one attempt. Cancelling or closing ends it, so an unlock
@@ -66,6 +70,7 @@ export function PgpUnlockDialog({ open, reason, onUnlocked, onCancel }: Props) {
     }
   }
 
+  if (hostedKeyring) return null;
   return (
     <dialog
       ref={dialogRef}

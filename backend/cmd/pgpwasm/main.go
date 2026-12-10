@@ -134,7 +134,7 @@ func main() {
 			}
 			plaintext := bytesOf(req.Get("plaintext"))
 			defer zero(plaintext)
-			sealed, err := xwing.Seal(pub, bytesOf(req.Get("info")), nil, plaintext)
+			sealed, err := xwing.Seal(pub, bytesOf(req.Get("info")), bytesOf(req.Get("aad")), plaintext)
 			if err != nil {
 				return nil, err
 			}
@@ -153,7 +153,7 @@ func main() {
 			}
 			sealed := append([]byte{xwing.Version}, enc...)
 			sealed = append(sealed, ct...)
-			plaintext, err := xwing.Open(key, bytesOf(req.Get("info")), nil, sealed)
+			plaintext, err := xwing.Open(key, bytesOf(req.Get("info")), bytesOf(req.Get("aad")), sealed)
 			if err != nil {
 				return nil, err
 			}

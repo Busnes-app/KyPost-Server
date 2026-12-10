@@ -56,3 +56,16 @@ describe("sign-in approval step-up", () => {
     await waitFor(() => expect(setPushApproval).toHaveBeenCalledWith({ ssoSession: true, accountPassword: "" }, true));
   });
 });
+
+describe("sign-in approval copy", () => {
+  const noTotp = { ...status, totpEnabled: false };
+  it("points hosted accounts at the account provider, not a Sign-in tab", () => {
+    render(<Devices status={noTotp} deviceRows={[row]} />);
+    expect(screen.queryByText(/Sign-in tab/)).toBeNull();
+    expect(screen.getByText(/set one up in KyIdentity/)).toBeTruthy();
+  });
+  it("keeps the Sign-in tab link when the tab exists", () => {
+    render(<Devices status={noTotp} deviceRows={[row]} onGoToSignIn={() => undefined} />);
+    expect(screen.getByRole("button", { name: "Sign-in tab" })).toBeTruthy();
+  });
+});
