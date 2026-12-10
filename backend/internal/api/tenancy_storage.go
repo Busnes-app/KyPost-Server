@@ -1,8 +1,10 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // The org storage pool (tenancy design "Quotas"; KyIdentity "Org storage pool"). KyPost
@@ -40,12 +43,15 @@ func (s *Server) reportMailboxes() func(id string) ([]sso.NativeMailbox, error) 
 }
 
 // orgUsage measures only the supplied members' mailboxes and photos, during a report.
-func (s *Server) orgUsage(ids []string, held func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
+func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, held func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
 	var total int64
 	for _, id := range ids {
-		photos, err := s.contactPhotoBytesUsed(id)
-		if err != nil {
-			return 0, err
+		photos, ok := photoBytes[id]
+		if !ok {
+			var err error
+			if photos, err = s.contactPhotoBytesUsed(id); err != nil {
+				return 0, err
+			}
 		}
 		total += photos
 		boxes, err := mailboxesOf(id)
@@ -68,6 +74,28 @@ func (s *Server) orgUsage(ids []string, held func(mailbox string) (int64, error)
 		}
 	}
 	return total, nil
+}
+
+// photoBytesOf reads every member's photo directory of orgs in one query. A failed read
+// returns what it has, and orgUsage reads the rest one at a time, as before.
+func (s *Server) photoBytesOf(orgs []tenancy.StorageReportOrg) map[string]int64 {
+	var dirs []string
+	byDir := map[string]string{}
+	for _, org := range orgs {
+		for _, id := range org.UserIDs {
+			d := s.userContactPhotosDir(id)
+			dirs, byDir[d] = append(dirs, d), id
+		}
+	}
+	sizes, err := vol.DirectoryBytesMany(dirs)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]int64, len(sizes))
+	for d, n := range sizes {
+		out[byDir[d]] = n
+	}
+	return out
 }
 
 // withHolding runs f with the receiving spool, or nil when receiving was never set up.
@@ -147,6 +175,7 @@ func (s *Server) reportStorage(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			var writes []tenancy.GrantWrite
 			for i, r := range results {
 				rep := batch[i]
 				g := used[rep.OrgID]
@@ -161,39 +190,56 @@ func (s *Server) reportStorage(ctx context.Context) error {
 						g.OverSince = time.Unix(*r.OverSince, 0)
 					}
 				}
-				if err := tenancy.SetGrant(ctx, s.tenancy, rep.OrgID, rep.Seq, g); err != nil {
-					return err
-				}
+				writes = append(writes, tenancy.GrantWrite{Org: rep.OrgID, Seq: rep.Seq, Grant: g})
+			}
+			if err := tenancy.SetGrants(ctx, s.tenancy, writes); err != nil {
+				return err
 			}
 			batch = batch[:0]
 			return nil
 		}
-		// One org whose usage or sequence cannot be read is skipped, so it alone fails closed
-		// when its grant expires; the others are still reported.
-		skipped := 0
-		for _, org := range orgs {
-			n, err := s.orgUsage(org.UserIDs, heldOf, mailboxesOf)
-			if err != nil {
-				skipped++
-				continue
-			}
-			seq, last, err := tenancy.NextStorageSeq(ctx, s.tenancy, org.ID)
-			if err != nil {
-				skipped++
-				continue
-			}
-			used[org.ID] = tenancy.Grant{Used: n, Admitted: org.Admitted}
-			batch = append(batch, tenancy.StorageReport{OrgID: org.ID, UsedBytes: n, Seq: seq, WantBytes: max(minStorageWant, 2*(n-last.Reported))})
-			if len(batch) == tenancy.MaxStorageReports {
+		// Soonest-expiring grants go first, so a pass cut short never starves the same orgs.
+		slices.SortStableFunc(orgs, func(a, b tenancy.StorageReportOrg) int { return cmp.Compare(a.Expires, b.Expires) })
+		// An org whose usage cannot be read is retried once after the rest, then left to
+		// expire (fail closed); every readable org is reported, however many there are.
+		var pending, failed []tenancy.StorageReportOrg
+		for round := 0; round < 2 && len(orgs) > 0; round++ {
+			for len(orgs) > 0 {
+				chunk := orgs[:min(len(orgs), tenancy.MaxStorageReports)]
+				orgs = orgs[len(chunk):]
+				pending = pending[:0]
+				sums := make([]int64, 0, len(chunk))
+				photos := s.photoBytesOf(chunk)
+				for _, org := range chunk {
+					n, err := s.orgUsage(org.UserIDs, photos, heldOf, mailboxesOf)
+					if err != nil {
+						failed = append(failed, org)
+						continue
+					}
+					pending, sums = append(pending, org), append(sums, n)
+				}
+				ids := make([]string, len(pending))
+				for i, org := range pending {
+					ids[i] = org.ID
+				}
+				seqs, lasts, err := tenancy.NextStorageSeqs(ctx, s.tenancy, ids)
+				if err != nil {
+					return err
+				}
+				for i, org := range pending {
+					used[org.ID] = tenancy.Grant{Used: sums[i], Admitted: org.Admitted}
+					batch = append(batch, tenancy.StorageReport{OrgID: org.ID, UsedBytes: sums[i], Seq: seqs[i], WantBytes: max(minStorageWant, 2*(sums[i]-lasts[i].Reported))})
+				}
 				if err := flush(); err != nil {
 					return err
 				}
 			}
+			orgs, failed = failed, nil
 		}
-		if skipped > 0 {
+		if len(orgs) > 0 {
 			// The errors carry paths and IDs; the line carries only the count.
-			s.logger.Error("storage report: skipped orgs whose usage or sequence could not be read; their grants expire", "skipped", strconv.Itoa(skipped))
+			s.logger.Error("storage report: skipped orgs whose usage could not be read; their grants expire", "skipped", strconv.Itoa(len(orgs)))
 		}
-		return flush()
+		return nil
 	})
 }

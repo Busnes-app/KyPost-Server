@@ -337,3 +337,36 @@ func TestLegacyPlusAddressFromKeepsItsOwner(t *testing.T) {
 		}
 	}
 }
+
+// An account seen without masked addresses is not read again every minute, but its first
+// address, made through the API, is swept at the next pass.
+func TestMaskedSweepSkipsIdleAccountsButNotNewAddresses(t *testing.T) {
+	s, u, call := maskedFixture(t)
+	ctx := context.Background()
+	if err := s.globalStore.SetSetting(maskedDomainsSetting, "example.test"); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepMaskedAddresses(ctx) // the account has none: remembered
+	if _, ok := s.maskedIdle.Load(u.ID); !ok {
+		t.Fatal("an account without masked addresses was not remembered")
+	}
+	w := call("POST", "/api/addresses/masked", `{"domain":"example.test","expires":"24h"}`)
+	var d config.MaskedAddress
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &d) != nil {
+		t.Fatal("create", w.Code, w.Body)
+	}
+	// An address made through the API forgets the memory, and its expiry is swept.
+	if _, ok := s.maskedIdle.Load(u.ID); ok {
+		t.Fatal("creating an address left the account marked idle")
+	}
+	if err := config.UpdateUserSettings(s.userSettingsPath(u.ID), func(st *config.UserSettings) error {
+		st.MaskedAddresses[0].ExpiresAt = 1
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.sweepMaskedAddresses(ctx)
+	if x, _ := s.ssoLifecycle.NativeAddress(d.Address); x.State != "reserved" {
+		t.Fatal("the new address was not swept", x)
+	}
+}

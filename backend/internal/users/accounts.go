@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -362,4 +363,17 @@ func ReadAccountSnapshot(ctx context.Context, db *sql.DB) ([]User, error) {
 	}
 	f, err := readAccounts(ctx, db, "ORDER BY id")
 	return f.Users, err
+}
+
+// ListBySSOIssuer lists the accounts linked under issuer, in one read in table mode.
+func (s *Store) ListBySSOIssuer(issuer string) ([]User, error) {
+	if s.accounts != nil {
+		f, err := readAccounts(context.Background(), s.accounts, "WHERE issuer=?", issuer)
+		return f.Users, err
+	}
+	all, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(u User) bool { return u.SSOIssuer != issuer }), nil
 }

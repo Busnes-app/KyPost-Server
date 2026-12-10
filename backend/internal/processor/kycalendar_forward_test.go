@@ -45,6 +45,12 @@ type fakeKyCalendar struct {
 	bodies []map[string]any
 	ids    []string
 	status int
+	// inboxKey answers POST /api/kypost/inbox-key; nil answers 404, as a KyCalendar
+	// without end-to-end encryption does.
+	inboxKey func() (int, string)
+	keyAsks  int
+	// onPost, when set, chooses each inbound post's status.
+	onPost func() int
 }
 
 func newForwardPoller(t *testing.T) (*Poller, *fakeKyCalendar) {
@@ -58,6 +64,22 @@ func newForwardPoller(t *testing.T) (*Poller, *fakeKyCalendar) {
 	var receiver *kycalendar.Client
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/kypost/inbox-key" {
+			if _, err := receiver.Verify(r, kycalendar.EventInboxKey, body); err != nil {
+				t.Errorf("inbox-key request: %v", err)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			fake.keyAsks++
+			if fake.inboxKey == nil {
+				http.NotFound(w, r)
+				return
+			}
+			status, answer := fake.inboxKey()
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(answer))
+			return
+		}
 		ev, err := receiver.Verify(r, kycalendar.EventInbound, body)
 		if err != nil || r.URL.Path != "/api/itip/inbound" {
 			t.Errorf("KyCalendar got %s: %v", r.URL.Path, err)
@@ -69,13 +91,17 @@ func newForwardPoller(t *testing.T) (*Poller, *fakeKyCalendar) {
 		fake.bodies = append(fake.bodies, v)
 		fake.ids = append(fake.ids, ev.ID)
 		receiver.Forget(ev.ID) // so a retry is seen, not deduplicated
-		w.WriteHeader(fake.status)
+		status := fake.status
+		if fake.onPost != nil {
+			status = fake.onPost()
+		}
+		w.WriteHeader(status)
 		_, _ = w.Write([]byte(`{"outcome":"applied"}`))
 	}))
 	t.Cleanup(srv.Close)
 	base, _ := url.Parse(srv.URL)
 	receiver = kycalendar.New(base, secret, srv.Client().Transport)
-	p := &Poller{log: logger, stateDir: t.TempDir()}
+	p := &Poller{log: logger, stateDir: t.TempDir(), configDir: t.TempDir()}
 	p.SetKyCalendar(kycalendar.New(base, secret, srv.Client().Transport))
 	return p, fake
 }

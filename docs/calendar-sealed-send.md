@@ -195,8 +195,11 @@ Event type `kypost.itip.inbound` (unchanged), event ID `kypost-inbound-…` as t
   the stored one as the server's, not the sender's (untrusted, EE8).
 
 KyCalendar answers as KYCALENDAR.md "Inbound" lists, plus 409 `stale_key` when
-`inbox_key_version` isn't the account's current inbox key. A 409, a 429 or a 5xx holds the
-item as in 4c, marked due: the next tick asks for the key again and re-seals.
+`inbox_key_version` isn't the account's current inbox key. KyPost is done with an item on a
+2xx, `404 no_user`, or a `400`/`422` refusal of its content. Every other answer (`401
+bad_signature` during a secret rotation, `403`, any other `404`, `409 stale_key`, `429`, `5xx`)
+holds it as in 4c, marked due for `409`/`429`/`5xx`: the next tick asks for the key again and
+re-seals. An item held to the end of retention gets the recipient notice.
 
 ### 4c. Deferral for an account that hasn't enrolled
 
@@ -214,14 +217,14 @@ KyPost holds the invitation for that account.
   From address, method and times are readable in the state file. Nothing goes to logs beyond the
   user ID, the event ID and the result. The org purge deletes the file with the user's state.
 - **Bounds:** 30 days per item; at most 200 items or 8 MiB (encrypted) per user, and at most 20
-  items from one sender domain (the From's domain, case-folded), so one sender can't take the
-  queue. A full queue keeps the older items and refuses the new one; the recipient is told at
+  items or 2 MiB (encrypted) from one sender domain (the From's domain, case-folded), so one
+  sender can't take the queue by count or by size. A full queue keeps the older items and refuses the new one; the recipient is told at
   most once a day: "Some invitations couldn't be kept for your calendar because too many are
   waiting for you to set up KyCalendar. The original messages are still in your mailbox." That
   notice names no sender. An event ID already held is kept once.
 - **Delivery:** at enrollment KyCalendar calls the hand-off route (4d). KyPost then asks for the
   inbox key (4a), seals each held item (4b) and posts it, oldest first, deleting each item when
-  KyCalendar is done with it (any answer but 409, 429 or 5xx). As a safety net it also asks 4a
+  KyCalendar is done with it (4b). As a safety net it also asks 4a
   for each user with held items at most every 15 minutes on that user's primary mailbox poll tick.
   If KyCalendar answers `404 e2ee_off` (or, before the marker above, a bare 404) or the account is
   gone (`no_user`), held items are handed over as a new arrival would be (plaintext forward, or
