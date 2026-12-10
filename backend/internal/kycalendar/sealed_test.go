@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,6 +119,41 @@ func TestParseSealedKeysRefuses(t *testing.T) {
 		if _, err := ParseSealedKeys([]byte(raw)); err == nil {
 			t.Error(name, "parsed")
 		}
+	}
+	// rooms: a cell's KyMessages console, an https origin only.
+	cells := `"cells":{"c":[{"version":1,"seed":"` + b64(seed) + `","not_after":1}]}`
+	for name, raw := range map[string]string{
+		"http":     `{"format":"kypost-sending-keys/1",` + cells + `,"rooms":{"c":"http://chat.example"}}`,
+		"path":     `{"format":"kypost-sending-keys/1",` + cells + `,"rooms":{"c":"https://chat.example/x"}}`,
+		"slash":    `{"format":"kypost-sending-keys/1",` + cells + `,"rooms":{"c":"https://chat.example/"}}`,
+		"user":     `{"format":"kypost-sending-keys/1",` + cells + `,"rooms":{"c":"https://u@chat.example"}}`,
+		"query":    `{"format":"kypost-sending-keys/1",` + cells + `,"rooms":{"c":"https://chat.example?x"}}`,
+		"bad cell": `{"format":"kypost-sending-keys/1",` + cells + `,"rooms":{"c d":"https://chat.example"}}`,
+	} {
+		if _, err := ParseSealedKeys([]byte(raw)); err == nil {
+			t.Error(name, "parsed")
+		}
+	}
+}
+
+func TestRoomsGuestLink(t *testing.T) {
+	raw := `{"format":"kypost-sending-keys/1","cells":{"c":[{"version":1,"seed":"` + b64(make([]byte, 32)) + `","not_after":1}]},"rooms":{"c":"https://chat.example:8443"}}`
+	k, err := ParseSealedKeys([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.Repeat("A", 43)
+	for link, want := range map[string]bool{
+		"": true, "https://chat.example:8443/meet#" + tok: true,
+		"https://chat.example/meet#" + tok: false, "https://chat.example:8443/meet#" + tok + "x": false,
+		"https://chat.example:8443/meet#" + tok[1:] + "=": false, "https://chat.example:8443/meet/#" + tok: false,
+	} {
+		if k.GuestLinkOK("c", link) != want {
+			t.Error(link, !want)
+		}
+	}
+	if k.GuestLinkOK("d", "https://chat.example:8443/meet#"+tok) || (*SealedKeys)(nil).GuestLinkOK("c", "x") {
+		t.Error("a cell without a console took a guest link")
 	}
 }
 
