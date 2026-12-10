@@ -279,8 +279,16 @@ its choosing.
 | Plaintext | `bind(UID, name, note, manage link)`: exactly four fields. |
 | Suite | `xwing.Seal(sending key, info, aad, plaintext)`, the pinned key of the org's cell, as in section 2. |
 | `info` | `kycalendar/e2ee/v2/booking-mail` |
-| `aad` | `bind(org_id, UID)` (EE14) |
+| `aad` | `bind(cell, org_id, UID, from, recipient, kind, key version)` |
 
+- **AAD:** every field the browser knows when it seals, so a payload taken from KyCalendar's
+  storage opens only for the mail it was sealed for: not to another recipient, from another
+  address, or as another kind. The hold page knows the email the visitor typed and the host's
+  address; the manage page seals a fresh payload for its own reschedule or cancel. `message_id`
+  and `expires` aren't bound because KyCalendar's server picks them after sealing, so a stored
+  payload can be resent, but only as the same mail to the same visitor. This is wider than
+  EE14's `bind(org_id, UID)` (PR security review of KyPost #869), and the KyCalendar spec needs
+  the same edit.
 - **UID:** the booking's UID, 1 to 128 characters of `[A-Za-z0-9-]`, equal to the call's `uid`.
 - **name** (`booking.CleanName`'s result): valid UTF-8, 1 to 100 runes, no leading or trailing
   space, no `"`, and no hidden rune.

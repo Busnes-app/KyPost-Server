@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -91,11 +92,12 @@ func testBooking(kind string) kycalendar.Booking {
 	return b
 }
 
-// bookingReq seals plain (bind fields) under AAD bind(org, aadUID), then lets tamper change
-// the body after sealing.
+// bookingReq seals plain (bind fields) under the section 5a AAD with aadUID as the UID, then
+// lets tamper change the body after sealing.
 func (f *sealedFixture) bookingReq(t *testing.T, m kycalendar.SealedMail, b kycalendar.Booking, aadUID string, plain []byte, tamper func(map[string]any)) map[string]any {
 	t.Helper()
-	sealed, err := xwing.Seal(f.pub, []byte(kycalendar.BookingInfo), bindFields(m.OrgID, aadUID), plain)
+	aad := bindFields(m.Cell, m.OrgID, aadUID, m.From, m.Recipient, b.Kind, strconv.FormatUint(m.KeyVersion, 10))
+	sealed, err := xwing.Seal(f.pub, []byte(kycalendar.BookingInfo), aad, plain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,6 +230,10 @@ func TestBookingTemplateText(t *testing.T) {
 			t.Fatalf("unfolded line %q", l)
 		}
 	}
+	caret := kycalendar.RenderBooking(b, kycalendar.BookingPayload{Name: "A^nB", Link: bookingLink()}, "alice@example.com", "visitor@x.test", time.Now())
+	if !strings.Contains(string(caret.Calendar), `ATTENDEE;CN="A^^nB";`) {
+		t.Fatalf("attendee CN not escaped:\n%s", caret.Calendar)
+	}
 	c := kycalendar.RenderBooking(testBooking("cancelled"), kycalendar.BookingPayload{Name: bookingName, Link: bookingLink()},
 		"alice@example.com", "visitor@x.test", time.Now())
 	if strings.Contains(c.Body, bookingLink()) || strings.Contains(c.Body, "Your note") || !strings.Contains(string(c.Calendar), "STATUS:CANCELLED\r\n") {
@@ -336,9 +342,13 @@ func TestBookingSealedRefusals(t *testing.T) {
 		// Section 3's rows, on this route.
 		"off":          {setup: func(f *sealedFixture) { f.srv.SetSealedKeys(nil) }, status: 404, code: "sealed_off"},
 		"tampered org": {tamper: func(m map[string]any) { m["org_id"] = "org-2" }, status: 422, code: "bad_seal"},
-		"foreign from": {tamper: func(m map[string]any) { m["from"] = "mallory@example.com" }, status: 409, code: "bad_from"},
-		"unknown user": {tamper: func(m map[string]any) { m["sub"] = "sub-2" }, status: 404, code: "no_user"},
-		"expired":      {tamper: func(m map[string]any) { m["expires"] = time.Now().Add(-time.Second).Unix() }, status: 410, code: "expired"},
+		// A stored payload can't be sent to anyone else, from anyone else, or as another kind.
+		"tampered rcpt": {tamper: func(m map[string]any) { m["recipient"] = "thief@x.test" }, status: 422, code: "bad_seal"},
+		"tampered from": {tamper: func(m map[string]any) { m["from"] = "team@example.com" }, status: 422, code: "bad_seal"},
+		"tampered kind": {tamper: func(m map[string]any) { m["kind"] = "rescheduled" }, status: 422, code: "bad_seal"},
+		"foreign from":  {tamper: func(m map[string]any) { m["from"] = "mallory@example.com" }, status: 409, code: "bad_from"},
+		"unknown user":  {tamper: func(m map[string]any) { m["sub"] = "sub-2" }, status: 404, code: "no_user"},
+		"expired":       {tamper: func(m map[string]any) { m["expires"] = time.Now().Add(-time.Second).Unix() }, status: 410, code: "expired"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newBookingFixture(t)

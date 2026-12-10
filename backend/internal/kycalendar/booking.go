@@ -130,15 +130,21 @@ type BookingPayload struct{ Name, Note, Link string }
 // ErrBooking is a payload that opened but isn't this booking's, or breaks a rule. Nothing more.
 var ErrBooking = errors.New("kycalendar: booking payload refused")
 
-// OpenBooking opens sealed under m's cell and key version with AAD bind(org_id, UID), then
-// checks it against b (section 5a). ErrSealed: it doesn't open; ErrBooking: it opened but is
+// BookingAAD is bind(cell, org_id, UID, from, recipient, kind, key version): everything the
+// browser knows when it seals, so a stored payload can't be sent to anyone else (section 5a).
+func BookingAAD(m SealedMail, b Booking) []byte {
+	return bind(m.Cell, m.OrgID, b.UID, m.From, m.Recipient, b.Kind, strconv.FormatUint(m.KeyVersion, 10))
+}
+
+// OpenBooking opens sealed under m's cell and key version with BookingAAD, then checks it
+// against b (section 5a). ErrSealed: it doesn't open; ErrBooking: it opened but is
 // refused.
 func (k *SealedKeys) OpenBooking(m SealedMail, b Booking, sealed []byte, now time.Time) (BookingPayload, error) {
 	key, ok := k.key(m, now)
 	if !ok {
 		return BookingPayload{}, ErrSealed
 	}
-	plain, err := xwing.Open(key.priv, []byte(BookingInfo), bind(m.OrgID, b.UID), sealed)
+	plain, err := xwing.Open(key.priv, []byte(BookingInfo), BookingAAD(m, b), sealed)
 	if err != nil {
 		return BookingPayload{}, ErrSealed
 	}
@@ -218,14 +224,14 @@ func RenderBooking(b Booking, p BookingPayload, from, recipient string, now time
 	}
 	organizer := "ORGANIZER"
 	if b.HostName != "" {
-		organizer += `;CN="` + strings.NewReplacer("^", "^^", `"`, "^'").Replace(b.HostName) + `"` // RFC 6868
+		organizer += `;CN="` + cn.Replace(b.HostName) + `"`
 	}
 	const stamp = "20060102T150405Z"
 	ics := []string{"BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//KyPost//Booking//EN", "METHOD:" + method, "BEGIN:VEVENT",
 		"UID:" + b.UID, "SEQUENCE:" + strconv.FormatInt(b.Sequence, 10), "DTSTAMP:" + now.UTC().Format(stamp),
 		"DTSTART:" + start.Format(stamp), "DTEND:" + end.Format(stamp), "SUMMARY:" + icsText(b.TypeName),
 		organizer + ":mailto:" + from,
-		`ATTENDEE;CN="` + p.Name + `";ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=FALSE:mailto:` + recipient,
+		`ATTENDEE;CN="` + cn.Replace(p.Name) + `";ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=FALSE:mailto:` + recipient,
 		"STATUS:" + status}
 	if len(links) > 0 {
 		ics = append(ics, "DESCRIPTION:"+icsText(strings.TrimSuffix(strings.Join(links, "\n"), "\n")))
@@ -239,6 +245,9 @@ func RenderBooking(b Booking, p BookingPayload, from, recipient string, now time
 		Body: strings.Join(text, "\r\n"), Calendar: []byte(cal.String()), CalendarMethod: method, Date: now,
 		AutoSource: "kycalendar-booking"}
 }
+
+// cn escapes a quoted CN parameter value (RFC 6868).
+var cn = strings.NewReplacer("^", "^^", `"`, "^'")
 
 // icsText escapes an iCalendar TEXT value (RFC 5545 3.3.11).
 func icsText(s string) string {
