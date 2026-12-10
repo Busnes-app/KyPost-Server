@@ -1,14 +1,15 @@
 # KyCalendar end-to-end encrypted scheduling: KyPost's contract
 
 Server-to-server contract between KyPost and an end-to-end encrypted KyCalendar (KyCalendar spec
-`docs/superpowers/specs/2026-11-29-calendar-client-e2ee-design.md`, rows EE10, EE20 and EE23,
-build step P5). It adds to [KYCALENDAR.md](KYCALENDAR.md), whose pairing, signing, replay guard,
+`docs/superpowers/specs/2026-11-29-calendar-client-e2ee-design.md`, rows EE10, EE14, EE20 and
+EE23, build steps P5 and P6). It adds to [KYCALENDAR.md](KYCALENDAR.md), whose pairing, signing, replay guard,
 `(sub, issuer)` naming, `org_id` rule and refusal shape (`{"error","code"}`) apply unchanged.
 Both sides change together; this file is the one copy of the contract.
 
-Status: **draft, 9 Dec 2026.** KyPost's half is being built; KyCalendar's half is P5.
+Status: sections 1 to 4 are built (P5). Section 5, booking mail, was agreed with KyCalendar on
+9 Dec 2026 (P6); KyPost's half is built, KyCalendar's sending call comes later.
 
-Two flows:
+Three flows:
 
 1. **Sealed send (EE10).** The organizer's client seals an iMIP object to KyPost's sending key.
    KyCalendar stores the ciphertext, which it cannot open, and hands it to KyPost. KyPost opens it
@@ -16,6 +17,9 @@ Two flows:
 2. **Inbound iTIP (EE23).** KyPost seals an invitation that arrives by mail to the recipient's
    inbox key at its edge. For an account with no inbox key yet, it holds the invitation and
    delivers it when the account enrolls, or tells the recipient it failed when retention ends.
+3. **Booking mail (EE14).** A visitor's browser seals only their name, note and manage link to
+   KyPost's sending key. KyPost writes the confirm, reschedule and cancel mail itself from a
+   fixed template (section 5).
 
 All bytes on the wire are base64 (standard alphabet, padded) inside JSON. `bind` is EE20's:
 each field is a 4-byte big-endian length, then its bytes. Integers are decimal ASCII with no
@@ -46,6 +50,9 @@ KyPost reads the private halves from the file named by `KYPOST_CALENDAR_SENDING_
 - KyPost never holds the release-signing key, and never signs a `kypost-key`.
 - **This repository holds test keys only, generated inside tests.** Production keys come from
   the owner's key ceremony before P8.
+- The file may also name each cell's KyMessages console, whose guest links booking mail may
+  carry (section 5): `"rooms":{"us-east-2":"https://chat-admin.example"}`, an `https` origin
+  with no path, query or fragment. A cell without one sends booking mail without guest links.
 
 ## 2. Sealed payload (client → KyPost)
 
@@ -257,14 +264,140 @@ is accepted (first-device enrollment), and may send it again; it carries no key.
 The route only marks the account due. It never takes a key from the request, so a forged or
 replayed call can at most make KyPost ask 4a sooner.
 
+## 5. Booking mail (EE14)
+
+A hosted booking page seals the visitor's mail payload in the visitor's browser. KyCalendar
+stores it, can't open it, and hands it to KyPost at confirm, reschedule and cancel. KyPost
+writes the whole message from its own template. From the payload it takes only the visitor's
+name, their note and the manage link, so a browser can't make KyPost send mail with content of
+its choosing.
+
+### 5a. Sealed payload (visitor's browser → KyPost)
+
+| | |
+|---|---|
+| Plaintext | `bind(UID, name, note, manage link)`: exactly four fields. |
+| Suite | `xwing.Seal(sending key, info, aad, plaintext)`, the pinned key of the org's cell, as in section 2. |
+| `info` | `kycalendar/e2ee/v2/booking-mail` |
+| `aad` | `bind(org_id, UID)` (EE14) |
+
+- **UID:** the booking's UID, 1 to 128 characters of `[A-Za-z0-9-]`, equal to the call's `uid`.
+- **name** (`booking.CleanName`'s result): valid UTF-8, 1 to 100 runes, no leading or trailing
+  space, no `"`, and no hidden rune.
+- **note** (`booking.CleanNote`'s result): valid UTF-8, at most 1000 runes, no CR, no leading or
+  trailing white space, and no hidden rune except newline and tab. May be empty.
+- **hidden:** `unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)`.
+- **manage link:** exactly `manage_prefix + token + "." + copy key`. The token is 64 lowercase
+  hex characters, and `sha256hex(token)` (the hex SHA-256 of those 64 ASCII characters) must be
+  the call's `access_token_hash`. The copy key is 43 characters of `[A-Za-z0-9_-]` (32 bytes,
+  base64url, no padding).
+
+KyPost checks the payload as it comes; it never cleans it. A browser that sealed `CleanName`'s
+and `CleanNote`'s output always passes.
+
+The browser seals one payload at hold time, sent at confirm, and the manage page seals a fresh
+one for each reschedule or cancel.
+
+### 5b. `POST /api/calendar/booking/sealed` (KyCalendar → KyPost)
+
+Event type `kycalendar.booking.sealed`, signed with `syncauth` as in section 3. The event ID is
+`kycal-booking-` plus `message_id`, the same on every retry.
+
+```json
+{"sub":"…","issuer":"…","org_id":"…","cell":"us-east-2",
+ "from":"host@example.com","recipient":"visitor@example.net",
+ "kind":"confirmed","method":"REQUEST",
+ "uid":"…","sequence":0,"type_name":"30-minute call","host_name":"Alice Example",
+ "start":"2026-12-10T15:00:00Z","end":"2026-12-10T15:30:00Z","tzid":"Europe/Berlin",
+ "manage_prefix":"https://cal.example/book/m#<uid>.","access_token_hash":"<64 hex>",
+ "guest_link":"",
+ "message_id":"…","key_version":3,"expires":1797000000,"sealed":"<base64>"}
+```
+
+| Field | Rule |
+|---|---|
+| `sub`, `issuer`, `org_id`, `cell`, `from`, `recipient`, `message_id`, `key_version`, `expires`, `sealed` | As section 3. `from` is the host's own address; `recipient` is the booking's email. |
+| `kind`, `method` | `confirmed` or `rescheduled` with `REQUEST`; `cancelled` with `CANCEL`. |
+| `uid` | As 5a. |
+| `sequence` | 0 to 2147483647; it goes up on each reschedule. |
+| `type_name` | The booking type's public title: valid UTF-8, 1 to 200 runes, trimmed, no hidden rune. `"` is allowed; KyPost escapes it where it writes it. |
+| `host_name` | The host's display name: empty, or as `type_name`. |
+| `start`, `end` | RFC 3339 UTC, whole seconds, ending in `Z`; `end` after `start`, at most 7 days apart. |
+| `tzid` | An IANA time zone name, at most 64 bytes, for the times in the text. |
+| `manage_prefix` | At most 512 bytes: `https://<host>/<path>#<uid>.`, no user info, no query. |
+| `access_token_hash` | 64 lowercase hex characters. |
+| `guest_link` | Empty, or a KyMessages guest link of the call's cell: exactly the cell's `rooms` origin, `/meet#`, then 43 characters of `[A-Za-z0-9_-]`. Always empty for `cancelled`. It is never inside the payload. |
+
+Unknown fields are refused. In multi-tenant mode `cell` must also be the org's own cell.
+
+The answers are section 3's table, with these changes:
+
+- `bad_ics`, `bad_recipient` and `no_invitation` don't apply.
+- **`422 bad_booking`**, after `bad_seal`: the payload isn't exactly four fields, its UID isn't
+  `uid`, the name or note breaks 5a, the manage link breaks 5a, or `guest_link` isn't the
+  cell's guest-link format.
+- `400 bad_body` also covers every field rule in the table above.
+
+KyCalendar retries and deletes as section 3 says, and `422 bad_booking` is on the delete list.
+
+**What KyPost does with it** is section 3's list, unchanged: it opens the payload in memory only
+to send, keeps no Sent copy, sends from IMAP synchronously or through the native outbox, ends
+and compacts an unfinished job within five minutes after `expires`, records the message ID in
+`calendar_sealed_sends` with no content, and logs only the event ID and the result code. The
+paid-before-external-send rule and the user's sending quota apply as for every send.
+
+### 5c. The message
+
+KyPost renders every booking mail from this template and from nothing else. `{…}` is a field
+of 5a or 5b; times are in `tzid`. Lines end in CRLF.
+
+- **Header:** From `from`, To `recipient`, `Auto-Submitted: auto-generated`,
+  `X-Ky-Source: kycalendar-booking`, and Subject:
+  - `confirmed`: `Booking confirmed: {type_name}`
+  - `rescheduled`: `Booking moved: {type_name}`
+  - `cancelled`: `Booking cancelled: {type_name}`
+- **Text part:**
+
+  ```
+  Hello {name},
+
+  {Your booking is confirmed. | Your booking has moved to a new time. | Your booking has been cancelled.}
+
+  What: {type_name}
+  With: {host_name, or from when empty}
+  When: {Thursday 10 December 2026, 16:00} to {16:30, or the full date when it ends on another day} ({tzid})
+
+  Your note:            ← only when the note isn't empty
+  {each note line, indented by two spaces}
+
+  Join as a guest: {guest_link}            ← only when guest_link is set
+
+  To change or cancel this booking, open:  ← not for cancelled
+  {manage link}
+  ```
+
+- **Calendar part** (`text/calendar; method={method}`), lines folded at 75 octets:
+  `METHOD:{method}`, one `VEVENT` with `UID:{uid}`, `SEQUENCE:{sequence}`, `DTSTAMP` (the send
+  time, UTC), `DTSTART:{start}`, `DTEND:{end}` (UTC), `SUMMARY:{type_name}`,
+  `ORGANIZER;CN="{host_name}":mailto:{from}` (no `CN` when `host_name` is empty; `^` and `"`
+  in it written as `^^` and `^'`, RFC 6868),
+  `ATTENDEE;CN="{name}";ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=FALSE:mailto:{recipient}`,
+  `STATUS:CONFIRMED` or `STATUS:CANCELLED`, and a `DESCRIPTION` holding the guest-link line and
+  the manage-link lines of the text part.
+
+KyPost's test renders the template for a booking and compares it with the sent message: they
+are the same bytes, apart from the MIME boundaries, which are random per message.
+
 ## What each side tests
 
 KyPost: the sealed route refuses every row of section 3's table; a sent payload leaves no
 plaintext in the state store, the mailbox database, the outbox or the logs; an unfinished
 native job is gone at `expires` even while its org is suspended; dedupe holds across a retry
 after an uncertain send; an unpaid org can't send outside Krotri; inbound deferral delivers at
-enrollment and fails visibly to the recipient when retention ends.
+enrollment and fails visibly to the recipient when retention ends; booking mail refuses each
+5a/5b rule and every sent booking mail is the template's rendering (5c), for confirm,
+reschedule and cancel.
 
-KyCalendar: the client seals with the pinned key and the AAD above; the outbox deletes on the
+KyCalendar: the client seals with the pinned key and the AAD above (5a for booking pages); the outbox deletes on the
 answers and at `expires` as section 3 says; it opens 4b's `sealed` and treats it as untrusted;
 it sends 4d at enrollment.

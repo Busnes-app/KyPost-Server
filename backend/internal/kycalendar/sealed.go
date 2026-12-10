@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -34,6 +35,7 @@ const sealedKeyGrace = 24 * time.Hour
 // off.
 type SealedKeys struct {
 	cells map[string]map[uint64]sealedKey
+	rooms map[string]string // cell -> KyMessages console origin, for booking guest links
 }
 
 type sealedKey struct {
@@ -68,13 +70,22 @@ func ParseSealedKeys(raw []byte) (*SealedKeys, error) {
 			Seed     []byte `json:"seed"`
 			NotAfter int64  `json:"not_after"`
 		} `json:"cells"`
+		Rooms map[string]string `json:"rooms"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil || dec.More() || f.Format != "kypost-sending-keys/1" || len(f.Cells) == 0 {
 		return nil, errors.New("malformed")
 	}
-	k := &SealedKeys{cells: map[string]map[uint64]sealedKey{}}
+	k := &SealedKeys{cells: map[string]map[uint64]sealedKey{}, rooms: map[string]string{}}
+	for cell, origin := range f.Rooms {
+		u, err := url.Parse(origin)
+		if !sealedToken.MatchString(cell) || err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil ||
+			(&url.URL{Scheme: u.Scheme, Host: u.Host}).String() != origin {
+			return nil, errors.New("malformed")
+		}
+		k.rooms[cell] = origin
+	}
 	for cell, keys := range f.Cells {
 		if !sealedToken.MatchString(cell) || len(keys) == 0 {
 			return nil, errors.New("malformed")
@@ -115,7 +126,12 @@ var (
 
 // Valid checks the field rules, not the time.
 func (m SealedMail) Valid() bool {
-	return sealedToken.MatchString(m.Cell) && sealedToken.MatchString(m.OrgID) && sealedToken.MatchString(m.SenderAccount) &&
+	return sealedToken.MatchString(m.SenderAccount) && m.routeOK()
+}
+
+// routeOK is Valid without the sender account, which booking mail doesn't carry.
+func (m SealedMail) routeOK() bool {
+	return sealedToken.MatchString(m.Cell) && sealedToken.MatchString(m.OrgID) &&
 		bareLower(m.From) && bareLower(m.Recipient) && (m.Method == "REQUEST" || m.Method == "CANCEL" || m.Method == "REPLY") &&
 		sealedMessageID.MatchString(m.MessageID) && m.KeyVersion > 0 && m.Expires > 0
 }
@@ -144,11 +160,8 @@ var ErrSealed = errors.New("kycalendar: sealed payload does not open")
 // Open opens sealed under m's cell and key version at now. The plaintext lives only in the
 // returned slice.
 func (k *SealedKeys) Open(m SealedMail, sealed []byte, now time.Time) ([]byte, error) {
-	if k == nil {
-		return nil, ErrSealed
-	}
-	key, ok := k.cells[m.Cell][m.KeyVersion]
-	if !ok || now.After(key.notAfter.Add(sealedKeyGrace)) {
+	key, ok := k.key(m, now)
+	if !ok {
 		return nil, ErrSealed
 	}
 	plain, err := xwing.Open(key.priv, []byte(SealedInfo), m.AAD(), sealed)
@@ -156,4 +169,13 @@ func (k *SealedKeys) Open(m SealedMail, sealed []byte, now time.Time) ([]byte, e
 		return nil, ErrSealed
 	}
 	return plain, nil
+}
+
+// key is m's cell and version's key, while it is still accepted at now.
+func (k *SealedKeys) key(m SealedMail, now time.Time) (sealedKey, bool) {
+	if k == nil {
+		return sealedKey{}, false
+	}
+	key, ok := k.cells[m.Cell][m.KeyVersion]
+	return key, ok && !now.After(key.notAfter.Add(sealedKeyGrace))
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ type sealedITIP struct {
 	job         string // outbox job ID, and this attempt's claim token
 	mailbox     string // native mailbox, "" for an IMAP send
 	claimed     bool
+	booking     *kycalendar.Booking // booking mail (section 5); nil for an iMIP object
 }
 
 // sealedText is the only text a sealed-send refusal carries: never the opened object's.
@@ -47,6 +49,7 @@ var sealedText = map[string]string{
 	"bad_from":              "from is not the user's own address",
 	"bad_seal":              "the payload does not open",
 	"bad_ics":               "the opened object is not a valid iTIP message",
+	"bad_booking":           "the payload is not this booking's mail",
 	"bad_recipient":         "the sender or recipient does not match the object",
 	"no_invitation":         "this mailbox holds no verified invitation for that event from that organizer",
 	"external_send_blocked": "sending to outside addresses unlocks when the subscription starts",
@@ -60,6 +63,16 @@ var sealedText = map[string]string{
 }
 
 func (s *Server) handleITIPSealed(w http.ResponseWriter, r *http.Request) {
+	s.serveSealed(w, r, kycalendar.EventSealed, s.parseSealed)
+}
+
+// handleBookingSealed is booking mail (section 5): the same route as sealed send, but KyPost
+// writes the message from its booking template.
+func (s *Server) handleBookingSealed(w http.ResponseWriter, r *http.Request) {
+	s.serveSealed(w, r, kycalendar.EventBooking, s.parseBooking)
+}
+
+func (s *Server) serveSealed(w http.ResponseWriter, r *http.Request, eventType string, parse func(string, []byte) (*sealedITIP, *itipRefusal)) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.kycal.Available() {
 		writeITIP(w, http.StatusNotFound, "kycalendar_off", "KyCalendar is not configured on this server")
@@ -70,7 +83,7 @@ func (s *Server) handleITIPSealed(w http.ResponseWriter, r *http.Request) {
 		writeITIP(w, http.StatusBadRequest, "bad_body", sealedText["bad_body"])
 		return
 	}
-	ev, err := s.kycal.Verify(r, kycalendar.EventSealed, body)
+	ev, err := s.kycal.Verify(r, eventType, body)
 	switch {
 	case errors.Is(err, syncauth.ErrReplay):
 		writeJSON(w, http.StatusOK, map[string]any{"outcome": "duplicate"})
@@ -84,7 +97,7 @@ func (s *Server) handleITIPSealed(w http.ResponseWriter, r *http.Request) {
 		writeITIP(w, http.StatusUnauthorized, "bad_signature", "Bad signature")
 		return
 	}
-	sealed, f := s.parseSealed(ev.ID, body)
+	sealed, f := parse(ev.ID, body)
 	if f == nil {
 		f = s.sendITIP(r.Context(), ev.ID, body, sealed)
 	}
@@ -132,18 +145,48 @@ func (s *Server) parseSealed(eventID string, body []byte) (*sealedITIP, *itipRef
 	if !s.sealedKeys.Serves(req.Cell) || s.globalStore == nil {
 		return nil, refuse(http.StatusNotFound, "sealed_off", "")
 	}
+	return s.sealedIn(req.Sub, req.Issuer, req.SealedMail, req.Sealed)
+}
+
+// parseBooking is parseSealed for booking mail: the strict body of section 5b.
+func (s *Server) parseBooking(eventID string, body []byte) (*sealedITIP, *itipRefusal) {
+	var req struct {
+		kycalendar.SealedMail
+		kycalendar.Booking
+		Sub    string `json:"sub"`
+		Issuer string `json:"issuer"`
+		Sealed []byte `json:"sealed"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&req) != nil || dec.More() || req.Sub == "" || req.Issuer == "" || len(req.Sealed) == 0 ||
+		!req.ValidBooking(req.Booking) || eventID != "kycal-booking-"+req.MessageID {
+		return nil, refuse(http.StatusBadRequest, "bad_body", "")
+	}
+	if !s.sealedKeys.Serves(req.Cell) || s.globalStore == nil {
+		return nil, refuse(http.StatusNotFound, "sealed_off", "")
+	}
+	sealed, f := s.sealedIn(req.Sub, req.Issuer, req.SealedMail, req.Sealed)
+	if sealed != nil {
+		sealed.booking = &req.Booking
+	}
+	return sealed, f
+}
+
+// sealedIn checks the expiry and starts a sealed send.
+func (s *Server) sealedIn(sub, issuer string, mail kycalendar.SealedMail, payload []byte) (*sealedITIP, *itipRefusal) {
 	now := time.Now()
 	switch {
-	case time.Unix(req.Expires, 0).After(now.Add(kycalendar.SealedMaxAhead)):
-		return nil, badBody
-	case now.Unix() >= req.Expires:
+	case time.Unix(mail.Expires, 0).After(now.Add(kycalendar.SealedMaxAhead)):
+		return nil, refuse(http.StatusBadRequest, "bad_body", "")
+	case now.Unix() >= mail.Expires:
 		return nil, refuse(http.StatusGone, "expired", "")
 	}
 	job, err := fsutil.NewUUIDv4()
 	if err != nil {
 		return nil, errUnavailable
 	}
-	return &sealedITIP{sub: req.Sub, issuer: req.Issuer, mail: req.SealedMail, payload: req.Sealed, now: now, job: job}, nil
+	return &sealedITIP{sub: sub, issuer: issuer, mail: mail, payload: payload, now: now, job: job}, nil
 }
 
 // admitSealed runs after the object opened and matched the account: paid-before-external-send
@@ -153,6 +196,15 @@ func (s *Server) admitSealed(ctx context.Context, u users.User, recipients []str
 	if s.multiTenant() {
 		if err := s.orgServe(ctx, u.OrgID); err != nil {
 			return refuse(http.StatusServiceUnavailable, "unavailable", "")
+		}
+		if sealed.booking != nil { // booking mail names the cell's guest links: it must be the org's
+			cell, err := tenancy.OrgCell(ctx, s.tenancy, u.OrgID, s.staffOrg, s.cells)
+			if err != nil {
+				return errUnavailable
+			}
+			if cell != sealed.mail.Cell {
+				return refuse(http.StatusBadRequest, "bad_body", "")
+			}
 		}
 		_, _, err := s.orgGate().CheckExternal(ctx, u.OrgID, recipients, s.nativeDomains.InternalSendDomains(), time.Now())
 		var external *tenancy.ExternalSendError

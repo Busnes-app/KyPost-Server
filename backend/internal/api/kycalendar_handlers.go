@@ -216,7 +216,19 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 		}
 	}
 
-	if sealed != nil {
+	var booking *mailmsg.Message // the booking template's message (section 5c)
+	switch {
+	case sealed != nil && sealed.booking != nil:
+		p, err := s.sealedKeys.OpenBooking(sealed.mail, *sealed.booking, sealed.payload, sealed.now)
+		switch {
+		case errors.Is(err, kycalendar.ErrSealed):
+			return refuse(http.StatusUnprocessableEntity, "bad_seal", "the payload does not open")
+		case err != nil || !s.sealedKeys.GuestLinkOK(sealed.mail.Cell, sealed.booking.GuestLink):
+			return refuse(http.StatusUnprocessableEntity, "bad_booking", "")
+		}
+		m := kycalendar.RenderBooking(*sealed.booking, p, sealed.mail.From, sealed.mail.Recipient, time.Now())
+		booking, req.ICS = &m, string(m.Calendar)
+	case sealed != nil:
 		plain, err := s.sealedKeys.Open(sealed.mail, sealed.payload, sealed.now)
 		if err != nil {
 			return refuse(http.StatusUnprocessableEntity, "bad_seal", "the payload does not open")
@@ -281,14 +293,18 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 		return errUnavailable
 	}
 
-	wire, sent, _ := composeSend(mailmsg.Message{
+	m := mailmsg.Message{
 		From:           headerFrom,
 		To:             recipients,
 		Subject:        mailmsg.ITIPSubject(it),
 		Body:           itipBody[req.Method],
 		Calendar:       ics,
 		CalendarMethod: req.Method,
-	}, nil)
+	}
+	if booking != nil {
+		m = *booking
+	}
+	wire, sent, _ := composeSend(m, nil)
 	return deliver(wire, sent)
 }
 
