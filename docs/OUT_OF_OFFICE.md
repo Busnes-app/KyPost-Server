@@ -82,7 +82,8 @@ be abused in these ways:
   remote reply is never sent and the web hides it. The user's remote setting itself
   defaults to `off`.
 - **Agents.** MCP read tokens may read the setting. Changing it needs `mcp:organize`.
-  An agent may change on/off, start, end and the local text. It may never change the
+  An agent may change on/off, start and end. It may never change the local text (that
+  takes the user's own confirmation, which an agent token cannot give), the
   remote mode or text, and may not turn the reply on while the remote reply is `on` or
   `contacts`, because that would switch on a reply to strangers. It can always turn the
   reply off.
@@ -147,7 +148,7 @@ reply is on and inside its period. Only then does it fetch the raw message.
 | Route | Auth | Notes |
 |---|---|---|
 | `GET /api/mail/out-of-office` | session or paired device (`withMailAuth`) | `{settings…, active, remoteAllowed}`. `no-store`. |
-| `PUT /api/mail/out-of-office` | session + CSRF (`withAuth`) | Whole document, 32 KiB body limit, unknown fields refused. Answers the stored document. |
+| `PUT /api/mail/out-of-office` | session + CSRF (`withAuth`), confirmed (`withSettingStepUp`) | Whole document, 32 KiB body limit, unknown fields refused. Needs the account credential (`authSecret` in the body) or, for a KySignOn session, an action-bound KySignOn confirmation (`403 sso_step_up_required`, replay with `X-Kypost-Step-Up`). Exception: a save that leaves the reply off with its texts and audience unchanged (the inbox Turn off) needs none. A change puts a notice in the user's own inbox. Answers the stored document. |
 | MCP `get_out_of_office` | any agent token | |
 | MCP `set_out_of_office` | `mcp:organize` | Rules above. |
 
@@ -158,6 +159,7 @@ The administrator switch is a field of the existing server settings document
 
 - **Settings → Mail → Out of office:**
   - On/off, start and end (`datetime-local`), and the local message.
+  - Saving asks for the account password, or confirms with KySignOn for a KySignOn session.
   - The remote reply as a select (off / everyone / my contacts only) with its message.
     Shown only when the administrator allows it.
   - The time zone in use is shown.

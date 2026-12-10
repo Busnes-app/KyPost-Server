@@ -10,7 +10,8 @@ import {
   type SignatureSettings
 } from "../../api/signatures";
 import { useMailboxes } from "../../app/mailboxes";
-import { APP_NAME } from "../../brand";
+import { ACCOUNT_NAME, APP_NAME } from "../../brand";
+import { useAuth } from "../../auth";
 
 // getRandomValues rather than randomUUID: the latter exists only in secure
 // contexts, and an operator may serve KyPost over plain HTTP on a LAN.
@@ -34,6 +35,8 @@ export function Signatures() {
   const [aliases, setAliases] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const ssoSession = useAuth().ssoSession === true;
+  const [password, setPassword] = useState("");
 
   useEffect(() => {
     let live = true;
@@ -102,8 +105,10 @@ export function Signatures() {
     }
     setBusy(true);
     setMessage("");
+    const accountPassword = password;
+    setPassword("");
     try {
-      setSettings(await putSignatures(settings));
+      setSettings(await putSignatures(settings, { ssoSession, accountPassword }));
       setMessage("Signatures saved.");
     } catch (error: unknown) {
       setMessage(`Could not save signatures: ${toErrorMessage(error, "unknown error")}`);
@@ -208,8 +213,9 @@ export function Signatures() {
         </>
       ) : null}
 
+      {ssoSession ? <p className="config-muted">You will confirm with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>}
       <div className="config-actions">
-        <button type="button" className="btn-primary" onClick={() => void save()} disabled={busy}>
+        <button type="button" className="btn-primary" onClick={() => void save()} disabled={busy || (!ssoSession && !password)}>
           {busy ? "Saving..." : "Save signatures"}
         </button>
       </div>

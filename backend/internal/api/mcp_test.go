@@ -1429,18 +1429,28 @@ func TestMCPApplyLabelWritesTheRequestedLabel(t *testing.T) {
 	}
 }
 
-// An agent sets the reply for the organisation but never the one to outside
-// senders, and cannot turn the reply on while that one is set.
+// An agent turns the user's reply on or off and sets its period, but never
+// changes its words or the reply to outside senders, and cannot turn the reply
+// on while that one is set.
 func TestMCPOutOfOffice(t *testing.T) {
 	w := newMCPWorld(t)
 	_, tok := seedAgentToken(t, w.srv, w.user.ID, state.AgentScopeOrganize, time.Now())
 	cs := agent(t, w.srv, tok, nil)
+	if _, err := w.srv.saveOutOfOffice(w.user.ID, func(o config.OutOfOffice) (config.OutOfOffice, error) {
+		o.LocalMessage = "Away until Monday."
+		return o, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var got oooAgentView
 	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true, "local_message": "Away until Monday.", "end": "2099-01-01T00:00:00Z"}, &got); msg != "" || !got.Enabled || got.LocalMessage != "Away until Monday." || got.Remote != config.RemoteOff {
 		t.Fatalf("set: %q %+v", msg, got)
 	}
-	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true, "local_message": strings.Repeat("x", config.MaxOutOfOfficeRunes+1)}, nil); msg == "" {
-		t.Error("oversize text accepted")
+	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true, "local_message": "Phish https://example.net"}, nil); msg != msgOOOText {
+		t.Errorf("an agent changed the text: %q", msg)
+	}
+	if o, _ := w.srv.loadOutOfOffice(w.user.ID); o.LocalMessage != "Away until Monday." {
+		t.Errorf("text after a refused agent change: %q", o.LocalMessage)
 	}
 	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true, "remote": "on"}, nil); msg == "" {
 		t.Error("an unknown remote field was accepted")

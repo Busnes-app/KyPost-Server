@@ -6,11 +6,11 @@ import type { SignatureSettings } from "../../api/signatures";
 import { MailboxContext } from "../../app/mailboxes";
 
 const getSignatures = vi.fn<() => Promise<SignatureSettings>>();
-const putSignatures = vi.fn(async (s: SignatureSettings) => s);
+const putSignatures = vi.fn(async (s: SignatureSettings, _confirm?: unknown) => s);
 vi.mock("../../api/signatures", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api/signatures")>()),
   getSignatures: () => getSignatures(),
-  putSignatures: (s: SignatureSettings) => putSignatures(s)
+  putSignatures: (s: SignatureSettings, confirm: unknown) => putSignatures(s, confirm)
 }));
 vi.mock("../../api/sendas", () => ({
   listSendAsAliases: async () => [
@@ -41,10 +41,12 @@ describe("Signatures settings", () => {
     await user.type(screen.getByRole("textbox", { name: "Signature" }), "Ada{Enter}<b>not bold</b>");
     await user.click(screen.getByRole("checkbox", { name: "Add to forwards" }));
     await user.selectOptions(screen.getByRole("combobox", { name: "alias@example.org" }), "None");
+    await user.type(screen.getByLabelText("Account password"), "pw");
     await user.click(screen.getByRole("button", { name: "Save signatures" }));
 
     await screen.findByText("Signatures saved.");
     const saved = putSignatures.mock.calls[0][0];
+    expect(putSignatures.mock.calls[0][1]).toEqual({ ssoSession: false, accountPassword: "pw" });
     expect(saved.signatures).toHaveLength(1);
     expect(saved.signatures[0]).toMatchObject({ name: "My signature", text: "Ada\n<b>not bold</b>" });
     expect(saved.signatures[0].id).toMatch(/^[0-9a-f]{24}$/);
@@ -69,6 +71,7 @@ describe("Signatures settings", () => {
     renderSection();
 
     await user.click(await screen.findByRole("button", { name: "Delete signature" }));
+    await user.type(screen.getByLabelText("Account password"), "pw");
     await user.click(screen.getByRole("button", { name: "Save signatures" }));
     await waitFor(() => expect(putSignatures).toHaveBeenCalledTimes(1));
     expect(putSignatures.mock.calls[0][0]).toMatchObject({ signatures: [], defaultId: "", byAddress: {} });
@@ -85,6 +88,7 @@ describe("Signatures settings", () => {
     const user = userEvent.setup();
     renderSection();
     await user.clear(await screen.findByRole("textbox", { name: "Name" }));
+    await user.type(screen.getByLabelText("Account password"), "pw");
     await user.click(screen.getByRole("button", { name: "Save signatures" }));
     expect(await screen.findByText("Give every signature a name.")).toBeDefined();
     expect(putSignatures).not.toHaveBeenCalled();

@@ -11,6 +11,10 @@ import (
 // msgRemoteOOO refuses an agent change that would reply to strangers.
 const msgRemoteOOO = "agents cannot turn on or change the reply to outside senders; the user does that in KyPost"
 
+// msgOOOText refuses an agent change to the reply's words: changing them takes
+// the user's own confirmation, which an agent token cannot give.
+const msgOOOText = "agents cannot change the out-of-office text; the user does that in KyPost"
+
 type oooAgentView struct {
 	Enabled      bool   `json:"enabled"`
 	Active       bool   `json:"active"`
@@ -39,7 +43,7 @@ type setOOOIn struct {
 	Start        *string `json:"start,omitempty" jsonschema:"RFC 3339 time; empty clears it; omitted keeps it"`
 	End          *string `json:"end,omitempty" jsonschema:"RFC 3339 time; empty clears it; omitted keeps it"`
 	TimeZone     *string `json:"time_zone,omitempty" jsonschema:"IANA time zone; omitted keeps it"`
-	LocalMessage *string `json:"local_message,omitempty" jsonschema:"plain text for people in the organisation; omitted keeps it"`
+	LocalMessage *string `json:"local_message,omitempty" jsonschema:"must equal the current reply for people in the organisation; agents cannot change it"`
 }
 
 // setOutOfOffice changes the reply for people inside the organisation. It
@@ -52,9 +56,14 @@ func (t mcpTools) setOutOfOffice(ctx context.Context, _ *mcp.CallToolRequest, in
 	if ok, _ := t.s.accountWriteLimiter.allow(t.caller.user.ID); !ok {
 		return nil, oooAgentView{}, errors.New(msgSlowDown)
 	}
+	var before config.OutOfOffice
 	saved, err := t.s.saveOutOfOffice(t.caller.user.ID, func(prev config.OutOfOffice) (config.OutOfOffice, error) {
+		before = prev
 		if in.Enabled && prev.RemoteMode() != config.RemoteOff {
 			return prev, errors.New(msgRemoteOOO)
+		}
+		if in.LocalMessage != nil && *in.LocalMessage != prev.LocalMessage {
+			return prev, errors.New(msgOOOText)
 		}
 		next := prev
 		next.Enabled = in.Enabled
@@ -71,6 +80,7 @@ func (t mcpTools) setOutOfOffice(ctx context.Context, _ *mcp.CallToolRequest, in
 		}
 		return nil, oooAgentView{}, errors.New("settings unavailable")
 	}
+	t.s.noticeOOOChange(ctx, t.caller.user.ID, before, saved)
 	t.s.syncOOOCalendar(ctx, t.caller.user.ID, saved)
 	t.s.syncOOOMessages(ctx, t.caller.user.ID, saved)
 	t.log("out_of_office", "1", "0")

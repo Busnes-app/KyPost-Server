@@ -8,7 +8,8 @@ import {
   type RemoteMode
 } from "../../api/outOfOffice";
 import { localDateTimeValue } from "../../lib/localDateTime";
-import { CALENDAR_NAME } from "../../brand";
+import { ACCOUNT_NAME, CALENDAR_NAME } from "../../brand";
+import { useAuth } from "../../auth";
 
 const toInput = (iso: string) => (iso ? localDateTimeValue(new Date(iso)) : "");
 const fromInput = (value: string) => (value ? new Date(value).toISOString() : "");
@@ -25,6 +26,8 @@ export function OutOfOffice() {
   const [end, setEnd] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const ssoSession = useAuth().ssoSession === true;
+  const [password, setPassword] = useState("");
 
   const load = (s: OutOfOfficeView) => {
     setSettings(s);
@@ -55,8 +58,10 @@ export function OutOfOffice() {
     if (!settings) return;
     setBusy(true);
     setMessage("");
+    const accountPassword = password;
+    setPassword("");
     try {
-      const saved = await putOutOfOffice({ ...settings, start: fromInput(start), end: fromInput(end), timeZone: browserZone() });
+      const saved = await putOutOfOffice({ ...settings, start: fromInput(start), end: fromInput(end), timeZone: browserZone() }, { ssoSession, accountPassword });
       load(saved);
       setMessage(saved.calendarSync === "failed" ? `Automatic reply saved, but ${CALENDAR_NAME} did not take it. Save again to retry.` : "Automatic reply saved.");
     } catch (error: unknown) {
@@ -136,8 +141,9 @@ export function OutOfOffice() {
       ) : (
         <p className="config-muted">Your administrator has not allowed automatic replies to people outside your organisation.</p>
       )}
+      {ssoSession ? <p className="config-muted">You will confirm with {ACCOUNT_NAME}.</p> : <label>Account password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>}
       <div className="config-actions">
-        <button type="button" className="btn-primary" onClick={() => void save()} disabled={busy}>
+        <button type="button" className="btn-primary" onClick={() => void save()} disabled={busy || (!ssoSession && !password)}>
           {busy ? "Saving..." : "Save automatic reply"}
         </button>
       </div>
