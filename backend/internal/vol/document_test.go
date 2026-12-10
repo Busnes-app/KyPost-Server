@@ -186,3 +186,37 @@ func TestDocumentDirectoryAdmissionWaitsForWriter(t *testing.T) {
 		t.Fatal(used, err)
 	}
 }
+
+// One query for many photo directories gives each what DirectoryBytes gives it alone, and an
+// empty directory (or one a neighbour's name prefixes) is 0.
+func TestDirectoryBytesManyMatchesDirectoryBytes(t *testing.T) {
+	a, _, _ := twoTables(t, "state")
+	root := filepath.Join(t.TempDir(), "state")
+	release, err := vol.Mount(root, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	dir := func(u string) string { return filepath.Join(root, "users", u, "contact-photos") }
+	for u, sizes := range map[string][]int{"a": {1, 2, 3}, "ab": {9}, "u-b": {4}} {
+		for i, n := range sizes {
+			if err := vol.OpenDocument(filepath.Join(dir(u), string(rune('a'+i)))).WriteWithDirectoryLimit(bytes.Repeat([]byte{1}, n), 100); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dirs := []string{dir("a"), dir("u-b"), dir("u-other"), dir("ab")}
+	many, err := vol.DirectoryBytesMany(dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range dirs {
+		one, err := vol.DirectoryBytes(d)
+		if err != nil || many[d] != one {
+			t.Fatalf("%s: many %d, alone %d (%v)", d, many[d], one, err)
+		}
+	}
+	if many[dir("a")] != 6 || many[dir("u-other")] != 0 {
+		t.Fatalf("%v", many)
+	}
+}

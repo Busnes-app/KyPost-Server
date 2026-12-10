@@ -211,6 +211,7 @@ func (s *Server) maskedGate(w http.ResponseWriter, r *http.Request) (userID, mai
 // record is live and the ledger address active, so fn closes the record before
 // the ledger and opens it after: a crash between the two leaves mail refused.
 func (s *Server) withMaskedSettings(userID string, fn func(st *config.UserSettings, save func() error) error) error {
+	s.maskedIdle.Delete(userID)
 	path := s.userSettingsPath(userID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -588,11 +589,12 @@ func (s *Server) handleMaskedUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// maskedIdleRecheck bounds how long an account without masked addresses goes unread.
+const maskedIdleRecheck = 10 * time.Minute
+
 // sweepMaskedAddresses is the minute pass: an expired disposable address or
 // a record whose ledger address never appeared becomes deleted, and any
 // record not active has its ledger address reserved. It never opens mail.
-// ponytail: reads every account's settings each minute; fine for a household
-// or office. Past a few thousand accounts, index accounts holding records.
 func (s *Server) sweepMaskedAddresses(ctx context.Context) {
 	all, err := s.users.List()
 	if err != nil {
@@ -603,10 +605,20 @@ func (s *Server) sweepMaskedAddresses(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		st, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
-		if err != nil || len(st.MaskedAddresses) == 0 {
+		// An account with no records is looked at again only every maskedIdleRecheck: a
+		// record made meanwhile cannot have expired or gone stale yet.
+		if at, ok := s.maskedIdle.Load(u.ID); ok && now.Sub(at.(time.Time)) < maskedIdleRecheck {
 			continue
 		}
+		st, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
+		if err != nil {
+			continue
+		}
+		if len(st.MaskedAddresses) == 0 {
+			s.maskedIdle.Store(u.ID, now)
+			continue
+		}
+		s.maskedIdle.Delete(u.ID)
 		closed := 0
 		err = s.withMaskedSettings(u.ID, func(st *config.UserSettings, save func() error) error {
 			changed := false

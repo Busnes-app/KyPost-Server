@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,7 @@ type storageIdP struct {
 	*httptest.Server
 	mu      sync.Mutex
 	reports map[string]tenancy.StorageReport
+	order   []string // org IDs in the order their reports arrived
 	status  int
 	result  string
 	room    func(org string, used int64) int64
@@ -64,6 +66,7 @@ func newStorageIdP(t *testing.T) *storageIdP {
 		results := []tenancy.StorageResult{}
 		for _, rep := range body.Reports {
 			idp.reports[rep.OrgID] = rep
+			idp.order = append(idp.order, rep.OrgID)
 			res := tenancy.StorageResult{OrgID: rep.OrgID, Result: "ok", Seq: rep.Seq, CeilingBytes: rep.UsedBytes + idp.room(rep.OrgID, rep.UsedBytes), TTLSeconds: idp.ttl,
 				PoolBytes: 1 << 40, OrgUsedBytes: rep.UsedBytes + 5, OverSince: idp.overSince}
 			if idp.result != "" {
@@ -282,7 +285,7 @@ func orgUsageNow(t *testing.T, srv *Server, org string) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := srv.orgUsage(ids, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
+	n, err := srv.orgUsage(ids, nil, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,5 +565,58 @@ func TestReportMailboxesMatchPerMemberReads(t *testing.T) {
 		if id != "no-such-member" && len(want) == 0 {
 			t.Fatalf("%s has no mailbox in the fixture; the comparison proves nothing", id)
 		}
+	}
+}
+
+// An org whose usage read fails once under load is retried in the same pass: every org is
+// reported and granted, and no grant is left to expire.
+func TestOrgStorageReportRetriesATransientFailure(t *testing.T) {
+	fx, logs := newOrgFixture(t)
+	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
+	idp := newStorageIdP(t)
+	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
+	fx.openMailbox(fx.a)
+	fx.openMailbox(fx.other)
+	var calls atomic.Int64
+	old := readOrgMailboxUsage
+	readOrgMailboxUsage = func(dir string) (mailbox.Usage, error) {
+		if calls.Add(1) <= 2 { // the first read of each org's pass
+			return mailbox.Usage{}, errors.New("database is busy")
+		}
+		return old(dir)
+	}
+	t.Cleanup(func() { readOrgMailboxUsage = old })
+	check(fx, srv.reportStorage(ctx))
+	for _, org := range []string{orgA, orgB} {
+		if g, _ := tenancy.StorageGrant(ctx, db, org); !g.Expires.After(time.Now()) {
+			t.Fatalf("org %s was skipped and its grant is not fresh: %+v", org, g)
+		}
+	}
+	if out := logs.take(); strings.Contains(out, "storage report: skipped") {
+		t.Fatalf("a transient failure was left to expire: %s", out)
+	}
+	if calls.Load() < 3 {
+		t.Fatal("no usage read failed; the test proves nothing")
+	}
+}
+
+// The org whose grant expires soonest is reported first, so a pass cut short by load or a
+// restart leaves the longest-lived grants unreported, never the ones about to lapse.
+func TestOrgStorageReportServesTheSoonestExpiryFirst(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
+	idp := newStorageIdP(t)
+	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
+	for org, in := range map[string]time.Duration{orgA: 10 * time.Minute, orgB: time.Minute} { // org A sorts first by ID
+		seq, last, err := tenancy.NextStorageSeq(ctx, db, org)
+		check(fx, err)
+		check(fx, tenancy.SetGrant(ctx, db, org, seq, tenancy.Grant{Admitted: last.Admitted, Ceiling: 1 << 30, Expires: time.Now().Add(in), PoolBytes: 1 << 40}))
+	}
+	check(fx, srv.reportStorage(ctx))
+	idp.mu.Lock()
+	order := slices.Clone(idp.order)
+	idp.mu.Unlock()
+	if len(order) < 2 || order[0] != orgB {
+		t.Fatalf("report order %v: the grant expiring in a minute was not first", order)
 	}
 }
