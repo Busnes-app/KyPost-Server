@@ -7,7 +7,7 @@ import { ACCOUNT_NAME } from "../brand";
  * Such a session has no account password to re-enter. When a sensitive
  * request is refused with `sso_step_up_required`, the server has minted a
  * challenge bound to exactly that request; the user proves a fresh login to
- * KySignOn in a popup, and the same request is sent again carrying the
+ * KySignOn with a second factor in a popup (a password alone is refused), and the same request is sent again carrying the
  * challenge in the `X-Kypost-Step-Up` header. The grant is spent once.
  */
 
@@ -43,6 +43,9 @@ export async function withSSOStepUp<T>(run: (headers: Record<string, string>) =>
 /** How long the user has to finish the sign-in; matches the server's challenge life. */
 const CONFIRMATION_WINDOW_MS = 5 * 60_000;
 
+/** Shown when the challenge vanished: usually a sign-in without a second factor. */
+export const NO_FACTOR = `${ACCOUNT_NAME} did not confirm this with a second factor (passkey, authenticator code or push). Set one up in ${ACCOUNT_NAME} if you have none, then try the action again.`;
+
 type StepUpScope = { headers: Record<string, string>; signal: AbortSignal };
 
 /**
@@ -75,7 +78,7 @@ export async function confirmSSOAction(challenge: string, purpose?: string, scop
   body.className = "rules-help-body";
   const explanation = document.createElement("p");
   explanation.className = "contacts-muted";
-  explanation.textContent = `Sign in again with ${ACCOUNT_NAME} to authorize only the action you just requested.`;
+  explanation.textContent = `Sign in again with ${ACCOUNT_NAME}, using your passkey, authenticator code or push approval, to authorize only the action you just requested.`;
   // Names what is being granted, so the confirmation never reads as a generic "an app wants access".
   const what = document.createElement("p");
   what.textContent = purpose ?? "";
@@ -152,9 +155,11 @@ export async function confirmSSOAction(challenge: string, purpose?: string, scop
     // on the cross-origin navigation, so it reports closed while the user signs in.
     const deadline = Date.now() + CONFIRMATION_WINDOW_MS;
     while (!cancelled && Date.now() < deadline) {
-      const status = scope
-        ? await getJSON<{ verified: boolean }>(endpoint, scope.headers)
-        : await getJSON<{ verified: boolean }>(endpoint);
+      const status = await (scope ? getJSON<{ verified: boolean }>(endpoint, scope.headers) : getJSON<{ verified: boolean }>(endpoint)).catch((error: unknown) => {
+        // The server drops a challenge whose sign-in proved no second factor.
+        if (error instanceof HttpError && error.status === 404) throw new Error(NO_FACTOR);
+        throw error;
+      });
       scope?.signal.throwIfAborted();
       if (status.verified && !cancelled) {
         verified = true;

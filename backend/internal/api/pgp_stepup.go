@@ -119,7 +119,7 @@ func (s *Server) confirmAccountCredentialNoRecord(w http.ResponseWriter, r *http
 // it could never mint, back up or delete a key at all. Its private key is
 // sealed under a separate encryption passphrase, which is not an account
 // credential and is never checked here. Only a KySignOn session can confirm:
-// FreshProof speaks KySignOn's vocabulary and nothing else (see confirmActor),
+// FactorProof speaks KySignOn's vocabulary and nothing else (see confirmActor),
 // so an SSO-only account on another provider is told so rather than answered
 // "invalid credentials" forever.
 func (s *Server) requirePGPStepUp(w http.ResponseWriter, r *http.Request, userID, authSecret string) bool {

@@ -40,8 +40,8 @@ func TestOrgBlocksPasskeyStepUp(t *testing.T) {
 		return c
 	}
 	regular := challengeFrom(t, gatedCall(t, s, cookie, "POST", "/api/auth/step-up", `{}`, ""))
-	if w := proveStepUp(t, s, idp, cookie, regular, proof()); w.Code != 403 {
-		t.Fatalf("other step-up purpose accepted passkey-only proof: %d %s", w.Code, w.Body)
+	if w := proveStepUp(t, s, idp, cookie, regular, proof()); w.Code != 200 {
+		t.Fatalf("passkey-only proof refused for an ordinary step-up: %d %s", w.Code, w.Body)
 	}
 	org := challengeFrom(t, gatedCall(t, s, cookie, "POST", "/api/org/mail/blocks/requests", `{"action":"add","kind":"domain","value":"blocked.test"}`, ""))
 	if w := proveStepUp(t, s, idp, cookie, org, proof()); w.Code != 200 {
@@ -71,7 +71,7 @@ func TestOrgSenderBlocksPortal(t *testing.T) {
 			data = map[string]any{
 				"issuer": issuer, "jwks_uri": issuer + "/.well-known/jwks.json",
 				"authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token",
-				"acr_values_supported": []string{sso.KySignOnPasswordACR}, "claims_supported": []string{"roles"},
+				"acr_values_supported": []string{sso.KySignOnMFAACR}, "claims_supported": []string{"roles"},
 			}
 		case issuer + "/.well-known/jwks.json":
 			data = jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key.Public(), KeyID: "kid", Algorithm: "RS256", Use: "sig"}}}
