@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Navigate } from "react-router";
 import { type AuthState } from "../auth";
+import { ACCOUNT_NAME } from "../brand";
 import {
   bringUpHostedKeyring,
   forgetHostedKeyring,
@@ -37,8 +38,8 @@ const LOCKED_TEXT: Record<string, string> = {
   decrypt_failed: "Your mail key could not be opened. Restart sign-in; nothing was changed.",
   rate_limited: "Too many attempts. Wait a moment, then try again.",
   storage_unavailable: "Allow site storage for this page, then try again.",
-  continued_without_key: "Your mail stays locked until you unlock it with your Krotri account.",
-  no_key: "Your mail is locked in this browser. Unlock it with your Krotri account.",
+  continued_without_key: `Your mail stays locked until you unlock it with your ${ACCOUNT_NAME} account.`,
+  no_key: `Your mail is locked in this browser. Unlock it with your ${ACCOUNT_NAME} account.`,
 };
 
 /** The locked gate: no mail, no plaintext writes, never a passphrase form. */
@@ -58,7 +59,7 @@ export function KeyringLockedPage({ code, scope, onSignOut }: { code: string; sc
       <p role="status">{LOCKED_TEXT[code] ?? LOCKED_TEXT.no_key}</p>
       {error ? <p className="notice notice-error" role="alert">{error}</p> : null}
       <div className="actions">
-        <button type="button" className="btn" onClick={() => void unlock()}>Unlock with Krotri Account</button>
+        <button type="button" className="btn" onClick={() => void unlock()}>Unlock with {ACCOUNT_NAME} Account</button>
         <button type="button" className="btn" onClick={onSignOut}>Sign out</button>
       </div>
     </section>
