@@ -53,6 +53,6 @@ func assetLinksFailure(strict bool, err error) (string, error) {
 	if strict {
 		return "", fmt.Errorf("%s: %w", AndroidAssetLinksEnv, err)
 	}
-	slog.Warn("ignoring invalid "+AndroidAssetLinksEnv, "err", err)
+	slog.Warn("ignoring invalid "+AndroidAssetLinksEnv, "error", err.Error())
 	return "", nil
 }
