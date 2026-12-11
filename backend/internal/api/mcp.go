@@ -296,7 +296,7 @@ func (s *Server) mcpServer(caller mcpCaller) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{Name: "get_out_of_office", Annotations: read,
 		Description: "Read the user's out-of-office automatic reply: on or off, its period, the reply for people in the organisation, and whether a reply to outside senders is set."}, t.getOutOfOffice)
 	mcp.AddTool(srv, &mcp.Tool{Name: "set_out_of_office", Annotations: write,
-		Description: "Turn the out-of-office reply on or off and set its period. It cannot change the reply texts, or change or turn on the reply to outside senders. Confirm with the user first."}, t.setOutOfOffice)
+		Description: "Turn the out-of-office reply off. Agents cannot turn it on or change its period, time zone or reply texts; the user does that in KyPost. Confirm with the user first."}, t.setOutOfOffice)
 	return srv
 }
 

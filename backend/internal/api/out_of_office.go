@@ -135,15 +135,11 @@ func (s *Server) loadOutOfOffice(userID string) (config.OutOfOffice, error) {
 // errOOOConfirm: an unconfirmed save asked for more than turning the reply off.
 var errOOOConfirm = errors.New("out-of-office change needs confirming")
 
-// saveOutOfOffice applies change to the stored setting under the settings
-// lock, validates the result and queues the change notice in the same write.
-func (s *Server) saveOutOfOffice(userID string, change func(prev config.OutOfOffice) (config.OutOfOffice, error)) (config.OutOfOffice, error) {
-	return s.saveOOO(userID, false, change)
-}
-
-// saveOOO is saveOutOfOffice; with unconfirmed set it refuses, under the same
-// lock, anything but turning the live reply off with every other
-// user-controlled field as stored (errOOOConfirm).
+// saveOOO applies change to the stored setting under the settings lock,
+// validates the result and queues the change notice in the same write. With
+// unconfirmed set it refuses, under the same lock, anything but turning the
+// live reply off with every other user-controlled field as stored
+// (errOOOConfirm).
 func (s *Server) saveOOO(userID string, unconfirmed bool, change func(prev config.OutOfOffice) (config.OutOfOffice, error)) (config.OutOfOffice, error) {
 	var saved config.OutOfOffice
 	err := config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {

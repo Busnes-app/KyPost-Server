@@ -8,12 +8,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// msgRemoteOOO refuses an agent change that would reply to strangers.
-const msgRemoteOOO = "agents cannot turn on or change the reply to outside senders; the user does that in KyPost"
-
-// msgOOOText refuses an agent change to the reply's words: changing them takes
-// the user's own confirmation, which an agent token cannot give.
-const msgOOOText = "agents cannot change the out-of-office text; the user does that in KyPost"
+// msgOOOConfirm refuses any agent out-of-office change other than turning the
+// reply off: every other change needs the user's own confirmation, which an
+// agent token cannot give.
+const msgOOOConfirm = "agents can only turn the out-of-office reply off; the user changes it in KyPost"
 
 type oooAgentView struct {
 	Enabled      bool   `json:"enabled"`
@@ -39,16 +37,15 @@ func (t mcpTools) getOutOfOffice(context.Context, *mcp.CallToolRequest, struct{}
 }
 
 type setOOOIn struct {
-	Enabled      bool    `json:"enabled"`
-	Start        *string `json:"start,omitempty" jsonschema:"RFC 3339 time; empty clears it; omitted keeps it"`
-	End          *string `json:"end,omitempty" jsonschema:"RFC 3339 time; empty clears it; omitted keeps it"`
-	TimeZone     *string `json:"time_zone,omitempty" jsonschema:"IANA time zone; omitted keeps it"`
-	LocalMessage *string `json:"local_message,omitempty" jsonschema:"must equal the current reply for people in the organisation; agents cannot change it"`
+	Enabled      bool    `json:"enabled" jsonschema:"must be false; agents can only turn the reply off"`
+	Start        *string `json:"start,omitempty" jsonschema:"omitted or equal to the current value; agents cannot change it"`
+	End          *string `json:"end,omitempty" jsonschema:"omitted or equal to the current value; agents cannot change it"`
+	TimeZone     *string `json:"time_zone,omitempty" jsonschema:"omitted or equal to the current value; agents cannot change it"`
+	LocalMessage *string `json:"local_message,omitempty" jsonschema:"omitted or equal to the current value; agents cannot change it"`
 }
 
-// setOutOfOffice changes the reply for people inside the organisation. It
-// never touches the remote reply, and may not turn the reply on while the
-// remote one would go out with it.
+// setOutOfOffice routes through the same unconfirmed saveOOO path the web uses:
+// an agent may only turn the reply off with every other field unchanged.
 func (t mcpTools) setOutOfOffice(ctx context.Context, _ *mcp.CallToolRequest, in setOOOIn) (*mcp.CallToolResult, oooAgentView, error) {
 	if !t.caller.canOrganize() {
 		return nil, oooAgentView{}, errors.New(msgReadOnly)
@@ -56,13 +53,7 @@ func (t mcpTools) setOutOfOffice(ctx context.Context, _ *mcp.CallToolRequest, in
 	if ok, _ := t.s.accountWriteLimiter.allow(t.caller.user.ID); !ok {
 		return nil, oooAgentView{}, errors.New(msgSlowDown)
 	}
-	saved, err := t.s.saveOutOfOffice(t.caller.user.ID, func(prev config.OutOfOffice) (config.OutOfOffice, error) {
-		if in.Enabled && prev.RemoteMode() != config.RemoteOff {
-			return prev, errors.New(msgRemoteOOO)
-		}
-		if in.LocalMessage != nil && *in.LocalMessage != prev.LocalMessage {
-			return prev, errors.New(msgOOOText)
-		}
+	saved, err := t.s.saveOOO(t.caller.user.ID, true, func(prev config.OutOfOffice) (config.OutOfOffice, error) {
 		next := prev
 		next.Enabled = in.Enabled
 		for dst, src := range map[*string]*string{&next.Start: in.Start, &next.End: in.End, &next.TimeZone: in.TimeZone, &next.LocalMessage: in.LocalMessage} {
@@ -73,10 +64,14 @@ func (t mcpTools) setOutOfOffice(ctx context.Context, _ *mcp.CallToolRequest, in
 		return next, nil
 	})
 	if err != nil {
-		if errors.Is(err, errOOOInput) {
+		switch {
+		case errors.Is(err, errOOOConfirm) || (errors.Is(err, errOOOInput) && in.Enabled):
+			return nil, oooAgentView{}, errors.New(msgOOOConfirm)
+		case errors.Is(err, errOOOInput):
 			return nil, oooAgentView{}, err
+		default:
+			return nil, oooAgentView{}, errors.New("settings unavailable")
 		}
-		return nil, oooAgentView{}, errors.New("settings unavailable")
 	}
 	t.s.syncOOOCalendar(ctx, t.caller.user.ID, saved)
 	t.s.syncOOOMessages(ctx, t.caller.user.ID, saved)

@@ -98,12 +98,17 @@ func TestSignatureAndOOOWritesNeedTheCredential(t *testing.T) {
 // anyone would read.
 func TestOOOTurnOffIsFree(t *testing.T) {
 	srv, u := settingStepUpUser(t)
-	if _, err := srv.saveOutOfOffice(u.ID, func(o config.OutOfOffice) (config.OutOfOffice, error) {
+	if _, err := srv.saveOOO(u.ID, false, func(o config.OutOfOffice) (config.OutOfOffice, error) {
 		o.Enabled, o.LocalMessage = true, "Away."
 		return o, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
+	beforeSt, err := config.LoadUserSettings(srv.userSettingsPath(u.ID))
+	if err != nil || len(beforeSt.PendingNotices) != 1 {
+		t.Fatalf("after setup: %v %+v", err, beforeSt.PendingNotices)
+	}
+	setupNoticeID := beforeSt.PendingNotices[0].ID
 	put := func(body map[string]any) int {
 		return doJSONAuth(srv, srv.routes().ServeHTTP, http.MethodPut, "/api/mail/out-of-office", body, u.ID).Code
 	}
@@ -119,8 +124,9 @@ func TestOOOTurnOffIsFree(t *testing.T) {
 	if o, _ := srv.loadOutOfOffice(u.ID); o.Enabled || o.LocalMessage != "Away." {
 		t.Fatalf("after turn off: %+v", o)
 	}
-	if q := queued(t, srv, u.ID); len(q) != 2 {
-		t.Fatalf("queued %q, want the setup's notice and the turn off's", q)
+	afterSt, err := config.LoadUserSettings(srv.userSettingsPath(u.ID))
+	if err != nil || len(afterSt.PendingNotices) != 1 || afterSt.PendingNotices[0].What != "out-of-office reply" || afterSt.PendingNotices[0].ID == setupNoticeID {
+		t.Fatalf("after turn off pending = %+v, want one coalesced out-of-office notice with a fresh ID", afterSt.PendingNotices)
 	}
 }
 
@@ -130,7 +136,7 @@ func TestOOOTurnOffCannotSmuggleOtherFields(t *testing.T) {
 	srv, u := settingStepUpUser(t)
 	live := map[string]any{"enabled": true, "localMessage": "Away.", "remote": "off",
 		"start": "2026-12-20T00:00:00Z", "end": "2026-12-30T00:00:00Z", "timeZone": "Europe/Berlin", "calendarAway": true}
-	if _, err := srv.saveOutOfOffice(u.ID, func(config.OutOfOffice) (config.OutOfOffice, error) {
+	if _, err := srv.saveOOO(u.ID, false, func(config.OutOfOffice) (config.OutOfOffice, error) {
 		return config.OutOfOffice{Enabled: true, LocalMessage: "Away.", Start: "2026-12-20T00:00:00Z", End: "2026-12-30T00:00:00Z", TimeZone: "Europe/Berlin", CalendarAway: true}, nil
 	}); err != nil {
 		t.Fatal(err)
@@ -168,13 +174,13 @@ func TestOOOTurnOffCannotSmuggleOtherFields(t *testing.T) {
 // refused, and overwrites nothing.
 func TestOOOTurnOffRefusedAfterNewerSave(t *testing.T) {
 	srv, u := settingStepUpUser(t)
-	if _, err := srv.saveOutOfOffice(u.ID, func(config.OutOfOffice) (config.OutOfOffice, error) {
+	if _, err := srv.saveOOO(u.ID, false, func(config.OutOfOffice) (config.OutOfOffice, error) {
 		return config.OutOfOffice{Enabled: true, LocalMessage: "Away."}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	stale := config.OutOfOffice{LocalMessage: "Away."}
-	if _, err := srv.saveOutOfOffice(u.ID, func(config.OutOfOffice) (config.OutOfOffice, error) {
+	if _, err := srv.saveOOO(u.ID, false, func(config.OutOfOffice) (config.OutOfOffice, error) {
 		return config.OutOfOffice{Enabled: true, LocalMessage: "Newer text", TimeZone: "Asia/Tokyo"}, nil
 	}); err != nil {
 		t.Fatal(err)

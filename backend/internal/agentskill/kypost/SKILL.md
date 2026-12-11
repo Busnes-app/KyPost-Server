@@ -74,10 +74,10 @@ The user creates a new one the same way.
 - `get_out_of_office` reads the user's automatic reply: `enabled`, `active` (on and inside its
   period), `start`/`end` (RFC 3339), `time_zone`, `local_message` (the reply to people in the
   organisation) and `remote` (`off`, `on` or `contacts`).
-- `set_out_of_office` sets `enabled` and, when given, `start`, `end` and `time_zone`. It never
-  changes the reply texts (`local_message` may only repeat the current one) or the reply to
-  outside senders, and it cannot turn the reply on while `remote` is not `off`: tell the user to
-  do that in KyPost. Turning it off always works.
+- `set_out_of_office` can only turn the out-of-office reply off (`enabled: false`, with every other
+  field omitted or unchanged). Agents cannot turn the reply on or change its period, time zone,
+  reply texts or reply to outside senders: tell the user to do that in KyPost. Turning it off
+  always works.
 
 ## Errors
 
@@ -92,6 +92,5 @@ The user creates a new one the same way.
 | the mail server is unavailable; try again later | Mail server problem | Try once more later; do not loop |
 | too many requests, slow down (a search adds "; retry in N seconds") | The account's request budget is spent | Wait that long, or a minute; ask for less |
 | another request from this account's agents is still running | One request at a time per account | Wait for the previous call, then retry once |
-| agents cannot turn on or change the reply to outside senders; the user does that in KyPost | Refused out-of-office change | Tell the user to change it in KyPost |
-| agents cannot change the out-of-office text; the user does that in KyPost | Refused out-of-office text change | Tell the user to change it in KyPost |
+| agents can only turn the out-of-office reply off; the user changes it in KyPost | Refused out-of-office change | Tell the user to change it in KyPost |
 | anything else | Server problem | Report it; do not retry more than once |

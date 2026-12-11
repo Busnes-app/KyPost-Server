@@ -81,12 +81,11 @@ be abused in these ways:
   out-of-office replies to outside senders") is off by default. While it is off, the
   remote reply is never sent and the web hides it. The user's remote setting itself
   defaults to `off`.
-- **Agents.** MCP read tokens may read the setting. Changing it needs `mcp:organize`.
-  An agent may change on/off, start and end. It may never change the local text (that
-  takes the user's own confirmation, which an agent token cannot give), the
-  remote mode or text, and may not turn the reply on while the remote reply is `on` or
-  `contacts`, because that would switch on a reply to strangers. It can always turn the
-  reply off.
+- **Agents.** MCP read tokens may read the setting. Turning it off needs `mcp:organize`.
+  An agent can only turn the reply off with every other field unchanged (matching the
+  web's unconfirmed Turn off). It may never turn the reply on or change its period, time
+  zone, local text, remote mode or remote text: those take the user's own confirmation in
+  KyPost, which an agent token cannot give.
 - **Logs** carry the user ID, the mailbox UID and a reason code only. They never carry an
   address, subject, name or the reply text.
 
@@ -148,7 +147,7 @@ reply is on and inside its period. Only then does it fetch the raw message.
 | Route | Auth | Notes |
 |---|---|---|
 | `GET /api/mail/out-of-office` | session or paired device (`withMailAuth`) | `{settings…, active, remoteAllowed}`. `no-store`. |
-| `PUT /api/mail/out-of-office` | session + CSRF (`withAuth`), confirmed (`withSettingStepUp`) | Whole document, 32 KiB body limit, unknown fields refused. Needs the account credential (`authSecret` in the body) or, for a KySignOn session, an action-bound KySignOn confirmation (`403 sso_step_up_required`, replay with `X-Kypost-Step-Up`). Exception: a save that only turns a live reply off, with every other field as stored when the save runs (the inbox Turn off), needs none; any other difference needs the confirmation. A change is queued with the save and the poller puts a notice in the user's own inbox, retrying until it arrives. Answers the stored document. |
+| `PUT /api/mail/out-of-office` | session + CSRF (`withAuth`), confirmed (`withSettingStepUp`) | Whole document, 32 KiB body limit, unknown fields refused. Needs the account credential (`authSecret` in the body) or, for a KySignOn session, an action-bound KySignOn confirmation (`403 sso_step_up_required`, replay with `X-Kypost-Step-Up`). Exception: a save that only turns a live reply off, with every other field as stored when the save runs (the inbox Turn off), needs none; any other difference needs the confirmation. A change is queued with the save (coalesced to one pending notice per setting kind, keeping the newest change time) and the poller puts a notice in the user's own inbox, retrying for up to 7 days and logging an error if it expires undelivered. Answers the stored document. |
 | MCP `get_out_of_office` | any agent token | |
 | MCP `set_out_of_office` | `mcp:organize` | Rules above. |
 

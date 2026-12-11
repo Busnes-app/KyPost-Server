@@ -11,8 +11,10 @@ import (
 // Signatures and the out-of-office reply put the user's words into mail that
 // other people receive, so changing either is confirmed like any other
 // sensitive action, and the user is told in their own inbox when it happens:
-// the notice is queued in the settings write (config.UserSettings.QueueNotice)
-// and the poller delivers it, retrying (processor/setting_notices.go).
+// the notice is queued in the settings write (config.UserSettings.QueueNotice,
+// coalesced to one pending notice per setting kind keeping the newest change
+// time) and the poller delivers it, retrying for up to 7 days and logging an
+// error if it expires undelivered (processor/setting_notices.go).
 
 // settingConfirmKey carries, to a handler registered with later set, the
 // confirmation it runs itself.
