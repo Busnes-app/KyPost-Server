@@ -59,5 +59,10 @@ func TestSSOStepUpKeyDeviceAndCredentialActionsNeedAFactor(t *testing.T) {
 	gate("replace PGP identity", http.MethodPost, "/api/pgp/identity/client", identity(after.PGPRevision))
 	gate("delete PGP identity", http.MethodDelete, "/api/pgp/identity", "{}")
 	gate("agent token", http.MethodPost, "/api/agent-tokens", `{"label":"bot","scope":"mcp:read"}`)
+	tokens, err := srv.globalStore.AgentTokens(t.Context(), u.ID)
+	if err != nil || len(tokens) != 1 {
+		t.Fatalf("list agent tokens: %v (%d)", err, len(tokens))
+	}
+	gate("renew agent token", http.MethodPost, "/api/agent-tokens/"+tokens[0].ID+"/renew", "{}")
 	gate("device pairing", http.MethodPost, "/api/notifications/pairing", "{}")
 }

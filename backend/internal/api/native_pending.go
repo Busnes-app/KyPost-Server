@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -64,6 +65,9 @@ type pendingDevice struct {
 	// which differs from the pending id when the upsert merged it into an
 	// existing row. The entry stays until ExpiresAt so the device can read it.
 	ApprovedID string `json:"approvedId,omitempty"`
+	// SSO carries the hosted SSO session identity across JSON/Postgres storage
+	// (state.NativeDevice's SSO fields are json:"-").
+	SSO *sso.SessionIdentity `json:"sso,omitempty"`
 }
 
 func (p pendingDevice) approving(now time.Time) bool {
@@ -178,9 +182,31 @@ func newApprovalCode() (string, error) {
 	return fmt.Sprintf("%06d", n.Int64()), nil
 }
 
+// dropPendingDevicesCoveredByLocked drops pending devices of userID covered by event.
+// Caller holds pairingMu.
+func (s *Server) dropPendingDevicesCoveredByLocked(userID string, event sso.LogoutEvent) error {
+	now := time.Now().UTC()
+	entries, err := s.pendingForUser(userID, now)
+	if err != nil {
+		return err
+	}
+	for _, p := range entries {
+		covered := false
+		if p.SSO != nil && p.SSO.Subject != "" {
+			covered = event.Covers(*p.SSO)
+		} else if event.SessionID == "" && !p.RequestedAt.After(time.Unix(event.IssuedAt, 0)) {
+			covered = true
+		}
+		if covered {
+			s.pendingEdit(p.Device.DeviceID, now, func(*pendingDevice, bool) (rowEdit, bool) { return rowDrop, true })
+		}
+	}
+	return nil
+}
+
 // holdPendingDevice records device as pending and answers 202. Caller holds
 // pairingMu and has consumed the pairing token's nonce.
-func (s *Server) holdPendingDevice(w http.ResponseWriter, r *http.Request, ownerID, subscriberID string, device state.NativeDevice, rawSecret string, req nativeRegisterRequest) {
+func (s *Server) holdPendingDevice(w http.ResponseWriter, r *http.Request, ownerID, subscriberID string, device state.NativeDevice, rawSecret string, req nativeRegisterRequest, ssoID *sso.SessionIdentity) {
 	now := time.Now().UTC()
 	if p, ok := s.pendingGet(device.DeviceID, now); ok && (p.OwnerID != ownerID || p.ApprovedID == "") {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "a pairing request for this device is already waiting for approval"})
@@ -210,6 +236,7 @@ func (s *Server) holdPendingDevice(w http.ResponseWriter, r *http.Request, owner
 		ApprovalCode:       code,
 		RequestedAt:        now,
 		ExpiresAt:          now.Add(pendingDeviceTTL),
+		SSO:                ssoID,
 	}
 	// The same device ID re-registering after its approval replaces the old entry.
 	s.pendingEdit(device.DeviceID, now, func(*pendingDevice, bool) (rowEdit, bool) { return rowDrop, true })
@@ -390,6 +417,33 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 		drop()
 		writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
 		return
+	}
+	if s.multiTenant() {
+		applyDeviceSSOIdentity(&p.Device, p.SSO)
+		if p.Device.SSOSubject != "" {
+			if u.SSOLinkRevoked() || u.SSOSub != p.Device.SSOSubject {
+				drop()
+				writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
+				return
+			}
+			loggedOut, lerr := s.ssoLifecycle.LoggedOut(deviceSSOIdentity(p.Device))
+			if lerr != nil {
+				s.pendingEdit(id, time.Now().UTC(), func(v *pendingDevice, found bool) (rowEdit, bool) {
+					if !found {
+						return rowKeep, false
+					}
+					v.ApprovingUntil = time.Time{}
+					return rowWrite, true
+				})
+				writeUnavailable(w)
+				return
+			}
+			if loggedOut {
+				drop()
+				writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
+				return
+			}
+		}
 	}
 	if s.nativeApproveBeforePersist != nil {
 		s.nativeApproveBeforePersist()

@@ -342,6 +342,10 @@ func DeviceAuthorityCurrent(u users.User, job mailbox.OutboundJob, device state.
 	if job.DeviceWitness == "" || job.DeviceWitness != state.NativeDeviceWitness(device) || device.UserID != "" && device.UserID != u.ID {
 		return ErrNativeOutboundStale
 	}
+	nowUnix := time.Now().UTC().Unix()
+	if (device.ExpiresAt > 0 && nowUnix >= device.ExpiresAt) || (device.HardExpiresAt > 0 && nowUnix >= device.HardExpiresAt) {
+		return ErrNativeOutboundStale
+	}
 	if job.RequiresEnrollment && u.PGPKeyring != nil && (!device.EncryptionEnrolled || device.EnrolledGeneration != job.MaterialGeneration || !strings.EqualFold(device.EnrolledFingerprint, u.PGPFingerprint)) {
 		return ErrNativeOutboundStale
 	}

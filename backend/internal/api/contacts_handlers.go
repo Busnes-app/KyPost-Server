@@ -441,12 +441,70 @@ func (s *Server) handleContactsBulkDelete(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// hostedCardDAVMaxLifetime is the absolute ceiling enforced on existing
+// CardDAV app passwords in hosted multi-tenant mode (minting new ones stays 404).
+const hostedCardDAVMaxLifetime = 90 * 24 * time.Hour
+
 // davPasswordFile is the on-disk shape of the caller's app-specific CardDAV
 // password (an Argon2id hash, never the raw secret — the raw value is shown
 // exactly once at generation time).
 type davPasswordFile struct {
 	Hash      string `json:"hash"`
 	CreatedAt string `json:"createdAt"`
+	ExpiresAt string `json:"expiresAt,omitempty"`
+}
+
+// hostedDAVPasswordExpiry computes the effective absolute expiry for f in
+// hosted multi-tenant mode. Existing files without expiresAt receive
+// createdAt+90d (or now+90d if already older) so they are never silently
+// invalidated on upgrade.
+func hostedDAVPasswordExpiry(f davPasswordFile, now time.Time) (exp time.Time, needsBackfill, ok bool) {
+	if raw := strings.TrimSpace(f.ExpiresAt); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		return t.UTC(), false, err == nil
+	}
+	if created, err := time.Parse(time.RFC3339, strings.TrimSpace(f.CreatedAt)); err == nil {
+		if cand := created.UTC().Add(hostedCardDAVMaxLifetime); cand.After(now) {
+			return cand, true, true
+		}
+	}
+	return now.UTC().Add(hostedCardDAVMaxLifetime), true, true
+}
+
+// ensureHostedDAVPasswordExpiry persists the backfilled expiresAt on a legacy
+// hosted carddav-auth.json when absent, preserving any concurrent write or delete.
+func (s *Server) ensureHostedDAVPasswordExpiry(userID string, f davPasswordFile, now time.Time) (davPasswordFile, time.Time, bool, error) {
+	exp, needsBackfill, ok := hostedDAVPasswordExpiry(f, now)
+	if !needsBackfill {
+		return f, exp, ok, nil
+	}
+	updated := f
+	doc := vol.OpenDocument(s.userCardDAVAuthPath(userID))
+	err := doc.Update(func() error {
+		cur, exists, err := readDAVDocument(doc)
+		if err != nil || !exists || cur.Hash != f.Hash {
+			return err
+		}
+		if strings.TrimSpace(cur.ExpiresAt) != "" {
+			updated = cur
+			return nil
+		}
+		cur.ExpiresAt = exp.UTC().Format(time.RFC3339)
+		b, err := json.MarshalIndent(cur, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := doc.Write(b); err != nil {
+			return err
+		}
+		updated = cur
+		return nil
+	})
+	if err != nil {
+		return f, time.Time{}, false, err
+	}
+	exp, _, ok = hostedDAVPasswordExpiry(updated, now)
+	return updated, exp, ok, nil
 }
 
 func (s *Server) readDAVPassword(userID string) (davPasswordFile, bool, error) {
@@ -500,6 +558,18 @@ func (s *Server) handleContactsDAVPassword(w http.ResponseWriter, r *http.Reques
 		}
 		resp := map[string]any{"configured": exists}
 		if exists {
+			if s.multiTenant() {
+				now := time.Now().UTC()
+				var exp time.Time
+				var okExp bool
+				f, exp, okExp, err = s.ensureHostedDAVPasswordExpiry(ac.UserID, f, now)
+				if err != nil {
+					http.Error(w, "failed to read carddav password state", documentStatus(err, http.StatusInternalServerError))
+					return
+				}
+				resp["expiresAt"] = f.ExpiresAt
+				resp["expired"] = !okExp || !now.Before(exp)
+			}
 			resp["createdAt"] = f.CreatedAt
 		}
 		writeJSON(w, http.StatusOK, resp)

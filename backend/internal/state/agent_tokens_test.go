@@ -67,3 +67,51 @@ func TestAgentTokenStore(t *testing.T) {
 		t.Errorf("a restore with no state.db: %v", err)
 	}
 }
+
+func TestAgentTokenExpiryBackfillAndRenew(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	const now int64 = 1_800_000_000
+	const ttl int64 = 90 * 86400
+
+	// Legacy token older than 90d -> gets now + 90d; recent legacy token -> created_at + 90d;
+	// token with explicit expires_at -> untouched.
+	for _, tok := range []AgentToken{
+		{ID: "old", UserID: "u1", Label: "old", Hash: "h1", Scope: AgentScopeRead, CreatedAt: now - 120*86400},
+		{ID: "mid", UserID: "u1", Label: "mid", Hash: "h2", Scope: AgentScopeRead, CreatedAt: now - 30*86400},
+		{ID: "set", UserID: "u1", Label: "set", Hash: "h3", Scope: AgentScopeRead, CreatedAt: now - 10*86400, ExpiresAt: now + 500},
+	} {
+		if err := s.CreateAgentToken(ctx, tok, 10); err != nil {
+			t.Fatalf("CreateAgentToken(%s): %v", tok.ID, err)
+		}
+	}
+	if err := s.BackfillAgentTokenExpiry(ctx, now, ttl, "u1", ""); err != nil {
+		t.Fatalf("BackfillAgentTokenExpiry: %v", err)
+	}
+	gotOld, _ := s.AgentToken(ctx, "old")
+	gotMid, _ := s.AgentToken(ctx, "mid")
+	gotSet, _ := s.AgentToken(ctx, "set")
+	if gotOld.ExpiresAt != now+ttl {
+		t.Fatalf("old.ExpiresAt = %d, want %d", gotOld.ExpiresAt, now+ttl)
+	}
+	if gotMid.ExpiresAt != (now-30*86400)+ttl {
+		t.Fatalf("mid.ExpiresAt = %d, want %d", gotMid.ExpiresAt, (now-30*86400)+ttl)
+	}
+	if gotSet.ExpiresAt != now+500 {
+		t.Fatalf("set.ExpiresAt = %d, want %d (untouched)", gotSet.ExpiresAt, now+500)
+	}
+	if err := s.RenewAgentToken(ctx, "u2", "old", "h-wrong", now+10, now+10+ttl); !errors.Is(err, ErrAgentTokenNotFound) {
+		t.Fatalf("cross-user renew: %v, want ErrAgentTokenNotFound", err)
+	}
+	if err := s.RenewAgentToken(ctx, "u1", "old", "h-new", now+10, now+10+ttl); err != nil {
+		t.Fatalf("RenewAgentToken: %v", err)
+	}
+	gotRenewed, _ := s.AgentToken(ctx, "old")
+	if gotRenewed.Hash != "h-new" || gotRenewed.CreatedAt != now+10 || gotRenewed.LastUsedAt != 0 || gotRenewed.ExpiresAt != now+10+ttl {
+		t.Fatalf("renewed row = %+v", gotRenewed)
+	}
+}

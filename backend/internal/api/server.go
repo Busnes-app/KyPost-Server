@@ -952,6 +952,7 @@ func (s *Server) routesAgents(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agent-tokens", s.withAuth(s.handleListAgentTokens))
 	mux.HandleFunc("POST /api/agent-tokens", s.withAuth(s.withSameOrigin(withActionDigest(s.handleCreateAgentToken))))
 	mux.HandleFunc("PUT /api/agent-tokens/{id}", s.withAuth(s.withSameOrigin(withActionDigest(s.handleSetAgentTokenScope))))
+	mux.HandleFunc("POST /api/agent-tokens/{id}/renew", s.withAuth(s.withSameOrigin(withActionDigest(s.handleRenewAgentToken))))
 	mux.HandleFunc("DELETE /api/agent-tokens/{id}", s.withAuth(s.withSameOrigin(s.handleDeleteAgentToken)))
 	mux.Handle("/mcp", s.withMCPAuth(s.mcpHandler()))
 	mux.HandleFunc("GET /agent/skills/kypost/SKILL.md", withPublicRoute(s.handleAgentSkill))
@@ -1418,7 +1419,7 @@ func (s *Server) sweepSessions(now time.Time) int {
 	defer s.sessMu.Unlock()
 	removed := 0
 	for token, sess := range s.sessions {
-		if now.After(sess.ExpiresAt) || now.Sub(sess.IssuedAt) >= sessionMaxLifetime {
+		if s.sessionExpired(sess, now) {
 			delete(s.sessions, token)
 			removed++
 		}

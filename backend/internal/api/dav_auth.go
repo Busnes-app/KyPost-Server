@@ -109,13 +109,20 @@ func (c *davCredentialCache) currentGeneration() uint64 {
 // was taken — in which case the credential this verification was based on may
 // already have been deleted, and caching it would resurrect it.
 func (c *davCredentialCache) put(gen uint64, file fileIdentity, username, password string, ac AuthContext) {
+	c.putWithTTL(gen, file, username, password, ac, davCredentialTTL)
+}
+
+func (c *davCredentialCache) putWithTTL(gen uint64, file fileIdentity, username, password string, ac AuthContext, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
 	key := davCredentialCacheKey(username, password)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.generation != gen {
 		return
 	}
-	c.entries[key] = davCredentialCacheEntry{authContext: ac, expiresAt: time.Now().Add(davCredentialTTL), file: file}
+	c.entries[key] = davCredentialCacheEntry{authContext: ac, expiresAt: time.Now().Add(ttl), file: file}
 }
 
 // invalidateUser drops every cached credential. There's no way to know which
@@ -281,6 +288,25 @@ func (s *Server) withDAVBasicAuth(next http.Handler) http.Handler {
 			s.requireDAVAuth(w)
 			return
 		}
+		cacheTTL := davCredentialTTL
+		if s.multiTenant() {
+			now := time.Now().UTC()
+			updated, exp, okExp, berr := s.ensureHostedDAVPasswordExpiry(u.ID, passFile, now)
+			if berr != nil {
+				writeKDFBusy(w)
+				return
+			}
+			if !okExp || !now.Before(exp) {
+				s.requireDAVAuth(w)
+				return
+			}
+			if updated.ExpiresAt != passFile.ExpiresAt {
+				stamp = fileIdentityOf(s.userCardDAVAuthPath(u.ID))
+			}
+			if rem := exp.Sub(now); rem < cacheTTL {
+				cacheTTL = rem
+			}
+		}
 		ac = AuthContext{UserID: u.ID, OrgID: u.OrgID, Username: u.Username, Role: u.Role}
 		// Cache BEFORE the rehash. A native client opens several connections
 		// and re-authenticates per PROPFIND/REPORT — the whole reason this
@@ -289,7 +315,7 @@ func (s *Server) withDAVBasicAuth(next http.Handler) http.Handler {
 		// verify AND an Argon2id derivation, and only then publish the result.
 		// A rehash that fails to persist must still leave the credential
 		// cached: the write is an optimisation, the verification is the answer.
-		s.davCredentials.put(gen, stamp, username, password, ac)
+		s.davCredentials.putWithTTL(gen, stamp, username, password, ac, cacheTTL)
 
 		// The credential just verified, so a stale hash
 		// (Argon2id below the current cost) is upgraded now — the
@@ -361,7 +387,7 @@ func (s *Server) rehashDAVAppPassword(ctx context.Context, userID, verifiedHash,
 		if err != nil || !exists || current.Hash != verifiedHash {
 			return nil
 		}
-		body, err := json.MarshalIndent(davPasswordFile{Hash: hash, CreatedAt: current.CreatedAt}, "", "  ")
+		body, err := json.MarshalIndent(davPasswordFile{Hash: hash, CreatedAt: current.CreatedAt, ExpiresAt: current.ExpiresAt}, "", "  ")
 		if err != nil {
 			return err
 		}

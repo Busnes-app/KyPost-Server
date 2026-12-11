@@ -1022,6 +1022,7 @@ func TestAgentTokenRoutesRefuseForgedCrossSiteRequests(t *testing.T) {
 	}{
 		{"POST", "/api/agent-tokens", map[string]any{"label": "Evil", "scope": state.AgentScopeOrganize, "authSecret": secret}},
 		{"PUT", "/api/agent-tokens/" + id, map[string]any{"scope": state.AgentScopeOrganize, "authSecret": secret}},
+		{"POST", "/api/agent-tokens/" + id + "/renew", map[string]any{"authSecret": secret}},
 		{"DELETE", "/api/agent-tokens/" + id, nil},
 	}
 	for name, forge := range forgeries {

@@ -13,6 +13,10 @@ export type AgentToken = {
   lastUsedAt: string | null;
   /** Revoked automatically unless the token is used before then. */
   revokeAfter: string;
+  /** Absolute expiry in hosted mode; omitted in single-tenant mode. */
+  expiresAt?: string;
+  /** True when the token has reached its hosted absolute expiry. */
+  expired?: boolean;
 };
 
 /** The caller's step-up: their account password, unused for a KySignOn session. */
@@ -26,6 +30,10 @@ export const AGENT_SCOPE_LABELS: Record<AgentScope, string> = {
 /** What a confirmation grants, by agent and access level; never a generic "an app wants access". */
 export function agentGrant(label: string, scope: AgentScope): string {
   return `Give the AI agent “${label}” ${AGENT_SCOPE_LABELS[scope]} access to your mail.`;
+}
+
+export function agentRenewGrant(label: string, scope: AgentScope): string {
+  return `Renew the AI agent “${label}” (${AGENT_SCOPE_LABELS[scope]}) token.`;
 }
 
 /** Minting a token or changing one outlives the session, so the server re-proves the caller. */
@@ -45,6 +53,10 @@ export function createAgentToken(label: string, scope: AgentScope, confirm: Agen
 
 export function setAgentTokenScope(token: AgentToken, scope: AgentScope, confirm: AgentConfirm): Promise<AgentToken> {
   return confirmed(confirm, agentGrant(token.label, scope), { scope }, (b, h) => putJSON(`/api/agent-tokens/${encodeURIComponent(token.id)}`, b, h));
+}
+
+export function renewAgentToken(token: AgentToken, confirm: AgentConfirm): Promise<{ token: string; agentToken: AgentToken }> {
+  return confirmed(confirm, agentRenewGrant(token.label, token.scope), {}, (b, h) => postJSON(`/api/agent-tokens/${encodeURIComponent(token.id)}/renew`, b, h));
 }
 
 export function revokeAgentToken(id: string): Promise<void> {

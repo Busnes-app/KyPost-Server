@@ -188,6 +188,32 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		// never says which.
 		now := time.Now()
 		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && active && (!s.multiTenant() || user.OrgID != "")
+		if ok && s.multiTenant() {
+			if tok.ExpiresAt == 0 {
+				if err := s.globalStore.BackfillAgentTokenExpiry(ctx, now.Unix(), int64(agentTokenMaxLifetime/time.Second), tok.UserID, tok.ID); err != nil {
+					s.mcpLockout.cancelAttempt(strike)
+					w.Header().Set("Retry-After", "5")
+					http.Error(w, "agent tokens are unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				refreshed, rerr := s.globalStore.AgentToken(ctx, tok.ID)
+				if rerr != nil {
+					if !errors.Is(rerr, state.ErrAgentTokenNotFound) {
+						s.mcpLockout.cancelAttempt(strike)
+						w.Header().Set("Retry-After", "5")
+						http.Error(w, "agent tokens are unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					ok = false
+				} else {
+					tok = refreshed
+				}
+			}
+			if ok && (tok.ExpiresAt <= 0 || now.Unix() >= tok.ExpiresAt) {
+				ok = false
+				s.logAgentToken(tok.UserID, "agent_token.expired", tok.ID, "absolute")
+			}
+		}
 		if ok && now.Sub(time.Unix(tok.LastActive(), 0)) > agentTokenIdleLimit {
 			ok = false
 			if gone, _ := s.globalStore.ExpireIdleAgentTokens(ctx, now.Add(-agentTokenIdleLimit).Unix(), tok.ID); len(gone) == 1 {

@@ -166,3 +166,20 @@ describe("CardDavAccess copy edge cases", () => {
     }
   });
 });
+
+describe("CardDavAccess hosted revokeOnly expiry", () => {
+  it("shows expiry date for an active legacy hosted password", async () => {
+    getJSON.mockResolvedValue({ configured: true, expiresAt: "2099-03-01T00:00:00Z", expired: false });
+    render(<CardDavAccess revokeOnly />);
+    expect(await screen.findByText(/expires on/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Revoke" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /generate/i })).toBeNull();
+  });
+
+  it("shows visible expired notice when a hosted password has expired", async () => {
+    getJSON.mockResolvedValue({ configured: true, expiresAt: "2026-01-01T00:00:00Z", expired: true });
+    render(<CardDavAccess revokeOnly />);
+    expect(await screen.findByText(/has expired and can no longer sync/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Revoke" })).toBeTruthy();
+  });
+});

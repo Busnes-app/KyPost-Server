@@ -4,12 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -147,33 +153,119 @@ func (s *Server) endSSOSessions() error {
 	return nil
 }
 
-// revokeSessionsCoveredBy deletes every session the logout addresses and
-// returns how many. Scope is sso.LogoutEvent.Covers: a session by its sid,
-// or a subject's sessions issued no later than the token.
+// revokeSessionsCoveredBy deletes every session (and, in hosted multi-tenant
+// mode, every native device) the logout addresses and returns how many. Scope is
+// sso.LogoutEvent.Covers: a session by its sid, or a subject's sessions issued
+// no later than the token.
 func (s *Server) revokeSessionsCoveredBy(event sso.LogoutEvent) (int, error) {
 	if s.ssoSessionsEndFault != nil {
 		if err := s.ssoSessionsEndFault(); err != nil {
 			return 0, err
 		}
 	}
+	var n int
+	var err error
 	if s.shared != nil {
 		ctx, cancel := sharedContext()
 		defer cancel()
-		return s.shared.DeleteSSOSessionsWhere(ctx, func(data string) bool {
+		n, err = s.shared.DeleteSSOSessionsWhere(ctx, func(data string) bool {
 			var sess Session
 			return json.Unmarshal([]byte(data), &sess) != nil || event.Covers(sess.SSO)
 		})
-	}
-	s.sessMu.Lock()
-	defer s.sessMu.Unlock()
-	n := 0
-	for token, sess := range s.sessions {
-		if sess.SSO.Subject != "" && event.Covers(sess.SSO) {
-			delete(s.sessions, token)
-			n++
+	} else {
+		s.sessMu.Lock()
+		for token, sess := range s.sessions {
+			if sess.SSO.Subject != "" && event.Covers(sess.SSO) {
+				delete(s.sessions, token)
+				n++
+			}
 		}
+		s.sessMu.Unlock()
+	}
+	if err != nil {
+		return n, err
+	}
+	if s.multiTenant() && event.Subject != "" {
+		devRevoked, derr := s.revokeNativeDevicesCoveredBy(event)
+		if derr != nil {
+			return n, derr
+		}
+		n += devRevoked
 	}
 	return n, nil
+}
+
+// revokeNativeDevicesCoveredBy removes hosted native devices (and pending
+// approvals) of the user bound to event.Issuer/event.Subject that event covers.
+func (s *Server) revokeNativeDevicesCoveredBy(event sso.LogoutEvent) (int, error) {
+	if s.users == nil {
+		return 0, nil
+	}
+	u, err := s.users.GetBySSOSubIssuer(event.Issuer, event.Subject)
+	if errors.Is(err, users.ErrNotFound) || errors.Is(err, users.ErrNativeAccountConflict) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	s.pairingMu.Lock()
+	defer s.pairingMu.Unlock()
+	release, err := s.holdUserPairing(context.Background(), u.ID)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if err := s.dropPendingDevicesCoveredByLocked(u.ID, event); err != nil {
+		return 0, err
+	}
+
+	// If this user has never created a per-user state database, they hold no devices.
+	statePath := filepath.Join(s.userStateDir(u.ID), "state.db")
+	if !dbbackend.Postgres() {
+		if _, stErr := os.Stat(statePath); errors.Is(stErr, os.ErrNotExist) {
+			return 0, nil
+		}
+	}
+	removed := 0
+	err = s.withUserStoreForRevocation(u.ID, func(store *state.Store) error {
+		devices, err := store.ListNativeDevicesStrict()
+		if err != nil {
+			return err
+		}
+		for _, dev := range devices {
+			if !nativeDeviceCoveredByLogout(dev, event) {
+				continue
+			}
+			ok, err := store.RemoveNativeDevice(dev.DeviceID)
+			if err != nil {
+				return fmt.Errorf("remove native device %q: %w", dev.DeviceID, err)
+			}
+			if ok {
+				removed++
+			}
+			s.userMu.Lock()
+			delete(s.deviceIndex, dev.DeviceID)
+			s.userMu.Unlock()
+		}
+		return nil
+	})
+	if errors.Is(err, dbbackend.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	return removed, err
+}
+
+func nativeDeviceCoveredByLogout(dev state.NativeDevice, event sso.LogoutEvent) bool {
+	if dev.SSOSubject != "" {
+		return event.Covers(deviceSSOIdentity(dev))
+	}
+	// Pre-existing hosted devices paired before SSO metadata was stored are
+	// still revoked on a subject-wide logout issued at or after their pairing.
+	if event.SessionID != "" {
+		return false
+	}
+	reg, err := time.Parse(time.RFC3339, strings.TrimSpace(dev.RegisteredAt))
+	return err != nil || !reg.After(time.Unix(event.IssuedAt, 0))
 }
 
 // logoutOrgStatus is the multi-mode org check on a verified logout token, before any

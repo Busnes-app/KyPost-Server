@@ -172,12 +172,29 @@ export function CardDavAccess({ setConfigStatus, onRevealedPasswordChange, revok
 
   if (revokeOnly) {
     if (!davStatus?.configured) return null;
+    const expDate = davStatus.expiresAt ? new Date(davStatus.expiresAt).toLocaleDateString() : "";
+    const isExpired = Boolean(davStatus.expired) || (davStatus.expiresAt ? Date.parse(davStatus.expiresAt) <= Date.now() : false);
     return (
       <div className="config-card" data-testid="carddav-revoke-only">
         <h3>CardDAV app password</h3>
-        <p className="config-muted">
-          An app password for CardDAV is still active on your account. Revoke it if you no longer use it.
-        </p>
+        {isExpired ? (
+          <p className="config-muted">
+            <span className="ky-status" data-ky-status="danger">
+              Expired{expDate ? ` ${expDate}` : ""}
+            </span>{" "}
+            Your CardDAV app password has expired and can no longer sync. Hosted accounts cannot create new CardDAV
+            passwords — revoke it to clear this notice.
+          </p>
+        ) : expDate ? (
+          <p className="config-muted">
+            An app password for CardDAV is still active on your account and expires on {expDate}. Hosted accounts cannot
+            create new CardDAV passwords — revoke it if you no longer use it.
+          </p>
+        ) : (
+          <p className="config-muted">
+            An app password for CardDAV is still active on your account. Revoke it if you no longer use it.
+          </p>
+        )}
         <div className="config-actions">
           <button type="button" onClick={() => void revokeDavPassword()} disabled={davBusy}>
             Revoke

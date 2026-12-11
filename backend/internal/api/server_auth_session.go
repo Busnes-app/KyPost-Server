@@ -118,20 +118,43 @@ type Session struct {
 }
 
 const (
-	// sessionIdleTimeout is how long a session survives with no requests.
+	// sessionIdleTimeout is how long a single-tenant session survives with no requests.
 	sessionIdleTimeout = 24 * time.Hour
-	// sessionMaxLifetime is the absolute ceiling from IssuedAt, renewals
-	// notwithstanding.
+	// sessionMaxLifetime is the absolute ceiling from IssuedAt in single-tenant mode,
+	// renewals notwithstanding.
 	sessionMaxLifetime = 7 * 24 * time.Hour
+	// Hosted multi-tenant session ceilings (24h absolute / 8h sliding idle; 1h fixed export-only).
+	hostedSessionIdleTimeout = 8 * time.Hour
+	hostedSessionMaxLifetime = 24 * time.Hour
+	hostedExportOnlyLifetime = time.Hour
 	// sessionSweepInterval is how often StartSessionSweeper reclaims
 	// sessions that expired without anyone presenting them again.
 	sessionSweepInterval = time.Hour
 	// sessionSlideGranularity is how much the idle window must have advanced
 	// before currentUser rewrites a session's ExpiresAt — i.e. the resolution
-	// sessionIdleTimeout is actually enforced at. Noise against a 24-hour horizon,
+	// sessionIdleTimeout is actually enforced at. Noise against the idle horizon,
 	// and it is what keeps the common request path on a read lock.
 	sessionSlideGranularity = 5 * time.Minute
 )
+
+// sessionLifetimes returns (idle, maxLife) for sess under the server's tenancy mode.
+// Single-tenant keeps 24h idle / 7d max unchanged; multi-tenant enforces the hosted
+// ceiling (8h idle / 24h max, or 1h fixed for export-only sessions).
+func (s *Server) sessionLifetimes(sess Session) (idle, maxLife time.Duration) {
+	if !s.multiTenant() {
+		return sessionIdleTimeout, sessionMaxLifetime
+	}
+	if sess.ExportOnly {
+		return hostedExportOnlyLifetime, hostedExportOnlyLifetime
+	}
+	return hostedSessionIdleTimeout, hostedSessionMaxLifetime
+}
+
+// sessionExpired reports whether sess has reached its idle or absolute limit at now.
+func (s *Server) sessionExpired(sess Session, now time.Time) bool {
+	_, maxLife := s.sessionLifetimes(sess)
+	return !now.Before(sess.ExpiresAt) || !now.Before(sess.IssuedAt.Add(maxLife))
+}
 
 // AuthContext identifies the caller of an authenticated request.
 type AuthContext struct {
@@ -608,7 +631,8 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 		return err
 	}
 	now := time.Now()
-	sess.IssuedAt, sess.ExpiresAt, sess.CSRFToken = now, now.Add(sessionIdleTimeout), csrfToken
+	idle, maxLife := s.sessionLifetimes(sess)
+	sess.IssuedAt, sess.ExpiresAt, sess.CSRFToken = now, now.Add(idle), csrfToken
 	if s.shared != nil {
 		if err := s.putSharedSession(r.Context(), token, sess); err != nil {
 			return err
@@ -617,12 +641,20 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 		return err
 	}
 	secure := isRequestSecure(r)
-	http.SetCookie(w, &http.Cookie{Name: "kypost_session", Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
+	sessCookie := &http.Cookie{Name: "kypost_session", Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode}
 	// Deliberately NOT HttpOnly: the frontend must be able to read this and
 	// echo it back as the X-CSRF-Token header (double-submit pattern) — see
 	// csrfCheckOK. It carries no authority on its own without the paired
 	// HttpOnly session cookie, so JS-readability doesn't weaken the session.
-	http.SetCookie(w, &http.Cookie{Name: "csrf_token", Value: csrfToken, Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode})
+	csrfCookie := &http.Cookie{Name: "csrf_token", Value: csrfToken, Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode}
+	if s.multiTenant() {
+		cookieExp := now.Add(maxLife)
+		cookieMaxAge := int(maxLife.Seconds())
+		sessCookie.Expires, sessCookie.MaxAge = cookieExp, cookieMaxAge
+		csrfCookie.Expires, csrfCookie.MaxAge = cookieExp, cookieMaxAge
+	}
+	http.SetCookie(w, sessCookie)
+	http.SetCookie(w, csrfCookie)
 	return nil
 }
 
@@ -1336,8 +1368,8 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	}
 
 	// Idle timeout, then the absolute cap. The cap is checked separately so
-	// that renewing below can never push a session past sessionMaxLifetime.
-	if now.After(sess.ExpiresAt) || now.Sub(sess.IssuedAt) >= sessionMaxLifetime {
+	// that renewing below can never push a session past maxLife.
+	if s.sessionExpired(sess, now) {
 		if s.shared != nil {
 			// Tokens are 24 random bytes, so the row is this session.
 			_ = s.dropSession(r.Context(), cookie.Value)
@@ -1354,13 +1386,22 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	}
 
 	// Sliding idle window for active users; IssuedAt is deliberately carried
-	// through unchanged so the absolute ceiling still applies. Only written when
-	// the window has moved by sessionSlideGranularity — rewriting a 24-hour horizon
+	// through unchanged and ExpiresAt is clamped to IssuedAt+maxLife so the
+	// absolute ceiling still applies (and export-only sessions stay fixed at 1h).
+	// Only written when the window has moved by sessionSlideGranularity — rewriting
 	// because 40 milliseconds elapsed buys nothing and costs an exclusive lock (or a
 	// database write) on the hot path. A lost race to another request's touch is fine.
-	if now.Sub(sess.ExpiresAt.Add(-sessionIdleTimeout)) >= sessionSlideGranularity {
+	idle, maxLife := s.sessionLifetimes(sess)
+	if (!s.multiTenant() || !sess.ExportOnly) && now.Sub(sess.ExpiresAt.Add(-idle)) >= sessionSlideGranularity {
 		if _, err := s.changeSession(r.Context(), cookie.Value, func(cur *Session) bool {
-			cur.ExpiresAt = now.Add(sessionIdleTimeout)
+			if s.sessionExpired(*cur, now) {
+				return false
+			}
+			next := now.Add(idle)
+			if hard := cur.IssuedAt.Add(maxLife); next.After(hard) {
+				next = hard
+			}
+			cur.ExpiresAt = next
 			if cur.KeyringBinding != nil && now.Sub(cur.KeyringBindingAt) >= keyringhandoff.BindingTTL {
 				cur.KeyringBinding, cur.KeyringBindingAt, cur.KeyringDelivered = nil, time.Time{}, false // never claimed
 			}

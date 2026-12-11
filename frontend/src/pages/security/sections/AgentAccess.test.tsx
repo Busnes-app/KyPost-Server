@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentAccess, agentConfigs } from "./AgentAccess";
-import { createAgentToken, listAgentTokens, revokeAgentToken, setAgentTokenScope, type AgentToken } from "../../../api/agentTokens";
+import { createAgentToken, listAgentTokens, renewAgentToken, revokeAgentToken, setAgentTokenScope, type AgentToken } from "../../../api/agentTokens";
 import { releaseSecretHold, secretHoldReason } from "../../../lib/secretHold";
 
 const auth = vi.hoisted(() => ({ ssoSession: false }));
@@ -11,6 +11,7 @@ vi.mock("../../../api/agentTokens", async (importOriginal) => ({
   listAgentTokens: vi.fn(),
   createAgentToken: vi.fn(),
   setAgentTokenScope: vi.fn(),
+  renewAgentToken: vi.fn(),
   revokeAgentToken: vi.fn()
 }));
 
@@ -34,6 +35,7 @@ beforeEach(() => {
   vi.mocked(listAgentTokens).mockResolvedValue([token]);
   vi.mocked(createAgentToken).mockResolvedValue({ token: secret, agentToken: token });
   vi.mocked(setAgentTokenScope).mockResolvedValue(token);
+  vi.mocked(renewAgentToken).mockResolvedValue({ token: secret, agentToken: token });
   vi.mocked(revokeAgentToken).mockResolvedValue(undefined);
 });
 
@@ -94,5 +96,39 @@ describe("AgentAccess", () => {
     expect(screen.queryByLabelText("Account password to create a token or change its access")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(revokeAgentToken).toHaveBeenCalledWith("abc"));
+  });
+
+  it("shows expiry, expired state and Renew action for hosted tokens", async () => {
+    auth.ssoSession = true;
+    const hostedActive: AgentToken = {
+      ...token,
+      id: "h1",
+      label: "ActiveBot",
+      expiresAt: "2099-03-01T00:00:00Z",
+      expired: false
+    };
+    const hostedExpired: AgentToken = {
+      ...token,
+      id: "h2",
+      label: "ExpiredBot",
+      expiresAt: "2026-01-01T00:00:00Z",
+      expired: true
+    };
+    const renewedSecret = "kp_0123456789abcdef_" + "b".repeat(64);
+    vi.mocked(listAgentTokens).mockResolvedValue([hostedActive, hostedExpired]);
+    vi.mocked(renewAgentToken).mockResolvedValue({ token: renewedSecret, agentToken: { ...hostedExpired, expired: false, expiresAt: "2099-06-01T00:00:00Z" } });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    render(<AgentAccess />);
+    expect(await screen.findByText(/expires /)).toBeTruthy();
+    expect(screen.getByText(/Expired /)).toBeTruthy();
+    expect(screen.getByText(/renew to issue a new token/)).toBeTruthy();
+
+    const renewButtons = screen.getAllByRole("button", { name: "Renew" });
+    expect(renewButtons).toHaveLength(2);
+    fireEvent.click(renewButtons[1]);
+    await waitFor(() => expect(renewAgentToken).toHaveBeenCalledWith(hostedExpired, { ssoSession: true, accountPassword: "" }));
+    expect(await screen.findByText(renewedSecret)).toBeTruthy();
+    confirm.mockRestore();
   });
 });
