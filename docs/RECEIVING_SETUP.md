@@ -599,6 +599,29 @@ hosted build on the replicas; public release images refuse multi mode:
   Run two MX hosts per cell, at equal MX preference
   ([per-cell design](superpowers/specs/2026-11-28-receiving-worker-cells-design.md)).
 
+### Hosted per-cell feedback
+
+Follow [hosted per-cell enrollment](DIRECT_DELIVERY.md#hosted-per-cell-enrollment)
+to set the sending key and selector. Configure the same selector and exact
+`KYPOST_DIRECT_REPORTERS` rules on each receiving replica. The MX host fetches
+only its own feedback domain over the existing pinned TLS connection when
+generating the Maddy profile. Upgrade the replica and the MX helper, then refresh
+the profile before publishing that domain's MX records. Point them only at
+that cell's receiving tier.
+
+SMTP accepts `fbl@<code>.fb.krotrimail.com` for ARF and
+`b+<48-lowercase-hex>@<code>.fb.krotrimail.com` for DSN. The DSN's returned
+delivery ID must match its bounce address. The feedback namespace is reserved.
+Foreign feedback domains and unknown local parts get a permanent RCPT refusal
+without mailbox lookup or a request to another cell. Reports go directly to the
+feedback ledger and never enter the mailbox spool or scanner.
+
+A report over 256 KiB gets `552 5.3.4`. Alert on the MX's Maddy DATA error
+with `exit_code=15` and `smtp_msg="Feedback report exceeds 256 KiB"`, or the
+replica warning with `task_id=direct-feedback` and `result=report_too_large`.
+Measure actual reports before revisiting the limit. Collectors can continue using the HTTPS endpoint with the same report
+authentication and size bounds.
+
 ### Hosted MX sizing
 
 Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**

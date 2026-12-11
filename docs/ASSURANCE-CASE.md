@@ -122,15 +122,21 @@ Hosted org list access additionally requires a one-minute, holder-only KyIdentit
 
 **Outbound feedback.** Suppression and pause checks are independent of SES configuration
 (`backend/internal/sendadmit/sendadmit.go`, `api/native_outbound.go`, `app/native_outbound.go`).
-Direct SMTP commits per-recipient job/account/org attribution before network, overwrites
+Direct SMTP commits per-recipient job/account/org attribution before network, replaces
 sender-written delivery IDs and binds any configured source IP without fallback
-(`sso/native_outbound.go`, `mailmsg/direct_feedback.go`, `mailmsg/direct_mx.go`). The DSN/ARF
-endpoint verifies the outer DKIM body and required headers, an enrolled provider-controlled
-mailbox/signer, kind and frozen recipient domain before policy writes (`api/direct_feedback.go`).
-An ID, unsigned report or Authentication-Results header is insufficient. Reports never retry
-uncertain SMTP; live provider enrollment and report collection remain unproven. Tests:
-`TestFeedbackWithoutSES`, `TestDirectFeedbackAuthenticatesReporterAndFrozenTenant`,
-`TestNativeDirectFeedbackAttributionPrecedesWireAndCannotRetryUncertainty`.
+(`sso/native_outbound.go`, `mailmsg/direct_feedback.go`, `mailmsg/direct_mx.go`).
+An enrolled hosted cell also signs the delivery ID and the non-identifying `Feedback-ID`
+before local or cross-cell handoff. The SMTP route accepts reports for only the receiving
+cell's assigned feedback domain and rejects oversized bytes before verification; it never
+stores the report in a mailbox (`backend/internal/app/receiving_feedback.go`).
+Both SMTP and HTTPS require one valid enrolled provider DKIM signature covering From,
+Date, Content-Type and the whole outer body. A report must match its kind and the frozen
+recipient enrollment before policy changes (`backend/internal/sso/direct_feedback.go`).
+Uncertain SMTP claims remain uncertain after feedback. Live provider enrollment and report
+collection still require verification. Tests include
+`TestDirectFeedbackAuthenticatesReporterAndFrozenTenant`, `TestCrossCellMaddyOutage`,
+`TestCellFeedbackRoutingRefusesForeignAndOversizedReports`, and
+`TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate`.
 
 ## Secure design principles applied
 

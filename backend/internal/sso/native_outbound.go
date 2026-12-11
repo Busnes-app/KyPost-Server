@@ -6,6 +6,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,6 +63,7 @@ type NativeOutbound struct {
 	// SESConfigSet, with Feedback, is the cell's SES configuration set, which
 	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
 	SESConfigSet string
+	CellSigner   mailmsg.FeedbackSigner
 	Safety       *state.Store
 	// LocalBlocked optionally overrides the default receiving-store sender-block
 	// lookup for same-cell native-to-native local delivery.
@@ -79,6 +81,7 @@ type nativeOutboundClaim struct {
 	userID, orgID                string
 	sequence                     int
 	independent                  bool
+	cellFeedback, system         bool
 	deliveries                   int
 	owner                        mailbox.Owner
 	limits                       mailbox.Limits
@@ -357,9 +360,11 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 	}
 	var claim nativeOutboundClaim
 	err := s.withAuthority(ctx, mailboxID, job.From, allRecipients, func(ctx context.Context, u users.User, a NativeAssignment, x NativeAddress, d DirectoryState, relay mailmsg.DomainRelay, relayErr error, localSet map[string]bool, box *mailbox.Store, key []byte, unproven error) error {
-		if err := s.checkExternal(ctx, u.OrgID, allRecipients); err != nil {
+		external, err := s.checkExternal(ctx, u.OrgID, allRecipients)
+		if err != nil {
 			return err
 		}
+		useCellFeedback := s.CellSigner.Domain() != "" && u.OrgID != ""
 		if job.NativeSendEpoch != u.NativeSendEpoch || job.PGPRevision != u.PGPRevision {
 			return ErrNativeOutboundStale
 		}
@@ -377,12 +382,17 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 				}
 			}
 			if len(remote) > 0 {
-				if relayErr == nil && relay.Mode == "direct" {
-					for _, recipient := range remote {
-						split = append(split, mailbox.OutboundDelivery{Recipients: []string{recipient}, Raw: delivery.Raw})
+				var grouped []string
+				for _, recipient := range remote {
+					interCell := useCellFeedback && relay.Mode != "direct" && !slices.Contains(external, recipient)
+					if relay.Mode == "direct" || interCell {
+						split = append(split, mailbox.OutboundDelivery{Recipients: []string{recipient}, Raw: delivery.Raw, InterCell: interCell})
+					} else {
+						grouped = append(grouped, recipient)
 					}
-				} else {
-					split = append(split, mailbox.OutboundDelivery{Recipients: remote, Raw: delivery.Raw})
+				}
+				if len(grouped) > 0 {
+					split = append(split, mailbox.OutboundDelivery{Recipients: grouped, Raw: delivery.Raw})
 				}
 			}
 		}
@@ -443,7 +453,9 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if err != nil {
 				return err
 			}
-			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
+			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From,
+				cellFeedback: useCellFeedback && (delivery.Local || relay.Mode == "direct" || delivery.InterCell),
+				system:       job.AutoReply || job.System, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return nil
 		})
 	})
@@ -455,18 +467,18 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 
 // checkExternal rechecks payment policy at enqueue and every retry. An org
 // gate lacking recipient admission grants no hosted send, even if it serves.
-func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipients []string) error {
+func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipients []string) ([]string, error) {
 	if err := config.CheckRecipientCount(len(recipients), org != ""); err != nil {
-		return err
+		return nil, err
 	}
 	if org == "" {
-		return nil
+		return nil, nil
 	}
 	gate, ok := s.Orgs.(interface {
 		CheckExternal(context.Context, string, []string, []string, time.Time) ([]string, config.SendQuota, error)
 	})
 	if !ok {
-		return ErrNativeOutboundHeld
+		return nil, ErrNativeOutboundHeld
 	}
 	now := time.Now()
 	if s.Now != nil {
@@ -474,22 +486,20 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	}
 	external, _, err := gate.CheckExternal(ctx, org, recipients, s.Domains.InternalSendDomains(), now)
 	if err != nil || len(external) == 0 {
-		return err
+		return external, err
 	}
-	// More outside recipients than the whole cell budget could never be released.
 	limit, err := config.ExternalCellRecipientsPerDay.Get()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(external) > limit {
-		return state.ErrExternalCellTooLarge
+		return nil, state.ErrExternalCellTooLarge
 	}
-	return nil
+	return external, nil
 }
 
-// payGate is checkExternal; a retry holds the job instead, unless no cap can ever admit it.
 func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []string, retry bool) error {
-	err := s.checkExternal(ctx, org, recipients)
+	_, err := s.checkExternal(ctx, org, recipients)
 	if err != nil && retry && !errors.Is(err, state.ErrExternalCellTooLarge) {
 		return ErrNativeOutboundHeld
 	}
@@ -612,8 +622,19 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if sequence < 0 || sequence >= len(job.Deliveries) {
 			return mailbox.ErrOutbound
 		}
-		if err := s.payGate(ctx, u.OrgID, job.Deliveries[sequence].Recipients, true); err != nil {
-			return err
+		slot := job.Deliveries[sequence]
+		external, err := s.checkExternal(ctx, u.OrgID, slot.Recipients)
+		if err != nil {
+			if errors.Is(err, state.ErrExternalCellTooLarge) {
+				return err
+			}
+			return ErrNativeOutboundHeld
+		}
+		cellFeedback := s.CellSigner.Domain() != "" && u.OrgID != "" && (slot.Local || relay.Mode == "direct" || slot.InterCell || len(external) < len(slot.Recipients))
+		// A pre-enrollment relay job can have grouped cross-cell recipients.
+		// Its immutable slot cannot be attributed to any one recipient.
+		if cellFeedback && len(slot.Recipients) != 1 {
+			return ErrNativeOutboundHeld
 		}
 		// Feedback since admission: a pause holds the job until staff lift
 		// it; a newly suppressed recipient quarantines it.
@@ -645,7 +666,8 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			if err != nil {
 				return err
 			}
-			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, sequence: sequence, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
+			claim = nativeOutboundClaim{id: id, userID: u.ID, orgID: u.OrgID, token: token, from: job.From, sequence: sequence,
+				cellFeedback: cellFeedback, system: job.AutoReply || job.System, source: a.Source, dir: a.Dir(s.StateRoot), owner: a.Owner, limits: a.Limits, relay: relay, delivery: delivery, independent: job.Independent, deliveries: len(job.Deliveries)}
 			return nil
 		})
 	})
@@ -658,26 +680,13 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
-	raw := c.delivery.Raw
-	var messageID, directID string
-	var submission error
-	if c.delivery.Local {
-		submission = s.deliverLocal(ctx, c, raw)
-	} else {
-		if s.SESConfigSet != "" && c.relay.Mode != "direct" {
-			if stamped, err := mailmsg.StampSESConfigSet(raw, s.SESConfigSet); err == nil {
-				raw = stamped // else DeliverID refuses raw for the same reason
-			}
-		}
-		if c.relay.Mode == "direct" && (s.Feedback != nil || c.orgID != "") {
-			directID, submission = s.deliverDirect(ctx, c, raw)
-		} else {
-			messageID, submission = c.relay.DeliverID(c.from, c.delivery.Recipients, raw)
-		}
-	}
+	messageID, directID, submission := s.submitDelivery(ctx, c)
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
 	if result.Accepted && messageID != "" && s.Feedback != nil {
 		s.recordSESMessage(ctx, c, messageID)
+		// The relay's message ID owns acceptance accounting. Keep the
+		// delivery-ID binding, already registered, for the receiving cell.
+		directID = ""
 	}
 	if submission != nil && s.Logger != nil {
 		// Provider text can echo credentials or correspondence. Retain only a
@@ -727,23 +736,57 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	return result, submission
 }
 
-func (s NativeOutbound) deliverDirect(ctx context.Context, c nativeOutboundClaim, raw []byte) (string, error) {
-	refused := &textproto.Error{Code: 451, Msg: "direct delivery attribution or egress identity unavailable"}
-	if s.Feedback == nil || len(c.delivery.Recipients) != 1 || c.orgID != "" && (c.relay.SourceIP == "" || c.relay.FeedbackDomain == "") {
-		return "", refused
+func (s NativeOutbound) submitDelivery(ctx context.Context, c nativeOutboundClaim) (messageID, directID string, err error) {
+	raw := c.delivery.Raw
+	direct := !c.delivery.Local && c.relay.Mode == "direct"
+	if !c.delivery.Local && s.SESConfigSet != "" && !direct {
+		if stamped, err := mailmsg.StampSESConfigSet(raw, s.SESConfigSet); err == nil {
+			raw = stamped // else DeliverID refuses raw for the same reason
+		}
+	}
+	refused := &textproto.Error{Code: 451, Msg: "delivery attribution, signing key or egress identity unavailable"}
+	var signer mailmsg.FeedbackSigner
+	if c.cellFeedback {
+		signer = s.CellSigner
+	}
+	if c.cellFeedback || direct && (s.Feedback != nil || c.orgID != "") {
+		if direct && c.orgID != "" && (c.relay.SourceIP == "" || signer.Domain() == "" && c.relay.FeedbackDomain == "") {
+			return "", "", refused
+		}
+		directID, err = s.recordDirectAttempt(ctx, c)
+		if err != nil {
+			return "", "", refused
+		}
+		if !direct {
+			raw, err = c.relay.SignFeedback(c.from, raw, directID, c.system, signer)
+			if err != nil {
+				return "", directID, refused
+			}
+		}
+	}
+	switch {
+	case c.delivery.Local:
+		return "", directID, s.deliverLocal(ctx, c, raw)
+	case directID != "" && direct:
+		return "", directID, c.relay.DeliverDirect(c.from, c.delivery.Recipients, raw, directID, c.system, signer)
+	default:
+		messageID, err = c.relay.DeliverID(c.from, c.delivery.Recipients, raw)
+		return messageID, directID, err
+	}
+}
+
+func (s NativeOutbound) recordDirectAttempt(ctx context.Context, c nativeOutboundClaim) (string, error) {
+	if s.Feedback == nil || len(c.delivery.Recipients) != 1 {
+		return "", state.ErrDirectFeedback
 	}
 	key, err := cryptutil.LoadKey(s.keyPath())
 	if err != nil {
-		return "", refused
+		return "", err
 	}
 	id := mailmsg.DirectDeliveryID(key, c.source, c.id, c.sequence)
 	registration, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	err = s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
-	cancel()
-	if err != nil {
-		return "", refused
-	}
-	return id, c.relay.DeliverDirect(c.from, c.delivery.Recipients, raw, id)
+	defer cancel()
+	return id, s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
 }
 
 func (s NativeOutbound) reconcileOutboundFeedback(ctx context.Context, box *mailbox.Store, key []byte, id string) error {

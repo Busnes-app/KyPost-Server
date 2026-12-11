@@ -55,8 +55,8 @@ func TestHostedMXWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	var profile bytes.Buffer
-	if err := writeReceivingConfig(context.Background(), check, root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, "", hostedBindCodes, hostedAcceptCodes, false, func(context.Context) ([]string, error) {
-		return []string{"example.test"}, nil
+	if err := writeReceivingConfig(context.Background(), check, root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, "", hostedBindCodes, hostedAcceptCodes, false, func(context.Context) (receivingConfigReply, error) {
+		return receivingConfigReply{Destinations: []string{"example.test"}}, nil
 	}, &profile); err != nil {
 		t.Fatal(err)
 	}

@@ -30,9 +30,8 @@ type OutboundFeedback struct {
 }
 
 func (s *Store) PendingOutboundFeedback(ctx context.Context, id string) ([]OutboundFeedback, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT f.sequence,f.id,d.state,i.job FROM outbox_feedback f
- LEFT JOIN outbox_deliveries d ON d.job=f.job AND d.sequence=f.sequence
- LEFT JOIN outbox_independent i ON i.job=f.job WHERE f.job=? ORDER BY f.sequence LIMIT 101`, id)
+	rows, err := s.db.QueryContext(ctx, `SELECT f.sequence,f.id,d.state FROM outbox_feedback f
+ LEFT JOIN outbox_deliveries d ON d.job=f.job AND d.sequence=f.sequence WHERE f.job=? ORDER BY f.sequence LIMIT 101`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -40,11 +39,11 @@ func (s *Store) PendingOutboundFeedback(ctx context.Context, id string) ([]Outbo
 	var result []OutboundFeedback
 	for rows.Next() {
 		var f OutboundFeedback
-		var state, independent sql.NullString
-		if err := rows.Scan(&f.Sequence, &f.ID, &state, &independent); err != nil {
+		var state sql.NullString
+		if err := rows.Scan(&f.Sequence, &f.ID, &state); err != nil {
 			return nil, err
 		}
-		if f.Sequence < 0 || f.Sequence >= 100 || !directfeedback.ValidID(f.ID) || state.String != "accepted" || !independent.Valid || len(result) >= 100 {
+		if f.Sequence < 0 || f.Sequence >= 100 || !directfeedback.ValidID(f.ID) || state.String != "accepted" || len(result) >= 100 {
 			return nil, ErrOutbound
 		}
 		result = append(result, f)

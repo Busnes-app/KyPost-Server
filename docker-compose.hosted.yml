@@ -25,6 +25,8 @@ x-receiving: &receiving
     KYPOST_NATIVE_MAIL: "true"
     KYPOST_NATIVE_RECEIVING: "true"
     KYPOST_RECEIVING_RSPAMD: "true"
+    KYPOST_DIRECT_REPORTERS: ${KYPOST_DIRECT_REPORTERS:-}
+    KYPOST_FEEDBACK_DKIM_SELECTOR: ${KYPOST_FEEDBACK_DKIM_SELECTOR:-}
   volumes:
     - kypost_config:/kypost/config
     - kypost_private:/kypost/private

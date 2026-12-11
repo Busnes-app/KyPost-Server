@@ -20,6 +20,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // FingerprintSetting is the global meta key holding the shared-configuration record. It is
@@ -70,7 +71,7 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	// SES feedback and the install's send quota (either mode): one topic and one limit per
 	// install. Joining only when set leaves every existing record unchanged.
 	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,
-	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim}
+	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim, tenancy.FeedbackDKIMSelectorEnv: trim}
 
 // PerHost settings may differ between replicas: listeners, logging, resources, the local
 // model service, receiving concurrency, scratch and tools, the database URL itself, test and
@@ -178,6 +179,9 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		v := canon(getenv(name))
 		if name == config.ExternalCellRecipientsPerDay.Key && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
 			v = strconv.Itoa(config.ExternalCellRecipientsPerDay.Default)
+		}
+		if name == tenancy.FeedbackDKIMSelectorEnv && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
+			v = "@off"
 		}
 		if v != "" {
 			out[name] = sum(name, v)

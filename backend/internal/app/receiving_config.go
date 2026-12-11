@@ -20,6 +20,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
@@ -63,7 +64,7 @@ func runReceivingConfig(args []string, output io.Writer) (result error) {
 		return err
 	}
 	if remote != nil {
-		return writeReceivingConfig(ctx, executable, config.StateDir(), address.String(), host, args[2], args[3], ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, len(remote.Cells) != 0, remote.destinations, output)
+		return writeReceivingConfig(ctx, executable, config.StateDir(), address.String(), host, args[2], args[3], ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, len(remote.Cells) != 0, remote.config, output)
 	}
 	r, err := openReceivingRuntime(ctx, false)
 	if err != nil {
@@ -106,7 +107,7 @@ func checkReceivingHost(host string) error {
 // writeConfig renders the profile after the runtime's storage, TLS and fresh
 // domain checks. Every configured domain is a Maddy destination.
 func (r *receivingRuntime) writeConfig(ctx context.Context, executable, address, host, certPath, keyPath, spamArgs string, output io.Writer) error {
-	return writeReceivingConfig(ctx, executable, r.stateDir, address, host, certPath, keyPath, spamArgs, "", "", false, r.destinations, output)
+	return writeReceivingConfig(ctx, executable, r.stateDir, address, host, certPath, keyPath, spamArgs, "", "", false, r.receivingConfig, output)
 }
 
 // hostedMX is the hosted MX host's default for each limit the operator leaves unset (KyPost
@@ -149,7 +150,7 @@ func mxConcurrency(hosted bool) (int, int, error) {
 
 // writeReceivingConfig checks the local settings and TLS files, then renders the profile
 // around destinations' domains.
-func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, routed bool, destinations func(context.Context) ([]string, error), output io.Writer) error {
+func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, routed bool, loadConfig func(context.Context) (receivingConfigReply, error), output io.Writer) error {
 	// The hosted profile (an MX host, bindCodes set) serves every org in its cells.
 	hosted := bindCodes != ""
 	concurrency, ipConcurrency, err := mxConcurrency(hosted)
@@ -196,7 +197,7 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 	if !serverUsage {
 		return errors.New("receiving certificate must permit TLS server authentication")
 	}
-	domains, err := destinations(ctx)
+	profile, err := loadConfig(ctx)
 	if err != nil {
 		return err
 	}
@@ -236,13 +237,30 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
             code 10 reject 452 4.3.1 "Insufficient system storage"%s
         }
 `, executable, bindSource, bindCodes)
-	domainsArg := strings.Join(domains, " ")
+	domainsArg := strings.Join(profile.Destinations, " ")
 	destination, pipeline := "    destination "+domainsArg+" { deliver_to dummy }\n", ""
-	if routed {
+	if routed || profile.FeedbackDomain != "" {
 		// A destination check can replay earlier RCPTs; a delivery target sees only its own.
 		destination = "    destination " + domainsArg + " { deliver_to &kypost_bind }\n"
 		pipeline = "\nmsgpipeline kypost_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_data\n}\n" +
 			"\nmsgpipeline kypost_data {\n    check {\n" + bodyCheck + "    }\n    deliver_to dummy\n}\n"
+		if profile.FeedbackDomain != "" {
+			destination += "    destination " + profile.FeedbackDomain + " { deliver_to &kypost_feedback_bind }\n"
+			pipeline += "\nmsgpipeline kypost_feedback_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_feedback_data\n}\n"
+			pipeline += fmt.Sprintf(`
+msgpipeline kypost_feedback_data {
+    check {
+        command "%s" receiving feedback "{msg_id}" "{rcpts}" {
+            run_on body
+            code 1 reject 451 4.3.0 "Feedback temporarily unavailable"
+            code 4 reject 550 5.7.1 "Invalid or unauthorized delivery report"
+            code %d reject 552 5.3.4 "Feedback report exceeds 256 KiB"
+        }
+    }
+    deliver_to dummy
+}
+`, executable, receivingFeedbackTooLarge)
+		}
 		bindCheck, bodyCheck = "", ""
 	}
 	config := fmt.Sprintf(`hostname %s
@@ -276,6 +294,11 @@ smtp %s {%s
 %s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, concurrency, ipConcurrency, rate, ipRate, bindCheck, bodyCheck, destination, pipeline)
 	_, err = io.WriteString(output, config)
 	return err
+}
+
+func (r *receivingRuntime) receivingConfig(ctx context.Context) (receivingConfigReply, error) {
+	domains, err := r.destinations(ctx)
+	return receivingConfigReply{Destinations: domains, FeedbackDomain: r.feedbackDomain}, err
 }
 
 // destinations is every configured domain, after the fresh proof, fence and restore
@@ -315,7 +338,7 @@ func (r *receivingRuntime) destinations(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return destinations, nil
+	return slices.DeleteFunc(destinations, directfeedback.InNamespace), nil
 }
 
 func receivingTLSFile(path string, private bool) ([]byte, error) {

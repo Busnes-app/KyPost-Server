@@ -367,7 +367,7 @@ func (s *Server) sendNativeITIPJob(ctx context.Context, feature string, u users.
 		return refuse(http.StatusUnprocessableEntity, "bad_ics", "the invitation cannot be sent as mail")
 	}
 	job := mailbox.OutboundJob{From: from, Deliveries: []mailbox.OutboundDelivery{{Recipients: recipients, Raw: raw}}, Sent: sent,
-		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, ExpiresAt: expiresAt}
+		NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision, ExpiresAt: expiresAt, System: feature == "kypulse"}
 	if u.PGPKeyring != nil {
 		job.MaterialGeneration = u.PGPKeyring.MaterialGeneration
 	}

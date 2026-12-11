@@ -29,7 +29,9 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -51,9 +53,12 @@ type cellHost struct {
 	gate    atomic.Pointer[func()]
 }
 
-func newCellHost(t *testing.T, masked string) *cellHost {
+func newCellHost(t *testing.T, masked string, setup ...func(*receivingRuntime)) *cellHost {
 	t.Helper()
 	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	for _, configure := range setup {
+		configure(r)
+	}
 	setRelay(t, r, "example.test")
 	ctx := context.Background()
 	if _, err := r.life.AddNativeAlias(ctx, r.stateDir, created[0].ID, masked); err != nil {
@@ -110,7 +115,7 @@ func (c *cellHost) state(t *testing.T, gateway, id string) string {
 }
 
 // cellsHelper sets up this process as cell A's MX host, forwarding to cell B as well.
-func cellsHelper(t *testing.T) (a, b *cellHost, mxKey, mxPin string, remote func(key string)) {
+func cellsHelper(t *testing.T, setup ...func(*receivingRuntime)) (a, b *cellHost, mxKey, mxPin string, remote func(key string)) {
 	t.Helper()
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
 	setObjectStorageEnv(t)
@@ -121,7 +126,7 @@ func cellsHelper(t *testing.T) (a, b *cellHost, mxKey, mxPin string, remote func
 	previous := relayCellFor
 	relayCellFor = fixtureRelayCell
 	t.Cleanup(func() { relayCellFor = previous })
-	a, b = newCellHost(t, "calm.raven.ak7q2xm@example.test"), newCellHost(t, "quiet.otter.bk7q2xm@example.test")
+	a, b = newCellHost(t, "calm.raven.ak7q2xm@example.test", setup...), newCellHost(t, "quiet.otter.bk7q2xm@example.test")
 	keys := t.TempDir()
 	if err := os.Chmod(keys, 0o700); err != nil {
 		t.Fatal(err)
@@ -408,7 +413,11 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 	if hex.EncodeToString(hash[:]) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
 		t.Fatal("unqualified receiving binary")
 	}
-	a, b, _, _, _ := cellsHelper(t)
+	feedback := feedbackProvider(t)
+	a, b, _, _, _ := cellsHelper(t, func(r *receivingRuntime) {
+		r.feedbackDomain = testFeedbackDomain
+		r.hostedLookupTXT = feedback.dns
+	})
 	root := t.TempDir()
 	if err := os.Chmod(root, 0o700); err != nil {
 		t.Fatal(err)
@@ -534,6 +543,71 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 			t.Fatalf("%s: want one delivery after sender retries B, got %v", c.masked, got)
 		}
 	}
+
+	beforeA, beforeB := a.conns.Load(), b.conns.Load()
+	if err := smtp.Mail(""); err != nil {
+		t.Fatal(err)
+	}
+	for _, rcpt := range []string{"fbl@b.fb.krotrimail.com", "fbl@missing.fb.krotrimail.com", "unknown@" + testFeedbackDomain} {
+		if err := smtp.Rcpt(rcpt); !errors.As(err, &rejection) || rejection.Code < 500 {
+			t.Fatalf("reserved recipient %s: %v", rcpt, err)
+		}
+	}
+	if a.conns.Load() != beforeA+1 || b.conns.Load() != beforeB {
+		t.Fatal("foreign feedback domains passed the MX domain filter")
+	}
+	if err := smtp.Reset(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		kind, id, recipient, original string
+	}{
+		{state.SESComplaint, strings.Repeat("a", 48), "fbl@" + testFeedbackDomain, "arf@external.test"},
+		{state.SESHard, strings.Repeat("b", 48), "b+" + strings.Repeat("b", 48) + "@" + testFeedbackDomain, "dsn@external.test"},
+	} {
+		recordFeedbackFixture(t, a.r.state, a.created[0].ID, receivingOrgA, tc.id, tc.original)
+		raw := feedback.sign(tc.id, tc.kind, tc.original, "Report")
+		if err := sendFeedbackSMTP(smtp, tc.recipient, raw); err != nil {
+			t.Fatalf("signed %s report: %v", tc.kind, err)
+		}
+	}
+	got, err := a.r.state.Suppressions(context.Background(), a.created[0].ID, time.Now().Unix())
+	if err != nil || len(got) != 2 || b.conns.Load() != beforeB {
+		t.Fatalf("feedback not processed in its own cell: %v %v, peer calls=%d", got, err, b.conns.Load()-beforeB)
+	}
+	raw := feedback.sign(strings.Repeat("c", 48), state.SESComplaint, "", strings.Repeat("fixture\r\n", directfeedback.MaxReport/8))
+	err = sendFeedbackSMTP(smtp, "fbl@"+testFeedbackDomain, raw)
+	if !errors.As(err, &rejection) || rejection.Code != 552 {
+		t.Fatalf("oversized SMTP report did not get 552: %v", err)
+	}
+	logged, err := os.ReadFile(log.Name())
+	if err != nil || !bytes.Contains(logged, []byte(`"exit_code":15`)) || !bytes.Contains(logged, []byte(`"smtp_msg":"Feedback report exceeds 256 KiB"`)) {
+		t.Fatalf("oversized SMTP report produced no MX log signal: %v", err)
+	}
+	for _, c := range []*cellHost{a, b} {
+		pass(t, c.r, "import")
+		if got := inbox(t, c.r, c.created[0]); len(got) != 1 {
+			t.Fatal("feedback went to a mailbox", got)
+		}
+	}
+}
+
+func sendFeedbackSMTP(s *smtp.Client, recipient string, raw []byte) error {
+	if err := s.Mail(""); err != nil {
+		return err
+	}
+	if err := s.Rcpt(recipient); err != nil {
+		return err
+	}
+	w, err := s.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(raw); err != nil {
+		return err
+	}
+	return w.Close()
 }
 
 // An extended 2-character region code (7-prefixed) routes to its cell with the 6 random

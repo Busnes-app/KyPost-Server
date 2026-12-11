@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 )
 
@@ -244,6 +245,10 @@ func (r *receivingRuntime) answer(conn net.Conn, protocol int) {
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	if args[0] == "feedback" && length > directfeedback.MaxReport {
+		code = byte(receivingExit(oversizedFeedback(r.gatewayID(), args[1])))
+		return
+	}
 	body, ok := readReceivingBody(in, args[0], length)
 	if !ok {
 		return // a short, long or misdeclared message is never committed
@@ -292,7 +297,7 @@ func parseReceivingRequest(line []byte, protocol int, limit time.Time) (args []s
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || req.V != receivingRemoteProtocol || req.BudgetMS < 1 || req.BudgetMS > 30_000 || len(req.Args) == 0 ||
-		(req.Args[0] != "bind" && req.Args[0] != "accept" && (req.Args[0] != "config" || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) < 2 || len(req.Args) > 3)) {
+		(req.Args[0] != "bind" && req.Args[0] != "accept" && req.Args[0] != "feedback" && (req.Args[0] != "config" || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) < 2 || len(req.Args) > 3)) {
 		return nil, time.Time{}, 0, false
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -308,7 +313,7 @@ func parseReceivingRequest(line []byte, protocol int, limit time.Time) (args []s
 // readReceivingBody reads exactly the declared message and then requires EOF:
 // accept declares 1 to MessageBytes bytes, bind none.
 func readReceivingBody(in io.Reader, command string, length int64) ([]byte, bool) {
-	if command == "accept" && (length < 1 || length > receivingLimits.MessageBytes) || command == "bind" && length != 0 {
+	if (command == "accept" || command == "feedback") && (length < 1 || length > receivingLimits.MessageBytes) || command == "bind" && length != 0 {
 		return nil, false
 	}
 	body := make([]byte, length)
