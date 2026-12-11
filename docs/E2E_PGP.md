@@ -1017,6 +1017,15 @@ Self-hosted installs keep everything above unchanged.
   `/setup/encryption` is a retry-only screen that finishes the v6 write under the normal step-up.
 - **Reload.** `/api/auth/me` carries `keyring` (issuer, org, user, client) for hosted members only; the browser
   opens `wrapped` with the cached key and makes no call to KyIdentity.
+- **Native Android sign-in (Wave 3).** `POST /api/auth/native/oidc/start` and `POST /api/auth/native/oidc/exchange`
+  run the same X-Wing `#kh=` handoff over a verified `https://` App Link (`/auth/android/callback`, with a fail-closed
+  fallback page and `/.well-known/assetlinks.json` from `KY_ANDROID_ASSETLINKS_JSON`). Exchange mints a paired
+  `X-Kypost-Device-Id` / `X-Kypost-Device-Secret` credential (30-day idle renewed on use / 90-day hard cap, linked to
+  `sso_sid`/`sso_subject`) plus a narrow 5-minute `Authorization: Bearer kyp_setup_…` setup token accepted only on
+  `POST /api/auth/sso/keyring-binding`, `POST /api/pgp/identity/client`, and `POST /api/pgp/identity/pqc` (under the
+  same two-stage insert-only `delivered` allowance, failing closed with `403 step_up_required` without step-up
+  fallback). Back-channel logout and SSO configuration changes revoke native SSO devices and record 100-day tombstones
+  (`revoked_native_devices`) so verified requests receive `401 device_revoked` vs `401 session_expired`.
 
 ### Cold start
 

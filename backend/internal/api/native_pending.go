@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
@@ -479,6 +480,14 @@ func (s *Server) revokePendingDevice(userID, secretHash string) error {
 	for _, d := range devices {
 		if subtle.ConstantTimeCompare([]byte(d.SecretHash), []byte(secretHash)) != 1 {
 			continue
+		}
+		if d.SSOIssuer != "" {
+			if d.UserID == "" {
+				d.UserID = userID
+			}
+			if err := s.recordRevokedNativeDevice(context.Background(), d); err != nil {
+				return err
+			}
 		}
 		removed, err := store.RemoveNativeDevice(d.DeviceID)
 		if err != nil {

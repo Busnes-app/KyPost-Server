@@ -42,6 +42,7 @@ var tableClass = map[string]map[string]string{
 		// The replica tables (#677).
 		"sessions": derived, "session_revocations": derived, "auth_challenges": derived, "import_jobs": derived,
 		"security_windows": platform, "spent_challenges": platform, "replay_ids": platform, "replica_instances": platform,
+		"sso_native_flows": platform, "revoked_native_devices": derived,
 	},
 	"mailbox": {
 		"identity": derived, "namespace": derived, "reference_generation": derived, "folders": derived,

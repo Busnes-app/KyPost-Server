@@ -1,11 +1,14 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -53,7 +56,39 @@ func (s *Server) deviceLockoutKey(r *http.Request) string {
 // Negative so it can never read as a lockout cooldown — every caller tests
 // retryAfter > 0 for that — and so writeDeviceAuthFailure can answer
 // writeKDFBusy's 503, which is what every other shed path in this package does.
-const retryAfterKDFBusy = -1 * time.Second
+const (
+	retryAfterKDFBusy        = -1 * time.Second
+	retryAfterDeviceRevoked  = -2 * time.Second
+	retryAfterSessionExpired = -3 * time.Second
+)
+
+// checkRevokedNativeDevice consults the 100-day revocation tombstones in root state.db
+// and emits retryAfterDeviceRevoked ONLY after constant-time secret verification succeeds
+// (preventing device-ID enumeration). A database fault returns retryAfterKDFBusy (503).
+func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceSecret string, strike lockoutReservation) time.Duration {
+	flowStore := s.nativeFlowStore()
+	if flowStore == nil {
+		return 0
+	}
+	tomb, ok, err := flowStore.GetRevokedNativeDevice(ctx, deviceID, time.Now().UTC())
+	if err != nil {
+		s.deviceLockout.cancelAttempt(strike)
+		return retryAfterKDFBusy
+	}
+	if !ok {
+		return 0
+	}
+	okSecret, err := users.VerifyDeviceSecret(ctx, tomb.SecretHash, deviceSecret)
+	if err != nil {
+		s.deviceLockout.cancelAttempt(strike)
+		return retryAfterKDFBusy
+	}
+	if !okSecret {
+		return 0
+	}
+	s.deviceLockout.cancelAttempt(strike)
+	return retryAfterDeviceRevoked
+}
 
 // deviceAuthFromRequest resolves and authenticates the paired device calling
 // r: it extracts deviceId/deviceSecret from headers, finds which user owns
@@ -100,15 +135,26 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	}
 	ownerID, okOwner := s.lookupUserByDevice(deviceID)
 	if !okOwner {
-		return "", state.NativeDevice{}, 0, false, 0
+		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
 	}
 	store, err := s.userStore(ownerID)
 	if err != nil {
-		return "", state.NativeDevice{}, 0, false, 0
+		if errors.Is(err, sso.ErrNativeRestoreHold) {
+			return "", state.NativeDevice{}, 0, false, 0
+		}
+		if errors.Is(err, users.ErrNotFound) {
+			return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		}
+		s.deviceLockout.cancelAttempt(strike)
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
-	dev, okDev := store.GetNativeDevice(deviceID)
+	dev, okDev, err := store.GetNativeDeviceStrict(deviceID)
+	if err != nil {
+		s.deviceLockout.cancelAttempt(strike)
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	}
 	if !okDev {
-		return "", state.NativeDevice{}, 0, false, 0
+		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
 	}
 	// An untagged (pre-HashDeviceSecret) device secret still costs a derivation
 	// (see users.verifyHash), so this can shed. An error means the secret was never COMPARED —
@@ -136,6 +182,10 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	// telling its user to re-pair.
 	// Multi mode refuses an account with no org like a deactivated one (tenancy K5).
 	u, err := s.users.Get(ownerID)
+	if err != nil && !errors.Is(err, users.ErrNotFound) {
+		s.deviceLockout.cancelAttempt(strike)
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	}
 	served := true
 	if err == nil {
 		var orgErr error
@@ -147,6 +197,9 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	}
 	if err != nil || !u.Active || s.multiTenant() && u.OrgID == "" || !served {
 		s.deviceLockout.cancelAttempt(strike)
+		if dev.SSOIssuer != "" {
+			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+		}
 		return "", state.NativeDevice{}, 0, false, 0
 	}
 	// MustChangePassword confines a SESSION to the password-change and logout
@@ -167,6 +220,27 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if u.MustChangePassword {
 		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, 0
+	}
+	// Native SSO keyring devices enforce 30-day idle / 90-day hard lifetimes and renew
+	// their idle deadline conditionally at most once every 5 minutes. Legacy paired devices
+	// (SSOIssuer == "") keep their non-expiring lifetime.
+	if dev.SSOIssuer != "" {
+		now := time.Now().UTC()
+		nowUnix := now.Unix()
+		if (dev.ExpiresAt > 0 && nowUnix >= dev.ExpiresAt) || (dev.HardExpiresAt > 0 && nowUnix >= dev.HardExpiresAt) {
+			s.deviceLockout.cancelAttempt(strike)
+			return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
+		}
+		if dev.ExpiresAt > 0 && dev.HardExpiresAt > 0 {
+			nextExp := min(now.Add(state.NativeDeviceIdleTTL).Unix(), dev.HardExpiresAt)
+			if nextExp > dev.ExpiresAt && (nextExp-dev.ExpiresAt >= int64(state.NativeDeviceRenewInterval/time.Second) || nextExp == dev.HardExpiresAt) {
+				if _, rerr := store.RenewNativeDeviceExpiry(r.Context(), dev.DeviceID, dev.SecretHash, dev.ExpiresAt, dev.HardExpiresAt, nextExp); rerr != nil {
+					s.logger.Warn("failed to renew native device expiry", "device_id", dev.DeviceID, "error", rerr.Error())
+				} else {
+					dev.ExpiresAt = nextExp
+				}
+			}
+		}
 	}
 	s.deviceLockout.cancelAttempt(strike)
 	return ownerID, dev, u.NativeSendEpoch, true, 0
@@ -210,6 +284,14 @@ func (s *Server) meterDeviceWrite(w http.ResponseWriter, r *http.Request, userID
 func writeDeviceAuthFailure(w http.ResponseWriter, retryAfter time.Duration) {
 	if retryAfter == retryAfterKDFBusy {
 		writeKDFBusy(w)
+		return
+	}
+	if retryAfter == retryAfterDeviceRevoked {
+		writeNativeError(w, http.StatusUnauthorized, "device_revoked")
+		return
+	}
+	if retryAfter == retryAfterSessionExpired {
+		writeNativeError(w, http.StatusUnauthorized, "session_expired")
 		return
 	}
 	if retryAfter > 0 {

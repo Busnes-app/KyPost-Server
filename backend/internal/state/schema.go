@@ -155,7 +155,15 @@ CREATE TABLE IF NOT EXISTS native_devices (
 	-- WebPush (RFC 8291) subscription keys, UnifiedPush only. Same story as the
 	-- enrollment columns above: additiveColumns is the path that matters.
 	p256dh    TEXT NOT NULL DEFAULT '',
-	auth      TEXT NOT NULL DEFAULT ''
+	auth      TEXT NOT NULL DEFAULT '',
+	-- Native Android SSO keyring device metadata (Wave 3). Empty/0 for legacy paired devices.
+	sso_issuer      TEXT NOT NULL DEFAULT '',
+	sso_client_id   TEXT NOT NULL DEFAULT '',
+	sso_subject     TEXT NOT NULL DEFAULT '',
+	sso_sid         TEXT NOT NULL DEFAULT '',
+	sso_issued_at   INTEGER NOT NULL DEFAULT 0,
+	expires_at      INTEGER NOT NULL DEFAULT 0,
+	hard_expires_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 
@@ -398,6 +406,35 @@ CREATE TABLE IF NOT EXISTS replica_instances (
 	role        TEXT NOT NULL,
 	started_at  INTEGER NOT NULL
 );
+-- Pending unauthenticated native Android OIDC + keyring_pk flows (18 min TTL, root state.db).
+-- Stores only SHA-256(keyring_pk); prefix columns enforce hierarchical quotas and fair eviction.
+CREATE TABLE IF NOT EXISTS sso_native_flows (
+	state           TEXT PRIMARY KEY,
+	nonce           TEXT NOT NULL,
+	code_challenge  TEXT NOT NULL,
+	keyring_pk_hash TEXT NOT NULL,
+	redirect_uri    TEXT NOT NULL,
+	prefix_leaf     TEXT NOT NULL,
+	prefix_mid      TEXT NOT NULL,
+	prefix_agg      TEXT NOT NULL,
+	created_at      INTEGER NOT NULL,
+	expires_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sso_native_flows_leaf ON sso_native_flows(prefix_leaf);
+CREATE INDEX IF NOT EXISTS sso_native_flows_mid ON sso_native_flows(prefix_mid);
+CREATE INDEX IF NOT EXISTS sso_native_flows_agg ON sso_native_flows(prefix_agg);
+CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
+-- 100-day revocation tombstones for revoked native SSO devices (root state.db), keeping
+-- per-user native_devices live-only while allowing verified secret checks to return device_revoked.
+CREATE TABLE IF NOT EXISTS revoked_native_devices (
+	device_id   TEXT PRIMARY KEY,
+	user_id     TEXT NOT NULL,
+	secret_hash TEXT NOT NULL,
+	revoked_at  INTEGER NOT NULL,
+	expires_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
+CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
 ` + sqliteExternalCellSchema + directFeedbackSchema
 
 func openDB(path, existingSource string) (*sql.DB, error) {
@@ -505,6 +542,13 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	// receiving the unencrypted payload its client build can read.
 	{"native_devices", "p256dh", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "auth", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_issuer", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_client_id", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_subject", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_sid", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_issued_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"native_devices", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"native_devices", "hard_expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	// A notification queued before recipients were recorded decodes as "",
 	// addressed to every device, which is what the queue meant at the time.
 	{"pull_notifications", "device_ids", "TEXT NOT NULL DEFAULT ''"},

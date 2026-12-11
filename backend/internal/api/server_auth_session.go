@@ -115,6 +115,10 @@ type Session struct {
 	InitialKeyUntil time.Time `json:",omitzero"`
 	InitialKeyFP    string    `json:",omitempty"`
 	InitialKeyRev   uint64    `json:",omitempty"`
+	// NativeSetupOnly marks a 5-minute narrow native Android setup token (kyp_setup_...)
+	// accepted ONLY on POST /api/auth/sso/keyring-binding, POST /api/pgp/identity/client,
+	// and POST /api/pgp/identity/pqc via withNativeSetupAuth; rejected by currentUser and sessionOf.
+	NativeSetupOnly bool `json:",omitempty"`
 }
 
 const (
@@ -1155,6 +1159,14 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !ok {
+			if errors.Is(err, errMailDeviceRevoked) {
+				writeNativeError(w, http.StatusUnauthorized, "device_revoked")
+				return
+			}
+			if errors.Is(err, errMailSessionExpired) {
+				writeNativeError(w, http.StatusUnauthorized, "session_expired")
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -1237,6 +1249,14 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many failed attempts, try again later"})
 				return
 			}
+			if errors.Is(err, errMailDeviceRevoked) {
+				writeNativeError(w, http.StatusUnauthorized, "device_revoked")
+				return
+			}
+			if errors.Is(err, errMailSessionExpired) {
+				writeNativeError(w, http.StatusUnauthorized, "session_expired")
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -1315,7 +1335,7 @@ func authContextFromContext(ctx context.Context) (AuthContext, bool) {
 // it rather than only at next login.
 func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	cookie, err := r.Cookie("kypost_session")
-	if err != nil {
+	if err != nil || strings.HasPrefix(cookie.Value, nativeSetupTokenPrefix) {
 		return AuthContext{}, false, nil
 	}
 
@@ -1326,7 +1346,7 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	if err != nil {
 		return AuthContext{}, false, err
 	}
-	if !ok {
+	if !ok || sess.NativeSetupOnly {
 		return AuthContext{}, false, nil
 	}
 	// An export-only session is unauthenticated outside the export routes; it is kept, so

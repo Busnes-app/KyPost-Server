@@ -9,6 +9,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
@@ -78,13 +79,14 @@ func withActionDigestLimit(limit int64, next http.HandlerFunc) http.HandlerFunc 
 }
 
 // sessionOf returns the live session behind the request's cookie and its token.
+// Narrow native setup tokens (kyp_setup_ / NativeSetupOnly) are never admitted as cookies.
 func (s *Server) sessionOf(r *http.Request) (Session, string, bool) {
 	c, err := r.Cookie("kypost_session")
-	if err != nil || c.Value == "" {
+	if err != nil || c.Value == "" || strings.HasPrefix(c.Value, nativeSetupTokenPrefix) {
 		return Session{}, "", false
 	}
 	sess, ok, err := s.lookupSession(r.Context(), c.Value)
-	return sess, c.Value, ok && err == nil
+	return sess, c.Value, ok && err == nil && !sess.NativeSetupOnly
 }
 
 // confirmActor is the step-up a sensitive action takes: a fresh action-bound

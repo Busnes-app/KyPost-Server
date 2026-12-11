@@ -1,0 +1,794 @@
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+)
+
+// Native Android keyring sign-in (Wave 3, spec §2.3 & §5; hosted multi-tenant only).
+//
+// Flow:
+//  1. POST /api/auth/native/oidc/start validates keyring_pk + S256 code_challenge, stores
+//     only SHA-256(keyring_pk) under hierarchical prefix quotas & fair eviction (18 min TTL),
+//     and returns {authorize_url, state}.
+//  2. Android signs in at KyIdentity via Custom Tabs and receives the verified https://
+//     App Link at /auth/android/callback (this server's own GET is the fail-closed fallback).
+//  3. POST /api/auth/native/oidc/exchange atomically consumes the flow, verifies PKCE S256
+//     and SHA-256(keyring_pk), exchanges the code at KyIdentity, enforces directory/org/logout
+//     fences, refuses export_only and admin/staff accounts, and mints:
+//       - a durable paired NativeDevice (X-Kypost-Device-Id / X-Kypost-Device-Secret, 30 d
+//         idle renewed on use / 90 d hard cap, linked to sso_issuer/client_id/sub/sid/iat), AND
+//       - a narrow 5-minute setup token (Authorization: Bearer kyp_setup_..., NativeSetupOnly)
+//         accepted ONLY on POST /api/auth/sso/keyring-binding, POST /api/pgp/identity/client,
+//         and POST /api/pgp/identity/pqc (under the insert-only two-stage allowance).
+
+const (
+	nativeCallbackPath     = "/auth/android/callback"
+	nativeSetupTokenPrefix = "kyp_setup_"
+	nativeSetupTokenTTL    = 5 * time.Minute
+
+	// Per-prefix rate limits (spec §2.3 step 3 & §5): 20/min per IPv4 /32 or IPv6 /64 on
+	// start and exchange; 10/min per credential on POST /api/auth/sso/keyring-binding.
+	nativeOIDCRateBurst        = 20
+	nativeOIDCRateRefillPerSec = 20.0 / 60.0
+	keyringBindingRateBurst    = 10
+	keyringBindingRefillPerSec = 10.0 / 60.0
+
+	maxNativeStartBytes    = 8 << 10
+	maxNativeExchangeBytes = 24 << 10
+)
+
+const nativeCallbackScript = `history.replaceState(null,'',location.pathname);`
+
+var nativeCallbackCSP = func() string {
+	sum := sha256.Sum256([]byte(nativeCallbackScript))
+	return "default-src 'none'; script-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) +
+		"'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}()
+
+type nativeSetupTokenKey struct{}
+
+func nativeSetupTokenFromContext(r *http.Request) (string, bool) {
+	tok, ok := r.Context().Value(nativeSetupTokenKey{}).(string)
+	return tok, ok && tok != ""
+}
+
+func isNativeSetupRequest(r *http.Request) bool {
+	_, ok := nativeSetupTokenFromContext(r)
+	return ok
+}
+
+func (s *Server) nativeFlowStore() *state.Store {
+	if s.shared != nil {
+		return s.shared
+	}
+	return s.globalStore
+}
+
+func (s *Server) nativeRedirectURI() string {
+	base := strings.TrimRight(strings.TrimSpace(s.serverBaseURL), "/")
+	if base == "" {
+		return ""
+	}
+	u, err := url.Parse(base)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return ""
+	}
+	return base + nativeCallbackPath
+}
+
+func isJSONContentType(r *http.Request) bool {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	return err == nil && strings.EqualFold(mediaType, "application/json")
+}
+
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
+func validPKCEChallenge(chal string) bool {
+	if len(chal) != 43 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(chal)
+	return err == nil && len(raw) == 32 && base64.RawURLEncoding.EncodeToString(raw) == chal
+}
+
+func validPKCEVerifier(v string) bool {
+	if len(v) < 43 || len(v) > 128 {
+		return false
+	}
+	for i := range len(v) {
+		c := v[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') {
+			return false
+		}
+	}
+	return true
+}
+
+func pkceS256(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func sha256Hex(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func writeNativeError(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, map[string]any{"error": code, "code": code})
+}
+
+func writeRetryAfterRateLimit(w http.ResponseWriter, wait time.Duration) {
+	sec := max(int(wait.Seconds())+1, 1)
+	w.Header().Set("Retry-After", strconv.Itoa(sec))
+	writeNativeError(w, http.StatusTooManyRequests, "too_many_requests")
+}
+
+func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
+	if s.androidAssetLinks == "" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(s.androidAssetLinks))
+}
+
+// handleNativeAndroidCallback is the fail-closed fallback when Android App Link
+// verification did not intercept https://<host>/auth/android/callback. Hosted only;
+// runs purely in memory so it still clears #kh= during a DB outage.
+func (s *Server) handleNativeAndroidCallback(w http.ResponseWriter, r *http.Request) {
+	if !s.multiTenant() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", nativeCallbackCSP)
+	appName := html.EscapeString(brand.Name())
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w,
+		`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>%s</title></head><body><p>Return to %s and try signing in again.</p><script>%s</script></body></html>`,
+		appName, appName, nativeCallbackScript)
+}
+
+func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
+	if !s.multiTenant() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if !isJSONContentType(r) {
+		writeNativeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+		return
+	}
+	leaf, mid, agg := state.NativePrefixHierarchy(clientIP(r))
+	if s.nativeStartLimiter != nil {
+		if ok, wait := s.nativeStartLimiter.allow(leaf); !ok {
+			writeRetryAfterRateLimit(w, wait)
+			return
+		}
+	}
+	var req struct {
+		KeyringPK           string `json:"keyring_pk"`
+		CodeChallenge       string `json:"code_challenge"`
+		CodeChallengeMethod string `json:"code_challenge_method"`
+	}
+	if err := decodeStrictJSON(w, r, maxNativeStartBytes, &req); err != nil {
+		writeNativeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil ||
+		req.CodeChallengeMethod != "S256" ||
+		!validPKCEChallenge(req.CodeChallenge) {
+		writeNativeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	settings := s.ssoStore.Load()
+	if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" {
+		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
+		return
+	}
+	redirectURI := s.nativeRedirectURI()
+	if redirectURI == "" {
+		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
+		return
+	}
+	flowStore := s.nativeFlowStore()
+	if flowStore == nil {
+		writeUnavailable(w)
+		return
+	}
+	provider, err := sso.NewProvider(r.Context(), settings, redirectURI)
+	if err != nil {
+		s.logger.Error("native SSO discovery failed", "error", err.Error())
+		writeNativeError(w, http.StatusBadGateway, "discovery_failed")
+		return
+	}
+	stateTok, err := sso.RandomToken(32)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	nonce, err := sso.RandomToken(32)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	now := time.Now().UTC()
+	flow := state.NativeFlow{
+		State:         stateTok,
+		Nonce:         nonce,
+		CodeChallenge: req.CodeChallenge,
+		KeyringPKHash: sha256Hex(req.KeyringPK),
+		RedirectURI:   redirectURI,
+		PrefixLeaf:    leaf,
+		PrefixMid:     mid,
+		PrefixAgg:     agg,
+		CreatedAt:     now.Unix(),
+		ExpiresAt:     now.Add(state.NativeFlowTTL).Unix(),
+	}
+	if err := flowStore.CreateNativeFlow(r.Context(), flow, now); err != nil {
+		if errors.Is(err, state.ErrNativeFlowQuota) {
+			writeRetryAfterRateLimit(w, 60*time.Second)
+			return
+		}
+		s.logger.Error("failed to store native SSO flow", "error", err.Error())
+		writeUnavailable(w)
+		return
+	}
+	rawURL := provider.AuthCodeURL(stateTok, nonce, req.CodeChallenge, false)
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	q := u.Query()
+	q.Set(keyringhandoff.Param, req.KeyringPK)
+	u.RawQuery = q.Encode()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authorize_url": u.String(),
+		"state":         stateTok,
+	})
+}
+
+func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request) {
+	if !s.multiTenant() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if !isJSONContentType(r) {
+		writeNativeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+		return
+	}
+	leaf, _, _ := state.NativePrefixHierarchy(clientIP(r))
+	if s.nativeExchangeLimiter != nil {
+		if ok, wait := s.nativeExchangeLimiter.allow(leaf); !ok {
+			writeRetryAfterRateLimit(w, wait)
+			return
+		}
+	}
+	var req struct {
+		Code         string `json:"code"`
+		State        string `json:"state"`
+		CodeVerifier string `json:"code_verifier"`
+		KeyringPK    string `json:"keyring_pk"`
+		DeviceName   string `json:"device_name,omitempty"`
+		AppVersion   string `json:"app_version,omitempty"`
+	}
+	if err := decodeStrictJSON(w, r, maxNativeExchangeBytes, &req); err != nil {
+		writeNativeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	req.Code = strings.TrimSpace(req.Code)
+	req.State = strings.TrimSpace(req.State)
+	req.DeviceName = strings.TrimSpace(req.DeviceName)
+	req.AppVersion = strings.TrimSpace(req.AppVersion)
+	if req.Code == "" || len(req.Code) > 2048 ||
+		len(req.State) != 64 ||
+		!validPKCEVerifier(req.CodeVerifier) ||
+		keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil ||
+		len(req.DeviceName) > maxDeviceTextLen ||
+		len(req.AppVersion) > maxDeviceTextLen {
+		writeNativeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+
+	settings := s.ssoStore.Load()
+	if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" {
+		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
+		return
+	}
+	epoch, err := s.currentSSOEpoch(r.Context())
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	flowStore := s.nativeFlowStore()
+	if flowStore == nil {
+		writeUnavailable(w)
+		return
+	}
+	now := time.Now().UTC()
+	flow, err := flowStore.ConsumeNativeFlow(r.Context(), req.State, now)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeNativeError(w, http.StatusNotFound, "flow_not_found")
+		return
+	}
+	if err != nil {
+		s.logger.Error("failed to consume native SSO flow", "error", err.Error())
+		writeUnavailable(w)
+		return
+	}
+	// Verify PKCE S256 and keyring_pk_hash in constant time after atomic consume so a
+	// failed attempt burns the flow and cannot be retried or probed.
+	gotChal := pkceS256(req.CodeVerifier)
+	gotPKHash := sha256Hex(req.KeyringPK)
+	if subtle.ConstantTimeCompare([]byte(gotChal), []byte(flow.CodeChallenge)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(gotPKHash), []byte(flow.KeyringPKHash)) != 1 {
+		writeNativeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	provider, err := sso.NewProvider(r.Context(), settings, flow.RedirectURI)
+	if err != nil {
+		s.logger.Error("native SSO discovery failed on exchange", "error", err.Error())
+		writeNativeError(w, http.StatusBadGateway, "discovery_failed")
+		return
+	}
+	claims, err := provider.Exchange(r.Context(), req.Code, req.CodeVerifier, flow.Nonce)
+	if err != nil {
+		if errors.Is(err, sso.ErrCodeExpired) {
+			writeNativeError(w, http.StatusBadRequest, "code_expired")
+			return
+		}
+		s.logger.Error("native SSO exchange failed", "error", err.Error())
+		writeNativeError(w, http.StatusBadGateway, "invalid_claims")
+		return
+	}
+	org, exportOnly, err := tokenOrg(claims)
+	if err != nil {
+		writeNativeError(w, http.StatusBadGateway, "invalid_claims")
+		return
+	}
+	if exportOnly {
+		writeNativeError(w, http.StatusForbidden, "export_only_refused")
+		return
+	}
+	present, delivered, ok := claims.KeyringDelivery(org)
+	if !ok {
+		writeNativeError(w, http.StatusBadGateway, "invalid_claims")
+		return
+	}
+
+	// Hold the directory lock across directory fence, user resolution, logout fence, and
+	// credential minting so offboarding or logout lands wholly before or wholly after.
+	releaseDir, err := s.ssoLifecycle.LockDirectory()
+	if err != nil {
+		s.logger.Error("native SSO lifecycle lock failed", "error", err.Error())
+		writeUnavailable(w)
+		return
+	}
+	defer releaseDir()
+
+	directory, known, err := s.ssoLifecycle.Directory(settings.IssuerURL, claims.Sub)
+	if err != nil {
+		s.logger.Error("native SSO directory read failed", "error", err.Error())
+		writeUnavailable(w)
+		return
+	}
+	if known && !directory.Active {
+		writeNativeError(w, http.StatusForbidden, "account_disabled")
+		return
+	}
+	if known && claims.IssuedAt < directory.RevokedBefore {
+		writeNativeError(w, http.StatusForbidden, "session_revoked")
+		return
+	}
+
+	user, err := s.resolveSSOUser(w, settings, claims, false)
+	if err != nil {
+		return // resolveSSOUser wrote the response
+	}
+	if !user.Active {
+		writeNativeError(w, http.StatusForbidden, "account_disabled")
+		return
+	}
+	appAdmin := s.ssoAppAdmin(claims, settings, org)
+	if appAdmin || user.Role == users.RoleAdmin || (s.staffOrg != "" && org == s.staffOrg) {
+		writeNativeError(w, http.StatusForbidden, "admin_refused")
+		return
+	}
+
+	identity := sso.SessionIdentity{
+		Issuer:    claims.Issuer,
+		ClientID:  settings.ClientID,
+		Subject:   claims.Sub,
+		SessionID: claims.SessionID,
+		IssuedAt:  time.Unix(claims.IssuedAt, 0),
+	}
+	loggedOut, err := s.ssoLifecycle.LoggedOut(identity)
+	if err != nil {
+		s.logger.Error("native SSO logout fence read failed", "error", err.Error())
+		writeUnavailable(w)
+		return
+	}
+	if loggedOut {
+		writeNativeError(w, http.StatusForbidden, "session_revoked")
+		return
+	}
+	curEpoch, err := s.currentSSOEpoch(r.Context())
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if curEpoch != epoch {
+		writeNativeError(w, http.StatusForbidden, "session_revoked")
+		return
+	}
+
+	deviceID, err := fsutil.NewUUIDv4()
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	deviceSecret, err := randomToken(24)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	secretHash := users.HashDeviceSecret(deviceSecret)
+	setupRand, err := sso.RandomToken(24)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	setupToken := nativeSetupTokenPrefix + setupRand
+
+	mintNow := time.Now().UTC()
+	expiresAt := mintNow.Add(state.NativeDeviceIdleTTL)
+	hardExpiresAt := mintNow.Add(state.NativeDeviceHardTTL)
+	setupExpiresAt := mintNow.Add(nativeSetupTokenTTL)
+
+	// Mint the narrow 5-minute setup session FIRST (takes sessMu and checks SSOEpoch
+	// fence), then release sessMu before taking pairingMu to persist the paired device.
+	// This respects the strict Server lock order (sessMu < pairingMu < userMu).
+	binding := &keyringhandoff.Binding{
+		HandoffExpected: present,
+		Issuer:          claims.Issuer,
+		OrgID:           org,
+		UserID:          claims.Sub,
+		ClientID:        settings.ClientID,
+		RedirectURI:     flow.RedirectURI,
+		Code:            req.Code,
+		Nonce:           flow.Nonce,
+		KeyringPK:       req.KeyringPK,
+	}
+	setupSess := Session{
+		UserID:           user.ID,
+		IssuedAt:         mintNow,
+		ExpiresAt:        setupExpiresAt,
+		SSO:              identity,
+		SSOAppAdmin:      false,
+		SSOKySignOn:      claims.KySignOn(),
+		SSOEpoch:         epoch,
+		NativeSetupOnly:  true,
+		KeyringBinding:   binding,
+		KeyringBindingAt: mintNow,
+		KeyringDelivered: present && delivered,
+	}
+	if err := s.mintNativeSetupSession(r.Context(), setupToken, setupSess); err != nil {
+		writeNativeError(w, http.StatusForbidden, "session_revoked")
+		return
+	}
+
+	dev := state.NativeDevice{
+		DeviceID:      deviceID,
+		Platform:      "android",
+		DeviceName:    req.DeviceName,
+		AppVersion:    req.AppVersion,
+		UserAgent:     r.UserAgent(),
+		UserID:        user.ID,
+		Transport:     "fcm",
+		SecretHash:    secretHash,
+		SSOIssuer:     claims.Issuer,
+		SSOClientID:   settings.ClientID,
+		SSOSubject:    claims.Sub,
+		SSOSID:        claims.SessionID,
+		SSOIssuedAt:   claims.IssuedAt,
+		ExpiresAt:     expiresAt.Unix(),
+		HardExpiresAt: hardExpiresAt.Unix(),
+	}
+	if err := s.persistNativeSSODevice(r.Context(), user.ID, dev); err != nil {
+		_ = s.dropSession(r.Context(), setupToken)
+		if errors.Is(err, state.ErrRegistrationLimit) {
+			writeNativeError(w, http.StatusConflict, "device_limit_reached")
+			return
+		}
+		s.logger.Error("failed to persist native SSO device", "user_id", user.ID, "error", err.Error())
+		writeUnavailable(w)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deviceId":            deviceID,
+		"deviceSecret":        deviceSecret,
+		"setupToken":          setupToken,
+		"setupTokenExpiresAt": setupExpiresAt.Format(time.RFC3339),
+		"userId":              user.ID,
+		"orgId":               org,
+		"handoffExpected":     present,
+		"expiresAt":           expiresAt.Format(time.RFC3339),
+		"hardExpiresAt":       hardExpiresAt.Format(time.RFC3339),
+	})
+}
+
+func (s *Server) mintNativeSetupSession(ctx context.Context, token string, sess Session) error {
+	if s.shared != nil {
+		return s.putSharedSession(ctx, token, sess)
+	}
+	return s.putSession(token, sess)
+}
+
+func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev state.NativeDevice) error {
+	s.pairingMu.Lock()
+	defer s.pairingMu.Unlock()
+	release, err := s.holdUserPairing(ctx, userID)
+	if err != nil {
+		return err
+	}
+	defer release()
+	store, err := s.userStore(userID)
+	if err != nil {
+		return err
+	}
+	if err := store.UpsertNativeDeviceByID(dev); err != nil {
+		return err
+	}
+	s.userMu.Lock()
+	s.deviceIndex[dev.DeviceID] = userID
+	s.userMu.Unlock()
+	return nil
+}
+
+// withNativeSetupAuth admits a narrow Authorization: Bearer kyp_setup_... token on its
+// three allowed routes (POST /api/auth/sso/keyring-binding, POST /api/pgp/identity/client,
+// POST /api/pgp/identity/pqc) and delegates every other request unchanged to cookieHandler.
+func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
+			cookieHandler(w, r)
+			return
+		}
+		tok := strings.TrimSpace(authHeader[7:])
+		if !s.multiTenant() || !strings.HasPrefix(tok, nativeSetupTokenPrefix) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		sess, ok, err := s.lookupSession(r.Context(), tok)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !ok || !sess.NativeSetupOnly {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		now := time.Now()
+		if now.After(sess.ExpiresAt) || now.Sub(sess.IssuedAt) >= nativeSetupTokenTTL {
+			_ = s.dropSession(r.Context(), tok)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		epoch, err := s.currentSSOEpoch(r.Context())
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		u, uerr := s.users.Get(sess.UserID)
+		if uerr != nil && !errors.Is(uerr, users.ErrNotFound) {
+			writeUnavailable(w)
+			return
+		}
+		orgErr := error(nil)
+		if uerr == nil {
+			orgErr = s.orgServe(r.Context(), u.OrgID)
+			if orgErr != nil && !errors.Is(orgErr, tenancy.ErrNotServed) {
+				writeUnavailable(w)
+				return
+			}
+		}
+		ssoStale := sess.SSO.Subject == "" || u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch
+		if uerr != nil || !u.Active || ssoStale || s.requireAccountRestoreReleased(u) != nil || u.OrgID == "" || orgErr != nil {
+			_ = s.dropSession(r.Context(), tok)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		if !s.meterAccountWrite(w, r, u.ID) {
+			return
+		}
+		ac := AuthContext{
+			NativeSendEpoch: u.NativeSendEpoch,
+			UserID:          u.ID,
+			OrgID:           u.OrgID,
+			Username:        u.Username,
+			Role:            users.RoleUser,
+			SSOSession:      sess.SSOKySignOn,
+		}
+		ctx := context.WithValue(withAuthContext(r.Context(), ac), nativeSetupTokenKey{}, tok)
+		nativeHandler(w, r.WithContext(ctx))
+	}
+}
+
+// recordRevokedNativeDevice persists a 100-day tombstone in root state.db for a revoked
+// native SSO device (dev.SSOIssuer != ""). Legacy paired devices need no tombstone.
+func (s *Server) recordRevokedNativeDevice(ctx context.Context, dev state.NativeDevice) error {
+	if dev.SSOIssuer == "" || dev.DeviceID == "" || dev.SecretHash == "" {
+		return nil
+	}
+	flowStore := s.nativeFlowStore()
+	if flowStore == nil {
+		return errors.New("global state store unavailable")
+	}
+	return flowStore.RecordRevokedNativeDevice(ctx, state.RevokedNativeDevice{
+		DeviceID:   dev.DeviceID,
+		UserID:     dev.UserID,
+		SecretHash: dev.SecretHash,
+	}, time.Now().UTC())
+}
+
+// revokeNativeDevicesForUser removes every native SSO device of userID satisfying match,
+// recording a 100-day tombstone for each before removing it from native_devices.
+func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, match func(state.NativeDevice) bool) (int, error) {
+	if !s.userHasStateDB(userID) {
+		return 0, nil
+	}
+	s.pairingMu.Lock()
+	defer s.pairingMu.Unlock()
+	release, err := s.holdUserPairing(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	revoked := 0
+	err = s.withUserStoreForRevocation(userID, func(store *state.Store) error {
+		devices, err := store.ListNativeDevicesStrict()
+		if err != nil {
+			return err
+		}
+		for _, dev := range devices {
+			if dev.SSOIssuer == "" || !match(dev) {
+				continue
+			}
+			if dev.UserID == "" {
+				dev.UserID = userID
+			}
+			if err := s.recordRevokedNativeDevice(ctx, dev); err != nil {
+				return err
+			}
+			if _, err := store.RemoveNativeDevice(dev.DeviceID); err != nil {
+				return err
+			}
+			s.userMu.Lock()
+			delete(s.deviceIndex, dev.DeviceID)
+			s.userMu.Unlock()
+			revoked++
+		}
+		return nil
+	})
+	return revoked, err
+}
+
+func (s *Server) userHasStateDB(userID string) bool {
+	path := filepath.Join(s.userStateDir(userID), "state.db")
+	if dbbackend.Postgres() {
+		held, err := dbbackend.Held(path)
+		return err != nil || held
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// revokeNativeDevicesCoveredBy removes every native SSO device covered by a back-channel
+// logout event and records 100-day tombstones so the phone receives 401 device_revoked.
+func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.LogoutEvent) (int, error) {
+	if s.users == nil {
+		return 0, nil
+	}
+	match := func(dev state.NativeDevice) bool {
+		return event.Covers(sso.SessionIdentity{
+			Issuer:    dev.SSOIssuer,
+			ClientID:  dev.SSOClientID,
+			Subject:   dev.SSOSubject,
+			SessionID: dev.SSOSID,
+			IssuedAt:  time.Unix(dev.SSOIssuedAt, 0),
+		})
+	}
+	if event.Subject != "" {
+		u, err := s.users.GetBySSOSubIssuer(event.Issuer, event.Subject)
+		if errors.Is(err, users.ErrNotFound) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		return s.revokeNativeDevicesForUser(ctx, u.ID, match)
+	}
+	all, err := s.users.List()
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, u := range all {
+		n, err := s.revokeNativeDevicesForUser(ctx, u.ID, match)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// revokeAllNativeSSODevices revokes every native SSO device across all accounts when SSO
+// settings change or SSO is disabled.
+func (s *Server) revokeAllNativeSSODevices(ctx context.Context) error {
+	if s.users == nil {
+		return nil
+	}
+	all, err := s.users.List()
+	if err != nil {
+		return err
+	}
+	for _, u := range all {
+		if _, err := s.revokeNativeDevicesForUser(ctx, u.ID, func(dev state.NativeDevice) bool {
+			return dev.SSOIssuer != ""
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

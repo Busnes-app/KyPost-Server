@@ -1,0 +1,1136 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+)
+
+func openTestStateDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	var (
+		db  *sql.DB
+		err error
+	)
+	if dbbackend.Postgres() {
+		db, err = dbbackend.Open(path, dbbackend.Options{Kind: state.Kind})
+	} else {
+		db, err = sql.Open("sqlite", path)
+	}
+	if err != nil {
+		t.Fatalf("open state db %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+const nativeTestBaseURL = "https://mail.example.test"
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func nativeMultiSSOServer(t *testing.T) (*Server, *ssotest.IdP, *sql.DB) {
+	t.Helper()
+	srv, idp, db := multiSSOServer(t)
+	srv.serverBaseURL = nativeTestBaseURL
+	return srv, idp, db
+}
+
+type nativeStartResult struct {
+	AuthorizeURL string `json:"authorize_url"`
+	State        string `json:"state"`
+}
+
+type nativeExchangeResult struct {
+	DeviceID            string `json:"deviceId"`
+	DeviceSecret        string `json:"deviceSecret"`
+	SetupToken          string `json:"setupToken"`
+	SetupTokenExpiresAt string `json:"setupTokenExpiresAt"`
+	UserID              string `json:"userId"`
+	OrgID               string `json:"orgId"`
+	HandoffExpected     bool   `json:"handoffExpected"`
+	ExpiresAt           string `json:"expiresAt"`
+	HardExpiresAt       string `json:"hardExpiresAt"`
+}
+
+func nativePostJSON(srv *Server, path, ip string, body any) *httptest.ResponseRecorder {
+	b, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	if ip != "" {
+		req.RemoteAddr = ip
+	}
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	return rec
+}
+
+func nativeErrorCode(rec *httptest.ResponseRecorder) string {
+	var out struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out.Code != "" {
+		return out.Code
+	}
+	return out.Error
+}
+
+func nativeStartAndExchange(t *testing.T, srv *Server, idp *ssotest.IdP, claims map[string]any, pk, ip string) (nativeExchangeResult, *httptest.ResponseRecorder) {
+	t.Helper()
+	verifier, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRec := nativePostJSON(srv, "/api/auth/native/oidc/start", ip, map[string]any{
+		"keyring_pk":            pk,
+		"code_challenge":        challenge,
+		"code_challenge_method": "S256",
+	})
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("native start failed: %d %s", startRec.Code, startRec.Body)
+	}
+	var started nativeStartResult
+	if err := json.Unmarshal(startRec.Body.Bytes(), &started); err != nil {
+		t.Fatalf("decode start: %v", err)
+	}
+	idp.SetClaims(claims)
+	code, st := idp.Authorize(t, started.AuthorizeURL)
+	if st != started.State {
+		t.Fatalf("authorize state %q != %q", st, started.State)
+	}
+	exRec := nativePostJSON(srv, "/api/auth/native/oidc/exchange", ip, map[string]any{
+		"code":          code,
+		"state":         st,
+		"code_verifier": verifier,
+		"keyring_pk":    pk,
+		"device_name":   "Pixel 9",
+		"app_version":   "1.2.3",
+	})
+	var out nativeExchangeResult
+	_ = json.Unmarshal(exRec.Body.Bytes(), &out)
+	return out, exRec
+}
+
+func nativeDeviceRequest(srv *Server, method, path, deviceID, deviceSecret string, body []byte) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set(headerDeviceID, deviceID)
+	req.Header.Set(headerDeviceSecret, deviceSecret)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	return rec
+}
+
+func nativeSetupRequest(srv *Server, method, path, setupToken string, body any) *httptest.ResponseRecorder {
+	var raw []byte
+	if body != nil {
+		raw, _ = json.Marshal(body)
+	}
+	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	if len(raw) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+setupToken)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	return rec
+}
+
+// TestNativeStartAndExchangeFullFlow verifies the complete native Android keyring flow:
+// POST /start (storing only SHA-256(keyring_pk)) -> POST /exchange (minting durable SSO
+// device + narrow kyp_setup_... token, no cookies) -> POST /api/auth/sso/keyring-binding
+// (single-use 60s, 10/min limit) -> two-stage PGP client + PQC first write -> GET /api/pgp/bootstrap.
+func TestNativeStartAndExchangeFullFlow(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	// Wire a verified native mail domain so provisionMember assigns alice@example.test,
+	// letting stage 1 (POST /api/pgp/identity/pqc) validate the v6 certificate's UID.
+	srv.EnableNativeMail()
+	if _, err := srv.nativeDomains.Configure(context.Background(), "example.test", idp.URL()); err != nil {
+		t.Fatal(err)
+	}
+	srv.nativeDomains.SetLookupForTest(func(context.Context, string) ([]string, error) {
+		d, err := srv.nativeDomains.Read()
+		return []string{d.RecordValue()}, err
+	})
+	suiteRT := ssotest.SuiteEmailDomains(t, idp.URL(), idp.ClientID, "test-secret", "example.test")
+	prevRT := sso.SetTransport(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(req.URL.Path, "/api/suite/") || strings.HasPrefix(req.URL.Path, "/oauth/suite/") || strings.Contains(req.URL.Path, "email-domains") {
+			return suiteRT.RoundTrip(req)
+		}
+		return idp.Transport().RoundTrip(req)
+	}))
+	t.Cleanup(func() { sso.SetTransport(prevRT) })
+	u := provisionMember(t, srv, db, "alice", orgA)
+	const address = "alice@example.test"
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+
+	pk := testKeyringPK(t)
+	verifier, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	startRec := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.10:1234", map[string]any{
+		"keyring_pk":            pk,
+		"code_challenge":        challenge,
+		"code_challenge_method": "S256",
+	})
+	if startRec.Code != http.StatusOK || startRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("start: %d %v %s", startRec.Code, startRec.Header(), startRec.Body)
+	}
+	var started nativeStartResult
+	if err := json.Unmarshal(startRec.Body.Bytes(), &started); err != nil {
+		t.Fatal(err)
+	}
+	authU, err := url.Parse(started.AuthorizeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := authU.Query()
+	if q.Get("redirect_uri") != nativeTestBaseURL+nativeCallbackPath ||
+		q.Get("keyring_pk") != pk ||
+		q.Get("code_challenge") != challenge ||
+		q.Get("code_challenge_method") != "S256" ||
+		len(q.Get("state")) != 64 || len(q.Get("nonce")) != 64 {
+		t.Fatalf("unexpected authorize URL query: %v", q)
+	}
+
+	// Verify DB stores ONLY SHA-256(keyring_pk), never the 1,622-char raw keyring_pk.
+	var storedHash string
+	if err := globalDB.QueryRow(`SELECT keyring_pk_hash FROM sso_native_flows WHERE state = ?`, started.State).Scan(&storedHash); err != nil {
+		t.Fatalf("query sso_native_flows: %v", err)
+	}
+	if storedHash != sha256Hex(pk) || strings.Contains(storedHash, pk) || len(storedHash) != 64 {
+		t.Fatalf("stored keyring_pk_hash = %q, want 64-hex SHA-256", storedHash)
+	}
+
+	claims := hostedClaims(true)
+	claims["sid"] = "sid-alice-1"
+	idp.SetClaims(claims)
+	code, st := idp.Authorize(t, started.AuthorizeURL)
+	exRec := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.10:1234", map[string]any{
+		"code":          code,
+		"state":         st,
+		"code_verifier": verifier,
+		"keyring_pk":    pk,
+		"device_name":   "Pixel 9",
+	})
+	if exRec.Code != http.StatusOK || exRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("exchange: %d %s", exRec.Code, exRec.Body)
+	}
+	if len(exRec.Result().Cookies()) != 0 {
+		t.Fatalf("native exchange must never set cookies, got %v", exRec.Result().Cookies())
+	}
+	var ex nativeExchangeResult
+	if err := json.Unmarshal(exRec.Body.Bytes(), &ex); err != nil {
+		t.Fatal(err)
+	}
+	if ex.DeviceID == "" || ex.DeviceSecret == "" || !strings.HasPrefix(ex.SetupToken, nativeSetupTokenPrefix) ||
+		ex.UserID != u.ID || ex.OrgID != orgA || !ex.HandoffExpected {
+		t.Fatalf("unexpected exchange payload: %+v", ex)
+	}
+
+	// Verify NativeDevice SSO metadata and 30d/90d limits on disk.
+	uStore, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, ok, err := uStore.GetNativeDeviceStrict(ex.DeviceID)
+	if err != nil || !ok {
+		t.Fatalf("GetNativeDeviceStrict: ok=%v err=%v", ok, err)
+	}
+	if dev.SSOIssuer != idp.URL() || dev.SSOClientID != idp.ClientID || dev.SSOSubject != "alice" || dev.SSOSID != "sid-alice-1" ||
+		dev.ExpiresAt <= time.Now().Add(29*24*time.Hour).Unix() ||
+		dev.HardExpiresAt <= time.Now().Add(89*24*time.Hour).Unix() ||
+		dev.ExpiresAt >= dev.HardExpiresAt {
+		t.Fatalf("unexpected native device SSO fields: %+v", dev)
+	}
+
+	// Claim binding via narrow setup token.
+	bindRec := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", ex.SetupToken, nil)
+	var b keyringhandoff.Binding
+	if bindRec.Code != http.StatusOK || bindRec.Header().Get("Cache-Control") != "no-store" ||
+		json.Unmarshal(bindRec.Body.Bytes(), &b) != nil ||
+		!b.HandoffExpected || b.Issuer != idp.URL() || b.OrgID != orgA || b.UserID != "alice" ||
+		b.ClientID != idp.ClientID || b.RedirectURI != nativeTestBaseURL+nativeCallbackPath ||
+		b.Code != code || b.KeyringPK != pk || b.Nonce == "" {
+		t.Fatalf("binding claim: %d %s", bindRec.Code, bindRec.Body)
+	}
+	// Replay must 404.
+	if replay := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", ex.SetupToken, nil); replay.Code != http.StatusNotFound {
+		t.Fatalf("replayed binding = %d, want 404", replay.Code)
+	}
+	// 10/min per-credential rate limit on POST /api/auth/sso/keyring-binding.
+	var saw429 bool
+	for range 12 {
+		r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", ex.SetupToken, nil)
+		if r.Code == http.StatusTooManyRequests && r.Header().Get("Retry-After") != "" {
+			saw429 = true
+			break
+		}
+	}
+	if !saw429 {
+		t.Fatal("expected 429 with Retry-After on POST /api/auth/sso/keyring-binding after 10/min")
+	}
+
+	// Stage 0: POST /api/pgp/identity/client under kyp_setup_... allowance.
+	v4ID, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage0 := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", ex.SetupToken, map[string]any{
+		"publicKey":        v4ID.ArmoredPublicKey,
+		"wrapped":          keyringEnvelope(),
+		"source":           "generated",
+		"expectedRevision": 0,
+	})
+	if stage0.Code != http.StatusOK {
+		t.Fatalf("stage 0 client key write: %d %s", stage0.Code, stage0.Body)
+	}
+	var s0Resp struct {
+		Fingerprint string `json:"fingerprint"`
+		PGPRevision uint64 `json:"pgpRevision"`
+	}
+	if err := json.Unmarshal(stage0.Body.Bytes(), &s0Resp); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage 1: POST /api/pgp/identity/pqc under the same two-stage allowance.
+	v6Pub, err := pgpmailtest.GenerateV6PublicKey("Alice", address, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v6Info, err := pgpmail.InspectPQCKey(v6Pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4Info, err := pgpmail.InspectPublicKey(v4ID.ArmoredPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage1 := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/pqc", ex.SetupToken, map[string]any{
+		"expectedRevision":    s0Resp.PGPRevision,
+		"expectedFingerprint": s0Resp.Fingerprint,
+		"publicKeyV6":         v6Pub,
+		"wrapped":             keyringEnvelope(),
+		"recoveryEnvelope":    keyringEnvelope(),
+		"keyring": users.PGPKeyringState{
+			Version:             2,
+			MaterialGeneration:  1,
+			PrimaryFingerprints: []string{s0Resp.Fingerprint, v6Info.Fingerprint},
+			KeyFingerprints:     append(v4Info.KeyFingerprints, v6Info.KeyFingerprints...),
+		},
+	})
+	if stage1.Code != http.StatusOK {
+		t.Fatalf("stage 1 pqc key write: %d %s", stage1.Code, stage1.Body)
+	}
+
+	// Allowance is now spent: another write with kyp_setup_... gets 403 step_up_required.
+	again := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", ex.SetupToken, map[string]any{
+		"publicKey":        v4ID.ArmoredPublicKey,
+		"wrapped":          keyringEnvelope(),
+		"source":           "generated",
+		"expectedRevision": 2,
+	})
+	if again.Code != http.StatusForbidden || nativeErrorCode(again) != "step_up_required" {
+		t.Fatalf("post-spend write = %d %s, want 403 step_up_required", again.Code, again.Body)
+	}
+
+	// GET /api/pgp/bootstrap with the paired native device credentials returns the keyring envelope and v6 key.
+	boot := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
+	if boot.Code != http.StatusOK {
+		t.Fatalf("bootstrap with native device: %d %s", boot.Code, boot.Body)
+	}
+	var bootOut struct {
+		WrappedPrivateKey string `json:"wrappedPrivateKey"`
+		PublicKeyV6       string `json:"publicKeyV6"`
+	}
+	if err := json.Unmarshal(boot.Body.Bytes(), &bootOut); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(bootOut.WrappedPrivateKey, keyringEnvelopePrefix) || bootOut.PublicKeyV6 == "" {
+		t.Fatalf("unexpected bootstrap payload: %+v", bootOut)
+	}
+}
+
+// TestNativeStartRateLimit verifies spec §10.2 row 10: 20/min per IPv4 /32 and IPv6 /64
+// on both start and exchange, returning 429 + Retry-After while unrelated prefixes succeed.
+func TestNativeStartRateLimit(t *testing.T) {
+	srv, _, _ := nativeMultiSSOServer(t)
+	pk := testKeyringPK(t)
+	_, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
+
+	for _, tc := range []struct {
+		name      string
+		burstIPs  []string
+		unrelated string
+	}{
+		{"ipv4 /32", []string{"198.51.100.20:1000"}, "198.51.100.21:1000"},
+		{"ipv6 /64", []string{"[2001:db8:aaaa:1::1]:1000", "[2001:db8:aaaa:1::2]:1000"}, "[2001:db8:aaaa:2::1]:1000"},
+	} {
+		t.Run("start/"+tc.name, func(t *testing.T) {
+			for i := range nativeOIDCRateBurst {
+				ip := tc.burstIPs[i%len(tc.burstIPs)]
+				r := nativePostJSON(srv, "/api/auth/native/oidc/start", ip, body)
+				if r.Code != http.StatusOK {
+					t.Fatalf("req %d: got %d %s", i, r.Code, r.Body)
+				}
+			}
+			over := nativePostJSON(srv, "/api/auth/native/oidc/start", tc.burstIPs[0], body)
+			if over.Code != http.StatusTooManyRequests || over.Header().Get("Retry-After") == "" {
+				t.Fatalf("over limit = %d hdr=%v body=%s, want 429+Retry-After", over.Code, over.Header(), over.Body)
+			}
+			other := nativePostJSON(srv, "/api/auth/native/oidc/start", tc.unrelated, body)
+			if other.Code != http.StatusOK {
+				t.Fatalf("unrelated prefix blocked: %d %s", other.Code, other.Body)
+			}
+		})
+	}
+
+	// Exchange per-leaf rate limit (20/min).
+	exBody := map[string]any{"code": "c", "state": strings.Repeat("a", 64), "code_verifier": strings.Repeat("v", 43), "keyring_pk": pk}
+	for i := range nativeOIDCRateBurst {
+		r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "[2001:db8:bbbb:1::1]:9999", exBody)
+		if r.Code != http.StatusNotFound {
+			t.Fatalf("exchange %d: got %d %s, want 404", i, r.Code, r.Body)
+		}
+	}
+	overEx := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "[2001:db8:bbbb:1::2]:9999", exBody)
+	if overEx.Code != http.StatusTooManyRequests || overEx.Header().Get("Retry-After") == "" {
+		t.Fatalf("exchange over limit = %d hdr=%v, want 429+Retry-After", overEx.Code, overEx.Header())
+	}
+}
+
+// TestNativeFlowRowQuotas verifies spec §10.2 row 10 hierarchical quotas:
+// IPv4 /32 (100), IPv4 /24 (500), IPv6 /64 (100), IPv6 /56 (400), IPv6 /48 (1,000).
+func TestNativeFlowRowQuotas(t *testing.T) {
+	srv, _, _ := nativeMultiSSOServer(t)
+	// Bypass per-minute request limiter so we test the DB row quotas directly.
+	srv.nativeStartLimiter = nil
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	pk := testKeyringPK(t)
+	_, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	seedRows := func(count int, ipFn func(i int) string, prefix string) {
+		t.Helper()
+		tx, err := globalDB.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range count {
+			l, m, a := state.NativePrefixHierarchy(ipFn(i))
+			if _, err := tx.Exec(
+				`INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at)
+				 VALUES(?,?,?,?,?,?,?,?,?,?)`,
+				fmt.Sprintf("%s-%04d", prefix, i), "n", challenge, sha256Hex(pk), nativeTestBaseURL+nativeCallbackPath,
+				l, m, a, now.Unix(), now.Add(state.NativeFlowTTL).Unix()); err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startBody := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
+
+	// IPv4 /32 at 100 rows -> 429; sibling IP in same /24 succeeds.
+	seedRows(100, func(int) string { return "198.51.100.5" }, "v4leaf")
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.5:1", startBody); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
+		t.Fatalf("v4 /32 quota: got %d %v", r.Code, r.Header())
+	}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.6:1", startBody); r.Code != http.StatusOK {
+		t.Fatalf("v4 sibling in /24: got %d %s", r.Code, r.Body)
+	}
+
+	// IPv4 /24 at 500 rows (100 + 1 + 399) -> 429 for new IP in same /24; different /24 succeeds.
+	seedRows(399, func(i int) string { return fmt.Sprintf("198.51.100.%d", 10+(i%200)) }, "v4agg")
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.250:1", startBody); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
+		t.Fatalf("v4 /24 quota: got %d", r.Code)
+	}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "203.0.113.1:1", startBody); r.Code != http.StatusOK {
+		t.Fatalf("unrelated v4 /24: got %d %s", r.Code, r.Body)
+	}
+
+	// IPv6 /64 at 100 rows -> 429; sibling /64 in same /56 succeeds.
+	seedRows(100, func(int) string { return "2001:db8:2222:100::1" }, "v6leaf")
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:100::2]:1", startBody); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("v6 /64 quota: got %d", r.Code)
+	}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:101::1]:1", startBody); r.Code != http.StatusOK {
+		t.Fatalf("v6 sibling /64: got %d %s", r.Code, r.Body)
+	}
+
+	// IPv6 /56 at 400 rows (100 + 1 + 299) -> 429; sibling /56 in same /48 succeeds.
+	seedRows(299, func(i int) string { return fmt.Sprintf("2001:db8:2222:%04x::1", 0x102+(i%200)) }, "v6mid")
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:1ff::1]:1", startBody); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("v6 /56 quota: got %d", r.Code)
+	}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:200::1]:1", startBody); r.Code != http.StatusOK {
+		t.Fatalf("v6 sibling /56: got %d %s", r.Code, r.Body)
+	}
+
+	// IPv6 /48 at 1,000 rows (400 + 1 + 599) -> 429; different /48 succeeds.
+	seedRows(599, func(i int) string { return fmt.Sprintf("2001:db8:2222:%04x::1", 0x300+(i%1000)) }, "v6agg")
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:f000::1]:1", startBody); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("v6 /48 quota: got %d", r.Code)
+	}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:3333:0::1]:1", startBody); r.Code != http.StatusOK {
+		t.Fatalf("unrelated v6 /48: got %d %s", r.Code, r.Body)
+	}
+}
+
+// TestNativeStartCapNoGlobalLockout verifies spec §10.2 row 10: under a multi-/48 IPv6
+// flood with mixed young (<60s) and old (>60s) rows, an unrelated IPv4 caller succeeds and
+// completes exchange, the heaviest /48 oldest >60s row is evicted first, <60s rows are
+// never evicted, and when no evictable row exists only over-share blocks are refused while
+// fair-share callers use the 10% headroom reserve (bounded at cap + headroom).
+func TestNativeStartCapNoGlobalLockout(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	srv.nativeStartLimiter = nil
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	t.Cleanup(func() { state.NativeFlowMaxRowsForTest.Store(0) })
+	state.NativeFlowMaxRowsForTest.Store(50)
+
+	pk := testKeyringPK(t)
+	_, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	insertRow := func(st, ip string, age time.Duration) {
+		t.Helper()
+		l, m, a := state.NativePrefixHierarchy(ip)
+		cr := now.Add(-age)
+		if _, err := globalDB.Exec(
+			`INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			st, "n-"+st, challenge, sha256Hex(pk), nativeTestBaseURL+nativeCallbackPath,
+			l, m, a, cr.Unix(), now.Add(state.NativeFlowTTL).Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Heaviest /48 (26 rows: 25 old >60s + 1 young <60s) + second /48 (22 rows: old) + 2 young legit IPv4 rows = 50 (at cap).
+	for i := range 25 {
+		insertRow(fmt.Sprintf("heavy-old-%02d", i), fmt.Sprintf("2001:db8:aaaa:%x::1", i), 2*time.Minute+time.Duration(25-i)*time.Second)
+	}
+	insertRow("heavy-young", "2001:db8:aaaa:ff::1", 10*time.Second)
+	for i := range 22 {
+		insertRow(fmt.Sprintf("mid-old-%02d", i), fmt.Sprintf("2001:db8:bbbb:%x::1", i), 3*time.Minute)
+	}
+	insertRow("legit-young-1", "198.51.100.1", 15*time.Second)
+	insertRow("legit-young-2", "198.51.100.2", 15*time.Second)
+
+	// Unrelated IPv4 caller runs full start+exchange at cap: must succeed and evict heavy-old-00 (oldest in heaviest /48).
+	ex, exRec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), pk, "203.0.113.55:4321")
+	if exRec.Code != http.StatusOK || ex.DeviceID == "" {
+		t.Fatalf("unrelated IPv4 full flow under cap flood failed: %d %s", exRec.Code, exRec.Body)
+	}
+	var count int
+	_ = globalDB.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE state='heavy-old-00'`).Scan(&count)
+	if count != 0 {
+		t.Fatal("expected oldest >60s row of heaviest /48 (heavy-old-00) to be evicted first")
+	}
+	_ = globalDB.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE state IN ('heavy-young','legit-young-1','legit-young-2')`).Scan(&count)
+	if count != 3 {
+		t.Fatalf("young (<60s) rows must never be evicted, remaining=%d", count)
+	}
+
+	// Now test no-evictable-victim scenario: wipe and fill cap=50 with ONLY young (<60s) rows from one /48 (over-share, but too young to evict).
+	if _, err := globalDB.Exec(`DELETE FROM sso_native_flows`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 50 {
+		insertRow(fmt.Sprintf("all-young-%02d", i), fmt.Sprintf("2001:db8:cccc:%x::1", i), 5*time.Second)
+	}
+	startBody := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
+	// Over-share block (2001:db8:cccc::/48) is refused with 429.
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:cccc:999::1]:1", startBody); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-share block with no evictable rows: got %d, want 429", r.Code)
+	}
+	// Unrelated fair-share callers enter the 10% headroom reserve (cap=50 -> headroom=5).
+	for i := range 5 {
+		if r := nativePostJSON(srv, "/api/auth/native/oidc/start", fmt.Sprintf("203.0.113.%d:1", 100+i), startBody); r.Code != http.StatusOK {
+			t.Fatalf("fair-share headroom caller %d: got %d %s", i, r.Code, r.Body)
+		}
+	}
+	// Once headroom is exhausted (total == 55), table is hard-bounded.
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "203.0.113.200:1", startBody); r.Code != http.StatusTooManyRequests {
+		t.Fatalf("past cap+headroom must fail 429, got %d", r.Code)
+	}
+}
+
+// TestNativeExchangeVerification verifies spec §10.2 row 11 negative checks: PKCE mismatch,
+// swapped keyring_pk, invalid_grant -> 400 code_expired, expired/replayed state -> 404,
+// org mismatch -> 502, malformed requests -> 400/415, and zero devices minted on refusal.
+func TestNativeExchangeVerification(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	begin := func() (nativeStartResult, string, string) {
+		t.Helper()
+		verifier, challenge, err := sso.GeneratePKCE()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", map[string]any{
+			"keyring_pk":            pk,
+			"code_challenge":        challenge,
+			"code_challenge_method": "S256",
+		})
+		if r.Code != http.StatusOK {
+			t.Fatalf("start: %d %s", r.Code, r.Body)
+		}
+		var s nativeStartResult
+		_ = json.Unmarshal(r.Body.Bytes(), &s)
+		code, _ := idp.Authorize(t, s.AuthorizeURL)
+		return s, verifier, code
+	}
+
+	otherVerifier, _, _ := sso.GeneratePKCE()
+	otherPK := testKeyringPK(t)
+
+	// 1. Wrong PKCE verifier -> 400, flow consumed so replay -> 404.
+	s1, _, c1 := begin()
+	idp.SetClaims(hostedClaims(true))
+	r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
+		"code": c1, "state": s1.State, "code_verifier": otherVerifier, "keyring_pk": pk,
+	})
+	if r.Code != http.StatusBadRequest || nativeErrorCode(r) != "invalid_request" {
+		t.Fatalf("wrong verifier: %d %s", r.Code, r.Body)
+	}
+	if rep := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
+		"code": c1, "state": s1.State, "code_verifier": otherVerifier, "keyring_pk": pk,
+	}); rep.Code != http.StatusNotFound {
+		t.Fatalf("replay after wrong verifier: %d, want 404", rep.Code)
+	}
+
+	// 2. Swapped keyring_pk -> 400, flow consumed.
+	s2, v2, c2 := begin()
+	r = nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
+		"code": c2, "state": s2.State, "code_verifier": v2, "keyring_pk": otherPK,
+	})
+	if r.Code != http.StatusBadRequest || nativeErrorCode(r) != "invalid_request" {
+		t.Fatalf("swapped keyring_pk: %d %s", r.Code, r.Body)
+	}
+
+	// 3. IdP returns invalid_grant -> 400 code_expired.
+	s3, v3, c3 := begin()
+	idp.TokenError = "invalid_grant"
+	r = nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
+		"code": c3, "state": s3.State, "code_verifier": v3, "keyring_pk": pk,
+	})
+	idp.TokenError = ""
+	if r.Code != http.StatusBadRequest || nativeErrorCode(r) != "code_expired" {
+		t.Fatalf("invalid_grant: %d %s, want 400 code_expired", r.Code, r.Body)
+	}
+
+	// 4. Expired flow (>18 min) -> 404.
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	s4, v4, c4 := begin()
+	if _, err := globalDB.Exec(`UPDATE sso_native_flows SET expires_at = 1 WHERE state = ?`, s4.State); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
+		"code": c4, "state": s4.State, "code_verifier": v4, "keyring_pk": pk,
+	}); r.Code != http.StatusNotFound {
+		t.Fatalf("expired flow: %d, want 404", r.Code)
+	}
+
+	// 5. keyring_handoff org mismatch -> 502.
+	s5, v5, c5 := begin()
+	badClaims := hostedClaims(true)
+	badClaims["keyring_handoff"] = map[string]any{"org_id": "org-other", "delivered": true}
+	idp.SetClaims(badClaims)
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
+		"code": c5, "state": s5.State, "code_verifier": v5, "keyring_pk": pk,
+	}); r.Code != http.StatusBadGateway {
+		t.Fatalf("keyring org mismatch: %d %s, want 502", r.Code, r.Body)
+	}
+
+	// 6. Malformed requests on start (400/415/405).
+	_, chal, _ := sso.GeneratePKCE()
+	for name, body := range map[string]any{
+		"bad pk":       map[string]any{"keyring_pk": "AAAA", "code_challenge": chal, "code_challenge_method": "S256"},
+		"plain method": map[string]any{"keyring_pk": pk, "code_challenge": chal, "code_challenge_method": "plain"},
+		"bad chal":     map[string]any{"keyring_pk": pk, "code_challenge": "short", "code_challenge_method": "S256"},
+		"extra field":  map[string]any{"keyring_pk": pk, "code_challenge": chal, "code_challenge_method": "S256", "extra": 1},
+	} {
+		if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.31:1", body); r.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d %s, want 400", name, r.Code, r.Body)
+		}
+	}
+	formReq := httptest.NewRequest(http.MethodPost, "/api/auth/native/oidc/start", strings.NewReader("keyring_pk=x"))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	formRec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(formRec, formReq)
+	if formRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("form content-type: got %d, want 415", formRec.Code)
+	}
+
+	// Zero devices minted across all failures.
+	if st, err := srv.userStore(u.ID); err == nil {
+		if devs, _ := st.ListNativeDevicesStrict(); len(devs) != 0 {
+			t.Fatalf("refused exchanges minted %d devices", len(devs))
+		}
+	}
+}
+
+// TestNativeSetupTokenScopeAndDeliveredGate verifies spec §10.2 row 12:
+// delivered=false and missing-claim block first key write (403 step_up_required, never
+// falling through to requirePGPStepUp), kyp_setup_... is rejected on every route outside
+// its 3 endpoints (both Bearer and cookie), expires after 5 min, and export_only / admin /
+// logout-fenced exchanges are refused.
+func TestNativeSetupTokenScopeAndDeliveredGate(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	// 1. delivered=false -> binding claims, but PGP write is refused 403 step_up_required.
+	exNoDel, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(false), pk, "198.51.100.40:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange delivered=false: %d %s", rec.Code, rec.Body)
+	}
+	if bRec := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", exNoDel.SetupToken, nil); bRec.Code != http.StatusOK {
+		t.Fatalf("claim binding delivered=false: %d %s", bRec.Code, bRec.Body)
+	}
+	v4ID, _ := pgpmailtest.GenerateIdentity("Alice", "alice@example.test")
+	clientBody := map[string]any{"publicKey": v4ID.ArmoredPublicKey, "wrapped": keyringEnvelope(), "source": "generated", "expectedRevision": 0}
+	if wRec := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", exNoDel.SetupToken, clientBody); wRec.Code != http.StatusForbidden || nativeErrorCode(wRec) != "step_up_required" {
+		t.Fatalf("delivered=false client write = %d %s, want 403 step_up_required", wRec.Code, wRec.Body)
+	}
+
+	// 2. delivered=true, but binding NOT claimed yet -> 403 step_up_required.
+	exUnclaimed, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), pk, "198.51.100.40:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange delivered=true: %d %s", rec.Code, rec.Body)
+	}
+	if wRec := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", exUnclaimed.SetupToken, clientBody); wRec.Code != http.StatusForbidden || nativeErrorCode(wRec) != "step_up_required" {
+		t.Fatalf("unclaimed allowance client write = %d %s, want 403 step_up_required", wRec.Code, wRec.Body)
+	}
+
+	// 3. Expired (>60s) binding returns 404 and grants NO allowance.
+	_, _ = srv.changeSession(context.Background(), exUnclaimed.SetupToken, func(sess *Session) bool {
+		sess.KeyringBindingAt = time.Now().Add(-2 * time.Minute)
+		return true
+	})
+	if bRec := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", exUnclaimed.SetupToken, nil); bRec.Code != http.StatusNotFound {
+		t.Fatalf("expired binding claim = %d, want 404", bRec.Code)
+	}
+	if wRec := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", exUnclaimed.SetupToken, clientBody); wRec.Code != http.StatusForbidden || nativeErrorCode(wRec) != "step_up_required" {
+		t.Fatalf("write after expired binding = %d %s, want 403 step_up_required", wRec.Code, wRec.Body)
+	}
+
+	// 4. kyp_setup_... rejected on routes outside its 3 allowed endpoints (both Bearer and Cookie).
+	for _, ep := range []struct{ method, path string }{
+		{http.MethodGet, "/api/mailboxes"},
+		{http.MethodGet, "/api/pgp/bootstrap"},
+		{http.MethodPost, "/api/pgp/identity/rewrap"},
+		{http.MethodPost, "/api/pgp/identity/export-legacy"},
+		{http.MethodDelete, "/api/pgp/identity"},
+		{http.MethodGet, "/api/notifications/native/devices"},
+	} {
+		rBearer := nativeSetupRequest(srv, ep.method, ep.path, exNoDel.SetupToken, nil)
+		if rBearer.Code != http.StatusUnauthorized {
+			t.Errorf("Bearer kyp_setup_ on %s %s: got %d, want 401", ep.method, ep.path, rBearer.Code)
+		}
+		reqCookie := httptest.NewRequest(ep.method, ep.path, nil)
+		reqCookie.AddCookie(&http.Cookie{Name: "kypost_session", Value: exNoDel.SetupToken})
+		recCookie := httptest.NewRecorder()
+		srv.routes().ServeHTTP(recCookie, reqCookie)
+		if recCookie.Code != http.StatusUnauthorized {
+			t.Errorf("Cookie kyp_setup_ on %s %s: got %d, want 401", ep.method, ep.path, recCookie.Code)
+		}
+	}
+	// Even /api/auth/me must treat kyp_setup_ cookie as unauthenticated.
+	meReq := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	meReq.AddCookie(&http.Cookie{Name: "kypost_session", Value: exNoDel.SetupToken})
+	meRec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(meRec, meReq)
+	if !strings.Contains(meRec.Body.String(), `"authenticated":false`) {
+		t.Fatalf("/api/auth/me accepted kyp_setup_ cookie: %d %s", meRec.Code, meRec.Body)
+	}
+
+	// 5. kyp_setup_... 5-minute absolute expiry rejects even on allowed routes.
+	_, _ = srv.changeSession(context.Background(), exNoDel.SetupToken, func(sess *Session) bool {
+		sess.IssuedAt = time.Now().Add(-6 * time.Minute)
+		sess.ExpiresAt = time.Now().Add(-1 * time.Minute)
+		return true
+	})
+	if expRec := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", exNoDel.SetupToken, nil); expRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired setup token = %d, want 401", expRec.Code)
+	}
+
+	// 6. export_only and admin/staff claims refused at exchange.
+	expClaims := hostedClaims(true)
+	expClaims["export_only"] = true
+	if _, r := nativeStartAndExchange(t, srv, idp, expClaims, pk, "198.51.100.41:1"); r.Code != http.StatusForbidden || nativeErrorCode(r) != "export_only_refused" {
+		t.Fatalf("export_only exchange = %d %s, want 403 export_only_refused", r.Code, r.Body)
+	}
+	provisionMember(t, srv, db, "boss", staffOrg, "kypost.admin")
+	staffClaims := map[string]any{
+		"sub": "boss", "preferred_username": "u_boss", "roles": []string{"kypost.admin"}, "org_id": staffOrg,
+		"keyring_handoff": map[string]any{"org_id": staffOrg, "keyring_version": "k", "key_version": 1, "delivered": true},
+	}
+	if _, r := nativeStartAndExchange(t, srv, idp, staffClaims, pk, "198.51.100.41:1"); r.Code != http.StatusForbidden || nativeErrorCode(r) != "admin_refused" {
+		t.Fatalf("staff admin exchange = %d %s, want 403 admin_refused", r.Code, r.Body)
+	}
+
+	// 7. Back-channel logout fence blocks an in-flight exchange for that sid.
+	logoutTok := idp.LogoutToken(t, "alice", "sid-fenced", func(c map[string]any) { c["org_id"] = orgA })
+	lReq := httptest.NewRequest(http.MethodPost, "/api/auth/oidc/backchannel-logout", strings.NewReader(url.Values{"logout_token": {logoutTok}}.Encode()))
+	lReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	lRec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(lRec, lReq)
+	if lRec.Code != http.StatusOK {
+		t.Fatalf("backchannel logout: %d %s", lRec.Code, lRec.Body)
+	}
+	fencedClaims := hostedClaims(true)
+	fencedClaims["sid"] = "sid-fenced"
+	if _, r := nativeStartAndExchange(t, srv, idp, fencedClaims, pk, "198.51.100.42:1"); r.Code != http.StatusForbidden || nativeErrorCode(r) != "session_revoked" {
+		t.Fatalf("logout-fenced exchange = %d %s, want 403 session_revoked", r.Code, r.Body)
+	}
+	_ = u
+}
+
+// TestNativeDeviceLifetimeRenewalAndExpiry verifies spec §10.2 row 13 lifetime behavior:
+// 30d idle / 90d hard expiry -> 401 session_expired (on both withMailAuth and withDeviceAuth),
+// conditional renewal clamped at hard cap, and legacy paired devices staying non-expiring.
+func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), pk, "198.51.100.50:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", rec.Code, rec.Body)
+	}
+	uStore, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userDB := openTestStateDB(t, filepath.Join(srv.userStateDir(u.ID), "state.db"))
+
+	// Idle renewal on authenticated use: wind expires_at back by 1 hour (still live) and
+	// confirm a valid request advances it forward without exceeding hard_expires_at.
+	dev, ok, err := uStore.GetNativeDeviceStrict(ex.DeviceID)
+	if err != nil || !ok {
+		t.Fatalf("get device: %v %v", ok, err)
+	}
+	oldExp := time.Now().UTC().Add(state.NativeDeviceIdleTTL - time.Hour).Unix()
+	if _, err := userDB.Exec(`UPDATE native_devices SET expires_at = ? WHERE device_id = ?`, oldExp, ex.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("active native device bootstrap: %d %s", r.Code, r.Body)
+	}
+	devAfter, _, _ := uStore.GetNativeDeviceStrict(ex.DeviceID)
+	if devAfter.ExpiresAt <= oldExp || devAfter.ExpiresAt > dev.HardExpiresAt {
+		t.Fatalf("expected idle renewal between %d and %d, got %d", oldExp, dev.HardExpiresAt, devAfter.ExpiresAt)
+	}
+
+	// Idle expiry -> 401 session_expired on both withMailAuth and withDeviceAuth, with no lockout burn.
+	if _, err := userDB.Exec(`UPDATE native_devices SET expires_at = ? WHERE device_id = ?`, time.Now().Add(-time.Minute).Unix(), ex.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	for range deviceMaxFailures + 2 {
+		r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
+		if r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "session_expired" {
+			t.Fatalf("idle expired mail route = %d %s, want 401 session_expired", r.Code, r.Body)
+		}
+	}
+	rDev := nativeDeviceRequest(srv, http.MethodGet, "/api/contacts/sync", ex.DeviceID, ex.DeviceSecret, nil)
+	if rDev.Code != http.StatusUnauthorized || nativeErrorCode(rDev) != "session_expired" {
+		t.Fatalf("idle expired device route = %d %s, want 401 session_expired", rDev.Code, rDev.Body)
+	}
+
+	// Hard expiry (even with fresh idle expires_at) -> 401 session_expired.
+	if _, err := userDB.Exec(`UPDATE native_devices SET expires_at = ?, hard_expires_at = ? WHERE device_id = ?`,
+		time.Now().Add(10*24*time.Hour).Unix(), time.Now().Add(-time.Minute).Unix(), ex.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	rHard := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
+	if rHard.Code != http.StatusUnauthorized || nativeErrorCode(rHard) != "session_expired" {
+		t.Fatalf("hard expired = %d %s, want 401 session_expired", rHard.Code, rHard.Body)
+	}
+
+	// Legacy paired device (SSOIssuer == "") never expires and stays live.
+	legSecret := "legacy-secret-1234567890"
+	legDev := state.NativeDevice{
+		DeviceID:   "legacy-dev-1",
+		Platform:   "android",
+		UserID:     u.ID,
+		SecretHash: users.HashDeviceSecret(legSecret),
+	}
+	if err := uStore.UpsertNativeDeviceByID(legDev); err != nil {
+		t.Fatal(err)
+	}
+	srv.userMu.Lock()
+	srv.deviceIndex[legDev.DeviceID] = u.ID
+	srv.userMu.Unlock()
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", legDev.DeviceID, legSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("legacy device bootstrap: %d %s", r.Code, r.Body)
+	}
+}
+
+// TestNativeBackchannelLogoutAndTombstoneTiers verifies spec §10.2 row 13:
+// back-channel logout (by sid and by sub) revokes native SSO devices and setup tokens,
+// removes them from native_devices (keeping ListNativeDevicesStrict live-only), writes
+// 100-day tombstones returning 401 device_revoked ONLY after secret verification (generic
+// 401 on wrong secret / unknown ID / day-101 lapsed tombstone), SSO config change revokes
+// native devices, deactivation returns device_revoked, and DB faults return 503 (never 401).
+func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	c1 := hostedClaims(true)
+	c1["sid"] = "sid-dev-1"
+	dev1, r1 := nativeStartAndExchange(t, srv, idp, c1, pk, "198.51.100.60:1")
+	if r1.Code != http.StatusOK {
+		t.Fatalf("dev1 exchange: %d %s", r1.Code, r1.Body)
+	}
+	c2 := hostedClaims(true)
+	c2["sid"] = "sid-dev-2"
+	dev2, r2 := nativeStartAndExchange(t, srv, idp, c2, pk, "198.51.100.60:1")
+	if r2.Code != http.StatusOK {
+		t.Fatalf("dev2 exchange: %d %s", r2.Code, r2.Body)
+	}
+
+	// Back-channel logout for sid-dev-1 revokes dev1 + its kyp_setup_..., leaving dev2 live.
+	logoutTok := idp.LogoutToken(t, "alice", "sid-dev-1", func(c map[string]any) { c["org_id"] = orgA })
+	lReq := httptest.NewRequest(http.MethodPost, "/api/auth/oidc/backchannel-logout", strings.NewReader(url.Values{"logout_token": {logoutTok}}.Encode()))
+	lReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	lRec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(lRec, lReq)
+	if lRec.Code != http.StatusOK {
+		t.Fatalf("backchannel logout: %d %s", lRec.Code, lRec.Body)
+	}
+
+	// native_devices must stay live-only (only dev2 remains).
+	uStore, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := uStore.ListNativeDevicesStrict()
+	if err != nil || len(live) != 1 || live[0].DeviceID != dev2.DeviceID {
+		t.Fatalf("ListNativeDevicesStrict must stay live-only: got %+v err=%v", live, err)
+	}
+
+	// dev1's kyp_setup_... token is revoked (401).
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", dev1.SetupToken, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked setup token = %d, want 401", r.Code)
+	}
+	// dev1 with RIGHT secret gets 401 device_revoked on both withMailAuth and withDeviceAuth, cancelling strikes.
+	for range deviceMaxFailures + 2 {
+		r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev1.DeviceID, dev1.DeviceSecret, nil)
+		if r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+			t.Fatalf("revoked dev1 mail route = %d %s, want 401 device_revoked", r.Code, r.Body)
+		}
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/contacts/sync", dev1.DeviceID, dev1.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+		t.Fatalf("revoked dev1 device route = %d %s, want 401 device_revoked", r.Code, r.Body)
+	}
+	// dev1 with WRONG secret gets generic 401 (NO device_revoked oracle).
+	wrongRec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev1.DeviceID, "wrong-secret", nil)
+	if wrongRec.Code != http.StatusUnauthorized || nativeErrorCode(wrongRec) == "device_revoked" {
+		t.Fatalf("wrong secret on revoked device leaked oracle: %d %s", wrongRec.Code, wrongRec.Body)
+	}
+	// Unknown device ID gets generic 401.
+	unkRec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", "unknown-id", "any-secret", nil)
+	if unkRec.Code != http.StatusUnauthorized || nativeErrorCode(unkRec) == "device_revoked" {
+		t.Fatalf("unknown device = %d %s, want generic 401", unkRec.Code, unkRec.Body)
+	}
+
+	// 100-day tombstone retention: day 99 -> device_revoked; day 101 -> generic 401.
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	if _, err := globalDB.Exec(`UPDATE revoked_native_devices SET expires_at = ? WHERE device_id = ?`,
+		time.Now().Add(24*time.Hour).Unix(), dev1.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev1.DeviceID, dev1.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+		t.Fatalf("day 99 tombstone = %d %s, want 401 device_revoked", r.Code, r.Body)
+	}
+	if _, err := globalDB.Exec(`UPDATE revoked_native_devices SET expires_at = ? WHERE device_id = ?`,
+		time.Now().Add(-time.Hour).Unix(), dev1.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev1.DeviceID, dev1.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) == "device_revoked" {
+		t.Fatalf("day 101 lapsed tombstone = %d %s, want generic 401", r.Code, r.Body)
+	}
+
+	// dev2 is still live.
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev2.DeviceID, dev2.DeviceSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("dev2 should remain live: %d %s", r.Code, r.Body)
+	}
+
+	// Subject-wide back-channel logout (no sid) revokes dev2 as well.
+	subLogout := idp.LogoutToken(t, "alice", "", func(c map[string]any) {
+		c["org_id"] = orgA
+		c["iat"] = time.Now().Add(5 * time.Second).Unix()
+	})
+	slReq := httptest.NewRequest(http.MethodPost, "/api/auth/oidc/backchannel-logout", strings.NewReader(url.Values{"logout_token": {subLogout}}.Encode()))
+	slReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	slRec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(slRec, slReq)
+	if slRec.Code != http.StatusOK {
+		t.Fatalf("subject logout: %d %s", slRec.Code, slRec.Body)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev2.DeviceID, dev2.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+		t.Fatalf("dev2 after subject logout = %d %s, want 401 device_revoked", r.Code, r.Body)
+	}
+
+	// Mint dev3 and verify SSO config change (endSSOSessions) revokes it with 401 device_revoked.
+	c3 := hostedClaims(true)
+	c3["sid"] = "sid-dev-3"
+	c3["iat"] = time.Now().Add(10 * time.Second).Unix()
+	dev3, r3 := nativeStartAndExchange(t, srv, idp, c3, pk, "198.51.100.61:1")
+	if r3.Code != http.StatusOK {
+		t.Fatalf("dev3 exchange: %d %s", r3.Code, r3.Body)
+	}
+	if err := srv.endSSOSessions(); err != nil {
+		t.Fatalf("endSSOSessions: %v", err)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev3.DeviceID, dev3.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+		t.Fatalf("dev3 after endSSOSessions = %d %s, want 401 device_revoked", r.Code, r.Body)
+	}
+
+	// Mint dev3b and verify self-deregister removes it and writes a 100-day tombstone.
+	c3b := hostedClaims(true)
+	c3b["sid"] = "sid-dev-3b"
+	c3b["iat"] = time.Now().Add(12 * time.Second).Unix()
+	dev3b, r3b := nativeStartAndExchange(t, srv, idp, c3b, pk, "198.51.100.61:1")
+	if r3b.Code != http.StatusOK {
+		t.Fatalf("dev3b exchange: %d %s", r3b.Code, r3b.Body)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodPost, "/api/notifications/native/deregister", dev3b.DeviceID, dev3b.DeviceSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("self-deregister = %d %s, want 200", r.Code, r.Body)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev3b.DeviceID, dev3b.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+		t.Fatalf("dev3b after self-deregister = %d %s, want 401 device_revoked", r.Code, r.Body)
+	}
+
+	// Mint dev4, deactivate user (without removing device row) -> native SSO device gets 401 device_revoked.
+	c4 := hostedClaims(true)
+	c4["sid"] = "sid-dev-4"
+	c4["iat"] = time.Now().Add(15 * time.Second).Unix()
+	dev4, r4 := nativeStartAndExchange(t, srv, idp, c4, pk, "198.51.100.62:1")
+	if r4.Code != http.StatusOK {
+		t.Fatalf("dev4 exchange: %d %s", r4.Code, r4.Body)
+	}
+	if _, err := srv.users.Deactivate(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev4.DeviceID, dev4.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+		t.Fatalf("deactivated user native device = %d %s, want 401 device_revoked", r.Code, r.Body)
+	}
+
+	// DB fault (closed user state store) MUST return 5xx (503), NEVER 401!
+	if err := uStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	faultRec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev4.DeviceID, dev4.DeviceSecret, nil)
+	if faultRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("DB fault during device auth = %d %s, want 503 (never 401)", faultRec.Code, faultRec.Body)
+	}
+}
+
+// TestNativeRoutesHostedOnlyAndFallbackPages verifies spec §10.2 row 15:
+// single-tenant mode returns 404 on native routes, /auth/android/callback sends strict
+// SHA-256 CSP + no-store + no-referrer + fragment clearing even during a DB outage, and
+// /.well-known/assetlinks.json returns 404 when unset and 200 JSON (no redirects) when set.
+func TestNativeRoutesHostedOnlyAndFallbackPages(t *testing.T) {
+	// Single-tenant server: all native routes return 404.
+	singleSrv, _ := setupSSOTestServer(t)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/auth/native/oidc/start"},
+		{http.MethodPost, "/api/auth/native/oidc/exchange"},
+		{http.MethodGet, nativeCallbackPath},
+		{http.MethodGet, "/.well-known/assetlinks.json"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		singleSrv.routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("single-tenant %s %s = %d, want 404", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Hosted server: /auth/android/callback strict CSP, no-store, no-referrer, clears #kh=,
+	// never echoes code, never sets cookies, and works even if globalStore is closed.
+	hostedSrv, _, _ := nativeMultiSSOServer(t)
+	if err := hostedSrv.globalStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, nativeCallbackPath+"?code=SECRET_OAUTH_CODE&state=abc", nil)
+	cbRec := httptest.NewRecorder()
+	hostedSrv.routes().ServeHTTP(cbRec, cbReq)
+	sum := sha256.Sum256([]byte(nativeCallbackScript))
+	wantCSP := "default-src 'none'; script-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) +
+		"'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	body := cbRec.Body.String()
+	if cbRec.Code != http.StatusOK ||
+		cbRec.Header().Get("Content-Security-Policy") != wantCSP ||
+		cbRec.Header().Get("Cache-Control") != "no-store" ||
+		cbRec.Header().Get("Referrer-Policy") != "no-referrer" ||
+		len(cbRec.Result().Cookies()) != 0 ||
+		!strings.Contains(body, "<script>"+nativeCallbackScript+"</script>") ||
+		strings.Contains(body, "SECRET_OAUTH_CODE") ||
+		strings.Contains(body, "intent://") ||
+		strings.Count(body, "<script") != 1 {
+		t.Fatalf("unexpected fallback page: code=%d hdr=%v body=%s", cbRec.Code, cbRec.Header(), body)
+	}
+
+	// /.well-known/assetlinks.json: 404 when unset, 200 JSON no-redirect when configured.
+	unsetRec := httptest.NewRecorder()
+	hostedSrv.routes().ServeHTTP(unsetRec, httptest.NewRequest(http.MethodGet, "/.well-known/assetlinks.json", nil))
+	if unsetRec.Code != http.StatusNotFound {
+		t.Fatalf("assetlinks unset = %d, want 404", unsetRec.Code)
+	}
+	wantAssetLinks := `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["AA:BB"]}}]`
+	hostedSrv.androidAssetLinks = wantAssetLinks
+	setRec := httptest.NewRecorder()
+	hostedSrv.routes().ServeHTTP(setRec, httptest.NewRequest(http.MethodGet, "/.well-known/assetlinks.json", nil))
+	if setRec.Code != http.StatusOK ||
+		setRec.Header().Get("Content-Type") != "application/json" ||
+		setRec.Header().Get("Cache-Control") != "public, max-age=3600" ||
+		setRec.Header().Get("Location") != "" ||
+		setRec.Body.String() != wantAssetLinks {
+		t.Fatalf("assetlinks configured: code=%d hdr=%v body=%s", setRec.Code, setRec.Header(), setRec.Body)
+	}
+}

@@ -749,6 +749,10 @@ func (c *SSOTokenClaims) freshAuthTime(start, now time.Time) bool {
 	return !at.Before(start.Truncate(time.Second)) && !at.After(now) && !at.After(time.Unix(c.IssuedAt, 0))
 }
 
+// ErrCodeExpired indicates the provider rejected the authorization code with
+// OAuth2 error "invalid_grant" (e.g. expired or already redeemed).
+var ErrCodeExpired = errors.New("authorization code expired")
+
 // Exchange redeems the authorization code and returns claims only from an ID
 // token that verified against the provider's JWKS.
 func (p *Provider) Exchange(ctx context.Context, code, codeVerifier, nonce string) (*SSOTokenClaims, error) {
@@ -756,6 +760,10 @@ func (p *Provider) Exchange(ctx context.Context, code, codeVerifier, nonce strin
 
 	tok, err := p.oauth.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", codeVerifier))
 	if err != nil {
+		var ret *oauth2.RetrieveError
+		if errors.As(err, &ret) && ret.ErrorCode == "invalid_grant" {
+			return nil, fmt.Errorf("token exchange failed: %w: %w", ErrCodeExpired, err)
+		}
 		return nil, fmt.Errorf("token exchange failed: %w", err)
 	}
 

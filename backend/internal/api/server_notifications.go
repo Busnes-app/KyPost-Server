@@ -823,6 +823,22 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 			http.Error(w, "deviceId is required", http.StatusBadRequest)
 			return
 		}
+		existingDev, foundDev, derr := store.GetNativeDeviceStrict(deviceID)
+		if derr != nil {
+			http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+			return
+		}
+		if foundDev && existingDev.SSOIssuer != "" {
+			if existingDev.UserID == "" {
+				if ac, ok := authFromContext(r); ok {
+					existingDev.UserID = ac.UserID
+				}
+			}
+			if err := s.recordRevokedNativeDevice(r.Context(), existingDev); err != nil {
+				http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+				return
+			}
+		}
 		removed, err := store.RemoveNativeDevice(deviceID)
 		if err != nil {
 			http.Error(w, "failed to remove native device", http.StatusInternalServerError)
@@ -893,6 +909,17 @@ func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.R
 		if strings.TrimSpace(device.DeviceID) == "" {
 			continue
 		}
+		if device.SSOIssuer != "" {
+			if device.UserID == "" {
+				if ac, ok := authFromContext(r); ok {
+					device.UserID = ac.UserID
+				}
+			}
+			if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
+				http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
+				return
+			}
+		}
 		ok, err := store.RemoveNativeDevice(device.DeviceID)
 		if err != nil {
 			http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
@@ -933,6 +960,15 @@ func (s *Server) handleNotificationNativeDeregister(w http.ResponseWriter, r *ht
 	if err != nil {
 		http.Error(w, "failed to open user state", http.StatusInternalServerError)
 		return
+	}
+	if device.SSOIssuer != "" {
+		if device.UserID == "" {
+			device.UserID = userID
+		}
+		if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
+			http.Error(w, "failed to remove device", http.StatusInternalServerError)
+			return
+		}
 	}
 	if _, err := store.RemoveNativeDevice(device.DeviceID); err != nil {
 		http.Error(w, "failed to remove device", http.StatusInternalServerError)

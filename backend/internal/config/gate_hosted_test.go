@@ -4,6 +4,8 @@ package config
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -117,5 +119,24 @@ func TestHostedBuildRefusesZentri(t *testing.T) {
 		if err := CheckBuildIssuer(issuer); err == nil {
 			t.Errorf("%q accepted", issuer)
 		}
+	}
+}
+
+// A hosted start refuses a bad, missing, or empty (`[]`) KY_ANDROID_ASSETLINKS_JSON value.
+func TestHostedBuildRefusesBadAssetLinks(t *testing.T) {
+	for name, raw := range map[string]string{
+		"bad":     `{"not":"an array"}`,
+		"missing": filepath.Join(t.TempDir(), "none.json"),
+		"empty":   `[]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(AndroidAssetLinksEnv, raw)
+			if _, err := AndroidAssetLinks(); err == nil || !strings.Contains(err.Error(), AndroidAssetLinksEnv) {
+				t.Fatalf("hosted build accepted %s assetlinks: %v", name, err)
+			}
+			if err := CheckEnv(); err == nil || !strings.Contains(err.Error(), AndroidAssetLinksEnv) {
+				t.Fatalf("CheckEnv accepted %s assetlinks: %v", name, err)
+			}
+		})
 	}
 }
