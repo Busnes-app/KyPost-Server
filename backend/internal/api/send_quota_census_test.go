@@ -27,7 +27,7 @@ var sendCallers = map[string]string{
 	"mailmsg.DeliverID":             "transport wrapper reached from charged durable native claims",
 	"mailmsg.DeliverDirect":         "tracked transport wrapper reached from charged durable native claims",
 	"mailmsg.deliverID":             "shared transport body reached only through the two transport wrappers",
-	"sso.deliverDirect":             "per-recipient transport after the same charged outbox claim as sso.deliver",
+	"sso.submitDelivery":            "submits local and remote deliveries only after an admitted, charged outbox claim",
 	"sso.deliverLocal":              "same-cell local handoff after the same charged outbox claim as sso.deliver",
 	"api.finishNativeDirectSend":    "a sink reached only from finishNativeSend; recipients charged before enqueue",
 	"api.handleMailSend":            "admitSend",
