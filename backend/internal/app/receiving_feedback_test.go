@@ -128,6 +128,10 @@ func TestCellFeedbackRoutingRefusesForeignAndOversizedReports(t *testing.T) {
 	if got, err := st.Suppressions(ctx, "sender", time.Now().Unix()); err != nil || len(got) != 0 {
 		t.Fatalf("refused reports changed policy: %v, %v", got, err)
 	}
+	wrongBounce := "b+" + strings.Repeat("b", 48) + "@" + testFeedbackDomain
+	if err := r.receiveFeedback(ctx, "bad-bounce", "fbl@"+testFeedbackDomain+"\n"+wrongBounce, bytes.NewReader(raw)); err == nil || receivingExit(err) != 4 {
+		t.Fatalf("DATA accepted mismatched bounce tag: %v", err)
+	}
 	if err := r.receiveFeedback(ctx, "valid", "fbl@"+testFeedbackDomain, bytes.NewReader(raw)); err != nil {
 		t.Fatal(err)
 	}

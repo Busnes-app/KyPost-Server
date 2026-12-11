@@ -60,19 +60,18 @@ func verifyDirectReporter(ctx context.Context, raw []byte, report directfeedback
 }
 
 // ProcessDirectFeedback is the common HTTP and receiving-tier trust boundary.
-// route is empty for an HTTP collector, fbl for ARF, or b+<id> for a DSN.
-func ProcessDirectFeedback(ctx context.Context, ledger *state.Store, stateDir string, raw []byte, reporters []directfeedback.Reporter, route string, lookupTXT func(context.Context, string) ([]string, error)) (state.DirectDelivery, string, error) {
+// routes contains the admitted SMTP feedback local parts, or nil for a collector.
+// The signed report determines its kind; each bounce tag must bind to its ID.
+func ProcessDirectFeedback(ctx context.Context, ledger *state.Store, stateDir string, raw []byte, reporters []directfeedback.Reporter, routes []string, lookupTXT func(context.Context, string) ([]string, error)) (state.DirectDelivery, string, error) {
 	var empty state.DirectDelivery
 	report, err := directfeedback.Parse(raw)
 	if err != nil {
 		return empty, "", err
 	}
-	expectedRoute := "fbl"
-	if report.Kind == state.SESHard {
-		expectedRoute = "b+" + report.ID
-	}
-	if route != "" && route != expectedRoute {
-		return empty, "", DirectReportDenied("report does not match its feedback address")
+	for _, route := range routes {
+		if route != "fbl" && route != "b+"+report.ID {
+			return empty, "", DirectReportDenied("report does not match its feedback address")
+		}
 	}
 	verified, err := verifyDirectReporter(ctx, raw, report, reporters, lookupTXT)
 	if err != nil {

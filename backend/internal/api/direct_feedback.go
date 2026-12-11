@@ -38,7 +38,7 @@ func (s *Server) handleDirectFeedback(w http.ResponseWriter, r *http.Request) {
 	if s.dnsResolver != nil {
 		lookupTXT = s.dnsResolver.LookupTXT
 	}
-	d, kind, err := sso.ProcessDirectFeedback(ctx, s.globalStore, s.stateDir, raw, reporters, "", lookupTXT)
+	d, kind, err := sso.ProcessDirectFeedback(ctx, s.globalStore, s.stateDir, raw, reporters, nil, lookupTXT)
 	var denied sso.DirectReportDenied
 	switch {
 	case errors.Is(err, directfeedback.ErrReport):

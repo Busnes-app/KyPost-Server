@@ -31,10 +31,14 @@ func (r *receivingRuntime) feedbackRoute(recipient string) (string, error) {
 	return local, nil
 }
 
-func (r *receivingRuntime) receiveFeedback(ctx context.Context, id, recipient string, input io.Reader) error {
-	route, err := r.feedbackRoute(recipient)
-	if err != nil {
-		return &receivingCommandError{err: errors.New("invalid feedback recipient"), code: 4}
+func (r *receivingRuntime) receiveFeedback(ctx context.Context, id, recipients string, input io.Reader) error {
+	var routes []string
+	for recipient := range strings.SplitSeq(recipients, "\n") {
+		route, err := r.feedbackRoute(recipient)
+		if err != nil {
+			return &receivingCommandError{err: errors.New("invalid feedback recipient"), code: 4}
+		}
+		routes = append(routes, route)
 	}
 	raw, err := readReceivingMessageLimit(ctx, input, directfeedback.MaxReport)
 	if errors.Is(err, ingress.ErrCapacity) {
@@ -51,7 +55,7 @@ func (r *receivingRuntime) receiveFeedback(ctx context.Context, id, recipient st
 	if r.hostedLookupTXT != nil {
 		lookup = r.hostedLookupTXT
 	}
-	d, kind, err := sso.ProcessDirectFeedback(ctx, r.state, r.stateDir, raw, reporters, route, lookup)
+	d, kind, err := sso.ProcessDirectFeedback(ctx, r.state, r.stateDir, raw, reporters, routes, lookup)
 	var denied sso.DirectReportDenied
 	switch {
 	case errors.Is(err, directfeedback.ErrReport), errors.As(err, &denied):

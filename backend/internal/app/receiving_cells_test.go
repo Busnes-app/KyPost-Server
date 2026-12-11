@@ -561,14 +561,15 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		kind, id, recipient, original string
+		kind, id, original string
+		recipients         []string
 	}{
-		{state.SESComplaint, strings.Repeat("a", 48), "fbl@" + testFeedbackDomain, "arf@external.test"},
-		{state.SESHard, strings.Repeat("b", 48), "b+" + strings.Repeat("b", 48) + "@" + testFeedbackDomain, "dsn@external.test"},
+		{state.SESComplaint, strings.Repeat("a", 48), "arf@external.test", []string{"fbl@" + testFeedbackDomain, "b+" + strings.Repeat("a", 48) + "@" + testFeedbackDomain}},
+		{state.SESHard, strings.Repeat("b", 48), "dsn@external.test", []string{"b+" + strings.Repeat("b", 48) + "@" + testFeedbackDomain}},
 	} {
 		recordFeedbackFixture(t, a.r.state, a.created[0].ID, receivingOrgA, tc.id, tc.original)
 		raw := feedback.sign(tc.id, tc.kind, tc.original, "Report")
-		if err := sendFeedbackSMTP(smtp, tc.recipient, raw); err != nil {
+		if err := sendFeedbackSMTP(smtp, raw, tc.recipients...); err != nil {
 			t.Fatalf("signed %s report: %v", tc.kind, err)
 		}
 	}
@@ -577,7 +578,7 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 		t.Fatalf("feedback not processed in its own cell: %v %v, peer calls=%d", got, err, b.conns.Load()-beforeB)
 	}
 	raw := feedback.sign(strings.Repeat("c", 48), state.SESComplaint, "", strings.Repeat("fixture\r\n", directfeedback.MaxReport/8))
-	err = sendFeedbackSMTP(smtp, "fbl@"+testFeedbackDomain, raw)
+	err = sendFeedbackSMTP(smtp, raw, "fbl@"+testFeedbackDomain)
 	if !errors.As(err, &rejection) || rejection.Code != 552 {
 		t.Fatalf("oversized SMTP report did not get 552: %v", err)
 	}
@@ -593,12 +594,14 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 	}
 }
 
-func sendFeedbackSMTP(s *smtp.Client, recipient string, raw []byte) error {
+func sendFeedbackSMTP(s *smtp.Client, raw []byte, recipients ...string) error {
 	if err := s.Mail(""); err != nil {
 		return err
 	}
-	if err := s.Rcpt(recipient); err != nil {
-		return err
+	for _, recipient := range recipients {
+		if err := s.Rcpt(recipient); err != nil {
+			return err
+		}
 	}
 	w, err := s.Data()
 	if err != nil {

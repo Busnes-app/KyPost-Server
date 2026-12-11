@@ -610,8 +610,9 @@ the profile before publishing that domain's MX records. Point them only at
 that cell's receiving tier.
 
 SMTP accepts `fbl@<code>.fb.krotrimail.com` for ARF and
-`b+<48-lowercase-hex>@<code>.fb.krotrimail.com` for DSN. The DSN's returned
-delivery ID must match its bounce address. The feedback namespace is reserved.
+`b+<48-lowercase-hex>@<code>.fb.krotrimail.com` for DSN. The signed report
+determines its kind, and every accepted bounce address must match its returned
+delivery ID. A report addressed to both routes is processed once. The feedback namespace is reserved.
 Foreign feedback domains and unknown local parts get a permanent RCPT refusal
 without mailbox lookup or a request to another cell. Reports go directly to the
 feedback ledger and never enter the mailbox spool or scanner.
