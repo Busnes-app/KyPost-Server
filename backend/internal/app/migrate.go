@@ -190,6 +190,10 @@ func openStores(logger *logging.Logger, configDir, stateDir string, legacyPrefs 
 	if err != nil {
 		return nil, nil, fmt.Errorf("create state store: %w", err)
 	}
+	if err := store.SealAllPushAuth(context.Background()); err != nil {
+		_ = store.Close()
+		return nil, nil, fmt.Errorf("seal push auth secrets: %w", err)
+	}
 	return usersStore, store, nil
 }
 

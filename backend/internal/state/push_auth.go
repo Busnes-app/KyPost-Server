@@ -1,17 +1,22 @@
 package state
 
 import (
+	"context"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
 
@@ -21,8 +26,9 @@ import (
 // does not open. A sealed value is pushAuthPrefix + the JSON envelope; plaintext
 // secrets are base64url, so the prefix never collides with a legacy row.
 const (
-	pushAuthPrefix = "kpps1:"
-	pushAuthLabel  = "kypost/webpush-auth/v1"
+	pushAuthPrefix      = "kpps1:"
+	pushAuthLabel       = "kypost/webpush-auth/v1"
+	metaPushAuthSweptAt = "push_auth_swept_at"
 )
 
 func pushAuthKey() ([]byte, error) {
@@ -82,6 +88,11 @@ func openPushAuth(table, rowID, stored string) (string, error) {
 // UPDATE (it matches only the plaintext it read), so a rerun after a crash seals
 // what is left and never double-seals, and a concurrent re-registration wins.
 func sealStoredPushAuth(db *sql.DB) error {
+	return sealStoredPushAuthDB(db, !dbbackend.Postgres())
+}
+
+func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
+	var updated int64
 	for _, t := range []struct{ table, id string }{{"notifications", "endpoint"}, {"native_devices", "device_id"}} {
 		rows, err := db.Query(`SELECT ` + t.id + `, auth FROM ` + t.table + ` WHERE auth <> '' AND auth NOT LIKE '` + pushAuthPrefix + `%'`)
 		if err != nil {
@@ -105,12 +116,123 @@ func sealStoredPushAuth(db *sql.DB) error {
 			if err != nil {
 				return err
 			}
-			if _, err := db.Exec(`UPDATE `+t.table+` SET auth = ? WHERE `+t.id+` = ? AND auth = ?`, sealed, r.id, r.auth); err != nil {
+			res, err := db.Exec(`UPDATE `+t.table+` SET auth = ? WHERE `+t.id+` = ? AND auth = ?`, sealed, r.id, r.auth)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				updated += n
+			}
+		}
+	}
+	// When an existing SQLite DB actually upgraded plaintext rows, VACUUM and
+	// truncate the WAL so the overwritten plaintext bytes do not remain in old
+	// pages or WAL frames.
+	if updated > 0 && scrubSQLite {
+		if _, err := db.Exec(`VACUUM`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sealExistingStateDB(dbPath string, pg bool) error {
+	var (
+		db  *sql.DB
+		err error
+	)
+	if pg {
+		db, err = dbbackend.Open(dbPath, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: false})
+	} else {
+		db, err = openSQLiteDB(dbPath, "")
+	}
+	if err != nil {
+		return fmt.Errorf("open %s for push auth sweep: %w", dbPath, err)
+	}
+	sealErr := sealStoredPushAuthDB(db, !pg)
+	closeErr := db.Close()
+	return errors.Join(sealErr, closeErr)
+}
+
+// SealAllPushAuth sweeps every existing account and extra-mailbox state store
+// (including inactive or dormant accounts) under the root state directory,
+// sealing any plaintext WebPush auth secrets in state.db, state.json, and
+// state.json.migrated. Completion is recorded in the root state store only
+// after every store and file succeeds, so startup surfaces failures before
+// reporting readiness and retries on the next boot.
+func (s *Store) SealAllPushAuth(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	swept, err := metaString(s.db, metaPushAuthSweptAt)
+	if err != nil {
+		return err
+	}
+	if swept != "" {
+		return nil
+	}
+
+	pg, err := dbbackend.Held(filepath.Join(s.baseDir, "state.db"))
+	if err != nil {
+		return fmt.Errorf("check backend for push auth sweep: %w", err)
+	}
+	if err := sealStoredPushAuthDB(s.db, !pg); err != nil {
+		return err
+	}
+	if err := sealMigratedStateFile(s.path() + ".migrated"); err != nil {
+		return err
+	}
+
+	trees := []string{
+		filepath.Join(s.baseDir, "users"),
+		filepath.Join(s.baseDir, "mailboxes"),
+	}
+	if pg {
+		paths, err := dbbackend.StoresUnder(ctx, Kind, trees...)
+		if err != nil {
+			return fmt.Errorf("list state stores for push auth sweep: %w", err)
+		}
+		for _, dbPath := range paths {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := sealExistingStateDB(dbPath, true); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	for _, root := range trees {
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+			if errors.Is(walkErr, os.ErrNotExist) && path == root {
+				return nil
+			}
+			if walkErr != nil {
+				return walkErr
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			switch entry.Name() {
+			case "state.db":
+				if !pg {
+					return sealExistingStateDB(path, false)
+				}
+			case "state.json", "state.json.migrated":
+				return sealMigratedStateFile(path)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return setMeta(s.db, metaPushAuthSweptAt, time.Now().UTC().Format(time.RFC3339))
 }
 
 // sealMigratedStateFile seals any plaintext WebPush auth secrets left in a
