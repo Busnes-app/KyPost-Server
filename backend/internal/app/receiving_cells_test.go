@@ -587,8 +587,8 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 	invalidMixed := bytes.Replace(validMixed, []byte("Valid mixed report"), []byte("Forged mixed report"), 1)
 	oversizedMixed := feedback.sign(mixedID, state.SESComplaint, "mixed@external.test", strings.Repeat("fixture\r\n", directfeedback.MaxReport/8))
 	mixedPayloads := map[string][]byte{"valid": validMixed, "invalid": invalidMixed, "oversized": oversizedMixed}
-	snapshotIngress := func(c *cellHost) (total int, nonStaged int) {
-		list, err := c.r.holding.List(context.Background(), "", 0, 100)
+	snapshotIngress := func(c *cellHost, gateway string) (total int, nonStaged int) {
+		list, err := c.r.holding.List(context.Background(), gateway, 0, 100)
 		if err != nil {
 			t.Fatalf("list ingress deliveries: %v", err)
 		}
@@ -599,8 +599,8 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 		}
 		return len(list), nonStaged
 	}
-	beforeTotalA, beforeNonStagedA := snapshotIngress(a)
-	beforeTotalB, beforeNonStagedB := snapshotIngress(b)
+	beforeTotalA, beforeNonStagedA := snapshotIngress(a, "mx-a")
+	beforeTotalB, beforeNonStagedB := snapshotIngress(b, "mx-a")
 	for _, tc := range []struct {
 		listener string
 		client   *smtp.Client
@@ -620,10 +620,10 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 			}
 		}
 	}
-	if afterTotalA, _ := snapshotIngress(a); afterTotalA != beforeTotalA {
+	if afterTotalA, _ := snapshotIngress(a, "mx-a"); afterTotalA != beforeTotalA {
 		t.Fatalf("feedback-listener / feedback-first mixed attempts staged ingress rows on cell A: before=%d after=%d", beforeTotalA, afterTotalA)
 	}
-	if afterTotalB, _ := snapshotIngress(b); afterTotalB != beforeTotalB {
+	if afterTotalB, _ := snapshotIngress(b, "mx-a"); afterTotalB != beforeTotalB {
 		t.Fatalf("feedback-listener / feedback-first mixed attempts staged ingress rows on cell B: before=%d after=%d", beforeTotalB, afterTotalB)
 	}
 	for payloadName, payload := range mixedPayloads {
@@ -635,10 +635,10 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 			t.Fatalf("reset after mixed rejection (mailbox, mailbox-first, %s): %v", payloadName, err)
 		}
 	}
-	if _, afterNonStagedA := snapshotIngress(a); afterNonStagedA != beforeNonStagedA {
+	if _, afterNonStagedA := snapshotIngress(a, "mx-a"); afterNonStagedA != beforeNonStagedA {
 		t.Fatalf("mailbox-first mixed attempts committed ingress deliveries on cell A: before=%d after=%d", beforeNonStagedA, afterNonStagedA)
 	}
-	if _, afterNonStagedB := snapshotIngress(b); afterNonStagedB != beforeNonStagedB {
+	if _, afterNonStagedB := snapshotIngress(b, "mx-a"); afterNonStagedB != beforeNonStagedB {
 		t.Fatalf("mailbox-first mixed attempts committed ingress deliveries on cell B: before=%d after=%d", beforeNonStagedB, afterNonStagedB)
 	}
 	if held, err := a.r.holding.HeldBytesByMailbox(context.Background()); err != nil || len(held) != 0 {
