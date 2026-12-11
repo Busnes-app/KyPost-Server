@@ -312,9 +312,12 @@ effects run outside that transaction, with explicit durable input/fence contract
      1. Parse bounded JSON (≤16 KiB) and run preliminary read-only verification of the Ed25519 receipt
         signature, `key.state IN ('active', 'verify_only')`, per-key `[activated_at - 5m, last_signed_t +
         5m]` and global DB-time window, `cid == messageRef.copy_id`, caller authorization, paid+aged org
-        eligibility, `ip_source != 'none'`, account daily caps (50 reports/day, 10 outside ARFs/day), and
-        (for retries) `arf_state = 'rate_limited'` + `DB now() >= arf_next_eligible_at`. Invalid,
-        unauthorized, or ineligible requests fail immediately with **zero** RDAP or ASN network traffic.
+        eligibility, `ip_source != 'none'`, and daily caps: for new nonces check both 50 reports/day and 10
+        outside ARFs/day; for retries of an already-recorded intent keyed by `(cell_id, actor_account_id,
+        nonce)`, exempt it from the 50-report/day admission check while requiring `intent_status = 'active'`,
+        `arf_state = 'rate_limited'`, `DB now() >= arf_next_eligible_at`, and remaining 10-outside-ARF/day
+        allowance. Invalid, unauthorized, or ineligible requests fail immediately with **zero** RDAP or ASN
+        network traffic.
      2. Read the PostgreSQL-backed 24-hour cache `rdap_asn_cache(cell_id, ip, contact, asn, negative,
         expires_at)`. On a live hit (`expires_at > DB now()`), use the cached result immediately with zero
         network traffic.
@@ -656,7 +659,8 @@ Only when the user ticks the per-message checkbox. There is no automatic path.
     raw `Received`, no sender local part, and no reporter addresses/aliases are included in the ARF.
   - The server synthesizes an RFC 5965 ARF (`Feedback-Type: abuse`) exclusively from the edge-signed receipt
     payload (`authenticated_domain = domain(receipt.sender)`):
-    - Machine part (`message/feedback-report`): `Feedback-Type: abuse`, `Version: 1`, `Source-IP: <edge-
+    - Machine part (`message/feedback-report`, RFC 5965 §3.1): `Feedback-Type: abuse`, `User-Agent:
+      KyPost/1.0` (fixed platform identifier, never user/client info), `Version: 1`, `Source-IP: <edge-
       recorded receipt.ip>`, `Arrival-Date: <receipt.t truncated to UTC hour>`, `Reported-Domain:
       <authenticated_domain>`.
     - Evidence part (`text/rfc822-headers`), synthesized **exclusively** from domain-level receipt metadata:
@@ -1071,17 +1075,21 @@ None of these can be done by agents.
   - Never sent without the per-message checkbox (which displays the explicit correlation disclosure); refused
     for trial/unaged orgs and `ip_source = 'none'`; request strictly bounded to ≤16 KiB JSON (no raw MIME
     upload).
-  - Minimized `text/rfc822-headers` test confirms `From: redacted@<authenticated_domain>` (sender local part
-    never appears), `To: redacted@redacted.invalid`, UTC-hour `Date`, normalized `Authentication-Results`,
-    zero body, zero `Subject`, zero `Message-ID`, zero `DKIM-Signature` (`b`/`bh`/`t`), zero raw `Received`,
-    zero `Reply-To`/`Bcc`/`X-*`, and zero current or deleted reporter aliases.
+  - Minimized RFC 5965 ARF test confirms mandatory `Feedback-Type: abuse`, fixed `User-Agent: KyPost/1.0`,
+    and `Version: 1` in `message/feedback-report`, plus `From: redacted@<authenticated_domain>` (sender local
+    part never appears), `To: redacted@redacted.invalid`, UTC-hour `Date`, normalized
+    `Authentication-Results`, zero body, zero `Subject`, zero `Message-ID`, zero `DKIM-Signature`
+    (`b`/`bh`/`t`), zero raw `Received`, zero `Reply-To`/`Bcc`/`X-*`, and zero current or deleted reporter
+    aliases.
   - RDAP malicious redirect, referral loop, oversized body, and DNS-rebinding fixtures are refused.
   - Dedicated automated-report SMTP sender refuses private/loopback/reserved MX targets, uses port 25 only,
     uses null envelope sender `<>`, `Auto-Submitted: auto-generated`, loop suppression, enforces the cell
     in-flight SMTP lease cap, and never retries after SMTP envelope/DATA ambiguity.
   - Concurrent multi-replica budget tests prove all 7 scopes hold atomically on DB time, fail closed on
     missing ASN/contact, return `429` + `Retry-After` without persisting message bytes, and permit exactly
-    one successful retry on the same nonce once `DB now() >= arf_next_eligible_at`.
+    one successful retry on the same nonce once `DB now() >= arf_next_eligible_at` (including when the
+    actor's 50th report of the day committed as `rate_limited`, exempt from the 50/day new-report cap while
+    still enforcing the 10-outside-ARF/day cap).
 - **Staff review queue, domain blocks & crash-safe Spamhaus.**
   - Three paid orgs hitting `5 addresses / 3 orgs / 25%` never create an automatic block; they transition
     `domain_review_state` from `collecting` to `open`.
