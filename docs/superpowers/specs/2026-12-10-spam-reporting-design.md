@@ -322,9 +322,11 @@ effects run outside that transaction, with explicit durable input/fence contract
         with **zero** RDAP or ASN network traffic and zero state changes. On dialog preflight (`POST
         /api/mail/spam-reports/destination`) or `429` retry, ineligible or over-cap requests also stop here
         with zero network traffic; on an **initial submit** (`POST /api/mail/spam-reports` with
-        `reportOutside = true`), if the receipt is valid and authorized but outside-ARF caps/eligibility fail,
-        skip RDAP/ASN with **zero** network traffic and still proceed into Transaction 1 so Move to Junk and
-        local effects commit normally (recording `arf_state = 'rate_limited'` or `'not_sent'`).
+        `reportOutside = true`), if the receipt is valid and authorized but the preliminary read-only check
+        sees 50 reports/day reached, 10 outside ARFs/day reached, `ip_source = 'none'`, or paid+aged org
+        ineligibility, skip RDAP/ASN with **zero** network traffic and proceed directly into Transaction 1 so
+        the authoritative transactional mapping below decides the exact outcome (either move-only on 50/day,
+        or local effects + Move to Junk with `arf_state = 'not_sent'` / `'rate_limited'`).
      2. Read the PostgreSQL-backed 24-hour cache `rdap_asn_cache(cell_id, ip, contact, asn, negative,
         expires_at)`. On a live hit (`expires_at > DB now()`), use the cached result immediately with zero
         network traffic.
@@ -369,7 +371,10 @@ effects run outside that transaction, with explicit durable input/fence contract
         window against live **`clock_timestamp()`** (`receipt.t >= clock_timestamp() - interval '30 days'`
         and `receipt.t <= clock_timestamp() + interval '5 minutes'`, NOT transaction-start `now()`, so a
         transaction stalled across fence expiry can never pass validation after the fence is pruned), `cid`,
-        caller authorization, and eligibility so revocation and expiry remain strictly linearizable.
+        and caller authorization (failing/rolling back on any violation so revocation and expiry remain
+        strictly linearizable); simultaneously snapshot the caller's live paid+aged org eligibility inside
+        this transaction (if ineligible, downgrade `reportOutside` and P5 sample sharing rather than aborting
+        local Mark as Spam effects).
       - Check `SELECT 1 FROM spam_report_cancel_fences WHERE cell_id = $1 AND actor_account_id = $2 AND nonce
         = $3 FOR UPDATE`. If a pre-intent cancellation fence exists (e.g., **Not Spam** arrived during a
         cache-miss RDAP/ASN lookup), roll back immediately with **zero** side effects (zero 50-report/day
@@ -434,32 +439,38 @@ effects run outside that transaction, with explicit durable input/fence contract
         intent_id, actor_account_id, nonce)`. `krotri_input_ciphertext` is deleted **only** atomically inside
         the transaction that transitions `krotri_state` to a terminal state (`done` or
         `expired_undelivered`).
-      - Outside ARF (`reportOutside = true`, P4):
-        - If the pre-transaction RDAP/ASN gate already ended in a negative/permanent failure (no valid abuse
-          contact or ASN) or ineligible outside-ARF state: commit directly with **`arf_state = 'not_sent'`**
-          (`arf_reason = 'destination_unavailable'` or `'ineligible'`, zero ARF meter debits, zero DB lease
-          row, local effects + Move to Junk still committed normally).
-        - If the pre-transaction RDAP/ASN gate ended in transient contention, lookup-budget exhaustion, or
-          lookup timeout/error: commit directly with **`arf_state = 'rate_limited'`** (`arf_next_eligible_at =
-          clock_timestamp() + retry_after`, zero ARF meter debits, zero DB lease row, local effects + Move to
-          Junk still committed normally, returning HTTP `429` + `Retry-After` along with the committed local
-          intent state).
-        - Otherwise (RDAP/ASN succeeded): check replica slot acquired above, then acquire 1 of the cell's **8
-          PostgreSQL `arf_inflight_leases` slots** (pruning expired leases under
-          `pg_advisory_xact_lock(arf_inflight_lock_id)`) AND check/reserve all 7 shared rate-meter scopes (§4)
-          in deterministic key order inside **this same transaction**, keyed by `(cell_id, actor_account_id,
-          nonce)`.
-          - Only if replica capacity, cell capacity (≤8), AND all 7 rate meters succeed: generate a fresh
-            opaque `arf_claim_token`, insert `arf_inflight_leases(arf_claim_token, intent_id, lease_until =
-            clock_timestamp() + interval '90 seconds')`, debit the 7 meters, and commit directly with
-            **`arf_state = 'in_flight'`**, `arf_claim_token`, and `arf_lease_until = clock_timestamp() +
-            interval '90 seconds'` (irrevocable authority transfer).
-          - If replica capacity, cell capacity, OR any rate meter rejects: debit **zero** rate meters, insert
-            **zero** DB lease row, release any acquired replica slot on return, and commit directly with
-            **`arf_state = 'rate_limited'`** (`arf_next_eligible_at = clock_timestamp() + retry_after`,
-            returning HTTP `429` + `Retry-After`). There is **no `pending` state** for `arf_state` (`skipped |
-            rate_limited | in_flight | sent | not_sent | unknown | canceled`), and **zero** receipt or ARF
-            input bytes are persisted in PostgreSQL.
+      - Outside ARF (`reportOutside = true`, P4 — exhaustive deterministic mapping after step 2's 50-report/
+        day check has already rolled back with move-to-Junk-only if `≥50/day`):
+        1. **Paid/aged org ineligible or `ip_source = 'none'` (from Transaction 1's authoritative snapshot):**
+           commit local effects + Move to Junk normally with **`arf_state = 'not_sent'`** (`arf_reason =
+           'ineligible'`), zero ARF meter debits, zero DB lease row.
+        2. **Preliminary 10-outside-ARF/day cap already reached (RDAP skipped):** commit local effects + Move
+           to Junk normally with **`arf_state = 'rate_limited'`** and `arf_next_eligible_at` derived from the
+           actor's rolling-24h 10-ARF meter window (`429` + `Retry-After`), zero ARF meter debits, zero DB
+           lease row.
+        3. **Permanent/negative RDAP/ASN resolution failure (no valid abuse contact or ASN):** commit local
+           effects + Move to Junk normally with **`arf_state = 'not_sent'`** (`arf_reason =
+           'destination_unavailable'`), zero ARF meter debits, zero DB lease row.
+        4. **Transient RDAP/ASN lookup contention, lookup-budget exhaustion, or lookup timeout/error:** commit
+           local effects + Move to Junk normally with **`arf_state = 'rate_limited'`** (`arf_next_eligible_at
+           = clock_timestamp() + retry_after`, returning HTTP `429` + `Retry-After` alongside the committed
+           local intent state), zero ARF meter debits, zero DB lease row.
+        5. **RDAP/ASN succeeded:** check replica slot acquired above, then acquire 1 of the cell's **8
+           PostgreSQL `arf_inflight_leases` slots** (pruning expired leases under
+           `pg_advisory_xact_lock(arf_inflight_lock_id)`) AND check/reserve all 7 shared rate-meter scopes
+           (§4, including the authoritative 10-outside-ARF/day meter) in deterministic key order inside **this
+           same transaction**, keyed by `(cell_id, actor_account_id, nonce)`:
+           - Only if replica capacity, cell capacity (≤8), AND all 7 rate meters succeed: generate a fresh
+             opaque `arf_claim_token`, insert `arf_inflight_leases(arf_claim_token, intent_id, lease_until =
+             clock_timestamp() + interval '90 seconds')`, debit the 7 meters, and commit directly with
+             **`arf_state = 'in_flight'`**, `arf_claim_token`, and `arf_lease_until = clock_timestamp() +
+             interval '90 seconds'` (irrevocable authority transfer).
+           - If replica capacity, cell capacity, OR any rate meter rejects: debit **zero** rate meters, insert
+             **zero** DB lease row, release any acquired replica slot on return, and commit directly with
+             **`arf_state = 'rate_limited'`** (`arf_next_eligible_at = clock_timestamp() + retry_after`,
+             returning HTTP `429` + `Retry-After`). There is **no `pending` state** for `arf_state` (`skipped
+             | rate_limited | in_flight | sent | not_sent | unknown | canceled`), and **zero** receipt or ARF
+             input bytes are persisted in PostgreSQL.
 2. **Cross-binding refusal vs idempotent replay vs `429` retry:**
    - A receipt presented by an unauthorized caller, or for a different mailbox, `messageRef`/`cid`, or cell,
      is **refused** before any state change or network lookup.
@@ -468,20 +479,29 @@ effects run outside that transaction, with explicit durable input/fence contract
      = 'rate_limited'`, and `reportOutside = true`:
      - If `DB now() < arf_next_eligible_at`, return HTTP `429` with the remaining `Retry-After` before any
        RDAP/ASN lookup.
-      - If `DB now() >= arf_next_eligible_at`, run the **same** unified single-flight, budget-gated RDAP/ASN
-        lookup gate above (on transient contention/budget/timeout error return HTTP `429` + `Retry-After`
-        without repeating local effects or debiting ARF meters; on a permanent/negative lookup failure,
-        transition `arf_state` from `'rate_limited'` to `'not_sent'` with `arf_reason =
-        'destination_unavailable'` under `receipt_key_lock_id` + `intent_nonce_lock_id`). When RDAP/ASN
-        succeeds, try-acquire a replica SMTP slot, record monotonic `txStart := time.Now()`, then in one
-        PostgreSQL transaction reacquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))`, acquire
-        `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, revalidate the receipt
-        and key against `clock_timestamp()`, lock the intent row (`intent_status = 'active' AND arf_state =
-        'rate_limited'`), acquire a cell `arf_inflight_leases` slot (≤8) with a fresh `arf_claim_token` and
-        reserve all 7 shared budget scopes keyed by `(cell_id, actor_account_id, nonce)`, and CAS `arf_state`
-        directly to `'in_flight'` with `arf_lease_until = clock_timestamp() + interval '90 seconds'` (or
-        update `arf_next_eligible_at` without debiting meters on capacity/budget exhaustion), skipping all
-        already-`done` local effects and executing the single SMTP attempt from the retry JSON receipt.
+     - If `DB now() >= arf_next_eligible_at`, run the **same** unified single-flight, budget-gated RDAP/ASN
+       lookup gate above:
+       - On transient contention, lookup-budget exhaustion, or lookup timeout/error: return HTTP `429` +
+         `Retry-After` without touching local effects or debiting ARF meters.
+       - On permanent/negative lookup failure (no valid abuse contact or ASN): inside one PostgreSQL
+         transaction acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` and
+         `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, revalidate key &
+         receipt against `clock_timestamp()`, lock the intent row with `SELECT ... FOR UPDATE`, and execute a
+         guarded CAS `UPDATE spam_report_intents SET arf_state = 'not_sent', arf_reason =
+         'destination_unavailable' WHERE intent_id = $1 AND intent_status = 'active' AND arf_state =
+         'rate_limited'` (if **Not Spam** already committed `canceled` or state changed, make zero mutations
+         and return the recorded state unchanged).
+       - When RDAP/ASN succeeds: try-acquire a replica SMTP slot, record monotonic `txStart := time.Now()`,
+         then in one PostgreSQL transaction reacquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))`,
+         acquire `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, revalidate
+         the receipt and key against `clock_timestamp()`, lock the intent row with `SELECT ... FOR UPDATE`
+         requiring `intent_status = 'active' AND arf_state = 'rate_limited'` (returning the recorded state
+         unchanged if canceled or already transitioned), acquire a cell `arf_inflight_leases` slot (≤8) with a
+         fresh `arf_claim_token` and reserve all 7 shared budget scopes keyed by `(cell_id, actor_account_id,
+         nonce)`, and CAS `arf_state` directly to `'in_flight'` with `arf_lease_until = clock_timestamp() +
+         interval '90 seconds'` (or update `arf_next_eligible_at` without debiting meters on capacity/budget
+         exhaustion), skipping all already-`done` local effects and executing the single SMTP attempt from the
+         retry JSON receipt.
 3. **Cross-store mailbox folder move (`move_state`):**
    - Immediately after step 1 commits (and retried by `api-sweepers` on crash using only `(mailbox_id,
      message_id, intent_id)`), acquire the mailbox write lock and check for the actor's cancellation
