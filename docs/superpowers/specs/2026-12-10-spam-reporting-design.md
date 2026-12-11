@@ -785,13 +785,18 @@ effects run outside that transaction, with explicit durable input/fence contract
             `undo_move_folder` (preserving the reversal authority captured when `active → canceled` committed);
             commit/release the PostgreSQL lock and run step 3 idempotently to finish driving `undo_move_state`
             to `'done'`.
-          - **Completed cancellation fence (`undo_move_state = 'done'`, e.g., **Not Spam** arriving to fence an
-            in-flight deliberate reactivation or paused 50/day overflow, or a duplicate retry after
-            completion):** Increment `intent_generation = intent_generation + 1` (fencing any racing
-            reactivation carrying the previous `expected_generation`), **explicitly force `undo_move_folder =
-            false`** (never preserving folder-move authority from an earlier generation), set `undo_move_state =
-            'pending'`, commit, and run step 3 idempotently (which advances `cancel_fence_generation` under the
-            mailbox write lock, performs **zero** folder move because `undo_move_folder = false`, and CASes
+          - **Completed cancellation fence / overflow reversal (`undo_move_state = 'done'`, e.g., **Not Spam**
+            arriving to fence an in-flight deliberate reactivation, reverse a Case B 50/day overflow move, or
+            retry after completion):** Increment `intent_generation = intent_generation + 1` (fencing any
+            racing reactivation or paused 50/day overflow carrying the previous `expected_generation`),
+            **recompute `undo_move_folder` fresh from live authorization under the held
+            `mailbox_capability_lock_id` lock** (never preserving folder-move authority from an earlier
+            generation: `undo_move_folder = true` **if and only if** the caller currently holds mailbox
+            ownership or BOTH current `mailbox_members` membership AND active write/report capability on
+            `messageRef.mailbox_id`, and **`undo_move_folder = false`** if either capability was revoked or
+            `mailbox_members` membership was removed), set `undo_move_state = 'pending'`, commit, and run step
+            3 idempotently (which advances `cancel_fence_generation` under the mailbox write lock, moves the
+            message back to Inbox iff `undo_move_folder = true` AND zero other active links exist, and CASes
             `undo_move_state = 'done', undo_move_folder = false`).
    2. Under those locks (Case B, `active → canceled`): set `intent_status = 'canceled'`, increment
       `intent_generation = intent_generation + 1` (preserving `last_active_generation`), set `undo_move_state
@@ -1364,9 +1369,13 @@ None of these can be done by agents.
     overflow request between Transaction 1 rollback and its Move to Junk while **Not Spam** runs — asserting
     for every row across both lock serializations: (a) on personal mailboxes or shared mailboxes with zero
     other active Junk links, **Not Spam** wins and the message ends in Inbox (via `cancel_fence_generation`
-    when reversal runs first, or via pending reversal moving back to Inbox when overflow runs first); (b) on
-    shared mailboxes where Actor B holds an active Junk link, Actor A's cancellation wins for Actor A only
-    while Actor B's active link remains intact and the shared copy stays in Junk; and (c) no PostgreSQL lock
+    when reversal runs first, or via pending reversal moving back to Inbox when overflow runs first — including
+    for an authorized caller on Case B where live re-authorization under `mailbox_capability_lock_id` sets
+    `undo_move_folder = true` to reverse the overflow move and then clears `undo_move_folder = false` on
+    `'done'`, whereas a removed or revoked member gets `undo_move_folder = false` and cannot move the shared
+    folder); (b) on shared mailboxes where Actor B holds an active Junk link, Actor A's cancellation wins for
+    Actor A only while Actor B's active link remains intact and the shared copy stays in Junk; and (c) no
+    PostgreSQL lock
     is held while acquiring the mailbox write lock and the mailbox write lock is released before the
     PostgreSQL completion CAS.
   - Pre-intent cancellation fence test (`TestSpamReportPreIntentCancellationWins`): pause a `POST
