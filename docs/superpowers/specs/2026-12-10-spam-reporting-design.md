@@ -268,10 +268,10 @@ reporting actions are unavailable for this message, and invokes the existing Mov
 directly (the same move-only path as batch Spam) with zero DB intent, sender-list, complaint, evidence,
 sample, or outside-ARF side effects. `POST /api/mail/spam-reports` itself keeps strict receipt verification
 and refuses missing, forged, tampered, cross-binding, revoked, or expired receipts (`422 receipt_expired` /
-`400` / `403`) with zero DB mutations and zero mailbox move (so a stalled-across-expiry report after
-pre-intent cancellation can never move a message back to Junk; on an un-canceled interactive UI submit that
-hits `422 receipt_expired` right at the 30-day boundary, the UI falls back to the explicit move-only folder
-endpoint).
+`400` / `403`) with zero DB mutations and zero mailbox move. On a `422 receipt_expired` response, the client
+**never** automatically triggers a Move-to-Junk fallback (so a stalled or canceled request can never silently
+move a message back to Junk); instead, it shows a prompt requiring a **fresh explicit user confirmation** to
+move the message to Junk via the move-only folder endpoint.
 
 ### Authenticated-sender Junk list (personal mailboxes only, reference-counted)
 
@@ -344,7 +344,9 @@ effects run outside that transaction, with explicit durable input/fence contract
           - If a pre-intent fence exists: `expected_generation < cur` short-circuits immediately with
             `{intent_status: "canceled", intent_generation: cur}` and **zero** RDAP/ASN traffic;
             `expected_generation > cur` rejects with `409 generation_mismatch` and zero traffic;
-            `expected_generation == cur` proceeds as a fresh submission (`next_generation = cur + 1`).
+            `expected_generation == cur` requires `undo_move_state = 'done'` (else rejects with `409
+            cancellation_cleanup_pending` and zero traffic) before proceeding as a fresh submission
+            (`next_generation = cur + 1`).
           - If an `active` intent exists: `expected_generation == cur - 1` AND `arf_state = 'rate_limited'`
             AND `DB now() >= arf_next_eligible_at` proceeds as an authorized `429` retry (exempt from the
             50-report/day admission check while requiring remaining 10-outside-ARF/day allowance); any other
@@ -353,7 +355,8 @@ effects run outside that transaction, with explicit durable input/fence contract
           - If a `canceled` intent exists: `expected_generation < cur` short-circuits returning the recorded
             `canceled` state with zero traffic; `expected_generation > cur` rejects with `409
             generation_mismatch`; `expected_generation == cur` is a deliberate reactivation (`next_generation =
-            cur + 1`): reject with `429 reactivation_limit_reached` and zero traffic if `reactivation_count >=
+            cur + 1`): reject with `409 cancellation_cleanup_pending` and zero traffic if `undo_move_state !=
+            'done'`, reject with `429 reactivation_limit_reached` and zero traffic if `reactivation_count >=
             5`, skip RDAP/ASN with zero external traffic if `arf_state IN ('in_flight', 'sent', 'unknown')`
             (already irreversible — proceed to Transaction 1 for local reactivation only), and otherwise apply
             the normal 50-report/day and 10-outside-ARF/day checks.
@@ -409,37 +412,44 @@ effects run outside that transaction, with explicit durable input/fence contract
         64-bit hash key, always acquired at this exact position before any row locks so concurrent report
         creation, `429` retry, **Not Spam**, and `api-sweepers` fence pruning for the same `(cell_id,
         actor_account_id, nonce)` serialize cleanly without deadlocks).
-      - Under both held advisory locks, re-read `receipt_verify_keys` by `kid` and revalidate `key.state IN
-        ('active', 'verify_only')`, per-key `[activated_at - 5m, last_signed_t + 5m]`, the global receipt
-        window against live **`clock_timestamp()`** (`receipt.t >= clock_timestamp() - interval '30 days'`
-        and `receipt.t <= clock_timestamp() + interval '5 minutes'`, NOT transaction-start `now()`, so a
-        transaction stalled across fence expiry can never pass validation after the fence is pruned), `cid`,
-        and caller authorization (failing/rolling back on any violation so revocation and expiry remain
-        strictly linearizable); simultaneously snapshot the caller's live paid+aged org eligibility inside
-        this transaction (if ineligible, downgrade `reportOutside` and P5 sample sharing rather than aborting
-        local Mark as Spam effects).
-      - Under both held advisory locks, check existing generation state across `spam_report_cancel_fences`
-        (`FOR UPDATE`) and `spam_report_intents` (plain `SELECT`, serialized by `intent_nonce_lock_id`):
+      - Under both held advisory locks, first verify caller authorization on `messageRef.mailbox_id` and
+        `cid == messageRef.copy_id`, then check existing generation state across `spam_report_cancel_fences`
+        (`FOR UPDATE`) and `spam_report_intents` (plain `SELECT`, serialized by `intent_nonce_lock_id`,
+        verifying `mailbox_id == messageRef.mailbox_id AND message_id == messageRef.message_id` on any matched
+        row) **before** returning `422 receipt_expired` (so a stalled/fenced generation always resolves as
+        `canceled` rather than `422 receipt_expired`):
         - **Pre-intent fence exists (`fenced_generation = f`):** if `expected_generation < f` (e.g., **Not
           Spam** arrived during a cache-miss RDAP/ASN lookup), roll back immediately with **zero** side
           effects (zero 50-report/day debit, zero intent row, zero local effects, zero `krotri` capsule, zero
           `arf_inflight_leases` row, zero 7-scope ARF meter debits, zero mailbox move, releasing any replica
           slot via `defer`) and return `{intent_status: "canceled", intent_generation: f, arf_state:
           "canceled", move_state: "canceled"}`; if `expected_generation > f`, roll back with `409
-          generation_mismatch`; if `expected_generation == f`, proceed as a fresh submission with
-          `next_generation = f + 1` (deleting the satisfied `spam_report_cancel_fences` row atomically in
-          step 5 below).
+          generation_mismatch`; if `expected_generation == f`, require `undo_move_state = 'done'` (otherwise
+          roll back with `409 cancellation_cleanup_pending` so pending fence reversal finishes first) and
+          proceed as a fresh submission with `next_generation = f + 1` (deleting the satisfied
+          `spam_report_cancel_fences` row atomically in step 5 below).
         - **Existing intent exists (`intent_generation = cur`):** if `intent_status = 'active'` and
           `expected_generation <= cur - 1`, roll back and return the recorded state idempotently (handing off
           to step 2 for an eligible `429` retry when `expected_generation == cur - 1`); if `intent_status =
           'canceled'` and `expected_generation < cur`, roll back and return the recorded `canceled` state
           with zero side effects; if `expected_generation > cur` (or `intent_status = 'active' AND
           expected_generation == cur`), roll back with `409 generation_mismatch`; if `intent_status =
-          'canceled'` and `expected_generation == cur`, verify `reactivation_count < 5` (otherwise roll back
-          with `429 reactivation_limit_reached`) and proceed as a deliberate reactivation with
-          `next_generation = cur + 1`.
+          'canceled'` and `expected_generation == cur`, require `undo_move_state = 'done'` (otherwise roll back
+          with `409 cancellation_cleanup_pending` so the prior generation's mailbox link removal & tombstone
+          never get superseded) AND `reactivation_count < 5` (otherwise roll back with `429
+          reactivation_limit_reached`) and proceed as a deliberate reactivation with `next_generation = cur +
+          1`.
         - **Neither exists (`cur = 0`):** require `expected_generation == 0` (else `409 generation_mismatch`),
           with `next_generation = 1`.
+      - Still under both held advisory locks, re-read `receipt_verify_keys` by `kid` and revalidate the
+        Ed25519 signature, `key.state IN ('active', 'verify_only')`, per-key `[activated_at - 5m,
+        last_signed_t + 5m]`, and the global receipt window against live **`clock_timestamp()`** (`receipt.t
+        >= clock_timestamp() - interval '30 days'` and `receipt.t <= clock_timestamp() + interval '5
+        minutes'`, NOT transaction-start `now()`, so a transaction stalled across fence expiry can never pass
+        validation after the fence is pruned; failing/rolling back on any violation so revocation and expiry
+        remain strictly linearizable); simultaneously snapshot the caller's live paid+aged org eligibility
+        inside this transaction (if ineligible, downgrade `reportOutside` and P5 sample sharing rather than
+        aborting local Mark as Spam effects).
    2. **Atomic per-actor 50-report/day reservation (first-use upsert, generation-idempotent):** Run
       `INSERT INTO actor_daily_report_meters(cell_id, actor_account_id) VALUES ($1, $2) ON CONFLICT
       (cell_id, actor_account_id) DO NOTHING`, then `SELECT ... FROM actor_daily_report_meters WHERE
@@ -1219,7 +1229,10 @@ None of these can be done by agents.
     2` with fresh consent) moves the message back to Junk under generation-scoped mailbox links/tombstones,
     re-attaches opted-in local effects, debits a fresh 50/day slot, preserves already-recorded `krotri_state`
     and already-`in_flight`/`sent`/`unknown` `arf_state` without double-sending, enforces the 5-reactivation
-    cap, and fences a racing **Not Spam** during reactivation's RDAP lookup by advancing `intent_generation`.
+    cap, fences a racing **Not Spam** during reactivation's RDAP lookup by advancing `intent_generation`, and
+    refuses reactivation (`409 cancellation_cleanup_pending`) if paused between **Not Spam**'s PostgreSQL
+    commit (`undo_move_state = 'pending'`) and mailbox reversal until cleanup finishes (`undo_move_state =
+    'done'`), leaving zero orphaned generation-1 mailbox links.
   - Crash & reconciliation tests:
     - Crash immediately after the atomic intent-commit transaction (before mailbox move, before cross-cell
       mTLS `krotri`, and before synchronous SMTP completes): `api-sweepers` finishes the mailbox move from
@@ -1252,7 +1265,9 @@ None of these can be done by agents.
     `intent_nonce_lock_id` runs only when `expires_at < clock_timestamp() AND undo_move_state = 'done'`; and
     (e) stalling Transaction 1 across the 30d/31d fence-expiry boundary while `api-sweepers` prunes the
     expired fence still causes Transaction 1's post-lock `clock_timestamp()` window check to reject the
-    stalled report with zero local, Krotri, or ARF side effects.
+    stalled report (`422 receipt_expired`) with zero local, Krotri, or ARF side effects, AND exercising the
+    client error handler on that `422 receipt_expired` performs zero automatic Move-to-Junk so the message
+    remains in Inbox (while an expired-but-still-fenced request returns `canceled` before `422`).
   - Pre-lookup & single-flight RDAP/ASN test: forged, expired, unauthorized, or ineligible JSON receipts
     trigger **zero** RDAP/ASN lookups; concurrent cold-miss requests (same nonce, same IP, or preflight
     `POST /api/mail/spam-reports/destination`) share a single PostgreSQL `rdap_lookup_claims` flight and
