@@ -66,6 +66,17 @@ func Run(args []string) error {
 	if len(args) > 0 && args[0] == "accept-replica-config" {
 		return runAcceptReplicaConfig(args[1:], os.Stdout)
 	}
+	if len(args) > 1 && args[0] == "receiving" && args[1] == "receipt-keys" {
+		return runReceiptKeys(args[2:])
+	}
+	if config.HostedBuild && (len(args) == 0 || strings.HasPrefix(args[0], "-")) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := checkHostedReceiptAPI(ctx)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
 	// Before any store opens: a Postgres configuration that cannot be used refuses
 	// every command instead of falling back to SQLite.
 	if err := dbbackend.Check(context.Background()); err != nil {

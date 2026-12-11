@@ -190,6 +190,8 @@ K6). "Multi-only" means the store or column exists only in a multi install (K3).
 | `ingress.db` `mail_block_rcpts` | `ingress/mail_blocks.go` | P | Opaque replay identifiers; copied to the existing receipt tombstone on completion. |
 | `ingress.db` `forward_destinations`, `forward_settings`, `forward_audit`, `forward_confirmation_admissions`, `forward_jobs`, `forward_attempts`, `forward_arrivals`, `forward_receipts`, `forward_redirect_arrivals`, `forward_redirect_grants` | `ingress/forward_consent.go`, `ingress/forward_queue.go`, `ingress/forward_attempt.go`, `ingress/forward_arrival.go` | D (immutable local account) | Self-hosted forwarding controls, staging, first-RCPT consent evidence and 30-day outcome receipts. Hosted forwarding stays gated. |
 | `ingress.db` `routes`, `bindings` | `ingress/store.go:108,110` | D (`mailbox`) | Recipient bindings name the mailbox. |
+| `ingress.db` `copy_receipts` | `ingress/copy_receipt.go` | D (mailbox) | Holds the immutable copy binding until import completes. Hosted rows carry only the opaque ID. Purge erases and checks these rows with the rest of the mailbox's ingress data. |
+| `kypost_receipt` schema, `receipt_verify_keys`, `receipt_target`, `receipt_signers` | `receipt/keys.go` | P | Cell signing state under a dedicated database role. API credentials read public verification keys. |
 | `ingress.db` `deliveries`, `archived`, `limits` | `ingress/store.go:107,109,117` | P, with org found through `bindings` | The receiving buffer and quarantine. A delivery can bind several recipients in several orgs, so it has no single org. Staff-only (Admin surface). |
 | `cloudflare.db` | `cfreceiving/state.go:30`, `cfreceiving/pg_schema.go:11-15` | P | One Worker and one credential set per install (`app/receiving_cfcontinuous.go:73`). |
 | PostgreSQL catalog `kypost_catalog.stores` | `dbbackend/dbbackend.go:205-207` | P | Maps paths to schemas. The purge drops an org's per-user schemas through it. |
@@ -234,6 +236,8 @@ R's `imap-import.key`, and the hosted receiving tier's `receiving-tls.key` (mult
 `processor/native_sender.go:211-218`, `config/config.go:778`, `cfreceiving/state.go:22`,
 `backup/bulk.go:40-41`). Per-org keys are not proposed. Every key already seals per-user records,
 and a per-org key would protect nothing from the operator, who holds all of them (Residual risks).
+The `receipt-signer` volume contains platform signing seeds and is mounted only by hosted receiving. Single-container installs keep their own `local.key` under the private receiving directory.
+
 New in multi mode: a **tombstone key** for K10's address hashes, `address-tombstone.key`. It is
 created exclusively, like R's keys, and backed up, because a restore needs it (M open question 4).
 

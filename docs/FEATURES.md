@@ -87,6 +87,10 @@ The full feature list; [README.md](../README.md#features) has the summary.
 - Busnes light/dark defaults follow the OS; Settings → Appearance offers Match system and twenty-two suite theme presets as preview cards, saved in this browser only
 Native direct outbound delivery is available as an explicit protected-API profile. It signs every message with a per-domain DKIM key, and Mail domain shows and checks the DKIM, SPF, DMARC and reverse DNS records and rotates keys on the administrator's request (recommended at 180 days), with a DNS-confirmed switch, a 7-day retire window and an emergency rotation; see [direct delivery](DIRECT_DELIVERY.md) for configuration, recipient outcomes and qualification limits. Existing relay sending remains the default.
 
+## Receiving receipts
+
+Native receiving signs the arrival details for each mailbox copy before sealing. The receipt binds the copy to its frozen recipient and authenticated provenance. Hosted signing uses private storage and a dedicated PostgreSQL role. See [receiving receipts](RECEIVING_SETUP.md#receiving-receipts) for setup and key operations.
+
 ## HR address allocation
 
 KyIdentity can request a unique native work address before creating an SSO identity. Stable issuer/subject reservations survive retries and same-name collisions receive numeric suffixes. Address-only reservations create no usable account, mailbox storage or live receiving route. Normal signed directory provisioning consumes them after activation and app assignment. See [HR address reservations](NATIVE_PROVISIONING.md#hr-address-reservations).

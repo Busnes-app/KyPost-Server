@@ -344,6 +344,11 @@ func runReceivingServeTLS(address string) error {
 		return err
 	}
 	defer r.close()
+	stopSigner, err := r.startReceiptSigner(ctx)
+	if err != nil {
+		return err
+	}
+	defer stopSigner()
 	if err := r.openHostedSorter(); err != nil {
 		return err
 	}

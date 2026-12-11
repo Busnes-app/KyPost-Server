@@ -25,6 +25,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	_ "modernc.org/sqlite"
 )
@@ -88,6 +89,10 @@ type Recipient struct {
 type Receipt struct {
 	Gateway, Delivery, Sender string
 	Recipients                []Recipient
+	CopyID                    string `json:"-"`
+	// CopyDigest is the gateway's original digest. Without CopyID it is
+	// used only to match an existing legacy receipt.
+	CopyDigest string `json:"-"`
 	// Folder is INBOX when empty, or Junk. It is not part of the receipt
 	// identity: an exact replay returns the original wherever it was filed.
 	Folder string `json:"-"`
@@ -124,7 +129,7 @@ CREATE TABLE IF NOT EXISTS namespace (id INTEGER PRIMARY KEY CHECK(id=1), token 
 CREATE TABLE IF NOT EXISTS incoming_replacements (source_id INTEGER PRIMARY KEY REFERENCES messages(id), marker TEXT NOT NULL UNIQUE, source_hash TEXT NOT NULL, ciphertext_hash TEXT NOT NULL, replacement_id INTEGER NOT NULL UNIQUE REFERENCES messages(id));
 CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS labels (name TEXT PRIMARY KEY COLLATE NOCASE);
-CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, folder TEXT NOT NULL REFERENCES folders(name), raw BLOB, digest TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL, sent_to TEXT NOT NULL, cc TEXT NOT NULL, bcc TEXT NOT NULL, at_utc TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, draft INTEGER NOT NULL DEFAULT 0, labels TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, folder TEXT NOT NULL REFERENCES folders(name), raw BLOB, digest TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL, sent_to TEXT NOT NULL, cc TEXT NOT NULL, bcc TEXT NOT NULL, at_utc TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, draft INTEGER NOT NULL DEFAULT 0, labels TEXT NOT NULL DEFAULT '[]', copy_id TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS message_folder_ids ON messages(folder,id) WHERE raw IS NOT NULL;
 CREATE INDEX IF NOT EXISTS message_folder_digests ON messages(folder,digest) WHERE raw IS NOT NULL;
 CREATE TABLE IF NOT EXISTS shared_reads (member TEXT NOT NULL, message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, PRIMARY KEY(member,message_id));
@@ -269,6 +274,15 @@ func (s *Store) initialize() error {
 		if _, err = tx.Exec(schema); err != nil {
 			return err
 		}
+		var hasCopyID int
+		if err := tx.QueryRow("SELECT count(*) FROM pragma_table_info('messages') WHERE name='copy_id'").Scan(&hasCopyID); err != nil {
+			return err
+		}
+		if hasCopyID == 0 {
+			if _, err := tx.Exec("ALTER TABLE messages ADD COLUMN copy_id TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
 	}
 	if _, err = tx.Exec("INSERT OR IGNORE INTO identity VALUES(1,?,?,?,?,?,?)", s.owner.Issuer, s.owner.Subject, s.owner.Mailbox, s.limits.MessageBytes, s.limits.PayloadBytes, s.limits.Records); err != nil {
 		return err
@@ -388,6 +402,12 @@ func (s *Store) Import(ctx context.Context, receipt Receipt, input io.Reader) (i
 	} else if receipt.Folder != "" && receipt.Folder != "INBOX" {
 		return 0, errors.New("invalid delivery folder")
 	}
+	if receipt.CopyID != "" || receipt.CopyDigest != "" {
+		if len(receipt.CopyDigest) != 64 {
+			return 0, ErrConflict
+		}
+		ctx = context.WithValue(ctx, deliveryCopyKey{}, deliveryCopy{receipt.CopyID, receipt.CopyDigest})
+	}
 	return s.append(ctx, folder, input, receipt.Gateway, receipt.Delivery, envelope, false, nil)
 }
 
@@ -402,10 +422,26 @@ func (s *Store) ImportSealed(ctx context.Context, receipt Receipt, sealed []byte
 }
 
 type presealedKey struct{}
+type deliveryCopyKey struct{}
+type deliveryCopy struct{ id, digest string }
+
+// StampedCopyLimit bounds stored encoding overhead for an admitted message.
+// The receiving limit still applies to the original MIME. Quotas charge the
+// actual stored bytes, including OpenPGP armor and the receipt.
+func StampedCopyLimit(messageLimit int64) int64 {
+	return 2*messageLimit + (128 << 10) + receipt.MaxHeader
+}
 
 type presealed struct {
 	digest  string
 	members []string
+}
+
+func copyReadLimit(limit int64, copyID string) int64 {
+	if copyID != "" {
+		return StampedCopyLimit(limit)
+	}
+	return limit
 }
 
 // HasReceipt reports whether the mailbox holds delivery (gateway, delivery)'s receipt.
@@ -428,12 +464,17 @@ func (s *Store) Append(ctx context.Context, folder string, input io.Reader, draf
 // the folder holds a live copy of the same bytes; the imported table keeps it
 // from the poller for good.
 func (s *Store) append(ctx context.Context, folder string, input io.Reader, gateway, delivery, envelope string, draft bool, imported *ImportMeta) (int64, error) {
-	raw, err := mailmsg.BoundedRead(input, s.limits.MessageBytes)
+	copy, _ := ctx.Value(deliveryCopyKey{}).(deliveryCopy)
+	limit := copyReadLimit(s.limits.MessageBytes, copy.id)
+	raw, err := mailmsg.BoundedRead(input, limit)
 	if err != nil {
 		return 0, err
 	}
-	hash := sha256.Sum256(raw)
-	digest := hex.EncodeToString(hash[:])
+	digest := copy.digest
+	if copy.id == "" {
+		hash := sha256.Sum256(raw)
+		digest = hex.EncodeToString(hash[:])
+	}
 	// Received and imported mail is sealed before anything is written; digest stays
 	// the received bytes' so exact replays and import duplicates still match.
 	sealed := false
@@ -442,7 +483,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		sealed, digest, members = true, pre.digest, pre.members // ImportSealed: the edge sealed it
 	} else if gateway != "" || imported != nil {
 		var release func()
-		sealed, raw, members, release, err = s.sealIncoming(ctx, raw)
+		sealed, raw, members, release, err = s.sealIncoming(ctx, raw, limit)
 		// Held through the commit below: the key cannot change before the message lands.
 		defer release()
 		if err != nil {
@@ -467,11 +508,12 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	}
 	defer func() { _ = tx.Rollback() }()
 	if gateway != "" {
-		var oldEnvelope, oldDigest string
+		var oldEnvelope, oldDigest, oldCopyID string
 		var id int64
-		err = tx.QueryRowContext(ctx, "SELECT envelope,digest,message_id FROM receipts WHERE gateway=? AND delivery=?", gateway, delivery).Scan(&oldEnvelope, &oldDigest, &id)
+		err = tx.QueryRowContext(ctx, "SELECT r.envelope,r.digest,r.message_id,m.copy_id FROM receipts r JOIN messages m ON m.id=r.message_id WHERE r.gateway=? AND r.delivery=?", gateway, delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID)
 		if err == nil {
-			if oldEnvelope != envelope || oldDigest != digest {
+			legacyMatch := oldCopyID == "" && copy.id == "" && copy.digest != "" && oldDigest == copy.digest
+			if oldEnvelope != envelope || oldDigest != digest && !legacyMatch || oldCopyID != "" && copy.id != "" && oldCopyID != copy.id {
 				return 0, ErrConflict
 			}
 			return id, tx.Commit()
@@ -527,7 +569,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		}
 	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,copy_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, folder, stored, digest, headers.Get("From"), subject, headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, draft, copy.id).Scan(&id); err != nil {
 		return 0, err
 	}
 	if sealed {
@@ -567,14 +609,15 @@ func change(ctx context.Context, tx *sql.Tx, id int64, folder string, removed bo
 }
 func (s *Store) Raw(ctx context.Context, folder string, id int64) ([]byte, error) {
 	var raw []byte
-	err := s.db.QueryRowContext(ctx, "SELECT raw FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL", folder, id).Scan(&raw)
+	var copyID string
+	err := s.db.QueryRowContext(ctx, "SELECT raw,copy_id FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL", folder, id).Scan(&raw, &copyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	return s.body(ctx, s.db, id, raw, s.limits.MessageBytes)
+	return s.body(ctx, s.db, id, raw, copyReadLimit(s.limits.MessageBytes, copyID))
 }
 
 // DeliveredTo lists the frozen envelope recipients of a received message: the
@@ -966,7 +1009,7 @@ func rawMetadata(raw []byte) (mail.Header, time.Time, error) {
 	}
 	// Bound persisted header metadata; bodies/PGP payloads stay opaque in the raw BLOB.
 	for _, field := range []string{"From", "Subject", "To", "Cc", "Bcc", "Date"} {
-		if len(m.Header.Get(field)) > 64<<10 {
+		if len(m.Header.Get(field)) > 128<<10 {
 			return nil, time.Time{}, errors.New("mailbox header exceeds metadata limit")
 		}
 	}

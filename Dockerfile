@@ -178,6 +178,7 @@ RUN chmod +x /opt/kypost/scripts/*.sh
 
 ENV CONFIG_DIR=/kypost/config
 # SecretsUsedInArgOrEnv false positive: SECRET_DIR is a directory path, never a credential.
+# BuildKit flags this name. The value is the fixed directory path for the private mount.
 ENV SECRET_DIR=/kypost/private
 ENV LOG_DIR=/kypost/logs
 ENV STATE_DIR=/kypost/state
@@ -212,7 +213,8 @@ RUN mkdir -p /kypost/config /kypost/private /kypost/logs /kypost/state \
 	# root-in-container after a restart. The runtime user only needs read+execute
 	# on /opt. entrypoint.sh already chowns the four data volumes correctly at
 	# runtime; this line was the stale sibling.
-	&& chown -R kypost:kypost /kypost
+	&& chown -R kypost:kypost /kypost \
+	&& install -d -m 0700 -o kypost -g kypost /kypost/receipt-signer
 
 VOLUME ["/kypost/config", "/kypost/private", "/kypost/logs", "/kypost/state"]
 EXPOSE 5866

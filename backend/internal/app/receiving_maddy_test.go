@@ -34,6 +34,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -768,7 +769,7 @@ with open(sys.argv[2], "w") as out:
 		}
 		got, err := store.Raw(ctx, "INBOX", 1)
 		_ = store.Close()
-		if err != nil || !bytes.Equal(got, delivery.Raw) {
+		if err != nil || !bytes.Equal(receipt.Strip(got), delivery.Raw) {
 			t.Fatalf("native owner did not receive exact accepted MIME: %v", err)
 		}
 	}
