@@ -156,7 +156,7 @@ Every replica must have the same **shared** settings; KyPost refuses a replica w
 
 ### Hosted receipt signer
 
-- `KYPOST_RECEIPT_SIGNER_DATABASE_URL` selects the dedicated signer role in the same cell database as `KYPOST_DATABASE_URL`. The hosted overlay passes it to receiving processes only. The ordinary application role gets `SELECT` on the receipt verification table and owns the existing application stores. See [receiving receipts](RECEIVING_SETUP.md#receiving-receipts) for role provisioning and rotation.
+- `KYPOST_RECEIPT_SIGNER_DATABASE_URL` selects the dedicated signer role in the same cell database as `KYPOST_DATABASE_URL`. The hosted overlay passes it to receiving processes only. The ordinary application role has read-only access to the receipt verification table and owns the existing application stores. See [receiving receipts](RECEIVING_SETUP.md#receiving-receipts) for role provisioning and rotation.
 
 ## Redaction patterns
 

@@ -371,7 +371,7 @@ func (s *Signer) Rotate(ctx context.Context) error {
 		return err
 	})
 	if err == nil {
-		slog.Info("receipt signing key activated", "kid", activated)
+		slog.Info("receipt signing key activated", "key_id", activated)
 	}
 	return err
 }
@@ -433,7 +433,7 @@ func (s *Signer) Maintain(ctx context.Context) error {
 	})
 	if err == nil {
 		for _, a := range actions {
-			slog.Info("receipt key transitioned", "kid", a.kid, "state", a.state)
+			slog.Info("receipt key transitioned", "key_id", a.kid, "result", a.state)
 		}
 	}
 	return err
@@ -460,7 +460,7 @@ func (s *Signer) Revoke(ctx context.Context, kid string) error {
 		return err
 	})
 	if err == nil {
-		slog.Info("receipt key revoked", "kid", kid)
+		slog.Info("receipt key revoked", "key_id", kid)
 	}
 	return err
 }
