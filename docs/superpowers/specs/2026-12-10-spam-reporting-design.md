@@ -468,8 +468,16 @@ effects run outside that transaction, with explicit durable input/fence contract
       so nonexistent rows can never race under `READ COMMITTED`). Check the rolling 24-hour count on DB time
       (skipping debit if `(cell_id, actor_account_id, nonce, next_generation)` already exists). If the actor
       has already reached **50 recorded reports / rolling day**, roll back with zero DB mutations (no intent,
-      reactivation, capsule, complaint, evidence, or sample is created) and perform Move to Junk only;
-      otherwise atomically debit 1 slot keyed by `(cell_id, actor_account_id, nonce, next_generation)`.
+      reactivation, capsule, complaint, evidence, or sample is created) and perform a **generation-fenced Move
+      to Junk** under the mailbox write lock: read the mailbox store's monotonic
+      `cancel_fence_generation(mailbox_id, message_id, actor_account_id, nonce)` (default `0`); if
+      `cancel_fence_generation > expected_generation`, make **no** folder change and return `move_state =
+      'canceled'`; otherwise move the message to Junk without recording an active message-junk link (if a
+      racing **Not Spam** has already committed `undo_move_state = 'pending'` in PostgreSQL but not yet run
+      its mailbox reversal, that reversal acquires the mailbox write lock afterward, advances
+      `cancel_fence_generation`, sees zero active links, and moves the message back to Inbox — guaranteeing
+      **Not Spam** wins under both mailbox-lock serializations with zero cross-store lock nesting); otherwise
+      atomically debit 1 slot keyed by `(cell_id, actor_account_id, nonce, next_generation)`.
    3. **First-use upsert, `closed → collecting` reopen, then lock `domain_review_state` (P5):** Run
       `INSERT INTO domain_review_state(cell_id, domain, queue_epoch, status) VALUES ($1, $2, 1, 'collecting')
       ON CONFLICT (cell_id, domain) DO NOTHING`, then `SELECT ... FROM domain_review_state WHERE cell_id = $1
@@ -705,12 +713,14 @@ effects run outside that transaction, with explicit durable input/fence contract
           `expected_generation == fenced_generation` under `intent_nonce_lock_id`, any racing report carrying
           an older `expected_generation` aborts with zero side effects and zero external disclosure.
           Immediately after commit (and on **Not Spam** retries or `api-sweepers` reconciliation whenever
-          `spam_report_cancel_fences.undo_move_state = 'pending'`), acquire the mailbox write lock: if the
-          message is in Junk and zero other active message-junk links exist on `(mailbox_id, message_id)`,
-          move it back to Inbox idempotently without touching any other member's intents, then run a
-          generation-fenced CAS `UPDATE spam_report_cancel_fences SET undo_move_state = 'done' WHERE cell_id =
-          $1 AND actor_account_id = $2 AND nonce = $3 AND fenced_generation = $4 AND undo_move_state =
-          'pending'`.
+          `spam_report_cancel_fences.undo_move_state = 'pending'`), acquire the mailbox write lock: upsert the
+          mailbox store's monotonic `cancel_fence_generation(mailbox_id, message_id, actor_account_id, nonce) =
+          GREATEST(existing, fenced_generation)` (fencing any paused 50/day overflow Move to Junk carrying an
+          older `expected_generation`), and if the message is in Junk and zero other active message-junk links
+          exist on `(mailbox_id, message_id)`, move it back to Inbox idempotently without touching any other
+          member's intents; then run a generation-fenced CAS `UPDATE spam_report_cancel_fences SET
+          undo_move_state = 'done' WHERE cell_id = $1 AND actor_account_id = $2 AND nonce = $3 AND
+          fenced_generation = $4 AND undo_move_state = 'pending'`.
         - **Case B — Intent row exists:** Verify caller authorization on `messageRef.mailbox_id` and that the
           intent matches `(actor_account_id, mailbox_id, message_id)` (allowing cancellation of the actor's
           own existing intent even after key retirement or receipt expiry). If `intent_status = 'active'`,
@@ -739,14 +749,16 @@ effects run outside that transaction, with explicit durable input/fence contract
       `junk_sender_id`, `evidence_id`, and `sample_id` to `NULL` so any future deliberate reactivation
       attaches fresh parent rows cleanly. Other shared-mailbox members' intents, samples, and evidence links
       remain intact.
-   3. Immediately run the idempotent mailbox reversal under the mailbox write lock: upsert this canceled
-      active generation's `(mailbox_id, message_id, intent_id, last_active_generation)` cancellation
-      tombstone, remove this active generation's `(mailbox_id, message_id, intent_id, last_active_generation)`
-      message-junk link, and move the message back to Inbox **if and only if** zero other active message-junk
-      links remain on `(mailbox_id, message_id)` (a separate explicit "Move to Inbox" folder action moves the
-      shared message without canceling any other member's report intent). Then run a generation-fenced CAS
-      `UPDATE spam_report_intents SET undo_move_state = 'done' WHERE intent_id = $1 AND intent_generation =
-      $2 AND undo_move_state = 'pending'` in PostgreSQL.
+   3. Immediately run the idempotent mailbox reversal under the mailbox write lock: upsert the mailbox store's
+      monotonic `cancel_fence_generation(mailbox_id, message_id, actor_account_id, nonce) = GREATEST(existing,
+      intent_generation)` (fencing any paused 50/day overflow move carrying an older `expected_generation`),
+      upsert this canceled active generation's `(mailbox_id, message_id, intent_id, last_active_generation)`
+      cancellation tombstone, remove this active generation's `(mailbox_id, message_id, intent_id,
+      last_active_generation)` message-junk link, and move the message back to Inbox **if and only if** zero
+      other active message-junk links remain on `(mailbox_id, message_id)` (a separate explicit "Move to
+      Inbox" folder action moves the shared message without canceling any other member's report intent). Then
+      run a generation-fenced CAS `UPDATE spam_report_intents SET undo_move_state = 'done' WHERE intent_id =
+      $1 AND intent_generation = $2 AND undo_move_state = 'pending'` in PostgreSQL.
    4. A client retry of **Not Spam** when `intent_status = 'canceled'` and `undo_move_state = 'pending'`
       re-runs step 3 idempotently until `undo_move_state = 'done'`.
    5. Already-`in_flight`/`sent`/`unknown` external ARFs, already-`in_flight`/`submitted`/`unknown` Spamhaus
@@ -1258,10 +1270,14 @@ None of these can be done by agents.
     `domain_report_evidence` rows; a final cancellation racing a same-message contributor attachment
     serializes cleanly under `domain_review_state` + parent-row `FOR UPDATE` locks with zero orphans and zero
     lost consent.
-  - Atomic 50-report/day meter test (cold first-use): starting from a brand-new or unbackfilled migrated
-    actor with **no pre-existing `actor_daily_report_meters` row**, 100 simultaneous unique valid reports
-    produce **exactly 50** recorded intents (and the remaining 50 move to Junk only with zero DB intents/
-    capsules/evidence/samples).
+  - Atomic 50-report/day meter test (cold first-use) & overflow cancellation race: starting from a brand-new
+    or unbackfilled migrated actor with **no pre-existing `actor_daily_report_meters` row**, 100 simultaneous
+    unique valid reports produce **exactly 50** recorded intents (and the remaining 50 perform generation-
+    fenced Move to Junk only with zero DB intents/capsules/evidence/samples); pausing an overflow request
+    between Transaction 1 rollback and its Move to Junk while **Not Spam** runs leaves the message in Inbox
+    under both mailbox-lock serializations (Not Spam's `cancel_fence_generation` wins before the overflow move,
+    and Not Spam's pending reversal moves the message back to Inbox if the overflow move acquired the mailbox
+    lock first).
   - Pre-intent cancellation fence test (`TestSpamReportPreIntentCancellationWins`): pause a `POST
     /api/mail/spam-reports` request during a cache-miss RDAP/ASN lookup before Transaction 1 begins, submit
     **Not Spam** for the same `(cell_id, actor_account_id, nonce)`, and verify: (a) **Not Spam** persists an
