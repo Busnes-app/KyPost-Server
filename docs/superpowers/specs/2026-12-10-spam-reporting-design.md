@@ -306,13 +306,16 @@ never accepts raw MIME uploads**. Every request across all phases is a bounded J
   shared_mailbox_junk_future_unsupported`), plus a lightweight read endpoint `POST /api/mail/spam-reports/state`
   (≤4 KiB JSON `{messageRef, nonce}`, authenticated & authorized on `messageRef.mailbox_id`, matching only
   `(cell_id, actor_account_id, nonce, mailbox_id, message_id)` with zero external network traffic) returning
-  `{intent_status, intent_generation, arf_state, krotri_state,
-  reactivation_remaining}` so the Mark as Spam dialog on any tab or device knows the actor's exact
-  `expected_generation` (default `0` when no intent or fence exists) and hides the outside-report checkbox if
+  `{intent_status, intent_generation, next_expected_generation, arf_state, krotri_state,
+  reactivation_remaining}` where `next_expected_generation` is the exact `expected_generation` value a client
+  must submit next (`0` when neither intent nor fence exists; `f` for a pre-intent fence or `cur` for a
+  `canceled` intent; **`cur - 1`** for an `active` `rate_limited` intent so another tab or device can cleanly
+  retry the `429`; and `null` when `active` and not `rate_limited`), and hides the outside-report checkbox if
   an outside ARF is already irreversible (`in_flight` / `sent` / `unknown`).
 - **P4** adds `reportOutside` (boolean), and `POST /api/mail/spam-reports/destination` accepts `{messageRef,
-  receipt, expected_generation}` (with `expected_generation` supplied from `POST /api/mail/spam-reports/state`)
-  and returns the same state summary alongside the resolved abuse destination.
+  receipt, expected_generation}` (with `expected_generation` supplied from `next_expected_generation` returned
+  by `POST /api/mail/spam-reports/state`) and returns the same state summary alongside the resolved abuse
+  destination.
 - **P5** adds `shareProvenanceForReview` (boolean).
 
 Each `actor_account_id` may record 50 reports per day (counted in PostgreSQL on database time); any over
@@ -333,8 +336,8 @@ effects run outside that transaction, with explicit durable input/fence contract
 1. **Single-flight RDAP/ASN lookup gate + single atomic intent/local-effects/budget/capacity PostgreSQL transaction:**
    - **Unified preflight / submit / retry lookup gate (P4):** Both the dialog preflight endpoint
      (`POST /api/mail/spam-reports/destination`, ≤16 KiB JSON `{messageRef, receipt, expected_generation}`,
-     where the client supplies `expected_generation` obtained from `POST /api/mail/spam-reports/state`) and
-     `reportOutside = true` on `POST /api/mail/spam-reports` (initial, reactivation, and `429` retry) pass
+     where the client supplies `next_expected_generation` obtained from `POST /api/mail/spam-reports/state`)
+     and `reportOutside = true` on `POST /api/mail/spam-reports` (initial, reactivation, and `429` retry) pass
      through the **exact same** single-flight, budget-gated RDAP/ASN resolver before any external network
      call:
      1. Parse bounded JSON (≤16 KiB) and run preliminary read-only verification of the Ed25519 receipt
