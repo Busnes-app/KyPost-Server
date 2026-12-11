@@ -1,6 +1,6 @@
 # KyPost: spam reporting in and out
 
-2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–11 fixes folded for round-12 verification). This document does not enable a feature or change a launch gate.
+2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–12 fixes folded for round-13 verification). This document does not enable a feature or change a launch gate.
 
 ## What the owner asked for
 
@@ -724,6 +724,11 @@ Only when the user ticks the per-message checkbox. There is no automatic path.
 
 ## 5. Cell domain review queue, staff-confirmed blocks, and Spamhaus
 
+**Mode scope:** The multi-org cell domain review queue, consented staff sample store, and Spamhaus submission
+queue operate **exclusively in hosted multi-tenant mode (`KYPOST_TENANCY=multi`, PostgreSQL `TableSenders`)**
+and are disabled/refused in single-tenant file-backed SQLite mode (which has only one org, no billing
+eligibility feed, and no `tenancy.db`; single-tenant admins manage blocks directly via Sender Blocks).
+
 ### Evidence (contributor-linked) and per-domain review epochs
 
 Each verified, non-Krotri report with a non-empty `sender` (when `domain_review_state.status IN
@@ -786,8 +791,11 @@ sample slots):
     MIME or low-entropy provenance even after KEK destruction). Instead, derive an epoch MAC subkey
     `mac_key = HKDF-SHA256(epoch_kek, "kypost-sample-mac-v1")` from the non-DB epoch KEK and store only
     keyed HMAC-SHA256 tags whose verification dies with the epoch KEK:
-    - `message_match_tag = HMAC-SHA256(mac_key, "msg\x00" || cell_id || "\x00" || domain || "\x00" ||
-      queue_epoch || "\x00" || org_pseudonym || "\x00" || receipt.h)`
+    - `message_match_tag = HMAC-SHA256(mac_key, "copy\x00" || cell_id || "\x00" || domain || "\x00" ||
+      queue_epoch || "\x00" || org_pseudonym || "\x00" || receipt.cid || "\x00" || receipt.n)` — bound
+      strictly to the immutable copy ID `receipt.cid` and receipt nonce `receipt.n` (NEVER raw MIME equality
+      `receipt.h`), so only members reporting the exact same shared-mailbox copy share a tag while two
+      distinct deliveries with byte-identical MIME always get distinct tags.
     - `provenance_tag = HMAC-SHA256(mac_key, "prov\x00" || canonical(t_hour, ip, ip_source,
       authenticated_domain, spf_pass, dkim_domains))`
   - Canonical length-delimited AAD binds **all** authority-bearing sample fields:
@@ -796,7 +804,7 @@ sample slots):
   - PostgreSQL enforces `UNIQUE(sample_id)`, `UNIQUE(cell_id, domain, queue_epoch, org_pseudonym)`, and
     `UNIQUE(sample_nonce)`. Every staff read recomputes AAD from the authoritative database columns before
     decrypting, and verifies that the decrypted provenance matches `provenance_tag`.
-- **Contributor ownership & distinct-message contention rule (atomic inside intent commit):**
+- **Contributor ownership & distinct-delivery contention rule (atomic inside intent commit):**
   - Each active consenting actor's intent is linked via `review_sample_contributors(sample_id, intent_id)`
     with `UNIQUE(sample_id, intent_id)`.
   - Under the `domain_review_state(cell_id, domain)` lock (asserting `status IN ('collecting', 'open')` and
@@ -805,14 +813,14 @@ sample slots):
        samples exist in this epoch, insert the new `review_samples` row and insert `(sample_id, intent_id)`
        into `review_sample_contributors` (`sample_state = 'done'`).
     2. **A live sample exists for this org with the SAME `message_match_tag` (recomputed under the existing
-       sample's `kek_id` `mac_key` — e.g., Actor B reporting the same shared-mailbox message):** attach
-       `(existing_sample_id, actor_b_intent_id)` to `review_sample_contributors` (`sample_state = 'done'`).
-       If Actor A later clicks `Not Spam`, only A's contributor row is deleted and the sample stays live
-       under B's active consent.
-    3. **A live sample exists for this org from a DIFFERENT message (`message_match_tag` differs):**
-       do **not** silently attach Actor B to Actor A's unrelated message; keep the org's 1-sample slot intact
-       and mark Actor B's intent `sample_state = 'org_slot_full'` (returned transparently in the API response;
-       if Actor A later cancels and vacates the slot, a subsequent report can fill it).
+       sample's `kek_id` `mac_key` from `receipt.cid` + `receipt.n` — i.e., Actor B reporting the exact same
+       shared-mailbox copy):** attach `(existing_sample_id, actor_b_intent_id)` to `review_sample_contributors`
+       (`sample_state = 'done'`). If Actor A later clicks `Not Spam`, only A's contributor row is deleted and
+       the sample stays live under B's active consent.
+    3. **A live sample exists for this org from a DIFFERENT delivery (`receipt.cid`/`n` differ, even if raw
+       MIME is byte-identical):** do **not** attach Actor B to Actor A's delivery; keep the org's 1-sample
+       slot intact and mark Actor B's intent `sample_state = 'org_slot_full'` (returned transparently in the
+       API response; if Actor A later cancels and vacates the slot, a subsequent report can fill it).
 - **Read-time expiry & contributor enforcement (never relying solely on sweepers):** Every staff list,
   inspect, and Spamhaus-eligibility query MUST enforce in SQL:
   `domain_review_state.status = 'open' AND sample.queue_epoch = domain_review_state.queue_epoch AND
@@ -863,20 +871,23 @@ block & Submit to Spamhaus" action:
   Writes an audit event, inserts a `SenderBlock` into `SenderStore` with `source: "manual"`, `level: 0`,
   `reason: "spam"`, `actor: <staff actor>`, and sets `block_disposition = 'confirmed'` **without** closing
   the queue item or deleting samples while `spamhaus_disposition` remains open.
-- **Staff unblock (atomic block removal + review-queue closure & 30-day suppression).** Existing
-  `SenderStore.Remove` (`senders_table.go:87`) only updates automatic-block evidence and does not close
-  `domain_review_state`. Therefore, removing any domain block in hosted/table mode executes **one PostgreSQL
+- **Staff unblock (atomic block removal + automatic-reblock suppression + review-queue closure).** Existing
+  `TableSenders.Remove` (`senders_table.go:87`) opens its own internal block and evidence transactions and
+  does not update `domain_review_state`. P5 therefore introduces a transaction-aware `TableSenders.RemoveTx`
+  primitive so removing any domain block in hosted multi-tenant mode executes **one single PostgreSQL
   transaction** that:
   1. Upserts (`ON CONFLICT DO NOTHING`) and locks `domain_review_state(cell_id, domain) FOR UPDATE`, refusing
      with `409` if `spamhaus_disposition = 'in_flight'`;
-  2. Removes the `SenderBlock` from `TableSenders`;
-  3. Applies the exact Close/Dismiss transition: sets `status = 'closed'`, sets `suppressed_until =
+  2. Records the existing automatic-reblock suppression row in `TableSenders` evidence (`kind = 'unblocked',
+     last = clock_timestamp() + interval '30 days'`, matching `autoblocks.go:450`) so fresh scanner reject
+     verdicts cannot automatically recreate the domain block for 30 days;
+  3. Deletes the `SenderBlock` row from `TableSenders`;
+  4. Applies the exact Close/Dismiss transition: sets `status = 'closed'`, sets `suppressed_until =
      clock_timestamp() + interval '30 days'`, deletes all live `review_samples` and
      `review_sample_contributors` for the current `queue_epoch`, advances `queue_epoch = queue_epoch + 1`,
      and writes an audit event.
-  (In file-backed single mode where `FileSenders` is outside PostgreSQL, commit a durable
-  `pending_unblock_close` marker in PostgreSQL before removing the file block, and reconcile via
-  `api-sweepers` until both the file block removal and review-state closure complete.)
+  (Because §5 is disabled in single-tenant file-backed SQLite mode, no cross-store file/SQLite unblock
+  reconciliation path exists.)
 - **Crash-safe Spamhaus submission (`pending → in_flight → submitted | not_submitted | unknown`):**
   1. Requires staff step-up. Record monotonic **`txStart := time.Now()` before opening the PostgreSQL
      transaction**. Then in one PostgreSQL transaction, lock `domain_review_state(cell_id, domain) FOR
@@ -971,8 +982,8 @@ None of these can be done by agents.
     actor_account_id, nonce)`, independent consent/budgets, shared contributor rows on `sender_evidence` and
     `review_samples`, and Actor A's `Not Spam` leaves Actor B's sample, evidence contribution, rate-limited
     ARF, and shared Junk placement intact (deleting the sample/evidence only when B also cancels). Two actors
-    in one org reporting distinct messages M1 and M2 return `sample_state = 'org_slot_full'` for M2 without
-    false attachment to M1.
+    in one org reporting distinct deliveries (`cid-A` vs `cid-B`), even with **byte-identical MIME**, return
+    `sample_state = 'org_slot_full'` for `cid-B` without ever attaching `cid-B` to `cid-A`'s sample.
   - Unauthenticated sender gets Junk only: no authenticated-sender Junk entry, no sample, and no evidence row.
   - Spoofed unauthenticated `From` matching a junked authenticated sender is NOT matched by the
     authenticated-sender Junk store.
@@ -1077,9 +1088,12 @@ None of these can be done by agents.
     live active-contributor distinct-paid-org samples, never automatic). Audit lines are written for sample
     views, KEK destruction, block confirmations, staff unblocks, dismissals/closures, and Spamhaus
     attempts/outcomes.
-  - Dismissal or staff unblock atomically removes any block, sets `status = 'closed'`, advances
+  - Dismissal or staff unblock (`TableSenders.RemoveTx` in hosted multi-tenant mode) atomically removes any
+    block, records `sender_evidence(kind='unblocked', last=now+30d)` (proving fresh scanner reject verdicts
+    cannot auto-reblock the domain for 30 days), sets `domain_review_state.status = 'closed'`, advances
     `queue_epoch`, deletes live samples/contributors, and suppresses re-queuing for 30 days (refusing with
-    `409` while `spamhaus_disposition = 'in_flight'`).
+    `409` while `spamhaus_disposition = 'in_flight'`). Single-tenant file-backed SQLite mode explicitly
+    disables/refuses the §5 multi-org review queue.
 
 ## Open questions (resolved)
 
