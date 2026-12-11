@@ -5,12 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -56,8 +58,14 @@ func readRawAuthFromStateDB(t *testing.T, dir, table, idCol, id string) string {
 	var db *sql.DB
 	var err error
 	if dbbackend.Postgres() {
-		db, err = dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: state.Kind})
+		db, err = dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: state.Kind, Create: false})
+		if errors.Is(err, dbbackend.ErrNotFound) {
+			return ""
+		}
 	} else {
+		if _, statErr := os.Stat(filepath.Join(dir, "state.db")); errors.Is(statErr, os.ErrNotExist) {
+			return ""
+		}
 		db, err = dbbackend.OpenSQLiteFile(filepath.Join(dir, "state.db"), "_pragma=busy_timeout(5000)")
 	}
 	if err != nil {
@@ -76,8 +84,14 @@ func readMetaFromStateDB(t *testing.T, dir, key string) string {
 	var db *sql.DB
 	var err error
 	if dbbackend.Postgres() {
-		db, err = dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: state.Kind})
+		db, err = dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: state.Kind, Create: false})
+		if errors.Is(err, dbbackend.ErrNotFound) {
+			return ""
+		}
 	} else {
+		if _, statErr := os.Stat(filepath.Join(dir, "state.db")); errors.Is(statErr, os.ErrNotExist) {
+			return ""
+		}
 		db, err = dbbackend.OpenSQLiteFile(filepath.Join(dir, "state.db"), "_pragma=busy_timeout(5000)")
 	}
 	if err != nil {
@@ -291,5 +305,286 @@ func TestAppUpgradePushAuthSweepSurfacesFailureAndRetries(t *testing.T) {
 	}
 	if raw := readRawAuthFromStateDB(t, dormantDir, "notifications", "endpoint", "https://push.example/dormant"); strings.Contains(raw, marker) || !strings.HasPrefix(raw, "kpps1:") {
 		t.Fatalf("dormant notifications.auth not sealed after retry: %q", raw)
+	}
+}
+
+func TestAppStartupRefusesEmptySecretDirWhenSealedPushAuthExists(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	secretDir := t.TempDir()
+	t.Setenv("CONFIG_DIR", configDir)
+	t.Setenv("STATE_DIR", stateDir)
+	t.Setenv("SECRET_DIR", secretDir)
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+
+	accounts, err := users.LoadOrMigrate(context.Background(), configDir, filepath.Join(configDir, "admin.env"))
+	if err != nil {
+		t.Fatalf("LoadOrMigrate: %v", err)
+	}
+	u1, err := accounts.Create(context.Background(), "sealed-user", "a-long-enough-user-password", users.RoleUser)
+	if err != nil {
+		t.Fatalf("create user 1: %v", err)
+	}
+	u2, err := accounts.Create(context.Background(), "plain-user", "a-long-enough-user-password", users.RoleUser)
+	if err != nil {
+		t.Fatalf("create user 2: %v", err)
+	}
+
+	seedDormantPlaintextStore(t, filepath.Join(stateDir, "users", u1.ID), "u1-sealed-marker-16b", "")
+
+	var logs bytes.Buffer
+	logger, err := logging.NewWithOutput(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First boot seals u1 under secretDir and records push_auth_swept_at.
+	_, st1, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
+	if err != nil {
+		t.Fatalf("initial openStores: %v", err)
+	}
+	_ = st1.Close()
+
+	// Case A: Restart with empty SECRET_DIR even though push_auth_swept_at is already set.
+	emptySecrets := t.TempDir()
+	t.Setenv("SECRET_DIR", emptySecrets)
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+	keyPath := filepath.Join(emptySecrets, "totp-secret.key")
+
+	if _, st, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false); err == nil {
+		_ = st.Close()
+		t.Fatal("openStores succeeded with empty SECRET_DIR while sealed push auth exists")
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("openStores minted %s during empty SECRET_DIR startup (stat err=%v)", keyPath, err)
+	}
+
+	// Case B: Mixed state (u1 sealed, u2 plaintext, sweep marker absent) must also
+	// refuse startup without minting a fresh key for u2.
+	t.Setenv("SECRET_DIR", secretDir)
+	seedDormantPlaintextStore(t, filepath.Join(stateDir, "users", u2.ID), "u2-plain-marker-16b", "")
+	var db *sql.DB
+	if dbbackend.Postgres() {
+		db, err = dbbackend.Open(filepath.Join(stateDir, "state.db"), dbbackend.Options{Kind: state.Kind})
+	} else {
+		db, err = dbbackend.OpenSQLiteFile(filepath.Join(stateDir, "state.db"), "_pragma=busy_timeout(5000)")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM meta WHERE key = 'push_auth_swept_at'`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	emptySecrets2 := t.TempDir()
+	t.Setenv("SECRET_DIR", emptySecrets2)
+	keyPath2 := filepath.Join(emptySecrets2, "totp-secret.key")
+	if _, st, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false); err == nil {
+		_ = st.Close()
+		t.Fatal("openStores succeeded on mixed sealed/plaintext stores with empty SECRET_DIR")
+	}
+	if _, err := os.Stat(keyPath2); !os.IsNotExist(err) {
+		t.Fatalf("openStores minted %s and mixed keys on empty SECRET_DIR (stat err=%v)", keyPath2, err)
+	}
+}
+
+func TestAppUpgradePushAuthSweepRejectsMalformedMigrationFileAndRetriesAfterRepair(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	secretDir := t.TempDir()
+	t.Setenv("CONFIG_DIR", configDir)
+	t.Setenv("STATE_DIR", stateDir)
+	t.Setenv("SECRET_DIR", secretDir)
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+
+	accounts, err := users.LoadOrMigrate(context.Background(), configDir, filepath.Join(configDir, "admin.env"))
+	if err != nil {
+		t.Fatalf("LoadOrMigrate: %v", err)
+	}
+	dormant, err := accounts.Create(context.Background(), "dormant", "a-long-enough-user-password", users.RoleUser)
+	if err != nil {
+		t.Fatalf("create dormant user: %v", err)
+	}
+	dormantDir := filepath.Join(stateDir, "users", dormant.ID)
+	if err := os.MkdirAll(dormantDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	migratedPath := filepath.Join(dormantDir, "state.json.migrated")
+
+	var logs bytes.Buffer
+	logger, err := logging.NewWithOutput(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase 1: Malformed top-level JSON (with key absent — preflight rejects).
+	if err := os.WriteFile(migratedPath, []byte(`{"notifications":[{"endpoint":"e1","auth":"leaked"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, st, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false); err == nil {
+		_ = st.Close()
+		t.Fatal("openStores silently skipped malformed JSON state.json.migrated")
+	}
+	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept != "" {
+		t.Fatalf("push_auth_swept_at recorded despite malformed JSON: %q", swept)
+	}
+
+	// Provision a valid totp-secret.key so preflight passes and SealAllPushAuth
+	// itself exercises sealMigratedStateFile against root state.db.
+	if _, err := cryptutil.LoadOrCreateKey(filepath.Join(secretDir, "totp-secret.key")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase 2: Valid outer JSON with malformed notifications array.
+	if err := os.WriteFile(migratedPath, []byte(`{"lastCheckpoint":"5","notifications":"not-an-array"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, st, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false); err == nil {
+		_ = st.Close()
+		t.Fatal("openStores silently skipped malformed notifications array in state.json.migrated")
+	}
+	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept != "" {
+		t.Fatalf("push_auth_swept_at recorded despite malformed notifications array: %q", swept)
+	}
+
+	// Subcase 3: Valid array with malformed auth field type.
+	if err := os.WriteFile(migratedPath, []byte(`{"notifications":[{"endpoint":"e1","auth":12345}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, st, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false); err == nil {
+		_ = st.Close()
+		t.Fatal("openStores silently skipped malformed auth field in state.json.migrated")
+	}
+	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept != "" {
+		t.Fatalf("push_auth_swept_at recorded despite malformed auth field: %q", swept)
+	}
+
+	// Repair the file and retry: must succeed, seal plaintext, and record completion.
+	const repairedSecret = "repaired-migrated-auth-secret-16b"
+	repaired, err := json.MarshalIndent(map[string]any{
+		"lastCheckpoint": "5",
+		"notifications": []map[string]any{
+			{"endpoint": "https://push.example/repaired", "auth": repairedSecret, "p256dh": "pk"},
+		},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(migratedPath, repaired, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, rootStore, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
+	if err != nil {
+		t.Fatalf("openStores after repair: %v", err)
+	}
+	defer rootStore.Close()
+	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept == "" {
+		t.Fatal("push_auth_swept_at not recorded after repair")
+	}
+	raw, err := os.ReadFile(migratedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(repairedSecret)) {
+		t.Fatalf("repaired state.json.migrated still contains plaintext %q", repairedSecret)
+	}
+	if !bytes.Contains(raw, []byte("kpps1:")) {
+		t.Fatalf("repaired state.json.migrated was not sealed: %s", string(raw))
+	}
+}
+
+func TestAppUpgradePushAuthSweepsLocalLegacyFilesDespiteSharedMarker(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	secretDir := t.TempDir()
+	t.Setenv("CONFIG_DIR", configDir)
+	t.Setenv("STATE_DIR", stateDir)
+	t.Setenv("SECRET_DIR", secretDir)
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+
+	accounts, err := users.LoadOrMigrate(context.Background(), configDir, filepath.Join(configDir, "admin.env"))
+	if err != nil {
+		t.Fatalf("LoadOrMigrate: %v", err)
+	}
+	u, err := accounts.Create(context.Background(), "hostlocal", "a-long-enough-user-password", users.RoleUser)
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	var logs bytes.Buffer
+	logger, err := logging.NewWithOutput(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First host completes the sweep and writes the shared push_auth_swept_at marker.
+	_, st1, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
+	if err != nil {
+		t.Fatalf("first host openStores: %v", err)
+	}
+	_ = st1.Close()
+	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept == "" {
+		t.Fatal("shared push_auth_swept_at not set after first boot")
+	}
+
+	// Simulate a second host starting against the same shared DB marker while
+	// holding its own host-local legacy state.json.migrated files.
+	const (
+		userSecret = "host-local-user-auth-secret-16b"
+		rootSecret = "host-local-root-auth-secret-16b"
+	)
+	userDir := filepath.Join(stateDir, "users", u.ID)
+	if err := os.MkdirAll(userDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	userMigrated := filepath.Join(userDir, "state.json.migrated")
+	userPayload, err := json.MarshalIndent(map[string]any{
+		"nativeDevices": []map[string]any{
+			{"deviceId": "dev-local", "platform": "android", "auth": userSecret},
+		},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userMigrated, userPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rootMigrated := filepath.Join(stateDir, "state.json.migrated")
+	rootPayload, err := json.MarshalIndent(map[string]any{
+		"notifications": []map[string]any{
+			{"endpoint": "https://push.example/root-local", "auth": rootSecret},
+		},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootMigrated, rootPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, st2, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
+	if err != nil {
+		t.Fatalf("second host openStores: %v", err)
+	}
+	defer st2.Close()
+
+	for _, tc := range []struct {
+		path   string
+		secret string
+	}{
+		{userMigrated, userSecret},
+		{rootMigrated, rootSecret},
+	} {
+		raw, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(tc.secret)) {
+			t.Fatalf("%s still contains plaintext %q despite local sweep", tc.path, tc.secret)
+		}
+		if !bytes.Contains(raw, []byte("kpps1:")) {
+			t.Fatalf("%s was not sealed: %s", tc.path, string(raw))
+		}
 	}
 }

@@ -314,3 +314,63 @@ func TestPushAuthPreExistingMigratedStateFileSealed(t *testing.T) {
 		t.Fatalf("open device auth: %q %v", plain, err)
 	}
 }
+
+func TestPushAuthOpenDoesNotCreateKeyWhenMissing(t *testing.T) {
+	s := newPushStore(t)
+	if err := s.UpsertNotificationSubscription(NotificationSubscription{Endpoint: "https://push/e1", Auth: "notif-secret-16b", P256DH: "pk"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertNativeDevice(NativeDevice{DeviceID: "d1", Platform: "android", Transport: "unifiedpush", P256DH: "pk", Auth: "dev-secret-16b", SecretHash: "h"}); err != nil {
+		t.Fatal(err)
+	}
+
+	emptySecrets := t.TempDir()
+	t.Setenv("SECRET_DIR", emptySecrets)
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+	keyPath := filepath.Join(emptySecrets, "totp-secret.key")
+
+	if _, err := s.ListNotificationSubscriptionsStrict(); err == nil {
+		t.Fatal("ListNotificationSubscriptionsStrict succeeded with missing key")
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("ListNotificationSubscriptionsStrict created %s (stat err=%v)", keyPath, err)
+	}
+	if _, err := s.ListNativeDevicesStrict(); err == nil {
+		t.Fatal("ListNativeDevicesStrict succeeded with missing key")
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("ListNativeDevicesStrict created %s (stat err=%v)", keyPath, err)
+	}
+	if _, ok, err := s.GetNativeDevice("d1"); err == nil || ok {
+		t.Fatalf("GetNativeDevice with missing key = ok:%v err:%v, want ok:false err!=nil", ok, err)
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("GetNativeDevice created %s (stat err=%v)", keyPath, err)
+	}
+}
+
+func TestGetNativeDeviceReturnsDecryptionError(t *testing.T) {
+	s := newPushStore(t)
+	if err := s.UpsertNativeDevice(NativeDevice{DeviceID: "d1", Platform: "android", Transport: "unifiedpush", P256DH: "pk", Auth: "secret-1", SecretHash: "h1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertNativeDevice(NativeDevice{DeviceID: "d2", Platform: "android", Transport: "unifiedpush", P256DH: "pk", Auth: "secret-2", SecretHash: "h2"}); err != nil {
+		t.Fatal(err)
+	}
+	// Missing device returns (zero, false, nil).
+	if _, ok, err := s.GetNativeDevice("does-not-exist"); ok || err != nil {
+		t.Fatalf("missing device = ok:%v err:%v, want ok:false err:nil", ok, err)
+	}
+	// Valid device returns (dev, true, nil).
+	if d, ok, err := s.GetNativeDevice("d1"); err != nil || !ok || d.Auth != "secret-1" {
+		t.Fatalf("valid device = %+v ok:%v err:%v", d, ok, err)
+	}
+	// Swapped row ciphertext must return a decryption error, never "not found".
+	d1Raw := rawAuth(t, s, "native_devices", "device_id", "d1")
+	if _, err := s.db.Exec(`UPDATE native_devices SET auth = ? WHERE device_id = ?`, d1Raw, "d2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.GetNativeDevice("d2"); ok || err == nil {
+		t.Fatalf("swapped ciphertext GetNativeDevice = ok:%v err:%v, want ok:false err!=nil", ok, err)
+	}
+}

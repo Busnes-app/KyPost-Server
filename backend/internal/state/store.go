@@ -194,6 +194,10 @@ func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{baseDir: baseDir, db: db}
+	if err := preflightPushAuthKeyStore(db, s.path()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if !existing {
 		if err := migrateJSONIfPresent(db, s.path(), s.decisionsPath()); err != nil {
 			_ = db.Close()
@@ -1165,25 +1169,30 @@ func (s *Store) ListNativeDevicesStrict() ([]NativeDevice, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool) {
+func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
-		return NativeDevice{}, false
+		return NativeDevice{}, false, nil
 	}
 	rows, err := s.db.Query(`SELECT `+deviceColumns+` FROM native_devices WHERE device_id = ?`, deviceID)
 	if err != nil {
 		slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
-		return NativeDevice{}, false
+		return NativeDevice{}, false, err
 	}
 	defer rows.Close()
 	if !rows.Next() {
-		return NativeDevice{}, false
+		if err := rows.Err(); err != nil {
+			slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
+			return NativeDevice{}, false, err
+		}
+		return NativeDevice{}, false, nil
 	}
 	d, err := scanDevice(rows)
 	if err != nil {
-		return NativeDevice{}, false
+		slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
+		return NativeDevice{}, false, err
 	}
-	return d, true
+	return d, true, nil
 }
 
 // UpsertNativeDevice registers or refreshes a device. Two matching rules, in
@@ -1461,7 +1470,10 @@ func (s *Store) SetNativeDeviceEnrollmentKey(deviceID, publicKey, at string, ver
 	if n == 0 {
 		return NativeDevice{}, fmt.Errorf("enrollment key: no such device %q", deviceID)
 	}
-	d, ok := s.GetNativeDevice(deviceID)
+	d, ok, err := s.GetNativeDevice(deviceID)
+	if err != nil {
+		return NativeDevice{}, fmt.Errorf("enrollment key: read device %q after update: %w", deviceID, err)
+	}
 	if !ok {
 		return NativeDevice{}, fmt.Errorf("enrollment key: device %q vanished after update", deviceID)
 	}

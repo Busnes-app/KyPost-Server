@@ -186,6 +186,10 @@ func openStores(logger *logging.Logger, configDir, stateDir string, legacyPrefs 
 		logger.Error("legacy single-user data migration failed", "error", err.Error())
 	}
 
+	if err := state.PreflightPushAuthKey(context.Background(), stateDir); err != nil {
+		return nil, nil, fmt.Errorf("preflight push auth key: %w", err)
+	}
+
 	store, err := state.New(stateDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create state store: %w", err)

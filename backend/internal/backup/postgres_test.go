@@ -117,7 +117,7 @@ func checkRestored(t *testing.T, f sealedFixture, data string) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, ok := st.GetNativeDevice("old-device"); ok {
+	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || ok {
 		t.Fatal("restored device credential still resolves")
 	}
 	if c, err := st.Checkpoint(); err != nil || c != "retained-checkpoint" {

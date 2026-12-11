@@ -137,7 +137,7 @@ func TestNativeOutboundRevocationBeforeClaim(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "device-repair":
-				device, _ := devices.GetNativeDevice(job.DeviceID)
+				device, _, _ := devices.GetNativeDevice(job.DeviceID)
 				device.SecretHash = "replacement-credential"
 				if err = devices.UpsertNativeDevice(device); err != nil {
 					t.Fatal(err)

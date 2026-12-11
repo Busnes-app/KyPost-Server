@@ -10,7 +10,7 @@ import (
 func TestEnrollmentCapabilitiesPersistAndRemainDeviceControlled(t *testing.T) {
 	s := enrollmentTestStore(t)
 	seedDevice(t, s, "dev-1")
-	d, _ := s.GetNativeDevice("dev-1")
+	d, _, _ := s.GetNativeDevice("dev-1")
 	// No claim is no capability, never the retired v2.
 	if !slices.Equal(d.EnrollmentEnvelopeVersions, []int{}) {
 		t.Fatal("unclaimed device defaulted to a version", d.EnrollmentEnvelopeVersions)
@@ -23,7 +23,7 @@ func TestEnrollmentCapabilitiesPersistAndRemainDeviceControlled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	d, _ = reopened.GetNativeDevice("dev-1")
+	d, _, _ = reopened.GetNativeDevice("dev-1")
 	if !slices.Equal(d.EnrollmentEnvelopeVersions, []int{2, 3, 4}) || d.EnrollmentPublicKey != "KEY" {
 		t.Fatal("key/capabilities not durable", d)
 	}
@@ -34,7 +34,7 @@ func TestEnrollmentCapabilitiesPersistAndRemainDeviceControlled(t *testing.T) {
 		if err := s.UpsertNativeDevice(incoming); err != nil {
 			t.Fatal(err)
 		}
-		d, _ = s.GetNativeDevice("dev-1")
+		d, _, _ = s.GetNativeDevice("dev-1")
 		if !slices.Equal(d.EnrollmentEnvelopeVersions, []int{2, 3, 4}) {
 			t.Fatal("registration changed capabilities", d)
 		}
@@ -42,7 +42,7 @@ func TestEnrollmentCapabilitiesPersistAndRemainDeviceControlled(t *testing.T) {
 	if err := s.UpsertNativeDevice(NativeDevice{DeviceID: "forged", EnrollmentEnvelopeVersions: []int{3}}); err != nil {
 		t.Fatal(err)
 	}
-	d, _ = s.GetNativeDevice("forged")
+	d, _, _ = s.GetNativeDevice("forged")
 	if !slices.Equal(d.EnrollmentEnvelopeVersions, []int{}) {
 		t.Fatal("new registration forged capabilities")
 	}
@@ -57,7 +57,7 @@ func TestEnrollmentCapabilitiesPersistAndRemainDeviceControlled(t *testing.T) {
 	if _, err := s.ClearDeviceEnrollments(); err != nil {
 		t.Fatal(err)
 	}
-	d, _ = s.GetNativeDevice("dev-1")
+	d, _, _ = s.GetNativeDevice("dev-1")
 	if d.EnrollmentPublicKey != "" || !slices.Equal(d.EnrollmentEnvelopeVersions, []int{}) {
 		t.Fatal("reset retained capability claim", d)
 	}
@@ -71,7 +71,7 @@ func TestStoredLegacyCapabilityClaimIsPreserved(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE native_devices SET enrollment_envelope_versions = '[2]'`); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ := s.GetNativeDevice("old"); !slices.Equal(d.EnrollmentEnvelopeVersions, []int{2}) {
+	if d, _, _ := s.GetNativeDevice("old"); !slices.Equal(d.EnrollmentEnvelopeVersions, []int{2}) {
 		t.Fatal("stored claim rewritten on read", d.EnrollmentEnvelopeVersions)
 	}
 	if n, err := s.ClearDeviceEnrollments(); err != nil || n != 0 {
@@ -90,7 +90,7 @@ func TestInvalidEnrollmentCapabilitiesCannotChangeKey(t *testing.T) {
 		if _, err := s.SetNativeDeviceEnrollmentKey("dev", "ATTACKER", "changed", versions); !errors.Is(err, ErrInvalidEnrollmentVersions) {
 			t.Fatalf("accepted %v: %v", versions, err)
 		}
-		after, _ := s.GetNativeDevice("dev")
+		after, _, _ := s.GetNativeDevice("dev")
 		if !reflect.DeepEqual(before, after) {
 			t.Fatal("invalid claim changed stored key")
 		}

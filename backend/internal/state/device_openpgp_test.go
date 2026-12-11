@@ -29,8 +29,8 @@ func TestDeviceOpenPGPPostgresUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	d, ok := s.GetNativeDevice("legacy-dev")
-	if !ok || !slices.Equal(d.OpenPGP, []string{"v4"}) {
+	d, ok, err := s.GetNativeDevice("legacy-dev")
+	if err != nil || !ok || !slices.Equal(d.OpenPGP, []string{"v4"}) {
 		t.Fatal("upgrade lost device or overstated codecs", d)
 	}
 }
@@ -38,7 +38,7 @@ func TestDeviceOpenPGPPostgresUpgrade(t *testing.T) {
 func TestDeviceOpenPGPPersistsAcrossReopenAndRegistration(t *testing.T) {
 	s := enrollmentTestStore(t)
 	seedDevice(t, s, "dev")
-	if d, _ := s.GetNativeDevice("dev"); !slices.Equal(d.OpenPGP, []string{"v4"}) {
+	if d, _, _ := s.GetNativeDevice("dev"); !slices.Equal(d.OpenPGP, []string{"v4"}) {
 		t.Fatal(d)
 	}
 	d, err := s.SetNativeDeviceEnrollmentKey("dev", "KEY", "now", nil, []string{" RFC9980 ", "v6", "V4", "v6"})
@@ -55,22 +55,22 @@ func TestDeviceOpenPGPPersistsAcrossReopenAndRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	d, ok := reopened.GetNativeDevice("dev")
-	if !ok || !slices.Equal(d.OpenPGP, []string{"v4", "v6", "rfc9980"}) {
+	d, ok, err := reopened.GetNativeDevice("dev")
+	if err != nil || !ok || !slices.Equal(d.OpenPGP, []string{"v4", "v6", "rfc9980"}) {
 		t.Fatal("registration lost report", d)
 	}
 	// Capability is independent of key custody and survives an identity reset.
 	if _, err := s.ClearDeviceEnrollments(); err != nil {
 		t.Fatal(err)
 	}
-	d, _ = s.GetNativeDevice("dev")
+	d, _, _ = s.GetNativeDevice("dev")
 	if !slices.Equal(d.OpenPGP, []string{"v4", "v6", "rfc9980"}) {
 		t.Fatal(d)
 	}
 	if err := s.SetNativeDeviceEncryptionEnrolled("dev", false, nil); err != nil {
 		t.Fatal(err)
 	}
-	d, _ = s.GetNativeDevice("dev")
+	d, _, _ = s.GetNativeDevice("dev")
 	if !slices.Equal(d.OpenPGP, []string{"v4"}) {
 		t.Fatal("legacy report retained newer support", d)
 	}
@@ -86,7 +86,7 @@ func TestDeviceOpenPGPInvalidReportsDoNotMutate(t *testing.T) {
 		if err := s.SetNativeDeviceEncryptionEnrolled("dev", true, caps); !errors.Is(err, ErrInvalidOpenPGP) {
 			t.Fatal(caps, err)
 		}
-		d, _ := s.GetNativeDevice("dev")
+		d, _, _ := s.GetNativeDevice("dev")
 		if d.EnrollmentPublicKey != "" || d.EncryptionEnrolled || !slices.Equal(d.OpenPGP, []string{"v4"}) {
 			t.Fatal(d)
 		}
@@ -114,7 +114,7 @@ func TestDeviceOpenPGPAcknowledgementIsAtomic(t *testing.T) {
 	if ok, err := s.ConfirmNativeDeviceEnrollment("dev", delivery, []string{"v4"}); err != nil || ok {
 		t.Fatal(ok, err)
 	}
-	d, _ := s.GetNativeDevice("dev")
+	d, _, _ := s.GetNativeDevice("dev")
 	if !d.EncryptionEnrolled || !slices.Equal(d.OpenPGP, caps) {
 		t.Fatal("failed acknowledgement changed codec report", d)
 	}
