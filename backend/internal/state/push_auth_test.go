@@ -2,11 +2,14 @@ package state
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 func rawAuth(t *testing.T, s *Store, table, idCol, id string) string {
@@ -372,5 +375,97 @@ func TestGetNativeDeviceReturnsDecryptionError(t *testing.T) {
 	}
 	if _, ok, err := s.GetNativeDevice("d2"); ok || err == nil {
 		t.Fatalf("swapped ciphertext GetNativeDevice = ok:%v err:%v, want ok:false err!=nil", ok, err)
+	}
+}
+
+func TestPushAuthSweepRetriesBlockedCheckpoint(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "SQLite WAL checkpoint scrub is SQLite-only")
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+
+	rootDir := t.TempDir()
+	userDir := filepath.Join(rootDir, "users", "u1")
+	if err := os.MkdirAll(userDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	userStore, err := New(userDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "blocked-wal-checkpoint-secret-16b"
+	if _, err := userStore.db.Exec(`INSERT INTO notifications(endpoint, auth, p256dh, seq) VALUES('https://push/blocked', ?, 'pk', 0)`, secret); err != nil {
+		t.Fatal(err)
+	}
+	_ = userStore.Close()
+
+	// Hold an open read transaction on the user's SQLite DB so WAL truncation
+	// is blocked by an active reader.
+	userDBPath := filepath.Join(userDir, "state.db")
+	reader, err := dbbackend.OpenSQLiteFile(userDBPath, "_pragma=busy_timeout(1000)&mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := reader.Begin()
+	if err != nil {
+		_ = reader.Close()
+		t.Fatal(err)
+	}
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM notifications`).Scan(&count); err != nil || count != 1 {
+		_ = tx.Rollback()
+		_ = reader.Close()
+		t.Fatalf("reader count=%d err=%v", count, err)
+	}
+
+	rootStore, err := New(rootDir)
+	if err != nil {
+		_ = tx.Rollback()
+		_ = reader.Close()
+		t.Fatal(err)
+	}
+	defer rootStore.Close()
+
+	// Attempt 1: WAL truncation is blocked; sweep must fail and NOT stamp completion.
+	if err := rootStore.SealAllPushAuth(context.Background()); err == nil {
+		_ = tx.Rollback()
+		_ = reader.Close()
+		t.Fatal("SealAllPushAuth succeeded despite blocked WAL checkpoint")
+	}
+	if swept, err := metaString(rootStore.db, metaPushAuthSweptAt); err != nil || swept != "" {
+		_ = tx.Rollback()
+		_ = reader.Close()
+		t.Fatalf("push_auth_swept_at = %q (err=%v), want empty after blocked checkpoint", swept, err)
+	}
+
+	// Release the blocking reader and retry; even though the rows are already
+	// sealed (updated == 0), retry must still scrub and truncate the WAL.
+	_ = tx.Rollback()
+	_ = reader.Close()
+
+	if err := rootStore.SealAllPushAuth(context.Background()); err != nil {
+		t.Fatalf("retry SealAllPushAuth after reader closed: %v", err)
+	}
+	if swept, err := metaString(rootStore.db, metaPushAuthSweptAt); err != nil || swept == "" {
+		t.Fatalf("push_auth_swept_at = %q (err=%v), want recorded after retry", swept, err)
+	}
+	for _, name := range []string{"state.db", "state.db-wal"} {
+		b, err := os.ReadFile(filepath.Join(userDir, name))
+		if err != nil {
+			if name == "state.db" {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if bytes.Contains(b, []byte(secret)) {
+			t.Fatalf("%s still contains plaintext %q after retry scrub", name, secret)
+		}
+	}
+	reopened, err := New(userDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if subs, err := reopened.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].Auth != secret {
+		t.Fatalf("subs after retry = %+v, %v", subs, err)
 	}
 }

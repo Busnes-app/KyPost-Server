@@ -26,9 +26,10 @@ import (
 // does not open. A sealed value is pushAuthPrefix + the JSON envelope; plaintext
 // secrets are base64url, so the prefix never collides with a legacy row.
 const (
-	pushAuthPrefix      = "kpps1:"
-	pushAuthLabel       = "kypost/webpush-auth/v1"
-	metaPushAuthSweptAt = "push_auth_swept_at"
+	pushAuthPrefix           = "kpps1:"
+	pushAuthLabel            = "kypost/webpush-auth/v1"
+	metaPushAuthSweptAt      = "push_auth_swept_at"
+	metaPushAuthScrubPending = "push_auth_scrub_pending"
 )
 
 var pushAuthFileSpecs = []struct{ field, table, idField string }{
@@ -295,6 +296,14 @@ func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
 			return fmt.Errorf("sealed webpush auth exists in state store: %w", keyErr)
 		}
 	}
+	var scrubPending string
+	if scrubSQLite {
+		var err error
+		scrubPending, err = metaString(db, metaPushAuthScrubPending)
+		if err != nil {
+			return err
+		}
+	}
 	var updated int64
 	for _, t := range []struct{ table, id string }{{"notifications", "endpoint"}, {"native_devices", "device_id"}} {
 		rows, err := db.Query(`SELECT ` + t.id + `, auth FROM ` + t.table + ` WHERE auth <> '' AND auth NOT LIKE '` + pushAuthPrefix + `%'`)
@@ -314,6 +323,15 @@ func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
+		if scrubSQLite && len(todo) > 0 && scrubPending == "" {
+			// Record scrub intent before rewriting plaintext rows so an
+			// interrupted scrub or blocked WAL checkpoint is still retried
+			// after every row is already sealed (updated == 0).
+			if err := setMeta(db, metaPushAuthScrubPending, "1"); err != nil {
+				return err
+			}
+			scrubPending = "1"
+		}
 		for _, r := range todo {
 			sealed, err := sealPushAuth(t.table, r.id, r.auth)
 			if err != nil {
@@ -328,15 +346,23 @@ func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
 			}
 		}
 	}
-	// When an existing SQLite DB actually upgraded plaintext rows, VACUUM and
-	// truncate the WAL so the overwritten plaintext bytes do not remain in old
-	// pages or WAL frames.
-	if updated > 0 && scrubSQLite {
+	// When an existing SQLite DB upgraded plaintext rows (or a prior scrub did
+	// not complete), VACUUM and require PRAGMA wal_checkpoint(TRUNCATE) to
+	// report complete truncation so overwritten plaintext bytes do not remain
+	// in old pages or WAL frames.
+	if scrubSQLite && (updated > 0 || scrubPending != "") {
 		if _, err := db.Exec(`VACUUM`); err != nil {
-			return err
+			return fmt.Errorf("vacuum after push auth seal: %w", err)
 		}
-		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			return err
+		var busy, logPages, checkpointed int
+		if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
+			return fmt.Errorf("wal checkpoint after push auth seal: %w", err)
+		}
+		if busy != 0 || logPages > 0 || (logPages >= 0 && checkpointed < logPages) {
+			return fmt.Errorf("wal checkpoint blocked during push auth scrub (busy=%d log=%d checkpointed=%d)", busy, logPages, checkpointed)
+		}
+		if _, err := db.Exec(`DELETE FROM meta WHERE key = ?`, metaPushAuthScrubPending); err != nil {
+			return fmt.Errorf("clear push auth scrub marker: %w", err)
 		}
 	}
 	return nil
