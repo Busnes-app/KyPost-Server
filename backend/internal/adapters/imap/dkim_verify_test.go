@@ -165,3 +165,22 @@ func TestVerifyDKIMCoversHeader_PublicEntrypointFailsWithoutNetwork(t *testing.T
 		t.Fatal("expected an unsigned message to fail via the public entrypoint")
 	}
 }
+
+func TestDKIMVerifiedHeaderFoldedHeaderIsLinear(t *testing.T) {
+	folded := strings.Repeat("\tpart\r\n", 2048)
+	raw := []byte(testMailHeaders + "X-Notes: start\r\n" + folded + "\r\n" + testMailBody)
+	fields, err := dkimHeaderFields(raw)
+	if err != nil || len(fields["x-notes"]) != 1 || fields["x-notes"][0] != "start"+strings.ReplaceAll(folded, "\r\n", "") {
+		t.Fatal("folded value changed", err)
+	}
+	result := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			if _, err := dkimHeaderFields(raw); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	if allocated, limit := result.AllocedBytesPerOp(), 16*int64(len(raw)); allocated > limit {
+		t.Fatalf("folded header allocated %d bytes for %d bytes of input, limit %d", allocated, len(raw), limit)
+	}
+}

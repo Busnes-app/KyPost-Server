@@ -147,6 +147,8 @@ collection still require verification. Tests include
 `TestDedicatedFeedbackListenerConfig`, and
 `TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate`.
 
+The native receiving edge signs one receipt per exact mailbox copy. Hosted API startup requires a direct database login with read access to public verification keys. Receiving processes hold the seeds and key-state write privileges. PostgreSQL per-key advisory locks serialize revocation with verification transactions. Rotation commits the former key's verification cutoff before private seed removal and records cleanup after syncing the signer directory. Single-container verification uses the public key derived from the existing owner-only local seed and checks the authorized mailbox copy and receipt time window. In RX R3, an enrolled MX gateway supplies the original SMTP peer IP. Revoking the gateway pin stops new assertions from it, and the signed receipt records the assertion's source. See [receipt verification code](../backend/internal/receipt/keys.go) and [receipt custody and operation](RECEIVING_SETUP.md#receiving-receipts).
+
 ## Secure design principles applied
 
 - **Least privilege.** The runtime user owns `/kypost` and nothing else; `/opt/kypost`, which

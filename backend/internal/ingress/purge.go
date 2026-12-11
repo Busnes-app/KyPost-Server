@@ -58,6 +58,9 @@ func (s *Store) PurgeMailboxes(ctx context.Context, mailboxes []string) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM sealed WHERE mailbox=?", m); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM copy_receipts WHERE mailbox=?", m); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM routes WHERE mailbox=?", m); err != nil {
 			return err
 		}
@@ -98,7 +101,7 @@ func (s *Store) ScrubArchived(ctx context.Context, gone func(address string) (bo
 	return tx.Commit()
 }
 
-// PurgeLeft counts the mailboxes' routes, bindings, sealed copies and delivery orgs, and archived recipients gone reports.
+// PurgeLeft counts the mailboxes' routes, bindings, sealed copies, receipt bindings and delivery orgs, and archived recipients gone reports.
 func (s *Store) PurgeLeft(ctx context.Context, mailboxes []string, gone func(address string) (bool, error)) (int, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -108,7 +111,7 @@ func (s *Store) PurgeLeft(ctx context.Context, mailboxes []string, gone func(add
 	total := 0
 	for _, m := range mailboxes {
 		var n int
-		if err := tx.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM bindings WHERE mailbox=?) + (SELECT count(*) FROM routes WHERE mailbox=?) + (SELECT count(*) FROM delivery_orgs WHERE mailbox=?) + (SELECT count(*) FROM sealed WHERE mailbox=?)", m, m, m, m).Scan(&n); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM bindings WHERE mailbox=?) + (SELECT count(*) FROM routes WHERE mailbox=?) + (SELECT count(*) FROM delivery_orgs WHERE mailbox=?) + (SELECT count(*) FROM sealed WHERE mailbox=?) + (SELECT count(*) FROM copy_receipts WHERE mailbox=?)", m, m, m, m, m).Scan(&n); err != nil {
 			return 0, err
 		}
 		total += n

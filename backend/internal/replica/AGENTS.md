@@ -23,6 +23,8 @@ The PostgreSQL replica startup checks: one volume set, one host, no single-consu
 
 - Outbound scanner settings are `Shared` and compared as their effective values (unset is the default; `KYPOST_OUTBOUND_SCAN` is `PerHost` because the build and the shared URL decide it), so a replica without scanning is refused beside one that scans, in either start order. Upgraded records merge the five entries once.
 
+- `KYPOST_RECEIPT_SIGNER_DATABASE_URL` belongs to receiving processes only and stays outside the shared replica fingerprint.
+
 ## Verification
 
 - `go test -race ./internal/replica/` checks the classification on any driver; with `KYPOST_TEST_DATABASE_URL` also every refusal and allowed start of `TestTopologyGuard`, `TestReplicaConfigRecordsAndRefuses`, `TestProvisionedKeysAreFingerprinted` and `TestFirstStartsRaceThroughTheRecord`.

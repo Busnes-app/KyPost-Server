@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 )
 
 // testOrgKeys gives every org one fixed (zero) data key for the test, in place of vol.OrgKey's
@@ -69,6 +70,7 @@ func TestEdgeSealMultiAccept(t *testing.T) {
 		if !mailbox.IsArrivalSeal(ctx) {
 			t.Error("hosted edge did not identify the arrival seal")
 		}
+		checkedReceipt(t, raw, "edge", owner.Mailbox)
 		sealed, err := pgpmail.EncryptStoredMIME(raw, id.ArmoredPublicKey)
 		return sealed, nil, func() {}, err
 	}))
@@ -104,7 +106,7 @@ func TestEdgeSealMultiAccept(t *testing.T) {
 		t.Fatalf("two's copy is %s", c.Kind)
 	}
 	for m, c := range d.Copies {
-		if bytes.Contains(c.Raw, []byte(marker)) {
+		if bytes.Contains(c.Raw, []byte(marker)) || bytes.Contains(c.Raw, []byte(receipt.HeaderName)) {
 			t.Fatalf("%s's copy holds the plaintext", m)
 		}
 	}

@@ -36,14 +36,10 @@ func runReceivingConfig(args []string, output io.Writer) (result error) {
 	if len(args) != 4 {
 		return errors.New("usage: receiving config <IP:port> <hostname> <certificate-file> <private-key-file>")
 	}
-	spamEnabled, err := receivingRspamdEnabled()
-	if err != nil {
+	if _, err := receivingRspamdEnabled(); err != nil {
 		return err
 	}
-	spamArgs := ""
-	if spamEnabled {
-		spamArgs = ` "{source_ip}" "{source_host}"`
-	}
+	spamArgs := ` "{source_ip}" "{source_host}"`
 	address, err := netip.ParseAddrPort(args[0])
 	if err != nil || address.Port() == 0 || address.Addr().Zone() != "" {
 		return errors.New("receiving config requires an explicit literal IP and nonzero port")

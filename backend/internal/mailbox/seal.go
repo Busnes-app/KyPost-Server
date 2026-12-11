@@ -72,12 +72,12 @@ func SealFor(ctx context.Context, owner Owner, raw []byte) (encrypted bool, seal
 
 // sealIncoming runs the installed seal over a received or imported message and reports
 // whether it encrypted it. release is never nil.
-func (s *Store) sealIncoming(ctx context.Context, raw []byte) (bool, []byte, []string, func(), error) {
+func (s *Store) sealIncoming(ctx context.Context, raw []byte, limit int64) (bool, []byte, []string, func(), error) {
 	encrypted, sealed, members, release, err := SealFor(ctx, s.owner, raw)
 	if err != nil {
 		return false, nil, nil, func() {}, err
 	}
-	if int64(len(sealed)) > s.limits.MessageBytes {
+	if int64(len(sealed)) > limit {
 		release()
 		return false, nil, nil, func() {}, ErrSealTooLarge
 	}

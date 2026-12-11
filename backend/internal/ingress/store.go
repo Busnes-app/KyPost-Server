@@ -78,6 +78,7 @@ type Delivery struct {
 	Scan     ScanVerdict
 	// Copies are an edge-sealed delivery's sealed copies by mailbox; Raw is then nil.
 	Copies map[string]Copy
+	stamps map[string]copyReceipt
 	Lease  string
 	// Disposition of an archived delivery: imported, released or discarded.
 	Disposition string
@@ -294,6 +295,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		}
 		if err == nil && !pg {
 			err = migrateSealed(db)
+			if err == nil {
+				_, err = db.Exec(copyReceiptSchema)
+			}
 		}
 		if err == nil && persisted != limits {
 			err = raiseLimits(db, limits)
@@ -332,7 +336,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	if err == nil {
 		defer func() { _ = tx.Rollback() }()
 		if !pg { // dbbackend.Open ran pgSchema
-			_, err = tx.Exec(schema + sealedSchema + mailBlocksSchema + orgMailBlocksSchema)
+			_, err = tx.Exec(schema + sealedSchema + mailBlocksSchema + orgMailBlocksSchema + copyReceiptSchema)
 		}
 		if err == nil {
 			_, err = tx.Exec("INSERT OR IGNORE INTO limits VALUES(1,?,?,?)", limits.MessageBytes, limits.PayloadBytes, limits.Records)
@@ -387,14 +391,14 @@ func addOrgs(db *sql.DB) error {
 // limit (10,000 held deliveries). Index it if that limit grows.
 func (s *Store) HeldBytes(ctx context.Context, mailbox string) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, "SELECT (SELECT coalesce(sum(length(d.raw)),0) FROM deliveries d JOIN bindings b ON b.gateway=d.gateway AND b.id=d.id WHERE b.mailbox=? AND d.state='pending')+(SELECT coalesce(sum(length(c.raw)),0) FROM sealed c JOIN deliveries d ON d.gateway=c.gateway AND d.id=c.id WHERE c.mailbox=? AND d.state='pending')", mailbox, mailbox).Scan(&n)
+	err := s.db.QueryRowContext(ctx, "SELECT (SELECT coalesce(sum(length(d.raw)+coalesce(length(r.header)+2,0)),0) FROM deliveries d JOIN bindings b ON b.gateway=d.gateway AND b.id=d.id LEFT JOIN copy_receipts r ON r.gateway=b.gateway AND r.id=b.id AND r.mailbox=b.mailbox WHERE b.mailbox=? AND d.state='pending')+(SELECT coalesce(sum(length(c.raw)),0) FROM sealed c JOIN deliveries d ON d.gateway=c.gateway AND d.id=c.id WHERE c.mailbox=? AND d.state='pending')", mailbox, mailbox).Scan(&n)
 	return n, err
 }
 
 // HeldBytesByMailbox is HeldBytes for every mailbox with held mail, in one scan, for a
 // sum over many mailboxes.
 func (s *Store) HeldBytesByMailbox(ctx context.Context) (map[string]int64, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT mailbox, sum(n) FROM (SELECT b.mailbox AS mailbox, coalesce(length(d.raw),0) AS n FROM deliveries d JOIN bindings b ON b.gateway=d.gateway AND b.id=d.id WHERE d.state='pending' UNION ALL SELECT c.mailbox, length(c.raw) FROM sealed c JOIN deliveries d ON d.gateway=c.gateway AND d.id=c.id WHERE d.state='pending') t GROUP BY mailbox")
+	rows, err := s.db.QueryContext(ctx, "SELECT mailbox, sum(n) FROM (SELECT b.mailbox AS mailbox, coalesce(length(d.raw)+coalesce(length(r.header)+2,0),0) AS n FROM deliveries d JOIN bindings b ON b.gateway=d.gateway AND b.id=d.id LEFT JOIN copy_receipts r ON r.gateway=b.gateway AND r.id=b.id AND r.mailbox=b.mailbox WHERE d.state='pending' UNION ALL SELECT c.mailbox, length(c.raw) FROM sealed c JOIN deliveries d ON d.gateway=c.gateway AND d.id=c.id WHERE d.state='pending') t GROUP BY mailbox")
 	if err != nil {
 		return nil, err
 	}
@@ -712,7 +716,7 @@ func (s *Store) admitPayload(ctx context.Context, tx *sql.Tx, size int64) error 
 	// ponytail: scan at most limits.Records rows; add transactional byte counters
 	// only if measured spool throughput makes this bounded scan a bottleneck.
 	if err := tx.QueryRowContext(ctx, `SELECT (SELECT COALESCE(SUM(length(raw)),0) FROM deliveries)
-		+(SELECT COALESCE(SUM(length(raw)),0) FROM sealed)+(SELECT COALESCE(SUM(length(payload)),0) FROM forward_jobs)`).Scan(&used); err != nil {
+		+(SELECT COALESCE(SUM(length(raw)),0) FROM sealed)+(SELECT COALESCE(SUM(length(payload)),0) FROM forward_jobs)+(SELECT COALESCE(SUM(length(header)),0) FROM copy_receipts)`).Scan(&used); err != nil {
 		return err
 	}
 	if size > s.limits.PayloadBytes-used {
@@ -837,7 +841,9 @@ func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string, metadataO
 		return d, err
 	}
 	if !metadataOnly {
-		d.Copies, err = readCopies(ctx, tx, gateway, id)
+		if d.Copies, err = readCopies(ctx, tx, gateway, id); err == nil {
+			d.stamps, err = readCopyReceipts(ctx, tx, gateway, id)
+		}
 	}
 	return d, err
 }

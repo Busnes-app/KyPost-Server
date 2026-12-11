@@ -51,7 +51,7 @@ var tableClass = map[string]map[string]string{
 		"shared_reads": derived, "bodies": derived, "body_tombstones": derived, "body_orphans": derived,
 	},
 	"ingress": {
-		"routes": derived, "bindings": derived, "delivery_orgs": derived,
+		"routes": derived, "bindings": derived, "delivery_orgs": derived, "copy_receipts": derived,
 		"mail_blocks": derived, "mail_block_days": derived, "mail_block_rcpts": platform,
 		"org_block_requests": derived, "org_block_audit": derived, "org_block_spends": platform,
 		"forward_destinations": derived, "forward_settings": derived, "forward_audit": derived,
@@ -82,6 +82,7 @@ var tableClass = map[string]map[string]string{
 		"documents": derived, "doc_keys": org, "accounts": org,
 	},
 	"catalog": {"stores": platform},
+	"receipt": {"receipt_verify_keys": platform, "receipt_target": platform, "receipt_signers": platform},
 }
 
 // fileClass is every file store, by the name the code spells it with.
@@ -118,6 +119,7 @@ var fileClass = map[string]string{
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
 	"imap-import.key": platform, "receiving-tls.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,
 	"forwarding.json": absent, // operator-provisioned dedicated-install relay and keys
+	"local.key":       absent, "receipt-signer": platform,
 	// The databases, classified table by table above.
 	"state.db": platform, "mailbox.db": derived, "ingress.db": platform, "cloudflare.db": platform,
 	"native-authority.db": platform, File: platform, volumes.File: platform,
@@ -129,15 +131,15 @@ var notStores = map[string]string{
 	"state.json": "legacy, migrated into state.db", "decisions.json": "legacy, migrated into state.db",
 	"native-domain.json": "legacy single-domain file, migrated into native-domains.json",
 	"tokenizer.json":     "the embedding model, read-only", "TUNING.md": "the bundled prompt, read-only",
-	".json": "a suffix", ".lock": "a suffix", "x.db": "a probe name", "<path>.lock": "a message",
+	".json": "a suffix", ".key": "the receipt signer uses one file per key ID", ".lock": "a suffix", "x.db": "a probe name", "<path>.lock": "a message",
 	"%s.%x.lock": "a lock name pattern", "snap-%d.db": "a snapshot scratch name",
 }
 
 // fileName is a quoted file-like literal; extras are store names without an extension.
 var (
 	fileName = regexp.MustCompile(`"([A-Za-z0-9_.<>*%-]*\.(?:json|yaml|yml|key|env|txt|pem|conf|repo|db|md|lock|id))"`)
-	extras   = []string{"contact-photos", "quota-", "outbox-idle", "pickup", "imports", "mfa-clear-all.done", "mfa-clear-all.progress", "backups", "push_relay_key", "apns_relay_key", "recovery.pub", "recovery-pin.generation"}
-	ddlTable = regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS )?(?:kypost_catalog\.)?([a-z_]+)`)
+	extras   = []string{"contact-photos", "quota-", "outbox-idle", "pickup", "imports", "mfa-clear-all.done", "mfa-clear-all.progress", "backups", "push_relay_key", "apns_relay_key", "recovery.pub", "recovery-pin.generation", "receipt-signer"}
+	ddlTable = regexp.MustCompile(`(?i)CREATE TABLE (?:IF NOT EXISTS )?(?:(?:kypost_catalog|kypost_receipt)\.)?([a-z_]+)`)
 )
 
 // TestEveryStoreIsClassified fails on a table of any store kind, or a file name the code
@@ -182,13 +184,17 @@ func TestEveryStoreIsClassified(t *testing.T) {
 		}
 		checkTables(t, k.Name, tables, classes)
 	}
-	catalog := map[string]bool{}
-	for _, m := range ddlTable.FindAllStringSubmatch(sources[filepath.Join("..", "dbbackend", "dbbackend.go")], -1) {
-		catalog[m[1]] = true
+	// These dedicated SQL schemas are outside dbbackend's store catalog.
+	standalone := map[string]string{"catalog": "dbbackend/dbbackend.go", "receipt": "receipt/keys.go"}
+	for kind, file := range standalone {
+		tables := map[string]bool{}
+		for _, m := range ddlTable.FindAllStringSubmatch(sources[filepath.Join("..", file)], -1) {
+			tables[m[1]] = true
+		}
+		checkTables(t, kind, tables, tableClass[kind])
 	}
-	checkTables(t, "catalog", catalog, tableClass["catalog"])
 	for name := range tableClass {
-		if name != "catalog" && !slices.ContainsFunc(kinds, func(k dbbackend.Kind) bool { return k.Name == name }) {
+		if _, separate := standalone[name]; !separate && !slices.ContainsFunc(kinds, func(k dbbackend.Kind) bool { return k.Name == name }) {
 			t.Errorf("classified store kind %s is not registered", name)
 		}
 	}

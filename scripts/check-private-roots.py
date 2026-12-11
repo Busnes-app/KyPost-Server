@@ -42,9 +42,11 @@ finally:
 
 
 def check(image):
-    image_check = '''import pathlib, stat
-for name in ("config", "private", "state"):
-    assert stat.S_IMODE((pathlib.Path("/kypost") / name).stat().st_mode) == 0o700, "image root is not owner-only: " + name
+    image_check = '''import os, pathlib, stat
+for name in ("config", "private", "state", "receipt-signer"):
+    root = (pathlib.Path("/kypost") / name).stat()
+    assert stat.S_IMODE(root.st_mode) == 0o700, "image root is not owner-only: " + name
+    assert root.st_uid == os.getuid(), "image root has the wrong owner: " + name
 print("ok: image data roots are owner-only")
 '''
     subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", "kypost", "--entrypoint", "python3", image, "-c", image_check], check=True, timeout=20)
@@ -67,7 +69,7 @@ stderr_logfile=NONE
         for path in root.iterdir():
             path.chmod(0o644)
         name = "kypost-private-roots-" + uuid.uuid4().hex
-        command = ["docker", "run", "--rm", "--name", name, "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "SETUID", "--cap-add", "SETGID", "--security-opt", "no-new-privileges", "-e", "KYPOST_BIND=127.0.0.1"]
+        command = ["docker", "run", "--rm", "--name", name, "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "SETUID", "--cap-add", "SETGID", "--security-opt", "no-new-privileges", "-e", "KYPOST_BIND=127.0.0.1", "-e", "PUSH_RELAY_URL=", "-e", "APNS_RELAY_URL="]
         for source, target in (("check.py", "/tmp/check-private-roots.py"), ("supervisord.conf", "/etc/supervisord.conf")):
             command += ["--mount", f"type=bind,source={root / source},target={target},readonly"]
         # Seed permissive runtime-owned roots without FOWNER, then test real startup.

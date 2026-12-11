@@ -224,7 +224,7 @@ func TestHostedPresealVerdicts(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := r.commitAccept(ctx, d, tc.sender, wire, proofs, scan.verdict); err != nil {
+				if err := r.commitAccept(ctx, d, tc.sender, wire, proofs, scan.verdict, r.receiptProvenance(ctx, wire, scan.Authentication, "")); err != nil {
 					t.Fatal(err)
 				}
 			} else if err := accept(); err != nil {
