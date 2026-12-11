@@ -265,6 +265,11 @@ func (r *receivingRuntime) held(ctx context.Context, id string, recipients ...st
 	if !ingress.ValidIdentifier(id) || len(recipients) == 1 && !validReceivingRecipients(recipients[0]) {
 		return 1
 	}
+	if len(recipients) == 1 {
+		if hasMailbox, hasFeedback := classifyReceivingRecipients(recipients[0]); hasFeedback || !hasMailbox {
+			return 4
+		}
+	}
 	d, err := r.holding.GetMetadata(ctx, r.gatewayID(), id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 3

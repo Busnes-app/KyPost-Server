@@ -606,8 +606,19 @@ to set the sending key and selector. Configure the same selector and exact
 `KYPOST_DIRECT_REPORTERS` rules on each receiving replica. The MX host fetches
 only its own feedback domain over the existing pinned TLS connection when
 generating the Maddy profile. Upgrade the replica and the MX helper, then refresh
-the profile before publishing that domain's MX records. Point them only at
-that cell's receiving tier.
+the profile before publishing that domain's MX records.
+
+Feedback intake runs on a **dedicated Maddy SMTP listener** (`mx-feedback-smtp.sock`)
+separate from the 25 MiB mailbox listener (`mx-smtp.sock`), with `max_message_size 320K`,
+`max_header_size 32K` and `buffer ram`. Publish it on its own bind address using
+`docker compose -f docker-compose.mx.yml -f docker-compose.mx-feedback.yml up -d` with
+`KYPOST_FEEDBACK_SMTP_BIND` (and optional `KYPOST_FEEDBACK_SMTP_PORT`, default `25`), which
+sets `KYPOST_RECEIVING_FEEDBACK_LISTEN=0.0.0.0:2526` and runs `receiving mx-proxy --feedback`.
+Point `<code>.fb.krotrimail.com` MX records only at that cell's feedback listener address.
+The mailbox listener routes only customer/relay domains and refuses feedback domains at `RCPT`;
+the feedback listener routes only the cell's feedback domain and refuses mailbox domains at
+`RCPT`. Helper and replica checks also refuse any mixed mailbox and feedback recipient list
+before reading message bytes.
 
 SMTP accepts `fbl@<code>.fb.krotrimail.com` for ARF and
 `b+<48-lowercase-hex>@<code>.fb.krotrimail.com` for DSN. The signed report
@@ -617,11 +628,22 @@ Foreign feedback domains and unknown local parts get a permanent RCPT refusal
 without mailbox lookup or a request to another cell. Reports go directly to the
 feedback ledger and never enter the mailbox spool or scanner.
 
-A report over 256 KiB gets `552 5.3.4`. Alert on the MX's Maddy DATA error
-with `exit_code=15` and `smtp_msg="Feedback report exceeds 256 KiB"`, or the
-replica warning with `task_id=direct-feedback` and `result=report_too_large`.
-Measure actual reports before revisiting the limit. Collectors can continue using the HTTPS endpoint with the same report
-authentication and size bounds.
+Reports are capped at 256 KiB (`directfeedback.MaxReport`), and the dedicated
+feedback listener stops Maddy RAM buffering at 320 KiB (instead of 25 MiB).
+Declared `MAIL FROM ... SIZE` or `BDAT` transfers above 320 KiB get an immediate
+`552 5.3.4 Max message size exceeded` without buffering; headers above 32 KiB get
+`552 5.3.4 Maximum header size exceeded`; reports between 256 KiB + 1 byte and
+320 KiB (including omitted or understated `SIZE`) get `552 5.3.4 "Feedback report
+exceeds 256 KiB"` from `receiving feedback`; omitted or understated `SIZE` `DATA`
+floods above 320 KiB stop buffering at 320 KiB and are permanently rejected (pinned
+Maddy 0.9.5 maps `go-smtp`'s `DATA` buffer size error to `554 5.0.0` on the wire
+while logging `SMTP error 552: Maximum message size exceeded`). Alert on Maddy
+`DATA error` entries carrying either `exit_code=15` with
+`smtp_msg="Feedback report exceeds 256 KiB"` or
+`SMTP error 552: Maximum message size exceeded`, and on replica/MX warnings with
+`task_id=direct-feedback` and `result=report_too_large`.
+Measure actual reports before revisiting the limit. Collectors can continue using
+the HTTPS endpoint with the same report authentication and size bounds.
 
 ### Hosted MX sizing
 

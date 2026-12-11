@@ -263,7 +263,8 @@ there is no Gmail per-recipient complaint adapter here.
    procedure for changes. For rotation, publish a fresh selector first and keep
    the prior public key available for mail already sent.
 3. Publish the cell's sending IPs in SPF on its feedback domain. Point that
-   domain's MX records directly to the same cell as described in
+   domain's MX records directly to the same cell's dedicated feedback SMTP
+   listener (`docker-compose.mx-feedback.yml`) as described in
    [Receiving setup](RECEIVING_SETUP.md#hosted-per-cell-feedback).
    Set exact provider enrollment rules on the receiving replicas and API before
    enabling report delivery.

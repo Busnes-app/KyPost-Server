@@ -16,6 +16,19 @@ import (
 
 const receivingFeedbackTooLarge = 15
 
+// classifyReceivingRecipients reports whether a newline-separated recipient
+// list contains ordinary mailbox recipients, feedback-namespace recipients, or both.
+func classifyReceivingRecipients(list string) (hasMailbox, hasFeedback bool) {
+	for addr := range strings.SplitSeq(list, "\n") {
+		if directfeedback.InNamespace(sso.AddressDomain(addr)) {
+			hasFeedback = true
+		} else {
+			hasMailbox = true
+		}
+	}
+	return hasMailbox, hasFeedback
+}
+
 func oversizedFeedback(actor, id string) error {
 	slog.Warn("oversized direct delivery report rejected", "actor", actor, "task_id", "direct-feedback", "action", "reject_report", "target", "smtp", "result", "report_too_large", "correlation_id", id)
 	return &receivingCommandError{err: errors.New("feedback report exceeds 256 KiB"), code: receivingFeedbackTooLarge}

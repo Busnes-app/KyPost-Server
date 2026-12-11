@@ -341,6 +341,10 @@ func runReceivingCommand(args []string, input io.Reader) error {
 // checkReceivingArgs validates a receiving command line before any state opens.
 func checkReceivingArgs(args []string) error {
 	if len(args) == 3 && args[0] == "feedback" && receivingMultiEnv() == nil && ingress.ValidIdentifier(args[1]) && validReceivingRecipients(args[2]) {
+		hasMailbox, hasFeedback := classifyReceivingRecipients(args[2])
+		if hasMailbox || !hasFeedback {
+			return &receivingCommandError{err: errors.New("feedback recipients cannot mix with mailbox recipients"), code: 4}
+		}
 		return nil
 	}
 	// The hosted profile's bind carries the peer IP (RX "The masked relay domain");
@@ -377,8 +381,13 @@ func checkReceivingArgs(args []string) error {
 			}
 		}
 	}
-	if routedAccept && !validReceivingRecipients(args[5]) {
-		return errors.New("invalid accepted recipient list")
+	if routedAccept {
+		if !validReceivingRecipients(args[5]) {
+			return errors.New("invalid accepted recipient list")
+		}
+		if hasMailbox, hasFeedback := classifyReceivingRecipients(args[5]); hasFeedback || !hasMailbox {
+			return &receivingCommandError{err: errors.New("mailbox recipients cannot mix with feedback recipients"), code: 4}
+		}
 	}
 	return nil
 }
@@ -991,6 +1000,11 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 }
 
 func (r *receivingRuntime) acceptWithRecipients(ctx context.Context, id, sender string, input io.Reader, recipients string, peer ...string) error {
+	if recipients != "" {
+		if hasMailbox, hasFeedback := classifyReceivingRecipients(recipients); hasFeedback || !hasMailbox {
+			return &receivingCommandError{err: errors.New("mailbox recipients cannot mix with feedback recipients"), code: 4}
+		}
+	}
 	enabled, err := receivingRspamdEnabled()
 	if err != nil {
 		return err

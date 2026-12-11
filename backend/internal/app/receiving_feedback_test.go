@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -137,5 +138,81 @@ func TestCellFeedbackRoutingRefusesForeignAndOversizedReports(t *testing.T) {
 	}
 	if got, err := st.Suppressions(ctx, "sender", time.Now().Unix()); err != nil || len(got) != 1 || got[0].Address != "frozen@external.test" {
 		t.Fatalf("valid report failed frozen attribution: %v, %v", got, err)
+	}
+}
+
+func TestMixedMailboxAndFeedbackRecipientsRefusedBeforeBodyRead(t *testing.T) {
+	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
+	t.Setenv("KYPOST_STAFF_ORG_ID", tlsStaffOrg)
+	t.Setenv("KY_CELLS", "cell-a")
+	mixedLists := []string{
+		"victim@example.test\nfbl@" + testFeedbackDomain,
+		"fbl@" + testFeedbackDomain + "\nvictim@example.test",
+	}
+	for _, list := range mixedLists {
+		if err := checkReceivingArgs([]string{"feedback", "tx-mixed", list}); receivingExit(err) != 4 {
+			t.Fatalf("checkReceivingArgs feedback (%q) exit=%d, want 4", list, receivingExit(err))
+		}
+		if err := checkReceivingArgs([]string{"accept", "tx-mixed", "sender@outside.test", "198.51.100.1", "mx.outside.test", list}); receivingExit(err) != 4 {
+			t.Fatalf("checkReceivingArgs accept (%q) exit=%d, want 4", list, receivingExit(err))
+		}
+	}
+	if err := checkReceivingArgs([]string{"accept", "tx-fb-only", "sender@outside.test", "198.51.100.1", "mx.outside.test", "fbl@" + testFeedbackDomain}); receivingExit(err) != 4 {
+		t.Fatalf("checkReceivingArgs accept feedback-only exit=%d, want 4", receivingExit(err))
+	}
+	if err := checkReceivingArgs([]string{"feedback", "tx-mb-only", "victim@example.test"}); receivingExit(err) != 4 {
+		t.Fatalf("checkReceivingArgs feedback mailbox-only exit=%d, want 4", receivingExit(err))
+	}
+
+	r := &receivingRuntime{feedbackDomain: testFeedbackDomain, stateDir: t.TempDir()}
+	for _, list := range mixedLists {
+		err := r.acceptWithRecipients(context.Background(), "tx-mixed", "sender@outside.test", errReader{errors.New("must not read body")}, list)
+		if receivingExit(err) != 4 {
+			t.Fatalf("acceptWithRecipients (%q) exit=%d, want 4 (%v)", list, receivingExit(err), err)
+		}
+		err = r.receiveFeedback(context.Background(), "tx-mixed", list, errReader{errors.New("must not read body")})
+		if receivingExit(err) != 4 {
+			t.Fatalf("receiveFeedback (%q) exit=%d, want 4 (%v)", list, receivingExit(err), err)
+		}
+		if code := r.held(context.Background(), "tx-mixed", list); code != 4 {
+			t.Fatalf("held (%q) code=%d, want 4", list, code)
+		}
+	}
+}
+
+func TestDedicatedFeedbackListenerConfig(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cert, key, leaf := receivingTestCertificate(t, root)
+	load := func(context.Context) (receivingConfigReply, error) {
+		return receivingConfigReply{Destinations: []string{"example.test"}, FeedbackDomain: testFeedbackDomain}, nil
+	}
+	var out bytes.Buffer
+	if err := writeReceivingConfig(context.Background(), "/usr/local/bin/kypost-server", root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, "", "", "", false, load, &out); err == nil || out.Len() != 0 {
+		t.Fatalf("non-hosted config accepted FeedbackDomain: %v %s", err, out.String())
+	}
+	if err := writeReceivingConfig(context.Background(), "/usr/local/bin/kypost-server", root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, true, load, &out); err != nil {
+		t.Fatal(err)
+	}
+	cfg := out.String()
+	fbStart := strings.Index(cfg, `smtp "unix://`+mxFeedbackSocket(root)+`" {`)
+	if fbStart < 0 {
+		t.Fatalf("hosted feedback config missing dedicated feedback listener:\n%s", cfg)
+	}
+	mailboxSection := cfg[:fbStart]
+	feedbackSection := cfg[fbStart:]
+	if strings.Contains(mailboxSection, testFeedbackDomain) {
+		t.Fatalf("mailbox listener still routes feedback domain:\n%s", mailboxSection)
+	}
+	if !strings.Contains(feedbackSection, "max_message_size 320K") || !strings.Contains(feedbackSection, "max_header_size 32K") {
+		t.Fatalf("feedback listener missing bounded size caps:\n%s", feedbackSection)
+	}
+	if !strings.Contains(feedbackSection, "destination "+testFeedbackDomain+" { deliver_to &kypost_feedback_bind }") {
+		t.Fatalf("feedback listener missing feedback destination:\n%s", feedbackSection)
+	}
+	if strings.Contains(feedbackSection[:strings.Index(feedbackSection, "msgpipeline")], "example.test") {
+		t.Fatalf("feedback listener routes mailbox domain:\n%s", feedbackSection)
 	}
 }

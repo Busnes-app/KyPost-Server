@@ -201,6 +201,9 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 	if err != nil {
 		return err
 	}
+	if !hosted && profile.FeedbackDomain != "" {
+		return errors.New("hosted cell feedback requires the hosted MX profile")
+	}
 	// The hosted profile's bind carries the peer IP for the relay domain's probe budget.
 	bindSource, proxy := "", ""
 	endpoint := "tcp://" + address
@@ -238,14 +241,44 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
         }
 `, executable, bindSource, bindCodes)
 	domainsArg := strings.Join(profile.Destinations, " ")
-	destination, pipeline := "    destination "+domainsArg+" { deliver_to dummy }\n", ""
+	destination, feedbackListener, pipeline := "    destination "+domainsArg+" { deliver_to dummy }\n", "", ""
 	if routed || profile.FeedbackDomain != "" {
 		// A destination check can replay earlier RCPTs; a delivery target sees only its own.
 		destination = "    destination " + domainsArg + " { deliver_to &kypost_bind }\n"
 		pipeline = "\nmsgpipeline kypost_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_data\n}\n" +
 			"\nmsgpipeline kypost_data {\n    check {\n" + bodyCheck + "    }\n    deliver_to dummy\n}\n"
 		if profile.FeedbackDomain != "" {
-			destination += "    destination " + profile.FeedbackDomain + " { deliver_to &kypost_feedback_bind }\n"
+			// Isolate feedback on its own bounded SMTP listener so a single SMTP
+			// transaction can never span mailbox and feedback recipients and
+			// unauthenticated feedback clients cannot force 25 MiB RAM buffering.
+			// 320K leaves 64 KiB of headroom above directfeedback.MaxReport (256 KiB)
+			// so slightly oversized reports still reach receiving feedback (552 5.3.4,
+			// exit 15) while larger omitted/understated-SIZE floods stop at 320 KiB.
+			feedbackListener = fmt.Sprintf(`
+smtp "unix://%s" {
+    proxy_protocol
+    defer_sender_reject false
+    max_message_size 320K
+    max_header_size 32K
+    max_recipients 100
+    buffer ram
+    read_timeout 30s
+    write_timeout 30s
+    shutdown_timeout 30s
+    max_logged_rcpt_errors 0
+    limits {
+        all concurrency %d
+        ip concurrency %d
+        all rate %d 1m
+        ip rate %d 1m
+    }
+    check {
+        require_tls
+    }
+    destination %s { deliver_to &kypost_feedback_bind }
+    default_destination { reject }
+}
+`, mxFeedbackSocket(stateDir), concurrency, ipConcurrency, rate, ipRate, profile.FeedbackDomain)
 			pipeline += "\nmsgpipeline kypost_feedback_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_feedback_data\n}\n"
 			pipeline += fmt.Sprintf(`
 msgpipeline kypost_feedback_data {
@@ -291,7 +324,7 @@ smtp %s {%s
 %s%s    }
 %s    default_destination { reject }
 }
-%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, concurrency, ipConcurrency, rate, ipRate, bindCheck, bodyCheck, destination, pipeline)
+%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, concurrency, ipConcurrency, rate, ipRate, bindCheck, bodyCheck, destination, feedbackListener, pipeline)
 	_, err = io.WriteString(output, config)
 	return err
 }

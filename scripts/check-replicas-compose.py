@@ -247,3 +247,16 @@ assert not any(k in mx["environment"] for k in ("KYPOST_DATABASE_URL", "KYPOST_N
 assert [(p["host_ip"], p["published"], p["target"]) for p in mx["ports"]] == [(mx_env["KYPOST_SMTP_BIND"], "25", 2525)], mx["ports"]
 assert mx["mem_limit"] == mx["memswap_limit"] == str(14 << 30), "an MX host is not held to its hosted-profile memory, without swap"
 print("PASS hosted: the MX host holds nothing, mounts read-only, and forwards to the replicas")
+
+result = compose(["docker-compose.mx.yml", "docker-compose.mx-feedback.yml"], base_env | mx_env)
+assert result.returncode != 0 and "KYPOST_FEEDBACK_SMTP_BIND" in result.stderr, f"MX feedback overlay rendered without KYPOST_FEEDBACK_SMTP_BIND: {result.stderr}"
+fb_env = mx_env | {"KYPOST_FEEDBACK_SMTP_BIND": "203.0.113.26"}
+result = compose(["docker-compose.mx.yml", "docker-compose.mx-feedback.yml"], base_env | fb_env)
+assert result.returncode == 0, result.stderr
+mx_fb = json.loads(result.stdout)["services"]["mx"]
+assert mx_fb["environment"]["KYPOST_RECEIVING_FEEDBACK_LISTEN"] == "0.0.0.0:2526", mx_fb["environment"]
+assert [(p["host_ip"], p["published"], p["target"]) for p in mx_fb["ports"]] == [
+    (mx_env["KYPOST_SMTP_BIND"], "25", 2525),
+    (fb_env["KYPOST_FEEDBACK_SMTP_BIND"], "25", 2526),
+], mx_fb["ports"]
+print("PASS hosted: optional MX feedback overlay publishes the dedicated 320 KiB feedback listener on its own bind address")

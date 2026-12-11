@@ -21,6 +21,10 @@ const mxSessionLifetime = 2 * time.Minute
 
 func mxSocket(stateDir string) string { return filepath.Join(stateDir, "mx-smtp.sock") }
 
+func mxFeedbackSocket(stateDir string) string {
+	return filepath.Join(stateDir, "mx-feedback-smtp.sock")
+}
+
 func checkMXSocketDir(stateDir string) error {
 	info, err := os.Lstat(stateDir)
 	if err == nil && info.IsDir() && info.Mode().Perm() == 0o700 {
@@ -31,13 +35,30 @@ func checkMXSocketDir(stateDir string) error {
 	return errors.New("hosted MX STATE_DIR must be an existing owner-only directory")
 }
 
-func runMXProxy(args []string) error {
-	if len(args) != 1 {
-		return errors.New("usage: receiving mx-proxy <IP:port>")
+func parseMXProxyArgs(args []string) (primary, feedback netip.AddrPort, err error) {
+	if len(args) != 1 && (len(args) != 3 || args[1] != "--feedback") {
+		return netip.AddrPort{}, netip.AddrPort{}, errors.New("usage: receiving mx-proxy <IP:port> [--feedback <IP:port>]")
 	}
-	addr, err := netip.ParseAddrPort(args[0])
-	if err != nil || addr.Port() == 0 || addr.Addr().Zone() != "" {
-		return errors.New("MX proxy requires a literal IP and nonzero port")
+	primary, err = netip.ParseAddrPort(args[0])
+	if err != nil || primary.Port() == 0 || primary.Addr().Zone() != "" {
+		return netip.AddrPort{}, netip.AddrPort{}, errors.New("MX proxy requires a literal IP and nonzero port")
+	}
+	if len(args) == 3 {
+		feedback, err = netip.ParseAddrPort(args[2])
+		if err != nil || feedback.Port() == 0 || feedback.Addr().Zone() != "" {
+			return netip.AddrPort{}, netip.AddrPort{}, errors.New("MX feedback proxy requires a literal IP and nonzero port")
+		}
+		if feedback == primary {
+			return netip.AddrPort{}, netip.AddrPort{}, errors.New("MX feedback proxy must listen on a different address than the mailbox proxy")
+		}
+	}
+	return primary, feedback, nil
+}
+
+func runMXProxy(args []string) error {
+	addr, feedbackAddr, err := parseMXProxyArgs(args)
+	if err != nil {
+		return err
 	}
 	remote, err := loadReceivingRemote()
 	if err != nil {
@@ -58,7 +79,22 @@ func runMXProxy(args []string) error {
 		return err
 	}
 	defer listener.Close()
-	return serveMXProxy(listener, mxSocket(config.StateDir()), global, perIP, mxSessionLifetime)
+	if !feedbackAddr.IsValid() {
+		return serveMXProxy(listener, mxSocket(config.StateDir()), global, perIP, mxSessionLifetime)
+	}
+	feedbackListener, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(feedbackAddr))
+	if err != nil {
+		return err
+	}
+	defer feedbackListener.Close()
+	errs := make(chan error, 2)
+	go func() {
+		errs <- serveMXProxy(listener, mxSocket(config.StateDir()), global, perIP, mxSessionLifetime)
+	}()
+	go func() {
+		errs <- serveMXProxy(feedbackListener, mxFeedbackSocket(config.StateDir()), global, perIP, mxSessionLifetime)
+	}()
+	return <-errs
 }
 
 func serveMXProxy(listener *net.TCPListener, socket string, global, perIP int, lifetime time.Duration) error {

@@ -204,3 +204,26 @@ func TestHostedMXWire(t *testing.T) {
 		}
 	})
 }
+
+func TestParseMXProxyArgs(t *testing.T) {
+	p, fb, err := parseMXProxyArgs([]string{"127.0.0.1:2525"})
+	if err != nil || p.String() != "127.0.0.1:2525" || fb.IsValid() {
+		t.Fatalf("single listener failed: %v %v %v", p, fb, err)
+	}
+	p, fb, err = parseMXProxyArgs([]string{"127.0.0.1:2525", "--feedback", "127.0.0.1:2526"})
+	if err != nil || p.String() != "127.0.0.1:2525" || fb.String() != "127.0.0.1:2526" {
+		t.Fatalf("dual listener failed: %v %v %v", p, fb, err)
+	}
+	for _, bad := range [][]string{
+		nil,
+		{"127.0.0.1:2525", "--feedback"},
+		{"127.0.0.1:2525", "--other", "127.0.0.1:2526"},
+		{"127.0.0.1:2525", "--feedback", "127.0.0.1:2525"},
+		{"127.0.0.1:2525", "--feedback", "127.0.0.1:0"},
+		{"127.0.0.1:2525", "--feedback", "localhost:2526"},
+	} {
+		if _, _, err := parseMXProxyArgs(bad); err == nil {
+			t.Fatalf("expected parseMXProxyArgs(%v) to fail", bad)
+		}
+	}
+}

@@ -126,16 +126,23 @@ Direct SMTP commits per-recipient job/account/org attribution before network, re
 sender-written delivery IDs and binds any configured source IP without fallback
 (`sso/native_outbound.go`, `mailmsg/direct_feedback.go`, `mailmsg/direct_mx.go`).
 An enrolled hosted cell also signs the delivery ID and the non-identifying `Feedback-ID`
-before local or cross-cell handoff. The SMTP route accepts reports for only the receiving
-cell's assigned feedback domain and rejects oversized bytes before verification; it never
-stores the report in a mailbox (`backend/internal/app/receiving_feedback.go`).
+before local or cross-cell handoff. The MX renders a dedicated feedback Maddy listener
+(`mx-feedback-smtp.sock`, `max_message_size 320K`, `max_header_size 32K`) separate from
+the 25 MiB mailbox listener so a single SMTP transaction cannot mix mailbox and feedback
+recipients and unauthenticated feedback senders cannot force 25 MiB RAM buffering; helper
+and replica checks also reject mixed recipient sets before reading bytes. The feedback
+route accepts reports for only the receiving cell's assigned feedback domain and rejects
+bytes over 256 KiB before verification; it never stores the report in a mailbox
+(`backend/internal/app/receiving_config.go`, `backend/internal/app/receiving_feedback.go`).
 Both SMTP and HTTPS require one valid enrolled provider DKIM signature covering From,
 Date, Content-Type and the whole outer body. A report must match its kind and the frozen
 recipient enrollment before policy changes (`backend/internal/sso/direct_feedback.go`).
 Uncertain SMTP claims remain uncertain after feedback. Live provider enrollment and report
 collection still require verification. Tests include
 `TestDirectFeedbackAuthenticatesReporterAndFrozenTenant`, `TestCrossCellMaddyOutage`,
-`TestCellFeedbackRoutingRefusesForeignAndOversizedReports`, and
+`TestCellFeedbackRoutingRefusesForeignAndOversizedReports`,
+`TestMixedMailboxAndFeedbackRecipientsRefusedBeforeBodyRead`,
+`TestDedicatedFeedbackListenerConfig`, and
 `TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate`.
 
 ## Secure design principles applied
