@@ -1,6 +1,6 @@
 # KyPost: spam reporting in and out
 
-2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–12 fixes folded for round-13 verification). This document does not enable a feature or change a launch gate.
+2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–13 fixes folded for round-14 verification). This document does not enable a feature or change a launch gate.
 
 ## What the owner asked for
 
@@ -365,8 +365,8 @@ effects run outside that transaction, with explicit durable input/fence contract
         'pending'`, reset `spamhaus_disposition = 'pending'` (preserving the separate `last_spamhaus_at`
         30-day cooldown column), and clear per-epoch view/attempt fields on the already-incremented
         `queue_epoch`.
-      - Then lock any existing parent `sender_evidence` row `FOR UPDATE` (in this `queue_epoch`) and existing
-        parent `review_samples` row `FOR UPDATE`.
+      - Then lock any existing parent `domain_report_evidence` row `FOR UPDATE` (in this `queue_epoch`) and
+        existing parent `review_samples` row `FOR UPDATE`.
    4. Lock `junk_senders(actor_account_id, sender) FOR UPDATE` (P2 personal mailbox).
    5. Insert the intent row keyed by `(cell_id, actor_account_id, nonce)` with `intent_status = 'active'`,
       `intent_generation = 1`, `undo_move_state = 'none'`, `receipt_owner_account_id`, `mailbox_id`,
@@ -383,8 +383,8 @@ effects run outside that transaction, with explicit durable input/fence contract
       - Domain evidence (P5): if `domain_review_state.status = 'closed'` (meaning `DB now() <
         suppressed_until`), record `evidence_state = 'domain_suppressed'` (reports arriving during the 30-day
         suppression window do **not** contribute to the next post-suppression epoch); otherwise upsert
-        `sender_evidence` keyed by **`domain_review_state.queue_epoch`** + insert
-        `sender_evidence_contributors(evidence_id, intent_id)` → `evidence_state = 'done'`.
+        `domain_report_evidence` keyed by **`domain_review_state.queue_epoch`** + insert
+        `domain_report_evidence_contributors(evidence_id, intent_id)` → `evidence_state = 'done'`.
       - Consented provenance sample (P5, paid+aged only): if `domain_review_state.status = 'closed'` (`DB
         now() < suppressed_until`), record `sample_state = 'domain_suppressed'`; otherwise (`status IN
         ('collecting', 'open')`) insert/attach `review_samples` + `review_sample_contributors` (§5) →
@@ -514,8 +514,8 @@ effects run outside that transaction, with explicit durable input/fence contract
       `sample_id`) for `(cell_id, actor_account_id, nonce)`. Then, in **one PostgreSQL transaction**, acquire
       locks in the **exact same deterministic ascending order** as step 1 to prevent both deadlocks and `READ
       COMMITTED` orphan races:
-      - Lock `domain_review_state(cell_id, domain) FOR UPDATE`, then lock the parent `sender_evidence` row
-        (`evidence_id`) `FOR UPDATE` and the parent `review_samples` row (`sample_id`) `FOR UPDATE`
+      - Lock `domain_review_state(cell_id, domain) FOR UPDATE`, then lock the parent `domain_report_evidence`
+        row (`evidence_id`) `FOR UPDATE` and the parent `review_samples` row (`sample_id`) `FOR UPDATE`
         (serializing teardown against concurrent final cancellations and concurrent same-message attachments);
       - Lock the parent `junk_senders` row (`junk_sender_id`) `FOR UPDATE`;
       - Lock the caller's own `spam_report_intents` row `FOR UPDATE` and verify ownership.
@@ -523,10 +523,10 @@ effects run outside that transaction, with explicit durable input/fence contract
       `undo_move_state = 'pending'`, flip `arf_state` from `rate_limited` to `canceled` (leaving `in_flight`,
       `sent`, `not_sent`, `unknown`, and `krotri_state = 'in_flight'` untouched); delete this `intent_id`'s
       `junk_senders` link and delete the locked `junk_senders` parent row if zero links remain; delete this
-      `intent_id`'s `sender_evidence_contributors` row and delete the locked `sender_evidence` parent row if
-      zero contributors remain; delete this `intent_id`'s `review_sample_contributors` row and delete the
-      locked `review_samples` parent row **if and only if zero contributors remain**. Other shared-mailbox
-      members' intents, samples, and evidence links remain intact.
+      `intent_id`'s `domain_report_evidence_contributors` row and delete the locked `domain_report_evidence`
+      parent row if zero contributors remain; delete this `intent_id`'s `review_sample_contributors` row and
+      delete the locked `review_samples` parent row **if and only if zero contributors remain**. Other
+      shared-mailbox members' intents, samples, and evidence links remain intact.
    3. Immediately run the idempotent mailbox reversal under the mailbox write lock: upsert this intent's
       `(mailbox_id, message_id, intent_id)` cancellation tombstone, remove this `intent_id`'s active
       message-junk link, and move the message back to Inbox **if and only if** zero other active
@@ -729,20 +729,30 @@ queue operate **exclusively in hosted multi-tenant mode (`KYPOST_TENANCY=multi`,
 and are disabled/refused in single-tenant file-backed SQLite mode (which has only one org, no billing
 eligibility feed, and no `tenancy.db`; single-tenant admins manage blocks directly via Sender Blocks).
 
-### Evidence (contributor-linked) and per-domain review epochs
+### Evidence (contributor-linked, separate from `TableSenders.sender_evidence`) and per-domain review epochs
+
+The existing `sender_evidence` table (`tenancy.go:130`, `PRIMARY KEY(kind, id)`) remains reserved
+**exclusively** for `TableSenders` automatic-block state (`address`, `domain`, `good`, `unblocked`). P5 adds
+a dedicated versioned migration creating two new tables:
+
+- `domain_report_evidence(evidence_id TEXT PRIMARY KEY, cell_id TEXT NOT NULL, domain TEXT NOT NULL,
+  queue_epoch BIGINT NOT NULL, day DATE NOT NULL, sender_hmac TEXT NOT NULL, org_hmac TEXT NOT NULL,
+  paid_eligible_flag BOOLEAN NOT NULL, UNIQUE(cell_id, domain, queue_epoch, day, sender_hmac, org_hmac,
+  paid_eligible_flag))`
+- `domain_report_evidence_contributors(evidence_id TEXT NOT NULL REFERENCES
+  domain_report_evidence(evidence_id) ON DELETE CASCADE, intent_id TEXT NOT NULL REFERENCES
+  spam_report_intents(intent_id) ON DELETE CASCADE, PRIMARY KEY(evidence_id, intent_id))`
 
 Each verified, non-Krotri report with a non-empty `sender` (when `domain_review_state.status IN
-('collecting', 'open')`) upserts an aggregate evidence row
-`sender_evidence(evidence_id, cell_id, domain, queue_epoch, day, sender_hmac, org_hmac, paid_eligible_flag)`
-(keyed by the domain's current **`queue_epoch`**, with `day` derived from `receipt.t` and `paid_eligible_flag`
-frozen at **report acceptance time**) AND inserts a contributor row
-`sender_evidence_contributors(evidence_id, intent_id)` — atomically inside Transaction 1 (§2). Rows expire
-after 30 days.
+('collecting', 'open')`) upserts an aggregate row in `domain_report_evidence` (keyed by the domain's current
+**`queue_epoch`**, with `day` derived from `receipt.t` and `paid_eligible_flag` frozen at **report acceptance
+time**) AND inserts a contributor row in `domain_report_evidence_contributors` — atomically inside Transaction
+1 (§2). Rows expire after 30 days.
 
-- **Contributor-counted evidence:** An evidence row counts toward the 5/3/25% trigger **if and only if** at
-  least one `sender_evidence_contributors` row points to an `active` intent. One actor's `Not Spam` removes
-  only their contributor row; the aggregate evidence row stays counted while any other actor's contributor
-  row remains active, and is deleted only when its last active contributor is removed.
+- **Contributor-counted evidence:** A `domain_report_evidence` row counts toward the 5/3/25% trigger **if and
+  only if** at least one `domain_report_evidence_contributors` row points to an `active` intent. One actor's
+  `Not Spam` removes only their contributor row; the aggregate evidence row stays counted while any other
+  actor's contributor row remains active, and is deleted only when its last active contributor is removed.
 - **Key-epoch stability.** Evidence HMACs use a dedicated stable evidence-key epoch (or explicit epoch
   normalization across rotation) so rotating the receipt Ed25519 key (`kid`) never splits one sender or org
   into two distinct identities.
@@ -766,7 +776,7 @@ after 30 days.
     `sample_state = 'domain_suppressed'` and do **not** contribute to the next cycle. Once `DB now() >=
     suppressed_until`, the next report under the `domain_review_state FOR UPDATE` lock explicitly transitions
     `closed → collecting` and resets per-epoch `block_disposition` and `spamhaus_disposition` to `pending`
-    (preserving `last_spamhaus_at`) on the new `queue_epoch`. Because `sender_evidence` is keyed by
+    (preserving `last_spamhaus_at`) on the new `queue_epoch`. Because `domain_report_evidence` is keyed by
     `queue_epoch`, same-day evidence from a closed epoch can never bleed into the new epoch and post-reopen
     same-day reports count cleanly.
 
@@ -878,9 +888,13 @@ block & Submit to Spamhaus" action:
   transaction** that:
   1. Upserts (`ON CONFLICT DO NOTHING`) and locks `domain_review_state(cell_id, domain) FOR UPDATE`, refusing
      with `409` if `spamhaus_disposition = 'in_flight'`;
-  2. Records the existing automatic-reblock suppression row in `TableSenders` evidence (`kind = 'unblocked',
-     last = clock_timestamp() + interval '30 days'`, matching `autoblocks.go:450`) so fresh scanner reject
-     verdicts cannot automatically recreate the domain block for 30 days;
+  2. Records the existing automatic-reblock suppression row in `TableSenders`'s `sender_evidence` table
+     (`tenancy.go:130`, `PRIMARY KEY(kind, id)`), using the exact `BIGINT` Unix-millisecond schema
+     (`autoblocks.go:450`): `kind = 'unblocked'`, `id = BlockID("domain", domain)`, `ref = ''`, `hits = '[]'`,
+     `level = 0`, `last = (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT) +
+     UnblockWindow.Milliseconds()` (`+ 30 * 24 * 60 * 60 * 1000`), `blocked = 0` (`ON CONFLICT (kind, id) DO
+     UPDATE SET last = excluded.last`), so fresh scanner reject verdicts cannot automatically recreate the
+     domain block for 30 days;
   3. Deletes the `SenderBlock` row from `TableSenders`;
   4. Applies the exact Close/Dismiss transition: sets `status = 'closed'`, sets `suppressed_until =
      clock_timestamp() + interval '30 days'`, deletes all live `review_samples` and
@@ -931,7 +945,7 @@ Each phase is one PR, independently buildable and testable, with explicit API/sc
 | P2 | Mark as Spam dialog (single-message; batch move-only; `junkFuture` personal-mailbox only), `POST /api/mail/spam-reports` (≤16 KiB JSON `{messageRef, receipt, junkFuture}` only; rejects unknown/future flags and `junkFuture` on shared mailboxes), single-transaction atomic intent + local effects, purpose-encrypted cross-cell `krotri_input_ciphertext` capsule, unified DB-fenced cross-cell dispatcher (`krotri_inflight_leases`, `krotri_dest_circuits`, 40s deadline in 60s lease, token CAS), message-scoped shared-folder ref-count + durable `undo_move_state` cancellation saga + mailbox tombstone + `api-sweepers` reconciler, ref-counted personal authenticated-sender Junk store, Krotri-sender complaints (`complaint_alias_id`, `complaint_principal`, dedicated `/internal/cell-complaints` mTLS transport) | Actor-keyed intent table (incl. `undo_move_state`, `krotri_input_ciphertext`, `krotri_claim_token`), `krotri_inflight_leases`, `krotri_dest_circuits`, message-junk ref table, `junk_senders` + intent-link, `accounts.complaint_alias_id`, `ses_events.complaint_principal`, `peer_complaint_pins` | P1, P3 |
 | P3 | Per-cell feedback subdomain `<cell-code>.fb.krotrimail.com`, second DKIM signature, `Feedback-ID`, report intake route | Platform DKIM key + receiving intake route | — |
 | P4 | Consent-gated minimized domain-level outside ARF (`text/rfc822-headers` synthesized from edge-signed receipt; `From: redacted@<domain>`; explicit correlation disclosure), unified single-flight budget-gated RDAP/ASN resolver (`POST /api/mail/spam-reports/destination` + submit/retry), SSRF-hardened dedicated automated-report SMTP sender, atomic PostgreSQL multi-scope budgets + capacity leases (429 + `arf_next_eligible_at` retry contract, `txStart + 60s` deadline inside 90s lease, `arf_claim_token` CAS, no queue, zero persisted ARF input) | `POST /api/mail/spam-reports/destination`, `rdap_asn_cache`, `rdap_lookup_claims`, extends `/api/mail/spam-reports` JSON with `reportOutside`, `arf_state`, `arf_claim_token`, shared budget meters, `arf_inflight_leases`, UI checkbox & correlation notice | P1, P2, P3 |
-| P5 | Contributor-linked cell domain evidence (epoch-stable, fail-closed denominator), `domain_review_state` (`collecting`/`open`/`closed`), contributor-linked AEAD-encrypted consented domain-provenance sample store (org-scoped full AAD, audited 30-day epoch KEK, SQL read-time expiry & active-contributor fence), staff review queue, separate block & crash-safe Spamhaus (`pending → in_flight → submitted|not_submitted|unknown`) dispositions | Extends `/api/mail/spam-reports` JSON with `shareProvenanceForReview`, `evidence_state`, `sample_state`, `sender_evidence_contributors`, `review_samples`, `review_sample_contributors`, KEK lifecycle table, `sample_views`, UI checkbox + staff UI | P1, P2 |
+| P5 | Contributor-linked cell domain evidence (epoch-stable, fail-closed denominator; hosted `KYPOST_TENANCY=multi` PostgreSQL only), `domain_review_state` (`collecting`/`open`/`closed`), contributor-linked AEAD-encrypted consented domain-provenance sample store (org-scoped full AAD with epoch-KEK-keyed tags, audited 30-day epoch KEK, SQL read-time expiry & active-contributor fence), staff review queue, separate block & crash-safe Spamhaus (`pending → in_flight → submitted|not_submitted|unknown`) dispositions, atomic `TableSenders.RemoveTx` | Extends `/api/mail/spam-reports` JSON with `shareProvenanceForReview`, `evidence_state`, `sample_state`, `domain_report_evidence`, `domain_report_evidence_contributors`, `review_samples`, `review_sample_contributors`, KEK lifecycle table, `sample_views`, UI checkbox + staff UI | P1, P2 |
 | P6 | Postmaster Tools v2 (`ALL_DKIM`) and SNDS daily poll, with alerts | Daily poller job + staff alerts | P3 |
 
 Clients: the web client ships incrementally with P2, P4, and P5. KyPost for Android, Mac, Linux and iOS add
@@ -979,8 +993,8 @@ None of these can be done by agents.
     receipt; non-members are refused; `junkFuture: true` on a shared mailbox is hidden in UI and refused
     with `400 shared_mailbox_junk_future_unsupported`.
   - Two shared-mailbox members reporting the same message get independent intents `(cell_id,
-    actor_account_id, nonce)`, independent consent/budgets, shared contributor rows on `sender_evidence` and
-    `review_samples`, and Actor A's `Not Spam` leaves Actor B's sample, evidence contribution, rate-limited
+    actor_account_id, nonce)`, independent consent/budgets, shared contributor rows on `domain_report_evidence`
+    and `review_samples`, and Actor A's `Not Spam` leaves Actor B's sample, evidence contribution, rate-limited
     ARF, and shared Junk placement intact (deleting the sample/evidence only when B also cancels). Two actors
     in one org reporting distinct deliveries (`cid-A` vs `cid-B`), even with **byte-identical MIME**, return
     `sample_state = 'org_slot_full'` for `cid-B` without ever attaching `cid-B` to `cid-A`'s sample.
@@ -1001,9 +1015,9 @@ None of these can be done by agents.
   - Concurrent first-report & teardown tests under `READ COMMITTED`: two simultaneous first reports on a
     brand-new domain serialize cleanly via `INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE`
     without aborting; two final contributors canceling simultaneously leave zero orphaned `review_samples` or
-    `sender_evidence` rows; a final cancellation racing a same-message contributor attachment serializes
-    cleanly under `domain_review_state` + parent-row `FOR UPDATE` locks with zero orphans and zero lost
-    consent.
+    `domain_report_evidence` rows; a final cancellation racing a same-message contributor attachment
+    serializes cleanly under `domain_review_state` + parent-row `FOR UPDATE` locks with zero orphans and zero
+    lost consent.
   - Atomic 50-report/day meter test (cold first-use): starting from a brand-new or unbackfilled migrated
     actor with **no pre-existing `actor_daily_report_meters` row**, 100 simultaneous unique valid reports
     produce **exactly 50** recorded intents (and the remaining 50 move to Junk only with zero DB intents/
@@ -1029,8 +1043,8 @@ None of these can be done by agents.
   - Domain reopen & epoch-keyed evidence test: reports received during `status = 'closed'` before
     `suppressed_until` record `domain_suppressed` and never carry over; the first report after
     `suppressed_until` atomically transitions `closed → collecting`, resets per-epoch dispositions
-    (preserving 30-day `last_spamhaus_at`), and isolates new-epoch `sender_evidence` by `queue_epoch` even on
-    the same calendar day as an earlier closure.
+    (preserving 30-day `last_spamhaus_at`), and isolates new-epoch `domain_report_evidence` by `queue_epoch`
+    even on the same calendar day as an earlier closure.
     - Crash after PostgreSQL commits `intent_status = 'canceled', undo_move_state = 'pending'` and before
       the mailbox transaction is reconciled by both `api-sweepers` and Not Spam retries until the tombstone
       and ref-counted Inbox move commit (`undo_move_state = 'done'`).
@@ -1088,12 +1102,13 @@ None of these can be done by agents.
     live active-contributor distinct-paid-org samples, never automatic). Audit lines are written for sample
     views, KEK destruction, block confirmations, staff unblocks, dismissals/closures, and Spamhaus
     attempts/outcomes.
-  - Dismissal or staff unblock (`TableSenders.RemoveTx` in hosted multi-tenant mode) atomically removes any
-    block, records `sender_evidence(kind='unblocked', last=now+30d)` (proving fresh scanner reject verdicts
-    cannot auto-reblock the domain for 30 days), sets `domain_review_state.status = 'closed'`, advances
-    `queue_epoch`, deletes live samples/contributors, and suppresses re-queuing for 30 days (refusing with
-    `409` while `spamhaus_disposition = 'in_flight'`). Single-tenant file-backed SQLite mode explicitly
-    disables/refuses the §5 multi-org review queue.
+  - Dismissal or staff unblock (`TableSenders.RemoveTx` in hosted multi-tenant mode, exercised against the
+    real PostgreSQL `tenancy.go` schema) atomically removes any block, writes `sender_evidence(kind =
+    'unblocked', id = BlockID("domain", domain), last = BIGINT Unix ms + UnblockWindow.Milliseconds())`
+    (proving fresh scanner reject verdicts cannot auto-reblock the domain for 30 days), sets
+    `domain_review_state.status = 'closed'`, advances `queue_epoch`, deletes live samples/contributors, and
+    suppresses re-queuing for 30 days (refusing with `409` while `spamhaus_disposition = 'in_flight'`).
+    Single-tenant file-backed SQLite mode explicitly disables/refuses the §5 multi-org review queue.
 
 ## Open questions (resolved)
 
