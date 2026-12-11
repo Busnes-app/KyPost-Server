@@ -56,6 +56,7 @@ type NativeOutbound struct {
 	// It records accepted relay IDs and rechecks pauses and suppressions on retry.
 	Feedback interface {
 		RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error
+		RecordRelayDirectMessage(ctx context.Context, messageID, directID string, now int64) error
 		SendRefusal(ctx context.Context, userID, orgID string, recipients []string, now int64) error
 		RecordDirectAttempt(ctx context.Context, delivery state.DirectDelivery, now int64) error
 		AcceptDirectDelivery(ctx context.Context, id string) error
@@ -683,10 +684,15 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	messageID, directID, submission := s.submitDelivery(ctx, c)
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
 	if result.Accepted && messageID != "" && s.Feedback != nil {
-		s.recordSESMessage(ctx, c, messageID)
-		// The relay's message ID owns acceptance accounting. Keep the
-		// delivery-ID binding, already registered, for the receiving cell.
-		directID = ""
+		if directID != "" {
+			if s.recordRelayDirectMessage(ctx, c, messageID, directID) {
+				// The canonical direct-delivery row now owns acceptance accounting
+				// (recipients=1) and maps the relay message ID to it.
+				directID = ""
+			}
+		} else {
+			s.recordSESMessage(ctx, c, messageID)
+		}
 	}
 	if submission != nil && s.Logger != nil {
 		// Provider text can echo credentials or correspondence. Retain only a
@@ -810,6 +816,21 @@ func (s NativeOutbound) reconcileOutboundFeedback(ctx context.Context, box *mail
 
 // sesRecordRetries spaces the attempts to map an accepted message's SES ID.
 var sesRecordRetries = []time.Duration{0, 250 * time.Millisecond, time.Second, 4 * time.Second}
+
+func (s NativeOutbound) recordRelayDirectMessage(ctx context.Context, c nativeOutboundClaim, messageID, directID string) bool {
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	for _, wait := range sesRecordRetries {
+		time.Sleep(wait)
+		if err = s.Feedback.RecordRelayDirectMessage(ctx, messageID, directID, time.Now().Unix()); err == nil {
+			return true
+		}
+	}
+	if s.Logger != nil {
+		s.Logger.Error("relay delivery id not bound to canonical feedback row; relay feedback will be unmapped", "correlation_id", c.id, "error", err.Error())
+	}
+	return false
+}
 
 // recordSESMessage maps an accepted delivery's SES message ID, retrying a
 // transient failure. With feedback on, admission and Submit needed the same

@@ -5,6 +5,7 @@ package sso
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/mail"
 	"path/filepath"
@@ -12,9 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/sendadmit"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 type directCountOutage struct {
@@ -146,5 +153,121 @@ func TestNativeDirectFeedbackAttributionPrecedesWireAndCannotRetryUncertainty(t 
 	var suppressed *state.SuppressedError
 	if err := ledger.SendRefusal(ctx, u.ID, u.OrgID, []string{"one@example.net"}, time.Now().Unix()); !errors.As(err, &suppressed) || !strings.Contains(err.Error(), "one@example.net") {
 		t.Fatal("direct report did not feed policy", err)
+	}
+}
+
+func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
+	ctx, now := context.Background(), time.Now()
+	const orgA = "11111111-1111-4111-8111-111111111111"
+	cfgDir, root, secrets := t.TempDir(), t.TempDir(), t.TempDir()
+	accounts, err := users.LoadOrMigrate(ctx, cfgDir, filepath.Join(cfgDir, "admin.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	life := NewLifecycleStore(cfgDir)
+	domains := provenNativeDomain(t, cfgDir)
+	hostedDomainsFixture(t, cfgDir)
+	hostedDesired(t, life, "alice", "alice@login.test", "alice@example.test", 1)
+	u, err := life.AllocateNativeAccount(ctx, root, nativeIssuer, "alice", domains, accounts, nativeLimits, orgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := NewStore(cfgDir)
+	if err := settings.Save(SSOSettings{Enabled: true, IssuerURL: nativeIssuer}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(cfgDir, "native-relay.json"), filepath.Join(secrets, "native-relay.key"), mailmsg.DomainRelay{
+		Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "127.0.0.1", Port: 465, Username: "operator", Password: "test-only",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := tenancy.Open(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	if err := tenancy.ApplyOrg(ctx, cache, suitedir.Org{
+		ID: orgA, Status: suitedir.OrgActive, HomeRegion: "eu-central-1", Enabled: true, Revision: 1, Quotas: json.RawMessage(`{}`),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := tenancy.BindSubject(ctx, cache, nativeIssuer, u.SSOSub, orgA); err != nil {
+		t.Fatal(err)
+	}
+	if err := tenancy.BindUser(ctx, cache, u.ID, orgA); err != nil {
+		t.Fatal(err)
+	}
+	if err := tenancy.SetSendDomains(ctx, cache, []string{"other-cell.test"}, now); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	admitter := sendadmit.Admitter{Store: ledger, Tenancy: cache, LocalDomains: domains.InternalSendDomains()}
+	signer, _ := testCellSigner(t, secrets)
+	sender := NativeOutbound{
+		ConfigDir:  cfgDir,
+		StateRoot:  root,
+		SecretDir:  secrets,
+		Accounts:   accounts,
+		Domains:    domains,
+		Settings:   settings,
+		SendLedger: ledger,
+		Feedback:   ledger,
+		CellSigner: signer,
+		Orgs:       &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
+		Admission:  admitter.Admit,
+		Install:    config.HostedSendQuota,
+	}
+
+	// 98 prior recipients + 1 hard bounce: one more hard bounce on the 99th
+	// delivery must pause the account (2/99 > 2%), which fails if the 99th
+	// delivery is counted once by the relay ID and again by direct feedback (2/100).
+	nowUnix := now.Unix()
+	if err := ledger.RecordSESMessage(ctx, "prior-98", u.ID, orgA, 98, nowUnix); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.RecordSESEvent(ctx, "prior-98:hard:b0@example.net", u.ID, "prior-98", state.SESHard, "b0@example.net", nowUnix); err != nil {
+		t.Fatal(err)
+	}
+
+	var token string
+	mailmsg.SetRelayTransportForTest(func(_ string, _ []string, raw []byte) (string, error) {
+		m, err := mail.ReadMessage(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		token = m.Header.Get("X-KyPost-Delivery-ID")
+		return "ses-cross-cell-99", nil
+	})
+	t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil) })
+
+	job := mailbox.OutboundJob{
+		From:            "alice@example.test",
+		NativeSendEpoch: u.NativeSendEpoch,
+		PGPRevision:     u.PGPRevision,
+		Deliveries: []mailbox.OutboundDelivery{{
+			Recipients: []string{"peer@other-cell.test"},
+			Raw:        []byte("From: alice@example.test\r\nTo: peer@other-cell.test\r\nSubject: cross-cell\r\n\r\nhello\r\n"),
+		}},
+	}
+	id, err := fsutil.NewUUIDv4()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := sender.Send(ctx, u.ID, id, job)
+	if err != nil || !res.Accepted || token == "" {
+		t.Fatalf("cross-cell relay send: res=%+v token=%q err=%v", res, token, err)
+	}
+	if gotUser, gotOrg, err := ledger.SESMessageAccount(ctx, "ses-cross-cell-99"); err != nil || gotUser != u.ID || gotOrg != orgA {
+		t.Fatalf("SESMessageAccount(relay ID) = (%q, %q, %v)", gotUser, gotOrg, err)
+	}
+	if got, err := ledger.ApplyDirectFeedback(ctx, token, "peer@other-cell.test", state.SESHard, nowUnix); err != nil || got.UserID != u.ID {
+		t.Fatalf("ApplyDirectFeedback = (%+v, %v)", got, err)
+	}
+	if err := ledger.SendRefusal(ctx, u.ID, orgA, []string{"fresh@other-cell.test"}, nowUnix); !errors.Is(err, state.ErrSendPaused) {
+		t.Fatalf("relay-backed cell feedback failed to trigger threshold pause (double-counted denominator?): %v", err)
 	}
 }
