@@ -209,23 +209,27 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
 Because a shared mailbox stores one encrypted copy owned by `receipt_owner_account_id` and readable by up to
 20 same-org members (`mailbox_members`):
 
-- **Preserve read-only shared-mailbox permissions (while preserving withdrawal of one's own prior report):**
+- **Preserve read-only shared-mailbox permissions and require current membership for delegated reporting (while preserving withdrawal of one's own prior report):**
   Because `mailbox_members` grants **read-only** access on `origin/main` (`shared-mailbox-fanout-design.md`),
-  report creation (`POST /api/mail/spam-reports`), destination preflight (`POST
-  /api/mail/spam-reports/destination`), and pre-intent cancellation (Case A, when no intent exists yet) MUST
-  authorize the authenticated caller (`actor_account_id`) by requiring **either** `actor_account_id ==
-  receipt.receipt_owner_account_id` (mailbox ownership) **or** a separately administered explicit write/report
-  capability on `receipt.mailbox_id` (same org, checked live at request time). Ordinary read-only
-  `mailbox_members` membership **never** suffices to create reports, preflight destinations, or write
-  pre-intent fences: read-only members without an existing intent receive `403` across all endpoints
-  (including `POST /api/mail/spam-reports/state`) with **zero** folder move, intent, RDAP lookup, complaint,
-  ARF, evidence, or sample mutation, and Mark as Spam is hidden in the UI for read-only viewers. **Exception
-  for self-withdrawal after capability revocation:** if an authenticated `actor_account_id` already owns an
-  existing `spam_report_intents` row whose immutable `(mailbox_id, message_id)` matches `messageRef`, Case B
-  **Not Spam** withdrawal (and reading that own intent via `POST /api/mail/spam-reports/state` with
-  `next_expected_generation: null`) remains permitted even after their write/report capability is revoked —
-  removing only that actor's own intent, `rate_limited` ARF, evidence contribution, sample contribution, and
-  active message-junk link without moving the shared mailbox folder (`undo_move_folder = false`).
+  report creation (`POST /api/mail/spam-reports`, including deliberate reactivation and `429` retries),
+  destination preflight (`POST /api/mail/spam-reports/destination`), and pre-intent cancellation (Case A, when
+  no intent exists yet) MUST authorize the authenticated caller (`actor_account_id`) by requiring **either**
+  `actor_account_id == receipt.receipt_owner_account_id` (mailbox ownership) **or BOTH** current
+  `mailbox_members` membership on `receipt.mailbox_id` **AND** a separately administered active explicit
+  write/report capability on `receipt.mailbox_id` (same org, both checked live at request time). Neither
+  ordinary read-only `mailbox_members` membership alone **nor** an active write/report capability whose holder
+  is no longer a current member of `mailbox_members` ever suffices to create reports, preflight destinations,
+  retry `429`, reactivate, or write pre-intent fences: unauthorized callers without an existing intent receive
+  `403` across all endpoints (including `POST /api/mail/spam-reports/state`) with **zero** folder move,
+  intent, RDAP lookup, meter debit, complaint, ARF, evidence, or sample mutation, and Mark as Spam is hidden in
+  the UI for read-only viewers and removed members. **Exception for self-withdrawal after capability revocation
+  or membership removal:** if an authenticated `actor_account_id` already owns an existing
+  `spam_report_intents` row whose immutable `(mailbox_id, message_id)` matches `messageRef`, Case B **Not
+  Spam** withdrawal (and reading that own intent via `POST /api/mail/spam-reports/state` with
+  `next_expected_generation: null`) remains permitted even after their write/report capability is revoked or
+  their `mailbox_members` membership is removed — removing only that actor's own intent, `rate_limited` ARF,
+  evidence contribution, sample contribution, and active message-junk link without moving the shared mailbox
+  folder (`undo_move_folder = false`).
 - All actor-scoped state — report intent idempotency `(cell_id, actor_account_id, nonce)`, consent flags,
   daily report limits (50/day), outside-ARF budgets (10/day), and cancellation authority — is keyed by
   **`actor_account_id`**, NEVER `receipt_owner_account_id`.
@@ -322,12 +326,13 @@ never accepts raw MIME uploads**. Every request across all phases is a bounded J
   `(cell_id, actor_account_id, nonce, mailbox_id, message_id)` with zero external network traffic) returning
   `{intent_status, intent_generation, next_expected_generation, arf_state, krotri_state,
   reactivation_remaining}` where `next_expected_generation` is the exact `expected_generation` value a client
-  must submit next for a caller who holds mailbox ownership or active write/report capability (`0` when neither
+  must submit next for a caller who holds mailbox ownership or both current `mailbox_members` membership and
+  active write/report capability (`0` when neither
   intent nor fence exists; `f` for a pre-intent fence or `cur` for a `canceled` intent; **`cur - 1`** for an
   `active` `rate_limited` intent so another tab or device can cleanly retry the `429`; and `null` when
-  `active` and not `rate_limited`). For own-intent-only access after write/report capability revocation (or
-  removal from `mailbox_members`), **`next_expected_generation` is always `null`** regardless of `intent_status`
-  or `arf_state` (never advertising retry or reactivation generations to revoked actors). The UI also hides the
+  `active` and not `rate_limited`). For own-intent-only access after write/report capability revocation or
+  removal from `mailbox_members`, **`next_expected_generation` is always `null`** regardless of `intent_status`
+  or `arf_state` (never advertising retry or reactivation generations to revoked or removed actors). The UI also hides the
   outside-report checkbox if an outside ARF is already irreversible (`in_flight` / `sent` / `unknown`).
 - **P4** adds `reportOutside` (boolean), and `POST /api/mail/spam-reports/destination` accepts `{messageRef,
   receipt, expected_generation}` (with `expected_generation` supplied from `next_expected_generation` returned
@@ -435,13 +440,15 @@ effects run outside that transaction, with explicit durable input/fence contract
       - Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` FIRST, then exclusive
         `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, then shared
         `pg_advisory_xact_lock_shared(mailbox_capability_lock_id(mailbox_id, actor_account_id))` (all
-        domain-separated 64-bit hash keys acquired in this exact order before any row locks; admin write/report
-        capability revocation acquires ONLY exclusive `pg_advisory_xact_lock(mailbox_capability_lock_id(
-        mailbox_id, actor_account_id))` before updating capability state, so revocation is strictly
-        linearizable against report creation, `429` retry, and Case A **Not Spam** with zero deadlock cycles).
+        domain-separated 64-bit hash keys acquired in this exact order before any row locks; both admin
+        write/report capability revocation and `mailbox_members` member removal acquire ONLY exclusive
+        `pg_advisory_xact_lock(mailbox_capability_lock_id(mailbox_id, actor_account_id))` before updating
+        capability or membership state, so both revocation and member removal are strictly linearizable
+        against report creation, reactivation, `429` retry, and Case A **Not Spam** with zero deadlock cycles).
       - Under all three held advisory locks, **first authenticate the receipt and bindings** before reading or
-        returning any generation state: verify live mailbox ownership or active write/report capability on
-        `messageRef.mailbox_id` (refusing `403` if revoked), `cid == messageRef.copy_id`, `mailbox_id ==
+        returning any generation state: verify live mailbox ownership or BOTH current `mailbox_members`
+        membership AND active write/report capability on `messageRef.mailbox_id` (refusing `403` if capability
+        is absent/revoked or membership is absent/removed), `cid == messageRef.copy_id`, `mailbox_id ==
         messageRef.mailbox_id`, `cell == local cell`, re-read `receipt_verify_keys` by `kid`, and verify the
         Ed25519 signature, `key.state IN ('active', 'verify_only')`, and per-key `[activated_at - 5m,
         last_signed_t + 5m]` (immediately refusing forged, tampered, cross-binding, unauthorized, or
@@ -617,8 +624,9 @@ effects run outside that transaction, with explicit durable input/fence contract
          transaction acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))`,
          `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, and
          `pg_advisory_xact_lock_shared(mailbox_capability_lock_id(mailbox_id, actor_account_id))`; reverify
-         live mailbox ownership or active write/report capability (rolling back with `403` and zero mutation
-         if revoked), revalidate key & receipt against `clock_timestamp()`, lock the intent row with `SELECT
+         live mailbox ownership or BOTH current `mailbox_members` membership AND active write/report
+         capability (rolling back with `403` and zero mutation if capability was revoked or membership was
+         removed), revalidate key & receipt against `clock_timestamp()`, lock the intent row with `SELECT
          ... FOR UPDATE`, and execute a guarded CAS `UPDATE spam_report_intents SET arf_state = 'not_sent',
          arf_reason = 'destination_unavailable' WHERE intent_id = $1 AND intent_status = 'active' AND
          intent_generation = $2 AND arf_state = 'rate_limited'` (if **Not Spam** already committed `canceled`
@@ -627,9 +635,10 @@ effects run outside that transaction, with explicit durable input/fence contract
          then in one PostgreSQL transaction reacquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))`,
          acquire `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, acquire
          `pg_advisory_xact_lock_shared(mailbox_capability_lock_id(mailbox_id, actor_account_id))`, reverify
-         live mailbox ownership or active write/report capability (rolling back with `403` and zero ARF lease,
-         zero meter debit, zero state change, and zero SMTP attempt if capability was revoked during the
-         lookup), revalidate the receipt and key against `clock_timestamp()`, lock the intent row with `SELECT
+         live mailbox ownership or BOTH current `mailbox_members` membership AND active write/report
+         capability (rolling back with `403` and zero ARF lease, zero meter debit, zero state change, and
+         zero SMTP attempt if capability was revoked or membership was removed during the lookup), revalidate
+         the receipt and key against `clock_timestamp()`, lock the intent row with `SELECT
          ... FOR UPDATE` requiring `intent_status = 'active' AND intent_generation = expected_generation + 1
          AND arf_state = 'rate_limited'` (returning the recorded state unchanged if canceled or already
          transitioned), acquire a cell `arf_inflight_leases` slot (≤8) with a fresh `arf_claim_token` and
@@ -723,11 +732,12 @@ effects run outside that transaction, with explicit durable input/fence contract
         `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, and shared
         `pg_advisory_xact_lock_shared(mailbox_capability_lock_id(messageRef.mailbox_id, actor_account_id))` —
         strictly serializing this cancellation against any racing `POST /api/mail/spam-reports`, `429` retry,
-        or write/report capability revocation.
+        write/report capability revocation, or `mailbox_members` member removal.
       - Read `spam_report_intents` for `(cell_id, actor_account_id, nonce)` inside the transaction:
         - **Case A — No intent row exists yet (pre-intent cancellation fence, e.g., arriving during a
-          cache-miss RDAP/ASN lookup before Transaction 1 starts):** Verify caller authorization on
-          `messageRef.mailbox_id` AND run full Ed25519 receipt verification under the held
+          cache-miss RDAP/ASN lookup before Transaction 1 starts):** Verify live mailbox ownership or BOTH
+          current `mailbox_members` membership AND active write/report capability on `messageRef.mailbox_id`
+          AND run full Ed25519 receipt verification under the held
           `receipt_key_lock_id` shared lock (`key.state IN ('active', 'verify_only')`, per-key `[activated_at
           - 5m, last_signed_t + 5m]`, global `[clock_timestamp() - 30d, clock_timestamp() + 5m]`, `cid ==
           messageRef.copy_id`, `mailbox_id == messageRef.mailbox_id`, `cell == local cell`) — rejecting
@@ -754,10 +764,12 @@ effects run outside that transaction, with explicit durable input/fence contract
         - **Case B — Intent row exists:** Verify that the authenticated caller owns the existing intent
           (`actor_account_id`) AND that its immutable `(mailbox_id, message_id)` matches `messageRef`
           (allowing self-withdrawal of the actor's own existing intent even after write/report capability
-          revocation, key retirement, or receipt expiry). Record `undo_move_folder = true` if the caller
-          currently holds mailbox ownership or active write/report capability on `messageRef.mailbox_id`, and
-          `undo_move_folder = false` if their write/report capability was revoked (so revoked actors withdraw
-          their consent/evidence/sample/link without regaining shared-folder move authority). If
+          revocation, `mailbox_members` removal, key retirement, or receipt expiry). Record `undo_move_folder =
+          true` if the caller currently holds mailbox ownership or BOTH current `mailbox_members` membership
+          AND active write/report capability on `messageRef.mailbox_id`, and `undo_move_folder = false` if
+          either their write/report capability was revoked or their `mailbox_members` membership was removed
+          (so revoked or removed actors withdraw their consent/evidence/sample/link without regaining
+          shared-folder move authority). If
           `intent_status = 'active'`, read the intent's opaque parent references (`domain`, `junk_sender_id`,
           `evidence_id`, `sample_id`) inside this transaction and lock:
           - `domain_review_state(cell_id, domain) FOR UPDATE`, then the parent `domain_report_evidence` row
@@ -1263,23 +1275,28 @@ None of these can be done by agents.
     report cleanly via the ≤16 KiB JSON API.
   - `ip_source` records `mx_asserted`, `local_observed`, or `none`; `none` disables outside ARF reporting.
 - **Shared mailboxes, Mark as Spam, atomic commit & crash reconciliation.**
-  - Shared-mailbox permission boundary & post-revocation withdrawal: an ordinary read-only `mailbox_members`
-    member without an existing intent presenting a valid receipt receives `403` across all spam-report
-    endpoints (`POST /api/mail/spam-reports`, `/destination`, `/state`, and pre-intent Case A **Not Spam**)
-    with zero folder move, intent, RDAP lookup, complaint, ARF, evidence, or sample mutation, while the
-    mailbox owner (and any member explicitly granted a separately administered write/report capability)
-    succeeds; granting report capability, creating an opted-in intent with evidence and sample, revoking the
-    capability (and separately removing the actor from `mailbox_members`), and then submitting Case B **Not
-    Spam** withdraws only that actor's own intent, `rate_limited` ARF, evidence contribution, sample
-    contribution, and active message-junk link without moving the shared mailbox folder (`undo_move_folder =
-    false`, proving own-consent withdrawal survives both capability revocation and mailbox removal), while
-    post-revocation `/state` reads return `next_expected_generation: null` for both `active` `rate_limited`
-    and `canceled` intents, and new reports or reactivation are refused with `403`; pausing a `429`
-    `rate_limited` retry after RDAP/ASN lookup, revoking the actor's report capability under
-    `mailbox_capability_lock_id`, and resuming the retry returns `403` with zero `arf_inflight_leases`, zero
-    7-scope ARF meter debits, zero state change, and zero outbound SMTP attempt; non-members without an
-    existing intent are refused `403`; `junkFuture: true` on a shared mailbox is hidden in UI and refused with
-    `400 shared_mailbox_junk_future_unsupported`.
+  - Shared-mailbox permission boundary & post-revocation/post-removal withdrawal: an ordinary read-only
+    `mailbox_members` member without an existing intent presenting a valid receipt receives `403` across all
+    spam-report endpoints (`POST /api/mail/spam-reports`, `/destination`, `/state`, and pre-intent Case A **Not
+    Spam**) with zero folder move, intent, RDAP lookup, complaint, ARF, evidence, or sample mutation, while the
+    mailbox owner (and any current `mailbox_members` member explicitly granted a separately administered
+    write/report capability) succeeds; granting a member write/report capability and then removing **only**
+    their `mailbox_members` membership (leaving the separately administered capability active) causes submit,
+    destination preflight, `429` retry, and reactivation to return `403` with zero folder move, intent, meter
+    debit, evidence, sample, or outbound effects, while Case B **Not Spam** withdrawal of any prior intent they
+    own still succeeds (`undo_move_folder = false`, `/state` returning `next_expected_generation: null`);
+    likewise, granting report capability, creating an opted-in intent with evidence and sample, revoking the
+    capability (or removing the actor from `mailbox_members`), and then submitting Case B **Not Spam** withdraws
+    only that actor's own intent, `rate_limited` ARF, evidence contribution, sample contribution, and active
+    message-junk link without moving the shared mailbox folder (`undo_move_folder = false`, proving own-consent
+    withdrawal survives both capability revocation and mailbox removal), while post-revocation/post-removal
+    `/state` reads return `next_expected_generation: null` for both `active` `rate_limited` and `canceled`
+    intents, and new reports or reactivation are refused with `403`; pausing a `429` `rate_limited` retry or
+    submit after RDAP/ASN lookup, revoking the actor's report capability or removing their `mailbox_members`
+    membership under exclusive `mailbox_capability_lock_id`, and resuming returns `403` with zero
+    `arf_inflight_leases`, zero 7-scope ARF meter debits, zero state change, and zero outbound SMTP attempt;
+    non-members without an existing intent are refused `403`; `junkFuture: true` on a shared mailbox is hidden
+    in UI and refused with `400 shared_mailbox_junk_future_unsupported`.
   - Two report-authorized actors on one shared mailbox (e.g., owner and a write/report-capable member)
     reporting the same message get independent intents `(cell_id, actor_account_id, nonce)`, independent
     consent/budgets, shared contributor rows on `domain_report_evidence` and `review_samples`, and Actor A's
