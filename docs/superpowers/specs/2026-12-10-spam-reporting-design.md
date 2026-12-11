@@ -1,6 +1,6 @@
 # KyPost: spam reporting in and out
 
-2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–5 fixes folded for round-6 verification). This document does not enable a feature or change a launch gate.
+2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–6 fixes folded for round-7 verification). This document does not enable a feature or change a launch gate.
 
 ## What the owner asked for
 
@@ -25,7 +25,8 @@ Owner decisions:
   - **D3 (Spamhaus & staff-review evidence):** keep Spamhaus submission, gated on **explicit per-message
     user consent** to share minimized, authenticated domain-level header provenance (`text/rfc822-headers`
     + DKIM/SPF summary, no message body, no subject, no sender local part, no reporter address), stored
-    AEAD-encrypted at rest and deleted from live storage on Not Spam / queue closure / 30-day expiry.
+    AEAD-encrypted at rest and deleted from live storage on Not Spam (once zero active contributors remain) /
+    queue closure / 30-day expiry.
   - **D4 (Over-budget outside ARF reports):** refuse with HTTP `429` + `Retry-After` and zero server-side
     ARF queue (preserving "not stored" for outside reports).
   - **D5 (Outside ARF eligibility & Sybil caps):** keep `10/account/day` and require paid + aged org
@@ -38,8 +39,9 @@ Owner decisions:
   - **D7 ("Not spam" withdrawal):** Krotri-sender ledger complaints are irreversible by the user (matching
     `ses_feedback.go` and sent external ARFs); "Not spam" cancels only the acting user's own report intent
     (moving the message back via a durable cancellation saga when no other shared-mailbox member's intent
-    remains active, removing the actor's Junk link, fencing not-yet-transferred effects, withdrawing the
-    actor's unconsumed local domain evidence, and removing the actor's consented staff sample).
+    remains active, removing the actor's personal Junk link, fencing not-yet-transferred ARF sends, and
+    removing the actor's contributor rows from local domain evidence and consented samples — deleting shared
+    evidence/samples only when zero active contributors remain).
 
 ## Starting point
 
@@ -63,6 +65,9 @@ Checked against KyPost `main` at `5865ed83`:
   the same `kypost_private` volume and uses the same `KYPOST_DATABASE_URL` role for both API replicas and
   `receiving serve`. P1 therefore explicitly adds a signer-only secret boundary and DB role separation rather
   than assuming the current compose files already isolate them.
+- **PostgreSQL transactions** in `pgdialect` run at `READ COMMITTED` (`driver.go:426`); linearizable key
+  revocation therefore uses explicit PostgreSQL transaction advisory locks rather than relying on plain
+  row reads.
 - **Shared mailboxes ([shared-mailbox-fanout-design.md](2026-11-29-shared-mailbox-fanout-design.md))** store
   one fan-out encrypted copy per mailbox owned by one `receipt_owner_account_id` and readable by up to 20
   same-org members listed in `mailbox_members`.
@@ -143,7 +148,7 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
   by revoking that gateway's RX R3 SPKI pin. Single-container Maddy records `local_observed`; Cloudflare
   pickup records `none` (disabling outside ARF reports).
 
-### Asymmetric key custody, multi-signer fenced rotation, and synchronous revocation
+### Asymmetric key custody, multi-signer fenced rotation, and linearizable revocation
 
 - **Enforced signer/verifier custody boundary (P1 compose & DB changes):**
   - **Separate secret volume:** In `docker-compose.hosted.yml`, Ed25519 receipt private keys live on a
@@ -170,16 +175,24 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
        memory, and updates its `receipt_signers.active_kid = new_kid` row (any signer whose lease expires
        without acknowledging is fenced out from signing).
     3. Only after **every** live signer row acknowledges `new_kid` (zero active leases remain on `old_kid`)
-       does the controller delete the old private key file from `kypost_receipt_signer`, record
-       `last_signed_t = DB now()`, and transition `old_kid` to `state = 'verify_only'` (audited). Retain the
-       public key for verification until `last_signed_t + 30 days + 5 minutes`, then transition to `retired`.
-- **Synchronous verification & revocation (no stale key cache):**
-  - Public API replicas do **not** cache `receipt_verify_keys` across requests. Every verification reads the
-    single `receipt_verify_keys` row by primary key `kid` **inside the same PostgreSQL transaction** that
-    checks `DB now()` and inserts the report intent (a single primary-key lookup on a <10-row table).
-  - Revoking a `kid` (`UPDATE receipt_verify_keys SET state = 'revoked' WHERE kid = $1`, run under the
-    rotation role) takes effect **synchronously before the revocation command returns**, with zero cache
-    window on any API replica.
+       does the controller acquire the exclusive key lock (below), delete the old private key file from
+       `kypost_receipt_signer`, record `last_signed_t = DB now()`, and transition `old_kid` to `state =
+       'verify_only'` (audited). Retain the public key for verification until `last_signed_t + 30 days + 5
+       minutes`, then transition to `retired`.
+- **Linearizable verification & revocation under `READ COMMITTED` (zero cache, advisory lock fence):**
+  - Public API replicas do **not** cache `receipt_verify_keys` across requests.
+  - Because `pgdialect` uses `READ COMMITTED` (`driver.go:426`) and the API DB role is `SELECT`-only on
+    `receipt_verify_keys` (PostgreSQL `SELECT ... FOR SHARE` requires `UPDATE` privilege), linearization uses
+    per-`kid` PostgreSQL transaction advisory locks (`receipt_key_lock_id(kid)`):
+    - **Verifier transaction (API `SELECT`-only role):** acquires
+      `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` FIRST (held until `COMMIT`), then reads
+      `receipt_verify_keys` by `kid`, checks signature/state/interval, and commits the intent transaction.
+    - **Revocation / state-transition transaction (rotation role):** acquires exclusive
+      `pg_advisory_xact_lock(receipt_key_lock_id(kid))` FIRST (waiting for every in-flight verifier that
+      observed the old state to commit or roll back, and blocking all new verifiers until revocation commits),
+      runs `UPDATE receipt_verify_keys SET state = 'revoked' WHERE kid = $1`, and commits before returning.
+  - Once revocation returns, **zero** in-flight or subsequent verifiers can commit an intent under the revoked
+    key.
 - **Strict per-key interval verification:** The verifier MUST require:
   - `key.state IN ('active', 'verify_only')` (refusing `published`, `retired`, and `revoked` keys);
   - `receipt.t >= key.activated_at - 5 minutes` (no backdated receipts before activation);
@@ -200,22 +213,28 @@ Because a shared mailbox stores one encrypted copy owned by `receipt_owner_accou
   `actor_account_id == receipt.receipt_owner_account_id` **or** live membership of `actor_account_id` in
   `mailbox_members` for `receipt.mailbox_id` (same org, checked at report time).
 - All actor-scoped state — report intent idempotency `(cell_id, actor_account_id, nonce)`, consent flags,
-  personal authenticated-sender Junk links, daily report limits (50/day), outside-ARF budgets (10/day), and
-  cancellation authority — is keyed by **`actor_account_id`**, NEVER `receipt_owner_account_id`.
+  daily report limits (50/day), outside-ARF budgets (10/day), and cancellation authority — is keyed by
+  **`actor_account_id`**, NEVER `receipt_owner_account_id`.
+- **`junkFuture` is personal-mailbox only.** Because a shared mailbox has one shared folder copy with no
+  per-member folder overlay, `junkFuture` ("Send future mail from `<address>` to Junk") is **hidden in the
+  UI and refused (`400 shared_mailbox_junk_future_unsupported`)** for shared-mailbox reports until per-member
+  folder overlays exist. That prevents one member's personal Junk setting from silently junking mail for all
+  other members (or becoming a no-op) and avoids removed-member ambiguity.
 - One member's **Not Spam** cancels only that `actor_account_id`'s own intent and can never cancel another
-  member's pending outside ARF, consented sample, or personal Junk link.
+  member's pending outside ARF, erase another member's active contributor link on a shared sample/evidence
+  row (§5), or remove another member's active Junk placement.
 - Amplification prevention: external domain evidence (§5) and sample slots (§5) are deduplicated per **org**
-  (`HMAC(org)` and `UNIQUE(cell_id, domain, queue_epoch, org_pseudonym)`), and Krotri-sender complaints (§2)
-  deduplicate deterministically by `krotri:<did>`, so multiple members of one shared mailbox reporting the
-  same message still produce at most one org evidence row, one org sample, and one Krotri complaint.
+  (with contributor join tables so cancellation removes only the canceling actor's contribution), and
+  Krotri-sender complaints (§2) deduplicate deterministically by `krotri:<did>`.
 
 ## 2. Mark as Spam
 
 Pressing Mark as Spam on a **single message** opens a small dialog:
 
 - **Move to Junk.** Always happens, as it does today.
-- **Send future mail from `<address>` to Junk.** On by default when `sender` is set. Hidden when empty,
-  because an unauthenticated `From` may be spoofed, and junking it could junk the real person's mail.
+- **Send future mail from `<address>` to Junk.** Shown **only on personal (non-shared) mailboxes** when
+  `sender` is set (on by default there). Hidden when `sender` is empty (unauthenticated `From` may be
+  spoofed) and hidden on shared mailboxes (until per-member folder overlays exist).
 - **Also report domain provenance to `<provider>`** (§4, added in **P4**). Off by default. Shown only when
   the stamp verifies, `ip_source != 'none'`, the sender is outside Krotri, the org meets paid+aged
   eligibility, and an abuse destination is resolvable.
@@ -229,8 +248,8 @@ Pressing Mark as Spam on a **single message** opens a small dialog:
   time). Explains that minimized domain-level provenance only (sender domain, IP, arrival hour, SPF/DKIM
   pass — no sender local part, no subject, no body, no recipient address) is stored encrypted for up to 30
   days for staff abuse review (readable by staff only if the domain crosses the review threshold), removed
-  immediately from live staff access on Not Spam or queue closure, and cryptographically erased from backups
-  when the 30-day sample-review epoch key rotates out.
+  immediately from live staff access once no active contributor remains or when staff closes the item, and
+  cryptographically erased from backups when the 30-day sample-review epoch key rotates out.
 
 When reporting a Krotri-originated message, the dialog notes that the internal complaint to Krotri's sender
 reputation ledger cannot be undone by marking the message Not Spam later (only staff can lift complaint
@@ -240,27 +259,24 @@ suppressions/pauses).
 only** — no hidden sender Junk entries, no batch outside reporting, and no batch staff sample sharing — so
 per-message consent holds strictly.
 
-### Authenticated-sender Junk list (reference-counted, generation-fenced)
+### Authenticated-sender Junk list (personal mailboxes only, reference-counted)
 
 The "future mail" entry is stored in a **dedicated authenticated-sender Junk store** per member
-(`actor_account_id`), evaluated at the receiving edge exclusively against `ingress.Authentication.Identity()`.
-It is **not** represented as a generic `rules` `From` rule (which matches spoofed unauthenticated `From`
-headers and is capped at 100):
+(`actor_account_id`, evaluated at the receiving edge exclusively on personal mailboxes against
+`ingress.Authentication.Identity()`). It is **not** represented as a generic `rules` `From` rule (which
+matches spoofed unauthenticated `From` headers and is capped at 100):
 
 - **No step-up.** Moving future mail to Junk is reversible, so it needs no password prompt.
 - **Independent 500-entry cap.** 500 distinct sender addresses per member, independent of the 100-entry
   generic filter-rules limit, displayed alongside personal discard blocks in the member's block list UI.
-- **Intent-linked reference counting & direct-delete generation fence.**
-  - Each sender entry tracks owning active report intents via `(member_id, sender_address, intent_id)` plus
-    a per-`(member_id, sender_address)` monotonic `delete_generation` counter.
-  - Canceling one report via **Not Spam** deletes only that `intent_id`'s link (inside the cancellation
-    transaction); the sender Junk entry is deleted only when zero active links remain.
+- **Atomic commit & intent-linked reference counting.** Because the Junk entry and its `(member_id,
+  sender_address, intent_id)` link are written **inside the single atomic intent-commit transaction** (never
+  retried asynchronously by a worker), there is no worker race against direct deletion.
+  - Canceling one report via **Not Spam** deletes only that `intent_id`'s link; the sender Junk entry is
+    deleted only when zero active links remain.
   - **Direct user deletion** in the block list UI runs one PostgreSQL transaction that deletes all links for
-    `(member_id, sender_address)`, marks those intents' `junk_state = 'removed_by_user'`, increments
-    `delete_generation`, and deletes the sender entry. Any report worker committing a Junk entry asserts in
-    the **same** transaction that `intent_status = 'active'`, `junk_state = 'pending'`, and
-    `delete_generation == intent.expected_delete_generation`, so no leased worker or reconciler can ever
-    recreate a user-deleted sender entry.
+    `(member_id, sender_address)`, marks those intents' `junk_state = 'removed_by_user'`, and deletes the
+    sender entry.
 - **Discard stays separate.** The existing **Block address…** (discard, with step-up confirmation) is
   unchanged.
 
@@ -271,33 +287,56 @@ from the edge-signed `X-KyPost-Receipt` (copying zero raw message bytes), **`POS
 never accepts raw MIME uploads**. Every request across all phases is a bounded JSON document (hard-capped at
 16 KiB, strict `DisallowUnknownFields`):
 
-- **P2** accepts `{messageRef, receipt, junkFuture}` only (rejecting unknown or future flags with HTTP `400`).
+- **P2** accepts `{messageRef, receipt, junkFuture}` only (rejecting unknown or future flags with HTTP `400`,
+  and rejecting `junkFuture: true` on shared mailboxes with `400 shared_mailbox_junk_future_unsupported`).
 - **P4** adds `reportOutside` (boolean).
 - **P5** adds `shareProvenanceForReview` (boolean).
-
-Eliminating raw MIME upload removes untrusted-MIME fabrication, 10-minute upload-lease contention, and large-
-header report evasion (any valid message admitted by the receiving MTA, including 128 KiB headers and 25 MiB
-bodies, reports cleanly in ≤16 KiB).
 
 Each `actor_account_id` may record 50 reports per day (counted in PostgreSQL on database time); any over
 that are moved to Junk and recorded nowhere else.
 
-### Durable report-intent state machine, commit-point fences, shared-folder state, and cancellation saga
+### Atomic PostgreSQL commit, encrypted cross-cell input capsule, shared-folder state, and cancellation saga
 
-**Core concurrency rule:** Every side effect is serialized by the actor's intent row `(intent_status,
-intent_generation)` **at the actual mutation commit point** (for transactional local effects), via a
-**durable saga + message-scoped folder ref-count** (for cross-store mailbox moves), or at an explicit
-**irrevocable authority-transfer CAS** (for external network effects).
+**Core concurrency & data-minimization rule:** All same-cell PostgreSQL mutations (`intent`, personal
+`junk`, `evidence` contributor, encrypted `sample` contributor, and same-cell `krotri` complaint) commit in
+**one single atomic PostgreSQL transaction** — eliminating local-effect crash/cancellation races and
+eliminating any need to persist plaintext receipt fields for local retries. Only cross-store/cross-network
+effects run outside that transaction, with explicit durable input/fence contracts:
 
-1. **Commit intent first.** In one PostgreSQL transaction, synchronously read `receipt_verify_keys` by `kid`,
-   verify the receipt (Ed25519 signature, `key.state IN ('active', 'verify_only')`, per-key `[activated_at -
-   5m, last_signed_t + 5m]` interval, global DB-time window, `cid == messageRef.copy_id`, and caller
-   authorization as `receipt_owner_account_id` or live `mailbox_members` member), insert the intent row keyed
-   by **`(cell_id, actor_account_id, nonce)`** with `intent_status = 'active'`, `intent_generation = 1`,
-   `undo_move_state = 'none'`, `receipt_owner_account_id`, `mailbox_id`, `message_id`, frozen consent flags,
-   frozen paid/aged org eligibility snapshot (evaluated at **report acceptance time**),
-   `expected_delete_generation`, and initialize phase-applicable effect columns (`move_state`, `junk_state`,
-   `krotri_state`, `evidence_state`, `sample_state`, `arf_state`).
+1. **Single atomic intent + local-effects PostgreSQL transaction (deterministic lock order):**
+   1. Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` (linearizable key read) and read
+      `receipt_verify_keys` by `kid`. Verify Ed25519 signature, `key.state IN ('active', 'verify_only')`,
+      per-key `[activated_at - 5m, last_signed_t + 5m]` interval, global DB-time window, `cid ==
+      messageRef.copy_id`, and caller authorization (`receipt_owner_account_id` or live `mailbox_members`).
+   2. Acquire any needed target locks in deterministic order: `domain_review_state(cell_id, domain)` (P5),
+      `junk_senders(actor_account_id, sender)` (P2 personal mailbox), `lockSESAccount` (same-cell Krotri).
+   3. Insert the intent row keyed by `(cell_id, actor_account_id, nonce)` with `intent_status = 'active'`,
+      `intent_generation = 1`, `undo_move_state = 'none'`, `receipt_owner_account_id`, `mailbox_id`,
+      `message_id`, frozen consent flags, and frozen paid/aged org eligibility snapshot (evaluated at
+      **report acceptance time**).
+   4. Execute and commit **all same-cell PostgreSQL effects atomically in this same transaction**:
+      - Personal `junkFuture` (P2, personal mailboxes only): upsert `junk_senders` + link `(actor, sender,
+        intent_id)` → `junk_state = 'done'`.
+      - Same-cell Krotri complaint (P2): verify live attribution + `d.Recipient == r`, insert `ses_events`
+        (`krotri:<did>`) + `ses_suppressions` → `krotri_state = 'done'`.
+      - Domain evidence (P5): upsert `sender_evidence` + insert `sender_evidence_contributors(evidence_id,
+        intent_id)` → `evidence_state = 'done'`.
+      - Consented provenance sample (P5, paid+aged only, `domain_review_state.status IN ('collecting',
+        'open')` and `DB now() >= suppressed_until`): insert/attach `review_samples` +
+        `review_sample_contributors` (§5) → `sample_state = 'done'` or `'org_slot_full'`.
+   5. Initialize cross-store/external effect states:
+      - `move_state = 'pending'` (separate mailbox store; needs only opaque `mailbox_id`, `message_id`,
+        `intent_id` — zero receipt fields persisted).
+      - Cross-cell Krotri complaint (`cell_src != local cell`, P2): set `krotri_state = 'in_flight'` and
+        persist a **bounded, purpose-encrypted cross-cell input capsule** (`krotri_input_ciphertext`, ≤1 KiB,
+        holding only `{cell_src, did, r, complaint_alias_id}`), AEAD-encrypted under a cell-managed,
+        worker-only, 30-day epoch-rotated `intent_input` KEK unavailable to PostgreSQL/backups alone, with
+        canonical AAD `("kypost-krotri-input-v1", kek_id, cell_id, intent_id, actor_account_id, nonce)`.
+        `krotri_input_ciphertext` is **deleted immediately** inside the transaction that marks `krotri_state
+        = 'done'` (or after 30 days).
+      - Outside ARF (`reportOutside = true`, P4): set `arf_state = 'pending'` (persisting **zero** receipt
+        or ARF input bytes in PostgreSQL — the live HTTP handler holds the verified receipt in memory during
+        the synchronous SMTP attempt below, and `429` retries supply the receipt in the retry JSON!).
 2. **Cross-binding refusal vs idempotent replay vs `429` retry:**
    - A receipt presented by an unauthorized caller, or for a different mailbox, `messageRef`/`cid`, or cell,
      is **refused** before any state change.
@@ -306,48 +345,45 @@ intent_generation)` **at the actual mutation commit point** (for transactional l
      = 'rate_limited'`, and `reportOutside = true`:
      - If `DB now() < arf_next_eligible_at`, return HTTP `429` with the remaining `Retry-After`.
      - If `DB now() >= arf_next_eligible_at`, skip all already-`done` local effects and re-attempt **only**
-       the `arf_state` budget reservation (`rate_limited → in_flight`) using the same stable attempt key
-       `(cell_id, actor_account_id, nonce)`, guaranteeing at most one successful reservation and at most one
-       SMTP send per intent.
-3. **Commit-point fenced local effects (no claim-and-escape races):**
-   - **Same-PostgreSQL-database effects (`junk`, `evidence`, `sample`, same-cell `krotri`):** Do **not**
-     split claim and target mutation across separate transactions. Each effect runs in **one PostgreSQL
-     transaction** that locks the intent row, asserts `intent_status = 'active' AND intent_generation = 1
-     AND <effect>_state = 'pending'`, performs the target row write (`junk_senders` + intent link for
-     `actor_account_id` with `delete_generation` check; `sender_evidence` row; `review_samples` row with
-     collecting/open epoch fence; or local `ses_events` complaint), and sets `<effect>_state = 'done'`
-     atomically.
-   - **Message-scoped mailbox folder state (`move`):** Under the mailbox write lock, `move` checks for the
-     actor's cancellation tombstone `(mailbox_id, message_id, intent_id)`. If absent, it records an active
-     message-junk link `(mailbox_id, message_id, intent_id)`, moves the message to Junk if not already there,
-     and marks `move_state = 'done'` in PostgreSQL. If the tombstone exists, it makes no folder change and
-     marks `move_state = 'canceled'`.
+       the `arf_state` budget reservation (`rate_limited → in_flight`) using the receipt from the retry JSON
+       and the same stable attempt key `(cell_id, actor_account_id, nonce)`, guaranteeing at most one
+       successful reservation and at most one SMTP send per intent.
+3. **Cross-store mailbox folder move (`move_state`):**
+   - Immediately after step 1 commits (and retried by `api-sweepers` on crash using only `(mailbox_id,
+     message_id, intent_id)`), acquire the mailbox write lock and check for the actor's cancellation
+     tombstone `(mailbox_id, message_id, intent_id)`. If absent, record active message-junk link
+     `(mailbox_id, message_id, intent_id)`, move the message to Junk if not already there, and mark
+     `move_state = 'done'` in PostgreSQL. If the tombstone exists, make no folder change and mark
+     `move_state = 'canceled'`.
 4. **Irrevocable authority-transfer CAS for external network effects (`arf_state`, cross-cell `krotri_state`):**
-   - **Outside SMTP (`arf_state`):**
+   - **Outside SMTP (`arf_state`, synchronous using in-memory verified receipt):**
      1. In one PostgreSQL transaction, lock the intent row, assert `intent_status = 'active'` and
         `arf_state IN ('pending', 'rate_limited')` (with `DB now() >= arf_next_eligible_at` if retrying),
         atomically reserve all 7 shared budget scopes (§4) keyed by `(cell_id, actor_account_id, nonce)`,
         and CAS `arf_state = 'in_flight'` with `arf_lease_until`.
      2. If any budget rejects, record `arf_state = 'rate_limited'` and `arf_next_eligible_at = DB now() +
-        retry_after` and return HTTP `429` + `Retry-After` (local effects still succeed).
+        retry_after` and return HTTP `429` + `Retry-After` (local effects and move still succeed).
      3. **Irrevocable transfer point:** Once `arf_state = 'in_flight'` commits, authority has transferred to
-        the outbound SMTP attempt and **`Not Spam` can no longer cancel that send**. (Cancellation can only
-        prevent sends still in `pending` or `rate_limited`.)
-     4. Execute the single SMTP attempt (§4). Definite `250` → `sent`. Definite pre-envelope refusal before
-        `MAIL FROM` → `not_sent` (no automatic retry). Worker crash or ambiguous response after envelope/DATA
-        starts → reconciler transitions expired `in_flight` rows to terminal **`unknown`** and **never
-        retries SMTP**. The API/UI truthfully surfaces `sent`, `not_sent`, or `unknown`.
-   - **Cross-cell Krotri complaint (`krotri_state`):** Same authority-transfer CAS (`pending → in_flight`
-     under `intent_status = 'active'`). Because Krotri complaints are irreversible and the remote endpoint
-     deduplicates deterministically by `krotri:<did>`, `api-sweepers` may safely retry `in_flight` cross-cell
-     complaints on transient network/5xx errors until `204`/`done`.
+        the outbound SMTP attempt and **`Not Spam` can no longer cancel that send**.
+     4. Execute the single SMTP attempt (§4) from the in-memory receipt. Definite `250` → `sent`. Definite
+        pre-envelope refusal before `MAIL FROM` → `not_sent` (no automatic retry). Worker crash or ambiguous
+        response after envelope/DATA starts → reconciler transitions expired `in_flight` rows to terminal
+        **`unknown`** and **never retries SMTP** (needing zero stored receipt input). The API/UI truthfully
+        surfaces `sent`, `not_sent`, or `unknown`.
+   - **Cross-cell Krotri complaint (`krotri_state = 'in_flight'`):** Executes immediately after step 1 commits
+     (and is retried by `api-sweepers` on transient network/5xx errors or post-commit crash by decrypting
+     `krotri_input_ciphertext`, verifying AAD, posting to `/internal/cell-complaints` with deterministic
+     `krotri:<did>`, and on `204` marking `krotri_state = 'done'` while clearing `krotri_input_ciphertext`).
 5. **Durable actor-scoped "Not spam" cancellation saga (crash-safe across PostgreSQL and shared mailboxes):**
    1. In one PostgreSQL transaction, lock **only** the caller's own intent row `(cell_id, actor_account_id,
       nonce)`, set `intent_status = 'canceled'`, increment `intent_generation`, set `undo_move_state =
-      'pending'`, flip every still-`pending` or `rate_limited` effect on this intent to `canceled`, remove
-      this `intent_id`'s link from `actor_account_id`'s `junk_senders` (deleting the sender entry only if
-      zero active links remain), withdraw this intent's unconsumed local domain evidence, and delete any live
-      consented sample row owned by this `intent_id`. Other shared-mailbox members' intents are untouched.
+      'pending'`, flip `arf_state` (if still `pending` or `rate_limited`) to `canceled`, remove this
+      `intent_id`'s link from `actor_account_id`'s `junk_senders` (deleting the sender entry only if zero
+      active links remain), delete this `intent_id`'s `sender_evidence_contributors` row (deleting the parent
+      evidence row only if zero active contributors remain), and delete this `intent_id`'s
+      `review_sample_contributors` row (deleting the parent `review_samples` row **only if zero active
+      contributors remain**). Other shared-mailbox members' intents, samples, and evidence links remain
+      intact.
    2. Immediately run the idempotent mailbox reversal under the mailbox write lock: upsert this intent's
       `(mailbox_id, message_id, intent_id)` cancellation tombstone, remove this `intent_id`'s active
       message-junk link, and move the message back to Inbox **if and only if** zero other active
@@ -358,12 +394,14 @@ intent_generation)` **at the actual mutation commit point** (for transactional l
       re-runs step 2 idempotently until `undo_move_state = 'done'`.
    4. Already-`in_flight`/`sent`/`unknown` external ARFs, already-`in_flight`/`submitted`/`unknown` Spamhaus
       submissions, and Krotri-sender complaints are irreversible by the user.
-6. **Elected reconciler (`api-sweepers`):** Periodically scans **both**:
-   - `active` intents with any `pending` local effect or expired `in_flight` external effect (retrying
-     idempotent local effects under commit-point fences, retrying cross-cell `krotri`, and marking expired
-     `arf_state = 'in_flight'` as `unknown`), AND
-   - `canceled` intents with `undo_move_state = 'pending'` (retrying the idempotent mailbox tombstone +
-     ref-counted Inbox move until `undo_move_state = 'done'`).
+6. **Elected reconciler (`api-sweepers`):** Periodically scans:
+   - `active` intents with `move_state = 'pending'` (using opaque `mailbox_id`/`message_id`/`intent_id`),
+   - `active` intents with `krotri_state = 'in_flight'` (decrypting `krotri_input_ciphertext` to retry until
+     `204`, then deleting the capsule),
+   - `active` intents with expired `arf_state = 'in_flight'` (transitioning directly to terminal `unknown`
+     without retrying SMTP), AND
+   - `canceled` intents with `undo_move_state = 'pending'` (retrying mailbox tombstone + ref-counted Inbox
+     move until `undo_move_state = 'done'`).
 
 ### Krotri senders and dedicated cell-complaint mTLS transport
 
@@ -376,8 +414,9 @@ routed to the source cell's complaint path (P2 cross-cell routing depends on P3)
   complaint, stored on the account row, never rotated, never exposed to users, deleted on account purge).
   Because `complaint_alias_id` never rotates, no HMAC or TLS key rotation can ever split one account into
   two distinct complainants within the 30-day window.
-- **Same-cell report (`cell_src == local cell`):** processed in-process against the local cell's
-  `globalStore` with `complaint_principal = local_cell || ":" || actor.complaint_alias_id`.
+- **Same-cell report (`cell_src == local cell`):** processed atomically in the intent-commit transaction
+  against the local cell's `globalStore` with `complaint_principal = local_cell || ":" ||
+  actor.complaint_alias_id`.
 - **Cross-cell report (`cell_src != local cell`) — dedicated least-privilege mTLS transport:**
   - Cross-cell complaints **never** reuse RX R3 MX-gateway pins or `receiving serve` (`receiving_tls.go` /
     `receiving_serve.go`).
@@ -537,14 +576,18 @@ Only when the user ticks the per-message checkbox. There is no automatic path.
 
 ## 5. Cell domain review queue, staff-confirmed blocks, and Spamhaus
 
-### Evidence and per-domain review epochs
+### Evidence (contributor-linked) and per-domain review epochs
 
-Each verified, non-Krotri report with a non-empty `sender` adds one evidence row to the cell's receiving
-store (atomically under the intent commit-point fence in §2): `HMAC(sender address)`, `HMAC(org)`, `domain`,
-`day` (derived from `receipt.t`, never submission time), plus the frozen paid/aged eligibility flag recorded
-at **report acceptance time** (so a trial org's report never becomes countable later). Rows expire after 30
-days.
+Each verified, non-Krotri report with a non-empty `sender` upserts an aggregate evidence row
+`sender_evidence(evidence_id, cell_id, domain, day, sender_hmac, org_hmac, paid_eligible_flag)` (where `day`
+is derived from `receipt.t` and `paid_eligible_flag` is frozen at **report acceptance time**) AND inserts a
+contributor row `sender_evidence_contributors(evidence_id, intent_id)` — atomically inside the intent-commit
+transaction (§2). Rows expire after 30 days.
 
+- **Contributor-counted evidence:** An evidence row counts toward the 5/3/25% trigger **if and only if** at
+  least one `sender_evidence_contributors` row points to an `active` intent. One actor's `Not Spam` removes
+  only their contributor row; the aggregate evidence row stays counted while any other actor's contributor
+  row remains active, and is deleted only when its last active contributor is removed.
 - **Key-epoch stability.** Evidence HMACs use a dedicated stable evidence-key epoch (or explicit epoch
   normalization across rotation) so rotating the receipt Ed25519 key (`kid`) never splits one sender or org
   into two distinct identities.
@@ -565,7 +608,7 @@ days.
   - **`closed`:** entered atomically on dismissal or terminal disposition closure (incrementing `queue_epoch`
     for the next cycle after `suppressed_until` elapses).
 
-### Consented redacted domain-provenance samples (for staff review)
+### Consented redacted domain-provenance samples (contributor-linked, org-scoped AAD)
 
 When a **paid + aged qualifying org** user explicitly ticks the per-message opt-in checkbox *"Share redacted
 domain provenance with Krotri staff for domain/Spamhaus review"* (off by default, eligibility frozen at
@@ -577,35 +620,49 @@ sample slots):
   redacted@redacted.invalid`, UTC-hour `Date`, normalized `Authentication-Results`, edge-recorded `Source-IP`
   with its `ip_source` tag, and UTC-hour `Arrival-Date` — zero sender local part, zero `DKIM-Signature`
   `b`/`bh`, zero raw `Received`, zero `Subject`, zero recipient aliases, zero body).
-- **AEAD encryption with full metadata AAD.** Stored separately from mailbox tables, AEAD-encrypted under a
-  cell-managed, purpose-bound, **30-day epoch-rotated sample-review KEK** unavailable to PostgreSQL and
-  PostgreSQL backups alone (same key boundary as `blocks-and-forwarding-design.md:161`).
-  - Canonical length-delimited AAD binds **all** authority-bearing fields:
-    `("kypost-spam-sample-v1", kek_id, cell_id, domain, queue_epoch, sample_id, intent_id, org_pseudonym, paid_eligible_flag, receipt_content_digest_h, provenance_digest, consent_version)`,
+- **AEAD encryption with full org/sample metadata AAD (decoupled from single `intent_id`):** Stored
+  separately from mailbox tables, AEAD-encrypted under a cell-managed, purpose-bound, **30-day epoch-rotated
+  sample-review KEK** unavailable to PostgreSQL and PostgreSQL backups alone (same key boundary as
+  `blocks-and-forwarding-design.md:161`).
+  - Canonical length-delimited AAD binds **all** authority-bearing sample fields:
+    `("kypost-spam-sample-v1", kek_id, cell_id, domain, queue_epoch, sample_id, org_pseudonym, paid_eligible_flag, receipt_content_digest_h, provenance_digest, consent_version)`,
     where `provenance_digest = SHA-256(canonical(t_hour, ip, ip_source, authenticated_domain, spf_pass,
     dkim_domains))`.
-  - PostgreSQL enforces `UNIQUE(sample_id)`, `UNIQUE(cell_id, intent_id)`,
-    `UNIQUE(cell_id, domain, queue_epoch, org_pseudonym)`, and `UNIQUE(sample_nonce)`. Every staff read
-    recomputes AAD from the authoritative database columns before decrypting.
-- **Bounds, transactional insertion fence, read-time expiry enforcement, and KEK lifecycle:**
+  - PostgreSQL enforces `UNIQUE(sample_id)`, `UNIQUE(cell_id, domain, queue_epoch, org_pseudonym)`, and
+    `UNIQUE(sample_nonce)`. Every staff read recomputes AAD from the authoritative database columns before
+    decrypting.
+- **Contributor ownership & distinct-message contention rule (atomic inside intent commit):**
+  - Each active consenting actor's intent is linked via `review_sample_contributors(sample_id, intent_id)`
+    with `UNIQUE(sample_id, intent_id)`.
+  - Under the `domain_review_state(cell_id, domain)` lock (asserting `status IN ('collecting', 'open')` and
+    `DB now() >= suppressed_until`):
+    1. **No live sample exists for `(cell_id, domain, queue_epoch, org_pseudonym)`:** if fewer than 5 org
+       samples exist in this epoch, insert the new `review_samples` row and insert `(sample_id, intent_id)`
+       into `review_sample_contributors` (`sample_state = 'done'`).
+    2. **A live sample exists for this org with the SAME `receipt_content_digest_h` (e.g., Actor B reporting
+       the same shared-mailbox message):** attach `(existing_sample_id, actor_b_intent_id)` to
+       `review_sample_contributors` (`sample_state = 'done'`). If Actor A later clicks `Not Spam`, only A's
+       contributor row is deleted and the sample stays live under B's active consent.
+    3. **A live sample exists for this org from a DIFFERENT message (`receipt_content_digest_h != existing`):**
+       do **not** silently attach Actor B to Actor A's unrelated message; keep the org's 1-sample slot intact
+       and mark Actor B's intent `sample_state = 'org_slot_full'` (returned transparently in the API response;
+       if Actor A later cancels and vacates the slot, a subsequent report can fill it).
+- **Read-time expiry & contributor enforcement (never relying solely on sweepers):** Every staff list,
+  inspect, and Spamhaus-eligibility query MUST enforce in SQL:
+  `domain_review_state.status = 'open' AND sample.queue_epoch = domain_review_state.queue_epoch AND
+  sample.arrival_at > now() - interval '30 days' AND EXISTS (SELECT 1 FROM review_sample_contributors c JOIN
+  spam_report_intents i ON i.intent_id = c.intent_id WHERE c.sample_id = sample.sample_id AND
+  i.intent_status = 'active')`.
+- **Bounds, logical deletion, and audited epoch-KEK cryptographic erasure:**
   - Maximum 16 KiB per sample payload, maximum 5 qualifying samples retained per `(domain, queue_epoch)`,
     maximum 1 sample per qualifying org per `(domain, queue_epoch)`.
-  - **Commit-point insertion fence:** inserting a sample executes in **one PostgreSQL transaction** locking
-    both the intent row and `domain_review_state(cell_id, domain)`, asserting `intent_status = 'active'`,
-    `sample_state = 'pending'`, `domain_review_state.status IN ('collecting', 'open')`, and
-    `DB now() >= suppressed_until`, then inserting the sample and setting `sample_state = 'done'` atomically.
-  - **Read-time expiry & state enforcement (never relying solely on sweepers):** Every staff list, inspect,
-    and Spamhaus-eligibility query MUST enforce in SQL:
-    `intent.intent_status = 'active' AND domain_review_state.status = 'open' AND sample.queue_epoch =
-    domain_review_state.queue_epoch AND sample.arrival_at > now() - interval '30 days'`. Even if
-    `api-sweepers` stalls, expired or canceled samples are immediately invisible and uncountable.
-  - **Logical deletion + audited epoch-KEK cryptographic erasure:** Live sample rows are deleted immediately
-    from PostgreSQL on the owning actor's `Not Spam` (after flipping `intent_status = 'canceled'`), on queue
-    closure (after flipping `domain_review_state.status = 'closed'`), or after 30 days by `api-sweepers`.
-    Each 30-day KEK records `kek_id`, `active_from`, `verify_until = active_from + 60 days`, and
-    `destroyed_at` in an audited key-lifecycle table; once `DB now() > verify_until` and zero live rows
-    reference `kek_id`, the key material is destroyed and audited (`action: "destroy_sample_kek"`), rendering
-    archived WAL/backup ciphertext cryptographically undecryptable.
+  - Live sample rows are deleted immediately from PostgreSQL when their **last active contributor** clicks
+    `Not Spam`, when staff closes the queue item (after flipping `domain_review_state.status = 'closed'`), or
+    after 30 days by `api-sweepers`.
+  - Each 30-day KEK (both `sample_review` and `intent_input`) records `kek_id`, `active_from`,
+    `verify_until = active_from + 60 days`, and `destroyed_at` in an audited key-lifecycle table; once
+    `DB now() > verify_until` and zero live rows reference `kek_id`, the key material is destroyed and
+    audited (`action: "destroy_epoch_kek"`), rendering archived WAL/backup ciphertext undecryptable.
 
 ### Staff review queue trigger (never automatic blocking)
 
@@ -614,10 +671,11 @@ blocked from user reports) when all of these hold within 30 days and `DB now() >
 
 1. **Not allowlisted.** Not on the reviewed repo allowlist (major shared mailbox providers plus the cell's
    own and customers' verified domains).
-2. **At least 5** distinct authenticated sender addresses on the domain are reported.
-3. **At least 3** distinct reporting orgs, each with a completed first payment and at least 7 days old (frozen
-   at report acceptance time). Trial orgs' reports still move mail and add personal Junk entries, but do not
-   count here and cannot occupy sample slots.
+2. **At least 5** distinct authenticated sender addresses on the domain have active-contributor evidence.
+3. **At least 3** distinct reporting orgs (with active-contributor evidence), each with a completed first
+   payment and at least 7 days old (frozen at report acceptance time). Trial orgs' reports still move mail
+   and add personal Junk entries (on personal mailboxes), but do not count here and cannot occupy sample
+   slots.
 4. **At least 25% of the orgs** that received authenticated mail from the domain in those 30 days reported it,
    with a complete, non-saturated denominator.
 
@@ -632,7 +690,7 @@ Block confirmation and Spamhaus submission are **separate disposition fields** o
 confirming a block does not delete samples needed for Spamhaus), plus an optional atomic combined "Confirm
 block & Submit to Spamhaus" action:
 
-- **Confirm cell domain block.** Requires staff step-up and at least 1 live, unexpired, active-intent
+- **Confirm cell domain block.** Requires staff step-up and at least 1 live, unexpired, active-contributor
   qualifying sample in the current `open` epoch recorded in `sample_views` for the approving actor (staff
   with independent out-of-band evidence can always use the existing manual Sender Blocks UI directly).
   Writes an audit event, inserts a `SenderBlock` into `SenderStore` with `source: "manual"`, `level: 0`,
@@ -643,7 +701,7 @@ block & Submit to Spamhaus" action:
   1. Requires staff step-up. In one PostgreSQL transaction, lock `domain_review_state(cell_id, domain)` and
      assert: `status = 'open'`, `spamhaus_disposition = 'pending'`, no `submitted` or `unknown` Spamhaus
      submission for this domain within the last 30 days (DB time), and at least **3 live, unexpired,
-     active-intent qualifying samples from distinct paid+aged orgs** in this `queue_epoch` recorded in
+     active-contributor qualifying samples from distinct paid+aged orgs** in this `queue_epoch` recorded in
      `sample_views` for the approving actor.
   2. Atomically CAS `spamhaus_disposition = 'in_flight'`, recording `spamhaus_attempt_id`, `spamhaus_actor`,
      and `spamhaus_lease_until` **before** making the HTTPS request.
@@ -659,9 +717,9 @@ block & Submit to Spamhaus" action:
      submission can never double-submit). Never automatic.
 - **Close / Dismiss.** Refused (`409`) while `spamhaus_disposition = 'in_flight'`. Otherwise locks
   `domain_review_state`, sets `status = 'closed'`, sets `suppressed_until = DB now() + 30 days` (on dismiss),
-  deletes all live sample rows for that `queue_epoch`, and advances `queue_epoch` for any future cycle after
-  cooldown. Automatically runs when both `block_disposition` and `spamhaus_disposition` reach terminal states
-  (or when staff clicks **Close item** after confirming only a block).
+  deletes all live sample rows and contributor links for that `queue_epoch`, and advances `queue_epoch` for
+  any future cycle after cooldown. Automatically runs when both `block_disposition` and `spamhaus_disposition`
+  reach terminal states (or when staff clicks **Close item** after confirming only a block).
 
 ## Phases
 
@@ -669,11 +727,11 @@ Each phase is one PR, independently buildable and testable, with explicit API/sc
 
 | # | PR | API / Schema Surface Added | Depends on |
 |---|---|---|---|
-| P1 | Per-copy receipt stamp at the edge (strict base64url grammar, canonical Ed25519 signature, `kid`, `receipt_owner_account_id`, `cid`, `ip_source`, content digest, frozen bindings), signer-only `kypost_receipt_signer` mount & `SELECT`-only API DB role for `receipt_verify_keys`, single-controller fenced multi-signer rotation (`receipt_signers`) with synchronous DB revocation and per-key `[activated_at, last_signed_t]` enforcement, strip-on-receive | Receiving edge stamp + verifier library + `receipt_verify_keys` + `receipt_signers` + compose signer secret mount & DB role grant (no HTTP route yet) | — |
-| P2 | Mark as Spam dialog (single-message; batch move-only), `POST /api/mail/spam-reports` (≤16 KiB JSON `{messageRef, receipt, junkFuture}` only; rejects unknown/future flags), actor-keyed `(cell_id, actor_account_id, nonce)` commit-point fenced intent machine (`move`, `junk`, `krotri`) + message-scoped shared-folder ref-count + durable `undo_move_state` cancellation saga + mailbox tombstone + elected `api-sweepers` reconciler, ref-counted generation-fenced authenticated-sender Junk store, Krotri-sender complaints (`complaint_alias_id`, `complaint_principal`, dedicated `/internal/cell-complaints` mTLS transport) | Intent table (actor-keyed, incl. `undo_move_state`), message-junk ref table, `junk_senders` + intent-link + `delete_generation`, `accounts.complaint_alias_id`, `ses_events.complaint_principal`, `peer_complaint_pins` | P1, P3 |
+| P1 | Per-copy receipt stamp at the edge (strict base64url grammar, canonical Ed25519 signature, `kid`, `receipt_owner_account_id`, `cid`, `ip_source`, content digest, frozen bindings), signer-only `kypost_receipt_signer` mount & `SELECT`-only API DB role for `receipt_verify_keys`, single-controller fenced multi-signer rotation (`receipt_signers`) with advisory-lock linearizable revocation and per-key `[activated_at, last_signed_t]` enforcement, strip-on-receive | Receiving edge stamp + verifier library + `receipt_verify_keys` + `receipt_signers` + compose signer secret mount & DB role grant (no HTTP route yet) | — |
+| P2 | Mark as Spam dialog (single-message; batch move-only; `junkFuture` personal-mailbox only), `POST /api/mail/spam-reports` (≤16 KiB JSON `{messageRef, receipt, junkFuture}` only; rejects unknown/future flags and `junkFuture` on shared mailboxes), single-transaction atomic intent + local effects, purpose-encrypted cross-cell `krotri_input_ciphertext` capsule, message-scoped shared-folder ref-count + durable `undo_move_state` cancellation saga + mailbox tombstone + elected `api-sweepers` reconciler, ref-counted personal authenticated-sender Junk store, Krotri-sender complaints (`complaint_alias_id`, `complaint_principal`, dedicated `/internal/cell-complaints` mTLS transport) | Actor-keyed intent table (incl. `undo_move_state`, `krotri_input_ciphertext`), message-junk ref table, `junk_senders` + intent-link, `accounts.complaint_alias_id`, `ses_events.complaint_principal`, `peer_complaint_pins` | P1, P3 |
 | P3 | Per-cell feedback subdomain `<cell-code>.fb.krotrimail.com`, second DKIM signature, `Feedback-ID`, report intake route | Platform DKIM key + receiving intake route | — |
-| P4 | Consent-gated minimized domain-level outside ARF (`text/rfc822-headers` synthesized from edge-signed receipt; `From: redacted@<domain>`; explicit correlation disclosure), RDAP SSRF-hardened resolver, SSRF-hardened dedicated automated-report SMTP sender, atomic PostgreSQL multi-scope budgets (429 + `arf_next_eligible_at` retry contract, no queue) | Extends `/api/mail/spam-reports` JSON with `reportOutside`, `arf_state`, shared budget meters, in-flight SMTP lease table, UI checkbox & correlation notice | P1, P2, P3 |
-| P5 | Cell domain evidence (epoch-stable, fail-closed denominator), `domain_review_state` (`collecting`/`open`/`closed`), AEAD-encrypted consented domain-provenance sample store (full AAD, audited 30-day epoch KEK, commit-point insertion fence, SQL read-time expiry), staff review queue, separate block & crash-safe Spamhaus (`pending → in_flight → submitted|not_submitted|unknown`) dispositions | Extends `/api/mail/spam-reports` JSON with `shareProvenanceForReview`, `evidence_state`, `sample_state`, review queue, sample & KEK lifecycle tables, `sample_views`, UI checkbox + staff UI | P1, P2 |
+| P4 | Consent-gated minimized domain-level outside ARF (`text/rfc822-headers` synthesized from edge-signed receipt; `From: redacted@<domain>`; explicit correlation disclosure), RDAP SSRF-hardened resolver, SSRF-hardened dedicated automated-report SMTP sender, atomic PostgreSQL multi-scope budgets (429 + `arf_next_eligible_at` retry contract, no queue, zero persisted ARF input) | Extends `/api/mail/spam-reports` JSON with `reportOutside`, `arf_state`, shared budget meters, in-flight SMTP lease table, UI checkbox & correlation notice | P1, P2, P3 |
+| P5 | Contributor-linked cell domain evidence (epoch-stable, fail-closed denominator), `domain_review_state` (`collecting`/`open`/`closed`), contributor-linked AEAD-encrypted consented domain-provenance sample store (org-scoped full AAD, audited 30-day epoch KEK, SQL read-time expiry & active-contributor fence), staff review queue, separate block & crash-safe Spamhaus (`pending → in_flight → submitted|not_submitted|unknown`) dispositions | Extends `/api/mail/spam-reports` JSON with `shareProvenanceForReview`, `evidence_state`, `sample_state`, `sender_evidence_contributors`, `review_samples`, `review_sample_contributors`, KEK lifecycle table, `sample_views`, UI checkbox + staff UI | P1, P2 |
 | P6 | Postmaster Tools v2 (`ALL_DKIM`) and SNDS daily poll, with alerts | Daily poller job + staff alerts | P3 |
 
 Clients: the web client ships incrementally with P2, P4, and P5. KyPost for Android, Mac, Linux and iOS add
@@ -696,7 +754,7 @@ None of these can be done by agents.
 
 ## Acceptance tests
 
-- **Stamp, custody & grammar.**
+- **Stamp, custody & linearizable revocation.**
   - Strict parser rejects duplicate keys, unknown params, oversized (>2,048 B) headers, and bad base64url;
     frozen recipients containing `;` or `=` round-trip unambiguously.
   - Forged, edited, expired (`t < now - 30d`), future (`t > now + 5m`), `cid`-mismatched, or forwarded
@@ -707,34 +765,40 @@ None of these can be done by agents.
     only `arf_state` once under the same attempt key.
   - Hosted custody test: API containers do not mount `kypost_receipt_signer`, and the API DB role is refused
     `INSERT`/`UPDATE`/`DELETE` on `receipt_verify_keys`.
-  - Multi-signer fenced rotation & synchronous revocation: rotation does not set `last_signed_t` or destroy
-    old private material until every live `receipt_signers` row acknowledges `new_kid`; `published` and
-    `revoked` keys are rejected **synchronously** on the very next verification (zero cache lag); `receipt.t
-    < activated_at - 5m` is rejected; `verify_only` key rejects `receipt.t > last_signed_t + 5m`.
+  - Linearizable revocation interleaving test under `READ COMMITTED`: a verifier holding
+    `pg_advisory_xact_lock_shared(kid)` blocks revocation until commit, and no verifier can commit an intent
+    after revocation returns; `published`, `retired`, and `revoked` keys are rejected; `receipt.t <
+    activated_at - 5m` is rejected; `verify_only` key rejects `receipt.t > last_signed_t + 5m`; rotation
+    waits for every live `receipt_signers` acknowledgement before deleting old private material.
   - An incoming copy of the header never survives receipt; multi-recipient fan-out stamps distinct receipts
     per bound mailbox copy; messages with large (65–128 KiB) header sections and 25 MiB bodies stamp and
     report cleanly via the ≤16 KiB JSON API.
   - `ip_source` records `mx_asserted`, `local_observed`, or `none`; `none` disables outside ARF reporting.
-- **Shared mailboxes, Mark as Spam, commit-point fences & cancellation saga.**
+- **Shared mailboxes, Mark as Spam, atomic commit & crash reconciliation.**
   - Shared-mailbox member (distinct from `receipt_owner_account_id`) can report using the shared copy's
-    receipt; non-members are refused.
+    receipt; non-members are refused; `junkFuture: true` on a shared mailbox is hidden in UI and refused
+    with `400 shared_mailbox_junk_future_unsupported`.
   - Two shared-mailbox members reporting the same message get independent intents `(cell_id,
-    actor_account_id, nonce)`, independent consent/budgets/Junk links, and one member's `Not Spam` leaves the
-    other member's report, sample, pending ARF, and shared Junk placement intact (while still counting as at
-    most 1 org evidence row, 1 org sample, and 1 Krotri `krotri:<did>` complaint).
+    actor_account_id, nonce)`, independent consent/budgets, shared contributor rows on `sender_evidence` and
+    `review_samples`, and Actor A's `Not Spam` leaves Actor B's sample, evidence contribution, pending ARF,
+    and shared Junk placement intact (deleting the sample/evidence only when B also cancels). Two actors in
+    one org reporting distinct messages M1 and M2 return `sample_state = 'org_slot_full'` for M2 without
+    false attachment to M1.
   - Unauthenticated sender gets Junk only: no authenticated-sender Junk entry, no sample, and no evidence row.
   - Spoofed unauthenticated `From` matching a junked authenticated sender is NOT matched by the
     authenticated-sender Junk store.
-  - Reference counting & direct delete: two reports on one sender survive one `Not Spam`; direct deletion in
-    the block list UI increments `delete_generation` so a racing/reconciler worker cannot recreate the entry.
+  - Reference counting & direct delete (personal mailbox): two reports on one sender survive one `Not Spam`;
+    direct deletion deletes all links atomically with zero async worker recreation.
   - Batch Spam moves to Junk only and never triggers outside reports, staff samples, or sender Junk entries.
-  - Crash & concurrency tests at every boundary:
-    - `Not Spam` racing any pending/in-progress local effect (`move` tombstone, `junk`, `evidence`, `sample`)
-      leaves zero surviving effect;
-    - process crash after PostgreSQL commits `intent_status = 'canceled', undo_move_state = 'pending'` and
-      before the mailbox transaction is reconciled by both `api-sweepers` and Not Spam retries until the
-      tombstone and Inbox move commit (`undo_move_state = 'done'`);
-    - once `arf_state = 'in_flight'` commits, SMTP proceeds at-most-once (`sent` / `not_sent` / `unknown`,
+  - Crash & reconciliation tests:
+    - Crash immediately after the atomic intent-commit transaction (before mailbox move and before cross-cell
+      mTLS `krotri` completes): `api-sweepers` finishes the mailbox move from opaque IDs and finishes the
+      cross-cell complaint from `krotri_input_ciphertext`, then deletes the capsule; PostgreSQL/backups alone
+      contain zero plaintext receipt fields and zero unencrypted provenance.
+    - Crash after PostgreSQL commits `intent_status = 'canceled', undo_move_state = 'pending'` and before
+      the mailbox transaction is reconciled by both `api-sweepers` and Not Spam retries until the tombstone
+      and ref-counted Inbox move commit (`undo_move_state = 'done'`).
+    - Once `arf_state = 'in_flight'` commits, SMTP proceeds at-most-once (`sent` / `not_sent` / `unknown`,
       never retried).
   - P2 rejects `reportOutside` / `shareProvenanceForReview` until P4/P5 land.
 - **Krotri senders & cross-cell transport.**
@@ -775,16 +839,16 @@ None of these can be done by agents.
     part) that remain unreadable to staff until `open`; trial orgs cannot occupy sample slots.
   - Fails closed for allowlisted domains, trial orgs (including after later upgrade), fewer than 3 orgs,
     under-ratio domains, and saturated/unavailable denominators or eligibility feeds.
-  - Consented samples are stored AEAD-encrypted with full metadata AAD (tampering org/provenance/epoch/intent
-    rows fails decryption), bounded to 16 KiB / 5 qualifying per epoch / 1 per org, fenced at commit against
-    canceled intents and closed epochs, enforced at SQL read time against `arrival_at > now() - 30d` even if
-    sweepers stall, deleted immediately from live tables on owning actor's Not Spam / closure / expiry, and
+  - Consented samples are stored AEAD-encrypted with full org/sample metadata AAD (tampering org/provenance/
+    epoch/digest rows fails decryption), bounded to 16 KiB / 5 qualifying per epoch / 1 per org, enforced at
+    SQL read time against `arrival_at > now() - 30d` AND active contributors even if sweepers stall, deleted
+    immediately from live tables when the last active contributor cancels / on closure / on expiry, and
     rendered undecryptable in archived WAL/backups upon audited epoch-KEK destruction.
   - Confirming a cell domain block preserves samples for Spamhaus until closure; Spamhaus submission runs
     through `pending → in_flight → submitted|not_submitted|unknown` (refusing closure with `409` while
     `in_flight`, enforcing 30-day cooldown on `submitted` and `unknown`, refusing with fewer than 3 inspected
-    live distinct-paid-org samples, never automatic). Audit lines are written for sample views, KEK
-    destruction, block confirmations, dismissals/closures, and Spamhaus attempts/outcomes.
+    live active-contributor distinct-paid-org samples, never automatic). Audit lines are written for sample
+    views, KEK destruction, block confirmations, dismissals/closures, and Spamhaus attempts/outcomes.
   - Dismissal or staff unblock suppresses re-queuing for 30 days.
 
 ## Open questions (resolved)
