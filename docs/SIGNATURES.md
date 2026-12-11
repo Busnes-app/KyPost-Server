@@ -8,8 +8,12 @@ separate from these, and never read this API.
 ## Storage and API
 
 `GET /api/mail/signatures` (web session or a paired device's credentials) and
-`PUT /api/mail/signatures` (web session only, CSRF-protected, like the other
-settings writes) read and replace the whole document:
+`PUT /api/mail/signatures` (web session only, CSRF-protected) read and replace the
+whole document. Signatures go out in the user's name, so PUT is confirmed
+(`withSettingStepUp`): the account credential as `authSecret` in the body, or for a
+KySignOn session an action-bound KySignOn confirmation (`403 sso_step_up_required`,
+replayed with `X-Kypost-Step-Up`). A change is queued with the save (coalesced to one pending notice per setting kind, keeping the newest change time) and the poller puts a notice in the user's own inbox, retrying for up to 7 days and logging an error if it expires undelivered.
+The body is 256 KiB at most:
 
 ```json
 {

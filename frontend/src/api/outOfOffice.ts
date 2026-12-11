@@ -1,4 +1,5 @@
 import { getJSON, putJSON } from "./client";
+import { confirmedAccount, type AccountConfirm } from "./stepup";
 
 export type RemoteMode = "off" | "on" | "contacts";
 
@@ -38,9 +39,12 @@ export function getOutOfOffice(): Promise<OutOfOfficeView> {
   return getJSON<OutOfOfficeView>("/api/mail/out-of-office");
 }
 
-export function putOutOfOffice(o: OutOfOffice): Promise<OutOfOfficeView> {
+/**
+ * The reply goes out in the user's name, so the server re-proves the caller.
+ * Without confirm (Turn off, texts unchanged) the server needs none.
+ */
+export function putOutOfOffice(o: OutOfOffice, confirm?: AccountConfirm): Promise<OutOfOfficeView> {
   const { enabled, start, end, timeZone, localMessage, remote, remoteMessage, calendarAway, calendarTentative } = o;
-  return putJSON<OutOfOfficeView>("/api/mail/out-of-office", {
-    enabled, start, end, timeZone, localMessage, remote, remoteMessage, calendarAway, calendarTentative
-  });
+  const body = { enabled, start, end, timeZone, localMessage, remote, remoteMessage, calendarAway, calendarTentative };
+  return confirmedAccount(confirm, body, (b, h) => putJSON<OutOfOfficeView>("/api/mail/out-of-office", b, h), "Change your out-of-office reply.");
 }

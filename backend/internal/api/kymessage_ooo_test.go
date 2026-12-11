@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -32,7 +33,7 @@ func TestOutOfOfficeSyncsKyMessages(t *testing.T) {
 	defer msgs.Close()
 	put := func(body string) {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(confirmedOOO(t, f.srv, f.userID, []byte(body))))
 		authRequestAs(f.srv, req, f.userID)
 		rec := httptest.NewRecorder()
 		f.srv.routes().ServeHTTP(rec, req)
