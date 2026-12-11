@@ -128,7 +128,9 @@ sender-written delivery IDs and binds any configured source IP without fallback
 An enrolled hosted cell also signs the delivery ID and the non-identifying `Feedback-ID`
 before local or cross-cell handoff. The MX renders a dedicated feedback Maddy listener
 (`mx-feedback-smtp.sock`, `max_message_size 320K`, `max_header_size 32K`) separate from
-the 25 MiB mailbox listener so a single SMTP transaction cannot mix mailbox and feedback
+the 25 MiB mailbox listener — sharing one proxy TCP admission gate and partitioning
+Maddy's concurrency and rate budgets so both listeners combined stay within the single
+qualified host envelope — so a single SMTP transaction cannot mix mailbox and feedback
 recipients and unauthenticated feedback senders cannot force 25 MiB RAM buffering; helper
 and replica checks also reject mixed recipient sets before reading bytes. The feedback
 route accepts reports for only the receiving cell's assigned feedback domain and rejects

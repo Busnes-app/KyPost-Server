@@ -215,4 +215,15 @@ func TestDedicatedFeedbackListenerConfig(t *testing.T) {
 	if strings.Contains(feedbackSection[:strings.Index(feedbackSection, "msgpipeline")], "example.test") {
 		t.Fatalf("feedback listener routes mailbox domain:\n%s", feedbackSection)
 	}
+	// Primary + feedback Maddy limits are partitioned out of the single host budget (64/8, 6000/600).
+	for _, want := range []string{"all concurrency 48", "ip concurrency 6", "all rate 5400 1m", "ip rate 540 1m"} {
+		if !strings.Contains(mailboxSection, want) {
+			t.Fatalf("mailbox listener missing partitioned limit %q:\n%s", want, mailboxSection)
+		}
+	}
+	for _, want := range []string{"all concurrency 16", "ip concurrency 2", "all rate 600 1m", "ip rate 60 1m"} {
+		if !strings.Contains(feedbackSection, want) {
+			t.Fatalf("feedback listener missing partitioned limit %q:\n%s", want, feedbackSection)
+		}
+	}
 }

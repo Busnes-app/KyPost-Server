@@ -79,8 +79,9 @@ func runMXProxy(args []string) error {
 		return err
 	}
 	defer listener.Close()
+	admission := newMXProxyAdmission(global, perIP)
 	if !feedbackAddr.IsValid() {
-		return serveMXProxy(listener, mxSocket(config.StateDir()), global, perIP, mxSessionLifetime)
+		return serveMXProxyWithAdmission(listener, mxSocket(config.StateDir()), admission, mxSessionLifetime)
 	}
 	feedbackListener, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(feedbackAddr))
 	if err != nil {
@@ -89,17 +90,55 @@ func runMXProxy(args []string) error {
 	defer feedbackListener.Close()
 	errs := make(chan error, 2)
 	go func() {
-		errs <- serveMXProxy(listener, mxSocket(config.StateDir()), global, perIP, mxSessionLifetime)
+		errs <- serveMXProxyWithAdmission(listener, mxSocket(config.StateDir()), admission, mxSessionLifetime)
 	}()
 	go func() {
-		errs <- serveMXProxy(feedbackListener, mxFeedbackSocket(config.StateDir()), global, perIP, mxSessionLifetime)
+		errs <- serveMXProxyWithAdmission(feedbackListener, mxFeedbackSocket(config.StateDir()), admission, mxSessionLifetime)
 	}()
 	return <-errs
 }
 
+type mxProxyAdmission struct {
+	mu            sync.Mutex
+	active        int
+	peers         map[netip.Prefix]int
+	global, perIP int
+}
+
+func newMXProxyAdmission(global, perIP int) *mxProxyAdmission {
+	return &mxProxyAdmission{
+		peers:  make(map[netip.Prefix]int),
+		global: global,
+		perIP:  perIP,
+	}
+}
+
+func (a *mxProxyAdmission) admit(peer netip.Prefix) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active >= a.global || a.peers[peer] >= a.perIP {
+		return false
+	}
+	a.active++
+	a.peers[peer]++
+	return true
+}
+
+func (a *mxProxyAdmission) release(peer netip.Prefix) {
+	a.mu.Lock()
+	a.active--
+	a.peers[peer]--
+	if a.peers[peer] == 0 {
+		delete(a.peers, peer)
+	}
+	a.mu.Unlock()
+}
+
 func serveMXProxy(listener *net.TCPListener, socket string, global, perIP int, lifetime time.Duration) error {
-	var mu sync.Mutex
-	active, peers := 0, make(map[netip.Prefix]int)
+	return serveMXProxyWithAdmission(listener, socket, newMXProxyAdmission(global, perIP), lifetime)
+}
+
+func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admission *mxProxyAdmission, lifetime time.Duration) error {
 	for {
 		client, err := listener.AcceptTCP()
 		if err != nil {
@@ -112,26 +151,15 @@ func serveMXProxy(listener *net.TCPListener, socket string, global, perIP int, l
 			bits = 64
 		}
 		peer := netip.PrefixFrom(ip, bits).Masked()
-		mu.Lock()
-		if active >= global || peers[peer] >= perIP {
-			mu.Unlock()
+		if !admission.admit(peer) {
 			// No workers or buffers are allocated for over-budget clients.
 			_ = client.Close()
 			continue
 		}
-		active++
-		peers[peer]++
-		mu.Unlock()
 		go func() {
 			defer func() {
 				_ = client.Close()
-				mu.Lock()
-				active--
-				peers[peer]--
-				if peers[peer] == 0 {
-					delete(peers, peer)
-				}
-				mu.Unlock()
+				admission.release(peer)
 			}()
 			bridgeMX(client, socket, deadline)
 		}()

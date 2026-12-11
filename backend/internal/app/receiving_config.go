@@ -242,18 +242,26 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 `, executable, bindSource, bindCodes)
 	domainsArg := strings.Join(profile.Destinations, " ")
 	destination, feedbackListener, pipeline := "    destination "+domainsArg+" { deliver_to dummy }\n", "", ""
+	mbConcurrency, mbIPConcurrency, mbRate, mbIPRate := concurrency, ipConcurrency, rate, ipRate
 	if routed || profile.FeedbackDomain != "" {
 		// A destination check can replay earlier RCPTs; a delivery target sees only its own.
 		destination = "    destination " + domainsArg + " { deliver_to &kypost_bind }\n"
 		pipeline = "\nmsgpipeline kypost_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_data\n}\n" +
 			"\nmsgpipeline kypost_data {\n    check {\n" + bodyCheck + "    }\n    deliver_to dummy\n}\n"
 		if profile.FeedbackDomain != "" {
+			var fbConcurrency, fbIPConcurrency, fbRate, fbIPRate int
+			mbConcurrency, fbConcurrency = partitionLimit(concurrency, 4)
+			mbIPConcurrency, fbIPConcurrency = partitionLimit(ipConcurrency, 4)
+			mbRate, fbRate = partitionLimit(rate, 10)
+			mbIPRate, fbIPRate = partitionLimit(ipRate, 10)
 			// Isolate feedback on its own bounded SMTP listener so a single SMTP
 			// transaction can never span mailbox and feedback recipients and
 			// unauthenticated feedback clients cannot force 25 MiB RAM buffering.
 			// 320K leaves 64 KiB of headroom above directfeedback.MaxReport (256 KiB)
 			// so slightly oversized reports still reach receiving feedback (552 5.3.4,
 			// exit 15) while larger omitted/understated-SIZE floods stop at 320 KiB.
+			// Concurrency and rate ceilings are partitioned out of the host budget
+			// so primary + feedback never exceed the qualified host envelope.
 			feedbackListener = fmt.Sprintf(`
 smtp "unix://%s" {
     proxy_protocol
@@ -278,7 +286,7 @@ smtp "unix://%s" {
     destination %s { deliver_to &kypost_feedback_bind }
     default_destination { reject }
 }
-`, mxFeedbackSocket(stateDir), concurrency, ipConcurrency, rate, ipRate, profile.FeedbackDomain)
+`, mxFeedbackSocket(stateDir), fbConcurrency, fbIPConcurrency, fbRate, fbIPRate, profile.FeedbackDomain)
 			pipeline += "\nmsgpipeline kypost_feedback_bind {\n    check {\n" + bindCheck + "    }\n    deliver_to &kypost_feedback_data\n}\n"
 			pipeline += fmt.Sprintf(`
 msgpipeline kypost_feedback_data {
@@ -324,9 +332,25 @@ smtp %s {%s
 %s%s    }
 %s    default_destination { reject }
 }
-%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, concurrency, ipConcurrency, rate, ipRate, bindCheck, bodyCheck, destination, feedbackListener, pipeline)
+%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, mbConcurrency, mbIPConcurrency, mbRate, mbIPRate, bindCheck, bodyCheck, destination, feedbackListener, pipeline)
 	_, err = io.WriteString(output, config)
 	return err
+}
+
+// partitionLimit carves a dedicated share (1/divisor, minimum 1) out of a host
+// budget for the feedback listener so primary + feedback never exceed total.
+func partitionLimit(total, divisor int) (primary, feedback int) {
+	if total <= 1 {
+		return 1, 1
+	}
+	feedback = total / divisor
+	if feedback < 1 {
+		feedback = 1
+	}
+	if feedback >= total {
+		feedback = total - 1
+	}
+	return total - feedback, feedback
 }
 
 func (r *receivingRuntime) receivingConfig(ctx context.Context) (receivingConfigReply, error) {

@@ -227,3 +227,91 @@ func TestParseMXProxyArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestDualListenerMXProxySharedAdmission(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "mxp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	sockA := filepath.Join(root, "a.sock")
+	sockB := filepath.Join(root, "b.sock")
+	hold := make(chan struct{})
+	defer close(hold)
+	startStub := func(path string) {
+		ln, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					_, _ = conn.Write([]byte("OK\n"))
+					<-hold
+				}(c)
+			}
+		}()
+	}
+	startStub(sockA)
+	startStub(sockB)
+
+	lnA, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnA.Close()
+	lnB, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnB.Close()
+
+	// Combined global=2, perIP=1 shared across both listeners.
+	admission := newMXProxyAdmission(2, 1)
+	go func() { _ = serveMXProxyWithAdmission(lnA, sockA, admission, 5*time.Second) }()
+	go func() { _ = serveMXProxyWithAdmission(lnB, sockB, admission, 5*time.Second) }()
+
+	dialFrom := func(localIP net.IP, target string) (net.Conn, bool) {
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: localIP}, Timeout: time.Second}
+		c, err := d.Dial("tcp", target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		buf := make([]byte, 3)
+		n, err := io.ReadFull(c, buf)
+		if err != nil || string(buf[:n]) != "OK\n" {
+			_ = c.Close()
+			return nil, false
+		}
+		return c, true
+	}
+
+	// Peer 127.0.0.2 takes 1 slot on primary -> must be refused on feedback (perIP=1 combined).
+	c1, ok := dialFrom(net.IPv4(127, 0, 0, 2), lnA.Addr().String())
+	if !ok {
+		t.Fatal("first connection from peer 1 on primary listener rejected")
+	}
+	defer c1.Close()
+	if cDup, ok := dialFrom(net.IPv4(127, 0, 0, 2), lnB.Addr().String()); ok {
+		_ = cDup.Close()
+		t.Fatal("same peer bypassed combined per-IP cap across second listener")
+	}
+
+	// Peer 127.0.0.3 takes the 2nd global slot on feedback -> peer 127.0.0.4 must be refused on primary (global=2 combined).
+	c2, ok := dialFrom(net.IPv4(127, 0, 0, 3), lnB.Addr().String())
+	if !ok {
+		t.Fatal("second global connection from peer 2 on feedback listener rejected")
+	}
+	defer c2.Close()
+	if cOver, ok := dialFrom(net.IPv4(127, 0, 0, 4), lnA.Addr().String()); ok {
+		_ = cOver.Close()
+		t.Fatal("third global connection bypassed combined global cap across listeners")
+	}
+}

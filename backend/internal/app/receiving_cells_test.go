@@ -573,31 +573,76 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Finding 1: mixed mailbox + feedback transactions in EITHER RCPT order, with valid,
-	// invalid, and oversized feedback, are rejected cleanly with zero mailbox/archive
-	// mutations and zero feedback-ledger mutations on both listeners.
+	// Mixed mailbox + feedback transactions in EITHER RCPT order, with valid, invalid,
+	// and oversized feedback, are rejected at RCPT with 5xx before DATA on both
+	// listeners: zero committed mailbox deliveries and zero feedback-ledger mutations.
+	// On the feedback listener (either order) and mailbox listener (feedback-first),
+	// zero ingress deliveries are staged at all; on mailbox-first order on the mailbox
+	// listener, the first valid mailbox RCPT creates only a bounded staged Bind
+	// reservation (zero accepted/committed body bytes, later discarded by the normal
+	// staged-reservation expiry sweep) before the feedback RCPT is rejected with 550.
 	mixedID := strings.Repeat("d", 48)
 	recordFeedbackFixture(t, a.r.state, a.created[0].ID, receivingOrgA, mixedID, "mixed@external.test")
 	validMixed := feedback.sign(mixedID, state.SESComplaint, "mixed@external.test", "Valid mixed report")
 	invalidMixed := bytes.Replace(validMixed, []byte("Valid mixed report"), []byte("Forged mixed report"), 1)
 	oversizedMixed := feedback.sign(mixedID, state.SESComplaint, "mixed@external.test", strings.Repeat("fixture\r\n", directfeedback.MaxReport/8))
 	mixedPayloads := map[string][]byte{"valid": validMixed, "invalid": invalidMixed, "oversized": oversizedMixed}
-	mixedOrders := [][]string{
-		{a.masked, "fbl@" + testFeedbackDomain},
-		{"fbl@" + testFeedbackDomain, a.masked},
-	}
-	for listenerName, client := range map[string]*smtp.Client{"mailbox": mbSMTP, "feedback": fbSMTP} {
-		for _, order := range mixedOrders {
-			for payloadName, payload := range mixedPayloads {
-				err := sendFeedbackSMTP(client, payload, order...)
-				if !errors.As(err, &rejection) || rejection.Code < 500 {
-					t.Fatalf("mixed transaction (%s listener, %v, %s) not rejected with 5xx: %v", listenerName, order, payloadName, err)
-				}
-				if err := client.Reset(); err != nil {
-					t.Fatalf("reset after mixed rejection (%s, %v, %s): %v", listenerName, order, payloadName, err)
-				}
+	snapshotIngress := func(c *cellHost) (total int, nonStaged int) {
+		list, err := c.r.holding.List(context.Background(), "", 0, 100)
+		if err != nil {
+			t.Fatalf("list ingress deliveries: %v", err)
+		}
+		for _, item := range list {
+			if item.State != "staged" {
+				nonStaged++
 			}
 		}
+		return len(list), nonStaged
+	}
+	beforeTotalA, beforeNonStagedA := snapshotIngress(a)
+	beforeTotalB, beforeNonStagedB := snapshotIngress(b)
+	for _, tc := range []struct {
+		listener string
+		client   *smtp.Client
+		order    []string
+	}{
+		{"feedback", fbSMTP, []string{a.masked, "fbl@" + testFeedbackDomain}},
+		{"feedback", fbSMTP, []string{"fbl@" + testFeedbackDomain, a.masked}},
+		{"mailbox", mbSMTP, []string{"fbl@" + testFeedbackDomain, a.masked}},
+	} {
+		for payloadName, payload := range mixedPayloads {
+			err := sendFeedbackSMTP(tc.client, payload, tc.order...)
+			if !errors.As(err, &rejection) || rejection.Code < 500 {
+				t.Fatalf("mixed transaction (%s listener, %v, %s) not rejected with 5xx: %v", tc.listener, tc.order, payloadName, err)
+			}
+			if err := tc.client.Reset(); err != nil {
+				t.Fatalf("reset after mixed rejection (%s, %v, %s): %v", tc.listener, tc.order, payloadName, err)
+			}
+		}
+	}
+	if afterTotalA, _ := snapshotIngress(a); afterTotalA != beforeTotalA {
+		t.Fatalf("feedback-listener / feedback-first mixed attempts staged ingress rows on cell A: before=%d after=%d", beforeTotalA, afterTotalA)
+	}
+	if afterTotalB, _ := snapshotIngress(b); afterTotalB != beforeTotalB {
+		t.Fatalf("feedback-listener / feedback-first mixed attempts staged ingress rows on cell B: before=%d after=%d", beforeTotalB, afterTotalB)
+	}
+	for payloadName, payload := range mixedPayloads {
+		err := sendFeedbackSMTP(mbSMTP, payload, a.masked, "fbl@"+testFeedbackDomain)
+		if !errors.As(err, &rejection) || rejection.Code < 500 {
+			t.Fatalf("mixed transaction (mailbox listener, mailbox-first, %s) not rejected with 5xx: %v", payloadName, err)
+		}
+		if err := mbSMTP.Reset(); err != nil {
+			t.Fatalf("reset after mixed rejection (mailbox, mailbox-first, %s): %v", payloadName, err)
+		}
+	}
+	if _, afterNonStagedA := snapshotIngress(a); afterNonStagedA != beforeNonStagedA {
+		t.Fatalf("mailbox-first mixed attempts committed ingress deliveries on cell A: before=%d after=%d", beforeNonStagedA, afterNonStagedA)
+	}
+	if _, afterNonStagedB := snapshotIngress(b); afterNonStagedB != beforeNonStagedB {
+		t.Fatalf("mailbox-first mixed attempts committed ingress deliveries on cell B: before=%d after=%d", beforeNonStagedB, afterNonStagedB)
+	}
+	if held, err := a.r.holding.HeldBytesByMailbox(context.Background()); err != nil || len(held) != 0 {
+		t.Fatalf("mixed transactions admitted body bytes into holding store: %v, %v", held, err)
 	}
 	if got, err := a.r.state.Suppressions(context.Background(), a.created[0].ID, time.Now().Unix()); err != nil || len(got) != 0 {
 		t.Fatalf("mixed transactions mutated feedback ledger: %v, %v", got, err)

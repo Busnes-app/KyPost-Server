@@ -649,8 +649,13 @@ the HTTPS endpoint with the same report authentication and size bounds.
 
 Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**
 container limit. The profile allows 64 simultaneous TCP sessions including before
-`MAIL`, and eight per IPv4 address or IPv6 /64 by default. Explicit limits below
-64/8 sessions or 6,000/600 transactions per minute (global/peer) are refused. A
+`MAIL`, and eight per IPv4 address or IPv6 /64 by default (shared across both
+the primary mailbox listener and the optional `--feedback` listener in one proxy
+admission gate, with Maddy's concurrency and rate limits partitioned across the
+two listeners — 48/6 sessions and 5,400/540 tx/min for mailbox, 16/2 sessions and
+600/60 tx/min for feedback by default — so their sum stays within the single
+qualified host budget). Explicit limits below 64/8 sessions or 6,000/600
+transactions per minute (global/peer) are refused. A
 peer can never be configured for more than half the TCP sessions. Excess TCP
 connections close without an SMTP acceptance; senders retry. The TCP cap is not
 tenant-aware before `RCPT`. The receiving buffer caps each org's staged records
