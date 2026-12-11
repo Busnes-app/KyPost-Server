@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1078,20 +1079,29 @@ func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
 // SHA-256 CSP + no-store + no-referrer + fragment clearing even during a DB outage, and
 // /.well-known/assetlinks.json returns 404 when unset and 200 JSON (no redirects) when set.
 func TestNativeRoutesHostedOnlyAndFallbackPages(t *testing.T) {
-	// Single-tenant server: all native routes return 404.
+	// Single-tenant server: all native routes return 404 whether assetlinks is unset or validly configured.
 	singleSrv, _ := setupSSOTestServer(t)
-	for _, tc := range []struct{ method, path string }{
-		{http.MethodPost, "/api/auth/native/oidc/start"},
-		{http.MethodPost, "/api/auth/native/oidc/exchange"},
-		{http.MethodGet, nativeCallbackPath},
-		{http.MethodGet, "/.well-known/assetlinks.json"},
+	for _, tcLinks := range []struct {
+		name string
+		raw  string
+	}{
+		{"unset", ""},
+		{"valid_assetlinks", nativeTestAssetLinks},
 	} {
-		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		singleSrv.routes().ServeHTTP(rec, req)
-		if rec.Code != http.StatusNotFound {
-			t.Errorf("single-tenant %s %s = %d, want 404", tc.method, tc.path, rec.Code)
+		singleSrv.androidAssetLinks = tcLinks.raw
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodPost, "/api/auth/native/oidc/start"},
+			{http.MethodPost, "/api/auth/native/oidc/exchange"},
+			{http.MethodGet, nativeCallbackPath},
+			{http.MethodGet, "/.well-known/assetlinks.json"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			singleSrv.routes().ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("single-tenant (%s) %s %s = %d, want 404", tcLinks.name, tc.method, tc.path, rec.Code)
+			}
 		}
 	}
 
@@ -1432,5 +1442,179 @@ func TestNativeExchangePrunesExpiredSSODevicesAtLimit(t *testing.T) {
 	_, ovRec := nativeStartAndExchange(t, srv, idp, makeClaims("sid-prune-overflow"), testKeyringPK(t), "198.51.100.83:1234")
 	if ovRec.Code != http.StatusConflict || nativeErrorCode(ovRec) != "device_limit_reached" {
 		t.Fatalf("all-live overflow exchange = %d %s, want 409 device_limit_reached", ovRec.Code, ovRec.Body.String())
+	}
+}
+
+// TestNativeDeviceAuthSSOStorageFaultReturns503 verifies that corrupt, unreadable, or
+// missing SSO settings storage returns 503 (never 401 device_revoked), while a valid
+// configuration that explicitly disables or rotates SSO still emits 401 device_revoked.
+func TestNativeDeviceAuthSSOStorageFaultReturns503(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), pk, "198.51.100.90:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", rec.Code, rec.Body)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("baseline bootstrap: %d %s", r.Code, r.Body)
+	}
+
+	ssoPath := filepath.Join(srv.configDir, "sso.json")
+	origData, err := os.ReadFile(ssoPath)
+	if err != nil {
+		t.Fatalf("read original sso.json: %v", err)
+	}
+	restoreSSO := func() {
+		t.Helper()
+		_ = os.RemoveAll(ssoPath)
+		if err := os.WriteFile(ssoPath, origData, 0o600); err != nil {
+			t.Fatalf("restore sso.json: %v", err)
+		}
+	}
+
+	assert503BothRoutes := func(label string) {
+		t.Helper()
+		for _, path := range []string{"/api/pgp/bootstrap", "/api/contacts/sync"} {
+			r := nativeDeviceRequest(srv, http.MethodGet, path, ex.DeviceID, ex.DeviceSecret, nil)
+			if r.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s on %s = %d %s, want 503 (never 401)", label, path, r.Code, r.Body)
+			}
+		}
+	}
+
+	// Corrupt JSON.
+	if err := os.WriteFile(ssoPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assert503BothRoutes("corrupt sso.json")
+
+	// JSON null literal must not decode as disabled defaults.
+	if err := os.WriteFile(ssoPath, []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assert503BothRoutes("null sso.json")
+
+	// Missing sso.json.
+	if err := os.Remove(ssoPath); err != nil {
+		t.Fatal(err)
+	}
+	assert503BothRoutes("missing sso.json")
+
+	// Unreadable sso.json (directory at path fails Read unconditionally, plus 0000 mode).
+	if err := os.Mkdir(ssoPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	assert503BothRoutes("unreadable dir sso.json")
+
+	restoreSSO()
+	if err := os.Chmod(ssoPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ssoPath, 0o600) })
+	if os.Geteuid() != 0 {
+		assert503BothRoutes("chmod 0000 sso.json")
+	}
+
+	// Restoring valid SSO config resumes 200 OK.
+	if err := os.Chmod(ssoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("after restore bootstrap: %d %s", r.Code, r.Body)
+	}
+
+	// Nil ssoStore fails closed with 503, never 401 device_revoked.
+	savedStore := srv.ssoStore
+	srv.ssoStore = nil
+	assert503BothRoutes("nil ssoStore")
+	srv.ssoStore = savedStore
+
+	// Valid config that explicitly disables SSO still produces 401 device_revoked.
+	if err := srv.ssoStore.Save(sso.SSOSettings{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	rDis := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
+	if rDis.Code != http.StatusUnauthorized || nativeErrorCode(rDis) != "device_revoked" {
+		t.Fatalf("explicitly disabled SSO = %d %s, want 401 device_revoked", rDis.Code, rDis.Body)
+	}
+}
+
+// TestNativeDeviceLiveRowPlusTombstoneFaultRecovery verifies that when a revocation
+// tombstone exists alongside a surviving live row (crash or delete failure between
+// tombstone write and live-row delete), authentication rejects the credential with
+// 401 device_revoked while keeping wrong secrets generic 401 and unaffected devices live.
+func TestNativeDeviceLiveRowPlusTombstoneFaultRecovery(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	c1 := hostedClaims(true)
+	c1["sid"] = "sid-tomb-1"
+	dev1, r1 := nativeStartAndExchange(t, srv, idp, c1, pk, "198.51.100.91:1")
+	if r1.Code != http.StatusOK {
+		t.Fatalf("dev1 exchange: %d %s", r1.Code, r1.Body)
+	}
+	c2 := hostedClaims(true)
+	c2["sid"] = "sid-tomb-2"
+	dev2, r2 := nativeStartAndExchange(t, srv, idp, c2, pk, "198.51.100.91:1")
+	if r2.Code != http.StatusOK {
+		t.Fatalf("dev2 exchange: %d %s", r2.Code, r2.Body)
+	}
+
+	// Simulate crash/delete failure: write tombstone for dev1 without deleting its live row.
+	uStore, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveDev1, ok, err := uStore.GetNativeDeviceStrict(dev1.DeviceID)
+	if err != nil || !ok {
+		t.Fatalf("GetNativeDeviceStrict(dev1): ok=%v err=%v", ok, err)
+	}
+	if err := srv.recordRevokedNativeDevice(context.Background(), liveDev1); err != nil {
+		t.Fatalf("recordRevokedNativeDevice: %v", err)
+	}
+	if _, stillLive, err := uStore.GetNativeDeviceStrict(dev1.DeviceID); err != nil || !stillLive {
+		t.Fatalf("expected live row to remain for fault simulation: ok=%v err=%v", stillLive, err)
+	}
+
+	// Both withMailAuth and withDeviceAuth must reject dev1 with 401 device_revoked and cancel strikes.
+	for range deviceMaxFailures + 2 {
+		r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev1.DeviceID, dev1.DeviceSecret, nil)
+		if r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+			t.Fatalf("live-row+tombstone mail route = %d %s, want 401 device_revoked", r.Code, r.Body)
+		}
+	}
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/contacts/sync", dev1.DeviceID, dev1.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+		t.Fatalf("live-row+tombstone device route = %d %s, want 401 device_revoked", r.Code, r.Body)
+	}
+
+	// Wrong secret on live-row+tombstone stays generic 401 (no device_revoked oracle).
+	wrongRec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev1.DeviceID, "wrong-secret", nil)
+	if wrongRec.Code != http.StatusUnauthorized || nativeErrorCode(wrongRec) == "device_revoked" {
+		t.Fatalf("wrong secret leaked oracle: %d %s", wrongRec.Code, wrongRec.Body)
+	}
+
+	// Sibling live device without a tombstone remains usable.
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev2.DeviceID, dev2.DeviceSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("unaffected live dev2 = %d %s, want 200", r.Code, r.Body)
+	}
+
+	// Root tombstone-store outage fails closed with 503 (never admits or falsely wipes).
+	closedFlowStore, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closedFlowStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	origShared, origGlobal := srv.shared, srv.globalStore
+	srv.shared = closedFlowStore
+	srv.globalStore = closedFlowStore
+	faultRec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", dev2.DeviceID, dev2.DeviceSecret, nil)
+	srv.shared, srv.globalStore = origShared, origGlobal
+	if faultRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("tombstone store outage = %d %s, want 503", faultRec.Code, faultRec.Body)
 	}
 }

@@ -171,6 +171,17 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if !okSecret {
 		return "", state.NativeDevice{}, 0, false, 0
 	}
+	// Reject a live native SSO device if a matching revocation tombstone already exists
+	// (crash or delete failure between writing the tombstone and removing the live row).
+	if dev.SSOIssuer != "" {
+		if s.nativeFlowStore() == nil {
+			s.deviceLockout.cancelAttempt(strike)
+			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+		}
+		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike); revRetry != 0 {
+			return "", state.NativeDevice{}, 0, false, revRetry
+		}
+	}
 	// Deactivation must revoke device access immediately, exactly as
 	// currentUser enforces it on the session path — not only once the device
 	// secret is separately purged.
@@ -229,9 +240,13 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if dev.SSOIssuer != "" {
 		if s.ssoStore == nil {
 			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
-		settings := s.ssoStore.Load()
+		settings, err := s.ssoStore.LoadStrict(r.Context())
+		if err != nil {
+			s.deviceLockout.cancelAttempt(strike)
+			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+		}
 		if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" ||
 			dev.SSOIssuer != settings.IssuerURL || dev.SSOClientID != settings.ClientID ||
 			u.SSOLinkRevoked() || (dev.SSOSubject != "" && u.SSOSub != dev.SSOSubject) {

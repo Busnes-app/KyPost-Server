@@ -10,6 +10,7 @@
 package sso
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -113,6 +114,32 @@ func NewStoreWithState(configDir, stateDir string) *Store {
 func (s *Store) Load() SSOSettings {
 	s.loads.Add(1)
 	return s.loadUnlocked()
+}
+
+// LoadStrict reads and parses SSO settings without falling back to defaults.
+// Read, missing-document, malformed JSON, non-object JSON, and disallowed-issuer
+// errors are returned so callers that emit revocation signals fail closed (503)
+// rather than treating a storage fault as disabled SSO.
+func (s *Store) LoadStrict(ctx context.Context) (SSOSettings, error) {
+	s.loads.Add(1)
+	data, err := vol.OpenDocument(s.path).ReadContext(ctx)
+	if err != nil {
+		return SSOSettings{}, err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return SSOSettings{}, errors.New("sso settings: expected JSON object")
+	}
+	var cfg SSOSettings
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return SSOSettings{}, err
+	}
+	if cfg.Enabled && config.MultiTenantBuild {
+		if err := config.CheckBuildIssuer(cfg.IssuerURL); err != nil {
+			return SSOSettings{}, err
+		}
+	}
+	return cfg, nil
 }
 
 func (s *Store) loadUnlocked() SSOSettings {

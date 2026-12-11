@@ -178,7 +178,7 @@ func (s *Server) nativeAppLinksReady() bool {
 }
 
 func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
-	if !config.IsValidAndroidAssetLinks(s.androidAssetLinks) {
+	if !s.nativeAppLinksReady() {
 		http.NotFound(w, r)
 		return
 	}
