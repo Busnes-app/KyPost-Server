@@ -242,9 +242,9 @@ Pressing Mark as Spam on a **single message** opens a small dialog:
   `sender` is set (on by default there). Hidden when `sender` is empty (unauthenticated `From` may be
   spoofed) and hidden on shared mailboxes (until per-member folder overlays exist).
 - **Also report domain provenance to `<provider>`** (§4, added in **P4**). Off by default. Shown only when
-  the stamp verifies, `ip_source != 'none'`, the sender is outside Krotri, the org meets paid+aged
-  eligibility, and the single-flight preflight endpoint (`POST /api/mail/spam-reports/destination`, §2)
-  resolves a valid abuse destination.
+  the stamp verifies with a non-empty authenticated `sender`, `ip_source != 'none'`, the sender is outside
+  Krotri, the org meets paid+aged eligibility, and the single-flight preflight endpoint (`POST
+  /api/mail/spam-reports/destination`, §2) resolves a valid abuse destination.
   - **Explicit correlation disclosure:** *"KyPost removes your address, the sender's local part, the subject,
     the body, and raw headers, sending only the sender's domain, sending IP, and arrival hour. A sender who
     used a unique subdomain, dedicated IP, or unique send time for you may still be able to tell you reported
@@ -349,7 +349,8 @@ effects run outside that transaction, with explicit durable input/fence contract
      1. Parse bounded JSON (≤16 KiB) and run preliminary read-only verification of the Ed25519 receipt
         signature, `key.state IN ('active', 'verify_only')`, per-key `[activated_at - 5m, last_signed_t +
         5m]` and global DB-time window, `cid == messageRef.copy_id`, caller authorization, paid+aged org
-        eligibility, `ip_source != 'none'`, generation state across `(spam_report_cancel_fences,
+        eligibility, non-empty authenticated `receipt.sender`, outside-Krotri origin (`did == ""`),
+        `ip_source != 'none'`, generation state across `(spam_report_cancel_fences,
         spam_report_intents)` for `(cell_id, actor_account_id, nonce)`, and daily caps:
         - **Generation check:** Let `cur` be `fenced_generation` (if a pre-intent fence exists),
           `intent_generation` (if an intent exists), or `0` (if neither exists).
@@ -381,7 +382,8 @@ effects run outside that transaction, with explicit durable input/fence contract
         here with zero network traffic; on a new submit or deliberate reactivation (`POST
         /api/mail/spam-reports` with `reportOutside = true`), if the receipt and `expected_generation` are
         valid and authorized but the preliminary read-only check sees 50 reports/day reached, 10 outside
-        ARFs/day reached, `ip_source = 'none'`, or paid+aged org ineligibility, skip RDAP/ASN with **zero**
+        ARFs/day reached, empty `receipt.sender` (unauthenticated mail), Krotri-originated mail (`did != ""`),
+        `ip_source = 'none'`, or paid+aged org ineligibility, skip RDAP/ASN with **zero**
         network traffic and proceed directly into Transaction 1 so the authoritative transactional mapping
         below decides the exact outcome (either move-only on 50/day, or local effects + Move to Junk with
         `arf_state = 'not_sent'` / `'rate_limited'`).
@@ -546,9 +548,10 @@ effects run outside that transaction, with explicit durable input/fence contract
            'unknown')`):** leave `arf_state` untouched with zero ARF meter debits, zero DB lease row, and
            zero second SMTP attempt (an outside ARF is strictly at-most-once per `(cell_id, actor_account_id,
            nonce)` across all generations).
-        1. **Paid/aged org ineligible or `ip_source = 'none'` (from Transaction 1's authoritative snapshot):**
-           commit local effects + Move to Junk normally with **`arf_state = 'not_sent'`** (`arf_reason =
-           'ineligible'`), zero ARF meter debits, zero DB lease row.
+        1. **Paid/aged org ineligible, empty `receipt.sender` (unauthenticated sender), Krotri-originated
+           (`did != ""`), or `ip_source = 'none'` (from Transaction 1's authoritative check):** commit local
+           effects + Move to Junk normally with **`arf_state = 'not_sent'`** (`arf_reason = 'ineligible'`),
+           zero ARF meter debits, zero DB lease row.
         2. **Resolver skipped before Transaction 1 (`resolver_skipped_reason != none` — e.g., preliminary
            10-outside-ARF/day cap, or a preliminary 50-report/day / eligibility snapshot that changed before
            Transaction 1 committed, without an authoritative ineligibility or 50/day rollback):** commit local
@@ -1247,7 +1250,10 @@ None of these can be done by agents.
     intact (deleting the sample/evidence only when B also cancels). Two actors in one org reporting distinct
     deliveries (`cid-A` vs `cid-B`), even with **byte-identical MIME**, return `sample_state =
     'org_slot_full'` for `cid-B` without ever attaching `cid-B` to `cid-A`'s sample.
-  - Unauthenticated sender gets Junk only: no authenticated-sender Junk entry, no sample, and no evidence row.
+  - Unauthenticated sender (`receipt.sender == ""`) gets Junk only: no authenticated-sender Junk entry, no
+    sample, no evidence row, no outside ARF (preflight hides the checkbox with zero RDAP traffic; direct
+    `reportOutside = true` submits commit Move to Junk only with `arf_state = 'not_sent'`, `arf_reason =
+    'ineligible'`, zero RDAP traffic, and zero ARF meter debits).
   - Spoofed unauthenticated `From` matching a junked authenticated sender is NOT matched by the
     authenticated-sender Junk store.
   - Reference counting & direct delete (personal mailbox): two reports on one sender survive one `Not Spam`;
@@ -1287,11 +1293,13 @@ None of these can be done by agents.
     Case A (first-use) and Case B (overflow during deliberate reactivation of a canceled intent), both
     mailbox-lock serializations, and both personal and report-authorized shared mailboxes, pausing the
     overflow request between Transaction 1 rollback and its Move to Junk while **Not Spam** runs — asserting
-    (a) **Not Spam** wins under both serializations (via `cancel_fence_generation` when reversal runs first,
-    or via pending reversal moving back to Inbox when overflow runs first), (b) actor-scoped fences preserve
-    another report-authorized shared-mailbox member's active Junk link, and (c) no PostgreSQL lock is held
-    while acquiring the mailbox write lock and the mailbox write lock is released before the PostgreSQL
-    completion CAS.
+    for every row across both lock serializations: (a) on personal mailboxes or shared mailboxes with zero
+    other active Junk links, **Not Spam** wins and the message ends in Inbox (via `cancel_fence_generation`
+    when reversal runs first, or via pending reversal moving back to Inbox when overflow runs first); (b) on
+    shared mailboxes where Actor B holds an active Junk link, Actor A's cancellation wins for Actor A only
+    while Actor B's active link remains intact and the shared copy stays in Junk; and (c) no PostgreSQL lock
+    is held while acquiring the mailbox write lock and the mailbox write lock is released before the
+    PostgreSQL completion CAS.
   - Pre-intent cancellation fence test (`TestSpamReportPreIntentCancellationWins`): pause a `POST
     /api/mail/spam-reports` request during a cache-miss RDAP/ASN lookup before Transaction 1 begins, submit
     **Not Spam** for the same `(cell_id, actor_account_id, nonce)`, and verify: (a) **Not Spam** persists an
