@@ -55,7 +55,7 @@ func startReplica(ctx context.Context, d runDeps, role string) (id string, relea
 	if _, err = cryptutil.LoadOrCreateKey(totp); err == nil {
 		var keys map[string]string
 		if table {
-			keys = provisionedKeys(config.SecretDir())
+			keys = replicaSignerFiles(config.SecretDir())
 		}
 		err = replica.CheckConfig(ctx, d.store, totp, keys)
 	}
@@ -217,7 +217,10 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) error {
 	}
 	var keys map[string]string
 	if table {
-		keys = provisionedKeys(config.SecretDir())
+		keys = replicaSignerFiles(config.SecretDir())
+	}
+	if _, err := tenancy.LoadFeedbackSigner(config.SecretDir()); err != nil {
+		return err
 	}
 	changed, err := replica.Accept(ctx, st, config.SecretFile("TOTP_SECRET_KEY_FILE", "totp-secret.key"), keys)
 	if err != nil {
@@ -256,4 +259,12 @@ func checkpointSQLite(logger *logging.Logger, roots ...string) {
 			return nil
 		})
 	}
+}
+
+func replicaSignerFiles(secretDir string) map[string]string {
+	keys := provisionedKeys(secretDir)
+	if strings.TrimSpace(os.Getenv(tenancy.FeedbackDKIMSelectorEnv)) != "" {
+		keys[tenancy.FeedbackDKIMKeyFile] = filepath.Join(secretDir, tenancy.FeedbackDKIMKeyFile)
+	}
+	return keys
 }

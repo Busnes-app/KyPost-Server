@@ -599,12 +599,96 @@ hosted build on the replicas; public release images refuse multi mode:
   Run two MX hosts per cell, at equal MX preference
   ([per-cell design](superpowers/specs/2026-11-28-receiving-worker-cells-design.md)).
 
+### Receiving receipts
+
+Native receiving removes inbound `X-KyPost-Receipt` headers and their folded lines, then prepares one signed receipt for each bound mailbox. A receipt records the frozen recipient and address generation, authenticated sender and available DKIM/SPF evidence, the pre-stamp MIME digest and length, and a fresh nonce. Multiple aliases delivered to one mailbox share the copy and use the first frozen address in stored order. For SMTP, the IP comes from local Maddy or the enrolled MX gateway. Cloudflare pickup supplies no SMTP IP. A source cell and delivery ID require a valid DKIM signature covering the unique delivery-ID header from a configured cell's feedback domain.
+
+Single-container receiving keeps its seed in `STATE_DIR/receiving/receipt-signer/local.key` (directory mode `0700`, file mode `0600`). Local verification uses the public key derived from the current seed, with a window of 30 days past to 5 minutes future. Keep the seed to maintain verification across restarts. To invalidate that key, stop the processes that sign or verify receipts, remove `local.key`, then restart. The next stamp creates a new seed, and old receipts cease to verify.
+
+Hosted receiving uses the `0700` `kypost_receipt_signer` volume, mounted at `/kypost/receipt-signer` by the two unprivileged receiving containers. The API, scanners and MX hosts have no mount or signer credential. Keep the hosted signer volume outside application backup collection to preserve retirement of deleted private material.
+
+For the hosted Compose profile, configure `KY_CELLS` with the receiving cell's region. Set `KYPOST_DATABASE_URL` to the ordinary application role and `KYPOST_RECEIPT_SIGNER_DATABASE_URL` to the signer role in the protected Compose environment. Start the database with `docker compose up -d --wait postgres` using the hosted Compose file chain. The following SQL assumes the Compose database name `kypost`. Run it as the PostgreSQL administrator and set both passwords with `psql`'s `\password` command.
+
+```sql
+CREATE ROLE kypost_app LOGIN NOSUPERUSER NOCREATEROLE;
+CREATE ROLE kypost_receipt_signer LOGIN NOSUPERUSER NOCREATEROLE;
+GRANT CONNECT, CREATE ON DATABASE kypost TO kypost_app, kypost_receipt_signer;
+```
+
+On an existing cell, transfer ownership of the application catalog and stores to the ordinary role before changing its credentials. Leave the database administrator and the receipt schema with their separate roles.
+
+Initialize the protected schema and publish the first key from a one-shot receiving container.
+
+```sh
+docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server receiving-a \
+  receiving receipt-keys init --confirm kypost_app
+docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server receiving-a \
+  receiving receipt-keys rotate --confirm
+```
+
+The API checks the login and grants at startup. Connect directly as `kypost_app`. For an existing preview installation of receipt signing, stop the old receiving processes and repeat `init --confirm kypost_app` with the updated image before starting receiving again. This adds the seed-destruction marker and preserves existing keys.
+
+Receiving requires an active key whose seed matches the database's public key. To rotate later, run the same `rotate --confirm` command. The receiving processes acknowledge the target at most every 10 seconds during normal operation. An offline instance's lease expires after 45 seconds. Once all live instances acknowledge, maintenance commits the former key's verification cutoff and retains the public key for verification for 30 days and 5 minutes from that transition. It then deletes the former seed, syncs the directory and records destruction in PostgreSQL. If a maintenance tick logs `receipt signer seed destruction pending`, check the signer volume and database. Later ticks retry the cleanup automatically.
+
+To invalidate a key, run `receiving receipt-keys revoke --confirm <kid>` from the same receiving container. Revocation waits for existing verification transactions and takes effect at commit. Revoking the current signing key suspends new receipt signing until an operator activates another key. Repeat an interrupted rotation to resume a published candidate.
+
+### Hosted per-cell feedback
+
+Follow [hosted per-cell enrollment](DIRECT_DELIVERY.md#hosted-per-cell-enrollment)
+to set the sending key and selector. Configure the same selector and exact
+`KYPOST_DIRECT_REPORTERS` rules on each receiving replica. The MX host fetches
+only its own feedback domain over the existing pinned TLS connection when
+generating the Maddy profile. Upgrade the replica and the MX helper, then refresh
+the profile before publishing that domain's MX records.
+
+Feedback intake runs on a **dedicated Maddy SMTP listener** (`mx-feedback-smtp.sock`)
+separate from the 25 MiB mailbox listener (`mx-smtp.sock`), with `max_message_size 320K`,
+`max_header_size 32K` and `buffer ram`. Publish it on its own bind address using
+`docker compose -f docker-compose.mx.yml -f docker-compose.mx-feedback.yml up -d` with
+`KYPOST_FEEDBACK_SMTP_BIND` (and optional `KYPOST_FEEDBACK_SMTP_PORT`, default `25`), which
+sets `KYPOST_RECEIVING_FEEDBACK_LISTEN=0.0.0.0:2526` and runs `receiving mx-proxy --feedback`.
+Point `<code>.fb.krotrimail.com` MX records only at that cell's feedback listener address.
+The mailbox listener routes only customer/relay domains and refuses feedback domains at `RCPT`;
+the feedback listener routes only the cell's feedback domain and refuses mailbox domains at
+`RCPT`. Helper and replica checks also refuse any mixed mailbox and feedback recipient list
+before reading message bytes.
+
+SMTP accepts `fbl@<code>.fb.krotrimail.com` for ARF and
+`b+<48-lowercase-hex>@<code>.fb.krotrimail.com` for DSN. The signed report
+determines its kind, and every accepted bounce address must match its returned
+delivery ID. A report addressed to both routes is processed once. The feedback namespace is reserved.
+Foreign feedback domains and unknown local parts get a permanent RCPT refusal
+without mailbox lookup or a request to another cell. Reports go directly to the
+feedback ledger and never enter the mailbox spool or scanner.
+
+Reports are capped at 256 KiB (`directfeedback.MaxReport`), and the dedicated
+feedback listener stops Maddy RAM buffering at 320 KiB (instead of 25 MiB).
+Declared `MAIL FROM ... SIZE` or `BDAT` transfers above 320 KiB get an immediate
+`552 5.3.4 Max message size exceeded` without buffering; headers above 32 KiB get
+`552 5.3.4 Maximum header size exceeded`; reports between 256 KiB + 1 byte and
+320 KiB (including omitted or understated `SIZE`) get `552 5.3.4 "Feedback report
+exceeds 256 KiB"` from `receiving feedback`; omitted or understated `SIZE` `DATA`
+floods above 320 KiB stop buffering at 320 KiB and are permanently rejected (pinned
+Maddy 0.9.5 maps `go-smtp`'s `DATA` buffer size error to `554 5.0.0` on the wire
+while logging `SMTP error 552: Maximum message size exceeded`). Alert on Maddy
+`DATA error` entries carrying either `exit_code=15` with
+`smtp_msg="Feedback report exceeds 256 KiB"` or
+`SMTP error 552: Maximum message size exceeded`, and on replica/MX warnings with
+`task_id=direct-feedback` and `result=report_too_large`.
+Measure actual reports before revisiting the limit. Collectors can continue using
+the HTTPS endpoint with the same report authentication and size bounds.
+
 ### Hosted MX sizing
 
 Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**
 container limit. The profile allows 64 simultaneous TCP sessions including before
-`MAIL`, and eight per IPv4 address or IPv6 /64 by default. Explicit limits below
-64/8 sessions or 6,000/600 transactions per minute (global/peer) are refused. A
+`MAIL`, and eight per IPv4 address or IPv6 /64 by default (shared across both
+the primary mailbox listener and the optional `--feedback` listener in one proxy
+admission gate, with Maddy's concurrency and rate limits partitioned across the
+two listeners — 48/6 sessions and 5,400/540 tx/min for mailbox, 16/2 sessions and
+600/60 tx/min for feedback by default — so their sum stays within the single
+qualified host budget). Explicit limits below 64/8 sessions or 6,000/600
+transactions per minute (global/peer) are refused. A
 peer can never be configured for more than half the TCP sessions. Excess TCP
 connections close without an SMTP acceptance; senders retry. The TCP cap is not
 tenant-aware before `RCPT`. The receiving buffer caps each org's staged records

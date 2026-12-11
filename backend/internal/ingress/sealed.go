@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -61,6 +62,11 @@ var errNoOpener = errors.New("no org key opener installed; the sealed copy stays
 // AcceptSettling commits only the allowed copies. A nil copies map selects the
 // single-mode raw spool. The frozen snapshot must still match before dropping.
 func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope, verdict ScanVerdict, forwards ...ForwardJob) error {
+	return s.AcceptStamped(ctx, gateway, id, sender, raw, raw, copies, expected, drops, verdict, nil, forwards...)
+}
+
+// AcceptStamped commits delivery bytes and immutable per-copy receipt bindings together.
+func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, raw, clean []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope, verdict ScanVerdict, headers map[string]string, forwards ...ForwardJob) error {
 	localSeal := copies != nil && verdict == ScanClean && gateway == LocalSMTPGateway && s.orgOf == nil && len(forwards) != 0 && len(copies) == 1
 	if verdict > ScanSuspect || copies != nil && verdict != ScanUnknown && !localSeal {
 		return ErrConflict
@@ -133,15 +139,19 @@ func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, 
 		}
 		return tx.Commit()
 	}
+	err = saveCopyReceipts(ctx, tx, gateway, id, headers, bound, copies != nil)
+	if err != nil {
+		return err
+	}
 	if copies == nil {
-		size := int64(len(raw))
+		size := int64(len(clean))
 		if err := s.admitPayload(ctx, tx, size); err != nil {
 			return err
 		}
 		if err := s.admitOrgPayload(ctx, tx, gateway, id, size, nil); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", raw, digest, verdict, gateway, id); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET raw=?,digest=?,state='pending',scan_verdict=? WHERE gateway=? AND id=?", clean, digest, verdict, gateway, id); err != nil {
 			return err
 		}
 		if sender != "" && gateway == LocalSMTPGateway && s.orgOf == nil {
@@ -233,7 +243,20 @@ func (d Delivery) Size(m string) int64 {
 	if d.Copies != nil {
 		return CopySize(d.Copies[m])
 	}
-	return int64(len(d.Raw))
+	n := len(d.Raw)
+	if stamp := d.stamps[m]; stamp.header != "" {
+		n += 2 + len(stamp.header)
+	}
+	return int64(n)
+}
+
+// FitsMessage checks the on-disk representation against the appropriate
+// bound for an accepted gateway delivery, including receipt and seal overhead.
+func (d Delivery) FitsMessage(m string, limit int64) bool {
+	if d.stamps[m].id != "" {
+		limit = mailbox.StampedCopyLimit(limit)
+	}
+	return d.Size(m) <= limit
 }
 
 // CopySize is what a mailbox stores for c: an owner copy as it is, an org copy as the
@@ -266,23 +289,46 @@ func (d Delivery) payload(ctx context.Context, owner mailbox.Owner) (raw []byte,
 			return nil, false, err
 		}
 	}
-	hash := sha256.Sum256(raw)
-	if hex.EncodeToString(hash[:]) != d.Digest {
+	stamp := d.stamps[owner.Mailbox]
+	if stamp.id == "" {
+		hash := sha256.Sum256(raw)
+		if hex.EncodeToString(hash[:]) != d.Digest {
+			return nil, false, ErrConflict
+		}
+		return receipt.Strip(raw), false, nil
+	}
+	header, clean := stamp.header, raw
+	if d.Copies != nil {
+		line, rest, ok := bytes.Cut(raw, []byte("\r\n"))
+		if !ok {
+			return nil, false, ErrConflict
+		}
+		header, clean = string(line), rest
+	}
+	if !receipt.ContentMatches(header, stamp.id, clean) {
 		return nil, false, ErrConflict
+	}
+	if stamp.header != "" {
+		raw = receipt.Prepend(raw, stamp.header)
 	}
 	return raw, false, nil
 }
 
 // importInto stores owner's copy of d in store under receipt.
-func (d Delivery) importInto(ctx context.Context, store *mailbox.Store, receipt mailbox.Receipt) error {
+func (d Delivery) importInto(ctx context.Context, store *mailbox.Store, r mailbox.Receipt) error {
+	r.CopyID = d.stamps[store.Owner().Mailbox].id
+	// payload checks the raw legacy copy against this digest before
+	// stripping any inbound receipt header. A mailbox committed before that
+	// stripping was introduced may still hold the original digest.
+	r.CopyDigest = d.Digest
 	raw, presealed, err := d.payload(ctx, store.Owner())
 	if err != nil {
 		return err
 	}
 	if presealed {
-		_, err = store.ImportSealed(ctx, receipt, raw, d.Digest, d.Copies[store.Owner().Mailbox].Members)
+		_, err = store.ImportSealed(ctx, r, raw, d.Digest, d.Copies[store.Owner().Mailbox].Members)
 	} else {
-		_, err = store.Import(ctx, receipt, bytes.NewReader(raw))
+		_, err = store.Import(ctx, r, bytes.NewReader(raw))
 	}
 	return err
 }

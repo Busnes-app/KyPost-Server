@@ -430,15 +430,15 @@ func RestoreRead(ctx context.Context, db *sql.DB, epoch string) (bool, error) {
 // PostgreSQL also their schemas, "schemas"). "kept" is subject_orgs: opaque IDs that stop a
 // subject ever joining another org.
 var PurgeCoverage = map[string]string{
-	"ingress.delivery_orgs": "ingress",
-	"ingress.mail_blocks":   "ingress", "ingress.mail_block_days": "ingress",
+	"ingress.delivery_orgs": "ingress", "ingress.copy_receipts": "ingress",
+	"ingress.mail_blocks": "ingress", "ingress.mail_block_days": "ingress",
 	"ingress.org_block_requests": "ingress", "ingress.org_block_audit": "ingress",
 	"ingress.forward_destinations": "ingress", "ingress.forward_settings": "ingress", "ingress.forward_confirmation_admissions": "ingress",
 	"ingress.forward_audit": "ingress", "ingress.forward_jobs": "ingress", "ingress.forward_attempts": "ingress", "ingress.forward_arrivals": "ingress", "ingress.forward_receipts": "ingress", "ingress.forward_redirect_arrivals": "ingress", "ingress.forward_redirect_grants": "ingress",
 	"state.agent_tokens": "root-state", "state.scheduled_sends": "root-state", "state.send_ledger": "root-state",
 	"state.sessions": "root-state", "state.session_revocations": "root-state", "state.auth_challenges": "root-state",
 	"state.import_jobs": "root-state", "state.ses_messages": "root-state", "state.ses_events": "root-state",
-	"state.ses_suppressions": "root-state", "state.ses_pauses": "root-state", "state.direct_deliveries": "root-state",
+	"state.ses_suppressions": "root-state", "state.ses_pauses": "root-state", "state.direct_deliveries": "root-state", "state.ses_message_aliases": "root-state",
 	"state.calendar_sealed_sends": "root-state",
 	"state.processed":             "directories", "state.decisions": "directories", "state.notifications": "directories",
 	"state.native_devices": "directories", "state.pull_notifications": "directories", "state.deferrals": "directories",

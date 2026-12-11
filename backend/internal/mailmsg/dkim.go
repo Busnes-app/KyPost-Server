@@ -70,7 +70,7 @@ type DNSRecord struct {
 var dkimSelector = regexp.MustCompile(`^kypost-[0-9a-f]{8}$`)
 
 // Signed when present (RFC 6376 section 5.4.1). Bcc never reaches the wire.
-var dkimSignedHeaders = []string{"From", "To", "Cc", "Subject", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References", "MIME-Version", "Content-Type", "Content-Transfer-Encoding", "X-KyPost-Delivery-ID"}
+var dkimSignedHeaders = []string{"From", "To", "Cc", "Subject", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References", "MIME-Version", "Content-Type", "Content-Transfer-Encoding", "X-KyPost-Delivery-ID", "Feedback-ID"}
 
 // at is the stored form of a time: UTC, whole seconds, so re-sealing is stable.
 func at(t time.Time) time.Time { return t.UTC().Truncate(time.Second) }
@@ -246,19 +246,27 @@ func (k DKIMKey) sign(msg []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return signDKIM(k.Domain, k.Selector, key, msg)
+}
+
+func signDKIM(domain, selector string, key crypto.Signer, msg []byte) ([]byte, error) {
 	header, err := textproto.NewReader(bufio.NewReader(bytes.NewReader(msg))).ReadMIMEHeader()
 	if err != nil {
 		return nil, err
 	}
 	keys := []string{"From"} // one more From than present: oversigned
 	for _, name := range dkimSignedHeaders {
-		for range header.Values(name) {
+		values := header.Values(name)
+		if len(values) != 0 && (name == "X-KyPost-Delivery-ID" || name == "Feedback-ID") {
+			keys = append(keys, name) // inserting a duplicate must invalidate the signature
+		}
+		for range values {
 			keys = append(keys, name)
 		}
 	}
 	var out bytes.Buffer
 	err = dkim.Sign(&out, bytes.NewReader(msg), &dkim.SignOptions{
-		Domain: k.Domain, Selector: k.Selector, Signer: key, Hash: crypto.SHA256,
+		Domain: domain, Selector: selector, Signer: key, Hash: crypto.SHA256,
 		HeaderCanonicalization: dkim.CanonicalizationRelaxed, BodyCanonicalization: dkim.CanonicalizationRelaxed,
 		HeaderKeys: keys,
 	})

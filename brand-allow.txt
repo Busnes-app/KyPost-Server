@@ -23,6 +23,8 @@ frontend/src/settings/sections/KyCalendar.tsx:export function KyCalendar\(  # co
 frontend/src/pages/settings/MailPanel.tsx:\{ KyCalendar \}|<KyCalendar />  # component identifier
 backend/internal/api/kymessage_handlers.go:KyMessagePeer = suitepair\.Peer\{ID: "kymessage", Name: "KyMessages"  # suite peer name shown to administrators (Ky server)
 
+backend/internal/mailmsg/direct_feedback\.go:":kypost:krotri"\)$  # fixed hosted Feedback-ID protocol suffix
+
 # The self-hosted server and its repositories stay Ky.
 .*:KyPost-(Server|for-Android|for-Mac|for-Linux)\b  # repository names in release URLs and the admin update notice
 frontend/src/admin/sections/ApplicationRuntime.tsx:KyPost  # admin update notice names the server (in-flight PR #804-#806/#798, follow-up)

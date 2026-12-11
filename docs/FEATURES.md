@@ -15,7 +15,7 @@ The full feature list; [README.md](../README.md#features) has the summary.
 
 - Hosted outside sending unlocks for all org members after the first completed payment, ramps at 10 outside messages/hour and 50 outside recipients/day for seven days, then permits outside10/50 for Personal/Couple/Family or30/200 for Business, beneath unchanged overall20/100 or60/1,000 limits. Krotri destinations stay available until the overall ceiling. Mixed unpaid lists fail explicitly, keeping the web draft with a billing link. Hosted messages cap at100 recipients versus self-hosted500; full operator cell-wide outside capacity queues rather than drops mail, without consuming transport attempts. Staff metrics and80/100-percent warnings describe this cell aggregate, not a proven global provider-IP limit. Receiving and self-hosted sending do not depend on billing. [Contract](superpowers/specs/2026-11-20-tenancy-design.md#payment-gated-external-sending).
 
-- Provider-independent outbound suppression and account/org/cell pauses, including queued sends and out-of-office replies. Retained records remain effective without SES. Native direct delivery supports a dedicated source IP, bounce domain and per-recipient attribution; opt-in authenticated DSN and ARF reports feed the same policy. Reporter enrollment and real delivery remain operator qualification gates; see [direct delivery](DIRECT_DELIVERY.md).
+- Provider-independent outbound suppression and account/org/cell pauses, including queued sends and out-of-office replies. Retained records remain effective without SES. Native direct delivery supports a dedicated source IP, bounce domain and per-recipient attribution; opt-in authenticated DSN and ARF reports feed the same policy. Reporter enrollment and real delivery remain operator qualification gates; see [direct delivery](DIRECT_DELIVERY.md). Hosted cells can opt into per-cell DKIM, privacy-preserving Feedback-ID and in-process SMTP intake.
 
 - Outbound safety checks for native mail (required in hosted builds, opt-in when self-hosted): no files to outside recipients (share them with Drive), none at all during a new account's warm-up, a 1 MB cap on end-to-end mail to them, and Rspamd spam and URL scoring of plaintext before outbox admission and before each retry. Spam refusals count toward an account pause. A scanner outage queues mail and never sends it unchecked. See [outbound scanning](OUTBOUND_SCANNING.md).
 
@@ -86,6 +86,10 @@ The full feature list; [README.md](../README.md#features) has the summary.
 - Settings grouped into panels: Appearance, Mail (IMAP/SMTP, storage, send-as, signatures, contact sync, filters), Security (including mail import and export), Notifications and Status — plus Email Labels for each user's own prompt tuning and classification decisions — and an Admin group for server runtime and diagnostics
 - Busnes light/dark defaults follow the OS; Settings → Appearance offers Match system and twenty-two suite theme presets as preview cards, saved in this browser only
 Native direct outbound delivery is available as an explicit protected-API profile. It signs every message with a per-domain DKIM key, and Mail domain shows and checks the DKIM, SPF, DMARC and reverse DNS records and rotates keys on the administrator's request (recommended at 180 days), with a DNS-confirmed switch, a 7-day retire window and an emergency rotation; see [direct delivery](DIRECT_DELIVERY.md) for configuration, recipient outcomes and qualification limits. Existing relay sending remains the default.
+
+## Receiving receipts
+
+Native receiving signs the arrival details for each mailbox copy before sealing. The receipt binds the copy to its frozen recipient and authenticated provenance. Hosted signing uses private storage and a dedicated PostgreSQL role. See [receiving receipts](RECEIVING_SETUP.md#receiving-receipts) for setup and key operations.
 
 ## HR address allocation
 

@@ -51,6 +51,8 @@ type OutboundJob struct {
 	// AutoReply marks a server-built out-of-office reply, whose subject an
 	// outside sender chooses: a spam verdict refuses it but is no strike.
 	AutoReply bool `json:",omitempty"`
+	// System marks a server-generated suite notification for Feedback-ID.
+	System bool `json:",omitempty"`
 	// intent is set only on a compacted job (see compactOutbound): the
 	// SHA-256 of its original intent. Such a job has no MIME, recipients,
 	// Sent copy or frozen authority left, and is never claimable.
@@ -84,6 +86,8 @@ type OutboundDelivery struct {
 	Recipients []string
 	Raw        []byte
 	Local      bool `json:",omitempty"`
+	// InterCell retains the relay slot's known suite destination across retries.
+	InterCell bool `json:",omitempty"`
 }
 type OutboundStatus struct {
 	Sequence    int    `json:"sequence"`
@@ -125,7 +129,7 @@ func (s *Store) validateOutbound(job OutboundJob) error {
 	}
 	recipients := map[string]bool{}
 	for _, delivery := range job.Deliveries {
-		if (job.Independent || delivery.Local) && len(delivery.Recipients) != 1 {
+		if (job.Independent || delivery.Local || delivery.InterCell) && len(delivery.Recipients) != 1 {
 			return ErrOutbound
 		}
 		if len(delivery.Recipients) == 0 || len(delivery.Recipients) > 100 || int64(len(delivery.Raw)) > s.limits.MessageBytes {
@@ -446,10 +450,6 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 		return err
 	}
 	if outcome == "accepted" && feedbackID != "" {
-		var independent bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM outbox_independent WHERE job=?)", id).Scan(&independent); err != nil || !independent {
-			return ErrOutbound
-		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO outbox_feedback(job,sequence,id) VALUES(?,?,?)", id, sequence, feedbackID); err != nil {
 			return err
 		}

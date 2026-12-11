@@ -303,7 +303,7 @@ func TestSESPostgresHoldWaitsForMappingWriter(t *testing.T) {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?)`, "m", "u", "", sesNow, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := drainSESPending(ctx, tx, "m", "u", sesNow); err != nil {
+	if err := drainSESPending(ctx, tx, "m", "m", "u", sesNow); err != nil {
 		t.Fatal(err)
 	}
 

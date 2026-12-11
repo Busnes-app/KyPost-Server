@@ -22,13 +22,17 @@ x-receiving: &receiving
     KYPOST_STAFF_ORG_ID: ${KYPOST_STAFF_ORG_ID:?Set KYPOST_STAFF_ORG_ID, the staff org's id}
     KY_CELLS: ${KY_CELLS:?Set KY_CELLS, the KyIdentity home regions this deployment serves}
     KYPOST_DATABASE_URL: ${KYPOST_DATABASE_URL:?Set KYPOST_DATABASE_URL in .env}
+    KYPOST_RECEIPT_SIGNER_DATABASE_URL: ${KYPOST_RECEIPT_SIGNER_DATABASE_URL:?Set the dedicated receipt signer database URL in .env}
     KYPOST_NATIVE_MAIL: "true"
     KYPOST_NATIVE_RECEIVING: "true"
     KYPOST_RECEIVING_RSPAMD: "true"
+    KYPOST_DIRECT_REPORTERS: ${KYPOST_DIRECT_REPORTERS:-}
+    KYPOST_FEEDBACK_DKIM_SELECTOR: ${KYPOST_FEEDBACK_DKIM_SELECTOR:-}
   volumes:
     - kypost_config:/kypost/config
     - kypost_private:/kypost/private
     - kypost_state:/kypost/state
+    - kypost_receipt_signer:/kypost/receipt-signer
   read_only: true
   tmpfs:
     - /tmp:rw,noexec,nosuid,size=32m,uid=1000,gid=1000,mode=0700
@@ -114,6 +118,9 @@ services:
       receiving-b:
         condition: service_started
         restart: true
+
+volumes:
+  kypost_receipt_signer:
 
 networks:
   receiving:

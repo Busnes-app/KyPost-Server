@@ -17,11 +17,13 @@ The PostgreSQL replica startup checks: one volume set, one host, no single-consu
 - In table mode (`app.provisionedKeys`, MH5) `CheckConfig` and `Accept` also take every provisioned key file by name: its entry is the HMAC of the file's SHA-256, so a host with a different key is refused naming the key, never a value, and an offline `accept-replica-config` records a rotation. Single mode passes none, so its record is unchanged.
 - Hosted `KYPOST_EXTERNAL_CELL_RECIPIENTS_PER_DAY` fingerprints its effective default500 even when unset, so replicas cannot silently use different cell ceilings. Unset single-mode records remain unchanged.
 
-- `KYPOST_DIRECT_REPORTERS` joins the shared fingerprint only when set; replicas must use the same exact report enrollment rules. Historical empty settings do not rewrite a single-tenant fingerprint.
+- `KYPOST_DIRECT_REPORTERS` joins the shared fingerprint only when set; replicas must use the same exact report enrollment rules. Historical empty settings do not rewrite a single-tenant fingerprint. `KYPOST_FEEDBACK_DKIM_SELECTOR` fingerprints its enabled or disabled state in multi mode, and sending replicas fingerprint the provisioned `feedback-dkim.pem` when enabled.
 - Every environment variable the docs, `.env.example` or the backend's own reads name is in `Shared` or `PerHost`; `TestEveryEnvironmentVariableIsClassified` enforces it. Network lists compare parsed and masked.
 - `KYPOST_TENANCY` and `KYPOST_STAFF_ORG_ID` are `PerHost` on purpose: adding them to `Shared` would merge two entries into every upgraded install's record. A multi-tenant install's own `meta` record (`internal/tenancy`) refuses a replica with another mode or staff org, and takes the same `replica-config` lock.
 
 - Outbound scanner settings are `Shared` and compared as their effective values (unset is the default; `KYPOST_OUTBOUND_SCAN` is `PerHost` because the build and the shared URL decide it), so a replica without scanning is refused beside one that scans, in either start order. Upgraded records merge the five entries once.
+
+- `KYPOST_RECEIPT_SIGNER_DATABASE_URL` belongs to receiving processes only and stays outside the shared replica fingerprint.
 
 ## Verification
 

@@ -34,6 +34,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -345,9 +346,13 @@ with open(sys.argv[2], "w") as out:
 	// The public hop is post-quantum for a sender that offers the hybrid, and still open
 	// to a classical one (docs/superpowers/specs/2026-11-28-receiving-worker-cells-design.md).
 	// The bare binary's DefaultGODEBUG has the hybrid off; the launcher turns it on.
+	// Go 1.27.5 changed the default client (GODEBUG tlsdemote256ecc): this Go test
+	// client now sends P-384 ahead of X25519, and the pinned maddy (Go 1.26.3, hybrid
+	// off) takes it. Still a NIST classical group, stronger than X25519; the hybrid
+	// stays first wherever it is on, and the P-256-only sender below is still served.
 	want := tls.X25519MLKEM768
 	if mode == "direct" || mode == "rspamd" {
-		want = tls.X25519
+		want = tls.CurveP384
 	}
 	if state, ok := client.TLSConnectionState(); !ok || state.CurveID != want {
 		t.Fatalf("STARTTLS negotiated %v, want %v", state.CurveID, want)
@@ -764,7 +769,7 @@ with open(sys.argv[2], "w") as out:
 		}
 		got, err := store.Raw(ctx, "INBOX", 1)
 		_ = store.Close()
-		if err != nil || !bytes.Equal(got, delivery.Raw) {
+		if err != nil || !bytes.Equal(receipt.Strip(got), delivery.Raw) {
 			t.Fatalf("native owner did not receive exact accepted MIME: %v", err)
 		}
 	}

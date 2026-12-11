@@ -30,6 +30,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/kydrive"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sorter"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -65,6 +66,17 @@ func Run(args []string) error {
 	}
 	if len(args) > 0 && args[0] == "accept-replica-config" {
 		return runAcceptReplicaConfig(args[1:], os.Stdout)
+	}
+	if len(args) > 1 && args[0] == "receiving" && args[1] == "receipt-keys" {
+		return runReceiptKeys(args[2:])
+	}
+	if config.HostedBuild && (len(args) == 0 || strings.HasPrefix(args[0], "-")) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := checkHostedReceiptAPI(ctx)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
 	// Before any store opens: a Postgres configuration that cannot be used refuses
 	// every command instead of falling back to SQLite.
@@ -147,6 +159,10 @@ func Run(args []string) error {
 		if err != nil {
 			return err
 		}
+	}
+	feedbackSigner, err := tenancy.LoadFeedbackSigner(config.SecretDir())
+	if err != nil {
+		return err
 	}
 	if _, err := config.LoadBackupConfig(); err != nil {
 		return err
@@ -318,6 +334,7 @@ func Run(args []string) error {
 
 	deps := runDeps{
 		nativeMail:        nativeMail,
+		feedbackSigner:    feedbackSigner,
 		nativeReceiving:   nativeReceiving,
 		aiSortingOffCause: aiSortingOffCause,
 		kycal:             kycal,
@@ -380,6 +397,7 @@ func Run(args []string) error {
 }
 
 type runDeps struct {
+	feedbackSigner    mailmsg.FeedbackSigner
 	nativeMail        bool
 	nativeReceiving   bool
 	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
@@ -694,6 +712,7 @@ func runServer(ctx context.Context, d runDeps) error {
 func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	srv := api.NewServer(d.cfg, d.logger, d.health, d.users, onConfigUpdated, d.wkdStore)
 	srv.SetKyCalendar(d.kycal)
+	srv.SetFeedbackSigner(d.feedbackSigner)
 	srv.SetSealedKeys(d.sealedKeys)
 	srv.SetKyDrive(d.kydrive)
 	srv.SetKyMessage(d.kymessage)

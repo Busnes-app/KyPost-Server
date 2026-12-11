@@ -296,13 +296,16 @@ func (s *Store) deleteFolderToParent(ctx context.Context, folder string) error {
 func (s *Store) rawWithin(ctx context.Context, folder string, id, limit int64) ([]byte, error) {
 	var raw []byte
 	var size int64
-	err := s.db.QueryRowContext(ctx, "SELECT CASE WHEN length(raw)<=? THEN raw ELSE NULL END,length(raw) FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL", limit, folder, id).Scan(&raw, &size)
+	var copyID string
+	err := s.db.QueryRowContext(ctx, `SELECT CASE WHEN length(raw)<=CASE WHEN copy_id='' THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END THEN raw ELSE NULL END,
+	    length(raw),copy_id FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL`, limit, StampedCopyLimit(limit), folder, id).Scan(&raw, &size, &copyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	limit = copyReadLimit(limit, copyID)
 	if size > limit {
 		return nil, mailmsg.ErrMessageTooLarge
 	}

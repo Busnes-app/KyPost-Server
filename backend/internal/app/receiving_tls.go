@@ -35,7 +35,9 @@ import (
 	"github.com/Busnes-app/ky-primitives/pqtls"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -344,6 +346,11 @@ func runReceivingServeTLS(address string) error {
 		return err
 	}
 	defer r.close()
+	stopSigner, err := r.startReceiptSigner(ctx)
+	if err != nil {
+		return err
+	}
+	defer stopSigner()
 	if err := r.openHostedSorter(); err != nil {
 		return err
 	}
@@ -397,7 +404,7 @@ func (r *receivingRuntime) serveTLS(raw net.Conn, db *sql.DB, cert tls.Certifica
 
 // configReply is the config command's answer: the destination domains, never addresses.
 func (r *receivingRuntime) configReply(ctx context.Context) (byte, []byte) {
-	domains, err := r.destinations(ctx)
+	profile, err := r.receivingConfig(ctx)
 	result := "served"
 	if err != nil {
 		result = "refused"
@@ -406,7 +413,7 @@ func (r *receivingRuntime) configReply(ctx context.Context) (byte, []byte) {
 	if err != nil {
 		return 1, nil
 	}
-	reply, err := json.Marshal(receivingConfigReply{Destinations: domains})
+	reply, err := json.Marshal(profile)
 	if err != nil || len(reply) > receivingConfigBytes {
 		return 1, nil
 	}
@@ -414,7 +421,8 @@ func (r *receivingRuntime) configReply(ctx context.Context) (byte, []byte) {
 }
 
 type receivingConfigReply struct {
-	Destinations []string `json:"destinations"`
+	Destinations   []string `json:"destinations"`
+	FeedbackDomain string   `json:"feedback_domain,omitempty"`
 }
 
 // receivingRemote is an MX host's KYPOST_RECEIVING_REMOTE file: its own key, its own cell's
@@ -522,6 +530,9 @@ func (c *receivingRemote) own() receivingEndpoint { return receivingEndpoint{c.S
 // names no cell this host forwards to, goes to this host's own cell, which answers it. The
 // bind still carries the recipient as received.
 func (c *receivingRemote) route(recipient string) string {
+	if directfeedback.InNamespace(sso.AddressDomain(recipient)) {
+		return "" // this namespace never fans out by MX relay code
+	}
 	recipient = sso.PlusBase(recipient)
 	at := strings.LastIndexByte(recipient, '@')
 	if len(c.Cells) == 0 || at < 0 || !strings.EqualFold(recipient[at+1:], c.RelayDomain) {
@@ -628,6 +639,16 @@ func (c *receivingRemote) forward(ctx context.Context, args []string, input io.R
 		return &receivingCommandError{err: errors.New("receiving init runs on a replica, never on an MX host"), code: 1}
 	}
 	var body []byte
+	if args[0] == "feedback" {
+		raw, err := readReceivingMessageLimit(ctx, input, directfeedback.MaxReport)
+		if errors.Is(err, ingress.ErrCapacity) {
+			return oversizedFeedback("mx", args[1])
+		}
+		if err != nil {
+			return err
+		}
+		body = raw
+	}
 	if args[0] == "accept" {
 		if (len(args) == 6) != (len(c.Cells) > 0) {
 			return &receivingCommandError{err: errors.New("accept profile does not match MX cell routing; regenerate the receiver configuration"), code: 1}
@@ -643,7 +664,7 @@ func (c *receivingRemote) forward(ctx context.Context, args []string, input io.R
 	switch {
 	case args[0] == "bind":
 		code, _, err = c.endpoint(c.route(args[3])).call(ctx, args, body)
-	case len(c.Cells) > 0:
+	case args[0] == "accept" && len(c.Cells) > 0:
 		code, err = c.acceptAcross(ctx, args, body)
 	default:
 		code, _, err = c.call(ctx, args, body)
@@ -699,25 +720,28 @@ func (c *receivingRemote) acceptAcross(ctx context.Context, args []string, body 
 	return first, nil
 }
 
-// destinations fetches the replicas' destination domains for the MX host's profile.
-func (c *receivingRemote) destinations(ctx context.Context) ([]string, error) {
+// config fetches the replica's destination domains for the MX host's profile.
+func (c *receivingRemote) config(ctx context.Context) (receivingConfigReply, error) {
 	code, raw, err := c.call(ctx, []string{"config"}, nil)
 	if err != nil {
-		return nil, err
+		return receivingConfigReply{}, err
 	}
 	if code != 0 {
-		return nil, errors.New("the receiving server refused the configuration request")
+		return receivingConfigReply{}, errors.New("the receiving server refused the configuration request")
 	}
 	var reply receivingConfigReply
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&reply) != nil || len(reply.Destinations) == 0 {
-		return nil, errors.New("the receiving server sent an invalid configuration")
+		return receivingConfigReply{}, errors.New("the receiving server sent an invalid configuration")
 	}
 	for _, d := range reply.Destinations {
-		if checkReceivingHost(d) != nil {
-			return nil, errors.New("the receiving server sent an invalid destination domain")
+		if checkReceivingHost(d) != nil || directfeedback.InNamespace(d) {
+			return receivingConfigReply{}, errors.New("the receiving server sent an invalid destination domain")
 		}
 	}
-	return reply.Destinations, nil
+	if d := reply.FeedbackDomain; d != "" && !tenancy.ValidFeedbackDomain(d) {
+		return receivingConfigReply{}, errors.New("the receiving server sent an invalid feedback domain")
+	}
+	return reply, nil
 }

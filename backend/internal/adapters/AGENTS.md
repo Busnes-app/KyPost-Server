@@ -18,7 +18,7 @@ All code under `backend/internal/adapters/`. Owned by the backend team. Changes 
 
 ### `imap/` — IMAP Client
 
-- DKIM verification uses `DKIMSignedHeaders` and `VerifyDKIMCoversHeader`; signature/domain failure tests exercise the live header verifier, not a domain-only wrapper. `DKIMAlignedFrom` is the alignment rule (d= exactly the From domain, From signed and present once; the address read from the signed instance) used for KyCalendar forwarding.
+- DKIM verification uses `DKIMSignedHeaders` and `VerifyDKIMCoversHeader`; signature/domain failure tests exercise the live header verifier. When callers supply required signed headers, verification requires a single signature covering all of them. `DKIMAlignedFrom` is the alignment rule (d= exactly the From domain, From signed and present once; the address read from the signed instance) used for KyCalendar forwarding.
 
 - `raw_content.go` exposes pure MIME/overview helpers reused by the native mailbox Client, including existing PGP detection and single-sender binding. Parsing failures use sanitized `ErrMalformedMIME`; `Message`/`MessageContent.ParseError` mark one unreadable message without aborting a batch. Existing IMAP reads leave that flag false.
 
@@ -61,6 +61,8 @@ All code under `backend/internal/adapters/`. Owned by the backend team. Changes 
 - Admission and retry logic lives exclusively in `http_client.go`; do not duplicate in `client.go`
 - The classify slot is held across the whole retry sequence but the WAIT for it is abandonable — keep the semaphore a channel selected against `ctx.Done()`, never a `sync.Mutex`, or a cancelled poll tick blocks behind another user's 15-second backoff
 - IMAP credential decryption must use the same key derivation as `api/` encryption — coordinate any changes with `api/server_imap_config.go`
+
+- `imap.DKIMVerifiedHeader` returns a uniquely occurring value only when a verified signature from an allowed domain covers it. Receiving uses it for the Krotri delivery ID. The shared header reader unfolds continuations in linear time.
 
 ## Verification
 

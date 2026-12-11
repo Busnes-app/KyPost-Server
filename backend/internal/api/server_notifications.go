@@ -135,6 +135,11 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			http.Error(w, "invalid push endpoint", http.StatusBadRequest)
 			return
 		}
+		if err := processor.ValidateWebPushKeys(payload.Keys.P256DH, payload.Keys.Auth); err != nil {
+			s.logger.Info("push keys refused", "error", err.Error())
+			http.Error(w, "invalid push keys", http.StatusBadRequest)
+			return
+		}
 
 		sub := state.NotificationSubscription{
 			Endpoint:  payload.Endpoint,
@@ -610,7 +615,15 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 	deviceID := strings.TrimSpace(req.DeviceID)
 	keepID := false
 	if deviceID != "" {
-		if existing, found := store.GetNativeDevice(deviceID); found {
+		existing, found, err := store.GetNativeDevice(deviceID)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Error("failed to read native device", "user_id", ownerID, "device_id", deviceID, "error", err.Error())
+			}
+			http.Error(w, "failed to read device state", http.StatusInternalServerError)
+			return
+		}
+		if found {
 			okSecret, secretErr := users.VerifyDeviceSecret(r.Context(), existing.SecretHash, r.Header.Get(headerDeviceSecret))
 			if secretErr != nil && s.multiTenant() {
 				writeKDFBusy(w)

@@ -20,6 +20,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // FingerprintSetting is the global meta key holding the shared-configuration record. It is
@@ -70,7 +71,7 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	// SES feedback and the install's send quota (either mode): one topic and one limit per
 	// install. Joining only when set leaves every existing record unchanged.
 	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,
-	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim}
+	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim, tenancy.FeedbackDKIMSelectorEnv: trim}
 
 // PerHost settings may differ between replicas: listeners, logging, resources, the local
 // model service, receiving concurrency, scratch and tools, the database URL itself, test and
@@ -83,7 +84,7 @@ var PerHost = []string{
 	"CLASSIFY_PACE_MS", "EMBED_MODEL_DIR", "EMBED_MIN_CONFIDENCE",
 	"KYPOST_RECEIVING_CONCURRENCY", "KYPOST_RECEIVING_IP_CONCURRENCY", "KYPOST_RECEIVING_RATE_PER_MINUTE",
 	"KYPOST_RECEIVING_IP_RATE_PER_MINUTE", "KYPOST_BACKUP_SCRATCH_DIR", "KYPOST_RESTIC_BINARY",
-	"KYPOST_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "KYPOST_DATABASE_POOL_SIZE", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",
+	"KYPOST_DATABASE_URL", "KYPOST_RECEIPT_SIGNER_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "KYPOST_DATABASE_POOL_SIZE", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",
 	"SMTP_HOST", "SMTP_PORT", "KYPOST_REPLICAS", "KYPOST_POSTGRES_PASSWORD", "KYPOST_POSTGRES_MAX_CONNECTIONS",
 	"KYPOST_REPLICA_SUBNET", "KYPOST_PROXY_IP", "KYPOST_EDGE_TRUSTED_PROXY", // the replica overlay's Compose inputs
 	"TRUST_PROXY_HEADERS", // retired; only warned about
@@ -95,8 +96,8 @@ var PerHost = []string{
 	"KYPOST_OUTBOUND_SCAN",
 	// Receiving through Maddy is single-container; the replica profile refuses it (O2).
 	"KYPOST_NATIVE_RECEIVER", "KYPOST_MADDY_BINARY", "KYPOST_RECEIVER_BINARY", "KYPOST_RECEIVING_CERT",
-	"KYPOST_RECEIVING_KEY", "KYPOST_RECEIVING_LISTEN", "KYPOST_RECEIVING_HOSTNAME", "KYPOST_RECEIVING_TLS_DIR",
-	"KYPOST_SMTP_BIND", "KYPOST_SMTP_PORT",
+	"KYPOST_RECEIVING_KEY", "KYPOST_RECEIVING_LISTEN", "KYPOST_RECEIVING_FEEDBACK_LISTEN", "KYPOST_RECEIVING_HOSTNAME", "KYPOST_RECEIVING_TLS_DIR",
+	"KYPOST_SMTP_BIND", "KYPOST_SMTP_PORT", "KYPOST_FEEDBACK_SMTP_BIND", "KYPOST_FEEDBACK_SMTP_PORT",
 	// The hosted receiving tier's MX-host helper file; replicas never read it.
 	"KYPOST_RECEIVING_REMOTE",
 	// Child-process and test hooks, never set by an operator.
@@ -178,6 +179,9 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		v := canon(getenv(name))
 		if name == config.ExternalCellRecipientsPerDay.Key && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
 			v = strconv.Itoa(config.ExternalCellRecipientsPerDay.Default)
+		}
+		if name == tenancy.FeedbackDKIMSelectorEnv && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
+			v = "@off"
 		}
 		if v != "" {
 			out[name] = sum(name, v)
