@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
 
@@ -285,10 +286,13 @@ func PreflightPushAuthKey(ctx context.Context, baseDir string) error {
 // UPDATE (it matches only the plaintext it read), so a rerun after a crash seals
 // what is left and never double-seals, and a concurrent re-registration wins.
 func sealStoredPushAuth(db *sql.DB) error {
-	return sealStoredPushAuthDB(db, !dbbackend.Postgres())
+	return sealStoredPushAuthDB(context.Background(), db, dbbackend.Postgres())
 }
 
-func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
+func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, keyErr := loadPushAuthKey(); keyErr != nil {
 		if sealed, err := hasSealedPushAuthDB(db); err != nil {
 			return err
@@ -296,17 +300,13 @@ func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
 			return fmt.Errorf("sealed webpush auth exists in state store: %w", keyErr)
 		}
 	}
-	var scrubPending string
-	if scrubSQLite {
-		var err error
-		scrubPending, err = metaString(db, metaPushAuthScrubPending)
-		if err != nil {
-			return err
-		}
+	scrubPending, err := metaString(db, metaPushAuthScrubPending)
+	if err != nil {
+		return err
 	}
 	var updated int64
 	for _, t := range []struct{ table, id string }{{"notifications", "endpoint"}, {"native_devices", "device_id"}} {
-		rows, err := db.Query(`SELECT ` + t.id + `, auth FROM ` + t.table + ` WHERE auth <> '' AND auth NOT LIKE '` + pushAuthPrefix + `%'`)
+		rows, err := db.QueryContext(ctx, `SELECT `+t.id+`, auth FROM `+t.table+` WHERE auth <> '' AND auth NOT LIKE '`+pushAuthPrefix+`%'`)
 		if err != nil {
 			return err
 		}
@@ -323,10 +323,11 @@ func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
-		if scrubSQLite && len(todo) > 0 && scrubPending == "" {
+		if len(todo) > 0 && scrubPending == "" {
 			// Record scrub intent before rewriting plaintext rows so an
-			// interrupted scrub or blocked WAL checkpoint is still retried
-			// after every row is already sealed (updated == 0).
+			// interrupted scrub, failed PostgreSQL table rewrite, or blocked
+			// SQLite WAL checkpoint is still retried after every row is
+			// already sealed (updated == 0).
 			if err := setMeta(db, metaPushAuthScrubPending, "1"); err != nil {
 				return err
 			}
@@ -337,7 +338,7 @@ func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
 			if err != nil {
 				return err
 			}
-			res, err := db.Exec(`UPDATE `+t.table+` SET auth = ? WHERE `+t.id+` = ? AND auth = ?`, sealed, r.id, r.auth)
+			res, err := db.ExecContext(ctx, `UPDATE `+t.table+` SET auth = ? WHERE `+t.id+` = ? AND auth = ?`, sealed, r.id, r.auth)
 			if err != nil {
 				return err
 			}
@@ -346,29 +347,51 @@ func sealStoredPushAuthDB(db *sql.DB, scrubSQLite bool) error {
 			}
 		}
 	}
-	// When an existing SQLite DB upgraded plaintext rows (or a prior scrub did
-	// not complete), VACUUM and require PRAGMA wal_checkpoint(TRUNCATE) to
-	// report complete truncation so overwritten plaintext bytes do not remain
-	// in old pages or WAL frames.
-	if scrubSQLite && (updated > 0 || scrubPending != "") {
-		if _, err := db.Exec(`VACUUM`); err != nil {
-			return fmt.Errorf("vacuum after push auth seal: %w", err)
+	// When an existing store upgraded plaintext rows (or a prior scrub did not
+	// complete), rewrite the affected tables/database so overwritten plaintext
+	// bytes do not remain in old pages, dead MVCC tuples, or WAL frames.
+	if updated > 0 || scrubPending != "" {
+		if pg {
+			if err := scrubPostgresPushAuthTables(ctx, db); err != nil {
+				return err
+			}
+		} else {
+			if err := scrubSQLitePushAuthDB(ctx, db); err != nil {
+				return err
+			}
 		}
-		var busy, logPages, checkpointed int
-		if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
-			return fmt.Errorf("wal checkpoint after push auth seal: %w", err)
-		}
-		if busy != 0 || logPages > 0 || (logPages >= 0 && checkpointed < logPages) {
-			return fmt.Errorf("wal checkpoint blocked during push auth scrub (busy=%d log=%d checkpointed=%d)", busy, logPages, checkpointed)
-		}
-		if _, err := db.Exec(`DELETE FROM meta WHERE key = ?`, metaPushAuthScrubPending); err != nil {
+		if _, err := db.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, metaPushAuthScrubPending); err != nil {
 			return fmt.Errorf("clear push auth scrub marker: %w", err)
 		}
 	}
 	return nil
 }
 
-func sealExistingStateDB(dbPath string, pg bool) error {
+func scrubSQLitePushAuthDB(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
+		return fmt.Errorf("vacuum after push auth seal: %w", err)
+	}
+	var busy, logPages, checkpointed int
+	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logPages, &checkpointed); err != nil {
+		return fmt.Errorf("wal checkpoint after push auth seal: %w", err)
+	}
+	if busy != 0 || logPages > 0 || (logPages >= 0 && checkpointed < logPages) {
+		return fmt.Errorf("wal checkpoint blocked during push auth scrub (busy=%d log=%d checkpointed=%d)", busy, logPages, checkpointed)
+	}
+	return nil
+}
+
+func scrubPostgresPushAuthTables(ctx context.Context, db *sql.DB) error {
+	atomicCtx := pgdialect.AtomicWrite(ctx)
+	for _, table := range []string{"notifications", "native_devices"} {
+		if _, err := db.ExecContext(atomicCtx, `VACUUM FULL `+table); err != nil {
+			return fmt.Errorf("vacuum full %s after push auth seal: %w", table, err)
+		}
+	}
+	return nil
+}
+
+func sealExistingStateDB(ctx context.Context, dbPath string, pg bool) error {
 	var (
 		db  *sql.DB
 		err error
@@ -381,7 +404,7 @@ func sealExistingStateDB(dbPath string, pg bool) error {
 	if err != nil {
 		return fmt.Errorf("open %s for push auth sweep: %w", dbPath, err)
 	}
-	sealErr := sealStoredPushAuthDB(db, !pg)
+	sealErr := sealStoredPushAuthDB(ctx, db, pg)
 	closeErr := db.Close()
 	return errors.Join(sealErr, closeErr)
 }
@@ -455,7 +478,7 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("check backend for push auth sweep: %w", err)
 	}
-	if err := sealStoredPushAuthDB(s.db, !pg); err != nil {
+	if err := sealStoredPushAuthDB(ctx, s.db, pg); err != nil {
 		return err
 	}
 
@@ -472,7 +495,7 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := sealExistingStateDB(dbPath, true); err != nil {
+			if err := sealExistingStateDB(ctx, dbPath, true); err != nil {
 				return err
 			}
 		}
@@ -491,7 +514,7 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 				if entry.IsDir() || entry.Name() != "state.db" {
 					return nil
 				}
-				return sealExistingStateDB(path, false)
+				return sealExistingStateDB(ctx, path, false)
 			})
 			if err != nil {
 				return err

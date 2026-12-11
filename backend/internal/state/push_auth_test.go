@@ -3,13 +3,16 @@ package state
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 func rawAuth(t *testing.T, s *Store, table, idCol, id string) string {
@@ -467,5 +470,128 @@ func TestPushAuthSweepRetriesBlockedCheckpoint(t *testing.T) {
 	defer reopened.Close()
 	if subs, err := reopened.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].Auth != secret {
 		t.Fatalf("subs after retry = %+v, %v", subs, err)
+	}
+}
+
+func TestPushAuthPostgresScrub(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+
+	rootDir := t.TempDir()
+	userDir := filepath.Join(rootDir, "users", "pg-scrub")
+	userStore, err := New(userDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		notifMarker = "pg-scrub-notif-plaintext-marker-16b"
+		devMarker   = "pg-scrub-device-plaintext-marker-16b"
+	)
+	if _, err := userStore.db.Exec(`INSERT INTO notifications(endpoint, auth, p256dh, seq) VALUES('https://push/pg-scrub', ?, 'pk', 0)`, notifMarker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := userStore.db.Exec(`INSERT INTO native_devices(device_id, auth, seq) VALUES('dev-pg-scrub', ?, 0)`, devMarker); err != nil {
+		t.Fatal(err)
+	}
+
+	readRelFile := func(table string) (uint32, []byte) {
+		t.Helper()
+		if _, err := userStore.db.ExecContext(pgdialect.AtomicWrite(context.Background()), `CHECKPOINT`); err != nil {
+			t.Fatalf("CHECKPOINT: %v", err)
+		}
+		var relfilenode uint32
+		var relpath string
+		if err := userStore.db.QueryRow(`SELECT relfilenode, pg_relation_filepath(oid) FROM pg_class WHERE oid = to_regclass(?)`, table).Scan(&relfilenode, &relpath); err != nil {
+			t.Fatalf("relfilenode(%s): %v", table, err)
+		}
+		var raw []byte
+		if err := userStore.db.QueryRow(`SELECT pg_read_binary_file(?)`, relpath).Scan(&raw); err != nil {
+			t.Fatalf("pg_read_binary_file(%s, %s): %v", table, relpath, err)
+		}
+		return relfilenode, raw
+	}
+
+	// Confirm the physical relation files hold the plaintext markers before sweeping.
+	notifNodeBefore, notifRawBefore := readRelFile("notifications")
+	devNodeBefore, devRawBefore := readRelFile("native_devices")
+	if !bytes.Contains(notifRawBefore, []byte(notifMarker)) {
+		t.Fatalf("pre-sweep notifications heap file did not contain plaintext marker")
+	}
+	if !bytes.Contains(devRawBefore, []byte(devMarker)) {
+		t.Fatalf("pre-sweep native_devices heap file did not contain plaintext marker")
+	}
+
+	rootStore, err := New(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootStore.Close()
+	defer userStore.Close()
+
+	// Hold an open read-only transaction on notifications so UPDATE can seal the
+	// rows and set push_auth_scrub_pending, while VACUUM FULL cannot acquire
+	// ACCESS EXCLUSIVE during the first attempt; sweep must fail, retain the
+	// pending scrub marker, and refuse to record global completion.
+	holdTx, err := userStore.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cnt int
+	if err := holdTx.QueryRow(`SELECT COUNT(*) FROM notifications`).Scan(&cnt); err != nil || cnt != 1 {
+		_ = holdTx.Rollback()
+		t.Fatalf("holdTx count=%d err=%v", cnt, err)
+	}
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	err = rootStore.SealAllPushAuth(shortCtx)
+	cancel()
+	if err == nil {
+		_ = holdTx.Rollback()
+		t.Fatal("SealAllPushAuth succeeded despite blocked PostgreSQL table rewrite")
+	}
+	if swept, err := metaString(rootStore.db, metaPushAuthSweptAt); err != nil || swept != "" {
+		_ = holdTx.Rollback()
+		t.Fatalf("push_auth_swept_at = %q (err=%v), want empty after blocked rewrite", swept, err)
+	}
+	if pending, err := metaString(userStore.db, metaPushAuthScrubPending); err != nil || pending != "1" {
+		_ = holdTx.Rollback()
+		t.Fatalf("push_auth_scrub_pending = %q (err=%v), want 1 after blocked rewrite", pending, err)
+	}
+	_ = holdTx.Rollback()
+
+	// Retry once the blocking reader closes: rows are already sealed (updated == 0),
+	// so the pending scrub marker must drive the table rewrite before recording completion.
+	if err := rootStore.SealAllPushAuth(context.Background()); err != nil {
+		t.Fatalf("retry SealAllPushAuth: %v", err)
+	}
+	if swept, err := metaString(rootStore.db, metaPushAuthSweptAt); err != nil || swept == "" {
+		t.Fatalf("push_auth_swept_at = %q (err=%v), want recorded after rewrite", swept, err)
+	}
+	if pending, err := metaString(userStore.db, metaPushAuthScrubPending); err != nil || pending != "" {
+		t.Fatalf("push_auth_scrub_pending = %q (err=%v), want cleared after rewrite", pending, err)
+	}
+
+	notifNodeAfter, notifRawAfter := readRelFile("notifications")
+	devNodeAfter, devRawAfter := readRelFile("native_devices")
+	if notifNodeAfter == notifNodeBefore {
+		t.Fatalf("notifications relfilenode unchanged (%d); table was not rewritten", notifNodeAfter)
+	}
+	if devNodeAfter == devNodeBefore {
+		t.Fatalf("native_devices relfilenode unchanged (%d); table was not rewritten", devNodeAfter)
+	}
+	if bytes.Contains(notifRawAfter, []byte(notifMarker)) {
+		t.Fatal("post-sweep notifications physical heap file still contains plaintext marker")
+	}
+	if bytes.Contains(devRawAfter, []byte(devMarker)) {
+		t.Fatal("post-sweep native_devices physical heap file still contains plaintext marker")
+	}
+
+	// Sealed rows must still decrypt cleanly.
+	if subs, err := userStore.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].Auth != notifMarker {
+		t.Fatalf("subs after postgres scrub = %+v, %v", subs, err)
+	}
+	if devs, err := userStore.ListNativeDevicesStrict(); err != nil || len(devs) != 1 || devs[0].Auth != devMarker {
+		t.Fatalf("devs after postgres scrub = %+v, %v", devs, err)
 	}
 }
