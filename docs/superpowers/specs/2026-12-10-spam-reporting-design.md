@@ -209,9 +209,15 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
 Because a shared mailbox stores one encrypted copy owned by `receipt_owner_account_id` and readable by up to
 20 same-org members (`mailbox_members`):
 
-- The API authorizes the authenticated caller (`actor_account_id`) by requiring **either**
-  `actor_account_id == receipt.receipt_owner_account_id` **or** live membership of `actor_account_id` in
-  `mailbox_members` for `receipt.mailbox_id` (same org, checked at report time).
+- **Preserve read-only shared-mailbox permissions:** Because `mailbox_members` grants **read-only** access on
+  `origin/main` (`shared-mailbox-fanout-design.md`), all spam-report endpoints (`POST /api/mail/spam-reports`,
+  `POST /api/mail/spam-reports/destination`, `POST /api/mail/spam-reports/state`, and **Not Spam**
+  cancellation) MUST authorize the authenticated caller (`actor_account_id`) by requiring **either**
+  `actor_account_id == receipt.receipt_owner_account_id` (mailbox ownership) **or** a separately administered
+  explicit write/report capability on `receipt.mailbox_id` (same org, checked live at request time). Ordinary
+  read-only `mailbox_members` membership **never** suffices: read-only members receive `403` with **zero**
+  folder move, intent, RDAP lookup, complaint, ARF, evidence, or sample mutation, and Mark as Spam / Not Spam
+  actions are hidden in the UI for read-only viewers.
 - All actor-scoped state — report intent idempotency `(cell_id, actor_account_id, nonce)`, consent flags,
   daily report limits (50/day), outside-ARF budgets (10/day), and cancellation authority — is keyed by
   **`actor_account_id`**, NEVER `receipt_owner_account_id`.
@@ -1228,15 +1234,19 @@ None of these can be done by agents.
     report cleanly via the ≤16 KiB JSON API.
   - `ip_source` records `mx_asserted`, `local_observed`, or `none`; `none` disables outside ARF reporting.
 - **Shared mailboxes, Mark as Spam, atomic commit & crash reconciliation.**
-  - Shared-mailbox member (distinct from `receipt_owner_account_id`) can report using the shared copy's
-    receipt; non-members are refused; `junkFuture: true` on a shared mailbox is hidden in UI and refused
-    with `400 shared_mailbox_junk_future_unsupported`.
-  - Two shared-mailbox members reporting the same message get independent intents `(cell_id,
-    actor_account_id, nonce)`, independent consent/budgets, shared contributor rows on `domain_report_evidence`
-    and `review_samples`, and Actor A's `Not Spam` leaves Actor B's sample, evidence contribution, rate-limited
-    ARF, and shared Junk placement intact (deleting the sample/evidence only when B also cancels). Two actors
-    in one org reporting distinct deliveries (`cid-A` vs `cid-B`), even with **byte-identical MIME**, return
-    `sample_state = 'org_slot_full'` for `cid-B` without ever attaching `cid-B` to `cid-A`'s sample.
+  - Shared-mailbox permission boundary: an ordinary read-only `mailbox_members` member presenting a valid
+    receipt receives `403` across all spam-report endpoints (`POST /api/mail/spam-reports`, `/destination`,
+    `/state`, and **Not Spam**) with zero folder move, intent, RDAP lookup, complaint, ARF, evidence, or
+    sample mutation, while the mailbox owner (and any member explicitly granted a separately administered
+    write/report capability) succeeds; non-members are refused; `junkFuture: true` on a shared mailbox is
+    hidden in UI and refused with `400 shared_mailbox_junk_future_unsupported`.
+  - Two report-authorized actors on one shared mailbox (e.g., owner and a write/report-capable member)
+    reporting the same message get independent intents `(cell_id, actor_account_id, nonce)`, independent
+    consent/budgets, shared contributor rows on `domain_report_evidence` and `review_samples`, and Actor A's
+    `Not Spam` leaves Actor B's sample, evidence contribution, rate-limited ARF, and shared Junk placement
+    intact (deleting the sample/evidence only when B also cancels). Two actors in one org reporting distinct
+    deliveries (`cid-A` vs `cid-B`), even with **byte-identical MIME**, return `sample_state =
+    'org_slot_full'` for `cid-B` without ever attaching `cid-B` to `cid-A`'s sample.
   - Unauthenticated sender gets Junk only: no authenticated-sender Junk entry, no sample, and no evidence row.
   - Spoofed unauthenticated `From` matching a junked authenticated sender is NOT matched by the
     authenticated-sender Junk store.
@@ -1270,14 +1280,18 @@ None of these can be done by agents.
     `domain_report_evidence` rows; a final cancellation racing a same-message contributor attachment
     serializes cleanly under `domain_review_state` + parent-row `FOR UPDATE` locks with zero orphans and zero
     lost consent.
-  - Atomic 50-report/day meter test (cold first-use) & overflow cancellation race: starting from a brand-new
-    or unbackfilled migrated actor with **no pre-existing `actor_daily_report_meters` row**, 100 simultaneous
-    unique valid reports produce **exactly 50** recorded intents (and the remaining 50 perform generation-
-    fenced Move to Junk only with zero DB intents/capsules/evidence/samples); pausing an overflow request
-    between Transaction 1 rollback and its Move to Junk while **Not Spam** runs leaves the message in Inbox
-    under both mailbox-lock serializations (Not Spam's `cancel_fence_generation` wins before the overflow move,
-    and Not Spam's pending reversal moves the message back to Inbox if the overflow move acquired the mailbox
-    lock first).
+  - Atomic 50-report/day meter test (cold first-use) & overflow cancellation race matrix: starting from a
+    brand-new or unbackfilled migrated actor with **no pre-existing `actor_daily_report_meters` row**, 100
+    simultaneous unique valid reports produce **exactly 50** recorded intents (and the remaining 50 perform
+    generation-fenced Move to Junk only with zero DB intents/capsules/evidence/samples); run a matrix across
+    Case A (first-use) and Case B (overflow during deliberate reactivation of a canceled intent), both
+    mailbox-lock serializations, and both personal and report-authorized shared mailboxes, pausing the
+    overflow request between Transaction 1 rollback and its Move to Junk while **Not Spam** runs — asserting
+    (a) **Not Spam** wins under both serializations (via `cancel_fence_generation` when reversal runs first,
+    or via pending reversal moving back to Inbox when overflow runs first), (b) actor-scoped fences preserve
+    another report-authorized shared-mailbox member's active Junk link, and (c) no PostgreSQL lock is held
+    while acquiring the mailbox write lock and the mailbox write lock is released before the PostgreSQL
+    completion CAS.
   - Pre-intent cancellation fence test (`TestSpamReportPreIntentCancellationWins`): pause a `POST
     /api/mail/spam-reports` request during a cache-miss RDAP/ASN lookup before Transaction 1 begins, submit
     **Not Spam** for the same `(cell_id, actor_account_id, nonce)`, and verify: (a) **Not Spam** persists an
