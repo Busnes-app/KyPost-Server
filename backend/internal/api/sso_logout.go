@@ -77,6 +77,7 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "invalid logout token", http.StatusBadRequest)
 		return
 	}
+	logoutOrg := ""
 	if s.multiTenant() {
 		switch s.logoutOrgStatus(r.Context(), token, settings.IssuerURL, claims.Subject) {
 		case http.StatusBadRequest:
@@ -86,6 +87,7 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 			writeUnavailable(w)
 			return
 		}
+		logoutOrg = sso.LogoutOrg(token)
 	}
 
 	retain := time.Now().Add(ssoLoginLifetime)
@@ -96,7 +98,7 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 	// the provider's retry is not refused as a replay. A replayed token ends them again,
 	// which only repeats a logout.
 	event := sso.NewLogoutEvent(settings.ClientID, claims, retain)
-	revoked, err := s.revokeSessionsCoveredBy(event)
+	revoked, err := s.revokeSessionsCoveredBy(r.Context(), event, logoutOrg)
 	if err != nil {
 		s.logger.Error("SSO logout not applied: its sessions could not be ended", "error", err.Error())
 		writeUnavailable(w)
@@ -115,7 +117,7 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 	// Once more after recording, for a sign-in that minted a covered session in between
 	// (recorded logouts fence later sign-ins). A failure here is finished by the retry,
 	// whose first pass above ends it.
-	again, err := s.revokeSessionsCoveredBy(event)
+	again, err := s.revokeSessionsCoveredBy(r.Context(), event, logoutOrg)
 	if err != nil {
 		s.logger.Error("SSO logout recorded but a racing session could not be ended", "error", err.Error())
 		writeUnavailable(w)
@@ -157,7 +159,7 @@ func (s *Server) endSSOSessions() error {
 // mode, every native device) the logout addresses and returns how many. Scope is
 // sso.LogoutEvent.Covers: a session by its sid, or a subject's sessions issued
 // no later than the token.
-func (s *Server) revokeSessionsCoveredBy(event sso.LogoutEvent) (int, error) {
+func (s *Server) revokeSessionsCoveredBy(ctx context.Context, event sso.LogoutEvent, logoutOrg string) (int, error) {
 	if s.ssoSessionsEndFault != nil {
 		if err := s.ssoSessionsEndFault(); err != nil {
 			return 0, err
@@ -166,9 +168,9 @@ func (s *Server) revokeSessionsCoveredBy(event sso.LogoutEvent) (int, error) {
 	var n int
 	var err error
 	if s.shared != nil {
-		ctx, cancel := sharedContext()
+		sctx, cancel := sharedContext()
 		defer cancel()
-		n, err = s.shared.DeleteSSOSessionsWhere(ctx, func(data string) bool {
+		n, err = s.shared.DeleteSSOSessionsWhere(sctx, func(data string) bool {
 			var sess Session
 			return json.Unmarshal([]byte(data), &sess) != nil || event.Covers(sess.SSO)
 		})
@@ -186,7 +188,7 @@ func (s *Server) revokeSessionsCoveredBy(event sso.LogoutEvent) (int, error) {
 		return n, err
 	}
 	if s.multiTenant() && event.Subject != "" {
-		devRevoked, derr := s.revokeNativeDevicesCoveredBy(event)
+		devRevoked, derr := s.revokeNativeDevicesCoveredBy(ctx, event, logoutOrg)
 		if derr != nil {
 			return n, derr
 		}
@@ -196,9 +198,10 @@ func (s *Server) revokeSessionsCoveredBy(event sso.LogoutEvent) (int, error) {
 }
 
 // revokeNativeDevicesCoveredBy removes hosted native devices (and pending
-// approvals) of the user bound to event.Issuer/event.Subject that event covers.
-func (s *Server) revokeNativeDevicesCoveredBy(event sso.LogoutEvent) (int, error) {
-	if s.users == nil {
+// approvals) of the user bound to event.Issuer/event.Subject that event covers,
+// gated by checkAccountOrg against the logout token's verified org_id.
+func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.LogoutEvent, logoutOrg string) (int, error) {
+	if s.users == nil || !config.ValidOrgID(logoutOrg) {
 		return 0, nil
 	}
 	u, err := s.users.GetBySSOSubIssuer(event.Issuer, event.Subject)
@@ -208,9 +211,16 @@ func (s *Server) revokeNativeDevicesCoveredBy(event sso.LogoutEvent) (int, error
 	if err != nil {
 		return 0, err
 	}
+	if err := s.checkAccountOrg(ctx, u, logoutOrg); err != nil {
+		if errors.Is(err, tenancy.ErrOrgMismatch) {
+			s.orgRefused("backchannel_logout", u.ID)
+			return 0, nil
+		}
+		return 0, err
+	}
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
-	release, err := s.holdUserPairing(context.Background(), u.ID)
+	release, err := s.holdUserPairing(ctx, u.ID)
 	if err != nil {
 		return 0, err
 	}

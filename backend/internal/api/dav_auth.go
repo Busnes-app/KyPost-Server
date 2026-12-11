@@ -98,20 +98,17 @@ func (c *davCredentialCache) get(username, password string) (AuthContext, fileId
 }
 
 // currentGeneration snapshots the invalidation counter. Take it BEFORE reading
-// the credential that is about to be verified, and hand it back to put.
+// the credential that is about to be verified, and hand it back to putWithTTL.
 func (c *davCredentialCache) currentGeneration() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.generation
 }
 
-// put caches a verified credential, unless the cache was invalidated since gen
-// was taken — in which case the credential this verification was based on may
-// already have been deleted, and caching it would resurrect it.
-func (c *davCredentialCache) put(gen uint64, file fileIdentity, username, password string, ac AuthContext) {
-	c.putWithTTL(gen, file, username, password, ac, davCredentialTTL)
-}
-
+// putWithTTL caches a verified credential for ttl, unless the cache was
+// invalidated since gen was taken — in which case the credential this
+// verification was based on may already have been deleted, and caching it
+// would resurrect it.
 func (c *davCredentialCache) putWithTTL(gen uint64, file fileIdentity, username, password string, ac AuthContext, ttl time.Duration) {
 	if ttl <= 0 {
 		return

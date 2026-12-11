@@ -417,10 +417,6 @@ func (s *Server) pairingSubscriber(w http.ResponseWriter, userID string) (*state
 	return store, subscriberID, true
 }
 
-func (s *Server) writePairingResponse(w http.ResponseWriter, store *state.Store, subscriberID string, direct bool) {
-	s.writePairingResponseWithSSO(w, store, subscriberID, direct, nil)
-}
-
 func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, subscriberID string, direct bool, ssoID *sso.SessionIdentity) {
 	// Both halves are required, and an unconfigured server mints no token:
 	// PAIRING_SECRET is what signs it, SERVER_BASE_URL is where the device

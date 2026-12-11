@@ -1388,24 +1388,17 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	// Sliding idle window for active users; IssuedAt is deliberately carried
 	// through unchanged and ExpiresAt is clamped to IssuedAt+maxLife so the
 	// absolute ceiling still applies (and export-only sessions stay fixed at 1h).
-	// Only written when the window has moved by sessionSlideGranularity — rewriting
-	// because 40 milliseconds elapsed buys nothing and costs an exclusive lock (or a
-	// database write) on the hot path. A lost race to another request's touch is fine.
-	idle, maxLife := s.sessionLifetimes(sess)
-	if (!s.multiTenant() || !sess.ExportOnly) && now.Sub(sess.ExpiresAt.Add(-idle)) >= sessionSlideGranularity {
+	// Only written when the window advances by sessionSlideGranularity (and is
+	// not already clamped at IssuedAt+maxLife) or an unclaimed keyring binding
+	// has expired — rewriting an unchanged clamped session buys nothing and
+	// costs an exclusive lock (or a database write) on every hot-path request.
+	probe := sess
+	if s.advanceSessionOnActivity(&probe, now) {
 		if _, err := s.changeSession(r.Context(), cookie.Value, func(cur *Session) bool {
 			if s.sessionExpired(*cur, now) {
 				return false
 			}
-			next := now.Add(idle)
-			if hard := cur.IssuedAt.Add(maxLife); next.After(hard) {
-				next = hard
-			}
-			cur.ExpiresAt = next
-			if cur.KeyringBinding != nil && now.Sub(cur.KeyringBindingAt) >= keyringhandoff.BindingTTL {
-				cur.KeyringBinding, cur.KeyringBindingAt, cur.KeyringDelivered = nil, time.Time{}, false // never claimed
-			}
-			return true
+			return s.advanceSessionOnActivity(cur, now)
 		}); err != nil {
 			return AuthContext{}, false, err
 		}
@@ -1458,6 +1451,29 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		// credential and csrfCheckOK must enforce the double submit.
 		SessionCSRFToken: sess.CSRFToken,
 	}, true, nil
+}
+
+// advanceSessionOnActivity applies activity updates to cur at now (clamped
+// sliding idle window and expired unclaimed keyring binding cleanup) and
+// reports whether any field changed so callers skip redundant session writes.
+func (s *Server) advanceSessionOnActivity(cur *Session, now time.Time) bool {
+	changed := false
+	idle, maxLife := s.sessionLifetimes(*cur)
+	if !s.multiTenant() || !cur.ExportOnly {
+		next := now.Add(idle)
+		if hard := cur.IssuedAt.Add(maxLife); next.After(hard) {
+			next = hard
+		}
+		if next.After(cur.ExpiresAt) && now.Sub(cur.ExpiresAt.Add(-idle)) >= sessionSlideGranularity {
+			cur.ExpiresAt = next
+			changed = true
+		}
+	}
+	if cur.KeyringBinding != nil && now.Sub(cur.KeyringBindingAt) >= keyringhandoff.BindingTTL {
+		cur.KeyringBinding, cur.KeyringBindingAt, cur.KeyringDelivered = nil, time.Time{}, false // never claimed
+		changed = true
+	}
+	return changed
 }
 
 // mustChangePasswordExemptPaths are the only authenticated routes a user with

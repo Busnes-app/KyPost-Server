@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -53,7 +54,7 @@ func TestHostedWebSessionCeiling(t *testing.T) {
 		t.Fatalf("multi sign-in: %d cookie=%v", rec.Code, cookie)
 	}
 	if cookie.MaxAge <= 0 || cookie.MaxAge > int((24*time.Hour).Seconds()) {
-		t.Fatalf("hosted kypost_session MaxAge = %d, want in (0, %d]", cookie.MaxAge, int((24*time.Hour).Seconds()))
+		t.Fatalf("hosted kypost_session MaxAge = %d, want in (0, %d]", cookie.MaxAge, int((24 * time.Hour).Seconds()))
 	}
 	if cookie.Expires.IsZero() || cookie.Expires.After(before.Add(24*time.Hour+10*time.Second)) {
 		t.Fatalf("hosted kypost_session Expires = %v, want <= +24h", cookie.Expires)
@@ -106,6 +107,34 @@ func TestHostedWebSessionCeiling(t *testing.T) {
 	hardCap := issued20h.Add(24 * time.Hour)
 	if clamped.ExpiresAt.After(hardCap.Add(time.Second)) {
 		t.Fatalf("slid ExpiresAt=%v exceeded 24h absolute cap %v", clamped.ExpiresAt, hardCap)
+	}
+	// Repeated requests after clamping must be a no-op write (no exclusive lock / DB write
+	// once ExpiresAt is already at IssuedAt+24h), unless another field needs cleanup.
+	clampedProbe := clamped
+	if srv.advanceSessionOnActivity(&clampedProbe, now.Add(time.Hour)) {
+		t.Fatalf("clamped session reported a write on repeated activity: before=%v after=%v", clamped.ExpiresAt, clampedProbe.ExpiresAt)
+	}
+	if written, err := srv.changeSession(context.Background(), cookie.Value, func(cur *Session) bool {
+		return srv.advanceSessionOnActivity(cur, now.Add(time.Hour))
+	}); err != nil || written {
+		t.Fatalf("clamped session wrote on repeated activity: written=%v err=%v", written, err)
+	}
+	if !sessionAlive(srv, cookie) {
+		t.Fatal("repeated request on clamped hosted session was rejected")
+	}
+	afterRepeat, ok, err := srv.lookupSession(context.Background(), cookie.Value)
+	if err != nil || !ok {
+		t.Fatalf("lookupSession after repeat: ok=%v err=%v", ok, err)
+	}
+	if !afterRepeat.ExpiresAt.Equal(clamped.ExpiresAt) {
+		t.Fatalf("clamped ExpiresAt drifted across repeated request: before=%v after=%v", clamped.ExpiresAt, afterRepeat.ExpiresAt)
+	}
+	// An expired unclaimed keyring binding on a clamped session still triggers cleanup.
+	clampedWithBinding := clamped
+	clampedWithBinding.KeyringBinding = &keyringhandoff.Binding{}
+	clampedWithBinding.KeyringBindingAt = now.Add(-keyringhandoff.BindingTTL - time.Second)
+	if !srv.advanceSessionOnActivity(&clampedWithBinding, now) || clampedWithBinding.KeyringBinding != nil {
+		t.Fatal("expired unclaimed keyring binding was not cleared on clamped session")
 	}
 
 	// Absolute cap at 24h boundary: even with ExpiresAt in the future, must fail.
