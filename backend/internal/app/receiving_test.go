@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -39,6 +40,11 @@ func receivingFixture(t *testing.T) (*receivingRuntime, []users.User) {
 
 // receivingFixtureIn is receivingFixture with accounts one and two bound to orgs.
 func receivingFixtureIn(t *testing.T, orgs ...string) (*receivingRuntime, []users.User) {
+	t.Helper()
+	return receivingFixtureWithLimit(t, 5<<20, orgs...)
+}
+
+func receivingFixtureWithLimit(t *testing.T, limit int64, orgs ...string) (*receivingRuntime, []users.User) {
 	t.Helper()
 	ctx := context.Background()
 	configDir, stateDir := t.TempDir(), t.TempDir()
@@ -84,7 +90,7 @@ func receivingFixtureIn(t *testing.T, orgs ...string) (*receivingRuntime, []user
 		if _, err := r.life.ApplyDirectoryUser(issuer, ev, resource, sso.EventDigest(ev.Type, raw), func() (bool, error) { return false, nil }); err != nil {
 			t.Fatal(err)
 		}
-		u, err := r.life.AllocateNativeAccount(ctx, stateDir, issuer, subject, r.domains, accounts, mailbox.Limits{MessageBytes: 5 << 20, PayloadBytes: 32 << 20, Records: 10000}, orgs[i])
+		u, err := r.life.AllocateNativeAccount(ctx, stateDir, issuer, subject, r.domains, accounts, mailbox.Limits{MessageBytes: limit, PayloadBytes: 32 << 20, Records: 10000}, orgs[i])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,7 +146,7 @@ func TestNativeReceivingCommitsFrozenRecipientsWithoutIMAP(t *testing.T) {
 		}
 		got, err := s.Raw(ctx, "INBOX", 1)
 		_ = s.Close()
-		if err != nil || !bytes.Equal(got, raw) {
+		if err != nil || !bytes.Equal(receipt.Strip(got), raw) {
 			t.Fatalf("frozen owner lost exact raw message: %v", err)
 		}
 	}
@@ -475,7 +481,7 @@ func TestNativeReceivingPartialQuotaFailureRetriesWithoutDuplicate(t *testing.T)
 			t.Fatal("retry replaced first owner's committed receipt")
 		}
 		got, err := store.Raw(ctx, "INBOX", messages[0].ID)
-		if err != nil || !bytes.Equal(got, raw) {
+		if err != nil || !bytes.Equal(receipt.Strip(got), raw) {
 			t.Fatalf("owner %d lost accepted bytes: %v", index, err)
 		}
 	}

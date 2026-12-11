@@ -181,14 +181,7 @@ func (c *Client) raw(ctx context.Context, folder string, uid int) ([]byte, error
 	if uid <= 0 {
 		return nil, ErrNotFound
 	}
-	raw, err := c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(raw)) > mailmsg.MaxInboundMessageBytes {
-		return nil, mailmsg.ErrMessageTooLarge
-	}
-	return raw, nil
+	return c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
 }
 
 // parsed reads through raw; its callers admit first.

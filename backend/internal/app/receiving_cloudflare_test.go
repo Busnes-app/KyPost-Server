@@ -23,6 +23,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
@@ -99,7 +100,7 @@ func TestCloudflarePickupPermanentReceiptReplayAndNamespace(t *testing.T) {
 	}
 	got, err := store.Raw(ctx, "INBOX", 1)
 	_ = store.Close()
-	if err != nil || !bytes.Equal(got, raw) {
+	if err != nil || !bytes.Equal(receipt.Strip(got), raw) {
 		t.Fatal("binary MIME changed", err)
 	}
 	db, err := sql.Open("sqlite", filepath.Join(r.stateDir, "users", created[0].ID, "mailbox", "mailbox.db"))

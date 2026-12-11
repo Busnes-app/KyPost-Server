@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -311,9 +313,9 @@ func TestReceivingConcurrentPoolAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	raw := []byte("From: sender@outside.test\r\nSubject: concurrent DATA\r\n\r\nbody")
+	raw := []byte("From: sender@outside.test\r\nSubject: concurrent DATA\r\n\r\n" + strings.Repeat("a", 4096))
 	const pool = 20_000_000_000
-	setPool(t, db, receivingOrgA, tenancy.Grant{PoolBytes: pool, OrgUsed: pool + tenancy.PoolOverage(pool) - int64(len(raw)), OverSince: time.Now().Add(-time.Hour)})
+	setPool(t, db, receivingOrgA, tenancy.Grant{PoolBytes: pool, OrgUsed: pool + tenancy.PoolOverage(pool) - int64(len(raw)+receipt.MaxHeader+2), OverSince: time.Now().Add(-time.Hour)})
 	type result struct {
 		id  string
 		err error
@@ -347,7 +349,11 @@ func TestReceivingConcurrentPoolAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.Used != int64(len(raw)) {
+	acceptedDelivery, err := r.holding.Get(ctx, receivingGateway, accepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Used != acceptedDelivery.Size(acceptedDelivery.Bindings[0].Mailbox) {
 		t.Fatalf("charged %d bytes", before.Used)
 	}
 	if err := r.accept(ctx, accepted, tlsSender, bytes.NewReader(raw)); err != nil {
