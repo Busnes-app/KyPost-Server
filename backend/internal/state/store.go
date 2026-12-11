@@ -213,6 +213,11 @@ func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
 		}
 	}
 
+	if err := sealStoredPushAuth(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
 	// Close the handle when the last reference to this Store goes away.
 	//
 	// A Store is cached and handed out as a bare pointer (api.Server's per-user
@@ -979,6 +984,10 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt); err != nil {
 			return nil, err
 		}
+		var err error
+		if n.Auth, err = openPushAuth("notifications", n.Endpoint, n.Auth); err != nil {
+			return nil, err
+		}
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -1042,13 +1051,17 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			`SELECT COALESCE(MAX(seq), -1) + 1 FROM notifications`).Scan(&seq); err != nil {
 			return err
 		}
-		_, err := tx.Exec(
+		sealed, err := sealPushAuth("notifications", sub.Endpoint, sub.Auth)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(
 			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
 			 VALUES(?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(endpoint) DO UPDATE SET
 			   auth = excluded.auth, p256dh = excluded.p256dh,
 			   user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
-			sub.Endpoint, sub.Auth, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
 		return err
 	})
 }
@@ -1084,6 +1097,9 @@ func scanDevice(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	if err == nil {
 		d.OpenPGP, err = decodeOpenPGP(openpgp)
 	}
+	if err == nil {
+		d.Auth, err = openPushAuth("native_devices", d.DeviceID, d.Auth)
+	}
 	d.MFAApprover = approver == 1
 	d.EncryptionEnrolled = enrolled == 1
 	return d, err
@@ -1095,6 +1111,10 @@ func insertDevice(e execer, d NativeDevice, seq int) error {
 		return err
 	}
 	openpgp, err := encodeOpenPGP(d.OpenPGP)
+	if err != nil {
+		return err
+	}
+	sealed, err := sealPushAuth("native_devices", d.DeviceID, d.Auth)
 	if err != nil {
 		return err
 	}
@@ -1119,7 +1139,7 @@ func insertDevice(e execer, d NativeDevice, seq int) error {
 		d.DeviceID, d.Platform, d.PushToken, d.DeviceName, d.AppVersion, d.UserAgent,
 		d.RegisteredAt, d.UpdatedAt, d.UserID, boolToInt(d.MFAApprover), d.Transport, d.SecretHash,
 		d.EnrollmentPublicKey, d.EnrollmentKeyAt, boolToInt(d.EncryptionEnrolled),
-		d.P256DH, d.Auth, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp, seq)
+		d.P256DH, sealed, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp, seq)
 	return err
 }
 
@@ -1600,9 +1620,14 @@ func (s *Store) SetNativeDeviceMFAApprover(deviceID string, approver bool) (bool
 // replaced the secret meanwhile is not updated. updated=false means no device
 // matches deviceID and secretHash.
 func (s *Store) SetNativeDevicePush(deviceID, secretHash, transport, pushToken, p256dh, auth string) (bool, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	sealed, err := sealPushAuth("native_devices", deviceID, auth)
+	if err != nil {
+		return false, err
+	}
 	res, err := s.db.Exec(
 		`UPDATE native_devices SET transport = ?, push_token = ?, p256dh = ?, auth = ?, updated_at = ? WHERE device_id = ? AND secret_hash = ?`,
-		transport, strings.TrimSpace(pushToken), p256dh, auth, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID), secretHash)
+		transport, strings.TrimSpace(pushToken), p256dh, sealed, time.Now().UTC().Format(time.RFC3339), deviceID, secretHash)
 	if err != nil {
 		return false, err
 	}
