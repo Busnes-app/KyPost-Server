@@ -632,12 +632,63 @@ Receiving requires an active key whose seed matches the database's public key. T
 
 To invalidate a key, run `receiving receipt-keys revoke --confirm <kid>` from the same receiving container. Revocation waits for existing verification transactions and takes effect at commit. Revoking the current signing key suspends new receipt signing until an operator activates another key. Repeat an interrupted rotation to resume a published candidate.
 
+### Hosted per-cell feedback
+
+Follow [hosted per-cell enrollment](DIRECT_DELIVERY.md#hosted-per-cell-enrollment)
+to set the sending key and selector. Configure the same selector and exact
+`KYPOST_DIRECT_REPORTERS` rules on each receiving replica. The MX host fetches
+only its own feedback domain over the existing pinned TLS connection when
+generating the Maddy profile. Upgrade the replica and the MX helper, then refresh
+the profile before publishing that domain's MX records.
+
+Feedback intake runs on a **dedicated Maddy SMTP listener** (`mx-feedback-smtp.sock`)
+separate from the 25 MiB mailbox listener (`mx-smtp.sock`), with `max_message_size 320K`,
+`max_header_size 32K` and `buffer ram`. Publish it on its own bind address using
+`docker compose -f docker-compose.mx.yml -f docker-compose.mx-feedback.yml up -d` with
+`KYPOST_FEEDBACK_SMTP_BIND` (and optional `KYPOST_FEEDBACK_SMTP_PORT`, default `25`), which
+sets `KYPOST_RECEIVING_FEEDBACK_LISTEN=0.0.0.0:2526` and runs `receiving mx-proxy --feedback`.
+Point `<code>.fb.krotrimail.com` MX records only at that cell's feedback listener address.
+The mailbox listener routes only customer/relay domains and refuses feedback domains at `RCPT`;
+the feedback listener routes only the cell's feedback domain and refuses mailbox domains at
+`RCPT`. Helper and replica checks also refuse any mixed mailbox and feedback recipient list
+before reading message bytes.
+
+SMTP accepts `fbl@<code>.fb.krotrimail.com` for ARF and
+`b+<48-lowercase-hex>@<code>.fb.krotrimail.com` for DSN. The signed report
+determines its kind, and every accepted bounce address must match its returned
+delivery ID. A report addressed to both routes is processed once. The feedback namespace is reserved.
+Foreign feedback domains and unknown local parts get a permanent RCPT refusal
+without mailbox lookup or a request to another cell. Reports go directly to the
+feedback ledger and never enter the mailbox spool or scanner.
+
+Reports are capped at 256 KiB (`directfeedback.MaxReport`), and the dedicated
+feedback listener stops Maddy RAM buffering at 320 KiB (instead of 25 MiB).
+Declared `MAIL FROM ... SIZE` or `BDAT` transfers above 320 KiB get an immediate
+`552 5.3.4 Max message size exceeded` without buffering; headers above 32 KiB get
+`552 5.3.4 Maximum header size exceeded`; reports between 256 KiB + 1 byte and
+320 KiB (including omitted or understated `SIZE`) get `552 5.3.4 "Feedback report
+exceeds 256 KiB"` from `receiving feedback`; omitted or understated `SIZE` `DATA`
+floods above 320 KiB stop buffering at 320 KiB and are permanently rejected (pinned
+Maddy 0.9.5 maps `go-smtp`'s `DATA` buffer size error to `554 5.0.0` on the wire
+while logging `SMTP error 552: Maximum message size exceeded`). Alert on Maddy
+`DATA error` entries carrying either `exit_code=15` with
+`smtp_msg="Feedback report exceeds 256 KiB"` or
+`SMTP error 552: Maximum message size exceeded`, and on replica/MX warnings with
+`task_id=direct-feedback` and `result=report_too_large`.
+Measure actual reports before revisiting the limit. Collectors can continue using
+the HTTPS endpoint with the same report authentication and size bounds.
+
 ### Hosted MX sizing
 
 Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**
 container limit. The profile allows 64 simultaneous TCP sessions including before
-`MAIL`, and eight per IPv4 address or IPv6 /64 by default. Explicit limits below
-64/8 sessions or 6,000/600 transactions per minute (global/peer) are refused. A
+`MAIL`, and eight per IPv4 address or IPv6 /64 by default (shared across both
+the primary mailbox listener and the optional `--feedback` listener in one proxy
+admission gate, with Maddy's concurrency and rate limits partitioned across the
+two listeners — 48/6 sessions and 5,400/540 tx/min for mailbox, 16/2 sessions and
+600/60 tx/min for feedback by default — so their sum stays within the single
+qualified host budget). Explicit limits below 64/8 sessions or 6,000/600
+transactions per minute (global/peer) are refused. A
 peer can never be configured for more than half the TCP sessions. Excess TCP
 connections close without an SMTP acceptance; senders retry. The TCP cap is not
 tenant-aware before `RCPT`. The receiving buffer caps each org's staged records

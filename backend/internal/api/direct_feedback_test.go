@@ -104,6 +104,7 @@ func TestDirectFeedbackAuthenticatesReporterAndFrozenTenant(t *testing.T) {
 		{"body token changed to another tenant", bytes.ReplaceAll(valid, []byte(a.ID), []byte(b.ID)), 403},
 		{"unsigned MIME type", sign(raw, "From", "Date"), 403},
 		{"unsigned date", sign(raw, "From", "Content-Type"), 403},
+		{"required fields split across signatures", sign(string(sign(raw, "From", "Date")), "From", "Content-Type"), 403},
 		{"enrolled signer but foreign recipient domain", sign(directReportMIME(b.ID, state.SESHard, b.Recipient)), 403},
 		{"signed report cannot redirect a recipient", sign(directReportMIME(a.ID, state.SESHard, b.Recipient)), 204},
 		{"unsigned ARF", []byte(directReportMIME(a.ID, state.SESComplaint, "")), 403},

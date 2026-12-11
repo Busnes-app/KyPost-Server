@@ -110,15 +110,24 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID s
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
-		messageID, userID, orgID, now, recipients); err != nil {
+	canonicalID, existingUser, _, err := resolveSESMessage(ctx, tx, messageID)
+	if err != nil {
 		return err
 	}
-	// Use the stored owner, even when a retry found an existing mapping.
-	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&userID); err != nil {
-		return err
+	if canonicalID == "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ses_messages(message_id,user_id,org_id,at,recipients) VALUES(?,?,?,?,?) ON CONFLICT(message_id) DO NOTHING`,
+			messageID, userID, orgID, now, recipients); err != nil {
+			return err
+		}
+		// Use the stored owner, even when a retry found an existing mapping.
+		if err := tx.QueryRowContext(ctx, `SELECT user_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&userID); err != nil {
+			return err
+		}
+		canonicalID = messageID
+	} else {
+		userID = existingUser
 	}
-	if err := drainSESPending(ctx, tx, messageID, userID, now); err != nil {
+	if err := drainSESPending(ctx, tx, messageID, canonicalID, userID, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -150,11 +159,32 @@ func (s *Store) SweepSES(ctx context.Context, now int64) error {
 	return nil
 }
 
+func resolveSESMessage(ctx context.Context, db directReader, messageID string) (canonicalID, userID, orgID string, err error) {
+	err = db.QueryRowContext(ctx, `SELECT message_id, user_id, org_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&canonicalID, &userID, &orgID)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return canonicalID, userID, orgID, err
+	}
+	err = db.QueryRowContext(ctx, `SELECT m.message_id, m.user_id, m.org_id
+		FROM ses_message_aliases a JOIN ses_messages m ON m.message_id=a.canonical_id
+		WHERE a.message_id=?`, messageID).Scan(&canonicalID, &userID, &orgID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", nil
+	}
+	return canonicalID, userID, orgID, err
+}
+
+func canonicalDirectEventID(id, canonicalID, kind string) string {
+	if strings.HasPrefix(canonicalID, "direct:") && (kind == SESHard || kind == SESComplaint) {
+		return canonicalID + ":" + kind
+	}
+	return id
+}
+
 // drainSESPending runs in the mapping's write transaction, serialized against
 // HoldSESEvent on both SQLite and PostgreSQL. The mapping, suppressions and
 // pending deletes commit together, or all roll back.
-func drainSESPending(ctx context.Context, tx *sql.Tx, messageID, userID string, now int64) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id, kind, address FROM ses_pending WHERE message_id=? AND at>?`, messageID, now-sesPendingHold)
+func drainSESPending(ctx context.Context, tx *sql.Tx, pendingMessageID, canonicalMessageID, userID string, now int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id, kind, address FROM ses_pending WHERE message_id=? AND at>?`, pendingMessageID, now-sesPendingHold)
 	if err != nil {
 		return err
 	}
@@ -177,7 +207,8 @@ func drainSESPending(ctx context.Context, tx *sql.Tx, messageID, userID string, 
 		}
 	}
 	for _, h := range held {
-		if _, err := recordSESEvent(ctx, tx, h.id, userID, messageID, h.kind, h.address, now); err != nil {
+		eventID := canonicalDirectEventID(h.id, canonicalMessageID, h.kind)
+		if _, err := recordSESEvent(ctx, tx, eventID, userID, canonicalMessageID, h.kind, h.address, now); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM ses_pending WHERE id=?`, h.id); err != nil {
@@ -196,10 +227,11 @@ func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address s
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var userID string
-	err = tx.QueryRowContext(ctx, `SELECT user_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&userID)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	canonicalID, userID, _, err := resolveSESMessage(ctx, tx, messageID)
+	if err != nil {
+		return false, err
+	}
+	if canonicalID == "" {
 		// Renew an expired copy only if SNS sends the event again.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO ses_pending(id,message_id,kind,address,at) VALUES(?,?,?,?,?)
 			ON CONFLICT(id) DO UPDATE SET at=excluded.at WHERE ses_pending.at<=?`,
@@ -207,13 +239,12 @@ func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address s
 			return false, err
 		}
 		return true, tx.Commit()
-	case err != nil:
-		return false, err
 	}
 	if err := lockSESAccount(ctx, tx, userID); err != nil {
 		return false, err
 	}
-	if _, err := recordSESEvent(ctx, tx, id, userID, messageID, kind, address, now); err != nil {
+	eventID := canonicalDirectEventID(id, canonicalID, kind)
+	if _, err := recordSESEvent(ctx, tx, eventID, userID, canonicalID, kind, address, now); err != nil {
 		return false, err
 	}
 	return false, tx.Commit()
@@ -221,10 +252,7 @@ func (s *Store) HoldSESEvent(ctx context.Context, id, messageID, kind, address s
 
 // SESMessageAccount is the account and org that sent messageID; "" if this install did not.
 func (s *Store) SESMessageAccount(ctx context.Context, messageID string) (userID, orgID string, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT user_id, org_id FROM ses_messages WHERE message_id=?`, messageID).Scan(&userID, &orgID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", nil
-	}
+	_, userID, orgID, err = resolveSESMessage(ctx, s.db, messageID)
 	return userID, orgID, err
 }
 
@@ -237,6 +265,14 @@ func (s *Store) RecordSESEvent(ctx context.Context, id, userID, messageID, kind,
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var canonicalID string
+	err = tx.QueryRowContext(ctx, `SELECT canonical_id FROM ses_message_aliases WHERE message_id=?`, messageID).Scan(&canonicalID)
+	if err == nil && canonicalID != "" {
+		messageID = canonicalID
+		id = canonicalDirectEventID(id, canonicalID, kind)
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
 	added, err := recordSESEvent(ctx, tx, id, userID, messageID, kind, address, now)
 	if err != nil {
 		return false, err

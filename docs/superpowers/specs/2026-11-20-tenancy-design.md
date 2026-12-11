@@ -226,7 +226,7 @@ K6). "Multi-only" means the store or column exists only in a multi install (K3).
 ### Keys (`SECRET_DIR`, `config/config.go:44,52`)
 
 All keys are **P**: one per install, used for every org. Each is listed with what it seals:
-`native-relay.key` (relay settings and DKIM keys), `imap-config.key` (per-user IMAP and CardDAV
+`native-relay.key` (relay settings and customer DKIM keys), `feedback-dkim.pem` (optional cell DKIM signer), `imap-config.key` (per-user IMAP and CardDAV
 client credentials), `totp-secret.key` (TOTP secrets, recovery-code digests and R's fingerprint
 HMAC), `pgp-private-key.key` (users' sealed PGP private keys), `pickup-store.key`, `pairing.key`,
 `pow.key`, `relay-identity.key`, `scheduled-send.key`, `push_relay_key` and `apns_relay_key`,

@@ -20,7 +20,7 @@ import (
 )
 
 func (s *Server) nativeOutbound() sso.NativeOutbound {
-	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), SendLedger: s.globalStore, Install: s.installSendQuota(), Safety: s.globalStore}
+	out := sso.NativeOutbound{ConfigDir: s.configDir, StateRoot: s.stateDir, SecretDir: config.SecretDir(), Accounts: s.users, Domains: s.nativeDomains, Settings: s.ssoStore, Logger: s.logger, Orgs: s.orgGate(), SendLedger: s.globalStore, Install: s.installSendQuota(), Safety: s.globalStore, CellSigner: s.feedbackSigner}
 	if s.multiTenant() {
 		a := s.sendAdmitter()
 		out.Admission = a.Admit
@@ -103,7 +103,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	}
 	unconfirmed := 0
 	queued := false
-	for sequence := 1; sequence < len(deliveries); sequence++ {
+	for sequence := 1; sequence < first.Deliveries; sequence++ {
 		result, err := sender.Submit(r.Context(), mailboxID, id, sequence)
 		queued = queued || result.Queued
 		if !result.Accepted || err != nil {

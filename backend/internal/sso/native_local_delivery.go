@@ -13,6 +13,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -51,7 +52,7 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 	}
 	rcpt := strings.ToLower(strings.TrimSpace(c.delivery.Recipients[0]))
 	rcptDomain := AddressDomain(rcpt)
-	if rcptDomain == "" || !strings.Contains(rcpt, "@") {
+	if rcptDomain == "" || !strings.Contains(rcpt, "@") || directfeedback.InNamespace(rcptDomain) {
 		return &textproto.Error{Code: 550, Msg: "unknown recipient"}
 	}
 

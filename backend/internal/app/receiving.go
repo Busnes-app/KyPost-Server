@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -198,13 +199,14 @@ func (r *receivingRuntime) sameOrgCopies(ctx context.Context, current map[string
 }
 
 type receivingRuntime struct {
-	gateway   string
-	configDir string
-	stateDir  string
-	accounts  *users.Store
-	life      *sso.LifecycleStore
-	domains   *sso.NativeDomainStore
-	holding   *ingress.Store
+	gateway        string
+	feedbackDomain string
+	configDir      string
+	stateDir       string
+	accounts       *users.Store
+	life           *sso.LifecycleStore
+	domains        *sso.NativeDomainStore
+	holding        *ingress.Store
 	// senders is the sender block list: the files in single mode, tenancy.db's tables in
 	// multi mode (receiving tier R7). tenancy is that store, nil in single mode.
 	senders ingress.SenderStore
@@ -304,7 +306,7 @@ func runReceivingCommand(args []string, input io.Reader) error {
 	if remote != nil {
 		return remote.forward(ctx, args, input)
 	}
-	if args[0] == "accept" && len(args) == 6 {
+	if args[0] == "feedback" || args[0] == "accept" && len(args) == 6 {
 		return &receivingCommandError{err: errors.New("routed accept requires the hosted MX profile"), code: 1}
 	}
 	if args[0] != "init" {
@@ -341,6 +343,13 @@ func runReceivingCommand(args []string, input io.Reader) error {
 
 // checkReceivingArgs validates a receiving command line before any state opens.
 func checkReceivingArgs(args []string) error {
+	if len(args) == 3 && args[0] == "feedback" && receivingMultiEnv() == nil && ingress.ValidIdentifier(args[1]) && validReceivingRecipients(args[2]) {
+		hasMailbox, hasFeedback := classifyReceivingRecipients(args[2])
+		if hasMailbox || !hasFeedback {
+			return &receivingCommandError{err: errors.New("feedback recipients cannot mix with mailbox recipients"), code: 4}
+		}
+		return nil
+	}
 	// The hosted profile's bind carries the peer IP (RX "The masked relay domain");
 	// a single-tenant bind never does.
 	routedAccept := len(args) == 6 && args[0] == "accept" && receivingMultiEnv() == nil
@@ -375,8 +384,13 @@ func checkReceivingArgs(args []string) error {
 			}
 		}
 	}
-	if routedAccept && !validReceivingRecipients(args[5]) {
-		return errors.New("invalid accepted recipient list")
+	if routedAccept {
+		if !validReceivingRecipients(args[5]) {
+			return errors.New("invalid accepted recipient list")
+		}
+		if hasMailbox, hasFeedback := classifyReceivingRecipients(args[5]); hasFeedback || !hasMailbox {
+			return &receivingCommandError{err: errors.New("mailbox recipients cannot mix with feedback recipients"), code: 4}
+		}
 	}
 	return nil
 }
@@ -397,10 +411,13 @@ func validReceivingRecipients(list string) bool {
 // run executes a checked command on an open runtime: in this process, or in
 // the receiving server for a forwarded one.
 func (r *receivingRuntime) run(ctx context.Context, args []string, input io.Reader) error {
+	if args[0] == "feedback" {
+		return r.receiveFeedback(ctx, args[1], args[2], input)
+	}
 	var err error
 	replayed := false
 	// Archived is terminal, so checking first cannot mislabel new mail.
-	if args[0] != "init" {
+	if args[0] != "init" && (args[0] != "bind" || !directfeedback.InNamespace(sso.AddressDomain(args[3]))) {
 		d, errGet := r.holding.GetMetadata(ctx, r.gatewayID(), args[1])
 		replayed = errGet == nil && d.State == "archived"
 	}
@@ -565,7 +582,11 @@ func openReceivingRuntime(ctx context.Context, initialize bool) (*receivingRunti
 	if !native || !receiving {
 		return nil, errors.New("receiving requires explicit KYPOST_NATIVE_MAIL=true and KYPOST_NATIVE_RECEIVING=true")
 	}
-	r := &receivingRuntime{configDir: config.ConfigDir(), stateDir: config.StateDir()}
+	cell, err := tenancy.CellFeedback()
+	if err != nil {
+		return nil, err
+	}
+	r := &receivingRuntime{configDir: config.ConfigDir(), stateDir: config.StateDir(), feedbackDomain: cell.Domain}
 	for _, path := range []string{r.configDir, r.stateDir} {
 		info, err := os.Lstat(path)
 		if err != nil {
@@ -702,7 +723,7 @@ func (r *receivingRuntime) verifyDomains(ctx context.Context, addresses []string
 			continue
 		}
 		seen[domain] = true
-		if _, configured := domains.Domains[domain]; !configured {
+		if _, configured := domains.Domains[domain]; !configured || directfeedback.InNamespace(domain) {
 			return nil, ingress.ErrRoute
 		}
 		proof, err := r.domains.VerifyDomain(ctx, domain)
@@ -756,6 +777,10 @@ var errInvalidSender = errors.New("invalid envelope sender")
 // first, on source, the hosted profile's peer IP, so an IP past it learns nothing about
 // any address (exit 13); single mode has no source and no budget.
 func (r *receivingRuntime) bindFrom(ctx context.Context, id, sender, recipient, source string) error {
+	if directfeedback.InNamespace(sso.AddressDomain(recipient)) {
+		_, err := r.feedbackRoute(recipient)
+		return err
+	}
 	budget, err := r.probeBudget(ctx, recipient, source)
 	if err != nil {
 		return err
@@ -789,7 +814,7 @@ func (r *receivingRuntime) bindChecked(ctx context.Context, id, sender, recipien
 // expected must accept the current admitted assignment and address.
 func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipient string, expected func(sso.NativeAssignment, sso.NativeAddress) bool) error {
 	parsed, err := mail.ParseAddress(recipient)
-	if err != nil || parsed.Name != "" || parsed.Address != recipient {
+	if err != nil || parsed.Name != "" || parsed.Address != recipient || directfeedback.InNamespace(sso.AddressDomain(recipient)) {
 		return ingress.ErrRoute
 	}
 	// Plus addressing: an active full address wins; otherwise the part before
@@ -930,6 +955,10 @@ func (r *receivingRuntime) frozenAuthority(ctx context.Context, shared bool, d i
 // readReceivingMessage reads accept's message, bounded by ctx and the message
 // limit. A pipe from the SMTP engine gets a kernel-backed read deadline.
 func readReceivingMessage(ctx context.Context, input io.Reader) ([]byte, error) {
+	return readReceivingMessageLimit(ctx, input, receivingLimits.MessageBytes)
+}
+
+func readReceivingMessageLimit(ctx context.Context, input io.Reader, limit int64) ([]byte, error) {
 	if file, ok := input.(*os.File); ok {
 		info, err := file.Stat()
 		if err != nil {
@@ -956,12 +985,15 @@ func readReceivingMessage(ctx context.Context, input io.Reader) ([]byte, error) 
 			input = pipe
 		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(input, receivingLimits.MessageBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(input, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) == 0 || int64(len(raw)) > receivingLimits.MessageBytes {
+	if int64(len(raw)) > limit {
 		return nil, ingress.ErrCapacity
+	}
+	if len(raw) == 0 {
+		return nil, errors.New("missing message body")
 	}
 	return raw, nil
 }
@@ -971,6 +1003,11 @@ func (r *receivingRuntime) accept(ctx context.Context, id, sender string, input 
 }
 
 func (r *receivingRuntime) acceptWithRecipients(ctx context.Context, id, sender string, input io.Reader, recipients string, peer ...string) error {
+	if recipients != "" {
+		if hasMailbox, hasFeedback := classifyReceivingRecipients(recipients); hasFeedback || !hasMailbox {
+			return &receivingCommandError{err: errors.New("mailbox recipients cannot mix with feedback recipients"), code: 4}
+		}
+	}
 	enabled, err := receivingRspamdEnabled()
 	if err != nil {
 		return err

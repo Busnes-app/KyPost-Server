@@ -29,7 +29,9 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -51,9 +53,12 @@ type cellHost struct {
 	gate    atomic.Pointer[func()]
 }
 
-func newCellHost(t *testing.T, masked string) *cellHost {
+func newCellHost(t *testing.T, masked string, setup ...func(*receivingRuntime)) *cellHost {
 	t.Helper()
 	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	for _, configure := range setup {
+		configure(r)
+	}
 	setRelay(t, r, "example.test")
 	ctx := context.Background()
 	if _, err := r.life.AddNativeAlias(ctx, r.stateDir, created[0].ID, masked); err != nil {
@@ -110,7 +115,7 @@ func (c *cellHost) state(t *testing.T, gateway, id string) string {
 }
 
 // cellsHelper sets up this process as cell A's MX host, forwarding to cell B as well.
-func cellsHelper(t *testing.T) (a, b *cellHost, mxKey, mxPin string, remote func(key string)) {
+func cellsHelper(t *testing.T, setup ...func(*receivingRuntime)) (a, b *cellHost, mxKey, mxPin string, remote func(key string)) {
 	t.Helper()
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
 	setObjectStorageEnv(t)
@@ -121,7 +126,7 @@ func cellsHelper(t *testing.T) (a, b *cellHost, mxKey, mxPin string, remote func
 	previous := relayCellFor
 	relayCellFor = fixtureRelayCell
 	t.Cleanup(func() { relayCellFor = previous })
-	a, b = newCellHost(t, "calm.raven.ak7q2xm@example.test"), newCellHost(t, "quiet.otter.bk7q2xm@example.test")
+	a, b = newCellHost(t, "calm.raven.ak7q2xm@example.test", setup...), newCellHost(t, "quiet.otter.bk7q2xm@example.test")
 	keys := t.TempDir()
 	if err := os.Chmod(keys, 0o700); err != nil {
 		t.Fatal(err)
@@ -408,7 +413,11 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 	if hex.EncodeToString(hash[:]) != "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db" {
 		t.Fatal("unqualified receiving binary")
 	}
-	a, b, _, _, _ := cellsHelper(t)
+	feedback := feedbackProvider(t)
+	a, b, _, _, _ := cellsHelper(t, func(r *receivingRuntime) {
+		r.feedbackDomain = testFeedbackDomain
+		r.hostedLookupTXT = feedback.dns
+	})
 	root := t.TempDir()
 	if err := os.Chmod(root, 0o700); err != nil {
 		t.Fatal(err)
@@ -456,34 +465,47 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 		}
 	}()
 	waitMXSocket(t, root)
+	waitSocket(t, mxFeedbackSocket(root))
 	global, peer, err := mxConcurrency(true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go func() { _ = serveMXProxy(l, mxSocket(root), global, peer, mxSessionLifetime) }()
-	conn, err := net.DialTimeout("tcp", address, time.Second)
+	fbListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	if err := conn.SetDeadline(time.Now().Add(25 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	smtp, err := smtp.NewClient(conn, leaf.DNSNames[0])
-	if err != nil {
-		t.Fatal(err)
-	}
+	defer fbListener.Close()
+	go func() { _ = serveMXProxy(fbListener, mxFeedbackSocket(root), global, peer, mxSessionLifetime) }()
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
-	if err := smtp.StartTLS(&tls.Config{RootCAs: roots, ServerName: leaf.DNSNames[0], MinVersion: tls.VersionTLS12}); err != nil {
-		t.Fatal(err)
-	}
-	dataTo := func(rcpt string) {
+	dialTLS := func(target string) *smtp.Client {
 		t.Helper()
-		if err := smtp.Rcpt(rcpt); err != nil {
+		c, err := net.DialTimeout("tcp", target, time.Second)
+		if err != nil {
 			t.Fatal(err)
 		}
-		w, err := smtp.Data()
+		t.Cleanup(func() { _ = c.Close() })
+		if err := c.SetDeadline(time.Now().Add(45 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		client, err := smtp.NewClient(c, leaf.DNSNames[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.StartTLS(&tls.Config{RootCAs: roots, ServerName: leaf.DNSNames[0], MinVersion: tls.VersionTLS12}); err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+	mbSMTP := dialTLS(address)
+	fbSMTP := dialTLS(fbListener.Addr().String())
+	dataTo := func(rcpt string) {
+		t.Helper()
+		if err := mbSMTP.Rcpt(rcpt); err != nil {
+			t.Fatal(err)
+		}
+		w, err := mbSMTP.Data()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -495,15 +517,15 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 		}
 	}
 	b.down.Store(true)
-	if err := smtp.Mail(tlsSender); err != nil {
+	if err := mbSMTP.Mail(tlsSender); err != nil {
 		t.Fatal(err)
 	}
 	var rejection *textproto.Error
 	before := a.conns.Load()
-	if err := smtp.Rcpt("outside@unconfigured.test"); !errors.As(err, &rejection) || rejection.Code < 500 || a.conns.Load() != before {
+	if err := mbSMTP.Rcpt("outside@unconfigured.test"); !errors.As(err, &rejection) || rejection.Code < 500 || a.conns.Load() != before {
 		t.Fatalf("an unconfigured destination reached bind: %v", err)
 	}
-	if err := smtp.Rcpt(b.masked); !errors.As(err, &rejection) || rejection.Code != 451 {
+	if err := mbSMTP.Rcpt(b.masked); !errors.As(err, &rejection) || rejection.Code != 451 {
 		t.Fatalf("down cell RCPT must get 451: %v", err)
 	}
 	before = b.conns.Load()
@@ -521,7 +543,7 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 
 	b.down.Store(false)
 	before = a.conns.Load()
-	if err := smtp.Mail(tlsSender); err != nil {
+	if err := mbSMTP.Mail(tlsSender); err != nil {
 		t.Fatal(err)
 	}
 	dataTo(b.masked)
@@ -534,6 +556,300 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 			t.Fatalf("%s: want one delivery after sender retries B, got %v", c.masked, got)
 		}
 	}
+
+	beforeA, beforeB := a.conns.Load(), b.conns.Load()
+	if err := fbSMTP.Mail(""); err != nil {
+		t.Fatal(err)
+	}
+	for _, rcpt := range []string{"fbl@b.fb.krotrimail.com", "fbl@missing.fb.krotrimail.com", "unknown@" + testFeedbackDomain} {
+		if err := fbSMTP.Rcpt(rcpt); !errors.As(err, &rejection) || rejection.Code < 500 {
+			t.Fatalf("reserved recipient %s: %v", rcpt, err)
+		}
+	}
+	if a.conns.Load() != beforeA+1 || b.conns.Load() != beforeB {
+		t.Fatal("foreign feedback domains passed the MX domain filter")
+	}
+	if err := fbSMTP.Reset(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mixed mailbox + feedback transactions in EITHER RCPT order, with valid, invalid,
+	// and oversized feedback, are rejected at RCPT with 5xx before DATA on both
+	// listeners: zero committed mailbox deliveries and zero feedback-ledger mutations.
+	// On the feedback listener (either order) and mailbox listener (feedback-first),
+	// zero ingress deliveries are staged at all; on mailbox-first order on the mailbox
+	// listener, the first valid mailbox RCPT creates only a bounded staged Bind
+	// reservation (zero accepted/committed body bytes, later discarded by the normal
+	// staged-reservation expiry sweep) before the feedback RCPT is rejected with 550.
+	mixedID := strings.Repeat("d", 48)
+	recordFeedbackFixture(t, a.r.state, a.created[0].ID, receivingOrgA, mixedID, "mixed@external.test")
+	validMixed := feedback.sign(mixedID, state.SESComplaint, "mixed@external.test", "Valid mixed report")
+	invalidMixed := bytes.Replace(validMixed, []byte("Valid mixed report"), []byte("Forged mixed report"), 1)
+	oversizedMixed := feedback.sign(mixedID, state.SESComplaint, "mixed@external.test", strings.Repeat("fixture\r\n", directfeedback.MaxReport/8))
+	mixedPayloads := map[string][]byte{"valid": validMixed, "invalid": invalidMixed, "oversized": oversizedMixed}
+	snapshotIngress := func(c *cellHost, gateway string) (total int, nonStaged int) {
+		list, err := c.r.holding.List(context.Background(), gateway, 0, 100)
+		if err != nil {
+			t.Fatalf("list ingress deliveries: %v", err)
+		}
+		for _, item := range list {
+			if item.State != "staged" {
+				nonStaged++
+			}
+		}
+		return len(list), nonStaged
+	}
+	beforeTotalA, beforeNonStagedA := snapshotIngress(a, "mx-a")
+	beforeTotalB, beforeNonStagedB := snapshotIngress(b, "mx-a")
+	for _, tc := range []struct {
+		listener string
+		client   *smtp.Client
+		order    []string
+	}{
+		{"feedback", fbSMTP, []string{a.masked, "fbl@" + testFeedbackDomain}},
+		{"feedback", fbSMTP, []string{"fbl@" + testFeedbackDomain, a.masked}},
+		{"mailbox", mbSMTP, []string{"fbl@" + testFeedbackDomain, a.masked}},
+	} {
+		for payloadName, payload := range mixedPayloads {
+			err := sendFeedbackSMTP(tc.client, payload, tc.order...)
+			if !errors.As(err, &rejection) || rejection.Code < 500 {
+				t.Fatalf("mixed transaction (%s listener, %v, %s) not rejected with 5xx: %v", tc.listener, tc.order, payloadName, err)
+			}
+			if err := tc.client.Reset(); err != nil {
+				t.Fatalf("reset after mixed rejection (%s, %v, %s): %v", tc.listener, tc.order, payloadName, err)
+			}
+		}
+	}
+	if afterTotalA, _ := snapshotIngress(a, "mx-a"); afterTotalA != beforeTotalA {
+		t.Fatalf("feedback-listener / feedback-first mixed attempts staged ingress rows on cell A: before=%d after=%d", beforeTotalA, afterTotalA)
+	}
+	if afterTotalB, _ := snapshotIngress(b, "mx-a"); afterTotalB != beforeTotalB {
+		t.Fatalf("feedback-listener / feedback-first mixed attempts staged ingress rows on cell B: before=%d after=%d", beforeTotalB, afterTotalB)
+	}
+	for payloadName, payload := range mixedPayloads {
+		err := sendFeedbackSMTP(mbSMTP, payload, a.masked, "fbl@"+testFeedbackDomain)
+		if !errors.As(err, &rejection) || rejection.Code < 500 {
+			t.Fatalf("mixed transaction (mailbox listener, mailbox-first, %s) not rejected with 5xx: %v", payloadName, err)
+		}
+		if err := mbSMTP.Reset(); err != nil {
+			t.Fatalf("reset after mixed rejection (mailbox, mailbox-first, %s): %v", payloadName, err)
+		}
+	}
+	if _, afterNonStagedA := snapshotIngress(a, "mx-a"); afterNonStagedA != beforeNonStagedA {
+		t.Fatalf("mailbox-first mixed attempts committed ingress deliveries on cell A: before=%d after=%d", beforeNonStagedA, afterNonStagedA)
+	}
+	if _, afterNonStagedB := snapshotIngress(b, "mx-a"); afterNonStagedB != beforeNonStagedB {
+		t.Fatalf("mailbox-first mixed attempts committed ingress deliveries on cell B: before=%d after=%d", beforeNonStagedB, afterNonStagedB)
+	}
+	if held, err := a.r.holding.HeldBytesByMailbox(context.Background()); err != nil || len(held) != 0 {
+		t.Fatalf("mixed transactions admitted body bytes into holding store: %v, %v", held, err)
+	}
+	if got, err := a.r.state.Suppressions(context.Background(), a.created[0].ID, time.Now().Unix()); err != nil || len(got) != 0 {
+		t.Fatalf("mixed transactions mutated feedback ledger: %v, %v", got, err)
+	}
+	for _, c := range []*cellHost{a, b} {
+		pass(t, c.r, "import")
+		if got := inbox(t, c.r, c.created[0]); len(got) != 1 {
+			t.Fatalf("mixed transactions mutated mailbox inbox: %v", got)
+		}
+	}
+
+	for _, tc := range []struct {
+		kind, id, original string
+		recipients         []string
+	}{
+		{state.SESComplaint, strings.Repeat("a", 48), "arf@external.test", []string{"fbl@" + testFeedbackDomain, "b+" + strings.Repeat("a", 48) + "@" + testFeedbackDomain}},
+		{state.SESHard, strings.Repeat("b", 48), "dsn@external.test", []string{"b+" + strings.Repeat("b", 48) + "@" + testFeedbackDomain}},
+		// Near-limit valid report (~240 KiB) passes full outer DKIM verification on the 320K listener.
+		{state.SESComplaint, strings.Repeat("e", 48), "nearlimit@external.test", []string{"fbl@" + testFeedbackDomain}},
+	} {
+		recordFeedbackFixture(t, a.r.state, a.created[0].ID, receivingOrgA, tc.id, tc.original)
+		human := "Report"
+		if tc.original == "nearlimit@external.test" {
+			human = strings.Repeat("ok-line!\r\n", 24*1024)
+		}
+		raw := feedback.sign(tc.id, tc.kind, tc.original, human)
+		if err := sendFeedbackSMTP(fbSMTP, raw, tc.recipients...); err != nil {
+			t.Fatalf("signed %s report (%s): %v", tc.kind, tc.original, err)
+		}
+	}
+	got, err := a.r.state.Suppressions(context.Background(), a.created[0].ID, time.Now().Unix())
+	if err != nil || len(got) != 3 || b.conns.Load() != beforeB {
+		t.Fatalf("feedback not processed in its own cell: %v %v, peer calls=%d", got, err, b.conns.Load()-beforeB)
+	}
+
+	// Finding 2: >256 KiB feedback with omitted SIZE and false/understated SIZE rejects with 552 + alert log,
+	// declared oversized SIZE rejects immediately at MAIL FROM with 552, and multi-MiB floods with omitted or
+	// understated SIZE stop at Maddy's 320 KiB feedback cap without buffering 25 MiB in RAM.
+	raw := feedback.sign(strings.Repeat("c", 48), state.SESComplaint, "", strings.Repeat("fixture\r\n", directfeedback.MaxReport/8))
+	for _, tc := range []struct {
+		name string
+		size int // -1 omits SIZE
+	}{
+		{"omitted SIZE", -1},
+		{"understated SIZE", 100},
+	} {
+		err = sendFeedbackSMTPWithSize(fbSMTP, tc.size, raw, "fbl@"+testFeedbackDomain)
+		if !errors.As(err, &rejection) || rejection.Code != 552 {
+			t.Fatalf("oversized SMTP report (%s) did not get 552: %v", tc.name, err)
+		}
+	}
+	logged, err := os.ReadFile(log.Name())
+	if err != nil || bytes.Count(logged, []byte(`"exit_code":15`)) < 2 || bytes.Count(logged, []byte(`"smtp_msg":"Feedback report exceeds 256 KiB"`)) < 2 {
+		t.Fatalf("oversized SMTP reports produced no MX log signal: %v\n%s", err, logged)
+	}
+	// Declared oversized SIZE is refused immediately at MAIL FROM with 552.
+	if err := sendFeedbackSMTPWithSize(fbSMTP, 1<<20, []byte("From: a@b.test\r\n\r\nhi\r\n"), "fbl@"+testFeedbackDomain); !errors.As(err, &rejection) || rejection.Code != 552 {
+		t.Fatalf("declared oversized SIZE did not get immediate 552: %v", err)
+	}
+	// Multi-MiB DATA floods with omitted and false/understated SIZE must not buffer 16-25 MiB in Maddy RAM.
+	hwmBefore := procVmHWMKiB(t, cmd.Process.Pid)
+	connsBeforeFlood := a.conns.Load()
+	floodHeader := []byte("From: reports@reporter.test\r\nSubject: flood\r\n\r\n")
+	floodChunk := bytes.Repeat([]byte(strings.Repeat("x", 78)+"\r\n"), 1024) // 80 KiB
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"16MiB omitted SIZE", -1},
+		{"16MiB understated SIZE", 100},
+	} {
+		err = sendFeedbackSMTPChunks(fbSMTP, tc.size, "fbl@"+testFeedbackDomain, floodHeader, floodChunk, 200) // ~16 MiB
+		if !errors.As(err, &rejection) || rejection.Code < 500 {
+			t.Fatalf("flood (%s) was not rejected with 5xx: %v", tc.name, err)
+		}
+		if err := fbSMTP.Reset(); err != nil {
+			fbSMTP = dialTLS(fbListener.Addr().String())
+		}
+	}
+	hwmAfter := procVmHWMKiB(t, cmd.Process.Pid)
+	// Two 16 MiB floods (32 MiB total) must leave Maddy's peak RSS well below a single 16 MiB buffer.
+	if deltaKiB := hwmAfter - hwmBefore; deltaKiB > 12*1024 {
+		t.Fatalf("Maddy VmHWM grew by %d KiB during 16 MiB feedback floods (before=%d KiB, after=%d KiB)", deltaKiB, hwmBefore, hwmAfter)
+	}
+	// Only the two RCPT binds should have contacted cell A; neither flood should have reached receiving feedback.
+	if gotConns := a.conns.Load() - connsBeforeFlood; gotConns != 2 {
+		t.Fatalf("16 MiB feedback floods contacted replica %d times, want 2 (RCPT bind only)", gotConns)
+	}
+	logged, err = os.ReadFile(log.Name())
+	if err != nil || bytes.Count(logged, []byte(`SMTP error 552: Maximum message size exceeded`)) < 2 {
+		t.Fatalf("16 MiB feedback floods lacked Maddy max_message_size 552 log signal: %v\n%s", err, logged)
+	}
+	if got, err := a.r.state.Suppressions(context.Background(), a.created[0].ID, time.Now().Unix()); err != nil || len(got) != 3 {
+		t.Fatalf("oversized reports or floods mutated feedback ledger: %v %v", got, err)
+	}
+	for _, c := range []*cellHost{a, b} {
+		pass(t, c.r, "import")
+		if got := inbox(t, c.r, c.created[0]); len(got) != 1 {
+			t.Fatal("feedback went to a mailbox", got)
+		}
+	}
+}
+
+func waitSocket(t *testing.T, path string) {
+	t.Helper()
+	limit := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(limit) {
+			t.Fatalf("pinned Maddy did not open socket %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func procVmHWMKiB(t *testing.T, pid int) int64 {
+	t.Helper()
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(line, "VmHWM:"); ok {
+			fields := strings.Fields(rest)
+			if len(fields) >= 1 {
+				v, err := strconv.ParseInt(fields[0], 10, 64)
+				if err == nil {
+					return v
+				}
+			}
+		}
+	}
+	t.Fatalf("VmHWM not found in /proc/%d/status", pid)
+	return 0
+}
+
+func sendFeedbackSMTP(s *smtp.Client, raw []byte, recipients ...string) error {
+	return sendFeedbackSMTPWithSize(s, -1, raw, recipients...)
+}
+
+func sendFeedbackSMTPWithSize(s *smtp.Client, size int, raw []byte, recipients ...string) error {
+	if size < 0 {
+		if err := s.Mail(""); err != nil {
+			return err
+		}
+	} else {
+		id, err := s.Text.Cmd("MAIL FROM:<> SIZE=%d", size)
+		if err != nil {
+			return err
+		}
+		s.Text.StartResponse(id)
+		_, _, err = s.Text.ReadResponse(250)
+		s.Text.EndResponse(id)
+		if err != nil {
+			return err
+		}
+	}
+	for _, recipient := range recipients {
+		if err := s.Rcpt(recipient); err != nil {
+			return err
+		}
+	}
+	w, err := s.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(raw); err != nil {
+		return err
+	}
+	return w.Close()
+}
+
+func sendFeedbackSMTPChunks(s *smtp.Client, size int, recipient string, header, chunk []byte, count int) error {
+	if size < 0 {
+		if err := s.Mail(""); err != nil {
+			return err
+		}
+	} else {
+		id, err := s.Text.Cmd("MAIL FROM:<> SIZE=%d", size)
+		if err != nil {
+			return err
+		}
+		s.Text.StartResponse(id)
+		_, _, err = s.Text.ReadResponse(250)
+		s.Text.EndResponse(id)
+		if err != nil {
+			return err
+		}
+	}
+	if err := s.Rcpt(recipient); err != nil {
+		return err
+	}
+	w, err := s.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	for range count {
+		if _, err := w.Write(chunk); err != nil {
+			return err
+		}
+	}
+	return w.Close()
 }
 
 // An extended 2-character region code (7-prefixed) routes to its cell with the 6 random

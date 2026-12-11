@@ -5,16 +5,25 @@ package sso
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net/textproto"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -525,6 +534,24 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 		Install:    config.HostedSendQuota,
 	}
 
+	signer, txt := testCellSigner(t, secrets)
+	sender.CellSigner, sender.Feedback = signer, ledger
+	assertCopy := func(raw []byte, stream, recipient string) string {
+		t.Helper()
+		signed := imapadapter.DKIMSignedHeadersWithLookup(raw, signer.Domain(), func(name string) ([]string, error) {
+			return txt[strings.TrimSuffix(name, ".")], nil
+		}, "x-kypost-delivery-id", "feedback-id", "from")
+		token := signed["x-kypost-delivery-id"]
+		if !directfeedback.ValidID(token) || signed["feedback-id"] != stream+":a:kypost:krotri" {
+			t.Fatalf("missing platform-signed feedback fields: %v", signed)
+		}
+		d, err := ledger.DirectDelivery(ctx, token)
+		if err != nil || d.UserID != alice.ID || d.OrgID != orgA || d.Recipient != recipient {
+			t.Fatalf("delivery binding: %+v %v", d, err)
+		}
+		return token
+	}
+
 	// Unpaid orgA -> orgB on established domain succeeds locally without native-relay.json.
 	rawLocal := makeRaw("alice@example.test", "bob@example.test", "trial local", "hello across orgs")
 	idLocal, _ := fsutil.NewUUIDv4()
@@ -539,9 +566,11 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 		t.Fatalf("unpaid hosted local send: res=%+v err=%v", res, err)
 	}
 	bobStore := openBox(t, root, bobBox)
-	if n, _ := inboxCountAndBody(t, bobStore, "INBOX"); n != 1 {
+	n, delivered := inboxCountAndBody(t, bobStore, "INBOX")
+	if n != 1 {
 		t.Fatalf("bob INBOX = %d, want 1", n)
 	}
+	assertCopy(delivered, "user", "bob@example.test")
 
 	// Unpaid orgA -> external recipient is still refused with ExternalSendError.
 	rawExt := makeRaw("alice@example.test", "outside@elsewhere.test", "trial ext", "blocked")
@@ -609,6 +638,68 @@ func TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate(t *testing.T) {
 	if n, _ := inboxCountAndBody(t, bobStore, "INBOX"); n != 1 {
 		t.Fatalf("refused org mail landed in bob INBOX: count=%d", n)
 	}
+
+	// KyIdentity's authenticated domain feed identifies the other cell.
+	if err := tenancy.SetSendDomains(ctx, cache, []string{"other-cell.test"}, now); err != nil {
+		t.Fatal(err)
+	}
+	cross := []string{"user@other-cell.test", "alias@other-cell.test"}
+	wire := makeRaw("alice@example.test", cross[0], "cross-cell", "hello")
+	job := mailbox.OutboundJob{From: "alice@example.test", Deliveries: []mailbox.OutboundDelivery{{Recipients: cross, Raw: wire}}, NativeSendEpoch: alice.NativeSendEpoch, PGPRevision: alice.PGPRevision, System: true}
+	relayPath := filepath.Join(cfgDir, "native-relay.json")
+	for _, mode := range []string{"relay", "direct"} {
+		t.Run("cross-cell-"+mode, func(t *testing.T) {
+			profile := mailmsg.DomainRelay{Issuer: nativeIssuer, Domains: []string{"example.test"}, Host: "mx.example.test"}
+			if mode == "direct" {
+				profile.Mode, profile.SourceIP = "direct", "8.8.4.4"
+			} else {
+				profile.Username, profile.Password, profile.Port = "sender", "relay-secret", 465
+			}
+			configured, err := mailmsg.SaveDomainRelay(ctx, relayPath, sender.keyPath(), profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, record := range configured.DKIMRecords(now) {
+				txt[record.RecordName] = []string{record.RecordValue}
+			}
+			var seen []string
+			capture := func(from string, to []string, raw []byte) error {
+				if len(seen) >= len(cross) || !slices.Equal(to, []string{cross[len(seen)]}) {
+					t.Fatalf("cross-cell slot: %v after %v", to, seen)
+				}
+				token := assertCopy(raw, "system", to[0])
+				if mode == "direct" {
+					if from != "b+"+token+"@"+signer.Domain() || imapadapter.DKIMSignedHeadersWithLookup(raw, "example.test", func(name string) ([]string, error) {
+						return txt[strings.TrimSuffix(name, ".")], nil
+					}, "x-kypost-delivery-id")["x-kypost-delivery-id"] != token {
+						t.Fatalf("cross-cell direct copy lacks customer signature or cell envelope: %s", from)
+					}
+				}
+				seen = append(seen, token)
+				return nil
+			}
+			mailmsg.SetRelayTransportForTest(func(from string, to []string, raw []byte) (string, error) { return "", capture(from, to, raw) })
+			mailmsg.SetDirectTransportForTest(capture)
+			t.Cleanup(func() {
+				mailmsg.SetRelayTransportForTest(nil)
+				mailmsg.SetDirectTransportForTest(nil)
+			})
+			id, err := fsutil.NewUUIDv4()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result, err := sender.Send(ctx, alice.ID, id, job); err != nil || !result.Accepted || result.Deliveries != 2 {
+				t.Fatal("cross-cell foreground send", result, err)
+			}
+			if result, err := sender.Submit(ctx, alice.ID, id, 1); err != nil || !result.Accepted {
+				t.Fatal("cross-cell follow-on", result, err)
+			}
+			if len(seen) != 2 || seen[0] == seen[1] {
+				t.Fatal("cross-cell recipients shared an attribution token", seen)
+			}
+		})
+	}
+
 }
 
 // A sender cannot use local delivery to spoof an address it does not own, or to
@@ -656,4 +747,29 @@ func TestNativeLocalDeliveryBlockStoreErrorRetries(t *testing.T) {
 	if n, _ := inboxCountAndBody(t, openBox(t, fx.stateRoot, fx.bobBox), "INBOX"); n != 0 {
 		t.Fatalf("message imported despite unreadable block store: count=%d", n)
 	}
+}
+
+func testCellSigner(t *testing.T, dir string) (mailmsg.FeedbackSigner, map[string][]string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, tenancy.FeedbackDKIMKeyFile)
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := mailmsg.LoadFeedbackSigner(path, "a.fb.krotrimail.com", "a", "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer, map[string][]string{"platform._domainkey." + signer.Domain(): {"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(pub)}}
 }

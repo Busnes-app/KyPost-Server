@@ -92,20 +92,20 @@ func (c DomainRelay) Deliver(from string, recipients []string, msg []byte) error
 // answer (SES's, for bounce and complaint mapping), or "" when there is none.
 // Direct mode has no relay and returns "".
 func (c DomainRelay) DeliverID(from string, recipients []string, msg []byte) (string, error) {
-	return c.deliverID(from, recipients, msg, "")
+	return c.deliverID(from, recipients, msg, "", false, FeedbackSigner{})
 }
 
 // DeliverDirect binds wire attribution and the bounce envelope to an ID already
 // committed by NativeOutbound. A sender-supplied header is never used as the ID.
-func (c DomainRelay) DeliverDirect(from string, recipients []string, msg []byte, id string) error {
+func (c DomainRelay) DeliverDirect(from string, recipients []string, msg []byte, id string, system bool, signer FeedbackSigner) error {
 	if c.Mode != "direct" || !directfeedback.ValidID(id) {
 		return ErrDomainRelay
 	}
-	_, err := c.deliverID(from, recipients, msg, id)
+	_, err := c.deliverID(from, recipients, msg, id, system, signer)
 	return err
 }
 
-func (c DomainRelay) deliverID(from string, recipients []string, msg []byte, directID string) (string, error) {
+func (c DomainRelay) deliverID(from string, recipients []string, msg []byte, directID string, system bool, signer FeedbackSigner) (string, error) {
 	if err := c.Validate(); err != nil {
 		return "", err
 	}
@@ -121,19 +121,27 @@ func (c DomainRelay) deliverID(from string, recipients []string, msg []byte, dir
 		return "", err
 	}
 	if c.Mode == "direct" {
-		if directID != "" {
-			normalized, err = stampDirectID(normalized, directID)
-			if err != nil {
-				return "", err
-			}
-		}
 		envelopeFrom := from
-		if directID != "" && c.FeedbackDomain != "" {
-			envelopeFrom = "b+" + directID + "@" + c.FeedbackDomain
+		feedbackDomain := c.FeedbackDomain
+		if signer.Domain() != "" {
+			feedbackDomain = signer.Domain()
 		}
-		// Never send direct mail unsigned: a missing or broken key is a definite
-		// refusal before any DNS or dial, which the outbox retries.
-		signed, err := c.dkimSign(strings.ToLower(domain), normalized)
+		if directID != "" && feedbackDomain != "" {
+			envelopeFrom = "b+" + directID + "@" + feedbackDomain
+		}
+		// Any missing key is a temporary refusal before DNS or dial.
+		var signed []byte
+		if signer.Domain() != "" {
+			signed, err = c.signFeedback(from, normalized, directID, system, signer)
+		} else {
+			if directID != "" {
+				normalized, err = stampDirectHeaders(normalized, directID, "")
+				if err != nil {
+					return "", err
+				}
+			}
+			signed, err = c.dkimSign(strings.ToLower(domain), normalized)
+		}
 		if err != nil {
 			return "", domainRelaySubmissionError{cause: directRefusal(451)}
 		}
