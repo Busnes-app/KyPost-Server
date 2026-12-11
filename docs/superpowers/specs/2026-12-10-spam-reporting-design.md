@@ -322,10 +322,13 @@ never accepts raw MIME uploads**. Every request across all phases is a bounded J
   `(cell_id, actor_account_id, nonce, mailbox_id, message_id)` with zero external network traffic) returning
   `{intent_status, intent_generation, next_expected_generation, arf_state, krotri_state,
   reactivation_remaining}` where `next_expected_generation` is the exact `expected_generation` value a client
-  must submit next (`0` when neither intent nor fence exists; `f` for a pre-intent fence or `cur` for a
-  `canceled` intent; **`cur - 1`** for an `active` `rate_limited` intent so another tab or device can cleanly
-  retry the `429`; and `null` when `active` and not `rate_limited`), and hides the outside-report checkbox if
-  an outside ARF is already irreversible (`in_flight` / `sent` / `unknown`).
+  must submit next for a caller who holds mailbox ownership or active write/report capability (`0` when neither
+  intent nor fence exists; `f` for a pre-intent fence or `cur` for a `canceled` intent; **`cur - 1`** for an
+  `active` `rate_limited` intent so another tab or device can cleanly retry the `429`; and `null` when
+  `active` and not `rate_limited`). For own-intent-only access after write/report capability revocation (or
+  removal from `mailbox_members`), **`next_expected_generation` is always `null`** regardless of `intent_status`
+  or `arf_state` (never advertising retry or reactivation generations to revoked actors). The UI also hides the
+  outside-report checkbox if an outside ARF is already irreversible (`in_flight` / `sent` / `unknown`).
 - **P4** adds `reportOutside` (boolean), and `POST /api/mail/spam-reports/destination` accepts `{messageRef,
   receipt, expected_generation}` (with `expected_generation` supplied from `next_expected_generation` returned
   by `POST /api/mail/spam-reports/state`) and returns the same state summary alongside the resolved abuse
@@ -429,18 +432,21 @@ effects run outside that transaction, with explicit durable input/fence contract
    - Then, inside **one PostgreSQL transaction**, acquire locks in strict ascending order (`1 → 8`) shared by
      every writer to prevent deadlocks:
    1. **Reacquire linearizable key lock, serialize per-nonce fence, & revalidate on `clock_timestamp()`:**
-      - Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` FIRST, then acquire exclusive
-        `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))` (domain-separated
-        64-bit hash key, always acquired at this exact position before any row locks so concurrent report
-        creation, `429` retry, **Not Spam**, and `api-sweepers` fence pruning for the same `(cell_id,
-        actor_account_id, nonce)` serialize cleanly without deadlocks).
-      - Under both held advisory locks, **first authenticate the receipt and bindings** before reading or
-        returning any generation state: verify caller authorization on `messageRef.mailbox_id`, `cid ==
-        messageRef.copy_id`, `mailbox_id == messageRef.mailbox_id`, `cell == local cell`, re-read
-        `receipt_verify_keys` by `kid`, and verify the Ed25519 signature, `key.state IN ('active',
-        'verify_only')`, and per-key `[activated_at - 5m, last_signed_t + 5m]` (immediately refusing forged,
-        tampered, cross-binding, or revoked/unpublished/retired receipts with zero DB mutations and zero state
-        disclosure — even for `reportOutside = false` against an existing fence or intent).
+      - Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` FIRST, then exclusive
+        `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, then shared
+        `pg_advisory_xact_lock_shared(mailbox_capability_lock_id(mailbox_id, actor_account_id))` (all
+        domain-separated 64-bit hash keys acquired in this exact order before any row locks; admin write/report
+        capability revocation acquires ONLY exclusive `pg_advisory_xact_lock(mailbox_capability_lock_id(
+        mailbox_id, actor_account_id))` before updating capability state, so revocation is strictly
+        linearizable against report creation, `429` retry, and Case A **Not Spam** with zero deadlock cycles).
+      - Under all three held advisory locks, **first authenticate the receipt and bindings** before reading or
+        returning any generation state: verify live mailbox ownership or active write/report capability on
+        `messageRef.mailbox_id` (refusing `403` if revoked), `cid == messageRef.copy_id`, `mailbox_id ==
+        messageRef.mailbox_id`, `cell == local cell`, re-read `receipt_verify_keys` by `kid`, and verify the
+        Ed25519 signature, `key.state IN ('active', 'verify_only')`, and per-key `[activated_at - 5m,
+        last_signed_t + 5m]` (immediately refusing forged, tampered, cross-binding, unauthorized, or
+        revoked/unpublished/retired receipts with zero DB mutations and zero state disclosure — even for
+        `reportOutside = false` against an existing fence or intent).
       - Next (deferring only the 30-day global freshness check so a genuinely signed, key-valid, expired-but-
         still-fenced request resolves as `canceled` before `422 receipt_expired`), check existing generation
         state across `spam_report_cancel_fences` (`FOR UPDATE`) and `spam_report_intents` (plain `SELECT`,
@@ -608,24 +614,30 @@ effects run outside that transaction, with explicit durable input/fence contract
        - On transient contention, lookup-budget exhaustion, or lookup timeout/error: return HTTP `429` +
          `Retry-After` without touching local effects or debiting ARF meters.
        - On permanent/negative lookup failure (no valid abuse contact or ASN): inside one PostgreSQL
-         transaction acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` and
-         `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, revalidate key &
-         receipt against `clock_timestamp()`, lock the intent row with `SELECT ... FOR UPDATE`, and execute a
-         guarded CAS `UPDATE spam_report_intents SET arf_state = 'not_sent', arf_reason =
-         'destination_unavailable' WHERE intent_id = $1 AND intent_status = 'active' AND intent_generation =
-         $2 AND arf_state = 'rate_limited'` (if **Not Spam** already committed `canceled` or generation
-         changed, make zero mutations and return the recorded state unchanged).
+         transaction acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))`,
+         `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, and
+         `pg_advisory_xact_lock_shared(mailbox_capability_lock_id(mailbox_id, actor_account_id))`; reverify
+         live mailbox ownership or active write/report capability (rolling back with `403` and zero mutation
+         if revoked), revalidate key & receipt against `clock_timestamp()`, lock the intent row with `SELECT
+         ... FOR UPDATE`, and execute a guarded CAS `UPDATE spam_report_intents SET arf_state = 'not_sent',
+         arf_reason = 'destination_unavailable' WHERE intent_id = $1 AND intent_status = 'active' AND
+         intent_generation = $2 AND arf_state = 'rate_limited'` (if **Not Spam** already committed `canceled`
+         or generation changed, make zero mutations and return the recorded state unchanged).
        - When RDAP/ASN succeeds: try-acquire a replica SMTP slot, record monotonic `txStart := time.Now()`,
          then in one PostgreSQL transaction reacquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))`,
-         acquire `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, revalidate
-         the receipt and key against `clock_timestamp()`, lock the intent row with `SELECT ... FOR UPDATE`
-         requiring `intent_status = 'active' AND intent_generation = expected_generation + 1 AND arf_state =
-         'rate_limited'` (returning the recorded state unchanged if canceled or already transitioned), acquire
-         a cell `arf_inflight_leases` slot (≤8) with a fresh `arf_claim_token` and reserve all 7 shared budget
-         scopes keyed by `(cell_id, actor_account_id, nonce, intent_generation)`, and CAS `arf_state` directly
-         to `'in_flight'` with `arf_lease_until = clock_timestamp() + interval '90 seconds'` (or update
-         `arf_next_eligible_at` without debiting meters on capacity/budget exhaustion), skipping all
-         already-`done` local effects and executing the single SMTP attempt from the retry JSON receipt.
+         acquire `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, acquire
+         `pg_advisory_xact_lock_shared(mailbox_capability_lock_id(mailbox_id, actor_account_id))`, reverify
+         live mailbox ownership or active write/report capability (rolling back with `403` and zero ARF lease,
+         zero meter debit, zero state change, and zero SMTP attempt if capability was revoked during the
+         lookup), revalidate the receipt and key against `clock_timestamp()`, lock the intent row with `SELECT
+         ... FOR UPDATE` requiring `intent_status = 'active' AND intent_generation = expected_generation + 1
+         AND arf_state = 'rate_limited'` (returning the recorded state unchanged if canceled or already
+         transitioned), acquire a cell `arf_inflight_leases` slot (≤8) with a fresh `arf_claim_token` and
+         reserve all 7 shared budget scopes keyed by `(cell_id, actor_account_id, nonce, intent_generation)`,
+         and CAS `arf_state` directly to `'in_flight'` with `arf_lease_until = clock_timestamp() + interval
+         '90 seconds'` (or update `arf_next_eligible_at` without debiting meters on capacity/budget
+         exhaustion), skipping all already-`done` local effects and executing the single SMTP attempt from the
+         retry JSON receipt.
 3. **Cross-store mailbox folder move (`move_state`, generation-scoped):**
    - Immediately after step 1 commits (and retried by `api-sweepers` on crash using only opaque `(mailbox_id,
      message_id, intent_id, intent_generation)`), acquire the mailbox write lock and check for that exact
@@ -707,10 +719,11 @@ effects run outside that transaction, with explicit durable input/fence contract
    1. Parse bounded JSON (≤16 KiB `{messageRef, receipt}`, strict `DisallowUnknownFields`). In **one
       PostgreSQL transaction**, acquire locks in the **exact same deterministic ascending order** as step 1 to
       prevent deadlocks, pre-intent races, and `READ COMMITTED` orphan races:
-      - Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` (when `kid` is present) and exclusive
-        `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))` — strictly serializing
-        this cancellation against any racing `POST /api/mail/spam-reports` or `429` retry for the same
-        `(cell_id, actor_account_id, nonce)`.
+      - Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` (when `kid` is present), exclusive
+        `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, and shared
+        `pg_advisory_xact_lock_shared(mailbox_capability_lock_id(messageRef.mailbox_id, actor_account_id))` —
+        strictly serializing this cancellation against any racing `POST /api/mail/spam-reports`, `429` retry,
+        or write/report capability revocation.
       - Read `spam_report_intents` for `(cell_id, actor_account_id, nonce)` inside the transaction:
         - **Case A — No intent row exists yet (pre-intent cancellation fence, e.g., arriving during a
           cache-miss RDAP/ASN lookup before Transaction 1 starts):** Verify caller authorization on
@@ -1256,11 +1269,17 @@ None of these can be done by agents.
     with zero folder move, intent, RDAP lookup, complaint, ARF, evidence, or sample mutation, while the
     mailbox owner (and any member explicitly granted a separately administered write/report capability)
     succeeds; granting report capability, creating an opted-in intent with evidence and sample, revoking the
-    capability, and then submitting Case B **Not Spam** withdraws only that actor's own intent, `rate_limited`
-    ARF, evidence contribution, sample contribution, and active message-junk link without moving the shared
-    mailbox folder (and still refuses new reports or reactivation with `403`); non-members are refused;
-    `junkFuture: true` on a shared mailbox is hidden in UI and refused with `400
-    shared_mailbox_junk_future_unsupported`.
+    capability (and separately removing the actor from `mailbox_members`), and then submitting Case B **Not
+    Spam** withdraws only that actor's own intent, `rate_limited` ARF, evidence contribution, sample
+    contribution, and active message-junk link without moving the shared mailbox folder (`undo_move_folder =
+    false`, proving own-consent withdrawal survives both capability revocation and mailbox removal), while
+    post-revocation `/state` reads return `next_expected_generation: null` for both `active` `rate_limited`
+    and `canceled` intents, and new reports or reactivation are refused with `403`; pausing a `429`
+    `rate_limited` retry after RDAP/ASN lookup, revoking the actor's report capability under
+    `mailbox_capability_lock_id`, and resuming the retry returns `403` with zero `arf_inflight_leases`, zero
+    7-scope ARF meter debits, zero state change, and zero outbound SMTP attempt; non-members without an
+    existing intent are refused `403`; `junkFuture: true` on a shared mailbox is hidden in UI and refused with
+    `400 shared_mailbox_junk_future_unsupported`.
   - Two report-authorized actors on one shared mailbox (e.g., owner and a write/report-capable member)
     reporting the same message get independent intents `(cell_id, actor_account_id, nonce)`, independent
     consent/budgets, shared contributor rows on `domain_report_evidence` and `review_samples`, and Actor A's
