@@ -260,6 +260,19 @@ suppressions/pauses).
 only** — no hidden sender Junk entries, no batch outside reporting, and no batch staff sample sharing — so
 per-message consent holds strictly.
 
+**Historical, missing, or expired receipts (move-only fallback).** Messages already stored before P1
+deployed (no `X-KyPost-Receipt` header) or older than the 30-day receipt acceptance window (`receipt.t <
+now - 30d`, or key retired) still support single-message **Mark as Spam** via a **move-only fallback**:
+the dialog hides `junkFuture`, `reportOutside`, and `shareProvenanceForReview`, notes that sender-list and
+reporting actions are unavailable for this message, and invokes the existing Move-to-Junk folder endpoint
+directly (the same move-only path as batch Spam) with zero DB intent, sender-list, complaint, evidence,
+sample, or outside-ARF side effects. `POST /api/mail/spam-reports` itself keeps strict receipt verification
+and refuses missing, forged, tampered, cross-binding, revoked, or expired receipts (`422 receipt_expired` /
+`400` / `403`) with zero DB mutations and zero mailbox move (so a stalled-across-expiry report after
+pre-intent cancellation can never move a message back to Junk; on an un-canceled interactive UI submit that
+hits `422 receipt_expired` right at the 30-day boundary, the UI falls back to the explicit move-only folder
+endpoint).
+
 ### Authenticated-sender Junk list (personal mailboxes only, reference-counted)
 
 The "future mail" entry is stored in a **dedicated authenticated-sender Junk store** per member
@@ -288,13 +301,25 @@ from the edge-signed `X-KyPost-Receipt` (copying zero raw message bytes), **`POS
 never accepts raw MIME uploads**. Every request across all phases is a bounded JSON document (hard-capped at
 16 KiB, strict `DisallowUnknownFields`):
 
-- **P2** accepts `{messageRef, receipt, junkFuture}` only (rejecting unknown or future flags with HTTP `400`,
-  and rejecting `junkFuture: true` on shared mailboxes with `400 shared_mailbox_junk_future_unsupported`).
-- **P4** adds `reportOutside` (boolean).
+- **P2** accepts `{messageRef, receipt, expected_generation, junkFuture}` only (rejecting unknown or future
+  flags with HTTP `400`, and rejecting `junkFuture: true` on shared mailboxes with `400
+  shared_mailbox_junk_future_unsupported`), plus a lightweight read endpoint `POST /api/mail/spam-reports/state`
+  (≤4 KiB JSON `{messageRef, nonce}`, authenticated & authorized on `messageRef.mailbox_id`, matching only
+  `(cell_id, actor_account_id, nonce, mailbox_id, message_id)` with zero external network traffic) returning
+  `{intent_status, intent_generation, arf_state, krotri_state,
+  reactivation_remaining}` so the Mark as Spam dialog on any tab or device knows the actor's exact
+  `expected_generation` (default `0` when no intent or fence exists) and hides the outside-report checkbox if
+  an outside ARF is already irreversible (`in_flight` / `sent` / `unknown`).
+- **P4** adds `reportOutside` (boolean), and `POST /api/mail/spam-reports/destination` returns the same state
+  summary alongside the resolved abuse destination.
 - **P5** adds `shareProvenanceForReview` (boolean).
 
 Each `actor_account_id` may record 50 reports per day (counted in PostgreSQL on database time); any over
-that are moved to Junk and recorded nowhere else.
+that are moved to Junk and recorded nowhere else. Deliberate reactivation of a previously canceled intent
+(`expected_generation == current canceled generation`) is capped at **5 reactivations** per `(cell_id,
+actor_account_id, nonce)` (`reactivation_count`), requires fresh explicit consent flags (defaulting OFF in the
+UI), debits a fresh slot on the 50/day meter, and never re-sends an already-recorded Krotri complaint or an
+already-`in_flight`/`sent`/`unknown` outside ARF.
 
 ### Atomic PostgreSQL commit, encrypted cross-cell input capsule, shared-folder state, and cancellation saga
 
@@ -312,21 +337,39 @@ effects run outside that transaction, with explicit durable input/fence contract
      1. Parse bounded JSON (≤16 KiB) and run preliminary read-only verification of the Ed25519 receipt
         signature, `key.state IN ('active', 'verify_only')`, per-key `[activated_at - 5m, last_signed_t +
         5m]` and global DB-time window, `cid == messageRef.copy_id`, caller authorization, paid+aged org
-        eligibility, `ip_source != 'none'`, absence of an existing `spam_report_cancel_fences` row for
-        `(cell_id, actor_account_id, nonce)` (short-circuiting immediately with `intent_status = 'canceled'`
-        and zero external lookups if already fenced), and daily caps: for new nonces check both 50 reports/day
-        and 10 outside ARFs/day; for retries of an already-recorded intent keyed by `(cell_id,
-        actor_account_id, nonce)`, exempt it from the 50-report/day admission check while requiring
-        `intent_status = 'active'`, `arf_state = 'rate_limited'`, `DB now() >= arf_next_eligible_at`, and
-        remaining 10-outside-ARF/day allowance. Invalid, unauthorized, or canceled requests fail immediately
-        with **zero** RDAP or ASN network traffic and zero state changes. On dialog preflight (`POST
-        /api/mail/spam-reports/destination`) or `429` retry, ineligible or over-cap requests also stop here
-        with zero network traffic; on an **initial submit** (`POST /api/mail/spam-reports` with
-        `reportOutside = true`), if the receipt is valid and authorized but the preliminary read-only check
-        sees 50 reports/day reached, 10 outside ARFs/day reached, `ip_source = 'none'`, or paid+aged org
-        ineligibility, skip RDAP/ASN with **zero** network traffic and proceed directly into Transaction 1 so
-        the authoritative transactional mapping below decides the exact outcome (either move-only on 50/day,
-        or local effects + Move to Junk with `arf_state = 'not_sent'` / `'rate_limited'`).
+        eligibility, `ip_source != 'none'`, generation state across `(spam_report_cancel_fences,
+        spam_report_intents)` for `(cell_id, actor_account_id, nonce)`, and daily caps:
+        - **Generation check:** Let `cur` be `fenced_generation` (if a pre-intent fence exists),
+          `intent_generation` (if an intent exists), or `0` (if neither exists).
+          - If a pre-intent fence exists: `expected_generation < cur` short-circuits immediately with
+            `{intent_status: "canceled", intent_generation: cur}` and **zero** RDAP/ASN traffic;
+            `expected_generation > cur` rejects with `409 generation_mismatch` and zero traffic;
+            `expected_generation == cur` proceeds as a fresh submission (`next_generation = cur + 1`).
+          - If an `active` intent exists: `expected_generation == cur - 1` AND `arf_state = 'rate_limited'`
+            AND `DB now() >= arf_next_eligible_at` proceeds as an authorized `429` retry (exempt from the
+            50-report/day admission check while requiring remaining 10-outside-ARF/day allowance); any other
+            `expected_generation <= cur - 1` short-circuits immediately returning the recorded state with zero
+            RDAP/ASN traffic; `expected_generation >= cur` rejects with `409 generation_mismatch`.
+          - If a `canceled` intent exists: `expected_generation < cur` short-circuits returning the recorded
+            `canceled` state with zero traffic; `expected_generation > cur` rejects with `409
+            generation_mismatch`; `expected_generation == cur` is a deliberate reactivation (`next_generation =
+            cur + 1`): reject with `429 reactivation_limit_reached` and zero traffic if `reactivation_count >=
+            5`, skip RDAP/ASN with zero external traffic if `arf_state IN ('in_flight', 'sent', 'unknown')`
+            (already irreversible — proceed to Transaction 1 for local reactivation only), and otherwise apply
+            the normal 50-report/day and 10-outside-ARF/day checks.
+          - If neither fence nor intent exists (`cur = 0`): reject `expected_generation != 0` with `409
+            generation_mismatch` and zero traffic; `expected_generation == 0` checks both 50 reports/day and
+            10 outside ARFs/day (`next_generation = 1`).
+        Invalid, unauthorized, stale/canceled, or mismatched-generation requests fail or short-circuit
+        immediately with **zero** RDAP or ASN network traffic and zero state changes. On dialog preflight
+        (`POST /api/mail/spam-reports/destination`) or `429` retry, ineligible or over-cap requests also stop
+        here with zero network traffic; on a new submit or deliberate reactivation (`POST
+        /api/mail/spam-reports` with `reportOutside = true`), if the receipt and `expected_generation` are
+        valid and authorized but the preliminary read-only check sees 50 reports/day reached, 10 outside
+        ARFs/day reached, `ip_source = 'none'`, or paid+aged org ineligibility, skip RDAP/ASN with **zero**
+        network traffic and proceed directly into Transaction 1 so the authoritative transactional mapping
+        below decides the exact outcome (either move-only on 50/day, or local effects + Move to Junk with
+        `arf_state = 'not_sent'` / `'rate_limited'`).
      2. Read the PostgreSQL-backed 24-hour cache `rdap_asn_cache(cell_id, ip, contact, asn, negative,
         expires_at)`. On a live hit (`expires_at > DB now()`), use the cached result immediately with zero
         network traffic.
@@ -375,23 +418,38 @@ effects run outside that transaction, with explicit durable input/fence contract
         strictly linearizable); simultaneously snapshot the caller's live paid+aged org eligibility inside
         this transaction (if ineligible, downgrade `reportOutside` and P5 sample sharing rather than aborting
         local Mark as Spam effects).
-      - Check `SELECT 1 FROM spam_report_cancel_fences WHERE cell_id = $1 AND actor_account_id = $2 AND nonce
-        = $3 FOR UPDATE`. If a pre-intent cancellation fence exists (e.g., **Not Spam** arrived during a
-        cache-miss RDAP/ASN lookup), roll back immediately with **zero** side effects (zero 50-report/day
-        debit, zero `spam_report_intents` row, zero local effects, zero `krotri` capsule, zero
-        `arf_inflight_leases` row, zero 7-scope ARF meter debits, zero mailbox move, and releasing any
-        acquired replica SMTP slot via `defer`) and return `{intent_status: "canceled", arf_state: "canceled",
-        move_state: "canceled"}`.
-   2. **Atomic per-actor 50-report/day reservation (first-use upsert, nonce-idempotent):** Run
+      - Under both held advisory locks, check existing generation state across `spam_report_cancel_fences`
+        (`FOR UPDATE`) and `spam_report_intents` (plain `SELECT`, serialized by `intent_nonce_lock_id`):
+        - **Pre-intent fence exists (`fenced_generation = f`):** if `expected_generation < f` (e.g., **Not
+          Spam** arrived during a cache-miss RDAP/ASN lookup), roll back immediately with **zero** side
+          effects (zero 50-report/day debit, zero intent row, zero local effects, zero `krotri` capsule, zero
+          `arf_inflight_leases` row, zero 7-scope ARF meter debits, zero mailbox move, releasing any replica
+          slot via `defer`) and return `{intent_status: "canceled", intent_generation: f, arf_state:
+          "canceled", move_state: "canceled"}`; if `expected_generation > f`, roll back with `409
+          generation_mismatch`; if `expected_generation == f`, proceed as a fresh submission with
+          `next_generation = f + 1` (deleting the satisfied `spam_report_cancel_fences` row atomically in
+          step 5 below).
+        - **Existing intent exists (`intent_generation = cur`):** if `intent_status = 'active'` and
+          `expected_generation <= cur - 1`, roll back and return the recorded state idempotently (handing off
+          to step 2 for an eligible `429` retry when `expected_generation == cur - 1`); if `intent_status =
+          'canceled'` and `expected_generation < cur`, roll back and return the recorded `canceled` state
+          with zero side effects; if `expected_generation > cur` (or `intent_status = 'active' AND
+          expected_generation == cur`), roll back with `409 generation_mismatch`; if `intent_status =
+          'canceled'` and `expected_generation == cur`, verify `reactivation_count < 5` (otherwise roll back
+          with `429 reactivation_limit_reached`) and proceed as a deliberate reactivation with
+          `next_generation = cur + 1`.
+        - **Neither exists (`cur = 0`):** require `expected_generation == 0` (else `409 generation_mismatch`),
+          with `next_generation = 1`.
+   2. **Atomic per-actor 50-report/day reservation (first-use upsert, generation-idempotent):** Run
       `INSERT INTO actor_daily_report_meters(cell_id, actor_account_id) VALUES ($1, $2) ON CONFLICT
       (cell_id, actor_account_id) DO NOTHING`, then `SELECT ... FROM actor_daily_report_meters WHERE
       cell_id = $1 AND actor_account_id = $2 FOR UPDATE` (applying the same first-use `INSERT ... ON CONFLICT
       DO NOTHING` + `SELECT ... FOR UPDATE` pattern to every shared ARF rate-meter and RDAP lookup-meter row
       so nonexistent rows can never race under `READ COMMITTED`). Check the rolling 24-hour count on DB time
-      (skipping debit if `(cell_id, actor_account_id, nonce)` already exists as an idempotent replay). If the
-      actor has already reached **50 recorded reports / rolling day**, roll back with zero DB mutations (no
-      intent, capsule, complaint, evidence, or sample is created) and perform Move to Junk only; otherwise
-      atomically debit 1 slot keyed by `(cell_id, actor_account_id, nonce)`.
+      (skipping debit if `(cell_id, actor_account_id, nonce, next_generation)` already exists). If the actor
+      has already reached **50 recorded reports / rolling day**, roll back with zero DB mutations (no intent,
+      reactivation, capsule, complaint, evidence, or sample is created) and perform Move to Junk only;
+      otherwise atomically debit 1 slot keyed by `(cell_id, actor_account_id, nonce, next_generation)`.
    3. **First-use upsert, `closed → collecting` reopen, then lock `domain_review_state` (P5):** Run
       `INSERT INTO domain_review_state(cell_id, domain, queue_epoch, status) VALUES ($1, $2, 1, 'collecting')
       ON CONFLICT (cell_id, domain) DO NOTHING`, then `SELECT ... FROM domain_review_state WHERE cell_id = $1
@@ -404,18 +462,24 @@ effects run outside that transaction, with explicit durable input/fence contract
       - Then lock any existing parent `domain_report_evidence` row `FOR UPDATE` (in this `queue_epoch`) and
         existing parent `review_samples` row `FOR UPDATE`.
    4. Lock `junk_senders(actor_account_id, sender) FOR UPDATE` (P2 personal mailbox).
-   5. Insert the intent row keyed by `(cell_id, actor_account_id, nonce)` with `intent_status = 'active'`,
-      `intent_generation = 1`, `undo_move_state = 'none'`, `receipt_owner_account_id`, `mailbox_id`,
-      `message_id`, opaque parent references (`domain`, `junk_sender_id`, `evidence_id`, `sample_id`, NULL
-      when unused, for deterministic cancellation lock ordering — never storing plaintext sender addresses on
-      the intent row), frozen consent flags, and frozen paid/aged org eligibility snapshot (evaluated at
-      **report acceptance time**).
-   6. Lock `lockSESAccount` (same-cell Krotri, P2).
+   5. Insert the new `spam_report_intents` row (deleting any satisfied `spam_report_cancel_fences` row in the
+      same transaction) OR `UPDATE ... FOR UPDATE` the existing `canceled` row for deliberate reactivation,
+      keyed by `(cell_id, actor_account_id, nonce)`: set `intent_status = 'active'`, `intent_generation =
+      next_generation`, `last_active_generation = next_generation`, `reactivation_count = reactivation_count +
+      (1 on reactivation else 0)`, `undo_move_state = 'none'`, `receipt_owner_account_id`, `mailbox_id`,
+      `message_id`, fresh opaque parent references (`domain`, `junk_sender_id`, `evidence_id`, `sample_id`,
+      NULL when unused, for deterministic cancellation lock ordering — never storing plaintext sender
+      addresses on the intent row), fresh explicit consent flags, and the frozen paid/aged org eligibility
+      snapshot (evaluated at **report acceptance time**).
+   6. Lock `lockSESAccount` (same-cell Krotri, P2 — skipped if `krotri_state` is already `'done' |
+      'in_flight' | 'expired_undelivered'` from an earlier generation).
    7. Execute and commit **all same-cell PostgreSQL effects atomically in this same transaction**:
       - Personal `junkFuture` (P2, personal mailboxes only): upsert `junk_senders` + link `(actor, sender,
         intent_id)` → `junk_state = 'done'`.
-      - Same-cell Krotri complaint (P2): verify live attribution + `d.Recipient == r`, insert `ses_events`
-        (`krotri:<did>`) + `ses_suppressions` → `krotri_state = 'done'`.
+      - Same-cell Krotri complaint (P2): if `krotri_state` is not already `'done' | 'in_flight' |
+        'expired_undelivered'`, verify live attribution + `d.Recipient == r`, insert `ses_events`
+        (`krotri:<did>`) + `ses_suppressions` → `krotri_state = 'done'` (preserving prior recorded complaint
+        state untouched on reactivation so Krotri complaints are never double-counted).
       - Domain evidence (P5): if `domain_review_state.status = 'closed'` (meaning `DB now() <
         suppressed_until`), record `evidence_state = 'domain_suppressed'` (reports arriving during the 30-day
         suppression window do **not** contribute to the next post-suppression epoch); otherwise upsert
@@ -428,19 +492,26 @@ effects run outside that transaction, with explicit durable input/fence contract
    8. Reserve capacity + budgets and initialize cross-store/external effect states directly (zero
       unrecoverable `pending` ARF state):
       - `move_state = 'pending'` (separate mailbox store; needs only opaque `mailbox_id`, `message_id`,
-        `intent_id` — zero receipt fields persisted).
+        `intent_id`, `intent_generation` — zero receipt fields persisted).
       - Cross-cell Krotri complaint (`cell_src != local cell`, P2 — **enqueued for the unified dispatcher,
-        never dialed directly by public HTTP handlers**): set `krotri_state = 'in_flight'`, `krotri_dest_cell
-        = cell_src`, `krotri_attempts = 0`, `krotri_next_attempt_at = DB now()`, `krotri_lease_until = NULL`,
-        `krotri_claim_token = NULL`, and persist a **bounded, purpose-encrypted cross-cell input capsule**
-        (`krotri_input_ciphertext`, ≤1 KiB, holding only `{cell_src, did, r, complaint_alias_id}`),
-        AEAD-encrypted under a cell-managed, worker-only, 30-day epoch-rotated `intent_input` KEK unavailable
-        to PostgreSQL/backups alone, with canonical AAD `("kypost-krotri-input-v1", kek_id, cell_id,
-        intent_id, actor_account_id, nonce)`. `krotri_input_ciphertext` is deleted **only** atomically inside
-        the transaction that transitions `krotri_state` to a terminal state (`done` or
-        `expired_undelivered`).
-      - Outside ARF (`reportOutside = true`, P4 — exhaustive deterministic mapping after step 2's 50-report/
-        day check has already rolled back with move-to-Junk-only if `≥50/day`):
+        never dialed directly by public HTTP handlers**): if `krotri_state` is already `'done' | 'in_flight' |
+        'expired_undelivered'` from an earlier generation, leave it untouched; otherwise set `krotri_state =
+        'in_flight'`, `krotri_dest_cell = cell_src`, `krotri_attempts = 0`, `krotri_next_attempt_at = DB
+        now()`, `krotri_lease_until = NULL`, `krotri_claim_token = NULL`, and persist a **bounded,
+        purpose-encrypted cross-cell input capsule** (`krotri_input_ciphertext`, ≤1 KiB, holding only
+        `{cell_src, did, r, complaint_alias_id}`), AEAD-encrypted under a cell-managed, worker-only, 30-day
+        epoch-rotated `intent_input` KEK unavailable to PostgreSQL/backups alone, with canonical AAD
+        `("kypost-krotri-input-v1", kek_id, cell_id, intent_id, actor_account_id, nonce)`.
+        `krotri_input_ciphertext` is deleted **only** atomically inside the transaction that transitions
+        `krotri_state` to a terminal state (`done` or `expired_undelivered`).
+      - Outside ARF (`reportOutside = false`: set `arf_state = 'skipped'` unless a prior generation already
+        reached `'in_flight' | 'sent' | 'unknown'`, which stays preserved untouched; `reportOutside = true`,
+        P4 — exhaustive deterministic mapping after step 2's 50-report/day check has already rolled back with
+        move-to-Junk-only if `≥50/day`):
+        0. **Prior generation already reached an irreversible ARF state (`arf_state IN ('in_flight', 'sent',
+           'unknown')`):** leave `arf_state` untouched with zero ARF meter debits, zero DB lease row, and
+           zero second SMTP attempt (an outside ARF is strictly at-most-once per `(cell_id, actor_account_id,
+           nonce)` across all generations).
         1. **Paid/aged org ineligible or `ip_source = 'none'` (from Transaction 1's authoritative snapshot):**
            commit local effects + Move to Junk normally with **`arf_state = 'not_sent'`** (`arf_reason =
            'ineligible'`), zero ARF meter debits, zero DB lease row.
@@ -464,7 +535,7 @@ effects run outside that transaction, with explicit durable input/fence contract
            PostgreSQL `arf_inflight_leases` slots** (pruning expired leases under
            `pg_advisory_xact_lock(arf_inflight_lock_id)`) AND check/reserve all 7 shared rate-meter scopes
            (§4, including the authoritative 10-outside-ARF/day meter) in deterministic key order inside **this
-           same transaction**, keyed by `(cell_id, actor_account_id, nonce)`:
+           same transaction**, keyed by `(cell_id, actor_account_id, nonce, next_generation)`:
            - Only if replica capacity, cell capacity (≤8), AND all 7 rate meters succeed: generate a fresh
              opaque `arf_claim_token`, insert `arf_inflight_leases(arf_claim_token, intent_id, lease_until =
              clock_timestamp() + interval '90 seconds')`, debit the 7 meters, and commit directly with
@@ -476,12 +547,15 @@ effects run outside that transaction, with explicit durable input/fence contract
              returning HTTP `429` + `Retry-After`). There is **no `pending` state** for `arf_state` (`skipped
              | rate_limited | in_flight | sent | not_sent | unknown | canceled`), and **zero** receipt or ARF
              input bytes are persisted in PostgreSQL.
-2. **Cross-binding refusal vs idempotent replay vs `429` retry:**
+2. **Cross-binding refusal vs idempotent replay vs `429` retry vs deliberate reactivation:**
    - A receipt presented by an unauthorized caller, or for a different mailbox, `messageRef`/`cid`, or cell,
      is **refused** before any state change or network lookup.
-   - Replaying the same `(cell_id, actor_account_id, nonce)` for the same binding returns the recorded intent
-     state idempotently without re-executing effects, **except** when `intent_status = 'active'`, `arf_state
-     = 'rate_limited'`, and `reportOutside = true`:
+   - Replaying the same `(cell_id, actor_account_id, nonce)` for the same binding with a stale or matching
+     active `expected_generation` returns the recorded intent state idempotently without re-executing effects
+     (while `expected_generation == current canceled generation` triggers deliberate reactivation through step
+     1 above, capped at 5 reactivations, with fresh explicit consent and preserved irreversible `krotri_state`
+     / `arf_state`), **except** when `intent_status = 'active'`, `expected_generation == intent_generation -
+     1`, `arf_state = 'rate_limited'`, and `reportOutside = true`:
      - If `DB now() < arf_next_eligible_at`, return HTTP `429` with the remaining `Retry-After` before any
        RDAP/ASN lookup.
      - If `DB now() >= arf_next_eligible_at`, run the **same** unified single-flight, budget-gated RDAP/ASN
@@ -493,27 +567,30 @@ effects run outside that transaction, with explicit durable input/fence contract
          `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, revalidate key &
          receipt against `clock_timestamp()`, lock the intent row with `SELECT ... FOR UPDATE`, and execute a
          guarded CAS `UPDATE spam_report_intents SET arf_state = 'not_sent', arf_reason =
-         'destination_unavailable' WHERE intent_id = $1 AND intent_status = 'active' AND arf_state =
-         'rate_limited'` (if **Not Spam** already committed `canceled` or state changed, make zero mutations
-         and return the recorded state unchanged).
+         'destination_unavailable' WHERE intent_id = $1 AND intent_status = 'active' AND intent_generation =
+         $2 AND arf_state = 'rate_limited'` (if **Not Spam** already committed `canceled` or generation
+         changed, make zero mutations and return the recorded state unchanged).
        - When RDAP/ASN succeeds: try-acquire a replica SMTP slot, record monotonic `txStart := time.Now()`,
          then in one PostgreSQL transaction reacquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))`,
          acquire `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, revalidate
          the receipt and key against `clock_timestamp()`, lock the intent row with `SELECT ... FOR UPDATE`
-         requiring `intent_status = 'active' AND arf_state = 'rate_limited'` (returning the recorded state
-         unchanged if canceled or already transitioned), acquire a cell `arf_inflight_leases` slot (≤8) with a
-         fresh `arf_claim_token` and reserve all 7 shared budget scopes keyed by `(cell_id, actor_account_id,
-         nonce)`, and CAS `arf_state` directly to `'in_flight'` with `arf_lease_until = clock_timestamp() +
-         interval '90 seconds'` (or update `arf_next_eligible_at` without debiting meters on capacity/budget
-         exhaustion), skipping all already-`done` local effects and executing the single SMTP attempt from the
-         retry JSON receipt.
-3. **Cross-store mailbox folder move (`move_state`):**
-   - Immediately after step 1 commits (and retried by `api-sweepers` on crash using only `(mailbox_id,
-     message_id, intent_id)`), acquire the mailbox write lock and check for the actor's cancellation
-     tombstone `(mailbox_id, message_id, intent_id)`. If absent, record active message-junk link
-     `(mailbox_id, message_id, intent_id)`, move the message to Junk if not already there, and mark
-     `move_state = 'done'` in PostgreSQL. If the tombstone exists, make no folder change and mark
-     `move_state = 'canceled'`.
+         requiring `intent_status = 'active' AND intent_generation = expected_generation + 1 AND arf_state =
+         'rate_limited'` (returning the recorded state unchanged if canceled or already transitioned), acquire
+         a cell `arf_inflight_leases` slot (≤8) with a fresh `arf_claim_token` and reserve all 7 shared budget
+         scopes keyed by `(cell_id, actor_account_id, nonce, intent_generation)`, and CAS `arf_state` directly
+         to `'in_flight'` with `arf_lease_until = clock_timestamp() + interval '90 seconds'` (or update
+         `arf_next_eligible_at` without debiting meters on capacity/budget exhaustion), skipping all
+         already-`done` local effects and executing the single SMTP attempt from the retry JSON receipt.
+3. **Cross-store mailbox folder move (`move_state`, generation-scoped):**
+   - Immediately after step 1 commits (and retried by `api-sweepers` on crash using only opaque `(mailbox_id,
+     message_id, intent_id, intent_generation)`), acquire the mailbox write lock and check for that exact
+     generation's cancellation tombstone `(mailbox_id, message_id, intent_id, intent_generation)`. If absent,
+     record active message-junk link `(mailbox_id, message_id, intent_id, intent_generation)`, move the
+     message to Junk if not already there, and run a generation-fenced PostgreSQL CAS `UPDATE
+     spam_report_intents SET move_state = 'done' WHERE intent_id = $1 AND intent_generation = $2 AND
+     move_state = 'pending'`. If the tombstone exists, make no folder change and CAS `move_state = 'canceled'`
+     on that same `intent_generation`. Earlier-generation tombstones never block a reactivated generation's
+     move to Junk.
 4. **Irrevocable external network execution (`arf_state`, cross-cell `krotri_state`):**
    - **Outside SMTP (`arf_state = 'in_flight'`, monotonic absolute deadline + `arf_claim_token` CAS):**
      - **Irrevocable transfer point:** Because `arf_state = 'in_flight'` committed in step 1 (or in the `429`
@@ -595,53 +672,69 @@ effects run outside that transaction, with explicit durable input/fence contract
           `messageRef.mailbox_id` AND run full Ed25519 receipt verification under the held
           `receipt_key_lock_id` shared lock (`key.state IN ('active', 'verify_only')`, per-key `[activated_at
           - 5m, last_signed_t + 5m]`, global `[clock_timestamp() - 30d, clock_timestamp() + 5m]`, `cid ==
-          messageRef.copy_id`,
-          `mailbox_id == messageRef.mailbox_id`, `cell == local cell`) — rejecting forged, expired, or
-          unauthorized requests with **zero** DB writes. Then atomically upsert **`spam_report_cancel_fences
-          (cell_id, actor_account_id, nonce, mailbox_id, message_id, canceled_at = clock_timestamp(),
-          undo_move_state = 'pending', expires_at = GREATEST(receipt.t + interval '31 days', clock_timestamp()
-          + interval '1 day'))`** (`PRIMARY KEY (cell_id, actor_account_id, nonce)`, `ON CONFLICT DO NOTHING`;
-          zero plaintext sender or provenance fields) and commit. Because `expires_at` strictly outlives the
-          receipt's 30-day acceptance window and Transaction 1 acquires `intent_nonce_lock_id` and checks
-          `spam_report_cancel_fences` before intent insertion or ARF authority transfer, any racing report
-          aborts with zero side effects and zero external disclosure. Immediately after commit (and on **Not
-          Spam** retries or `api-sweepers` reconciliation whenever `spam_report_cancel_fences.undo_move_state
-          = 'pending'`), acquire the mailbox write lock: if the message is in Junk and zero other active
-          message-junk links exist on `(mailbox_id, message_id)`, move it back to Inbox idempotently without
-          touching any other member's intents, then mark `spam_report_cancel_fences.undo_move_state = 'done'`
-          in PostgreSQL.
+          messageRef.copy_id`, `mailbox_id == messageRef.mailbox_id`, `cell == local cell`) — rejecting
+          forged, expired, or unauthorized requests with **zero** DB writes. Then atomically upsert
+          **`spam_report_cancel_fences (cell_id, actor_account_id, nonce, mailbox_id, message_id,
+          fenced_generation = 1, canceled_at = clock_timestamp(), undo_move_state = 'pending', expires_at =
+          GREATEST(receipt.t + interval '31 days', clock_timestamp() + interval '1 day'))`** (`PRIMARY KEY
+          (cell_id, actor_account_id, nonce)`, `ON CONFLICT (cell_id, actor_account_id, nonce) DO UPDATE SET
+          fenced_generation = spam_report_cancel_fences.fenced_generation + 1, canceled_at =
+          clock_timestamp(), undo_move_state = 'pending', expires_at = GREATEST(spam_report_cancel_fences.
+          expires_at, excluded.expires_at)`; zero plaintext sender or provenance fields) and commit. Because
+          every Case A **Not Spam** strictly advances `fenced_generation` and Transaction 1 requires
+          `expected_generation == fenced_generation` under `intent_nonce_lock_id`, any racing report carrying
+          an older `expected_generation` aborts with zero side effects and zero external disclosure.
+          Immediately after commit (and on **Not Spam** retries or `api-sweepers` reconciliation whenever
+          `spam_report_cancel_fences.undo_move_state = 'pending'`), acquire the mailbox write lock: if the
+          message is in Junk and zero other active message-junk links exist on `(mailbox_id, message_id)`,
+          move it back to Inbox idempotently without touching any other member's intents, then run a
+          generation-fenced CAS `UPDATE spam_report_cancel_fences SET undo_move_state = 'done' WHERE cell_id =
+          $1 AND actor_account_id = $2 AND nonce = $3 AND fenced_generation = $4 AND undo_move_state =
+          'pending'`.
         - **Case B — Intent row exists:** Verify caller authorization on `messageRef.mailbox_id` and that the
           intent matches `(actor_account_id, mailbox_id, message_id)` (allowing cancellation of the actor's
-          own existing intent even after key retirement or receipt expiry). Using the intent's immutable
-          opaque parent references (`domain`, `junk_sender_id`, `evidence_id`, `sample_id`) read inside this
-          transaction, lock:
+          own existing intent even after key retirement or receipt expiry). If `intent_status = 'active'`,
+          read the intent's opaque parent references (`domain`, `junk_sender_id`, `evidence_id`, `sample_id`)
+          inside this transaction and lock:
           - `domain_review_state(cell_id, domain) FOR UPDATE`, then the parent `domain_report_evidence` row
             (`evidence_id`) `FOR UPDATE` and the parent `review_samples` row (`sample_id`) `FOR UPDATE`
             (serializing teardown against concurrent final cancellations and concurrent same-message
             attachments);
           - the parent `junk_senders` row (`junk_sender_id`) `FOR UPDATE`;
           - the caller's own `spam_report_intents` row `FOR UPDATE`.
-   2. Under those locks (Case B): set `intent_status = 'canceled'`, increment `intent_generation`, set
-      `undo_move_state = 'pending'`, flip `arf_state` from `rate_limited` to `canceled` (leaving `in_flight`,
-      `sent`, `not_sent`, `unknown`, and `krotri_state = 'in_flight'` untouched); delete this `intent_id`'s
+          If `intent_status = 'canceled'` already (e.g., **Not Spam** arriving during a deliberate
+          reactivation's cache-miss RDAP/ASN lookup, or retrying a pending reversal), lock only the caller's
+          own `spam_report_intents` row `FOR UPDATE` (its parent links were already deleted on prior
+          cancellation), increment `intent_generation = intent_generation + 1` (fencing any in-flight
+          reactivation carrying the previous `expected_generation`!), keep `undo_move_state = 'pending'`,
+          commit, and run step 3 idempotently.
+   2. Under those locks (Case B, `active → canceled`): set `intent_status = 'canceled'`, increment
+      `intent_generation = intent_generation + 1` (preserving `last_active_generation`), set `undo_move_state
+      = 'pending'`, flip `arf_state` from `rate_limited` to `canceled` (leaving `in_flight`, `sent`,
+      `not_sent`, `unknown`, and `krotri_state = 'in_flight'` untouched); delete this `intent_id`'s
       `junk_senders` link and delete the locked `junk_senders` parent row if zero links remain; delete this
       `intent_id`'s `domain_report_evidence_contributors` row and delete the locked `domain_report_evidence`
       parent row if zero contributors remain; delete this `intent_id`'s `review_sample_contributors` row and
-      delete the locked `review_samples` parent row **if and only if zero contributors remain**. Other
-      shared-mailbox members' intents, samples, and evidence links remain intact.
-   3. Immediately run the idempotent mailbox reversal under the mailbox write lock: upsert this intent's
-      `(mailbox_id, message_id, intent_id)` cancellation tombstone, remove this `intent_id`'s active
-      message-junk link, and move the message back to Inbox **if and only if** zero other active
-      message-junk links remain on `(mailbox_id, message_id)` (a separate explicit "Move to Inbox" folder
-      action moves the shared message without canceling any other member's report intent). Then mark
-      `undo_move_state = 'done'` in PostgreSQL.
+      delete the locked `review_samples` parent row **if and only if zero contributors remain**; and clear
+      `junk_sender_id`, `evidence_id`, and `sample_id` to `NULL` so any future deliberate reactivation
+      attaches fresh parent rows cleanly. Other shared-mailbox members' intents, samples, and evidence links
+      remain intact.
+   3. Immediately run the idempotent mailbox reversal under the mailbox write lock: upsert this canceled
+      active generation's `(mailbox_id, message_id, intent_id, last_active_generation)` cancellation
+      tombstone, remove this active generation's `(mailbox_id, message_id, intent_id, last_active_generation)`
+      message-junk link, and move the message back to Inbox **if and only if** zero other active message-junk
+      links remain on `(mailbox_id, message_id)` (a separate explicit "Move to Inbox" folder action moves the
+      shared message without canceling any other member's report intent). Then run a generation-fenced CAS
+      `UPDATE spam_report_intents SET undo_move_state = 'done' WHERE intent_id = $1 AND intent_generation =
+      $2 AND undo_move_state = 'pending'` in PostgreSQL.
    4. A client retry of **Not Spam** when `intent_status = 'canceled'` and `undo_move_state = 'pending'`
       re-runs step 3 idempotently until `undo_move_state = 'done'`.
    5. Already-`in_flight`/`sent`/`unknown` external ARFs, already-`in_flight`/`submitted`/`unknown` Spamhaus
       submissions, and Krotri-sender complaints (including `krotri_state = 'in_flight'`) are irreversible by
       the user.
 6. **Elected reconciler (`api-sweepers`):** Periodically scans:
-   - `active` intents with `move_state = 'pending'` (using opaque `mailbox_id`/`message_id`/`intent_id`),
+   - `active` intents with `move_state = 'pending'` (using opaque `(mailbox_id, message_id, intent_id,
+     intent_generation)` with generation-fenced CAS),
    - **ALL intents (both `active` and `canceled`)** with due `krotri_state = 'in_flight'` (`krotri_next_attempt_at
      <= DB now()` and expired/null `krotri_lease_until`), claimed in bounded batches with exponential backoff
      + jitter, per-destination concurrency cap (4/dest, 8/cell), and destination circuit breaker, until `204`
@@ -1055,7 +1148,7 @@ Each phase is one PR, independently buildable and testable, with explicit API/sc
 | # | PR | API / Schema Surface Added | Depends on |
 |---|---|---|---|
 | P1 | Per-copy receipt stamp at the edge (strict base64url grammar, canonical Ed25519 signature, `kid`, `receipt_owner_account_id`, `cid`, `ip_source`, content digest, frozen bindings), signer-only `kypost_receipt_signer` mount & `SELECT`-only API DB role for `receipt_verify_keys`, single-controller fenced multi-signer rotation (`receipt_signers`) with advisory-lock linearizable revocation and per-key `[activated_at, last_signed_t]` enforcement, strip-on-receive | Receiving edge stamp + verifier library + `receipt_verify_keys` + `receipt_signers` + compose signer secret mount & DB role grant (no HTTP route yet) | — |
-| P2 | Mark as Spam dialog (single-message; batch move-only; `junkFuture` personal-mailbox only), `POST /api/mail/spam-reports` (≤16 KiB JSON `{messageRef, receipt, junkFuture}` only; rejects unknown/future flags and `junkFuture` on shared mailboxes), single-transaction atomic intent + local effects, purpose-encrypted cross-cell `krotri_input_ciphertext` capsule, unified DB-fenced cross-cell dispatcher (`krotri_inflight_leases`, `krotri_dest_circuits`, 40s deadline in 60s lease, token CAS), message-scoped shared-folder ref-count + pre-intent `spam_report_cancel_fences` + durable `undo_move_state` cancellation saga + mailbox tombstone + `api-sweepers` reconciler, ref-counted personal authenticated-sender Junk store, Krotri-sender complaints (`complaint_alias_id`, `complaint_principal`, dedicated `/internal/cell-complaints` mTLS transport) | Actor-keyed intent table (incl. `undo_move_state`, `krotri_input_ciphertext`, `krotri_claim_token`), `spam_report_cancel_fences`, `krotri_inflight_leases`, `krotri_dest_circuits`, message-junk ref table, `junk_senders` + intent-link, `accounts.complaint_alias_id`, `ses_events.complaint_principal`, `peer_complaint_pins` | P1, P3 |
+| P2 | Mark as Spam dialog (single-message; move-only fallback for batch, pre-P1 missing receipts, and >30d expired receipts; `junkFuture` personal-mailbox only), `POST /api/mail/spam-reports/state` (≤4 KiB read state), `POST /api/mail/spam-reports` (≤16 KiB JSON `{messageRef, receipt, expected_generation, junkFuture}` only; rejects unknown/future flags and `junkFuture` on shared mailboxes; supports capped deliberate reactivation after Not Spam), single-transaction atomic intent + local effects, purpose-encrypted cross-cell `krotri_input_ciphertext` capsule, unified DB-fenced cross-cell dispatcher (`krotri_inflight_leases`, `krotri_dest_circuits`, 40s deadline in 60s lease, token CAS), generation-scoped shared-folder ref-count + pre-intent `spam_report_cancel_fences` + durable `undo_move_state` cancellation saga + mailbox tombstone + `api-sweepers` reconciler, ref-counted personal authenticated-sender Junk store, Krotri-sender complaints (`complaint_alias_id`, `complaint_principal`, dedicated `/internal/cell-complaints` mTLS transport) | `POST /api/mail/spam-reports/state`, actor-keyed intent table (incl. `intent_generation`, `last_active_generation`, `reactivation_count`, `undo_move_state`, `krotri_input_ciphertext`, `krotri_claim_token`), `spam_report_cancel_fences`, `krotri_inflight_leases`, `krotri_dest_circuits`, generation-scoped message-junk ref table, `junk_senders` + intent-link, `accounts.complaint_alias_id`, `ses_events.complaint_principal`, `peer_complaint_pins` | P1, P3 |
 | P3 | Per-cell feedback subdomain `<cell-code>.fb.krotrimail.com`, second DKIM signature, `Feedback-ID`, report intake route | Platform DKIM key + receiving intake route | — |
 | P4 | Consent-gated minimized domain-level outside ARF (`text/rfc822-headers` synthesized from edge-signed receipt; `From: redacted@<domain>`; explicit correlation disclosure), unified single-flight budget-gated RDAP/ASN resolver (`POST /api/mail/spam-reports/destination` + submit/retry), SSRF-hardened dedicated automated-report SMTP sender, atomic PostgreSQL multi-scope budgets + capacity leases (429 + `arf_next_eligible_at` retry contract, `txStart + 60s` deadline inside 90s lease, `arf_claim_token` CAS, no queue, zero persisted ARF input) | `POST /api/mail/spam-reports/destination`, `rdap_asn_cache`, `rdap_lookup_claims`, extends `/api/mail/spam-reports` JSON with `reportOutside`, `arf_state`, `arf_claim_token`, shared budget meters, `arf_inflight_leases`, UI checkbox & correlation notice | P1, P2, P3 |
 | P5 | Contributor-linked cell domain evidence (epoch-stable, fail-closed denominator; hosted `KYPOST_TENANCY=multi` PostgreSQL only), `domain_review_state` (`collecting`/`open`/`closed`), contributor-linked AEAD-encrypted consented domain-provenance sample store (org-scoped full AAD with epoch-KEK-keyed tags, audited 30-day epoch KEK, SQL read-time expiry & active-contributor fence), staff review queue, separate block & crash-safe Spamhaus (`pending → in_flight → submitted|not_submitted|unknown`) dispositions, atomic `TableSenders.RemoveTx` | Extends `/api/mail/spam-reports` JSON with `shareProvenanceForReview`, `evidence_state`, `sample_state`, `domain_report_evidence`, `domain_report_evidence_contributors`, `review_samples`, `review_sample_contributors`, KEK lifecycle table, `sample_views`, UI checkbox + staff UI | P1, P2 |
@@ -1116,7 +1209,17 @@ None of these can be done by agents.
     authenticated-sender Junk store.
   - Reference counting & direct delete (personal mailbox): two reports on one sender survive one `Not Spam`;
     direct deletion deletes all links atomically with zero async worker recreation.
-  - Batch Spam moves to Junk only and never triggers outside reports, staff samples, or sender Junk entries.
+  - Batch Spam and historical/expired-receipt fallback: batch Spam, pre-P1 messages without `X-KyPost-Receipt`,
+    and >30-day expired-receipt messages move to Junk via the move-only folder path with sender-list,
+    complaint, domain evidence, staff sample, and outside ARF disabled; `POST /api/mail/spam-reports` still
+    strictly refuses missing, forged, cross-binding, revoked, or expired receipts with zero DB mutations and
+    zero mailbox move.
+  - Deliberate reactivation after **Not Spam**: marking a message Spam (`expected_generation = 0`), clicking
+    **Not Spam** (`intent_generation = 2`), and later deliberately marking Spam again (`expected_generation =
+    2` with fresh consent) moves the message back to Junk under generation-scoped mailbox links/tombstones,
+    re-attaches opted-in local effects, debits a fresh 50/day slot, preserves already-recorded `krotri_state`
+    and already-`in_flight`/`sent`/`unknown` `arf_state` without double-sending, enforces the 5-reactivation
+    cap, and fences a racing **Not Spam** during reactivation's RDAP lookup by advancing `intent_generation`.
   - Crash & reconciliation tests:
     - Crash immediately after the atomic intent-commit transaction (before mailbox move, before cross-cell
       mTLS `krotri`, and before synchronous SMTP completes): `api-sweepers` finishes the mailbox move from
