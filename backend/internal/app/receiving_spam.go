@@ -106,8 +106,9 @@ func scanReceivingSpam(ctx context.Context, raw []byte, delivery ingress.Deliver
 	if result.Action != "reject" && (result.Skipped == nil || *result.Skipped) {
 		return scan, failure
 	}
-	if !cloudflare {
-		scan.Authentication = receivingAuthentication(raw, delivery.Sender, result.Symbols)
+	scan.Authentication = receivingAuthentication(raw, delivery.Sender, result.Symbols)
+	if cloudflare {
+		scan.SPF = false
 	}
 	switch result.Action {
 	case "no action":

@@ -112,27 +112,31 @@ func coversHeaders(signed []string, fields map[string][]string, required []strin
 // values are unfolded and trimmed.
 func dkimHeaderFields(raw []byte) (map[string][]string, error) {
 	tr := textproto.NewReader(bufio.NewReader(bytes.NewReader(raw)))
-	var lines []string
+	fields := map[string][]string{}
+	var field strings.Builder
+	flush := func() {
+		if field.Len() == 0 {
+			return
+		}
+		k, v, _ := strings.Cut(field.String(), ":")
+		k = strings.ToLower(strings.TrimSpace(k))
+		fields[k] = append(fields[k], strings.TrimSpace(v))
+		field.Reset()
+	}
 	for {
-		l, err := tr.ReadLine()
+		line, err := tr.ReadLine()
 		if err != nil {
 			return nil, err
 		}
-		if l == "" {
+		if line == "" {
 			break
 		}
-		if len(lines) > 0 && (l[0] == ' ' || l[0] == '\t') {
-			lines[len(lines)-1] += l
-			continue
+		if line[0] != ' ' && line[0] != '\t' {
+			flush()
 		}
-		lines = append(lines, l)
+		field.WriteString(line)
 	}
-	fields := map[string][]string{}
-	for _, l := range lines {
-		k, v, _ := strings.Cut(l, ":")
-		k = strings.ToLower(strings.TrimSpace(k))
-		fields[k] = append(fields[k], strings.TrimSpace(v))
-	}
+	flush()
 	return fields, nil
 }
 
@@ -161,4 +165,27 @@ func DKIMAlignedFrom(raw []byte, lookupTXT func(string) ([]string, error), requi
 		return ""
 	}
 	return addr
+}
+
+// DKIMVerifiedHeader returns the unique header value and the verified domain
+// whose signature covers it and passes allowDomain. The value and domain are
+// empty when the message has no such signature.
+func DKIMVerifiedHeader(raw []byte, name string, allowDomain func(string) bool, lookupTXT func(string) ([]string, error)) (value, domain string) {
+	fields, err := dkimHeaderFields(raw)
+	if err != nil || len(fields[name]) != 1 {
+		return "", ""
+	}
+	verifications, err := dkim.VerifyWithOptions(bytes.NewReader(raw), &dkim.VerifyOptions{
+		LookupTXT: lookupTXT, MaxVerifications: maxDKIMVerifications,
+	})
+	if err != nil {
+		return "", ""
+	}
+	for _, v := range verifications {
+		d := strings.ToLower(strings.TrimSpace(v.Domain))
+		if v.Err == nil && allowDomain(d) && coversHeaders(v.HeaderKeys, fields, []string{name}) {
+			return fields[name][0], d
+		}
+	}
+	return "", ""
 }

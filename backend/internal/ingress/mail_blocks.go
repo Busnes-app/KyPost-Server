@@ -299,6 +299,9 @@ func settleMailBlocks(ctx context.Context, tx *sql.Tx, gateway, id, digest strin
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sealed WHERE gateway=? AND id=? AND mailbox=?`, gateway, id, idMailbox); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM copy_receipts WHERE gateway=? AND id=? AND mailbox=?`, gateway, id, idMailbox); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM delivery_orgs WHERE gateway=? AND id=? AND mailbox=?`, gateway, id, idMailbox); err != nil {
 			return err
 		}

@@ -196,6 +196,9 @@ func (s *Store) Complete(ctx context.Context, gateway, id string, done map[strin
 			if _, err := tx.ExecContext(ctx, "DELETE FROM sealed WHERE gateway=? AND id=? AND mailbox=?", gateway, id, b.Mailbox); err != nil {
 				return "", err
 			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM copy_receipts WHERE gateway=? AND id=? AND mailbox=?", gateway, id, b.Mailbox); err != nil {
+				return "", err
+			}
 			if s.orgOf != nil {
 				if _, err := tx.ExecContext(ctx, "DELETE FROM delivery_orgs WHERE gateway=? AND id=? AND mailbox=?", gateway, id, b.Mailbox); err != nil {
 					return "", err

@@ -167,6 +167,7 @@ jobs:
           run_fuzz outboundscan go test -parallel=1 -run='^$' -fuzz='^FuzzScannerPolicy$' -fuzztime=20s ./internal/outboundscan/ & p5=$!
           run_fuzz imap go test -parallel=1 -run='^$' -fuzz='^FuzzParseHeaderFieldsRecords$' -fuzztime=20s ./internal/adapters/imap/ & p6=$!
           for p in "$p4" "$p5" "$p6"; do wait "$p" || rc=1; done
+          run_fuzz receipt go test -parallel=1 -run='^$' -fuzz='^FuzzParse$' -fuzztime=20s ./internal/receipt/ || rc=1
           exit "$rc"
 
   # The required names. Each is green only when the checks and every one of its
@@ -440,7 +441,7 @@ jobs:
           fi
           mkdir -p "$TMPDIR"
           if [ "$LEG" = stores ]; then
-            pkgs=(./internal/dbbackend/... ./internal/state/... ./internal/mailbox/... ./internal/ingress/... ./internal/cfreceiving/... ./internal/sso/... ./internal/backup/... ./internal/app/... ./internal/worker/... ./internal/replica/... ./internal/mfa/... ./internal/captcha/... ./internal/kycalendar/... ./internal/suitepair/... ./internal/tenancy/... ./internal/vol/... ./internal/volumes/... ./internal/users/... ./internal/contacts/... ./internal/processor/... ./internal/health/... ./internal/sendadmit/... ./internal/outboundscan/...)
+            pkgs=(./internal/dbbackend/... ./internal/state/... ./internal/mailbox/... ./internal/ingress/... ./internal/receipt/... ./internal/cfreceiving/... ./internal/sso/... ./internal/backup/... ./internal/app/... ./internal/worker/... ./internal/replica/... ./internal/mfa/... ./internal/captcha/... ./internal/kycalendar/... ./internal/suitepair/... ./internal/tenancy/... ./internal/vol/... ./internal/volumes/... ./internal/users/... ./internal/contacts/... ./internal/processor/... ./internal/health/... ./internal/sendadmit/... ./internal/outboundscan/...)
             # Every package whose tests reach dbbackend (so the variable changes them),
             # but internal/api, must be in pkgs.
             go list "${pkgs[@]}" | LC_ALL=C sort > "$RUNNER_TEMP/listed"

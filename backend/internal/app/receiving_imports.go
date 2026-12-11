@@ -228,7 +228,7 @@ func (r *receivingRuntime) writeObligation(ctx context.Context, holder string, d
 // writes nothing and cannot overtake the mailbox's new holder.
 func (r *receivingRuntime) writeMailbox(ctx context.Context, holder string, d ingress.Delivery, owner mailbox.Owner, mine []ingress.Binding) error {
 	a, found, err := r.life.NativeMailboxAssignment(owner.Mailbox)
-	if err != nil || !found || a.Owner != owner || d.Size(owner.Mailbox) > a.Limits.MessageBytes {
+	if err != nil || !found || a.Owner != owner || !d.FitsMessage(owner.Mailbox, a.Limits.MessageBytes) {
 		return sso.ErrNativeProvisioning
 	}
 	store, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), owner, a.Limits, a.Source)

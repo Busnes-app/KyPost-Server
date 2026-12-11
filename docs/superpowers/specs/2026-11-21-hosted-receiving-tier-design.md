@@ -18,6 +18,8 @@ Line references are to KyPost `origin/main` at `67756dc2`. Paths are relative to
 code, in a primary source or by running it. Nothing here was run; every statement about behaviour
 comes from reading code.
 
+The enrolled MX hosts are trusted to assert the SMTP peer IP for receiving receipts. The receiving replica records that provenance as `mx_asserted`. Revoking an MX SPKI pin stops new assertions from that gateway. See [receiving receipts](../../RECEIVING_SETUP.md#receiving-receipts).
+
 ## Summary
 
 - Hosted KyPost receives mail on **two or more stateless MX hosts** that run today's pinned Maddy

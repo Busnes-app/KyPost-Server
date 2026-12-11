@@ -26,6 +26,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -224,6 +225,8 @@ type receivingRuntime struct {
 	closeForwardSort func()
 	hostedPoller     *processor.Poller
 	hostedLookupTXT  func(context.Context, string) ([]string, error)
+	receiptSigner    *receipt.Signer
+	receiptCell      string
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).
@@ -1026,7 +1029,12 @@ func (r *receivingRuntime) acceptWithRecipients(ctx context.Context, id, sender 
 	if r.tenancy == nil && r.gatewayID() != receivingGateway {
 		scan.verdict = ingress.ScanUnknown
 	}
-	if err := r.commitAccept(ctx, d, sender, raw, proofs, scan.verdict); err != nil {
+	observed := ""
+	if len(peer) == 2 && r.gatewayID() != cloudflareGateway {
+		observed = peer[0]
+	}
+	provenance := r.receiptProvenance(ctx, raw, scan.Authentication, observed)
+	if err := r.commitAccept(ctx, d, sender, raw, proofs, scan.verdict, provenance); err != nil {
 		return err
 	}
 	r.senderEvidence(ctx, d.ID, scan.Authentication, false)
@@ -1064,17 +1072,18 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 
 // commitAccept stores scanned bytes for a staged delivery under its frozen
 // owners' current authority and their per-message limits.
-func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict) error {
+func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict, provenance receipt.Payload) error {
 	// Optional classification has its own short deadline. It must not use the
 	// time reserved for acknowledging the ordinary receiving transaction.
 	forwardCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	prepared := r.prepareForwards(forwardCtx, d, raw, scan)
+	clean := receipt.Strip(raw)
+	prepared := r.prepareForwards(forwardCtx, d, clean, scan)
 	var forwards []ingress.ForwardJob
 	for _, f := range prepared {
 		forwards = append(forwards, f.job)
 	}
 	cancel()
-	verdicts, err := r.hostedVerdicts(ctx, d, raw, scan)
+	verdicts, err := r.hostedVerdicts(ctx, d, clean, scan)
 	if err != nil {
 		return err
 	}
@@ -1116,15 +1125,19 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				if int64(len(raw)) > a.Limits.MessageBytes {
 					return errMailboxMessageLimit
 				}
-				if mailbox.ImportValid(raw, a.Limits.MessageBytes) != nil {
+				if mailbox.ImportValid(clean, a.Limits.MessageBytes) != nil {
 					return errUnimportable
 				}
 			}
 			// Multi mode seals at the edge: only sealed copies reach the buffer, and each
 			// mailbox's room is checked for what the importer stores from its copy.
+			stamps, err := r.stampCopies(ctx, d, clean, current, provenance)
+			if err != nil {
+				return err
+			}
 			var sealed map[string]ingress.Copy
 			if r.tenancy != nil {
-				if sealed, err = r.sealCopies(ctx, d.ID, raw, current); err != nil {
+				if sealed, err = r.sealCopies(ctx, d.ID, clean, current, stamps); err != nil {
 					return err
 				}
 				for id, c := range sealed {
@@ -1142,7 +1155,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			} else if len(current) == 1 && len(prepared) == 1 && !prepared[0].KeepCopy {
 				f := prepared[0]
 				if a, ok := current[f.Scope.Mailbox]; ok {
-					if c, ok := r.forwardLocalCopy(ctx, a, raw, f.verdict); ok {
+					if c, ok := r.forwardLocalCopy(ctx, a, receipt.Prepend(clean, stamps[a.Owner.Mailbox]), f.verdict); ok {
 						sealed = map[string]ingress.Copy{a.Owner.Mailbox: c}
 					}
 				}
@@ -1151,7 +1164,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				if sealed != nil {
 					return ingress.CopySize(sealed[id])
 				}
-				return int64(len(raw))
+				return int64(len(clean) + len(stamps[id]) + 2)
 			}
 			largest := int64(0)
 			for id, a := range current {
@@ -1165,9 +1178,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			if err := r.reservePoolMail(ctx, current, largest); err != nil {
 				return err
 			}
-			err = r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, sealed, d.Bindings, drops, scan, forwards...)
+			err = r.holding.AcceptStamped(ctx, r.gatewayID(), d.ID, sender, raw, clean, sealed, d.Bindings, drops, scan, stamps, forwards...)
 			if r.tenancy == nil && sealed != nil && errors.Is(err, ingress.ErrCapacity) {
-				return r.holding.AcceptSettling(ctx, r.gatewayID(), d.ID, sender, raw, nil, d.Bindings, drops, scan, forwards...)
+				return r.holding.AcceptStamped(ctx, r.gatewayID(), d.ID, sender, raw, clean, nil, d.Bindings, drops, scan, stamps, forwards...)
 			}
 			return err
 		})
@@ -1184,12 +1197,13 @@ var sealOrg, openOrg = vol.SealOrg, vol.OpenOrg
 // most one (a hold is a database session in table mode); the copy is pinned from then on.
 // ponytail: every copy is in memory at once, at most 100 mailboxes of one delivery, refused
 // past the buffer's payload budget; streaming them would seal under the writer lock.
-func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte, current map[string]sso.NativeAssignment) (map[string]ingress.Copy, error) {
+func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte, current map[string]sso.NativeAssignment, stamps map[string]string) (map[string]ingress.Copy, error) {
 	ctx = mailbox.SealAtArrival(ctx)
 	copies := map[string]ingress.Copy{}
 	var size int64
 	for m, a := range current {
-		encrypted, sealed, members, release, err := mailbox.SealFor(ctx, a.Owner, raw)
+		stamped := receipt.Prepend(raw, stamps[m])
+		encrypted, sealed, members, release, err := mailbox.SealFor(ctx, a.Owner, stamped)
 		release()
 		if err != nil {
 			return nil, err
@@ -1200,14 +1214,14 @@ func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte
 			if err != nil {
 				return nil, err
 			}
-			if c.Raw, err = sealOrg(ctx, r.stateDir, a.Owner.Issuer, a.Owner.Subject, org, ingress.CopyAAD(r.gatewayID(), id, m), raw); err != nil {
+			if c.Raw, err = sealOrg(ctx, r.stateDir, a.Owner.Issuer, a.Owner.Subject, org, ingress.CopyAAD(r.gatewayID(), id, m), stamped); err != nil {
 				return nil, err
 			}
 			c.Kind = ingress.CopyOrg
 		}
 		// What the importer stores and admits: an owner copy over the mailbox's limit is
 		// refused here, never accepted and stranded.
-		if ingress.CopySize(c) > a.Limits.MessageBytes {
+		if ingress.CopySize(c) > mailbox.StampedCopyLimit(a.Limits.MessageBytes) {
 			return nil, errMailboxMessageLimit
 		}
 		if size += int64(len(c.Raw)); size > receivingLimits.PayloadBytes {

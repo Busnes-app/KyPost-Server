@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
@@ -78,7 +79,7 @@ func TestNativeReceivingSeveralDomains(t *testing.T) {
 		}
 		got, err := box.Raw(ctx, "INBOX", 1)
 		_ = box.Close()
-		if err != nil || !bytes.Equal(got, message) {
+		if err != nil || !bytes.Equal(receipt.Strip(got), message) {
 			t.Fatal("delivery missing on", a.Address, err)
 		}
 	}
@@ -228,7 +229,7 @@ func TestNativeReceivingResumesAfterDomainReadd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer box.Close()
-	if got, err := box.Raw(ctx, "INBOX", 1); err != nil || !bytes.Equal(got, message) {
+	if got, err := box.Raw(ctx, "INBOX", 1); err != nil || !bytes.Equal(receipt.Strip(got), message) {
 		t.Fatal("resumed delivery missing", err)
 	}
 }

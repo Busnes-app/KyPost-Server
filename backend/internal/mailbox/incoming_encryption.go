@@ -46,6 +46,9 @@ func (c *Client) checkIncomingReplacement(source imapadapter.IncomingSource, mar
 	return nil
 }
 
+const incomingSourceColumns = `CASE WHEN length(raw)<=CASE WHEN copy_id='' THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END
+	THEN raw ELSE NULL END,length(raw),copy_id`
+
 // PrepareIncoming takes a single snapshot of raw bytes and metadata. The native
 // namespace persists across restart but differs even for a recreated same-owner DB.
 func (c *Client) PrepareIncoming(ctx context.Context, uid int, _ bool) (imapadapter.IncomingSource, error) {
@@ -64,18 +67,22 @@ func (c *Client) PrepareIncoming(ctx context.Context, uid int, _ bool) (imapadap
 	var raw []byte
 	var size int64
 	var seen, starred, draft bool
-	var encoded, at string
-	err = tx.QueryRowContext(ctx, `SELECT CASE WHEN length(raw)<=? THEN raw ELSE NULL END,length(raw),seen,starred,draft,labels,at_utc FROM messages WHERE id=? AND folder='INBOX' AND raw IS NOT NULL`, c.store.limits.MessageBytes, uid).Scan(&raw, &size, &seen, &starred, &draft, &encoded, &at)
+	var copyID, encoded, at string
+	limit := c.store.limits.MessageBytes
+	err = tx.QueryRowContext(ctx, `SELECT `+incomingSourceColumns+`,seen,starred,draft,labels,at_utc
+	    FROM messages WHERE id=? AND folder='INBOX' AND raw IS NOT NULL`, limit, StampedCopyLimit(limit), uid).
+		Scan(&raw, &size, &copyID, &seen, &starred, &draft, &encoded, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return imapadapter.IncomingSource{}, ErrNotFound
 	}
 	if err != nil {
 		return imapadapter.IncomingSource{}, err
 	}
-	if size > c.store.limits.MessageBytes {
+	limit = copyReadLimit(limit, copyID)
+	if size > limit {
 		return imapadapter.IncomingSource{}, mailmsg.ErrMessageTooLarge
 	}
-	if raw, err = c.store.body(ctx, tx, int64(uid), raw, c.store.limits.MessageBytes); err != nil {
+	if raw, err = c.store.body(ctx, tx, int64(uid), raw, limit); err != nil {
 		return imapadapter.IncomingSource{}, err
 	}
 	date, err := time.Parse(time.RFC3339, at)
@@ -140,17 +147,22 @@ func (c *Client) ReplaceIncoming(ctx context.Context, source imapadapter.Incomin
 	}
 	var raw []byte
 	var size int64
-	err = tx.QueryRowContext(ctx, "SELECT CASE WHEN length(raw)<=? THEN raw ELSE NULL END,length(raw) FROM messages WHERE id=? AND folder='INBOX' AND raw IS NOT NULL", c.store.limits.MessageBytes, source.UID).Scan(&raw, &size)
+	var copyID string
+	limit := c.store.limits.MessageBytes
+	err = tx.QueryRowContext(ctx, `SELECT `+incomingSourceColumns+`
+	    FROM messages WHERE id=? AND folder='INBOX' AND raw IS NOT NULL`, limit, StampedCopyLimit(limit), source.UID).
+		Scan(&raw, &size, &copyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrNotFound
 	}
 	if err != nil {
 		return 0, err
 	}
-	if size > c.store.limits.MessageBytes {
+	limit = copyReadLimit(limit, copyID)
+	if size > limit {
 		return 0, mailmsg.ErrMessageTooLarge
 	}
-	if raw, err = c.store.body(ctx, tx, int64(source.UID), raw, c.store.limits.MessageBytes); err != nil {
+	if raw, err = c.store.body(ctx, tx, int64(source.UID), raw, limit); err != nil {
 		return 0, err
 	}
 	size = int64(len(raw))
@@ -172,7 +184,7 @@ func (c *Client) ReplaceIncoming(ctx context.Context, source imapadapter.Incomin
 	}
 	defer c.store.release(ctx, pending)
 	var replacement int64
-	if err = tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels) SELECT 'INBOX',?,?,?,?,?,?,?,at_utc,seen,starred,draft,labels FROM messages WHERE id=? RETURNING id`, stored, hashIncoming(encrypted), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), source.UID).Scan(&replacement); err != nil {
+	if err = tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,copy_id) SELECT 'INBOX',?,?,?,?,?,?,?,at_utc,seen,starred,draft,labels,copy_id FROM messages WHERE id=? RETURNING id`, stored, hashIncoming(encrypted), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), source.UID).Scan(&replacement); err != nil {
 		return 0, err
 	}
 	id = int(replacement)

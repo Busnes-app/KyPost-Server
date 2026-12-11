@@ -3,6 +3,8 @@ package mailbox
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 )
 
 type incomingFixture struct {
@@ -38,6 +41,62 @@ func incomingForTest(t *testing.T, c *Client, uid int) (incomingFixture, *pgpmai
 	marker := strings.Repeat("ab", 32)
 	return incomingFixture{Source: source, Marker: marker, Ciphertext: append([]byte("X-KyPost-Incoming: "+marker+"\r\n"), cipher...)}, key
 }
+
+func TestNativeIncomingEncryptionReadsNearLimitStampedCopy(t *testing.T) {
+	ctx := t.Context()
+	limits := NativeLimits(64 << 20)
+	store := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+	c, err := NewClient(store, "alice@example.test")
+	must(t, err)
+	raw := make([]byte, limits.MessageBytes-1)
+	header := []byte("From: sender@outside.test\r\nTo: alice@example.test\r\n\r\n")
+	copy(raw, header)
+	for i := len(header); i < len(raw); i++ {
+		raw[i] = 'a'
+	}
+	r := testReceipt("near-limit-stamped")
+	r.CopyID = receipt.CopyID(r.Gateway, r.Delivery, testOwner.Mailbox)
+	digest := sha256.Sum256(raw)
+	r.CopyDigest = hex.EncodeToString(digest[:])
+	p := receipt.Payload{
+		Binding:   receipt.Binding{Cell: "install", OwnerID: "alice", MailboxID: testOwner.Mailbox, CopyID: r.CopyID},
+		Recipient: "alice@example.test", Generation: 1, Length: uint64(len(raw)), Digest: digest,
+	}
+	stamps, err := receipt.Local(filepath.Join(t.TempDir(), "signer")).Stamp(ctx, []receipt.Payload{p})
+	must(t, err)
+	stamped := receipt.Prepend(raw, stamps[0])
+	if int64(len(stamped)) <= limits.MessageBytes {
+		t.Fatal("fixture does not exercise the stamped-copy read allowance")
+	}
+	id, err := store.Import(ctx, r, bytes.NewReader(stamped))
+	must(t, err)
+	source, err := c.PrepareIncoming(ctx, int(id), true)
+	must(t, err)
+	if !bytes.Equal(source.Raw, stamped) || source.Hash != hashIncoming(stamped) {
+		t.Fatal("incoming encryption lost the exact stamped source")
+	}
+	// A small ciphertext isolates the source reread from the size limit
+	// on replacement MIME, which includes the OpenPGP armor.
+	key, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.test")
+	must(t, err)
+	cipher, err := pgpmail.EncryptStoredMIME(testRaw, key.ArmoredPublicKey)
+	must(t, err)
+	marker := strings.Repeat("ab", 32)
+	cipher = append([]byte("X-KyPost-Incoming: "+marker+"\r\n"), cipher...)
+	oversize := make([]byte, limits.MessageBytes+1)
+	copy(oversize, cipher)
+	if _, err := c.ReplaceIncoming(ctx, source, marker, oversize); !errors.Is(err, mailmsg.ErrMessageTooLarge) {
+		t.Fatalf("replacement did not enforce its own message limit: %v", err)
+	}
+	replacement, err := c.ReplaceIncoming(ctx, source, marker, cipher)
+	must(t, err)
+	var copyID string
+	must(t, store.db.QueryRowContext(ctx, "SELECT copy_id FROM messages WHERE id=?", replacement).Scan(&copyID))
+	if copyID != r.CopyID {
+		t.Fatal("replacement lost the original copy binding")
+	}
+}
+
 func TestNativeIncomingReplacementAtomicRecovery(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "mailbox")

@@ -205,14 +205,24 @@ print("PASS replicas: receiving, rspamd and lan-dns overlays refuse to render wi
 # chain, and docker-compose.mx.yml alone on an MX host. Rendered only; release builds refuse
 # multi mode (tenancy design, "The hosted launch gate").
 hosted_files = files + ["docker-compose.hosted.yml"]
-hosted = {"KYPOST_STAFF_ORG_ID": "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d", "KY_CELLS": "us-east-1", "KYPOST_RECEIVING_SUBNET": "10.89.2.0/24",
+hosted = {"KYPOST_RECEIPT_SIGNER_DATABASE_URL": "postgres://kypost_receipt_signer:synthetic@postgres:5432/kypost?sslmode=disable",
+          "KYPOST_STAFF_ORG_ID": "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d", "KY_CELLS": "eu-central-1", "KYPOST_RECEIVING_SUBNET": "10.89.2.0/24",
           "KYPOST_RECEIVING_A_IP": "10.89.2.10", "KYPOST_RECEIVING_B_IP": "10.89.2.11", "KYPOST_RECEIVING_PUBLISH_IP": "192.168.40.5"}
 for missing in hosted:
     result = compose(hosted_files, base_env | required | {k: v for k, v in hosted.items() if k != missing})
     assert result.returncode != 0 and missing in result.stderr, f"hosted profile rendered without {missing}: {result.stderr}"
 result = compose(hosted_files, base_env | required | hosted)
 assert result.returncode == 0, result.stderr
-services = json.loads(result.stdout)["services"]
+hosted_doc = json.loads(result.stdout)
+services = hosted_doc["services"]
+receipt_mount = ("kypost_receipt_signer", "/kypost/receipt-signer")
+assert receipt_mount[0] in hosted_doc["volumes"], "the hosted signer volume is absent"
+for name, svc in services.items():
+    if name in ("receiving-a", "receiving-b"):
+        continue
+    assert "KYPOST_RECEIPT_SIGNER_DATABASE_URL" not in svc.get("environment", {}), f"{name} gets the signer credential"
+    assert all(v.get("source") != receipt_mount[0] and v["target"] != receipt_mount[1] for v in svc.get("volumes", [])), \
+        f"{name} mounts the signer volume"
 pin = re.search(r"^\s*image:\s*(rspamd/rspamd:\S+@sha256:[0-9a-f]{64})\s*$", (root / "docker-compose.rspamd.yml").read_text(), re.M).group(1)
 replica_env = services["kypost-server"]["environment"]
 assert replica_env["KYPOST_TENANCY"] == "multi" and replica_env["KYPOST_NATIVE_RECEIVING"] == "true", "replicas do not import in multi mode"
@@ -225,7 +235,9 @@ for name, ip, port in [("receiving-a", hosted["KYPOST_RECEIVING_A_IP"], "2601"),
     assert rx["read_only"] and rx["cap_drop"] == ["ALL"] and rx["user"] == "1000:1000", f"{name} is not read-only, capability-free and unprivileged"
     assert rx["environment"]["KYPOST_TENANCY"] == "multi" and rx["environment"]["KYPOST_RECEIVING_RSPAMD"] == "true"
     assert not any("postgres://" in a for a in rx["entrypoint"] + rx["command"]), f"{name} has the database URL in argv"
-    assert sorted((v["source"], v["target"]) for v in rx["volumes"]) == shared, f"{name} does not share the three data volumes"
+    assert sorted((v["source"], v["target"]) for v in rx["volumes"]) == sorted([*shared, receipt_mount]), f"{name} lacks data or signer volumes"
+    assert rx["environment"]["KYPOST_RECEIPT_SIGNER_DATABASE_URL"] == hosted["KYPOST_RECEIPT_SIGNER_DATABASE_URL"]
+    assert rx["environment"]["KYPOST_DATABASE_URL"] != rx["environment"]["KYPOST_RECEIPT_SIGNER_DATABASE_URL"]
     assert spam["network_mode"] == "service:" + name and spam["image"] == pin, f"rspamd-{name[-1]} is not {name}'s own pinned scanner"
     assert spam["read_only"] and spam["cap_drop"] == ["ALL"] and not spam.get("ports"), f"rspamd-{name[-1]} is exposed or writable"
 print("PASS hosted: two receiving servers on the shared volumes, each with its own pinned Rspamd, published only on the private address")

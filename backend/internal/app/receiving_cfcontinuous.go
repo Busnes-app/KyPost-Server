@@ -608,6 +608,7 @@ func (l *cfLoop) capture(ctx context.Context, env cfreceiving.Envelope, raw []by
 		return false, err
 	}
 	junk := entry.State == "junk"
+	var auth ingress.Authentication
 	d, err := r.holding.Get(ctx, cfGateway, env.ID)
 	if err != nil {
 		return false, err
@@ -615,7 +616,9 @@ func (l *cfLoop) capture(ctx context.Context, env cfreceiving.Envelope, raw []by
 	if !junk {
 		var verdict *receivingCommandError
 		// Hosted mail has no SMTP peer: its scan never feeds sender evidence.
-		if _, err := scanReceivingSpam(ctx, raw, d, "", "", receivingRspamdURL); errors.As(err, &verdict) && verdict.code == 4 {
+		scan, err := scanReceivingSpam(ctx, raw, d, "", "", receivingRspamdURL)
+		auth = scan.Authentication
+		if errors.As(err, &verdict) && verdict.code == 4 {
 			// Cloudflare already accepted it, so it cannot bounce: file it
 			// to Junk, never drop it. Durable before the bytes are.
 			if err := l.db.SetEntry(ctx, env.ID, env.Digest, "junk"); err != nil {
@@ -631,7 +634,7 @@ func (l *cfLoop) capture(ctx context.Context, env cfreceiving.Envelope, raw []by
 	}
 	proofs, err := r.verifyDomains(ctx, []string{env.Recipient})
 	if err == nil {
-		err = r.commitAccept(ctx, d, env.Sender, raw, proofs, ingress.ScanUnknown)
+		err = r.commitAccept(ctx, d, env.Sender, raw, proofs, ingress.ScanUnknown, r.receiptProvenance(ctx, raw, auth, ""))
 	}
 	if err != nil {
 		return l.unbound(ctx, env, raw, binding, err)
