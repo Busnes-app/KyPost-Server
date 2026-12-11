@@ -518,8 +518,15 @@ func TestStorageMailPostgresSeparateConnections(t *testing.T) {
 	defer second.Close()
 	first.SetMaxOpenConns(1)
 	second.SetMaxOpenConns(1)
+	// Both handles borrow from one shared pool, so the second read can be handed the
+	// first read's released backend. Hold the first connection while reading the second.
 	var pidA, pidB int
-	if err := first.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pidA); err != nil {
+	connA, err := first.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connA.Close()
+	if err := connA.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pidA); err != nil {
 		t.Fatal(err)
 	}
 	if err := second.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pidB); err != nil {
@@ -527,6 +534,9 @@ func TestStorageMailPostgresSeparateConnections(t *testing.T) {
 	}
 	if pidA == pidB {
 		t.Fatal("test did not open separate PostgreSQL connections")
+	}
+	if err := connA.Close(); err != nil {
+		t.Fatal(err)
 	}
 	grant := func() {
 		t.Helper()
