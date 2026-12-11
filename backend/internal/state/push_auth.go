@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
 
 // WebPush (RFC 8291) auth secrets are sealed at rest with AES-256-GCM under a key
@@ -109,4 +111,88 @@ func sealStoredPushAuth(db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// sealMigratedStateFile seals any plaintext WebPush auth secrets left in a
+// retained state.json.migrated file (from either a fresh JSON->SQLite upgrade
+// or an earlier one) using the same table/row AAD as the database rows. It
+// preserves all other recovery data and rewrites the file atomically only when
+// at least one plaintext value was sealed.
+func sealMigratedStateFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		// Non-JSON artifact (not written by migrateJSONIfPresent); nothing structured to seal.
+		return nil
+	}
+	changed := false
+	for _, spec := range []struct{ field, table, idField string }{
+		{"notifications", "notifications", "endpoint"},
+		{"nativeDevices", "native_devices", "deviceId"},
+	} {
+		for k, v := range root {
+			if !strings.EqualFold(k, spec.field) {
+				continue
+			}
+			var items []map[string]json.RawMessage
+			if err := json.Unmarshal(v, &items); err != nil || len(items) == 0 {
+				continue
+			}
+			listChanged := false
+			for _, item := range items {
+				var rowID string
+				if iv, ok := item[spec.idField]; ok {
+					_ = json.Unmarshal(iv, &rowID)
+				} else {
+					for ik, iv := range item {
+						if strings.EqualFold(ik, spec.idField) {
+							_ = json.Unmarshal(iv, &rowID)
+							break
+						}
+					}
+				}
+				for ak, av := range item {
+					if !strings.EqualFold(ak, "auth") {
+						continue
+					}
+					var auth string
+					if err := json.Unmarshal(av, &auth); err != nil || auth == "" || strings.HasPrefix(auth, pushAuthPrefix) {
+						continue
+					}
+					sealed, err := sealPushAuth(spec.table, rowID, auth)
+					if err != nil {
+						return err
+					}
+					enc, err := json.Marshal(sealed)
+					if err != nil {
+						return err
+					}
+					item[ak] = enc
+					listChanged = true
+				}
+			}
+			if listChanged {
+				enc, err := json.Marshal(items)
+				if err != nil {
+					return err
+				}
+				root[k] = enc
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	return fsutil.AtomicWriteFile(path, out, 0o600)
 }

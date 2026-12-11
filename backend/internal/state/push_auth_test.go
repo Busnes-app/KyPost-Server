@@ -1,6 +1,10 @@
 package state
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -124,5 +128,189 @@ func TestPushAuthLegacyRowStillReadable(t *testing.T) {
 	}
 	if subs, err := s.ListNotificationSubscriptionsStrict(); err != nil || subs[0].Auth != "legacy" {
 		t.Fatalf("%+v %v", subs, err)
+	}
+}
+
+func TestPushAuthMigratedStateFileSealed(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+
+	const (
+		notifSecret  = "notif-legacy-auth-secret-16b"
+		deviceSecret = "device-legacy-auth-secret-16b"
+	)
+
+	dir := t.TempDir()
+	sf := stateFile{
+		LastCheckpoint: "42",
+		SubscriberID:   "sub-1",
+		Notifications: []NotificationSubscription{
+			{Endpoint: "https://push.example/e1", Auth: notifSecret, P256DH: "pk-n1", UserAgent: "UA", UpdatedAt: "2026-01-01T00:00:00Z"},
+		},
+		NativeDevices: []NativeDevice{
+			{DeviceID: "dev-1", Platform: "android", Transport: "unifiedpush", PushToken: "tok-1", P256DH: "pk-d1", Auth: deviceSecret, SecretHash: "h1"},
+		},
+	}
+	writeJSON(t, filepath.Join(dir, "state.json"), sf)
+
+	s, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// DB rows must be sealed and still readable as plaintext.
+	for _, c := range [][4]string{
+		{"notifications", "endpoint", "https://push.example/e1", notifSecret},
+		{"native_devices", "device_id", "dev-1", deviceSecret},
+	} {
+		raw := rawAuth(t, s, c[0], c[1], c[2])
+		if strings.Contains(raw, c[3]) || !strings.HasPrefix(raw, pushAuthPrefix) {
+			t.Fatalf("%s DB row leaked or unsealed: %q", c[0], raw)
+		}
+	}
+	subs, err := s.ListNotificationSubscriptionsStrict()
+	if err != nil || len(subs) != 1 || subs[0].Auth != notifSecret {
+		t.Fatalf("subs = %+v, %v", subs, err)
+	}
+	devs, err := s.ListNativeDevicesStrict()
+	if err != nil || len(devs) != 1 || devs[0].Auth != deviceSecret {
+		t.Fatalf("devs = %+v, %v", devs, err)
+	}
+	_ = s.Close()
+
+	// Retained state.json.migrated must exist, keep non-sensitive recovery data,
+	// and contain neither plaintext auth secret. Neither should any on-disk DB file.
+	for _, name := range []string{"state.db", "state.db-wal", "state.json.migrated"} {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			if name == "state.json.migrated" {
+				t.Fatalf("read %s: %v", name, err)
+			}
+			continue
+		}
+		for _, secret := range []string{notifSecret, deviceSecret} {
+			if bytes.Contains(b, []byte(secret)) {
+				t.Fatalf("%s still contains plaintext secret %q", name, secret)
+			}
+		}
+	}
+	migratedPath := filepath.Join(dir, "state.json.migrated")
+	rawMigrated, err := os.ReadFile(migratedPath)
+	if err != nil {
+		t.Fatalf("read state.json.migrated: %v", err)
+	}
+
+	var got stateFile
+	if err := json.Unmarshal(rawMigrated, &got); err != nil {
+		t.Fatalf("unmarshal state.json.migrated: %v", err)
+	}
+	if got.LastCheckpoint != "42" || got.SubscriberID != "sub-1" {
+		t.Fatalf("non-sensitive recovery fields lost: %+v", got)
+	}
+	if len(got.Notifications) != 1 || !strings.HasPrefix(got.Notifications[0].Auth, pushAuthPrefix) {
+		t.Fatalf("migrated notification auth not sealed: %+v", got.Notifications)
+	}
+	if len(got.NativeDevices) != 1 || !strings.HasPrefix(got.NativeDevices[0].Auth, pushAuthPrefix) {
+		t.Fatalf("migrated native device auth not sealed: %+v", got.NativeDevices)
+	}
+
+	// Sealed values in state.json.migrated must use the same table/row AAD.
+	if plain, err := openPushAuth("notifications", "https://push.example/e1", got.Notifications[0].Auth); err != nil || plain != notifSecret {
+		t.Fatalf("open migrated notification auth: %q %v", plain, err)
+	}
+	if _, err := openPushAuth("notifications", "https://push.example/other", got.Notifications[0].Auth); err == nil {
+		t.Fatal("migrated notification auth opened under wrong row AAD")
+	}
+	if plain, err := openPushAuth("native_devices", "dev-1", got.NativeDevices[0].Auth); err != nil || plain != deviceSecret {
+		t.Fatalf("open migrated native device auth: %q %v", plain, err)
+	}
+	if _, err := openPushAuth("native_devices", "dev-other", got.NativeDevices[0].Auth); err == nil {
+		t.Fatal("migrated native device auth opened under wrong row AAD")
+	}
+
+	// Reopening must be idempotent (must not rewrite / double-seal state.json.migrated).
+	s2, err := New(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	_ = s2.Close()
+	afterReopen, err := os.ReadFile(migratedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rawMigrated, afterReopen) {
+		t.Fatal("reopening rewrote an already-sealed state.json.migrated")
+	}
+
+	// Recovery round-trip: restoring state.json.migrated as state.json on the same
+	// install imports cleanly and recovers both auth secrets.
+	restoreDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(restoreDir, "state.json"), rawMigrated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sr, err := New(restoreDir)
+	if err != nil {
+		t.Fatalf("New on restored state.json: %v", err)
+	}
+	defer sr.Close()
+	if rSubs, err := sr.ListNotificationSubscriptionsStrict(); err != nil || len(rSubs) != 1 || rSubs[0].Auth != notifSecret {
+		t.Fatalf("restored subs = %+v, %v", rSubs, err)
+	}
+	if rDevs, err := sr.ListNativeDevicesStrict(); err != nil || len(rDevs) != 1 || rDevs[0].Auth != deviceSecret {
+		t.Fatalf("restored devs = %+v, %v", rDevs, err)
+	}
+}
+
+func TestPushAuthPreExistingMigratedStateFileSealed(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+
+	// Simulate an install that already migrated to SQLite before this change,
+	// leaving a plaintext state.json.migrated on disk alongside state.db.
+	dir := t.TempDir()
+	s, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	const (
+		notifSecret  = "preexisting-notif-secret"
+		deviceSecret = "preexisting-device-secret"
+	)
+	migratedPath := filepath.Join(dir, "state.json.migrated")
+	writeJSON(t, migratedPath, stateFile{
+		LastCheckpoint: "99",
+		Notifications:  []NotificationSubscription{{Endpoint: "https://push.example/old", Auth: notifSecret, P256DH: "p1"}},
+		NativeDevices:  []NativeDevice{{DeviceID: "dev-old", Platform: "android", Auth: deviceSecret}},
+	})
+
+	s2, err := New(dir)
+	if err != nil {
+		t.Fatalf("reopen with pre-existing state.json.migrated: %v", err)
+	}
+	_ = s2.Close()
+
+	raw, err := os.ReadFile(migratedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{notifSecret, deviceSecret} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatalf("pre-existing state.json.migrated still contains plaintext %q", secret)
+		}
+	}
+	var got stateFile
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.LastCheckpoint != "99" {
+		t.Fatalf("LastCheckpoint = %q, want 99", got.LastCheckpoint)
+	}
+	if plain, err := openPushAuth("notifications", "https://push.example/old", got.Notifications[0].Auth); err != nil || plain != notifSecret {
+		t.Fatalf("open notification auth: %q %v", plain, err)
+	}
+	if plain, err := openPushAuth("native_devices", "dev-old", got.NativeDevices[0].Auth); err != nil || plain != deviceSecret {
+		t.Fatalf("open device auth: %q %v", plain, err)
 	}
 }

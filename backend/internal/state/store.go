@@ -217,6 +217,10 @@ func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := sealMigratedStateFile(s.path() + ".migrated"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	// Close the handle when the last reference to this Store goes away.
 	//

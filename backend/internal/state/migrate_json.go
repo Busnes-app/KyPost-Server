@@ -132,10 +132,14 @@ func importStateFile(tx *sql.Tx, sf stateFile) error {
 	}
 
 	for i, n := range sf.Notifications {
+		sealed, err := sealPushAuth("notifications", n.Endpoint, n.Auth)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(
 			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
 			 VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO NOTHING`,
-			n.Endpoint, n.Auth, n.P256DH, n.UserAgent, n.UpdatedAt, i); err != nil {
+			n.Endpoint, sealed, n.P256DH, n.UserAgent, n.UpdatedAt, i); err != nil {
 			return err
 		}
 	}
