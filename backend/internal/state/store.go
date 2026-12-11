@@ -161,6 +161,7 @@ type PullNotification struct {
 }
 
 type stateFile struct {
+	PushAuthScope               string                     `json:"pushAuthScope,omitempty"`
 	LastCheckpoint              string                     `json:"lastCheckpoint"`
 	Processed                   map[string]string          `json:"processed"`
 	Notifications               []NotificationSubscription `json:"notifications,omitempty"`
@@ -985,20 +986,34 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 		slog.Error("state read failed", "field", "notifications", "dir", s.baseDir, "error", err.Error())
 		return nil, err
 	}
-	defer rows.Close()
 	out := []NotificationSubscription{}
+	hasSealed := false
 	for rows.Next() {
 		var n NotificationSubscription
 		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		var err error
-		if n.Auth, err = openPushAuth("notifications", n.Endpoint, n.Auth); err != nil {
-			return nil, err
+		if strings.HasPrefix(n.Auth, pushAuthPrefix) {
+			hasSealed = true
 		}
 		out = append(out, n)
 	}
-	return out, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	if hasSealed {
+		scope, err := loadPushAuthScope(s.db)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			if out[i].Auth, err = openPushAuth(scope, "notifications", out[i].Endpoint, out[i].Auth); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
 }
 
 // ErrRegistrationLimit is returned by the upserts below when a NEW registration
@@ -1059,11 +1074,18 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			`SELECT COALESCE(MAX(seq), -1) + 1 FROM notifications`).Scan(&seq); err != nil {
 			return err
 		}
-		sealed, err := sealPushAuth("notifications", sub.Endpoint, sub.Auth)
-		if err != nil {
-			return err
+		var sealed string
+		if sub.Auth != "" {
+			scope, err := ensurePushAuthScope(tx)
+			if err != nil {
+				return err
+			}
+			sealed, err = sealPushAuth(scope, "notifications", sub.Endpoint, sub.Auth)
+			if err != nil {
+				return err
+			}
 		}
-		_, err = tx.Exec(
+		_, err := tx.Exec(
 			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
 			 VALUES(?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(endpoint) DO UPDATE SET
@@ -1090,7 +1112,7 @@ const deviceColumns = `device_id, platform, push_token, device_name, app_version
 	enrollment_public_key, enrollment_key_at, encryption_enrolled, p256dh, auth, enrollment_envelope_versions,
 	enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp`
 
-func scanDevice(rows interface{ Scan(...any) error }) (NativeDevice, error) {
+func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	var d NativeDevice
 	var approver, enrolled int
 	var versions, openpgp string
@@ -1105,15 +1127,12 @@ func scanDevice(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	if err == nil {
 		d.OpenPGP, err = decodeOpenPGP(openpgp)
 	}
-	if err == nil {
-		d.Auth, err = openPushAuth("native_devices", d.DeviceID, d.Auth)
-	}
 	d.MFAApprover = approver == 1
 	d.EncryptionEnrolled = enrolled == 1
 	return d, err
 }
 
-func insertDevice(e execer, d NativeDevice, seq int) error {
+func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 	versions, err := encodeEnrollmentVersions(d.EnrollmentEnvelopeVersions)
 	if err != nil {
 		return err
@@ -1122,7 +1141,7 @@ func insertDevice(e execer, d NativeDevice, seq int) error {
 	if err != nil {
 		return err
 	}
-	sealed, err := sealPushAuth("native_devices", d.DeviceID, d.Auth)
+	sealed, err := sealPushAuth(scope, "native_devices", d.DeviceID, d.Auth)
 	if err != nil {
 		return err
 	}
@@ -1157,16 +1176,34 @@ func (s *Store) ListNativeDevicesStrict() ([]NativeDevice, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []NativeDevice{}
+	hasSealed := false
 	for rows.Next() {
-		d, err := scanDevice(rows)
+		d, err := scanDeviceRaw(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
+		}
+		if strings.HasPrefix(d.Auth, pushAuthPrefix) {
+			hasSealed = true
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	if hasSealed {
+		scope, err := loadPushAuthScope(s.db)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			if out[i].Auth, err = openPushAuth(scope, "native_devices", out[i].DeviceID, out[i].Auth); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
@@ -1179,18 +1216,33 @@ func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 		slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
 		return NativeDevice{}, false, err
 	}
-	defer rows.Close()
 	if !rows.Next() {
-		if err := rows.Err(); err != nil {
+		err := errors.Join(rows.Err(), rows.Close())
+		if err != nil {
 			slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
 			return NativeDevice{}, false, err
 		}
 		return NativeDevice{}, false, nil
 	}
-	d, err := scanDevice(rows)
+	d, err := scanDeviceRaw(rows)
+	if closeErr := errors.Join(rows.Err(), rows.Close()); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
 		return NativeDevice{}, false, err
+	}
+	if strings.HasPrefix(d.Auth, pushAuthPrefix) {
+		scope, err := loadPushAuthScope(s.db)
+		if err != nil {
+			slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
+			return NativeDevice{}, false, err
+		}
+		d.Auth, err = openPushAuth(scope, "native_devices", d.DeviceID, d.Auth)
+		if err != nil {
+			slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
+			return NativeDevice{}, false, err
+		}
 	}
 	return d, true, nil
 }
@@ -1252,6 +1304,15 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 	}
 	device.UpdatedAt = now
 
+	var scope string
+	if device.Auth != "" {
+		var scopeErr error
+		scope, scopeErr = ensurePushAuthScope(tx)
+		if scopeErr != nil {
+			return scopeErr
+		}
+	}
+
 	var existingSeq sql.NullInt64
 	var existingRegistered string
 	var existingApprover int
@@ -1272,7 +1333,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 		if err := existing.applyTo(&device); err != nil {
 			return err
 		}
-		return insertDevice(tx, device, int(existingSeq.Int64))
+		return insertDevice(tx, scope, device, int(existingSeq.Int64))
 	}
 	if err != sql.ErrNoRows {
 		return err
@@ -1313,7 +1374,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 			if err := match.applyTo(&device); err != nil {
 				return err
 			}
-			return insertDevice(tx, device, int(matchSeq.Int64))
+			return insertDevice(tx, scope, device, int(matchSeq.Int64))
 		}
 		if err != sql.ErrNoRows {
 			return err
@@ -1336,7 +1397,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), -1) + 1 FROM native_devices`).Scan(&nextSeq); err != nil {
 		return err
 	}
-	return insertDevice(tx, device, nextSeq)
+	return insertDevice(tx, scope, device, nextSeq)
 }
 
 func (s *Store) RemoveNativeDevice(deviceID string) (bool, error) {
@@ -1637,9 +1698,16 @@ func (s *Store) SetNativeDeviceMFAApprover(deviceID string, approver bool) (bool
 // matches deviceID and secretHash.
 func (s *Store) SetNativeDevicePush(deviceID, secretHash, transport, pushToken, p256dh, auth string) (bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
-	sealed, err := sealPushAuth("native_devices", deviceID, auth)
-	if err != nil {
-		return false, err
+	var sealed string
+	if auth != "" {
+		scope, err := ensurePushAuthScope(s.db)
+		if err != nil {
+			return false, err
+		}
+		sealed, err = sealPushAuth(scope, "native_devices", deviceID, auth)
+		if err != nil {
+			return false, err
+		}
 	}
 	res, err := s.db.Exec(
 		`UPDATE native_devices SET transport = ?, push_token = ?, p256dh = ?, auth = ?, updated_at = ? WHERE device_id = ? AND secret_hash = ?`,

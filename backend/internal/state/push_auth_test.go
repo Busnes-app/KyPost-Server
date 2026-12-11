@@ -84,9 +84,16 @@ func TestPushAuthRowSwapFails(t *testing.T) {
 	if _, err := s.ListNotificationSubscriptionsStrict(); err == nil {
 		t.Fatal("a sealed value moved to another row opened")
 	}
-	// The same blob under the other table's AAD must not open either.
-	if _, err := openPushAuth("native_devices", "https://push/a", a); err == nil {
+	// The same blob under the other table's or another store's AAD must not open either.
+	scope, err := loadPushAuthScope(s.db)
+	if err != nil || scope == "" {
+		t.Fatalf("loadPushAuthScope = %q, %v", scope, err)
+	}
+	if _, err := openPushAuth(scope, "native_devices", "https://push/a", a); err == nil {
 		t.Fatal("table is not bound")
+	}
+	if _, err := openPushAuth("other-store-scope", "notifications", "https://push/a", a); err == nil {
+		t.Fatal("store scope is not bound")
 	}
 }
 
@@ -99,7 +106,11 @@ func TestPushAuthMigrationUpgradesAndIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Crash halfway: e1 already sealed, the rest still plaintext.
-	sealed, err := sealPushAuth("notifications", "e1", "plain-1")
+	scope, err := ensurePushAuthScope(s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := sealPushAuth(scope, "notifications", "e1", "plain-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,17 +231,23 @@ func TestPushAuthMigratedStateFileSealed(t *testing.T) {
 		t.Fatalf("migrated native device auth not sealed: %+v", got.NativeDevices)
 	}
 
-	// Sealed values in state.json.migrated must use the same table/row AAD.
-	if plain, err := openPushAuth("notifications", "https://push.example/e1", got.Notifications[0].Auth); err != nil || plain != notifSecret {
+	// Sealed values in state.json.migrated must use a file scope + table/row AAD.
+	if got.PushAuthScope == "" {
+		t.Fatal("migrated state.json.migrated missing pushAuthScope")
+	}
+	if plain, err := openPushAuth(got.PushAuthScope, "notifications", "https://push.example/e1", got.Notifications[0].Auth); err != nil || plain != notifSecret {
 		t.Fatalf("open migrated notification auth: %q %v", plain, err)
 	}
-	if _, err := openPushAuth("notifications", "https://push.example/other", got.Notifications[0].Auth); err == nil {
+	if _, err := openPushAuth(got.PushAuthScope, "notifications", "https://push.example/other", got.Notifications[0].Auth); err == nil {
 		t.Fatal("migrated notification auth opened under wrong row AAD")
 	}
-	if plain, err := openPushAuth("native_devices", "dev-1", got.NativeDevices[0].Auth); err != nil || plain != deviceSecret {
+	if _, err := openPushAuth("other-scope", "notifications", "https://push.example/e1", got.Notifications[0].Auth); err == nil {
+		t.Fatal("migrated notification auth opened under wrong store scope AAD")
+	}
+	if plain, err := openPushAuth(got.PushAuthScope, "native_devices", "dev-1", got.NativeDevices[0].Auth); err != nil || plain != deviceSecret {
 		t.Fatalf("open migrated native device auth: %q %v", plain, err)
 	}
-	if _, err := openPushAuth("native_devices", "dev-other", got.NativeDevices[0].Auth); err == nil {
+	if _, err := openPushAuth(got.PushAuthScope, "native_devices", "dev-other", got.NativeDevices[0].Auth); err == nil {
 		t.Fatal("migrated native device auth opened under wrong row AAD")
 	}
 
@@ -313,10 +330,13 @@ func TestPushAuthPreExistingMigratedStateFileSealed(t *testing.T) {
 	if got.LastCheckpoint != "99" {
 		t.Fatalf("LastCheckpoint = %q, want 99", got.LastCheckpoint)
 	}
-	if plain, err := openPushAuth("notifications", "https://push.example/old", got.Notifications[0].Auth); err != nil || plain != notifSecret {
+	if got.PushAuthScope == "" {
+		t.Fatal("pre-existing state.json.migrated missing pushAuthScope")
+	}
+	if plain, err := openPushAuth(got.PushAuthScope, "notifications", "https://push.example/old", got.Notifications[0].Auth); err != nil || plain != notifSecret {
 		t.Fatalf("open notification auth: %q %v", plain, err)
 	}
-	if plain, err := openPushAuth("native_devices", "dev-old", got.NativeDevices[0].Auth); err != nil || plain != deviceSecret {
+	if plain, err := openPushAuth(got.PushAuthScope, "native_devices", "dev-old", got.NativeDevices[0].Auth); err != nil || plain != deviceSecret {
 		t.Fatalf("open device auth: %q %v", plain, err)
 	}
 }
@@ -593,5 +613,96 @@ func TestPushAuthPostgresScrub(t *testing.T) {
 	}
 	if devs, err := userStore.ListNativeDevicesStrict(); err != nil || len(devs) != 1 || devs[0].Auth != devMarker {
 		t.Fatalf("devs after postgres scrub = %+v, %v", devs, err)
+	}
+}
+
+func TestPushAuthCrossAccountScopeIsolation(t *testing.T) {
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+
+	alice, err := New(filepath.Join(t.TempDir(), "users", "alice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice.Close()
+	bob, err := New(filepath.Join(t.TempDir(), "users", "bob"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bob.Close()
+
+	const (
+		endpoint   = "https://push.example/shared-endpoint"
+		deviceID   = "dev-shared-id"
+		notifPlain = "alice-notif-secret"
+		devPlain   = "alice-device-secret"
+	)
+	if err := alice.UpsertNotificationSubscription(NotificationSubscription{Endpoint: endpoint, Auth: notifPlain, P256DH: "pk"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.UpsertNativeDevice(NativeDevice{DeviceID: deviceID, Platform: "android", Transport: "unifiedpush", P256DH: "pk", Auth: devPlain, SecretHash: "h1"}); err != nil {
+		t.Fatal(err)
+	}
+	aliceNotifSealed := rawAuth(t, alice, "notifications", "endpoint", endpoint)
+	aliceDevSealed := rawAuth(t, alice, "native_devices", "device_id", deviceID)
+
+	// Runtime writers must never pass through caller-supplied kpps1: ciphertext.
+	if err := bob.UpsertNotificationSubscription(NotificationSubscription{Endpoint: endpoint, Auth: aliceNotifSealed, P256DH: "pk"}); err != nil {
+		t.Fatal(err)
+	}
+	if raw := rawAuth(t, bob, "notifications", "endpoint", endpoint); raw == aliceNotifSealed {
+		t.Fatal("UpsertNotificationSubscription passed through caller-supplied kpps1: value verbatim")
+	}
+	if subs, err := bob.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].Auth == notifPlain || subs[0].Auth != aliceNotifSealed {
+		t.Fatalf("bob subs = %+v, %v", subs, err)
+	}
+
+	if err := bob.UpsertNativeDevice(NativeDevice{DeviceID: deviceID, Platform: "android", Transport: "unifiedpush", P256DH: "pk", Auth: aliceDevSealed, SecretHash: "h2"}); err != nil {
+		t.Fatal(err)
+	}
+	if raw := rawAuth(t, bob, "native_devices", "device_id", deviceID); raw == aliceDevSealed {
+		t.Fatal("UpsertNativeDevice passed through caller-supplied kpps1: value verbatim")
+	}
+	if d, ok, err := bob.GetNativeDevice(deviceID); err != nil || !ok || d.Auth == devPlain || d.Auth != aliceDevSealed {
+		t.Fatalf("bob GetNativeDevice = %+v, ok=%v, err=%v", d, ok, err)
+	}
+
+	if ok, err := bob.SetNativeDevicePush(deviceID, "h2", "unifiedpush", "tok", "pk", aliceDevSealed); err != nil || !ok {
+		t.Fatalf("bob SetNativeDevicePush: ok=%v err=%v", ok, err)
+	}
+	if raw := rawAuth(t, bob, "native_devices", "device_id", deviceID); raw == aliceDevSealed {
+		t.Fatal("SetNativeDevicePush passed through caller-supplied kpps1: value verbatim")
+	}
+	if d, ok, err := bob.GetNativeDevice(deviceID); err != nil || !ok || d.Auth == devPlain || d.Auth != aliceDevSealed {
+		t.Fatalf("bob GetNativeDevice after SetNativeDevicePush = %+v, ok=%v, err=%v", d, ok, err)
+	}
+
+	// Even copying Alice's raw sealed rows directly into Bob's database must fail
+	// authentication on every read path because AAD binds each store's scope.
+	if _, err := bob.db.Exec(`UPDATE notifications SET auth = ? WHERE endpoint = ?`, aliceNotifSealed, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bob.ListNotificationSubscriptionsStrict(); err == nil {
+		t.Fatal("Alice's notification ciphertext opened in Bob's store")
+	}
+	if _, err := bob.db.Exec(`UPDATE native_devices SET auth = ? WHERE device_id = ?`, aliceDevSealed, deviceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bob.ListNativeDevicesStrict(); err == nil {
+		t.Fatal("Alice's device ciphertext opened in Bob's ListNativeDevicesStrict")
+	}
+	if _, _, err := bob.GetNativeDevice(deviceID); err == nil {
+		t.Fatal("Alice's device ciphertext opened in Bob's GetNativeDevice")
+	}
+	if err := bob.WithNativeSendDevice(context.Background(), deviceID, func(NativeDevice) error { return nil }); err == nil {
+		t.Fatal("Alice's device ciphertext opened in Bob's WithNativeSendDevice")
+	}
+
+	// Alice's own store still opens both secrets cleanly.
+	if subs, err := alice.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].Auth != notifPlain {
+		t.Fatalf("alice subs = %+v, %v", subs, err)
+	}
+	if d, ok, err := alice.GetNativeDevice(deviceID); err != nil || !ok || d.Auth != devPlain {
+		t.Fatalf("alice device = %+v, ok=%v, err=%v", d, ok, err)
 	}
 }

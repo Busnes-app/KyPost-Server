@@ -23,12 +23,14 @@ import (
 
 // WebPush (RFC 8291) auth secrets are sealed at rest with AES-256-GCM under a key
 // derived from the existing TOTP master key (SECRET_DIR/totp-secret.key). The AAD
-// binds each value to its table, column and row id, so a blob copied to another row
-// does not open. A sealed value is pushAuthPrefix + the JSON envelope; plaintext
-// secrets are base64url, so the prefix never collides with a legacy row.
+// binds each value to its immutable store scope, table, column and row id, so a
+// blob copied to another row, table, or account does not open. A sealed value is
+// pushAuthPrefix + the JSON envelope; plaintext secrets are base64url, so the
+// prefix never collides with a legacy row.
 const (
 	pushAuthPrefix           = "kpps1:"
 	pushAuthLabel            = "kypost/webpush-auth/v1"
+	metaPushAuthScope        = "push_auth_scope"
 	metaPushAuthSweptAt      = "push_auth_swept_at"
 	metaPushAuthScrubPending = "push_auth_scrub_pending"
 )
@@ -65,15 +67,53 @@ func loadOrCreatePushAuthKey() ([]byte, error) {
 	return derivePushAuthKey(master)
 }
 
-func pushAuthAAD(table, rowID string) []byte {
-	return []byte(pushAuthLabel + "\x00" + table + ".auth\x00" + rowID)
+func pushAuthAAD(scope, table, rowID string) []byte {
+	return []byte(pushAuthLabel + "\x00" + scope + "\x00" + table + ".auth\x00" + rowID)
 }
 
-func sealPushAuthWithKey(key []byte, table, rowID, plain string) (string, error) {
-	if plain == "" || strings.HasPrefix(plain, pushAuthPrefix) {
-		return plain, nil
+func loadPushAuthScope(q queryer) (string, error) {
+	return metaString(q, metaPushAuthScope)
+}
+
+func ensurePushAuthScope(q interface {
+	queryer
+	execer
+}) (string, error) {
+	scope, err := metaString(q, metaPushAuthScope)
+	if err != nil {
+		return "", err
 	}
-	env, err := cryptutil.SealAssociated([]byte(plain), key, pushAuthAAD(table, rowID))
+	if scope != "" {
+		return scope, nil
+	}
+	fresh, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return "", err
+	}
+	if _, err := q.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)`, metaPushAuthScope, fresh); err != nil {
+		return "", err
+	}
+	scope, err = metaString(q, metaPushAuthScope)
+	if err != nil {
+		return "", err
+	}
+	if scope == "" {
+		return "", errors.New("webpush auth: failed to persist store scope")
+	}
+	return scope, nil
+}
+
+// sealPushAuthWithKey always treats plain as plaintext (never passing through
+// caller-supplied kpps1: strings) and binds the ciphertext to scope, table, and
+// rowID.
+func sealPushAuthWithKey(key []byte, scope, table, rowID, plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	if scope == "" {
+		return "", errors.New("webpush auth: missing store scope")
+	}
+	env, err := cryptutil.SealAssociated([]byte(plain), key, pushAuthAAD(scope, table, rowID))
 	if err != nil {
 		return "", err
 	}
@@ -84,23 +124,26 @@ func sealPushAuthWithKey(key []byte, table, rowID, plain string) (string, error)
 	return pushAuthPrefix + string(raw), nil
 }
 
-func sealPushAuth(table, rowID, plain string) (string, error) {
-	if plain == "" || strings.HasPrefix(plain, pushAuthPrefix) {
-		return plain, nil
+func sealPushAuth(scope, table, rowID, plain string) (string, error) {
+	if plain == "" {
+		return "", nil
 	}
 	key, err := loadOrCreatePushAuthKey()
 	if err != nil {
 		return "", err
 	}
-	return sealPushAuthWithKey(key, table, rowID, plain)
+	return sealPushAuthWithKey(key, scope, table, rowID, plain)
 }
 
 // openPushAuth returns a stored value as plaintext. A value without the prefix is a
 // row not yet migrated and is returned as it is.
-func openPushAuth(table, rowID, stored string) (string, error) {
+func openPushAuth(scope, table, rowID, stored string) (string, error) {
 	rest, sealed := strings.CutPrefix(stored, pushAuthPrefix)
 	if !sealed {
 		return stored, nil
+	}
+	if scope == "" {
+		return "", errors.New("webpush auth: missing store scope")
 	}
 	var env cryptutil.EncryptedPayload
 	if err := json.Unmarshal([]byte(rest), &env); err != nil {
@@ -110,7 +153,7 @@ func openPushAuth(table, rowID, stored string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	plain, err := cryptutil.OpenAssociated(env, key, pushAuthAAD(table, rowID))
+	plain, err := cryptutil.OpenAssociated(env, key, pushAuthAAD(scope, table, rowID))
 	if err != nil {
 		return "", errors.New("webpush auth: cannot open sealed value")
 	}
@@ -159,7 +202,7 @@ func hasSealedPushAuthExistingDB(dbPath string, pg bool) (bool, error) {
 }
 
 func hasSealedPushAuthFile(path string) (bool, error) {
-	_, _, hasSealed, err := parsePushAuthStateFile(path)
+	_, _, _, hasSealed, err := parsePushAuthStateFile(path)
 	return hasSealed, err
 }
 
@@ -304,7 +347,10 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg bool) error {
 	if err != nil {
 		return err
 	}
-	var updated int64
+	var (
+		updated int64
+		scope   string
+	)
 	for _, t := range []struct{ table, id string }{{"notifications", "endpoint"}, {"native_devices", "device_id"}} {
 		rows, err := db.QueryContext(ctx, `SELECT `+t.id+`, auth FROM `+t.table+` WHERE auth <> '' AND auth NOT LIKE '`+pushAuthPrefix+`%'`)
 		if err != nil {
@@ -323,6 +369,12 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg bool) error {
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
+		if len(todo) > 0 && scope == "" {
+			scope, err = ensurePushAuthScope(db)
+			if err != nil {
+				return err
+			}
+		}
 		if len(todo) > 0 && scrubPending == "" {
 			// Record scrub intent before rewriting plaintext rows so an
 			// interrupted scrub, failed PostgreSQL table rewrite, or blocked
@@ -334,7 +386,7 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg bool) error {
 			scrubPending = "1"
 		}
 		for _, r := range todo {
-			sealed, err := sealPushAuth(t.table, r.id, r.auth)
+			sealed, err := sealPushAuth(scope, t.table, r.id, r.auth)
 			if err != nil {
 				return err
 			}
@@ -538,20 +590,35 @@ type pushAuthFileGroup struct {
 	targets []pushAuthFileTarget
 }
 
-func parsePushAuthStateFile(path string) (map[string]json.RawMessage, []pushAuthFileGroup, bool, error) {
+func parsePushAuthStateFile(path string) (map[string]json.RawMessage, string, []pushAuthFileGroup, bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, false, nil
+			return nil, "", nil, false, nil
 		}
-		return nil, nil, false, fmt.Errorf("read %s: %w", path, err)
+		return nil, "", nil, false, fmt.Errorf("read %s: %w", path, err)
 	}
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, nil, false, fmt.Errorf("parse %s: %w", path, err)
+		return nil, "", nil, false, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if root == nil {
-		return nil, nil, false, fmt.Errorf("parse %s: expected JSON object", path)
+		return nil, "", nil, false, fmt.Errorf("parse %s: expected JSON object", path)
+	}
+	var fileScope string
+	if sv, ok := root["pushAuthScope"]; ok {
+		if err := json.Unmarshal(sv, &fileScope); err != nil {
+			return nil, "", nil, false, fmt.Errorf("parse %s: pushAuthScope: %w", path, err)
+		}
+	} else {
+		for k, sv := range root {
+			if strings.EqualFold(k, "pushAuthScope") {
+				if err := json.Unmarshal(sv, &fileScope); err != nil {
+					return nil, "", nil, false, fmt.Errorf("parse %s: %s: %w", path, k, err)
+				}
+				break
+			}
+		}
 	}
 	var (
 		groups    []pushAuthFileGroup
@@ -564,23 +631,23 @@ func parsePushAuthStateFile(path string) (map[string]json.RawMessage, []pushAuth
 			}
 			var items []map[string]json.RawMessage
 			if err := json.Unmarshal(v, &items); err != nil {
-				return nil, nil, false, fmt.Errorf("parse %s: %s: %w", path, k, err)
+				return nil, "", nil, false, fmt.Errorf("parse %s: %s: %w", path, k, err)
 			}
 			var targets []pushAuthFileTarget
 			for idx, item := range items {
 				if item == nil {
-					return nil, nil, false, fmt.Errorf("parse %s: %s[%d]: expected JSON object", path, k, idx)
+					return nil, "", nil, false, fmt.Errorf("parse %s: %s[%d]: expected JSON object", path, k, idx)
 				}
 				var rowID string
 				if iv, ok := item[spec.idField]; ok {
 					if err := json.Unmarshal(iv, &rowID); err != nil {
-						return nil, nil, false, fmt.Errorf("parse %s: %s[%d].%s: %w", path, k, idx, spec.idField, err)
+						return nil, "", nil, false, fmt.Errorf("parse %s: %s[%d].%s: %w", path, k, idx, spec.idField, err)
 					}
 				} else {
 					for ik, iv := range item {
 						if strings.EqualFold(ik, spec.idField) {
 							if err := json.Unmarshal(iv, &rowID); err != nil {
-								return nil, nil, false, fmt.Errorf("parse %s: %s[%d].%s: %w", path, k, idx, ik, err)
+								return nil, "", nil, false, fmt.Errorf("parse %s: %s[%d].%s: %w", path, k, idx, ik, err)
 							}
 							break
 						}
@@ -592,7 +659,7 @@ func parsePushAuthStateFile(path string) (map[string]json.RawMessage, []pushAuth
 					}
 					var auth string
 					if err := json.Unmarshal(av, &auth); err != nil {
-						return nil, nil, false, fmt.Errorf("parse %s: %s[%d].%s: %w", path, k, idx, ak, err)
+						return nil, "", nil, false, fmt.Errorf("parse %s: %s[%d].%s: %w", path, k, idx, ak, err)
 					}
 					if auth == "" {
 						continue
@@ -619,16 +686,19 @@ func parsePushAuthStateFile(path string) (map[string]json.RawMessage, []pushAuth
 			}
 		}
 	}
-	return root, groups, hasSealed, nil
+	if hasSealed && fileScope == "" {
+		return nil, "", nil, false, fmt.Errorf("parse %s: sealed webpush auth missing pushAuthScope", path)
+	}
+	return root, fileScope, groups, hasSealed, nil
 }
 
 // sealMigratedStateFile seals any plaintext WebPush auth secrets left in a
-// retained state.json or state.json.migrated file using the same table/row AAD
-// as the database rows. It preserves all other recovery data, returns a
-// contextual error if an existing file cannot be fully parsed, and rewrites the
-// file atomically only when at least one plaintext value was sealed.
+// retained state.json or state.json.migrated file using a file-scoped AAD
+// matching the database row AAD format. It preserves all other recovery data,
+// returns a contextual error if an existing file cannot be fully parsed, and
+// rewrites the file atomically only when at least one plaintext value was sealed.
 func sealMigratedStateFile(path string) error {
-	root, groups, hasSealed, err := parsePushAuthStateFile(path)
+	root, fileScope, groups, hasSealed, err := parsePushAuthStateFile(path)
 	if err != nil || root == nil {
 		return err
 	}
@@ -648,9 +718,20 @@ func sealMigratedStateFile(path string) error {
 			return err
 		}
 	}
+	if fileScope == "" {
+		fileScope, err = fsutil.NewUUIDv4()
+		if err != nil {
+			return err
+		}
+		encScope, err := json.Marshal(fileScope)
+		if err != nil {
+			return err
+		}
+		root["pushAuthScope"] = encScope
+	}
 	for _, g := range groups {
 		for _, t := range g.targets {
-			sealed, err := sealPushAuthWithKey(key, t.table, t.rowID, t.plain)
+			sealed, err := sealPushAuthWithKey(key, fileScope, t.table, t.rowID, t.plain)
 			if err != nil {
 				return err
 			}

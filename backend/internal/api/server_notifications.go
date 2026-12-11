@@ -135,6 +135,11 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			http.Error(w, "invalid push endpoint", http.StatusBadRequest)
 			return
 		}
+		if err := processor.ValidateWebPushKeys(payload.Keys.P256DH, payload.Keys.Auth); err != nil {
+			s.logger.Info("push keys refused", "error", err.Error())
+			http.Error(w, "invalid push keys", http.StatusBadRequest)
+			return
+		}
 
 		sub := state.NotificationSubscription{
 			Endpoint:  payload.Endpoint,
