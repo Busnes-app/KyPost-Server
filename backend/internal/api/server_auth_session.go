@@ -118,7 +118,11 @@ type Session struct {
 	// NativeSetupOnly marks a 5-minute narrow native Android setup token (kyp_setup_...)
 	// accepted ONLY on POST /api/auth/sso/keyring-binding, POST /api/pgp/identity/client,
 	// and POST /api/pgp/identity/pqc via withNativeSetupAuth; rejected by currentUser and sessionOf.
-	NativeSetupOnly bool `json:",omitempty"`
+	// NativeSetupDeviceID and NativeSetupSecretHash bind it to its paired NativeDevice so
+	// removing, unpairing, deregistering, or replacing the device revokes the setup token.
+	NativeSetupOnly       bool   `json:",omitempty"`
+	NativeSetupDeviceID   string `json:",omitempty"`
+	NativeSetupSecretHash string `json:",omitempty"`
 }
 
 const (

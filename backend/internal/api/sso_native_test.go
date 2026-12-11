@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1616,5 +1617,223 @@ func TestNativeDeviceLiveRowPlusTombstoneFaultRecovery(t *testing.T) {
 	srv.shared, srv.globalStore = origShared, origGlobal
 	if faultRec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("tombstone store outage = %d %s, want 503", faultRec.Code, faultRec.Body)
+	}
+}
+
+// TestNativeSetupTokenRevokedWithDevice verifies that removing, unpairing, deregistering,
+// rotating, or tombstoning a native SSO device immediately revokes its paired kyp_setup_...
+// setup token across keyring-binding and first-key PGP write routes, while keeping sibling
+// devices' setup tokens usable.
+func TestNativeSetupTokenRevokedWithDevice(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	// Mint an ordinary owner web session (works on both SQLite and PostgreSQL).
+	epoch, err := srv.currentSSOEpoch(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	webTok := "web-owner-tok-revoked-with-device"
+	webCSRF := "web-owner-csrf-revoked-with-device"
+	webSess := Session{
+		UserID:    u.ID,
+		IssuedAt:  time.Now(),
+		ExpiresAt: time.Now().Add(time.Hour),
+		CSRFToken: webCSRF,
+		SSO: sso.SessionIdentity{
+			Issuer:   idp.URL(),
+			ClientID: idp.ClientID,
+			Subject:  "alice",
+		},
+		SSOEpoch: epoch,
+	}
+	if srv.shared != nil {
+		if err := srv.putSharedSession(context.Background(), webTok, webSess); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := srv.putSession(webTok, webSess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ownerWebReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rdr = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", webCSRF)
+		req.Header.Set("Origin", nativeTestBaseURL)
+		req.AddCookie(&http.Cookie{Name: "kypost_session", Value: webTok})
+		req.AddCookie(&http.Cookie{Name: "csrf_token", Value: webCSRF})
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, req)
+		return rec
+	}
+
+	v4ID, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKeyBody := map[string]any{
+		"publicKey":        v4ID.ArmoredPublicKey,
+		"wrapped":          keyringEnvelope(),
+		"source":           "generated",
+		"expectedRevision": 0,
+	}
+	pqcBody := map[string]any{
+		"expectedRevision":    0,
+		"expectedFingerprint": v4ID.Fingerprint,
+		"publicKeyV6":         "invalid-not-reached",
+		"wrapped":             keyringEnvelope(),
+		"recoveryEnvelope":    keyringEnvelope(),
+	}
+
+	mintDevice := func(sid, ip string) nativeExchangeResult {
+		t.Helper()
+		c := hostedClaims(true)
+		c["sid"] = sid
+		ex, rec := nativeStartAndExchange(t, srv, idp, c, pk, ip)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("exchange %s: %d %s", sid, rec.Code, rec.Body)
+		}
+		return ex
+	}
+
+	// 1. Owner deletes dev1 via DELETE /api/notifications/native/devices before binding claim:
+	//    dev1's setup session must be dropped immediately and rejected on binding + PGP writes,
+	//    while sibling dev2's setup token remains usable.
+	dev1 := mintDevice("sid-rev-1", "198.51.100.111:1")
+	dev2 := mintDevice("sid-rev-2", "198.51.100.112:1")
+
+	delRec := ownerWebReq(http.MethodDelete, "/api/notifications/native/devices", map[string]any{"deviceId": dev1.DeviceID})
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE dev1: %d %s", delRec.Code, delRec.Body)
+	}
+	if _, stillExists, err := srv.lookupSession(context.Background(), dev1.SetupToken); err != nil || stillExists {
+		t.Fatalf("dev1 setup session survived DELETE: ok=%v err=%v", stillExists, err)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", dev1.SetupToken, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("deleted dev1 binding = %d %s, want 401", r.Code, r.Body)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", dev1.SetupToken, clientKeyBody); r.Code != http.StatusUnauthorized {
+		t.Fatalf("deleted dev1 pgp client write = %d %s, want 401", r.Code, r.Body)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/pqc", dev1.SetupToken, pqcBody); r.Code != http.StatusUnauthorized {
+		t.Fatalf("deleted dev1 pgp pqc write = %d %s, want 401", r.Code, r.Body)
+	}
+	// Sibling dev2 stays valid: claim binding to open its first-key allowance, then delete dev2
+	// BEFORE it writes the PGP key — subsequent PGP write must be 401 and leave account keyless.
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", dev2.SetupToken, nil); r.Code != http.StatusOK {
+		t.Fatalf("sibling dev2 binding = %d %s, want 200", r.Code, r.Body)
+	}
+	delRec2 := ownerWebReq(http.MethodDelete, "/api/notifications/native/devices", map[string]any{"deviceId": dev2.DeviceID})
+	if delRec2.Code != http.StatusOK {
+		t.Fatalf("DELETE dev2: %d %s", delRec2.Code, delRec2.Body)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", dev2.SetupToken, clientKeyBody); r.Code != http.StatusUnauthorized {
+		t.Fatalf("deleted dev2 post-binding pgp write = %d %s, want 401", r.Code, r.Body)
+	}
+	if curU, err := srv.users.Get(u.ID); err != nil || curU.PGPFingerprint != "" {
+		t.Fatalf("account must remain keyless after deleted dev2 write: fp=%q err=%v", curU.PGPFingerprint, err)
+	}
+
+	// 2. Self-deregistration via POST /api/notifications/native/deregister revokes setup token
+	//    both before binding claim and after binding claim (before PGP write).
+	devSelf1 := mintDevice("sid-rev-self-1", "198.51.100.113:1")
+	if r := nativeDeviceRequest(srv, http.MethodPost, "/api/notifications/native/deregister", devSelf1.DeviceID, devSelf1.DeviceSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("self-deregister devSelf1: %d %s", r.Code, r.Body)
+	}
+	if _, stillExists, err := srv.lookupSession(context.Background(), devSelf1.SetupToken); err != nil || stillExists {
+		t.Fatalf("devSelf1 setup session survived self-deregister: ok=%v err=%v", stillExists, err)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", devSelf1.SetupToken, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("self-deregistered devSelf1 binding = %d %s, want 401", r.Code, r.Body)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", devSelf1.SetupToken, clientKeyBody); r.Code != http.StatusUnauthorized {
+		t.Fatalf("self-deregistered devSelf1 pgp write = %d %s, want 401", r.Code, r.Body)
+	}
+
+	devSelf2 := mintDevice("sid-rev-self-2", "198.51.100.114:1")
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", devSelf2.SetupToken, nil); r.Code != http.StatusOK {
+		t.Fatalf("devSelf2 binding = %d %s, want 200", r.Code, r.Body)
+	}
+	if r := nativeDeviceRequest(srv, http.MethodPost, "/api/notifications/native/deregister", devSelf2.DeviceID, devSelf2.DeviceSecret, nil); r.Code != http.StatusOK {
+		t.Fatalf("self-deregister devSelf2: %d %s", r.Code, r.Body)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", devSelf2.SetupToken, clientKeyBody); r.Code != http.StatusUnauthorized {
+		t.Fatalf("self-deregistered devSelf2 post-binding pgp write = %d %s, want 401", r.Code, r.Body)
+	}
+	if curU, err := srv.users.Get(u.ID); err != nil || curU.PGPFingerprint != "" {
+		t.Fatalf("account must remain keyless after deregistered devSelf2 write: fp=%q err=%v", curU.PGPFingerprint, err)
+	}
+
+	// 3. Owner unpair-all via POST /api/notifications/native/unpair invalidates setup token.
+	devUnpair := mintDevice("sid-rev-unpair", "198.51.100.115:1")
+	if r := ownerWebReq(http.MethodPost, "/api/notifications/native/unpair", nil); r.Code != http.StatusOK {
+		t.Fatalf("POST unpair: %d %s", r.Code, r.Body)
+	}
+	if _, stillExists, err := srv.lookupSession(context.Background(), devUnpair.SetupToken); err != nil || stillExists {
+		t.Fatalf("devUnpair setup session survived unpair: ok=%v err=%v", stillExists, err)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", devUnpair.SetupToken, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("unpaired devUnpair binding = %d %s, want 401", r.Code, r.Body)
+	}
+
+	// 4. Admission defense-in-depth when session row was not deleted directly:
+	//    (a) device removed out-of-band (e.g., daemon push UNREGISTERED),
+	//    (b) live row + matching revocation tombstone,
+	//    (c) device secret hash rotated/replaced.
+	uStore, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	devDirect := mintDevice("sid-rev-direct", "198.51.100.116:1")
+	if _, err := uStore.RemoveNativeDevice(devDirect.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", devDirect.SetupToken, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("out-of-band removed devDirect binding = %d %s, want 401", r.Code, r.Body)
+	}
+
+	devTomb := mintDevice("sid-rev-tomb", "198.51.100.117:1")
+	liveTomb, ok, err := uStore.GetNativeDevice(devTomb.DeviceID)
+	if err != nil || !ok {
+		t.Fatalf("GetNativeDevice(devTomb): ok=%v err=%v", ok, err)
+	}
+	if err := srv.recordRevokedNativeDevice(context.Background(), liveTomb); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", devTomb.SetupToken, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("tombstoned devTomb binding = %d %s, want 401", r.Code, r.Body)
+	}
+
+	devRot := mintDevice("sid-rev-rot", "198.51.100.118:1")
+	liveRot, ok, err := uStore.GetNativeDevice(devRot.DeviceID)
+	if err != nil || !ok {
+		t.Fatalf("GetNativeDevice(devRot): ok=%v err=%v", ok, err)
+	}
+	liveRot.SecretHash = users.HashDeviceSecret("different-secret-value")
+	if err := uStore.UpsertNativeDeviceByID(liveRot); err != nil {
+		t.Fatal(err)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", devRot.SetupToken, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("secret-rotated devRot binding = %d %s, want 401", r.Code, r.Body)
+	}
+
+	// 5. Positive control: an unrevoked paired device completes binding + first-key write.
+	devGood := mintDevice("sid-rev-good", "198.51.100.119:1")
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", devGood.SetupToken, nil); r.Code != http.StatusOK {
+		t.Fatalf("unrevoked devGood binding = %d %s, want 200", r.Code, r.Body)
+	}
+	if r := nativeSetupRequest(srv, http.MethodPost, "/api/pgp/identity/client", devGood.SetupToken, clientKeyBody); r.Code != http.StatusOK {
+		t.Fatalf("unrevoked devGood pgp write = %d %s, want 200", r.Code, r.Body)
 	}
 }

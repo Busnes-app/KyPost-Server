@@ -1026,7 +1026,9 @@ Self-hosted installs keep everything above unchanged.
   the paired `X-Kypost-Device-Id` / `X-Kypost-Device-Secret` credential (30-day idle renewed on use / 90-day hard cap,
   pruning the oldest expired SSO row when at the 32-device cap while keeping newer expired rows to answer
   `session_expired`) before committing the epoch- and revocation-fenced 5-minute `Authorization: Bearer kyp_setup_…`
-  setup token accepted only on `POST /api/auth/sso/keyring-binding`, `POST /api/pgp/identity/client`, and
+  setup token bound to that paired device (requiring the matching live, unrevoked device on every request and
+  invalidated when the device is removed, unpaired, or deregistered) and accepted only on
+  `POST /api/auth/sso/keyring-binding`, `POST /api/pgp/identity/client`, and
   `POST /api/pgp/identity/pqc` (under the same two-stage insert-only `delivered` allowance, failing closed with
   `403 step_up_required` without step-up fallback). Back-channel logout and SSO configuration changes revoke native SSO
   devices (and device auth also refuses any SSO device whose issuer/client ID no longer matches current SSO settings)

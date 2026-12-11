@@ -570,18 +570,20 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		KeyringPK:       req.KeyringPK,
 	}
 	setupSess := Session{
-		UserID:           user.ID,
-		IssuedAt:         mintNow,
-		ExpiresAt:        setupExpiresAt,
-		SSO:              identity,
-		SSOAppAdmin:      false,
-		SSOKySignOn:      claims.KySignOn(),
-		SSOEpoch:         epoch,
-		revocations:      revMark + 1,
-		NativeSetupOnly:  true,
-		KeyringBinding:   binding,
-		KeyringBindingAt: mintNow,
-		KeyringDelivered: present && delivered,
+		UserID:                user.ID,
+		IssuedAt:              mintNow,
+		ExpiresAt:             setupExpiresAt,
+		SSO:                   identity,
+		SSOAppAdmin:           false,
+		SSOKySignOn:           claims.KySignOn(),
+		SSOEpoch:              epoch,
+		revocations:           revMark + 1,
+		NativeSetupOnly:       true,
+		NativeSetupDeviceID:   deviceID,
+		NativeSetupSecretHash: secretHash,
+		KeyringBinding:        binding,
+		KeyringBindingAt:      mintNow,
+		KeyringDelivered:      present && delivered,
 	}
 	if err := s.mintNativeSetupSession(r.Context(), setupToken, setupSess); err != nil {
 		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
@@ -726,7 +728,68 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 			}
 		}
 		ssoStale := sess.SSO.Subject == "" || u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch
-		if uerr != nil || !u.Active || ssoStale || s.requireAccountRestoreReleased(u) != nil || u.OrgID == "" || orgErr != nil {
+		if uerr != nil || !u.Active || ssoStale || s.requireAccountRestoreReleased(u) != nil || u.OrgID == "" || orgErr != nil ||
+			sess.NativeSetupDeviceID == "" || sess.NativeSetupSecretHash == "" {
+			_ = s.dropSession(r.Context(), tok)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		store, serr := s.userStore(u.ID)
+		if serr != nil {
+			if errors.Is(serr, sso.ErrNativeRestoreHold) || errors.Is(serr, users.ErrNotFound) {
+				_ = s.dropSession(r.Context(), tok)
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+				return
+			}
+			writeUnavailable(w)
+			return
+		}
+		dev, okDev, derr := store.GetNativeDevice(sess.NativeSetupDeviceID)
+		if derr != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !okDev ||
+			dev.SSOIssuer == "" ||
+			(dev.UserID != "" && dev.UserID != u.ID) ||
+			subtle.ConstantTimeCompare([]byte(dev.SecretHash), []byte(sess.NativeSetupSecretHash)) != 1 {
+			_ = s.dropSession(r.Context(), tok)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		nowUnix := now.UTC().Unix()
+		if (dev.ExpiresAt > 0 && nowUnix >= dev.ExpiresAt) || (dev.HardExpiresAt > 0 && nowUnix >= dev.HardExpiresAt) {
+			_ = s.dropSession(r.Context(), tok)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		if s.ssoStore == nil {
+			writeUnavailable(w)
+			return
+		}
+		settings, ssoErr := s.ssoStore.LoadStrict(r.Context())
+		if ssoErr != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" ||
+			dev.SSOIssuer != settings.IssuerURL || dev.SSOClientID != settings.ClientID ||
+			(dev.SSOSubject != "" && u.SSOSub != dev.SSOSubject) {
+			_ = s.dropSession(r.Context(), tok)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		flowStore := s.nativeFlowStore()
+		if flowStore == nil {
+			writeUnavailable(w)
+			return
+		}
+		tomb, hasTomb, terr := flowStore.GetRevokedNativeDevice(r.Context(), sess.NativeSetupDeviceID, now.UTC())
+		if terr != nil {
+			writeUnavailable(w)
+			return
+		}
+		if hasTomb && subtle.ConstantTimeCompare([]byte(tomb.SecretHash), []byte(sess.NativeSetupSecretHash)) == 1 {
 			_ = s.dropSession(r.Context(), tok)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
@@ -764,20 +827,86 @@ func (s *Server) recordRevokedNativeDevice(ctx context.Context, dev state.Native
 	}, time.Now().UTC())
 }
 
+// revokeNativeSetupSessions deletes matching NativeSetupOnly sessions of userID.
+// Must never be called while holding pairingMu or userMu (lock order: sessMu < pairingMu < userMu).
+func (s *Server) revokeNativeSetupSessions(ctx context.Context, userID string, match func(Session) bool) error {
+	if userID == "" {
+		return nil
+	}
+	if s.shared != nil {
+		sctx, cancel := context.WithTimeout(ctx, sharedTimeout)
+		defer cancel()
+		_, err := s.shared.DeleteUserSessionsWhere(sctx, userID, func(data string) bool {
+			var sess Session
+			if json.Unmarshal([]byte(data), &sess) != nil {
+				return false
+			}
+			return sess.NativeSetupOnly && sess.UserID == userID && match(sess)
+		})
+		return err
+	}
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	for tok, sess := range s.sessions {
+		if sess.NativeSetupOnly && sess.UserID == userID && match(sess) {
+			delete(s.sessions, tok)
+		}
+	}
+	return nil
+}
+
+// revokeNativeSetupSessionsForDevices invalidates setup sessions bound to any device in deviceIDs.
+// Must never be called while holding pairingMu or userMu.
+func (s *Server) revokeNativeSetupSessionsForDevices(ctx context.Context, userID string, deviceIDs ...string) error {
+	if userID == "" || len(deviceIDs) == 0 {
+		return nil
+	}
+	doomed := make(map[string]struct{}, len(deviceIDs))
+	for _, id := range deviceIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			doomed[id] = struct{}{}
+		}
+	}
+	if len(doomed) == 0 {
+		return nil
+	}
+	return s.revokeNativeSetupSessions(ctx, userID, func(sess Session) bool {
+		_, hit := doomed[sess.NativeSetupDeviceID]
+		return hit
+	})
+}
+
+// revokeAllNativeSetupSessionsForUser invalidates every setup session belonging to userID.
+// Must never be called while holding pairingMu or userMu.
+func (s *Server) revokeAllNativeSetupSessionsForUser(ctx context.Context, userID string) error {
+	return s.revokeNativeSetupSessions(ctx, userID, func(Session) bool { return true })
+}
+
 // revokeNativeDevicesForUser removes every native SSO device of userID satisfying match,
-// recording a 100-day tombstone for each before removing it from native_devices.
+// recording a 100-day tombstone for each before removing it from native_devices, and
+// invalidates any paired setup sessions after releasing pairingMu.
 func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, match func(state.NativeDevice) bool) (int, error) {
 	if !s.userHasStateDB(userID) {
 		return 0, nil
 	}
+	removedIDs, err := s.revokeNativeDevicesLocked(ctx, userID, match)
+	if len(removedIDs) > 0 {
+		if serr := s.revokeNativeSetupSessionsForDevices(ctx, userID, removedIDs...); serr != nil && err == nil {
+			err = serr
+		}
+	}
+	return len(removedIDs), err
+}
+
+func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, match func(state.NativeDevice) bool) ([]string, error) {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
 	release, err := s.holdUserPairing(ctx, userID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer release()
-	revoked := 0
+	var removedIDs []string
 	err = s.withUserStoreForRevocation(userID, func(store *state.Store) error {
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
@@ -799,11 +928,11 @@ func (s *Server) revokeNativeDevicesForUser(ctx context.Context, userID string, 
 			s.userMu.Lock()
 			delete(s.deviceIndex, dev.DeviceID)
 			s.userMu.Unlock()
-			revoked++
+			removedIDs = append(removedIDs, dev.DeviceID)
 		}
 		return nil
 	})
-	return revoked, err
+	return removedIDs, err
 }
 
 func (s *Server) userHasStateDB(userID string) bool {
