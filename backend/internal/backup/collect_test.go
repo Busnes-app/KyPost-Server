@@ -35,7 +35,7 @@ func fixtureDirs(t *testing.T) Dirs {
 	must(filepath.Join(d.Secret, "pairing.key"), []byte("k"))
 	must(filepath.Join(d.State, "users", "u1", "contacts.json"), []byte("[]"))
 	must(filepath.Join(d.State, "users", "u1", "mailcache.json"), []byte(`{"big":"cache"}`))
-	must(filepath.Join(d.State, "users", "u1", "state.json.migrated"), []byte("old"))
+	must(filepath.Join(d.State, "users", "u1", "state.json.migrated"), []byte(`{"lastCheckpoint":"old"}`))
 	for _, dir := range []string{d.State, filepath.Join(d.State, "users", "u1")} {
 		st, err := state.New(dir)
 		if err != nil {

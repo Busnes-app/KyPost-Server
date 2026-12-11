@@ -179,7 +179,7 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 		t.Fatal(err)
 	}
 	defer restoredState.Close()
-	if _, ok := restoredState.GetNativeDevice("old-device"); ok {
+	if _, ok, err := restoredState.GetNativeDevice("old-device"); err != nil || ok {
 		t.Fatal("restored credential/MFA device still resolves")
 	}
 	checkpoint, err := restoredState.Checkpoint()
@@ -195,7 +195,7 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 		t.Fatal(err)
 	}
 	defer restoredLegacy.Close()
-	if _, ok := restoredLegacy.GetNativeDevice("old-device"); !ok || restoredLegacy.SubscriberID() != legacySubscriber {
+	if _, ok, err := restoredLegacy.GetNativeDevice("old-device"); err != nil || !ok || restoredLegacy.SubscriberID() != legacySubscriber {
 		t.Fatal("legacy restore credentials changed")
 	}
 	restoredMail, err := mailbox.OpenExisting(filepath.Join(restoredAccount, "mailbox"), assignment.Owner, assignment.Limits, assignment.Source)
@@ -222,7 +222,7 @@ func TestNativeRestoreRevokesDevicesAndPairingPreservesMailAndLegacy(t *testing.
 	if liveAgain.MessageReferenceGeneration() != liveGeneration {
 		t.Fatal("restore mutated live reference generation")
 	}
-	if _, ok := st.GetNativeDevice("old-device"); !ok || st.SubscriberID() != oldSubscriber {
+	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || !ok || st.SubscriberID() != oldSubscriber {
 		t.Fatal("backup collection revoked live credentials")
 	}
 }
@@ -253,7 +253,7 @@ func TestNativeRestoreDeviceRevocationSourceFenceAndAtomicFailure(t *testing.T) 
 		t.Fatal("failed rotation reported success")
 	}
 	subs, err := st.ListNotificationSubscriptionsStrict()
-	if _, ok := st.GetNativeDevice("old-device"); !ok || st.SubscriberID() != before || err != nil || len(subs) != 1 {
+	if _, ok, devErr := st.GetNativeDevice("old-device"); devErr != nil || !ok || st.SubscriberID() != before || err != nil || len(subs) != 1 {
 		t.Fatal("failed revocation partially committed", err)
 	}
 	if _, err := db.Exec("DROP TRIGGER fail_rotation"); err != nil {
@@ -262,7 +262,7 @@ func TestNativeRestoreDeviceRevocationSourceFenceAndAtomicFailure(t *testing.T) 
 	if err := revokeRestoredDeviceCredentials(path, source); err != nil {
 		t.Fatal("relative path revocation failed", err)
 	}
-	if _, ok := st.GetNativeDevice("old-device"); ok || st.SubscriberID() == before {
+	if _, ok, err := st.GetNativeDevice("old-device"); err != nil || ok || st.SubscriberID() == before {
 		t.Fatal("successful revocation retained authority")
 	}
 	missing := filepath.Join("account", "missing.db")

@@ -499,16 +499,16 @@ func TestNativeDeviceMFAApproverToggle(t *testing.T) {
 		t.Fatalf("UpsertNativeDevice: %v", err)
 	}
 
-	got, ok := s.GetNativeDevice("dev-1")
-	if !ok || !got.MFAApprover || got.UserID != "user-1" {
-		t.Fatalf("GetNativeDevice = %+v ok=%v", got, ok)
+	got, ok, err := s.GetNativeDevice("dev-1")
+	if err != nil || !ok || !got.MFAApprover || got.UserID != "user-1" {
+		t.Fatalf("GetNativeDevice = %+v ok=%v err=%v", got, ok, err)
 	}
 
 	updated, err := s.SetNativeDeviceMFAApprover("dev-1", false)
 	if err != nil || !updated {
 		t.Fatalf("SetNativeDeviceMFAApprover: updated=%v err=%v", updated, err)
 	}
-	got, _ = s.GetNativeDevice("dev-1")
+	got, _, _ = s.GetNativeDevice("dev-1")
 	if got.MFAApprover {
 		t.Fatalf("expected approver cleared, got %+v", got)
 	}
@@ -543,8 +543,8 @@ func TestUpsertNativeDevicePreservesRevokedMFAApprover(t *testing.T) {
 	if err := s.UpsertNativeDevice(NativeDevice{DeviceID: "dev-1", Platform: "ios", PushToken: "tok-1-refreshed", UserID: "user-1", MFAApprover: true}); err != nil {
 		t.Fatalf("UpsertNativeDevice (id match): %v", err)
 	}
-	got, ok := s.GetNativeDevice("dev-1")
-	if !ok || got.MFAApprover {
+	got, ok, err := s.GetNativeDevice("dev-1")
+	if err != nil || !ok || got.MFAApprover {
 		t.Fatalf("expected revoked approver to survive id-match re-registration, got %+v ok=%v", got, ok)
 	}
 
@@ -553,8 +553,8 @@ func TestUpsertNativeDevicePreservesRevokedMFAApprover(t *testing.T) {
 	if err := s.UpsertNativeDevice(NativeDevice{Platform: "ios", PushToken: "tok-1-refreshed", UserID: "user-1", MFAApprover: true}); err != nil {
 		t.Fatalf("UpsertNativeDevice (token match): %v", err)
 	}
-	got, ok = s.GetNativeDevice("dev-1")
-	if !ok || got.MFAApprover {
+	got, ok, err = s.GetNativeDevice("dev-1")
+	if err != nil || !ok || got.MFAApprover {
 		t.Fatalf("expected revoked approver to survive token-match re-registration, got %+v ok=%v", got, ok)
 	}
 }
@@ -576,8 +576,8 @@ func TestUpsertNativeDeviceTokenMatchDoesNotInheritApprover(t *testing.T) {
 	if err := s.UpsertNativeDevice(NativeDevice{Platform: "android", PushToken: "tok-1", UserID: "user-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := s.GetNativeDevice("dev-1"); !ok || got.MFAApprover {
-		t.Fatalf("token-match re-pair inherited the approver right: %+v ok=%v", got, ok)
+	if got, ok, err := s.GetNativeDevice("dev-1"); err != nil || !ok || got.MFAApprover {
+		t.Fatalf("token-match re-pair inherited the approver right: %+v ok=%v err=%v", got, ok, err)
 	}
 }
 

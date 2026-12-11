@@ -2,14 +2,18 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -500,5 +504,70 @@ func TestMailAuthKDFBusyIsBusyNotLockedOut(t *testing.T) {
 	}
 	if rec.Header().Get("Retry-After") == "" {
 		t.Error("expected a Retry-After header on the 503, so a client knows when to come back")
+	}
+}
+
+func TestGetNativeDeviceDecryptionErrorPropagatesAtCallers(t *testing.T) {
+	srv := newTestServer(t)
+	all, err := srv.users.List()
+	if err != nil || len(all) == 0 {
+		t.Fatalf("no test user available: %v", err)
+	}
+	userID := all[0].ID
+	deviceID, deviceSecret := pairNativeDevice(t, srv, userID, "device-corrupt-auth")
+
+	// Corrupt the sealed push auth value so openPushAuth fails authentication.
+	dbPath := filepath.Join(srv.userStateDir(userID), "state.db")
+	var db *sql.DB
+	if dbbackend.Postgres() {
+		db, err = dbbackend.Open(dbPath, dbbackend.Options{Kind: state.Kind})
+	} else {
+		db, err = dbbackend.OpenSQLiteFile(dbPath, "_pragma=busy_timeout(5000)")
+	}
+	if err != nil {
+		t.Fatalf("open user state db: %v", err)
+	}
+	const badSealed = `kpps1:{"version":1,"nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAA"}`
+	if _, err := db.Exec(`UPDATE native_devices SET auth = ? WHERE device_id = ?`, badSealed, deviceID); err != nil {
+		_ = db.Close()
+		t.Fatalf("corrupt native_devices.auth: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Device-authenticated endpoint must answer 503 (not 401) and spend no lockout strike.
+	req := httptest.NewRequest(http.MethodGet, "/api/notifications/native/pull", nil)
+	req.RemoteAddr = "198.51.100.77:12345"
+	setDeviceHeaders(req, deviceID, deviceSecret)
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("device auth status = %d, want %d (body=%s)", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
+	}
+	srv.deviceLockout.mu.Lock()
+	var strikes int
+	if entry := srv.deviceLockout.entries[srv.deviceLockoutKey(req)]; entry != nil {
+		strikes = len(entry.strikes)
+	}
+	srv.deviceLockout.mu.Unlock()
+	if strikes != 0 {
+		t.Fatalf("device auth decryption error spent %d lockout strike(s), want 0", strikes)
+	}
+
+	// 2. putDeviceEnvelope must answer 500 (not 404).
+	recPut := httptest.NewRecorder()
+	srv.putDeviceEnvelope(recPut, httptest.NewRequest(http.MethodPut, "/", nil), userID, deviceID, "env", "pk", "fp", nil, nil)
+	if recPut.Code != http.StatusInternalServerError {
+		t.Fatalf("putDeviceEnvelope status = %d, want %d (body=%s)", recPut.Code, http.StatusInternalServerError, recPut.Body.String())
+	}
+
+	// 3. clearDeviceEnrollment must answer 500 and return false (not silently return true).
+	recClear := httptest.NewRecorder()
+	if cleared := srv.clearDeviceEnrollment(recClear, userID, deviceID); cleared {
+		t.Fatal("clearDeviceEnrollment returned true despite decryption error")
+	}
+	if recClear.Code != http.StatusInternalServerError {
+		t.Fatalf("clearDeviceEnrollment status = %d, want %d (body=%s)", recClear.Code, http.StatusInternalServerError, recClear.Body.String())
 	}
 }

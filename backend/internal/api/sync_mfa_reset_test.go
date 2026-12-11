@@ -65,7 +65,7 @@ func TestDirectoryMFAResetRevokesCredentialsAndOrdersReplay(t *testing.T) {
 				if _, ok, err := srv.currentUser(req); err != nil || !ok {
 					t.Fatal("wrong org ended session", err)
 				}
-				if _, ok := store.GetNativeDevice(deviceID); !ok {
+				if _, ok, err := store.GetNativeDevice(deviceID); err != nil || !ok {
 					t.Fatal("wrong org removed device")
 				}
 				if _, err := os.Stat(srv.userCardDAVAuthPath(u.ID)); err != nil {
@@ -92,7 +92,7 @@ func TestDirectoryMFAResetRevokesCredentialsAndOrdersReplay(t *testing.T) {
 			if _, ok, err := srv.currentUser(req); err != nil || ok {
 				t.Fatal("session survived", ok, err)
 			}
-			if _, ok := store.GetNativeDevice(deviceID); ok {
+			if _, ok, err := store.GetNativeDevice(deviceID); err != nil || ok {
 				t.Fatal("device survived")
 			}
 			if _, err := os.Stat(srv.userCardDAVAuthPath(u.ID)); !errors.Is(err, os.ErrNotExist) {
@@ -125,7 +125,7 @@ func TestDirectoryMFAResetRevokesCredentialsAndOrdersReplay(t *testing.T) {
 			if _, ok, err := srv.currentUser(fresh); err != nil || !ok {
 				t.Fatal("replay ended new session", err)
 			}
-			if _, ok := store.GetNativeDevice(newDevice); !ok {
+			if _, ok, err := store.GetNativeDevice(newDevice); err != nil || !ok {
 				t.Fatal("replay removed new device")
 			}
 			stale := scimUser("member", "member", true)

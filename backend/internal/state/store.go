@@ -161,6 +161,7 @@ type PullNotification struct {
 }
 
 type stateFile struct {
+	PushAuthScope               string                     `json:"pushAuthScope,omitempty"`
 	LastCheckpoint              string                     `json:"lastCheckpoint"`
 	Processed                   map[string]string          `json:"processed"`
 	Notifications               []NotificationSubscription `json:"notifications,omitempty"`
@@ -194,6 +195,10 @@ func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{baseDir: baseDir, db: db}
+	if err := preflightPushAuthKeyStore(db, s.path()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if !existing {
 		if err := migrateJSONIfPresent(db, s.path(), s.decisionsPath()); err != nil {
 			_ = db.Close()
@@ -211,6 +216,15 @@ func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
 				return nil, err
 			}
 		}
+	}
+
+	if err := sealStoredPushAuth(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := sealMigratedStateFile(s.path() + ".migrated"); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 
 	// Close the handle when the last reference to this Store goes away.
@@ -972,16 +986,34 @@ func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscriptio
 		slog.Error("state read failed", "field", "notifications", "dir", s.baseDir, "error", err.Error())
 		return nil, err
 	}
-	defer rows.Close()
 	out := []NotificationSubscription{}
+	hasSealed := false
 	for rows.Next() {
 		var n NotificationSubscription
 		if err := rows.Scan(&n.Endpoint, &n.Auth, &n.P256DH, &n.UserAgent, &n.UpdatedAt); err != nil {
+			_ = rows.Close()
 			return nil, err
+		}
+		if strings.HasPrefix(n.Auth, pushAuthPrefix) {
+			hasSealed = true
 		}
 		out = append(out, n)
 	}
-	return out, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	if hasSealed {
+		scope, err := loadPushAuthScope(s.db)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			if out[i].Auth, err = openPushAuth(scope, "notifications", out[i].Endpoint, out[i].Auth); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
 }
 
 // ErrRegistrationLimit is returned by the upserts below when a NEW registration
@@ -1042,13 +1074,24 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 			`SELECT COALESCE(MAX(seq), -1) + 1 FROM notifications`).Scan(&seq); err != nil {
 			return err
 		}
+		var sealed string
+		if sub.Auth != "" {
+			scope, err := ensurePushAuthScope(tx)
+			if err != nil {
+				return err
+			}
+			sealed, err = sealPushAuth(scope, "notifications", sub.Endpoint, sub.Auth)
+			if err != nil {
+				return err
+			}
+		}
 		_, err := tx.Exec(
 			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
 			 VALUES(?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(endpoint) DO UPDATE SET
 			   auth = excluded.auth, p256dh = excluded.p256dh,
 			   user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
-			sub.Endpoint, sub.Auth, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+			sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
 		return err
 	})
 }
@@ -1069,7 +1112,7 @@ const deviceColumns = `device_id, platform, push_token, device_name, app_version
 	enrollment_public_key, enrollment_key_at, encryption_enrolled, p256dh, auth, enrollment_envelope_versions,
 	enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp`
 
-func scanDevice(rows interface{ Scan(...any) error }) (NativeDevice, error) {
+func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	var d NativeDevice
 	var approver, enrolled int
 	var versions, openpgp string
@@ -1089,12 +1132,16 @@ func scanDevice(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	return d, err
 }
 
-func insertDevice(e execer, d NativeDevice, seq int) error {
+func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 	versions, err := encodeEnrollmentVersions(d.EnrollmentEnvelopeVersions)
 	if err != nil {
 		return err
 	}
 	openpgp, err := encodeOpenPGP(d.OpenPGP)
+	if err != nil {
+		return err
+	}
+	sealed, err := sealPushAuth(scope, "native_devices", d.DeviceID, d.Auth)
 	if err != nil {
 		return err
 	}
@@ -1119,7 +1166,7 @@ func insertDevice(e execer, d NativeDevice, seq int) error {
 		d.DeviceID, d.Platform, d.PushToken, d.DeviceName, d.AppVersion, d.UserAgent,
 		d.RegisteredAt, d.UpdatedAt, d.UserID, boolToInt(d.MFAApprover), d.Transport, d.SecretHash,
 		d.EnrollmentPublicKey, d.EnrollmentKeyAt, boolToInt(d.EncryptionEnrolled),
-		d.P256DH, d.Auth, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp, seq)
+		d.P256DH, sealed, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp, seq)
 	return err
 }
 
@@ -1129,37 +1176,75 @@ func (s *Store) ListNativeDevicesStrict() ([]NativeDevice, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []NativeDevice{}
+	hasSealed := false
 	for rows.Next() {
-		d, err := scanDevice(rows)
+		d, err := scanDeviceRaw(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
+		}
+		if strings.HasPrefix(d.Auth, pushAuthPrefix) {
+			hasSealed = true
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	if hasSealed {
+		scope, err := loadPushAuthScope(s.db)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			if out[i].Auth, err = openPushAuth(scope, "native_devices", out[i].DeviceID, out[i].Auth); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
 }
 
-func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool) {
+func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
-		return NativeDevice{}, false
+		return NativeDevice{}, false, nil
 	}
 	rows, err := s.db.Query(`SELECT `+deviceColumns+` FROM native_devices WHERE device_id = ?`, deviceID)
 	if err != nil {
 		slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
-		return NativeDevice{}, false
+		return NativeDevice{}, false, err
 	}
-	defer rows.Close()
 	if !rows.Next() {
-		return NativeDevice{}, false
+		err := errors.Join(rows.Err(), rows.Close())
+		if err != nil {
+			slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
+			return NativeDevice{}, false, err
+		}
+		return NativeDevice{}, false, nil
 	}
-	d, err := scanDevice(rows)
+	d, err := scanDeviceRaw(rows)
+	if closeErr := errors.Join(rows.Err(), rows.Close()); err == nil {
+		err = closeErr
+	}
 	if err != nil {
-		return NativeDevice{}, false
+		slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
+		return NativeDevice{}, false, err
 	}
-	return d, true
+	if strings.HasPrefix(d.Auth, pushAuthPrefix) {
+		scope, err := loadPushAuthScope(s.db)
+		if err != nil {
+			slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
+			return NativeDevice{}, false, err
+		}
+		d.Auth, err = openPushAuth(scope, "native_devices", d.DeviceID, d.Auth)
+		if err != nil {
+			slog.Error("state read failed", "field", "nativeDevices", "dir", s.baseDir, "error", err.Error())
+			return NativeDevice{}, false, err
+		}
+	}
+	return d, true, nil
 }
 
 // UpsertNativeDevice registers or refreshes a device. Two matching rules, in
@@ -1219,6 +1304,15 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 	}
 	device.UpdatedAt = now
 
+	var scope string
+	if device.Auth != "" {
+		var scopeErr error
+		scope, scopeErr = ensurePushAuthScope(tx)
+		if scopeErr != nil {
+			return scopeErr
+		}
+	}
+
 	var existingSeq sql.NullInt64
 	var existingRegistered string
 	var existingApprover int
@@ -1239,7 +1333,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 		if err := existing.applyTo(&device); err != nil {
 			return err
 		}
-		return insertDevice(tx, device, int(existingSeq.Int64))
+		return insertDevice(tx, scope, device, int(existingSeq.Int64))
 	}
 	if err != sql.ErrNoRows {
 		return err
@@ -1280,7 +1374,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 			if err := match.applyTo(&device); err != nil {
 				return err
 			}
-			return insertDevice(tx, device, int(matchSeq.Int64))
+			return insertDevice(tx, scope, device, int(matchSeq.Int64))
 		}
 		if err != sql.ErrNoRows {
 			return err
@@ -1303,7 +1397,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), -1) + 1 FROM native_devices`).Scan(&nextSeq); err != nil {
 		return err
 	}
-	return insertDevice(tx, device, nextSeq)
+	return insertDevice(tx, scope, device, nextSeq)
 }
 
 func (s *Store) RemoveNativeDevice(deviceID string) (bool, error) {
@@ -1437,7 +1531,10 @@ func (s *Store) SetNativeDeviceEnrollmentKey(deviceID, publicKey, at string, ver
 	if n == 0 {
 		return NativeDevice{}, fmt.Errorf("enrollment key: no such device %q", deviceID)
 	}
-	d, ok := s.GetNativeDevice(deviceID)
+	d, ok, err := s.GetNativeDevice(deviceID)
+	if err != nil {
+		return NativeDevice{}, fmt.Errorf("enrollment key: read device %q after update: %w", deviceID, err)
+	}
 	if !ok {
 		return NativeDevice{}, fmt.Errorf("enrollment key: device %q vanished after update", deviceID)
 	}
@@ -1600,9 +1697,21 @@ func (s *Store) SetNativeDeviceMFAApprover(deviceID string, approver bool) (bool
 // replaced the secret meanwhile is not updated. updated=false means no device
 // matches deviceID and secretHash.
 func (s *Store) SetNativeDevicePush(deviceID, secretHash, transport, pushToken, p256dh, auth string) (bool, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	var sealed string
+	if auth != "" {
+		scope, err := ensurePushAuthScope(s.db)
+		if err != nil {
+			return false, err
+		}
+		sealed, err = sealPushAuth(scope, "native_devices", deviceID, auth)
+		if err != nil {
+			return false, err
+		}
+	}
 	res, err := s.db.Exec(
 		`UPDATE native_devices SET transport = ?, push_token = ?, p256dh = ?, auth = ?, updated_at = ? WHERE device_id = ? AND secret_hash = ?`,
-		transport, strings.TrimSpace(pushToken), p256dh, auth, time.Now().UTC().Format(time.RFC3339), strings.TrimSpace(deviceID), secretHash)
+		transport, strings.TrimSpace(pushToken), p256dh, sealed, time.Now().UTC().Format(time.RFC3339), deviceID, secretHash)
 	if err != nil {
 		return false, err
 	}

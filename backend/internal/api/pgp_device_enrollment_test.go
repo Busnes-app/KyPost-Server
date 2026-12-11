@@ -37,7 +37,10 @@ func deviceByID(t *testing.T, srv *Server, userID, deviceID string) state.Native
 	if err != nil {
 		t.Fatalf("userStore: %v", err)
 	}
-	d, ok := store.GetNativeDevice(deviceID)
+	d, ok, err := store.GetNativeDevice(deviceID)
+	if err != nil {
+		t.Fatalf("GetNativeDevice: %v", err)
+	}
 	if !ok {
 		t.Fatalf("device %q not found", deviceID)
 	}

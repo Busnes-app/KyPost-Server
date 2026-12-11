@@ -15,8 +15,8 @@ func TestDeviceAcknowledgementPersistsAndClears(t *testing.T) {
 	if err := store.RecordNativeDeviceDelivery("dev-1", DeviceEnrollment{Version: 3, Generation: 7, Fingerprint: "AAAA1111"}); err != nil {
 		t.Fatal(err)
 	}
-	d, ok := store.GetNativeDevice("dev-1")
-	if !ok || d.EncryptionEnrolled || d.EnrolledVersion != 3 || d.EnrolledGeneration != 7 || d.EnrolledFingerprint != "AAAA1111" {
+	d, ok, err := store.GetNativeDevice("dev-1")
+	if err != nil || !ok || d.EncryptionEnrolled || d.EnrolledVersion != 3 || d.EnrolledGeneration != 7 || d.EnrolledFingerprint != "AAAA1111" {
 		t.Fatalf("after delivery: %+v", d)
 	}
 	for name, wrong := range map[string]DeviceEnrollment{
@@ -29,13 +29,13 @@ func TestDeviceAcknowledgementPersistsAndClears(t *testing.T) {
 			t.Fatalf("%s: confirmed a delivery that never happened: %v %v", name, ok, err)
 		}
 	}
-	if d, _ = store.GetNativeDevice("dev-1"); d.EncryptionEnrolled {
+	if d, _, _ = store.GetNativeDevice("dev-1"); d.EncryptionEnrolled {
 		t.Fatal("a refused confirmation set the marker")
 	}
 	if ok, err := store.ConfirmNativeDeviceEnrollment("dev-1", DeviceEnrollment{Version: 3, Generation: 7, Fingerprint: "AAAA1111"}); !ok || err != nil {
 		t.Fatalf("confirm: %v %v", ok, err)
 	}
-	if d, _ = store.GetNativeDevice("dev-1"); !d.EncryptionEnrolled || d.EnrolledGeneration != 7 {
+	if d, _, _ = store.GetNativeDevice("dev-1"); !d.EncryptionEnrolled || d.EnrolledGeneration != 7 {
 		t.Fatalf("after acknowledgement: %+v", d)
 	}
 
@@ -44,7 +44,7 @@ func TestDeviceAcknowledgementPersistsAndClears(t *testing.T) {
 	if err := store.UpsertNativeDevice(NativeDevice{DeviceID: "dev-1", Platform: d.Platform, PushToken: d.PushToken, AppVersion: "2.0"}); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ = store.GetNativeDevice("dev-1"); d.EnrolledGeneration != 7 || d.EnrolledVersion != 3 || d.EnrolledFingerprint != "AAAA1111" || d.AppVersion != "2.0" {
+	if d, _, _ = store.GetNativeDevice("dev-1"); d.EnrolledGeneration != 7 || d.EnrolledVersion != 3 || d.EnrolledFingerprint != "AAAA1111" || d.AppVersion != "2.0" {
 		t.Fatalf("re-registration lost the acknowledgement: %+v", d)
 	}
 
@@ -52,13 +52,13 @@ func TestDeviceAcknowledgementPersistsAndClears(t *testing.T) {
 	if err := store.SetNativeDeviceEncryptionEnrolled("dev-1", true); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ = store.GetNativeDevice("dev-1"); d.EnrolledGeneration != 7 {
+	if d, _, _ = store.GetNativeDevice("dev-1"); d.EnrolledGeneration != 7 {
 		t.Fatalf("restating enrolled dropped the generation: %+v", d)
 	}
 	if err := store.SetNativeDeviceEncryptionEnrolled("dev-1", false); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ = store.GetNativeDevice("dev-1"); d.EncryptionEnrolled || d.EnrolledGeneration != 0 || d.EnrolledVersion != 0 || d.EnrolledFingerprint != "" {
+	if d, _, _ = store.GetNativeDevice("dev-1"); d.EncryptionEnrolled || d.EnrolledGeneration != 0 || d.EnrolledVersion != 0 || d.EnrolledFingerprint != "" {
 		t.Fatalf("un-enrolling kept the acknowledgement: %+v", d)
 	}
 
@@ -68,7 +68,7 @@ func TestDeviceAcknowledgementPersistsAndClears(t *testing.T) {
 	if n, err := store.ClearDeviceEnrollments(); err != nil || n != 1 {
 		t.Fatalf("clear: %d %v", n, err)
 	}
-	if d, _ = store.GetNativeDevice("dev-1"); d.EnrolledGeneration != 0 || d.EnrolledVersion != 0 || d.EnrolledFingerprint != "" {
+	if d, _, _ = store.GetNativeDevice("dev-1"); d.EnrolledGeneration != 0 || d.EnrolledVersion != 0 || d.EnrolledFingerprint != "" {
 		t.Fatalf("rotation kept the acknowledgement: %+v", d)
 	}
 	if err := store.RecordNativeDeviceDelivery("nobody", DeviceEnrollment{Version: 3, Generation: 1, Fingerprint: "AAAA1111"}); err == nil {
@@ -79,7 +79,7 @@ func TestDeviceAcknowledgementPersistsAndClears(t *testing.T) {
 	if err := store.UpsertNativeDevice(NativeDevice{DeviceID: "dev-new", Platform: "android", PushToken: "tok-new", EncryptionEnrolled: true, EnrolledVersion: 3, EnrolledGeneration: 9, EnrolledFingerprint: "AAAA1111"}); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ = store.GetNativeDevice("dev-new"); d.EncryptionEnrolled || d.EnrolledVersion != 0 || d.EnrolledGeneration != 0 || d.EnrolledFingerprint != "" {
+	if d, _, _ = store.GetNativeDevice("dev-new"); d.EncryptionEnrolled || d.EnrolledVersion != 0 || d.EnrolledGeneration != 0 || d.EnrolledFingerprint != "" {
 		t.Fatalf("registration asserted an acknowledgement: %+v", d)
 	}
 }
