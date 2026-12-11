@@ -63,5 +63,7 @@ github.com/Busnes-app/kypost-server/backend/internal/vol.FenceRootForTest
 github.com/Busnes-app/kypost-server/backend/internal/tenancy.NextStorageSeq
 github.com/Busnes-app/kypost-server/backend/internal/tenancy.SetGrant
 
-# P1's verifier is the P2 intent transaction entry point. P1 has no HTTP route.
+# P2 will use these receipt verifiers for report intents.
 github.com/Busnes-app/kypost-server/backend/internal/receipt.Verify
+github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
+github.com/Busnes-app/kypost-server/backend/internal/receipt.verifySignature

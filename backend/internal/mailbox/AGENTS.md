@@ -59,7 +59,7 @@ All files in this package. Internal storage and complete `imap.Client` implement
 
 - `shared_reads` records the member account IDs actually included by the seal, in the same transaction as their ciphertext. `RawShared` joins the grant and live row and resolves the object in one snapshot. Clear grants on replacement or hard removal; legacy or unsealed mail has none.
 
-- Received rows persist the immutable `copy_id` from ingress. Older and non-receiving rows have an empty value. A stamped import retains the gateway's original digest for retry matching. The stored size bound includes receipt and seal overhead; quota uses actual stored bytes. A replacement carries the binding to the live row while the original is tombstoned.
+- Received rows persist the immutable `copy_id` from ingress. Older and non-receiving rows have an empty value. A stamped import retains the gateway's original digest for retry matching. An unstamped retry may match the original gateway digest on an existing unstamped receipt with the same envelope. Reads of stamped sources, including encryption preparation and replacement, use the stored-copy size bound. Ciphertext replacements have their own message-size bound. A replacement carries the binding to the live row while the original is tombstoned.
 
 ## Work Guidance
 

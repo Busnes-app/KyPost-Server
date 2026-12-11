@@ -11,9 +11,11 @@ This package owns the receipt header and binary payload, stripping, copy IDs, si
 ## Local Contracts
 
 - The physical header is canonical unpadded base64url with a 2,048-byte cap. The signed bytes bind the receiving cell, owner, mailbox, copy ID, frozen recipient and generation, timestamp, authenticated sender and provenance, stripped MIME digest and length, and per-copy nonce.
-- The PostgreSQL signer role owns the `kypost_receipt` schema and the receiver-only private volume. The API role can select the public verification table. Single-container receiving uses an owner-only local seed.
-- Under the rotation lock, publish the key before targeting it. Each live signer loads and checks the target seed before acknowledging it. A signing transaction clears its key bytes before releasing the shared rotation lock. The controller removes old private material only when all live leases have moved, under the exclusive per-key lock. Expired leases cannot authorize signing.
+- The PostgreSQL signer role owns the `kypost_receipt` schema and the receiver-only private volume. The API logs in directly with a SELECT-only receipt role. `CheckAPI` refuses sessions using a switched role.
+- Under the rotation lock, publish the key before targeting it. Each live signer loads and checks the target seed before acknowledging it. A signing transaction clears its key bytes before releasing the shared rotation lock. Expired leases cannot authorize signing.
+- After all live leases have moved, commit the verification cutoff under the rotation and per-key locks before unlinking the old seed. Maintenance retries pending cleanup and records `seed_destroyed_at` only after syncing the signer directory.
 - `Verify` takes the shared per-key advisory lock before reading the current key row on the caller's READ COMMITTED transaction. Hold that transaction through the intent commit. Revocation and key-state transitions take the exclusive lock and use database time. The verifier keeps no cross-request cache.
+- Single-container `VerifyLocal` reads the existing owner-only `local.key` and checks the key ID, authorized binding, signature and 30-day/5-minute clock window. Stop signing and verification before removing or replacing the key. The next stamp creates a missing seed, and old receipts cease to verify.
 
 ## Work Guidance
 

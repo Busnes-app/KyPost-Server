@@ -317,9 +317,10 @@ func (d Delivery) payload(ctx context.Context, owner mailbox.Owner) (raw []byte,
 // importInto stores owner's copy of d in store under receipt.
 func (d Delivery) importInto(ctx context.Context, store *mailbox.Store, r mailbox.Receipt) error {
 	r.CopyID = d.stamps[store.Owner().Mailbox].id
-	if r.CopyID != "" {
-		r.CopyDigest = d.Digest
-	}
+	// payload checks the raw legacy copy against this digest before
+	// stripping any inbound receipt header. A mailbox committed before that
+	// stripping was introduced may still hold the original digest.
+	r.CopyDigest = d.Digest
 	raw, presealed, err := d.payload(ctx, store.Owner())
 	if err != nil {
 		return err

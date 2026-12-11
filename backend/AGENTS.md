@@ -659,7 +659,7 @@ This list is the CI gate. `ci-backend-checks` runs the static steps, the release
 
 - P4 contract: [E2E_PGP.md](../docs/E2E_PGP.md#browser-pq-upgrade-spec-a-p4). Incoming encryption and bootstrap/internal resolution compute `state.PGPV6Ready` from every paired device's codecs and current X-Wing ring acknowledgement; never persist a readiness flag. Failed reads close the gate. Public WKD/Autocrypt remain v4. PQ ring delivery refuses missing codecs or classical transport.
 
-- Native receiving receipt integration is in `internal/app/receiving_receipts.go`. The edge makes one stamp from each bound copy's owner and frozen recipient. It uses scanner evidence and independently checks DKIM coverage of the unique Krotri delivery-ID field. Local Maddy supplies its observed peer, pinned hosted MXs assert the peer, and Cloudflare pickup supplies none. `receiving receipt-keys` runs over the signer database credential.
+- Native receiving receipt integration is in `internal/app/receiving_receipts.go`. The edge makes one stamp from each bound copy's owner and frozen recipient. It uses scanner evidence and independently checks DKIM coverage of the unique Krotri delivery-ID field. Local Maddy supplies its observed peer, pinned hosted MXs assert the peer, and Cloudflare pickup supplies none. `receiving receipt-keys` runs over the signer database credential. Receiving retries key cleanup on its maintenance tick and logs a seed-destruction warning while cleanup is failing.
 
 ## Child DOX Index
 

@@ -90,7 +90,9 @@ type Receipt struct {
 	Gateway, Delivery, Sender string
 	Recipients                []Recipient
 	CopyID                    string `json:"-"`
-	CopyDigest                string `json:"-"`
+	// CopyDigest is the gateway's original digest. Without CopyID it is
+	// used only to match an existing legacy receipt.
+	CopyDigest string `json:"-"`
 	// Folder is INBOX when empty, or Junk. It is not part of the receipt
 	// identity: an exact replay returns the original wherever it was filed.
 	Folder string `json:"-"`
@@ -400,11 +402,11 @@ func (s *Store) Import(ctx context.Context, receipt Receipt, input io.Reader) (i
 	} else if receipt.Folder != "" && receipt.Folder != "INBOX" {
 		return 0, errors.New("invalid delivery folder")
 	}
-	if receipt.CopyID != "" {
+	if receipt.CopyID != "" || receipt.CopyDigest != "" {
 		if len(receipt.CopyDigest) != 64 {
 			return 0, ErrConflict
 		}
-		ctx = context.WithValue(ctx, stampedCopyKey{}, stampedCopy{receipt.CopyID, receipt.CopyDigest})
+		ctx = context.WithValue(ctx, deliveryCopyKey{}, deliveryCopy{receipt.CopyID, receipt.CopyDigest})
 	}
 	return s.append(ctx, folder, input, receipt.Gateway, receipt.Delivery, envelope, false, nil)
 }
@@ -420,8 +422,8 @@ func (s *Store) ImportSealed(ctx context.Context, receipt Receipt, sealed []byte
 }
 
 type presealedKey struct{}
-type stampedCopyKey struct{}
-type stampedCopy struct{ id, digest string }
+type deliveryCopyKey struct{}
+type deliveryCopy struct{ id, digest string }
 
 // StampedCopyLimit bounds stored encoding overhead for an admitted message.
 // The receiving limit still applies to the original MIME. Quotas charge the
@@ -462,17 +464,14 @@ func (s *Store) Append(ctx context.Context, folder string, input io.Reader, draf
 // the folder holds a live copy of the same bytes; the imported table keeps it
 // from the poller for good.
 func (s *Store) append(ctx context.Context, folder string, input io.Reader, gateway, delivery, envelope string, draft bool, imported *ImportMeta) (int64, error) {
-	copy, _ := ctx.Value(stampedCopyKey{}).(stampedCopy)
-	limit := s.limits.MessageBytes
-	if copy.id != "" {
-		limit = StampedCopyLimit(limit)
-	}
+	copy, _ := ctx.Value(deliveryCopyKey{}).(deliveryCopy)
+	limit := copyReadLimit(s.limits.MessageBytes, copy.id)
 	raw, err := mailmsg.BoundedRead(input, limit)
 	if err != nil {
 		return 0, err
 	}
 	digest := copy.digest
-	if digest == "" {
+	if copy.id == "" {
 		hash := sha256.Sum256(raw)
 		digest = hex.EncodeToString(hash[:])
 	}
@@ -513,7 +512,8 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		var id int64
 		err = tx.QueryRowContext(ctx, "SELECT r.envelope,r.digest,r.message_id,m.copy_id FROM receipts r JOIN messages m ON m.id=r.message_id WHERE r.gateway=? AND r.delivery=?", gateway, delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID)
 		if err == nil {
-			if oldEnvelope != envelope || oldDigest != digest || oldCopyID != "" && copy.id != "" && oldCopyID != copy.id {
+			legacyMatch := oldCopyID == "" && copy.id == "" && copy.digest != "" && oldDigest == copy.digest
+			if oldEnvelope != envelope || oldDigest != digest && !legacyMatch || oldCopyID != "" && copy.id != "" && oldCopyID != copy.id {
 				return 0, ErrConflict
 			}
 			return id, tx.Commit()

@@ -15,7 +15,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
-func pgSigner(t *testing.T) (*Signer, *sql.DB) {
+func pgSigner(t *testing.T) (*Signer, *sql.DB, *sql.DB) {
 	t.Helper()
 	raw := dbbackend.FreshDatabaseForTest(t)
 	root, err := sql.Open("pgx", raw)
@@ -70,11 +70,11 @@ func pgSigner(t *testing.T) (*Signer, *sql.DB) {
 	if err := CheckAPI(t.Context(), s.db); err == nil {
 		t.Fatal("accepted signer credential for API process")
 	}
-	return s, api
+	return s, api, root
 }
 
 func TestPostgresReceiptCustodyAndVerification(t *testing.T) {
-	s, db := pgSigner(t)
+	s, db, _ := pgSigner(t)
 	ctx := t.Context()
 	table := "kypost_receipt.receipt_verify_keys"
 	for _, stmt := range []string{
@@ -166,8 +166,32 @@ func TestPostgresReceiptCustodyAndVerification(t *testing.T) {
 	}
 }
 
+func TestPostgresReceiptRefusesRoleSwitchedLogin(t *testing.T) {
+	_, api, root := pgSigner(t)
+	root.SetMaxOpenConns(1)
+	var role string
+	if err := api.QueryRowContext(t.Context(), "SELECT current_user").Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := root.Exec("SET ROLE " + role); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := root.Exec("RESET ROLE"); err != nil {
+			t.Error(err)
+		}
+	}()
+	var switched bool
+	if err := root.QueryRowContext(t.Context(), "SELECT current_user=$1 AND session_user<>current_user", role).Scan(&switched); err != nil || !switched {
+		t.Fatalf("fixture did not switch from the database administrator: %t %v", switched, err)
+	}
+	if err := CheckAPI(t.Context(), root); err == nil {
+		t.Fatal("API accepted a switched role with a privileged session login")
+	}
+}
+
 func TestPostgresReceiptRotationAndRevocation(t *testing.T) {
-	first, api := pgSigner(t)
+	first, api, _ := pgSigner(t)
 	second := &Signer{db: first.db, dir: first.dir, id: "second"}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -305,5 +329,204 @@ func TestPostgresReceiptRotationAndRevocation(t *testing.T) {
 	var state string
 	if err := first.db.QueryRowContext(ctx, `SELECT state FROM kypost_receipt.receipt_verify_keys WHERE kid=$1`, target.KeyID).Scan(&state); err != nil || state != "retired" {
 		t.Fatalf("verify-only tail was not retired: %q %v", state, err)
+	}
+}
+
+func TestPostgresReceiptSeedCleanupRetriesAfterDurableCutoff(t *testing.T) {
+	s, api, _ := pgSigner(t)
+	ctx := t.Context()
+	if err := s.Rotate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	message := sample(time.Now(), "")
+	headers, err := s.Stamp(ctx, []Payload{message})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, _, err := parse(headers[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.dir, p.KeyID+".key")
+	copied, err := readKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(copied)
+	if err := s.Rotate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Heartbeat(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Obstruct the seed path with a nonempty directory so unlink fails
+	// after the cutoff commits. Restore the seed before retrying cleanup.
+	seed := filepath.Join(s.dir, "seed-fixture")
+	if err := os.Rename(path, seed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(path, "blocker")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Maintain(ctx); !errors.Is(err, ErrSeedCleanupPending) {
+		t.Fatalf("expected seed cleanup failure: %v", err)
+	}
+	var state string
+	var cutoff, destroyed sql.NullTime
+	readState := func() {
+		t.Helper()
+		if err := api.QueryRowContext(ctx, `SELECT state,last_signed_t,seed_destroyed_at
+		    FROM kypost_receipt.receipt_verify_keys WHERE kid=$1`, p.KeyID).Scan(&state, &cutoff, &destroyed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readState()
+	if state != "verify_only" || !cutoff.Valid || destroyed.Valid {
+		t.Fatalf("verification cutoff was not committed before destruction: %q %v %v", state, cutoff, destroyed)
+	}
+	// Leave enough time after the committed cutoff for a receipt to land
+	// inside the global future window but beyond this key's cutoff plus skew.
+	var now time.Time
+	if err := api.QueryRowContext(ctx, `SELECT clock_timestamp() FROM pg_sleep(1)`).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	p.Time = cutoff.Time.Add(clockSkew).Unix() + 1
+	if time.Unix(p.Time, 0).After(now.Add(clockSkew)) {
+		t.Fatal("test timestamp falls outside the global verification window")
+	}
+	late, err := sign(p, copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := api.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := Verify(ctx, tx, headers[0], p.Binding); err != nil {
+		t.Fatal("old receipt should remain verifiable", err)
+	}
+	if _, err := Verify(ctx, tx, late, p.Binding); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("copied old seed signed beyond the cutoff: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(seed, path); err != nil {
+		t.Fatal(err)
+	}
+	// An unavailable directory must also leave cleanup pending, even when
+	// the expected seed path reports "not found".
+	offline := s.dir + "-offline"
+	if err := os.Rename(s.dir, offline); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Maintain(ctx)
+	if moveErr := os.Rename(offline, s.dir); moveErr != nil {
+		t.Fatal(moveErr)
+	}
+	readState()
+	if !errors.Is(err, ErrSeedCleanupPending) || destroyed.Valid {
+		t.Fatalf("unavailable signer directory was treated as clean: %v %v", destroyed, err)
+	}
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	readState()
+	if state != "verify_only" || !destroyed.Valid || destroyed.Time.Before(cutoff.Time) {
+		t.Fatalf("seed destruction was not recorded: %q %v", state, destroyed)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old seed remains on disk after successful cleanup: %v", err)
+	}
+}
+
+func TestVerifyLocal(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "receipt-signer")
+	now := time.Now()
+	p := sample(now, "")
+	s := Local(dir)
+	headers, err := s.Stamp(t.Context(), []Payload{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := VerifyLocal(dir, headers[0], p.Binding)
+	if err != nil || got.Binding != p.Binding {
+		t.Fatalf("local receipt did not verify: %v", err)
+	}
+	keyPath := filepath.Join(dir, localKeyFile)
+	key, err := readKey(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(key)
+	_, other, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(other)
+	for _, b := range []Binding{
+		{"elsewhere", p.OwnerID, p.MailboxID, p.CopyID},
+		{p.Cell, "other-owner", p.MailboxID, p.CopyID},
+		{p.Cell, p.OwnerID, "other-mailbox", p.CopyID},
+		{p.Cell, p.OwnerID, p.MailboxID, "another-copy"},
+	} {
+		if _, err := VerifyLocal(dir, headers[0], b); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("accepted mismatched binding %+v: %v", b, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		kid  string
+		at   time.Time
+		key  ed25519.PrivateKey
+	}{
+		{"signature", got.KeyID, now, other},
+		{"key ID", "another-key", now, key},
+		{"too old", got.KeyID, now.Add(-maxAge - time.Second), key},
+		{"too far in future", got.KeyID, now.Add(clockSkew + time.Minute), key},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.KeyID, p.Time = tc.kid, tc.at.Unix()
+			header, err := sign(p, tc.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := VerifyLocal(dir, header, p.Binding); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("local verifier accepted invalid receipt: %v", err)
+			}
+		})
+	}
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyLocal(dir, headers[0], p.Binding); err == nil {
+		t.Fatal("local verifier used a key with broader permissions")
+	}
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyLocal(dir, headers[0], p.Binding); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("local verifier must fail closed without creating a seed: %v", err)
+	}
+	replaced, err := s.Stamp(t.Context(), []Payload{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyLocal(dir, replaced[0], p.Binding); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyLocal(dir, headers[0], p.Binding); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("replacement key accepted an old receipt: %v", err)
 	}
 }

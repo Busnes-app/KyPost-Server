@@ -45,6 +45,8 @@ All files in this package. Opt-in app receiving commands and daemon import selec
 
 - `AcceptStamped` keeps the exact incoming delivery digest for replay while committing stripped MIME and per-copy bindings. The local buffer stores a receipt header per mailbox until import; hosted stores the stamp inside its sealed copy and persists only the opaque copy ID. Import binds the stamp to the local MIME or the opened org ciphertext. Purging or completing a copy erases its buffer receipt metadata.
 
+- Unstamped legacy obligations verify the held payload against the original gateway digest before stripping inbound receipt headers. Replay may use that digest to match an existing unstamped mailbox receipt with the same envelope. A mailbox receiving the copy for the first time stores the stripped MIME.
+
 ## Work Guidance
 
 - Reuse installed SQLite and fsutil; preserve raw bytes without MIME reconstruction.

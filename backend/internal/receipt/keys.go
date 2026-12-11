@@ -32,6 +32,9 @@ const (
 
 var errNoKey = errors.New("receiving receipt signer has no usable active key")
 
+// ErrSeedCleanupPending signals that retired signing material still needs confirmed destruction.
+var ErrSeedCleanupPending = errors.New("receipt signer seed destruction pending")
+
 const schema = `
 CREATE SCHEMA IF NOT EXISTS kypost_receipt;
 REVOKE ALL ON SCHEMA kypost_receipt FROM PUBLIC;
@@ -43,6 +46,7 @@ CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_verify_keys (
     activated_at timestamptz,
     last_signed_t timestamptz
 );
+ALTER TABLE kypost_receipt.receipt_verify_keys ADD COLUMN IF NOT EXISTS seed_destroyed_at timestamptz;
 CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_target (
     id integer PRIMARY KEY CHECK (id = 1),
     target_active_kid text NOT NULL REFERENCES kypost_receipt.receipt_verify_keys(kid)
@@ -125,7 +129,8 @@ const writable = `pg_catalog.has_table_privilege(%s,'kypost_receipt.receipt_veri
 func CheckAPI(ctx context.Context, db *sql.DB) error {
 	var safe bool
 	err := db.QueryRowContext(ctx, `SELECT
-	    pg_catalog.has_table_privilege('kypost_receipt.receipt_verify_keys','SELECT')
+	    session_user = current_user
+	    AND pg_catalog.has_table_privilege('kypost_receipt.receipt_verify_keys','SELECT')
 	    AND pg_catalog.has_schema_privilege('kypost_receipt','USAGE')
 	    AND NOT pg_catalog.has_schema_privilege('kypost_receipt','CREATE')
 	    AND NOT EXISTS (
@@ -136,7 +141,7 @@ func CheckAPI(ctx context.Context, db *sql.DB) error {
 	            OR pg_catalog.has_schema_privilege(r.oid,'kypost_receipt','CREATE'))
 	    )`).Scan(&safe)
 	if err != nil || !safe {
-		return errors.New("hosted receipt verification requires a SELECT-only key-table role and installed signer schema")
+		return errors.New("hosted receipt verification requires a direct login as a SELECT-only key-table role and installed signer schema")
 	}
 	return nil
 }
@@ -194,6 +199,13 @@ func createKey(path string) error {
 	return err
 }
 
+const localKeyFile = "local.key"
+
+func localKeyID(public ed25519.PublicKey) string {
+	digest := sha256.Sum256(public)
+	return hex.EncodeToString(digest[:16])
+}
+
 func (s *Signer) localKey() (ed25519.PrivateKey, error) {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return nil, err
@@ -201,7 +213,7 @@ func (s *Signer) localKey() (ed25519.PrivateKey, error) {
 	if err := checkedDir(s.dir); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(s.dir, "local.key")
+	path := filepath.Join(s.dir, localKeyFile)
 	key, err := readKey(path)
 	if errors.Is(err, os.ErrNotExist) {
 		if err := createKey(path); err != nil {
@@ -235,8 +247,7 @@ func (s *Signer) Stamp(ctx context.Context, payloads []Payload) ([]string, error
 		return nil, err
 	}
 	defer clear(key)
-	pubDigest := sha256.Sum256(key[ed25519.SeedSize:])
-	err = stamp(hex.EncodeToString(pubDigest[:16]), key, time.Now())
+	err = stamp(localKeyID(key.Public().(ed25519.PublicKey)), key, time.Now())
 	return headers, err
 }
 
@@ -252,7 +263,7 @@ func (s *Signer) CheckAPIView(ctx context.Context, api *sql.DB) error {
 	return s.withActive(ctx, func(kid string, key ed25519.PrivateKey, _ time.Time) error {
 		var matching bool
 		err := api.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kypost_receipt.receipt_verify_keys
-		    WHERE kid=$1 AND public_key=$2 AND state='active')`, kid, key.Public().(ed25519.PublicKey)).Scan(&matching)
+		    WHERE kid=$1 AND public_key=$2 AND state='active' AND seed_destroyed_at IS NULL)`, kid, key.Public().(ed25519.PublicKey)).Scan(&matching)
 		if err != nil || !matching {
 			return errors.New("receipt signer and API credentials must see the same cell key table")
 		}
@@ -376,11 +387,16 @@ func (s *Signer) Rotate(ctx context.Context) error {
 	return err
 }
 
-// Maintain finalizes acknowledged rotations and retires expired verify-only
-// keys. The elected controller is whichever signer holds the rotation lock.
+// Maintain finalizes acknowledged rotations, retires expired verify-only
+// keys, and retries destruction of seeds that are past signing.
 func (s *Signer) Maintain(ctx context.Context) error {
 	var actions []struct{ kid, state string }
 	err := s.transaction(ctx, false, func(tx *sql.Tx) error {
+		// Never let this commit return before the cutoff reaches durable WAL,
+		// even when the signer role has a weaker session default.
+		if _, err := tx.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM kypost_receipt.receipt_signers WHERE lease_until <= clock_timestamp()`)
 		if err != nil {
 			return err
@@ -412,16 +428,6 @@ func (s *Signer) Maintain(ctx context.Context) error {
 				return err
 			}
 			if a.state != "retired" {
-				if !token(a.kid, 1, 32) {
-					return errNoKey
-				}
-				err := os.Remove(filepath.Join(s.dir, a.kid+".key"))
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-				if err := fsutil.SyncDir(s.dir); err != nil {
-					return err
-				}
 				if _, err := tx.ExecContext(ctx, `UPDATE kypost_receipt.receipt_verify_keys SET state=$2,last_signed_t=clock_timestamp() WHERE kid=$1`, a.kid, a.state); err != nil {
 					return err
 				}
@@ -431,12 +437,75 @@ func (s *Signer) Maintain(ctx context.Context) error {
 		}
 		return nil
 	})
-	if err == nil {
-		for _, a := range actions {
-			slog.Info("receipt key transitioned", "key_id", a.kid, "result", a.state)
-		}
+	if err != nil {
+		return err
 	}
-	return err
+	for _, a := range actions {
+		slog.Info("receipt key transitioned", "key_id", a.kid, "result", a.state)
+	}
+	return s.destroySeeds(ctx)
+}
+
+func (s *Signer) destroySeeds(ctx context.Context) error {
+	var pending error
+	err := s.transaction(ctx, false, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT kid FROM kypost_receipt.receipt_verify_keys
+		    WHERE seed_destroyed_at IS NULL
+		        AND (state IN ('verify_only','retired') OR (state='revoked' AND last_signed_t IS NOT NULL))
+		    ORDER BY kid`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var kids []string
+		for rows.Next() {
+			var kid string
+			if err := rows.Scan(&kid); err != nil {
+				return err
+			}
+			kids = append(kids, kid)
+		}
+		if err := rows.Err(); err != nil || len(kids) == 0 {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
+			return err
+		}
+		for _, kid := range kids {
+			if err := s.destroySeed(kid); err != nil {
+				pending = errors.Join(pending, err)
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE kypost_receipt.receipt_verify_keys
+			    SET seed_destroyed_at=clock_timestamp() WHERE kid=$1`, kid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil || pending != nil {
+		return errors.Join(ErrSeedCleanupPending, err, pending)
+	}
+	return nil
+}
+
+func (s *Signer) destroySeed(kid string) error {
+	if !token(kid, 1, 32) {
+		return errNoKey
+	}
+	// Opening the directory is mandatory for confirming destruction.
+	// fsutil.SyncDir tolerates open errors for ordinary writes.
+	dir, err := os.Open(s.dir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := os.Remove(filepath.Join(s.dir, kid+".key")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// If an earlier attempt unlinked the file but failed to sync, retry the
+	// directory sync before marking the seed destroyed.
+	return fsutil.Sync(dir)
 }
 
 // Revoke waits for all verifiers of this key to finish and commits the
@@ -491,10 +560,38 @@ func Verify(ctx context.Context, tx *sql.Tx, header string, binding Binding) (Pa
 	if !active.Valid || state != "active" && state != "verify_only" ||
 		time.Unix(p.Time, 0).Before(active.Time.Add(-clockSkew)) ||
 		state == "verify_only" && (!last.Valid || time.Unix(p.Time, 0).After(last.Time.Add(clockSkew))) ||
-		time.Unix(p.Time, 0).Before(now.Add(-maxAge)) || time.Unix(p.Time, 0).After(now.Add(clockSkew)) ||
-		len(public) != ed25519.PublicKeySize ||
-		!ed25519.Verify(public, append([]byte(signaturePrefix), raw...), sig) {
+		!verifySignature(p.Time, now, public, raw, sig) {
 		return Payload{}, ErrInvalid
 	}
 	return p, nil
+}
+
+// VerifyLocal checks a single-container receipt against the current local key.
+// The operator stops signing and verification before replacing or removing
+// local.key. Either change invalidates all receipts signed by the old key.
+func VerifyLocal(dir, header string, binding Binding) (Payload, error) {
+	p, raw, sig, err := parse(header)
+	if err != nil || p.Binding != binding {
+		return Payload{}, ErrInvalid
+	}
+	if err := checkedDir(dir); err != nil {
+		return Payload{}, err
+	}
+	key, err := readKey(filepath.Join(dir, localKeyFile))
+	if err != nil {
+		return Payload{}, err
+	}
+	defer clear(key)
+	public := key.Public().(ed25519.PublicKey)
+	if p.KeyID != localKeyID(public) || !verifySignature(p.Time, time.Now(), public, raw, sig) {
+		return Payload{}, ErrInvalid
+	}
+	return p, nil
+}
+
+func verifySignature(stamp int64, now time.Time, public ed25519.PublicKey, raw, sig []byte) bool {
+	at := time.Unix(stamp, 0)
+	return !at.Before(now.Add(-maxAge)) && !at.After(now.Add(clockSkew)) &&
+		len(public) == ed25519.PublicKeySize &&
+		ed25519.Verify(public, append([]byte(signaturePrefix), raw...), sig)
 }

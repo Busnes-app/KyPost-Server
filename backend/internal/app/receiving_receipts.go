@@ -152,7 +152,11 @@ func (r *receivingRuntime) startReceiptSigner(ctx context.Context) (func(), erro
 				cancel()
 				maintain, cancel := context.WithTimeout(run, 5*time.Second)
 				if err := s.Maintain(maintain); err != nil && run.Err() == nil {
-					slog.Warn("receipt key maintenance deferred")
+					if errors.Is(err, receipt.ErrSeedCleanupPending) {
+						slog.Warn("receipt signer seed destruction pending; check the signer volume and database")
+					} else {
+						slog.Warn("receipt key maintenance deferred")
+					}
 				}
 				cancel()
 			}

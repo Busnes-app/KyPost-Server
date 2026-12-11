@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"fmt"
@@ -67,6 +68,14 @@ func TestReceivingReceiptFanoutAndLargeMIME(t *testing.T) {
 		if header == prior || bytes.Contains(got, forged) {
 			t.Fatal("copy reused a receipt or retained inbound receipt bytes")
 		}
+		binding := receipt.Binding{
+			Cell: "install", OwnerID: a.UserID(), MailboxID: a.Owner.Mailbox,
+			CopyID: receipt.CopyID(receivingGateway, delivery, a.Owner.Mailbox),
+		}
+		p, err := receipt.VerifyLocal(filepath.Join(r.stateDir, "receiving", "receipt-signer"), header, binding)
+		if err != nil || p.Digest != sha256.Sum256(clean) || p.Length != uint64(len(clean)) {
+			t.Fatalf("local receipt failed verification for the delivered copy: %v", err)
+		}
 		prior = header
 		var db *sql.DB
 		path := filepath.Join(dir, "mailbox.db")
@@ -90,6 +99,63 @@ func TestReceivingReceiptFanoutAndLargeMIME(t *testing.T) {
 		_ = db.Close()
 		if err != nil || storedID != receipt.CopyID(receivingGateway, delivery, a.Owner.Mailbox) {
 			t.Fatalf("missing stored immutable copy ID: %q %v", storedID, err)
+		}
+	}
+}
+
+func TestReceivingReceiptReplaysLegacyUnstampedObligation(t *testing.T) {
+	r, owners := receivingFixtureWithLimit(t, 5<<20, "", "")
+	ctx := t.Context()
+	const delivery = "pre-receipt-obligation"
+	for _, recipient := range []string{"one@example.test", "two@example.test"} {
+		if err := r.bind(ctx, delivery, tlsSender, recipient); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clean := []byte("From: sender@outside.test\r\nSubject: before upgrade\r\n\r\nlegacy body\r\n")
+	legacy := append([]byte("X-KyPost-Receipt: inbound\r\n folded\r\n"), clean...)
+	if err := r.holding.Accept(ctx, receivingGateway, delivery, tlsSender, bytes.NewReader(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	open := func(i int) *mailbox.Store {
+		t.Helper()
+		a := assignment(t, r, owners[i])
+		store, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		return store
+	}
+	first, second := open(0), open(1)
+	oldID, err := first.Import(ctx, mailbox.Receipt{
+		Gateway: receivingGateway, Delivery: delivery, Sender: tlsSender,
+		Recipients: []mailbox.Recipient{{Address: "one@example.test", Generation: 1}},
+	}, bytes.NewReader(legacy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The old process committed only the first mailbox and left the
+	// accepted delivery pending in ingress.
+	if err := r.importDelivery(ctx, delivery); err != nil {
+		t.Fatal("upgraded importer could not finish the legacy obligation", err)
+	}
+	d, err := r.holding.Get(ctx, receivingGateway, delivery)
+	if err != nil || d.State != "archived" || d.Disposition != "imported" {
+		t.Fatalf("legacy obligation was not settled: %q %q %v", d.State, d.Disposition, err)
+	}
+	for _, tc := range []struct {
+		store *mailbox.Store
+		id    int64
+		raw   []byte
+	}{{first, oldID, legacy}, {second, 1, clean}} {
+		rows, err := tc.store.List(ctx, "INBOX", 0, 10)
+		if err != nil || len(rows) != 1 || rows[0].ID != tc.id {
+			t.Fatalf("upgrade duplicated or replaced the mailbox copy: %+v %v", rows, err)
+		}
+		got, err := tc.store.Raw(ctx, "INBOX", tc.id)
+		if err != nil || !bytes.Equal(got, tc.raw) {
+			t.Fatalf("unexpected MIME after legacy replay: %v", err)
 		}
 	}
 }
