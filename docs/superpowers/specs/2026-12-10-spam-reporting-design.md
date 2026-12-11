@@ -412,12 +412,18 @@ effects run outside that transaction, with explicit durable input/fence contract
         64-bit hash key, always acquired at this exact position before any row locks so concurrent report
         creation, `429` retry, **Not Spam**, and `api-sweepers` fence pruning for the same `(cell_id,
         actor_account_id, nonce)` serialize cleanly without deadlocks).
-      - Under both held advisory locks, first verify caller authorization on `messageRef.mailbox_id` and
-        `cid == messageRef.copy_id`, then check existing generation state across `spam_report_cancel_fences`
-        (`FOR UPDATE`) and `spam_report_intents` (plain `SELECT`, serialized by `intent_nonce_lock_id`,
-        verifying `mailbox_id == messageRef.mailbox_id AND message_id == messageRef.message_id` on any matched
-        row) **before** returning `422 receipt_expired` (so a stalled/fenced generation always resolves as
-        `canceled` rather than `422 receipt_expired`):
+      - Under both held advisory locks, **first authenticate the receipt and bindings** before reading or
+        returning any generation state: verify caller authorization on `messageRef.mailbox_id`, `cid ==
+        messageRef.copy_id`, `mailbox_id == messageRef.mailbox_id`, `cell == local cell`, re-read
+        `receipt_verify_keys` by `kid`, and verify the Ed25519 signature, `key.state IN ('active',
+        'verify_only')`, and per-key `[activated_at - 5m, last_signed_t + 5m]` (immediately refusing forged,
+        tampered, cross-binding, or revoked/unpublished/retired receipts with zero DB mutations and zero state
+        disclosure — even for `reportOutside = false` against an existing fence or intent).
+      - Next (deferring only the 30-day global freshness check so a genuinely signed, key-valid, expired-but-
+        still-fenced request resolves as `canceled` before `422 receipt_expired`), check existing generation
+        state across `spam_report_cancel_fences` (`FOR UPDATE`) and `spam_report_intents` (plain `SELECT`,
+        serialized by `intent_nonce_lock_id`, verifying `mailbox_id == messageRef.mailbox_id AND message_id ==
+        messageRef.message_id` on any matched row):
         - **Pre-intent fence exists (`fenced_generation = f`):** if `expected_generation < f` (e.g., **Not
           Spam** arrived during a cache-miss RDAP/ASN lookup), roll back immediately with **zero** side
           effects (zero 50-report/day debit, zero intent row, zero local effects, zero `krotri` capsule, zero
@@ -441,13 +447,11 @@ effects run outside that transaction, with explicit durable input/fence contract
           1`.
         - **Neither exists (`cur = 0`):** require `expected_generation == 0` (else `409 generation_mismatch`),
           with `next_generation = 1`.
-      - Still under both held advisory locks, re-read `receipt_verify_keys` by `kid` and revalidate the
-        Ed25519 signature, `key.state IN ('active', 'verify_only')`, per-key `[activated_at - 5m,
-        last_signed_t + 5m]`, and the global receipt window against live **`clock_timestamp()`** (`receipt.t
-        >= clock_timestamp() - interval '30 days'` and `receipt.t <= clock_timestamp() + interval '5
-        minutes'`, NOT transaction-start `now()`, so a transaction stalled across fence expiry can never pass
-        validation after the fence is pruned; failing/rolling back on any violation so revocation and expiry
-        remain strictly linearizable); simultaneously snapshot the caller's live paid+aged org eligibility
+      - Still under both held advisory locks, enforce the global receipt freshness window against live
+        **`clock_timestamp()`** (`receipt.t >= clock_timestamp() - interval '30 days'` and `receipt.t <=
+        clock_timestamp() + interval '5 minutes'`, NOT transaction-start `now()`, so a transaction stalled
+        across fence expiry can never pass validation after the fence is pruned; returning `422
+        receipt_expired` on failure), and simultaneously snapshot the caller's live paid+aged org eligibility
         inside this transaction (if ineligible, downgrade `reportOutside` and P5 sample sharing rather than
         aborting local Mark as Spam effects).
    2. **Atomic per-actor 50-report/day reservation (first-use upsert, generation-idempotent):** Run
@@ -1189,7 +1193,8 @@ None of these can be done by agents.
     frozen recipients containing `;` or `=` round-trip unambiguously.
   - Forged, edited, expired (`t < now - 30d`), future (`t > now + 5m`), `cid`-mismatched, or forwarded
     `X-KyPost-Receipt`, or a cross-binding replay by an unauthorized caller or on another mailbox,
-    `messageRef`, or cell, is refused.
+    `messageRef`, or cell, is refused (including `reportOutside = false` submissions carrying forged or
+    tampered receipts against existing `spam_report_cancel_fences` or `spam_report_intents` rows).
   - Same-intent replay `(cell_id, actor_account_id, nonce)` returns recorded state idempotently without
     re-executing effects or double-counting; authorized `429` retry after `arf_next_eligible_at` re-attempts
     only `arf_state` once under the same attempt key.
