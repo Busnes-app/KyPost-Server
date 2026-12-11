@@ -585,7 +585,12 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	}
 	if err := s.mintNativeSetupSession(r.Context(), setupToken, setupSess); err != nil {
 		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
-		writeNativeError(w, http.StatusForbidden, "session_revoked")
+		if errors.Is(err, state.ErrSessionFenced) {
+			writeNativeError(w, http.StatusForbidden, "session_revoked")
+			return
+		}
+		s.logger.Error("failed to persist native setup session", "user_id", user.ID, "error", err.Error())
+		writeUnavailable(w)
 		return
 	}
 	// Post-persist logout check: closes the race where a concurrent back-channel logout
@@ -653,16 +658,15 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 }
 
 // removeNativeSSODevice rolls back an unreturned native SSO device when a concurrent
-// revocation or SSO configuration change fences setup-session creation.
+// revocation, SSO configuration change, or storage fault fails setup-session creation.
 func (s *Server) removeNativeSSODevice(ctx context.Context, userID, deviceID string) {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
-	release, err := s.holdUserPairing(ctx, userID)
-	if err != nil {
+	if release, err := s.holdUserPairing(ctx, userID); err != nil {
 		s.logger.Warn("failed to acquire pairing lock for native device rollback", "user_id", userID, "error", err.Error())
-		return
+	} else {
+		defer release()
 	}
-	defer release()
 	if store, err := s.userStore(userID); err == nil {
 		if _, err := store.RemoveNativeDevice(deviceID); err != nil {
 			s.logger.Warn("failed to roll back native SSO device", "user_id", userID, "device_id", deviceID, "error", err.Error())

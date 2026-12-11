@@ -1289,6 +1289,48 @@ func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
 			t.Fatalf("stale-client device auth = %d %s, want 401 device_revoked", rec.Code, rec.Body.String())
 		}
 	})
+
+	// Storage outage while persisting the setup session must return 503 (never 403
+	// session_revoked) while still rolling back the persisted device.
+	t.Run("setup_session_storage_error_returns_503", func(t *testing.T) {
+		srv, idp, db := nativeMultiSSOServer(t)
+		u := provisionMember(t, srv, db, "storageerruser", orgA)
+		pk := testKeyringPK(t)
+
+		closedStore, err := state.New(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := closedStore.Close(); err != nil {
+			t.Fatal(err)
+		}
+		srv.nativeExchangeBeforeSetupSession = func() {
+			srv.shared = closedStore
+		}
+		claims := map[string]any{
+			"sub":                u.SSOSub,
+			"preferred_username": u.Username,
+			"email":              u.Username + "@example.com",
+			"org_id":             orgA,
+			"sid":                "sid-storage-err",
+			"keyring_handoff":    map[string]any{"org_id": orgA, "delivered": true},
+		}
+		_, exRec := nativeStartAndExchange(t, srv, idp, claims, pk, "198.51.100.73:1234")
+		if exRec.Code != http.StatusServiceUnavailable || nativeErrorCode(exRec) != "unavailable" {
+			t.Fatalf("storage-fault exchange = %d %s, want 503 unavailable", exRec.Code, exRec.Body.String())
+		}
+		st, err := srv.userStore(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		devs, err := st.ListNativeDevicesStrict()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(devs) != 0 {
+			t.Fatalf("surviving devices after setup-session storage fault = %d, want 0", len(devs))
+		}
+	})
 }
 
 // TestNativeExchangePrunesExpiredSSODevicesAtLimit verifies that expired SSO device rows

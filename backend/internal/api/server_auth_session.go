@@ -636,10 +636,10 @@ func (s *Server) putSession(token string, sess Session) error {
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	if sess.SSO.Subject != "" && sess.SSOEpoch != s.ssoEpoch.Load() {
-		return errors.New("SSO settings changed during sign-in")
+		return fmt.Errorf("%w: SSO settings changed during sign-in", state.ErrSessionFenced)
 	}
 	if sess.revocations != 0 && s.revokedAt[sess.UserID] >= sess.revocations {
-		return errors.New("account credentials were revoked during sign-in")
+		return fmt.Errorf("%w: account credentials were revoked during sign-in", state.ErrSessionFenced)
 	}
 	s.sessions[token] = sess
 	return nil
@@ -660,7 +660,7 @@ func (s *Server) putSharedSession(ctx context.Context, token string, sess Sessio
 	defer cancel()
 	err = s.shared.PutSession(ctx, sessionHash(token), sess.UserID, sess.SSO.Subject, data, sess.ExpiresAt.UnixMilli(), fence)
 	if errors.Is(err, state.ErrSessionFenced) {
-		return errors.New("credentials or SSO settings changed during sign-in")
+		return fmt.Errorf("%w: credentials or SSO settings changed during sign-in", state.ErrSessionFenced)
 	}
 	return err
 }
