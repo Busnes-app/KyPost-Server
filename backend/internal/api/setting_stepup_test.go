@@ -14,19 +14,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
-// noticeMail records the notices KyPost appends to the user's own inbox.
-type noticeMail struct {
-	*fakeMailClient
-	notices []string
-}
-
-func (n *noticeMail) AppendInbox(_ context.Context, raw []byte) error {
-	n.notices = append(n.notices, string(raw))
-	return nil
-}
-
-// settingStepUpUser is a password account with a mailbox that records notices.
-func settingStepUpUser(t *testing.T) (*Server, users.User, *noticeMail) {
+// settingStepUpUser is a password account for setting step-up tests.
+func settingStepUpUser(t *testing.T) (*Server, users.User) {
 	t.Helper()
 	srv := newTestServer(t)
 	srv.imapConfigKeyPath = filepath.Join(t.TempDir(), "imap-config.key")
@@ -39,11 +28,7 @@ func settingStepUpUser(t *testing.T) (*Server, users.User, *noticeMail) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	mail := &noticeMail{fakeMailClient: &fakeMailClient{}}
-	srv.userMu.Lock()
-	srv.userMail[u.ID] = &serverMailEntry{client: mail, updatedAt: "test"}
-	srv.userMu.Unlock()
-	return srv, u, mail
+	return srv, u
 }
 
 // queued is the change notices waiting for the poller to deliver.
@@ -63,7 +48,7 @@ func queued(t *testing.T, srv *Server, userID string) []string {
 // Changing what goes out in the user's name takes the account password now,
 // not just a session, and the user is told in their inbox when it changed.
 func TestSignatureAndOOOWritesNeedTheCredential(t *testing.T) {
-	srv, u, _ := settingStepUpUser(t)
+	srv, u := settingStepUpUser(t)
 	good := authSecretFor(srv, "pw-gwen-testpassword")
 	sig := map[string]any{"signatures": []map[string]string{{"id": "a", "name": "A", "text": "See https://example.org"}}, "defaultId": "a", "byAddress": map[string]string{}, "onReply": true, "onForward": true}
 	ooo := map[string]any{"enabled": true, "localMessage": "Away, see https://example.org", "remote": "off"}
@@ -112,7 +97,7 @@ func TestSignatureAndOOOWritesNeedTheCredential(t *testing.T) {
 // The one-click Turn off needs no password, but only while it changes nothing
 // anyone would read.
 func TestOOOTurnOffIsFree(t *testing.T) {
-	srv, u, _ := settingStepUpUser(t)
+	srv, u := settingStepUpUser(t)
 	if _, err := srv.saveOutOfOffice(u.ID, func(o config.OutOfOffice) (config.OutOfOffice, error) {
 		o.Enabled, o.LocalMessage = true, "Away."
 		return o, nil
@@ -142,7 +127,7 @@ func TestOOOTurnOffIsFree(t *testing.T) {
 // The free Turn off may change nothing but Enabled: a period, time zone or
 // calendar change smuggled into it needs the password.
 func TestOOOTurnOffCannotSmuggleOtherFields(t *testing.T) {
-	srv, u, _ := settingStepUpUser(t)
+	srv, u := settingStepUpUser(t)
 	live := map[string]any{"enabled": true, "localMessage": "Away.", "remote": "off",
 		"start": "2026-12-20T00:00:00Z", "end": "2026-12-30T00:00:00Z", "timeZone": "Europe/Berlin", "calendarAway": true}
 	if _, err := srv.saveOutOfOffice(u.ID, func(config.OutOfOffice) (config.OutOfOffice, error) {
@@ -182,7 +167,7 @@ func TestOOOTurnOffCannotSmuggleOtherFields(t *testing.T) {
 // built from a snapshot that a newer confirmed save has since replaced is
 // refused, and overwrites nothing.
 func TestOOOTurnOffRefusedAfterNewerSave(t *testing.T) {
-	srv, u, _ := settingStepUpUser(t)
+	srv, u := settingStepUpUser(t)
 	if _, err := srv.saveOutOfOffice(u.ID, func(config.OutOfOffice) (config.OutOfOffice, error) {
 		return config.OutOfOffice{Enabled: true, LocalMessage: "Away."}, nil
 	}); err != nil {
@@ -203,14 +188,31 @@ func TestOOOTurnOffRefusedAfterNewerSave(t *testing.T) {
 	}
 }
 
-// A KySignOn session confirms with an action-bound KySignOn round trip.
+// A KySignOn session confirms with an action-bound second-factor KySignOn round trip.
 func TestSignatureAndOOOWritesNeedKySignOnStepUp(t *testing.T) {
 	srv, idp := setupSSOTestServer(t)
 	cookie := ssoSignIn(t, srv, idp, "alice", "sid-1")
+	u, err := srv.users.GetBySSOSub("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for path, body := range map[string]string{
 		"/api/mail/signatures":    `{"signatures":[],"defaultId":"","byAddress":{},"onReply":false,"onForward":true}`,
 		"/api/mail/out-of-office": `{"enabled":true,"localMessage":"Away.","remote":"off"}`,
 	} {
+		before := len(queued(t, srv, u.ID))
+		// Password-only proof is refused and queues no notice.
+		pwChallenge := challengeFrom(t, gatedCall(t, srv, cookie, http.MethodPut, path, body, ""))
+		if rec := proveStepUp(t, srv, idp, cookie, pwChallenge, passwordOnlyClaims("alice", "sid-pw")); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: password-only proof accepted: %d %s", path, rec.Code, rec.Body.String())
+		}
+		if rec := gatedCall(t, srv, cookie, http.MethodPut, path, body, pwChallenge); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: ran on password-only proof: %d", path, rec.Code)
+		}
+		if len(queued(t, srv, u.ID)) != before {
+			t.Fatalf("%s: password-only refusal queued a notice", path)
+		}
+		// Factor proof is bound to the exact body.
 		challenge := challengeFrom(t, gatedCall(t, srv, cookie, http.MethodPut, path, body, ""))
 		claims := freshClaims("alice", "sid-2")
 		claims["acr"], claims["amr"] = "urn:kysignon:acr:mfa", []string{"pwd", "otp", "mfa"}
@@ -222,15 +224,13 @@ func TestSignatureAndOOOWritesNeedKySignOnStepUp(t *testing.T) {
 		if rec := gatedCall(t, srv, cookie, http.MethodPut, path, other, challenge); rec.Code != http.StatusForbidden {
 			t.Fatalf("%s: a grant was spent on a different body: %d", path, rec.Code)
 		}
-	}
-	// The mismatched replay spent nothing; prove again and replay the same body.
-	path, body := "/api/mail/signatures", `{"signatures":[],"defaultId":"","byAddress":{},"onReply":false,"onForward":true}`
-	challenge := challengeFrom(t, gatedCall(t, srv, cookie, http.MethodPut, path, body, ""))
-	claims := freshClaims("alice", "sid-3")
-	claims["acr"], claims["amr"] = "urn:kysignon:acr:mfa", []string{"pwd", "otp", "mfa"}
-	proveStepUp(t, srv, idp, cookie, challenge, claims)
-	if rec := gatedCall(t, srv, cookie, http.MethodPut, path, body, challenge); rec.Code != http.StatusOK {
-		t.Fatalf("replay with the grant: %d %s", rec.Code, rec.Body.String())
+		// The mismatched replay spent nothing; replaying the exact body succeeds and queues a notice.
+		if rec := gatedCall(t, srv, cookie, http.MethodPut, path, body, challenge); rec.Code != http.StatusOK {
+			t.Fatalf("%s: replay with the grant: %d %s", path, rec.Code, rec.Body.String())
+		}
+		if len(queued(t, srv, u.ID)) != before+1 {
+			t.Fatalf("%s: queued = %q, want one new notice", path, queued(t, srv, u.ID)[before:])
+		}
 	}
 }
 
