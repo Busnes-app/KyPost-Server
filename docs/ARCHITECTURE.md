@@ -68,7 +68,7 @@ Classification flow:
 - `backend/internal/mailmsg/`: shared MIME/SMTP helpers and encrypted domain relay profile. Strict native implicit-TLS transport is internally qualified; native primary sending uses fresh admission and the durable outbox; provider readiness and pickup/system paths remain pending.
 
 - `backend/internal/directfeedback/`: bounded DSN/ARF MIME and enrollment parsing. `api/direct_feedback.go` authenticates the outer DKIM signature; `state/direct_feedback.go` binds it to the pre-SMTP per-recipient ledger and existing suppression/breaker policy. [Trust and deployment contract](DIRECT_DELIVERY.md#authenticated-delivery-reports).
-- `backend/internal/sso/`: signed directory lifecycle, admin mail-domain DNS proof, native reservations, opt-in prepare-before-publication account allocation and shared native outbound admission/recovery. See [provisioning contract](NATIVE_PROVISIONING.md).
+- `backend/internal/sso/`: signed directory lifecycle, admin mail-domain DNS proof, native reservations, opt-in prepare-before-publication account allocation shared native outbound admission/recovery, and common authenticated feedback processing for the cell MX and HTTP collectors. See [provisioning contract](NATIVE_PROVISIONING.md).
 
 - `backend/internal/cfreceiving/`: KyPost side of the continuous Cloudflare wire contract: pickup credentials, signed routing tables and rotations, the bounded Worker client and local pickup state. See [continuous receiving](CLOUDFLARE_CONTINUOUS_RECEIVING.md#kypost-side).
 - `backend/internal/receipt/`: canonical Ed25519 arrival stamps, receiver-only private keys, and PostgreSQL transaction fences for signer rotation and verification. See [receiving receipts](RECEIVING_SETUP.md#receiving-receipts).

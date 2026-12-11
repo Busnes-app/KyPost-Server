@@ -1,0 +1,11 @@
+# Optional overlay for docker-compose.mx.yml on a cell with hosted feedback enrollment
+# (KYPOST_FEEDBACK_DKIM_SELECTOR set on the replicas). Publishes the dedicated 320 KiB
+# feedback SMTP listener on its own bind address so feedback intake cannot mix with
+# mailbox deliveries or force 25 MiB Maddy RAM buffering.
+# Operator guide: docs/RECEIVING_SETUP.md, "Hosted per-cell feedback".
+services:
+  mx:
+    environment:
+      KYPOST_RECEIVING_FEEDBACK_LISTEN: "0.0.0.0:2526"
+    ports:
+      - "${KYPOST_FEEDBACK_SMTP_BIND:?set the dedicated feedback SMTP publish address}:${KYPOST_FEEDBACK_SMTP_PORT:-25}:2526"

@@ -34,7 +34,7 @@ var tableClass = map[string]map[string]string{
 	"state": {
 		"meta": platform, "backup_audit": platform,
 		"agent_tokens": derived, "scheduled_sends": derived, "send_ledger": derived, "external_cell_send_ledger": platform,
-		"ses_messages": derived, "ses_events": derived, "ses_suppressions": derived, "ses_pauses": derived, "direct_deliveries": derived,
+		"ses_messages": derived, "ses_events": derived, "ses_suppressions": derived, "ses_pauses": derived, "direct_deliveries": derived, "ses_message_aliases": derived,
 		"ses_pending": platform, // unmapped feedback, no account yet; expires within an hour
 		"processed":   derived, "decisions": derived, "notifications": derived, "native_devices": derived,
 		"pull_notifications": derived, "deferrals": derived, "sorter_predictions": derived,
@@ -117,7 +117,7 @@ var fileClass = map[string]string{
 	"relay-identity.key": platform, "scheduled-send.key": platform, "push_relay_key": platform,
 	"apns_relay_key": platform, "notifications-vapid-private.pem": platform, "cloudflare-receiving.json": platform,
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
-	"imap-import.key": platform, "receiving-tls.key": platform, TombstoneKeyFile: platform,
+	"imap-import.key": platform, "receiving-tls.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,
 	"forwarding.json": absent, // operator-provisioned dedicated-install relay and keys
 	"local.key":       absent, "receipt-signer": platform,
 	// The databases, classified table by table above.

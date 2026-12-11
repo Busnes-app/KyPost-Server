@@ -68,7 +68,7 @@ leaves both the domain set and the retired set. `migrate-native` adds keys to a
 direct profile saved before signing existed, keeping its generation. Keys
 rotate only when an administrator rotates them (below).
 
-Every direct message gets one `DKIM-Signature` (`a=rsa-sha256`,
+Every direct message gets a customer `DKIM-Signature` (`a=rsa-sha256`,
 `c=relaxed/relaxed`, `d=` the From domain, no `l=`) over From (oversigned), To,
 Cc, Subject, Date, Message-ID, Reply-To, In-Reply-To, References, MIME-Version,
 Content-Type, Content-Transfer-Encoding and the server-stamped X-KyPost-Delivery-ID when present; never Bcc. The signature
@@ -182,9 +182,10 @@ Before direct SMTP, KyPost commits an opaque 192-bit HMAC-derived delivery ID,
 immutable account/org/mailbox/job/sequence and its one envelope recipient. Each
 recipient gets a different ID, stable across retries. The wire's
 `X-KyPost-Delivery-ID` replaces every sender-supplied copy, including folded copies,
-and is DKIM-signed. When `feedbackDomain` is set, MAIL FROM becomes
-`b+<delivery-id>@<feedbackDomain>`; the visible From and its DKIM domain remain the
-owned sending address. The ID is correlation, **not a report credential**.
+and is DKIM-signed. Hosted enrollment uses the cell's feedback domain for MAIL FROM. Otherwise, a
+configured `feedbackDomain` supplies the domain for `b+<delivery-id>@<feedbackDomain>`.
+The visible From and its DKIM domain remain the owned sending address. Report
+authentication uses the provider's outer DKIM signature and enrollment rules.
 
 Configure `KYPOST_DIRECT_REPORTERS` from verified enrollment evidence, for example
 (this is a placeholder, not Microsoft's or Yahoo's production identity):
@@ -200,15 +201,13 @@ mail from that domain. Use separate rules for each supported recipient domain;
 there are no wildcard domains or inferred Gmail per-recipient complaints.
 Malformed rules refuse startup, and replicas must agree on the setting.
 
-The operator's report collector must retain the original signed RFC 5322 MIME and
-POST those bytes over HTTPS to `/api/feedback/direct`. Configure the bounce-domain
-MX and the Microsoft JMRP/Yahoo CFL destination to that collector. KyPost does not
-provision the collector, a provider subscription or a wildcard receiving mailbox;
-ordinary native reception is not automatically redirected to this API. Retries on
-503 are safe; a 204 acknowledges processing, not a match or inbox delivery.
+An out-of-band collector can still POST original signed RFC 5322 MIME over HTTPS to
+`/api/feedback/direct`. Point the bounce-domain MX and Microsoft JMRP/Yahoo CFL
+destination to that collector when using this path. Retries on 503 are safe. A 204
+acknowledges processing and does not disclose whether an attribution matched.
 
-The endpoint bounds outer headers to 16 KiB and 64 continuation lines before
-MIME or DKIM parsing. The endpoint requires:
+Both SMTP and HTTPS intake cap the complete report at 256 KiB and outer headers
+at 16 KiB and 64 continuation lines before MIME or DKIM parsing. Both require:
 
 - A valid outer DKIM signature from the enrolled signer covering From, Date,
   Content-Type and the complete report body. `Authentication-Results`, envelope
@@ -249,6 +248,49 @@ DKIM signing domain in CFL and verify the same facts. These provider enrollments
 their real signed reports and collector delivery are **unproven by local fixtures**.
 Gmail Postmaster Tools supplies aggregate reputation/authentication monitoring;
 there is no Gmail per-recipient complaint adapter here.
+
+### Hosted per-cell enrollment
+
+1. Use a single region in `KY_CELLS`. KyPost derives the feedback domain from
+   its [existing region code](CELL-RECOVERY.md#region-codes). For example,
+   `eu-central-1` uses `a.fb.krotrimail.com`.
+2. Provision a distinct RSA-2048 PKCS #8 PEM at `SECRET_DIR/feedback-dkim.pem`
+   on each sending replica of that cell, with owner-only access and mode `0600`.
+   Publish the public key at `<selector>._domainkey.<code>.fb.krotrimail.com`.
+   Set `KYPOST_FEEDBACK_DKIM_SELECTOR` to that lowercase DNS label on the sender
+   and the receiving replicas. Fingerprint matching pins the selector and key
+   bytes across sending replicas. Use the offline `accept-replica-config`
+   procedure for changes. For rotation, publish a fresh selector first and keep
+   the prior public key available for mail already sent.
+3. Publish the cell's sending IPs in SPF on its feedback domain. Point that
+   domain's MX records directly to the same cell's dedicated feedback SMTP
+   listener (`docker-compose.mx-feedback.yml`) as described in
+   [Receiving setup](RECEIVING_SETUP.md#hosted-per-cell-feedback).
+   Set exact provider enrollment rules on the receiving replicas and API before
+   enabling report delivery.
+4. Qualify Microsoft JMRP and Yahoo CFL using `fbl@<code>.fb.krotrimail.com`.
+   For Gmail Postmaster Tools, verify the signing domain and use `ALL_DKIM` when
+   reading aggregate metrics. Real JMRP and CFL captures, including JMRP's
+   anticipated header-only format, are still needed to verify provider behavior.
+
+Direct SMTP sends with the customer signature and the platform signature.
+Both cover `X-KyPost-Delivery-ID`, `Feedback-ID` and standard message headers.
+`Feedback-ID` is `<stream>:<code>:kypost:krotri`. The stream is `user` for
+account-authored mail and `system` for server-generated out-of-office replies
+and KyPulse notifications. The header carries no account or organization ID.
+
+Same-cell delivery stamps and signs before the mailbox import and incoming seal.
+With no customer key configured, this local copy carries the platform signature
+alone. Cross-cell mail through direct MX or through the native SMTP relay uses
+a separate signed copy and a frozen delivery ID for each envelope recipient.
+Drain older grouped cross-cell relay jobs before enabling enrollment. A retained
+grouped slot cannot supply one ID per recipient and stays queued while enrollment
+is enabled.
+
+To roll back, unset the selector on the sender and receiving replicas, update the
+replica fingerprint offline, and refresh the MX profile. Keep old DKIM public
+records and redirect outstanding provider reports to an out-of-band collector if
+needed.
 
 ## Acceptance and operations
 

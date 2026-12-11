@@ -55,7 +55,7 @@ var Targets = map[string]Target{
 	"relay-identity.key": TargetKey, "scheduled-send.key": TargetKey, "push_relay_key": TargetKey,
 	"apns_relay_key": TargetKey, "notifications-vapid-private.pem": TargetKey, "cloudflare-receiving.json": TargetKey,
 	"cloudflare-receiving.host.json": TargetKey, "bulk-backup.key": TargetKey, "bulk-backup.repo": TargetKey,
-	"imap-import.key": TargetKey, "receiving-tls.key": TargetKey, TombstoneKeyFile: TargetKey,
+	"imap-import.key": TargetKey, "receiving-tls.key": TargetKey, TombstoneKeyFile: TargetKey, FeedbackDKIMKeyFile: TargetKey,
 	"state.db": TargetDatabase, "mailbox.db": TargetDatabase, "ingress.db": TargetDatabase, "cloudflare.db": TargetDatabase,
 	"native-authority.db": TargetDatabase, File: TargetDatabase, volumes.File: TargetDatabase,
 }

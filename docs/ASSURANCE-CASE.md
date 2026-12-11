@@ -122,15 +122,30 @@ Hosted org list access additionally requires a one-minute, holder-only KyIdentit
 
 **Outbound feedback.** Suppression and pause checks are independent of SES configuration
 (`backend/internal/sendadmit/sendadmit.go`, `api/native_outbound.go`, `app/native_outbound.go`).
-Direct SMTP commits per-recipient job/account/org attribution before network, overwrites
+Direct SMTP commits per-recipient job/account/org attribution before network, replaces
 sender-written delivery IDs and binds any configured source IP without fallback
-(`sso/native_outbound.go`, `mailmsg/direct_feedback.go`, `mailmsg/direct_mx.go`). The DSN/ARF
-endpoint verifies the outer DKIM body and required headers, an enrolled provider-controlled
-mailbox/signer, kind and frozen recipient domain before policy writes (`api/direct_feedback.go`).
-An ID, unsigned report or Authentication-Results header is insufficient. Reports never retry
-uncertain SMTP; live provider enrollment and report collection remain unproven. Tests:
-`TestFeedbackWithoutSES`, `TestDirectFeedbackAuthenticatesReporterAndFrozenTenant`,
-`TestNativeDirectFeedbackAttributionPrecedesWireAndCannotRetryUncertainty`.
+(`sso/native_outbound.go`, `mailmsg/direct_feedback.go`, `mailmsg/direct_mx.go`).
+An enrolled hosted cell also signs the delivery ID and the non-identifying `Feedback-ID`
+before local or cross-cell handoff. The MX renders a dedicated feedback Maddy listener
+(`mx-feedback-smtp.sock`, `max_message_size 320K`, `max_header_size 32K`) separate from
+the 25 MiB mailbox listener — sharing one proxy TCP admission gate and partitioning
+Maddy's concurrency and rate budgets so both listeners combined stay within the single
+qualified host envelope — so a single SMTP transaction cannot mix mailbox and feedback
+recipients and unauthenticated feedback senders cannot force 25 MiB RAM buffering; helper
+and replica checks also reject mixed recipient sets before reading bytes. The feedback
+route accepts reports for only the receiving cell's assigned feedback domain and rejects
+bytes over 256 KiB before verification; it never stores the report in a mailbox
+(`backend/internal/app/receiving_config.go`, `backend/internal/app/receiving_feedback.go`).
+Both SMTP and HTTPS require one valid enrolled provider DKIM signature covering From,
+Date, Content-Type and the whole outer body. A report must match its kind and the frozen
+recipient enrollment before policy changes (`backend/internal/sso/direct_feedback.go`).
+Uncertain SMTP claims remain uncertain after feedback. Live provider enrollment and report
+collection still require verification. Tests include
+`TestDirectFeedbackAuthenticatesReporterAndFrozenTenant`, `TestCrossCellMaddyOutage`,
+`TestCellFeedbackRoutingRefusesForeignAndOversizedReports`,
+`TestMixedMailboxAndFeedbackRecipientsRefusedBeforeBodyRead`,
+`TestDedicatedFeedbackListenerConfig`, and
+`TestNativeLocalDeliveryHostedPaidGateAndRealOrgGate`.
 
 The native receiving edge signs one receipt per exact mailbox copy. Hosted API startup requires a direct database login with read access to public verification keys. Receiving processes hold the seeds and key-state write privileges. PostgreSQL per-key advisory locks serialize revocation with verification transactions. Rotation commits the former key's verification cutoff before private seed removal and records cleanup after syncing the signer directory. Single-container verification uses the public key derived from the existing owner-only local seed and checks the authorized mailbox copy and receipt time window. In RX R3, an enrolled MX gateway supplies the original SMTP peer IP. Revoking the gateway pin stops new assertions from it, and the signed receipt records the assertion's source. See [receipt verification code](../backend/internal/receipt/keys.go) and [receipt custody and operation](RECEIVING_SETUP.md#receiving-receipts).
 

@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS direct_deliveries (
  mailbox_id TEXT NOT NULL, job_id TEXT NOT NULL, sequence INTEGER NOT NULL,
  recipient TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ses_message_aliases (
+ message_id TEXT PRIMARY KEY,
+ canonical_id TEXT NOT NULL REFERENCES ses_messages(message_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ses_message_aliases_canonical ON ses_message_aliases(canonical_id);
 `
 
 var ErrDirectFeedback = errors.New("direct feedback attribution unavailable or changed")
@@ -87,6 +92,60 @@ func (s *Store) DirectDelivery(ctx context.Context, id string) (DirectDelivery, 
 func (s *Store) AcceptDirectDelivery(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `UPDATE ses_messages SET recipients=1 WHERE message_id=? AND EXISTS(SELECT 1 FROM direct_deliveries WHERE message_id=?)`, "direct:"+id, "direct:"+id)
 	return err
+}
+
+// RecordRelayDirectMessage maps an accepted relay message ID onto its already
+// registered direct-delivery row so both relay and direct feedback share one
+// canonical recipient-count row (recipients=1) without double counting.
+func (s *Store) RecordRelayDirectMessage(ctx context.Context, messageID, directID string, now int64) error {
+	if messageID == "" || strings.HasPrefix(messageID, "direct:") || !directfeedback.ValidID(directID) {
+		return ErrDirectFeedback
+	}
+	clock, err := s.SendNow(ctx, time.Unix(now, 0))
+	if err != nil {
+		return err
+	}
+	now = clock.Unix()
+	if err := s.SweepSES(ctx, now); err != nil {
+		return err
+	}
+	canonicalID := "direct:" + directID
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SESMessage.Key(messageID), pgdialect.SESMessage.Key(canonicalID)), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	d, err := directDelivery(ctx, tx, directID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDirectFeedback
+	}
+	if err != nil {
+		return err
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ses_messages WHERE message_id=?)`, messageID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return ErrDirectFeedback
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE ses_messages SET recipients=1 WHERE message_id=?`, canonicalID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO ses_message_aliases(message_id,canonical_id) VALUES(?,?) ON CONFLICT(message_id) DO NOTHING`, messageID, canonicalID); err != nil {
+		return err
+	}
+	var stored string
+	if err := tx.QueryRowContext(ctx, `SELECT canonical_id FROM ses_message_aliases WHERE message_id=?`, messageID).Scan(&stored); err != nil {
+		return err
+	}
+	if stored != canonicalID {
+		return ErrDirectFeedback
+	}
+	if err := drainSESPending(ctx, tx, messageID, canonicalID, d.UserID, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ApplyDirectFeedback requires an authenticated report, not merely a valid ID.

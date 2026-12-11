@@ -42,7 +42,11 @@ trap - EXIT HUP INT TERM
 # The hosted proxy may splice both directions, using up to six descriptors per session.
 # shellcheck disable=SC3045 # the image's /bin/sh is dash, which supports -n
 if [ -n "${KYPOST_RECEIVING_REMOTE:-}" ]; then
-    ulimit -n 1024
+    if [ -n "${KYPOST_RECEIVING_FEEDBACK_LISTEN:-}" ]; then
+        ulimit -n 2048
+    else
+        ulimit -n 1024
+    fi
 else
     ulimit -n 256
 fi
@@ -67,7 +71,11 @@ stop_children() {
 }
 trap stop_children EXIT
 trap 'exit 0' HUP INT TERM
-kypost-server receiving mx-proxy "${KYPOST_RECEIVING_LISTEN:-0.0.0.0:2525}" 9<&- &
+if [ -n "${KYPOST_RECEIVING_FEEDBACK_LISTEN:-}" ]; then
+    kypost-server receiving mx-proxy "${KYPOST_RECEIVING_LISTEN:-0.0.0.0:2525}" --feedback "$KYPOST_RECEIVING_FEEDBACK_LISTEN" 9<&- &
+else
+    kypost-server receiving mx-proxy "${KYPOST_RECEIVING_LISTEN:-0.0.0.0:2525}" 9<&- &
+fi
 proxy=$!
 while :; do
     /proc/self/fd/9 --config "$CONFIG_DIR/receiving.conf" run &

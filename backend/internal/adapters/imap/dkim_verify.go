@@ -57,8 +57,8 @@ func DKIMSignedHeaders(raw []byte, domain string) map[string]string {
 
 // DKIMSignedHeadersWithLookup is DKIMSignedHeaders with the DNS TXT lookup
 // injected, for tests; nil uses DNS.
-func DKIMSignedHeadersWithLookup(raw []byte, domain string, lookupTXT func(string) ([]string, error)) map[string]string {
-	return dkimSignedHeaders(raw, domain, lookupTXT, nil)
+func DKIMSignedHeadersWithLookup(raw []byte, domain string, lookupTXT func(string) ([]string, error), required ...string) map[string]string {
+	return dkimSignedHeaders(raw, domain, lookupTXT, required)
 }
 
 func dkimSignedHeaders(raw []byte, domain string, lookupTXT func(string) ([]string, error), required []string) map[string]string {
