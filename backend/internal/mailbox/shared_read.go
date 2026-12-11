@@ -66,13 +66,14 @@ func (s *Store) RawShared(ctx context.Context, member, folder string, id int64) 
 	}
 	defer func() { _ = tx.Rollback() }()
 	var raw []byte
-	err = tx.QueryRowContext(ctx, `SELECT m.raw FROM shared_reads r JOIN messages m ON m.id=r.message_id
-		WHERE r.member=? AND r.message_id=? AND m.folder=? AND m.raw IS NOT NULL`, member, id, folder).Scan(&raw)
+	var copyID string
+	err = tx.QueryRowContext(ctx, `SELECT m.raw,m.copy_id FROM shared_reads r JOIN messages m ON m.id=r.message_id
+		WHERE r.member=? AND r.message_id=? AND m.folder=? AND m.raw IS NOT NULL`, member, id, folder).Scan(&raw, &copyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	return s.body(ctx, tx, id, raw, s.limits.MessageBytes)
+	return s.body(ctx, tx, id, raw, copyReadLimit(s.limits.MessageBytes, copyID))
 }

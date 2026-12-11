@@ -132,6 +132,8 @@ uncertain SMTP; live provider enrollment and report collection remain unproven. 
 `TestFeedbackWithoutSES`, `TestDirectFeedbackAuthenticatesReporterAndFrozenTenant`,
 `TestNativeDirectFeedbackAttributionPrecedesWireAndCannotRetryUncertainty`.
 
+The native receiving edge signs one receipt per exact mailbox copy. Hosted API credentials can read the public verification keys, while receiving processes hold the seeds and key-state write privileges. PostgreSQL per-key advisory locks serialize revocation with verification transactions. In RX R3, an enrolled MX gateway supplies the original SMTP peer IP. Revoking the gateway pin stops new assertions from it, and the signed receipt records the assertion's source. See [receipt custody and operation](RECEIVING_SETUP.md#receiving-receipts).
+
 ## Secure design principles applied
 
 - **Least privilege.** The runtime user owns `/kypost` and nothing else; `/opt/kypost`, which

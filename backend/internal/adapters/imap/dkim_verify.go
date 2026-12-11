@@ -162,3 +162,26 @@ func DKIMAlignedFrom(raw []byte, lookupTXT func(string) ([]string, error), requi
 	}
 	return addr
 }
+
+// DKIMVerifiedHeader returns the unique header value and the verified domain
+// whose signature covers it and passes allowDomain. The value and domain are
+// empty when the message has no such signature.
+func DKIMVerifiedHeader(raw []byte, name string, allowDomain func(string) bool, lookupTXT func(string) ([]string, error)) (value, domain string) {
+	fields, err := dkimHeaderFields(raw)
+	if err != nil || len(fields[name]) != 1 {
+		return "", ""
+	}
+	verifications, err := dkim.VerifyWithOptions(bytes.NewReader(raw), &dkim.VerifyOptions{
+		LookupTXT: lookupTXT, MaxVerifications: maxDKIMVerifications,
+	})
+	if err != nil {
+		return "", ""
+	}
+	for _, v := range verifications {
+		d := strings.ToLower(strings.TrimSpace(v.Domain))
+		if v.Err == nil && allowDomain(d) && coversHeaders(v.HeaderKeys, fields, []string{name}) {
+			return fields[name][0], d
+		}
+	}
+	return "", ""
+}

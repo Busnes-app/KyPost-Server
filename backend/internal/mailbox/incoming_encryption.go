@@ -172,7 +172,7 @@ func (c *Client) ReplaceIncoming(ctx context.Context, source imapadapter.Incomin
 	}
 	defer c.store.release(ctx, pending)
 	var replacement int64
-	if err = tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels) SELECT 'INBOX',?,?,?,?,?,?,?,at_utc,seen,starred,draft,labels FROM messages WHERE id=? RETURNING id`, stored, hashIncoming(encrypted), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), source.UID).Scan(&replacement); err != nil {
+	if err = tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,copy_id) SELECT 'INBOX',?,?,?,?,?,?,?,at_utc,seen,starred,draft,labels,copy_id FROM messages WHERE id=? RETURNING id`, stored, hashIncoming(encrypted), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), source.UID).Scan(&replacement); err != nil {
 		return 0, err
 	}
 	id = int(replacement)

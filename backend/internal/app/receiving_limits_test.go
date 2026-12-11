@@ -191,14 +191,14 @@ func TestNativeReceivingQuotaCountsHeldMail(t *testing.T) {
 	}
 }
 
-// A message permanent storage would refuse (a header field over the 64 KiB
-// metadata limit, which Maddy's 128 KiB header limit admits) is refused at
+// A message permanent storage would refuse (a header field over the 128 KiB
+// metadata limit, which a caller bypassing Maddy can submit) is refused at
 // DATA with exit 11 (554 5.6.0), and one already accepted by an older build
 // is quarantined on import instead of retrying forever in the shared buffer.
 func TestNativeReceivingRefusesUnimportableMessage(t *testing.T) {
 	r, _ := receivingFixture(t)
 	ctx := context.Background()
-	raw := []byte("From: a@outside.test\r\nSubject: " + strings.Repeat("x", 70<<10) + "\r\n\r\nbody\r\n")
+	raw := []byte("From: a@outside.test\r\nSubject: " + strings.Repeat("x", 129<<10) + "\r\n\r\nbody\r\n")
 	if err := r.bind(ctx, "huge-subject", "", "one@example.test"); err != nil {
 		t.Fatal(err)
 	}

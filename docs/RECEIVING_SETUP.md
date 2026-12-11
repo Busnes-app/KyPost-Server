@@ -599,6 +599,35 @@ hosted build on the replicas; public release images refuse multi mode:
   Run two MX hosts per cell, at equal MX preference
   ([per-cell design](superpowers/specs/2026-11-28-receiving-worker-cells-design.md)).
 
+### Receiving receipts
+
+Native receiving removes inbound `X-KyPost-Receipt` headers and their folded lines, then prepares one signed receipt for each bound mailbox. A receipt records the frozen recipient and address generation, authenticated sender and available DKIM/SPF evidence, the pre-stamp MIME digest and length, and a fresh nonce. Multiple aliases delivered to one mailbox share the copy and use the first frozen address in stored order. For SMTP, the IP comes from local Maddy or the enrolled MX gateway. Cloudflare pickup supplies no SMTP IP. A source cell and delivery ID require a valid DKIM signature covering the unique delivery-ID header from a configured cell's feedback domain.
+
+Single-container receiving keeps its seed under `STATE_DIR/receiving/receipt-signer`. Hosted receiving uses the `0700` `kypost_receipt_signer` volume, mounted at `/kypost/receipt-signer` by the two unprivileged receiving containers. The API, scanners and MX hosts have no mount or signer credential. Keep the hosted signer volume outside application backup collection to preserve retirement of deleted private material.
+
+For the hosted Compose profile, configure `KY_CELLS` with the receiving cell's region. Set `KYPOST_DATABASE_URL` to the ordinary application role and `KYPOST_RECEIPT_SIGNER_DATABASE_URL` to the signer role in the protected Compose environment. Start the database with `docker compose up -d --wait postgres` using the hosted Compose file chain. The following SQL assumes the Compose database name `kypost`. Run it as the PostgreSQL administrator and set both passwords with `psql`'s `\password` command.
+
+```sql
+CREATE ROLE kypost_app LOGIN NOSUPERUSER NOCREATEROLE;
+CREATE ROLE kypost_receipt_signer LOGIN NOSUPERUSER NOCREATEROLE;
+GRANT CONNECT, CREATE ON DATABASE kypost TO kypost_app, kypost_receipt_signer;
+```
+
+On an existing cell, transfer ownership of the application catalog and stores to the ordinary role before changing its credentials. Leave the database administrator and the receipt schema with their separate roles.
+
+Initialize the protected schema and publish the first key from a one-shot receiving container.
+
+```sh
+docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server receiving-a \
+  receiving receipt-keys init --confirm kypost_app
+docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server receiving-a \
+  receiving receipt-keys rotate --confirm
+```
+
+The API checks the grants at startup. Receiving requires an active key whose seed matches the database's public key. To rotate later, run the same `rotate --confirm` command. The receiving processes acknowledge the target at most every 10 seconds during normal operation. An offline instance's lease expires after 45 seconds. Maintenance deletes the former seed once all live instances acknowledge and retains the public key for 30 days and 5 minutes from that transition.
+
+To invalidate a key, run `receiving receipt-keys revoke --confirm <kid>` from the same receiving container. Revocation waits for existing verification transactions and takes effect at commit. Revoking the current signing key suspends new receipt signing until an operator activates another key. Repeat an interrupted rotation to resume a published candidate.
+
 ### Hosted MX sizing
 
 Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**

@@ -121,6 +121,8 @@ Default section order:
 
 - **PGP lifecycle changes** (historical keys, retirement, revocation, alias UIDs or device keyring delivery) must read [docs/PGP_KEY_LIFECYCLE.md](docs/PGP_KEY_LIFECYCLE.md). It tracks additive P4 conversion and the remaining proposed lifecycle operations; the shipped wire contract remains `docs/E2E_PGP.md`.
 
+- **Hosted receipt custody** mounts `kypost_receipt_signer` only in receiving containers. The API uses the ordinary database role with read access to public keys. Keep the [receiving runbook](docs/RECEIVING_SETUP.md#receiving-receipts), hosted overlay and Compose custody check in step.
+
 - **`docs/STRONG-CRYPTO.md` is the key-strength claim.** Each row names the code that enforces it; a change to a key default, minimum or TLS client updates the row in the same change set. `docker-compose.strong-crypto.yml` sets only `GODEBUG=fips140=on`, which `scripts/check-strong-crypto-compose.py` enforces in ci-scripts.
 
 - **`CONTRIBUTING.md` is the contribution contract.** It states the user contract (secure by default, every convenience-for-security trade-off signposted where the user reads it), the mandatory AI-attribution rules, and the two merge gates: all CI jobs green, plus an adversarial review pass whose surviving findings go in the PR description. A change to what CI enforces, to the rejection criteria, or to the review skills used belongs in that file in the same change set. **Its PR checklist covers only what a human must attest to.** CI is enforced server-side and blocks the merge on its own, so it carries no checkbox — a box you tick for a machine that has already decided teaches contributors that ticking boxes is the point. Do not add one back; the gate is not missing because the checklist is silent about it.

@@ -178,6 +178,7 @@ RUN chmod +x /opt/kypost/scripts/*.sh
 
 ENV CONFIG_DIR=/kypost/config
 # SecretsUsedInArgOrEnv false positive: SECRET_DIR is a directory path, never a credential.
+# BuildKit flags this name. The value is the fixed directory path for the private mount.
 ENV SECRET_DIR=/kypost/private
 ENV LOG_DIR=/kypost/logs
 ENV STATE_DIR=/kypost/state
@@ -201,9 +202,9 @@ ENV OLLAMA_MODELS=/kypost/ollama-models
 # reader added has no reason to expect that. docker-compose.yml still passes
 # the variable through when the operator actually supplies one.
 
-RUN mkdir -p /kypost/config /kypost/private /kypost/logs /kypost/state \
+RUN mkdir -p /kypost/config /kypost/private /kypost/logs /kypost/state /kypost/receipt-signer \
 	&& mkdir -p /kypost/ollama-models \
-	&& chmod 0700 /kypost/config /kypost/private /kypost/state \
+	&& chmod 0700 /kypost/config /kypost/private /kypost/state /kypost/receipt-signer \
 	# Only the DATA directories. /opt/kypost holds entrypoint.sh — which Docker
 	# re-executes AS ROOT on every restart, from the container's writable layer —
 	# and the frontend assets the API serves with a one-year immutable cache.
