@@ -209,15 +209,23 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
 Because a shared mailbox stores one encrypted copy owned by `receipt_owner_account_id` and readable by up to
 20 same-org members (`mailbox_members`):
 
-- **Preserve read-only shared-mailbox permissions:** Because `mailbox_members` grants **read-only** access on
-  `origin/main` (`shared-mailbox-fanout-design.md`), all spam-report endpoints (`POST /api/mail/spam-reports`,
-  `POST /api/mail/spam-reports/destination`, `POST /api/mail/spam-reports/state`, and **Not Spam**
-  cancellation) MUST authorize the authenticated caller (`actor_account_id`) by requiring **either**
-  `actor_account_id == receipt.receipt_owner_account_id` (mailbox ownership) **or** a separately administered
-  explicit write/report capability on `receipt.mailbox_id` (same org, checked live at request time). Ordinary
-  read-only `mailbox_members` membership **never** suffices: read-only members receive `403` with **zero**
-  folder move, intent, RDAP lookup, complaint, ARF, evidence, or sample mutation, and Mark as Spam / Not Spam
-  actions are hidden in the UI for read-only viewers.
+- **Preserve read-only shared-mailbox permissions (while preserving withdrawal of one's own prior report):**
+  Because `mailbox_members` grants **read-only** access on `origin/main` (`shared-mailbox-fanout-design.md`),
+  report creation (`POST /api/mail/spam-reports`), destination preflight (`POST
+  /api/mail/spam-reports/destination`), and pre-intent cancellation (Case A, when no intent exists yet) MUST
+  authorize the authenticated caller (`actor_account_id`) by requiring **either** `actor_account_id ==
+  receipt.receipt_owner_account_id` (mailbox ownership) **or** a separately administered explicit write/report
+  capability on `receipt.mailbox_id` (same org, checked live at request time). Ordinary read-only
+  `mailbox_members` membership **never** suffices to create reports, preflight destinations, or write
+  pre-intent fences: read-only members without an existing intent receive `403` across all endpoints
+  (including `POST /api/mail/spam-reports/state`) with **zero** folder move, intent, RDAP lookup, complaint,
+  ARF, evidence, or sample mutation, and Mark as Spam is hidden in the UI for read-only viewers. **Exception
+  for self-withdrawal after capability revocation:** if an authenticated `actor_account_id` already owns an
+  existing `spam_report_intents` row whose immutable `(mailbox_id, message_id)` matches `messageRef`, Case B
+  **Not Spam** withdrawal (and reading that own intent via `POST /api/mail/spam-reports/state` with
+  `next_expected_generation: null`) remains permitted even after their write/report capability is revoked —
+  removing only that actor's own intent, `rate_limited` ARF, evidence contribution, sample contribution, and
+  active message-junk link without moving the shared mailbox folder (`undo_move_folder = false`).
 - All actor-scoped state — report intent idempotency `(cell_id, actor_account_id, nonce)`, consent flags,
   daily report limits (50/day), outside-ARF budgets (10/day), and cancellation authority — is keyed by
   **`actor_account_id`**, NEVER `receipt_owner_account_id`.
@@ -730,11 +738,15 @@ effects run outside that transaction, with explicit durable input/fence contract
           member's intents; then run a generation-fenced CAS `UPDATE spam_report_cancel_fences SET
           undo_move_state = 'done' WHERE cell_id = $1 AND actor_account_id = $2 AND nonce = $3 AND
           fenced_generation = $4 AND undo_move_state = 'pending'`.
-        - **Case B — Intent row exists:** Verify caller authorization on `messageRef.mailbox_id` and that the
-          intent matches `(actor_account_id, mailbox_id, message_id)` (allowing cancellation of the actor's
-          own existing intent even after key retirement or receipt expiry). If `intent_status = 'active'`,
-          read the intent's opaque parent references (`domain`, `junk_sender_id`, `evidence_id`, `sample_id`)
-          inside this transaction and lock:
+        - **Case B — Intent row exists:** Verify that the authenticated caller owns the existing intent
+          (`actor_account_id`) AND that its immutable `(mailbox_id, message_id)` matches `messageRef`
+          (allowing self-withdrawal of the actor's own existing intent even after write/report capability
+          revocation, key retirement, or receipt expiry). Record `undo_move_folder = true` if the caller
+          currently holds mailbox ownership or active write/report capability on `messageRef.mailbox_id`, and
+          `undo_move_folder = false` if their write/report capability was revoked (so revoked actors withdraw
+          their consent/evidence/sample/link without regaining shared-folder move authority). If
+          `intent_status = 'active'`, read the intent's opaque parent references (`domain`, `junk_sender_id`,
+          `evidence_id`, `sample_id`) inside this transaction and lock:
           - `domain_review_state(cell_id, domain) FOR UPDATE`, then the parent `domain_report_evidence` row
             (`evidence_id`) `FOR UPDATE` and the parent `review_samples` row (`sample_id`) `FOR UPDATE`
             (serializing teardown against concurrent final cancellations and concurrent same-message
@@ -745,29 +757,30 @@ effects run outside that transaction, with explicit durable input/fence contract
           reactivation's cache-miss RDAP/ASN lookup, or retrying a pending reversal), lock only the caller's
           own `spam_report_intents` row `FOR UPDATE` (its parent links were already deleted on prior
           cancellation), increment `intent_generation = intent_generation + 1` (fencing any in-flight
-          reactivation carrying the previous `expected_generation`!), keep `undo_move_state = 'pending'`,
-          commit, and run step 3 idempotently.
+          reactivation carrying the previous `expected_generation`!), keep `undo_move_state = 'pending'`
+          (preserving `undo_move_folder`), commit, and run step 3 idempotently.
    2. Under those locks (Case B, `active → canceled`): set `intent_status = 'canceled'`, increment
       `intent_generation = intent_generation + 1` (preserving `last_active_generation`), set `undo_move_state
-      = 'pending'`, flip `arf_state` from `rate_limited` to `canceled` (leaving `in_flight`, `sent`,
-      `not_sent`, `unknown`, and `krotri_state = 'in_flight'` untouched); delete this `intent_id`'s
-      `junk_senders` link and delete the locked `junk_senders` parent row if zero links remain; delete this
-      `intent_id`'s `domain_report_evidence_contributors` row and delete the locked `domain_report_evidence`
-      parent row if zero contributors remain; delete this `intent_id`'s `review_sample_contributors` row and
-      delete the locked `review_samples` parent row **if and only if zero contributors remain**; and clear
-      `junk_sender_id`, `evidence_id`, and `sample_id` to `NULL` so any future deliberate reactivation
-      attaches fresh parent rows cleanly. Other shared-mailbox members' intents, samples, and evidence links
-      remain intact.
+      = 'pending'` and `undo_move_folder` (per step 1), flip `arf_state` from `rate_limited` to `canceled`
+      (leaving `in_flight`, `sent`, `not_sent`, `unknown`, and `krotri_state = 'in_flight'` untouched); delete
+      this `intent_id`'s `junk_senders` link and delete the locked `junk_senders` parent row if zero links
+      remain; delete this `intent_id`'s `domain_report_evidence_contributors` row and delete the locked
+      `domain_report_evidence` parent row if zero contributors remain; delete this `intent_id`'s
+      `review_sample_contributors` row and delete the locked `review_samples` parent row **if and only if zero
+      contributors remain**; and clear `junk_sender_id`, `evidence_id`, and `sample_id` to `NULL` so any
+      future deliberate reactivation attaches fresh parent rows cleanly. Other shared-mailbox members'
+      intents, samples, and evidence links remain intact.
    3. Immediately run the idempotent mailbox reversal under the mailbox write lock: upsert the mailbox store's
       monotonic `cancel_fence_generation(mailbox_id, message_id, actor_account_id, nonce) = GREATEST(existing,
       intent_generation)` (fencing any paused 50/day overflow move carrying an older `expected_generation`),
       upsert this canceled active generation's `(mailbox_id, message_id, intent_id, last_active_generation)`
       cancellation tombstone, remove this active generation's `(mailbox_id, message_id, intent_id,
-      last_active_generation)` message-junk link, and move the message back to Inbox **if and only if** zero
-      other active message-junk links remain on `(mailbox_id, message_id)` (a separate explicit "Move to
-      Inbox" folder action moves the shared message without canceling any other member's report intent). Then
-      run a generation-fenced CAS `UPDATE spam_report_intents SET undo_move_state = 'done' WHERE intent_id =
-      $1 AND intent_generation = $2 AND undo_move_state = 'pending'` in PostgreSQL.
+      last_active_generation)` message-junk link, and move the message back to Inbox **if and only if
+      `undo_move_folder = true` AND** zero other active message-junk links remain on `(mailbox_id,
+      message_id)` (a separate explicit "Move to Inbox" folder action moves the shared message without
+      canceling any other member's report intent). Then run a generation-fenced CAS `UPDATE
+      spam_report_intents SET undo_move_state = 'done' WHERE intent_id = $1 AND intent_generation = $2 AND
+      undo_move_state = 'pending'` in PostgreSQL.
    4. A client retry of **Not Spam** when `intent_status = 'canceled'` and `undo_move_state = 'pending'`
       re-runs step 3 idempotently until `undo_move_state = 'done'`.
    5. Already-`in_flight`/`sent`/`unknown` external ARFs, already-`in_flight`/`submitted`/`unknown` Spamhaus
@@ -1237,12 +1250,17 @@ None of these can be done by agents.
     report cleanly via the ≤16 KiB JSON API.
   - `ip_source` records `mx_asserted`, `local_observed`, or `none`; `none` disables outside ARF reporting.
 - **Shared mailboxes, Mark as Spam, atomic commit & crash reconciliation.**
-  - Shared-mailbox permission boundary: an ordinary read-only `mailbox_members` member presenting a valid
-    receipt receives `403` across all spam-report endpoints (`POST /api/mail/spam-reports`, `/destination`,
-    `/state`, and **Not Spam**) with zero folder move, intent, RDAP lookup, complaint, ARF, evidence, or
-    sample mutation, while the mailbox owner (and any member explicitly granted a separately administered
-    write/report capability) succeeds; non-members are refused; `junkFuture: true` on a shared mailbox is
-    hidden in UI and refused with `400 shared_mailbox_junk_future_unsupported`.
+  - Shared-mailbox permission boundary & post-revocation withdrawal: an ordinary read-only `mailbox_members`
+    member without an existing intent presenting a valid receipt receives `403` across all spam-report
+    endpoints (`POST /api/mail/spam-reports`, `/destination`, `/state`, and pre-intent Case A **Not Spam**)
+    with zero folder move, intent, RDAP lookup, complaint, ARF, evidence, or sample mutation, while the
+    mailbox owner (and any member explicitly granted a separately administered write/report capability)
+    succeeds; granting report capability, creating an opted-in intent with evidence and sample, revoking the
+    capability, and then submitting Case B **Not Spam** withdraws only that actor's own intent, `rate_limited`
+    ARF, evidence contribution, sample contribution, and active message-junk link without moving the shared
+    mailbox folder (and still refuses new reports or reactivation with `403`); non-members are refused;
+    `junkFuture: true` on a shared mailbox is hidden in UI and refused with `400
+    shared_mailbox_junk_future_unsupported`.
   - Two report-authorized actors on one shared mailbox (e.g., owner and a write/report-capable member)
     reporting the same message get independent intents `(cell_id, actor_account_id, nonce)`, independent
     consent/budgets, shared contributor rows on `domain_report_evidence` and `review_samples`, and Actor A's
