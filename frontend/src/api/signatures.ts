@@ -1,4 +1,5 @@
 import { getJSON, putJSON } from "./client";
+import { confirmedAccount, type AccountConfirm } from "./stepup";
 
 /** Mirrors backend config.Signature. `text` is plain text, never markup. */
 export type Signature = { id: string; name: string; text: string };
@@ -22,6 +23,7 @@ export function getSignatures(): Promise<SignatureSettings> {
   return getJSON<SignatureSettings>("/api/mail/signatures");
 }
 
-export function putSignatures(settings: SignatureSettings): Promise<SignatureSettings> {
-  return putJSON<SignatureSettings>("/api/mail/signatures", settings);
+/** Signatures go out in the user's name, so the server re-proves the caller. */
+export function putSignatures(settings: SignatureSettings, confirm: AccountConfirm): Promise<SignatureSettings> {
+  return confirmedAccount(confirm, settings, (b, h) => putJSON<SignatureSettings>("/api/mail/signatures", b, h), "Change your email signatures.");
 }

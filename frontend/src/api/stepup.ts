@@ -1,5 +1,6 @@
 import { deleteJSON, getJSON, HttpError, postJSON } from "./client";
 import { ACCOUNT_NAME } from "../brand";
+import { credentialFields, deriveCredential } from "./auth";
 
 /**
  * Action-bound re-authentication for sessions signed in through KySignOn.
@@ -12,6 +13,15 @@ import { ACCOUNT_NAME } from "../brand";
  */
 
 export const STEP_UP_HEADER = "X-Kypost-Step-Up";
+
+/** The caller's own step-up: their account password, unused for a KySignOn session. */
+export type AccountConfirm = { ssoSession: boolean; accountPassword: string };
+
+/** Sends body with the caller's credential, or through a KySignOn confirmation bound to the identical request. */
+export async function confirmedAccount<T>(confirm: AccountConfirm | undefined, body: object, send: (body: object, headers: Record<string, string>) => Promise<T>, purpose?: string): Promise<T> {
+  const signed = { ...body, ...(confirm && !confirm.ssoSession ? credentialFields(await deriveCredential("", confirm.accountPassword)) : {}) };
+  return withSSOStepUp((headers) => send(signed, headers), purpose);
+}
 
 /** The challenge a refusal carries, or null when the refusal is something else. */
 export function stepUpChallenge(error: unknown): string | null {

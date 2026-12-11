@@ -43,7 +43,7 @@ func TestOutOfOfficeSyncsKyCalendar(t *testing.T) {
 	f.srv.SetKyCalendar(kycalendar.New(base, kycalSecret, cal.Client().Transport))
 	put := func(body string) outOfOfficeView {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(confirmedOOO(t, f.srv, f.userID, []byte(body))))
 		authRequestAs(f.srv, req, f.userID)
 		rec := httptest.NewRecorder()
 		f.srv.routes().ServeHTTP(rec, req)
@@ -118,7 +118,7 @@ func TestOutOfOfficeRemoteCommentRevoked(t *testing.T) {
 	remote := "Away, back Monday; ask Sam, please.\nThanks"
 	body, _ := json.Marshal(map[string]any{"enabled": true, "start": "2026-12-01T05:00:00Z", "end": "2026-12-05T05:00:00Z", "localMessage": "Away",
 		"remote": "on", "remoteMessage": remote, "calendarAway": true, "calendarTentative": true})
-	req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(confirmedOOO(t, f.srv, f.userID, body)))
 	authRequestAs(f.srv, req, f.userID)
 	rec := httptest.NewRecorder()
 	f.srv.routes().ServeHTTP(rec, req)
@@ -178,7 +178,7 @@ func TestOutOfOfficeRemoteCommentChangedWhileKyCalendarDown(t *testing.T) {
 		t.Helper()
 		body, _ := json.Marshal(map[string]any{"enabled": true, "start": "2026-12-01T05:00:00Z", "end": "2026-12-05T05:00:00Z", "localMessage": "Away",
 			"remote": remote, "remoteMessage": text, "calendarAway": true, "calendarTentative": true})
-		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(confirmedOOO(t, f.srv, f.userID, body)))
 		authRequestAs(f.srv, req, f.userID)
 		rec := httptest.NewRecorder()
 		f.srv.routes().ServeHTTP(rec, req)
@@ -241,7 +241,7 @@ func TestOutOfOfficeRemoteCommentReorderedAnswers(t *testing.T) {
 	put := func(remote, text string) string {
 		body, _ := json.Marshal(map[string]any{"enabled": true, "start": "2026-12-01T05:00:00Z", "end": "2026-12-05T05:00:00Z", "localMessage": "Away",
 			"remote": remote, "remoteMessage": text, "calendarAway": true, "calendarTentative": true})
-		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(confirmedOOO(t, f.srv, f.userID, body)))
 		authRequestAs(f.srv, req, f.userID)
 		rec := httptest.NewRecorder()
 		f.srv.routes().ServeHTTP(rec, req)
@@ -294,7 +294,7 @@ func TestOutOfOfficeRemoteCommentReplyOff(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		body, _ := json.Marshal(map[string]any{"enabled": enabled, "start": start, "end": end, "localMessage": "Away",
 			"remote": "on", "remoteMessage": "Outside text", "calendarAway": true, "calendarTentative": true})
-		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPut, "/api/mail/out-of-office", bytes.NewReader(confirmedOOO(t, f.srv, f.userID, body)))
 		authRequestAs(f.srv, req, f.userID)
 		rec := httptest.NewRecorder()
 		f.srv.routes().ServeHTTP(rec, req)

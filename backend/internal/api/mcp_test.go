@@ -879,7 +879,7 @@ func TestAgentSkillMatchesTheTools(t *testing.T) {
 			t.Errorf("skill names %s, which is not a tool", m[1])
 		}
 	}
-	for _, msg := range []string{msgReadOnly, msgNoMessage, msgRefusedTarget, msgUnknownLabel, msgClientCustody, msgMailNotSetUp, msgMailUnavailable, msgSlowDown, msgRemoteOOO} {
+	for _, msg := range []string{msgReadOnly, msgNoMessage, msgRefusedTarget, msgUnknownLabel, msgClientCustody, msgMailNotSetUp, msgMailUnavailable, msgSlowDown, msgOOOConfirm} {
 		if !strings.Contains(skill, msg) {
 			t.Errorf("skill error table lacks %q", msg)
 		}
@@ -1430,38 +1430,115 @@ func TestMCPApplyLabelWritesTheRequestedLabel(t *testing.T) {
 	}
 }
 
-// An agent sets the reply for the organisation but never the one to outside
-// senders, and cannot turn the reply on while that one is set.
+// An agent can only turn the user's out-of-office reply off (with every other
+// field unchanged); enabling it or changing dates, time zone, text or remote
+// settings is refused.
 func TestMCPOutOfOffice(t *testing.T) {
 	w := newMCPWorld(t)
 	_, tok := seedAgentToken(t, w.srv, w.user.ID, state.AgentScopeOrganize, time.Now())
 	cs := agent(t, w.srv, tok, nil)
-	var got oooAgentView
-	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true, "local_message": "Away until Monday.", "end": "2099-01-01T00:00:00Z"}, &got); msg != "" || !got.Enabled || got.LocalMessage != "Away until Monday." || got.Remote != config.RemoteOff {
-		t.Fatalf("set: %q %+v", msg, got)
+
+	// Fresh user (empty message): enabling is still refused with the confirmation message.
+	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true}, nil); msg != msgOOOConfirm {
+		t.Errorf("enable on fresh user: got %q, want %q", msg, msgOOOConfirm)
 	}
-	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true, "local_message": strings.Repeat("x", config.MaxOutOfOfficeRunes+1)}, nil); msg == "" {
-		t.Error("oversize text accepted")
+
+	seed := config.OutOfOffice{
+		Enabled:      false,
+		Start:        "2026-12-20T00:00:00Z",
+		End:          "2026-12-30T00:00:00Z",
+		TimeZone:     "Europe/Berlin",
+		LocalMessage: "Away until Monday.",
+		Remote:       config.RemoteOff,
 	}
-	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true, "remote": "on"}, nil); msg == "" {
-		t.Error("an unknown remote field was accepted")
-	}
-	if _, err := w.srv.saveOutOfOffice(w.user.ID, func(o config.OutOfOffice) (config.OutOfOffice, error) {
-		o.Enabled, o.Remote, o.RemoteMessage = false, config.RemoteContacts, "Away."
-		return o, nil
+	if _, err := w.srv.saveOOO(w.user.ID, false, func(config.OutOfOffice) (config.OutOfOffice, error) {
+		return seed, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": true}, nil); msg != msgRemoteOOO {
-		t.Errorf("enable with remote set: %q", msg)
+	if err := config.UpdateUserSettings(w.srv.userSettingsPath(w.user.ID), func(st *config.UserSettings) error {
+		st.PendingNotices = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
+
+	// Enabling or changing any field while off is refused, saves nothing and queues no notice.
+	for name, args := range map[string]map[string]any{
+		"enable":             {"enabled": true},
+		"enable with dates":  {"enabled": true, "local_message": "Away until Monday.", "end": "2099-01-01T00:00:00Z"},
+		"change start":       {"enabled": false, "start": "2026-12-21T00:00:00Z"},
+		"clear start":        {"enabled": false, "start": ""},
+		"change end":         {"enabled": false, "end": "2099-01-01T00:00:00Z"},
+		"change time zone":   {"enabled": false, "time_zone": "Asia/Tokyo"},
+		"change local text":  {"enabled": false, "local_message": "Phish https://example.net"},
+		"enable with new tz": {"enabled": true, "time_zone": "America/New_York"},
+	} {
+		if msg := callTool(t, cs, "set_out_of_office", args, nil); msg != msgOOOConfirm {
+			t.Errorf("%s: got %q, want %q", name, msg, msgOOOConfirm)
+		}
+	}
+	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": false, "remote": "on"}, nil); msg == "" {
+		t.Error("an unknown remote field was accepted")
+	}
+	if o, _ := w.srv.loadOutOfOffice(w.user.ID); o.Enabled || o.Start != seed.Start || o.End != seed.End || o.TimeZone != seed.TimeZone || o.LocalMessage != seed.LocalMessage {
+		t.Fatalf("refused MCP calls mutated settings: %+v", o)
+	}
+	if q := queued(t, w.srv, w.user.ID); len(q) != 0 {
+		t.Fatalf("refused MCP calls queued notices: %q", q)
+	}
+
+	// While enabled (including with remote replies configured), every change other
+	// than a plain turn-off is refused, and turning off still works and queues a notice.
+	live := seed
+	live.Enabled, live.Remote, live.RemoteMessage = true, config.RemoteContacts, "Away."
+	if _, err := w.srv.saveOOO(w.user.ID, false, func(config.OutOfOffice) (config.OutOfOffice, error) {
+		return live, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.UpdateUserSettings(w.srv.userSettingsPath(w.user.ID), func(st *config.UserSettings) error {
+		st.PendingNotices = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string]map[string]any{
+		"keep enabled":       {"enabled": true},
+		"turn off + start":   {"enabled": false, "start": "2026-12-21T00:00:00Z"},
+		"turn off + end":     {"enabled": false, "end": "2026-12-29T00:00:00Z"},
+		"turn off + tz":      {"enabled": false, "time_zone": "Asia/Tokyo"},
+		"turn off + message": {"enabled": false, "local_message": "Other"},
+	} {
+		if msg := callTool(t, cs, "set_out_of_office", args, nil); msg != msgOOOConfirm {
+			t.Errorf("%s while live: got %q, want %q", name, msg, msgOOOConfirm)
+		}
+	}
+	if o, _ := w.srv.loadOutOfOffice(w.user.ID); !o.Enabled || o.Start != live.Start || o.End != live.End || o.TimeZone != live.TimeZone || o.LocalMessage != live.LocalMessage {
+		t.Fatalf("refused live MCP calls mutated settings: %+v", o)
+	}
+	if q := queued(t, w.srv, w.user.ID); len(q) != 0 {
+		t.Fatalf("refused live MCP calls queued notices: %q", q)
+	}
+
+	var got oooAgentView
 	if msg := callTool(t, cs, "set_out_of_office", map[string]any{"enabled": false}, &got); msg != "" || got.Enabled {
-		t.Errorf("turn off: %q %+v", msg, got)
+		t.Fatalf("turn off: %q %+v", msg, got)
 	}
 	o, _ := w.srv.loadOutOfOffice(w.user.ID)
-	if o.Remote != config.RemoteContacts || o.RemoteMessage != "Away." {
-		t.Errorf("agent changed the remote reply: %+v", o)
+	if o.Enabled || o.Start != live.Start || o.End != live.End || o.TimeZone != live.TimeZone || o.LocalMessage != live.LocalMessage || o.Remote != config.RemoteContacts || o.RemoteMessage != "Away." {
+		t.Fatalf("turn off altered other fields: %+v", o)
 	}
+	if q := queued(t, w.srv, w.user.ID); len(q) != 1 || q[0] != "out-of-office reply" {
+		t.Fatalf("turn off queued = %q, want one out-of-office reply notice", q)
+	}
+	// Repeating turn-off with exact unchanged fields stays allowed and idempotent.
+	if msg := callTool(t, cs, "set_out_of_office", map[string]any{
+		"enabled": false, "start": live.Start, "end": live.End, "time_zone": live.TimeZone, "local_message": live.LocalMessage,
+	}, &got); msg != "" || got.Enabled {
+		t.Fatalf("idempotent turn off with unchanged fields: %q %+v", msg, got)
+	}
+
 	_, ro := seedAgentToken(t, w.srv, w.user.ID, state.AgentScopeRead, time.Now())
 	if msg := callTool(t, agent(t, w.srv, ro, nil), "set_out_of_office", map[string]any{"enabled": false}, nil); msg != msgReadOnly {
 		t.Errorf("read token: %q", msg)

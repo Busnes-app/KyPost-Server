@@ -915,6 +915,9 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	if mailboxID == "" && uc.kycalSub != "" {
 		p.processDeferred(ctx, uc)
 	}
+	if mailboxID == "" {
+		p.deliverSettingNotices(ctx, uc)
+	}
 	p.recordFiledVerdicts(ctx, uc)
 	checkpointHeld := p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
 
