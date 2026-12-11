@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,7 +14,11 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -807,5 +813,328 @@ func TestHostedCardDAVPasswordCeilingAndBackfill(t *testing.T) {
 	singleSrv.routes().ServeHTTP(sDavW, sDav)
 	if sDavW.Code == http.StatusUnauthorized {
 		t.Fatalf("single-tenant 120d CardDAV password rejected: %d", sDavW.Code)
+	}
+}
+
+func TestHostedLegacySessionCeiling(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+
+	seedLegacySession := func(token string, sess Session) *http.Cookie {
+		t.Helper()
+		if srv.shared != nil {
+			_ = srv.dropSession(context.Background(), token)
+			if err := srv.putSharedSession(context.Background(), token, sess); err != nil {
+				t.Fatalf("putSharedSession(%s): %v", token, err)
+			}
+		} else {
+			srv.sessMu.Lock()
+			srv.sessions[token] = sess
+			srv.sessMu.Unlock()
+		}
+		return &http.Cookie{Name: "kypost_session", Value: token}
+	}
+
+	now := time.Now()
+	baseSSO := sso.SessionIdentity{Issuer: idp.URL(), ClientID: srv.ssoStore.Load().ClientID, Subject: "alice", SessionID: "sid-legacy", IssuedAt: now.Add(-15 * time.Hour)}
+	epoch, err := srv.currentSSOEpoch(context.Background())
+	if err != nil {
+		t.Fatalf("currentSSOEpoch: %v", err)
+	}
+
+	// 1) Pre-upgrade hosted session idle for 9h (retaining old 24h idle ExpiresAt = IssuedAt+24h = now+15h) must be rejected.
+	cIdle9h := seedLegacySession("legacy-idle-9h", Session{
+		UserID: u.ID, IssuedAt: now.Add(-9 * time.Hour), ExpiresAt: now.Add(15 * time.Hour),
+		CSRFToken: "csrf-1", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO,
+	})
+	if sessionAlive(srv, cIdle9h) {
+		t.Fatal("retained hosted session with 24h idle deadline was still accepted after 9 inactive hours")
+	}
+	if _, ok, _ := srv.lookupSession(context.Background(), cIdle9h.Value); ok {
+		t.Fatal("expired retained hosted session was not dropped")
+	}
+
+	// 2) Pre-upgrade hosted session minted 15h ago, last active 9h ago (ExpiresAt = now+15h) must be rejected.
+	cSlid9h := seedLegacySession("legacy-slid-9h", Session{
+		UserID: u.ID, IssuedAt: now.Add(-15 * time.Hour), ExpiresAt: now.Add(15 * time.Hour),
+		CSRFToken: "csrf-2", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO,
+	})
+	reqOf := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	reqOf.AddCookie(cSlid9h)
+	if _, _, ok := srv.sessionOf(reqOf); ok {
+		t.Fatal("sessionOf accepted retained hosted session after 9 inactive hours")
+	}
+	if sessionAlive(srv, cSlid9h) {
+		t.Fatal("retained hosted session (minted 15h ago, last active 9h ago) was still accepted")
+	}
+
+	// 3) Pre-upgrade hosted session at exact 8h inactive boundary (IssuedAt = now-8h, ExpiresAt = now+16h) must be rejected.
+	cIdle8h := seedLegacySession("legacy-idle-8h", Session{
+		UserID: u.ID, IssuedAt: now.Add(-8 * time.Hour), ExpiresAt: now.Add(16 * time.Hour),
+		CSRFToken: "csrf-3", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO,
+	})
+	if sessionAlive(srv, cIdle8h) {
+		t.Fatal("retained hosted session at exact 8h idle boundary was still accepted")
+	}
+
+	// 4) Active pre-upgrade hosted session (minted 12h ago, last active 2h ago -> old ExpiresAt = now+22h)
+	// must stay accepted AND shorten/clamp its stored ExpiresAt down to ~now+8h (within the 24h absolute cap).
+	cActive := seedLegacySession("legacy-active-2h", Session{
+		UserID: u.ID, IssuedAt: now.Add(-12 * time.Hour), ExpiresAt: now.Add(22 * time.Hour),
+		CSRFToken: "csrf-4", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO,
+	})
+	if !sessionAlive(srv, cActive) {
+		t.Fatal("retained hosted session active 2h ago (12h old) was wrongly rejected")
+	}
+	afterActive, ok, err := srv.lookupSession(context.Background(), cActive.Value)
+	if err != nil || !ok {
+		t.Fatalf("lookupSession active legacy: ok=%v err=%v", ok, err)
+	}
+	if afterActive.ExpiresAt.After(now.Add(8*time.Hour + 5*time.Second)) {
+		t.Fatalf("retained hosted session ExpiresAt was not clamped to 8h idle: got %v, want <= %v", afterActive.ExpiresAt, now.Add(8*time.Hour))
+	}
+
+	// 5) Active pre-upgrade hosted session at hour 20 (last active 2h ago -> old ExpiresAt = now+22h)
+	// must clamp ExpiresAt to IssuedAt+24h (now+4h), preserving the 24h absolute cap.
+	issued20h := now.Add(-20 * time.Hour)
+	cClampAbs := seedLegacySession("legacy-clamp-abs", Session{
+		UserID: u.ID, IssuedAt: issued20h, ExpiresAt: now.Add(22 * time.Hour),
+		CSRFToken: "csrf-5", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO,
+	})
+	if !sessionAlive(srv, cClampAbs) {
+		t.Fatal("retained hosted session at hour 20 (active 2h ago) was wrongly rejected")
+	}
+	afterClamp, ok, err := srv.lookupSession(context.Background(), cClampAbs.Value)
+	if err != nil || !ok {
+		t.Fatalf("lookupSession clamped legacy: ok=%v err=%v", ok, err)
+	}
+	hardCap := issued20h.Add(24 * time.Hour)
+	if afterClamp.ExpiresAt.After(hardCap.Add(time.Second)) {
+		t.Fatalf("retained hosted session ExpiresAt = %v exceeded 24h absolute cap %v", afterClamp.ExpiresAt, hardCap)
+	}
+
+	// 6) Pre-upgrade hosted session past 24h absolute cap (25h old, active 1h ago) must be rejected.
+	cPastAbs := seedLegacySession("legacy-past-abs", Session{
+		UserID: u.ID, IssuedAt: now.Add(-25 * time.Hour), ExpiresAt: now.Add(23 * time.Hour),
+		CSRFToken: "csrf-6", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO,
+	})
+	if sessionAlive(srv, cPastAbs) {
+		t.Fatal("retained hosted session past 24h absolute cap was still accepted")
+	}
+
+	// 6b) Pre-upgrade ExportOnly session minted 30m ago with old 24h ExpiresAt clamps to IssuedAt+1h.
+	setOrg(t, db, orgA, "deletion_scheduled", true, `{}`)
+	issued30m := now.Add(-30 * time.Minute)
+	cExportLegacy := seedLegacySession("legacy-export-30m", Session{
+		UserID: u.ID, IssuedAt: issued30m, ExpiresAt: now.Add(23*time.Hour + 30*time.Minute),
+		CSRFToken: "csrf-6b", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO, ExportOnly: true,
+	})
+	expReq := httptest.NewRequest(http.MethodGet, "/api/mailboxes", nil)
+	expReq.AddCookie(cExportLegacy)
+	expW := httptest.NewRecorder()
+	srv.routes().ServeHTTP(expW, expReq)
+	if expW.Code == http.StatusUnauthorized {
+		t.Fatalf("legacy export-only session at 30m was wrongly rejected: %d", expW.Code)
+	}
+	afterExp, ok, err := srv.lookupSession(context.Background(), cExportLegacy.Value)
+	if err != nil || !ok {
+		t.Fatalf("lookupSession legacy export-only: ok=%v err=%v", ok, err)
+	}
+	if afterExp.ExpiresAt.After(issued30m.Add(time.Hour+time.Second)) || afterExp.CeilingVersion < hostedSessionCeilingVersion {
+		t.Fatalf("legacy export-only session not clamped/versioned: ExpiresAt=%v CeilingVersion=%d", afterExp.ExpiresAt, afterExp.CeilingVersion)
+	}
+	setOrg(t, db, orgA, "active", true, `{}`)
+
+	// 7) Single-tenant session with 24h idle deadline stays accepted after 9 inactive hours.
+	singleSrv, singleIdP := setupSSOTestServer(t)
+	singleIdP.SetClaims(map[string]any{"sub": "solo-legacy", "preferred_username": "solo_legacy", "sid": "sid-solo-legacy", "roles": []string{}})
+	singleRec := runSSOFlow(t, singleSrv, singleIdP, nil, false)
+	singleCookie := sessionCookieFrom(singleRec)
+	if _, err := singleSrv.changeSession(context.Background(), singleCookie.Value, func(cur *Session) bool {
+		cur.IssuedAt = now.Add(-9 * time.Hour)
+		cur.ExpiresAt = now.Add(15 * time.Hour)
+		return true
+	}); err != nil {
+		t.Fatalf("single changeSession: %v", err)
+	}
+	if !sessionAlive(singleSrv, singleCookie) {
+		t.Fatal("single-tenant session after 9 inactive hours was rejected; single-tenant must keep 24h idle")
+	}
+}
+
+func TestScheduledNativeSendRejectsExpiredLegacyDevice(t *testing.T) {
+	ctx := context.Background()
+	srv := newNativeRuntimeServer(t)
+	db := makeMultiTenant(t, srv)
+	u := provisionMember(t, srv, db, "alice", orgA)
+
+	keyPath := filepath.Join(config.SecretDir(), "native-relay.key")
+	if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(srv.configDir, "native-relay.json"), keyPath, mailmsg.DomainRelay{
+		Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "127.0.0.1", Port: 1, Username: "operator-login", Password: "operator-secret",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a, _, err := srv.nativeMailAssignment(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := mailbox.OpenExisting(filepath.Join(srv.userStateDir(u.ID), "mailbox"), a.Owner, a.Limits, a.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = box.Close() })
+	key, err := cryptutil.LoadKey(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uDB := openStateDBForTest(t, srv.userStateDir(u.ID))
+
+	// Schedule a native send as a legacy hosted device, then backdate its timestamps
+	// while keeping expires_at=0 and hard_expires_at=0 (the pre-upgrade DB shape).
+	scheduleWithLegacyDevice := func(devID string, at time.Time) (rowID, secret string) {
+		t.Helper()
+		secret = "secret-" + devID
+		now := time.Now().UTC()
+		if err := store.UpsertNativeDeviceByID(state.NativeDevice{
+			DeviceID:   devID,
+			Platform:   "android",
+			PushToken:  "push-" + devID,
+			UserID:     u.ID,
+			SecretHash: users.HashDeviceSecret(secret),
+		}); err != nil {
+			t.Fatalf("seed %s: %v", devID, err)
+		}
+		if _, err := uDB.Exec(`UPDATE native_devices SET registered_at = ?, updated_at = ?, expires_at = 0, hard_expires_at = 0 WHERE device_id = ?`,
+			now.Add(-24*time.Hour).Format(time.RFC3339), now.Add(-time.Hour).Format(time.RFC3339), devID); err != nil {
+			t.Fatalf("init legacy %s: %v", devID, err)
+		}
+		srv.userMu.Lock()
+		srv.deviceIndex[devID] = u.ID
+		srv.userMu.Unlock()
+
+		raw, _ := json.Marshal(map[string]any{
+			"to": "visible@outside.test", "subject": "legacy scheduled " + devID, "body": "native body",
+			"sendAt": at.Format(time.RFC3339),
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/mail/send", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		setDeviceHeaders(req, devID, secret)
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, req)
+		return scheduledID(t, w), secret
+	}
+
+	at := sendTime()
+	now := time.Now().UTC()
+
+	for _, tc := range []struct {
+		name  string
+		devID string
+		regTS string
+		updTS string
+	}{
+		{
+			name:  "idle-expired legacy hosted device (>14d)",
+			devID: "legacy-sched-idle",
+			regTS: now.Add(-20 * 24 * time.Hour).Format(time.RFC3339),
+			updTS: now.Add(-15 * 24 * time.Hour).Format(time.RFC3339),
+		},
+		{
+			name:  "hard-expired legacy hosted device (>30d)",
+			devID: "legacy-sched-hard",
+			regTS: now.Add(-31 * 24 * time.Hour).Format(time.RFC3339),
+			updTS: now.Add(-time.Hour).Format(time.RFC3339),
+		},
+		{
+			name:  "untimestamped legacy hosted device fails closed",
+			devID: "legacy-sched-empty",
+			regTS: "",
+			updTS: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, _ := scheduleWithLegacyDevice(tc.devID, at)
+			// Reset expiry columns to 0 (simulating an upgraded legacy row that never re-authenticated
+			// or was backdated before dispatch) with the expired timestamps.
+			if _, err := uDB.Exec(`UPDATE native_devices SET registered_at = ?, updated_at = ?, expires_at = 0, hard_expires_at = 0 WHERE device_id = ?`,
+				tc.regTS, tc.updTS, tc.devID); err != nil {
+				t.Fatalf("backdate %s: %v", tc.devID, err)
+			}
+			dev, ok, err := store.GetNativeDevice(tc.devID)
+			if err != nil || !ok {
+				t.Fatalf("GetNativeDevice(%s): ok=%v err=%v", tc.devID, ok, err)
+			}
+			job := mailbox.OutboundJob{DeviceID: dev.DeviceID, DeviceWitness: state.NativeDeviceWitness(dev)}
+			if err := sso.DeviceAuthorityCurrent(u, job, dev, now); !errors.Is(err, sso.ErrNativeOutboundStale) {
+				t.Fatalf("DeviceAuthorityCurrent(%s) = %v, want ErrNativeOutboundStale", tc.devID, err)
+			}
+
+			srv.sweepScheduledSends(ctx, clockAt(at))
+			if _, _, _, err := box.ReadOutbound(ctx, key, id); err == nil {
+				t.Fatalf("%s: expired legacy hosted device queued mail to outbox", tc.name)
+			}
+			row, _, err := srv.globalStore.GetScheduledSend(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.Status != "returned" || row.Reason != reasonDevice || row.Sealed != nil {
+				t.Fatalf("%s: scheduled row = %+v, want returned with %q", tc.name, row, reasonDevice)
+			}
+		})
+	}
+
+	// Active legacy hosted device (within 14d idle & 30d hard, expires_at=0/hard_expires_at=0) still dispatches when due,
+	// and a send scheduled 20 days ahead by that same legacy device is rejected once past its 14d idle ceiling.
+	idFresh, _ := scheduleWithLegacyDevice("legacy-sched-fresh", at)
+	if _, err := uDB.Exec(`UPDATE native_devices SET registered_at = ?, updated_at = ?, expires_at = 0, hard_expires_at = 0 WHERE device_id = ?`,
+		now.Add(-5*24*time.Hour).Format(time.RFC3339), now.Add(-24*time.Hour).Format(time.RFC3339), "legacy-sched-fresh"); err != nil {
+		t.Fatal(err)
+	}
+	srv.sweepScheduledSends(ctx, clockAt(at))
+	if row, _, _ := srv.globalStore.GetScheduledSend(ctx, idFresh); row.Status != "queued" {
+		t.Fatalf("active legacy hosted device scheduled send = %+v, want queued", row)
+	}
+
+	at20d := now.Add(20 * 24 * time.Hour).Truncate(time.Second)
+	idFuture, _ := scheduleWithLegacyDevice("legacy-sched-future", at20d)
+	// Restore zero expiry columns so dispatch relies on the legacy RegisteredAt/UpdatedAt fallback.
+	if _, err := uDB.Exec(`UPDATE native_devices SET expires_at = 0, hard_expires_at = 0 WHERE device_id = ?`, "legacy-sched-future"); err != nil {
+		t.Fatal(err)
+	}
+	srv.sweepScheduledSends(ctx, clockAt(at20d))
+	if _, _, _, err := box.ReadOutbound(ctx, key, idFuture); err == nil {
+		t.Fatal("future scheduled send from legacy hosted device entered outbox past 14d idle limit")
+	}
+	if row, _, _ := srv.globalStore.GetScheduledSend(ctx, idFuture); row.Status != "returned" || row.Reason != reasonDevice || row.Sealed != nil {
+		t.Fatalf("future scheduled send from legacy hosted device = %+v, want returned with %q", row, reasonDevice)
+	}
+
+	// Single-tenant device with expires_at=0/hard_expires_at=0 and 100d-old timestamps stays uncapped.
+	single := newNativeScheduled(t)
+	sDevID, sDevSec := pairNativeDevice(t, single.s, single.u.ID, "single-legacy-phone")
+	sStore, err := single.s.userStore(single.u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sDB := openStateDBForTest(t, single.s.userStateDir(single.u.ID))
+	oldTS := now.Add(-100 * 24 * time.Hour).Format(time.RFC3339)
+	if _, err := sDB.Exec(`UPDATE native_devices SET registered_at = ?, updated_at = ?, expires_at = 0, hard_expires_at = 0 WHERE device_id = ?`,
+		oldTS, oldTS, sDevID); err != nil {
+		t.Fatal(err)
+	}
+	sID := single.schedule(t, "/api/mail/send", map[string]any{
+		"to": "visible@outside.test", "subject": "single legacy", "body": "native body", "sendAt": at.Format(time.RFC3339),
+	}, func(r *http.Request) { setDeviceHeaders(r, sDevID, sDevSec) })
+	sDev, _, _ := sStore.GetNativeDevice(sDevID)
+	if err := sso.DeviceAuthorityCurrent(single.u, mailbox.OutboundJob{DeviceID: sDev.DeviceID, DeviceWitness: state.NativeDeviceWitness(sDev)}, sDev, now); err != nil {
+		t.Fatalf("single-tenant legacy device rejected by DeviceAuthorityCurrent: %v", err)
+	}
+	single.s.sweepScheduledSends(ctx, clockAt(at))
+	if row, _, _ := single.s.globalStore.GetScheduledSend(ctx, sID); row.Status != "queued" {
+		t.Fatalf("single-tenant legacy device scheduled send = %+v, want queued", row)
 	}
 }

@@ -75,6 +75,11 @@ type Session struct {
 	// ExportOnly is a multi-tenant session minted from an export_only token while its org
 	// is deletion_scheduled: it reaches only exportOnlyRoutes (tenancy design "Export").
 	ExportOnly bool `json:",omitempty"`
+	// CeilingVersion records which hosted session-ceiling policy wrote ExpiresAt
+	// (0 for pre-upgrade or single-tenant sessions). Multi-tenant mode clamps
+	// legacy (0) sessions whose ExpiresAt used the 24h idle window to the 8h
+	// idle deadline and 24h absolute cap.
+	CeilingVersion int `json:",omitempty"`
 	// revocations is Server.revocations+1 as read before a password sign-in
 	// checked the credential; zero skips the check.
 	revocations uint64
@@ -124,9 +129,10 @@ const (
 	// renewals notwithstanding.
 	sessionMaxLifetime = 7 * 24 * time.Hour
 	// Hosted multi-tenant session ceilings (24h absolute / 8h sliding idle; 1h fixed export-only).
-	hostedSessionIdleTimeout = 8 * time.Hour
-	hostedSessionMaxLifetime = 24 * time.Hour
-	hostedExportOnlyLifetime = time.Hour
+	hostedSessionIdleTimeout    = 8 * time.Hour
+	hostedSessionMaxLifetime    = 24 * time.Hour
+	hostedExportOnlyLifetime    = time.Hour
+	hostedSessionCeilingVersion = 1
 	// sessionSweepInterval is how often StartSessionSweeper reclaims
 	// sessions that expired without anyone presenting them again.
 	sessionSweepInterval = time.Hour
@@ -150,10 +156,30 @@ func (s *Server) sessionLifetimes(sess Session) (idle, maxLife time.Duration) {
 	return hostedSessionIdleTimeout, hostedSessionMaxLifetime
 }
 
+// sessionDeadlines returns the effective (idle, absolute) deadlines for sess.
+// Pre-upgrade hosted sessions (CeilingVersion == 0) retain an ExpiresAt computed
+// under the legacy 24h idle timeout, so their idle deadline is clamped to
+// max(IssuedAt, ExpiresAt-24h)+8h without ever extending past ExpiresAt.
+func (s *Server) sessionDeadlines(sess Session) (idleExp, hardExp time.Time) {
+	idle, maxLife := s.sessionLifetimes(sess)
+	idleExp = sess.ExpiresAt
+	hardExp = sess.IssuedAt.Add(maxLife)
+	if s.multiTenant() && !sess.ExportOnly && sess.CeilingVersion < hostedSessionCeilingVersion {
+		lastActive := sess.ExpiresAt.Add(-sessionIdleTimeout)
+		if lastActive.Before(sess.IssuedAt) {
+			lastActive = sess.IssuedAt
+		}
+		if clamped := lastActive.Add(idle); clamped.Before(idleExp) {
+			idleExp = clamped
+		}
+	}
+	return idleExp, hardExp
+}
+
 // sessionExpired reports whether sess has reached its idle or absolute limit at now.
 func (s *Server) sessionExpired(sess Session, now time.Time) bool {
-	_, maxLife := s.sessionLifetimes(sess)
-	return !now.Before(sess.ExpiresAt) || !now.Before(sess.IssuedAt.Add(maxLife))
+	idleExp, hardExp := s.sessionDeadlines(sess)
+	return !now.Before(idleExp) || !now.Before(hardExp)
 }
 
 // AuthContext identifies the caller of an authenticated request.
@@ -633,6 +659,9 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 	now := time.Now()
 	idle, maxLife := s.sessionLifetimes(sess)
 	sess.IssuedAt, sess.ExpiresAt, sess.CSRFToken = now, now.Add(idle), csrfToken
+	if s.multiTenant() {
+		sess.CeilingVersion = hostedSessionCeilingVersion
+	}
 	if s.shared != nil {
 		if err := s.putSharedSession(r.Context(), token, sess); err != nil {
 			return err
@@ -1454,18 +1483,33 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 }
 
 // advanceSessionOnActivity applies activity updates to cur at now (clamped
-// sliding idle window and expired unclaimed keyring binding cleanup) and
-// reports whether any field changed so callers skip redundant session writes.
+// sliding idle window, legacy hosted ceiling migration, and expired unclaimed
+// keyring binding cleanup) and reports whether any field changed so callers
+// skip redundant session writes.
 func (s *Server) advanceSessionOnActivity(cur *Session, now time.Time) bool {
 	changed := false
 	idle, maxLife := s.sessionLifetimes(*cur)
-	if !s.multiTenant() || !cur.ExportOnly {
+	hard := cur.IssuedAt.Add(maxLife)
+	if s.multiTenant() && cur.ExportOnly {
+		if cur.ExpiresAt.After(hard) {
+			cur.ExpiresAt = hard
+			changed = true
+		}
+		if cur.CeilingVersion < hostedSessionCeilingVersion {
+			cur.CeilingVersion = hostedSessionCeilingVersion
+			changed = true
+		}
+	} else {
 		next := now.Add(idle)
-		if hard := cur.IssuedAt.Add(maxLife); next.After(hard) {
+		if next.After(hard) {
 			next = hard
 		}
-		if next.After(cur.ExpiresAt) && now.Sub(cur.ExpiresAt.Add(-idle)) >= sessionSlideGranularity {
+		needsClamp := s.multiTenant() && (cur.CeilingVersion < hostedSessionCeilingVersion || cur.ExpiresAt.After(next))
+		if needsClamp || (next.After(cur.ExpiresAt) && now.Sub(cur.ExpiresAt.Add(-idle)) >= sessionSlideGranularity) {
 			cur.ExpiresAt = next
+			if s.multiTenant() {
+				cur.CeilingVersion = hostedSessionCeilingVersion
+			}
 			changed = true
 		}
 	}

@@ -149,6 +149,32 @@ const (
 	HostedNativeDeviceSlideWindow = 5 * time.Minute
 )
 
+// HostedNativeDeviceBounds returns the effective (idleExp, hardExp) unix seconds
+// for dev in hosted multi-tenant mode. Pre-existing rows without explicit columns
+// fall back to RegisteredAt+30d / UpdatedAt+14d; untimestamped rows fail closed.
+func HostedNativeDeviceBounds(dev NativeDevice) (idleExp, hardExp int64, ok bool) {
+	if dev.ExpiresAt > 0 && dev.HardExpiresAt > 0 {
+		return min(dev.ExpiresAt, dev.HardExpiresAt), dev.HardExpiresAt, true
+	}
+	reg, err := time.Parse(time.RFC3339, strings.TrimSpace(dev.RegisteredAt))
+	if err != nil {
+		return 0, 0, false
+	}
+	hardExp = reg.Add(HostedNativeDeviceHardTTL).Unix()
+	if dev.HardExpiresAt > 0 && dev.HardExpiresAt < hardExp {
+		hardExp = dev.HardExpiresAt
+	}
+	lastActive := reg
+	if upd, uerr := time.Parse(time.RFC3339, strings.TrimSpace(dev.UpdatedAt)); uerr == nil && upd.After(reg) {
+		lastActive = upd
+	}
+	idleExp = min(lastActive.Add(HostedNativeDeviceIdleTTL).Unix(), hardExp)
+	if dev.ExpiresAt > 0 && dev.ExpiresAt < idleExp {
+		idleExp = dev.ExpiresAt
+	}
+	return idleExp, hardExp, true
+}
+
 // Redacted returns a copy of d with SecretHash cleared, safe to serialize into
 // an API response.
 func (d NativeDevice) Redacted() NativeDevice {

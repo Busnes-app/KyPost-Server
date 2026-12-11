@@ -194,7 +194,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		}
 		now := time.Now().UTC()
 		nowUnix := now.Unix()
-		idleExp, hardExp, okBounds := hostedNativeDeviceBounds(dev)
+		idleExp, hardExp, okBounds := state.HostedNativeDeviceBounds(dev)
 		if !okBounds || nowUnix >= idleExp || nowUnix >= hardExp {
 			s.deviceLockout.cancelAttempt(strike)
 			return "", state.NativeDevice{}, 0, false, 0
@@ -236,32 +236,6 @@ func applyDeviceSSOIdentity(dev *state.NativeDevice, id *sso.SessionIdentity) {
 	dev.SSOSubject = id.Subject
 	dev.SSOSID = id.SessionID
 	dev.SSOIssuedAt = id.IssuedAt.Unix()
-}
-
-// hostedNativeDeviceBounds returns the effective (idleExp, hardExp) unix seconds
-// for dev in hosted multi-tenant mode. Pre-existing rows without explicit columns
-// fall back to RegisteredAt+30d / UpdatedAt+14d; untimestamped rows fail closed.
-func hostedNativeDeviceBounds(dev state.NativeDevice) (idleExp, hardExp int64, ok bool) {
-	if dev.ExpiresAt > 0 && dev.HardExpiresAt > 0 {
-		return min(dev.ExpiresAt, dev.HardExpiresAt), dev.HardExpiresAt, true
-	}
-	reg, err := time.Parse(time.RFC3339, strings.TrimSpace(dev.RegisteredAt))
-	if err != nil {
-		return 0, 0, false
-	}
-	hardExp = reg.Add(state.HostedNativeDeviceHardTTL).Unix()
-	if dev.HardExpiresAt > 0 && dev.HardExpiresAt < hardExp {
-		hardExp = dev.HardExpiresAt
-	}
-	lastActive := reg
-	if upd, uerr := time.Parse(time.RFC3339, strings.TrimSpace(dev.UpdatedAt)); uerr == nil && upd.After(reg) {
-		lastActive = upd
-	}
-	idleExp = min(lastActive.Add(state.HostedNativeDeviceIdleTTL).Unix(), hardExp)
-	if dev.ExpiresAt > 0 && dev.ExpiresAt < idleExp {
-		idleExp = dev.ExpiresAt
-	}
-	return idleExp, hardExp, true
 }
 
 // meterDeviceWrite applies the per-account write meter to a device-authenticated
