@@ -202,9 +202,9 @@ ENV OLLAMA_MODELS=/kypost/ollama-models
 # reader added has no reason to expect that. docker-compose.yml still passes
 # the variable through when the operator actually supplies one.
 
-RUN mkdir -p /kypost/config /kypost/private /kypost/logs /kypost/state /kypost/receipt-signer \
+RUN mkdir -p /kypost/config /kypost/private /kypost/logs /kypost/state \
 	&& mkdir -p /kypost/ollama-models \
-	&& chmod 0700 /kypost/config /kypost/private /kypost/state /kypost/receipt-signer \
+	&& chmod 0700 /kypost/config /kypost/private /kypost/state \
 	# Only the DATA directories. /opt/kypost holds entrypoint.sh — which Docker
 	# re-executes AS ROOT on every restart, from the container's writable layer —
 	# and the frontend assets the API serves with a one-year immutable cache.
@@ -213,7 +213,8 @@ RUN mkdir -p /kypost/config /kypost/private /kypost/logs /kypost/state /kypost/r
 	# root-in-container after a restart. The runtime user only needs read+execute
 	# on /opt. entrypoint.sh already chowns the four data volumes correctly at
 	# runtime; this line was the stale sibling.
-	&& chown -R kypost:kypost /kypost
+	&& chown -R kypost:kypost /kypost \
+	&& install -d -m 0700 -o kypost -g kypost /kypost/receipt-signer
 
 VOLUME ["/kypost/config", "/kypost/private", "/kypost/logs", "/kypost/state"]
 EXPOSE 5866

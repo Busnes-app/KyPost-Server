@@ -112,27 +112,31 @@ func coversHeaders(signed []string, fields map[string][]string, required []strin
 // values are unfolded and trimmed.
 func dkimHeaderFields(raw []byte) (map[string][]string, error) {
 	tr := textproto.NewReader(bufio.NewReader(bytes.NewReader(raw)))
-	var lines []string
+	fields := map[string][]string{}
+	var field strings.Builder
+	flush := func() {
+		if field.Len() == 0 {
+			return
+		}
+		k, v, _ := strings.Cut(field.String(), ":")
+		k = strings.ToLower(strings.TrimSpace(k))
+		fields[k] = append(fields[k], strings.TrimSpace(v))
+		field.Reset()
+	}
 	for {
-		l, err := tr.ReadLine()
+		line, err := tr.ReadLine()
 		if err != nil {
 			return nil, err
 		}
-		if l == "" {
+		if line == "" {
 			break
 		}
-		if len(lines) > 0 && (l[0] == ' ' || l[0] == '\t') {
-			lines[len(lines)-1] += l
-			continue
+		if line[0] != ' ' && line[0] != '\t' {
+			flush()
 		}
-		lines = append(lines, l)
+		field.WriteString(line)
 	}
-	fields := map[string][]string{}
-	for _, l := range lines {
-		k, v, _ := strings.Cut(l, ":")
-		k = strings.ToLower(strings.TrimSpace(k))
-		fields[k] = append(fields[k], strings.TrimSpace(v))
-	}
+	flush()
 	return fields, nil
 }
 

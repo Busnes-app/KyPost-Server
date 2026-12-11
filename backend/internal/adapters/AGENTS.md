@@ -62,7 +62,7 @@ All code under `backend/internal/adapters/`. Owned by the backend team. Changes 
 - The classify slot is held across the whole retry sequence but the WAIT for it is abandonable — keep the semaphore a channel selected against `ctx.Done()`, never a `sync.Mutex`, or a cancelled poll tick blocks behind another user's 15-second backoff
 - IMAP credential decryption must use the same key derivation as `api/` encryption — coordinate any changes with `api/server_imap_config.go`
 
-- `imap.DKIMVerifiedHeader` returns a uniquely occurring value only when a verified signature from an allowed domain covers it. Receiving uses it for the Krotri delivery ID.
+- `imap.DKIMVerifiedHeader` returns a uniquely occurring value only when a verified signature from an allowed domain covers it. Receiving uses it for the Krotri delivery ID. The shared header reader unfolds continuations in linear time.
 
 ## Verification
 
