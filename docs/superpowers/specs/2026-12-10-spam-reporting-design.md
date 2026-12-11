@@ -1,6 +1,6 @@
 # KyPost: spam reporting in and out
 
-2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–7 fixes folded for round-8 verification). This document does not enable a feature or change a launch gate.
+2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–8 fixes folded for round-9 verification). This document does not enable a feature or change a launch gate.
 
 ## What the owner asked for
 
@@ -303,17 +303,30 @@ that are moved to Junk and recorded nowhere else.
 eliminating any need to persist plaintext receipt fields for local retries. Only cross-store/cross-network
 effects run outside that transaction, with explicit durable input/fence contracts:
 
-1. **Single atomic intent + local-effects + budget-reservation PostgreSQL transaction (deterministic lock order):**
-   Before opening the transaction, if `reportOutside = true` (P4), the handler resolves the RDAP abuse contact
-   (24h cache) and source ASN (failing closed before touching the database if either is unavailable or if
-   `ip_source = 'none'`). Then, inside **one PostgreSQL transaction**, acquire locks in strict ascending
-   order (`1 → 7`) shared by every writer to prevent deadlocks:
-   1. Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` (linearizable key read) and read
-      `receipt_verify_keys` by `kid`. Verify Ed25519 signature, `key.state IN ('active', 'verify_only')`,
-      per-key `[activated_at - 5m, last_signed_t + 5m]` interval, global DB-time window, `cid ==
-      messageRef.copy_id`, and caller authorization (`receipt_owner_account_id` or live `mailbox_members`).
-   2. Lock `domain_review_state(cell_id, domain) FOR UPDATE` (P5), then lock any existing parent
-      `sender_evidence` row `FOR UPDATE` and existing parent `review_samples` row `FOR UPDATE`.
+1. **Pre-lookup validation + single atomic intent/local-effects/budget/capacity PostgreSQL transaction:**
+   - **Preliminary validation BEFORE any external RDAP/ASN lookup (P4):** First parse the bounded JSON
+     (≤16 KiB) and perform read-only verification of the Ed25519 receipt signature, `key.state IN ('active',
+     'verify_only')`, per-key `[activated_at - 5m, last_signed_t + 5m]` and global DB-time window,
+     `cid == messageRef.copy_id`, caller authorization (`receipt_owner_account_id` or live `mailbox_members`),
+     paid+aged org eligibility, `ip_source != 'none'`, account daily caps (50 reports/day, 10 outside
+     ARFs/day), and (for retries) `arf_state = 'rate_limited'` + `DB now() >= arf_next_eligible_at`. Invalid,
+     unauthorized, or ineligible requests fail immediately with **zero** RDAP or ASN network traffic.
+   - Only after preliminary validation passes (and when `reportOutside = true`) does the handler resolve the
+     RDAP abuse contact (24h cache, negative-cached failures) and source ASN (failing closed before touching
+     the database if either is unavailable), and non-blockingly try-acquire 1 of the replica's **4 local
+     in-flight ARF SMTP slots** (released via `defer` if Transaction 1 does not enter `in_flight` or when
+     SMTP finishes).
+   - Then, inside **one PostgreSQL transaction**, acquire locks in strict ascending order (`1 → 7`) shared by
+     every writer to prevent deadlocks:
+   1. **Reacquire linearizable key lock & revalidate:** Acquire
+      `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` and re-read `receipt_verify_keys` by `kid`,
+      revalidating `key.state IN ('active', 'verify_only')`, per-key/global time windows, `cid`, caller
+      authorization, and eligibility so revocation remains strictly linearizable across the lookup window.
+   2. **First-use upsert then lock `domain_review_state` (P5):** Run
+      `INSERT INTO domain_review_state(cell_id, domain, queue_epoch, status) VALUES ($1, $2, 1, 'collecting')
+      ON CONFLICT (cell_id, domain) DO NOTHING`, then `SELECT ... FROM domain_review_state WHERE cell_id = $1
+      AND domain = $2 FOR UPDATE`, then lock any existing parent `sender_evidence` row `FOR UPDATE` and
+      existing parent `review_samples` row `FOR UPDATE`.
    3. Lock `junk_senders(actor_account_id, sender) FOR UPDATE` (P2 personal mailbox).
    4. Insert the intent row keyed by `(cell_id, actor_account_id, nonce)` with `intent_status = 'active'`,
       `intent_generation = 1`, `undo_move_state = 'none'`, `receipt_owner_account_id`, `mailbox_id`,
@@ -332,37 +345,50 @@ effects run outside that transaction, with explicit durable input/fence contract
       - Consented provenance sample (P5, paid+aged only, `domain_review_state.status IN ('collecting',
         'open')` and `DB now() >= suppressed_until`): insert/attach `review_samples` +
         `review_sample_contributors` (§5) → `sample_state = 'done'` or `'org_slot_full'`.
-   7. Reserve budgets and initialize cross-store/external effect states directly (zero unrecoverable
-      `pending` ARF state):
+   7. Reserve capacity + budgets and initialize cross-store/external effect states directly (zero
+      unrecoverable `pending` ARF state):
       - `move_state = 'pending'` (separate mailbox store; needs only opaque `mailbox_id`, `message_id`,
         `intent_id` — zero receipt fields persisted).
-      - Cross-cell Krotri complaint (`cell_src != local cell`, P2): set `krotri_state = 'in_flight'` and
-        persist a **bounded, purpose-encrypted cross-cell input capsule** (`krotri_input_ciphertext`, ≤1 KiB,
-        holding only `{cell_src, did, r, complaint_alias_id}`), AEAD-encrypted under a cell-managed,
-        worker-only, 30-day epoch-rotated `intent_input` KEK unavailable to PostgreSQL/backups alone, with
-        canonical AAD `("kypost-krotri-input-v1", kek_id, cell_id, intent_id, actor_account_id, nonce)`.
+      - Cross-cell Krotri complaint (`cell_src != local cell`, P2): set `krotri_state = 'in_flight'`,
+        `krotri_attempts = 0`, `krotri_next_attempt_at = DB now()`, `krotri_lease_until = DB now() + 60s`
+        (claimed by the current handler for its immediate first attempt), and persist a **bounded,
+        purpose-encrypted cross-cell input capsule** (`krotri_input_ciphertext`, ≤1 KiB, holding only
+        `{cell_src, did, r, complaint_alias_id}`), AEAD-encrypted under a cell-managed, worker-only, 30-day
+        epoch-rotated `intent_input` KEK unavailable to PostgreSQL/backups alone, with canonical AAD
+        `("kypost-krotri-input-v1", kek_id, cell_id, intent_id, actor_account_id, nonce)`.
         `krotri_input_ciphertext` is deleted **only** atomically inside the transaction that transitions
         `krotri_state` to a terminal state (`done` or `expired_undelivered`).
-      - Outside ARF (`reportOutside = true`, P4): lock and reserve all 7 shared budget scopes (§4) in
-        deterministic key order inside **this same transaction**, keyed by `(cell_id, actor_account_id,
-        nonce)`. If all 7 scopes allow, commit directly with **`arf_state = 'in_flight'`**
-        (`arf_lease_until = DB now() + 2 minutes`, irrevocable authority transfer); if any scope rejects,
-        commit directly with **`arf_state = 'rate_limited'`** (`arf_next_eligible_at = DB now() +
-        retry_after`). There is **no `pending` state** for `arf_state` (`skipped | rate_limited | in_flight |
-        sent | not_sent | unknown | canceled`), and **zero** receipt or ARF input bytes are persisted in
-        PostgreSQL.
+      - Outside ARF (`reportOutside = true`, P4): check replica slot acquired above, then acquire 1 of the
+        cell's **8 PostgreSQL `arf_inflight_leases` slots** (pruning expired leases under
+        `pg_advisory_xact_lock(arf_inflight_lock_id)`) AND check/reserve all 7 shared rate-meter scopes (§4)
+        in deterministic key order inside **this same transaction**, keyed by `(cell_id, actor_account_id,
+        nonce)`.
+        - Only if replica capacity, cell capacity (≤8), AND all 7 rate meters succeed: insert the DB lease
+          row (`arf_lease_until = DB now() + 90 seconds`, strictly exceeding the 60-second hard SMTP timeout),
+          debit the 7 meters, and commit directly with **`arf_state = 'in_flight'`** (irrevocable authority
+          transfer).
+        - If replica capacity, cell capacity, OR any rate meter rejects: debit **zero** rate meters, insert
+          **zero** DB lease row, release any acquired replica slot on return, and commit directly with
+          **`arf_state = 'rate_limited'`** (`arf_next_eligible_at = DB now() + retry_after`, returning HTTP
+          `429` + `Retry-After`). There is **no `pending` state** for `arf_state` (`skipped | rate_limited |
+          in_flight | sent | not_sent | unknown | canceled`), and **zero** receipt or ARF input bytes are
+          persisted in PostgreSQL.
 2. **Cross-binding refusal vs idempotent replay vs `429` retry:**
    - A receipt presented by an unauthorized caller, or for a different mailbox, `messageRef`/`cid`, or cell,
-     is **refused** before any state change.
+     is **refused** before any state change or network lookup.
    - Replaying the same `(cell_id, actor_account_id, nonce)` for the same binding returns the recorded intent
      state idempotently without re-executing effects, **except** when `intent_status = 'active'`, `arf_state
      = 'rate_limited'`, and `reportOutside = true`:
-     - If `DB now() < arf_next_eligible_at`, return HTTP `429` with the remaining `Retry-After`.
-     - If `DB now() >= arf_next_eligible_at`, resolve RDAP/ASN, then in one PostgreSQL transaction lock the
-       intent row (`intent_status = 'active' AND arf_state = 'rate_limited'`), reserve all 7 shared budget
-       scopes keyed by `(cell_id, actor_account_id, nonce)`, and CAS `arf_state` directly to `'in_flight'`
-       (or update `arf_next_eligible_at` on `429`), skipping all already-`done` local effects and executing
-       the single SMTP attempt from the retry JSON receipt.
+     - If `DB now() < arf_next_eligible_at`, return HTTP `429` with the remaining `Retry-After` before any
+       RDAP/ASN lookup.
+     - If `DB now() >= arf_next_eligible_at`, run preliminary validation, resolve RDAP/ASN, try-acquire a
+       replica SMTP slot, then in one PostgreSQL transaction reacquire the shared key lock & revalidate, lock
+       the intent row (`intent_status = 'active' AND arf_state = 'rate_limited'`), acquire a cell
+       `arf_inflight_leases` slot (≤8) and reserve all 7 shared budget scopes keyed by `(cell_id,
+       actor_account_id, nonce)`, and CAS `arf_state` directly to `'in_flight'` with `arf_lease_until = DB
+       now() + 90s` (or update `arf_next_eligible_at` without debiting meters on capacity/budget exhaustion),
+       skipping all already-`done` local effects and executing the single SMTP attempt from the retry JSON
+       receipt.
 3. **Cross-store mailbox folder move (`move_state`):**
    - Immediately after step 1 commits (and retried by `api-sweepers` on crash using only `(mailbox_id,
      message_id, intent_id)`), acquire the mailbox write lock and check for the actor's cancellation
@@ -373,20 +399,37 @@ effects run outside that transaction, with explicit durable input/fence contract
 4. **Irrevocable external network execution (`arf_state`, cross-cell `krotri_state`):**
    - **Outside SMTP (`arf_state = 'in_flight'`, synchronous using in-memory verified receipt):**
      - **Irrevocable transfer point:** Because `arf_state = 'in_flight'` committed in step 1 (or in the `429`
-       retry CAS in step 2), authority has already transferred to the single outbound SMTP attempt and
-       **`Not Spam` can no longer cancel that send** (`Not Spam` can only cancel `rate_limited` ARFs).
-     - Execute the single SMTP attempt (§4) from the in-memory receipt. Definite `250` → `sent`. Definite
-       pre-envelope refusal before `MAIL FROM` → `not_sent` (no automatic retry). Worker crash or ambiguous
-       response after `in_flight` commits → `api-sweepers` transitions expired `in_flight` rows to terminal
-       **`unknown`** and **never retries SMTP** (needing zero stored receipt input). The API/UI truthfully
-       surfaces `sent`, `not_sent`, or `unknown`.
-   - **Cross-cell Krotri complaint (`krotri_state = 'in_flight'`):** Executes immediately after step 1 commits
-     and is retried by `api-sweepers` **regardless of `intent_status`** (even if the user later clicks `Not
-     Spam`, because Krotri complaints are irreversible): decrypt `krotri_input_ciphertext`, verify AAD, post
-     to `/internal/cell-complaints` with deterministic `krotri:<did>`, and on `204` atomically set
-     `krotri_state = 'done'` and clear `krotri_input_ciphertext`. If continuous failure reaches the 29-day
-     pre-KEK-retirement deadline, `api-sweepers` atomically transitions `krotri_state = 'expired_undelivered'`,
-     clears `krotri_input_ciphertext`, and emits a high-severity alert/audit event.
+       retry CAS in step 2) only after acquiring replica capacity, cell DB lease capacity (≤8), and all 7
+       rate meters, authority has transferred to the single outbound SMTP attempt and **`Not Spam` can no
+       longer cancel that send** (`Not Spam` can only cancel `rate_limited` ARFs).
+     - Execute the single SMTP attempt (§4) from the in-memory receipt under a strict **60-second hard total
+       deadline** (leaving a 30-second safety margin inside the 90-second `arf_lease_until` so a live attempt
+       never loses its lease). On completion, release the replica slot (`defer`) and in one PostgreSQL
+       transaction delete the `arf_inflight_leases` row and record the terminal outcome: definite `250` →
+       `sent`; definite pre-envelope refusal before `MAIL FROM` → `not_sent` (no automatic retry); ambiguous
+       response after envelope/DATA starts → `unknown`. On worker crash, `api-sweepers` reaps expired
+       `arf_inflight_leases` (`arf_lease_until <= DB now()`) and transitions expired `in_flight` rows to
+       terminal **`unknown`** without retrying SMTP. The API/UI truthfully surfaces `sent`, `not_sent`, or
+       `unknown`.
+   - **Cross-cell Krotri complaint (`krotri_state = 'in_flight'`, bounded backoff & circuit breaker):**
+     - Executes immediately after step 1 commits (holding its 60-second initial claim lease) and is retried
+       by `api-sweepers` **regardless of `intent_status`** (both `active` and `canceled`, because Krotri
+       complaints are irreversible):
+       - `api-sweepers` claims due rows (`krotri_state = 'in_flight' AND krotri_next_attempt_at <= DB now()
+         AND (krotri_lease_until IS NULL OR krotri_lease_until <= DB now())`) in bounded batches (`LIMIT 20`,
+         `FOR UPDATE SKIP LOCKED`), setting `krotri_lease_until = DB now() + 60s`.
+       - Bounded concurrency: max **4 concurrent outbound mTLS requests per destination cell** and max **8
+         total** per reporting cell.
+       - Exponential backoff with full jitter on transient network/5xx errors (`1m, 2m, 4m, ...`, capped at
+         **1 hour**), updating `krotri_attempts` and `krotri_next_attempt_at`.
+       - **Per-destination circuit breaker:** 5 consecutive transient failures to one destination cell trip
+         its circuit open for 5 minutes (deferring further claims for that destination until a half-open
+         probe succeeds), preventing outage hammering and recovery thundering herds.
+       - Decrypt `krotri_input_ciphertext`, verify AAD, post to `/internal/cell-complaints` with
+         deterministic `krotri:<did>`, and on `204` atomically set `krotri_state = 'done'` and clear
+         `krotri_input_ciphertext`. If continuous failure reaches the 29-day pre-KEK-retirement deadline,
+         `api-sweepers` atomically transitions `krotri_state = 'expired_undelivered'`, clears
+         `krotri_input_ciphertext`, and emits a high-severity alert/audit event.
 5. **Durable actor-scoped "Not spam" cancellation saga (serialized teardown under parent locks):**
    1. Read the caller's intent immutable opaque parent references (`domain`, `junk_sender_id`, `evidence_id`,
       `sample_id`) for `(cell_id, actor_account_id, nonce)`. Then, in **one PostgreSQL transaction**, acquire
@@ -418,9 +461,10 @@ effects run outside that transaction, with explicit durable input/fence contract
       the user.
 6. **Elected reconciler (`api-sweepers`):** Periodically scans:
    - `active` intents with `move_state = 'pending'` (using opaque `mailbox_id`/`message_id`/`intent_id`),
-   - **ALL intents (both `active` and `canceled`)** with `krotri_state = 'in_flight'` (retrying via
-     `krotri_input_ciphertext` until `204` → `done`, or atomically transitioning to `expired_undelivered` and
-     clearing the capsule at the 29-day pre-KEK-retirement cutoff),
+   - **ALL intents (both `active` and `canceled`)** with due `krotri_state = 'in_flight'` (`krotri_next_attempt_at
+     <= DB now()` and expired/null `krotri_lease_until`), claimed in bounded batches with exponential backoff
+     + jitter, per-destination concurrency cap (4/dest, 8/cell), and destination circuit breaker, until `204`
+     → `done` or atomically transitioning to `expired_undelivered` and clearing the capsule at 29 days,
    - **ALL intents** with expired `arf_state = 'in_flight'` (transitioning directly to terminal `unknown`
      without retrying SMTP), AND
    - `canceled` intents with `undo_move_state = 'pending'` (retrying mailbox tombstone + ref-counted Inbox
@@ -571,9 +615,11 @@ Only when the user ticks the per-message checkbox. There is no automatic path.
   - bounded connect/TLS/command/total timeouts and bounded SMTP reply reader (`directSMTPConn`);
   - **at-most-once delivery:** never fall back to another MX or retry once `MAIL FROM`/`RCPT TO`/`DATA` has
     started or returns an ambiguous response (marking `arf_state = 'unknown'`);
-  - **bounded in-flight concurrency:** cell-wide in-flight SMTP lease cap (max 8 active outbound ARF sessions
-    cell-wide in PostgreSQL) plus per-replica cap (max 4 per replica) so `200/hour` cannot pile up 200
-    concurrent slow connections;
+  - **bounded in-flight concurrency & strict deadline inside lease:** replica cap (max 4 per replica) and
+    cell-wide PostgreSQL `arf_inflight_leases` cap (max 8 active outbound ARF sessions cell-wide) are
+    acquired **before** committing `arf_state = 'in_flight'` (capacity exhaustion commits `rate_limited` with
+    `429` + `Retry-After` without debiting rate meters); hard total SMTP timeout is **60 seconds**, strictly
+    inside the 90-second `arf_lease_until`;
   - completely separate from the user's account and sending quota.
 - **Eligibility, atomic shared budgets, and no server-side queue:**
   - **Paid + aged org required.** Only orgs with a completed first payment and at least 7 days old (frozen at
@@ -821,10 +867,20 @@ None of these can be done by agents.
       `expired_undelivered`, and transitions expired `arf_state = 'in_flight'` directly to terminal `unknown`
       (no `pending` ARF state exists); PostgreSQL/backups alone contain zero plaintext receipt fields and
       zero unencrypted provenance.
-    - Concurrent teardown tests under `READ COMMITTED`: two final contributors canceling simultaneously leave
-      zero orphaned `review_samples` or `sender_evidence` rows; a final cancellation racing a same-message
-      contributor attachment serializes cleanly under `domain_review_state` + parent-row `FOR UPDATE` locks
-      with zero orphans and zero lost consent.
+  - Concurrent first-report & teardown tests under `READ COMMITTED`: two simultaneous first reports on a
+    brand-new domain serialize cleanly via `INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE`
+    without aborting; two final contributors canceling simultaneously leave zero orphaned `review_samples` or
+    `sender_evidence` rows; a final cancellation racing a same-message contributor attachment serializes
+    cleanly under `domain_review_state` + parent-row `FOR UPDATE` locks with zero orphans and zero lost
+    consent.
+  - Pre-lookup validation test: forged, expired, unauthorized, or ineligible JSON receipts trigger **zero**
+    RDAP or ASN network lookups.
+  - Cross-cell reconciler bounds test: `api-sweepers` honors claim leases, exponential backoff + jitter,
+    4/destination + 8/cell concurrency caps, destination circuit breaking on 5 consecutive failures, and
+    terminal `expired_undelivered` + capsule deletion at 29 days.
+  - ARF capacity-full test: exhausting the 4-slot replica semaphore or 8-slot cell `arf_inflight_leases` cap
+    commits `arf_state = 'rate_limited'` (`429` + `Retry-After`) without debiting rate meters and never
+    strands excess requests as `unknown`; hard 60s SMTP timeout stays strictly inside the 90s lease.
     - Crash after PostgreSQL commits `intent_status = 'canceled', undo_move_state = 'pending'` and before
       the mailbox transaction is reconciled by both `api-sweepers` and Not Spam retries until the tombstone
       and ref-counted Inbox move commit (`undo_move_state = 'done'`).
