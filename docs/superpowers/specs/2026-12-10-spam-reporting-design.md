@@ -444,10 +444,15 @@ effects run outside that transaction, with explicit durable input/fence contract
         1. **Paid/aged org ineligible or `ip_source = 'none'` (from Transaction 1's authoritative snapshot):**
            commit local effects + Move to Junk normally with **`arf_state = 'not_sent'`** (`arf_reason =
            'ineligible'`), zero ARF meter debits, zero DB lease row.
-        2. **Preliminary 10-outside-ARF/day cap already reached (RDAP skipped):** commit local effects + Move
-           to Junk normally with **`arf_state = 'rate_limited'`** and `arf_next_eligible_at` derived from the
-           actor's rolling-24h 10-ARF meter window (`429` + `Retry-After`), zero ARF meter debits, zero DB
-           lease row.
+        2. **Resolver skipped before Transaction 1 (`resolver_skipped_reason != none` — e.g., preliminary
+           10-outside-ARF/day cap, or a preliminary 50-report/day / eligibility snapshot that changed before
+           Transaction 1 committed, without an authoritative ineligibility or 50/day rollback):** commit local
+           effects + Move to Junk normally with **`arf_state = 'rate_limited'`** (`arf_next_eligible_at`
+           derived from the actor's rolling-24h 10-ARF meter window when over the 10-ARF cap, or
+           `clock_timestamp()` for bounded immediate retry when a preliminary snapshot aged out before commit;
+           returning HTTP `429` + `Retry-After` alongside the committed local intent state), debiting **zero**
+           ARF meters and inserting **zero** DB lease row — **never** falling through to branch 5 without a
+           live resolved destination.
         3. **Permanent/negative RDAP/ASN resolution failure (no valid abuse contact or ASN):** commit local
            effects + Move to Junk normally with **`arf_state = 'not_sent'`** (`arf_reason =
            'destination_unavailable'`), zero ARF meter debits, zero DB lease row.
