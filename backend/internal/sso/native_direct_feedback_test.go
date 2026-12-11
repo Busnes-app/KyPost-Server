@@ -156,6 +156,21 @@ func TestNativeDirectFeedbackAttributionPrecedesWireAndCannotRetryUncertainty(t 
 	}
 }
 
+type deadlineCheckFeedback struct {
+	*state.Store
+	relayBindDeadlines int
+	missingDeadline    bool
+}
+
+func (f *deadlineCheckFeedback) RecordRelayDirectMessage(ctx context.Context, messageID, directID string, now int64) error {
+	if _, ok := ctx.Deadline(); !ok {
+		f.missingDeadline = true
+	} else {
+		f.relayBindDeadlines++
+	}
+	return f.Store.RecordRelayDirectMessage(ctx, messageID, directID, now)
+}
+
 func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
 	ctx, now := context.Background(), time.Now()
 	const orgA = "11111111-1111-4111-8111-111111111111"
@@ -206,6 +221,7 @@ func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
 	}
 	defer ledger.Close()
 	admitter := sendadmit.Admitter{Store: ledger, Tenancy: cache, LocalDomains: domains.InternalSendDomains()}
+	checkedFeedback := &deadlineCheckFeedback{Store: ledger}
 	signer, _ := testCellSigner(t, secrets)
 	sender := NativeOutbound{
 		ConfigDir:  cfgDir,
@@ -215,7 +231,7 @@ func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
 		Domains:    domains,
 		Settings:   settings,
 		SendLedger: ledger,
-		Feedback:   ledger,
+		Feedback:   checkedFeedback,
 		CellSigner: signer,
 		Orgs:       &tenancy.Gate{DB: cache, Cells: []string{"eu-central-1"}},
 		Admission:  admitter.Admit,
@@ -260,6 +276,9 @@ func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
 	res, err := sender.Send(ctx, u.ID, id, job)
 	if err != nil || !res.Accepted || token == "" {
 		t.Fatalf("cross-cell relay send: res=%+v token=%q err=%v", res, token, err)
+	}
+	if checkedFeedback.missingDeadline || checkedFeedback.relayBindDeadlines != 1 {
+		t.Fatalf("RecordRelayDirectMessage must run with a bounded deadline: missing=%v count=%d", checkedFeedback.missingDeadline, checkedFeedback.relayBindDeadlines)
 	}
 	if gotUser, gotOrg, err := ledger.SESMessageAccount(ctx, "ses-cross-cell-99"); err != nil || gotUser != u.ID || gotOrg != orgA {
 		t.Fatalf("SESMessageAccount(relay ID) = (%q, %q, %v)", gotUser, gotOrg, err)

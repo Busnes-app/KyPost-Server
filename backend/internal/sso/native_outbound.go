@@ -818,11 +818,14 @@ func (s NativeOutbound) reconcileOutboundFeedback(ctx context.Context, box *mail
 var sesRecordRetries = []time.Duration{0, 250 * time.Millisecond, time.Second, 4 * time.Second}
 
 func (s NativeOutbound) recordRelayDirectMessage(ctx context.Context, c nativeOutboundClaim, messageID, directID string) bool {
-	ctx = context.WithoutCancel(ctx)
+	base := context.WithoutCancel(ctx)
 	var err error
 	for _, wait := range sesRecordRetries {
 		time.Sleep(wait)
-		if err = s.Feedback.RecordRelayDirectMessage(ctx, messageID, directID, time.Now().Unix()); err == nil {
+		attempt, cancel := context.WithTimeout(base, 5*time.Second)
+		err = s.Feedback.RecordRelayDirectMessage(attempt, messageID, directID, time.Now().Unix())
+		cancel()
+		if err == nil {
 			return true
 		}
 	}
