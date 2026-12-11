@@ -778,12 +778,21 @@ effects run outside that transaction, with explicit durable input/fence contract
             attachments);
           - the parent `junk_senders` row (`junk_sender_id`) `FOR UPDATE`;
           - the caller's own `spam_report_intents` row `FOR UPDATE`.
-          If `intent_status = 'canceled'` already (e.g., **Not Spam** arriving during a deliberate
-          reactivation's cache-miss RDAP/ASN lookup, or retrying a pending reversal), lock only the caller's
-          own `spam_report_intents` row `FOR UPDATE` (its parent links were already deleted on prior
-          cancellation), increment `intent_generation = intent_generation + 1` (fencing any in-flight
-          reactivation carrying the previous `expected_generation`!), keep `undo_move_state = 'pending'`
-          (preserving `undo_move_folder`), commit, and run step 3 idempotently.
+          If `intent_status = 'canceled'` already, lock only the caller's own `spam_report_intents` row `FOR
+          UPDATE` (its parent links were already deleted on prior cancellation) and handle the two subcases
+          distinctly:
+          - **Pending reversal retry (`undo_move_state = 'pending'`):** Do **not** change `intent_generation` or
+            `undo_move_folder` (preserving the reversal authority captured when `active → canceled` committed);
+            commit/release the PostgreSQL lock and run step 3 idempotently to finish driving `undo_move_state`
+            to `'done'`.
+          - **Completed cancellation fence (`undo_move_state = 'done'`, e.g., **Not Spam** arriving to fence an
+            in-flight deliberate reactivation or paused 50/day overflow, or a duplicate retry after
+            completion):** Increment `intent_generation = intent_generation + 1` (fencing any racing
+            reactivation carrying the previous `expected_generation`), **explicitly force `undo_move_folder =
+            false`** (never preserving folder-move authority from an earlier generation), set `undo_move_state =
+            'pending'`, commit, and run step 3 idempotently (which advances `cancel_fence_generation` under the
+            mailbox write lock, performs **zero** folder move because `undo_move_folder = false`, and CASes
+            `undo_move_state = 'done', undo_move_folder = false`).
    2. Under those locks (Case B, `active → canceled`): set `intent_status = 'canceled'`, increment
       `intent_generation = intent_generation + 1` (preserving `last_active_generation`), set `undo_move_state
       = 'pending'` and `undo_move_folder` (per step 1), flip `arf_state` from `rate_limited` to `canceled`
@@ -804,10 +813,12 @@ effects run outside that transaction, with explicit durable input/fence contract
       `undo_move_folder = true` AND** zero other active message-junk links remain on `(mailbox_id,
       message_id)` (a separate explicit "Move to Inbox" folder action moves the shared message without
       canceling any other member's report intent). Then run a generation-fenced CAS `UPDATE
-      spam_report_intents SET undo_move_state = 'done' WHERE intent_id = $1 AND intent_generation = $2 AND
-      undo_move_state = 'pending'` in PostgreSQL.
+      spam_report_intents SET undo_move_state = 'done', undo_move_folder = false WHERE intent_id = $1 AND
+      intent_generation = $2 AND undo_move_state = 'pending'` in PostgreSQL (clearing `undo_move_folder` on
+      completion so no completed cancellation ever retains stale folder-move authority).
    4. A client retry of **Not Spam** when `intent_status = 'canceled'` and `undo_move_state = 'pending'`
-      re-runs step 3 idempotently until `undo_move_state = 'done'`.
+      re-runs step 3 idempotently without changing `intent_generation` or `undo_move_folder` until
+      `undo_move_state = 'done'` (and `undo_move_folder = false`).
    5. Already-`in_flight`/`sent`/`unknown` external ARFs, already-`in_flight`/`submitted`/`unknown` Spamhaus
       submissions, and Krotri-sender complaints (including `krotri_state = 'in_flight'`) are irreversible by
       the user.
@@ -1291,7 +1302,11 @@ None of these can be done by agents.
     message-junk link without moving the shared mailbox folder (`undo_move_folder = false`, proving own-consent
     withdrawal survives both capability revocation and mailbox removal), while post-revocation/post-removal
     `/state` reads return `next_expected_generation: null` for both `active` `rate_limited` and `canceled`
-    intents, and new reports or reactivation are refused with `403`; pausing a `429` `rate_limited` retry or
+    intents, and new reports or reactivation are refused with `403`; completing a cancellation while authorized
+    (`undo_move_state = 'done'`, clearing `undo_move_folder = false`), removing `mailbox_members` membership
+    while leaving write/report capability active, moving the shared message back to Junk, and retrying **Not
+    Spam** advances the fence with `undo_move_folder = false` and leaves the shared message in Junk (proving no
+    stale folder-move authority survives across generations); pausing a `429` `rate_limited` retry or
     submit after RDAP/ASN lookup, revoking the actor's report capability or removing their `mailbox_members`
     membership under exclusive `mailbox_capability_lock_id`, and resuming returns `403` with zero
     `arf_inflight_leases`, zero 7-scope ARF meter debits, zero state change, and zero outbound SMTP attempt;
