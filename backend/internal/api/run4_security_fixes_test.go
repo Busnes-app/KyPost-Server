@@ -438,6 +438,7 @@ func TestIMAPTestRefusesPartialCredentialOverride(t *testing.T) {
 func TestWebPushSubscriptionEndpointIsScreened(t *testing.T) {
 	srv, u := newTestServerWithUser(t)
 
+	p256dh, auth := validWebPushKeys(t)
 	for _, endpoint := range []string{
 		"http://169.254.169.254/latest/meta-data",
 		"http://127.0.0.1:11434/api/pull",
@@ -446,7 +447,7 @@ func TestWebPushSubscriptionEndpointIsScreened(t *testing.T) {
 	} {
 		body, _ := json.Marshal(map[string]any{
 			"endpoint": endpoint,
-			"keys":     map[string]string{"p256dh": "BParkedPublicKeyValue", "auth": "c2VjcmV0MTIzNDU2Nzg"},
+			"keys":     map[string]string{"p256dh": p256dh, "auth": auth},
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/notifications/subscriptions", bytes.NewReader(body))
 		authRequestAs(srv, req, u.ID)

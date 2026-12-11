@@ -328,6 +328,42 @@ type UserSettings struct {
 	// MaskedAddresses are the user's own masked and disposable addresses,
 	// never removed: a deleted one stays here and reserved in the ledger.
 	MaskedAddresses []MaskedAddress `yaml:"maskedAddresses,omitempty" json:"-"`
+	// PendingNotices are change notices written with the change and not yet
+	// in the user's inbox; coalesced to one per setting kind (newest change
+	// time). The poller delivers and removes them, retrying for up to 7 days.
+	PendingNotices []PendingNotice `yaml:"pendingNotices,omitempty" json:"-"`
+}
+
+// PendingNotice says that What, a setting that goes out in the user's name,
+// changed at At (unix seconds).
+type PendingNotice struct {
+	ID   string `yaml:"id"`
+	What string `yaml:"what"`
+	At   int64  `yaml:"at"`
+}
+
+// MaxPendingNotices caps distinct pending setting-change notice kinds per user.
+// QueueNotice coalesces by What (one pending notice per setting kind, keeping
+// the newest change time), so a burst on one setting cannot evict another
+// kind's notice.
+const MaxPendingNotices = 20
+
+// QueueNotice records, in the settings write that changes what, the notice
+// the user is owed. Repeated undelivered changes to the same setting kind
+// coalesce into one pending notice with a fresh ID and the newest change time.
+// Call it inside UpdateUserSettings.
+func (s *UserSettings) QueueNotice(what string) {
+	at := time.Now().Unix()
+	for _, n := range s.PendingNotices {
+		if n.What == what && n.At > at {
+			at = n.At
+		}
+	}
+	s.PendingNotices = slices.DeleteFunc(s.PendingNotices, func(n PendingNotice) bool { return n.What == what })
+	s.PendingNotices = append(s.PendingNotices, PendingNotice{ID: crand.Text(), What: what, At: at})
+	if n := len(s.PendingNotices) - MaxPendingNotices; n > 0 {
+		s.PendingNotices = s.PendingNotices[n:]
+	}
 }
 
 // MaskedAddress is a user-made address on the owner's primary mailbox, a

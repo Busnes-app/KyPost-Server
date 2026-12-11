@@ -951,11 +951,11 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/forwarding/confirm", withPublicRoute(s.handleForwardingConfirm))
 	mux.HandleFunc("POST /api/forwarding/feedback", withTokenAuth(s.handleForwardFeedback))
 	mux.HandleFunc("GET /api/mail/signatures", s.withMailAuth(s.handleSignatures))
-	mux.HandleFunc("PUT /api/mail/signatures", s.withAuth(s.handleSignatures))
+	mux.HandleFunc("PUT /api/mail/signatures", s.withAuth(withActionDigestLimit(256<<10, s.withSettingStepUp(false, s.handleSignatures))))
 	mux.HandleFunc("GET /api/mail/send-delay", s.withMailAuth(s.handleSendDelay))
 	mux.HandleFunc("PUT /api/mail/send-delay", s.withAuth(s.handleSendDelay))
 	mux.HandleFunc("GET /api/mail/out-of-office", s.withMailAuth(s.handleOutOfOffice))
-	mux.HandleFunc("PUT /api/mail/out-of-office", s.withAuth(s.handleOutOfOffice))
+	mux.HandleFunc("PUT /api/mail/out-of-office", s.withAuth(withActionDigest(s.withSettingStepUp(true, s.handleOutOfOffice))))
 	mux.HandleFunc("GET /api/mail/attachments", s.withMailAuth(s.withMailbox(s.handleMailAttachmentList)))
 	mux.HandleFunc("GET /api/mail/attachment", s.withMailAuth(s.withMailbox(s.handleMailAttachmentDownload)))
 }

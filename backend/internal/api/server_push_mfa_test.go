@@ -92,7 +92,7 @@ func TestPushEnableAndStatusAndDeviceToggle(t *testing.T) {
 		t.Fatalf("toggle: status=%d body=%s", toggleRec.Code, toggleRec.Body.String())
 	}
 	store, _ := srv.userStore(u.ID)
-	if d, _ := store.GetNativeDevice("dev-pia"); d.MFAApprover {
+	if d, _, err := store.GetNativeDevice("dev-pia"); err != nil || d.MFAApprover {
 		t.Fatalf("expected approver cleared after toggle")
 	}
 }

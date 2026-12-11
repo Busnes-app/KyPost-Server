@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"strings"
 )
 
 var ErrNativeSendDevice = errors.New("queued device authority changed; retain the job and reconcile before sending")
@@ -32,12 +33,21 @@ func (s *Store) WithNativeSendDevice(ctx context.Context, deviceID string, actio
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	d, err := scanDevice(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM native_devices WHERE device_id=?`, deviceID))
+	d, err := scanDeviceRaw(tx.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM native_devices WHERE device_id=?`, deviceID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNativeSendDevice
 	}
 	if err != nil {
 		return err
+	}
+	if strings.HasPrefix(d.Auth, pushAuthPrefix) {
+		scope, err := loadPushAuthScope(tx)
+		if err != nil {
+			return err
+		}
+		if d.Auth, err = openPushAuth(scope, "native_devices", d.DeviceID, d.Auth); err != nil {
+			return err
+		}
 	}
 	if err = action(d); err != nil {
 		return err

@@ -131,17 +131,39 @@ func importStateFile(tx *sql.Tx, sf stateFile) error {
 		}
 	}
 
+	var dbScope string
+	if len(sf.Notifications) > 0 || len(sf.NativeDevices) > 0 {
+		var err error
+		dbScope, err = ensurePushAuthScope(tx)
+		if err != nil {
+			return err
+		}
+	}
+
 	for i, n := range sf.Notifications {
+		plain, err := openPushAuth(sf.PushAuthScope, "notifications", n.Endpoint, n.Auth)
+		if err != nil {
+			return err
+		}
+		sealed, err := sealPushAuth(dbScope, "notifications", n.Endpoint, plain)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(
 			`INSERT INTO notifications(endpoint, auth, p256dh, user_agent, updated_at, seq)
 			 VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO NOTHING`,
-			n.Endpoint, n.Auth, n.P256DH, n.UserAgent, n.UpdatedAt, i); err != nil {
+			n.Endpoint, sealed, n.P256DH, n.UserAgent, n.UpdatedAt, i); err != nil {
 			return err
 		}
 	}
 
 	for i, d := range sf.NativeDevices {
-		if err := insertDevice(tx, d, i); err != nil {
+		plain, err := openPushAuth(sf.PushAuthScope, "native_devices", d.DeviceID, d.Auth)
+		if err != nil {
+			return err
+		}
+		d.Auth = plain
+		if err := insertDevice(tx, dbScope, d, i); err != nil {
 			return err
 		}
 	}

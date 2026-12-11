@@ -497,11 +497,11 @@ func TestNativeDeregisterRemovesOnlyItself(t *testing.T) {
 	if err != nil {
 		t.Fatalf("userStore: %v", err)
 	}
-	if _, ok := store.GetNativeDevice(deviceID); ok {
-		t.Fatalf("device %q still present after self-deregister", deviceID)
+	if _, ok, err := store.GetNativeDevice(deviceID); err != nil || ok {
+		t.Fatalf("device %q still present after self-deregister (err=%v)", deviceID, err)
 	}
-	if _, ok := store.GetNativeDevice(otherID); !ok {
-		t.Fatalf("unrelated device %q was removed by another device's deregister call", otherID)
+	if _, ok, err := store.GetNativeDevice(otherID); err != nil || !ok {
+		t.Fatalf("unrelated device %q was removed by another device's deregister call (err=%v)", otherID, err)
 	}
 
 	// The now-removed device's credentials no longer authenticate.
@@ -521,8 +521,8 @@ func TestNativeDeregisterRemovesOnlyItself(t *testing.T) {
 	if garbageRec.Code != http.StatusUnauthorized {
 		t.Fatalf("garbage-credential deregister status = %d, want %d", garbageRec.Code, http.StatusUnauthorized)
 	}
-	if _, ok := store.GetNativeDevice(otherID); !ok {
-		t.Fatalf("device %q was removed by a mismatched-secret deregister attempt", otherID)
+	if _, ok, err := store.GetNativeDevice(otherID); err != nil || !ok {
+		t.Fatalf("device %q was removed by a mismatched-secret deregister attempt (err=%v)", otherID, err)
 	}
 
 	// The unrelated device's real credentials still work untouched.
@@ -573,7 +573,7 @@ func TestNativeRefreshReplacesOnlyThePushToken(t *testing.T) {
 	if _, err := store.SetNativeDeviceMFAApprover(id, false); err != nil {
 		t.Fatal(err)
 	}
-	before, _ := store.GetNativeDevice(id)
+	before, _, _ := store.GetNativeDevice(id)
 	refresh := func(deviceID, deviceSecret, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/notifications/native/refresh", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -585,7 +585,7 @@ func TestNativeRefreshReplacesOnlyThePushToken(t *testing.T) {
 	if rec := refresh(id, secret, `{"deviceToken":"new-fcm-token-123","transport":"fcm"}`); rec.Code != http.StatusOK {
 		t.Fatalf("refresh: %d %s", rec.Code, rec.Body.String())
 	}
-	after, _ := store.GetNativeDevice(id)
+	after, _, _ := store.GetNativeDevice(id)
 	if after.PushToken != "new-fcm-token-123" || after.MFAApprover || after.SecretHash != before.SecretHash || after.DeviceID != id {
 		t.Fatalf("after refresh: %+v", after)
 	}

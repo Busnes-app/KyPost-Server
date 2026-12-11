@@ -26,7 +26,14 @@ func (s *Server) putDeviceEnvelope(w http.ResponseWriter, r *http.Request, userI
 		http.Error(w, "state unavailable", http.StatusInternalServerError)
 		return
 	}
-	device, ok := store.GetNativeDevice(deviceID)
+	device, ok, err := store.GetNativeDevice(deviceID)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("failed to read native device", "user_id", userID, "device_id", deviceID, "error", err.Error())
+		}
+		http.Error(w, "state unavailable", http.StatusInternalServerError)
+		return
+	}
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no such paired device"})
 		return
@@ -107,7 +114,15 @@ func (s *Server) clearDeviceEnrollment(w http.ResponseWriter, userID, deviceID s
 		http.Error(w, "state unavailable", http.StatusInternalServerError)
 		return false
 	}
-	if _, ok := store.GetNativeDevice(deviceID); !ok {
+	_, ok, err := store.GetNativeDevice(deviceID)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("failed to read native device", "user_id", userID, "device_id", deviceID, "error", err.Error())
+		}
+		http.Error(w, "the sealing was removed but the device's enrollment could not be cleared; retry", http.StatusInternalServerError)
+		return false
+	}
+	if !ok {
 		return true
 	}
 	if err := store.SetNativeDeviceEncryptionEnrolled(deviceID, false); err != nil {
@@ -157,7 +172,14 @@ func (s *Server) requireCurrentGeneration(w http.ResponseWriter, ac AuthContext,
 		http.Error(w, "state unavailable", http.StatusInternalServerError)
 		return false
 	}
-	device, ok := store.GetNativeDevice(ac.DeviceID)
+	device, ok, err := store.GetNativeDevice(ac.DeviceID)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("failed to read native device", "user_id", ac.UserID, "device_id", ac.DeviceID, "error", err.Error())
+		}
+		http.Error(w, "state unavailable", http.StatusInternalServerError)
+		return false
+	}
 	if !ok || !device.EncryptionEnrolled || device.EnrolledGeneration != current || !strings.EqualFold(device.EnrolledFingerprint, u.PGPFingerprint) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":                "this device holds retired key material; enroll it again before sending",

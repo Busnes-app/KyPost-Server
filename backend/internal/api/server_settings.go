@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -341,8 +342,9 @@ func (s *Server) handleTuning(w http.ResponseWriter, r *http.Request) {
 
 // handleSignatures reads/writes the CALLING account's email signatures, the
 // one copy every client (web, Android, Mac, Linux) inserts from. GET is on
-// withMailAuth so a paired device reads the same set; PUT stays on withAuth,
-// like the other settings writes, and replaces the whole document.
+// withMailAuth so a paired device reads the same set; PUT is on withAuth and
+// withSettingStepUp, replaces the whole document, and a change is noticed to
+// the user's inbox.
 //
 // Signatures are plain text (see config.Signature): nothing here stores or
 // returns markup, so there is no HTML to sanitize on either side.
@@ -375,6 +377,9 @@ func (s *Server) handleSignatures(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := config.UpdateUserSettings(path, func(settings *config.UserSettings) error {
+			if !reflect.DeepEqual(settings.Signatures, prefs) {
+				settings.QueueNotice("email signatures")
+			}
 			settings.Signatures = prefs
 			return nil
 		}); err != nil {

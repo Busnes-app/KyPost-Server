@@ -82,8 +82,8 @@ func TestPairingTokenRequiresStepUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d, ok := store.GetNativeDevice("device-signon"); !ok || d.MFAApprover {
-		t.Fatalf("new device = %+v (found %v), want a non-approver", d, ok)
+	if d, ok, err := store.GetNativeDevice("device-signon"); err != nil || !ok || d.MFAApprover {
+		t.Fatalf("new device = %+v (found %v, err %v), want a non-approver", d, ok, err)
 	}
 }
 
@@ -186,17 +186,17 @@ func TestDeviceApproverFlagRequiresStepUp(t *testing.T) {
 	path := "/api/notifications/native/devices/dev-flag/mfa"
 
 	rec := deviceGrantCall(t, srv, u.ID, http.MethodPut, path, `{"approver":true}`)
-	if d, _ := store.GetNativeDevice("dev-flag"); rec.Code != http.StatusForbidden || d.MFAApprover {
+	if d, _, err := store.GetNativeDevice("dev-flag"); err != nil || rec.Code != http.StatusForbidden || d.MFAApprover {
 		t.Fatalf("session-only set: status %d approver %v, want 403 and unchanged", rec.Code, d.MFAApprover)
 	}
 
 	rec = deviceGrantCall(t, srv, u.ID, http.MethodPut, path, `{"approver":true,"authSecret":"`+userAuthSecret(srv, u.ID, deviceGrantPassword)+`"}`)
-	if d, _ := store.GetNativeDevice("dev-flag"); rec.Code != http.StatusOK || !d.MFAApprover {
+	if d, _, err := store.GetNativeDevice("dev-flag"); err != nil || rec.Code != http.StatusOK || !d.MFAApprover {
 		t.Fatalf("stepped-up set: status %d approver %v body %s", rec.Code, d.MFAApprover, rec.Body.String())
 	}
 
 	rec = deviceGrantCall(t, srv, u.ID, http.MethodPut, path, `{"approver":false}`)
-	if d, _ := store.GetNativeDevice("dev-flag"); rec.Code != http.StatusForbidden || !d.MFAApprover {
+	if d, _, err := store.GetNativeDevice("dev-flag"); err != nil || rec.Code != http.StatusForbidden || !d.MFAApprover {
 		t.Fatalf("session-only clear: status %d approver %v, want 403 and unchanged", rec.Code, d.MFAApprover)
 	}
 }

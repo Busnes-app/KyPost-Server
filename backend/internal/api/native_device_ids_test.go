@@ -149,7 +149,7 @@ func TestNativeDeviceNewIDDoesNotMergeByPushToken(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, found := store.GetNativeDevice(id); !found || id == oldID {
+			if _, found, err := store.GetNativeDevice(id); err != nil || !found || id == oldID {
 				t.Fatal("new server ID was replaced")
 			}
 			if _, _, ok, _ := s.deviceAuthFromRequest(deviceRequest(oldID, oldSecret)); !ok {

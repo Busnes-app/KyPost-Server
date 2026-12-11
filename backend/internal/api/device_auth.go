@@ -148,8 +148,11 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
-	dev, okDev, err := store.GetNativeDeviceStrict(deviceID)
+	dev, okDev, err := store.GetNativeDevice(deviceID)
 	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("device auth state read failed", "user_id", ownerID, "device_id", deviceID, "error", err.Error())
+		}
 		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}

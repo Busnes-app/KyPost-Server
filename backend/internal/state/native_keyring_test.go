@@ -129,7 +129,7 @@ func TestNativeDevicePushRefreshPreservesSSOAndConditionalRenew(t *testing.T) {
 	if err := st.UpsertNativeDeviceByID(refresh); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err := st.GetNativeDeviceStrict("dev-sso-1")
+	got, ok, err := st.GetNativeDevice("dev-sso-1")
 	if err != nil || !ok {
 		t.Fatalf("GetNativeDeviceStrict: ok=%v err=%v", ok, err)
 	}
@@ -235,10 +235,10 @@ func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
 	if len(pruned) != 1 || pruned[0] != "sso-expired-old" {
 		t.Fatalf("pruned = %v, want [sso-expired-old]", pruned)
 	}
-	if _, ok, err := st.GetNativeDeviceStrict("sso-expired-new"); err != nil || !ok {
+	if _, ok, err := st.GetNativeDevice("sso-expired-new"); err != nil || !ok {
 		t.Fatalf("newer expired SSO device should be preserved: ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := st.GetNativeDeviceStrict("legacy-1"); err != nil || !ok {
+	if _, ok, err := st.GetNativeDevice("legacy-1"); err != nil || !ok {
 		t.Fatalf("legacy device must never be pruned: ok=%v err=%v", ok, err)
 	}
 
@@ -264,7 +264,7 @@ func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert replacing expired slot: %v", err)
 	}
-	if _, ok, err := st.GetNativeDeviceStrict("sso-expired-new"); err != nil || ok {
+	if _, ok, err := st.GetNativeDevice("sso-expired-new"); err != nil || ok {
 		t.Fatalf("second expired SSO device should have been pruned at cap: ok=%v err=%v", ok, err)
 	}
 

@@ -264,7 +264,7 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev, ok, err := uStore.GetNativeDeviceStrict(ex.DeviceID)
+	dev, ok, err := uStore.GetNativeDevice(ex.DeviceID)
 	if err != nil || !ok {
 		t.Fatalf("GetNativeDeviceStrict: ok=%v err=%v", ok, err)
 	}
@@ -852,7 +852,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 
 	// Idle renewal on authenticated use: wind expires_at back by 1 hour (still live) and
 	// confirm a valid request advances it forward without exceeding hard_expires_at.
-	dev, ok, err := uStore.GetNativeDeviceStrict(ex.DeviceID)
+	dev, ok, err := uStore.GetNativeDevice(ex.DeviceID)
 	if err != nil || !ok {
 		t.Fatalf("get device: %v %v", ok, err)
 	}
@@ -863,7 +863,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil); r.Code != http.StatusOK {
 		t.Fatalf("active native device bootstrap: %d %s", r.Code, r.Body)
 	}
-	devAfter, _, _ := uStore.GetNativeDeviceStrict(ex.DeviceID)
+	devAfter, _, _ := uStore.GetNativeDevice(ex.DeviceID)
 	if devAfter.ExpiresAt <= oldExp || devAfter.ExpiresAt > dev.HardExpiresAt {
 		t.Fatalf("expected idle renewal between %d and %d, got %d", oldExp, dev.HardExpiresAt, devAfter.ExpiresAt)
 	}
@@ -1372,7 +1372,7 @@ func TestNativeExchangePrunesExpiredSSODevicesAtLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	dev, ok, err := st.GetNativeDeviceStrict(newerEx.DeviceID)
+	dev, ok, err := st.GetNativeDevice(newerEx.DeviceID)
 	if err != nil || !ok {
 		t.Fatalf("get newer device: ok=%v err=%v", ok, err)
 	}
@@ -1421,7 +1421,7 @@ func TestNativeExchangePrunesExpiredSSODevicesAtLimit(t *testing.T) {
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("exchange #1 at cap = %d %s, want 200", rec1.Code, rec1.Body.String())
 	}
-	if _, ok, err := st.GetNativeDeviceStrict("dev-expired-oldest"); err != nil || ok {
+	if _, ok, err := st.GetNativeDevice("dev-expired-oldest"); err != nil || ok {
 		t.Fatalf("dev-expired-oldest should be pruned: ok=%v err=%v", ok, err)
 	}
 	expRec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", newerEx.DeviceID, newerEx.DeviceSecret, nil)
@@ -1434,7 +1434,7 @@ func TestNativeExchangePrunesExpiredSSODevicesAtLimit(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("exchange #2 at cap = %d %s, want 200", rec2.Code, rec2.Body.String())
 	}
-	if _, ok, err := st.GetNativeDeviceStrict(newerEx.DeviceID); err != nil || ok {
+	if _, ok, err := st.GetNativeDevice(newerEx.DeviceID); err != nil || ok {
 		t.Fatalf("newerEx should be pruned on 2nd cap insert: ok=%v err=%v", ok, err)
 	}
 
@@ -1568,14 +1568,14 @@ func TestNativeDeviceLiveRowPlusTombstoneFaultRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	liveDev1, ok, err := uStore.GetNativeDeviceStrict(dev1.DeviceID)
+	liveDev1, ok, err := uStore.GetNativeDevice(dev1.DeviceID)
 	if err != nil || !ok {
-		t.Fatalf("GetNativeDeviceStrict(dev1): ok=%v err=%v", ok, err)
+		t.Fatalf("GetNativeDevice(dev1): ok=%v err=%v", ok, err)
 	}
 	if err := srv.recordRevokedNativeDevice(context.Background(), liveDev1); err != nil {
 		t.Fatalf("recordRevokedNativeDevice: %v", err)
 	}
-	if _, stillLive, err := uStore.GetNativeDeviceStrict(dev1.DeviceID); err != nil || !stillLive {
+	if _, stillLive, err := uStore.GetNativeDevice(dev1.DeviceID); err != nil || !stillLive {
 		t.Fatalf("expected live row to remain for fault simulation: ok=%v err=%v", stillLive, err)
 	}
 

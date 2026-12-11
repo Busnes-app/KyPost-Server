@@ -40,3 +40,37 @@ func TestOOORemoteTextsSurviveReorderedAnswers(t *testing.T) {
 		t.Fatal("a full list refused a text it holds")
 	}
 }
+
+// Repeated undelivered changes to one setting kind coalesce into a single
+// pending notice with the newest change time and a fresh ID, so a burst cannot
+// evict another setting kind's notice.
+func TestQueueNoticeCoalescesByKindKeepingNewest(t *testing.T) {
+	var st UserSettings
+	st.QueueNotice("out-of-office reply")
+	ooo := st.PendingNotices[0]
+
+	oldAt := time.Now().Unix() - 120
+	st.PendingNotices = append(st.PendingNotices, PendingNotice{ID: "sig-old", What: "email signatures", At: oldAt})
+	for range MaxPendingNotices + 10 {
+		st.QueueNotice("email signatures")
+	}
+	if len(st.PendingNotices) != 2 {
+		t.Fatalf("pending = %d (%+v), want 2 coalesced notices", len(st.PendingNotices), st.PendingNotices)
+	}
+	if st.PendingNotices[0] != ooo {
+		t.Fatalf("other setting notice was evicted or modified: got %+v, want %+v", st.PendingNotices[0], ooo)
+	}
+	sig := st.PendingNotices[1]
+	if sig.What != "email signatures" || sig.ID == "" || sig.ID == "sig-old" || sig.At < oldAt {
+		t.Fatalf("coalesced signature notice = %+v, want fresh ID and At >= %d", sig, oldAt)
+	}
+
+	// Clock skew backwards still keeps the newest change time and rotates ID.
+	future := time.Now().Unix() + 300
+	st.PendingNotices[1].At = future
+	prevID := st.PendingNotices[1].ID
+	st.QueueNotice("email signatures")
+	if len(st.PendingNotices) != 2 || st.PendingNotices[1].At != future || st.PendingNotices[1].ID == prevID {
+		t.Fatalf("after clock-skew coalesce = %+v, want At=%d and rotated ID", st.PendingNotices, future)
+	}
+}
