@@ -1,6 +1,6 @@
 # KyPost: spam reporting in and out
 
-2026-12-10 · Draft for owner approval. This document does not enable a feature or change a launch gate.
+2026-12-10 · Approved by the owner, 11 Dec 2026. This document does not enable a feature or change a launch gate.
 
 ## What the owner asked for
 
@@ -263,3 +263,8 @@ None of these can be done by agents.
    that runs the intake route.
 2. **Thresholds.** The numbers in §5 (5 addresses, 3 orgs, 25%) and §4 (10 reports per day) are starting values.
    They need owner approval or adjustment.
+
+### Owner answers — 11 Dec 2026
+
+Approved as written: the §4 and §5 starting thresholds (5 addresses, 3 paid orgs, 25% of receiving orgs, 10
+outside reports per account per day) and `fb.krotrimail.com` as the hosted `feedbackDomain`.
