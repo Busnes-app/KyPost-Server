@@ -186,3 +186,95 @@ func TestRevokedNativeDeviceTombstoneRetention(t *testing.T) {
 		t.Fatalf("purged tombstone should be gone: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Now().UTC()
+
+	// Fill MaxNativeDevices with 1 legacy device, 2 expired SSO devices (older + newer),
+	// and MaxNativeDevices-3 live SSO devices.
+	if err := st.UpsertNativeDeviceByID(NativeDevice{
+		DeviceID: "legacy-1", Platform: "android", SecretHash: "sha256:leg",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertNativeDeviceByID(NativeDevice{
+		DeviceID: "sso-expired-old", Platform: "android", SecretHash: "sha256:old",
+		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
+		ExpiresAt: now.Add(-48 * time.Hour).Unix(), HardExpiresAt: now.Add(10 * 24 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertNativeDeviceByID(NativeDevice{
+		DeviceID: "sso-expired-new", Platform: "android", SecretHash: "sha256:new",
+		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
+		ExpiresAt: now.Add(-1 * time.Hour).Unix(), HardExpiresAt: now.Add(10 * 24 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < MaxNativeDevices-3; i++ {
+		if err := st.UpsertNativeDeviceByID(NativeDevice{
+			DeviceID: fmt.Sprintf("sso-live-%d", i), Platform: "android", SecretHash: "sha256:live",
+			SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
+			ExpiresAt: now.Add(NativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(NativeDeviceHardTTL).Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pruning at cap removes ONLY the oldest expired SSO device, leaving the newer
+	// expired SSO device intact so it can still answer session_expired.
+	pruned, err := st.PruneExpiredNativeSSODevicesForSlot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pruned) != 1 || pruned[0] != "sso-expired-old" {
+		t.Fatalf("pruned = %v, want [sso-expired-old]", pruned)
+	}
+	if _, ok, err := st.GetNativeDeviceStrict("sso-expired-new"); err != nil || !ok {
+		t.Fatalf("newer expired SSO device should be preserved: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := st.GetNativeDeviceStrict("legacy-1"); err != nil || !ok {
+		t.Fatalf("legacy device must never be pruned: ok=%v err=%v", ok, err)
+	}
+
+	// Below cap, pruning is a no-op.
+	pruned, err = st.PruneExpiredNativeSSODevicesForSlot(now)
+	if err != nil || len(pruned) != 0 {
+		t.Fatalf("below-cap prune = (%v, %v), want ([], nil)", pruned, err)
+	}
+
+	// Re-filling to cap and inserting another live device automatically prunes the
+	// remaining expired SSO device inside UpsertNativeDeviceByID.
+	if err := st.UpsertNativeDeviceByID(NativeDevice{
+		DeviceID: "sso-live-extra-1", Platform: "android", SecretHash: "sha256:e1",
+		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
+		ExpiresAt: now.Add(NativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(NativeDeviceHardTTL).Unix(),
+	}); err != nil {
+		t.Fatalf("insert at cap-1: %v", err)
+	}
+	if err := st.UpsertNativeDeviceByID(NativeDevice{
+		DeviceID: "sso-live-extra-2", Platform: "android", SecretHash: "sha256:e2",
+		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
+		ExpiresAt: now.Add(NativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(NativeDeviceHardTTL).Unix(),
+	}); err != nil {
+		t.Fatalf("insert replacing expired slot: %v", err)
+	}
+	if _, ok, err := st.GetNativeDeviceStrict("sso-expired-new"); err != nil || ok {
+		t.Fatalf("second expired SSO device should have been pruned at cap: ok=%v err=%v", ok, err)
+	}
+
+	// Now all MaxNativeDevices slots are live/legacy: another insert must return ErrRegistrationLimit.
+	err = st.UpsertNativeDeviceByID(NativeDevice{
+		DeviceID: "sso-live-overflow", Platform: "android", SecretHash: "sha256:ov",
+		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
+		ExpiresAt: now.Add(NativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(NativeDeviceHardTTL).Unix(),
+	})
+	if !errors.Is(err, ErrRegistrationLimit) {
+		t.Fatalf("all-live overflow err = %v, want ErrRegistrationLimit", err)
+	}
+}

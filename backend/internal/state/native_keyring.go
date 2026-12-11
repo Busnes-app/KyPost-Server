@@ -223,3 +223,65 @@ func (s *Store) GetRevokedNativeDevice(ctx context.Context, deviceID string, now
 	}
 	return rec, true, nil
 }
+
+// PruneExpiredNativeSSODevicesForSlot removes just enough oldest-expired native SSO
+// devices (sso_issuer != ”) to free one slot beneath MaxNativeDevices, preserving newer
+// expired devices so they can still answer session_expired. Legacy paired devices are
+// never pruned.
+func (s *Store) PruneExpiredNativeSSODevicesForSlot(now time.Time) ([]string, error) {
+	var pruned []string
+	err := s.tx(func(tx *sql.Tx) error {
+		n, err := countRows(tx, "native_devices")
+		if err != nil {
+			return err
+		}
+		if n < MaxNativeDevices {
+			return nil
+		}
+		pruned, err = pruneExpiredNativeSSODevicesTx(tx, now.UTC().Unix(), n-MaxNativeDevices+1)
+		return err
+	})
+	return pruned, err
+}
+
+func pruneExpiredNativeSSODevicesTx(tx *sql.Tx, nowUnix int64, need int) ([]string, error) {
+	if need <= 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(
+		`SELECT device_id FROM native_devices
+		 WHERE sso_issuer != ''
+		   AND ((expires_at > 0 AND expires_at <= ?) OR (hard_expires_at > 0 AND hard_expires_at <= ?))
+		 ORDER BY
+		   CASE
+		     WHEN expires_at > 0 AND (hard_expires_at = 0 OR expires_at <= hard_expires_at) THEN expires_at
+		     ELSE hard_expires_at
+		   END ASC,
+		   seq ASC
+		 LIMIT ?`,
+		nowUnix, nowUnix, need)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec(`DELETE FROM native_devices WHERE device_id = ?`, id); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}

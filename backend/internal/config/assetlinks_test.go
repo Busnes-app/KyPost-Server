@@ -7,8 +7,10 @@ import (
 	"testing"
 )
 
+const testValidAssetLinksJSON = `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`
+
 func TestLoadAndroidAssetLinks(t *testing.T) {
-	good := `[{"relation":["delegate_permission/common.handle_all_urls"]}]`
+	good := testValidAssetLinksJSON
 	file := filepath.Join(t.TempDir(), "assetlinks.json")
 	if err := os.WriteFile(file, []byte(good+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -25,17 +27,34 @@ func TestLoadAndroidAssetLinks(t *testing.T) {
 			t.Fatalf("unset strict=%v: got (%q, %v), want (\"\", nil)", strict, got, err)
 		}
 	}
+	if !IsValidAndroidAssetLinks(good) {
+		t.Fatal("IsValidAndroidAssetLinks rejected valid statement")
+	}
+	if IsValidAndroidAssetLinks("") {
+		t.Fatal("IsValidAndroidAssetLinks accepted empty string")
+	}
 	for name, raw := range map[string]string{
-		"missing file": filepath.Join(t.TempDir(), "none.json"),
-		"not an array": `{"a":1}`,
-		"truncated":    `[{"a"`,
-		"empty array":  `[]`,
+		"missing file":     filepath.Join(t.TempDir(), "none.json"),
+		"not an array":     `{"a":1}`,
+		"truncated":        `[{"a"`,
+		"empty array":      `[]`,
+		"missing target":   `[{"relation":["delegate_permission/common.handle_all_urls"]}]`,
+		"wrong namespace":  `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"web","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`,
+		"wrong relation":   `[{"relation":["delegate_permission/common.get_login_creds"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`,
+		"rogue package":    `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.evil.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`,
+		"empty certs":      `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":[]}}]`,
+		"short cert":       `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["AA:BB"]}}]`,
+		"lowercase cert":   `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff"]}}]`,
+		"trailing garbage": good + `[]`,
 	} {
 		if got, err := LoadAndroidAssetLinks(raw, true); err == nil || got != "" || !strings.Contains(err.Error(), AndroidAssetLinksEnv) {
 			t.Errorf("%s: strict must refuse, got (%q, %v)", name, got, err)
 		}
 		if got, err := LoadAndroidAssetLinks(raw, false); err != nil || got != "" {
 			t.Errorf("%s: non-strict must ignore, got (%q, %v)", name, got, err)
+		}
+		if IsValidAndroidAssetLinks(raw) {
+			t.Errorf("%s: IsValidAndroidAssetLinks accepted invalid value", name)
 		}
 	}
 }
@@ -52,9 +71,8 @@ func TestAndroidAssetLinksEnvStrictness(t *testing.T) {
 	if _, err := AndroidAssetLinks(); err == nil || !strings.Contains(err.Error(), AndroidAssetLinksEnv) {
 		t.Fatalf("multi mode accepted bad value: %v", err)
 	}
-	good := `[{"relation":["delegate_permission/common.handle_all_urls"]}]`
-	t.Setenv(AndroidAssetLinksEnv, good)
-	if got, err := AndroidAssetLinks(); err != nil || got != good {
-		t.Fatalf("multi mode good value: got (%q, %v), want (%q, nil)", got, err, good)
+	t.Setenv(AndroidAssetLinksEnv, testValidAssetLinksJSON)
+	if got, err := AndroidAssetLinks(); err != nil || got != testValidAssetLinksJSON {
+		t.Fatalf("multi mode good value: got (%q, %v), want (%q, nil)", got, err, testValidAssetLinksJSON)
 	}
 }

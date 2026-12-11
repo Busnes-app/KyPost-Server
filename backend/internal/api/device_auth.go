@@ -221,10 +221,23 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, 0
 	}
-	// Native SSO keyring devices enforce 30-day idle / 90-day hard lifetimes and renew
-	// their idle deadline conditionally at most once every 5 minutes. Legacy paired devices
-	// (SSOIssuer == "") keep their non-expiring lifetime.
+	// Native SSO keyring devices verify that current SSO settings and the account's SSO
+	// link still match the issuer/client/subject that minted the credential, enforce
+	// 30-day idle / 90-day hard lifetimes, and renew their idle deadline conditionally at
+	// most once every 5 minutes. Legacy paired devices (SSOIssuer == "") keep their
+	// non-expiring lifetime.
 	if dev.SSOIssuer != "" {
+		if s.ssoStore == nil {
+			s.deviceLockout.cancelAttempt(strike)
+			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+		}
+		settings := s.ssoStore.Load()
+		if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" ||
+			dev.SSOIssuer != settings.IssuerURL || dev.SSOClientID != settings.ClientID ||
+			u.SSOLinkRevoked() || (dev.SSOSubject != "" && u.SSOSub != dev.SSOSubject) {
+			s.deviceLockout.cancelAttempt(strike)
+			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+		}
 		now := time.Now().UTC()
 		nowUnix := now.Unix()
 		if (dev.ExpiresAt > 0 && nowUnix >= dev.ExpiresAt) || (dev.HardExpiresAt > 0 && nowUnix >= dev.HardExpiresAt) {

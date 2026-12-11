@@ -23,6 +23,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -168,8 +169,16 @@ func writeRetryAfterRateLimit(w http.ResponseWriter, wait time.Duration) {
 	writeNativeError(w, http.StatusTooManyRequests, "too_many_requests")
 }
 
+// nativeAppLinksReady reports whether hosted multi-tenant mode has a structurally
+// valid KY_ANDROID_ASSETLINKS_JSON configured. Native OIDC routes stay disabled (404)
+// until verified App Links are published so an unapproved Android app cannot claim
+// the callback redirect.
+func (s *Server) nativeAppLinksReady() bool {
+	return s.multiTenant() && config.IsValidAndroidAssetLinks(s.androidAssetLinks)
+}
+
 func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
-	if s.androidAssetLinks == "" {
+	if !config.IsValidAndroidAssetLinks(s.androidAssetLinks) {
 		http.NotFound(w, r)
 		return
 	}
@@ -180,10 +189,10 @@ func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleNativeAndroidCallback is the fail-closed fallback when Android App Link
-// verification did not intercept https://<host>/auth/android/callback. Hosted only;
-// runs purely in memory so it still clears #kh= during a DB outage.
+// verification did not intercept https://<host>/auth/android/callback. Hosted only
+// with valid Asset Links; runs purely in memory so it still clears #kh= during a DB outage.
 func (s *Server) handleNativeAndroidCallback(w http.ResponseWriter, r *http.Request) {
-	if !s.multiTenant() {
+	if !s.nativeAppLinksReady() {
 		http.NotFound(w, r)
 		return
 	}
@@ -199,7 +208,7 @@ func (s *Server) handleNativeAndroidCallback(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
-	if !s.multiTenant() {
+	if !s.nativeAppLinksReady() {
 		http.NotFound(w, r)
 		return
 	}
@@ -299,7 +308,7 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request) {
-	if !s.multiTenant() {
+	if !s.nativeAppLinksReady() {
 		http.NotFound(w, r)
 		return
 	}
@@ -347,6 +356,11 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 	epoch, err := s.currentSSOEpoch(r.Context())
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	revMark, err := s.revocationMark(r.Context())
 	if err != nil {
 		writeUnavailable(w)
 		return
@@ -472,6 +486,15 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeNativeError(w, http.StatusForbidden, "session_revoked")
 		return
 	}
+	revoked, err := s.revokedSince(r.Context(), user.ID, revMark)
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	if revoked {
+		writeNativeError(w, http.StatusForbidden, "session_revoked")
+		return
+	}
 
 	deviceID, err := fsutil.NewUUIDv4()
 	if err != nil {
@@ -496,9 +519,45 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	hardExpiresAt := mintNow.Add(state.NativeDeviceHardTTL)
 	setupExpiresAt := mintNow.Add(nativeSetupTokenTTL)
 
-	// Mint the narrow 5-minute setup session FIRST (takes sessMu and checks SSOEpoch
-	// fence), then release sessMu before taking pairingMu to persist the paired device.
-	// This respects the strict Server lock order (sessMu < pairingMu < userMu).
+	// Persist the paired device FIRST, then mint the epoch- and revocation-fenced setup
+	// session SECOND (respecting sessMu < pairingMu < userMu because the two locks are
+	// never nested). If an SSO config change or account revocation completes before or
+	// between the two writes, mintNativeSetupSession fails its atomic SSOEpoch/revocation
+	// fence check and we remove the device before returning 403 session_revoked; if one
+	// lands after mintNativeSetupSession, the device is already visible to its sweep.
+	dev := state.NativeDevice{
+		DeviceID:      deviceID,
+		Platform:      "android",
+		DeviceName:    req.DeviceName,
+		AppVersion:    req.AppVersion,
+		UserAgent:     r.UserAgent(),
+		UserID:        user.ID,
+		Transport:     "fcm",
+		SecretHash:    secretHash,
+		SSOIssuer:     claims.Issuer,
+		SSOClientID:   settings.ClientID,
+		SSOSubject:    claims.Sub,
+		SSOSID:        claims.SessionID,
+		SSOIssuedAt:   claims.IssuedAt,
+		ExpiresAt:     expiresAt.Unix(),
+		HardExpiresAt: hardExpiresAt.Unix(),
+	}
+	if s.nativeExchangeBeforeDevicePersist != nil {
+		s.nativeExchangeBeforeDevicePersist()
+	}
+	if err := s.persistNativeSSODevice(r.Context(), user.ID, dev, mintNow); err != nil {
+		if errors.Is(err, state.ErrRegistrationLimit) {
+			writeNativeError(w, http.StatusConflict, "device_limit_reached")
+			return
+		}
+		s.logger.Error("failed to persist native SSO device", "user_id", user.ID, "error", err.Error())
+		writeUnavailable(w)
+		return
+	}
+	if s.nativeExchangeBeforeSetupSession != nil {
+		s.nativeExchangeBeforeSetupSession()
+	}
+
 	binding := &keyringhandoff.Binding{
 		HandoffExpected: present,
 		Issuer:          claims.Issuer,
@@ -518,41 +577,30 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		SSOAppAdmin:      false,
 		SSOKySignOn:      claims.KySignOn(),
 		SSOEpoch:         epoch,
+		revocations:      revMark + 1,
 		NativeSetupOnly:  true,
 		KeyringBinding:   binding,
 		KeyringBindingAt: mintNow,
 		KeyringDelivered: present && delivered,
 	}
 	if err := s.mintNativeSetupSession(r.Context(), setupToken, setupSess); err != nil {
+		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
 		writeNativeError(w, http.StatusForbidden, "session_revoked")
 		return
 	}
-
-	dev := state.NativeDevice{
-		DeviceID:      deviceID,
-		Platform:      "android",
-		DeviceName:    req.DeviceName,
-		AppVersion:    req.AppVersion,
-		UserAgent:     r.UserAgent(),
-		UserID:        user.ID,
-		Transport:     "fcm",
-		SecretHash:    secretHash,
-		SSOIssuer:     claims.Issuer,
-		SSOClientID:   settings.ClientID,
-		SSOSubject:    claims.Sub,
-		SSOSID:        claims.SessionID,
-		SSOIssuedAt:   claims.IssuedAt,
-		ExpiresAt:     expiresAt.Unix(),
-		HardExpiresAt: hardExpiresAt.Unix(),
-	}
-	if err := s.persistNativeSSODevice(r.Context(), user.ID, dev); err != nil {
+	// Post-persist logout check: closes the race where a concurrent back-channel logout
+	// recorded its logout event after our initial check and finished both sweeps before
+	// persistNativeSSODevice inserted the row.
+	if loggedOutAfter, lerr := s.ssoLifecycle.LoggedOut(identity); lerr != nil {
 		_ = s.dropSession(r.Context(), setupToken)
-		if errors.Is(err, state.ErrRegistrationLimit) {
-			writeNativeError(w, http.StatusConflict, "device_limit_reached")
-			return
-		}
-		s.logger.Error("failed to persist native SSO device", "user_id", user.ID, "error", err.Error())
+		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
+		s.logger.Error("native SSO post-persist logout fence read failed", "error", lerr.Error())
 		writeUnavailable(w)
+		return
+	} else if loggedOutAfter {
+		_ = s.dropSession(r.Context(), setupToken)
+		s.removeNativeSSODevice(r.Context(), user.ID, deviceID)
+		writeNativeError(w, http.StatusForbidden, "session_revoked")
 		return
 	}
 
@@ -576,7 +624,7 @@ func (s *Server) mintNativeSetupSession(ctx context.Context, token string, sess 
 	return s.putSession(token, sess)
 }
 
-func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev state.NativeDevice) error {
+func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev state.NativeDevice, now time.Time) error {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
 	release, err := s.holdUserPairing(ctx, userID)
@@ -588,13 +636,41 @@ func (s *Server) persistNativeSSODevice(ctx context.Context, userID string, dev 
 	if err != nil {
 		return err
 	}
+	pruned, err := store.PruneExpiredNativeSSODevicesForSlot(now)
+	if err != nil {
+		return err
+	}
 	if err := store.UpsertNativeDeviceByID(dev); err != nil {
 		return err
 	}
 	s.userMu.Lock()
+	for _, id := range pruned {
+		delete(s.deviceIndex, id)
+	}
 	s.deviceIndex[dev.DeviceID] = userID
 	s.userMu.Unlock()
 	return nil
+}
+
+// removeNativeSSODevice rolls back an unreturned native SSO device when a concurrent
+// revocation or SSO configuration change fences setup-session creation.
+func (s *Server) removeNativeSSODevice(ctx context.Context, userID, deviceID string) {
+	s.pairingMu.Lock()
+	defer s.pairingMu.Unlock()
+	release, err := s.holdUserPairing(ctx, userID)
+	if err != nil {
+		s.logger.Warn("failed to acquire pairing lock for native device rollback", "user_id", userID, "error", err.Error())
+		return
+	}
+	defer release()
+	if store, err := s.userStore(userID); err == nil {
+		if _, err := store.RemoveNativeDevice(deviceID); err != nil {
+			s.logger.Warn("failed to roll back native SSO device", "user_id", userID, "device_id", deviceID, "error", err.Error())
+		}
+	}
+	s.userMu.Lock()
+	delete(s.deviceIndex, deviceID)
+	s.userMu.Unlock()
 }
 
 // withNativeSetupAuth admits a narrow Authorization: Bearer kyp_setup_... token on its
@@ -608,7 +684,7 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 			return
 		}
 		tok := strings.TrimSpace(authHeader[7:])
-		if !s.multiTenant() || !strings.HasPrefix(tok, nativeSetupTokenPrefix) {
+		if !s.nativeAppLinksReady() || !strings.HasPrefix(tok, nativeSetupTokenPrefix) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}

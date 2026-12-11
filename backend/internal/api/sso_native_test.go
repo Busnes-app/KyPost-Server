@@ -44,7 +44,10 @@ func openTestStateDB(t *testing.T, path string) *sql.DB {
 	return db
 }
 
-const nativeTestBaseURL = "https://mail.example.test"
+const (
+	nativeTestBaseURL    = "https://mail.example.test"
+	nativeTestAssetLinks = `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`
+)
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
@@ -54,6 +57,7 @@ func nativeMultiSSOServer(t *testing.T) (*Server, *ssotest.IdP, *sql.DB) {
 	t.Helper()
 	srv, idp, db := multiSSOServer(t)
 	srv.serverBaseURL = nativeTestBaseURL
+	srv.androidAssetLinks = nativeTestAssetLinks
 	return srv, idp, db
 }
 
@@ -1091,9 +1095,35 @@ func TestNativeRoutesHostedOnlyAndFallbackPages(t *testing.T) {
 		}
 	}
 
-	// Hosted server: /auth/android/callback strict CSP, no-store, no-referrer, clears #kh=,
-	// never echoes code, never sets cookies, and works even if globalStore is closed.
+	// Hosted server without valid KY_ANDROID_ASSETLINKS_JSON: all native OIDC routes
+	// and /.well-known/assetlinks.json must stay disabled (404).
 	hostedSrv, _, _ := nativeMultiSSOServer(t)
+	for name, badLinks := range map[string]string{
+		"unset":         "",
+		"rogue_package": `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.evil.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`,
+		"short_cert":    `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["AA:BB"]}}]`,
+	} {
+		hostedSrv.androidAssetLinks = badLinks
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodPost, "/api/auth/native/oidc/start"},
+			{http.MethodPost, "/api/auth/native/oidc/exchange"},
+			{http.MethodGet, nativeCallbackPath},
+			{http.MethodGet, "/.well-known/assetlinks.json"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			hostedSrv.routes().ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("hosted (%s assetlinks) %s %s = %d, want 404", name, tc.method, tc.path, rec.Code)
+			}
+		}
+	}
+
+	// Hosted server with valid Asset Links: /auth/android/callback strict CSP, no-store,
+	// no-referrer, clears #kh=, never echoes code, never sets cookies, and works even if
+	// globalStore is closed.
+	hostedSrv.androidAssetLinks = nativeTestAssetLinks
 	if err := hostedSrv.globalStore.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1116,21 +1146,249 @@ func TestNativeRoutesHostedOnlyAndFallbackPages(t *testing.T) {
 		t.Fatalf("unexpected fallback page: code=%d hdr=%v body=%s", cbRec.Code, cbRec.Header(), body)
 	}
 
-	// /.well-known/assetlinks.json: 404 when unset, 200 JSON no-redirect when configured.
-	unsetRec := httptest.NewRecorder()
-	hostedSrv.routes().ServeHTTP(unsetRec, httptest.NewRequest(http.MethodGet, "/.well-known/assetlinks.json", nil))
-	if unsetRec.Code != http.StatusNotFound {
-		t.Fatalf("assetlinks unset = %d, want 404", unsetRec.Code)
-	}
-	wantAssetLinks := `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["AA:BB"]}}]`
-	hostedSrv.androidAssetLinks = wantAssetLinks
+	// /.well-known/assetlinks.json serves 200 JSON no-redirect when validly configured.
 	setRec := httptest.NewRecorder()
 	hostedSrv.routes().ServeHTTP(setRec, httptest.NewRequest(http.MethodGet, "/.well-known/assetlinks.json", nil))
 	if setRec.Code != http.StatusOK ||
 		setRec.Header().Get("Content-Type") != "application/json" ||
 		setRec.Header().Get("Cache-Control") != "public, max-age=3600" ||
 		setRec.Header().Get("Location") != "" ||
-		setRec.Body.String() != wantAssetLinks {
+		setRec.Body.String() != nativeTestAssetLinks {
 		t.Fatalf("assetlinks configured: code=%d hdr=%v body=%s", setRec.Code, setRec.Header(), setRec.Body)
+	}
+}
+
+// TestNativeExchangeRacingSSOConfigChange verifies that an SSO configuration change or
+// account credential revocation racing with native OIDC exchange can never leave an
+// orphaned device credential behind, and that deviceAuthSnapshot rejects any SSO device
+// whose issuer/client ID no longer matches current SSO settings with 401 device_revoked.
+func TestNativeExchangeRacingSSOConfigChange(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire func(srv *Server, run func())
+	}{
+		{
+			name: "sso_config_change_before_device_persist",
+			wire: func(srv *Server, run func()) {
+				srv.nativeExchangeBeforeDevicePersist = run
+			},
+		},
+		{
+			name: "sso_config_change_between_device_persist_and_setup_session",
+			wire: func(srv *Server, run func()) {
+				srv.nativeExchangeBeforeSetupSession = run
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			u := provisionMember(t, srv, db, "raceuser", orgA)
+			pk := testKeyringPK(t)
+
+			tc.wire(srv, func() {
+				cur := srv.ssoStore.Load()
+				cur.ClientID = "kypost-rotated"
+				if err := srv.ssoStore.Save(cur); err != nil {
+					t.Errorf("save rotated SSO settings: %v", err)
+				}
+				if err := srv.endSSOSessions(); err != nil {
+					t.Errorf("endSSOSessions: %v", err)
+				}
+			})
+
+			claims := map[string]any{
+				"sub":                u.SSOSub,
+				"preferred_username": u.Username,
+				"email":              u.Username + "@example.com",
+				"org_id":             orgA,
+				"sid":                "sid-race",
+				"keyring_handoff":    map[string]any{"org_id": orgA, "delivered": true},
+			}
+			_, exRec := nativeStartAndExchange(t, srv, idp, claims, pk, "198.51.100.70:1234")
+			if exRec.Code != http.StatusForbidden || nativeErrorCode(exRec) != "session_revoked" {
+				t.Fatalf("raced exchange = %d %s, want 403 session_revoked", exRec.Code, exRec.Body.String())
+			}
+
+			st, err := srv.userStore(u.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			devs, err := st.ListNativeDevicesStrict()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(devs) != 0 {
+				t.Fatalf("surviving devices after raced SSO config change = %d, want 0", len(devs))
+			}
+		})
+	}
+
+	// Account credential revocation racing between persist and setup-session mint must also
+	// fail closed and remove the device before responding.
+	t.Run("account_revocation_races_exchange", func(t *testing.T) {
+		srv, idp, db := nativeMultiSSOServer(t)
+		u := provisionMember(t, srv, db, "raceacct", orgA)
+		pk := testKeyringPK(t)
+
+		srv.nativeExchangeBeforeSetupSession = func() {
+			if err := srv.revokeUserCredentials(u, "", true); err != nil {
+				t.Errorf("revokeUserCredentials: %v", err)
+			}
+		}
+		claims := map[string]any{
+			"sub":                u.SSOSub,
+			"preferred_username": u.Username,
+			"email":              u.Username + "@example.com",
+			"org_id":             orgA,
+			"sid":                "sid-race-acct",
+			"keyring_handoff":    map[string]any{"org_id": orgA, "delivered": true},
+		}
+		_, exRec := nativeStartAndExchange(t, srv, idp, claims, pk, "198.51.100.71:1234")
+		if exRec.Code != http.StatusForbidden || nativeErrorCode(exRec) != "session_revoked" {
+			t.Fatalf("account-revoked raced exchange = %d %s, want 403 session_revoked", exRec.Code, exRec.Body.String())
+		}
+		st, err := srv.userStore(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		devs, err := st.ListNativeDevicesStrict()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(devs) != 0 {
+			t.Fatalf("surviving devices after account revocation race = %d, want 0", len(devs))
+		}
+	})
+
+	// Defense in depth: even if an SSO device row remained in native_devices after an SSO
+	// client ID change, deviceAuthSnapshot must reject it with 401 device_revoked.
+	t.Run("device_auth_rejects_mismatched_sso_client", func(t *testing.T) {
+		srv, idp, db := nativeMultiSSOServer(t)
+		u := provisionMember(t, srv, db, "mismatchuser", orgA)
+		pk := testKeyringPK(t)
+
+		claims := map[string]any{
+			"sub":                u.SSOSub,
+			"preferred_username": u.Username,
+			"email":              u.Username + "@example.com",
+			"org_id":             orgA,
+			"sid":                "sid-mismatch",
+			"keyring_handoff":    map[string]any{"org_id": orgA, "delivered": true},
+		}
+		ex, exRec := nativeStartAndExchange(t, srv, idp, claims, pk, "198.51.100.72:1234")
+		if exRec.Code != http.StatusOK {
+			t.Fatalf("exchange = %d %s", exRec.Code, exRec.Body.String())
+		}
+		cur := srv.ssoStore.Load()
+		cur.ClientID = "kypost-other-client"
+		if err := srv.ssoStore.Save(cur); err != nil {
+			t.Fatal(err)
+		}
+		rec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil)
+		if rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "device_revoked" {
+			t.Fatalf("stale-client device auth = %d %s, want 401 device_revoked", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+// TestNativeExchangePrunesExpiredSSODevicesAtLimit verifies that expired SSO device rows
+// are pruned when the account reaches MaxNativeDevices so re-authentication succeeds,
+// while newer expired rows stay intact to answer 401 session_expired and MaxNativeDevices
+// live devices still return 409 device_limit_reached.
+func TestNativeExchangePrunesExpiredSSODevicesAtLimit(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "pruneuser", orgA)
+
+	makeClaims := func(sid string) map[string]any {
+		return map[string]any{
+			"sub":                u.SSOSub,
+			"preferred_username": u.Username,
+			"email":              u.Username + "@example.com",
+			"org_id":             orgA,
+			"sid":                sid,
+			"keyring_handoff":    map[string]any{"org_id": orgA, "delivered": true},
+		}
+	}
+
+	// Mint one real SSO device via exchange so we have its secret, then expire it (newer).
+	newerEx, rec0 := nativeStartAndExchange(t, srv, idp, makeClaims("sid-prune-newer"), testKeyringPK(t), "198.51.100.80:1234")
+	if rec0.Code != http.StatusOK {
+		t.Fatalf("initial exchange = %d %s", rec0.Code, rec0.Body.String())
+	}
+	st, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	dev, ok, err := st.GetNativeDeviceStrict(newerEx.DeviceID)
+	if err != nil || !ok {
+		t.Fatalf("get newer device: ok=%v err=%v", ok, err)
+	}
+	dev.ExpiresAt = now.Add(-1 * time.Hour).Unix()
+	if err := st.UpsertNativeDeviceByID(dev); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fill remaining MaxNativeDevices-1 slots with an older expired SSO device + live SSO devices.
+	if err := st.UpsertNativeDeviceByID(state.NativeDevice{
+		DeviceID:      "dev-expired-oldest",
+		Platform:      "android",
+		UserID:        u.ID,
+		SecretHash:    users.HashDeviceSecret("secret-oldest"),
+		SSOIssuer:     idp.URL(),
+		SSOClientID:   srv.ssoStore.Load().ClientID,
+		SSOSubject:    u.SSOSub,
+		SSOSID:        "sid-oldest",
+		SSOIssuedAt:   now.Add(-40 * 24 * time.Hour).Unix(),
+		ExpiresAt:     now.Add(-48 * time.Hour).Unix(),
+		HardExpiresAt: now.Add(10 * 24 * time.Hour).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < state.MaxNativeDevices-2; i++ {
+		if err := st.UpsertNativeDeviceByID(state.NativeDevice{
+			DeviceID:      fmt.Sprintf("dev-live-%d", i),
+			Platform:      "android",
+			UserID:        u.ID,
+			SecretHash:    users.HashDeviceSecret(fmt.Sprintf("secret-live-%d", i)),
+			SSOIssuer:     idp.URL(),
+			SSOClientID:   srv.ssoStore.Load().ClientID,
+			SSOSubject:    u.SSOSub,
+			SSOSID:        fmt.Sprintf("sid-live-%d", i),
+			SSOIssuedAt:   now.Unix(),
+			ExpiresAt:     now.Add(state.NativeDeviceIdleTTL).Unix(),
+			HardExpiresAt: now.Add(state.NativeDeviceHardTTL).Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Exchange #1 at cap must prune dev-expired-oldest and succeed (200), keeping newerEx
+	// intact so newerEx still answers 401 session_expired.
+	_, rec1 := nativeStartAndExchange(t, srv, idp, makeClaims("sid-prune-fresh-1"), testKeyringPK(t), "198.51.100.81:1234")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("exchange #1 at cap = %d %s, want 200", rec1.Code, rec1.Body.String())
+	}
+	if _, ok, err := st.GetNativeDeviceStrict("dev-expired-oldest"); err != nil || ok {
+		t.Fatalf("dev-expired-oldest should be pruned: ok=%v err=%v", ok, err)
+	}
+	expRec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", newerEx.DeviceID, newerEx.DeviceSecret, nil)
+	if expRec.Code != http.StatusUnauthorized || nativeErrorCode(expRec) != "session_expired" {
+		t.Fatalf("newer expired device after 1st prune = %d %s, want 401 session_expired", expRec.Code, expRec.Body.String())
+	}
+
+	// Exchange #2 at cap prunes newerEx and succeeds (now all MaxNativeDevices are live).
+	_, rec2 := nativeStartAndExchange(t, srv, idp, makeClaims("sid-prune-fresh-2"), testKeyringPK(t), "198.51.100.82:1234")
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("exchange #2 at cap = %d %s, want 200", rec2.Code, rec2.Body.String())
+	}
+	if _, ok, err := st.GetNativeDeviceStrict(newerEx.DeviceID); err != nil || ok {
+		t.Fatalf("newerEx should be pruned on 2nd cap insert: ok=%v err=%v", ok, err)
+	}
+
+	// Exchange #3 with all MaxNativeDevices slots LIVE must return 409 device_limit_reached.
+	_, ovRec := nativeStartAndExchange(t, srv, idp, makeClaims("sid-prune-overflow"), testKeyringPK(t), "198.51.100.83:1234")
+	if ovRec.Code != http.StatusConflict || nativeErrorCode(ovRec) != "device_limit_reached" {
+		t.Fatalf("all-live overflow exchange = %d %s, want 409 device_limit_reached", ovRec.Code, ovRec.Body.String())
 	}
 }

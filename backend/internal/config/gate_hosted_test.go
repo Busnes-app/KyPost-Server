@@ -122,12 +122,17 @@ func TestHostedBuildRefusesZentri(t *testing.T) {
 	}
 }
 
-// A hosted start refuses a bad, missing, or empty (`[]`) KY_ANDROID_ASSETLINKS_JSON value.
+// A hosted start refuses a bad, missing, empty, or structurally invalid KY_ANDROID_ASSETLINKS_JSON value.
 func TestHostedBuildRefusesBadAssetLinks(t *testing.T) {
 	for name, raw := range map[string]string{
-		"bad":     `{"not":"an array"}`,
-		"missing": filepath.Join(t.TempDir(), "none.json"),
-		"empty":   `[]`,
+		"bad":            `{"not":"an array"}`,
+		"missing":        filepath.Join(t.TempDir(), "none.json"),
+		"empty":          `[]`,
+		"missing_target": `[{"relation":["delegate_permission/common.handle_all_urls"]}]`,
+		"wrong_ns":       `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"web","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`,
+		"rogue_package":  `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.evil.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`,
+		"wrong_relation": `[{"relation":["delegate_permission/common.get_login_creds"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"]}}]`,
+		"bad_cert":       `[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.kysecurity.mail","sha256_cert_fingerprints":["AA:BB"]}}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(AndroidAssetLinksEnv, raw)

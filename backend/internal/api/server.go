@@ -133,6 +133,9 @@ type Server struct {
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and
 	// its device write.
 	nativeApproveBeforePersist func()
+	// Test seams in handleNativeOIDCExchange, nil in production.
+	nativeExchangeBeforeDevicePersist func()
+	nativeExchangeBeforeSetupSession  func()
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error
