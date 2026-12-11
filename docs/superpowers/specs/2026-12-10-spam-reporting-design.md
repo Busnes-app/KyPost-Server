@@ -347,15 +347,18 @@ effects run outside that transaction, with explicit durable input/fence contract
      absolute SMTP deadline strictly inside the 90-second `clock_timestamp()` DB lease).
    - Then, inside **one PostgreSQL transaction**, acquire locks in strict ascending order (`1 → 8`) shared by
      every writer to prevent deadlocks:
-   1. **Reacquire linearizable key lock, serialize per-nonce fence, & revalidate:**
-      - Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` and re-read `receipt_verify_keys` by
-        `kid`, revalidating `key.state IN ('active', 'verify_only')`, per-key/global time windows, `cid`,
-        caller authorization, and eligibility so revocation remains strictly linearizable across the lookup
-        window.
-      - Acquire exclusive `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`
-        (domain-separated 64-bit hash key, always acquired at this exact position before any row locks so
-        concurrent report creation, `429` retry, and **Not Spam** for the same `(cell_id, actor_account_id,
-        nonce)` serialize cleanly without deadlocks).
+   1. **Reacquire linearizable key lock, serialize per-nonce fence, & revalidate on `clock_timestamp()`:**
+      - Acquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` FIRST, then acquire exclusive
+        `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))` (domain-separated
+        64-bit hash key, always acquired at this exact position before any row locks so concurrent report
+        creation, `429` retry, **Not Spam**, and `api-sweepers` fence pruning for the same `(cell_id,
+        actor_account_id, nonce)` serialize cleanly without deadlocks).
+      - Under both held advisory locks, re-read `receipt_verify_keys` by `kid` and revalidate `key.state IN
+        ('active', 'verify_only')`, per-key `[activated_at - 5m, last_signed_t + 5m]`, the global receipt
+        window against live **`clock_timestamp()`** (`receipt.t >= clock_timestamp() - interval '30 days'`
+        and `receipt.t <= clock_timestamp() + interval '5 minutes'`, NOT transaction-start `now()`, so a
+        transaction stalled across fence expiry can never pass validation after the fence is pruned), `cid`,
+        caller authorization, and eligibility so revocation and expiry remain strictly linearizable.
       - Check `SELECT 1 FROM spam_report_cancel_fences WHERE cell_id = $1 AND actor_account_id = $2 AND nonce
         = $3 FOR UPDATE`. If a pre-intent cancellation fence exists (e.g., **Not Spam** arrived during a
         cache-miss RDAP/ASN lookup), roll back immediately with **zero** side effects (zero 50-report/day
@@ -446,9 +449,10 @@ effects run outside that transaction, with explicit durable input/fence contract
        RDAP/ASN lookup.
      - If `DB now() >= arf_next_eligible_at`, run the **same** unified single-flight, budget-gated RDAP/ASN
        lookup gate above, try-acquire a replica SMTP slot, record monotonic `txStart := time.Now()`, then in
-       one PostgreSQL transaction reacquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` &
-       revalidate, acquire `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`,
-       lock the intent row (`intent_status = 'active' AND arf_state = 'rate_limited'`), acquire a cell
+       one PostgreSQL transaction reacquire `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))`, acquire
+       `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id, nonce))`, revalidate the receipt
+       and key against `clock_timestamp()`, lock the intent row (`intent_status = 'active' AND arf_state =
+       'rate_limited'`), acquire a cell
        `arf_inflight_leases` slot (≤8) with a fresh `arf_claim_token` and reserve all 7 shared budget scopes
        keyed by `(cell_id, actor_account_id, nonce)`, and CAS `arf_state` directly to `'in_flight'` with
        `arf_lease_until = clock_timestamp() + interval '90 seconds'` (or update `arf_next_eligible_at`
@@ -541,7 +545,8 @@ effects run outside that transaction, with explicit durable input/fence contract
           cache-miss RDAP/ASN lookup before Transaction 1 starts):** Verify caller authorization on
           `messageRef.mailbox_id` AND run full Ed25519 receipt verification under the held
           `receipt_key_lock_id` shared lock (`key.state IN ('active', 'verify_only')`, per-key `[activated_at
-          - 5m, last_signed_t + 5m]`, global `[DB now() - 30d, DB now() + 5m]`, `cid == messageRef.copy_id`,
+          - 5m, last_signed_t + 5m]`, global `[clock_timestamp() - 30d, clock_timestamp() + 5m]`, `cid ==
+          messageRef.copy_id`,
           `mailbox_id == messageRef.mailbox_id`, `cell == local cell`) — rejecting forged, expired, or
           unauthorized requests with **zero** DB writes. Then atomically upsert **`spam_report_cancel_fences
           (cell_id, actor_account_id, nonce, mailbox_id, message_id, canceled_at = clock_timestamp(),
@@ -593,9 +598,13 @@ effects run outside that transaction, with explicit durable input/fence contract
      without retrying SMTP),
    - `canceled` intents with `undo_move_state = 'pending'` (retrying mailbox tombstone + ref-counted Inbox
      move until `undo_move_state = 'done'`), AND
-   - expired pre-intent fences in `spam_report_cancel_fences` (`DELETE FROM spam_report_cancel_fences WHERE
-     expires_at < clock_timestamp()`, which only prunes rows strictly past the receipt's 30-day acceptance
-     window).
+   - expired pre-intent fences in `spam_report_cancel_fences`: select up to 100 candidate `(cell_id,
+     actor_account_id, nonce)` keys with `expires_at < clock_timestamp()`, and for each candidate open a
+     short transaction that acquires `pg_advisory_xact_lock(intent_nonce_lock_id(cell_id, actor_account_id,
+     nonce))` FIRST and then runs `DELETE FROM spam_report_cancel_fences WHERE cell_id = $1 AND
+     actor_account_id = $2 AND nonce = $3 AND expires_at < clock_timestamp()` (serializing deletion against
+     Transaction 1's post-lock `clock_timestamp()` window check so a stalled report can never outrun fence
+     pruning).
 
 ### Krotri senders and dedicated cell-complaint mTLS transport
 
@@ -1079,8 +1088,11 @@ None of these can be done by agents.
     hits the fence inside Transaction 1 before intent insertion and ARF authority transfer, rolling back with
     zero intent row, zero 50-report/day debit, zero local effects, zero `arf_inflight_leases` row, zero
     7-scope ARF meter debits, and zero outbound SMTP disclosure; (c) canceling an already-committed intent
-    still succeeds after receipt key retirement or 30-day receipt expiry; and (d) `api-sweepers` prunes
-    `spam_report_cancel_fences` rows only after `expires_at` (>30-day receipt acceptance window).
+    still succeeds after receipt key retirement or 30-day receipt expiry; (d) `api-sweepers` prunes
+    `spam_report_cancel_fences` rows under `intent_nonce_lock_id` only after `expires_at` (>30-day receipt
+    acceptance window); and (e) stalling Transaction 1 across the 30d/31d fence-expiry boundary while
+    `api-sweepers` prunes the expired fence still causes Transaction 1's post-lock `clock_timestamp()` window
+    check to reject the stalled report with zero local, Krotri, or ARF side effects.
   - Pre-lookup & single-flight RDAP/ASN test: forged, expired, unauthorized, or ineligible JSON receipts
     trigger **zero** RDAP/ASN lookups; concurrent cold-miss requests (same nonce, same IP, or preflight
     `POST /api/mail/spam-reports/destination`) share a single PostgreSQL `rdap_lookup_claims` flight and
