@@ -1,6 +1,6 @@
 # KyPost: spam reporting in and out
 
-2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–10 fixes folded for round-11 verification). This document does not enable a feature or change a launch gate.
+2026-12-10 · Approved by the owner (11 Dec 2026, including Daybreak round-1 decisions D1–D7; Daybreak rounds 2–11 fixes folded for round-12 verification). This document does not enable a feature or change a launch gate.
 
 ## What the owner asked for
 
@@ -346,12 +346,16 @@ effects run outside that transaction, with explicit durable input/fence contract
       `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` and re-read `receipt_verify_keys` by `kid`,
       revalidating `key.state IN ('active', 'verify_only')`, per-key/global time windows, `cid`, caller
       authorization, and eligibility so revocation remains strictly linearizable across the lookup window.
-   2. **Atomic per-actor 50-report/day reservation (nonce-idempotent):** Lock
-      `actor_daily_report_meters(cell_id, actor_account_id) FOR UPDATE` and check the rolling 24-hour count
-      on DB time (skipping debit if `(cell_id, actor_account_id, nonce)` already exists as an idempotent
-      replay). If the actor has already reached **50 recorded reports / rolling day**, roll back with zero
-      DB mutations (no intent, capsule, complaint, evidence, or sample is created) and perform Move to Junk
-      only; otherwise atomically debit 1 slot keyed by `(cell_id, actor_account_id, nonce)`.
+   2. **Atomic per-actor 50-report/day reservation (first-use upsert, nonce-idempotent):** Run
+      `INSERT INTO actor_daily_report_meters(cell_id, actor_account_id) VALUES ($1, $2) ON CONFLICT
+      (cell_id, actor_account_id) DO NOTHING`, then `SELECT ... FROM actor_daily_report_meters WHERE
+      cell_id = $1 AND actor_account_id = $2 FOR UPDATE` (applying the same first-use `INSERT ... ON CONFLICT
+      DO NOTHING` + `SELECT ... FOR UPDATE` pattern to every shared ARF rate-meter and RDAP lookup-meter row
+      so nonexistent rows can never race under `READ COMMITTED`). Check the rolling 24-hour count on DB time
+      (skipping debit if `(cell_id, actor_account_id, nonce)` already exists as an idempotent replay). If the
+      actor has already reached **50 recorded reports / rolling day**, roll back with zero DB mutations (no
+      intent, capsule, complaint, evidence, or sample is created) and perform Move to Junk only; otherwise
+      atomically debit 1 slot keyed by `(cell_id, actor_account_id, nonce)`.
    3. **First-use upsert, `closed → collecting` reopen, then lock `domain_review_state` (P5):** Run
       `INSERT INTO domain_review_state(cell_id, domain, queue_epoch, status) VALUES ($1, $2, 1, 'collecting')
       ON CONFLICT (cell_id, domain) DO NOTHING`, then `SELECT ... FROM domain_review_state WHERE cell_id = $1
@@ -773,17 +777,25 @@ sample slots):
   redacted@redacted.invalid`, UTC-hour `Date`, normalized `Authentication-Results`, edge-recorded `Source-IP`
   with its `ip_source` tag, and UTC-hour `Arrival-Date` — zero sender local part, zero `DKIM-Signature`
   `b`/`bh`, zero raw `Received`, zero `Subject`, zero recipient aliases, zero body).
-- **AEAD encryption with full org/sample metadata AAD (decoupled from single `intent_id`):** Stored
-  separately from mailbox tables, AEAD-encrypted under a cell-managed, purpose-bound, **30-day epoch-rotated
-  sample-review KEK** unavailable to PostgreSQL and PostgreSQL backups alone (same key boundary as
-  `blocks-and-forwarding-design.md:161`).
+- **AEAD encryption with epoch-KEK-keyed metadata tags and full org/sample AAD (zero unkeyed digests in DB):**
+  Stored separately from mailbox tables, AEAD-encrypted under a cell-managed, purpose-bound, **30-day
+  epoch-rotated sample-review KEK** unavailable to PostgreSQL and PostgreSQL backups alone (same key boundary
+  as `blocks-and-forwarding-design.md:161`).
+  - **No unkeyed content or provenance hashes in PostgreSQL:** Never persist raw `SHA-256(MIME)` or an
+    unkeyed provenance hash in database columns (which would let a DB/WAL/backup dump match a sender's known
+    MIME or low-entropy provenance even after KEK destruction). Instead, derive an epoch MAC subkey
+    `mac_key = HKDF-SHA256(epoch_kek, "kypost-sample-mac-v1")` from the non-DB epoch KEK and store only
+    keyed HMAC-SHA256 tags whose verification dies with the epoch KEK:
+    - `message_match_tag = HMAC-SHA256(mac_key, "msg\x00" || cell_id || "\x00" || domain || "\x00" ||
+      queue_epoch || "\x00" || org_pseudonym || "\x00" || receipt.h)`
+    - `provenance_tag = HMAC-SHA256(mac_key, "prov\x00" || canonical(t_hour, ip, ip_source,
+      authenticated_domain, spf_pass, dkim_domains))`
   - Canonical length-delimited AAD binds **all** authority-bearing sample fields:
-    `("kypost-spam-sample-v1", kek_id, cell_id, domain, queue_epoch, sample_id, org_pseudonym, paid_eligible_flag, receipt_content_digest_h, provenance_digest, consent_version)`,
-    where `provenance_digest = SHA-256(canonical(t_hour, ip, ip_source, authenticated_domain, spf_pass,
-    dkim_domains))`.
+    `("kypost-spam-sample-v1", kek_id, cell_id, domain, queue_epoch, sample_id, org_pseudonym, paid_eligible_flag, message_match_tag, provenance_tag, consent_version)`,
+    while the provenance fields themselves remain inside the AEAD ciphertext.
   - PostgreSQL enforces `UNIQUE(sample_id)`, `UNIQUE(cell_id, domain, queue_epoch, org_pseudonym)`, and
     `UNIQUE(sample_nonce)`. Every staff read recomputes AAD from the authoritative database columns before
-    decrypting.
+    decrypting, and verifies that the decrypted provenance matches `provenance_tag`.
 - **Contributor ownership & distinct-message contention rule (atomic inside intent commit):**
   - Each active consenting actor's intent is linked via `review_sample_contributors(sample_id, intent_id)`
     with `UNIQUE(sample_id, intent_id)`.
@@ -792,11 +804,12 @@ sample slots):
     1. **No live sample exists for `(cell_id, domain, queue_epoch, org_pseudonym)`:** if fewer than 5 org
        samples exist in this epoch, insert the new `review_samples` row and insert `(sample_id, intent_id)`
        into `review_sample_contributors` (`sample_state = 'done'`).
-    2. **A live sample exists for this org with the SAME `receipt_content_digest_h` (e.g., Actor B reporting
-       the same shared-mailbox message):** attach `(existing_sample_id, actor_b_intent_id)` to
-       `review_sample_contributors` (`sample_state = 'done'`). If Actor A later clicks `Not Spam`, only A's
-       contributor row is deleted and the sample stays live under B's active consent.
-    3. **A live sample exists for this org from a DIFFERENT message (`receipt_content_digest_h != existing`):**
+    2. **A live sample exists for this org with the SAME `message_match_tag` (recomputed under the existing
+       sample's `kek_id` `mac_key` — e.g., Actor B reporting the same shared-mailbox message):** attach
+       `(existing_sample_id, actor_b_intent_id)` to `review_sample_contributors` (`sample_state = 'done'`).
+       If Actor A later clicks `Not Spam`, only A's contributor row is deleted and the sample stays live
+       under B's active consent.
+    3. **A live sample exists for this org from a DIFFERENT message (`message_match_tag` differs):**
        do **not** silently attach Actor B to Actor A's unrelated message; keep the org's 1-sample slot intact
        and mark Actor B's intent `sample_state = 'org_slot_full'` (returned transparently in the API response;
        if Actor A later cancels and vacates the slot, a subsequent report can fill it).
@@ -849,8 +862,21 @@ block & Submit to Spamhaus" action:
   with independent out-of-band evidence can always use the existing manual Sender Blocks UI directly).
   Writes an audit event, inserts a `SenderBlock` into `SenderStore` with `source: "manual"`, `level: 0`,
   `reason: "spam"`, `actor: <staff actor>`, and sets `block_disposition = 'confirmed'` **without** closing
-  the queue item or deleting samples while `spamhaus_disposition` remains open. Removing a confirmed block
-  sets `suppressed_until = DB now() + 30 days`.
+  the queue item or deleting samples while `spamhaus_disposition` remains open.
+- **Staff unblock (atomic block removal + review-queue closure & 30-day suppression).** Existing
+  `SenderStore.Remove` (`senders_table.go:87`) only updates automatic-block evidence and does not close
+  `domain_review_state`. Therefore, removing any domain block in hosted/table mode executes **one PostgreSQL
+  transaction** that:
+  1. Upserts (`ON CONFLICT DO NOTHING`) and locks `domain_review_state(cell_id, domain) FOR UPDATE`, refusing
+     with `409` if `spamhaus_disposition = 'in_flight'`;
+  2. Removes the `SenderBlock` from `TableSenders`;
+  3. Applies the exact Close/Dismiss transition: sets `status = 'closed'`, sets `suppressed_until =
+     clock_timestamp() + interval '30 days'`, deletes all live `review_samples` and
+     `review_sample_contributors` for the current `queue_epoch`, advances `queue_epoch = queue_epoch + 1`,
+     and writes an audit event.
+  (In file-backed single mode where `FileSenders` is outside PostgreSQL, commit a durable
+  `pending_unblock_close` marker in PostgreSQL before removing the file block, and reconcile via
+  `api-sweepers` until both the file block removal and review-state closure complete.)
 - **Crash-safe Spamhaus submission (`pending → in_flight → submitted | not_submitted | unknown`):**
   1. Requires staff step-up. Record monotonic **`txStart := time.Now()` before opening the PostgreSQL
      transaction**. Then in one PostgreSQL transaction, lock `domain_review_state(cell_id, domain) FOR
@@ -967,9 +993,10 @@ None of these can be done by agents.
     `sender_evidence` rows; a final cancellation racing a same-message contributor attachment serializes
     cleanly under `domain_review_state` + parent-row `FOR UPDATE` locks with zero orphans and zero lost
     consent.
-  - Atomic 50-report/day meter test: 100 simultaneous unique valid reports from one actor produce **exactly
-    50** recorded intents (and the remaining 50 move to Junk only with zero DB intents/capsules/evidence/
-    samples).
+  - Atomic 50-report/day meter test (cold first-use): starting from a brand-new or unbackfilled migrated
+    actor with **no pre-existing `actor_daily_report_meters` row**, 100 simultaneous unique valid reports
+    produce **exactly 50** recorded intents (and the remaining 50 move to Junk only with zero DB intents/
+    capsules/evidence/samples).
   - Pre-lookup & single-flight RDAP/ASN test: forged, expired, unauthorized, or ineligible JSON receipts
     trigger **zero** RDAP/ASN lookups; concurrent cold-miss requests (same nonce, same IP, or preflight
     `POST /api/mail/spam-reports/destination`) share a single PostgreSQL `rdap_lookup_claims` flight and
@@ -1037,17 +1064,22 @@ None of these can be done by agents.
     part) that remain unreadable to staff until `open`; trial orgs cannot occupy sample slots.
   - Fails closed for allowlisted domains, trial orgs (including after later upgrade), fewer than 3 orgs,
     under-ratio domains, and saturated/unavailable denominators or eligibility feeds.
-  - Consented samples are stored AEAD-encrypted with full org/sample metadata AAD (tampering org/provenance/
-    epoch/digest rows fails decryption), bounded to 16 KiB / 5 qualifying per epoch / 1 per org, enforced at
-    SQL read time against `arrival_at > now() - 30d` AND active contributors even if sweepers stall, deleted
-    immediately from live tables when the last active contributor cancels / on closure / on expiry, and
-    rendered undecryptable in archived WAL/backups upon audited epoch-KEK destruction.
+  - Consented samples are stored AEAD-encrypted with epoch-KEK-keyed `message_match_tag` and `provenance_tag`
+    (zero raw `SHA-256(MIME)` or unkeyed provenance digests in PostgreSQL columns; tampering org/tag/epoch
+    rows fails decryption), bounded to 16 KiB / 5 qualifying per epoch / 1 per org, enforced at SQL read time
+    against `arrival_at > now() - 30d` AND active contributors even if sweepers stall, deleted immediately
+    from live tables when the last active contributor cancels / on closure / on expiry, and rendered
+    cryptographically undecryptable and unmatchable in archived WAL/backups upon audited epoch-KEK
+    destruction.
   - Confirming a cell domain block preserves samples for Spamhaus until closure; Spamhaus submission runs
     through `pending → in_flight → submitted|not_submitted|unknown` (refusing closure with `409` while
     `in_flight`, enforcing 30-day cooldown on `submitted` and `unknown`, refusing with fewer than 3 inspected
     live active-contributor distinct-paid-org samples, never automatic). Audit lines are written for sample
-    views, KEK destruction, block confirmations, dismissals/closures, and Spamhaus attempts/outcomes.
-  - Dismissal or staff unblock suppresses re-queuing for 30 days.
+    views, KEK destruction, block confirmations, staff unblocks, dismissals/closures, and Spamhaus
+    attempts/outcomes.
+  - Dismissal or staff unblock atomically removes any block, sets `status = 'closed'`, advances
+    `queue_epoch`, deletes live samples/contributors, and suppresses re-queuing for 30 days (refusing with
+    `409` while `spamhaus_disposition = 'in_flight'`).
 
 ## Open questions (resolved)
 
