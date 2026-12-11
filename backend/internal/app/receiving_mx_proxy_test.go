@@ -21,6 +21,10 @@ import (
 	"time"
 )
 
+func serveMXProxy(listener *net.TCPListener, socket string, global, perIP int, lifetime time.Duration) error {
+	return serveMXProxyWithAdmission(listener, socket, newMXProxyAdmission(global, perIP), lifetime)
+}
+
 func waitMXSocket(t *testing.T, root string) {
 	t.Helper()
 	limit := time.Now().Add(5 * time.Second)

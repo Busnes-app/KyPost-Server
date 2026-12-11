@@ -134,10 +134,6 @@ func (a *mxProxyAdmission) release(peer netip.Prefix) {
 	a.mu.Unlock()
 }
 
-func serveMXProxy(listener *net.TCPListener, socket string, global, perIP int, lifetime time.Duration) error {
-	return serveMXProxyWithAdmission(listener, socket, newMXProxyAdmission(global, perIP), lifetime)
-}
-
 func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admission *mxProxyAdmission, lifetime time.Duration) error {
 	for {
 		client, err := listener.AcceptTCP()
