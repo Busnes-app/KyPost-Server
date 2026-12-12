@@ -256,7 +256,7 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 			if err := s.recordRevokedNativeDevice(ctx, dev); err != nil {
 				return err
 			}
-			ok, err := store.RemoveNativeDevice(dev.DeviceID)
+			ok, err := s.removeRevokedNativeDevice(ctx, store, dev)
 			if err != nil {
 				return fmt.Errorf("remove native device %q: %w", dev.DeviceID, err)
 			}

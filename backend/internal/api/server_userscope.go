@@ -1197,7 +1197,7 @@ func (s *Server) revokeUserDevices(userID string) error {
 					return fmt.Errorf("record revoked native device %q: %w", dev.DeviceID, err)
 				}
 			}
-			if _, err := store.RemoveNativeDevice(dev.DeviceID); err != nil {
+			if _, err := s.removeRevokedNativeDevice(context.Background(), store, dev); err != nil {
 				return fmt.Errorf("remove native device %q: %w", dev.DeviceID, err)
 			}
 			s.userMu.Lock()

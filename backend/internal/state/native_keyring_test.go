@@ -358,3 +358,81 @@ func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
 		t.Fatalf("all-live overflow err = %v, want ErrRegistrationLimit", err)
 	}
 }
+
+// A tombstone flagged RowLive (its device row may still exist) is never evicted by either
+// cap; the cap is soft there. Releasing it makes it evictable again.
+func TestRevokedNativeDeviceTombstoneQuotaKeepsLiveRows(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	RevokedNativeDeviceCapsForTest.PerUser.Store(3)
+	RevokedNativeDeviceCapsForTest.Total.Store(5)
+	t.Cleanup(func() {
+		RevokedNativeDeviceCapsForTest.PerUser.Store(0)
+		RevokedNativeDeviceCapsForTest.Total.Store(0)
+	})
+	base := time.Unix(1_700_000_000, 0).UTC()
+	record := func(user, dev string, i int, live bool) {
+		t.Helper()
+		at := base.Add(time.Duration(i) * time.Minute)
+		if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: dev, UserID: user, SecretHash: "h", RowLive: live}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func(dev string) bool {
+		t.Helper()
+		_, ok, err := st.GetRevokedNativeDevice(ctx, dev, base.Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	// Per user: the oldest tombstone is live, so newer ones are evicted around it.
+	record("u1", "old-live", 0, true)
+	for i := 1; i <= 6; i++ {
+		record("u1", fmt.Sprintf("n%d", i), i, false)
+	}
+	if !held("old-live") {
+		t.Fatal("per-user cap evicted a tombstone whose row is live")
+	}
+	if held("n1") || held("n2") || held("n3") || held("n4") || !held("n5") || !held("n6") {
+		t.Fatal("per-user cap did not evict the oldest evictable first")
+	}
+
+	// Only live tombstones left to evict: the new one is still recorded, the cap is exceeded.
+	record("u2", "l1", 7, true)
+	record("u2", "l2", 8, true)
+	record("u2", "l3", 9, true)
+	record("u2", "l4", 10, true)
+	for _, d := range []string{"l1", "l2", "l3", "l4"} {
+		if !held(d) {
+			t.Fatalf("live tombstone %s not recorded or evicted", d)
+		}
+	}
+	var n int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM revoked_native_devices WHERE user_id = 'u2'`).Scan(&n); err != nil || n != 4 {
+		t.Fatalf("u2 rows = %d err=%v, want 4 (soft cap)", n, err)
+	}
+	// Total cap (5): u2's inserts already pushed it; the evictable u1 rows went, live rows stay
+	// even when the total is exceeded.
+	record("u3", "c0", 11, true)
+	if held("n5") || held("n6") {
+		t.Fatal("total cap kept an evictable tombstone")
+	}
+	if !held("old-live") || !held("l1") || !held("l4") || !held("c0") {
+		t.Fatal("total cap evicted a live tombstone")
+	}
+
+	// Once the row delete is confirmed the tombstone is subject to the cap again.
+	if err := st.ReleaseRevokedNativeDevice(ctx, "old-live"); err != nil {
+		t.Fatal(err)
+	}
+	record("u1", "n7", 12, false)
+	if held("old-live") {
+		t.Fatal("released tombstone was not evicted as the oldest")
+	}
+}

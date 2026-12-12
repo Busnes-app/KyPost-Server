@@ -1902,3 +1902,65 @@ func TestNativeSetupTokenRevokedWithDevice(t *testing.T) {
 		t.Fatalf("unrevoked devGood pgp write = %d %s, want 200", r.Code, r.Body)
 	}
 }
+
+// TestRevokedNativeDeviceTombstoneQuotaKeepsSurvivingDevice: a tombstone whose device-row
+// delete failed is retained through 100+ newer revocations by the same user, and the device is
+// still refused.
+func TestRevokedNativeDeviceTombstoneQuotaKeepsSurvivingDevice(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	c := hostedClaims(true)
+	c["sid"] = "sid-survivor"
+	survivor, r := nativeStartAndExchange(t, srv, idp, c, pk, "198.51.100.93:1")
+	if r.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", r.Code, r.Body)
+	}
+	uStore, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, ok, err := uStore.GetNativeDevice(survivor.DeviceID)
+	if err != nil || !ok {
+		t.Fatalf("GetNativeDevice: ok=%v err=%v", ok, err)
+	}
+	// Tombstone written, row delete "failed": the row stays.
+	if err := srv.recordRevokedNativeDevice(context.Background(), dev); err != nil {
+		t.Fatal(err)
+	}
+	// Make it the oldest tombstone, an hour back.
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	if _, err := globalDB.Exec(`UPDATE revoked_native_devices SET revoked_at = ? WHERE device_id = ?`,
+		time.Now().Add(-time.Hour).Unix(), survivor.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 101 newer, fully completed revocations for the same user (the per-user cap is 100).
+	secretHash := users.HashDeviceSecret("churn-secret")
+	for i := range 101 {
+		id := fmt.Sprintf("churn-%03d", i)
+		if err := uStore.UpsertNativeDevice(state.NativeDevice{
+			DeviceID: id, UserID: u.ID, Platform: "android", SecretHash: secretHash,
+			SSOIssuer: dev.SSOIssuer, SSOClientID: dev.SSOClientID, SSOSubject: dev.SSOSubject,
+		}); err != nil {
+			t.Fatalf("upsert %s: %v", id, err)
+		}
+		n, err := srv.revokeNativeDevicesForUser(context.Background(), u.ID, func(d state.NativeDevice) bool { return d.DeviceID == id })
+		if err != nil || n != 1 {
+			t.Fatalf("revoke %s: n=%d err=%v", id, n, err)
+		}
+	}
+
+	if _, stillLive, err := uStore.GetNativeDevice(survivor.DeviceID); err != nil || !stillLive {
+		t.Fatalf("survivor row must still exist for this scenario: live=%v err=%v", stillLive, err)
+	}
+	rec := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", survivor.DeviceID, survivor.DeviceSecret, nil)
+	if rec.Code != http.StatusUnauthorized || nativeErrorCode(rec) != "device_revoked" {
+		t.Fatalf("surviving revoked device = %d %s, want 401 device_revoked", rec.Code, rec.Body)
+	}
+	var n int
+	if err := globalDB.QueryRow(`SELECT COUNT(*) FROM revoked_native_devices WHERE user_id = ?`, u.ID).Scan(&n); err != nil || n > 101 {
+		t.Fatalf("tombstones for user = %d err=%v, want the cap (100) plus the protected one", n, err)
+	}
+}

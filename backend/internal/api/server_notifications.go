@@ -915,7 +915,8 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 				return
 			}
 		}
-		removed, err := store.RemoveNativeDevice(deviceID)
+		existingDev.DeviceID = deviceID
+		removed, err := s.removeRevokedNativeDevice(r.Context(), store, existingDev)
 		if err != nil {
 			http.Error(w, "failed to remove native device", http.StatusInternalServerError)
 			return
@@ -1007,7 +1008,7 @@ func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.R
 				return
 			}
 		}
-		ok, err := store.RemoveNativeDevice(device.DeviceID)
+		ok, err := s.removeRevokedNativeDevice(r.Context(), store, device)
 		if err != nil {
 			http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
 			return
@@ -1063,7 +1064,7 @@ func (s *Server) handleNotificationNativeDeregister(w http.ResponseWriter, r *ht
 			return
 		}
 	}
-	if _, err := store.RemoveNativeDevice(device.DeviceID); err != nil {
+	if _, err := s.removeRevokedNativeDevice(r.Context(), store, device); err != nil {
 		http.Error(w, "failed to remove device", http.StatusInternalServerError)
 		return
 	}

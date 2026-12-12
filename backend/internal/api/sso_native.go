@@ -820,11 +820,33 @@ func (s *Server) recordRevokedNativeDevice(ctx context.Context, dev state.Native
 	if flowStore == nil {
 		return errors.New("global state store unavailable")
 	}
+	// The tombstone (root state.db) and the device row (user state.db) are different
+	// databases, so no transaction spans both: the tombstone goes first, flagged live so the
+	// quota keeps it, and removeRevokedNativeDevice releases it once the row delete succeeds.
 	return flowStore.RecordRevokedNativeDevice(ctx, state.RevokedNativeDevice{
 		DeviceID:   dev.DeviceID,
 		UserID:     dev.UserID,
 		SecretHash: dev.SecretHash,
+		RowLive:    true,
 	}, time.Now().UTC())
+}
+
+// removeRevokedNativeDevice deletes dev's row after recordRevokedNativeDevice and releases the
+// tombstone to the quota. A failed delete returns its error and leaves the tombstone protected.
+func (s *Server) removeRevokedNativeDevice(ctx context.Context, store *state.Store, dev state.NativeDevice) (bool, error) {
+	removed, err := store.RemoveNativeDevice(dev.DeviceID)
+	if err != nil {
+		return false, err
+	}
+	if dev.SSOIssuer != "" && dev.DeviceID != "" && dev.SecretHash != "" {
+		if flowStore := s.nativeFlowStore(); flowStore != nil {
+			// Best effort: a failed release only leaves the tombstone protected.
+			if rerr := flowStore.ReleaseRevokedNativeDevice(ctx, dev.DeviceID); rerr != nil {
+				s.logger.Error("release revoked native device failed", "error", rerr.Error())
+			}
+		}
+	}
+	return removed, nil
 }
 
 // revokeNativeSetupSessions deletes matching NativeSetupOnly sessions of userID.
@@ -922,7 +944,7 @@ func (s *Server) revokeNativeDevicesLocked(ctx context.Context, userID string, m
 			if err := s.recordRevokedNativeDevice(ctx, dev); err != nil {
 				return err
 			}
-			if _, err := store.RemoveNativeDevice(dev.DeviceID); err != nil {
+			if _, err := s.removeRevokedNativeDevice(ctx, store, dev); err != nil {
 				return err
 			}
 			s.userMu.Lock()

@@ -23,8 +23,9 @@ const (
 	RevocationTombstoneTTL = 100 * 24 * time.Hour
 
 	// Retained tombstones are bounded per user and in total; the oldest go first.
-	// A live row never outlives HostedNativeDeviceHardTTL and RecordRevokedNativeDevice
-	// runs before the row is removed, so an evicted device only ever gets a generic 401.
+	// Eviction skips tombstones flagged RowLive (the device row delete may have failed), so
+	// the caps are soft there. A tombstone with no live row has nothing left to refuse, so
+	// an evicted device only ever gets a generic 401.
 	maxRevokedNativeDevicesPerUser = 100
 	maxRevokedNativeDevices        = 50000
 
@@ -187,11 +188,14 @@ type RevokedNativeDevice struct {
 	SecretHash string
 	RevokedAt  int64
 	ExpiresAt  int64
+	// RowLive marks a tombstone written before its device row is deleted. It stays set
+	// until ReleaseRevokedNativeDevice, and the quota never evicts it.
+	RowLive bool
 }
 
 // RecordRevokedNativeDevice persists a 100-day tombstone in root state.db. In the same
 // transaction it prunes lapsed tombstones and evicts the oldest ones (by revoked_at) that
-// the per-user and total caps would otherwise exceed.
+// the per-user and total caps would otherwise exceed, never one flagged RowLive.
 func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNativeDevice, now time.Time) error {
 	nowUnix := now.UTC().Unix()
 	if rec.RevokedAt == 0 {
@@ -213,20 +217,22 @@ func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNative
 			return err
 		}
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at)
-			 VALUES(?, ?, ?, ?, ?)
+			`INSERT INTO revoked_native_devices(device_id, user_id, secret_hash, revoked_at, expires_at, row_live)
+			 VALUES(?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(device_id) DO UPDATE SET
 			   user_id = excluded.user_id,
 			   secret_hash = excluded.secret_hash,
 			   revoked_at = excluded.revoked_at,
-			   expires_at = excluded.expires_at`,
-			rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt)
+			   expires_at = excluded.expires_at,
+			   row_live = excluded.row_live`,
+			rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt, boolInt(rec.RowLive))
 		return err
 	})
 }
 
-// evictOldestRevoked deletes the oldest tombstones matching where until fewer than limit
-// remain, leaving room for one insert.
+// evictOldestRevoked deletes the oldest evictable tombstones matching where until fewer than
+// limit remain, leaving room for one insert. Tombstones flagged row_live are skipped, so when
+// only those remain the limit is exceeded rather than a protective tombstone evicted.
 func evictOldestRevoked(ctx context.Context, tx *sql.Tx, limit int, where string, args ...any) error {
 	var n int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revoked_native_devices WHERE `+where, args...).Scan(&n); err != nil {
@@ -237,8 +243,15 @@ func evictOldestRevoked(ctx context.Context, tx *sql.Tx, limit int, where string
 	}
 	_, err := tx.ExecContext(ctx,
 		`DELETE FROM revoked_native_devices WHERE device_id IN (
-		   SELECT device_id FROM revoked_native_devices WHERE `+where+` ORDER BY revoked_at ASC, device_id ASC LIMIT ?)`,
+		   SELECT device_id FROM revoked_native_devices WHERE row_live = 0 AND (`+where+`) ORDER BY revoked_at ASC, device_id ASC LIMIT ?)`,
 		append(args, n-limit+1)...)
+	return err
+}
+
+// ReleaseRevokedNativeDevice clears RowLive once the device row is confirmed deleted,
+// making the tombstone subject to the quota.
+func (s *Store) ReleaseRevokedNativeDevice(ctx context.Context, deviceID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE revoked_native_devices SET row_live = 0 WHERE device_id = ?`, deviceID)
 	return err
 }
 

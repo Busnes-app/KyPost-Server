@@ -558,7 +558,7 @@ func (s *Server) revokePendingDevice(userID, secretHash string) ([]string, error
 				return removedIDs, err
 			}
 		}
-		removed, err := store.RemoveNativeDevice(d.DeviceID)
+		removed, err := s.removeRevokedNativeDevice(context.Background(), store, d)
 		if err != nil {
 			return removedIDs, err
 		}

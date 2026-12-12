@@ -432,7 +432,8 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
 	user_id     TEXT NOT NULL,
 	secret_hash TEXT NOT NULL,
 	revoked_at  INTEGER NOT NULL,
-	expires_at  INTEGER NOT NULL
+	expires_at  INTEGER NOT NULL,
+	row_live    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
@@ -528,6 +529,8 @@ func openSQLiteDB(path, existingSource string) (*sql.DB, error) {
 // is also what an existing row decodes as — "" and 0 mean "not enrolled", which
 // is the truth for a device paired before enrollment existed.
 var additiveColumns = []struct{ table, column, ddl string }{
+	// 1 while the revoked device's row may still exist; quota eviction skips such tombstones.
+	{"revoked_native_devices", "row_live", "INTEGER NOT NULL DEFAULT 0"},
 	{"native_devices", "enrollment_public_key", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_key_at", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_envelope_versions", "TEXT NOT NULL DEFAULT '[]'"},

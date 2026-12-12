@@ -131,7 +131,8 @@ CREATE INDEX IF NOT EXISTS sso_native_flows_agg ON sso_native_flows(prefix_agg);
 CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
 CREATE TABLE IF NOT EXISTS revoked_native_devices (
  device_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, secret_hash TEXT NOT NULL,
- revoked_at BIGINT NOT NULL, expires_at BIGINT NOT NULL);
+ revoked_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, row_live BIGINT NOT NULL DEFAULT 0);
+ALTER TABLE revoked_native_devices ADD COLUMN IF NOT EXISTS row_live BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
 ` + pgExternalCellSchema + directFeedbackSchema + reportsSchema + `
