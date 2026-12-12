@@ -298,7 +298,7 @@ func (s *Server) warnOnUnusedProxyHeaders(r *http.Request) {
 				s.logger.Error("TRUSTED_PROXY_HEADER is missing or names a trusted proxy's own address, so every caller "+
 					"shares one lockout key. Behind cloudflared set TRUSTED_PROXY_HEADER=cf-connecting-ip; see "+
 					"docs/Reverse_Proxy_Networking.md.",
-					"header", clientIPHeader, "header_reports", clientIP(r))
+					"header", clientIPHeader, "ip_hash", s.hashIP(clientIP(r)))
 			})
 		}
 		return
@@ -319,8 +319,7 @@ func (s *Server) warnOnUnusedProxyHeaders(r *http.Request) {
 			"callers (enough failures from anyone locks out everyone), and the MFA sign-in approval push "+
 			"reports the proxy's address rather than the person signing in. Set TRUSTED_PROXY_CIDRS to your "+
 			"proxy's address, and narrow KYPOST_BIND so the port cannot be reached around it.",
-			"peer", clientIP(r),
-			"header", header,
-			"header_reports", forwarded)
+			"ip_hash", s.hashIP(clientIP(r)),
+			"header", header)
 	})
 }

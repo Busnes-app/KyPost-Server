@@ -68,7 +68,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 
 	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
 	if err != nil {
-		s.logger.Error("pgp payload fetch failed", "mailbox", mailbox, "uid", strconv.Itoa(uid), "error", err.Error())
+		s.logger.Error("pgp payload fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		http.Error(w, "failed to fetch message", http.StatusBadGateway)
 		return
 	}
@@ -212,7 +212,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) signedOnlyParts(ctx context.Context, mailClient imapadapter.Client, mailbox string, uid int) (signedPart []byte, armoredSignature string) {
 	raw, err := mailClient.FetchRawMessage(ctx, mailbox, uid)
 	if err != nil || len(raw) == 0 {
-		s.logger.Info("signed-only raw fetch failed", "mailbox", mailbox, "uid", strconv.Itoa(uid))
+		s.logger.Info("signed-only raw fetch failed", "uid", strconv.Itoa(uid))
 		return nil, ""
 	}
 	part, sig, err := pgpmail.ExtractSignedParts(raw)
