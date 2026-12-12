@@ -24,7 +24,7 @@ func TestDAVCredentialPutIsDroppedWhenRevocationRacesIt(t *testing.T) {
 	cache.invalidateUser("dav-user")
 
 	// The verifier now finishes and tries to cache what it verified.
-	cache.put(gen, fileIdentity{}, "dav-user", "app-password", AuthContext{UserID: "u1", Username: "dav-user"})
+	cache.putWithTTL(gen, fileIdentity{}, "dav-user", "app-password", AuthContext{UserID: "u1", Username: "dav-user"}, davCredentialTTL)
 
 	if _, _, ok := cache.get("dav-user", "app-password"); ok {
 		t.Fatal("a credential verified before revocation was cached after it")
@@ -37,7 +37,7 @@ func TestDAVCredentialPutSucceedsWithoutRevocation(t *testing.T) {
 	cache := newDAVCredentialCache()
 
 	gen := cache.currentGeneration()
-	cache.put(gen, fileIdentity{}, "dav-user", "app-password", AuthContext{UserID: "u1", Username: "dav-user"})
+	cache.putWithTTL(gen, fileIdentity{}, "dav-user", "app-password", AuthContext{UserID: "u1", Username: "dav-user"}, davCredentialTTL)
 
 	ac, _, ok := cache.get("dav-user", "app-password")
 	if !ok {
@@ -61,16 +61,16 @@ func TestDAVPasswordRefusedImmediatelyAfterRevocation(t *testing.T) {
 
 	// A verification that is in flight across the revocation below.
 	inFlightGen := srv.davCredentials.currentGeneration()
-	srv.davCredentials.put(inFlightGen, fileIdentity{}, u.Username, "app-password",
-		AuthContext{UserID: u.ID, Username: u.Username, Role: u.Role})
+	srv.davCredentials.putWithTTL(inFlightGen, fileIdentity{}, u.Username, "app-password",
+		AuthContext{UserID: u.ID, Username: u.Username, Role: u.Role}, davCredentialTTL)
 
 	// An admin resets the password: the account stays active, the CardDAV
 	// credential is deleted, and the cache is invalidated.
 	srv.revokeAllUserCredentials(u)
 
 	// The in-flight verifier finishes and lands its put after the revocation.
-	srv.davCredentials.put(inFlightGen, fileIdentity{}, u.Username, "app-password",
-		AuthContext{UserID: u.ID, Username: u.Username, Role: u.Role})
+	srv.davCredentials.putWithTTL(inFlightGen, fileIdentity{}, u.Username, "app-password",
+		AuthContext{UserID: u.ID, Username: u.Username, Role: u.Role}, davCredentialTTL)
 
 	reached := false
 	handler := srv.withDAVBasicAuth(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))

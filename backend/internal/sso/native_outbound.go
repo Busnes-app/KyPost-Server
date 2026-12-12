@@ -311,8 +311,12 @@ func (s NativeOutbound) withJobAuthority(ctx context.Context, u users.User, a Na
 		return err
 	}
 	defer devices.Close()
+	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
 	return devices.WithNativeSendDevice(ctx, job.DeviceID, func(device state.NativeDevice) error {
-		if err := DeviceAuthorityCurrent(u, job, device); err != nil {
+		if err := DeviceAuthorityCurrent(u, job, device, now); err != nil {
 			return err
 		}
 		return commit()
@@ -337,9 +341,24 @@ func SenderAuthorityCurrent(u users.User, job mailbox.OutboundJob) error {
 }
 
 // DeviceAuthorityCurrent checks the sending device, read under its fence,
-// against the credential and enrollment frozen into job.
-func DeviceAuthorityCurrent(u users.User, job mailbox.OutboundJob, device state.NativeDevice) error {
+// against the credential and enrollment frozen into job at now (or time.Now()
+// when now is zero). Hosted (org-bound) accounts apply state.HostedNativeDeviceBounds
+// (failing closed when timestamps are absent); single-tenant devices treat zero
+// expiry columns as uncapped.
+func DeviceAuthorityCurrent(u users.User, job mailbox.OutboundJob, device state.NativeDevice, now time.Time) error {
 	if job.DeviceWitness == "" || job.DeviceWitness != state.NativeDeviceWitness(device) || device.UserID != "" && device.UserID != u.ID {
+		return ErrNativeOutboundStale
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nowUnix := now.UTC().Unix()
+	if u.OrgID != "" {
+		idleExp, hardExp, ok := state.HostedNativeDeviceBounds(device)
+		if !ok || nowUnix >= idleExp || nowUnix >= hardExp {
+			return ErrNativeOutboundStale
+		}
+	} else if (device.ExpiresAt > 0 && nowUnix >= device.ExpiresAt) || (device.HardExpiresAt > 0 && nowUnix >= device.HardExpiresAt) {
 		return ErrNativeOutboundStale
 	}
 	if job.RequiresEnrollment && u.PGPKeyring != nil && (!device.EncryptionEnrolled || device.EnrolledGeneration != job.MaterialGeneration || !strings.EqualFold(device.EnrolledFingerprint, u.PGPFingerprint)) {

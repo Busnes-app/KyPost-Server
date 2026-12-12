@@ -131,6 +131,48 @@ type NativeDevice struct {
 	// secret is never stored, and this must never reach an API response — see
 	// Redacted().
 	SecretHash string `json:"secretHash,omitempty"`
+	// Hosted SSO binding and expiry metadata (unix seconds). Empty/0 in single-tenant mode.
+	SSOIssuer     string `json:"-"`
+	SSOClientID   string `json:"-"`
+	SSOSubject    string `json:"-"`
+	SSOSID        string `json:"-"`
+	SSOIssuedAt   int64  `json:"-"`
+	ExpiresAt     int64  `json:"-"`
+	HardExpiresAt int64  `json:"-"`
+}
+
+const (
+	// HostedNativeDeviceIdleTTL and HostedNativeDeviceHardTTL cap native device
+	// credentials in hosted multi-tenant mode (14d sliding idle / 30d absolute).
+	HostedNativeDeviceIdleTTL     = 14 * 24 * time.Hour
+	HostedNativeDeviceHardTTL     = 30 * 24 * time.Hour
+	HostedNativeDeviceSlideWindow = 5 * time.Minute
+)
+
+// HostedNativeDeviceBounds returns the effective (idleExp, hardExp) unix seconds
+// for dev in hosted multi-tenant mode. Pre-existing rows without explicit columns
+// fall back to RegisteredAt+30d / UpdatedAt+14d; untimestamped rows fail closed.
+func HostedNativeDeviceBounds(dev NativeDevice) (idleExp, hardExp int64, ok bool) {
+	if dev.ExpiresAt > 0 && dev.HardExpiresAt > 0 {
+		return min(dev.ExpiresAt, dev.HardExpiresAt), dev.HardExpiresAt, true
+	}
+	reg, err := time.Parse(time.RFC3339, strings.TrimSpace(dev.RegisteredAt))
+	if err != nil {
+		return 0, 0, false
+	}
+	hardExp = reg.Add(HostedNativeDeviceHardTTL).Unix()
+	if dev.HardExpiresAt > 0 && dev.HardExpiresAt < hardExp {
+		hardExp = dev.HardExpiresAt
+	}
+	lastActive := reg
+	if upd, uerr := time.Parse(time.RFC3339, strings.TrimSpace(dev.UpdatedAt)); uerr == nil && upd.After(reg) {
+		lastActive = upd
+	}
+	idleExp = min(lastActive.Add(HostedNativeDeviceIdleTTL).Unix(), hardExp)
+	if dev.ExpiresAt > 0 && dev.ExpiresAt < idleExp {
+		idleExp = dev.ExpiresAt
+	}
+	return idleExp, hardExp, true
 }
 
 // Redacted returns a copy of d with SecretHash cleared, safe to serialize into
@@ -1110,7 +1152,8 @@ func (s *Store) RemoveNotificationSubscription(endpoint string) (bool, error) {
 const deviceColumns = `device_id, platform, push_token, device_name, app_version,
 	user_agent, registered_at, updated_at, user_id, mfa_approver, transport, secret_hash,
 	enrollment_public_key, enrollment_key_at, encryption_enrolled, p256dh, auth, enrollment_envelope_versions,
-	enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp`
+	enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp,
+	sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at`
 
 func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	var d NativeDevice
@@ -1119,7 +1162,8 @@ func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 	err := rows.Scan(&d.DeviceID, &d.Platform, &d.PushToken, &d.DeviceName, &d.AppVersion,
 		&d.UserAgent, &d.RegisteredAt, &d.UpdatedAt, &d.UserID, &approver, &d.Transport, &d.SecretHash,
 		&d.EnrollmentPublicKey, &d.EnrollmentKeyAt, &enrolled, &d.P256DH, &d.Auth, &versions,
-		&d.EnrolledVersion, &d.EnrolledGeneration, &d.EnrolledFingerprint, &openpgp)
+		&d.EnrolledVersion, &d.EnrolledGeneration, &d.EnrolledFingerprint, &openpgp,
+		&d.SSOIssuer, &d.SSOClientID, &d.SSOSubject, &d.SSOSID, &d.SSOIssuedAt, &d.ExpiresAt, &d.HardExpiresAt)
 	if err != nil {
 		return d, err
 	}
@@ -1147,7 +1191,7 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 	}
 	_, err = e.Exec(
 		`INSERT INTO native_devices(`+deviceColumns+`, seq)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
 		   platform = excluded.platform, push_token = excluded.push_token,
 		   device_name = excluded.device_name, app_version = excluded.app_version,
@@ -1162,12 +1206,31 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 		   p256dh = excluded.p256dh, auth = excluded.auth,
 		   enrolled_version = excluded.enrolled_version,
 		   enrolled_generation = excluded.enrolled_generation,
-		   enrolled_fingerprint = excluded.enrolled_fingerprint, openpgp = excluded.openpgp`,
+		   enrolled_fingerprint = excluded.enrolled_fingerprint, openpgp = excluded.openpgp,
+		   sso_issuer = excluded.sso_issuer, sso_client_id = excluded.sso_client_id,
+		   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
+		   sso_issued_at = excluded.sso_issued_at, expires_at = excluded.expires_at,
+		   hard_expires_at = excluded.hard_expires_at`,
 		d.DeviceID, d.Platform, d.PushToken, d.DeviceName, d.AppVersion, d.UserAgent,
 		d.RegisteredAt, d.UpdatedAt, d.UserID, boolToInt(d.MFAApprover), d.Transport, d.SecretHash,
 		d.EnrollmentPublicKey, d.EnrollmentKeyAt, boolToInt(d.EncryptionEnrolled),
-		d.P256DH, sealed, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp, seq)
+		d.P256DH, sealed, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp,
+		d.SSOIssuer, d.SSOClientID, d.SSOSubject, d.SSOSID, d.SSOIssuedAt, d.ExpiresAt, d.HardExpiresAt, seq)
 	return err
+}
+
+// RenewNativeDeviceExpiry conditionally slides expires_at (and backfills hard_expires_at)
+// only while deviceID still holds secretHash and prevExpiresAt.
+func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHash string, prevExpiresAt, hardExpiresAt, nextExpiresAt int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE native_devices SET expires_at = ?, hard_expires_at = ?
+		 WHERE device_id = ? AND secret_hash = ? AND expires_at = ?`,
+		nextExpiresAt, hardExpiresAt, deviceID, secretHash, prevExpiresAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // ListNativeDevicesStrict distinguishes an empty device set from a failed read.
