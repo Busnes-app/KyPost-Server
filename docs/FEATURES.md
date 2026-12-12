@@ -91,6 +91,14 @@ Native direct outbound delivery is available as an explicit protected-API profil
 
 Native receiving signs the arrival details for each mailbox copy before sealing. The receipt binds the copy to its frozen recipient and authenticated provenance. Hosted signing uses private storage and a dedicated PostgreSQL role. See [receiving receipts](RECEIVING_SETUP.md#receiving-receipts) for setup and key operations.
 
+## Mark as Spam
+
+Open a message and choose **Mark as Spam**. On personal mailboxes the dialog offers to send future mail from the authenticated address to Junk. Clear that check box to affect just this message. Batch Spam only moves messages. For older mail or missing receipts, confirm a move only. If a receipt expires while the dialog is open, confirm again.
+
+Choose **Not Spam** in Junk to remove your report and its sender link. The last report for an address removes it from your personal list. Under **Settings → Mail → Blocked senders**, remove an address from **Junk senders** to stop all future matches immediately. This leaves existing messages in place. You can keep 500 distinct addresses. Discard blocks still require confirmation with a credential.
+
+A shared mailbox requires a separate report grant for each member who may report. Another member’s active report keeps the message in Junk. Shared mailboxes never apply a personal sender preference. For hosted mail sent inside the service, a report also files an internal complaint. Withdrawal leaves that complaint and any sending restrictions in place.
+
 ## HR address allocation
 
 KyIdentity can request a unique native work address before creating an SSO identity. Stable issuer/subject reservations survive retries and same-name collisions receive numeric suffixes. Address-only reservations create no usable account, mailbox storage or live receiving route. Normal signed directory provisioning consumes them after activation and app assignment. See [HR address reservations](NATIVE_PROVISIONING.md#hr-address-reservations).

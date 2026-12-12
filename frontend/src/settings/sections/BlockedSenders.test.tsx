@@ -38,7 +38,7 @@ async function openAdd(value = address) {
 
 beforeEach(() => {
   fetchMock.mockReset();
-  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("fetch", (url: string, init: RequestInit) => url === "/api/mail/junk-senders" ? Promise.resolve(Response.json({ senders: [] })) : fetchMock(url, init));
   vi.stubGlobal("crypto", webcrypto);
   document.cookie = "csrf_token=testing";
 });

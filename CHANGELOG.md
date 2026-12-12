@@ -19,6 +19,11 @@ version.
 
 ## Unreleased
 
+### Added
+
+- Mark as Spam and Not Spam for signed native mail, personal Junk senders in Settings and a separate report grant for shared mailboxes. Batch actions and historical mail support folder moves only.
+- Hosted cells attribute internal complaints to the original direct delivery. Before enabling a second cell, [provision the dedicated peer listener, pins and encryption keys](docs/RECEIVING_SETUP.md#cell-complaints). Database changes are additive. Keep all replicas on the same version while enabling the new routes.
+
 - **Signatures and the out-of-office reply need a step-up, and a change is noticed.** `PUT /api/mail/signatures` and `PUT /api/mail/out-of-office` now take the account password (`authSecret`) or, for a KySignOn session, an action-bound KySignOn confirmation, because both put the user's words into mail other people receive. The inbox's one-click Turn off still needs none, but only while it changes nothing else. A change is queued with the save (coalesced to one pending notice per setting kind, keeping the newest change time) and delivered to the user's own inbox, retrying for up to 7 days and logging an error if it expires undelivered. AI agents may only turn the reply off (enabling it or changing its period, time zone or text is done in KyPost). The settings pages ask for the password when needed.
 - **Hosted mail feedback.** A configured cell signs native direct and Krotri-to-Krotri deliveries with its own feedback DKIM key. Its MX accepts authenticated bounce and complaint reports for that cell and rejects reports over 256 KiB with a warning. See [hosted enrollment](docs/DIRECT_DELIVERY.md#hosted-per-cell-enrollment).
 - **Receiving receipts.** Hosted key rotation commits the old key's verification cutoff before deleting its seed and retries incomplete cleanup. Hosted verification requires a direct database login, and single-container installations can verify receipts using their local key. Incoming encryption can read near-limit stamped copies. An upgrade can resume unfinished deliveries whose existing mailbox copy contains a legacy inbound receipt header.

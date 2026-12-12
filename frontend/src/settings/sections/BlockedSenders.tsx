@@ -5,6 +5,7 @@ import { MailBlockDialog } from "../../components/MailBlockDialog";
 import { visible } from "../../lib/visibleText";
 import { ACCOUNT_NAME } from "../../brand";
 import { OrgBlockedSenders } from "./OrgBlockedSenders";
+import { JunkSenders } from "./JunkSenders";
 
 type List = { state: "loading" | "unavailable" | "error" } | { state: "ready"; data: MailBlocks };
 
@@ -14,6 +15,7 @@ export function BlockedSenders() {
   const session = { userId, kySignOn: ssoSession === true, hasPassword: hasPassword !== false };
   return <>
     <SenderBlockSettings key={JSON.stringify(session)} session={session} />
+    <JunkSenders userId={userId} key={userId + "-junk"} />
     {orgSenderBlocks === true && session.kySignOn && <OrgBlockedSenders key={userId} session={session} />}
   </>;
 }
