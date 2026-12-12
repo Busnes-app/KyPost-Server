@@ -550,7 +550,11 @@ func (s *Server) runScheduled(ctx context.Context, key []byte, row state.Schedul
 // status: a final one, returning with a reason, or scheduled to retry.
 func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func() time.Time) (string, string) {
 	retry := state.ScheduledWaiting
-	reason, err := s.scheduledAuthority(ctx, j)
+	current, err := s.globalStore.ScheduledNow(ctx, now())
+	if err != nil {
+		return retry, ""
+	}
+	reason, err := s.scheduledAuthority(ctx, j, current)
 	switch {
 	case errors.Is(err, users.ErrNotFound):
 		return "failed", reasonGone
@@ -562,10 +566,6 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	var recipients []string
 	for _, d := range j.Job.Deliveries {
 		recipients = append(recipients, d.Recipients...)
-	}
-	current, err := s.globalStore.ScheduledNow(ctx, now())
-	if err != nil {
-		return retry, ""
 	}
 	switch _, err := s.chargeSend(ctx, j.ID, j.UserID, recipients, current, j.Native); {
 	case errors.Is(err, state.ErrSendQuota):
@@ -636,12 +636,12 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 
 // scheduledAuthority compares the account, keys and sending device with the
 // snapshot frozen at schedule time; a reason means do not send.
-func (s *Server) scheduledAuthority(ctx context.Context, j scheduledJob) (string, error) {
+func (s *Server) scheduledAuthority(ctx context.Context, j scheduledJob, now time.Time) (string, error) {
 	u, err := s.users.Get(j.UserID)
 	if err != nil {
 		return "", err
 	}
-	if !u.Active || u.MustChangePassword || u.NativeSendEpoch != j.Job.NativeSendEpoch {
+	if !u.Active || u.MustChangePassword || u.NativeSendEpoch != j.Job.NativeSendEpoch || (s.multiTenant() && u.OrgID == "") {
 		return reasonAccount, nil
 	}
 	if sso.SenderAuthorityCurrent(u, j.Job) != nil {
@@ -655,7 +655,7 @@ func (s *Server) scheduledAuthority(ctx context.Context, j scheduledJob) (string
 		return "", err
 	}
 	err = store.WithNativeSendDevice(ctx, j.Job.DeviceID, func(d state.NativeDevice) error {
-		return sso.DeviceAuthorityCurrent(u, j.Job, d)
+		return sso.DeviceAuthorityCurrent(u, j.Job, d, now)
 	})
 	if errors.Is(err, state.ErrNativeSendDevice) || errors.Is(err, sso.ErrNativeOutboundStale) {
 		return reasonDevice, nil

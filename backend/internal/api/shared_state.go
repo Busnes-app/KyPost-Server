@@ -34,6 +34,9 @@ var errSharedUnavailable = errors.New("shared security state unavailable")
 // once, before Serve, on PostgreSQL only.
 func (s *Server) UseSharedState(st *state.Store) {
 	s.shared = st
+	if s.multiTenant() {
+		s.ensureHostedCardDAVCeilingEpoch(context.Background())
+	}
 	s.mfaChallenges.Share(st)
 	s.singleUse.shared = st
 	s.ssoStates.shared = st

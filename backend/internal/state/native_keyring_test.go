@@ -98,8 +98,8 @@ func TestNativeDevicePushRefreshPreservesSSOAndConditionalRenew(t *testing.T) {
 	defer st.Close()
 
 	now := time.Unix(1_700_000_000, 0).UTC()
-	exp := now.Add(NativeDeviceIdleTTL).Unix()
-	hard := now.Add(NativeDeviceHardTTL).Unix()
+	exp := now.Add(HostedNativeDeviceIdleTTL).Unix()
+	hard := now.Add(HostedNativeDeviceHardTTL).Unix()
 	dev := NativeDevice{
 		DeviceID:      "dev-sso-1",
 		Platform:      "android",
@@ -138,7 +138,7 @@ func TestNativeDevicePushRefreshPreservesSSOAndConditionalRenew(t *testing.T) {
 	}
 
 	// Conditional renewal succeeds when matching, fails cleanly if secret_hash changed concurrently.
-	nextExp := now.Add(NativeDeviceIdleTTL + 10*time.Minute).Unix()
+	nextExp := now.Add(HostedNativeDeviceIdleTTL + 10*time.Minute).Unix()
 	updated, err := st.RenewNativeDeviceExpiry(context.Background(), "dev-sso-1", "sha256:aaa", exp, hard, nextExp)
 	if err != nil || !updated {
 		t.Fatalf("RenewNativeDeviceExpiry matching: updated=%v err=%v", updated, err)
@@ -146,6 +146,10 @@ func TestNativeDevicePushRefreshPreservesSSOAndConditionalRenew(t *testing.T) {
 	stale, err := st.RenewNativeDeviceExpiry(context.Background(), "dev-sso-1", "sha256:wrong", nextExp, hard, nextExp+600)
 	if err != nil || stale {
 		t.Fatalf("RenewNativeDeviceExpiry stale secret: updated=%v err=%v", stale, err)
+	}
+	stale, err = st.RenewNativeDeviceExpiry(context.Background(), "dev-sso-1", "sha256:aaa", nextExp, hard+600, nextExp+600)
+	if err != nil || stale {
+		t.Fatalf("RenewNativeDeviceExpiry stale hard deadline: updated=%v err=%v", stale, err)
 	}
 }
 
@@ -220,7 +224,7 @@ func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
 		if err := st.UpsertNativeDeviceByID(NativeDevice{
 			DeviceID: fmt.Sprintf("sso-live-%d", i), Platform: "android", SecretHash: "sha256:live",
 			SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-			ExpiresAt: now.Add(NativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(NativeDeviceHardTTL).Unix(),
+			ExpiresAt: now.Add(HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(HostedNativeDeviceHardTTL).Unix(),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -253,14 +257,14 @@ func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
 	if err := st.UpsertNativeDeviceByID(NativeDevice{
 		DeviceID: "sso-live-extra-1", Platform: "android", SecretHash: "sha256:e1",
 		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-		ExpiresAt: now.Add(NativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(NativeDeviceHardTTL).Unix(),
+		ExpiresAt: now.Add(HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(HostedNativeDeviceHardTTL).Unix(),
 	}); err != nil {
 		t.Fatalf("insert at cap-1: %v", err)
 	}
 	if err := st.UpsertNativeDeviceByID(NativeDevice{
 		DeviceID: "sso-live-extra-2", Platform: "android", SecretHash: "sha256:e2",
 		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-		ExpiresAt: now.Add(NativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(NativeDeviceHardTTL).Unix(),
+		ExpiresAt: now.Add(HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(HostedNativeDeviceHardTTL).Unix(),
 	}); err != nil {
 		t.Fatalf("insert replacing expired slot: %v", err)
 	}
@@ -272,7 +276,7 @@ func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
 	err = st.UpsertNativeDeviceByID(NativeDevice{
 		DeviceID: "sso-live-overflow", Platform: "android", SecretHash: "sha256:ov",
 		SSOIssuer: "https://id.example", SSOClientID: "kypost", SSOSubject: "sub-1",
-		ExpiresAt: now.Add(NativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(NativeDeviceHardTTL).Unix(),
+		ExpiresAt: now.Add(HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(HostedNativeDeviceHardTTL).Unix(),
 	})
 	if !errors.Is(err, ErrRegistrationLimit) {
 		t.Fatalf("all-live overflow err = %v, want ErrRegistrationLimit", err)

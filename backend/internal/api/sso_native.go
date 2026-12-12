@@ -43,8 +43,8 @@ import (
 //  3. POST /api/auth/native/oidc/exchange atomically consumes the flow, verifies PKCE S256
 //     and SHA-256(keyring_pk), exchanges the code at KyIdentity, enforces directory/org/logout
 //     fences, refuses export_only and admin/staff accounts, and mints:
-//       - a durable paired NativeDevice (X-Kypost-Device-Id / X-Kypost-Device-Secret, 30 d
-//         idle renewed on use / 90 d hard cap, linked to sso_issuer/client_id/sub/sid/iat), AND
+//       - a durable paired NativeDevice (X-Kypost-Device-Id / X-Kypost-Device-Secret, 14 d
+//         idle renewed on use / 30 d hard cap, linked to sso_issuer/client_id/sub/sid/iat), AND
 //       - a narrow 5-minute setup token (Authorization: Bearer kyp_setup_..., NativeSetupOnly)
 //         accepted ONLY on POST /api/auth/sso/keyring-binding, POST /api/pgp/identity/client,
 //         and POST /api/pgp/identity/pqc (under the insert-only two-stage allowance).
@@ -515,8 +515,8 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	setupToken := nativeSetupTokenPrefix + setupRand
 
 	mintNow := time.Now().UTC()
-	expiresAt := mintNow.Add(state.NativeDeviceIdleTTL)
-	hardExpiresAt := mintNow.Add(state.NativeDeviceHardTTL)
+	expiresAt := mintNow.Add(state.HostedNativeDeviceIdleTTL)
+	hardExpiresAt := mintNow.Add(state.HostedNativeDeviceHardTTL)
 	setupExpiresAt := mintNow.Add(nativeSetupTokenTTL)
 
 	// Persist the paired device FIRST, then mint the epoch- and revocation-fenced setup
@@ -943,46 +943,6 @@ func (s *Server) userHasStateDB(userID string) bool {
 	}
 	_, err := os.Stat(path)
 	return err == nil
-}
-
-// revokeNativeDevicesCoveredBy removes every native SSO device covered by a back-channel
-// logout event and records 100-day tombstones so the phone receives 401 device_revoked.
-func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.LogoutEvent) (int, error) {
-	if s.users == nil {
-		return 0, nil
-	}
-	match := func(dev state.NativeDevice) bool {
-		return event.Covers(sso.SessionIdentity{
-			Issuer:    dev.SSOIssuer,
-			ClientID:  dev.SSOClientID,
-			Subject:   dev.SSOSubject,
-			SessionID: dev.SSOSID,
-			IssuedAt:  time.Unix(dev.SSOIssuedAt, 0),
-		})
-	}
-	if event.Subject != "" {
-		u, err := s.users.GetBySSOSubIssuer(event.Issuer, event.Subject)
-		if errors.Is(err, users.ErrNotFound) {
-			return 0, nil
-		}
-		if err != nil {
-			return 0, err
-		}
-		return s.revokeNativeDevicesForUser(ctx, u.ID, match)
-	}
-	all, err := s.users.List()
-	if err != nil {
-		return 0, err
-	}
-	total := 0
-	for _, u := range all {
-		n, err := s.revokeNativeDevicesForUser(ctx, u.ID, match)
-		if err != nil {
-			return total, err
-		}
-		total += n
-	}
-	return total, nil
 }
 
 // revokeAllNativeSSODevices revokes every native SSO device across all accounts when SSO

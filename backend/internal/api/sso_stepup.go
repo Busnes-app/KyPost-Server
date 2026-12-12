@@ -86,7 +86,7 @@ func (s *Server) sessionOf(r *http.Request) (Session, string, bool) {
 		return Session{}, "", false
 	}
 	sess, ok, err := s.lookupSession(r.Context(), c.Value)
-	return sess, c.Value, ok && err == nil && !sess.NativeSetupOnly
+	return sess, c.Value, ok && err == nil && !sess.NativeSetupOnly && !s.sessionExpired(sess, time.Now())
 }
 
 // confirmActor is the step-up a sensitive action takes: a fresh action-bound

@@ -260,7 +260,7 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		t.Fatalf("unexpected exchange payload: %+v", ex)
 	}
 
-	// Verify NativeDevice SSO metadata and 30d/90d limits on disk.
+	// Verify NativeDevice SSO metadata and 14d/30d limits on disk.
 	uStore, err := srv.userStore(u.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -269,11 +269,18 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("GetNativeDeviceStrict: ok=%v err=%v", ok, err)
 	}
-	if dev.SSOIssuer != idp.URL() || dev.SSOClientID != idp.ClientID || dev.SSOSubject != "alice" || dev.SSOSID != "sid-alice-1" ||
-		dev.ExpiresAt <= time.Now().Add(29*24*time.Hour).Unix() ||
-		dev.HardExpiresAt <= time.Now().Add(89*24*time.Hour).Unix() ||
-		dev.ExpiresAt >= dev.HardExpiresAt {
+	if dev.SSOIssuer != idp.URL() || dev.SSOClientID != idp.ClientID || dev.SSOSubject != "alice" || dev.SSOSID != "sid-alice-1" {
 		t.Fatalf("unexpected native device SSO fields: %+v", dev)
+	}
+	setupExpiry, err := time.Parse(time.RFC3339, ex.SetupTokenExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued := setupExpiry.Add(-5 * time.Minute)
+	idle, hard := issued.Add(14*24*time.Hour), issued.Add(30*24*time.Hour)
+	if dev.ExpiresAt != idle.Unix() || dev.HardExpiresAt != hard.Unix() ||
+		ex.ExpiresAt != idle.Format(time.RFC3339) || ex.HardExpiresAt != hard.Format(time.RFC3339) {
+		t.Fatalf("native expiry: stored %d/%d, response %s/%s, want %v/%v", dev.ExpiresAt, dev.HardExpiresAt, ex.ExpiresAt, ex.HardExpiresAt, idle, hard)
 	}
 
 	// Claim binding via narrow setup token.
@@ -834,8 +841,8 @@ func TestNativeSetupTokenScopeAndDeliveredGate(t *testing.T) {
 }
 
 // TestNativeDeviceLifetimeRenewalAndExpiry verifies spec §10.2 row 13 lifetime behavior:
-// 30d idle / 90d hard expiry -> 401 session_expired (on both withMailAuth and withDeviceAuth),
-// conditional renewal clamped at hard cap, and legacy paired devices staying non-expiring.
+// 14d idle / 30d hard expiry -> 401 session_expired (on both withMailAuth and withDeviceAuth),
+// conditional renewal clamped at hard cap, and legacy hosted devices within the same limits.
 func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 	srv, idp, db := nativeMultiSSOServer(t)
 	u := provisionMember(t, srv, db, "alice", orgA)
@@ -857,16 +864,18 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("get device: %v %v", ok, err)
 	}
-	oldExp := time.Now().UTC().Add(state.NativeDeviceIdleTTL - time.Hour).Unix()
+	oldExp := dev.ExpiresAt - 3600
 	if _, err := userDB.Exec(`UPDATE native_devices SET expires_at = ? WHERE device_id = ?`, oldExp, ex.DeviceID); err != nil {
 		t.Fatal(err)
 	}
+	before := time.Now().Add(14 * 24 * time.Hour).Unix()
 	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", ex.DeviceID, ex.DeviceSecret, nil); r.Code != http.StatusOK {
 		t.Fatalf("active native device bootstrap: %d %s", r.Code, r.Body)
 	}
 	devAfter, _, _ := uStore.GetNativeDevice(ex.DeviceID)
-	if devAfter.ExpiresAt <= oldExp || devAfter.ExpiresAt > dev.HardExpiresAt {
-		t.Fatalf("expected idle renewal between %d and %d, got %d", oldExp, dev.HardExpiresAt, devAfter.ExpiresAt)
+	after := time.Now().Add(14 * 24 * time.Hour).Unix()
+	if devAfter.ExpiresAt < before || devAfter.ExpiresAt > after || devAfter.HardExpiresAt != dev.HardExpiresAt {
+		t.Fatalf("renewed expiry = %d/%d, want idle in [%d,%d] and hard %d", devAfter.ExpiresAt, devAfter.HardExpiresAt, before, after, dev.HardExpiresAt)
 	}
 
 	// Idle expiry -> 401 session_expired on both withMailAuth and withDeviceAuth, with no lockout burn.
@@ -894,7 +903,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 		t.Fatalf("hard expired = %d %s, want 401 session_expired", rHard.Code, rHard.Body)
 	}
 
-	// Legacy paired device (SSOIssuer == "") never expires and stays live.
+	// A newly registered legacy hosted device is within the fallback limits.
 	legSecret := "legacy-secret-1234567890"
 	legDev := state.NativeDevice{
 		DeviceID:   "legacy-dev-1",
@@ -1409,8 +1418,8 @@ func TestNativeExchangePrunesExpiredSSODevicesAtLimit(t *testing.T) {
 			SSOSubject:    u.SSOSub,
 			SSOSID:        fmt.Sprintf("sid-live-%d", i),
 			SSOIssuedAt:   now.Unix(),
-			ExpiresAt:     now.Add(state.NativeDeviceIdleTTL).Unix(),
-			HardExpiresAt: now.Add(state.NativeDeviceHardTTL).Unix(),
+			ExpiresAt:     now.Add(state.HostedNativeDeviceIdleTTL).Unix(),
+			HardExpiresAt: now.Add(state.HostedNativeDeviceHardTTL).Unix(),
 		}); err != nil {
 			t.Fatal(err)
 		}

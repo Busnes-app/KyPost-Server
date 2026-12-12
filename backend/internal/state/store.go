@@ -131,8 +131,7 @@ type NativeDevice struct {
 	// secret is never stored, and this must never reach an API response — see
 	// Redacted().
 	SecretHash string `json:"secretHash,omitempty"`
-	// Native Android SSO keyring device metadata (Wave 3). Empty/0 for legacy paired
-	// devices, preserving their non-expiring lifetime and generic 401 behavior.
+	// Hosted SSO binding and expiry metadata (unix seconds). Empty/0 in single-tenant mode.
 	SSOIssuer     string `json:"-"`
 	SSOClientID   string `json:"-"`
 	SSOSubject    string `json:"-"`
@@ -140,6 +139,40 @@ type NativeDevice struct {
 	SSOIssuedAt   int64  `json:"-"`
 	ExpiresAt     int64  `json:"-"`
 	HardExpiresAt int64  `json:"-"`
+}
+
+const (
+	// HostedNativeDeviceIdleTTL and HostedNativeDeviceHardTTL cap native device
+	// credentials in hosted multi-tenant mode (14d sliding idle / 30d absolute).
+	HostedNativeDeviceIdleTTL     = 14 * 24 * time.Hour
+	HostedNativeDeviceHardTTL     = 30 * 24 * time.Hour
+	HostedNativeDeviceSlideWindow = 5 * time.Minute
+)
+
+// HostedNativeDeviceBounds returns the effective (idleExp, hardExp) unix seconds
+// for dev in hosted multi-tenant mode. Pre-existing rows without explicit columns
+// fall back to RegisteredAt+30d / UpdatedAt+14d; untimestamped rows fail closed.
+func HostedNativeDeviceBounds(dev NativeDevice) (idleExp, hardExp int64, ok bool) {
+	if dev.ExpiresAt > 0 && dev.HardExpiresAt > 0 {
+		return min(dev.ExpiresAt, dev.HardExpiresAt), dev.HardExpiresAt, true
+	}
+	reg, err := time.Parse(time.RFC3339, strings.TrimSpace(dev.RegisteredAt))
+	if err != nil {
+		return 0, 0, false
+	}
+	hardExp = reg.Add(HostedNativeDeviceHardTTL).Unix()
+	if dev.HardExpiresAt > 0 && dev.HardExpiresAt < hardExp {
+		hardExp = dev.HardExpiresAt
+	}
+	lastActive := reg
+	if upd, uerr := time.Parse(time.RFC3339, strings.TrimSpace(dev.UpdatedAt)); uerr == nil && upd.After(reg) {
+		lastActive = upd
+	}
+	idleExp = min(lastActive.Add(HostedNativeDeviceIdleTTL).Unix(), hardExp)
+	if dev.ExpiresAt > 0 && dev.ExpiresAt < idleExp {
+		idleExp = dev.ExpiresAt
+	}
+	return idleExp, hardExp, true
 }
 
 // Redacted returns a copy of d with SecretHash cleared, safe to serialize into
@@ -1186,6 +1219,21 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 	return err
 }
 
+// RenewNativeDeviceExpiry conditionally slides expires_at (and backfills hard_expires_at)
+// only while deviceID still holds secretHash and prevExpiresAt.
+func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHash string, prevExpiresAt, hardExpiresAt, nextExpiresAt int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE native_devices SET expires_at = ?, hard_expires_at = ?
+		 WHERE device_id = ? AND secret_hash = ? AND expires_at = ?
+		   AND (hard_expires_at = 0 OR hard_expires_at = ?)`,
+		nextExpiresAt, hardExpiresAt, deviceID, secretHash, prevExpiresAt, hardExpiresAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // ListNativeDevicesStrict distinguishes an empty device set from a failed read.
 func (s *Store) ListNativeDevicesStrict() ([]NativeDevice, error) {
 	rows, err := s.db.Query(`SELECT ` + deviceColumns + ` FROM native_devices ORDER BY seq`)
@@ -1261,20 +1309,6 @@ func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 		}
 	}
 	return d, true, nil
-}
-
-// RenewNativeDeviceExpiry advances a native SSO device's idle expiry conditionally on its
-// current secret_hash, expires_at and hard_expires_at so a concurrent re-sign-in is never clobbered.
-func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHash string, prevExpiresAt, hardExpiresAt, nextExpiresAt int64) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE native_devices SET expires_at = ?
-		 WHERE device_id = ? AND secret_hash = ? AND expires_at = ? AND hard_expires_at = ?`,
-		nextExpiresAt, deviceID, secretHash, prevExpiresAt, hardExpiresAt)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
 }
 
 // UpsertNativeDevice registers or refreshes a device. Two matching rules, in

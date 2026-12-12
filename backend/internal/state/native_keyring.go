@@ -18,13 +18,7 @@ const (
 	// NativeFlowTTL covers KyIdentity's 5 min login + 10 min handoff + 60 s code + 60 s binding + 60 s margin.
 	NativeFlowTTL = 18 * time.Minute
 
-	// NativeDeviceIdleTTL renews on authenticated use at most every NativeDeviceRenewInterval
-	// and never past NativeDeviceHardTTL.
-	NativeDeviceIdleTTL       = 30 * 24 * time.Hour
-	NativeDeviceHardTTL       = 90 * 24 * time.Hour
-	NativeDeviceRenewInterval = 5 * time.Minute
-
-	// RevocationTombstoneTTL outlives NativeDeviceHardTTL so a revoked native SSO device
+	// RevocationTombstoneTTL outlives HostedNativeDeviceHardTTL so a revoked native SSO device
 	// continues to receive 401 device_revoked after secret verification for 100 days.
 	RevocationTombstoneTTL = 100 * 24 * time.Hour
 

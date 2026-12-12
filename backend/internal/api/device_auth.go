@@ -235,11 +235,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, 0
 	}
-	// Native SSO keyring devices verify that current SSO settings and the account's SSO
-	// link still match the issuer/client/subject that minted the credential, enforce
-	// 30-day idle / 90-day hard lifetimes, and renew their idle deadline conditionally at
-	// most once every 5 minutes. Legacy paired devices (SSOIssuer == "") keep their
-	// non-expiring lifetime.
+	// SSO devices also require the issuer and client that minted the credential.
 	if dev.SSOIssuer != "" {
 		if s.ssoStore == nil {
 			s.deviceLockout.cancelAttempt(strike)
@@ -251,30 +247,80 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
 		if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" ||
-			dev.SSOIssuer != settings.IssuerURL || dev.SSOClientID != settings.ClientID ||
-			u.SSOLinkRevoked() || (dev.SSOSubject != "" && u.SSOSub != dev.SSOSubject) {
+			dev.SSOIssuer != settings.IssuerURL || dev.SSOClientID != settings.ClientID {
 			s.deviceLockout.cancelAttempt(strike)
 			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 		}
+	}
+	if s.multiTenant() {
+		if u.SSOLinkRevoked() || (dev.SSOSubject != "" && u.SSOSub != dev.SSOSubject) {
+			s.deviceLockout.cancelAttempt(strike)
+			if dev.SSOIssuer != "" {
+				return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+			}
+			return "", state.NativeDevice{}, 0, false, 0
+		}
+		if dev.SSOSubject != "" {
+			loggedOut, lerr := s.ssoLifecycle.LoggedOut(deviceSSOIdentity(dev))
+			if lerr != nil {
+				s.deviceLockout.cancelAttempt(strike)
+				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+			}
+			if loggedOut {
+				s.deviceLockout.cancelAttempt(strike)
+				if dev.SSOIssuer != "" {
+					return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
+				}
+				return "", state.NativeDevice{}, 0, false, 0
+			}
+		}
 		now := time.Now().UTC()
 		nowUnix := now.Unix()
-		if (dev.ExpiresAt > 0 && nowUnix >= dev.ExpiresAt) || (dev.HardExpiresAt > 0 && nowUnix >= dev.HardExpiresAt) {
+		idleExp, hardExp, okBounds := state.HostedNativeDeviceBounds(dev)
+		if !okBounds || nowUnix >= idleExp || nowUnix >= hardExp {
 			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
+			if dev.SSOIssuer != "" {
+				return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
+			}
+			return "", state.NativeDevice{}, 0, false, 0
 		}
-		if dev.ExpiresAt > 0 && dev.HardExpiresAt > 0 {
-			nextExp := min(now.Add(state.NativeDeviceIdleTTL).Unix(), dev.HardExpiresAt)
-			if nextExp > dev.ExpiresAt && (nextExp-dev.ExpiresAt >= int64(state.NativeDeviceRenewInterval/time.Second) || nextExp == dev.HardExpiresAt) {
-				if _, rerr := store.RenewNativeDeviceExpiry(r.Context(), dev.DeviceID, dev.SecretHash, dev.ExpiresAt, dev.HardExpiresAt, nextExp); rerr != nil {
+		nextExp := min(now.Add(state.HostedNativeDeviceIdleTTL).Unix(), hardExp)
+		needsWrite := dev.ExpiresAt == 0 || dev.HardExpiresAt == 0 ||
+			(nextExp > dev.ExpiresAt && (nextExp-dev.ExpiresAt >= int64(state.HostedNativeDeviceSlideWindow/time.Second) || nextExp == hardExp))
+		if needsWrite {
+			if renewed, rerr := store.RenewNativeDeviceExpiry(r.Context(), dev.DeviceID, dev.SecretHash, dev.ExpiresAt, hardExp, nextExp); rerr != nil {
+				if s.logger != nil {
 					s.logger.Warn("failed to renew native device expiry", "device_id", dev.DeviceID, "error", rerr.Error())
-				} else {
-					dev.ExpiresAt = nextExp
 				}
+			} else if renewed {
+				dev.ExpiresAt = nextExp
+				dev.HardExpiresAt = hardExp
 			}
 		}
 	}
 	s.deviceLockout.cancelAttempt(strike)
 	return ownerID, dev, u.NativeSendEpoch, true, 0
+}
+
+func deviceSSOIdentity(dev state.NativeDevice) sso.SessionIdentity {
+	return sso.SessionIdentity{
+		Issuer:    dev.SSOIssuer,
+		ClientID:  dev.SSOClientID,
+		Subject:   dev.SSOSubject,
+		SessionID: dev.SSOSID,
+		IssuedAt:  time.Unix(dev.SSOIssuedAt, 0),
+	}
+}
+
+func applyDeviceSSOIdentity(dev *state.NativeDevice, id *sso.SessionIdentity) {
+	if id == nil || id.Subject == "" {
+		return
+	}
+	dev.SSOIssuer = id.Issuer
+	dev.SSOClientID = id.ClientID
+	dev.SSOSubject = id.Subject
+	dev.SSOSID = id.SessionID
+	dev.SSOIssuedAt = id.IssuedAt.Unix()
 }
 
 // meterDeviceWrite applies the per-account write meter to a device-authenticated

@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS native_devices (
 	-- enrollment columns above: additiveColumns is the path that matters.
 	p256dh    TEXT NOT NULL DEFAULT '',
 	auth      TEXT NOT NULL DEFAULT '',
-	-- Native Android SSO keyring device metadata (Wave 3). Empty/0 for legacy paired devices.
+	-- Hosted SSO session binding and sliding/absolute expiry (unix seconds; empty/0 in single-tenant).
 	sso_issuer      TEXT NOT NULL DEFAULT '',
 	sso_client_id   TEXT NOT NULL DEFAULT '',
 	sso_subject     TEXT NOT NULL DEFAULT '',
@@ -336,7 +336,8 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
 	hash         TEXT NOT NULL,
 	scope        TEXT NOT NULL,
 	created_at   INTEGER NOT NULL,
-	last_used_at INTEGER NOT NULL DEFAULT 0
+	last_used_at INTEGER NOT NULL DEFAULT 0,
+	expires_at   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 
@@ -555,6 +556,7 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	// The replica instance that claimed a sending or drafting row; "" is a SQLite process.
 	{"scheduled_sends", "claimant", "TEXT NOT NULL DEFAULT ''"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
+	{"agent_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 }
 
 func applyAdditiveColumns(db *sql.DB) error {

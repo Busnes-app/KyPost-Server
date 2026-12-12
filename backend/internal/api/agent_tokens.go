@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -23,6 +24,8 @@ const (
 	maxAgentTokensPerUser = 20
 	// agentTokenIdleLimit is how long a token may go unused before it is revoked.
 	agentTokenIdleLimit = 90 * 24 * time.Hour
+	// agentTokenMaxLifetime is the absolute hosted multi-tenant ceiling for kp_ tokens.
+	agentTokenMaxLifetime = 90 * 24 * time.Hour
 )
 
 // newAgentToken mints kp_<id>_<secret>. The secret is 32 random bytes, so a
@@ -66,16 +69,29 @@ type agentTokenView struct {
 	Scope      string     `json:"scope"`
 	CreatedAt  time.Time  `json:"createdAt"`
 	LastUsedAt *time.Time `json:"lastUsedAt"`
-	// RevokeAfter is when the token is revoked unless it is used before then.
+	// RevokeAfter is when the token is revoked unless it is used before then
+	// (bounded by ExpiresAt when an absolute ceiling applies).
 	RevokeAfter time.Time `json:"revokeAfter"`
+	// ExpiresAt is the hosted multi-tenant absolute expiry; omitted in single-tenant mode.
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	Expired   bool       `json:"expired,omitempty"`
 }
 
-func viewOfAgentToken(t state.AgentToken) agentTokenView {
+func viewOfAgentToken(t state.AgentToken, now time.Time) agentTokenView {
+	revokeAfter := time.Unix(t.LastActive(), 0).Add(agentTokenIdleLimit).UTC()
 	v := agentTokenView{ID: t.ID, Label: t.Label, Scope: t.Scope, CreatedAt: time.Unix(t.CreatedAt, 0).UTC(),
-		RevokeAfter: time.Unix(t.LastActive(), 0).Add(agentTokenIdleLimit).UTC()}
+		RevokeAfter: revokeAfter}
 	if t.LastUsedAt > 0 {
 		at := time.Unix(t.LastUsedAt, 0).UTC()
 		v.LastUsedAt = &at
+	}
+	if t.ExpiresAt > 0 {
+		exp := time.Unix(t.ExpiresAt, 0).UTC()
+		v.ExpiresAt = &exp
+		if exp.Before(v.RevokeAfter) {
+			v.RevokeAfter = exp
+		}
+		v.Expired = !now.Before(v.RevokeAfter)
 	}
 	return v
 }
@@ -104,6 +120,13 @@ func (s *Server) handleListAgentTokens(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	now := time.Now()
+	if s.multiTenant() {
+		if err := s.globalStore.BackfillAgentTokenExpiry(r.Context(), now.Unix(), int64(agentTokenMaxLifetime/time.Second), ac.UserID, ""); err != nil {
+			http.Error(w, "could not list AI agent tokens", http.StatusInternalServerError)
+			return
+		}
+	}
 	list, err := s.globalStore.AgentTokens(r.Context(), ac.UserID)
 	if err != nil {
 		http.Error(w, "could not list AI agent tokens", http.StatusInternalServerError)
@@ -111,7 +134,7 @@ func (s *Server) handleListAgentTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]agentTokenView, 0, len(list))
 	for _, t := range list {
-		out = append(out, viewOfAgentToken(t))
+		out = append(out, viewOfAgentToken(t, now))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tokens": out})
 }
@@ -179,7 +202,12 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "could not create AI agent token", http.StatusInternalServerError)
 		return
 	}
-	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: time.Now().Unix()}
+	now := time.Now()
+	expiresAt := int64(0)
+	if s.multiTenant() {
+		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
+	}
+	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: now.Unix(), ExpiresAt: expiresAt}
 	switch err := s.globalStore.CreateAgentToken(r.Context(), t, maxAgentTokensPerUser); {
 	case errors.Is(err, state.ErrAgentTokenLimit):
 		http.Error(w, "revoke an AI agent token before creating another", http.StatusConflict)
@@ -197,7 +225,7 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.logAgentToken(ac.UserID, "agent_token.create", id, req.Scope)
-	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "agentToken": viewOfAgentToken(t)})
+	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "agentToken": viewOfAgentToken(t, now)})
 }
 
 // handleSetAgentTokenScope changes a token's access level. Widening an agent's
@@ -240,7 +268,65 @@ func (s *Server) handleSetAgentTokenScope(w http.ResponseWriter, r *http.Request
 		s.logAgentToken(ac.UserID, "agent_token.scope_change", id, t.Scope+" to "+req.Scope)
 	}
 	t.Scope = req.Scope
-	writeJSON(w, http.StatusOK, viewOfAgentToken(t))
+	writeJSON(w, http.StatusOK, viewOfAgentToken(t, time.Now()))
+}
+
+// handleRenewAgentToken rotates a token's secret and resets its expiry behind
+// step-up, immediately invalidating the previous secret and returning the new
+// one exactly once.
+func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
+	ac, ok := s.agentTokenOwner(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		AuthSecret string `json:"authSecret"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	id := r.PathValue("id")
+	t, err := s.globalStore.AgentToken(r.Context(), id)
+	if errors.Is(err, state.ErrAgentTokenNotFound) || (err == nil && t.UserID != ac.UserID) {
+		http.Error(w, "AI agent token not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		http.Error(w, "could not renew AI agent token", http.StatusInternalServerError)
+		return
+	}
+	if !s.confirmActor(w, r, ac.UserID, req.AuthSecret) {
+		return
+	}
+	secret, err := randomToken(agentTokenSecretBytes)
+	if err != nil {
+		http.Error(w, "could not renew AI agent token", http.StatusInternalServerError)
+		return
+	}
+	token := agentTokenPrefix + t.ID + "_" + secret
+	hash := users.HashDeviceSecret(secret)
+	now := time.Now()
+	expiresAt := int64(0)
+	if s.multiTenant() {
+		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
+	}
+	switch err := s.globalStore.RenewAgentToken(r.Context(), ac.UserID, t.ID, hash, now.Unix(), expiresAt); {
+	case errors.Is(err, state.ErrAgentTokenNotFound):
+		http.Error(w, "AI agent token not found", http.StatusNotFound)
+		return
+	case err != nil:
+		http.Error(w, "could not renew AI agent token", http.StatusInternalServerError)
+		return
+	}
+	if _, _, live := s.sessionOf(r); !live {
+		_ = s.globalStore.DeleteAgentToken(r.Context(), ac.UserID, t.ID)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	s.logAgentToken(ac.UserID, "agent_token.renew", t.ID, t.Scope)
+	t.Hash, t.CreatedAt, t.LastUsedAt, t.ExpiresAt = hash, now.Unix(), 0, expiresAt
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "agentToken": viewOfAgentToken(t, now)})
 }
 
 func (s *Server) handleDeleteAgentToken(w http.ResponseWriter, r *http.Request) {
@@ -282,6 +368,9 @@ func (s *Server) logAgentToken(userID, action, id, detail string) {
 // withMCPAuth refuses an idle token on its own; this clears the ones nobody
 // presents, so they leave the token list.
 func (s *Server) StartAgentTokenSweeper(ctx context.Context) {
+	if s.multiTenant() && s.globalStore != nil {
+		_ = s.globalStore.BackfillAgentTokenExpiry(ctx, time.Now().Unix(), int64(agentTokenMaxLifetime/time.Second), "", "")
+	}
 	ticker := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
 	for {

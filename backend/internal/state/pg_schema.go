@@ -92,6 +92,7 @@ CREATE INDEX IF NOT EXISTS snoozes_wake ON snoozes(woken_at, wake_at);
 CREATE TABLE IF NOT EXISTS agent_tokens (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT NOT NULL, hash TEXT NOT NULL, scope TEXT NOT NULL,
  created_at BIGINT NOT NULL, last_used_at BIGINT NOT NULL DEFAULT 0);
+ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 CREATE TABLE IF NOT EXISTS ooo_messages (message_key TEXT PRIMARY KEY, at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, mailbox TEXT NOT NULL, job TEXT NOT NULL, expires_at BIGINT NOT NULL);

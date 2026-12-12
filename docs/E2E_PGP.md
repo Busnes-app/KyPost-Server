@@ -1023,7 +1023,7 @@ Self-hosted installs keep everything above unchanged.
   disabled (`404`) unless `KY_ANDROID_ASSETLINKS_JSON` contains valid Android Digital Asset Links statements pinning an
   approved KyPost Android package (`org.kysecurity.mail` and its channel/staging variants), `namespace: "android_app"`,
   `delegate_permission/common.handle_all_urls`, and uppercase SHA-256 signing certificate fingerprints. Exchange persists
-  the paired `X-Kypost-Device-Id` / `X-Kypost-Device-Secret` credential (30-day idle renewed on use / 90-day hard cap,
+  the paired `X-Kypost-Device-Id` / `X-Kypost-Device-Secret` credential (14-day idle renewed on use / 30-day hard cap,
   pruning the oldest expired SSO row when at the 32-device cap while keeping newer expired rows to answer
   `session_expired`) before committing the epoch- and revocation-fenced 5-minute `Authorization: Bearer kyp_setup_…`
   setup token bound to that paired device (requiring the matching live, unrevoked device on every request and

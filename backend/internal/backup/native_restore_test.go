@@ -351,7 +351,7 @@ func TestNativeRestoreFatalEntropyKeepsHold(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeRestoreFatalEntropyHelper$")
-		child.Env = append(os.Environ(), "KYPOST_TEST_RESTORE_ENTROPY_DIR="+dir)
+		child.Env = append(os.Environ(), dbbackend.EnvTestSkipStaleSweep+"=1", "KYPOST_TEST_RESTORE_ENTROPY_DIR="+dir)
 		output, err := child.CombinedOutput()
 		cancel()
 		if err == nil || !strings.Contains(string(output), "crypto/rand: failed to read random data") {
