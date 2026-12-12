@@ -191,6 +191,82 @@ func TestRevokedNativeDeviceTombstoneRetention(t *testing.T) {
 	}
 }
 
+func TestRevokedNativeDeviceTombstoneQuota(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	RevokedNativeDeviceCapsForTest.PerUser.Store(3)
+	RevokedNativeDeviceCapsForTest.Total.Store(5)
+	t.Cleanup(func() {
+		RevokedNativeDeviceCapsForTest.PerUser.Store(0)
+		RevokedNativeDeviceCapsForTest.Total.Store(0)
+	})
+	base := time.Unix(1_700_000_000, 0).UTC()
+	record := func(user, dev string, i int) {
+		t.Helper()
+		at := base.Add(time.Duration(i) * time.Minute)
+		if err := st.RecordRevokedNativeDevice(ctx, RevokedNativeDevice{DeviceID: dev, UserID: user, SecretHash: "h"}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func(dev string) bool {
+		t.Helper()
+		_, ok, err := st.GetRevokedNativeDevice(ctx, dev, base.Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	// Per user: the oldest go first, the newest always stays.
+	for i := range 5 {
+		record("u1", fmt.Sprintf("a%d", i), i)
+	}
+	for i, want := range []bool{false, false, true, true, true} {
+		if got := held(fmt.Sprintf("a%d", i)); got != want {
+			t.Fatalf("a%d held=%v want %v", i, got, want)
+		}
+	}
+	// Re-recording a held device grows nothing and evicts nothing.
+	record("u1", "a4", 5)
+	if !held("a2") || !held("a3") || !held("a4") {
+		t.Fatal("rewriting a held tombstone evicted another")
+	}
+
+	// Another user is untouched by u1's churn.
+	record("u2", "b0", 6)
+	record("u2", "b1", 7)
+	if !held("a2") || !held("b0") || !held("b1") {
+		t.Fatal("per-user cap crossed users")
+	}
+
+	// Total: u2 and u3 push past 5 rows; the globally oldest (u1's) go, whoever owns the new row.
+	record("u3", "c0", 8)
+	var n int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM revoked_native_devices`).Scan(&n); err != nil || n != 5 {
+		t.Fatalf("rows = %d err=%v, want the total cap 5", n, err)
+	}
+	if held("a2") || !held("a3") || !held("a4") || !held("c0") {
+		t.Fatal("total cap did not evict the oldest first")
+	}
+	record("u3", "c1", 9)
+	if held("a3") || !held("c1") {
+		t.Fatal("total cap did not evict the oldest first on the next insert")
+	}
+
+	// Lapsed rows go without any new revocation.
+	late := base.Add(RevocationTombstoneTTL + time.Hour)
+	if err := st.PruneExpiredRevokedNativeDevices(ctx, late); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM revoked_native_devices`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("rows after prune = %d err=%v, want 0", n, err)
+	}
+}
+
 func TestPruneExpiredNativeSSODevicesForSlot(t *testing.T) {
 	st, err := New(t.TempDir())
 	if err != nil {

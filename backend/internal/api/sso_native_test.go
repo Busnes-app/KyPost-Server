@@ -1551,6 +1551,62 @@ func TestNativeDeviceAuthSSOStorageFaultReturns503(t *testing.T) {
 	}
 }
 
+// TestRevokedNativeDeviceTombstoneQuotaEvictedStaysRefused: a device whose tombstone was
+// evicted by the quota has no live row either, so it is refused with a generic 401 and
+// never admitted; the retained tombstones still answer device_revoked.
+func TestRevokedNativeDeviceTombstoneQuotaEvictedStaysRefused(t *testing.T) {
+	state.RevokedNativeDeviceCapsForTest.PerUser.Store(2)
+	t.Cleanup(func() { state.RevokedNativeDeviceCapsForTest.PerUser.Store(0) })
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+
+	var devs [3]nativeExchangeResult
+	for i := range devs {
+		sid := fmt.Sprintf("sid-quota-%d", i)
+		c := hostedClaims(true)
+		c["sid"] = sid
+		dev, r := nativeStartAndExchange(t, srv, idp, c, pk, "198.51.100.70:1")
+		if r.Code != http.StatusOK {
+			t.Fatalf("dev%d exchange: %d %s", i, r.Code, r.Body)
+		}
+		devs[i] = dev
+	}
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	for i := range devs {
+		tok := idp.LogoutToken(t, "alice", fmt.Sprintf("sid-quota-%d", i), func(c map[string]any) { c["org_id"] = orgA })
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/oidc/backchannel-logout", strings.NewReader(url.Values{"logout_token": {tok}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("backchannel logout %d: %d %s", i, rec.Code, rec.Body)
+		}
+		// revoked_at has one-second resolution; space the tombstones so "oldest" is unambiguous.
+		if _, err := globalDB.Exec(`UPDATE revoked_native_devices SET revoked_at = ? WHERE device_id = ?`,
+			time.Now().Add(-time.Duration(len(devs)-i)*time.Hour).Unix(), devs[i].DeviceID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uStore, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, d := range devs {
+		if _, live, err := uStore.GetNativeDevice(d.DeviceID); err != nil || live {
+			t.Fatalf("dev%d live row after revocation: live=%v err=%v", i, live, err)
+		}
+	}
+	// The oldest tombstone was evicted: generic 401. The two newest still say device_revoked.
+	for i, wantRevoked := range []bool{false, true, true} {
+		r := nativeDeviceRequest(srv, http.MethodGet, "/api/pgp/bootstrap", devs[i].DeviceID, devs[i].DeviceSecret, nil)
+		if r.Code != http.StatusUnauthorized || (nativeErrorCode(r) == "device_revoked") != wantRevoked {
+			t.Fatalf("dev%d = %d %s, want 401 with device_revoked=%v", i, r.Code, r.Body, wantRevoked)
+		}
+	}
+}
+
 // TestNativeDeviceLiveRowPlusTombstoneFaultRecovery verifies that when a revocation
 // tombstone exists alongside a surviving live row (crash or delete failure between
 // tombstone write and live-row delete), authentication rejects the credential with

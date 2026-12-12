@@ -22,6 +22,12 @@ const (
 	// continues to receive 401 device_revoked after secret verification for 100 days.
 	RevocationTombstoneTTL = 100 * 24 * time.Hour
 
+	// Retained tombstones are bounded per user and in total; the oldest go first.
+	// A live row never outlives HostedNativeDeviceHardTTL and RecordRevokedNativeDevice
+	// runs before the row is removed, so an evicted device only ever gets a generic 401.
+	maxRevokedNativeDevicesPerUser = 100
+	maxRevokedNativeDevices        = 50000
+
 	nativeLeafQuota  = 100
 	nativeV6MidQuota = 400
 	nativeV6AggQuota = 1000
@@ -35,6 +41,20 @@ const (
 // ErrNativeFlowQuota indicates the caller's prefix or an enclosing network block holds its share
 // of pending native sign-in flows.
 var ErrNativeFlowQuota = errors.New("too many pending native sign-in flows")
+
+// RevokedNativeDeviceCapsForTest overrides the per-user and total tombstone caps when > 0.
+var RevokedNativeDeviceCapsForTest struct{ PerUser, Total atomic.Int64 }
+
+func revokedNativeCaps() (perUser, total int) {
+	perUser, total = maxRevokedNativeDevicesPerUser, maxRevokedNativeDevices
+	if v := RevokedNativeDeviceCapsForTest.PerUser.Load(); v > 0 {
+		perUser = int(v)
+	}
+	if v := RevokedNativeDeviceCapsForTest.Total.Load(); v > 0 {
+		total = int(v)
+	}
+	return perUser, total
+}
 
 // NativeFlowMaxRowsForTest overrides DefaultMaxNativeFlows in tests when > 0.
 var NativeFlowMaxRowsForTest atomic.Int64
@@ -169,8 +189,9 @@ type RevokedNativeDevice struct {
 	ExpiresAt  int64
 }
 
-// RecordRevokedNativeDevice persists a 100-day tombstone in root state.db and prunes
-// tombstones whose retention window has lapsed.
+// RecordRevokedNativeDevice persists a 100-day tombstone in root state.db. In the same
+// transaction it prunes lapsed tombstones and evicts the oldest ones (by revoked_at) that
+// the per-user and total caps would otherwise exceed.
 func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNativeDevice, now time.Time) error {
 	nowUnix := now.UTC().Unix()
 	if rec.RevokedAt == 0 {
@@ -179,8 +200,16 @@ func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNative
 	if rec.ExpiresAt == 0 {
 		rec.ExpiresAt = time.Unix(rec.RevokedAt, 0).UTC().Add(RevocationTombstoneTTL).Unix()
 	}
+	perUser, total := revokedNativeCaps()
 	return s.txContext(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM revoked_native_devices WHERE expires_at <= ?`, nowUnix); err != nil {
+			return err
+		}
+		// Rewriting this device's own row does not grow the table, so it is never counted.
+		if err := evictOldestRevoked(ctx, tx, perUser, `user_id = ? AND device_id != ?`, rec.UserID, rec.DeviceID); err != nil {
+			return err
+		}
+		if err := evictOldestRevoked(ctx, tx, total, `device_id != ?`, rec.DeviceID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx,
@@ -194,6 +223,30 @@ func (s *Store) RecordRevokedNativeDevice(ctx context.Context, rec RevokedNative
 			rec.DeviceID, rec.UserID, rec.SecretHash, rec.RevokedAt, rec.ExpiresAt)
 		return err
 	})
+}
+
+// evictOldestRevoked deletes the oldest tombstones matching where until fewer than limit
+// remain, leaving room for one insert.
+func evictOldestRevoked(ctx context.Context, tx *sql.Tx, limit int, where string, args ...any) error {
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM revoked_native_devices WHERE `+where, args...).Scan(&n); err != nil {
+		return err
+	}
+	if n < limit {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx,
+		`DELETE FROM revoked_native_devices WHERE device_id IN (
+		   SELECT device_id FROM revoked_native_devices WHERE `+where+` ORDER BY revoked_at ASC, device_id ASC LIMIT ?)`,
+		append(args, n-limit+1)...)
+	return err
+}
+
+// PruneExpiredRevokedNativeDevices deletes tombstones past their retention window, so the
+// table shrinks without waiting for another revocation.
+func (s *Store) PruneExpiredRevokedNativeDevices(ctx context.Context, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM revoked_native_devices WHERE expires_at <= ?`, now.UTC().Unix())
+	return err
 }
 
 // GetRevokedNativeDevice returns a live (unexpired) revocation tombstone for deviceID.
