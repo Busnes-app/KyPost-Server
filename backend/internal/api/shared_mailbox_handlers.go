@@ -15,7 +15,11 @@ import (
 func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var body struct {
-		Members []string `json:"members"`
+		Members     []string `json:"members"`
+		ReportGrant *struct {
+			Actor   string `json:"actor"`
+			Enabled *bool  `json:"enabled"`
+		} `json:"reportGrant"`
 	}
 	if r.Method == http.MethodPost && !s.nativeDomainGate(w, r, &body) {
 		return
@@ -35,6 +39,16 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
+		if g := body.ReportGrant; g != nil {
+			if body.Members != nil || g.Enabled == nil || g.Actor == "" {
+				http.Error(w, "invalid report grant", 400)
+				return
+			}
+			body.Members = []string{g.Actor}
+		} else if body.Members == nil {
+			http.Error(w, "missing members", 400)
+			return
+		}
 		if len(body.Members) > tenancy.MaxMailboxMembers {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": tenancy.ErrTooManyMembers.Error(), "code": "too_many_members"})
 			return
@@ -53,7 +67,11 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, release, err := s.ssoLifecycle.LockDirectoryContext(r.Context())
 		if err == nil {
-			err = tenancy.SetMailboxMembers(ctx, s.tenancy, id, body.Members)
+			if g := body.ReportGrant; g != nil {
+				err = tenancy.SetReportGrant(ctx, s.tenancy, id, g.Actor, *g.Enabled)
+			} else {
+				err = tenancy.SetMailboxMembers(ctx, s.tenancy, id, body.Members)
+			}
 			release()
 		}
 		if err != nil {
@@ -61,7 +79,11 @@ func (s *Server) handleMailboxMembers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ac, _ := authFromContext(r)
-		s.logger.Info("native mailbox change", "actor", ac.UserID, "action", "set_members", "target", id, "result", "ok")
+		action := "set_members"
+		if body.ReportGrant != nil {
+			action = "set_report_grant"
+		}
+		s.logger.Info("native mailbox change", "actor", ac.UserID, "action", action, "target", id, "result", "ok")
 	}
 	members, err := tenancy.MailboxMembers(r.Context(), s.tenancy, id)
 	if err != nil {

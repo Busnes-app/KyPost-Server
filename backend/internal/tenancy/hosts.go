@@ -50,6 +50,7 @@ var Targets = map[string]Target{
 	"backups": TargetAbsent, "mail-bulk.json": TargetHost, "backup-operation.lock": TargetFence,
 	"replica-volume.id": TargetAbsent, "server-instance.lock": TargetAbsent,
 	"recovery.pub": TargetHost, "recovery-pin.generation": TargetHost,
+	"intent_input.key": TargetKey, "complaint.key": TargetKey, "complaint.pem": TargetKey,
 	"documents.key": TargetKey, "native-relay.key": TargetKey, "imap-config.key": TargetKey, "totp-secret.key": TargetKey,
 	"pgp-private-key.key": TargetKey, "pickup-store.key": TargetKey, "pairing.key": TargetKey, "pow.key": TargetKey,
 	"relay-identity.key": TargetKey, "scheduled-send.key": TargetKey, "push_relay_key": TargetKey,

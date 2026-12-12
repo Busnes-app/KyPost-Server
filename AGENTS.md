@@ -109,6 +109,8 @@ Default section order:
 
 ## Root-owned files
 
+- Hosted peer complaint configuration belongs to the API service in `docker-compose.hosted.yml`. Mount only the dedicated complaint volume there, keep signer custody on receiving hosts, and maintain [cell complaint setup](docs/RECEIVING_SETUP.md#cell-complaints) with the configuration reference and private transport contract.
+
 `Dockerfile`, `docker-compose.yml`, `supervisord.conf`, `.env.example`, `README.md`, `SECURITY.md`, `CHANGELOG.md`, `LICENSE.txt`, `LOGGING.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md` and everything under `docs/` are owned here, not by any child.
 
 - **`brand-allow.txt`** lists the old Ky names ky-ui's `check-brand` (run by the frontend `npm test`) accepts, each with a reason. User-visible names come from the build's ky-ui brand profile (ky-ui README "Brand"): Ky (`brand.json`, KyPost) in every public build, Krotri (`brand-krotri.json`, Krotri Mail) only in our private hosted build, which builds the frontend with `KY_BRAND=krotri` and the backend with the hosted build tag (frontend `src/brand.ts`, backend `internal/brand`); the server, its operator docs, env vars, headers and backup identity stay Ky.

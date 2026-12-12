@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS body_orphans (object TEXT PRIMARY KEY, seen_at INTEGE
 CREATE TRIGGER IF NOT EXISTS body_insert AFTER INSERT ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes+NEW.size WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS body_update AFTER UPDATE OF size ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes-OLD.size+NEW.size WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS body_delete AFTER DELETE ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes-OLD.size WHERE id=1; END;
-` + outboxFeedbackSchema
+` + outboxFeedbackSchema + junkSchema
 
 func Open(dir string, owner Owner, limits Limits) (*Store, error) {
 	return placed(open(dir, owner, limits, "", dbbackend.Postgres()))
@@ -600,7 +600,11 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	if err = change(ctx, tx, id, folder, false); err != nil {
 		return 0, err
 	}
-	return id, commitBody(tx, pending)
+	if err = commitBody(tx, pending); err != nil {
+		return 0, err
+	}
+	s.notifyPoolCommit(ctx)
+	return id, nil
 }
 
 func change(ctx context.Context, tx *sql.Tx, id int64, folder string, removed bool) error {
@@ -794,24 +798,39 @@ func (s *Store) Move(ctx context.Context, folder string, id int64, target string
 	if !validFolder(target) {
 		return errors.New("invalid target folder")
 	}
-	return s.relocate(ctx, folder, id, target)
+	return s.relocate(ctx, folder, id, target, "", 0)
 }
 func (s *Store) Delete(ctx context.Context, folder string, id int64) error {
-	return s.relocate(ctx, folder, id, "")
+	return s.relocate(ctx, folder, id, "", "", 0)
 }
-func (s *Store) relocate(ctx context.Context, folder string, id int64, target string) error {
+func (s *Store) relocate(ctx context.Context, folder string, id int64, target, member string, revision int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var current string
-	err = tx.QueryRowContext(ctx, "SELECT folder FROM messages WHERE id=? AND folder=? AND raw IS NOT NULL", id, folder).Scan(&current)
+	err = tx.QueryRowContext(ctx, "SELECT folder FROM messages WHERE id=? AND raw IS NOT NULL", id).Scan(&current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return err
+	}
+	if member != "" {
+		folder = current
+		var granted, linked, moved bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM shared_reads WHERE message_id=? AND member=?),
+         EXISTS(SELECT 1 FROM message_junk_links WHERE message_id=? AND canceled=0),
+         EXISTS(SELECT 1 FROM changes WHERE revision>? AND message_id=? AND removed=1)`, id, member, id, revision, id).Scan(&granted, &linked, &moved)
+		if err != nil {
+			return err
+		}
+		if !granted || moved || target == "INBOX" && (linked || current != "Junk") {
+			return ErrNotFound
+		}
+	} else if current != folder {
+		return ErrNotFound
 	}
 	if target == folder {
 		return tx.Commit()

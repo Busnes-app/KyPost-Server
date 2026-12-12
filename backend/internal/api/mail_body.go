@@ -84,5 +84,8 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 	if content.DeliveredTo != nil {
 		answer["deliveredTo"] = content.DeliveredTo
 	}
+	if content.Receipt != "" {
+		answer["receipt"] = content.Receipt
+	}
 	writeJSON(w, http.StatusOK, answer)
 }

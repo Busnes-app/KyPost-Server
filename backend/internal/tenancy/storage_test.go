@@ -721,4 +721,238 @@ func TestStorageBatchMatchesSingleOrg(t *testing.T) {
 	if g, _ := StorageGrant(ctx, db, orgOne); g.Ceiling == 200 {
 		t.Fatalf("a stale answer overwrote the newer draw: %+v", g)
 	}
+	// Multi-org batch preserves concurrent reservations and clears/retains overrun marks.
+	sA, _, err := NextStorageSeq(ctx, db, orgOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sB, _, err := NextStorageSeq(ctx, db, orgTwo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overAt := time.Unix(1_800_000_000, 0)
+	if err := SetGrants(ctx, db, []GrantWrite{
+		{Org: orgOne, Seq: sA, Grant: Grant{Used: 10, Ceiling: 100, Expires: exp, PoolBytes: 50, OrgUsed: 60, OverSince: overAt}},
+		{Org: orgTwo, Seq: sB, Grant: Grant{Used: 20, Ceiling: 100, Expires: exp, PoolBytes: 50, OrgUsed: 20}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkOverrun(ctx, db, orgOne, 1, overAt, overAt); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ReserveStorage(ctx, db, orgTwo, 7, time.Now()); !ok || err != nil {
+		t.Fatalf("reserve org two: %v %v", ok, err)
+	}
+	snapA, _ := StorageGrant(ctx, db, orgOne)
+	snapB, _ := StorageGrant(ctx, db, orgTwo)
+	sA2, _, err := NextStorageSeq(ctx, db, orgOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sB2, _, err := NextStorageSeq(ctx, db, orgTwo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetGrants(ctx, db, []GrantWrite{
+		{Org: orgOne, Seq: sA2, Grant: Grant{Used: 10, Admitted: snapA.Admitted, Ceiling: 100, Expires: exp, PoolBytes: 50, OrgUsed: 40}}, // back within pool: clears overrun
+		{Org: orgTwo, Seq: sB2, Grant: Grant{Used: 25, Admitted: snapB.Admitted - 7, Ceiling: 100, Expires: exp, PoolBytes: 50, OrgUsed: 25}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := StorageGrant(ctx, db, orgOne); !g.FirstOver.IsZero() || !g.GraceEnd.IsZero() || !g.OverSince.IsZero() {
+		t.Fatalf("batch did not clear recovered overrun: %+v", g)
+	}
+	if g, _ := StorageGrant(ctx, db, orgTwo); g.Used != 32 || g.Reported != 25 {
+		t.Fatalf("batch did not preserve concurrent reservation: %+v", g)
+	}
+}
+
+// StorageDueReportOrgs returns only orgs needing a report: missing grant, grant expiring at
+// or before renewBefore, un-reconciled reservations, headroom below minHeadroom, or active
+// overrun. Idle orgs with fresh grants and headroom are skipped; deleted and staff orgs
+// are always excluded.
+func TestStorageDueReportOrgs(t *testing.T) {
+	g := openCache(t)
+	ctx, db := t.Context(), g.DB
+	now := time.Unix(1_800_000_000, 0)
+	const minHeadroom = 128 << 20
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	orgQuiet := orgOne
+	orgExpiring := orgTwo
+	orgDirty := "1a2b3c4d-0000-4000-8000-00000000000c"
+	orgLowRoom := "1a2b3c4d-0000-4000-8000-00000000000d"
+	orgOver := "1a2b3c4d-0000-4000-8000-00000000000e"
+	orgNew := "1a2b3c4d-0000-4000-8000-00000000000f"
+	orgDeleted := "1a2b3c4d-0000-4000-8000-000000000010"
+
+	for id, status := range map[string]string{
+		orgQuiet: "active", orgExpiring: "active", orgDirty: "active",
+		orgLowRoom: "active", orgOver: "active", orgNew: "active",
+		orgDeleted: "deleted", staffA: "active",
+	} {
+		check(ApplyOrg(ctx, db, suitedir.Org{ID: id, Status: status, Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`)}, now))
+	}
+	set := func(org string, grant Grant) {
+		t.Helper()
+		seq, _, err := NextStorageSeq(ctx, db, org)
+		check(err)
+		check(SetGrant(ctx, db, org, seq, grant))
+	}
+	fresh := now.Add(GrantTTL)
+	set(orgQuiet, Grant{Used: 100, Ceiling: 100 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 100})
+	set(orgExpiring, Grant{Used: 100, Ceiling: 100 + 256<<20, Expires: now.Add(GrantTTL / 2), PoolBytes: 1 << 40, OrgUsed: 100})
+	set(orgDirty, Grant{Used: 100, Ceiling: 100 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 100})
+	if ok, err := ReserveStorage(ctx, db, orgDirty, 50, now); !ok || err != nil {
+		t.Fatalf("reserve orgDirty: %v %v", ok, err)
+	}
+	set(orgLowRoom, Grant{Used: 100, Ceiling: 100 + minHeadroom - 1, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 100})
+	set(orgOver, Grant{Used: 100, Ceiling: 100 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 100, OverSince: now.Add(-time.Minute)})
+
+	due, err := StorageReportOrgs(ctx, db, staffA, StorageReportDue{RenewBefore: now.Add(GrantTTL / 2), MinHeadroom: minHeadroom})
+	check(err)
+	got := map[string]bool{}
+	for _, o := range due {
+		got[o.ID] = true
+	}
+	for _, want := range []string{orgExpiring, orgDirty, orgLowRoom, orgOver, orgNew} {
+		if !got[want] {
+			t.Errorf("expected due org %s missing from %+v", want, got)
+		}
+	}
+	for _, skip := range []string{orgQuiet, orgDeleted, staffA} {
+		if got[skip] {
+			t.Errorf("unexpected org %s included in due set %+v", skip, got)
+		}
+	}
+}
+
+// A reservation bumps a durable dirty generation that stays due across a raced report
+// reconciling used_bytes == reported_bytes, and clears only after a later stable scan
+// observes unchanged bytes at the same dirty generation (both SetGrant and batched SetGrants).
+func TestStorageDirtyGenerationClearsOnlyOnStableScan(t *testing.T) {
+	g := openCache(t)
+	ctx, db := t.Context(), g.DB
+	now := time.Unix(1_800_000_000, 0)
+	fresh := now.Add(GrantTTL)
+	const minHeadroom = 128 << 20
+	dueArg := StorageReportDue{RenewBefore: now.Add(GrantTTL / 2), MinHeadroom: minHeadroom}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{orgOne, orgTwo} {
+		check(ApplyOrg(ctx, db, suitedir.Org{ID: id, Status: "active", Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`)}, now))
+		seq, _, err := NextStorageSeq(ctx, db, id)
+		check(err)
+		check(SetGrant(ctx, db, id, seq, Grant{Used: 100, Ceiling: 100 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 100}))
+	}
+	dueSet := func() map[string]StorageReportOrg {
+		t.Helper()
+		orgs, err := StorageReportOrgs(ctx, db, staffA, dueArg)
+		check(err)
+		m := make(map[string]StorageReportOrg, len(orgs))
+		for _, o := range orgs {
+			m[o.ID] = o
+		}
+		return m
+	}
+	if m := dueSet(); len(m) != 0 {
+		t.Fatalf("fresh quiet orgs reported due: %+v", m)
+	}
+
+	// Reserve on orgOne (ReserveStorage) and orgTwo (ReserveMail), then simulate a raced
+	// report that measured pre-commit bytes (100) and reconciled used_bytes == reported_bytes.
+	if ok, err := ReserveStorage(ctx, db, orgOne, 50, now); !ok || err != nil {
+		t.Fatalf("reserve orgOne: %v %v", ok, err)
+	}
+	if ans, err := ReserveMail(ctx, db, []MailReservation{{Org: orgTwo, Bytes: 60}}, now); ans != PoolMailAccept || err != nil {
+		t.Fatalf("reserve mail orgTwo: %v %v", ans, err)
+	}
+	due := dueSet()
+	if len(due) != 2 || due[orgOne].DirtyGen == 0 || due[orgTwo].DirtyGen == 0 {
+		t.Fatalf("both reserved orgs must be due with non-zero dirty_gen: %+v", due)
+	}
+
+	applyBatch := func(usedOne, usedTwo int64, snap map[string]StorageReportOrg) {
+		t.Helper()
+		seqs, _, err := NextStorageSeqs(ctx, db, []string{orgOne, orgTwo})
+		check(err)
+		check(SetGrants(ctx, db, []GrantWrite{
+			{Org: orgOne, Seq: seqs[0], Grant: Grant{Used: usedOne, Admitted: snap[orgOne].Admitted, DirtyGen: snap[orgOne].DirtyGen, Ceiling: usedOne + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: usedOne}},
+			{Org: orgTwo, Seq: seqs[1], Grant: Grant{Used: usedTwo, Admitted: snap[orgTwo].Admitted, DirtyGen: snap[orgTwo].DirtyGen, Ceiling: usedTwo + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: usedTwo}},
+		}))
+	}
+
+	// Scan 1 (raced): measures 100 (pre-commit). Reconciles used == reported == 100, but
+	// must NOT clear dirty_gen yet.
+	applyBatch(100, 100, due)
+	for _, id := range []string{orgOne, orgTwo} {
+		gr, err := StorageGrant(ctx, db, id)
+		check(err)
+		if gr.Used != 100 || gr.Reported != 100 {
+			t.Fatalf("%s after raced scan 1: %+v", id, gr)
+		}
+	}
+	due = dueSet()
+	if len(due) != 2 {
+		t.Fatalf("after raced scan 1, orgs must remain due until a later stable scan: %+v", due)
+	}
+
+	// Scan 2: writers committed -> measures 150 / 160 (reported_bytes changed, still not stable).
+	applyBatch(150, 160, due)
+	due = dueSet()
+	if len(due) != 2 {
+		t.Fatalf("after scan 2 observed changed bytes, orgs must remain due for stable confirmation: %+v", due)
+	}
+
+	// Concurrent reservation during scan 3 on orgOne prevents clearing orgOne, while orgTwo
+	// stabilizes and clears.
+	if ok, err := ReserveStorage(ctx, db, orgOne, 25, now); !ok || err != nil {
+		t.Fatalf("concurrent reserve orgOne: %v %v", ok, err)
+	}
+	applyBatch(150, 160, due)
+	due = dueSet()
+	if _, ok := due[orgTwo]; ok {
+		t.Fatalf("orgTwo did not clear after stable scan 3: %+v", due)
+	}
+	if _, ok := due[orgOne]; !ok {
+		t.Fatalf("orgOne cleared despite concurrent reservation during scan 3: %+v", due)
+	}
+
+	// ReleaseMail also bumps dirty_gen on a quiet org.
+	check(ReleaseMail(ctx, db, orgTwo, 10))
+	due = dueSet()
+	if _, ok := due[orgTwo]; !ok {
+		t.Fatalf("ReleaseMail did not mark quiet orgTwo dirty: %+v", due)
+	}
+
+	// Stabilize orgOne via single SetGrant and orgTwo via batched SetGrants, then prove
+	// MarkStorageDirty durably re-marks both due (e.g. when a paused writer commits after
+	// two or more unchanged scans already stabilized clean_gen).
+	for range 2 {
+		due = dueSet()
+		seqOne, _, err := NextStorageSeq(ctx, db, orgOne)
+		check(err)
+		check(SetGrant(ctx, db, orgOne, seqOne, Grant{Used: 150, Admitted: due[orgOne].Admitted, DirtyGen: due[orgOne].DirtyGen, Ceiling: 150 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 150}))
+		seqTwo, _, err := NextStorageSeq(ctx, db, orgTwo)
+		check(err)
+		check(SetGrants(ctx, db, []GrantWrite{
+			{Org: orgTwo, Seq: seqTwo, Grant: Grant{Used: 160, Admitted: due[orgTwo].Admitted, DirtyGen: due[orgTwo].DirtyGen, Ceiling: 160 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 160}},
+		}))
+	}
+	if m := dueSet(); len(m) != 0 {
+		t.Fatalf("both orgs should be quiet after two stable scans: %+v", m)
+	}
+	check(MarkStorageDirty(ctx, db, orgOne, orgTwo))
+	due = dueSet()
+	if len(due) != 2 {
+		t.Fatalf("MarkStorageDirty did not re-mark stabilized orgs due: %+v", due)
+	}
 }

@@ -193,6 +193,9 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 	if err := commitBody(tx, pending); err != nil {
 		return 0, err
 	}
+	if delta > 0 {
+		c.store.notifyPoolCommit(ctx)
+	}
 	return uid, nil
 }
 

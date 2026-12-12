@@ -27,6 +27,15 @@ func (s *Server) sharedMailboxAssignment(r *http.Request, ac AuthContext, id str
 	if err != nil || !slices.Contains(members, ac.UserID) {
 		return sso.NativeAssignment{}, false
 	}
+	return s.sharedMailboxCandidate(r, ac, id)
+}
+
+// Resolves the same-org accounts only. The move-only route must distinguish
+// a missing delegated right (403) from foreign or unknown mailboxes (404).
+func (s *Server) sharedMailboxCandidate(r *http.Request, ac AuthContext, id string) (sso.NativeAssignment, bool) {
+	if !s.multiTenant() || !s.nativeMail || !extraMailboxID.MatchString(id) {
+		return sso.NativeAssignment{}, false
+	}
 	a, found, err := s.ssoLifecycle.NativeMailboxAssignment(id)
 	if err != nil || !found || a.UserID() == ac.UserID {
 		return sso.NativeAssignment{}, false

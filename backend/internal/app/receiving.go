@@ -1116,9 +1116,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 	clean := receipt.Strip(raw)
 	prepared := r.prepareForwards(forwardCtx, d, clean, scan)
 	var forwards []ingress.ForwardJob
-	for _, f := range prepared {
-		forwards = append(forwards, f.job)
-	}
+
 	cancel()
 	verdicts, err := r.hostedVerdicts(ctx, d, clean, scan)
 	if err != nil {
@@ -1168,6 +1166,22 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			}
 			// Multi mode seals at the edge: only sealed copies reach the buffer, and each
 			// mailbox's room is checked for what the importer stores from its copy.
+			junk := map[string]bool{}
+			for id, a := range current {
+				match, err := r.junkAtArrival(ctx, a, provenance.Sender)
+				if err != nil {
+					return err
+				}
+				junk[id] = match
+			}
+			if len(prepared) > 0 {
+				forwards = nil
+				for _, f := range prepared {
+					if !junk[f.Scope.Mailbox] {
+						forwards = append(forwards, f.job)
+					}
+				}
+			}
 			stamps, err := r.stampCopies(ctx, d, clean, current, provenance)
 			if err != nil {
 				return err
@@ -1180,6 +1194,8 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				for id, c := range sealed {
 					if scan == ingress.ScanSuspect {
 						c.Verdict = &mailbox.Verdict{Hosted: true, Folder: "Junk", Detail: "receiving scanner filed in Junk"}
+					} else if junk[id] {
+						c.Verdict = &mailbox.Verdict{Hosted: true, Folder: "Junk", Detail: "authenticated sender on personal Junk list"}
 					} else if v, ok := verdicts[current[id].Owner]; ok {
 						if c.Kind != ingress.CopyOwner {
 							v.AutoReplyPeriod = ""
@@ -1189,7 +1205,7 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 					sealed[id] = c
 				}
 				scan = ingress.ScanUnknown // never grants forwarding authority in hosted mode
-			} else if len(current) == 1 && len(prepared) == 1 && !prepared[0].KeepCopy {
+			} else if len(current) == 1 && len(prepared) == 1 && len(forwards) == 1 && !prepared[0].KeepCopy {
 				f := prepared[0]
 				if a, ok := current[f.Scope.Mailbox]; ok {
 					if c, ok := r.forwardLocalCopy(ctx, a, receipt.Prepend(clean, stamps[a.Owner.Mailbox]), f.verdict); ok {
@@ -1212,12 +1228,18 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			}
 			// ponytail: each org is charged its largest copy per mailbox; the next pool
 			// report corrects the overcount, as for any failed reservation.
-			if err := r.reservePoolMail(ctx, current, largest); err != nil {
+			reservedOrgs, err := r.reservePoolMail(ctx, current, largest)
+			if err != nil {
 				return err
 			}
-			err = r.holding.AcceptStamped(ctx, r.gatewayID(), d.ID, sender, raw, clean, sealed, d.Bindings, drops, scan, stamps, forwards...)
+			err = r.holding.AcceptStamped(ctx, r.gatewayID(), d.ID, sender, raw, clean, sealed, d.Bindings, drops, scan, stamps, junk, forwards...)
 			if r.tenancy == nil && sealed != nil && errors.Is(err, ingress.ErrCapacity) {
-				return r.holding.AcceptStamped(ctx, r.gatewayID(), d.ID, sender, raw, clean, nil, d.Bindings, drops, scan, stamps, forwards...)
+				return r.holding.AcceptStamped(ctx, r.gatewayID(), d.ID, sender, raw, clean, nil, d.Bindings, drops, scan, stamps, junk, forwards...)
+			}
+			if err == nil && len(reservedOrgs) > 0 {
+				dirtyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = tenancy.MarkStorageDirty(dirtyCtx, r.tenancy, reservedOrgs...)
+				cancel()
 			}
 			return err
 		})
@@ -1272,19 +1294,19 @@ func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte
 // reservePoolMail spends each org's copies once, across every mailbox and replica.
 // The byte reservation commits before holding storage: a failure overcounts until the
 // next report, and can never let another DATA transaction spend the same headroom.
-func (r *receivingRuntime) reservePoolMail(ctx context.Context, current map[string]sso.NativeAssignment, size int64) error {
+func (r *receivingRuntime) reservePoolMail(ctx context.Context, current map[string]sso.NativeAssignment, size int64) ([]string, error) {
 	if r.tenancy == nil {
-		return nil
+		return nil, nil
 	}
 	_, staff, err := config.Tenancy()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	byOrg := map[string]tenancy.MailReservation{}
 	for _, a := range current {
 		org, err := tenancy.SubjectOrg(ctx, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if org == staff {
 			continue
@@ -1294,29 +1316,31 @@ func (r *receivingRuntime) reservePoolMail(ctx context.Context, current map[stri
 		byOrg[org] = v
 	}
 	var reservations []tenancy.MailReservation
+	var orgs []string
 	for _, org := range slices.Sorted(maps.Keys(byOrg)) {
 		v := byOrg[org]
 		o, err := tenancy.LookupOrg(ctx, r.tenancy, org)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		v.Limit = o.Quotas.StorageBytes
 		reservations = append(reservations, v)
+		orgs = append(orgs, org)
 	}
 	if len(reservations) == 0 {
-		return nil
+		return nil, nil
 	}
 	answer, err := tenancy.ReserveMail(ctx, r.tenancy, reservations, time.Now())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if answer == tenancy.PoolMailTemporary {
-		return &receivingCommandError{err: errMailboxFull, code: 9}
+		return nil, &receivingCommandError{err: errMailboxFull, code: 9}
 	}
 	if answer == tenancy.PoolMailRefuse {
-		return &receivingCommandError{err: errPoolRefused, code: 14}
+		return nil, &receivingCommandError{err: errPoolRefused, code: 14}
 	}
-	return nil
+	return orgs, nil
 }
 
 func bindingAddresses(d ingress.Delivery) []string {
@@ -1430,6 +1454,10 @@ func (r *receivingRuntime) importFrozen(ctx context.Context, d ingress.Delivery,
 	if folder == "INBOX" {
 		verdicts := map[mailbox.Owner]mailbox.Verdict{}
 		for owner, store := range stores {
+			if d.JunkAtArrival(owner.Mailbox) {
+				verdicts[owner] = mailbox.Verdict{Folder: "Junk", Detail: "authenticated sender on personal Junk list"}
+				continue
+			}
 			if v := d.Copies[owner.Mailbox].Verdict; v != nil {
 				verdicts[owner] = *v
 				continue
@@ -1472,4 +1500,24 @@ func (r *receivingRuntime) importFrozen(ctx context.Context, d ingress.Delivery,
 func (r *receivingRuntime) forwardPreSealClean(d ingress.Delivery, sorted mailbox.Verdict) bool {
 	return sorted.ForwardClean && d.Gateway == receivingGateway && d.State == "pending" &&
 		r.tenancy == nil && d.Scan == ingress.ScanClean && d.Sender != ""
+}
+
+// sender comes only from receiptProvenance's Authentication.Identity.
+// Freeze one decision per mailbox before sealing, including local imports.
+func (r *receivingRuntime) junkAtArrival(ctx context.Context, a sso.NativeAssignment, sender string) (bool, error) {
+	if sender == "" {
+		return false, nil
+	}
+	st := r.policy
+	if r.tenancy != nil {
+		members, err := tenancy.MailboxMembers(ctx, r.tenancy, a.Owner.Mailbox)
+		if err != nil || len(members) > 0 {
+			return false, err
+		}
+		st = r.state
+	}
+	if st == nil {
+		return false, nil
+	}
+	return st.JunkSenderMatches(ctx, a.UserID(), sender)
 }

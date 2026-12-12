@@ -10,6 +10,8 @@ The PostgreSQL replica startup checks: one volume set, one host, no single-consu
 
 ## Local Contracts
 
+- `KYPOST_COMPLAINT_LISTEN` is a per-host private API address. Enabled hosted API replicas fingerprint the dedicated certificate, key and complaint epoch keyring. The elected API sweeper also uses database leases and claim tokens for cross-cell attempts.
+
 - Only PostgreSQL starts call this package; SQLite records nothing.
 - `Start` runs under the `replica-topology` lock before any listener or worker. The first start writes one random ID to `replica-volume.id` in CONFIG_DIR, SECRET_DIR and STATE_DIR (exclusive create) and records it as meta `replica_volume_id`; later starts refuse a root whose file is missing or different (`ErrVolumes`). A live instance with another `/proc/sys/kernel/random/boot_id` refuses the start (`ErrHost`). `KYPOST_NATIVE_RECEIVER` refuses (`ErrReceiver`, O2). In table mode (`Process.Table`, MH7) the volume-ID and boot-ID checks are skipped and no ID file is written; the instance records meta `replica_volume_id` (minted in the database on first use). The caller (`app.startReplica`) first runs the volume-free assertion (`tenancy.AssertVolumeFree` over `tenancy.Targets`), and `app.Run` runs `checkTableTransport` (TLS listener, `sslmode=verify-full` and dead-connection bounds off loopback, https peers). Single mode is unchanged byte for byte.
 - Logs are per container in the replica profile, so LOG_DIR carries no volume ID.

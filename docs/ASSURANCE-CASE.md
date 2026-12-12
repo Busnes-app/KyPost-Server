@@ -48,6 +48,8 @@ Out of scope: an attacker who already runs code in the container or holds both t
 
 ## Trust boundaries
 
+The browser supplies an untrusted native reference and signed receipt. `backend/internal/state/reports.go` checks live actor authority and the receipt binding before disclosing submission state. Withdrawal after revocation affects only the caller’s own link. `backend/internal/app/cell_complaints.go` trusts a separately pinned peer to assert an opaque account alias. `backend/internal/state/complaints.go` checks the original delivery and frozen recipient and deduplicates by delivery ID. A compromised peer could misrepresent its aliases. Removing its pin blocks subsequent connections. `TestSpamReportMTLS` and `TestSpamReportHostedAuthority` exercise these boundaries.
+
 Native outbound scanning trusts an operator-controlled private Rspamd with plaintext, not with sender authority. `sso.NativeOutbound.CheckSafety` checks whole jobs before native admission and before retry claims, and authority is rechecked after the scan. `TestNativeOutboundSafetyAdmissionAndRecovery` proves no enqueue on refusal, no SMTP while the scanner is down, a strike pause and log privacy. `TestOutsideFilesRefusedByContent`, `TestOpaqueOutsideMailCapped`, `TestWholeMessagePolicy` and `TestMailSendRefusesOutsideFiles` cover the file and encryption rules. The server can't see inside ciphertext, so a modified client can still send up to 1 MB of opaque data. [Policy](OUTBOUND_SCANNING.md).
 
 1. **Browser and apps → KyPost.** KyPost serves plain HTTP unless `TLS_CERT_FILE` is set. The
@@ -164,6 +166,10 @@ The native receiving edge signs one receipt per exact mailbox copy. Hosted API s
   recheck current native authority for both accounts, same-org membership and the seal's
   per-message grant (`backend/internal/api/shared_mailbox_read.go`,
   `backend/internal/mailbox/shared_read.go`). Owner actions do not accept member authority.
+  Delegated Junk moves commit only while both membership and the independent report grant
+  hold under the capability lock (`tenancy.AuthorizeSharedJunk`). The mailbox checks the copy
+  grant and intervening folder changes before writing. `TestSpamReportSharedMoveRevocation`
+  covers revocation before commit and recovery afterwards.
 - **Economy of mechanism.** One container, the standard library for HTTP and crypto primitives,
   twenty direct Go modules, four of them `golang.org/x` (`backend/go.mod`).
 - **Separation of privilege.** TOTP, recovery codes and push approval as second factors;

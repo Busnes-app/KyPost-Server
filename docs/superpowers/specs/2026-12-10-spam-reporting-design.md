@@ -291,6 +291,14 @@ and refuses missing, forged, tampered, cross-binding, revoked, or expired receip
 move a message back to Junk); instead, it shows a prompt requiring a **fresh explicit user confirmation** to
 move the message to Junk via the move-only folder endpoint.
 
+For delegated moves, commit an opaque `shared_junk_moves` token per selected copy under the shared
+capability lock after checking both live rights. A missing right returns 403. Bind the token to the
+actor, owner, mailbox, message, direction, restore generation and change watermark. Release the
+transaction before taking the mailbox writer. Check the per-copy grant and reject intervening
+removals, including a replay of an already committed move. Complete by token and generation after
+closing the mailbox. The sweeper resumes interrupted work and defers failed moves and reversals
+for two minutes, oldest due first.
+
 ### Authenticated-sender Junk list (personal mailboxes only, reference-counted)
 
 The "future mail" entry is stored in a **dedicated authenticated-sender Junk store** per member
@@ -325,7 +333,8 @@ never accepts raw MIME uploads**. Every request across all phases is a bounded J
   (≤4 KiB JSON `{messageRef, nonce}`, authenticated & authorized on `messageRef.mailbox_id`, matching only
   `(cell_id, actor_account_id, nonce, mailbox_id, message_id)` with zero external network traffic) returning
   `{intent_status, intent_generation, next_expected_generation, arf_state, krotri_state,
-  reactivation_remaining}` where `next_expected_generation` is the exact `expected_generation` value a client
+  reactivation_remaining}` plus `cancellation_pending: true` only during unfinished Case B withdrawal.
+  `next_expected_generation` is the exact `expected_generation` value a client
   must submit next for a caller who holds mailbox ownership or both current `mailbox_members` membership and
   active write/report capability (`0` when neither
   intent nor fence exists; `f` for a pre-intent fence or `cur` for a `canceled` intent; **`cur - 1`** for an
@@ -714,7 +723,10 @@ effects run outside that transaction, with explicit durable input/fence contract
           - On `204`: set `krotri_state = 'done'`, clear `krotri_input_ciphertext`, reset
             `krotri_dest_circuits.consecutive_failures = 0`, clear `half_open_probe_token`/`until`, and close
             the circuit.
-          - On transient network/5xx error: increment `krotri_attempts`, schedule exponential backoff with
+          - On permanent rejection or irrecoverable capsule error, commit `expired_undelivered`,
+            erase the input, release any matching probe without changing the failure count and emit
+            a metadata-free error after commit.
+          - On transient network/timeout/429/5xx error: increment `krotri_attempts`, schedule exponential backoff with
             full jitter (`1m, 2m, 4m, ...`, capped at **1 hour**) in `krotri_next_attempt_at`, clear
             `krotri_claim_token`/`krotri_lease_until`, and update `krotri_dest_circuits`: if this was the
             fenced half-open probe (`half_open_probe_token = krotri_claim_token`), clear the probe token and

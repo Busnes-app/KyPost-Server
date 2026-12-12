@@ -10,7 +10,7 @@ import { type BoundSignerKey } from "../api/pgp";
 import { requireUnlockedKeyMaterial } from "./keyVault";
 import { pgpEngine, type KeyInfo, type PgpEngine, type SignatureCheck } from "./pgpEngine";
 import { parseKeyring } from "./pgpKeyring";
-import { messageProtection, parseMimeContent, type BodyMode, type MessageProtection, type MimeAttachment, type ProtectedHeaders } from "./mimeContent";
+import { arrivalReceipt, messageProtection, parseMimeContent, type BodyMode, type MessageProtection, type MimeAttachment, type ProtectedHeaders } from "./mimeContent";
 
 /** Every ring member, armored, for the engine to try. */
 async function ringKeys(): Promise<string[]> {
@@ -73,6 +73,7 @@ export async function importIdentity(
 }
 
 export type DecryptedMessage = {
+  receipt?: string;
   quantumSafe?: boolean;
   protection?: MessageProtection;
   body: string;
@@ -250,6 +251,7 @@ export async function decryptMessage(
   const parsed = parseMimeContent(raw);
 
   return {
+    receipt: arrivalReceipt(raw),
     body: parsed ? parsed.body : raw,
     protection: messageProtection(raw, senderAddress, verdict.verified),
     quantumSafe: result.quantumSafe === true,

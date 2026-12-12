@@ -314,10 +314,10 @@ func TestIMAPAndProcessorErrorKindBounded(t *testing.T) {
 	for _, tc := range cases {
 		got := imapadapter.ErrorKind(tc.err)
 		if got != tc.want {
-			t.Fatalf("%s: imapErrorKind = %q, want %q", tc.name, got, tc.want)
+			t.Fatalf("%s: ErrorKind = %q, want %q", tc.name, got, tc.want)
 		}
 		if strings.Contains(got, canary) {
-			t.Fatalf("%s: imapErrorKind leaked canary: %q", tc.name, got)
+			t.Fatalf("%s: ErrorKind leaked canary: %q", tc.name, got)
 		}
 	}
 	if got := processorErrorKind(&retryableErr{err: fmt.Errorf("rule %s failed", canary)}); got != "retryable_error" || strings.Contains(got, canary) {

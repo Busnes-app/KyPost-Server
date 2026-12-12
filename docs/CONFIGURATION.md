@@ -159,6 +159,10 @@ Every replica must have the same **shared** settings; KyPost refuses a replica w
 
 - `KYPOST_RECEIPT_SIGNER_DATABASE_URL` selects the dedicated signer role in the same cell database as `KYPOST_DATABASE_URL`. The hosted overlay passes it to receiving processes only. The ordinary application role has read-only access to the receipt verification table and owns the existing application stores. See [receiving receipts](RECEIVING_SETUP.md#receiving-receipts) for role provisioning and rotation.
 
+### Hosted complaint listener
+
+`KYPOST_COMPLAINT_LISTEN` selects a private IP and port on each hosted API replica. Empty disables the listener and outgoing dispatch. The setting requires one allocated region in `KY_CELLS`, the read-only `SECRET_DIR/complaints` files and the [peer pin configuration](RECEIVING_SETUP.md#cell-complaints). Keep it off on receiving and standalone hosts. Local reporting and same-cell processing work without a peer listener.
+
 ## Redaction patterns
 
 `redaction.patterns` in `config.yaml` (or admin-only `PUT /api/config`) is

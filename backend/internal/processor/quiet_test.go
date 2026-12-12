@@ -5,15 +5,21 @@ package processor
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -24,10 +30,6 @@ func TestQuietMailboxSkippedUntilItChanges(t *testing.T) {
 	polled, appendTo := quietHarness(t, p, u)
 
 	appendTo("")
-	if dbbackend.Postgres() {
-		requireNeverQuiet(t, p, polled)
-		return
-	}
 	for range 3 { // process, then passes until labelling's own writes settle
 		p.tick()
 	}
@@ -63,10 +65,6 @@ func TestDeferringMailboxIsNeverQuiet(t *testing.T) {
 	p.cfg.RateLimits.PerMinute, p.cfg.RateLimits.PerHour = 0, 0 // the classifier's budget defers it
 	polled, appendTo := quietHarness(t, p, u)
 	appendTo("")
-	if dbbackend.Postgres() {
-		requireNeverQuiet(t, p, polled)
-		return
-	}
 	for range 3 {
 		p.tick()
 	}
@@ -75,14 +73,174 @@ func TestDeferringMailboxIsNeverQuiet(t *testing.T) {
 	}
 }
 
-// requireNeverQuiet checks that a Postgres mailbox, which has no mailbox.db to
-// stamp, is polled on every pass (backend/AGENTS.md, poller step 1a).
-func requireNeverQuiet(t *testing.T, p *Poller, polled func(func()) int) {
-	t.Helper()
-	for i := range 4 {
-		if n := polled(p.tick); n != 2 {
-			t.Fatalf("Postgres pass %d: %d polled, want every mailbox", i, n)
+// On PostgreSQL, idle mailboxes must be skipped between quietRecheck intervals
+// using a single bulk stamp snapshot per tick, while new mail delivery and
+// mailbox mutations wake only the changed mailbox on the very next tick.
+func TestQuietMailboxPostgresIdleTransactionsAndWake(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	fresh := dbbackend.FreshDatabaseForTest(t)
+
+	ctx := context.Background()
+	p, _ := newTickTestPoller(t, nil)
+	p.EnableNativeMail()
+	const issuer = "https://identity.example.test"
+	if err := sso.NewStore(p.configDir).Save(sso.SSOSettings{Enabled: true, IssuerURL: issuer, ClientID: "kypost"}); err != nil {
+		t.Fatal(err)
+	}
+	life := sso.NewLifecycleStore(p.configDir)
+	domains := sso.NewNativeDomainStore(p.configDir)
+	if _, err := domains.Configure(ctx, "example.test", issuer); err != nil {
+		t.Fatal(err)
+	}
+	domains.SetLookupForTest(func(context.Context, string) ([]string, error) {
+		d, err := domains.Read()
+		return []string{d.RecordValue()}, err
+	})
+
+	const numUsers = 20
+	created := make([]users.User, 0, numUsers)
+	for i := range numUsers {
+		sub := fmt.Sprintf("idle-%02d", i)
+		raw := []byte(fmt.Sprintf(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":%q,"externalId":%q,"userName":%q,"active":true,"emails":[{"value":"%s@example.test","primary":true}],"meta":{"version":"W/\"1\""}}`, sub, sub, sub, sub))
+		var resource sso.DirectoryUser
+		if err := json.Unmarshal(raw, &resource); err != nil {
+			t.Fatal(err)
 		}
+		ev := syncauth.Event{ID: "create-" + sub, Type: "user.created", At: time.Now()}
+		if _, err := life.ApplyDirectoryUser(issuer, ev, resource, sso.EventDigest(ev.Type, raw), func() (bool, error) { return false, nil }); err != nil {
+			t.Fatal(err)
+		}
+		u, err := life.AllocateNativeAccount(ctx, p.stateDir, issuer, sub, domains, p.users, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 4 << 20, Records: 100}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings := config.DefaultUserSettings()
+		settings.Labels.AutoApplyEnabled = false
+		if err := config.SaveUserSettings(p.userSettingsPath(u.ID), settings); err != nil {
+			t.Fatal(err)
+		}
+		created = append(created, u)
+	}
+
+	var logs bytes.Buffer
+	logger, err := logging.NewWithOutput(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.log = logger
+	p.tickSem = make(chan struct{}, 1)
+	p.tickSem <- struct{}{}
+	polled := func(tick func()) int {
+		t.Helper()
+		logs.Reset()
+		tick()
+		return strings.Count(logs.String(), "user poll tick summary")
+	}
+
+	// Initial passes settle every mailbox.
+	for range 3 {
+		p.tick()
+	}
+
+	stats, err := sql.Open("pgx", fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stats.Close()
+	xacts := func() (n int64) {
+		t.Helper()
+		time.Sleep(1500 * time.Millisecond) // wait for pg_stat_database flush
+		if err := stats.QueryRow(`SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = current_database()`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	const idleTicks = 5
+	before := xacts()
+	idlePolled := 0
+	for range idleTicks {
+		idlePolled += polled(p.tick)
+	}
+	idleXacts := xacts() - before
+	t.Logf("POSTGRES_IDLE_MEASURE mailboxes=%d ticks=%d polled=%d xacts=%d", numUsers, idleTicks, idlePolled, idleXacts)
+	if idlePolled != 0 {
+		t.Fatalf("idle ticks polled %d mailboxes across %d ticks (%d DB xacts), want 0", idlePolled, idleTicks, idleXacts)
+	}
+	// Before quiet-skip, 5 ticks x 20 mailboxes spent ~22,700 DB xacts.
+	// With quiet-skip, per-tick work is O(1) (users/authority list + one bulk stamp query).
+	if idleXacts > 2000 {
+		t.Fatalf("idle ticks spent %d DB transactions across %d ticks of %d quiet mailboxes, want <= 2000", idleXacts, idleTicks, numUsers)
+	}
+
+	// Missing or nil stamp snapshot fails open (never skips a quiet mailbox).
+	if p.skipQuiet(quietKey(created[0].ID, ""), nil) {
+		t.Fatal("skipQuiet must not skip when pgStamps is nil")
+	}
+	if p.skipQuiet(quietKey(created[0].ID, ""), map[string]int64{}) {
+		t.Fatal("skipQuiet must not skip when mailbox schema is absent from pgStamps")
+	}
+
+	openStore := func(u users.User) (*mailbox.Store, sso.NativeAssignment) {
+		t.Helper()
+		a, _, err := p.nativeMailboxAssignment(ctx, u.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := mailbox.OpenExisting(filepath.Join(a.Dir(p.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st, a
+	}
+
+	// New mail delivery wakes only the recipient mailbox on the very next tick.
+	target := created[0]
+	store0, a0 := openStore(target)
+	msgRaw := "From: sender@outside.test\r\nTo: " + a0.Address + "\r\nSubject: wakeup-delivery\r\n\r\nhello"
+	deliveredID, err := store0.Import(ctx, mailbox.Receipt{
+		Gateway:    "maddy",
+		Delivery:   "deliv-wake-1",
+		Sender:     "sender@outside.test",
+		Recipients: []mailbox.Recipient{{Address: a0.Address, Generation: 1}},
+	}, strings.NewReader(msgRaw))
+	_ = store0.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakeStart := time.Now()
+	if n := polled(p.tick); n != 1 {
+		t.Fatalf("after delivery to 1 of %d mailboxes: %d polled, want 1", numUsers, n)
+	}
+	pickupLatency := time.Since(wakeStart)
+	t.Logf("POSTGRES_DELIVERY_WAKE pickup_latency=%s message_id=%d", pickupLatency, deliveredID)
+	d := mustDecisions(t, tickStore(t, p, target), 10)
+	if len(d) != 1 || d[0].MessageID != strconv.FormatInt(deliveredID, 10) {
+		t.Fatalf("expected immediate decision for delivered message %d, got %+v", deliveredID, d)
+	}
+
+	// Settle again after processing.
+	for range 2 {
+		p.tick()
+	}
+	if n := polled(p.tick); n != 0 {
+		t.Fatalf("after settling post-delivery: %d polled, want 0", n)
+	}
+
+	// An in-place mailbox mutation (flag/label update) wakes only that mailbox.
+	store0, _ = openStore(target)
+	if err := store0.Update(ctx, "INBOX", deliveredID, true, true, []string{"Important"}); err != nil {
+		_ = store0.Close()
+		t.Fatal(err)
+	}
+	_ = store0.Close()
+	if n := polled(p.tick); n != 1 {
+		t.Fatalf("after mutation to 1 of %d mailboxes: %d polled, want 1", numUsers, n)
+	}
+
+	// TriggerUnreadSweep clears quiet state and polls every mailbox.
+	if n := polled(p.TriggerUnreadSweep); n != numUsers {
+		t.Fatalf("unread sweep: %d polled, want %d", n, numUsers)
 	}
 }
 

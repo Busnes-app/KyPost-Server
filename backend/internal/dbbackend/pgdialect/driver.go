@@ -364,7 +364,7 @@ func (c *conn) lock(ctx context.Context) error {
 		return nil
 	}
 	keys, _ := ctx.Value(writeKeysKey{}).([]WriteKey)
-	if len(keys) == 0 {
+	if !scoped(ctx) {
 		if _, err := c.inner.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", []driver.NamedValue{{Ordinal: 1, Value: c.lockKey}}); err != nil {
 			return err
 		}
@@ -410,7 +410,7 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 // beginTx begins a transaction; slot is false for a statement's own (autoWrap), which holds
 // its connection no longer than a statement does.
 func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions, slot bool) (driver.Tx, error) {
-	if keys, _ := ctx.Value(writeKeysKey{}).([]WriteKey); len(keys) != 0 &&
+	if scoped(ctx) &&
 		!c.readOnly && !opts.ReadOnly && !c.rowWrites &&
 		sql.IsolationLevel(opts.Isolation) != sql.LevelDefault && sql.IsolationLevel(opts.Isolation) != sql.LevelReadCommitted {
 		return nil, errors.New("scoped writes require READ COMMITTED")

@@ -22,7 +22,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
@@ -771,6 +770,7 @@ func (p *Poller) tick() {
 	usersFailed := 0
 	quiet := 0
 	extras := p.activeExtraMailboxes()
+	pgStamps := p.loadQuietStamps(p.lifetimeCtx())
 
 	for _, u := range all {
 		if !u.Active {
@@ -786,7 +786,7 @@ func (p *Poller) tick() {
 			modTime = fi.ModTime()
 		}
 		for _, mailboxID := range append([]string{""}, extras[u.ID]...) {
-			if p.skipQuiet(quietKey(u.ID, mailboxID)) {
+			if p.skipQuiet(quietKey(u.ID, mailboxID), pgStamps) {
 				quiet++
 				continue
 			}
@@ -899,10 +899,10 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 
 	// Before the fetch: mail landing after it changes the stamp.
 	var quiet quietMailbox
-	if a.Owner.Mailbox != "" && !dbbackend.Postgres() {
+	if a.Owner.Mailbox != "" {
 		db := filepath.Join(a.Dir(p.stateDir), "mailbox", "mailbox.db")
-		if stamp, ok := stampMailbox(db); ok {
-			quiet = quietMailbox{db: db, stamp: stamp, at: time.Now()}
+		if q, ok := stampQuiet(ctx, db); ok {
+			quiet = q
 		}
 	}
 	checkpoint, messages, nextCheckpoint, err := p.fetchUnread(ctx, uc)
