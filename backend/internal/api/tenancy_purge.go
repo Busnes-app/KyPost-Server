@@ -600,34 +600,78 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 }
 
 // eraseMember applies a signed user.erased (multi-tenant only): one member's own Delete
-// everything (K "Delete everything"). Their purge is recorded first, so a failure after it
-// still purges; then the event applies as a removal, which revokes their credentials now.
-// A fence refusal is not a failure: the purge does not depend on the revision.
+// everything (K "Delete everything"). The replay ledger is checked before recording the
+// purge (and rechecked under the exclusive org fence) so exact replays return
+// already_applied without calling beginPurge again and conflicting event IDs return 422.
+// Otherwise the purge is recorded first, so a failure after it still purges; then the
+// event applies as a removal, which revokes their credentials now. A revision-fence
+// conflict is not a failure: the purge does not depend on the revision, and the event ID
+// is still recorded so later replays hit the ledger.
 func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer string, event syncauth.Event, u sso.DirectoryUser, body []byte, org string) {
-	if err := s.beginPurge(r.Context(), tenancy.PurgeScope{Org: org, Subject: u.ID}, time.Now()); err != nil {
+	digest := sso.EventDigest(event.Type, body)
+	checkReplay := func() bool {
+		seen, err := s.ssoLifecycle.DirectoryEventSeen(issuer, event.ID, digest)
+		if errors.Is(err, sso.ErrDirectoryConflict) {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return true
+		}
+		if err != nil {
+			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
+			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			return true
+		}
+		if seen {
+			writeJSON(w, http.StatusOK, map[string]any{"status": sso.DirectoryAlreadyApplied, "eventId": event.ID, "version": u.Meta.Version})
+			return true
+		}
+		return false
+	}
+	if checkReplay() {
+		return
+	}
+	run := func(ctx context.Context) error {
+		if checkReplay() {
+			return nil
+		}
+		if err := s.beginPurgeHeld(ctx, tenancy.PurgeScope{Org: org, Subject: u.ID}, time.Now()); err != nil {
+			s.logger.Error("member erasure not recorded; the sender retries", "event_id", event.ID)
+			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			return nil
+		}
+		removal := event
+		removal.Type = "user.deleted"
+		status, err := s.ssoLifecycle.ApplyDirectoryUser(issuer, removal, u, digest, func() (bool, error) {
+			return s.applyDirectoryUserContext(ctx, issuer, u)
+		})
+		var refusal *syncRefusal
+		switch {
+		case errors.Is(err, sso.ErrDirectoryConflict):
+			if err := s.ssoLifecycle.RecordDirectoryEvent(issuer, event, digest); err != nil {
+				if errors.Is(err, sso.ErrDirectoryConflict) {
+					http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+					return nil
+				}
+				s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
+				http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+				return nil
+			}
+			status = "erased"
+		case errors.As(err, &refusal):
+			http.Error(w, refusal.Error(), refusal.status)
+			return nil
+		case err != nil:
+			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
+			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			return nil
+		}
+		s.logger.Info("member erasure recorded", "event_id", event.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version})
+		return nil
+	}
+	if err := s.withAccountOrgFence(r.Context(), org, false, run); err != nil {
 		s.logger.Error("member erasure not recorded; the sender retries", "event_id", event.ID)
 		http.Error(w, "directory event was not applied", http.StatusInternalServerError)
-		return
 	}
-	removal := event
-	removal.Type = "user.deleted"
-	status, err := s.ssoLifecycle.ApplyDirectoryUser(issuer, removal, u, sso.EventDigest(event.Type, body), func() (bool, error) {
-		return s.applyDirectoryUserContext(r.Context(), issuer, u)
-	})
-	var refusal *syncRefusal
-	switch {
-	case errors.Is(err, sso.ErrDirectoryConflict):
-		status = "erased"
-	case errors.As(err, &refusal):
-		http.Error(w, refusal.Error(), refusal.status)
-		return
-	case err != nil:
-		s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-		http.Error(w, "directory event was not applied", http.StatusInternalServerError)
-		return
-	}
-	s.logger.Info("member erasure recorded", "event_id", event.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version})
 }
 
 func snapshotContains(prior, next tenancy.PurgeSnapshot) bool {

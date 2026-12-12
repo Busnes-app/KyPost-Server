@@ -32,9 +32,10 @@ import (
 //   - KyDrive guest links (docs/KYDRIVE.md "Guest links"): a step-up within the
 //     last 10 minutes before a send that makes links for people outside the
 //     organisation.
-//   - Device pairing, within securityPageStepUpWindow: pairing lives on the
-//     Security page, which the user has just unlocked with this same proof, so
-//     asking for the password again proves nothing new.
+//   - Device pairing (minting and pending-device approval), within
+//     securityPageStepUpWindow: pairing lives on the Security page, which the
+//     user has just unlocked with this same proof, so asking for the password
+//     again proves nothing new.
 // Everything else still re-verifies for itself; do not let another gate lean
 // on this timestamp without the same reasoning.
 

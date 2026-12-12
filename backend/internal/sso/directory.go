@@ -256,6 +256,55 @@ func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subjec
 	return status, err
 }
 
+// DirectoryEventSeen reports whether eventID is already recorded in the
+// directory replay ledger for issuer and digest. A reused eventID with a
+// different issuer or digest returns ErrDirectoryConflict.
+func (s *LifecycleStore) DirectoryEventSeen(issuer, eventID, digest string) (bool, error) {
+	var seen bool
+	err := s.authority().View(context.Background(), func(r authorityReader) error {
+		f, err := r.Lifecycle()
+		if err != nil {
+			return err
+		}
+		e, ok := f.Events[eventID]
+		if !ok || e.ExpiresAt < time.Now().Unix() {
+			return nil
+		}
+		if e.Issuer != issuer || e.Digest != digest {
+			return ErrDirectoryConflict
+		}
+		seen = true
+		return nil
+	})
+	return seen, err
+}
+
+// RecordDirectoryEvent records ev.ID in the directory replay ledger without
+// changing the subject's revision fence. Used by user.erased when the purge
+// succeeded after a revision-fence conflict so exact replays hit the ledger.
+func (s *LifecycleStore) RecordDirectoryEvent(issuer string, ev syncauth.Event, digest string) error {
+	return s.update(func(w authorityWriter) error {
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		now := time.Now().Unix()
+		for id, e := range f.Events {
+			if e.ExpiresAt < now {
+				delete(f.Events, id)
+			}
+		}
+		if seen, ok := f.Events[ev.ID]; ok {
+			if seen.Issuer != issuer || seen.Digest != digest {
+				return ErrDirectoryConflict
+			}
+			return nil
+		}
+		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
+		return w.PutLifecycle(f)
+	})
+}
+
 // syncNativeDirectory runs in the event's Update before the revision is
 // recorded: a demotion clears legacyMixedUse, and every ledger address is set
 // to its desired state with a generation bump (writeNative), its route

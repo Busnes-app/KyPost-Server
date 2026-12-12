@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"strings"
@@ -347,6 +349,30 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 	ac, ok := authFromContext(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	// Approving persists a device credential that outlives the session, so a
+	// plain or stale session may not approve one. Empty body, {} and
+	// {"pageStepUp":true} check the Security page's own step-up; explicit
+	// {"pageStepUp":false}, authSecret or X-Kypost-Step-Up falls through to
+	// confirmActor so a user whose page step-up lapsed while scanning can
+	// re-confirm without losing the pending entry.
+	var cred struct {
+		AuthSecret string `json:"authSecret"`
+		PageStepUp *bool  `json:"pageStepUp"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&cred); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	usePageStepUp := cred.PageStepUp != nil && *cred.PageStepUp ||
+		(cred.PageStepUp == nil && cred.AuthSecret == "" && r.Header.Get(stepUpHeader) == "")
+	if usePageStepUp {
+		if !s.stepUpFresh(r, securityPageStepUpWindow) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "step_up_required"})
+			return
+		}
+	} else if !s.confirmActor(w, r, ac.UserID, cred.AuthSecret) {
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("deviceId"))

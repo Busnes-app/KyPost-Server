@@ -559,6 +559,7 @@ func TestApprovalCannotOutliveARevocationOnAnotherReplica(t *testing.T) {
 	a.nativeApproveBeforePersist = func() { close(checked); <-proceed }
 	approved := make(chan int, 1)
 	go func() {
+		stampSessionStepUp(a, u.ID, time.Now())
 		req := httptest.NewRequest(http.MethodPost, "/api/notifications/native/pending/"+reg.DeviceID+"/approve", nil)
 		authRequestAs(a, req, u.ID)
 		rec := httptest.NewRecorder()

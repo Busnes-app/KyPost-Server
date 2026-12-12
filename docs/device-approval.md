@@ -163,7 +163,11 @@ These are the endpoints the KyPost web page uses, and the KyPost Demo helper use
 them the same way. All of them need a signed-in session: the `kypost_session` cookie from
 `POST /api/auth/login`, and for POST the `X-CSRF-Token` header from
 `GET /api/auth/csrf`. They act only on the signed-in user's own pending devices.
-No step-up is needed, because minting the pairing code already required one.
+Approving persists a device credential that outlives the session, so it also requires a
+fresh step-up (matching `POST /api/notifications/pairing`): a Security-page step-up within
+5 minutes (`POST /api/auth/step-up`), or an explicit account credential (`authSecret`) /
+action-bound KySignOn confirmation (`X-Kypost-Step-Up`). Listing and denying need only the
+signed-in session (and CSRF token for deny).
 
 ### List
 
@@ -195,7 +199,7 @@ and the timestamps, so render them as text, never as HTML.
 
 ### Approve
 
-`POST /api/notifications/native/pending/{deviceId}/approve` (empty body) → 200
+`POST /api/notifications/native/pending/{deviceId}/approve` (empty body, `{"pageStepUp":true}`, or `{"pageStepUp":false,"authSecret":"…"}` / `X-Kypost-Step-Up`) → 200
 `{"ok":true,"deviceId":"<id the device is stored under>","devices":<count>}`
 
 | Code | Meaning |
@@ -203,7 +207,7 @@ and the timestamps, so render them as text, never as HTML.
 | 404 | No such pending device for this user: unknown, expired, already decided, or **another user's**. All of these give the same answer. |
 | 409 | Device id taken by another account, or the account is at the paired-device limit. The pending entry is deleted. |
 | 410 | The account's credentials were revoked, or it was deactivated, after the device registered. The pending entry is deleted. |
-| 401 / 403 | No session, or a missing or wrong CSRF token |
+| 401 / 403 | No session, missing or wrong CSRF token, stale/absent step-up (`403 {"error":"step_up_required"}` or `sso_step_up_required`), or wrong confirmation credential |
 
 ### Deny
 
@@ -215,10 +219,13 @@ The pending device is deleted at once, and its next status poll gets 410. 404 as
 While a pairing code is open, and for 5 minutes after one was shown, Security → Devices →
 "Pair a new device" polls the list every 3 s. It shows each request as
 "*deviceName* wants to pair", with OS, app version, request IP and approval code,
-and **Approve** / **Deny** buttons.
+and **Approve** / **Deny** buttons. If the Security page's 5-minute step-up has expired
+before Approve is clicked, the panel prompts for the account password (or KySignOn
+confirmation) without dropping the pending entry from the list.
 
 ## KyPost Demo helper
 
 The demo's helper signs in as a demo persona with `POST /api/auth/login`, fetches
-`GET /api/auth/csrf`, then calls list and approve as above. The KyPost server has
+`GET /api/auth/csrf`, confirms with `POST /api/auth/step-up` (or passes `authSecret` on
+approve), then calls list and approve as above. The KyPost server has
 no demo-specific code, and its approval cannot be turned off.

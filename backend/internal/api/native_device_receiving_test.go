@@ -50,8 +50,8 @@ func qualifyNativeDeviceReceiving(t *testing.T, s *Server, userID string, sessio
 	if register.Code != 202 || json.Unmarshal(register.Body.Bytes(), &device) != nil || device.ID != "native-roundtrip-device" || device.Secret == "" {
 		t.Fatal("native registration failed", register.Code)
 	}
-	// A web-minted code leaves the device pending until the session approves it.
-	if approve := sessionRequest("POST", "/api/notifications/native/pending/"+device.ID+"/approve", nil); approve.Code != 200 {
+	// A web-minted code leaves the device pending until the stepped-up session approves it.
+	if approve := sessionRequest("POST", "/api/notifications/native/pending/"+device.ID+"/approve", []byte(pairingStepUpBody(t, s, userID))); approve.Code != 200 {
 		t.Fatal("native device approval failed", approve.Code, approve.Body.String())
 	}
 	unauthorized := httptest.NewRecorder()

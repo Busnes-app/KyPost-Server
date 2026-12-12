@@ -163,3 +163,78 @@ func TestMemberErasureRefusals(t *testing.T) {
 		t.Fatal("single-tenant user.erased changed the account", err)
 	}
 }
+
+// H-19 (Part B): replaying user.erased with the same event_id must hit the
+// directory replay ledger before calling beginPurge, never re-inserting an
+// org_purges row; reusing an event_id with a different body must return 422
+// without calling beginPurge.
+func TestMemberErasureReplayDoesNotCallBeginPurgeTwice(t *testing.T) {
+	px := newPurgeFixture(t)
+	ctx := context.Background()
+	srv := px.srv
+
+	purgeRows := func(org, subject string) int {
+		t.Helper()
+		var n int
+		if err := px.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM org_purges WHERE org_id = ? AND subject = ?`, org, subject).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// First delivery applies and records one purge row.
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase", 2, orgUser("member-a2", orgA, false))); got != "applied" {
+		t.Fatalf("first user.erased: status %q, want applied", got)
+	}
+	if n := purgeRows(orgA, "member-a2"); n != 1 {
+		t.Fatalf("org_purges rows after first erase = %d, want 1", n)
+	}
+
+	// Clear org_purges to detect whether a replay invokes beginPurge again.
+	if _, err := px.db.ExecContext(ctx, `DELETE FROM org_purge_members WHERE org_id = ? AND subject = ?`, orgA, "member-a2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := px.db.ExecContext(ctx, `DELETE FROM org_purges WHERE org_id = ? AND subject = ?`, orgA, "member-a2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact replay must return already_applied and must NOT re-insert into org_purges.
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase", 2, orgUser("member-a2", orgA, false))); got != "already_applied" {
+		t.Fatalf("replayed user.erased: status %q, want already_applied", got)
+	}
+	if n := purgeRows(orgA, "member-a2"); n != 0 {
+		t.Fatalf("replayed user.erased called beginPurge again and inserted %d org_purges row(s)", n)
+	}
+
+	// Reusing the same event_id with a different body must return 422 and must NOT call beginPurge.
+	if w := postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase", 3, orgUser("member-a2", orgA, false)); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("conflicting event_id user.erased: status %d %s, want 422", w.Code, w.Body.String())
+	}
+	if n := purgeRows(orgA, "member-a2"); n != 0 {
+		t.Fatalf("conflicting event_id user.erased called beginPurge and inserted %d row(s)", n)
+	}
+
+	// A user.erased arriving at the same revision as a prior user.deleted still
+	// purges once (status=erased), and replaying THAT event_id does not call beginPurge twice.
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.deleted", "ev-h19-del", 3, orgUser("member-a", orgA, false))); got != "applied" {
+		t.Fatalf("prior user.deleted: status %q, want applied", got)
+	}
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase-after-del", 3, orgUser("member-a", orgA, false))); got != "erased" {
+		t.Fatalf("user.erased after user.deleted at same rev: status %q, want erased", got)
+	}
+	if n := purgeRows(orgA, "member-a"); n != 1 {
+		t.Fatalf("org_purges rows after erase-after-delete = %d, want 1", n)
+	}
+	if _, err := px.db.ExecContext(ctx, `DELETE FROM org_purge_members WHERE org_id = ? AND subject = ?`, orgA, "member-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := px.db.ExecContext(ctx, `DELETE FROM org_purges WHERE org_id = ? AND subject = ?`, orgA, "member-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase-after-del", 3, orgUser("member-a", orgA, false))); got != "already_applied" {
+		t.Fatalf("replayed erase-after-delete: status %q, want already_applied", got)
+	}
+	if n := purgeRows(orgA, "member-a"); n != 0 {
+		t.Fatalf("replayed erase-after-delete called beginPurge again and inserted %d row(s)", n)
+	}
+}
