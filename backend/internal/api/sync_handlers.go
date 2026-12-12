@@ -174,13 +174,16 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 	writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version})
 }
 
-// verifySyncEvent checks the syncauth signature against the pairing secret,
-// then the SSO client secret, so KySignOn can be paired with either, and
-// returns the settings the event is applied under. The pairing secret is in
-// memory and tried first, on its own, so an unauthenticated flood costs one
-// HMAC and never a settings-file read. A key shorter than syncauth allows is
-// skipped, never tried. The reason for a refusal goes to the log, where the
-// operator pairing the two can read it.
+// verifySyncEvent checks the syncauth signature against the pairing secret and
+// returns the settings the event is applied under. Multi-tenant cells accept
+// only the dedicated pairing secret; single-tenant installs keep the SSO
+// client-secret fallback so self-hosted setups (including KyQuickStart, which
+// signs webhooks with client-kypost.secret while pairing.key is generated
+// locally) keep working unchanged. The pairing secret is in memory and tried
+// first, on its own, so an unauthenticated flood costs one HMAC and never a
+// settings-file read. A key shorter than syncauth allows is skipped, never
+// tried. The reason for a refusal goes to the log, where the operator pairing
+// the two can read it.
 func (s *Server) verifySyncEvent(r *http.Request, body []byte) (syncauth.Event, sso.SSOSettings, bool) {
 	h := syncauth.FromRequest(r)
 	verify := func(key string) (syncauth.Event, error) {
@@ -195,7 +198,9 @@ func (s *Server) verifySyncEvent(r *http.Request, body []byte) (syncauth.Event, 
 	}
 	// Only a well-formed signature under some other key is worth a second
 	// try; a request with no signature is refused without any disk read.
-	if errors.Is(err, syncauth.ErrBadSignature) || len(s.pairingSecret) < syncauth.MinKeyBytes {
+	// Multi-tenant cells always provision a dedicated PAIRING_SECRET and
+	// never fall back to the OIDC client secret.
+	if !s.multiTenant() && (errors.Is(err, syncauth.ErrBadSignature) || len(s.pairingSecret) < syncauth.MinKeyBytes) {
 		settings := s.ssoStore.Load()
 		if ev, err = verify(settings.ClientSecret); err == nil {
 			return ev, settings, true

@@ -184,8 +184,16 @@ export async function listPendingDevices(): Promise<PendingDevice[]> {
   return result.pending ?? [];
 }
 
-export function decidePendingDevice(deviceId: string, decision: "approve" | "deny"): Promise<unknown> {
-  return postJSON(`/api/notifications/native/pending/${encodeURIComponent(deviceId)}/${decision}`, {});
+export function decidePendingDevice(
+  deviceId: string,
+  decision: "approve" | "deny",
+  confirm?: DeviceConfirm
+): Promise<unknown> {
+  const path = `/api/notifications/native/pending/${encodeURIComponent(deviceId)}/${decision}`;
+  if (decision === "approve" && confirm) {
+    return confirmed(confirm, { pageStepUp: false }, (b, h) => postJSON(path, b, h));
+  }
+  return postJSON(path, decision === "approve" ? { pageStepUp: true } : {});
 }
 
 export function setPushApproval(confirm: DeviceConfirm, enabled: boolean): Promise<unknown> {

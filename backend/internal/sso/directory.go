@@ -148,6 +148,9 @@ type directoryEvent struct {
 	Issuer    string `json:"issuer"`
 	Digest    string `json:"digest"`
 	ExpiresAt int64  `json:"expiresAt"`
+	// Pending marks an erasure reserved before its purge ran. It keeps the
+	// event ID for this issuer and digest only; the retry resumes it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // ErrDirectoryConflict refuses an event the fence cannot order: a revision
@@ -188,8 +191,19 @@ func (s *LifecycleStore) ApplyDirectoryUser(issuer string, ev syncauth.Event, re
 }
 
 func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
+	ctx, release, err := s.LockDirectoryContext(context.Background())
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return s.applyDirectoryHeld(ctx, issuer, ev, subject, revision, digest, active, resource, apply)
+}
+
+// applyDirectoryHeld runs applyDirectory's authority update while the caller
+// already holds LockDirectoryContext(ctx).
+func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
 	status := DirectoryAlreadyApplied
-	err := s.update(func(w authorityWriter) error {
+	err := s.authority().Update(ctx, func(w authorityWriter) error {
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err
@@ -211,7 +225,9 @@ func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subjec
 			if seen.Issuer != issuer || seen.Digest != digest {
 				return ErrDirectoryConflict
 			}
-			return nil
+			if !seen.Pending {
+				return nil
+			}
 		}
 		prior := f.Directory[key]
 		// A release wrote this row inactive from signed evidence; the
@@ -253,6 +269,141 @@ func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subjec
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
 		return w.PutLifecycle(f)
 	})
+	return status, err
+}
+
+// DirectoryEventSeen reports whether eventID is already recorded in the
+// directory replay ledger for issuer and digest. A reused eventID with a
+// different issuer or digest returns ErrDirectoryConflict.
+func (s *LifecycleStore) DirectoryEventSeen(ctx context.Context, issuer, eventID, digest string) (bool, error) {
+	return s.directoryEventSeen(ctx, issuer, eventID, digest)
+}
+
+func (s *LifecycleStore) directoryEventSeen(ctx context.Context, issuer, eventID, digest string) (bool, error) {
+	var seen bool
+	err := s.authority().View(ctx, func(r authorityReader) error {
+		f, err := r.Lifecycle()
+		if err != nil {
+			return err
+		}
+		e, ok := f.Events[eventID]
+		if !ok || e.ExpiresAt < time.Now().Unix() {
+			return nil
+		}
+		if e.Issuer != issuer || e.Digest != digest {
+			return ErrDirectoryConflict
+		}
+		seen = !e.Pending
+		return nil
+	})
+	return seen, err
+}
+
+// recordDirectoryEventHeld records ev.ID in the directory replay ledger without
+// changing the subject's revision fence while the caller holds LockDirectoryContext.
+func (s *LifecycleStore) recordDirectoryEventHeld(ctx context.Context, issuer string, ev syncauth.Event, digest string) error {
+	return s.authority().Update(ctx, func(w authorityWriter) error {
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		now := time.Now().Unix()
+		for id, e := range f.Events {
+			if e.ExpiresAt < now {
+				delete(f.Events, id)
+			}
+		}
+		if seen, ok := f.Events[ev.ID]; ok {
+			if seen.Issuer != issuer || seen.Digest != digest {
+				return ErrDirectoryConflict
+			}
+			if !seen.Pending {
+				return nil
+			}
+		}
+		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
+		return w.PutLifecycle(f)
+	})
+}
+
+// reserveDirectoryEventHeld commits ev.ID as pending for issuer and digest before
+// the purge runs, so no other replica can start a purge under the same ID. It
+// reports whether the event is already applied; a pending match resumes.
+func (s *LifecycleStore) reserveDirectoryEventHeld(ctx context.Context, issuer string, ev syncauth.Event, digest string) (bool, error) {
+	var applied bool
+	err := s.authority().Update(ctx, func(w authorityWriter) error {
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		now := time.Now().Unix()
+		for id, e := range f.Events {
+			if e.ExpiresAt < now {
+				delete(f.Events, id)
+			}
+		}
+		if seen, ok := f.Events[ev.ID]; ok {
+			if seen.Issuer != issuer || seen.Digest != digest {
+				return ErrDirectoryConflict
+			}
+			applied = !seen.Pending
+			return nil
+		}
+		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix(), Pending: true}
+		return w.PutLifecycle(f)
+	})
+	return applied, err
+}
+
+// ApplyDirectoryErasure applies a signed user.erased under the global directory
+// fence (vol.FenceSSOLifecycle). It first commits ev.ID as pending in the replay
+// ledger, then runs beforeApply (which records the purge), then applies the
+// removal and marks ev.ID applied. The reservation is its own commit, so a crash
+// after the purge leaves the ID held: the identical retry resumes, and a
+// conflicting delivery (other digest, so other org or body) returns
+// ErrDirectoryConflict without invoking beforeApply, on any replica. A revision-fence conflict is not a failure for erasure: ev.ID is
+// still recorded under the same fence and the returned status is "erased".
+func (s *LifecycleStore) ApplyDirectoryErasure(
+	ctx context.Context,
+	issuer string,
+	ev syncauth.Event,
+	resource DirectoryUser,
+	digest string,
+	beforeApply func(context.Context) error,
+	apply func(context.Context) (bool, error),
+) (string, error) {
+	removal := ev
+	removal.Type = "user.deleted"
+	revision, err := resource.Revision(removal.Type)
+	if err != nil {
+		return "", err
+	}
+	ctx, release, err := s.LockDirectoryContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	applied, err := s.reserveDirectoryEventHeld(ctx, issuer, ev, digest)
+	if err != nil {
+		return "", err
+	}
+	if applied {
+		return DirectoryAlreadyApplied, nil
+	}
+	if beforeApply != nil {
+		if err := beforeApply(ctx); err != nil {
+			return "", err
+		}
+	}
+	status, err := s.applyDirectoryHeld(ctx, issuer, removal, resource.ID, revision, digest, *resource.Active, &resource, func() (bool, error) {
+		return apply(ctx)
+	})
+	if errors.Is(err, ErrDirectoryConflict) {
+		if err := s.recordDirectoryEventHeld(ctx, issuer, ev, digest); err != nil {
+			return "", err
+		}
+		return "erased", nil
+	}
 	return status, err
 }
 

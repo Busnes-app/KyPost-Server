@@ -80,6 +80,9 @@ func pairingStatus(srv *Server, deviceID, secret string) *httptest.ResponseRecor
 
 func decide(t *testing.T, srv *Server, userID, deviceID, decision string) *httptest.ResponseRecorder {
 	t.Helper()
+	if decision == "approve" {
+		stampSessionStepUp(srv, userID, time.Now())
+	}
 	return deviceGrantCall(t, srv, userID, http.MethodPost, "/api/notifications/native/pending/"+deviceID+"/"+decision, "")
 }
 
@@ -512,4 +515,140 @@ func TestApproveReturnsUnavailableWhenFinalPendingUpdateFails(t *testing.T) {
 			t.Fatalf("existing paired device pull after denying another = %d, want 200", got.Code)
 		}
 	})
+}
+
+func stampSessionStepUp(srv *Server, userID string, at time.Time) {
+	token := "session-token-" + userID
+	if srv.shared != nil {
+		ctx := context.Background()
+		sess, ok, _ := srv.lookupSession(ctx, token)
+		if !ok {
+			sess = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: "csrf-token-" + userID}
+		}
+		sess.SteppedUpAt = at
+		_ = srv.dropSession(ctx, token)
+		_ = srv.putSharedSession(ctx, token, sess)
+		return
+	}
+	srv.sessMu.Lock()
+	sess := srv.sessions[token]
+	if sess.UserID == "" {
+		sess = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: "csrf-token-" + userID}
+	}
+	sess.SteppedUpAt = at
+	srv.sessions[token] = sess
+	srv.sessMu.Unlock()
+}
+
+// H-17: approving a pending native device grants a permanent device credential,
+// so a plain or stale session must be refused with 403 step_up_required, while
+// a fresh Security page step-up or explicit actor confirmation succeeds.
+func TestApprovePendingDeviceRequiresFreshStepUp(t *testing.T) {
+	srv, u := newPendingServer(t)
+	_, reg := webPairAndRegister(t, srv, u.ID, "phone-h17")
+
+	// A plain session (no SteppedUpAt) is refused on empty body, {} and {"pageStepUp":true}.
+	for name, body := range map[string]string{
+		"empty body": "",
+		"empty json": `{}`,
+		"pageStepUp": `{"pageStepUp":true}`,
+	} {
+		rec := deviceGrantCall(t, srv, u.ID, http.MethodPost, "/api/notifications/native/pending/"+reg.DeviceID+"/approve", body)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"step_up_required"`) {
+			t.Fatalf("%s without step-up: status %d body %s, want 403 step_up_required", name, rec.Code, rec.Body.String())
+		}
+	}
+	if got := deviceCall(srv, "/api/notifications/native/pull", reg.DeviceID, reg.DeviceSecret); got.Code != http.StatusUnauthorized {
+		t.Fatalf("device gained access after refused approve: %d", got.Code)
+	}
+
+	// A stale Security page step-up is also refused without consuming a lockout strike.
+	stampSessionStepUp(srv, u.ID, time.Now().Add(-securityPageStepUpWindow-time.Second))
+	rec := deviceGrantCall(t, srv, u.ID, http.MethodPost, "/api/notifications/native/pending/"+reg.DeviceID+"/approve", `{"pageStepUp":true}`)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"step_up_required"`) {
+		t.Fatalf("stale step-up: status %d body %s, want 403 step_up_required", rec.Code, rec.Body.String())
+	}
+
+	// Explicit wrong credential is refused and leaves the pending device intact.
+	rec = deviceGrantCall(t, srv, u.ID, http.MethodPost, "/api/notifications/native/pending/"+reg.DeviceID+"/approve", `{"pageStepUp":false,"authSecret":"wrong"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("wrong credential: status %d body %s, want 403", rec.Code, rec.Body.String())
+	}
+	if ids := pendingIDs(t, srv, u.ID); len(ids) != 1 || ids[0] != reg.DeviceID {
+		t.Fatalf("pending entry dropped after wrong credential: %v", ids)
+	}
+
+	// A fresh Security page step-up approves the device.
+	stampSessionStepUp(srv, u.ID, time.Now())
+	rec = deviceGrantCall(t, srv, u.ID, http.MethodPost, "/api/notifications/native/pending/"+reg.DeviceID+"/approve", `{"pageStepUp":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fresh step-up approve: status %d body %s, want 200", rec.Code, rec.Body.String())
+	}
+	if got := deviceCall(srv, "/api/notifications/native/pull", reg.DeviceID, reg.DeviceSecret); got.Code != http.StatusOK {
+		t.Fatalf("approved device pull: %d %s", got.Code, got.Body.String())
+	}
+
+	// With stale page step-up, explicit account credential (pageStepUp:false + authSecret) approves.
+	_, reg2 := webPairAndRegister(t, srv, u.ID, "phone-h17-cred")
+	stampSessionStepUp(srv, u.ID, time.Time{})
+	rec = deviceGrantCall(t, srv, u.ID, http.MethodPost, "/api/notifications/native/pending/"+reg2.DeviceID+"/approve", pairingStepUpBody(t, srv, u.ID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("explicit credential approve: status %d body %s, want 200", rec.Code, rec.Body.String())
+	}
+
+	// With stale page step-up on a KySignOn session, {"pageStepUp":false} mints an
+	// action-bound sso_step_up_required challenge, and replaying with a verified
+	// X-Kypost-Step-Up header approves the device.
+	_, regSSO := webPairAndRegister(t, srv, u.ID, "phone-h17-sso")
+	ssoToken := "session-token-sso-" + u.ID
+	srv.sessMu.Lock()
+	srv.sessions[ssoToken] = Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "sso-csrf", SSOKySignOn: true}
+	srv.sessMu.Unlock()
+	ssoApprove := func(body, grant string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/notifications/native/pending/"+regSSO.DeviceID+"/approve", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: "kypost_session", Value: ssoToken})
+		req.Header.Set("X-CSRF-Token", "sso-csrf")
+		if grant != "" {
+			req.Header.Set(stepUpHeader, grant)
+		}
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, req)
+		return w
+	}
+	// Plain SSO session without step-up gets 403 step_up_required on pageStepUp.
+	if w := ssoApprove(`{"pageStepUp":true}`, ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"step_up_required"`) {
+		t.Fatalf("SSO pageStepUp without step-up: status %d body %s, want 403 step_up_required", w.Code, w.Body.String())
+	}
+	// Explicit {"pageStepUp":false} starts an action-bound SSO step-up challenge.
+	wChallenge := ssoApprove(`{"pageStepUp":false}`, "")
+	var challengeResp struct {
+		Error     string `json:"error"`
+		Challenge string `json:"challenge"`
+	}
+	if wChallenge.Code != http.StatusForbidden || json.Unmarshal(wChallenge.Body.Bytes(), &challengeResp) != nil || challengeResp.Error != "sso_step_up_required" || challengeResp.Challenge == "" {
+		t.Fatalf("SSO explicit approve: status %d body %s, want 403 sso_step_up_required", wChallenge.Code, wChallenge.Body.String())
+	}
+	// Mark challenge verified and replay the identical request with X-Kypost-Step-Up.
+	srv.editStepUp(challengeResp.Challenge, func(c *ssoStepUp, found bool) (rowEdit, bool) {
+		if !found {
+			return rowKeep, false
+		}
+		c.Verified = true
+		return rowWrite, true
+	})
+	if w := ssoApprove(`{"pageStepUp":false}`, challengeResp.Challenge); w.Code != http.StatusOK {
+		t.Fatalf("SSO replay approve with verified grant: status %d body %s, want 200", w.Code, w.Body.String())
+	}
+	if got := deviceCall(srv, "/api/notifications/native/pull", regSSO.DeviceID, regSSO.DeviceSecret); got.Code != http.StatusOK {
+		t.Fatalf("SSO approved device pull: %d %s", got.Code, got.Body.String())
+	}
+
+	// Deny never requires step-up.
+	_, reg3 := webPairAndRegister(t, srv, u.ID, "phone-h17-deny")
+	stampSessionStepUp(srv, u.ID, time.Time{})
+	rec = deviceGrantCall(t, srv, u.ID, http.MethodPost, "/api/notifications/native/pending/"+reg3.DeviceID+"/deny", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deny without step-up: status %d body %s, want 200", rec.Code, rec.Body.String())
+	}
 }

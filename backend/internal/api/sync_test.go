@@ -507,3 +507,44 @@ func TestDirectoryRetainsVerifiedMailboxDesiredState(t *testing.T) {
 		t.Fatal("offboarding destroyed prepared mailbox", err)
 	}
 }
+
+// H-19 (Part A): multi-tenant cells always provision a dedicated PAIRING_SECRET
+// and must refuse directory events signed with the OIDC client secret without
+// even reading sso.json. Single-tenant installs keep the client-secret fallback
+// for self-hosted / KyQuickStart compatibility.
+func TestMultiTenantSyncRefusesOIDCClientSecret(t *testing.T) {
+	srv, _, _ := multiSSOServer(t)
+	srv.pairingSecret = testSyncKey
+	const oidcSecret = "distinct-oidc-client-secret-32-bytes!!"
+	settings := srv.ssoStore.Load()
+	settings.ClientSecret = oidcSecret
+	if err := srv.ssoStore.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+
+	baseLoads := srv.ssoStore.Loads()
+	rec := postDirectory(t, srv, oidcSecret, "user.created", "ev-h19-oidc", 1, orgUser("h19-oidc-sub", orgA, true))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("multi-tenant sync signed with OIDC client secret: status %d body %s, want 401", rec.Code, rec.Body.String())
+	}
+	if loads := srv.ssoStore.Loads() - baseLoads; loads != 0 {
+		t.Fatalf("multi-tenant bad sync signature read sso.json %d times, want 0", loads)
+	}
+	if _, err := srv.users.GetBySSOSub("h19-oidc-sub"); err == nil {
+		t.Fatal("event signed with OIDC client secret provisioned an account")
+	}
+
+	// The dedicated pairing secret still succeeds.
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-h19-pair", 1, orgUser("h19-pair-sub", orgA, true))); got != "applied" {
+		t.Fatalf("pairing secret sync: status %q, want applied", got)
+	}
+
+	// Single-tenant preserves OIDC client-secret fallback (KyQuickStart self-hosted).
+	single := newDirectoryTestServer(t)
+	if err := single.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: "https://idp.example", ClientID: "kypost", ClientSecret: oidcSecret}); err != nil {
+		t.Fatal(err)
+	}
+	if got := directoryStatus(t, postDirectory(t, single, oidcSecret, "user.created", "ev-h19-single-oidc", 1, scimUser("h19-single", "h19_single", true))); got != "applied" {
+		t.Fatalf("single-tenant client-secret fallback: status %q, want applied", got)
+	}
+}
