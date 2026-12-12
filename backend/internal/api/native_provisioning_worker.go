@@ -245,6 +245,7 @@ func (s *Server) reconcileNativeAdminHeld(ctx context.Context, issuer, subject s
 type repairBackoffEntry struct {
 	revision  int64
 	digest    string
+	domainGen int64
 	attempts  int
 	nextRetry time.Time
 }
@@ -260,22 +261,26 @@ func shouldBackoffRepair(err error) bool {
 	return errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, tenancy.ErrNotServed)
 }
 
-func (s *Server) clearRepairBackoff() {
-	s.repairBackoff.Range(func(k, _ any) bool {
-		s.repairBackoff.Delete(k)
-		return true
-	})
+func (s *Server) repairDomainGeneration() (int64, error) {
+	if s.nativeDomains == nil {
+		return 0, nil
+	}
+	set, err := s.nativeDomains.ReadSet()
+	if err != nil {
+		return 0, err
+	}
+	return set.Generation, nil
 }
 
-func (s *Server) recordRepairBackoff(issuer, subject string, ver sso.DirectoryVersion) {
+func (s *Server) recordRepairBackoff(issuer, subject string, ver sso.DirectoryVersion, domainGen int64) {
 	key := repairBackoffKey(issuer, subject)
 	attempts := 1
 	if raw, ok := s.repairBackoff.Load(key); ok {
 		prev := raw.(repairBackoffEntry)
-		if prev.revision > ver.Revision {
+		if prev.revision > ver.Revision || (prev.revision == ver.Revision && prev.domainGen > domainGen) {
 			return
 		}
-		if prev.revision == ver.Revision && prev.digest == ver.Digest {
+		if prev.revision == ver.Revision && prev.digest == ver.Digest && prev.domainGen == domainGen {
 			attempts = prev.attempts + 1
 		}
 	}
@@ -283,6 +288,7 @@ func (s *Server) recordRepairBackoff(issuer, subject string, ver sso.DirectoryVe
 	s.repairBackoff.Store(key, repairBackoffEntry{
 		revision:  ver.Revision,
 		digest:    ver.Digest,
+		domainGen: domainGen,
 		attempts:  attempts,
 		nextRetry: repairNow().Add(delay),
 	})
@@ -290,9 +296,9 @@ func (s *Server) recordRepairBackoff(issuer, subject string, ver sso.DirectoryVe
 
 // repairPass reconciles every subject with unfinished work, repairWorkers at a time, so a
 // burst of directory events is drained in one pass instead of one subject at a time.
-// Permanently refused subjects back off per (revision, digest) so they do not hammer
-// the directory and domain fences every minute; a new directory revision or digest resets
-// the backoff immediately.
+// Permanently refused subjects back off per (revision, digest, domainGen) so they do not
+// hammer the directory and domain fences every minute; a new directory revision/digest or
+// durable domain configuration/verification on any replica resets the backoff immediately.
 func (s *Server) repairPass(ctx context.Context, issuer string) {
 	subjects, err := s.ssoLifecycle.NativeDirectoryRepairSubjects(ctx, issuer, s.users)
 	if err != nil {
@@ -324,19 +330,26 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 		}
 		return true
 	})
+	if len(subjects) == 0 {
+		return
+	}
+
+	// Snapshot durable domain generation before reconciling so a concurrent
+	// configure or verify on another replica is never bound to an older failure.
+	domainGen, domainErr := s.repairDomainGeneration()
 
 	skip := map[string]bool{}
 	if len(backedOff) > 0 {
 		versions, verr := s.ssoLifecycle.DirectoryVersions(ctx, issuer, backedOff)
 		for _, subject := range backedOff {
 			entry := backedEntries[subject]
-			if verr != nil {
-				// Transient version-read error: keep the active backoff window rather
+			if verr != nil || domainErr != nil {
+				// Transient read error: keep the active backoff window rather
 				// than hammering exclusive fences while the database is under load.
 				skip[subject] = true
 				continue
 			}
-			if v, ok := versions[subject]; ok && v.Revision == entry.revision && v.Digest == entry.digest {
+			if v, ok := versions[subject]; ok && v.Revision == entry.revision && v.Digest == entry.digest && domainGen == entry.domainGen {
 				skip[subject] = true
 			} else {
 				s.repairBackoff.Delete(repairBackoffKey(issuer, subject))
@@ -359,8 +372,8 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 			rctx, sink := withRepairVersionSink(ctx)
 			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil {
 				s.logger.Error("native mailbox repair pending", "error", err.Error())
-				if sink.ok && shouldBackoffRepair(err) {
-					s.recordRepairBackoff(issuer, subject, sink.ver)
+				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {
+					s.recordRepairBackoff(issuer, subject, sink.ver, domainGen)
 				}
 				return
 			}

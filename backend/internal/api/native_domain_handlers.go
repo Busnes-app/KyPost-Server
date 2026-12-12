@@ -61,6 +61,7 @@ func (s *Server) handleNativeMailDomain(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "mail domain configuration refused; preserve the existing domain, use an issuer without a trailing slash and retry a valid challenge", http.StatusConflict)
 		return
 	}
+	s.kickProvisioning()
 	writeJSON(w, 200, map[string]any{"claim": d, "recordName": d.RecordName(), "recordValue": d.RecordValue(), "receivingEnabled": false})
 }
 func (s *Server) handleNativeMailDomainVerify(w http.ResponseWriter, r *http.Request) {
@@ -72,10 +73,11 @@ func (s *Server) handleNativeMailDomainVerify(w http.ResponseWriter, r *http.Req
 		return
 	}
 	store := s.nativeDomains
-	prior, err := store.Read()
+	priorSet, err := store.ReadSet()
 	if nativeMigrationRefused(w, err) {
 		return
 	}
+	prior := priorSet.Domains[priorSet.Founding]
 	if err != nil || prior.Issuer == "" || prior.Issuer != s.ssoStore.Load().IssuerURL {
 		http.Error(w, "mail domain issuer missing or changed; restore matching configuration", http.StatusConflict)
 		return
@@ -85,6 +87,11 @@ func (s *Server) handleNativeMailDomainVerify(w http.ResponseWriter, r *http.Req
 		http.Error(w, "mail domain verification failed; check the exact TXT record, challenge expiry and DNS availability", http.StatusConflict)
 		return
 	}
+	if err := store.AdvanceGeneration(r.Context(), priorSet.Generation); err != nil {
+		http.Error(w, "mail domain state unreadable; preserve configuration and restore it", http.StatusServiceUnavailable)
+		return
+	}
+	s.kickProvisioning()
 	writeJSON(w, 200, map[string]any{"claim": d, "receivingEnabled": false})
 }
 
@@ -143,7 +150,7 @@ func (s *Server) handleNativeMailDomains(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "mail domain refused; use a lowercase DNS name that is not retired, under the same KyIdentity issuer", http.StatusConflict)
 		return
 	}
-	s.clearRepairBackoff()
+	s.kickProvisioning()
 	writeJSON(w, http.StatusOK, nativeDomainStatus(d, false))
 }
 
@@ -168,7 +175,11 @@ func (s *Server) handleNativeMailDomainsVerify(w http.ResponseWriter, r *http.Re
 		http.Error(w, "mail domain verification failed; check the domain is configured, the exact TXT record, challenge expiry and DNS availability", http.StatusConflict)
 		return
 	}
-	s.clearRepairBackoff()
+	if err := s.nativeDomains.AdvanceGeneration(r.Context(), set.Generation); err != nil {
+		http.Error(w, "mail domain state unreadable; preserve configuration and restore it", http.StatusServiceUnavailable)
+		return
+	}
+	s.kickProvisioning()
 	writeJSON(w, http.StatusOK, nativeDomainStatus(d, false))
 }
 

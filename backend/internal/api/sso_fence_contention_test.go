@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -536,8 +537,12 @@ func TestRepairPassBackoffRecordsFailedVersionNotNewerRevision(t *testing.T) {
 	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-race-1", 1, bad))
 
 	// Run reconciliation for revision 1 and capture the failed version it observed.
+	domainGen, err := srv.repairDomainGeneration()
+	if err != nil {
+		t.Fatalf("repairDomainGeneration: %v", err)
+	}
 	rctx, sink := withRepairVersionSink(context.Background())
-	err := srv.reconcileNativeSubject(rctx, issuer, sub)
+	err = srv.reconcileNativeSubject(rctx, issuer, sub)
 	if err == nil || !sink.ok || sink.ver.Revision != 1 {
 		t.Fatalf("expected revision-1 failure, got sink=%+v err=%v", sink, err)
 	}
@@ -554,7 +559,7 @@ func TestRepairPassBackoffRecordsFailedVersionNotNewerRevision(t *testing.T) {
 	})
 
 	// Now record backoff for the revision-1 failure that just finished.
-	srv.recordRepairBackoff(issuer, sub, sink.ver)
+	srv.recordRepairBackoff(issuer, sub, sink.ver, domainGen)
 
 	// Immediately run repairPass (still inside revision 1's 5m window): because
 	// backoff was recorded against revision 1, revision 2 MUST NOT be skipped.
@@ -702,5 +707,212 @@ func TestRun21ConcurrentSSOCallbacksHandleMeAndRepairPassPostgres(t *testing.T) 
 		if got := raw.(repairBackoffEntry); got.attempts != 1 {
 			t.Fatalf("repairPass pass 2 retried backed-off subject %s (attempts=%d, want 1)", sub, got.attempts)
 		}
+	}
+}
+
+// TestRepairPassBackoffClearedAcrossReplicasByDomainRoutes proves that a domain
+// configure or verify handled by one Server instance (through either the
+// singular /api/admin/mail-domain* or plural /api/admin/mail-domains* routes)
+// clears the repair backoff held by a separate provisioning Server instance
+// sharing the same storage, while failed verifications and routine background
+// proof refreshes do not.
+func TestRepairPassBackoffClearedAcrossReplicasByDomainRoutes(t *testing.T) {
+	srvA := newNativeRuntimeServer(t)
+	if dbbackend.Postgres() {
+		srvA.shared = srvA.globalStore
+		for _, root := range []string{srvA.configDir, srvA.stateDir} {
+			vol.FenceRootForTest(t, root, state.VolFence(srvA.stateDir))
+		}
+	}
+	issuer := srvA.ssoStore.Load().IssuerURL
+
+	const password = "long-password-for-replica-domains"
+	admin, err := srvA.users.Create(context.Background(), "replica-domain-admin", password, users.RoleAdmin)
+	if err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+
+	srvB := replicaOf(t, srvA)
+	srvB.EnableNativeMail()
+	if dbbackend.Postgres() {
+		srvB.shared = srvB.globalStore
+	}
+
+	var dnsMu sync.Mutex
+	dnsFail := map[string]bool{}
+	makeLookup := func(store *sso.NativeDomainStore) func(context.Context, string) ([]string, error) {
+		return func(_ context.Context, name string) ([]string, error) {
+			set, err := store.ReadSet()
+			if err != nil {
+				return nil, err
+			}
+			dnsMu.Lock()
+			defer dnsMu.Unlock()
+			for _, d := range set.Domains {
+				if name == d.RecordName()+"." {
+					if dnsFail[d.Domain] {
+						return nil, nil
+					}
+					return []string{d.RecordValue()}, nil
+				}
+			}
+			return nil, nil
+		}
+	}
+	srvA.nativeDomains.SetLookupForTest(makeLookup(srvA.nativeDomains))
+	srvB.nativeDomains.SetLookupForTest(makeLookup(srvB.nativeDomains))
+
+	tokenB, csrfB := mintSessionForTest(srvB, admin.ID)
+	authSecretB := userAuthSecret(srvB, admin.ID, password)
+	callB := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "kypost_session", Value: tokenB})
+		req.Header.Set("X-CSRF-Token", csrfB)
+		w := httptest.NewRecorder()
+		srvB.routes().ServeHTTP(w, req)
+		return w
+	}
+
+	now := time.Date(2026, 12, 12, 7, 0, 0, 0, time.UTC)
+	prevNow := repairNow
+	repairNow = func() time.Time { return now }
+	t.Cleanup(func() { repairNow = prevNow })
+
+	ctx := context.Background()
+
+	// 1. Singular configure (PUT /api/admin/mail-domain) on srvB clears backoff on srvA.
+	if err := srvA.nativeDomains.RetireDomain(ctx, "example.test", srvA.stateDir, filepath.Join(srvA.configDir, "absent-relay.key")); err != nil {
+		t.Fatalf("retire founding domain: %v", err)
+	}
+	subSingCfg := "sub-replica-sing-cfg"
+	u1 := scimUser(subSingCfg, "sing-cfg", true)
+	u1["emails"] = []map[string]any{{"value": "scfg@example.test", "primary": true}}
+	directoryStatus(t, postDirectory(t, srvA, testSyncKey, "user.created", "ev-rep-scfg", 1, u1))
+
+	srvA.repairPass(ctx, issuer)
+	if _, ok := srvA.repairBackoff.Load(repairBackoffKey(issuer, subSingCfg)); !ok {
+		t.Fatal("expected backoff on srvA for retired founding domain")
+	}
+	now = now.Add(time.Minute) // inside 5m backoff window
+	if w := callB(http.MethodPut, "/api/admin/mail-domain", fmt.Sprintf(`{"domain":"example.test","authSecret":%q}`, authSecretB)); w.Code != http.StatusOK {
+		t.Fatalf("srvB PUT /api/admin/mail-domain: %d %s", w.Code, w.Body.String())
+	}
+	srvA.repairPass(ctx, issuer)
+	singCfgUser, err := srvA.users.GetBySSOSubIssuer(issuer, subSingCfg)
+	if err != nil || singCfgUser.NativeMailboxSource == "" {
+		t.Fatalf("singular configure on srvB did not clear srvA backoff: user=%+v err=%v", singCfgUser, err)
+	}
+
+	// 2. Singular verify (POST /api/admin/mail-domain/verify) on srvB clears backoff on srvA
+	// even while example.test is already established and inside the nativeProofReuse window.
+	subSingVer := "sub-replica-sing-ver"
+	u2 := scimUser(subSingVer, "sing-ver", true)
+	u2["emails"] = []map[string]any{{"value": "sver@example.test", "primary": true}}
+	origSSO := srvA.ssoStore.Load()
+	disabledSSO := origSSO
+	disabledSSO.Enabled = false
+	if err := srvA.ssoStore.Save(disabledSSO); err != nil {
+		t.Fatalf("disable sso: %v", err)
+	}
+	directoryStatus(t, postDirectory(t, srvA, testSyncKey, "user.created", "ev-rep-sver", 1, u2))
+	srvA.repairPass(ctx, issuer)
+	if _, ok := srvA.repairBackoff.Load(repairBackoffKey(issuer, subSingVer)); !ok {
+		t.Fatal("expected backoff on srvA for subSingVer")
+	}
+	if err := srvA.ssoStore.Save(origSSO); err != nil {
+		t.Fatalf("re-enable sso: %v", err)
+	}
+	now = now.Add(time.Minute) // still inside 5m backoff window
+	// Without a domain repair, srvA still skips the backed-off subject.
+	srvA.repairPass(ctx, issuer)
+	if _, err := srvA.users.GetBySSOSubIssuer(issuer, subSingVer); err == nil {
+		t.Fatal("srvA unexpectedly reconciled backed-off subject before repair")
+	}
+	if w := callB(http.MethodPost, "/api/admin/mail-domain/verify", fmt.Sprintf(`{"authSecret":%q}`, authSecretB)); w.Code != http.StatusOK {
+		t.Fatalf("srvB POST /api/admin/mail-domain/verify: %d %s", w.Code, w.Body.String())
+	}
+	srvA.repairPass(ctx, issuer)
+	if u, err := srvA.users.GetBySSOSubIssuer(issuer, subSingVer); err != nil || u.NativeMailboxSource == "" {
+		t.Fatalf("singular verify on srvB did not clear srvA backoff: user=%+v err=%v", u, err)
+	}
+
+	// 3. Plural configure (POST /api/admin/mail-domains) on srvB clears backoff on srvA.
+	subPlurCfg := "sub-replica-plur-cfg"
+	u3 := scimUser(subPlurCfg, "plur-cfg", true)
+	u3["emails"] = []map[string]any{{"value": "pcfg@second.test", "primary": true}}
+	directoryStatus(t, postDirectory(t, srvA, testSyncKey, "user.created", "ev-rep-pcfg", 1, u3))
+
+	srvA.repairPass(ctx, issuer)
+	if _, ok := srvA.repairBackoff.Load(repairBackoffKey(issuer, subPlurCfg)); !ok {
+		t.Fatal("expected backoff on srvA for unconfigured second.test")
+	}
+	now = now.Add(time.Minute) // inside 5m backoff window
+	if w := callB(http.MethodPost, "/api/admin/mail-domains", fmt.Sprintf(`{"domain":"second.test","authSecret":%q}`, authSecretB)); w.Code != http.StatusOK {
+		t.Fatalf("srvB POST /api/admin/mail-domains: %d %s", w.Code, w.Body.String())
+	}
+	srvA.repairPass(ctx, issuer)
+	if u, err := srvA.users.GetBySSOSubIssuer(issuer, subPlurCfg); err != nil || u.NativeMailboxSource == "" {
+		t.Fatalf("plural configure on srvB did not clear srvA backoff: user=%+v err=%v", u, err)
+	}
+
+	// 4. Plural verify (POST /api/admin/mail-domains/{domain}/verify) on srvB clears backoff on srvA,
+	// while a failed verify does not.
+	subPlurVer := "sub-replica-plur-ver"
+	u4 := scimUser(subPlurVer, "plur-ver", true)
+	u4["emails"] = []map[string]any{{"value": "pver@second.test", "primary": true}}
+	if err := srvA.ssoStore.Save(disabledSSO); err != nil {
+		t.Fatalf("disable sso: %v", err)
+	}
+	directoryStatus(t, postDirectory(t, srvA, testSyncKey, "user.created", "ev-rep-pver", 1, u4))
+	srvA.repairPass(ctx, issuer)
+	if _, ok := srvA.repairBackoff.Load(repairBackoffKey(issuer, subPlurVer)); !ok {
+		t.Fatal("expected backoff on srvA for subPlurVer")
+	}
+	if err := srvA.ssoStore.Save(origSSO); err != nil {
+		t.Fatalf("re-enable sso: %v", err)
+	}
+	now = now.Add(time.Minute) // inside 5m backoff window
+	// Failed verification on srvB MUST NOT clear backoff on srvA.
+	dnsMu.Lock()
+	dnsFail["second.test"] = true
+	dnsMu.Unlock()
+	if w := callB(http.MethodPost, "/api/admin/mail-domains/second.test/verify", fmt.Sprintf(`{"authSecret":%q}`, authSecretB)); w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on failed verify, got %d %s", w.Code, w.Body.String())
+	}
+	dnsMu.Lock()
+	dnsFail["second.test"] = false
+	dnsMu.Unlock()
+	srvA.repairPass(ctx, issuer)
+	if _, err := srvA.users.GetBySSOSubIssuer(issuer, subPlurVer); err == nil {
+		t.Fatal("failed verify on srvB cleared srvA backoff")
+	}
+	// Successful plural verify on srvB MUST clear backoff on srvA.
+	if w := callB(http.MethodPost, "/api/admin/mail-domains/second.test/verify", fmt.Sprintf(`{"authSecret":%q}`, authSecretB)); w.Code != http.StatusOK {
+		t.Fatalf("srvB POST /api/admin/mail-domains/second.test/verify: %d %s", w.Code, w.Body.String())
+	}
+	srvA.repairPass(ctx, issuer)
+	if u, err := srvA.users.GetBySSOSubIssuer(issuer, subPlurVer); err != nil || u.NativeMailboxSource == "" {
+		t.Fatalf("plural verify on srvB did not clear srvA backoff: user=%+v err=%v", u, err)
+	}
+
+	// 5. Routine background VerifyDomain refresh on an already-established domain
+	// MUST NOT clear backoff for permanently refused subjects (Run 21 invariant).
+	subBad := "sub-replica-still-bad"
+	uBad := scimUser(subBad, "still-bad", true)
+	uBad["emails"] = []map[string]any{{"value": "bad@unconfigured.invalid", "primary": true}}
+	directoryStatus(t, postDirectory(t, srvA, testSyncKey, "user.created", "ev-rep-bad", 1, uBad))
+	srvA.repairPass(ctx, issuer)
+	if _, ok := srvA.repairBackoff.Load(repairBackoffKey(issuer, subBad)); !ok {
+		t.Fatal("expected backoff on srvA for unconfigured.invalid")
+	}
+	if _, err := srvB.nativeDomains.VerifyDomain(ctx, "example.test"); err != nil {
+		t.Fatalf("routine VerifyDomain: %v", err)
+	}
+	now = now.Add(time.Minute)
+	srvA.repairPass(ctx, issuer)
+	raw, ok := srvA.repairBackoff.Load(repairBackoffKey(issuer, subBad))
+	if !ok || raw.(repairBackoffEntry).attempts != 1 {
+		t.Fatalf("routine VerifyDomain reset repair backoff: ok=%v entry=%+v", ok, raw)
 	}
 }
