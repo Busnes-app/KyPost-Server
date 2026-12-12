@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // The org storage pool (K "Quotas"; KyIdentity tenancy spec "Org storage pool", S4).
@@ -40,6 +41,9 @@ const maxBytes = 1 << 53
 type Grant struct {
 	Used, Ceiling      int64
 	Admitted, Reported int64
+	// DirtyGen is the pre-scan reservation generation snapshot; SetGrant clears
+	// an org's dirty mark only on a later stable scan at the same generation.
+	DirtyGen int64
 	// Revision changes when a report answer is applied, not when its seq is drawn.
 	Revision int64
 	Expires  time.Time
@@ -70,8 +74,8 @@ func timeOrZero(n int64) time.Time {
 func StorageGrant(ctx context.Context, db *sql.DB, org string) (Grant, error) {
 	var g Grant
 	var expires, over, first, end int64
-	err := db.QueryRowContext(ctx, `SELECT used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, pool_bytes, org_used_bytes, over_since, first_over, grace_end, grant_revision FROM org_storage WHERE org_id = ?`, org).
-		Scan(&g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.PoolBytes, &g.OrgUsed, &over, &first, &end, &g.Revision)
+	err := db.QueryRowContext(ctx, `SELECT used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, dirty_gen, pool_bytes, org_used_bytes, over_since, first_over, grace_end, grant_revision FROM org_storage WHERE org_id = ?`, org).
+		Scan(&g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.DirtyGen, &g.PoolBytes, &g.OrgUsed, &over, &first, &end, &g.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Grant{}, nil
 	}
@@ -85,7 +89,7 @@ func NextStorageSeq(ctx context.Context, db *sql.DB, org string) (int64, Grant, 
 	var seq, expires int64
 	var g Grant
 	err := db.QueryRowContext(ctx, `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES(?, 1, 0, 0, 0)
-ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, grant_revision`, org).Scan(&seq, &g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.Revision)
+ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, dirty_gen, grant_revision`, org).Scan(&seq, &g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.DirtyGen, &g.Revision)
 	g.Expires = time.Unix(expires, 0)
 	return seq, g, err
 }
@@ -101,7 +105,7 @@ func NextStorageSeqs(ctx context.Context, db *sql.DB, orgs []string) ([]int64, [
 		args[i] = o
 	}
 	rows, err := db.QueryContext(ctx, `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES `+strings.TrimSuffix(strings.Repeat("(?, 1, 0, 0, 0),", len(orgs)), ",")+`
-ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING org_id, seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, grant_revision`, args...)
+ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING org_id, seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, dirty_gen, grant_revision`, args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -115,7 +119,7 @@ ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING org_id, se
 		var org string
 		var seq, expires int64
 		var g Grant
-		if err := rows.Scan(&org, &seq, &g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.Revision); err != nil {
+		if err := rows.Scan(&org, &seq, &g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.DirtyGen, &g.Revision); err != nil {
 			return nil, nil, err
 		}
 		i, ok := at[org]
@@ -155,12 +159,78 @@ func SetGrants(ctx context.Context, db *sql.DB, writes []GrantWrite) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if dbbackend.Postgres() && len(writes) > 1 && distinctGrantOrgs(writes) {
+		if err := setGrantsPostgres(ctx, tx, writes); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	for _, w := range writes {
 		if err := setGrant(ctx, tx, w.Org, w.Seq, w.Grant); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func distinctGrantOrgs(writes []GrantWrite) bool {
+	seen := make(map[string]struct{}, len(writes))
+	for _, w := range writes {
+		if _, dup := seen[w.Org]; dup {
+			return false
+		}
+		seen[w.Org] = struct{}{}
+	}
+	return true
+}
+
+func setGrantsPostgres(ctx context.Context, tx *sql.Tx, writes []GrantWrite) error {
+	n := len(writes)
+	orgs := make([]string, n)
+	seqs := make([]int64, n)
+	used := make([]int64, n)
+	admitted := make([]int64, n)
+	dirty := make([]int64, n)
+	ceiling := make([]int64, n)
+	expires := make([]int64, n)
+	pool := make([]int64, n)
+	orgUsed := make([]int64, n)
+	overSince := make([]int64, n)
+	within := make([]int64, n)
+	for i, w := range writes {
+		g := w.Grant
+		orgs[i] = w.Org
+		seqs[i] = w.Seq
+		used[i] = g.Used
+		admitted[i] = g.Admitted
+		dirty[i] = g.DirtyGen
+		ceiling[i] = g.Ceiling
+		expires[i] = g.Expires.Unix()
+		pool[i] = g.PoolBytes
+		orgUsed[i] = g.OrgUsed
+		overSince[i] = unixOrZero(g.OverSince)
+		if g.OverSince.IsZero() && g.OrgUsed <= g.PoolBytes {
+			within[i] = 1
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE org_storage AS o
+SET grant_revision = o.grant_revision + 1,
+ used_bytes = v.used_bytes + o.admitted_bytes - v.admitted_bytes,
+ reported_bytes = v.used_bytes,
+ scanned_gen = CASE WHEN o.dirty_gen = v.dirty_gen AND o.admitted_bytes = v.admitted_bytes THEN v.dirty_gen ELSE o.scanned_gen END,
+ clean_gen = CASE WHEN o.dirty_gen = v.dirty_gen AND o.scanned_gen = v.dirty_gen AND o.admitted_bytes = v.admitted_bytes AND o.reported_bytes = v.used_bytes THEN v.dirty_gen ELSE o.clean_gen END,
+ ceiling_bytes = v.ceiling_bytes,
+ expires_at = v.expires_at,
+ pool_bytes = v.pool_bytes,
+ org_used_bytes = v.org_used_bytes,
+ over_since = v.over_since,
+ first_over = CASE WHEN v.within = 1 THEN 0 ELSE o.first_over END,
+ grace_end = CASE WHEN v.within = 1 THEN 0 ELSE o.grace_end END
+FROM unnest(?::text[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[])
+ AS v(org_id, seq, used_bytes, admitted_bytes, dirty_gen, ceiling_bytes, expires_at, pool_bytes, org_used_bytes, over_since, within)
+WHERE o.org_id = v.org_id AND o.seq = v.seq`,
+		orgs, seqs, used, admitted, dirty, ceiling, expires, pool, orgUsed, overSince, within)
+	return err
 }
 
 func setGrant(ctx context.Context, db interface {
@@ -170,10 +240,16 @@ func setGrant(ctx context.Context, db interface {
 	if g.OverSince.IsZero() && g.OrgUsed <= g.PoolBytes {
 		within = 1
 	}
-	_, err := db.ExecContext(ctx, `UPDATE org_storage SET grant_revision = grant_revision + 1, used_bytes = ? + admitted_bytes - ?, reported_bytes = ?, ceiling_bytes = ?, expires_at = ?, pool_bytes = ?, org_used_bytes = ?, over_since = ?,
+	_, err := db.ExecContext(ctx, `UPDATE org_storage SET grant_revision = grant_revision + 1, used_bytes = ? + admitted_bytes - ?, reported_bytes = ?,
+ scanned_gen = CASE WHEN dirty_gen = ? AND admitted_bytes = ? THEN ? ELSE scanned_gen END,
+ clean_gen = CASE WHEN dirty_gen = ? AND scanned_gen = ? AND admitted_bytes = ? AND reported_bytes = ? THEN ? ELSE clean_gen END,
+ ceiling_bytes = ?, expires_at = ?, pool_bytes = ?, org_used_bytes = ?, over_since = ?,
  first_over = CASE WHEN ? = 1 THEN 0 ELSE first_over END, grace_end = CASE WHEN ? = 1 THEN 0 ELSE grace_end END
 WHERE org_id = ? AND seq = ?`,
-		g.Used, g.Admitted, g.Used, g.Ceiling, g.Expires.Unix(), g.PoolBytes, g.OrgUsed, unixOrZero(g.OverSince), within, within, org, seq)
+		g.Used, g.Admitted, g.Used,
+		g.DirtyGen, g.Admitted, g.DirtyGen,
+		g.DirtyGen, g.DirtyGen, g.Admitted, g.Used, g.DirtyGen,
+		g.Ceiling, g.Expires.Unix(), g.PoolBytes, g.OrgUsed, unixOrZero(g.OverSince), within, within, org, seq)
 	return err
 }
 
@@ -264,7 +340,7 @@ func (g Grant) Mail(used, add int64, now time.Time) (answer PoolMail, firstOver,
 // Reservations commit first: a failed mailbox/photo write can only overcount until a
 // report, never let another writer spend the same bytes. No storage is scanned here.
 func ReserveStorage(ctx context.Context, db *sql.DB, org string, add int64, now time.Time) (bool, error) {
-	res, err := db.ExecContext(ctx, `UPDATE org_storage SET used_bytes = used_bytes + ?, admitted_bytes = admitted_bytes + ?
+	res, err := db.ExecContext(ctx, `UPDATE org_storage SET used_bytes = used_bytes + ?, admitted_bytes = admitted_bytes + ?, dirty_gen = dirty_gen + 1
  WHERE org_id = ? AND expires_at > ? AND used_bytes >= 0 AND used_bytes <= ceiling_bytes
  AND ? <= ceiling_bytes - used_bytes AND admitted_bytes <= 9223372036854775807 - ?`,
 		add, add, org, now.Unix(), add, add)
@@ -317,7 +393,7 @@ func ReserveMail(ctx context.Context, db *sql.DB, reservations []MailReservation
 	}
 	if answer == PoolMailAccept {
 		for _, r := range reservations {
-			result, err := tx.ExecContext(ctx, `UPDATE org_storage SET used_bytes = used_bytes + ?, admitted_bytes = admitted_bytes + ?
+			result, err := tx.ExecContext(ctx, `UPDATE org_storage SET used_bytes = used_bytes + ?, admitted_bytes = admitted_bytes + ?, dirty_gen = dirty_gen + 1
     WHERE org_id = ? AND admitted_bytes <= 9223372036854775807 - ?`, r.Bytes, r.Bytes, r.Org, r.Bytes)
 			if err != nil {
 				return PoolMailTemporary, err
@@ -338,8 +414,36 @@ func ReserveMail(ctx context.Context, db *sql.DB, reservations []MailReservation
 func ReleaseMail(ctx context.Context, db *sql.DB, org string, bytes int64) error {
 	_, err := db.ExecContext(ctx, `UPDATE org_storage SET
     used_bytes = CASE WHEN used_bytes > ? THEN used_bytes - ? ELSE 0 END,
-    admitted_bytes = CASE WHEN admitted_bytes > ? THEN admitted_bytes - ? ELSE 0 END WHERE org_id = ?`, bytes, bytes, bytes, bytes, org)
+    admitted_bytes = CASE WHEN admitted_bytes > ? THEN admitted_bytes - ? ELSE 0 END,
+    dirty_gen = dirty_gen + 1 WHERE org_id = ?`, bytes, bytes, bytes, bytes, org)
 	return err
+}
+
+// markStorageDirtyTimeout bounds MarkStorageDirty when a caller passes a detached context
+// with no deadline, so a stalled database never holds a post-commit caller indefinitely.
+const markStorageDirtyTimeout = 5 * time.Second
+
+// MarkStorageDirty durably bumps dirty_gen for each org after a storage write commits,
+// so reportDueStorage re-scans the org even if earlier reports ran and stabilized while
+// the writer was paused between reservation and commit.
+func MarkStorageDirty(ctx context.Context, db *sql.DB, orgs ...string) error {
+	if db == nil || len(orgs) == 0 {
+		return nil
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, markStorageDirtyTimeout)
+		defer cancel()
+	}
+	for _, org := range orgs {
+		if org == "" {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE org_storage SET dirty_gen = dirty_gen + 1 WHERE org_id = ?`, org); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // StorageReportOrg holds one report's membership and pre-scan reservation watermark.
@@ -348,16 +452,36 @@ type StorageReportOrg struct {
 	ID       string
 	UserIDs  []string
 	Admitted int64
+	DirtyGen int64
 	Expires  int64 // the org's grant expiry, unix seconds; 0 when it has none
+}
+
+// StorageReportDue restricts StorageReportOrgs to orgs needing a report now: no grant
+// yet, expiry at or before RenewBefore, un-reconciled local reservations (used_bytes !=
+// reported_bytes), an un-stabilized dirty generation (dirty_gen != clean_gen), remaining
+// headroom below MinHeadroom (so deletions on full or near-full orgs free space on the
+// next poll), or an active overrun.
+type StorageReportDue struct {
+	RenewBefore time.Time
+	MinHeadroom int64
 }
 
 // StorageReportOrgs reads the membership and watermark in the same snapshot.
 // Writes that reserve bytes after this read must remain charged by SetGrant,
-// even when their account was only bound after the snapshot.
-func StorageReportOrgs(ctx context.Context, db *sql.DB, staff string) ([]StorageReportOrg, error) {
-	rows, err := db.QueryContext(ctx, `SELECT o.id, u.user_id, COALESCE(g.admitted_bytes, 0), COALESCE(g.expires_at, 0)
+// even when their account was only bound after the snapshot. When due is passed with a
+// non-zero RenewBefore, only orgs that need a report now are returned.
+func StorageReportOrgs(ctx context.Context, db *sql.DB, staff string, due ...StorageReportDue) ([]StorageReportOrg, error) {
+	query := `SELECT o.id, u.user_id, COALESCE(g.admitted_bytes, 0), COALESCE(g.dirty_gen, 0), COALESCE(g.expires_at, 0)
 FROM orgs o LEFT JOIN user_orgs u ON u.org_id = o.id LEFT JOIN org_storage g ON g.org_id = o.id
-WHERE o.status <> 'deleted' AND o.id <> ? ORDER BY o.id, u.user_id`, staff)
+WHERE o.status <> 'deleted' AND o.id <> ?`
+	args := []any{staff}
+	if len(due) > 0 && !due[0].RenewBefore.IsZero() {
+		minHeadroom := max(due[0].MinHeadroom, 0)
+		query += ` AND (g.org_id IS NULL OR g.expires_at <= ? OR g.used_bytes <> g.reported_bytes OR g.dirty_gen <> g.clean_gen OR g.ceiling_bytes < ? OR g.used_bytes > g.ceiling_bytes - ? OR g.over_since <> 0 OR g.first_over <> 0)`
+		args = append(args, due[0].RenewBefore.Unix(), minHeadroom, minHeadroom)
+	}
+	query += ` ORDER BY o.id, u.user_id`
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +490,7 @@ WHERE o.status <> 'deleted' AND o.id <> ? ORDER BY o.id, u.user_id`, staff)
 	for rows.Next() {
 		var org StorageReportOrg
 		var user sql.NullString
-		if err := rows.Scan(&org.ID, &user, &org.Admitted, &org.Expires); err != nil {
+		if err := rows.Scan(&org.ID, &user, &org.Admitted, &org.DirtyGen, &org.Expires); err != nil {
 			return nil, err
 		}
 		if len(orgs) == 0 || orgs[len(orgs)-1].ID != org.ID {
