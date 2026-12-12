@@ -68,7 +68,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 
 	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
 	if err != nil {
-		s.logger.Error("pgp payload fetch failed", "uid", strconv.Itoa(uid), "error", err.Error())
+		s.logger.Error("pgp payload fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		http.Error(w, "failed to fetch message", http.StatusBadGateway)
 		return
 	}

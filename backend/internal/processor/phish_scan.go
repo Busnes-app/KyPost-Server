@@ -299,7 +299,7 @@ func (p *Poller) flagAppImpersonation(ctx context.Context, uc userCtx, msg imapa
 	// past its 8-minute context, starving every other user's mail to re-ask a server
 	// that already said no.
 	if err := applyPhishKeyword(ctx, uc.mail, msg.ID); err != nil {
-		p.log.Error("app-impersonation scan: keyword apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapErrorKind(err))
+		p.log.Error("app-impersonation scan: keyword apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapadapter.ErrorKind(err))
 		detail += "; keyword could not be applied: " + err.Error()
 	}
 	subject := msg.Subject

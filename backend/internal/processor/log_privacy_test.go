@@ -312,7 +312,7 @@ func TestIMAPAndProcessorErrorKindBounded(t *testing.T) {
 		{"generic", fmt.Errorf("imap set keyword %q refused", canary), "imap_error"},
 	}
 	for _, tc := range cases {
-		got := imapErrorKind(tc.err)
+		got := imapadapter.ErrorKind(tc.err)
 		if got != tc.want {
 			t.Fatalf("%s: imapErrorKind = %q, want %q", tc.name, got, tc.want)
 		}

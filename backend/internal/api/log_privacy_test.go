@@ -300,7 +300,10 @@ func TestNotificationsAndPendingDevicesDoNotPersistUserAgentOrIP(t *testing.T) {
 }
 
 func TestFolderAndMailboxNamesOmittedFromAPILogs(t *testing.T) {
-	srv, u := newPendingServer(t)
+	const canaryFolder = "CanarySecretFolder99"
+	// The adapter's SELECT failure names the mailbox; handlers must not log it.
+	imapErr := errors.New(`imap select folder "` + canaryFolder + `": NO no such mailbox`)
+	srv, userID := mailBodyServer(t, &fakeMailClient{bodiesErr: imapErr, attachmentsErr: imapErr})
 	defer srv.Shutdown(context.Background())
 
 	var logs bytes.Buffer
@@ -310,10 +313,6 @@ func TestFolderAndMailboxNamesOmittedFromAPILogs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const canaryFolder = "CanarySecretFolder99"
-	client := &fakeMailClient{bodiesErr: errors.New("imap failure")}
-	srv.userMail[u.ID] = &serverMailEntry{client: client, updatedAt: "test"}
-
 	for _, target := range []string{
 		"/api/mail/body?mailbox=" + canaryFolder + "&messageId=42",
 		"/api/mail/attachments?mailbox=" + canaryFolder + "&messageId=42",
@@ -321,9 +320,12 @@ func TestFolderAndMailboxNamesOmittedFromAPILogs(t *testing.T) {
 		"/api/mail/pgp-payload?mailbox=" + canaryFolder + "&messageId=42",
 	} {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
-		authRequestAs(srv, req, u.ID)
+		authRequestAs(srv, req, userID)
 		rec := httptest.NewRecorder()
 		srv.routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("%s: status %d, want 502 from the failing fetch: %s", target, rec.Code, rec.Body.String())
+		}
 	}
 
 	if strings.Contains(logs.String(), canaryFolder) {

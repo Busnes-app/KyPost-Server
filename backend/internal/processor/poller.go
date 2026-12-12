@@ -2,13 +2,10 @@ package processor
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,7 +27,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
-	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/redaction"
 	"github.com/Busnes-app/kypost-server/backend/internal/retry"
@@ -1078,7 +1074,7 @@ func (p *Poller) fetchUnread(ctx context.Context, uc userCtx) (checkpoint string
 	}
 	messages, next, err = uc.mail.ListUnreadInbox(ctx, checkpoint)
 	if err != nil {
-		p.log.Error("fetch unread inbox failed", "user_id", uc.id, "error_kind", imapErrorKind(err))
+		p.log.Error("fetch unread inbox failed", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 		return "", nil, "", err
 	}
 	if reset, changed := imapadapter.UIDNamespaceReset(checkpoint, next); changed {
@@ -1136,10 +1132,10 @@ func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []i
 	case err == nil:
 		uc.headers = headersByUID(headerLines)
 	case headersNeeded:
-		p.log.Error("fetch message headers failed; holding messages for header rules", "user_id", uc.id, "error_kind", imapErrorKind(err))
+		p.log.Error("fetch message headers failed; holding messages for header rules", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 		headersErr = fmt.Errorf("fetch message headers: %w", err)
 	default:
-		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error_kind", imapErrorKind(err))
+		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 	}
 	if cs, err := p.userContactsStore(uc.id); err != nil {
 		p.log.Error("failed to open contacts store; known-sender pre-sort off this tick", "user_id", uc.id, "error", err.Error())
@@ -1488,75 +1484,6 @@ func clipDetail(s string) string {
 	return s
 }
 
-// recordMessageFailure is what tickMailbox's message loop runs on every
-// handleMessage failure: it logs the failure and records it as a "failed"
-// Decision, retiring the message (marking it processed) only when retire says
-// so. A deferred message is deliberately left unmarked so it retries next poll
-// tick — which also requires tickMailbox to hold the poll checkpoint below it, or
-// the retry cannot happen at all.
-//
-// retire is passed in rather than re-derived from err. tickMailbox has to make the
-// same call to decide the checkpoint, and it also applies the deferral attempt
-// cap, which err alone cannot express: a message given up on after 40 attempts
-// carries an error that still looks perfectly transient.
-//
-// A retired message reaches this exactly once, so its Decision and its push
-// notification are unconditional. A DEFERRED one reaches it on every tick
-// until the outage clears, so both are gated on not having been reported
-// already — the audit log is per message, not per attempt, and a user gets one
-// notification for one email.
-// imapErrorKind classifies an IMAP, rule-action, or mailbox error into a
-// bounded constant for instance-wide logs. Raw IMAP errors often embed
-// user-defined keywords, folder names, or remote server replies and belong
-// only in the owning user's private Decision record.
-func imapErrorKind(err error) string {
-	if err == nil {
-		return ""
-	}
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		return "imap_timeout"
-	case errors.Is(err, context.Canceled):
-		return "imap_canceled"
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return "imap_eof"
-	case errors.Is(err, imapadapter.ErrUnsafeKeyword):
-		return "imap_invalid_keyword"
-	case errors.Is(err, imapadapter.ErrUnsafeMailbox):
-		return "imap_invalid_mailbox"
-	case errors.Is(err, imapadapter.ErrUnsafeHeaderField):
-		return "imap_invalid_header"
-	case errors.Is(err, imapadapter.ErrMessageNotFound):
-		return "imap_message_not_found"
-	case errors.Is(err, imapadapter.ErrCASMismatch):
-		return "imap_cas_mismatch"
-	case errors.Is(err, imapadapter.ErrCondstoreUnsupported):
-		return "imap_condstore_unsupported"
-	case errors.Is(err, imapadapter.ErrMalformedMIME):
-		return "imap_malformed_mime"
-	case errors.Is(err, imapadapter.ErrNoMessageID):
-		return "imap_no_message_id"
-	case errors.Is(err, netguard.ErrInternalAddress):
-		return "imap_internal_address_refused"
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return "imap_timeout"
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return "imap_dns_error"
-	}
-	var certErr *tls.CertificateVerificationError
-	var unknownAuth x509.UnknownAuthorityError
-	var hostErr x509.HostnameError
-	var invalidCert x509.CertificateInvalidError
-	if errors.As(err, &certErr) || errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &invalidCert) {
-		return "imap_tls_error"
-	}
-	return "imap_error"
-}
-
 // processorErrorKind classifies a handleMessage error into a bounded constant
 // for instance-wide logs without echoing user-defined keywords, folder names,
 // rule names, or remote server replies. Detailed error text stays in the
@@ -1581,14 +1508,31 @@ func processorErrorKind(err error) string {
 	}
 	var rerr *retryableErr
 	if errors.As(err, &rerr) {
-		if kind := imapErrorKind(rerr.err); kind != "imap_error" {
+		if kind := imapadapter.ErrorKind(rerr.err); kind != "imap_error" {
 			return kind
 		}
 		return "retryable_error"
 	}
-	return imapErrorKind(err)
+	return imapadapter.ErrorKind(err)
 }
 
+// recordMessageFailure is what tickMailbox's message loop runs on every
+// handleMessage failure: it logs the failure and records it as a "failed"
+// Decision, retiring the message (marking it processed) only when retire says
+// so. A deferred message is deliberately left unmarked so it retries next poll
+// tick — which also requires tickMailbox to hold the poll checkpoint below it, or
+// the retry cannot happen at all.
+//
+// retire is passed in rather than re-derived from err. tickMailbox has to make the
+// same call to decide the checkpoint, and it also applies the deferral attempt
+// cap, which err alone cannot express: a message given up on after 40 attempts
+// carries an error that still looks perfectly transient.
+//
+// A retired message reaches this exactly once, so its Decision and its push
+// notification are unconditional. A DEFERRED one reaches it on every tick
+// until the outage clears, so both are gated on not having been reported
+// already — the audit log is per message, not per attempt, and a user gets one
+// notification for one email.
 func (p *Poller) recordMessageFailure(store *state.Store, userID string, uc userCtx, msg imapadapter.Message, err error, retire bool) {
 	p.log.Error("message processing failed", "user_id", userID, "message_id", msg.ID, "error_kind", processorErrorKind(err))
 	decision := state.Decision{
@@ -1866,7 +1810,7 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 	// Retiring the message would record a correct classification whose label
 	// was never written and never will be.
 	if err := applyKeywordsWithRetry(ctx, uc.mail, msg.ID, keywords); err != nil {
-		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapErrorKind(err))
+		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapadapter.ErrorKind(err))
 		return &retryableErr{err: err}
 	}
 	p.log.Info("label applied", "user_id", uc.id, "message_id", msg.ID)
@@ -1922,7 +1866,7 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 			"message_id", msg.ID,
 			"count", strconv.Itoa(len(outcome.Matched)),
 			"action", r.Action.Type,
-			"error_kind", imapErrorKind(r.Err),
+			"error_kind", imapadapter.ErrorKind(r.Err),
 		)
 		failures = append(failures, fmt.Sprintf("%s: %s", r.Action.Type, r.Err.Error()))
 	}
@@ -2430,7 +2374,7 @@ func (p *Poller) tagWithLabel(ctx context.Context, uc userCtx, msg imapadapter.M
 		"reason", reason,
 	)
 	if err := applyKeywordsWithRetry(ctx, uc.mail, msg.ID, keywords); err != nil {
-		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapErrorKind(err))
+		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapadapter.ErrorKind(err))
 		return &retryableErr{err: err}
 	}
 	if err := uc.record(state.Decision{

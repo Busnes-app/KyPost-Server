@@ -60,7 +60,7 @@ func (s *Server) serveAttachmentList(w http.ResponseWriter, r *http.Request, mai
 	}
 	infos, err := mailClient.ListAttachments(r.Context(), mailbox, uid)
 	if err != nil {
-		s.logger.Error("attachment list failed", "uid", strconv.Itoa(uid), "error", err.Error())
+		s.logger.Error("attachment list failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		http.Error(w, "failed to list attachments", http.StatusBadGateway)
 		return
 	}
@@ -102,7 +102,7 @@ func (s *Server) serveAttachmentDownload(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if err != nil {
-		s.logger.Error("attachment fetch failed", "uid", strconv.Itoa(uid), "error", err.Error())
+		s.logger.Error("attachment fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		http.Error(w, "failed to fetch attachment", http.StatusBadGateway)
 		return
 	}
