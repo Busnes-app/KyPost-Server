@@ -419,6 +419,24 @@ func ReleaseMail(ctx context.Context, db *sql.DB, org string, bytes int64) error
 	return err
 }
 
+// MarkStorageDirty durably bumps dirty_gen for each org after a storage write commits,
+// so reportDueStorage re-scans the org even if earlier reports ran and stabilized while
+// the writer was paused between reservation and commit.
+func MarkStorageDirty(ctx context.Context, db *sql.DB, orgs ...string) error {
+	if db == nil || len(orgs) == 0 {
+		return nil
+	}
+	for _, org := range orgs {
+		if org == "" {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE org_storage SET dirty_gen = dirty_gen + 1 WHERE org_id = ?`, org); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // StorageReportOrg holds one report's membership and pre-scan reservation watermark.
 // It is not an authorization cache.
 type StorageReportOrg struct {

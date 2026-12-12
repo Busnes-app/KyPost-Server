@@ -932,4 +932,27 @@ func TestStorageDirtyGenerationClearsOnlyOnStableScan(t *testing.T) {
 	if _, ok := due[orgTwo]; !ok {
 		t.Fatalf("ReleaseMail did not mark quiet orgTwo dirty: %+v", due)
 	}
+
+	// Stabilize orgOne via single SetGrant and orgTwo via batched SetGrants, then prove
+	// MarkStorageDirty durably re-marks both due (e.g. when a paused writer commits after
+	// two or more unchanged scans already stabilized clean_gen).
+	for range 2 {
+		due = dueSet()
+		seqOne, _, err := NextStorageSeq(ctx, db, orgOne)
+		check(err)
+		check(SetGrant(ctx, db, orgOne, seqOne, Grant{Used: 150, Admitted: due[orgOne].Admitted, DirtyGen: due[orgOne].DirtyGen, Ceiling: 150 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 150}))
+		seqTwo, _, err := NextStorageSeq(ctx, db, orgTwo)
+		check(err)
+		check(SetGrants(ctx, db, []GrantWrite{
+			{Org: orgTwo, Seq: seqTwo, Grant: Grant{Used: 160, Admitted: due[orgTwo].Admitted, DirtyGen: due[orgTwo].DirtyGen, Ceiling: 160 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 160}},
+		}))
+	}
+	if m := dueSet(); len(m) != 0 {
+		t.Fatalf("both orgs should be quiet after two stable scans: %+v", m)
+	}
+	check(MarkStorageDirty(ctx, db, orgOne, orgTwo))
+	due = dueSet()
+	if len(due) != 2 {
+		t.Fatalf("MarkStorageDirty did not re-mark stabilized orgs due: %+v", due)
+	}
 }

@@ -254,7 +254,11 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 			return err
 		}
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyPoolCommit(ctx)
+	return nil
 }
 
 func (s *Store) readOutbound(ctx context.Context, tx *sql.Tx, master []byte, id string) (OutboundJob, []OutboundStatus, int64, error) {

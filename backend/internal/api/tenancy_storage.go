@@ -179,6 +179,27 @@ func (s *Server) StoragePoolCheck(ctx context.Context, owner mailbox.Owner, add 
 	return s.orgPoolRoom(ctx, org, add)
 }
 
+// StoragePoolCommit is the mailbox.PoolCommit for this server's tenancy.db: durably marks
+// the owner's org dirty after a mailbox write commits so reportDueStorage picks it up even
+// if earlier reports ran while the writer was paused between reservation and commit.
+func (s *Server) StoragePoolCommit(ctx context.Context, owner mailbox.Owner) {
+	if !s.multiTenant() {
+		return
+	}
+	org, err := tenancy.SubjectOrg(ctx, s.tenancy, owner.Issuer, owner.Subject)
+	if err != nil || org == "" || org == s.staffOrg {
+		return
+	}
+	_ = tenancy.MarkStorageDirty(ctx, s.tenancy, org)
+}
+
+func (s *Server) markOrgStorageDirty(ctx context.Context, org string) {
+	if !s.multiTenant() || org == "" || org == s.staffOrg {
+		return
+	}
+	_ = tenancy.MarkStorageDirty(ctx, s.tenancy, org)
+}
+
 // reportDueStorage reports only orgs that need a refresh now: missing or approaching
 // expiry, local reservations since the last report, low remaining headroom, or an active
 // overrun. StartOrgPoller calls it every minute so idle orgs skip measurement until due.

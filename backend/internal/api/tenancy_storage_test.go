@@ -117,7 +117,11 @@ func TestOrgStoragePool(t *testing.T) {
 	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
 	setOrg(t, db, staffOrg, "active", true, `{}`)
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	boxA, boxB := fx.openMailbox(fx.a), fx.openMailbox(fx.b)
 	draft := func(box *mailbox.Store) error {
 		_, err := box.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true)
@@ -442,7 +446,11 @@ func TestOrgStorageBatchImportUsesCachedUsage(t *testing.T) {
 	client, err := mailbox.NewClient(box, "a@example.test")
 	check(fx, err)
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	var reads atomic.Int64
 	old := readOrgMailboxUsage
 	readOrgMailboxUsage = func(dir string) (mailbox.Usage, error) { reads.Add(1); return old(dir) }
@@ -480,7 +488,11 @@ func TestOrgStorageConcurrentWriters(t *testing.T) {
 	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
 	boxes := []*mailbox.Store{fx.openMailbox(fx.a), fx.openMailbox(fx.other)}
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	check(fx, srv.reportStorage(ctx))
 	results, start := make(chan error, len(boxes)), make(chan struct{})
 	for _, box := range boxes {
@@ -518,7 +530,11 @@ func TestOrgStorageWantTracksReportedGrowth(t *testing.T) {
 	client, err := mailbox.NewClient(box, "a@example.test")
 	check(fx, err)
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	check(fx, srv.reportStorage(ctx))
 	initial, _ := idp.report(orgA)
 	if initial.WantBytes != minStorageWant {
@@ -640,7 +656,11 @@ func TestReportDueStorageSkipsQuietOrgsAndReportsActiveOrExpiring(t *testing.T) 
 	idp := newStorageIdP(t)
 	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	boxA := fx.openMailbox(fx.a)
 
 	var reads atomic.Int64
@@ -755,7 +775,11 @@ func TestReportDueStorageCatchesWriterPausedBetweenReserveAndCommit(t *testing.T
 		}
 		return nil
 	})
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 
 	writeErr := make(chan error, 1)
 	go func() {
@@ -764,15 +788,21 @@ func TestReportDueStorageCatchesWriterPausedBetweenReserveAndCommit(t *testing.T
 	}()
 	<-reserved
 
-	// Report 1 runs after ReserveStorage committed in tenancy.db but before mailbox.db commits.
-	// It measures 0 bytes and reconciles used_bytes == reported_bytes == 0 with a fresh grant.
+	// Report 1 and Report 2 both run while the writer is still paused between ReserveStorage
+	// and mailbox.db commit: both measure 0 bytes and reconcile used_bytes == reported_bytes == 0
+	// with a fresh grant (even advancing clean_gen on the second equal scan).
 	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
 	check(fx, srv.reportDueStorage(ctx, now.Add(time.Minute)))
 	if repA, ok := idp.report(orgA); !ok || repA.UsedBytes != 0 {
 		t.Fatalf("raced report 1 for org A = %+v (ok=%v), want 0 bytes", repA, ok)
 	}
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(2*time.Minute)))
+	if repA, ok := idp.report(orgA); !ok || repA.UsedBytes != 0 {
+		t.Fatalf("raced report 2 for org A = %+v (ok=%v), want 0 bytes", repA, ok)
+	}
 	if g, err := tenancy.StorageGrant(ctx, db, orgA); err != nil || g.Used != 0 || g.Reported != 0 {
-		t.Fatalf("after raced report 1: grant = %+v err = %v, want Used=0 Reported=0", g, err)
+		t.Fatalf("after raced report 2: grant = %+v err = %v, want Used=0 Reported=0", g, err)
 	}
 
 	// Let the paused writer commit its mailbox bytes now.
@@ -781,7 +811,7 @@ func TestReportDueStorageCatchesWriterPausedBetweenReserveAndCommit(t *testing.T
 		t.Fatalf("paused writer failed: %v", err)
 	}
 
-	// Report 2 (well before half-TTL refresh) must still scan org A and catch the committed bytes.
+	// Report 3 (well before half-TTL refresh) must still scan org A and catch the committed bytes.
 	// Give org A zero additional room so quota enforcement is also proved immediately.
 	idp.set(func(idp *storageIdP) {
 		idp.reports = map[string]tenancy.StorageReport{}
@@ -792,30 +822,30 @@ func TestReportDueStorageCatchesWriterPausedBetweenReserveAndCommit(t *testing.T
 			return 1 << 30
 		}
 	})
-	check(fx, srv.reportDueStorage(ctx, now.Add(2*time.Minute)))
+	check(fx, srv.reportDueStorage(ctx, now.Add(3*time.Minute)))
 	repA, okA := idp.report(orgA)
 	if !okA || repA.UsedBytes != int64(len(poolDraft)) {
-		t.Fatalf("report 2 missed committed bytes after reserve/report race: %+v (ok=%v), want %d", repA, okA, len(poolDraft))
+		t.Fatalf("report 3 missed committed bytes after reserve/report race: %+v (ok=%v), want %d", repA, okA, len(poolDraft))
 	}
 	if _, okB := idp.report(orgB); okB {
 		t.Fatal("quiet org B was reported during org A recovery pass")
 	}
 	if g, err := tenancy.StorageGrant(ctx, db, orgA); err != nil || g.Used != int64(len(poolDraft)) || g.Reported != int64(len(poolDraft)) {
-		t.Fatalf("after report 2: grant = %+v err = %v, want Used=Reported=%d", g, err, len(poolDraft))
+		t.Fatalf("after report 3: grant = %+v err = %v, want Used=Reported=%d", g, err, len(poolDraft))
 	}
 	if _, err := boxA.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true); !errors.Is(err, mailbox.ErrPoolFull) {
 		t.Fatalf("write past ceiling after recovery report: %v, want ErrPoolFull", err)
 	}
 
-	// Restore generous headroom; report 3 observes the same bytes at the same dirty generation
-	// (later stable scan) and clears the dirty mark, so report 4 skips org A again.
+	// Restore generous headroom; report 4 observes the same bytes at the same dirty generation
+	// (later stable scan) and clears the dirty mark, so report 5 skips org A again.
 	idp.set(func(idp *storageIdP) {
 		idp.reports = map[string]tenancy.StorageReport{}
 		idp.room = func(string, int64) int64 { return 1 << 30 }
 	})
-	check(fx, srv.reportDueStorage(ctx, now.Add(3*time.Minute)))
+	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
 	if repA, ok := idp.report(orgA); !ok || repA.UsedBytes != int64(len(poolDraft)) {
-		t.Fatalf("stable report 3 for org A = %+v (ok=%v), want %d", repA, ok, len(poolDraft))
+		t.Fatalf("stable report 4 for org A = %+v (ok=%v), want %d", repA, ok, len(poolDraft))
 	}
 
 	var reads atomic.Int64
@@ -823,7 +853,7 @@ func TestReportDueStorageCatchesWriterPausedBetweenReserveAndCommit(t *testing.T
 	readOrgMailboxUsage = func(dir string) (mailbox.Usage, error) { reads.Add(1); return old(dir) }
 	t.Cleanup(func() { readOrgMailboxUsage = old })
 	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
-	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
+	check(fx, srv.reportDueStorage(ctx, now.Add(5*time.Minute)))
 	if reads.Load() != 0 || len(idp.reports) != 0 {
 		t.Fatalf("after stable scan, quiet pass did reads=%d reports=%v, want 0", reads.Load(), idp.reports)
 	}

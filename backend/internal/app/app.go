@@ -491,6 +491,16 @@ func orgPoolCheck(db *sql.DB, staffOrg string) mailbox.PoolCheck {
 	}
 }
 
+func orgPoolCommit(db *sql.DB, staffOrg string) mailbox.PoolCommit {
+	return func(ctx context.Context, owner mailbox.Owner) {
+		org, err := tenancy.SubjectOrg(ctx, db, owner.Issuer, owner.Subject)
+		if err != nil || org == "" || org == staffOrg {
+			return
+		}
+		_ = tenancy.MarkStorageDirty(ctx, db, org)
+	}
+}
+
 func runDaemon(ctx context.Context, d runDeps) error {
 	_, release, err := startReplica(ctx, d, "daemon")
 	if err != nil {
@@ -502,7 +512,9 @@ func runDaemon(ctx context.Context, d runDeps) error {
 	defer release()
 	if d.tenancy != nil {
 		mailbox.SetPoolCheck(orgPoolCheck(d.tenancy, d.staffOrg))
+		mailbox.SetPoolCommit(orgPoolCommit(d.tenancy, d.staffOrg))
 		defer mailbox.SetPoolCheck(nil)
+		defer mailbox.SetPoolCommit(nil)
 	}
 	ctx, restart := context.WithCancelCause(ctx)
 	defer restart(nil)
@@ -674,7 +686,9 @@ func runServer(ctx context.Context, d runDeps) error {
 	srv := newAPIServer(d, nil)
 	if d.tenancy != nil {
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)
+		mailbox.SetPoolCommit(srv.StoragePoolCommit)
 		defer mailbox.SetPoolCheck(nil)
+		defer mailbox.SetPoolCommit(nil)
 	}
 	if instance != "" {
 		srv.SetReplicaInstance(instance, d.store.InstanceLive)
@@ -772,7 +786,9 @@ func runAll(ctx context.Context, d runDeps) error {
 	defer restart(nil)
 	if d.tenancy != nil {
 		mailbox.SetPoolCheck(orgPoolCheck(d.tenancy, d.staffOrg))
+		mailbox.SetPoolCommit(orgPoolCommit(d.tenancy, d.staffOrg))
 		defer mailbox.SetPoolCheck(nil)
+		defer mailbox.SetPoolCommit(nil)
 	}
 	go monitorHealth(ctx, d.logger, d.health, healthCheckInterval, restart)
 	outboundCtx, cancelOutbound := context.WithCancel(ctx)
@@ -809,6 +825,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)
+		mailbox.SetPoolCommit(srv.StoragePoolCommit)
 	}
 	if d.nativeMail {
 		poller.EnableNativeMail()
