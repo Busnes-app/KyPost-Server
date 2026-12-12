@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -587,7 +588,9 @@ func TestNativeOutboundAPIActualTLSAndPGP(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeOutboundAPIProcess$")
-			child.Env = append(os.Environ(), "KYPOST_NATIVE_SEND_TEST_ROOT="+root, "KYPOST_NATIVE_SEND_TEST_MODE="+mode, "KYPOST_NATIVE_SEND_TEST_PORT="+strconv.Itoa(listener.Addr().(*net.TCPAddr).Port), "SSL_CERT_FILE="+ca, "SSL_CERT_DIR="+t.TempDir(), "ALLOW_INSECURE_SMTP=true")
+			child.Cancel = func() error { return child.Process.Signal(syscall.SIGQUIT) }
+			child.WaitDelay = 5 * time.Second
+			child.Env = append(os.Environ(), dbbackend.EnvTestSkipStaleSweep+"=1", "KYPOST_NATIVE_SEND_TEST_ROOT="+root, "KYPOST_NATIVE_SEND_TEST_MODE="+mode, "KYPOST_NATIVE_SEND_TEST_PORT="+strconv.Itoa(listener.Addr().(*net.TCPAddr).Port), "SSL_CERT_FILE="+ca, "SSL_CERT_DIR="+t.TempDir(), "ALLOW_INSECURE_SMTP=true")
 			output, err := child.CombinedOutput()
 			if err != nil {
 				t.Fatalf("native API qualification: %v\n%s", err, output)

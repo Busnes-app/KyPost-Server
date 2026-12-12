@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -199,7 +200,7 @@ func TestNativeOutboundWorkerJoinsActiveTLSSubmission(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeOutboundWorkerTLSProcess$")
-	child.Env = append(os.Environ(), "KYPOST_OUTBOUND_WORKER_TEST_ROOT="+root, "KYPOST_OUTBOUND_WORKER_TEST_PORT="+strconv.Itoa(listener.Addr().(*net.TCPAddr).Port), "SSL_CERT_FILE="+ca, "SSL_CERT_DIR="+t.TempDir())
+	child.Env = append(os.Environ(), dbbackend.EnvTestSkipStaleSweep+"=1", "KYPOST_OUTBOUND_WORKER_TEST_ROOT="+root, "KYPOST_OUTBOUND_WORKER_TEST_PORT="+strconv.Itoa(listener.Addr().(*net.TCPAddr).Port), "SSL_CERT_FILE="+ca, "SSL_CERT_DIR="+t.TempDir())
 	output, err := child.CombinedOutput()
 	if err != nil {
 		t.Fatalf("active outbox worker: %v\n%s", err, output)

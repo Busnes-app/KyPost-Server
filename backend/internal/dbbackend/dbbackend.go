@@ -29,6 +29,9 @@ const (
 	EnvURLFile = "KYPOST_DATABASE_URL_FILE"
 	// EnvTestURL puts a test binary's stores on Postgres; it is ignored outside tests.
 	EnvTestURL = "KYPOST_TEST_DATABASE_URL"
+	// EnvTestSkipStaleSweep skips the startup stale-schema sweep in child test helpers
+	// whose parent process already swept and still owns the run's schemas; ignored outside tests.
+	EnvTestSkipStaleSweep = "KYPOST_TEST_SKIP_STALE_SWEEP"
 )
 
 var (
@@ -45,10 +48,11 @@ type selection struct {
 }
 
 var (
-	mu       sync.Mutex
-	selected *selection
-	catalog  *sql.DB // the pool with no search_path: catalog reads and writes
-	ready    bool    // catalog and citext exist
+	mu        sync.Mutex
+	selected  *selection
+	catalog   *sql.DB             // the pool with no search_path: catalog reads and writes
+	ready     bool                // catalog and citext exist
+	sweptURLs = map[string]bool{} // test URLs whose stale kt_* schemas were swept by this process
 )
 
 func current() selection {
@@ -144,10 +148,11 @@ func root(ctx context.Context) (*sql.DB, error) {
 	if _, err := catalog.ExecContext(ctx, catalogDDL); err != nil {
 		return nil, fmt.Errorf("creating the store catalog on %s: %w", where, scrub(err, s.url))
 	}
-	if testHook() {
+	if testHook() && os.Getenv(EnvTestSkipStaleSweep) == "" && !sweptURLs[s.url] {
 		if err := dropStaleTestSchemas(ctx, catalog); err != nil {
 			return nil, err
 		}
+		sweptURLs[s.url] = true
 	}
 	ready = true
 	slog.Info("database: Postgres", "action", "connect", "target", where)

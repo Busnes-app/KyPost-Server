@@ -75,6 +75,11 @@ type Session struct {
 	// ExportOnly is a multi-tenant session minted from an export_only token while its org
 	// is deletion_scheduled: it reaches only exportOnlyRoutes (tenancy design "Export").
 	ExportOnly bool `json:",omitempty"`
+	// CeilingVersion records which hosted session-ceiling policy wrote ExpiresAt
+	// (0 for pre-upgrade or single-tenant sessions). Multi-tenant mode clamps
+	// legacy (0) sessions whose ExpiresAt used the 24h idle window to the 8h
+	// idle deadline and 24h absolute cap.
+	CeilingVersion int `json:",omitempty"`
 	// revocations is Server.revocations+1 as read before a password sign-in
 	// checked the credential; zero skips the check.
 	revocations uint64
@@ -118,20 +123,64 @@ type Session struct {
 }
 
 const (
-	// sessionIdleTimeout is how long a session survives with no requests.
+	// sessionIdleTimeout is how long a single-tenant session survives with no requests.
 	sessionIdleTimeout = 24 * time.Hour
-	// sessionMaxLifetime is the absolute ceiling from IssuedAt, renewals
-	// notwithstanding.
+	// sessionMaxLifetime is the absolute ceiling from IssuedAt in single-tenant mode,
+	// renewals notwithstanding.
 	sessionMaxLifetime = 7 * 24 * time.Hour
+	// Hosted multi-tenant session ceilings (24h absolute / 8h sliding idle; 1h fixed export-only).
+	hostedSessionIdleTimeout    = 8 * time.Hour
+	hostedSessionMaxLifetime    = 24 * time.Hour
+	hostedExportOnlyLifetime    = time.Hour
+	hostedSessionCeilingVersion = 1
 	// sessionSweepInterval is how often StartSessionSweeper reclaims
 	// sessions that expired without anyone presenting them again.
 	sessionSweepInterval = time.Hour
 	// sessionSlideGranularity is how much the idle window must have advanced
 	// before currentUser rewrites a session's ExpiresAt — i.e. the resolution
-	// sessionIdleTimeout is actually enforced at. Noise against a 24-hour horizon,
+	// sessionIdleTimeout is actually enforced at. Noise against the idle horizon,
 	// and it is what keeps the common request path on a read lock.
 	sessionSlideGranularity = 5 * time.Minute
 )
+
+// sessionLifetimes returns (idle, maxLife) for sess under the server's tenancy mode.
+// Single-tenant keeps 24h idle / 7d max unchanged; multi-tenant enforces the hosted
+// ceiling (8h idle / 24h max, or 1h fixed for export-only sessions).
+func (s *Server) sessionLifetimes(sess Session) (idle, maxLife time.Duration) {
+	if !s.multiTenant() {
+		return sessionIdleTimeout, sessionMaxLifetime
+	}
+	if sess.ExportOnly {
+		return hostedExportOnlyLifetime, hostedExportOnlyLifetime
+	}
+	return hostedSessionIdleTimeout, hostedSessionMaxLifetime
+}
+
+// sessionDeadlines returns the effective (idle, absolute) deadlines for sess.
+// Pre-upgrade hosted sessions (CeilingVersion == 0) retain an ExpiresAt computed
+// under the legacy 24h idle timeout, so their idle deadline is clamped to
+// max(IssuedAt, ExpiresAt-24h)+8h without ever extending past ExpiresAt.
+func (s *Server) sessionDeadlines(sess Session) (idleExp, hardExp time.Time) {
+	idle, maxLife := s.sessionLifetimes(sess)
+	idleExp = sess.ExpiresAt
+	hardExp = sess.IssuedAt.Add(maxLife)
+	if s.multiTenant() && !sess.ExportOnly && sess.CeilingVersion < hostedSessionCeilingVersion {
+		lastActive := sess.ExpiresAt.Add(-sessionIdleTimeout)
+		if lastActive.Before(sess.IssuedAt) {
+			lastActive = sess.IssuedAt
+		}
+		if clamped := lastActive.Add(idle); clamped.Before(idleExp) {
+			idleExp = clamped
+		}
+	}
+	return idleExp, hardExp
+}
+
+// sessionExpired reports whether sess has reached its idle or absolute limit at now.
+func (s *Server) sessionExpired(sess Session, now time.Time) bool {
+	idleExp, hardExp := s.sessionDeadlines(sess)
+	return !now.Before(idleExp) || !now.Before(hardExp)
+}
 
 // AuthContext identifies the caller of an authenticated request.
 type AuthContext struct {
@@ -608,7 +657,11 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 		return err
 	}
 	now := time.Now()
-	sess.IssuedAt, sess.ExpiresAt, sess.CSRFToken = now, now.Add(sessionIdleTimeout), csrfToken
+	idle, maxLife := s.sessionLifetimes(sess)
+	sess.IssuedAt, sess.ExpiresAt, sess.CSRFToken = now, now.Add(idle), csrfToken
+	if s.multiTenant() {
+		sess.CeilingVersion = hostedSessionCeilingVersion
+	}
 	if s.shared != nil {
 		if err := s.putSharedSession(r.Context(), token, sess); err != nil {
 			return err
@@ -617,12 +670,20 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 		return err
 	}
 	secure := isRequestSecure(r)
-	http.SetCookie(w, &http.Cookie{Name: "kypost_session", Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
+	sessCookie := &http.Cookie{Name: "kypost_session", Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode}
 	// Deliberately NOT HttpOnly: the frontend must be able to read this and
 	// echo it back as the X-CSRF-Token header (double-submit pattern) — see
 	// csrfCheckOK. It carries no authority on its own without the paired
 	// HttpOnly session cookie, so JS-readability doesn't weaken the session.
-	http.SetCookie(w, &http.Cookie{Name: "csrf_token", Value: csrfToken, Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode})
+	csrfCookie := &http.Cookie{Name: "csrf_token", Value: csrfToken, Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode}
+	if s.multiTenant() {
+		cookieExp := now.Add(maxLife)
+		cookieMaxAge := int(maxLife.Seconds())
+		sessCookie.Expires, sessCookie.MaxAge = cookieExp, cookieMaxAge
+		csrfCookie.Expires, csrfCookie.MaxAge = cookieExp, cookieMaxAge
+	}
+	http.SetCookie(w, sessCookie)
+	http.SetCookie(w, csrfCookie)
 	return nil
 }
 
@@ -1336,8 +1397,8 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	}
 
 	// Idle timeout, then the absolute cap. The cap is checked separately so
-	// that renewing below can never push a session past sessionMaxLifetime.
-	if now.After(sess.ExpiresAt) || now.Sub(sess.IssuedAt) >= sessionMaxLifetime {
+	// that renewing below can never push a session past maxLife.
+	if s.sessionExpired(sess, now) {
 		if s.shared != nil {
 			// Tokens are 24 random bytes, so the row is this session.
 			_ = s.dropSession(r.Context(), cookie.Value)
@@ -1354,17 +1415,19 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	}
 
 	// Sliding idle window for active users; IssuedAt is deliberately carried
-	// through unchanged so the absolute ceiling still applies. Only written when
-	// the window has moved by sessionSlideGranularity — rewriting a 24-hour horizon
-	// because 40 milliseconds elapsed buys nothing and costs an exclusive lock (or a
-	// database write) on the hot path. A lost race to another request's touch is fine.
-	if now.Sub(sess.ExpiresAt.Add(-sessionIdleTimeout)) >= sessionSlideGranularity {
+	// through unchanged and ExpiresAt is clamped to IssuedAt+maxLife so the
+	// absolute ceiling still applies (and export-only sessions stay fixed at 1h).
+	// Only written when the window advances by sessionSlideGranularity (and is
+	// not already clamped at IssuedAt+maxLife) or an unclaimed keyring binding
+	// has expired — rewriting an unchanged clamped session buys nothing and
+	// costs an exclusive lock (or a database write) on every hot-path request.
+	probe := sess
+	if s.advanceSessionOnActivity(&probe, now) {
 		if _, err := s.changeSession(r.Context(), cookie.Value, func(cur *Session) bool {
-			cur.ExpiresAt = now.Add(sessionIdleTimeout)
-			if cur.KeyringBinding != nil && now.Sub(cur.KeyringBindingAt) >= keyringhandoff.BindingTTL {
-				cur.KeyringBinding, cur.KeyringBindingAt, cur.KeyringDelivered = nil, time.Time{}, false // never claimed
+			if s.sessionExpired(*cur, now) {
+				return false
 			}
-			return true
+			return s.advanceSessionOnActivity(cur, now)
 		}); err != nil {
 			return AuthContext{}, false, err
 		}
@@ -1417,6 +1480,50 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		// credential and csrfCheckOK must enforce the double submit.
 		SessionCSRFToken: sess.CSRFToken,
 	}, true, nil
+}
+
+// advanceSessionOnActivity applies activity updates to cur at now (clamped
+// sliding idle window, legacy hosted ceiling migration, and expired unclaimed
+// keyring binding cleanup) and reports whether any field changed so callers
+// skip redundant session writes.
+func (s *Server) advanceSessionOnActivity(cur *Session, now time.Time) bool {
+	changed := false
+	idle, maxLife := s.sessionLifetimes(*cur)
+	hard := cur.IssuedAt.Add(maxLife)
+	if s.multiTenant() && cur.ExportOnly {
+		if cur.ExpiresAt.After(hard) {
+			cur.ExpiresAt = hard
+			changed = true
+		}
+		if cur.CeilingVersion < hostedSessionCeilingVersion {
+			cur.CeilingVersion = hostedSessionCeilingVersion
+			changed = true
+		}
+	} else {
+		next := now.Add(idle)
+		if next.After(hard) {
+			next = hard
+		}
+		switch {
+		case s.multiTenant() && cur.CeilingVersion < hostedSessionCeilingVersion:
+			if cur.ExpiresAt.After(next) {
+				cur.ExpiresAt = next
+			}
+			cur.CeilingVersion = hostedSessionCeilingVersion
+			changed = true
+		case s.multiTenant() && cur.ExpiresAt.After(next):
+			cur.ExpiresAt = next
+			changed = true
+		case next.After(cur.ExpiresAt) && now.Sub(cur.ExpiresAt.Add(-idle)) >= sessionSlideGranularity:
+			cur.ExpiresAt = next
+			changed = true
+		}
+	}
+	if cur.KeyringBinding != nil && now.Sub(cur.KeyringBindingAt) >= keyringhandoff.BindingTTL {
+		cur.KeyringBinding, cur.KeyringBindingAt, cur.KeyringDelivered = nil, time.Time{}, false // never claimed
+		changed = true
+	}
+	return changed
 }
 
 // mustChangePasswordExemptPaths are the only authenticated routes a user with

@@ -31,7 +31,7 @@ var (
 )
 
 // AgentToken is one /mcp credential. Times are unix seconds; LastUsedAt is 0
-// until the token is first presented.
+// until the token is first presented; ExpiresAt is 0 when uncapped (single-tenant).
 type AgentToken struct {
 	ID         string
 	UserID     string
@@ -40,6 +40,7 @@ type AgentToken struct {
 	Scope      string
 	CreatedAt  int64
 	LastUsedAt int64
+	ExpiresAt  int64
 }
 
 // LastActive is when t was last used, or created if never used.
@@ -50,11 +51,11 @@ func (t AgentToken) LastActive() int64 {
 	return t.CreatedAt
 }
 
-const agentTokenColumns = `id,user_id,label,hash,scope,created_at,last_used_at`
+const agentTokenColumns = `id,user_id,label,hash,scope,created_at,last_used_at,expires_at`
 
 func scanAgentToken(row interface{ Scan(...any) error }) (AgentToken, error) {
 	var t AgentToken
-	err := row.Scan(&t.ID, &t.UserID, &t.Label, &t.Hash, &t.Scope, &t.CreatedAt, &t.LastUsedAt)
+	err := row.Scan(&t.ID, &t.UserID, &t.Label, &t.Hash, &t.Scope, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt)
 	return t, err
 }
 
@@ -65,8 +66,8 @@ func (s *Store) CreateAgentToken(ctx context.Context, t AgentToken, max int) err
 		return errors.New("unknown agent token scope")
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO agent_tokens(`+agentTokenColumns+`)
-		SELECT ?,?,?,?,?,?,0 WHERE (SELECT count(*) FROM agent_tokens WHERE user_id=?) < ?`,
-		t.ID, t.UserID, t.Label, t.Hash, t.Scope, t.CreatedAt, t.UserID, max)
+		SELECT ?,?,?,?,?,?,0,? WHERE (SELECT count(*) FROM agent_tokens WHERE user_id=?) < ?`,
+		t.ID, t.UserID, t.Label, t.Hash, t.Scope, t.CreatedAt, t.ExpiresAt, t.UserID, max)
 	if err != nil {
 		return err
 	}
@@ -109,6 +110,29 @@ func (s *Store) SetAgentTokenScope(ctx context.Context, userID, id, scope string
 		return errors.New("unknown agent token scope")
 	}
 	return s.oneAgentToken(s.db.ExecContext(ctx, `UPDATE agent_tokens SET scope=? WHERE id=? AND user_id=?`, scope, id, userID))
+}
+
+// RenewAgentToken rotates userID's token id to a fresh secret hash and lifetime.
+func (s *Store) RenewAgentToken(ctx context.Context, userID, id, hash string, createdAt, expiresAt int64) error {
+	return s.oneAgentToken(s.db.ExecContext(ctx,
+		`UPDATE agent_tokens SET hash=?, created_at=?, last_used_at=0, expires_at=? WHERE id=? AND user_id=?`,
+		hash, createdAt, expiresAt, id, userID))
+}
+
+// BackfillAgentTokenExpiry populates expires_at on legacy rows (expires_at = 0):
+// created_at + ttlSeconds when still in the future, otherwise now + ttlSeconds
+// so older tokens are never silently invalidated on upgrade. Empty userID/id
+// scopes to all rows.
+func (s *Store) BackfillAgentTokenExpiry(ctx context.Context, now, ttlSeconds int64, userID, id string) error {
+	fallback := now + ttlSeconds
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_tokens
+		SET expires_at = CASE
+			WHEN created_at > 0 AND created_at + ? > ? THEN created_at + ?
+			ELSE ?
+		END
+		WHERE expires_at = 0 AND (?='' OR user_id=?) AND (?='' OR id=?)`,
+		ttlSeconds, now, ttlSeconds, fallback, userID, userID, id, id)
+	return err
 }
 
 // DeleteAgentToken revokes userID's token id.
