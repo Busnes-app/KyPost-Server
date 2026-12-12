@@ -18,6 +18,7 @@ import (
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -28,13 +29,24 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
+type userStoreFlightKey struct {
+	kind   string
+	userID string
+}
+
+type userStoreFlight struct {
+	done chan struct{}
+	val  any
+	err  error
+}
+
 // getOrCreateUserStore returns the cached per-user store, constructing and
 // caching it on first access, and stamps the user as recently seen so
 // sweepIdleUserStores can reclaim them. Shared by the userStore/
 // userContactsStore/userGroupsStore/userRulesStore/userMailCacheStore getters
 // below, which otherwise differ only in which map and constructor they use.
-func getOrCreateUserStore[T any](mu *sync.Mutex, cache map[string]T, lastSeen map[string]time.Time, userID string, construct func() (T, error)) (T, error) {
-	return acquireUserStore(mu, cache, lastSeen, userID, construct, true)
+func getOrCreateUserStore[T any](mu *sync.Mutex, cache map[string]T, lastSeen map[string]time.Time, flights *map[userStoreFlightKey]*userStoreFlight, kind, userID string, construct func() (T, error)) (T, error) {
+	return acquireUserStore(mu, cache, lastSeen, flights, kind, userID, construct, true)
 }
 
 // acquireUserStore is getOrCreateUserStore with control over whether the access
@@ -51,26 +63,72 @@ func getOrCreateUserStore[T any](mu *sync.Mutex, cache map[string]T, lastSeen ma
 //
 // The store is still constructed and cached when absent; only the "recently
 // seen" claim is withheld, because it would not be true.
-func acquireUserStore[T any](mu *sync.Mutex, cache map[string]T, lastSeen map[string]time.Time, userID string, construct func() (T, error), touch bool) (T, error) {
+//
+// construct runs outside mu with per-(kind, userID) singleflight so cold
+// database/file opens for one user never stall other users behind s.userMu.
+func acquireUserStore[T any](mu *sync.Mutex, cache map[string]T, lastSeen map[string]time.Time, flights *map[userStoreFlightKey]*userStoreFlight, kind, userID string, construct func() (T, error), touch bool) (T, error) {
+	key := userStoreFlightKey{kind: kind, userID: userID}
 	mu.Lock()
-	defer mu.Unlock()
 	if touch {
 		lastSeen[userID] = time.Now()
 	}
 	if st, ok := cache[userID]; ok {
+		mu.Unlock()
 		return st, nil
 	}
-	st, err := construct()
+	if *flights == nil {
+		*flights = map[userStoreFlightKey]*userStoreFlight{}
+	}
+	if f, busy := (*flights)[key]; busy {
+		mu.Unlock()
+		<-f.done
+		if f.err != nil {
+			var zero T
+			return zero, f.err
+		}
+		if f.val == nil {
+			var zero T
+			return zero, errors.New("store constructor panicked")
+		}
+		return f.val.(T), nil
+	}
+	f := &userStoreFlight{done: make(chan struct{})}
+	(*flights)[key] = f
+	mu.Unlock()
+
+	var st T
+	var err error
+	completed := false
+	defer func() {
+		if !completed {
+			mu.Lock()
+			delete(*flights, key)
+			close(f.done)
+			mu.Unlock()
+		}
+	}()
+	st, err = construct()
+	completed = true
+
+	mu.Lock()
+	delete(*flights, key)
+	f.val, f.err = st, err
+	if err == nil {
+		cache[userID] = st
+		// A store this pass constructed still needs an entry, or it is invisible to
+		// the sweep and leaks for the process lifetime. Stamp it only if it is new,
+		// so a genuinely idle user's existing timestamp is not refreshed.
+		if touch {
+			lastSeen[userID] = time.Now()
+		} else if _, known := lastSeen[userID]; !known {
+			lastSeen[userID] = time.Now()
+		}
+	}
+	close(f.done)
+	mu.Unlock()
 	if err != nil {
 		var zero T
 		return zero, err
-	}
-	cache[userID] = st
-	// A store this pass constructed still needs an entry, or it is invisible to
-	// the sweep and leaks for the process lifetime. Stamp it only if it is new,
-	// so a genuinely idle user's existing timestamp is not refreshed.
-	if _, known := lastSeen[userID]; !known {
-		lastSeen[userID] = time.Now()
 	}
 	return st, nil
 }
@@ -83,7 +141,7 @@ func (s *Server) userStoreForMaintenance(userID string) (*state.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return acquireUserStore(&s.userMu, s.userStores, s.userLastSeen, userID, func() (*state.Store, error) {
+	return acquireUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", userID, func() (*state.Store, error) {
 		if source != "" {
 			return state.OpenNative(s.userStateDir(userID), source)
 		}
@@ -270,12 +328,41 @@ func (s *Server) userStore(userID string) (*state.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, userID, func() (*state.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", userID, func() (*state.Store, error) {
 		if source != "" {
 			return state.OpenNative(s.userStateDir(userID), source)
 		}
 		return state.New(s.userStateDir(userID))
 	})
+}
+
+// userSubscriberID reads the authenticated user's notification subscriber ID
+// for GET /api/auth/me without re-running full native-authority and mailbox.db
+// preparation validation on every poll. Callers must already have authenticated
+// u (including active status and restore-hold checks via currentUser). Native
+// accounts still open only existing source-bound state.db via state.OpenNative
+// (never creating missing storage); all operational, pairing and mail routes
+// continue to use userStore with full validateUserStorage.
+func (s *Server) userSubscriberID(u users.User) string {
+	if u.ID == "" {
+		return ""
+	}
+	if u.NativeMailboxIssuer != "" && u.NativeMailboxSource == "" {
+		return ""
+	}
+	if u.NativeMailboxSource != "" && !fsutil.SafePathComponent(u.ID) {
+		return ""
+	}
+	store, err := getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", u.ID, func() (*state.Store, error) {
+		if u.NativeMailboxSource != "" {
+			return state.OpenNative(s.userStateDir(u.ID), u.NativeMailboxSource)
+		}
+		return state.New(s.userStateDir(u.ID))
+	})
+	if err != nil {
+		return ""
+	}
+	return store.SubscriberID()
 }
 
 // Only credential deletion/rotation may open held native state. Do not cache it
@@ -314,7 +401,7 @@ func (s *Server) storeFor(r *http.Request) (*state.Store, error) {
 }
 
 func (s *Server) userContactsStore(userID string) (*contacts.Store, error) {
-	return getOrCreateUserStore(&s.userMu, s.userContacts, s.userLastSeen, userID, func() (*contacts.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userContacts, s.userLastSeen, &s.userStoreFlight, "contacts", userID, func() (*contacts.Store, error) {
 		return contacts.New(s.userStateDir(userID))
 	})
 }
@@ -331,7 +418,7 @@ func (s *Server) contactsFor(r *http.Request) (*contacts.Store, error) {
 }
 
 func (s *Server) userSendAsStore(userID string) (*sendas.Store, error) {
-	return getOrCreateUserStore(&s.userMu, s.userSendAs, s.userLastSeen, userID, func() (*sendas.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userSendAs, s.userLastSeen, &s.userStoreFlight, "sendas", userID, func() (*sendas.Store, error) {
 		return sendas.New(s.userStateDir(userID))
 	})
 }
@@ -347,7 +434,7 @@ func (s *Server) sendAsFor(r *http.Request) (*sendas.Store, error) {
 }
 
 func (s *Server) userGroupsStore(userID string) (*groups.Store, error) {
-	return getOrCreateUserStore(&s.userMu, s.userGroups, s.userLastSeen, userID, func() (*groups.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userGroups, s.userLastSeen, &s.userStoreFlight, "groups", userID, func() (*groups.Store, error) {
 		return groups.New(s.userStateDir(userID))
 	})
 }
@@ -363,7 +450,7 @@ func (s *Server) groupsFor(r *http.Request) (*groups.Store, error) {
 }
 
 func (s *Server) userRulesStore(userID string) (*rules.Store, error) {
-	return getOrCreateUserStore(&s.userMu, s.userRules, s.userLastSeen, userID, func() (*rules.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userRules, s.userLastSeen, &s.userStoreFlight, "rules", userID, func() (*rules.Store, error) {
 		return rules.New(s.userStateDir(userID))
 	})
 }
@@ -433,7 +520,7 @@ func (s *Server) userMailCacheStore(userID string) (*mailcache.Store, error) {
 // the ledger); "" is the primary.
 func (s *Server) mailboxCacheStore(userID, mailboxID string) (*mailcache.Store, error) {
 	key := cmp.Or(mailboxID, userID)
-	return getOrCreateUserStore(&s.userMu, s.userMailCache, s.userLastSeen, key, func() (*mailcache.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userMailCache, s.userLastSeen, &s.userStoreFlight, "mailcache", key, func() (*mailcache.Store, error) {
 		return mailcache.New(s.mailboxStateDir(userID, mailboxID))
 	})
 }
@@ -458,7 +545,7 @@ func (s *Server) mailboxStore(ctx context.Context, userID, mailboxID string) (*s
 	if err != nil {
 		return nil, err
 	}
-	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, mailboxID, func() (*state.Store, error) {
+	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", mailboxID, func() (*state.Store, error) {
 		return state.OpenNative(a.Dir(s.stateDir), a.Source)
 	})
 }

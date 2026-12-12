@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"context"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -24,8 +26,16 @@ import (
 // minStorageWant is the least headroom asked for; more when the org grew faster.
 const minStorageWant = 256 << 20
 
-// readOrgMailboxUsage is the report's storage-read seam; writes never call it.
+// storageRefreshLead refreshes an idle org's grant once half of GrantTTL remains, leaving
+// several retry cycles before fail-closed expiry without scanning quiet orgs every minute.
+const storageRefreshLead = tenancy.GrantTTL / 2
+
+// readOrgMailboxUsage is the report's per-mailbox storage-read seam; writes never call it.
 var readOrgMailboxUsage = mailbox.ReadUsage
+
+// storageScanHook, when set by tests, runs at chunk measurement boundaries so tests can
+// interleave holding imports between held-byte and mailbox-usage reads.
+var storageScanHook func(stage string)
 
 // reportMailboxes reads the ledger's mailbox rows once for a whole report and answers each
 // member from them. It only sizes storage and grants nothing. If the one read fails, each
@@ -43,7 +53,10 @@ func (s *Server) reportMailboxes() func(id string) ([]sso.NativeMailbox, error) 
 }
 
 // orgUsage measures only the supplied members' mailboxes and photos, during a report.
-func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, held func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
+// Mailboxes present in mailboxUsages pair with the post-scan heldByMailbox snapshot;
+// unbatched mailboxes read mailbox usage first and live held bytes second so an import
+// moving a message out of holding cannot be double-counted.
+func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, mailboxUsages map[string]mailbox.Usage, heldByMailbox map[string]int64, heldLive func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
 	var total int64
 	for _, id := range ids {
 		photos, ok := photoBytes[id]
@@ -62,18 +75,92 @@ func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, held func(m
 			if m.Dir == "" {
 				continue
 			}
-			u, err := readOrgMailboxUsage(filepath.Join(m.Dir, "mailbox"))
-			if err != nil {
-				return 0, err
-			}
-			h, err := held(m.ID)
-			if err != nil {
-				return 0, err
+			dir := filepath.Join(m.Dir, "mailbox")
+			u, ok := mailboxUsages[dir]
+			var h int64
+			if ok {
+				h = heldByMailbox[m.ID]
+			} else {
+				if u, err = readOrgMailboxUsage(dir); err != nil {
+					return 0, err
+				}
+				if h, err = heldLive(m.ID); err != nil {
+					return 0, err
+				}
 			}
 			total += u.Bytes + h
 		}
 	}
 	return total, nil
+}
+
+func batchMailboxUsage() bool {
+	return dbbackend.Postgres() && reflect.ValueOf(readOrgMailboxUsage).Pointer() == reflect.ValueOf(mailbox.ReadUsage).Pointer()
+}
+
+func chunkHasHeld(orgs []tenancy.StorageReportOrg, mailboxesOf func(id string) ([]sso.NativeMailbox, error), held map[string]int64) bool {
+	if len(held) == 0 {
+		return false
+	}
+	for _, org := range orgs {
+		for _, id := range org.UserIDs {
+			boxes, err := mailboxesOf(id)
+			if err != nil {
+				continue
+			}
+			for _, m := range boxes {
+				if held[m.ID] > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func dropShrunkHeld(orgs []tenancy.StorageReportOrg, mailboxesOf func(id string) ([]sso.NativeMailbox, error), usages map[string]mailbox.Usage, before, after map[string]int64) {
+	for _, org := range orgs {
+		for _, id := range org.UserIDs {
+			boxes, err := mailboxesOf(id)
+			if err != nil {
+				continue
+			}
+			for _, m := range boxes {
+				if m.Dir != "" && after[m.ID] < before[m.ID] {
+					delete(usages, filepath.Join(m.Dir, "mailbox"))
+				}
+			}
+		}
+	}
+}
+
+// mailboxUsagesOf reads every member mailbox's usage counters for orgs across bounded
+// read-only PostgreSQL batch transactions. Tests that replace readOrgMailboxUsage exercise
+// the single-mailbox seam directly. A failed or partial batch returns what it read, and
+// orgUsage falls back per mailbox so one unreadable schema skips only its own org.
+func (s *Server) mailboxUsagesOf(ctx context.Context, orgs []tenancy.StorageReportOrg, mailboxesOf func(id string) ([]sso.NativeMailbox, error)) map[string]mailbox.Usage {
+	if reflect.ValueOf(readOrgMailboxUsage).Pointer() != reflect.ValueOf(mailbox.ReadUsage).Pointer() {
+		return nil
+	}
+	var dirs []string
+	for _, org := range orgs {
+		for _, id := range org.UserIDs {
+			boxes, err := mailboxesOf(id)
+			if err != nil {
+				continue
+			}
+			for _, m := range boxes {
+				if m.Dir != "" {
+					dirs = append(dirs, filepath.Join(m.Dir, "mailbox"))
+				}
+			}
+		}
+	}
+	usages, err := mailbox.ReadUsageMany(ctx, dirs)
+	if err != nil && ctx.Err() != nil {
+		return nil
+	}
+	return usages
 }
 
 // photoBytesOf reads every member's photo directory of orgs in one query. A failed read
@@ -142,22 +229,56 @@ func (s *Server) StoragePoolCheck(ctx context.Context, owner mailbox.Owner, add 
 	return s.orgPoolRoom(ctx, org, add)
 }
 
-// reportStorage sends KyPost's usage for every cached org but the staff org and deleted
-// ones, and records each grant. The expiry runs from the time the request was sent, so a
-// slow answer only shortens it. A stale answer keeps the current grant; an unknown org's
-// grant is zeroed. A failed batch is retried at the next poll.
-func (s *Server) reportStorage(ctx context.Context) error {
-	orgs, err := tenancy.StorageReportOrgs(ctx, s.tenancy, s.staffOrg)
+// StoragePoolCommit is the mailbox.PoolCommit for this server's tenancy.db: durably marks
+// the owner's org dirty after a mailbox write commits so reportDueStorage picks it up even
+// if earlier reports ran while the writer was paused between reservation and commit.
+func (s *Server) StoragePoolCommit(ctx context.Context, owner mailbox.Owner) {
+	if !s.multiTenant() {
+		return
+	}
+	org, err := tenancy.SubjectOrg(ctx, s.tenancy, owner.Issuer, owner.Subject)
+	if err != nil || org == "" || org == s.staffOrg {
+		return
+	}
+	_ = tenancy.MarkStorageDirty(ctx, s.tenancy, org)
+}
+
+func (s *Server) markOrgStorageDirty(ctx context.Context, org string) {
+	if !s.multiTenant() || org == "" || org == s.staffOrg {
+		return
+	}
+	_ = tenancy.MarkStorageDirty(ctx, s.tenancy, org)
+}
+
+// reportDueStorage reports only orgs that need a refresh now: missing or approaching
+// expiry, local reservations since the last report, low remaining headroom, or an active
+// overrun. StartOrgPoller calls it every minute so idle orgs skip measurement until due.
+func (s *Server) reportDueStorage(ctx context.Context, now time.Time) error {
+	orgs, err := tenancy.StorageReportOrgs(ctx, s.tenancy, s.staffOrg, tenancy.StorageReportDue{
+		RenewBefore: now.Add(storageRefreshLead),
+		MinHeadroom: minStorageWant / 2,
+	})
 	if err != nil {
 		return err
+	}
+	return s.reportStorageOrgs(ctx, orgs, true)
+}
+
+func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageReportOrg, skipIfEmpty bool) error {
+	if skipIfEmpty && len(orgs) == 0 {
+		return nil
 	}
 	dir, ok := s.ssoStore.Load().SuiteDirectory()
 	if !ok {
 		return errNoSuiteDirectory
 	}
-	// Open the spool once per report, but read only each org's own mailboxes.
+	if len(orgs) == 0 {
+		return nil
+	}
+	// Open the spool once per report; each chunk coordinates held-byte snapshots with
+	// mailbox reads so an import moving a message out of holding is never double-counted.
 	return s.withHolding(func(h *ingress.Store) error {
-		heldOf := func(id string) (int64, error) {
+		heldLive := func(id string) (int64, error) {
 			if h == nil {
 				return 0, nil
 			}
@@ -210,8 +331,43 @@ func (s *Server) reportStorage(ctx context.Context) error {
 				pending = pending[:0]
 				sums := make([]int64, 0, len(chunk))
 				photos := s.photoBytesOf(chunk)
+				var usages map[string]mailbox.Usage
+				var heldByMailbox map[string]int64
+				if round == 0 && batchMailboxUsage() {
+					var heldBefore map[string]int64
+					if h != nil {
+						var err error
+						if heldBefore, err = h.HeldBytesByMailbox(ctx); err != nil {
+							return err
+						}
+					}
+					if storageScanHook != nil {
+						storageScanHook("before_mailbox")
+					}
+					usages = s.mailboxUsagesOf(ctx, chunk, mailboxesOf)
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if storageScanHook != nil {
+						storageScanHook("after_mailbox")
+					}
+					if h != nil && len(usages) > 0 {
+						if chunkHasHeld(chunk, mailboxesOf, heldBefore) {
+							var err error
+							if heldByMailbox, err = h.HeldBytesByMailbox(ctx); err != nil {
+								return err
+							}
+							dropShrunkHeld(chunk, mailboxesOf, usages, heldBefore, heldByMailbox)
+						} else {
+							heldByMailbox = heldBefore
+						}
+					}
+				} else if storageScanHook != nil {
+					storageScanHook("before_mailbox")
+					storageScanHook("after_mailbox")
+				}
 				for _, org := range chunk {
-					n, err := s.orgUsage(org.UserIDs, photos, heldOf, mailboxesOf)
+					n, err := s.orgUsage(org.UserIDs, photos, usages, heldByMailbox, heldLive, mailboxesOf)
 					if err != nil {
 						failed = append(failed, org)
 						continue
@@ -227,7 +383,7 @@ func (s *Server) reportStorage(ctx context.Context) error {
 					return err
 				}
 				for i, org := range pending {
-					used[org.ID] = tenancy.Grant{Used: sums[i], Admitted: org.Admitted}
+					used[org.ID] = tenancy.Grant{Used: sums[i], Admitted: org.Admitted, DirtyGen: org.DirtyGen}
 					batch = append(batch, tenancy.StorageReport{OrgID: org.ID, UsedBytes: sums[i], Seq: seqs[i], WantBytes: max(minStorageWant, 2*(sums[i]-lasts[i].Reported))})
 				}
 				if err := flush(); err != nil {

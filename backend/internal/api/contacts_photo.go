@@ -179,6 +179,7 @@ func (s *Server) storeContactPhoto(userID string, body []byte) (string, error) {
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
 		}
+		reserved := false
 		if errors.Is(readErr, os.ErrNotExist) {
 			used, uerr := s.contactPhotoBytesUsed(userID)
 			// Refuse when the quota cannot be measured. Skipping the check on a
@@ -194,8 +195,15 @@ func (s *Server) storeContactPhoto(userID string, body []byte) (string, error) {
 			if err := s.photoPoolRoom(userID, int64(len(body))); err != nil {
 				return err
 			}
+			reserved = true
 		}
-		return photo.WriteWithDirectoryLimit(body, maxContactPhotoBytesPerUser)
+		if err := photo.WriteWithDirectoryLimit(body, maxContactPhotoBytesPerUser); err != nil {
+			return err
+		}
+		if reserved {
+			s.markPhotoStorageDirty(userID)
+		}
+		return nil
 	}); err != nil {
 		return "", err
 	}
@@ -216,6 +224,19 @@ func (s *Server) photoPoolRoom(userID string, n int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return s.orgPoolRoom(ctx, u.OrgID, n)
+}
+
+func (s *Server) markPhotoStorageDirty(userID string) {
+	if !s.multiTenant() {
+		return
+	}
+	u, err := s.users.Get(userID)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s.markOrgStorageDirty(ctx, u.OrgID)
 }
 
 // contactPhotoBytesUsed totals the bytes in a user's photo directory. A missing

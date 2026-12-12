@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
 func quietLogger(t *testing.T) *logging.Logger {
@@ -89,5 +91,114 @@ func TestHealthRestartWaitsForInFlightSweeper(t *testing.T) {
 	}
 	if err := healthRestart(ctx); !errors.Is(err, errUnhealthy) {
 		t.Fatalf("healthRestart = %v, want errUnhealthy", err)
+	}
+}
+
+// Calling wait before ctx is canceled must wait for cancellation before starting the
+// shutdown drain timer, never evicting live sweepers after drain elapses.
+func TestRunSweepersWaitsForCancelBeforeDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var logs syncBuffer
+	logger, err := logging.NewWithOutput(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var finished atomic.Bool
+	wait := runSweepers(ctx, logger, 50*time.Millisecond, func(ctx context.Context) {
+		<-ctx.Done()
+		finished.Store(true)
+	})
+	returned := make(chan struct{})
+	go func() {
+		wait()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+		t.Fatalf("wait returned while ctx was still live (logs: %s)", logs.String())
+	case <-time.After(150 * time.Millisecond):
+	}
+	if strings.Contains(logs.String(), "background sweepers still running at shutdown") {
+		t.Fatalf("drain timeout logged while live: %s", logs.String())
+	}
+	cancel()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not return after cancel")
+	}
+	if !finished.Load() {
+		t.Fatal("sweeper did not observe cancel before wait returned")
+	}
+	if strings.Contains(logs.String(), "background sweepers still running at shutdown") {
+		t.Fatalf("unexpected shutdown timeout log: %s", logs.String())
+	}
+}
+
+// The elected api-sweepers owner stays elected past 2*sweeperDrain while owned is live,
+// never logs a shutdown drain timeout while running, and releases the role cleanly on cancel.
+func TestStartBackgroundSweepersHoldsRolePastDrain(t *testing.T) {
+	oldDrain := sweeperDrain
+	sweeperDrain = 50 * time.Millisecond
+	t.Cleanup(func() { sweeperDrain = oldDrain })
+
+	d := newGracefulShutdownTestDeps(t)
+	var logs syncBuffer
+	logger, err := logging.NewWithOutput(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.logger = logger
+	srv := newAPIServer(d, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wait := startBackgroundSweepers(ctx, srv, d)
+	defer func() {
+		cancel()
+		wait()
+	}()
+
+	roleHeld := func() bool {
+		won, err := d.store.WithLock(context.Background(), "role:"+worker.RoleAPISweepers, func(context.Context) error {
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("probe role lock: %v", err)
+		}
+		return !won
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !roleHeld() {
+		if time.Now().After(deadline) {
+			t.Fatal("startBackgroundSweepers never acquired api-sweepers role")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Wait past election grace plus 3*sweeperDrain; role must remain continuously held.
+	time.Sleep(electionOptions().Grace + 3*sweeperDrain)
+	if !roleHeld() {
+		t.Fatalf("api-sweepers role dropped while ctx was live (logs: %s)", logs.String())
+	}
+	if strings.Contains(logs.String(), "background sweepers still running at shutdown") {
+		t.Fatalf("drain timeout logged while api-sweepers was live: %s", logs.String())
+	}
+
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("startBackgroundSweepers did not drain after cancel")
+	}
+	if roleHeld() {
+		t.Fatal("api-sweepers role remained held after cancel and wait")
 	}
 }

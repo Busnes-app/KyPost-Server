@@ -600,7 +600,11 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	if err = change(ctx, tx, id, folder, false); err != nil {
 		return 0, err
 	}
-	return id, commitBody(tx, pending)
+	if err = commitBody(tx, pending); err != nil {
+		return 0, err
+	}
+	s.notifyPoolCommit(ctx)
+	return id, nil
 }
 
 func change(ctx context.Context, tx *sql.Tx, id int64, folder string, removed bool) error {
