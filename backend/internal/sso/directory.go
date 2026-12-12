@@ -148,6 +148,9 @@ type directoryEvent struct {
 	Issuer    string `json:"issuer"`
 	Digest    string `json:"digest"`
 	ExpiresAt int64  `json:"expiresAt"`
+	// Pending marks an erasure reserved before its purge ran. It keeps the
+	// event ID for this issuer and digest only; the retry resumes it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // ErrDirectoryConflict refuses an event the fence cannot order: a revision
@@ -222,7 +225,9 @@ func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, 
 			if seen.Issuer != issuer || seen.Digest != digest {
 				return ErrDirectoryConflict
 			}
-			return nil
+			if !seen.Pending {
+				return nil
+			}
 		}
 		prior := f.Directory[key]
 		// A release wrote this row inactive from signed evidence; the
@@ -288,7 +293,7 @@ func (s *LifecycleStore) directoryEventSeen(ctx context.Context, issuer, eventID
 		if e.Issuer != issuer || e.Digest != digest {
 			return ErrDirectoryConflict
 		}
-		seen = true
+		seen = !e.Pending
 		return nil
 	})
 	return seen, err
@@ -312,20 +317,51 @@ func (s *LifecycleStore) recordDirectoryEventHeld(ctx context.Context, issuer st
 			if seen.Issuer != issuer || seen.Digest != digest {
 				return ErrDirectoryConflict
 			}
-			return nil
+			if !seen.Pending {
+				return nil
+			}
 		}
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
 		return w.PutLifecycle(f)
 	})
 }
 
+// reserveDirectoryEventHeld commits ev.ID as pending for issuer and digest before
+// the purge runs, so no other replica can start a purge under the same ID. It
+// reports whether the event is already applied; a pending match resumes.
+func (s *LifecycleStore) reserveDirectoryEventHeld(ctx context.Context, issuer string, ev syncauth.Event, digest string) (bool, error) {
+	var applied bool
+	err := s.authority().Update(ctx, func(w authorityWriter) error {
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		now := time.Now().Unix()
+		for id, e := range f.Events {
+			if e.ExpiresAt < now {
+				delete(f.Events, id)
+			}
+		}
+		if seen, ok := f.Events[ev.ID]; ok {
+			if seen.Issuer != issuer || seen.Digest != digest {
+				return ErrDirectoryConflict
+			}
+			applied = !seen.Pending
+			return nil
+		}
+		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix(), Pending: true}
+		return w.PutLifecycle(f)
+	})
+	return applied, err
+}
+
 // ApplyDirectoryErasure applies a signed user.erased under the global directory
-// fence (vol.FenceSSOLifecycle): it checks the replay ledger before running
-// beforeApply (which records the purge), then applies the removal and records
-// ev.ID before releasing the fence. Simultaneous events reusing ev.ID across
-// different orgs serialize on the global fence so at most one persists a purge
-// and conflicting deliveries return ErrDirectoryConflict without invoking
-// beforeApply. A revision-fence conflict is not a failure for erasure: ev.ID is
+// fence (vol.FenceSSOLifecycle). It first commits ev.ID as pending in the replay
+// ledger, then runs beforeApply (which records the purge), then applies the
+// removal and marks ev.ID applied. The reservation is its own commit, so a crash
+// after the purge leaves the ID held: the identical retry resumes, and a
+// conflicting delivery (other digest, so other org or body) returns
+// ErrDirectoryConflict without invoking beforeApply, on any replica. A revision-fence conflict is not a failure for erasure: ev.ID is
 // still recorded under the same fence and the returned status is "erased".
 func (s *LifecycleStore) ApplyDirectoryErasure(
 	ctx context.Context,
@@ -347,11 +383,11 @@ func (s *LifecycleStore) ApplyDirectoryErasure(
 		return "", err
 	}
 	defer release()
-	seen, err := s.directoryEventSeen(ctx, issuer, ev.ID, digest)
+	applied, err := s.reserveDirectoryEventHeld(ctx, issuer, ev, digest)
 	if err != nil {
 		return "", err
 	}
-	if seen {
+	if applied {
 		return DirectoryAlreadyApplied, nil
 	}
 	if beforeApply != nil {

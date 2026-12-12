@@ -124,11 +124,20 @@ func (s *Server) recordStepUp(token string) {
 	}
 }
 
+// stepUpClockSkew is how far ahead of this replica's clock a stamp may be: the
+// session is shared, and another replica's clock may run slightly fast.
+const stepUpClockSkew = 30 * time.Second
+
 // stepUpFresh reports whether this request's session stepped up within the
-// last d. A request without a session (a paired device) never has.
+// last d. A request without a session (a paired device) never has. A stamp
+// more than stepUpClockSkew in the future is not fresh.
 func (s *Server) stepUpFresh(r *http.Request, d time.Duration) bool {
 	sess, _, ok := s.sessionOf(r)
-	return ok && !sess.SteppedUpAt.IsZero() && time.Since(sess.SteppedUpAt) <= d
+	if !ok || sess.SteppedUpAt.IsZero() {
+		return false
+	}
+	age := time.Since(sess.SteppedUpAt)
+	return age >= -stepUpClockSkew && age <= d
 }
 
 // confirmSecondFactor verifies a TOTP code, or a one-time recovery code in its

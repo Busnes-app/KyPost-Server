@@ -41,6 +41,10 @@ var purgeStepHook func(step int) error
 // in eraseMember so concurrency tests can deterministically force overlap.
 var eraseBeforePurgeHook func(scope tenancy.PurgeScope)
 
+// eraseAfterPurgeHook is a test seam called once the purge row is committed; its error
+// stands in for a crash before the replay ledger is completed.
+var eraseAfterPurgeHook func() error
+
 // runPurges starts a purge for every deleted org without one, then runs every live purge.
 func (s *Server) runPurges(ctx context.Context, now time.Time) error {
 	orgs, err := tenancy.DeletedOrgs(ctx, s.tenancy)
@@ -640,6 +644,9 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 				if err := s.beginPurgeHeld(ctx, scope, time.Now()); err != nil {
 					beginFailed = true
 					return err
+				}
+				if eraseAfterPurgeHook != nil {
+					return eraseAfterPurgeHook()
 				}
 				return nil
 			},
