@@ -10,6 +10,7 @@
 package sso
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -113,6 +114,32 @@ func NewStoreWithState(configDir, stateDir string) *Store {
 func (s *Store) Load() SSOSettings {
 	s.loads.Add(1)
 	return s.loadUnlocked()
+}
+
+// LoadStrict reads and parses SSO settings without falling back to defaults.
+// Read, missing-document, malformed JSON, non-object JSON, and disallowed-issuer
+// errors are returned so callers that emit revocation signals fail closed (503)
+// rather than treating a storage fault as disabled SSO.
+func (s *Store) LoadStrict(ctx context.Context) (SSOSettings, error) {
+	s.loads.Add(1)
+	data, err := vol.OpenDocument(s.path).ReadContext(ctx)
+	if err != nil {
+		return SSOSettings{}, err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return SSOSettings{}, errors.New("sso settings: expected JSON object")
+	}
+	var cfg SSOSettings
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return SSOSettings{}, err
+	}
+	if cfg.Enabled && config.MultiTenantBuild {
+		if err := config.CheckBuildIssuer(cfg.IssuerURL); err != nil {
+			return SSOSettings{}, err
+		}
+	}
+	return cfg, nil
 }
 
 func (s *Store) loadUnlocked() SSOSettings {
@@ -749,6 +776,10 @@ func (c *SSOTokenClaims) freshAuthTime(start, now time.Time) bool {
 	return !at.Before(start.Truncate(time.Second)) && !at.After(now) && !at.After(time.Unix(c.IssuedAt, 0))
 }
 
+// ErrCodeExpired indicates the provider rejected the authorization code with
+// OAuth2 error "invalid_grant" (e.g. expired or already redeemed).
+var ErrCodeExpired = errors.New("authorization code expired")
+
 // Exchange redeems the authorization code and returns claims only from an ID
 // token that verified against the provider's JWKS.
 func (p *Provider) Exchange(ctx context.Context, code, codeVerifier, nonce string) (*SSOTokenClaims, error) {
@@ -756,6 +787,10 @@ func (p *Provider) Exchange(ctx context.Context, code, codeVerifier, nonce strin
 
 	tok, err := p.oauth.Exchange(ctx, code, oauth2.SetAuthURLParam("code_verifier", codeVerifier))
 	if err != nil {
+		var ret *oauth2.RetrieveError
+		if errors.As(err, &ret) && ret.ErrorCode == "invalid_grant" {
+			return nil, fmt.Errorf("token exchange failed: %w: %w", ErrCodeExpired, err)
+		}
 		return nil, fmt.Errorf("token exchange failed: %w", err)
 	}
 

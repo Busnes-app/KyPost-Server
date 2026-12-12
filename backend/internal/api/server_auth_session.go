@@ -120,6 +120,14 @@ type Session struct {
 	InitialKeyUntil time.Time `json:",omitzero"`
 	InitialKeyFP    string    `json:",omitempty"`
 	InitialKeyRev   uint64    `json:",omitempty"`
+	// NativeSetupOnly marks a 5-minute narrow native Android setup token (kyp_setup_...)
+	// accepted ONLY on POST /api/auth/sso/keyring-binding, POST /api/pgp/identity/client,
+	// and POST /api/pgp/identity/pqc via withNativeSetupAuth; rejected by currentUser and sessionOf.
+	// NativeSetupDeviceID and NativeSetupSecretHash bind it to its paired NativeDevice so
+	// removing, unpairing, deregistering, or replacing the device revokes the setup token.
+	NativeSetupOnly       bool   `json:",omitempty"`
+	NativeSetupDeviceID   string `json:",omitempty"`
+	NativeSetupSecretHash string `json:",omitempty"`
 }
 
 const (
@@ -693,10 +701,10 @@ func (s *Server) putSession(token string, sess Session) error {
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
 	if sess.SSO.Subject != "" && sess.SSOEpoch != s.ssoEpoch.Load() {
-		return errors.New("SSO settings changed during sign-in")
+		return fmt.Errorf("%w: SSO settings changed during sign-in", state.ErrSessionFenced)
 	}
 	if sess.revocations != 0 && s.revokedAt[sess.UserID] >= sess.revocations {
-		return errors.New("account credentials were revoked during sign-in")
+		return fmt.Errorf("%w: account credentials were revoked during sign-in", state.ErrSessionFenced)
 	}
 	s.sessions[token] = sess
 	return nil
@@ -717,7 +725,7 @@ func (s *Server) putSharedSession(ctx context.Context, token string, sess Sessio
 	defer cancel()
 	err = s.shared.PutSession(ctx, sessionHash(token), sess.UserID, sess.SSO.Subject, data, sess.ExpiresAt.UnixMilli(), fence)
 	if errors.Is(err, state.ErrSessionFenced) {
-		return errors.New("credentials or SSO settings changed during sign-in")
+		return fmt.Errorf("%w: credentials or SSO settings changed during sign-in", state.ErrSessionFenced)
 	}
 	return err
 }
@@ -1215,6 +1223,14 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !ok {
+			if errors.Is(err, errMailDeviceRevoked) {
+				writeNativeError(w, http.StatusUnauthorized, "device_revoked")
+				return
+			}
+			if errors.Is(err, errMailSessionExpired) {
+				writeNativeError(w, http.StatusUnauthorized, "session_expired")
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -1297,6 +1313,14 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many failed attempts, try again later"})
 				return
 			}
+			if errors.Is(err, errMailDeviceRevoked) {
+				writeNativeError(w, http.StatusUnauthorized, "device_revoked")
+				return
+			}
+			if errors.Is(err, errMailSessionExpired) {
+				writeNativeError(w, http.StatusUnauthorized, "session_expired")
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -1375,7 +1399,7 @@ func authContextFromContext(ctx context.Context) (AuthContext, bool) {
 // it rather than only at next login.
 func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	cookie, err := r.Cookie("kypost_session")
-	if err != nil {
+	if err != nil || strings.HasPrefix(cookie.Value, nativeSetupTokenPrefix) {
 		return AuthContext{}, false, nil
 	}
 
@@ -1386,7 +1410,7 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	if err != nil {
 		return AuthContext{}, false, err
 	}
-	if !ok {
+	if !ok || sess.NativeSetupOnly {
 		return AuthContext{}, false, nil
 	}
 	// An export-only session is unauthenticated outside the export routes; it is kept, so

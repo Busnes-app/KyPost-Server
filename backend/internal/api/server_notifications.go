@@ -894,6 +894,27 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 			http.Error(w, "deviceId is required", http.StatusBadRequest)
 			return
 		}
+		ownerID := ""
+		if ac, ok := authFromContext(r); ok {
+			ownerID = ac.UserID
+		}
+		existingDev, foundDev, derr := store.GetNativeDevice(deviceID)
+		if derr != nil {
+			http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+			return
+		}
+		if foundDev && ownerID == "" && existingDev.UserID != "" {
+			ownerID = existingDev.UserID
+		}
+		if foundDev && existingDev.SSOIssuer != "" {
+			if existingDev.UserID == "" {
+				existingDev.UserID = ownerID
+			}
+			if err := s.recordRevokedNativeDevice(r.Context(), existingDev); err != nil {
+				http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+				return
+			}
+		}
 		removed, err := store.RemoveNativeDevice(deviceID)
 		if err != nil {
 			http.Error(w, "failed to remove native device", http.StatusInternalServerError)
@@ -907,6 +928,12 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 			s.userMu.Lock()
 			delete(s.deviceIndex, deviceID)
 			s.userMu.Unlock()
+		}
+		if ownerID != "" {
+			if err := s.revokeNativeSetupSessionsForDevices(r.Context(), ownerID, deviceID); err != nil {
+				http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+				return
+			}
 		}
 		devices, err := store.ListNativeDevicesStrict()
 		if err != nil {
@@ -959,10 +986,26 @@ func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.R
 		http.Error(w, "failed to read paired devices", http.StatusServiceUnavailable)
 		return
 	}
+	ownerID := ""
+	if ac, ok := authFromContext(r); ok {
+		ownerID = ac.UserID
+	}
 	removed := 0
 	for _, device := range devices {
 		if strings.TrimSpace(device.DeviceID) == "" {
 			continue
+		}
+		if ownerID == "" && device.UserID != "" {
+			ownerID = device.UserID
+		}
+		if device.SSOIssuer != "" {
+			if device.UserID == "" {
+				device.UserID = ownerID
+			}
+			if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
+				http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
+				return
+			}
 		}
 		ok, err := store.RemoveNativeDevice(device.DeviceID)
 		if err != nil {
@@ -974,6 +1017,12 @@ func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.R
 			s.userMu.Lock()
 			delete(s.deviceIndex, device.DeviceID)
 			s.userMu.Unlock()
+		}
+	}
+	if ownerID != "" {
+		if err := s.revokeAllNativeSetupSessionsForUser(r.Context(), ownerID); err != nil {
+			http.Error(w, "failed to revoke paired devices", http.StatusInternalServerError)
+			return
 		}
 	}
 	devices, err = store.ListNativeDevicesStrict()
@@ -1005,6 +1054,15 @@ func (s *Server) handleNotificationNativeDeregister(w http.ResponseWriter, r *ht
 		http.Error(w, "failed to open user state", http.StatusInternalServerError)
 		return
 	}
+	if device.SSOIssuer != "" {
+		if device.UserID == "" {
+			device.UserID = userID
+		}
+		if err := s.recordRevokedNativeDevice(r.Context(), device); err != nil {
+			http.Error(w, "failed to remove device", http.StatusInternalServerError)
+			return
+		}
+	}
 	if _, err := store.RemoveNativeDevice(device.DeviceID); err != nil {
 		http.Error(w, "failed to remove device", http.StatusInternalServerError)
 		return
@@ -1012,6 +1070,10 @@ func (s *Server) handleNotificationNativeDeregister(w http.ResponseWriter, r *ht
 	s.userMu.Lock()
 	delete(s.deviceIndex, device.DeviceID)
 	s.userMu.Unlock()
+	if err := s.revokeNativeSetupSessionsForDevices(r.Context(), userID, device.DeviceID); err != nil {
+		http.Error(w, "failed to remove device", http.StatusInternalServerError)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

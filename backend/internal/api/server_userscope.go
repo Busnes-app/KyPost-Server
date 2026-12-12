@@ -228,7 +228,11 @@ var errIMAPNotConfigured = errors.New("imap configuration is required")
 
 // errMailUnauthorized is returned by resolveMailAuthContext for any failed
 // auth attempt (no session, no/invalid device credentials).
-var errMailUnauthorized = errors.New("unauthorized")
+var (
+	errMailUnauthorized   = errors.New("unauthorized")
+	errMailDeviceRevoked  = errors.New("device_revoked")
+	errMailSessionExpired = errors.New("session_expired")
+)
 
 // mailAdmissionError keeps the administrator refusal distinct (403, see
 // refuseNativeAdministrator); every other admission failure stays 401.
@@ -708,6 +712,12 @@ func (s *Server) resolveMailAuthContext(r *http.Request) (AuthContext, error) {
 			// the direct call sites give through writeDeviceAuthFailure.
 			return AuthContext{}, &mailLockedOutError{retryAfter: kdfMaxQueueWait(), kdfBusy: true}
 		}
+		if retryAfter == retryAfterDeviceRevoked {
+			return AuthContext{}, errMailDeviceRevoked
+		}
+		if retryAfter == retryAfterSessionExpired {
+			return AuthContext{}, errMailSessionExpired
+		}
 		if retryAfter > 0 {
 			return AuthContext{}, &mailLockedOutError{retryAfter: retryAfter}
 		}
@@ -1179,6 +1189,14 @@ func (s *Server) revokeUserDevices(userID string) error {
 			return err
 		}
 		for _, dev := range devices {
+			if dev.SSOIssuer != "" {
+				if dev.UserID == "" {
+					dev.UserID = userID
+				}
+				if err := s.recordRevokedNativeDevice(context.Background(), dev); err != nil {
+					return fmt.Errorf("record revoked native device %q: %w", dev.DeviceID, err)
+				}
+			}
 			if _, err := store.RemoveNativeDevice(dev.DeviceID); err != nil {
 				return fmt.Errorf("remove native device %q: %w", dev.DeviceID, err)
 			}

@@ -121,6 +121,19 @@ CREATE TABLE IF NOT EXISTS import_jobs (
 CREATE TABLE IF NOT EXISTS replica_instances (
  instance_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL, volume_id TEXT NOT NULL, role TEXT NOT NULL,
  started_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS sso_native_flows (
+ state TEXT PRIMARY KEY, nonce TEXT NOT NULL, code_challenge TEXT NOT NULL, keyring_pk_hash TEXT NOT NULL,
+ redirect_uri TEXT NOT NULL, prefix_leaf TEXT NOT NULL, prefix_mid TEXT NOT NULL, prefix_agg TEXT NOT NULL,
+ created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS sso_native_flows_leaf ON sso_native_flows(prefix_leaf);
+CREATE INDEX IF NOT EXISTS sso_native_flows_mid ON sso_native_flows(prefix_mid);
+CREATE INDEX IF NOT EXISTS sso_native_flows_agg ON sso_native_flows(prefix_agg);
+CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
+CREATE TABLE IF NOT EXISTS revoked_native_devices (
+ device_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, secret_hash TEXT NOT NULL,
+ revoked_at BIGINT NOT NULL, expires_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
+CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
 ` + pgExternalCellSchema + directFeedbackSchema + reportsSchema + `
 ALTER TABLE spam_report_intents ADD COLUMN IF NOT EXISTS move_next_attempt_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE spam_report_cancel_fences ADD COLUMN IF NOT EXISTS move_next_attempt_at BIGINT NOT NULL DEFAULT 0;

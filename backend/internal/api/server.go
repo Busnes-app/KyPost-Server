@@ -135,6 +135,9 @@ type Server struct {
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and
 	// its device write.
 	nativeApproveBeforePersist func()
+	// Test seams in handleNativeOIDCExchange, nil in production.
+	nativeExchangeBeforeDevicePersist func()
+	nativeExchangeBeforeSetupSession  func()
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error
@@ -248,9 +251,13 @@ type Server struct {
 	// ~5us HMAC at 0.2 core-seconds: sixteen free requests emptied the bucket and
 	// denied sign-in to the whole instance, with no per-IP proxy rule able to
 	// restore it.
-	loginParamsLimiter *keyedLimiter
-	mfaPushLimiter     *keyedLimiter
-	sendAsCooldown     *keyedLimiter
+	loginParamsLimiter    *keyedLimiter
+	nativeStartLimiter    *keyedLimiter
+	nativeExchangeLimiter *keyedLimiter
+	keyringBindingLimiter *keyedLimiter
+	androidAssetLinks     string
+	mfaPushLimiter        *keyedLimiter
+	sendAsCooldown        *keyedLimiter
 	// kypulseConfirmCooldown spaces KyPulse confirmation mails per user|address.
 	kypulseConfirmCooldown *keyedLimiter
 	// notificationTestCooldown meters POST /api/notifications/test per user:
@@ -579,6 +586,9 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		tlsPinLimiter:            newKeyedLimiter(tlsPinRateBurst, tlsPinRefillPerSec),
 		relayIdentity:            relayIdentity,
 		loginParamsLimiter:       newKeyedLimiter(loginParamsBurst, loginParamsRefillPerSec),
+		nativeStartLimiter:       newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
+		nativeExchangeLimiter:    newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
+		keyringBindingLimiter:    newKeyedLimiter(keyringBindingRateBurst, keyringBindingRefillPerSec),
 		deviceRescan:             newKeyedLimiter(1, 1/deviceRescanInterval.Seconds()),
 		mfaPushLimiter:           newMfaPushLimiter(),
 		sendAsCooldown:           newCooldown(sendAsVerificationCooldownFor),
@@ -609,6 +619,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 	// CheckEnv refused a bad topic or configuration set at startup; nil keeps feedback off.
 	s.davCredentials.now = s.currentDAVTime
 	s.sesVerifier, _ = config.SESVerifier()
+	s.androidAssetLinks, _ = config.AndroidAssetLinks()
 	s.ssoLifecycle.Purged = s.mailboxPurged
 	if globalStore != nil {
 		bc, err := config.LoadBackupConfig()
@@ -698,7 +709,11 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/auth/oidc/login", withPublicRoute(s.handleSSOLogin))
 	mux.HandleFunc("POST /api/auth/oidc/login", withPublicRoute(s.withSameOrigin(s.handleSSOLogin)))
 	mux.HandleFunc("GET /auth/sso/login", withPublicRoute(s.handleSSOLogin))
-	mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.withAuth(s.withSameOrigin(s.handleKeyringBinding)))
+	mux.HandleFunc("POST /api/auth/native/oidc/start", withPublicRoute(s.handleNativeOIDCStart))
+	mux.HandleFunc("POST /api/auth/native/oidc/exchange", withPublicRoute(s.handleNativeOIDCExchange))
+	mux.HandleFunc("GET /auth/android/callback", withPublicRoute(s.handleNativeAndroidCallback))
+	mux.HandleFunc("GET /.well-known/assetlinks.json", withPublicRoute(s.handleAssetLinks))
+	mux.HandleFunc("POST /api/auth/sso/keyring-binding", s.withNativeSetupAuth(s.handleKeyringBinding, s.withAuth(s.withSameOrigin(s.handleKeyringBinding))))
 	mux.HandleFunc("GET /api/auth/oidc/callback", withPublicRoute(s.handleSSOCallback))
 	mux.HandleFunc("GET /auth/sso/callback", withPublicRoute(s.handleSSOCallback))
 	mux.HandleFunc("POST /api/auth/oidc/backchannel-logout", withPublicRoute(s.handleSSOBackchannelLogout))
@@ -1035,8 +1050,8 @@ func (s *Server) routesPGP(mux *http.ServeMux) {
 	// to, or wipe the private half irrecoverably.
 	// withPGPActionDigest: an account with no password confirms these writes
 	// with KySignOn, whose grant is bound to the exact request. pgp_stepup.go.
-	mux.HandleFunc("POST /api/pgp/identity/pqc", s.withAuth(withPGPActionDigest(s.handlePGPUpgradePQC)))
-	mux.HandleFunc("POST /api/pgp/identity/client", s.withAuth(withPGPActionDigest(s.handlePGPIdentityClient)))
+	mux.HandleFunc("POST /api/pgp/identity/pqc", s.withNativeSetupAuth(s.handlePGPUpgradePQC, s.withAuth(withPGPActionDigest(s.handlePGPUpgradePQC))))
+	mux.HandleFunc("POST /api/pgp/identity/client", s.withNativeSetupAuth(s.handlePGPIdentityClient, s.withAuth(withPGPActionDigest(s.handlePGPIdentityClient))))
 	mux.HandleFunc("POST /api/pgp/identity/rewrap", s.withAuth(withPGPActionDigest(s.handlePGPRewrapKey)))
 	// Envelope slots (recovery code today, enrolled devices later): write, read
 	// and delete one non-password sealing of the private key. Session-only for

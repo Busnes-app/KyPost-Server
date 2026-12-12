@@ -66,6 +66,7 @@ func (s *Server) UseSharedState(st *state.Store) {
 		"mfa-push": s.mfaPushLimiter, "send-as": s.sendAsCooldown, "kypulse-confirm": s.kypulseConfirmCooldown,
 		"notification-test": s.notificationTestCooldown, "native-relay-check": s.nativeRelayCheckCooldown,
 		"deliverability": s.deliverabilityCooldown, "pow-challenges": s.powChallenges, "login-params": s.loginParamsLimiter,
+		"native-oidc-start": s.nativeStartLimiter, "native-oidc-exchange": s.nativeExchangeLimiter, "keyring-binding": s.keyringBindingLimiter,
 	} {
 		l.shared, l.name = st, "meter:"+name
 	}

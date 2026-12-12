@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
@@ -479,68 +480,94 @@ func (s *Server) handleNativePendingDeny(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("deviceId"))
+	removedIDs, done := s.denyPendingDeviceLocked(w, r, ac.UserID, id)
+	if !done {
+		return
+	}
+	if len(removedIDs) > 0 {
+		if err := s.revokeNativeSetupSessionsForDevices(r.Context(), ac.UserID, removedIDs...); err != nil {
+			s.logger.Error("native device denial failed to revoke setup session", "user_id", ac.UserID, "device_id", id, "error", err.Error())
+			http.Error(w, "failed to revoke pending device", http.StatusInternalServerError)
+			return
+		}
+	}
+	s.logger.Info("native device pairing denied", "user_id", ac.UserID, "device_id", id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) denyPendingDeviceLocked(w http.ResponseWriter, r *http.Request, userID, id string) ([]string, bool) {
 	s.pairingMu.Lock()
 	defer s.pairingMu.Unlock()
 	// Serialize denial against in-flight approval and revocation across replicas.
-	release, err := s.holdUserPairing(r.Context(), ac.UserID)
+	release, err := s.holdUserPairing(r.Context(), userID)
 	if err != nil {
 		writeUnavailable(w)
-		return
+		return nil, false
 	}
 	defer release()
 	denyAt := time.Now().UTC()
 	p, found := s.pendingGet(id, denyAt)
-	if !found || p.OwnerID != ac.UserID || p.ApprovedID != "" || p.approving(denyAt) {
+	if !found || p.OwnerID != userID || p.ApprovedID != "" || p.approving(denyAt) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no device with that id is waiting for approval; it may have expired"})
-		return
+		return nil, false
 	}
-	if err := s.revokePendingDevice(ac.UserID, p.Device.SecretHash); err != nil {
-		s.logger.Error("native device denial failed to revoke persisted credential", "user_id", ac.UserID, "device_id", id, "error", err.Error())
+	removedIDs, err := s.revokePendingDevice(userID, p.Device.SecretHash)
+	if err != nil {
+		s.logger.Error("native device denial failed to revoke persisted credential", "user_id", userID, "device_id", id, "error", err.Error())
 		http.Error(w, "failed to revoke pending device", http.StatusInternalServerError)
-		return
+		return nil, false
 	}
 	if !s.pendingEdit(id, denyAt, func(v *pendingDevice, found bool) (rowEdit, bool) {
-		if !found || v.OwnerID != ac.UserID || v.ApprovedID != "" || v.approving(denyAt) {
+		if !found || v.OwnerID != userID || v.ApprovedID != "" || v.approving(denyAt) {
 			return rowKeep, false
 		}
 		return rowDrop, true
 	}) {
 		writeUnavailable(w)
-		return
+		return nil, false
 	}
-	s.logger.Info("native device pairing denied", "user_id", ac.UserID, "device_id", id)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return removedIDs, true
 }
 
 // revokePendingDevice removes any persisted native device carrying secretHash
 // for userID, handling an approval that persisted the device before failing to
 // update its pending record. Matching on SecretHash avoids disturbing any
 // already-paired device with a different credential. Caller holds pairingMu.
-func (s *Server) revokePendingDevice(userID, secretHash string) error {
+func (s *Server) revokePendingDevice(userID, secretHash string) ([]string, error) {
 	if secretHash == "" {
-		return nil
+		return nil, nil
 	}
 	store, err := s.userStore(userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	devices, err := store.ListNativeDevicesStrict()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var removedIDs []string
 	for _, d := range devices {
 		if subtle.ConstantTimeCompare([]byte(d.SecretHash), []byte(secretHash)) != 1 {
 			continue
 		}
+		if d.SSOIssuer != "" {
+			if d.UserID == "" {
+				d.UserID = userID
+			}
+			if err := s.recordRevokedNativeDevice(context.Background(), d); err != nil {
+				return removedIDs, err
+			}
+		}
 		removed, err := store.RemoveNativeDevice(d.DeviceID)
 		if err != nil {
-			return err
+			return removedIDs, err
 		}
 		if removed {
 			s.userMu.Lock()
 			delete(s.deviceIndex, d.DeviceID)
 			s.userMu.Unlock()
+			removedIDs = append(removedIDs, d.DeviceID)
 		}
 	}
-	return nil
+	return removedIDs, nil
 }

@@ -21,7 +21,8 @@ var (
 		`DELETE FROM session_revocations WHERE user_id = ?`, `DELETE FROM auth_challenges WHERE user_id = ?`,
 		`DELETE FROM import_jobs WHERE user_id = ?`, `DELETE FROM ses_messages WHERE user_id = ?`,
 		`DELETE FROM ses_events WHERE user_id = ?`, `DELETE FROM ses_suppressions WHERE user_id = ?`,
-		`DELETE FROM ses_pauses WHERE user_id = ?`, `DELETE FROM calendar_sealed_sends WHERE user_id = ?`}
+		`DELETE FROM ses_pauses WHERE user_id = ?`, `DELETE FROM calendar_sealed_sends WHERE user_id = ?`,
+		`DELETE FROM revoked_native_devices WHERE user_id = ?`}
 	purgeCount = `SELECT (SELECT count(*) FROM junk_sender_links WHERE actor_account_id=?)
  + (SELECT count(*) FROM junk_senders WHERE actor_account_id=?)
  + (SELECT count(*) FROM actor_daily_report_meters WHERE actor_account_id=?)
@@ -38,7 +39,8 @@ var (
  + (SELECT count(*) FROM ses_events WHERE user_id = ?)
  + (SELECT count(*) FROM ses_suppressions WHERE user_id = ?)
  + (SELECT count(*) FROM ses_pauses WHERE user_id = ?)
- + (SELECT count(*) FROM calendar_sealed_sends WHERE user_id = ?)`
+ + (SELECT count(*) FROM calendar_sealed_sends WHERE user_id = ?)
+ + (SELECT count(*) FROM revoked_native_devices WHERE user_id = ?)`
 )
 
 // PurgeUsers deletes every root-store row of the accounts, in one transaction. Multi-tenant

@@ -21,10 +21,11 @@ import (
 )
 
 // ssoLoginLifetime is the longest a login can take between leaving for the
-// provider and minting a session here: the state cookie's five minutes. A
-// logout record is retained at least this long past its own token expiry so
-// a callback that was in flight when the logout landed still hits the fence.
-const ssoLoginLifetime = 5 * time.Minute
+// provider and minting a session or native device here: the 18-minute native
+// flow window (which also covers the 5-minute browser and 10-minute keyring
+// flows). A logout record is retained at least this long past its own token
+// expiry so an in-flight callback or exchange still hits the fence.
+const ssoLoginLifetime = state.NativeFlowTTL
 
 // maxLogoutTokenBytes bounds the form body. A logout token is a few hundred
 // bytes of RS256 JWT.
@@ -131,8 +132,8 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
 }
 
-// endSSOSessions deletes every SSO session and bumps ssoEpoch under the same
-// lock, so a callback already past its settings read cannot mint one after.
+// endSSOSessions deletes every SSO session (including narrow native setup tokens),
+// bumps ssoEpoch under the session lock, and revokes every native SSO paired device.
 func (s *Server) endSSOSessions() error {
 	if s.ssoSessionsEndFault != nil {
 		if err := s.ssoSessionsEndFault(); err != nil {
@@ -142,17 +143,20 @@ func (s *Server) endSSOSessions() error {
 	if s.shared != nil {
 		ctx, cancel := sharedContext()
 		defer cancel()
-		return s.shared.EndSSOSessions(ctx)
+		if err := s.shared.EndSSOSessions(ctx); err != nil {
+			return err
+		}
+		return s.revokeAllNativeSSODevices(ctx)
 	}
 	s.sessMu.Lock()
-	defer s.sessMu.Unlock()
 	s.ssoEpoch.Add(1)
 	for token, sess := range s.sessions {
 		if sess.SSO.Subject != "" {
 			delete(s.sessions, token)
 		}
 	}
-	return nil
+	s.sessMu.Unlock()
+	return s.revokeAllNativeSSODevices(context.Background())
 }
 
 // revokeSessionsCoveredBy deletes every session (and, in hosted multi-tenant
@@ -245,6 +249,12 @@ func (s *Server) revokeNativeDevicesCoveredBy(ctx context.Context, event sso.Log
 		for _, dev := range devices {
 			if !nativeDeviceCoveredByLogout(dev, event) {
 				continue
+			}
+			if dev.UserID == "" {
+				dev.UserID = u.ID
+			}
+			if err := s.recordRevokedNativeDevice(ctx, dev); err != nil {
+				return err
 			}
 			ok, err := store.RemoveNativeDevice(dev.DeviceID)
 			if err != nil {

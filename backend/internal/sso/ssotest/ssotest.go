@@ -40,6 +40,7 @@ type IdP struct {
 	DropNonce     bool   // omit the nonce the authorization request asked for
 	WrongAudience string // put this in aud instead of ClientID
 	WrongIssuer   string // put this in iss instead of the real issuer
+	TokenError    string // if set, /oauth/token returns 400 {"error": TokenError}
 	PadDiscovery  int    // pad the discovery document with this many bytes
 
 	// KySignOn makes discovery advertise what KySignOn's does: the password
@@ -246,6 +247,11 @@ func (i *IdP) route(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(doc)
 	case "/oauth/token":
+		if i.TokenError != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": i.TokenError})
+			return
+		}
 		_ = r.ParseForm()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token": "mock-access-token",
