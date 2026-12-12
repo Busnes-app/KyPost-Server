@@ -72,7 +72,7 @@ export function SpamDialog({ messageRef, box, userId, shared, undo, receipt, dis
     void postJSON<Summary>(reports + "/state", { messageRef, nonce }, { ...mailboxHeaders(box), ...mailUserHeaders(userId) }).then((data) => {
       if (!live) return;
       setSummary(data);
-      setFuture(true);
+      setFuture(data.intent_status === "none");
       if (!undo && data.next_expected_generation === null) setError("This report is already active or you no longer have permission to report.");
       if (!undo && data.reactivation_remaining === 0) setError("The limit for reporting this message again has been reached.");
     }, () => { if (live) setError("Report status is unavailable. Close this dialog and try again."); });
@@ -94,7 +94,8 @@ export function SpamDialog({ messageRef, box, userId, shared, undo, receipt, dis
       saved();
     } catch (e) {
       const code = e instanceof HttpError ? (e.body as { code?: string } | null)?.code : undefined;
-      if (e instanceof HttpError && e.status === 422 && code === "receipt_expired") {
+      if (e instanceof HttpError && ((e.status === 422 && code === "receipt_expired") ||
+          (!undo && e.status === 400 && code === "invalid_receipt"))) {
         setFallback(true);
         setFuture(false);
         setError("");

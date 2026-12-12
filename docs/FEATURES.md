@@ -93,7 +93,7 @@ Native receiving signs the arrival details for each mailbox copy before sealing.
 
 ## Mark as Spam
 
-Open a message and choose **Mark as Spam**. On personal mailboxes the dialog offers to send future mail from the authenticated address to Junk. Clear that check box to affect just this message. Batch Spam only moves messages. For older mail or missing receipts, confirm a move only. If a receipt expires while the dialog is open, confirm again.
+Open a message and choose **Mark as Spam**. On personal mailboxes the dialog offers to send future mail from the authenticated address to Junk. Clear that check box to affect just this message. After Not Spam, reporting the message again leaves the box clear until you select it. Batch Spam only moves messages. For older mail or missing receipts, confirm a move only. If a receipt expires while the dialog is open, confirm again.
 
 Choose **Not Spam** in Junk to remove your report and its sender link. The last report for an address removes it from your personal list. Under **Settings → Mail → Blocked senders**, remove an address from **Junk senders** to stop all future matches immediately. This leaves existing messages in place. You can keep 500 distinct addresses. Discard blocks still require confirmation with a credential.
 

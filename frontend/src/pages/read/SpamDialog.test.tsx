@@ -25,12 +25,12 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); document.cookie = "csrf_token=; Max-Age=0"; });
 
-it("requires a separate confirmation after server expiry and never sends MIME", async () => {
+it.each([[422, "receipt_expired"], [400, "invalid_receipt"]] as const)("requires a separate confirmation after %s and never sends MIME", async (status, code) => {
   const receipt = stamp();
   render(<SpamDialog {...props} receipt={receipt} />);
   expect((await screen.findByRole("checkbox") as HTMLInputElement).checked).toBe(true);
   expect(JSON.parse(String(request.mock.calls[0][1].body))).toEqual({messageRef:props.messageRef, nonce:"A".repeat(16)});
-  request.mockResolvedValueOnce(Response.json({code:"receipt_expired"}, {status:422}));
+  request.mockResolvedValueOnce(Response.json({code}, {status}));
   fireEvent.click(screen.getByRole("button", {name:"Mark as Spam"}));
   const move = await screen.findByRole("button", {name:"Move to Junk only"});
   expect(JSON.parse(String(request.mock.calls[1][1].body))).toEqual({messageRef:props.messageRef,receipt,expected_generation:0,junkFuture:true});
@@ -54,6 +54,14 @@ it.each([[true,"offers@example.org"],[false,""]] as const)("hides sender prefere
   fireEvent.click(submit);
   await waitFor(() => expect(props.saved).toHaveBeenCalledOnce());
   expect(JSON.parse(String(request.mock.calls[1][1].body)).junkFuture).toBe(false);
+});
+it("requires a fresh sender choice after Not Spam", async () => {
+  request.mockResolvedValueOnce(Response.json({intent_status:"canceled",next_expected_generation:2,reactivation_remaining:5}));
+  render(<SpamDialog {...props} receipt={stamp()} />);
+  expect((await screen.findByRole("checkbox") as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(screen.getByRole("button", {name:"Mark as Spam"}));
+  await waitFor(() => expect(props.saved).toHaveBeenCalledOnce());
+  expect(JSON.parse(String(request.mock.calls[1][1].body))).toMatchObject({junkFuture:false,expected_generation:2});
 });
 it("cancels even when self-withdrawal is the only remaining right", async () => {
   const receipt = stamp();
