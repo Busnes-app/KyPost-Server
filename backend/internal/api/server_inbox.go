@@ -1002,7 +1002,7 @@ func (s *Server) reconcileWarmInbox(ctx context.Context, userID string, mailClie
 	}
 	uids, err := lister.ListUIDs(ctx, mailbox, maxInboxLimit)
 	if err != nil {
-		s.logger.Error("failed to check warm mail cache against the server", "user_id", userID, "error", err.Error())
+		s.logger.Error("failed to check warm mail cache against the server", "user_id", userID, "error_kind", imapadapter.ErrorKind(err))
 		return false
 	}
 	// Below the newest maxInboxLimit UIDs a message aged out, not expunged; it
@@ -1016,7 +1016,7 @@ func (s *Server) reconcileWarmInbox(ctx context.Context, userID string, mailClie
 	}
 	overviews, err := mailClient.ListOverviews(ctx, mailbox, maxInboxLimit)
 	if err != nil {
-		s.logger.Error("failed to reconcile warm mail cache", "user_id", userID, "error", err.Error())
+		s.logger.Error("failed to reconcile warm mail cache", "user_id", userID, "error_kind", imapadapter.ErrorKind(err))
 		return false
 	}
 	live := make([]mailcache.Overview, 0, len(overviews))

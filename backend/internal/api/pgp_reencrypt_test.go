@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -554,11 +557,13 @@ func (c *oversizedFirstUIDClient) GetRawMessage(ctx context.Context, folder stri
 	return c.Client.GetRawMessage(ctx, folder, uid)
 }
 
-func TestPGPArchiveReencryptSkipsOversizedMessages(t *testing.T) {
+// v6ReencryptServer returns a server whose user has client-protected v4+v6 keys and a
+// native mailbox, plus that user's v4 public key. wrap installs the mail client.
+func v6ReencryptServer(t *testing.T, addr string, wrap func(*mailbox.Client) imapadapter.Client) (*Server, users.User, *mailbox.Store, string) {
+	t.Helper()
 	ctx := context.Background()
 	s := newTestServer(t)
 	u := clientProtectedUser(t, s)
-	const addr = "oversized@example.invalid"
 
 	store, err := mailbox.Open(
 		filepath.Join(t.TempDir(), "mailbox"),
@@ -586,12 +591,12 @@ func TestPGPArchiveReencryptSkipsOversizedMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	v4Pub, _ := makeIdentityForTest(t, false, "Oversized", addr)
+	v4Pub, _ := makeIdentityForTest(t, false, "Archive", addr)
 	v4Info, err := pgpmail.InspectPublicKey(v4Pub)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v6Pub, _ := makeIdentityForTest(t, true, "Oversized", addr)
+	v6Pub, _ := makeIdentityForTest(t, true, "Archive", addr)
 	v6Info, err := pgpmail.InspectPQCKey(v6Pub)
 	if err != nil {
 		t.Fatal(err)
@@ -600,9 +605,10 @@ func TestPGPArchiveReencryptSkipsOversizedMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/mail/pgp-reencrypt/candidates?limit=25", nil)
-	authRequestAs(s, req, u.ID)
-
+	// A keyring commit needs a user past first login.
+	if _, err := s.users.ClearMustChangePassword(u.ID); err != nil {
+		t.Fatal(err)
+	}
 	u, err = s.users.CommitPGPKeyring(ctx, u.ID, users.PGPKeyringUpdate{
 		ExpectedRevision:    u.PGPRevision,
 		MaterialGeneration:  1,
@@ -617,6 +623,20 @@ func TestPGPArchiveReencryptSkipsOversizedMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	s.userMu.Lock()
+	s.userStores[u.ID] = nativeState
+	s.userMail[u.ID] = &serverMailEntry{client: wrap(baseClient), updatedAt: "test"}
+	s.userMu.Unlock()
+	return s, u, store, v4Pub
+}
+
+func TestPGPArchiveReencryptSkipsOversizedMessages(t *testing.T) {
+	ctx := context.Background()
+	s, u, store, v4Pub := v6ReencryptServer(t, "oversized@example.invalid", func(c *mailbox.Client) imapadapter.Client {
+		return &oversizedFirstUIDClient{Client: c, oversizedUID: 1}
+	})
+	const addr = "oversized@example.invalid"
 
 	// Deliver an eligible v4 message at UID 2 (after UID 1 dummy), then have wrapper
 	// report UID 1 as mailmsg.ErrMessageTooLarge.
@@ -635,12 +655,8 @@ func TestPGPArchiveReencryptSkipsOversizedMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wrapped := &oversizedFirstUIDClient{Client: baseClient, oversizedUID: 1}
-	s.userMu.Lock()
-	s.userStores[u.ID] = nativeState
-	s.userMail[u.ID] = &serverMailEntry{client: wrapped, updatedAt: "test"}
-	s.userMu.Unlock()
-
+	req := httptest.NewRequest(http.MethodGet, "/api/mail/pgp-reencrypt/candidates?limit=25", nil)
+	authRequestAs(s, req, u.ID)
 	w := httptest.NewRecorder()
 	s.routes().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -655,5 +671,39 @@ func TestPGPArchiveReencryptSkipsOversizedMessages(t *testing.T) {
 	}
 	if len(resp.Candidates) != 1 || resp.Candidates[0].MessageID != int(v4UID) {
 		t.Fatalf("expected later v4 candidate UID %d to be included, got %+v", v4UID, resp.Candidates)
+	}
+}
+
+type failingScanClient struct {
+	*mailbox.Client
+	err error
+}
+
+func (c *failingScanClient) ListFolderMessageUIDs(context.Context, string, int, int) ([]int, error) {
+	return nil, c.err
+}
+
+func TestPGPReencryptLogsOmitFolderNames(t *testing.T) {
+	const canaryFolder = "CanaryArchiveFolder77"
+	// The IMAP client's scan error carries the server reply, which names the folder.
+	scanErr := errors.New(`imap select folder "` + canaryFolder + `": NO no such mailbox`)
+	s, u, _, _ := v6ReencryptServer(t, "scanfail@example.invalid", func(c *mailbox.Client) imapadapter.Client {
+		return &failingScanClient{Client: c, err: scanErr}
+	})
+	var logs bytes.Buffer
+	var err error
+	if s.logger, err = logging.NewWithOutput(&logs); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/mail/pgp-reencrypt/candidates?limit=25", nil)
+	authRequestAs(s, req, u.ID)
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502 from the failing scan: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(logs.String(), canaryFolder) {
+		t.Fatalf("folder name leaked into app logs:\n%s", logs.String())
 	}
 }
