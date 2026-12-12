@@ -1504,12 +1504,18 @@ func (s *Server) advanceSessionOnActivity(cur *Session, now time.Time) bool {
 		if next.After(hard) {
 			next = hard
 		}
-		needsClamp := s.multiTenant() && (cur.CeilingVersion < hostedSessionCeilingVersion || cur.ExpiresAt.After(next))
-		if needsClamp || (next.After(cur.ExpiresAt) && now.Sub(cur.ExpiresAt.Add(-idle)) >= sessionSlideGranularity) {
-			cur.ExpiresAt = next
-			if s.multiTenant() {
-				cur.CeilingVersion = hostedSessionCeilingVersion
+		switch {
+		case s.multiTenant() && cur.CeilingVersion < hostedSessionCeilingVersion:
+			if cur.ExpiresAt.After(next) {
+				cur.ExpiresAt = next
 			}
+			cur.CeilingVersion = hostedSessionCeilingVersion
+			changed = true
+		case s.multiTenant() && cur.ExpiresAt.After(next):
+			cur.ExpiresAt = next
+			changed = true
+		case next.After(cur.ExpiresAt) && now.Sub(cur.ExpiresAt.Add(-idle)) >= sessionSlideGranularity:
+			cur.ExpiresAt = next
 			changed = true
 		}
 	}

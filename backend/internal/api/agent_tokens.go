@@ -88,10 +88,10 @@ func viewOfAgentToken(t state.AgentToken, now time.Time) agentTokenView {
 	if t.ExpiresAt > 0 {
 		exp := time.Unix(t.ExpiresAt, 0).UTC()
 		v.ExpiresAt = &exp
-		v.Expired = !now.Before(exp)
 		if exp.Before(v.RevokeAfter) {
 			v.RevokeAfter = exp
 		}
+		v.Expired = !now.Before(v.RevokeAfter)
 	}
 	return v
 }

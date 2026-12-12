@@ -529,7 +529,25 @@ func TestHostedAgentTokenCeilingBackfillAndRenew(t *testing.T) {
 		t.Fatalf("seed legacy mid token: %v", err)
 	}
 
-	// GET /api/agent-tokens backfills both cleanly.
+	// Seed an unused legacy token created 120d ago (idle limit already passed 30d ago):
+	// backfill sets expires_at = now+90d, yet GET /api/agent-tokens must still mark it expired
+	// because its idle deadline (revokeAfter) has already passed.
+	idleOldID, _, idleOldHash, err := newAgentToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.globalStore.CreateAgentToken(context.Background(), state.AgentToken{
+		ID:        idleOldID,
+		UserID:    u.ID,
+		Label:     "LegacyIdleExpired",
+		Hash:      idleOldHash,
+		Scope:     state.AgentScopeRead,
+		CreatedAt: now.Add(-120 * 24 * time.Hour).Unix(),
+	}, maxAgentTokensPerUser); err != nil {
+		t.Fatalf("seed legacy idle-expired token: %v", err)
+	}
+
+	// GET /api/agent-tokens backfills cleanly.
 	req := httptest.NewRequest(http.MethodGet, "/api/agent-tokens", nil)
 	req.AddCookie(cookie)
 	w := httptest.NewRecorder()
@@ -539,29 +557,35 @@ func TestHostedAgentTokenCeilingBackfillAndRenew(t *testing.T) {
 	}
 	var listResp struct {
 		Tokens []struct {
-			ID        string     `json:"id"`
-			ExpiresAt *time.Time `json:"expiresAt"`
-			Expired   bool       `json:"expired"`
+			ID          string     `json:"id"`
+			RevokeAfter time.Time  `json:"revokeAfter"`
+			ExpiresAt   *time.Time `json:"expiresAt"`
+			Expired     bool       `json:"expired"`
 		} `json:"tokens"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
 	byID := map[string]struct {
-		exp     *time.Time
-		expired bool
+		revokeAfter time.Time
+		exp         *time.Time
+		expired     bool
 	}{}
 	for _, tok := range listResp.Tokens {
 		byID[tok.ID] = struct {
-			exp     *time.Time
-			expired bool
-		}{tok.ExpiresAt, tok.Expired}
+			revokeAfter time.Time
+			exp         *time.Time
+			expired     bool
+		}{tok.RevokeAfter, tok.ExpiresAt, tok.Expired}
 	}
 	if got := byID[oldID]; got.exp == nil || got.expired || got.exp.Sub(now) < 89*24*time.Hour || got.exp.Sub(now) > 91*24*time.Hour {
 		t.Fatalf("legacy 120d token backfill = %+v, want ~now+90d & not expired", got)
 	}
 	if got := byID[midID]; got.exp == nil || got.expired || got.exp.Sub(now) < 59*24*time.Hour || got.exp.Sub(now) > 61*24*time.Hour {
 		t.Fatalf("legacy 30d token backfill = %+v, want ~now+60d & not expired", got)
+	}
+	if got := byID[idleOldID]; got.exp == nil || !got.expired || !got.revokeAfter.Before(now) {
+		t.Fatalf("unused 120d legacy token = %+v, want expired=true and revokeAfter < now", got)
 	}
 
 	// Seed an actively-used token that HAS reached its 90d absolute expiry: /mcp must refuse 401,
@@ -1136,5 +1160,199 @@ func TestScheduledNativeSendRejectsExpiredLegacyDevice(t *testing.T) {
 	single.s.sweepScheduledSends(ctx, clockAt(at))
 	if row, _, _ := single.s.globalStore.GetScheduledSend(ctx, sID); row.Status != "queued" {
 		t.Fatalf("single-tenant legacy device scheduled send = %+v, want queued", row)
+	}
+}
+
+func TestHostedPairingRequiresLiveSSOSession(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	srv.pairingSecret = "test-pairing-secret-for-sso-session-check"
+	srv.serverBaseURL = "https://mail.example.test"
+
+	uPass := "alice-pairing-stepup-pass"
+	if _, err := srv.users.SetPassword(context.Background(), u.ID, uPass, false, nil); err != nil {
+		t.Fatalf("SetPassword: %v", err)
+	}
+
+	signInAlice := func(sid string) (*http.Cookie, Session) {
+		t.Helper()
+		rec := signInRecorder(t, srv, idp, map[string]any{
+			"sub":                "alice",
+			"preferred_username": "u_alice",
+			"sid":                sid,
+			"roles":              []string{},
+			"org_id":             orgA,
+		})
+		c := sessionCookieFrom(rec)
+		if rec.Code != http.StatusFound || c == nil {
+			t.Fatalf("signIn(%s): %d cookie=%v", sid, rec.Code, c)
+		}
+		sess, ok, err := srv.lookupSession(context.Background(), c.Value)
+		if err != nil || !ok {
+			t.Fatalf("lookupSession(%s): ok=%v err=%v", sid, ok, err)
+		}
+		return c, sess
+	}
+
+	// 1) Session deleted between withAuth middleware and pairing token minting must be refused
+	// even if confirmActor succeeds against the account credential.
+	cookieGone, sessGone := signInAlice("sid-pair-gone")
+	bodyCred, _ := json.Marshal(map[string]any{"authSecret": testAuthSecret(srv, u.Username, uPass)})
+	reqGone := httptest.NewRequest(http.MethodPost, "/api/notifications/pairing", bytes.NewReader(bodyCred))
+	reqGone.Header.Set("Content-Type", "application/json")
+	reqGone.Header.Set("X-CSRF-Token", sessGone.CSRFToken)
+	reqGone.AddCookie(cookieGone)
+	wGone := httptest.NewRecorder()
+	srv.withAuth(withActionDigest(func(w http.ResponseWriter, r *http.Request) {
+		if err := srv.dropSession(r.Context(), cookieGone.Value); err != nil {
+			t.Fatalf("dropSession: %v", err)
+		}
+		srv.handleNotificationPairing(w, r)
+	}))(wGone, reqGone)
+	if wGone.Code != http.StatusUnauthorized || strings.Contains(wGone.Body.String(), `"pairingToken"`) {
+		t.Fatalf("pairing after session vanished between middleware and minting: got %d %s, want 401 with no pairingToken", wGone.Code, wGone.Body)
+	}
+
+	// 2) A live hosted session without an SSO identity must also be refused before minting.
+	cookieNoSSO, sessNoSSO := signInAlice("sid-pair-nosso")
+	if _, err := srv.changeSession(context.Background(), cookieNoSSO.Value, func(cur *Session) bool {
+		cur.SSO = sso.SessionIdentity{}
+		cur.SSOKySignOn = false
+		cur.SteppedUpAt = time.Now()
+		return true
+	}); err != nil {
+		t.Fatalf("changeSession nosso: %v", err)
+	}
+	reqNoSSO := httptest.NewRequest(http.MethodPost, "/api/notifications/pairing", strings.NewReader(`{"pageStepUp":true}`))
+	reqNoSSO.Header.Set("Content-Type", "application/json")
+	reqNoSSO.Header.Set("X-CSRF-Token", sessNoSSO.CSRFToken)
+	reqNoSSO.AddCookie(cookieNoSSO)
+	wNoSSO := httptest.NewRecorder()
+	srv.routes().ServeHTTP(wNoSSO, reqNoSSO)
+	if wNoSSO.Code != http.StatusUnauthorized || strings.Contains(wNoSSO.Body.String(), `"pairingToken"`) {
+		t.Fatalf("pairing on hosted session without SSO identity: got %d %s, want 401 with no pairingToken", wNoSSO.Code, wNoSSO.Body)
+	}
+
+	// 3) Live SSO-bound hosted session with fresh page step-up mints a token carrying that SSO
+	// identity, and a pending device registered from it is dropped by SID back-channel logout.
+	cookieLive, sessLive := signInAlice("sid-pair-live")
+	if _, err := srv.changeSession(context.Background(), cookieLive.Value, func(cur *Session) bool {
+		cur.SteppedUpAt = time.Now()
+		return true
+	}); err != nil {
+		t.Fatalf("changeSession live: %v", err)
+	}
+	reqLive := httptest.NewRequest(http.MethodPost, "/api/notifications/pairing", strings.NewReader(`{"pageStepUp":true}`))
+	reqLive.Header.Set("Content-Type", "application/json")
+	reqLive.Header.Set("X-CSRF-Token", sessLive.CSRFToken)
+	reqLive.AddCookie(cookieLive)
+	wLive := httptest.NewRecorder()
+	srv.routes().ServeHTTP(wLive, reqLive)
+	if wLive.Code != http.StatusOK {
+		t.Fatalf("pairing on live SSO session: got %d %s, want 200", wLive.Code, wLive.Body)
+	}
+	var paired struct {
+		SubscriberID string `json:"subscriberId"`
+		PairingToken string `json:"pairingToken"`
+	}
+	if err := json.Unmarshal(wLive.Body.Bytes(), &paired); err != nil || paired.PairingToken == "" {
+		t.Fatalf("decode pairing response: err=%v body=%s", err, wLive.Body)
+	}
+	claims, err := srv.decodeAndVerifyPairingToken(paired.PairingToken, pairingPurposeNativeDevice, time.Now())
+	if err != nil {
+		t.Fatalf("decodeAndVerifyPairingToken: %v", err)
+	}
+	if claims.SSO == nil || claims.SSO.Subject != "alice" || claims.SSO.SessionID != "sid-pair-live" || claims.SSO.Issuer != idp.URL() {
+		t.Fatalf("pairing token SSO claims = %+v, want alice/sid-pair-live", claims.SSO)
+	}
+	regBody, _ := json.Marshal(map[string]any{
+		"subscriberId": paired.SubscriberID,
+		"pairingToken": paired.PairingToken,
+		"deviceToken":  "fcm-token-pending-sid",
+		"platform":     "android",
+		"deviceName":   "Pixel Pending",
+	})
+	regW := httptest.NewRecorder()
+	srv.handleNotificationNativeRegister(regW, httptest.NewRequest(http.MethodPost, "/api/notifications/native/register", bytes.NewReader(regBody)))
+	if regW.Code != http.StatusAccepted {
+		t.Fatalf("register pending device: got %d %s, want 202", regW.Code, regW.Body)
+	}
+	if rec := postLogout(srv, logoutForm(idp.LogoutToken(t, "alice", "sid-pair-live", func(c map[string]any) { c["org_id"] = orgA }))); rec.Code != http.StatusOK {
+		t.Fatalf("sid-pair-live logout: %d %s", rec.Code, rec.Body)
+	}
+	srv.pairingMu.Lock()
+	remaining, err := srv.pendingForUser(u.ID, time.Now().UTC())
+	srv.pairingMu.Unlock()
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("pending devices after SID logout = %d (err=%v), want 0", len(remaining), err)
+	}
+}
+
+func TestHostedLegacySessionMigrationPreservesShorterExpiry(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+
+	seedLegacy := func(token string, sess Session) *http.Cookie {
+		t.Helper()
+		if srv.shared != nil {
+			_ = srv.dropSession(context.Background(), token)
+			if err := srv.putSharedSession(context.Background(), token, sess); err != nil {
+				t.Fatalf("putSharedSession(%s): %v", token, err)
+			}
+		} else {
+			srv.sessMu.Lock()
+			srv.sessions[token] = sess
+			srv.sessMu.Unlock()
+		}
+		return &http.Cookie{Name: "kypost_session", Value: token}
+	}
+
+	now := time.Now().Truncate(time.Second)
+	baseSSO := sso.SessionIdentity{Issuer: idp.URL(), ClientID: srv.ssoStore.Load().ClientID, Subject: "alice", SessionID: "sid-short", IssuedAt: now.Add(-time.Hour)}
+	epoch, err := srv.currentSSOEpoch(context.Background())
+	if err != nil {
+		t.Fatalf("currentSSOEpoch: %v", err)
+	}
+
+	// 1) Legacy session (CeilingVersion == 0) with a shorter ExpiresAt (now+2h < now+8h):
+	// versioning must keep min(cur.ExpiresAt, next) instead of stretching it to now+8h.
+	shortExp := now.Add(2 * time.Hour)
+	cShort := seedLegacy("legacy-short-2h", Session{
+		UserID: u.ID, IssuedAt: now.Add(-time.Hour), ExpiresAt: shortExp,
+		CSRFToken: "csrf-short-1", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO,
+	})
+	if !sessionAlive(srv, cShort) {
+		t.Fatal("legacy session with 2h remaining was wrongly rejected")
+	}
+	afterShort, ok, err := srv.lookupSession(context.Background(), cShort.Value)
+	if err != nil || !ok {
+		t.Fatalf("lookupSession short legacy: ok=%v err=%v", ok, err)
+	}
+	if afterShort.CeilingVersion != hostedSessionCeilingVersion {
+		t.Fatalf("short legacy CeilingVersion = %d, want %d", afterShort.CeilingVersion, hostedSessionCeilingVersion)
+	}
+	if afterShort.ExpiresAt.After(shortExp) {
+		t.Fatalf("short legacy ExpiresAt stretched from %v to %v on migration", shortExp, afterShort.ExpiresAt)
+	}
+
+	// 2) Legacy session (CeilingVersion == 0) just under now+8h (within slide granularity):
+	// versioning must also keep the existing shorter ExpiresAt rather than stretching to now+8h.
+	nearExp := now.Add(hostedSessionIdleTimeout - 2*time.Minute)
+	cNear := seedLegacy("legacy-short-near", Session{
+		UserID: u.ID, IssuedAt: now.Add(-2 * time.Minute), ExpiresAt: nearExp,
+		CSRFToken: "csrf-short-2", SSOKySignOn: true, SSOEpoch: epoch, SSO: baseSSO,
+	})
+	if !sessionAlive(srv, cNear) {
+		t.Fatal("legacy session near 8h limit was wrongly rejected")
+	}
+	afterNear, ok, err := srv.lookupSession(context.Background(), cNear.Value)
+	if err != nil || !ok {
+		t.Fatalf("lookupSession near legacy: ok=%v err=%v", ok, err)
+	}
+	if afterNear.CeilingVersion != hostedSessionCeilingVersion {
+		t.Fatalf("near legacy CeilingVersion = %d, want %d", afterNear.CeilingVersion, hostedSessionCeilingVersion)
+	}
+	if afterNear.ExpiresAt.After(nearExp) {
+		t.Fatalf("near legacy ExpiresAt stretched from %v to %v on migration", nearExp, afterNear.ExpiresAt)
 	}
 }

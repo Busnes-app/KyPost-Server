@@ -373,10 +373,13 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 	}
 	var ssoID *sso.SessionIdentity
 	if s.multiTenant() {
-		if sess, _, ok := s.sessionOf(r); ok && sess.SSO.Subject != "" {
-			id := sess.SSO
-			ssoID = &id
+		sess, _, ok := s.sessionOf(r)
+		if !ok || sess.SSO.Subject == "" || sess.SSO.Issuer == "" || sess.SSO.ClientID == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
 		}
+		id := sess.SSO
+		ssoID = &id
 	}
 	s.writeNotificationPairingWithSSO(w, ac.UserID, false, ssoID)
 }
@@ -418,6 +421,10 @@ func (s *Server) pairingSubscriber(w http.ResponseWriter, userID string) (*state
 }
 
 func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, subscriberID string, direct bool, ssoID *sso.SessionIdentity) {
+	if s.multiTenant() && (ssoID == nil || ssoID.Subject == "" || ssoID.Issuer == "" || ssoID.ClientID == "") {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
 	// Both halves are required, and an unconfigured server mints no token:
 	// PAIRING_SECRET is what signs it, SERVER_BASE_URL is where the device
 	// sends it. See pairingBaseURL for why the request cannot supply the

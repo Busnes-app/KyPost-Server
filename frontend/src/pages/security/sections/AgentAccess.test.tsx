@@ -104,6 +104,7 @@ describe("AgentAccess", () => {
       ...token,
       id: "h1",
       label: "ActiveBot",
+      revokeAfter: "2099-03-01T00:00:00Z",
       expiresAt: "2099-03-01T00:00:00Z",
       expired: false
     };
@@ -111,12 +112,16 @@ describe("AgentAccess", () => {
       ...token,
       id: "h2",
       label: "ExpiredBot",
+      revokeAfter: "2026-01-01T00:00:00Z",
       expiresAt: "2026-01-01T00:00:00Z",
       expired: true
     };
     const renewedSecret = "kp_0123456789abcdef_" + "b".repeat(64);
     vi.mocked(listAgentTokens).mockResolvedValue([hostedActive, hostedExpired]);
-    vi.mocked(renewAgentToken).mockResolvedValue({ token: renewedSecret, agentToken: { ...hostedExpired, expired: false, expiresAt: "2099-06-01T00:00:00Z" } });
+    vi.mocked(renewAgentToken).mockResolvedValue({
+      token: renewedSecret,
+      agentToken: { ...hostedExpired, expired: false, revokeAfter: "2099-06-01T00:00:00Z", expiresAt: "2099-06-01T00:00:00Z" }
+    });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
 
     render(<AgentAccess />);
@@ -130,5 +135,52 @@ describe("AgentAccess", () => {
     await waitFor(() => expect(renewAgentToken).toHaveBeenCalledWith(hostedExpired, { ssoSession: true, accountPassword: "" }));
     expect(await screen.findByText(renewedSecret)).toBeTruthy();
     confirm.mockRestore();
+  });
+
+  it("shows the earliest deadline and marks hosted tokens expired when idle revokeAfter has passed", async () => {
+    auth.ssoSession = true;
+    const fmt = (iso: string) => new Date(iso).toLocaleDateString();
+    const idleExpiredLegacy: AgentToken = {
+      ...token,
+      id: "h-idle-exp",
+      label: "IdleExpiredLegacy",
+      revokeAfter: "2026-01-15T00:00:00Z",
+      expiresAt: "2099-06-15T00:00:00Z",
+      expired: false
+    };
+    const idleEarlierActive: AgentToken = {
+      ...token,
+      id: "h-idle-first",
+      label: "IdleFirstBot",
+      revokeAfter: "2098-04-15T00:00:00Z",
+      expiresAt: "2099-06-15T00:00:00Z",
+      expired: false
+    };
+    const absEarlierActive: AgentToken = {
+      ...token,
+      id: "h-abs-first",
+      label: "AbsFirstBot",
+      revokeAfter: "2099-08-15T00:00:00Z",
+      expiresAt: "2098-02-15T00:00:00Z",
+      expired: false
+    };
+    vi.mocked(listAgentTokens).mockResolvedValue([idleExpiredLegacy, idleEarlierActive, absEarlierActive]);
+
+    render(<AgentAccess />);
+    expect(await screen.findByText("IdleExpiredLegacy")).toBeTruthy();
+
+    const items = screen.getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    // Past idle revokeAfter must render Expired with the idle deadline, never active with the later expiresAt.
+    expect(items[0].textContent).toContain(`Expired ${fmt(idleExpiredLegacy.revokeAfter)}`);
+    expect(items[0].textContent).toContain("renew to issue a new token");
+    expect(items[0].textContent).not.toContain(`expires ${fmt(idleExpiredLegacy.expiresAt!)}`);
+
+    // Active hosted tokens must show whichever deadline (idle or absolute) arrives first.
+    expect(items[1].textContent).toContain(`expires ${fmt(idleEarlierActive.revokeAfter)}`);
+    expect(items[1].textContent).not.toContain(fmt(idleEarlierActive.expiresAt!));
+
+    expect(items[2].textContent).toContain(`expires ${fmt(absEarlierActive.expiresAt!)}`);
+    expect(items[2].textContent).not.toContain(fmt(absEarlierActive.revokeAfter));
   });
 });

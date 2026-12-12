@@ -56,6 +56,15 @@ function day(iso: string): string {
   return new Date(iso).toLocaleDateString();
 }
 
+function earliestDeadline(t: AgentToken): { iso: string; ms: number } {
+  const revokeMs = Date.parse(t.revokeAfter);
+  const expiresMs = t.expiresAt ? Date.parse(t.expiresAt) : Number.NaN;
+  if (!Number.isNaN(expiresMs) && (Number.isNaN(revokeMs) || expiresMs <= revokeMs)) {
+    return { iso: t.expiresAt!, ms: expiresMs };
+  }
+  return { iso: t.revokeAfter, ms: revokeMs };
+}
+
 type AgentAccessProps = {
   // Lets SecurityPage block tab switches while a new token is on screen.
   onRevealedTokenChange?: (revealed: boolean) => void;
@@ -248,20 +257,21 @@ export function AgentAccess({ onRevealedTokenChange }: AgentAccessProps = {}) {
         <ul className="sec-list">
           {tokens.map((t) => {
             const hasExpiry = Boolean(t.expiresAt);
-            const isExpired = Boolean(t.expired) || (t.expiresAt ? Date.parse(t.expiresAt) <= Date.now() : false);
+            const deadline = earliestDeadline(t);
+            const isExpired = Boolean(t.expired) || (!Number.isNaN(deadline.ms) && deadline.ms <= Date.now());
             return (
               <li key={t.id}>
                 <strong>{t.label}</strong>{" "}
                 {hasExpiry && isExpired ? (
                   <>
                     <span className="ky-status" data-ky-status="danger">
-                      Expired {day(t.expiresAt!)}
+                      Expired {day(deadline.iso)}
                     </span>{" "}
                     <span className="config-muted">· renew to issue a new token</span>
                   </>
                 ) : hasExpiry ? (
                   <span className="config-muted">
-                    {t.lastUsedAt ? `last used ${day(t.lastUsedAt)}` : "never used"} · expires {day(t.expiresAt!)}
+                    {t.lastUsedAt ? `last used ${day(t.lastUsedAt)}` : "never used"} · expires {day(deadline.iso)}
                   </span>
                 ) : (
                   <span className="config-muted">

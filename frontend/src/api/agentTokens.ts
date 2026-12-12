@@ -15,7 +15,7 @@ export type AgentToken = {
   revokeAfter: string;
   /** Absolute expiry in hosted mode; omitted in single-tenant mode. */
   expiresAt?: string;
-  /** True when the token has reached its hosted absolute expiry. */
+  /** True when the token has reached its hosted expiry (idle or absolute). */
   expired?: boolean;
 };
 
