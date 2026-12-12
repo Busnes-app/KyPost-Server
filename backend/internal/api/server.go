@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/iphash"
 	"github.com/Busnes-app/ky-primitives/netallow"
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	"github.com/Busnes-app/kypost-server/backend/internal/appversion"
@@ -144,6 +145,7 @@ type Server struct {
 	nativeReleaseHit func(point string) error
 
 	logger            *logging.Logger
+	ipHasher          *iphash.Hasher
 	health            *health.Service
 	users             *users.Store
 	configDir         string
@@ -518,6 +520,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		inlineProvisionRate:      newKeyedLimiter(inlineProvisionBurst, 1),
 		cfg:                      cfg,
 		onConfigUpdated:          onConfigUpdated,
+		ipHasher:                 iphash.New(),
 		logger:                   logger,
 		health:                   healthSvc,
 		users:                    usersStore,
@@ -1262,6 +1265,7 @@ func (s *Server) Run() error {
 // goroutine has started — the eventual Serve call observes the server is
 // already shutting down and returns promptly instead of blocking on Accept.
 func (s *Server) Shutdown(ctx context.Context) error {
+	defer s.closeIPHasher()
 	if s.httpServer == nil {
 		return nil
 	}
@@ -1270,6 +1274,19 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	backupCtx, cancel := context.WithTimeout(context.Background(), depositBudget)
 	defer cancel()
 	return errors.Join(httpErr, s.waitForBackups(backupCtx))
+}
+
+func (s *Server) hashIP(raw string) string {
+	if s == nil || s.ipHasher == nil {
+		return ""
+	}
+	return s.ipHasher.Hash(raw)
+}
+
+func (s *Server) closeIPHasher() {
+	if s != nil && s.ipHasher != nil {
+		s.ipHasher.Close()
+	}
 }
 
 // StartPickupSweeper runs PickupStore.Sweep on an interval for the process

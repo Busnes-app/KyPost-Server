@@ -544,5 +544,5 @@ func (s *Server) auditImport(j importJob, result, reason string) {
 	if j.Host != "" {
 		source = "imap"
 	}
-	slog.New(s.logger.Handler()).Info("mail import", "actor", j.user, "action", "mail_import", "target", cmp.Or(j.Mailbox, j.user), "source", source, "host", logging.Escape(j.Host), "folder", logging.Escape(j.Folder), "messages", int64(j.Imported), "duplicates", int64(j.Duplicates), "skipped", int64(j.Skipped), "bytes", j.Bytes, "result", result, "reason", reason, "correlation_id", j.correlation)
+	slog.New(s.logger.Handler()).Info("mail import", "actor", j.user, "action", "mail_import", "target", cmp.Or(j.Mailbox, j.user), "source", source, "host", logging.Escape(j.Host), "messages", int64(j.Imported), "duplicates", int64(j.Duplicates), "skipped", int64(j.Skipped), "bytes", j.Bytes, "result", result, "reason", reason, "correlation_id", j.correlation)
 }

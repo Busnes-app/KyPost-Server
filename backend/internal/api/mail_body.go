@@ -53,7 +53,7 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 	// and try it here first if it does.
 	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
 	if err != nil {
-		s.logger.Error("message body fetch failed", "mailbox", mailbox, "uid", strconv.Itoa(uid), "error", err.Error())
+		s.logger.Error("message body fetch failed", "uid", strconv.Itoa(uid), "error", err.Error())
 		http.Error(w, "failed to fetch message", http.StatusBadGateway)
 		return
 	}

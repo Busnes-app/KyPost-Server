@@ -131,6 +131,6 @@ func (s *Server) recordSorterCorrection(userID string, store *state.Store, id st
 		return
 	}
 	if learned {
-		s.logger.Info("sorter: learned from relabel", "user_id", userID, "message_id", id, "selected_label", label)
+		s.logger.Info("sorter: learned from relabel", "user_id", userID, "message_id", id)
 	}
 }

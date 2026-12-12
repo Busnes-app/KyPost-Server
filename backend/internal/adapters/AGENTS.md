@@ -46,7 +46,7 @@ All code under `backend/internal/adapters/`. Owned by the backend team. Changes 
 - `client.go` — high-level interface: accepts prompt + email text, returns raw model output string
 - `http_client.go` — low-level transport: request construction, admission control, retry loop, `Stats()` for queue depth
 
-- Classifier diagnostics use the process slog handler (shared JSON stderr). Never log model output, prompts or response snippets; report byte counts, operation names, transport failures and HTTP status. Warmup/retry/failure events survive the default info level. Never embed upstream HTTP bodies, JSON error text or the model response in returned errors: callers also log them. The adapter owns no log files.
+- Classifier diagnostics use the process slog handler (shared JSON stderr). Never log model output, prompts, upstream error bodies or a free-form `reason` field; report byte counts, operation names, `stage`, HTTP `status` (when present) and bounded sentinel `error_kind`. Warmup/retry/failure events survive the default info level. Never embed upstream HTTP bodies, JSON error text or the model response in returned errors: callers also log them. The adapter owns no log files.
 - Failures callers act on are typed — `ErrCreditsExhausted`, `*StatusError` (HTTP status), `*NoAllowedLabelError` — and are matched with `errors.Is`/`errors.As`, never by message text.
 
 ### Shared Rules

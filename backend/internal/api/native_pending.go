@@ -232,7 +232,7 @@ func (s *Server) holdPendingDevice(w http.ResponseWriter, r *http.Request, owner
 		Device:             device,
 		EncryptionEnrolled: req.EncryptionEnrolled,
 		OSVersion:          clampField(req.OSVersion, maxDeviceTextLen),
-		RequestIP:          clientIP(r),
+		RequestIP:          "",
 		ApprovalCode:       code,
 		RequestedAt:        now,
 		ExpiresAt:          now.Add(pendingDeviceTTL),

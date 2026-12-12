@@ -1,6 +1,9 @@
 package processor
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,29 +11,53 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/rules"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/ProtonMail/gopenpgp/v3/crypto"
 )
 
 // forbiddenLogKeys are structured-log field names that must never appear in a
-// p.log call in this package.
+// log call in this package.
 //
-// The poller's logger writes to the instance-wide app.log, and
-// GET /api/logs serves that file to ANY admin account. Putting a sender or a
-// subject there hands every user's correspondence metadata to an account that
-// is not theirs, on a server whose premise is that only the recipient can read
-// their mail. Both fields are already recorded on the per-user state.Decision
-// row, which lives in that user's own state.db.
-//
-// This is enforced by scanning the source rather than by capturing log output
-// because the field has to be absent from EVERY log call, including ones on
-// error paths no test happens to drive. A behavioural test proves one line is
-// clean; this proves the package is.
+// The poller's logger writes to the instance-wide stderr log, and
+// GET /api/logs serves that stream to ANY admin account. Putting a sender,
+// subject, IP, username, or user-defined folder/label/keyword/rule name there
+// leaks one user's private metadata to an account that is not theirs.
 var forbiddenLogKeys = map[string]string{
-	"recipient": "a recipient address is correspondence metadata: the instance log is admin-readable, and admins have no mailbox access to other users",
-	"sender":    "the sending address is correspondence metadata",
-	"subject":   "a subject line is message content",
-	"body":      "a body is message content",
-	"to":        "recipient addresses are correspondence metadata",
-	"snippet":   "a snippet is message content",
+	"recipient":           "a recipient address is correspondence metadata",
+	"sender":              "the sending address is correspondence metadata",
+	"subject":             "a subject line is message content",
+	"body":                "a body is message content",
+	"to":                  "recipient addresses are correspondence metadata",
+	"snippet":             "a snippet is message content",
+	"email":               "an email address is PII",
+	"addr":                "an address field must not carry correspondence metadata",
+	"username":            "a username is PII; log opaque user_id instead",
+	"ip":                  "never log raw IP addresses",
+	"remote_ip":           "never log raw IP addresses",
+	"client_ip":           "never log raw IP addresses",
+	"peer":                "never log raw peer IP addresses",
+	"header_reports":      "never log raw forwarded IP headers",
+	"user_agent":          "never log raw User-Agent strings",
+	"folder":              "folder names are user-defined metadata",
+	"mailbox":             "mailbox names are user-defined metadata",
+	"label":               "label names are user-defined metadata",
+	"selected_label":      "label names are user-defined metadata",
+	"raw_label":           "raw model output may echo message content or user-defined labels",
+	"keywords":            "keywords are user-defined metadata",
+	"message_keywords":    "keywords are user-defined metadata",
+	"configured_keywords": "keywords are user-defined metadata",
+	"rules_matched":       "rule names are user-defined metadata",
+	"password":            "never log a credential",
+	"secret":              "never log a credential",
+	"token":               "never log a credential",
+	"device_secret":       "never log a credential",
+	"csrf_token":          "never log a credential",
 }
 
 func TestNoMessageContentInInstanceWideLog(t *testing.T) {
@@ -55,14 +82,15 @@ func TestNoMessageContentInInstanceWideLog(t *testing.T) {
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || (sel.Sel.Name != "Info" && sel.Sel.Name != "Error") {
+			if !ok {
 				return true
 			}
-			// p.log.Info(...) / p.log.Error(...) — the logging.Logger API is
-			// (msg string, kv ...string), so keys sit at odd indexes after the
-			// message.
-			inner, ok := sel.X.(*ast.SelectorExpr)
-			if !ok || inner.Sel.Name != "log" {
+			switch sel.Sel.Name {
+			case "Info", "Warn", "Error", "Debug":
+			default:
+				return true
+			}
+			if !isProcessorLogReceiver(sel.X) {
 				return true
 			}
 			for i := 1; i < len(call.Args); i += 2 {
@@ -75,9 +103,7 @@ func TestNoMessageContentInInstanceWideLog(t *testing.T) {
 					continue
 				}
 				if why, bad := forbiddenLogKeys[strings.ToLower(key)]; bad {
-					t.Errorf("%s: log field %q must not reach app.log — %s. "+
-						"GET /api/logs serves that file to any admin; record it on the "+
-						"per-user state.Decision row instead.",
+					t.Errorf("%s: log field %q must not reach app logs — %s.",
 						fset.Position(lit.Pos()), key, why)
 				}
 			}
@@ -86,25 +112,115 @@ func TestNoMessageContentInInstanceWideLog(t *testing.T) {
 	}
 }
 
-func TestClipForLogBoundsAndFlattensModelOutput(t *testing.T) {
-	// A model that echoes its input back is the case that matters: the echoed
-	// text is attacker-controlled email content, and newlines in it would forge
-	// whole records for anything parsing app.log line by line.
-	long := strings.Repeat("A", maxLoggedLabelBytes*3)
-	got := clipForLog("  line one\nline two\r\n" + long + "  ")
+func isProcessorLogReceiver(expr ast.Expr) bool {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		return x.Name == "log" || x.Name == "logger" || x.Name == "slog"
+	case *ast.SelectorExpr:
+		return x.Sel.Name == "log" || x.Sel.Name == "logger"
+	case *ast.CallExpr:
+		if s, ok := x.Fun.(*ast.SelectorExpr); ok {
+			if id, ok := s.X.(*ast.Ident); ok && id.Name == "slog" {
+				return true
+			}
+		}
+	}
+	return false
+}
 
-	if strings.ContainsAny(got, "\n\r") {
-		t.Errorf("clipForLog left newlines in %q — a subject can forge a log record", got)
+func TestValidateAutocryptKeyOmitsEmailAddress(t *testing.T) {
+	id, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.com")
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
 	}
-	if len(got) > maxLoggedLabelBytes+len("...(truncated)") {
-		t.Errorf("clipForLog returned %d bytes, want at most %d", len(got), maxLoggedLabelBytes+len("...(truncated)"))
+	key, err := crypto.NewKeyFromArmored(id.ArmoredPublicKey)
+	if err != nil {
+		t.Fatalf("parse key: %v", err)
 	}
-	if !strings.HasSuffix(got, "...(truncated)") {
-		t.Errorf("clipForLog(%d bytes) = %q, want a truncation marker", len(long), got)
+	bin, err := key.Serialize()
+	if err != nil {
+		t.Fatalf("serialize key: %v", err)
 	}
 
-	// Short, well-behaved output passes through unchanged apart from trimming.
-	if got := clipForLog("  Important  "); got != "Important" {
-		t.Errorf("clipForLog trimmed-only case = %q, want %q", got, "Important")
+	const canary = "canary-autocrypt-99@test.invalid"
+	_, _, err = validateAutocryptKey(bin, canary)
+	if err == nil {
+		t.Fatal("expected UID mismatch error")
+	}
+	if strings.Contains(err.Error(), canary) {
+		t.Fatalf("validateAutocryptKey leaked email address in error: %v", err)
+	}
+}
+
+type failingRuleMailClient struct {
+	noopMailClient
+	applyErr error
+}
+
+func (f *failingRuleMailClient) ApplyKeywords(context.Context, string, []string) error {
+	return f.applyErr
+}
+
+func (f *failingRuleMailClient) MoveMessage(context.Context, string, string, string) error {
+	return f.applyErr
+}
+
+func TestPollerLogsOmitUserDefinedLabelsKeywordsAndRules(t *testing.T) {
+	t.Setenv("KY_LOG_LEVEL", "info")
+	var out bytes.Buffer
+	logger, err := logging.NewWithOutput(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const (
+		secretLabel   = "CanarySecretLabel99"
+		secretKeyword = "$CanarySecretKeyword99"
+		secretRule    = "CanarySecretRule99"
+	)
+
+	p := &Poller{log: logger}
+	mail := &failingRuleMailClient{applyErr: errors.New("imap write refused")}
+	uc := userCtx{
+		id:              "user-1",
+		username:        "canary-user-99@test.invalid",
+		mail:            mail,
+		store:           st,
+		keywordMappings: map[string][]string{secretLabel: {secretKeyword}},
+		settings: config.UserNotificationSettings{
+			Mode:     "keywords",
+			Keywords: []string{"$OtherSecretKeyword99"},
+		},
+		rules: []rules.Rule{{
+			ID:      "rule-1",
+			Name:    secretRule,
+			Enabled: true,
+			Match: rules.MatchGroup{
+				Op: "allof",
+				Conditions: []rules.Condition{
+					{Field: "subject", Comparator: "contains", Value: "hello"},
+				},
+			},
+			Actions: []rules.Action{{Type: "move", Value: "Archive"}},
+		}},
+	}
+	msg := imapadapter.Message{ID: "42", Sender: "a@example.com", Subject: "hello"}
+
+	_ = p.tagWithLabel(context.Background(), uc, msg, secretLabel, "test")
+	p.maybeSendPushNotification(uc, msg, secretLabel, []string{secretKeyword})
+	_, _ = p.applyFilterRules(context.Background(), uc, msg, 42)
+	p.recordTick(uc, 1, tickResult{processed: 1}, false)
+
+	logged := out.String()
+	for _, secret := range []string{secretLabel, secretKeyword, secretRule, "$OtherSecretKeyword99", "canary-user-99@test.invalid"} {
+		if strings.Contains(logged, secret) {
+			t.Fatalf("poller log leaked user-defined metadata %q:\n%s", secret, logged)
+		}
 	}
 }

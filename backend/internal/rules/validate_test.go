@@ -173,11 +173,14 @@ func TestValidateRule_AppliesMatchShapeCap(t *testing.T) {
 // gate: both consumers act on the file with move, spam and delete.
 func TestFilterRunnable_SkipsUnexecutableRulesAndKeepsTheRest(t *testing.T) {
 	good := ruleWithActions(Action{Type: "keyword", Value: "VIP"})
+	good.ID = "rule-good"
 	good.Name = "good"
 	bad := ruleWithActions(Action{Type: "explode"})
-	bad.Name = "bad"
+	bad.ID = "rule-bad"
+	bad.Name = "SecretBadRuleName"
 	worse := ruleWithActions(Action{Type: "archive"}, Action{Type: "keyword", Value: "VIP"})
-	worse.Name = "worse"
+	worse.ID = "rule-worse"
+	worse.Name = "SecretWorseRuleName"
 
 	out, rejected := FilterRunnable([]Rule{good, bad, worse})
 	if len(out) != 1 || out[0].Name != "good" {
@@ -187,8 +190,11 @@ func TestFilterRunnable_SkipsUnexecutableRulesAndKeepsTheRest(t *testing.T) {
 		t.Fatalf("rejected = %+v, want both invalid rules reported", rejected)
 	}
 	for _, why := range rejected {
-		if !strings.HasPrefix(why, "bad: ") && !strings.HasPrefix(why, "worse: ") {
-			t.Fatalf("rejection %q should name the rule it came from", why)
+		if !strings.HasPrefix(why, "rule rule-bad: ") && !strings.HasPrefix(why, "rule rule-worse: ") {
+			t.Fatalf("rejection %q should identify the rule by opaque ID", why)
+		}
+		if strings.Contains(why, "SecretBadRuleName") || strings.Contains(why, "SecretWorseRuleName") {
+			t.Fatalf("rejection %q leaked user-defined rule name", why)
 		}
 	}
 }

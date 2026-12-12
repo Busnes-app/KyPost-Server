@@ -64,7 +64,7 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted int) {
 			_ = box.Close()
 		}
 		if err != nil {
-			s.logger.Error("message body sweep failed for a mailbox", "mailbox", m.ID, "error", err.Error())
+			s.logger.Error("message body sweep failed for a mailbox", "target", m.ID, "error", err.Error())
 		}
 	}
 	return deleted

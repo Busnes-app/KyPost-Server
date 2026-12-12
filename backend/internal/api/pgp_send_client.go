@@ -334,7 +334,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 	account := smtpAccount{host: smtpHost, port: smtpPort, addr: addr, username: payload.Username, password: payload.Password}
 	failed, saved, sendErr := s.deliverIMAP(r.Context(), ac.UserID, account, envelopeFrom, groups, sentCopy)
 	if sendErr != nil {
-		s.logger.Error("client-encrypted mail send failed", "error", sendErr.Error())
+		s.logger.Error("client-encrypted mail send failed", "error_kind", mailmsg.SMTPErrorKind(sendErr))
 		writeMailSendError(w, sendErr)
 		return
 	}
@@ -389,7 +389,7 @@ func (s *Server) deliverIMAP(ctx context.Context, userID string, a smtpAccount, 
 			return 0, false, sendErr
 		}
 		failed++
-		s.logger.Error("client-encrypted bcc send failed", "recipient_count", strconv.Itoa(len(g.recipients)), "error", sendErr.Error())
+		s.logger.Error("client-encrypted bcc send failed", "recipient_count", strconv.Itoa(len(g.recipients)), "error_kind", mailmsg.SMTPErrorKind(sendErr))
 	}
 	if sent == nil {
 		return failed, false, nil
@@ -461,7 +461,7 @@ func parseDeliveryRecipients(in []string) ([]string, error) {
 		}
 		parsed, err := mail.ParseAddress(raw)
 		if err != nil {
-			return nil, fmt.Errorf("invalid recipient address %q", raw)
+			return nil, errors.New("invalid recipient address")
 		}
 		key := strings.ToLower(parsed.Address)
 		if seen[key] {

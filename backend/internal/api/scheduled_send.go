@@ -630,7 +630,7 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	case errors.Is(err, mailmsg.ErrSMTPAcceptanceUncertain):
 		return "uncertain", "delivery could not be confirmed; check with your recipients before sending again"
 	}
-	s.logger.Error("scheduled send attempt failed", "correlation_id", j.ID, "error", err.Error())
+	s.logger.Error("scheduled send attempt failed", "correlation_id", j.ID, "error_kind", mailmsg.SMTPErrorKind(err))
 	return retry, ""
 }
 

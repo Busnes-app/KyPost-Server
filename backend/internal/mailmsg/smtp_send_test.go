@@ -2,7 +2,9 @@ package mailmsg
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/textproto"
 	"runtime"
@@ -225,5 +227,44 @@ func TestSMTPInvalidRecipientErrorPreservesCodeWithoutLoggingAddress(t *testing.
 	var reply *textproto.Error
 	if !errors.As(err, &reply) || reply != cause || !errors.Is(err, cause) {
 		t.Fatal("SMTP refusal code lost; retry classification would change")
+	}
+}
+
+func TestSMTPErrorKindRedactsRemoteRepliesAndAddresses(t *testing.T) {
+	const canary = "canary-recipient@test.invalid"
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, ""},
+		{"remote 550 echoing recipient", &textproto.Error{Code: 550, Msg: "5.7.1 <" + canary + ">: User unknown"}, "smtp_550"},
+		{"wrapped remote 451", fmt.Errorf("rcpt: %w", &textproto.Error{Code: 451, Msg: "try later <" + canary + ">"}), "smtp_451"},
+		{"invalid recipient", &SMTPInvalidRecipientError{Recipient: canary, reason: "no mailbox", cause: &textproto.Error{Code: 550, Msg: canary}}, "smtp_invalid_recipient"},
+		{"acceptance uncertain", smtpAcceptanceUncertainError{cause: errors.New(canary)}, "smtp_acceptance_uncertain"},
+		{"accepted teardown failed", fmt.Errorf("%w: %s", ErrSMTPAcceptedThenFailed, canary), "smtp_accepted_teardown_failed"},
+		{"invalid address sentinel", ErrInvalidSMTPAddress, "invalid_smtp_address"},
+		{"starttls required", ErrSTARTTLSRequired, "smtp_starttls_required"},
+		{"deadline exceeded", context.DeadlineExceeded, "smtp_timeout"},
+		{"arbitrary error with email", errors.New("failed for " + canary), "smtp_transport_error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SMTPErrorKind(tc.err)
+			if got != tc.want {
+				t.Fatalf("SMTPErrorKind = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(got, canary) {
+				t.Fatalf("SMTPErrorKind leaked address: %q", got)
+			}
+		})
+	}
+
+	err := SMTPSendWithTimeout("bad-host-without-port", nil, "a@example.com", []string{"b@example.com"}, nil, time.Second)
+	if !errors.Is(err, ErrInvalidSMTPAddress) {
+		t.Fatalf("invalid addr err = %v, want ErrInvalidSMTPAddress", err)
+	}
+	if strings.Contains(err.Error(), "bad-host-without-port") {
+		t.Fatalf("invalid smtp address error echoed raw address: %v", err)
 	}
 }
