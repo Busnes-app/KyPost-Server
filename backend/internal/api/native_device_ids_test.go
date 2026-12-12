@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -27,7 +28,17 @@ func registerDeviceID(t *testing.T, s *Server, owner users.User, id, secret, tok
 	if err != nil {
 		t.Fatal(err)
 	}
-	pairing, _, err := s.mintPairingToken(subscriber, pairingPurposeNativeDevice, time.Minute, direct)
+	var ssoID *sso.SessionIdentity
+	if s.multiTenant() {
+		ssoID = &sso.SessionIdentity{
+			Issuer:    owner.SSOIssuer,
+			ClientID:  s.ssoStore.Load().ClientID,
+			Subject:   owner.SSOSub,
+			SessionID: "sid-test-" + owner.ID,
+			IssuedAt:  time.Now().UTC().Truncate(time.Second),
+		}
+	}
+	pairing, _, err := s.mintPairingTokenWithSSO(subscriber, pairingPurposeNativeDevice, time.Minute, direct, ssoID)
 	if err != nil {
 		t.Fatal(err)
 	}

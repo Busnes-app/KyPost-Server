@@ -78,9 +78,9 @@ func (s *Server) confirmNativeRecoveryOperator(w http.ResponseWriter, r *http.Re
 
 // operatorSessionValid reports whether live is still the session the operator proved
 // themselves with, unexpired, and its SSO binding still current.
-func operatorSessionValid(live Session, exists bool, sess Session, actor users.User, current sso.SSOSettings) bool {
+func (s *Server) operatorSessionValid(live Session, exists bool, sess Session, actor users.User, current sso.SSOSettings) bool {
 	now := time.Now()
-	return exists && live.UserID == actor.ID && live.IssuedAt.Equal(sess.IssuedAt) && live.SSO.Issuer == sess.SSO.Issuer && live.SSO.ClientID == sess.SSO.ClientID && live.SSO.Subject == sess.SSO.Subject && live.SSO.SessionID == sess.SSO.SessionID && live.SSO.IssuedAt.Equal(sess.SSO.IssuedAt) && live.SSOKySignOn == sess.SSOKySignOn && now.Before(live.ExpiresAt) && now.Sub(live.IssuedAt) < sessionMaxLifetime &&
+	return exists && live.UserID == actor.ID && live.IssuedAt.Equal(sess.IssuedAt) && live.SSO.Issuer == sess.SSO.Issuer && live.SSO.ClientID == sess.SSO.ClientID && live.SSO.Subject == sess.SSO.Subject && live.SSO.SessionID == sess.SSO.SessionID && live.SSO.IssuedAt.Equal(sess.SSO.IssuedAt) && live.SSOKySignOn == sess.SSOKySignOn && !s.sessionExpired(live, now) &&
 		(live.SSO.Issuer == "" && !live.SSOKySignOn || current.Enabled && live.SSO.Issuer == current.IssuerURL && live.SSO.ClientID == current.ClientID && live.SSO.Subject == actor.SSOSub && actor.SSOSub != "" && actor.SSOLinkRevokedAt == 0 && live.SSOAppAdmin)
 }
 
@@ -105,14 +105,14 @@ func (s *Server) lockNativeRecoveryOperator(operator nativeRecoveryOperator, cur
 		// ponytail: across replicas the operator's session is rechecked here, not held for the
 		// operation: a revocation on another replica during it is seen by the next request.
 		live, exists, err := s.lookupSession(context.Background(), operator.token)
-		if err != nil || !operatorSessionValid(live, exists, operator.session, actor, current) {
+		if err != nil || !s.operatorSessionValid(live, exists, operator.session, actor, current) {
 			return nil, sso.ErrNativeRecovery
 		}
 		return func() {}, nil
 	}
 	s.sessMu.RLock()
 	live, exists := s.sessions[operator.token]
-	if !operatorSessionValid(live, exists, operator.session, actor, current) {
+	if !s.operatorSessionValid(live, exists, operator.session, actor, current) {
 		s.sessMu.RUnlock()
 		return nil, sso.ErrNativeRecovery
 	}
