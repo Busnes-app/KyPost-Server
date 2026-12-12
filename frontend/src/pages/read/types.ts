@@ -4,6 +4,7 @@ import type { DraftComposePayload, InboxFolder } from "../../app/types";
 // Shared shapes for the read view: the message record the inbox API returns,
 // its decrypted counterpart, and the list's sort/swipe state.
 export type InboxEmail = {
+  receipt?: string;
   messageId: string;
   sender: string;
   sentTo?: string;
@@ -48,6 +49,7 @@ export type InboxEmail = {
 // what the signature check found. Held in component state only, so it is
 // gone on reload along with the key that produced it.
 export type DecryptedView = {
+  receipt?: string;
   protection?: MessageProtection;
   body: string;
   /**

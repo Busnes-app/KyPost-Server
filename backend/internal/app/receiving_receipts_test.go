@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
 func checkedReceipt(t *testing.T, raw []byte, delivery, mailboxID string) string {
@@ -210,6 +211,28 @@ func TestReceivingReceiptProvenance(t *testing.T) {
 			if tc.wantID && (p.SourceCell != "a" || p.DeliveryID != delivery) ||
 				!tc.wantID && (p.SourceCell != "" || p.DeliveryID != "") {
 				t.Fatalf("unexpected source binding: %q %q", p.SourceCell, p.DeliveryID)
+			}
+			if tc.wantID && tc.mx {
+				// The platform signature fixes the source for both local
+				// and peer reports. Only the receiving cell changes.
+				const address = "recipient@krotrimail.com"
+				binding := ingress.Binding{Address: address, Generation: 1, Mailbox: "alice"}
+				d := ingress.Delivery{Gateway: "mx", ID: "gateway-id", Bindings: []ingress.Binding{binding}}
+				current := map[string]sso.NativeAssignment{"alice": {Owner: mailbox.Owner{Mailbox: "alice"}}}
+				for _, dest := range []string{"a", "b"} {
+					dir := t.TempDir()
+					r.receiptSigner = receipt.Local(filepath.Join(dir, "signer"))
+					r.receiptCell = dest
+					headers, err := r.stampCopies(t.Context(), d, signed.Bytes(), current, p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := receipt.Binding{Cell: dest, OwnerID: "alice", MailboxID: "alice", CopyID: receipt.CopyID(d.Gateway, d.ID, "alice")}
+					got, err := receipt.VerifyLocal(filepath.Join(dir, "signer"), headers["alice"], want)
+					if err != nil || got.SourceCell != "a" || got.DeliveryID != delivery || got.Recipient != address {
+						t.Fatal("platform attribution lost", dest, err)
+					}
+				}
 			}
 			switch {
 			case tc.mx && p.IPSource != receipt.MXAsserted,

@@ -105,6 +105,8 @@ func (s *Server) extraMailboxIDs(userID string) []string {
 }
 
 type clientMailbox struct {
+	Shared    bool            `json:"shared,omitempty"`
+	CanReport bool            `json:"canReport,omitempty"`
 	ID        string          `json:"id"`
 	Kind      string          `json:"kind"`
 	Addresses []clientAddress `json:"addresses"`
@@ -157,6 +159,14 @@ func (s *Server) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		box := clientMailbox{ID: m.ID, Kind: m.Kind, Addresses: []clientAddress{}, UsedBytes: usedBytes(m), QuotaBytes: m.QuotaBytes}
+		if s.multiTenant() && m.Kind == "extra" {
+			members, err := tenancy.MailboxMembers(r.Context(), s.tenancy, m.ID)
+			if err != nil {
+				writeUnavailable(w)
+				return
+			}
+			box.Shared = len(members) > 0
+		}
 		for _, x := range m.Addresses {
 			if x.State == "active" {
 				box.Addresses = append(box.Addresses, clientAddress{Address: x.Address, Kind: x.Kind})
@@ -176,7 +186,12 @@ func (s *Server) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, id := range ids {
 			if a, ok := s.sharedMailboxAssignment(r, ac, id); ok {
-				out = append(out, clientMailbox{ID: id, Kind: "shared", Addresses: []clientAddress{{Address: a.Address, Kind: "primary"}}})
+				grant, err := tenancy.HasReportGrant(r.Context(), s.tenancy, id, ac.UserID)
+				if err != nil {
+					writeUnavailable(w)
+					return
+				}
+				out = append(out, clientMailbox{ID: id, Kind: "shared", Shared: true, CanReport: grant, Addresses: []clientAddress{{Address: a.Address, Kind: "primary"}}})
 			}
 		}
 	}

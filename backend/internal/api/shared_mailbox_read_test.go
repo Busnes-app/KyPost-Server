@@ -85,7 +85,11 @@ func TestSharedMailboxReadsOnlySealedGrants(t *testing.T) {
 	}
 	for _, path := range []string{"/api/inbox/actions", "/api/inbox/folders", "/api/mail/send", "/api/import", "/api/export"} {
 		body := `{"mailbox":"` + box + `","format":"mbox"}`
-		if w := fx.call(fx.other, http.MethodPost, path, body, selectBox); w.Code != http.StatusNotFound {
+		want := http.StatusNotFound
+		if path == "/api/inbox/actions" {
+			want = http.StatusForbidden
+		}
+		if w := fx.call(fx.other, http.MethodPost, path, body, selectBox); w.Code != want {
 			t.Errorf("member write %s was not refused at mailbox admission: %d %s", path, w.Code, w.Body)
 		}
 	}

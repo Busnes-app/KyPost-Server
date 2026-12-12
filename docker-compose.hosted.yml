@@ -78,6 +78,8 @@ x-rspamd: &rspamd
 services:
   # Every replica imports (per-mailbox leases) and answers in multi mode.
   kypost-server:
+    volumes:
+      - kypost_complaints:/kypost/private/complaints:ro
     environment:
       KYPOST_TENANCY: multi
       KYPOST_STAFF_ORG_ID: ${KYPOST_STAFF_ORG_ID:?Set KYPOST_STAFF_ORG_ID, the staff org's id}
@@ -121,6 +123,7 @@ services:
 
 volumes:
   kypost_receipt_signer:
+  kypost_complaints:
 
 networks:
   receiving:

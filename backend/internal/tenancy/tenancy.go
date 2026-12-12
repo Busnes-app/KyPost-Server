@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS restore_reads (epoch TEXT PRIMARY KEY, read_at INTEGE
 CREATE TABLE IF NOT EXISTS purged_mailboxes (mailbox TEXT PRIMARY KEY, org_id TEXT NOT NULL, subject TEXT NOT NULL, purged_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS import_leases (mailbox TEXT PRIMARY KEY, holder TEXT NOT NULL, lease_until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS retired_bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(gateway, id, mailbox));
+CREATE TABLE IF NOT EXISTS mailbox_report_grants (mailbox TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(mailbox,actor));
 CREATE TABLE IF NOT EXISTS mailbox_members (mailbox TEXT PRIMARY KEY, members TEXT NOT NULL);
 -- org_storage is new in this unreleased series; multi startup is gated, so it has no prior shape.
 CREATE TABLE IF NOT EXISTS org_storage (org_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, used_bytes INTEGER NOT NULL, admitted_bytes INTEGER NOT NULL DEFAULT 0, reported_bytes INTEGER NOT NULL DEFAULT 0, grant_revision INTEGER NOT NULL DEFAULT 0, ceiling_bytes INTEGER NOT NULL, expires_at INTEGER NOT NULL,
@@ -146,6 +147,7 @@ CREATE TABLE IF NOT EXISTS restore_reads (epoch TEXT PRIMARY KEY, read_at BIGINT
 CREATE TABLE IF NOT EXISTS purged_mailboxes (mailbox TEXT PRIMARY KEY, org_id TEXT NOT NULL, subject TEXT NOT NULL, purged_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS import_leases (mailbox TEXT PRIMARY KEY, holder TEXT NOT NULL, lease_until BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS retired_bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, mailbox TEXT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY(gateway, id, mailbox));
+CREATE TABLE IF NOT EXISTS mailbox_report_grants (mailbox TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(mailbox,actor));
 CREATE TABLE IF NOT EXISTS mailbox_members (mailbox TEXT PRIMARY KEY, members TEXT NOT NULL);
 -- org_storage is new in this unreleased series; multi startup is gated, so it has no prior shape.
 CREATE TABLE IF NOT EXISTS org_storage (org_id TEXT PRIMARY KEY, seq BIGINT NOT NULL, used_bytes BIGINT NOT NULL, admitted_bytes BIGINT NOT NULL DEFAULT 0, reported_bytes BIGINT NOT NULL DEFAULT 0, grant_revision BIGINT NOT NULL DEFAULT 0, ceiling_bytes BIGINT NOT NULL, expires_at BIGINT NOT NULL,
@@ -162,12 +164,20 @@ const pgMemberSendMigration = `ALTER TABLE orgs
  ADD COLUMN IF NOT EXISTS member_send_per_hour BIGINT NOT NULL DEFAULT 0,
  ADD COLUMN IF NOT EXISTS member_recipients_per_day BIGINT NOT NULL DEFAULT 0;`
 
+const sharedJunkSchema = `
+CREATE TABLE IF NOT EXISTS shared_junk_moves (
+ token TEXT PRIMARY KEY, mailbox TEXT NOT NULL, actor TEXT NOT NULL, owner_id TEXT NOT NULL,
+ message_id BIGINT NOT NULL, reference_generation TEXT NOT NULL, revision BIGINT NOT NULL,
+ undo BIGINT NOT NULL, next_attempt_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS shared_junk_due ON shared_junk_moves(next_attempt_at);
+`
+
 const pgStorageDirtyMigration = `ALTER TABLE org_storage
  ADD COLUMN IF NOT EXISTS dirty_gen BIGINT NOT NULL DEFAULT 0,
  ADD COLUMN IF NOT EXISTS scanned_gen BIGINT NOT NULL DEFAULT 0,
  ADD COLUMN IF NOT EXISTS clean_gen BIGINT NOT NULL DEFAULT 0;`
 
-const pgDDL = pgSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration + pgStorageDirtyMigration
+const pgDDL = pgSchema + sharedJunkSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration + pgStorageDirtyMigration
 
 func init() {
 	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgDDL, CreateSQLite: func(path string) error {
@@ -236,7 +246,7 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 }
 
 func prepareSQLite(db *sql.DB) error {
-	if _, err := db.Exec(sqliteSchema); err != nil {
+	if _, err := db.Exec(sqliteSchema + sharedJunkSchema); err != nil {
 		return err
 	}
 	const column = `SELECT count(*) FROM pragma_table_info('org_purges') WHERE name='storage_erasure_due_at'`

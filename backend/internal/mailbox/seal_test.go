@@ -189,6 +189,10 @@ func TestSealKeylessMultiKeepsRowsCiphertext(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "mailbox")
 	s := openTest(t, dir, testOwner, testLimits)
+	var startWAL string
+	if s.postgres {
+		_ = s.db.QueryRow("SELECT pg_walfile_name(pg_current_wal_lsn())").Scan(&startWAL)
+	}
 	marker := "keyless-" + f.cell // unique per run: the WAL is the whole cluster's
 	raw := []byte("From: sender@outside.test\r\nTo: alice@example.test\r\nSubject: " + marker + "\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\n" + marker + " body\r\n")
 	msg, err := s.Import(ctx, testReceipt("keyless"), bytes.NewReader(raw))
@@ -237,25 +241,30 @@ func TestSealKeylessMultiKeepsRowsCiphertext(t *testing.T) {
 		}))
 		return
 	}
-	walHasNo(t, s, marker)
+	walHasNo(t, s, startWAL, marker)
 }
 
-// walHasNo fails when any WAL segment holds marker (needs the throwaway test superuser).
-func walHasNo(t *testing.T, s *Store, marker string) {
+// walHasNo fails when any WAL segment written since startWAL holds marker
+// (needs the throwaway test superuser). Filtering to segments >= startWAL
+// avoids reading older segments from parallel packages that PostgreSQL
+// checkpoints may recycle mid-scan.
+func walHasNo(t *testing.T, s *Store, startWAL, marker string) {
 	t.Helper()
 	if _, err := s.db.Exec("SELECT pg_switch_wal()"); err != nil {
 		t.Skipf("WAL not readable by the test role: %v", err)
 	}
-	rows, err := s.db.Query("SELECT name FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'")
+	rows, err := s.db.Query("SELECT name FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$' ORDER BY name")
 	must(t, err)
 	var names []string
 	for rows.Next() {
 		var name string
 		must(t, rows.Scan(&name))
-		names = append(names, name)
+		if startWAL == "" || name >= startWAL {
+			names = append(names, name)
+		}
 	}
 	if err := rows.Close(); err != nil || len(names) == 0 {
-		t.Fatalf("no WAL segments: %v", err)
+		t.Fatalf("no WAL segments since %q: %v", startWAL, err)
 	}
 	for _, name := range names {
 		var found bool
