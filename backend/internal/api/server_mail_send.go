@@ -317,7 +317,7 @@ func buildPGPDeliveries(msg []byte, plan pgpRecipientPlan, signer *pgpmail.Ident
 	for i, recipient := range plan.bccEmails {
 		ciphertext, err := pgpmail.EncryptMIME(msg, []string{plan.bccKeys[i]}, signer)
 		if err != nil {
-			return nil, fmt.Errorf("encrypt bcc recipient %s: %w", recipient, err)
+			return nil, fmt.Errorf("encrypt bcc recipient %d: %w", i, err)
 		}
 		deliveries = append(deliveries, pgpDelivery{Recipients: []string{recipient}, Ciphertext: ciphertext})
 	}
@@ -1007,7 +1007,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		bccFailed := 0
 		for _, delivery := range bccDeliveries {
 			if err := mailmsg.SMTPDeliver(smtpHost, smtpPort, addr, payload.Username, payload.Password, envelopeFrom, delivery.Recipients, delivery.Ciphertext); err != nil && !errors.Is(err, mailmsg.ErrSMTPAcceptedThenFailed) {
-				s.logger.Error("bcc pgp send failed", "recipient_count", strconv.Itoa(len(delivery.Recipients)), "error", err.Error())
+				s.logger.Error("bcc pgp send failed", "recipient_count", strconv.Itoa(len(delivery.Recipients)), "error_kind", mailmsg.SMTPErrorKind(err))
 				bccFailed++
 			}
 		}
@@ -1046,7 +1046,7 @@ func (s *Server) sendPickupNotifications(userID, envelopeFrom string, recipients
 			// Index, not address: this file is the instance-wide log, which
 			// GET /api/logs serves to any admin, and an admin has no mailbox
 			// access to other users. See log_privacy_test.go.
-			s.logger.Error("pickup notification send failed", "recipient_index", strconv.Itoa(i), "error", err.Error())
+			s.logger.Error("pickup notification send failed", "recipient_index", strconv.Itoa(i), "error_kind", mailmsg.SMTPErrorKind(err))
 			failed++
 		}
 	}
@@ -1104,7 +1104,7 @@ func (s *Server) finishMailSend(w http.ResponseWriter, r *http.Request, userID, 
 		// Accepted, then the session failed at QUIT: the message is delivered,
 		// so a 502 here would invite a retry that duplicates it.
 		if sendErr := mailmsg.SMTPDeliver(smtpHost, smtpPort, addr, smtpUsername, smtpPassword, from, recipients, msg); sendErr != nil && !errors.Is(sendErr, mailmsg.ErrSMTPAcceptedThenFailed) {
-			s.logger.Error("mail send failed", "smtp_host", smtpHost, "smtp_port", strconv.Itoa(smtpPort), "error", sendErr.Error())
+			s.logger.Error("mail send failed", "smtp_host", smtpHost, "smtp_port", strconv.Itoa(smtpPort), "error_kind", mailmsg.SMTPErrorKind(sendErr))
 			writeMailSendError(w, sendErr)
 			return false
 		}

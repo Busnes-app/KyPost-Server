@@ -182,7 +182,7 @@ func (p *Poller) ensureOwnAddressProven(userID string) {
 				"user_id", userID, "error", derr.Error())
 		}
 		p.log.Error("failed to send own-address verification probe",
-			"user_id", userID, "error", err.Error())
+			"user_id", userID, "error_kind", mailmsg.SMTPErrorKind(err))
 		return
 	}
 	p.logSendAsDecision(decision, "create_send_as_probe", alias.ID)

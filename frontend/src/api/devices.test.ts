@@ -1,11 +1,26 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { listNativeDevices } from "./devices";
+import { decidePendingDevice, listNativeDevices } from "./devices";
 
 const getJSON = vi.fn();
-vi.mock("./client", () => ({ getJSON: (path: string) => getJSON(path) }));
+const postJSON = vi.fn();
+const withSSOStepUp = vi.fn((run: (headers: Record<string, string>) => Promise<unknown>) => run({}));
+const deriveCredential = vi.fn().mockResolvedValue({ authSecret: "derived" });
+vi.mock("./client", () => ({
+  getJSON: (path: string) => getJSON(path),
+  postJSON: (path: string, body: unknown, headers?: Record<string, string>) => postJSON(path, body, headers)
+}));
+vi.mock("./stepup", () => ({
+  withSSOStepUp: (run: (headers: Record<string, string>) => Promise<unknown>) => withSSOStepUp(run)
+}));
+vi.mock("./auth", () => ({
+  deriveCredential: (username: string, password: string) => deriveCredential(username, password),
+  credentialFields: (c: { authSecret: string }) => ({ authSecret: c.authSecret })
+}));
 
 beforeEach(() => {
   getJSON.mockReset();
+  postJSON.mockReset();
+  postJSON.mockResolvedValue({ ok: true });
 });
 
 describe("listNativeDevices", () => {
@@ -63,4 +78,30 @@ it("reads OpenPGP codecs independently of envelope support and defaults old devi
 it.each([[], ["v5"], [null], "v6", [4], false])("rejects malformed OpenPGP capability %j", async openpgp => {
   getJSON.mockResolvedValue({ devices: [{ deviceId: "bad", openpgp }] });
   await expect(listNativeDevices()).rejects.toThrow(/Invalid device OpenPGP/);
+});
+
+describe("decidePendingDevice", () => {
+  it("approves with pageStepUp by default and denies with an empty body", async () => {
+    await decidePendingDevice("dev-1", "approve");
+    expect(postJSON).toHaveBeenCalledWith("/api/notifications/native/pending/dev-1/approve", { pageStepUp: true }, undefined);
+
+    await decidePendingDevice("dev-1", "deny");
+    expect(postJSON).toHaveBeenCalledWith("/api/notifications/native/pending/dev-1/deny", {}, undefined);
+  });
+
+  it("sends pageStepUp:false with derived credential or SSO step-up when explicitly confirming approval", async () => {
+    await decidePendingDevice("dev-1", "approve", { ssoSession: false, accountPassword: "pw" });
+    expect(postJSON).toHaveBeenCalledWith(
+      "/api/notifications/native/pending/dev-1/approve",
+      { pageStepUp: false, authSecret: "derived" },
+      {}
+    );
+
+    await decidePendingDevice("dev-1", "approve", { ssoSession: true, accountPassword: "" });
+    expect(postJSON).toHaveBeenCalledWith(
+      "/api/notifications/native/pending/dev-1/approve",
+      { pageStepUp: false },
+      {}
+    );
+  });
 });

@@ -80,12 +80,12 @@ func TestLoggerEscapesLineBreaksInValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logger.Info("import", "folder", "INBOX\r\n{\"forged\":true}")
+	logger.Info("import", "source", "file\r\n{\"forged\":true}")
 	var line map[string]any
 	if err := json.Unmarshal(out.Bytes(), &line); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := line["folder"], `INBOX\r\n{"forged":true}`; got != want {
-		t.Fatalf("folder = %q, want %q", got, want)
+	if got, want := line["source"], `file\r\n{"forged":true}`; got != want {
+		t.Fatalf("source = %q, want %q", got, want)
 	}
 }

@@ -155,7 +155,7 @@ func (s *Server) handlePGPReencryptCandidates(w http.ResponseWriter, r *http.Req
 
 	folders, err := reClient.ListAllFolders(r.Context())
 	if err != nil {
-		s.logger.Error("pgp archive candidate folder list failed", "user_id", u.ID, "error", err.Error())
+		s.logger.Error("pgp archive candidate folder list failed", "user_id", u.ID, "error_kind", imapadapter.ErrorKind(err))
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to list folders"})
 		return
 	}
@@ -190,7 +190,7 @@ func (s *Server) handlePGPReencryptCandidates(w http.ResponseWriter, r *http.Req
 			}
 			uids, err := reClient.ListFolderMessageUIDs(r.Context(), folder, cursorUID, batchSize)
 			if err != nil {
-				s.logger.Error("pgp archive candidate uid scan failed", "user_id", u.ID, "folder", folder, "error", err.Error())
+				s.logger.Error("pgp archive candidate uid scan failed", "user_id", u.ID, "error_kind", imapadapter.ErrorKind(err))
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to scan folder"})
 				return
 			}
@@ -220,7 +220,7 @@ func (s *Server) handlePGPReencryptCandidates(w http.ResponseWriter, r *http.Req
 						}
 						continue
 					}
-					s.logger.Error("pgp archive candidate raw fetch failed", "user_id", u.ID, "folder", folder, "uid", strconv.Itoa(uid), "error", err.Error())
+					s.logger.Error("pgp archive candidate raw fetch failed", "user_id", u.ID, "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 					writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to inspect message"})
 					return
 				}
@@ -287,7 +287,7 @@ func (s *Server) handlePGPReencryptRaw(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "message not found"})
 			return
 		}
-		s.logger.Error("pgp archive raw fetch failed", "user_id", u.ID, "folder", folder, "uid", strconv.Itoa(uid), "error", err.Error())
+		s.logger.Error("pgp archive raw fetch failed", "user_id", u.ID, "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to fetch message"})
 		return
 	}
@@ -343,7 +343,7 @@ func (s *Server) handlePGPReencryptReplace(w http.ResponseWriter, r *http.Reques
 	// Security Property P6: strictly verify replacement PKESK names ONLY the
 	// account's current v6 ML-KEM-768+X25519 encryption subkey + SEIPDv2 AEAD.
 	if err := pgpmail.ValidateV6ArchiveCiphertext(req.ArmoredCiphertext, keys); err != nil {
-		s.logger.Info("pgp archive replacement rejected", "user_id", u.ID, "folder", req.Folder, "uid", strconv.Itoa(req.MessageID), "reason", err.Error())
+		s.logger.Info("pgp archive replacement rejected", "user_id", u.ID, "uid", strconv.Itoa(req.MessageID), "reason", err.Error())
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
@@ -354,7 +354,7 @@ func (s *Server) handlePGPReencryptReplace(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "message not found"})
 			return
 		}
-		s.logger.Error("pgp archive replace pre-read failed", "user_id", u.ID, "folder", req.Folder, "uid", strconv.Itoa(req.MessageID), "error", err.Error())
+		s.logger.Error("pgp archive replace pre-read failed", "user_id", u.ID, "uid", strconv.Itoa(req.MessageID), "error_kind", imapadapter.ErrorKind(err))
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to fetch stored message"})
 		return
 	}
@@ -389,7 +389,7 @@ func (s *Server) handlePGPReencryptReplace(w http.ResponseWriter, r *http.Reques
 		case errors.Is(err, mailbox.ErrCapacity), errors.Is(err, mailbox.ErrPoolFull), errors.Is(err, fsutil.ErrDriveReserve):
 			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": "mailbox storage capacity exceeded"})
 		default:
-			s.logger.Error("pgp archive replace failed", "user_id", u.ID, "folder", req.Folder, "uid", strconv.Itoa(req.MessageID), "error", err.Error())
+			s.logger.Error("pgp archive replace failed", "user_id", u.ID, "uid", strconv.Itoa(req.MessageID), "error_kind", imapadapter.ErrorKind(err))
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to replace stored message"})
 		}
 		return
@@ -398,12 +398,12 @@ func (s *Server) handlePGPReencryptReplace(w http.ResponseWriter, r *http.Reques
 	if newUID != req.MessageID {
 		if cache, cacheErr := s.mailCacheFor(r); cacheErr == nil && cache != nil {
 			if err := cache.Remove(req.Folder, req.MessageID); err != nil {
-				s.logger.Warn("pgp archive cache remove failed", "user_id", u.ID, "folder", req.Folder, "uid", strconv.Itoa(req.MessageID), "error", err.Error())
+				s.logger.Warn("pgp archive cache remove failed", "user_id", u.ID, "uid", strconv.Itoa(req.MessageID), "error", err.Error())
 			}
 		}
 	}
 
-	s.logger.Info("pgp archive message re-encrypted to v6", "user_id", u.ID, "folder", req.Folder, "uid", strconv.Itoa(newUID))
+	s.logger.Info("pgp archive message re-encrypted to v6", "user_id", u.ID, "uid", strconv.Itoa(newUID))
 	writeJSON(w, http.StatusOK, pgpReencryptReplaceResponse{
 		Folder:       req.Folder,
 		OldMessageID: req.MessageID,

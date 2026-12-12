@@ -100,7 +100,7 @@ func (s *Server) handleUsersCreate(w http.ResponseWriter, r *http.Request) {
 		writeUserStoreError(w, err)
 		return
 	}
-	s.logger.Info("user created", "user_id", u.ID, "username", u.Username, "role", string(u.Role))
+	s.logger.Info("user created", "user_id", u.ID, "role", string(u.Role))
 	writeJSON(w, http.StatusCreated, u.Public())
 }
 

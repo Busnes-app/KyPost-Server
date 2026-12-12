@@ -296,7 +296,7 @@ func (p *Poller) sendOutOfOffice(ctx context.Context, uc userCtx, orig oooOrigin
 		if domains != nil {
 			p.log.Error("out-of-office reply failed", "user_id", uc.id, "message_id", logID)
 		} else {
-			p.log.Error("out-of-office reply failed", "user_id", uc.id, "message_id", logID, "error", err.Error())
+			p.log.Error("out-of-office reply failed", "user_id", uc.id, "message_id", logID, "error_kind", mailmsg.SMTPErrorKind(err))
 		}
 		return
 	}

@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Busnes-app/kypost-server/backend/internal/brand"
-	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"net/http"
 	"net/url"
@@ -21,6 +19,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
@@ -36,6 +35,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/wkdpublish"
 )
 
@@ -889,7 +889,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// or another mail client has marked the original read.
 	if mailboxID == "" {
 		if err := p.resumeIncomingEncryption(ctx, uc); err != nil {
-			p.log.Error("incoming encryption paused; original or verified encrypted copy retained", "user_id", u.ID, "error", err.Error())
+			p.log.Error("incoming encryption paused; original or verified encrypted copy retained", "user_id", u.ID, "error_kind", processorErrorKind(err))
 			return err
 		}
 	}
@@ -933,7 +933,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	if cache, err := p.mailboxCacheStore(u.ID, a); err != nil {
 		p.log.Error("incoming backlog encryption paused", "user_id", u.ID, "error", err.Error())
 	} else if err := p.sealBacklog(ctx, uc, cache); err != nil {
-		p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error", err.Error())
+		p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error_kind", processorErrorKind(err))
 	}
 
 	p.recordTick(uc, len(messages), res, checkpointHeld)
@@ -1074,7 +1074,7 @@ func (p *Poller) fetchUnread(ctx context.Context, uc userCtx) (checkpoint string
 	}
 	messages, next, err = uc.mail.ListUnreadInbox(ctx, checkpoint)
 	if err != nil {
-		p.log.Error("fetch unread inbox failed", "user_id", uc.id, "error", err.Error())
+		p.log.Error("fetch unread inbox failed", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 		return "", nil, "", err
 	}
 	if reset, changed := imapadapter.UIDNamespaceReset(checkpoint, next); changed {
@@ -1132,10 +1132,10 @@ func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []i
 	case err == nil:
 		uc.headers = headersByUID(headerLines)
 	case headersNeeded:
-		p.log.Error("fetch message headers failed; holding messages for header rules", "user_id", uc.id, "error", err.Error())
+		p.log.Error("fetch message headers failed; holding messages for header rules", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 		headersErr = fmt.Errorf("fetch message headers: %w", err)
 	default:
-		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error", err.Error())
+		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 	}
 	if cs, err := p.userContactsStore(uc.id); err != nil {
 		p.log.Error("failed to open contacts store; known-sender pre-sort off this tick", "user_id", uc.id, "error", err.Error())
@@ -1293,7 +1293,7 @@ func (p *Poller) settleFailure(uc userCtx, msg imapadapter.Message, err error, r
 		// Recoverable key/mailbox failures and durable jobs must remain retryable.
 		res.deferredIDs = append(res.deferredIDs, msg.ID)
 		res.ledgerErr = err
-		p.log.Error("incoming encryption deferred; restore the key or IMAP connection to retry", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
+		p.log.Error("incoming encryption deferred; restore the key or IMAP connection to retry", "user_id", uc.id, "message_id", msg.ID, "error_kind", processorErrorKind(err))
 		return
 	}
 	retire := shouldMarkProcessedOnError(err)
@@ -1324,7 +1324,7 @@ func (p *Poller) settleFailure(uc userCtx, msg imapadapter.Message, err error, r
 				"user_id", uc.id, "message_id", msg.ID,
 				"attempts", strconv.Itoa(attempts),
 				"limit", strconv.Itoa(maxDeferralAttempts),
-				"error", err.Error())
+				"error_kind", processorErrorKind(err))
 			retire = true
 			// The audit log is the only place an operator learns mail was abandoned.
 			err = fmt.Errorf("gave up after %d deferred attempts: %w", attempts, err)
@@ -1362,7 +1362,6 @@ func (p *Poller) recordTick(uc userCtx, fetched int, res tickResult, checkpointH
 	p.log.Info(
 		"user poll tick summary",
 		"user_id", uc.id,
-		"username", uc.username,
 		"fetched", strconv.Itoa(fetched),
 		"processed", strconv.Itoa(res.processed),
 		"skipped_seen", strconv.Itoa(res.skippedSeen),
@@ -1459,14 +1458,6 @@ func shouldMarkProcessedOnError(err error) bool {
 // poisoned message from holding the checkpoint for a whole day.
 const maxDeferralAttempts = 120
 
-// maxLoggedLabelBytes bounds a raw model output before it reaches the log.
-//
-// A well-behaved model answers with one label from the allowlist. A misbehaving
-// one can echo back attacker-controlled email content, and the captured stderr
-// log is served to any admin by GET /api/logs — so truncating keeps a diagnostic
-// from becoming a channel for message content to escape the owning user's state.db.
-const maxLoggedLabelBytes = 64
-
 // maxDecisionDetailBytes bounds the Detail of a recorded Decision.
 //
 // Detail is an error string from anywhere in handleMessage — a classifier
@@ -1477,10 +1468,8 @@ const maxLoggedLabelBytes = 64
 // diagnostic worth reading.
 const maxDecisionDetailBytes = 4096
 
-// clipDetail bounds an error string for storage as a Decision's Detail. Like
-// clipForLog it strips newlines and keeps the result valid UTF-8; unlike
-// clipForLog it is generous, because this is the audit record rather than a
-// log line.
+// clipDetail bounds an error string for storage as a Decision's Detail,
+// stripping newlines and keeping the result valid UTF-8.
 func clipDetail(s string) string {
 	s = strings.TrimSpace(s)
 	truncated := false
@@ -1495,16 +1484,36 @@ func clipDetail(s string) string {
 	return s
 }
 
-// clipForLog trims and bounds a model-produced string for logging, and strips
-// the newlines that would otherwise let attacker-influenced text forge whole
-// log records for anything parsing the log line by line.
-func clipForLog(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
-	if len(s) > maxLoggedLabelBytes {
-		return s[:maxLoggedLabelBytes] + "...(truncated)"
+// processorErrorKind classifies a handleMessage error into a bounded constant
+// for instance-wide logs without echoing user-defined keywords, folder names,
+// rule names, or remote server replies. Detailed error text stays in the
+// owning user's private Decision record.
+func processorErrorKind(err error) string {
+	if err == nil {
+		return ""
 	}
-	return s
+	var cerr *classifierErr
+	if errors.As(err, &cerr) {
+		if isPermanentClassifierError(cerr.err) {
+			return "classifier_permanent_error"
+		}
+		return "classifier_transient_error"
+	}
+	var encErr *incomingEncryptionErr
+	if errors.As(err, &encErr) {
+		if errors.Is(err, errIncomingPermanent) {
+			return "incoming_encryption_permanent_error"
+		}
+		return "incoming_encryption_transient_error"
+	}
+	var rerr *retryableErr
+	if errors.As(err, &rerr) {
+		if kind := imapadapter.ErrorKind(rerr.err); kind != "imap_error" {
+			return kind
+		}
+		return "retryable_error"
+	}
+	return imapadapter.ErrorKind(err)
 }
 
 // recordMessageFailure is what tickMailbox's message loop runs on every
@@ -1525,7 +1534,7 @@ func clipForLog(s string) string {
 // already — the audit log is per message, not per attempt, and a user gets one
 // notification for one email.
 func (p *Poller) recordMessageFailure(store *state.Store, userID string, uc userCtx, msg imapadapter.Message, err error, retire bool) {
-	p.log.Error("message processing failed", "user_id", userID, "message_id", msg.ID, "error", err.Error())
+	p.log.Error("message processing failed", "user_id", userID, "message_id", msg.ID, "error_kind", processorErrorKind(err))
 	decision := state.Decision{
 		MessageID: msg.ID,
 		Sender:    msg.Sender,
@@ -1592,7 +1601,7 @@ var sendRejectionNotice = mailmsg.SMTPDeliver
 func (p *Poller) rejectOversizedMessage(uc userCtx, msg imapadapter.Message) error {
 	detail := fmt.Sprintf("message from %q exceeded the %d MiB inbound size limit and was not processed", msg.Sender, mailmsg.MaxInboundMessageBytes/(1<<20))
 	if err := p.notifyMessageTooLarge(uc, msg); err != nil {
-		p.log.Error("failed to send too-large rejection notice", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
+		p.log.Error("failed to send too-large rejection notice", "user_id", uc.id, "message_id", msg.ID, "error_kind", mailmsg.SMTPErrorKind(err))
 		detail += "; rejection notice could not be sent: " + err.Error()
 	}
 	return uc.record(state.Decision{
@@ -1759,22 +1768,21 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		selected = guess.label
 		detail = fmt.Sprintf("label applied by the embedding sorter (confidence %.2f)", guess.conf) + presortNote
 		p.log.Info("classification result", "user_id", uc.id, "message_id", msg.ID, "engine", "embedding",
-			"confidence", strconv.FormatFloat(guess.conf, 'f', 2, 64), "selected_label", selected)
+			"confidence", strconv.FormatFloat(guess.conf, 'f', 2, 64))
 	} else {
 
 		label, err := p.classifyMessage(ctx, uc, msg, allowlist)
 		if err != nil {
 			return err
 		}
-		// No sender and no subject. This logger writes to the instance-wide stderr log
-		// that GET /api/logs serves to ANY admin, so anything here leaves one user's
-		// correspondence metadata readable by an account that is not theirs. Sender and
-		// subject are recorded in the state.Decision row below, which lives in the
-		// user's own state.db; the message id joins the two when debugging.
-		p.log.Info("classification result", "user_id", uc.id, "message_id", msg.ID, "engine", "llm", "raw_label", clipForLog(label))
+		// No sender, subject, or user-defined label names. This logger writes
+		// to the instance-wide stderr log that GET /api/logs serves to ANY
+		// admin. Sender, subject, and label are recorded in the user's own
+		// state.Decision row; message_id joins the two when debugging.
+		p.log.Info("classification result", "user_id", uc.id, "message_id", msg.ID, "engine", "llm")
 		selected = classifier.SelectLabelFromText(allowlist, label)
 		if selected == "" {
-			p.log.Info("classification skipped", "user_id", uc.id, "message_id", msg.ID, "reason", "no known label returned", "raw_label", clipForLog(label), "allowlist_count", strconv.Itoa(len(allowlist)))
+			p.log.Info("classification skipped", "user_id", uc.id, "message_id", msg.ID, "reason", "no known label returned", "allowlist_count", strconv.Itoa(len(allowlist)))
 			if err := uc.record(state.Decision{
 				MessageID: msg.ID,
 				Sender:    msg.Sender,
@@ -1795,8 +1803,6 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		"applying label",
 		"user_id", uc.id,
 		"message_id", msg.ID,
-		"selected_label", selected,
-		"keywords", strings.Join(keywords, ","),
 	)
 	// The core promise of the product, and the one failure that used to be
 	// discarded silently: applyKeywordsWithRetry has already exhausted its own
@@ -1804,10 +1810,10 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 	// Retiring the message would record a correct classification whose label
 	// was never written and never will be.
 	if err := applyKeywordsWithRetry(ctx, uc.mail, msg.ID, keywords); err != nil {
-		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "selected_label", selected, "error", err.Error())
+		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapadapter.ErrorKind(err))
 		return &retryableErr{err: err}
 	}
-	p.log.Info("label applied", "user_id", uc.id, "message_id", msg.ID, "selected_label", selected, "keywords", strings.Join(keywords, ","))
+	p.log.Info("label applied", "user_id", uc.id, "message_id", msg.ID)
 	if err := uc.record(state.Decision{
 		MessageID: msg.ID,
 		Sender:    msg.Sender,
@@ -1858,9 +1864,9 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 			"rule action failed",
 			"user_id", uc.id,
 			"message_id", msg.ID,
-			"rules_matched", strings.Join(outcome.Matched, ", "),
+			"count", strconv.Itoa(len(outcome.Matched)),
 			"action", r.Action.Type,
-			"error", r.Err.Error(),
+			"error_kind", imapadapter.ErrorKind(r.Err),
 		)
 		failures = append(failures, fmt.Sprintf("%s: %s", r.Action.Type, r.Err.Error()))
 	}
@@ -1906,9 +1912,6 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 			"user_id", uc.id,
 			"message_id", msg.ID,
 			"mode", strings.ToLower(strings.TrimSpace(uc.settings.Mode)),
-			"selected_label", strings.TrimSpace(selectedLabel),
-			"message_keywords", strings.Join(messageKeywords, ","),
-			"configured_keywords", strings.Join(uc.settings.Keywords, ","),
 		)
 		return
 	}
@@ -2369,11 +2372,9 @@ func (p *Poller) tagWithLabel(ctx context.Context, uc userCtx, msg imapadapter.M
 		"user_id", uc.id,
 		"message_id", msg.ID,
 		"reason", reason,
-		"selected_label", defaultLabel,
-		"keywords", strings.Join(keywords, ","),
 	)
 	if err := applyKeywordsWithRetry(ctx, uc.mail, msg.ID, keywords); err != nil {
-		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "selected_label", defaultLabel, "error", err.Error())
+		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapadapter.ErrorKind(err))
 		return &retryableErr{err: err}
 	}
 	if err := uc.record(state.Decision{

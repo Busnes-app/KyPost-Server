@@ -202,3 +202,33 @@ func TestStepUpRecordsItsTimeOnTheSession(t *testing.T) {
 		t.Fatal("a request without a session counted as stepped up")
 	}
 }
+
+// A stamp ahead of this replica's clock by more than the skew allowance is not fresh,
+// whatever the window: a negative age must not satisfy "within the last d".
+func TestStepUpFreshRejectsFutureStamps(t *testing.T) {
+	srv := newTestServer(t)
+	u, err := srv.users.Create(context.Background(), "ivy", "pw-ivy-testpassword", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintSessionForTest(srv, u.ID)
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(&http.Cookie{Name: "kypost_session", Value: "session-token-" + u.ID})
+	for _, c := range []struct {
+		name string
+		at   time.Duration
+		want bool
+	}{
+		{"now", 0, true},
+		{"inside the window", -time.Minute, true},
+		{"slightly ahead (clock skew)", 5 * time.Second, true},
+		{"beyond the skew allowance", 2 * stepUpClockSkew, false},
+		{"far in the future", 24 * time.Hour, false},
+		{"older than the window", -time.Hour, false},
+	} {
+		stampSessionStepUp(srv, u.ID, time.Now().Add(c.at))
+		if got := srv.stepUpFresh(r, 5*time.Minute); got != c.want {
+			t.Errorf("%s: stepUpFresh = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

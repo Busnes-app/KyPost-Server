@@ -72,6 +72,8 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
   const [password, setPassword] = useState("");
   // The page's step-up is tried first; a refusal means it went stale.
   const [needConfirm, setNeedConfirm] = useState(false);
+  const [approvePassword, setApprovePassword] = useState("");
+  const [needApproveConfirm, setNeedApproveConfirm] = useState(false);
   const [pairingStatus, setPairingStatus] = useState<PairingStatusResponse | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState("");
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
@@ -107,6 +109,7 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
     try {
       const minted = await mintPairing<PairingStatusResponse>(confirm);
       applyPairingStatus(minted);
+      if (confirm) setNeedApproveConfirm(true);
       const ttlSeconds = minted.pairingTtlSeconds ?? DEFAULT_PAIRING_TTL_SECONDS;
       if (minted.pairingToken) setPollUntilMs(Date.now() + ttlSeconds * 1000 + PENDING_WINDOW_MS);
     } catch (error: unknown) {
@@ -189,14 +192,29 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
   async function decide(device: PendingDevice, decision: "approve" | "deny") {
     setDeciding(device.deviceId);
     const name = device.deviceName || "The device";
+    const confirm = decision === "approve" && needApproveConfirm
+      ? { ssoSession, accountPassword: approvePassword }
+      : undefined;
+    if (confirm) setApprovePassword("");
+    let drop = false;
     try {
-      await decidePendingDevice(device.deviceId, decision);
+      await (confirm ? decidePendingDevice(device.deviceId, decision, confirm) : decidePendingDevice(device.deviceId, decision));
+      drop = true;
       onStatus(decision === "approve" ? `${name} is paired.` : `${name} was denied and removed.`);
       if (decision === "approve") applyPairingStatus(null);
     } catch (error: unknown) {
-      onStatus(`Could not ${decision} ${name}: ${toErrorMessage(error, "unknown error")}`);
+      if (decision === "approve" && !confirm && isStaleStepUp(error)) {
+        setNeedApproveConfirm(true);
+        setNeedConfirm(true);
+        onStatus("Your confirmation has expired. Confirm it is you to approve the device.");
+      } else {
+        if (error instanceof HttpError && (error.status === 404 || error.status === 409 || error.status === 410)) {
+          drop = true;
+        }
+        onStatus(`Could not ${decision} ${name}: ${toErrorMessage(error, "unknown error")}`);
+      }
     } finally {
-      setPending((list) => list.filter((d) => d.deviceId !== device.deviceId));
+      if (drop) setPending((list) => list.filter((d) => d.deviceId !== device.deviceId));
       setDeciding("");
     }
     onDevicesMayHaveChanged();
@@ -218,6 +236,22 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
             Approve only if this is your device and it shows the same code. If you did not just
             scan the code, deny it.
           </p>
+          {!needApproveConfirm ? null : ssoSession ? (
+            <p className="sec-muted">You will confirm with {ACCOUNT_NAME}.</p>
+          ) : (
+            <label className="sec-label">
+              <span>Confirm password to approve</span>
+              <input
+                className="sec-input"
+                type="password"
+                autoComplete="current-password"
+                value={approvePassword}
+                disabled={deciding !== ""}
+                onChange={(event) => setApprovePassword(event.target.value)}
+                required
+              />
+            </label>
+          )}
           <div className="sec-actions">
             <button
               type="button"
@@ -227,7 +261,11 @@ export function PairingPanel({ onDevicesMayHaveChanged, onStatus }: PairingPanel
             >
               Deny
             </button>
-            <button type="button" disabled={deciding !== ""} onClick={() => void decide(device, "approve")}>
+            <button
+              type="button"
+              disabled={deciding !== "" || (needApproveConfirm && !ssoSession && !approvePassword)}
+              onClick={() => void decide(device, "approve")}
+            >
               Approve
             </button>
           </div>

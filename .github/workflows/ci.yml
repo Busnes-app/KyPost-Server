@@ -381,11 +381,14 @@ jobs:
           POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
         ports:
           - 5432:5432
+        # Docker's default 64 MB /dev/shm runs out under concurrent parallel queries.
         options: >-
+          --shm-size 1g
           --health-cmd "pg_isready -U postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+          --shm-size=1g
     defaults:
       run:
         working-directory: backend

@@ -293,7 +293,7 @@ func (s *Server) endExport(user string) {
 // auditExport records the export without correspondence: never subjects or
 // addresses. The correlation ID is random per grant, never the token.
 func (s *Server) auditExport(g exportGrant, result string, messages int, bytes int64) {
-	slog.New(s.logger.Handler()).Info("mail export", "actor", g.User, "action", "mail_export", "target", cmp.Or(g.Mailbox, g.User), "folder", cmp.Or(logging.Escape(g.Folder), "(all)"), "format", logging.Escape(g.Format), "messages", int64(messages), "bytes", bytes, "result", result, "correlation_id", g.Correlation)
+	slog.New(s.logger.Handler()).Info("mail export", "actor", g.User, "action", "mail_export", "target", cmp.Or(g.Mailbox, g.User), "format", logging.Escape(g.Format), "messages", int64(messages), "bytes", bytes, "result", result, "correlation_id", g.Correlation)
 }
 
 type countingWriter struct {

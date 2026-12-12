@@ -1566,6 +1566,12 @@ func TestHostedPairingRejectsMissingSSOBinding(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("lookupSession: ok=%v err=%v", ok, err)
 	}
+	if _, err := srv.changeSession(context.Background(), cookie.Value, func(cur *Session) bool {
+		cur.SteppedUpAt = time.Now()
+		return true
+	}); err != nil {
+		t.Fatalf("changeSession step-up: %v", err)
+	}
 	for _, tc := range []struct {
 		id    string
 		ssoID *sso.SessionIdentity

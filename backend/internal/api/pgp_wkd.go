@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,19 +58,19 @@ func validateDiscoveredKey(armored, email string) (string, error) {
 		return "", err
 	}
 	if !status.Usable() {
-		return "", fmt.Errorf("discovered key for %s is revoked or expired", email)
+		return "", errors.New("discovered key is revoked or expired")
 	}
 	target := strings.ToLower(strings.TrimSpace(email))
 	entity := key.GetEntity()
 	if entity == nil {
-		return "", fmt.Errorf("discovered key has no entity")
+		return "", errors.New("discovered key has no entity")
 	}
 	for _, uid := range entity.Identities {
 		if strings.ToLower(strings.TrimSpace(uid.UserId.Email)) == target {
 			return key.GetFingerprint(), nil
 		}
 	}
-	return "", fmt.Errorf("discovered key does not carry %s as a user ID", email)
+	return "", errors.New("discovered key does not carry target address as a user ID")
 }
 
 // wkdBaseURLOverride, when set (tests only), replaces the derived
@@ -166,7 +167,7 @@ type wkdCert struct {
 func fetchWKDKeys(ctx context.Context, email string) ([]wkdCert, error) {
 	at := strings.LastIndex(email, "@")
 	if at <= 0 || at == len(email)-1 {
-		return nil, fmt.Errorf("invalid email %q", email)
+		return nil, errors.New("invalid email address")
 	}
 	localPart, domain := email[:at], email[at+1:]
 	client := newSSRFSafeHTTPClient(10 * time.Second)
@@ -176,7 +177,7 @@ func fetchWKDKeys(ctx context.Context, email string) ([]wkdCert, error) {
 		// Distinguished from "no key published" on purpose: this address can
 		// never be looked up, so a caller retrying or caching a negative
 		// result is answering a different question.
-		return nil, fmt.Errorf("invalid WKD domain %q", domain)
+		return nil, errors.New("invalid WKD domain")
 	}
 
 	var lastErr error
@@ -202,18 +203,18 @@ func fetchWKDKeys(ctx context.Context, email string) ([]wkdCert, error) {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK || readErr != nil {
-			lastErr = fmt.Errorf("wkd %s: status %d", u, resp.StatusCode)
+			lastErr = fmt.Errorf("wkd lookup: status %d", resp.StatusCode)
 			continue
 		}
 		certs, err := wkdCertificates(body, email)
 		if err != nil {
-			lastErr = fmt.Errorf("wkd %s: %w", u, err)
+			lastErr = fmt.Errorf("wkd lookup: %w", err)
 			continue
 		}
 		return certs, nil
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("no WKD key for %s", email)
+		lastErr = errors.New("no WKD key found")
 	}
 	return nil, lastErr
 }
@@ -255,7 +256,7 @@ func wkdCertificates(body []byte, email string) ([]wkdCert, error) {
 	}
 	if len(out) == 0 {
 		if err == nil {
-			err = fmt.Errorf("no certificate for %s", email)
+			err = errors.New("no usable WKD certificate found")
 		}
 		return nil, err
 	}

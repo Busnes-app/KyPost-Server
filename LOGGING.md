@@ -9,8 +9,27 @@ The shared handler admits declared fields, caps string values and replaces contr
 characters. Undeclared fields are dropped and counted in `dropped_fields`. KyPost's
 existing flat-string logger retains its sensitive-field redaction before this filter.
 The allowlist bounds field names, not the meaning of values: callers must keep
-passwords, tokens, private keys, CAPTCHA answers and correspondence out of messages
-and diagnostic errors too. A source-harvesting regression test checks all production log keys against the declarations. Raw classifier output and upstream error bodies are never logged; warmup, retries and failures retain operation/status context at the default level.
+passwords, tokens, private keys, CAPTCHA answers, raw IPs, User-Agents,
+usernames, user-defined mailbox/folder/label/keyword/rule names and
+correspondence out of messages and diagnostic errors too. A source-harvesting
+regression test (`internal/logging/vocabulary_test.go`) checks all production
+log keys against the declarations, and AST privacy tests in `internal/api` and
+`internal/processor` reject forbidden PII/IP/folder/label/rule fields. Proxy-header
+misconfiguration warnings emit an ephemeral 24-hour-rotating keyed IP hash
+(`ip_hash` via `ky-primitives/iphash`, closed on shutdown), never raw peer or
+forwarded IPs. SMTP send failures log bounded sentinel error kinds or SMTP codes
+(`error_kind` via `mailmsg.SMTPErrorKind`), never raw provider replies. Raw
+classifier output and upstream error bodies are never logged; classifier
+failures log only `stage`, HTTP `status` (when present) and sentinel `error_kind`
+(never `reason`). Warmup, retries and failures retain operation/status context
+at the default level.
+
+Notifications (`notifications`), native devices (`native_devices`), and pending
+device pairing challenges (`auth_challenges`) persist `""` for `user_agent` and
+`RequestIP` (columns stay in place for zero-downtime upgrades). Inbound Maddy MX
+receiving logs and the 30-day rolling `decisions` / `ses_events` tables remain
+intact under the documented 30-day mail-transit and classification retention
+policy.
 
 The process opens no application log files or log-shipping sockets. Supervisord
 captures and rotates `api.err.log` and `daemon.err.log`; the existing admin log

@@ -273,7 +273,7 @@ func (s *Server) sendPickupNotification(userID, from, recipient, subject, plainB
 			// No recipient address: this is the instance-wide log, which
 			// GET /api/logs serves to any admin. See log_privacy_test.go.
 			s.logger.Error("pickup link may have reached the smtp server; keeping the record",
-				"error", sendErr.Error())
+				"error_kind", mailmsg.SMTPErrorKind(sendErr))
 			return sendErr
 		}
 		return discard(sendErr)
