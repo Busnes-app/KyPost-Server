@@ -55,9 +55,15 @@ type IdP struct {
 	mu     sync.Mutex
 	claims map[string]any
 	nonce  string
+	codes  map[string]authCode
 
 	signKey    *rsa.PrivateKey
 	foreignKey *rsa.PrivateKey
+}
+
+type authCode struct {
+	claims map[string]any
+	nonce  string
 }
 
 // New starts a provider issuing tokens for clientID.
@@ -166,6 +172,36 @@ func (i *IdP) Authorize(t *testing.T, rawAuthURL string) (code, state string) {
 	return "mock_code", q.Get("state")
 }
 
+// AuthorizeFor is Authorize for concurrent flows: it issues a unique code bound
+// to claims and this authorization request's nonce.
+func (i *IdP) AuthorizeFor(t *testing.T, rawAuthURL string, claims map[string]any) (code, state string) {
+	t.Helper()
+	u, err := url.Parse(rawAuthURL)
+	if err != nil {
+		t.Fatalf("authorization URL is not parseable: %v", err)
+	}
+	q := u.Query()
+	if q.Get("code_challenge") == "" || q.Get("code_challenge_method") != "S256" {
+		t.Fatalf("authorization request is missing PKCE: %s", u.RawQuery)
+	}
+	nonce := q.Get("nonce")
+	if nonce == "" {
+		t.Fatalf("authorization request is missing a nonce: %s", u.RawQuery)
+	}
+	raw := make([]byte, 12)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("generate code: %v", err)
+	}
+	code = "code_" + hex.EncodeToString(raw)
+	i.mu.Lock()
+	if i.codes == nil {
+		i.codes = map[string]authCode{}
+	}
+	i.codes[code] = authCode{claims: claims, nonce: nonce}
+	i.mu.Unlock()
+	return code, q.Get("state")
+}
+
 func (i *IdP) route(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
@@ -210,9 +246,10 @@ func (i *IdP) route(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(doc)
 	case "/oauth/token":
+		_ = r.ParseForm()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token": "mock-access-token",
-			"id_token":     i.idToken(),
+			"id_token":     i.idTokenForCode(r.FormValue("code")),
 			"token_type":   "Bearer",
 			"expires_in":   3600,
 		})
@@ -221,8 +258,8 @@ func (i *IdP) route(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// payload assembles the claim set, applying whichever tamper knobs are set.
-func (i *IdP) payload() map[string]any {
+// payloadForCode assembles the claim set, applying whichever tamper knobs are set.
+func (i *IdP) payloadForCode(code string) map[string]any {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
@@ -230,6 +267,12 @@ func (i *IdP) payload() map[string]any {
 	exp := now.Add(time.Hour)
 	if i.Expired {
 		exp = now.Add(-time.Hour)
+	}
+
+	claims := i.claims
+	nonce := i.nonce
+	if entry, ok := i.codes[code]; ok {
+		claims, nonce = entry.claims, entry.nonce
 	}
 
 	p := map[string]any{
@@ -244,10 +287,10 @@ func (i *IdP) payload() map[string]any {
 	if i.WrongAudience != "" {
 		p["aud"] = i.WrongAudience
 	}
-	if !i.DropNonce && i.nonce != "" {
-		p["nonce"] = i.nonce
+	if !i.DropNonce && nonce != "" {
+		p["nonce"] = nonce
 	}
-	for k, v := range i.claims {
+	for k, v := range claims {
 		p[k] = v
 	}
 	if i.DropIssuedAt {
@@ -258,11 +301,11 @@ func (i *IdP) payload() map[string]any {
 
 // IDToken mints a token straight from the IdP, for endpoints that accept one
 // outside the browser code flow (native sign-on). Honours every tamper knob.
-func (i *IdP) IDToken() string { return i.idToken() }
+func (i *IdP) IDToken() string { return i.idTokenForCode("") }
 
-// idToken serialises the payload the way this IdP has been told to.
-func (i *IdP) idToken() string {
-	body, err := json.Marshal(i.payload())
+// idTokenForCode serialises the payload the way this IdP has been told to.
+func (i *IdP) idTokenForCode(code string) string {
+	body, err := json.Marshal(i.payloadForCode(code))
 	if err != nil {
 		return ""
 	}

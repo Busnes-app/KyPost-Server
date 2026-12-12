@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,9 +53,12 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// Inspect desired state under the shared directory fence so concurrent SSO
+	// logins do not stall behind repair checks. Only first-time administrator
+	// provisioning writes under the directory fence and upgrades to exclusive.
 	// held is the directory section's context only: after release, allocation resumes on ctx,
 	// so it neither runs on a cancelled context nor ranks after the released directory fence.
-	held, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
+	_, release, err := s.ssoLifecycle.LockDirectorySharedContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -91,8 +95,8 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 		return nil
 	}
 	if lookupErr != nil && d.Active && sso.HasAdminRole(d.Resource.Roles) {
-		defer release()
-		return s.provisionDirectoryUser(held, issuer, *d.Resource, users.RoleAdmin)
+		release()
+		return s.reconcileNativeAdminHeld(ctx, issuer, subject)
 	}
 	a, reserved, err := s.ssoLifecycle.NativeAssignment(issuer, subject)
 	if err != nil {
@@ -170,26 +174,167 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 	}
 }
 
+// reconcileNativeAdminHeld acquires the exclusive directory fence and
+// re-verifies directory state before provisioning a new administrator account.
+func (s *Server) reconcileNativeAdminHeld(ctx context.Context, issuer, subject string) error {
+	held, release, err := s.ssoLifecycle.LockDirectoryContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	d, known, err := s.ssoLifecycle.Directory(issuer, subject)
+	if err != nil || !known || d.Resource == nil {
+		return sso.ErrNativeProvisioning
+	}
+	settings := s.ssoStore.Load()
+	if !settings.Enabled || settings.IssuerURL != issuer {
+		return sso.ErrNativeProvisioning
+	}
+	_, lookupErr := s.users.GetBySSOSubIssuer(issuer, subject)
+	if lookupErr != nil && !errors.Is(lookupErr, users.ErrNotFound) {
+		return lookupErr
+	}
+	if lookupErr == nil {
+		return nil
+	}
+	if err := s.ssoLifecycle.CheckNativeReleaseFloor(issuer, subject, d); err != nil {
+		if !errors.Is(err, sso.ErrNativeReleaseFloor) {
+			return err
+		}
+		if _, logged := s.releaseFloorLogged.LoadOrStore(issuer+"\x00"+subject, true); !logged {
+			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync", "target", subject)
+		}
+		return nil
+	}
+	if !d.Active || !sso.HasAdminRole(d.Resource.Roles) {
+		return nil
+	}
+	return s.provisionDirectoryUser(held, issuer, *d.Resource, users.RoleAdmin)
+}
+
+type repairBackoffEntry struct {
+	revision  int64
+	digest    string
+	attempts  int
+	nextRetry time.Time
+}
+
+var (
+	repairBackoffSchedule = []time.Duration{5 * time.Minute, 15 * time.Minute, time.Hour}
+	repairNow             = time.Now
+)
+
+func repairBackoffKey(issuer, subject string) string { return issuer + "\x00" + subject }
+
+func shouldBackoffRepair(err error) bool {
+	return errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, tenancy.ErrNotServed)
+}
+
+func (s *Server) clearRepairBackoff() {
+	s.repairBackoff.Range(func(k, _ any) bool {
+		s.repairBackoff.Delete(k)
+		return true
+	})
+}
+
+func (s *Server) recordRepairBackoff(issuer, subject string) {
+	d, known, err := s.ssoLifecycle.Directory(issuer, subject)
+	if err != nil || !known {
+		return
+	}
+	key := repairBackoffKey(issuer, subject)
+	attempts := 1
+	if raw, ok := s.repairBackoff.Load(key); ok {
+		prev := raw.(repairBackoffEntry)
+		if prev.revision == d.Revision && prev.digest == d.Digest {
+			attempts = prev.attempts + 1
+		}
+	}
+	delay := repairBackoffSchedule[min(attempts-1, len(repairBackoffSchedule)-1)]
+	s.repairBackoff.Store(key, repairBackoffEntry{
+		revision:  d.Revision,
+		digest:    d.Digest,
+		attempts:  attempts,
+		nextRetry: repairNow().Add(delay),
+	})
+}
+
 // repairPass reconciles every subject with unfinished work, repairWorkers at a time, so a
 // burst of directory events is drained in one pass instead of one subject at a time.
+// Permanently refused subjects back off per (revision, digest) so they do not hammer
+// the directory and domain fences every minute; a new directory revision or digest resets
+// the backoff immediately.
 func (s *Server) repairPass(ctx context.Context, issuer string) {
 	subjects, err := s.ssoLifecycle.NativeDirectoryRepairSubjects(ctx, issuer, s.users)
 	if err != nil {
 		s.logger.Error("native directory repair unavailable", "error", err.Error())
 		return
 	}
+	activeSet := make(map[string]struct{}, len(subjects))
+	now := repairNow()
+	var backedOff []string
+	backedEntries := map[string]repairBackoffEntry{}
+	for _, subject := range subjects {
+		activeSet[subject] = struct{}{}
+		if raw, ok := s.repairBackoff.Load(repairBackoffKey(issuer, subject)); ok {
+			entry := raw.(repairBackoffEntry)
+			if now.Before(entry.nextRetry) {
+				backedOff = append(backedOff, subject)
+				backedEntries[subject] = entry
+			}
+		}
+	}
+	prefix := issuer + "\x00"
+	s.repairBackoff.Range(func(k, _ any) bool {
+		if ks, ok := k.(string); ok {
+			if sub, match := strings.CutPrefix(ks, prefix); match {
+				if _, still := activeSet[sub]; !still {
+					s.repairBackoff.Delete(k)
+				}
+			}
+		}
+		return true
+	})
+
+	skip := map[string]bool{}
+	if len(backedOff) > 0 {
+		versions, verr := s.ssoLifecycle.DirectoryVersions(ctx, issuer, backedOff)
+		for _, subject := range backedOff {
+			entry := backedEntries[subject]
+			if verr != nil {
+				// Transient version-read error: keep the active backoff window rather
+				// than hammering exclusive fences while the database is under load.
+				skip[subject] = true
+				continue
+			}
+			if v, ok := versions[subject]; ok && v.Revision == entry.revision && v.Digest == entry.digest {
+				skip[subject] = true
+			} else {
+				s.repairBackoff.Delete(repairBackoffKey(issuer, subject))
+			}
+		}
+	}
+
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, repairWorkers)
 	for _, subject := range subjects {
 		if ctx.Err() != nil {
 			break
 		}
+		if skip[subject] {
+			continue
+		}
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
 			if err := s.reconcileNativeSubject(ctx, issuer, subject); err != nil {
 				s.logger.Error("native mailbox repair pending", "error", err.Error())
+				if shouldBackoffRepair(err) {
+					s.recordRepairBackoff(issuer, subject)
+				}
+				return
 			}
+			s.repairBackoff.Delete(repairBackoffKey(issuer, subject))
 		})
 	}
 	wg.Wait()

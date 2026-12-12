@@ -143,6 +143,7 @@ func (s *Server) handleNativeMailDomains(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "mail domain refused; use a lowercase DNS name that is not retired, under the same KyIdentity issuer", http.StatusConflict)
 		return
 	}
+	s.clearRepairBackoff()
 	writeJSON(w, http.StatusOK, nativeDomainStatus(d, false))
 }
 
@@ -167,6 +168,7 @@ func (s *Server) handleNativeMailDomainsVerify(w http.ResponseWriter, r *http.Re
 		http.Error(w, "mail domain verification failed; check the domain is configured, the exact TXT record, challenge expiry and DNS availability", http.StatusConflict)
 		return
 	}
+	s.clearRepairBackoff()
 	writeJSON(w, http.StatusOK, nativeDomainStatus(d, false))
 }
 

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -39,40 +41,50 @@ func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
 	// fence refuses, nothing is provisioned) or after (it finds the account and
 	// rotates the subscriber this link is minted for). An unknown subject's
 	// disable writes only the fence, so a recheck alone would miss one recorded
-	// after it.
-	release, err := s.ssoLifecycle.LockDirectory()
-	if err != nil {
-		s.ssoFailure(w, "lifecycle", err)
-		return
-	}
-	store, subscriberID, ok := s.admitNativeSignOn(w, claims, settings)
-	release() // before the response: its SPKI probe may dial out
+	// after it. Existing accounts take the fence shared so concurrent sign-ons
+	// do not queue behind each other; auto-provisioning upgrades to exclusive.
+	store, subscriberID, ok := s.admitNativeSignOn(r.Context(), w, claims, settings)
 	if ok {
 		s.writePairingResponse(w, store, subscriberID, true)
 	}
 }
 
-// admitNativeSignOn runs under the directory lock and returns ok=false after
-// writing the response.
-func (s *Server) admitNativeSignOn(w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings) (*state.Store, string, bool) {
-	// Same directory and logout fences as the browser callback.
-	directory, known, err := s.ssoLifecycle.Directory(settings.IssuerURL, claims.Sub)
+// admitNativeSignOn acquires the directory fence (shared for existing accounts,
+// exclusive when auto-provisioning), runs admission and subscriber lookup, and
+// releases the fence before returning so the caller's SPKI probe runs unlocked.
+func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings) (*state.Store, string, bool) {
+	held, release, err := s.ssoLifecycle.LockDirectorySharedContext(ctx)
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
 		return nil, "", false
 	}
-	if known && !directory.Active {
-		http.Error(w, "Access denied: your account was disabled by the directory.", http.StatusForbidden)
+	releaseCurrent := release
+	defer func() { releaseCurrent() }()
+
+	// Same directory and logout fences as the browser callback.
+	if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
 		return nil, "", false
 	}
-	if known && claims.IssuedAt < directory.RevokedBefore {
-		http.Error(w, "Access denied: your directory access changed. Sign in again.", http.StatusForbidden)
-		return nil, "", false
-	}
-	if s.nativeSignOnAfterAdmit != nil {
+	user, err := s.resolveSSOUserMode(w, settings, claims, false, false)
+	if errors.Is(err, errSSONeedsProvision) {
+		releaseCurrent()
+		releaseCurrent = func() {}
+		held, release, err = s.ssoLifecycle.LockDirectoryContext(ctx)
+		if err != nil {
+			s.ssoFailure(w, "lifecycle", err)
+			return nil, "", false
+		}
+		releaseCurrent = release
+		if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
+			return nil, "", false
+		}
+		if s.nativeSignOnAfterAdmit != nil {
+			s.nativeSignOnAfterAdmit()
+		}
+		user, err = s.resolveSSOUser(w, settings, claims, false)
+	} else if err == nil && s.nativeSignOnAfterAdmit != nil {
 		s.nativeSignOnAfterAdmit()
 	}
-	user, err := s.resolveSSOUser(w, settings, claims, false)
 	if err != nil {
 		return nil, "", false // resolveSSOUser wrote the response
 	}
@@ -94,6 +106,10 @@ func (s *Server) admitNativeSignOn(w http.ResponseWriter, claims *sso.SSOTokenCl
 	}
 	if loggedOut {
 		http.Error(w, "Access denied: this sign-in was ended by the identity provider. Sign in again.", http.StatusForbidden)
+		return nil, "", false
+	}
+	if err := held.Err(); err != nil {
+		s.ssoFailure(w, "lifecycle", err)
 		return nil, "", false
 	}
 	if s.nativeSignOnBeforeIssue != nil {

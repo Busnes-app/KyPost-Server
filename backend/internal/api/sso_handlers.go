@@ -677,39 +677,62 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	// changed is stale. Held under the lock ApplyDirectory applies under, so
 	// an offboarding lands wholly before (refused, nothing provisioned or
 	// linked) or after (it finds the account and revokes the session).
-	release, err := s.ssoLifecycle.LockDirectory()
+	//
+	// Read-only paths (existing-user sign-in and step-up) take the directory
+	// fence shared so concurrent logins never serialize behind one another,
+	// while still excluding every writer (ApplyDirectory, RecordLogout).
+	// Account-mutating paths (linking and first-time auto-provisioning) take
+	// the exclusive fence and re-verify the directory state under it.
+	if linkUserID != "" {
+		held, release, err := s.ssoLifecycle.LockDirectoryContext(r.Context())
+		if err != nil {
+			s.ssoFailure(w, "lifecycle", err)
+			return
+		}
+		defer release()
+		if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
+			return
+		}
+		s.linkSSOIdentity(w, r.WithContext(held), linkUserID, claims)
+		return
+	}
+
+	held, release, err := s.ssoLifecycle.LockDirectorySharedContext(r.Context())
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
 		return
 	}
-	defer release()
-	directory, known, err := s.ssoLifecycle.Directory(settings.IssuerURL, claims.Sub)
-	if err != nil {
-		s.ssoFailure(w, "lifecycle", err)
-		return
-	}
-	if known && !directory.Active {
-		http.Error(w, "Access denied: your account was disabled by the directory.", http.StatusForbidden)
-		return
-	}
-	if known && claims.IssuedAt < directory.RevokedBefore {
-		http.Error(w, "Access denied: your directory access changed. Sign in again.", http.StatusForbidden)
+	releaseCurrent := release
+	defer func() { releaseCurrent() }()
+	if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
 		return
 	}
 
 	// A step-up round trip proves one action for the session that started
 	// it, and signs nobody in.
 	if id, isStepUp := strings.CutPrefix(mode, ssoModeStepUp+":"); isStepUp {
-		s.completeSSOStepUp(w, r, id, claims)
+		s.completeSSOStepUp(w, r.WithContext(held), id, claims)
 		return
 	}
 
-	if linkUserID != "" {
-		s.linkSSOIdentity(w, r, linkUserID, claims)
-		return
+	user, err := s.resolveSSOUserMode(w, settings, claims, true, false)
+	if errors.Is(err, errSSONeedsProvision) {
+		releaseCurrent()
+		releaseCurrent = func() {}
+		if s.ssoCallbackBeforeProvisionUpgrade != nil {
+			s.ssoCallbackBeforeProvisionUpgrade()
+		}
+		held, release, err = s.ssoLifecycle.LockDirectoryContext(r.Context())
+		if err != nil {
+			s.ssoFailure(w, "lifecycle", err)
+			return
+		}
+		releaseCurrent = release
+		if !s.checkDirectorySignIn(w, settings.IssuerURL, claims.Sub, claims.IssuedAt) {
+			return
+		}
+		user, err = s.resolveSSOUser(w, settings, claims, true)
 	}
-
-	user, err := s.resolveSSOUser(w, settings, claims, true)
 	if err != nil {
 		return // resolveSSOUser wrote the response
 	}
@@ -740,6 +763,10 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Access denied: this sign-in was ended by the identity provider. Sign in again.", http.StatusForbidden)
 		return
 	}
+	if err := held.Err(); err != nil {
+		s.ssoFailure(w, "lifecycle", err)
+		return
+	}
 
 	appAdmin := !exportOnly && s.ssoAppAdmin(claims, settings, org)
 	sess := Session{UserID: user.ID, SSO: identity, SSOAppAdmin: appAdmin, SSOKySignOn: claims.KySignOn(), SSOEpoch: epoch, ExportOnly: exportOnly}
@@ -752,7 +779,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 			UserID: claims.Sub, ClientID: settings.ClientID, RedirectURI: s.ssoRedirectURI(), Code: code, Nonce: nonce, KeyringPK: parts[4]}
 		sess.KeyringBindingAt, sess.KeyringDelivered = time.Now(), present && delivered
 	}
-	if err := s.mintSession(w, r, sess); err != nil {
+	if err := s.mintSession(w, r.WithContext(held), sess); err != nil {
 		http.Error(w, "failed to initialize session", http.StatusInternalServerError)
 		return
 	}
@@ -805,6 +832,30 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 	http.Redirect(w, r, "/settings?sso=linked", http.StatusFound)
 }
 
+// errSSONeedsProvision signals that resolveSSOUser found no existing account
+// and needs the exclusive directory fence before auto-provisioning one.
+var errSSONeedsProvision = errors.New("sso user requires auto-provisioning")
+
+// checkDirectorySignIn enforces the directory active and RevokedBefore fences
+// under a held directory lock (shared or exclusive). Returns false after
+// writing the HTTP error response.
+func (s *Server) checkDirectorySignIn(w http.ResponseWriter, issuer, sub string, issuedAt int64) bool {
+	directory, known, err := s.ssoLifecycle.Directory(issuer, sub)
+	if err != nil {
+		s.ssoFailure(w, "lifecycle", err)
+		return false
+	}
+	if known && !directory.Active {
+		http.Error(w, "Access denied: your account was disabled by the directory.", http.StatusForbidden)
+		return false
+	}
+	if known && issuedAt < directory.RevokedBefore {
+		http.Error(w, "Access denied: your directory access changed. Sign in again.", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
 // resolveSSOUser maps a verified identity to a local account.
 //
 // The only accepted proof of ownership is a stored subject. The predecessor
@@ -817,7 +868,14 @@ func (s *Server) linkSSOIdentity(w http.ResponseWriter, r *http.Request, userID 
 //
 // admitExport admits an export_only token (the browser sign-in); device sign-on refuses it
 // like a token without an org. Such a token needs the account's org in deletion_scheduled.
+// When allowProvision is false, a subject that would be auto-provisioned returns
+// errSSONeedsProvision without writing a response so the caller can upgrade to
+// the exclusive directory fence first.
 func (s *Server) resolveSSOUser(w http.ResponseWriter, settings sso.SSOSettings, claims *sso.SSOTokenClaims, admitExport bool) (users.User, error) {
+	return s.resolveSSOUserMode(w, settings, claims, admitExport, true)
+}
+
+func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSettings, claims *sso.SSOTokenClaims, admitExport, allowProvision bool) (users.User, error) {
 	// K "Identity binding": the token's org must be the account's, as a wrong issuer
 	// must be its issuer, and the answer is the same.
 	org, exportOnly, orgErr := "", false, error(nil)
@@ -887,6 +945,9 @@ func (s *Server) resolveSSOUser(w http.ResponseWriter, settings sso.SSOSettings,
 		http.Error(w, "Access denied: your SSO identity is not linked to an existing "+brand.Name()+" account. "+
 			"Sign in locally and link it from Settings.", http.StatusForbidden)
 		return users.User{}, errors.New("not provisioned")
+	}
+	if !allowProvision {
+		return users.User{}, errSSONeedsProvision
 	}
 
 	role := users.RoleUser
