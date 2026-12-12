@@ -66,11 +66,12 @@ func (d NativeDomain) RecordValue() string {
 // configured domain still in service, which the single-domain API serves;
 // files written before several domains existed omit it.
 type nativeDomainSet struct {
-	Version  int                          `json:"version"`
-	Issuer   string                       `json:"issuer"`
-	Founding string                       `json:"founding,omitempty"`
-	Domains  map[string]nativeDomainProof `json:"domains"`
-	Retired  []string                     `json:"retired"`
+	Version    int                          `json:"version"`
+	Issuer     string                       `json:"issuer"`
+	Founding   string                       `json:"founding,omitempty"`
+	Generation int64                        `json:"generation,omitempty"`
+	Domains    map[string]nativeDomainProof `json:"domains"`
+	Retired    []string                     `json:"retired"`
 }
 
 type nativeDomainProof struct {
@@ -82,11 +83,15 @@ type nativeDomainProof struct {
 
 // NativeDomainSet holds one issuer and one proof per domain. Retired domains
 // keep their address records but have no proof, routing or sending.
+// Generation advances durably on domain configuration, initial proof, recovery
+// from a lapsed proof, or explicit admin verification so every replica clears
+// repair backoff without churning on routine background proof refreshes.
 type NativeDomainSet struct {
-	Issuer   string
-	Founding string
-	Domains  map[string]NativeDomain
-	Retired  []string
+	Issuer     string
+	Founding   string
+	Generation int64
+	Domains    map[string]NativeDomain
+	Retired    []string
 }
 
 // InternalSendDomains names established domains served by this cell. Read
@@ -295,10 +300,11 @@ func (s *NativeDomainStore) readSetDocument(doc *vol.Document) (NativeDomainSet,
 		return set, err
 	}
 	invalid := NativeDomainSet{Domains: map[string]NativeDomain{}, Retired: []string{}}
-	if raw.Version != 1 || len(raw.Domains)+len(raw.Retired) == 0 || !directoryIdentifier(raw.Issuer) {
+	if raw.Version != 1 || raw.Generation < 0 || len(raw.Domains)+len(raw.Retired) == 0 || !directoryIdentifier(raw.Issuer) {
 		return invalid, ErrNativeDomain
 	}
 	set.Issuer = raw.Issuer
+	set.Generation = raw.Generation
 	for domain, p := range raw.Domains {
 		d := NativeDomain{Domain: domain, Issuer: raw.Issuer, Token: p.Token, ExpiresAt: p.ExpiresAt, Established: p.Established, VerifiedUntil: p.VerifiedUntil}
 		if !validNativeDomain(d) {
@@ -328,7 +334,7 @@ func (s *NativeDomainStore) readSetDocument(doc *vol.Document) (NativeDomainSet,
 // a v1 binary can never configure a domain behind a v2 one. A retired founding
 // domain hands the single-domain API to the smallest remaining domain.
 func (s *NativeDomainStore) persistSetDocument(set NativeDomainSet, doc *vol.Document) error {
-	raw := nativeDomainSet{Version: 1, Issuer: set.Issuer, Domains: map[string]nativeDomainProof{}, Retired: append([]string{}, set.Retired...)}
+	raw := nativeDomainSet{Version: 1, Issuer: set.Issuer, Generation: set.Generation, Domains: map[string]nativeDomainProof{}, Retired: append([]string{}, set.Retired...)}
 	for domain, d := range set.Domains {
 		raw.Domains[domain] = nativeDomainProof{d.Token, d.ExpiresAt, d.Established, d.VerifiedUntil}
 	}
@@ -432,6 +438,7 @@ func (s *NativeDomainStore) configure(ctx context.Context, domain, issuer string
 				set.Founding = domain
 			}
 			set.Domains[domain] = d
+			set.Generation++
 			return d, s.persistSetDocument(set, doc)
 
 		}()
@@ -507,6 +514,7 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (Na
 				!cur.Established && cur.ExpiresAt <= time.Now().Unix() {
 				return cur, ErrNativeDomain
 			}
+			wasProven := cur.Established && cur.VerifiedUntil != 0
 			d = cur
 			d.VerifiedUntil = 0
 			if match {
@@ -515,6 +523,9 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (Na
 					d.VerifiedUntil = min(d.ExpiresAt, d.VerifiedUntil)
 				}
 				d.Established = true
+				if !wasProven {
+					current.Generation++
+				}
 			}
 			if err = ctx.Err(); err != nil {
 				return d, err
@@ -535,6 +546,45 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (Na
 		return attemptErr
 	})
 	return result, err
+}
+
+// AdvanceGeneration ensures the durable Generation is strictly greater than
+// after. Admin verify routes call it after Verify/VerifyDomain succeeds so
+// even a verification served from nativeProofReuse invalidates repair backoff
+// on every replica.
+func (s *NativeDomainStore) AdvanceGeneration(ctx context.Context, after int64) error {
+	set, err := s.ReadSet()
+	if err != nil {
+		return err
+	}
+	if set.Generation > after || len(set.Domains)+len(set.Retired) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ctx, release, err := vol.Lock(ctx, s.path, vol.FenceNativeDomains, vol.Gated)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := checkNativeFormat(filepath.Dir(s.path)); err != nil {
+		return err
+	}
+	doc := vol.OpenDocument(s.path)
+	return vol.Retry(func() error {
+		current, err := s.readSetDocument(doc)
+		if err != nil {
+			return err
+		}
+		if current.Generation > after || len(current.Domains)+len(current.Retired) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current.Generation++
+		return s.persistSetDocument(current, doc)
+	})
 }
 
 // CurrentProof reports whether proof's challenge is still the domain's stored,

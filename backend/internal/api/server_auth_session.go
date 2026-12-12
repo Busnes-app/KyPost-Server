@@ -952,19 +952,18 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 		return
 	}
+	u, err := s.users.Get(ac.UserID)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "subscriberId": ""})
+		return
+	}
 	// Read, never mint: this is a GET the frontend polls on every auth refresh,
 	// and GetOrCreateSubscriberID made each one a file-locked write. The mint
 	// belongs to handleNotificationPairing, which is where a subscriber ID is
-	// actually about to be used.
-	subscriberID := ""
-	if store, err := s.userStore(ac.UserID); err == nil {
-		subscriberID = store.SubscriberID()
-	}
-	u, err := s.users.Get(ac.UserID)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "subscriberId": subscriberID})
-		return
-	}
+	// actually about to be used. currentUser already checked active status and
+	// restore holds; userSubscriberID reads only state.db without re-running
+	// full native-authority and mailbox.db validation on every poll.
+	subscriberID := s.userSubscriberID(u)
 	setup, err := s.encryptionSetupFor(u, canSetUpKey(u, ac.SSOSession))
 	setup.Required = ac.KeySetupGate && (setup.Required || err != nil)
 	me := map[string]any{
