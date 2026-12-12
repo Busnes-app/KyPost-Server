@@ -627,3 +627,57 @@ func TestSpamReportMovesYieldToHealthyMailbox(t *testing.T) {
 		t.Fatal(completed, err)
 	}
 }
+
+func TestSpamReportDispatcherDoesNotStarveOtherCells(t *testing.T) {
+	ctx := t.Context()
+	s, _ := reportFixture(t)
+	now, input := complaintFixture(t, s)
+	insert := func(i int, dest string, due int64) {
+		key := fmt.Sprintf("starve-%s-%02d", dest, i)
+		c := complaintClaim{Cell: "a", Actor: "actor", Nonce: key, Intent: key, Dest: dest, Created: now}
+		ct, err := c.seal(s.baseDir, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.db.Exec(`INSERT INTO spam_report_intents(cell_id,actor_account_id,nonce,mailbox_id,message_id,receipt_owner_account_id,intent_id,intent_generation,last_active_generation,intent_status,move_state,undo_move_state,junk_state,krotri_state,krotri_dest_cell,krotri_input_ciphertext,krotri_created_at,krotri_next_attempt_at) VALUES('a','actor',?,'box',1,'owner',?,1,1,'active','done','none','skipped','in_flight',?,?,?,?)`, key, key, dest, ct, now, due); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 25 {
+		insert(i, "cell-a", 1)
+	}
+	for i := range 4 {
+		insert(i, "cell-b", 2)
+	}
+	claims, err := s.claimComplaints(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, c := range claims {
+		counts[c.Dest]++
+	}
+	if len(claims) != 8 || counts["cell-a"] != 4 || counts["cell-b"] != 4 {
+		t.Fatalf("healthy backlog got %v (total %d), want 4 cell-a and 4 cell-b", counts, len(claims))
+	}
+	if _, err = s.db.Exec(`DELETE FROM krotri_inflight_leases`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`UPDATE spam_report_intents SET krotri_claim_token=NULL,krotri_lease_until=NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`UPDATE krotri_dest_circuits SET consecutive_failures=5,open_until=0,half_open_probe_token=NULL,half_open_probe_until=NULL WHERE dest_cell='cell-a'`); err != nil {
+		t.Fatal(err)
+	}
+	probes, err := s.claimComplaints(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts = map[string]int{}
+	for _, c := range probes {
+		counts[c.Dest]++
+	}
+	if len(probes) != 5 || counts["cell-a"] != 1 || counts["cell-b"] != 4 {
+		t.Fatalf("half-open backlog got %v (total %d), want 1 cell-a probe and 4 cell-b", counts, len(probes))
+	}
+}

@@ -239,54 +239,37 @@ func (s *Store) claimComplaints(ctx context.Context, enabled bool) ([]complaintC
 		}
 		return nil, err
 	}
+	var total int
+	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM krotri_inflight_leases").Scan(&total); err != nil {
+		return nil, err
+	}
 	q := `SELECT cell_id,actor_account_id,nonce,intent_id,krotri_dest_cell,coalesce(krotri_input_ciphertext,''),krotri_created_at,krotri_attempts
  FROM spam_report_intents i WHERE krotri_state='in_flight' AND krotri_next_attempt_at<=? AND coalesce(krotri_lease_until,0)<=?
  AND NOT EXISTS(SELECT 1 FROM krotri_dest_circuits c WHERE c.dest_cell=i.krotri_dest_cell AND (open_until>? OR half_open_probe_until>?))
  AND (SELECT count(*) FROM krotri_inflight_leases l WHERE l.dest_cell=i.krotri_dest_cell)<4
- ORDER BY krotri_next_attempt_at LIMIT 20`
+ ORDER BY krotri_next_attempt_at LIMIT 1`
 	if dbbackend.Postgres() {
 		q += " FOR UPDATE SKIP LOCKED"
 	}
-	rows, err := tx.QueryContext(ctx, q, now, now, now, now)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var due, claims []complaintClaim
-	for rows.Next() {
+	var claims []complaintClaim
+	for total < 8 {
 		var c complaintClaim
-		if err = rows.Scan(&c.Cell, &c.Actor, &c.Nonce, &c.Intent, &c.Dest, &c.Ciphertext, &c.Created, &c.Attempts); err != nil {
-			return nil, err
-		}
-		due = append(due, c)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, c := range due {
-		var total, dest int
-		if err = tx.QueryRowContext(ctx, "SELECT count(*),count(CASE WHEN dest_cell=? THEN 1 END) FROM krotri_inflight_leases", c.Dest).Scan(&total, &dest); err != nil {
-			return nil, err
-		}
-		if total >= 8 {
+		err = tx.QueryRowContext(ctx, q, now, now, now, now).Scan(&c.Cell, &c.Actor, &c.Nonce, &c.Intent, &c.Dest, &c.Ciphertext, &c.Created, &c.Attempts)
+		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
-		if dest >= 4 {
-			continue
+		if err != nil {
+			return nil, err
 		}
 		c.Token = randomReportID()
 		if _, err = tx.ExecContext(ctx, "INSERT INTO krotri_dest_circuits(dest_cell) VALUES(?) ON CONFLICT DO NOTHING", c.Dest); err != nil {
 			return nil, err
 		}
 		var failures int
-		var probe int64
-		if err = tx.QueryRowContext(ctx, "SELECT consecutive_failures,coalesce(half_open_probe_until,0) FROM krotri_dest_circuits WHERE dest_cell=?", c.Dest).Scan(&failures, &probe); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT consecutive_failures FROM krotri_dest_circuits WHERE dest_cell=?", c.Dest).Scan(&failures); err != nil {
 			return nil, err
 		}
 		if failures >= 5 {
-			if probe > now {
-				continue
-			}
 			if _, err = tx.ExecContext(ctx, "UPDATE krotri_dest_circuits SET half_open_probe_token=?,half_open_probe_until=? WHERE dest_cell=?", c.Token, now+60, c.Dest); err != nil {
 				return nil, err
 			}
@@ -298,6 +281,7 @@ func (s *Store) claimComplaints(ctx context.Context, enabled bool) ([]complaintC
 			return nil, err
 		}
 		claims = append(claims, c)
+		total++
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
