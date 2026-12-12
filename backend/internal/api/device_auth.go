@@ -177,8 +177,12 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		return "", state.NativeDevice{}, 0, false, 0
 	}
 	if s.multiTenant() {
+		if u.SSOLinkRevoked() {
+			s.deviceLockout.cancelAttempt(strike)
+			return "", state.NativeDevice{}, 0, false, 0
+		}
 		if dev.SSOSubject != "" {
-			if u.SSOLinkRevoked() || u.SSOSub != dev.SSOSubject {
+			if u.SSOSub != dev.SSOSubject {
 				s.deviceLockout.cancelAttempt(strike)
 				return "", state.NativeDevice{}, 0, false, 0
 			}

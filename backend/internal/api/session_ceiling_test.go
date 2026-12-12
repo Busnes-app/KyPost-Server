@@ -1614,3 +1614,56 @@ func TestHostedPairingRejectsMissingSSOBinding(t *testing.T) {
 		t.Fatalf("pending entries remaining after rejected approvals = %d (err=%v), want 0", len(remaining), err)
 	}
 }
+
+func TestHostedLegacyDeviceRefusedAfterSSOLinkRevocation(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+
+	u, err := srv.users.GetBySSOSubIssuer(idp.URL(), "alice")
+	if err != nil {
+		t.Fatalf("GetBySSOSubIssuer: %v", err)
+	}
+	store, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	const (
+		devID     = "dev-legacy-sso-revoke"
+		devSecret = "secret-dev-legacy-sso-revoke"
+	)
+	if err := store.UpsertNativeDeviceByID(state.NativeDevice{
+		DeviceID:   devID,
+		Platform:   "android",
+		PushToken:  "tok-" + devID,
+		UserID:     u.ID,
+		SecretHash: users.HashDeviceSecret(devSecret),
+	}); err != nil {
+		t.Fatalf("seed legacy device: %v", err)
+	}
+	srv.userMu.Lock()
+	srv.deviceIndex[devID] = u.ID
+	srv.userMu.Unlock()
+
+	authPull := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/api/notifications/native/pull", nil)
+		setDeviceHeaders(req, devID, devSecret)
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, req)
+		return w.Code
+	}
+	if code := authPull(); code != http.StatusOK {
+		t.Fatalf("legacy device before SSO link revocation: status = %d, want 200", code)
+	}
+
+	if err := srv.users.RevokeSSOLink(u.ID); err != nil {
+		t.Fatalf("RevokeSSOLink: %v", err)
+	}
+	if code := authPull(); code != http.StatusUnauthorized {
+		t.Fatalf("legacy hosted device after SSO link revocation: status = %d, want 401", code)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/notifications/native/pull", nil)
+	setDeviceHeaders(req, devID, devSecret)
+	if _, _, ok, _ := srv.deviceAuthFromRequest(req); ok {
+		t.Fatal("deviceAuthFromRequest accepted legacy hosted device after SSO link revocation")
+	}
+}
