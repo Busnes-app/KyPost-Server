@@ -1221,7 +1221,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				return r.holding.AcceptStamped(ctx, r.gatewayID(), d.ID, sender, raw, clean, nil, d.Bindings, drops, scan, stamps, forwards...)
 			}
 			if err == nil && len(reservedOrgs) > 0 {
-				_ = tenancy.MarkStorageDirty(context.WithoutCancel(ctx), r.tenancy, reservedOrgs...)
+				dirtyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = tenancy.MarkStorageDirty(dirtyCtx, r.tenancy, reservedOrgs...)
+				cancel()
 			}
 			return err
 		})

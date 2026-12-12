@@ -419,12 +419,21 @@ func ReleaseMail(ctx context.Context, db *sql.DB, org string, bytes int64) error
 	return err
 }
 
+// markStorageDirtyTimeout bounds MarkStorageDirty when a caller passes a detached context
+// with no deadline, so a stalled database never holds a post-commit caller indefinitely.
+const markStorageDirtyTimeout = 5 * time.Second
+
 // MarkStorageDirty durably bumps dirty_gen for each org after a storage write commits,
 // so reportDueStorage re-scans the org even if earlier reports ran and stabilized while
 // the writer was paused between reservation and commit.
 func MarkStorageDirty(ctx context.Context, db *sql.DB, orgs ...string) error {
 	if db == nil || len(orgs) == 0 {
 		return nil
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, markStorageDirtyTimeout)
+		defer cancel()
 	}
 	for _, org := range orgs {
 		if org == "" {

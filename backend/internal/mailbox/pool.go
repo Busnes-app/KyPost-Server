@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"sync/atomic"
+	"time"
 )
 
 // ErrPoolFull refuses a write that adds bytes past the owner's org storage pool (tenancy
@@ -62,8 +63,14 @@ func (s *Store) checkPool(ctx context.Context, n int64, exempt bool) error {
 	return (*f)(ctx, s.owner, n)
 }
 
+// poolCommitTimeout bounds the detached post-commit dirty notification so a stalled
+// tenancy database cannot hold a caller indefinitely after its mailbox write commits.
+const poolCommitTimeout = 5 * time.Second
+
 func (s *Store) notifyPoolCommit(ctx context.Context) {
 	if f := poolCommit.Load(); f != nil {
-		(*f)(context.WithoutCancel(ctx), s.owner)
+		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), poolCommitTimeout)
+		defer cancel()
+		(*f)(commitCtx, s.owner)
 	}
 }
