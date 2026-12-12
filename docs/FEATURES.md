@@ -97,7 +97,7 @@ Open a message and choose **Mark as Spam**. On personal mailboxes the dialog off
 
 Choose **Not Spam** in Junk to remove your report and its sender link. The last report for an address removes it from your personal list. Under **Settings → Mail → Blocked senders**, remove an address from **Junk senders** to stop all future matches immediately. This leaves existing messages in place. You can keep 500 distinct addresses. Discard blocks still require confirmation with a credential.
 
-A shared mailbox requires a separate report grant for each member who may report. Another member’s active report keeps the message in Junk. Shared mailboxes never apply a personal sender preference. For hosted mail sent inside the service, a report also files an internal complaint. Withdrawal leaves that complaint and any sending restrictions in place.
+A shared mailbox requires a separate report grant for each member who may report. If you still have read access after losing that grant, open your reported message in Junk and choose **Not Spam** to withdraw your own report. This leaves the message in Junk. Another member’s active report also keeps the message in Junk. Shared mailboxes never apply a personal sender preference. For hosted mail sent inside the service, a report also files an internal complaint. Withdrawal leaves that complaint and any sending restrictions in place.
 
 ## HR address allocation
 

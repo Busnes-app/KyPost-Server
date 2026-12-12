@@ -10,7 +10,7 @@ All files in this package. Internal storage and complete `imap.Client` implement
 
 ## Local Contracts
 
-- `ApplyJunk` owns transactional per-copy active report links, generation tombstones, per-actor nonce cancellation fences and change events. Only the last authorized withdrawal can move a message from Junk to Inbox. Overflow creates no active link. Delegated move-only actions require a per-copy `shared_reads` row. Close mailbox writes before root-store completion CAS.
+- `ApplyJunk` owns transactional per-copy active report links, generation tombstones, per-actor nonce cancellation fences and change events. Only the last authorized withdrawal can move a message from Junk to Inbox. Overflow creates no active link. Delegated moves require committed work, the original reference generation and a live per-copy `shared_reads` row. Check for folder removals since selection inside the write transaction, including on crash replay. Close mailbox writes before completion CAS.
 
 - Table-mode outbox retry completion stores database `unixepoch()+backoff`; admission checks `next_attempt<=unixepoch()` inside the claim update, and both discovery paths compare database time. Rejected future retries consume no attempt, and submitting/uncertain work never gains a time-based reclaim. Existing backoff, claim tokens, Sent reservations and ordinary-mode host-clock behavior remain unchanged. `TestTableOutboxRetryWindowUsesDatabaseClock` opens/closes sessions inside each synctest bubble, tests year-2000 and year-2080 replicas against database deadlines, and checks stale completion/no consumed attempts. `TestUnmigratedOutboxRetryKeepsReplicaClock` preserves the old path.
 

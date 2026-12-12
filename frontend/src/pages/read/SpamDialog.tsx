@@ -5,7 +5,7 @@ import { APP_NAME, profile } from "../../brand";
 import { visible } from "../../lib/visibleText";
 
 const reports = "/api/mail/spam-reports";
-type Summary = { move_state?: string; intent_status: "active" | "none" | "canceled"; next_expected_generation: number | null; reactivation_remaining: number };
+type Summary = { cancellation_pending?: boolean; move_state?: string; intent_status: "active" | "none" | "canceled"; next_expected_generation: number | null; reactivation_remaining: number };
 type Stamp = { receipt: string; nonce: string; sender: string; internal: boolean; expired: boolean };
 
 // Display hints only. The API authenticates the original signed bytes.
@@ -44,6 +44,29 @@ export function readStamp(receipt?: string): Stamp | undefined {
   } catch { return; }
 }
 
+function reportState(box: string, userId: string, messageRef: string, nonce: string) {
+  return postJSON<Summary>(reports + "/state", { messageRef, nonce }, { ...mailboxHeaders(box), ...mailUserHeaders(userId) });
+}
+
+// A revoked delegate can still withdraw their own intent. Never carry a
+// positive answer across a switch of account, mailbox, message or stamp.
+export function useCanWithdrawOwnIntent(box: string, userId: string | undefined, messageRef: string | undefined, receipt: string | undefined) {
+  const nonce = readStamp(receipt)?.nonce;
+  const [allowed, setAllowed] = useState<string>();
+  const key = JSON.stringify([box, userId, messageRef, nonce]);
+  useEffect(() => {
+    setAllowed(undefined);
+    if (!messageRef || !userId || !nonce) return;
+    let live = true;
+    void reportState(box, userId, messageRef, nonce).then((data) => {
+      if (live && data.next_expected_generation === null && (data.intent_status === "active" ||
+          (data.intent_status === "canceled" && data.cancellation_pending === true))) setAllowed(key);
+    }, () => { /* No own intent (403) or unavailable. Keep the action hidden. */ });
+    return () => { live = false; };
+  }, [box, userId, messageRef, nonce, key]);
+  return allowed === key;
+}
+
 type Props = {
   messageRef: string; box: string; userId: string; shared: boolean; undo: boolean; receipt?: string;
   dismiss: () => void; moveOnly: () => Promise<void>; saved: () => void;
@@ -69,7 +92,7 @@ export function SpamDialog({ messageRef, box, userId, shared, undo, receipt, dis
   useEffect(() => {
     if (!nonce || fallback) return;
     let live = true;
-    void postJSON<Summary>(reports + "/state", { messageRef, nonce }, { ...mailboxHeaders(box), ...mailUserHeaders(userId) }).then((data) => {
+    void reportState(box, userId, messageRef, nonce).then((data) => {
       if (!live) return;
       setSummary(data);
       setFuture(data.intent_status === "none");

@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type TouchEvent } from "react";
-import { SpamDialog } from "./read/SpamDialog";
+import { SpamDialog, useCanWithdrawOwnIntent } from "./read/SpamDialog";
 import { OutOfOfficeBar } from "../components/OutOfOfficeBar";
 import { Link, useSearchParams } from "react-router";
 import { escapeHtmlText, processEmailHtml, resolveBodyMode } from "../lib/emailHtml";
@@ -164,7 +164,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const [activeTab, setActiveTab] = useState<string>("");
   const [spamTarget, setSpamTarget] = useState<InboxEmail | null>(null);
   const reportActor = auth.userId;
-  const canReport = !box || Boolean(boxName && (boxName.kind !== "shared" || boxName.canReport));
+  const canCreateReport = !box || Boolean(boxName && (boxName.kind !== "shared" || boxName.canReport));
   const inJunk = standardMailboxKind(folders.find((f) => f.path === mailbox) ?? { path: mailbox, deletable: false }) === "junk";
   const [selected, setSelected] = useState<InboxEmail | null>(null);
   // Locally decrypted bodies for client-protected accounts, keyed by message
@@ -271,6 +271,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // badge. Qualify with `mailbox` as listed: "" and "INBOX" select different
   // folders when the account's default is another folder.
   const decryptedKey = (messageId: string) => `${mailbox}\u0000${messageId}`;
+  const withdrawalTarget = inJunk && boxName?.kind === "shared" && !canCreateReport ? selected : null;
+  const canWithdrawOwnIntent = useCanWithdrawOwnIntent(box, reportActor, withdrawalTarget?.messageId,
+    withdrawalTarget ? decrypted[decryptedKey(withdrawalTarget.messageId)]?.receipt ?? withdrawalTarget.receipt : undefined);
   const selectedAttachments = selected ? decrypted[decryptedKey(selected.messageId)]?.attachments : undefined;
   // cid: images a decrypted body references, built once per decrypted message.
   const inlineImages = useMemo(() => inlineImageMap(selectedAttachments ?? []), [selectedAttachments]);
@@ -846,7 +849,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       onClick: () => applyInboxAction("archive", selectedMessageIds),
       disabled: selectedMessageIds.length === 0 || actionLoading
     },
-    ...(canReport ? [{
+    ...(canCreateReport ? [{
       key: "spam",
       label: "Spam",
       icon: <WarningIcon />,
@@ -2197,7 +2200,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     ? { id: "flag", label: "Clear flag", icon: <FlagIcon />, onClick: () => applyInboxAction("unflag", [selected.messageId]) }
                     : { id: "flag", label: "Flag…", icon: <FlagIcon />, onClick: () => setFlagTarget([selected.messageId]) },
                   { id: "read", label: selected.status === "read" ? "Mark as unread" : "Mark as Read", icon: <CheckIcon />, onClick: () => applyInboxAction(selected.status === "read" ? "unread" : "read", [selected.messageId]) },
-                  ...(canReport && bodyStatus !== "loading" && decryptingId !== selected.messageId ? [{ id: "spam", label: inJunk ? "Not Spam" : "Mark as Spam", icon: <WarningIcon />, onClick: () => setSpamTarget(selected) }] : []),
+                  ...((canCreateReport || (inJunk && canWithdrawOwnIntent)) && bodyStatus !== "loading" && decryptingId !== selected.messageId ? [{ id: "spam", label: inJunk ? "Not Spam" : "Mark as Spam", icon: <WarningIcon />, onClick: () => setSpamTarget(selected) }] : []),
                   { id: "print", label: "Print", icon: <PrintIcon />, onClick: () => printEmails([selected]) },
                   {
                     // Keyed by id, not label: this label flips, and a new key would remount the focused button.

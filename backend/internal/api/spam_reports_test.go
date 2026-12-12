@@ -2,10 +2,12 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -146,4 +148,103 @@ func TestSpamReportSharedReader(t *testing.T) {
 	call("", submit, 403, "")
 	_, err = store.Raw(ctx, "Junk", id)
 	check(fx, err)
+}
+
+func TestSpamReportSharedMoveRevocation(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	s, ctx, box, actor := fx.srv, t.Context(), fx.a.extra, fx.other.ID
+	a, _, err := s.nativeMailboxAssignment(ctx, fx.a.ID, box)
+	check(fx, err)
+	st, err := mailbox.OpenExisting(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	check(fx, err)
+	defer st.Close()
+	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		return append(raw, 10), []string{actor}, func() {}, nil
+	}))
+	raw := mailmsg.Message{From: "sender@example.org", To: []string{a.Address}, Subject: "legacy", Body: "message"}.Build()
+	id, err := st.Import(ctx, mailbox.Receipt{Gateway: "shared-read", Delivery: "one", Sender: "sender@example.org", Recipients: []mailbox.Recipient{{Address: a.Address, Generation: 1}}}, bytes.NewReader(raw))
+	check(fx, err)
+	ref := fmt.Sprintf("n1:%s:%d", st.MessageReferenceGeneration(), id)
+	body := fmt.Sprintf(`{"action":"spam","messageIds":[%q]}`, ref)
+	const path = "/api/inbox/actions"
+	headers := map[string]string{mailboxHeader: box}
+	members := func(ids ...string) { check(fx, tenancy.SetMailboxMembers(ctx, s.tenancy, box, ids)) }
+	grant := func(v bool) { check(fx, tenancy.SetReportGrant(ctx, s.tenancy, box, actor, v)) }
+	denied := func(w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != 403 {
+			t.Fatalf("wanted 403, got %d %s", w.Code, w.Body)
+		}
+		_, err := st.Raw(ctx, "INBOX", id)
+		check(fx, err)
+		var n int
+		check(fx, s.tenancy.QueryRow("SELECT count(*) FROM shared_junk_moves").Scan(&n))
+		if n != 0 {
+			t.Fatalf("denial left %d moves", n)
+		}
+	}
+	members(actor)
+	denied(fx.call(fx.other, "POST", path, body, headers))
+	for _, revoke := range []func(){func() { grant(false) }, func() { members() }} {
+		members(actor)
+		grant(true)
+		// Stop inside body decoding after preliminary admission, before the
+		// capability transaction. The copy still grants this member read access.
+		reader, writer := io.Pipe()
+		req := httptest.NewRequest("POST", path, reader)
+		authRequestAs(s, req, actor)
+		req.Header.Set(mailboxHeader, box)
+		req.Header.Set("Origin", "http://example.com")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() { defer close(done); defer reader.Close(); s.routes().ServeHTTP(w, req) }()
+		_, err = io.WriteString(writer, body[:1])
+		check(fx, err)
+		revoke()
+		_, err = io.WriteString(writer, body[1:])
+		check(fx, err)
+		check(fx, writer.Close())
+		<-done
+		denied(w)
+		denied(fx.call(fx.other, "POST", path, body, headers))
+	}
+	members(actor)
+	grant(true)
+	if w := fx.call(fx.other, "POST", path, body, headers); w.Code != 200 || !strings.Contains(w.Body.String(), `"processed":1`) {
+		t.Fatal(w.Code, w.Body)
+	}
+	_, err = st.Raw(ctx, "Junk", id)
+	check(fx, err)
+
+	// Crash after authorization. Revocation now follows the committed
+	// operation and can't cancel it. A mismatched CAS cannot consume it.
+	revision, err := st.SharedJunkRevision(ctx, actor, "Junk", id)
+	check(fx, err)
+	k := state.ReportKey{Actor: actor, Owner: fx.a.ID, Mailbox: box}
+	work := []state.ReportMove{{ReportKey: state.ReportKey{Message: id}, Generation: revision, Reference: st.MessageReferenceGeneration(), Undo: true}}
+	check(fx, tenancy.AuthorizeSharedJunk(ctx, s.tenancy, k, work))
+	grant(false)
+	stale := work[0]
+	stale.Generation++
+	check(fx, tenancy.FinishSharedJunk(ctx, s.tenancy, stale, false))
+	stale = work[0]
+	stale.SharedToken = "other"
+	check(fx, tenancy.FinishSharedJunk(ctx, s.tenancy, stale, false))
+	_, err = s.tenancy.Exec("UPDATE shared_junk_moves SET next_attempt_at=0")
+	check(fx, err)
+	pending, err := tenancy.PendingSharedJunk(ctx, s.tenancy)
+	check(fx, err)
+	if len(pending) != 1 || pending[0] != work[0] {
+		t.Fatalf("lost committed work: %d", len(pending))
+	}
+	_, err = s.applyReportMove(ctx, pending[0])
+	check(fx, err)
+	_, err = st.Raw(ctx, "INBOX", id)
+	check(fx, err)
+	pending, err = tenancy.PendingSharedJunk(ctx, s.tenancy)
+	check(fx, err)
+	if len(pending) != 0 {
+		t.Fatal("completed work still queued")
+	}
 }

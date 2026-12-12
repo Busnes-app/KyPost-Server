@@ -794,19 +794,19 @@ func (s *Store) Move(ctx context.Context, folder string, id int64, target string
 	if !validFolder(target) {
 		return errors.New("invalid target folder")
 	}
-	return s.relocate(ctx, folder, id, target, "")
+	return s.relocate(ctx, folder, id, target, "", 0)
 }
 func (s *Store) Delete(ctx context.Context, folder string, id int64) error {
-	return s.relocate(ctx, folder, id, "", "")
+	return s.relocate(ctx, folder, id, "", "", 0)
 }
-func (s *Store) relocate(ctx context.Context, folder string, id int64, target, member string) error {
+func (s *Store) relocate(ctx context.Context, folder string, id int64, target, member string, revision int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	var current string
-	err = tx.QueryRowContext(ctx, "SELECT folder FROM messages WHERE id=? AND folder=? AND raw IS NOT NULL", id, folder).Scan(&current)
+	err = tx.QueryRowContext(ctx, "SELECT folder FROM messages WHERE id=? AND raw IS NOT NULL", id).Scan(&current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -814,15 +814,19 @@ func (s *Store) relocate(ctx context.Context, folder string, id int64, target, m
 		return err
 	}
 	if member != "" {
-		var granted, linked bool
+		folder = current
+		var granted, linked, moved bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM shared_reads WHERE message_id=? AND member=?),
-         EXISTS(SELECT 1 FROM message_junk_links WHERE message_id=? AND canceled=0)`, id, member, id).Scan(&granted, &linked)
+         EXISTS(SELECT 1 FROM message_junk_links WHERE message_id=? AND canceled=0),
+         EXISTS(SELECT 1 FROM changes WHERE revision>? AND message_id=? AND removed=1)`, id, member, id, revision, id).Scan(&granted, &linked, &moved)
 		if err != nil {
 			return err
 		}
-		if !granted || target == "INBOX" && linked {
+		if !granted || moved || target == "INBOX" && (linked || current != "Junk") {
 			return ErrNotFound
 		}
+	} else if current != folder {
+		return ErrNotFound
 	}
 	if target == folder {
 		return tx.Commit()

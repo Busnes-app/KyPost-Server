@@ -17,13 +17,14 @@ import { MemoryRouter } from "react-router";
 // openEmailDetails does the right thing — but in the wiring between them, which
 // is only observable by driving the component.
 
+const selectedBox = vi.fn(() => "");
 const getJSON = vi.fn();
 const postJSON = vi.fn();
 
 vi.mock("../api/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../api/client")>(),
   getJSON: (url: string, headers?: Record<string, string>) => headers ? getJSON(url, headers) : getJSON(url),
-  selectedMailboxId: () => "",
+  selectedMailboxId: () => selectedBox(),
   mailboxHeaders: () => ({}),
   postJSON: (url: string, body: unknown, headers?: Record<string, string>) => headers ? postJSON(url, body, headers) : postJSON(url, body),
   toErrorMessage: (_e: unknown, fallback: string) => fallback
@@ -60,6 +61,7 @@ import { ReadPage } from "./ReadPage";
 import { ReadingPane } from "../settings/sections/ReadingPane";
 import { forgetChatPeople } from "../api/kymessage";
 import { HttpError } from "../api/client";
+import { MailboxContext } from "../app/mailboxes";
 import { AuthContext } from "../auth";
 
 // Testing Library only registers auto-cleanup when vitest runs with globals
@@ -815,5 +817,50 @@ describe("page head", () => {
 
     await screen.findByRole("heading", { level: 1, name: "Sent" });
     expect(screen.queryByText("New mail lands here, newest first.")).toBeNull();
+  });
+});
+
+describe("read-only shared mailbox reporting", () => {
+  const box = "shared-box";
+  const auth = { authenticated: true, userId: "member-a", ssoSession: true, hasPassword: false };
+  // Empty display fields, timestamp and nonce in a structurally valid stamp.
+  const receipt = "X-KyPost-Receipt: v=1; p=" + btoa("\0".repeat(91)).replaceAll("=", "") + "; s=" + "a".repeat(86);
+  beforeEach(() => {
+    vi.clearAllMocks();
+    selectedBox.mockReturnValue(box);
+    mockEndpoints();
+    const get = getJSON.getMockImplementation();
+    getJSON.mockImplementation((url: string) => url.startsWith("/api/inbox?")
+      ? Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [{ ...newsletter, receipt }] } }) : get?.(url));
+  });
+  afterEach(() => { selectedBox.mockReturnValue(""); });
+
+  it.each(["inbox", "forbidden", "canceled", "pending", "active"])("limits actions to an existing withdrawal (%s)", async (status) => {
+    const user = userEvent.setup();
+    const inbox = status === "inbox";
+    postJSON.mockImplementation(async (url: string) => {
+      if (url.endsWith("/state") && status === "forbidden") throw new HttpError("forbidden", 403, null);
+      return { intent_status: status === "pending" ? "canceled" : status, cancellation_pending: status === "pending", next_expected_generation: null };
+    });
+    render(<MemoryRouter initialEntries={[inbox ? "/" : "/?mailbox=Junk&box=" + box]}>
+      <AuthContext.Provider value={auth}><MailboxContext.Provider value={{ selected: box, mailboxes: [
+        { id: auth.userId, kind: "primary", addresses: [] }, { id: box, kind: "shared", shared: true, canReport: false, addresses: [] },
+      ] }}><ReadPage /></MailboxContext.Provider></AuthContext.Provider>
+    </MemoryRouter>);
+    await user.click(await screen.findByText("Weekly Digest"));
+    const reader = within(await screen.findByRole("dialog", { name: "Weekly Digest" }));
+    expect(reader.queryByRole("button", { name: "Mark as Spam", hidden: true })).toBeNull();
+    if (inbox) expect(postJSON).not.toHaveBeenCalled();
+    else await waitFor(() => expect(postJSON).toHaveBeenCalledWith("/api/mail/spam-reports/state",
+      { messageRef: newsletter.messageId, nonce: "A".repeat(16) }, { "X-KyPost-User": auth.userId }));
+    if (status !== "active" && status !== "pending") {
+      expect(reader.queryByRole("button", { name: "Not Spam", hidden: true })).toBeNull();
+      return;
+    }
+    await user.click(await reader.findByRole("button", { name: "Not Spam", hidden: true }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Not Spam" }));
+    await user.click(dialog.getByRole("button", { name: "Not Spam" }));
+    expect(postJSON).toHaveBeenLastCalledWith("/api/mail/spam-reports/cancel",
+      { messageRef: newsletter.messageId, receipt }, { "X-KyPost-User": auth.userId });
   });
 });

@@ -89,48 +89,51 @@ func (t complaintTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
-func (t complaintTransport) send(ctx context.Context, dest string, c state.Complaint) error {
+func (t complaintTransport) send(ctx context.Context, dest string, c state.Complaint) state.ComplaintOutcome {
 	if _, ok := tenancy.RelayCell(dest); !ok {
-		return errPeer
+		return state.ComplaintPermanent
 	}
 	addr, err := t.store.ComplaintEndpoint(ctx, dest)
 	if _, ok := privateAddress(addr); err != nil || !ok {
-		return errPeer
+		return state.ComplaintTransient
 	}
-	tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, TLSClientConfig: pqtls.HybridOnly(&tls.Config{
-		Certificates: []tls.Certificate{t.cert}, SessionTicketsDisabled: true,
-		InsecureSkipVerify: true, //nolint:gosec // each handshake authenticates the destination's exact live SPKI below
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			peer, err := t.peer(ctx, cs)
-			if err != nil || peer != dest {
-				return errPeer
-			}
-			return nil
-		},
-	})}
+	tlsCfg := pinVerifiedClientTLS(t.cert, nil)
+	tlsCfg.SessionTicketsDisabled = true
+	tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		peer, err := t.peer(ctx, cs)
+		if err != nil || peer != dest {
+			return errPeer
+		}
+		return nil
+	}
+	tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, TLSClientConfig: tlsCfg}
 	b, err := json.Marshal(c)
 	if err != nil {
-		return err
+		return state.ComplaintPermanent
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+addr+complaintPath, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return state.ComplaintTransient
 	}
 	req.Header.Set("Content-Type", "application/json")
 	deadline, ok := ctx.Deadline()
 	if !ok || !time.Now().Before(deadline) || ctx.Err() != nil {
-		return context.DeadlineExceeded
+		return state.ComplaintTransient
 	}
 	// RoundTrip sends once. No redirects, proxy, connection reuse or fallback.
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
-		return err
+		return state.ComplaintTransient
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 204 {
-		return errPeer
+	switch {
+	case resp.StatusCode == http.StatusNoContent:
+		return state.ComplaintSuccess
+	case resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		return state.ComplaintTransient
+	default:
+		return state.ComplaintPermanent
 	}
-	return nil
 }
 
 func startComplaints(d runDeps, s *api.Server) (func(), error) {

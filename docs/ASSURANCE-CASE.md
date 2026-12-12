@@ -166,6 +166,10 @@ The native receiving edge signs one receipt per exact mailbox copy. Hosted API s
   recheck current native authority for both accounts, same-org membership and the seal's
   per-message grant (`backend/internal/api/shared_mailbox_read.go`,
   `backend/internal/mailbox/shared_read.go`). Owner actions do not accept member authority.
+  Delegated Junk moves commit only while both membership and the independent report grant
+  hold under the capability lock (`tenancy.AuthorizeSharedJunk`). The mailbox checks the copy
+  grant and intervening folder changes before writing. `TestSpamReportSharedMoveRevocation`
+  covers revocation before commit and recovery afterwards.
 - **Economy of mechanism.** One container, the standard library for HTTP and crypto primitives,
   twenty direct Go modules, four of them `golang.org/x` (`backend/go.mod`).
 - **Separation of privilege.** TOTP, recovery codes and push approval as second factors;

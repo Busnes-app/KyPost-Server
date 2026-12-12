@@ -11,7 +11,7 @@ The push relays (`worker/`, `worker-apns/`) and the receiving Worker are not rel
 artifacts: operators deploy them from source with `wrangler`, so there is nothing to verify
 beyond the commit you deploy.
 
-The public image can verify local spam reports. The private complaint listener requires a hosted build (`backend/internal/app/cell_complaints.go`). Image provenance covers neither operator-supplied peer pins nor the separate epoch keys. Verify those during [cell setup](RECEIVING_SETUP.md#cell-complaints).
+The public image can verify local spam reports. The private complaint listener requires a hosted build (`backend/internal/app/cell_complaints.go`). Image provenance covers neither operator-supplied peer pins nor the separate epoch keys. Verify those during [cell setup](RECEIVING_SETUP.md#cell-complaints). For shared mailbox moves, review the runtime membership and report grants separately from the image. [Native spam reports](API.md#native-spam-reports) describes the administrator controls.
 
 ## What is signed, and by whom
 

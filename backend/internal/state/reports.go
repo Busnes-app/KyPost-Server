@@ -49,19 +49,21 @@ type ReportRequest struct {
 type ReportMove struct {
 	ReportKey
 	Intent                 string
+	SharedToken, Reference string
 	Generation, LastActive int64
 	Undo, Folder           bool
 }
 type ReportState struct {
-	Status     string      `json:"intent_status"`
-	Generation int64       `json:"intent_generation"`
-	Next       *int64      `json:"next_expected_generation"`
-	ARF        string      `json:"arf_state"`
-	Krotri     string      `json:"krotri_state"`
-	Remaining  int         `json:"reactivation_remaining"`
-	Move       string      `json:"move_state,omitempty"`
-	Junk       string      `json:"junk_state,omitempty"`
-	Work       *ReportMove `json:"-"`
+	CancellationPending bool        `json:"cancellation_pending,omitempty"`
+	Status              string      `json:"intent_status"`
+	Generation          int64       `json:"intent_generation"`
+	Next                *int64      `json:"next_expected_generation"`
+	ARF                 string      `json:"arf_state"`
+	Krotri              string      `json:"krotri_state"`
+	Remaining           int         `json:"reactivation_remaining"`
+	Move                string      `json:"move_state,omitempty"`
+	Junk                string      `json:"junk_state,omitempty"`
+	Work                *ReportMove `json:"-"`
 }
 
 type reportRow struct {
@@ -120,7 +122,26 @@ func (s *Store) reportAccess(ctx context.Context, tx *sql.Tx, r ReportRequest) (
 	if err != nil {
 		return false, false, err
 	}
-	prefix := dbbackend.QuoteIdent(schema) + "."
+	return reportAccess(ctx, tx, dbbackend.QuoteIdent(schema)+".", r.ReportKey)
+}
+
+// LockSharedReport checks a delegate inside the tenancy transaction that
+// records the authorized work. Root state qualifies these same tables.
+func LockSharedReport(ctx context.Context, tx *sql.Tx, k ReportKey) error {
+	if err := LockReportCapability(ctx, tx, k.Mailbox, k.Actor, true); err != nil {
+		return err
+	}
+	allowed, _, err := reportAccess(ctx, tx, "", k)
+	if err != nil {
+		return err
+	}
+	if !allowed || k.Owner == k.Actor {
+		return ReportDenied
+	}
+	return nil
+}
+
+func reportAccess(ctx context.Context, tx *sql.Tx, prefix string, r ReportKey) (authorized, shared bool, err error) {
 	var raw string
 	var grant bool
 	err = tx.QueryRowContext(ctx, `SELECT coalesce((SELECT members FROM `+prefix+`mailbox_members WHERE mailbox=?),'[]'),
@@ -231,6 +252,7 @@ func (s *Store) Report(ctx context.Context, r ReportRequest, action ReportAction
 		return empty, err
 	}
 	if action == ReadReport {
+		row.CancellationPending = row.undo == "pending" && row.intent != ""
 		return row.ReportState, nil
 	}
 	if action == CancelReport && row.intent != "" {
@@ -266,9 +288,9 @@ func (s *Store) Report(ctx context.Context, r ReportRequest, action ReportAction
 	}
 	if action == CancelReport {
 		expires := max(p.Time+31*86400, now.Unix()+86400)
-		_, err = tx.ExecContext(ctx, `INSERT INTO spam_report_cancel_fences VALUES(?,?,?,?,?,?,1,?,?,'pending')
+		_, err = tx.ExecContext(ctx, `INSERT INTO spam_report_cancel_fences(cell_id,actor_account_id,nonce,mailbox_id,message_id,receipt_owner_account_id,fenced_generation,canceled_at,expires_at,undo_move_state) VALUES(?,?,?,?,?,?,1,?,?,'pending')
   ON CONFLICT(cell_id,actor_account_id,nonce) DO UPDATE SET fenced_generation=spam_report_cancel_fences.fenced_generation+1,
-  canceled_at=excluded.canceled_at,undo_move_state='pending',expires_at=CASE WHEN excluded.expires_at>spam_report_cancel_fences.expires_at THEN excluded.expires_at ELSE spam_report_cancel_fences.expires_at END`, r.Cell, r.Actor, r.Nonce, r.Mailbox, r.Message, r.Owner, now.Unix(), expires)
+  canceled_at=excluded.canceled_at,undo_move_state='pending',move_next_attempt_at=0,expires_at=CASE WHEN excluded.expires_at>spam_report_cancel_fences.expires_at THEN excluded.expires_at ELSE spam_report_cancel_fences.expires_at END`, r.Cell, r.Actor, r.Nonce, r.Mailbox, r.Message, r.Owner, now.Unix(), expires)
 		if err != nil {
 			return empty, err
 		}
@@ -360,7 +382,7 @@ func (s *Store) commitReport(ctx context.Context, tx *sql.Tx, r ReportRequest, r
  VALUES(?,?,?,?,?,?,?,?,?,'active','pending',?,?,?)
  ON CONFLICT(cell_id,actor_account_id,nonce) DO UPDATE SET intent_generation=excluded.intent_generation,
  last_active_generation=excluded.last_active_generation,reactivation_count=spam_report_intents.reactivation_count+1,
- intent_status='active',move_state='pending',undo_move_state='none',undo_move_folder=0,
+ intent_status='active',move_state='pending',move_next_attempt_at=0,undo_move_state='none',undo_move_folder=0,
  junk_sender_id=excluded.junk_sender_id,junk_state=excluded.junk_state,arf_state=excluded.arf_state`,
 		r.Cell, r.Actor, r.Nonce, r.Mailbox, r.Message, r.Owner, row.intent, row.Generation, row.Generation, parent, row.Junk, row.ARF)
 	if err != nil {
@@ -411,7 +433,7 @@ func cancelIntent(ctx context.Context, tx *sql.Tx, k ReportKey, row reportRow, a
 			row.Junk = "canceled"
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE spam_report_intents SET intent_status='canceled',intent_generation=?,move_state='canceled',
-  undo_move_state='pending',undo_move_folder=?,arf_state=?,junk_sender_id=NULL,
+  undo_move_state='pending',move_next_attempt_at=0,undo_move_folder=?,arf_state=?,junk_sender_id=NULL,
   junk_state=CASE WHEN junk_state='done' THEN 'canceled' ELSE junk_state END WHERE intent_id=?`, row.Generation, allowed, row.ARF, row.intent)
 		if err != nil {
 			return empty, err

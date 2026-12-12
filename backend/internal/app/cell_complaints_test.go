@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"database/sql"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -76,15 +77,15 @@ func TestSpamReportMTLS(t *testing.T) {
 	if err := server.store.RecordDirectAttempt(ctx, d, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.send(ctx, "a", input); err == nil {
+	if outcome := client.send(ctx, "a", input); outcome != state.ComplaintTransient {
 		t.Fatal("unregistered client accepted")
 	}
 	if _, err := dst.Exec(insert, "127.0.0.1:1", clientPin); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := client.send(ctx, "a", input); err != nil {
-			t.Fatal(err)
+		if outcome := client.send(ctx, "a", input); outcome != state.ComplaintSuccess {
+			t.Fatal(outcome)
 		}
 	}
 	var n int
@@ -94,7 +95,7 @@ func TestSpamReportMTLS(t *testing.T) {
 	if _, err := src.Exec("UPDATE peer_complaint_pins SET spki=?", clientPin); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.send(ctx, "a", input); err == nil {
+	if outcome := client.send(ctx, "a", input); outcome != state.ComplaintTransient {
 		t.Fatal("old server pin reused")
 	}
 	if _, err := src.Exec("UPDATE peer_complaint_pins SET spki=?", serverPin); err != nil {
@@ -103,7 +104,7 @@ func TestSpamReportMTLS(t *testing.T) {
 	if _, err := dst.Exec("DELETE FROM peer_complaint_pins"); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.send(ctx, "a", input); err == nil {
+	if outcome := client.send(ctx, "a", input); outcome != state.ComplaintTransient {
 		t.Fatal("old client pin reused")
 	}
 }
@@ -125,6 +126,29 @@ func TestSpamReportJunkIdentity(t *testing.T) {
 		got, err := r.junkAtArrival(ctx, a, p.Sender)
 		if err != nil || got != pass {
 			t.Fatal(pass, got, err)
+		}
+	}
+}
+
+func TestSpamReportMTLSOutcomes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	client, src, clientPin := complaintCell(t)
+	server, dst, serverPin := complaintCell(t)
+	if _, err := dst.Exec("INSERT INTO peer_complaint_pins VALUES('a','127.0.0.1:1',?)", clientPin); err != nil {
+		t.Fatal(err)
+	}
+	for status, want := range map[int]state.ComplaintOutcome{204: state.ComplaintSuccess, 400: state.ComplaintPermanent, 404: state.ComplaintPermanent, 422: state.ComplaintPermanent, 408: state.ComplaintTransient, 429: state.ComplaintTransient, 503: state.ComplaintTransient} {
+		hs := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+		hs.TLS = server.serverTLS()
+		hs.StartTLS()
+		if _, err := src.Exec("INSERT INTO peer_complaint_pins VALUES('a',?,?) ON CONFLICT(cell) DO UPDATE SET endpoint=excluded.endpoint", hs.Listener.Addr().String(), serverPin); err != nil {
+			t.Fatal(err)
+		}
+		got := client.send(ctx, "a", state.Complaint{})
+		hs.Close()
+		if got != want {
+			t.Fatal(status, got, want)
 		}
 	}
 }

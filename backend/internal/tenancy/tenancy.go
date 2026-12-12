@@ -163,7 +163,15 @@ const pgMemberSendMigration = `ALTER TABLE orgs
  ADD COLUMN IF NOT EXISTS member_send_per_hour BIGINT NOT NULL DEFAULT 0,
  ADD COLUMN IF NOT EXISTS member_recipients_per_day BIGINT NOT NULL DEFAULT 0;`
 
-const pgDDL = pgSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration
+const sharedJunkSchema = `
+CREATE TABLE IF NOT EXISTS shared_junk_moves (
+ token TEXT PRIMARY KEY, mailbox TEXT NOT NULL, actor TEXT NOT NULL, owner_id TEXT NOT NULL,
+ message_id BIGINT NOT NULL, reference_generation TEXT NOT NULL, revision BIGINT NOT NULL,
+ undo BIGINT NOT NULL, next_attempt_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS shared_junk_due ON shared_junk_moves(next_attempt_at);
+`
+
+const pgDDL = pgSchema + sharedJunkSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration
 
 func init() {
 	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgDDL, CreateSQLite: func(path string) error {
@@ -228,7 +236,7 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 }
 
 func prepareSQLite(db *sql.DB) error {
-	if _, err := db.Exec(sqliteSchema); err != nil {
+	if _, err := db.Exec(sqliteSchema + sharedJunkSchema); err != nil {
 		return err
 	}
 	const column = `SELECT count(*) FROM pragma_table_info('org_purges') WHERE name='storage_erasure_due_at'`

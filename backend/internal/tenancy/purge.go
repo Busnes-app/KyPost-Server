@@ -216,6 +216,9 @@ func RemoveUserOrgs(ctx context.Context, db *sql.DB, ids []string) error {
 		if err := purgeReportGrants(ctx, db, "", id); err != nil {
 			return err
 		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM shared_junk_moves WHERE actor=? OR owner_id=?`, id, id); err != nil {
+			return err
+		}
 		if _, err := db.ExecContext(ctx, `DELETE FROM user_orgs WHERE user_id = ?`, id); err != nil {
 			return err
 		}
@@ -228,7 +231,7 @@ func UserOrgRows(ctx context.Context, db *sql.DB, ids []string) (int, error) {
 	total := 0
 	for _, id := range ids {
 		var n int
-		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id).Scan(&n); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, id).Scan(&n); err != nil {
 			return 0, err
 		}
 		total += n
@@ -288,7 +291,7 @@ func purgeReportGrants(ctx context.Context, db *sql.DB, mailbox, actor string) e
 
 // importTables are the per-mailbox rows: receiving import's (imports.go) and shared
 // mailbox members (members.go).
-var importTables = []string{"import_leases", "retired_bindings", "mailbox_members", "mailbox_report_grants"}
+var importTables = []string{"import_leases", "retired_bindings", "mailbox_members", "mailbox_report_grants", "shared_junk_moves"}
 
 // PurgeImports deletes the mailboxes' import leases, retired-binding records and members.
 func PurgeImports(ctx context.Context, db *sql.DB, mailboxes []string) error {
@@ -473,6 +476,7 @@ func RestoreRead(ctx context.Context, db *sql.DB, epoch string) (bool, error) {
 // PostgreSQL also their schemas, "schemas"). "kept" is subject_orgs: opaque IDs that stop a
 // subject ever joining another org.
 var PurgeCoverage = map[string]string{
+	"tenancy.shared_junk_moves":       "ingress",
 	"tenancy.mailbox_report_grants":   "ingress",
 	"mailbox.message_junk_fences":     "directories",
 	"mailbox.message_junk_links":      "directories",

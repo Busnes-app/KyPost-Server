@@ -21,12 +21,27 @@ func (s *Store) FinishReportMove(ctx context.Context, m ReportMove, result strin
 	return err
 }
 
+// A failed item yields at least one minute sweep. Oldest due first also
+// keeps fresh failures behind untouched work when a sweep runs long.
+func (s *Store) DeferReportMove(ctx context.Context, m ReportMove) error {
+	var err error
+	if m.Intent == "" {
+		_, err = s.db.ExecContext(ctx, `UPDATE spam_report_cancel_fences SET move_next_attempt_at=unixepoch()+120
+ WHERE cell_id=? AND actor_account_id=? AND nonce=? AND fenced_generation=? AND undo_move_state='pending'`, m.Cell, m.Actor, m.Nonce, m.Generation)
+	} else {
+		_, err = s.db.ExecContext(ctx, `UPDATE spam_report_intents SET move_next_attempt_at=unixepoch()+120
+ WHERE intent_id=? AND intent_generation=? AND (move_state='pending' OR undo_move_state='pending')`, m.Intent, m.Generation)
+	}
+	return err
+}
+
 func (s *Store) PendingReportMoves(ctx context.Context) ([]ReportMove, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT cell_id,actor_account_id,nonce,mailbox_id,receipt_owner_account_id,message_id,
- intent_id,intent_generation,last_active_generation,undo_move_state,undo_move_folder
- FROM spam_report_intents WHERE (intent_status='active' AND move_state='pending') OR undo_move_state='pending'
+ intent_id,intent_generation,last_active_generation,undo_move_state,undo_move_folder,move_next_attempt_at
+ FROM spam_report_intents WHERE move_next_attempt_at<=unixepoch() AND ((intent_status='active' AND move_state='pending') OR undo_move_state='pending')
  UNION ALL SELECT cell_id,actor_account_id,nonce,mailbox_id,receipt_owner_account_id,message_id,
- '',fenced_generation,0,undo_move_state,1 FROM spam_report_cancel_fences WHERE undo_move_state='pending' LIMIT 100`)
+ '',fenced_generation,0,undo_move_state,1,move_next_attempt_at FROM spam_report_cancel_fences WHERE undo_move_state='pending' AND move_next_attempt_at<=unixepoch()
+ ORDER BY move_next_attempt_at,cell_id,actor_account_id,nonce LIMIT 100`)
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +50,8 @@ func (s *Store) PendingReportMoves(ctx context.Context) ([]ReportMove, error) {
 	for rows.Next() {
 		var m ReportMove
 		var undo string
-		if err = rows.Scan(&m.Cell, &m.Actor, &m.Nonce, &m.Mailbox, &m.Owner, &m.Message, &m.Intent, &m.Generation, &m.LastActive, &undo, &m.Folder); err != nil {
+		var due int64
+		if err = rows.Scan(&m.Cell, &m.Actor, &m.Nonce, &m.Mailbox, &m.Owner, &m.Message, &m.Intent, &m.Generation, &m.LastActive, &undo, &m.Folder, &due); err != nil {
 			return nil, err
 		}
 		m.Undo = undo == "pending"

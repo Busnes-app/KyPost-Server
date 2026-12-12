@@ -80,16 +80,30 @@ func TestReportJunkDelegatedMove(t *testing.T) {
 	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
 	id, err := s.Append(ctx, "INBOX", bytes.NewReader(testRaw), false)
 	must(t, err)
-	if err = s.MoveSharedJunk(ctx, "actor", "INBOX", id, false); err == nil {
+	if err = s.MoveSharedJunk(ctx, "actor", s.MessageReferenceGeneration(), id, 0, false); err == nil {
 		t.Fatal("move without read grant")
 	}
 	_, err = s.db.Exec("INSERT INTO shared_reads VALUES(?,?)", "actor", id)
 	must(t, err)
-	must(t, s.MoveSharedJunk(ctx, "actor", "INBOX", id, false))
-	must(t, s.MoveSharedJunk(ctx, "actor", "Junk", id, true))
+	move := func(folder string) func() error {
+		rev, err := s.SharedJunkRevision(ctx, "actor", folder, id)
+		must(t, err)
+		return func() error {
+			return s.MoveSharedJunk(ctx, "actor", s.MessageReferenceGeneration(), id, rev, folder == "Junk")
+		}
+	}
+	stale := move("INBOX")
+	must(t, stale())
+	must(t, move("Junk")())
+	if stale() == nil {
+		t.Fatal("replayed old move after a later Inbox move")
+	}
+	if _, err = s.Raw(ctx, "INBOX", id); err != nil {
+		t.Fatal(err)
+	}
 	_, err = s.ApplyJunk(ctx, JunkChange{Message: id, Intent: "other", Generation: 1})
 	must(t, err)
-	if err = s.MoveSharedJunk(ctx, "actor", "Junk", id, true); err == nil {
+	if err = move("Junk")(); err == nil {
 		t.Fatal("moved despite active report")
 	}
 }

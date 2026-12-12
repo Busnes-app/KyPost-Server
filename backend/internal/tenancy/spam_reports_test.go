@@ -173,12 +173,12 @@ func TestSpamReportHostedAuthority(t *testing.T) {
 	row = run(state.CancelReport, nil)
 	check(st.FinishReportMove(ctx, *row.Work, "done"))
 	attempts := 0
-	send := func(_ context.Context, dest string, c state.Complaint) error {
+	send := func(_ context.Context, dest string, c state.Complaint) state.ComplaintOutcome {
 		attempts++
 		if dest != "b" || c.Delivery != remote.DeliveryID || c.Recipient != remote.Recipient || c.Alias != alias {
-			return errors.New("wrong frozen complaint")
+			t.Error("wrong frozen complaint")
 		}
-		return nil
+		return state.ComplaintSuccess
 	}
 	check(st.DispatchComplaints(ctx, root, send))
 	r.Expected = row.Generation

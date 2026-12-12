@@ -1,17 +1,21 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,6 +103,9 @@ func TestSpamReportPreIntentCancellationWins(t *testing.T) {
 	}
 	for i := 0; i < 6; i++ {
 		row = run(CancelReport, nil)
+		if !run(ReadReport, nil).CancellationPending {
+			t.Fatal("missing pending withdrawal")
+		}
 		retry := run(CancelReport, nil)
 		if *retry.Work != *row.Work || retry.Generation != row.Generation {
 			t.Fatal("pending retry changed reversal")
@@ -107,6 +114,9 @@ func TestSpamReportPreIntentCancellationWins(t *testing.T) {
 		run(SubmitReport, CleanupPending)
 		if err = s.FinishReportMove(ctx, *row.Work, "done"); err != nil {
 			t.Fatal(err)
+		}
+		if run(ReadReport, nil).CancellationPending {
+			t.Fatal("completed withdrawal still pending")
 		}
 		if i == 5 {
 			run(SubmitReport, ReactivationLimit)
@@ -240,9 +250,8 @@ func TestSpamReportComplaintPrincipal(t *testing.T) {
 	}
 }
 
-func TestSpamReportDispatcher(t *testing.T) {
-	ctx := t.Context()
-	s, makeReq := reportFixture(t)
+func complaintFixture(t *testing.T, s *Store) (int64, Complaint) {
+	t.Helper()
 	dir := filepath.Join(s.baseDir, "complaints")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -253,6 +262,13 @@ func TestSpamReportDispatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := Complaint{Delivery: strings.Repeat("a", 48), Recipient: "private@example.org", Alias: strings.Repeat("b", 32)}
+	return now, input
+}
+
+func TestSpamReportDispatcher(t *testing.T) {
+	ctx := t.Context()
+	s, makeReq := reportFixture(t)
+	now, input := complaintFixture(t, s)
 	for i := range 12 {
 		r := makeReq(i + 1)
 		got, err := s.Report(ctx, r, SubmitReport)
@@ -267,7 +283,7 @@ func TestSpamReportDispatcher(t *testing.T) {
 		}
 		c.Ciphertext = ciphertext
 		c.Actor = "another"
-		if _, err = c.open(s.baseDir); err == nil {
+		if _, outcome := c.open(s.baseDir); outcome != ComplaintPermanent {
 			t.Fatal("capsule opened with wrong actor")
 		}
 		if _, err = s.db.Exec("UPDATE spam_report_intents SET krotri_state='in_flight',krotri_input_ciphertext=?,krotri_created_at=?,krotri_next_attempt_at=0,krotri_dest_cell=? WHERE intent_id=?", ciphertext, now, dest, c.Intent); err != nil {
@@ -285,22 +301,22 @@ func TestSpamReportDispatcher(t *testing.T) {
 		t.Fatal("dual leader exceeded capacity", err)
 	}
 	for _, c := range claims {
-		if err = s.finishComplaint(ctx, c, false); err != nil {
+		if err = s.finishComplaint(ctx, c, ComplaintTransient); err != nil {
 			t.Fatal(err)
 		}
-		if err = s.finishComplaint(ctx, c, true); err != nil {
+		if err = s.finishComplaint(ctx, c, ComplaintSuccess); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err = s.db.Exec("UPDATE spam_report_intents SET krotri_next_attempt_at=0"); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.DispatchComplaints(ctx, s.baseDir, func(ctx context.Context, dest string, c Complaint) error {
+	if err = s.DispatchComplaints(ctx, s.baseDir, func(ctx context.Context, dest string, c Complaint) ComplaintOutcome {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 40*time.Second || c != input {
 			t.Error("dispatch input/deadline")
 		}
-		return errors.New("temporary")
+		return ComplaintTransient
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -320,10 +336,10 @@ func TestSpamReportDispatcher(t *testing.T) {
 	if next, err := s.claimComplaints(ctx, true); err != nil || len(next) != 0 {
 		t.Fatal("second probe", err)
 	}
-	if err = s.finishComplaint(ctx, probes[0], true); err != nil {
+	if err = s.finishComplaint(ctx, probes[0], ComplaintSuccess); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.finishComplaint(ctx, probes[1], false); err != nil {
+	if err = s.finishComplaint(ctx, probes[1], ComplaintTransient); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.db.Exec("UPDATE spam_report_intents SET krotri_created_at=0"); err != nil {
@@ -432,5 +448,182 @@ func TestSpamReportSenderLimitRollsBack(t *testing.T) {
 	}
 	if list, err = s.JunkSenders(ctx, r.Actor); err != nil || len(list) != 500 {
 		t.Fatal(len(list), err)
+	}
+}
+
+func TestSpamReportPermanentComplaints(t *testing.T) {
+	ctx := t.Context()
+	s, makeReq := reportFixture(t)
+	now, input := complaintFixture(t, s)
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	var calls atomic.Int32
+	dispatch := func(result ComplaintOutcome) {
+		t.Helper()
+		if err := s.DispatchComplaints(ctx, s.baseDir, func(_ context.Context, dest string, c Complaint) ComplaintOutcome {
+			if dest != "a" || c != input {
+				t.Error("wrong complaint")
+			}
+			calls.Add(1)
+			return result
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 11 {
+		r := makeReq(i + 1)
+		row, err := s.Report(ctx, r, SubmitReport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := complaintClaim{Cell: r.Cell, Actor: r.Actor, Nonce: r.Nonce, Intent: row.Work.Intent, Dest: "a", Created: now}
+		enc, err := c.seal(s.baseDir, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch i {
+		case 0, 1, 2:
+			enc = "corrupt-" + input.Recipient
+		case 3:
+			enc, err = c.seal(s.baseDir, Complaint{})
+		case 4:
+			c.Dest = "b"
+			enc, err = c.seal(s.baseDir, input)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.db.Exec(`UPDATE spam_report_intents SET krotri_state='in_flight',krotri_input_ciphertext=?,krotri_created_at=?,krotri_next_attempt_at=0,krotri_dest_cell='a' WHERE intent_id=?`, enc, now, c.Intent); err != nil {
+			t.Fatal(err)
+		}
+		want := "expired_undelivered"
+		if i == 10 {
+			dispatch(ComplaintSuccess)
+			want = "done"
+		} else {
+			dispatch(ComplaintPermanent)
+		}
+		var terminal bool
+		if err = s.db.QueryRow(`SELECT krotri_state=? AND krotri_input_ciphertext IS NULL AND krotri_claim_token IS NULL AND krotri_lease_until IS NULL AND krotri_attempts=0 AND NOT EXISTS(SELECT 1 FROM krotri_inflight_leases) AND EXISTS(SELECT 1 FROM krotri_dest_circuits WHERE dest_cell='a' AND consecutive_failures=0 AND open_until=0) FROM spam_report_intents WHERE intent_id=?`, want, c.Intent).Scan(&terminal); err != nil || !terminal {
+			t.Fatal(i, terminal, err)
+		}
+	}
+	dispatch(ComplaintSuccess)
+	if calls.Load() != 6 {
+		t.Fatal("corrupt input sent or terminal row retried", calls.Load())
+	}
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 10 {
+		t.Fatal("expected ten alerts", len(lines))
+	}
+	for _, line := range lines {
+		var log map[string]any
+		if json.Unmarshal([]byte(line), &log) != nil || log["level"] != "ERROR" || log["msg"] != "cell complaint permanently undeliverable" || len(log) != 3 {
+			t.Fatal("expected fixed, metadata-free error")
+		}
+	}
+}
+
+func TestSpamReportComplaintProbeFencing(t *testing.T) {
+	ctx := t.Context()
+	s, makeReq := reportFixture(t)
+	now, input := complaintFixture(t, s)
+	r := makeReq(1)
+	row, err := s.Report(ctx, r, SubmitReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := complaintClaim{Cell: r.Cell, Actor: r.Actor, Nonce: r.Nonce, Intent: row.Work.Intent, Dest: "a", Created: now}
+	enc, err := claim.seal(s.baseDir, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`UPDATE spam_report_intents SET krotri_state='in_flight',krotri_input_ciphertext=?,krotri_created_at=?,krotri_next_attempt_at=0,krotri_dest_cell='a'`, enc, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`INSERT INTO krotri_dest_circuits(dest_cell,consecutive_failures) VALUES('a',5)`); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DispatchComplaints(ctx, t.TempDir(), func(context.Context, string, Complaint) ComplaintOutcome {
+		t.Error("missing epoch key sent to peer")
+		return ComplaintSuccess
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var ready bool
+	if err = s.db.QueryRow(`SELECT consecutive_failures=5 AND open_until=0 AND half_open_probe_token IS NULL AND half_open_probe_until IS NULL FROM krotri_dest_circuits`).Scan(&ready); err != nil || !ready {
+		t.Fatal("local outage changed circuit", err)
+	}
+	if _, err = s.db.Exec("UPDATE spam_report_intents SET krotri_next_attempt_at=0"); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := s.claimComplaints(ctx, true)
+	if err != nil || len(claims) != 1 {
+		t.Fatal("probe not released", err)
+	}
+	stale := claims[0]
+	stale.Token = "stale"
+	if err = s.finishComplaint(ctx, stale, ComplaintPermanent); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.db.QueryRow(`SELECT krotri_claim_token=? AND krotri_input_ciphertext=? AND krotri_attempts=1 FROM spam_report_intents`, claims[0].Token, enc).Scan(&ready); err != nil || !ready {
+		t.Fatal("stale claim consumed input", err)
+	}
+	if err = s.finishComplaint(ctx, claims[0], ComplaintPermanent); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.db.QueryRow(`SELECT consecutive_failures=5 AND open_until=0 AND half_open_probe_token IS NULL AND half_open_probe_until IS NULL FROM krotri_dest_circuits`).Scan(&ready); err != nil || !ready {
+		t.Fatal("permanent rejection changed circuit", err)
+	}
+}
+
+func TestSpamReportMovesYieldToHealthyMailbox(t *testing.T) {
+	ctx := t.Context()
+	s, _ := reportFixture(t)
+	for i := range 108 {
+		key := fmt.Sprintf("%03d", i)
+		box := "broken"
+		if i >= 105 {
+			box = "healthy"
+		}
+		var err error
+		switch i % 3 {
+		case 0, 1:
+			status, move, undo := "active", "pending", "none"
+			if i%3 == 1 {
+				status, move, undo = "canceled", "canceled", "pending"
+			}
+			_, err = s.db.Exec(`INSERT INTO spam_report_intents(cell_id,actor_account_id,nonce,mailbox_id,message_id,receipt_owner_account_id,intent_id,intent_generation,last_active_generation,intent_status,move_state,undo_move_state,junk_state) VALUES('a','actor',?,?,1,'owner',?,2,1,?,?,?,'skipped')`, key, box, key, status, move, undo)
+		default:
+			_, err = s.db.Exec(`INSERT INTO spam_report_cancel_fences(cell_id,actor_account_id,nonce,mailbox_id,message_id,receipt_owner_account_id,fenced_generation,canceled_at,expires_at,undo_move_state) VALUES('a','actor',?,?,1,'owner',1,0,1,'pending')`, key, box)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []int{100, 8, 0} {
+		moves, err := s.PendingReportMoves(ctx)
+		if err != nil || len(moves) != want {
+			t.Fatalf("got %d, want %d: %v", len(moves), want, err)
+		}
+		for _, m := range moves {
+			if m.Mailbox == "broken" {
+				err = s.DeferReportMove(ctx, m)
+			} else {
+				if want != 8 {
+					t.Fatal("healthy rows should be behind first batch")
+				}
+				err = s.FinishReportMove(ctx, m, "done")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var completed int
+	if err := s.db.QueryRow(`SELECT (SELECT count(*) FROM spam_report_intents WHERE move_state='done' OR undo_move_state='done')+(SELECT count(*) FROM spam_report_cancel_fences WHERE undo_move_state='done')`).Scan(&completed); err != nil || completed != 3 {
+		t.Fatal(completed, err)
 	}
 }

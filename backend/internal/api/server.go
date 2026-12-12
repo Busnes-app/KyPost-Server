@@ -314,7 +314,7 @@ type Server struct {
 	// rooted at the same state directory.
 	classifier    *classifier.HTTPClient
 	globalStore   *state.Store
-	sendComplaint func(context.Context, string, state.Complaint) error
+	sendComplaint state.ComplaintSender
 	// sesVerifier enables SNS intake only; feedback policy uses globalStore.
 	sesVerifier *sesfeedback.Verifier
 	// shared is globalStore when this server is a PostgreSQL replica (UseSharedState): the

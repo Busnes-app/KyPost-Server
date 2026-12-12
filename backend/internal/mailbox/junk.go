@@ -106,15 +106,25 @@ func (s *Store) ApplyJunk(ctx context.Context, j JunkChange) (string, error) {
 	return "done", tx.Commit()
 }
 
-// MoveSharedJunk is the move-only route for batch or unstamped mail.
-// The member's per-copy read grant is checked inside the folder write.
-func (s *Store) MoveSharedJunk(ctx context.Context, member, folder string, id int64, undo bool) error {
-	if member == "" || undo && folder != "Junk" {
+// SharedJunkRevision binds a selected source folder to a change watermark.
+// No user-provided folder name needs to be retained in the work queue.
+func (s *Store) SharedJunkRevision(ctx context.Context, member, folder string, id int64) (int64, error) {
+	var rev int64
+	err := s.db.QueryRowContext(ctx, `SELECT (SELECT coalesce(max(revision),0) FROM changes)
+ FROM messages m JOIN shared_reads r ON r.message_id=m.id
+ WHERE m.id=? AND m.folder=? AND m.raw IS NOT NULL AND r.member=?`, id, folder, member).Scan(&rev)
+	return rev, err
+}
+
+// MoveSharedJunk consumes a committed authorization. A removal after the
+// snapshot includes this move's own commit, even if the mail moved back.
+func (s *Store) MoveSharedJunk(ctx context.Context, member, reference string, id, revision int64, undo bool) error {
+	if member == "" || reference != s.referenceGeneration {
 		return ErrNotFound
 	}
 	target := "Junk"
 	if undo {
 		target = "INBOX"
 	}
-	return s.relocate(ctx, folder, id, target, member)
+	return s.relocate(ctx, "", id, target, member, revision)
 }

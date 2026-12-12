@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -223,12 +224,29 @@ func (s *Server) applyReportMove(ctx context.Context, m state.ReportMove) (strin
 	if err != nil {
 		return "", err
 	}
+	if m.SharedToken != "" {
+		err = st.MoveSharedJunk(ctx, m.Actor, m.Reference, m.Message, m.Generation, m.Undo)
+		st.Close()
+		return "done", s.finishSharedJunk(ctx, m, err)
+	}
 	result, err := st.ApplyJunk(ctx, mailbox.JunkChange{Message: m.Message, Actor: m.Actor, Nonce: m.Nonce, Intent: m.Intent, Generation: m.Generation, LastActive: m.LastActive, Undo: m.Undo, MoveFolder: m.Folder})
 	st.Close()
 	if err != nil {
 		return "", err
 	}
 	return result, s.globalStore.FinishReportMove(ctx, m, result)
+}
+
+// A stale selection, missing copy grant or active link is terminal.
+// Never replay it later against a different folder state.
+func (s *Server) finishSharedJunk(ctx context.Context, m state.ReportMove, moveErr error) error {
+	if moveErr != nil && !errors.Is(moveErr, mailbox.ErrNotFound) {
+		return moveErr
+	}
+	if err := tenancy.FinishSharedJunk(ctx, s.tenancy, m, false); err != nil {
+		return err
+	}
+	return moveErr
 }
 
 func (s *Server) handleJunkSenders(w http.ResponseWriter, r *http.Request) {
@@ -274,12 +292,27 @@ func (s *Server) StartReportSweeper(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		moves, err := s.globalStore.PendingReportMoves(ctx)
+		if s.multiTenant() {
+			shared, e := tenancy.PendingSharedJunk(ctx, s.tenancy)
+			moves = append(moves, shared...)
+			err = errors.Join(err, e)
+		}
 		for _, m := range moves {
 			if ctx.Err() != nil {
 				return
 			}
 			_, moveErr := s.applyReportMove(ctx, m)
-			err = errors.Join(err, moveErr)
+			if moveErr != nil {
+				if m.SharedToken != "" {
+					if errors.Is(moveErr, mailbox.ErrNotFound) {
+						continue
+					}
+					err = errors.Join(err, tenancy.FinishSharedJunk(ctx, s.tenancy, m, true))
+				} else {
+					err = errors.Join(err, s.globalStore.DeferReportMove(ctx, m))
+				}
+				err = errors.Join(err, moveErr)
+			}
 		}
 		err = errors.Join(err, s.globalStore.PruneReportFences(ctx))
 		if s.sendComplaint != nil || config.HostedBuild {
@@ -296,7 +329,7 @@ func (s *Server) StartReportSweeper(ctx context.Context) {
 	}
 }
 
-func (s *Server) SetComplaintSender(send func(context.Context, string, state.Complaint) error) {
+func (s *Server) SetComplaintSender(send state.ComplaintSender) {
 	s.sendComplaint = send
 }
 
@@ -306,22 +339,27 @@ func (s *Server) withSharedJunk(owner http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ac, _ := authFromContext(r)
 		box := r.Header.Get(mailboxHeader)
-		a, ok := s.sharedMailboxAssignment(r, ac, box)
+		a, ok := s.sharedMailboxCandidate(r, ac, box)
 		if !ok {
 			owner(w, r)
 			return
 		}
 		ctx := r.Context()
-		allowed, err := tenancy.HasReportGrant(ctx, s.tenancy, box, ac.UserID)
+		if refuseOtherSession(w, r, ac) || s.refuseUntilEncryptionSetup(w, r, ac) {
+			return
+		}
+		members, err := tenancy.MailboxMembers(ctx, s.tenancy, box)
 		if err != nil {
 			writeUnavailable(w)
 			return
 		}
-		if !allowed {
-			owner(w, r)
+		granted, err := tenancy.HasReportGrant(ctx, s.tenancy, box, ac.UserID)
+		if err != nil {
+			writeUnavailable(w)
 			return
 		}
-		if refuseOtherSession(w, r, ac) || s.refuseUntilEncryptionSetup(w, r, ac) {
+		if !granted || !slices.Contains(members, ac.UserID) {
+			reportError(w, state.ReportDenied)
 			return
 		}
 		var req struct {
@@ -344,18 +382,49 @@ func (s *Server) withSharedJunk(owner http.HandlerFunc) http.HandlerFunc {
 			writeUnavailable(w)
 			return
 		}
-		defer st.Close()
 		client, err := mailbox.NewClient(st, a.Address)
 		if err != nil {
+			st.Close()
 			writeUnavailable(w)
 			return
 		}
 		failed := []map[string]string{}
+		fail := func(ref string) {
+			failed = append(failed, map[string]string{"messageId": ref, "error": "message unavailable"})
+		}
+		var moves []state.ReportMove
+		var refs []string
 		for _, ref := range req.MessageIDs {
 			raw, err := imapadapter.ResolveMessageReference(client, ref)
 			id, parseErr := strconv.ParseInt(raw, 10, 64)
-			if err != nil || parseErr != nil || st.MoveSharedJunk(ctx, ac.UserID, cmp.Or(req.Folder, "INBOX"), id, undo) != nil {
-				failed = append(failed, map[string]string{"messageId": ref, "error": "message unavailable"})
+			if err != nil || parseErr != nil {
+				fail(ref)
+				continue
+			}
+			revision, err := st.SharedJunkRevision(ctx, ac.UserID, cmp.Or(req.Folder, "INBOX"), id)
+			if err != nil {
+				fail(ref)
+				continue
+			}
+			refs = append(refs, ref)
+			moves = append(moves, state.ReportMove{ReportKey: state.ReportKey{Message: id}, Reference: st.MessageReferenceGeneration(), Generation: revision, Undo: undo})
+		}
+		// The store handle holds no transaction between calls. Reuse it
+		// across the batch, then close it before completing any work.
+		k := state.ReportKey{Actor: ac.UserID, Owner: a.UserID(), Mailbox: box}
+		if err = tenancy.AuthorizeSharedJunk(ctx, s.tenancy, k, moves); err != nil {
+			st.Close()
+			reportError(w, err)
+			return
+		}
+		results := make([]error, len(moves))
+		for i, m := range moves {
+			results[i] = st.MoveSharedJunk(ctx, m.Actor, m.Reference, m.Message, m.Generation, m.Undo)
+		}
+		st.Close()
+		for i, m := range moves {
+			if err = s.finishSharedJunk(ctx, m, results[i]); err != nil {
+				fail(refs[i])
 			}
 		}
 		writeJSON(w, 200, map[string]any{"ok": len(failed) == 0, "action": req.Action, "processed": len(req.MessageIDs) - len(failed), "failed": failed})

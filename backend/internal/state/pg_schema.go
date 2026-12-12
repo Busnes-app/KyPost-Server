@@ -113,7 +113,10 @@ CREATE TABLE IF NOT EXISTS import_jobs (
 CREATE TABLE IF NOT EXISTS replica_instances (
  instance_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL, volume_id TEXT NOT NULL, role TEXT NOT NULL,
  started_at BIGINT NOT NULL);
-` + pgExternalCellSchema + directFeedbackSchema + reportsSchema
+` + pgExternalCellSchema + directFeedbackSchema + reportsSchema + `
+ALTER TABLE spam_report_intents ADD COLUMN IF NOT EXISTS move_next_attempt_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE spam_report_cancel_fences ADD COLUMN IF NOT EXISTS move_next_attempt_at BIGINT NOT NULL DEFAULT 0;
+`
 
 // Kind is the catalog kind of a state.db.
 const Kind = "state"
