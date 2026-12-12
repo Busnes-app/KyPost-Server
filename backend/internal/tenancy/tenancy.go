@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -313,7 +314,11 @@ func Check(ctx context.Context, st *state.Store, stateDir, mode, staffOrg string
 				return fmt.Errorf("tenancy check: %w", err)
 			}
 			_ = db.Close()
-			return st.RecordTenancy(mode, staffOrg)
+			if err := st.RecordTenancy(mode, staffOrg); err != nil {
+				return err
+			}
+			_, err = st.EnsureHostedCardDAVCeilingEpoch(ctx, time.Now())
+			return err
 		case recMode != config.TenancyMulti || !config.ValidOrgID(recStaff):
 			return ErrDamaged
 		case recStaff != staffOrg:
@@ -323,7 +328,11 @@ func Check(ctx context.Context, st *state.Store, stateDir, mode, staffOrg string
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrDamaged, err)
 		}
-		return db.Close()
+		if err := db.Close(); err != nil {
+			return err
+		}
+		_, err = st.EnsureHostedCardDAVCeilingEpoch(ctx, time.Now())
+		return err
 	})
 }
 

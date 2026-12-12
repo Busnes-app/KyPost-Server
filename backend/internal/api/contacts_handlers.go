@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -454,36 +456,89 @@ type davPasswordFile struct {
 	ExpiresAt string `json:"expiresAt,omitempty"`
 }
 
+func (s *Server) currentDAVTime() time.Time {
+	if s.davNow != nil {
+		return s.davNow().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Server) stateStore() *state.Store {
+	if s.shared != nil {
+		return s.shared
+	}
+	return s.globalStore
+}
+
+func (s *Server) ensureHostedCardDAVCeilingEpoch(ctx context.Context) {
+	st := s.stateStore()
+	if st == nil {
+		return
+	}
+	if _, err := st.EnsureHostedCardDAVCeilingEpoch(ctx, s.currentDAVTime()); err != nil && s.logger != nil {
+		s.logger.Error("failed to persist hosted CardDAV ceiling epoch", "error", err.Error())
+	}
+}
+
 // hostedDAVPasswordExpiry computes the effective absolute expiry for f in
 // hosted multi-tenant mode. Existing files without expiresAt receive
-// createdAt+90d (or now+90d if already older) so they are never silently
-// invalidated on upgrade.
-func hostedDAVPasswordExpiry(f davPasswordFile, now time.Time) (exp time.Time, needsBackfill, ok bool) {
+// createdAt+90d when that falls between migrationEpoch and migrationEpoch+90d,
+// or migrationEpoch+90d otherwise, anchoring legacy grace periods to upgrade
+// time rather than first request time.
+func hostedDAVPasswordExpiry(f davPasswordFile, migrationEpoch time.Time) (exp time.Time, needsBackfill, ok bool) {
 	if raw := strings.TrimSpace(f.ExpiresAt); raw != "" {
 		t, err := time.Parse(time.RFC3339, raw)
 		return t.UTC(), false, err == nil
 	}
+	if migrationEpoch.IsZero() {
+		return time.Time{}, false, false
+	}
+	epoch := migrationEpoch.UTC().Truncate(time.Second)
+	grace := epoch.Add(hostedCardDAVMaxLifetime)
 	if created, err := time.Parse(time.RFC3339, strings.TrimSpace(f.CreatedAt)); err == nil {
-		if cand := created.UTC().Add(hostedCardDAVMaxLifetime); cand.After(now) {
+		cand := created.UTC().Add(hostedCardDAVMaxLifetime)
+		if cand.After(epoch) && cand.Before(grace) {
 			return cand, true, true
 		}
 	}
-	return now.UTC().Add(hostedCardDAVMaxLifetime), true, true
+	return grace, true, true
 }
 
 // ensureHostedDAVPasswordExpiry persists the backfilled expiresAt on a legacy
-// hosted carddav-auth.json when absent, preserving any concurrent write or delete.
-func (s *Server) ensureHostedDAVPasswordExpiry(userID string, f davPasswordFile, now time.Time) (davPasswordFile, time.Time, bool, error) {
-	exp, needsBackfill, ok := hostedDAVPasswordExpiry(f, now)
-	if !needsBackfill {
+// hosted carddav-auth.json when absent, anchored to the persisted upgrade epoch,
+// preserving any concurrent write or delete.
+func (s *Server) ensureHostedDAVPasswordExpiry(ctx context.Context, userID string, f davPasswordFile, now time.Time) (davPasswordFile, time.Time, bool, error) {
+	if strings.TrimSpace(f.ExpiresAt) != "" {
+		exp, _, ok := hostedDAVPasswordExpiry(f, time.Time{})
+		return f, exp, ok, nil
+	}
+	st := s.stateStore()
+	if st == nil {
+		return f, time.Time{}, false, errors.New("hosted CardDAV ceiling epoch store unavailable")
+	}
+	epoch, okEpoch, err := st.HostedCardDAVCeilingEpoch(ctx)
+	if err != nil {
+		return f, time.Time{}, false, err
+	}
+	if !okEpoch {
+		return f, time.Time{}, false, errors.New("hosted CardDAV ceiling epoch not initialized")
+	}
+	exp, needsBackfill, ok := hostedDAVPasswordExpiry(f, epoch)
+	if !ok || !needsBackfill {
 		return f, exp, ok, nil
 	}
 	updated := f
+	updated.ExpiresAt = exp.UTC().Format(time.RFC3339)
+	changed := false
 	doc := vol.OpenDocument(s.userCardDAVAuthPath(userID))
-	err := doc.Update(func() error {
+	err = doc.Update(func() error {
 		cur, exists, err := readDAVDocument(doc)
-		if err != nil || !exists || cur.Hash != f.Hash {
+		if err != nil {
 			return err
+		}
+		if !exists || cur.Hash != f.Hash {
+			changed = true
+			return nil
 		}
 		if strings.TrimSpace(cur.ExpiresAt) != "" {
 			updated = cur
@@ -501,9 +556,15 @@ func (s *Server) ensureHostedDAVPasswordExpiry(userID string, f davPasswordFile,
 		return nil
 	})
 	if err != nil {
+		if !now.Before(exp) {
+			return updated, exp, true, nil
+		}
 		return f, time.Time{}, false, err
 	}
-	exp, _, ok = hostedDAVPasswordExpiry(updated, now)
+	if changed {
+		return f, time.Time{}, false, nil
+	}
+	exp, _, ok = hostedDAVPasswordExpiry(updated, epoch)
 	return updated, exp, ok, nil
 }
 
@@ -559,10 +620,10 @@ func (s *Server) handleContactsDAVPassword(w http.ResponseWriter, r *http.Reques
 		resp := map[string]any{"configured": exists}
 		if exists {
 			if s.multiTenant() {
-				now := time.Now().UTC()
+				now := s.currentDAVTime()
 				var exp time.Time
 				var okExp bool
-				f, exp, okExp, err = s.ensureHostedDAVPasswordExpiry(ac.UserID, f, now)
+				f, exp, okExp, err = s.ensureHostedDAVPasswordExpiry(r.Context(), ac.UserID, f, now)
 				if err != nil {
 					http.Error(w, "failed to read carddav password state", documentStatus(err, http.StatusInternalServerError))
 					return

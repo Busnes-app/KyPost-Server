@@ -811,8 +811,139 @@ func TestHostedCardDAVPasswordCeilingAndBackfill(t *testing.T) {
 		t.Fatalf("GET /api/contacts/dav-password for expired password missing expired=true: %s", wExp.Body)
 	}
 
-	// 4) Single-tenant CardDAV password aged 120d omits expiresAt/expired and stays accepted.
+	// 4) Dormant legacy password created 120d before migration, first accessed >90d after migration:
+	// must be rejected on /dav/ and reported expired=true on GET without extending expiresAt.
+	migrationTime := now.Truncate(time.Second)
+	afterGrace := migrationTime.Add(91 * 24 * time.Hour)
+	srv.davNow = func() time.Time { return afterGrace }
+	if err := srv.writeDAVPassword(u.ID, davPasswordFile{
+		Hash:      hash,
+		CreatedAt: migrationTime.Add(-120 * 24 * time.Hour).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("write dormant 120d dav: %v", err)
+	}
+	srv.davCredentials.invalidateUser(u.Username)
+	davDormant := httptest.NewRequest("PROPFIND", "/dav/"+u.Username+"/contacts/", nil)
+	davDormant.SetBasicAuth(u.Username, rawPass)
+	davDormantW := httptest.NewRecorder()
+	srv.routes().ServeHTTP(davDormantW, davDormant)
+	if davDormantW.Code != http.StatusUnauthorized {
+		t.Fatalf("dormant 120d legacy CardDAV password accessed 91d after migration: got %d, want 401", davDormantW.Code)
+	}
+	pfDormant, existsDormant, err := srv.readDAVPassword(u.ID)
+	if err != nil || !existsDormant {
+		t.Fatalf("readDAVPassword dormant: exists=%v err=%v", existsDormant, err)
+	}
+	if pfDormant.ExpiresAt != "" {
+		expDormant, err := time.Parse(time.RFC3339, pfDormant.ExpiresAt)
+		if err != nil || expDormant.After(migrationTime.Add(90*24*time.Hour+time.Minute)) {
+			t.Fatalf("dormant legacy CardDAV password extended expiresAt to %q (migration=%v)", pfDormant.ExpiresAt, migrationTime)
+		}
+	}
+	reqDormant := httptest.NewRequest(http.MethodGet, "/api/contacts/dav-password", nil)
+	reqDormant.AddCookie(cookie)
+	wDormant := httptest.NewRecorder()
+	srv.routes().ServeHTTP(wDormant, reqDormant)
+	if wDormant.Code != http.StatusOK {
+		t.Fatalf("GET /api/contacts/dav-password for dormant expired password: %d %s", wDormant.Code, wDormant.Body)
+	}
+	var gotDormant struct {
+		Configured bool   `json:"configured"`
+		ExpiresAt  string `json:"expiresAt"`
+		Expired    bool   `json:"expired"`
+	}
+	if err := json.Unmarshal(wDormant.Body.Bytes(), &gotDormant); err != nil {
+		t.Fatalf("decode dormant dav status: %v", err)
+	}
+	if !gotDormant.Configured || !gotDormant.Expired || gotDormant.ExpiresAt == "" {
+		t.Fatalf("GET dormant expired CardDAV status = %+v, want configured+expired+expiresAt", gotDormant)
+	}
+	expDormantUI, err := time.Parse(time.RFC3339, gotDormant.ExpiresAt)
+	if err != nil || expDormantUI.After(migrationTime.Add(90*24*time.Hour+time.Minute)) {
+		t.Fatalf("GET dormant expired CardDAV expiresAt = %q, want anchored to migration+90d (~%v)", gotDormant.ExpiresAt, migrationTime.Add(90*24*time.Hour))
+	}
+
+	// 5) Dormant legacy password created 30d before migration, first accessed 61d after migration
+	// (past createdAt+90d = migration+60d): must be rejected without extending expiry.
+	after61d := migrationTime.Add(61 * 24 * time.Hour)
+	srv.davNow = func() time.Time { return after61d }
+	if err := srv.writeDAVPassword(u.ID, davPasswordFile{
+		Hash:      hash,
+		CreatedAt: migrationTime.Add(-30 * 24 * time.Hour).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("write dormant 30d dav: %v", err)
+	}
+	srv.davCredentials.invalidateUser(u.Username)
+	davDormant30 := httptest.NewRequest("PROPFIND", "/dav/"+u.Username+"/contacts/", nil)
+	davDormant30.SetBasicAuth(u.Username, rawPass)
+	davDormant30W := httptest.NewRecorder()
+	srv.routes().ServeHTTP(davDormant30W, davDormant30)
+	if davDormant30W.Code != http.StatusUnauthorized {
+		t.Fatalf("dormant 30d legacy CardDAV password accessed 61d after migration: got %d, want 401", davDormant30W.Code)
+	}
+	pfDormant30, existsDormant30, err := srv.readDAVPassword(u.ID)
+	if err != nil || !existsDormant30 {
+		t.Fatalf("readDAVPassword dormant 30d: exists=%v err=%v", existsDormant30, err)
+	}
+	if pfDormant30.ExpiresAt != "" {
+		exp30Dormant, err := time.Parse(time.RFC3339, pfDormant30.ExpiresAt)
+		if err != nil || exp30Dormant.After(migrationTime.Add(60*24*time.Hour+time.Minute)) {
+			t.Fatalf("dormant 30d legacy CardDAV extended expiresAt to %q (want <= migration+60d)", pfDormant30.ExpiresAt)
+		}
+	}
+
+	// 6) Legacy password created 120d before migration accessed 10d after migration (within grace):
+	// accepted and backfilled to migration+90d (NOT now+90d = migration+100d), then rejected at 91d
+	// even without clearing the in-memory credential cache.
+	day10 := migrationTime.Add(10 * 24 * time.Hour)
+	srv.davNow = func() time.Time { return day10 }
+	if err := srv.writeDAVPassword(u.ID, davPasswordFile{
+		Hash:      hash,
+		CreatedAt: migrationTime.Add(-120 * 24 * time.Hour).Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("write grace 120d dav: %v", err)
+	}
+	srv.davCredentials.invalidateUser(u.Username)
+	davGrace := httptest.NewRequest("PROPFIND", "/dav/"+u.Username+"/contacts/", nil)
+	davGrace.SetBasicAuth(u.Username, rawPass)
+	davGraceW := httptest.NewRecorder()
+	srv.routes().ServeHTTP(davGraceW, davGrace)
+	if davGraceW.Code == http.StatusUnauthorized {
+		t.Fatalf("120d legacy CardDAV password accessed 10d after migration rejected: %d", davGraceW.Code)
+	}
+	pfGrace, existsGrace, err := srv.readDAVPassword(u.ID)
+	if err != nil || !existsGrace || pfGrace.ExpiresAt == "" {
+		t.Fatalf("120d legacy CardDAV password not backfilled at day 10: exists=%v err=%v pf=%+v", existsGrace, err, pfGrace)
+	}
+	expGrace, err := time.Parse(time.RFC3339, pfGrace.ExpiresAt)
+	if err != nil || expGrace.Sub(migrationTime) < 89*24*time.Hour || expGrace.Sub(migrationTime) > 90*24*time.Hour+time.Minute {
+		t.Fatalf("120d legacy CardDAV accessed at day 10 got expiresAt=%q, want migration+90d (~%v), not now+90d", pfGrace.ExpiresAt, migrationTime.Add(90*24*time.Hour))
+	}
+	srv.davNow = func() time.Time { return afterGrace }
+	davPostGrace := httptest.NewRequest("PROPFIND", "/dav/"+u.Username+"/contacts/", nil)
+	davPostGrace.SetBasicAuth(u.Username, rawPass)
+	davPostGraceW := httptest.NewRecorder()
+	srv.routes().ServeHTTP(davPostGraceW, davPostGrace)
+	if davPostGraceW.Code != http.StatusUnauthorized {
+		t.Fatalf("120d legacy CardDAV password still accepted at day 91 (cached or uncached): got %d, want 401", davPostGraceW.Code)
+	}
+	srv.davNow = time.Now
+
+	// 6b) Persisted migration epoch stays immutable across restarts and is never written in single-tenant mode.
+	ep1, okEp1, err := srv.globalStore.HostedCardDAVCeilingEpoch(context.Background())
+	if err != nil || !okEp1 {
+		t.Fatalf("HostedCardDAVCeilingEpoch: ok=%v err=%v", okEp1, err)
+	}
+	ep2, err := srv.globalStore.EnsureHostedCardDAVCeilingEpoch(context.Background(), migrationTime.Add(50*24*time.Hour))
+	if err != nil || !ep2.Equal(ep1) {
+		t.Fatalf("EnsureHostedCardDAVCeilingEpoch mutated epoch: got %v, want %v (err=%v)", ep2, ep1, err)
+	}
+
+	// 7) Single-tenant CardDAV password aged 120d omits expiresAt/expired and stays accepted.
 	singleSrv := newTestServer(t)
+	if _, okSingleEp, err := singleSrv.globalStore.HostedCardDAVCeilingEpoch(context.Background()); err != nil || okSingleEp {
+		t.Fatalf("single-tenant install unexpectedly persisted CardDAV ceiling epoch: ok=%v err=%v", okSingleEp, err)
+	}
 	su, err := singleSrv.users.Create(context.Background(), "single-dav", "single-dav-password", users.RoleUser)
 	if err != nil {
 		t.Fatal(err)

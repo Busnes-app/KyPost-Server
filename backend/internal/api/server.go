@@ -260,6 +260,7 @@ type Server struct {
 	deliverabilityCooldown   *keyedLimiter
 	dnsResolver              mailmsg.DNSResolver // replaced by tests
 	dkimNow                  func() time.Time    // replaced by tests
+	davNow                   func() time.Time    // replaced by tests
 	captchaVerifier          captcha.Verifier
 	captchaProvider          captcha.Provider
 	captchaSiteKey           string
@@ -580,6 +581,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		deliverabilityCooldown:   newCooldown(10 * time.Second),
 		dnsResolver:              net.DefaultResolver,
 		dkimNow:                  time.Now,
+		davNow:                   time.Now,
 		captchaVerifier:          captchaVerifier,
 		captchaProvider:          captchaProvider,
 		captchaSiteKey:           captchaSiteKey,
@@ -598,6 +600,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		ssoLifecycle:             sso.NewLifecycleStore(configDir),
 	}
 	// CheckEnv refused a bad topic or configuration set at startup; nil keeps feedback off.
+	s.davCredentials.now = s.currentDAVTime
 	s.sesVerifier, _ = config.SESVerifier()
 	s.ssoLifecycle.Purged = s.mailboxPurged
 	if globalStore != nil {

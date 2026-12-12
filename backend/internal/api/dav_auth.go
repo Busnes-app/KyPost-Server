@@ -70,6 +70,14 @@ type davCredentialCache struct {
 	mu         sync.Mutex
 	entries    map[string]davCredentialCacheEntry
 	generation uint64
+	now        func() time.Time
+}
+
+func (c *davCredentialCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func newDAVCredentialCache() davCredentialCache {
@@ -90,7 +98,7 @@ func (c *davCredentialCache) get(username, password string) (AuthContext, fileId
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
-	if !ok || time.Now().After(entry.expiresAt) {
+	if !ok || !c.clock().Before(entry.expiresAt) {
 		delete(c.entries, key)
 		return AuthContext{}, fileIdentity{}, false
 	}
@@ -119,7 +127,7 @@ func (c *davCredentialCache) putWithTTL(gen uint64, file fileIdentity, username,
 	if c.generation != gen {
 		return
 	}
-	c.entries[key] = davCredentialCacheEntry{authContext: ac, expiresAt: time.Now().Add(ttl), file: file}
+	c.entries[key] = davCredentialCacheEntry{authContext: ac, expiresAt: c.clock().Add(ttl), file: file}
 }
 
 // invalidateUser drops every cached credential. There's no way to know which
@@ -287,8 +295,8 @@ func (s *Server) withDAVBasicAuth(next http.Handler) http.Handler {
 		}
 		cacheTTL := davCredentialTTL
 		if s.multiTenant() {
-			now := time.Now().UTC()
-			updated, exp, okExp, berr := s.ensureHostedDAVPasswordExpiry(u.ID, passFile, now)
+			now := s.currentDAVTime()
+			updated, exp, okExp, berr := s.ensureHostedDAVPasswordExpiry(r.Context(), u.ID, passFile, now)
 			if berr != nil {
 				writeKDFBusy(w)
 				return
