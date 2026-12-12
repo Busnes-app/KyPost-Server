@@ -65,6 +65,8 @@ CREATE OR REPLACE TRIGGER body_update AFTER UPDATE OF size ON bodies FOR EACH RO
 CREATE OR REPLACE FUNCTION body_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
  UPDATE usage SET payload_bytes=payload_bytes-OLD.size WHERE id=1; RETURN NULL; END $$;
 CREATE OR REPLACE TRIGGER body_delete AFTER DELETE ON bodies FOR EACH ROW EXECUTE FUNCTION body_delete();
+CREATE OR REPLACE TRIGGER mailbox_stamp AFTER INSERT OR UPDATE OR DELETE ON messages FOR EACH STATEMENT EXECUTE FUNCTION kypost_catalog.touch_store();
+CREATE OR REPLACE TRIGGER import_verdicts_stamp AFTER INSERT OR UPDATE OR DELETE ON import_verdicts FOR EACH STATEMENT EXECUTE FUNCTION kypost_catalog.touch_store();
 ` + outboxFeedbackSchema + junkSchema
 
 // Kind is the catalog kind of a mailbox.db.
