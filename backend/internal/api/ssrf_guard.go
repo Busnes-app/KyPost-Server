@@ -20,16 +20,6 @@ var (
 	outboundDial    = netguard.DialContext
 )
 
-// outboundCardDAVSchemes are the schemes a user-supplied CardDAV server URL
-// may use.
-//
-// https only, and a var for the same single reason outboundIPGuard is one:
-// httptest listeners speak plain http. Production must never widen it. Every
-// request to a CardDAV URL carries the user's password in an HTTP Basic
-// header, and outboundIPGuard already refuses loopback and private space, so
-// an http:// target is necessarily a public host reached in the clear.
-var outboundCardDAVSchemes = []string{"https"}
-
 // validateOutboundURL rejects URLs that are not safe for this server to make
 // requests to on a user's behalf: schemes outside allowedSchemes, and hosts
 // that (as an IP literal or via DNS) resolve to a private/loopback/link-local
@@ -85,22 +75,11 @@ func validateOutboundURLWithSandbox(rawURL string, allowed map[string]struct{}, 
 }
 
 // maxOutboundResponseBytes bounds how much of a response from a user-supplied
-// host this process will read.
-//
-// The CardDAV REPORT path applies its own 16 MiB LimitReader, but go-webdav's
-// discovery PROPFINDs decode straight from resp.Body with none — upstream even
-// carries a TODO noting the response can be quite large — and the walk-up loop
-// repeats discovery per candidate path. XML decoding into a multistatus struct
-// costs several times the wire size in resident memory, so an unbounded
-// response from a host the user configured is a memory-exhaustion primitive
-// against the shared container.
-//
-// Bounding at the transport rather than at each call site is what makes this
-// cover every current and future go-webdav call at once.
+// host this process reads, including during redirects.
 const maxOutboundResponseBytes = 32 << 20
 
 // newSSRFSafeHTTPClient builds an http.Client for outbound requests whose
-// destination host is supplied by a user (e.g. a CardDAV server URL): every
+// destination host is supplied by a user: every
 // dial, including ones made for redirects, goes through netguard.DialContext,
 // and every response body is bounded at maxOutboundResponseBytes.
 func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {

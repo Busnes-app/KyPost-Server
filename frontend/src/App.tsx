@@ -131,7 +131,7 @@ export function App() {
   const onSettings = ["/settings", "/admin"].some((prefix) => location.pathname.startsWith(prefix));
 
   // Navigation hold. A section showing a value the server issues once and
-  // cannot reissue (a generated CardDAV app password) registers a hold; any
+  // cannot reissue (a newly issued agent token) registers a hold; any
   // sidebar link would unmount it and destroy the only copy. The tabbed pages
   // guard their own tab strips, but a link is a route change and never reaches
   // that guard — this is the other half of the same protection.

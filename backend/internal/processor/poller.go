@@ -1137,6 +1137,9 @@ func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []i
 	default:
 		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 	}
+	if p.orgGate != nil {
+		return headersNeeded, headersErr
+	}
 	if cs, err := p.userContactsStore(uc.id); err != nil {
 		p.log.Error("failed to open contacts store; known-sender pre-sort off this tick", "user_id", uc.id, "error", err.Error())
 	} else if uc.knownSenders, err = knownSenders(cs); err != nil {
@@ -1221,7 +1224,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		if phish {
 			p.mirrorPhishKeyword(mailCache, msg)
 		}
-		if harvestEnabled {
+		if p.orgGate == nil && harvestEnabled {
 			p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
 		}
 		p.forwardInvitation(ctx, uc, msg)

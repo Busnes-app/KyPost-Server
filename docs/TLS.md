@@ -65,7 +65,7 @@ that network is what makes such an address meaningful, but it is not a
 substitute for setting this: with it empty, forwarded headers are discarded
 and every caller is keyed as the proxy. Only with it set does the server believe
 `X-Forwarded-Proto`/`-Host`/`-For`, which is what marks the cookie `Secure`
-and keys the login and CardDAV lockouts off the real caller rather than the
+and keys the login lockouts off the real caller rather than the
 proxy. **Name the proxy's address specifically, not a wide range:** any peer
 inside the range you name can forge its own client IP and bypass every rate
 limit and lockout keyed on it. This replaces the old

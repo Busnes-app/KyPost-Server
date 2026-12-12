@@ -17,9 +17,6 @@ import (
 func TestAdminMutationsRequireStepUp(t *testing.T) {
 	srv, admin, member := adminAndMember(t)
 	withAuditLog(t, srv)
-	allowLoopbackOutboundForTest(t)
-	dav := httptest.NewServer(http.NotFoundHandler())
-	defer dav.Close()
 	send := func(method, path string, fields map[string]any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(fields)
 		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
@@ -43,8 +40,6 @@ func TestAdminMutationsRequireStepUp(t *testing.T) {
 		{"POST", u + "/reactivate", nil, 200},
 		{"PUT", u + "/imap-config", map[string]any{"host": "imap.example.test", "username": "m", "password": "imap-pw"}, 200},
 		{"DELETE", u + "/imap-config", nil, 200},
-		{"PUT", u + "/carddav-client", map[string]any{"serverUrl": dav.URL + "/dav/", "username": "m", "password": "dav-pw"}, 200},
-		{"DELETE", u + "/carddav-client", nil, 200},
 		{"PUT", u + "/key-setup", map[string]any{"required": true}, 200},
 		{"PUT", "/api/admin/sso", map[string]any{"enabled": false, "clientId": "stepup"}, 200},
 		{"PUT", "/api/admin/encryption-policy", map[string]any{"key": "optional", "incoming": "off"}, 200},

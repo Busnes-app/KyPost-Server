@@ -129,7 +129,7 @@ password. Leave it blank to prefill nothing.
 
 ### Setting up a user's mailbox for them
 
-**Server → Manage Users → Mailbox** writes a user's IMAP/SMTP (and CardDAV client)
+**Server → Manage Users → Mailbox** writes a user's IMAP/SMTP
 settings directly. Tick **Lock mail settings (user cannot change them)** to stop the user
 editing them; they then see the host and username read-only with a "managed by your
 administrator" notice. Send-As addresses and Mailbox Rules stay with the user.

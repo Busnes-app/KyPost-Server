@@ -1,10 +1,10 @@
 // A hold placed while a value the server issues ONCE, and cannot reissue, is on
-// screen — a generated CardDAV app password, for instance.
+// screen — a newly issued agent token, for instance.
 //
 // The component showing such a value is mounted inside a route. Any navigation
 // unmounts it and destroys the only copy, silently. The tabbed pages guard
 // their own tab strips, but a sidebar link is a route change and bypasses that
-// entirely, which is exactly how a revealed CardDAV password could still be
+// entirely, which is exactly how a newly issued agent token could still be
 // lost in one click.
 //
 // This is a module-level registry rather than context or a router blocker

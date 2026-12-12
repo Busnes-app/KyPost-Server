@@ -89,7 +89,6 @@ Provider-independent management (503 if the ledger is unavailable):
 - `DELETE /api/send/suppressions/{address}` — removes one of the caller's `bounce` entries; a `complaint` entry is 403 (staff only).
 - Any send to a suppressed address is refused whole with 422 `{"error","suppressed":[…]}` and nothing charged; a paused account's sends get 403. Scheduled sends return to Drafts with the same reason.
 - `GET|PUT|DELETE /api/users/{id}/imap-config` (assign a user's IMAP/SMTP credentials; `managed: true` locks the user's own route)
-- `GET|PUT|DELETE /api/users/{id}/carddav-client` (same for the outbound CardDAV client)
 
 Runtime:
 
@@ -240,7 +239,20 @@ Web Key Directory (admin only, plus the public serving path):
 - `POST /api/pgp/wkd/domains/{domain}/verify`
 - `GET /.well-known/openpgpkey/...` (public. Serves verified users' keys — see [docs/WKD_Publishing.md](WKD_Publishing.md).)
 
-Contacts:
+## Hosted contacts
+
+Hosted web members unlock the account keyring before first access. The browser imports the frozen rows, groups and photos, clears old key confirmations, checks the encrypted snapshot locally and submits it against the revision it read. A successful write replaces the original contact rows. Group retirement and photo cleanup follow and retry on later saves. Old backups and previous storage versions can still contain plaintext. Protect them according to the retention policy. Avoid running older writers during rollout.
+
+- `GET /api/contact-book` returns subject, organization, revision and book. A null book may include legacy rows and groups. Existing photos are available through the member-only `GET /api/contacts/{id}/photo` during migration.
+- `PUT /api/contact-book` takes subject, organization, revision and book. Reload after a 409 conflict. The JSON limit is 32 MiB including base64 and up to 100,000 address entries. The browser limits the book to 10,000 contacts. Oversized books require remediation before migration.
+- `POST /api/contact-book/photos` stages one encrypted photo. `GET /api/contact-book/photos/{ref}` reads it. Allow up to 200 MiB of extra organization storage plus envelope overhead during migration. A retry reclaims abandoned uploads before restaging. Failed uploads leave the previous book intact.
+- `POST /api/contact-book/confirm` requests step-up before the browser records a fingerprint confirmation inside the encrypted snapshot.
+
+The index exposes HMAC-SHA-256 tags of trimmed, lowercased addresses under an account-specific key and optional OpenPGP public primary packets. Tags reveal repeated addresses within an account. Public keys can be correlated across accounts. Full certificates, including user IDs, stay encrypted. The visible packets alone cannot encrypt mail to a recipient. The browser uses the confirmed certificate from the decrypted book. Routing and remote key discovery can still expose addresses.
+
+CardDAV is retired in all modes. Remove obsolete device accounts after saving any unsynced changes. Revoke external address-book credentials at their issuer. Hosted books are unavailable to legacy native sync and server-side contact tools. Hosted QR exchange shares the public identity key without a contact card. Compose searches contacts locally and omits organization suggestions. Server-side known-sender sorting and automatic contact-key collection are disabled for hosted books.
+
+## Single-tenant contacts
 
 - `GET|POST /api/contacts`
 - `GET|PUT|DELETE /api/contacts/{id}`
@@ -248,8 +260,6 @@ Contacts:
 - `GET /api/contacts/search`
 - `POST /api/contacts/bulk-delete`
 - `GET /api/contacts/export` and `POST /api/contacts/import`
-- `GET|POST|DELETE /api/contacts/dav-password` (app-specific CardDAV password; `POST` takes step-up: `authSecret`, or a KyIdentity confirmation for an SSO session)
-- `GET|POST|DELETE /api/contacts/carddav-client/config` and `POST /api/contacts/carddav-client/sync` (sync from an external CardDAV server), returns 403 while `managed`
 - `POST|GET|DELETE /api/contacts/{id}/photo`
 - `POST /api/contacts/{id}/self`
 - `POST /api/contacts/{id}/pgp-key/confirm` (`{fingerprint, authSecret}`: marks the contact's pinned key confirmed after the user compared fingerprints — the v4 slot's or the v6 slot's (`pgpKeyV6Verified`), whichever pin it names; step-up as above; 409 when the fingerprint is not a pinned key)
@@ -268,15 +278,12 @@ Contacts:
   Older relays ignore it and may refuse the import; clients must keep that change
   queued and explain the failure, rather than inferring key removal from a400.
 
-Groups:
+Single-tenant groups:
 
 - `GET|POST /api/groups`
 - `PUT|DELETE /api/groups/{id}`
 
-CardDAV server (address book sync for phones and desktop apps. A per-user DAV password authenticates the call.):
 
-- `/.well-known/carddav`
-- `/dav/...`
 
 AI agents (MCP):
 

@@ -46,7 +46,6 @@ var orgAdmitExempt = map[string]string{
 	"currentUser":                      orgExemptAuthN + " (the session's account; it sets AuthContext.OrgID)",
 	"mintSession":                      orgExemptAuthN + " (the session just minted for its account)",
 	"deviceAuthSnapshot":               orgExemptAuthN + " (the paired device's owner; refuses an org-less account in multi mode)",
-	"withDAVBasicAuth":                 orgExemptAuthN + " (the CardDAV password's account; sets OrgID)",
 	"withMCPAuth":                      orgExemptAuthN + " (the agent token's account; sets OrgID)",
 	"handleLogin":                      orgExemptAuthN + " (the password's account)",
 	"handleLoginParams":                "pre-authentication salt lookup by username; it answers an unknown name the same way and reads no store",
@@ -88,13 +87,12 @@ var orgAdmitExempt = map[string]string{
 	"handleHRMailbox": "answers 404 in multi mode before any lookup (K6)",
 	// Administrator routes (tenancy design "PR 4 as built"). Org-bound routes gate their
 	// path or body ID with staffTarget or staffMailboxAdmit; these are the rest.
-	"handleAdminUserCardDAVClient": orgExemptRefused,
-	"handleAdminUserIMAPConfig":    orgExemptRefused,
-	"handleUsersResetPassword":     orgExemptRefused,
-	"handleNativeRecoveryRepair":   "platform route: whole-install native recovery, staff only (K7); it repairs the accounts the restored ledger names",
-	"handleUsersClearMFA":          "u is the record DisableTOTP returns for id, which staffTarget admitted",
-	"handleUsersDeactivate":        "u is the record Deactivate returns for id, which staffTarget admitted",
-	"setNativeMailboxState":        "owner is the account of mailbox id, which staffMailboxAdmit admitted",
+	"handleAdminUserIMAPConfig":  orgExemptRefused,
+	"handleUsersResetPassword":   orgExemptRefused,
+	"handleNativeRecoveryRepair": "platform route: whole-install native recovery, staff only (K7); it repairs the accounts the restored ledger names",
+	"handleUsersClearMFA":        "u is the record DisableTOTP returns for id, which staffTarget admitted",
+	"handleUsersDeactivate":      "u is the record Deactivate returns for id, which staffTarget admitted",
+	"setNativeMailboxState":      "owner is the account of mailbox id, which staffMailboxAdmit admitted",
 }
 
 const (

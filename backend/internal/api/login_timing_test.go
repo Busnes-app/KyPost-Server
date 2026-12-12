@@ -253,65 +253,6 @@ func TestReviewPairingTimingDoesNotRevealTheConfiguredAccount(t *testing.T) {
 	}))
 }
 
-// TestDAVAuthTimingDoesNotRevealUsernames is the same oracle on the CardDAV
-// surface. A wrong password against an account whose app-password file still
-// holds a retired scrypt hash must not be distinguishable from an unknown
-// username.
-func TestDAVAuthTimingDoesNotRevealUsernames(t *testing.T) {
-	withProductionHashCost(t)
-	srv := newTestServer(t)
-
-	modern, err := srv.users.Create(context.Background(), "dav-timing-argon2id", "pw-dav-timing-argon2id-testpassword", users.RoleUser)
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	modernHash, err := users.HashPassword(context.Background(), "app-password-modern")
-	if err != nil {
-		t.Fatalf("HashPassword: %v", err)
-	}
-	if err := srv.writeDAVPassword(modern.ID, davPasswordFile{Hash: modernHash}); err != nil {
-		t.Fatalf("writeDAVPassword: %v", err)
-	}
-
-	legacy, err := srv.users.Create(context.Background(), "dav-timing-legacy", "pw-dav-timing-legacy-testpassword", users.RoleUser)
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if err := srv.writeDAVPassword(legacy.ID, davPasswordFile{Hash: retiredScryptHash}); err != nil {
-		t.Fatalf("writeDAVPassword: %v", err)
-	}
-	older, err := srv.users.Create(context.Background(), "dav-timing-older", "pw-dav-timing-older-testpassword", users.RoleUser)
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if err := srv.writeDAVPassword(older.ID, davPasswordFile{Hash: olderCostArgon2Hash(t, "app-password-older")}); err != nil {
-		t.Fatalf("writeDAVPassword: %v", err)
-	}
-
-	handler := srv.withDAVBasicAuth(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Error("a wrong app password reached the handler")
-	}))
-	wrongPassword := func(username string) func(string) {
-		return func(addr string) {
-			req := httptest.NewRequest("PROPFIND", davPrefix+"/"+username+"/", nil)
-			req.SetBasicAuth(username, "not-the-app-password")
-			req.RemoteAddr = addr
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("%s: status = %d, want 401", username, rec.Code)
-			}
-		}
-	}
-	assertTimingSpread(t, fastestEach(t, []timingCase{
-		{"argon2id app password", wrongPassword(modern.Username)},
-		{"retired app password", wrongPassword(legacy.Username)},
-		{"older-cost app password", wrongPassword(older.Username)},
-		{"unknown username", wrongPassword("no-such-user-anywhere")},
-		{"no app password", wrongPassword("admin")},
-	}))
-}
-
 // TestSettleCredentialTimingStopsWhenTheClientLeaves: the floor must not hold a
 // handler goroutine for a caller that has gone away.
 func TestSettleCredentialTimingStopsWhenTheClientLeaves(t *testing.T) {

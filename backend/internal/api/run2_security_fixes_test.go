@@ -26,60 +26,7 @@ func jsonBody(b []byte) *bytes.Reader {
 	return bytes.NewReader(b)
 }
 
-// Fixes verified here (security-audit run-2, findings.json):
-//   1. CardDAV Basic Auth now pays the same scrypt cost on every failure
-//      path as the login endpoint, closing the timing oracle.
-//   2. CardDAV conditional PUT (If-Match) is now atomic with the write, so
-//      two concurrent PUTs sharing a stale precondition can't both succeed.
-//   3. Native device registration's deviceId uniqueness check is now
-//      atomic with the shared-index write.
-//   4. GET /api/setup no longer discloses the admin username.
-
-// TestDAVAuthEqualizesTimingOnAllFailurePaths verifies withDAVBasicAuth calls
-// the same dummy-scrypt equalization on both failure paths (unknown user,
-// and no CardDAV password configured) that the login endpoint already uses,
-// so a remote timing comparison can't distinguish them from a real
-// wrong-password attempt against a configured account.
-func TestDAVAuthEqualizesTimingOnAllFailurePaths(t *testing.T) {
-	srv := newTestServer(t)
-	all, err := srv.users.List()
-	if err != nil || len(all) == 0 {
-		t.Fatalf("no test user available: %v", err)
-	}
-
-	unknownUserElapsed := timeDAVAuthAttempt(srv, "no-such-user", "whatever")
-	noPasswordConfiguredElapsed := timeDAVAuthAttempt(srv, all[0].Username, "whatever")
-
-	// Both failure paths should now pay a real scrypt verification (via
-	// equalizeLoginTiming), so neither should be a fast, near-zero-cost
-	// rejection. This doesn't assert the two durations are statistically
-	// indistinguishable (too flaky for a unit test), just that both are
-	// genuinely doing scrypt-scale work rather than one being a cheap
-	// short-circuit.
-	const minScryptDuration = 2 * time.Millisecond
-	if unknownUserElapsed < minScryptDuration {
-		t.Fatalf("unknown-user DAV auth returned in %v, want at least %v (equalizeLoginTiming should run)", unknownUserElapsed, minScryptDuration)
-	}
-	if noPasswordConfiguredElapsed < minScryptDuration {
-		t.Fatalf("no-CardDAV-password DAV auth returned in %v, want at least %v (equalizeLoginTiming should run)", noPasswordConfiguredElapsed, minScryptDuration)
-	}
-}
-
-func timeDAVAuthAttempt(srv *Server, username, password string) time.Duration {
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/.well-known/carddav", nil)
-	req.SetBasicAuth(username, password)
-	start := time.Now()
-	srv.withDAVBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})).ServeHTTP(rec, req)
-	return time.Since(start)
-}
-
-// TestCardDAVConditionalPUTRaceRejectsLoser drives the real contacts.Store
-// through the same check-then-write pattern PutAddressObject now uses
-// (UpsertWithPrecondition) and confirms two concurrent writers sharing the
-// same stale If-Match precondition can no longer both succeed — exactly the
-// lost-update race the audit reproduced 20/20 before this fix.
-func TestCardDAVConditionalPUTRaceRejectsLoser(t *testing.T) {
+func TestConditionalContactWriteRaceRejectsLoser(t *testing.T) {
 	store, err := contacts.New(t.TempDir())
 	if err != nil {
 		t.Fatalf("contacts.New: %v", err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/Busnes-app/ky-primitives/password"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -645,4 +646,21 @@ func TestLoginOvertakenByRevocationMintsNoSession(t *testing.T) {
 // a session cookie without going through a login.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
 	return s.mintSession(w, r, Session{UserID: userID})
+}
+
+// staleArgon2Hash mints an Argon2id hash of secret below the current cost, and
+// raises hashParams for this test so it reads as stale: TestMain already runs
+// at the library's minimum, so nothing cheaper can be minted.
+func staleArgon2Hash(t *testing.T, secret string) string {
+	t.Helper()
+	stale := users.HashParams()
+	t.Cleanup(users.SetHashParamsForTest(password.Params{Memory: stale.Memory * 2, Time: stale.Time, Threads: stale.Threads}))
+	h, err := password.HashWith(secret, stale)
+	if err != nil {
+		t.Fatalf("HashWith: %v", err)
+	}
+	if !users.NeedsRehash(h) {
+		t.Fatal("fixture hash does not read as stale")
+	}
+	return h
 }

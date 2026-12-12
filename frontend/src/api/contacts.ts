@@ -1,3 +1,4 @@
+import { privateContacts, withBook, saveRow, findRow, stagePhoto } from "../lib/contactBook";
 import { credentialFields, deriveCredential } from "./auth";
 import { getJSON, postJSON, putJSON, deleteJSON, postFormData } from "./client";
 import { withSSOStepUp } from "./stepup";
@@ -66,6 +67,10 @@ type ContactExtendedFields = {
   pgpKeySource?: string;
   pgpKeyFingerprint?: string;
   pgpKeyVerified?: boolean;
+  pgpKeyV6Verified?: boolean;
+  pgpKeyV6?: string;
+  pgpKeyV6Fingerprint?: string;
+  discoverySuppressed?: boolean;
   discoveryCreated?: boolean;
   ims?: ContactIM[];
   websites?: ContactURL[];
@@ -125,23 +130,37 @@ type ContactsListResponse = {
 };
 
 export async function listContacts(): Promise<Contact[]> {
+  if (privateContacts()) return withBook(rows => rows, false);
   const res = await getJSON<ContactsListResponse>("/api/contacts");
   return res.contacts ?? [];
 }
 
 export function createContact(input: ContactInput): Promise<Contact> {
+  if (privateContacts()) return withBook(rows => saveRow(rows, input));
   return postJSON<Contact>("/api/contacts", input);
 }
 
 export function updateContact(uid: string, input: ContactInput): Promise<Contact> {
+  if (privateContacts()) return withBook(rows => saveRow(rows, input, uid));
   return putJSON<Contact>(`/api/contacts/${encodeURIComponent(uid)}`, input);
 }
 
 export function deleteContact(uid: string): Promise<{ ok: boolean; removed: boolean }> {
+  if (privateContacts()) return withBook(rows => {
+    const row = findRow(rows, uid);
+    rows.splice(rows.indexOf(row), 1);
+    return { ok: true, removed: true };
+  });
   return deleteJSON<{ ok: boolean; removed: boolean }>(`/api/contacts/${encodeURIComponent(uid)}`);
 }
 
 export function setContactAsSelf(uid: string, self: boolean): Promise<Contact> {
+  if (privateContacts()) return withBook(rows => {
+    const row = findRow(rows, uid);
+    if (self) for (const other of rows) other.isSelf = false;
+    row.isSelf = self;
+    return row;
+  });
   return postJSON<Contact>(`/api/contacts/${encodeURIComponent(uid)}/self`, { self });
 }
 
@@ -156,35 +175,23 @@ export type DedupeReport = {
 };
 
 export function dedupeContacts(): Promise<DedupeReport> {
+  if (privateContacts()) return withBook(rows => {
+    // Only collapse identical records. A broader merge can bind a pin to a new address.
+    const seen = new Map<string, string>();
+    const groups: DedupeMerge[] = [];
+    for (const row of [...rows]) {
+      const content = JSON.stringify(row, (k, v) =>
+        ["uid", "createdAt", "updatedAt", "rev"].includes(k) ? undefined : v);
+      const survivor = seen.get(content);
+      if (!survivor) seen.set(content, row.uid);
+      else {
+        groups.push({ survivor, absorbed: [row.uid] });
+        rows.splice(rows.indexOf(row), 1);
+      }
+    }
+    return { mergedCount: groups.length, groups };
+  });
   return postJSON<DedupeReport>("/api/contacts/dedupe", {});
-}
-
-export type DAVPasswordStatus = {
-  configured: boolean;
-  createdAt?: string;
-  expiresAt?: string;
-  expired?: boolean;
-};
-
-export function getDAVPasswordStatus(): Promise<DAVPasswordStatus> {
-  return getJSON<DAVPasswordStatus>("/api/contacts/dav-password");
-}
-
-export type DAVPasswordGenerated = {
-  password: string;
-  createdAt: string;
-};
-
-/**
- * The password outlives the session, so the server re-proves the caller: the
- * account password, or a KyIdentity confirmation for an SSO session.
- */
-export async function generateDAVPassword(confirm: { ssoSession: boolean; accountPassword: string }): Promise<DAVPasswordGenerated> {
-  const body = confirm.ssoSession ? {} : credentialFields(await deriveCredential("", confirm.accountPassword));
-  return withSSOStepUp(
-    (headers) => postJSON<DAVPasswordGenerated>("/api/contacts/dav-password", body, headers),
-    "Create a CardDAV app password with full access to your contacts."
-  );
 }
 
 /**
@@ -197,68 +204,20 @@ export async function confirmContactPGPKey(
   fingerprint: string,
   confirm: { ssoSession: boolean; accountPassword: string }
 ): Promise<Contact> {
+  if (privateContacts()) {
+    await withSSOStepUp(headers => postJSON("/api/contact-book/confirm", {}, headers), "Confirm this contact’s key.");
+    return withBook(rows => {
+      const row = findRow(rows, uid);
+      if (!fingerprint || row.pgpKeyFingerprint !== fingerprint || !row.pgpKey) throw new Error("Contact key changed.");
+      row.pgpKeyVerified = true;
+      return row;
+    });
+  }
   const body = { fingerprint, ...(confirm.ssoSession ? {} : credentialFields(await deriveCredential("", confirm.accountPassword))) };
   return withSSOStepUp(
     (headers) => postJSON<Contact>(`/api/contacts/${encodeURIComponent(uid)}/pgp-key/confirm`, body, headers),
     "Confirm this contact's PGP key, so their signatures read as verified."
   );
-}
-
-export function revokeDAVPassword(): Promise<{ ok: boolean }> {
-  return deleteJSON<{ ok: boolean }>("/api/contacts/dav-password");
-}
-
-export type DiscoveredAddressBook = {
-  path: string;
-  name?: string;
-  contactCount: number;
-};
-
-export type CardDAVClientConfig = {
-  configured: boolean;
-  serverUrl?: string;
-  username?: string;
-  addressBookPath?: string;
-  updatedAt?: string;
-  lastSyncedAt?: string;
-  lastSyncError?: string;
-  lastSyncImported?: number;
-  lastSyncUpdated?: number;
-  discoveredAddressBooks?: DiscoveredAddressBook[];
-  managed?: boolean;
-};
-
-export type CardDAVClientInput = {
-  serverUrl: string;
-  username: string;
-  password: string;
-  addressBookPath?: string;
-};
-
-export function getCardDAVClientConfig(): Promise<CardDAVClientConfig> {
-  return getJSON<CardDAVClientConfig>("/api/contacts/carddav-client/config");
-}
-
-export function saveCardDAVClientConfig(input: CardDAVClientInput): Promise<CardDAVClientConfig> {
-  return postJSON<CardDAVClientConfig>("/api/contacts/carddav-client/config", input);
-}
-
-export function deleteCardDAVClientConfig(): Promise<{ ok: boolean }> {
-  return deleteJSON<{ ok: boolean }>("/api/contacts/carddav-client/config");
-}
-
-export type CardDAVClientSyncResult = {
-  ok: boolean;
-  imported?: number;
-  updated?: number;
-  addressBookPath?: string;
-  syncedAt?: string;
-  error?: string;
-  discoveredAddressBooks?: DiscoveredAddressBook[];
-};
-
-export function syncCardDAVClient(): Promise<CardDAVClientSyncResult> {
-  return postJSON<CardDAVClientSyncResult>("/api/contacts/carddav-client/sync", {});
 }
 
 type BulkDeleteFailure = {
@@ -278,6 +237,12 @@ type BulkDeleteResult = {
 const BULK_DELETE_BATCH = 500;
 
 export async function bulkDeleteContacts(ids: string[]): Promise<BulkDeleteResult> {
+  if (privateContacts()) return withBook(rows => {
+    const remove = new Set(ids);
+    const before = rows.length;
+    for (let i = rows.length - 1; i >= 0; i--) if (remove.has(rows[i].uid)) rows.splice(i, 1);
+    return { ok: true, processed: before - rows.length, failed: [] };
+  });
   const result: BulkDeleteResult = { ok: true, processed: 0, failed: [] };
   for (let i = 0; i < ids.length; i += BULK_DELETE_BATCH) {
     const batch = await postJSON<BulkDeleteResult>("/api/contacts/bulk-delete", {
@@ -305,25 +270,41 @@ type ImportResult = {
 };
 
 export function importContacts(file: File): Promise<ImportResult> {
+  if (privateContacts()) return import("../lib/contactFiles").then(m => m.importBook(file));
   const formData = new FormData();
   formData.append("file", file);
   return postFormData<ImportResult>("/api/contacts/import", formData);
 }
 
 export function contactPhotoUrl(uid: string): string {
+  if (privateContacts()) throw new Error("Encrypted photos must be opened locally.");
   return `/api/contacts/${encodeURIComponent(uid)}/photo`;
 }
 
 export function uploadContactPhoto(uid: string, file: File): Promise<{ photoRef: string; photoUrl: string }> {
+  if (privateContacts()) return withBook(async rows => {
+    const photoRef = await stagePhoto(file);
+    findRow(rows, uid).photoRef = photoRef;
+    return { photoRef, photoUrl: "" };
+  });
   const formData = new FormData();
   formData.append("photo", file);
   return postFormData<{ photoRef: string; photoUrl: string }>(`/api/contacts/${encodeURIComponent(uid)}/photo`, formData);
 }
 
 export function deleteContactPhoto(uid: string): Promise<{ ok: boolean }> {
+  if (privateContacts()) return withBook(rows => {
+    delete findRow(rows, uid).photoRef;
+    return { ok: true };
+  });
   return deleteJSON<{ ok: boolean }>(`/api/contacts/${encodeURIComponent(uid)}/photo`);
 }
 
 export function searchContacts(q: string, limit = 5): Promise<{ contacts: Contact[] }> {
+  if (privateContacts()) return withBook(rows => {
+    const query = q.toLowerCase().trim();
+    return { contacts: rows.filter(c => [c.fn, c.givenName, c.familyName, ...(c.emails ?? []).map(e => e.value)]
+      .some(v => v?.toLowerCase().includes(query))).slice(0, limit) };
+  }, false);
   return getJSON(`/api/contacts/search?q=${encodeURIComponent(q)}&limit=${limit}`);
 }

@@ -116,22 +116,6 @@ export type UserIMAPInput = {
   managed: boolean;
 };
 
-export type UserCardDAVStatus = {
-  configured: boolean;
-  serverUrl?: string;
-  username?: string;
-  addressBookPath?: string;
-  managed?: boolean;
-};
-
-export type UserCardDAVInput = {
-  serverUrl: string;
-  username: string;
-  password: string;
-  addressBookPath: string;
-  managed: boolean;
-};
-
 const userPath = (id: string, tail: string) => `/api/users/${encodeURIComponent(id)}/${tail}`;
 
 export function getUserIMAPConfig(id: string): Promise<UserIMAPStatus> {
@@ -142,13 +126,4 @@ export function putUserIMAPConfig(confirm: AdminConfirm, id: string, input: User
 }
 export function deleteUserIMAPConfig(confirm: AdminConfirm, id: string): Promise<{ ok: boolean }> {
   return confirmedAdmin(confirm, {}, (b, h) => deleteJSON<{ ok: boolean }>(userPath(id, "imap-config"), b, h));
-}
-export function getUserCardDAVClient(id: string): Promise<UserCardDAVStatus> {
-  return getJSON<UserCardDAVStatus>(userPath(id, "carddav-client"));
-}
-export function putUserCardDAVClient(confirm: AdminConfirm, id: string, input: UserCardDAVInput): Promise<UserCardDAVStatus> {
-  return confirmedAdmin(confirm, input, (b, h) => putJSON<UserCardDAVStatus>(userPath(id, "carddav-client"), b, h));
-}
-export function deleteUserCardDAVClient(confirm: AdminConfirm, id: string): Promise<{ ok: boolean }> {
-  return confirmedAdmin(confirm, {}, (b, h) => deleteJSON<{ ok: boolean }>(userPath(id, "carddav-client"), b, h));
 }

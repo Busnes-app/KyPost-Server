@@ -1,3 +1,4 @@
+import { privateContacts, withBook, findRow, localRecipients, localSigners } from "../lib/contactBook";
 import { withSSOStepUp } from "./stepup";
 import { parseKeyringMetadata, type KeyringMetadata } from "../lib/pgpKeyring";
 import { getJSON, postJSON, putJSON, deleteJSON } from "./client";
@@ -91,7 +92,15 @@ export async function deletePGPIdentity(password: string, expectedRevision: numb
 }
 
 /** `sign` lets a v4-only sender keep v4 keys it can sign for. */
-export function checkPGPRecipients(addresses: string[], sign = false): Promise<{ results: PGPRecipientStatus[] }> {
+export async function checkPGPRecipients(addresses: string[], sign = false): Promise<{ results: PGPRecipientStatus[] }> {
+  if (privateContacts()) {
+    const { results, unknown } = await localRecipients(addresses, false);
+    const local = results.map(r => ({ ...r, hasKey: r.usable }));
+    if (!unknown.length) return { results: local };
+    const remote = await postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses: unknown, sign });
+    const allowed = new Set(unknown.map(a => a.trim().toLowerCase()));
+    return { results: [...local, ...remote.results.filter(r => allowed.has(r.address.trim().toLowerCase()))] };
+  }
   return postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses, sign });
 }
 
@@ -124,6 +133,16 @@ export function removeDiscoverySuppression(email: string): Promise<{ ok: boolean
 }
 
 export function suppressContactDiscovery(contactUID: string): Promise<{ uid: string }> {
+  if (privateContacts()) return withBook(rows => {
+    const row = findRow(rows, contactUID);
+    delete row.pgpKey;
+    delete row.pgpKeyV6;
+    delete row.pgpKeyFingerprint;
+    delete row.pgpKeyV6Fingerprint;
+    row.pgpKeyVerified = row.pgpKeyV6Verified = false;
+    row.discoverySuppressed = true;
+    return { uid: contactUID };
+  });
   return postJSON<{ uid: string }>("/api/pgp/discovery/suppress-contact", { contactUID });
 }
 
@@ -372,6 +391,7 @@ export async function exportLegacyPGPKey(
 }
 
 export type PGPMessagePayload = {
+  resolvedSender?: string;
   messageId: string | number;
   mailbox: string;
   encryptedPayload: string;
@@ -396,7 +416,10 @@ export type PGPMessagePayload = {
 /** Fetches one message's ciphertext for local decryption. */
 export function getPGPMessagePayload(mailbox: string, messageId: string | number): Promise<PGPMessagePayload> {
   const params = new URLSearchParams({ mailbox, messageId: String(messageId) });
-  return getJSON<PGPMessagePayload>(`/api/mail/pgp-payload?${params.toString()}`);
+  return getJSON<PGPMessagePayload>(`/api/mail/pgp-payload?${params.toString()}`).then(async payload =>
+    // The server parses the From mailbox. Never let a display-name address
+    // select a different contact. An unavailable book cannot verify a signer.
+    privateContacts() ? { ...payload, signerKeys: await localSigners(payload.resolvedSender ?? "").catch(() => []) } : payload);
 }
 
 export type ResolvedRecipientKey = {
@@ -410,7 +433,15 @@ export type ResolvedRecipientKey = {
 };
 
 /** Resolves recipients to actual public keys, running the server's discovery ladder. */
-export function resolveRecipientKeys(addresses: string[], sign = false): Promise<{ results: ResolvedRecipientKey[] }> {
+export async function resolveRecipientKeys(addresses: string[], sign = false): Promise<{ results: ResolvedRecipientKey[] }> {
+  if (privateContacts()) {
+    const { results, unknown } = await localRecipients(addresses, true);
+    const local = results;
+    if (!unknown.length) return { results: local };
+    const remote = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: unknown, sign });
+    const allowed = new Set(unknown.map(a => a.trim().toLowerCase()));
+    return { results: [...local, ...remote.results.filter(r => allowed.has(r.address.trim().toLowerCase()))] };
+  }
   return postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses, sign });
 }
 

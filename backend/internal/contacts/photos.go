@@ -12,18 +12,22 @@ import (
 // photoSweepSnapshot is a test hook after the reference snapshot.
 var photoSweepSnapshot func()
 
-// SweepPhotos reclaims unreferenced table-mode photos. Ordinary installs keep
+// SweepPhotos reclaims unreferenced photos. Self-hosted file installs keep
 // their existing API file sweep.
 func (s *Store) SweepPhotos(ctx context.Context) error {
-	if !s.document.IsTable() {
-		return errors.New("table photo sweep requires table documents")
-	}
 	return vol.Retry(func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if !s.document.IsTable() {
+			release, err := s.document.Lock()
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
 		if err := s.refreshFromDiskLocked(); err != nil {
 			return err
 		}
@@ -31,6 +35,11 @@ func (s *Store) SweepPhotos(ctx context.Context) error {
 		for _, c := range s.contacts {
 			if !c.Deleted && c.PhotoRef != "" {
 				referenced[c.PhotoRef] = true
+			}
+		}
+		if s.sealed != nil {
+			for _, ref := range s.sealed.Photos {
+				referenced[ref] = true
 			}
 		}
 		if photoSweepSnapshot != nil {
@@ -49,6 +58,12 @@ func (s *Store) SweepPhotos(ctx context.Context) error {
 				return err
 			}
 			if referenced[name] {
+				continue
+			}
+			if !s.document.IsTable() {
+				if err := vol.RemoveFile(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 				continue
 			}
 			photo := vol.OpenDocument(filepath.Join(dir, name))

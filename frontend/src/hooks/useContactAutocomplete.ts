@@ -1,3 +1,4 @@
+import { privateContacts } from "../lib/contactBook";
 import { useEffect, useState } from "react";
 import { getJSON } from "../api/client";
 import { searchContacts } from "../api/contacts";
@@ -7,7 +8,7 @@ export type Suggestion = { key: string; name: string; email: string; organisatio
 
 /** People in the organisation (GET /api/suite/people); any failure is none. */
 async function searchOrganisation(q: string): Promise<Suggestion[]> {
-  if (q.length < 2) return [];
+  if (privateContacts() || q.length < 2) return [];
   try {
     const { people } = await getJSON<{ people?: unknown }>(`/api/suite/people?q=${encodeURIComponent(q)}`);
     if (!Array.isArray(people)) return [];

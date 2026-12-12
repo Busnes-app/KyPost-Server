@@ -1,0 +1,214 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"regexp"
+
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/groups"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+func (s *Server) withBookMember(next http.HandlerFunc) http.HandlerFunc {
+	return s.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		ac, _ := authContextFromContext(r.Context())
+		sess, _, ok := s.sessionOf(r)
+		if !ok || !ac.SSOSession || ac.ExportOnly || sess.SSOAppAdmin || sess.SSO.Subject == "" {
+			http.Error(w, "hosted member session required", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		next(w, r)
+	})
+}
+
+func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
+	ac, _ := authFromContext(r)
+	sess, _, ok := s.sessionOf(r)
+	if !ok {
+		http.Error(w, "session changed", http.StatusUnauthorized)
+		return
+	}
+	store, err := s.contactsFor(r)
+	if err != nil {
+		http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
+		return
+	}
+	if r.Method == http.MethodGet {
+		snap, err := store.Snapshot()
+		if err != nil {
+			http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
+			return
+		}
+		var legacyGroups []groups.Group
+		if snap.Book == nil {
+			gs, err := s.groupsFor(r)
+			if err == nil {
+				legacyGroups, err = gs.List()
+			}
+			if err != nil {
+				http.Error(w, "contact groups unavailable", documentStatus(err, http.StatusInternalServerError))
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Groups []groups.Group `json:"groups,omitempty"`
+			contacts.Snapshot
+			Subject string `json:"subject"`
+			Org     string `json:"org"`
+		}{legacyGroups, snap, sess.SSO.Subject, ac.OrgID})
+		return
+	}
+	var input struct {
+		Subject  string              `json:"subject"`
+		Org      string              `json:"org"`
+		Revision *int64              `json:"revision"`
+		Book     contacts.SealedBook `json:"book"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
+	d.DisallowUnknownFields()
+	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || input.Org != ac.OrgID || input.Subject != sess.SSO.Subject || input.Revision == nil || *input.Revision < 0 || len(input.Book.Envelope) < 33 || input.Book.Envelope[0] != 1 || len(input.Book.Index) > 100000 || len(input.Book.Photos) > contacts.MaxContactsPerUser {
+		http.Error(w, "invalid encrypted address book or upload exceeds 32 MiB", http.StatusBadRequest)
+		return
+	}
+	for _, entry := range input.Book.Index {
+		if len(entry.Tag) != 32 || !validPrimary(entry.Primary) {
+			http.Error(w, "invalid address tag", http.StatusBadRequest)
+			return
+		}
+	}
+	// Staging can temporarily hold both generations. Only the encrypted
+	// generation may survive publication, bounded independently of the old one.
+	used, err := s.contactPhotoBytesUsed(ac.UserID)
+	if err != nil || (used > encryptedPhotoBudget && !s.bookPhotosFit(ac.UserID, input.Book.Photos)) {
+		http.Error(w, "could not verify contact photo quota", http.StatusConflict)
+		return
+	}
+	err = store.Seal(*input.Revision, input.Book)
+	if errors.Is(err, contacts.ErrBookConflict) {
+		http.Error(w, "contacts changed, reload and retry", http.StatusConflict)
+		return
+	}
+	if err != nil {
+		http.Error(w, "could not save contacts", documentStatus(err, http.StatusInternalServerError))
+		return
+	}
+	// Hosted mode has no plaintext group writers. Retire the frozen legacy
+	// group document only after the encrypted snapshot is durable.
+	if gs, err := s.groupsFor(r); err != nil || gs.RetireLegacy() != nil {
+		s.logger.Warn("legacy group cleanup deferred")
+	}
+	if err = s.sweepContactPhotos(r.Context(), ac.UserID); err != nil {
+		s.logger.Warn("contact photo sweep deferred")
+	}
+	s.markPhotoStorageDirty(ac.UserID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+const encryptedPhotoBudget = maxContactPhotoBytesPerUser + 64*contacts.MaxContactsPerUser
+
+func (s *Server) bookPhotosFit(userID string, refs []string) bool {
+	remaining := encryptedPhotoBudget
+	seen := make(map[string]bool)
+	for _, ref := range refs {
+		if seen[ref] {
+			continue
+		}
+		if !encryptedPhotoName.MatchString(ref) {
+			return false
+		}
+		body, err := vol.OpenDocument(s.userContactPhotoPath(userID, ref)).Read()
+		if err != nil || len(body) > remaining {
+			return false
+		}
+		remaining -= len(body)
+		seen[ref] = true
+	}
+	return true
+}
+
+func validPrimary(raw []byte) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	if len(raw) > 16384 || raw[0] != 0xc6 {
+		return false
+	}
+	reader := bytes.NewReader(raw)
+	p, err := packet.Read(reader)
+	key, ok := p.(*packet.PublicKey)
+	if err != nil || !ok || key.IsSubkey || reader.Len() != 0 {
+		return false
+	}
+	var canonical bytes.Buffer
+	return key.Serialize(&canonical) == nil && bytes.Equal(canonical.Bytes(), raw)
+}
+
+func (s *Server) confirmBookKey(w http.ResponseWriter, r *http.Request) {
+	ac, _ := authFromContext(r)
+	if s.confirmActor(w, r, ac.UserID, "") {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+var encryptedPhotoName = regexp.MustCompile(`^[a-f0-9]{64}\.enc$`)
+
+func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
+	ac, _ := authFromContext(r)
+	if r.Method == http.MethodGet {
+		ref := r.PathValue("ref")
+		if !encryptedPhotoName.MatchString(ref) {
+			http.NotFound(w, r)
+			return
+		}
+		body, err := vol.OpenDocument(s.userContactPhotoPath(ac.UserID, ref)).Read()
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string][]byte{"envelope": body})
+		return
+	}
+	var input struct {
+		Envelope  []byte `json:"envelope"`
+		Migration bool   `json:"migration"`
+		Restart   bool   `json:"restart"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
+	d.DisallowUnknownFields()
+	const limit = maxContactPhotoBytes + 64
+	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || len(input.Envelope) < 33 || len(input.Envelope) > limit || input.Envelope[0] != 1 {
+		http.Error(w, "invalid encrypted photo", http.StatusBadRequest)
+		return
+	}
+	budget := int64(encryptedPhotoBudget)
+	if input.Migration {
+		store, err := s.contactsFor(r)
+		if err != nil {
+			http.Error(w, "contacts unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		snap, err := store.Snapshot()
+		if err != nil || snap.Book != nil || len(snap.Legacy) == 0 {
+			http.Error(w, "reload contacts before migrating", http.StatusConflict)
+			return
+		}
+		if input.Restart && store.SweepPhotos(r.Context()) != nil {
+			http.Error(w, "cannot reclaim interrupted photo uploads", http.StatusServiceUnavailable)
+			return
+		}
+		budget += maxContactPhotoBytesPerUser
+	}
+	ref, err := s.storePhotoBytes(ac.UserID, input.Envelope, "enc", limit, budget)
+	if err != nil {
+		http.Error(w, "could not stage encrypted photo, check available storage", http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"ref": ref})
+}

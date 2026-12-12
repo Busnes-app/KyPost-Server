@@ -12,7 +12,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
-	"net/http"
+
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -69,16 +69,6 @@ func TestNativeRecoveryPublishedNativeRevocation(t *testing.T) {
 			if e = s.writeDAVPassword(legacy.ID, davPasswordFile{Hash: hash}); e != nil {
 				t.Fatal(e)
 			}
-			checkDAV := func(want int) {
-				t.Helper()
-				req := httptest.NewRequest("PROPFIND", "/dav/legacy-mixed/", nil)
-				req.SetBasicAuth(legacy.Username, "legacy-dav-password")
-				rec := httptest.NewRecorder()
-				s.withDAVBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })).ServeHTTP(rec, req)
-				if rec.Code != want {
-					t.Fatal("legacy DAV", rec.Code, rec.Body.String())
-				}
-			}
 
 			// Obtain a real password session before restore quarantine.
 			w := httptest.NewRecorder()
@@ -114,7 +104,6 @@ func TestNativeRecoveryPublishedNativeRevocation(t *testing.T) {
 			if w.Code != 200 {
 				t.Fatal(w.Code, w.Body.String())
 			}
-			checkDAV(204) // Legacy mail authority is usable while native mail is held.
 
 			lossResource := runtimeDirectoryUser(demote)
 			lossResource["roles"] = []string{}
@@ -178,7 +167,6 @@ func TestNativeRecoveryPublishedNativeRevocation(t *testing.T) {
 			if legacyLoss.Code != 200 {
 				t.Fatal("mixed legacy offboarding", legacyLoss.Code, legacyLoss.Body.String())
 			}
-			checkDAV(401)
 			if _, e = os.Stat(s.userCardDAVAuthPath(legacy.ID)); !os.IsNotExist(e) {
 				t.Fatal("legacy DAV hash retained", e)
 			}

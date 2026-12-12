@@ -24,7 +24,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
-	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // setOrg writes org's cache row as a good poll would, now.
@@ -91,20 +90,13 @@ func orgCases() []orgCase {
 }
 
 // Each org status against each surface (tenancy design "Org status"): session, paired
-// device, CardDAV, MCP agent token, sending, a queued native send and receiving. Every
+// device, MCP agent token, sending, a queued native send and receiving. Every
 // credential is kept and works again once the org is active.
 func TestOrgStatusOnEverySurface(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	db := fx.srv.tenancy
 	ctx := context.Background()
 	deviceID, deviceSecret := pairNativeDevice(t, fx.srv, fx.a.ID, "org-status-device")
-	hash, err := users.HashPassword(ctx, "dav-app-password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fx.srv.writeDAVPassword(fx.a.ID, davPasswordFile{Hash: hash, CreatedAt: time.Now().UTC().Format(time.RFC3339)}); err != nil {
-		t.Fatal(err)
-	}
 	_, agentToken := seedAgentToken(t, fx.srv, fx.a.ID, state.AgentScopeRead, time.Now())
 
 	for i, c := range orgCases() {
@@ -129,17 +121,14 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 				t.Errorf("device: retry %v, deviceOrg err %v; want come back later %v", retry, err, c.retry)
 			}
 
-			// Distinct source addresses keep the DAV lockout out of the answer.
-			dav := davRequest(fx.srv, fx.a.Username, "dav-app-password", fmt.Sprintf("203.0.113.%d:4000", 10+i)).Code
 			mcp := rawMCP(t, fx.srv, listToolsRPC, bearerHeader(agentToken)).Code
-			got["carddav"] = dav != http.StatusUnauthorized && dav != http.StatusServiceUnavailable
 			got["mcp"] = mcp == http.StatusOK
 			refused := http.StatusUnauthorized
 			if c.retry {
 				refused = http.StatusServiceUnavailable
 			}
-			if !c.served && (dav != refused || mcp != refused) {
-				t.Errorf("carddav %d, mcp %d; want %d", dav, mcp, refused)
+			if !c.served && mcp != refused {
+				t.Errorf("mcp %d, want %d", mcp, refused)
 			}
 
 			_, err = fx.srv.chargeSend(ctx, "org-status-"+strconv.Itoa(i), fx.a.ID, []string{"r@example.org"}, time.Now())
@@ -666,18 +655,10 @@ func TestTwoReplicasSeeOneSuspension(t *testing.T) {
 }
 
 // An unreadable org cache is "try again later" on every credential path, never a dead
-// credential: a 401 would make a CardDAV client drop its password and a phone re-pair.
+// credential: a 401 would make a phone re-pair.
 func TestOrgCacheOutageIsRetryable(t *testing.T) {
 	fx, _ := newOrgFixture(t)
-	ctx := context.Background()
 	deviceID, deviceSecret := pairNativeDevice(t, fx.srv, fx.a.ID, "outage-device")
-	hash, err := users.HashPassword(ctx, "dav-app-password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fx.srv.writeDAVPassword(fx.a.ID, davPasswordFile{Hash: hash, CreatedAt: time.Now().UTC().Format(time.RFC3339)}); err != nil {
-		t.Fatal(err)
-	}
 	_, agentToken := seedAgentToken(t, fx.srv, fx.a.ID, state.AgentScopeRead, time.Now())
 	if err := fx.srv.tenancy.Close(); err != nil {
 		t.Fatal(err)
@@ -698,13 +679,6 @@ func TestOrgCacheOutageIsRetryable(t *testing.T) {
 	}
 	if _, _, err := fx.srv.deviceOrg(fx.a.ID); err == nil {
 		t.Error("deviceOrg hid the outage")
-	}
-	if w := davRequest(fx.srv, fx.a.Username, "dav-app-password", "203.0.113.90:4000"); w.Code != http.StatusServiceUnavailable {
-		t.Errorf("carddav: %d, want 503", w.Code)
-	}
-	// A wrong password still gets 401: the outage is reported only after the password.
-	if w := davRequest(fx.srv, fx.a.Username, "wrong", "203.0.113.91:4000"); w.Code != http.StatusUnauthorized {
-		t.Errorf("carddav wrong password: %d, want 401", w.Code)
 	}
 	if w := rawMCP(t, fx.srv, listToolsRPC, bearerHeader(agentToken)); w.Code != http.StatusServiceUnavailable {
 		t.Errorf("mcp: %d, want 503", w.Code)

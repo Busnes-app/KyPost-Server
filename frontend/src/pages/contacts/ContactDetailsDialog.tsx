@@ -1,3 +1,4 @@
+import { privateContacts } from "../../lib/contactBook";
 // The read-only contact card shown when a row is clicked.
 //
 // Split out of ContactsPage purely as markup: it holds no state of its own,
@@ -79,7 +80,7 @@ export function ContactDetailsDialog({
                     ) : null}
                     {selectedContact.isSelf ? (
                       <p className="contacts-sub" style={{ margin: "2px 0 0" }}>
-                        Your contact card — shared when someone scans your PGP QR code
+                        {privateContacts() ? "Your private contact card" : "Your contact card — shared when someone scans your PGP QR code"}
                       </p>
                     ) : null}
                   </div>
@@ -322,7 +323,7 @@ export function ContactDetailsDialog({
                       </button>
                     ) : null}
                     {!selectedContact.isSelf &&
-                    selectedContact.pgpKeySource === "autocrypt" &&
+                    (privateContacts() || selectedContact.pgpKeySource === "autocrypt") &&
                     !selectedContact.pgpKeyVerified &&
                     selectedContact.pgpKeyFingerprint ? (
                       <ConfirmPGPKey

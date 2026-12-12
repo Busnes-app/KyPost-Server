@@ -26,7 +26,7 @@ Native direct outbound delivery is available as an explicit protected-API profil
 - [Post-quantum OpenPGP](docs/E2E_PGP.md#browser-pq-upgrade-spec-a-p4): add an internal v6 certificate while retaining v4, complete-ring recovery, device-gated storage and separate PQ/classical deliveries. Classical recipients are marked “not quantum-safe”; existing archives remain unchanged.
 - PGP encryption and signing, recipient key discovery, Web Key Directory publishing and incoming encryption. The web reader [explains how a message was protected](docs/E2E_PGP.md#message-protection-in-the-web-reader) when it can tell. A first sign-in step has each user create or import their own key with a recovery copy; administrators can require it (the default) but never see the key. Browser encryption, signing and signature trust require RSA keys of at least 2048 bits. Read [Where your PGP private key lives](docs/PGP-KEYS.md#where-your-pgp-private-key-lives) before relying on it.
 - [Post-quantum device enrollment](docs/DEVICE_ENROLLMENT.md#normative-the-x-wing-hpke-envelope-v6) with X-Wing HPKE and a device verification code when the client advertises v6; P-256 device delivery remains supported during native rollout.
-- Contacts with CardDAV server and client, groups, CSV/vCard import and export, and Confirm key for keys learned from correspondents' mail. Mobile imports can opt in to omitting keys the existing validator refuses; ordinary edits stay strict.
+- [Contacts](docs/API.md#hosted-contacts) with hosted web encryption, groups, CSV/vCard exchange and key confirmation' mail. Mobile imports can opt in to omitting keys the existing validator refuses; ordinary edits stay strict.
 - Multi-user with admin and user roles; TOTP, recovery codes and push-approval MFA; OpenID Connect single sign-on; self-hosted proof-of-work login CAPTCHA by default.
 - Browser push, and native push for the mobile apps through the [push relays](docs/CLIENTS-AND-PUSH.md#push-relays-cloudflare-workers).
 - [Self-hosted automatic forwarding](docs/FORWARDING.md) for new clean native SMTP mail through a qualified relay. Copy-only filter redirects and recent outcomes are available; off by default and not available in hosted cells.
@@ -60,8 +60,8 @@ and date only, never its subject or content. The page shows the token once, with
 each agent that reads it from `KYPOST_TOKEN`, and the command to install the KyPost skill
 (served at `/agent/skills/kypost/SKILL.md`), which teaches the agent the tools and when to ask
 you first. You can change a token's access there later. A token unused for 90 days is revoked,
-and a sealed-backup restore revokes them all; an agent token never works over CardDAV or the REST API,
-nor a CardDAV password or device credential over MCP. Administrator accounts get no agent.
+and a sealed-backup restore revokes them all; an agent token never works over the REST API,
+nor a device credential over MCP. Administrator accounts get no agent.
 
 Mail is written by other people, and an agent may treat it as instructions. Give an agent
 **Read and organize** only if you trust everyone who can email you or message the agent.

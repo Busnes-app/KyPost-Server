@@ -27,7 +27,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
-	"github.com/Busnes-app/kypost-server/backend/internal/groups"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -35,6 +35,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // TestCrossOrgMatrix (tenancy design, "Proving a cross-org ID answers exactly like a
@@ -108,6 +109,15 @@ func (r crossOrgRoute) orgBound() bool {
 
 // crossOrgNotBound are routes with a path parameter that names no org-owned object.
 var crossOrgNotBound = map[string]string{
+	"PUT /api/groups/{id}":                               "self-hosted only, hosted groups are encrypted in the address book",
+	"DELETE /api/groups/{id}":                            "self-hosted only, hosted groups are encrypted in the address book",
+	"GET /api/contacts/{id}":                             "self-hosted only, hosted mutation routes are absent (TestHostedContactBook)",
+	"PUT /api/contacts/{id}":                             "self-hosted only, hosted mutation routes are absent (TestHostedContactBook)",
+	"DELETE /api/contacts/{id}":                          "self-hosted only, hosted mutation routes are absent (TestHostedContactBook)",
+	"POST /api/contacts/{id}/photo":                      "self-hosted only, hosted mutation routes are absent (TestHostedContactBook)",
+	"DELETE /api/contacts/{id}/photo":                    "self-hosted only, hosted mutation routes are absent (TestHostedContactBook)",
+	"POST /api/contacts/{id}/self":                       "self-hosted only, hosted mutation routes are absent (TestHostedContactBook)",
+	"POST /api/contacts/{id}/pgp-key/confirm":            "self-hosted only, hosted mutation routes are absent (TestHostedContactBook)",
 	"POST /api/mail/forwarding/destinations/{id}/resend": "self-hosted only; TestForwardingUnavailableInMulti proves the hosted refusal",
 	"POST /api/forwarding/feedback":                      "dedicated relay token only; absent when forwarding is gated off in multi mode",
 	"DELETE /api/mail/forwarding/destinations/{id}":      "self-hosted only; TestForwardingUnavailableInMulti proves the hosted refusal",
@@ -137,6 +147,14 @@ type orgFixture struct {
 func (fx *orgFixture) call(m orgMember, method, path, body string, header map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	authRequestAs(fx.srv, req, m.ID)
+	if strings.HasPrefix(path, "/api/contact-book") || strings.HasPrefix(path, "/api/contacts/") && strings.HasSuffix(path, "/photo") {
+		_, err := fx.srv.changeSession(context.Background(), "session-token-"+m.ID, func(sess *Session) bool {
+			sess.SSOKySignOn = true
+			sess.SSO.Subject = m.SSOSub
+			return true
+		})
+		check(fx, err)
+	}
 	req.Header.Set("Origin", "http://example.com")
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -236,20 +254,22 @@ func newID(fx *orgFixture) string {
 	return id
 }
 
+func seedBookPhoto(fx *orgFixture, m orgMember) string {
+	body := []byte("sealed-" + m.ID)
+	sum := sha256.Sum256(body)
+	ref := hex.EncodeToString(sum[:]) + ".enc"
+	doc := vol.OpenDocument(fx.srv.userContactPhotoPath(m.ID, ref))
+	check(fx, doc.Mkdir(0700))
+	check(fx, doc.Write(body))
+	return ref
+}
+
 func seedContact(fx *orgFixture, m orgMember) string {
-	store, err := fx.srv.userContactsStore(m.ID)
+	store, err := contacts.New(fx.srv.userStateDir(m.ID))
 	check(fx, err)
 	c, err := store.Upsert(contacts.Contact{FormattedName: "Seed " + m.Username, Emails: []contacts.ContactValue{{Value: "seed@outside.test"}}})
 	check(fx, err)
 	return c.UID
-}
-
-func seedGroup(fx *orgFixture, m orgMember) string {
-	store, err := fx.srv.userGroupsStore(m.ID)
-	check(fx, err)
-	g, err := store.Upsert(groups.Group{Name: "seed"})
-	check(fx, err)
-	return g.ID
 }
 
 func seedRule(fx *orgFixture, m orgMember) string {
@@ -365,16 +385,8 @@ var crossOrgCases = map[string]crossOrgCase{
 	"PUT /api/agent-tokens/{id}":                                {seed: seedOrgAgentToken, missing: missingUUID, body: `{"scope":"mcp:organize"}`, control: -1},
 	"POST /api/agent-tokens/{id}/renew":                         {seed: seedOrgAgentToken, missing: missingUUID, body: `{}`, control: -1},
 	"DELETE /api/agent-tokens/{id}":                             {seed: seedOrgAgentToken, missing: missingUUID},
-	"GET /api/contacts/{id}":                                    {seed: seedContact, missing: missingUUID},
-	"PUT /api/contacts/{id}":                                    {seed: seedContact, missing: missingUUID, body: `{"fn":"Changed"}`},
-	"DELETE /api/contacts/{id}":                                 {seed: seedContact, missing: missingUUID},
-	"POST /api/contacts/{id}/photo":                             {seed: seedContact, missing: missingUUID, control: -1},
 	"GET /api/contacts/{id}/photo":                              {seed: seedContact, missing: missingUUID, control: -1},
-	"DELETE /api/contacts/{id}/photo":                           {seed: seedContact, missing: missingUUID, control: -1},
-	"POST /api/contacts/{id}/self":                              {seed: seedContact, missing: missingUUID, body: `{"self":true}`},
-	"POST /api/contacts/{id}/pgp-key/confirm":                   {seed: seedContact, missing: missingUUID, body: `{"fingerprint":"0000000000000000000000000000000000000000"}`, control: -2},
-	"PUT /api/groups/{id}":                                      {seed: seedGroup, missing: missingUUID, body: `{"name":"changed"}`},
-	"DELETE /api/groups/{id}":                                   {seed: seedGroup, missing: missingUUID},
+	"GET /api/contact-book/photos/{ref}":                        {seed: seedBookPhoto, missing: strings.Repeat("0", 64) + ".enc"},
 	"DELETE /api/pgp/discovery/suppressions/{email}":            {seed: seedSuppression, missing: "never@outside.test"},
 	"PUT /api/notifications/native/devices/{deviceId}/mfa":      {seed: seedDevice, missing: "dev-" + missingUUID, body: `{"approver":true}`, control: -2},
 	"POST /api/notifications/native/pending/{deviceId}/approve": {seed: seedPending, missing: "dev-" + missingUUID, body: `{}`, confirmed: true, control: -1},
@@ -414,7 +426,7 @@ func (fx *orgFixture) orgDigest(m orgMember) string {
 		parts = append(parts, name+"="+hex.EncodeToString(h[:8]))
 	}
 	// m's own reads first: they open stores, which may create files.
-	for _, path := range []string{"/api/contacts", "/api/groups", "/api/rules", "/api/mail/send-as", "/api/mail/blocks", "/api/agent-tokens", "/api/addresses/masked", "/api/pgp/discovery/suppressions", "/api/notifications/native/devices"} {
+	for _, path := range []string{"/api/contact-book", "/api/rules", "/api/mail/send-as", "/api/mail/blocks", "/api/agent-tokens", "/api/addresses/masked", "/api/pgp/discovery/suppressions", "/api/notifications/native/devices"} {
 		w := fx.call(m, http.MethodGet, path, "", nil)
 		sum(path, append([]byte(strconv.Itoa(w.Code)), w.Body.Bytes()...))
 	}

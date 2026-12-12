@@ -100,7 +100,7 @@ Other PGP boundaries:
   or selected subkey below 2048 bits and name the key. Incoming encryption
   leaves the original message in place. See [key strength](STRONG-CRYPTO.md).
 - **Accepted key types.** A new key you upload, paste on a contact, import in a
-  vCard or CardDAV address book, or that KyPost finds through WKD, the keyserver
+  vCard, or that KyPost finds through WKD, the keyserver
   or an Autocrypt header must be a v4 Ed25519/Curve25519 or RSA-2048+ key (an
   ML-KEM-768+X25519 encryption subkey is allowed), or a v6 Ed25519/X25519 or
   ML-DSA-65+Ed25519 / ML-KEM-768+X25519 key. Anything else (DSA, ElGamal, NIST

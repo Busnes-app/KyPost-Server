@@ -1,8 +1,9 @@
+import { privateContacts } from "../lib/contactBook";
+import { downloadBook } from "../lib/contactFiles";
 import { FormEvent, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
 import { toErrorMessage } from "../api/client";
 import {
   bulkDeleteContacts,
-  contactPhotoUrl,
   createContact,
   dedupeContacts,
   deleteContact,
@@ -42,7 +43,7 @@ import {
   type FormState
 } from "./contacts/formState";
 import { PGPKeyInfo } from "./contacts/PGPKeyInfo";
-import { ContactAvatar } from "./contacts/ContactAvatar";
+import { ContactAvatar, ContactPhoto } from "./contacts/ContactAvatar";
 import { ContactDetailsDialog } from "./contacts/ContactDetailsDialog";
 import { ChevronIcon, CloseIcon, MoreIcon, PlusIcon } from "./read/icons";
 import { openNewMeeting } from "../lib/meetingLink";
@@ -509,7 +510,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       <header className="ky-page-head">
         <div>
           <h1 className="ky-page-title">Contacts</h1>
-          <p className="ky-page-lede">Your address book. Phones and mail apps can sync it over CardDAV.</p>
+          <p className="ky-page-lede">{privateContacts() ? "Your contacts and groups are end-to-end encrypted." : "Manage your contacts and groups."}</p>
         </div>
         <div className="contacts-header-actions">
           <button type="button" popoverTarget={contactActionsId}>More actions</button>
@@ -544,12 +545,19 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
           ) : null}
           {!loading && contacts.length > 0 ? (
             <>
+              {privateContacts() ? (["vcard", "csv"] as const).map(format => (
+                <button key={format} type="button" className="contacts-action" onClick={() => void downloadBook(contacts, format)
+                  .catch(error => setStatus(toErrorMessage(error, "Could not export contacts.")))}>
+                  Export {format === "vcard" ? "vCard" : "CSV"}
+                </button>
+              )) : <>
               <a href={exportContactsUrl("vcard")} className="contacts-action" download="contacts.vcf">
                 Export vCard
               </a>
               <a href={exportContactsUrl("csv")} className="contacts-action" download="contacts.csv">
                 Export CSV
               </a>
+              </>}
               <button
                 type="button"
                 className="contacts-action"
@@ -742,7 +750,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
                 <div className="contacts-multivalue-label">Photo</div>
                 <div className="contacts-photo-row">
                   {form.photoRef ? (
-                    <img src={contactPhotoUrl(editingUid)} alt="" className="contacts-avatar contacts-photo-preview" />
+                    <ContactPhoto uid={editingUid} photoRef={form.photoRef} className="contacts-avatar contacts-photo-preview" />
                   ) : (
                     <span className="contacts-avatar contacts-photo-preview" aria-hidden="true">
                       {form.fn.slice(0, 1).toUpperCase() || "?"}

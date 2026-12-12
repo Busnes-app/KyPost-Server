@@ -24,9 +24,8 @@ function sourceFiles(dir: string): string[] {
 // Files that legitimately send a password that is NOT the account password.
 const allowed: Record<string, string> = {
   "api/users.ts": "admin create/reset: the new account's temporary password, stored derived server-side",
-  "admin/sections/AssignMailbox.tsx": "the external IMAP/CardDAV server's password",
+  "admin/sections/AssignMailbox.tsx": "the external IMAP server's password",
   "settings/sections/EmailServer.tsx": "the external IMAP server's password",
-  "settings/sections/CardDavClient.tsx": "the external CardDAV server's password",
   "settings/sections/MailImportAccount.tsx": "the other mail account's password"
 };
 

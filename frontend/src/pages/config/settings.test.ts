@@ -55,7 +55,6 @@ describe("resolveConfigTab", () => {
 
   it("opens a tab the user is allowed to see", () => {
     expect(resolveConfigTab("notifications", false)).toBe("notifications");
-    expect(resolveConfigTab("carddav", false)).toBe("carddav");
     expect(resolveConfigTab("wkd", true)).toBe("wkd");
   });
 

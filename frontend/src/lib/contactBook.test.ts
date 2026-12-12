@@ -1,0 +1,150 @@
+// @vitest-environment node
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createContact, listContacts, searchContacts, updateContact, deleteContact, uploadContactPhoto, type Contact } from "../api/contacts";
+import { createGroup, deleteGroup, listGroups } from "../api/groups";
+import { getPGPMessagePayload, resolveRecipientKeys } from "../api/pgp";
+import { exportBook, importBook } from "./contactFiles";
+import { setContactSession, openPhoto, localSigners, withBook } from "./contactBook";
+import { wasmEngine } from "./pgpEngineWasm";
+import type { CachedKek } from "../ky-ui/keyring.js";
+
+const api = vi.hoisted(() => ({ getJSON: vi.fn(), putJSON: vi.fn(), postJSON: vi.fn() }));
+vi.mock("../api/client", async original => ({ ...await original<object>(), ...api }));
+const scope = { orgId: "org", userId: "member", issuer: "https://issuer.test", clientId: "mail" };
+type Book = { envelope: string; index: { tag: string; primary?: string }[]; photos: string[] };
+let snapshot: { revision: number; book: Book | null; org: string; subject: string; legacy?: Contact[] };
+let key: CachedKek;
+const input = { fn: "Secret Person", notes: "private note", emails: [{ value: "Person@Example.test" }] };
+
+beforeEach(async () => {
+  vi.resetAllMocks();
+  const kek = await crypto.subtle.importKey("raw", crypto.getRandomValues(new Uint8Array(32)), "HKDF", false, ["deriveBits", "deriveKey"]);
+  key = { kek, scope: [], key_version: 1, keyring_version: "1", cachedAt: Date.now() };
+  setContactSession({ scope, load: async () => key });
+  snapshot = { revision: 0, book: null, org: scope.orgId, subject: scope.userId };
+  api.getJSON.mockImplementation(async (path: string) => {
+    expect(path).toBe("/api/contact-book");
+    return structuredClone(snapshot);
+  });
+  api.putJSON.mockImplementation(async (path: string, body: typeof snapshot) => {
+    expect(path).toBe("/api/contact-book");
+    expect(body.revision).toBe(snapshot.revision);
+    snapshot = { ...structuredClone(body), revision: body.revision + 1 };
+    return { ok: true };
+  });
+});
+afterEach(() => setContactSession());
+
+it("sends no readable fields, looks up locally and keeps tags stable across edits only within the same account", async () => {
+  const row = await createContact(input);
+  const first = snapshot.book!;
+  expect(atob(first.index[0].tag)).toHaveLength(32);
+  expect(JSON.stringify(api.putJSON.mock.calls)).not.toMatch(/Secret Person|private note|Person@Example/);
+  expect((await searchContacts("secret")).contacts[0]).toMatchObject(input);
+  await updateContact(row.uid, { ...input, emails: [{ value: " person@example.test " }] });
+  expect(snapshot.book!.index).toEqual(first.index);
+  expect(snapshot.book!.envelope).not.toBe(first.envelope);
+  await deleteContact(row.uid);
+  expect(await listContacts()).toEqual([]);
+  const other = { ...scope, userId: "other" };
+  setContactSession({ scope: other, load: async () => key });
+  await expect(listContacts()).rejects.toThrow();
+  snapshot = { ...snapshot, subject: other.userId };
+  await expect(listContacts()).rejects.toThrow();
+  snapshot.book = null;
+  await createContact(input);
+  expect(snapshot.book!.index).not.toEqual(first.index);
+});
+
+it("opens only the matching revision and refuses an altered envelope without rewriting it", async () => {
+  await createContact(input);
+  snapshot.revision++;
+  await expect(listContacts()).rejects.toThrow();
+  snapshot.revision--;
+  const raw = Buffer.from(snapshot.book!.envelope, "base64");
+  raw[raw.length - 1] ^= 1;
+  snapshot.book!.envelope = raw.toString("base64");
+  await expect(createContact(input)).rejects.toThrow();
+  expect(api.putJSON).toHaveBeenCalledTimes(1);
+});
+
+it("migrates contacts and groups once and requires a fresh confirmation before using the original public certificate", async () => {
+  const pair = await wasmEngine.generate([{ name: input.fn, email: input.emails[0].value }], "v4");
+  const row = { ...input, uid: "old", rev: 4, createdAt: "", updatedAt: "", pgpKey: pair.armoredPublicKey, pgpKeyVerified: true };
+  snapshot.legacy = [row];
+  const [rows] = await Promise.all([listContacts(), listGroups()]);
+  expect(rows[0].pgpKeyVerified).toBe(false);
+  expect(api.putJSON).toHaveBeenCalledTimes(1);
+  const primary = Buffer.from(snapshot.book!.index[0].primary!, "base64");
+  expect(primary[0]).toBe(0xc6);
+  expect(primary.toString()).not.toContain(input.emails[0].value);
+  expect(await localSigners(input.emails[0].value)).toEqual([]);
+  const email = input.emails[0].value;
+  await expect(resolveRecipientKeys([email])).rejects.toThrow(/confirm/);
+  await withBook(rows => { rows[0].pgpKeyVerified = true; });
+  expect((await resolveRecipientKeys([email])).results[0].publicKey).toBe(pair.armoredPublicKey);
+  expect((await localSigners(email))[0].addresses).toEqual([email.toLowerCase()]);
+  api.getJSON.mockResolvedValueOnce({ sender: `"${email}" <other@example.test>`, resolvedSender: "other@example.test", signerKeys: [{ verified: true }] });
+  expect((await getPGPMessagePayload("inbox", 1)).signerKeys).toEqual([]);
+  api.getJSON.mockResolvedValueOnce({ resolvedSender: email });
+  expect((await getPGPMessagePayload("inbox", 2)).signerKeys[0].publicKey).toBe(pair.armoredPublicKey);
+  expect(api.postJSON).not.toHaveBeenCalled();
+  await expect(createContact({ ...input, pgpKey: pair.armoredPrivateKey })).rejects.toThrow();
+  await updateContact("old", { ...input, pgpKey: pair.armoredPublicKey, emails: [{ value: "new@example.test" }] });
+  expect(await localSigners(input.emails[0].value)).toEqual([]);
+});
+
+it("stores photos separately, authenticates the reference and encrypts group membership", async () => {
+  const group = await createGroup("Sensitive circle");
+  const row = await createContact({ ...input, groupIDs: [group.id] });
+  let photo = "";
+  api.postJSON.mockImplementation(async (path: string, data: { envelope: string }) => {
+    expect(path).toBe("/api/contact-book/photos");
+    photo = data.envelope;
+    const digest = await crypto.subtle.digest("SHA-256", Buffer.from(photo, "base64"));
+    return { ref: Buffer.from(digest).toString("hex") + ".enc" };
+  });
+  const file = new File(["photo bytes"], "profile.png", { type: "image/png" });
+  const { photoRef } = await uploadContactPhoto(row.uid, file);
+  expect(JSON.stringify(snapshot)).not.toMatch(/photo bytes|Sensitive circle/);
+  expect(snapshot.book!.photos).toEqual([photoRef]);
+  api.getJSON.mockResolvedValueOnce({ envelope: photo });
+  expect(await openPhoto(photoRef)).toBe("data:image/png;base64," + btoa("photo bytes"));
+  api.getJSON.mockResolvedValueOnce({ envelope: photo });
+  await expect(openPhoto("0".repeat(64) + ".enc")).rejects.toThrow();
+  await deleteGroup(group.id);
+  expect((await listContacts())[0].groupIDs).toEqual([]);
+});
+
+it("imports and exports locally, escaping vCard lines and spreadsheet formulas", async () => {
+  await createContact({ ...input, notes: "=formula\nEND:VCARD" });
+  const rows = await listContacts();
+  const card = await exportBook(rows, "vcard");
+  expect(await exportBook(rows, "csv")).toContain("'=formula");
+  expect(await importBook(new File([card], "book.vcf"))).toMatchObject({ imported: 1 });
+  expect((await listContacts())[1].notes).toBe(rows[0].notes);
+  expect(api.postJSON).not.toHaveBeenCalled();
+});
+
+it("migrates four maximum-size photos separately and retries interrupted staging without publishing a partial book", async () => {
+  snapshot.legacy = Array.from({ length: 4 }, (_, i) => ({
+    ...input, uid: String(i), photoRef: i + ".png", rev: i + 1, createdAt: "", updatedAt: "",
+  }));
+  const bytes = new Uint8Array(5 * 1024 * 1024);
+  vi.stubGlobal("fetch", async () => new Response(bytes, { headers: { "Content-Type": "image/png" } }));
+  try {
+    api.postJSON.mockRejectedValueOnce(new Error("interrupted"));
+    await expect(listContacts()).rejects.toThrow("interrupted");
+    expect(api.putJSON).not.toHaveBeenCalled();
+    api.postJSON.mockImplementation(async (_, data) => {
+      const digest = await crypto.subtle.digest("SHA-256", Buffer.from(data.envelope, "base64"));
+      return { ref: Buffer.from(digest).toString("hex") + ".enc" };
+    });
+    expect(await listContacts()).toHaveLength(4);
+    expect(api.postJSON.mock.calls.map(call => call[1].restart)).toEqual([true, true, false, false, false]);
+    expect(snapshot.book!.photos).toHaveLength(4);
+    expect(snapshot.book!.envelope.length).toBeLessThan(8192);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+}, 30000);

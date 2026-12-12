@@ -36,7 +36,7 @@ KyPost is a self-hosted mail client and, opt-in, a mail host. Its security requi
 |---|---|---|
 | Anonymous internet client | Send any request to the published port | Take over an account, guess passwords, exhaust resources |
 | Anyone who can send mail to a user | Put arbitrary HTML, MIME, attachments, vCards and OpenPGP data in the inbox | Run script in the web app, steal the session, exfiltrate mail, steer an AI agent |
-| Signed-in ordinary user | Use their own session and APIs, set their own IMAP/SMTP/CardDAV hosts | Reach admin functions, other users' mail, or internal services |
+| Signed-in ordinary user | Use their own session and APIs, set their own IMAP/SMTP hosts | Reach admin functions, other users' mail, or internal services |
 | AI agent holding a user's token | Call the MCP tools at `/mcp` | Send or delete mail, read encrypted mail |
 | Network attacker on a path KyPost uses | Read and alter traffic to IMAP, SMTP and the browser | Steal credentials or downgrade TLS |
 | Someone with a copy of the config volume or a backup capsule | Read the files | Recover IMAP passwords, TOTP secrets, PGP keys |
@@ -72,7 +72,7 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
 2. **Mail content → the web app.** Mail HTML is sanitised with DOMPurify and rendered in an
    iframe whose sandbox does not allow scripts (`FRAME_SANDBOX` in
    `frontend/src/pages/read/EmailBodyFrame.tsx`), under a CSP without `'unsafe-inline'` scripts.
-3. **KyPost → user-supplied hosts** (IMAP and SMTP servers, CardDAV, WKD key lookups, browser and
+3. **KyPost → user-supplied hosts** (IMAP and SMTP servers, WKD key lookups, browser and
    UnifiedPush endpoints). These dial through `backend/internal/netguard`, which resolves once,
    refuses the host if any address is loopback, private, link-local (which covers
    169.254.169.254) or otherwise reserved, then dials the checked address, unless the operator
@@ -174,7 +174,7 @@ The native receiving edge signs one receipt per exact mailbox copy. Hosted API s
   twenty direct Go modules, four of them `golang.org/x` (`backend/go.mod`).
 - **Separation of privilege.** TOTP, recovery codes and push approval as second factors;
   step-up re-authentication for sensitive changes, including every credential that outlives
-  the session (agent tokens, CardDAV app passwords) and confirming a contact's PGP key
+  the session (agent tokens) and confirming a contact's PGP key
   (`confirmActor` in `backend/internal/api/contacts_handlers.go`); KyPost refuses to remove
   the last active administrator.
 - **Open design.** Only published algorithms: Argon2id, PBKDF2-SHA256, HKDF, AES-256-GCM and
@@ -204,7 +204,7 @@ The native receiving edge signs one receipt per exact mailbox copy. Hosted API s
 | Undersized browser OpenPGP RSA keys | Literal 2048-bit minimum for new encryption, signing and signature trust; retained historical keys still decrypt old ciphertext. A weak recipient refuses the operation without omission or plaintext fallback | `RSA_POLICY` in `frontend/src/lib/pgpClient.ts`; attack-path and history controls in `frontend/src/lib/pgpClient.keyFloor.test.ts` |
 | Undersized provider, server OpenPGP and certificate keys | RSA below 2048 bits refused in the OIDC ID-token JWKS (logout tokens via `oidcverify`), for server-side OpenPGP encryption and signing, and for certificates KyPost serves or hands to the receiver; the optional `GODEBUG=fips140=on` profile restricts every Go TLS client to RSA-2048+, P-256+ and Ed25519 chains. Upstream components are out of scope | `backend/internal/sso/jwks_strength.go`, `backend/internal/pgpmail/keyfloor.go`, `backend/internal/cryptutil/certkey.go`, [STRONG-CRYPTO.md](STRONG-CRYPTO.md); tests named there, run under both modes in CI |
 | Unreviewed key-delivery construction | Native-device key delivery uses only RFC 9180 HPKE (mode_base, DHKEM(P-256, HKDF-SHA256) 0x0010, HKDF-SHA256 0x0001, AES-256-GCM 0x0002, via `@hpke/core`); `info` binds version, device ID and OpenPGP fingerprint. The browser never seals the retired custom v2/v3 envelopes, the server refuses them on upload, and a device without a v4/v5 claim is refused rather than given a legacy seal | `deviceEnvelopeVersion` and `sealHpkePayload` in `frontend/src/lib/deviceEnrollment.ts`; `ParseDeviceEnvelopeVersion` in `backend/internal/users/pgp_device_delivery.go`; [DEVICE_ENROLLMENT.md](DEVICE_ENROLLMENT.md#normative-the-hpke-envelope-v4v5) |
-| Weak or broken crypto | No MD5, DES or RC4; SHA-1 appears only where a protocol fixes it (WKD's local-part hash) and as a non-secret CardDAV path key; `golang.org/x/crypto/openpgp` is kept out of the build graph by a CI step | `backend/internal/api/pgp_wkd.go`, `carddav_client.go`, `ci-backend-checks` |
+| Weak or broken crypto | No MD5, DES or RC4; SHA-1 appears only where a protocol fixes it (WKD's local-part hash); `golang.org/x/crypto/openpgp` is kept out of the build graph by a CI step | `backend/internal/api/pgp_wkd.go`, `carddav_client.go`, `ci-backend-checks` |
 | Prompt injection through mail | Agents cannot send, delete or move mail to Trash; encrypted mail reaches them as metadata only; the README warns before granting write access | `backend/internal/api/mcp*.go`, [README](../README.md#connect-an-ai-agent) |
 | Secrets in logs | A field allowlist, a redaction pass (fuzzed in CI) and a source-harvesting test of every log key | [LOGGING.md](../LOGGING.md), `backend/internal/redaction`, `backend/internal/api/log_privacy_test.go` |
 | Vulnerable dependencies | Dependabot for Go, npm, Actions and base images; `govulncheck` and `npm audit --omit=dev --audit-level=low` in CI | `.github/dependabot.yml`, `.github/workflows/ci.yml` |

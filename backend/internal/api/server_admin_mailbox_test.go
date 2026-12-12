@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
@@ -109,63 +108,6 @@ func TestAdminCannotRepointStoredCredential(t *testing.T) {
 		t.Fatalf("stored=%+v", stored)
 	}
 
-	// CardDAV: different serverUrl, blank password -> refused, stored untouched.
-	allowLoopbackOutboundForTest(t)
-	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
-	defer fake.Close()
-	fake2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
-	defer fake2.Close()
-
-	doJSONAs(t, srv, admin.ID, http.MethodPut, "/api/users/"+member.ID+"/carddav-client", map[string]any{
-		"serverUrl": fake.URL + "/dav/", "username": "m", "password": "cd-pw",
-	})
-	rec = doJSONAs(t, srv, admin.ID, http.MethodPut, "/api/users/"+member.ID+"/carddav-client", map[string]any{
-		"serverUrl": fake2.URL + "/dav/", "username": "m", "password": "",
-	})
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("different serverUrl: status=%d, want 400", rec.Code)
-	}
-	cdStored, _, _ := readCardDAVClientConfigPayload(srv.userCardDAVClientConfigPath(member.ID), srv.imapConfigKeyPath)
-	if cdStored.ServerURL != fake.URL+"/dav/" || cdStored.Password != "cd-pw" {
-		t.Fatalf("carddav stored mutated: %+v", cdStored)
-	}
-}
-
-func TestAdminCardDAVLogOmitsURLCredentials(t *testing.T) {
-	srv, admin, member := adminAndMember(t)
-	var buf bytes.Buffer
-	logger, err := logging.NewWithOutput(&buf)
-	if err != nil {
-		t.Fatalf("logging.NewWithOutput: %v", err)
-	}
-	srv.logger = logger
-
-	rec := doJSONAs(t, srv, admin.ID, http.MethodPut, "/api/users/"+member.ID+"/carddav-client", map[string]any{
-		"serverUrl": "https://gwen:hunter2-distinctive@contacts.example.test/dav/", "username": "gwen", "password": "p",
-	})
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("userinfo url: status=%d, want 400", rec.Code)
-	}
-	if bytes.Contains(buf.Bytes(), []byte("hunter2-distinctive")) {
-		t.Fatalf("credential leaked into log: %s", buf.String())
-	}
-
-	buf.Reset()
-	allowLoopbackOutboundForTest(t)
-	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
-	defer fake.Close()
-	rec = doJSONAs(t, srv, admin.ID, http.MethodPut, "/api/users/"+member.ID+"/carddav-client", map[string]any{
-		"serverUrl": fake.URL + "/dav/", "username": "m", "password": "s3cret",
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("valid put: status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if !bytes.Contains(buf.Bytes(), []byte("user_id")) || !bytes.Contains(buf.Bytes(), []byte("admin_id")) {
-		t.Fatalf("expected audit fields in log: %s", buf.String())
-	}
-	if bytes.Contains(buf.Bytes(), []byte(fake.URL)) {
-		t.Fatalf("server url leaked into log: %s", buf.String())
-	}
 }
 
 func TestAdminIMAPConfigRequiresPasswordOnFirstWrite(t *testing.T) {
@@ -220,73 +162,5 @@ func TestAdminDeletesIMAPConfig(t *testing.T) {
 	}
 	if _, exists, _ := mailmsg.ReadIMAPConfigPayload(srv.userIMAPConfigPath(member.ID), srv.imapConfigKeyPath); exists {
 		t.Fatal("config still present")
-	}
-}
-
-func TestAdminAssignsManagedCardDAVClient(t *testing.T) {
-	allowLoopbackOutboundForTest(t)
-	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
-	defer fake.Close()
-	srv, admin, member := adminAndMember(t)
-	rec := doJSONAs(t, srv, admin.ID, http.MethodPut, "/api/users/"+member.ID+"/carddav-client", map[string]any{
-		"serverUrl": fake.URL + "/dav/", "username": "m", "password": "s3cret", "managed": true,
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	stored, exists, err := readCardDAVClientConfigPayload(srv.userCardDAVClientConfigPath(member.ID), srv.imapConfigKeyPath)
-	if err != nil || !exists || !stored.Managed || stored.Password != "s3cret" {
-		t.Fatalf("stored=%+v exists=%v err=%v", stored, exists, err)
-	}
-	if rec := doJSONAs(t, srv, member.ID, http.MethodDelete, "/api/contacts/carddav-client/config", nil); rec.Code != http.StatusForbidden {
-		t.Fatalf("member delete while locked: status=%d", rec.Code)
-	}
-}
-
-func TestAdminCardDAVClientRejectsPlainHTTP(t *testing.T) {
-	srv, admin, member := adminAndMember(t)
-	rec := doJSONAs(t, srv, admin.ID, http.MethodPut, "/api/users/"+member.ID+"/carddav-client", map[string]any{
-		"serverUrl": "http://contacts.example.test/dav/", "username": "m", "password": "p",
-	})
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want 400", rec.Code)
-	}
-}
-
-func TestAdminCardDAVClientBlankPasswordKeepsStored(t *testing.T) {
-	allowLoopbackOutboundForTest(t)
-	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
-	defer fake.Close()
-	srv, admin, member := adminAndMember(t)
-	doJSONAs(t, srv, admin.ID, http.MethodPut, "/api/users/"+member.ID+"/carddav-client", map[string]any{
-		"serverUrl": fake.URL + "/dav/", "username": "m", "password": "keep-me", "managed": true,
-	})
-
-	// Seed sync state as if an unattended sync had already run, the way it
-	// would between two admin edits in production.
-	cfgPath := srv.userCardDAVClientConfigPath(member.ID)
-	seeded, _, err := readCardDAVClientConfigPayload(cfgPath, srv.imapConfigKeyPath)
-	if err != nil {
-		t.Fatalf("read seed: %v", err)
-	}
-	seeded.LastSyncedAt = "2026-01-01T00:00:00Z"
-	seeded.LastSyncImported = 3
-	seeded.AddressBookPath = "/carddav/33/contacts/main/"
-	if err := writeCardDAVClientConfigPayload(cfgPath, srv.imapConfigKeyPath, seeded); err != nil {
-		t.Fatalf("write seed: %v", err)
-	}
-
-	rec := doJSONAs(t, srv, admin.ID, http.MethodPut, "/api/users/"+member.ID+"/carddav-client", map[string]any{
-		"serverUrl": fake.URL + "/dav/", "username": "m", "managed": false,
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	stored, _, _ := readCardDAVClientConfigPayload(cfgPath, srv.imapConfigKeyPath)
-	if stored.Password != "keep-me" || stored.Managed {
-		t.Fatalf("stored=%+v", stored)
-	}
-	if stored.LastSyncedAt != "2026-01-01T00:00:00Z" || stored.LastSyncImported != 3 || stored.AddressBookPath != "/carddav/33/contacts/main/" {
-		t.Fatalf("sync state discarded: stored=%+v", stored)
 	}
 }

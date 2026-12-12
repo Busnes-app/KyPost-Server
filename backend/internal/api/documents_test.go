@@ -260,8 +260,14 @@ func (v *contendedDocuments) Write(context.Context, string, []byte, int64) (int6
 func (*contendedDocuments) Remove(context.Context, string, int64) error    { return vol.ErrStale }
 func (*contendedDocuments) List(context.Context, string) ([]string, error) { return nil, nil }
 
+// Legacy JSON mutations and device sync remain available only on self-hosted servers.
+func selfHostedContactsFixture(t *testing.T) *orgFixture {
+	srv, u := newTestServerWithUser(t)
+	return &orgFixture{t: t, srv: srv, a: orgMember{User: u}}
+}
+
 func TestDocumentContentionAnswers503WithoutCreatingContact(t *testing.T) {
-	fx, _ := newOrgFixture(t)
+	fx := selfHostedContactsFixture(t)
 	fake := &contendedDocuments{}
 	release, err := vol.Mount(fx.srv.userStateDir(fx.a.ID), fake)
 	if err != nil {
@@ -281,7 +287,7 @@ func TestDocumentContentionAnswers503WithoutCreatingContact(t *testing.T) {
 }
 
 func TestDocumentTooLargeAnswers413WithoutCreatingContact(t *testing.T) {
-	fx, _ := newOrgFixture(t)
+	fx := selfHostedContactsFixture(t)
 	fake := &contendedDocuments{failure: vol.ErrTooLarge}
 	release, err := vol.Mount(fx.srv.userStateDir(fx.a.ID), fake)
 	if err != nil {
@@ -324,7 +330,7 @@ func TestDocumentGroupReadErrorPreservesContactAndStatus(t *testing.T) {
 	} {
 		for _, method := range []string{http.MethodPost, http.MethodPut, "sync"} {
 			t.Run(failure.name+"/"+method, func(t *testing.T) {
-				fx, _ := newOrgFixture(t)
+				fx := selfHostedContactsFixture(t)
 				uid := fx.created(fx.a, "/api/contacts", `{"fn":"original"}`, "uid")
 				var deviceID, secret string
 				if method == "sync" {

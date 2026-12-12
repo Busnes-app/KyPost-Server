@@ -177,7 +177,7 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 			user, userErr = s.users.Get(tok.UserID)
 			if userErr == nil {
 				var orgErr error
-				if active, orgErr = s.davAccountActive(user); orgErr != nil {
+				if active, orgErr = s.agentAccountActive(user); orgErr != nil {
 					s.mcpLockout.cancelAttempt(strike)
 					writeUnavailable(w)
 					return
@@ -1310,4 +1310,11 @@ func (t mcpTools) createDraft(ctx context.Context, _ *mcp.CallToolRequest, in dr
 	}
 	t.log("draft", "1", "0")
 	return nil, draftOut{Saved: true, Note: "Saved to Drafts. The user reviews and sends it from KyPost."}, nil
+}
+
+func (s *Server) agentAccountActive(u users.User) (bool, error) {
+	if !u.Active || s.requireAccountRestoreReleased(u) != nil {
+		return false, nil
+	}
+	return s.orgServed(context.Background(), u)
 }

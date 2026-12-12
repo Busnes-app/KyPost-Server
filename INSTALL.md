@@ -2,6 +2,9 @@
 
 ## Before you start
 
+CardDAV has been removed. Save unsynced edits on devices before upgrading. Single-tenant native contact sync remains available. For hosted installations read [the migration notes](docs/API.md#hosted-contacts) before rollout.
+
+
 These steps are for a **new, independent installation** from this repository. Use the
 README’s upgrade/restore procedure for an existing instance. Keep its volumes, keys,
 configuration and Compose overlays; do not replace its environment files with examples.

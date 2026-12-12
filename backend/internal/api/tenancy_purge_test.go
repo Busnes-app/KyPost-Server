@@ -192,7 +192,7 @@ func (px *purgeFixture) assertPurged(t *testing.T) {
 	if after := px.orgDigest(px.b); after != px.bDigest {
 		t.Fatalf("org B changed:\n%s", orgDigestDiff(px.bDigest, after))
 	}
-	if w := px.call(px.b, http.MethodGet, "/api/contacts", "", nil); w.Code != http.StatusOK {
+	if w := px.call(px.b, http.MethodGet, "/api/contact-book", "", nil); w.Code != http.StatusOK {
 		t.Fatal("org B's member lost access", w.Code)
 	}
 	// Tombstones refuse reuse: as an alias anywhere, and as a new member's primary.
@@ -358,7 +358,7 @@ func TestOrgPurgeRunsAgainAfterARestore(t *testing.T) {
 	if err := tenancy.ForgetRestored(ctx, px.db); err != nil {
 		t.Fatal(err)
 	}
-	if w := px.call(px.b, http.MethodGet, "/api/contacts", "", nil); w.Code != http.StatusUnauthorized {
+	if w := px.call(px.b, http.MethodGet, "/api/contact-book", "", nil); w.Code != http.StatusUnauthorized {
 		t.Fatal("an org was served before a poll after the restore", w.Code)
 	}
 	setOrg(t, px.db, orgB, "active", true, `{}`)

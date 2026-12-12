@@ -159,3 +159,41 @@ func TestContactsBulkDeleteWritesOnce(t *testing.T) {
 		t.Error("handleContactsBulkDelete calls store.Delete per id; that is one locked full-file rewrite each")
 	}
 }
+
+// seedContacts writes n contacts, each with the given note text, in one batch.
+// Per-contact Upsert rewrites contacts.json every time, which at address-book
+// scale is minutes of fsyncs; ApplyBatch is one write.
+func seedContacts(t *testing.T, srv *Server, userID string, n int, note string) {
+	t.Helper()
+	store, err := srv.userContactsStore(userID)
+	if err != nil {
+		t.Fatalf("userContactsStore: %v", err)
+	}
+	ops := make([]contacts.BatchOp, 0, n)
+	for i := range n {
+		ops = append(ops, contacts.BatchOp{Contact: contacts.Contact{
+			UID:           fmt.Sprintf("seed-%d", i),
+			FormattedName: fmt.Sprintf("Contact Number %d", i),
+			GivenName:     "Contact",
+			FamilyName:    fmt.Sprintf("Number%d", i),
+			Org:           "A Reasonably Named Organization, Inc.",
+			Title:         "Senior Person Of Some Description",
+			Emails: []contacts.ContactValue{
+				{Label: "work", Value: fmt.Sprintf("contact%d@example.com", i)},
+				{Label: "home", Value: fmt.Sprintf("contact%d@personal.example.com", i)},
+			},
+			Phones: []contacts.ContactValue{
+				{Label: "cell", Value: "+1-555-0100"},
+				{Label: "work", Value: "+1-555-0199"},
+			},
+			Addresses: []contacts.ContactAddress{{
+				Label: "work", Street: "1234 Some Reasonably Long Street Name",
+				City: "Springfield", Region: "IL", PostalCode: "62704", Country: "USA",
+			}},
+			Notes: note,
+		}})
+	}
+	if err := store.ApplyBatch(ops); err != nil {
+		t.Fatalf("ApplyBatch: %v", err)
+	}
+}

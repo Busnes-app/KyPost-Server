@@ -19,7 +19,6 @@ import type { MfaStatus, TotpSetup } from "./security/types";
 import { SignIn } from "./security/sections/SignIn";
 import { Devices } from "./security/sections/Devices";
 import { MailKeys } from "./security/sections/MailKeys";
-import { CardDavAccess } from "../settings/sections/CardDavAccess";
 import { AgentAccess } from "./security/sections/AgentAccess";
 import { MailExport } from "../settings/sections/MailExport";
 import { MailImport } from "../settings/sections/MailImport";
@@ -31,8 +30,6 @@ export function SecurityPage() {
   // In the URL so the prose elsewhere ("pair a device on Security's Devices
   // tab") can be a link, and so a reload keeps you where you were.
   const [searchParams, setSearchParams] = useSearchParams();
-  // /api/auth/me sets nativeOnly exactly when the server is multi-tenant, the
-  // same switch that refuses CardDAV passwords server-side.
   const hosted = Boolean(useAuth().nativeOnly);
   const activeTab = resolveSecurityTab(searchParams.get("tab"), hosted);
   const tabs = visibleSecurityTabs(hosted);
@@ -45,30 +42,15 @@ export function SecurityPage() {
       .catch(() => setIssuerUrl(""));
   }, [hosted]);
 
-  // A generated CardDAV app password is shown once and is not re-fetchable, so
-  // unmounting the CardDAV tab while one is on screen destroys the only copy.
-  // While one is showing, tab switches are blocked rather than allowed to
-  // discard it silently. The way out is CardDavAccess's own Copy/Done control,
-  // which clears this flag. Moved here with the section itself: the guard used
-  // to live on Configuration, and CardDavAccess is no longer rendered there.
-  // lib/secretHold covers the other half: a sidebar link never reaches this.
-  const [davPasswordRevealed, setDavPasswordRevealed] = useState(false);
-  // The same for a new AI agent token.
   const [agentTokenRevealed, setAgentTokenRevealed] = useState(false);
   const [tabSwitchBlockedMessage, setTabSwitchBlockedMessage] = useState("");
   useEffect(() => {
-    if (!davPasswordRevealed && !agentTokenRevealed) {
+    if (!agentTokenRevealed) {
       setTabSwitchBlockedMessage("");
     }
-  }, [davPasswordRevealed, agentTokenRevealed]);
+  }, [agentTokenRevealed]);
 
   function setActiveTab(tab: SecurityTab) {
-    if (davPasswordRevealed) {
-      setTabSwitchBlockedMessage(
-        "Copy or dismiss the generated CardDAV password before switching tabs — it will not be shown again."
-      );
-      return;
-    }
     if (agentTokenRevealed) {
       setTabSwitchBlockedMessage("Copy the new AI agent token and choose “Done — I saved it” before switching tabs — it will not be shown again.");
       return;
@@ -346,13 +328,7 @@ export function SecurityPage() {
             setUnlockOpen={setUnlockOpen}
             onGoToSignIn={hosted ? undefined : () => setActiveTab("signin")}
           />
-          {hosted ? <CardDavAccess revokeOnly /> : null}
         </Tabs.Panel>
-        {tabs.includes("carddav") ? (
-          <Tabs.Panel value="carddav" className="sec-layout">
-            <CardDavAccess onRevealedPasswordChange={setDavPasswordRevealed} />
-          </Tabs.Panel>
-        ) : null}
         <Tabs.Panel value="agents" className="sec-layout">
           <AgentAccess onRevealedTokenChange={setAgentTokenRevealed} />
         </Tabs.Panel>

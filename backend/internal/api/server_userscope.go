@@ -305,13 +305,6 @@ func (s *Server) userCardDAVAuthPath(userID string) string {
 	return filepath.Join(s.userConfigDir(userID), "carddav-auth.json")
 }
 
-// userCardDAVClientConfigPath is where the user's outbound CardDAV client
-// credentials (for pulling contacts from an external CardDAV server) are
-// stored, encrypted at rest the same way as imap-config.json.
-func (s *Server) userCardDAVClientConfigPath(userID string) string {
-	return filepath.Join(s.userConfigDir(userID), "carddav-client.json")
-}
-
 func (s *Server) validateUserStorage(userID string) (string, error) {
 	if s.users == nil {
 		return "", nil
@@ -402,6 +395,9 @@ func (s *Server) storeFor(r *http.Request) (*state.Store, error) {
 
 func (s *Server) userContactsStore(userID string) (*contacts.Store, error) {
 	return getOrCreateUserStore(&s.userMu, s.userContacts, s.userLastSeen, &s.userStoreFlight, "contacts", userID, func() (*contacts.Store, error) {
+		if s.multiTenant() {
+			return contacts.NewHosted(s.userStateDir(userID))
+		}
 		return contacts.New(s.userStateDir(userID))
 	})
 }
@@ -1011,44 +1007,14 @@ func (s *Server) sweepDeviceIndex() int {
 	return removed
 }
 
-// revokeAllUserCredentials cuts off every way this account can currently
-// authenticate. There are four, not two:
-//
-//  1. web sessions          (revokeUserSessions)
-//  2. paired devices        (revokeUserDevices)
-//  3. CardDAV Basic Auth    (davCredentials)
-//  4. a linked SSO identity (users.RevokeSSOLink)
-//
-// The third was missed by every admin revocation path, because withDAVBasicAuth
-// consults its verified-credential cache BEFORE it looks the account up and
-// checks u.Active. A deactivated account therefore kept full read/write on its
-// contacts over CardDAV for up to davCredentialTTL — bounded at 90s, but
-// silently.
-//
-// The fourth was missed for the same shape of reason: handleSSOCallback
-// resolves a sign-in purely through GetBySSOSub plus an Active check, so a
-// stored subject is a credential and nothing here touched it. An attacker who
-// bound their own directory identity to a hijacked session's account kept a
-// working front door through the victim's password change, through an admin
-// reset, and through clear-MFA. A reactivated account has to re-link, exactly
-// as it has to re-pair its devices and re-create its CardDAV password.
-//
-// The fourth is also the only one revoked by FLAG rather than by erasure, and
-// the only one that is sometimes skipped. Both follow from the subject being
-// two things at once — see users.User.SSOLinkRevokedAt and HasLocalCredential.
-//
-// One function rather than three lines repeated in
-// deactivate/reset-password/clear-MFA, so a fourth credential type is added only
-// here. The DAV cache has no per-user index (its keys are salted hashes of
-// username+password), so invalidation clears the whole map; that costs other
-// users at most one extra verification on their next sync.
+// revokeAllUserCredentials also clears historical app passwords on upgraded installations.
 func (s *Server) revokeAllUserCredentials(u users.User) error {
 	return s.revokeAllUserCredentialsExcept(u, "")
 }
 
 // revokeAllUserCredentialsExcept is revokeAllUserCredentials with one session
 // spared. The self-service password change needs this: it must cut off devices
-// and CardDAV exactly like the admin paths do, but logging the user out of the
+// exactly like the admin paths do, but logging the user out of the
 // tab they just changed their password in would be a surprising way to answer
 // "I secured my account".
 func (s *Server) revokeAllUserCredentialsExcept(u users.User, keepSessionToken string) error {
@@ -1086,13 +1052,7 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 		errs = append(errs, err)
 	}
 	s.dropPendingDevicesLocked(u.ID)
-	// Delete the credential, not just the cache entry. invalidateUser clears an
-	// in-memory verification cache, but the hash lives in carddav-auth.json,
-	// so readDAVPassword loaded it again on the next request and minted a fresh
-	// AuthContext. A stolen app password therefore survived admin reset-password,
-	// admin clear-MFA and the self-service password change.
-	// Under rehashDAVAppPassword's file lock: an in-flight hash upgrade that
-	// re-read the file before this delete would otherwise write it back.
+	// Remove any legacy app-password hash retained by an upgrade.
 	if err := vol.OpenDocument(s.userCardDAVAuthPath(u.ID)).Update(func() error {
 		if err := vol.RemoveFile(s.userCardDAVAuthPath(u.ID)); err != nil && !os.IsNotExist(err) {
 			return err
@@ -1162,7 +1122,6 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 		errs = append(errs, fmt.Errorf("revoke subscriber id: %w", err))
 	}
 
-	s.davCredentials.invalidateUser(u.Username)
 	return errors.Join(errs...)
 }
 

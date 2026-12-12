@@ -1,3 +1,4 @@
+import { setContactSession } from "./contactBook";
 // Hosted mail key (App Keyring Integration design, row 7). KyIdentity hands this browser a
 // 32-byte subkey in the URL fragment; it becomes the cache key (non-extractable) that wraps the
 // OpenPGP keyring as `keyring/1` envelopes. No passphrase, no recovery file, no import.
@@ -140,6 +141,7 @@ async function wipeSeedByScan(): Promise<void> {
 
 /** Run once per page load, after /api/auth/me shows a hosted member's key scope. */
 export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
+  setContactSession({ scope, load: () => loadCachedKek(getStore(), scopeList(scope)) });
   set({ status: "checking" });
   const redirectUri = `${location.origin}/api/auth/oidc/callback`;
   let fresh = false;
@@ -267,6 +269,7 @@ export async function retryHostedSetup(scope: KeyringScope): Promise<void> {
 
 /** Sign-out, back-channel logout or a scope change: the cached key goes with the session. */
 export async function forgetHostedKeyring(): Promise<void> {
+  setContactSession();
   fragment = null;
   sessionStorage.removeItem(PENDING);
   sessionStorage.removeItem(RESTARTED);

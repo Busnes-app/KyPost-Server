@@ -1,0 +1,102 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+)
+
+func TestCardDAVRetired(t *testing.T) {
+	s, admin, member := adminAndMember(t)
+	for _, test := range []struct{ method, path string }{
+		{"PROPFIND", "/dav/alice/contacts/"}, {"GET", "/.well-known/carddav"},
+		{"POST", "/api/contacts/dav-password"}, {"POST", "/api/contacts/carddav-client/config"},
+		{"POST", "/api/contacts/carddav-client/sync"}, {"PUT", "/api/users/" + member.ID + "/carddav-client"},
+	} {
+		w := doJSONAs(t, s, admin.ID, test.method, test.path, nil)
+		if w.Code != 404 && w.Code != 405 && w.Code != 410 {
+			t.Errorf("%s: %d", test.path, w.Code)
+		}
+	}
+}
+
+func TestHostedContactBook(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	cookie := sessionCookieFrom(signInRecorder(t, srv, idp, map[string]any{"sub": "alice", "preferred_username": "u_alice", "sid": "contacts", "roles": []string{}, "org_id": orgA}))
+	if cookie == nil {
+		t.Fatal("no session")
+	}
+	sess, _, _ := srv.lookupSession(context.Background(), cookie.Value)
+	call := func(method, path string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.AddCookie(cookie)
+		req.AddCookie(&http.Cookie{Name: "csrf_token", Value: sess.CSRFToken})
+		req.Header.Set("X-CSRF-Token", sess.CSRFToken)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, req)
+		return w
+	}
+	store, err := contacts.New(srv.userStateDir(u.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := store.Upsert(contacts.Contact{FormattedName: "Legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := call("GET", "/api/contact-book", nil)
+	if get.Code != 200 || !bytes.Contains(get.Body.Bytes(), []byte("Legacy")) {
+		t.Fatal(get.Code, get.Body.String())
+	}
+	photo := map[string]any{"envelope": append([]byte{1}, make([]byte, 40)...), "migration": true, "restart": true}
+	if w := call("POST", "/api/contact-book/photos", photo); w.Code != 409 {
+		t.Fatal("staging without a storage grant", w.Code)
+	}
+	seq, grant, err := tenancy.NextStorageSeq(t.Context(), db, orgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.Ceiling, grant.Expires = 1<<30, time.Now().Add(time.Minute)
+	if err := tenancy.SetGrant(t.Context(), db, orgA, seq, grant); err != nil {
+		t.Fatal(err)
+	}
+	stage := call("POST", "/api/contact-book/photos", photo)
+	var saved struct {
+		Ref string `json:"ref"`
+	}
+	if stage.Code != 200 || json.Unmarshal(stage.Body.Bytes(), &saved) != nil || saved.Ref == "" {
+		t.Fatal(stage.Code, stage.Body.String())
+	}
+	if !srv.bookPhotosFit(u.ID, []string{saved.Ref, saved.Ref}) || srv.bookPhotosFit(u.ID, []string{"../bad"}) {
+		t.Fatal("photo budget must count unique owned references")
+	}
+	payload := map[string]any{"subject": "alice", "org": orgA, "revision": c.Rev, "book": contacts.SealedBook{Photos: []string{saved.Ref}, Envelope: append([]byte{1}, make([]byte, 40)...)}}
+	if w := call("PUT", "/api/contact-book", payload); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := call("PUT", "/api/contact-book", payload); w.Code != 409 {
+		t.Fatal("stale write", w.Code)
+	}
+	if w := call("GET", "/api/contact-book", nil); w.Code != 200 || bytes.Contains(w.Body.Bytes(), []byte("Legacy")) {
+		t.Fatal("legacy visible", w.Code)
+	}
+	if w := call("POST", "/api/contact-book/photos", photo); w.Code != 409 {
+		t.Fatal("migration after publication", w.Code)
+	}
+	if w := call("GET", "/api/contact-book/photos/"+saved.Ref, nil); w.Code != 200 {
+		t.Fatal("published photo lost", w.Code)
+	}
+	if w := call("POST", "/api/contacts", map[string]string{"fn": "plaintext"}); w.Code != 404 && w.Code != 405 {
+		t.Fatal("plaintext route", w.Code)
+	}
+}

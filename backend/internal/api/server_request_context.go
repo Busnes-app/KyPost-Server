@@ -261,8 +261,8 @@ func warnOnRetiredProxyEnv(logger *logging.Logger) {
 		return
 	}
 	logger.Error("TRUST_PROXY_HEADERS is set but is RETIRED and ignored, and TRUSTED_PROXY_CIDRS is empty: " +
-		"forwarded headers are NOT being trusted. Session cookies will not be marked Secure and the login, " +
-		"CardDAV and device lockouts are keying off your proxy's address instead of the caller's. " +
+		"forwarded headers are NOT being trusted. Session cookies will not be marked Secure and the login and " +
+		"device lockouts are keying off your proxy's address instead of the caller's. " +
 		"Set TRUSTED_PROXY_CIDRS to your reverse proxy's address (see docs/Reverse_Proxy_Networking.md) to restore the previous behaviour.")
 }
 
@@ -314,7 +314,7 @@ func (s *Server) warnOnUnusedProxyHeaders(r *http.Request) {
 	}
 	unusedProxyHeaderWarning.Do(func() {
 		s.logger.Error("TRUSTED_PROXY_CIDRS is empty but requests are arriving with forwarding headers, so they "+
-			"are being ignored: every caller is being keyed as the proxy's own address. The login, CardDAV, "+
+			"are being ignored: every caller is being keyed as the proxy's own address. The login, "+
 			"device and proof-of-work lockouts and the WKD rate limit therefore share ONE bucket for all "+
 			"callers (enough failures from anyone locks out everyone), and the MFA sign-in approval push "+
 			"reports the proxy's address rather than the person signing in. Set TRUSTED_PROXY_CIDRS to your "+

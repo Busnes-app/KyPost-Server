@@ -206,7 +206,6 @@ type Server struct {
 	// reviewPairingLockout is review pairing's own per-account table (its
 	// verifyLogin accountLockout), so that route can never fill loginLockout.
 	reviewPairingLockout *failureLockout
-	davLockout           *failureLockout
 	// mcpLockout and mcpUserLockout count failed /mcp bearer tokens per client
 	// address and per token owner; see withMCPAuth.
 	mcpLockout     *failureLockout
@@ -263,7 +262,6 @@ type Server struct {
 	deliverabilityCooldown   *keyedLimiter
 	dnsResolver              mailmsg.DNSResolver // replaced by tests
 	dkimNow                  func() time.Time    // replaced by tests
-	davNow                   func() time.Time    // replaced by tests
 	captchaVerifier          captcha.Verifier
 	captchaProvider          captcha.Provider
 	captchaSiteKey           string
@@ -405,8 +403,7 @@ type Server struct {
 	// deviceRescan throttles full device-index rebuilds. A rebuild opens every
 	// account's SQLite store, and an unauthenticated caller can force a cache
 	// miss on every request just by varying the device id.
-	deviceRescan   *keyedLimiter
-	davCredentials davCredentialCache
+	deviceRescan *keyedLimiter
 
 	// wkdStore is the single instance-level WKD domain-claim store, injected
 	// once at construction (NewServer) and shared with the poller process —
@@ -559,10 +556,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		subIndex:                 map[string]string{},
 		deviceIndex:              map[string]string{},
 		deviceReserving:          map[string]int{},
-		davCredentials:           newDAVCredentialCache(),
 		loginLockout:             newLoginLockout(),
 		reviewPairingLockout:     newLoginLockout(),
-		davLockout:               newFailureLockout(davMaxFailures, davLockoutFor),
 		mcpLockout:               newFailureLockout(mcpMaxFailuresPerIP, mcpLockoutFor),
 		mcpUserLockout:           newFailureLockout(mcpMaxFailuresPerUser, mcpLockoutFor),
 		mcpCallLimiter:           newKeyedLimiter(mcpCallBurst, mcpCallRefillPerSec),
@@ -591,7 +586,6 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		deliverabilityCooldown:   newCooldown(10 * time.Second),
 		dnsResolver:              net.DefaultResolver,
 		dkimNow:                  time.Now,
-		davNow:                   time.Now,
 		captchaVerifier:          captchaVerifier,
 		captchaProvider:          captchaProvider,
 		captchaSiteKey:           captchaSiteKey,
@@ -610,7 +604,6 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		ssoLifecycle:             sso.NewLifecycleStore(configDir),
 	}
 	// CheckEnv refused a bad topic or configuration set at startup; nil keeps feedback off.
-	s.davCredentials.now = s.currentDAVTime
 	s.sesVerifier, _ = config.SESVerifier()
 	s.ssoLifecycle.Purged = s.mailboxPurged
 	if globalStore != nil {
@@ -874,9 +867,6 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/users/{id}/imap-config", s.withRefusedAdmin(s.handleAdminUserIMAPConfig))
 	mux.HandleFunc("PUT /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))
 	mux.HandleFunc("DELETE /api/users/{id}/imap-config", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserIMAPConfig))))
-	mux.HandleFunc("GET /api/users/{id}/carddav-client", s.withRefusedAdmin(s.handleAdminUserCardDAVClient))
-	mux.HandleFunc("PUT /api/users/{id}/carddav-client", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserCardDAVClient))))
-	mux.HandleFunc("DELETE /api/users/{id}/carddav-client", s.withRefusedAdmin(withActionDigest(s.withAdminStepUp(s.handleAdminUserCardDAVClient))))
 	mux.HandleFunc("GET /api/ollama/version", s.withAuth(s.handleOllamaVersion))
 	mux.HandleFunc("GET /api/server/version", s.withPlatformAdmin(s.handleServerVersion))
 	mux.HandleFunc("GET /api/tuning", s.withAuth(s.handleTuning))
@@ -976,40 +966,38 @@ func (s *Server) routesAgents(mux *http.ServeMux) {
 	mux.HandleFunc("GET /agent/skills/kypost/SKILL.md", withPublicRoute(s.handleAgentSkill))
 }
 
-// routesContacts registers the address book, groups, and the CardDAV
-// server surface (which authenticates via HTTP Basic, not a session).
 func (s *Server) routesContacts(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/contacts", s.withAuth(s.handleContacts))
-	mux.HandleFunc("POST /api/contacts", s.withAuth(s.handleContacts))
-	mux.HandleFunc("POST /api/contacts/dedupe", s.withMailAuth(s.handleContactsDedupe))
-	mux.HandleFunc("GET /api/contacts/search", s.withAuth(s.handleContactsSearch))
-	mux.HandleFunc("POST /api/contacts/bulk-delete", s.withAuth(s.handleContactsBulkDelete))
-	mux.HandleFunc("GET /api/contacts/export", s.withAuth(s.handleContactsExport))
-	mux.HandleFunc("POST /api/contacts/import", withUploadDeadline(s.withAuth(s.handleContactsImport)))
-	mux.HandleFunc("GET /api/contacts/dav-password", s.withAuth(s.handleContactsDAVPassword))
-	mux.HandleFunc("POST /api/contacts/dav-password", s.withAuth(s.withSameOrigin(withActionDigest(s.handleContactsDAVPassword))))
-	mux.HandleFunc("DELETE /api/contacts/dav-password", s.withAuth(s.handleContactsDAVPassword))
-	mux.HandleFunc("GET /api/contacts/carddav-client/config", s.withAuth(s.handleContactsCardDAVClientConfig))
-	mux.HandleFunc("POST /api/contacts/carddav-client/config", s.withAuth(s.handleContactsCardDAVClientConfig))
-	mux.HandleFunc("DELETE /api/contacts/carddav-client/config", s.withAuth(s.handleContactsCardDAVClientConfig))
-	mux.HandleFunc("POST /api/contacts/carddav-client/sync", s.withAuth(s.handleContactsCardDAVClientSync))
-	mux.HandleFunc("GET /api/contacts/{id}", s.withAuth(s.handleContactByID))
-	mux.HandleFunc("PUT /api/contacts/{id}", s.withAuth(s.handleContactByID))
-	mux.HandleFunc("DELETE /api/contacts/{id}", s.withAuth(s.handleContactByID))
-	mux.HandleFunc("GET /api/contacts/sync", withDeviceAuth(s.handleContactsSync))
-	mux.HandleFunc("POST /api/contacts/sync", withDeviceAuth(s.handleContactsSync))
 	mux.HandleFunc("GET /api/client/version", withDeviceAuth(s.handleClientVersion))
-	mux.HandleFunc("POST /api/contacts/{id}/photo", withUploadDeadline(s.withAuth(s.handleContactPhoto)))
-	mux.HandleFunc("GET /api/contacts/{id}/photo", s.withMailAuth(s.handleContactPhoto))
-	mux.HandleFunc("DELETE /api/contacts/{id}/photo", s.withAuth(s.handleContactPhoto))
-	mux.HandleFunc("POST /api/contacts/{id}/self", s.withAuth(s.handleContactSelf))
-	mux.HandleFunc("POST /api/contacts/{id}/pgp-key/confirm", s.withAuth(s.withSameOrigin(withActionDigest(s.handleContactPGPKeyConfirm))))
-	mux.HandleFunc("GET /api/groups", s.withMailAuth(s.handleGroups))
-	mux.HandleFunc("POST /api/groups", s.withAuth(s.handleGroups))
-	mux.HandleFunc("PUT /api/groups/{id}", s.withAuth(s.handleGroupByID))
-	mux.HandleFunc("DELETE /api/groups/{id}", s.withAuth(s.handleGroupByID))
-	mux.Handle("/.well-known/carddav", s.withDAVBasicAuth(http.HandlerFunc(s.handleCardDAV)))
-	mux.Handle(davPrefix+"/", s.withDAVBasicAuth(http.HandlerFunc(s.handleCardDAV)))
+	if s.multiTenant() {
+		mux.HandleFunc("GET /api/contact-book/photos/{ref}", s.withBookMember(s.bookPhoto))
+		mux.HandleFunc("POST /api/contact-book/photos", withUploadDeadline(s.withBookMember(s.withSameOrigin(s.bookPhoto))))
+		mux.HandleFunc("GET /api/contact-book", s.withBookMember(s.handleContactBook))
+		mux.HandleFunc("PUT /api/contact-book", s.withBookMember(s.withSameOrigin(s.handleContactBook)))
+		mux.HandleFunc("POST /api/contact-book/confirm", s.withBookMember(s.withSameOrigin(withActionDigest(s.confirmBookKey))))
+		mux.HandleFunc("GET /api/contacts/{id}/photo", s.withBookMember(s.handleContactPhoto))
+	} else {
+		mux.HandleFunc("GET /api/contacts", s.withAuth(s.handleContacts))
+		mux.HandleFunc("POST /api/contacts", s.withAuth(s.handleContacts))
+		mux.HandleFunc("POST /api/contacts/dedupe", s.withMailAuth(s.handleContactsDedupe))
+		mux.HandleFunc("GET /api/contacts/search", s.withAuth(s.handleContactsSearch))
+		mux.HandleFunc("POST /api/contacts/bulk-delete", s.withAuth(s.handleContactsBulkDelete))
+		mux.HandleFunc("GET /api/contacts/export", s.withAuth(s.handleContactsExport))
+		mux.HandleFunc("POST /api/contacts/import", withUploadDeadline(s.withAuth(s.handleContactsImport)))
+		mux.HandleFunc("GET /api/contacts/{id}", s.withAuth(s.handleContactByID))
+		mux.HandleFunc("PUT /api/contacts/{id}", s.withAuth(s.handleContactByID))
+		mux.HandleFunc("DELETE /api/contacts/{id}", s.withAuth(s.handleContactByID))
+		mux.HandleFunc("GET /api/contacts/sync", withDeviceAuth(s.handleContactsSync))
+		mux.HandleFunc("POST /api/contacts/sync", withDeviceAuth(s.handleContactsSync))
+		mux.HandleFunc("POST /api/contacts/{id}/photo", withUploadDeadline(s.withAuth(s.handleContactPhoto)))
+		mux.HandleFunc("GET /api/contacts/{id}/photo", s.withMailAuth(s.handleContactPhoto))
+		mux.HandleFunc("DELETE /api/contacts/{id}/photo", s.withAuth(s.handleContactPhoto))
+		mux.HandleFunc("POST /api/contacts/{id}/self", s.withAuth(s.handleContactSelf))
+		mux.HandleFunc("POST /api/contacts/{id}/pgp-key/confirm", s.withAuth(s.withSameOrigin(withActionDigest(s.handleContactPGPKeyConfirm))))
+		mux.HandleFunc("GET /api/groups", s.withMailAuth(s.handleGroups))
+		mux.HandleFunc("POST /api/groups", s.withAuth(s.handleGroups))
+		mux.HandleFunc("PUT /api/groups/{id}", s.withAuth(s.handleGroupByID))
+		mux.HandleFunc("DELETE /api/groups/{id}", s.withAuth(s.handleGroupByID))
+	}
 }
 
 // routesPGP registers key management, recipient/keyserver lookup,
@@ -1425,7 +1413,6 @@ func (s *Server) logSaturatedLockouts() {
 		"login":           s.loginLockout,
 		"login_ip":        s.loginIPLockout,
 		"review_pairing":  s.reviewPairingLockout,
-		"dav":             s.davLockout,
 		"mcp":             s.mcpLockout,
 		"mcp_user":        s.mcpUserLockout,
 		"mfa":             s.mfaLockout,
