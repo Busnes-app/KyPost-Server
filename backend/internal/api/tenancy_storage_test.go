@@ -298,7 +298,7 @@ func orgUsageNow(t *testing.T, srv *Server, org string) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := srv.orgUsage(ids, nil, nil, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
+	n, err := srv.orgUsage(ids, nil, nil, nil, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -856,5 +856,83 @@ func TestReportDueStorageCatchesWriterPausedBetweenReserveAndCommit(t *testing.T
 	check(fx, srv.reportDueStorage(ctx, now.Add(5*time.Minute)))
 	if reads.Load() != 0 || len(idp.reports) != 0 {
 		t.Fatalf("after stable scan, quiet pass did reads=%d reports=%v, want 0", reads.Load(), idp.reports)
+	}
+}
+
+// Moving a held message into its mailbox during a storage report must neither double-count
+// it (held snapshot taken before mailbox read) nor drop it (moved between batched mailbox
+// read and post-scan held snapshot), so an org near its storage ceiling keeps its exact
+// headroom.
+func TestOrgStorageReportDoesNotDoubleCountImportedHeldMail(t *testing.T) {
+	for _, stage := range []string{"before_mailbox", "after_mailbox"} {
+		t.Run(stage, func(t *testing.T) {
+			fx, _ := newOrgFixture(t)
+			srv, ctx := fx.srv, context.Background()
+			holding, err := ingress.Open(filepath.Join(srv.stateDir, "receiving"), ingress.ReceivingLimits)
+			check(fx, err)
+			defer holding.Close()
+
+			issuer := srv.ssoStore.Load().IssuerURL
+			check(fx, holding.SetRoute(ctx, ingress.Route{
+				Address: "member-a@example.test", Issuer: issuer, Subject: "member-a",
+				Mailbox: fx.a.ID, Generation: 1, Active: true, ValidUntil: time.Now().Add(time.Hour),
+			}))
+			deliveryID := "held-import-" + stage
+			raw := mailmsg.Message{
+				From: "sender@outside.test", To: []string{"member-a@example.test"},
+				Subject: "held import", Body: strings.Repeat("import ", 300),
+			}.Build()
+			check(fx, holding.Bind(ctx, purgeGateway, deliveryID, "sender@outside.test", "member-a@example.test"))
+			check(fx, holding.Accept(ctx, purgeGateway, deliveryID, "sender@outside.test", bytes.NewReader(raw)))
+			heldBytes, err := holding.HeldBytes(ctx, fx.a.ID)
+			check(fx, err)
+			if heldBytes == 0 {
+				t.Fatal("nothing held")
+			}
+
+			boxA := fx.openMailbox(fx.a)
+			var imported atomic.Bool
+			var importErr error
+			storageScanHook = func(got string) {
+				if got != stage || !imported.CompareAndSwap(false, true) {
+					return
+				}
+				d, err := holding.Get(ctx, purgeGateway, deliveryID)
+				if err != nil {
+					importErr = err
+					return
+				}
+				if err := holding.ImportMailbox(ctx, d, "INBOX", boxA); err != nil {
+					importErr = err
+					return
+				}
+				if _, err := holding.Complete(ctx, purgeGateway, deliveryID, map[string]ingress.Done{fx.a.ID: ingress.Imported}); err != nil {
+					importErr = err
+					return
+				}
+			}
+			t.Cleanup(func() { storageScanHook = nil })
+
+			idp := newStorageIdP(t)
+			check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
+			check(fx, srv.reportStorage(ctx))
+			if importErr != nil {
+				t.Fatalf("interleaved import failed: %v", importErr)
+			}
+			if !imported.Load() {
+				t.Fatalf("storageScanHook(%q) did not run", stage)
+			}
+			stored := orgUsageNow(t, srv, orgA)
+			if stored == 0 {
+				t.Fatal("imported message did not land in mailbox")
+			}
+			repA, ok := idp.report(orgA)
+			if !ok {
+				t.Fatal("org A was not reported")
+			}
+			if repA.UsedBytes != stored {
+				t.Fatalf("stage %s: org A reported %d bytes, want %d stored (held was %d; double-count would be %d)", stage, repA.UsedBytes, stored, heldBytes, stored+heldBytes)
+			}
+		})
 	}
 }

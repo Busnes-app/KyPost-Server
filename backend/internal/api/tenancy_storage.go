@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -32,6 +33,10 @@ const storageRefreshLead = tenancy.GrantTTL / 2
 // readOrgMailboxUsage is the report's per-mailbox storage-read seam; writes never call it.
 var readOrgMailboxUsage = mailbox.ReadUsage
 
+// storageScanHook, when set by tests, runs at chunk measurement boundaries so tests can
+// interleave holding imports between held-byte and mailbox-usage reads.
+var storageScanHook func(stage string)
+
 // reportMailboxes reads the ledger's mailbox rows once for a whole report and answers each
 // member from them. It only sizes storage and grants nothing. If the one read fails, each
 // member is read on its own, so a bad row skips one org as before.
@@ -48,7 +53,10 @@ func (s *Server) reportMailboxes() func(id string) ([]sso.NativeMailbox, error) 
 }
 
 // orgUsage measures only the supplied members' mailboxes and photos, during a report.
-func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, mailboxUsages map[string]mailbox.Usage, held func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
+// Mailboxes present in mailboxUsages pair with the post-scan heldByMailbox snapshot;
+// unbatched mailboxes read mailbox usage first and live held bytes second so an import
+// moving a message out of holding cannot be double-counted.
+func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, mailboxUsages map[string]mailbox.Usage, heldByMailbox map[string]int64, heldLive func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
 	var total int64
 	for _, id := range ids {
 		photos, ok := photoBytes[id]
@@ -69,19 +77,61 @@ func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, mailboxUsag
 			}
 			dir := filepath.Join(m.Dir, "mailbox")
 			u, ok := mailboxUsages[dir]
-			if !ok {
+			var h int64
+			if ok {
+				h = heldByMailbox[m.ID]
+			} else {
 				if u, err = readOrgMailboxUsage(dir); err != nil {
 					return 0, err
 				}
-			}
-			h, err := held(m.ID)
-			if err != nil {
-				return 0, err
+				if h, err = heldLive(m.ID); err != nil {
+					return 0, err
+				}
 			}
 			total += u.Bytes + h
 		}
 	}
 	return total, nil
+}
+
+func batchMailboxUsage() bool {
+	return dbbackend.Postgres() && reflect.ValueOf(readOrgMailboxUsage).Pointer() == reflect.ValueOf(mailbox.ReadUsage).Pointer()
+}
+
+func chunkHasHeld(orgs []tenancy.StorageReportOrg, mailboxesOf func(id string) ([]sso.NativeMailbox, error), held map[string]int64) bool {
+	if len(held) == 0 {
+		return false
+	}
+	for _, org := range orgs {
+		for _, id := range org.UserIDs {
+			boxes, err := mailboxesOf(id)
+			if err != nil {
+				continue
+			}
+			for _, m := range boxes {
+				if held[m.ID] > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func dropShrunkHeld(orgs []tenancy.StorageReportOrg, mailboxesOf func(id string) ([]sso.NativeMailbox, error), usages map[string]mailbox.Usage, before, after map[string]int64) {
+	for _, org := range orgs {
+		for _, id := range org.UserIDs {
+			boxes, err := mailboxesOf(id)
+			if err != nil {
+				continue
+			}
+			for _, m := range boxes {
+				if m.Dir != "" && after[m.ID] < before[m.ID] {
+					delete(usages, filepath.Join(m.Dir, "mailbox"))
+				}
+			}
+		}
+	}
 }
 
 // mailboxUsagesOf reads every member mailbox's usage counters for orgs across bounded
@@ -225,17 +275,14 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 	if len(orgs) == 0 {
 		return nil
 	}
-	// Open the spool once per report and read pending bytes for all mailboxes in one scan.
+	// Open the spool once per report; each chunk coordinates held-byte snapshots with
+	// mailbox reads so an import moving a message out of holding is never double-counted.
 	return s.withHolding(func(h *ingress.Store) error {
-		var heldByMailbox map[string]int64
-		if h != nil {
-			var err error
-			if heldByMailbox, err = h.HeldBytesByMailbox(ctx); err != nil {
-				return err
+		heldLive := func(id string) (int64, error) {
+			if h == nil {
+				return 0, nil
 			}
-		}
-		heldOf := func(id string) (int64, error) {
-			return heldByMailbox[id], nil
+			return h.HeldBytes(ctx, id)
 		}
 		mailboxesOf := s.reportMailboxes()
 		var batch []tenancy.StorageReport
@@ -285,11 +332,42 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 				sums := make([]int64, 0, len(chunk))
 				photos := s.photoBytesOf(chunk)
 				var usages map[string]mailbox.Usage
-				if round == 0 {
+				var heldByMailbox map[string]int64
+				if round == 0 && batchMailboxUsage() {
+					var heldBefore map[string]int64
+					if h != nil {
+						var err error
+						if heldBefore, err = h.HeldBytesByMailbox(ctx); err != nil {
+							return err
+						}
+					}
+					if storageScanHook != nil {
+						storageScanHook("before_mailbox")
+					}
 					usages = s.mailboxUsagesOf(ctx, chunk, mailboxesOf)
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if storageScanHook != nil {
+						storageScanHook("after_mailbox")
+					}
+					if h != nil && len(usages) > 0 {
+						if chunkHasHeld(chunk, mailboxesOf, heldBefore) {
+							var err error
+							if heldByMailbox, err = h.HeldBytesByMailbox(ctx); err != nil {
+								return err
+							}
+							dropShrunkHeld(chunk, mailboxesOf, usages, heldBefore, heldByMailbox)
+						} else {
+							heldByMailbox = heldBefore
+						}
+					}
+				} else if storageScanHook != nil {
+					storageScanHook("before_mailbox")
+					storageScanHook("after_mailbox")
 				}
 				for _, org := range chunk {
-					n, err := s.orgUsage(org.UserIDs, photos, usages, heldOf, mailboxesOf)
+					n, err := s.orgUsage(org.UserIDs, photos, usages, heldByMailbox, heldLive, mailboxesOf)
 					if err != nil {
 						failed = append(failed, org)
 						continue
