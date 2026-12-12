@@ -117,7 +117,11 @@ func TestOrgStoragePool(t *testing.T) {
 	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
 	setOrg(t, db, staffOrg, "active", true, `{}`)
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	boxA, boxB := fx.openMailbox(fx.a), fx.openMailbox(fx.b)
 	draft := func(box *mailbox.Store) error {
 		_, err := box.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true)
@@ -278,6 +282,15 @@ func TestOrgStoragePool(t *testing.T) {
 	}
 }
 
+// reportStorage forces a full report across every cached non-deleted, non-staff org.
+func (s *Server) reportStorage(ctx context.Context) error {
+	orgs, err := tenancy.StorageReportOrgs(ctx, s.tenancy, s.staffOrg)
+	if err != nil {
+		return err
+	}
+	return s.reportStorageOrgs(ctx, orgs, false)
+}
+
 // orgUsageNow is org's usage as the write check computes it.
 func orgUsageNow(t *testing.T, srv *Server, org string) int64 {
 	t.Helper()
@@ -285,7 +298,7 @@ func orgUsageNow(t *testing.T, srv *Server, org string) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := srv.orgUsage(ids, nil, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
+	n, err := srv.orgUsage(ids, nil, nil, nil, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +446,11 @@ func TestOrgStorageBatchImportUsesCachedUsage(t *testing.T) {
 	client, err := mailbox.NewClient(box, "a@example.test")
 	check(fx, err)
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	var reads atomic.Int64
 	old := readOrgMailboxUsage
 	readOrgMailboxUsage = func(dir string) (mailbox.Usage, error) { reads.Add(1); return old(dir) }
@@ -471,7 +488,11 @@ func TestOrgStorageConcurrentWriters(t *testing.T) {
 	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
 	boxes := []*mailbox.Store{fx.openMailbox(fx.a), fx.openMailbox(fx.other)}
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	check(fx, srv.reportStorage(ctx))
 	results, start := make(chan error, len(boxes)), make(chan struct{})
 	for _, box := range boxes {
@@ -509,7 +530,11 @@ func TestOrgStorageWantTracksReportedGrowth(t *testing.T) {
 	client, err := mailbox.NewClient(box, "a@example.test")
 	check(fx, err)
 	mailbox.SetPoolCheck(srv.StoragePoolCheck)
-	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
 	check(fx, srv.reportStorage(ctx))
 	initial, _ := idp.report(orgA)
 	if initial.WantBytes != minStorageWant {
@@ -618,5 +643,296 @@ func TestOrgStorageReportServesTheSoonestExpiryFirst(t *testing.T) {
 	idp.mu.Unlock()
 	if len(order) < 2 || order[0] != orgB {
 		t.Fatalf("report order %v: the grant expiring in a minute was not first", order)
+	}
+}
+
+// reportDueStorage reports all orgs initially, skips quiet orgs while their grant has
+// more than half of GrantTTL left, immediately reports an org whose local reservations
+// changed or whose headroom is low (so deletions free space), and renews idle orgs once
+// their grant enters the refresh lead window.
+func TestReportDueStorageSkipsQuietOrgsAndReportsActiveOrExpiring(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
+	idp := newStorageIdP(t)
+	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
+	mailbox.SetPoolCheck(srv.StoragePoolCheck)
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
+	boxA := fx.openMailbox(fx.a)
+
+	var reads atomic.Int64
+	old := readOrgMailboxUsage
+	readOrgMailboxUsage = func(dir string) (mailbox.Usage, error) { reads.Add(1); return old(dir) }
+	t.Cleanup(func() { readOrgMailboxUsage = old })
+
+	// 1. Initial pass: neither org has a grant yet, so both are reported.
+	now := time.Now()
+	check(fx, srv.reportDueStorage(ctx, now))
+	if _, ok := idp.report(orgA); !ok {
+		t.Fatal("initial pass missed org A")
+	}
+	if _, ok := idp.report(orgB); !ok {
+		t.Fatal("initial pass missed org B")
+	}
+
+	// 2. Immediately after: both orgs are quiet with fresh grants -> 0 reports, 0 mailbox reads.
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	reads.Store(0)
+	check(fx, srv.reportDueStorage(ctx, now.Add(time.Minute)))
+	if reads.Load() != 0 {
+		t.Fatalf("quiet pass performed %d mailbox usage reads, want 0", reads.Load())
+	}
+	if _, ok := idp.report(orgA); ok {
+		t.Fatal("quiet pass re-reported org A")
+	}
+	if _, ok := idp.report(orgB); ok {
+		t.Fatal("quiet pass re-reported org B")
+	}
+
+	// 3. A write in org A marks org A dirty: next due pass reports org A only, not quiet org B.
+	_, err := boxA.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true)
+	check(fx, err)
+	check(fx, srv.reportDueStorage(ctx, now.Add(2*time.Minute)))
+	repA, okA := idp.report(orgA)
+	if !okA || repA.UsedBytes != int64(len(poolDraft)) {
+		t.Fatalf("active org A report = %+v (ok=%v), want %d bytes", repA, okA, len(poolDraft))
+	}
+	if _, okB := idp.report(orgB); okB {
+		t.Fatal("quiet org B was reported during org A's write pass")
+	}
+
+	// 4. A later stable scan confirms org A's bytes did not change and clears its dirty
+	// generation; after that, the next quiet pass skips both orgs again.
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(3*time.Minute)))
+	if repA, okA := idp.report(orgA); !okA || repA.UsedBytes != int64(len(poolDraft)) {
+		t.Fatalf("confirming pass for org A = %+v (ok=%v), want %d bytes", repA, okA, len(poolDraft))
+	}
+	if _, okB := idp.report(orgB); okB {
+		t.Fatal("quiet org B was reported during org A's confirming pass")
+	}
+
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	reads.Store(0)
+	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
+	if reads.Load() != 0 || len(idp.reports) != 0 {
+		t.Fatalf("post-write quiet pass: reads=%d reports=%v, want 0", reads.Load(), idp.reports)
+	}
+
+	// 5. When org B enters the refresh lead window while org A still has a fresh grant,
+	// only org B is renewed before expiry.
+	_, err = db.ExecContext(ctx, `UPDATE org_storage SET expires_at = ? WHERE org_id = ?`, now.Add(storageRefreshLead-time.Minute).Unix(), orgB)
+	check(fx, err)
+	check(fx, srv.reportDueStorage(ctx, now))
+	if _, okB := idp.report(orgB); !okB {
+		t.Fatal("expiring org B was not renewed inside refresh lead")
+	}
+	if _, okA := idp.report(orgA); okA {
+		t.Fatal("fresh org A was renewed before its refresh lead")
+	}
+
+	// 6. A near-full org is reported on the next tick so a deletion frees room promptly.
+	_, err = db.ExecContext(ctx, `UPDATE org_storage SET ceiling_bytes = used_bytes WHERE org_id = ?`, orgA)
+	check(fx, err)
+	ids, err := boxA.List(ctx, "Drafts", 0, 10)
+	check(fx, err)
+	check(fx, boxA.Delete(ctx, "Drafts", ids[0].ID))
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
+	if rep, ok := idp.report(orgA); !ok || rep.UsedBytes != 0 {
+		t.Fatalf("full org A after deletion: %+v (ok=%v), want 0 bytes", rep, ok)
+	}
+}
+
+// A writer that reserves bytes before StorageReportOrgs captures admitted_bytes and commits
+// its mailbox write after the report measures usage must not be hidden until half-TTL refresh:
+// the next due report must still re-scan the org, record the committed bytes, and enforce the
+// resulting ceiling immediately, clearing the dirty mark only after a later stable scan.
+func TestReportDueStorageCatchesWriterPausedBetweenReserveAndCommit(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
+	idp := newStorageIdP(t)
+	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
+	boxA := fx.openMailbox(fx.a)
+
+	now := time.Now()
+	// Initial pass gives both orgs fresh grants with generous headroom (1 GiB >> minStorageWant/2).
+	check(fx, srv.reportDueStorage(ctx, now))
+
+	reserved := make(chan struct{})
+	releaseWriter := make(chan struct{})
+	var paused atomic.Bool
+	mailbox.SetPoolCheck(func(ctx context.Context, owner mailbox.Owner, add int64) error {
+		if err := srv.StoragePoolCheck(ctx, owner, add); err != nil {
+			return err
+		}
+		if paused.CompareAndSwap(false, true) {
+			close(reserved)
+			<-releaseWriter
+		}
+		return nil
+	})
+	mailbox.SetPoolCommit(srv.StoragePoolCommit)
+	t.Cleanup(func() {
+		mailbox.SetPoolCheck(nil)
+		mailbox.SetPoolCommit(nil)
+	})
+
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := boxA.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true)
+		writeErr <- err
+	}()
+	<-reserved
+
+	// Report 1 and Report 2 both run while the writer is still paused between ReserveStorage
+	// and mailbox.db commit: both measure 0 bytes and reconcile used_bytes == reported_bytes == 0
+	// with a fresh grant (even advancing clean_gen on the second equal scan).
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(time.Minute)))
+	if repA, ok := idp.report(orgA); !ok || repA.UsedBytes != 0 {
+		t.Fatalf("raced report 1 for org A = %+v (ok=%v), want 0 bytes", repA, ok)
+	}
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(2*time.Minute)))
+	if repA, ok := idp.report(orgA); !ok || repA.UsedBytes != 0 {
+		t.Fatalf("raced report 2 for org A = %+v (ok=%v), want 0 bytes", repA, ok)
+	}
+	if g, err := tenancy.StorageGrant(ctx, db, orgA); err != nil || g.Used != 0 || g.Reported != 0 {
+		t.Fatalf("after raced report 2: grant = %+v err = %v, want Used=0 Reported=0", g, err)
+	}
+
+	// Let the paused writer commit its mailbox bytes now.
+	close(releaseWriter)
+	if err := <-writeErr; err != nil {
+		t.Fatalf("paused writer failed: %v", err)
+	}
+
+	// Report 3 (well before half-TTL refresh) must still scan org A and catch the committed bytes.
+	// Give org A zero additional room so quota enforcement is also proved immediately.
+	idp.set(func(idp *storageIdP) {
+		idp.reports = map[string]tenancy.StorageReport{}
+		idp.room = func(org string, _ int64) int64 {
+			if org == orgA {
+				return 0
+			}
+			return 1 << 30
+		}
+	})
+	check(fx, srv.reportDueStorage(ctx, now.Add(3*time.Minute)))
+	repA, okA := idp.report(orgA)
+	if !okA || repA.UsedBytes != int64(len(poolDraft)) {
+		t.Fatalf("report 3 missed committed bytes after reserve/report race: %+v (ok=%v), want %d", repA, okA, len(poolDraft))
+	}
+	if _, okB := idp.report(orgB); okB {
+		t.Fatal("quiet org B was reported during org A recovery pass")
+	}
+	if g, err := tenancy.StorageGrant(ctx, db, orgA); err != nil || g.Used != int64(len(poolDraft)) || g.Reported != int64(len(poolDraft)) {
+		t.Fatalf("after report 3: grant = %+v err = %v, want Used=Reported=%d", g, err, len(poolDraft))
+	}
+	if _, err := boxA.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true); !errors.Is(err, mailbox.ErrPoolFull) {
+		t.Fatalf("write past ceiling after recovery report: %v, want ErrPoolFull", err)
+	}
+
+	// Restore generous headroom; report 4 observes the same bytes at the same dirty generation
+	// (later stable scan) and clears the dirty mark, so report 5 skips org A again.
+	idp.set(func(idp *storageIdP) {
+		idp.reports = map[string]tenancy.StorageReport{}
+		idp.room = func(string, int64) int64 { return 1 << 30 }
+	})
+	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
+	if repA, ok := idp.report(orgA); !ok || repA.UsedBytes != int64(len(poolDraft)) {
+		t.Fatalf("stable report 4 for org A = %+v (ok=%v), want %d", repA, ok, len(poolDraft))
+	}
+
+	var reads atomic.Int64
+	old := readOrgMailboxUsage
+	readOrgMailboxUsage = func(dir string) (mailbox.Usage, error) { reads.Add(1); return old(dir) }
+	t.Cleanup(func() { readOrgMailboxUsage = old })
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(5*time.Minute)))
+	if reads.Load() != 0 || len(idp.reports) != 0 {
+		t.Fatalf("after stable scan, quiet pass did reads=%d reports=%v, want 0", reads.Load(), idp.reports)
+	}
+}
+
+// Moving a held message into its mailbox during a storage report must neither double-count
+// it (held snapshot taken before mailbox read) nor drop it (moved between batched mailbox
+// read and post-scan held snapshot), so an org near its storage ceiling keeps its exact
+// headroom.
+func TestOrgStorageReportDoesNotDoubleCountImportedHeldMail(t *testing.T) {
+	for _, stage := range []string{"before_mailbox", "after_mailbox"} {
+		t.Run(stage, func(t *testing.T) {
+			fx, _ := newOrgFixture(t)
+			srv, ctx := fx.srv, context.Background()
+			holding, err := ingress.Open(filepath.Join(srv.stateDir, "receiving"), ingress.ReceivingLimits)
+			check(fx, err)
+			defer holding.Close()
+
+			issuer := srv.ssoStore.Load().IssuerURL
+			check(fx, holding.SetRoute(ctx, ingress.Route{
+				Address: "member-a@example.test", Issuer: issuer, Subject: "member-a",
+				Mailbox: fx.a.ID, Generation: 1, Active: true, ValidUntil: time.Now().Add(time.Hour),
+			}))
+			deliveryID := "held-import-" + stage
+			raw := mailmsg.Message{
+				From: "sender@outside.test", To: []string{"member-a@example.test"},
+				Subject: "held import", Body: strings.Repeat("import ", 300),
+			}.Build()
+			check(fx, holding.Bind(ctx, purgeGateway, deliveryID, "sender@outside.test", "member-a@example.test"))
+			check(fx, holding.Accept(ctx, purgeGateway, deliveryID, "sender@outside.test", bytes.NewReader(raw)))
+			heldBytes, err := holding.HeldBytes(ctx, fx.a.ID)
+			check(fx, err)
+			if heldBytes == 0 {
+				t.Fatal("nothing held")
+			}
+
+			boxA := fx.openMailbox(fx.a)
+			var imported atomic.Bool
+			var importErr error
+			storageScanHook = func(got string) {
+				if got != stage || !imported.CompareAndSwap(false, true) {
+					return
+				}
+				d, err := holding.Get(ctx, purgeGateway, deliveryID)
+				if err != nil {
+					importErr = err
+					return
+				}
+				if err := holding.ImportMailbox(ctx, d, "INBOX", boxA); err != nil {
+					importErr = err
+					return
+				}
+				if _, err := holding.Complete(ctx, purgeGateway, deliveryID, map[string]ingress.Done{fx.a.ID: ingress.Imported}); err != nil {
+					importErr = err
+					return
+				}
+			}
+			t.Cleanup(func() { storageScanHook = nil })
+
+			idp := newStorageIdP(t)
+			check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
+			check(fx, srv.reportStorage(ctx))
+			if importErr != nil {
+				t.Fatalf("interleaved import failed: %v", importErr)
+			}
+			if !imported.Load() {
+				t.Fatalf("storageScanHook(%q) did not run", stage)
+			}
+			stored := orgUsageNow(t, srv, orgA)
+			if stored == 0 {
+				t.Fatal("imported message did not land in mailbox")
+			}
+			repA, ok := idp.report(orgA)
+			if !ok {
+				t.Fatal("org A was not reported")
+			}
+			if repA.UsedBytes != stored {
+				t.Fatalf("stage %s: org A reported %d bytes, want %d stored (held was %d; double-count would be %d)", stage, repA.UsedBytes, stored, heldBytes, stored+heldBytes)
+			}
+		})
 	}
 }

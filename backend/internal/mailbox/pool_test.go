@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The org pool check (tenancy design "Quotas") runs on every write that adds bytes: a
@@ -79,5 +80,42 @@ func TestPoolCheck(t *testing.T) {
 	SetPoolCheck(nil)
 	if _, err := s.Append(ctx, "Drafts", bytes.NewReader(testRaw), true); err != nil || len(asked) != n {
 		t.Fatalf("append with no pool: %v, asked %v", err, asked[n:])
+	}
+}
+
+// notifyPoolCommit detaches from caller cancellation so a committed write still marks
+// storage dirty, while imposing a bounded deadline so a stalled tenancy database cannot
+// hold the caller indefinitely.
+func TestPoolCommitUsesBoundedDetachedContext(t *testing.T) {
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	var called int
+	var hasDeadline bool
+	var remaining time.Duration
+	var commitErr error
+	SetPoolCommit(func(ctx context.Context, owner Owner) {
+		called++
+		if owner != testOwner {
+			t.Errorf("pool commit owner = %+v, want %+v", owner, testOwner)
+		}
+		commitErr = ctx.Err()
+		var d time.Time
+		d, hasDeadline = ctx.Deadline()
+		if hasDeadline {
+			remaining = time.Until(d)
+		}
+	})
+	t.Cleanup(func() { SetPoolCommit(nil) })
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.notifyPoolCommit(canceled)
+	if called != 1 {
+		t.Fatalf("called = %d, want 1", called)
+	}
+	if commitErr != nil {
+		t.Fatalf("detached commit context inherited cancellation: %v", commitErr)
+	}
+	if !hasDeadline || remaining <= 0 || remaining > poolCommitTimeout+time.Second {
+		t.Fatalf("commit context deadline: has=%v remaining=%v, want (0, %v]", hasDeadline, remaining, poolCommitTimeout)
 	}
 }

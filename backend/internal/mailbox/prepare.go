@@ -765,6 +765,100 @@ func ReadUsage(dir string) (Usage, error) {
 	return u, err
 }
 
+// readUsageBatchSize bounds the schemas read in one ReadUsageMany PostgreSQL transaction.
+// Each schema's usage table and primary key take two relation locks plus catalog locks,
+// keeping every transaction well below PostgreSQL's default max_locks_per_transaction (64).
+const readUsageBatchSize = 20
+
+// readUsageBatchHook, when set by tests, runs inside each ReadUsageMany batch transaction
+// right after its query so tests can inspect pg_locks before rollback releases them.
+var readUsageBatchHook func(ctx context.Context, tx *sql.Tx) error
+
+// ReadUsageMany reads the usage counters for many mailbox directories across bounded
+// read-only PostgreSQL transactions (one transaction per batch so relation locks never
+// accumulate across batches), returning dir -> Usage for every directory resolved in the
+// catalog. Directories absent from the map (SQLite, missing, pending, purged, or a broken
+// schema) must be read individually with ReadUsage so each org fails closed on its own.
+func ReadUsageMany(ctx context.Context, dirs []string) (map[string]Usage, error) {
+	if !dbbackend.Postgres() || len(dirs) == 0 {
+		return nil, nil
+	}
+	paths := make([]string, 0, len(dirs))
+	byPath := make(map[string]string, len(dirs))
+	for _, d := range dirs {
+		p := filepath.Join(d, "mailbox.db")
+		if _, dup := byPath[p]; dup {
+			continue
+		}
+		paths = append(paths, p)
+		byPath[p] = d
+	}
+	out := make(map[string]Usage, len(paths))
+	var firstErr error
+	for len(paths) > 0 {
+		batchPaths := paths[:min(len(paths), readUsageBatchSize)]
+		paths = paths[len(batchPaths):]
+		err := dbbackend.ReadOnlySchemas(ctx, batchPaths, Kind, func(tx *sql.Tx, schemas map[string]string) error {
+			type entry struct {
+				dir    string
+				schema string
+			}
+			entries := make([]entry, 0, len(schemas))
+			for _, p := range batchPaths {
+				if s, ok := schemas[p]; ok {
+					entries = append(entries, entry{dir: byPath[p], schema: s})
+				}
+			}
+			if len(entries) == 0 {
+				return nil
+			}
+			var b strings.Builder
+			for i, e := range entries {
+				if i > 0 {
+					b.WriteString(" UNION ALL ")
+				}
+				b.WriteString("SELECT ")
+				b.WriteString(strconv.Itoa(i))
+				b.WriteString(", payload_bytes, records FROM ")
+				b.WriteString(dbbackend.QuoteIdent(e.schema))
+				b.WriteString(".usage WHERE id=1")
+			}
+			rows, err := tx.QueryContext(ctx, b.String())
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var idx int
+				var u Usage
+				if err := rows.Scan(&idx, &u.Bytes, &u.Records); err != nil {
+					rows.Close()
+					return err
+				}
+				if idx >= 0 && idx < len(entries) {
+					out[entries[idx].dir] = u
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if readUsageBatchHook != nil {
+				return readUsageBatchHook(ctx, tx)
+			}
+			return nil
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return out, err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return out, firstErr
+}
+
 // convergeStep lets tests stop ConvergeLimits between its two writes, as a
 // crash would.
 var convergeStep = func() error { return nil }

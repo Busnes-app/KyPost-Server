@@ -162,7 +162,12 @@ const pgMemberSendMigration = `ALTER TABLE orgs
  ADD COLUMN IF NOT EXISTS member_send_per_hour BIGINT NOT NULL DEFAULT 0,
  ADD COLUMN IF NOT EXISTS member_recipients_per_day BIGINT NOT NULL DEFAULT 0;`
 
-const pgDDL = pgSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration
+const pgStorageDirtyMigration = `ALTER TABLE org_storage
+ ADD COLUMN IF NOT EXISTS dirty_gen BIGINT NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS scanned_gen BIGINT NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS clean_gen BIGINT NOT NULL DEFAULT 0;`
+
+const pgDDL = pgSchema + pgStorageErasureMigration + pgMemberSendMigration + pgExternalSendMigration + pgStorageDirtyMigration
 
 func init() {
 	dbbackend.Register(dbbackend.Kind{Name: Kind, File: File, DDL: pgDDL, CreateSQLite: func(path string) error {
@@ -223,6 +228,10 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := migrateSQLiteStorageDirty(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 
@@ -268,6 +277,28 @@ func migrateSQLiteMemberSend(db *sql.DB) error {
 	if _, err := tx.Exec(`ALTER TABLE orgs ADD COLUMN member_send_revision INTEGER NOT NULL DEFAULT -1;
 		ALTER TABLE orgs ADD COLUMN member_send_per_hour INTEGER NOT NULL DEFAULT 0;
 		ALTER TABLE orgs ADD COLUMN member_recipients_per_day INTEGER NOT NULL DEFAULT 0;`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func migrateSQLiteStorageDirty(db *sql.DB) error {
+	const installed = `SELECT EXISTS(SELECT 1 FROM pragma_table_info('org_storage') WHERE name='dirty_gen')`
+	var exists bool
+	if err := db.QueryRow(installed).Scan(&exists); err != nil || exists {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := tx.QueryRow(installed).Scan(&exists); err != nil || exists {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE org_storage ADD COLUMN dirty_gen INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE org_storage ADD COLUMN scanned_gen INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE org_storage ADD COLUMN clean_gen INTEGER NOT NULL DEFAULT 0;`); err != nil {
 		return err
 	}
 	return tx.Commit()
