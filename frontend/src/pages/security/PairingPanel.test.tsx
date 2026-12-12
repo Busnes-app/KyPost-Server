@@ -132,4 +132,67 @@ describe("device approval", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Deny" }));
     await waitFor(() => expect(decidePendingDevice).toHaveBeenCalledWith("phone-1", "deny"));
   });
+
+  it("asks for the password and keeps the pending device when approval hits stale step-up", async () => {
+    vi.mocked(listPendingDevices).mockResolvedValue([phone]);
+    vi.mocked(decidePendingDevice).mockRejectedValueOnce(stale());
+    const onStatus = vi.fn();
+    render(<PairingPanel onDevicesMayHaveChanged={() => {}} onStatus={onStatus} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show pairing code" }));
+    await screen.findByAltText("Native mobile pairing QR code");
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+
+    const password = await screen.findByLabelText("Confirm password to approve");
+    expect(onStatus).toHaveBeenCalledWith("Your confirmation has expired. Confirm it is you to approve the device.");
+    expect(screen.getByText("Pixel 9 wants to pair")).toBeTruthy();
+    const approve = screen.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
+    const deny = screen.getByRole("button", { name: "Deny" }) as HTMLButtonElement;
+    expect(approve.disabled).toBe(true);
+    expect(deny.disabled).toBe(false);
+
+    fireEvent.change(password, { target: { value: "account credential" } });
+    expect(approve.disabled).toBe(false);
+    fireEvent.click(approve);
+    await waitFor(() =>
+      expect(decidePendingDevice).toHaveBeenLastCalledWith("phone-1", "approve", {
+        ssoSession: false,
+        accountPassword: "account credential"
+      })
+    );
+    await waitFor(() => expect(screen.queryByText("Pixel 9 wants to pair")).toBeNull());
+  });
+
+  it("lets SSO sessions confirm approval with KySignOn once the page's step-up is refused", async () => {
+    auth.ssoSession = true;
+    vi.mocked(listPendingDevices).mockResolvedValue([phone]);
+    vi.mocked(decidePendingDevice).mockRejectedValueOnce(stale());
+    await showCode();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await screen.findByText("You will confirm with Krotri Account.");
+    expect(screen.queryByLabelText("Confirm password to approve")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() =>
+      expect(decidePendingDevice).toHaveBeenLastCalledWith("phone-1", "approve", {
+        ssoSession: true,
+        accountPassword: ""
+      })
+    );
+  });
+
+  it("keeps the pending device visible on a wrong-password refusal", async () => {
+    vi.mocked(listPendingDevices).mockResolvedValue([phone]);
+    vi.mocked(decidePendingDevice)
+      .mockRejectedValueOnce(stale())
+      .mockRejectedValueOnce(new HttpError("wrong password", 403, null));
+    const onStatus = vi.fn();
+    render(<PairingPanel onDevicesMayHaveChanged={() => {}} onStatus={onStatus} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show pairing code" }));
+    await screen.findByAltText("Native mobile pairing QR code");
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    const password = await screen.findByLabelText("Confirm password to approve");
+    fireEvent.change(password, { target: { value: "wrong" } });
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(onStatus).toHaveBeenCalledWith("Could not approve Pixel 9: wrong password"));
+    expect(screen.getByText("Pixel 9 wants to pair")).toBeTruthy();
+  });
 });

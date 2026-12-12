@@ -32,9 +32,10 @@ import (
 //   - KyDrive guest links (docs/KYDRIVE.md "Guest links"): a step-up within the
 //     last 10 minutes before a send that makes links for people outside the
 //     organisation.
-//   - Device pairing, within securityPageStepUpWindow: pairing lives on the
-//     Security page, which the user has just unlocked with this same proof, so
-//     asking for the password again proves nothing new.
+//   - Device pairing (minting and pending-device approval), within
+//     securityPageStepUpWindow: pairing lives on the Security page, which the
+//     user has just unlocked with this same proof, so asking for the password
+//     again proves nothing new.
 // Everything else still re-verifies for itself; do not let another gate lean
 // on this timestamp without the same reasoning.
 
@@ -123,11 +124,20 @@ func (s *Server) recordStepUp(token string) {
 	}
 }
 
+// stepUpClockSkew is how far ahead of this replica's clock a stamp may be: the
+// session is shared, and another replica's clock may run slightly fast.
+const stepUpClockSkew = 30 * time.Second
+
 // stepUpFresh reports whether this request's session stepped up within the
-// last d. A request without a session (a paired device) never has.
+// last d. A request without a session (a paired device) never has. A stamp
+// more than stepUpClockSkew in the future is not fresh.
 func (s *Server) stepUpFresh(r *http.Request, d time.Duration) bool {
 	sess, _, ok := s.sessionOf(r)
-	return ok && !sess.SteppedUpAt.IsZero() && time.Since(sess.SteppedUpAt) <= d
+	if !ok || sess.SteppedUpAt.IsZero() {
+		return false
+	}
+	age := time.Since(sess.SteppedUpAt)
+	return age >= -stepUpClockSkew && age <= d
 }
 
 // confirmSecondFactor verifies a TOTP code, or a one-time recovery code in its

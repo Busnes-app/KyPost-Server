@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -162,4 +166,293 @@ func TestMemberErasureRefusals(t *testing.T) {
 	if u, err := single.users.GetBySSOSub("solo"); err != nil || !u.Active {
 		t.Fatal("single-tenant user.erased changed the account", err)
 	}
+}
+
+// H-19 (Part B): replaying user.erased with the same event_id must hit the
+// directory replay ledger before calling beginPurge, never re-inserting an
+// org_purges row; reusing an event_id with a different body must return 422
+// without calling beginPurge.
+func TestMemberErasureReplayDoesNotCallBeginPurgeTwice(t *testing.T) {
+	px := newPurgeFixture(t)
+	ctx := context.Background()
+	srv := px.srv
+
+	purgeRows := func(org, subject string) int {
+		t.Helper()
+		var n int
+		if err := px.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM org_purges WHERE org_id = ? AND subject = ?`, org, subject).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// First delivery applies and records one purge row.
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase", 2, orgUser("member-a2", orgA, false))); got != "applied" {
+		t.Fatalf("first user.erased: status %q, want applied", got)
+	}
+	if n := purgeRows(orgA, "member-a2"); n != 1 {
+		t.Fatalf("org_purges rows after first erase = %d, want 1", n)
+	}
+
+	// Clear org_purges to detect whether a replay invokes beginPurge again.
+	if _, err := px.db.ExecContext(ctx, `DELETE FROM org_purge_members WHERE org_id = ? AND subject = ?`, orgA, "member-a2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := px.db.ExecContext(ctx, `DELETE FROM org_purges WHERE org_id = ? AND subject = ?`, orgA, "member-a2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact replay must return already_applied and must NOT re-insert into org_purges.
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase", 2, orgUser("member-a2", orgA, false))); got != "already_applied" {
+		t.Fatalf("replayed user.erased: status %q, want already_applied", got)
+	}
+	if n := purgeRows(orgA, "member-a2"); n != 0 {
+		t.Fatalf("replayed user.erased called beginPurge again and inserted %d org_purges row(s)", n)
+	}
+
+	// Reusing the same event_id with a different body must return 422 and must NOT call beginPurge.
+	if w := postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase", 3, orgUser("member-a2", orgA, false)); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("conflicting event_id user.erased: status %d %s, want 422", w.Code, w.Body.String())
+	}
+	if n := purgeRows(orgA, "member-a2"); n != 0 {
+		t.Fatalf("conflicting event_id user.erased called beginPurge and inserted %d row(s)", n)
+	}
+
+	// A user.erased arriving at the same revision as a prior user.deleted still
+	// purges once (status=erased), and replaying THAT event_id does not call beginPurge twice.
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.deleted", "ev-h19-del", 3, orgUser("member-a", orgA, false))); got != "applied" {
+		t.Fatalf("prior user.deleted: status %q, want applied", got)
+	}
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase-after-del", 3, orgUser("member-a", orgA, false))); got != "erased" {
+		t.Fatalf("user.erased after user.deleted at same rev: status %q, want erased", got)
+	}
+	if n := purgeRows(orgA, "member-a"); n != 1 {
+		t.Fatalf("org_purges rows after erase-after-delete = %d, want 1", n)
+	}
+	if _, err := px.db.ExecContext(ctx, `DELETE FROM org_purge_members WHERE org_id = ? AND subject = ?`, orgA, "member-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := px.db.ExecContext(ctx, `DELETE FROM org_purges WHERE org_id = ? AND subject = ?`, orgA, "member-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.erased", "ev-h19-erase-after-del", 3, orgUser("member-a", orgA, false))); got != "already_applied" {
+		t.Fatalf("replayed erase-after-delete: status %q, want already_applied", got)
+	}
+	if n := purgeRows(orgA, "member-a"); n != 0 {
+		t.Fatalf("replayed erase-after-delete called beginPurge again and inserted %d row(s)", n)
+	}
+}
+
+// runMemberErasureConcurrentTwoOrgCollision proves that simultaneous user.erased
+// events for two different local orgs reusing one event_id serialize on the
+// global replay fence: exactly one wins (200) and persists a purge, the other
+// returns 422 without calling beginPurgeHeld, and the losing org is untouched.
+func runMemberErasureConcurrentTwoOrgCollision(t *testing.T, tableMode bool) {
+	t.Helper()
+	px := newPurgeFixture(t)
+	if tableMode {
+		mountServerDocuments(t, px.srv)
+	}
+	ctx := context.Background()
+	srv := px.srv
+
+	beforeDigest := map[string]string{
+		orgA: px.orgDigest(px.other),
+		orgB: px.orgDigest(px.b),
+	}
+
+	var entered atomic.Int32
+	secondEntered := make(chan struct{})
+	var closeSecond sync.Once
+	eraseBeforePurgeHook = func(tenancy.PurgeScope) {
+		if entered.Add(1) == 1 {
+			select {
+			case <-secondEntered:
+			case <-time.After(150 * time.Millisecond):
+			}
+			return
+		}
+		closeSecond.Do(func() { close(secondEntered) })
+	}
+	t.Cleanup(func() { eraseBeforePurgeHook = nil })
+
+	type outcome struct {
+		org     string
+		subject string
+		member  orgMember
+		rec     *httptest.ResponseRecorder
+	}
+	targets := []struct {
+		org     string
+		subject string
+		member  orgMember
+	}{
+		{org: orgA, subject: "member-a2", member: px.other},
+		{org: orgB, subject: "member-b", member: px.b},
+	}
+
+	start := make(chan struct{})
+	results := make(chan outcome, len(targets))
+	for _, tgt := range targets {
+		go func() {
+			<-start
+			rec := postDirectory(t, srv, testSyncKey, "user.erased", "ev-two-org-collide", 2, orgUser(tgt.subject, tgt.org, false))
+			results <- outcome{org: tgt.org, subject: tgt.subject, member: tgt.member, rec: rec}
+		}()
+	}
+	close(start)
+
+	var won, lost *outcome
+	for range targets {
+		res := <-results
+		switch res.rec.Code {
+		case http.StatusOK:
+			if won != nil {
+				t.Fatalf("both colliding orgs succeeded: %s (%s) and %s (%s)", won.org, won.rec.Body.String(), res.org, res.rec.Body.String())
+			}
+			c := res
+			won = &c
+		case http.StatusUnprocessableEntity:
+			if lost != nil {
+				t.Fatalf("both colliding orgs returned 422: %s and %s", lost.org, res.org)
+			}
+			c := res
+			lost = &c
+		default:
+			t.Fatalf("unexpected status for %s: %d %s", res.org, res.rec.Code, res.rec.Body.String())
+		}
+	}
+	if won == nil || lost == nil {
+		t.Fatalf("expected exactly one winner (200) and one loser (422); won=%v lost=%v", won, lost)
+	}
+	if got := directoryStatus(t, won.rec); got != sso.DirectoryApplied {
+		t.Fatalf("winning erasure status = %q, want %q", got, sso.DirectoryApplied)
+	}
+	var totalPurges, winPurges, losePurges int
+	if err := px.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM org_purges`).Scan(&totalPurges); err != nil {
+		t.Fatal(err)
+	}
+	if err := px.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM org_purges WHERE org_id = ? AND subject = ?`, won.org, won.subject).Scan(&winPurges); err != nil {
+		t.Fatal(err)
+	}
+	if err := px.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM org_purges WHERE org_id = ?`, lost.org).Scan(&losePurges); err != nil {
+		t.Fatal(err)
+	}
+	if totalPurges != 1 || winPurges != 1 || losePurges != 0 {
+		t.Fatalf("org_purges rows after collision: total=%d winner(%s)=%d loser(%s)=%d, want 1/1/0",
+			totalPurges, won.org, winPurges, lost.org, losePurges)
+	}
+	if got := entered.Load(); got != 1 {
+		t.Fatalf("beginPurgeHeld reached %d times for one colliding event_id, want 1", got)
+	}
+
+	// Execute purges and prove the winning member is erased while the losing org is untouched.
+	if err := srv.runPurges(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.users.Get(won.member.ID); !errors.Is(err, users.ErrNotFound) {
+		t.Fatalf("winning erased member %s survived purge: %v", won.subject, err)
+	}
+	u, err := srv.users.Get(lost.member.ID)
+	if err != nil || !u.Active {
+		t.Fatalf("losing org member %s was affected by conflicting event: user=%+v err=%v", lost.subject, u, err)
+	}
+	if after := px.orgDigest(lost.member); after != beforeDigest[lost.org] {
+		t.Fatalf("losing org %s changed:\n%s", lost.org, orgDigestDiff(beforeDigest[lost.org], after))
+	}
+}
+
+func TestMemberErasureConcurrentTwoOrgEventIDCollision(t *testing.T) {
+	runMemberErasureConcurrentTwoOrgCollision(t, false)
+}
+
+func TestTableDocumentsMemberErasureConcurrentTwoOrgEventIDCollision(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	runMemberErasureConcurrentTwoOrgCollision(t, true)
+}
+
+// erasureReplica is a second multi-tenant server on srv's volumes and databases.
+func erasureReplica(t *testing.T, srv *Server) *Server {
+	t.Helper()
+	b := replicaOf(t, srv)
+	b.pairingSecret = testSyncKey
+	b.EnableNativeMail()
+	b.accountWriteLimiter = newKeyedLimiter(1<<20, 1<<20)
+	db, err := tenancy.Open(srv.stateDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	b.useTenancy(db, staffOrg)
+	return b
+}
+
+// A crash after the purge committed but before the replay ledger was completed must
+// leave the event ID held: a conflicting delivery of the same ID for another org, on
+// another server instance, is refused and purges nothing; the identical retry resumes
+// on that instance without a second purge row.
+func runMemberErasureCrashBetweenPurgeAndLedger(t *testing.T, tableMode bool) {
+	t.Helper()
+	px := newPurgeFixture(t)
+	if tableMode {
+		mountServerDocuments(t, px.srv)
+	}
+	ctx := context.Background()
+	a, b := px.srv, erasureReplica(t, px.srv)
+	const id = "ev-crash-between"
+	purges := func(org string) int {
+		t.Helper()
+		var n int
+		if err := px.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM org_purges WHERE org_id = ?`, org).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	beforeB := px.orgDigest(px.b)
+
+	errCrash := errors.New("crash after the purge committed")
+	eraseAfterPurgeHook = func() error { return errCrash }
+	t.Cleanup(func() { eraseAfterPurgeHook = nil })
+	if w := postDirectory(t, a, testSyncKey, "user.erased", id, 2, orgUser("member-a2", orgA, false)); w.Code != http.StatusInternalServerError {
+		t.Fatalf("crashed erasure: status %d %s, want 500", w.Code, w.Body.String())
+	}
+	eraseAfterPurgeHook = nil
+	if purges(orgA) != 1 {
+		t.Fatalf("org A purge rows after the crash = %d, want 1", purges(orgA))
+	}
+
+	var reached atomic.Int32
+	eraseBeforePurgeHook = func(tenancy.PurgeScope) { reached.Add(1) }
+	t.Cleanup(func() { eraseBeforePurgeHook = nil })
+	if w := postDirectory(t, b, testSyncKey, "user.erased", id, 2, orgUser("member-b", orgB, false)); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("conflicting erasure after the crash: status %d %s, want 422", w.Code, w.Body.String())
+	}
+	if purges(orgB) != 0 || reached.Load() != 0 {
+		t.Fatalf("conflicting erasure reached the purge: org B rows=%d, purge calls=%d", purges(orgB), reached.Load())
+	}
+	if after := px.orgDigest(px.b); after != beforeB {
+		t.Fatalf("org B changed:\n%s", orgDigestDiff(beforeB, after))
+	}
+
+	if got := directoryStatus(t, postDirectory(t, b, testSyncKey, "user.erased", id, 2, orgUser("member-a2", orgA, false))); got != sso.DirectoryApplied {
+		t.Fatalf("identical retry on the other instance: status %q, want %q", got, sso.DirectoryApplied)
+	}
+	if purges(orgA) != 1 {
+		t.Fatalf("org A purge rows after the retry = %d, want 1", purges(orgA))
+	}
+	if got := directoryStatus(t, postDirectory(t, a, testSyncKey, "user.erased", id, 2, orgUser("member-a2", orgA, false))); got != sso.DirectoryAlreadyApplied {
+		t.Fatalf("replay after completion: status %q, want %q", got, sso.DirectoryAlreadyApplied)
+	}
+	if w := postDirectory(t, a, testSyncKey, "user.erased", id, 2, orgUser("member-b", orgB, false)); w.Code != http.StatusUnprocessableEntity || purges(orgB) != 0 {
+		t.Fatalf("conflicting erasure after completion: status %d, org B rows=%d", w.Code, purges(orgB))
+	}
+}
+
+func TestMemberErasureCrashBetweenPurgeAndLedger(t *testing.T) {
+	runMemberErasureCrashBetweenPurgeAndLedger(t, false)
+}
+
+func TestTableDocumentsMemberErasureCrashBetweenPurgeAndLedger(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	runMemberErasureCrashBetweenPurgeAndLedger(t, true)
 }

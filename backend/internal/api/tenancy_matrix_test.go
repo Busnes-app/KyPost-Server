@@ -377,7 +377,7 @@ var crossOrgCases = map[string]crossOrgCase{
 	"DELETE /api/groups/{id}":                                   {seed: seedGroup, missing: missingUUID},
 	"DELETE /api/pgp/discovery/suppressions/{email}":            {seed: seedSuppression, missing: "never@outside.test"},
 	"PUT /api/notifications/native/devices/{deviceId}/mfa":      {seed: seedDevice, missing: "dev-" + missingUUID, body: `{"approver":true}`, control: -2},
-	"POST /api/notifications/native/pending/{deviceId}/approve": {seed: seedPending, missing: "dev-" + missingUUID, body: `{}`, control: -1},
+	"POST /api/notifications/native/pending/{deviceId}/approve": {seed: seedPending, missing: "dev-" + missingUUID, body: `{}`, confirmed: true, control: -1},
 	"POST /api/notifications/native/pending/{deviceId}/deny":    {seed: seedPending, missing: "dev-" + missingUUID, body: `{}`},
 	"PUT /api/rules/{id}":                                       {seed: seedRule, missing: missingUUID, body: `{"name":"changed","enabled":false,"match":{"op":"all","conditions":[{"field":"from","op":"contains","value":"x"}]},"actions":[{"type":"read"}]}`},
 	"DELETE /api/rules/{id}":                                    {seed: seedRule, missing: missingUUID},

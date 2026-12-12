@@ -147,6 +147,7 @@ func TestNativeDeviceNewIDDoesNotMergeByPushToken(t *testing.T) {
 			oldID, oldSecret := pairNativeDevice(t, s, owner.ID, "old-device")
 			id, _, w := registerDeviceID(t, s, owner, "new-client-id", "", "tok-"+oldID, direct)
 			if !direct && w.Code == http.StatusAccepted {
+				stampSessionStepUp(s, owner.ID, time.Now())
 				r := httptest.NewRequest(http.MethodPost, "/api/notifications/native/pending/"+id+"/approve", nil)
 				r.SetPathValue("deviceId", id)
 				authRequestAs(s, r, owner.ID)

@@ -1115,7 +1115,7 @@ func (s *Server) routesNotifications(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/notifications/native/register", withTokenAuth(s.handleNotificationNativeRegister))
 	mux.HandleFunc("GET /api/notifications/native/pairing-status", withDeviceAuth(s.handleNativePairingStatus))
 	mux.HandleFunc("GET /api/notifications/native/pending", s.withAuth(s.handleNativePendingDevices))
-	mux.HandleFunc("POST /api/notifications/native/pending/{deviceId}/approve", s.withAuth(s.handleNativePendingApprove))
+	mux.HandleFunc("POST /api/notifications/native/pending/{deviceId}/approve", s.withAuth(withActionDigest(s.handleNativePendingApprove)))
 	mux.HandleFunc("POST /api/notifications/native/pending/{deviceId}/deny", s.withAuth(s.handleNativePendingDeny))
 	mux.HandleFunc("GET /api/notifications/native/devices", s.withAuth(s.handleNotificationNativeDevices))
 	mux.HandleFunc("DELETE /api/notifications/native/devices", s.withAuth(s.handleNotificationNativeDevices))
