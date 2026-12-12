@@ -127,10 +127,11 @@ type Server struct {
 	// Test seams, nil in production. handleNativeSignOn: BeforeAdmit before it
 	// takes the directory lock, AfterAdmit after the fence read, BeforeIssue
 	// before pairingMu. ssoCallbackAfterResolve: after resolveSSOUser.
-	nativeSignOnBeforeAdmit func()
-	nativeSignOnAfterAdmit  func()
-	nativeSignOnBeforeIssue func()
-	ssoCallbackAfterResolve func()
+	nativeSignOnBeforeAdmit           func()
+	nativeSignOnAfterAdmit            func()
+	nativeSignOnBeforeIssue           func()
+	ssoCallbackAfterResolve           func()
+	ssoCallbackBeforeProvisionUpgrade func()
 	// nativeApproveBeforePersist runs between a device approval's subscriber check and
 	// its device write.
 	nativeApproveBeforePersist func()
@@ -367,6 +368,9 @@ type Server struct {
 
 	// releaseFloorLogged names subjects whose floor refusal was already logged.
 	releaseFloorLogged sync.Map
+	// repairBackoff paces retries for subjects whose native provisioning failed
+	// at a given directory (revision, digest). Key: issuer + "\x00" + subject.
+	repairBackoff sync.Map
 	// provisionKick wakes the provisioning worker; inlineProvision and inlineProvisionRate bound provisioning done inside a directory event.
 	provisionKick       chan struct{}
 	inlineProvision     chan struct{}
@@ -389,6 +393,8 @@ type Server struct {
 	userGroups    map[string]*groups.Store
 	userRules     map[string]*rules.Store
 	userMailCache map[string]*mailcache.Store
+	// userStoreFlight coalesces concurrent cold opens per (kind, userID) outside userMu.
+	userStoreFlight map[userStoreFlightKey]*userStoreFlight
 	// userLastSeen stamps the last request that touched each user's cached
 	// stores above, so sweepIdleUserStores knows what to reclaim.
 	userLastSeen map[string]time.Time

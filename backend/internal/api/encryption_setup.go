@@ -145,14 +145,21 @@ func (s *Server) encryptionSetupFor(u users.User, canSetUp bool) (encryptionSetu
 		// Native mail is sealed at import; only an IMAP account's replacement job
 		// needs the setting. That job covers only the primary mailbox and is refused
 		// beside an active extra one, so its owner is not held to it.
-		_, native, err := s.nativeMailAssignment(context.Background(), u.ID)
-		if err != nil {
-			return st, err
-		}
-		st.IncomingEnabled = native
-		if !native {
-			if done, err = s.ownsActiveExtraMailbox(u.ID); err != nil {
+		// Native accounts are immutable once bound; avoid taking fence:sso-lifecycle
+		// and re-validating mailbox storage on every /api/auth/me or mintSession
+		// (mail routes still run full AdmitOpenMailbox).
+		if s.nativeMail && u.NativeMailboxIssuer != "" && u.NativeMailboxSource != "" {
+			st.IncomingEnabled = true
+		} else {
+			_, native, err := s.nativeMailAssignment(context.Background(), u.ID)
+			if err != nil {
 				return st, err
+			}
+			st.IncomingEnabled = native
+			if !native {
+				if done, err = s.ownsActiveExtraMailbox(u.ID); err != nil {
+					return st, err
+				}
 			}
 		}
 	}
