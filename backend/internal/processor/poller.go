@@ -2,12 +2,13 @@ package processor
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Busnes-app/kypost-server/backend/internal/brand"
-	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,9 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -889,7 +893,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// or another mail client has marked the original read.
 	if mailboxID == "" {
 		if err := p.resumeIncomingEncryption(ctx, uc); err != nil {
-			p.log.Error("incoming encryption paused; original or verified encrypted copy retained", "user_id", u.ID, "error", err.Error())
+			p.log.Error("incoming encryption paused; original or verified encrypted copy retained", "user_id", u.ID, "error_kind", processorErrorKind(err))
 			return err
 		}
 	}
@@ -933,7 +937,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	if cache, err := p.mailboxCacheStore(u.ID, a); err != nil {
 		p.log.Error("incoming backlog encryption paused", "user_id", u.ID, "error", err.Error())
 	} else if err := p.sealBacklog(ctx, uc, cache); err != nil {
-		p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error", err.Error())
+		p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error_kind", processorErrorKind(err))
 	}
 
 	p.recordTick(uc, len(messages), res, checkpointHeld)
@@ -1074,7 +1078,7 @@ func (p *Poller) fetchUnread(ctx context.Context, uc userCtx) (checkpoint string
 	}
 	messages, next, err = uc.mail.ListUnreadInbox(ctx, checkpoint)
 	if err != nil {
-		p.log.Error("fetch unread inbox failed", "user_id", uc.id, "error", err.Error())
+		p.log.Error("fetch unread inbox failed", "user_id", uc.id, "error_kind", imapErrorKind(err))
 		return "", nil, "", err
 	}
 	if reset, changed := imapadapter.UIDNamespaceReset(checkpoint, next); changed {
@@ -1132,10 +1136,10 @@ func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []i
 	case err == nil:
 		uc.headers = headersByUID(headerLines)
 	case headersNeeded:
-		p.log.Error("fetch message headers failed; holding messages for header rules", "user_id", uc.id, "error", err.Error())
+		p.log.Error("fetch message headers failed; holding messages for header rules", "user_id", uc.id, "error_kind", imapErrorKind(err))
 		headersErr = fmt.Errorf("fetch message headers: %w", err)
 	default:
-		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error", err.Error())
+		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error_kind", imapErrorKind(err))
 	}
 	if cs, err := p.userContactsStore(uc.id); err != nil {
 		p.log.Error("failed to open contacts store; known-sender pre-sort off this tick", "user_id", uc.id, "error", err.Error())
@@ -1293,7 +1297,7 @@ func (p *Poller) settleFailure(uc userCtx, msg imapadapter.Message, err error, r
 		// Recoverable key/mailbox failures and durable jobs must remain retryable.
 		res.deferredIDs = append(res.deferredIDs, msg.ID)
 		res.ledgerErr = err
-		p.log.Error("incoming encryption deferred; restore the key or IMAP connection to retry", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
+		p.log.Error("incoming encryption deferred; restore the key or IMAP connection to retry", "user_id", uc.id, "message_id", msg.ID, "error_kind", processorErrorKind(err))
 		return
 	}
 	retire := shouldMarkProcessedOnError(err)
@@ -1324,7 +1328,7 @@ func (p *Poller) settleFailure(uc userCtx, msg imapadapter.Message, err error, r
 				"user_id", uc.id, "message_id", msg.ID,
 				"attempts", strconv.Itoa(attempts),
 				"limit", strconv.Itoa(maxDeferralAttempts),
-				"error", err.Error())
+				"error_kind", processorErrorKind(err))
 			retire = true
 			// The audit log is the only place an operator learns mail was abandoned.
 			err = fmt.Errorf("gave up after %d deferred attempts: %w", attempts, err)
@@ -1501,8 +1505,92 @@ func clipDetail(s string) string {
 // until the outage clears, so both are gated on not having been reported
 // already — the audit log is per message, not per attempt, and a user gets one
 // notification for one email.
+// imapErrorKind classifies an IMAP, rule-action, or mailbox error into a
+// bounded constant for instance-wide logs. Raw IMAP errors often embed
+// user-defined keywords, folder names, or remote server replies and belong
+// only in the owning user's private Decision record.
+func imapErrorKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "imap_timeout"
+	case errors.Is(err, context.Canceled):
+		return "imap_canceled"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "imap_eof"
+	case errors.Is(err, imapadapter.ErrUnsafeKeyword):
+		return "imap_invalid_keyword"
+	case errors.Is(err, imapadapter.ErrUnsafeMailbox):
+		return "imap_invalid_mailbox"
+	case errors.Is(err, imapadapter.ErrUnsafeHeaderField):
+		return "imap_invalid_header"
+	case errors.Is(err, imapadapter.ErrMessageNotFound):
+		return "imap_message_not_found"
+	case errors.Is(err, imapadapter.ErrCASMismatch):
+		return "imap_cas_mismatch"
+	case errors.Is(err, imapadapter.ErrCondstoreUnsupported):
+		return "imap_condstore_unsupported"
+	case errors.Is(err, imapadapter.ErrMalformedMIME):
+		return "imap_malformed_mime"
+	case errors.Is(err, imapadapter.ErrNoMessageID):
+		return "imap_no_message_id"
+	case errors.Is(err, netguard.ErrInternalAddress):
+		return "imap_internal_address_refused"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "imap_timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "imap_dns_error"
+	}
+	var certErr *tls.CertificateVerificationError
+	var unknownAuth x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var invalidCert x509.CertificateInvalidError
+	if errors.As(err, &certErr) || errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &invalidCert) {
+		return "imap_tls_error"
+	}
+	return "imap_error"
+}
+
+// processorErrorKind classifies a handleMessage error into a bounded constant
+// for instance-wide logs without echoing user-defined keywords, folder names,
+// rule names, or remote server replies. Detailed error text stays in the
+// owning user's private Decision record.
+func processorErrorKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	var cerr *classifierErr
+	if errors.As(err, &cerr) {
+		if isPermanentClassifierError(cerr.err) {
+			return "classifier_permanent_error"
+		}
+		return "classifier_transient_error"
+	}
+	var encErr *incomingEncryptionErr
+	if errors.As(err, &encErr) {
+		if errors.Is(err, errIncomingPermanent) {
+			return "incoming_encryption_permanent_error"
+		}
+		return "incoming_encryption_transient_error"
+	}
+	var rerr *retryableErr
+	if errors.As(err, &rerr) {
+		if kind := imapErrorKind(rerr.err); kind != "imap_error" {
+			return kind
+		}
+		return "retryable_error"
+	}
+	return imapErrorKind(err)
+}
+
 func (p *Poller) recordMessageFailure(store *state.Store, userID string, uc userCtx, msg imapadapter.Message, err error, retire bool) {
-	p.log.Error("message processing failed", "user_id", userID, "message_id", msg.ID, "error", err.Error())
+	p.log.Error("message processing failed", "user_id", userID, "message_id", msg.ID, "error_kind", processorErrorKind(err))
 	decision := state.Decision{
 		MessageID: msg.ID,
 		Sender:    msg.Sender,
@@ -1778,7 +1866,7 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 	// Retiring the message would record a correct classification whose label
 	// was never written and never will be.
 	if err := applyKeywordsWithRetry(ctx, uc.mail, msg.ID, keywords); err != nil {
-		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
+		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapErrorKind(err))
 		return &retryableErr{err: err}
 	}
 	p.log.Info("label applied", "user_id", uc.id, "message_id", msg.ID)
@@ -1834,7 +1922,7 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 			"message_id", msg.ID,
 			"count", strconv.Itoa(len(outcome.Matched)),
 			"action", r.Action.Type,
-			"error", r.Err.Error(),
+			"error_kind", imapErrorKind(r.Err),
 		)
 		failures = append(failures, fmt.Sprintf("%s: %s", r.Action.Type, r.Err.Error()))
 	}
@@ -2342,7 +2430,7 @@ func (p *Poller) tagWithLabel(ctx context.Context, uc userCtx, msg imapadapter.M
 		"reason", reason,
 	)
 	if err := applyKeywordsWithRetry(ctx, uc.mail, msg.ID, keywords); err != nil {
-		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
+		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapErrorKind(err))
 		return &retryableErr{err: err}
 	}
 	if err := uc.record(state.Decision{

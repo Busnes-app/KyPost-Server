@@ -3,17 +3,20 @@ package processor
 import (
 	"bytes"
 	"context"
-	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/rules"
@@ -154,15 +157,38 @@ func TestValidateAutocryptKeyOmitsEmailAddress(t *testing.T) {
 
 type failingRuleMailClient struct {
 	noopMailClient
-	applyErr error
+	applyLabelErr  error
+	inboxActionErr error
+	listUnreadErr  error
+	fetchHeaderErr error
 }
 
-func (f *failingRuleMailClient) ApplyKeywords(context.Context, string, []string) error {
-	return f.applyErr
+func (f *failingRuleMailClient) ApplyLabel(_ context.Context, uid, label string) error {
+	if f.applyLabelErr != nil {
+		return fmt.Errorf("imap set keyword %q on uid %s: %w", label, uid, f.applyLabelErr)
+	}
+	return nil
 }
 
-func (f *failingRuleMailClient) MoveMessage(context.Context, string, string, string) error {
-	return f.applyErr
+func (f *failingRuleMailClient) ApplyInboxAction(_ context.Context, _ string, action, folder, target string) error {
+	if f.inboxActionErr != nil {
+		return fmt.Errorf("imap %s from %q to %q: %w", action, folder, target, f.inboxActionErr)
+	}
+	return nil
+}
+
+func (f *failingRuleMailClient) ListUnreadInbox(context.Context, string) ([]imapadapter.Message, string, error) {
+	if f.listUnreadErr != nil {
+		return nil, "", f.listUnreadErr
+	}
+	return nil, "", nil
+}
+
+func (f *failingRuleMailClient) FetchHeaderFields(context.Context, string, []int, ...string) (map[int][]string, error) {
+	if f.fetchHeaderErr != nil {
+		return nil, f.fetchHeaderErr
+	}
+	return nil, nil
 }
 
 func TestPollerLogsOmitUserDefinedLabelsKeywordsAndRules(t *testing.T) {
@@ -183,16 +209,30 @@ func TestPollerLogsOmitUserDefinedLabelsKeywordsAndRules(t *testing.T) {
 		secretLabel   = "CanarySecretLabel99"
 		secretKeyword = "$CanarySecretKeyword99"
 		secretRule    = "CanarySecretRule99"
+		secretFolder  = "CanarySecretFolder99"
 	)
 
-	p := &Poller{log: logger}
-	mail := &failingRuleMailClient{applyErr: errors.New("imap write refused")}
+	prevDelay := keywordRetryDelay
+	keywordRetryDelay = time.Millisecond
+	t.Cleanup(func() { keywordRetryDelay = prevDelay })
+
+	p := &Poller{
+		log:            logger,
+		stateDir:       t.TempDir(),
+		contactsStores: map[string]*contacts.Store{},
+	}
+	mail := &failingRuleMailClient{
+		applyLabelErr:  fmt.Errorf("server rejected %s: %w", secretLabel, context.DeadlineExceeded),
+		inboxActionErr: fmt.Errorf("mailbox %s denied: %w", secretFolder, io.EOF),
+		listUnreadErr:  fmt.Errorf("select %q failed: %w", secretFolder, context.DeadlineExceeded),
+		fetchHeaderErr: fmt.Errorf("fetch headers in %q failed: %w", secretFolder, context.DeadlineExceeded),
+	}
 	uc := userCtx{
 		id:              "user-1",
 		username:        "canary-user-99@test.invalid",
 		mail:            mail,
 		store:           st,
-		keywordMappings: map[string][]string{secretLabel: {secretKeyword}},
+		keywordMappings: map[string][]string{strings.ToLower(secretLabel): {secretKeyword}},
 		settings: config.UserNotificationSettings{
 			Mode:     "keywords",
 			Keywords: []string{"$OtherSecretKeyword99"},
@@ -207,20 +247,83 @@ func TestPollerLogsOmitUserDefinedLabelsKeywordsAndRules(t *testing.T) {
 					{Field: "subject", Comparator: "contains", Value: "hello"},
 				},
 			},
-			Actions: []rules.Action{{Type: "move", Value: "Archive"}},
+			Actions: []rules.Action{{Type: "move", Value: secretFolder}},
 		}},
 	}
 	msg := imapadapter.Message{ID: "42", Sender: "a@example.com", Subject: "hello"}
 
-	_ = p.tagWithLabel(context.Background(), uc, msg, secretLabel, "test")
+	labelErr := p.tagWithLabel(context.Background(), uc, msg, secretLabel, "test")
+	if labelErr == nil {
+		t.Fatal("expected ApplyLabel failure from tagWithLabel")
+	}
+	p.recordMessageFailure(st, uc.id, uc, msg, labelErr, false)
+
 	p.maybeSendPushNotification(uc, msg, secretLabel, []string{secretKeyword})
-	_, _ = p.applyFilterRules(context.Background(), uc, msg, 42)
+
+	_, ruleErr := p.applyFilterRules(context.Background(), uc, msg, 42)
+	if ruleErr == nil {
+		t.Fatal("expected rule action failure from applyFilterRules")
+	}
+	msg2 := imapadapter.Message{ID: "43", Sender: "a@example.com", Subject: "hello"}
+	p.recordMessageFailure(st, uc.id, uc, msg2, ruleErr, true)
+
+	_, _, _, _ = p.fetchUnread(context.Background(), uc)
+	_, _ = p.loadBatchHeaders(context.Background(), &uc, []imapadapter.Message{msg})
 	p.recordTick(uc, 1, tickResult{processed: 1}, false)
 
 	logged := out.String()
-	for _, secret := range []string{secretLabel, secretKeyword, secretRule, "$OtherSecretKeyword99", "canary-user-99@test.invalid"} {
+	for _, secret := range []string{secretLabel, secretKeyword, secretRule, secretFolder, "$OtherSecretKeyword99", "canary-user-99@test.invalid"} {
 		if strings.Contains(logged, secret) {
 			t.Fatalf("poller log leaked user-defined metadata %q:\n%s", secret, logged)
 		}
+	}
+	if !strings.Contains(logged, `"error_kind":"imap_timeout"`) {
+		t.Fatalf("expected bounded error_kind in poller logs:\n%s", logged)
+	}
+
+	// Detailed error must still be preserved in the owning user's private decision record.
+	decisions, err := st.DecisionsStrict(10)
+	if err != nil {
+		t.Fatalf("DecisionsStrict: %v", err)
+	}
+	foundLabelDetail := false
+	for _, d := range decisions {
+		if d.MessageID == msg.ID && strings.Contains(d.Detail, secretLabel) {
+			foundLabelDetail = true
+		}
+	}
+	if !foundLabelDetail {
+		t.Fatalf("expected owning user's private decision record to retain detailed ApplyLabel error, got %+v", decisions)
+	}
+}
+
+func TestIMAPAndProcessorErrorKindBounded(t *testing.T) {
+	const canary = "CanarySecretKeyword99"
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"timeout", fmt.Errorf("imap set keyword %q: %w", canary, context.DeadlineExceeded), "imap_timeout"},
+		{"canceled", fmt.Errorf("imap set keyword %q: %w", canary, context.Canceled), "imap_canceled"},
+		{"eof", fmt.Errorf("imap move to %q: %w", canary, io.EOF), "imap_eof"},
+		{"unsafe keyword", fmt.Errorf("imap set keyword %q: %w", canary, imapadapter.ErrUnsafeKeyword), "imap_invalid_keyword"},
+		{"unsafe mailbox", fmt.Errorf("imap select %q: %w", canary, imapadapter.ErrUnsafeMailbox), "imap_invalid_mailbox"},
+		{"generic", fmt.Errorf("imap set keyword %q refused", canary), "imap_error"},
+	}
+	for _, tc := range cases {
+		got := imapErrorKind(tc.err)
+		if got != tc.want {
+			t.Fatalf("%s: imapErrorKind = %q, want %q", tc.name, got, tc.want)
+		}
+		if strings.Contains(got, canary) {
+			t.Fatalf("%s: imapErrorKind leaked canary: %q", tc.name, got)
+		}
+	}
+	if got := processorErrorKind(&retryableErr{err: fmt.Errorf("rule %s failed", canary)}); got != "retryable_error" || strings.Contains(got, canary) {
+		t.Fatalf("processorErrorKind(retryable) = %q, want retryable_error", got)
+	}
+	if got := processorErrorKind(&classifierErr{err: fmt.Errorf("bad %s", canary)}); got != "classifier_transient_error" || strings.Contains(got, canary) {
+		t.Fatalf("processorErrorKind(classifier) = %q, want classifier_transient_error", got)
 	}
 }

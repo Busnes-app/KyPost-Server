@@ -129,7 +129,7 @@ func (p *Poller) checkPendingSendAsAliases(ctx context.Context, userID string, m
 		matches, err := mail.SearchMessages(ctx, "INBOX", "subject", alias.VerificationCode, 10, 0)
 		if err != nil {
 			p.log.Error("send-as verification search failed",
-				"user_id", userID, "alias_id", alias.ID, "error", err.Error())
+				"user_id", userID, "alias_id", alias.ID, "error_kind", imapErrorKind(err))
 			continue
 		}
 		if len(matches) == 0 {
@@ -141,7 +141,7 @@ func (p *Poller) checkPendingSendAsAliases(ctx context.Context, userID string, m
 			raw, err := mail.FetchRawMessage(ctx, "INBOX", m.UID)
 			if err != nil {
 				p.log.Error("send-as verification raw fetch failed",
-					"user_id", userID, "alias_id", alias.ID, "uid", strconv.Itoa(m.UID), "error", err.Error())
+					"user_id", userID, "alias_id", alias.ID, "uid", strconv.Itoa(m.UID), "error_kind", imapErrorKind(err))
 				continue
 			}
 			if provesSendAs(raw, alias) {
