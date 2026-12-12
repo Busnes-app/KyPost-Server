@@ -25,6 +25,25 @@ func SetMailboxQuota(quota int64) {
 	imapImportBytes = 2 * quota
 }
 
+type repairVersionKey struct{}
+
+type repairVersionSink struct {
+	ver sso.DirectoryVersion
+	ok  bool
+}
+
+func withRepairVersionSink(ctx context.Context) (context.Context, *repairVersionSink) {
+	sink := &repairVersionSink{}
+	return context.WithValue(ctx, repairVersionKey{}, sink), sink
+}
+
+func captureRepairVersion(ctx context.Context, revision int64, digest string) {
+	if sink, ok := ctx.Value(repairVersionKey{}).(*repairVersionSink); ok && sink != nil {
+		sink.ver = sso.DirectoryVersion{Revision: revision, Digest: digest}
+		sink.ok = true
+	}
+}
+
 func (s *Server) reconcileNativeSubject(ctx context.Context, issuer, subject string) error {
 	if s.multiTenant() && users.TableMode(s.configDir) {
 		org, err := s.subjectOrg(ctx, issuer, subject)
@@ -38,6 +57,9 @@ func (s *Server) reconcileNativeSubject(ctx context.Context, issuer, subject str
 					return err
 				}
 				if o.Status == "deleted" {
+					if d, known, derr := s.ssoLifecycle.Directory(issuer, subject); derr == nil && known {
+						captureRepairVersion(ctx, d.Revision, d.Digest)
+					}
 					return tenancy.ErrNotServed
 				}
 			}
@@ -65,8 +87,12 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 	d, known, err := s.ssoLifecycle.Directory(issuer, subject)
 	if err != nil || !known || d.Resource == nil {
 		release()
+		if err == nil && known {
+			captureRepairVersion(ctx, d.Revision, d.Digest)
+		}
 		return sso.ErrNativeProvisioning
 	}
+	captureRepairVersion(ctx, d.Revision, d.Digest)
 	settings := s.ssoStore.Load()
 	if !settings.Enabled || settings.IssuerURL != issuer {
 		release()
@@ -184,8 +210,12 @@ func (s *Server) reconcileNativeAdminHeld(ctx context.Context, issuer, subject s
 	defer release()
 	d, known, err := s.ssoLifecycle.Directory(issuer, subject)
 	if err != nil || !known || d.Resource == nil {
+		if err == nil && known {
+			captureRepairVersion(ctx, d.Revision, d.Digest)
+		}
 		return sso.ErrNativeProvisioning
 	}
+	captureRepairVersion(ctx, d.Revision, d.Digest)
 	settings := s.ssoStore.Load()
 	if !settings.Enabled || settings.IssuerURL != issuer {
 		return sso.ErrNativeProvisioning
@@ -237,23 +267,22 @@ func (s *Server) clearRepairBackoff() {
 	})
 }
 
-func (s *Server) recordRepairBackoff(issuer, subject string) {
-	d, known, err := s.ssoLifecycle.Directory(issuer, subject)
-	if err != nil || !known {
-		return
-	}
+func (s *Server) recordRepairBackoff(issuer, subject string, ver sso.DirectoryVersion) {
 	key := repairBackoffKey(issuer, subject)
 	attempts := 1
 	if raw, ok := s.repairBackoff.Load(key); ok {
 		prev := raw.(repairBackoffEntry)
-		if prev.revision == d.Revision && prev.digest == d.Digest {
+		if prev.revision > ver.Revision {
+			return
+		}
+		if prev.revision == ver.Revision && prev.digest == ver.Digest {
 			attempts = prev.attempts + 1
 		}
 	}
 	delay := repairBackoffSchedule[min(attempts-1, len(repairBackoffSchedule)-1)]
 	s.repairBackoff.Store(key, repairBackoffEntry{
-		revision:  d.Revision,
-		digest:    d.Digest,
+		revision:  ver.Revision,
+		digest:    ver.Digest,
 		attempts:  attempts,
 		nextRetry: repairNow().Add(delay),
 	})
@@ -327,10 +356,11 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if err := s.reconcileNativeSubject(ctx, issuer, subject); err != nil {
+			rctx, sink := withRepairVersionSink(ctx)
+			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil {
 				s.logger.Error("native mailbox repair pending", "error", err.Error())
-				if shouldBackoffRepair(err) {
-					s.recordRepairBackoff(issuer, subject)
+				if sink.ok && shouldBackoffRepair(err) {
+					s.recordRepairBackoff(issuer, subject, sink.ver)
 				}
 				return
 			}

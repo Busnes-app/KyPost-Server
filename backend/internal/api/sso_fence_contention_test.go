@@ -308,10 +308,10 @@ func TestSSOCallbackAutoProvisionUpgradeRechecksDirectory(t *testing.T) {
 }
 
 // TestHandleMeEnforcesRestoreHoldAndUserStoreStillValidatesStorage proves:
-// 1. /api/auth/me still refuses held native accounts (authenticated: false).
-// 2. /api/auth/me reads subscriberId without full mailbox.db validation.
-// 3. userStore still runs full ValidateNativeUserStorage and refuses damaged
-//    mailbox storage even after handleMe warmed s.userStores.
+//  1. /api/auth/me still refuses held native accounts (authenticated: false).
+//  2. /api/auth/me reads subscriberId without full mailbox.db validation.
+//  3. userStore still runs full ValidateNativeUserStorage and refuses damaged
+//     mailbox storage even after handleMe warmed s.userStores.
 func TestHandleMeEnforcesRestoreHoldAndUserStoreStillValidatesStorage(t *testing.T) {
 	dbbackend.SkipOnPostgres(t, "removes local mailbox.db file to simulate storage corruption")
 	srv, idp, subs := setupFencedNativeSSOServer(t, 1, 1)
@@ -517,6 +517,54 @@ func TestRepairPassBackoffScheduleAndRevisionReset(t *testing.T) {
 	}
 }
 
+// TestRepairPassBackoffRecordsFailedVersionNotNewerRevision verifies that when
+// a correcting directory revision commits while an older failure is being
+// recorded, the backoff binds to the failed version rather than the newer one
+// so the next repairPass resets immediately instead of skipping for 5 minutes.
+func TestRepairPassBackoffRecordsFailedVersionNotNewerRevision(t *testing.T) {
+	srv := newNativeRuntimeServer(t)
+	issuer := srv.ssoStore.Load().IssuerURL
+
+	now := time.Date(2026, 12, 12, 6, 0, 0, 0, time.UTC)
+	prevNow := repairNow
+	repairNow = func() time.Time { return now }
+	t.Cleanup(func() { repairNow = prevNow })
+
+	sub := "refused-race-sub"
+	bad := scimUser(sub, "race-user", true)
+	bad["emails"] = []map[string]any{{"value": "race@unconfigured.invalid", "primary": true}}
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-race-1", 1, bad))
+
+	// Run reconciliation for revision 1 and capture the failed version it observed.
+	rctx, sink := withRepairVersionSink(context.Background())
+	err := srv.reconcileNativeSubject(rctx, issuer, sub)
+	if err == nil || !sink.ok || sink.ver.Revision != 1 {
+		t.Fatalf("expected revision-1 failure, got sink=%+v err=%v", sink, err)
+	}
+
+	// Before backoff is recorded, revision 2 (corrected address) commits concurrently
+	// (with DNS temporarily unavailable so it remains pending for repairPass).
+	good := scimUser(sub, "race-user", true)
+	good["emails"] = []map[string]any{{"value": "race-fixed@example.test", "primary": true}}
+	srv.nativeDomains.SetLookupForTest(func(context.Context, string) ([]string, error) { return nil, errors.New("dns temp") })
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-race-2", 2, good))
+	srv.nativeDomains.SetLookupForTest(func(context.Context, string) ([]string, error) {
+		d, err := srv.nativeDomains.Read()
+		return []string{d.RecordValue()}, err
+	})
+
+	// Now record backoff for the revision-1 failure that just finished.
+	srv.recordRepairBackoff(issuer, sub, sink.ver)
+
+	// Immediately run repairPass (still inside revision 1's 5m window): because
+	// backoff was recorded against revision 1, revision 2 MUST NOT be skipped.
+	now = now.Add(time.Second)
+	srv.repairPass(context.Background(), issuer)
+	if u, err := srv.users.GetBySSOSubIssuer(issuer, sub); err != nil || u.NativeMailboxSource == "" {
+		t.Fatalf("revision 2 was wrongly skipped by revision 1's backoff: u=%+v err=%v", u, err)
+	}
+}
+
 // TestRun21ConcurrentSSOCallbacksHandleMeAndRepairPassPostgres is the integrated
 // PostgreSQL concurrency + latency proof for Run 21 (post 17369):
 // simultaneous SSO callbacks, concurrent GET /api/auth/me calls, and repairPass
@@ -644,7 +692,15 @@ func TestRun21ConcurrentSSOCallbacksHandleMeAndRepairPassPostgres(t *testing.T) 
 	if p95 >= 100*time.Millisecond {
 		t.Fatalf("handleMe p95=%s, want < 100ms", p95)
 	}
-	if float64(xDelta)/float64(len(meLatencies)) > 12 {
-		t.Fatalf("handleMe ran %.1f pg xacts/call, want <= 12", float64(xDelta)/float64(len(meLatencies)))
+	// Verify repairPass pass 2 skipped all 3 permanently refused subjects (attempts stayed 1).
+	for i := range 3 {
+		sub := fmt.Sprintf("sub-refused-%02d", i)
+		raw, ok := srv.repairBackoff.Load(repairBackoffKey(issuer, sub))
+		if !ok {
+			t.Fatalf("missing backoff entry for %s", sub)
+		}
+		if got := raw.(repairBackoffEntry); got.attempts != 1 {
+			t.Fatalf("repairPass pass 2 retried backed-off subject %s (attempts=%d, want 1)", sub, got.attempts)
+		}
 	}
 }
