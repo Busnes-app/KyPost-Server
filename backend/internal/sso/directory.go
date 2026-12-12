@@ -188,8 +188,19 @@ func (s *LifecycleStore) ApplyDirectoryUser(issuer string, ev syncauth.Event, re
 }
 
 func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
+	ctx, release, err := s.LockDirectoryContext(context.Background())
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return s.applyDirectoryHeld(ctx, issuer, ev, subject, revision, digest, active, resource, apply)
+}
+
+// applyDirectoryHeld runs applyDirectory's authority update while the caller
+// already holds LockDirectoryContext(ctx).
+func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
 	status := DirectoryAlreadyApplied
-	err := s.update(func(w authorityWriter) error {
+	err := s.authority().Update(ctx, func(w authorityWriter) error {
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err
@@ -259,9 +270,13 @@ func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subjec
 // DirectoryEventSeen reports whether eventID is already recorded in the
 // directory replay ledger for issuer and digest. A reused eventID with a
 // different issuer or digest returns ErrDirectoryConflict.
-func (s *LifecycleStore) DirectoryEventSeen(issuer, eventID, digest string) (bool, error) {
+func (s *LifecycleStore) DirectoryEventSeen(ctx context.Context, issuer, eventID, digest string) (bool, error) {
+	return s.directoryEventSeen(ctx, issuer, eventID, digest)
+}
+
+func (s *LifecycleStore) directoryEventSeen(ctx context.Context, issuer, eventID, digest string) (bool, error) {
 	var seen bool
-	err := s.authority().View(context.Background(), func(r authorityReader) error {
+	err := s.authority().View(ctx, func(r authorityReader) error {
 		f, err := r.Lifecycle()
 		if err != nil {
 			return err
@@ -279,11 +294,10 @@ func (s *LifecycleStore) DirectoryEventSeen(issuer, eventID, digest string) (boo
 	return seen, err
 }
 
-// RecordDirectoryEvent records ev.ID in the directory replay ledger without
-// changing the subject's revision fence. Used by user.erased when the purge
-// succeeded after a revision-fence conflict so exact replays hit the ledger.
-func (s *LifecycleStore) RecordDirectoryEvent(issuer string, ev syncauth.Event, digest string) error {
-	return s.update(func(w authorityWriter) error {
+// recordDirectoryEventHeld records ev.ID in the directory replay ledger without
+// changing the subject's revision fence while the caller holds LockDirectoryContext.
+func (s *LifecycleStore) recordDirectoryEventHeld(ctx context.Context, issuer string, ev syncauth.Event, digest string) error {
+	return s.authority().Update(ctx, func(w authorityWriter) error {
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err
@@ -303,6 +317,58 @@ func (s *LifecycleStore) RecordDirectoryEvent(issuer string, ev syncauth.Event, 
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
 		return w.PutLifecycle(f)
 	})
+}
+
+// ApplyDirectoryErasure applies a signed user.erased under the global directory
+// fence (vol.FenceSSOLifecycle): it checks the replay ledger before running
+// beforeApply (which records the purge), then applies the removal and records
+// ev.ID before releasing the fence. Simultaneous events reusing ev.ID across
+// different orgs serialize on the global fence so at most one persists a purge
+// and conflicting deliveries return ErrDirectoryConflict without invoking
+// beforeApply. A revision-fence conflict is not a failure for erasure: ev.ID is
+// still recorded under the same fence and the returned status is "erased".
+func (s *LifecycleStore) ApplyDirectoryErasure(
+	ctx context.Context,
+	issuer string,
+	ev syncauth.Event,
+	resource DirectoryUser,
+	digest string,
+	beforeApply func(context.Context) error,
+	apply func(context.Context) (bool, error),
+) (string, error) {
+	removal := ev
+	removal.Type = "user.deleted"
+	revision, err := resource.Revision(removal.Type)
+	if err != nil {
+		return "", err
+	}
+	ctx, release, err := s.LockDirectoryContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	seen, err := s.directoryEventSeen(ctx, issuer, ev.ID, digest)
+	if err != nil {
+		return "", err
+	}
+	if seen {
+		return DirectoryAlreadyApplied, nil
+	}
+	if beforeApply != nil {
+		if err := beforeApply(ctx); err != nil {
+			return "", err
+		}
+	}
+	status, err := s.applyDirectoryHeld(ctx, issuer, removal, resource.ID, revision, digest, *resource.Active, &resource, func() (bool, error) {
+		return apply(ctx)
+	})
+	if errors.Is(err, ErrDirectoryConflict) {
+		if err := s.recordDirectoryEventHeld(ctx, issuer, ev, digest); err != nil {
+			return "", err
+		}
+		return "erased", nil
+	}
+	return status, err
 }
 
 // syncNativeDirectory runs in the event's Update before the revision is

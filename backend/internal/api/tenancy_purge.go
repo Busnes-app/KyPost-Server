@@ -37,6 +37,10 @@ var errPurgeLeft = errors.New("the purge's final check found data of the org")
 // ran and before its progress is recorded. A non-nil error stops the purge there.
 var purgeStepHook func(step int) error
 
+// eraseBeforePurgeHook is a test seam called immediately before beginPurgeHeld
+// in eraseMember so concurrency tests can deterministically force overlap.
+var eraseBeforePurgeHook func(scope tenancy.PurgeScope)
+
 // runPurges starts a purge for every deleted org without one, then runs every live purge.
 func (s *Server) runPurges(ctx context.Context, now time.Time) error {
 	orgs, err := tenancy.DeletedOrgs(ctx, s.tenancy)
@@ -600,71 +604,69 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 }
 
 // eraseMember applies a signed user.erased (multi-tenant only): one member's own Delete
-// everything (K "Delete everything"). The replay ledger is checked before recording the
-// purge (and rechecked under the exclusive org fence) so exact replays return
-// already_applied without calling beginPurge again and conflicting event IDs return 422.
-// Otherwise the purge is recorded first, so a failure after it still purges; then the
-// event applies as a removal, which revokes their credentials now. A revision-fence
-// conflict is not a failure: the purge does not depend on the revision, and the event ID
-// is still recorded so later replays hit the ledger.
+// everything (K "Delete everything"). The replay ledger is checked before taking the org
+// fence and again inside ApplyDirectoryErasure under both the exclusive org fence and the
+// global directory fence (vol.FenceSSOLifecycle), so exact replays return already_applied
+// without calling beginPurgeHeld again and simultaneous events reusing one event ID across
+// different orgs serialize globally before any purge row is persisted. Otherwise the purge
+// is recorded first, so a failure after it still purges; then the event applies as a
+// removal, which revokes their credentials now. A revision-fence conflict is not a failure:
+// the purge does not depend on the revision, and the event ID is still recorded under the
+// same global directory fence so later replays hit the ledger.
 func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer string, event syncauth.Event, u sso.DirectoryUser, body []byte, org string) {
 	digest := sso.EventDigest(event.Type, body)
-	checkReplay := func() bool {
-		seen, err := s.ssoLifecycle.DirectoryEventSeen(issuer, event.ID, digest)
-		if errors.Is(err, sso.ErrDirectoryConflict) {
-			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-			return true
-		}
-		if err != nil {
-			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
-			return true
-		}
-		if seen {
-			writeJSON(w, http.StatusOK, map[string]any{"status": sso.DirectoryAlreadyApplied, "eventId": event.ID, "version": u.Meta.Version})
-			return true
-		}
-		return false
+	seen, err := s.ssoLifecycle.DirectoryEventSeen(r.Context(), issuer, event.ID, digest)
+	if errors.Is(err, sso.ErrDirectoryConflict) {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
 	}
-	if checkReplay() {
+	if err != nil {
+		s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
+		http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+		return
+	}
+	if seen {
+		writeJSON(w, http.StatusOK, map[string]any{"status": sso.DirectoryAlreadyApplied, "eventId": event.ID, "version": u.Meta.Version})
 		return
 	}
 	run := func(ctx context.Context) error {
-		if checkReplay() {
-			return nil
-		}
-		if err := s.beginPurgeHeld(ctx, tenancy.PurgeScope{Org: org, Subject: u.ID}, time.Now()); err != nil {
-			s.logger.Error("member erasure not recorded; the sender retries", "event_id", event.ID)
-			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
-			return nil
-		}
-		removal := event
-		removal.Type = "user.deleted"
-		status, err := s.ssoLifecycle.ApplyDirectoryUser(issuer, removal, u, digest, func() (bool, error) {
-			return s.applyDirectoryUserContext(ctx, issuer, u)
-		})
+		var beginFailed bool
+		scope := tenancy.PurgeScope{Org: org, Subject: u.ID}
+		status, err := s.ssoLifecycle.ApplyDirectoryErasure(ctx, issuer, event, u, digest,
+			func(ctx context.Context) error {
+				if eraseBeforePurgeHook != nil {
+					eraseBeforePurgeHook(scope)
+				}
+				if err := s.beginPurgeHeld(ctx, scope, time.Now()); err != nil {
+					beginFailed = true
+					return err
+				}
+				return nil
+			},
+			func(ctx context.Context) (bool, error) {
+				return s.applyDirectoryUserContext(ctx, issuer, u)
+			},
+		)
 		var refusal *syncRefusal
 		switch {
 		case errors.Is(err, sso.ErrDirectoryConflict):
-			if err := s.ssoLifecycle.RecordDirectoryEvent(issuer, event, digest); err != nil {
-				if errors.Is(err, sso.ErrDirectoryConflict) {
-					http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-					return nil
-				}
-				s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
-				http.Error(w, "directory event was not applied", http.StatusInternalServerError)
-				return nil
-			}
-			status = "erased"
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return nil
 		case errors.As(err, &refusal):
 			http.Error(w, refusal.Error(), refusal.status)
+			return nil
+		case beginFailed:
+			s.logger.Error("member erasure not recorded; the sender retries", "event_id", event.ID)
+			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
 			return nil
 		case err != nil:
 			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
 			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
 			return nil
 		}
-		s.logger.Info("member erasure recorded", "event_id", event.ID)
+		if status != sso.DirectoryAlreadyApplied {
+			s.logger.Info("member erasure recorded", "event_id", event.ID)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version})
 		return nil
 	}
