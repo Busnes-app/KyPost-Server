@@ -34,7 +34,7 @@ func (p *Poller) wakeSnoozed(ctx context.Context, uc userCtx) {
 	}
 	refs, complete, err := imapadapter.MessageIDRefs(ctx, uc.mail, imapadapter.SnoozedFolder, state.MaxSnoozes)
 	if err != nil {
-		p.log.Warn("snoozed mail lookup failed", "user_id", uc.id, "error", err.Error())
+		p.log.Warn("snoozed mail lookup failed", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 		return
 	}
 	native := imapadapter.MailSourceIdentity(uc.mail) != "imap"
@@ -54,7 +54,7 @@ func (p *Poller) wakeSnoozed(ctx context.Context, uc userCtx) {
 			err = uc.mail.ApplyInboxAction(ctx, id, "move", imapadapter.SnoozedFolder, "INBOX")
 		}
 		if err != nil {
-			p.log.Warn("snooze wake move failed", "user_id", uc.id, "error", err.Error())
+			p.log.Warn("snooze wake move failed", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 			continue
 		}
 		inboxID := ""

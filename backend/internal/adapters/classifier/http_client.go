@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -173,22 +175,7 @@ func readBoundedBody(r io.Reader) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, maxOllamaResponse))
 }
 
-// maxErrorBodyBytes bounds how much of an upstream error body is quoted into
-// an error string.
-//
-// maxOllamaResponse bounds the READ, which is what keeps a hostile endpoint
-// from OOM-ing the process. It does not bound what happens next: an error
-// carrying the whole body is written verbatim to classifier.err.log AND
-// stored as the Detail of a state.Decision, so a 1 MiB reply becomes a 1 MiB
-// log line and a 1 MiB database row. The log line is the sharper edge —
-// GET /api/logs reads with a bufio.Scanner, which refuses a token over its
-// buffer, so one such line makes the whole file unreadable in the admin
-// viewer.
-//
-// A diagnostic needs the shape of the failure, not the whole payload: the
-// status code is already in the message and the first 2 KiB carries any real
-// error text an endpoint returns.
-const maxErrorBodyBytes = 2048
+var errUpstreamError = errors.New("ollama classify failed: upstream reported an error")
 
 // DisableProxy confines a trusted local classifier connection to its configured endpoint.
 // Call it before sharing the client.
@@ -198,33 +185,13 @@ func (c *HTTPClient) DisableProxy() {
 	c.client.Transport = transport
 }
 
-// clipErrorBody bounds an upstream body for inclusion in an error string and
-// flattens the newlines that would otherwise let a hostile endpoint forge
-// whole records in a line-oriented log.
-func clipErrorBody(body string) string {
-	body = strings.TrimSpace(body)
-	truncated := false
-	if len(body) > maxErrorBodyBytes {
-		body = body[:maxErrorBodyBytes]
-		truncated = true
-	}
-	body = strings.NewReplacer("\n", " ", "\r", " ").Replace(body)
-	// The cut above is a byte offset and can land mid-rune; a log line and a
-	// SQLite TEXT column both want valid UTF-8.
-	body = strings.ToValidUTF8(body, "")
-	if truncated {
-		body += "...(truncated)"
-	}
-	return body
-}
-
 func (c *HTTPClient) Warmup(ctx context.Context) error {
 	return c.ensureWarm(ctx)
 }
 
 func (c *HTTPClient) Classify(ctx context.Context, allowedLabels []string, sender, subject, body, tuning string) (string, error) {
 	if err := c.ensureWarm(ctx); err != nil {
-		c.logError("warmup: " + err.Error())
+		c.logFailure("warmup", err)
 		return "", err
 	}
 
@@ -264,7 +231,7 @@ func (c *HTTPClient) Classify(ctx context.Context, allowedLabels []string, sende
 	classifyAttempt := func(attempt int) (string, error, bool) {
 		result, err := c.classifyOnce(ctx, prompt, allowedLabels)
 		if err != nil {
-			c.logError("classify: " + err.Error())
+			c.logFailure("classify", err)
 			return "", err, false
 		}
 
@@ -272,7 +239,7 @@ func (c *HTTPClient) Classify(ctx context.Context, allowedLabels []string, sende
 		c.logOutput(normalized)
 
 		if strings.Contains(strings.ToLower(normalized), "you've reached your weekly chat limit") {
-			c.logError("AI credits exhausted: weekly chat limit response from model")
+			c.logFailure("classify", ErrCreditsExhausted)
 			c.logServer("[CLASSIFY FAILED] AI credits exhausted (weekly chat limit reached)")
 			return "", ErrCreditsExhausted, false
 		}
@@ -387,7 +354,7 @@ func (c *HTTPClient) classifyOnce(ctx context.Context, prompt string, allowedLab
 		return strings.TrimSpace(string(bodyBytes)), nil
 	}
 	if strings.TrimSpace(out.Error) != "" {
-		return "", fmt.Errorf("ollama classify failed: upstream reported an error")
+		return "", errUpstreamError
 	}
 	// Safety net for a reasoning model that ignores think=false: an empty
 	// response alongside a populated reasoning channel means the answer was
@@ -524,7 +491,7 @@ func (c *HTTPClient) pullModel(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("ollama pull failed: status %d", resp.StatusCode)
+		return fmt.Errorf("ollama pull failed: %w", &StatusError{StatusCode: resp.StatusCode})
 	}
 	c.logServer("[OLLAMA WARMUP] model pulled")
 	return nil
@@ -927,6 +894,47 @@ func (c *HTTPClient) logOutput(result string) {
 	slog.Debug("classifier output received", "bytes", len(result))
 }
 func (c *HTTPClient) logServer(message string) { slog.Info(message) }
-func (c *HTTPClient) logError(message string) {
-	slog.Error("classifier request failed", "reason", clipErrorBody(message))
+
+// logFailure records only the stage, HTTP status (when present), and a bounded
+// sentinel error kind — never remote classifier error bodies or free-form error
+// strings.
+func (c *HTTPClient) logFailure(stage string, err error) {
+	status, kind := classifierErrorKind(err)
+	if status > 0 {
+		slog.Error("classifier request failed", "stage", stage, "status", status, "error_kind", kind)
+		return
+	}
+	slog.Error("classifier request failed", "stage", stage, "error_kind", kind)
+}
+
+func classifierErrorKind(err error) (int, string) {
+	if err == nil {
+		return 0, ""
+	}
+	if errors.Is(err, ErrCreditsExhausted) {
+		return 0, "credits_exhausted"
+	}
+	var st *StatusError
+	if errors.As(err, &st) {
+		return st.StatusCode, "http_status"
+	}
+	switch {
+	case errors.Is(err, errUpstreamError):
+		return 0, "upstream_error"
+	case errors.Is(err, errClassifierRedirectRefused):
+		return 0, "redirect_refused"
+	case errors.Is(err, context.DeadlineExceeded):
+		return 0, "timeout"
+	case errors.Is(err, context.Canceled):
+		return 0, "canceled"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return 0, "timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return 0, "dns_error"
+	}
+	return 0, "transport_error"
 }

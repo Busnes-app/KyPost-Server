@@ -29,14 +29,20 @@ func TestClassifierLogsFailureContextAtDefaultLevel(t *testing.T) {
 	if _, err := c.Classify(context.Background(), []string{"work"}, "", "", "", ""); !errors.Is(err, ErrCreditsExhausted) {
 		t.Fatalf("credits exhaustion: err = %v, want ErrCreditsExhausted", err)
 	}
-	for _, want := range []string{"AI credits exhausted", "OLLAMA WARMUP", "CLASSIFY FAILED"} {
+	for _, want := range []string{"credits_exhausted", "OLLAMA WARMUP", "CLASSIFY FAILED"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %s: %s", want, out.String())
 		}
 	}
-	c.logError("classify: connection refused\ncontinued")
-	if !strings.Contains(out.String(), "connection refused continued") {
-		t.Fatal("transport context lost")
+	if strings.Contains(out.String(), `"reason"`) {
+		t.Fatalf("classifier error log must not emit raw reason field: %s", out.String())
+	}
+	c.logFailure("classify", errors.New("connection refused\nforged-remote-body"))
+	if strings.Contains(out.String(), "forged-remote-body") {
+		t.Fatalf("free-form error text escaped into classifier log: %s", out.String())
+	}
+	if !strings.Contains(out.String(), `"error_kind":"transport_error"`) {
+		t.Fatalf("missing bounded transport error_kind: %s", out.String())
 	}
 }
 
@@ -74,8 +80,14 @@ func TestClassifierErrorResponsesNeverReachLogs(t *testing.T) {
 			if strings.Contains(out.String(), private) || strings.Contains(err.Error(), private) {
 				t.Fatal("upstream content escaped through diagnostic or returned error")
 			}
-			if (kind == "classify-http" || kind == "pull-http") && !strings.Contains(out.String(), "status 503") {
-				t.Fatal("lost safe HTTP status")
+			if strings.Contains(out.String(), `"reason"`) {
+				t.Fatalf("remote classifier failure logged under reason: %s", out.String())
+			}
+			if (kind == "classify-http" || kind == "pull-http") && (!strings.Contains(out.String(), `"status":503`) || !strings.Contains(out.String(), `"error_kind":"http_status"`)) {
+				t.Fatalf("lost safe HTTP status or error_kind: %s", out.String())
+			}
+			if kind == "classify-json" && !strings.Contains(out.String(), `"error_kind":"upstream_error"`) {
+				t.Fatalf("missing upstream_error kind: %s", out.String())
 			}
 			var status *StatusError
 			if kind == "classify-http" && (!errors.As(err, &status) || status.StatusCode != 503) {

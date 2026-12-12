@@ -62,7 +62,6 @@ const (
 	maxPushKeyLen      = 256
 	maxDeviceTokenLen  = 4096
 	maxDeviceTextLen   = 256
-	maxUserAgentLen    = 512
 )
 
 // Every character an FCM or APNs device token can contain, and nothing that is
@@ -146,7 +145,7 @@ func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.
 			Endpoint:  payload.Endpoint,
 			Auth:      payload.Keys.Auth,
 			P256DH:    payload.Keys.P256DH,
-			UserAgent: clampField(r.Header.Get("User-Agent"), maxUserAgentLen),
+			UserAgent: "",
 			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 		}
 		if err := store.UpsertNotificationSubscription(sub); err != nil {
@@ -727,7 +726,7 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		PushToken:  deviceToken,
 		DeviceName: clampField(req.DeviceName, maxDeviceTextLen),
 		AppVersion: clampField(req.AppVersion, maxDeviceTextLen),
-		UserAgent:  clampField(r.Header.Get("User-Agent"), maxUserAgentLen),
+		UserAgent:  "",
 		UserID:     ownerID,
 		SecretHash: secretHash, // not an approver until the owner opts in with step-up
 	}

@@ -247,19 +247,19 @@ func validateAutocryptKey(keydata []byte, addr string) (armored, fingerprint str
 		return "", "", err
 	}
 	if !status.Usable() {
-		return "", "", fmt.Errorf("autocrypt key for %s is revoked or expired", addr)
+		return "", "", errors.New("autocrypt key is revoked or expired")
 	}
 	target := strings.ToLower(strings.TrimSpace(addr))
 	entity := key.GetEntity()
 	if entity == nil {
-		return "", "", fmt.Errorf("autocrypt key has no entity")
+		return "", "", errors.New("autocrypt key has no entity")
 	}
 	for _, uid := range entity.Identities {
 		if strings.ToLower(strings.TrimSpace(uid.UserId.Email)) == target {
 			return armored, key.GetFingerprint(), nil
 		}
 	}
-	return "", "", fmt.Errorf("autocrypt key does not carry %s as a user id", addr)
+	return "", "", errors.New("autocrypt key does not carry sender address as a user id")
 }
 
 // harvestAutocrypt is the poller's best-effort receive-side key-harvest step,
@@ -275,7 +275,7 @@ func (p *Poller) harvestAutocrypt(ctx context.Context, uc userCtx, msg imapadapt
 	}
 	fields, err := uc.mail.FetchHeaderFields(ctx, "", []int{uid}, "Autocrypt", "From")
 	if err != nil {
-		p.log.Info("autocrypt harvest: header fetch failed", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
+		p.log.Info("autocrypt harvest: header fetch failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapadapter.ErrorKind(err))
 		return
 	}
 	var autocryptValues []string
@@ -333,10 +333,10 @@ func (p *Poller) harvestAutocrypt(ctx context.Context, uc userCtx, msg imapadapt
 	}
 	action, err := harvestPinAutocryptKey(store, addr, armored, fingerprint, date)
 	if err != nil {
-		p.log.Error("autocrypt harvest: pin failed", "user_id", uc.id, "addr", addr, "error", err.Error())
+		p.log.Error("autocrypt harvest: pin failed", "user_id", uc.id, "error", err.Error())
 		return
 	}
 	if action != harvestUnchanged && action != harvestSkipped {
-		p.log.Info("autocrypt key harvested", "user_id", uc.id, "message_id", msg.ID, "addr", addr, "fingerprint", fingerprint, "action", string(action))
+		p.log.Info("autocrypt key harvested", "user_id", uc.id, "message_id", msg.ID, "fingerprint", fingerprint, "action", string(action))
 	}
 }

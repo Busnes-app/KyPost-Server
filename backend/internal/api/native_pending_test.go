@@ -128,10 +128,13 @@ func TestWebPairedDeviceIsPendingWithoutAccess(t *testing.T) {
 	}
 
 	list := deviceGrantCall(t, srv, u.ID, http.MethodGet, "/api/notifications/native/pending", "")
-	for _, want := range []string{`"deviceName":"Pixel 9"`, `"osVersion":"Android 16"`, `"requestIp":"203.0.113.7"`, `"approvalCode":"` + reg.ApprovalCode + `"`} {
+	for _, want := range []string{`"deviceName":"Pixel 9"`, `"osVersion":"Android 16"`, `"requestIp":""`, `"userAgent":""`, `"approvalCode":"` + reg.ApprovalCode + `"`} {
 		if !strings.Contains(list.Body.String(), want) {
 			t.Fatalf("pending list lacks %s: %s", want, list.Body.String())
 		}
+	}
+	if strings.Contains(list.Body.String(), "203.0.113.7") {
+		t.Fatalf("pending list persisted raw request IP: %s", list.Body.String())
 	}
 	if strings.Contains(list.Body.String(), reg.DeviceSecret) || strings.Contains(list.Body.String(), "secretHash") {
 		t.Fatal("pending list leaks the device secret")

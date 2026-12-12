@@ -165,14 +165,9 @@ func FilterRunnable(list []Rule) ([]Rule, []string) {
 	return out, rejected
 }
 
-// ruleLabel names a rule in an operator-facing log line. A blank Name is one of
-// the things ValidateRule rejects, so the rejection log is exactly where a rule
-// with no name turns up — and "": name is required" identifies nothing in a
-// file the operator now has to go and edit. The ID does.
+// ruleLabel identifies a rule in an operator-facing log line by its opaque ID,
+// never by its user-defined Name.
 func ruleLabel(r Rule) string {
-	if name := strings.TrimSpace(r.Name); name != "" {
-		return name
-	}
 	if id := strings.TrimSpace(r.ID); id != "" {
 		return "rule " + id
 	}

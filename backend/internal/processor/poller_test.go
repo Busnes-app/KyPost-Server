@@ -623,8 +623,11 @@ func TestHandleMessage_StopRuleActionFailureDefersInsteadOfClaimingSuccess(t *te
 	if !strings.Contains(logText, "rule action failed") {
 		t.Fatalf("expected an ERROR log line for the failed action, got log:\n%s", logText)
 	}
-	if !strings.Contains(logText, wantErr) {
-		t.Fatalf("expected the log line to include the underlying error, got log:\n%s", logText)
+	if !strings.Contains(logText, `"error_kind":"imap_error"`) {
+		t.Fatalf("expected the log line to include bounded error_kind, got log:\n%s", logText)
+	}
+	if strings.Contains(logText, wantErr) {
+		t.Fatalf("expected the shared log line to omit raw IMAP error %q, got log:\n%s", wantErr, logText)
 	}
 	if !strings.Contains(logText, "user-1") || !strings.Contains(logText, "42") {
 		t.Fatalf("expected the log line to include user_id and message_id, got log:\n%s", logText)

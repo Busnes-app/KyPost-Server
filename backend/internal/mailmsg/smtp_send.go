@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"net/textproto"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -157,11 +159,20 @@ var AllowInsecureSMTP, _ = config.EnvBool("ALLOW_INSECURE_SMTP")
 // and the full message goes to the attacker while the user is shown a
 // successful send. Thunderbird defaults new accounts to "STARTTLS, required"
 // for the same reason.
+// Sentinel errors for SMTP submission failures that callers log via
+// SMTPErrorKind without echoing untrusted remote replies or addresses.
+var (
+	ErrInvalidSMTPAddress   = errors.New("invalid smtp address")
+	ErrSTARTTLSRequired     = errors.New("smtp submission refused: server did not offer STARTTLS and ALLOW_INSECURE_SMTP is not set")
+	ErrInvalidSMTPEnvelope  = errors.New("invalid smtp envelope")
+	ErrSMTPMessageMalformed = errors.New("invalid smtp message")
+)
+
 func requireSTARTTLS(negotiatedTLS, allowInsecure bool) error {
 	if negotiatedTLS || allowInsecure {
 		return nil
 	}
-	return errors.New("smtp submission refused: server did not offer STARTTLS and ALLOW_INSECURE_SMTP is not set")
+	return ErrSTARTTLSRequired
 }
 
 // AccountDial opens SMTP connections to a user's account server. The host is
@@ -177,7 +188,7 @@ func SMTPSendWithTimeout(addr string, auth smtp.Auth, from string, recipients []
 	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("invalid smtp address %q: %w", addr, err)
+		return ErrInvalidSMTPAddress
 	}
 
 	dialCtx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -365,7 +376,7 @@ func writeSMTPMessageReply(client *smtp.Client, from string, recipients []string
 // needed and otherwise aliases msg.
 func NormalizeSMTPMessage(msg []byte) ([]byte, error) {
 	if bytes.IndexByte(msg, 0) >= 0 {
-		return nil, errors.New("smtp message contains NUL byte")
+		return nil, fmt.Errorf("%w: contains NUL byte", ErrSMTPMessageMalformed)
 	}
 
 	var normalized []byte
@@ -398,13 +409,13 @@ func NormalizeSMTPMessage(msg []byte) ([]byte, error) {
 	for i, b := range normalized {
 		if b == '\n' {
 			if i-lineStart > 998 {
-				return nil, errors.New("smtp message contains a line longer than 998 bytes")
+				return nil, fmt.Errorf("%w: line longer than 998 bytes", ErrSMTPMessageMalformed)
 			}
 			lineStart = i + 1
 		}
 	}
 	if len(normalized)-lineStart > 998 {
-		return nil, errors.New("smtp message contains a line longer than 998 bytes")
+		return nil, fmt.Errorf("%w: line longer than 998 bytes", ErrSMTPMessageMalformed)
 	}
 	return normalized, nil
 }
@@ -507,13 +518,74 @@ func validateSMTPEnvelope(from string, recipients []string) error {
 
 func validateSMTPAddress(kind, value string) error {
 	if strings.TrimSpace(value) != value || strings.ContainsAny(value, "\r\n\x00") {
-		return fmt.Errorf("invalid smtp %s address", kind)
+		return fmt.Errorf("%w: invalid smtp %s address", ErrInvalidSMTPEnvelope, kind)
 	}
 	parsed, err := mail.ParseAddress(value)
 	if err != nil || parsed.Address != value {
-		return fmt.Errorf("invalid smtp %s address", kind)
+		return fmt.Errorf("%w: invalid smtp %s address", ErrInvalidSMTPEnvelope, kind)
 	}
 	return nil
+}
+
+// SMTPErrorKind returns a bounded constant or SMTP reply code classifying err
+// for instance-wide logs. Remote SMTP reply text (which routinely echoes
+// `<recipient@domain>` or credentials) and user-supplied addresses are never
+// included.
+func SMTPErrorKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrSMTPAcceptedThenFailed) {
+		return "smtp_accepted_teardown_failed"
+	}
+	if errors.Is(err, ErrSMTPAcceptanceUncertain) {
+		return "smtp_acceptance_uncertain"
+	}
+	var invalid *SMTPInvalidRecipientError
+	if errors.As(err, &invalid) {
+		return "smtp_invalid_recipient"
+	}
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		if reply.Code >= 100 && reply.Code <= 599 {
+			return "smtp_" + strconv.Itoa(reply.Code)
+		}
+		return "smtp_reply_error"
+	}
+	switch {
+	case errors.Is(err, netguard.ErrInternalAddress):
+		return "smtp_internal_address_refused"
+	case errors.Is(err, ErrInvalidSMTPAddress):
+		return "invalid_smtp_address"
+	case errors.Is(err, ErrSTARTTLSRequired):
+		return "smtp_starttls_required"
+	case errors.Is(err, ErrInvalidSMTPEnvelope):
+		return "invalid_smtp_envelope"
+	case errors.Is(err, ErrSMTPMessageMalformed):
+		return "invalid_smtp_message"
+	case errors.Is(err, errSMTPRelayAuthUnavailable):
+		return "smtp_auth_unavailable"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "smtp_timeout"
+	case errors.Is(err, context.Canceled):
+		return "smtp_canceled"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "smtp_timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "smtp_dns_error"
+	}
+	var certErr *tls.CertificateVerificationError
+	var unknownAuth x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var invalidCert x509.CertificateInvalidError
+	if errors.As(err, &certErr) || errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &invalidCert) {
+		return "smtp_tls_error"
+	}
+	return "smtp_transport_error"
 }
 
 // ErrIMAPConfigNotEncrypted is returned by ReadIMAPConfigPayload when the

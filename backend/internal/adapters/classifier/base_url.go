@@ -117,12 +117,14 @@ func ValidateBaseURL(raw string) error {
 // at the operator's own endpoint. Anything else is refused, and refused rather
 // than silently returned, so it surfaces as a classify error an operator can
 // see instead of a delivery they never learn about.
+var errClassifierRedirectRefused = errors.New("classifier redirect refused")
+
 func refuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
-		return errors.New("too many redirects from the classifier endpoint")
+		return fmt.Errorf("%w: too many redirects from the classifier endpoint", errClassifierRedirectRefused)
 	}
 	if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
-		return fmt.Errorf("refusing cross-origin classifier redirect to %s", req.URL.Redacted())
+		return fmt.Errorf("%w: cross-origin redirect to %s", errClassifierRedirectRefused, req.URL.Redacted())
 	}
 	return nil
 }

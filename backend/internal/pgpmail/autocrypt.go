@@ -45,7 +45,7 @@ func AutocryptKeydata(armored, addr string) ([]byte, error) {
 		}
 	}
 	if uid == nil {
-		return nil, fmt.Errorf("pgpmail: key does not carry %s as a user ID", addr)
+		return nil, errors.New("pgpmail: key does not carry target address as a user ID")
 	}
 	enc, ok := e.EncryptionKey(now, nil)
 	if !ok {
