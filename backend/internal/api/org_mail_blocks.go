@@ -190,7 +190,7 @@ func (s *Server) handleFinishOrgBlock(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		now := time.Now()
-		if !live || sess.UserID != ac.UserID || !sess.SSOKySignOn || sess.ExportOnly || !now.Before(sess.ExpiresAt) || now.Sub(sess.IssuedAt) >= sessionMaxLifetime {
+		if !live || sess.UserID != ac.UserID || !sess.SSOKySignOn || sess.ExportOnly || s.sessionExpired(sess, now) {
 			return ingress.ErrOrgBlockApproval
 		}
 		result, err = h.FinishOrgBlock(ctx, scope, sessionHash(token), id, issuer, floor)

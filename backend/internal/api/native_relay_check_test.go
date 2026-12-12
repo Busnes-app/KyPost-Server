@@ -14,9 +14,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -35,7 +37,9 @@ func TestNativeMailRelayCheckRuntime(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativeMailRelayCheckRuntime$", "-test.count=1")
-		cmd.Env = append(os.Environ(), "KYPOST_RELAY_CHECK_CHILD=1", "SSL_CERT_FILE="+ca, "SSL_CERT_DIR="+root)
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGQUIT) }
+		cmd.WaitDelay = 5 * time.Second
+		cmd.Env = append(os.Environ(), "KYPOST_RELAY_CHECK_CHILD=1", dbbackend.EnvTestSkipStaleSweep+"=1", "SSL_CERT_FILE="+ca, "SSL_CERT_DIR="+root)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("relay check proof: %v\n%s", err, out)
 		}

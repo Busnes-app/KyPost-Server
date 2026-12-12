@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createAgentToken, setAgentTokenScope } from "./agentTokens";
+import { createAgentToken, renewAgentToken, setAgentTokenScope } from "./agentTokens";
 
 const sent = vi.hoisted(() => ({ purposes: [] as (string | undefined)[] }));
 vi.mock("./stepup", () => ({
@@ -20,9 +20,11 @@ describe("agent token step-up", () => {
     const confirm = { ssoSession: true, accountPassword: "" };
     await createAgentToken("Hermes", "mcp:read", confirm);
     await setAgentTokenScope({ id: "a", label: "OpenClaw", scope: "mcp:read", createdAt: "", lastUsedAt: null, revokeAfter: "" }, "mcp:organize", confirm);
+    await renewAgentToken({ id: "a", label: "OpenClaw", scope: "mcp:organize", createdAt: "", lastUsedAt: null, revokeAfter: "", expiresAt: "2027-03-01T00:00:00Z" }, confirm);
     expect(sent.purposes).toEqual([
       "Give the AI agent “Hermes” Read only access to your mail.",
-      "Give the AI agent “OpenClaw” Read and organize access to your mail."
+      "Give the AI agent “OpenClaw” Read and organize access to your mail.",
+      "Renew the AI agent “OpenClaw” (Read and organize) token."
     ]);
   });
 });
