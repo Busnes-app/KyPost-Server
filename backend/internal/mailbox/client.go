@@ -16,6 +16,7 @@ import (
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/jhillyerd/enmime/v2"
 )
 
@@ -191,6 +192,13 @@ func (c *Client) parsed(ctx context.Context, folder string, uid int) (imapadapte
 		return imapadapter.ParsedContent{}, 0, err
 	}
 	parsed, err := imapadapter.ParseRawContent(raw)
+	if err == nil && parsed.Content.PGPEncryptedPayload == "" && bytes.HasPrefix(raw, []byte(receipt.HeaderName+": ")) {
+		if line, _, ok := bytes.Cut(raw, []byte("\r\n")); ok && len(line) <= receipt.MaxHeader {
+			if _, e := receipt.Inspect(string(line)); e == nil {
+				parsed.Content.Receipt = string(line)
+			}
+		}
+	}
 	cost := int64(len(raw) + len(parsed.Text) + len(parsed.HTML))
 	for _, a := range parsed.Attachments {
 		cost += int64(len(a.Content))

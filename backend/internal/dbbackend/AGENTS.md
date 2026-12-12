@@ -10,6 +10,8 @@ Chooses where every store keeps its databases: SQLite files (default) or one Pos
 
 ## Local Contracts
 
+- `pgdialect.ReportWrite` takes the shared schema gate at READ COMMITTED. The caller then takes the receipt-key, intent-nonce and capability advisory locks in protocol order before reading report data. Fence pruning takes the nonce lock and rechecks expiry on the database clock.
+
 - `volumes.db` maps to `kypost_volumes`. It holds documents and wrapped data keys independently of multi-only `tenancy.db`; export/import and sequence repair follow the existing registered-kind copy path.
 
 - The URL is a secret: errors and logs name only host and database (`Describe`, `scrub`); a URL that does not parse is `pgdialect.ErrBadURL`. A configuration error still reports `Postgres()` true, so no open falls back to SQLite. `Check` refuses both variables, an unreadable or empty file, Postgres < 16 and a non-UTF8/non-C database before creating anything.

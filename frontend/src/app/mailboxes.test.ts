@@ -43,3 +43,13 @@ describe("mailbox selection storage", () => {
     expect(loadMailboxSelection("u1")).toBe("");
   });
 });
+
+it("requires an explicit report grant on a shared mailbox and marks shared owner mailboxes", () => {
+  for (const canReport of [false, true]) {
+    const box = { ...team, kind: "shared", canReport };
+    expect(readMailboxes({mailboxes: [primary, box]}, "u1")[1]).toMatchObject({kind:"shared",shared:true,canReport});
+  }
+  const viewer = {...team, kind:"shared"};
+  expect(readMailboxes({mailboxes: [primary, viewer]}, "u1")[1].canReport).toBe(false);
+  expect(readMailboxes({mailboxes: [primary, {...team,shared:true}]}, "u1")[1].shared).toBe(true);
+});

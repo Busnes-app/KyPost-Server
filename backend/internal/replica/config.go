@@ -78,6 +78,7 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 // model service, receiving concurrency, scratch and tools, the database URL itself, test and
 // Compose-only variables, and the receiver knobs the replica profile refuses anyway.
 var PerHost = []string{
+	"KYPOST_COMPLAINT_LISTEN",
 	"WEB_PORT", "TZ", "KY_LOG_LEVEL", "LOG_DIR", "GODEBUG", "PATH", "CI", "MFA_CLEAR_ALL", "UNHEALTHY_RESTART_SECONDS",
 	"KYPOST_MEM_LIMIT", "KYPOST_CPUS", "KYPOST_BIND", "KYPOST_IMAGE", "KYPOST_VERSION", "KYPOST_IP", "KYPOST_NETWORK",
 	"KYPOST_SUBNET", "KYPOST_DNS", "ENV_FILE", "FRONTEND_DIR", "INSTALL_OLLAMA", "KYPOST_BUNDLED_OLLAMA", "OLLAMA_MODELS_HOST_DIR",

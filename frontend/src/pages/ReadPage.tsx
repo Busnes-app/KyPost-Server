@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type TouchEvent } from "react";
+import { SpamDialog, useCanWithdrawOwnIntent } from "./read/SpamDialog";
 import { OutOfOfficeBar } from "../components/OutOfOfficeBar";
 import { Link, useSearchParams } from "react-router";
 import { escapeHtmlText, processEmailHtml, resolveBodyMode } from "../lib/emailHtml";
@@ -31,7 +32,7 @@ import { useReadingPane } from "./read/readingPane";
 import { SnoozeDialog } from "./read/SnoozeDialog";
 import { FlagDialog } from "./read/FlagDialog";
 import { ReaderMoreActions } from "./read/ReaderMoreActions";
-import { listMailBlocks } from "../api/mailBlocks";
+import { listMailBlocks, mailUserHeaders } from "../api/mailBlocks";
 import { useAuth } from "../auth";
 import { sortTime } from "../lib/snooze";
 import { ConversationCards } from "./read/ConversationCards";
@@ -161,6 +162,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setByTabState(value);
   }
   const [activeTab, setActiveTab] = useState<string>("");
+  const [spamTarget, setSpamTarget] = useState<InboxEmail | null>(null);
+  const reportActor = auth.userId;
+  const canCreateReport = !box || Boolean(boxName && (boxName.kind !== "shared" || boxName.canReport));
+  const inJunk = standardMailboxKind(folders.find((f) => f.path === mailbox) ?? { path: mailbox, deletable: false }) === "junk";
   const [selected, setSelected] = useState<InboxEmail | null>(null);
   // Locally decrypted bodies for client-protected accounts, keyed by message
   // id. The server hands over ciphertext only (see /api/mail/pgp-payload);
@@ -266,6 +271,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // badge. Qualify with `mailbox` as listed: "" and "INBOX" select different
   // folders when the account's default is another folder.
   const decryptedKey = (messageId: string) => `${mailbox}\u0000${messageId}`;
+  const withdrawalTarget = inJunk && boxName?.kind === "shared" && !canCreateReport ? selected : null;
+  const canWithdrawOwnIntent = useCanWithdrawOwnIntent(box, reportActor, withdrawalTarget?.messageId,
+    withdrawalTarget ? decrypted[decryptedKey(withdrawalTarget.messageId)]?.receipt ?? withdrawalTarget.receipt : undefined);
   const selectedAttachments = selected ? decrypted[decryptedKey(selected.messageId)]?.attachments : undefined;
   // cid: images a decrypted body references, built once per decrypted message.
   const inlineImages = useMemo(() => inlineImageMap(selectedAttachments ?? []), [selectedAttachments]);
@@ -305,6 +313,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         setDecrypted((prev) => ({
           ...prev,
           [decryptedKey(message.messageId)]: {
+            receipt: result.receipt,
             body: result.body,
             // Read off the decrypted entity's own Content-Type by pgpClient.
             // The server's bodyMode describes the outer envelope and must not
@@ -840,13 +849,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       onClick: () => applyInboxAction("archive", selectedMessageIds),
       disabled: selectedMessageIds.length === 0 || actionLoading
     },
-    {
+    ...(canCreateReport ? [{
       key: "spam",
       label: "Spam",
       icon: <WarningIcon />,
       onClick: () => applyInboxAction("spam", selectedMessageIds),
       disabled: selectedMessageIds.length === 0 || actionLoading
-    },
+    }] : []),
     {
       key: "snooze",
       label: "Snooze",
@@ -1413,16 +1422,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // fetchMessageBody pulls one message's body, which the list no longer
   // carries. Shares attachmentQuery with the attachment endpoints because
   // /api/mail/body takes the identical messageId+mailbox pair.
-  async function fetchMessageBody(item: InboxEmail): Promise<{ body: string; bodyMode?: "html" | "plain"; deliveredTo?: string[] }> {
+  async function fetchMessageBody(item: InboxEmail): Promise<{ body: string; receipt?: string; bodyMode?: "html" | "plain"; deliveredTo?: string[] }> {
     const key = decryptedKey(item.messageId);
     const cached = bodyCacheRef.current.get(key);
     if (cached) return cached;
 
-    const request = getJSON<{ body?: string; bodyMode?: "html" | "plain"; deliveredTo?: unknown }>(
+    const request = getJSON<{ body?: string; receipt?: string; bodyMode?: "html" | "plain"; deliveredTo?: unknown }>(
       `/api/mail/body?${attachmentQuery(item)}`
     )
       .then((data) => ({
         body: data.body ?? "",
+        receipt: data.receipt,
         bodyMode: data.bodyMode || undefined,
         deliveredTo: Array.isArray(data.deliveredTo) && data.deliveredTo.every((a) => typeof a === "string") ? data.deliveredTo : undefined
       }))
@@ -1476,11 +1486,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setBodyStatus("loading");
     (async () => {
       try {
-        const { body, bodyMode } = await fetchMessageBody(message);
+        const { body, bodyMode, receipt } = await fetchMessageBody(message);
         if (cancelled) return;
         setBodyStatus("");
         setSelected((current) =>
-          current && current.messageId === message.messageId ? { ...current, body, bodyMode } : current
+          current && current.messageId === message.messageId ? { ...current, body, bodyMode, receipt } : current
         );
       } catch (e) {
         if (cancelled) return;
@@ -1778,6 +1788,19 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   return (
     <section className="panel read-page-panel">
+      {spamTarget && reportActor && <SpamDialog userId={reportActor} key={spamTarget.messageId} messageRef={spamTarget.messageId} box={box}
+        shared={boxName?.shared === true} undo={inJunk}
+        receipt={decrypted[decryptedKey(spamTarget.messageId)]?.receipt ?? spamTarget.receipt}
+        dismiss={() => setSpamTarget(null)}
+        saved={() => { setSpamTarget(null); setSelected(null); void loadInbox(); }}
+        moveOnly={async () => {
+          const result = await postJSON<InboxActionResponse>("/api/inbox/actions",
+            { action: inJunk ? "move" : "spam", messageIds: [spamTarget.messageId], mailbox, targetMailbox: inJunk ? "INBOX" : undefined }, { ...mailboxHeaders(box), ...mailUserHeaders(reportActor) });
+          if (result.failed.length) throw new Error("Move failed");
+          setSpamTarget(null);
+          setSelected(null);
+          void loadInbox();
+        }} />}
       <header className="ky-page-head">
         <div>
           <h1 className="ky-page-title">{mailbox ? mailbox : "Inbox"}</h1>
@@ -2177,7 +2200,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     ? { id: "flag", label: "Clear flag", icon: <FlagIcon />, onClick: () => applyInboxAction("unflag", [selected.messageId]) }
                     : { id: "flag", label: "Flag…", icon: <FlagIcon />, onClick: () => setFlagTarget([selected.messageId]) },
                   { id: "read", label: selected.status === "read" ? "Mark as unread" : "Mark as Read", icon: <CheckIcon />, onClick: () => applyInboxAction(selected.status === "read" ? "unread" : "read", [selected.messageId]) },
-                  { id: "spam", label: "Mark as Spam", icon: <WarningIcon />, onClick: () => applyInboxAction("spam", [selected.messageId], { closeModal: true }) },
+                  ...((canCreateReport || (inJunk && canWithdrawOwnIntent)) && bodyStatus !== "loading" && decryptingId !== selected.messageId ? [{ id: "spam", label: inJunk ? "Not Spam" : "Mark as Spam", icon: <WarningIcon />, onClick: () => setSpamTarget(selected) }] : []),
                   { id: "print", label: "Print", icon: <PrintIcon />, onClick: () => printEmails([selected]) },
                   {
                     // Keyed by id, not label: this label flips, and a new key would remount the focused button.

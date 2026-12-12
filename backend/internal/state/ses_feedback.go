@@ -288,10 +288,14 @@ func lockSESAccount(ctx context.Context, tx *sql.Tx, userID string) error {
 }
 
 func recordSESEvent(ctx context.Context, tx *sql.Tx, id, userID, messageID, kind, address string, now int64) (bool, error) {
+	return recordPrincipalEvent(ctx, tx, id, userID, messageID, kind, address, strings.ToLower(address), now)
+}
+
+func recordPrincipalEvent(ctx context.Context, tx *sql.Tx, id, userID, messageID, kind, address, principal string, now int64) (bool, error) {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ses_events WHERE user_id=? AND at<=?`, userID, now-sesWindow); err != nil {
 		return false, err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO ses_events(id,user_id,message_id,kind,address,at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, userID, messageID, kind, strings.ToLower(address), now)
+	res, err := tx.ExecContext(ctx, `INSERT INTO ses_events(id,user_id,message_id,kind,address,complaint_principal,at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, id, userID, messageID, kind, strings.ToLower(address), principal, now)
 	if err != nil {
 		return false, err
 	}
@@ -354,7 +358,7 @@ func (s *Store) evaluateScope(ctx context.Context, sc sesScope, now int64) (bool
 	q := `SELECT (SELECT coalesce(sum(m.recipients),0) FROM ses_messages m WHERE ` + sc.cond + ` AND m.at>?),
 		(SELECT count(*) ` + events + ` AND e.kind='hard'),
 		(SELECT count(*) ` + events + ` AND e.kind='complaint'),
-		(SELECT count(DISTINCT e.address) ` + events + ` AND e.kind='complaint')`
+		(SELECT count(DISTINCT coalesce(e.complaint_principal,e.address)) ` + events + ` AND e.kind='complaint')`
 	var args []any
 	for range 4 {
 		args = append(append(args, sc.args...), since)

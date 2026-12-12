@@ -480,3 +480,20 @@ export function decodeRFC2047(value: string): string {
     }
   });
 }
+
+// Only the first line of the stored original can be an arrival stamp.
+// Do not search quoted messages, attachments, or an arbitrary body.
+export function arrivalReceipt(raw: string): string | undefined {
+  const first = (entity: string) => /^X-KyPost-Receipt: [^\r\n]{1,2030}(?=\r?\n)/.exec(entity)?.[0];
+  const direct = first(raw);
+  if (direct) return direct;
+  const { headers, body } = splitHeaders(raw);
+  const ct = headers.get("content-type") ?? "";
+  const boundary = contentTypeParam(ct, "boundary");
+  if (mediaType(ct) !== "multipart/mixed" || !boundary.startsWith("pgpmail-") ||
+      contentTypeParam(ct, "protected-headers") !== "v1") return;
+  const parts = splitParts(body, boundary);
+  // splitParts retains the line ending of the opening delimiter.
+  const original = parts[headers.has("subject") ? 1 : 0];
+  return first(original?.replace(/^\r?\n/, "") ?? "");
+}

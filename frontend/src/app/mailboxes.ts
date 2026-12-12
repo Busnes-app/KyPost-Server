@@ -2,7 +2,7 @@ import { createContext, useContext } from "react";
 
 // One of the caller's mailboxes from GET /api/mailboxes. Addresses may be
 // empty when none is active; the label then falls back to the ID.
-export type UserMailbox = { id: string; kind: "primary" | "extra"; addresses: string[] };
+export type UserMailbox = { id: string; kind: "primary" | "extra" | "shared"; shared?: boolean; canReport?: boolean; addresses: string[] };
 
 export type MailboxState = { mailboxes: UserMailbox[]; selected: string };
 export const MailboxContext = createContext<MailboxState>({ mailboxes: [], selected: "" });
@@ -31,7 +31,7 @@ export function readMailboxes(value: unknown, userId: string): UserMailbox[] {
   return mailboxes.map((item: unknown, index) => {
     const entry = record(item);
     const primary = index === 0, { id } = entry;
-    if (typeof id !== "string" || entry.kind !== (primary ? "primary" : "extra") || (primary ? id !== userId : !extraID.test(id)) || ids.has(id)) invalid();
+    if (typeof id !== "string" || (primary ? entry.kind !== "primary" : entry.kind !== "extra" && entry.kind !== "shared") || (primary ? id !== userId : !extraID.test(id)) || ids.has(id)) invalid();
     ids.add(id);
     if (!Array.isArray(entry.addresses) || entry.addresses.length > 1000) invalid();
     const addresses = entry.addresses.map((a: unknown) => {
@@ -44,7 +44,10 @@ export function readMailboxes(value: unknown, userId: string): UserMailbox[] {
     if (addresses.filter((a) => a.kind === "primary").length > 1) invalid();
     // The server lists active addresses in ledger order; the primary leads here.
     addresses.sort((a, b) => Number(b.kind === "primary") - Number(a.kind === "primary"));
-    return { id, kind: primary ? "primary" : "extra", addresses: addresses.map((a) => a.address) };
+    const shared = entry.kind === "shared";
+    return { id, kind: primary ? "primary" : shared ? "shared" : "extra",
+      ...(shared || entry.shared === true ? { shared: true } : {}),
+      ...(shared ? { canReport: entry.canReport === true } : {}), addresses: addresses.map((a) => a.address) };
   });
 }
 

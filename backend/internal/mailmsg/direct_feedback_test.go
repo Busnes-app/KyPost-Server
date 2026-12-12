@@ -19,10 +19,10 @@ import (
 )
 
 func TestPlatformFeedbackSignsBothHeadersAndUsesCellBounceDomain(t *testing.T) {
-	const domain = "customer.test"
+	const domain = "krotrimail.com"
 	const platform = "a.fb.krotrimail.com"
 	const sender = "sender@" + domain
-	const recipient = "recipient@receiver.test"
+
 	id := strings.Repeat("a", 48)
 	relay := DomainRelay{Mode: "direct", Generation: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Domains: []string{domain}, Host: "mx.customer.test", Issuer: "https://id.example.test", FeedbackDomain: "legacy.customer.test"}
 	customer, err := relay.newDKIMKey(domain, DKIMActive, time.Now())
@@ -51,50 +51,54 @@ func TestPlatformFeedbackSignsBothHeadersAndUsesCellBounceDomain(t *testing.T) {
 		records[k.recordName()] = []string{record}
 	}
 
-	raw := []byte("From: " + sender + "\r\nTo: " + recipient + "\r\nSubject: test\r\nX-KyPost-Delivery-ID: fake\r\nFeedback-ID: org:account\r\nfeedback-id : duplicate\r\n folded\r\n\r\nBody\r\n")
-	for _, stream := range []string{"user", "system"} {
-		t.Run(stream, func(t *testing.T) {
-			var wire []byte
-			SetDirectTransportForTest(func(from string, to []string, raw []byte) error {
-				if from != "b+"+id+"@"+platform || !slices.Equal(to, []string{recipient}) {
-					t.Fatalf("wire envelope %s %v", from, to)
+	// Routing is downstream of the direct signer. Cover a local hosted
+	// recipient, a peer recipient and an external recipient with the same wire checks.
+	for _, recipient := range []string{"local@krotrimail.com", "peer@krotrimail.com", "recipient@receiver.test"} {
+		raw := []byte("From: " + sender + "\r\nTo: " + recipient + "\r\nSubject: test\r\nX-KyPost-Delivery-ID: fake\r\nFeedback-ID: org:account\r\nfeedback-id : duplicate\r\n folded\r\n\r\nBody\r\n")
+		for _, stream := range []string{"user", "system"} {
+			t.Run(recipient+"/"+stream, func(t *testing.T) {
+				var wire []byte
+				SetDirectTransportForTest(func(from string, to []string, raw []byte) error {
+					if from != "b+"+id+"@"+platform || !slices.Equal(to, []string{recipient}) {
+						t.Fatalf("wire envelope %s %v", from, to)
+					}
+					wire = bytes.Clone(raw)
+					return nil
+				})
+				t.Cleanup(func() { SetDirectTransportForTest(nil) })
+				if err := relay.DeliverDirect(sender, []string{recipient}, raw, id, stream == "system", signer); err != nil {
+					t.Fatal(err)
 				}
-				wire = bytes.Clone(raw)
-				return nil
-			})
-			t.Cleanup(func() { SetDirectTransportForTest(nil) })
-			if err := relay.DeliverDirect(sender, []string{recipient}, raw, id, stream == "system", signer); err != nil {
-				t.Fatal(err)
-			}
-			head, err := textproto.NewReader(bufio.NewReader(bytes.NewReader(wire))).ReadMIMEHeader()
-			if err != nil || !slices.Equal(head.Values("Feedback-ID"), []string{stream + ":a:kypost:krotri"}) || !slices.Equal(head.Values("X-KyPost-Delivery-ID"), []string{id}) {
-				t.Fatalf("server-owned headers got %v, %v", head, err)
-			}
-			verify := func(wire []byte) []*dkim.Verification {
-				t.Helper()
-				sigs, err := dkim.VerifyWithOptions(bytes.NewReader(wire), &dkim.VerifyOptions{LookupTXT: func(q string) ([]string, error) { return records[q], nil }})
-				if err != nil || len(sigs) != 2 || sigs[0].Domain != platform || sigs[1].Domain != domain {
-					t.Fatalf("two signing domains required, got %v, %v", sigs, err)
+				head, err := textproto.NewReader(bufio.NewReader(bytes.NewReader(wire))).ReadMIMEHeader()
+				if err != nil || !slices.Equal(head.Values("Feedback-ID"), []string{stream + ":a:kypost:krotri"}) || !slices.Equal(head.Values("X-KyPost-Delivery-ID"), []string{id}) {
+					t.Fatalf("server-owned headers got %v, %v", head, err)
 				}
-				return sigs
-			}
-			for _, sig := range verify(wire) {
-				if sig.Err != nil {
-					t.Fatal(sig.Domain, sig.Err)
+				verify := func(wire []byte) []*dkim.Verification {
+					t.Helper()
+					sigs, err := dkim.VerifyWithOptions(bytes.NewReader(wire), &dkim.VerifyOptions{LookupTXT: func(q string) ([]string, error) { return records[q], nil }})
+					if err != nil || len(sigs) != 2 || sigs[0].Domain != platform || sigs[1].Domain != domain {
+						t.Fatalf("two signing domains required, got %v, %v", sigs, err)
+					}
+					return sigs
 				}
-				for _, field := range []string{"From", "To", "Subject", "X-KyPost-Delivery-ID", "Feedback-ID"} {
-					if !slices.Contains(sig.HeaderKeys, field) {
-						t.Error(sig.Domain, "missing signed field", field)
+				for _, sig := range verify(wire) {
+					if sig.Err != nil {
+						t.Fatal(sig.Domain, sig.Err)
+					}
+					for _, field := range []string{"From", "To", "Subject", "X-KyPost-Delivery-ID", "Feedback-ID"} {
+						if !slices.Contains(sig.HeaderKeys, field) {
+							t.Error(sig.Domain, "missing signed field", field)
+						}
 					}
 				}
-			}
-			injected := append([]byte("Feedback-ID: user:a:forged:krotri\r\n"), wire...)
-			for _, sig := range verify(injected) {
-				if sig.Err == nil {
-					t.Error(sig.Domain, "verified a duplicate Feedback-ID")
+				injected := append([]byte("Feedback-ID: user:a:forged:krotri\r\n"), wire...)
+				for _, sig := range verify(injected) {
+					if sig.Err == nil {
+						t.Error(sig.Domain, "verified a duplicate Feedback-ID")
+					}
 				}
-			}
-		})
+			})
+		}
 	}
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)

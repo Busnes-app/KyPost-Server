@@ -213,6 +213,12 @@ func OrgSubjects(ctx context.Context, db *sql.DB, org, subject string) ([]Subjec
 // RemoveUserOrgs deletes the accounts' user_orgs rows (purge step 5).
 func RemoveUserOrgs(ctx context.Context, db *sql.DB, ids []string) error {
 	for _, id := range ids {
+		if err := purgeReportGrants(ctx, db, "", id); err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM shared_junk_moves WHERE actor=? OR owner_id=?`, id, id); err != nil {
+			return err
+		}
 		if _, err := db.ExecContext(ctx, `DELETE FROM user_orgs WHERE user_id = ?`, id); err != nil {
 			return err
 		}
@@ -225,7 +231,7 @@ func UserOrgRows(ctx context.Context, db *sql.DB, ids []string) (int, error) {
 	total := 0
 	for _, id := range ids {
 		var n int
-		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM user_orgs WHERE user_id = ?`, id).Scan(&n); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM shared_junk_moves WHERE actor=? OR owner_id=?)+(SELECT count(*) FROM mailbox_report_grants WHERE actor=?)+(SELECT count(*) FROM user_orgs WHERE user_id = ?)`, id, id, id, id).Scan(&n); err != nil {
 			return 0, err
 		}
 		total += n
@@ -254,13 +260,53 @@ func DocumentRows(ctx context.Context, stateDir string, ids []string) (int, erro
 	return total, nil
 }
 
+// Purge uses the same revocation lock as an administrator, including
+// grants retained for a member who has already lost read membership.
+// Release the query connection before beginning any revocation.
+func purgeReportGrants(ctx context.Context, db *sql.DB, mailbox, actor string) error {
+	rows, err := db.QueryContext(ctx, "SELECT mailbox,actor FROM mailbox_report_grants WHERE mailbox=? OR actor=?", mailbox, actor)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type grant struct{ mailbox, actor string }
+	var grants []grant
+	for rows.Next() {
+		var g grant
+		if err := rows.Scan(&g.mailbox, &g.actor); err != nil {
+			return err
+		}
+		grants = append(grants, g)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, g := range grants {
+		if err := SetReportGrant(ctx, db, g.mailbox, g.actor, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // importTables are the per-mailbox rows: receiving import's (imports.go) and shared
 // mailbox members (members.go).
-var importTables = []string{"import_leases", "retired_bindings", "mailbox_members"}
+var importTables = []string{"import_leases", "retired_bindings", "mailbox_members", "mailbox_report_grants", "shared_junk_moves"}
 
 // PurgeImports deletes the mailboxes' import leases, retired-binding records and members.
 func PurgeImports(ctx context.Context, db *sql.DB, mailboxes []string) error {
+	for _, m := range mailboxes {
+		if err := purgeReportGrants(ctx, db, m, ""); err != nil {
+			return err
+		}
+		if err := SetMailboxMembers(ctx, db, m, nil); err != nil {
+			return err
+		}
+	}
 	for _, table := range importTables {
+		if table == "mailbox_report_grants" {
+			continue
+		}
 		for _, m := range mailboxes {
 			if _, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE mailbox = ?`, m); err != nil {
 				return err
@@ -430,7 +476,17 @@ func RestoreRead(ctx context.Context, db *sql.DB, epoch string) (bool, error) {
 // PostgreSQL also their schemas, "schemas"). "kept" is subject_orgs: opaque IDs that stop a
 // subject ever joining another org.
 var PurgeCoverage = map[string]string{
-	"ingress.delivery_orgs": "ingress", "ingress.copy_receipts": "ingress",
+	"tenancy.shared_junk_moves":       "ingress",
+	"tenancy.mailbox_report_grants":   "ingress",
+	"mailbox.message_junk_fences":     "directories",
+	"mailbox.message_junk_links":      "directories",
+	"state.krotri_inflight_leases":    "root-state",
+	"state.junk_sender_links":         "root-state",
+	"state.junk_senders":              "root-state",
+	"state.actor_daily_report_meters": "root-state",
+	"state.spam_report_cancel_fences": "root-state",
+	"state.spam_report_intents":       "root-state",
+	"ingress.delivery_orgs":           "ingress", "ingress.copy_receipts": "ingress", "ingress.copy_junk": "ingress",
 	"ingress.mail_blocks": "ingress", "ingress.mail_block_days": "ingress",
 	"ingress.org_block_requests": "ingress", "ingress.org_block_audit": "ingress",
 	"ingress.forward_destinations": "ingress", "ingress.forward_settings": "ingress", "ingress.forward_confirmation_admissions": "ingress",

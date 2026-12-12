@@ -16,6 +16,8 @@ Native direct outbound delivery is available as an explicit protected-API profil
 
 ## Features
 
+- [Mark as Spam](docs/FEATURES.md#mark-as-spam) moves a message to Junk and can send future mail from the authenticated sender there. Not Spam withdraws your report. Hosted internal complaints survive withdrawal.
+
 - HR-driven work-email allocation: KyIdentity can reserve a unique native address before creating the employee’s SSO account. Reservations grant no mailbox access; normal activation and directory provisioning prepare it later. See [HR address reservations](docs/NATIVE_PROVISIONING.md#hr-address-reservations).
 - IMAP web client: inbox reader with read/unread actions, conversation view (per-user switch, on by default), folders, compose with SMTP send, recipient rejection messages, scheduled send and draft save, plain-text signatures (the phone apps keep their own), an out-of-office reply with separate texts for the organisation and outside senders, filter rules (GUI and Sieve).
 - [Outbound safety checks](docs/OUTBOUND_SCANNING.md): no files to outside recipients, a 1 MB cap on their end-to-end mail, and private Rspamd scoring of plaintext. Required in hosted builds, opt-in when self-hosted.

@@ -320,6 +320,24 @@ Logs (admin only):
 - `GET /api/logs?file=<name>.log&lines=<n>`
 - `GET /api/logs/list`
 
+## Native spam reports
+
+Use the normal mail session and CSRF headers. Select an extra mailbox with `X-KyPost-Mailbox`. Supply the native `n1:` message reference from the reader. The receipt is the complete single-line `X-KyPost-Receipt` header, including its name, without CRLF. For client-protected mail the reader obtains it after decryption. Otherwise `GET /api/mail/body` can return `receipt`. No endpoint accepts MIME.
+
+| Method and path | JSON request | Result |
+| --- | --- | --- |
+| `POST /api/mail/spam-reports/state` | `{messageRef, nonce}`, 4 KiB maximum, 12-byte nonce as unpadded base64url | Returns `intent_status`, `intent_generation`, `next_expected_generation`, `arf_state`, `krotri_state`, `reactivation_remaining` and, only while an existing report withdrawal is unfinished, `cancellation_pending: true`. No external lookup. |
+| `POST /api/mail/spam-reports` | `{messageRef, receipt, expected_generation, junkFuture}`, 16 KiB maximum | Records one actor’s report and schedules a move. Returns state with `move_state` and `junk_state`. After 50 recorded reports per rolling day only a cancellation-fenced move is attempted. |
+| `POST /api/mail/spam-reports/cancel` | `{messageRef, receipt}`, 16 KiB maximum | Withdraws the caller’s report or fences an earlier request. A pending reversal is retryable. Internal complaints are irrevocable. |
+| `GET /api/mail/junk-senders` | — | `{senders:[{id,sender}]}` for the current user. |
+| `DELETE /api/mail/junk-senders` | `{id}` | Drops all matching report links and returns the updated list. No credential step-up. |
+
+Submit the returned next generation unchanged. It is zero for first use, the current generation after cancellation, the previous generation for a rate-limited active retry and null for other active intents. A stale submission returns the recorded state. A higher generation or unfinished cancellation returns 409. Each message allows five deliberate reactivations per actor. A 422 `receipt_expired` requires fresh confirmation before an independent move using `POST /api/inbox/actions`. Unknown fields including `reportOutside` and `shareProvenanceForReview` return 400.
+
+Owners may report. For another member an org administrator uses the existing step-up protected `POST /api/admin/mailboxes/{id}/members` with `{"reportGrant":{"actor":"<account ID>","enabled":true}}` or false in a separate request from `{"members":[...]}`. Membership and grant must both be current and in the owner’s org. `GET /api/mailboxes` marks shared mailboxes with `shared` and delegates with `canReport`. Missing membership or grant returns 403, including for a delegated Spam or Junk-to-Inbox move through `POST /api/inbox/actions`. A move committed before revocation can finish afterwards. A later folder change supersedes it. A member who loses either permission can still read their own existing intent (next generation always null) and withdraw it without moving the message. Shared `junkFuture:true` returns 400 `shared_mailbox_junk_future_unsupported`.
+
+The private peer listener alone serves `POST /internal/cell-complaints` with `{deliveryId,recipient,complaintAliasId}`. It derives the reporting cell from mutual TLS, requires the frozen recipient and returns 204 for a recorded complaint or replay. See [cell complaints](RECEIVING_SETUP.md#cell-complaints).
+
 ## Native direct outbound profile
 
 `PUT /api/admin/mail-relay` accepts explicit `mode:"direct"` with an EHLO `host` and the proved domain set; port/credentials are omitted. GET adds `mode` and reports `transport:"mx-starttls"`, `authRequired:false`, `port:0`, `dkim:[{domain,selector,recordName:"<selector>._domainkey.<domain>",recordType:"TXT",recordValue:"v=DKIM1; k=rsa; p=<SPKI>"}]` one entry per key with `state` (`active|next|retiring|removable`) and `createdAt`; `active` adds `ageDays`, `rotationRecommendedAt` (`createdAt` + 180 days) and `rotationRecommended`; `retiring`/`removable` add `retiredAt` and `keepPublishedUntil`; `removable` has no `recordValue`; and `recommended` SPF (`v=spf1 a:<host> -all`) and DMARC (`v=DMARC1; p=quarantine; adkim=s; aspf=s`) records `{domain,kind,recordName,recordType,recordValue}`; it does no DNS I/O. Saving creates one DKIM key per sending domain that lacks one; keys are never returned. Existing administrator, CSRF, request-bound confirmation, generation and restore gates apply. Saved-relay login tests refuse direct profiles. [Direct delivery](DIRECT_DELIVERY.md) specifies egress/TLS and rollback.

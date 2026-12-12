@@ -63,7 +63,6 @@ github.com/Busnes-app/kypost-server/backend/internal/vol.FenceRootForTest
 github.com/Busnes-app/kypost-server/backend/internal/tenancy.NextStorageSeq
 github.com/Busnes-app/kypost-server/backend/internal/tenancy.SetGrant
 
-# P2 will use these receipt verifiers for report intents.
+# Full-window receipt verifier compatibility tests. Reporting checks freshness after fences.
 github.com/Busnes-app/kypost-server/backend/internal/receipt.Verify
 github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
-github.com/Busnes-app/kypost-server/backend/internal/receipt.verifySignature

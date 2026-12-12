@@ -436,7 +436,7 @@ CREATE TABLE IF NOT EXISTS revoked_native_devices (
 );
 CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
-` + sqliteExternalCellSchema + directFeedbackSchema
+` + sqliteExternalCellSchema + directFeedbackSchema + reportsSchema
 
 func openDB(path, existingSource string) (*sql.DB, error) {
 	pg := dbbackend.Postgres()
@@ -555,6 +555,9 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"pull_notifications", "device_ids", "TEXT NOT NULL DEFAULT ''"},
 	// The replica instance that claimed a sending or drafting row; "" is a SQLite process.
 	{"scheduled_sends", "claimant", "TEXT NOT NULL DEFAULT ''"},
+	{"ses_events", "complaint_principal", "TEXT"},
+	{"spam_report_intents", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
+	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
 	{"agent_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 }
