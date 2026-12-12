@@ -444,11 +444,47 @@ func (s *LifecycleStore) LockDirectoryContext(ctx context.Context) (context.Cont
 	return vol.Lock(ctx, s.path, vol.FenceSSOLifecycle, vol.Gated)
 }
 
+// LockDirectorySharedContext is the directory fence for read-only decisions
+// such as admission and existing-user SSO sign-in: it excludes every writer
+// (ApplyDirectory, RecordLogout, allocation, linking, auto-provisioning) while
+// allowing concurrent readers. Nothing under it may write authority or users.
+func (s *LifecycleStore) LockDirectorySharedContext(ctx context.Context) (context.Context, func(), error) {
+	return s.lockDirectoryShared(ctx)
+}
+
 // lockDirectoryShared is the directory fence for a read-only decision such as
 // admission: it excludes every writer but not other readers. Nothing under it
 // may write authority or users; mailbox writes commit in their own SQLite.
 func (s *LifecycleStore) lockDirectoryShared(ctx context.Context) (context.Context, func(), error) {
 	return vol.Lock(ctx, s.path, vol.FenceSSOLifecycle, vol.Shared)
+}
+
+// DirectoryVersion identifies a subject's latest applied directory state.
+type DirectoryVersion struct {
+	Revision int64
+	Digest   string
+}
+
+// DirectoryVersions returns the latest applied (Revision, Digest) for each
+// known subject under issuer in one read-only authority view, taking no fence.
+func (s *LifecycleStore) DirectoryVersions(ctx context.Context, issuer string, subjects []string) (map[string]DirectoryVersion, error) {
+	out := make(map[string]DirectoryVersion, len(subjects))
+	if len(subjects) == 0 {
+		return out, nil
+	}
+	err := s.authority().View(ctx, func(r authorityReader) error {
+		for _, subject := range subjects {
+			d, ok, err := r.Directory(issuer, subject)
+			if err != nil {
+				return err
+			}
+			if ok {
+				out[subject] = DirectoryVersion{Revision: d.Revision, Digest: d.Digest}
+			}
+		}
+		return nil
+	})
+	return out, err
 }
 
 // Directory returns the last applied state for a subject, and whether the
@@ -513,7 +549,7 @@ func (s *LifecycleStore) NativeDirectoryRepairSubjects(ctx context.Context, issu
 var readLinkedAccounts = func(a *users.Store, issuer string) ([]users.User, error) { return a.ListBySSOIssuer(issuer) }
 
 func (s *LifecycleStore) repairSnapshot(ctx context.Context) (f lifecycleFile, assignments nativeAssignments, err error) {
-	ctx, release, err := s.LockDirectoryContext(ctx)
+	ctx, release, err := s.lockDirectoryShared(ctx)
 	if err != nil {
 		return f, assignments, err
 	}

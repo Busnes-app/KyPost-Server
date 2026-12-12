@@ -229,3 +229,86 @@ func TestNativeDomainRefusesOversizedChallengeName(t *testing.T) {
 		t.Fatal("oversized restored profile accepted", err)
 	}
 }
+
+func TestNativeDomainGenerationSemantics(t *testing.T) {
+	ctx := context.Background()
+	s := provenNativeDomain(t, t.TempDir())
+
+	set, err := s.ReadSet()
+	if err != nil || set.Generation != 1 {
+		t.Fatalf("after Configure: gen=%d err=%v, want 1", set.Generation, err)
+	}
+
+	// First-time Verify transitions Established false->true and advances Generation.
+	d, err := s.Verify(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err = s.ReadSet()
+	if err != nil || set.Generation != 2 {
+		t.Fatalf("after initial Verify: gen=%d err=%v, want 2", set.Generation, err)
+	}
+
+	// Routine background refresh of an already-established, never-lapsed proof
+	// (even past nativeProofReuse so it rewrites VerifiedUntil) MUST NOT advance Generation.
+	d.VerifiedUntil = time.Now().Add(2 * time.Minute).Unix()
+	if err := s.persist(d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.VerifyDomain(ctx, d.Domain); err != nil {
+		t.Fatal(err)
+	}
+	set, err = s.ReadSet()
+	if err != nil || set.Generation != 2 {
+		t.Fatalf("routine established refresh bumped Generation to %d, want 2 (err=%v)", set.Generation, err)
+	}
+
+	// AdvanceGeneration advances Generation past the observed value (used by admin
+	// verify routes when Verify/VerifyDomain reused a fresh proof), and is a no-op
+	// once Generation is already past after.
+	if err := s.AdvanceGeneration(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	set, err = s.ReadSet()
+	if err != nil || set.Generation != 3 {
+		t.Fatalf("after AdvanceGeneration(2): gen=%d err=%v, want 3", set.Generation, err)
+	}
+	if err := s.AdvanceGeneration(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	set, err = s.ReadSet()
+	if err != nil || set.Generation != 3 {
+		t.Fatalf("idempotent AdvanceGeneration(2) bumped to %d, want 3 (err=%v)", set.Generation, err)
+	}
+
+	// Failed DNS lookup lapses VerifiedUntil to 0 and MUST NOT advance Generation.
+	s.SetLookupForTest(func(context.Context, string) ([]string, error) { return nil, nil })
+	if _, err := s.VerifyDomain(ctx, d.Domain); !errors.Is(err, ErrNativeDomain) {
+		t.Fatalf("failed VerifyDomain: err=%v, want ErrNativeDomain", err)
+	}
+	set, err = s.ReadSet()
+	if err != nil || set.Generation != 3 || set.Domains[d.Domain].VerifiedUntil != 0 {
+		t.Fatalf("failed verify changed generation or kept proof: gen=%d verifiedUntil=%d err=%v", set.Generation, set.Domains[d.Domain].VerifiedUntil, err)
+	}
+
+	// Recovery from an explicitly lapsed proof (VerifiedUntil == 0) advances Generation.
+	s.SetLookupForTest(func(context.Context, string) ([]string, error) {
+		cur, e := s.Read()
+		return []string{cur.RecordValue()}, e
+	})
+	if _, err := s.VerifyDomain(ctx, d.Domain); err != nil {
+		t.Fatal(err)
+	}
+	set, err = s.ReadSet()
+	if err != nil || set.Generation != 4 {
+		t.Fatalf("recovery from lapsed proof: gen=%d err=%v, want 4", set.Generation, err)
+	}
+
+	// Negative generation in tampered document is rejected fail-closed.
+	if err := os.WriteFile(s.path, []byte(`{"version":1,"issuer":"`+nativeIssuer+`","founding":"example.test","generation":-1,"domains":{"example.test":{"token":"`+d.Token+`","expiresAt":`+`9999999999`+`,"established":true,"verifiedUntil":0}},"retired":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadSet(); !errors.Is(err, ErrNativeDomain) {
+		t.Fatalf("negative generation accepted: %v", err)
+	}
+}
