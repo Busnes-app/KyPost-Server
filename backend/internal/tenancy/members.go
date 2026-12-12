@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 // MaxMailboxMembers bounds a shared mailbox's members besides its owner. Every seal reads
@@ -60,8 +62,34 @@ func SetMailboxMembers(ctx context.Context, db *sql.DB, mailbox string, members 
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `INSERT INTO mailbox_members(mailbox, members) VALUES(?, ?) ON CONFLICT(mailbox) DO UPDATE SET members = excluded.members`, mailbox, string(list))
-	return err
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var prior string
+	err = tx.QueryRowContext(ctx, "SELECT members FROM mailbox_members WHERE mailbox=?", mailbox).Scan(&prior)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var old []string
+	if prior != "" {
+		if err = json.Unmarshal([]byte(prior), &old); err != nil {
+			return err
+		}
+	}
+	for _, actor := range old {
+		if !slices.Contains(members, actor) {
+			if err = state.LockReportCapability(ctx, tx, mailbox, actor, false); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO mailbox_members(mailbox, members) VALUES(?, ?) ON CONFLICT(mailbox) DO UPDATE SET members = excluded.members`, mailbox, string(list))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SharedMailboxCandidates locates lists that could contain userID. Callers must perform
@@ -86,4 +114,36 @@ func SharedMailboxCandidates(ctx context.Context, db *sql.DB, userID string) ([]
 		out = append(out, mailbox)
 	}
 	return out, rows.Err()
+}
+
+// SetReportGrant is independent from read membership. Dropping either
+// authority excludes concurrent report writers until this commit.
+func SetReportGrant(ctx context.Context, db *sql.DB, mailbox, actor string, grant bool) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err = state.LockReportCapability(ctx, tx, mailbox, actor, false); err != nil {
+		return err
+	}
+	q := "DELETE FROM mailbox_report_grants WHERE mailbox=? AND actor=?"
+	if grant {
+		q = "INSERT INTO mailbox_report_grants VALUES(?,?) ON CONFLICT DO NOTHING"
+	}
+	if _, err = tx.ExecContext(ctx, q, mailbox, actor); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func HasReportGrant(ctx context.Context, db *sql.DB, mailbox, actor string) (bool, error) {
+	var v bool
+	err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM mailbox_report_grants WHERE mailbox=? AND actor=?)", mailbox, actor).Scan(&v)
+	return v, err
+}
+
+// ReportActorOrg resolves a committed move's actor without granting access
+// or requiring continued membership for pending withdrawals.
+func ReportActorOrg(ctx context.Context, db *sql.DB, actor string) (string, error) {
+	return lookup(ctx, db, "SELECT org_id FROM user_orgs WHERE user_id=?", actor)
 }

@@ -230,5 +230,10 @@ func provisionedKeys(secretDir string) map[string]string {
 	for _, name := range []string{"documents.key", "scheduled-send.key", "imap-import.key", "native-relay.key", tenancy.TombstoneKeyFile, "notifications-vapid-private.pem"} {
 		keys[name] = filepath.Join(secretDir, name)
 	}
+	if config.HostedBuild && os.Getenv("KYPOST_COMPLAINT_LISTEN") != "" {
+		for _, name := range []string{"intent_input.key", "complaint.key", "complaint.pem"} {
+			keys[name] = filepath.Join(secretDir, "complaints", name)
+		}
+	}
 	return keys
 }

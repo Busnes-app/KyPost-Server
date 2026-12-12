@@ -538,12 +538,18 @@ func (s *Signer) Revoke(ctx context.Context, kid string) error {
 // shared advisory lock remains held until that transaction ends. Binding comes
 // from the authorized mailbox row, never the request's receipt.
 func Verify(ctx context.Context, tx *sql.Tx, header string, binding Binding) (Payload, error) {
+	return verify(ctx, tx, header, binding, true)
+}
+
+func verify(ctx context.Context, tx *sql.Tx, header string, binding Binding, fresh bool) (Payload, error) {
 	p, raw, sig, err := parse(header)
 	if err != nil || p.Binding != binding {
 		return Payload{}, ErrInvalid
 	}
-	if err := lock(ctx, tx, keyLockID(p.KeyID), true); err != nil {
-		return Payload{}, err
+	if fresh {
+		if err := LockKey(ctx, tx, p.KeyID); err != nil {
+			return Payload{}, err
+		}
 	}
 	var public []byte
 	var state string
@@ -560,7 +566,7 @@ func Verify(ctx context.Context, tx *sql.Tx, header string, binding Binding) (Pa
 	if !active.Valid || state != "active" && state != "verify_only" ||
 		time.Unix(p.Time, 0).Before(active.Time.Add(-clockSkew)) ||
 		state == "verify_only" && (!last.Valid || time.Unix(p.Time, 0).After(last.Time.Add(clockSkew))) ||
-		!verifySignature(p.Time, now, public, raw, sig) {
+		!verifySignature(p.Time, now, fresh, public, raw, sig) {
 		return Payload{}, ErrInvalid
 	}
 	return p, nil
@@ -570,6 +576,10 @@ func Verify(ctx context.Context, tx *sql.Tx, header string, binding Binding) (Pa
 // The operator stops signing and verification before replacing or removing
 // local.key. Either change invalidates all receipts signed by the old key.
 func VerifyLocal(dir, header string, binding Binding) (Payload, error) {
+	return verifyLocal(dir, header, binding, true)
+}
+
+func verifyLocal(dir, header string, binding Binding, fresh bool) (Payload, error) {
 	p, raw, sig, err := parse(header)
 	if err != nil || p.Binding != binding {
 		return Payload{}, ErrInvalid
@@ -583,15 +593,39 @@ func VerifyLocal(dir, header string, binding Binding) (Payload, error) {
 	}
 	defer clear(key)
 	public := key.Public().(ed25519.PublicKey)
-	if p.KeyID != localKeyID(public) || !verifySignature(p.Time, time.Now(), public, raw, sig) {
+	if p.KeyID != localKeyID(public) || !verifySignature(p.Time, time.Now(), fresh, public, raw, sig) {
 		return Payload{}, ErrInvalid
 	}
 	return p, nil
 }
 
-func verifySignature(stamp int64, now time.Time, public ed25519.PublicKey, raw, sig []byte) bool {
+func verifySignature(stamp int64, now time.Time, fresh bool, public ed25519.PublicKey, raw, sig []byte) bool {
 	at := time.Unix(stamp, 0)
-	return !at.Before(now.Add(-maxAge)) && !at.After(now.Add(clockSkew)) &&
+	return (!fresh || !at.Before(now.Add(-maxAge)) && !at.After(now.Add(clockSkew))) &&
 		len(public) == ed25519.PublicKeySize &&
 		ed25519.Verify(public, append([]byte(signaturePrefix), raw...), sig)
+}
+
+// Inspect returns untrusted routing data. It confers no authority.
+func Inspect(header string) (Payload, error) {
+	p, _, _, err := parse(header)
+	return p, err
+}
+
+// LockKey serializes nonce users, including withdrawal after retirement, with revocation.
+func LockKey(ctx context.Context, tx *sql.Tx, kid string) error {
+	return lock(ctx, tx, keyLockID(kid), true)
+}
+
+// Authenticate checks the signature, binding and key interval. The caller must
+// check Fresh on the live DB clock after checking a cancellation fence.
+func Authenticate(ctx context.Context, tx *sql.Tx, dir, header string, binding Binding) (Payload, error) {
+	if dir != "" {
+		return verifyLocal(dir, header, binding, false)
+	}
+	return verify(ctx, tx, header, binding, false)
+}
+func Fresh(stamp int64, now time.Time) bool {
+	at := time.Unix(stamp, 0)
+	return !at.Before(now.Add(-maxAge)) && !at.After(now.Add(clockSkew))
 }

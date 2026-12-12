@@ -55,6 +55,8 @@ Classification flow:
 
 ## Project Structure
 
+- `backend/internal/api/spam_reports.go` admits native references. `state/reports.go` commits actor intent, rolling meter, sender links and local complaint or encrypted delivery input together. `mailbox/junk.go` applies the move in a separate transaction. `state/report_moves.go` completes it by generation. The elected API sweeper resumes interrupted moves, withdrawals and peer delivery. `app/cell_complaints.go` owns a distinct private mTLS listener.
+
 - `backend/internal/outboundscan/`: the private Rspamd client and the whole-message policy (links only to outside recipients, 1 MB opaque cap). `sso.NativeOutbound.CheckSafety` runs outside authority fences before native queue admission and retry claims; existing sealed outbox intent is the scanner-outage hold. [Contract](OUTBOUND_SCANNING.md).
 
 - `backend/internal/sso/hr_mailbox.go` and `backend/internal/api/hr_mailbox.go`: signed pre-identity HR address reservations in native authority storage. KyIdentity owns HR source mapping, account creation and email writeback. See [contract](NATIVE_PROVISIONING.md#hr-address-reservations).

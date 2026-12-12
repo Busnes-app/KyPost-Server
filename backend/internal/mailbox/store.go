@@ -155,7 +155,7 @@ CREATE TABLE IF NOT EXISTS body_orphans (object TEXT PRIMARY KEY, seen_at INTEGE
 CREATE TRIGGER IF NOT EXISTS body_insert AFTER INSERT ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes+NEW.size WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS body_update AFTER UPDATE OF size ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes-OLD.size+NEW.size WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS body_delete AFTER DELETE ON bodies BEGIN UPDATE usage SET payload_bytes=payload_bytes-OLD.size WHERE id=1; END;
-` + outboxFeedbackSchema
+` + outboxFeedbackSchema + junkSchema
 
 func Open(dir string, owner Owner, limits Limits) (*Store, error) {
 	return placed(open(dir, owner, limits, "", dbbackend.Postgres()))
@@ -794,12 +794,12 @@ func (s *Store) Move(ctx context.Context, folder string, id int64, target string
 	if !validFolder(target) {
 		return errors.New("invalid target folder")
 	}
-	return s.relocate(ctx, folder, id, target)
+	return s.relocate(ctx, folder, id, target, "")
 }
 func (s *Store) Delete(ctx context.Context, folder string, id int64) error {
-	return s.relocate(ctx, folder, id, "")
+	return s.relocate(ctx, folder, id, "", "")
 }
-func (s *Store) relocate(ctx context.Context, folder string, id int64, target string) error {
+func (s *Store) relocate(ctx context.Context, folder string, id int64, target, member string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -812,6 +812,17 @@ func (s *Store) relocate(ctx context.Context, folder string, id int64, target st
 	}
 	if err != nil {
 		return err
+	}
+	if member != "" {
+		var granted, linked bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM shared_reads WHERE message_id=? AND member=?),
+         EXISTS(SELECT 1 FROM message_junk_links WHERE message_id=? AND canceled=0)`, id, member, id).Scan(&granted, &linked)
+		if err != nil {
+			return err
+		}
+		if !granted || target == "INBOX" && linked {
+			return ErrNotFound
+		}
 	}
 	if target == folder {
 		return tx.Commit()

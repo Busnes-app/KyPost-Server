@@ -398,7 +398,7 @@ CREATE TABLE IF NOT EXISTS replica_instances (
 	role        TEXT NOT NULL,
 	started_at  INTEGER NOT NULL
 );
-` + sqliteExternalCellSchema + directFeedbackSchema
+` + sqliteExternalCellSchema + directFeedbackSchema + reportsSchema
 
 func openDB(path, existingSource string) (*sql.DB, error) {
 	pg := dbbackend.Postgres()
@@ -510,6 +510,7 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"pull_notifications", "device_ids", "TEXT NOT NULL DEFAULT ''"},
 	// The replica instance that claimed a sending or drafting row; "" is a SQLite process.
 	{"scheduled_sends", "claimant", "TEXT NOT NULL DEFAULT ''"},
+	{"ses_events", "complaint_principal", "TEXT"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
 }
 

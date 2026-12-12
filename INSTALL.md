@@ -60,6 +60,8 @@ this differs from the published-image updater. Keep all configured volumes and m
 Recovery: [restore runbook](docs/RESTORE.md). KyIdentity, KyRecovery, native push and
 KyCalendar are optional integrations with their own setup, not prerequisites for IMAP use.
 
+Native spam reporting uses the receiving process’s existing [receipt key](docs/RECEIVING_SETUP.md#receiving-receipts). Preserve it across restarts. The [cell complaint listener](docs/RECEIVING_SETUP.md#cell-complaints) is exclusive to private hosted builds. Leave it disabled for a standalone installation.
+
 ## Keep it recoverable
 
 Preserve the database **and deployment keys**, not just the image. Configure recovery using

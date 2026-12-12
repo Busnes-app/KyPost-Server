@@ -131,6 +131,8 @@ type UnreadMessage struct {
 // the sender, plus whether the message carries attachments, all from one
 // GetEmails parse.
 type MessageContent struct {
+	// Receipt is the native reader's original arrival stamp. External IMAP leaves it empty.
+	Receipt string `json:"-"`
 	// DeliveredTo is as Message.DeliveredTo.
 	DeliveredTo []string
 	// ParseError permits one malformed UID without failing a whole body batch.

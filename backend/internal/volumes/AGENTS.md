@@ -10,6 +10,8 @@ Schema registration, existing-only/create opens, the dedicated account pool and 
 
 ## Local Contracts
 
+- The first hosted complaint atomically assigns a random 128-bit `accounts.complaint_alias_id`. Preserve the column across account updates and credential rotation, keep it out of user records and delete it with the account.
+
 - A normal single-tenant start creates neither this store nor `documents.key`. Table mode is selected before document stores open; absent or unreadable required storage fails closed.
 - PostgreSQL runtime storage and SQLite capsule DDL have matching columns. Document revisions use PostgreSQL's identity sequence; database import advances it above restored rows.
 - Delete account rows before their documents, closing the document writer's owner-row guard. Purge by the snapshot's user IDs, across both roots and every path, including photos and pickup. A whole-org purge removes its wrapped key after documents; erasing one member preserves the shared key. Both document rows and org-key rows participate in the final purge check.

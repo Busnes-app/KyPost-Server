@@ -625,6 +625,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartBodySweeper,
 			srv.StartVersionMonitor,
 			srv.StartScheduledSendSweeper,
+			srv.StartReportSweeper,
 			srv.StartSealedSendSweeper,
 			srv.StartAgentTokenSweeper,
 			srv.StartFeedbackSweeper,
@@ -669,6 +670,11 @@ func runServer(ctx context.Context, d runDeps) error {
 	}
 	defer release()
 	srv := newAPIServer(d, nil)
+	stopComplaints, err := startComplaints(d, srv)
+	if err != nil {
+		return err
+	}
+	defer stopComplaints()
 	if d.tenancy != nil {
 		mailbox.SetPoolCheck(srv.StoragePoolCheck)
 		defer mailbox.SetPoolCheck(nil)
@@ -802,6 +808,11 @@ func runAll(ctx context.Context, d runDeps) error {
 	defer mailbox.InstallSorter(poller.SortIncoming)()
 	poller.SetConfigPath(d.configPath)
 	srv := newAPIServer(d, poller.UpdateConfig)
+	stopComplaints, err := startComplaints(d, srv)
+	if err != nil {
+		return err
+	}
+	defer stopComplaints()
 	poller.SetKyCalendar(d.kycal)
 	if d.tenancy != nil {
 		poller.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})

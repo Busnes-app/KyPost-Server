@@ -10,6 +10,8 @@ All files in this package. Opt-in app receiving commands and daemon import selec
 
 ## Local Contracts
 
+- Freeze personal Junk filing only from `Authentication.Identity()` before acceptance. Store the decision in the sealed verdict or in `copy_junk` with the unsealed copy receipt. Preserve it across retries and remove it with that copy. Shared mailboxes bypass the personal list.
+
 - On PostgreSQL `ingress.db` is the `kypost_ingress` schema. `pgIngressDDL` is shared by live startup and `dbbackend.Register` so conversion and restore see the same tables. Physical admission counts the schema's relation sizes; the WAL checkpoint and local free-space reserve do not apply.
 
 - Callers are trusted local receiver/importer processes with exclusive access to an owner-only directory. Gateway IDs are supplied by authenticated transport configuration, never SMTP headers. This package is not a network authentication boundary.

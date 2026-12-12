@@ -678,6 +678,17 @@ while logging `SMTP error 552: Maximum message size exceeded`). Alert on Maddy
 Measure actual reports before revisiting the limit. Collectors can continue using
 the HTTPS endpoint with the same report authentication and size bounds.
 
+### Cell complaints
+
+Configure this private transport before exchanging mail with another hosted cell. Single-container installations use the local receipt key and need no peer configuration. A cell with no peers can leave the listener disabled.
+
+1. On each hosted API host, mount the same protected `kypost_complaints` volume read-only at `SECRET_DIR/complaints` (default `/kypost/private/complaints`). Supply a dedicated, currently valid PEM certificate `complaint.pem` and private key `complaint.key` for mutual TLS. Use a separate identity per cell. Keep these files off MX and receiving hosts and out of database backups.
+2. Provision `intent_input.key` in that directory as a JSON object keyed by the decimal integer `floor(UTC Unix seconds / 2592000)`. Each value is a new independent 32-byte random key in standard padded base64. Stage the next epoch before the boundary on every replica. Retain the prior key through its last pending complaint, at most 29 days after the epoch ends. Remove obsolete keys from all copies. Protect the files with owner-only permissions. Table mode requires matching provisioned files at startup. Coordinate key and certificate changes across replicas.
+3. In the root state schema on each side, register the other cell in `peer_complaint_pins(cell,endpoint,spki)`. Use its allocated feedback cell code, a private numeric IP and port, and the lowercase hex SHA-256 digest of the peer certificate’s DER SubjectPublicKeyInfo. Compare pins out of band. Replace that row on rotation and delete it to revoke access. Each new connection checks the current pin. Keep receiving gateway identities separate.
+4. Set `KYPOST_COMPLAINT_LISTEN` to a private address and port reachable only by peer API hosts. Restrict network access accordingly. Start the hosted API replicas. Confirm that a controlled local fixture produces one `krotri:<delivery ID>` event for repeated delivery and that removing a pin stops the next connection.
+
+The elected API sweeper dispatches encrypted inputs even after Not Spam. It permits four requests per destination and eight per cell, each with a 40-second deadline inside a 60-second lease. Five consecutive failures open a five-minute circuit, followed by one probe. Retries use jitter from one minute up to one hour. Monitor the count of `expired_undelivered` rows. At 29 days the worker clears the encrypted input and records expiry. To pause exchanges disable the listener on all API replicas. Preserve the keyring and pending rows for recovery. Rolling back the binary leaves the additive tables intact and stops reconciliation. A rollback cannot retract complaints already delivered.
+
 ### Hosted MX sizing
 
 Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**

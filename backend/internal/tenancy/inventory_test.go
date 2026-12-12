@@ -32,7 +32,14 @@ const (
 // class. Per-user and root state.db share one schema, so a table has one class for both.
 var tableClass = map[string]map[string]string{
 	"state": {
-		"meta": platform, "backup_audit": platform,
+		"peer_complaint_pins": platform, "krotri_dest_circuits": platform,
+		"krotri_inflight_leases":    derived,
+		"junk_sender_links":         derived,
+		"junk_senders":              derived,
+		"actor_daily_report_meters": derived,
+		"spam_report_cancel_fences": derived,
+		"spam_report_intents":       derived,
+		"meta":                      platform, "backup_audit": platform,
 		"agent_tokens": derived, "scheduled_sends": derived, "send_ledger": derived, "external_cell_send_ledger": platform,
 		"ses_messages": derived, "ses_events": derived, "ses_suppressions": derived, "ses_pauses": derived, "direct_deliveries": derived, "ses_message_aliases": derived,
 		"ses_pending": platform, // unmapped feedback, no account yet; expires within an hour
@@ -44,14 +51,16 @@ var tableClass = map[string]map[string]string{
 		"security_windows": platform, "spent_challenges": platform, "replay_ids": platform, "replica_instances": platform,
 	},
 	"mailbox": {
-		"identity": derived, "namespace": derived, "reference_generation": derived, "folders": derived,
+		"message_junk_fences": derived,
+		"message_junk_links":  derived,
+		"identity":            derived, "namespace": derived, "reference_generation": derived, "folders": derived,
 		"labels": derived, "messages": derived, "incoming_replacements": derived, "imported": derived, "import_verdicts": derived,
 		"receipts": derived, "usage": derived, "changes": derived,
 		"outbox": derived, "outbox_deliveries": derived, "outbox_independent": derived, "outbox_feedback": derived,
 		"shared_reads": derived, "bodies": derived, "body_tombstones": derived, "body_orphans": derived,
 	},
 	"ingress": {
-		"routes": derived, "bindings": derived, "delivery_orgs": derived, "copy_receipts": derived,
+		"routes": derived, "bindings": derived, "delivery_orgs": derived, "copy_receipts": derived, "copy_junk": derived,
 		"mail_blocks": derived, "mail_block_days": derived, "mail_block_rcpts": platform,
 		"org_block_requests": derived, "org_block_audit": derived, "org_block_spends": platform,
 		"forward_destinations": derived, "forward_settings": derived, "forward_audit": derived,
@@ -69,7 +78,8 @@ var tableClass = map[string]map[string]string{
 		"recovery_floors": platform, "recovery_barriers": platform, "lifecycle_records": platform,
 	},
 	"tenancy": {
-		"orgs": platform, "foreign_orgs": platform, "user_orgs": org, "subject_orgs": org, "receiving_gateways": platform,
+		"mailbox_report_grants": derived,
+		"orgs":                  platform, "foreign_orgs": platform, "user_orgs": org, "subject_orgs": org, "receiving_gateways": platform,
 		"sender_blocks": platform, "sender_evidence": platform, "send_domains": platform,
 		"org_purges": platform, "org_purge_members": platform, "address_tombstones": platform, "restore_reads": platform, "purged_mailboxes": platform,
 		"import_leases": derived, "retired_bindings": derived, "mailbox_members": derived,
@@ -112,7 +122,7 @@ var fileClass = map[string]string{
 	"replica-volume.id": platform, "server-instance.lock": platform,
 	"recovery.pub": platform, "recovery-pin.generation": platform,
 	// Keys (SECRET_DIR): one per install.
-	"documents.key": platform, "native-relay.key": platform, "imap-config.key": platform, "totp-secret.key": platform,
+	"intent_input.key": platform, "complaint.pem": platform, "complaint.key": platform, "documents.key": platform, "native-relay.key": platform, "imap-config.key": platform, "totp-secret.key": platform,
 	"pgp-private-key.key": platform, "pickup-store.key": platform, "pairing.key": platform, "pow.key": platform,
 	"relay-identity.key": platform, "scheduled-send.key": platform, "push_relay_key": platform,
 	"apns_relay_key": platform, "notifications-vapid-private.pem": platform, "cloudflare-receiving.json": platform,

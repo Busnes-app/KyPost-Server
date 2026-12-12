@@ -2,13 +2,15 @@
 
 ## Purpose
 
-Sign one arrival receipt per mailbox copy and verify it transactionally for future reporting.
+Sign one arrival receipt per mailbox copy and verify it transactionally for native spam reporting.
 
 ## Ownership
 
 This package owns the receipt header and binary payload, stripping, copy IDs, signer custody, key states and PostgreSQL advisory locks. Receiving supplies the frozen mailbox, recipient and authenticated transport data. Mailbox admission and actor authorization belong to callers.
 
 ## Local Contracts
+
+- P2 callers use `Inspect` only for lock selection, then `LockKey` before the nonce and capability locks. `Authenticate` checks the binding, key state, key interval and signature before returning any generation. Apply `Fresh` on the live database clock after stale-generation checks so a signed, expired request can still resolve to a cancellation fence.
 
 - The physical header is canonical unpadded base64url with a 2,048-byte cap. The signed bytes bind the receiving cell, owner, mailbox, copy ID, frozen recipient and generation, timestamp, authenticated sender and provenance, stripped MIME digest and length, and per-copy nonce.
 - The PostgreSQL signer role owns the `kypost_receipt` schema and the receiver-only private volume. The API logs in directly with a SELECT-only receipt role. `CheckAPI` refuses sessions using a switched role.

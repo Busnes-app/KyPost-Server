@@ -36,6 +36,18 @@ func (k WriteKey) args() (int32, int32) { return int32(k >> 32), int32(k) }
 
 type writeKeysKey struct{}
 type atomicWriteKey struct{}
+type reportWriteKey struct{}
+
+// ReportWrite keeps the shared schema gate for purge and upgrades. The
+// receipt, nonce and capability locks have a separate mandatory order and
+// are acquired explicitly by the caller before reading any report state.
+func ReportWrite(ctx context.Context) context.Context {
+	return context.WithValue(ctx, reportWriteKey{}, true)
+}
+func scoped(ctx context.Context) bool {
+	keys, _ := ctx.Value(writeKeysKey{}).([]WriteKey)
+	return len(keys) > 0 || ctx.Value(reportWriteKey{}) == true
+}
 
 // ScopedWrite selects the keys for one BeginTx or standalone statement.
 // Pass the returned context only to that call, never to nested store work.

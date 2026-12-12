@@ -67,6 +67,7 @@ CREATE INDEX IF NOT EXISTS ses_messages_user ON ses_messages(user_id, at);
 CREATE INDEX IF NOT EXISTS ses_messages_org ON ses_messages(org_id, at);
 CREATE INDEX IF NOT EXISTS ses_messages_at ON ses_messages(at);
 CREATE TABLE IF NOT EXISTS ses_events (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, message_id TEXT NOT NULL, kind TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', at BIGINT NOT NULL);
+ALTER TABLE ses_events ADD COLUMN IF NOT EXISTS complaint_principal TEXT;
 CREATE INDEX IF NOT EXISTS ses_events_message ON ses_events(message_id);
 CREATE INDEX IF NOT EXISTS ses_events_user ON ses_events(user_id, at);
 CREATE INDEX IF NOT EXISTS ses_events_at ON ses_events(at);
@@ -112,7 +113,7 @@ CREATE TABLE IF NOT EXISTS import_jobs (
 CREATE TABLE IF NOT EXISTS replica_instances (
  instance_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL, volume_id TEXT NOT NULL, role TEXT NOT NULL,
  started_at BIGINT NOT NULL);
-` + pgExternalCellSchema + directFeedbackSchema
+` + pgExternalCellSchema + directFeedbackSchema + reportsSchema
 
 // Kind is the catalog kind of a state.db.
 const Kind = "state"

@@ -312,8 +312,9 @@ type Server struct {
 	// the daemon process's published health report (health.MergeDaemonReport) —
 	// which is the same store the daemon writes it to, since both processes are
 	// rooted at the same state directory.
-	classifier  *classifier.HTTPClient
-	globalStore *state.Store
+	classifier    *classifier.HTTPClient
+	globalStore   *state.Store
+	sendComplaint func(context.Context, string, state.Complaint) error
 	// sesVerifier enables SNS intake only; feedback policy uses globalStore.
 	sesVerifier *sesfeedback.Verifier
 	// shared is globalStore when this server is a PostgreSQL replica (UseSharedState): the
@@ -897,7 +898,7 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
 	mux.HandleFunc("PUT /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
 	mux.HandleFunc("DELETE /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
-	mux.HandleFunc("POST /api/inbox/actions", s.withMailAuth(s.withMailbox(s.handleInboxActions)))
+	mux.HandleFunc("POST /api/inbox/actions", s.withMailAuth(s.withSharedJunk(s.withMailbox(s.handleInboxActions))))
 	mux.HandleFunc("GET /api/snoozes", s.withMailAuth(s.withMailbox(s.handleSnoozes)))
 	mux.HandleFunc("GET /api/mail/search", s.withMailAuth(s.withMailbox(s.handleMailSearch)))
 	mux.HandleFunc("GET /api/imap/config", s.withAuth(s.offInMulti(s.handleIMAPConfig)))
@@ -924,6 +925,11 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mail/send-as", s.withAuth(s.handleSendAs))
 	mux.HandleFunc("DELETE /api/mail/send-as/{id}", s.withAuth(s.handleSendAsByID))
 	mux.HandleFunc("POST /api/mail/send-as/{id}/confirm", s.withAuth(s.handleSendAsConfirm))
+	mux.HandleFunc("POST /api/mail/spam-reports", s.withMailAuth(s.spamReport(state.SubmitReport)))
+	mux.HandleFunc("POST /api/mail/spam-reports/state", s.withMailAuth(s.spamReport(state.ReadReport)))
+	mux.HandleFunc("POST /api/mail/spam-reports/cancel", s.withMailAuth(s.spamReport(state.CancelReport)))
+	mux.HandleFunc("GET /api/mail/junk-senders", s.withAuth(s.handleJunkSenders))
+	mux.HandleFunc("DELETE /api/mail/junk-senders", s.withAuth(s.withSameOrigin(s.handleJunkSenders)))
 	mux.HandleFunc("GET /api/mail/blocks", s.withAuth(s.handleMailBlocks))
 	mux.HandleFunc("POST /api/mail/blocks", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailBlocks))))
 	mux.HandleFunc("DELETE /api/mail/blocks/{id}", s.withAuth(s.withSameOrigin(withActionDigestLimit(4096, s.handleMailBlocks))))

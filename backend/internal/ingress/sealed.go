@@ -62,11 +62,11 @@ var errNoOpener = errors.New("no org key opener installed; the sealed copy stays
 // AcceptSettling commits only the allowed copies. A nil copies map selects the
 // single-mode raw spool. The frozen snapshot must still match before dropping.
 func (s *Store) AcceptSettling(ctx context.Context, gateway, id, sender string, raw []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope, verdict ScanVerdict, forwards ...ForwardJob) error {
-	return s.AcceptStamped(ctx, gateway, id, sender, raw, raw, copies, expected, drops, verdict, nil, forwards...)
+	return s.AcceptStamped(ctx, gateway, id, sender, raw, raw, copies, expected, drops, verdict, nil, nil, forwards...)
 }
 
 // AcceptStamped commits delivery bytes and immutable per-copy receipt bindings together.
-func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, raw, clean []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope, verdict ScanVerdict, headers map[string]string, forwards ...ForwardJob) error {
+func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, raw, clean []byte, copies map[string]Copy, expected []Binding, drops map[string]MailBlockScope, verdict ScanVerdict, headers map[string]string, junk map[string]bool, forwards ...ForwardJob) error {
 	localSeal := copies != nil && verdict == ScanClean && gateway == LocalSMTPGateway && s.orgOf == nil && len(forwards) != 0 && len(copies) == 1
 	if verdict > ScanSuspect || copies != nil && verdict != ScanUnknown && !localSeal {
 		return ErrConflict
@@ -139,7 +139,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		}
 		return tx.Commit()
 	}
-	err = saveCopyReceipts(ctx, tx, gateway, id, headers, bound, copies != nil)
+	err = saveCopyReceipts(ctx, tx, gateway, id, headers, bound, copies != nil, junk)
 	if err != nil {
 		return err
 	}
