@@ -616,7 +616,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 		srv.StartConfigFollower,
 	}...)
 	elected := elect(ctx, d, worker.RoleAPISweepers, func(owned context.Context) {
-		runSweepers(owned, d.logger, sweeperDrain, []func(context.Context){
+		wait := runSweepers(owned, d.logger, sweeperDrain, []func(context.Context){
 			srv.StartNativeProvisioning,
 			srv.StartPickupSweeper,
 			srv.StartContactPhotoSweeper,
@@ -634,14 +634,16 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 					d.logger.Error("expired shared rows not cleaned", "error", err.Error())
 				})
 			},
-		}...)()
+		}...)
+		<-owned.Done()
+		wait()
 	})
 	return func() { local(); elected() }
 }
 
 // sweeperDrain bounds how long shutdown waits for sweepers; a scheduled send
 // already claimed gets its own deadline, well inside this.
-const sweeperDrain = 5 * time.Minute
+var sweeperDrain = 5 * time.Minute
 
 func runSweepers(ctx context.Context, logger *logging.Logger, drain time.Duration, sweeps ...func(context.Context)) (wait func()) {
 	var wg sync.WaitGroup
@@ -649,6 +651,7 @@ func runSweepers(ctx context.Context, logger *logging.Logger, drain time.Duratio
 		wg.Go(func() { sweep(ctx) })
 	}
 	return func() {
+		<-ctx.Done()
 		done := make(chan struct{})
 		go func() { wg.Wait(); close(done) }()
 		select {

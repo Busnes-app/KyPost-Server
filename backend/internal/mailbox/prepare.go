@@ -765,6 +765,80 @@ func ReadUsage(dir string) (Usage, error) {
 	return u, err
 }
 
+// ReadUsageMany reads the usage counters for many mailbox directories in one read-only
+// PostgreSQL transaction, returning dir -> Usage for every directory resolved in the
+// catalog. Directories absent from the map (SQLite, missing, pending, purged, or a broken
+// schema) must be read individually with ReadUsage so each org fails closed on its own.
+func ReadUsageMany(ctx context.Context, dirs []string) (map[string]Usage, error) {
+	if !dbbackend.Postgres() || len(dirs) == 0 {
+		return nil, nil
+	}
+	paths := make([]string, len(dirs))
+	byPath := make(map[string]string, len(dirs))
+	for i, d := range dirs {
+		p := filepath.Join(d, "mailbox.db")
+		paths[i] = p
+		byPath[p] = d
+	}
+	out := make(map[string]Usage, len(dirs))
+	err := dbbackend.ReadOnlySchemas(ctx, paths, Kind, func(tx *sql.Tx, schemas map[string]string) error {
+		type entry struct {
+			dir    string
+			schema string
+		}
+		entries := make([]entry, 0, len(schemas))
+		seen := make(map[string]struct{}, len(schemas))
+		for _, p := range paths {
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			if s, ok := schemas[p]; ok {
+				seen[p] = struct{}{}
+				entries = append(entries, entry{dir: byPath[p], schema: s})
+			}
+		}
+		// Keep each UNION ALL under max_locks_per_transaction (default 64) while
+		// reading hundreds of mailboxes inside a single read-only transaction.
+		const batchSize = 50
+		for len(entries) > 0 {
+			batch := entries[:min(len(entries), batchSize)]
+			entries = entries[len(batch):]
+			var b strings.Builder
+			for i, e := range batch {
+				if i > 0 {
+					b.WriteString(" UNION ALL ")
+				}
+				b.WriteString("SELECT ")
+				b.WriteString(strconv.Itoa(i))
+				b.WriteString(", payload_bytes, records FROM ")
+				b.WriteString(dbbackend.QuoteIdent(e.schema))
+				b.WriteString(".usage WHERE id=1")
+			}
+			rows, err := tx.QueryContext(ctx, b.String())
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var idx int
+				var u Usage
+				if err := rows.Scan(&idx, &u.Bytes, &u.Records); err != nil {
+					rows.Close()
+					return err
+				}
+				if idx >= 0 && idx < len(batch) {
+					out[batch[idx].dir] = u
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
 // convergeStep lets tests stop ConvergeLimits between its two writes, as a
 // crash would.
 var convergeStep = func() error { return nil }

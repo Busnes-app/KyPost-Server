@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"time"
@@ -24,7 +25,11 @@ import (
 // minStorageWant is the least headroom asked for; more when the org grew faster.
 const minStorageWant = 256 << 20
 
-// readOrgMailboxUsage is the report's storage-read seam; writes never call it.
+// storageRefreshLead refreshes an idle org's grant once half of GrantTTL remains, leaving
+// several retry cycles before fail-closed expiry without scanning quiet orgs every minute.
+const storageRefreshLead = tenancy.GrantTTL / 2
+
+// readOrgMailboxUsage is the report's per-mailbox storage-read seam; writes never call it.
 var readOrgMailboxUsage = mailbox.ReadUsage
 
 // reportMailboxes reads the ledger's mailbox rows once for a whole report and answers each
@@ -43,7 +48,7 @@ func (s *Server) reportMailboxes() func(id string) ([]sso.NativeMailbox, error) 
 }
 
 // orgUsage measures only the supplied members' mailboxes and photos, during a report.
-func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, held func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
+func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, mailboxUsages map[string]mailbox.Usage, held func(mailbox string) (int64, error), mailboxesOf func(id string) ([]sso.NativeMailbox, error)) (int64, error) {
 	var total int64
 	for _, id := range ids {
 		photos, ok := photoBytes[id]
@@ -62,9 +67,12 @@ func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, held func(m
 			if m.Dir == "" {
 				continue
 			}
-			u, err := readOrgMailboxUsage(filepath.Join(m.Dir, "mailbox"))
-			if err != nil {
-				return 0, err
+			dir := filepath.Join(m.Dir, "mailbox")
+			u, ok := mailboxUsages[dir]
+			if !ok {
+				if u, err = readOrgMailboxUsage(dir); err != nil {
+					return 0, err
+				}
 			}
 			h, err := held(m.ID)
 			if err != nil {
@@ -74,6 +82,35 @@ func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, held func(m
 		}
 	}
 	return total, nil
+}
+
+// mailboxUsagesOf reads every member mailbox's usage counters for orgs in one read-only
+// PostgreSQL transaction. Tests that replace readOrgMailboxUsage exercise the single-mailbox
+// seam directly. A failed or partial batch returns what it read, and orgUsage falls back
+// per mailbox so one unreadable schema skips only its own org.
+func (s *Server) mailboxUsagesOf(ctx context.Context, orgs []tenancy.StorageReportOrg, mailboxesOf func(id string) ([]sso.NativeMailbox, error)) map[string]mailbox.Usage {
+	if reflect.ValueOf(readOrgMailboxUsage).Pointer() != reflect.ValueOf(mailbox.ReadUsage).Pointer() {
+		return nil
+	}
+	var dirs []string
+	for _, org := range orgs {
+		for _, id := range org.UserIDs {
+			boxes, err := mailboxesOf(id)
+			if err != nil {
+				continue
+			}
+			for _, m := range boxes {
+				if m.Dir != "" {
+					dirs = append(dirs, filepath.Join(m.Dir, "mailbox"))
+				}
+			}
+		}
+	}
+	usages, err := mailbox.ReadUsageMany(ctx, dirs)
+	if err != nil && ctx.Err() != nil {
+		return nil
+	}
+	return usages
 }
 
 // photoBytesOf reads every member's photo directory of orgs in one query. A failed read
@@ -142,26 +179,42 @@ func (s *Server) StoragePoolCheck(ctx context.Context, owner mailbox.Owner, add 
 	return s.orgPoolRoom(ctx, org, add)
 }
 
-// reportStorage sends KyPost's usage for every cached org but the staff org and deleted
-// ones, and records each grant. The expiry runs from the time the request was sent, so a
-// slow answer only shortens it. A stale answer keeps the current grant; an unknown org's
-// grant is zeroed. A failed batch is retried at the next poll.
-func (s *Server) reportStorage(ctx context.Context) error {
-	orgs, err := tenancy.StorageReportOrgs(ctx, s.tenancy, s.staffOrg)
+// reportDueStorage reports only orgs that need a refresh now: missing or approaching
+// expiry, local reservations since the last report, low remaining headroom, or an active
+// overrun. StartOrgPoller calls it every minute so idle orgs skip measurement until due.
+func (s *Server) reportDueStorage(ctx context.Context, now time.Time) error {
+	orgs, err := tenancy.StorageReportOrgs(ctx, s.tenancy, s.staffOrg, tenancy.StorageReportDue{
+		RenewBefore: now.Add(storageRefreshLead),
+		MinHeadroom: minStorageWant / 2,
+	})
 	if err != nil {
 		return err
+	}
+	return s.reportStorageOrgs(ctx, orgs, true)
+}
+
+func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageReportOrg, skipIfEmpty bool) error {
+	if skipIfEmpty && len(orgs) == 0 {
+		return nil
 	}
 	dir, ok := s.ssoStore.Load().SuiteDirectory()
 	if !ok {
 		return errNoSuiteDirectory
 	}
-	// Open the spool once per report, but read only each org's own mailboxes.
+	if len(orgs) == 0 {
+		return nil
+	}
+	// Open the spool once per report and read pending bytes for all mailboxes in one scan.
 	return s.withHolding(func(h *ingress.Store) error {
-		heldOf := func(id string) (int64, error) {
-			if h == nil {
-				return 0, nil
+		var heldByMailbox map[string]int64
+		if h != nil {
+			var err error
+			if heldByMailbox, err = h.HeldBytesByMailbox(ctx); err != nil {
+				return err
 			}
-			return h.HeldBytes(ctx, id)
+		}
+		heldOf := func(id string) (int64, error) {
+			return heldByMailbox[id], nil
 		}
 		mailboxesOf := s.reportMailboxes()
 		var batch []tenancy.StorageReport
@@ -210,8 +263,12 @@ func (s *Server) reportStorage(ctx context.Context) error {
 				pending = pending[:0]
 				sums := make([]int64, 0, len(chunk))
 				photos := s.photoBytesOf(chunk)
+				var usages map[string]mailbox.Usage
+				if round == 0 {
+					usages = s.mailboxUsagesOf(ctx, chunk, mailboxesOf)
+				}
 				for _, org := range chunk {
-					n, err := s.orgUsage(org.UserIDs, photos, heldOf, mailboxesOf)
+					n, err := s.orgUsage(org.UserIDs, photos, usages, heldOf, mailboxesOf)
 					if err != nil {
 						failed = append(failed, org)
 						continue

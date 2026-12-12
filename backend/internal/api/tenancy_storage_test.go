@@ -278,6 +278,15 @@ func TestOrgStoragePool(t *testing.T) {
 	}
 }
 
+// reportStorage forces a full report across every cached non-deleted, non-staff org.
+func (s *Server) reportStorage(ctx context.Context) error {
+	orgs, err := tenancy.StorageReportOrgs(ctx, s.tenancy, s.staffOrg)
+	if err != nil {
+		return err
+	}
+	return s.reportStorageOrgs(ctx, orgs, false)
+}
+
 // orgUsageNow is org's usage as the write check computes it.
 func orgUsageNow(t *testing.T, srv *Server, org string) int64 {
 	t.Helper()
@@ -285,7 +294,7 @@ func orgUsageNow(t *testing.T, srv *Server, org string) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := srv.orgUsage(ids, nil, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
+	n, err := srv.orgUsage(ids, nil, nil, func(string) (int64, error) { return 0, nil }, srv.reportMailboxes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,5 +627,92 @@ func TestOrgStorageReportServesTheSoonestExpiryFirst(t *testing.T) {
 	idp.mu.Unlock()
 	if len(order) < 2 || order[0] != orgB {
 		t.Fatalf("report order %v: the grant expiring in a minute was not first", order)
+	}
+}
+
+// reportDueStorage reports all orgs initially, skips quiet orgs while their grant has
+// more than half of GrantTTL left, immediately reports an org whose local reservations
+// changed or whose headroom is low (so deletions free space), and renews idle orgs once
+// their grant enters the refresh lead window.
+func TestReportDueStorageSkipsQuietOrgsAndReportsActiveOrExpiring(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
+	idp := newStorageIdP(t)
+	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
+	mailbox.SetPoolCheck(srv.StoragePoolCheck)
+	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	boxA := fx.openMailbox(fx.a)
+
+	var reads atomic.Int64
+	old := readOrgMailboxUsage
+	readOrgMailboxUsage = func(dir string) (mailbox.Usage, error) { reads.Add(1); return old(dir) }
+	t.Cleanup(func() { readOrgMailboxUsage = old })
+
+	// 1. Initial pass: neither org has a grant yet, so both are reported.
+	now := time.Now()
+	check(fx, srv.reportDueStorage(ctx, now))
+	if _, ok := idp.report(orgA); !ok {
+		t.Fatal("initial pass missed org A")
+	}
+	if _, ok := idp.report(orgB); !ok {
+		t.Fatal("initial pass missed org B")
+	}
+
+	// 2. Immediately after: both orgs are quiet with fresh grants -> 0 reports, 0 mailbox reads.
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	reads.Store(0)
+	check(fx, srv.reportDueStorage(ctx, now.Add(time.Minute)))
+	if reads.Load() != 0 {
+		t.Fatalf("quiet pass performed %d mailbox usage reads, want 0", reads.Load())
+	}
+	if _, ok := idp.report(orgA); ok {
+		t.Fatal("quiet pass re-reported org A")
+	}
+	if _, ok := idp.report(orgB); ok {
+		t.Fatal("quiet pass re-reported org B")
+	}
+
+	// 3. A write in org A marks org A dirty: next due pass reports org A only, not quiet org B.
+	_, err := boxA.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true)
+	check(fx, err)
+	check(fx, srv.reportDueStorage(ctx, now.Add(2*time.Minute)))
+	repA, okA := idp.report(orgA)
+	if !okA || repA.UsedBytes != int64(len(poolDraft)) {
+		t.Fatalf("active org A report = %+v (ok=%v), want %d bytes", repA, okA, len(poolDraft))
+	}
+	if _, okB := idp.report(orgB); okB {
+		t.Fatal("quiet org B was reported during org A's write pass")
+	}
+
+	// 4. Once org A is reconciled, the next quiet pass skips both again.
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	reads.Store(0)
+	check(fx, srv.reportDueStorage(ctx, now.Add(3*time.Minute)))
+	if reads.Load() != 0 || len(idp.reports) != 0 {
+		t.Fatalf("post-write quiet pass: reads=%d reports=%v, want 0", reads.Load(), idp.reports)
+	}
+
+	// 5. When org B enters the refresh lead window while org A still has a fresh grant,
+	// only org B is renewed before expiry.
+	_, err = db.ExecContext(ctx, `UPDATE org_storage SET expires_at = ? WHERE org_id = ?`, now.Add(storageRefreshLead-time.Minute).Unix(), orgB)
+	check(fx, err)
+	check(fx, srv.reportDueStorage(ctx, now))
+	if _, okB := idp.report(orgB); !okB {
+		t.Fatal("expiring org B was not renewed inside refresh lead")
+	}
+	if _, okA := idp.report(orgA); okA {
+		t.Fatal("fresh org A was renewed before its refresh lead")
+	}
+
+	// 6. A near-full org is reported on the next tick so a deletion frees room promptly.
+	_, err = db.ExecContext(ctx, `UPDATE org_storage SET ceiling_bytes = used_bytes WHERE org_id = ?`, orgA)
+	check(fx, err)
+	ids, err := boxA.List(ctx, "Drafts", 0, 10)
+	check(fx, err)
+	check(fx, boxA.Delete(ctx, "Drafts", ids[0].ID))
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
+	if rep, ok := idp.report(orgA); !ok || rep.UsedBytes != 0 {
+		t.Fatalf("full org A after deletion: %+v (ok=%v), want 0 bytes", rep, ok)
 	}
 }

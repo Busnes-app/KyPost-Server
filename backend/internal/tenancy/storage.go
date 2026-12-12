@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // The org storage pool (K "Quotas"; KyIdentity tenancy spec "Org storage pool", S4).
@@ -155,12 +156,74 @@ func SetGrants(ctx context.Context, db *sql.DB, writes []GrantWrite) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if dbbackend.Postgres() && len(writes) > 1 && distinctGrantOrgs(writes) {
+		if err := setGrantsPostgres(ctx, tx, writes); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	for _, w := range writes {
 		if err := setGrant(ctx, tx, w.Org, w.Seq, w.Grant); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func distinctGrantOrgs(writes []GrantWrite) bool {
+	seen := make(map[string]struct{}, len(writes))
+	for _, w := range writes {
+		if _, dup := seen[w.Org]; dup {
+			return false
+		}
+		seen[w.Org] = struct{}{}
+	}
+	return true
+}
+
+func setGrantsPostgres(ctx context.Context, tx *sql.Tx, writes []GrantWrite) error {
+	n := len(writes)
+	orgs := make([]string, n)
+	seqs := make([]int64, n)
+	used := make([]int64, n)
+	admitted := make([]int64, n)
+	ceiling := make([]int64, n)
+	expires := make([]int64, n)
+	pool := make([]int64, n)
+	orgUsed := make([]int64, n)
+	overSince := make([]int64, n)
+	within := make([]int64, n)
+	for i, w := range writes {
+		g := w.Grant
+		orgs[i] = w.Org
+		seqs[i] = w.Seq
+		used[i] = g.Used
+		admitted[i] = g.Admitted
+		ceiling[i] = g.Ceiling
+		expires[i] = g.Expires.Unix()
+		pool[i] = g.PoolBytes
+		orgUsed[i] = g.OrgUsed
+		overSince[i] = unixOrZero(g.OverSince)
+		if g.OverSince.IsZero() && g.OrgUsed <= g.PoolBytes {
+			within[i] = 1
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE org_storage AS o
+SET grant_revision = o.grant_revision + 1,
+ used_bytes = v.used_bytes + o.admitted_bytes - v.admitted_bytes,
+ reported_bytes = v.used_bytes,
+ ceiling_bytes = v.ceiling_bytes,
+ expires_at = v.expires_at,
+ pool_bytes = v.pool_bytes,
+ org_used_bytes = v.org_used_bytes,
+ over_since = v.over_since,
+ first_over = CASE WHEN v.within = 1 THEN 0 ELSE o.first_over END,
+ grace_end = CASE WHEN v.within = 1 THEN 0 ELSE o.grace_end END
+FROM unnest(?::text[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[], ?::bigint[])
+ AS v(org_id, seq, used_bytes, admitted_bytes, ceiling_bytes, expires_at, pool_bytes, org_used_bytes, over_since, within)
+WHERE o.org_id = v.org_id AND o.seq = v.seq`,
+		orgs, seqs, used, admitted, ceiling, expires, pool, orgUsed, overSince, within)
+	return err
 }
 
 func setGrant(ctx context.Context, db interface {
@@ -351,13 +414,31 @@ type StorageReportOrg struct {
 	Expires  int64 // the org's grant expiry, unix seconds; 0 when it has none
 }
 
+// StorageReportDue restricts StorageReportOrgs to orgs needing a report now: no grant
+// yet, expiry at or before RenewBefore, un-reconciled local reservations (used_bytes !=
+// reported_bytes), remaining headroom below MinHeadroom (so deletions on full or
+// near-full orgs free space on the next poll), or an active overrun.
+type StorageReportDue struct {
+	RenewBefore time.Time
+	MinHeadroom int64
+}
+
 // StorageReportOrgs reads the membership and watermark in the same snapshot.
 // Writes that reserve bytes after this read must remain charged by SetGrant,
-// even when their account was only bound after the snapshot.
-func StorageReportOrgs(ctx context.Context, db *sql.DB, staff string) ([]StorageReportOrg, error) {
-	rows, err := db.QueryContext(ctx, `SELECT o.id, u.user_id, COALESCE(g.admitted_bytes, 0), COALESCE(g.expires_at, 0)
+// even when their account was only bound after the snapshot. When due is passed with a
+// non-zero RenewBefore, only orgs that need a report now are returned.
+func StorageReportOrgs(ctx context.Context, db *sql.DB, staff string, due ...StorageReportDue) ([]StorageReportOrg, error) {
+	query := `SELECT o.id, u.user_id, COALESCE(g.admitted_bytes, 0), COALESCE(g.expires_at, 0)
 FROM orgs o LEFT JOIN user_orgs u ON u.org_id = o.id LEFT JOIN org_storage g ON g.org_id = o.id
-WHERE o.status <> 'deleted' AND o.id <> ? ORDER BY o.id, u.user_id`, staff)
+WHERE o.status <> 'deleted' AND o.id <> ?`
+	args := []any{staff}
+	if len(due) > 0 && !due[0].RenewBefore.IsZero() {
+		minHeadroom := max(due[0].MinHeadroom, 0)
+		query += ` AND (g.org_id IS NULL OR g.expires_at <= ? OR g.used_bytes <> g.reported_bytes OR g.ceiling_bytes < ? OR g.used_bytes > g.ceiling_bytes - ? OR g.over_since <> 0 OR g.first_over <> 0)`
+		args = append(args, due[0].RenewBefore.Unix(), minHeadroom, minHeadroom)
+	}
+	query += ` ORDER BY o.id, u.user_id`
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

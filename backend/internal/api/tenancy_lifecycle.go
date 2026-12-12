@@ -94,7 +94,7 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 		}
 		// Grants expire on their own, so a failed poll does not stop the report. Its errors
 		// can quote an org ID; the line names none.
-		if err := s.reportStorage(ctx); err != nil && ctx.Err() == nil {
+		if err := s.reportDueStorage(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("org storage not reported; writes that add bytes are refused once the grant expires", "error", "suite directory unavailable or its answer malformed")
 		}
 		// The purge reads only the cache, so it runs whether or not this poll succeeded. Its
