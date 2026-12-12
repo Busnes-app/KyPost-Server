@@ -200,7 +200,10 @@ var errLocale = errors.New("the Postgres database must use encoding UTF8 with th
 
 const catalogDDL = `CREATE SCHEMA IF NOT EXISTS kypost_catalog;
 CREATE TABLE IF NOT EXISTS kypost_catalog.stores (
- path TEXT PRIMARY KEY, schema TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, ddl TEXT NOT NULL)`
+ path TEXT PRIMARY KEY, schema TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, ddl TEXT NOT NULL);
+ALTER TABLE kypost_catalog.stores ADD COLUMN IF NOT EXISTS stamp BIGINT NOT NULL DEFAULT 0;
+CREATE OR REPLACE FUNCTION kypost_catalog.touch_store() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = TG_TABLE_SCHEMA; RETURN NULL; END $$`
 
 // SchemaName maps a database path to its schema and catalog path. Under STATE_DIR or
 // CONFIG_DIR the catalog path is "state/<rel>" or "config/<rel>"; the install-wide
