@@ -1356,3 +1356,130 @@ func TestHostedLegacySessionMigrationPreservesShorterExpiry(t *testing.T) {
 		t.Fatalf("near legacy ExpiresAt stretched from %v to %v on migration", nearExp, afterNear.ExpiresAt)
 	}
 }
+
+func TestHostedPairingRejectsMissingSSOBinding(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	srv.pairingSecret = "test-pairing-secret-missing-sso-binding"
+	srv.serverBaseURL = "https://mail.example.test"
+
+	store, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatalf("userStore: %v", err)
+	}
+	subID, err := store.GetOrCreateSubscriberID()
+	if err != nil {
+		t.Fatalf("GetOrCreateSubscriberID: %v", err)
+	}
+	srv.userMu.Lock()
+	srv.subIndex[subID] = u.ID
+	srv.userMu.Unlock()
+
+	clientID := srv.ssoStore.Load().ClientID
+	registerWith := func(name string, direct bool, ssoID *sso.SessionIdentity) *httptest.ResponseRecorder {
+		t.Helper()
+		pt, _, err := srv.mintPairingTokenWithSSO(subID, pairingPurposeNativeDevice, time.Minute, direct, ssoID)
+		if err != nil {
+			t.Fatalf("mintPairingTokenWithSSO(%s): %v", name, err)
+		}
+		body, _ := json.Marshal(map[string]any{
+			"subscriberId": subID,
+			"pairingToken": pt,
+			"deviceToken":  "fcm-tok-" + name,
+			"platform":     "android",
+			"deviceName":   "Pixel " + name,
+		})
+		rec := httptest.NewRecorder()
+		srv.handleNotificationNativeRegister(rec, httptest.NewRequest(http.MethodPost, "/api/notifications/native/register", bytes.NewReader(body)))
+		return rec
+	}
+
+	// 1) Direct and non-direct pairing tokens with nil, incomplete, or mismatched SSO claims must be refused.
+	for _, tc := range []struct {
+		name   string
+		direct bool
+		ssoID  *sso.SessionIdentity
+	}{
+		{name: "direct-nil-sso", direct: true, ssoID: nil},
+		{name: "pending-nil-sso", direct: false, ssoID: nil},
+		{name: "missing-client-id", direct: true, ssoID: &sso.SessionIdentity{Issuer: idp.URL(), Subject: "alice", SessionID: "sid-1"}},
+		{name: "missing-issuer", direct: true, ssoID: &sso.SessionIdentity{ClientID: clientID, Subject: "alice", SessionID: "sid-2"}},
+		{name: "wrong-subject", direct: true, ssoID: &sso.SessionIdentity{Issuer: idp.URL(), ClientID: clientID, Subject: "bob", SessionID: "sid-3"}},
+		{name: "wrong-issuer", direct: true, ssoID: &sso.SessionIdentity{Issuer: "https://other-idp.example", ClientID: clientID, Subject: "alice", SessionID: "sid-4"}},
+	} {
+		rec := registerWith(tc.name, tc.direct, tc.ssoID)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("register(%s): got %d %s, want 401", tc.name, rec.Code, rec.Body)
+		}
+	}
+	if devs, err := store.ListNativeDevicesStrict(); err != nil || len(devs) != 0 {
+		t.Fatalf("native devices persisted after rejected registrations = %d (err=%v), want 0", len(devs), err)
+	}
+	srv.pairingMu.Lock()
+	pending, err := srv.pendingForUser(u.ID, time.Now().UTC())
+	srv.pairingMu.Unlock()
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending devices held after rejected registrations = %d (err=%v), want 0", len(pending), err)
+	}
+
+	// 2) Pending approvals seeded without a complete matching SSO identity must be rejected (410) and dropped.
+	recSignIn := signInRecorder(t, srv, idp, map[string]any{
+		"sub":                "alice",
+		"preferred_username": "u_alice",
+		"sid":                "sid-approve-check",
+		"roles":              []string{},
+		"org_id":             orgA,
+	})
+	cookie := sessionCookieFrom(recSignIn)
+	sess, ok, err := srv.lookupSession(context.Background(), cookie.Value)
+	if err != nil || !ok {
+		t.Fatalf("lookupSession: ok=%v err=%v", ok, err)
+	}
+	for _, tc := range []struct {
+		id    string
+		ssoID *sso.SessionIdentity
+	}{
+		{id: "pending-nil-sso", ssoID: nil},
+		{id: "pending-incomplete-sso", ssoID: &sso.SessionIdentity{Issuer: idp.URL(), Subject: "alice"}},
+		{id: "pending-wrong-sub", ssoID: &sso.SessionIdentity{Issuer: idp.URL(), ClientID: clientID, Subject: "bob"}},
+	} {
+		now := time.Now().UTC()
+		srv.pairingMu.Lock()
+		err := srv.pendingPut(pendingDevice{
+			OwnerID:      u.ID,
+			SubscriberID: subID,
+			Device: state.NativeDevice{
+				DeviceID:   tc.id,
+				Platform:   "android",
+				PushToken:  "push-" + tc.id,
+				UserID:     u.ID,
+				SecretHash: users.HashDeviceSecret("secret-" + tc.id),
+			},
+			ApprovalCode: "123456",
+			RequestedAt:  now,
+			ExpiresAt:    now.Add(5 * time.Minute),
+			SSO:          tc.ssoID,
+		})
+		srv.pairingMu.Unlock()
+		if err != nil {
+			t.Fatalf("pendingPut(%s): %v", tc.id, err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/notifications/native/pending/"+tc.id+"/approve", nil)
+		req.AddCookie(cookie)
+		req.Header.Set("X-CSRF-Token", sess.CSRFToken)
+		w := httptest.NewRecorder()
+		srv.routes().ServeHTTP(w, req)
+		if w.Code != http.StatusGone {
+			t.Fatalf("approve(%s): got %d %s, want 410", tc.id, w.Code, w.Body)
+		}
+	}
+	if devs, err := store.ListNativeDevicesStrict(); err != nil || len(devs) != 0 {
+		t.Fatalf("native devices persisted after rejected approvals = %d (err=%v), want 0", len(devs), err)
+	}
+	srv.pairingMu.Lock()
+	remaining, err := srv.pendingForUser(u.ID, time.Now().UTC())
+	srv.pairingMu.Unlock()
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("pending entries remaining after rejected approvals = %d (err=%v), want 0", len(remaining), err)
+	}
+}

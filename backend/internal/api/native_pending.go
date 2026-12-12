@@ -419,30 +419,28 @@ func (s *Server) handleNativePendingApprove(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if s.multiTenant() {
+		if !s.hostedSSOIdentityValidForUser(p.SSO, u) {
+			drop()
+			writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
+			return
+		}
 		applyDeviceSSOIdentity(&p.Device, p.SSO)
-		if p.Device.SSOSubject != "" {
-			if u.SSOLinkRevoked() || u.SSOSub != p.Device.SSOSubject {
-				drop()
-				writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
-				return
-			}
-			loggedOut, lerr := s.ssoLifecycle.LoggedOut(deviceSSOIdentity(p.Device))
-			if lerr != nil {
-				s.pendingEdit(id, time.Now().UTC(), func(v *pendingDevice, found bool) (rowEdit, bool) {
-					if !found {
-						return rowKeep, false
-					}
-					v.ApprovingUntil = time.Time{}
-					return rowWrite, true
-				})
-				writeUnavailable(w)
-				return
-			}
-			if loggedOut {
-				drop()
-				writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
-				return
-			}
+		loggedOut, lerr := s.ssoLifecycle.LoggedOut(deviceSSOIdentity(p.Device))
+		if lerr != nil {
+			s.pendingEdit(id, time.Now().UTC(), func(v *pendingDevice, found bool) (rowEdit, bool) {
+				if !found {
+					return rowKeep, false
+				}
+				v.ApprovingUntil = time.Time{}
+				return rowWrite, true
+			})
+			writeUnavailable(w)
+			return
+		}
+		if loggedOut {
+			drop()
+			writeJSON(w, http.StatusGone, map[string]any{"error": "this pairing request is no longer valid; pair the device again"})
+			return
 		}
 	}
 	if s.nativeApproveBeforePersist != nil {

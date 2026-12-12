@@ -374,7 +374,7 @@ func (s *Server) handleNotificationPairing(w http.ResponseWriter, r *http.Reques
 	var ssoID *sso.SessionIdentity
 	if s.multiTenant() {
 		sess, _, ok := s.sessionOf(r)
-		if !ok || sess.SSO.Subject == "" || sess.SSO.Issuer == "" || sess.SSO.ClientID == "" {
+		if !ok || !completeSSOIdentity(&sess.SSO) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -420,8 +420,22 @@ func (s *Server) pairingSubscriber(w http.ResponseWriter, userID string) (*state
 	return store, subscriberID, true
 }
 
+func completeSSOIdentity(id *sso.SessionIdentity) bool {
+	return id != nil && id.Subject != "" && id.Issuer != "" && id.ClientID != ""
+}
+
+func (s *Server) hostedSSOIdentityValidForUser(id *sso.SessionIdentity, u users.User) bool {
+	if !completeSSOIdentity(id) || u.SSOLinkRevoked() || u.SSOSub != id.Subject || u.SSOIssuer != id.Issuer {
+		return false
+	}
+	if settings := s.ssoStore.Load(); settings.IssuerURL != "" && (id.Issuer != settings.IssuerURL || (settings.ClientID != "" && id.ClientID != settings.ClientID)) {
+		return false
+	}
+	return true
+}
+
 func (s *Server) writePairingResponseWithSSO(w http.ResponseWriter, store *state.Store, subscriberID string, direct bool, ssoID *sso.SessionIdentity) {
-	if s.multiTenant() && (ssoID == nil || ssoID.Subject == "" || ssoID.Issuer == "" || ssoID.ClientID == "") {
+	if s.multiTenant() && !completeSSOIdentity(ssoID) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
@@ -627,8 +641,8 @@ func (s *Server) handleNotificationNativeRegister(w http.ResponseWriter, r *http
 		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 		return
 	}
-	if s.multiTenant() && claims.SSO != nil && claims.SSO.Subject != "" {
-		if u.SSOLinkRevoked() || u.SSOSub != claims.SSO.Subject {
+	if s.multiTenant() {
+		if !s.hostedSSOIdentityValidForUser(claims.SSO, u) {
 			http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
 			return
 		}
