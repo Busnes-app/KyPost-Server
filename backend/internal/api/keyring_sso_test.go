@@ -296,8 +296,9 @@ func TestKeyringUnclaimedBindingIsDropped(t *testing.T) {
 	provisionMember(t, srv, db, "alice", orgA)
 	cookie, _ := keyringSignIn(t, srv, idp, hostedClaims(true), testKeyringPK(t))
 	if ok, err := srv.changeSession(context.Background(), cookie.Value, func(s *Session) bool {
+		idle, _ := srv.sessionLifetimes(*s)
 		s.KeyringBindingAt = time.Now().Add(-keyringhandoff.BindingTTL - time.Second)
-		s.ExpiresAt = time.Now().Add(sessionIdleTimeout - 2*sessionSlideGranularity)
+		s.ExpiresAt = time.Now().Add(idle - 2*sessionSlideGranularity)
 		return true
 	}); !ok || err != nil {
 		t.Fatal(ok, err)

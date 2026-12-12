@@ -155,7 +155,15 @@ CREATE TABLE IF NOT EXISTS native_devices (
 	-- WebPush (RFC 8291) subscription keys, UnifiedPush only. Same story as the
 	-- enrollment columns above: additiveColumns is the path that matters.
 	p256dh    TEXT NOT NULL DEFAULT '',
-	auth      TEXT NOT NULL DEFAULT ''
+	auth      TEXT NOT NULL DEFAULT '',
+	-- Hosted SSO session binding and sliding/absolute expiry (unix seconds; empty/0 in single-tenant).
+	sso_issuer      TEXT NOT NULL DEFAULT '',
+	sso_client_id   TEXT NOT NULL DEFAULT '',
+	sso_subject     TEXT NOT NULL DEFAULT '',
+	sso_sid         TEXT NOT NULL DEFAULT '',
+	sso_issued_at   INTEGER NOT NULL DEFAULT 0,
+	expires_at      INTEGER NOT NULL DEFAULT 0,
+	hard_expires_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 
@@ -328,7 +336,8 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
 	hash         TEXT NOT NULL,
 	scope        TEXT NOT NULL,
 	created_at   INTEGER NOT NULL,
-	last_used_at INTEGER NOT NULL DEFAULT 0
+	last_used_at INTEGER NOT NULL DEFAULT 0,
+	expires_at   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 
@@ -505,6 +514,13 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	// receiving the unencrypted payload its client build can read.
 	{"native_devices", "p256dh", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "auth", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_issuer", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_client_id", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_subject", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_sid", "TEXT NOT NULL DEFAULT ''"},
+	{"native_devices", "sso_issued_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"native_devices", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"native_devices", "hard_expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	// A notification queued before recipients were recorded decodes as "",
 	// addressed to every device, which is what the queue meant at the time.
 	{"pull_notifications", "device_ids", "TEXT NOT NULL DEFAULT ''"},
@@ -514,6 +530,7 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"spam_report_intents", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
+	{"agent_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
 }
 
 func applyAdditiveColumns(db *sql.DB) error {

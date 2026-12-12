@@ -45,40 +45,44 @@ func (s *Server) handleNativeSignOn(w http.ResponseWriter, r *http.Request) {
 		s.ssoFailure(w, "lifecycle", err)
 		return
 	}
-	store, subscriberID, ok := s.admitNativeSignOn(w, claims, settings)
+	store, subscriberID, ssoID, ok := s.admitNativeSignOn(w, claims, settings)
 	release() // before the response: its SPKI probe may dial out
 	if ok {
-		s.writePairingResponse(w, store, subscriberID, true)
+		var bind *sso.SessionIdentity
+		if s.multiTenant() {
+			bind = &ssoID
+		}
+		s.writePairingResponseWithSSO(w, store, subscriberID, true, bind)
 	}
 }
 
 // admitNativeSignOn runs under the directory lock and returns ok=false after
 // writing the response.
-func (s *Server) admitNativeSignOn(w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings) (*state.Store, string, bool) {
+func (s *Server) admitNativeSignOn(w http.ResponseWriter, claims *sso.SSOTokenClaims, settings sso.SSOSettings) (*state.Store, string, sso.SessionIdentity, bool) {
 	// Same directory and logout fences as the browser callback.
 	directory, known, err := s.ssoLifecycle.Directory(settings.IssuerURL, claims.Sub)
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
-		return nil, "", false
+		return nil, "", sso.SessionIdentity{}, false
 	}
 	if known && !directory.Active {
 		http.Error(w, "Access denied: your account was disabled by the directory.", http.StatusForbidden)
-		return nil, "", false
+		return nil, "", sso.SessionIdentity{}, false
 	}
 	if known && claims.IssuedAt < directory.RevokedBefore {
 		http.Error(w, "Access denied: your directory access changed. Sign in again.", http.StatusForbidden)
-		return nil, "", false
+		return nil, "", sso.SessionIdentity{}, false
 	}
 	if s.nativeSignOnAfterAdmit != nil {
 		s.nativeSignOnAfterAdmit()
 	}
 	user, err := s.resolveSSOUser(w, settings, claims, false)
 	if err != nil {
-		return nil, "", false // resolveSSOUser wrote the response
+		return nil, "", sso.SessionIdentity{}, false // resolveSSOUser wrote the response
 	}
 	if !user.Active {
 		http.Error(w, "Access denied: your "+brand.Name()+" account is deactivated.", http.StatusForbidden)
-		return nil, "", false
+		return nil, "", sso.SessionIdentity{}, false
 	}
 	identity := sso.SessionIdentity{
 		Issuer:    claims.Issuer,
@@ -90,11 +94,11 @@ func (s *Server) admitNativeSignOn(w http.ResponseWriter, claims *sso.SSOTokenCl
 	loggedOut, err := s.ssoLifecycle.LoggedOut(identity)
 	if err != nil {
 		s.ssoFailure(w, "lifecycle", err)
-		return nil, "", false
+		return nil, "", sso.SessionIdentity{}, false
 	}
 	if loggedOut {
 		http.Error(w, "Access denied: this sign-in was ended by the identity provider. Sign in again.", http.StatusForbidden)
-		return nil, "", false
+		return nil, "", sso.SessionIdentity{}, false
 	}
 	if s.nativeSignOnBeforeIssue != nil {
 		s.nativeSignOnBeforeIssue()
@@ -108,10 +112,11 @@ func (s *Server) admitNativeSignOn(w http.ResponseWriter, claims *sso.SSOTokenCl
 	if err != nil || !current.Active || current.SSOSub != claims.Sub || current.SSOLinkRevoked() {
 		s.pairingMu.Unlock()
 		http.Error(w, "Access denied: your account's sign-in changed. Sign in again.", http.StatusForbidden)
-		return nil, "", false
+		return nil, "", sso.SessionIdentity{}, false
 	}
 	defer s.pairingMu.Unlock()
-	return s.pairingSubscriber(w, user.ID)
+	store, subID, ok := s.pairingSubscriber(w, user.ID)
+	return store, subID, identity, ok
 }
 
 // verifyNativeSignOnToken authenticates the request and returns ok=false after

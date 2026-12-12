@@ -324,3 +324,72 @@ func TestOldServerRefused(t *testing.T) {
 		t.Fatalf("an old server was accepted: %v", err)
 	}
 }
+
+func TestSkipStaleSweepSkipsOrphanCleanup(t *testing.T) {
+	fresh := FreshDatabaseForTest(t)
+	t.Cleanup(func() {
+		mu.Lock()
+		delete(sweptURLs, fresh)
+		mu.Unlock()
+	})
+	ctx := context.Background()
+	makeOrphan := func() string {
+		dir, err := os.MkdirTemp("", "kt-stale-sweep-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "state.db")
+		db, err := Open(path, Options{Kind: "test", DDL: `CREATE TABLE IF NOT EXISTS t (a TEXT)`, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	orphan1 := makeOrphan()
+	if ok, err := Exists(orphan1); err != nil || !ok {
+		t.Fatalf("orphan1 before sweep: exists=%v err=%v", ok, err)
+	}
+
+	// Child helper process opt-out: fresh startup skips dropping stale schemas.
+	t.Setenv(EnvTestSkipStaleSweep, "1")
+	mu.Lock()
+	ready = false
+	delete(sweptURLs, fresh)
+	mu.Unlock()
+	if _, err := root(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := Exists(orphan1); err != nil || !ok {
+		t.Fatalf("orphan1 dropped despite %s=1: exists=%v err=%v", EnvTestSkipStaleSweep, ok, err)
+	}
+
+	// Normal top-level startup without the opt-out sweeps stale schemas once.
+	t.Setenv(EnvTestSkipStaleSweep, "")
+	mu.Lock()
+	ready = false
+	delete(sweptURLs, fresh)
+	mu.Unlock()
+	if _, err := root(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := Exists(orphan1); err != nil || ok {
+		t.Fatalf("orphan1 survived normal sweep: exists=%v err=%v", ok, err)
+	}
+
+	// Re-entering root after ready=false (e.g. SetURLForTest restore) does not re-sweep the same URL.
+	orphan2 := makeOrphan()
+	mu.Lock()
+	ready = false
+	mu.Unlock()
+	if _, err := root(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := Exists(orphan2); err != nil || !ok {
+		t.Fatalf("orphan2 dropped on same-process reconnect: exists=%v err=%v", ok, err)
+	}
+}

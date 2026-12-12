@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS native_devices (
  enrolled_version BIGINT NOT NULL DEFAULT 0, enrolled_generation BIGINT NOT NULL DEFAULT 0,
  enrolled_fingerprint TEXT NOT NULL DEFAULT '', p256dh TEXT NOT NULL DEFAULT '', auth TEXT NOT NULL DEFAULT '');
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS openpgp TEXT NOT NULL DEFAULT '["v4"]';
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_issuer TEXT NOT NULL DEFAULT '';
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_client_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_subject TEXT NOT NULL DEFAULT '';
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_sid TEXT NOT NULL DEFAULT '';
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS hard_expires_at BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 CREATE TABLE IF NOT EXISTS pull_notifications (
  seq BIGINT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
@@ -86,6 +93,7 @@ CREATE INDEX IF NOT EXISTS snoozes_wake ON snoozes(woken_at, wake_at);
 CREATE TABLE IF NOT EXISTS agent_tokens (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT NOT NULL, hash TEXT NOT NULL, scope TEXT NOT NULL,
  created_at BIGINT NOT NULL, last_used_at BIGINT NOT NULL DEFAULT 0);
+ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 CREATE TABLE IF NOT EXISTS ooo_messages (message_key TEXT PRIMARY KEY, at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS calendar_sealed_sends (message_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, mailbox TEXT NOT NULL, job TEXT NOT NULL, expires_at BIGINT NOT NULL);
