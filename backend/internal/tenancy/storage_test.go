@@ -830,3 +830,106 @@ func TestStorageDueReportOrgs(t *testing.T) {
 		}
 	}
 }
+
+// A reservation bumps a durable dirty generation that stays due across a raced report
+// reconciling used_bytes == reported_bytes, and clears only after a later stable scan
+// observes unchanged bytes at the same dirty generation (both SetGrant and batched SetGrants).
+func TestStorageDirtyGenerationClearsOnlyOnStableScan(t *testing.T) {
+	g := openCache(t)
+	ctx, db := t.Context(), g.DB
+	now := time.Unix(1_800_000_000, 0)
+	fresh := now.Add(GrantTTL)
+	const minHeadroom = 128 << 20
+	dueArg := StorageReportDue{RenewBefore: now.Add(GrantTTL / 2), MinHeadroom: minHeadroom}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{orgOne, orgTwo} {
+		check(ApplyOrg(ctx, db, suitedir.Org{ID: id, Status: "active", Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`)}, now))
+		seq, _, err := NextStorageSeq(ctx, db, id)
+		check(err)
+		check(SetGrant(ctx, db, id, seq, Grant{Used: 100, Ceiling: 100 + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: 100}))
+	}
+	dueSet := func() map[string]StorageReportOrg {
+		t.Helper()
+		orgs, err := StorageReportOrgs(ctx, db, staffA, dueArg)
+		check(err)
+		m := make(map[string]StorageReportOrg, len(orgs))
+		for _, o := range orgs {
+			m[o.ID] = o
+		}
+		return m
+	}
+	if m := dueSet(); len(m) != 0 {
+		t.Fatalf("fresh quiet orgs reported due: %+v", m)
+	}
+
+	// Reserve on orgOne (ReserveStorage) and orgTwo (ReserveMail), then simulate a raced
+	// report that measured pre-commit bytes (100) and reconciled used_bytes == reported_bytes.
+	if ok, err := ReserveStorage(ctx, db, orgOne, 50, now); !ok || err != nil {
+		t.Fatalf("reserve orgOne: %v %v", ok, err)
+	}
+	if ans, err := ReserveMail(ctx, db, []MailReservation{{Org: orgTwo, Bytes: 60}}, now); ans != PoolMailAccept || err != nil {
+		t.Fatalf("reserve mail orgTwo: %v %v", ans, err)
+	}
+	due := dueSet()
+	if len(due) != 2 || due[orgOne].DirtyGen == 0 || due[orgTwo].DirtyGen == 0 {
+		t.Fatalf("both reserved orgs must be due with non-zero dirty_gen: %+v", due)
+	}
+
+	applyBatch := func(usedOne, usedTwo int64, snap map[string]StorageReportOrg) {
+		t.Helper()
+		seqs, _, err := NextStorageSeqs(ctx, db, []string{orgOne, orgTwo})
+		check(err)
+		check(SetGrants(ctx, db, []GrantWrite{
+			{Org: orgOne, Seq: seqs[0], Grant: Grant{Used: usedOne, Admitted: snap[orgOne].Admitted, DirtyGen: snap[orgOne].DirtyGen, Ceiling: usedOne + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: usedOne}},
+			{Org: orgTwo, Seq: seqs[1], Grant: Grant{Used: usedTwo, Admitted: snap[orgTwo].Admitted, DirtyGen: snap[orgTwo].DirtyGen, Ceiling: usedTwo + 256<<20, Expires: fresh, PoolBytes: 1 << 40, OrgUsed: usedTwo}},
+		}))
+	}
+
+	// Scan 1 (raced): measures 100 (pre-commit). Reconciles used == reported == 100, but
+	// must NOT clear dirty_gen yet.
+	applyBatch(100, 100, due)
+	for _, id := range []string{orgOne, orgTwo} {
+		gr, err := StorageGrant(ctx, db, id)
+		check(err)
+		if gr.Used != 100 || gr.Reported != 100 {
+			t.Fatalf("%s after raced scan 1: %+v", id, gr)
+		}
+	}
+	due = dueSet()
+	if len(due) != 2 {
+		t.Fatalf("after raced scan 1, orgs must remain due until a later stable scan: %+v", due)
+	}
+
+	// Scan 2: writers committed -> measures 150 / 160 (reported_bytes changed, still not stable).
+	applyBatch(150, 160, due)
+	due = dueSet()
+	if len(due) != 2 {
+		t.Fatalf("after scan 2 observed changed bytes, orgs must remain due for stable confirmation: %+v", due)
+	}
+
+	// Concurrent reservation during scan 3 on orgOne prevents clearing orgOne, while orgTwo
+	// stabilizes and clears.
+	if ok, err := ReserveStorage(ctx, db, orgOne, 25, now); !ok || err != nil {
+		t.Fatalf("concurrent reserve orgOne: %v %v", ok, err)
+	}
+	applyBatch(150, 160, due)
+	due = dueSet()
+	if _, ok := due[orgTwo]; ok {
+		t.Fatalf("orgTwo did not clear after stable scan 3: %+v", due)
+	}
+	if _, ok := due[orgOne]; !ok {
+		t.Fatalf("orgOne cleared despite concurrent reservation during scan 3: %+v", due)
+	}
+
+	// ReleaseMail also bumps dirty_gen on a quiet org.
+	check(ReleaseMail(ctx, db, orgTwo, 10))
+	due = dueSet()
+	if _, ok := due[orgTwo]; !ok {
+		t.Fatalf("ReleaseMail did not mark quiet orgTwo dirty: %+v", due)
+	}
+}

@@ -10,7 +10,8 @@ import (
 // transaction and runs fn with that transaction and the map of path -> schema. Paths that
 // are SQLite/scratch, missing, pending, purged by any ancestor, mismatched or of another
 // kind are omitted from the map so callers can fall back to per-store opens and fail
-// closed per store.
+// closed per store. Callers reading many schemas must chunk paths across separate calls
+// so each transaction's relation locks stay below PostgreSQL's max_locks_per_transaction.
 func ReadOnlySchemas(ctx context.Context, paths []string, kind string, fn func(tx *sql.Tx, schemas map[string]string) error) error {
 	if !Postgres() || len(paths) == 0 {
 		return nil

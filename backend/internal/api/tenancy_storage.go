@@ -84,10 +84,10 @@ func (s *Server) orgUsage(ids []string, photoBytes map[string]int64, mailboxUsag
 	return total, nil
 }
 
-// mailboxUsagesOf reads every member mailbox's usage counters for orgs in one read-only
-// PostgreSQL transaction. Tests that replace readOrgMailboxUsage exercise the single-mailbox
-// seam directly. A failed or partial batch returns what it read, and orgUsage falls back
-// per mailbox so one unreadable schema skips only its own org.
+// mailboxUsagesOf reads every member mailbox's usage counters for orgs across bounded
+// read-only PostgreSQL batch transactions. Tests that replace readOrgMailboxUsage exercise
+// the single-mailbox seam directly. A failed or partial batch returns what it read, and
+// orgUsage falls back per mailbox so one unreadable schema skips only its own org.
 func (s *Server) mailboxUsagesOf(ctx context.Context, orgs []tenancy.StorageReportOrg, mailboxesOf func(id string) ([]sso.NativeMailbox, error)) map[string]mailbox.Usage {
 	if reflect.ValueOf(readOrgMailboxUsage).Pointer() != reflect.ValueOf(mailbox.ReadUsage).Pointer() {
 		return nil
@@ -284,7 +284,7 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 					return err
 				}
 				for i, org := range pending {
-					used[org.ID] = tenancy.Grant{Used: sums[i], Admitted: org.Admitted}
+					used[org.ID] = tenancy.Grant{Used: sums[i], Admitted: org.Admitted, DirtyGen: org.DirtyGen}
 					batch = append(batch, tenancy.StorageReport{OrgID: org.ID, UsedBytes: sums[i], Seq: seqs[i], WantBytes: max(minStorageWant, 2*(sums[i]-lasts[i].Reported))})
 				}
 				if err := flush(); err != nil {

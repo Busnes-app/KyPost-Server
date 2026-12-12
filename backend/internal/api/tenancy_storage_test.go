@@ -684,10 +684,20 @@ func TestReportDueStorageSkipsQuietOrgsAndReportsActiveOrExpiring(t *testing.T) 
 		t.Fatal("quiet org B was reported during org A's write pass")
 	}
 
-	// 4. Once org A is reconciled, the next quiet pass skips both again.
+	// 4. A later stable scan confirms org A's bytes did not change and clears its dirty
+	// generation; after that, the next quiet pass skips both orgs again.
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(3*time.Minute)))
+	if repA, okA := idp.report(orgA); !okA || repA.UsedBytes != int64(len(poolDraft)) {
+		t.Fatalf("confirming pass for org A = %+v (ok=%v), want %d bytes", repA, okA, len(poolDraft))
+	}
+	if _, okB := idp.report(orgB); okB {
+		t.Fatal("quiet org B was reported during org A's confirming pass")
+	}
+
 	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
 	reads.Store(0)
-	check(fx, srv.reportDueStorage(ctx, now.Add(3*time.Minute)))
+	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
 	if reads.Load() != 0 || len(idp.reports) != 0 {
 		t.Fatalf("post-write quiet pass: reads=%d reports=%v, want 0", reads.Load(), idp.reports)
 	}
@@ -714,5 +724,107 @@ func TestReportDueStorageSkipsQuietOrgsAndReportsActiveOrExpiring(t *testing.T) 
 	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
 	if rep, ok := idp.report(orgA); !ok || rep.UsedBytes != 0 {
 		t.Fatalf("full org A after deletion: %+v (ok=%v), want 0 bytes", rep, ok)
+	}
+}
+
+// A writer that reserves bytes before StorageReportOrgs captures admitted_bytes and commits
+// its mailbox write after the report measures usage must not be hidden until half-TTL refresh:
+// the next due report must still re-scan the org, record the committed bytes, and enforce the
+// resulting ceiling immediately, clearing the dirty mark only after a later stable scan.
+func TestReportDueStorageCatchesWriterPausedBetweenReserveAndCommit(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
+	idp := newStorageIdP(t)
+	check(fx, srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}))
+	boxA := fx.openMailbox(fx.a)
+
+	now := time.Now()
+	// Initial pass gives both orgs fresh grants with generous headroom (1 GiB >> minStorageWant/2).
+	check(fx, srv.reportDueStorage(ctx, now))
+
+	reserved := make(chan struct{})
+	releaseWriter := make(chan struct{})
+	var paused atomic.Bool
+	mailbox.SetPoolCheck(func(ctx context.Context, owner mailbox.Owner, add int64) error {
+		if err := srv.StoragePoolCheck(ctx, owner, add); err != nil {
+			return err
+		}
+		if paused.CompareAndSwap(false, true) {
+			close(reserved)
+			<-releaseWriter
+		}
+		return nil
+	})
+	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := boxA.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true)
+		writeErr <- err
+	}()
+	<-reserved
+
+	// Report 1 runs after ReserveStorage committed in tenancy.db but before mailbox.db commits.
+	// It measures 0 bytes and reconciles used_bytes == reported_bytes == 0 with a fresh grant.
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(time.Minute)))
+	if repA, ok := idp.report(orgA); !ok || repA.UsedBytes != 0 {
+		t.Fatalf("raced report 1 for org A = %+v (ok=%v), want 0 bytes", repA, ok)
+	}
+	if g, err := tenancy.StorageGrant(ctx, db, orgA); err != nil || g.Used != 0 || g.Reported != 0 {
+		t.Fatalf("after raced report 1: grant = %+v err = %v, want Used=0 Reported=0", g, err)
+	}
+
+	// Let the paused writer commit its mailbox bytes now.
+	close(releaseWriter)
+	if err := <-writeErr; err != nil {
+		t.Fatalf("paused writer failed: %v", err)
+	}
+
+	// Report 2 (well before half-TTL refresh) must still scan org A and catch the committed bytes.
+	// Give org A zero additional room so quota enforcement is also proved immediately.
+	idp.set(func(idp *storageIdP) {
+		idp.reports = map[string]tenancy.StorageReport{}
+		idp.room = func(org string, _ int64) int64 {
+			if org == orgA {
+				return 0
+			}
+			return 1 << 30
+		}
+	})
+	check(fx, srv.reportDueStorage(ctx, now.Add(2*time.Minute)))
+	repA, okA := idp.report(orgA)
+	if !okA || repA.UsedBytes != int64(len(poolDraft)) {
+		t.Fatalf("report 2 missed committed bytes after reserve/report race: %+v (ok=%v), want %d", repA, okA, len(poolDraft))
+	}
+	if _, okB := idp.report(orgB); okB {
+		t.Fatal("quiet org B was reported during org A recovery pass")
+	}
+	if g, err := tenancy.StorageGrant(ctx, db, orgA); err != nil || g.Used != int64(len(poolDraft)) || g.Reported != int64(len(poolDraft)) {
+		t.Fatalf("after report 2: grant = %+v err = %v, want Used=Reported=%d", g, err, len(poolDraft))
+	}
+	if _, err := boxA.Append(ctx, "Drafts", bytes.NewReader(poolDraft), true); !errors.Is(err, mailbox.ErrPoolFull) {
+		t.Fatalf("write past ceiling after recovery report: %v, want ErrPoolFull", err)
+	}
+
+	// Restore generous headroom; report 3 observes the same bytes at the same dirty generation
+	// (later stable scan) and clears the dirty mark, so report 4 skips org A again.
+	idp.set(func(idp *storageIdP) {
+		idp.reports = map[string]tenancy.StorageReport{}
+		idp.room = func(string, int64) int64 { return 1 << 30 }
+	})
+	check(fx, srv.reportDueStorage(ctx, now.Add(3*time.Minute)))
+	if repA, ok := idp.report(orgA); !ok || repA.UsedBytes != int64(len(poolDraft)) {
+		t.Fatalf("stable report 3 for org A = %+v (ok=%v), want %d", repA, ok, len(poolDraft))
+	}
+
+	var reads atomic.Int64
+	old := readOrgMailboxUsage
+	readOrgMailboxUsage = func(dir string) (mailbox.Usage, error) { reads.Add(1); return old(dir) }
+	t.Cleanup(func() { readOrgMailboxUsage = old })
+	idp.set(func(idp *storageIdP) { idp.reports = map[string]tenancy.StorageReport{} })
+	check(fx, srv.reportDueStorage(ctx, now.Add(4*time.Minute)))
+	if reads.Load() != 0 || len(idp.reports) != 0 {
+		t.Fatalf("after stable scan, quiet pass did reads=%d reports=%v, want 0", reads.Load(), idp.reports)
 	}
 }
