@@ -5,6 +5,7 @@ import {
   agentGrant,
   createAgentToken,
   listAgentTokens,
+  renewAgentToken,
   revokeAgentToken,
   setAgentTokenScope,
   type AgentScope,
@@ -53,6 +54,15 @@ export function agentConfigs(origin: string): { name: string; text: string }[] {
 
 function day(iso: string): string {
   return new Date(iso).toLocaleDateString();
+}
+
+function earliestDeadline(t: AgentToken): { iso: string; ms: number } {
+  const revokeMs = Date.parse(t.revokeAfter);
+  const expiresMs = t.expiresAt ? Date.parse(t.expiresAt) : Number.NaN;
+  if (!Number.isNaN(expiresMs) && (Number.isNaN(revokeMs) || expiresMs <= revokeMs)) {
+    return { iso: t.expiresAt!, ms: expiresMs };
+  }
+  return { iso: t.revokeAfter, ms: revokeMs };
 }
 
 type AgentAccessProps = {
@@ -146,6 +156,18 @@ export function AgentAccess({ onRevealedTokenChange }: AgentAccessProps = {}) {
     });
   }
 
+  function renew(token: AgentToken) {
+    if (!window.confirm(`Renew “${token.label}”? This issues a new token valid for 90 days and invalidates the current one immediately.`)) {
+      return;
+    }
+    void run(async () => {
+      const made = await renewAgentToken(token, confirm);
+      setRevealed(made.token);
+      setRevealedGrant(`“${made.agentToken.label}” — ${SCOPE_LABELS[made.agentToken.scope]}`);
+      await refresh();
+    });
+  }
+
   return (
     <div className="config-card">
       <h3>AI agents</h3>
@@ -233,31 +255,54 @@ export function AgentAccess({ onRevealedTokenChange }: AgentAccessProps = {}) {
         <p className="config-muted">No AI agent tokens yet.</p>
       ) : (
         <ul className="sec-list">
-          {tokens.map((t) => (
-            <li key={t.id}>
-              <strong>{t.label}</strong>{" "}
-              <span className="config-muted">
-                {t.lastUsedAt ? `last used ${day(t.lastUsedAt)}` : "never used"} · revoked if unused by {day(t.revokeAfter)}
-              </span>
-              <div className="config-actions">
-                <select
-                  aria-label={`Access for ${t.label}`}
-                  value={t.scope}
-                  disabled={locked}
-                  onChange={(e) => changeScope(t, e.target.value as AgentScope)}
-                >
-                  {(Object.keys(SCOPE_LABELS) as AgentScope[]).map((s) => (
-                    <option key={s} value={s}>
-                      {SCOPE_LABELS[s]}
-                    </option>
-                  ))}
-                </select>
-                <button type="button" onClick={() => revoke(t)} disabled={busy}>
-                  Revoke
-                </button>
-              </div>
-            </li>
-          ))}
+          {tokens.map((t) => {
+            const hasExpiry = Boolean(t.expiresAt);
+            const deadline = earliestDeadline(t);
+            const isExpired = Boolean(t.expired) || (!Number.isNaN(deadline.ms) && deadline.ms <= Date.now());
+            return (
+              <li key={t.id}>
+                <strong>{t.label}</strong>{" "}
+                {hasExpiry && isExpired ? (
+                  <>
+                    <span className="ky-status" data-ky-status="danger">
+                      Expired {day(deadline.iso)}
+                    </span>{" "}
+                    <span className="config-muted">· renew to issue a new token</span>
+                  </>
+                ) : hasExpiry ? (
+                  <span className="config-muted">
+                    {t.lastUsedAt ? `last used ${day(t.lastUsedAt)}` : "never used"} · expires {day(deadline.iso)}
+                  </span>
+                ) : (
+                  <span className="config-muted">
+                    {t.lastUsedAt ? `last used ${day(t.lastUsedAt)}` : "never used"} · revoked if unused by {day(t.revokeAfter)}
+                  </span>
+                )}
+                <div className="config-actions">
+                  <select
+                    aria-label={`Access for ${t.label}`}
+                    value={t.scope}
+                    disabled={locked}
+                    onChange={(e) => changeScope(t, e.target.value as AgentScope)}
+                  >
+                    {(Object.keys(SCOPE_LABELS) as AgentScope[]).map((s) => (
+                      <option key={s} value={s}>
+                        {SCOPE_LABELS[s]}
+                      </option>
+                    ))}
+                  </select>
+                  {hasExpiry ? (
+                    <button type="button" onClick={() => renew(t)} disabled={locked}>
+                      Renew
+                    </button>
+                  ) : null}
+                  <button type="button" onClick={() => revoke(t)} disabled={busy}>
+                    Revoke
+                  </button>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

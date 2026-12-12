@@ -162,6 +162,8 @@ export function dedupeContacts(): Promise<DedupeReport> {
 export type DAVPasswordStatus = {
   configured: boolean;
   createdAt?: string;
+  expiresAt?: string;
+  expired?: boolean;
 };
 
 export function getDAVPasswordStatus(): Promise<DAVPasswordStatus> {

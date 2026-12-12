@@ -261,6 +261,7 @@ type Server struct {
 	deliverabilityCooldown   *keyedLimiter
 	dnsResolver              mailmsg.DNSResolver // replaced by tests
 	dkimNow                  func() time.Time    // replaced by tests
+	davNow                   func() time.Time    // replaced by tests
 	captchaVerifier          captcha.Verifier
 	captchaProvider          captcha.Provider
 	captchaSiteKey           string
@@ -586,6 +587,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		deliverabilityCooldown:   newCooldown(10 * time.Second),
 		dnsResolver:              net.DefaultResolver,
 		dkimNow:                  time.Now,
+		davNow:                   time.Now,
 		captchaVerifier:          captchaVerifier,
 		captchaProvider:          captchaProvider,
 		captchaSiteKey:           captchaSiteKey,
@@ -604,6 +606,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		ssoLifecycle:             sso.NewLifecycleStore(configDir),
 	}
 	// CheckEnv refused a bad topic or configuration set at startup; nil keeps feedback off.
+	s.davCredentials.now = s.currentDAVTime
 	s.sesVerifier, _ = config.SESVerifier()
 	s.ssoLifecycle.Purged = s.mailboxPurged
 	if globalStore != nil {
@@ -958,6 +961,7 @@ func (s *Server) routesAgents(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agent-tokens", s.withAuth(s.handleListAgentTokens))
 	mux.HandleFunc("POST /api/agent-tokens", s.withAuth(s.withSameOrigin(withActionDigest(s.handleCreateAgentToken))))
 	mux.HandleFunc("PUT /api/agent-tokens/{id}", s.withAuth(s.withSameOrigin(withActionDigest(s.handleSetAgentTokenScope))))
+	mux.HandleFunc("POST /api/agent-tokens/{id}/renew", s.withAuth(s.withSameOrigin(withActionDigest(s.handleRenewAgentToken))))
 	mux.HandleFunc("DELETE /api/agent-tokens/{id}", s.withAuth(s.withSameOrigin(s.handleDeleteAgentToken)))
 	mux.Handle("/mcp", s.withMCPAuth(s.mcpHandler()))
 	mux.HandleFunc("GET /agent/skills/kypost/SKILL.md", withPublicRoute(s.handleAgentSkill))
@@ -1424,7 +1428,7 @@ func (s *Server) sweepSessions(now time.Time) int {
 	defer s.sessMu.Unlock()
 	removed := 0
 	for token, sess := range s.sessions {
-		if now.After(sess.ExpiresAt) || now.Sub(sess.IssuedAt) >= sessionMaxLifetime {
+		if s.sessionExpired(sess, now) {
 			delete(s.sessions, token)
 			removed++
 		}
