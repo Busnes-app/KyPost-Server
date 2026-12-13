@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Security
+
+- Update the standalone IMAP module to golang.org/x/net v0.64.0 for GO-2026-7051 and GO-2026-7052. The server already used that version.
+
 ### Added
 
 - Hosted MX: `receiving config --check-profile` checks the selected profile and limits offline before startup. `KYPOST_RECEIVING_PROFILE` is now **required** on a hosted MX host (`KYPOST_RECEIVING_REMOTE` set), `16gib` or `8gib`; unset refuses startup. `docker-compose.mx.yml` sets `16gib`, so Compose installs are unaffected, but a `16gib` host's limits are now exact too (an explicit value above 64 sessions, 8 per peer, 6,000 or 600 a minute is refused). Self-hosted single-tenant installs ignore it. `KYPOST_RECEIVING_PROFILE=8gib` selects a second qualified profile for an 8 GiB host (Compose: add `docker-compose.mx-8gib.yml`, which pairs it with the 6 GiB no-swap container limit; 24 sessions, 4 per peer, 2,250 messages a minute, 225 per peer); a session or transaction limit below or above the profile is refused at startup, and an unknown profile refuses it too. The `8gib` profile is [unproven](docs/RECEIVING_SETUP.md#hosted-mx-sizing) until a real-path run under a 6 GiB cgroup.
