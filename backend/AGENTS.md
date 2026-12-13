@@ -10,7 +10,7 @@ All code under `backend/`. Produces the `kypost-server` binary consumed by the c
 
 ## Local Contracts
 
-- Hosted Contacts retire legacy groups and sweep photos only after snapshot publication. Migration restarts reclaim unreferenced staging files. Allow temporary space for one legacy photo generation within the organization grant and check the final encrypted generation separately. Never use the visible index as a trust source.
+- Hosted Contacts retire legacy groups and sweep photos only after snapshot publication. Migration restarts reclaim unreferenced encrypted uploads at least 30 minutes old. Younger uploads still count toward storage limits. Allow temporary space for one legacy photo generation within the organization grant and check the final encrypted generation separately. Never use the visible index as a trust source.
 
 
 - Native spam reporting uses the P2 contract in `docs/superpowers/specs/2026-12-10-spam-reporting-design.md`. `api/spam_reports.go` resolves the native reference and immutable owner separately from the session actor. `state/reports.go` checks live membership plus the separate admin report grant for delegates. Lock receipt key, actor nonce and capability in order. Revoking either authority takes the exclusive capability lock. An actor can always withdraw their own existing intent. Preserve pending reversal authority and re-evaluate it for every completed retry.

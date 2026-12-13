@@ -335,6 +335,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       const errorTotal = result.errorCount ?? result.errors.length;
       setStatus(`Imported ${result.imported} contact${result.imported === 1 ? "" : "s"}.${errorTotal > 0 ? ` (${errorTotal} error${errorTotal === 1 ? "" : "s"})` : ""}`);
       await refresh();
+      if (privateContacts()) setGroups(await listGroups());
       if (importFileInputRef.current) {
         importFileInputRef.current.value = "";
       }
@@ -546,7 +547,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
           {!loading && contacts.length > 0 ? (
             <>
               {privateContacts() ? (["vcard", "csv"] as const).map(format => (
-                <button key={format} type="button" className="contacts-action" onClick={() => void downloadBook(contacts, format)
+                <button key={format} type="button" className="contacts-action" onClick={() => void downloadBook(contacts, format, groups)
                   .catch(error => setStatus(toErrorMessage(error, "Could not export contacts.")))}>
                   Export {format === "vcard" ? "vCard" : "CSV"}
                 </button>

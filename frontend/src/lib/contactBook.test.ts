@@ -148,3 +148,28 @@ it("migrates four maximum-size photos separately and retries interrupted staging
     vi.unstubAllGlobals();
   }
 }, 30000);
+
+it("round-trips hosted vCard labels, groups and extended fields without restoring trust", async () => {
+  const group = await createGroup("Team, East");
+  const fields = {
+    ...input, department: "Ops; EU", org: "Small, Inc", pronouns: "they/them",
+    phoneticGivenName: "P", phoneticFamilyName: "Q",
+    emails: [{ label: "work", value: "work@example.test" }],
+    phones: [{ label: "Desk: 1; 2", value: "+123" }],
+    addresses: [{ label: "home", street: "Road; 1", city: "Town" }],
+    ims: [{ service: "signal" as const, label: "Personal", value: "a,b" }],
+    websites: [{ label: "Profile", value: "https://example.test" }],
+    relations: [{ label: "Friend", name: "Alex" }],
+    events: [{ label: "First visit", date: "2020-02-02" }],
+    customFields: [{ label: 'Code^"\nLine', value: "blue" }],
+  };
+  await createContact({ ...fields, groupIDs: [group.id] });
+  const text = await exportBook(await listContacts(), "vcard", await listGroups());
+  expect(text).toContain("CATEGORIES:Team\\, East");
+  expect(text).not.toContain(group.id);
+  await deleteGroup(group.id);
+  await importBook(new File([text], "contacts.vcf"));
+  const groups = await listGroups();
+  expect(groups.map(g => g.name)).toEqual(["Team, East"]);
+  expect((await listContacts())[1]).toMatchObject({ ...fields, groupIDs: [groups[0].id], pgpKeyVerified: false });
+});

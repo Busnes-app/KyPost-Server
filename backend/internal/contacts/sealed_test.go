@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSealReplacesLegacyOnlyAfterCompleteUpload(t *testing.T) {
@@ -80,5 +82,60 @@ func TestSealReplacesLegacyOnlyAfterCompleteUpload(t *testing.T) {
 	got, err := fresh.Snapshot()
 	if err != nil || got.Book == nil || !bytes.Equal(got.Book.Envelope, book.Envelope) || len(got.Legacy) != 0 {
 		t.Fatal("reopen failed", err)
+	}
+}
+
+func TestHostedStagingSurvivesConcurrentSweep(t *testing.T) {
+	t.Run("files", func(t *testing.T) { checkStaging(t, t.TempDir()) })
+	t.Run("table", func(t *testing.T) {
+		_, _, dir := tablePhotoStores(t)
+		checkStaging(t, filepath.Dir(dir))
+	})
+}
+
+func checkStaging(t *testing.T, dir string) {
+	s, err := NewHosted(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := strings.Repeat("b", 64) + ".enc"
+	photo := vol.OpenDocument(filepath.Join(dir, "contact-photos", ref))
+	if err := photo.Mkdir(0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := photo.Replace([]byte("encrypted")); err != nil {
+		t.Fatal(err)
+	}
+	book := SealedBook{Envelope: []byte("book")}
+	if err := s.Seal(snap.Revision, book); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SweepPhotos(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	book.Photos = []string{ref}
+	if err := s.Seal(snap.Revision+1, book); err != nil {
+		t.Fatal("lost pending upload", err)
+	}
+	after := time.Now().Add(time.Hour)
+	if err := s.sweepPhotos(t.Context(), after); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := photo.Read(); err != nil {
+		t.Fatal("removed published photo", err)
+	}
+	book.Photos = nil
+	if err := s.Seal(snap.Revision+2, book); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sweepPhotos(t.Context(), after); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := photo.Read(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("expired orphan survived", err)
 	}
 }

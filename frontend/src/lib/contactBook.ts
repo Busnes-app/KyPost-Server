@@ -23,7 +23,7 @@ type IndexEntry = { tag: string; primary?: string };
 type Book = { photos: string[]; envelope: string; index: IndexEntry[] };
 type Snapshot = { revision: number; book: Book | null; legacy?: Contact[]; groups?: Group[]; subject: string; org: string };
 
-async function publicInfo(key: string) {
+export async function publicInfo(key: string) {
   const info = await (await pgpEngine()).inspect(key);
   if (info.isPrivate || info.count !== 1 || info.packets[0]?.[0] !== 0xc6) throw new Error("Expected one OpenPGP public key.");
   return info;

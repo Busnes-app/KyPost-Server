@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
@@ -15,6 +16,10 @@ var photoSweepSnapshot func()
 // SweepPhotos reclaims unreferenced photos. Self-hosted file installs keep
 // their existing API file sweep.
 func (s *Store) SweepPhotos(ctx context.Context) error {
+	return s.sweepPhotos(ctx, time.Now())
+}
+
+func (s *Store) sweepPhotos(ctx context.Context, now time.Time) error {
 	return vol.Retry(func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -49,6 +54,13 @@ func (s *Store) SweepPhotos(ctx context.Context) error {
 			return err
 		}
 		dir := filepath.Join(s.baseDir, "contact-photos")
+		if !s.document.IsTable() {
+			release, err := vol.OpenDocument(dir).Lock()
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
 		names, err := vol.ListFiles(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -60,17 +72,32 @@ func (s *Store) SweepPhotos(ctx context.Context) error {
 			if referenced[name] {
 				continue
 			}
+			photo := vol.OpenDocument(filepath.Join(dir, name))
+			// Keep pending encrypted uploads across concurrent saves and
+			// migration retries. The normal directory and org limits still apply.
+			if sealedPhotoName.MatchString(name) {
+				modified, err := photo.ObserveModified(ctx)
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if now.Sub(modified) < 30*time.Minute {
+					continue
+				}
+			} else if s.document.IsTable() {
+				if _, err := photo.ReadContext(ctx); errors.Is(err, os.ErrNotExist) {
+					continue
+				} else if err != nil {
+					return err
+				}
+			}
 			if !s.document.IsTable() {
 				if err := vol.RemoveFile(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return err
 				}
 				continue
-			}
-			photo := vol.OpenDocument(filepath.Join(dir, name))
-			if _, err := photo.Read(); errors.Is(err, os.ErrNotExist) {
-				continue
-			} else if err != nil {
-				return err
 			}
 			if err := photo.RemoveIfUnchanged(s.document); err != nil {
 				return err
