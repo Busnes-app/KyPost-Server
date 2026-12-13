@@ -1,3 +1,4 @@
+import { LoginLoader } from "./LoginLoader";
 import { type DragEvent, type MouseEvent as ReactMouseEvent, type ReactElement, lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
 import { deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, toErrorMessage } from "./api/client";
@@ -624,6 +625,7 @@ export function App() {
   }
 
   if (auth === null) {
+    if (profile !== "ky") return <LoginLoader />;
     // Same field as the sign-in page, so resolving the session does not flash a
     // differently-coloured screen on the way to it.
     return (
@@ -661,6 +663,7 @@ export function App() {
   }
   // A hosted member without the mail key sees only this: no mail, no plaintext writes.
   if (auth.keyring && keyring && (keyring.status === "checking" || keyring.status === "locked")) {
+    if (profile !== "ky" && keyring.status === "checking") return <LoginLoader />;
     return (
       <main className="ky-auth">
         <div className="ky-auth-theme" />
