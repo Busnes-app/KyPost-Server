@@ -175,7 +175,7 @@ func (s *Server) storePhotoBytes(userID string, body []byte, ext string, limit i
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
 		}
-		reserved := false
+		var reserve func(string) error
 		if errors.Is(readErr, os.ErrNotExist) {
 			used, uerr := s.contactPhotoBytesUsed(userID)
 			// Refuse when the quota cannot be measured. Skipping the check on a
@@ -188,15 +188,19 @@ func (s *Server) storePhotoBytes(userID string, body []byte, ext string, limit i
 			if used+int64(len(body)) > directoryLimit {
 				return vol.ErrDirectoryFull
 			}
-			if err := s.photoPoolRoom(userID, int64(len(body))); err != nil {
-				return err
+			reserve = func(org string) error {
+				if !photo.IsTable() {
+					return s.photoPoolRoom(userID, int64(len(body)))
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				return s.orgPoolRoom(ctx, org, int64(len(body)))
 			}
-			reserved = true
 		}
-		if err := photo.WriteWithDirectoryLimit(body, directoryLimit); err != nil {
+		if err := photo.WriteWithDirectoryAdmission(body, directoryLimit, reserve); err != nil {
 			return err
 		}
-		if reserved {
+		if reserve != nil {
 			s.markPhotoStorageDirty(userID)
 		}
 		return nil

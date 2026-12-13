@@ -108,12 +108,24 @@ func DirectoryBytes(dir string) (int64, error) {
 }
 
 func (d *Document) WriteWithDirectoryLimit(body []byte, limit int64) error {
+	return d.WriteWithDirectoryAdmission(body, limit, nil)
+}
+
+// WriteWithDirectoryAdmission reserves external storage after an insert wins
+// the directory and revision checks, before commit. File callers already hold
+// the directory lock and pass a reservation only for an absent file.
+func (d *Document) WriteWithDirectoryAdmission(body []byte, limit int64, reserve func(org string) error) error {
 	if table, ok := d.volume.(*Table); ok {
-		rev, err := table.write(context.Background(), d.path, body, d.revision, limit)
+		rev, err := table.write(context.Background(), d.path, body, d.revision, limit, reserve)
 		if err == nil {
 			d.revision = rev
 		}
 		return err
+	}
+	if reserve != nil {
+		if err := reserve(""); err != nil {
+			return err
+		}
 	}
 	return d.Write(body)
 }

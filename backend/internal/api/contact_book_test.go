@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -193,5 +196,49 @@ func TestContactBookReadServerLimit(t *testing.T) {
 	}
 	if slots.acquire("e") != nil {
 		t.Fatal("server limit exceeded")
+	}
+}
+
+func TestHostedConcurrentDuplicatePhotoReservation(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	srv, _, db := multiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	mountServerDocuments(t, srv)
+	seq, grant, err := tenancy.NextStorageSeq(t.Context(), db, orgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte{1}, 4096)
+	grant.Ceiling, grant.Expires = grant.Used+int64(len(body)), time.Now().Add(time.Minute)
+	if err := tenancy.SetGrant(t.Context(), db, orgA, seq, grant); err != nil {
+		t.Fatal(err)
+	}
+	start, results := make(chan struct{}), make(chan error, 3)
+	for range cap(results) {
+		go func() {
+			<-start
+			_, err := srv.storePhotoBytes(u.ID, body, "enc", maxContactPhotoBytes+64, 2*encryptedPhotoBudget)
+			results <- err
+		}()
+	}
+	close(start)
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	got, err := tenancy.StorageGrant(t.Context(), db, orgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Used-grant.Used != int64(len(body)) || got.Admitted-grant.Admitted != int64(len(body)) {
+		t.Fatalf("used %d, admitted %d, want one %d-byte photo", got.Used-grant.Used, got.Admitted-grant.Admitted, len(body))
+	}
+	// The remaining grant is zero. A rejected insert must not leave a row.
+	if _, err := srv.storePhotoBytes(u.ID, []byte("different"), "enc", maxContactPhotoBytes+64, 2*encryptedPhotoBudget); !errors.Is(err, mailbox.ErrPoolFull) {
+		t.Fatalf("another photo with a full grant: %v", err)
+	}
+	if used, err := srv.contactPhotoBytesUsed(u.ID); err != nil || used != int64(len(body)) {
+		t.Fatalf("photo bytes after refused insert = %d, %v", used, err)
 	}
 }
