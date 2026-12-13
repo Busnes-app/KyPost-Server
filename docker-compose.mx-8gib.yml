@@ -1,0 +1,9 @@
+# Overlay for docker-compose.mx.yml on an 8 GiB MX host: `-f docker-compose.mx.yml -f docker-compose.mx-8gib.yml`.
+# It sets the receiving profile and the container's memory limit together, so a 6 GiB cap never
+# runs the 64-session 16gib profile. Sizing and what is unproven: docs/RECEIVING_SETUP.md, "Hosted MX sizing".
+services:
+  mx:
+    environment:
+      KYPOST_RECEIVING_PROFILE: 8gib
+    mem_limit: 6g
+    memswap_limit: 6g

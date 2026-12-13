@@ -700,6 +700,8 @@ installs are unchanged.
 | `16gib` (default) | dedicated 16 GiB host per MX | 14 GiB | 64 / 8 | 6,000 / 600 |
 | `8gib` | 8 GiB host (Hetzner CX33; k3s and the OS take about 1 GiB) | 6 GiB | 28 / 4 | 2,600 / 260 |
 
+With Compose, add `-f docker-compose.mx-8gib.yml` after `docker-compose.mx.yml` (and the feedback overlay): it sets the profile and the 6 GiB no-swap limit together, and neither is a separate setting. Other orchestrators must set both.
+
 The profile allows its global number of simultaneous TCP sessions, including before
 `MAIL`, and its per-peer number per IPv4 address or IPv6 /64 by default (shared across both
 the primary mailbox listener and the optional `--feedback` listener in one proxy
