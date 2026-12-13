@@ -1,4 +1,4 @@
-import { privateContacts, withBook, saveRow, findRow, stagePhoto } from "../lib/contactBook";
+import { privateContacts, withBook, saveRow, findRow, withPhotoBook } from "../lib/contactBook";
 import { credentialFields, deriveCredential } from "./auth";
 import { getJSON, postJSON, putJSON, deleteJSON, postFormData } from "./client";
 import { withSSOStepUp } from "./stepup";
@@ -284,9 +284,10 @@ export function contactPhotoUrl(uid: string): string {
 }
 
 export function uploadContactPhoto(uid: string, file: File): Promise<{ photoRef: string; photoUrl: string }> {
-  if (privateContacts()) return withBook(async rows => {
-    const photoRef = await stagePhoto(file);
-    findRow(rows, uid).photoRef = photoRef;
+  if (privateContacts()) return withPhotoBook(async (rows, _groups, stage) => {
+    const row = findRow(rows, uid);
+    const photoRef = await stage(file);
+    row.photoRef = photoRef;
     return { photoRef, photoUrl: "" };
   });
   const formData = new FormData();

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sync"
 
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 
@@ -29,12 +30,50 @@ func (s *Server) withBookMember(next http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
+// Bound large snapshots through the last response write. Two tabs can
+// load one account concurrently while leaving room for other members.
+type bookReadSlots struct {
+	mu     sync.Mutex
+	owners [4]string
+}
+
+func (slots *bookReadSlots) acquire(user string) func() {
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	free, active := -1, 0
+	for i, owner := range slots.owners {
+		if owner == "" {
+			free = i
+		} else if owner == user {
+			active++
+		}
+	}
+	if free < 0 || active >= 2 {
+		return nil
+	}
+	slots.owners[free] = user
+	return func() {
+		slots.mu.Lock()
+		slots.owners[free] = ""
+		slots.mu.Unlock()
+	}
+}
+
 func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 	ac, _ := authFromContext(r)
 	sess, _, ok := s.sessionOf(r)
 	if !ok {
 		http.Error(w, "session changed", http.StatusUnauthorized)
 		return
+	}
+	if r.Method == http.MethodGet {
+		release := s.bookReads.acquire(ac.UserID)
+		if release == nil {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "too many address book reads", http.StatusTooManyRequests)
+			return
+		}
+		defer release()
 	}
 	store, err := s.contactsFor(r)
 	if err != nil {
@@ -58,7 +97,9 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		writeJSON(w, http.StatusOK, struct {
+		// Skip writeJSON's extra marshal and gzip pass for encrypted books.
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(struct {
 			Groups []groups.Group `json:"groups,omitempty"`
 			contacts.Snapshot
 			Subject string `json:"subject"`
@@ -225,4 +266,31 @@ func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"ref": ref})
+}
+
+func (s *Server) discardBookPhotos(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Refs []string `json:"refs"`
+	}
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	d.DisallowUnknownFields()
+	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || len(input.Refs) == 0 || len(input.Refs) > contacts.MaxContactsPerUser {
+		http.Error(w, "invalid photo references", http.StatusBadRequest)
+		return
+	}
+	store, err := s.contactsFor(r)
+	if err == nil {
+		err = store.DiscardPhotos(r.Context(), input.Refs)
+	}
+	if errors.Is(err, vol.ErrPath) {
+		http.Error(w, "invalid photo reference", http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		http.Error(w, "could not discard staged photos", http.StatusServiceUnavailable)
+		return
+	}
+	ac, _ := authFromContext(r)
+	s.markPhotoStorageDirty(ac.UserID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

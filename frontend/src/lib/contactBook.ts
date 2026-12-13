@@ -59,7 +59,7 @@ async function photoRef(envelope: Uint8Array<ArrayBuffer>) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", envelope));
   return Array.from(digest, b => b.toString(16).padStart(2, "0")).join("") + ".enc";
 }
-export async function stagePhoto(file: Blob, migrationIndex?: number) {
+async function stagePhoto(file: Blob, migrationIndex?: number) {
   const active = session;
   const type = photoTypes.indexOf(file.type);
   if (!active || type < 0 || !file.size || file.size > 5 * 1024 * 1024) throw new Error("Choose a JPEG, PNG, WebP or GIF up to 5 MiB.");
@@ -163,6 +163,32 @@ export function withBook<T>(operation: (rows: Contact[], groups: Group[]) => T |
   });
 }
 
+// A failed write can also mean the server committed but the response
+// was lost. The server checks live references before discarding anything.
+export async function withPhotoBook<T>(operation: (
+  rows: Contact[], groups: Group[], stage: (file: Blob) => Promise<string>
+) => Promise<T>): Promise<T> {
+  const active = session;
+  const refs: string[] = [];
+  try {
+    return await withBook((rows, groups) => operation(rows, groups, async file => {
+      if (active !== session) throw new Error("Contact session changed.");
+      const ref = await stagePhoto(file);
+      refs.push(ref);
+      return ref;
+    }));
+  } catch (error) {
+    if (refs.length && active === session) {
+      try {
+        await postJSON(path + "/photos/discard", { refs });
+      } catch {
+        // Offline or signed out: the normal orphan sweep remains the fallback.
+      }
+    }
+    throw error;
+  }
+}
+
 export function findRow(rows: Contact[], uid: string) {
   const row = rows.find(c => c.uid === uid);
   if (!row) throw new Error("Contact no longer exists.");
@@ -170,8 +196,15 @@ export function findRow(rows: Contact[], uid: string) {
 }
 
 export async function saveRow(rows: Contact[], input: ContactInput, uid?: string) {
-  const now = new Date().toISOString();
   const old = uid ? findRow(rows, uid) : undefined;
+  const row = await prepareRow(input, old);
+  if (old) rows[rows.indexOf(old)] = row;
+  else rows.push(row);
+  return row;
+}
+
+export async function prepareRow(input: ContactInput, old?: Contact) {
+  const now = new Date().toISOString();
   const row: Contact = { ...old, ...input, uid: old?.uid ?? crypto.randomUUID(), createdAt: old?.createdAt ?? now,
     updatedAt: now, rev: (old?.rev ?? 0) + 1, photoRef: old?.photoRef, discoveryCreated: false };
   // The edit form trims armor. Whitespace alone does not replace a certificate.
@@ -187,8 +220,6 @@ export async function saveRow(rows: Contact[], input: ContactInput, uid?: string
     row.pgpKeyV6Fingerprint = undefined;
     row.pgpKeySource = row.pgpKey ? "manual" : undefined;
   }
-  if (old) rows[rows.indexOf(old)] = row;
-  else rows.push(row);
   return row;
 }
 

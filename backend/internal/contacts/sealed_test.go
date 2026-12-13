@@ -121,6 +121,25 @@ func checkStaging(t *testing.T, dir string) {
 	if err := s.Seal(snap.Revision+1, book); err != nil {
 		t.Fatal("lost pending upload", err)
 	}
+	aborted := strings.Repeat("a", 64) + ".enc"
+	pending := strings.Repeat("c", 64) + ".enc"
+	for _, name := range []string{aborted, pending} {
+		if err := vol.OpenDocument(filepath.Join(dir, "contact-photos", name)).Replace([]byte("staged")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.DiscardPhotos(t.Context(), []string{aborted, "../bad"}); !errors.Is(err, vol.ErrPath) {
+		t.Fatal("accepted invalid reference", err)
+	}
+	if err := s.DiscardPhotos(t.Context(), []string{aborted, ref}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vol.OpenDocument(filepath.Join(dir, "contact-photos", aborted)).Read(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("discarded upload survived", err)
+	}
+	if _, err := vol.OpenDocument(filepath.Join(dir, "contact-photos", pending)).Read(); err != nil {
+		t.Fatal("unrelated upload removed", err)
+	}
 	after := time.Now().Add(time.Hour)
 	if err := s.sweepPhotos(t.Context(), after); err != nil {
 		t.Fatal(err)

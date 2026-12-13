@@ -225,6 +225,7 @@ type Server struct {
 	// on the user across every grant; imapListSlots bounds listings dialling
 	// out at once.
 	imapLoginLockout      *failureLockout
+	bookReads             bookReadSlots
 	imapListSlots         chan struct{}
 	deviceLockout         *failureLockout
 	wkdLimiter            *keyedLimiter
@@ -986,6 +987,7 @@ func (s *Server) routesContacts(mux *http.ServeMux) {
 	if s.multiTenant() {
 		mux.HandleFunc("GET /api/contact-book/photos/{ref}", s.withBookMember(s.bookPhoto))
 		mux.HandleFunc("POST /api/contact-book/photos", withUploadDeadline(s.withBookMember(s.withSameOrigin(s.bookPhoto))))
+		mux.HandleFunc("POST /api/contact-book/photos/discard", s.withBookMember(s.withSameOrigin(s.discardBookPhotos)))
 		mux.HandleFunc("GET /api/contact-book", s.withBookMember(s.handleContactBook))
 		mux.HandleFunc("PUT /api/contact-book", s.withBookMember(s.withSameOrigin(s.handleContactBook)))
 		mux.HandleFunc("POST /api/contact-book/confirm", s.withBookMember(s.withSameOrigin(withActionDigest(s.confirmBookKey))))

@@ -20,6 +20,24 @@ func (s *Store) SweepPhotos(ctx context.Context) error {
 }
 
 func (s *Store) sweepPhotos(ctx context.Context, now time.Time) error {
+	return s.reclaimPhotos(ctx, now, nil)
+}
+
+// DiscardPhotos rolls back only the named encrypted uploads. A response
+// can be lost after publication, so live references always take priority.
+func (s *Store) DiscardPhotos(ctx context.Context, refs []string) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	for _, ref := range refs {
+		if !sealedPhotoName.MatchString(ref) {
+			return vol.ErrPath
+		}
+	}
+	return s.reclaimPhotos(ctx, time.Time{}, refs)
+}
+
+func (s *Store) reclaimPhotos(ctx context.Context, now time.Time, discard []string) error {
 	return vol.Retry(func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -61,9 +79,13 @@ func (s *Store) sweepPhotos(ctx context.Context, now time.Time) error {
 			}
 			defer release()
 		}
-		names, err := vol.ListFiles(dir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		names := discard
+		if discard == nil {
+			var err error
+			names, err = vol.ListFiles(dir)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 		for _, name := range names {
 			if err := ctx.Err(); err != nil {
@@ -83,7 +105,7 @@ func (s *Store) sweepPhotos(ctx context.Context, now time.Time) error {
 				if err != nil {
 					return err
 				}
-				if now.Sub(modified) < 30*time.Minute {
+				if discard == nil && now.Sub(modified) < 30*time.Minute {
 					continue
 				}
 			} else if s.document.IsTable() {

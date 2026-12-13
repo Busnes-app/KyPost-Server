@@ -316,3 +316,22 @@ it("keeps a split end marker and a final card without a newline", async () => {
   expect(await importBook(file)).toMatchObject({ imported: 2, skipped: 0 });
   expect((await listContacts()).map(row => row.fn)).toEqual(["First", "Last"]);
 });
+
+it("does not stage photos for cards with an invalid secondary key", async () => {
+  const card = "BEGIN:VCARD\nFN:Pat\nPHOTO:data:image/png;base64,YWJj\nKEY;X-KY-SLOT=6:invalid\nEND:VCARD\n";
+  await expect(importBook(new File([card], "invalid.vcf"))).rejects.toThrow(/No readable/);
+  expect(api.postJSON).not.toHaveBeenCalled();
+});
+
+it("discards the import's staged photos when publication fails", async () => {
+  const card = "BEGIN:VCARD\nFN:Pat\nPHOTO:data:image/png;base64,YWJj\nEND:VCARD\n";
+  let ref = "";
+  api.postJSON.mockImplementationOnce(async (_, data) => {
+    const digest = await crypto.subtle.digest("SHA-256", Buffer.from(data.envelope, "base64"));
+    ref = Buffer.from(digest).toString("hex") + ".enc";
+    return { ref };
+  });
+  api.putJSON.mockRejectedValueOnce(new Error("conflict"));
+  await expect(importBook(new File([card], "failed.vcf"))).rejects.toThrow("conflict");
+  expect(api.postJSON).toHaveBeenLastCalledWith("/api/contact-book/photos/discard", { refs: [ref] });
+});

@@ -1,7 +1,7 @@
 import { pgpEngine } from "./pgpEngine";
 import type { Group } from "../api/groups";
 import { IM_SERVICES, type Contact, type ContactInput } from "../api/contacts";
-import { openPhoto, publicInfo, saveRow, stagePhoto, withBook } from "./contactBook";
+import { openPhoto, publicInfo, prepareRow, withPhotoBook } from "./contactBook";
 
 const escapeText = (s: string) => s.replace(/([\\,;])/g, "\\$1").replace(/\r\n?|\n/g, "\\n");
 const unescapeText = (s: string) => s.replace(/\\([nN,;\\])/g, (_, c) => /[nN]/.test(c) ? "\n" : c);
@@ -187,8 +187,7 @@ async function parseCard(text: string) {
   }
   c.fn ||= [c.givenName, c.familyName].filter(Boolean).join(" ") || c.emails?.[0]?.value || "";
   if (!c.fn.trim()) throw new Error("Missing contact name.");
-  if (photo) c.photoRef = await stagePhoto(photo);
-  return { input: c, categories, omittedPhotos };
+  return { input: c, categories, omittedPhotos, photo };
 }
 
 // Split only at complete END lines. Keep UTF-8 and folded lines intact
@@ -220,30 +219,31 @@ async function* readCards(file: File) {
 
 export async function importBook(file: File) {
   if (file.size > maxFileBytes) throw new Error("Choose a vCard file up to 384 MiB.");
-  return withBook(async (rows, groups) => {
+  return withPhotoBook(async (rows, groups, stage) => {
     const byName = new Map(groups.map(g => [g.name, g.id]));
     let imported = 0, skipped = 0, omittedPhotos = 0;
     for await (const card of readCards(file)) {
       if (rows.length >= 10000) throw new Error("The address book holds at most 10,000 contacts.");
       try {
-        const { input, categories, omittedPhotos: omitted } = await parseCard(card);
+        const { input, categories, photo, omittedPhotos: omitted } = await parseCard(card);
         const missing = [...categories].filter(name => !byName.has(name));
         if (groups.length + missing.length > 1000) throw new Error("Too many groups.");
         const v6 = input.pgpKeyV6 ? await publicInfo(input.pgpKeyV6) : undefined;
         if (v6 && v6.version !== 6) throw new Error("Invalid secondary key.");
-        const row = await saveRow(rows, input);
+        const row = await prepareRow(input);
         if (v6) {
           row.pgpKeyV6 = input.pgpKeyV6;
           row.pgpKeyV6Fingerprint = v6.fingerprint;
           row.pgpKeyV6Verified = false;
         }
+        if (photo) row.photoRef = await stage(photo);
         for (const name of missing) {
           const id = crypto.randomUUID();
           groups.push({ id, name, rev: 1, createdAt: row.createdAt, updatedAt: row.updatedAt });
           byName.set(name, id);
         }
         row.groupIDs = [...categories].map(name => byName.get(name)!);
-        row.photoRef = input.photoRef;
+        rows.push(row);
         omittedPhotos += omitted;
         imported++;
       } catch {

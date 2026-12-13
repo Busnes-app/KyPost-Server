@@ -103,6 +103,12 @@ func TestHostedContactBook(t *testing.T) {
 	if w := call("GET", "/api/contact-book/photos/"+saved.Ref, nil); w.Code != 200 {
 		t.Fatal("published photo lost", w.Code)
 	}
+	if w := call("POST", "/api/contact-book/photos/discard", map[string]any{"refs": []string{saved.Ref}}); w.Code != 200 {
+		t.Fatal("discard after lost publication response", w.Code)
+	}
+	if w := call("POST", "/api/contact-book/photos/discard", map[string]any{"refs": []string{"../bad"}}); w.Code != 400 {
+		t.Fatal("invalid discard path", w.Code)
+	}
 	// A full published generation must leave room for a staged replacement.
 	filler := srv.userContactPhotoPath(u.ID, strings.Repeat("f", 64)+".enc")
 	if err := os.WriteFile(filler, nil, 0600); err != nil {
@@ -137,5 +143,55 @@ func TestHostedContactBook(t *testing.T) {
 	}
 	if w := call("POST", "/api/contacts", map[string]string{"fn": "plaintext"}); w.Code != 404 && w.Code != 405 {
 		t.Fatal("plaintext route", w.Code)
+	}
+}
+
+type bookDeliveryWriter struct {
+	*httptest.ResponseRecorder
+	onWrite func()
+}
+
+func (w *bookDeliveryWriter) Write(p []byte) (int, error) {
+	if during := w.onWrite; during != nil {
+		w.onWrite = nil
+		during()
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestContactBookReadConcurrencyIsBounded(t *testing.T) {
+	srv, idp, db := multiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	cookie := sessionCookieFrom(signInRecorder(t, srv, idp, map[string]any{"sub": "alice", "preferred_username": "u_alice", "sid": "contacts", "roles": []string{}, "org_id": orgA}))
+	handler := srv.routes()
+	read := func(during func(), want int) {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/contact-book", nil)
+		req.AddCookie(cookie)
+		req.Header.Set("Accept-Encoding", "gzip")
+		w := &bookDeliveryWriter{httptest.NewRecorder(), during}
+		handler.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("book read = %d, want %d", w.Code, want)
+		}
+	}
+	// Start the next request before the previous response finishes writing.
+	read(func() {
+		read(func() { read(nil, http.StatusTooManyRequests) }, http.StatusOK)
+	}, http.StatusOK)
+	read(nil, http.StatusOK)
+}
+
+func TestContactBookReadServerLimit(t *testing.T) {
+	var slots bookReadSlots
+	for _, user := range []string{"a", "b", "c", "d"} {
+		release := slots.acquire(user)
+		if release == nil {
+			t.Fatal("slot unavailable", user)
+		}
+		defer release()
+	}
+	if slots.acquire("e") != nil {
+		t.Fatal("server limit exceeded")
 	}
 }
