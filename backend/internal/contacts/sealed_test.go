@@ -131,7 +131,13 @@ func checkStaging(t *testing.T, dir string) {
 	if err := s.DiscardPhotos(t.Context(), []string{aborted, "../bad"}); !errors.Is(err, vol.ErrPath) {
 		t.Fatal("accepted invalid reference", err)
 	}
-	if err := s.DiscardPhotos(t.Context(), []string{aborted, ref}); err != nil {
+	if _, err := vol.OpenDocument(filepath.Join(dir, "contact-photos", aborted)).Read(); err != nil {
+		t.Fatal("invalid discard partially applied", err)
+	}
+	if err := s.DiscardPhotos(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DiscardPhotos(t.Context(), []string{aborted, ref, aborted, strings.Repeat("d", 64) + ".enc"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := vol.OpenDocument(filepath.Join(dir, "contact-photos", aborted)).Read(); !errors.Is(err, os.ErrNotExist) {
