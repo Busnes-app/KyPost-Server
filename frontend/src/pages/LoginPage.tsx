@@ -1,3 +1,4 @@
+import { LoginLoader } from "../LoginLoader";
 import { FormEvent, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { credentialFields, deriveCredential } from "../api/auth";
 import { Navigate, useLocation, useNavigate } from "react-router";
@@ -7,7 +8,7 @@ import { CaptchaWidget, type CaptchaProvider } from "../components/CaptchaWidget
 import { ChangePasswordForm } from "../components/ChangePasswordForm";
 import { ThemeSwitcher } from "../components/ThemeSwitcher";
 import { AppMark, LoginIcon } from "./read/icons";
-import { APP_NAME } from "../brand";
+import { APP_NAME, profile } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
 import { KeyringError } from "../ky-ui/keyring.js";
 import { startHostedSignIn } from "../lib/hostedKeyring";
@@ -185,6 +186,7 @@ function SignInEntry(props: LoginPageProps) {
     return <PasswordLogin {...props} />;
   }
   if (config.kind === "loading" || (hosted && !ssoError && !signedOut && !error)) {
+    if (profile !== "ky") return <LoginLoader />;
     return <main className="ky-auth"><div className="ky-auth-theme" /><p className="ky-auth-body" role="status">{hosted ? "Opening single sign-on…" : "Checking sign-in…"}</p><LegalFooter /></main>;
   }
   if (config.kind === "unavailable") {
