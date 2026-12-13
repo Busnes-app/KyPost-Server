@@ -121,7 +121,7 @@ it("imports and exports locally, escaping vCard lines and spreadsheet formulas",
   await createContact({ ...input, notes: "=formula\nEND:VCARD" });
   const rows = await listContacts();
   const card = await exportBook(rows, "vcard");
-  expect(await exportBook(rows, "csv")).toContain("'=formula");
+  expect(await (await exportBook(rows, "csv")).text()).toContain("'=formula");
   expect(await importBook(new File([card], "book.vcf"))).toMatchObject({ imported: 1 });
   expect((await listContacts())[1].notes).toBe(rows[0].notes);
   expect(api.postJSON).not.toHaveBeenCalled();
@@ -165,7 +165,7 @@ it("round-trips hosted vCard labels, groups and extended fields without restorin
     customFields: [{ label: 'Code^"\nLine', value: "blue" }],
   };
   await createContact({ ...fields, groupIDs: [group.id] });
-  const text = await exportBook(await listContacts(), "vcard", await listGroups());
+  const text = await (await exportBook(await listContacts(), "vcard", await listGroups())).text();
   expect(text).toContain("CATEGORIES:Team\\, East");
   expect(text).not.toContain(group.id);
   await deleteGroup(group.id);
@@ -244,7 +244,7 @@ it.each([
   expect(rows[0].photoRef).toMatch(/^[a-f0-9]{64}\.enc$/);
   expect(JSON.stringify(api.postJSON.mock.calls)).not.toContain(encoded);
   api.getJSON.mockResolvedValueOnce({ envelope });
-  expect(await exportBook(rows, "vcard")).toContain("PHOTO:data:image/" + mime + ";base64," + encoded);
+  expect(await (await exportBook(rows, "vcard")).text()).toContain("PHOTO:data:image/" + mime + ";base64," + encoded);
 });
 
 it("reports unsupported photos without fetching remote images or losing the contact", async () => {
@@ -259,4 +259,23 @@ it("reports unsupported photos without fetching remote images or losing the cont
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("reimports an exported book larger than 10 MiB across chunk boundaries", async () => {
+  const notes = "x".repeat(1024 * 1024);
+  const rows = Array.from({ length: 11 }, (_, i) => ({
+    uid: String(i), fn: "Person " + i, notes, createdAt: "", updatedAt: "", rev: 1
+  }));
+  const file = new File([await exportBook(rows, "vcard")], "large.vcf");
+  expect(file.size).toBeGreaterThan(10 * 1024 * 1024);
+  expect(await importBook(file)).toMatchObject({ imported: rows.length, skipped: 0 });
+  expect((await listContacts())[rows.length - 1].notes).toBe(notes);
+});
+
+it("keeps a split end marker and a final card without a newline", async () => {
+  const first = "BEGIN:VCARD\r\nFN:First\r\nNOTE:";
+  const padding = "x".repeat(1024 * 1024 - first.length - 6);
+  const file = new File([first, padding, "\r\nEND:VCARD\r\nBEGIN:VCARD\nFN:Last\nEND:VCARD"], "split.vcf");
+  expect(await importBook(file)).toMatchObject({ imported: 2, skipped: 0 });
+  expect((await listContacts()).map(row => row.fn)).toEqual(["First", "Last"]);
 });

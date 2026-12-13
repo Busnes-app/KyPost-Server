@@ -44,15 +44,22 @@ function property(line: string) {
   }
 }
 
+// A full 200 MiB photo allowance expands to about 267 MiB in base64.
+// Leave room for escaped text and group names from the encrypted snapshot.
+const maxFileBytes = 384 * 1024 * 1024;
+const maxCardBytes = 64 * 1024 * 1024;
+
 export async function exportBook(rows: Contact[], format: "csv" | "vcard", groups: Group[] = []) {
   if (format === "csv") {
     const quote = (v = "") => '"' + (/^\s*[=+@-]|^[\t\r\n]/.test(v) ? "'" : "") + v.replaceAll('"', '""') + '"';
-    return ["Name,Organization,Title,Email(s),Phone(s),Notes,Birthday", ...rows.map(c =>
+    const csv = ["Name,Organization,Title,Email(s),Phone(s),Notes,Birthday", ...rows.map(c =>
       [c.fn, c.org, c.title, c.emails?.map(e => e.value).join("; "), c.phones?.map(p => p.value).join("; "), c.notes, c.birthday]
         .map(quote).join(","))].join("\r\n");
+    return new Blob([csv], { type: "text/csv" });
   }
   const groupNames = new Map(groups.map(g => [g.id, g.name]));
-  const cards: string[] = [];
+  const cards: Blob[] = [];
+  let size = 0;
   for (const c of rows) {
     const names = [c.familyName, c.givenName, c.middleName, c.prefix, c.suffix].map(v => escapeText(v ?? "")).join(";");
     const categories = (c.groupIDs ?? []).map(id => {
@@ -60,7 +67,7 @@ export async function exportBook(rows: Contact[], format: "csv" | "vcard", group
       if (!name) throw new Error("Reload contact groups before exporting.");
       return escapeText(name);
     });
-    cards.push("BEGIN:VCARD", "VERSION:4.0", ...field("FN", c.fn), "N:" + names,
+    const lines = ["BEGIN:VCARD", "VERSION:4.0", ...field("FN", c.fn), "N:" + names,
       ...(c.org || c.department ? ["ORG:" + escapeText(c.org ?? "") + ";" + escapeText(c.department ?? "")] : []),
       ...(categories.length ? ["CATEGORIES:" + categories.join(",")] : []),
       ...field("X-PHONETIC-FIRST-NAME", c.phoneticGivenName), ...field("X-PHONETIC-LAST-NAME", c.phoneticFamilyName),
@@ -76,15 +83,19 @@ export async function exportBook(rows: Contact[], format: "csv" | "vcard", group
       ...(c.websites ?? []).flatMap(w => field("URL" + param("TYPE", w.label), w.value)),
       ...(c.addresses ?? []).map(a => "ADR" + param("TYPE", a.label) + ":;;" + [a.street, a.city, a.region, a.postalCode, a.country].map(v => escapeText(v ?? "")).join(";")),
       ...(c.photoRef ? ["PHOTO:" + await openPhoto(c.photoRef)] : []),
-      ...field("KEY", c.pgpKey), ...field("KEY;X-KY-SLOT=6", c.pgpKeyV6), "END:VCARD");
+      ...field("KEY", c.pgpKey), ...field("KEY;X-KY-SLOT=6", c.pgpKeyV6), "END:VCARD", ""];
+    const card = new Blob([lines.join("\r\n")]);
+    size += card.size;
+    if (card.size > maxCardBytes || size > maxFileBytes) throw new Error("vCard export exceeds the import size limit.");
+    cards.push(card);
   }
-  return cards.join("\r\n") + "\r\n";
+  return new Blob(cards, { type: "text/vcard" });
 }
 
 export async function downloadBook(rows: Contact[], format: "csv" | "vcard", groups: Group[]) {
-  const text = await exportBook(rows, format, groups);
+  const file = await exportBook(rows, format, groups);
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([text], { type: format === "csv" ? "text/csv" : "text/vcard" }));
+  link.href = URL.createObjectURL(file);
   link.download = format === "csv" ? "contacts.csv" : "contacts.vcf";
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
@@ -180,15 +191,42 @@ async function parseCard(text: string) {
   return { input: c, categories, omittedPhotos };
 }
 
+// Split only at complete END lines. Keep UTF-8 and folded lines intact
+// across reads without decoding the entire photo collection into one string.
+async function* readCards(file: File) {
+  const decoder = new TextDecoder();
+  const chunk = 1024 * 1024;
+  let pending = "";
+  for (let offset = 0; offset < file.size; offset += chunk) {
+    const more = offset + chunk < file.size;
+    const bytes = await file.slice(offset, offset + chunk).arrayBuffer();
+    const end = /^END:VCARD\r?\n/gim;
+    // Resume where a partial terminator could have started.
+    end.lastIndex = Math.max(0, pending.length - "END:VCARD\r".length);
+    pending += decoder.decode(bytes, { stream: more }) + (more ? "" : "\n");
+    let start = 0;
+    let match;
+    while ((match = end.exec(pending))) {
+      const card = pending.slice(start, match.index);
+      start = end.lastIndex;
+      if (new Blob([card]).size > maxCardBytes) throw new Error("A single vCard exceeds 64 MiB.");
+      const begin = /^BEGIN:VCARD\r?\n/im.exec(card);
+      if (begin) yield card.slice(begin.index + begin[0].length).replace(/\r?\n[ \t]/g, "");
+    }
+    pending = pending.slice(start);
+    if (pending.length > maxCardBytes) throw new Error("A single vCard exceeds 64 MiB.");
+  }
+}
+
 export async function importBook(file: File) {
-  if (file.size > 10 * 1024 * 1024) throw new Error("Choose a vCard file up to 10 MiB.");
-  const text = (await file.text()).replace(/\r?\n[ \t]/g, "");
+  if (file.size > maxFileBytes) throw new Error("Choose a vCard file up to 384 MiB.");
   return withBook(async (rows, groups) => {
     const byName = new Map(groups.map(g => [g.name, g.id]));
     let imported = 0, skipped = 0, omittedPhotos = 0;
-    for (const match of text.matchAll(/^BEGIN:VCARD\r?\n([\s\S]*?)^END:VCARD\r?$/gim)) {
+    for await (const card of readCards(file)) {
+      if (rows.length >= 10000) throw new Error("The address book holds at most 10,000 contacts.");
       try {
-        const { input, categories, omittedPhotos: omitted } = await parseCard(match[1]);
+        const { input, categories, omittedPhotos: omitted } = await parseCard(card);
         const missing = [...categories].filter(name => !byName.has(name));
         if (groups.length + missing.length > 1000) throw new Error("Too many groups.");
         const v6 = input.pgpKeyV6 ? await publicInfo(input.pgpKeyV6) : undefined;
