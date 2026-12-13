@@ -1,7 +1,7 @@
 import { pgpEngine } from "./pgpEngine";
 import type { Group } from "../api/groups";
 import { IM_SERVICES, type Contact, type ContactInput } from "../api/contacts";
-import { openPhoto, publicInfo, prepareRow, withPhotoBook } from "./contactBook";
+import { openPhoto, publicInfo, prepareRow, withBook, withPhotoBook } from "./contactBook";
 
 const escapeText = (s: string) => s.replace(/([\\,;])/g, "\\$1").replace(/\r\n?|\n/g, "\\n");
 const unescapeText = (s: string) => s.replace(/\\([nN,;\\])/g, (_, c) => /[nN]/.test(c) ? "\n" : c);
@@ -52,10 +52,12 @@ const maxCardBytes = 64 * 1024 * 1024;
 export async function exportBook(rows: Contact[], format: "csv" | "vcard", groups: Group[] = []) {
   if (format === "csv") {
     const quote = (v = "") => '"' + (/^\s*[=+@-]|^[\t\r\n]/.test(v) ? "'" : "") + v.replaceAll('"', '""') + '"';
-    const csv = ["Name,Organization,Title,Email(s),Phone(s),Notes,Birthday", ...rows.map(c =>
+    const csv = [csvHeader, ...rows.map(c =>
       [c.fn, c.org, c.title, c.emails?.map(e => e.value).join("; "), c.phones?.map(p => p.value).join("; "), c.notes, c.birthday]
         .map(quote).join(","))].join("\r\n");
-    return new Blob([csv], { type: "text/csv" });
+    const file = new Blob([csv], { type: "text/csv" });
+    if (file.size > maxCSVBytes) throw new Error("Mail CSV exceeds 32 MiB. Export as vCard instead.");
+    return file;
   }
   const groupNames = new Map(groups.map(g => [g.id, g.name]));
   const cards: Blob[] = [];
@@ -217,7 +219,51 @@ async function* readCards(file: File) {
   }
 }
 
+const maxCSVBytes = 32 * 1024 * 1024;
+const csvHeader = "Name,Organization,Title,Email(s),Phone(s),Notes,Birthday";
+
+// Both the hosted and legacy Mail exporters use seven columns. Quoted
+// fields can contain commas, doubled quotes and literal line breaks.
+function* csvRows(text: string) {
+  const cell = /(?:"((?:[^"]|"")*)"|([^",\r\n]*))(,|\r\n?|\n|$)/y;
+  let row: string[] = [];
+  while (cell.lastIndex < text.length) {
+    const match = cell.exec(text);
+    if (!match || row.length === 7) throw new Error("Invalid Mail CSV row.");
+    const value = match[1] === undefined ? match[2] : match[1].replaceAll('""', '"');
+    row.push(value.replace(/^'(?=\s*[=+@-]|[\t\r\n])/, ""));
+    if (match[3] === "," && cell.lastIndex < text.length) continue;
+    if (match[3] === ",") row.push("");
+    if (row.length !== 1 || row[0] !== "") yield row;
+    row = [];
+  }
+}
+
+async function importCSV(file: File) {
+  if (file.size > maxCSVBytes) throw new Error("Choose a Mail CSV file up to 32 MiB.");
+  const records = csvRows(await file.text());
+  const header = records.next().value;
+  if (!header || header.length !== 7 || header.join(",") !== csvHeader) throw new Error("Choose a CSV exported by Mail.");
+  const values = (field: string) => field.split(";").map(v => v.trim()).filter(Boolean).map(value => ({ value }));
+  return withBook(async rows => {
+    let imported = 0, skipped = 0;
+    for (const fields of records) {
+      if (fields.length !== 7 || !fields[0].trim()) {
+        skipped++;
+        continue;
+      }
+      if (rows.length >= 10000) throw new Error("The address book holds at most 10,000 contacts.");
+      const [fn, org, title, emails, phones, notes, birthday] = fields;
+      rows.push(await prepareRow({ fn, org, title, emails: values(emails), phones: values(phones), notes, birthday }));
+      imported++;
+    }
+    if (!imported) throw new Error("No readable contacts in the CSV file.");
+    return { imported, skipped, omittedPhotos: 0, errorCount: skipped, errors: [] };
+  });
+}
+
 export async function importBook(file: File) {
+  if (/\.csv$/i.test(file.name) || file.type === "text/csv") return importCSV(file);
   if (file.size > maxFileBytes) throw new Error("Choose a vCard file up to 384 MiB.");
   return withPhotoBook(async (rows, groups, stage) => {
     const byName = new Map(groups.map(g => [g.name, g.id]));

@@ -85,17 +85,32 @@ export async function openPhoto(ref: string) {
   return "data:" + photoTypes[data[0]] + ";base64," + encode(data.subarray(1));
 }
 
-async function migrate(rows: Contact[]) {
+export class MissingContactPhoto extends Error {
+  constructor() {
+    super("A saved photo is missing. Open Contacts to retry migration without missing photos.");
+  }
+}
+
+type Stage = (file: Blob, migrationIndex?: number) => Promise<string>;
+
+async function migrate(rows: Contact[], stage: Stage, omitMissing: boolean) {
+  let omitted = 0;
   const staged = new Map<string, string>();
   for (const row of rows) {
     if (row.photoRef && staged.has(row.photoRef)) {
       row.photoRef = staged.get(row.photoRef);
     } else if (row.photoRef) {
       const res = await fetch("/api/contacts/" + encodeURIComponent(row.uid) + "/photo", { redirect: "error", cache: "no-store" });
-      if (!res.ok) throw new Error("Cannot encrypt a contact photo. The original address book was kept.");
-      const ref = await stagePhoto(await res.blob(), staged.size);
-      staged.set(row.photoRef, ref);
-      row.photoRef = ref;
+      if (res.status === 404) {
+        if (!omitMissing) throw new MissingContactPhoto();
+        delete row.photoRef;
+        omitted++;
+      } else {
+        if (!res.ok) throw new Error("Cannot encrypt a contact photo. The original address book was kept.");
+        const ref = await stage(await res.blob(), staged.size);
+        staged.set(row.photoRef, ref);
+        row.photoRef = ref;
+      }
     }
     // The pre-migration server could change any pin. Require a fresh comparison.
     row.pgpKeyVerified = false;
@@ -103,9 +118,41 @@ async function migrate(rows: Contact[]) {
     if (row.pgpKey) row.pgpKeyFingerprint = (await publicInfo(row.pgpKey)).fingerprint;
     if (row.pgpKeyV6) row.pgpKeyV6Fingerprint = (await publicInfo(row.pgpKeyV6)).fingerprint;
   }
+  return omitted;
 }
 
-async function transact<T>(active: Session, operation: (rows: Contact[], groups: Group[]) => T | Promise<T>, write: boolean): Promise<T> {
+type BookOperation<T> = (rows: Contact[], groups: Group[], stage: Stage, omitted: number) => T | Promise<T>;
+
+async function transact<T>(active: Session, operation: BookOperation<T>, write: boolean, omitMissing = false): Promise<T> {
+  const refs: string[] = [];
+  const stage: Stage = async (file, index) => {
+    if (active !== session) throw new Error("Contact session changed.");
+    const ref = await stagePhoto(file, index);
+    refs.push(ref);
+    return ref;
+  };
+  try {
+    return await applyBook(active, operation, write, stage, omitMissing);
+  } catch (error) {
+    // A lost response may hide a successful write. The server always checks
+    // published references before releasing this transaction's uploads.
+    if (refs.length && active === session) {
+      try {
+        await postJSON(path + "/photos/discard", { refs });
+      } catch {
+        // Offline or signed out: the normal orphan sweep remains the fallback.
+      }
+    }
+    throw error;
+  }
+}
+
+export function migrateWithoutMissingPhotos() {
+  if (!session) throw new Error("No hosted keyring.");
+  return transact(session, (_rows, _groups, _stage, omitted) => omitted, false, true);
+}
+
+async function applyBook<T>(active: Session, operation: BookOperation<T>, write: boolean, stage: Stage, omitMissing: boolean): Promise<T> {
   const { scope } = active;
   const record = await active.load();
   if (!record || active !== session) throw new Error("Unlock your address book first.");
@@ -117,16 +164,17 @@ async function transact<T>(active: Session, operation: (rows: Contact[], groups:
   const open = async (book: Book, revision: number) => new TextDecoder("utf-8", { fatal: true }).decode(
     await openEnvelope(record.kek, context(revision), decode(book.envelope)));
   let rows: Contact[], groups: Group[];
+  let omitted = 0;
   if (snap.book === null) {
     rows = snap.legacy ?? [];
     groups = snap.groups ?? [];
-    await migrate(rows);
+    omitted = await migrate(rows, stage, omitMissing);
   } else {
     ({ rows, groups } = JSON.parse(await open(snap.book, snap.revision)));
   }
   if (!Array.isArray(rows) || !Array.isArray(groups)) throw new Error("Invalid encrypted contacts.");
   if (active !== session) throw new Error("Contact session changed.");
-  const result = await operation(rows, groups);
+  const result = await operation(rows, groups, stage, omitted);
   if (write || (snap.book === null && (rows.length || groups.length))) {
     if (rows.length > 10000) throw new Error("The address book holds at most 10,000 contacts.");
     const plaintext = JSON.stringify({ rows, groups });
@@ -163,30 +211,9 @@ export function withBook<T>(operation: (rows: Contact[], groups: Group[]) => T |
   });
 }
 
-// A failed write can also mean the server committed but the response
-// was lost. The server checks live references before discarding anything.
-export async function withPhotoBook<T>(operation: (
-  rows: Contact[], groups: Group[], stage: (file: Blob) => Promise<string>
-) => Promise<T>): Promise<T> {
-  const active = session;
-  const refs: string[] = [];
-  try {
-    return await withBook((rows, groups) => operation(rows, groups, async file => {
-      if (active !== session) throw new Error("Contact session changed.");
-      const ref = await stagePhoto(file);
-      refs.push(ref);
-      return ref;
-    }));
-  } catch (error) {
-    if (refs.length && active === session) {
-      try {
-        await postJSON(path + "/photos/discard", { refs });
-      } catch {
-        // Offline or signed out: the normal orphan sweep remains the fallback.
-      }
-    }
-    throw error;
-  }
+export function withPhotoBook<T>(operation: BookOperation<T>): Promise<T> {
+  if (!session) throw new Error("No hosted keyring.");
+  return transact(session, operation, true);
 }
 
 export function findRow(rows: Contact[], uid: string) {

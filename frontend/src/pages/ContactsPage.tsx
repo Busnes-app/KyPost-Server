@@ -1,4 +1,4 @@
-import { privateContacts } from "../lib/contactBook";
+import { migrateWithoutMissingPhotos, MissingContactPhoto, privateContacts } from "../lib/contactBook";
 import { downloadBook } from "../lib/contactFiles";
 import { FormEvent, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
 import { toErrorMessage } from "../api/client";
@@ -61,6 +61,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
   const [pgpLookupBusy, setPgpLookupBusy] = useState(false);
   const [photoUploading, setPhotoUploading] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [missingPhoto, setMissingPhoto] = useState(false);
   const [status, setStatus] = useState("");
   const [busyId, setBusyId] = useState("");
   const [deduping, setDeduping] = useState(false);
@@ -133,8 +134,25 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
   async function refresh() {
     try {
       await loadContacts();
+      setMissingPhoto(false);
     } catch (error: unknown) {
+      setMissingPhoto(error instanceof MissingContactPhoto);
       setStatus(`Failed to load contacts: ${toErrorMessage(error, "unknown error")}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function retryMigration() {
+    setLoading(true);
+    try {
+      const omitted = await migrateWithoutMissingPhotos();
+      setMissingPhoto(false);
+      await loadContacts();
+      setGroups(await listGroups());
+      setStatus(`Contacts encrypted. Skipped ${omitted} missing photo${omitted === 1 ? "" : "s"}.`);
+    } catch (error) {
+      setStatus(toErrorMessage(error, "Could not complete migration."));
     } finally {
       setLoading(false);
     }
@@ -558,6 +576,10 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
                 Export CSV
               </a>
               </>}
+            </>
+          ) : null}
+          {!loading && !missingPhoto ? (
+            <>
               <button
                 type="button"
                 className="contacts-action"
@@ -569,7 +591,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
               <input
                 ref={importFileInputRef}
                 type="file"
-                accept=".vcf"
+                accept={privateContacts() ? ".vcf,.csv" : ".vcf"}
                 onChange={() => void handleImportFile()}
                 style={{ display: "none" }}
               />
@@ -710,6 +732,11 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       </div>
 
       {status ? <p className={statusTone}>{status}</p> : null}
+      {missingPhoto ? (
+        <button type="button" disabled={loading} onClick={() => void retryMigration()}>
+          Encrypt contacts without missing photos
+        </button>
+      ) : null}
 
       <dialog
         ref={contactFormDialogRef}

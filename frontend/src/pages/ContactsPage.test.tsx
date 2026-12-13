@@ -29,6 +29,19 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
 describe("ContactsPage", () => {
+  it("offers explicit recovery for a missing photo and CSV import on an empty hosted book", async () => {
+    vi.spyOn(book, "privateContacts").mockReturnValue(true);
+    vi.spyOn(groups, "listGroups").mockResolvedValue([]);
+    vi.spyOn(contacts, "listContacts").mockRejectedValueOnce(new book.MissingContactPhoto()).mockResolvedValue([]);
+    const retry = vi.spyOn(book, "migrateWithoutMissingPhotos").mockResolvedValue(1);
+    const { container } = render(<ContactsPage />);
+    const button = await screen.findByRole("button", { name: "Encrypt contacts without missing photos" });
+    expect(retry).not.toHaveBeenCalled();
+    await userEvent.click(button);
+    expect(await screen.findByText("Contacts encrypted. Skipped 1 missing photo.")).toBeTruthy();
+    expect(container.querySelector('input[type="file"][accept=".vcf,.csv"]')).toBeTruthy();
+  });
+
   it("offers both stored keys for confirmation on a hosted self card", async () => {
     vi.spyOn(book, "privateContacts").mockReturnValue(true);
     vi.spyOn(groups, "listGroups").mockResolvedValue([]);

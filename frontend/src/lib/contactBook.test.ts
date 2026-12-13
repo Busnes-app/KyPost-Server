@@ -5,7 +5,7 @@ import { createGroup, deleteGroup, listGroups } from "../api/groups";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { getPGPMessagePayload, checkPGPRecipients, resolveRecipientKeys } from "../api/pgp";
 import { exportBook, importBook } from "./contactFiles";
-import { setContactSession, openPhoto, localSigners, withBook } from "./contactBook";
+import { setContactSession, openPhoto, localSigners, withBook, migrateWithoutMissingPhotos } from "./contactBook";
 import { wasmEngine } from "./pgpEngineWasm";
 import type { CachedKek } from "../ky-ui/keyring.js";
 
@@ -334,4 +334,32 @@ it("discards the import's staged photos when publication fails", async () => {
   api.putJSON.mockRejectedValueOnce(new Error("conflict"));
   await expect(importBook(new File([card], "failed.vcf"))).rejects.toThrow("conflict");
   expect(api.postJSON).toHaveBeenLastCalledWith("/api/contact-book/photos/discard", { refs: [ref] });
+});
+
+it("reimports Mail CSV including multiline notes, quotes and international numbers", async () => {
+  const row = await createContact({ ...input, fn: 'Dana, "D"', notes: "one\ntwo",
+    phones: [{ value: "+12025550123" }, { value: "555" }] });
+  const csv = await exportBook([row], "csv");
+  await deleteContact(row.uid);
+  expect(await importBook(new File([csv], "contacts.csv"))).toMatchObject({ imported: 1 });
+  expect((await listContacts())[0]).toMatchObject({ fn: row.fn, notes: row.notes, phones: row.phones, emails: row.emails });
+});
+
+it("requires explicit consent to omit missing legacy photos and never skips server errors", async () => {
+  snapshot.legacy = [{ ...input, uid: "old", photoRef: "lost.png", createdAt: "", updatedAt: "", rev: 1 }];
+  const read = vi.fn(async () => new Response(null, { status: 404 }));
+  vi.stubGlobal("fetch", read);
+  try {
+    await expect(listContacts()).rejects.toThrow(/missing/i);
+    expect(api.putJSON).not.toHaveBeenCalled();
+    read.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(migrateWithoutMissingPhotos()).rejects.toThrow();
+    expect(api.putJSON).not.toHaveBeenCalled();
+    expect(await migrateWithoutMissingPhotos()).toBe(1);
+    const [saved] = await listContacts();
+    expect(saved).toMatchObject(input);
+    expect(saved.photoRef).toBeUndefined();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
