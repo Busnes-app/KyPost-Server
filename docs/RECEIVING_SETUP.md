@@ -712,8 +712,8 @@ the primary mailbox listener and the optional `--feedback` listener in one proxy
 admission gate, with Maddy's concurrency and rate limits partitioned across the
 two listeners so their sum stays within the single qualified host budget: feedback
 gets a quarter of the sessions and a tenth of the transactions, mailbox the rest — 48/6
-sessions and 5,400/540 tx/min against 16/2 and 600/60 on `16gib`, 21/3 and 2,340/234
-against 6/1 and 225/22 on `8gib`, where the mailbox listener holds 18/3 and 2,025/203). The
+sessions and 5,400/540 tx/min against 16/2 and 600/60 on `16gib`, and 18/3 and 2,025/203
+against 6/1 and 225/22 on `8gib`). The
 profile's limits are exact: an explicit global or per-peer sessions or transactions per
 minute **below or above** the profile's is refused at startup and profile generation,
 because the container limit holds only that many sessions. A
