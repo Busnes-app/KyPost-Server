@@ -187,6 +187,43 @@ it("imports binary OpenPGP certificates from vCard KEY data URIs without grantin
   expect(row.pgpKeyVerified).toBe(false);
 });
 
+it("keeps a migrated v6-only certificate but requires reconfirmation after an email edit", async () => {
+  const v6 = await wasmEngine.generate([{ name: input.fn, email: input.emails[0].value }], "v6");
+  snapshot.legacy = [{ ...input, uid: "old", createdAt: "", updatedAt: "", rev: 1, pgpKeyV6: v6.armoredPublicKey }];
+  const [row] = await listContacts();
+  const confirm = { ssoSession: true, accountPassword: "" };
+  await confirmContactPGPKey(row.uid, row.pgpKeyV6Fingerprint!, confirm);
+  const email = "corrected@example.test";
+  await updateContact(row.uid, { ...input, emails: [{ value: email }], pgpKey: undefined });
+  const [edited] = await listContacts();
+  expect(edited.pgpKeyV6).toBe(v6.armoredPublicKey);
+  expect(edited.pgpKeyV6Fingerprint).toBe(row.pgpKeyV6Fingerprint);
+  expect(edited.pgpKeyV6Verified).toBe(false);
+  await expect(resolveRecipientKeys([email])).rejects.toThrow(/confirm/);
+  await confirmContactPGPKey(row.uid, edited.pgpKeyV6Fingerprint!, confirm);
+  expect((await resolveRecipientKeys([email])).results[0].publicKey).toBe(v6.armoredPublicKey);
+});
+
+it("retains both keys on address edits and retires the secondary when the primary is replaced", async () => {
+  const ids = [{ name: input.fn, email: input.emails[0].value }];
+  const v4 = await wasmEngine.generate(ids, "v4");
+  const v6 = await wasmEngine.generate(ids, "v6");
+  snapshot.legacy = [{ ...input, uid: "dual", createdAt: "", updatedAt: "", rev: 1,
+    pgpKey: v4.armoredPublicKey + "\n", pgpKeyV6: v6.armoredPublicKey }];
+  const [row] = await listContacts();
+  const confirm = { ssoSession: true, accountPassword: "" };
+  await confirmContactPGPKey(row.uid, row.pgpKeyFingerprint!, confirm);
+  await confirmContactPGPKey(row.uid, row.pgpKeyV6Fingerprint!, confirm);
+  const edit = { ...input, emails: [{ value: "new@example.test" }], pgpKey: v4.armoredPublicKey.trim() };
+  const edited = await updateContact(row.uid, edit);
+  expect(edited).toMatchObject({ pgpKeyFingerprint: row.pgpKeyFingerprint, pgpKeyVerified: false,
+    pgpKeyV6: v6.armoredPublicKey, pgpKeyV6Fingerprint: row.pgpKeyV6Fingerprint, pgpKeyV6Verified: false });
+  const replacement = await wasmEngine.generate(ids, "v4");
+  const changed = await updateContact(row.uid, { ...edit, pgpKey: replacement.armoredPublicKey });
+  expect(changed.pgpKeyV6).toBeUndefined();
+  expect(changed.pgpKeyV6Fingerprint).toBeUndefined();
+});
+
 it("selects confirmed v6 or v4 according to signing material, including a v6-only contact", async () => {
   const email = input.emails[0].value;
   const ids = [{ name: input.fn, email }];

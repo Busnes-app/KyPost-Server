@@ -174,13 +174,17 @@ export async function saveRow(rows: Contact[], input: ContactInput, uid?: string
   const old = uid ? findRow(rows, uid) : undefined;
   const row: Contact = { ...old, ...input, uid: old?.uid ?? crypto.randomUUID(), createdAt: old?.createdAt ?? now,
     updatedAt: now, rev: (old?.rev ?? 0) + 1, photoRef: old?.photoRef, discoveryCreated: false };
-  if (row.pgpKey !== old?.pgpKey || JSON.stringify(row.emails) !== JSON.stringify(old?.emails)) {
-    row.pgpKeyFingerprint = row.pgpKey ? (await publicInfo(row.pgpKey)).fingerprint : undefined;
+  // The edit form trims armor. Whitespace alone does not replace a certificate.
+  const primaryChanged = (row.pgpKey ?? "").trim() !== (old?.pgpKey ?? "").trim();
+  if (primaryChanged || JSON.stringify(row.emails) !== JSON.stringify(old?.emails)) {
     row.pgpKeyVerified = false;
     row.pgpKeyV6Verified = false;
+    row.discoverySuppressed = false;
+  }
+  if (primaryChanged) {
+    row.pgpKeyFingerprint = row.pgpKey ? (await publicInfo(row.pgpKey)).fingerprint : undefined;
     row.pgpKeyV6 = undefined;
     row.pgpKeyV6Fingerprint = undefined;
-    row.discoverySuppressed = false;
     row.pgpKeySource = row.pgpKey ? "manual" : undefined;
   }
   if (old) rows[rows.indexOf(old)] = row;
