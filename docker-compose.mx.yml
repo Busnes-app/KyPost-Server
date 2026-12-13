@@ -24,6 +24,8 @@ services:
       KY_CELLS: ${KY_CELLS:?Set KY_CELLS, the KyIdentity home regions this deployment serves}
       KYPOST_NATIVE_RECEIVER: "true"
       KYPOST_RECEIVING_REMOTE: /kypost/mx/remote.json
+      # A hosted MX refuses to start without a profile. 16gib is this file's 14g limit; the 8 GiB overlay replaces both.
+      KYPOST_RECEIVING_PROFILE: 16gib
       KYPOST_RECEIVING_HOSTNAME: ${KYPOST_RECEIVING_HOSTNAME:?set this MX host's certificate hostname}
       CONFIG_DIR: /kypost/config
       STATE_DIR: /kypost/state
@@ -60,6 +62,8 @@ services:
     pids_limit: 1024
     # Allow room for concurrent near-limit messages, not only small-message throughput.
     # Sizing evidence and limits: docs/RECEIVING_SETUP.md, "Hosted MX sizing".
+    # The 16gib profile. An 8 GiB host adds docker-compose.mx-8gib.yml, which sets the
+    # profile and this limit together; neither is separately configurable.
     mem_limit: 14g
     memswap_limit: 14g
     restart: unless-stopped

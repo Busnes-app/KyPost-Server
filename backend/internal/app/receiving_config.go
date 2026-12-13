@@ -106,30 +106,63 @@ func (r *receivingRuntime) writeConfig(ctx context.Context, executable, address,
 	return writeReceivingConfig(ctx, executable, r.stateDir, address, host, certPath, keyPath, spamArgs, "", "", false, r.receivingConfig, output)
 }
 
-// hostedMX is the hosted MX host's default for each limit the operator leaves unset (KyPost
-// H7): one MX host answers for every org in its cells, so the home server's 4 sessions and
-// 30 messages a minute would let a few slow senders defer mail for all of them. Per-org
-// fairness is at bind (ingress, an org's share of the buffer).
-var hostedMX = map[string]int{
-	config.ReceivingConcurrency.Key:     64,
-	config.ReceivingIPConcurrency.Key:   8,
-	config.ReceivingRatePerMinute.Key:   6000,
-	config.ReceivingIPRatePerMinute.Key: 600,
+// mxProfileEnv picks the hosted MX host's qualified profile by container memory. A hosted MX
+// refuses to render without it: a missing value must never fall back to 64 sessions in a 6 GiB container.
+const mxProfileEnv = "KYPOST_RECEIVING_PROFILE"
+
+// hostedMX maps each profile to its default for each limit (KyPost H7): one MX host answers
+// for every org in its cells, so the home server's 4 sessions and 30 messages a minute would
+// let a few slow senders defer mail for all of them. Per-org fairness is at bind (ingress, an
+// org's share of the buffer). A profile's values are also its ceiling: the profile's memory
+// limit holds only that many sessions. 8gib scales 16gib to the smaller host;
+// sizing is in docs/RECEIVING_SETUP.md, "Hosted MX sizing".
+var hostedMX = map[string]map[string]int{
+	"16gib": {
+		config.ReceivingConcurrency.Key:     64,
+		config.ReceivingIPConcurrency.Key:   8,
+		config.ReceivingRatePerMinute.Key:   6000,
+		config.ReceivingIPRatePerMinute.Key: 600,
+	},
+	"8gib": {
+		config.ReceivingConcurrency.Key:     24,
+		config.ReceivingIPConcurrency.Key:   4,
+		config.ReceivingRatePerMinute.Key:   2250,
+		config.ReceivingIPRatePerMinute.Key: 225,
+	},
+}
+
+func mxProfile() (string, error) {
+	switch p := strings.TrimSpace(os.Getenv(mxProfileEnv)); p {
+	case "16gib", "8gib":
+		return p, nil
+	default:
+		return "", fmt.Errorf("%s must be set to 16gib or 8gib on a hosted MX", mxProfileEnv)
+	}
 }
 
 func mxLimit(e config.IntEnv, hosted bool) (int, error) {
 	if !hosted {
 		return e.Get()
 	}
-	minHosted := hostedMX[e.Key]
+	profile, err := mxProfile()
+	if err != nil {
+		return 0, err
+	}
+	want := hostedMX[profile][e.Key]
 	if strings.TrimSpace(os.Getenv(e.Key)) == "" {
-		return minHosted, nil
+		return want, nil
 	}
 	v, err := e.Get()
-	if err == nil && v < minHosted {
-		err = fmt.Errorf("%s must be at least %d on a hosted MX", e.Key, minHosted)
+	if err != nil {
+		return v, err
 	}
-	return v, err
+	if v < want {
+		return v, fmt.Errorf("%s must be at least %d on a hosted MX with the %s profile", e.Key, want, profile)
+	}
+	if v > want {
+		return v, fmt.Errorf("%s must be at most %d on a hosted MX with the %s profile", e.Key, want, profile)
+	}
+	return v, nil
 }
 
 func mxConcurrency(hosted bool) (int, int, error) {
@@ -144,20 +177,25 @@ func mxConcurrency(hosted bool) (int, int, error) {
 	return global, peer, err
 }
 
+func mxLimits(hosted bool) (concurrency, ipConcurrency, rate, ipRate int, err error) {
+	concurrency, ipConcurrency, err = mxConcurrency(hosted)
+	if err != nil {
+		return
+	}
+	rate, err = mxLimit(config.ReceivingRatePerMinute, hosted)
+	if err != nil {
+		return
+	}
+	ipRate, err = mxLimit(config.ReceivingIPRatePerMinute, hosted)
+	return
+}
+
 // writeReceivingConfig checks the local settings and TLS files, then renders the profile
 // around destinations' domains.
 func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, routed bool, loadConfig func(context.Context) (receivingConfigReply, error), output io.Writer) error {
 	// The hosted profile (an MX host, bindCodes set) serves every org in its cells.
 	hosted := bindCodes != ""
-	concurrency, ipConcurrency, err := mxConcurrency(hosted)
-	if err != nil {
-		return err
-	}
-	rate, err := mxLimit(config.ReceivingRatePerMinute, hosted)
-	if err != nil {
-		return err
-	}
-	ipRate, err := mxLimit(config.ReceivingIPRatePerMinute, hosted)
+	concurrency, ipConcurrency, rate, ipRate, err := mxLimits(hosted)
 	if err != nil {
 		return err
 	}

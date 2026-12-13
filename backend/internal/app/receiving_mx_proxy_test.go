@@ -58,6 +58,7 @@ func TestHostedMXWire(t *testing.T) {
 	if err := os.WriteFile(check, []byte("#!/bin/sh\ncase \"$2\" in\n  bind) [ \"$6\" = 127.0.0.2 ];;\n  accept) exec dd of=/dev/null status=none;;\nesac\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv(mxProfileEnv, "16gib")
 	var profile bytes.Buffer
 	if err := writeReceivingConfig(context.Background(), check, root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, "", hostedBindCodes, hostedAcceptCodes, false, func(context.Context) (receivingConfigReply, error) {
 		return receivingConfigReply{Destinations: []string{"example.test"}}, nil
