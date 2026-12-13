@@ -363,3 +363,17 @@ it("requires explicit consent to omit missing legacy photos and never skips serv
     vi.unstubAllGlobals();
   }
 });
+
+it("round-trips literal apostrophes and spreadsheet prefixes in hosted CSV", async () => {
+  const notes = ["'=example", "''=example", "' +123", "'@name", "'-1", "'\ttext", "'plain", "''plain", "=example", "  +123", "\ttext"];
+  const rows = notes.map((note, i) => ({
+    uid: String(i), fn: "Person " + i, notes: note, createdAt: "", updatedAt: "", rev: 1
+  }));
+  const csv = await exportBook(rows, "csv");
+  const text = await csv.text();
+  expect(text).toContain("\"'=example\"");
+  expect(text).toContain("\"''=example\"");
+  expect(text).not.toContain("\"=example\"");
+  expect(await importBook(new File([csv], "contacts.csv"))).toMatchObject({ imported: notes.length });
+  expect((await listContacts()).map(row => row.notes)).toEqual(notes);
+});

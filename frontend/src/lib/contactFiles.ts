@@ -49,9 +49,13 @@ function property(line: string) {
 const maxFileBytes = 384 * 1024 * 1024;
 const maxCardBytes = 64 * 1024 * 1024;
 
+// Prefix the whole run of literal apostrophes before a spreadsheet trigger.
+// The importer removes exactly the one added by the exporter.
+const csvNeedsPrefix = /^'*(?:\s*[=+@-]|[\t\r\n])/;
+
 export async function exportBook(rows: Contact[], format: "csv" | "vcard", groups: Group[] = []) {
   if (format === "csv") {
-    const quote = (v = "") => '"' + (/^\s*[=+@-]|^[\t\r\n]/.test(v) ? "'" : "") + v.replaceAll('"', '""') + '"';
+    const quote = (v = "") => '"' + (csvNeedsPrefix.test(v) ? "'" : "") + v.replaceAll('"', '""') + '"';
     const csv = [csvHeader, ...rows.map(c =>
       [c.fn, c.org, c.title, c.emails?.map(e => e.value).join("; "), c.phones?.map(p => p.value).join("; "), c.notes, c.birthday]
         .map(quote).join(","))].join("\r\n");
@@ -231,7 +235,7 @@ function* csvRows(text: string) {
     const match = cell.exec(text);
     if (!match || row.length === 7) throw new Error("Invalid Mail CSV row.");
     const value = match[1] === undefined ? match[2] : match[1].replaceAll('""', '"');
-    row.push(value.replace(/^'(?=\s*[=+@-]|[\t\r\n])/, ""));
+    row.push(value.startsWith("'") && csvNeedsPrefix.test(value) ? value.slice(1) : value);
     if (match[3] === "," && cell.lastIndex < text.length) continue;
     if (match[3] === ",") row.push("");
     if (row.length !== 1 || row[0] !== "") yield row;
