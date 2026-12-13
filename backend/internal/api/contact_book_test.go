@@ -46,6 +46,11 @@ func TestHostedContactBook(t *testing.T) {
 		srv.routes().ServeHTTP(w, req)
 		return w
 	}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		if w := call(method, "/api/contacts/sync", nil); w.Code != http.StatusNotFound {
+			t.Fatalf("hosted %s /api/contacts/sync = %d, want 404", method, w.Code)
+		}
+	}
 	store, err := contacts.New(srv.userStateDir(u.ID))
 	if err != nil {
 		t.Fatal(err)
