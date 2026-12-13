@@ -21,7 +21,7 @@ version.
 
 ### Added
 
-- Hosted MX: `KYPOST_RECEIVING_PROFILE=8gib` selects a second qualified profile for an 8 GiB host (Compose: add `docker-compose.mx-8gib.yml`, which pairs it with the 6 GiB no-swap container limit; 28 sessions, 4 per peer, 2,600 messages a minute, 260 per peer); explicit limits below the chosen profile are refused. The default stays the 16 GiB profile. Memory at 28 near-limit messages is [unproven](docs/RECEIVING_SETUP.md#hosted-mx-sizing).
+- Hosted MX: `KYPOST_RECEIVING_PROFILE=8gib` selects a second qualified profile for an 8 GiB host (Compose: add `docker-compose.mx-8gib.yml`, which pairs it with the 6 GiB no-swap container limit; 24 sessions, 4 per peer, 2,250 messages a minute, 225 per peer); with the variable set, a session or transaction limit below or above the profile is refused at startup, and an unknown profile refuses it too. The default stays the 16 GiB profile. The `8gib` profile is [unproven](docs/RECEIVING_SETUP.md#hosted-mx-sizing) until a real-path run under a 6 GiB cgroup.
 - Mark as Spam and Not Spam for signed native mail, personal Junk senders in Settings and a separate report grant for shared mailboxes. Batch actions and historical mail support folder moves only. Shared members who lose the report grant can still withdraw their own report from Junk. Unavailable mailboxes and permanent peer rejections no longer block unrelated reports.
 - Hosted cells attribute internal complaints to the original direct delivery. Before enabling a second cell, [provision the dedicated peer listener, pins and encryption keys](docs/RECEIVING_SETUP.md#cell-complaints). Database changes are additive. Keep all replicas on the same version while enabling the new routes.
 

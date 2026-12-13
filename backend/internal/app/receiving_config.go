@@ -109,11 +109,12 @@ func (r *receivingRuntime) writeConfig(ctx context.Context, executable, address,
 // mxProfileEnv picks the hosted MX host's qualified profile by container memory; unset is 16gib.
 const mxProfileEnv = "KYPOST_RECEIVING_PROFILE"
 
-// hostedMX maps each profile to its default and floor for each limit (KyPost H7): one MX
-// host answers for every org in its cells, so the home server's 4 sessions and 30 messages
-// a minute would let a few slow senders defer mail for all of them. Per-org fairness is at
-// bind (ingress, an org's share of the buffer). 8gib scales 16gib to the smaller host; sizing
-// is in docs/RECEIVING_SETUP.md, "Hosted MX sizing".
+// hostedMX maps each profile to its default for each limit (KyPost H7): one MX host answers
+// for every org in its cells, so the home server's 4 sessions and 30 messages a minute would
+// let a few slow senders defer mail for all of them. Per-org fairness is at bind (ingress, an
+// org's share of the buffer). Under an explicit profile its values are also the ceiling: the
+// profile's memory limit holds only that many sessions. 8gib scales 16gib to the smaller host;
+// sizing is in docs/RECEIVING_SETUP.md, "Hosted MX sizing".
 var hostedMX = map[string]map[string]int{
 	"16gib": {
 		config.ReceivingConcurrency.Key:     64,
@@ -122,10 +123,10 @@ var hostedMX = map[string]map[string]int{
 		config.ReceivingIPRatePerMinute.Key: 600,
 	},
 	"8gib": {
-		config.ReceivingConcurrency.Key:     28,
+		config.ReceivingConcurrency.Key:     24,
 		config.ReceivingIPConcurrency.Key:   4,
-		config.ReceivingRatePerMinute.Key:   2600,
-		config.ReceivingIPRatePerMinute.Key: 260,
+		config.ReceivingRatePerMinute.Key:   2250,
+		config.ReceivingIPRatePerMinute.Key: 225,
 	},
 }
 
@@ -148,15 +149,22 @@ func mxLimit(e config.IntEnv, hosted bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	minHosted := hostedMX[profile][e.Key]
+	want := hostedMX[profile][e.Key]
 	if strings.TrimSpace(os.Getenv(e.Key)) == "" {
-		return minHosted, nil
+		return want, nil
 	}
 	v, err := e.Get()
-	if err == nil && v < minHosted {
-		err = fmt.Errorf("%s must be at least %d on a hosted MX with the %s profile", e.Key, minHosted, profile)
+	if err != nil {
+		return v, err
 	}
-	return v, err
+	if v < want {
+		return v, fmt.Errorf("%s must be at least %d on a hosted MX with the %s profile", e.Key, want, profile)
+	}
+	// An explicit profile is qualified for its own limits only; unset keeps the older floor-only rule.
+	if v > want && strings.TrimSpace(os.Getenv(mxProfileEnv)) != "" {
+		return v, fmt.Errorf("%s must be at most %d on a hosted MX with the %s profile", e.Key, want, profile)
+	}
+	return v, nil
 }
 
 func mxConcurrency(hosted bool) (int, int, error) {

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,43 +18,57 @@ var mxLimitEnvs = []config.IntEnv{config.ReceivingConcurrency, config.ReceivingI
 
 func TestHostedMXProfileLimits(t *testing.T) {
 	for _, tc := range []struct {
-		profile string
-		want    [4]int
+		profile  string
+		want     [4]int
+		explicit bool // an explicit profile's limits are maximums as well as floors
 	}{
-		{"", [4]int{64, 8, 6000, 600}}, // the default stays the 16 GiB profile
-		{"16gib", [4]int{64, 8, 6000, 600}},
-		{"8gib", [4]int{28, 4, 2600, 260}},
+		{"", [4]int{64, 8, 6000, 600}, false}, // unset is the 16 GiB profile, floor only
+		{"16gib", [4]int{64, 8, 6000, 600}, true},
+		{"8gib", [4]int{24, 4, 2250, 225}, true},
 	} {
 		t.Setenv(mxProfileEnv, tc.profile)
 		for i, e := range mxLimitEnvs {
-			t.Setenv(e.Key, "")
+			for _, other := range mxLimitEnvs {
+				t.Setenv(other.Key, "")
+			}
 			if got, err := mxLimit(e, true); err != nil || got != tc.want[i] {
 				t.Errorf("profile %q %s default = %d, %v; want %d", tc.profile, e.Key, got, err, tc.want[i])
 			}
-			// The chosen profile's value is the floor: it passes, one below is refused.
 			t.Setenv(e.Key, strconv.Itoa(tc.want[i]))
 			if _, err := mxLimit(e, true); err != nil {
 				t.Errorf("profile %q refused its own %s: %v", tc.profile, e.Key, err)
 			}
-			if tc.want[i] > 1 {
-				t.Setenv(e.Key, strconv.Itoa(tc.want[i]-1))
-				if _, err := mxLimit(e, true); err == nil || !strings.Contains(err.Error(), e.Key) {
-					t.Errorf("profile %q accepted %s below its floor: %v", tc.profile, e.Key, err)
-				}
+			t.Setenv(e.Key, strconv.Itoa(tc.want[i]-1))
+			if _, err := mxLimit(e, true); err == nil || !strings.Contains(err.Error(), "at least") {
+				t.Errorf("profile %q accepted %s below its floor: %v", tc.profile, e.Key, err)
+			}
+			t.Setenv(e.Key, strconv.Itoa(tc.want[i]+1))
+			// A value past the setting's own range (64 sessions) is refused whatever the profile.
+			_, err := mxLimit(e, true)
+			inRange := tc.want[i]+1 <= e.Max
+			if tc.explicit && (err == nil || inRange && !strings.Contains(err.Error(), "at most")) {
+				t.Errorf("profile %q accepted %s above its maximum: %v", tc.profile, e.Key, err)
+			}
+			if !tc.explicit && (err != nil) == inRange {
+				t.Errorf("unset profile, %s above the floor: err %v, in range %v", e.Key, err, inRange)
 			}
 			t.Setenv(e.Key, "")
 		}
 	}
 }
 
+// The mutation this guards: 64 sessions under the 6 GiB limit, reached through the real entry points.
 func TestHostedMXProfileRefusals(t *testing.T) {
-	// The 16 GiB defaults are below nothing; the 8 GiB ones are below the 16 GiB floor.
 	t.Setenv(mxProfileEnv, "8gib")
-	t.Setenv(config.ReceivingConcurrency.Key, "32")
-	if g, _, err := mxConcurrency(true); err != nil || g != 32 {
-		t.Fatalf("8gib refused a limit above its floor: %d %v", g, err)
+	for _, e := range mxLimitEnvs {
+		t.Setenv(e.Key, "")
+	}
+	t.Setenv(config.ReceivingConcurrency.Key, "64")
+	if _, _, err := mxConcurrency(true); err == nil || !strings.Contains(err.Error(), config.ReceivingConcurrency.Key) {
+		t.Fatalf("8gib accepted 64 sessions: %v", err)
 	}
 	t.Setenv(mxProfileEnv, "16gib")
+	t.Setenv(config.ReceivingConcurrency.Key, "32")
 	if _, _, err := mxConcurrency(true); err == nil {
 		t.Fatal("16gib accepted 32 sessions")
 	}
@@ -65,10 +80,10 @@ func TestHostedMXProfileRefusals(t *testing.T) {
 		}
 	}
 	// A peer still gets at most half the sessions, in either profile.
-	t.Setenv(mxProfileEnv, "8gib")
-	t.Setenv(config.ReceivingIPConcurrency.Key, "15")
+	t.Setenv(mxProfileEnv, "")
+	t.Setenv(config.ReceivingIPConcurrency.Key, "33")
 	if _, _, err := mxConcurrency(true); err == nil {
-		t.Fatal("a peer could take more than half of the 8gib sessions")
+		t.Fatal("a peer could take more than half of the 16gib sessions")
 	}
 }
 
@@ -82,11 +97,8 @@ func TestMXProfileIgnoredOutsideHosted(t *testing.T) {
 	}
 }
 
-func TestHostedMXProfile8GiBPartition(t *testing.T) {
-	t.Setenv(mxProfileEnv, "8gib")
-	for _, e := range mxLimitEnvs {
-		t.Setenv(e.Key, "")
-	}
+func renderHostedMX(t *testing.T) (string, error) {
+	t.Helper()
 	root := t.TempDir()
 	if err := os.Chmod(root, 0o700); err != nil {
 		t.Fatal(err)
@@ -96,23 +108,80 @@ func TestHostedMXProfile8GiBPartition(t *testing.T) {
 		return receivingConfigReply{Destinations: []string{"example.test"}, FeedbackDomain: testFeedbackDomain}, nil
 	}
 	var out bytes.Buffer
-	if err := writeReceivingConfig(context.Background(), "/usr/local/bin/kypost-server", root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, true, load, &out); err != nil {
-		t.Fatal(err)
+	err := writeReceivingConfig(context.Background(), "/usr/local/bin/kypost-server", root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, true, load, &out)
+	return out.String(), err
+}
+
+// listenerLimits is the four limits of the mailbox and feedback listeners in a rendered profile.
+func listenerLimits(t *testing.T, cfg string) (mailbox, feedback [4]int) {
+	t.Helper()
+	re := regexp.MustCompile(`all concurrency (\d+)\s+ip concurrency (\d+)\s+all rate (\d+) 1m\s+ip rate (\d+) 1m`)
+	matches := re.FindAllStringSubmatch(cfg, -1)
+	if len(matches) != 2 {
+		t.Fatalf("want 2 limit blocks, got %d:\n%s", len(matches), cfg)
 	}
-	cfg := out.String()
-	fb := strings.Index(cfg, `smtp "unix://`+mxFeedbackSocket(root)+`" {`)
-	if fb < 0 {
-		t.Fatalf("no feedback listener:\n%s", cfg)
-	}
-	// Mailbox + feedback stay within the profile: 21+7 sessions, 3+1 per peer, 2340+260 and 234+26 a minute.
-	for _, want := range []string{"all concurrency 21", "ip concurrency 3", "all rate 2340 1m", "ip rate 234 1m"} {
-		if !strings.Contains(cfg[:fb], want) {
-			t.Errorf("mailbox listener lacks %q:\n%s", want, cfg[:fb])
+	for i, m := range matches {
+		for j := range 4 {
+			n, _ := strconv.Atoi(m[j+1])
+			if i == 0 {
+				mailbox[j] = n
+			} else {
+				feedback[j] = n
+			}
 		}
 	}
-	for _, want := range []string{"all concurrency 7", "ip concurrency 1", "all rate 260 1m", "ip rate 26 1m"} {
-		if !strings.Contains(cfg[fb:], want) {
-			t.Errorf("feedback listener lacks %q:\n%s", want, cfg[fb:])
+	return
+}
+
+func TestHostedMXProfilePartitionsStayWithinProfile(t *testing.T) {
+	for _, tc := range []struct {
+		profile           string
+		mailbox, feedback [4]int
+	}{
+		{"16gib", [4]int{48, 6, 5400, 540}, [4]int{16, 2, 600, 60}},
+		{"8gib", [4]int{18, 3, 2025, 203}, [4]int{6, 1, 225, 22}},
+	} {
+		t.Setenv(mxProfileEnv, tc.profile)
+		for _, e := range mxLimitEnvs {
+			t.Setenv(e.Key, "")
+		}
+		cfg, err := renderHostedMX(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mailbox, feedback := listenerLimits(t, cfg)
+		if mailbox != tc.mailbox || feedback != tc.feedback {
+			t.Errorf("%s: mailbox %v feedback %v; want %v and %v", tc.profile, mailbox, feedback, tc.mailbox, tc.feedback)
+		}
+		for i, e := range mxLimitEnvs {
+			if got := mailbox[i] + feedback[i]; got > hostedMX[tc.profile][e.Key] {
+				t.Errorf("%s: listeners hold %d of %s, over the profile's %d", tc.profile, got, e.Key, hostedMX[tc.profile][e.Key])
+			}
+		}
+	}
+}
+
+// Every limit above its profile's maximum stops generation (and so the MX launcher), and so does a profile it does not know.
+func TestHostedMXRenderRefusesAboveProfileAndUnknownProfile(t *testing.T) {
+	for _, profile := range []string{"16gib", "8gib"} {
+		for i, e := range mxLimitEnvs {
+			t.Setenv(mxProfileEnv, profile)
+			for _, other := range mxLimitEnvs {
+				t.Setenv(other.Key, "")
+			}
+			t.Setenv(e.Key, strconv.Itoa(hostedMX[profile][e.Key]+1))
+			if cfg, err := renderHostedMX(t); err == nil || !strings.Contains(err.Error(), e.Key) || cfg != "" {
+				t.Errorf("%s with %s above its maximum rendered: %v", profile, mxLimitEnvs[i].Key, err)
+			}
+		}
+	}
+	for _, e := range mxLimitEnvs {
+		t.Setenv(e.Key, "")
+	}
+	for _, bad := range []string{"4gib", "8GiB", "32gib"} {
+		t.Setenv(mxProfileEnv, bad)
+		if cfg, err := renderHostedMX(t); err == nil || !strings.Contains(err.Error(), mxProfileEnv) || cfg != "" {
+			t.Errorf("profile %q rendered: %v", bad, err)
 		}
 	}
 }
