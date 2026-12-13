@@ -208,8 +208,9 @@ export async function confirmContactPGPKey(
     await withSSOStepUp(headers => postJSON("/api/contact-book/confirm", {}, headers), "Confirm this contact’s key.");
     return withBook(rows => {
       const row = findRow(rows, uid);
-      if (!fingerprint || row.pgpKeyFingerprint !== fingerprint || !row.pgpKey) throw new Error("Contact key changed.");
-      row.pgpKeyVerified = true;
+      if (fingerprint && row.pgpKeyV6 && row.pgpKeyV6Fingerprint === fingerprint) row.pgpKeyV6Verified = true;
+      else if (fingerprint && row.pgpKey && row.pgpKeyFingerprint === fingerprint) row.pgpKeyVerified = true;
+      else throw new Error("Contact key changed.");
       return row;
     });
   }

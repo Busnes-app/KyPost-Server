@@ -3,7 +3,9 @@ import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js"
 import { getJSON, putJSON, postJSON } from "../api/client";
 import type { Contact, ContactInput } from "../api/contacts";
 import type { KeyringScope } from "./hostedKeyring";
-import { pgpEngine } from "./pgpEngine";
+import { isUnlocked, requireUnlockedKeyMaterial } from "./keyVault";
+import { parseKeyring } from "./pgpKeyring";
+import { pgpEngine, type KeyInfo } from "./pgpEngine";
 
 type Session = { scope: KeyringScope; load: () => Promise<CachedKek | null> };
 let session: Session | undefined;
@@ -36,7 +38,8 @@ async function indexFor(rows: Contact[], record: CachedKek, scope: KeyringScope)
   const index: IndexEntry[] = [];
   for (const row of rows) {
     // Only the canonical primary packet. Never expose user IDs, signatures or armor headers.
-    const primary = row.pgpKey ? encode((await publicInfo(row.pgpKey)).packets[0]) : undefined;
+    const certificate = row.pgpKey || row.pgpKeyV6;
+    const primary = certificate ? encode((await publicInfo(certificate)).packets[0]) : undefined;
     for (const { value } of row.emails ?? []) {
       const address = value.trim().toLowerCase();
       if (address) index.push({ tag: encode(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(address)))), primary });
@@ -98,6 +101,7 @@ async function migrate(rows: Contact[]) {
     row.pgpKeyVerified = false;
     row.pgpKeyV6Verified = false;
     if (row.pgpKey) row.pgpKeyFingerprint = (await publicInfo(row.pgpKey)).fingerprint;
+    if (row.pgpKeyV6) row.pgpKeyV6Fingerprint = (await publicInfo(row.pgpKeyV6)).fingerprint;
   }
 }
 
@@ -184,12 +188,38 @@ export async function saveRow(rows: Contact[], input: ContactInput, uid?: string
   return row;
 }
 
+async function confirmedKeys(row: Contact) {
+  const keys: { publicKey: string; info: KeyInfo }[] = [];
+  for (const [publicKey, pin, verified, secondary] of [
+    [row.pgpKeyV6, row.pgpKeyV6Fingerprint, row.pgpKeyV6Verified, true],
+    [row.pgpKey, row.pgpKeyFingerprint, row.pgpKeyVerified, false],
+  ] as const) {
+    if (!publicKey || !verified) continue;
+    const info = await publicInfo(publicKey);
+    if (info.fingerprint !== pin || (secondary && info.version !== 6)) throw new Error("Contact key changed.");
+    keys.push({ publicKey, info });
+  }
+  return keys;
+}
+
+function capability(info: KeyInfo) {
+  if (info.version !== 6) return "v4";
+  return info.encryptionAlgorithm === 35 ? "pq" : "v6";
+}
+
 // A stored certificate is authoritative for its addresses. An unconfirmed or
 // ambiguous binding must never fall through to discovery or a pickup link.
-export async function localRecipients(addresses: string[], sending: boolean) {
+export async function localRecipients(addresses: string[], sending: boolean, sign: boolean) {
   return withBook(async rows => {
     const results: import("../api/pgp").ResolvedRecipientKey[] = [];
     const unknown: string[] = [];
+    // Use the same active signing material as pgpClient. A locked preview
+    // keeps the compatible v4 choice until the user unlocks the ring.
+    const signingVersions = sign && isUnlocked()
+      ? new Set((await parseKeyring(requireUnlockedKeyMaterial())).activeKeys
+        .filter(({ info }) => !info.expires || info.expires * 1000 > Date.now())
+        .map(({ info }) => info.version))
+      : undefined;
     for (const address of addresses) {
       const matches = rows.filter(row => row.emails?.some(e => e.value.trim().toLowerCase() === address.trim().toLowerCase())
         && (row.pgpKey || row.pgpKeyV6 || row.discoverySuppressed));
@@ -198,18 +228,21 @@ export async function localRecipients(addresses: string[], sending: boolean) {
         continue;
       }
       const row = matches[0];
-      if (row.discoverySuppressed && !row.pgpKey) {
+      if (matches.length === 1 && row.discoverySuppressed && !row.pgpKey && !row.pgpKeyV6) {
         results.push({ address, tier: "none", usable: false });
         continue;
       }
-      const info = row.pgpKey ? await publicInfo(row.pgpKey) : null;
-      if (matches.length !== 1 || !info || !row.pgpKeyVerified || info.fingerprint !== row.pgpKeyFingerprint) {
+      const keys = matches.length === 1 ? (await confirmedKeys(row)).filter(({ info }) =>
+        info.encryptionAlgorithm && (!info.expires || info.expires * 1000 > Date.now())) : [];
+      const selected = keys.find(({ info }) => !sign || (signingVersions ? signingVersions.has(info.version) : info.version === 4));
+      if (!selected) {
+        if (sending && keys.length) throw new Error("Unlock a compatible signing key or turn off signing for " + address + ".");
         if (sending) throw new Error("Check and confirm the PGP key for " + address + " in Contacts before sending.");
         results.push({ address, tier: "keyserver_confirm", usable: false });
         continue;
       }
-      results.push({ address, tier: "verified", usable: true, publicKey: row.pgpKey,
-        fingerprint: info.fingerprint, capability: info.version === 6 ? "v6" : "v4" });
+      results.push({ address, tier: "verified", usable: true, publicKey: selected.publicKey,
+        fingerprint: selected.info.fingerprint, capability: capability(keys[0].info), selectedCapability: capability(selected.info) });
     }
     return { results, unknown };
   }, false);
@@ -221,10 +254,10 @@ export async function localSigners(sender: string) {
   return withBook(async rows => {
     const keys = new Map<string, import("../api/pgp").BoundSignerKey>();
     for (const row of rows) {
-      if (!row.pgpKey || !row.pgpKeyVerified || !row.emails?.some(e => e.value.trim().toLowerCase() === address)) continue;
-      const info = await publicInfo(row.pgpKey);
-      if (info.fingerprint !== row.pgpKeyFingerprint) throw new Error("Contact key changed.");
-      keys.set(info.fingerprint, { publicKey: row.pgpKey, verified: true, addresses: [address] });
+      if (!row.emails?.some(e => e.value.trim().toLowerCase() === address)) continue;
+      for (const { publicKey, info } of await confirmedKeys(row)) {
+        keys.set(info.fingerprint, { publicKey, verified: true, addresses: [address] });
+      }
     }
     return [...keys.values()];
   }, false);

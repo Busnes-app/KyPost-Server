@@ -8,13 +8,13 @@ import { toErrorMessage } from "../../api/client";
 import { confirmContactPGPKey, type Contact } from "../../api/contacts";
 import { useAuth } from "../../auth";
 
-export function ConfirmPGPKey({ contact, onConfirmed }: { contact: Contact; onConfirmed: () => void | Promise<void> }) {
+export function ConfirmPGPKey({ contact, onConfirmed, secondary }: { contact: Contact; secondary?: boolean; onConfirmed: () => void | Promise<void> }) {
   const auth = useAuth();
   const ssoSession = auth.ssoSession ?? false;
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const pinned = contact.pgpKeyFingerprint ?? "";
+  const pinned = (secondary ? contact.pgpKeyV6Fingerprint : contact.pgpKeyFingerprint) ?? "";
 
   async function confirm() {
     setBusy(true);

@@ -94,7 +94,7 @@ export async function deletePGPIdentity(password: string, expectedRevision: numb
 /** `sign` lets a v4-only sender keep v4 keys it can sign for. */
 export async function checkPGPRecipients(addresses: string[], sign = false): Promise<{ results: PGPRecipientStatus[] }> {
   if (privateContacts()) {
-    const { results, unknown } = await localRecipients(addresses, false);
+    const { results, unknown } = await localRecipients(addresses, false, sign);
     const local = results.map(r => ({ ...r, hasKey: r.usable }));
     if (!unknown.length) return { results: local };
     const remote = await postJSON<{ results: PGPRecipientStatus[] }>("/api/pgp/recipients/check", { addresses: unknown, sign });
@@ -435,7 +435,7 @@ export type ResolvedRecipientKey = {
 /** Resolves recipients to actual public keys, running the server's discovery ladder. */
 export async function resolveRecipientKeys(addresses: string[], sign = false): Promise<{ results: ResolvedRecipientKey[] }> {
   if (privateContacts()) {
-    const { results, unknown } = await localRecipients(addresses, true);
+    const { results, unknown } = await localRecipients(addresses, true, sign);
     const local = results;
     if (!unknown.length) return { results: local };
     const remote = await postJSON<{ results: ResolvedRecipientKey[] }>("/api/pgp/recipients/resolve", { addresses: unknown, sign });

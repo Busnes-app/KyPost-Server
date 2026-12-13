@@ -1,8 +1,9 @@
 // @vitest-environment node
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createContact, listContacts, searchContacts, updateContact, deleteContact, uploadContactPhoto, type Contact } from "../api/contacts";
+import { confirmContactPGPKey, createContact, listContacts, searchContacts, updateContact, deleteContact, uploadContactPhoto, type Contact } from "../api/contacts";
 import { createGroup, deleteGroup, listGroups } from "../api/groups";
-import { getPGPMessagePayload, resolveRecipientKeys } from "../api/pgp";
+import { lock, unlockWithArmoredKey } from "./keyVault";
+import { getPGPMessagePayload, checkPGPRecipients, resolveRecipientKeys } from "../api/pgp";
 import { exportBook, importBook } from "./contactFiles";
 import { setContactSession, openPhoto, localSigners, withBook } from "./contactBook";
 import { wasmEngine } from "./pgpEngineWasm";
@@ -172,4 +173,53 @@ it("round-trips hosted vCard labels, groups and extended fields without restorin
   const groups = await listGroups();
   expect(groups.map(g => g.name)).toEqual(["Team, East"]);
   expect((await listContacts())[1]).toMatchObject({ ...fields, groupIDs: [groups[0].id], pgpKeyVerified: false });
+});
+
+it("imports binary OpenPGP certificates from vCard KEY data URIs without granting trust", async () => {
+  const pair = await wasmEngine.generate([{ name: input.fn, email: input.emails[0].value }], "v4");
+  const raw = await wasmEngine.dearmor(pair.armoredPublicKey);
+  const card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Test\r\nKEY:data:application/pgp-keys;base64," +
+    Buffer.from(raw).toString("base64") + "\r\nEND:VCARD\r\n";
+  await importBook(new File([card], "binary.vcf"));
+  const [row] = await listContacts();
+  expect(row.pgpKey).toContain("BEGIN PGP PUBLIC KEY BLOCK");
+  expect(await wasmEngine.dearmor(row.pgpKey!)).toEqual(raw);
+  expect(row.pgpKeyVerified).toBe(false);
+});
+
+it("selects confirmed v6 or v4 according to signing material, including a v6-only contact", async () => {
+  const email = input.emails[0].value;
+  const ids = [{ name: input.fn, email }];
+  const v4 = await wasmEngine.generate(ids, "v4");
+  const v6 = await wasmEngine.generate(ids, "v6");
+  snapshot.legacy = [{ ...input, uid: "dual", createdAt: "", updatedAt: "", rev: 1,
+    pgpKey: v4.armoredPublicKey, pgpKeyV6: v6.armoredPublicKey, pgpKeyV6Verified: true }];
+  const [row] = await listContacts();
+  expect(row.pgpKeyV6Verified).toBe(false);
+  const confirm = { ssoSession: true, accountPassword: "" };
+  const primary = await confirmContactPGPKey(row.uid, row.pgpKeyFingerprint!, confirm);
+  expect(primary.pgpKeyV6Verified).toBe(false);
+  expect((await resolveRecipientKeys([email])).results[0].publicKey).toBe(v4.armoredPublicKey);
+  await confirmContactPGPKey(row.uid, row.pgpKeyV6Fingerprint!, confirm);
+  expect(api.postJSON).toHaveBeenCalledTimes(2);
+  api.postJSON.mockClear();
+  const resolve = async (sign: boolean) => (await resolveRecipientKeys([email], sign)).results[0];
+  try {
+    expect((await resolve(false)).publicKey).toBe(v6.armoredPublicKey);
+    unlockWithArmoredKey(v4.armoredPrivateKey);
+    expect((await resolve(true)).publicKey).toBe(v4.armoredPublicKey);
+    expect((await checkPGPRecipients([email], true)).results[0].selectedCapability).toBe("v4");
+    unlockWithArmoredKey(v6.armoredPrivateKey);
+    expect((await resolve(true)).publicKey).toBe(v6.armoredPublicKey);
+    expect(await localSigners(email)).toHaveLength(2);
+    await withBook(rows => { delete rows[0].pgpKey; });
+    expect((await resolve(true)).publicKey).toBe(v6.armoredPublicKey);
+    unlockWithArmoredKey(v4.armoredPrivateKey);
+    await expect(resolve(true)).rejects.toThrow(/compatible signing key/);
+    await withBook(rows => { rows[0].pgpKeyV6Fingerprint = "changed"; });
+    await expect(resolve(false)).rejects.toThrow(/key changed/i);
+    expect(api.postJSON).not.toHaveBeenCalled();
+  } finally {
+    lock();
+  }
 });

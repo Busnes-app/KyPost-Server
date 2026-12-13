@@ -1,3 +1,4 @@
+import { pgpEngine } from "./pgpEngine";
 import type { Group } from "../api/groups";
 import { IM_SERVICES, type Contact, type ContactInput } from "../api/contacts";
 import { openPhoto, publicInfo, saveRow, stagePhoto, withBook } from "./contactBook";
@@ -131,7 +132,14 @@ async function parseCard(text: string) {
       }
       case "KEY": {
         const prefix = "data:application/pgp-keys;base64,";
-        const key = value.startsWith(prefix) ? atob(value.slice(prefix.length)) : value;
+        let key = value;
+        if (value.toLowerCase().startsWith(prefix)) {
+          const decoded = atob(value.slice(prefix.length));
+          const bytes = Uint8Array.from(decoded, ch => ch.charCodeAt(0));
+          key = decoded.startsWith("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+            ? new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+            : await (await pgpEngine()).armor(bytes, "PGP PUBLIC KEY BLOCK");
+        }
         if (params.get("X-KY-SLOT") === "6") c.pgpKeyV6 = key;
         else if (key.startsWith("-----BEGIN PGP PUBLIC KEY BLOCK-----")) c.pgpKey = key;
         break;

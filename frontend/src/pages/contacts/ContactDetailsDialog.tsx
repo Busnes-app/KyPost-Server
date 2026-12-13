@@ -339,6 +339,17 @@ export function ContactDetailsDialog({
                   </div>
                 ) : null}
 
+                {privateContacts() && !selectedContact.isSelf && selectedContact.pgpKeyV6 ? (
+                  <div className="contact-details-section">
+                    <h4 className="contact-details-section-title">OpenPGP v6 public key</h4>
+                    <PGPKeyInfo armoredKey={selectedContact.pgpKeyV6} />
+                    {!selectedContact.pgpKeyV6Verified && selectedContact.pgpKeyV6Fingerprint ? (
+                      <ConfirmPGPKey secondary key={selectedContact.uid} contact={selectedContact}
+                        onConfirmed={() => onPGPKeyConfirmed(selectedContact)} />
+                    ) : null}
+                  </div>
+                ) : null}
+
                 {selectedContact.notes ? (
                   <div className="contact-details-section">
                     <h4 className="contact-details-section-title">Notes</h4>
