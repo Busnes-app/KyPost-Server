@@ -187,7 +187,6 @@ func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid encrypted photo", http.StatusBadRequest)
 		return
 	}
-	budget := int64(encryptedPhotoBudget)
 	if input.Migration {
 		store, err := s.contactsFor(r)
 		if err != nil {
@@ -203,9 +202,10 @@ func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cannot reclaim interrupted photo uploads", http.StatusServiceUnavailable)
 			return
 		}
-		budget += maxContactPhotoBytesPerUser
 	}
-	ref, err := s.storePhotoBytes(ac.UserID, input.Envelope, "enc", limit, budget)
+	// Both migration and replacement can stage a second generation. The
+	// organization grant still covers every byte, including recent orphans.
+	ref, err := s.storePhotoBytes(ac.UserID, input.Envelope, "enc", limit, 2*encryptedPhotoBudget)
 	if err != nil {
 		http.Error(w, "could not stage encrypted photo, check available storage", http.StatusConflict)
 		return

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -100,6 +101,25 @@ func TestHostedContactBook(t *testing.T) {
 	}
 	if w := call("GET", "/api/contact-book/photos/"+saved.Ref, nil); w.Code != 200 {
 		t.Fatal("published photo lost", w.Code)
+	}
+	// A full published generation must leave room for a staged replacement.
+	filler := srv.userContactPhotoPath(u.ID, "filler.enc")
+	if err := os.WriteFile(filler, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filler, encryptedPhotoBudget); err != nil {
+		t.Fatal(err)
+	}
+	replacement := map[string]any{"envelope": append([]byte{1}, make([]byte, 41)...)}
+	if w := call("POST", "/api/contact-book/photos", replacement); w.Code != 200 {
+		t.Fatal("replacement at published limit", w.Code, w.Body.String())
+	}
+	if err := os.Truncate(filler, 2*encryptedPhotoBudget); err != nil {
+		t.Fatal(err)
+	}
+	replacement["envelope"] = append([]byte{1}, make([]byte, 42)...)
+	if w := call("POST", "/api/contact-book/photos", replacement); w.Code != 409 {
+		t.Fatal("unbounded staging", w.Code)
 	}
 	if w := call("POST", "/api/contacts", map[string]string{"fn": "plaintext"}); w.Code != 404 && w.Code != 405 {
 		t.Fatal("plaintext route", w.Code)
