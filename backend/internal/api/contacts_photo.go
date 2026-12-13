@@ -186,7 +186,7 @@ func (s *Server) storePhotoBytes(userID string, body []byte, ext string, limit i
 				return fmt.Errorf("cannot verify photo quota: %w", uerr)
 			}
 			if used+int64(len(body)) > directoryLimit {
-				return errors.New("contact photo storage is full for this account; remove some photos and try again")
+				return vol.ErrDirectoryFull
 			}
 			if err := s.photoPoolRoom(userID, int64(len(body))); err != nil {
 				return err

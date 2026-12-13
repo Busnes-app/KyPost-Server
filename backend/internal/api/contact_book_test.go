@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,7 +104,7 @@ func TestHostedContactBook(t *testing.T) {
 		t.Fatal("published photo lost", w.Code)
 	}
 	// A full published generation must leave room for a staged replacement.
-	filler := srv.userContactPhotoPath(u.ID, "filler.enc")
+	filler := srv.userContactPhotoPath(u.ID, strings.Repeat("f", 64)+".enc")
 	if err := os.WriteFile(filler, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +121,19 @@ func TestHostedContactBook(t *testing.T) {
 	replacement["envelope"] = append([]byte{1}, make([]byte, 42)...)
 	if w := call("POST", "/api/contact-book/photos", replacement); w.Code != 409 {
 		t.Fatal("unbounded staging", w.Code)
+	}
+	expired := time.Now().Add(-31 * time.Minute)
+	if err := os.Chtimes(filler, expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	if w := call("POST", "/api/contact-book/photos", replacement); w.Code != 200 {
+		t.Fatal("replacement should reclaim expired staging without a book edit", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filler); !os.IsNotExist(err) {
+		t.Fatal("expired upload still present", err)
+	}
+	if w := call("GET", "/api/contact-book/photos/"+saved.Ref, nil); w.Code != 200 {
+		t.Fatal("quota cleanup removed published photo", w.Code)
 	}
 	if w := call("POST", "/api/contacts", map[string]string{"fn": "plaintext"}); w.Code != 404 && w.Code != 405 {
 		t.Fatal("plaintext route", w.Code)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -205,7 +206,20 @@ func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
 	}
 	// Both migration and replacement can stage a second generation. The
 	// organization grant still covers every byte, including recent orphans.
-	ref, err := s.storePhotoBytes(ac.UserID, input.Envelope, "enc", limit, 2*encryptedPhotoBudget)
+	stage := func() (string, error) {
+		return s.storePhotoBytes(ac.UserID, input.Envelope, "enc", limit, 2*encryptedPhotoBudget)
+	}
+	ref, err := stage()
+	if !input.Migration && (errors.Is(err, vol.ErrDirectoryFull) || errors.Is(err, mailbox.ErrPoolFull)) {
+		// A full directory can prevent the next save that would normally
+		// reclaim expired uploads. Sweep outside the directory writer lock.
+		if s.sweepContactPhotos(r.Context(), ac.UserID) != nil {
+			http.Error(w, "cannot reclaim interrupted photo uploads", http.StatusServiceUnavailable)
+			return
+		}
+		s.markPhotoStorageDirty(ac.UserID)
+		ref, err = stage()
+	}
 	if err != nil {
 		http.Error(w, "could not stage encrypted photo, check available storage", http.StatusConflict)
 		return
