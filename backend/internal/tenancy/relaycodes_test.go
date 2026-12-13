@@ -11,6 +11,24 @@ import (
 // unchanged: a released code stays its cell's forever. Append here when you append there.
 var releasedRelayCodes = []relayCode{
 	{"a", "eu-central-1"},
+	{"7z", "uat-1"},
+}
+
+func TestUATRelayCodeRoundTrip(t *testing.T) {
+	if err := CheckRelayCodes([]string{"uat-1"}); err != nil {
+		t.Fatal(err)
+	}
+	code, ok := RelayCode("uat-1")
+	if !ok || code != "7z" {
+		t.Fatalf("RelayCode(uat-1) = (%q, %v), want (\"7z\", true)", code, ok)
+	}
+	parsed, ok := ParseRelayCode(code + "k7q2xm")
+	if !ok || parsed != code {
+		t.Fatalf("ParseRelayCode(%q + random) = (%q, %v), want (%q, true)", code, parsed, ok, code)
+	}
+	if cell, ok := RelayCell(parsed); !ok || cell != "uat-1" {
+		t.Fatalf("RelayCell(%q) = (%q, %v), want (\"uat-1\", true)", parsed, cell, ok)
+	}
 }
 
 func TestRelayCodeTableIsStableAndUnique(t *testing.T) {

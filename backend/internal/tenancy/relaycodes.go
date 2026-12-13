@@ -13,15 +13,16 @@ const RelayAlphabet = "abcdefghijklmnopqrstuvwxyz234567"
 // RelayExtendMarker is reserved as the prefix for extended masked relay region codes
 // (owner decision, 2026-12-07). A code is zero or more RelayExtendMarker bytes followed by
 // one non-marker character from RelayAlphabet (currently 1 or 2 characters: [a-z2-6] or
-// 7[a-z2-6]), so codes stay prefix-free and further tiers (77 + character, ...) can open
-// without changing any address already issued.
+// 7[a-z2-6]), so codes stay prefix-free. The planned third tier, 77[a-z2-6]{2},
+// requires a future parser change; 777-prefixed codes stay reserved for later tiers.
 const RelayExtendMarker byte = '7'
 
 // RelayRandomLen is the number of random base32 characters after the region code (M D3).
 const RelayRandomLen = 6
 
 // maxRelayCodeLen is the maximum length of a currently-opened relay code tier (1 = [a-z2-6],
-// 2 = 7[a-z2-6]). Raising this constant opens 77 + char without changing any issued address.
+// 2 = 7[a-z2-6]). The planned 4-character third tier requires a future parser change,
+// not just raising this constant.
 const maxRelayCodeLen = 2
 
 // relayCode is one cell's masked relay region code (multi-host spec, "Mail per region", MH9):
@@ -35,9 +36,11 @@ type relayCode struct {
 // relayCodes is the masked relay region code table, and the one place the live allocation
 // goes. Append only: an entry, once released, is never changed, removed or reused, because
 // every address allocated under it keeps the code. A closed cell keeps its entry. The
-// throwaway test codes are in the package's end-to-end build file, never here.
+// suite end-to-end test codes are in the package's end-to-end build file, never here.
 var relayCodes = []relayCode{
 	{"a", "eu-central-1"},
+	// Throwaway UAT cell: retire after UAT, retain the allocation forever; never reassign.
+	{"7z", "uat-1"},
 }
 
 var cellSlug = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
@@ -45,7 +48,7 @@ var cellSlug = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 // ValidRelayCode reports whether code is a valid prefix-free masked relay region code:
 // one lowercase base32 character other than RelayExtendMarker ('7'), or RelayExtendMarker
 // followed by one non-marker character from RelayAlphabet. Refusing bare "7" and "77" keeps
-// codes prefix-free and leaves "77" + a character open for a future third tier.
+// codes prefix-free and leaves the planned 77[a-z2-6]{2} third tier closed.
 func ValidRelayCode(code string) bool {
 	if len(code) < 1 || len(code) > maxRelayCodeLen {
 		return false

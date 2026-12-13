@@ -32,9 +32,11 @@ so codes stay prefix-free and a parser always knows where the code ends:
 - **1-character codes (31 cells):** any lowercase base32 character other than `7` (`a`–`z`, `2`–`6`).
 - **2-character extended codes (31 more cells):** `7` followed by any lowercase base32 character
   other than `7` (`7a`–`7z`, `72`–`76`).
-- **Further extension:** `77` is left unassigned so a future third tier (`77` + a non-`7` base32
-  character, and so on) can open without breaking prefix-freeness or changing any address already
-  issued.
+- **Planned third tier (not implemented):** `77` followed by two non-`7` lowercase base32
+  characters (`77[a-z2-6]{2}`, 961 codes). Keep all `777`-prefixed codes reserved for a later
+  tier. These fixed-width suffixes preserve prefix-freeness without changing issued addresses;
+  opening this tier requires a future parser change.
+- **Capacity before the next tier:** 31 + 31 + 961 cells (1,023 total).
 - The 6 random characters after the code always stay (drawn from the full 32-character base32
   alphabet, `7` included), so the guessing space is unchanged for every code length.
 
@@ -43,7 +45,7 @@ The live table is `relayCodes` in `backend/internal/tenancy/relaycodes.go`.
 | Rule | Why |
 |---|---|
 | One code per cell, one cell per code | Unambiguous routing and no cross-cell collisions |
-| Prefix-free: `[a-z2-6]` or `7[a-z2-6]`; bare `7` and `77` refused | `7` is the extension marker; keeping codes prefix-free lets parsers find the end of any code and leaves `77` + a character open later |
+| Prefix-free: `[a-z2-6]` or `7[a-z2-6]`; bare `7` and `77` refused | `7` is the extension marker; the planned `77[a-z2-6]{2}` tier stays closed and `777`-prefixed codes stay reserved for later |
 | Append only: never change, remove or reuse an entry | Every address allocated under a code keeps it |
 | A closed cell keeps its entry | Its addresses still exist, and a reused code would deliver them to another cell |
 | A cell with no code cannot start | A multi start refuses: `KY_CELLS names a cell with no masked relay region code: <cell>` |
@@ -53,6 +55,11 @@ The live table is `relayCodes` in `backend/internal/tenancy/relaycodes.go`.
 | Code | Cell | Assigned |
 |---|---|---|
 | `a` | `eu-central-1` | 2026-12-07 (owner decision) |
+| `7z` | `uat-1` | 2026-12-13 (owner decision; throwaway UAT cell) |
+
+`uat-1` uses the extended tier to preserve unused one-character codes for real cells.
+Retire the cell after UAT, but keep its allocation in `relayCodes` and the
+`releasedRelayCodes` test mirror forever; never reassign `7z`.
 
 Throwaway end-to-end test cells (`e2e-1` = `76`, `e2e-2` = `75`, at the end of the extended
 range) live only in `backend/internal/tenancy/relaycodes_kye2e.go` (`-tags kye2e` builds) and
