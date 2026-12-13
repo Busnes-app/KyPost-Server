@@ -1017,6 +1017,23 @@ Self-hosted installs keep everything above unchanged.
   `/setup/encryption` is a retry-only screen that finishes the v6 write under the normal step-up.
 - **Reload.** `/api/auth/me` carries `keyring` (issuer, org, user, client) for hosted members only; the browser
   opens `wrapped` with the cached key and makes no call to KyIdentity.
+- **Native Android sign-in (Wave 3).** `POST /api/auth/native/oidc/start` and `POST /api/auth/native/oidc/exchange`
+  run the same X-Wing `#kh=` handoff over a verified `https://` App Link (`/auth/android/callback`, with a fail-closed
+  fallback page and `/.well-known/assetlinks.json` from `KY_ANDROID_ASSETLINKS_JSON`). All native OIDC routes stay
+  disabled (`404`) unless `KY_ANDROID_ASSETLINKS_JSON` contains valid Android Digital Asset Links statements pinning an
+  approved KyPost Android package (`org.kysecurity.mail` and its channel/staging variants), `namespace: "android_app"`,
+  `delegate_permission/common.handle_all_urls`, and uppercase SHA-256 signing certificate fingerprints. Exchange persists
+  the paired `X-Kypost-Device-Id` / `X-Kypost-Device-Secret` credential (14-day idle renewed on use / 30-day hard cap,
+  pruning the oldest expired SSO row when at the 32-device cap while keeping newer expired rows to answer
+  `session_expired`) before committing the epoch- and revocation-fenced 5-minute `Authorization: Bearer kyp_setup_…`
+  setup token bound to that paired device (requiring the matching live, unrevoked device on every request and
+  invalidated when the device is removed, unpaired, or deregistered) and accepted only on
+  `POST /api/auth/sso/keyring-binding`, `POST /api/pgp/identity/client`, and
+  `POST /api/pgp/identity/pqc` (under the same two-stage insert-only `delivered` allowance, failing closed with
+  `403 step_up_required` without step-up fallback). Back-channel logout and SSO configuration changes revoke native SSO
+  devices (and device auth also refuses any SSO device whose issuer/client ID no longer matches current SSO settings)
+  and record 100-day tombstones (`revoked_native_devices`) so verified requests receive `401 device_revoked` vs
+  `401 session_expired`.
 
 ### Cold start
 

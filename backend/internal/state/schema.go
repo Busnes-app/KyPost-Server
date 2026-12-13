@@ -407,6 +407,36 @@ CREATE TABLE IF NOT EXISTS replica_instances (
 	role        TEXT NOT NULL,
 	started_at  INTEGER NOT NULL
 );
+-- Pending unauthenticated native Android OIDC + keyring_pk flows (18 min TTL, root state.db).
+-- Stores only SHA-256(keyring_pk); prefix columns enforce hierarchical quotas and fair eviction.
+CREATE TABLE IF NOT EXISTS sso_native_flows (
+	state           TEXT PRIMARY KEY,
+	nonce           TEXT NOT NULL,
+	code_challenge  TEXT NOT NULL,
+	keyring_pk_hash TEXT NOT NULL,
+	redirect_uri    TEXT NOT NULL,
+	prefix_leaf     TEXT NOT NULL,
+	prefix_mid      TEXT NOT NULL,
+	prefix_agg      TEXT NOT NULL,
+	created_at      INTEGER NOT NULL,
+	expires_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sso_native_flows_leaf ON sso_native_flows(prefix_leaf);
+CREATE INDEX IF NOT EXISTS sso_native_flows_mid ON sso_native_flows(prefix_mid);
+CREATE INDEX IF NOT EXISTS sso_native_flows_agg ON sso_native_flows(prefix_agg);
+CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
+-- 100-day revocation tombstones for revoked native SSO devices (root state.db), keeping
+-- per-user native_devices live-only while allowing verified secret checks to return device_revoked.
+CREATE TABLE IF NOT EXISTS revoked_native_devices (
+	device_id   TEXT PRIMARY KEY,
+	user_id     TEXT NOT NULL,
+	secret_hash TEXT NOT NULL,
+	revoked_at  INTEGER NOT NULL,
+	expires_at  INTEGER NOT NULL,
+	row_live    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices(user_id);
+CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
 ` + sqliteExternalCellSchema + directFeedbackSchema + reportsSchema
 
 func openDB(path, existingSource string) (*sql.DB, error) {
@@ -499,6 +529,8 @@ func openSQLiteDB(path, existingSource string) (*sql.DB, error) {
 // is also what an existing row decodes as — "" and 0 mean "not enrolled", which
 // is the truth for a device paired before enrollment existed.
 var additiveColumns = []struct{ table, column, ddl string }{
+	// 1 while the revoked device's row may still exist; quota eviction skips such tombstones.
+	{"revoked_native_devices", "row_live", "INTEGER NOT NULL DEFAULT 0"},
 	{"native_devices", "enrollment_public_key", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_key_at", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "enrollment_envelope_versions", "TEXT NOT NULL DEFAULT '[]'"},

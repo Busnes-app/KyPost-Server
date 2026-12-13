@@ -45,18 +45,39 @@ func keyringReturnOK(raw string) bool {
 	return validSSOReturn(raw)
 }
 
-// handleKeyringBinding hands the signed-in browser the sign-in coordinates its seed needs.
-// One claim per sign-in: the row is cleared whether or not it is still fresh, so a replay
-// or a late claim gets 404, and a fresh claim of a delivered handoff opens the allowance.
+// keyringSessionToken returns the credential backing a keyring binding claim or initial
+// key write: either a narrow native setup bearer token (withNativeSetupAuth) or the browser
+// session cookie (rejecting kyp_setup_ cookies).
+func keyringSessionToken(r *http.Request) (token string, native bool) {
+	if tok, ok := nativeSetupTokenFromContext(r); ok {
+		return tok, true
+	}
+	c, err := r.Cookie("kypost_session")
+	if err != nil || c.Value == "" || strings.HasPrefix(c.Value, nativeSetupTokenPrefix) {
+		return "", false
+	}
+	return c.Value, false
+}
+
+// handleKeyringBinding hands the signed-in browser or native setup token the sign-in
+// coordinates its seed needs. One claim per sign-in: the row is cleared whether or not it
+// is still fresh, so a replay or a late claim gets 404, and a fresh claim of a delivered
+// handoff opens the allowance.
 func (s *Server) handleKeyringBinding(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	c, err := r.Cookie("kypost_session")
-	if err != nil || c.Value == "" {
+	token, _ := keyringSessionToken(r)
+	if token == "" {
 		http.NotFound(w, r)
 		return
 	}
+	if s.keyringBindingLimiter != nil {
+		if ok, wait := s.keyringBindingLimiter.allow(sessionHash(token)); !ok {
+			writeRetryAfterRateLimit(w, wait)
+			return
+		}
+	}
 	var binding *keyringhandoff.Binding
-	claimed, err := s.changeSession(r.Context(), c.Value, func(sess *Session) bool {
+	claimed, err := s.changeSession(r.Context(), token, func(sess *Session) bool {
 		binding = nil
 		if sess.KeyringBinding == nil {
 			return false
@@ -88,7 +109,15 @@ func (s *Server) handleKeyringBinding(w http.ResponseWriter, r *http.Request) {
 // stage 1 is the v6 write, only against the fingerprint and revision stage 0 created. Both
 // need keyring/1 envelopes, so the allowance never installs a password-wrapped or imported key.
 func (s *Server) initialKeyWrite(r *http.Request, u users.User, stage int, source string, revision *uint64, envelopes ...string) bool {
-	sess, _, ok := s.sessionOf(r)
+	var sess Session
+	var ok bool
+	if tok, isNative := keyringSessionToken(r); isNative {
+		var err error
+		sess, ok, err = s.lookupSession(r.Context(), tok)
+		ok = ok && err == nil && sess.NativeSetupOnly
+	} else {
+		sess, _, ok = s.sessionOf(r)
+	}
 	if !ok || !time.Now().Before(sess.InitialKeyUntil) || source == "imported" {
 		return false
 	}
@@ -112,11 +141,11 @@ func (s *Server) initialKeyWrite(r *http.Request, u users.User, stage int, sourc
 // advanceInitialKey records the first write (bound to what it created) or, with
 // done, spends the allowance. Best effort: a failure leaves a normal step-up.
 func (s *Server) advanceInitialKey(r *http.Request, u users.User, done bool) {
-	c, err := r.Cookie("kypost_session")
-	if err != nil {
+	token, _ := keyringSessionToken(r)
+	if token == "" {
 		return
 	}
-	_, _ = s.changeSession(r.Context(), c.Value, func(sess *Session) bool {
+	_, _ = s.changeSession(r.Context(), token, func(sess *Session) bool {
 		if done {
 			sess.InitialKeyUntil, sess.InitialKeyFP, sess.InitialKeyRev = time.Time{}, "", 0
 		} else {

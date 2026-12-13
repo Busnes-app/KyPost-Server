@@ -44,8 +44,14 @@ func (s *Server) handlePGPUpgradePQC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allowance := s.initialKeyWrite(r, u, 1, "generated", req.ExpectedRevision, req.Wrapped, req.RecoveryEnvelope)
-	if !allowance && !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
-		return
+	if !allowance {
+		if isNativeSetupRequest(r) {
+			writeNativeError(w, http.StatusForbidden, "step_up_required")
+			return
+		}
+		if !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
+			return
+		}
 	}
 	if req.ExpectedRevision == nil || req.Keyring.Version != 2 || req.PublicKeyV6 == "" ||
 		!strings.EqualFold(req.ExpectedFingerprint, u.PGPFingerprint) {
