@@ -137,6 +137,7 @@ func (f *tlsFixture) remote(t *testing.T, key string, servers []string, pins ...
 		t.Fatal(err)
 	}
 	t.Setenv("KYPOST_RECEIVING_REMOTE", path)
+	t.Setenv(mxProfileEnv, "16gib")
 }
 
 // rawCall completes a TLS handshake with key and sends header and body as given. It
@@ -477,6 +478,13 @@ func TestReceivingTLSExitCodesAndHostedProfile(t *testing.T) {
 	if err := runReceivingConfig([]string{"127.0.0.1:2525", leaf.DNSNames[0], cert, certKey}, &hosted); err != nil {
 		t.Fatal(err)
 	}
+	// The MX launcher's entry point refuses a hosted host that names no profile.
+	t.Setenv(mxProfileEnv, "")
+	var refused bytes.Buffer
+	if err := runReceivingConfig([]string{"127.0.0.1:2525", leaf.DNSNames[0], cert, certKey}, &refused); err == nil || !strings.Contains(err.Error(), mxProfileEnv) || refused.Len() != 0 {
+		t.Fatalf("hosted receiving config without a profile: %v %s", err, refused.String())
+	}
+	t.Setenv(mxProfileEnv, "16gib")
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

@@ -153,6 +153,7 @@ func cellsHelper(t *testing.T, setup ...func(*receivingRuntime)) (a, b *cellHost
 			t.Fatal(err)
 		}
 		t.Setenv("KYPOST_RECEIVING_REMOTE", path)
+		t.Setenv(mxProfileEnv, "16gib")
 	}
 	remote(mxKey)
 	return a, b, mxKey, mxPin, remote

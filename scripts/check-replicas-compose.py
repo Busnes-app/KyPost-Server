@@ -258,6 +258,17 @@ assert mx["environment"]["KYPOST_RECEIVING_REMOTE"] == "/kypost/mx/remote.json" 
 assert not any(k in mx["environment"] for k in ("KYPOST_DATABASE_URL", "KYPOST_NATIVE_MAIL", "KYPOST_RECEIVING_RSPAMD")), "an MX host is given state or a scanner"
 assert [(p["host_ip"], p["published"], p["target"]) for p in mx["ports"]] == [(mx_env["KYPOST_SMTP_BIND"], "25", 2525)], mx["ports"]
 assert mx["mem_limit"] == mx["memswap_limit"] == str(14 << 30), "an MX host is not held to its hosted-profile memory, without swap"
+assert mx["environment"]["KYPOST_RECEIVING_PROFILE"] == "16gib", "the MX base file does not name the 16 GiB profile its 14 GiB limit holds"
+# The profile and the memory limit come only from the overlay, never from the operator's environment.
+result = compose(["docker-compose.mx.yml"], base_env | mx_env | {"KYPOST_RECEIVING_PROFILE": "8gib", "KYPOST_MX_MEMORY_LIMIT": "6g"})
+assert result.returncode == 0, result.stderr
+mx_env_only = json.loads(result.stdout)["services"]["mx"]
+assert mx_env_only["environment"]["KYPOST_RECEIVING_PROFILE"] == "16gib" and mx_env_only["mem_limit"] == str(14 << 30), "an MX host's profile or memory follows the operator's environment"
+result = compose(["docker-compose.mx.yml", "docker-compose.mx-8gib.yml"], base_env | mx_env)
+assert result.returncode == 0, result.stderr
+mx8 = json.loads(result.stdout)["services"]["mx"]
+assert mx8["environment"]["KYPOST_RECEIVING_PROFILE"] == "8gib" and mx8["mem_limit"] == mx8["memswap_limit"] == str(6 << 30), "the 8 GiB MX overlay does not pair the 8gib profile with 6 GiB, no swap"
+assert {k: v for k, v in mx8.items() if k not in ("environment", "mem_limit", "memswap_limit")} == {k: v for k, v in mx.items() if k not in ("environment", "mem_limit", "memswap_limit")}, "the 8 GiB MX overlay changes more than the profile and memory"
 print("PASS hosted: the MX host holds nothing, mounts read-only, and forwards to the replicas")
 
 result = compose(["docker-compose.mx.yml", "docker-compose.mx-feedback.yml"], base_env | mx_env)

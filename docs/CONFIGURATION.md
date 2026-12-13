@@ -30,10 +30,13 @@ Common variables:
   `KYPOST_RECEIVING_IP_CONCURRENCY` (default 2) take integers 1–64;
   `KYPOST_RECEIVING_RATE_PER_MINUTE` (default 30) and
   `KYPOST_RECEIVING_IP_RATE_PER_MINUTE` (default 10) take integers 1–60,000.
-  A hosted MX host (`KYPOST_RECEIVING_REMOTE` set) defaults instead to 64 sessions, 8 per
-  IP, 6,000 messages a minute and 600 per IP, since it answers for every org in its cells;
-  a value set in the environment still wins. Memory at those defaults is not measured yet:
-  size the MX host for them.
+  A hosted MX host (`KYPOST_RECEIVING_REMOTE` set) must set `KYPOST_RECEIVING_PROFILE` and
+  refuses to start without it: `16gib` is 64 sessions, 8 per IP, 6,000 messages a minute and
+  600 per IP, since it answers for every org in its cells; `8gib` is the 8 GiB host's 24
+  sessions, 4 per IP, 2,250 messages a minute and 225 per IP (see
+  [hosted MX sizing](RECEIVING_SETUP.md#hosted-mx-sizing)). A limit below or above the
+  profile's is refused. A self-hosted single-tenant install ignores the profile and keeps the
+  defaults above.
   Zero never disables a limit; malformed or out-of-range settings refuse startup
   and profile generation. Limits apply to the whole server and each connecting
   IP, including providers delivering for many people. Recreate the receiving
