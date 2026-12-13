@@ -18,13 +18,11 @@ var mxLimitEnvs = []config.IntEnv{config.ReceivingConcurrency, config.ReceivingI
 
 func TestHostedMXProfileLimits(t *testing.T) {
 	for _, tc := range []struct {
-		profile  string
-		want     [4]int
-		explicit bool // an explicit profile's limits are maximums as well as floors
+		profile string
+		want    [4]int
 	}{
-		{"", [4]int{64, 8, 6000, 600}, false}, // unset is the 16 GiB profile, floor only
-		{"16gib", [4]int{64, 8, 6000, 600}, true},
-		{"8gib", [4]int{24, 4, 2250, 225}, true},
+		{"16gib", [4]int{64, 8, 6000, 600}},
+		{"8gib", [4]int{24, 4, 2250, 225}},
 	} {
 		t.Setenv(mxProfileEnv, tc.profile)
 		for i, e := range mxLimitEnvs {
@@ -45,12 +43,8 @@ func TestHostedMXProfileLimits(t *testing.T) {
 			t.Setenv(e.Key, strconv.Itoa(tc.want[i]+1))
 			// A value past the setting's own range (64 sessions) is refused whatever the profile.
 			_, err := mxLimit(e, true)
-			inRange := tc.want[i]+1 <= e.Max
-			if tc.explicit && (err == nil || inRange && !strings.Contains(err.Error(), "at most")) {
+			if err == nil || tc.want[i]+1 <= e.Max && !strings.Contains(err.Error(), "at most") {
 				t.Errorf("profile %q accepted %s above its maximum: %v", tc.profile, e.Key, err)
-			}
-			if !tc.explicit && (err != nil) == inRange {
-				t.Errorf("unset profile, %s above the floor: err %v, in range %v", e.Key, err, inRange)
 			}
 			t.Setenv(e.Key, "")
 		}
@@ -80,19 +74,47 @@ func TestHostedMXProfileRefusals(t *testing.T) {
 		}
 	}
 	// A peer still gets at most half the sessions, in either profile.
-	t.Setenv(mxProfileEnv, "")
+	t.Setenv(mxProfileEnv, "16gib")
+	t.Setenv(config.ReceivingConcurrency.Key, "")
 	t.Setenv(config.ReceivingIPConcurrency.Key, "33")
 	if _, _, err := mxConcurrency(true); err == nil {
 		t.Fatal("a peer could take more than half of the 16gib sessions")
 	}
 }
 
-func TestMXProfileIgnoredOutsideHosted(t *testing.T) {
-	t.Setenv(mxProfileEnv, "bogus")
+// The mutation this guards: a manifest that omits the profile starting 64 sessions in a 6 GiB container.
+func TestHostedMXRequiresProfile(t *testing.T) {
 	for _, e := range mxLimitEnvs {
 		t.Setenv(e.Key, "")
-		if got, err := mxLimit(e, false); err != nil || got != e.Default {
-			t.Errorf("non-hosted %s = %d, %v; want default %d", e.Key, got, err, e.Default)
+	}
+	for _, missing := range []string{"", "  "} {
+		t.Setenv(mxProfileEnv, missing)
+		for _, e := range mxLimitEnvs {
+			if got, err := mxLimit(e, true); err == nil || !strings.Contains(err.Error(), mxProfileEnv) {
+				t.Errorf("hosted %s with profile %q = %d, %v; want a refusal naming %s", e.Key, missing, got, err, mxProfileEnv)
+			}
+		}
+		if cfg, err := renderHostedMX(t); err == nil || !strings.Contains(err.Error(), mxProfileEnv) || cfg != "" {
+			t.Errorf("hosted profile %q rendered: %v", missing, err)
+		}
+	}
+	for _, profile := range []string{"16gib", "8gib"} {
+		t.Setenv(mxProfileEnv, profile)
+		if cfg, err := renderHostedMX(t); err != nil || cfg == "" {
+			t.Errorf("hosted %s did not render: %v", profile, err)
+		}
+	}
+}
+
+// A self-hosted single-tenant install keeps the home limits, whether the profile is unset or set.
+func TestMXProfileIgnoredOutsideHosted(t *testing.T) {
+	for _, profile := range []string{"", "bogus", "8gib"} {
+		t.Setenv(mxProfileEnv, profile)
+		for _, e := range mxLimitEnvs {
+			t.Setenv(e.Key, "")
+			if got, err := mxLimit(e, false); err != nil || got != e.Default {
+				t.Errorf("non-hosted %s with profile %q = %d, %v; want default %d", e.Key, profile, got, err, e.Default)
+			}
 		}
 	}
 }

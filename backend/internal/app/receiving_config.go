@@ -106,14 +106,15 @@ func (r *receivingRuntime) writeConfig(ctx context.Context, executable, address,
 	return writeReceivingConfig(ctx, executable, r.stateDir, address, host, certPath, keyPath, spamArgs, "", "", false, r.receivingConfig, output)
 }
 
-// mxProfileEnv picks the hosted MX host's qualified profile by container memory; unset is 16gib.
+// mxProfileEnv picks the hosted MX host's qualified profile by container memory. A hosted MX
+// refuses to render without it: a missing value must never fall back to 64 sessions in a 6 GiB container.
 const mxProfileEnv = "KYPOST_RECEIVING_PROFILE"
 
 // hostedMX maps each profile to its default for each limit (KyPost H7): one MX host answers
 // for every org in its cells, so the home server's 4 sessions and 30 messages a minute would
 // let a few slow senders defer mail for all of them. Per-org fairness is at bind (ingress, an
-// org's share of the buffer). Under an explicit profile its values are also the ceiling: the
-// profile's memory limit holds only that many sessions. 8gib scales 16gib to the smaller host;
+// org's share of the buffer). A profile's values are also its ceiling: the profile's memory
+// limit holds only that many sessions. 8gib scales 16gib to the smaller host;
 // sizing is in docs/RECEIVING_SETUP.md, "Hosted MX sizing".
 var hostedMX = map[string]map[string]int{
 	"16gib": {
@@ -132,12 +133,10 @@ var hostedMX = map[string]map[string]int{
 
 func mxProfile() (string, error) {
 	switch p := strings.TrimSpace(os.Getenv(mxProfileEnv)); p {
-	case "":
-		return "16gib", nil
 	case "16gib", "8gib":
 		return p, nil
 	default:
-		return "", fmt.Errorf("%s must be 16gib or 8gib", mxProfileEnv)
+		return "", fmt.Errorf("%s must be set to 16gib or 8gib on a hosted MX", mxProfileEnv)
 	}
 }
 
@@ -160,8 +159,7 @@ func mxLimit(e config.IntEnv, hosted bool) (int, error) {
 	if v < want {
 		return v, fmt.Errorf("%s must be at least %d on a hosted MX with the %s profile", e.Key, want, profile)
 	}
-	// An explicit profile is qualified for its own limits only; unset keeps the older floor-only rule.
-	if v > want && strings.TrimSpace(os.Getenv(mxProfileEnv)) != "" {
+	if v > want {
 		return v, fmt.Errorf("%s must be at most %d on a hosted MX with the %s profile", e.Key, want, profile)
 	}
 	return v, nil

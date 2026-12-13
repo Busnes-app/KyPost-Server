@@ -189,6 +189,7 @@ func TestDedicatedFeedbackListenerConfig(t *testing.T) {
 	load := func(context.Context) (receivingConfigReply, error) {
 		return receivingConfigReply{Destinations: []string{"example.test"}, FeedbackDomain: testFeedbackDomain}, nil
 	}
+	t.Setenv(mxProfileEnv, "16gib")
 	var out bytes.Buffer
 	if err := writeReceivingConfig(context.Background(), "/usr/local/bin/kypost-server", root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, "", "", "", false, load, &out); err == nil || out.Len() != 0 {
 		t.Fatalf("non-hosted config accepted FeedbackDomain: %v %s", err, out.String())

@@ -691,9 +691,12 @@ The elected API sweeper dispatches encrypted inputs even after Not Spam. It perm
 
 ### Hosted MX sizing
 
-Two profiles are defined, chosen by `KYPOST_RECEIVING_PROFILE` (unset means `16gib`; any
-other value than `16gib` or `8gib` refuses startup and profile generation). Existing
-installs are unchanged. `16gib` is qualified by the 2 December runs below; `8gib` is **not yet
+Two profiles are defined, chosen by `KYPOST_RECEIVING_PROFILE`. A hosted MX host
+(`KYPOST_RECEIVING_REMOTE` set) **requires it**: unset, empty or any value other than
+`16gib` or `8gib` refuses startup and profile generation, so a manifest that omits it can
+never run 64 sessions in an 8 GiB host's container. `docker-compose.mx.yml` sets `16gib`;
+the 8 GiB overlay replaces it. A self-hosted single-tenant install (no
+`KYPOST_RECEIVING_REMOTE`) ignores the variable and keeps its own limits, set or unset. `16gib` is qualified by the 2 December runs below; `8gib` is **not yet
 qualified**: its sessions are extrapolated from them (see "`8gib` derivation").
 
 | Profile | Host | Container limit, no swap | Sessions (global / per peer) | Transactions per minute (global / per peer) |
@@ -710,11 +713,10 @@ admission gate, with Maddy's concurrency and rate limits partitioned across the
 two listeners so their sum stays within the single qualified host budget: feedback
 gets a quarter of the sessions and a tenth of the transactions, mailbox the rest — 48/6
 sessions and 5,400/540 tx/min against 16/2 and 600/60 on `16gib`, 21/3 and 2,340/234
-against 6/1 and 225/22 on `8gib`, where the mailbox listener holds 18/3 and 2,025/203). With
-`KYPOST_RECEIVING_PROFILE` set, the profile's limits are exact: an explicit global or per-peer
-sessions or transactions per minute **below or above** the profile's is refused at startup and
-profile generation, because the container limit holds only that many sessions (unset, the
-`16gib` default still takes a higher value, up to the settings' own maxima). A
+against 6/1 and 225/22 on `8gib`, where the mailbox listener holds 18/3 and 2,025/203). The
+profile's limits are exact: an explicit global or per-peer sessions or transactions per
+minute **below or above** the profile's is refused at startup and profile generation,
+because the container limit holds only that many sessions. A
 peer can never be configured for more than half the TCP sessions. Excess TCP
 connections close without an SMTP acceptance; senders retry. The TCP cap is not
 tenant-aware before `RCPT`. The receiving buffer caps each org's staged records
