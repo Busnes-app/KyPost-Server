@@ -35,9 +35,11 @@ type relayCode struct {
 // relayCodes is the masked relay region code table, and the one place the live allocation
 // goes. Append only: an entry, once released, is never changed, removed or reused, because
 // every address allocated under it keeps the code. A closed cell keeps its entry. The
-// throwaway test codes are in the package's end-to-end build file, never here.
+// suite end-to-end test codes are in the package's end-to-end build file, never here.
 var relayCodes = []relayCode{
 	{"a", "eu-central-1"},
+	// Throwaway UAT cell: retire after UAT, retain the allocation forever; never reassign.
+	{"7z", "uat-1"},
 }
 
 var cellSlug = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)

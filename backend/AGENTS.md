@@ -10,6 +10,8 @@ All code under `backend/`. Produces the `kypost-server` binary consumed by the c
 
 ## Local Contracts
 
+- Masked relay allocation `7z` belongs permanently to the throwaway `uat-1` cell (owner, 2026-12-13). Retire the cell after UAT without removing or reassigning its code; keep `relayCodes` and the `releasedRelayCodes` test mirror in step with [Region codes](../docs/CELL-RECOVERY.md#region-codes).
+
 - Hosted book reads hold a slot through delivery (two per account, four per server) and skip gzip. Failed photo writes can discard named unreferenced uploads under the member session. Hosted Contacts retire legacy groups after snapshot publication. Sweep photos after publication and retry a quota-blocked replacement once after sweeping outside the directory lock. Both replacement sweeps and migration restarts reclaim unreferenced encrypted uploads at least 30 minutes old. Younger uploads still count toward storage limits. Reserve organization storage only for a winning photo insertion. Keep the file directory lock or the table writer transaction through admission. Allow temporary space for a second photo generation during migration or replacement within the organization grant and check the final encrypted generation separately. Never use the visible index as a trust source.
 
 

@@ -53,6 +53,11 @@ The live table is `relayCodes` in `backend/internal/tenancy/relaycodes.go`.
 | Code | Cell | Assigned |
 |---|---|---|
 | `a` | `eu-central-1` | 2026-12-07 (owner decision) |
+| `7z` | `uat-1` | 2026-12-13 (owner decision; throwaway UAT cell) |
+
+`uat-1` uses the extended tier to preserve unused one-character codes for real cells.
+Retire the cell after UAT, but keep its allocation in `relayCodes` and the
+`releasedRelayCodes` test mirror forever; never reassign `7z`.
 
 Throwaway end-to-end test cells (`e2e-1` = `76`, `e2e-2` = `75`, at the end of the extended
 range) live only in `backend/internal/tenancy/relaycodes_kye2e.go` (`-tags kye2e` builds) and
