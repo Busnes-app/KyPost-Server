@@ -691,19 +691,54 @@ The elected API sweeper dispatches encrypted inputs even after Not Spam. It perm
 
 ### Hosted MX sizing
 
-Use a dedicated **16 GiB host per MX** with the profile's **14 GiB no-swap**
-container limit. The profile allows 64 simultaneous TCP sessions including before
-`MAIL`, and eight per IPv4 address or IPv6 /64 by default (shared across both
+Two profiles are qualified, chosen by `KYPOST_RECEIVING_PROFILE` (unset means `16gib`; any
+other value than `16gib` or `8gib` refuses startup and profile generation). Existing
+installs are unchanged.
+
+| Profile | Host | Container limit, no swap | Sessions (global / per peer) | Transactions per minute (global / per peer) |
+|---|---|---|---|---|
+| `16gib` (default) | dedicated 16 GiB host per MX | 14 GiB | 64 / 8 | 6,000 / 600 |
+| `8gib` | 8 GiB host (Hetzner CX33; k3s and the OS take about 1 GiB) | 6 GiB | 28 / 4 | 2,600 / 260 |
+
+The profile allows its global number of simultaneous TCP sessions, including before
+`MAIL`, and its per-peer number per IPv4 address or IPv6 /64 by default (shared across both
 the primary mailbox listener and the optional `--feedback` listener in one proxy
 admission gate, with Maddy's concurrency and rate limits partitioned across the
-two listeners — 48/6 sessions and 5,400/540 tx/min for mailbox, 16/2 sessions and
-600/60 tx/min for feedback by default — so their sum stays within the single
-qualified host budget). Explicit limits below 64/8 sessions or 6,000/600
-transactions per minute (global/peer) are refused. A
+two listeners so their sum stays within the single qualified host budget: feedback
+gets a quarter of the sessions and a tenth of the transactions, mailbox the rest — 48/6
+sessions and 5,400/540 tx/min against 16/2 and 600/60 on `16gib`, 21/3 and 2,340/234
+against 7/1 and 260/26 on `8gib`). Explicit limits below the chosen profile's
+global or per-peer sessions or transactions per minute are refused. A
 peer can never be configured for more than half the TCP sessions. Excess TCP
 connections close without an SMTP acceptance; senders retry. The TCP cap is not
 tenant-aware before `RCPT`. The receiving buffer caps each org's staged records
 at bind, and PostgreSQL charges bind and mailbox import work to the resolved org.
+An explicit limit above the profile's voids its memory qualification.
+
+#### `8gib` derivation
+
+The 2026-12-02 runs below give about **186 MiB per near-limit session** (2,981 MiB at
+16 × 24 MiB, shared base included; the 2 MiB run is 77 MiB per session). The `16gib`
+profile is 64 × 186 MiB = 11.6 GiB in a 14 GiB limit, about 20% headroom. The `8gib`
+profile keeps that margin: a 6 GiB limit divided by 1.2 and by 186 MiB is 27.5, so 28
+sessions, 28 × 186 MiB = 5.1 GiB (about 18% headroom). Four per peer is one seventh of
+the sessions, as 8 is one eighth of 64. Transactions per minute scale with the sessions
+(6,000 × 28 / 64 ≈ 2,600; per peer one tenth). Only the mailbox listener
+buffers 25 MiB; with a feedback listener it holds 21 of the 28 sessions and feedback
+sessions stop at 320 KiB, so the worst case there is 21 × 186 MiB = 3.8 GiB.
+
+**Measured on 2026-12-12** (throwaway test, not committed): the pinned Maddy 0.9.5 at the
+`8gib` profile, 28 concurrent 24 MiB messages through the production proxy and generated
+configuration, with `dd` standing in for the accept helper. Peak Maddy RSS was **1,630 to
+1,638 MiB** in three runs (28/28 accepted), against 963 MiB at 16 × 24 MiB: about 60 MiB per
+session, linear. The stand-in holds no replica connection and no buffer, so the helper's
+share is **not** measured; scaling the 2 December full-stack figure (2,981 MiB at 16 × 24 MiB)
+to 28 sessions gives 5.1 GiB, the projection above.
+
+**Unproven on `8gib`:** peak RSS and SMTP deferrals with the real helper and replica
+transport at 28 × ~24 MiB messages; the 6 GiB limit coexisting with the k3s system pods on
+a CX33; and the `16gib` caveats below. Lower the cap if a qualification run shows the
+container near its limit.
 
 A connection lasts at most **120 seconds** from TCP accept, including STARTTLS,
 all transactions, and BDAT chunks. The pinned receiver also has an absolute

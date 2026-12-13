@@ -24,6 +24,7 @@ services:
       KY_CELLS: ${KY_CELLS:?Set KY_CELLS, the KyIdentity home regions this deployment serves}
       KYPOST_NATIVE_RECEIVER: "true"
       KYPOST_RECEIVING_REMOTE: /kypost/mx/remote.json
+      KYPOST_RECEIVING_PROFILE: ${KYPOST_RECEIVING_PROFILE:-16gib}
       KYPOST_RECEIVING_HOSTNAME: ${KYPOST_RECEIVING_HOSTNAME:?set this MX host's certificate hostname}
       CONFIG_DIR: /kypost/config
       STATE_DIR: /kypost/state
@@ -60,8 +61,9 @@ services:
     pids_limit: 1024
     # Allow room for concurrent near-limit messages, not only small-message throughput.
     # Sizing evidence and limits: docs/RECEIVING_SETUP.md, "Hosted MX sizing".
-    mem_limit: 14g
-    memswap_limit: 14g
+    # 14g for the default 16gib profile; 6g with KYPOST_RECEIVING_PROFILE=8gib.
+    mem_limit: ${KYPOST_MX_MEMORY_LIMIT:-14g}
+    memswap_limit: ${KYPOST_MX_MEMORY_LIMIT:-14g}
     restart: unless-stopped
     # Maddy's read and write timeouts are 30s each.
     stop_grace_period: 45s

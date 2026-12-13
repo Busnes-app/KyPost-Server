@@ -21,6 +21,7 @@ version.
 
 ### Added
 
+- Hosted MX: `KYPOST_RECEIVING_PROFILE=8gib` selects a second qualified profile for an 8 GiB host (6 GiB no-swap container limit, 28 sessions, 4 per peer, 2,600 messages a minute, 260 per peer); explicit limits below the chosen profile are refused. The default stays the 16 GiB profile. Memory at 28 near-limit messages is [unproven](docs/RECEIVING_SETUP.md#hosted-mx-sizing).
 - Mark as Spam and Not Spam for signed native mail, personal Junk senders in Settings and a separate report grant for shared mailboxes. Batch actions and historical mail support folder moves only. Shared members who lose the report grant can still withdraw their own report from Junk. Unavailable mailboxes and permanent peer rejections no longer block unrelated reports.
 - Hosted cells attribute internal complaints to the original direct delivery. Before enabling a second cell, [provision the dedicated peer listener, pins and encryption keys](docs/RECEIVING_SETUP.md#cell-complaints). Database changes are additive. Keep all replicas on the same version while enabling the new routes.
 

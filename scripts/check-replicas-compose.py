@@ -258,6 +258,11 @@ assert mx["environment"]["KYPOST_RECEIVING_REMOTE"] == "/kypost/mx/remote.json" 
 assert not any(k in mx["environment"] for k in ("KYPOST_DATABASE_URL", "KYPOST_NATIVE_MAIL", "KYPOST_RECEIVING_RSPAMD")), "an MX host is given state or a scanner"
 assert [(p["host_ip"], p["published"], p["target"]) for p in mx["ports"]] == [(mx_env["KYPOST_SMTP_BIND"], "25", 2525)], mx["ports"]
 assert mx["mem_limit"] == mx["memswap_limit"] == str(14 << 30), "an MX host is not held to its hosted-profile memory, without swap"
+assert mx["environment"]["KYPOST_RECEIVING_PROFILE"] == "16gib", "the MX default is not the 16 GiB profile"
+result = compose(["docker-compose.mx.yml"], base_env | mx_env | {"KYPOST_RECEIVING_PROFILE": "8gib", "KYPOST_MX_MEMORY_LIMIT": "6g"})
+assert result.returncode == 0, result.stderr
+mx8 = json.loads(result.stdout)["services"]["mx"]
+assert mx8["environment"]["KYPOST_RECEIVING_PROFILE"] == "8gib" and mx8["mem_limit"] == mx8["memswap_limit"] == str(6 << 30), "the 8 GiB MX profile is not held to 6 GiB without swap"
 print("PASS hosted: the MX host holds nothing, mounts read-only, and forwards to the replicas")
 
 result = compose(["docker-compose.mx.yml", "docker-compose.mx-feedback.yml"], base_env | mx_env)
