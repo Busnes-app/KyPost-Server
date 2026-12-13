@@ -91,9 +91,16 @@ func (s *Server) handlePGPIdentityClient(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// The hosted first key skips the step-up exactly once (keyring_sso.go); else normal.
+	// A narrow native setup token never falls through to requirePGPStepUp.
 	allowance := s.initialKeyWrite(r, cur, 0, strings.TrimSpace(req.Source), req.ExpectedRevision, strings.TrimSpace(req.Wrapped))
-	if !allowance && !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
-		return
+	if !allowance {
+		if isNativeSetupRequest(r) {
+			writeNativeError(w, http.StatusForbidden, "step_up_required")
+			return
+		}
+		if !s.requirePGPStepUp(w, r, ac.UserID, req.AuthSecret) {
+			return
+		}
 	}
 	wrapped := strings.TrimSpace(req.Wrapped)
 	if wrapped == "" {

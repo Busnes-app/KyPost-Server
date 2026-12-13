@@ -633,6 +633,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartPickupSweeper,
 			srv.StartContactPhotoSweeper,
 			srv.StartContactsTombstoneSweeper,
+			srv.StartRevokedNativeDeviceSweeper,
 			srv.StartEnvelopeSweeper,
 			srv.StartBodySweeper,
 			srv.StartVersionMonitor,

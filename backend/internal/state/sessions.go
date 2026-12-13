@@ -214,3 +214,37 @@ func (s *Store) DeleteSSOSessionsWhere(ctx context.Context, covered func(data st
 	}
 	return len(doomed), tx.Commit()
 }
+
+// DeleteUserSessionsWhere deletes every session of userID whose data match reports true
+// and returns how many, in one user-scoped transaction.
+func (s *Store) DeleteUserSessionsWhere(ctx context.Context, userID string, match func(data string) bool) (int, error) {
+	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SessionUser.Key(userID)), nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT token_hash, data FROM sessions WHERE user_id = ?`, userID)
+	if err != nil {
+		return 0, err
+	}
+	var doomed []string
+	for rows.Next() {
+		var hash, data string
+		if err := rows.Scan(&hash, &data); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if match(data) {
+			doomed = append(doomed, hash)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+	for _, h := range doomed {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, h); err != nil {
+			return 0, err
+		}
+	}
+	return len(doomed), tx.Commit()
+}

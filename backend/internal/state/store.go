@@ -1224,8 +1224,9 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHash string, prevExpiresAt, hardExpiresAt, nextExpiresAt int64) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE native_devices SET expires_at = ?, hard_expires_at = ?
-		 WHERE device_id = ? AND secret_hash = ? AND expires_at = ?`,
-		nextExpiresAt, hardExpiresAt, deviceID, secretHash, prevExpiresAt)
+		 WHERE device_id = ? AND secret_hash = ? AND expires_at = ?
+		   AND (hard_expires_at = 0 OR hard_expires_at = ?)`,
+		nextExpiresAt, hardExpiresAt, deviceID, secretHash, prevExpiresAt, hardExpiresAt)
 	if err != nil {
 		return false, err
 	}
@@ -1380,14 +1381,18 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 	var existingRegistered string
 	var existingApprover int
 	var existing enrollmentState
+	var existingSSO deviceSSOState
 	err := tx.QueryRow(
 		`SELECT seq, registered_at, mfa_approver,
 		        enrollment_public_key, enrollment_key_at, encryption_enrolled, enrollment_envelope_versions,
-		        enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp
+		        enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp,
+		        sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at
 		 FROM native_devices WHERE device_id = ?`,
 		device.DeviceID).Scan(&existingSeq, &existingRegistered, &existingApprover,
 		&existing.publicKey, &existing.keyAt, &existing.enrolled, &existing.versions,
-		&existing.version, &existing.generation, &existing.fingerprint, &existing.openpgp)
+		&existing.version, &existing.generation, &existing.fingerprint, &existing.openpgp,
+		&existingSSO.issuer, &existingSSO.clientID, &existingSSO.subject, &existingSSO.sid,
+		&existingSSO.issuedAt, &existingSSO.expiresAt, &existingSSO.hardExpiresAt)
 	if err == nil {
 		if existingRegistered != "" {
 			device.RegisteredAt = existingRegistered
@@ -1396,6 +1401,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 		if err := existing.applyTo(&device); err != nil {
 			return err
 		}
+		existingSSO.preserveInto(&device)
 		return insertDevice(tx, scope, device, int(existingSeq.Int64))
 	}
 	if err != sql.ErrNoRows {
@@ -1406,15 +1412,19 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 		var matchID, matchRegistered, matchUserID string
 		var matchSeq sql.NullInt64
 		var match enrollmentState
+		var matchSSO deviceSSOState
 		err := tx.QueryRow(
 			`SELECT device_id, registered_at, seq, user_id,
 			        enrollment_public_key, enrollment_key_at, encryption_enrolled, enrollment_envelope_versions,
-			        enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp
+			        enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp,
+			        sso_issuer, sso_client_id, sso_subject, sso_sid, sso_issued_at, expires_at, hard_expires_at
 			 FROM native_devices
 			 WHERE push_token = ? AND platform = ? ORDER BY seq LIMIT 1`,
 			device.PushToken, device.Platform).Scan(&matchID, &matchRegistered, &matchSeq, &matchUserID,
 			&match.publicKey, &match.keyAt, &match.enrolled, &match.versions,
-			&match.version, &match.generation, &match.fingerprint, &match.openpgp)
+			&match.version, &match.generation, &match.fingerprint, &match.openpgp,
+			&matchSSO.issuer, &matchSSO.clientID, &matchSSO.subject, &matchSSO.sid,
+			&matchSSO.issuedAt, &matchSSO.expiresAt, &matchSSO.hardExpiresAt)
 		if err == nil {
 			if _, err := tx.Exec(`DELETE FROM native_devices WHERE device_id = ?`, matchID); err != nil {
 				return err
@@ -1437,6 +1447,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 			if err := match.applyTo(&device); err != nil {
 				return err
 			}
+			matchSSO.preserveInto(&device)
 			return insertDevice(tx, scope, device, int(matchSeq.Int64))
 		}
 		if err != sql.ErrNoRows {
@@ -1451,6 +1462,13 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 	n, err := countRows(tx, "native_devices")
 	if err != nil {
 		return err
+	}
+	if n >= MaxNativeDevices {
+		pruned, err := pruneExpiredNativeSSODevicesTx(tx, time.Now().UTC().Unix(), n-MaxNativeDevices+1)
+		if err != nil {
+			return err
+		}
+		n -= len(pruned)
 	}
 	if n >= MaxNativeDevices {
 		return ErrRegistrationLimit
@@ -1493,6 +1511,31 @@ type enrollmentState struct {
 	version     int
 	generation  uint64
 	fingerprint string
+}
+
+// deviceSSOState preserves native SSO linkage and expiry across ordinary
+// push-token refreshes that do not supply SSO fields.
+type deviceSSOState struct {
+	issuer        string
+	clientID      string
+	subject       string
+	sid           string
+	issuedAt      int64
+	expiresAt     int64
+	hardExpiresAt int64
+}
+
+func (s deviceSSOState) preserveInto(d *NativeDevice) {
+	if d.SSOIssuer != "" || s.issuer == "" {
+		return
+	}
+	d.SSOIssuer = s.issuer
+	d.SSOClientID = s.clientID
+	d.SSOSubject = s.subject
+	d.SSOSID = s.sid
+	d.SSOIssuedAt = s.issuedAt
+	d.ExpiresAt = s.expiresAt
+	d.HardExpiresAt = s.hardExpiresAt
 }
 
 func (e enrollmentState) applyTo(d *NativeDevice) error {

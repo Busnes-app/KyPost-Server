@@ -3,9 +3,12 @@ package sso
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +95,75 @@ func TestSSOSettingsStore(t *testing.T) {
 	}
 	if got := NewStore(tmpDir).Load(); config.HostedBuild == (got.Enabled && got.IssuerURL == "https://id.e2e.test") {
 		t.Errorf("hosted build %v: a .test issuer: %+v", config.HostedBuild, got)
+	}
+}
+
+func TestSSOSettingsStoreLoadStrict(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store := NewStore(tmpDir)
+	ssoPath := filepath.Join(tmpDir, "sso.json")
+
+	if _, err := store.LoadStrict(ctx); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing sso.json: err = %v, want os.ErrNotExist", err)
+	}
+
+	for name, raw := range map[string]string{
+		"corrupt": "{corrupt",
+		"empty":   "",
+		"null":    "null",
+		"array":   "[]",
+	} {
+		if err := os.WriteFile(ssoPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.LoadStrict(ctx); err == nil {
+			t.Errorf("%s: LoadStrict succeeded, want error", name)
+		}
+	}
+
+	if err := os.Remove(ssoPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(ssoPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadStrict(ctx); err == nil {
+		t.Fatal("directory at sso.json: LoadStrict succeeded, want error")
+	}
+	if err := os.Remove(ssoPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicitly disabled config loads cleanly across all build tags.
+	if err := store.Save(SSOSettings{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	gotDis, err := store.LoadStrict(ctx)
+	if err != nil || gotDis.Enabled {
+		t.Fatalf("explicitly disabled LoadStrict = (%+v, %v), want Enabled=false nil err", gotDis, err)
+	}
+
+	// Valid enabled config for this build loads cleanly; foreign issuer errors in multi-tenant builds.
+	validIssuer := "https://id.e2e.test"
+	if config.HostedBuild {
+		validIssuer = "https://id.krotri.app"
+	}
+	want := SSOSettings{Enabled: true, IssuerURL: validIssuer, ClientID: "kypost", AutoProvision: true}
+	if err := store.Save(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.LoadStrict(ctx)
+	if err != nil || !got.Enabled || got.IssuerURL != validIssuer || got.ClientID != "kypost" {
+		t.Fatalf("valid enabled LoadStrict = (%+v, %v), want %+v", got, err, want)
+	}
+	if taggedBuild {
+		if err := store.Save(SSOSettings{Enabled: true, IssuerURL: "https://foreign.example.com", ClientID: "kypost"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.LoadStrict(ctx); err == nil {
+			t.Fatal("foreign issuer in multi-tenant build: LoadStrict succeeded, want error")
+		}
 	}
 }
 
