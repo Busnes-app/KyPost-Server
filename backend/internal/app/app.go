@@ -67,6 +67,14 @@ func Run(args []string) error {
 	if len(args) > 0 && args[0] == "accept-replica-config" {
 		return runAcceptReplicaConfig(args[1:], os.Stdout)
 	}
+	// The MX init container checks the image before it has keys, stores or a network.
+	if slices.Equal(args, []string{"receiving", "config", "--check-profile"}) {
+		if os.Getenv("KYPOST_TENANCY") != config.TenancyMulti || strings.TrimSpace(os.Getenv("KYPOST_RECEIVING_REMOTE")) == "" {
+			return errors.New("receiving config --check-profile requires KYPOST_TENANCY=multi and KYPOST_RECEIVING_REMOTE")
+		}
+		_, _, _, _, err := mxLimits(true)
+		return err
+	}
 	if len(args) > 1 && args[0] == "receiving" && args[1] == "receipt-keys" {
 		return runReceiptKeys(args[2:])
 	}

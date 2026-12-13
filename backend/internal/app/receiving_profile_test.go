@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,6 +16,34 @@ import (
 )
 
 var mxLimitEnvs = []config.IntEnv{config.ReceivingConcurrency, config.ReceivingIPConcurrency, config.ReceivingRatePerMinute, config.ReceivingIPRatePerMinute}
+
+func TestHostedMXCheckProfile(t *testing.T) {
+	bin := buildServer(t)
+	check := func(profile string, want int, env ...string) {
+		t.Helper()
+		cmd := exec.Command(bin, "receiving", "config", "--check-profile")
+		cmd.Env = append([]string{"KYPOST_TENANCY=multi", "KYPOST_RECEIVING_REMOTE=/missing/remote.json",
+			"KYPOST_DATABASE_URL_FILE=/missing/database", mxProfileEnv + "=" + profile,
+			"PUSH_RELAY_URL=", "APNS_RELAY_URL="}, env...)
+		out, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != want || (want == 0 && len(out) != 0) {
+			t.Fatalf("profile %q %v: want exit %d, got %v: %s", profile, env, want, err, out)
+		}
+	}
+	check("", 1)
+	check("unknown", 1)
+	check("8gib", 1, "KYPOST_RECEIVING_REMOTE=")
+	check("8gib", 1, "KYPOST_TENANCY=single")
+	for _, profile := range []string{"8gib", "16gib"} {
+		check(profile, 0)
+		for _, e := range mxLimitEnvs {
+			n := hostedMX[profile][e.Key]
+			check(profile, 0, e.Key+"="+strconv.Itoa(n))
+			check(profile, 1, e.Key+"="+strconv.Itoa(n-1))
+			check(profile, 1, e.Key+"="+strconv.Itoa(n+1))
+		}
+	}
+}
 
 func TestHostedMXProfileLimits(t *testing.T) {
 	for _, tc := range []struct {

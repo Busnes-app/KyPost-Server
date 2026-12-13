@@ -699,6 +699,12 @@ the 8 GiB overlay replaces it. A self-hosted single-tenant install (no
 `KYPOST_RECEIVING_REMOTE`) ignores the variable and keeps its own limits, set or unset. `16gib` is qualified by the 2 December runs below; `8gib` is **not yet
 qualified**: its sessions are extrapolated from them (see "`8gib` derivation").
 
+Before starting an MX, run `kypost-server receiving config --check-profile` in the same
+image with `KYPOST_TENANCY=multi`, a nonempty `KYPOST_RECEIVING_REMOTE` and the selected
+profile and limit settings. Exit 0 means the image accepts the profile and all four
+limits. Older images reject the flag. This check leaves the database, remote file,
+keys and network untouched. The launcher still checks TLS and fetches live domains.
+
 | Profile | Host | Container limit, no swap | Sessions (global / per peer) | Transactions per minute (global / per peer) |
 |---|---|---|---|---|
 | `16gib` (default) | dedicated 16 GiB host per MX | 14 GiB | 64 / 8 | 6,000 / 600 |

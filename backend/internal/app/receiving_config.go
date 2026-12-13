@@ -177,20 +177,25 @@ func mxConcurrency(hosted bool) (int, int, error) {
 	return global, peer, err
 }
 
+func mxLimits(hosted bool) (concurrency, ipConcurrency, rate, ipRate int, err error) {
+	concurrency, ipConcurrency, err = mxConcurrency(hosted)
+	if err != nil {
+		return
+	}
+	rate, err = mxLimit(config.ReceivingRatePerMinute, hosted)
+	if err != nil {
+		return
+	}
+	ipRate, err = mxLimit(config.ReceivingIPRatePerMinute, hosted)
+	return
+}
+
 // writeReceivingConfig checks the local settings and TLS files, then renders the profile
 // around destinations' domains.
 func writeReceivingConfig(ctx context.Context, executable, stateDir, address, host, certPath, keyPath, spamArgs, bindCodes, acceptCodes string, routed bool, loadConfig func(context.Context) (receivingConfigReply, error), output io.Writer) error {
 	// The hosted profile (an MX host, bindCodes set) serves every org in its cells.
 	hosted := bindCodes != ""
-	concurrency, ipConcurrency, err := mxConcurrency(hosted)
-	if err != nil {
-		return err
-	}
-	rate, err := mxLimit(config.ReceivingRatePerMinute, hosted)
-	if err != nil {
-		return err
-	}
-	ipRate, err := mxLimit(config.ReceivingIPRatePerMinute, hosted)
+	concurrency, ipConcurrency, rate, ipRate, err := mxLimits(hosted)
 	if err != nil {
 		return err
 	}
