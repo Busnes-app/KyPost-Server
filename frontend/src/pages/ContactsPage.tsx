@@ -73,11 +73,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
   const [formError, setFormError] = useState("");
 
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
-  // The account's real PGP identity (Security page), not the self-marked
-  // contact's own pgpKey field — that field is never kept in sync with
-  // whatever identity the account currently has (see handlePGPQRKey, which
-  // deliberately ignores it for the same reason), so it can't be trusted to
-  // show "your" key on your own contact card.
+  // Single-tenant self cards display the account identity used for QR sharing.
   const [myPgpKey, setMyPgpKey] = useState("");
   const [formOpen, setFormOpen] = useState(false);
   const [selectedUids, setSelectedUids] = useState<string[]>([]);
@@ -153,6 +149,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       // identical in the UI, and the second one silently hides every group
       // filter and every group a contact belongs to.
       .catch((error: unknown) => setStatus(`Failed to load contact groups: ${toErrorMessage(error, "unknown error")}`));
+    if (privateContacts()) return;
     void getPGPIdentity()
       .then((identity) => setMyPgpKey(identity.publicKey))
       .catch(() => setMyPgpKey(""));
@@ -500,9 +497,8 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
     );
   }
 
-  // For your own contact card, show the account's real PGP identity rather
-  // than this contact's own (unsynced) pgpKey field.
-  const selectedContactPgpKey = selectedContact?.isSelf ? myPgpKey : selectedContact?.pgpKey ?? "";
+  // Hosted recipient verification uses the stored certificates even for a self card.
+  const selectedContactPgpKey = selectedContact?.isSelf && !privateContacts() ? myPgpKey : selectedContact?.pgpKey ?? "";
 
   // The stored contact, not the live form, so a group does not close while it is being cleared.
   const editingContact = editingUid ? contacts.find((c) => c.uid === editingUid) : undefined;

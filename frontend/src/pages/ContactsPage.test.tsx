@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import * as book from "../lib/contactBook";
+import * as contacts from "../api/contacts";
+import * as groups from "../api/groups";
 import { ContactsPage } from "./ContactsPage";
 import { forgetChatPeople } from "../api/kymessage";
 
@@ -23,9 +26,25 @@ beforeEach(() => {
     return json({});
   });
 });
-afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
 describe("ContactsPage", () => {
+  it("offers both stored keys for confirmation on a hosted self card", async () => {
+    vi.spyOn(book, "privateContacts").mockReturnValue(true);
+    vi.spyOn(groups, "listGroups").mockResolvedValue([]);
+    vi.spyOn(contacts, "listContacts").mockResolvedValue([{
+      uid: "self", fn: "Dana", isSelf: true, rev: 1, createdAt: "", updatedAt: "",
+      pgpKey: "stored primary", pgpKeyFingerprint: "aaaabbbb",
+      pgpKeyV6: "stored secondary", pgpKeyV6Fingerprint: "ccccdddd"
+    }]);
+    render(<ContactsPage />);
+    await userEvent.click(await screen.findByText("Your contact card"));
+    expect(screen.getByText("stored primary")).toBeTruthy();
+    expect(screen.getByText("AAAA BBBB")).toBeTruthy();
+    expect(screen.getByText("CCCC DDDD")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Confirm key" })).toHaveLength(2);
+  });
+
   it("shows a refused key inside the open form, where the user can see it", async () => {
     render(<ContactsPage />);
     await userEvent.click(await screen.findByRole("button", { name: "New contact" }));

@@ -322,8 +322,7 @@ export function ContactDetailsDialog({
                         Remove key &amp; stop rediscovering
                       </button>
                     ) : null}
-                    {!selectedContact.isSelf &&
-                    (privateContacts() || selectedContact.pgpKeySource === "autocrypt") &&
+                    {(privateContacts() || (!selectedContact.isSelf && selectedContact.pgpKeySource === "autocrypt")) &&
                     !selectedContact.pgpKeyVerified &&
                     selectedContact.pgpKeyFingerprint ? (
                       <ConfirmPGPKey
@@ -339,7 +338,7 @@ export function ContactDetailsDialog({
                   </div>
                 ) : null}
 
-                {privateContacts() && !selectedContact.isSelf && selectedContact.pgpKeyV6 ? (
+                {privateContacts() && selectedContact.pgpKeyV6 ? (
                   <div className="contact-details-section">
                     <h4 className="contact-details-section-title">OpenPGP v6 public key</h4>
                     <PGPKeyInfo armoredKey={selectedContact.pgpKeyV6} />

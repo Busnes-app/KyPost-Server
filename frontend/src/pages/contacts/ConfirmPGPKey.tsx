@@ -33,8 +33,10 @@ export function ConfirmPGPKey({ contact, onConfirmed, secondary }: { contact: Co
   return (
     <div>
       <p className="contacts-muted">
-        This key is not confirmed, so their signatures show as unconfirmed. Ask {contact.fn} for
-        their key fingerprint, in person or by phone, and confirm only if it matches:
+        {contact.isSelf
+          ? "This key is saved on your contact card. Compare its fingerprint with your own trusted key before confirming."
+          : <>This key is not confirmed, so their signatures show as unconfirmed. Ask {contact.fn} for
+            their key fingerprint, in person or by phone, and confirm only if it matches:</>}
       </p>
       <p className="contacts-pgp-fingerprint">
         <code>{pinned.toUpperCase().replace(/(.{4})(?=.)/g, "$1 ")}</code>
