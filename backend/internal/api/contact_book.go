@@ -42,9 +42,10 @@ func (slots *bookReadSlots) acquire(user string) func() {
 	defer slots.mu.Unlock()
 	free, active := -1, 0
 	for i, owner := range slots.owners {
-		if owner == "" {
+		switch owner {
+		case "":
 			free = i
-		} else if owner == user {
+		case user:
 			active++
 		}
 	}
