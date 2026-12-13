@@ -569,40 +569,6 @@ describe("no two page-level status regions at once", () => {
   });
 });
 
-// The CardDAV app password is generated once and is not re-fetchable, so
-// unmounting the Devices tab while one is on screen destroys the only copy.
-// The guard that blocks the tab switch used to live on the Configuration page;
-// it moved here with the section, and this pins that it actually came along —
-// without it, one stray tab click silently loses the password.
-describe("CardDAV password blocks tab switches", () => {
-  it("refuses to leave the CardDAV tab while a generated password is showing", async () => {
-    const user = userEvent.setup();
-    postJSON.mockImplementation((url: string) => {
-      if (url === "/api/contacts/dav-password") {
-        return Promise.resolve({ password: "generated-app-password" });
-      }
-      return Promise.resolve({ ok: true });
-    });
-
-    renderPage("carddav");
-
-    const generate = await screen.findByRole("button", { name: /generate/i });
-    await user.type(screen.getByLabelText(/account password to generate/i), "account-password");
-    await user.click(generate);
-    await screen.findByText("generated-app-password");
-
-    await user.click(screen.getByRole("tab", { name: "Encryption" }));
-
-    expect(screen.getByRole("alert").textContent).toContain("before switching tabs");
-    expect(screen.getByRole("tab", { name: "CardDAV" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByText("generated-app-password")).toBeTruthy();
-
-    // The keyboard is held to the same rule: arrows move focus, Enter is refused.
-    await user.keyboard("{ArrowRight}{Enter}");
-    expect(screen.getByRole("tab", { name: "CardDAV" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByText("generated-app-password")).toBeTruthy();
-  });
-});
 
 describe("server recovery", () => {
   it("uploads only the envelope with derived step-up and the validated identity", async () => {
@@ -901,31 +867,6 @@ it("hosted accounts see no Sign-in, Encryption or CardDAV tab, and a link to Acc
 it("self-hosted accounts still see every tab", async () => {
   renderPage("mail");
   await screen.findByRole("tab", { name: "Sign-in" });
-  expect(screen.getAllByRole("tab")).toHaveLength(7);
+  expect(screen.getAllByRole("tab")).toHaveLength(6);
   expect(screen.queryByTestId("hosted-signin-note")).toBeNull();
-});
-
-it("hosted accounts with a leftover CardDAV password get a revoke-only view, never Generate", async () => {
-  const originalGet = getJSON.getMockImplementation();
-  getJSON.mockImplementation((url: string) => url === "/api/contacts/dav-password"
-    ? Promise.resolve({ configured: true })
-    : originalGet?.(url));
-  deleteJSON.mockResolvedValue({ ok: true });
-  vi.spyOn(window, "confirm").mockReturnValue(true);
-  renderPage("devices", { nativeOnly: true });
-  const revoke = await screen.findByRole("button", { name: "Revoke" });
-  expect(screen.queryByRole("button", { name: /generate/i })).toBeNull();
-  fireEvent.click(revoke);
-  await waitFor(() => expect(deleteJSON).toHaveBeenCalledWith("/api/contacts/dav-password", undefined));
-});
-
-it("hosted accounts without a CardDAV password see no CardDAV card", async () => {
-  const originalGet = getJSON.getMockImplementation();
-  getJSON.mockImplementation((url: string) => url === "/api/contacts/dav-password"
-    ? Promise.resolve({ configured: false })
-    : originalGet?.(url));
-  renderPage("devices", { nativeOnly: true });
-  await screen.findByRole("tab", { name: "Devices" });
-  await waitFor(() => expect(getJSON).toHaveBeenCalledWith("/api/contacts/dav-password"));
-  expect(screen.queryByTestId("carddav-revoke-only")).toBeNull();
 });

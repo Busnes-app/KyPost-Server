@@ -14,7 +14,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
-	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 func contactCreateStatus(t *testing.T, srv *Server, userID, armored string) *httptest.ResponseRecorder {
@@ -97,46 +96,6 @@ func TestContactUpdateResendingStoredKeyIsNotRevalidated(t *testing.T) {
 	got, _ := must2(store.Get(existing.UID))
 	if got.PGPKeyFingerprint != fp || got.PGPKeySource != contacts.PGPSourceManual || !got.PGPKeyVerified {
 		t.Fatalf("edit dropped key provenance: %+v", got)
-	}
-}
-
-// A CardDAV PUT from a client that drops KEY keeps the stored key and pin.
-func TestCardDAVPutWithoutKeyKeepsStoredKey(t *testing.T) {
-	srv := newTestServer(t)
-	u, err := srv.users.Create(context.Background(), "phone", "irrelevant-password", users.RoleUser)
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	ac := AuthContext{UserID: u.ID, Username: u.Username, Role: u.Role}
-	id, err := pgpmailtest.GenerateIdentity("Bob", "bob@example.com")
-	if err != nil {
-		t.Fatalf("GenerateIdentity: %v", err)
-	}
-	store := must1(srv.userContactsStore(u.ID))
-	if _, err := store.Upsert(contacts.Contact{
-		UID: "bob", FormattedName: "Bob", Emails: []contacts.ContactValue{{Value: "bob@example.com"}},
-		PGPKey: id.ArmoredPublicKey, PGPKeySource: contacts.PGPSourceManual, PGPKeyVerified: true,
-	}); err != nil {
-		t.Fatalf("Upsert: %v", err)
-	}
-
-	for _, card := range []string{
-		"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:bob\r\nFN:Bob Phone\r\nEMAIL:bob@example.com\r\nEND:VCARD\r\n",
-		"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:bob\r\nFN:Bob Phone\r\nEMAIL:bob@example.com\r\nKEY:garbage\r\nEND:VCARD\r\n",
-	} {
-		req := davAuthedRequest(ac, http.MethodPut, "/dav/"+u.Username+"/contacts/default/bob.vcf", bytes.NewReader([]byte(card)))
-		rec := httptest.NewRecorder()
-		srv.handleCardDAV(rec, req)
-		if rec.Code >= 300 {
-			t.Fatalf("PUT status = %d; body=%s", rec.Code, rec.Body.String())
-		}
-		got, _ := must2(store.Get("bob"))
-		if got.FormattedName != "Bob Phone" {
-			t.Fatalf("PUT did not land: %+v", got)
-		}
-		if got.PGPKey == "" || got.PGPKeyFingerprint != id.Fingerprint || !got.PGPKeyVerified {
-			t.Fatalf("PUT without a usable KEY wiped the key or pin: key=%t pin=%q", got.PGPKey != "", got.PGPKeyFingerprint)
-		}
 	}
 }
 

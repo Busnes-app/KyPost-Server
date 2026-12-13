@@ -37,7 +37,7 @@ func (d *Document) WriteWithReferences(body []byte, references []string) error {
 	}
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
-	revision, err := table.write(context.Background(), d.path, body, d.revision, 0, paths...)
+	revision, err := table.write(context.Background(), d.path, body, d.revision, 0, nil, paths...)
 	if err == nil {
 		d.revision = revision
 	}

@@ -107,7 +107,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 	if w := release(); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), gate) {
 		t.Fatalf("release with KyIdentity down: %d %s", w.Code, w.Body)
 	}
-	if w := px.call(px.b, http.MethodGet, "/api/contacts", "", nil); w.Code != http.StatusUnauthorized {
+	if w := px.call(px.b, http.MethodGet, "/api/contact-book", "", nil); w.Code != http.StatusUnauthorized {
 		t.Fatal("a member was served before KyIdentity confirmed the org", w.Code)
 	}
 	if o := orgRow(t, px.db, orgB); o.Receiving() != tenancy.ReceiveTemporary {

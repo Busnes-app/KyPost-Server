@@ -8,13 +8,13 @@ import { toErrorMessage } from "../../api/client";
 import { confirmContactPGPKey, type Contact } from "../../api/contacts";
 import { useAuth } from "../../auth";
 
-export function ConfirmPGPKey({ contact, onConfirmed }: { contact: Contact; onConfirmed: () => void | Promise<void> }) {
+export function ConfirmPGPKey({ contact, onConfirmed, secondary }: { contact: Contact; secondary?: boolean; onConfirmed: () => void | Promise<void> }) {
   const auth = useAuth();
   const ssoSession = auth.ssoSession ?? false;
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const pinned = contact.pgpKeyFingerprint ?? "";
+  const pinned = (secondary ? contact.pgpKeyV6Fingerprint : contact.pgpKeyFingerprint) ?? "";
 
   async function confirm() {
     setBusy(true);
@@ -33,8 +33,10 @@ export function ConfirmPGPKey({ contact, onConfirmed }: { contact: Contact; onCo
   return (
     <div>
       <p className="contacts-muted">
-        This key was taken from their mail and is not confirmed, so their signatures show as unconfirmed. Ask {contact.fn} for
-        their key fingerprint, in person or by phone, and confirm only if it matches:
+        {contact.isSelf
+          ? "This key is saved on your contact card. Compare its fingerprint with your own trusted key before confirming."
+          : <>This key is not confirmed, so their signatures show as unconfirmed. Ask {contact.fn} for
+            their key fingerprint, in person or by phone, and confirm only if it matches:</>}
       </p>
       <p className="contacts-pgp-fingerprint">
         <code>{pinned.toUpperCase().replace(/(.{4})(?=.)/g, "$1 ")}</code>

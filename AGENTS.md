@@ -148,6 +148,8 @@ Default section order:
 
 ## User Preferences
 
+- Hosted Contacts use the member keyring in the web client. Keep single-tenant native contact sync separate. CardDAV client, server and credential issuance are retired.
+
 - KyPost is the sole owner of new shared `kypost-net` bridges. Other suite Compose projects and containerized NPM join externally; preserve pre-existing manually owned networks as explicit legacy exceptions. `scripts/ensure-network.sh` performs network-only bootstrap; `docs/Reverse_Proxy_Networking.md` owns creation, proxy trust and migration instructions.
 
 - Repeatable native installation is the next product milestone before full redeployment and recovery/capacity qualification. Read [installer setup](docs/INSTALLER_SETUP.md) for KyQuickStart G7, target-held bundles and acceptance gates; installation success must distinguish applied configuration from observed external delivery/backup readiness.

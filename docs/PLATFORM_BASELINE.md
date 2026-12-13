@@ -640,7 +640,7 @@ are unchanged: without the header below every route serves the primary mailbox.
   route never returns plaintext. A message without a grant and a missing
   message both answer 404. Sending, search, attachment fetch, changes, import
   and export remain owner-only. Do not show owner actions for a shared mailbox.
-- Every other route (devices, pairing, notifications, contacts, CardDAV, PGP
+- Every other route (devices, pairing, notifications, contacts, PGP
   keys, settings, rule definitions, labels, import status and cancel) is per
   user and ignores the header;
   `/api/labels` reports labels discovered in the primary mailbox only.
@@ -652,15 +652,6 @@ are unchanged: without the header below every route serves the primary mailbox.
   opening the referenced message. Older notifications have no field: they
   belong to the primary.
 - Android adopts selection first; other clients keep the primary-only view.
-
-## Native CardDAV recovery
-
-Native account CardDAV Basic auth returns the existing 401 challenge while a
-restore hold is present, including when the password was cached. Offline native
-restore revokes the historical CardDAV app password; after qualified recovery,
-configure a new app password in each CardDAV client. Contact data remains retained.
-Legacy IMAP accounts keep their existing CardDAV behavior. This does not authorize
-restore hold release; see [RESTORE.md](RESTORE.md).
 
 ### Explicit native direct outbound mode
 

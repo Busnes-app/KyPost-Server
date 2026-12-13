@@ -1,27 +1,18 @@
 package api
 
 import (
-	"bytes"
-	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"path"
-	"strings"
-	"sync"
-	"time"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/brand"
+	"strings"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 
 	"github.com/ProtonMail/gopenpgp/v3/crypto"
 	"github.com/emersion/go-vcard"
-	"github.com/emersion/go-webdav"
-	"github.com/emersion/go-webdav/carddav"
 )
 
 // imServiceCatalog maps our fixed IM/social service codes to the
@@ -49,287 +40,6 @@ var imServiceCatalogReverse = func() map[string]string {
 	return m
 }()
 
-// davPrefix is the fixed mount point for the CardDAV surface. Address book
-// discovery paths (principal, home set, address book, address objects) are
-// all built under it per the depth-based resource typing that
-// emersion/go-webdav's carddav.Handler expects.
-const davPrefix = "/dav"
-
-// handleCardDAV mounts the CardDAV protocol handler for the caller's own
-// contacts. It is reached only after withDAVBasicAuth has authenticated the
-// request (session cookies are not accepted here — native CardDAV clients
-// only speak HTTP Basic Auth). When the request path names a username (i.e.
-// everything under davPrefix except the well-known discovery endpoint), it
-// must match the authenticated identity, or the request is rejected — this
-// keeps a valid app password from one account from being pointed at another
-// account's URL and getting a confusing response.
-func (s *Server) handleCardDAV(w http.ResponseWriter, r *http.Request) {
-	ac, ok := authFromContext(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
-		return
-	}
-	if rel, cut := strings.CutPrefix(r.URL.Path, davPrefix+"/"); cut {
-		segment, _, _ := strings.Cut(rel, "/")
-		if segment != "" && segment != ac.Username {
-			http.Error(w, "forbidden: address book belongs to a different user", http.StatusForbidden)
-			return
-		}
-	}
-	// Cap the request body (PUT, REPORT, ...) the same way the JSON
-	// contact-photo upload path does: without this, a PUT with an
-	// arbitrarily large body (e.g. a vCard carrying a huge base64 PHOTO data
-	// URI) would be fully buffered in memory and base64-decoded with no
-	// limit at all.
-	r.Body = http.MaxBytesReader(w, r.Body, maxContactPhotoBytes)
-	// Pre-scan a card-bearing body for pathological folding before go-webdav's
-	// decoder ever sees it.
-	//
-	// go-vcard unfolds with `l += ...` in a loop, which is quadratic, and it
-	// unfolds BEFORE validating, so a malformed card does not bail out early.
-	// checkVCardFolding exists for exactly this and had one call site, on the
-	// import route. This path cannot reuse it by wrapping the decoder, because
-	// the decode happens inside go-webdav and is never called from this repo —
-	// so the body has to be scanned and replaced here.
-	if r.Method == http.MethodPut || r.Method == http.MethodPost {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, "could not read request body", http.StatusBadRequest)
-			return
-		}
-		if err := checkVCardFolding(body); err != nil {
-			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
-			return
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		r.ContentLength = int64(len(body))
-	}
-	// PROPFIND and REPORT are the two methods that can produce a multistatus,
-	// which go-webdav buffers whole before encoding. maxAddressBookResponseBytes
-	// bounds one such response; this bounds how many of them one account can
-	// have in flight, so a stolen app password cannot multiply that ceiling by
-	// issuing broad queries in parallel. Per account, not global: one client's
-	// large address book must not stall everyone else's sync.
-	if r.Method == "PROPFIND" || r.Method == "REPORT" {
-		release, ok := acquireDAVMultistatusSlot(r.Context(), ac.UserID)
-		if !ok {
-			return // caller gave up while queued
-		}
-		defer release()
-	}
-	handler := &carddav.Handler{Backend: &contactsDAVBackend{server: s}, Prefix: davPrefix}
-	handler.ServeHTTP(w, r)
-}
-
-// davMultistatusSlots holds one capacity-1 slot per user ID. Bounded by the
-// number of accounts that have ever used CardDAV, so it is never swept.
-var davMultistatusSlots sync.Map
-
-// acquireDAVMultistatusSlot blocks until this account's slot is free, returning
-// the release func. It reports false if ctx ended first, in which case nothing
-// was acquired and there is no one left to answer.
-func acquireDAVMultistatusSlot(ctx context.Context, userID string) (func(), bool) {
-	v, _ := davMultistatusSlots.LoadOrStore(userID, make(chan struct{}, 1))
-	slot := v.(chan struct{})
-	select {
-	case slot <- struct{}{}:
-		return func() { <-slot }, true
-	case <-ctx.Done():
-		return nil, false
-	}
-}
-
-// contactsDAVBackend adapts contacts.Store to carddav.Backend. It resolves
-// the acting user from the AuthContext already injected into the request
-// context by withDAVBasicAuth (Backend methods only receive a context.Context,
-// not the *http.Request).
-type contactsDAVBackend struct {
-	server *Server
-}
-
-func (b *contactsDAVBackend) userAndStore(ctx context.Context) (AuthContext, *contacts.Store, error) {
-	ac, ok := authContextFromContext(ctx)
-	if !ok {
-		return AuthContext{}, nil, errors.New("missing auth context")
-	}
-	store, err := b.server.userContactsStore(ac.UserID)
-	if err != nil {
-		return AuthContext{}, nil, err
-	}
-	return ac, store, nil
-}
-
-func (b *contactsDAVBackend) CurrentUserPrincipal(ctx context.Context) (string, error) {
-	ac, ok := authContextFromContext(ctx)
-	if !ok {
-		return "", errors.New("missing auth context")
-	}
-	return path.Join(davPrefix, ac.Username) + "/", nil
-}
-
-func (b *contactsDAVBackend) AddressBookHomeSetPath(ctx context.Context) (string, error) {
-	ac, ok := authContextFromContext(ctx)
-	if !ok {
-		return "", errors.New("missing auth context")
-	}
-	return path.Join(davPrefix, ac.Username, "contacts") + "/", nil
-}
-
-// addressBookPath is the one, fixed address book every user has. There is no
-// multi-address-book support in v1.
-func (b *contactsDAVBackend) addressBookPath(ac AuthContext) string {
-	return path.Join(davPrefix, ac.Username, "contacts", "default") + "/"
-}
-
-func (b *contactsDAVBackend) objectPath(ac AuthContext, uid string) string {
-	return path.Join(b.addressBookPath(ac), uid+".vcf")
-}
-
-func uidFromObjectPath(p string) string {
-	return strings.TrimSuffix(path.Base(p), ".vcf")
-}
-
-func (b *contactsDAVBackend) ListAddressBooks(ctx context.Context) ([]carddav.AddressBook, error) {
-	ac, ok := authContextFromContext(ctx)
-	if !ok {
-		return nil, errors.New("missing auth context")
-	}
-	return []carddav.AddressBook{{
-		Path:        b.addressBookPath(ac),
-		Name:        "Contacts",
-		Description: brand.Name() + " contacts",
-	}}, nil
-}
-
-func (b *contactsDAVBackend) GetAddressBook(ctx context.Context, p string) (*carddav.AddressBook, error) {
-	books, err := b.ListAddressBooks(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, ab := range books {
-		if ab.Path == p {
-			return &ab, nil
-		}
-	}
-	return nil, webdav.NewHTTPError(http.StatusNotFound, errors.New("address book not found"))
-}
-
-func (b *contactsDAVBackend) CreateAddressBook(ctx context.Context, _ *carddav.AddressBook) error {
-	return webdav.NewHTTPError(http.StatusForbidden, errors.New("creating address books is not supported"))
-}
-
-func (b *contactsDAVBackend) DeleteAddressBook(ctx context.Context, _ string) error {
-	return webdav.NewHTTPError(http.StatusForbidden, errors.New("deleting the address book is not supported"))
-}
-
-func (b *contactsDAVBackend) GetAddressObject(ctx context.Context, p string, _ *carddav.AddressDataRequest) (*carddav.AddressObject, error) {
-	ac, store, err := b.userAndStore(ctx)
-	if err != nil {
-		return nil, err
-	}
-	c, ok, err := store.Get(uidFromObjectPath(p))
-	if err != nil {
-		return nil, err
-	}
-	if !ok || c.Deleted {
-		return nil, webdav.NewHTTPError(http.StatusNotFound, errors.New("contact not found"))
-	}
-	return &carddav.AddressObject{
-		Path:    p,
-		ETag:    c.ETag(),
-		ModTime: parseContactTime(c.UpdatedAt),
-		Card:    b.toVCard(ac.UserID, c),
-	}, nil
-}
-
-func (b *contactsDAVBackend) ListAddressObjects(ctx context.Context, p string, _ *carddav.AddressDataRequest) ([]carddav.AddressObject, error) {
-	ac, store, err := b.userAndStore(ctx)
-	if err != nil {
-		return nil, err
-	}
-	list, err := store.List()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]carddav.AddressObject, 0, len(list))
-	// Photo bytes are inlined as base64 data: URIs, and go-webdav builds the
-	// entire MultiStatus in memory before encoding it (its ServeMultiStatus
-	// carries a "TODO: streaming"). Contacts may share one photo by content
-	// hash — one file on disk, charged to the quota once — so the response
-	// could be orders of magnitude larger than anything stored. Budget it.
-	//
-	// The photo budget alone does not bound the response: no contact field has
-	// a length cap, so 10,000 contacts (MaxContactsPerUser) each carrying ~1 MiB
-	// of NOTE or PGP key text — the per-request JSON body ceiling — render to a
-	// multi-gigabyte multistatus that is built, held and encoded in memory.
-	// rendered bounds the whole response, photos included.
-	inlined, rendered := 0, 0
-	for _, c := range list {
-		card, photoBytes := b.toVCardWithPhotoBudget(ac.UserID, c, inlined < maxInlinedPhotoBytesPerResponse)
-		inlined += photoBytes
-		rendered += cardBytes(card)
-		if rendered > maxAddressBookResponseBytes {
-			// Fail closed rather than truncate: a short listing tells the
-			// client the missing contacts were deleted, and it deletes its
-			// local copies to match. An error leaves them alone.
-			return nil, webdav.NewHTTPError(http.StatusInsufficientStorage,
-				errors.New("address book is too large to serve in one CardDAV response"))
-		}
-		out = append(out, carddav.AddressObject{
-			Path:    b.objectPath(ac, c.UID),
-			ETag:    c.ETag(),
-			ModTime: parseContactTime(c.UpdatedAt),
-			Card:    card,
-		})
-	}
-	return out, nil
-}
-
-// cardBytes approximates what card costs once rendered — values, parameters
-// and property names. It is an accounting estimate, not an exact encoded
-// length; the budget it feeds is a backstop, not a quota shown to anyone.
-func cardBytes(card vcard.Card) int {
-	n := 0
-	for name, fields := range card {
-		for _, f := range fields {
-			if f == nil {
-				continue
-			}
-			n += len(name) + len(f.Value) + len(f.Group)
-			for pname, pvalues := range f.Params {
-				n += len(pname)
-				for _, v := range pvalues {
-					n += len(v)
-				}
-			}
-		}
-	}
-	return n
-}
-
-// toVCard resolves the per-user side data contactToVCard needs (group names,
-// photo bytes) that Contact itself only holds by reference (GroupIDs,
-// PhotoRef), then renders the vCard.
-func (b *contactsDAVBackend) toVCard(userID string, c contacts.Contact) vcard.Card {
-	return b.server.contactToVCardForUser(userID, c)
-}
-
-// maxInlinedPhotoBytesPerResponse bounds the photo bytes one multistatus may
-// inline. go-webdav buffers the whole response before encoding, and base64
-// inflates by ~1.37, so without a budget the peak heap for a single PROPFIND is
-// set by the caller's contact count rather than by anything they stored.
-const maxInlinedPhotoBytesPerResponse = 32 << 20
-
-// maxAddressBookResponseBytes bounds the rendered size of one address-book
-// listing, photos included.
-//
-// Set above anything the photo budget plus a full 10,000-contact book of
-// ordinary cards can reach (~32 MiB of photos and well under 10 MiB of text),
-// so a real address book never meets it — it exists only to stop contacts with
-// megabyte-sized free-text fields from setting the peak heap of a single
-// PROPFIND.
-const maxAddressBookResponseBytes = 64 << 20
-
 // maxValuesPerField bounds how many entries one repeatable vCard field family
 // may contribute to a stored contact.
 //
@@ -348,33 +58,8 @@ func appendCappedValue[T any](dst []T, v T) []T {
 	return append(dst, v)
 }
 
-// toVCardWithPhotoBudget renders c, inlining its photo only when the caller
-// still has budget. Returns the vCard and how many photo bytes it consumed.
-func (b *contactsDAVBackend) toVCardWithPhotoBudget(userID string, c contacts.Contact, allowPhoto bool) (vcard.Card, int) {
-	if !allowPhoto {
-		return b.server.contactToVCardForUser(userID, contactWithoutPhoto(c)), 0
-	}
-	card := b.server.contactToVCardForUser(userID, c)
-	if c.PhotoRef == "" {
-		return card, 0
-	}
-	data, _, ok := b.server.loadContactPhoto(userID, c.PhotoRef)
-	if !ok {
-		return card, 0
-	}
-	return card, len(data)
-}
-
-// contactWithoutPhoto is c with its photo reference cleared, so rendering it
-// resolves no photo bytes at all.
-func contactWithoutPhoto(c contacts.Contact) contacts.Contact {
-	c.PhotoRef = ""
-	return c
-}
-
 // contactToVCardForUser resolves a Contact's GroupIDs/PhotoRef references
 // against the given user's groups/photo storage and renders the vCard.
-// Shared by the CardDAV surface and vCard export.
 func (s *Server) contactToVCardForUser(userID string, c contacts.Contact) vcard.Card {
 	var groupNames []string
 	if len(c.GroupIDs) > 0 {
@@ -413,7 +98,6 @@ func (s *Server) contactToVCardForUser(userID string, c contacts.Contact) vcard.
 // contactFromVCardForUser parses an inbound vCard into a Contact, resolving
 // CATEGORIES names to GroupIDs (creating groups as needed) and storing an
 // inline PHOTO to disk as a PhotoRef, against the given user's storage.
-// Shared by the CardDAV surface and vCard import.
 func (s *Server) contactFromVCardForUser(userID, uid string, card vcard.Card) contacts.Contact {
 	parsed := contactFromVCard(uid, card)
 	c := parsed.contact
@@ -430,86 +114,7 @@ func (s *Server) contactFromVCardForUser(userID, uid string, card vcard.Card) co
 	return c
 }
 
-// QueryAddressObjects implements the addressbook-query REPORT. v1 does not
-// evaluate CARDDAV:filter prop-filters — it returns the full address book
-// (a safe superset of any real match set) rather than filtering server-side.
-// Clients that rely on server-side filtering will simply receive more
-// results than strictly necessary; this is a documented limitation, not a
-// correctness bug (see backend/internal/contacts/AGENTS.md).
-func (b *contactsDAVBackend) QueryAddressObjects(ctx context.Context, p string, query *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
-	return b.ListAddressObjects(ctx, p, &query.DataRequest)
-}
-
-func (b *contactsDAVBackend) PutAddressObject(ctx context.Context, p string, card vcard.Card, opts *carddav.PutAddressObjectOptions) (*carddav.AddressObject, error) {
-	ac, store, err := b.userAndStore(ctx)
-	if err != nil {
-		return nil, err
-	}
-	uid := uidFromObjectPath(p)
-
-	// Evaluate the If-Match/If-None-Match precondition atomically with the
-	// write (UpsertWithPrecondition holds the store's lock across both), so
-	// two concurrent PUTs racing the same precondition can't both pass the
-	// check and silently clobber each other.
-	precondition := contacts.ContactPrecondition{KeepAbsentPGPKey: true}
-	if opts != nil {
-		if opts.IfNoneMatch.IsSet() && opts.IfNoneMatch.IsWildcard() {
-			precondition.RequireAbsent = true
-		}
-		if opts.IfMatch.IsSet() {
-			etag, err := opts.IfMatch.ETag()
-			if err != nil {
-				return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, errors.New("etag mismatch"))
-			}
-			precondition.RequireETag = etag
-		}
-	}
-
-	updated, err := store.UpsertWithPrecondition(b.server.contactFromVCardForUser(ac.UserID, uid, card), precondition)
-	if errors.Is(err, contacts.ErrPreconditionFailed) {
-		if precondition.RequireAbsent {
-			return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, errors.New("contact already exists"))
-		}
-		return nil, webdav.NewHTTPError(http.StatusPreconditionFailed, errors.New("etag mismatch"))
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &carddav.AddressObject{
-		Path:    b.objectPath(ac, updated.UID),
-		ETag:    updated.ETag(),
-		ModTime: parseContactTime(updated.UpdatedAt),
-		Card:    card,
-	}, nil
-}
-
-func (b *contactsDAVBackend) DeleteAddressObject(ctx context.Context, p string) error {
-	_, store, err := b.userAndStore(ctx)
-	if err != nil {
-		return err
-	}
-	removed, err := store.Delete(uidFromObjectPath(p))
-	if err != nil {
-		return err
-	}
-	if !removed {
-		return webdav.NewHTTPError(http.StatusNotFound, errors.New("contact not found"))
-	}
-	return nil
-}
-
-func parseContactTime(v string) time.Time {
-	t, err := time.Parse(time.RFC3339, v)
-	if err != nil {
-		return time.Time{}
-	}
-	return t
-}
-
-// contactToVCard renders a Contact as a vCard 4.0 card for CardDAV GET/REPORT
-// responses. groupNames/photoData/photoContentType are resolved by the
-// caller (toVCard) since Contact itself only holds references (GroupIDs,
-// PhotoRef), not the group names or photo bytes.
+// contactToVCard renders a contact for local file export.
 func contactToVCard(c contacts.Contact, groupNames []string, photoData []byte, photoContentType string) vcard.Card {
 	card := make(vcard.Card)
 	card.SetValue(vcard.FieldVersion, "4.0")
@@ -650,7 +255,7 @@ type parsedVCardContact struct {
 	photoContentType string
 }
 
-// contactFromVCard maps an incoming vCard (from a CardDAV PUT) onto a
+// contactFromVCard maps an incoming vCard onto a
 // Contact, assigning uid as the identity regardless of what the card's own
 // UID property says — the DAV resource path is authoritative.
 func contactFromVCard(uid string, card vcard.Card) parsedVCardContact {
@@ -872,8 +477,7 @@ var errPrivateContactKey = errors.New("this is a private key; paste the public k
 
 // validateContactKey reports why a key is unusable as a contact's PGP trust
 // anchor, or nil. Every client-supplied contact key passes through it: JSON
-// create/update, mobile sync, and (via contactFromVCard) CardDAV PUT, CardDAV
-// pull and vCard import.
+// create/update, mobile sync and vCard import.
 //
 // Mirrors validateDiscoveredKey (WKD) and processor.validateAutocryptKey: the
 // key must parse, be neither revoked nor expired, and carry one of the

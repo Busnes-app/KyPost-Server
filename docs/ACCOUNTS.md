@@ -34,11 +34,11 @@ Accounts live in `/kypost/config/users.json`. The roles are `admin` and `user`.
 - Admins can also do the connecting. **Server > Default Mail Server** publishes
   host and port defaults that prefill every new user's Email Settings form; users
   still supply their own username and password. **Server > Manage Users > Mailbox**
-  writes a specific user's IMAP/SMTP and CardDAV-client credentials directly, with
+  writes a specific user's IMAP/SMTP credentials directly, with
   an optional lock. A locked user still sees the host and username on their
   Settings > Mail tabs, rendered read-only with a "managed by your administrator"
-  notice, and the server refuses their own writes. Send-As addresses, Mailbox
-  Rules, and the built-in CardDAV Access password are never admin-managed. Every
+  notice, and the server refuses their own writes. Send-As addresses and Mailbox
+  Rules are never admin-managed. Every
   admin assignment is logged with `user_id`, `admin_id`, and `managed`.
 - Deactivation is a soft delete. The user can no longer sign in. KyPost keeps
   their data on disk until you remove it manually.
@@ -46,7 +46,7 @@ Accounts live in `/kypost/config/users.json`. The roles are `admin` and `user`.
 
 Per-user data layout:
 
-- `/kypost/config/users/<userID>/`: encrypted IMAP credentials, `carddav-client.json` (encrypted CardDAV-client credentials), tuning prompt (`tuning.md`), notification preferences (`config.yaml`)
+- `/kypost/config/users/<userID>/`: encrypted IMAP credentials, tuning prompt (`tuning.md`), notification preferences (`config.yaml`)
 - `/kypost/state/users/<userID>/`: `state.db` — an SQLite database holding the mailbox checkpoint, the processed set, decision history, push subscriptions, and paired devices. SQLite runs in WAL mode, so `state.db-wal` and `state.db-shm` sit alongside it while the database is open and are part of the state, not scratch files.
 
 Upgrade from a single-admin installation: on the first start, KyPost imports the

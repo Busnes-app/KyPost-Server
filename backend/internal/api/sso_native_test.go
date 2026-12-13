@@ -888,7 +888,7 @@ func TestNativeDeviceLifetimeRenewalAndExpiry(t *testing.T) {
 			t.Fatalf("idle expired mail route = %d %s, want 401 session_expired", r.Code, r.Body)
 		}
 	}
-	rDev := nativeDeviceRequest(srv, http.MethodGet, "/api/contacts/sync", ex.DeviceID, ex.DeviceSecret, nil)
+	rDev := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", ex.DeviceID, ex.DeviceSecret, nil)
 	if rDev.Code != http.StatusUnauthorized || nativeErrorCode(rDev) != "session_expired" {
 		t.Fatalf("idle expired device route = %d %s, want 401 session_expired", rDev.Code, rDev.Body)
 	}
@@ -977,7 +977,7 @@ func TestNativeBackchannelLogoutAndTombstoneTiers(t *testing.T) {
 			t.Fatalf("revoked dev1 mail route = %d %s, want 401 device_revoked", r.Code, r.Body)
 		}
 	}
-	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/contacts/sync", dev1.DeviceID, dev1.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", dev1.DeviceID, dev1.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
 		t.Fatalf("revoked dev1 device route = %d %s, want 401 device_revoked", r.Code, r.Body)
 	}
 	// dev1 with WRONG secret gets generic 401 (NO device_revoked oracle).
@@ -1486,7 +1486,7 @@ func TestNativeDeviceAuthSSOStorageFaultReturns503(t *testing.T) {
 
 	assert503BothRoutes := func(label string) {
 		t.Helper()
-		for _, path := range []string{"/api/pgp/bootstrap", "/api/contacts/sync"} {
+		for _, path := range []string{"/api/pgp/bootstrap", "/api/client/version"} {
 			r := nativeDeviceRequest(srv, http.MethodGet, path, ex.DeviceID, ex.DeviceSecret, nil)
 			if r.Code != http.StatusServiceUnavailable {
 				t.Fatalf("%s on %s = %d %s, want 503 (never 401)", label, path, r.Code, r.Body)
@@ -1652,7 +1652,7 @@ func TestNativeDeviceLiveRowPlusTombstoneFaultRecovery(t *testing.T) {
 			t.Fatalf("live-row+tombstone mail route = %d %s, want 401 device_revoked", r.Code, r.Body)
 		}
 	}
-	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/contacts/sync", dev1.DeviceID, dev1.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
+	if r := nativeDeviceRequest(srv, http.MethodGet, "/api/client/version", dev1.DeviceID, dev1.DeviceSecret, nil); r.Code != http.StatusUnauthorized || nativeErrorCode(r) != "device_revoked" {
 		t.Fatalf("live-row+tombstone device route = %d %s, want 401 device_revoked", r.Code, r.Body)
 	}
 

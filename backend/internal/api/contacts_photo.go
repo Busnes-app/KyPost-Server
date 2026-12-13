@@ -42,7 +42,7 @@ const maxContactPhotoBytesPerUser = 200 << 20 // 200MB
 // advertised as supported and then rejected 100% of the time with "file is not
 // a decodable image". "image/webp" was exactly that — Go's standard library
 // has no webp decoder (as of 1.26), so every webp upload, direct or via an
-// inbound CardDAV vCard PHOTO, failed while loadContactPhoto below happily
+// inbound vCard PHOTO, failed while loadContactPhoto below happily
 // claimed to serve the type back.
 //
 // Restoring webp means a decoder, not a map entry: golang.org/x/image/webp
@@ -150,21 +150,17 @@ func (s *Server) storeContactPhoto(userID string, body []byte) (string, error) {
 		return "", errors.New("file is not a decodable image")
 	}
 
+	return s.storePhotoBytes(userID, body, ext, maxContactPhotoBytes, maxContactPhotoBytesPerUser)
+}
+
+func (s *Server) storePhotoBytes(userID string, body []byte, ext string, limit int, directoryLimit int64) (string, error) {
 	sum := sha256.Sum256(body)
 	ref := hex.EncodeToString(sum[:]) + "." + ext
 
 	path := s.userContactPhotoPath(userID, ref)
-	// Checked before writing, and skipped when the file is already there: the
-	// name is a content hash, so re-storing a picture the user already has
-	// overwrites it and adds nothing. Charging for it would refuse a no-op,
-	// which is how a CardDAV client that re-PUTs unchanged cards would hit the
-	// cap without ever growing anything.
-	// The per-photo cap is enforced HERE, not only at the HTTP entrances. The
-	// two upload handlers bound their bodies at maxContactPhotoBytes, but the
-	// vCard import and CardDAV client-sync paths reach this function under
-	// their own, larger limits, so an inline data: URI PHOTO could store a file
-	// well past the per-photo ceiling.
-	if len(body) > maxContactPhotoBytes {
+	// Content hashes let repeated uploads reuse the same storage. Apply
+	// the per-photo limit here too, including inline vCard photos.
+	if len(body) > limit {
 		return "", errors.New("contact photo is too large")
 	}
 
@@ -179,7 +175,7 @@ func (s *Server) storeContactPhoto(userID string, body []byte) (string, error) {
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
 		}
-		reserved := false
+		var reserve func(string) error
 		if errors.Is(readErr, os.ErrNotExist) {
 			used, uerr := s.contactPhotoBytesUsed(userID)
 			// Refuse when the quota cannot be measured. Skipping the check on a
@@ -189,18 +185,22 @@ func (s *Server) storeContactPhoto(userID string, body []byte) (string, error) {
 			if uerr != nil {
 				return fmt.Errorf("cannot verify photo quota: %w", uerr)
 			}
-			if used+int64(len(body)) > maxContactPhotoBytesPerUser {
-				return errors.New("contact photo storage is full for this account; remove some photos and try again")
+			if used+int64(len(body)) > directoryLimit {
+				return vol.ErrDirectoryFull
 			}
-			if err := s.photoPoolRoom(userID, int64(len(body))); err != nil {
-				return err
+			reserve = func(org string) error {
+				if !photo.IsTable() {
+					return s.photoPoolRoom(userID, int64(len(body)))
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				return s.orgPoolRoom(ctx, org, int64(len(body)))
 			}
-			reserved = true
 		}
-		if err := photo.WriteWithDirectoryLimit(body, maxContactPhotoBytesPerUser); err != nil {
+		if err := photo.WriteWithDirectoryAdmission(body, directoryLimit, reserve); err != nil {
 			return err
 		}
-		if reserved {
+		if reserve != nil {
 			s.markPhotoStorageDirty(userID)
 		}
 		return nil
@@ -261,7 +261,7 @@ func (s *Server) sweepContactPhotos(ctx context.Context, userID string) error {
 	if err != nil {
 		return err
 	}
-	if vol.OpenDocument(filepath.Join(s.userStateDir(userID), "contacts.json")).IsTable() {
+	if s.multiTenant() || vol.OpenDocument(filepath.Join(s.userStateDir(userID), "contacts.json")).IsTable() {
 		return store.SweepPhotos(ctx)
 	}
 	// The sweep deletes every photo file this set does not name, so a failed
@@ -300,7 +300,7 @@ func (s *Server) sweepContactPhotos(ctx context.Context, userID string) error {
 }
 
 // loadContactPhoto reads a previously stored photo back into memory (for
-// inlining as a CardDAV vCard PHOTO data: URI), returning its bytes and MIME
+// inlining as a vCard PHOTO data: URI), returning its bytes and MIME
 // content type. Returns ok=false if ref is empty or the file is missing.
 func (s *Server) loadContactPhoto(userID, ref string) (data []byte, contentType string, ok bool) {
 	if ref == "" {
@@ -344,7 +344,9 @@ func (s *Server) handleContactPhotoGet(w http.ResponseWriter, r *http.Request, u
 			http.Error(w, "failed to read photo", documentStatus(err, http.StatusInternalServerError))
 			return
 		}
-		w.Header().Set("Cache-Control", "private, no-cache")
+		if !s.multiTenant() {
+			w.Header().Set("Cache-Control", "private, no-cache")
+		}
 		w.Header().Set("ETag", fmt.Sprintf(`"document-%d"`, rev))
 		http.ServeContent(w, r, filepath.Base(path), time.Time{}, bytes.NewReader(body))
 		return
@@ -361,6 +363,8 @@ func (s *Server) handleContactPhotoGet(w http.ResponseWriter, r *http.Request, u
 	// replaced or deleted photo reuses this exact URL. no-cache still lets the
 	// browser keep the bytes; it just has to revalidate, which ServeFile
 	// answers from Last-Modified with a 304.
-	w.Header().Set("Cache-Control", "private, no-cache")
+	if !s.multiTenant() {
+		w.Header().Set("Cache-Control", "private, no-cache")
+	}
 	http.ServeFile(w, r, path)
 }

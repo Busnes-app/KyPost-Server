@@ -387,8 +387,8 @@ func TestTenancyK6RefusalsAnswer404(t *testing.T) {
 			t.Errorf("%s as staff: %d %s", r.key(), w.Code, w.Body)
 		}
 	}
-	if refused != 10 {
-		t.Errorf("found %d refused routes, want 10", refused)
+	if refused != 7 {
+		t.Errorf("found %d refused routes, want 7", refused)
 	}
 	for _, c := range []struct{ method, path string }{
 		{"POST", "/api/auth/login"}, {"GET", "/api/auth/login-params?username=x"},

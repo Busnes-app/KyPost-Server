@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -135,8 +136,21 @@ func TestTableDocumentsMemberErasureKeepsOtherMembersKey(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	px := newPurgeFixture(t)
 	mountServerDocuments(t, px.srv)
-	for _, m := range []orgMember{px.a, px.other, px.b} {
-		seedContact(px.orgFixture, m)
+	// Exercise sealed books for both members sharing an org key, and
+	// an unmigrated book in the other org. Hosted List hides both.
+	legacyUID := seedContact(px.orgFixture, px.b)
+	for _, m := range []orgMember{px.a, px.other} {
+		store, err := px.srv.userContactsStore(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, err := store.Snapshot()
+		if err != nil || len(before.Legacy) == 0 {
+			t.Fatal("expected legacy contacts before migration", err)
+		}
+		if err := store.Seal(before.Revision, contacts.SealedBook{Envelope: []byte("sealed-" + m.ID)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := px.srv.pickupStore.CreateClientSealed(px.other.ID, "other@example.test", "sealed-blob", time.Hour); err != nil {
 		t.Fatal(err)
@@ -158,8 +172,16 @@ func TestTableDocumentsMemberErasureKeepsOtherMembersKey(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if list, err := store.List(); err != nil || len(list) == 0 {
+		snap, err := store.Snapshot()
+		if err != nil {
 			t.Fatal("survivor cannot open contacts", err)
+		}
+		if m.ID == px.a.ID {
+			if snap.Book == nil || string(snap.Book.Envelope) != "sealed-"+m.ID || len(snap.Legacy) != 0 {
+				t.Fatal("same-org survivor lost encrypted contacts")
+			}
+		} else if snap.Book != nil || len(snap.Legacy) != 1 || snap.Legacy[0].UID != legacyUID {
+			t.Fatal("other org lost legacy contacts")
 		}
 	}
 }
@@ -260,8 +282,14 @@ func (v *contendedDocuments) Write(context.Context, string, []byte, int64) (int6
 func (*contendedDocuments) Remove(context.Context, string, int64) error    { return vol.ErrStale }
 func (*contendedDocuments) List(context.Context, string) ([]string, error) { return nil, nil }
 
+// Legacy JSON mutations and device sync remain available only on self-hosted servers.
+func selfHostedContactsFixture(t *testing.T) *orgFixture {
+	srv, u := newTestServerWithUser(t)
+	return &orgFixture{t: t, srv: srv, a: orgMember{User: u}}
+}
+
 func TestDocumentContentionAnswers503WithoutCreatingContact(t *testing.T) {
-	fx, _ := newOrgFixture(t)
+	fx := selfHostedContactsFixture(t)
 	fake := &contendedDocuments{}
 	release, err := vol.Mount(fx.srv.userStateDir(fx.a.ID), fake)
 	if err != nil {
@@ -281,7 +309,7 @@ func TestDocumentContentionAnswers503WithoutCreatingContact(t *testing.T) {
 }
 
 func TestDocumentTooLargeAnswers413WithoutCreatingContact(t *testing.T) {
-	fx, _ := newOrgFixture(t)
+	fx := selfHostedContactsFixture(t)
 	fake := &contendedDocuments{failure: vol.ErrTooLarge}
 	release, err := vol.Mount(fx.srv.userStateDir(fx.a.ID), fake)
 	if err != nil {
@@ -324,7 +352,7 @@ func TestDocumentGroupReadErrorPreservesContactAndStatus(t *testing.T) {
 	} {
 		for _, method := range []string{http.MethodPost, http.MethodPut, "sync"} {
 			t.Run(failure.name+"/"+method, func(t *testing.T) {
-				fx, _ := newOrgFixture(t)
+				fx := selfHostedContactsFixture(t)
 				uid := fx.created(fx.a, "/api/contacts", `{"fn":"original"}`, "uid")
 				var deviceID, secret string
 				if method == "sync" {

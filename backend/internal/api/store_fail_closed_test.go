@@ -15,8 +15,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpdiscovery"
-
-	"github.com/emersion/go-webdav/carddav"
 )
 
 // corruptContactsFile makes a user's contacts.json unreadable while leaving
@@ -188,53 +186,5 @@ func TestContactPhotoSweepStopsWhenTheAddressBookIsUnreadable(t *testing.T) {
 	}
 	if _, err := os.Stat(photoPath); err != nil {
 		t.Fatalf("sweep deleted a referenced photo after failing to read the address book: %v", err)
-	}
-}
-
-// TestCardDAVSyncReportsAFailureToSaveItsState covers the discarded write that
-// let this endpoint answer 200 after failing to persist the sync outcome.
-//
-// The payload it writes carries the discovered address-book path, the
-// timestamp and the counters. Dropping it means the next sync repeats
-// discovery and re-imports from scratch, while the UI reports a success whose
-// state was never recorded — the durable cursor never advanced.
-func TestCardDAVSyncReportsAFailureToSaveItsState(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("running as root: a read-only directory does not block writes")
-	}
-	allowLoopbackOutboundForTest(t)
-	backend := &fakeMultiBookBackend{prefix: "/carddav"}
-	mux := http.NewServeMux()
-	mux.Handle("/carddav/", &carddav.Handler{Backend: backend, Prefix: "/carddav"})
-	remote := httptest.NewServer(mux)
-	defer remote.Close()
-
-	srv := newTestServer(t)
-	userID := srv.mustBootstrapUserID(t)
-	// Keep the config-encryption key inside the test's own tempdir; the
-	// default path is not writable here.
-	srv.imapConfigKeyPath = filepath.Join(t.TempDir(), "imap-config.key")
-	cfgBody := `{"serverUrl":"` + remote.URL + `/carddav/` + fakeUsername + `","username":"` + fakeUsername + `","password":"irrelevant"}`
-	if rec := doWKDRoute(srv, userID, http.MethodPost, "/api/contacts/carddav-client/config", cfgBody); rec.Code != http.StatusOK {
-		t.Fatalf("save carddav config: status %d body=%s", rec.Code, rec.Body.String())
-	}
-
-	if rec := doWKDRoute(srv, userID, http.MethodPost, "/api/contacts/carddav-client/sync", ""); rec.Code != http.StatusOK {
-		t.Fatalf("precondition: sync failed while everything was writable: status %d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// Make only the config directory read-only. The contacts store lives in the
-	// state directory and stays writable, so the sync itself still succeeds and
-	// the write of its outcome is the single thing that fails.
-	cfgDir := filepath.Dir(srv.userCardDAVClientConfigPath(userID))
-	if err := os.Chmod(cfgDir, 0o500); err != nil {
-		t.Fatalf("chmod config dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o700) })
-
-	rec := doWKDRoute(srv, userID, http.MethodPost, "/api/contacts/carddav-client/sync", "")
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("sync answered %d after failing to persist its state, want 500: the UI would "+
-			"report a success whose cursor never advanced", rec.Code)
 	}
 }

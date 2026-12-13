@@ -15,6 +15,8 @@ imports the other; `api/` is the only place that knows about both.
 
 ## Local Contracts
 
+- Hosted groups migrate inside the encrypted contact snapshot. Only call `RetireLegacy` after that snapshot is durable. The independent CRUD contract below applies to single-tenant installations.
+
 - Storage is selected through `vol.OpenDocument` at construction. File mode retains the file behavior below; table mode reloads the row and CAS-retries the complete mutation. Keep new writers on that seam, including key-generation and privacy updates. Shared contracts: [../vol/AGENTS.md](../vol/AGENTS.md).
 
 - `Store` is instantiated per user directory (`groups.New(userStateDir)`),
@@ -30,7 +32,7 @@ imports the other; `api/` is the only place that knows about both.
   erased the user's memberships on the next contact write. See root
   `backend/AGENTS.md`.
 - Unlike `contacts.Store`, `Store.Delete` is a **hard delete**, not a
-  tombstone — groups aren't synced incrementally by CardDAV or mobile sync
+  tombstone — groups aren't synced incrementally by mobile sync
   today (a contacts-sync response embeds the full groups list rather than a
   delta), so there's nothing that needs to observe a group deletion after
   the fact. If group sync ever needs a delta/cursor, switch to the

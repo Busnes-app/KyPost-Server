@@ -24,14 +24,6 @@ const (
 	loginMaxFailures = 3
 	loginLockoutFor  = 15 * time.Minute
 
-	// davMaxFailures/davLockoutFor guard the CardDAV Basic Auth surface, keyed by
-	// client IP: usernames there are fixed account names and the password is
-	// server-generated, so the realistic abuse is one host burning CPU with
-	// password-KDF verifications. Looser than login's because sync clients legitimately retry a
-	// stale password several times before surfacing an error.
-	davMaxFailures = 10
-	davLockoutFor  = 15 * time.Minute
-
 	// mfaMaxFailures/mfaLockoutFor throttle second-factor verification per account
 	// across challenges, keyed on the challenge's UserID. The per-challenge attempt
 	// cap (mfa.Store) is not enough on its own: a password-holding attacker can mint
@@ -125,7 +117,7 @@ func (e *loginLockoutEntry) lastStrike() time.Time {
 // failureLockout is small in-memory, keyed strike/cooldown state: after
 // maxFailures failed attempts for a key, further attempts for that key are
 // rejected until lockoutFor has elapsed. handleLogin keys it by username+client
-// IP; withDAVBasicAuth keys it by client IP alone.
+// IP.
 type failureLockout struct {
 	mu          sync.Mutex
 	maxFailures int

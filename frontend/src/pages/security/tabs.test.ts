@@ -5,7 +5,7 @@ describe("resolveSecurityTab", () => {
   it("opens each real tab", () => {
     expect(resolveSecurityTab("signin")).toBe("signin");
     expect(resolveSecurityTab("devices")).toBe("devices");
-    expect(resolveSecurityTab("carddav")).toBe("carddav");
+    expect(resolveSecurityTab("carddav")).toBe("signin");
     expect(resolveSecurityTab("mail")).toBe("mail");
     expect(resolveSecurityTab("import")).toBe("import");
     expect(resolveSecurityTab("export")).toBe("export");

@@ -34,9 +34,6 @@ var errSharedUnavailable = errors.New("shared security state unavailable")
 // once, before Serve, on PostgreSQL only.
 func (s *Server) UseSharedState(st *state.Store) {
 	s.shared = st
-	if s.multiTenant() {
-		s.ensureHostedCardDAVCeilingEpoch(context.Background())
-	}
 	s.mfaChallenges.Share(st)
 	s.singleUse.shared = st
 	s.ssoStates.shared = st
@@ -45,7 +42,7 @@ func (s *Server) UseSharedState(st *state.Store) {
 	}
 	for name, l := range map[string]*failureLockout{
 		"login": s.loginLockout, "review-pairing": s.reviewPairingLockout, "login-ip": s.loginIPLockout,
-		"dav": s.davLockout, "mcp-ip": s.mcpLockout, "mcp-user": s.mcpUserLockout, "mfa": s.mfaLockout,
+		"mcp-ip": s.mcpLockout, "mcp-user": s.mcpUserLockout, "mfa": s.mfaLockout,
 		"password-change": s.passwordChangeLockout, "imap-login": s.imapLoginLockout, "device": s.deviceLockout,
 	} {
 		l.shared, l.name = st, "lockout:"+name

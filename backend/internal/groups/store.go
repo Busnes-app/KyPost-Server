@@ -313,3 +313,21 @@ func (s *Store) attemptDelete(id string) (bool, error) {
 	}
 	return false, nil
 }
+
+// RetireLegacy clears the frozen pre-encryption list after hosted migration.
+// A failed write is safe to retry on the next encrypted save.
+func (s *Store) RetireLegacy() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.document.Update(func() error {
+		if err := s.refreshFromDiskLocked(); err != nil {
+			return err
+		}
+		if len(s.groups) == 0 {
+			return nil
+		}
+		s.groups = []Group{}
+		s.seq++
+		return s.persistLocked()
+	})
+}

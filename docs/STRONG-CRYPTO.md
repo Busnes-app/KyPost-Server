@@ -31,7 +31,7 @@ administrator's request.
 | OIDC ID tokens (browser sign-in, step-up, native sign-on) | Verified by `coreos/go-oidc`; RS/PS 256–512 and ES256–512 only, never HMAC | Every RSA key in the provider's JWKS must have at least 2048 modulus bits, or the whole set is refused and sign-in fails (`backend/internal/sso/jwks_strength.go`). |
 | Native sign-on proof of possession | ECDSA P-256 / SHA-256, ephemeral app key named by the token's `cnf.spki#S256` | Any other curve or key type is refused; thumb compared in constant time (`backend/internal/api/native_signon.go`). |
 | OIDC back-channel logout tokens | `ky-primitives/oidcverify`, RS256 | RSA keys under 2048 bits are refused by `oidcverify`. |
-| OpenPGP public keys the server accepts (identity upload and ring update, contact JSON and mobile sync, CardDAV and vCard, WKD, keyserver, Autocrypt harvest) | Public v4 Ed25519 + Curve25519; additive internal v6 30/35 certificate | An allowlist on every key packet, read from the raw packets so a subkey go-crypto would skip is still seen: v4 primary EdDSA Ed25519 (22) or RSA-2048+; v4 subkeys those plus ECDH Curve25519 (18) and ML-KEM-768+X25519 (35); v6 primary Ed25519 (27) or ML-DSA-65+Ed25519 (30), v6 subkeys those plus X25519 (25) and 35. Everything else is refused with an error naming the version and algorithm, including other curves, v5 keys, a subkey of another version than its primary, pre-RFC 9980 code points 105/107 and level-5 31/36 (category 3 only, spec Q7) (`backend/internal/pgpmail/keypolicy.go`). A key stored before the allowlist keeps working. |
+| OpenPGP public keys the server accepts (identity upload and ring update, contact JSON and mobile sync, vCard, WKD, keyserver, Autocrypt harvest) | Public v4 Ed25519 + Curve25519; additive internal v6 30/35 certificate | An allowlist on every key packet, read from the raw packets so a subkey go-crypto would skip is still seen: v4 primary EdDSA Ed25519 (22) or RSA-2048+; v4 subkeys those plus ECDH Curve25519 (18) and ML-KEM-768+X25519 (35); v6 primary Ed25519 (27) or ML-DSA-65+Ed25519 (30), v6 subkeys those plus X25519 (25) and 35. Everything else is refused with an error naming the version and algorithm, including other curves, v5 keys, a subkey of another version than its primary, pre-RFC 9980 code points 105/107 and level-5 31/36 (category 3 only, spec Q7) (`backend/internal/pgpmail/keypolicy.go`). A key stored before the allowlist keeps working. |
 | Server OpenPGP (legacy server-held keys, incoming encryption) | Existing user and contact keys | New encryption and signatures refuse an RSA primary or selected subkey under 2048 bits (go-crypto's own floor is 2047), naming the key fingerprint (`backend/internal/pgpmail/keyfloor.go`). A stored key below the floor stays readable and old mail stays readable; the allowlist above refuses new ones. |
 | Autocrypt | Off; the account's v4 key | Outbound carries only the primary key, the From User ID and the current encryption subkey with their signatures, and no header over 10 KiB (counted without folding whitespace) is sent or parsed (`backend/internal/pgpmail/autocrypt.go`, `backend/internal/pgpautocrypt`). |
 | Browser OpenPGP | gopenpgp WASM generates v4 Ed25519/Curve25519; P4 adds v6 ML-DSA-65+Ed25519 / ML-KEM-768+X25519 without a key passphrase | Separate version/PQ delivery groups, matching signing certificate, v6 SEIPDv2 AES-256 OCB; self-encryption waits for current device readiness (`pgpClient.ts`, `pgp_keyring.go`, `state/pgp_v6.go`). RSA under 2048 bits refused for encryption, signing and signature trust ([PGP keys](PGP-KEYS.md)). |
@@ -55,8 +55,7 @@ administrator's request.
 Passwords are not keys: the browser derives an auth secret with PBKDF2-SHA256
 (600,000 iterations) and HKDF, and the server stores it as Argon2id. Recovery
 codes (60 bits) and six-digit TOTP codes are rate-limited authenticators, not
-keys. SHA-1 appears only where a protocol fixes it (the WKD local-part hash) and
-as a non-secret CardDAV path key.
+keys. SHA-1 appears only where a protocol fixes it (the WKD local-part hash).
 
 ## Enable the Go TLS profile
 
@@ -65,7 +64,7 @@ the diagnostic `only` mode. Go's TLS clients then accept only certificate chains
 whose every certificate, including a root you trust explicitly, uses RSA-2048+,
 ECDSA P-256/P-384/P-521 or Ed25519 keys, with FIPS-approved versions and cipher
 suites. That covers each TLS client in KyPost's code: IMAP, SMTP submission and
-the domain relay and explicit direct MX/STARTTLS transport, OIDC discovery/token/JWKS, CardDAV, WKD lookups, web and
+the domain relay and explicit direct MX/STARTTLS transport, OIDC discovery/token/JWKS, WKD lookups, web and
 native push, KyCalendar, KyRecovery, release checks and the pairing pin probe.
 Certificate and hostname verification stay on. A private CA does not waive the
 floor: replace a weak chain, never disable verification.
@@ -116,7 +115,7 @@ with their own key and TLS policy. This guide makes no claim about them:
 - **Ollama** and its model downloads, and **restic** for bulk backups. Both run
   in the KyPost container and inherit `GODEBUG`, but their behaviour under it
   is theirs.
-- **Remote IMAP/SMTP servers, relay providers, CardDAV, WKD and push services**
+- **Remote IMAP/SMTP servers, relay providers, WKD and push services**
   (Google FCM, Apple APNs, browser push services) and Cloudflare's hosted
   Workers, R2 and Email Routing TLS.
 - **Identity providers** (KyIdentity, Authentik, Keycloak and others): KyPost

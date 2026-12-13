@@ -248,17 +248,16 @@ func TestMCPAndOtherChannelsRefuseEachOthersCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	dav := func(password string) int {
-		r := httptest.NewRequest("PROPFIND", davPrefix+"/", nil)
+		r := httptest.NewRequest("PROPFIND", "/dav/", nil)
 		r.SetBasicAuth("carol", password)
 		rec := httptest.NewRecorder()
 		srv.routes().ServeHTTP(rec, r)
 		return rec.Code
 	}
-	if code := dav(davSecret); code == http.StatusUnauthorized {
-		t.Fatalf("the CardDAV password itself was refused (%d); the test is not exercising CardDAV", code)
-	}
-	if code := dav(tok); code != http.StatusUnauthorized {
-		t.Errorf("agent token over CardDAV: %d, want 401", code)
+	for _, credential := range []string{davSecret, tok} {
+		if code := dav(credential); code != 404 && code != 405 {
+			t.Errorf("retired DAV endpoint: %d", code)
+		}
 	}
 	if rec := rawMCP(t, srv, listToolsRPC, bearerHeader(davSecret)); rec.Code != http.StatusUnauthorized {
 		t.Errorf("CardDAV password over /mcp: %d, want 401", rec.Code)

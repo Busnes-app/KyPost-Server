@@ -7,7 +7,7 @@ pointer at each setting.
 ## Why it matters
 
 Every IP-keyed control depends on the peer address being the caller's: the
-login, CardDAV, device and proof-of-work lockouts, the WKD rate limit, and the
+login, device and proof-of-work lockouts, the WKD rate limit, and the
 address the MFA sign-in push reports.
 
 Traffic that crosses from one Docker network to another — or that leaves and

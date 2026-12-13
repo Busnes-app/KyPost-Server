@@ -22,64 +22,6 @@ func fakeLockoutClock(l *failureLockout) (advance func(time.Duration)) {
 // The IP window is measured from failures. Successful traffic from the same
 // address must neither keep old failures alive past it nor forgive failures
 // still inside it.
-func TestDAVLockoutWindowRunsFromFailures(t *testing.T) {
-	srv := newTestServer(t)
-	all, err := srv.users.List()
-	if err != nil || len(all) == 0 {
-		t.Fatalf("no test user available: %v", err)
-	}
-	u := all[0]
-	hash, err := users.HashPassword(context.Background(), "dav-app-password")
-	if err != nil {
-		t.Fatalf("HashPassword: %v", err)
-	}
-	if err := srv.writeDAVPassword(u.ID, davPasswordFile{Hash: hash, CreatedAt: time.Now().UTC().Format(time.RFC3339)}); err != nil {
-		t.Fatalf("writeDAVPassword: %v", err)
-	}
-	const maxFailures = 3
-	srv.davLockout = newFailureLockout(maxFailures, davLockoutFor)
-	advance := fakeLockoutClock(srv.davLockout)
-
-	const ip = "203.0.113.40:40000"
-	fail := func(want int) {
-		t.Helper()
-		if rec := davRequest(srv, u.Username, "wrong", ip); rec.Code != want {
-			t.Fatalf("failed attempt: status = %d, want %d", rec.Code, want)
-		}
-	}
-	poll := func() {
-		t.Helper()
-		if rec := davRequest(srv, u.Username, "dav-app-password", ip); rec.Code == http.StatusUnauthorized || rec.Code == http.StatusTooManyRequests {
-			t.Fatalf("polling with the correct password: status = %d", rec.Code)
-		}
-	}
-
-	// Expiry: failures followed by 20 minutes of polling are forgotten.
-	for range maxFailures - 1 {
-		fail(http.StatusUnauthorized)
-	}
-	for range 4 {
-		advance(5 * time.Minute)
-		poll()
-	}
-	for range maxFailures {
-		fail(http.StatusUnauthorized)
-	}
-	fail(http.StatusTooManyRequests)
-
-	// Accumulation: failures 14 minutes apart, polled between, still lock.
-	advance(davLockoutFor)
-	for range maxFailures - 1 {
-		fail(http.StatusUnauthorized)
-		advance(7 * time.Minute)
-		poll()
-		advance(7 * time.Minute)
-	}
-	fail(http.StatusUnauthorized)
-	fail(http.StatusTooManyRequests)
-}
-
-// Same contract on the login per-IP budget.
 func TestLoginIPLockoutWindowRunsFromFailures(t *testing.T) {
 	srv := newTestServer(t)
 	srv.loginRateLimiter = nil

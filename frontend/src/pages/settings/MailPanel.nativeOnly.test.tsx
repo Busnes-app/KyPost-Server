@@ -18,7 +18,6 @@ vi.mock("../../settings/sections/OutOfOffice", () => ({ OutOfOffice: () => null 
 vi.mock("../../settings/sections/Forwarding", () => ({ Forwarding: () => null }));
 vi.mock("../../settings/sections/KyCalendar", () => ({ KyCalendar: () => null }));
 vi.mock("../../settings/sections/KyPulse", () => ({ KyPulse: () => null }));
-vi.mock("../../settings/sections/CardDavClient", () => ({ CardDavClient: () => null }));
 vi.mock("../../settings/sections/Filters", () => ({ Filters: () => null }));
 vi.mock("../../settings/sections/BlockedSenders", () => ({ BlockedSenders: () => null }));
 
@@ -70,14 +69,14 @@ it("ServerPanel hides Default Mail Server in native-only mode and keeps it in se
   expect(screen.getByRole("tab", { name: "Default Mail Server" })).toBeTruthy();
 });
 
-it("MailPanel hides the CardDAV client for hosted accounts only", () => {
+it("MailPanel hides the CardDAV client for all accounts", () => {
   auth.value = { authenticated: true, nativeOnly: true };
   render(<MemoryRouter initialEntries={["/settings/mail"]}><MailPanel /></MemoryRouter>);
   expect(screen.queryByRole("tab", { name: "CardDAV client" })).toBeNull();
   cleanup();
   auth.value = { authenticated: true };
   render(<MemoryRouter initialEntries={["/settings/mail"]}><MailPanel /></MemoryRouter>);
-  expect(screen.getByRole("tab", { name: "CardDAV client" })).toBeTruthy();
+  expect(screen.queryByRole("tab", { name: "CardDAV client" })).toBeNull();
 });
 
 it("MailPanel hides Send-as addresses and KyPulse, and their intro words, for hosted accounts only", () => {

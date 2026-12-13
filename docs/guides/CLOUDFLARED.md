@@ -271,7 +271,6 @@ complete an Access login. Without bypass rules these break:
 - The mobile app: pairing registration (`/api/notifications/native/register`),
   notification pull, MFA push approval and contact sync (`/api/...` routes the
   app calls with its device credential).
-- CardDAV clients: `/.well-known/carddav` and `/dav/`.
 - External recipients opening pickup links: `/pickup/...`.
 - Other mail clients looking up your keys over WKD: `/.well-known/openpgpkey/`.
 - Your identity provider's back-channel logout, if you use SSO:

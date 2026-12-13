@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -96,4 +97,13 @@ func TestSSRFSafeHTTPClientLeaksNoConnections(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+func allowLoopbackOutboundForTest(t *testing.T) {
+	t.Helper()
+	oldGuard, oldDial := outboundIPGuard, outboundDial
+	outboundIPGuard = func(net.IP) bool { return false }
+	outboundDial = (&net.Dialer{}).DialContext
+	t.Cleanup(func() {
+		outboundIPGuard, outboundDial = oldGuard, oldDial
+	})
 }

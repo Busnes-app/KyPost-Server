@@ -2,12 +2,14 @@ package vol
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
@@ -273,3 +275,30 @@ func (d *Document) Update(operation func() error) error {
 }
 
 func (d *Document) IsTable() bool { return d.file == "" }
+
+// ObserveModified records the same incarnation whose timestamp was observed,
+// so RemoveIfUnchanged cannot delete a later upload. File callers must hold
+// the writer lock across observation and removal.
+func (d *Document) ObserveModified(ctx context.Context) (time.Time, error) {
+	if d.file != "" {
+		info, err := os.Stat(d.file)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return info.ModTime(), nil
+	}
+	t, ok := d.volume.(*Table)
+	if !ok || CheckPath(d.path) != nil {
+		return time.Time{}, ErrPath
+	}
+	var rev, millis int64
+	err := t.db.QueryRowContext(ctx, "SELECT revision, updated_at FROM documents WHERE root=? AND path=?", t.root, d.path).Scan(&rev, &millis)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, os.ErrNotExist
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	d.revision = rev
+	return time.UnixMilli(millis), nil
+}

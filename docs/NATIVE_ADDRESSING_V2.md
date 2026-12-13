@@ -157,7 +157,7 @@ and what backups of older releases hold.
   Code that enumerates `$STATE/users/*` as users is unaffected.
 - Device, pairing, subscriber, notification and sorter writes always go to the
   primary `state.db`, opened with the primary mailbox's source.
-- Per-user configuration under `config/users/<userID>/` (CardDAV, settings) stays
+- Per-user configuration under `config/users/<userID>/` (settings) stays
   keyed by user.
 
 ## Behaviour
@@ -243,7 +243,7 @@ mailboxes and addresses; mail endpoints may select a mailbox with an
   `GET /api/mailboxes` omits disabled mailboxes.
 - Every mail cache (`userStores`, `userMailCache`, `userMail`, the poller's clients)
   is keyed by mailbox ID.
-- Per-user endpoints (devices, pairing, CardDAV, PGP keys, settings) ignore the
+- Per-user endpoints (devices, pairing, PGP keys, settings) ignore the
   header.
 - Push and pull notifications carry the mailbox ID.
 

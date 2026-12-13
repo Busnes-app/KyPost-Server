@@ -47,7 +47,6 @@ func (s *Server) UseTenancy(db *sql.DB, staffOrg string, cells []string) {
 		}
 		s.ssoLifecycle.Purged = s.mailboxPurged
 	}
-	s.ensureHostedCardDAVCeilingEpoch(context.Background())
 }
 
 func (s *Server) orgGate() *tenancy.Gate {

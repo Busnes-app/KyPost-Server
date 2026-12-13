@@ -125,10 +125,10 @@ var errSealed = errors.New("vol: document authentication failed")
 // Write compares the revision before creating a key. The data key and sealed document
 // commit together, after locking the retained owner account.
 func (t *Table) Write(ctx context.Context, path string, body []byte, rev int64) (int64, error) {
-	return t.write(ctx, path, body, rev, 0)
+	return t.write(ctx, path, body, rev, 0, nil)
 }
 
-func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit int64, references ...string) (int64, error) {
+func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit int64, reserve func(string) error, references ...string) (int64, error) {
 	if err := checkWrite(path, body, rev); err != nil {
 		return 0, err
 	}
@@ -171,8 +171,9 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 			return 0, ErrDirectoryFull
 		}
 	}
+	var org string
 	if own != "" {
-		org, err := t.orgFor(ctx, own)
+		org, err = t.orgFor(ctx, own)
 		if err != nil {
 			return 0, err
 		}
@@ -240,6 +241,13 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 			return 0, ErrStale
 		}
 		return 0, err
+	}
+	// Only the winning INSERT can spend external storage headroom. All
+	// revision checks are complete and a refusal rolls back this row.
+	if rev == 0 && reserve != nil {
+		if err := reserve(org); err != nil {
+			return 0, err
+		}
 	}
 	return revision, tx.Commit()
 }

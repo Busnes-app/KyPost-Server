@@ -38,14 +38,13 @@ export const LOG_LEVEL_OPTIONS = ["trace", "debug", "info", "warn", "error", "fa
 /**
  * The Configuration tabs, in the order they render.
  *
- * `notifications` sits with `email` and `carddav` in the everyone-sees-it set
+ * `notifications` sits with `email` in the everyone-sees-it set
  * because notification delivery is a per-account preference, not system
  * configuration — the admin-only tabs are the ones backed by the global config.
  */
 export const CONFIG_TABS = [
   "application",
   "email",
-  "carddav",
   "notifications",
   "labels",
   "llm",

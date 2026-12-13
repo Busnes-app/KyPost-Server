@@ -6,21 +6,14 @@
  * These are the eyebrow labels the cards already carried — "Approvals" is gone
  * because approving a sign-in is something a device does, so it belongs with the
  * devices rather than beside them.
- *
- * CardDAV access is its own tab rather than a card under Devices: it is a
- * credential you issue for an app, not a device you paired, and it owns a
- * one-time secret whose loss is unrecoverable — which is hard to notice
- * appended below a device list. AI agents is its own tab for the same reason:
- * it issues one-time tokens, for agents rather than apps.
  */
-export const SECURITY_TABS = ["signin", "devices", "carddav", "agents", "mail", "import", "export"] as const;
+export const SECURITY_TABS = ["signin", "devices", "agents", "mail", "import", "export"] as const;
 
 export type SecurityTab = (typeof SECURITY_TABS)[number];
 
 export const SECURITY_TAB_LABELS: Record<SecurityTab, string> = {
   signin: "Sign-in",
   devices: "Devices",
-  carddav: "CardDAV",
   agents: "AI agents",
   // "Encryption", not "Mail": the tab holds nothing but the PGP key and who
   // can read with it, and "Mail" collided with the top-level Mail nav item
@@ -39,18 +32,10 @@ export const SECURITY_TAB_LABELS: Record<SecurityTab, string> = {
  */
 const HOSTED_HIDDEN_TABS: readonly SecurityTab[] = ["signin", "mail"];
 
-/**
- * The one switch for CardDAV on hosted accounts (this tab and the Mail
- * settings "CardDAV client" entry). Flip to true to bring it back; the server
- * refuses minting a CardDAV password in multi-tenant mode too, so lift that
- * with it.
- */
-export const HOSTED_CARDDAV_ENABLED = false;
-
 /** The tabs this flavour shows, in order. */
 export function visibleSecurityTabs(hosted: boolean): SecurityTab[] {
   return SECURITY_TABS.filter(
-    (tab) => !hosted || (!HOSTED_HIDDEN_TABS.includes(tab) && (tab !== "carddav" || HOSTED_CARDDAV_ENABLED))
+    (tab) => !hosted || !HOSTED_HIDDEN_TABS.includes(tab)
   );
 }
 

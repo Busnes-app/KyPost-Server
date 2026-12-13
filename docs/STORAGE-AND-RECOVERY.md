@@ -21,7 +21,7 @@ Important files:
 
 - `/kypost/config/config.yaml` (global system config)
 - `/kypost/config/users.json` (user accounts and roles)
-- `/kypost/config/users/<userID>/` (per-user IMAP credentials, CardDAV-client credentials, tuning, notification preferences)
+- `/kypost/config/users/<userID>/` (per-user IMAP credentials, tuning, notification preferences)
 - `/kypost/config/mail-defaults.json` (admin-published instance-wide host and port defaults, no credentials)
 - `/kypost/config/sso-lifecycle.json` (accepted SSO logout tokens, directory revision/access fences, verified SCIM desired resources and the native-provisioning initialization fence; temporary replay records expire)
 - `/kypost/config/native-provisioning.json` (internal account, mailbox and address ledger, version 2: reservations, preparation status and address generations; keep with lifecycle and mailbox/state data during recovery; provisioning is opt-in via KYPOST_NATIVE_MAIL)

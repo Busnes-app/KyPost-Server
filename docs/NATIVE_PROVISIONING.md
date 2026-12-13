@@ -685,7 +685,7 @@ the caller's mailboxes (absent, or the caller's user ID, is the primary). It is
 resolved through the ledger on every request after authentication; an unknown,
 foreign or disabled mailbox answers `404 {"error":"mailbox not found"}` before
 any storage is opened (an administrator subject gets the usual 403). Per-user
-endpoints (devices, pairing, contacts, CardDAV, PGP keys, settings, rule
+endpoints (devices, pairing, contacts, PGP keys, settings, rule
 definitions) ignore it; `/api/labels` reports the primary mailbox's labels.
 The web client lists the mailboxes in its sidebar when there is more than one
 and sends the header for an extra one on its mail routes; compose sends from
@@ -941,12 +941,12 @@ message, under the settings lock) and shutdown are the file import's.
   names, else 400 naming the folder. Missing folders are created as the job
   reaches them.
 - SSRF: the host is resolved once (`netguard.IsPrivateOrReserved`, the guard the
-  CardDAV and UnifiedPush clients share). Any loopback, private, link-local,
+  UnifiedPush clients share). Any loopback, private, link-local,
   CGNAT, multicast, unspecified or reserved answer, IPv4-mapped forms included,
   refuses the name (400), so it cannot pair a public address with an internal
   one. The connection goes to that validated IP and the job reuses it, while TLS
   verifies the certificate for the host name (system roots, TLS 1.2 or newer).
-  Unlike the CardDAV guard, `SANDBOX_PRIVATE_HOSTS` does not apply.
+  `SANDBOX_PRIVATE_HOSTS` does not apply.
 - The client is `imap.ImportSource`, not go-imap: that library dials the host
   name itself, again on every automatic reconnect, keeps certificate checks in a
   process-wide variable, has no STARTTLS and buffers whole responses. Its

@@ -1,8 +1,9 @@
+import { migrateWithoutMissingPhotos, MissingContactPhoto, privateContacts } from "../lib/contactBook";
+import { downloadBook } from "../lib/contactFiles";
 import { FormEvent, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react";
 import { toErrorMessage } from "../api/client";
 import {
   bulkDeleteContacts,
-  contactPhotoUrl,
   createContact,
   dedupeContacts,
   deleteContact,
@@ -42,7 +43,7 @@ import {
   type FormState
 } from "./contacts/formState";
 import { PGPKeyInfo } from "./contacts/PGPKeyInfo";
-import { ContactAvatar } from "./contacts/ContactAvatar";
+import { ContactAvatar, ContactPhoto } from "./contacts/ContactAvatar";
 import { ContactDetailsDialog } from "./contacts/ContactDetailsDialog";
 import { ChevronIcon, CloseIcon, MoreIcon, PlusIcon } from "./read/icons";
 import { openNewMeeting } from "../lib/meetingLink";
@@ -60,6 +61,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
   const [pgpLookupBusy, setPgpLookupBusy] = useState(false);
   const [photoUploading, setPhotoUploading] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [missingPhoto, setMissingPhoto] = useState(false);
   const [status, setStatus] = useState("");
   const [busyId, setBusyId] = useState("");
   const [deduping, setDeduping] = useState(false);
@@ -72,11 +74,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
   const [formError, setFormError] = useState("");
 
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
-  // The account's real PGP identity (Security page), not the self-marked
-  // contact's own pgpKey field — that field is never kept in sync with
-  // whatever identity the account currently has (see handlePGPQRKey, which
-  // deliberately ignores it for the same reason), so it can't be trusted to
-  // show "your" key on your own contact card.
+  // Single-tenant self cards display the account identity used for QR sharing.
   const [myPgpKey, setMyPgpKey] = useState("");
   const [formOpen, setFormOpen] = useState(false);
   const [selectedUids, setSelectedUids] = useState<string[]>([]);
@@ -136,8 +134,25 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
   async function refresh() {
     try {
       await loadContacts();
+      setMissingPhoto(false);
     } catch (error: unknown) {
+      setMissingPhoto(error instanceof MissingContactPhoto);
       setStatus(`Failed to load contacts: ${toErrorMessage(error, "unknown error")}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function retryMigration() {
+    setLoading(true);
+    try {
+      const omitted = await migrateWithoutMissingPhotos();
+      setMissingPhoto(false);
+      await loadContacts();
+      setGroups(await listGroups());
+      setStatus(`Contacts encrypted. Skipped ${omitted} missing photo${omitted === 1 ? "" : "s"}.`);
+    } catch (error) {
+      setStatus(toErrorMessage(error, "Could not complete migration."));
     } finally {
       setLoading(false);
     }
@@ -152,6 +167,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       // identical in the UI, and the second one silently hides every group
       // filter and every group a contact belongs to.
       .catch((error: unknown) => setStatus(`Failed to load contact groups: ${toErrorMessage(error, "unknown error")}`));
+    if (privateContacts()) return;
     void getPGPIdentity()
       .then((identity) => setMyPgpKey(identity.publicKey))
       .catch(() => setMyPgpKey(""));
@@ -332,8 +348,12 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       // server, so use errorCount (falling back to errors.length for
       // resilience) rather than assuming the array length is the total.
       const errorTotal = result.errorCount ?? result.errors.length;
-      setStatus(`Imported ${result.imported} contact${result.imported === 1 ? "" : "s"}.${errorTotal > 0 ? ` (${errorTotal} error${errorTotal === 1 ? "" : "s"})` : ""}`);
+      const photoNotice = result.omittedPhotos
+        ? ` ${result.omittedPhotos} photo${result.omittedPhotos === 1 ? " was" : "s were"} omitted. Each contact supports one embedded JPEG, PNG, GIF or WebP up to 5 MiB.`
+        : "";
+      setStatus(`Imported ${result.imported} contact${result.imported === 1 ? "" : "s"}.${errorTotal > 0 ? ` (${errorTotal} error${errorTotal === 1 ? "" : "s"})` : ""}${photoNotice}`);
       await refresh();
+      if (privateContacts()) setGroups(await listGroups());
       if (importFileInputRef.current) {
         importFileInputRef.current.value = "";
       }
@@ -495,9 +515,8 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
     );
   }
 
-  // For your own contact card, show the account's real PGP identity rather
-  // than this contact's own (unsynced) pgpKey field.
-  const selectedContactPgpKey = selectedContact?.isSelf ? myPgpKey : selectedContact?.pgpKey ?? "";
+  // Hosted recipient verification uses the stored certificates even for a self card.
+  const selectedContactPgpKey = selectedContact?.isSelf && !privateContacts() ? myPgpKey : selectedContact?.pgpKey ?? "";
 
   // The stored contact, not the live form, so a group does not close while it is being cleared.
   const editingContact = editingUid ? contacts.find((c) => c.uid === editingUid) : undefined;
@@ -509,7 +528,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       <header className="ky-page-head">
         <div>
           <h1 className="ky-page-title">Contacts</h1>
-          <p className="ky-page-lede">Your address book. Phones and mail apps can sync it over CardDAV.</p>
+          <p className="ky-page-lede">{privateContacts() ? "Your contacts and groups are end-to-end encrypted." : "Manage your contacts and groups."}</p>
         </div>
         <div className="contacts-header-actions">
           <button type="button" popoverTarget={contactActionsId}>More actions</button>
@@ -544,12 +563,23 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
           ) : null}
           {!loading && contacts.length > 0 ? (
             <>
+              {privateContacts() ? (["vcard", "csv"] as const).map(format => (
+                <button key={format} type="button" className="contacts-action" onClick={() => void downloadBook(contacts, format, groups)
+                  .catch(error => setStatus(toErrorMessage(error, "Could not export contacts.")))}>
+                  Export {format === "vcard" ? "vCard" : "CSV"}
+                </button>
+              )) : <>
               <a href={exportContactsUrl("vcard")} className="contacts-action" download="contacts.vcf">
                 Export vCard
               </a>
               <a href={exportContactsUrl("csv")} className="contacts-action" download="contacts.csv">
                 Export CSV
               </a>
+              </>}
+            </>
+          ) : null}
+          {!loading && !missingPhoto ? (
+            <>
               <button
                 type="button"
                 className="contacts-action"
@@ -561,7 +591,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
               <input
                 ref={importFileInputRef}
                 type="file"
-                accept=".vcf"
+                accept={privateContacts() ? ".vcf,.csv" : ".vcf"}
                 onChange={() => void handleImportFile()}
                 style={{ display: "none" }}
               />
@@ -702,6 +732,11 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       </div>
 
       {status ? <p className={statusTone}>{status}</p> : null}
+      {missingPhoto ? (
+        <button type="button" disabled={loading} onClick={() => void retryMigration()}>
+          Encrypt contacts without missing photos
+        </button>
+      ) : null}
 
       <dialog
         ref={contactFormDialogRef}
@@ -742,7 +777,7 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
                 <div className="contacts-multivalue-label">Photo</div>
                 <div className="contacts-photo-row">
                   {form.photoRef ? (
-                    <img src={contactPhotoUrl(editingUid)} alt="" className="contacts-avatar contacts-photo-preview" />
+                    <ContactPhoto uid={editingUid} photoRef={form.photoRef} className="contacts-avatar contacts-photo-preview" />
                   ) : (
                     <span className="contacts-avatar contacts-photo-preview" aria-hidden="true">
                       {form.fn.slice(0, 1).toUpperCase() || "?"}

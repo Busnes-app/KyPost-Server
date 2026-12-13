@@ -363,7 +363,7 @@ Do not prune while a restore reads the repository.
    accept an existing empty target. Occupied targets/files are never overwritten.
 4. Native restores remain quarantined until an explicit
    [hold release](#releasing-the-hold), which is off by default.
-   Preserve the hold file when copying volumes. Keep a separately provisioned legacy local recovery administrator: a restored native administrator cannot administer a held server. The authentication guard applies even with native feature flags disabled and either private native marker present. Refused MFA completion preserves TOTP/recovery material; held QR exchange preserves its nonce. Offline restore requires stopped services; admission checks do not cancel operations already admitted. Native password/derived login, pending MFA completion, SSO sign-in/step-up, existing session authority (including admin), QR key exchange, allocation, native runtime, native CardDAV (including cached Basic auth), local receiving and relay updates refuse a present
+   Preserve the hold file when copying volumes. Keep a separately provisioned legacy local recovery administrator: a restored native administrator cannot administer a held server. The authentication guard applies even with native feature flags disabled and either private native marker present. Refused MFA completion preserves TOTP/recovery material; held QR exchange preserves its nonce. Offline restore requires stopped services; admission checks do not cancel operations already admitted. Native password/derived login, pending MFA completion, SSO sign-in/step-up, existing session authority (including admin), QR key exchange, allocation, native runtime, local receiving and relay updates refuse a present
    or unreadable hold. Relay-only restores also persist this hold. Keep native workers stopped; manually deleting the hold
    does not qualify recovery. With services still stopped, copy `recovered/config/`, `recovered/private/` and
    `recovered/state/` into the corresponding retained/mounted volumes. Preserve
@@ -374,7 +374,7 @@ Do not prune while a restore reads the repository.
    Sessions are memory-only, so users sign in again. Test external mailbox access.
    Native mailbox/device access remains blocked by the restore hold. After future
    recovery qualification, each native device must pair and enroll again, and
-   browsers must subscribe again. Native CardDAV clients also need a newly generated app password after qualified recovery. Repeating quarantine rotates subscriber IDs
+   browsers must subscribe again. Repeating quarantine rotates subscriber IDs
    again while held; no device authority is reintroduced. Device-held private
    keys are not remotely erased. Push-only MFA may require the existing account
    recovery procedure before fresh pairing; restore does not disable MFA.

@@ -2,14 +2,12 @@
 
 ## Purpose
 
-Per-user address book storage: `Contact` records with a stable `UID`, a
-monotonic per-user `Rev` used as both the CardDAV ETag/sync-token source and
-the mobile-sync cursor, and tombstoned (not hard) deletes so incremental sync
-consumers (CardDAV `sync-collection`, the mobile `/api/contacts/sync`
-endpoint) can observe deletions.
+Hosted books replace frozen legacy rows with an encrypted snapshot and a visible index of keyed address tags and optional public primary packets. `Store.Seal` checks the observed revision and photo references before replacing the document. Never persist plaintext through a hosted or already sealed store. Sweeps retain encrypted photo references, protect unreferenced encrypted uploads for 30 minutes and refuse stale deletion. Build photo cleanup paths only from the account volume listing. Client references only filter that listing. Explicit rollback bypasses the grace period only for named encrypted uploads and retains the same reference and revision checks. File sweeps hold the photo directory writer lock while checking modification times and deleting orphans. Hosted List and GetSelf return no records even before migration. Only Snapshot and the member photo path need the legacy data.
+
+Single-tenant installations retain per-user contact records, mobile revision cursors and tombstones.
 
 Also provides server-side deduplication (`dedupe.go`, `Store.Dedupe`): because
-web CRUD, mobile sync, and the CardDAV client pull each assign their own UIDs,
+web CRUD and mobile sync each assign their own UIDs,
 the same person arrives multiple times. `Dedupe` merges live contacts that
 share a normalized email/phone (or a name, when a contact is otherwise empty)
 into their oldest member and tombstones the losers, so the merge propagates
@@ -25,7 +23,7 @@ quality and truncated to `limit`, backing the compose-autocomplete
 ## Ownership
 
 All code under `backend/internal/contacts/`. Consumed by `api/` (web CRUD
-handlers, the CardDAV backend, the mobile sync endpoints) **and by `processor/`**
+handlers, the mobile sync endpoints) **and by `processor/`**
 (`poller.go`; `autocrypt_harvest.go`, which writes contact key material from
 inbound mail; and `presort.go`, which treats non-`DiscoveryCreated` contacts as
 known senders, so that flag is load-bearing for mail sorting and
@@ -36,7 +34,7 @@ derived from it must be invalidated by a mechanism the daemon can reach — see
 
 ## Local Contracts
 
-- Every table-mode persistence checks all live photo references in the document writer transaction. A reference must be a safe server-owned filename with a present photo row for this owner; missing bytes refuse the contact mutation. This shared sink covers JSON upload, CardDAV/import/sync and other contact writers. Table `SweepPhotos(ctx)` snapshots references, conditionally removes each observed photo only while that contact-document revision still matches, retries the whole snapshot on CAS conflict, and checks cancellation between operations. A pending upload swept before publication cannot commit a broken reference. Ordinary file persistence and the existing API file sweep stay unchanged. MH8 must validate missing/unsafe historical photo references before migration; preserve data and refuse rather than omit them.
+- Every table-mode persistence checks all live photo references in the document writer transaction. A reference must be a safe server-owned filename with a present photo row for this owner; missing bytes refuse the contact mutation. This shared sink covers JSON upload, import/sync and other contact writers. Table `SweepPhotos(ctx)` snapshots references, conditionally removes each observed photo only while that contact-document revision still matches, retries the whole snapshot on CAS conflict, and checks cancellation between operations. A pending upload swept before publication cannot commit a broken reference. Ordinary file persistence and the existing API file sweep stay unchanged. MH8 must validate missing/unsafe historical photo references before migration; preserve data and refuse rather than omit them.
 
 - Storage is selected through `vol.OpenDocument` at construction. File mode retains the file behavior below; table mode reloads the row and CAS-retries the complete mutation. Keep new writers on that seam, including key-generation and privacy updates. Shared contracts: [../vol/AGENTS.md](../vol/AGENTS.md).
 
@@ -101,22 +99,20 @@ derived from it must be invalidated by a mechanism the daemon can reach — see
   clears both. Old records read unchanged. The slot is part of `pgpBindingOf`,
   `ConfirmPGPKey`, dedupe's key move and the private-key strip
   (`v6slot_test.go`).
-- `ContactPrecondition.KeepAbsentPGPKey` (CardDAV PUT) keeps the stored key and
-  pin when the write carries none; many CardDAV clients drop KEY.
 - `PGPKeyVerified` becomes true only through `ConfirmPGPKey` (fingerprint must
   equal the pin, and the key must still match it) or a writer's explicit
   provenance. `keepUnconfirmedAutocrypt` remembers a removed unconfirmed
   Autocrypt key's fingerprint (`PGPKeyRemovedAutocrypt`), so pasting the same
   key back stays Autocrypt and unconfirmed (`TestConfirmPGPKeyAndRemovedAutocryptKey`).
-- Conflict/concurrency policy (e.g. CardDAV `If-Match`, mobile-sync
+- Conflict/concurrency policy (e.g. mobile-sync
   last-write-wins) is decided by callers in `api/`, not by `Store` itself —
   `Store.Upsert`/`Store.Delete` always apply the write unconditionally. Read
   the current record first if a conflict check is needed.
 
 ## Work Guidance
 
-- Keep this package free of HTTP/CardDAV/vCard concerns — those live in
-  `api/contacts_handlers.go` and `api/dav_server.go`, which translate to/from
+- Keep this package free of HTTP/vCard concerns — those live in
+  `api/contacts_handlers.go` and `api/vcard.go`, which translate to/from
   `Contact`.
 - Any new sync-relevant field must participate in `Contact.tombstone()`'s
   clear-list if it carries PII, so deletes don't leak stale data. Exception:

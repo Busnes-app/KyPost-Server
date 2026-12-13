@@ -159,7 +159,7 @@ func TestEveryUploadRouteKeepsItsBudget(t *testing.T) {
 		"/api/export": true, "/api/export/folders": true, "/api/exports": false,
 		"/api/admin/mail-domains/x/verify": true, "/api/contacts/x/photo": true,
 		"/api/contacts/x/y/photo": false, "/api/contacts/x/photos": false,
-		"/dav/alice/contacts/card.vcf": true, // CardDAV PUT bodies up to 5 MiB
+		"/api/contact-book/photos": true, "/dav/alice/contacts/card.vcf": false,
 	} {
 		if _, ok := longRouteFor(p); ok != want {
 			t.Errorf("longRouteFor(%q) = %v, want %v", p, ok, want)

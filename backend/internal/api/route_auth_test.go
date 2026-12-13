@@ -26,7 +26,7 @@ var authMarkers = map[string]bool{
 	"withPlatformAdmin": true,
 	"withOrgAdmin":      true,
 	"withRefusedAdmin":  true,
-	"withDAVBasicAuth":  true,
+	"withBookMember":    true,
 	"withMCPAuth":       true,
 	// Declarations that the handler is reached another way. See
 	// route_auth_markers.go.
@@ -82,7 +82,7 @@ func TestEveryRouteDeclaresItsAuthModel(t *testing.T) {
 		if !mentionsAuthMarker(call.Args[1]) {
 			t.Errorf("route %q is registered with no auth marker.\n"+
 				"Wrap it in the middleware that gates it (withAuth/withMailAuth/withAdmin/"+
-				"withDAVBasicAuth), or — if it authenticates another way — in the marker that "+
+				"withBookMember), or — if it authenticates another way — in the marker that "+
 				"says so (withPublicRoute/withSelfAuth/withTokenAuth/withDeviceAuth). "+
 				"See route_auth_markers.go.", pattern)
 		}

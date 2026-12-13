@@ -29,6 +29,8 @@ const defaultTombstoneRetention = 30 * 24 * time.Hour
 // so every read and mutation refreshes the persisted document before acting.
 type Store struct {
 	mu             sync.Mutex
+	hosted         bool
+	sealed         *SealedBook
 	baseDir        string
 	contacts       []Contact
 	seq            int64
@@ -40,10 +42,11 @@ type Store struct {
 }
 
 type contactsFile struct {
-	Contacts       []Contact `json:"contacts"`
-	Seq            int64     `json:"seq"`
-	GCHighWaterRev int64     `json:"gcHighWaterRev,omitempty"`
-	PGPKeyGen      int64     `json:"pgpKeyGen,omitempty"`
+	Sealed         *SealedBook `json:"sealed,omitempty"`
+	Contacts       []Contact   `json:"contacts"`
+	Seq            int64       `json:"seq"`
+	GCHighWaterRev int64       `json:"gcHighWaterRev,omitempty"`
+	PGPKeyGen      int64       `json:"pgpKeyGen,omitempty"`
 }
 
 func New(baseDir string) (*Store, error) {
@@ -70,6 +73,7 @@ func (s *Store) load() error {
 }
 
 func (s *Store) applyFile(cf contactsFile) {
+	s.sealed = cf.Sealed
 	s.contacts = append([]Contact{}, cf.Contacts...)
 	s.seq = cf.Seq
 	s.gcHighWaterRev = cf.GCHighWaterRev
@@ -89,6 +93,9 @@ func (s *Store) refreshFromDiskLocked() error {
 }
 
 func (s *Store) persistLocked() error {
+	if s.hosted || s.sealed != nil {
+		return ErrSealed
+	}
 	cf := contactsFile{
 		Contacts:       s.contacts,
 		Seq:            s.seq,
@@ -123,6 +130,11 @@ func (s *Store) persistLocked() error {
 
 // List returns all non-deleted contacts.
 func (s *Store) List() ([]Contact, error) {
+	// A hosted server must never use legacy pins for mail, even while
+	// waiting for the first unlocked browser to migrate the book.
+	if s.hosted {
+		return []Contact{}, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.refreshFromDiskLocked(); err != nil {
@@ -659,6 +671,10 @@ func (s *Store) attemptSetSelf(uid string, self bool) (Contact, bool, error) {
 // returned as an error rather than as ok=false, which would report a storage
 // fault as "you have no own card" and let the caller act on it.
 func (s *Store) GetSelf() (Contact, bool, error) {
+	// Hosted QR exchange shares the identity key only.
+	if s.hosted {
+		return Contact{}, false, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.refreshFromDiskLocked(); err != nil {

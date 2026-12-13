@@ -240,7 +240,6 @@ func TestLockoutsAreSharedAcrossReplicas(t *testing.T) {
 		"login":           {a.loginLockout, b.loginLockout},
 		"login-ip":        {a.loginIPLockout, b.loginIPLockout},
 		"review-pairing":  {a.reviewPairingLockout, b.reviewPairingLockout},
-		"dav":             {a.davLockout, b.davLockout},
 		"mcp-ip":          {a.mcpLockout, b.mcpLockout},
 		"mcp-user":        {a.mcpUserLockout, b.mcpUserLockout},
 		"mfa":             {a.mfaLockout, b.mfaLockout},
@@ -300,29 +299,29 @@ func TestLockoutsAreSharedAcrossReplicas(t *testing.T) {
 // A refund hands back only the reservation it took, and a failing counter store denies.
 func TestSharedLockoutRefundAndFailure(t *testing.T) {
 	a, b := sharedPair(t)
-	ok, _, res := a.davLockout.tryAttempt("ip")
+	ok, _, res := a.mcpLockout.tryAttempt("ip")
 	if !ok {
 		t.Fatal("first attempt refused")
 	}
-	for range davMaxFailures - 1 {
-		if ok, _, _ := b.davLockout.tryAttempt("ip"); !ok {
+	for range mcpMaxFailuresPerIP - 1 {
+		if ok, _, _ := b.mcpLockout.tryAttempt("ip"); !ok {
 			t.Fatal("refused under the limit")
 		}
 	}
-	if ok, _, _ := b.davLockout.tryAttempt("ip"); ok {
+	if ok, _, _ := b.mcpLockout.tryAttempt("ip"); ok {
 		t.Fatal("admitted past the limit")
 	}
-	a.davLockout.cancelAttempt(res)
-	if ok, _, _ := b.davLockout.tryAttempt("ip"); !ok {
+	a.mcpLockout.cancelAttempt(res)
+	if ok, _, _ := b.mcpLockout.tryAttempt("ip"); !ok {
 		t.Fatal("A's refund did not free one attempt on B")
 	}
-	if ok, _, _ := b.davLockout.tryAttempt("ip"); ok {
+	if ok, _, _ := b.mcpLockout.tryAttempt("ip"); ok {
 		t.Fatal("one refund freed two attempts")
 	}
 
 	// The shared store fails: every lockout denies and says it was unavailable.
 	_ = b.shared.Close()
-	ok, _, res = b.davLockout.tryAttempt("other")
+	ok, _, res = b.mcpLockout.tryAttempt("other")
 	if ok || !res.unavailable {
 		t.Fatalf("a failing counter store admitted (ok=%v unavailable=%v)", ok, res.unavailable)
 	}
@@ -332,7 +331,7 @@ func TestSharedLockoutRefundAndFailure(t *testing.T) {
 }
 
 // AC6: with the shared store failing, session routes answer 503 unavailable and never 401;
-// DAV and MCP answer 503 with Retry-After; a bad credential still answers 401.
+// MCP answers 503 with Retry-After; a bad credential still answers 401.
 func TestStoreFailureIsUnavailableNotSignedOut(t *testing.T) {
 	a, b := sharedPair(t)
 	if _, err := a.users.Create(context.Background(), "carol", "carol-test-password", users.RoleUser); err != nil {
@@ -350,7 +349,7 @@ func TestStoreFailureIsUnavailableNotSignedOut(t *testing.T) {
 			t.Errorf("%s with the store down: %d %s", path, rec.Code, rec.Body.String())
 		}
 	}
-	for _, path := range []string{davPrefix + "/", "/mcp"} {
+	for _, path := range []string{"/mcp"} {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
 		req.RemoteAddr = "198.51.100.30:1234"
 		if path == "/mcp" {
@@ -439,50 +438,6 @@ func TestSettingsFollowTheVolumeAndDatabase(t *testing.T) {
 	}
 }
 
-// AC9: a CardDAV app password revoked on A is refused on B on the next request, although B
-// verified (and cached) it a moment before.
-func TestDAVRevocationReachesEveryReplica(t *testing.T) {
-	a, b := sharedPair(t)
-	u, err := a.users.Create(context.Background(), "dav-replica", "dav-replica-password", users.RoleUser)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const appPassword = "app-specific-password-replica"
-	hash, err := users.HashPassword(context.Background(), appPassword)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.writeDAVPassword(u.ID, davPasswordFile{Hash: hash, CreatedAt: time.Now().UTC().Format(time.RFC3339)}); err != nil {
-		t.Fatal(err)
-	}
-	dav := func(srv *Server) int {
-		reached := false
-		handler := srv.withDAVBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reached = true; w.WriteHeader(207) }))
-		req := httptest.NewRequest("PROPFIND", davPrefix+"/dav-replica/", nil)
-		req.SetBasicAuth(u.Username, appPassword)
-		req.RemoteAddr = "203.0.113.40:1234"
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if reached {
-			return 207
-		}
-		return rec.Code
-	}
-	if got := dav(b); got != 207 {
-		t.Fatalf("B before revocation: %d", got)
-	}
-	if got := dav(b); got != 207 {
-		t.Fatalf("B from its cache: %d", got)
-	}
-	if err := a.revokeAllUserCredentials(u); err != nil {
-		t.Fatal(err)
-	}
-	if got := dav(b); got != http.StatusUnauthorized {
-		t.Fatalf("B accepted an app password A revoked: %d", got)
-	}
-}
-
-// The session row is a compare-and-swap: an SSO link grant held in the session is spent on
 // exactly one replica, and two replicas changing different fields of one session at once both
 // land (the loser re-reads and re-applies).
 func TestSessionChangesAreCompareAndSwap(t *testing.T) {

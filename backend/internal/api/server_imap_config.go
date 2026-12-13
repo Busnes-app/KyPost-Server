@@ -265,11 +265,3 @@ func writeEncryptedPayload(path, keyPath string, payload []byte) error {
 
 	return vol.OpenDocument(path).Replace(b)
 }
-
-// decryptEncryptedPayload reverses writeEncryptedPayload. It is a thin
-// alias for cryptutil.OpenBytes, kept so the several call sites in this
-// package read symmetrically with their write side; see OpenBytes for why
-// there is no plaintext fallback.
-func decryptEncryptedPayload(raw []byte, keyPath string) ([]byte, error) {
-	return cryptutil.OpenBytes(raw, keyPath)
-}

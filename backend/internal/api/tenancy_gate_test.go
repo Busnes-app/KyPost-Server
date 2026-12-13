@@ -131,7 +131,7 @@ func TestTenancyCredentialsCarryTheOrg(t *testing.T) {
 	if ac, ok, err := fx.srv.currentUser(req); ok || err != nil {
 		t.Fatalf("an account with no org got a session: %+v %v", ac, err)
 	}
-	for _, path := range []string{"/api/inbox", "/api/contacts"} {
+	for _, path := range []string{"/api/inbox", "/api/contact-book"} {
 		w := fx.call(orgMember{User: orgless}, http.MethodGet, path, "", nil)
 		if w.Code != http.StatusUnauthorized {
 			t.Errorf("%s as an org-less account: %d, want 401", path, w.Code)
