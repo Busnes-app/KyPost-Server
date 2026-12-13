@@ -90,7 +90,27 @@ export async function downloadBook(rows: Contact[], format: "csv" | "vcard", gro
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
+// vCard 3 uses inline binary with ENCODING=b. vCard 4 uses a data URI.
+// Never fetch a contact's external URI during import.
+function inlinePhoto(raw: string, params: Map<string, string>): Blob | undefined {
+  const uri = /^data:image\/(jpeg|png|gif|webp);base64,(.+)$/i.exec(raw);
+  if (!uri && !/^(b|base64)$/i.test(params.get("ENCODING") ?? "")) return;
+  const subtype = (uri?.[1] ?? params.get("TYPE") ?? "").toLowerCase().replace(/^image\//, "").replace(/^jpg$/, "jpeg");
+  if (!/^(jpeg|png|gif|webp)$/.test(subtype)) return;
+  const encoded = uri?.[2] ?? raw;
+  let binary: string;
+  try {
+    binary = atob(encoded);
+  } catch {
+    return;
+  }
+  if (!binary.length || binary.length > 5 * 1024 * 1024) return;
+  return new Blob([Uint8Array.from(binary, ch => ch.charCodeAt(0))], { type: "image/" + subtype });
+}
+
 async function parseCard(text: string) {
+  let photo: Blob | undefined;
+  let omittedPhotos = 0;
   const categories = new Set<string>();
   const c: ContactInput = { fn: "" };
   for (const line of text.split(/\r?\n/)) {
@@ -145,15 +165,19 @@ async function parseCard(text: string) {
         break;
       }
       case "PHOTO": {
-        const match = /^data:(image\/(?:jpeg|png|gif|webp));base64,(.+)$/i.exec(raw);
-        if (match) c.photoRef = await stagePhoto(new Blob([Uint8Array.from(atob(match[2]), ch => ch.charCodeAt(0))], { type: match[1] }));
+        if (photo) omittedPhotos++;
+        else {
+          photo = inlinePhoto(raw, params);
+          if (!photo) omittedPhotos++;
+        }
         break;
       }
     }
   }
   c.fn ||= [c.givenName, c.familyName].filter(Boolean).join(" ") || c.emails?.[0]?.value || "";
   if (!c.fn.trim()) throw new Error("Missing contact name.");
-  return { input: c, categories };
+  if (photo) c.photoRef = await stagePhoto(photo);
+  return { input: c, categories, omittedPhotos };
 }
 
 export async function importBook(file: File) {
@@ -161,10 +185,10 @@ export async function importBook(file: File) {
   const text = (await file.text()).replace(/\r?\n[ \t]/g, "");
   return withBook(async (rows, groups) => {
     const byName = new Map(groups.map(g => [g.name, g.id]));
-    let imported = 0, skipped = 0;
+    let imported = 0, skipped = 0, omittedPhotos = 0;
     for (const match of text.matchAll(/^BEGIN:VCARD\r?\n([\s\S]*?)^END:VCARD\r?$/gim)) {
       try {
-        const { input, categories } = await parseCard(match[1]);
+        const { input, categories, omittedPhotos: omitted } = await parseCard(match[1]);
         const missing = [...categories].filter(name => !byName.has(name));
         if (groups.length + missing.length > 1000) throw new Error("Too many groups.");
         const v6 = input.pgpKeyV6 ? await publicInfo(input.pgpKeyV6) : undefined;
@@ -182,12 +206,13 @@ export async function importBook(file: File) {
         }
         row.groupIDs = [...categories].map(name => byName.get(name)!);
         row.photoRef = input.photoRef;
+        omittedPhotos += omitted;
         imported++;
       } catch {
         skipped++;
       }
     }
     if (!imported) throw new Error("No readable vCards. Check the file, public keys and photo storage.");
-    return { imported, skipped, errorCount: skipped, errors: [] };
+    return { imported, skipped, omittedPhotos, errorCount: skipped, errors: [] };
   });
 }

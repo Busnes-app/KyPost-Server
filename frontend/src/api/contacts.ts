@@ -261,6 +261,7 @@ export function exportContactsUrl(format: "vcard" | "csv"): string {
 }
 
 type ImportResult = {
+  omittedPhotos?: number;
   imported: number;
   skipped: number;
   errors: string[];

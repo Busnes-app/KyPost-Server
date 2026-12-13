@@ -333,7 +333,10 @@ export function ContactsPage({ calendarOrigin = "", chatOrigin = "" }: { calenda
       // server, so use errorCount (falling back to errors.length for
       // resilience) rather than assuming the array length is the total.
       const errorTotal = result.errorCount ?? result.errors.length;
-      setStatus(`Imported ${result.imported} contact${result.imported === 1 ? "" : "s"}.${errorTotal > 0 ? ` (${errorTotal} error${errorTotal === 1 ? "" : "s"})` : ""}`);
+      const photoNotice = result.omittedPhotos
+        ? ` ${result.omittedPhotos} photo${result.omittedPhotos === 1 ? " was" : "s were"} omitted. Each contact supports one embedded JPEG, PNG, GIF or WebP up to 5 MiB.`
+        : "";
+      setStatus(`Imported ${result.imported} contact${result.imported === 1 ? "" : "s"}.${errorTotal > 0 ? ` (${errorTotal} error${errorTotal === 1 ? "" : "s"})` : ""}${photoNotice}`);
       await refresh();
       if (privateContacts()) setGroups(await listGroups());
       if (importFileInputRef.current) {

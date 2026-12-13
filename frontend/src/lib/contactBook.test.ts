@@ -223,3 +223,40 @@ it("selects confirmed v6 or v4 according to signing material, including a v6-onl
     lock();
   }
 });
+
+it.each([
+  ["PHOTO;ENCODING=b;TYPE=JPEG:", "jpeg"],
+  ['PHOTO;TYPE="PNG";encoding=BASE64:', "png"],
+  ["PHOTO:data:image/webp;base64,", "webp"],
+])("keeps folded photo bytes through encrypted vCard import and export (%s)", async (prefix, mime) => {
+  const encoded = btoa("private photo bytes");
+  const card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Pat\r\n" + prefix + encoded.slice(0, 8) +
+    "\r\n " + encoded.slice(8) + "\r\nEND:VCARD\r\n";
+  let envelope = "";
+  api.postJSON.mockImplementation(async (path, body) => {
+    expect(path).toBe("/api/contact-book/photos");
+    envelope = body.envelope;
+    const digest = await crypto.subtle.digest("SHA-256", Buffer.from(envelope, "base64"));
+    return { ref: Buffer.from(digest).toString("hex") + ".enc" };
+  });
+  expect(await importBook(new File([card], "photo.vcf"))).toMatchObject({ imported: 1, skipped: 0 });
+  const rows = await listContacts();
+  expect(rows[0].photoRef).toMatch(/^[a-f0-9]{64}\.enc$/);
+  expect(JSON.stringify(api.postJSON.mock.calls)).not.toContain(encoded);
+  api.getJSON.mockResolvedValueOnce({ envelope });
+  expect(await exportBook(rows, "vcard")).toContain("PHOTO:data:image/" + mime + ";base64," + encoded);
+});
+
+it("reports unsupported photos without fetching remote images or losing the contact", async () => {
+  const fetchPhoto = vi.fn();
+  vi.stubGlobal("fetch", fetchPhoto);
+  try {
+    const card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Pat\r\nPHOTO;VALUE=URI:https://example.test/photo\r\nEND:VCARD\r\n";
+    expect(await importBook(new File([card], "remote.vcf"))).toMatchObject({ imported: 1, skipped: 0, omittedPhotos: 1 });
+    expect((await listContacts())[0].fn).toEqual("Pat");
+    expect(fetchPhoto).not.toHaveBeenCalled();
+    expect(api.postJSON).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
