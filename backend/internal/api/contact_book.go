@@ -66,7 +66,7 @@ func (s *Server) withNativeBookMember(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// Bound large snapshots through the last response write. Two tabs can
+// Bound snapshots and native photo transfers through the last response write. Two tabs can
 // load one account concurrently while leaving room for other members.
 type bookReadSlots struct {
 	mu     sync.Mutex
@@ -96,6 +96,15 @@ func (slots *bookReadSlots) acquire(user string) func() {
 	}
 }
 
+func (s *Server) reserveBookTransfer(w http.ResponseWriter, user string) func() {
+	release := s.bookReads.acquire(user)
+	if release == nil {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many address book transfers", http.StatusTooManyRequests)
+	}
+	return release
+}
+
 func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 	ac, _ := authFromContext(r)
 	subject := ac.bookSubject
@@ -109,10 +118,8 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		subject = sess.SSO.Subject
 	}
 	if r.Method == http.MethodGet || native {
-		release := s.bookReads.acquire(ac.UserID)
+		release := s.reserveBookTransfer(w, ac.UserID)
 		if release == nil {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "too many address book reads", http.StatusTooManyRequests)
 			return
 		}
 		defer release()
@@ -282,6 +289,13 @@ var encryptedPhotoName = regexp.MustCompile(`^[a-f0-9]{64}\.enc$`)
 
 func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
 	ac, _ := authFromContext(r)
+	if ac.DeviceID != "" {
+		release := s.reserveBookTransfer(w, ac.UserID)
+		if release == nil {
+			return
+		}
+		defer release()
+	}
 	if r.Method == http.MethodGet {
 		ref := r.PathValue("ref")
 		if !encryptedPhotoName.MatchString(ref) {
