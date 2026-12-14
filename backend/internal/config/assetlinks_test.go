@@ -76,3 +76,17 @@ func TestAndroidAssetLinksEnvStrictness(t *testing.T) {
 		t.Fatalf("multi mode good value: got (%q, %v), want (%q, nil)", got, err, testValidAssetLinksJSON)
 	}
 }
+
+func TestKrotriMailAppLinkPackages(t *testing.T) {
+	for _, suffix := range []string{"", ".github", ".krotri.fdroid"} {
+		for _, stage := range []string{"", ".staging"} {
+			id := "org.kysecurity.mail" + suffix + stage
+			if !IsValidAndroidAssetLinks(strings.Replace(testValidAssetLinksJSON, "org.kysecurity.mail", id, 1)) {
+				t.Errorf("rejected Krotri Mail package %s", id)
+			}
+		}
+	}
+	if IsValidAndroidAssetLinks(strings.Replace(testValidAssetLinksJSON, "org.kysecurity.mail", "org.kysecurity.mail.krotri.fdroid.other", 1)) {
+		t.Error("unexpected package suffix accepted")
+	}
+}
