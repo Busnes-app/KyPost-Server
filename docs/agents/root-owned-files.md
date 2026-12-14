@@ -1,6 +1,6 @@
 ## Root-owned files
 
-- Hosted peer complaint configuration belongs to the API service in `docker-compose.hosted.yml`. Mount only the dedicated complaint volume there, keep signer custody on receiving hosts, and maintain [cell complaint setup](docs/RECEIVING_SETUP.md#cell-complaints) with the configuration reference and private transport contract.
+- Hosted peer complaint configuration belongs to the API service in `docker-compose.hosted.yml`. Mount only the dedicated complaint volume there, keep signer custody on receiving hosts, and maintain [cell complaint setup](../RECEIVING_SETUP.md#cell-complaints) with the configuration reference and private transport contract.
 
 `Dockerfile`, `docker-compose.yml`, `supervisord.conf`, `.env.example`, `README.md`, `SECURITY.md`, `CHANGELOG.md`, `LICENSE.txt`, `LOGGING.md`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md` and everything under `docs/` are owned here, not by any child.
 
@@ -10,11 +10,11 @@
 - **`docs/guides/` holds the start-to-finish operator guides** (`NATIVE_MAIL.md`, `IMAP.md`, `CLOUDFLARED.md`). They link the deep docs rather than restating them; a change to a setup step, compose overlay, operator command or the error strings they quote updates the guide in the same change set.
 - **`docs/` holds the cross-repo contracts** the client repos (`kypost-android`, `kypost-Linux`, `kypost-for-Mac`) implement against: `E2E_PGP.md`, `PLATFORM_BASELINE.md`, `DEVICE_ENROLLMENT.md`, `device-approval.md` (also the KyPost Demo's approval helper), `SIGNATURES.md`, `OUT_OF_OFFICE.md`, `WKD_Publishing.md`, `WEBMAIL_HANDOFF.md`, the server-to-server `KYCALENDAR.md` and `calendar-sealed-send.md` (with KyCalendar; the latter is the end-to-end encrypted sealed send and inbound deferral), `KYDRIVE.md` (with KyDrive), `KYMESSAGES.md` (with KyMessages), `KYPULSE.md` (with KyPulse), the suite-directory `SUITE-PEOPLE.md` (with KyIdentity), KyPost's copy of the suite sections E and F (with KyCalendar) and J (with KyDrive) `SUITE-INTEGRATIONS.md`, the native clients' invitation-answer rules `NATIVE-RSVP.md`, plus the operator-facing `Reverse_Proxy_Networking.md`. Changing a behaviour another repo implements means changing the doc in the same change set; these files are the only place that agreement is written down.
 
-- **Native authority storage changes** (`sso-lifecycle.json`, `native-provisioning.json`, admission reads, their migration or backup) must read [docs/NATIVE_AUTHORITY_PER_ACCOUNT.md](docs/NATIVE_AUTHORITY_PER_ACCOUNT.md). It is the proposed per-account SQLite design and rollout; the shipped formats remain `docs/NATIVE_ADDRESSING_V2.md`.
+- **Native authority storage changes** (`sso-lifecycle.json`, `native-provisioning.json`, admission reads, their migration or backup) must read [docs/NATIVE_AUTHORITY_PER_ACCOUNT.md](../NATIVE_AUTHORITY_PER_ACCOUNT.md). It is the proposed per-account SQLite design and rollout; the shipped formats remain `docs/NATIVE_ADDRESSING_V2.md`.
 
-- **PGP lifecycle changes** (historical keys, retirement, revocation, alias UIDs or device keyring delivery) must read [docs/PGP_KEY_LIFECYCLE.md](docs/PGP_KEY_LIFECYCLE.md). It tracks additive P4 conversion and the remaining proposed lifecycle operations; the shipped wire contract remains `docs/E2E_PGP.md`.
+- **PGP lifecycle changes** (historical keys, retirement, revocation, alias UIDs or device keyring delivery) must read [docs/PGP_KEY_LIFECYCLE.md](../PGP_KEY_LIFECYCLE.md). It tracks additive P4 conversion and the remaining proposed lifecycle operations; the shipped wire contract remains `docs/E2E_PGP.md`.
 
-- **Hosted receipt custody** mounts `kypost_receipt_signer` only in receiving containers. The API logs in directly as the ordinary database role with read access to public keys. Keep the [receiving runbook](docs/RECEIVING_SETUP.md#receiving-receipts), hosted overlay and Compose custody check in step.
+- **Hosted receipt custody** mounts `kypost_receipt_signer` only in receiving containers. The API logs in directly as the ordinary database role with read access to public keys. Keep the [receiving runbook](../RECEIVING_SETUP.md#receiving-receipts), hosted overlay and Compose custody check in step.
 
 - **`docs/STRONG-CRYPTO.md` is the key-strength claim.** Each row names the code that enforces it; a change to a key default, minimum or TLS client updates the row in the same change set. `docker-compose.strong-crypto.yml` sets only `GODEBUG=fips140=on`, which `scripts/check-strong-crypto-compose.py` enforces in ci-scripts.
 
