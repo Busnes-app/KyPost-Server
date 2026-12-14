@@ -69,6 +69,7 @@ type nativeStartResult struct {
 }
 
 type nativeExchangeResult struct {
+	SubscriberID        string `json:"subscriberId"`
 	DeviceID            string `json:"deviceId"`
 	DeviceSecret        string `json:"deviceSecret"`
 	SetupToken          string `json:"setupToken"`

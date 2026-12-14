@@ -28,6 +28,9 @@ func TestNativeContactBook(t *testing.T) {
 		t.Fatalf("missing handoff: %d", w.Code)
 	}
 	ex := exchange(true)
+	if ex.SubscriberID == "" || ex.SubscriberID != without.SubscriberID || ex.SubscriberID == u.ID {
+		t.Fatal("native sign-in must preserve the existing pairing subscriber identity")
+	}
 	if w := nativeSetupRequest(srv, "GET", nativeBookPath, ex.SetupToken, nil); w.Code != 401 {
 		t.Fatalf("setup: %d", w.Code)
 	}

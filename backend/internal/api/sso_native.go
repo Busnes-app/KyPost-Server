@@ -496,6 +496,11 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	_, subscriberID, subscriberOK := s.pairingSubscriber(w, user.ID)
+	if !subscriberOK {
+		return
+	}
+
 	deviceID, err := fsutil.NewUUIDv4()
 	if err != nil {
 		writeUnavailable(w)
@@ -616,6 +621,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deviceId":            deviceID,
+		"subscriberId":        subscriberID,
 		"deviceSecret":        deviceSecret,
 		"setupToken":          setupToken,
 		"setupTokenExpiresAt": setupExpiresAt.Format(time.RFC3339),
