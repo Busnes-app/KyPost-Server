@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -183,12 +184,12 @@ func TestNativeContactBookGroupDuringUpload(t *testing.T) {
 	}
 }
 
-type beforePhotoWrite struct {
+type beforeBookWrite struct {
 	*httptest.ResponseRecorder
 	before func()
 }
 
-func (w *beforePhotoWrite) Write(p []byte) (int, error) {
+func (w *beforeBookWrite) Write(p []byte) (int, error) {
 	if w.before != nil {
 		w.before()
 		w.before = nil
@@ -197,8 +198,19 @@ func (w *beforePhotoWrite) Write(p []byte) (int, error) {
 }
 
 func TestNativeContactBookPhotoSlots(t *testing.T) {
+	t.Run("filesystem", func(t *testing.T) { checkNativePhotoSlots(t, false) })
+	t.Run("table", func(t *testing.T) {
+		dbbackend.RequirePostgres(t)
+		checkNativePhotoSlots(t, true)
+	})
+}
+
+func checkNativePhotoSlots(t *testing.T, table bool) {
 	srv, idp, db := nativeMultiSSOServer(t)
-	u := provisionMember(t, srv, db, "alice", orgA)
+	provisionMember(t, srv, db, "alice", orgA)
+	if table {
+		mountServerDocuments(t, srv)
+	}
 	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), testKeyringPK(t), "198.51.100.56:1")
 	if rec.Code != 200 {
 		t.Fatal(rec.Code)
@@ -226,15 +238,7 @@ func TestNativeContactBookPhotoSlots(t *testing.T) {
 	}
 	path := photos + "/" + saved.Ref
 	// Pause inside the first body read and final response write, without timing a goroutine.
-	for _, owners := range [][]string{{u.ID}, {"another", "another", "third"}} {
-		var releases []func()
-		for _, owner := range owners {
-			release := srv.bookReads.acquire(owner)
-			if release == nil {
-				t.Fatal("slot leaked before transfer")
-			}
-			releases = append(releases, release)
-		}
+	checkTransfers := func() {
 		checkBusy := func() {
 			t.Helper()
 			for _, busy := range []*httptest.ResponseRecorder{call("GET", path, nil), call("POST", photos, nil)} {
@@ -256,7 +260,7 @@ func TestNativeContactBookPhotoSlots(t *testing.T) {
 		if out.Code != 200 || reader.before != nil {
 			t.Fatal("upload", out.Code)
 		}
-		writer := &beforePhotoWrite{httptest.NewRecorder(), checkBusy}
+		writer := &beforeBookWrite{httptest.NewRecorder(), checkBusy}
 		srv.routes().ServeHTTP(writer, get)
 		if writer.Code != 200 || writer.before != nil {
 			t.Fatal("download", writer.Code)
@@ -267,8 +271,25 @@ func TestNativeContactBookPhotoSlots(t *testing.T) {
 		if retry := call("GET", path, nil); retry.Code != 200 {
 			t.Fatal("retry", retry.Code)
 		}
-		for _, release := range releases {
-			release()
-		}
 	}
+
+	// The snapshot holds one of this member's two slots until the response is written.
+	snapshot := httptest.NewRequest("GET", nativeBookPath, nil)
+	snapshot.Header.Set(headerDeviceID, ex.DeviceID)
+	snapshot.Header.Set(headerDeviceSecret, ex.DeviceSecret)
+	writer := &beforeBookWrite{httptest.NewRecorder(), checkTransfers}
+	srv.routes().ServeHTTP(writer, snapshot)
+	if writer.Code != 200 || writer.before != nil {
+		t.Fatal("snapshot", writer.Code)
+	}
+
+	// Three other transfers leave just one slot on the server.
+	for _, owner := range []string{"another", "another", "third"} {
+		release := srv.bookReads.acquire(owner)
+		if release == nil {
+			t.Fatal("slot leaked before transfer")
+		}
+		defer release()
+	}
+	checkTransfers()
 }
