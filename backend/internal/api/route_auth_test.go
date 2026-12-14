@@ -11,7 +11,7 @@ import (
 )
 
 // authMarkers is every wrapper that constitutes a declaration of a route's
-// auth model — the four real middlewares, plus the four no-op markers in
+// auth model — the real middlewares, plus the four no-op markers in
 // route_auth_markers.go for the routes that authenticate some other way.
 //
 // Adding a name here exempts a route from the check below, so it needs a reason
@@ -27,7 +27,9 @@ var authMarkers = map[string]bool{
 	"withOrgAdmin":      true,
 	"withRefusedAdmin":  true,
 	"withBookMember":    true,
-	"withMCPAuth":       true,
+	// Requires device-only mail auth, a delivered keyring and current subject/org membership.
+	"withNativeBookMember": true,
+	"withMCPAuth":          true,
 	// Declarations that the handler is reached another way. See
 	// route_auth_markers.go.
 	"withPublicRoute": true,

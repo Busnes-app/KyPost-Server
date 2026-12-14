@@ -137,10 +137,11 @@ type orgMember struct {
 }
 
 type orgFixture struct {
-	t     *testing.T
-	srv   *Server
-	a, b  orgMember
-	other orgMember // a second member of A, for the control of hops between users
+	t                        *testing.T
+	srv                      *Server
+	a, b                     orgMember
+	bookDeviceID, bookSecret string
+	other                    orgMember // a second member of A, for the control of hops between users
 }
 
 // call sends one request as m and returns the recorder.
@@ -213,6 +214,9 @@ func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httpt
 		header = map[string]string{c.header: id}
 	}
 	body := strings.ReplaceAll(c.body, "{id}", id)
+	if r.pattern == nativeBookPath+"/photos/{ref}" {
+		return nativeDeviceRequest(fx.srv, r.method, path, fx.bookDeviceID, fx.bookSecret, nil)
+	}
 	if c.confirmed {
 		return fx.staffCallGrant(fx.a.User, r.method, path, body, "", func(*ssoStepUp) {})
 	}
@@ -254,8 +258,23 @@ func newID(fx *orgFixture) string {
 	return id
 }
 
+func seedNativeBookPhoto(fx *orgFixture, m orgMember) string {
+	if m.ID == fx.a.ID {
+		fx.srv.androidAssetLinks = nativeTestAssetLinks
+		settings := fx.srv.ssoStore.Load()
+		fx.bookDeviceID, fx.bookSecret = "dev-"+newID(fx), newID(fx)
+		now := time.Now().UTC()
+		check(fx, fx.srv.persistNativeSSODevice(context.Background(), m.ID, state.NativeDevice{
+			DeviceID: fx.bookDeviceID, Platform: "android", UserID: m.ID, SecretHash: users.HashDeviceSecret(fx.bookSecret),
+			SSOSubject: m.SSOSub, SSOIssuer: settings.IssuerURL, SSOClientID: settings.ClientID, SSOIssuedAt: now.Unix(), BookOrg: m.OrgID,
+			ExpiresAt: now.Add(state.HostedNativeDeviceIdleTTL).Unix(), HardExpiresAt: now.Add(state.HostedNativeDeviceHardTTL).Unix(),
+		}, now))
+	}
+	return seedBookPhoto(fx, m)
+}
+
 func seedBookPhoto(fx *orgFixture, m orgMember) string {
-	body := []byte("sealed-" + m.ID)
+	body := []byte("sealed-" + m.ID + newID(fx))
 	sum := sha256.Sum256(body)
 	ref := hex.EncodeToString(sum[:]) + ".enc"
 	doc := vol.OpenDocument(fx.srv.userContactPhotoPath(m.ID, ref))
@@ -386,6 +405,7 @@ var crossOrgCases = map[string]crossOrgCase{
 	"POST /api/agent-tokens/{id}/renew":                         {seed: seedOrgAgentToken, missing: missingUUID, body: `{}`, control: -1},
 	"DELETE /api/agent-tokens/{id}":                             {seed: seedOrgAgentToken, missing: missingUUID},
 	"GET /api/contacts/{id}/photo":                              {seed: seedContact, missing: missingUUID, control: -1},
+	"GET /api/native/contact-book/photos/{ref}":                 {seed: seedNativeBookPhoto, missing: strings.Repeat("0", 64) + ".enc"},
 	"GET /api/contact-book/photos/{ref}":                        {seed: seedBookPhoto, missing: strings.Repeat("0", 64) + ".enc"},
 	"DELETE /api/pgp/discovery/suppressions/{email}":            {seed: seedSuppression, missing: "never@outside.test"},
 	"PUT /api/notifications/native/devices/{deviceId}/mfa":      {seed: seedDevice, missing: "dev-" + missingUUID, body: `{"approver":true}`, control: -2},
