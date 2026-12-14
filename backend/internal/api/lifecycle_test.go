@@ -200,6 +200,11 @@ func TestSlowPhotoUploadOutlivesTheDeadline(t *testing.T) {
 	if code := upload("/api/contacts/abc/photo"); code != http.StatusNoContent || got.Load() != size {
 		t.Fatalf("slow photo upload: %d after %d bytes", code, got.Load())
 	}
+	for _, path := range []string{nativeBookPath, nativeBookPath + "/photos"} {
+		if code := upload(path); code != http.StatusNoContent || got.Load() != size {
+			t.Fatalf("slow upload %s: %d after %d bytes", path, code, got.Load())
+		}
+	}
 	if code := upload("/api/contacts/abc/note"); code != http.StatusServiceUnavailable {
 		t.Fatalf("the same slow body on an ordinary route: %d, want the deadline's 503", code)
 	}

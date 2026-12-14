@@ -41,6 +41,7 @@ ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_subject TEXT NOT NULL DE
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_sid TEXT NOT NULL DEFAULT '';
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS sso_issued_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS book_org TEXT NOT NULL DEFAULT '';
 ALTER TABLE native_devices ADD COLUMN IF NOT EXISTS hard_expires_at BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 CREATE TABLE IF NOT EXISTS pull_notifications (

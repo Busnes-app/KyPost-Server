@@ -14,6 +14,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -28,6 +29,41 @@ func (s *Server) withBookMember(next http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		next(w, r)
 	})
+}
+
+// Native requests never use ambient web credentials or the short-lived setup token.
+// withMailAuth checks device expiry, logout, active membership, assignment and write quotas.
+func (s *Server) withNativeBookMember(next http.HandlerFunc) http.HandlerFunc {
+	member := s.withMailAuth(func(w http.ResponseWriter, r *http.Request) {
+		ac, _ := authFromContext(r)
+		if ac.DeviceID == "" || ac.bookSubject == "" || ac.OrgID == "" || ac.OrgID == s.staffOrg {
+			writeNativeError(w, http.StatusForbidden, "native_book_required")
+			return
+		}
+		user, err := s.users.Get(ac.UserID)
+		if err != nil {
+			writeUnavailable(w)
+			return
+		}
+		if !user.Active || user.Role == users.RoleAdmin || user.OrgID != ac.OrgID || user.SSOSub != ac.bookSubject {
+			writeNativeError(w, http.StatusForbidden, "native_book_required")
+			return
+		}
+		next(w, r)
+	})
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !s.nativeAppLinksReady() {
+			http.NotFound(w, r)
+			return
+		}
+		if len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("Authorization")) != 0 ||
+			len(r.Header.Values(headerDeviceID)) != 1 || len(r.Header.Values(headerDeviceSecret)) != 1 {
+			writeNativeError(w, http.StatusUnauthorized, "device_credentials_required")
+			return
+		}
+		member(w, r)
+	}
 }
 
 // Bound large snapshots through the last response write. Two tabs can
@@ -62,12 +98,17 @@ func (slots *bookReadSlots) acquire(user string) func() {
 
 func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 	ac, _ := authFromContext(r)
-	sess, _, ok := s.sessionOf(r)
-	if !ok {
-		http.Error(w, "session changed", http.StatusUnauthorized)
-		return
+	subject := ac.bookSubject
+	native := ac.DeviceID != ""
+	if !native {
+		sess, _, ok := s.sessionOf(r)
+		if !ok {
+			http.Error(w, "session changed", http.StatusUnauthorized)
+			return
+		}
+		subject = sess.SSO.Subject
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || native {
 		release := s.bookReads.acquire(ac.UserID)
 		if release == nil {
 			w.Header().Set("Retry-After", "1")
@@ -81,7 +122,8 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
 		return
 	}
-	if r.Method == http.MethodGet {
+	var frozen *groups.Store
+	if r.Method == http.MethodGet || native {
 		snap, err := store.Snapshot()
 		if err != nil {
 			http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
@@ -91,6 +133,7 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		if snap.Book == nil {
 			gs, err := s.groupsFor(r)
 			if err == nil {
+				frozen = gs
 				legacyGroups, err = gs.List()
 			}
 			if err != nil {
@@ -98,15 +141,34 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// Skip writeJSON's extra marshal and gzip pass for encrypted books.
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(struct {
-			Groups []groups.Group `json:"groups,omitempty"`
-			contacts.Snapshot
-			Subject string `json:"subject"`
-			Org     string `json:"org"`
-		}{legacyGroups, snap, sess.SSO.Subject, ac.OrgID})
-		return
+		// Hosted legacy groups are frozen. Only web migration may retire them, after
+		// a successful revision change. Seal checks the same revision under the store lock.
+		if native {
+			if len(snap.Legacy) != 0 || len(legacyGroups) != 0 {
+				writeNativeError(w, http.StatusConflict, "web_migration_required")
+				return
+			}
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(struct {
+					Revision int64                `json:"revision"`
+					Book     *contacts.SealedBook `json:"book"`
+					Subject  string               `json:"subject"`
+					Org      string               `json:"org"`
+				}{snap.Revision, snap.Book, subject, ac.OrgID})
+				return
+			}
+		} else {
+			// Skip writeJSON's extra marshal and gzip pass for encrypted books.
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(struct {
+				Groups []groups.Group `json:"groups,omitempty"`
+				contacts.Snapshot
+				Subject string `json:"subject"`
+				Org     string `json:"org"`
+			}{legacyGroups, snap, subject, ac.OrgID})
+			return
+		}
 	}
 	var input struct {
 		Subject  string              `json:"subject"`
@@ -116,7 +178,7 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 	}
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
 	d.DisallowUnknownFields()
-	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || input.Org != ac.OrgID || input.Subject != sess.SSO.Subject || input.Revision == nil || *input.Revision < 0 || len(input.Book.Envelope) < 33 || input.Book.Envelope[0] != 1 || len(input.Book.Index) > 100000 || len(input.Book.Photos) > contacts.MaxContactsPerUser {
+	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || input.Org != ac.OrgID || input.Subject != subject || input.Revision == nil || *input.Revision < 0 || len(input.Book.Envelope) < 33 || input.Book.Envelope[0] != 1 || len(input.Book.Index) > 100000 || len(input.Book.Photos) > contacts.MaxContactsPerUser {
 		http.Error(w, "invalid encrypted address book or upload exceeds 32 MiB", http.StatusBadRequest)
 		return
 	}
@@ -133,7 +195,21 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not verify contact photo quota", http.StatusConflict)
 		return
 	}
-	err = store.Seal(*input.Revision, input.Book)
+	if native {
+		if frozen == nil {
+			err = store.SealNative(*input.Revision, input.Book, nil)
+		} else {
+			err = frozen.WithEmptyLegacy(func(guard *vol.Document) error {
+				return store.SealNative(*input.Revision, input.Book, guard)
+			})
+			if errors.Is(err, groups.ErrLegacyGroups) || errors.Is(err, contacts.ErrLegacyContacts) {
+				writeNativeError(w, http.StatusConflict, "web_migration_required")
+				return
+			}
+		}
+	} else {
+		err = store.Seal(*input.Revision, input.Book)
+	}
 	if errors.Is(err, contacts.ErrBookConflict) {
 		http.Error(w, "contacts changed, reload and retry", http.StatusConflict)
 		return
@@ -144,8 +220,10 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 	}
 	// Hosted mode has no plaintext group writers. Retire the frozen legacy
 	// group document only after the encrypted snapshot is durable.
-	if gs, err := s.groupsFor(r); err != nil || gs.RetireLegacy() != nil {
-		s.logger.Warn("legacy group cleanup deferred")
+	if !native {
+		if gs, err := s.groupsFor(r); err != nil || gs.RetireLegacy() != nil {
+			s.logger.Warn("legacy group cleanup deferred")
+		}
 	}
 	if err = s.sweepContactPhotos(r.Context(), ac.UserID); err != nil {
 		s.logger.Warn("contact photo sweep deferred")
@@ -228,6 +306,10 @@ func (s *Server) bookPhoto(w http.ResponseWriter, r *http.Request) {
 	const limit = maxContactPhotoBytes + 64
 	if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || len(input.Envelope) < 33 || len(input.Envelope) > limit || input.Envelope[0] != 1 {
 		http.Error(w, "invalid encrypted photo", http.StatusBadRequest)
+		return
+	}
+	if ac.DeviceID != "" && (input.Migration || input.Restart) {
+		writeNativeError(w, http.StatusForbidden, "web_migration_required")
 		return
 	}
 	if input.Migration {

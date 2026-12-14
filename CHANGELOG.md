@@ -21,6 +21,9 @@ version.
 
 ### Fixed
 
+- The replica proxy now allows 11 minutes for native encrypted address-book
+  and photo requests, covering the server’s 10-minute upload deadline.
+
 - Native PostgreSQL server and daemon startup refuse process pools below six connections before opening runtime stores (default 16 remains recommended). Restore-marker read failures now retain their storage cause and fail closed without claiming an actual restore hold; existing markers still block access.
 
 ### Security

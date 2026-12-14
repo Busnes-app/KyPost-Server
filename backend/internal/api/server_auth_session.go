@@ -192,6 +192,8 @@ func (s *Server) sessionExpired(sess Session, now time.Time) bool {
 
 // AuthContext identifies the caller of an authenticated request.
 type AuthContext struct {
+	// Set only for a verified device credential with a grant for its current org.
+	bookSubject string
 	// Private witnesses for durable native sends, never client-supplied.
 	NativeSendEpoch uint64
 	DeviceWitness   string

@@ -110,6 +110,7 @@ var longRoutes = []longRoute{
 	{"/api/imap/", 2 * time.Minute, "IMAP account test (10 s dial, 45 s per command)"},
 	{"/api/contacts/import", 2 * time.Minute, "address book upload"},
 	{"/api/contacts/*/photo", 2 * time.Minute, "contact photo upload (5 MiB)"},
+	{"/api/native/contact-book", uploadReadDeadline, "native encrypted contact snapshots and photos"},
 	{"/api/contact-book", 2 * time.Minute, "encrypted contact snapshots and photos"},
 	{"/api/contact-book/", 2 * time.Minute, "encrypted contact photos"},
 	{"/api/kydrive/", 2 * time.Minute, "KyDrive upload and fetch budgets"},

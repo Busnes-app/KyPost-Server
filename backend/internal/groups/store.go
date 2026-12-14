@@ -314,6 +314,24 @@ func (s *Store) attemptDelete(id string) (bool, error) {
 	return false, nil
 }
 
+var ErrLegacyGroups = errors.New("legacy groups require web migration")
+
+// WithEmptyLegacy holds the file lock or retries the entire publication
+// on a stale table revision, including a concurrent first group insert.
+func (s *Store) WithEmptyLegacy(publish func(*vol.Document) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.document.Update(func() error {
+		if err := s.refreshFromDiskLocked(); err != nil {
+			return err
+		}
+		if len(s.groups) != 0 {
+			return ErrLegacyGroups
+		}
+		return publish(s.document)
+	})
+}
+
 // RetireLegacy clears the frozen pre-encryption list after hosted migration.
 // A failed write is safe to retry on the next encrypted save.
 func (s *Store) RetireLegacy() error {

@@ -21,12 +21,14 @@ const androidAssetLinkHandleAllURLs = "delegate_permission/common.handle_all_url
 // (Play, GitHub Releases, own F-Droid repo, and their staging variants) allowed to
 // claim verified https:// App Links for native keyring sign-in.
 var allowedAndroidAssetLinkPackages = map[string]bool{
-	"org.kysecurity.mail":                true,
-	"org.kysecurity.mail.github":         true,
-	"org.kysecurity.mail.fdroid":         true,
-	"org.kysecurity.mail.staging":        true,
-	"org.kysecurity.mail.github.staging": true,
-	"org.kysecurity.mail.fdroid.staging": true,
+	"org.kysecurity.mail":                       true,
+	"org.kysecurity.mail.github":                true,
+	"org.kysecurity.mail.fdroid":                true,
+	"org.kysecurity.mail.krotri.fdroid":         true,
+	"org.kysecurity.mail.krotri.fdroid.staging": true,
+	"org.kysecurity.mail.staging":               true,
+	"org.kysecurity.mail.github.staging":        true,
+	"org.kysecurity.mail.fdroid.staging":        true,
 }
 
 type androidAssetLinkStatement struct {

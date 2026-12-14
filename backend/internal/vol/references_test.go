@@ -108,3 +108,37 @@ func TestMissingReferenceCreatesNoBodyOrOrgKey(t *testing.T) {
 		t.Fatal("failed reference created key", keys, err)
 	}
 }
+
+func TestPublicationRequiresUnchangedGroupRevision(t *testing.T) {
+	table, _, _ := twoTables(t, "state")
+	root := t.TempDir()
+	release, err := vol.Mount(root, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	dir := filepath.Join(root, "users", "u1")
+	path := filepath.Join(dir, "groups.json")
+	guard := vol.OpenDocument(path)
+	book := vol.OpenDocument(filepath.Join(dir, "contacts.json"))
+	for _, value := range []string{"first", "second"} {
+		if _, err := guard.Read(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if err := vol.OpenDocument(path).Replace([]byte(value)); err != nil {
+			t.Fatal(err)
+		}
+		if err := book.WriteGuarded([]byte("sealed"), nil, guard); !errors.Is(err, vol.ErrStale) {
+			t.Fatal("published with stale group revision", err)
+		}
+		if _, err := book.Read(); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("unexpected book", err)
+		}
+	}
+	if _, err := guard.Read(); err != nil {
+		t.Fatal(err)
+	}
+	if err := book.WriteGuarded([]byte("sealed"), nil, guard); err != nil {
+		t.Fatal(err)
+	}
+}

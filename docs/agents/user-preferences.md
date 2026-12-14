@@ -1,6 +1,6 @@
 ## User Preferences
 
-- Hosted Contacts use the member keyring in the web client. Keep single-tenant native contact sync separate. CardDAV client, server and credential issuance are retired.
+- Hosted Contacts use the member keyring. Only webmail migrates legacy records. New and already encrypted books support native sync after an Android keyring handoff. Keep single-tenant native contact sync separate. CardDAV client, server and credential issuance are retired.
 
 - KyPost is the sole owner of new shared `kypost-net` bridges. Other suite Compose projects and containerized NPM join externally; preserve pre-existing manually owned networks as explicit legacy exceptions. `scripts/ensure-network.sh` performs network-only bootstrap; `docs/Reverse_Proxy_Networking.md` owns creation, proxy trust and migration instructions.
 

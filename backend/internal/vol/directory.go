@@ -116,7 +116,7 @@ func (d *Document) WriteWithDirectoryLimit(body []byte, limit int64) error {
 // the directory lock and pass a reservation only for an absent file.
 func (d *Document) WriteWithDirectoryAdmission(body []byte, limit int64, reserve func(org string) error) error {
 	if table, ok := d.volume.(*Table); ok {
-		rev, err := table.write(context.Background(), d.path, body, d.revision, limit, reserve)
+		rev, err := table.write(context.Background(), d.path, body, d.revision, limit, reserve, nil)
 		if err == nil {
 			d.revision = rev
 		}
