@@ -21,6 +21,8 @@ version.
 
 ### Fixed
 
+- Native encrypted contact photos now share the address book transfer limits. Busy clients receive a retry interval.
+
 - The replica proxy now allows 11 minutes for native encrypted address-book
   and photo requests, covering the server’s 10-minute upload deadline.
 

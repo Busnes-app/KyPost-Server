@@ -6,9 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/groups"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 const nativeBookPath = "/api/native/contact-book"
@@ -134,15 +137,15 @@ func TestNativeContactBookRequiresWebMigration(t *testing.T) {
 	}
 }
 
-type lateGroupBody struct {
+type beforeReadBody struct {
 	*bytes.Reader
-	insert func()
+	before func()
 }
 
-func (b *lateGroupBody) Read(p []byte) (int, error) {
-	if b.insert != nil {
-		b.insert()
-		b.insert = nil
+func (b *beforeReadBody) Read(p []byte) (int, error) {
+	if b.before != nil {
+		b.before()
+		b.before = nil
 	}
 	return b.Reader.Read(p)
 }
@@ -162,7 +165,7 @@ func TestNativeContactBookGroupDuringUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("PUT", nativeBookPath, &lateGroupBody{bytes.NewReader(body), func() {
+	req := httptest.NewRequest("PUT", nativeBookPath, &beforeReadBody{bytes.NewReader(body), func() {
 		if _, err := gs.Upsert(groups.Group{Name: "Late"}); err != nil {
 			t.Error(err)
 		}
@@ -179,4 +182,114 @@ func TestNativeContactBookGroupDuringUpload(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Name != "Late" {
 		t.Fatal("group lost", err)
 	}
+}
+
+type beforeBookWrite struct {
+	*httptest.ResponseRecorder
+	before func()
+}
+
+func (w *beforeBookWrite) Write(p []byte) (int, error) {
+	if w.before != nil {
+		w.before()
+		w.before = nil
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestNativeContactBookPhotoSlots(t *testing.T) {
+	t.Run("filesystem", func(t *testing.T) { checkNativePhotoSlots(t, false) })
+	t.Run("table", func(t *testing.T) {
+		dbbackend.RequirePostgres(t)
+		checkNativePhotoSlots(t, true)
+	})
+}
+
+func checkNativePhotoSlots(t *testing.T, table bool) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	if table {
+		mountServerDocuments(t, srv)
+	}
+	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), testKeyringPK(t), "198.51.100.56:1")
+	if rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+	seq, grant, err := tenancy.NextStorageSeq(t.Context(), db, orgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.Ceiling, grant.Expires = 1<<30, time.Now().Add(time.Minute)
+	if err := tenancy.SetGrant(t.Context(), db, orgA, seq, grant); err != nil {
+		t.Fatal(err)
+	}
+	const photos = nativeBookPath + "/photos"
+	payload, err := json.Marshal(map[string][]byte{"envelope": append([]byte{1}, make([]byte, 40)...)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path string, body []byte) *httptest.ResponseRecorder {
+		return nativeDeviceRequest(srv, method, path, ex.DeviceID, ex.DeviceSecret, body)
+	}
+	var saved struct{ Ref string }
+	w := call("POST", photos, payload)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &saved) != nil || saved.Ref == "" {
+		t.Fatal("stage", w.Code)
+	}
+	path := photos + "/" + saved.Ref
+	// Pause inside the first body read and final response write, without timing a goroutine.
+	checkTransfers := func() {
+		checkBusy := func() {
+			t.Helper()
+			for _, busy := range []*httptest.ResponseRecorder{call("GET", path, nil), call("POST", photos, nil)} {
+				if busy.Code != 429 || busy.Header().Get("Retry-After") != "1" {
+					t.Fatalf("expected retry while transferring, got %d", busy.Code)
+				}
+			}
+		}
+		reader := &beforeReadBody{bytes.NewReader(payload), checkBusy}
+		post := httptest.NewRequest("POST", photos, reader)
+		post.Header.Set("Content-Type", "application/json")
+		get := httptest.NewRequest("GET", path, nil)
+		for _, req := range []*http.Request{post, get} {
+			req.Header.Set(headerDeviceID, ex.DeviceID)
+			req.Header.Set(headerDeviceSecret, ex.DeviceSecret)
+		}
+		out := httptest.NewRecorder()
+		srv.routes().ServeHTTP(out, post)
+		if out.Code != 200 || reader.before != nil {
+			t.Fatal("upload", out.Code)
+		}
+		writer := &beforeBookWrite{httptest.NewRecorder(), checkBusy}
+		srv.routes().ServeHTTP(writer, get)
+		if writer.Code != 200 || writer.before != nil {
+			t.Fatal("download", writer.Code)
+		}
+		if bad := call("POST", photos, nil); bad.Code != 400 {
+			t.Fatal("invalid upload", bad.Code)
+		}
+		if retry := call("GET", path, nil); retry.Code != 200 {
+			t.Fatal("retry", retry.Code)
+		}
+	}
+
+	// The snapshot holds one of this member's two slots until the response is written.
+	snapshot := httptest.NewRequest("GET", nativeBookPath, nil)
+	snapshot.Header.Set(headerDeviceID, ex.DeviceID)
+	snapshot.Header.Set(headerDeviceSecret, ex.DeviceSecret)
+	writer := &beforeBookWrite{httptest.NewRecorder(), checkTransfers}
+	srv.routes().ServeHTTP(writer, snapshot)
+	if writer.Code != 200 || writer.before != nil {
+		t.Fatal("snapshot", writer.Code)
+	}
+
+	// Three other transfers leave just one slot on the server.
+	for _, owner := range []string{"another", "another", "third"} {
+		release := srv.bookReads.acquire(owner)
+		if release == nil {
+			t.Fatal("slot leaked before transfer")
+		}
+		defer release()
+	}
+	checkTransfers()
 }
