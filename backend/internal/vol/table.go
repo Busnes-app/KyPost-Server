@@ -125,10 +125,10 @@ var errSealed = errors.New("vol: document authentication failed")
 // Write compares the revision before creating a key. The data key and sealed document
 // commit together, after locking the retained owner account.
 func (t *Table) Write(ctx context.Context, path string, body []byte, rev int64) (int64, error) {
-	return t.write(ctx, path, body, rev, 0, nil)
+	return t.write(ctx, path, body, rev, 0, nil, nil)
 }
 
-func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit int64, reserve func(string) error, references ...string) (int64, error) {
+func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit int64, reserve func(string) error, guard *Document, references ...string) (int64, error) {
 	if err := checkWrite(path, body, rev); err != nil {
 		return 0, err
 	}
@@ -155,6 +155,16 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 	err = tx.QueryRowContext(ctx, `SELECT revision, owner FROM documents WHERE root = ? AND path = ?`, t.root, path).Scan(&current, &heldOwner)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
+	}
+	if guard != nil {
+		var observed int64
+		err = tx.QueryRowContext(ctx, `SELECT CASE WHEN owner=? THEN revision ELSE -1 END FROM documents WHERE root=? AND path=?`, own, t.root, guard.path).Scan(&observed)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if observed != guard.revision {
+			return 0, ErrStale
+		}
 	}
 	if current != rev {
 		return 0, ErrStale

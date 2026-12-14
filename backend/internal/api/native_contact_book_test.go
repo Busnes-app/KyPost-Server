@@ -130,3 +130,50 @@ func TestNativeContactBookRequiresWebMigration(t *testing.T) {
 		})
 	}
 }
+
+type lateGroupBody struct {
+	*bytes.Reader
+	insert func()
+}
+
+func (b *lateGroupBody) Read(p []byte) (int, error) {
+	if b.insert != nil {
+		b.insert()
+		b.insert = nil
+	}
+	return b.Reader.Read(p)
+}
+
+func TestNativeContactBookGroupDuringUpload(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), testKeyringPK(t), "198.51.100.56:1")
+	if rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+	gs, err := srv.userGroupsStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{"revision": 0, "org": orgA, "subject": "alice", "book": contacts.SealedBook{Envelope: append([]byte{1}, make([]byte, 40)...)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("PUT", nativeBookPath, &lateGroupBody{bytes.NewReader(body), func() {
+		if _, err := gs.Upsert(groups.Group{Name: "Late"}); err != nil {
+			t.Error(err)
+		}
+	}})
+	req.Header.Set(headerDeviceID, ex.DeviceID)
+	req.Header.Set(headerDeviceSecret, ex.DeviceSecret)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.routes().ServeHTTP(w, req)
+	if w.Code != 409 || nativeErrorCode(w) != "web_migration_required" {
+		t.Fatalf("late group: %d %s", w.Code, w.Body.String())
+	}
+	list, err := gs.List()
+	if err != nil || len(list) != 1 || list[0].Name != "Late" {
+		t.Fatal("group lost", err)
+	}
+}

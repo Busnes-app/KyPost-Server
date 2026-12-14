@@ -33,6 +33,8 @@ Use the existing seam for a document adapter. Keep wire parsing and product poli
 
 ## Verification
 
+- `TestPublicationRequiresUnchangedGroupRevision` checks that `WriteGuarded` refuses concurrent insertion and replacement of the observed sibling document, even without photo references.
+
 - `TestReferencePublicationAndCleanupShareWriterTransaction` blocks publication in an actual UPDATE trigger after dependency validation and before commit, observes cleanup waiting on the same schema writer key, then requires stale cleanup refusal. A Go overlay disabling only DELETE auto-wrap must fail it. Publication uses `Table.write` BeginTx and cleanup uses the normal driver's auto-wrapped DELETE; keep both paths on the shared transaction writer key. NewTable refuses the separate accounts row-writer driver.
 
 - `TestDocumentReferencesAndGuardedRemoval` covers shared references, missing/foreign-owner dependencies, stale reference snapshots, deletion/recreation and unchanged body on refusal. `TestMissingReferenceCreatesNoBodyOrOrgKey` proves failed dependency validation creates neither ciphertext nor a wrapped data key. Contacts/API tests exercise the actual photo sweep and publication paths; sealed table restore retains the reference and its bytes.

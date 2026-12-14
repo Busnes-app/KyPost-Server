@@ -15,7 +15,7 @@ imports the other; `api/` is the only place that knows about both.
 
 ## Local Contracts
 
-- Hosted groups migrate inside the encrypted contact snapshot. Only call `RetireLegacy` after that snapshot is durable. The independent CRUD contract below applies to single-tenant installations.
+- Hosted groups migrate inside the encrypted contact snapshot. Only webmail calls `RetireLegacy` after that snapshot is durable. Native first saves use `WithEmptyLegacy` through publication and retry the group read on a stale revision. The independent CRUD contract below applies to single-tenant installations.
 
 - Storage is selected through `vol.OpenDocument` at construction. File mode retains the file behavior below; table mode reloads the row and CAS-retries the complete mutation. Keep new writers on that seam, including key-generation and privacy updates. Shared contracts: [../vol/AGENTS.md](../vol/AGENTS.md).
 

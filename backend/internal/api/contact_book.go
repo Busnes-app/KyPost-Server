@@ -122,6 +122,7 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "contacts unavailable", documentStatus(err, http.StatusInternalServerError))
 		return
 	}
+	var frozen *groups.Store
 	if r.Method == http.MethodGet || native {
 		snap, err := store.Snapshot()
 		if err != nil {
@@ -132,6 +133,7 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		if snap.Book == nil {
 			gs, err := s.groupsFor(r)
 			if err == nil {
+				frozen = gs
 				legacyGroups, err = gs.List()
 			}
 			if err != nil {
@@ -194,7 +196,17 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if native {
-		err = store.SealNative(*input.Revision, input.Book)
+		if frozen == nil {
+			err = store.SealNative(*input.Revision, input.Book, nil)
+		} else {
+			err = frozen.WithEmptyLegacy(func(guard *vol.Document) error {
+				return store.SealNative(*input.Revision, input.Book, guard)
+			})
+			if errors.Is(err, groups.ErrLegacyGroups) || errors.Is(err, contacts.ErrLegacyContacts) {
+				writeNativeError(w, http.StatusConflict, "web_migration_required")
+				return
+			}
+		}
 	} else {
 		err = store.Seal(*input.Revision, input.Book)
 	}
@@ -208,8 +220,10 @@ func (s *Server) handleContactBook(w http.ResponseWriter, r *http.Request) {
 	}
 	// Hosted mode has no plaintext group writers. Retire the frozen legacy
 	// group document only after the encrypted snapshot is durable.
-	if gs, err := s.groupsFor(r); err != nil || gs.RetireLegacy() != nil {
-		s.logger.Warn("legacy group cleanup deferred")
+	if !native {
+		if gs, err := s.groupsFor(r); err != nil || gs.RetireLegacy() != nil {
+			s.logger.Warn("legacy group cleanup deferred")
+		}
 	}
 	if err = s.sweepContactPhotos(r.Context(), ac.UserID); err != nil {
 		s.logger.Warn("contact photo sweep deferred")

@@ -587,6 +587,7 @@ Every request answers within 14 seconds: past it KyPost answers `503` with `{"co
 | `/api/rules/run` | 10 min | 11 min |
 | `/api/import` | 10 min | 11 min |
 | `/api/imap/` | 2 min | 3 min |
+| `/api/native/contact-book` | 10 min | 11 min |
 | `/api/contact-book` | 2 min | 3 min |
 | `/api/contact-book/` | 2 min | 3 min |
 | `/api/contacts/import` | 2 min | 3 min |
