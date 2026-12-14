@@ -3,6 +3,7 @@ package sso
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io/fs"
 	"net/url"
@@ -27,10 +28,13 @@ var ErrNativeRestoreHold = errors.New("native mail is held after restore; preser
 // There is no automatic release: restored evidence cannot authorize live mail.
 func RequireNativeRestoreReleased(stateRoot string) error {
 	exists, err := vol.Exists(filepath.Join(stateRoot, NativeRestoreHoldFile))
-	if err == nil && !exists {
-		return nil
+	if err != nil {
+		return fmt.Errorf("native restore marker check failed: %w", err)
 	}
-	return ErrNativeRestoreHold
+	if exists {
+		return ErrNativeRestoreHold
+	}
+	return nil
 }
 
 // FenceRestoredNativeTokens is only for exclusive, stopped restore staging.

@@ -5,10 +5,15 @@ package sso
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -21,6 +26,7 @@ import (
 // FOR KEY SHARE) and leaves both config and state directories empty on the host's disk.
 func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 	dbbackend.RequirePostgres(t)
+	t.Setenv(dbbackend.EnvPoolSize, strconv.Itoa(dbbackend.NativePoolMinimum))
 	configDir, stateDir := t.TempDir(), t.TempDir()
 	t.Setenv("CONFIG_DIR", configDir)
 	t.Setenv("STATE_DIR", stateDir)
@@ -92,6 +98,61 @@ func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 	if err != nil || retry.ID != u.ID || retry.NativeMailboxSource != u.NativeMailboxSource {
 		t.Fatalf("retry AllocateNativeAccount: got=%+v want=%+v err=%v", retry, u, err)
 	}
+	t.Run("minimum-pool-admission-and-marker-errors", func(t *testing.T) {
+		if err := dbbackend.CheckNativePool(true); err != nil {
+			t.Fatal(err)
+		}
+		nativeDesired(t, life, "two", "two@example.test", 1, true)
+		other, err := life.AllocateNativeAccount(context.Background(), stateDir, nativeIssuer, "two", domains, accounts, nativeLimits, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The same three retained sessions as liveness plus two elected roles.
+		// A *sql.Conn borrows a real pooled server only after its first query.
+		hold := func() {
+			t.Helper()
+			conn, err := docDB.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			if err := conn.PingContext(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 3 {
+			hold()
+		}
+		for _, id := range []string{u.ID, other.ID} {
+			if _, err := life.AdmitNativeMailbox(t.Context(), stateDir, nativeIssuer, id, id, accounts); err != nil {
+				t.Fatal("minimum pool cannot admit a native mailbox with runtime sessions held", err)
+			}
+		}
+		if err := RequireNativeRestoreReleased(stateDir); err != nil {
+			t.Fatal("absent marker was refused", err)
+		}
+		path := stateDir + "/" + NativeRestoreHoldFile
+		marker := vol.OpenDocument(path)
+		if err := marker.Replace([]byte("malformed hold still refuses")); err != nil {
+			t.Fatal(err)
+		}
+		if err := RequireNativeRestoreReleased(stateDir); !errors.Is(err, ErrNativeRestoreHold) {
+			t.Fatal("existing marker did not retain the restore refusal", err)
+		}
+		if err := marker.Remove(); err != nil {
+			t.Fatal(err)
+		}
+		for range dbbackend.NativePoolMinimum - 3 {
+			hold()
+		}
+		previous := pgdialect.PoolWait
+		pgdialect.PoolWait = 100 * time.Millisecond
+		t.Cleanup(func() { pgdialect.PoolWait = previous })
+		err = RequireNativeRestoreReleased(stateDir)
+		if !errors.Is(err, dbbackend.ErrPoolWait) || errors.Is(err, ErrNativeRestoreHold) || strings.Contains(err.Error(), "held after restore") {
+			t.Fatal("marker read must fail closed with the underlying pool error, without claiming a restore", err)
+		}
+	})
 	for name, dir := range map[string]string{"config": configDir, "state": stateDir} {
 		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 			t.Fatalf("table-mode AllocateNativeAccount touched host %s disk: entries=%v err=%v", name, entries, err)

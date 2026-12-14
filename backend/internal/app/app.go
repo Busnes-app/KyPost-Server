@@ -179,6 +179,9 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := dbbackend.CheckNativePool(nativeMail); err != nil {
+		return err
+	}
 	if tmode, _, _ := config.Tenancy(); tmode == config.TenancyMulti && !nativeMail {
 		return errors.New("KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true")
 	}
