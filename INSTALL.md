@@ -1,5 +1,10 @@
 # KyPost standalone installation
 
+For PostgreSQL native mail, keep the default 16 process-pool connections. Server and
+daemon startup refuse `KYPOST_DATABASE_POOL_SIZE` below six; six is the admission
+floor, not a load qualification. Budget every process and rollout replica in the
+[connection budget](docs/RUNNING.md#drain-and-readiness), using session pooling.
+
 ## Before you start
 
 CardDAV has been removed. Save unsynced edits on devices before upgrading. Single-tenant native contact sync remains available. For hosted installations read [the migration notes](docs/API.md#hosted-contacts) before rollout.

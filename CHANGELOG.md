@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Fixed
+
+- Native PostgreSQL server and daemon startup refuse process pools below six connections before opening runtime stores (default 16 remains recommended). Restore-marker read failures now retain their storage cause and fail closed without claiming an actual restore hold; existing markers still block access.
+
 ### Security
 
 - Update the standalone IMAP module to golang.org/x/net v0.64.0 for GO-2026-7051 and GO-2026-7052. The server already used that version.

@@ -535,11 +535,15 @@ while it drains. The Docker healthcheck still uses `/api/health`.
 
 **Connection budget.** Each KyPost process (the api, the daemon, and the receiving
 processes when enabled) holds exactly `KYPOST_DATABASE_POOL_SIZE` server connections
-(default 16, from 4 to 1000; anything else refuses startup). It opens them at start and keeps
+(default 16, from 4 to 1000; native-mail server/daemon startup requires at least 6). It opens them at start and keeps
 them open, however many accounts, orgs or connected devices it serves. Every store borrows
 one per statement or transaction. Role, backup and pairing locks and fence sessions borrow
 from the same pool, with fence sessions capped at a quarter of it; transactions take at most half, so single
-statements always find a connection. A statement that finds no free
+statements retain headroom in a suitably sized pool. Native admission can hold three
+runtime sessions, a directory fence and an authority transaction while reading a
+document, so six connections are its startup floor, not a concurrent-load guarantee.
+Keep the default 16 and qualify the configured workload; include rollout overlap.
+A statement that finds no free
 connection within 10 s fails (`database: no connection free in the pool`), as a full
 PgBouncer pool would; the API answers such a request 503 with `Retry-After`. In multi-tenant
 mode one org's requests hold at most half of the transaction and fence slots, so a busy org

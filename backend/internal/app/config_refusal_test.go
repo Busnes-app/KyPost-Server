@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -120,6 +121,31 @@ func TestRunRefusesMultiWithoutNativeMail(t *testing.T) {
 			for _, f := range []string{"users.json", "config.yaml"} {
 				if _, err := os.Stat(filepath.Join(configDir, f)); !os.IsNotExist(err) {
 					t.Errorf("%s was written: %v", f, err)
+				}
+			}
+		})
+	}
+}
+
+// Native PostgreSQL processes must refuse undersized capacity before creating
+// runtime stores, rather than entering the admission/health restart loop.
+func TestRunRefusesUnsafeNativePoolBeforeStores(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
+	t.Setenv(dbbackend.EnvPoolSize, "4")
+	t.Setenv("KYPOST_TENANCY", "single")
+	for _, mode := range []string{"server", "daemon", "all"} {
+		t.Run(mode, func(t *testing.T) {
+			configDir := t.TempDir()
+			t.Setenv("CONFIG_DIR", configDir)
+			t.Setenv("STATE_DIR", t.TempDir())
+			t.Setenv("SECRET_DIR", t.TempDir())
+			if err := Run([]string{"--mode", mode}); err == nil || !strings.Contains(err.Error(), dbbackend.EnvPoolSize+" must be at least 6") {
+				t.Fatalf("unsafe native pool startup: %v", err)
+			}
+			for _, name := range []string{"config.yaml", "users.json", "admin.env"} {
+				if _, err := os.Stat(filepath.Join(configDir, name)); !os.IsNotExist(err) {
+					t.Errorf("startup created %s: %v", name, err)
 				}
 			}
 		})

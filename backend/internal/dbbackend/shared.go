@@ -28,6 +28,27 @@ const EnvPoolSize = "KYPOST_DATABASE_POOL_SIZE"
 
 const defaultPoolSize = 16
 
+// NativePoolMinimum leaves room for liveness, two elected roles, a directory fence,
+// the authority transaction and a document read nested under that transaction.
+// This is a startup floor; concurrent workloads still need capacity qualification.
+const NativePoolMinimum = 6
+
+// CheckNativePool refuses a PostgreSQL native-mail process that cannot complete
+// even one admission while holding its runtime locks. SQLite keeps its own locks.
+func CheckNativePool(native bool) error {
+	if !native || !Postgres() {
+		return nil
+	}
+	n, err := PoolSize()
+	if err != nil {
+		return err
+	}
+	if n < NativePoolMinimum {
+		return fmt.Errorf("%s must be at least %d with native mail on PostgreSQL; use the default %d and budget all process pools", EnvPoolSize, NativePoolMinimum, defaultPoolSize)
+	}
+	return nil
+}
+
 // ErrPoolWait is a statement that found no free connection within 10 s; callers answer 503.
 var ErrPoolWait = pgdialect.ErrPoolWait
 

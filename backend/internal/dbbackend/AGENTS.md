@@ -10,6 +10,8 @@ Chooses where every store keeps its databases: SQLite files (default) or one Pos
 
 ## Local Contracts
 
+- Native-mail PostgreSQL server/daemon startup requires at least six process-pool connections (`CheckNativePool`): three retained liveness/role sessions, a directory fence, an authority transaction and its nested document read. Six is an admission floor, not a concurrency qualification; default 16 remains recommended. `TestNativePoolMinimum` covers the boundary; the table allocation/admission test exercises the real PostgreSQL minimum and pool-exhausted marker reads.
+
 - `pgdialect.ReportWrite` takes the shared schema gate at READ COMMITTED. The caller then takes the receipt-key, intent-nonce and capability advisory locks in protocol order before reading report data. Fence pruning takes the nonce lock and rechecks expiry on the database clock.
 
 - `volumes.db` maps to `kypost_volumes`. It holds documents and wrapped data keys independently of multi-only `tenancy.db`; export/import and sequence repair follow the existing registered-kind copy path.
