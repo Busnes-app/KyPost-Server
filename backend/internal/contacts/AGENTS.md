@@ -4,6 +4,8 @@
 
 Hosted books replace frozen legacy rows with an encrypted snapshot and a visible index of keyed address tags and optional public primary packets. `Store.Seal` checks the observed revision and photo references before replacing the document. Never persist plaintext through a hosted or already sealed store. Sweeps retain encrypted photo references, protect unreferenced encrypted uploads for 30 minutes and refuse stale deletion. Build photo cleanup paths only from the account volume listing. Client references only filter that listing. Explicit rollback bypasses the grace period only for named encrypted uploads and retains the same reference and revision checks. File sweeps hold the photo directory writer lock while checking modification times and deleting orphans. Hosted List and GetSelf return no records even before migration. Only Snapshot and the member photo path need the legacy data.
 
+`Store.SealNative` must check for unmigrated contacts under the same document lock as the revision check. Only webmail may replace legacy rows. The API separately checks frozen groups. `TestSealReplacesLegacyOnlyAfterCompleteUpload` covers the native refusal.
+
 Single-tenant installations retain per-user contact records, mobile revision cursors and tombstones.
 
 Also provides server-side deduplication (`dedupe.go`, `Store.Dedupe`): because

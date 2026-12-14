@@ -53,6 +53,9 @@ func TestSealReplacesLegacyOnlyAfterCompleteUpload(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err = hosted.SealNative(c.Rev, book); !errors.Is(err, ErrBookConflict) {
+		t.Fatal("native upload replaced unmigrated data", err)
+	}
 	if err = hosted.Seal(c.Rev, book); err != nil {
 		t.Fatal(err)
 	}

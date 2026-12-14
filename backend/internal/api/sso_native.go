@@ -545,6 +545,9 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	if s.nativeExchangeBeforeDevicePersist != nil {
 		s.nativeExchangeBeforeDevicePersist()
 	}
+	if present && delivered {
+		dev.BookOrg = org
+	}
 	if err := s.persistNativeSSODevice(r.Context(), user.ID, dev, mintNow); err != nil {
 		if errors.Is(err, state.ErrRegistrationLimit) {
 			writeNativeError(w, http.StatusConflict, "device_limit_reached")

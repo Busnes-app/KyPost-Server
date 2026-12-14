@@ -985,6 +985,11 @@ func (s *Server) routesAgents(mux *http.ServeMux) {
 func (s *Server) routesContacts(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/client/version", withDeviceAuth(s.handleClientVersion))
 	if s.multiTenant() {
+		mux.HandleFunc("GET /api/native/contact-book", s.withNativeBookMember(s.handleContactBook))
+		mux.HandleFunc("PUT /api/native/contact-book", s.withNativeBookMember(s.handleContactBook))
+		mux.HandleFunc("GET /api/native/contact-book/photos/{ref}", s.withNativeBookMember(s.bookPhoto))
+		mux.HandleFunc("POST /api/native/contact-book/photos", s.withNativeBookMember(s.bookPhoto))
+		mux.HandleFunc("POST /api/native/contact-book/photos/discard", s.withNativeBookMember(s.discardBookPhotos))
 		mux.HandleFunc("GET /api/contact-book/photos/{ref}", s.withBookMember(s.bookPhoto))
 		mux.HandleFunc("POST /api/contact-book/photos", withUploadDeadline(s.withBookMember(s.withSameOrigin(s.bookPhoto))))
 		mux.HandleFunc("POST /api/contact-book/photos/discard", s.withBookMember(s.withSameOrigin(s.discardBookPhotos)))

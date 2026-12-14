@@ -102,6 +102,7 @@ func TestNativeDevicePushRefreshPreservesSSOAndConditionalRenew(t *testing.T) {
 	hard := now.Add(HostedNativeDeviceHardTTL).Unix()
 	dev := NativeDevice{
 		DeviceID:      "dev-sso-1",
+		BookOrg:       "org-a",
 		Platform:      "android",
 		PushToken:     "tok-1",
 		UserID:        "u1",
@@ -133,7 +134,7 @@ func TestNativeDevicePushRefreshPreservesSSOAndConditionalRenew(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("GetNativeDeviceStrict: ok=%v err=%v", ok, err)
 	}
-	if got.PushToken != "tok-2" || got.SSOIssuer != dev.SSOIssuer || got.SSOSID != dev.SSOSID || got.ExpiresAt != exp || got.HardExpiresAt != hard {
+	if got.BookOrg != "org-a" || got.PushToken != "tok-2" || got.SSOIssuer != dev.SSOIssuer || got.SSOSID != dev.SSOSID || got.ExpiresAt != exp || got.HardExpiresAt != hard {
 		t.Fatalf("refresh stripped SSO fields: %+v", got)
 	}
 
@@ -150,6 +151,13 @@ func TestNativeDevicePushRefreshPreservesSSOAndConditionalRenew(t *testing.T) {
 	stale, err = st.RenewNativeDeviceExpiry(context.Background(), "dev-sso-1", "sha256:aaa", nextExp, hard+600, nextExp+600)
 	if err != nil || stale {
 		t.Fatalf("RenewNativeDeviceExpiry stale hard deadline: updated=%v err=%v", stale, err)
+	}
+	refresh.SecretHash = "different"
+	if err := st.UpsertNativeDeviceByID(refresh); err != nil {
+		t.Fatal(err)
+	}
+	if row, ok, err := st.GetNativeDevice(refresh.DeviceID); err != nil || !ok || row.BookOrg != "" {
+		t.Fatal("replacement inherited book access", err)
 	}
 }
 

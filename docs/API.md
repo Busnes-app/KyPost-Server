@@ -257,6 +257,12 @@ The index exposes HMAC-SHA-256 tags of trimmed, lowercased addresses under an ac
 
 CardDAV is retired in all modes. Remove obsolete device accounts after saving any unsynced changes. Revoke external address-book credentials at their issuer. Hosted books are unavailable to legacy native sync and server-side contact tools. Hosted QR exchange shares the public identity key without a contact card. Compose searches contacts locally and omits organization suggestions. Server-side known-sender sorting and automatic contact-key collection are disabled for hosted books.
 
+### Android encrypted contacts
+
+Hosted installations with Android App Links configured expose `GET|PUT /api/native/contact-book` and the same encrypted `/photos`, `/photos/{ref}` and `/photos/discard` operations under that prefix. Use only the device ID and device secret headers from the native OIDC exchange. Neither browser cookies nor setup tokens are accepted. An existing device must sign in again with a delivered keyring to receive access. Push-token matching does not grant access.
+
+A successful GET returns `{subject,org,revision,book}`. An empty new book is null. A book containing older contacts or groups returns 409 `web_migration_required` on GET and PUT. Open Contacts in webmail once to complete migration, then reload on the phone. The phone cannot request plaintext legacy rows, migration uploads or browser confirmation. A regular revision conflict also returns 409. Check the migration error code before retrying. Use the browser PUT format and limits above. Native reads and pre-write checks share the snapshot concurrency budget with webmail.
+
 ## Single-tenant contacts
 
 - `GET|POST /api/contacts`

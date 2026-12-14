@@ -729,7 +729,11 @@ func (s *Server) resolveMailAuthContext(r *http.Request) (AuthContext, error) {
 	if _, _, err := s.nativeMailAssignment(r.Context(), userID); err != nil {
 		return AuthContext{UserID: userID, OrgID: org}, mailAdmissionError(err)
 	}
-	return AuthContext{UserID: userID, OrgID: org, DeviceID: device.DeviceID, NativeSendEpoch: epoch, DeviceWitness: state.NativeDeviceWitness(device)}, nil
+	ac = AuthContext{UserID: userID, OrgID: org, DeviceID: device.DeviceID, NativeSendEpoch: epoch, DeviceWitness: state.NativeDeviceWitness(device)}
+	if org != "" && device.BookOrg == org && device.SSOIssuer != "" && device.SSOClientID != "" {
+		ac.bookSubject = device.SSOSubject
+	}
+	return ac, nil
 }
 
 func (s *Server) invalidateUserMail(userID string) {

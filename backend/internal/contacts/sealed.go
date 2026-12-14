@@ -52,6 +52,15 @@ func (s *Store) Snapshot() (Snapshot, error) {
 // Replace at exactly the revision the browser opened. A concurrent import,
 // mobile write or second browser must never be silently overwritten.
 func (s *Store) Seal(expected int64, book SealedBook) error {
+	return s.seal(expected, book, false)
+}
+
+// SealNative never replaces frozen address data. Migration belongs to webmail.
+func (s *Store) SealNative(expected int64, book SealedBook) error {
+	return s.seal(expected, book, true)
+}
+
+func (s *Store) seal(expected int64, book SealedBook, native bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return vol.Retry(func() error {
@@ -62,6 +71,16 @@ func (s *Store) Seal(expected int64, book SealedBook) error {
 		defer release()
 		if err = s.refreshFromDiskLocked(); err != nil {
 			return err
+		}
+		if native {
+			if !s.hosted {
+				return ErrBookConflict
+			}
+			for _, c := range s.contacts {
+				if !c.Deleted {
+					return ErrBookConflict
+				}
+			}
 		}
 		if s.seq != expected {
 			return ErrBookConflict

@@ -231,6 +231,9 @@ func TestEnrollmentColumnsAreAddedToAnExistingDatabase(t *testing.T) {
 	if len(devices) != 1 || devices[0].DeviceID != "legacy-dev" {
 		t.Fatalf("the pre-existing device did not survive the upgrade: %+v", devices)
 	}
+	if devices[0].BookOrg != "" {
+		t.Fatal("upgrade granted book access")
+	}
 	if !slices.Equal(devices[0].EnrollmentEnvelopeVersions, []int{}) {
 		t.Fatal("migration defaulted capabilities to a version")
 	}

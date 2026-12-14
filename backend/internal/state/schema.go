@@ -163,7 +163,8 @@ CREATE TABLE IF NOT EXISTS native_devices (
 	sso_sid         TEXT NOT NULL DEFAULT '',
 	sso_issued_at   INTEGER NOT NULL DEFAULT 0,
 	expires_at      INTEGER NOT NULL DEFAULT 0,
-	hard_expires_at INTEGER NOT NULL DEFAULT 0
+	hard_expires_at INTEGER NOT NULL DEFAULT 0,
+	book_org TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS native_devices_push ON native_devices(push_token, platform);
 
@@ -552,6 +553,7 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"native_devices", "sso_sid", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "sso_issued_at", "INTEGER NOT NULL DEFAULT 0"},
 	{"native_devices", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
+	{"native_devices", "book_org", "TEXT NOT NULL DEFAULT ''"},
 	{"native_devices", "hard_expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	// A notification queued before recipients were recorded decodes as "",
 	// addressed to every device, which is what the queue meant at the time.
