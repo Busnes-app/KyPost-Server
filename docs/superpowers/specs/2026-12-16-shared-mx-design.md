@@ -1,6 +1,6 @@
 # Shared MX outside the cells, design
 
-Date: 2026-12-16. Status: proposed, revised after council round 1, for council and owner approval. Design only: nothing here is
+Date: 2026-12-16. Status: proposed, revised after council rounds 1 and 2, for council and owner approval. Design only: nothing here is
 built, applied or published, and port 25 stays closed until the owner says go.
 
 Cited sources, by short name. Line numbers are at KyPost-Server `origin/main` `957ac22b`,
@@ -35,13 +35,13 @@ This note's recommendations, in one paragraph each:
 2. **Reach each cell over a dedicated cross-cell WireGuard link plus the existing pinned hybrid
    mTLS.** The MX host is its own one-host mesh "cell" in ky-cells. Each cell exposes its
    receiving tier on two gateway nodes' `wg0` addresses, TCP 2600 only, and only to the MX's
-   `wg0` address, through a systemd relay limited to the receiving Service. The MX's gateway key
+   `wg0` address, through a systemd relay limited to the cell's pods (and, by NetworkPolicy, to the receiving pods). The MX's gateway key
    is enrolled in each cell (RS:520-523).
 3. **Route as MH10 already does, and keep the MX stateless when a cell is down.** A cell that
    cannot bind answers `451` at `RCPT TO`; the sender's MTA does the queueing. No spool on the
    MX. Launch has one production cell, so launch needs no routing code change.
-4. **Data at rest is the TLS key, the gateway key, the WireGuard key and 30 days of transit
-   logs.** Nothing else.
+4. **Data at rest is the TLS key, the gateway key, the WireGuard key, a read-only GHCR pull
+   token and 30 days of transit logs.** Nothing else.
 5. **Port 25 is governed by the host firewall and the Hetzner Cloud Firewall, both closed until
    go.** The SMTP feedback listener needs a second public destination. Host networking removes the Docker DNAT bypass that made the host firewall useless for
    port 25 in the in-cell plan (MESH:141-144, HB #101 "Why the render, not the firewall").
@@ -115,9 +115,13 @@ means no such accept rule, so the input policy drops the connection. The wildcar
 listens on `wg0` and loopback, and the input chain drops 2525 there. The helper dials cells over
 `wg0` from the host's own stack.
 
-A follow-up KyPost PR adds the override as `docker-compose.mx-host.yml`. It extends
-`scripts/check-replicas-compose.py` to check the override: no `ports:`, host network, and
-listen addresses set. The same PR makes the Maddy hash a pinned input instead of the
+A follow-up KyPost PR adds `docker-compose.mx-host.yml` as a **standalone** file, not an
+overlay. Compose interpolates each file before merging, so an overlay would still demand
+`docker-compose.mx.yml`'s port-publication variables. The new file:
+- names the image as `image@digest`, not a tag;
+- copies the hardening, sets host networking and the listen addresses, and has no `ports:`.
+`scripts/check-replicas-compose.py` gains checks for these properties. It also checks that
+`docker compose config` resolves with only the documented variables. The same PR makes the Maddy hash a pinned input instead of the
 hard-coded 0.9.5 hash (see "Image pinning").
 
 Profile: `8gib` (RS:705-750), with `docker-compose.mx-8gib.yml`. Without k3s the OS takes less
@@ -133,22 +137,37 @@ a feedback address equal to the mailbox one (`receiving_mx_proxy.go:52-54`). The
 | **A (recommended)** | A second public destination per family: a Hetzner Floating IPv4 assigned to the MX, plus a second address from the server's own IPv6 /64. The proxy runs `--feedback [::]:2526`. nftables redirects 25 to 2526 when `ct original daddr` is a feedback address, and to 2525 otherwise. `fb` MX records name `fb1.krotrimail.com`, which resolves to the feedback addresses only. | Keeps RS's bounded, separate intake (320 KiB, ¼ of sessions). Dual-stack. No code change. | A Floating IP is a new paid cloud resource and needs owner approval. |
 | B | Defer SMTP feedback. Collectors use the HTTPS endpoint, with the same report authentication and size bounds (RS:678-679). DSNs for outbound mail wait. | Nothing new to buy | DSN bounces of outbound mail have nowhere to go, so outbound launch must wait for feedback. |
 
-The `--feedback` listener fetches only its own cell's feedback domain (RS:637-642). Serving a
-second cell's `<code>.fb.krotrimail.com` needs a code change ("Routing past one cell"). With a
+Turning on the proxy's `--feedback` flag only opens a TCP listener. Maddy's feedback socket and
+its resource partition are generated only when the cell's replica returns a feedback domain
+(`receiving_config.go:278-323`). That needs the cell's per-cell feedback enrolment
+(`tenancy/feedback.go:34-51`, DIRECT_DELIVERY.md "Hosted per-cell enrollment" at
+DIRECT_DELIVERY.md:254-270) and configured reporters (`receiving_feedback.go:63-71`). Under
+option A, those are prerequisites in Migration step 7. Acceptance checks:
+- the generated profile has both listeners;
+- the SMTP certificate covers `mx1` and `fb1`;
+- the certificate served on both destinations is that certificate.
+
+Under option B, the profile has no feedback listener, and feedback qualification is skipped.
+The listener fetches only its own cell's feedback domain (RS:637-642). Serving a second cell's
+`<code>.fb.krotrimail.com` needs a code change ("Routing past one cell"). With a
 feedback listener, the `8gib` profile splits into 18/3 mailbox and 6/1 feedback sessions
 (RS:718-728). Qualification covers both splits (Sizing).
 
 ### Image pinning and admission without Kubernetes
 
-- **Pins file in git.** A new ky-cells file `mx/heuc-email.pins` holds one release unit: the
-  KyPost image digest, the `kypost-maddy` image digest and the Maddy binary's SHA-256. The binary
-  is built from the Busnes-app/maddy fork by the hosted pipeline (in progress elsewhere). The
-  three values change together in one reviewed commit, and they roll back together.
+- **Release manifest in git.** A new ky-cells file `mx/heuc-email.pins` holds one release unit,
+  in the fields `admit.py` already checks (ky-kubernetes `hosted/admit.py:58-72,117-139`):
+  - for KyPost and for `kypost-maddy`: the image digest, the full source commit and the purpose
+    (`mx`);
+  - the Maddy binary's SHA-256.
+  The binary is built from the Busnes-app/maddy fork by the hosted pipeline (in progress
+  elsewhere). That work adds `kypost-maddy` to `hosted/apps.json`. The values change together
+  in one reviewed commit, and they roll back together.
 - **The Maddy hash.** Today the launcher refuses any binary but Maddy 0.9.5
-  (`scripts/start-receiving.sh:18-25`). The KyPost PR replaces that literal with
-  `KYPOST_MADDY_SHA256`, which the launcher requires and checks against the open file. The pins
-  file supplies it, so the image, binary and hash can't drift apart. The cell render gets the
-  same variable (CN:170).
+  (`scripts/start-receiving.sh:18-25`). The KyPost PR adds `KYPOST_MADDY_SHA256`, **required
+  only on a hosted MX** (`KYPOST_RECEIVING_REMOTE` set). The launcher checks it against the open
+  file. Single-install receiving keeps the built-in hash and is unchanged. The pins file
+  supplies the value, so the image, binary and hash can't drift apart.
 - **Admission on Usagi, before the host sees anything.** `hosted/admit.py` today emits
   Kubernetes admission policy from three-field pins (ky-kubernetes `hosted/admit.py:7-16`).
   Add a `--verify-only` mode that runs the same signature, provenance and qualification checks
@@ -205,20 +224,45 @@ feedback listener, the `8gib` profile splits into 18/3 mailbox and 6/1 feedback 
 
   | Relay form | For | Against |
   |---|---|---|
-  | **systemd service on the gateway node (recommended)** | `systemd-socket-proxyd` behind a `.socket` bound to the node's `wg0` IP:2600, with `DynamicUser=`, no capabilities, and `IPAddressDeny=any` plus `IPAddressAllow=` the receiving ClusterIP and the MX's `wg0` `/32`. systemd enforces that in the kernel per unit, so the relay can reach nothing else. It's installed by ky-cells `bootstrap.sh` for hosts marked `gateway` in the inventory. | The egress limit doesn't depend on Kubernetes policy, which can't identify host-network processes (CN:1480-1488). No Pod Security exception is needed. | One more host unit outside the render. The ClusterIP is pinned in the inventory, and a render that changes it must change the unit too. |
+  | **systemd service on the gateway node (recommended)** | `systemd-socket-proxyd` behind a `.socket` bound to the node's `wg0` IP:2600, with `DynamicUser=` and no capabilities. Kernel-enforced address filters per unit (below). It's installed by ky-cells `bootstrap.sh` for hosts marked `gateway` in the inventory. | The egress limit doesn't depend on Kubernetes policy, which can't identify host-network processes (CN:1480-1488). No Pod Security exception is needed. | One more host unit outside the render. Its filters must follow the cell's pod range. |
   | Host-network Kubernetes workload | Everything in the render | NetworkPolicy can't restrict a host-network pod's egress or tell it apart from other host processes (CN:880-888, CN:1480-1488). The namespace's Pod Security level must admit `hostNetwork`, which widens what else could be admitted. |
+
+  **Address filters, and where DNAT happens.** kube-proxy translates the Service ClusterIP to a
+  pod address in `OUTPUT`/`POSTROUTING`. That's before systemd's cgroup egress filter runs, so
+  the filter sees the **pod** address, not the ClusterIP. A filter that allows only the
+  ClusterIP would block the relay's own traffic. The filters are therefore:
+  - **`.socket` unit** (applies to the inherited listening socket and its accepted connections):
+    `IPAddressDeny=any`, `IPAddressAllow=` the MX's `wg0` `/32`.
+  - **`.service` unit** (applies to the sockets the proxy creates):
+    `IPAddressDeny=any`, `IPAddressAllow=` the cell's pod CIDR.
+    The proxy connects to the receiving ClusterIP, and kube-proxy picks a pod.
+
+  This bounds the relay to "pods of this cell", not "the receiving pods". The tighter limit comes
+  from the pods' own NetworkPolicies, which do see host-originated traffic. Every app's default
+  ingress policy refuses the gateway nodes' addresses, and only `kypost-receiving-ingress` admits
+  them. The relay-isolation proof in the Test plan must show both limits.
 
   On the cell side, `kypost-receiving-ingress` (CN:175-179) must admit the gateway nodes'
   addresses as seen by the pod. That admits **any** process on those two nodes, and the policy
-  can't separate them (CN:1480-1488). Two other layers close the gap. `receiving serve --tls`
-  refuses any client whose key isn't an enrolled gateway pin, before reading a frame
-  (`receiving_tls.go:365-402`). And only the gateway nodes are widened, never every node.
+  can't separate them (CN:1480-1488). Two controls cover that:
+  - `receiving serve --tls` refuses any client whose key isn't an enrolled gateway pin, before
+    reading a frame (`receiving_tls.go:365-402`);
+  - only the two gateway nodes are widened, never every node.
+
+  **The relay's datapath is unproven.** Approving this note doesn't approve building the relay.
+  The ky-kubernetes PR must first pass a real k3s integration proof:
+  - receiving pods both on the gateway node and on another node;
+  - an endpoint replacement during a run;
+  - both gateways;
+  - a real pinned `bind` and `accept` from a stand-in MX.
   - Rejected: a NodePort or DNAT on the gateway node. It goes through the forward chain into
     `cni0`, which the mesh drops for cross-cell peers by design. Opening that would be a bigger
     change to a security boundary than a local relay.
-  - Verification: from the MX, `<gateway wg_ip>:2600` completes a pinned handshake, and every
-    other port on the gateway node is refused. From the relay's unit, pg-router, the API and the
-    public internet are unreachable. A mutation that drops `IPAddressDeny` fails the test.
+  - Verification (after the receiving tier is up, Migration step 8):
+    - from the MX, `<gateway wg_ip>:2600` completes a pinned handshake, and every other port on
+      the gateway node is refused;
+    - from the relay's unit, pg-router, the API pods and the public internet are unreachable;
+    - a mutation that drops `IPAddressDeny` fails the test.
 - **Egress least privilege on the MX.** nftables `output` allows: `wg0` to the gateway nodes'
   `/32`s on TCP 2600; DNS to the configured resolvers; NTP; HTTPS to the package mirror and
   GHCR only during an update window (or always, if the owner prefers simplicity: Owner
@@ -263,14 +307,26 @@ most two live pins (RS:543-548).
   2. `gateway add` it under the same ID in **every** linked cell.
   3. Switch `remote.json` and restart the MX.
   4. `revoke` the old pin in every cell.
-  If any cell is unreachable, stop after step 2. The old pin keeps working there.
+
+  Progress is recorded per cell in a git-tracked checklist (`mx/rotation.md`: new pin, then
+  `added`, `switched` and `revoked` per cell). The checklist holds no secrets. A resumed run
+  checks each cell's current pin list and skips cells already done. A repeated `gateway add` of
+  the same key is refused (`tenancy/gateways.go:72-93`), so "already listed" counts as done.
+  If any cell is unreachable, stop after step 2. The old pin keeps working there, and the run
+  resumes when the cell is back.
 - **Rebuild without compromise:** the same as rotation, run on the new host. The ID stays.
-- **Suspected compromise:** `gateway retire heuc-email-hel1-1` in every cell. That ID can never
-  be used again (RS:547-549). The rebuilt host enrols under a fresh ID (`heuc-email-hel1-2`).
-  Rotate every WireGuard PSK of the MX's links. If a cell is unreachable during this, remove
-  its link from the links file first. `mesh up` refuses to run while a linked host is
-  unreachable (MESH "Failure modes"), and a cell that can't be reached can't be harmed by a
-  delay in its own retirement.
+- **Suspected compromise:** `gateway retire heuc-email-hel1-1` in every reachable cell. That ID
+  can never be used again (RS:547-549). The rebuilt host enrols under a fresh ID
+  (`heuc-email-hel1-2`). The new host has a new WireGuard key, which `mesh` refuses until the
+  inventory is reconciled: `mesh remove` the old host, then `mesh add` the new one (MESH
+  "Failure modes"). That also gives every link a fresh PSK.
+- **A cell unreachable during a compromise.** An unreachable management endpoint doesn't prove
+  the mail path is down. Remove that cell's gateway nodes from the links file, so the next
+  `mesh up` drops the MX's peer from them. That happens on the cell's side, or on the next
+  run that reaches them. Retire the ID there as soon as the cell is reachable. Until then the
+  old key can still complete a pinned handshake if the old host can reach the cell, so the
+  old host must be powered off in the Hetzner console first.
+- **Every revocation drill ends with a successful delivery through the replacement.**
 - **Drill:** the one-hour rebuild target (Ops) is exercised once on staging before go.
 
 ## 3. Recipient routing
@@ -299,16 +355,14 @@ Unchanged from MH10 (MH "MH10", BA:132):
 
 ### Routing past one cell
 
-Three gaps appear only once two production cells share the MX. Each needs a KyPost PR before the
+Four gaps appear only once two production cells share the MX. Each needs a KyPost PR before the
 second production cell:
 
 1. **Primary domains by cell.** `route()` sends every non-relay recipient to the own cell, and
    `receiving config` builds the Maddy profile from the own cell's destinations only. With
-   customer domains homed in several cells (MH "Mail per region"), the MX must build its domain
-   list from **every** cell's `config` answer and route a primary-domain recipient to the cell
-   that listed its domain. A domain listed by two cells is a configuration error: refuse it at
-   profile generation and keep the running profile (RS:593-596 already keeps the old profile on a
-   failed fetch).
+   customer domains homed in several cells (MH "Mail per region"), the MX must route a
+   primary-domain recipient to the cell that owns its domain. The **only** routing authority is
+   the reviewed domain table in item 4. Live `config` answers are reconciliation only.
 2. **Mixed-cell transactions.** RS:540-541 requires a durable edge-sealed intake before a second
    production cell. A durable intake would put mail at rest on the MX or need a new store.
    **Recommended instead: one cell per transaction.** After the first accepted recipient, a
@@ -322,12 +376,16 @@ second production cell:
 4. **Who owns the routing table.** `start-receiving.sh` needs a successful render at cold start
    and keeps the old profile only on a failed refresh (`scripts/start-receiving.sh:30-40,92-100`).
    If the profile came from fetching every cell, one unreachable cell would stop a cold-started
-   MX for all cells. Recommended: the domain-to-cell table is **reviewed configuration**, a
+   MX for all cells. Recommended: the domain-to-cell table is **reviewed configuration**: a
    `domains` list per cell in `remote.json`, committed with the pins. The MX renders its profile
-   from that file alone. It fetches each cell's `config` only to compare. A cell whose answer
-   disagrees, or that is unreachable, is logged and alerted on, and it never blocks the render.
-   A domain listed under two cells is refused when the file is loaded. Test: cold start while
-   one cell is down.
+   from that file alone, at cold start and on refresh.
+   - It fetches each cell's `config` only to compare. If a cell lists a domain the table lacks,
+     mail to that domain is refused at `RCPT` until the table is updated. If the table lists a
+     domain the cell no longer serves, that cell's `bind` answers it as unknown. Both raise a
+     digest alert. An unreachable cell is alerted on and never blocks the render.
+   - A domain listed under two cells is refused when the file is loaded, and the running
+     profile is kept.
+   - Test: cold start while one cell is down.
 
 **The second production cell stays gated.** MH10 requires a durable edge-sealed intake before a
 second production cell (MH:2046-2059, RS:540-541). The one-cell-per-transaction proposal above
@@ -384,6 +442,7 @@ At launch, with one cell, neither is needed: a slow cell starves only itself.
 | SMTP TLS key and certificate | `KYPOST_RECEIVING_TLS_DIR`, 0600 | Until renewal | See DNS for issuance. |
 | WireGuard private key, PSKs | `/etc/wireguard/wg0.conf`, 0600 | Monthly PSK rotation (MESH:3-8) | Key never leaves the host. |
 | Transit logs (Maddy, helper) | journald | **30 days**, rolling | The owner's accepted exception for mail-transit logs (root `AGENTS.md`, "Hosted Krotri logging & IP privacy", exception 2). Raw peer IPs are allowed here only. |
+| GHCR pull token | Docker credential store, 0600, root | Until the owner rotates it | `read:packages` only. Used only during updates. |
 | Pins file, inventories | Git | Permanent | No secrets. |
 
 Log rules:
@@ -416,25 +475,56 @@ Log rules:
 
 1. **Hetzner Cloud Firewall** on the MX's own project: inbound TCP 25 absent until go. This is
    the outer switch and is checked from outside.
-2. **Host nftables**: the redirect 25 → 2525 is present, but the `input` accept for 2525 is
-   added only at go. Everything else as today (SSH from the owner network, UDP 51820 from linked
-   gateway nodes only, 9100 from the monitor).
+2. **Host nftables.** Four named sets hold the public destinations: `mbx4`/`mbx6` (the mailbox
+   addresses) and `fb4`/`fb6` (the feedback addresses, empty under feedback option B). The
+   rules:
+   - In `nat prerouting`:
+     - `ip daddr @mbx4 tcp dport 25 redirect to :2525`
+     - `ip6 daddr @mbx6 tcp dport 25 redirect to :2525`
+     - the same for `@fb4`/`@fb6` to `:2526`.
+     TCP 25 to any other destination isn't redirected and falls to the input policy (drop).
+   - In `filter input`:
+     - `ct original ip daddr @mbx4 tcp dport 2525 accept`
+     - the matching `ip6` rule;
+     - the same pair for the feedback sets and 2526;
+     - direct connections to 2525 or 2526 that weren't redirected are dropped.
+   - The `smtp` directive has three states. Each state applies to both listeners and both
+     families:
+     - `closed`: no accept rules.
+     - `qualify <source set>`: accept rules limited to the named load sources, with an expiry
+       timer that returns to `closed`.
+     - `open`: accept rules for any source.
+   The rendered ruleset is validated by `nft -c` in ky-cells tests. Acceptance runs on both
+   families. Everything else stays as today: SSH from the owner network, UDP 51820 from linked
+   gateway nodes only, and 9100 from the monitor.
 
 The host firewall moves from the hand-written `/etc/nftables.conf` to ky-cells' generated
 `table inet ky_mesh`. A new per-host `smtp` directive (`smtp closed|open`) makes opening and
 closing port 25 a reviewed inventory change. The timed trial (`mesh firewall INV NAME 600`,
 MESH:119-134) only works once a managed ruleset exists (ky-cells `host/ky-mesh-host:57-80`), so
-the first load is different (Migration step 6):
+the first load is different (Migration step 6). **Commissioning the MX is separate from linking
+cells.** The first load uses `cells/heuc-email.inv` with no `links` line, so `mesh add`'s
+converge touches only the MX. Links come later with their own timed trial.
 
-1. Arm a manual rollback first: a transient `systemd-run --on-active=600` unit restores
-   `/etc/nftables.conf` and reloads it unless cancelled.
-2. Run `mesh add` for the MX inventory. That installs `ky_mesh` with the same allowances as today
-   (SSH from the owner network, 9100 from the monitor, UDP 51820 from linked peers).
-3. Remove the old table with `nft delete table inet filter`, then `systemctl disable nftables`.
-   Never use `systemctl stop nftables`, which flushes `ky_mesh` too (ky-cells #32).
-4. Open a new SSH session and check the rules. Then cancel the rollback unit.
+1. Save the current state: `/etc/nftables.conf`, `nft list ruleset`, and the enablement of
+   `nftables.service` and `ky-mesh-fw.service`.
+2. Arm a manual rollback: a transient `systemd-run --on-active=600` unit, independent of the SSH
+   session. Unless cancelled, it restores **running and boot** state:
+   - `nft delete table inet ky_mesh`;
+   - `nft -f` the saved `/etc/nftables.conf`;
+   - `systemctl disable ky-mesh-fw.service`, `systemctl enable nftables.service`;
+   - move `/etc/ky-mesh/nft.conf` aside.
+3. Run `mesh add` for the unlinked MX inventory. It installs and enables `ky_mesh` with today's
+   allowances.
+4. Remove the old table with `nft delete table inet filter`, then `systemctl disable nftables`.
+   Never use `systemctl stop nftables`: it flushes `ky_mesh` too (ky-cells #32).
+5. Open a new SSH session and check the rules. Then cancel the rollback unit.
+6. Reboot once, and check that SSH and the ruleset come back from boot configuration alone.
 
-Every later change uses the timed trial.
+The procedure is rehearsed first on a throwaway VM: the trial must fail, then roll back, then
+survive a reboot. Every later change uses the timed trial (`mesh firewall`). Step 11's
+production re-run doesn't repeat this, because the MX is already commissioned. It repeats only
+the link, enrolment and acceptance steps.
 
 ### DNS
 
@@ -472,7 +562,7 @@ page under 7).
 
 **Interim mail.** Today `krotrimail.com` MX points at the owner's existing provider, for
 postmaster@, abuse@ and similar role addresses. Moving the MX moves those addresses, so they
-must exist as Krotri mailboxes or aliases first (Migration step 10). That provider can't accept
+must exist as Krotri mailboxes or aliases first (Migration step 12). That provider can't accept
 customer addresses. Once the first customer mailbox exists, pointing MX back at it would bounce
 customer mail permanently. See "DNS rollback" in Migration.
 
@@ -492,11 +582,15 @@ question 8).
 
 ## 6. Ops
 
-- **Scrape.** node_exporter on 9100 from the fleet monitor (already allowed). Maddy's metrics
-  endpoint bound to `127.0.0.1` and exposed to the monitor through a textfile collector or a
-  loopback-bound exporter, never on the public address. Counters wanted: sessions in use,
-  `RCPT` and DATA replies by class (2xx/4xx/5xx), deferrals by cell, container restarts and
-  `memory.events` `oom_kill`.
+- **Scrape.** node_exporter on 9100 from the fleet monitor (already allowed). The generated
+  Maddy profile configures no metrics endpoint today. Counters come from a node_exporter
+  textfile collector that a small host timer writes. The timer parses the container's journald
+  stream into counts only:
+  - sessions in use and replies by class (2xx/4xx/5xx), from the proxy and helper log lines;
+  - deferrals by cell;
+  - container restarts and `memory.events` `oom_kill`.
+  It writes no addresses, domains or IPs. Adding Maddy's own metrics endpoint later is a fork
+  change, bound to loopback only.
 - **External probe.** Once open, the fleet monitor's blackbox prober checks
   `mx1.krotrimail.com:25` for the banner, STARTTLS, the served certificate's serial and days
   left. Before go it checks that 25 is **closed** (a regression alarm).
@@ -571,7 +665,7 @@ question 8).
 | Internet sender | Exhaust one cell's capacity via another | Per-cell cap and circuit (second cell onward) | One cell at launch |
 | Compromised MX | Read mail in transit | It terminates STARTTLS, so it sees what it receives. It holds no stored mail and has no route to mailboxes | **Now every cell's inbound mail**, not one cell's. Inherent in a shared MX |
 | Compromised MX | Forge deliveries | Gateway protocol only (`bind`, `accept`, `held`, `config`, `feedback`; `receiving_serve.go:305`); cannot acknowledge, release or import (RX:560). Revoke per cell with `receiving gateway retire` | It can inject mail into every cell as a sender could, and spoof the peer IP it reports to `bind`, which sidesteps the probe budget. Mitigation: a per-gateway `bind` rate in each cell, independent of the reported peer IP (follow-up) |
-| Compromised MX | Pivot into a cell | Port-scoped link: TCP 2600 to two relay nodes only; the relay unit can reach only the receiving ClusterIP (systemd `IPAddressAllow`); no `wg0` transit (MESH:108-118); no DB, object storage or HTTPS route | A bug in `receiving serve --tls` reachable after the pin check |
+| Compromised MX | Pivot into a cell | Port-scoped link: TCP 2600 to two relay nodes only; the relay unit can reach only the cell's pod range (systemd `IPAddressAllow`), and only the receiving pods admit the gateway nodes (NetworkPolicy); no `wg0` transit (MESH:108-118); no DB, object storage or HTTPS route | A bug in `receiving serve --tls` reachable after the pin check |
 | Compromised gateway node in a cell | Reach the MX | MX `wg0` input admits established only | — |
 | Stolen cell server key | Impersonate a cell to the MX | MX pins each cell's SPKI separately | — |
 | Network observer | Read MX ↔ cell traffic | Hybrid TLS 1.3 inside WireGuard with a PSK (record-now-decrypt-later defence, MESH:10-24) | — |
@@ -587,7 +681,7 @@ question 8).
 | The MX join steps in #32's body (`mesh add cells/heuc1.inv heuc1-email-hel1-1 …`, `bootstrap.sh k3s … agent`) | **Never run** | They would make the MX a same-cell peer of heuc1 (rejected in "Cell links", option C). |
 | `ssh NAME ADDR` pinned routes | **Keep** | `cells/heuc-email.inv` uses one for the MX's IPv6 SSH. |
 | IPv6 `admin` and the heuc1 `admin` /64 line | **Keep** | The MX inventory uses the same `admin` range. |
-| `mesh firewall` / `mesh confirm` timed trials | **Keep** | Migration step 6 loads the MX's first `ky_mesh` ruleset with them. |
+| `mesh firewall` / `mesh confirm` timed trials | **Keep** | Used for every MX firewall change after the first load. The first load uses the armed manual rollback ("Firewall model"). |
 | heuc1 work-node routes | **Keep** | Unrelated to the MX. |
 | Cross-cell `links` / `link` for the MX | **New (gap)** | #32 has nothing for it. Add the port-scoped link, a non-k3s `mx` host kind and `smtp closed|open` (Migration step 4). |
 
@@ -597,14 +691,14 @@ question 8).
 |---|---|---|
 | `kypost_mx.smtp_public`, `cell/apps/close-mx-smtp.sh`, the `check-cell-apps` port-25 guard, the k3s smtp test | **Close unmerged** | They guard an in-cell port-25 Service this design never renders. |
 | HEUC1-BOOTSTRAP "MX node and receiving tier (planned, one window)" | **Void** | Replaced by this note's Migration. |
-| PgBouncer `kypost` pool 52 → 60 (and `check-cell-db-sizing.py`) | **Adapt** | Still needed: the in-cell `kypost-receiving` tier stays. Carry it into the new render PR. |
+| PgBouncer `kypost` pool 52 → 60 (and `check-cell-db-sizing.py`) | **Adapt, with a new number** | The in-cell receiving tier stays, but 60 predates the signer. API and daemon 48, two receiving pools 8 and two signer pools 8 make 64 at steady state. Rotation jobs and headroom come on top. The new render PR recomputes the pool and PostgreSQL budget from the signer's actual route. |
 | `--accept-job kypost` for the shared receiving flags (CN "Apply" step 5) | **Adapt** | Still needed to turn on `KYPOST_NATIVE_RECEIVING` / `KYPOST_RECEIVING_RSPAMD` with every replica stopped. |
-| Receiving-tier render tied to `kypost_mx` | **Adapt** | New `kypost_receiving` block: receiving tier, gateway nodes, host-network relay, NetworkPolicy for the gateway nodes, independent of `kypost_mx`. Keep `kypost_mx` for self-run cells or remove it. |
+| Receiving-tier render tied to `kypost_mx` | **Adapt** | New `kypost_receiving` block, independent of `kypost_mx`: the receiving tier, the signer, the gateway node list and ingress policy for the gateway nodes. The relay itself is a ky-cells host unit. Keep `kypost_mx` for self-run cells or remove it. |
 | CN "Cell-exclusive addresses" (CN:181-186) | **Amend wording** | Still true for sending IPs, no longer for MX addresses. |
 
 **Maddy image.** The fork worker builds `kypost-maddy` from the Busnes-app/maddy source (v0.9.8 base) through the hosted pipeline. Keep that work. Two follow-ups for this design:
 - The MX pins its **digest and binary SHA-256** in `mx/heuc-email.pins`. The launcher's hard-coded hash of the 0.9.5 binary (CN:170) must change to the fork's.
-- The sizing and wire behaviour in RS (705-776, and the `554` mapping at RS:637-660) were measured on Maddy **0.9.5**. Re-run the Migration step 8 qualification and the actual-Maddy proofs (RS "Verify and roll back") on the fork binary before go.
+- The sizing and wire behaviour in RS (705-776, and the `554` mapping at RS:637-660) were measured on Maddy **0.9.5**. Re-run the Migration step 9 qualification and the actual-Maddy proofs (RS "Verify and roll back") on the fork binary before go.
 
 **KyPost design docs.** RW W5 (two MX hosts per cell, `KY_CELLS` = that cell) no longer applies to hosted cells. On the shared MX, `KY_CELLS` names the own (production) cell.
 
@@ -619,20 +713,20 @@ Today nothing receives hosted mail: heuc1 renders `kypost_mx: null` and no recei
 | 2 | Maddy fork artifact built, signed and admitted through the hosted pipeline | Maddy worker | `admit.py --verify-only` passes; digest and SHA-256 in the pins file |
 | 3 | KyPost PR: `docker-compose.mx-host.yml`, its compose check, `KYPOST_MADDY_SHA256` in place of the hard-coded hash; actual-Maddy proofs (RS "Verify and roll back") re-run on the fork binary | KyPost | CI; proof results recorded |
 | 4 | ky-cells PRs: port-scoped links, a non-k3s `mx` host kind, `gateway` hosts with the systemd relay, `smtp closed|open`, `cells/heuc-email.inv` | ky-cells | `tests/run.sh`; `tests/mutate.sh` with new mutations: an unscoped MX link, 2600 from another peer, `smtp` open by default, a relay without `IPAddressDeny` |
-| 5 | ky-kubernetes PR: receiving tier without an in-cell MX; ingress policy for the gateway nodes; PgBouncer `kypost` pool 52 → 60; the hosted **receipt signer** (signer database role, `kypost_receipt_signer` volume shared by the receiving pods, `receipt-keys init` and first `rotate`, its connection budget; RS:604-631). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` with the signer's pool counted |
-| 6 | Live, MX firewall: armed manual rollback, then `mesh add` for the MX, drop `inet filter`, check, cancel the rollback ("Firewall model"). Then the links to two heuc1 gateway nodes and their relay units | Usagi | `mesh status` OK; from the MX only `<gateway>:2600` answers; 25 closed from outside on IPv4 and IPv6 |
-| 7 | Live, cell: render the receiving tier and signer; `receiving init`; keys; `--accept-job kypost` with every replica stopped (CN "Apply" step 5); enrol the MX gateway pin (CN:200-230, adapted) | Usagi | **Both** receiving replicas start (a hosted build refuses without the signer: `receiving_receipts.go:108-135`); a local fixture delivery has a receipt that verifies |
-| 8 | Live, MX: deploy the pinned Compose project with port 25 closed | Usagi | MX logs show the profile fetched from the cell |
-| 9 | Qualification load (Sizing) from a load host over a **private path**: an owner-approved, timed Hetzner Cloud Firewall rule and host rule admitting 25 from that one host only | Owner approves; Usagi runs | Pass criteria in Sizing; both rules removed afterwards and 25 closed again |
-| 10 | Functional checks over the same private path: STARTTLS, delivery to a staging mailbox, a cell outage drill, gateway revocation drill, canary search (Data at rest) | Usagi | Each row of the Test plan marked "before go" passes |
-| 11 | Production cell: after the UAT wipe and rename to `eu-central-1`, redo steps 6–10 against it. Results from heuc1 don't carry over | Usagi | Same checks |
-| 12 | Role addresses: create postmaster@, abuse@ and the other role addresses the interim provider handles, as Krotri mailboxes or aliases. Lower the existing `krotrimail.com` MX TTL to 300 at least 48 h before step 14 | Owner | Each exists; TTL visible in public DNS |
+| 5 | ky-kubernetes PR: the receiving tier without an in-cell MX, and ingress policy for the gateway nodes. The **receipt signer** goes from verification-only to signing (below). The DB budget is recomputed with the signer (at least 64 plus headroom). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` counting the signer; the relay's k3s integration proof (Cell links) |
+| 6 | Live, MX commissioning: armed rollback, `mesh add` of the unlinked MX, drop `inet filter`, check, cancel, reboot check ("Firewall model"). Then, by timed trial, the links to two heuc1 gateway nodes and their relay units | Usagi | `mesh status` OK; from the MX, every port on the gateway nodes but 2600 is refused; 25 closed from outside on IPv4 and IPv6 |
+| 7 | Live, cell: render the receiving tier and signer; `receiving init`; keys; `--accept-job kypost` with every replica stopped (CN "Apply" step 5); enrol the MX gateway pin (CN:200-230, adapted); feedback enrolment and reporters if option A | Usagi | **Both** receiving replicas start (a hosted build refuses without the signer: `receiving_receipts.go:108-135`); a local fixture delivery has a receipt that verifies |
+| 8 | Live, MX: deploy the pinned Compose project with port 25 closed | Usagi | MX logs show the profile fetched from the cell; generated profile matches the feedback option; relay positive checks (Cell links) |
+| 9–10 | **One timed qualification window**, owner-approved. Both firewall layers move to `qualify` for the load sources only; the window expires back to `closed`. Inside it: the qualification load (Sizing), then the functional checks (STARTTLS, delivery to a staging mailbox, cell outage drill, gateway revocation drill, canary search) | Owner approves; Usagi runs | Sizing pass criteria; each "before go" Test plan row; 25 closed again after the window |
+| 11 | Production cell: after the UAT wipe and rename to `eu-central-1`, redo the cell-side parts of steps 6–10 against it (links, steps 7–10). Results from heuc1 don't carry over | Usagi | Same checks |
+| 12 | Role addresses: create postmaster@, abuse@ and the other role addresses the interim provider handles, as Krotri mailboxes or aliases. Lower the existing `krotrimail.com` MX TTL to 300. Wait at least twice the **old** TTL, and at least 48 h, before step 14 | Owner | Each exists; the old TTL read from public DNS before the change, and the new TTL visible |
 | 13 | **Owner go**: open Hetzner Cloud Firewall 25, then `smtp open` | Owner, then Usagi | External STARTTLS check; served certificate; canary imports |
 | 14 | DNS: MTA-STS `testing` and TLS-RPT, then the MX record (TTL 300) | Owner | Real external messages arrive; TLS-RPT clean |
+| 14a | **Customer activation gate.** No customer mailbox on `krotrimail.com` until (a) at least twice the new TTL has passed since step 14, and (b) external messages from at least three large providers have arrived through the new MX | Owner | Both conditions recorded |
 | 15 | After two weeks with no rollback: MTA-STS `enforce`, raise the MX TTL | Owner | — |
 
-**DNS rollback, and when it stops being safe.** Before the first customer mailbox exists on the
-production cell, rollback means restoring the interim MX record. Senders follow the 300 s TTL,
+**DNS rollback, and when it stops being safe.** Before step 14a, rollback means restoring the
+interim MX record. No customer mailbox exists yet, so nothing is lost. Senders follow the 300 s TTL,
 and MTA-STS is still in `testing`, so cached policies don't block the old MX. **After the first
 customer mailbox exists, never point MX back at the interim provider**, which would bounce that
 customer's mail with a permanent error. Rollback is then: close the Hetzner firewall and set
@@ -641,9 +735,29 @@ answered `250` is committed in the cell and stays there. Never delete the cell's
 buffer. Once MTA-STS is in `enforce`, any MX change must first publish a policy that lists both
 the old and new MX hosts, with a new `id`, and wait out the previous `max_age`.
 
+**Receipt signer transition (step 5).** heuc1's bootstrap creates a verification-only receipt
+schema, owned by a separate `NOLOGIN` role. It provisions no signer and treats signing state as
+a separate operation (ky-kubernetes `docs/HEUC1-BOOTSTRAP.md:89-139`,
+`cell/db-a/kypost-receipt-verify.sql:102-127`). KyPost's signer installation runs schema
+changes and grants under the signer credential (`backend/internal/receipt/keys.go:38-60,108-123`).
+So the cell needs a reviewed transition, designed in the ky-kubernetes PR:
+- who owns the receipt schema once signing starts, and how `receipt-keys init` gets the
+  privileges it needs without widening the API's read-only grant;
+- how existing verification keys are preserved;
+- where the signer seed lives when the two receiving pods run on different nodes. The hosted
+  Compose profile shares one host volume (RS:608). A cell needs either a shared volume, a
+  per-pod seed with both keys published, or both receiving pods on one node. Each choice is
+  checked against the rotation lease (RS:631).
+
+Acceptance covers first initialization, a rotation, a receiving pod replaced on another node,
+and a receipt from before the transition that still verifies. This transition is a prerequisite
+for the receiving tier in any cell, shared MX or not.
+
 **Production cell.** heuc1 runs UAT under `uat-1`. The owner plans to wipe it and name the live
 cell `eu-central-1` (code `a`). Steps 6–10 rehearse on heuc1 with staging domains. Step 11 redoes
-them on the production cell, and steps 12–15 run there only.
+the cell-side steps (links, receiving tier and signer, enrolment, the qualification window) on
+the production cell. The MX itself is already commissioned and is not commissioned again.
+Steps 12–15 run on the production cell only.
 
 ## Sizing
 
@@ -651,12 +765,17 @@ them on the production cell, and steps 12–15 run there only.
   limit (RS:711). With a feedback listener it splits into 18/3 mailbox and 6/1 feedback sessions
   (RS:718-728). It is **unqualified** (RS:751-758), and the qualification so far used Maddy 0.9.5,
   not the fork.
-- **Qualification (Migration step 9)** runs on this host, without k3s, through the real helper
-  and a real cell over WireGuard, on the fork binary. Two configurations:
-  1. mailbox only: 24 concurrent 24 MiB messages from at least 6 source addresses;
-  2. mailbox plus feedback: 18 concurrent 24 MiB mailbox messages and 6 concurrent 256 KiB
-     feedback reports, plus a mixed run of small and large mail at 225 transactions a minute per
-     peer.
+- **Qualification (Migration steps 9–10)** runs on this host, without k3s, through the real
+  helper and a real cell over WireGuard, on the fork binary. The per-peer cap counts an IPv4
+  address or an IPv6 /64 as one peer (`receiving_mx_proxy.go:144-149`), so the load comes from
+  **six distinct effective peers**: six IPv4 addresses or six different /64s (Owner question 5).
+  Two configurations:
+  1. mailbox only: 24 concurrent 24 MiB messages, 4 per peer;
+  2. mailbox plus feedback (option A only):
+     - 18 concurrent 24 MiB mailbox messages, 3 per peer;
+     - 6 concurrent 256 KiB feedback reports, 1 per peer;
+     - a mixed run at the partitioned rates, 203 mailbox and 22 feedback transactions a minute
+       per peer (RS:718-728).
 - **Pass criteria:**
   - container `memory.peak` at most 80% of 6 GiB;
   - `memory.events` `oom` and `oom_kill` at 0;
@@ -664,7 +783,9 @@ them on the production cell, and steps 12–15 run there only.
     mail;
   - deferrals below 1% under the session cap;
   - p95 time from end of DATA to `250` under 5 s.
-  If a criterion fails, lower the session cap and re-run. Don't raise the memory limit.
+  If a criterion fails, don't raise the memory limit or edit the limits by hand. The profile's
+  limits are exact and validated (`receiving_config.go:143-165`). Lowering them needs a reviewed
+  KyPost change to the `8gib` profile, followed by a new qualification.
 - **Throughput and CPU** are acceptance criteria above, not assumptions. Launch traffic is
   expected to be far below the transaction cap.
 - **When to grow:** add a second MX before the second production cell, or when sustained
@@ -679,7 +800,7 @@ them on the production cell, and steps 12–15 run there only.
 | Port-scoped link and relay mutations | ky-cells `tests/mutate.sh` | PR | MX link admits only TCP 2600 to gateway nodes; unscoped MX link refused; `smtp` never open by default; relay without `IPAddressDeny` fails |
 | Receiving tier with signer | ky-kubernetes render checks | PR | Signer role, volume and pool rendered; DB sizing counts them |
 | Existing routing tests | KyPost `TestCrossCell*`, `TestRelayCodeTable*` | PR | Unchanged MH10 routing |
-| Relay isolation | Live, step 6 | Before go | From the MX only 2600 answers; from the relay unit nothing but the receiving ClusterIP is reachable |
+| Relay isolation | Live, step 8 | Before go | From the MX only 2600 answers; from the relay unit, pg-router, API pods and the internet are unreachable; receiving pods on both nodes and after endpoint replacement are reachable |
 | Signer and receipts | Live, step 7 | Before go | Both replicas start; receipts verify |
 | Closed-port regression | Fleet monitor | Always, until go | 25 closed on IPv4 and IPv6 |
 | Qualification load (both configurations) | Step 9 | Before go | Sizing pass criteria |
@@ -707,8 +828,10 @@ them on the production cell, and steps 12–15 run there only.
 4. **MX hostnames and certificate renewal.** Recommended: `mx1.krotrimail.com` (later `mx2`) and
    `fb1.krotrimail.com`. DNS-01 renewal runs from Usagi with a Cloudflare token scoped to the
    challenge names and pushes the certificate over SSH, so the MX holds no DNS credential.
-5. **The private qualification path (step 9).** Recommended: a timed Hetzner and host rule that
-   admits 25 from one load host only, removed after the run.
+5. **The qualification window (steps 9–10).** Recommended: one timed window in which both
+   firewall layers admit 25 only from the load sources, then expire back to closed. The load
+   needs six distinct effective peers (six IPv4 addresses or six /64s). Approve the load hosts,
+   for example six short-lived cloud VMs, which are new cloud resources.
 6. **Outbound HTTPS from the MX.** Recommended: allow only the package mirror and GHCR, always on
    (simpler than per-window). Everything else is dropped.
 7. **Disk encryption on the MX.** Recommended: no full-disk encryption at launch, because the
@@ -729,6 +852,6 @@ them on the production cell, and steps 12–15 run there only.
 - One host receives all hosted mail until a second MX exists.
 - A compromised MX sees every cell's inbound mail in transit and can inject into every cell.
 - The probe budget multiplies with cells.
-- The `8gib` profile is unqualified until step 8.
+- The `8gib` profile is unqualified until step 9.
 - `receiving serve --tls` is now reachable from outside its cell (through the pinned handshake);
   its pre-auth surface matters more than before.
