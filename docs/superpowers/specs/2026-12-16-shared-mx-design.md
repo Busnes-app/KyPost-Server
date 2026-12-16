@@ -511,11 +511,14 @@ Log rules:
      - `ip6 daddr @mbx6 tcp dport 25 redirect to :2525`
      - the same for `@fb4`/`@fb6` to `:2526`.
      TCP 25 to any other destination isn't redirected and falls to the input policy (drop).
-   - In `filter input`:
-     - `ct original ip daddr @mbx4 tcp dport 2525 accept`
-     - the matching `ip6` rule;
-     - the same pair for the feedback sets and 2526;
-     - direct connections to 2525 or 2526 that weren't redirected are dropped.
+   - In `filter input`, each accept rule also matches the **original** destination port. After
+     the redirect, the post-NAT `dport` is 2525 both for a redirected port-25 connection and
+     for a direct one, so `dport` alone can't tell them apart:
+     - `ct original ip daddr @mbx4 ct original proto-dst 25 tcp dport 2525 accept`
+     - the matching `ip6` rule (`ct original ip6 daddr @mbx6`);
+     - the same pair for the feedback sets and 2526.
+     A direct connection to 2525 or 2526 has original port 2525 or 2526, so it matches no
+     accept rule and falls to the input policy (drop) in every state, `open` included.
    - The `smtp` directive has three states. Each state applies to both listeners and both
      families:
      - `closed`: no accept rules.
@@ -523,7 +526,9 @@ Log rules:
        timer that returns to `closed`.
      - `open`: accept rules for any source.
    The rendered ruleset is validated by `nft -c` in ky-cells tests. Acceptance runs on both
-   families. Everything else stays as today: SSH from the owner network, UDP 51820 from linked
+   families, and in the `qualify` and `open` states it also checks that a **direct**
+   connection to 2525 and to 2526 on each public address is dropped. A ky-cells mutation that
+   removes the `ct original proto-dst 25` match must fail that test. Everything else stays as today: SSH from the owner network, UDP 51820 from linked
    gateway nodes only, and 9100 from the monitor.
 
 The host firewall moves from the hand-written `/etc/nftables.conf` to ky-cells' generated
@@ -742,7 +747,7 @@ Today nothing receives hosted mail: heuc1 renders `kypost_mx: null` and no recei
 |---|---|---|---|
 | 1 | Approve this note (council, then owner) | Owner | — |
 | 2 | Maddy fork artifact built, signed and admitted through the hosted pipeline | Maddy worker | `admit.py --verify-only` passes; digest and SHA-256 in the pins file |
-| 3 | KyPost PR: `docker-compose.mx-host.yml`, its compose check, `KYPOST_MADDY_SHA256` in place of the hard-coded hash; actual-Maddy proofs (RS "Verify and roll back") re-run on the fork binary | KyPost | CI; proof results recorded |
+| 3 | KyPost PR: `docker-compose.mx-host.yml`, its compose check, `KYPOST_MADDY_SHA256` (hosted MX only) in place of the hard-coded hash; the read-only `receiving gateway list <id>` command (pins and expiry only) that resumable rotation needs; the proxy's admit, refuse and release log lines (counts only) and the collector test for the Ops counters; actual-Maddy proofs (RS "Verify and roll back") re-run on the fork binary | KyPost | CI; proof results recorded |
 | 4 | ky-cells PRs: port-scoped links, a non-k3s `mx` host kind, the three-state `smtp` directive, `cells/heuc-email.inv`. The `gateway` host relay only after step 4a | ky-cells | `tests/run.sh`; `tests/mutate.sh` with new mutations: an unscoped MX link, 2600 from another peer, `smtp` open by default, a relay without `IPAddressDeny` |
 | 4a | **Relay proof** on a disposable k3s with the cell's CNI and policies: the systemd relay against receiving pods on the gateway node and on another node, endpoint replacement, both gateways, and a real pinned `bind`/`accept` from a stand-in MX. It also shows which destinations are excluded (Cell links) | ky-kubernetes + ky-cells | Permitted and excluded destinations both shown. If not, the relay design is revised and re-reviewed before the step 4 relay or step 5 lands |
 | 5 | ky-kubernetes PR: the receiving tier without an in-cell MX, and ingress policy for the gateway nodes. The **receipt signer** goes from verification-only to signing (below). The DB budget is recomputed with the signer (at least 64 plus headroom). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` counting the signer; the relay's k3s integration proof (Cell links) |
@@ -831,6 +836,9 @@ Steps 12–15 run on the production cell only.
 |---|---|---|---|
 | Standalone host-network Compose check | KyPost CI | PR | No `ports:`, host network, listen addresses set, limits match the profile, Maddy hash required |
 | Actual-Maddy proofs on the fork binary | KyPost (RS "Verify and roll back") | PR | Wire behaviour unchanged from 0.9.5 |
+| `receiving gateway list` | KyPost (step 3) | PR | Lists an ID's live pins and expiry, read-only; prints no keys; refuses on a non-hosted install |
+| Proxy session events and collector | KyPost (step 3) | PR | A scripted run of admits, refusals and releases gives the expected counters; no address, domain or IP appears in the output |
+| Direct-port drop | ky-cells (step 4) | PR | In `qualify` and `open`, direct connections to 2525/2526 are dropped on both families; a mutation without `ct original proto-dst 25` fails |
 | Port-scoped link and relay mutations | ky-cells `tests/mutate.sh` | PR | MX link admits only TCP 2600 to gateway nodes; unscoped MX link refused; `smtp` never open by default; relay without `IPAddressDeny` fails |
 | Receiving tier with signer | ky-kubernetes render checks | PR | Signer role, volume and pool rendered; DB sizing counts them |
 | Existing routing tests | KyPost `TestCrossCell*`, `TestRelayCodeTable*` | PR | Unchanged MH10 routing |
