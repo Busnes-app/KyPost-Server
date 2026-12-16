@@ -51,7 +51,7 @@ This note's recommendations, in one paragraph each:
 8. **Migration** is a numbered runbook ending at an owner "go" for port 25 and then DNS.
 
 ky-cells #32's `email` k3s role and ky-kubernetes #101's in-cell MX plan become obsolete for this
-host (see "What becomes obsolete").
+host (see "What to keep, adapt or revert").
 
 ## What changes from the in-cell plan
 
@@ -440,25 +440,36 @@ question 8).
 | Network observer | Read MX ↔ cell traffic | Hybrid TLS 1.3 inside WireGuard with a PSK (record-now-decrypt-later defence, MESH:10-24) | — |
 | Operator | Read mail | Trusted, as in RX | — |
 
-### What becomes obsolete
+### What to keep, adapt or revert
 
-- **ky-cells #32 (merged).** The `email` k3s role in `bootstrap.sh k3s`
-  (`<cell>-email-<loc>-<n>`, taint `kypost-mx=true:NoSchedule`) has no user: the MX never joins
-  k3s. Recommend a small revert PR that removes the role and its tests, or leaves it unused with
-  a note; revert is cleaner. **Keep**: `ssh NAME ADDR` pinned routes, IPv6 `admin`, and the
-  `mesh firewall`/`mesh confirm` trials, which the MX inventory uses. The MX join steps in #32's
-  body (`mesh add cells/heuc1.inv heuc1-email-hel1-1 …`, `bootstrap.sh k3s … agent`) must not be
-  run.
-- **ky-kubernetes #101 (on hold).** `kypost_mx.smtp_public` and `close-mx-smtp.sh` guard an
-  in-cell port-25 Service that this design never renders. The cells still need the **receiving
-  tier without an in-cell MX**, plus the gateway relay. Recommend closing #101 and opening a new
-  render change: a `kypost_receiving` block (receiving tier, PgBouncer pool 60, gateway nodes,
-  relay) independent of `kypost_mx`, with `kypost_mx` kept for self-run cells or removed.
-  HEUC1-BOOTSTRAP's one-window MX plan is replaced by this note's Migration.
-- **CN "Cell-exclusive addresses"** (CN:181-186) stays true for sending IPs and stops applying to
-  MX addresses; amend the wording in the same render PR.
-- **RW W5** (two MX per cell, `KY_CELLS` = that cell) is superseded for hosted cells; the MX's
-  `KY_CELLS` names the own (production) cell.
+**ky-cells #32 (merged)**
+
+| Piece | Verdict | Why |
+|---|---|---|
+| `bootstrap.sh k3s` `email` role: the `<cell>-email-<loc>-<n>` name pattern, agent-only, the `30-ky-mx.yaml` taint and zone label | **Revert** | The shared MX never joins k3s, and `heuc-email-hel1-1` doesn't match the pattern anyway. Remove the role, `tests/email-bootstrap.sh`, its 6 bootstrap mutations, and the role's text in `MESH.md`, `README` and `AGENTS.md` in one PR. |
+| The MX join steps in #32's body (`mesh add cells/heuc1.inv heuc1-email-hel1-1 …`, `bootstrap.sh k3s … agent`) | **Never run** | They would make the MX a same-cell peer of heuc1 (rejected in "Cell links", option C). |
+| `ssh NAME ADDR` pinned routes | **Keep** | `cells/heuc-email.inv` uses one for the MX's IPv6 SSH. |
+| IPv6 `admin` and the heuc1 `admin` /64 line | **Keep** | The MX inventory uses the same `admin` range. |
+| `mesh firewall` / `mesh confirm` timed trials | **Keep** | Migration step 6 loads the MX's first `ky_mesh` ruleset with them. |
+| heuc1 work-node routes | **Keep** | Unrelated to the MX. |
+| Cross-cell `links` / `link` for the MX | **New (gap)** | #32 has nothing for it. Add the port-scoped link, a non-k3s `mx` host kind and `smtp closed|open` (Migration step 4). |
+
+**ky-kubernetes #101 (held)**
+
+| Piece | Verdict | Why |
+|---|---|---|
+| `kypost_mx.smtp_public`, `cell/apps/close-mx-smtp.sh`, the `check-cell-apps` port-25 guard, the k3s smtp test | **Close unmerged** | They guard an in-cell port-25 Service this design never renders. |
+| HEUC1-BOOTSTRAP "MX node and receiving tier (planned, one window)" | **Void** | Replaced by this note's Migration. |
+| PgBouncer `kypost` pool 52 → 60 (and `check-cell-db-sizing.py`) | **Adapt** | Still needed: the in-cell `kypost-receiving` tier stays. Carry it into the new render PR. |
+| `--accept-job kypost` for the shared receiving flags (CN "Apply" step 5) | **Adapt** | Still needed to turn on `KYPOST_NATIVE_RECEIVING` / `KYPOST_RECEIVING_RSPAMD` with every replica stopped. |
+| Receiving-tier render tied to `kypost_mx` | **Adapt** | New `kypost_receiving` block: receiving tier, gateway nodes, host-network relay, NetworkPolicy for the gateway nodes, independent of `kypost_mx`. Keep `kypost_mx` for self-run cells or remove it. |
+| CN "Cell-exclusive addresses" (CN:181-186) | **Amend wording** | Still true for sending IPs, no longer for MX addresses. |
+
+**Maddy image.** The fork worker builds `kypost-maddy` from the Busnes-app/maddy source (v0.9.8 base) through the hosted pipeline. Keep that work. Two follow-ups for this design:
+- The MX pins its **digest and binary SHA-256** in `mx/heuc-email.pins`. The launcher's hard-coded hash of the 0.9.5 binary (CN:170) must change to the fork's.
+- The sizing and wire behaviour in RS (705-776, and the `554` mapping at RS:637-660) were measured on Maddy **0.9.5**. Re-run the Migration step 8 qualification and the actual-Maddy proofs (RS "Verify and roll back") on the fork binary before go.
+
+**KyPost design docs.** RW W5 (two MX hosts per cell, `KY_CELLS` = that cell) no longer applies to hosted cells. On the shared MX, `KY_CELLS` names the own (production) cell.
 
 ## 8. Migration
 
