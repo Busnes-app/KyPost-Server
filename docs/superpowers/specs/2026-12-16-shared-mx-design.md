@@ -310,9 +310,9 @@ keys sit on one host), so they are not worth the code. Revocation is already per
    one `up` keeps both sides).
 3. The cell renders its receiving tier and gateway relay (ky-kubernetes; Cell links above).
 4. On one of the cell's replicas: `receiving gateway add heuc-email-hel1-1 <mx pin>`.
-5. On the MX: add the cell to `cells` in `remote.json` with its gateway addresses
-   (`<wg_ip>:2600`, both nodes) and its `server-pin`; restart the MX (it re-reads the remote file
-   at start).
+5. In git: add the cell to `cells` in ky-cells `mx/heuc-email.remote.json`, with its gateway
+   addresses (`<wg_ip>:2600`, both nodes) and its `server-pin`. Deploy it and restart the MX,
+   which re-reads the remote file at start.
 6. Before the second **production** cell: the code changes in "Routing past one cell".
 
 Removing a cell: retire the MX's ID in that cell, drop it from `remote.json`, remove the links.
@@ -466,7 +466,8 @@ At launch, with one cell, neither is needed: a slow cell starves only itself.
 |---|---|---|---|
 | Maddy state, generated profile, `/tmp` | tmpfs (`docker-compose.mx.yml:55-58`) | Process lifetime | Already the design. No queue: `250` only after the cell commits. Queue encryption is therefore not applicable. |
 | Mail in flight | Process memory | One transaction | Never written to disk. Swap is off for the container (`memswap_limit`); recommend no swap on the host either. |
-| `mx.key` (gateway key), `remote.json` | `KYPOST_MX_DIR`, 0600, uid 1000 | Until rotation (90-day pins, RS:545-547) | Never backed up; a rebuild makes a new key (RS:549: an enrolled key is never re-enrolled). |
+| `mx.key` (gateway key) | `KYPOST_MX_DIR`, 0600, uid 1000 | Until rotation (90-day pins, RS:545-547) | Never backed up; a rebuild makes a new key (RS:549: an enrolled key is never re-enrolled). The only host-local secret in that directory. |
+| `remote.json` | `KYPOST_MX_DIR`, 0600, uid 1000 | Replaced on every deploy | **Generated, not host state.** It holds no secret: the key's path, each cell's gateway addresses and server pins, the relay domain and the reviewed domain table. Its source is git: ky-cells `mx/heuc-email.remote.json`, committed with the pins. The deploy script copies it in; a rebuild gets it the same way. |
 | SMTP TLS key and certificate | `KYPOST_RECEIVING_TLS_DIR`, 0600 | Until renewal | See DNS for issuance. |
 | WireGuard private key, PSKs | `/etc/wireguard/wg0.conf`, 0600 | Monthly PSK rotation (MESH:3-8) | Key never leaves the host. |
 | Transit logs (Maddy, helper) | journald | **30 days**, rolling | The owner's accepted exception for mail-transit logs (root `AGENTS.md`, "Hosted Krotri logging & IP privacy", exception 2). Raw peer IPs are allowed here only. |
@@ -652,9 +653,13 @@ question 8).
   | Container OOM kill or restart loop | Digest; page if it repeats within 15 min |
   | journald or disk above 85% | Page (existing `FleetDiskPressure`) |
 
-- **Backups.** Nothing stateful. Rebuild runbook instead: new host from the pinned inventory,
-  new gateway key ("Key rotation, replacement and rebuild"), new WireGuard key via `mesh add`,
-  certificate re-issued. Target: under one hour, during which senders queue. The target is
+- **Backups.** Nothing stateful. Rebuild runbook instead:
+  - a new host from the pinned inventory;
+  - `remote.json` and the Compose `.env` deployed from git (the release manifest and
+    `mx/heuc-email.remote.json`);
+  - a new gateway key ("Key rotation, replacement and rebuild");
+  - a new WireGuard key via `mesh add`;
+  - the certificate re-issued. Target: under one hour, during which senders queue. The target is
   unproven until the staging drill.
 - **Patching.** `unattended-upgrades` for security updates; reboots in the weekly maintenance
   slot (Tuesday 21:00–22:00 ET), announced as a short receiving pause. With a second MX, one host
