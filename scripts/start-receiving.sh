@@ -59,6 +59,9 @@ export GODEBUG="${GODEBUG:+$GODEBUG,}tlsmlkem=1" # pqc-tls:allow: enables the hy
 # MX host: re-fetch the replicas' domains every 5 minutes (60 ticks of 5 s) and restart
 # Maddy only when the profile changed. A failed fetch keeps the running profile; Maddy
 # exiting exits too, so the container restarts.
+# Maddy discards its command checks' stderr; the helper's count-only event lines (DNS
+# blocklist listings and lookup failures) go to this script's stderr, the container log.
+export KYPOST_RECEIVING_EVENT_LOG="/proc/$$/fd/2"
 maddy=
 proxy=
 stop_children() {

@@ -61,11 +61,26 @@ func scanReceivingSpam(ctx context.Context, raw []byte, delivery ingress.Deliver
 		return scan, failure
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	var settings struct {
+		GroupsDisabled []string `json:"groups_disabled,omitempty"`
+		Symbols        []string `json:"symbols,omitempty"`
+	}
+	// A hosted MX's single-list DNS blocklist hit becomes the list's fixed symbol
+	// (scripts/rspamd/rspamd.conf, group krt_rbl); the cell never queries the lists.
+	settings.Symbols = receivingRBLSymbols(receivingRBL(ctx))
 	if cloudflare {
 		// The Email Worker supplies no original peer. MIME auth headers and
 		// Cloudflare's HTTPS address cannot substitute for SMTP provenance.
-		req.Header.Set("Settings", `{"groups_disabled":["spf","dmarc","arc"]}`)
-	} else {
+		settings.GroupsDisabled = []string{"spf", "dmarc", "arc"}
+	}
+	if settings.GroupsDisabled != nil || settings.Symbols != nil {
+		header, err := json.Marshal(settings)
+		if err != nil {
+			return scan, failure
+		}
+		req.Header.Set("Settings", string(header))
+	}
+	if !cloudflare {
 		req.Header.Set("IP", address.String())
 		req.Header.Set("Helo", helo)
 	}

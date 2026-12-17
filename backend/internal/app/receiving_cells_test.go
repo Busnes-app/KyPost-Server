@@ -443,8 +443,6 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 	}
 	prefix := strconv.Quote(executable)
 	profile := strings.ReplaceAll(generated.String(), prefix+" receiving", prefix+" -test.run=^TestCrossCellCommandHelper$ -- receiving")
-	// The public blocklists are proven in TestHostedMXWire under DNSBL_PROOF; keep this offline.
-	profile = strings.Replace(profile, hostedDNSBL, "", 1)
 	path := filepath.Join(root, "maddy.conf")
 	if err := os.WriteFile(path, []byte(profile), 0o600); err != nil {
 		t.Fatal(err)

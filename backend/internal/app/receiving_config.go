@@ -76,41 +76,14 @@ func runReceivingConfig(args []string, output io.Writer) (result error) {
 const (
 	hostedBindCodes = `
             code 12 reject 451 4.2.1 "Mailbox temporarily unavailable"
-            code 13 reject 450 4.7.1 "Try again later"` + poolRefusedCode
-	hostedAcceptCodes = poolRefusedCode
+            code 13 reject 450 4.7.1 "Try again later"` + poolRefusedCode + dnsblListedCode
+	hostedAcceptCodes = poolRefusedCode + dnsblListedCode
 	poolRefusedCode   = `
             code 14 reject 552 5.2.2 "Mailbox full"`
+	// The MX helper's DNS blocklist refusal, both lists agreeing (receiving_dnsbl.go).
+	dnsblListedCode = `
+            code 16 reject 554 5.7.0 "Listed by Barracuda BRBL; Listed by SpamCop SCBL"`
 )
-
-// hostedDNSBL is the hosted MX's DNS blocklist check (shared MX design, "DNS blocklists",
-// owner decision 8): the two free lists whose terms allow a paid service, Barracuda BRBL and
-// SpamCop SCBL, IPv4 only. Each listing (only the 127.0.0.2 answer, so a list's error codes
-// never count) scores 1 and the reject threshold is 2: a peer is refused before DATA only when
-// both lists agree. The quarantine threshold is above it, so one hit alone changes nothing.
-// Maddy checks the connection's PROXY peer at MAIL FROM, through the host's registered resolver.
-var hostedDNSBLZones = []string{"b.barracudacentral.org", "bl.spamcop.net"}
-
-const hostedDNSBL = `        dnsbl {
-            reject_threshold 2
-            quarantine_threshold 3
-            b.barracudacentral.org {
-                client_ipv4 yes
-                client_ipv6 no
-                response 127.0.0.2 {
-                    score 1
-                    message "Listed by Barracuda BRBL"
-                }
-            }
-            bl.spamcop.net {
-                client_ipv4 yes
-                client_ipv6 no
-                response 127.0.0.2 {
-                    score 1
-                    message "Listed by SpamCop SCBL"
-                }
-            }
-        }
-`
 
 // checkReceivingHost accepts a fully qualified lowercase ASCII DNS name.
 func checkReceivingHost(host string) error {
@@ -269,7 +242,7 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 		return errors.New("hosted cell feedback requires the hosted MX profile")
 	}
 	// The hosted profile's bind carries the peer IP for the relay domain's probe budget.
-	bindSource, proxy, dnsbl := "", "", ""
+	bindSource, proxy := "", ""
 	endpoint := "tcp://" + address
 	if hosted {
 		if err := checkMXSocketDir(stateDir); err != nil {
@@ -278,7 +251,6 @@ func writeReceivingConfig(ctx context.Context, executable, stateDir, address, ho
 		bindSource = ` "{source_ip}"`
 		endpoint = `"unix://` + mxSocket(stateDir) + `"`
 		proxy = "\n    proxy_protocol"
-		dnsbl = hostedDNSBL
 	}
 	if routed {
 		spamArgs += ` "{rcpts}"`
@@ -394,10 +366,10 @@ smtp %s {%s
     }
     check {
         require_tls
-%s%s%s    }
+%s%s    }
 %s    default_destination { reject }
 }
-%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, mbConcurrency, mbIPConcurrency, mbRate, mbIPRate, dnsbl, bindCheck, bodyCheck, destination, feedbackListener, pipeline)
+%s%s`, host, stateDir, stateDir, certPath, keyPath, endpoint, proxy, mbConcurrency, mbIPConcurrency, mbRate, mbIPRate, bindCheck, bodyCheck, destination, feedbackListener, pipeline)
 	_, err = io.WriteString(output, config)
 	return err
 }

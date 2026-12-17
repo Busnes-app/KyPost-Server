@@ -548,14 +548,22 @@ or compromised host and never takes that ID again. A key that was ever enrolled 
 enrolled again. A revocation applies to the next connection.
 
 DNS blocklists (hosted MX only, [shared MX design](superpowers/specs/2026-12-16-shared-mx-design.md#dns-blocklists-owner-decision-8-free-lists-at-launch)):
-the hosted profile's mailbox listener runs Maddy's `check.dnsbl` against Barracuda BRBL
-(`b.barracudacentral.org`) and SpamCop SCBL (`bl.spamcop.net`), IPv4 senders only. A `127.0.0.2`
-listing scores 1 per list; a peer on both lists is refused at `MAIL FROM` with
-`554 5.7.0 Listed by Barracuda BRBL; Listed by SpamCop SCBL`, and a peer on one list is
-accepted as usual. The lookups use the MX host's own resolver, which must be registered with
-Barracuda. Maddy fails the session if a lookup errors (a timeout or `SERVFAIL` gives a `451`),
-so watch the resolver. Self-hosted profiles have no blocklist check. The live proof is
-`DNSBL_PROOF=true MADDY_PROOF_BINARY=... go test ./internal/app -run '^TestHostedMXWire$'`,
+the MX helper, not Maddy, asks the host's own resolver (register it with Barracuda) whether an
+IPv4 peer is on Barracuda BRBL (`b.barracudacentral.org`) or SpamCop SCBL (`bl.spamcop.net`),
+at `bind` and again at `accept`. Only a `127.0.0.2` answer counts as a listing.
+- Both lists: `bind` and `accept` exit 16, which the hosted profile maps to
+  `554 5.7.0 Listed by Barracuda BRBL; Listed by SpamCop SCBL`, before DATA. No replica is asked.
+- One list: the mail is accepted, and `accept` carries the hit in the protocol-3 request's
+  `rbl` field (`["brbl"]` or `["spamcop"]`). The cell's Rspamd then adds `KRT_RBL_BRBL` (3.0)
+  or `KRT_RBL_SPAMCOP` (2.0) through the Settings header. The cell never queries the lists.
+- A lookup error, a 2-second timeout, or any other answer counts as "not listed" for that list.
+  It never defers or refuses mail. The helper logs it (`mx dnsbl lookup`, result `error`; a
+  listing logs result `listed`), naming the list, never the peer. Maddy discards helper stderr,
+  so `start-receiving.sh` points `KYPOST_RECEIVING_EVENT_LOG` at its own stderr.
+- IPv6 peers are not checked. Self-hosted profiles have no blocklists. Upgrade the cells'
+  replicas before the MX: an older replica refuses the `rbl` field.
+
+The live proof is `DNSBL_PROOF=true go test ./internal/app -run '^TestReceivingDNSBLLive$'`,
 which needs public DNS.
 
 Org storage quotas: an org's `mailboxBytes` (per mailbox) and `storageBytes` (all of the org's

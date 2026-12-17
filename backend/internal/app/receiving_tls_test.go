@@ -22,8 +22,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -508,12 +506,11 @@ func TestReceivingTLSExitCodesAndHostedProfile(t *testing.T) {
 	// Single mode is unchanged: no proxy socket and no trusted PROXY header.
 	got := strings.Replace(hosted.String(), hostedLimits, homeLimits, 1)
 	got = strings.Replace(got, `smtp "unix://`+mxSocket(config.StateDir())+`" {`+"\n    proxy_protocol", "smtp tcp://127.0.0.1:2525 {", 1)
-	got = strings.Replace(got, hostedDNSBL, "", 1)
 	got = strings.Replace(got, hostedBindCodes, "", 1)
 	got = strings.Replace(got, hostedAcceptCodes, "", 1)
 	got = strings.Replace(got, `"{address}" "{source_ip}" {`, `"{address}" {`, 1)
 	if got != single.String() {
-		t.Fatalf("hosted profile differs beyond the DNS blocklists, codes 12, 13 and 14 and bind's peer IP:\n%s\n---\n%s", got, single.String())
+		t.Fatalf("hosted profile differs beyond codes 12, 13 and 14 and bind's peer IP:\n%s\n---\n%s", got, single.String())
 	}
 	for _, env := range []config.IntEnv{config.ReceivingConcurrency, config.ReceivingIPConcurrency, config.ReceivingRatePerMinute, config.ReceivingIPRatePerMinute} {
 		t.Setenv(env.Key, strconv.Itoa(env.Default))
@@ -888,63 +885,5 @@ func TestReceivingTLSUsesMLDSA65AndInteroperatesWithLegacyEd25519(t *testing.T) 
 		if _, err := readReceivingKey(badPath); err == nil {
 			t.Errorf("readReceivingKey accepted disallowed key type %s", name)
 		}
-	}
-}
-
-// The hosted MX profile names exactly BRBL and SCBL, IPv4 only, one point each for their
-// 127.0.0.2 listing, rejecting at 2 (both lists) and never quarantining on one; the block sits
-// in the mailbox listener only, and a single-tenant profile has none (shared MX design, "DNS
-// blocklists").
-func TestHostedMXDNSBLProfile(t *testing.T) {
-	root := t.TempDir()
-	if err := os.Chmod(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	cert, key, leaf := receivingTestCertificate(t, root)
-	t.Setenv(mxProfileEnv, "16gib")
-	load := func(feedback string) func(context.Context) (receivingConfigReply, error) {
-		return func(context.Context) (receivingConfigReply, error) {
-			return receivingConfigReply{Destinations: []string{"example.test"}, FeedbackDomain: feedback}, nil
-		}
-	}
-	render := func(hosted bool, feedback string) string {
-		t.Helper()
-		var out bytes.Buffer
-		bind, accept := "", ""
-		if hosted {
-			bind, accept = hostedBindCodes, hostedAcceptCodes
-		}
-		if err := writeReceivingConfig(context.Background(), "/usr/local/bin/kypost-server", root, "127.0.0.1:2525", leaf.DNSNames[0], cert, key, "", bind, accept, false, load(feedback), &out); err != nil {
-			t.Fatal(err)
-		}
-		return out.String()
-	}
-	hosted := render(true, "")
-	if strings.Count(hosted, "dnsbl {") != 1 || !strings.Contains(hosted, "        require_tls\n"+hostedDNSBL) {
-		t.Fatalf("hosted profile lacks one DNSBL check inside the mailbox listener's check block:\n%s", hosted)
-	}
-	zones := regexp.MustCompile(`(?m)^            ([a-z0-9.-]+) \{$`).FindAllStringSubmatch(hostedDNSBL, -1)
-	var named []string
-	for _, z := range zones {
-		named = append(named, z[1])
-	}
-	if !slices.Equal(named, []string{"b.barracudacentral.org", "bl.spamcop.net"}) || !slices.Equal(named, hostedDNSBLZones) {
-		t.Fatalf("DNSBL zones %v, want exactly BRBL and SCBL", named)
-	}
-	for want, n := range map[string]int{
-		"reject_threshold 2": 1, "quarantine_threshold 3": 1, "client_ipv4 yes": 2, "client_ipv6 no": 2,
-		"response 127.0.0.2 {": 2, "score 1": 2, `message "Listed by Barracuda BRBL"`: 1, `message "Listed by SpamCop SCBL"`: 1,
-		"check_early": 0, "ehlo": 0, "mailfrom": 0, "responses": 0,
-	} {
-		if got := strings.Count(hostedDNSBL, want); got != n {
-			t.Errorf("DNSBL block has %q %d times, want %d", want, got, n)
-		}
-	}
-	if strings.Contains(render(false, ""), "dnsbl") {
-		t.Fatal("a single-tenant profile queries DNS blocklists")
-	}
-	split := render(true, testFeedbackDomain)
-	if fb := strings.Index(split, `smtp "unix://`+mxFeedbackSocket(root)+`"`); fb < 0 || strings.Count(split, "dnsbl {") != 1 || strings.Index(split, "dnsbl {") > fb {
-		t.Fatalf("the DNSBL check is not on the mailbox listener alone:\n%s", split)
 	}
 }

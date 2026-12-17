@@ -61,6 +61,8 @@ type receivingRemoteRequest struct {
 	Args     []string `json:"args"`
 	BudgetMS int64    `json:"budget_ms"`
 	Length   int64    `json:"length"`
+	// RBL is accept's single-list DNS blocklist hits, by list name (receiving_dnsbl.go).
+	RBL []string `json:"rbl,omitempty"`
 }
 
 var errReceivingSingle = errors.New("the hosted receiving transport needs a multi-tenant install (KYPOST_TENANCY=multi)")
@@ -606,7 +608,11 @@ func (e receivingEndpoint) call(ctx context.Context, args []string, body []byte)
 		if budget < time.Millisecond || conn.SetDeadline(deadline) != nil {
 			return 1, nil, lost
 		}
-		header, err := json.Marshal(receivingRemoteRequest{V: receivingRemoteProtocol, Args: args, BudgetMS: budget.Milliseconds(), Length: int64(len(body))})
+		request := receivingRemoteRequest{V: receivingRemoteProtocol, Args: args, BudgetMS: budget.Milliseconds(), Length: int64(len(body))}
+		if args[0] == "accept" {
+			request.RBL = receivingRBL(ctx)
+		}
+		header, err := json.Marshal(request)
 		if err != nil {
 			return 1, nil, lost
 		}
@@ -658,6 +664,17 @@ func (c *receivingRemote) forward(ctx context.Context, args []string, input io.R
 			return &receivingCommandError{err: err, code: receivingExit(err)}
 		}
 		body = raw
+	}
+	// DNS blocklists: both lists refuse here, before any replica is asked; one list rides
+	// along with accept. The peer is bind's fifth and accept's fourth argument.
+	if peer := map[string]int{"bind": 4, "accept": 3}[args[0]]; peer != 0 && len(args) > peer {
+		hits := receivingDNSBLHits(ctx, args[peer])
+		if len(hits) == len(receivingDNSBLs) {
+			return &receivingCommandError{err: errReceivingDNSBLListed, code: receivingDNSBLListed}
+		}
+		if args[0] == "accept" {
+			ctx = withReceivingRBL(ctx, hits)
+		}
 	}
 	var code byte
 	var err error

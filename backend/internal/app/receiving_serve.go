@@ -222,7 +222,7 @@ func (r *receivingRuntime) answer(conn net.Conn, protocol int) {
 	if err != nil {
 		return
 	}
-	args, deadline, length, ok := parseReceivingRequest(line, protocol, limit)
+	args, deadline, length, rbl, ok := parseReceivingRequest(line, protocol, limit)
 	if !ok {
 		return
 	}
@@ -253,7 +253,7 @@ func (r *receivingRuntime) answer(conn net.Conn, protocol int) {
 	if !ok {
 		return // a short, long or misdeclared message is never committed
 	}
-	err = r.run(ctx, args, bytes.NewReader(body))
+	err = r.run(withReceivingRBL(ctx, rbl), args, bytes.NewReader(body))
 	code = byte(receivingExit(err))
 	if err == nil {
 		code = 0
@@ -286,33 +286,34 @@ func (r *receivingRuntime) held(ctx context.Context, id string, recipients ...st
 // parseReceivingRequest checks a header line. Protocol 2 carries an absolute deadline;
 // protocol 3 carries budget_ms, the time left, because hosts do not share a clock, and
 // adds config. The server caps every command at limit.
-func parseReceivingRequest(line []byte, protocol int, limit time.Time) (args []string, deadline time.Time, length int64, ok bool) {
+func parseReceivingRequest(line []byte, protocol int, limit time.Time) (args []string, deadline time.Time, length int64, rbl []string, ok bool) {
 	if protocol == receivingProtocol {
 		var req receivingRequest
 		if json.Unmarshal(line, &req) != nil || req.V != receivingProtocol || len(req.Args) == 0 || (req.Args[0] != "bind" && req.Args[0] != "accept") || req.Args[0] == "accept" && len(req.Args) == 6 {
-			return nil, time.Time{}, 0, false
+			return nil, time.Time{}, 0, nil, false
 		}
 		deadline = time.Unix(0, req.Deadline)
 		if deadline.After(limit) {
 			deadline = limit
 		}
-		return req.Args, deadline, req.Length, true
+		return req.Args, deadline, req.Length, nil, true
 	}
 	var req receivingRemoteRequest
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || req.V != receivingRemoteProtocol || req.BudgetMS < 1 || req.BudgetMS > 30_000 || len(req.Args) == 0 ||
-		(req.Args[0] != "bind" && req.Args[0] != "accept" && req.Args[0] != "feedback" && (req.Args[0] != "config" || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) < 2 || len(req.Args) > 3)) {
-		return nil, time.Time{}, 0, false
+		(req.Args[0] != "bind" && req.Args[0] != "accept" && req.Args[0] != "feedback" && (req.Args[0] != "config" || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) < 2 || len(req.Args) > 3)) ||
+		req.RBL != nil && (req.Args[0] != "accept" || len(req.RBL) == 0 || !validReceivingRBL(req.RBL)) {
+		return nil, time.Time{}, 0, nil, false
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, time.Time{}, 0, false
+		return nil, time.Time{}, 0, nil, false
 	}
 	deadline = time.Now().Add(time.Duration(req.BudgetMS) * time.Millisecond)
 	if deadline.After(limit) {
 		deadline = limit
 	}
-	return req.Args, deadline, req.Length, true
+	return req.Args, deadline, req.Length, req.RBL, true
 }
 
 // readReceivingBody reads exactly the declared message and then requires EOF:

@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="kypost-mx-loop-") as directory:
     bin_dir.mkdir()
     starts, profile, proxy_pid = root / "starts", root / "profile", root / "proxy"
     engine = root / "engine"
-    engine.write_text(f"#!/bin/sh\necho $$ >> {starts}\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n")
+    engine.write_text(f"#!/bin/sh\necho $$ >> {starts}\necho helper-event >> \"$KYPOST_RECEIVING_EVENT_LOG\"\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n")
     engine.chmod(0o555)
     helper = bin_dir / "kypost-server"
     helper.write_text(f"#!/bin/sh\nif [ \"$2\" = mx-proxy ]; then\n"
@@ -99,6 +99,8 @@ with tempfile.TemporaryDirectory(prefix="kypost-mx-loop-") as directory:
         engine_pid = int(starts.read_text().splitlines()[-1])
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(timeout=10) == 0, proc.stderr.read()
+        # Helpers Maddy starts write their event lines to the launcher's stderr.
+        assert proc.stderr.read().count("helper-event") == 2, "engine children cannot reach the launcher's stderr"
         assert gone(proxy) and gone(engine_pid), "launcher left a child running"
         assert not [p for p in config.iterdir() if p.name != "receiving.conf"], "temporary profile left behind"
 
@@ -116,4 +118,4 @@ with tempfile.TemporaryDirectory(prefix="kypost-mx-loop-") as directory:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-print("ok: MX reload keeps the proxy; either child exiting or SIGTERM stops both")
+print("ok: MX reload keeps the proxy; either child exiting or SIGTERM stops both; helper events reach the launcher stderr")

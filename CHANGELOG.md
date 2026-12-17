@@ -21,7 +21,7 @@ version.
 
 ### Added
 
-- Hosted MX DNS blocklists (multi-tenant only): the generated hosted Maddy profile checks Barracuda BRBL and SpamCop SCBL (IPv4) and refuses a sender at `MAIL FROM` only when both list it. Self-hosted receiving profiles are unchanged.
+- Hosted MX DNS blocklists (multi-tenant only): the MX helper looks up IPv4 senders on Barracuda BRBL and SpamCop SCBL. It refuses one before DATA only when both lists name it, and passes a single listing to the cell's Rspamd as `KRT_RBL_BRBL` or `KRT_RBL_SPAMCOP`. A failed lookup counts as not listed. Self-hosted receiving is unchanged.
 
 ### Fixed
 
