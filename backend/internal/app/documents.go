@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
@@ -132,7 +133,12 @@ func startDocuments(ctx context.Context, configDir, stateDir, secretDir, mode st
 			return nil, errors.New("migrated table-mode accounts have no active administrator; preserve retained data and restore complete account authority before startup")
 		}
 	}
-	options := documentTableOptions(configDir, mode, master, accounts)
+	options, releaseOrgCache := documentTableOptionsWithRelease(configDir, mode, master, accounts)
+	defer func() {
+		if !started {
+			releaseOrgCache()
+		}
+	}()
 	configVol, err := vol.NewTable(db, "config", options)
 	if err != nil {
 		db.Close()
@@ -156,22 +162,44 @@ func startDocuments(ctx context.Context, configDir, stateDir, secretDir, mode st
 		return nil, err
 	}
 	mounted, started = true, true
-	return func() { releaseState(); releaseConfig(); releaseAccounts(); _ = db.Close(); unprovision() }, nil
+	return func() { releaseState(); releaseConfig(); releaseOrgCache(); releaseAccounts(); _ = db.Close(); unprovision() }, nil
 }
 
 // TableOptions derives ownership from retained identities, never request fields.
 // MH3 replaces file accounts and adds its same-transaction owner-row guard.
 func documentTableOptions(configDir, mode string, master []byte, accounts *users.Store) vol.TableOptions {
+	options, _ := documentTableOptionsWithRelease(configDir, mode, master, accounts)
+	return options
+}
+
+func documentTableOptionsWithRelease(configDir, mode string, master []byte, accounts *users.Store) (vol.TableOptions, func()) {
 	account := accounts.Get
+	var orgCache sync.Map // userID -> write-once orgID (multi mode only)
+	unregister := func() {}
+	if mode == config.TenancyMulti {
+		unregister = volumes.RegisterOwnerPurgeHook(func(owners []string) {
+			for _, id := range owners {
+				orgCache.Delete(id)
+			}
+		})
+	}
 
 	return vol.TableOptions{MasterKey: master,
 		Org: func(_ context.Context, id string) (string, error) {
+			if mode == config.TenancyMulti {
+				if cached, ok := orgCache.Load(id); ok {
+					return cached.(string), nil
+				}
+			}
 			u, err := account(id)
 			if err != nil {
 				return "", err
 			}
-			if mode == config.TenancyMulti && !config.ValidOrgID(u.OrgID) {
-				return "", errors.New("document owner has no org binding")
+			if mode == config.TenancyMulti {
+				if !config.ValidOrgID(u.OrgID) {
+					return "", errors.New("document owner has no org binding")
+				}
+				orgCache.Store(id, u.OrgID)
 			}
 			return u.OrgID, nil
 		},
@@ -204,7 +232,7 @@ func documentTableOptions(configDir, mode string, master []byte, accounts *users
 			}
 			return "", vol.ErrPath
 		},
-	}
+	}, unregister
 }
 
 // provisionedKeys are the key files, by name, that table mode requires on every host and

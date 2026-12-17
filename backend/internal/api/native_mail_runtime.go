@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"sync"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -12,6 +13,49 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
+
+type requestAdmissionKey struct{}
+
+type admittedEntry struct {
+	assignment sso.NativeAssignment
+	native     bool
+}
+
+// requestAdmissionCache deduplicates sso.AdmitUserMailbox calls for the same
+// (userID, mailboxID) within a single HTTP request. It lives only on r.Context()
+// and is never shared across requests; OpenClient's held-storage admission
+// callback always runs sso.AdmitUserMailbox live.
+type requestAdmissionCache struct {
+	mu      sync.Mutex
+	entries map[[2]string]admittedEntry
+}
+
+func withRequestAdmissionCache(ctx context.Context) context.Context {
+	if ctx.Value(requestAdmissionKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, requestAdmissionKey{}, &requestAdmissionCache{
+		entries: map[[2]string]admittedEntry{},
+	})
+}
+
+func requestAdmissionCacheFrom(ctx context.Context) *requestAdmissionCache {
+	c, _ := ctx.Value(requestAdmissionKey{}).(*requestAdmissionCache)
+	return c
+}
+
+func (c *requestAdmissionCache) get(userID, mailboxID string) (sso.NativeAssignment, bool, bool) {
+	c.mu.Lock()
+	e, ok := c.entries[[2]string{userID, mailboxID}]
+	c.mu.Unlock()
+	return e.assignment, e.native, ok
+}
+
+func (c *requestAdmissionCache) put(userID, mailboxID string, a sso.NativeAssignment, native bool) {
+	c.mu.Lock()
+	c.entries[[2]string{userID, mailboxID}] = admittedEntry{assignment: a, native: native}
+	c.mu.Unlock()
+}
 
 // EnableNativeMail is startup-only, before request/background goroutines start.
 func (s *Server) EnableNativeMail() { s.nativeMail = true }
@@ -79,12 +123,27 @@ func (s *Server) nativeMailAssignment(ctx context.Context, userID string) (sso.N
 
 // nativeMailboxAssignment is sso.AdmitUserMailbox ("" is the primary).
 func (s *Server) nativeMailboxAssignment(ctx context.Context, userID, mailboxID string) (sso.NativeAssignment, bool, error) {
-	return sso.AdmitUserMailbox(ctx, s.nativeMail, s.ssoStore, s.ssoLifecycle, s.users, s.stateDir, userID, mailboxID, nil)
+	if cache := requestAdmissionCacheFrom(ctx); cache != nil {
+		if a, native, ok := cache.get(userID, mailboxID); ok {
+			return a, native, nil
+		}
+	}
+	a, native, err := sso.AdmitUserMailbox(ctx, s.nativeMail, s.ssoStore, s.ssoLifecycle, s.users, s.stateDir, userID, mailboxID, nil)
+	if err == nil {
+		if cache := requestAdmissionCacheFrom(ctx); cache != nil {
+			cache.put(userID, mailboxID, a, native)
+		}
+	}
+	return a, native, err
 }
 
 // The client cache is keyed by mailbox ID (a primary's is its user ID).
 func (s *Server) nativeMailboxClient(userID, mailboxID string) (imapadapter.Client, bool, error) {
-	a, native, err := s.nativeMailboxAssignment(context.Background(), userID, mailboxID)
+	return s.nativeMailboxClientContext(context.Background(), userID, mailboxID)
+}
+
+func (s *Server) nativeMailboxClientContext(ctx context.Context, userID, mailboxID string) (imapadapter.Client, bool, error) {
+	a, native, err := s.nativeMailboxAssignment(ctx, userID, mailboxID)
 	if err != nil || !native {
 		return nil, native, err
 	}
@@ -110,6 +169,6 @@ func (s *Server) nativeMailboxClient(userID, mailboxID string) (imapadapter.Clie
 	if entry, ok := s.userMail[key]; ok {
 		closeMailClient(entry.client)
 	}
-	s.retainMailClient(key, &serverMailEntry{client: client, updatedAt: a.Source})
+	s.retainMailClient(key, &serverMailEntry{client: client, updatedAt: a.Source, native: true})
 	return client, true, nil
 }

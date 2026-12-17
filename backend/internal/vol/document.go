@@ -276,6 +276,9 @@ func (d *Document) Update(operation func() error) error {
 
 func (d *Document) IsTable() bool { return d.file == "" }
 
+// Revision returns the document's last observed or committed table revision.
+func (d *Document) Revision() int64 { return d.revision }
+
 // ObserveModified records the same incarnation whose timestamp was observed,
 // so RemoveIfUnchanged cannot delete a later upload. File callers must hold
 // the writer lock across observation and removal.

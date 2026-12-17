@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/oidcverify"
@@ -63,6 +64,9 @@ type LifecycleStore struct {
 	// offline is an exclusive, stopped store (restore staging, migrate-native):
 	// it also reads and writes the v1/v2 files and leaves no WAL after a write.
 	offline bool
+	// tableV3 latches true once table-mode v3 authority is confirmed for this
+	// store, skipping repeated multi-query detectAuthority checks.
+	tableV3 atomic.Bool
 	// Tombstoned is set in multi-tenant mode only: it reports whether an address is one a
 	// purge tombstoned (K10), which every allocation refuses before reading the ledger.
 	Tombstoned func(address string) (bool, error)
