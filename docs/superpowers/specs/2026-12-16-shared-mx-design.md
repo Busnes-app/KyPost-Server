@@ -152,7 +152,7 @@ a feedback address equal to the mailbox one (`receiving_mx_proxy.go:52-54`). The
 | | How | For | Against |
 |---|---|---|---|
 | **A (decided)** | A second public destination per family on MX 1: a Hetzner Floating IPv4 assigned to MX 1, plus a second address from the server's own IPv6 /64. The proxy runs `--feedback [::]:2526`. nftables redirects 25 to 2526 when `ct original daddr` is a feedback address, and to 2525 otherwise. `fb` MX records name `fb1.eu.krotrimail.com`, which resolves to the feedback addresses only. | Keeps RS's bounded, separate intake (320 KiB, ¼ of sessions). Dual-stack. No code change. | A new paid cloud resource; approved by the owner on 17 Dec. |
-| B | Defer SMTP feedback. Collectors use the HTTPS endpoint, with the same report authentication and size bounds (RS:678-679). DSNs for outbound mail wait. | Nothing new to buy | DSN bounces of outbound mail have nowhere to go, so outbound launch must wait for feedback. |
+| B (not chosen) | Defer SMTP feedback. Collectors use the HTTPS endpoint, with the same report authentication and size bounds (RS:678-679). DSNs for outbound mail wait. | Nothing new to buy | DSN bounces of outbound mail have nowhere to go, so outbound launch must wait for feedback. |
 
 Turning on the proxy's `--feedback` flag only opens a TCP listener. Maddy's feedback socket and
 its resource partition are generated only when the cell's replica returns a feedback domain
@@ -171,11 +171,11 @@ step 3 KyPost PR must show that a host started without `--feedback` renders no f
 partition, even when the cell returns a feedback domain; if it can't, MX 2 is qualified with
 the split profile instead.
 
-Option B (not chosen) would have had no feedback listener.
-The listener fetches only its own cell's feedback domain (RS:637-642). Serving a second cell's
-`<code>.fb.krotrimail.com` needs a code change ("Routing past one cell"). With a
-feedback listener, the `8gib` profile splits into 18/3 mailbox and 6/1 feedback sessions
-(RS:718-728). Qualification covers both splits (Sizing).
+Further constraints of option A:
+- The listener fetches only its own cell's feedback domain (RS:637-642). Serving a second
+  cell's `<code>.fb.krotrimail.com` needs a code change ("Routing past one cell").
+- On MX 1 the `8gib` profile splits into 18/3 mailbox and 6/1 feedback sessions (RS:718-728).
+  Qualification covers both splits (Sizing).
 
 ### Image pinning and admission without Kubernetes
 
@@ -212,6 +212,24 @@ feedback listener, the `8gib` profile splits into 18/3 mailbox and 6/1 feedback 
   read-only to `KYPOST_MADDY_BINARY`. The launcher re-hashes it on every start.
 - **Profile check first.** `kypost-server receiving config --check-profile` in the pinned image
   before start (RS:699-704), exactly as CN's `check-mx-profile` init does.
+
+### Host provisioning
+
+Each host-level piece, the step that installs it, its check, and the ky-cells PR that builds
+it. Step 6 installs and checks the base host; step 8 checks what depends on the deployed
+project. A rebuild runs the same rows (Ops, "Backups").
+
+| Piece | Built by | Installed in | Check |
+|---|---|---|---|
+| Loopback Unbound resolver; systemd-resolved forwarding only to it | ky-cells #34, `bootstrap.sh mx` | Step 6, before `mesh add` | Step 6: a name resolves through `127.0.0.1`, and DNS from any other user is dropped. Step 8: `kypost-server receiving dnsbl-check` passes, which needs real answers for the RFC 5782 test entries on both lists. A missing or broken resolver makes every lookup "not listed" without refusing mail, so the start check is the only proof it works |
+| Egress refresh timer (fills the mirror and GHCR nftables sets through Unbound, every 5 min, atomic, keeps the old sets on failure) | ky-cells #34, `ky-mesh-host egress-refresh` | Step 6, with `mesh add` | Step 6: the timer is active and both sets are non-empty; `docker pull` of the pinned image by digest succeeds; any other HTTPS destination times out |
+| journald 30-day cap and size cap; `kernel.core_pattern=\|/bin/false`; `systemd-coredump` masked | ky-cells #34, `bootstrap.sh mx` | Step 6 | Step 6, after the reboot check: the settings are in force |
+| No swap | **Gap**: not in #34. A small `bootstrap.sh mx` addition (turn swap off, refuse a host that has a swap entry) | Step 6 | Step 6, after the reboot check: `swapon --show` is empty |
+| Floating IPv4 and the second IPv6 on MX 1's interface, for `fb1` (persistent, from the inventory's `feedback` line) | **Gap**: #34 renders the `fb4`/`fb6` firewall sets but doesn't configure the addresses | Step 6 if the owner's resources (step 2a) exist, otherwise before step 8 | Step 8: both addresses on MX 1's interface after a reboot, in `fb4`/`fb6`, and STARTTLS on each serves the MX 1 certificate |
+| node_exporter | Existing fleet procedure (ky-cells `monitoring/README.md`) | Step 6 | Step 6: the fleet monitor scrapes 9100 |
+| Textfile timer that runs `scripts/mx-proxy-metrics.py` (KyPost #917) over the container's journal | **Gap**: not in #34 or #36 (C3). Belongs with the MX units in ky-cells | Step 8 (it needs the deployed project) | Step 8: `kypost_mx_proxy_*` series appear in the fleet monitor, and the file holds no address, domain or IP |
+
+The gaps are tracked in the build plan under lane C.
 
 ### Updates and rollback
 
@@ -849,7 +867,8 @@ reject only when both lists agree.**
   | journald or disk above 85% | Page (existing `FleetDiskPressure`) |
 
 - **Backups.** Nothing stateful. Rebuild runbook instead:
-  - a new host from the pinned inventory;
+  - a new host from the pinned inventory, with every row of "Host provisioning" and its
+    step 6 and step 8 checks;
   - `remote.json` and the Compose `.env` deployed from git (the release manifest and
     `mx/eu.remote.json`);
   - a new gateway key ("Key rotation, replacement and rebuild");
@@ -973,9 +992,9 @@ Today nothing receives hosted mail: heuc1 renders `kypost_mx: null` and no recei
 | 4a | **Relay proof** on a disposable k3s with the cell's CNI and policies: the systemd relay against receiving pods on the gateway node and on another node, endpoint replacement, both gateways, and a real pinned `bind`/`accept` from a stand-in MX. It also shows which destinations are excluded (Cell links) | ky-kubernetes + ky-cells | Permitted and excluded destinations both shown. **Result (#121):** shown only with the ClusterIP + ready-endpoints filter and an endpoint refresher ("Address filters"); the relay design is revised to that and re-reviewed before the C5 relay unit is built. Step 5 admits each gateway's flannel `.0/32` on 2600 |
 | 4b | Renewer on docker.urlxl.us and the pull timer on each MX (ky-cells): the first certificates issued from both CSRs | ky-cells, then Usagi | The MX refuses a certificate for another key or wrong names (test); both hosts hold valid certificates |
 | 5 | ky-kubernetes PR: the receiving tier without an in-cell MX, and ingress policy for the gateway nodes. The **receipt signer** goes from verification-only to signing (below). The DB budget is recomputed with the signer (at least 64 plus headroom). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` counting the signer; the relay's k3s integration proof (Cell links) |
-| 6 | Live, MX commissioning, on **each** MX host: armed rollback, `mesh add` of the unlinked MX, drop `inet filter`, check, cancel, reboot check ("Firewall model"). Then **the gateway key**: pull the admitted KyPost image by digest and run `kypost-server receiving gateway keygen /kypost/mx/mx.key` in it with `KYPOST_MX_DIR` mounted (0600, uid 1000). It prints the key's pin; Usagi records the pin per host (pins are public; the key never leaves the host). Then, by timed trial, the links to two heuc1 gateway nodes per MX and their relay units | Usagi | `mesh status` OK; from the MX, every port on the gateway nodes but 2600 is refused; 25 closed from outside on IPv4 and IPv6; one recorded pin per MX host |
+| 6 | Live, MX commissioning, on **each** MX host: `bootstrap.sh mx` and the other step 6 rows of "Host provisioning"; armed rollback, `mesh add` of the unlinked MX, drop `inet filter`, check, cancel, reboot check ("Firewall model"). Then **the gateway key**: pull the admitted KyPost image by digest and run `kypost-server receiving gateway keygen /kypost/mx/mx.key` in it with `KYPOST_MX_DIR` mounted (0600, uid 1000). It prints the key's pin; Usagi records the pin per host (pins are public; the key never leaves the host). Then, by timed trial, the links to two heuc1 gateway nodes per MX and their relay units | Usagi | `mesh status` OK; from the MX, every port on the gateway nodes but 2600 is refused; 25 closed from outside on IPv4 and IPv6; one recorded pin per MX host; the step 6 checks in "Host provisioning" |
 | 7 | Live, cell: render the receiving tier and signer; `receiving init`; keys; `--accept-job kypost` with every replica stopped (CN "Apply" step 5); then on one replica `receiving gateway server-pin` (creates the replicas' TLS key on first run) and `receiving gateway add heuc-email-hel1-1 <mx1 pin>` and `receiving gateway add heuc-email-nbg1-1 <mx2 pin>` with step 6's pins; `receiving gateway list <id>` shows each. Commit the server pin into `mx/eu.remote.json` (`server_pins`) before step 8. Feedback enrolment and reporters (option A) | Usagi | **Both** receiving replicas start (a hosted build refuses without the signer: `receiving_receipts.go:108-135`); a local fixture delivery has a receipt that verifies |
-| 8 | Live, both MX hosts: deploy the pinned Compose project with port 25 closed (MX 1 with the feedback listener), `remote.json` generated from git with step 7's server pin, and `KYPOST_DNSBL_RESOLVER` set to the host Unbound's loopback address | Usagi | MX logs show the profile fetched from the cell; generated profile matches the feedback option; relay positive checks (Cell links) |
+| 8 | Live, both MX hosts: deploy the pinned Compose project with port 25 closed (MX 1 with the feedback listener), `remote.json` generated from git with step 7's server pin, and `KYPOST_DNSBL_RESOLVER` set to the host Unbound's loopback address; the step 8 rows of "Host provisioning" | Usagi | MX logs show the profile fetched from the cell; generated profile matches the feedback option; relay positive checks (Cell links); the step 8 checks in "Host provisioning", including `receiving dnsbl-check` passing |
 | 9–10 | **One timed qualification window**, owner-approved. The owner creates six short-lived cloud VMs (six IPv4 addresses or six /64s) that can open outbound TCP 25 (Hetzner blocks it on cloud servers unless the account has the unblock, so use such an account or another provider), and deletes them after. Both firewall layers on both MX hosts move to `qualify` for those VMs only; MX 1 runs both Sizing configurations, MX 2 the mailbox one; the window expires back to `closed`. Inside it: the qualification load (Sizing), then the functional checks (STARTTLS, delivery to a staging mailbox, cell outage drill, gateway revocation drill, canary search) | Owner approves; Usagi runs | Sizing pass criteria; each "before go" Test plan row; 25 closed again after the window |
 | 11 | Production cell: after the UAT wipe and rename to `eu-central-1`, redo the cell-side parts of steps 6–10 against it (links, steps 7–10). Results from heuc1 don't carry over | Usagi | Same checks |
 | 12 | Role addresses: create postmaster@, abuse@ and the other role addresses the interim provider handles, as Krotri mailboxes or aliases. Lower the existing `krotrimail.com` MX TTL to 300. Wait at least twice the **old** TTL, and at least 48 h, before step 14 | Owner | Each exists; the old TTL read from public DNS before the change, and the new TTL visible |
