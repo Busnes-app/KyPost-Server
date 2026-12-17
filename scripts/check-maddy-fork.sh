@@ -1,19 +1,43 @@
 #!/bin/sh
-# check-maddy-fork.sh UPSTREAM_MADDY: the hosted MX runs Maddy built from the Busnes-app/maddy
-# fork (KYPOST_MADDY_SHA256 from the release pins). Its pinned hash must equal both the upstream
-# 0.9.5 release binary given here and the launcher's built-in hash, so the actual-Maddy proofs
-# run against 0.9.5 (TestHostedMXWire, TestCrossCellMaddyOutage, ...) carry over to the fork.
-# A fork whose hash differs fails here: re-run those proofs against it before pinning it.
+# check-maddy-fork.sh UPSTREAM_MADDY: the hosted MX runs Maddy from the admitted kypost-maddy
+# image, built from the Busnes-app/maddy fork. This pulls that image by digest, hashes the
+# /maddy binary it actually ships, and requires that hash to equal the upstream 0.9.5 release
+# binary given here and the launcher's built-in hash, so the actual-Maddy proofs run against
+# 0.9.5 (TestHostedMXWire, TestCrossCellMaddyOutage, ...) cover the deployed bytes. It also
+# verifies the image's GitHub SLSA attestation: built by the fork's krotri workflow from the
+# pinned commit. Moving the pin means re-running the proofs if the hash differs.
+# Needs docker, gh and GH_TOKEN (any token that can read public attestations).
 set -eu
-fork_commit=09a4c1dbe29fc71b338a5d4342386d2f20510974
+image=ghcr.io/busnes-app/kypost-maddy@sha256:e41382469a00a3cff2c49aedd8d95586286c63bc5c7703c28aba18c42fb675da
+commit=9aa57912aba75428317c201d53db196425c472c0
 upstream=${1:?usage: check-maddy-fork.sh UPSTREAM_MADDY_BINARY}
 launcher=$(dirname "$0")/start-receiving.sh
 builtin=$(sed -n 's/^qualified=\([0-9a-f]\{64\}\)$/\1/p' "$launcher")
 release=$(sha256sum "$upstream" | cut -d ' ' -f 1)
-fork=$(curl --fail --silent --show-error --location --retry 3 \
-    "https://raw.githubusercontent.com/Busnes-app/maddy/$fork_commit/krotri/maddy.sha256")
+work=$(mktemp -d)
+container=
+cleanup() {
+    [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+docker pull -q "$image" >/dev/null
+container=$(docker create "$image")
+docker cp -q "$container:/maddy" "$work/maddy"
+shipped=$(sha256sum "$work/maddy" | cut -d ' ' -f 1)
 [ -n "$builtin" ] && [ "$builtin" = "$release" ] \
     || { echo "launcher hash ${builtin:-missing} is not the 0.9.5 release's $release" >&2; exit 1; }
-[ "$fork" = "$release" ] \
-    || { echo "fork $fork_commit pins $fork, not the 0.9.5 release's $release; re-run the Maddy proofs against the fork" >&2; exit 1; }
-echo "ok: fork $fork_commit, the 0.9.5 release and the launcher all pin sha256:$release"
+[ "$shipped" = "$release" ] \
+    || { echo "the admitted image ships sha256:$shipped, not the 0.9.5 release's $release; re-run the Maddy proofs against it" >&2; exit 1; }
+gh attestation verify "oci://$image" --repo Busnes-app/maddy \
+    --signer-workflow Busnes-app/maddy/.github/workflows/krotri.yml --source-ref refs/heads/krotri \
+    --format json > "$work/attestation.json"
+python3 -I - "$work/attestation.json" "$commit" <<'PY'
+import json, sys
+results = json.load(open(sys.argv[1]))
+commits = {d.get("digest", {}).get("gitCommit")
+           for r in results
+           for d in r["verificationResult"]["statement"]["predicate"]["buildDefinition"]["resolvedDependencies"]}
+sys.exit(0 if commits == {sys.argv[2]} else f"attested source commits {sorted(map(str, commits))}, want {sys.argv[2]}")
+PY
+echo "ok: $image ships sha256:$shipped, the 0.9.5 release and the launcher's hash, attested from Busnes-app/maddy $commit"

@@ -615,11 +615,19 @@ hosted build on the replicas; public release images refuse multi mode:
   `docker-compose.mx-host-feedback.yml` (`[::]:2526`). A host without it renders no feedback
   listener and keeps its whole session budget for mailbox mail, even when the cell returns a
   feedback domain. Container logs go to journald.
-- **MX metrics:** the proxy logs `mx proxy session` on every admit, refusal (`reason` `global`
-  or `peer`) and release, with the listener (`mailbox` or `feedback`) and the sessions in use,
-  never an address. `scripts/mx-proxy-metrics.py` reads those JSON lines on stdin and prints
-  node_exporter textfile counters (`kypost_mx_proxy_sessions_total`,
-  `kypost_mx_proxy_refusals_total`, `kypost_mx_proxy_sessions_in_use`).
+- **MX proxy budget:** the proxy counts TCP sessions from accept, before any SMTP command.
+  With the feedback listener, it splits the profile's session limit the way the generated
+  Maddy profile does (a quarter for feedback, the rest for mailbox mail). Idle feedback
+  connections therefore never take a mailbox slot. The per-peer cap spans both listeners.
+- **MX metrics:** the proxy logs `mx proxy session` on every admit, refusal (`reason`
+  `listener`, `peer` or `global`) and release, with the listener (`mailbox` or `feedback`) and
+  the sessions in use, never an address. The host timer passes one window of the MX
+  container's own journal (`journalctl CONTAINER_NAME=... -o cat`) to
+  `scripts/mx-proxy-metrics.py --ceiling <profile sessions>`. It prints window totals as
+  node_exporter textfile gauges: `kypost_mx_proxy_sessions`, `kypost_mx_proxy_refusals`,
+  `kypost_mx_proxy_sessions_in_use` (at the window's last line), and `kypost_mx_proxy_bad_lines`
+  (proxy-shaped lines that were malformed and skipped). The counts are best-effort: any
+  process in the container could write a line of the same shape.
 
 ### Receiving receipts
 

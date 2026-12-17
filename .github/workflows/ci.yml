@@ -78,6 +78,9 @@ jobs:
         run: ../scripts/check-test-build-tag.sh
 
       - name: Bundled receiver default and configured limits
+        env:
+          # check-maddy-fork.sh reads the public kypost-maddy attestation.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           receiver="$RUNNER_TEMP/receiving-engine"
