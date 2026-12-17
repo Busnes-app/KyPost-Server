@@ -11,7 +11,7 @@ export function LegalFooter() {
         </nav>
       ) : null}
       <p className="ky-legal-line">{OPERATOR_LINE}</p>
-      {CODE_NOTICE ? <p className="ky-legal-line" role="note">{CODE_NOTICE}</p> : null}
+      {CODE_NOTICE ? <p className="ky-code-notice" role="note">{CODE_NOTICE}</p> : null}
     </footer>
   );
 }
