@@ -155,6 +155,24 @@ func (o *Object) OpenField(ctx context.Context, path string, sealed []byte) ([]b
 	return plain, nil
 }
 
+// FieldOpener resolves path's org key once and returns a reusable opener for
+// multiple fields sealed under that same path (such as a mailbox page of sealed
+// subjects), avoiding N+1 org-key lookups.
+func (o *Object) FieldOpener(ctx context.Context, path string) (func([]byte) ([]byte, error), error) {
+	aead, err := o.fieldAEAD(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	aad := fieldBinding(path)
+	return func(sealed []byte) ([]byte, error) {
+		plain, err := aead.Open(nil, nil, sealed, aad)
+		if err != nil {
+			return nil, errObject
+		}
+		return plain, nil
+	}, nil
+}
+
 func (o *Object) fieldAEAD(ctx context.Context, path string) (cipher.AEAD, error) {
 	org, err := o.scope(path)
 	if err != nil {

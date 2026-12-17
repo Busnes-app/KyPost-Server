@@ -65,9 +65,25 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 				for _, m := range mailboxes {
 					dirs[m.ID] = m.Dir
 				}
+				ids := outboxMailboxes(all, mailboxes)
+				probeDirs := make([]string, 0, len(ids))
+				for _, id := range ids {
+					if dir := dirs[id]; dir != "" {
+						probeDirs = append(probeDirs, filepath.Join(dir, "mailbox"))
+					}
+				}
+				batched, _ := mailbox.HasPendingOutboundMany(ctx, probeDirs)
 				slots := make(chan struct{}, 4)
 				var workers sync.WaitGroup
-				for _, mailboxID := range outboxMailboxes(all, mailboxes) {
+				for _, mailboxID := range ids {
+					dir := dirs[mailboxID]
+					batchPending, inBatch := false, false
+					if dir != "" && len(batched) > 0 {
+						batchPending, inBatch = batched[filepath.Join(dir, "mailbox")]
+						if inBatch && !batchPending {
+							continue
+						}
+					}
 					select {
 					case slots <- struct{}{}:
 					case <-ctx.Done():
@@ -75,12 +91,12 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 						return
 					}
 					workers.Add(1)
-					go func(mailboxID, dir string) {
+					go func(mailboxID, dir string, alreadyPending bool) {
 						defer workers.Done()
 						defer func() { <-slots }()
 						// The hint can only defer an empty queue. All positive/error
 						// paths retain fresh storage/owner validation and recovery claims.
-						if dir != "" {
+						if dir != "" && !alreadyPending {
 							pending, err := mailbox.HasPendingOutbound(ctx, filepath.Join(dir, "mailbox"))
 							if err == nil && !pending {
 								return
@@ -101,7 +117,7 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 								d.logger.Error("native outbox recovery deferred; inspect delivery evidence before resubmitting", "correlation_id", id, "error", "storage, sender authority or relay unavailable")
 							}
 						}
-					}(mailboxID, dirs[mailboxID])
+					}(mailboxID, dir, inBatch && batchPending)
 				}
 				workers.Wait()
 			}

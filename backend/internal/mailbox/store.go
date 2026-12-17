@@ -237,31 +237,65 @@ func open(dir string, owner Owner, limits Limits, source string, pg bool) (*Stor
 		db.SetMaxOpenConns(1)
 	}
 	s := &Store{db: db, owner: owner, limits: limits, dir: dir, postgres: pg, table: table}
+	initialized := false
 	if source != "" {
 		var storedOwner Owner
 		var storedLimits Limits
-		err = db.QueryRow("SELECT issuer,subject,mailbox,message_bytes,payload_bytes,records FROM identity WHERE id=1").Scan(&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox, &storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records)
-		if err == nil {
-			err = db.QueryRow("SELECT token FROM namespace WHERE id=1").Scan(&s.namespace)
-		}
-		if err != nil || storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
-			_ = db.Close()
-			return nil, ErrPreparation
-		}
-		if !pg {
+		if pg {
+			var refCount, refID, usageCount, folderCount int
+			var refToken string
+			err = db.QueryRow(`SELECT i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
+ n.token,
+ (SELECT count(*) FROM reference_generation),
+ coalesce((SELECT min(token) FROM reference_generation),''),
+ coalesce((SELECT min(id) FROM reference_generation),0),
+ (SELECT count(*) FROM usage WHERE id=1),
+ (SELECT count(*) FROM folders WHERE name IN ('INBOX','Drafts','Sent','Trash','Junk','Archive'))
+FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
+				&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
+				&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
+				&s.namespace, &refCount, &refToken, &refID, &usageCount, &folderCount,
+			)
+			if err != nil || storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
+				_ = db.Close()
+				return nil, ErrPreparation
+			}
+			if refCount > 0 {
+				if refCount != 1 || refID != 1 || !validReferenceGeneration(refToken) {
+					_ = db.Close()
+					return nil, ErrPreparation
+				}
+				if usageCount == 1 && folderCount == 6 {
+					s.referenceGeneration = refToken
+					initialized = true
+				}
+			}
+		} else {
+			err = db.QueryRow("SELECT issuer,subject,mailbox,message_bytes,payload_bytes,records FROM identity WHERE id=1").Scan(&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox, &storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records)
+			if err == nil {
+				err = db.QueryRow("SELECT token FROM namespace WHERE id=1").Scan(&s.namespace)
+			}
+			if err != nil || storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
+				_ = db.Close()
+				return nil, ErrPreparation
+			}
 			if _, err = db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 				_ = db.Close()
 				return nil, err
 			}
 		}
 	}
-	if err := s.initialize(); err != nil {
-		_ = db.Close()
-		return nil, err
+	if !initialized {
+		if err := s.initialize(); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
-	if err := fsutil.SyncDir(dir); err != nil {
-		_ = db.Close()
-		return nil, err
+	if !table {
+		if err := fsutil.SyncDir(dir); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -669,13 +703,17 @@ func (s *Store) List(ctx context.Context, folder string, before int64, limit int
 		if err = rows.Scan(&m.ID, &m.Folder, &m.Sender, &m.Subject, &m.To, &m.CC, &m.BCC, &m.AtUTC, &m.Seen, &m.Starred, &m.Draft, &labels, &m.Size); err != nil {
 			return nil, err
 		}
-		m.Subject = s.openSubject(ctx, m.Subject)
 		if err = json.Unmarshal([]byte(labels), &m.Labels); err != nil {
 			return nil, err
 		}
 		result = append(result, m)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	s.openSubjects(ctx, result)
+	return result, nil
 }
 
 // Changes returns bounded events and a high-water mark from one snapshot.
