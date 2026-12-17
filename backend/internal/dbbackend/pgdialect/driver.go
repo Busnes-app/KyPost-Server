@@ -8,7 +8,9 @@ import (
 	"hash/fnv"
 	"io"
 	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,6 +98,17 @@ var PoolWait = 10 * time.Second
 // table the borrower left. A connection it fails on is closed, never reused.
 const resetSQL = `SELECT pg_advisory_unlock_all(); RESET ALL; UNLISTEN *; CLOSE ALL; DISCARD TEMP`
 
+// lightResetSQL resets only the two settings scope() sets on a clean standalone
+// read-only borrow that never executed a transaction, write, advisory lock,
+// set_config, cursor, temp table, or error. Any doubt falls back to resetSQL.
+const lightResetSQL = `SELECT set_config('search_path', '""', false), set_config('default_transaction_read_only', 'off', false)`
+
+// poolCleanReads maps each pool created by NewPool to its *sync.Map of *pgx.Conn -> *atomic.Bool.
+var poolCleanReads sync.Map // *pgxpool.Pool -> *sync.Map
+
+// Test-observable reset counters (pgdialect tests only).
+var lightResetCount, fullResetCount atomic.Int64
+
 // NewPool is a process's one pool of server connections: size connections at most, every one
 // opened at start and kept open (warm) when warm is set. Connections start Unscoped, and every
 // release resets them (resetSQL). Each borrow scopes its connection (NewConnector).
@@ -122,19 +135,35 @@ func NewPool(rawURL string, size int, warm bool) (*pgxpool.Pool, error) {
 		// bubble never closes a connection the process opened (puddle's WaitGroup).
 		pc.MaxConnLifetime = 0
 	}
+	cleanReads := &sync.Map{}
 	pc.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
+		cleanReads.Store(c, &atomic.Bool{})
 		return nil
+	}
+	pc.BeforeClose = func(c *pgx.Conn) {
+		cleanReads.Delete(c)
 	}
 	pc.AfterRelease = func(c *pgx.Conn) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, err := c.Exec(ctx, resetSQL)
+		sqlText := resetSQL
+		if v, ok := cleanReads.Load(c); ok && v.(*atomic.Bool).Swap(false) {
+			sqlText = lightResetSQL
+			lightResetCount.Add(1)
+		} else {
+			fullResetCount.Add(1)
+		}
+		_, err := c.Exec(ctx, sqlText)
 		return err == nil
 	}
 	p, err := pgxpool.NewWithConfig(context.Background(), pc)
-	if err != nil || !warm {
-		return p, err
+	if err != nil {
+		return nil, err
+	}
+	poolCleanReads.Store(p, cleanReads)
+	if !warm {
+		return p, nil
 	}
 	fill(p, size)
 	return p, nil
@@ -179,7 +208,11 @@ func NewRowWriterConnector(pool *pgxpool.Pool, schema string) driver.Connector {
 
 func newConnector(pool *pgxpool.Pool, readOnly, rowWrites bool, schema string) driver.Connector {
 	writer, _ := LockKeys(SearchPath(schema))
-	return &connector{base: stdlib.GetPoolConnector(pool), txSlots: txSlotsFor(pool), readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
+	var cr *sync.Map
+	if v, ok := poolCleanReads.Load(pool); ok {
+		cr = v.(*sync.Map)
+	}
+	return &connector{base: stdlib.GetPoolConnector(pool), txSlots: txSlotsFor(pool), cleanReads: cr, readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
 }
 
 // Transactions may hold at most half of a pool, and fence sessions (state) a quarter, so a
@@ -217,12 +250,13 @@ func LockKeys(schema string) (writer, migration int64) {
 }
 
 type connector struct {
-	base      driver.Connector
-	txSlots   *Slots
-	readOnly  bool
-	lockKey   int64
-	rowWrites bool
-	schema    string
+	base       driver.Connector
+	txSlots    *Slots
+	cleanReads *sync.Map
+	readOnly   bool
+	lockKey    int64
+	rowWrites  bool
+	schema     string
 }
 
 // Connect borrows nothing: the conn borrows a server connection at its first use (borrow) and
@@ -246,6 +280,7 @@ func (c *conn) borrow(ctx context.Context, tx bool) error {
 		return err
 	}
 	if tx {
+		c.dirty = true
 		release, err := c.c.txSlots.Take(wait)
 		if err != nil {
 			return timedOut(err)
@@ -264,6 +299,9 @@ func (c *conn) borrow(ctx context.Context, tx bool) error {
 	// Scoping runs within the same bound: a server that stops answering cannot keep it.
 	atomic, _ := ctx.Value(atomicWriteKey{}).(bool)
 	atomic = atomic && !tx && !c.readOnly && !c.rowWrites && c.c.schema != ""
+	if atomic {
+		c.dirty = true
+	}
 	if err := scope(wait, sc.Conn(), c.c.schema, c.c.readOnly, atomic); err != nil {
 		_ = sc.Conn().Close(wait) // never reused: the pool destroys a closed connection
 		_ = sc.Close()
@@ -346,8 +384,19 @@ type conn struct {
 	lockKey        int64
 	atomic         bool // borrowed with the store-only search path
 	inTx           bool
+	dirty          bool // true if borrow ran a tx, write, error, or non-clean query
+	sawCleanRead   bool // true if borrow ran at least one verified clean read
 	rowWrites      bool
 	requiredSchema string
+}
+
+func (c *conn) markCleanRead() {
+	if c.c.cleanReads == nil || c.inner == nil {
+		return
+	}
+	if v, ok := c.c.cleanReads.Load(c.inner.Conn()); ok {
+		v.(*atomic.Bool).Store(true)
+	}
 }
 
 func (c *conn) lock(ctx context.Context) error {
@@ -398,6 +447,9 @@ func (c *conn) Close() error {
 	if c.inner == nil {
 		return nil
 	}
+	if !c.dirty && c.sawCleanRead && !c.inTx && !c.atomic {
+		c.markCleanRead()
+	}
 	return c.inner.Close()
 }
 
@@ -410,6 +462,7 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 // beginTx begins a transaction; slot is false for a statement's own (autoWrap), which holds
 // its connection no longer than a statement does.
 func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions, slot bool) (driver.Tx, error) {
+	c.dirty = true
 	if scoped(ctx) &&
 		!c.readOnly && !opts.ReadOnly && !c.rowWrites &&
 		sql.IsolationLevel(opts.Isolation) != sql.LevelDefault && sql.IsolationLevel(opts.Isolation) != sql.LevelReadCommitted {
@@ -472,6 +525,7 @@ func (c *conn) autoWrap(ctx context.Context, query string) bool {
 }
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.dirty = true
 	if err := c.borrow(ctx, false); err != nil {
 		return nil, err
 	}
@@ -514,8 +568,22 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	}
 	query = Translate(query)
 	if !c.autoWrap(ctx, query) {
-		return c.inner.QueryContext(ctx, query, args)
+		clean := !c.dirty && !c.inTx && !c.atomic && isCleanReadQuery(query)
+		if !clean {
+			c.dirty = true
+		}
+		r, err := c.inner.QueryContext(ctx, query, args)
+		if err != nil {
+			c.dirty = true
+			return nil, err
+		}
+		if clean {
+			c.sawCleanRead = true
+			return &cleanReadRows{Rows: r, c: c}, nil
+		}
+		return r, nil
 	}
+	c.dirty = true
 	tx, err := c.beginTx(ctx, driver.TxOptions{}, false)
 	if err != nil {
 		return nil, err
@@ -526,6 +594,88 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		return nil, err
 	}
 	return &wrappedRows{Rows: r, tx: tx}, nil
+}
+
+// cleanReadRows marks its borrow dirty if streaming or closing rows returns any error,
+// so AfterRelease falls back to full resetSQL.
+type cleanReadRows struct {
+	driver.Rows
+	c *conn
+}
+
+func (r *cleanReadRows) Next(dest []driver.Value) error {
+	err := r.Rows.Next(dest)
+	if err != nil && err != io.EOF {
+		r.c.dirty = true
+	}
+	return err
+}
+
+func (r *cleanReadRows) Close() error {
+	err := r.Rows.Close()
+	if err != nil {
+		r.c.dirty = true
+	}
+	return err
+}
+
+// isCleanReadQuery reports whether q is a single SELECT statement that cannot mutate
+// session state (advisory locks, set_config, SELECT INTO, multi-statement scripts).
+// Any doubt returns false so AfterRelease runs the full resetSQL.
+func isCleanReadQuery(q string) bool {
+	stmts, _ := Split(q)
+	if len(stmts) != 1 {
+		return false
+	}
+	s := stmts[0]
+	for {
+		s = strings.TrimLeft(s, " \t\r\n(")
+		switch {
+		case strings.HasPrefix(s, "--"):
+			if i := strings.IndexByte(s, '\n'); i >= 0 {
+				s = s[i:]
+				continue
+			}
+			return false
+		case strings.HasPrefix(s, "/*"):
+			if i := strings.Index(s, "*/"); i >= 0 {
+				s = s[i+2:]
+				continue
+			}
+			return false
+		}
+		break
+	}
+	j := 0
+	for j < len(s) && isWordByte(s[j]) {
+		j++
+	}
+	if !strings.EqualFold(s[:j], "SELECT") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "advisory") || strings.Contains(lower, "set_config") || containsWord(lower, "into") {
+		return false
+	}
+	return true
+}
+
+func containsWord(s, word string) bool {
+	for start := 0; start < len(s); {
+		i := strings.Index(s[start:], word)
+		if i < 0 {
+			return false
+		}
+		pos := start + i
+		end := pos + len(word)
+		beforeOK := pos == 0 || !isWordByte(s[pos-1])
+		afterOK := end == len(s) || !isWordByte(s[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
 }
 
 // wrappedRows ends the transaction of an auto-wrapped write that returns rows (UPDATE ...
@@ -571,20 +721,25 @@ func (r *wrappedRows) Close() error {
 // is a read-only standby and the pool reconnects to the new primary afterwards.
 func (c *conn) Ping(ctx context.Context) error {
 	if err := c.borrow(ctx, false); err != nil {
+		c.dirty = true
 		return err
 	}
 	if err := c.inner.Ping(ctx); err != nil {
+		c.dirty = true
 		return err
 	}
 	if c.readOnly {
+		c.sawCleanRead = true
 		return nil
 	}
 	var ro string
 	if err := c.inner.Conn().QueryRow(ctx, "SHOW transaction_read_only").Scan(&ro); err != nil || ro == "on" {
+		c.dirty = true
 		// Closed, so the pool destroys it rather than lending a standby's connection again.
 		_ = c.inner.Conn().Close(ctx)
 		return driver.ErrBadConn
 	}
+	c.sawCleanRead = true
 	return nil
 }
 

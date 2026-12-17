@@ -281,30 +281,37 @@ func validatePreparedDatabases(dir string, owner Owner, limits Limits) (string, 
 		return "", err
 	}
 	defer mailDB.Close()
-	var tables int
-	if e := stateDB.QueryRow(pick(stateDB.pg, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections')",
-		"SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename IN ('backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections')")).Scan(&tables); e != nil || tables != 10 {
-		return "", ErrPreparation
-	}
 	var source string
-	if err = stateDB.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&source); err != nil || source == "" {
-		return "", ErrPreparation
-	}
-	if err = mailDB.QueryRow(pick(mailDB.pg, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage')",
-		"SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename IN ('identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage')")).Scan(&tables); err != nil || tables != 9 {
-		return "", ErrPreparation
-	}
 	var storedOwner Owner
-	var storedLimits Limits
 	var namespace string
-	if err = mailDB.QueryRow("SELECT issuer,subject,mailbox,message_bytes,payload_bytes,records FROM identity WHERE id=1").Scan(&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox, &storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records); err != nil || storedOwner != owner || storedLimits != limits {
-		return "", ErrPreparation
-	}
-	if err = mailDB.QueryRow("SELECT token FROM namespace WHERE id=1").Scan(&namespace); err != nil || namespace == "" {
-		return "", ErrPreparation
-	}
-	if _, err = referenceGenerationOn(mailDB, mailDB.pg); err != nil {
-		return "", ErrPreparation
+	if stateDB.pg && mailDB.pg {
+		if source, err = checkPreparedStatePG(stateDB, true); err != nil {
+			return "", ErrPreparation
+		}
+		if storedOwner, namespace, err = checkPreparedMailPG(mailDB, owner, limits, true); err != nil {
+			return "", ErrPreparation
+		}
+	} else {
+		var tables int
+		if e := stateDB.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections')").Scan(&tables); e != nil || tables != 10 {
+			return "", ErrPreparation
+		}
+		if err = stateDB.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&source); err != nil || source == "" {
+			return "", ErrPreparation
+		}
+		if err = mailDB.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage')").Scan(&tables); err != nil || tables != 9 {
+			return "", ErrPreparation
+		}
+		var storedLimits Limits
+		if err = mailDB.QueryRow("SELECT issuer,subject,mailbox,message_bytes,payload_bytes,records FROM identity WHERE id=1").Scan(&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox, &storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records); err != nil || storedOwner != owner || storedLimits != limits {
+			return "", ErrPreparation
+		}
+		if err = mailDB.QueryRow("SELECT token FROM namespace WHERE id=1").Scan(&namespace); err != nil || namespace == "" {
+			return "", ErrPreparation
+		}
+		if _, err = referenceGenerationOn(mailDB, mailDB.pg); err != nil {
+			return "", ErrPreparation
+		}
 	}
 	client := &Client{store: &Store{owner: storedOwner, namespace: namespace}}
 	if client.MailSourceIdentity() != source {
@@ -362,9 +369,13 @@ type Prepared struct {
 	state, mail         *heldDB
 	stateFile, mailFile os.FileInfo
 	// The last native-mailbox.json bytes decoded and their decoding; a check
-	// decodes again only when the bytes it reads differ. Guarded by mu.
-	raw     []byte
-	decoded preparedAccount
+	// decodes again only when the bytes it reads differ. schemaVerified records
+	// that table-mode PostgreSQL already passed the required-table check on this
+	// handle, so repeat reads verify identity/namespace/reference_generation/meta
+	// without rescanning pg_class. Guarded by mu.
+	raw            []byte
+	decoded        preparedAccount
+	schemaVerified bool
 	// Guarded by heldAdmissions: the last pooled admission, for the idle
 	// close, and the admissions checking p now plus open clients holding it.
 	used  time.Time
@@ -654,9 +665,30 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 			return "", err
 		}
 	}
+	if p.state.pg && p.mail.pg {
+		checkSchema := !document.IsTable() || !p.schemaVerified
+		source, err := checkPreparedStatePG(p.state, checkSchema)
+		if err != nil || source != pa.Source {
+			p.schemaVerified = false
+			return "", ErrPreparation
+		}
+		storedOwner, namespace, err := checkPreparedMailPG(p.mail, owner, limits, checkSchema)
+		if err != nil {
+			p.schemaVerified = false
+			return "", ErrPreparation
+		}
+		client := &Client{store: &Store{owner: storedOwner, namespace: namespace}}
+		if client.MailSourceIdentity() != source {
+			p.schemaVerified = false
+			return "", ErrPreparation
+		}
+		if document.IsTable() {
+			p.schemaVerified = true
+		}
+		return source, nil
+	}
 	var tables int
-	if e := p.state.QueryRow(pick(p.state.pg, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections')",
-		"SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename IN ('backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections')")).Scan(&tables); e != nil || tables != 10 {
+	if e := p.state.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections')").Scan(&tables); e != nil || tables != 10 {
 		return "", ErrPreparation
 	}
 	var source string
@@ -664,8 +696,7 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 		return "", ErrPreparation
 	}
 	db := p.mail
-	if err = db.QueryRow(pick(db.pg, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage')",
-		"SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename IN ('identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage')")).Scan(&tables); err != nil || tables != 9 {
+	if err = db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage')").Scan(&tables); err != nil || tables != 9 {
 		return "", ErrPreparation
 	}
 	var storedOwner Owner
@@ -688,14 +719,88 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 		path string
 		info os.FileInfo
 	}{{statePath, p.stateFile}, {mailPath, p.mailFile}} {
-		if p.state.pg {
-			break // no files; the schemas are found by path on every open
-		}
 		if info, err := os.Lstat(f.path); err != nil || !os.SameFile(info, f.info) {
 			return "", ErrPreparation
 		}
 	}
 	return source, nil
+}
+
+const (
+	pgStateCheckWithSchemaSQL = `SELECT
+ (SELECT count(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r','p')
+  AND relname IN ('backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections')),
+ value
+FROM meta WHERE key='mail_source'`
+
+	pgStateCheckSQL = `SELECT value FROM meta WHERE key='mail_source'`
+
+	pgMailCheckWithSchemaSQL = `SELECT
+ (SELECT count(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r','p')
+  AND relname IN ('identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage')),
+ i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
+ n.token,
+ (SELECT count(*) FROM reference_generation),
+ coalesce((SELECT min(token) FROM reference_generation),''),
+ coalesce((SELECT min(id) FROM reference_generation),0)
+FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`
+
+	pgMailCheckSQL = `SELECT
+ i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
+ n.token,
+ (SELECT count(*) FROM reference_generation),
+ coalesce((SELECT min(token) FROM reference_generation),''),
+ coalesce((SELECT min(id) FROM reference_generation),0)
+FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`
+)
+
+func checkPreparedStatePG(db *heldDB, checkSchema bool) (string, error) {
+	var source string
+	if checkSchema {
+		var tables int
+		if err := db.QueryRow(pgStateCheckWithSchemaSQL).Scan(&tables, &source); err != nil || tables != 10 || source == "" {
+			return "", ErrPreparation
+		}
+		return source, nil
+	}
+	if err := db.QueryRow(pgStateCheckSQL).Scan(&source); err != nil || source == "" {
+		return "", ErrPreparation
+	}
+	return source, nil
+}
+
+func checkPreparedMailPG(db *heldDB, owner Owner, limits Limits, checkSchema bool) (Owner, string, error) {
+	var storedOwner Owner
+	var storedLimits Limits
+	var namespace string
+	var refCount, refID int
+	var refToken string
+	if checkSchema {
+		var tables int
+		if err := db.QueryRow(pgMailCheckWithSchemaSQL).Scan(
+			&tables,
+			&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
+			&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
+			&namespace, &refCount, &refToken, &refID,
+		); err != nil || tables != 9 {
+			return Owner{}, "", ErrPreparation
+		}
+	} else {
+		if err := db.QueryRow(pgMailCheckSQL).Scan(
+			&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
+			&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
+			&namespace, &refCount, &refToken, &refID,
+		); err != nil {
+			return Owner{}, "", ErrPreparation
+		}
+	}
+	if storedOwner != owner || storedLimits != limits || namespace == "" {
+		return Owner{}, "", ErrPreparation
+	}
+	if refCount > 0 && (refCount != 1 || refID != 1 || !validReferenceGeneration(refToken)) {
+		return Owner{}, "", ErrPreparation
+	}
+	return storedOwner, namespace, nil
 }
 
 func openHeld(path string) (*heldDB, os.FileInfo, error) {

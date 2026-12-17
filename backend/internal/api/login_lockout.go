@@ -260,6 +260,21 @@ func (l *failureLockout) lockedFor(key string) time.Duration {
 	return 0
 }
 
+// checkLocked reports whether key is currently locked out without reserving a
+// strike. unavailable is true when the shared lockout store could not be read;
+// callers must answer 503 rather than 429 or 401.
+func (l *failureLockout) checkLocked(key string) (wait time.Duration, unavailable bool) {
+	if l.shared != nil {
+		return l.checkLockedShared(key)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e, ok := l.entries[key]; ok {
+		return max(e.lockedUntil.Sub(l.now()), 0), false
+	}
+	return 0, false
+}
+
 // lockoutReservation identifies one strike spent by tryAttempt, so
 // cancelAttempt refunds exactly that strike and not a concurrent request's.
 type lockoutReservation struct {

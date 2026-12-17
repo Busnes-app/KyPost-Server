@@ -126,3 +126,119 @@ func TestPrepareTableModeWritesNothingToHostDisk(t *testing.T) {
 		t.Fatalf("table-mode ConvergeLimits/Open touched host disk: entries=%v err=%v", entries, err)
 	}
 }
+
+// TestPreparedCheckTableModeVerifiesAndDetectsMutation proves that table-mode
+// PostgreSQL Prepared.check verifies required tables once, skips pg_class scans
+// on repeat checks, and still fails closed (resetting schemaVerified) on any
+// identity, reference_generation, or meta.mail_source mutation.
+func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	stateRoot := t.TempDir()
+	db, err := volumes.Open(stateRoot, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	table, err := vol.NewTable(db, "state", vol.TableOptions{
+		MasterKey: bytes.Repeat([]byte{8}, 32),
+		Org:       func(context.Context, string) (string, error) { return "", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unmount, err := vol.MountFenced(stateRoot, table, func(ctx context.Context, _ string, _ bool) (context.Context, func(), error) {
+		return ctx, func() {}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unmount()
+
+	owner, limits := preparationOwner(), preparationLimits()
+	if _, err := PrepareAccountStorageContext(context.Background(), stateRoot, owner, "one@example.test", limits); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO accounts (id, username, record) VALUES (?, ?, ?)`,
+		owner.Mailbox, "one", `{"id":"`+owner.Mailbox+`","orgId":""}`); err != nil {
+		t.Fatal(err)
+	}
+	source, err := PrepareAccount(stateRoot, owner, "one@example.test", limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(stateRoot, "users", owner.Mailbox)
+	p := &Prepared{dir: dir}
+	defer p.Close()
+
+	// First check verifies required tables + content and marks schemaVerified.
+	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+		t.Fatalf("first check: got=%q err=%v", got, err)
+	}
+	if !p.schemaVerified {
+		t.Fatal("first table-mode check did not mark schemaVerified")
+	}
+	// Repeat check uses the collapsed no-pg_class path.
+	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+		t.Fatalf("repeat check: got=%q err=%v", got, err)
+	}
+
+	mailRW, err := dbbackend.Open(filepath.Join(dir, "mailbox", "mailbox.db"), dbbackend.Options{Kind: Kind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mailRW.Close()
+	stateRW, err := dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateRW.Close()
+
+	// Mutating identity must be refused and clear schemaVerified.
+	if _, err := mailRW.Exec(`UPDATE identity SET subject='subject-other' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+		t.Fatalf("mutated identity accepted: %v", err)
+	}
+	if p.schemaVerified {
+		t.Fatal("refused check left schemaVerified set")
+	}
+	if _, err := mailRW.Exec(`UPDATE identity SET subject=? WHERE id=1`, owner.Subject); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.check(owner, "one@example.test", limits); err != nil {
+		t.Fatalf("restored identity refused: %v", err)
+	}
+
+	// Corrupting reference_generation must be refused even after schemaVerified.
+	var origRef string
+	if err := mailRW.QueryRow(`SELECT token FROM reference_generation WHERE id=1`).Scan(&origRef); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mailRW.Exec(`UPDATE reference_generation SET token='not-a-uuid' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+		t.Fatalf("corrupt reference_generation accepted: %v", err)
+	}
+	if _, err := mailRW.Exec(`UPDATE reference_generation SET token=? WHERE id=1`, origRef); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.check(owner, "one@example.test", limits); err != nil {
+		t.Fatalf("restored reference_generation refused: %v", err)
+	}
+
+	// Mutating state meta.mail_source must be refused even after schemaVerified.
+	if _, err := stateRW.Exec(`UPDATE meta SET value='native:tampered' WHERE key='mail_source'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+		t.Fatalf("mutated mail_source accepted: %v", err)
+	}
+	if _, err := stateRW.Exec(`UPDATE meta SET value=? WHERE key='mail_source'`, source); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source || !p.schemaVerified {
+		t.Fatalf("restored state refused: got=%q verified=%v err=%v", got, p.schemaVerified, err)
+	}
+}

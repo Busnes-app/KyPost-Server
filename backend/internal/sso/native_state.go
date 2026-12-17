@@ -39,25 +39,6 @@ func (s *LifecycleStore) ValidateNativeUserOwnership(stateRoot string, u users.U
 	return err
 }
 
-// nativeUserStorageForAdmission reads the assignment in the caller's View,
-// whose initialization flag comes from the same lifecycle read as its
-// directory entry. Storage and format checks still run on every call.
-func (s *LifecycleStore) nativeUserStorageForAdmission(stateRoot string, u users.User, r authorityReader, held *mailbox.Prepared) (NativeAssignment, error) {
-	if err := RequireNativeRestoreReleased(stateRoot); err != nil {
-		return NativeAssignment{}, err
-	}
-	root, err := nativeUserRoot(stateRoot, u)
-	if err != nil {
-		return NativeAssignment{}, err
-	}
-	// One ledger read: the format check's bytes are the ones decoded.
-	a, ok, err := r.Account(u.NativeMailboxIssuer, u.SSOSub)
-	if err != nil {
-		return NativeAssignment{}, err
-	}
-	return validateNativeUserAssignment(root, u, a, ok, held)
-}
-
 func (s *LifecycleStore) nativeUserOwnership(stateRoot string, u users.User) (NativeAssignment, error) {
 	root, err := nativeUserRoot(stateRoot, u)
 	if err != nil {

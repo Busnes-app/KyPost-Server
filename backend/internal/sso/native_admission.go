@@ -5,8 +5,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // AdmitNativeMailbox reads current authority before an operation, never
@@ -20,24 +22,132 @@ func (s *LifecycleStore) AdmitNativeMailbox(ctx context.Context, stateRoot, issu
 
 // AdmitOpenMailbox is AdmitNativeMailbox; held is the open client's storage
 // (nil without one), re-validated without reopening its databases.
+//
+// In PostgreSQL table mode, pure read-only admission reads accounts, a
+// REPEATABLE READ authority snapshot, prepared storage and native-domains.json
+// without taking the global sso-lifecycle advisory fence (bounded to poolSize/4
+// slots), and releases the authority transaction before storage/domain reads.
+// Cross-checks across accounts, authority, prepared storage and domains keep
+// any mid-transition state fail-closed; write/provisioning/import/repair paths
+// keep the exclusive/shared fence, and file mode keeps the shared flock.
 func (s *LifecycleStore) AdmitOpenMailbox(ctx context.Context, stateRoot, issuer, userID, mailboxID string, accounts *users.Store, held *mailbox.Prepared) (NativeAssignment, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	ctx, release, err := s.lockDirectoryShared(ctx)
-	if err != nil {
-		return NativeAssignment{}, err
+	if !dbbackend.Postgres() || !vol.OpenDocument(s.path).IsTable() {
+		var release func()
+		var err error
+		ctx, release, err = s.lockDirectoryShared(ctx)
+		if err != nil {
+			return NativeAssignment{}, err
+		}
+		defer release()
 	}
-	defer release()
 	u, err := accounts.Get(userID)
 	if err != nil {
 		return NativeAssignment{}, err
 	}
-	var a NativeAssignment
+	if issuer == "" || u.NativeMailboxIssuer != issuer || u.NativeMailboxSource == "" || !u.Active || u.SSOLinkRevoked() {
+		return NativeAssignment{}, ErrNativeProvisioning
+	}
+	var snap admissionSnapshot
 	err = storeAuthority{s}.viewSubject(ctx, issuer, u.SSOSub, func(r authorityReader) error {
-		a, err = s.admitNativeMailbox(ctx, r, stateRoot, issuer, u, mailboxID, held)
-		return err
+		var rerr error
+		snap, rerr = readAdmissionSnapshot(r, issuer, u, mailboxID)
+		return rerr
 	})
-	return a, err
+	if err != nil {
+		return NativeAssignment{}, err
+	}
+	return s.validateAdmissionSnapshot(ctx, stateRoot, issuer, u, mailboxID, held, snap)
+}
+
+type admissionSnapshot struct {
+	dir      DirectoryState
+	role     users.Role
+	acct     NativeAssignment
+	acctOK   bool
+	extra    NativeAssignment
+	extraRec nativeLedgerMailbox
+	extraOK  bool
+}
+
+func readAdmissionSnapshot(r authorityReader, issuer string, u users.User, mailboxID string) (admissionSnapshot, error) {
+	d, known, err := r.Directory(issuer, u.SSOSub)
+	if err != nil {
+		return admissionSnapshot{}, err
+	}
+	if !known || !d.Active || d.Resource == nil || d.Resource.Active == nil || !*d.Resource.Active || d.Resource.ID != u.SSOSub {
+		return admissionSnapshot{}, ErrNativeProvisioning
+	}
+	revision, err := d.Resource.Revision("user.updated")
+	if err != nil || revision != d.Revision {
+		return admissionSnapshot{}, ErrNativeProvisioning
+	}
+	role := users.RoleUser
+	if HasAdminRole(d.Resource.Roles) {
+		role = users.RoleAdmin
+	}
+	if u.Role != role {
+		return admissionSnapshot{}, ErrNativeProvisioning
+	}
+	acct, acctOK, err := r.Account(u.NativeMailboxIssuer, u.SSOSub)
+	if err != nil {
+		return admissionSnapshot{}, err
+	}
+	snap := admissionSnapshot{dir: d, role: role, acct: acct, acctOK: acctOK}
+	if mailboxID != u.ID {
+		m, record, ok, err := r.Mailbox(mailboxID)
+		if err != nil {
+			return admissionSnapshot{}, err
+		}
+		snap.extra, snap.extraRec, snap.extraOK = m, record, ok
+	}
+	return snap, nil
+}
+
+func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoot, issuer string, u users.User, mailboxID string, held *mailbox.Prepared, snap admissionSnapshot) (NativeAssignment, error) {
+	if err := RequireNativeRestoreReleased(stateRoot); err != nil {
+		return NativeAssignment{}, err
+	}
+	root, err := nativeUserRoot(stateRoot, u)
+	if err != nil {
+		return NativeAssignment{}, err
+	}
+	a, err := validateNativeUserAssignment(root, u, snap.acct, snap.acctOK, held)
+	if err != nil {
+		return NativeAssignment{}, err
+	}
+	// Administrators get no mailbox; promotion refuses from the next request.
+	if snap.role == users.RoleAdmin && !a.LegacyMixedUse {
+		return NativeAssignment{}, ErrNativeAdministrator
+	}
+	// The primary address may sit on any configured, non-retired domain.
+	// storeAuthority.backend already checked the native format before viewSubject;
+	// read the current domain set without decoding the same ledger header again.
+	domains, err := NewNativeDomainStore(filepath.Dir(s.path)).readSet()
+	domain := AddressDomain(a.Address)
+	if _, configured := domains.Domains[domain]; err != nil || domains.Issuer != issuer || !configured {
+		return NativeAssignment{}, ErrNativeProvisioning
+	}
+	address, err := nativePrimary(*snap.dir.Resource, domain, u.OrgID != "")
+	if err != nil || address != a.Address || a.Revision > snap.dir.Revision {
+		return NativeAssignment{}, ErrNativeProvisioning
+	}
+	if mailboxID == u.ID {
+		return a, ctx.Err()
+	}
+	m, record, ok := snap.extra, snap.extraRec, snap.extraOK
+	if !ok || record.State != "active" || m.Owner.Issuer != issuer || m.Owner.Subject != u.SSOSub || m.Source == "" || m.StateRoot != a.StateRoot {
+		return NativeAssignment{}, ErrNativeMailboxUnknown
+	}
+	source, err := held.ValidatePreparedMailbox(filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)
+	if err != nil {
+		return NativeAssignment{}, err
+	}
+	if source != m.Source {
+		return NativeAssignment{}, ErrNativeProvisioning
+	}
+	return m, ctx.Err()
 }
 
 // WithNativeMailAccess holds coherent directory and user authority through a
@@ -124,72 +234,12 @@ func (s *LifecycleStore) withNativeMailAccessHeld(ctx context.Context, stateRoot
 // mailboxID is the user's ID, else an extra one owned by the same subject,
 // not administrator-disabled, with its storage intact.
 func (s *LifecycleStore) admitNativeMailbox(ctx context.Context, r authorityReader, stateRoot, issuer string, u users.User, mailboxID string, held *mailbox.Prepared) (NativeAssignment, error) {
-	a, err := s.admitNativeMailUser(ctx, r, stateRoot, issuer, u, held)
-	if err != nil || mailboxID == u.ID {
-		return a, err
-	}
-	m, record, ok, err := r.Mailbox(mailboxID)
-	if err != nil {
-		return NativeAssignment{}, err
-	}
-	if !ok || record.State != "active" || m.Owner.Issuer != issuer || m.Owner.Subject != u.SSOSub || m.Source == "" || m.StateRoot != a.StateRoot {
-		return NativeAssignment{}, ErrNativeMailboxUnknown
-	}
-	source, err := held.ValidatePreparedMailbox(filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)
-	if err != nil {
-		return NativeAssignment{}, err
-	}
-	if source != m.Source {
-		return NativeAssignment{}, ErrNativeProvisioning
-	}
-	return m, ctx.Err()
-}
-
-// Caller holds the directory fence and supplies a current user snapshot.
-func (s *LifecycleStore) admitNativeMailUser(ctx context.Context, r authorityReader, stateRoot, issuer string, u users.User, held *mailbox.Prepared) (NativeAssignment, error) {
 	if issuer == "" || u.NativeMailboxIssuer != issuer || u.NativeMailboxSource == "" || !u.Active || u.SSOLinkRevoked() {
 		return NativeAssignment{}, ErrNativeProvisioning
 	}
-	d, known, err := r.Directory(issuer, u.SSOSub)
+	snap, err := readAdmissionSnapshot(r, issuer, u, mailboxID)
 	if err != nil {
 		return NativeAssignment{}, err
 	}
-	if !known || !d.Active || d.Resource == nil || d.Resource.Active == nil || !*d.Resource.Active || d.Resource.ID != u.SSOSub {
-		return NativeAssignment{}, ErrNativeProvisioning
-	}
-	revision, err := d.Resource.Revision("user.updated")
-	if err != nil || revision != d.Revision {
-		return NativeAssignment{}, ErrNativeProvisioning
-	}
-	role := users.RoleUser
-	if HasAdminRole(d.Resource.Roles) {
-		role = users.RoleAdmin
-	}
-	if u.Role != role {
-		return NativeAssignment{}, ErrNativeProvisioning
-	}
-	// Reuse only this fenced call's validated assignment; later operations
-	// still perform their own fresh admission.
-	a, err := s.nativeUserStorageForAdmission(stateRoot, u, r, held)
-	if err != nil {
-		return NativeAssignment{}, err
-	}
-	// Administrators get no mailbox; promotion refuses from the next request.
-	if role == users.RoleAdmin && !a.LegacyMixedUse {
-		return NativeAssignment{}, ErrNativeAdministrator
-	}
-	// The primary address may sit on any configured, non-retired domain.
-	// nativeUserStorageForAdmission already checked the native format under
-	// this directory fence; read the current domain set without decoding the
-	// same ledger header again. Standalone ReadSet callers keep their guard.
-	domains, err := NewNativeDomainStore(filepath.Dir(s.path)).readSet()
-	domain := AddressDomain(a.Address)
-	if _, configured := domains.Domains[domain]; err != nil || domains.Issuer != issuer || !configured {
-		return NativeAssignment{}, ErrNativeProvisioning
-	}
-	address, err := nativePrimary(*d.Resource, domain, u.OrgID != "")
-	if err != nil || address != a.Address || a.Revision > d.Revision {
-		return NativeAssignment{}, ErrNativeProvisioning
-	}
-	return a, ctx.Err()
+	return s.validateAdmissionSnapshot(ctx, stateRoot, issuer, u, mailboxID, held, snap)
 }

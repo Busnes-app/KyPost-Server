@@ -65,14 +65,13 @@ const (
 // checkRevokedNativeDevice consults the 100-day revocation tombstones in root state.db
 // and emits retryAfterDeviceRevoked ONLY after constant-time secret verification succeeds
 // (preventing device-ID enumeration). A database fault returns retryAfterKDFBusy (503).
-func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceSecret string, strike lockoutReservation) time.Duration {
+func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceSecret string) time.Duration {
 	flowStore := s.nativeFlowStore()
 	if flowStore == nil {
 		return 0
 	}
 	tomb, ok, err := flowStore.GetRevokedNativeDevice(ctx, deviceID, time.Now().UTC())
 	if err != nil {
-		s.deviceLockout.cancelAttempt(strike)
 		return retryAfterKDFBusy
 	}
 	if !ok {
@@ -80,13 +79,11 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 	}
 	okSecret, err := users.VerifyDeviceSecret(ctx, tomb.SecretHash, deviceSecret)
 	if err != nil {
-		s.deviceLockout.cancelAttempt(strike)
 		return retryAfterKDFBusy
 	}
 	if !okSecret {
 		return 0
 	}
-	s.deviceLockout.cancelAttempt(strike)
 	return retryAfterDeviceRevoked
 }
 
@@ -103,16 +100,16 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 // retryAfterKDFBusy when the secret was never checked because the derivation
 // slots were saturated; callers must distinguish both ("come back later") from
 // an ordinary ok=false ("bad credentials") and answer 429 or 503 rather than
-// 401 — see writeDeviceAuthFailure. Every failure branch below that follows the
-// lockout check pays toward the source's strike count; a correct secret
-// against a deactivated account does not, since the secret itself was valid and
-// brute-forcing it is not what happened, and neither does a shed one, since no
-// secret was examined at all.
+// 401 — see writeDeviceAuthFailure. Every credential failure branch (unknown
+// device ID or wrong secret) records a strike against the source; a valid
+// request checks lockout read-only without writing to security_windows, and a
+// valid secret against a deactivated/confined/expired/revoked account or a shed
+// derivation spends no strike.
 //
-// Reserve before owner resolution so missing and existing IDs share the same
-// failure budget. The key contains no caller-selected device ID, bounding table
-// cardinality by source rather than by requests. Success refunds only its own
-// reservation, preserving failures against other IDs from the same source.
+// The key contains no caller-selected device ID, bounding table cardinality by
+// source rather than by requests. Missing and existing IDs share the same
+// per-source failure budget, and a valid request preserves failures against
+// other IDs from the same source.
 func (s *Server) deviceAuthFromRequest(r *http.Request) (userID string, device state.NativeDevice, ok bool, retryAfter time.Duration) {
 	userID, device, _, ok, retryAfter = s.deviceAuthSnapshot(r)
 	return
@@ -126,26 +123,39 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		return "", state.NativeDevice{}, 0, false, 0
 	}
 	lockoutKey := s.deviceLockoutKey(r)
-	allowed, wait, strike := s.deviceLockout.tryAttempt(lockoutKey)
-	if !allowed {
-		if strike.unavailable {
-			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
-		}
+	if wait, unavailable := s.deviceLockout.checkLocked(lockoutKey); unavailable {
+		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	} else if wait > 0 {
 		return "", state.NativeDevice{}, 0, false, wait
+	}
+	spendStrike := func() time.Duration {
+		allowed, wait, strike := s.deviceLockout.tryAttempt(lockoutKey)
+		if !allowed {
+			if strike.unavailable {
+				return retryAfterKDFBusy
+			}
+			return wait
+		}
+		return 0
 	}
 	ownerID, okOwner := s.lookupUserByDevice(deviceID)
 	if !okOwner {
-		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret); revRetry != 0 {
+			return "", state.NativeDevice{}, 0, false, revRetry
+		}
+		return "", state.NativeDevice{}, 0, false, spendStrike()
 	}
 	store, err := s.userStore(ownerID)
 	if err != nil {
 		if errors.Is(err, sso.ErrNativeRestoreHold) {
-			return "", state.NativeDevice{}, 0, false, 0
+			return "", state.NativeDevice{}, 0, false, spendStrike()
 		}
 		if errors.Is(err, users.ErrNotFound) {
-			return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+			if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret); revRetry != 0 {
+				return "", state.NativeDevice{}, 0, false, revRetry
+			}
+			return "", state.NativeDevice{}, 0, false, spendStrike()
 		}
-		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
 	dev, okDev, err := store.GetNativeDevice(deviceID)
@@ -153,35 +163,35 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		if s.logger != nil {
 			s.logger.Error("device auth state read failed", "user_id", ownerID, "device_id", deviceID, "error", err.Error())
 		}
-		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
 	if !okDev {
-		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret); revRetry != 0 {
+			return "", state.NativeDevice{}, 0, false, revRetry
+		}
+		return "", state.NativeDevice{}, 0, false, spendStrike()
 	}
 	// An untagged (pre-HashDeviceSecret) device secret still costs a derivation
 	// (see users.verifyHash), so this can shed. An error means the secret was never COMPARED —
 	// users.ErrKDFBusy, or this request's context going away — while a stored
 	// hash that is malformed rather than merely wrong comes back (false, nil)
-	// and is an ordinary credential failure. So a shed refunds its strike and
+	// and is an ordinary credential failure. So a shed spends no strike and
 	// answers busy, exactly as every other derivation call site here does;
 	// counting it would lock a phone out of mail sync over a load spike.
 	okSecret, err := users.VerifyDeviceSecret(r.Context(), dev.SecretHash, deviceSecret)
 	if err != nil {
-		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
 	if !okSecret {
-		return "", state.NativeDevice{}, 0, false, 0
+		return "", state.NativeDevice{}, 0, false, spendStrike()
 	}
 	// Reject a live native SSO device if a matching revocation tombstone already exists
 	// (crash or delete failure between writing the tombstone and removing the live row).
 	if dev.SSOIssuer != "" {
 		if s.nativeFlowStore() == nil {
-			s.deviceLockout.cancelAttempt(strike)
 			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
-		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike); revRetry != 0 {
+		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret); revRetry != 0 {
 			return "", state.NativeDevice{}, 0, false, revRetry
 		}
 	}
@@ -189,15 +199,13 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	// currentUser enforces it on the session path — not only once the device
 	// secret is separately purged.
 	//
-	// cancelAttempt, not a bare return: the secret was CORRECT, so the strike
-	// goes back. Counting it would burn a deactivated account's phone through
-	// deviceMaxFailures at its normal retry cadence and answer 429, so a client
-	// following writeDeviceAuthFailure's contract backs off forever instead of
-	// telling its user to re-pair.
+	// No strike is spent: the secret was CORRECT. Counting it would burn a
+	// deactivated account's phone through deviceMaxFailures at its normal retry
+	// cadence and answer 429, so a client following writeDeviceAuthFailure's
+	// contract backs off forever instead of telling its user to re-pair.
 	// Multi mode refuses an account with no org like a deactivated one (tenancy K5).
 	u, err := s.users.Get(ownerID)
 	if err != nil && !errors.Is(err, users.ErrNotFound) {
-		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
 	served := true
@@ -205,12 +213,10 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		var orgErr error
 		if served, orgErr = s.orgServed(r.Context(), u); orgErr != nil {
 			// An unreadable org cache is "come back later", not a dead credential.
-			s.deviceLockout.cancelAttempt(strike)
 			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
 	}
 	if err != nil || !u.Active || s.multiTenant() && u.OrgID == "" || !served {
-		s.deviceLockout.cancelAttempt(strike)
 		if dev.SSOIssuer != "" {
 			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 		}
@@ -228,33 +234,27 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	// password-change form — so the honest answer is that this credential is
 	// not usable until the account's owner completes the change.
 	//
-	// cancelAttempt for the same reason as the deactivation branch above: the
-	// secret was correct, so the strike goes back rather than backing the client
-	// off forever.
+	// No strike is spent for the same reason as the deactivation branch above:
+	// the secret was correct.
 	if u.MustChangePassword {
-		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, 0
 	}
 	// SSO devices also require the issuer and client that minted the credential.
 	if dev.SSOIssuer != "" {
 		if s.ssoStore == nil {
-			s.deviceLockout.cancelAttempt(strike)
 			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
 		settings, err := s.ssoStore.LoadStrict(r.Context())
 		if err != nil {
-			s.deviceLockout.cancelAttempt(strike)
 			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
 		if !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" ||
 			dev.SSOIssuer != settings.IssuerURL || dev.SSOClientID != settings.ClientID {
-			s.deviceLockout.cancelAttempt(strike)
 			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 		}
 	}
 	if s.multiTenant() {
 		if u.SSOLinkRevoked() || (dev.SSOSubject != "" && u.SSOSub != dev.SSOSubject) {
-			s.deviceLockout.cancelAttempt(strike)
 			if dev.SSOIssuer != "" {
 				return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 			}
@@ -263,11 +263,9 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		if dev.SSOSubject != "" {
 			loggedOut, lerr := s.ssoLifecycle.LoggedOut(deviceSSOIdentity(dev))
 			if lerr != nil {
-				s.deviceLockout.cancelAttempt(strike)
 				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 			}
 			if loggedOut {
-				s.deviceLockout.cancelAttempt(strike)
 				if dev.SSOIssuer != "" {
 					return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
 				}
@@ -278,7 +276,6 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		nowUnix := now.Unix()
 		idleExp, hardExp, okBounds := state.HostedNativeDeviceBounds(dev)
 		if !okBounds || nowUnix >= idleExp || nowUnix >= hardExp {
-			s.deviceLockout.cancelAttempt(strike)
 			if dev.SSOIssuer != "" {
 				return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
 			}
@@ -298,7 +295,6 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			}
 		}
 	}
-	s.deviceLockout.cancelAttempt(strike)
 	return ownerID, dev, u.NativeSendEpoch, true, 0
 }
 

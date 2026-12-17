@@ -9,6 +9,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,7 +62,14 @@ func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 		}
 		return u.OrgID, nil
 	}
-	fence := state.VolFence(stateDir)
+	var lifecycleFences atomic.Int64
+	rawFence := state.VolFence(stateDir)
+	fence := func(ctx context.Context, name string, shared bool) (context.Context, func(), error) {
+		if name == vol.FenceSSOLifecycle {
+			lifecycleFences.Add(1)
+		}
+		return rawFence(ctx, name, shared)
+	}
 	for _, m := range []struct {
 		dir  string
 		root string
@@ -97,6 +106,31 @@ func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 	retry, err := life.AllocateNativeAccount(context.Background(), stateDir, nativeIssuer, "one", domains, accounts, nativeLimits, "")
 	if err != nil || retry.ID != u.ID || retry.NativeMailboxSource != u.NativeMailboxSource {
 		t.Fatalf("retry AllocateNativeAccount: got=%+v want=%+v err=%v", retry, u, err)
+	}
+	// Pure read-only table-mode AdmitOpenMailbox skips fence:sso-lifecycle
+	// (so concurrent reads never starve the poolSize/4 fence slots), while
+	// WithNativeSharedAccess still takes it.
+	beforeAdmit := lifecycleFences.Load()
+	var admitWG sync.WaitGroup
+	for range 12 {
+		admitWG.Go(func() {
+			if _, err := life.AdmitNativeMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts); err != nil {
+				t.Error("concurrent table-mode admission failed:", err)
+			}
+		})
+	}
+	admitWG.Wait()
+	if got := lifecycleFences.Load() - beforeAdmit; got != 0 {
+		t.Fatalf("table-mode AdmitNativeMailbox took fence:sso-lifecycle %d time(s), want 0", got)
+	}
+	beforeShared := lifecycleFences.Load()
+	if err := life.WithNativeSharedAccess(t.Context(), stateDir, nativeIssuer, accounts, []string{u.ID}, func(context.Context, map[string]NativeAssignment) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("WithNativeSharedAccess: %v", err)
+	}
+	if got := lifecycleFences.Load() - beforeShared; got == 0 {
+		t.Fatal("WithNativeSharedAccess did not take fence:sso-lifecycle")
 	}
 	t.Run("minimum-pool-admission-and-marker-errors", func(t *testing.T) {
 		if err := dbbackend.CheckNativePool(true); err != nil {
