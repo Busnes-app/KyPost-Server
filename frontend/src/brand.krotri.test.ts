@@ -33,11 +33,9 @@ describe("brand (Krotri)", () => {
       ["EULA", LEGAL_LINKS?.eula, "_blank", "noopener noreferrer"],
       ["Privacy Policy", LEGAL_LINKS?.privacy, "_blank", "noopener noreferrer"],
     ]);
-    expect([...node.querySelectorAll(".ky-legal-line")].map((p) => [p.textContent, p.getAttribute("role")])).toEqual([
-      [OPERATOR_LINE, null],
-      ["Code not verified: you're trusting Krotri's server for this page.", "note"],
-    ]);
-    expect(node.querySelector("footer")?.lastElementChild?.className).toBe("ky-legal-line");
+    expect([...node.querySelectorAll(".ky-legal-line")].map((p) => [p.textContent, p.getAttribute("role")])).toEqual([[OPERATOR_LINE, null]]);
+    const notice = node.querySelector("footer")?.lastElementChild;
+    expect([notice?.className, notice?.textContent, notice?.getAttribute("role")]).toEqual(["ky-code-notice", "Code not verified: you're trusting Krotri's server for this page.", "note"]);
   });
 
   it("names the Krotri product", () => {
