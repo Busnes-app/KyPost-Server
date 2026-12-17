@@ -1,6 +1,6 @@
 # Operator-owned domain relay configuration
 
-The same protected profile API also supports explicit [direct MX delivery](DIRECT_DELIVERY.md). Relay behavior remains the default; direct profiles have no provider credentials or saved-login check. A relay profile is never DKIM-signed by KyPost; DKIM keys created for direct mode stay sealed in the profile across a switch to a relay and back.
+The same protected profile API also supports explicit [direct MX delivery](DIRECT_DELIVERY.md). Relay behavior remains the default; direct profiles have no provider credentials or saved-login check. KyPost signs a relay profile's mail only when the profile has [relay signing](DIRECT_DELIVERY.md#relay-profile-signing) on: always on hosted cells, opt-in (`signDKIM:true`) on a self-hosted install. Otherwise the provider signs, and DKIM keys created for direct mode stay sealed in the profile across a switch to a relay and back.
 
 Native sending (primary address or an administrator-assigned active alias) uses
 the configured operator-owned relay in

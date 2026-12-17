@@ -35,7 +35,7 @@ func (s *Server) relayStatus(c mailmsg.DomainRelay, exists bool) map[string]any 
 		"retiredDomains": append([]string{}, c.RetiredDomains...), "issuer": c.Issuer,
 		"host": c.Host, "sourceIP": c.SourceIP, "feedbackDomain": c.FeedbackDomain, "port": c.Port, "generation": c.Generation, "mode": c.Mode,
 		"transport": map[bool]string{true: "mx-starttls", false: "implicit-tls"}[c.Mode == "direct"], "authRequired": c.Mode != "direct", "sendingEnabled": s.nativeMail && exists,
-		"dkim": c.DKIMRecords(s.dkimNow()),
+		"dkim": c.DKIMRecords(s.dkimNow()), "dkimSigning": exists && c.Signs(),
 	}
 	if c.Mode == "direct" {
 		status["recommended"] = c.RecommendedRecords()
@@ -68,9 +68,24 @@ func (s *Server) handleNativeMailRelay(w http.ResponseWriter, r *http.Request) {
 		Domains        []string `json:"domains"`
 		Password       string   `json:"password"`
 		AuthSecret     string   `json:"authSecret"`
+		// SignDKIM makes KyPost sign relay mail. Hosted cells always sign:
+		// omitted means on there, and false is refused.
+		SignDKIM *bool `json:"signDKIM"`
 	}
 	if !s.nativeDomainGate(w, r, &body) {
 		return
+	}
+	signRelay := body.SignDKIM != nil && *body.SignDKIM
+	switch {
+	case body.SignDKIM != nil && body.Mode == "direct":
+		http.Error(w, "direct delivery always signs; omit signDKIM", http.StatusBadRequest)
+		return
+	case body.Mode != "direct" && config.HostedCell():
+		if body.SignDKIM != nil && !*body.SignDKIM {
+			http.Error(w, "hosted cells always sign relay mail with their own DKIM keys; omit signDKIM", http.StatusBadRequest)
+			return
+		}
+		signRelay = true
 	}
 	if err := sso.RequireNativeRestoreReleased(s.stateDir); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
@@ -82,7 +97,7 @@ func (s *Server) handleNativeMailRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Domains alone change only the set and keep the relay generation.
-	domainsOnly := body.Mode == "" && body.Domains != nil && body.Host == "" && body.SourceIP == "" && body.FeedbackDomain == "" && body.Port == 0 && body.SMTPUsername == "" && body.SMTPPassword == ""
+	domainsOnly := body.Mode == "" && body.Domains != nil && body.Host == "" && body.SourceIP == "" && body.FeedbackDomain == "" && body.Port == 0 && body.SMTPUsername == "" && body.SMTPPassword == "" && body.SignDKIM == nil
 	prior, exists, err := mailmsg.ReadDomainRelay(path, keyPath)
 	if err != nil {
 		http.Error(w, mailmsg.ErrDomainRelay.Error(), http.StatusConflict)
@@ -168,7 +183,7 @@ func (s *Server) handleNativeMailRelay(w http.ResponseWriter, r *http.Request) {
 			body.Port = 465
 		}
 		c, err = mailmsg.SaveDomainRelay(ctx, path, keyPath, mailmsg.DomainRelay{
-			Mode: body.Mode, Domains: domains, Issuer: settings.IssuerURL, Host: body.Host, SourceIP: body.SourceIP, FeedbackDomain: body.FeedbackDomain, Port: body.Port, Username: body.SMTPUsername, Password: body.SMTPPassword,
+			Mode: body.Mode, Domains: domains, Issuer: settings.IssuerURL, Host: body.Host, SourceIP: body.SourceIP, FeedbackDomain: body.FeedbackDomain, Port: body.Port, Username: body.SMTPUsername, Password: body.SMTPPassword, SignRelay: signRelay,
 		})
 	}
 	if err != nil {

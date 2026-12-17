@@ -21,8 +21,8 @@ const (
 )
 
 var (
-	ErrDKIMNotDirect   = errors.New("DKIM rotation applies to direct delivery only; with a relay, the provider signs")
-	ErrDKIMUnknown     = errors.New("that domain is not a sending domain of the direct profile")
+	ErrDKIMNotDirect   = errors.New("DKIM rotation applies only when KyPost signs: direct delivery, or a relay with KyPost signing on; otherwise the relay provider signs")
+	ErrDKIMUnknown     = errors.New("that domain is not a sending domain of the signing profile")
 	ErrDKIMRetiring    = errors.New("finish the previous rotation first: the old DKIM key is still retiring, so keep its record published until its date")
 	ErrDKIMNoNext      = errors.New("no new DKIM key is waiting; rotate the key first")
 	ErrDKIMNotLive     = errors.New("the new DKIM record is not live yet")
@@ -65,7 +65,7 @@ func (r DKIMRotation) edit(ctx context.Context, apply func(c *DomainRelay) ([]DK
 			if err != nil {
 				return DomainRelay{}, nil, err
 			}
-			if !exists || prior.Mode != "direct" {
+			if !exists || !prior.Signs() {
 				return prior, nil, ErrDKIMNotDirect
 			}
 			c := prior
@@ -91,7 +91,7 @@ func (r DKIMRotation) edit(ctx context.Context, apply func(c *DomainRelay) ([]DK
 
 func (r DKIMRotation) read() (DomainRelay, error) {
 	c, exists, err := ReadDomainRelay(r.Path, r.KeyPath)
-	if err == nil && (!exists || c.Mode != "direct") {
+	if err == nil && (!exists || !c.Signs()) {
 		err = ErrDKIMNotDirect
 	}
 	return c, err
@@ -180,7 +180,8 @@ func (r DKIMRotation) Confirm(ctx context.Context, now time.Time, domain string)
 // retiring key whose window has passed loses its private key and becomes
 // removable, and a removable entry is dropped 30 days later. It never
 // creates or switches a key and makes no DNS lookup; at 180 days the admin
-// screen only recommends rotating. A relay profile is left alone. Repeating
+// screen only recommends rotating. A relay profile KyPost does not sign is
+// left alone. Repeating
 // a tick with the same state and now writes nothing.
 func (r DKIMRotation) Tick(ctx context.Context, now time.Time) (DomainRelay, []DKIMEvent, error) {
 	c, events, err := r.edit(ctx, func(c *DomainRelay) ([]DKIMEvent, error) {

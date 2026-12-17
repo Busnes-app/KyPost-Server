@@ -74,7 +74,38 @@ Cc, Subject, Date, Message-ID, Reply-To, In-Reply-To, References, MIME-Version,
 Content-Type, Content-Transfer-Encoding and the server-stamped X-KyPost-Delivery-ID when present; never Bcc. The signature
 is prepended at each attempt; the stored outbox bytes are not changed. A missing
 or unusable key is a definite 451 before any DNS lookup or connection, so direct
-mail is never sent unsigned. Relay profiles are never signed by KyPost.
+mail is never sent unsigned. Relay profiles are signed only with relay signing
+on (below).
+
+### Relay-profile signing
+
+A relay profile with `signRelay` (sealed; set through `signDKIM` on the relay
+PUT) is signed by KyPost exactly as direct mail is: the same per-domain keys,
+selectors, headers and canonicalization, prepended before the relay session is
+opened. A missing or unusable key is a definite 451 before any connection, so
+such a profile never relays unsigned mail. It lets an outbound gateway that
+holds no customer key (the hosted cell's `out1` Postfix relay) send
+DMARC-aligned mail, keeping every domain's private key inside the cell.
+
+- **Hosted cells** (the hosted build or `KYPOST_TENANCY=multi`) always sign: a
+  relay save turns it on (`signDKIM:false` is refused with 400), and the outbox
+  holds remote mail on a saved relay profile without it until it is saved again.
+- **Self-hosted** relay profiles keep the provider's signing unless the
+  administrator sends `signDKIM:true`; a later save without it turns signing
+  off and keeps the keys. Direct profiles refuse the field.
+- Every sending domain gets a key on save, including a custom domain added to
+  the set later (same generation); `dkim` lists the records to publish and
+  `dkimSigning` reports the setting. Rotation, the tick and the emergency path
+  work as below. The deliverability check stays direct-only, since SPF and PTR
+  belong to the relay's host; publish the relay's SPF yourself.
+- Mail a cell also stamps for feedback (inter-cell copies) is signed once by
+  the customer key in that step; the relay path adds no second signature.
+- The relay hop may add trace and result fields, add a missing Date or
+  Message-ID, refold or re-case header fields and change trailing whitespace;
+  the `relaxed/relaxed` signature survives these. It does not survive a
+  rewritten signed field (a subject tag), a second From, a footer or a MIME
+  re-encoding, so the gateway must not modify messages (Postfix
+  `disable_mime_output_conversion = yes`, no body or header rewriting).
 
 `GET /api/admin/mail-relay` lists each domain's DKIM record and recommends
 `v=spf1 a:<host> -all` and `_dmarc.<domain>` `v=DMARC1; p=quarantine; adkim=s;

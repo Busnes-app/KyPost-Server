@@ -204,8 +204,8 @@ func (c DomainRelay) dkimKey(domain, state string) (DKIMKey, bool) {
 }
 
 // keepDKIMKeys keeps prior keys while their domain is in Domains ∪
-// RetiredDomains, so keys outlive mode switches, and in direct mode gives
-// every sending domain without an active key its first one. A first key
+// RetiredDomains, so keys outlive mode switches, and in a profile that Signs
+// gives every sending domain without an active key its first one. A first key
 // signs at once: no confirmed key exists for the domain yet.
 func (c *DomainRelay) keepDKIMKeys(prior []DKIMKey, now time.Time) error {
 	c.DKIM = nil
@@ -214,7 +214,7 @@ func (c *DomainRelay) keepDKIMKeys(prior []DKIMKey, now time.Time) error {
 			c.DKIM = append(c.DKIM, k)
 		}
 	}
-	if c.Mode == "direct" {
+	if c.Signs() {
 		for _, domain := range c.Domains {
 			if _, ok := c.dkimKey(domain, DKIMActive); ok {
 				continue
@@ -274,10 +274,10 @@ func signDKIM(domain, selector string, key crypto.Signer, msg []byte) ([]byte, e
 }
 
 // DKIMRecords lists every key of each sending domain with its rotation state
-// in direct mode, and nothing in relay mode, where the provider signs.
+// when KyPost signs, and nothing for a relay whose provider signs.
 func (c DomainRelay) DKIMRecords(now time.Time) []DNSRecord {
 	records := []DNSRecord{}
-	if c.Mode != "direct" {
+	if !c.Signs() {
 		return records
 	}
 	for _, k := range c.DKIM {

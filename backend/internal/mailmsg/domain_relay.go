@@ -40,11 +40,20 @@ type DomainRelay struct {
 	Port           int
 	Username       string
 	Password       string
+	// SignRelay makes KyPost sign relay-mode submissions with each domain's
+	// active key, so the relay needs no customer key. Hosted cells always set
+	// it; a self-hosted relay has it only when the administrator turns it on.
+	// Direct mode always signs and never sets it.
+	SignRelay bool
 	// DKIM holds the keys of domains in Domains ∪ RetiredDomains in
-	// compareDKIM order. Only direct mode signs, with each domain's active key;
-	// relay mode keeps keys for a switch back.
+	// compareDKIM order. A profile that Signs signs with each domain's active
+	// key; any other relay profile keeps keys for a switch back.
 	DKIM []DKIMKey
 }
+
+// Signs reports whether KyPost signs this profile's mail: always in direct
+// mode, and in relay mode only with SignRelay.
+func (c DomainRelay) Signs() bool { return c.Mode == "direct" || c.SignRelay }
 
 // Sends reports whether From may use domain.
 func (c DomainRelay) Sends(domain string) bool { return slices.Contains(c.Domains, domain) }
@@ -55,7 +64,7 @@ func (c DomainRelay) Historical(domain string) bool {
 }
 
 func (c DomainRelay) Equal(o DomainRelay) bool {
-	return c.Mode == o.Mode && c.Generation == o.Generation && slices.Equal(c.Domains, o.Domains) && slices.Equal(c.RetiredDomains, o.RetiredDomains) && c.Issuer == o.Issuer && c.Host == o.Host && c.SourceIP == o.SourceIP && c.FeedbackDomain == o.FeedbackDomain && c.Port == o.Port && c.Username == o.Username && c.Password == o.Password && slices.EqualFunc(c.DKIM, o.DKIM, DKIMKey.equal)
+	return c.Mode == o.Mode && c.Generation == o.Generation && slices.Equal(c.Domains, o.Domains) && slices.Equal(c.RetiredDomains, o.RetiredDomains) && c.Issuer == o.Issuer && c.Host == o.Host && c.SourceIP == o.SourceIP && c.FeedbackDomain == o.FeedbackDomain && c.Port == o.Port && c.Username == o.Username && c.Password == o.Password && c.SignRelay == o.SignRelay && slices.EqualFunc(c.DKIM, o.DKIM, DKIMKey.equal)
 }
 
 // Each DKIM key adds about 2.2 KiB sealed, so this fits hundreds of domains.
@@ -77,7 +86,8 @@ type domainRelayFile struct {
 	Port           int       `json:"port"`
 	Username       string    `json:"smtpUsername"`
 	Password       string    `json:"smtpPassword"`
-	DKIM           []DKIMKey `json:"dkim,omitempty"` // absent before DKIM signing existed
+	SignRelay      bool      `json:"signRelay,omitempty"` // absent before relay signing existed
+	DKIM           []DKIMKey `json:"dkim,omitempty"`      // absent before DKIM signing existed
 }
 
 // Deliver is the native relay transport boundary, not account admission. Its
@@ -92,7 +102,16 @@ func (c DomainRelay) Deliver(from string, recipients []string, msg []byte) error
 // answer (SES's, for bounce and complaint mapping), or "" when there is none.
 // Direct mode has no relay and returns "".
 func (c DomainRelay) DeliverID(from string, recipients []string, msg []byte) (string, error) {
-	return c.deliverID(from, recipients, msg, "", false, FeedbackSigner{})
+	return c.deliverID(from, recipients, msg, "", false, FeedbackSigner{}, false)
+}
+
+// DeliverSignedID is DeliverID for relay-mode bytes SignFeedback already
+// signed: KyPost adds no second customer signature.
+func (c DomainRelay) DeliverSignedID(from string, recipients []string, msg []byte) (string, error) {
+	if c.Mode == "direct" {
+		return "", ErrDomainRelay
+	}
+	return c.deliverID(from, recipients, msg, "", false, FeedbackSigner{}, true)
 }
 
 // DeliverDirect binds wire attribution and the bounce envelope to an ID already
@@ -101,11 +120,11 @@ func (c DomainRelay) DeliverDirect(from string, recipients []string, msg []byte,
 	if c.Mode != "direct" || !directfeedback.ValidID(id) {
 		return ErrDomainRelay
 	}
-	_, err := c.deliverID(from, recipients, msg, id, system, signer)
+	_, err := c.deliverID(from, recipients, msg, id, system, signer, false)
 	return err
 }
 
-func (c DomainRelay) deliverID(from string, recipients []string, msg []byte, directID string, system bool, signer FeedbackSigner) (string, error) {
+func (c DomainRelay) deliverID(from string, recipients []string, msg []byte, directID string, system bool, signer FeedbackSigner, presigned bool) (string, error) {
 	if err := c.Validate(); err != nil {
 		return "", err
 	}
@@ -153,6 +172,13 @@ func (c DomainRelay) deliverID(from string, recipients []string, msg []byte, dir
 			return "", domainRelaySubmissionError{cause: err}
 		}
 		return "", nil
+	}
+	if c.SignRelay && !presigned {
+		// As in direct mode: a missing or unusable key is a temporary
+		// refusal before any dial, never an unsigned submission.
+		if normalized, err = c.dkimSign(strings.ToLower(domain), normalized); err != nil {
+			return "", domainRelaySubmissionError{cause: directRefusal(451)}
+		}
 	}
 	if relayTestTransport != nil {
 		return relayTestTransport(from, recipients, normalized)
@@ -241,6 +267,9 @@ func (c DomainRelay) Validate() error {
 		return ErrDomainRelay
 	}
 	if c.Mode == "direct" {
+		if c.SignRelay {
+			return ErrDomainRelay
+		}
 		if c.SourceIP != "" {
 			ip := net.ParseIP(c.SourceIP)
 			if ip == nil || ip.String() != c.SourceIP || netguard.IsPrivateOrReserved(ip) {
@@ -280,9 +309,9 @@ func DecodeDomainRelay(raw, key []byte) (DomainRelay, int, error) {
 	if err != nil || json.Unmarshal(plain, &f) != nil {
 		return DomainRelay{}, 0, ErrDomainRelay
 	}
-	c := DomainRelay{Mode: f.Mode, Generation: f.Generation, Domains: f.Domains, RetiredDomains: f.RetiredDomains, Issuer: f.Issuer, Host: f.Host, SourceIP: f.SourceIP, FeedbackDomain: f.FeedbackDomain, Port: f.Port, Username: f.Username, Password: f.Password, DKIM: f.DKIM}
+	c := DomainRelay{Mode: f.Mode, Generation: f.Generation, Domains: f.Domains, RetiredDomains: f.RetiredDomains, Issuer: f.Issuer, Host: f.Host, SourceIP: f.SourceIP, FeedbackDomain: f.FeedbackDomain, Port: f.Port, Username: f.Username, Password: f.Password, SignRelay: f.SignRelay, DKIM: f.DKIM}
 	switch {
-	case f.Version == 1 && f.Domains == nil && f.RetiredDomains == nil && f.DKIM == nil:
+	case f.Version == 1 && f.Domains == nil && f.RetiredDomains == nil && f.DKIM == nil && !f.SignRelay:
 		c.Domains = []string{f.Domain}
 	case f.Version == 2 && f.Domain == "":
 	default:
@@ -299,7 +328,7 @@ func SealDomainRelay(c DomainRelay, key []byte) ([]byte, error) {
 	if c.Validate() != nil {
 		return nil, ErrDomainRelay
 	}
-	plain, err := json.Marshal(domainRelayFile{Mode: c.Mode, Version: 2, Generation: c.Generation, Domains: c.Domains, RetiredDomains: append([]string{}, c.RetiredDomains...), Issuer: c.Issuer, Host: c.Host, SourceIP: c.SourceIP, FeedbackDomain: c.FeedbackDomain, Port: c.Port, Username: c.Username, Password: c.Password, DKIM: c.DKIM})
+	plain, err := json.Marshal(domainRelayFile{Mode: c.Mode, Version: 2, Generation: c.Generation, Domains: c.Domains, RetiredDomains: append([]string{}, c.RetiredDomains...), Issuer: c.Issuer, Host: c.Host, SourceIP: c.SourceIP, FeedbackDomain: c.FeedbackDomain, Port: c.Port, Username: c.Username, Password: c.Password, SignRelay: c.SignRelay, DKIM: c.DKIM})
 	if err != nil {
 		return nil, err
 	}
@@ -367,7 +396,7 @@ func SetDomainRelayDomains(ctx context.Context, path, keyPath string, domains []
 	return saveDomainRelay(ctx, path, keyPath, DomainRelay{Domains: domains}, false)
 }
 
-// ReconcileDKIMKeys gives a saved direct profile a key for every sending
+// ReconcileDKIMKeys gives a saved signing profile a key for every sending
 // domain that lacks one (a profile saved before DKIM signing existed). It keeps
 // Generation and rewrites nothing when every key exists. Callers hold the
 // native domain fence.
@@ -383,7 +412,7 @@ func ReconcileDKIMKeys(ctx context.Context, path, keyPath string) (bool, error) 
 		var attemptErr error
 		result, attemptErr = func() (bool, error) {
 			prior, exists, err := currentDomainRelayDocument(doc, keyPath)
-			if err != nil || !exists || prior.Mode != "direct" {
+			if err != nil || !exists || !prior.Signs() {
 				return false, err
 			}
 			c := prior

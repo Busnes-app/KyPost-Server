@@ -49,6 +49,13 @@ func Cells(raw string) ([]string, error) {
 	return cells, nil
 }
 
+// HostedCell reports a hosted cell: the hosted build, or multi mode. An
+// unreadable mode counts as hosted (fail closed); startup refuses it anyway.
+func HostedCell() bool {
+	mode, _, err := Tenancy()
+	return HostedBuild || err != nil || mode == TenancyMulti
+}
+
 // Tenancy reads KYPOST_TENANCY, KYPOST_STAFF_ORG_ID and KY_CELLS. Multi mode requires a
 // valid staff org and cells; single mode refuses both, so a half-configured multi install
 // never starts single. Values are never echoed: the staff org is an identifier we do not log.

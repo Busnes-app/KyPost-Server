@@ -250,12 +250,14 @@ func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
 	}
 
 	var token string
+	var wire []byte
 	mailmsg.SetRelayTransportForTest(func(_ string, _ []string, raw []byte) (string, error) {
 		m, err := mail.ReadMessage(bytes.NewReader(raw))
 		if err != nil {
 			t.Fatal(err)
 		}
 		token = m.Header.Get("X-KyPost-Delivery-ID")
+		wire = bytes.Clone(raw)
 		return "ses-cross-cell-99", nil
 	})
 	t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil) })
@@ -273,9 +275,28 @@ func TestRelayCellFeedbackCountsRecipientOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A hosted cell never relays mail unsigned: the provider-signed profile
+	// holds the send until it is saved with KyPost signing.
+	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
+	if res, err := sender.Send(ctx, u.ID, id, job); err == nil || res.Accepted || token != "" {
+		t.Fatalf("hosted unsigned relay sent: res=%+v err=%v", res, err)
+	}
+	if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(cfgDir, "native-relay.json"), filepath.Join(secrets, "native-relay.key"), mailmsg.DomainRelay{
+		Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "127.0.0.1", Port: 465, Username: "operator", Password: "test-only", SignRelay: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if id, err = fsutil.NewUUIDv4(); err != nil {
+		t.Fatal(err)
+	}
 	res, err := sender.Send(ctx, u.ID, id, job)
 	if err != nil || !res.Accepted || token == "" {
 		t.Fatalf("cross-cell relay send: res=%+v token=%q err=%v", res, token, err)
+	}
+	// SignFeedback signed once with the customer key and once with the cell
+	// key; the relay path added no second customer signature.
+	if bytes.Count(wire, []byte("DKIM-Signature:")) != 2 || !bytes.Contains(wire, []byte("d=example.test;")) {
+		t.Fatalf("hosted relay wire signatures:\n%s", wire)
 	}
 	if checkedFeedback.missingDeadline || checkedFeedback.relayBindDeadlines != 1 {
 		t.Fatalf("RecordRelayDirectMessage must run with a bounded deadline: missing=%v count=%d", checkedFeedback.missingDeadline, checkedFeedback.relayBindDeadlines)
