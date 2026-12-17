@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -92,17 +93,39 @@ const receivingEventLogEnv = "KYPOST_RECEIVING_EVENT_LOG"
 // logReceivingDNSBL writes one count-only line per listing or failed lookup: the list and
 // the result, never the peer.
 func logReceivingDNSBL(list, result string) {
-	log := slog.Default()
-	if path := os.Getenv(receivingEventLogEnv); path != "" {
-		// Nonblocking: a full or readerless pipe drops the line rather than delay mail.
-		if f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0); err == nil {
-			defer f.Close()
-			if l, err := logging.NewWithOutput(f); err == nil {
-				log = slog.New(l.Handler())
-			}
-		}
+	attrs := []any{"actor", "mx-helper", "task_id", "native-receiving", "action", "lookup", "target", list, "result", result}
+	path := os.Getenv(receivingEventLogEnv)
+	if path == "" {
+		slog.Info("mx dnsbl lookup", attrs...)
+		return
 	}
-	log.Info("mx dnsbl lookup", "actor", "mx-helper", "task_id", "native-receiving", "action", "lookup", "target", list, "result", result)
+	if err := writeReceivingEvent(path, "mx dnsbl lookup", attrs...); err != nil {
+		// The line is lost from the container log; stderr is the only place left to say so.
+		slog.Warn("mx event log unwritable; line dropped", append(attrs, "error", err.Error())...)
+	}
+}
+
+// writeReceivingEvent formats one JSON log line and writes it to path in one write, so
+// concurrent helpers' lines (well under PIPE_BUF) never interleave. Nonblocking: a full or
+// readerless pipe drops the line rather than delay mail.
+func writeReceivingEvent(path, message string, attrs ...any) (err error) {
+	var line bytes.Buffer
+	l, err := logging.NewWithOutput(&line)
+	if err != nil {
+		return err
+	}
+	slog.New(l.Handler()).Info(message, attrs...)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	_, err = f.Write(line.Bytes())
+	return err
 }
 
 // receivingRBLKey carries an accept's single-list hits: on the MX from forward to the

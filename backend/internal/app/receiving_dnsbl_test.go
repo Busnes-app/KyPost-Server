@@ -321,3 +321,27 @@ func TestReceivingDNSBLLive(t *testing.T) {
 		t.Fatalf("127.0.0.1: %v, want none", hits)
 	}
 }
+
+// A missing or closed event log never blocks or fails a lookup: the write error is reported
+// to the caller, and logReceivingDNSBL falls back to stderr.
+func TestReceivingEventLogWriteErrors(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeReceivingEvent(filepath.Join(dir, "missing", "events"), "mx dnsbl lookup", "target", "brbl"); err == nil {
+		t.Fatal("writing to a missing path reported no error")
+	}
+	if err := writeReceivingEvent(dir, "mx dnsbl lookup", "target", "brbl"); err == nil {
+		t.Fatal("writing to a directory reported no error")
+	}
+	path := filepath.Join(dir, "events")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReceivingEvent(path, "mx dnsbl lookup", "target", "brbl", "result", "error"); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(path); strings.Count(string(raw), "\n") != 1 || !strings.Contains(string(raw), `"target":"brbl"`) {
+		t.Fatalf("event line %q", raw)
+	}
+	t.Setenv(receivingEventLogEnv, filepath.Join(dir, "missing", "events"))
+	logReceivingDNSBL("brbl", "error") // must not panic or block
+}
