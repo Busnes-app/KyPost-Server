@@ -24,7 +24,7 @@ import (
 // another. Single mode keeps startReceivingImport's daemon importer.
 
 const (
-	importWorkers  = 4                // per daemon process
+	importWorkers  = 16               // per daemon process
 	importBatch    = 100              // obligations a lease holder attempts before letting go
 	importBatchFor = 60 * time.Second // and the longest it holds a mailbox
 	importSweep    = time.Minute      // the backstop Completion sweep
@@ -117,6 +117,36 @@ func (r *receivingRuntime) importPass(ctx context.Context, holder string, skip m
 	return next
 }
 
+// batchMailbox holds the opened mailbox.Store for the current importMailbox
+// batch so consecutive obligations for the same mailbox avoid reopening it
+// three times per delivery. Closed when importMailbox returns.
+type batchMailbox struct {
+	owner  mailbox.Owner
+	source string
+	limits mailbox.Limits
+	store  *mailbox.Store
+}
+
+func (b *batchMailbox) open(dir string, owner mailbox.Owner, limits mailbox.Limits, source string) (*mailbox.Store, error) {
+	if b.store != nil && b.owner == owner && b.source == source && b.limits == limits {
+		return b.store, nil
+	}
+	b.close()
+	store, err := mailbox.OpenExisting(dir, owner, limits, source)
+	if err != nil {
+		return nil, err
+	}
+	b.owner, b.source, b.limits, b.store = owner, source, limits, store
+	return store, nil
+}
+
+func (b *batchMailbox) close() {
+	if b.store != nil {
+		_ = b.store.Close()
+		b.store = nil
+	}
+}
+
 // importMailbox takes mailbox m's lease and attempts its outstanding obligations in
 // arrival order: at most importBatch, for at most importBatchFor, renewing the lease
 // before each. An obligation that fails is logged and retried next pass, as the single
@@ -136,6 +166,8 @@ func (r *receivingRuntime) importMailbox(ctx context.Context, holder string, pen
 	defer func() {
 		err = errors.Join(err, tenancy.ReleaseImportLease(context.WithoutCancel(ctx), r.tenancy, m, holder))
 	}()
+	var batch batchMailbox
+	defer batch.close()
 	var after int64
 	attempted := 0
 	for {
@@ -151,7 +183,7 @@ func (r *receivingRuntime) importMailbox(ctx context.Context, holder string, pen
 			if ok, err := tenancy.TakeImportLease(ctx, r.tenancy, m, holder); err != nil || !ok {
 				return false, errors.Join(errLeaseLost, err)
 			}
-			tried, err := r.importObligation(ctx, holder, o, m)
+			tried, err := r.importObligationWithBatch(ctx, holder, o, m, &batch)
 			if tried {
 				attempted++
 			}
@@ -159,6 +191,7 @@ func (r *receivingRuntime) importMailbox(ctx context.Context, holder string, pen
 			case errors.Is(err, errImportWait), errors.Is(err, tenancy.ErrImportDeleted):
 				return false, nil
 			case err != nil:
+				batch.close()
 				logger.Error("receiving import deferred; holding bytes retained", "error", err.Error(), "correlation_id", o.ID)
 			}
 		}
@@ -168,11 +201,15 @@ func (r *receivingRuntime) importMailbox(ctx context.Context, holder string, pen
 // importObligation imports delivery o into mailbox m unless m's obligation is done, then
 // runs Completion. tried reports an attempt, as opposed to a done obligation skipped.
 func (r *receivingRuntime) importObligation(ctx context.Context, holder string, o ingress.Obligation, m string) (tried bool, err error) {
+	return r.importObligationWithBatch(ctx, holder, o, m, nil)
+}
+
+func (r *receivingRuntime) importObligationWithBatch(ctx context.Context, holder string, o ingress.Obligation, m string, batch *batchMailbox) (tried bool, err error) {
 	bindings, err := r.holding.Bindings(ctx, o.Gateway, o.ID)
 	if err != nil {
 		return false, err
 	}
-	if state, err := r.obligationDone(ctx, o.Gateway, o.ID, bindings, m); err != nil || state != ingress.NotDone {
+	if state, err := r.obligationDone(ctx, o.Gateway, o.ID, bindings, m, batch); err != nil || state != ingress.NotDone {
 		return false, err
 	}
 	d, err := r.holding.Get(ctx, o.Gateway, o.ID)
@@ -184,17 +221,21 @@ func (r *receivingRuntime) importObligation(ctx context.Context, holder string, 
 	if d.Copies == nil && mailbox.ImportValid(d.Raw, receivingLimits.MessageBytes) != nil {
 		return true, r.holding.QuarantinePending(ctx, d.Gateway, d.ID)
 	}
-	if err := r.writeObligation(ctx, holder, d, m); errors.Is(err, mailbox.ErrSealTooLarge) {
+	if err := r.writeObligationWithBatch(ctx, holder, d, m, batch); errors.Is(err, mailbox.ErrSealTooLarge) {
 		return true, r.holding.QuarantinePending(ctx, d.Gateway, d.ID) // as importDeliveryTo does
 	} else if err != nil {
 		return true, err
 	}
-	return true, r.complete(ctx, d.Gateway, d.ID, d.Bindings)
+	return true, r.completeWithBatch(ctx, d.Gateway, d.ID, d.Bindings, m, batch)
 }
 
 // writeObligation is one obligation's steps 1 and 2: check the org, then record a durably
 // retired binding, or write the message into m under its quota lock.
 func (r *receivingRuntime) writeObligation(ctx context.Context, holder string, d ingress.Delivery, m string) error {
+	return r.writeObligationWithBatch(ctx, holder, d, m, nil)
+}
+
+func (r *receivingRuntime) writeObligationWithBatch(ctx context.Context, holder string, d ingress.Delivery, m string, batch *batchMailbox) error {
 	var mine []ingress.Binding
 	for _, b := range d.Bindings {
 		if b.Mailbox == m {
@@ -213,7 +254,7 @@ func (r *receivingRuntime) writeObligation(ctx context.Context, holder string, d
 	case imp == tenancy.ImportNever:
 		return tenancy.ErrImportDeleted
 	}
-	err := r.writeMailbox(ctx, holder, d, owner, mine)
+	err := r.writeMailboxWithBatch(ctx, holder, d, owner, mine, batch)
 	if errors.Is(err, errBindingRetired) || err != nil && !errors.Is(err, sso.ErrNativeRestoreHold) && !errors.Is(err, tenancy.ErrImportDeleted) && !errors.Is(err, errLeaseLost) && r.bindingsRetired(ctx, mine) {
 		return tenancy.RecordRetired(ctx, r.tenancy, d.Gateway, d.ID, m, time.Now())
 	}
@@ -227,15 +268,27 @@ func (r *receivingRuntime) writeObligation(ctx context.Context, holder string, d
 // holder's lease there, so a worker whose lease ran out while it waited for the locks
 // writes nothing and cannot overtake the mailbox's new holder.
 func (r *receivingRuntime) writeMailbox(ctx context.Context, holder string, d ingress.Delivery, owner mailbox.Owner, mine []ingress.Binding) error {
+	return r.writeMailboxWithBatch(ctx, holder, d, owner, mine, nil)
+}
+
+func (r *receivingRuntime) writeMailboxWithBatch(ctx context.Context, holder string, d ingress.Delivery, owner mailbox.Owner, mine []ingress.Binding, batch *batchMailbox) error {
 	a, found, err := r.life.NativeMailboxAssignment(owner.Mailbox)
 	if err != nil || !found || a.Owner != owner || !d.FitsMessage(owner.Mailbox, a.Limits.MessageBytes) {
 		return sso.ErrNativeProvisioning
 	}
-	store, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), owner, a.Limits, a.Source)
+	dir := filepath.Join(a.Dir(r.stateDir), "mailbox")
+	var store *mailbox.Store
+	if batch != nil {
+		store, err = batch.open(dir, owner, a.Limits, a.Source)
+	} else {
+		store, err = mailbox.OpenExisting(dir, owner, a.Limits, a.Source)
+		if err == nil {
+			defer store.Close()
+		}
+	}
 	if err != nil {
 		return err
 	}
-	defer store.Close()
 	client, err := mailbox.NewClient(store, a.Address)
 	if err != nil {
 		return err
@@ -303,7 +356,7 @@ func (r *receivingRuntime) writeMailbox(ctx context.Context, holder string, d in
 
 // obligationDone reads mailbox m's obligation for delivery (gateway, id): retired when
 // recorded so, imported when m holds the receipt.
-func (r *receivingRuntime) obligationDone(ctx context.Context, gateway, id string, bindings []ingress.Binding, m string) (ingress.Done, error) {
+func (r *receivingRuntime) obligationDone(ctx context.Context, gateway, id string, bindings []ingress.Binding, m string, batch *batchMailbox) (ingress.Done, error) {
 	retired, err := tenancy.Retired(ctx, r.tenancy, gateway, id, m)
 	if err != nil || retired {
 		return ingress.Retired, err
@@ -317,11 +370,19 @@ func (r *receivingRuntime) obligationDone(ctx context.Context, gateway, id strin
 	if err != nil || !found || a.Owner != owner {
 		return ingress.NotDone, err
 	}
-	store, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), owner, a.Limits, a.Source)
+	dir := filepath.Join(a.Dir(r.stateDir), "mailbox")
+	var store *mailbox.Store
+	if batch != nil {
+		store, err = batch.open(dir, owner, a.Limits, a.Source)
+	} else {
+		store, err = mailbox.OpenExisting(dir, owner, a.Limits, a.Source)
+		if err == nil {
+			defer store.Close()
+		}
+	}
 	if err != nil {
 		return ingress.NotDone, err
 	}
-	defer store.Close()
 	has, err := store.HasReceipt(ctx, gateway, id)
 	if err != nil || !has {
 		return ingress.NotDone, err
@@ -333,12 +394,20 @@ func (r *receivingRuntime) obligationDone(ctx context.Context, gateway, id strin
 // own write committed, and ends the delivery when all are done. It stops at the first
 // open one.
 func (r *receivingRuntime) complete(ctx context.Context, gateway, id string, bindings []ingress.Binding) error {
+	return r.completeWithBatch(ctx, gateway, id, bindings, "", nil)
+}
+
+func (r *receivingRuntime) completeWithBatch(ctx context.Context, gateway, id string, bindings []ingress.Binding, batchMailboxID string, batch *batchMailbox) error {
 	done := map[string]ingress.Done{}
 	for _, b := range bindings {
 		if _, seen := done[b.Mailbox]; seen {
 			continue
 		}
-		state, err := r.obligationDone(ctx, gateway, id, bindings, b.Mailbox)
+		var reusable *batchMailbox
+		if batch != nil && b.Mailbox == batchMailboxID {
+			reusable = batch
+		}
+		state, err := r.obligationDone(ctx, gateway, id, bindings, b.Mailbox, reusable)
 		if err != nil || state == ingress.NotDone {
 			return err
 		}

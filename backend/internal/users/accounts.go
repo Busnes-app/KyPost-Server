@@ -117,12 +117,26 @@ func readAccounts(ctx context.Context, db accountReader, suffix string, args ...
 }
 
 func (s *Store) accountSnapshot(ctx context.Context, action func([]User) error) error {
+	return s.accountSnapshotByIDs(ctx, nil, false, action)
+}
+
+func (s *Store) accountSnapshotByIDs(ctx context.Context, ids []string, filter bool, action func([]User) error) error {
 	tx, err := s.accounts.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	f, err := readAccounts(ctx, tx, "ORDER BY id")
+	var f usersFile
+	switch {
+	case !filter:
+		f, err = readAccounts(ctx, tx, "ORDER BY id")
+	case len(ids) == 0:
+		f = usersFile{Version: 1, Users: []User{}}
+	case len(ids) == 1:
+		f, err = readAccounts(ctx, tx, "WHERE id = ?", ids[0])
+	default:
+		f, err = readAccounts(ctx, tx, "WHERE id = ANY(?) ORDER BY id", ids)
+	}
 	if err != nil {
 		return err
 	}

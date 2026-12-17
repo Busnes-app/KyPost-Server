@@ -857,11 +857,33 @@ func MailboxOwner(ctx context.Context, mailboxID string) (User, bool) {
 // mutation, including local deactivation. The callback must not call this Store
 // or perform network I/O; directory fences precede this users fence.
 func (s *Store) WithCurrentUsers(ctx context.Context, action func([]User) error) error {
+	return s.withCurrentUsers(ctx, nil, false, action)
+}
+
+// WithCurrentUsersByIDs is WithCurrentUsers scoped to the named account IDs so
+// table-mode hot paths query only those rows instead of scanning all accounts.
+func (s *Store) WithCurrentUsersByIDs(ctx context.Context, ids []string, action func([]User) error) error {
+	dedup := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		dedup = append(dedup, id)
+	}
+	return s.withCurrentUsers(ctx, dedup, true, action)
+}
+
+func (s *Store) withCurrentUsers(ctx context.Context, ids []string, filter bool, action func([]User) error) error {
 	if action == nil {
 		return errors.New("account authority action is required")
 	}
 	if s.accounts != nil {
-		return s.accountSnapshot(ctx, action)
+		return s.accountSnapshotByIDs(ctx, ids, filter, action)
 	}
 	if err := s.lockContext(ctx); err != nil {
 		return err
@@ -890,9 +912,23 @@ func (s *Store) WithCurrentUsers(ctx context.Context, action func([]User) error)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	snapshot := slices.Clone(s.current)
-	for i := range snapshot {
-		snapshot[i] = snapshot[i].clone()
+	var snapshot []User
+	if filter {
+		want := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			want[id] = struct{}{}
+		}
+		snapshot = make([]User, 0, len(ids))
+		for _, u := range s.current {
+			if _, ok := want[u.ID]; ok {
+				snapshot = append(snapshot, u.clone())
+			}
+		}
+	} else {
+		snapshot = slices.Clone(s.current)
+		for i := range snapshot {
+			snapshot[i] = snapshot[i].clone()
+		}
 	}
 	return action(snapshot)
 }

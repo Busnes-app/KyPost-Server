@@ -113,7 +113,44 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 			return nil
 		}
 		defer releaseDir()
-		return s.Accounts.WithCurrentUsers(ctx, func(all []users.User) error {
+		// Resolve the recipient mailbox owner under the shared directory fence
+		// so accounts only loads that single owner instead of scanning all users.
+		var ownerUserID string
+		preViewErr := life.authority().View(ctx, func(r authorityReader) error {
+			addrKey := rcpt
+			x, ok, err := r.Address(rcpt)
+			if err == nil && !ok && PlusBase(rcpt) != rcpt {
+				addrKey = PlusBase(rcpt)
+				x, ok, err = r.Address(addrKey)
+			}
+			if err != nil {
+				result = &textproto.Error{Code: 451, Msg: "address lookup unavailable"}
+				return nil
+			}
+			if !ok || x.State != "active" || x.Mailbox == "" {
+				result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
+				return nil
+			}
+			ma, mbx, ok, err := r.Mailbox(x.Mailbox)
+			if err != nil {
+				result = &textproto.Error{Code: 451, Msg: "mailbox lookup unavailable"}
+				return nil
+			}
+			if !ok || ma.Owner.Issuer != current.Issuer || mbx.State != "active" || ma.UserID() == "" {
+				result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
+				return nil
+			}
+			ownerUserID = ma.UserID()
+			return nil
+		})
+		if preViewErr != nil {
+			result = &textproto.Error{Code: 451, Msg: "authority store unavailable"}
+			return nil
+		}
+		if result != nil {
+			return nil
+		}
+		return s.Accounts.WithCurrentUsersByIDs(ctx, []string{ownerUserID}, func(all []users.User) error {
 			var ra NativeAssignment
 			var rx NativeAddress
 			var ru users.User

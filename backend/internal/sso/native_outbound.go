@@ -152,7 +152,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 			return err
 		}
 		defer release()
-		return s.Accounts.WithCurrentUsers(ctx, func(all []users.User) error {
+		return s.Accounts.WithCurrentUsersByIDs(ctx, []string{userID}, func(all []users.User) error {
 			for _, u := range all {
 				if u.ID != userID {
 					continue

@@ -70,7 +70,25 @@ func (s *LifecycleStore) withNativeMailAccess(ctx context.Context, lock func(con
 }
 
 func (s *LifecycleStore) withNativeMailAccessHeld(ctx context.Context, stateRoot, issuer string, accounts *users.Store, mailboxIDs []string, action func(context.Context, map[string]NativeAssignment) error) error {
-	return accounts.WithCurrentUsers(ctx, func(current []users.User) error {
+	// Resolve mailbox owner IDs under the already-held directory fence so
+	// accounts only loads those exact owners instead of scanning all accounts.
+	ownerIDs := make([]string, 0, len(mailboxIDs))
+	if err := s.authority().View(ctx, func(r authorityReader) error {
+		for _, id := range mailboxIDs {
+			m, _, ok, err := r.Mailbox(id)
+			if err != nil {
+				return err
+			}
+			if !ok || m.UserID() == "" {
+				return ErrNativeProvisioning
+			}
+			ownerIDs = append(ownerIDs, m.UserID())
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return accounts.WithCurrentUsersByIDs(ctx, ownerIDs, func(current []users.User) error {
 		byID := make(map[string]users.User, len(current))
 		for _, u := range current {
 			byID[u.ID] = u
