@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -213,9 +214,9 @@ func TestReceivingDNSBLForward(t *testing.T) {
 	}
 }
 
-// One transaction is looked up once, however many RCPTs it has: a slow, failing resolver
-// costs one lookup per list, the other binds and accept reuse the verdict, and the whole
-// transaction stays well inside its budget. A new transaction looks up again.
+// The RCPTs of one transaction are looked up once, however many there are: a slow, failing
+// resolver costs one lookup per list for all 100 binds, and accept looks up afresh once, so
+// the transaction stays well inside its budget. A new transaction looks up again.
 func TestReceivingDNSBLOncePerTransaction(t *testing.T) {
 	f := multiReceivingFixture(t)
 	key, _ := f.key(t, "a", "mx-a")
@@ -248,10 +249,10 @@ func TestReceivingDNSBLOncePerTransaction(t *testing.T) {
 	if err := runReceivingCommand([]string{"accept", "tx-many", tlsSender, "192.0.2.9", "mx.outside.test"}, bytes.NewReader(tlsMessage)); err != nil {
 		t.Fatal(err)
 	}
-	if len(*queries) != 2 || time.Since(start) > 10*time.Second {
-		t.Fatalf("100 RCPTs and accept made %d queries in %v, want 2", len(*queries), time.Since(start))
+	if len(*queries) != 4 || time.Since(start) > 10*time.Second {
+		t.Fatalf("100 RCPTs and accept made %d queries in %v, want 2 for the binds and 2 for accept", len(*queries), time.Since(start))
 	}
-	if err := runReceivingCommand([]string{"bind", "tx-next", tlsSender, "one@example.test", "192.0.2.9"}, nil); err != nil || len(*queries) != 4 {
+	if err := runReceivingCommand([]string{"bind", "tx-next", tlsSender, "one@example.test", "192.0.2.9"}, nil); err != nil || len(*queries) != 6 {
 		t.Fatalf("a new transaction reused the verdict: %d queries, %v", len(*queries), err)
 	}
 	// The stored verdict holds list names only, never the peer or the transaction ID.
@@ -260,6 +261,122 @@ func TestReceivingDNSBLOncePerTransaction(t *testing.T) {
 		if raw, err := os.ReadFile(filepath.Join(config.StateDir(), "dnsbl", e.Name())); err == nil && (strings.Contains(string(raw), "192.0.2.9") || strings.Contains(e.Name(), "tx-")) {
 			t.Fatalf("verdict %s holds %q", e.Name(), raw)
 		}
+	}
+}
+
+// Accept looks up afresh: a sender listed on both lists after RCPT is refused at accept, and
+// a single hit that has cleared by DATA no longer reaches the cell. With every slot busy,
+// accept falls back to the transaction's stored verdict.
+func TestReceivingDNSBLFreshAccept(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	answers := map[string]string{"brbl": "clear", "spamcop": "clear"}
+	fakeDNSBL(t, answers)
+	ctx := context.Background()
+	if hits := receivingDNSBLVerdict(ctx, "tx-change", "192.0.2.7", false); hits != nil {
+		t.Fatal(hits)
+	}
+	answers["brbl"], answers["spamcop"] = "listed", "listed"
+	if hits := receivingDNSBLVerdict(ctx, "tx-change", "192.0.2.7", false); hits != nil {
+		t.Fatalf("a later RCPT did not reuse the verdict: %v", hits)
+	}
+	if hits := receivingDNSBLVerdict(ctx, "tx-change", "192.0.2.7", true); len(hits) != 2 {
+		t.Fatalf("accept did not see the new listing: %v", hits)
+	}
+	answers["spamcop"] = "clear"
+	if hits := receivingDNSBLVerdict(ctx, "tx-clears", "192.0.2.8", false); !slices.Equal(hits, []string{"brbl"}) {
+		t.Fatal(hits)
+	}
+	answers["brbl"] = "clear"
+	if hits := receivingDNSBLVerdict(ctx, "tx-clears", "192.0.2.8", true); hits != nil {
+		t.Fatalf("accept kept a cleared hit: %v", hits)
+	}
+	answers["brbl"] = "listed"
+	if hits := receivingDNSBLVerdict(ctx, "tx-busy", "192.0.2.9", false); !slices.Equal(hits, []string{"brbl"}) {
+		t.Fatal(hits)
+	}
+	dir := filepath.Join(config.StateDir(), "dnsbl")
+	var releases []func()
+	for range receivingDNSBLSlots {
+		release, ok := takeReceivingDNSBLSlot(dir)
+		if !ok {
+			t.Fatal("a free slot was refused")
+		}
+		releases = append(releases, release)
+	}
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
+	answers["brbl"] = "clear"
+	if hits := receivingDNSBLVerdict(ctx, "tx-busy", "192.0.2.9", true); !slices.Equal(hits, []string{"brbl"}) {
+		t.Fatalf("a busy accept did not fall back to the stored verdict: %v", hits)
+	}
+}
+
+// The store stays fixed-size under public transaction churn: 5,000 transactions leave at
+// most receivingDNSBLBuckets verdict files (plus slots), each found again while fresh. Expired
+// entries are lookups again, and the sweep deletes them and any stray file.
+func TestReceivingDNSBLStoreBounded(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	queries := fakeDNSBL(t, map[string]string{"brbl": "listed", "spamcop": "clear"})
+	now := time.Unix(1_800_000_000, 0)
+	previousNow := receivingDNSBLNow
+	receivingDNSBLNow = func() time.Time { return now }
+	t.Cleanup(func() { receivingDNSBLNow = previousNow })
+	ctx := context.Background()
+	start := time.Now()
+	for i := range 5000 {
+		if hits := receivingDNSBLVerdict(ctx, fmt.Sprintf("tx-%d", i), "192.0.2.7", false); !slices.Equal(hits, []string{"brbl"}) {
+			t.Fatal(i, hits)
+		}
+	}
+	dir := filepath.Join(config.StateDir(), "dnsbl")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var size int64
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		size += info.Size()
+	}
+	if len(entries) > receivingDNSBLBuckets+receivingDNSBLSlots || size > receivingDNSBLBuckets*100 {
+		t.Fatalf("churn left %d files, %d bytes", len(entries), size)
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("5,000 transactions took %v", elapsed)
+	}
+	before := len(*queries)
+	if hits := receivingDNSBLVerdict(ctx, "tx-4999", "192.0.2.7", false); !slices.Equal(hits, []string{"brbl"}) || len(*queries) != before {
+		t.Fatalf("a fresh stored verdict was not reused: %v, %d new queries", hits, len(*queries)-before)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "stray"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(receivingDNSBLVerdictAge)
+	if hits := receivingDNSBLVerdict(ctx, "tx-4998", "192.0.2.7", false); !slices.Equal(hits, []string{"brbl"}) || len(*queries) != before+2 {
+		t.Fatalf("an expired verdict was reused: %d new queries", len(*queries)-before)
+	}
+	if err := runReceivingDNSBLSweep(); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = os.ReadDir(dir)
+	var kept []string
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "slot-") {
+			kept = append(kept, e.Name())
+		}
+	}
+	if len(kept) != 1 {
+		t.Fatalf("the sweep kept %v, want only tx-4998's fresh bucket", kept)
+	}
+	t.Setenv("STATE_DIR", t.TempDir())
+	if err := runReceivingDNSBLSweep(); err != nil {
+		t.Fatal("sweeping a host with no store:", err)
 	}
 }
 
@@ -279,11 +396,11 @@ func TestReceivingDNSBLSlotsCapConcurrency(t *testing.T) {
 		}
 		releases = append(releases, release)
 	}
-	if hits := receivingDNSBLVerdict(context.Background(), "tx-busy", "192.0.2.7"); hits != nil || len(*queries) != 0 {
+	if hits := receivingDNSBLVerdict(context.Background(), "tx-busy", "192.0.2.7", true); hits != nil || len(*queries) != 0 {
 		t.Fatalf("busy slots still looked up: %v %v", hits, *queries)
 	}
 	releases[0]()
-	if hits := receivingDNSBLVerdict(context.Background(), "tx-free", "192.0.2.7"); len(hits) != 2 {
+	if hits := receivingDNSBLVerdict(context.Background(), "tx-free", "192.0.2.7", false); len(hits) != 2 {
 		t.Fatalf("a freed slot did not look up: %v", hits)
 	}
 	for _, release := range releases[1:] {
@@ -547,4 +664,47 @@ func TestReceivingEventLogWriteErrors(t *testing.T) {
 	}
 	t.Setenv(receivingEventLogEnv, filepath.Join(dir, "missing", "events"))
 	logReceivingDNSBL("brbl", "error") // must not panic or block
+}
+
+// The host collector counts the helper's own blocklist lines by list and result, and counts
+// a forged or unknown one as a bad line, never as a label.
+func TestReceivingDNSBLLinesInCollector(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "events")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(receivingEventLogEnv, logPath)
+	fakeDNSBL(t, map[string]string{"brbl": "listed", "spamcop": "error"})
+	receivingDNSBLHits(context.Background(), "192.0.2.7")
+	t.Setenv(receivingDNSBLResolverEnv, "off")
+	receivingDNSBLHits(context.Background(), "192.0.2.7")
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := `{"message":"mx dnsbl lookup","actor":"mx-helper","action":"lookup","target":"192.0.2.7","result":"listed"}` + "\n"
+	collector, err := filepath.Abs("../../../scripts/mx-proxy-metrics.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", collector)
+	cmd.Stdin = strings.NewReader(string(raw) + forged)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`kypost_mx_dnsbl_lookups{list="brbl",result="listed"} 1`,
+		`kypost_mx_dnsbl_lookups{list="spamcop",result="error"} 1`,
+		`kypost_mx_dnsbl_lookups{list="resolver",result="off"} 1`,
+		`kypost_mx_dnsbl_lookups{list="slots",result="busy"} 0`,
+		"kypost_mx_proxy_bad_lines 1",
+	} {
+		if !strings.Contains(string(out), want+"\n") {
+			t.Errorf("metrics lack %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(string(out), "192.0.2.7") {
+		t.Fatal("a peer reached the metrics")
+	}
 }

@@ -110,6 +110,8 @@ while :; do
         ticks=$((ticks + 1))
         [ "$ticks" -ge 60 ] || continue
         ticks=0
+        # Expired DNS blocklist verdicts (a fixed-size store; never fails the MX).
+        kypost-server receiving dnsbl-sweep 9<&- || true
         receiver_config_tmp=$(mktemp "$CONFIG_DIR/receiving-config.XXXXXX")
         if render && ! cmp -s "$receiver_config_tmp" "$CONFIG_DIR/receiving.conf"; then
             mv "$receiver_config_tmp" "$CONFIG_DIR/receiving.conf"

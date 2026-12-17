@@ -555,16 +555,23 @@ the MX helper, not Maddy, checks whether an IPv4 peer is on Barracuda BRBL
 (`b.barracudacentral.org`) or SpamCop SCBL (`bl.spamcop.net`).
 - **Resolver.** It asks only `KYPOST_DNSBL_RESOLVER`: a literal loopback IP and port of the
   host's own Unbound, whose public address is registered with Barracuda. It asks only for A
-  records, and only a `127.0.0.2` answer counts. `off` (the default, and the bridge-network
+  records, and only a `127.0.0.2` answer counts. `docker-compose.mx-host.yml` sets
+  `127.0.0.1:53`, which host networking reaches. `off` (the default, and the bridge-network
   `docker-compose.mx.yml` value) checks nothing. At start, `start-receiving.sh` runs
   `receiving dnsbl-check`:
   - a malformed or non-loopback setting refuses the start;
   - an off resolver, a list that does not list its RFC 5782 test entry through it, or an
     unwritable event log only warns, because the lists must never stop mail.
-- **Once per transaction.** The first `bind` looks up both lists in parallel, 2 seconds each.
-  The other RCPTs and `accept` reuse the verdict, kept for 5 minutes in `STATE_DIR/dnsbl` (a
-  hash of transaction and peer, holding only list names). At most 16 lookups run on the host
-  at once; with every slot busy, a transaction counts as not listed.
+- **Once per transaction at RCPT, fresh at accept.** The first `bind` looks up both lists in
+  parallel, 2 seconds each, and the transaction's other RCPTs reuse that verdict. `accept`
+  always looks up again, so a listing that appears after RCPT still counts. It falls back to
+  the stored verdict only if every lookup slot is busy.
+- **Bounded store.** Verdicts live in `STATE_DIR/dnsbl`: a fixed 1,024 bucket files keyed by a
+  hash of transaction and peer, holding only list names. Each entry expires after 5 minutes,
+  and the launcher's `receiving dnsbl-sweep` deletes expired buckets every 5 minutes.
+  Transaction churn cannot grow the store past about 100 KiB.
+- **Concurrency.** At most 16 lookups run on the host at once. With every slot busy, a
+  transaction with no stored verdict counts as not listed.
 - **Both lists.** Exit 16, which the hosted profile maps to
   `554 5.7.0 Listed by Barracuda BRBL; Listed by SpamCop SCBL`. This happens at RCPT, before
   DATA, or at `accept` (after DATA) if the lists changed in between. No replica is asked. The
@@ -660,6 +667,8 @@ hosted build on the replicas; public release images refuse multi mode:
   container's own journal (`journalctl CONTAINER_NAME=... -o cat`) to
   `scripts/mx-proxy-metrics.py --ceiling <profile sessions>`. It prints window totals as
   node_exporter textfile gauges: `kypost_mx_proxy_sessions`, `kypost_mx_proxy_refusals`,
+  `kypost_mx_dnsbl_lookups` (the helper's blocklist listings, failed lookups, off or
+  misconfigured resolver and busy slots),
   `kypost_mx_proxy_sessions_in_use` (at the window's last line), and `kypost_mx_proxy_bad_lines`
   (proxy-shaped lines that were malformed and skipped). The counts are best-effort: any
   process in the container could write a line of the same shape.

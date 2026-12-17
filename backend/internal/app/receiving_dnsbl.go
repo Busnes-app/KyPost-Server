@@ -152,12 +152,13 @@ func receivingDNSBLHits(ctx context.Context, ip string) []string {
 	return hits
 }
 
-// receivingDNSBLVerdict looks a transaction's peer up once. The first bind stores the
-// verdict under STATE_DIR (tmpfs on an MX, keyed by a hash of the transaction ID and peer,
-// holding only list names); later RCPTs and accept reuse it until it is
-// receivingDNSBLVerdictAge old. Lookups take one of receivingDNSBLSlots host-wide slots.
-// Any failure to use the store only costs a repeat lookup.
-func receivingDNSBLVerdict(ctx context.Context, txID, ip string) []string {
+// receivingDNSBLVerdict returns a transaction's blocklist hits. A bind (fresh false) reuses
+// the transaction's stored verdict, so its RCPTs cost one lookup; accept (fresh true) always
+// looks up again, so a listing that appears after RCPT still counts, and falls back to the
+// stored verdict only when every lookup slot is busy. At most receivingDNSBLSlots lookups run
+// on the host at once; a lookup with no slot and no stored verdict counts as not listed. Any
+// failure to use the store only costs a repeat lookup.
+func receivingDNSBLVerdict(ctx context.Context, txID, ip string, fresh bool) []string {
 	if addr, err := netip.ParseAddr(ip); err != nil || !addr.Unmap().Is4() {
 		return nil
 	}
@@ -166,13 +167,10 @@ func receivingDNSBLVerdict(ctx context.Context, txID, ip string) []string {
 	}
 	dir := filepath.Join(config.StateDir(), "dnsbl")
 	sum := sha256.Sum256([]byte(txID + "\x00" + ip))
-	path := filepath.Join(dir, hex.EncodeToString(sum[:]))
-	if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) < receivingDNSBLVerdictAge {
-		if raw, err := os.ReadFile(path); err == nil {
-			if hits, ok := parseReceivingDNSBLVerdict(string(raw)); ok {
-				return hits
-			}
-		}
+	key := hex.EncodeToString(sum[:])
+	stored, found := readReceivingDNSBLVerdict(dir, key)
+	if found && !fresh {
+		return stored
 	}
 	if os.MkdirAll(dir, 0o700) != nil {
 		return receivingDNSBLHits(ctx, ip)
@@ -180,23 +178,56 @@ func receivingDNSBLVerdict(ctx context.Context, txID, ip string) []string {
 	release, ok := takeReceivingDNSBLSlot(dir)
 	if !ok {
 		logReceivingDNSBL("slots", "busy")
-		return nil
+		return stored
 	}
 	hits := receivingDNSBLHits(ctx, ip)
 	release()
-	verdict := strings.Join(hits, ",")
-	if tmp, err := os.CreateTemp(dir, "tmp-"); err == nil {
-		_, werr := tmp.WriteString(verdict)
-		if cerr := tmp.Close(); werr != nil || cerr != nil || os.Rename(tmp.Name(), path) != nil {
-			_ = os.Remove(tmp.Name())
-		}
-	}
-	sweepReceivingDNSBLVerdicts(dir)
+	writeReceivingDNSBLVerdict(dir, key, hits)
 	return hits
 }
 
+// The verdict store is fixed-size: receivingDNSBLBuckets files named b-NNNN, each holding the
+// latest "<key> <unix-seconds> <lists>" line that hashed to it, so public transaction churn
+// can never grow it, whatever the rate. A collision or a torn read only misses (one more
+// lookup). Entries expire after receivingDNSBLVerdictAge, and the launcher's 5-minute
+// `receiving dnsbl-sweep` deletes expired ones. Bound: 1024 files of under 100 bytes, plus the
+// slot files. Keys are hashes and values list names: no peer or transaction ID is stored.
+const receivingDNSBLBuckets = 1024 // 16 times the largest profile's 64 sessions
+
+// receivingDNSBLNow is the store's clock (a test hook).
+var receivingDNSBLNow = time.Now
+
+func receivingDNSBLBucket(dir, key string) string {
+	n, _ := strconv.ParseUint(key[:8], 16, 32)
+	return filepath.Join(dir, fmt.Sprintf("b-%04d", n%receivingDNSBLBuckets))
+}
+
+func readReceivingDNSBLVerdict(dir, key string) ([]string, bool) {
+	raw, err := os.ReadFile(receivingDNSBLBucket(dir, key))
+	if err != nil || len(raw) > 256 {
+		return nil, false
+	}
+	fields := strings.Split(strings.TrimSuffix(string(raw), "\n"), " ")
+	if len(fields) != 3 || fields[0] != key {
+		return nil, false
+	}
+	at, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || receivingDNSBLNow().Sub(time.Unix(at, 0)) >= receivingDNSBLVerdictAge {
+		return nil, false
+	}
+	return parseReceivingDNSBLVerdict(fields[2])
+}
+
+func writeReceivingDNSBLVerdict(dir, key string, hits []string) {
+	verdict := strings.Join(hits, ",")
+	if verdict == "" {
+		verdict = "-"
+	}
+	_ = os.WriteFile(receivingDNSBLBucket(dir, key), []byte(key+" "+strconv.FormatInt(receivingDNSBLNow().Unix(), 10)+" "+verdict+"\n"), 0o600)
+}
+
 func parseReceivingDNSBLVerdict(raw string) ([]string, bool) {
-	if raw == "" {
+	if raw == "-" {
 		return nil, true
 	}
 	hits := strings.Split(raw, ",")
@@ -218,20 +249,36 @@ func takeReceivingDNSBLSlot(dir string) (release func(), ok bool) {
 	return nil, false
 }
 
-// sweepReceivingDNSBLVerdicts removes expired verdicts and abandoned temporary files.
-func sweepReceivingDNSBLVerdicts(dir string) {
+// runReceivingDNSBLSweep deletes expired verdict buckets and anything else that is not a
+// bucket or slot file. The MX launcher runs it every 5 minutes; it touches at most
+// receivingDNSBLBuckets files and never fails the launcher.
+func runReceivingDNSBLSweep() error {
+	dir := filepath.Join(config.StateDir(), "dnsbl")
 	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return
+		return err
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "slot-") {
+		name := e.Name()
+		if strings.HasPrefix(name, "slot-") {
 			continue
 		}
-		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) >= receivingDNSBLVerdictAge {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+		path := filepath.Join(dir, name)
+		if strings.HasPrefix(name, "b-") && len(name) == 6 {
+			if raw, err := os.ReadFile(path); err == nil {
+				if fields := strings.Fields(string(raw)); len(fields) == 3 {
+					if _, ok := readReceivingDNSBLVerdict(dir, fields[0]); ok && receivingDNSBLBucket(dir, fields[0]) == path {
+						continue
+					}
+				}
+			}
 		}
+		_ = os.Remove(path)
 	}
+	return nil
 }
 
 // runReceivingDNSBLCheck is the MX launcher's startup check. A malformed resolver setting
