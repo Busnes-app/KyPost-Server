@@ -72,6 +72,11 @@ const maxDomainRelayFile = 1 << 20
 
 // domainRelayFile is the sealed JSON. Version 2 holds a domain set; version 1
 // (a single "domain") is read only by migration and backup validation.
+// Version 3 is version 2 with SignRelay, and only a signing relay uses it:
+// binaries before relay signing accept versions 1 and 2 only, so after a
+// rollback they refuse the profile and hold mail instead of relaying it
+// unsigned. A version-2 file never has SignRelay and a version-3 file always
+// does.
 type domainRelayFile struct {
 	Mode           string    `json:"mode,omitempty"`
 	Version        int       `json:"version"`
@@ -86,7 +91,7 @@ type domainRelayFile struct {
 	Port           int       `json:"port"`
 	Username       string    `json:"smtpUsername"`
 	Password       string    `json:"smtpPassword"`
-	SignRelay      bool      `json:"signRelay,omitempty"` // absent before relay signing existed
+	SignRelay      bool      `json:"signRelay,omitempty"` // version 3 only
 	DKIM           []DKIMKey `json:"dkim,omitempty"`      // absent before DKIM signing existed
 }
 
@@ -313,7 +318,7 @@ func DecodeDomainRelay(raw, key []byte) (DomainRelay, int, error) {
 	switch {
 	case f.Version == 1 && f.Domains == nil && f.RetiredDomains == nil && f.DKIM == nil && !f.SignRelay:
 		c.Domains = []string{f.Domain}
-	case f.Version == 2 && f.Domain == "":
+	case (f.Version == 2 && !f.SignRelay || f.Version == 3 && f.SignRelay) && f.Domain == "":
 	default:
 		return DomainRelay{}, 0, ErrDomainRelay
 	}
@@ -323,12 +328,17 @@ func DecodeDomainRelay(raw, key []byte) (DomainRelay, int, error) {
 	return c, f.Version, nil
 }
 
-// SealDomainRelay encrypts c as version 2 with an existing key.
+// SealDomainRelay encrypts c with an existing key: version 3 for a signing
+// relay, version 2 otherwise.
 func SealDomainRelay(c DomainRelay, key []byte) ([]byte, error) {
 	if c.Validate() != nil {
 		return nil, ErrDomainRelay
 	}
-	plain, err := json.Marshal(domainRelayFile{Mode: c.Mode, Version: 2, Generation: c.Generation, Domains: c.Domains, RetiredDomains: append([]string{}, c.RetiredDomains...), Issuer: c.Issuer, Host: c.Host, SourceIP: c.SourceIP, FeedbackDomain: c.FeedbackDomain, Port: c.Port, Username: c.Username, Password: c.Password, SignRelay: c.SignRelay, DKIM: c.DKIM})
+	version := 2
+	if c.SignRelay {
+		version = 3
+	}
+	plain, err := json.Marshal(domainRelayFile{Mode: c.Mode, Version: version, Generation: c.Generation, Domains: c.Domains, RetiredDomains: append([]string{}, c.RetiredDomains...), Issuer: c.Issuer, Host: c.Host, SourceIP: c.SourceIP, FeedbackDomain: c.FeedbackDomain, Port: c.Port, Username: c.Username, Password: c.Password, SignRelay: c.SignRelay, DKIM: c.DKIM})
 	if err != nil {
 		return nil, err
 	}
@@ -365,13 +375,13 @@ func readDomainRelayDocument(doc *vol.Document, keyPath string) (DomainRelay, in
 
 func currentDomainRelayDocument(doc *vol.Document, keyPath string) (DomainRelay, bool, error) {
 	c, version, err := readDomainRelayDocument(doc, keyPath)
-	if version != 0 && version != 2 {
+	if version == 1 {
 		return DomainRelay{}, false, ErrDomainRelay
 	}
 	return c, version != 0, err
 }
 
-// ReadDomainRelay is the runtime reader: version 2 only. A version-1 file
+// ReadDomainRelay is the runtime reader: versions 2 and 3. A version-1 file
 // means migrate-native has not run, and is refused like any invalid profile.
 func ReadDomainRelay(path, keyPath string) (DomainRelay, bool, error) {
 	c, version, err := ReadDomainRelayAnyVersion(path, keyPath)
@@ -390,10 +400,12 @@ func SaveDomainRelay(ctx context.Context, path, keyPath string, c DomainRelay) (
 }
 
 // SetDomainRelayDomains changes only the saved relay's domain set and keeps its
-// Generation, so queued jobs on retained domains stay valid. Callers hold the
-// domain fence and have refused removing a domain that queued jobs still use.
-func SetDomainRelayDomains(ctx context.Context, path, keyPath string, domains []string) (DomainRelay, error) {
-	return saveDomainRelay(ctx, path, keyPath, DomainRelay{Domains: domains}, false)
+// Generation, so queued jobs on retained domains stay valid. With sign, a
+// relay profile also turns signing on (a hosted cell's older profile); it is
+// never turned off here. Callers hold the domain fence and have refused
+// removing a domain that queued jobs still use.
+func SetDomainRelayDomains(ctx context.Context, path, keyPath string, domains []string, sign bool) (DomainRelay, error) {
+	return saveDomainRelay(ctx, path, keyPath, DomainRelay{Domains: domains, SignRelay: sign}, false)
 }
 
 // ReconcileDKIMKeys gives a saved signing profile a key for every sending
@@ -452,7 +464,9 @@ func saveDomainRelay(ctx context.Context, path, keyPath string, c DomainRelay, t
 					return DomainRelay{}, ErrDomainRelay
 				}
 			} else {
+				sign := c.SignRelay && prior.Mode != "direct"
 				c = prior
+				c.SignRelay = c.SignRelay || sign
 			}
 			c.Domains, c.RetiredDomains = domains, nil
 			for _, domain := range slices.Concat(prior.Domains, prior.RetiredDomains) {

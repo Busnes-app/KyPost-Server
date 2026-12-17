@@ -20,7 +20,7 @@ func TestDomainRelayDirectProtectedRoundTrip(t *testing.T) {
 	if err != nil || !exists || !saved.Equal(profile) {
 		t.Fatal("direct profile lost", err)
 	}
-	domains, err := SetDomainRelayDomains(context.Background(), path, keyPath, []string{"example.test", "second.test"})
+	domains, err := SetDomainRelayDomains(context.Background(), path, keyPath, []string{"example.test", "second.test"}, false)
 	if err != nil || domains.Mode != "direct" || domains.Generation != saved.Generation {
 		t.Fatal("domain edit changed transport", err)
 	}

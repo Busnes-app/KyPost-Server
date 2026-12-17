@@ -69,9 +69,12 @@ direct profile saved before signing existed, keeping its generation. Keys
 rotate only when an administrator rotates them (below).
 
 Every direct message gets a customer `DKIM-Signature` (`a=rsa-sha256`,
-`c=relaxed/relaxed`, `d=` the From domain, no `l=`) over From (oversigned), To,
-Cc, Subject, Date, Message-ID, Reply-To, In-Reply-To, References, MIME-Version,
-Content-Type, Content-Transfer-Encoding and the server-stamped X-KyPost-Delivery-ID when present; never Bcc. The signature
+`c=relaxed/relaxed`, `d=` the From domain, no `l=`) over From, Sender,
+Reply-To, To, Cc, Subject, Date, Message-ID, In-Reply-To, References,
+MIME-Version, Content-Type, Content-Transfer-Encoding and the server-stamped
+X-KyPost-Delivery-ID and Feedback-ID; never Bcc. Each is oversigned (listed in
+`h=` once more than it occurs), so adding, replacing or duplicating any of them
+after signing, even one the message lacked, fails verification. The signature
 is prepended at each attempt; the stored outbox bytes are not changed. A missing
 or unusable key is a definite 451 before any DNS lookup or connection, so direct
 mail is never sent unsigned. Relay profiles are signed only with relay signing
@@ -88,8 +91,16 @@ holds no customer key (the hosted cell's `out1` Postfix relay) send
 DMARC-aligned mail, keeping every domain's private key inside the cell.
 
 - **Hosted cells** (the hosted build or `KYPOST_TENANCY=multi`) always sign: a
-  relay save turns it on (`signDKIM:false` is refused with 400), and the outbox
-  holds remote mail on a saved relay profile without it until it is saved again.
+  relay save, including a domains-only save (same generation and credentials),
+  turns it on (`signDKIM:false` is refused with 400), and the outbox holds
+  remote mail on a saved relay profile without it until it is saved again.
+- **Rollback fails closed.** A signing relay is sealed as `native-relay.json`
+  version 3; binaries before relay signing accept only versions 1 and 2, so a
+  rolled-back cell refuses the profile and sends nothing through the relay
+  (queued mail waits) instead of relaying it unsigned. Rolling forward restores
+  sending. Still close or hold the gateway before a downgrade, and send a
+  signed canary at the current head before reopening it. Ordinary relay and
+  direct profiles stay version 2.
 - **Self-hosted** relay profiles keep the provider's signing unless the
   administrator sends `signDKIM:true`; a later save without it turns signing
   off and keeps the keys. Direct profiles refuse the field.
@@ -100,12 +111,21 @@ DMARC-aligned mail, keeping every domain's private key inside the cell.
   belong to the relay's host; publish the relay's SPF yourself.
 - Mail a cell also stamps for feedback (inter-cell copies) is signed once by
   the customer key in that step; the relay path adds no second signature.
-- The relay hop may add trace and result fields, add a missing Date or
-  Message-ID, refold or re-case header fields and change trailing whitespace;
-  the `relaxed/relaxed` signature survives these. It does not survive a
-  rewritten signed field (a subject tag), a second From, a footer or a MIME
-  re-encoding, so the gateway must not modify messages (Postfix
-  `disable_mime_output_conversion = yes`, no body or header rewriting).
+- The relay hop may add trace and result fields (Received, Return-Path,
+  Authentication-Results, others not listed above), refold or re-case header
+  fields and change trailing whitespace; the `relaxed/relaxed` signature
+  survives these. Adding or changing any listed field (a missing Date or
+  Message-ID, a Sender, a Reply-To, a subject tag), a footer or a MIME
+  re-encoding breaks it, so the gateway must not modify messages (Postfix
+  `disable_mime_output_conversion = yes`, `local_header_rewrite_clients`
+  empty, no body or header rewriting).
+- **Signed is not yet verifiable.** A new key signs at once, before its record
+  is published, and the deliverability check does not cover relay profiles;
+  `dkimSigning` and `sendingEnabled` are not deliverability proof. Before a
+  gateway opens to outside recipients, publish every active selector listed in
+  `dkim`, check each with an outside resolver, and have a receiver outside the
+  cell report `dkim=pass` aligned to the From domain for a canary through the
+  gateway.
 
 `GET /api/admin/mail-relay` lists each domain's DKIM record and recommends
 `v=spf1 a:<host> -all` and `_dmarc.<domain>` `v=DMARC1; p=quarantine; adkim=s;

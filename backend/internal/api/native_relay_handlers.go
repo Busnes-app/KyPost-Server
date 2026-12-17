@@ -177,7 +177,7 @@ func (s *Server) handleNativeMailRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	var c mailmsg.DomainRelay
 	if domainsOnly {
-		c, err = mailmsg.SetDomainRelayDomains(ctx, path, keyPath, domains)
+		c, err = mailmsg.SetDomainRelayDomains(ctx, path, keyPath, domains, signRelay)
 	} else {
 		if body.Port == 0 && body.Mode != "direct" {
 			body.Port = 465

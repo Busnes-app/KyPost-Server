@@ -3,6 +3,7 @@ package mailmsg
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/emersion/go-msgauth/dkim"
 )
 
@@ -113,7 +115,7 @@ func TestRelayProfileSignsEachDomainIncludingCustom(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireDKIMKeys(t, saved, "example.test")
-	custom, err := SetDomainRelayDomains(ctx, path, keyPath, []string{"custom.example", "example.test"})
+	custom, err := SetDomainRelayDomains(ctx, path, keyPath, []string{"custom.example", "example.test"}, false)
 	if err != nil || custom.Generation != saved.Generation || !custom.SignRelay {
 		t.Fatal("custom domain changed generation or signing", err)
 	}
@@ -155,7 +157,10 @@ var relayHops = []struct {
 	{"trace fields prepended", true, func(m string) string {
 		return "Received: from cell (cell [10.0.0.2]) by out1.example.test (Postfix) with ESMTPSA id ABC123\r\n\tfor <visible@example.org>; Wed, 17 Dec 2026 10:00:00 +0000\r\nReturn-Path: <mailbox@example.test>\r\nAuthentication-Results: out1.example.test; none\r\n" + m
 	}},
-	{"missing Date and Message-ID added", true, func(m string) string {
+	// Oversigned: even a field the message lacked may not be added, so the
+	// relay must not add missing headers (Postfix
+	// local_header_rewrite_clients empty).
+	{"missing Date and Message-ID added", false, func(m string) string {
 		return strings.Replace(m, "\r\n\r\n", "\r\nDate: Wed, 17 Dec 2026 10:00:00 +0000\r\nMessage-ID: <added@out1.example.test>\r\n\r\n", 1)
 	}},
 	{"signed field refolded", true, func(m string) string {
@@ -366,5 +371,149 @@ func TestRelayProfileSealAndPresigned(t *testing.T) {
 	}
 	if _, err := directTestProfile().DeliverSignedID("mailbox@example.test", []string{"peer@example.org"}, signed); err == nil {
 		t.Fatal("DeliverSignedID accepted a direct profile")
+	}
+}
+
+// identityMIME carries every oversigned field once, Sender and Reply-To
+// included, so each can be both replaced and duplicated.
+const identityMIME = "From: Mailbox <mailbox@example.test>\r\nSender: mailbox@example.test\r\nReply-To: mailbox@example.test\r\nTo: visible@example.org\r\nCc: copy@example.org\r\nSubject: identity\r\nDate: Wed, 17 Dec 2026 10:00:00 +0000\r\nMessage-ID: <id@example.test>\r\nIn-Reply-To: <p@example.org>\r\nReferences: <p@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nbody\r\n"
+
+// A relay hop that adds, replaces or adds-when-absent any identity or MIME
+// field breaks the customer signature.
+func TestRelayProfileOversignsIdentityHeaders(t *testing.T) {
+	c := signingRelayProfile()
+	c.DKIM = []DKIMKey{testDKIMKey("example.test")}
+	records := profileRecords(c)
+	sign := func(msg string) (head, rest string) {
+		t.Helper()
+		signed, err := c.dkimSign("example.test", []byte(msg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyAll(t, records, signed); err != nil {
+			t.Fatal("does not verify before the hop", err)
+		}
+		_, rest = signatureField(t, string(signed))
+		return string(signed)[:len(signed)-len(rest)], rest
+	}
+	head, rest := sign(identityMIME)
+	bare := "From: mailbox@example.test\r\nTo: visible@example.org\r\n\r\nbody\r\n"
+	bareHead, bareRest := sign(bare)
+	for _, name := range dkimSignedHeaders {
+		value := name + ": attacker@example.net\r\n"
+		breaks := func(how, hopped string) {
+			t.Helper()
+			if _, err := verifyAll(t, records, []byte(hopped)); err == nil {
+				t.Errorf("%s %s: signature still verifies", how, name)
+			}
+		}
+		// Above and below the existing fields: verifiers take the last instance.
+		breaks("prepended", head+value+rest)
+		breaks("added", head+strings.Replace(rest, "\r\n\r\n", "\r\n"+value+"\r\n", 1))
+		if !strings.HasPrefix(name, "X-") && name != "Feedback-ID" {
+			i := strings.Index("\n"+rest, "\n"+name+": ") // whole field name, not Reply-To for To
+			if i < 0 {
+				t.Fatal("fixture lacks", name)
+			}
+			end := i + strings.Index(rest[i:], "\r\n")
+			breaks("replaced", head+rest[:i]+strings.TrimSuffix(value, "\r\n")+rest[end:])
+		}
+		if name != "From" && name != "To" {
+			breaks("added to a message without it", bareHead+strings.Replace(bareRest, "\r\n\r\n", "\r\n"+value+"\r\n", 1))
+		}
+	}
+}
+
+// legacyRelayVersionAccepted is the version check of the readers before
+// relay signing (origin/main 656fb881, DecodeDomainRelay): exactly what a
+// rolled-back binary accepts.
+func legacyRelayVersionAccepted(version int, hasDomain bool) bool {
+	return version == 1 || version == 2 && !hasDomain
+}
+
+// A signing relay is sealed as version 3, which a binary before relay
+// signing refuses (it holds mail rather than relaying it unsigned); an
+// ordinary relay stays version 2, byte-compatible. Mixed version/flag files
+// are refused.
+func TestSigningRelayRefusedByPreSigningReaders(t *testing.T) {
+	key := make([]byte, 32)
+	versionOf := func(c DomainRelay) (map[string]any, int) {
+		t.Helper()
+		raw, err := SealDomainRelay(c, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		envelope, ok := cryptutil.ParseEnvelope(raw)
+		plain, err := cryptutil.Open(envelope, key)
+		var f map[string]any
+		if !ok || err != nil || json.Unmarshal(plain, &f) != nil {
+			t.Fatal("unseal", err)
+		}
+		_, decoded, err := DecodeDomainRelay(raw, key)
+		if err != nil || decoded != int(f["version"].(float64)) {
+			t.Fatal("current reader", err, decoded)
+		}
+		return f, decoded
+	}
+	signing := signingRelayProfile()
+	signing.DKIM = []DKIMKey{testDKIMKey("example.test")}
+	if _, v := versionOf(signing); v != 3 || legacyRelayVersionAccepted(v, false) {
+		t.Fatal("a signing relay is readable by a pre-signing binary", v)
+	}
+	plain := signing
+	plain.SignRelay = false
+	if _, v := versionOf(plain); v != 2 || !legacyRelayVersionAccepted(v, false) {
+		t.Fatal("an ordinary relay changed format", v)
+	}
+	if _, v := versionOf(directTestProfile()); v != 2 {
+		t.Fatal("a direct profile changed format", v)
+	}
+	for name, f := range map[string]map[string]any{"v2 with signRelay": {"version": 2, "signRelay": true}, "v3 without": {"version": 3}} {
+		body, _ := versionOf(signing)
+		delete(body, "signRelay")
+		for k, v := range f {
+			body[k] = v
+		}
+		plainJSON, _ := json.Marshal(body)
+		envelope, err := cryptutil.Seal(plainJSON, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(envelope)
+		if _, _, err := DecodeDomainRelay(raw, key); err == nil {
+			t.Fatal(name, "accepted")
+		}
+	}
+	// The runtime reader accepts version 3 from disk.
+	dir := t.TempDir()
+	path, keyPath := filepath.Join(dir, "native-relay.json"), filepath.Join(dir, "native-relay.key")
+	writeSealedRelay(t, path, keyPath, signing)
+	if got, exists, err := ReadDomainRelay(path, keyPath); err != nil || !exists || !got.SignRelay {
+		t.Fatal("runtime reader refused version 3", err)
+	}
+}
+
+// A hosted domains-only save turns signing on for an older relay profile
+// and keeps its generation and credentials; it never turns signing off and
+// leaves direct profiles alone.
+func TestDomainsOnlySavePromotesRelaySigning(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path, keyPath := filepath.Join(dir, "native-relay.json"), filepath.Join(dir, "native-relay.key")
+	old := signingRelayProfile()
+	old.SignRelay = false
+	writeSealedRelay(t, path, keyPath, old)
+	promoted, err := SetDomainRelayDomains(ctx, path, keyPath, []string{"example.test"}, true)
+	if err != nil || !promoted.SignRelay || promoted.Generation != old.Generation || promoted.Username != old.Username || promoted.Password != old.Password {
+		t.Fatal("promotion", err, promoted.SignRelay)
+	}
+	requireDKIMKeys(t, promoted, "example.test")
+	if kept, err := SetDomainRelayDomains(ctx, path, keyPath, []string{"example.test"}, false); err != nil || !kept.SignRelay {
+		t.Fatal("a domains-only save turned signing off", err)
+	}
+	direct := directTestProfile()
+	writeSealedRelay(t, path, keyPath, direct)
+	if got, err := SetDomainRelayDomains(ctx, path, keyPath, []string{"example.test"}, true); err != nil || got.SignRelay || got.Mode != "direct" {
+		t.Fatal("direct profile given SignRelay", err)
 	}
 }

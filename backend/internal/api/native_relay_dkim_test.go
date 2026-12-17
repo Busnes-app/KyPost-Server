@@ -84,9 +84,21 @@ func TestNativeMailRelaySignDKIM(t *testing.T) {
 		t.Fatal("direct profile accepted signDKIM", w.Code)
 	}
 
+	// Self-hosted can turn it off again; the key is kept for a switch back.
+	if w := put(relay(false)); w.Code != 200 || read().SignRelay || len(read().DKIM) != 1 || strings.Contains(w.Body.String(), `"dkimSigning":true`) {
+		t.Fatal("turning self-hosted signing off", w.Code, w.Body)
+	}
+
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
 	if !config.HostedCell() {
 		t.Fatal("multi mode is not a hosted cell")
+	}
+	// An older unsigned hosted profile is promoted by a domains-only save,
+	// keeping its generation.
+	before := read()
+	check(put(map[string]any{"domains": []string{"example.test"}}), true)
+	if read().Generation != before.Generation {
+		t.Fatal("domains-only promotion changed the generation")
 	}
 	check(put(relay(nil)), true) // hosted: omitted means on
 	if w := put(relay(false)); w.Code != 400 || !read().SignRelay {

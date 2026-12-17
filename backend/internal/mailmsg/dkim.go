@@ -69,8 +69,11 @@ type DNSRecord struct {
 
 var dkimSelector = regexp.MustCompile(`^kypost-[0-9a-f]{8}$`)
 
-// Signed when present (RFC 6376 section 5.4.1). Bcc never reaches the wire.
-var dkimSignedHeaders = []string{"From", "To", "Cc", "Subject", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References", "MIME-Version", "Content-Type", "Content-Transfer-Encoding", "X-KyPost-Delivery-ID", "Feedback-ID"}
+// Signed (RFC 6376 section 5.4.1) and oversigned: each is listed in h= once
+// more than it occurs, so a relay hop that adds or replaces any of them, even
+// one the message lacked, breaks the signature (section 8.15). Bcc never
+// reaches the wire.
+var dkimSignedHeaders = []string{"From", "Sender", "Reply-To", "To", "Cc", "Subject", "Date", "Message-ID", "In-Reply-To", "References", "MIME-Version", "Content-Type", "Content-Transfer-Encoding", "X-KyPost-Delivery-ID", "Feedback-ID"}
 
 // at is the stored form of a time: UTC, whole seconds, so re-sealing is stable.
 func at(t time.Time) time.Time { return t.UTC().Truncate(time.Second) }
@@ -254,13 +257,9 @@ func signDKIM(domain, selector string, key crypto.Signer, msg []byte) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	keys := []string{"From"} // one more From than present: oversigned
+	var keys []string
 	for _, name := range dkimSignedHeaders {
-		values := header.Values(name)
-		if len(values) != 0 && (name == "X-KyPost-Delivery-ID" || name == "Feedback-ID") {
-			keys = append(keys, name) // inserting a duplicate must invalidate the signature
-		}
-		for range values {
+		for range len(header.Values(name)) + 1 {
 			keys = append(keys, name)
 		}
 	}
