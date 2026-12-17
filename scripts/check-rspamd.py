@@ -67,11 +67,13 @@ try:
     sockets = run(["docker", "exec", name, "cat", "/proc/net/tcp", "/proc/net/tcp6"]).decode()
     listeners = [line.split()[1] for line in sockets.splitlines() if len(line.split()) > 3 and line.split()[3] == "0A"]
     assert listeners == ["0100007F:2C45"], listeners  # 11333, loopback only
-    def scan(body, cloudflare=False):
+    def scan(body, cloudflare=False, settings=None):
         payload = ("Date: " + formatdate(usegmt=True) + "\r\nMessage-ID: <local-qualification@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nFrom: sender@example.test\r\nTo: one@example.test\r\nSubject: local qualification\r\n\r\n" + body + "\r\n").encode()
         command = ["docker", "exec", "-i", name, "rspamc", "-j", "-h", "127.0.0.1:11333"]
         if cloudflare:
             command += ["--header", 'Settings={"groups_disabled":["spf","dmarc","arc"]}']
+        if settings:
+            command += ["--header", "Settings=" + settings]
         return json.loads(run(command, payload))
     clean = scan("Controlled ordinary message")
     spam = scan("XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X")
@@ -82,8 +84,15 @@ try:
     assert hosted["action"] == "no action" and not hosted["is_skipped"], hosted
     assert hosted_spam["action"] == "reject", hosted_spam
     assert not any(symbol.startswith(("R_SPF_", "DMARC_", "ARC_")) for symbol in hosted.get("symbols", {})), hosted
+    # Hosted MX blocklist hits: each fixed symbol at its weight, added to the plain score,
+    # never to a message the MX did not mark; both lists never reach the cell.
+    for symbol, weight in (("KRT_RBL_BRBL", 3.0), ("KRT_RBL_SPAMCOP", 2.0)):
+        hit = scan("Controlled ordinary message", settings=json.dumps({"symbols": [symbol]}))
+        assert hit["symbols"].get(symbol, {}).get("score") == weight and not hit["is_skipped"], hit
+        assert abs(hit["score"] - clean["score"] - weight) < 0.01 and hit["action"] != "reject", (hit, clean)
+    assert not any(s.startswith("KRT_RBL_") for s in clean["symbols"]), clean
     logs = run(["docker", "logs", name]).decode()
     assert "sender@example.test" not in logs and "local qualification" not in logs
-    print("PASS: pinned nonroot sidecar, private scan-only socket, no remote services/maps, direct/Cloudflare clean/GTUBE, disabled peer authentication, private logging")
+    print("PASS: pinned nonroot sidecar, private scan-only socket, no remote services/maps, direct/Cloudflare clean/GTUBE, MX blocklist symbols, disabled peer authentication, private logging")
 finally:
     subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)

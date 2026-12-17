@@ -74,6 +74,12 @@ export GODEBUG="${GODEBUG:+$GODEBUG,}tlsmlkem=1" # pqc-tls:allow: enables the hy
 # MX host: re-fetch the replicas' domains every 5 minutes (60 ticks of 5 s) and restart
 # Maddy only when the profile changed. A failed fetch keeps the running profile; Maddy
 # exiting exits too, so the container restarts.
+# Maddy discards its command checks' stderr; the helper's count-only event lines (DNS
+# blocklist listings and lookup failures) go to this script's stderr, the container log.
+export KYPOST_RECEIVING_EVENT_LOG="/proc/$$/fd/2"
+# Refuses only a malformed KYPOST_DNSBL_RESOLVER; an off resolver, a list that does not
+# answer or an unwritable event log are warnings, because the lists must never stop mail.
+kypost-server receiving dnsbl-check 9<&- || refuse 'KYPOST_DNSBL_RESOLVER must be off or a loopback IP:port'
 maddy=
 proxy=
 stop_children() {
@@ -104,6 +110,8 @@ while :; do
         ticks=$((ticks + 1))
         [ "$ticks" -ge 60 ] || continue
         ticks=0
+        # Expired DNS blocklist verdicts (a fixed-size store; never fails the MX).
+        kypost-server receiving dnsbl-sweep 9<&- || true
         receiver_config_tmp=$(mktemp "$CONFIG_DIR/receiving-config.XXXXXX")
         if render && ! cmp -s "$receiver_config_tmp" "$CONFIG_DIR/receiving.conf"; then
             mv "$receiver_config_tmp" "$CONFIG_DIR/receiving.conf"

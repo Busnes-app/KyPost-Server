@@ -22,6 +22,7 @@ version.
 ### Added
 
 - Shared MX host profile (hosted, multi-tenant only): `docker-compose.mx-host.yml`, a standalone host-network file with no published ports and a digest-pinned hosted image, plus `docker-compose.mx-host-feedback.yml`. A hosted MX now checks Maddy against `KYPOST_MADDY_SHA256` from the release pins; self-hosted receiving keeps the built-in 0.9.5 hash and refuses the variable. `receiving gateway list <id>` prints an ID's live pins and expiry, read-only. The MX proxy gives mailbox and feedback listeners separate session budgets and logs count-only admit, refuse and release lines; `scripts/mx-proxy-metrics.py` turns one window of them into node_exporter gauges and skips malformed lines. An MX host without the feedback listener renders no feedback partition.
+- Hosted MX DNS blocklists (multi-tenant only): the MX helper looks up IPv4 senders on Barracuda BRBL and SpamCop SCBL. It refuses one before DATA only when both lists name it, and passes a single listing to the cell's Rspamd as `KRT_RBL_BRBL` or `KRT_RBL_SPAMCOP`. The lookups ask only the host's loopback resolver (`KYPOST_DNSBL_RESOLVER`, `127.0.0.1:53` in `docker-compose.mx-host.yml`), once per transaction at RCPT and again at accept. A failed lookup counts as not listed. Self-hosted receiving is unchanged.
 
 ### Fixed
 

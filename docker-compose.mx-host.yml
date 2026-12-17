@@ -37,6 +37,10 @@ services:
       KYPOST_RECEIVING_PROFILE: 16gib
       KYPOST_RECEIVING_HOSTNAME: ${KYPOST_RECEIVING_HOSTNAME:?set this MX host's certificate hostname}
       KYPOST_MADDY_SHA256: ${KYPOST_MADDY_SHA256:?set the pinned Maddy binary SHA-256 from the release pins}
+      # DNS blocklists ask only the host's own Unbound on loopback, whose public address is
+      # registered with Barracuda (shared MX design, "DNS blocklists"). Host networking makes
+      # the host's loopback reachable; receiving dnsbl-check warns at start if it does not answer.
+      KYPOST_DNSBL_RESOLVER: "127.0.0.1:53"
       CONFIG_DIR: /kypost/config
       STATE_DIR: /kypost/state
     volumes:

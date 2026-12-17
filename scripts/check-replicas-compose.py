@@ -308,7 +308,10 @@ assert "KYPOST_RECEIVING_FEEDBACK_LISTEN" not in hx["environment"], "the MX host
 assert hx["logging"]["driver"] == "journald", "MX host transit logs do not go to journald"
 same = lambda svc: {k: v for k, v in svc.items() if k not in ("image", "ports", "network_mode", "networks", "environment", "logging")}
 assert same(hx) == same(mx), f"the MX host's hardening differs from docker-compose.mx.yml: {same(hx)} vs {same(mx)}"
-assert {k: v for k, v in hx["environment"].items() if k != "KYPOST_RECEIVING_LISTEN"} == mx["environment"], "the MX host environment differs from docker-compose.mx.yml beyond the listen address"
+assert hx["environment"]["KYPOST_DNSBL_RESOLVER"] == "127.0.0.1:53" and mx["environment"]["KYPOST_DNSBL_RESOLVER"] == "off", \
+    "the shared MX host does not ask its loopback Unbound, or the bridge MX file asks a resolver it cannot reach"
+assert {k: v for k, v in hx["environment"].items() if k not in ("KYPOST_RECEIVING_LISTEN", "KYPOST_DNSBL_RESOLVER")} == \
+    {k: v for k, v in mx["environment"].items() if k != "KYPOST_DNSBL_RESOLVER"}, "the MX host environment differs from docker-compose.mx.yml beyond the listen address and resolver"
 result = compose([host_file, "docker-compose.mx-8gib.yml"], base_env | host_env)
 assert result.returncode == 0, result.stderr
 hx8 = json.loads(result.stdout)["services"]["mx"]

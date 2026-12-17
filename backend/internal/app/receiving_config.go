@@ -76,10 +76,13 @@ func runReceivingConfig(args []string, output io.Writer) (result error) {
 const (
 	hostedBindCodes = `
             code 12 reject 451 4.2.1 "Mailbox temporarily unavailable"
-            code 13 reject 450 4.7.1 "Try again later"` + poolRefusedCode
-	hostedAcceptCodes = poolRefusedCode
+            code 13 reject 450 4.7.1 "Try again later"` + poolRefusedCode + dnsblListedCode
+	hostedAcceptCodes = poolRefusedCode + dnsblListedCode
 	poolRefusedCode   = `
             code 14 reject 552 5.2.2 "Mailbox full"`
+	// The MX helper's DNS blocklist refusal, both lists agreeing (receiving_dnsbl.go).
+	dnsblListedCode = `
+            code 16 reject 554 5.7.0 "Listed by Barracuda BRBL; Listed by SpamCop SCBL"`
 )
 
 // mxFeedbackListenEnv is set only on the MX host that runs the proxy's --feedback listener
