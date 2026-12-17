@@ -229,7 +229,7 @@ func privateAddress(v string) (netip.AddrPort, bool) {
 }
 
 func runReceivingGateway(args []string, output io.Writer) (result error) {
-	usage := errors.New("usage: receiving gateway keygen <key-file> | add <id> <spki-sha256> | revoke <id> <spki-sha256> | retire <id> | server-pin")
+	usage := errors.New("usage: receiving gateway keygen <key-file> | add <id> <spki-sha256> | revoke <id> <spki-sha256> | retire <id> | list <id> | server-pin")
 	if len(args) == 0 {
 		return usage
 	}
@@ -271,6 +271,29 @@ func runReceivingGateway(args []string, output io.Writer) (result error) {
 		}
 		_, err = fmt.Fprintln(output, keyPin(key))
 		return err
+	case args[0] == "list" && len(args) == 2:
+		// Read-only: one line per live pin, "<spki-sha256> <expiry date>". Pins are public
+		// key hashes, never keys; a resumed MX key rotation reads this per cell.
+		if !tenancy.ValidGatewayID(args[1]) {
+			return tenancy.ErrGatewayID
+		}
+		db, err := receivingMultiStore()
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		pins, err := tenancy.LiveGatewayPins(ctx, db, args[1], time.Now())
+		if err != nil {
+			return err
+		}
+		for _, pin := range pins {
+			if _, err := fmt.Fprintf(output, "%s %s\n", pin.SPKI, pin.Expires.UTC().Format(time.DateOnly)); err != nil {
+				return err
+			}
+		}
+		return nil
 	case (args[0] == "add" || args[0] == "revoke") && len(args) == 3, args[0] == "retire" && len(args) == 2:
 	default:
 		return usage

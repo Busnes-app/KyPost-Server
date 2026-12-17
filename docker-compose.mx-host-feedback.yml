@@ -1,0 +1,9 @@
+# Overlay for docker-compose.mx-host.yml on the MX host that serves the cell's feedback domain
+# (shared MX design, "Feedback listener", option A). Adds the dedicated 320 KiB feedback socket
+# on its own port; the host firewall redirects 25 to 2526 only for the feedback addresses.
+# Without this overlay the host renders no feedback listener or partition, even when the cell
+# returns a feedback domain.
+services:
+  mx:
+    environment:
+      KYPOST_RECEIVING_FEEDBACK_LISTEN: "[::]:2526"

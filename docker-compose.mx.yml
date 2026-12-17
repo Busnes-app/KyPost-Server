@@ -27,6 +27,8 @@ services:
       # A hosted MX refuses to start without a profile. 16gib is this file's 14g limit; the 8 GiB overlay replaces both.
       KYPOST_RECEIVING_PROFILE: 16gib
       KYPOST_RECEIVING_HOSTNAME: ${KYPOST_RECEIVING_HOSTNAME:?set this MX host's certificate hostname}
+      # The engine's pinned SHA-256; the launcher refuses any other binary.
+      KYPOST_MADDY_SHA256: ${KYPOST_MADDY_SHA256:?set the pinned Maddy binary SHA-256}
       # DNS blocklists need the host's loopback Unbound, which this bridge-network file cannot
       # reach: off here. The shared MX host profile sets it.
       KYPOST_DNSBL_RESOLVER: "off"

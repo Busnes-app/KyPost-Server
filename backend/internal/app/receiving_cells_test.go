@@ -425,6 +425,7 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 	}
 	t.Setenv("STATE_DIR", root)
 	t.Setenv("KYPOST_TEST_CROSS_CELL_HELPER", "true")
+	t.Setenv(mxFeedbackListenEnv, "127.0.0.1:2526") // this host runs the feedback listener
 	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

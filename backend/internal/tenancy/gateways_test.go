@@ -163,3 +163,45 @@ func TestConcurrentGatewayEnrolment(t *testing.T) {
 		t.Fatalf("%d pins (%v), want one or two", live, err)
 	}
 }
+
+// LiveGatewayPins lists only live pins of one ID, soonest expiry first, and writes nothing.
+func TestLiveGatewayPins(t *testing.T) {
+	ctx := context.Background()
+	db := gatewayDB(t)
+	now := time.Unix(1_800_000_000, 0)
+	if _, err := LiveGatewayPins(ctx, db, "maddy-local", now); !errors.Is(err, ErrGatewayID) {
+		t.Fatal("reserved ID listed:", err)
+	}
+	if pins, err := LiveGatewayPins(ctx, db, "mx-a", now); err != nil || len(pins) != 0 {
+		t.Fatal(pins, err)
+	}
+	for i, add := range []struct {
+		id  string
+		pin byte
+		at  time.Time
+	}{{"mx-a", 1, now.Add(time.Hour)}, {"mx-a", 2, now}, {"mx-b", 3, now}} {
+		if _, err := AddGateway(ctx, db, add.id, pin(add.pin), add.at); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	pins, err := LiveGatewayPins(ctx, db, "mx-a", now)
+	if err != nil || len(pins) != 2 || pins[0].SPKI != pin(2) || pins[1].SPKI != pin(1) ||
+		!pins[0].Expires.Equal(now.Add(PinLifetime)) || !pins[1].Expires.Equal(now.Add(time.Hour+PinLifetime)) {
+		t.Fatal(pins, err)
+	}
+	if pins, _ := LiveGatewayPins(ctx, db, "mx-a", now.Add(PinLifetime)); len(pins) != 1 || pins[0].SPKI != pin(1) {
+		t.Fatal("expired pin listed:", pins)
+	}
+	if err := RevokeGateway(ctx, db, "mx-a", pin(1), now); err != nil {
+		t.Fatal(err)
+	}
+	if pins, _ := LiveGatewayPins(ctx, db, "mx-a", now); len(pins) != 1 || pins[0].SPKI != pin(2) {
+		t.Fatal("revoked pin listed:", pins)
+	}
+	if err := RetireGateway(ctx, db, "mx-b", now); err != nil {
+		t.Fatal(err)
+	}
+	if pins, _ := LiveGatewayPins(ctx, db, "mx-b", now); len(pins) != 0 {
+		t.Fatal("retired ID listed:", pins)
+	}
+}

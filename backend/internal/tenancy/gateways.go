@@ -149,5 +149,37 @@ func GatewayFor(ctx context.Context, db *sql.DB, spki string, now time.Time) (st
 	return id, time.Unix(expires, 0), nil
 }
 
+// GatewayPin is one live pin of a gateway ID: its SPKI SHA-256 and when it expires.
+type GatewayPin struct {
+	SPKI    string
+	Expires time.Time
+}
+
+// LiveGatewayPins lists id's live pins, soonest expiry first: what a resumed rotation reads
+// to see whether this cell already holds the new pin. It writes nothing. A retired ID, or one
+// with no live pin, lists none.
+func LiveGatewayPins(ctx context.Context, db *sql.DB, id string, now time.Time) ([]GatewayPin, error) {
+	if !ValidGatewayID(id) {
+		return nil, ErrGatewayID
+	}
+	rows, err := db.QueryContext(ctx, `SELECT spki_sha256, expires_at FROM receiving_gateways WHERE id = ? AND revoked_at IS NULL AND retired_at IS NULL AND expires_at > ? ORDER BY expires_at, spki_sha256`,
+		id, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var pins []GatewayPin
+	for rows.Next() {
+		var pin GatewayPin
+		var expires int64
+		if err := rows.Scan(&pin.SPKI, &expires); err != nil {
+			return nil, err
+		}
+		pin.Expires = time.Unix(expires, 0)
+		pins = append(pins, pin)
+	}
+	return pins, rows.Err()
+}
+
 // ValidPin reports whether spki is a pin's form: 64 lowercase hex digits.
 func ValidPin(spki string) bool { return spkiPattern.MatchString(spki) }

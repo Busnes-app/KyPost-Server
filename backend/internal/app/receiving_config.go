@@ -60,7 +60,7 @@ func runReceivingConfig(args []string, output io.Writer) (result error) {
 		return err
 	}
 	if remote != nil {
-		return writeReceivingConfig(ctx, executable, config.StateDir(), address.String(), host, args[2], args[3], ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, len(remote.Cells) != 0, remote.config, output)
+		return writeReceivingConfig(ctx, executable, config.StateDir(), address.String(), host, args[2], args[3], ` "{source_ip}" "{source_host}"`, hostedBindCodes, hostedAcceptCodes, len(remote.Cells) != 0, mxFeedbackGate(remote.config), output)
 	}
 	r, err := openReceivingRuntime(ctx, false)
 	if err != nil {
@@ -84,6 +84,25 @@ const (
 	dnsblListedCode = `
             code 16 reject 554 5.7.0 "Listed by Barracuda BRBL; Listed by SpamCop SCBL"`
 )
+
+// mxFeedbackListenEnv is set only on the MX host that runs the proxy's --feedback listener
+// (docker-compose.mx-feedback.yml, docker-compose.mx-host-feedback.yml); start-receiving.sh
+// passes it to the proxy.
+const mxFeedbackListenEnv = "KYPOST_RECEIVING_FEEDBACK_LISTEN"
+
+// mxFeedbackGate drops the cell's feedback domain on an MX host without the feedback
+// listener: that host renders no feedback socket and keeps its whole session budget for
+// mailbox mail (shared MX design, "Feedback listener": the second MX has no fb address).
+func mxFeedbackGate(load func(context.Context) (receivingConfigReply, error)) func(context.Context) (receivingConfigReply, error) {
+	if os.Getenv(mxFeedbackListenEnv) != "" {
+		return load
+	}
+	return func(ctx context.Context) (receivingConfigReply, error) {
+		reply, err := load(ctx)
+		reply.FeedbackDomain = ""
+		return reply, err
+	}
+}
 
 // checkReceivingHost accepts a fully qualified lowercase ASCII DNS name.
 func checkReceivingHost(host string) error {
