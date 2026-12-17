@@ -472,13 +472,18 @@ func TestCrossCellMaddyOutage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = serveMXProxy(l, mxSocket(root), global, peer, mxSessionLifetime) }()
+	// One admission across both listeners, split as runMXProxy splits it with --feedback.
+	_, feedbackSessions := partitionLimit(global, 4)
+	admission := newMXProxyAdmission(global, peer, feedbackSessions)
+	go func() { _ = serveMXProxyWithAdmission(l, mxSocket(root), admission, mxSessionLifetime) }()
 	fbListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fbListener.Close()
-	go func() { _ = serveMXProxy(fbListener, mxFeedbackSocket(root), global, peer, mxSessionLifetime) }()
+	go func() {
+		_ = serveMXProxyWithAdmission(fbListener, mxFeedbackSocket(root), admission, mxSessionLifetime)
+	}()
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
 	dialTLS := func(target string) *smtp.Client {
