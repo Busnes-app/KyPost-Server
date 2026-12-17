@@ -548,23 +548,39 @@ or compromised host and never takes that ID again. A key that was ever enrolled 
 enrolled again. A revocation applies to the next connection.
 
 DNS blocklists (hosted MX only, [shared MX design](superpowers/specs/2026-12-16-shared-mx-design.md#dns-blocklists-owner-decision-8-free-lists-at-launch)):
-the MX helper, not Maddy, asks the host's own resolver (register it with Barracuda) whether an
-IPv4 peer is on Barracuda BRBL (`b.barracudacentral.org`) or SpamCop SCBL (`bl.spamcop.net`),
-at `bind` and again at `accept`. Only a `127.0.0.2` answer counts as a listing.
-- Both lists: `bind` and `accept` exit 16, which the hosted profile maps to
-  `554 5.7.0 Listed by Barracuda BRBL; Listed by SpamCop SCBL`, before DATA. No replica is asked.
-- One list: the mail is accepted, and `accept` carries the hit in the protocol-3 request's
-  `rbl` field (`["brbl"]` or `["spamcop"]`). The cell's Rspamd then adds `KRT_RBL_BRBL` (3.0)
-  or `KRT_RBL_SPAMCOP` (2.0) through the Settings header. The cell never queries the lists.
-- A lookup error, a 2-second timeout, or any other answer counts as "not listed" for that list.
-  It never defers or refuses mail. The helper logs it (`mx dnsbl lookup`, result `error`; a
-  listing logs result `listed`), naming the list, never the peer. Maddy discards helper stderr,
-  so `start-receiving.sh` points `KYPOST_RECEIVING_EVENT_LOG` at its own stderr.
-- IPv6 peers are not checked. Self-hosted profiles have no blocklists. Upgrade the cells'
-  replicas before the MX: an older replica refuses the `rbl` field.
+the MX helper, not Maddy, checks whether an IPv4 peer is on Barracuda BRBL
+(`b.barracudacentral.org`) or SpamCop SCBL (`bl.spamcop.net`).
+- **Resolver.** It asks only `KYPOST_DNSBL_RESOLVER`: a literal loopback IP and port of the
+  host's own Unbound, whose public address is registered with Barracuda. It asks only for A
+  records, and only a `127.0.0.2` answer counts. `off` (the default, and the bridge-network
+  `docker-compose.mx.yml` value) checks nothing. At start, `start-receiving.sh` runs
+  `receiving dnsbl-check`:
+  - a malformed or non-loopback setting refuses the start;
+  - an off resolver, a list that does not list its RFC 5782 test entry through it, or an
+    unwritable event log only warns, because the lists must never stop mail.
+- **Once per transaction.** The first `bind` looks up both lists in parallel, 2 seconds each.
+  The other RCPTs and `accept` reuse the verdict, kept for 5 minutes in `STATE_DIR/dnsbl` (a
+  hash of transaction and peer, holding only list names). At most 16 lookups run on the host
+  at once; with every slot busy, a transaction counts as not listed.
+- **Both lists.** Exit 16, which the hosted profile maps to
+  `554 5.7.0 Listed by Barracuda BRBL; Listed by SpamCop SCBL`. This happens at RCPT, before
+  DATA, or at `accept` (after DATA) if the lists changed in between. No replica is asked. The
+  feedback listener's `bind` is checked too, so a reporter on both lists is refused.
+- **One list.** The mail is accepted, and `accept` carries the hit in the protocol-3 request's
+  `rbl` field (`["brbl"]` or `["spamcop"]`). Replicas refuse any other value, including both
+  lists. The cell's Rspamd adds `KRT_RBL_BRBL` (3.0) or `KRT_RBL_SPAMCOP` (2.0) through the
+  Settings header, and the cell never queries the lists. The cell trusts the MX's verdict: a
+  compromised MX can invent or omit a single hit.
+- **Failure.** A lookup error, a timeout, an off or misconfigured resolver, busy slots, or any
+  other answer counts as not listed, and never defers or refuses mail. The helper logs it
+  (`mx dnsbl lookup`, results `error`, `off`, `misconfigured`, `busy`; a listing logs
+  `listed`), naming the list, never the peer. Maddy discards helper stderr, so
+  `start-receiving.sh` points `KYPOST_RECEIVING_EVENT_LOG` at its own stderr.
+- **Other.** IPv6 peers are not checked. Self-hosted profiles have no blocklists. Upgrade the
+  cells' replicas before the MX: an older replica refuses the `rbl` field.
 
-The live proof is `DNSBL_PROOF=true go test ./internal/app -run '^TestReceivingDNSBLLive$'`,
-which needs public DNS.
+The live proof is `DNSBL_PROOF=true KYPOST_DNSBL_RESOLVER=127.0.0.53:53 go test ./internal/app -run
+'^TestReceivingDNSBLLive$'`, which needs a loopback resolver with public DNS.
 
 Org storage quotas: an org's `mailboxBytes` (per mailbox) and `storageBytes` (all of the org's
 mailboxes) from KyIdentity's entitlements are checked with the mailbox's own quota, mail waiting

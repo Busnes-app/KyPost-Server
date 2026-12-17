@@ -62,6 +62,9 @@ export GODEBUG="${GODEBUG:+$GODEBUG,}tlsmlkem=1" # pqc-tls:allow: enables the hy
 # Maddy discards its command checks' stderr; the helper's count-only event lines (DNS
 # blocklist listings and lookup failures) go to this script's stderr, the container log.
 export KYPOST_RECEIVING_EVENT_LOG="/proc/$$/fd/2"
+# Refuses only a malformed KYPOST_DNSBL_RESOLVER; an off resolver, a list that does not
+# answer or an unwritable event log are warnings, because the lists must never stop mail.
+kypost-server receiving dnsbl-check 9<&- || refuse 'KYPOST_DNSBL_RESOLVER must be off or a loopback IP:port'
 maddy=
 proxy=
 stop_children() {

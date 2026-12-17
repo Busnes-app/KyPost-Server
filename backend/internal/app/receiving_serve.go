@@ -303,7 +303,7 @@ func parseReceivingRequest(line []byte, protocol int, limit time.Time) (args []s
 	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || req.V != receivingRemoteProtocol || req.BudgetMS < 1 || req.BudgetMS > 30_000 || len(req.Args) == 0 ||
 		(req.Args[0] != "bind" && req.Args[0] != "accept" && req.Args[0] != "feedback" && (req.Args[0] != "config" || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) < 2 || len(req.Args) > 3)) ||
-		req.RBL != nil && (req.Args[0] != "accept" || len(req.RBL) == 0 || !validReceivingRBL(req.RBL)) {
+		req.RBL != nil && (req.Args[0] != "accept" || !validReceivingRBLField(req.RBL)) {
 		return nil, time.Time{}, 0, nil, false
 	}
 	if _, err := dec.Token(); err != io.EOF {

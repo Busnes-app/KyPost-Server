@@ -113,6 +113,9 @@ func Run(args []string) error {
 		if len(args) > 1 && args[1] == "config" {
 			return runReceivingConfig(args[2:], os.Stdout)
 		}
+		if len(args) > 1 && args[1] == "dnsbl-check" && len(args) == 2 {
+			return runReceivingDNSBLCheck(os.Stderr)
+		}
 		if len(args) > 1 && args[1] == "mx-proxy" {
 			return runMXProxy(args[2:])
 		}

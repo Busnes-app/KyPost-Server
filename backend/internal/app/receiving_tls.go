@@ -668,7 +668,7 @@ func (c *receivingRemote) forward(ctx context.Context, args []string, input io.R
 	// DNS blocklists: both lists refuse here, before any replica is asked; one list rides
 	// along with accept. The peer is bind's fifth and accept's fourth argument.
 	if peer := map[string]int{"bind": 4, "accept": 3}[args[0]]; peer != 0 && len(args) > peer {
-		hits := receivingDNSBLHits(ctx, args[peer])
+		hits := receivingDNSBLVerdict(ctx, args[1], args[peer])
 		if len(hits) == len(receivingDNSBLs) {
 			return &receivingCommandError{err: errReceivingDNSBLListed, code: receivingDNSBLListed}
 		}

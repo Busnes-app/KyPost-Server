@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,7 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // fakeDNSBL answers each list from a table: "listed", "clear", "error", "timeout" or
@@ -28,6 +31,7 @@ func fakeDNSBL(t *testing.T, answers map[string]string) *[]string {
 	t.Helper()
 	var mu sync.Mutex
 	queries := &[]string{}
+	t.Setenv(receivingDNSBLResolverEnv, "127.0.0.1:53")
 	previous, previousTimeout := receivingDNSBLLookup, receivingDNSBLTimeout
 	receivingDNSBLTimeout = 50 * time.Millisecond
 	receivingDNSBLLookup = func(ctx context.Context, host string) ([]string, error) {
@@ -158,8 +162,6 @@ func TestReceivingDNSBLForward(t *testing.T) {
 		}
 	}()
 	f.remote(t, key, []string{ln.Addr().String()})
-	bind := []string{"bind", "tx-rbl", tlsSender, "one@example.test", "192.0.2.7"}
-	accept := []string{"accept", "tx-rbl", tlsSender, "192.0.2.7", "mx.outside.test"}
 	for _, tc := range []struct {
 		name          string
 		brbl, spamcop string
@@ -177,6 +179,9 @@ func TestReceivingDNSBLForward(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeDNSBL(t, map[string]string{"brbl": tc.brbl, "spamcop": tc.spamcop})
+			id := "tx-" + strings.ReplaceAll(tc.name, " ", "-")
+			bind := []string{"bind", id, tlsSender, "one@example.test", "192.0.2.7"}
+			accept := []string{"accept", id, tlsSender, "192.0.2.7", "mx.outside.test"}
 			for _, args := range [][]string{bind, accept} {
 				var input io.Reader
 				if args[0] == "accept" {
@@ -208,7 +213,202 @@ func TestReceivingDNSBLForward(t *testing.T) {
 	}
 }
 
-// The replica takes rbl only on accept, only as known list names in list order, each once.
+// One transaction is looked up once, however many RCPTs it has: a slow, failing resolver
+// costs one lookup per list, the other binds and accept reuse the verdict, and the whole
+// transaction stays well inside its budget. A new transaction looks up again.
+func TestReceivingDNSBLOncePerTransaction(t *testing.T) {
+	f := multiReceivingFixture(t)
+	key, _ := f.key(t, "a", "mx-a")
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{f.cert}, ClientAuth: tls.RequireAnyClientCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = bufio.NewReader(c).ReadSlice('\n')
+				_, _ = c.Write([]byte{0})
+				_ = c.Close()
+			}()
+		}
+	}()
+	f.remote(t, key, []string{ln.Addr().String()})
+	queries := fakeDNSBL(t, map[string]string{"brbl": "timeout", "spamcop": "listed"})
+	start := time.Now()
+	for i := range 100 {
+		if err := runReceivingCommand([]string{"bind", "tx-many", tlsSender, fmt.Sprintf("r%d@example.test", i), "192.0.2.9"}, nil); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if err := runReceivingCommand([]string{"accept", "tx-many", tlsSender, "192.0.2.9", "mx.outside.test"}, bytes.NewReader(tlsMessage)); err != nil {
+		t.Fatal(err)
+	}
+	if len(*queries) != 2 || time.Since(start) > 10*time.Second {
+		t.Fatalf("100 RCPTs and accept made %d queries in %v, want 2", len(*queries), time.Since(start))
+	}
+	if err := runReceivingCommand([]string{"bind", "tx-next", tlsSender, "one@example.test", "192.0.2.9"}, nil); err != nil || len(*queries) != 4 {
+		t.Fatalf("a new transaction reused the verdict: %d queries, %v", len(*queries), err)
+	}
+	// The stored verdict holds list names only, never the peer or the transaction ID.
+	entries, _ := os.ReadDir(filepath.Join(config.StateDir(), "dnsbl"))
+	for _, e := range entries {
+		if raw, err := os.ReadFile(filepath.Join(config.StateDir(), "dnsbl", e.Name())); err == nil && (strings.Contains(string(raw), "192.0.2.9") || strings.Contains(e.Name(), "tx-")) {
+			t.Fatalf("verdict %s holds %q", e.Name(), raw)
+		}
+	}
+}
+
+// With every lookup slot held, a transaction counts as not listed and makes no query.
+func TestReceivingDNSBLSlotsCapConcurrency(t *testing.T) {
+	t.Setenv("STATE_DIR", t.TempDir())
+	queries := fakeDNSBL(t, map[string]string{"brbl": "listed", "spamcop": "listed"})
+	dir := filepath.Join(config.StateDir(), "dnsbl")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var releases []func()
+	for range receivingDNSBLSlots {
+		release, ok := takeReceivingDNSBLSlot(dir)
+		if !ok {
+			t.Fatal("a free slot was refused")
+		}
+		releases = append(releases, release)
+	}
+	if hits := receivingDNSBLVerdict(context.Background(), "tx-busy", "192.0.2.7"); hits != nil || len(*queries) != 0 {
+		t.Fatalf("busy slots still looked up: %v %v", hits, *queries)
+	}
+	releases[0]()
+	if hits := receivingDNSBLVerdict(context.Background(), "tx-free", "192.0.2.7"); len(hits) != 2 {
+		t.Fatalf("a freed slot did not look up: %v", hits)
+	}
+	for _, release := range releases[1:] {
+		release()
+	}
+}
+
+// The helper asks only the configured loopback resolver, and only for A records; an AAAA
+// record cannot change the verdict. Off, unset or a non-loopback setting asks nothing.
+func TestReceivingDNSBLResolver(t *testing.T) {
+	for _, bad := range []string{"8.8.8.8:53", "192.168.1.1:53", "127.0.0.1", "127.0.0.1:0", "localhost:53", "[fe80::1%lo]:53", "garbage"} {
+		t.Setenv(receivingDNSBLResolverEnv, bad)
+		if _, _, err := receivingDNSBLServer(); !errors.Is(err, errReceivingDNSBLResolver) {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	for _, good := range []string{"127.0.0.1:53", "127.0.0.53:5353", "[::1]:53"} {
+		t.Setenv(receivingDNSBLResolverEnv, good)
+		if _, ok, err := receivingDNSBLServer(); !ok || err != nil {
+			t.Errorf("%q refused: %v", good, err)
+		}
+	}
+	dns, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dns.Close()
+	var mu sync.Mutex
+	var types []dnsmessage.Type
+	go func() {
+		buffer := make([]byte, 1500)
+		for {
+			n, peer, err := dns.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			var query dnsmessage.Message
+			if query.Unpack(buffer[:n]) != nil {
+				continue
+			}
+			response := dnsmessage.Message{Header: dnsmessage.Header{ID: query.ID, Response: true, RecursionAvailable: true}, Questions: query.Questions}
+			for _, q := range query.Questions {
+				mu.Lock()
+				types = append(types, q.Type)
+				mu.Unlock()
+				hdr := dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: dnsmessage.ClassINET, TTL: 1}
+				switch q.Type {
+				case dnsmessage.TypeA:
+					response.Answers = append(response.Answers, dnsmessage.Resource{Header: hdr, Body: &dnsmessage.AResource{A: [4]byte{127, 0, 0, 2}}})
+				case dnsmessage.TypeAAAA:
+					response.Answers = append(response.Answers, dnsmessage.Resource{Header: hdr, Body: &dnsmessage.AAAAResource{AAAA: [16]byte{15: 1}}})
+				}
+			}
+			if packet, err := response.Pack(); err == nil {
+				_, _ = dns.WriteTo(packet, peer)
+			}
+		}
+	}()
+	previous := receivingDNSBLLookup
+	receivingDNSBLLookup = lookupReceivingDNSBL // the production lookup, not TestMain's
+	t.Cleanup(func() { receivingDNSBLLookup = previous })
+	t.Setenv(receivingDNSBLResolverEnv, dns.LocalAddr().String())
+	if hits := receivingDNSBLHits(context.Background(), "192.0.2.7"); !slices.Equal(hits, []string{"brbl", "spamcop"}) {
+		t.Fatalf("hits through the loopback resolver %v", hits)
+	}
+	mu.Lock()
+	if len(types) != 2 || types[0] != dnsmessage.TypeA || types[1] != dnsmessage.TypeA {
+		t.Fatalf("query types %v, want two A queries", types)
+	}
+	mu.Unlock()
+	for _, off := range []string{"", "off", "8.8.8.8:53"} {
+		t.Setenv(receivingDNSBLResolverEnv, off)
+		if hits := receivingDNSBLHits(context.Background(), "192.0.2.7"); hits != nil {
+			t.Fatalf("%q: %v", off, hits)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(types) != 2 {
+		t.Fatalf("an off or misconfigured resolver was asked: %v", types)
+	}
+}
+
+// The launcher's startup check refuses a malformed setting only; an off resolver, a list
+// that does not answer its test entry and an unwritable event log are warnings.
+func TestReceivingDNSBLCheck(t *testing.T) {
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_STAFF_ORG_ID", tlsStaffOrg)
+	t.Setenv("KY_CELLS", "test-1")
+	t.Setenv("KYPOST_RECEIVING_REMOTE", "")
+	var out bytes.Buffer
+	if err := runReceivingDNSBLCheck(&out); err == nil {
+		t.Fatal("ran outside a hosted MX")
+	}
+	t.Setenv("KYPOST_RECEIVING_REMOTE", "/kypost/mx/remote.json")
+	t.Setenv(receivingDNSBLResolverEnv, "8.8.8.8:53")
+	if err := runReceivingDNSBLCheck(&out); !errors.Is(err, errReceivingDNSBLResolver) {
+		t.Fatalf("public resolver accepted: %v", err)
+	}
+	t.Setenv(receivingDNSBLResolverEnv, "off")
+	out.Reset()
+	if err := runReceivingDNSBLCheck(&out); err != nil || !strings.Contains(out.String(), "is off") {
+		t.Fatalf("%v %q", err, out.String())
+	}
+	logPath := filepath.Join(t.TempDir(), "events")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(receivingEventLogEnv, logPath)
+	fakeDNSBL(t, map[string]string{"brbl": "listed", "spamcop": "error"})
+	out.Reset()
+	if err := runReceivingDNSBLCheck(&out); err != nil || strings.Contains(out.String(), "b.barracudacentral.org") || !strings.Contains(out.String(), "bl.spamcop.net did not list its test entry") {
+		t.Fatalf("%v %q", err, out.String())
+	}
+	if raw, _ := os.ReadFile(logPath); !strings.Contains(string(raw), `"message":"mx dnsbl check"`) {
+		t.Fatalf("the check wrote no event line: %q", raw)
+	}
+	t.Setenv(receivingEventLogEnv, filepath.Join(t.TempDir(), "missing", "events"))
+	out.Reset()
+	if err := runReceivingDNSBLCheck(&out); err != nil || !strings.Contains(out.String(), "event log cannot take a line") {
+		t.Fatalf("%v %q", err, out.String())
+	}
+}
+
+// The replica takes rbl only on accept, only as exactly one known list name.
 func TestReceivingRBLRequestField(t *testing.T) {
 	limit := time.Now().Add(30 * time.Second)
 	parse := func(extra string, args string) ([]string, bool) {
@@ -220,15 +420,18 @@ func TestReceivingRBLRequestField(t *testing.T) {
 	for _, good := range []struct {
 		extra string
 		want  []string
-	}{{"", nil}, {`,"rbl":["brbl"]`, []string{"brbl"}}, {`,"rbl":["spamcop"]`, []string{"spamcop"}}, {`,"rbl":["brbl","spamcop"]`, []string{"brbl", "spamcop"}}} {
+	}{{"", nil}, {`,"rbl":["brbl"]`, []string{"brbl"}}, {`,"rbl":["spamcop"]`, []string{"spamcop"}}} {
 		if rbl, ok := parse(good.extra, accept); !ok || !slices.Equal(rbl, good.want) {
 			t.Errorf("%s: %v %v", good.extra, rbl, ok)
 		}
 	}
-	for _, bad := range []string{`,"rbl":[]`, `,"rbl":["zen"]`, `,"rbl":["spamcop","brbl"]`, `,"rbl":["brbl","brbl"]`, `,"rbl":"brbl"`, `,"rbl":["KRT_RBL_BRBL"]`, `,"rbl":null`} {
-		if rbl, ok := parse(bad, accept); ok && rbl != nil {
+	for _, bad := range []string{`,"rbl":["brbl","spamcop"]`, `,"rbl":[]`, `,"rbl":["zen"]`, `,"rbl":["spamcop","brbl"]`, `,"rbl":["brbl","brbl"]`, `,"rbl":"brbl"`, `,"rbl":["KRT_RBL_BRBL"]`} {
+		if rbl, ok := parse(bad, accept); ok {
 			t.Errorf("accepted %s: %v", bad, rbl)
 		}
+	}
+	if rbl, ok := parse(`,"rbl":null`, accept); !ok || rbl != nil {
+		t.Error("an explicit null rbl was not treated as absent")
 	}
 	if _, ok := parse(`,"rbl":["brbl"]`, `["bind","tx","sender@outside.test","one@example.test","192.0.2.7"]`); ok {
 		t.Error("bind accepted an rbl field")
@@ -308,11 +511,11 @@ func TestHostedMXDNSBLProfile(t *testing.T) {
 // DNSBL_PROOF=true asks the real lists through the host's resolver: 127.0.0.2 is every RFC
 // 5782 list's test entry, so both list it; 127.0.0.1 is on neither.
 func TestReceivingDNSBLLive(t *testing.T) {
-	if os.Getenv("DNSBL_PROOF") != "true" {
-		t.Skip("set DNSBL_PROOF=true to query Barracuda BRBL and SpamCop SCBL")
+	if os.Getenv("DNSBL_PROOF") != "true" || os.Getenv(receivingDNSBLResolverEnv) == "" {
+		t.Skip("set DNSBL_PROOF=true and " + receivingDNSBLResolverEnv + " (a loopback resolver) to query Barracuda BRBL and SpamCop SCBL")
 	}
 	previous, previousTimeout := receivingDNSBLLookup, receivingDNSBLTimeout
-	receivingDNSBLLookup, receivingDNSBLTimeout = net.DefaultResolver.LookupHost, 5*time.Second
+	receivingDNSBLLookup, receivingDNSBLTimeout = lookupReceivingDNSBL, 5*time.Second
 	t.Cleanup(func() { receivingDNSBLLookup, receivingDNSBLTimeout = previous, previousTimeout })
 	if hits := receivingDNSBLHits(context.Background(), "127.0.0.2"); !slices.Equal(hits, []string{"brbl", "spamcop"}) {
 		t.Fatalf("127.0.0.2: %v, want both lists", hits)

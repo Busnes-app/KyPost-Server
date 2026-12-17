@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="kypost-mx-loop-") as directory:
     engine.write_text(f"#!/bin/sh\necho $$ >> {starts}\necho helper-event >> \"$KYPOST_RECEIVING_EVENT_LOG\"\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n")
     engine.chmod(0o555)
     helper = bin_dir / "kypost-server"
-    helper.write_text(f"#!/bin/sh\nif [ \"$2\" = mx-proxy ]; then\n"
+    helper.write_text(f"#!/bin/sh\nif [ \"$2\" = dnsbl-check ]; then [ -z \"$BAD_DNSBL\" ]; exit; fi\nif [ \"$2\" = mx-proxy ]; then\n"
                       f"  echo $$ > {proxy_pid}\n  trap 'exit 0' TERM\n  while :; do sleep 0.1; done\nfi\n"
                       f"[ -f {profile} ] && cat {profile}\n")
     helper.chmod(0o555)
@@ -113,9 +113,16 @@ with tempfile.TemporaryDirectory(prefix="kypost-mx-loop-") as directory:
             os.kill(engine_pid if name == "Maddy" else proxy, signal.SIGKILL)
             assert proc.wait(timeout=10) != 0 and f"{name} exited" in proc.stderr.read()
             assert gone(proxy) and gone(engine_pid), "launcher left a sibling running"
+
+        # A malformed blocklist resolver setting refuses the MX before Maddy or the proxy start.
+        starts.unlink()
+        proxy_pid.unlink()
+        bad = subprocess.run(["/bin/sh", str(copy)], env={**env, "BAD_DNSBL": "1"}, capture_output=True, text=True, timeout=10)
+        assert bad.returncode != 0 and "KYPOST_DNSBL_RESOLVER must be off or a loopback IP:port" in bad.stderr, bad.stderr
+        assert not starts.exists() and not proxy_pid.exists(), "a refused blocklist setting still started the MX"
     finally:
         for proc in processes:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-print("ok: MX reload keeps the proxy; either child exiting or SIGTERM stops both; helper events reach the launcher stderr")
+print("ok: MX reload keeps the proxy; either child exiting or SIGTERM stops both; helper events reach the launcher stderr; a bad blocklist resolver refuses")

@@ -3,28 +3,41 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 )
 
 // Hosted MX DNS blocklists (shared MX design, "DNS blocklists", owner decision 8 and the
 // 17 Dec owner choice of helper-side lookups). The MX helper, not Maddy, asks the host's own
 // registered resolver whether an IPv4 peer is on Barracuda BRBL and SpamCop SCBL:
-//   - both lists: bind and accept refuse with exit 16 (554 at SMTP, before DATA);
+//   - both lists: bind refuses with exit 16 (554 at RCPT, before DATA; accept, after DATA,
+//     refuses the same way if bind did not);
 //   - one list: accepted, and accept sends the hit to the cell in the request's "rbl" field,
 //     where the cell's Rspamd adds that list's fixed symbol;
-//   - a lookup error, a timeout or an answer other than 127.0.0.2 counts as "not listed" for
-//     that list. It is logged and never defers or refuses mail.
-// The cell never queries the lists. IPv6 peers are not checked (both lists are IPv4 only).
+//   - a lookup error, a timeout, a busy lookup slot, no configured resolver or an A answer
+//     other than 127.0.0.2 counts as "not listed" for that list. It is logged and never
+//     defers or refuses mail.
+// Lookups go only to KYPOST_DNSBL_RESOLVER, a literal loopback IP:port (the host's Unbound,
+// which recurses from the registered address), and ask only for A records. Each transaction
+// is looked up once: later RCPTs and accept reuse the verdict from STATE_DIR. The cell never
+// queries the lists. IPv6 peers are not checked (both lists are IPv4 only).
 
 type receivingDNSBL struct {
 	name, zone, symbol string
@@ -35,21 +48,75 @@ var receivingDNSBLs = []receivingDNSBL{
 	{"spamcop", "bl.spamcop.net", "KRT_RBL_SPAMCOP"},
 }
 
-const receivingDNSBLListed = 16
+const (
+	receivingDNSBLListed = 16
+	// receivingDNSBLResolverEnv is the only resolver the helper asks: "off" (or unset) for
+	// none, otherwise a literal loopback IP and port.
+	receivingDNSBLResolverEnv = "KYPOST_DNSBL_RESOLVER"
+	// receivingDNSBLSlots caps concurrent lookups on the host; with every slot busy a
+	// transaction counts as not listed.
+	receivingDNSBLSlots = 16
+	// receivingDNSBLVerdictAge outlives any SMTP session (mxSessionLifetime).
+	receivingDNSBLVerdictAge = 5 * time.Minute
+)
 
-var errReceivingDNSBLListed = errors.New("peer is listed by Barracuda BRBL and SpamCop SCBL")
-
-// Test hooks: the lookup (the host's resolver) and each list's time limit.
 var (
-	receivingDNSBLLookup  = net.DefaultResolver.LookupHost
+	errReceivingDNSBLListed   = errors.New("peer is listed by Barracuda BRBL and SpamCop SCBL")
+	errReceivingDNSBLResolver = errors.New(receivingDNSBLResolverEnv + " must be off or a literal loopback IP and port, such as 127.0.0.1:53")
+)
+
+// Test hooks: the A lookup and each list's time limit.
+var (
+	receivingDNSBLLookup  = lookupReceivingDNSBL
 	receivingDNSBLTimeout = 2 * time.Second
 )
+
+// receivingDNSBLServer reads the resolver setting: ok is false when blocklists are off.
+func receivingDNSBLServer() (server netip.AddrPort, ok bool, err error) {
+	switch v := os.Getenv(receivingDNSBLResolverEnv); v {
+	case "", "off":
+		return netip.AddrPort{}, false, nil
+	default:
+		server, err := netip.ParseAddrPort(v)
+		if err != nil || server.Port() == 0 || server.Addr().Zone() != "" || !server.Addr().IsLoopback() {
+			return netip.AddrPort{}, false, errReceivingDNSBLResolver
+		}
+		return server, true, nil
+	}
+}
+
+// lookupReceivingDNSBL asks the configured loopback resolver, and nothing else, for host's
+// A records.
+func lookupReceivingDNSBL(ctx context.Context, host string) ([]string, error) {
+	server, ok, err := receivingDNSBLServer()
+	if err != nil || !ok {
+		return nil, errReceivingDNSBLResolver
+	}
+	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, server.String())
+	}}
+	ips, err := resolver.LookupIP(ctx, "ip4", host)
+	answers := make([]string, len(ips))
+	for i, ip := range ips {
+		answers[i] = ip.String()
+	}
+	return answers, err
+}
 
 // receivingDNSBLHits returns the names of the lists that list ip, in receivingDNSBLs order.
 // It never fails: a list that cannot be read counts as not listing the peer.
 func receivingDNSBLHits(ctx context.Context, ip string) []string {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil || !addr.Unmap().Is4() {
+		return nil
+	}
+	if _, ok, err := receivingDNSBLServer(); err != nil || !ok {
+		result := "off"
+		if err != nil {
+			result = "misconfigured"
+		}
+		logReceivingDNSBL("resolver", result)
 		return nil
 	}
 	octets := addr.Unmap().As4()
@@ -83,6 +150,123 @@ func receivingDNSBLHits(ctx context.Context, ip string) []string {
 		}
 	}
 	return hits
+}
+
+// receivingDNSBLVerdict looks a transaction's peer up once. The first bind stores the
+// verdict under STATE_DIR (tmpfs on an MX, keyed by a hash of the transaction ID and peer,
+// holding only list names); later RCPTs and accept reuse it until it is
+// receivingDNSBLVerdictAge old. Lookups take one of receivingDNSBLSlots host-wide slots.
+// Any failure to use the store only costs a repeat lookup.
+func receivingDNSBLVerdict(ctx context.Context, txID, ip string) []string {
+	if addr, err := netip.ParseAddr(ip); err != nil || !addr.Unmap().Is4() {
+		return nil
+	}
+	if _, ok, err := receivingDNSBLServer(); err != nil || !ok {
+		return receivingDNSBLHits(ctx, ip) // logs the off or misconfigured resolver; no store
+	}
+	dir := filepath.Join(config.StateDir(), "dnsbl")
+	sum := sha256.Sum256([]byte(txID + "\x00" + ip))
+	path := filepath.Join(dir, hex.EncodeToString(sum[:]))
+	if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) < receivingDNSBLVerdictAge {
+		if raw, err := os.ReadFile(path); err == nil {
+			if hits, ok := parseReceivingDNSBLVerdict(string(raw)); ok {
+				return hits
+			}
+		}
+	}
+	if os.MkdirAll(dir, 0o700) != nil {
+		return receivingDNSBLHits(ctx, ip)
+	}
+	release, ok := takeReceivingDNSBLSlot(dir)
+	if !ok {
+		logReceivingDNSBL("slots", "busy")
+		return nil
+	}
+	hits := receivingDNSBLHits(ctx, ip)
+	release()
+	verdict := strings.Join(hits, ",")
+	if tmp, err := os.CreateTemp(dir, "tmp-"); err == nil {
+		_, werr := tmp.WriteString(verdict)
+		if cerr := tmp.Close(); werr != nil || cerr != nil || os.Rename(tmp.Name(), path) != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}
+	sweepReceivingDNSBLVerdicts(dir)
+	return hits
+}
+
+func parseReceivingDNSBLVerdict(raw string) ([]string, bool) {
+	if raw == "" {
+		return nil, true
+	}
+	hits := strings.Split(raw, ",")
+	return hits, validReceivingRBL(hits)
+}
+
+// takeReceivingDNSBLSlot locks one free slot file without waiting.
+func takeReceivingDNSBLSlot(dir string) (release func(), ok bool) {
+	for i := range receivingDNSBLSlots {
+		f, err := os.OpenFile(filepath.Join(dir, "slot-"+strconv.Itoa(i)), os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			return nil, false
+		}
+		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+			return func() { _ = f.Close() }, true // closing releases the lock
+		}
+		_ = f.Close()
+	}
+	return nil, false
+}
+
+// sweepReceivingDNSBLVerdicts removes expired verdicts and abandoned temporary files.
+func sweepReceivingDNSBLVerdicts(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "slot-") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) >= receivingDNSBLVerdictAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// runReceivingDNSBLCheck is the MX launcher's startup check. A malformed resolver setting
+// refuses the start. Everything else only warns, because the lists must never stop mail: the
+// event log must take a line from this Go process, and each list must answer its RFC 5782
+// test entry (127.0.0.2) through the configured resolver, or it counts as not listed.
+func runReceivingDNSBLCheck(output io.Writer) error {
+	if os.Getenv("KYPOST_RECEIVING_REMOTE") == "" {
+		return errors.New("receiving dnsbl-check runs on a hosted MX only (KYPOST_RECEIVING_REMOTE)")
+	}
+	if err := receivingMultiEnv(); err != nil {
+		return err
+	}
+	_, ok, err := receivingDNSBLServer()
+	if err != nil {
+		return err
+	}
+	if path := os.Getenv(receivingEventLogEnv); path != "" {
+		if err := writeReceivingEvent(path, "mx dnsbl check", "actor", "mx-helper", "task_id", "native-receiving", "action", "check", "target", "event-log", "result", "ok"); err != nil {
+			_, _ = fmt.Fprintln(output, "warning: the MX event log cannot take a line; blocklist events will be lost:", err)
+		}
+	}
+	if !ok {
+		_, _ = fmt.Fprintln(output, "warning: "+receivingDNSBLResolverEnv+" is off; this MX checks no DNS blocklists")
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*receivingDNSBLTimeout)
+	defer cancel()
+	hits := receivingDNSBLHits(ctx, "127.0.0.2")
+	for _, list := range receivingDNSBLs {
+		if !slices.Contains(hits, list.name) {
+			_, _ = fmt.Fprintf(output, "warning: %s did not list its test entry through %s; it counts as not listed until it does\n", list.zone, os.Getenv(receivingDNSBLResolverEnv))
+		}
+	}
+	return nil
 }
 
 // receivingEventLogEnv names where an MX helper writes its log lines. Maddy discards a
@@ -144,8 +328,13 @@ func receivingRBL(ctx context.Context) []string {
 	return hits
 }
 
-// validReceivingRBL accepts the request field as sent: known list names, in list order,
-// each at most once.
+// validReceivingRBLField accepts the gateway request's field: exactly one known list. Both
+// lists never reach a cell, because the MX refuses that peer itself.
+func validReceivingRBLField(hits []string) bool {
+	return len(hits) == 1 && validReceivingRBL(hits)
+}
+
+// validReceivingRBL accepts known list names, in list order, each at most once.
 func validReceivingRBL(hits []string) bool {
 	next := 0
 	for _, hit := range hits {
