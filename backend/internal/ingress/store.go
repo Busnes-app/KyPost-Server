@@ -111,6 +111,11 @@ type Store struct {
 	orgOf          func(ctx context.Context, issuer, subject string) (string, error)
 	expiredAt      atomic.Int64
 	prunedBlocksAt atomic.Int64
+	// Short-lived PostgreSQL SchemaBytes cache (capacity.go) to avoid running
+	// pg_total_relation_size catalog scans on every email under the writer lock.
+	schemaBytesVal   atomic.Int64
+	schemaBytesAt    atomic.Int64
+	schemaBytesAdded atomic.Int64
 }
 
 const schema = `
@@ -505,7 +510,7 @@ func (s *Store) setRoute(ctx context.Context, r Route, recovery bool) error {
 	var tx *sql.Tx
 	var err error
 	if recovery {
-		tx, err = s.db.BeginTx(ctx, nil)
+		tx, err = s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.IngressRoute.Key(r.Address)), nil)
 	} else {
 		tx, err = s.admissionTx(ctx)
 	}

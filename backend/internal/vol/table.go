@@ -182,9 +182,15 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 	if (strings.HasPrefix(path, "mailboxes/") || strings.HasPrefix(path, "pickup/")) && own == "" {
 		return 0, errOwner
 	}
-	// kypg BeginTx takes the schema writer lock before the first query. This
-	// serializes directory usage + insertion even when the org key already exists.
-	tx, err := t.db.BeginTx(ctx, nil)
+	// Scope derived-document writes per owner so unrelated users never block
+	// one another on kypost_volumes while same-owner writes, photo directory
+	// limits, and reference publication still serialize. Platform documents
+	// (own == "") and purge retain the global exclusive schema writer.
+	txCtx := ctx
+	if !t.snapshot && own != "" {
+		txCtx = pgdialect.ScopedWrite(ctx, pgdialect.VolOwner.Key(own))
+	}
+	tx, err := t.db.BeginTx(txCtx, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -393,7 +399,13 @@ func (t *Table) Remove(ctx context.Context, path string, rev int64) error {
 	if rev <= 0 {
 		return ErrStale
 	}
-	res, err := t.db.ExecContext(ctx, `DELETE FROM documents WHERE root = ? AND path = ? AND revision = ?`, t.root, path, rev)
+	execCtx := ctx
+	if !t.snapshot {
+		if own, err := owner(path); err == nil && own != "" {
+			execCtx = pgdialect.ScopedWrite(ctx, pgdialect.VolOwner.Key(own))
+		}
+	}
+	res, err := t.db.ExecContext(execCtx, `DELETE FROM documents WHERE root = ? AND path = ? AND revision = ?`, t.root, path, rev)
 	if err != nil {
 		return err
 	}
