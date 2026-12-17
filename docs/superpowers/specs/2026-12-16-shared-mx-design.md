@@ -314,6 +314,14 @@ feedback listener, the `8gib` profile splits into 18/3 mailbox and 6/1 feedback 
     - a mutation that drops `IPAddressDeny` fails the test.
 - **Egress least privilege on the MX** (Owner decision 6). nftables `output` allows:
   - `wg0` to the gateway nodes' `/32`s on TCP 2600;
+  - **WireGuard itself:** UDP from the MX's own listen port (inventory `port`, default 51820) to
+    each linked gateway node's public endpoint address and its `port`, on the public interface,
+    IPv4 and IPv6 as the inventory lists them. Today's mesh render has only `input` and `forward`
+    chains (its `output` policy is accept), so nothing allows this yet: the C1 change that adds the
+    MX `output` chain must render this rule from the links file, with a mutation that drops it and
+    fails the link test. Kernel WireGuard sockets have no owning user, so the rule matches
+    addresses and ports, not `skuid`. Replies come back through the existing per-peer `input`
+    accept;
   - DNS on UDP/TCP 53 to any address, **from the local resolver's user only** (`meta skuid`). Each
     MX runs its own recursive resolver (Unbound, from the package mirror) bound to loopback,
     because the blocklist below answers only registered resolver addresses ("DNS blocklists");
@@ -690,7 +698,11 @@ credential.
    (`scripts/start-receiving.sh:92-100`). So the install runs `docker compose restart` (a 45 s
    gap on that host while the other MX accepts). The 3-hour offset keeps the two hosts from
    restarting together. Then the external probe confirms that each host **serves** the new
-   serial on every name it holds. Alert thresholds are in Ops (digest at 7–14 days, page under 7).
+   serial on every name it holds.
+8. **Forced run.** The timers are for routine renewal only. A new or rekeyed host can't wait for
+   them, so the renewer has a one-shot run for one host (`krotri-mx-renew --now <host>`, started
+   from Usagi), and the MX's pull unit can be started once by hand. The rebuild runbook (Ops)
+   uses both. Alert thresholds are in Ops (digest at 7–14 days, page under 7).
 
 Rejected: a renewer that pushes over SSH (fleet servers hold no keys into each other); the MX
 running ACME itself (it would hold a DNS credential); and an age-encrypted key from the renewer
@@ -779,7 +791,7 @@ reject only when both lists agree.**
   | Signal | Route |
   |---|---|
   | Both MX hosts' SMTP probes failing (after go) | Page: no mail is being accepted |
-| One MX host's SMTP probe failing (after go) | Digest; page after 30 min (the region is down to one host) |
+  | One MX host's SMTP probe failing (after go) | Digest; page after 30 min (the region is down to one host) |
   | Port 25 answering before go | Page |
   | MX host unreachable | Digest, plus the probe page above when open |
   | Deferral rate for one cell above 20% for 15 min | Page: that cell is not receiving |
@@ -787,7 +799,7 @@ reject only when both lists agree.**
   | WireGuard handshake to a gateway node older than 180 s | Digest (the cell's other gateway node carries the mail) |
   | Both gateway nodes of a cell stale | Page |
   | SMTP certificate under 7 days | Page; 7–14 days digest |
-| Renewer run failed, or the MX refused a pulled certificate | Digest |
+  | Renewer run failed, or the MX refused a pulled certificate | Digest |
   | Gateway pin with under 14 days left (replica warning, RS:545-547) | Digest |
   | Container OOM kill or restart loop | Digest; page if it repeats within 15 min |
   | journald or disk above 85% | Page (existing `FleetDiskPressure`) |
@@ -798,8 +810,14 @@ reject only when both lists agree.**
     `mx/eu.remote.json`);
   - a new gateway key ("Key rotation, replacement and rebuild");
   - a new WireGuard key via `mesh add`;
-  - the certificate re-issued. Target: under one hour, during which senders queue. The target is
-  unproven until the staging drill.
+  - the certificate re-issued at once, not on the timers: a new key and CSR on the new host;
+    Usagi copies the CSR into the renewer's config and runs the renewer for that host now
+    (`krotri-mx-renew --now <host>` over Usagi's SSH to the renewer host); then Usagi starts the
+    MX's pull unit once (`systemctl start krotri-mx-cert-pull`) instead of waiting up to 6 hours;
+  - the external probe confirms the new serial on every name.
+
+  Target: under one hour from host creation to serving mail, including the forced renewal and
+  pull. During it, the other MX accepts mail. The target is unproven until the staging drill.
 - **Patching.** `unattended-upgrades` for security updates; reboots in the weekly maintenance
   slot (Tuesday 21:00–22:00 ET), one MX host at a time, so receiving doesn't pause. Use `NEEDRESTART_MODE=l` as on other fleet hosts.
 - **Diagnostics.** Add the MX to ky-cells' `fleet-diag` inventory as its own target, with the same
@@ -1045,7 +1063,7 @@ The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
 | Cell outage drill | Step 10 | Before go | Stopping the cell's receiving tier gives `451` at `RCPT`; recovery delivers the retry |
 | Gateway revocation drill | Step 10 | Before go | `receiving gateway revoke` cuts the MX off on the next connection (RS:549) |
 | No mail at rest | Step 10, then quarterly | Before go | Canary search finds nothing after normal runs, `SIGKILL` and OOM |
-| Rebuild drill | Staging | Before go | Rebuild under one hour with routine-rotation enrolment |
+| Rebuild drill | Staging | Before go | Rebuild under one hour with routine-rotation enrolment, including a new CSR, the forced renewer run and a manual pull; the probe sees the new serial within the hour |
 | Certificate renewal | ky-cells (step 4b), then staging | PR, then before go | The MX refuses a certificate for another key, extra or missing names, a bad chain or an older expiry; after a real renewal each host serves the new serial |
 | DNS blocklists | KyPost (step 3), then step 10 | PR, then before go | Profile names exactly BRBL and SCBL; a peer on both is refused before DATA; on one, the cell sees the symbol; on neither, nothing changes |
 | Production re-run | Step 11 | Before go | Steps 6–10 pass on the production cell |
