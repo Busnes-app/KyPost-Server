@@ -53,7 +53,7 @@ func TestSweepBodiesSkipsLiveObjectsAndSweepsExpired(t *testing.T) {
 		t.Fatal(err)
 	}
 	var expiredObj string
-	if err := s.db.QueryRow(`SELECT object FROM body_tombstones ORDER BY rowid DESC LIMIT 1`).Scan(&expiredObj); err != nil {
+	if err := s.db.QueryRow(`SELECT object FROM body_tombstones ORDER BY object DESC LIMIT 1`).Scan(&expiredObj); err != nil {
 		t.Fatal(err)
 	}
 	oldAt := time.Now().Add(-BodyRetention - time.Hour).Unix()

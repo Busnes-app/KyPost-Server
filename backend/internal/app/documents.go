@@ -162,7 +162,14 @@ func startDocuments(ctx context.Context, configDir, stateDir, secretDir, mode st
 		return nil, err
 	}
 	mounted, started = true, true
-	return func() { releaseState(); releaseConfig(); releaseOrgCache(); releaseAccounts(); _ = db.Close(); unprovision() }, nil
+	return func() {
+		releaseState()
+		releaseConfig()
+		releaseOrgCache()
+		releaseAccounts()
+		_ = db.Close()
+		unprovision()
+	}, nil
 }
 
 // TableOptions derives ownership from retained identities, never request fields.

@@ -7,8 +7,8 @@ import "github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 // hold zero dedicated connections and use maxRetainedPostgresNativeClients.
 // External IMAP sessions use their separate cache and explicit Close.
 const (
-	maxRetainedPollerResources         = 64
-	maxRetainedPostgresNativeClients   = 8192
+	maxRetainedPollerResources       = 64
+	maxRetainedPostgresNativeClients = 8192
 )
 
 func nativePollerClientLimit() int {
