@@ -542,6 +542,9 @@ intake queue so that a cell lost after RCPT cannot strand a mixed-cell transacti
 
 Rotation: generate a new key on the host and `add` it under the same ID (at most two live pins
 per ID). Switch the host's remote file to it, then `receiving gateway revoke <id> <old-pin>`.
+`receiving gateway list <id>` is read-only: it prints one line per live pin of that ID,
+`<pin> <expiry date>`, and nothing for an unknown, retired or fully revoked ID. A rotation
+across several cells resumes from it: a cell that already lists the new pin is done.
 Pins also expire after 90 days; a replica logs a warning on each connection from a pin with
 fewer than 14 days left. `receiving gateway retire <id>` revokes every pin of a decommissioned
 or compromised host and never takes that ID again. A key that was ever enrolled is never
@@ -588,7 +591,9 @@ hosted build on the replicas; public release images refuse multi mode:
   `receiving`/`rspamd` pair with the next address and port.
 - **MX host:** `docker-compose.mx.yml`, alone, on each MX host. Set `KYPOST_STAFF_ORG_ID`,
   `KYPOST_RECEIVING_HOSTNAME`, `KYPOST_SMTP_BIND` (and `KYPOST_SMTP_PORT`, default 25),
-  `KYPOST_MADDY_BINARY`, `KYPOST_RECEIVING_TLS_DIR` and `KYPOST_MX_DIR`. `KYPOST_MX_DIR` holds
+  `KYPOST_MADDY_BINARY`, `KYPOST_MADDY_SHA256`, `KYPOST_RECEIVING_TLS_DIR` and `KYPOST_MX_DIR`.
+  `KYPOST_MADDY_SHA256` is the engine's pinned hash; on a hosted MX the launcher checks the
+  mounted binary against it, not against the built-in 0.9.5 hash. `KYPOST_MX_DIR` holds
   `mx.key` (step 2) and `remote.json` naming `/kypost/mx/mx.key`, both `0600` and owned by uid
   1000. The host keeps Maddy's state and its profile in memory only. `start-receiving.sh`
   fetches the profile from a replica at start and every 5 minutes, and restarts Maddy only when
@@ -598,6 +603,31 @@ hosted build on the replicas; public release images refuse multi mode:
   binary, and the proxy supplies the socket peer address. Keep the state directory private.
   Run two MX hosts per cell, at equal MX preference
   ([per-cell design](superpowers/specs/2026-11-28-receiving-worker-cells-design.md)).
+- **Shared MX host** (outside every cell,
+  [shared MX design](superpowers/specs/2026-12-16-shared-mx-design.md)):
+  `docker-compose.mx-host.yml`, alone, plus `docker-compose.mx-8gib.yml` on an 8 GiB host. It is
+  a standalone file, not an overlay, with host networking and no published ports: the proxy
+  listens dual-stack on `[::]:2525`, sees each sender's real address, and the host's nftables
+  alone decide whether port 25 reaches it. Set the same variables as `docker-compose.mx.yml`
+  except `KYPOST_SMTP_BIND`/`KYPOST_SMTP_PORT`, plus `KYPOST_IMAGE_DIGEST`, the admitted
+  `ghcr.io/busnes-app/hosted/kypost` digest (64 hex digits); the release pins supply it and
+  `KYPOST_MADDY_SHA256`. The host that serves a feedback domain adds
+  `docker-compose.mx-host-feedback.yml` (`[::]:2526`). A host without it renders no feedback
+  listener and keeps its whole session budget for mailbox mail, even when the cell returns a
+  feedback domain. Container logs go to journald.
+- **MX proxy budget:** the proxy counts TCP sessions from accept, before any SMTP command.
+  With the feedback listener, it splits the profile's session limit the way the generated
+  Maddy profile does (a quarter for feedback, the rest for mailbox mail). Idle feedback
+  connections therefore never take a mailbox slot. The per-peer cap spans both listeners.
+- **MX metrics:** the proxy logs `mx proxy session` on every admit, refusal (`reason`
+  `listener`, `peer` or `global`) and release, with the listener (`mailbox` or `feedback`) and
+  the sessions in use, never an address. The host timer passes one window of the MX
+  container's own journal (`journalctl CONTAINER_NAME=... -o cat`) to
+  `scripts/mx-proxy-metrics.py --ceiling <profile sessions>`. It prints window totals as
+  node_exporter textfile gauges: `kypost_mx_proxy_sessions`, `kypost_mx_proxy_refusals`,
+  `kypost_mx_proxy_sessions_in_use` (at the window's last line), and `kypost_mx_proxy_bad_lines`
+  (proxy-shaped lines that were malformed and skipped). The counts are best-effort: any
+  process in the container could write a line of the same shape.
 
 ### Receiving receipts
 

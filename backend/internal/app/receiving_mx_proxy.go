@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -79,7 +81,14 @@ func runMXProxy(args []string) error {
 		return err
 	}
 	defer listener.Close()
-	admission := newMXProxyAdmission(global, perIP)
+	// The feedback listener gets its own slice of the session budget, the same split the
+	// generated Maddy profile uses (partitionLimit), so idle feedback connections can never
+	// take a mailbox slot, nor mailbox connections a feedback one.
+	feedback := 0
+	if feedbackAddr.IsValid() {
+		_, feedback = partitionLimit(global, 4)
+	}
+	admission := newMXProxyAdmission(global, perIP, feedback)
 	if !feedbackAddr.IsValid() {
 		return serveMXProxyWithAdmission(listener, mxSocket(config.StateDir()), admission, mxSessionLifetime)
 	}
@@ -98,43 +107,83 @@ func runMXProxy(args []string) error {
 	return <-errs
 }
 
+// mxProxyAdmission counts TCP sessions, which the proxy takes on accept, before any SMTP
+// command. Each listener has its own ceiling (mailbox: global minus feedback), so one
+// listener's idle connections cannot exhaust the other's; the per-peer cap spans both.
 type mxProxyAdmission struct {
 	mu            sync.Mutex
 	active        int
+	listeners     map[string]int // sessions in use per listener
+	ceilings      map[string]int
 	peers         map[netip.Prefix]int
 	global, perIP int
+	log           *slog.Logger
 }
 
-func newMXProxyAdmission(global, perIP int) *mxProxyAdmission {
+// newMXProxyAdmission splits global sessions: feedback for the feedback listener (0 when the
+// host has none) and the rest for mailbox mail.
+func newMXProxyAdmission(global, perIP, feedback int) *mxProxyAdmission {
 	return &mxProxyAdmission{
-		peers:  make(map[netip.Prefix]int),
-		global: global,
-		perIP:  perIP,
+		listeners: make(map[string]int),
+		ceilings:  map[string]int{"mailbox": global - feedback, "feedback": feedback},
+		peers:     make(map[netip.Prefix]int),
+		global:    global,
+		perIP:     perIP,
+		log:       slog.Default(),
 	}
 }
 
-func (a *mxProxyAdmission) admit(peer netip.Prefix) bool {
+// admit takes a session slot for peer on target's listener and reports whether it did.
+func (a *mxProxyAdmission) admit(peer netip.Prefix, target string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.active >= a.global || a.peers[peer] >= a.perIP {
+	switch {
+	case a.listeners[target] >= a.ceilings[target]:
+		a.logSession("refuse", target, "listener")
+		return false
+	case a.active >= a.global: // unreachable while the ceilings sum to global; kept as the host bound
+		a.logSession("refuse", target, "global")
+		return false
+	case a.peers[peer] >= a.perIP:
+		a.logSession("refuse", target, "peer")
 		return false
 	}
 	a.active++
+	a.listeners[target]++
 	a.peers[peer]++
+	a.logSession("admit", target, "")
 	return true
 }
 
-func (a *mxProxyAdmission) release(peer netip.Prefix) {
+func (a *mxProxyAdmission) release(peer netip.Prefix, target string) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.active--
+	a.listeners[target]--
 	a.peers[peer]--
 	if a.peers[peer] == 0 {
 		delete(a.peers, peer)
 	}
-	a.mu.Unlock()
+	a.logSession("release", target, "")
+}
+
+// logSession writes one count-only line per admit, refuse and release, which the MX host's
+// metrics collector (scripts/mx-proxy-metrics.py) turns into counters. It never names the
+// peer, an address or a domain: target is the listener ("mailbox" or "feedback"), and
+// sessions is the count in use afterwards. Called under a.mu, so lines are in count order.
+func (a *mxProxyAdmission) logSession(action, target, reason string) {
+	attrs := []any{"actor", "mx-proxy", "task_id", "native-receiving", "action", action, "target", target, "sessions", strconv.Itoa(a.active)}
+	if reason != "" {
+		attrs = append(attrs, "reason", reason)
+	}
+	a.log.Info("mx proxy session", attrs...)
 }
 
 func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admission *mxProxyAdmission, lifetime time.Duration) error {
+	target := "mailbox"
+	if filepath.Base(socket) == filepath.Base(mxFeedbackSocket("")) {
+		target = "feedback"
+	}
 	for {
 		client, err := listener.AcceptTCP()
 		if err != nil {
@@ -147,7 +196,7 @@ func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admissi
 			bits = 64
 		}
 		peer := netip.PrefixFrom(ip, bits).Masked()
-		if !admission.admit(peer) {
+		if !admission.admit(peer, target) {
 			// No workers or buffers are allocated for over-budget clients.
 			_ = client.Close()
 			continue
@@ -155,7 +204,7 @@ func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admissi
 		go func() {
 			defer func() {
 				_ = client.Close()
-				admission.release(peer)
+				admission.release(peer, target)
 			}()
 			bridgeMX(client, socket, deadline)
 		}()

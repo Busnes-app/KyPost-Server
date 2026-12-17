@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -559,7 +560,7 @@ func TestReceivingTLSRefusedOutsideMultiMode(t *testing.T) {
 		if err := runReceivingServe([]string{"--tls", "127.0.0.1:2526"}); !errors.Is(err, errReceivingSingle) {
 			t.Errorf("%q: serve --tls: %v", mode, err)
 		}
-		for _, args := range [][]string{{"add", "mx-a", pin}, {"revoke", "mx-a", pin}, {"retire", "mx-a"}, {"server-pin"}} {
+		for _, args := range [][]string{{"add", "mx-a", pin}, {"revoke", "mx-a", pin}, {"retire", "mx-a"}, {"list", "mx-a"}, {"server-pin"}} {
 			if err := runReceivingGateway(args, io.Discard); !errors.Is(err, errReceivingSingle) {
 				t.Errorf("%q: gateway %v: %v", mode, args, err)
 			}
@@ -690,6 +691,54 @@ func TestReceivingGatewayKeys(t *testing.T) {
 	out.Reset()
 	if err := runReceivingGateway([]string{"add", "mx-a", pin}, &out); err != nil || !strings.HasPrefix(out.String(), "enrolled mx-a until ") {
 		t.Fatalf("%q %v", out.String(), err)
+	}
+
+	// list is read-only and prints each live pin with its expiry date, never a key.
+	expiry := time.Now().Add(tenancy.PinLifetime).UTC().Format(time.DateOnly)
+	_, second := f.key(t, "b", "")
+	if err := runReceivingGateway([]string{"add", "mx-a", second}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	_, other := f.key(t, "c", "mx-b")
+	var rows int
+	countRows := func() {
+		t.Helper()
+		if err := f.db.QueryRow(`SELECT COUNT(*) FROM receiving_gateways`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	countRows()
+	before := rows
+	out.Reset()
+	if err := runReceivingGateway([]string{"list", "mx-a"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 || !slices.Contains(lines, pin+" "+expiry) || !slices.Contains(lines, second+" "+expiry) || strings.Contains(out.String(), other) {
+		t.Fatalf("list mx-a printed %q, want both live pins with %s", out.String(), expiry)
+	}
+	if strings.Contains(out.String(), "PRIVATE") || strings.Contains(out.String(), "BEGIN") {
+		t.Fatal("list printed key material")
+	}
+	if err := runReceivingGateway([]string{"revoke", "mx-a", pin}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := runReceivingGateway([]string{"list", "mx-a"}, &out); err != nil || out.String() != second+" "+expiry+"\n" {
+		t.Fatalf("after revoke list printed %q %v", out.String(), err)
+	}
+	countRows()
+	if rows != before {
+		t.Fatalf("list changed the gateway table: %d rows, then %d", before, rows)
+	}
+	out.Reset()
+	if err := runReceivingGateway([]string{"list", "mx-unknown"}, &out); err != nil || out.Len() != 0 {
+		t.Fatalf("unknown ID listed %q %v", out.String(), err)
+	}
+	for _, args := range [][]string{{"list"}, {"list", "maddy-local"}, {"list", "MX"}, {"list", "mx-a", "extra"}} {
+		if err := runReceivingGateway(args, io.Discard); err == nil {
+			t.Errorf("accepted %v", args)
+		}
 	}
 }
 
@@ -885,5 +934,40 @@ func TestReceivingTLSUsesMLDSA65AndInteroperatesWithLegacyEd25519(t *testing.T) 
 		if _, err := readReceivingKey(badPath); err == nil {
 			t.Errorf("readReceivingKey accepted disallowed key type %s", name)
 		}
+	}
+}
+
+// A host started without the proxy's --feedback listener (shared MX design, MX 2) renders no
+// feedback socket or partition even when the cell returns a feedback domain, and keeps the
+// whole session budget for mailbox mail. With the listener the split profile renders.
+func TestHostedMXFeedbackPartitionOnlyWithListener(t *testing.T) {
+	f := multiReceivingFixture(t)
+	f.r.feedbackDomain = testFeedbackDomain
+	key, _ := f.key(t, "a", "mx-a")
+	addr, _ := f.serve(t)
+	f.remote(t, key, []string{addr})
+	t.Setenv(mxProfileEnv, "16gib")
+	cert, certKey, leaf := receivingTestCertificate(t, t.TempDir())
+	render := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := runReceivingConfig([]string{"127.0.0.1:2525", leaf.DNSNames[0], cert, certKey}, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	t.Setenv(mxFeedbackListenEnv, "")
+	plain := render()
+	if strings.Contains(plain, mxFeedbackSocket(config.StateDir())) || strings.Contains(plain, testFeedbackDomain) || strings.Contains(plain, "kypost_feedback") {
+		t.Fatalf("a host without --feedback rendered the feedback listener:\n%s", plain)
+	}
+	if !strings.Contains(plain, "all concurrency 64\n        ip concurrency 8\n        all rate 6000 1m\n        ip rate 600 1m") {
+		t.Fatalf("a host without --feedback partitioned its mailbox budget:\n%s", plain)
+	}
+	t.Setenv(mxFeedbackListenEnv, "[::]:2526")
+	split := render()
+	if !strings.Contains(split, `smtp "unix://`+mxFeedbackSocket(config.StateDir())+`" {`) || !strings.Contains(split, "destination "+testFeedbackDomain+" { deliver_to &kypost_feedback_bind }") ||
+		!strings.Contains(split, "all concurrency 48") {
+		t.Fatalf("the feedback host did not render the split profile:\n%s", split)
 	}
 }
