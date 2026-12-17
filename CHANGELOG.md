@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Added
+
+- Hosted MX DNS blocklists (multi-tenant only): the generated hosted Maddy profile checks Barracuda BRBL and SpamCop SCBL (IPv4) and refuses a sender at `MAIL FROM` only when both list it. Self-hosted receiving profiles are unchanged.
+
 ### Fixed
 
 - Native encrypted contact photos now share the address book transfer limits. Busy clients receive a retry interval.

@@ -67,6 +67,16 @@ func TestHostedMXWire(t *testing.T) {
 	}
 	// Shorter test clocks, same directives and binary as the hosted profile.
 	cfg := strings.Replace(profile.String(), "read_timeout 30s", "read_timeout 500ms", 1)
+	// The DNS blocklists query the public lists, so only DNSBL_PROOF=true keeps them, and then
+	// runs only the blocklist subtest: 127.0.0.2 is every RFC 5782 list's test entry, listed on
+	// both, and 127.0.0.1 is listed on neither.
+	dnsblProof := os.Getenv("DNSBL_PROOF") == "true"
+	if !dnsblProof {
+		if !strings.Contains(cfg, hostedDNSBL) {
+			t.Fatal("hosted profile lacks the DNS blocklist check")
+		}
+		cfg = strings.Replace(cfg, hostedDNSBL, "", 1)
+	}
 	conf := filepath.Join(root, "maddy.conf")
 	if err := os.WriteFile(conf, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
@@ -99,9 +109,9 @@ func TestHostedMXWire(t *testing.T) {
 	go func() { _ = serveMXProxy(ln, mxSocket(root), 4, 1, lifetime) }()
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
-	connect := func(t *testing.T) *smtp.Client {
+	connectFrom := func(t *testing.T, peer byte) *smtp.Client {
 		t.Helper()
-		dial := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}, Timeout: time.Second}
+		dial := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, peer)}, Timeout: time.Second}
 		conn, err := dial.Dial("tcp", ln.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -116,6 +126,19 @@ func TestHostedMXWire(t *testing.T) {
 			t.Fatal(err)
 		}
 		return c
+	}
+	connect := func(t *testing.T) *smtp.Client { t.Helper(); return connectFrom(t, 2) }
+	if dnsblProof {
+		t.Run("dnsbl", func(t *testing.T) {
+			err := connectFrom(t, 2).Mail("sender@outside.test")
+			if err == nil || !strings.HasPrefix(err.Error(), "554 ") || !strings.Contains(err.Error(), "Listed by Barracuda BRBL") || !strings.Contains(err.Error(), "Listed by SpamCop SCBL") {
+				t.Fatalf("a peer on both lists got %v at MAIL FROM, want 554 naming both", err)
+			}
+			if err := connectFrom(t, 1).Mail("sender@outside.test"); err != nil {
+				t.Fatalf("a peer on neither list was refused: %v", err)
+			}
+		})
+		return
 	}
 	data := func(t *testing.T, c *smtp.Client) io.WriteCloser {
 		t.Helper()

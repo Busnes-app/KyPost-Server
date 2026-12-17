@@ -547,6 +547,17 @@ fewer than 14 days left. `receiving gateway retire <id>` revokes every pin of a 
 or compromised host and never takes that ID again. A key that was ever enrolled is never
 enrolled again. A revocation applies to the next connection.
 
+DNS blocklists (hosted MX only, [shared MX design](superpowers/specs/2026-12-16-shared-mx-design.md#dns-blocklists-owner-decision-8-free-lists-at-launch)):
+the hosted profile's mailbox listener runs Maddy's `check.dnsbl` against Barracuda BRBL
+(`b.barracudacentral.org`) and SpamCop SCBL (`bl.spamcop.net`), IPv4 senders only. A `127.0.0.2`
+listing scores 1 per list; a peer on both lists is refused at `MAIL FROM` with
+`554 5.7.0 Listed by Barracuda BRBL; Listed by SpamCop SCBL`, and a peer on one list is
+accepted as usual. The lookups use the MX host's own resolver, which must be registered with
+Barracuda. Maddy fails the session if a lookup errors (a timeout or `SERVFAIL` gives a `451`),
+so watch the resolver. Self-hosted profiles have no blocklist check. The live proof is
+`DNSBL_PROOF=true MADDY_PROOF_BINARY=... go test ./internal/app -run '^TestHostedMXWire$'`,
+which needs public DNS.
+
 Org storage quotas: an org's `mailboxBytes` (per mailbox) and `storageBytes` (all of the org's
 mailboxes) from KyIdentity's entitlements are checked with the mailbox's own quota, mail waiting
 in the buffer counted. Past either, the recipient gets the same `452 4.2.2 Mailbox full` (exit 9).
