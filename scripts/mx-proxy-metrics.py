@@ -71,5 +71,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ceiling", type=int, default=64, help="the profile's session limit (default 64, the 16gib profile)")
     options = parser.parse_args()
-    stdin = open(sys.stdin.fileno(), encoding="utf-8", errors="replace", closefd=False)
-    sys.stdout.write(render(*collect(stdin, options.ceiling)))
+    with open(sys.stdin.fileno(), encoding="utf-8", errors="replace", closefd=False) as stdin:
+        sys.stdout.write(render(*collect(stdin, options.ceiling)))
