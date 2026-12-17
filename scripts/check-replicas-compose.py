@@ -316,5 +316,6 @@ assert hx8["environment"]["KYPOST_RECEIVING_PROFILE"] == "8gib" and hx8["mem_lim
 result = compose([host_file, "docker-compose.mx-host-feedback.yml"], base_env | host_env)
 assert result.returncode == 0, result.stderr
 hxf = json.loads(result.stdout)["services"]["mx"]
-assert hxf["environment"].pop("KYPOST_RECEIVING_FEEDBACK_LISTEN") == "[::]:2526" and hxf == hx, "the MX host feedback overlay does more than open [::]:2526"
+feedback_listen = hxf["environment"].pop("KYPOST_RECEIVING_FEEDBACK_LISTEN", None)
+assert feedback_listen == "[::]:2526" and hxf == hx, "the MX host feedback overlay does more than open [::]:2526"
 print("PASS hosted: the shared MX host runs the pinned image on the host network with no published port, the MX hardening and only its documented inputs")
