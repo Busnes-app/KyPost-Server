@@ -53,7 +53,7 @@ func TestNativeRetiredRelayDomainKeepsHistoricalJobsValid(t *testing.T) {
 	if err = store.CompleteOutbound(ctx, master, id, 0, claim, &textproto.Error{Code: 550, Msg: "permanent rejection"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test"}); err != nil {
+	if _, err = mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err = domains.RetireDomain(ctx, "second.test", s.dirs.State, keyPath); err != nil {
@@ -70,27 +70,27 @@ func TestNativeRetiredRelayDomainKeepsHistoricalJobsValid(t *testing.T) {
 	if _, err = s.Collect(); err != nil {
 		t.Fatal("snapshot after re-add refused", err)
 	}
-	readded, err := mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test", "second.test"})
+	readded, err := mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test", "second.test"}, false)
 	if err != nil || len(readded.RetiredDomains) != 0 || readded.Generation != relay.Generation {
 		t.Fatal("relay re-add", readded, err)
 	}
 	if _, err = s.Collect(); err != nil {
 		t.Fatal("snapshot with the domain back on the relay refused", err)
 	}
-	if _, err = mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test"}); err != nil {
+	if _, err = mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err = domains.RetireDomain(ctx, "second.test", s.dirs.State, keyPath); err != nil {
 		t.Fatal(err)
 	}
 	// The relay may not still send for a retired domain.
-	if _, err = mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test", "second.test"}); err != nil {
+	if _, err = mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test", "second.test"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.Collect(); err == nil {
 		t.Fatal("live relay domain that is retired accepted")
 	}
-	if _, err = mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test"}); err != nil {
+	if _, err = mailmsg.SetDomainRelayDomains(ctx, configPath, keyPath, []string{"example.test"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.Collect(); err != nil {

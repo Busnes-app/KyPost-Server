@@ -67,7 +67,7 @@ func TestDKIMKeysCreatedOncePerDirectDomain(t *testing.T) {
 	if err != nil || again.Generation == first.Generation || !slices.EqualFunc(again.DKIM, first.DKIM, sameDKIM) {
 		t.Fatal("saving the same profile changed keys", err)
 	}
-	added, err := SetDomainRelayDomains(ctx, path, keyPath, []string{"a.test", "b.test", "example.test"})
+	added, err := SetDomainRelayDomains(ctx, path, keyPath, []string{"a.test", "b.test", "example.test"}, false)
 	if err != nil || added.Generation != again.Generation {
 		t.Fatal("domains-only edit rotated the generation", err)
 	}
@@ -266,7 +266,9 @@ func TestDKIMSignedHeaders(t *testing.T) {
 	if rest != msg {
 		t.Fatal("signing changed the message bytes")
 	}
-	want := "from:to:cc:subject:date:message-id:reply-to:in-reply-to:references:mime-version:content-type:content-transfer-encoding:from"
+	// Every listed field once more than present; absent ones (Sender, the
+	// server-owned two) once, so adding them breaks the signature.
+	want := "from:from:sender:reply-to:reply-to:to:to:cc:cc:subject:subject:date:date:message-id:message-id:in-reply-to:in-reply-to:references:references:mime-version:mime-version:content-type:content-type:content-transfer-encoding:content-transfer-encoding:x-kypost-delivery-id:feedback-id"
 	got := strings.ToLower(tags["h"])
 	// Order inside h= is free; compare as multisets with From oversigned.
 	gotList, wantList := strings.Split(got, ":"), strings.Split(want, ":")

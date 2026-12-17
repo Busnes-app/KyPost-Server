@@ -88,7 +88,7 @@ func LoadFeedbackSigner(path, domain, code, selector string) (FeedbackSigner, er
 }
 
 // SignFeedback stamps the final wire copy, then signs under the customer key
-// (required in direct mode) and the cell key. A local delivery can have no
+// (required when the profile Signs) and the cell key. A local delivery can have no
 // customer transport profile, in which case only the cell signs.
 func (c DomainRelay) SignFeedback(from string, raw []byte, id string, system bool, signer FeedbackSigner) ([]byte, error) {
 	normalized, err := NormalizeSMTPMessage(raw)
@@ -112,7 +112,7 @@ func (c DomainRelay) signFeedback(from string, raw []byte, id string, system boo
 	}
 	_, domain, _ := strings.Cut(from, "@")
 	domain = strings.ToLower(domain)
-	if _, ok := c.dkimKey(domain, DKIMActive); ok || c.Mode == "direct" {
+	if _, ok := c.dkimKey(domain, DKIMActive); ok || c.Signs() {
 		stamped, err = c.dkimSign(domain, stamped)
 		if err != nil {
 			return nil, err

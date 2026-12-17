@@ -439,7 +439,7 @@ Short-lived processes (`kypost-server receiving bind|accept`, run per transactio
 the receiver) open the database per invocation: one open, one schema check and point
 reads. That is O(1); it replaces today's two whole-file reads per invocation.
 
-The relay key and version check (`mailmsg.ReadDomainRelay`, runtime v2 only) is
+The relay key and version check (`mailmsg.ReadDomainRelay`, runtime v2, or v3 for a signing relay) is
 unchanged. The relay stays a sealed file, and its `Generation` is not authority
 stored here.
 

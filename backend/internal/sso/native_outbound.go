@@ -233,6 +233,12 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				case !relay.Sends(domain):
 					relay = mailmsg.DomainRelay{}
 					relayErr = ErrNativeOutboundStale
+				case !relay.Signs() && config.HostedCell():
+					// Hosted cells sign relay mail themselves (out1 holds no
+					// customer key); an unsigned relay profile holds mail until
+					// it is saved again, which turns signing on.
+					relay = mailmsg.DomainRelay{}
+					relayErr = mailmsg.ErrDomainRelay
 				}
 				key, err := cryptutil.LoadKey(s.keyPath())
 				if errors.Is(err, os.ErrNotExist) && !exists {
@@ -794,6 +800,10 @@ func (s NativeOutbound) submitDelivery(ctx context.Context, c nativeOutboundClai
 		return "", directID, s.deliverLocal(ctx, c, raw)
 	case directID != "" && direct:
 		return "", directID, c.relay.DeliverDirect(c.from, c.delivery.Recipients, raw, directID, c.system, signer)
+	case directID != "":
+		// SignFeedback already signed with the customer key.
+		messageID, err = c.relay.DeliverSignedID(c.from, c.delivery.Recipients, raw)
+		return messageID, directID, err
 	default:
 		messageID, err = c.relay.DeliverID(c.from, c.delivery.Recipients, raw)
 		return messageID, directID, err

@@ -231,7 +231,7 @@ func TestNativeRetirementWaitsForQueuedOutbox(t *testing.T) {
 	if err = sender.Queue(ctx, u.ID, id, job); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = mailmsg.SetDomainRelayDomains(ctx, filepath.Join(sender.ConfigDir, "native-relay.json"), sender.keyPath(), []string{"other.test"}); err != nil {
+	if _, err = mailmsg.SetDomainRelayDomains(ctx, filepath.Join(sender.ConfigDir, "native-relay.json"), sender.keyPath(), []string{"other.test"}, false); err != nil {
 		t.Fatal(err)
 	}
 	life := NewLifecycleStore(sender.ConfigDir)
@@ -285,7 +285,7 @@ func TestNativeOutboundRecoverEndsOrRetriesByDomain(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "relay-removed":
-				if _, err = mailmsg.SetDomainRelayDomains(ctx, filepath.Join(sender.ConfigDir, "native-relay.json"), sender.keyPath(), []string{"other.test"}); err != nil {
+				if _, err = mailmsg.SetDomainRelayDomains(ctx, filepath.Join(sender.ConfigDir, "native-relay.json"), sender.keyPath(), []string{"other.test"}, false); err != nil {
 					t.Fatal(err)
 				}
 			case "lapsed":
@@ -360,14 +360,14 @@ func TestNativeOutboundFromMustBeARelayDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, err := mailmsg.SetDomainRelayDomains(ctx, path, sender.keyPath(), []string{"second.test", "example.test"})
+	after, err := mailmsg.SetDomainRelayDomains(ctx, path, sender.keyPath(), []string{"second.test", "example.test"}, false)
 	if err != nil || after.Generation != before.Generation || !slices.Equal(after.Domains, []string{"example.test", "second.test"}) {
 		t.Fatal("adding a relay domain changed the generation", after, err)
 	}
 	if err = queue(); err != nil {
 		t.Fatal("From on an added relay domain refused", err)
 	}
-	removed, err := mailmsg.SetDomainRelayDomains(ctx, path, sender.keyPath(), []string{"example.test"})
+	removed, err := mailmsg.SetDomainRelayDomains(ctx, path, sender.keyPath(), []string{"example.test"}, false)
 	if err != nil || removed.Generation != before.Generation || !slices.Equal(removed.RetiredDomains, []string{"second.test"}) {
 		t.Fatal("removed relay domain not retired", removed, err)
 	}
@@ -377,7 +377,7 @@ func TestNativeOutboundFromMustBeARelayDomain(t *testing.T) {
 	if err = os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = mailmsg.SetDomainRelayDomains(ctx, path, sender.keyPath(), []string{"example.test"}); !errors.Is(err, mailmsg.ErrDomainRelay) {
+	if _, err = mailmsg.SetDomainRelayDomains(ctx, path, sender.keyPath(), []string{"example.test"}, false); !errors.Is(err, mailmsg.ErrDomainRelay) {
 		t.Fatal("domain-only update created a relay", err)
 	}
 }
@@ -433,7 +433,7 @@ func TestNativeRetiredDomainResumesForItsOwnerAfterReadd(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayPath := filepath.Join(sender.ConfigDir, "native-relay.json")
-	before, err := mailmsg.SetDomainRelayDomains(ctx, relayPath, sender.keyPath(), []string{"example.test"})
+	before, err := mailmsg.SetDomainRelayDomains(ctx, relayPath, sender.keyPath(), []string{"example.test"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestNativeRetiredDomainResumesForItsOwnerAfterReadd(t *testing.T) {
 	if _, err = sender.Domains.ConfigureDomain(ctx, "second.test", nativeIssuer); err != nil {
 		t.Fatal(err)
 	}
-	relay, err := mailmsg.SetDomainRelayDomains(ctx, relayPath, sender.keyPath(), []string{"example.test", "second.test"})
+	relay, err := mailmsg.SetDomainRelayDomains(ctx, relayPath, sender.keyPath(), []string{"example.test", "second.test"}, false)
 	if err != nil || relay.Generation != before.Generation || len(relay.RetiredDomains) != 0 {
 		t.Fatal("relay re-add", relay, err)
 	}
