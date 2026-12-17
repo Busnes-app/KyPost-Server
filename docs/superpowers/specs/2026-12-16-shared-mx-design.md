@@ -49,7 +49,8 @@ This note's recommendations, in one paragraph each:
 2. **Reach each cell over a dedicated cross-cell WireGuard link plus the existing pinned hybrid
    mTLS.** The MX host is its own one-host mesh "cell" in ky-cells. Each cell exposes its
    receiving tier on two gateway nodes' `wg0` addresses, TCP 2600 only, and only to the MX's
-   `wg0` address, through a systemd relay limited to the cell's pod range. Narrowing that to the receiving pods is an open requirement, settled by a k3s proof before the relay is built. The MX's gateway key
+   `wg0` address, through a systemd relay whose outbound filter names only the receiving Service's ClusterIP and
+   the ready receiving pods (proved on k3s, ky-kubernetes #121). The MX's gateway key
    is enrolled in each cell (RS:520-523).
 3. **Route as MH10 already does, and keep the MX stateless when a cell is down.** A cell that
    cannot bind answers `451` at `RCPT TO`; the sender's MTA does the queueing. No spool on the
@@ -262,56 +263,81 @@ feedback listener, the `8gib` profile splits into 18/3 mailbox and 6/1 feedback 
 
   | Relay form | For | Against |
   |---|---|---|
-  | **systemd service on the gateway node (recommended)** | `systemd-socket-proxyd` behind a `.socket` bound to the node's `wg0` IP:2600, with `DynamicUser=` and no capabilities. Kernel-enforced address filters per unit (below). It's installed by ky-cells `bootstrap.sh` for hosts marked `gateway` in the inventory. | The egress limit doesn't depend on Kubernetes policy, which can't identify host-network processes (CN:1480-1488). No Pod Security exception is needed. | One more host unit outside the render. Its filters must follow the cell's pod range. |
+  | **systemd service on the gateway node (recommended)** | `systemd-socket-proxyd` behind a `.socket` bound to the node's `wg0` IP:2600, with `DynamicUser=` and no capabilities. Kernel-enforced address filters per unit (below). It's installed by ky-cells `bootstrap.sh` for hosts marked `gateway` in the inventory. | The egress limit doesn't depend on Kubernetes policy, which can't identify host-network processes (CN:1480-1488). No Pod Security exception is needed. | One more host unit outside the render, plus an endpoint refresher that keeps its filter in step with the receiving pods. |
   | Host-network Kubernetes workload | Everything in the render | NetworkPolicy can't restrict a host-network pod's egress or tell it apart from other host processes (CN:880-888, CN:1480-1488). The namespace's Pod Security level must admit `hostNetwork`, which widens what else could be admitted. |
 
-  **Address filters, and where DNAT happens.** kube-proxy translates the Service ClusterIP to a
-  pod address in `OUTPUT`/`POSTROUTING`. That's before systemd's cgroup egress filter runs, so
-  the filter sees the **pod** address, not the ClusterIP. A filter that allows only the
-  ClusterIP would block the relay's own traffic. The filters are therefore:
-  - **`.socket` unit** (applies to the inherited listening socket and its accepted connections):
-    `IPAddressDeny=any`, `IPAddressAllow=` the two MX hosts' `wg0` `/32`s.
-  - **`.service` unit** (applies to the sockets the proxy creates):
-    `IPAddressDeny=any`, `IPAddressAllow=` the cell's pod CIDR.
-    The proxy connects to the receiving ClusterIP, and kube-proxy picks a pod.
+  **Address filters (proved by the step 4a run, ky-kubernetes #121).** The proxy dials the
+  `kypost-receiving` ClusterIP and kube-proxy picks a pod. The unit's egress filter sees the
+  **pod** address on the way out, and conntrack undoes the DNAT before the reply reaches the
+  socket, so the reply arrives from the **ClusterIP**. Both must be allowed. The filters:
+  - **`.socket` unit** (the inherited listening socket and its accepted connections):
+    `IPAddressDeny=any`, `IPAddressAllow=` the two MX hosts' `wg0` `/32`s. Held as designed.
+  - **`.service` unit** (the sockets the proxy creates): `IPAddressDeny=any`,
+    `IPAddressAllow=` the receiving **ClusterIP `/32`** plus **each ready receiving endpoint's
+    `/32`**, and nothing else.
 
-  This bounds the relay to "pods of this cell", not "the receiving pods". **Narrowing it to the
-  receiving pods is an open architecture requirement, not something this note can claim.** The
-  cell's own docs say NetworkPolicy can't reliably separate host-originated traffic
-  (CN:1480-1488), so other pods' ingress policies can't be counted on to refuse the relay.
-  Candidate ways to meet the requirement, to be settled by the proof below:
-  - a per-unit nftables `output` rule on the gateway node, matched on the relay's cgroup
-    (`socket cgroupv2`), that admits only the receiving pods' addresses. The address list comes
-    from the receiving Endpoints and is refreshed when they change;
-  - fixed pod addresses for the two receiving pods, if the cell's CNI supports it, so the
-    `.service` filter can name them;
-  - accepting pod-range scope, with the pin check as the only further control. Only the owner
-    can accept that, after the proof.
+  What the proof ruled out:
+  - **The cell pod range alone** carries no call: the ClusterIP reply is dropped.
+  - **The pod range plus the ClusterIP** works but is too wide. From the relay's cgroup it
+    reached other app pods and pg-router on its own node (kube-router exempts the node from pod
+    ingress policy) and pods on the other node that admit node addresses (KyIdentity).
+
+  **Endpoint refresher.** Each gateway node runs a refresher with read-only access to the
+  `kypost-receiving` EndpointSlice. When the slice changes, it rewrites the running unit's list
+  with `systemctl set-property --runtime ky-relay.service IPAddressAllow= IPAddressAllow=<ClusterIP>/32 <endpoint>/32…`.
+  The relay never restarts. Requirements for the C5 build:
+  - **Fail closed for new pods.** A new receiving pod is unreachable until the refresher names it.
+    The proof shows a stale list refusing the new pod.
+  - **Fail closed on lost sync.** A removed endpoint is dropped at once, because its address can
+    be reused by another pod. If the refresher loses its watch for longer than a short bound
+    (recommended: 60 s), it sets the list to empty, which stops that relay. The cell's other
+    gateway carries the mail; with both stopped, the MX answers `451` and senders queue.
+  - **Least privilege.** A dedicated ServiceAccount with `get`/`list`/`watch` on EndpointSlices in
+    the KyPost namespace only, its token readable only by the refresher's own user on that node.
+  - **Alerts.** Refresher out of sync: digest; both gateways of a cell out of sync: page (the
+    existing "both gateway nodes stale" row covers the mail impact).
+  - **Re-review.** The relay unit (build plan C5) is built only to this design, and the revised
+    design is re-reviewed before the unit is built.
+
+  Residual: `IPAddressAllow` is per address, not per port, so the relay can reach a receiving
+  pod's other TCP ports. A receiving pod listens on nothing but 2600 on its pod address (Rspamd
+  is loopback-only).
 
   On the cell side, `kypost-receiving-ingress` (CN:175-179) must admit the gateway nodes'
-  addresses as seen by the pod. That admits **any** process on those two nodes, and the policy
+  addresses as seen by the pod. The proof measured them: a receiving pod on **another** node
+  sees the gateway as its flannel address, the `.0` of the gateway's pod range, so the step 5
+  policy admits **each gateway node's flannel `.0/32` on TCP 2600**. A pod on the gateway node
+  itself sees the `cni0` address (`.1`), which kube-router admits as the local node whatever the
+  policy says. That admits **any** process on those two nodes, and the policy
   can't separate them (CN:1480-1488). Two controls cover that:
   - `receiving serve --tls` refuses any client whose key isn't an enrolled gateway pin, before
     reading a frame (`receiving_tls.go:365-402`);
   - only the two gateway nodes are widened, never every node.
 
-  **The relay's datapath and isolation are unproven.** Approving this note doesn't approve
-  building the relay. A real k3s integration proof (Migration step 4a) must first show the
-  **permitted** destinations (receiving pods) and the **excluded** ones: other app pods,
-  pg-router and the API, on the same node and on other nodes. If it can't show both, the relay
-  design is revised and re-reviewed before any implementation PR. The proof covers:
-  - receiving pods both on the gateway node and on another node;
-  - an endpoint replacement during a run;
-  - both gateways;
-  - a real pinned `bind` and `accept` from a stand-in MX.
+  **Proof status.** The step 4a proof (ky-kubernetes #121, a CI job on a two-node k3s with the
+  cell's flannel and kube-router, KyPost's real pinned transport and the rendered Services and
+  NetworkPolicies) passed twice on Major with the filter above; its CI job runs on #121. It
+  covered:
+  - MX 1 and MX 2 through both gateways, receiving pods on the gateway node and on the other node;
+  - an endpoint replacement with the relay's main PID unchanged, and a stale list refusing the
+    new pod until refreshed;
+  - refusals: a non-MX `wg0` peer holding an enrolled key (`.socket` filter), an unenrolled key
+    (the receiving tier, before any frame);
+  - exclusions from the relay's cgroup: KyPost API, KyIdentity and pg-router pods on both nodes,
+    the pg-router and Kubernetes API ClusterIPs, `:6443` and an internet stand-in;
+  - mutations that each break a check: the pod-range filter, pod range plus ClusterIP, endpoints
+    without the ClusterIP, a `.socket` without `IPAddressDeny`, and no gateway ingress policy.
   - Rejected: a NodePort or DNAT on the gateway node. It goes through the forward chain into
     `cni0`, which the mesh drops for cross-cell peers by design. Opening that would be a bigger
     change to a security boundary than a local relay.
   - Verification (after the receiving tier is up, Migration step 8):
     - from the MX, `<gateway wg_ip>:2600` completes a pinned handshake, and every other port on
       the gateway node is refused;
-    - from the relay's unit, pg-router, the API pods and the public internet are unreachable;
-    - a mutation that drops `IPAddressDeny` fails the test.
+    - from the relay's unit, pg-router, the API pods, KyIdentity and the public internet are
+      unreachable, and the unit's live `IPAddressAllow` equals the ClusterIP plus the ready
+      receiving endpoints;
+    - after a receiving pod is replaced, the refresher's list follows within its bound;
+    - a mutation that drops `IPAddressDeny`, or widens the list to the pod range, fails the test.
 - **Egress least privilege on the MX** (Owner decision 6). nftables `output` allows:
   - `wg0` to the gateway nodes' `/32`s on TCP 2600;
   - **WireGuard itself:** UDP from the MX's own listen port (inventory `port`, default 51820) to
@@ -763,6 +789,12 @@ reject only when both lists agree.**
   gateway request that carries the message, never in a message header, and the cell never
   queries the lists itself (only the MX's registered resolver does). The cell's Rspamd module
   list (`scripts/rspamd/rspamd.conf`) stays without the `rbl` module.
+- **Resolver.** The helper sends lookups only to `KYPOST_DNSBL_RESOLVER`, a literal loopback
+  `IP:port` naming the host's Unbound (for example `127.0.0.1:53`; the MX uses host networking, so
+  that is the host's loopback). It asks for A records only. Unset or `off` checks nothing (the
+  single-install `docker-compose.mx.yml` sets `off`), and a malformed or non-loopback value stops
+  the MX at start (`receiving dnsbl-check`). The first `bind` of a transaction stores the verdict
+  for later recipients and `accept`, so one transaction costs one lookup per list.
 - The step 3 KyPost work includes it (#919): a test that the generated profile has no
   `check.dnsbl` and maps the refusal, that the helper checks exactly these two zones, and helper
   tests for none, one, both, and a lookup error on each list and on both.
@@ -869,7 +901,7 @@ reject only when both lists agree.**
 | Internet sender | Exhaust one cell's capacity via another | Per-cell cap and circuit (second cell onward) | One cell at launch |
 | Compromised MX | Read mail in transit | It terminates STARTTLS, so it sees what it receives. It holds no stored mail and has no route to mailboxes | **Now every cell's inbound mail**, not one cell's. Inherent in a shared MX |
 | Compromised MX | Forge deliveries | Gateway protocol only (`bind`, `accept`, `held`, `config`, `feedback`; `receiving_serve.go:305`); cannot acknowledge, release or import (RX:560). Revoke per cell with `receiving gateway retire` | It can inject mail into every cell as a sender could, and spoof the peer IP it reports to `bind`, which sidesteps the probe budget. Mitigation: a per-gateway `bind` rate in each cell, independent of the reported peer IP (follow-up) |
-| Compromised MX | Pivot into a cell | Port-scoped link: TCP 2600 to two relay nodes only; the relay unit can reach only the cell's pod range (systemd `IPAddressAllow`); narrowing to the receiving pods is open until the step 4a proof; no `wg0` transit (MESH:108-118); no DB, object storage or HTTPS route | A bug in `receiving serve --tls` reachable after the pin check |
+| Compromised MX | Pivot into a cell | Port-scoped link: TCP 2600 to two relay nodes only; the relay unit can reach only the receiving ClusterIP and the ready receiving pods (systemd `IPAddressAllow`, kept current by the endpoint refresher; proved in step 4a); no `wg0` transit (MESH:108-118); no DB, object storage or HTTPS route | A bug in `receiving serve --tls` reachable after the pin check |
 | Compromised gateway node in a cell | Reach the MX | MX `wg0` input admits established only | — |
 | Stolen cell server key | Impersonate a cell to the MX | MX pins each cell's SPKI separately | — |
 | Network observer | Read MX ↔ cell traffic | Hybrid TLS 1.3 inside WireGuard with a PSK (record-now-decrypt-later defence, MESH:10-24) | — |
@@ -932,19 +964,32 @@ Today nothing receives hosted mail: heuc1 renders `kypost_mx: null` and no recei
 | 2a | Owner resources: the Floating IPv4 for MX 1 and its PTR; the challenge-only DNS zone and its scoped Cloudflare token (stored on the renewer host); the GHCR push identity for `krotri-mx-cert`; Barracuda BRBL registration of both MX hosts' addresses; the DNS records in "DNS" marked "before go" | Owner | Each exists; the token can edit only the challenge zone |
 | 3 | KyPost PR: `docker-compose.mx-host.yml`, its compose check, `KYPOST_MADDY_SHA256` (hosted MX only) in place of the hard-coded hash; the read-only `receiving gateway list <id>` command (pins and expiry only) that resumable rotation needs; the proxy's admit, refuse and release log lines (counts only) and the collector test for the Ops counters; the DNS blocklist check and its scoring field ("DNS blocklists"); no feedback partition on a host without `--feedback`; a check that the fork binary's hash equals the 0.9.5 release (so RS's actual-Maddy proofs carry over; re-run them only if it differs) | KyPost | CI |
 | 4 | ky-cells PRs: port-scoped links, a non-k3s `mx` host kind, the three-state `smtp` directive, `cells/heuc-email-<site>.inv`. The `gateway` host relay only after step 4a | ky-cells | `tests/run.sh`; `tests/mutate.sh` with new mutations: an unscoped MX link, 2600 from another peer, `smtp` open by default, a relay without `IPAddressDeny` |
-| 4a | **Relay proof** on a disposable k3s with the cell's CNI and policies: the systemd relay against receiving pods on the gateway node and on another node, endpoint replacement, both gateways, and a real pinned `bind`/`accept` from a stand-in MX. It also shows which destinations are excluded (Cell links) | ky-kubernetes + ky-cells | Permitted and excluded destinations both shown. If not, the relay design is revised and re-reviewed before the step 4 relay or step 5 lands |
+| 4a | **Relay proof** on a disposable k3s with the cell's CNI and policies: the systemd relay against receiving pods on the gateway node and on another node, endpoint replacement, both gateways, and a real pinned `bind`/`accept` from a stand-in MX. It also shows which destinations are excluded (Cell links) | ky-kubernetes + ky-cells | Permitted and excluded destinations both shown. **Result (#121):** shown only with the ClusterIP + ready-endpoints filter and an endpoint refresher ("Address filters"); the relay design is revised to that and re-reviewed before the C5 relay unit is built. Step 5 admits each gateway's flannel `.0/32` on 2600 |
 | 4b | Renewer on docker.urlxl.us and the pull timer on each MX (ky-cells): the first certificates issued from both CSRs | ky-cells, then Usagi | The MX refuses a certificate for another key or wrong names (test); both hosts hold valid certificates |
 | 5 | ky-kubernetes PR: the receiving tier without an in-cell MX, and ingress policy for the gateway nodes. The **receipt signer** goes from verification-only to signing (below). The DB budget is recomputed with the signer (at least 64 plus headroom). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` counting the signer; the relay's k3s integration proof (Cell links) |
-| 6 | Live, MX commissioning, on **each** MX host: armed rollback, `mesh add` of the unlinked MX, drop `inet filter`, check, cancel, reboot check ("Firewall model"). Then, by timed trial, the links to two heuc1 gateway nodes per MX and their relay units | Usagi | `mesh status` OK; from the MX, every port on the gateway nodes but 2600 is refused; 25 closed from outside on IPv4 and IPv6 |
-| 7 | Live, cell: render the receiving tier and signer; `receiving init`; keys; `--accept-job kypost` with every replica stopped (CN "Apply" step 5); enrol the MX gateway pin (CN:200-230, adapted); feedback enrolment and reporters if option A | Usagi | **Both** receiving replicas start (a hosted build refuses without the signer: `receiving_receipts.go:108-135`); a local fixture delivery has a receipt that verifies |
-| 8 | Live, both MX hosts: deploy the pinned Compose project with port 25 closed (MX 1 with the feedback listener) | Usagi | MX logs show the profile fetched from the cell; generated profile matches the feedback option; relay positive checks (Cell links) |
-| 9–10 | **One timed qualification window**, owner-approved. The owner creates six short-lived cloud VMs (six IPv4 addresses or six /64s) and deletes them after. Both firewall layers on both MX hosts move to `qualify` for those VMs only; MX 1 runs both Sizing configurations, MX 2 the mailbox one; the window expires back to `closed`. Inside it: the qualification load (Sizing), then the functional checks (STARTTLS, delivery to a staging mailbox, cell outage drill, gateway revocation drill, canary search) | Owner approves; Usagi runs | Sizing pass criteria; each "before go" Test plan row; 25 closed again after the window |
+| 6 | Live, MX commissioning, on **each** MX host: armed rollback, `mesh add` of the unlinked MX, drop `inet filter`, check, cancel, reboot check ("Firewall model"). Then **the gateway key**: pull the admitted KyPost image by digest and run `kypost-server receiving gateway keygen /kypost/mx/mx.key` in it with `KYPOST_MX_DIR` mounted (0600, uid 1000). It prints the key's pin; Usagi records the pin per host (pins are public; the key never leaves the host). Then, by timed trial, the links to two heuc1 gateway nodes per MX and their relay units | Usagi | `mesh status` OK; from the MX, every port on the gateway nodes but 2600 is refused; 25 closed from outside on IPv4 and IPv6; one recorded pin per MX host |
+| 7 | Live, cell: render the receiving tier and signer; `receiving init`; keys; `--accept-job kypost` with every replica stopped (CN "Apply" step 5); then on one replica `receiving gateway server-pin` (creates the replicas' TLS key on first run) and `receiving gateway add heuc-email-hel1-1 <mx1 pin>` and `receiving gateway add heuc-email-nbg1-1 <mx2 pin>` with step 6's pins; `receiving gateway list <id>` shows each. Commit the server pin into `mx/eu.remote.json` (`server_pins`) before step 8. Feedback enrolment and reporters (option A) | Usagi | **Both** receiving replicas start (a hosted build refuses without the signer: `receiving_receipts.go:108-135`); a local fixture delivery has a receipt that verifies |
+| 8 | Live, both MX hosts: deploy the pinned Compose project with port 25 closed (MX 1 with the feedback listener), `remote.json` generated from git with step 7's server pin, and `KYPOST_DNSBL_RESOLVER` set to the host Unbound's loopback address | Usagi | MX logs show the profile fetched from the cell; generated profile matches the feedback option; relay positive checks (Cell links) |
+| 9–10 | **One timed qualification window**, owner-approved. The owner creates six short-lived cloud VMs (six IPv4 addresses or six /64s) that can open outbound TCP 25 (Hetzner blocks it on cloud servers unless the account has the unblock, so use such an account or another provider), and deletes them after. Both firewall layers on both MX hosts move to `qualify` for those VMs only; MX 1 runs both Sizing configurations, MX 2 the mailbox one; the window expires back to `closed`. Inside it: the qualification load (Sizing), then the functional checks (STARTTLS, delivery to a staging mailbox, cell outage drill, gateway revocation drill, canary search) | Owner approves; Usagi runs | Sizing pass criteria; each "before go" Test plan row; 25 closed again after the window |
 | 11 | Production cell: after the UAT wipe and rename to `eu-central-1`, redo the cell-side parts of steps 6–10 against it (links, steps 7–10). Results from heuc1 don't carry over | Usagi | Same checks |
 | 12 | Role addresses: create postmaster@, abuse@ and the other role addresses the interim provider handles, as Krotri mailboxes or aliases. Lower the existing `krotrimail.com` MX TTL to 300. Wait at least twice the **old** TTL, and at least 48 h, before step 14 | Owner | Each exists; the old TTL read from public DNS before the change, and the new TTL visible |
-| 13 | **Owner go**: open port 25 in `eu-cell-mail`, then `smtp open` on both hosts | Owner, then Usagi | External STARTTLS check on every name; served certificates; canary imports through each host |
+| 13 | **Owner go**: open port 25 in `eu-cell-mail`, then `smtp open` on both hosts | Owner, then Usagi | External STARTTLS check on every name; served certificates; canary imports through each host. **If out1 can't send on 25 yet (O4)**, the canary is replaced by: the probe checks here, then at step 14 test messages the owner sends from mailboxes at three large providers to the canary mailbox, each seen imported and attributed to MX 1 or MX 2 in the transit logs. The canary alert stays muted until out1 runs it |
 | 14 | DNS: MTA-STS `testing` and TLS-RPT, then the MX records for `mx1.eu` and `mx2.eu` (TTL 300) | Owner | Real external messages arrive through both hosts; TLS-RPT clean |
 | 14a | **Customer activation gate.** No customer mailbox on `krotrimail.com` until (a) at least twice the new TTL has passed since step 14, and (b) external messages from at least three large providers have arrived through the new MX | Owner | Both conditions recorded |
 | 15 | After two weeks with no rollback: MTA-STS `enforce`, raise the MX TTL | Owner | — |
+
+**Sending (out1) in this sequence.** Receive and send are separate tracks that meet at the
+cell. Send opens after receive (O6 after step 13), so replies, bounces and DMARC reports to
+Krotri addresses have a working MX.
+
+| # | Step | Who | When | Check |
+|---|---|---|---|---|
+| O1 | ky-cells: out1 SASL change (`gateway/render.py`, `gateway/test.sh`): Dovecot SASL with one hashed credential per linked cell (`kypost-<cell>`), relay and recipient restrictions `permit_sasl_authenticated, reject`, `smtpd_client_restrictions = permit_mynetworks, reject` kept; `local_header_rewrite_clients` empty and `disable_mime_output_conversion = yes` (#918's no-rewrite requirement). Listed in ky-kubernetes #120 | ky-cells PR (council) | Any time before O2 | `gateway/test.sh` end to end with KyPost's relay client: held while closed; no AUTH, a wrong password and an unlinked host refused; the listed mutations fail |
+| O2 | Apply ky-cells #19's runbook to out1 with O1's render, **closed**, linked to heuc1 for a held rehearsal; the per-cell credential generated on Usagi, its hash sent to out1 over SSH stdin | Usagi | With steps 6–8 | GATEWAY.md apply checks; nothing answers on public 25/465 |
+| O3 | heuc1: ky-kubernetes #120 rendered as `held-rehearsal` (dated, at most 14 days); a KyPost image with #918 (hosted relay signing), #834 and #835; the cell's outbound Rspamd (ky-kubernetes #41, `KYPOST_OUTBOUND_RSPAMD_URL`) and #835's settings; the relay profile saved through the admin API naming `out1.krotrimail.com:465` with the credential | Usagi | After step 7 | KyPost relays a message; out1 holds it; the held copy carries the cell's DKIM signature and is byte-unchanged by Postfix. Then delete held mail and `mesh remove` the heuc1 link |
+| O4 | InterServer: outbound 25 unblocked and the mailing-only question answered (ticket AAP-932-96256) | Owner | Before O6; also gates the canary | Written answer recorded |
+| O5 | Production cell: link out1 to it, render #120 `live`, save the relay profile with a new per-cell credential, and publish each sending domain's `kypost-*._domainkey` record from `GET /api/admin/mail-relay` | Usagi, owner for DNS | After step 11 | Records visible in public DNS |
+| O6 | **Owner open** (GATEWAY.md step 9): purge held mail, `--open`, one send to a controlled outside receiver | Owner, then Usagi | After step 13 and O4–O5 | The receiver reports aligned `dkim=pass` and SPF pass, and sees 67.217.59.73 as the source; then the canary sender on out1 starts |
 
 **DNS rollback, and when it stops being safe.** Before step 14a, rollback means restoring the
 interim MX record. No customer mailbox exists yet, so nothing is lost. Senders follow the 300 s TTL,
@@ -995,23 +1040,19 @@ What it needs to go live (GATEWAY.md "Before it can open", with status on 17 Dec
 1. **Outbound controls live in the cell:** the Rspamd scanner (ky-kubernetes #41) with
    `KYPOST_OUTBOUND_RSPAMD_URL`, #835's per-cell recipient ceiling and alerts, and a KyPost image
    with #834 and #835. Checked at apply time.
-2. **DKIM (open, owner decision).** KyPost #880 (11 Dec) signs hosted **direct** deliveries, but
-   relay profiles are still never signed (`docs/DIRECT_DELIVERY.md`, "DKIM, SPF, DMARC and
-   reverse DNS"). out1 is a relay profile, so mail would leave unsigned and fail DMARC for
-   `p=quarantine` domains, `krotrimail.com` included. Options: (a) KyPost signs relay-profile
-   mail with the cell's per-domain keys, which keeps keys in the cell (recommended; a KyPost PR
-   with a council); (b) OpenDKIM on out1, which puts every sending domain's key on a host
-   outside the cell.
-3. **Cell wiring (ky-kubernetes):** a KyPost-only egress rule to out1's `wg0` `/32` on 465 and a
-   `hostAliases` entry for `out1.krotrimail.com`; KyPost's relay profile then names it.
+2. **DKIM: option (a), KyPost #918.** Hosted cells sign relay-profile mail with each sending
+   domain's own key before the relay session opens, so keys stay in the cell; a missing key is a
+   `451` before any dial. out1 must not rewrite headers or MIME (Migration O1).
+3. **Cell wiring and SMTP AUTH (ky-kubernetes #120):** a KyPost-only NetworkPolicy to out1's
+   pinned `wg0` `/32` on 465 and a `hostAliases` entry for `out1.krotrimail.com`, with
+   `held-rehearsal` and `live` modes. KyPost's relay profile keeps its mandatory AUTH, so out1
+   gains Dovecot SASL with one credential per linked cell (Migration O1).
 4. **InterServer:** outbound 25 unblocked and the mailing-only question answered (ticket
    AAP-932-96256, filed 4 Dec; confirm the outcome with the owner). PTR is set.
 5. **DNS:** `out1.krotrimail.com` A and `krotrimail.com` SPF `ip4:67.217.59.73` exist (4 Dec).
    DMARC stays as is until DKIM alignment is proven.
-6. **Apply** (GATEWAY.md "Apply", from Usagi): bootstrap, the one-host mesh inventory linked to
-   one cell, the closed render, then the owner's open. The renderer refuses a gateway linked to
-   two cells, so the heuc1 rehearsal is unlinked (`mesh remove`) before linking the production
-   cell.
+6. **Apply** (GATEWAY.md "Apply", from Usagi): Migration O1–O6. The renderer refuses a gateway
+   linked to two cells, so the heuc1 rehearsal is unlinked before the production cell is linked.
 7. **Certificate** for the 465 listener: the CSR/renewer/pull pattern above.
 
 The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
@@ -1060,7 +1101,10 @@ The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
 | Port-scoped link and relay mutations | ky-cells `tests/mutate.sh` | PR | MX link admits only TCP 2600 to gateway nodes; unscoped MX link refused; `smtp` never open by default; relay without `IPAddressDeny` fails |
 | Receiving tier with signer | ky-kubernetes render checks | PR | Signer role, volume and pool rendered; DB sizing counts them |
 | Existing routing tests | KyPost `TestCrossCell*`, `TestRelayCodeTable*` | PR | Unchanged MH10 routing |
-| Relay isolation | Live, step 8 | Before go | From the MX only 2600 answers; from the relay unit, pg-router, API pods and the internet are unreachable; receiving pods on both nodes and after endpoint replacement are reachable |
+| Relay proof | ky-kubernetes #121 (step 4a), CI | PR | Passed twice on Major on 17 Dec with the ClusterIP + ready endpoints filter (CI job pending on #121); the pod-range filter and pod range plus ClusterIP fail it |
+| Endpoint refresher | ky-cells (C5) | PR | The unit's list follows EndpointSlice changes without a relay restart; a new pod is refused until listed; a removed endpoint is dropped at once; lost sync past the bound empties the list |
+| Relay isolation | Live, step 8 | Before go | From the MX only 2600 answers; from the relay unit, pg-router, API pods, KyIdentity and the internet are unreachable; the live allow list equals the ClusterIP plus ready endpoints; receiving pods on both nodes and after endpoint replacement are reachable |
+| out1 held rehearsal and open | Migration O3, O6 | Before send opens | Held copy signed and unchanged; at open, aligned `dkim=pass` and the expected source IP at an outside receiver |
 | Signer and receipts | Live, step 7 | Before go | Both replicas start; receipts verify |
 | Closed-port regression | Fleet monitor | Always, until go | 25 closed on IPv4 and IPv6 |
 | Qualification load (both configurations) | Step 9 | Before go | Sizing pass criteria |
@@ -1073,7 +1117,7 @@ The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
 | Certificate renewal | ky-cells (step 4b), then staging | PR, then before go | The MX refuses a certificate for another key, extra or missing names, a bad chain or an older expiry; after a real renewal each host serves the new serial |
 | DNS blocklists | KyPost (step 3), then step 10 | PR, then before go | The helper checks exactly BRBL and SCBL and Maddy runs no `check.dnsbl`; a peer on both is refused before DATA; on one, the cell sees the symbol; on neither, or on a lookup error, nothing changes |
 | Production re-run | Step 11 | Before go | Steps 6–10 pass on the production cell |
-| External acceptance | Steps 13–14 | At go | STARTTLS, certificate, MTA-STS fetch, TLS-RPT, canary |
+| External acceptance | Steps 13–14 | At go | STARTTLS, certificate, MTA-STS fetch, TLS-RPT, canary (or its step 13 stand-in) |
 | Second-cell routing | KyPost, follow-up spec | Before a second production cell | Domain table from `remote.json`; cold start with one cell down; transaction state owner behaviour |
 
 ## Owner decisions (17 Dec)
