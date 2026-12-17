@@ -566,15 +566,11 @@ type serverMailEntry struct {
 	native    bool
 }
 
-// configuredMailboxClient returns a cached IMAP client for the user, rebuilt whenever
+// configuredMailboxClientContext returns a cached IMAP client for the user, rebuilt whenever
 // their stored credential payload changes (keyed by the payload UpdatedAt).
 // Returns errIMAPNotConfigured when the user has no stored credentials.
 // It serves an admitted mailbox ("" is the primary); only native accounts have
 // extra mailboxes.
-func (s *Server) configuredMailboxClient(userID, mailboxID string) (imapadapter.Client, error) {
-	return s.configuredMailboxClientContext(context.Background(), userID, mailboxID)
-}
-
 func (s *Server) configuredMailboxClientContext(ctx context.Context, userID, mailboxID string) (imapadapter.Client, error) {
 	if s.users != nil {
 		client, native, err := s.nativeMailboxClientContext(ctx, userID, mailboxID)

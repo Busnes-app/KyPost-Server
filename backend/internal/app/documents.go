@@ -172,13 +172,8 @@ func startDocuments(ctx context.Context, configDir, stateDir, secretDir, mode st
 	}, nil
 }
 
-// TableOptions derives ownership from retained identities, never request fields.
+// documentTableOptionsWithRelease derives ownership from retained identities, never request fields.
 // MH3 replaces file accounts and adds its same-transaction owner-row guard.
-func documentTableOptions(configDir, mode string, master []byte, accounts *users.Store) vol.TableOptions {
-	options, _ := documentTableOptionsWithRelease(configDir, mode, master, accounts)
-	return options
-}
-
 func documentTableOptionsWithRelease(configDir, mode string, master []byte, accounts *users.Store) (vol.TableOptions, func()) {
 	account := accounts.Get
 	var orgCache sync.Map // userID -> write-once orgID (multi mode only)

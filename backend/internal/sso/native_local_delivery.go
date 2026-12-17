@@ -117,11 +117,9 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 		// so accounts only loads that single owner instead of scanning all users.
 		var ownerUserID string
 		preViewErr := life.authority().View(ctx, func(r authorityReader) error {
-			addrKey := rcpt
 			x, ok, err := r.Address(rcpt)
 			if err == nil && !ok && PlusBase(rcpt) != rcpt {
-				addrKey = PlusBase(rcpt)
-				x, ok, err = r.Address(addrKey)
+				x, ok, err = r.Address(PlusBase(rcpt))
 			}
 			if err != nil {
 				result = &textproto.Error{Code: 451, Msg: "address lookup unavailable"}
