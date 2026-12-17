@@ -243,7 +243,8 @@ for name, ip, port in [("receiving-a", hosted["KYPOST_RECEIVING_A_IP"], "2601"),
 print("PASS hosted: two receiving servers on the shared volumes, each with its own pinned Rspamd, published only on the private address")
 
 mx_env = {"KYPOST_STAFF_ORG_ID": hosted["KYPOST_STAFF_ORG_ID"], "KY_CELLS": hosted["KY_CELLS"], "KYPOST_RECEIVING_HOSTNAME": "mx-a.example.test", "KYPOST_SMTP_BIND": "203.0.113.25",
-          "KYPOST_MADDY_BINARY": "/opt/maddy", "KYPOST_RECEIVING_TLS_DIR": "/etc/mx-tls", "KYPOST_MX_DIR": "/etc/kypost-mx"}
+          "KYPOST_MADDY_BINARY": "/opt/maddy", "KYPOST_RECEIVING_TLS_DIR": "/etc/mx-tls", "KYPOST_MX_DIR": "/etc/kypost-mx",
+          "KYPOST_MADDY_SHA256": "6ea4b951f15b91fd81d98957e4d4bad7a0cec6d6e1d66b011c765cc9a14e05db"}
 for missing in mx_env:
     result = compose(["docker-compose.mx.yml"], base_env | {k: v for k, v in mx_env.items() if k != missing})
     assert result.returncode != 0 and missing in result.stderr, f"MX profile rendered without {missing}: {result.stderr}"
@@ -283,3 +284,37 @@ assert [(p["host_ip"], p["published"], p["target"]) for p in mx_fb["ports"]] == 
     (fb_env["KYPOST_FEEDBACK_SMTP_BIND"], "25", 2526),
 ], mx_fb["ports"]
 print("PASS hosted: optional MX feedback overlay publishes the dedicated 320 KiB feedback listener on its own bind address")
+
+# The shared MX host outside the cells (shared MX design, "Runtime: Docker or systemd"): a
+# standalone file with host networking, no published ports, a digest-pinned hosted image and the
+# Maddy hash, the same hardening as docker-compose.mx.yml, and nothing but its documented inputs.
+host_file = "docker-compose.mx-host.yml"
+host_env = {k: v for k, v in mx_env.items() if k != "KYPOST_SMTP_BIND"} | {"KYPOST_IMAGE_DIGEST": "ab" * 32}
+documented = set(re.findall(r"\$\{([A-Z0-9_]+)", (root / host_file).read_text()))
+assert documented == set(host_env), f"{host_file} reads {sorted(documented)}, documented {sorted(host_env)}"
+for missing in host_env:
+    result = compose([host_file], base_env | {k: v for k, v in host_env.items() if k != missing})
+    assert result.returncode != 0 and missing in result.stderr, f"MX host profile rendered without {missing}: {result.stderr}"
+result = compose([host_file], base_env | host_env)
+assert result.returncode == 0, result.stderr
+host_doc = json.loads(result.stdout)
+assert list(host_doc["services"]) == ["mx"] and not host_doc.get("volumes") and not host_doc.get("networks"), "the MX host runs an extra service, keeps a volume or makes a network"
+hx = host_doc["services"]["mx"]
+assert hx["image"] == "ghcr.io/busnes-app/hosted/kypost@sha256:" + host_env["KYPOST_IMAGE_DIGEST"], f"MX host image {hx['image']} is not the admitted hosted digest"
+assert hx["network_mode"] == "host" and not hx.get("ports") and not hx.get("networks"), "the MX host publishes a port or leaves the host network"
+assert hx["environment"]["KYPOST_RECEIVING_LISTEN"] == "[::]:2525", "the MX host does not listen dual-stack on 2525"
+assert hx["environment"]["KYPOST_MADDY_SHA256"] == host_env["KYPOST_MADDY_SHA256"], "the MX host does not pass the pinned Maddy hash"
+assert "KYPOST_RECEIVING_FEEDBACK_LISTEN" not in hx["environment"], "the MX host base file opens the feedback listener"
+assert hx["logging"]["driver"] == "journald", "MX host transit logs do not go to journald"
+same = lambda svc: {k: v for k, v in svc.items() if k not in ("image", "ports", "network_mode", "networks", "environment", "logging")}
+assert same(hx) == same(mx), f"the MX host's hardening differs from docker-compose.mx.yml: {same(hx)} vs {same(mx)}"
+assert {k: v for k, v in hx["environment"].items() if k != "KYPOST_RECEIVING_LISTEN"} == mx["environment"], "the MX host environment differs from docker-compose.mx.yml beyond the listen address"
+result = compose([host_file, "docker-compose.mx-8gib.yml"], base_env | host_env)
+assert result.returncode == 0, result.stderr
+hx8 = json.loads(result.stdout)["services"]["mx"]
+assert hx8["environment"]["KYPOST_RECEIVING_PROFILE"] == "8gib" and hx8["mem_limit"] == hx8["memswap_limit"] == str(6 << 30), "the 8 GiB overlay does not pair 8gib with 6 GiB, no swap, on the MX host"
+result = compose([host_file, "docker-compose.mx-host-feedback.yml"], base_env | host_env)
+assert result.returncode == 0, result.stderr
+hxf = json.loads(result.stdout)["services"]["mx"]
+assert hxf["environment"].pop("KYPOST_RECEIVING_FEEDBACK_LISTEN") == "[::]:2526" and hxf == hx, "the MX host feedback overlay does more than open [::]:2526"
+print("PASS hosted: the shared MX host runs the pinned image on the host network with no published port, the MX hardening and only its documented inputs")

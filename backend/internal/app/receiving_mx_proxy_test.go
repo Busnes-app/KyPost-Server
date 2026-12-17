@@ -11,14 +11,18 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/smtp"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 )
 
 func serveMXProxy(listener *net.TCPListener, socket string, global, perIP int, lifetime time.Duration) error {
@@ -318,5 +322,145 @@ func TestDualListenerMXProxySharedAdmission(t *testing.T) {
 	if cOver, ok := dialFrom(net.IPv4(127, 0, 0, 4), lnA.Addr().String()); ok {
 		_ = cOver.Close()
 		t.Fatal("third global connection bypassed combined global cap across listeners")
+	}
+}
+
+// lockedBuffer collects log output written from the proxy's goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// A scripted run of admits, refusals and releases on both listeners gives the expected
+// counters through the host collector (scripts/mx-proxy-metrics.py), and neither the log
+// lines nor the metrics name a peer address (shared MX design, "Ops").
+func TestMXProxySessionCountsAndCollector(t *testing.T) {
+	logs := &lockedBuffer{}
+	logger, err := logging.NewWithOutput(logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	stub := func(socket string) {
+		ln, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					_, _ = c.Write([]byte("OK\n"))
+					_, _ = io.Copy(io.Discard, c)
+				}(c)
+			}
+		}()
+	}
+	stub(mxSocket(root))
+	stub(mxFeedbackSocket(root))
+	listen := func() *net.TCPListener {
+		ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		return ln
+	}
+	mailbox, feedback := listen(), listen()
+	admission := newMXProxyAdmission(2, 1)
+	admission.log = slog.New(logger.Handler())
+	go func() { _ = serveMXProxyWithAdmission(mailbox, mxSocket(root), admission, 5*time.Second) }()
+	go func() { _ = serveMXProxyWithAdmission(feedback, mxFeedbackSocket(root), admission, 5*time.Second) }()
+	dial := func(from byte, ln *net.TCPListener) (net.Conn, bool) {
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, from)}, Timeout: time.Second}
+		c, err := d.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 3)
+		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "OK\n" {
+			_ = c.Close()
+			return nil, false
+		}
+		return c, true
+	}
+	c1, ok := dial(2, mailbox)
+	if !ok {
+		t.Fatal("first mailbox session refused")
+	}
+	if c, ok := dial(2, feedback); ok {
+		_ = c.Close()
+		t.Fatal("per-peer cap not applied")
+	}
+	c2, ok := dial(3, feedback)
+	if !ok {
+		t.Fatal("feedback session refused")
+	}
+	if c, ok := dial(4, mailbox); ok {
+		_ = c.Close()
+		t.Fatal("global cap not applied")
+	}
+	_ = c1.Close()
+	_ = c2.Close()
+	limit := time.Now().Add(5 * time.Second)
+	for strings.Count(logs.String(), `"action":"release"`) < 2 {
+		if time.Now().After(limit) {
+			t.Fatalf("releases not logged:\n%s", logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	collector, err := filepath.Abs("../../../scripts/mx-proxy-metrics.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", collector)
+	cmd.Stdin = strings.NewReader(logs.String())
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`kypost_mx_proxy_sessions_total{listener="mailbox",event="admit"} 1`,
+		`kypost_mx_proxy_sessions_total{listener="feedback",event="admit"} 1`,
+		`kypost_mx_proxy_sessions_total{listener="mailbox",event="refuse"} 1`,
+		`kypost_mx_proxy_sessions_total{listener="feedback",event="refuse"} 1`,
+		`kypost_mx_proxy_sessions_total{listener="mailbox",event="release"} 1`,
+		`kypost_mx_proxy_sessions_total{listener="feedback",event="release"} 1`,
+		`kypost_mx_proxy_refusals_total{listener="mailbox",reason="global"} 1`,
+		`kypost_mx_proxy_refusals_total{listener="mailbox",reason="peer"} 0`,
+		`kypost_mx_proxy_refusals_total{listener="feedback",reason="peer"} 1`,
+		`kypost_mx_proxy_refusals_total{listener="feedback",reason="global"} 0`,
+		"kypost_mx_proxy_sessions_in_use 0",
+	} {
+		if !strings.Contains(string(out), want+"\n") {
+			t.Errorf("metrics lack %q:\n%s", want, out)
+		}
+	}
+	if strings.Count(logs.String(), `"message":"mx proxy session"`) != 6 {
+		t.Errorf("want one line per admit, refuse and release:\n%s", logs.String())
+	}
+	for _, text := range []string{logs.String(), string(out)} {
+		if strings.Contains(text, "127.0.0.") || strings.Contains(text, root) {
+			t.Fatalf("an address or path reached the logs or metrics:\n%s", text)
+		}
 	}
 }

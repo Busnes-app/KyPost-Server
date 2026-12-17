@@ -2,7 +2,6 @@
 """Prove launcher flags and unqualified executables fail before config creation."""
 import hashlib
 import os
-import re
 import signal
 import time
 from pathlib import Path
@@ -29,8 +28,15 @@ with tempfile.TemporaryDirectory(prefix="kypost-launch-refusal-") as directory:
     cases += [({}, "engine hash differs"), ({"KYPOST_RECEIVER_BINARY": str(link)}, "regular nonsymlink file"), ({"KYPOST_RECEIVER_BINARY": str(writable)}, "regular nonsymlink file")]
     # An MX host (KYPOST_RECEIVING_REMOTE) needs the receiver flag and multi mode only.
     mx = {"KYPOST_RECEIVING_REMOTE": str(root / "remote.json"), "KYPOST_NATIVE_MAIL": "false", "KYPOST_NATIVE_RECEIVING": "false"}
-    cases += [({**mx, "KYPOST_TENANCY": "single"}, "an MX host needs"), ({**mx, "KYPOST_TENANCY": "multi", "KYPOST_NATIVE_RECEIVER": "false"}, "an MX host needs"),
-              ({**mx, "KYPOST_TENANCY": "multi"}, "engine hash differs")]
+    cases += [({**mx, "KYPOST_TENANCY": "single"}, "an MX host needs"), ({**mx, "KYPOST_TENANCY": "multi", "KYPOST_NATIVE_RECEIVER": "false"}, "an MX host needs")]
+    # A hosted MX needs its pinned hash (KYPOST_MADDY_SHA256), well formed and matching;
+    # every other install refuses the variable and keeps the built-in 0.9.5 hash.
+    hosted = {**mx, "KYPOST_TENANCY": "multi"}
+    good = hashlib.sha256(engine.read_bytes()).hexdigest()
+    cases += [(hosted, "a hosted MX needs KYPOST_MADDY_SHA256")]
+    cases += [({**hosted, "KYPOST_MADDY_SHA256": bad}, "a hosted MX needs KYPOST_MADDY_SHA256") for bad in (good[:-1], good.upper(), good + "0", "g" * 64, " " + good[1:])]
+    cases += [({**hosted, "KYPOST_MADDY_SHA256": "0" * 64}, "engine hash differs from KYPOST_MADDY_SHA256")]
+    cases += [({"KYPOST_MADDY_SHA256": good}, "applies only to a hosted MX")]
     for overrides, reason in cases:
         result = subprocess.run(["/bin/sh", str(launcher)], env={**environment, **overrides}, capture_output=True, text=True, timeout=5)
         assert result.returncode != 0 and reason in result.stderr, (reason, result.stdout, result.stderr)
@@ -56,13 +62,12 @@ with tempfile.TemporaryDirectory(prefix="kypost-mx-loop-") as directory:
     helper.chmod(0o555)
     digest = hashlib.sha256(engine.read_bytes()).hexdigest()
     text = launcher.read_text()
-    qualified = re.search(r'" = ([0-9a-f]{64}) \]', text).group(1)
-    assert text.count(qualified) == 1 and text.count("sleep 5 &") == 1
+    assert text.count("sleep 5 &") == 1
     copy = root / "launcher.sh"
-    copy.write_text(text.replace(qualified, digest).replace("sleep 5 &", "sleep 0.05 &"))
+    copy.write_text(text.replace("sleep 5 &", "sleep 0.05 &"))
     profile.write_text("v1\n")
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "CONFIG_DIR": str(config), "KYPOST_RECEIVER_BINARY": str(engine),
-           "KYPOST_NATIVE_RECEIVER": "true", "KYPOST_TENANCY": "multi", "KYPOST_RECEIVING_REMOTE": str(root / "remote.json")}
+           "KYPOST_NATIVE_RECEIVER": "true", "KYPOST_TENANCY": "multi", "KYPOST_RECEIVING_REMOTE": str(root / "remote.json"), "KYPOST_MADDY_SHA256": digest}
 
     def wait_for(check, what):
         deadline = time.monotonic() + 10

@@ -1,0 +1,78 @@
+# Shared MX host outside every cell (shared MX design, "Runtime: Docker or systemd"). A
+# standalone file, not an overlay of docker-compose.mx.yml: Compose interpolates each file
+# before merging, so an overlay would still demand that file's port-publication variables.
+#
+# Host networking and no published ports: Docker's DNAT of a published port bypasses the host
+# firewall's input chain, and with Docker's IPv6 off IPv6 senders would arrive with docker-proxy's
+# address. Here the dual-stack [::]:2525 socket sees every sender's real address, and the host's
+# nftables alone decide whether port 25 reaches it (redirect 25 -> 2525 by destination address;
+# 2525 dropped on wg0 and loopback). The helper dials the cells over wg0 from the host's stack.
+#
+# Pinned inputs come from the release unit (ky-cells mx/<region>.pins): the hosted image's
+# digest and the Maddy binary's SHA-256, which the launcher checks against the open file on every
+# start. KYPOST_MX_DIR holds mx.key (0600, uid 1000) and remote.json, as for docker-compose.mx.yml.
+#
+# An 8 GiB host adds docker-compose.mx-8gib.yml. The feedback host adds
+# docker-compose.mx-host-feedback.yml. Operator guide: docs/RECEIVING_SETUP.md, "Shared MX host".
+name: kypost-mx
+
+services:
+  mx:
+    image: ghcr.io/busnes-app/hosted/kypost@sha256:${KYPOST_IMAGE_DIGEST:?set the admitted hosted image digest, 64 hex digits}
+    network_mode: host
+    user: "1000:1000"
+    # A real PID 1 forwards SIGTERM to the start script, which stops the proxy and Maddy.
+    init: true
+    entrypoint: ["/bin/sh", "/opt/kypost/scripts/start-receiving.sh"]
+    environment:
+      KYPOST_TENANCY: multi
+      KYPOST_STAFF_ORG_ID: ${KYPOST_STAFF_ORG_ID:?Set KYPOST_STAFF_ORG_ID, the staff org's id}
+      KY_CELLS: ${KY_CELLS:?Set KY_CELLS, the KyIdentity home regions this deployment serves}
+      KYPOST_NATIVE_RECEIVER: "true"
+      KYPOST_RECEIVING_REMOTE: /kypost/mx/remote.json
+      # One dual-stack socket for both families; the host firewall admits it only on the
+      # public interface and only for a mailbox destination address.
+      KYPOST_RECEIVING_LISTEN: "[::]:2525"
+      # A hosted MX refuses to start without a profile. 16gib is this file's 14g limit; the 8 GiB overlay replaces both.
+      KYPOST_RECEIVING_PROFILE: 16gib
+      KYPOST_RECEIVING_HOSTNAME: ${KYPOST_RECEIVING_HOSTNAME:?set this MX host's certificate hostname}
+      KYPOST_MADDY_SHA256: ${KYPOST_MADDY_SHA256:?set the pinned Maddy binary SHA-256 from the release pins}
+      CONFIG_DIR: /kypost/config
+      STATE_DIR: /kypost/state
+    volumes:
+      - type: bind
+        source: ${KYPOST_MADDY_BINARY:?set the qualified executable absolute path}
+        target: /opt/kypost/receiving/maddy
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${KYPOST_RECEIVING_TLS_DIR:?set the protected TLS directory absolute path}
+        target: /opt/kypost/receiving/tls
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${KYPOST_MX_DIR:?set the directory holding mx.key and remote.json}
+        target: /kypost/mx
+        read_only: true
+        bind:
+          create_host_path: false
+    # Maddy's state and the generated profile live only in memory: an MX host holds nothing.
+    read_only: true
+    tmpfs:
+      - /kypost/config:rw,noexec,nosuid,size=4m,uid=1000,gid=1000,mode=0700
+      - /kypost/state:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=0700
+      - /tmp:rw,noexec,nosuid,size=8m,uid=1000,gid=1000,mode=0700
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 1024
+    # Sizing evidence and limits: docs/RECEIVING_SETUP.md, "Hosted MX sizing".
+    mem_limit: 14g
+    memswap_limit: 14g
+    # Transit logs stay on the host in journald (30 days, design "Data at rest on the MX").
+    logging:
+      driver: journald
+    restart: unless-stopped
+    # Maddy's read and write timeouts are 30s each.
+    stop_grace_period: 45s

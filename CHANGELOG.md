@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Added
+
+- Shared MX host profile (hosted, multi-tenant only): `docker-compose.mx-host.yml`, a standalone host-network file with no published ports and a digest-pinned hosted image, plus `docker-compose.mx-host-feedback.yml`. A hosted MX now checks Maddy against `KYPOST_MADDY_SHA256` from the release pins; self-hosted receiving keeps the built-in 0.9.5 hash and refuses the variable. `receiving gateway list <id>` prints an ID's live pins and expiry, read-only. The MX proxy logs count-only admit, refuse and release lines, and `scripts/mx-proxy-metrics.py` turns them into node_exporter counters. An MX host without the feedback listener renders no feedback partition.
+
 ### Fixed
 
 - Native encrypted contact photos now share the address book transfer limits. Busy clients receive a retry interval.
