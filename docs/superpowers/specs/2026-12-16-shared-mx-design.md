@@ -749,17 +749,23 @@ no lookup result is logged beyond the transit logs.
 **Reject or score.** Rejecting at connect on one free list would refuse real mail: on 5 Dec a
 SendGrid shared-pool address our system mail uses was on SpamCop. **Recommended: score, and
 reject only when both lists agree.**
+- **Where the lookups run (owner, 17 Dec): in the MX helper, not Maddy.** Maddy stays
+  byte-for-byte upstream 0.9.5. Its `check.dnsbl` fails the whole session when either list's
+  lookup errors, which would turn one list's outage into a deferral of all mail. The helper
+  looks up the IPv4 peer at `bind` and at `accept`, with a short timeout per list.
+- **A lookup error, a timeout or any answer other than `127.0.0.2` counts as "not listed"** for
+  that list. It is logged and counted, and never defers or refuses mail.
 - Both BRBL and SCBL list the peer: refuse in the SMTP session, before DATA, with a `5xx`
-  naming the lists. Maddy's own `check.dnsbl` does this on the MX (one point each, reject
-  threshold 2).
+  naming the lists. The helper exits with a dedicated code, which the profile maps to
+  `554 5.7.0 Listed by Barracuda BRBL; Listed by SpamCop SCBL`, and no cell is asked.
 - One list: accept as normal and pass the hit to the cell's Rspamd as a fixed symbol per list
   (`KRT_RBL_BRBL`, `KRT_RBL_SPAMCOP`), weighted below the reject score. The hit travels in the
   gateway request that carries the message, never in a message header, and the cell never
   queries the lists itself (only the MX's registered resolver does). The cell's Rspamd module
   list (`scripts/rspamd/rspamd.conf`) stays without the `rbl` module.
-- Profile generation adds the check, so it's part of the step 3 KyPost PR, with a test that the
-  generated profile names exactly these two zones. If the scoring path would delay launch, ship
-  reject-on-agreement first and the scoring field right after.
+- The step 3 KyPost work includes it (#919): a test that the generated profile has no
+  `check.dnsbl` and maps the refusal, that the helper checks exactly these two zones, and helper
+  tests for none, one, both, and a lookup error on each list and on both.
 
 ## 6. Ops
 
@@ -1065,7 +1071,7 @@ The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
 | No mail at rest | Step 10, then quarterly | Before go | Canary search finds nothing after normal runs, `SIGKILL` and OOM |
 | Rebuild drill | Staging | Before go | Rebuild under one hour with routine-rotation enrolment, including a new CSR, the forced renewer run and a manual pull; the probe sees the new serial within the hour |
 | Certificate renewal | ky-cells (step 4b), then staging | PR, then before go | The MX refuses a certificate for another key, extra or missing names, a bad chain or an older expiry; after a real renewal each host serves the new serial |
-| DNS blocklists | KyPost (step 3), then step 10 | PR, then before go | Profile names exactly BRBL and SCBL; a peer on both is refused before DATA; on one, the cell sees the symbol; on neither, nothing changes |
+| DNS blocklists | KyPost (step 3), then step 10 | PR, then before go | The helper checks exactly BRBL and SCBL and Maddy runs no `check.dnsbl`; a peer on both is refused before DATA; on one, the cell sees the symbol; on neither, or on a lookup error, nothing changes |
 | Production re-run | Step 11 | Before go | Steps 6–10 pass on the production cell |
 | External acceptance | Steps 13–14 | At go | STARTTLS, certificate, MTA-STS fetch, TLS-RPT, canary |
 | Second-cell routing | KyPost, follow-up spec | Before a second production cell | Domain table from `remote.json`; cold start with one cell down; transaction state owner behaviour |
