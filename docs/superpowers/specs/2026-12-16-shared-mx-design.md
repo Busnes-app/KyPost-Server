@@ -492,8 +492,9 @@ second production cell:
 second production cell (MH:2046-2059, RS:540-541). The one-cell-per-transaction proposal above
 replaces that requirement **only** if the owner approves it explicitly (Owner decision 9). It
 also needs its own design first. Maddy runs `bind` once per recipient as a separate process
-(`receiving_serve.go:28-32`), and the helper holds no state between them
-(`receiving_config.go:255-284`). So "the first accepted recipient's cell", the per-cell
+(`receiving_serve.go:28-32`), and the helper keeps no transaction state between them
+(`receiving_config.go:255-284`). The DNSBL verdict cache is the one exception, and only as an
+optimisation: a miss just repeats a lookup, so nothing correct depends on it ("DNS blocklists"). So "the first accepted recipient's cell", the per-cell
 in-flight cap and the circuit all need a state owner that lives as long as the SMTP
 transaction. The candidates:
 
@@ -793,8 +794,13 @@ reject only when both lists agree.**
   `IP:port` naming the host's Unbound (for example `127.0.0.1:53`; the MX uses host networking, so
   that is the host's loopback). It asks for A records only. Unset or `off` checks nothing (the
   single-install `docker-compose.mx.yml` sets `off`), and a malformed or non-loopback value stops
-  the MX at start (`receiving dnsbl-check`). The first `bind` of a transaction stores the verdict
-  for later recipients and `accept`, so one transaction costs one lookup per list.
+  the MX at start (`receiving dnsbl-check`).
+- **Verdict cache (an optimisation only).** The helper keeps a host-local, bounded cache of
+  verdicts: 1,024 fixed files under hashed keys (about 100 KiB in all), each expiring after
+  5 minutes, with cleanup. Later `bind` calls of the same transaction reuse the first one's
+  verdict, so many recipients don't multiply lookups. `accept` always does a fresh lookup. The
+  cache is not the transaction-state owner that "Routing past one cell" needs; that stays a
+  follow-up spec. Losing or clearing the cache only costs extra lookups.
 - The step 3 KyPost work includes it (#919): a test that the generated profile has no
   `check.dnsbl` and maps the refusal, that the helper checks exactly these two zones, and helper
   tests for none, one, both, and a lookup error on each list and on both.
