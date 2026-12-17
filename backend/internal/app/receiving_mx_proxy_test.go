@@ -475,8 +475,8 @@ func TestMXProxySessionCountsAndCollector(t *testing.T) {
 	if strings.Count(logs.String(), `"message":"mx proxy session"`) != 6 {
 		t.Errorf("want one line per admit, refuse and release:\n%s", logs.String())
 	}
-	// Malformed proxy-shaped lines are skipped and counted; other lines and junk are
-	// skipped; nothing stops the collector.
+	// Malformed proxy-shaped lines, and text lines naming an event (a non-JSON logger), are
+	// skipped and counted; other lines and junk are skipped; nothing stops the collector.
 	proxyLine := func(fields string) string {
 		return `{"message":"mx proxy session","actor":"mx-proxy","action":"admit","target":"mailbox",` + fields + "}\n"
 	}
@@ -485,14 +485,16 @@ func TestMXProxySessionCountsAndCollector(t *testing.T) {
 		strings.Replace(proxyLine(`"sessions":"1"`), `"admit"`, `"steal"`, 1) + strings.Replace(proxyLine(`"sessions":"1"`), `"mailbox"`, `"192.0.2.1"`, 1) +
 		strings.Replace(proxyLine(`"sessions":"1"`), `"action":"admit"`, `"action":"refuse","reason":"192.0.2.1"`, 1) +
 		strings.Replace(proxyLine(`"sessions":"1"`), `"mx-proxy"`, `"other"`, 1)
-	junk := "not json\n" + strings.Repeat("[", 100000) + "\n" + `{"message":"other"}` + "\n" + "\xff\xfe\n" + `["mx proxy session"]` + "\n"
+	junk := "not json\n" + strings.Repeat("[", 100000) + "\n" + `{"message":"other"}` + "\n" + "\xff\xfe\n" + `["mx proxy session"]` + "\n" +
+		`time=2026-12-17T10:00:00Z level=INFO msg="mx proxy session" action=admit target=mailbox sessions=1` + "\n" +
+		`2026/12/17 10:00:00 INFO mx dnsbl lookup target=brbl result=listed` + "\n"
 	cmd = exec.Command("python3", "-I", collector, "--ceiling", "64")
 	cmd.Stdin = strings.NewReader(logs.String() + malformed + junk)
 	bad, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("collector stopped on malformed input: %v", err)
 	}
-	if !strings.Contains(string(bad), "kypost_mx_proxy_bad_lines 10\n") || !strings.Contains(string(bad), `kypost_mx_proxy_sessions{listener="mailbox",event="admit"} 1`+"\n") ||
+	if !strings.Contains(string(bad), "kypost_mx_proxy_bad_lines 12\n") || !strings.Contains(string(bad), `kypost_mx_proxy_sessions{listener="mailbox",event="admit"} 1`+"\n") ||
 		strings.Contains(string(bad), "192.0.2.1") {
 		t.Fatalf("malformed lines counted wrong or leaked:\n%s", bad)
 	}

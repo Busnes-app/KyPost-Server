@@ -8,9 +8,10 @@ for that window, exported as gauges, not monotonic counters.
 
 Only the proxy's count-only "mx proxy session" lines (receiving_mx_proxy.go) and the helper's
 "mx dnsbl lookup" lines (receiving_dnsbl.go) are read. Other
-lines, such as Maddy's transit log, are skipped. A line that claims to be a proxy line but is
-malformed (unknown field value, a sessions count that is not 1-6 ASCII digits or exceeds
---ceiling) is skipped and counted in kypost_mx_proxy_bad_lines. Only the fixed label values
+lines, such as Maddy's transit log, are skipped. A text (non-JSON) line naming one of those
+events, or a JSON line that claims to be one but is malformed (unknown field value, a
+sessions count that is not 1-6 ASCII digits or exceeds --ceiling), is skipped and counted in
+kypost_mx_proxy_bad_lines. Only the fixed label values
 below are ever printed, so no address, domain or IP can reach the metrics (shared MX design,
 "Ops"). The counts are best-effort: any process in the container could write a line of the
 same shape.
@@ -38,6 +39,10 @@ def collect(lines, ceiling):
         try:
             entry = json.loads(line)
         except (ValueError, RecursionError):
+            # Maddy's own transit lines are text and are skipped; a text line naming one of
+            # our events means a non-JSON logger wrote it, which must not read as zero.
+            if "mx proxy session" in line or "mx dnsbl lookup" in line:
+                bad += 1
             continue
         if not isinstance(entry, dict):
             continue

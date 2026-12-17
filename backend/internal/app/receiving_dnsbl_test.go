@@ -708,3 +708,69 @@ func TestReceivingDNSBLLinesInCollector(t *testing.T) {
 		t.Fatal("a peer reached the metrics")
 	}
 }
+
+// The real binary's `receiving mx-proxy` writes its session lines as the suite's JSON (main
+// installs the JSON handler before any command), so the host collector counts them.
+func TestMXProxyBinaryLogsJSON(t *testing.T) {
+	bin := buildServer(t)
+	f := multiReceivingFixture(t)
+	key, _ := f.key(t, "a", "")
+	f.remote(t, key, []string{"127.0.0.1:1"})
+	state := t.TempDir()
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STATE_DIR", state)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	stderr := &lockedBuffer{}
+	cmd := exec.Command(bin, "receiving", "mx-proxy", addr)
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	deadline := time.Now().Add(10 * time.Second)
+	var conn net.Conn
+	for {
+		if conn, err = net.Dial("tcp", addr); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mx-proxy did not listen: %v\n%s", err, stderr.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = conn.Close() // no Maddy socket: the session ends at once and is released
+	for strings.Count(stderr.String(), `"action":"release"`) < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no release line:\n%s", stderr.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for line := range strings.Lines(stderr.String()) {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			t.Fatalf("mx-proxy wrote a non-JSON line: %q", line)
+		}
+	}
+	collector, err := filepath.Abs("../../../scripts/mx-proxy-metrics.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	collect := exec.Command("python3", "-I", collector)
+	collect.Stdin = strings.NewReader(stderr.String())
+	out, err := collect.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`kypost_mx_proxy_sessions{listener="mailbox",event="admit"} 1`, `kypost_mx_proxy_sessions{listener="mailbox",event="release"} 1`, "kypost_mx_proxy_bad_lines 0"} {
+		if !strings.Contains(string(out), want+"\n") {
+			t.Errorf("metrics lack %q:\n%s", want, out)
+		}
+	}
+}
