@@ -267,7 +267,7 @@ func TestNativeClientAdmitsItsOpenStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"", m.ID} {
-		client, _, err := s.nativeMailboxClient(u.ID, id)
+		client, _, err := s.nativeMailboxClientContext(context.Background(), u.ID, id)
 		if err != nil {
 			t.Fatal(err)
 		}

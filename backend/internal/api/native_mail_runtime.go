@@ -138,10 +138,6 @@ func (s *Server) nativeMailboxAssignment(ctx context.Context, userID, mailboxID 
 }
 
 // The client cache is keyed by mailbox ID (a primary's is its user ID).
-func (s *Server) nativeMailboxClient(userID, mailboxID string) (imapadapter.Client, bool, error) {
-	return s.nativeMailboxClientContext(context.Background(), userID, mailboxID)
-}
-
 func (s *Server) nativeMailboxClientContext(ctx context.Context, userID, mailboxID string) (imapadapter.Client, bool, error) {
 	a, native, err := s.nativeMailboxAssignment(ctx, userID, mailboxID)
 	if err != nil || !native {

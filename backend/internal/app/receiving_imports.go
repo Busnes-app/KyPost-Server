@@ -198,12 +198,8 @@ func (r *receivingRuntime) importMailbox(ctx context.Context, holder string, pen
 	}
 }
 
-// importObligation imports delivery o into mailbox m unless m's obligation is done, then
+// importObligationWithBatch imports delivery o into mailbox m unless m's obligation is done, then
 // runs Completion. tried reports an attempt, as opposed to a done obligation skipped.
-func (r *receivingRuntime) importObligation(ctx context.Context, holder string, o ingress.Obligation, m string) (tried bool, err error) {
-	return r.importObligationWithBatch(ctx, holder, o, m, nil)
-}
-
 func (r *receivingRuntime) importObligationWithBatch(ctx context.Context, holder string, o ingress.Obligation, m string, batch *batchMailbox) (tried bool, err error) {
 	bindings, err := r.holding.Bindings(ctx, o.Gateway, o.ID)
 	if err != nil {
@@ -229,12 +225,8 @@ func (r *receivingRuntime) importObligationWithBatch(ctx context.Context, holder
 	return true, r.completeWithBatch(ctx, d.Gateway, d.ID, d.Bindings, m, batch)
 }
 
-// writeObligation is one obligation's steps 1 and 2: check the org, then record a durably
+// writeObligationWithBatch is one obligation's steps 1 and 2: check the org, then record a durably
 // retired binding, or write the message into m under its quota lock.
-func (r *receivingRuntime) writeObligation(ctx context.Context, holder string, d ingress.Delivery, m string) error {
-	return r.writeObligationWithBatch(ctx, holder, d, m, nil)
-}
-
 func (r *receivingRuntime) writeObligationWithBatch(ctx context.Context, holder string, d ingress.Delivery, m string, batch *batchMailbox) error {
 	var mine []ingress.Binding
 	for _, b := range d.Bindings {
@@ -261,16 +253,12 @@ func (r *receivingRuntime) writeObligationWithBatch(ctx context.Context, holder 
 	return err
 }
 
-// writeMailbox writes d's one copy into owner's mailbox under the authority fences, as
+// writeMailboxWithBatch writes d's one copy into owner's mailbox under the authority fences, as
 // importFrozen does for every mailbox. Under the quota lock it re-reads the org: the purge
 // marks the org deleted before it takes the same lock to remove the storage, so a write
 // either lands before the removal or sees deleted and writes nothing. It also renews
 // holder's lease there, so a worker whose lease ran out while it waited for the locks
 // writes nothing and cannot overtake the mailbox's new holder.
-func (r *receivingRuntime) writeMailbox(ctx context.Context, holder string, d ingress.Delivery, owner mailbox.Owner, mine []ingress.Binding) error {
-	return r.writeMailboxWithBatch(ctx, holder, d, owner, mine, nil)
-}
-
 func (r *receivingRuntime) writeMailboxWithBatch(ctx context.Context, holder string, d ingress.Delivery, owner mailbox.Owner, mine []ingress.Binding, batch *batchMailbox) error {
 	a, found, err := r.life.NativeMailboxAssignment(owner.Mailbox)
 	if err != nil || !found || a.Owner != owner || !d.FitsMessage(owner.Mailbox, a.Limits.MessageBytes) {
