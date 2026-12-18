@@ -21,7 +21,7 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
 
 - `sourceIdentity` survives every cache write. API/daemon preflight and bind before consuming mail IDs; a different native namespace or mode is refused. Legacy windows cannot adopt native sources. This cache is not migration authority: state admission must also succeed. Native HTTP ignores unscoped cursors and returns fresh full snapshots until durable scoped deltas are qualified.
 
-- Native API/daemon admission also calls `BindMessageReferencePrefix` after source binding. Under the shared file lock, a changed prefix discards all rebuildable windows before use; persist the prefix across every write and preserve source/body-omission policy. Numeric mailbox/UID keys and Sent privacy rules stay unchanged. This prevents fresh wire IDs from laundering old cached bodies/PGP verdicts after rollback. Generation rotation requires stopped workers; older writers and mixed-root live rollback remain unsupported.
+- Native API/daemon admission also calls `BindMessageReferencePrefix` after source binding (or `BindSource` to check/bind source and prefix in one pass, skipping locks and writes when unchanged). Under the shared file lock, a changed prefix discards all rebuildable windows before use; persist the prefix across every write and preserve source/body-omission policy. Numeric mailbox/UID keys and Sent privacy rules stay unchanged. This prevents fresh wire IDs from laundering old cached bodies/PGP verdicts after rollback. Generation rotation requires stopped workers; older writers and mixed-root live rollback remain unsupported.
 
 - Incoming-encryption opt-in calls `OmitBodies`: durably clear `Body` and `PGPProtectedSubject` across mailboxes and suppress both at the shared persistence sink, including writers in another process. This policy stays enabled after opt-out. `Remove` tombstones replaced plaintext UIDs so clients see removal through delta sync.
 
@@ -37,9 +37,12 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   writer holds `fsutil.LockFile(s.path())` across that cycle; `s.mu` only
   covers this process.
 - The re-read skips the JSON decode when the file's bytes equal `Store.raw`, the
-  bytes memory was decoded from. `persistLocked` clears `raw` before writing, so a
-  mutation whose write fails is decoded away on the next read. A new mutation path
-  must end in `persistLocked`.
+  bytes memory was decoded from (and in table mode skips reading/decrypting the
+  body when `Document.TableRevision` matches the last loaded revision).
+  `persistLocked` clears `raw` and `docRev` before writing, so a mutation whose
+  write fails is decoded away on the next read. A new mutation path must end in
+  `persistLocked`; `Sync` skips `persistLocked` when nothing in a base window
+  changed.
 - **`Snapshot` returns that re-read's error.** Entries carry warm bodies and
   cached signature verdicts, so a window served after a failed re-read is a
   stale body and a badge this process cannot check, presented as current.

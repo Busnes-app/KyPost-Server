@@ -47,10 +47,16 @@ const (
 
 	// deviceMaxFailures/deviceLockoutFor guard device secret auth
 	// (deviceAuthFromRequest). Bounds guessing, not CPU; against a 192-bit
-	// random secret the threshold is generous. Keyed on client IP before resolving any device ID —
-	// see deviceLockoutKey, and do not change one without the other.
+	// random secret (and 128-bit server-minted device ID) 10 attempts per 60s
+	// keeps brute force cryptographically infeasible while bounding same-NAT
+	// targeted lockout recovery to <= 60s. Unknown device IDs share one
+	// per-source key (deviceUnknownLockoutKey), while known device IDs key on
+	// (source, deviceID) (deviceKnownLockoutKey) so valid devices behind one
+	// NAT or IPv6 /64 never lock each other out. Both key families share the
+	// same 60s window so Retry-After and expiry stay identical for existing vs
+	// missing device IDs (no device-ID existence oracle; TestDeviceAuthFailuresAreUniform).
 	deviceMaxFailures = 10
-	deviceLockoutFor  = 15 * time.Minute
+	deviceLockoutFor  = 60 * time.Second
 
 	// loginLockoutSweepThreshold is the size at which sweepIfCrowdedLocked runs
 	// inline. A stream of distinct nonexistent usernames each gets an entry that
@@ -249,15 +255,23 @@ func (l *failureLockout) tryAttempt(username string) (ok bool, retryAfter time.D
 // lockedFor is how long key stays locked, or 0. Read-only: a pre-check, not a
 // reservation.
 func (l *failureLockout) lockedFor(key string) time.Duration {
+	wait, _ := l.lockedForStrict(key)
+	return wait
+}
+
+// lockedForStrict is lockedFor, additionally distinguishing a shared-store
+// outage (unavailable=true) from an active lockout so callers can answer 503
+// instead of 429. Read-only: performs zero database writes.
+func (l *failureLockout) lockedForStrict(key string) (wait time.Duration, unavailable bool) {
 	if l.shared != nil {
-		return l.lockedForShared(key)
+		return l.lockedForSharedStrict(key)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if e, ok := l.entries[key]; ok {
-		return max(e.lockedUntil.Sub(l.now()), 0)
+		return max(e.lockedUntil.Sub(l.now()), 0), false
 	}
-	return 0
+	return 0, false
 }
 
 // lockoutReservation identifies one strike spent by tryAttempt, so
@@ -278,6 +292,9 @@ type lockoutReservation struct {
 // A reservation whose strike is already gone (the window reset under it) is a
 // no-op, so a refund can never become credit for extra attempts.
 func (l *failureLockout) cancelAttempt(res lockoutReservation) {
+	if res.key == "" {
+		return
+	}
 	if l.shared != nil {
 		l.releaseShared(res)
 		return

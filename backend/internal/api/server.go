@@ -228,6 +228,7 @@ type Server struct {
 	bookReads             bookReadSlots
 	imapListSlots         chan struct{}
 	deviceLockout         *failureLockout
+	deviceSecretCache     *deviceSecretCache
 	wkdLimiter            *keyedLimiter
 	forwardConfirmLimiter *keyedLimiter
 	forwardConfirmation   *forwardingConfirmation
@@ -574,6 +575,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		imapLoginLockout:         newFailureLockout(imapLoginMaxFailures, imapLoginLockoutFor),
 		imapListSlots:            make(chan struct{}, maxIMAPListings),
 		deviceLockout:            newFailureLockout(deviceMaxFailures, deviceLockoutFor),
+		deviceSecretCache:        newDeviceSecretCache(),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),
 		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),

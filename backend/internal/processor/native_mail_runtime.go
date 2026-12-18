@@ -69,7 +69,7 @@ func (p *Poller) mailClientForMailbox(userID, mailboxID string, modTime time.Tim
 	if p.nativeMailClients == nil {
 		p.nativeMailClients = map[string]*mailClientEntry{}
 	}
-	retainPollerResource(p.nativeMailClients, key, &mailClientEntry{client: client, source: a.Source})
+	retainPollerResourceLimit(p.nativeMailClients, key, &mailClientEntry{client: client, source: a.Source}, nativePollerClientLimit())
 	return client, a, nil
 }
 

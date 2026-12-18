@@ -4,7 +4,47 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 )
+
+var ownerPurgeHooks struct {
+	sync.RWMutex
+	next int
+	fns  map[int]func(owners []string)
+}
+
+// RegisterOwnerPurgeHook registers a callback invoked after PurgeDocuments
+// commits so write-once owner-to-org caches evict purged accounts.
+func RegisterOwnerPurgeHook(fn func(owners []string)) func() {
+	ownerPurgeHooks.Lock()
+	if ownerPurgeHooks.fns == nil {
+		ownerPurgeHooks.fns = map[int]func(owners []string){}
+	}
+	id := ownerPurgeHooks.next
+	ownerPurgeHooks.next++
+	ownerPurgeHooks.fns[id] = fn
+	ownerPurgeHooks.Unlock()
+	return func() {
+		ownerPurgeHooks.Lock()
+		delete(ownerPurgeHooks.fns, id)
+		ownerPurgeHooks.Unlock()
+	}
+}
+
+func notifyOwnersPurged(owners []string) {
+	if len(owners) == 0 {
+		return
+	}
+	ownerPurgeHooks.RLock()
+	fns := make([]func([]string), 0, len(ownerPurgeHooks.fns))
+	for _, fn := range ownerPurgeHooks.fns {
+		fns = append(fns, fn)
+	}
+	ownerPurgeHooks.RUnlock()
+	for _, fn := range fns {
+		fn(owners)
+	}
+}
 
 // PurgeDocuments removes only the snapshot owners' documents. Account deletion moves
 // before this operation when MH3 supplies the accounts-row guard.
@@ -28,7 +68,11 @@ func PurgeDocuments(ctx context.Context, stateDir string, owners []string) error
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	notifyOwnersPurged(owners)
+	return nil
 }
 
 // PurgeKey removes an org's wrapped key only after every document is removed. Member

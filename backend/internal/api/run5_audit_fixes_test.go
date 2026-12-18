@@ -174,7 +174,7 @@ func TestDeactivatedAccountDeviceAuthRefundsTheStrike(t *testing.T) {
 
 	// And the entry must not have accumulated at all.
 	srv.deviceLockout.mu.Lock()
-	entry, exists := srv.deviceLockout.entries[srv.deviceLockoutKey(newReq())]
+	entry, exists := srv.deviceLockout.entries[srv.deviceKnownLockoutKey(newReq(), "dev-1")]
 	srv.deviceLockout.mu.Unlock()
 	if exists && len(entry.strikes) > 0 {
 		t.Fatalf("strike count is %d, want 0", len(entry.strikes))

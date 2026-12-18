@@ -299,6 +299,23 @@ func (s *NativeDomainStore) readSetDocument(doc *vol.Document) (NativeDomainSet,
 	if err := vol.LoadJSON(doc, func(v nativeDomainSet) { raw = v; present = true }, func() error { return nil }); err != nil || !present {
 		return set, err
 	}
+	return parseNativeDomainSet(raw)
+}
+
+func decodeNativeDomainSetBytes(body []byte) (NativeDomainSet, error) {
+	set := NativeDomainSet{Domains: map[string]NativeDomain{}, Retired: []string{}}
+	if len(body) == 0 {
+		return set, nil
+	}
+	var raw nativeDomainSet
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return set, err
+	}
+	return parseNativeDomainSet(raw)
+}
+
+func parseNativeDomainSet(raw nativeDomainSet) (NativeDomainSet, error) {
+	set := NativeDomainSet{Domains: map[string]NativeDomain{}, Retired: []string{}}
 	invalid := NativeDomainSet{Domains: map[string]NativeDomain{}, Retired: []string{}}
 	if raw.Version != 1 || raw.Generation < 0 || len(raw.Domains)+len(raw.Retired) == 0 || !directoryIdentifier(raw.Issuer) {
 		return invalid, ErrNativeDomain

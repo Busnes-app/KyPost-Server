@@ -88,6 +88,19 @@ type accountReader interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
+// DecodeAccountRow unmarshals an accounts table row and verifies its SQL
+// routing columns against the JSON record.
+func DecodeAccountRow(id, name string, issuer, subject sql.NullString, raw []byte) (User, error) {
+	var u User
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return User{}, errors.New("invalid account record")
+	}
+	if id == "" || u.ID != id || NormalizeUsername(u.Username) != name || u.SSOIssuer != issuer.String || u.SSOSub != subject.String || issuer.Valid != subject.Valid || issuer.Valid && (issuer.String == "" || subject.String == "") {
+		return User{}, errors.New("account routing columns disagree with the record")
+	}
+	return u, nil
+}
+
 // readAccounts validates the SQL routing columns against the actual record.
 // A corrupt binding is an error, never an absent or unbound account.
 func readAccounts(ctx context.Context, db accountReader, suffix string, args ...any) (usersFile, error) {
@@ -104,25 +117,32 @@ func readAccounts(ctx context.Context, db accountReader, suffix string, args ...
 		if err := rows.Scan(&id, &name, &issuer, &subject, &raw); err != nil {
 			return usersFile{}, err
 		}
-		var u User
-		if err := json.Unmarshal(raw, &u); err != nil {
-			return usersFile{}, errors.New("invalid account record")
-		}
-		if id == "" || u.ID != id || NormalizeUsername(u.Username) != name || u.SSOIssuer != issuer.String || u.SSOSub != subject.String || issuer.Valid != subject.Valid || issuer.Valid && (issuer.String == "" || subject.String == "") {
-			return usersFile{}, errors.New("account routing columns disagree with the record")
+		u, err := DecodeAccountRow(id, name, issuer, subject, raw)
+		if err != nil {
+			return usersFile{}, err
 		}
 		f.Users = append(f.Users, u)
 	}
 	return f, rows.Err()
 }
 
-func (s *Store) accountSnapshot(ctx context.Context, action func([]User) error) error {
+func (s *Store) accountSnapshotByIDs(ctx context.Context, ids []string, filter bool, action func([]User) error) error {
 	tx, err := s.accounts.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	f, err := readAccounts(ctx, tx, "ORDER BY id")
+	var f usersFile
+	switch {
+	case !filter:
+		f, err = readAccounts(ctx, tx, "ORDER BY id")
+	case len(ids) == 0:
+		f = usersFile{Version: 1, Users: []User{}}
+	case len(ids) == 1:
+		f, err = readAccounts(ctx, tx, "WHERE id = ?", ids[0])
+	default:
+		f, err = readAccounts(ctx, tx, "WHERE id = ANY(?) ORDER BY id", ids)
+	}
 	if err != nil {
 		return err
 	}

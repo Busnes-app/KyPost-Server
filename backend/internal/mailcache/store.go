@@ -2,6 +2,8 @@ package mailcache
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -82,6 +84,7 @@ type Store struct {
 	// raw is the file the in-memory state was decoded from; nil once memory
 	// may differ from it (persistLocked clears it before any write lands).
 	raw      []byte
+	docRev   int64
 	document *vol.Document
 }
 
@@ -236,13 +239,33 @@ func (s *Store) refreshFromDiskLocked() error {
 }
 
 func (s *Store) readDiskLocked() error {
+	if s.document.IsTable() && s.raw != nil && s.docRev > 0 {
+		rev, _, err := s.document.TableRevision(context.Background())
+		if err == nil && rev == s.docRev {
+			return nil
+		}
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
+			s.applyFile(mailCacheFile{})
+			s.raw = nil
+			s.docRev = 0
+			return os.ErrNotExist
+		}
+		if err != nil {
+			return err
+		}
+	}
 	b, err := s.document.Read()
 	if errors.Is(err, os.ErrNotExist) && s.document.IsTable() {
 		s.applyFile(mailCacheFile{})
 		s.raw = nil
+		s.docRev = 0
 	}
-	if err != nil || (s.raw != nil && bytes.Equal(b, s.raw)) {
+	if err != nil {
 		return err
+	}
+	if s.raw != nil && bytes.Equal(b, s.raw) {
+		s.docRev = s.document.Revision()
+		return nil
 	}
 	var cf mailCacheFile
 	if err := json.Unmarshal(b, &cf); err != nil {
@@ -250,11 +273,13 @@ func (s *Store) readDiskLocked() error {
 	}
 	s.applyFile(cf)
 	s.raw = b
+	s.docRev = s.document.Revision()
 	return nil
 }
 
 func (s *Store) persistLocked() error {
 	s.raw = nil
+	s.docRev = 0
 	now := time.Now().Unix()
 	for uid, p := range s.sealed {
 		if p.Until < now {
@@ -387,10 +412,13 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 		return SyncResult{}, err
 	}
 
+	windowExisted := s.mailboxes[mailboxKey] != nil
 	win := s.windowLocked(mailboxKey)
 	limitWindow := windowMailbox(mailboxKey) != mailboxKey
+	dirty := !windowExisted || s.raw == nil
 	if limitWindow {
 		win.LastUsed = time.Now().UnixNano()
+		dirty = true
 	}
 	reset := since > win.Seq || (since > 0 && since <= win.Base)
 	if reset {
@@ -398,6 +426,9 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 	}
 
 	resetWindow := win.Limit != 0 && win.Limit != limit
+	if resetWindow || win.Limit != limit {
+		dirty = true
+	}
 
 	prevByUID := make(map[int]Entry, len(win.Entries))
 	if !resetWindow {
@@ -420,12 +451,14 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 		prev, existed := prevByUID[ov.UID]
 		switch {
 		case !existed:
+			dirty = true
 			win.Seq++
 			e := entryFromOverview(ov)
 			e.Rev = win.Seq
 			e.FirstRev = win.Seq
 			next = append(next, e)
 		case !overviewMetaEqual(prev, ov):
+			dirty = true
 			win.Seq++
 			e := entryFromOverview(ov)
 			e.Rev = win.Seq
@@ -486,6 +519,9 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 			retained = append(retained, r)
 		}
 	}
+	if len(retained) != len(win.Removals) {
+		dirty = true
+	}
 	win.Removals = retained
 
 	if !resetWindow {
@@ -493,6 +529,7 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 			if liveUIDs[e.UID] {
 				continue
 			}
+			dirty = true
 			// Stamped with its own Rev so it can be compared against a caller's
 			// cursor. Identity only: see Removal.
 			win.Seq++
@@ -500,13 +537,34 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 		}
 	}
 	if len(win.Removals) > maxRemovals {
+		dirty = true
 		win.Removals = slices.Clone(win.Removals[len(win.Removals)-maxRemovals:])
+	}
+
+	if !dirty && len(s.sealed) > 0 {
+		now := time.Now().Unix()
+		for _, p := range s.sealed {
+			if p.Until < now {
+				dirty = true
+				break
+			}
+		}
+		if !dirty {
+			for _, e := range next {
+				if p, ok := s.sealed[e.UID]; ok && (e.Subject != p.Subject || e.Body != "" || e.PGPProtectedSubject != "") {
+					dirty = true
+					break
+				}
+			}
+		}
 	}
 
 	win.Entries = next
 	win.Limit = limit
-	if err := s.persistLocked(); err != nil {
-		return SyncResult{}, err
+	if dirty {
+		if err := s.persistLocked(); err != nil {
+			return SyncResult{}, err
+		}
 	}
 
 	result := SyncResult{Cursor: win.Seq, Reset: reset}
@@ -997,5 +1055,61 @@ func (s *Store) attemptBindMessageReferencePrefix(prefix string) error {
 	}
 	s.referencePrefix = prefix
 	s.mailboxes = map[string]*mailboxWindow{}
+	return s.persistLocked()
+}
+
+// BindSource checks and binds source (and for native sources, reference prefix)
+// in one pass. When the cache is already bound to the same source and prefix,
+// it verifies the current revision without acquiring the write lock or persisting.
+func (s *Store) BindSource(source, prefix string) error {
+	s.mu.Lock()
+	err := s.refreshFromDiskLocked()
+	if err == nil {
+		err = s.checkMailSource(source)
+	}
+	if err == nil && source != "imap" && prefix == "" {
+		err = ErrMailSource
+	}
+	if err == nil && s.sourceIdentity == source && (source == "imap" || s.referencePrefix == prefix) {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return vol.Retry(func() error { return s.attemptBindSource(source, prefix) })
+}
+
+func (s *Store) attemptBindSource(source, prefix string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	release, err := s.document.Lock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err = s.refreshFromDiskLocked(); err != nil {
+		return err
+	}
+	if err = s.checkMailSource(source); err != nil {
+		return err
+	}
+	if source != "imap" && prefix == "" {
+		return ErrMailSource
+	}
+	changed := false
+	if s.sourceIdentity != source {
+		s.sourceIdentity = source
+		changed = true
+	}
+	if source != "imap" && s.referencePrefix != prefix {
+		s.referencePrefix = prefix
+		s.mailboxes = map[string]*mailboxWindow{}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
 	return s.persistLocked()
 }

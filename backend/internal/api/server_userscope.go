@@ -563,16 +563,17 @@ func (s *Server) mailCacheFor(r *http.Request) (*mailcache.Store, error) {
 type serverMailEntry struct {
 	client    imapadapter.Client
 	updatedAt string
+	native    bool
 }
 
-// configuredMailboxClient returns a cached IMAP client for the user, rebuilt whenever
+// configuredMailboxClientContext returns a cached IMAP client for the user, rebuilt whenever
 // their stored credential payload changes (keyed by the payload UpdatedAt).
 // Returns errIMAPNotConfigured when the user has no stored credentials.
 // It serves an admitted mailbox ("" is the primary); only native accounts have
 // extra mailboxes.
-func (s *Server) configuredMailboxClient(userID, mailboxID string) (imapadapter.Client, error) {
+func (s *Server) configuredMailboxClientContext(ctx context.Context, userID, mailboxID string) (imapadapter.Client, error) {
 	if s.users != nil {
-		client, native, err := s.nativeMailboxClient(userID, mailboxID)
+		client, native, err := s.nativeMailboxClientContext(ctx, userID, mailboxID)
 		if native || err != nil {
 			return client, err
 		}
@@ -609,32 +610,35 @@ func (s *Server) userMailClient(userID string) (imapadapter.Client, error) {
 // mailboxMailClient binds the selected mailbox's client to its own state and
 // cache; "" is the primary.
 func (s *Server) mailboxMailClient(userID, mailboxID string) (imapadapter.Client, error) {
-	client, err := s.configuredMailboxClient(userID, mailboxID)
+	return s.mailboxMailClientContext(context.Background(), userID, mailboxID)
+}
+
+func (s *Server) mailboxMailClientContext(ctx context.Context, userID, mailboxID string) (imapadapter.Client, error) {
+	client, err := s.configuredMailboxClientContext(ctx, userID, mailboxID)
 	if err != nil {
+		return nil, err
+	}
+	source := imapadapter.MailSourceIdentity(client)
+	st, err := s.mailboxStore(ctx, userID, mailboxID)
+	if err != nil {
+		return nil, err
+	}
+	// st.BindMailSource is read-only: checking it before cache.BindSource avoids
+	// mutating state while consolidating the cache source and reference-prefix
+	// checks into a single cache pass.
+	if err = st.BindMailSource(source); err != nil {
 		return nil, err
 	}
 	cache, err := s.mailboxCacheStore(userID, mailboxID)
 	if err != nil {
 		return nil, err
 	}
-	source := imapadapter.MailSourceIdentity(client)
-	if err = cache.CheckMailSource(source); err != nil {
-		return nil, err
-	}
-	st, err := s.mailboxStore(context.Background(), userID, mailboxID)
-	if err != nil {
-		return nil, err
-	}
-	if err = st.BindMailSource(source); err != nil {
-		return nil, err
-	}
-	if err = cache.BindMailSource(source); err != nil {
-		return nil, err
-	}
+	prefix := ""
 	if source != "imap" {
-		if err = cache.BindMessageReferencePrefix(imapadapter.MessageReference(client, "")); err != nil {
-			return nil, err
-		}
+		prefix = imapadapter.MessageReference(client, "")
+	}
+	if err = cache.BindSource(source, prefix); err != nil {
+		return nil, err
 	}
 	return client, nil
 }
@@ -649,20 +653,38 @@ func (s *Server) mailboxMailClient(userID, mailboxID string) (imapadapter.Client
 //
 // io.Closer rather than a Close method on imapadapter.Client: the interface has
 // six test fakes with nothing to close. A client that isn't a Closer is a no-op.
-// maxRetainedMailClients bounds the API mail-client cache, like the daemon's
-// 64. Evicted IMAP clients are closed (they reconnect lazily if still held);
-// native clients have no Close and are freed by runtime cleanup once unused.
-const maxRetainedMailClients = 64
+// maxRetainedMailClients bounds stateful external IMAP clients (each holds a
+// TCP session). Native mailbox clients hold zero dedicated PG connections and
+// use maxRetainedNativeMailClients so 5,000+ active users avoid cache churn.
+const (
+	maxRetainedMailClients       = 64
+	maxRetainedNativeMailClients = 8192
+)
 
 // retainMailClient requires userMu. Arbitrary eviction, as in the daemon. The
 // evicted client may belong to another user and be mid-dial to a slow host,
 // so it closes off the lock rather than stalling every request on userMu.
 func (s *Server) retainMailClient(key string, entry *serverMailEntry) {
-	if _, exists := s.userMail[key]; !exists && len(s.userMail) >= maxRetainedMailClients {
-		for old, e := range s.userMail {
-			delete(s.userMail, old)
-			go closeMailClient(e.client)
-			break
+	limit := maxRetainedMailClients
+	if entry.native {
+		limit = maxRetainedNativeMailClients
+	}
+	if _, exists := s.userMail[key]; !exists {
+		sameKind := 0
+		for _, e := range s.userMail {
+			if e.native == entry.native {
+				sameKind++
+			}
+		}
+		if sameKind >= limit {
+			for old, e := range s.userMail {
+				if e.native != entry.native {
+					continue
+				}
+				delete(s.userMail, old)
+				go closeMailClient(e.client)
+				break
+			}
 		}
 	}
 	s.userMail[key] = entry
@@ -679,7 +701,7 @@ func (s *Server) mailFor(r *http.Request) (imapadapter.Client, error) {
 	if !ok {
 		return nil, errors.New("no auth context on request")
 	}
-	return s.mailboxMailClient(ac.UserID, ac.Mailbox)
+	return s.mailboxMailClientContext(r.Context(), ac.UserID, ac.Mailbox)
 }
 
 // resolveMailAuthContext authenticates a mail request either by session cookie

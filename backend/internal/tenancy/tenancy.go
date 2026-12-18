@@ -51,9 +51,11 @@ CREATE TABLE IF NOT EXISTS orgs (
  quotas_json TEXT NOT NULL, polled_at INTEGER NOT NULL, home_region TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS foreign_orgs (id TEXT PRIMARY KEY, home_region TEXT NOT NULL, revision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS user_orgs (user_id TEXT PRIMARY KEY, org_id TEXT NOT NULL CHECK(org_id <> ''));
+CREATE INDEX IF NOT EXISTS user_orgs_org ON user_orgs(org_id);
 CREATE TABLE IF NOT EXISTS subject_orgs (
  issuer TEXT NOT NULL, subject TEXT NOT NULL, org_id TEXT NOT NULL CHECK(org_id <> ''),
  PRIMARY KEY(issuer, subject));
+CREATE INDEX IF NOT EXISTS subject_orgs_org ON subject_orgs(org_id);
 CREATE TRIGGER IF NOT EXISTS user_orgs_write_once BEFORE UPDATE ON user_orgs BEGIN SELECT RAISE(ABORT, 'org bindings are write-once'); END;
 CREATE TRIGGER IF NOT EXISTS subject_orgs_write_once BEFORE UPDATE ON subject_orgs BEGIN SELECT RAISE(ABORT, 'org bindings are write-once'); END;
 CREATE TABLE IF NOT EXISTS receiving_gateways (
@@ -106,9 +108,11 @@ CREATE TABLE IF NOT EXISTS orgs (
  quotas_json TEXT NOT NULL, polled_at BIGINT NOT NULL, home_region TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS foreign_orgs (id TEXT PRIMARY KEY, home_region TEXT NOT NULL, revision BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS user_orgs (user_id TEXT PRIMARY KEY, org_id TEXT NOT NULL CHECK(org_id <> ''));
+CREATE INDEX IF NOT EXISTS user_orgs_org ON user_orgs(org_id);
 CREATE TABLE IF NOT EXISTS subject_orgs (
  issuer TEXT NOT NULL, subject TEXT NOT NULL, org_id TEXT NOT NULL CHECK(org_id <> ''),
  PRIMARY KEY(issuer, subject));
+CREATE INDEX IF NOT EXISTS subject_orgs_org ON subject_orgs(org_id);
 CREATE OR REPLACE FUNCTION org_binding_write_once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'org bindings are write-once'; END $$;
 CREATE OR REPLACE TRIGGER user_orgs_write_once BEFORE UPDATE ON user_orgs FOR EACH ROW EXECUTE FUNCTION org_binding_write_once();
 CREATE OR REPLACE TRIGGER subject_orgs_write_once BEFORE UPDATE ON subject_orgs FOR EACH ROW EXECUTE FUNCTION org_binding_write_once();

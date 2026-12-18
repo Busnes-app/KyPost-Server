@@ -191,7 +191,7 @@ func (s *LifecycleStore) ApplyDirectoryUser(issuer string, ev syncauth.Event, re
 }
 
 func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
-	ctx, release, err := s.LockDirectoryContext(context.Background())
+	ctx, release, err := s.lockDirectorySubject(context.Background(), issuer, subject)
 	if err != nil {
 		return "", err
 	}
@@ -452,11 +452,64 @@ func (s *LifecycleStore) LockDirectorySharedContext(ctx context.Context) (contex
 	return s.lockDirectoryShared(ctx)
 }
 
-// lockDirectoryShared is the directory fence for a read-only decision such as
-// admission: it excludes every writer but not other readers. Nothing under it
-// may write authority or users; mailbox writes commit in their own SQLite.
+type dirSharedHeldKey struct{}
+
+// lockDirectoryShared is the directory fence for read-only decisions such as
+// sign-on, local delivery, outbound, and fallback admission: it excludes both
+// whole-directory writers (sso-lifecycle EX) and per-subject directory writers
+// (sso-directory-read EX) while allowing concurrent readers.
 func (s *LifecycleStore) lockDirectoryShared(ctx context.Context) (context.Context, func(), error) {
-	return vol.Lock(ctx, s.path, vol.FenceSSOLifecycle, vol.Shared)
+	if ctx.Value(dirSharedHeldKey{}) != nil {
+		return ctx, func() {}, nil
+	}
+	fctx, relLife, err := vol.Lock(ctx, s.path, vol.FenceSSOLifecycle, vol.Shared)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !vol.OpenDocument(s.path).IsTable() {
+		return context.WithValue(fctx, dirSharedHeldKey{}, true), relLife, nil
+	}
+	fctx, relRead, err := vol.Lock(fctx, s.path, vol.FenceSSODirectoryRead, vol.Shared)
+	if err != nil {
+		relLife()
+		return nil, nil, err
+	}
+	return context.WithValue(fctx, dirSharedHeldKey{}, true), func() {
+		relRead()
+		relLife()
+	}, nil
+}
+
+// lockDirectorySubject serializes a single-subject directory mutation
+// (ApplyDirectoryUser / ApplyDirectoryDelete) against whole-directory writers
+// (sso-lifecycle SH), multi-subject shared readers (sso-directory-read EX),
+// other directory mutations (sso-directory-read EX), and same-subject
+// AdmitOpenMailbox calls (sso-subject:<issuer,subject> EX), while allowing
+// unrelated subjects' AdmitOpenMailbox calls to proceed without blocking.
+func (s *LifecycleStore) lockDirectorySubject(ctx context.Context, issuer, subject string) (context.Context, func(), error) {
+	if !vol.OpenDocument(s.path).IsTable() || issuer == "" || subject == "" {
+		return s.LockDirectoryContext(ctx)
+	}
+	fctx, relLife, err := vol.Lock(ctx, s.path, vol.FenceSSOLifecycle, vol.Shared)
+	if err != nil {
+		return nil, nil, err
+	}
+	fctx, relRead, err := vol.Lock(fctx, s.path, vol.FenceSSODirectoryRead, vol.Gated)
+	if err != nil {
+		relLife()
+		return nil, nil, err
+	}
+	fctx, relSub, err := vol.Lock(fctx, s.path, vol.FenceSSOSubjectName(issuer, subject), vol.Gated)
+	if err != nil {
+		relRead()
+		relLife()
+		return nil, nil, err
+	}
+	return fctx, func() {
+		relSub()
+		relRead()
+		relLife()
+	}, nil
 }
 
 // DirectoryVersion identifies a subject's latest applied directory state.

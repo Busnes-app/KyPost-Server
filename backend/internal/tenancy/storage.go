@@ -16,6 +16,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // The org storage pool (K "Quotas"; KyIdentity tenancy spec "Org storage pool", S4).
@@ -83,12 +84,25 @@ func StorageGrant(ctx context.Context, db *sql.DB, org string) (Grant, error) {
 	return g, err
 }
 
+func storageOrgWriteCtx(ctx context.Context, orgs ...string) context.Context {
+	keys := make([]pgdialect.WriteKey, 0, len(orgs))
+	for _, org := range orgs {
+		if org != "" {
+			keys = append(keys, pgdialect.TenancyStorageOrg.Key(org))
+		}
+	}
+	if len(keys) == 0 {
+		return ctx
+	}
+	return pgdialect.ScopedWrite(ctx, keys...)
+}
+
 // NextStorageSeq draws org's next report sequence number from the shared database, so
 // replicas never reuse one. It returns the org's last grant too, for sizing the request.
 func NextStorageSeq(ctx context.Context, db *sql.DB, org string) (int64, Grant, error) {
 	var seq, expires int64
 	var g Grant
-	err := db.QueryRowContext(ctx, `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES(?, 1, 0, 0, 0)
+	err := db.QueryRowContext(storageOrgWriteCtx(ctx, org), `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES(?, 1, 0, 0, 0)
 ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, dirty_gen, grant_revision`, org).Scan(&seq, &g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.DirtyGen, &g.Revision)
 	g.Expires = time.Unix(expires, 0)
 	return seq, g, err
@@ -104,7 +118,7 @@ func NextStorageSeqs(ctx context.Context, db *sql.DB, orgs []string) ([]int64, [
 	for i, o := range orgs {
 		args[i] = o
 	}
-	rows, err := db.QueryContext(ctx, `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES `+strings.TrimSuffix(strings.Repeat("(?, 1, 0, 0, 0),", len(orgs)), ",")+`
+	rows, err := db.QueryContext(storageOrgWriteCtx(ctx, orgs...), `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES `+strings.TrimSuffix(strings.Repeat("(?, 1, 0, 0, 0),", len(orgs)), ",")+`
 ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING org_id, seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, dirty_gen, grant_revision`, args...)
 	if err != nil {
 		return nil, nil, err
@@ -139,7 +153,7 @@ ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING org_id, se
 // answer with the org back within its pool ends the overrun, so the next one gets a
 // fresh grace window.
 func SetGrant(ctx context.Context, db *sql.DB, org string, seq int64, g Grant) error {
-	return setGrant(ctx, db, org, seq, g)
+	return setGrant(storageOrgWriteCtx(ctx, org), db, org, seq, g)
 }
 
 // GrantWrite is one org's answer to a report, for SetGrants.
@@ -154,7 +168,11 @@ func SetGrants(ctx context.Context, db *sql.DB, writes []GrantWrite) error {
 	if len(writes) == 0 {
 		return nil
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	orgs := make([]string, len(writes))
+	for i, w := range writes {
+		orgs[i] = w.Org
+	}
+	tx, err := db.BeginTx(storageOrgWriteCtx(ctx, orgs...), nil)
 	if err != nil {
 		return err
 	}
@@ -262,7 +280,7 @@ func MarkOverrun(ctx context.Context, db *sql.DB, org string, revision int64, fi
 	if firstOver.IsZero() && graceEnd.IsZero() {
 		return nil
 	}
-	_, err := db.ExecContext(ctx, `UPDATE org_storage SET first_over = CASE WHEN first_over = 0 THEN ? ELSE first_over END,
+	_, err := db.ExecContext(storageOrgWriteCtx(ctx, org), `UPDATE org_storage SET first_over = CASE WHEN first_over = 0 THEN ? ELSE first_over END,
  grace_end = CASE WHEN grace_end = 0 THEN ? ELSE grace_end END WHERE org_id = ? AND grant_revision = ?`, unixOrZero(firstOver), unixOrZero(graceEnd), org, revision)
 	return err
 }
@@ -340,7 +358,7 @@ func (g Grant) Mail(used, add int64, now time.Time) (answer PoolMail, firstOver,
 // Reservations commit first: a failed mailbox/photo write can only overcount until a
 // report, never let another writer spend the same bytes. No storage is scanned here.
 func ReserveStorage(ctx context.Context, db *sql.DB, org string, add int64, now time.Time) (bool, error) {
-	res, err := db.ExecContext(ctx, `UPDATE org_storage SET used_bytes = used_bytes + ?, admitted_bytes = admitted_bytes + ?, dirty_gen = dirty_gen + 1
+	res, err := db.ExecContext(storageOrgWriteCtx(ctx, org), `UPDATE org_storage SET used_bytes = used_bytes + ?, admitted_bytes = admitted_bytes + ?, dirty_gen = dirty_gen + 1
  WHERE org_id = ? AND expires_at > ? AND used_bytes >= 0 AND used_bytes <= ceiling_bytes
  AND ? <= ceiling_bytes - used_bytes AND admitted_bytes <= 9223372036854775807 - ?`,
 		add, add, org, now.Unix(), add, add)
@@ -366,7 +384,11 @@ type MailReservation struct {
 // RCPT probes never call it. Refusals persist overrun dates without
 // spending bytes; failed holding writes remain charged until the next usage report.
 func ReserveMail(ctx context.Context, db *sql.DB, reservations []MailReservation, now time.Time) (PoolMail, error) {
-	tx, err := db.BeginTx(ctx, nil)
+	orgs := make([]string, len(reservations))
+	for i, r := range reservations {
+		orgs[i] = r.Org
+	}
+	tx, err := db.BeginTx(storageOrgWriteCtx(ctx, orgs...), nil)
 	if err != nil {
 		return PoolMailTemporary, err
 	}
@@ -412,7 +434,7 @@ func ReserveMail(ctx context.Context, db *sql.DB, reservations []MailReservation
 
 // ReleaseMail returns bytes ReserveMail took when the message was then not stored.
 func ReleaseMail(ctx context.Context, db *sql.DB, org string, bytes int64) error {
-	_, err := db.ExecContext(ctx, `UPDATE org_storage SET
+	_, err := db.ExecContext(storageOrgWriteCtx(ctx, org), `UPDATE org_storage SET
     used_bytes = CASE WHEN used_bytes > ? THEN used_bytes - ? ELSE 0 END,
     admitted_bytes = CASE WHEN admitted_bytes > ? THEN admitted_bytes - ? ELSE 0 END,
     dirty_gen = dirty_gen + 1 WHERE org_id = ?`, bytes, bytes, bytes, bytes, org)
@@ -439,7 +461,7 @@ func MarkStorageDirty(ctx context.Context, db *sql.DB, orgs ...string) error {
 		if org == "" {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE org_storage SET dirty_gen = dirty_gen + 1 WHERE org_id = ?`, org); err != nil {
+		if _, err := db.ExecContext(storageOrgWriteCtx(ctx, org), `UPDATE org_storage SET dirty_gen = dirty_gen + 1 WHERE org_id = ?`, org); err != nil {
 			return err
 		}
 	}

@@ -137,7 +137,9 @@ CREATE INDEX IF NOT EXISTS shared_reads_message ON shared_reads(message_id);
 CREATE TABLE IF NOT EXISTS imported (message_id INTEGER PRIMARY KEY REFERENCES messages(id));
 CREATE TABLE IF NOT EXISTS import_verdicts (message_id INTEGER PRIMARY KEY REFERENCES messages(id), label TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS receipts (gateway TEXT NOT NULL, delivery TEXT NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, message_id INTEGER NOT NULL REFERENCES messages(id), PRIMARY KEY(gateway,delivery));
+CREATE INDEX IF NOT EXISTS receipts_message_id ON receipts(message_id);
 CREATE TABLE IF NOT EXISTS changes (revision INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, folder TEXT NOT NULL, removed INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS changes_message_rev ON changes(message_id,revision);
 CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY CHECK(id=1), records INTEGER NOT NULL, payload_bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, ciphertext BLOB NOT NULL, sent_bytes INTEGER NOT NULL, sent_reserved INTEGER NOT NULL, sent_id INTEGER REFERENCES messages(id), created_at INTEGER NOT NULL DEFAULT (unixepoch()));
 CREATE TABLE IF NOT EXISTS outbox_independent (job TEXT PRIMARY KEY REFERENCES outbox(id));
@@ -235,42 +237,147 @@ func open(dir string, owner Owner, limits Limits, source string, pg bool) (*Stor
 		db.SetMaxOpenConns(1)
 	}
 	s := &Store{db: db, owner: owner, limits: limits, dir: dir, postgres: pg, table: table}
+	initialized := false
 	if source != "" {
 		var storedOwner Owner
 		var storedLimits Limits
-		err = db.QueryRow("SELECT issuer,subject,mailbox,message_bytes,payload_bytes,records FROM identity WHERE id=1").Scan(&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox, &storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records)
-		if err == nil {
-			err = db.QueryRow("SELECT token FROM namespace WHERE id=1").Scan(&s.namespace)
-		}
-		if err != nil || storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
-			_ = db.Close()
-			return nil, ErrPreparation
-		}
-		if !pg {
+		if pg {
+			var refCount, refID, usageCount, folderCount, idxCount int
+			var refToken, stampTriggerDef string
+			err = db.QueryRow(`SELECT i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
+ n.token,
+ (SELECT count(*) FROM reference_generation),
+ coalesce((SELECT min(token) FROM reference_generation),''),
+ coalesce((SELECT min(id) FROM reference_generation),0),
+ (SELECT count(*) FROM usage WHERE id=1),
+ (SELECT count(*) FROM folders WHERE name IN ('INBOX','Drafts','Sent','Trash','Junk','Archive')),
+ (SELECT count(*) FROM pg_index idx
+  JOIN pg_class c ON c.oid=idx.indexrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema()
+    AND c.relname IN ('receipts_message_id','changes_message_rev')
+    AND idx.indisvalid),
+ coalesce((SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+  JOIN pg_class c ON c.oid=t.tgrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema()
+    AND c.relname='messages'
+    AND t.tgname='mailbox_stamp'
+    AND NOT t.tgisinternal),'')
+FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
+				&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
+				&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
+				&s.namespace, &refCount, &refToken, &refID, &usageCount, &folderCount,
+				&idxCount, &stampTriggerDef,
+			)
+			if err != nil || storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
+				_ = db.Close()
+				return nil, ErrPreparation
+			}
+			if refCount > 0 {
+				if refCount != 1 || refID != 1 || !validReferenceGeneration(refToken) {
+					_ = db.Close()
+					return nil, ErrPreparation
+				}
+				if usageCount == 1 && folderCount == 6 && idxCount == 2 && mailboxStampNarrowed(stampTriggerDef) {
+					s.referenceGeneration = refToken
+					initialized = true
+				}
+			}
+		} else {
+			err = db.QueryRow("SELECT issuer,subject,mailbox,message_bytes,payload_bytes,records FROM identity WHERE id=1").Scan(&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox, &storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records)
+			if err == nil {
+				err = db.QueryRow("SELECT token FROM namespace WHERE id=1").Scan(&s.namespace)
+			}
+			if err != nil || storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
+				_ = db.Close()
+				return nil, ErrPreparation
+			}
 			if _, err = db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 				_ = db.Close()
 				return nil, err
 			}
 		}
 	}
-	if err := s.initialize(); err != nil {
-		_ = db.Close()
-		return nil, err
+	if !initialized {
+		if err := s.initialize(); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
-	if err := fsutil.SyncDir(dir); err != nil {
-		_ = db.Close()
-		return nil, err
+	if !table {
+		if err := fsutil.SyncDir(dir); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
 
+// initializeHook observes Store.initialize invocations in tests.
+var initializeHook func()
+
+// initializeBeforeCommitHook inspects Store.initialize's open transaction
+// immediately before commit in tests.
+var initializeBeforeCommitHook func(*sql.Tx)
+
+func mailboxStampNarrowed(triggerDef string) bool {
+	return strings.Contains(triggerDef, "AFTER INSERT OR DELETE OR UPDATE OF folder, raw, draft, labels ON ")
+}
+
+func ensurePGSchemaPatch(tx *sql.Tx) error {
+	var hasReceiptsIdx, hasChangesIdx bool
+	var stampTriggerDef string
+	if err := tx.QueryRow(`SELECT
+ EXISTS(SELECT 1 FROM pg_index idx
+  JOIN pg_class c ON c.oid=idx.indexrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema() AND c.relname='receipts_message_id' AND idx.indisvalid),
+ EXISTS(SELECT 1 FROM pg_index idx
+  JOIN pg_class c ON c.oid=idx.indexrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema() AND c.relname='changes_message_rev' AND idx.indisvalid),
+ coalesce((SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+  JOIN pg_class c ON c.oid=t.tgrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema()
+    AND c.relname='messages'
+    AND t.tgname='mailbox_stamp'
+    AND NOT t.tgisinternal),'')`).Scan(&hasReceiptsIdx, &hasChangesIdx, &stampTriggerDef); err != nil {
+		return err
+	}
+	if !hasReceiptsIdx {
+		if _, err := tx.Exec(pgReceiptsIndexDDL); err != nil {
+			return err
+		}
+	}
+	if !hasChangesIdx {
+		if _, err := tx.Exec(pgChangesIndexDDL); err != nil {
+			return err
+		}
+	}
+	if !mailboxStampNarrowed(stampTriggerDef) {
+		if _, err := tx.Exec(pgMailboxStampDDL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) initialize() error {
+	if initializeHook != nil {
+		initializeHook()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if !s.postgres { // dbbackend.Open ran pgSchema
+	if s.postgres {
+		if err = ensurePGSchemaPatch(tx); err != nil {
+			return err
+		}
+	} else { // dbbackend.Open ran pgSchema
 		if _, err = tx.Exec(schema); err != nil {
 			return err
 		}
@@ -346,6 +453,9 @@ func (s *Store) initialize() error {
 		if _, err = tx.Exec("INSERT OR IGNORE INTO folders VALUES(?)", folder); err != nil {
 			return err
 		}
+	}
+	if initializeBeforeCommitHook != nil {
+		initializeBeforeCommitHook(tx)
 	}
 	return tx.Commit()
 }
@@ -667,13 +777,17 @@ func (s *Store) List(ctx context.Context, folder string, before int64, limit int
 		if err = rows.Scan(&m.ID, &m.Folder, &m.Sender, &m.Subject, &m.To, &m.CC, &m.BCC, &m.AtUTC, &m.Seen, &m.Starred, &m.Draft, &labels, &m.Size); err != nil {
 			return nil, err
 		}
-		m.Subject = s.openSubject(ctx, m.Subject)
 		if err = json.Unmarshal([]byte(labels), &m.Labels); err != nil {
 			return nil, err
 		}
 		result = append(result, m)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	s.openSubjects(ctx, result)
+	return result, nil
 }
 
 // Changes returns bounded events and a high-water mark from one snapshot.
