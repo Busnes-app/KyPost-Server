@@ -134,16 +134,22 @@ Three facts drive the design:
   old opt-in can never re-publish after an opt-out.
   - Only the cell that homes the org can write a row at all ("Write API"), so no other cell can
     push a row's revision floor up and lock the owner out.
-  - **After a restore, KyIdentity's newer state wins, including a deletion.** KyIdentity keeps a
-    tombstone `{address, revision}` for every deleted row until the subject is erased.
-    - On its first reconcile after a restore, the owning cell reads the stored revision and state
-      of each of its users' addresses.
-    - Where KyIdentity is newer, the cell adopts KyIdentity's state locally and writes nothing.
-      For a tombstone, that means clearing the restored `HostedPublish*` opt-in.
-    - A restored opt-in can therefore never re-publish an address that was opted out after the
-      backup. Publishing it again needs a fresh step-up opt-in, which takes the next revision above
-      the tombstone's.
-    - Where the cell is newer (the restore lost nothing), it resumes as normal.
+  - **A restore withdraws every publication, fail closed.** A backup taken before an opt-out
+    still holds the opt-in. An opt-out queued while KyIdentity was down may exist only in the
+    lost state. Neither KyIdentity's revisions nor tombstones can tell the cell which of its
+    restored opt-ins are still wanted.
+    - Any restore or promotion of the cell's state (a backup restore, or `docs/CELL-RECOVERY.md`
+      step 3) bumps a restore generation in the install record.
+    - On the first start with a new generation, before the writer runs, the cell deletes every one
+      of its directory rows with one cell-bound `DELETE /api/suite/v1/key-directory?all=1`. That
+      call refuses rows homed in other cells, and so cannot touch them.
+    - It also marks every local `HostedPublish*` opt-in `needs_reconfirm`. Renewal and reconcile
+      skip such opt-ins.
+    - A user publishes again only through a fresh step-up opt-in, which writes at the next revision
+      above KyIdentity's stored one, tombstones included.
+    - Until the delete-all succeeds, the writer stays off, so nothing is renewed and every row
+      expires within the 48-hour lease even if KyIdentity stays unreachable.
+    - The cost: after a restore, every opted-in user is asked to confirm again. (Question 13.)
 - **Leases bound the worst case.** Every row has `expires_at`, 48 hours after its last write or
   renewal.
   - The owning cell renews each live row once a day with
@@ -534,7 +540,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   - removal before success;
   - a lower-revision write after a delete is refused (mutation: drop the check, and the test
     fails);
-  - opt in, back up, opt out, restore the pre-opt-out backup, reconcile: no row is created, the local opt-in is cleared, and WKD and internal lookups miss until a fresh step-up opt-in (mutation: let reconcile advance past a tombstone, and the test fails);
+  - opt in, back up, opt out (once normally, once during a KyIdentity outage so the opt-out is only pending), restore the pre-opt-out backup, reconcile, advance past 48 hours: public and internal lookups stay empty until a fresh step-up opt-in, and no renewal happens for a `needs_reconfirm` opt-in (mutation: skip the restore-generation delete-all, and the test fails);
   - a lease expires 48 hours after its last renewal. A renewal at the stored revision extends it without changing content, and a renewal at any other revision is refused;
   - deletion, erase, org deletion, domain lapse and suspension each remove the row.
 - **No inherited consent (PR 2, 3):** seed accounts with legacy `PublishWKD: true` (absent and explicit), then turn both flags on. No directory row is written, and WKD answers the miss. `PUT /api/pgp/discovery/settings` with the new fields in its body changes nothing. Only a step-up opt-in creates the row. Mutation: read `PublishWKD` in the hosted writer, and the test fails.
@@ -591,3 +597,4 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
 12. **Address hold.** The 13-month hold is recorded only in billing (BILL:312-314). Should KyPost
     and KyIdentity record it as their own invariant? This design relies on the hold and on
     KyPost never reusing an address.
+13. **Re-confirm after a restore.** A cell restore withdraws every hosted publication until each user opts in again (fail closed, "Opting out"). Is that acceptable, or should restores be rare enough that a softer rule is worth its risk?
