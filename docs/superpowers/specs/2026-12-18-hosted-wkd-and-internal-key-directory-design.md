@@ -57,6 +57,10 @@ their default branch as of 18 Dec.
   org, install-wide. `internal` rows are never in any feed, so no cell holds a list of them.
 - **The resolver** gets a new rung, between the pinned contact and public WKD, for addresses on
   Krotri domains. It is TOFU, like WKD, and a changed key is refused, like WKD.
+- **Revocations reach existing pins.** Directory answers, internal and public, carry revoked
+  certificates beside the current ones. In multi mode the resolver re-checks a pinned key for a
+  revocation on a fixed schedule, even when the pin is still usable, and compose blocks
+  encryption to a revoked pin (§3 "Revocation re-check of pinned keys").
 - **Public WKD is guessable, by design.** `hu` is an unsalted hash of the local part, so anyone
   who guesses a common address can fetch its key, and the key names the address. Opting in to
   public WKD means publishing the address to anyone who guesses it. The opt-in screen says so in
@@ -458,6 +462,14 @@ Added once per binding, beside the CD records:
 - **Hits:** 200, `Content-Type: application/octet-stream`, binary certificates (v4, then v6 when
   `PublishWKDV6`), `Cache-Control: public, max-age=300, must-revalidate` (down from 3600, to
   bound withdrawal; no `stale-*` extension, §1 "Withdrawal guarantee"), CORS `*`.
+- **Revoked keys ride along.** After the current certificates, a hit appends the row's
+  `public_revocations`: each revoked certificate with its revocation signature, as concatenated
+  binary key blocks. The WKD draft allows a server to return revoked keys beside the current one
+  in this form, so any WKD client, Krotri's or not, can learn the revocation. A row whose user
+  revoked a key without a replacement still answers 200, with only the revoked certificate. A
+  revoked certificate is never chosen as an encryption key: `wkdCertificates` already drops
+  certificates that are not usable (FETCH:226-265), and the revocation is read separately (§3
+  "Revocation re-check of pinned keys").
 - **Timing class:** a hash-map lookup on a value of bounded size, plus a write of at most the
   answer size. A test asserts the handler makes no call that can block (store, file, network) in
   multi mode.
@@ -531,12 +543,12 @@ One table, `key_directory`:
 | `public_certs` | What public WKD serves: the v4 certificate, plus v6 only when `PublishWKDV6` is on. Empty when `public` is false. |
 | `internal_certs` | What internal lookups return: v4, plus v6 whenever the user has one. Empty when `internal` is false. |
 | `fingerprints` | For conflict checks and KT later. Never copied into an audit row or a log. |
-| `revocations` | Revocation certificates for keys this address published, kept 90 days ("Key changes and revocations"). |
+| `revocations` | Revoked certificates (each carrying its signed revocation) for keys this address published, each tagged with the scopes it was served in, kept 90 days ("Key changes and revocations"). Removed with the row. |
 | `revision`, `expires_at` | See "Opting out". |
 | `state` | `live` or `conflict`. |
 
 - **Write API (KyPost only):** `PUT /api/suite/v1/key-directory` and
-  `DELETE /api/suite/v1/key-directory` with `{sub, address, public, internal, public_certs, internal_certs, revision}`.
+  `DELETE /api/suite/v1/key-directory` with `{sub, address, public, internal, public_certs, internal_certs, revocations, revision}`.
   `404` on a single-tenant install.
 - **Writes are bound to the owning cell.** The shared `kypost` client credential (SD:251-256)
   cannot write.
@@ -573,7 +585,8 @@ One table, `key_directory`:
   and the org's policy allows the scope. The address is either `sub`'s mailbox address on a shared
   Krotri domain, or on a custom domain bound `verified` to `sub`'s org. Each certificate parses,
   is currently usable, and carries `address` as a User ID (the same rule as `validateDiscoveredKey`,
-  FETCH:48-74).
+  FETCH:48-74). Each entry in `revocations` parses, carries `address` as a User ID, and carries a
+  key revocation signature that verifies against its own primary key; anything else is refused.
 - **KyPost's check on write:** the address is in `provenAddresses(sub's account)` (PQC:227-266)
   and claimed by exactly one account. That is the same "two claimants serve nothing" rule as
   PUB:274-296 and PQC:205-209.
@@ -581,7 +594,8 @@ One table, `key_directory`:
   conflict row answers as a miss on every read and raises a staff alert. It never takes the
   newer writer's key.
 - **Public feed:** `GET /api/suite/v1/key-directory/public?since=&cursor=&limit=` pages
-  `{domain, hu, public_certs, revision, expires_at}` for `public` rows in `live` state, plus
+  `{domain, hu, public_certs, public_revocations, revision, expires_at}` for `public` rows in
+  `live` state (`public_revocations` is the revoked certificates tagged `public`), plus
   `{domain, hu, revision, removed: true}` deletions. Same pattern and ETag as `org-domains`. It
   carries no separate `address`, `sub` or `org_id`. The certificates' User IDs name the address,
   which the user published. Cells keep the result in memory only.
@@ -604,7 +618,8 @@ Client → caller's cell KyPost:
     never an MCP token.
   - Every one of those call sites builds its resolver through that helper.
   - Daemon paths, such as scheduled sends and retries, have no request, so they never query the
-    directory. They use only what the user's client already pinned.
+    directory. They use only what the user's client already pinned, after the revocation re-check
+    of those pins (§3 "Revocation re-check of pinned keys"), which is not a lookup.
   - The tier refuses to run, with no KyIdentity call, whenever `internalLookup` is false.
 - **One exact address.** It is canonicalized with `parseDeliveryRecipients`, as for every
   discovery path (`backend/AGENTS.md:196`). There is no list, prefix, wildcard, `q`, or batch over
@@ -622,13 +637,14 @@ KyPost → KyIdentity:
     cells. The refusal happens before any directory read or budget charge, and answers the same
     404 as a disabled route.
   - A compromised cell can therefore spend only its own users' budgets.
-- KyIdentity rate limits on `sub` and on `sub`'s org (below). It answers `{"certs": "…"}` (the row's `internal_certs`) for an
-  `internal` row in `live` state whose org is not the caller's own, and `{"certs": null}` for
-  everything else.
+- KyIdentity rate limits on `sub` and on `sub`'s org (below). It answers
+  `{"certs": "…", "revocations": "…"}` (the row's `internal_certs`, and its revoked certificates
+  tagged `internal`, or `null` when there are none) for an `internal` row in `live` state whose
+  org is not the caller's own, and `{"certs": null, "revocations": null}` for everything else.
 
 **One shape for every miss.** No key, not opted in, `public` only, conflict, tombstone,
 suspended, unknown address, and the caller's own org (same-org stays on PQC) all return the same
-200 `{"certs": null}`, after the same single indexed read. KyPost passes it on as
+200 `{"certs": null, "revocations": null}`, after the same single indexed read. KyPost passes it on as
 `{"found": false}`. The caller's own org is a miss so that this route cannot become a second,
 weaker same-org path.
 
@@ -802,19 +818,90 @@ design keeps that and adds what the user sees. The `key_changed` refusal and its
   key" (an explicit action, recorded in the contact's key history) or "Keep the old key". The
   message is not sent to that recipient, encrypted or plain, until the user chooses.
 - **Revocations.** When a publishing user revokes a key while opted in, the owning cell writes
-  the revocation certificate into the row alongside the new certificate, for 90 days. A
-  correspondent whose pin is that fingerprint marks the pin `revoked`, stops encrypting to it,
-  and sees "<address> revoked this key". The replacement key, if any, goes through the
-  `key_changed` review above; it is never adopted automatically. A revocation is accepted only if
-  it is signed by the pinned key itself.
+  the revoked certificate, carrying its signed revocation, into the row's `revocations` beside
+  the new certificate, for 90 days, tagged with the scopes the key was served in. Internal
+  lookups and the re-check below return it, and public WKD appends it to the hit (§2 "Identical
+  answers"). A correspondent whose pin is that fingerprint learns it on the next re-check, even
+  though the pin is still usable locally ("Revocation re-check of pinned keys" below).
+  - A revocation is accepted only if it is signed by the pinned key itself. KyPost verifies that
+    against the key it holds, not against anything KyIdentity says, merges the signature into the
+    stored key, and marks the pin `revoked`. A subkey revocation that leaves the pin with no usable
+    encryption subkey is handled the same way.
+  - **Compose blocks a revoked pin.** The recipient chip shows "<address> revoked this key", with
+    the fingerprint. The message is not sent to that recipient, encrypted or plain, until the
+    user acts, exactly as for `key_changed`. Review offers "Remove the revoked key" and, when a
+    replacement was found, the `key_changed` review above; the replacement is never adopted
+    automatically.
+  - Opting out removes the row, and its revocations with it. The opt-out screen says that
+    correspondents who pinned a key the user has revoked are told only while the user stays
+    opted in, so a user revoking a compromised key should stay opted in for 90 days.
 - **A key that simply disappears** (the user opted out, or the cell lease lapsed) changes nothing
   at correspondents: the pin stays, and a miss is never read as a revocation.
+
+### Revocation re-check of pinned keys
+
+Today a usable pinned key wins at once and no lookup runs (RES:210-226), so a correspondent never
+hears of a revocation. In multi mode, the resolver therefore re-checks every pinned key, whatever
+its source (`verified`, `wkd`, `internal`, `keyserver_confirm`, manual), before it uses the pin.
+Single-tenant installs keep today's ladder, as the golden test requires.
+
+- **What runs, by address:**
+  - **Krotri addresses** (a shared Krotri domain, or a custom domain in the fresh all-cells table,
+    the same rule as step 3 of the ladder, including the caller's own org): one KyIdentity call,
+    `POST /api/suite/v1/key-directory/revocations` `{"sub": "<caller>", "address": "…",
+    "fingerprints": ["<pinned v4>", "<pinned v6>"]}`. It answers `{"revocations": "…"}` holding
+    only the revoked certificates in the row whose primary fingerprint is one of those named, in
+    any scope, or `{"revocations": null}`. No current certificate, no other revocation and no
+    scope flag is ever returned, and a row that does not exist, is in `conflict`, or holds no
+    matching revocation answers the same `null` after the same single indexed read. KyPost
+    takes the fingerprints from the caller's own contact pins, never from a request body, and sends
+    at most two.
+  - **Every other address:** one public WKD fetch through the existing client (FETCH:130-265), only
+    where discovery is enabled and the address is not suppressed, the same gates as discovery.
+    The body is read only for revocations of the pinned fingerprints, verified against the pinned
+    key; any other certificate in it is ignored by the re-check and changes no pin.
+  - Keyserver lookups are not used for re-checks.
+- **How often.** A re-check runs inside `resolve`, so compose (`POST /api/pgp/recipients/resolve`),
+  send and keyserver resolve all share it. It runs only when the contact's
+  `revocation_checked_at`, stored beside the pin, is older than:
+  - **1 hour** for Krotri addresses, since the call is cheap and stays inside Krotri;
+  - **24 hours** for every other address.
+
+  Send re-uses a compose-time result inside the window, so a message normally costs one re-check
+  per pinned recipient, at compose. Daemon paths (scheduled sends, retries) run the re-check too:
+  it needs no step-up, because it can only return revocations of keys the account already pinned.
+- **Failure keeps the pin.** A timeout, error or 429 leaves the pin usable, does not advance
+  `revocation_checked_at`, and is retried at the next compose. A miss is never a revocation. Each
+  call uses discovery's existing timeout.
+- **Budgets.** Re-checks are not lookups:
+  - The KyIdentity re-check route has its own buckets, per `sub` (burst 50, 1,000 a day) and per
+    org (`min(1,000 × ⌈√m⌉, 20,000)` a day), in the same shared limiter table. It never charges
+    the lookup or miss budgets in "Rate limits", including when it returns `null`.
+  - It needs the per-cell credential and the `sub` rule of "Lookup endpoint", but not
+    "Eligibility", and it stays open while an org's lookups are throttled or suspended, so a
+    probing org's members still learn of revocations.
+  - It cannot be used to enumerate: the answer names only keys the caller already holds by
+    fingerprint, and `null` is the same for "no row", "not opted in" and "not revoked".
+  - The public WKD re-check uses the existing WKD client's limits, at most once a day per
+    pinned address per account.
+- **Privacy.** A re-check reveals that the user still writes to that address. For Krotri
+  addresses it goes only to KyIdentity, over the per-cell credential, hourly at most; KyIdentity
+  already learns which Krotri addresses a user looks up, and the logging rules in "Audit and
+  logs" apply unchanged. For other addresses, the recipient's WKD host sees a fetch of `hu` from
+  the cell's egress address, not the user's device, at most once a day: the same exposure as the
+  first WKD lookup, which the user already accepted by enabling discovery.
+- **Clients that encrypt on the device** call the resolve route for each recipient before
+  encrypting, as compose already does, so the `revoked` result blocks them too (PR 6).
 
 ### Resolver ladder changes
 
 New order in `resolveRecipient` and `keyResolver.resolve` (RES:227-294, PQC:141-161):
 
-1. **Pinned contact key** (`verified`): unchanged. No lookup runs.
+1. **Pinned contact key** (`verified`): no lookup runs, but in multi mode the pin first passes
+   the revocation re-check when its last check is outside the window ("Revocation re-check of
+   pinned keys"). A pin marked `revoked` returns the new tier `revoked`, `Usable: false`, and
+   discovery for that recipient runs only to offer a replacement through the `key_changed`
+   review, never to use it.
 2. **Same-org PQ** (`internalPQIndexFor`): in multi mode only, moved ahead of WKD for same-org
    addresses. When the sender can use v6, a same-org recipient with a PQ key is resolved before
    any public lookup. Otherwise, as today, the recipient may still reach public WKD: step 3 skips
@@ -868,9 +955,9 @@ device ID. Lookups never produce a row that names what was looked up.
 | **Gateway (Traefik access log)** | WKD routers and `/api/pgp/directory/lookup` log no `ClientHost`, `ClientAddr` or `RequestPath` (§2). Only 4xx/5xx are logged; kubelet rotation caps them at 20 MiB per container (K8S `docs/CELL-NETWORK.md:965-970`). | `/api/suite/v1/key-directory/*` is cell-to-KyIdentity only; its router logs no client address or path either. Bodies (which carry addresses) are never logged, as for every route. |
 | **App logs** | No per-request line for WKD, lookups or writes. Errors log `error_kind` only, never the address, `hu` or `sub`. The `vocabulary_test.go` and AST log-privacy tests cover the new code. | No per-lookup line. Errors carry `error_kind` and, for write errors, `org_id` and the cell ID. No address, `hu` or `sub` in the process log. |
 | **Audit rows** | None; KyPost has no audit log for this. | One row per directory write (opt-in, opt-out, key change, revocation, conflict, domain withdrawal) in the org's audit log, with the identifiers above. Threshold and suspension events are platform rows (below). |
-| **Metrics** | Counters by outcome (`hit`, `miss`, `limited`, `stale`) with no `sub`, `org_id`, domain or address label. | Counters by outcome and by stage (`throttled`, `suspended`), with no label beyond the cell ID. |
+| **Metrics** | Counters by outcome (`hit`, `miss`, `limited`, `stale`), and re-check counters (`clear`, `revoked`, `failed`, `limited`), with no `sub`, `org_id`, domain or address label. | Counters by outcome and by stage (`throttled`, `suspended`), with no label beyond the cell ID. |
 | **Tracing** | Neither service has tracing today. Any later tracing must record the route template (`/.well-known/openpgpkey/{domain}/hu/{hu}` with neither value filled in, `/api/pgp/directory/lookup`) and must not record the address, `hu`, query string, `sub` or IP as span attributes. A test asserts it when tracing lands. | Same rule. |
-| **Rate-limit state** | WKD per-client buckets are keyed by the `iphash` keyed hash, in memory only, never persisted or logged. | Lookup buckets are keyed by `sub` and `org_id` in the shared limiter table (SD:16-17). Each row carries only the key, the count and the window, and is deleted when its window ends (at most 7 days, for the probing windows). |
+| **Rate-limit state** | WKD per-client buckets are keyed by the `iphash` keyed hash, in memory only, never persisted or logged. | Lookup and re-check buckets are keyed by `sub` and `org_id` in the shared limiter table (SD:16-17). Each row carries only the key, the count and the window, and is deleted when its window ends (at most 7 days, for the probing windows). |
 
 **Who can read audit rows.** Directory-write rows live in the org's own audit log, readable by that
 org's administrators and auditors (AUDIT-AND-ALERTS.md:29-30) and by no one else. Threshold,
@@ -900,6 +987,7 @@ records the counters that triggered it.
 | **Existence oracle** (status, body, headers, timing) | One code path and one answer for every miss. The public path makes no blocking call. The internal path does one indexed read for hit and miss. Tests compare bytes and assert no I/O. | Network jitter swamps the hit/miss difference, and a hit reveals the key anyway. |
 | **Cross-org privacy** | `internal` rows are never in a feed. Lookups are by named `sub`. Own-org answers a miss. The org policy can forbid. | KyIdentity learns which Krotri addresses a user looks up. It already knows the directory. No log keeps it. |
 | **Key substitution** by a hostile writer | KyPost proves the address. KyIdentity checks the UID. Writes are bound to the cell that homes the org (per-cell credential). Conflict serves nothing. TOFU pins, labelled unverified. No silent repin or added key. | **Named launch risk, accepted by the owner (§6, Q5).** A compromised KyIdentity, or the owning cell for its own orgs, can serve a wrong key to a first-time correspondent until KT. |
+| **Revoked key still pinned** at a correspondent | Revoked certificates served beside current ones in internal answers and public WKD; re-check of every pin in multi mode (1 hour for Krotri addresses, 24 hours otherwise), on its own budget; revocation verified against the pinned key; compose blocks a revoked pin | A correspondent keeps encrypting to a revoked key for up to one window, longer while the re-check fails (a failure never blocks mail), and indefinitely if the user opts out or the 90 days pass first. Single-tenant installs do not re-check. |
 | **Withdrawal** (opt-out, deletion, lapse) | Local mask (keyed MACs, never `hu`; 50-hour maximum age), remove before success, monotonic revision, lease expiry leaves a tombstone, 5-minute cell lease, 10-minute freshness gate, `max-age=300, must-revalidate` with no `stale-*`, purge if a CDN is ever added | Origins stop within 10 minutes and honest caches within 15, whatever is down. A lookup in flight can return the key once. Pinned copies and caches that ignore HTTP stay. |
 | **Stale or ambiguous custom-domain state** | Release gate on KyIdentity PR #471's export (merged; live, complete and fresh in production still required); fail closed on a missing, stale (> 15 min), incomplete or ambiguous table; activation only with both CNAMEs; withdrawal on lapse | A domain whose DNS breaks stops publishing; that is the intended failure. |
 | **DoS** | Public: in-memory answers, per-client and per-cell caps, no fan-out. Internal: KyIdentity limits before any read. | A large botnet can push the public path to its 429 cap. Mail is unaffected. |
@@ -921,12 +1009,12 @@ Flags, all off by default:
 
 | # | Repo | PR | Depends on |
 |---|---|---|---|
-| 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, heartbeat (cell lease), public feed (with `halt`) and lookup routes, eligibility, per-`sub` and sublinear per-org limits, throttle and suspension with ops alerts, server-side `wkd_dns` check, fail-closed custom-domain state, revocation field, cleanup on erase, org deletion, domain state and suspension, org policy, audit rows with the allowed identifiers only | KyIdentity PR #471 (domain → org → cell table and export), merged 18 Dec as `44b67a13`; its production export gates custom domains only |
-| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by `PUT /api/pgp/directory/opt-in` (step-up to turn on, none to turn off, consent text version recorded) (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, persisted local withdrawal mask (keyed MACs under the cell's mask key, removal on feed confirmation, 50-hour maximum age, fail closed on a missing key), heartbeat, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
-| 3 | KyPost-Server | Public snapshot (memory only, complete-load rule, 10-minute freshness gate inside `snapshot.Lookup`, `halt`), multi-mode `handleWKD` from the snapshot, local mask (built in PR 2) applied, identical misses, exact cache directives, per-cell miss cap | 1, 2 (the mask) |
-| 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal`, `pickInternal` (no silent repin or added key), revocation handling, fail-closed domain-table freshness | 1, 2 |
+| 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, heartbeat (cell lease), public feed (with `halt`) and lookup routes, eligibility, per-`sub` and sublinear per-org limits, throttle and suspension with ops alerts, server-side `wkd_dns` check, fail-closed custom-domain state, `revocations` (self-signature and UID checked on write, returned beside `certs` in lookups and as `public_revocations` in the feed), the fingerprint-scoped `revocations` re-check route with its own per-`sub` and per-org buckets (never charged to lookup or miss budgets, open while lookups are throttled or suspended), cleanup on erase, org deletion, domain state and suspension, org policy, audit rows with the allowed identifiers only | KyIdentity PR #471 (domain → org → cell table and export), merged 18 Dec as `44b67a13`; its production export gates custom domains only |
+| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by `PUT /api/pgp/directory/opt-in` (step-up to turn on, none to turn off, consent text version recorded) (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, persisted local withdrawal mask (keyed MACs under the cell's mask key, removal on feed confirmation, 50-hour maximum age, fail closed on a missing key), heartbeat, pending retry and daily reconcile, deletion hooks, writing a revoked certificate into `revocations` when an opted-in user revokes a key, `iphash` limiter keys | 1 |
+| 3 | KyPost-Server | Public snapshot (memory only, complete-load rule, 10-minute freshness gate inside `snapshot.Lookup`, `halt`), multi-mode `handleWKD` from the snapshot, local mask (built in PR 2) applied, identical misses, `public_revocations` appended to hits, exact cache directives, per-cell miss cap | 1 (feed with `public_revocations`), 2 (the mask) |
+| 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal`, `pickInternal` (no silent repin or added key), the revocation re-check of every pin (KyIdentity route for Krotri addresses, WKD revocation parse for others, `revocation_checked_at` windows, daemon paths included), the blocking `revoked` tier, fail-closed domain-table freshness | 1 (lookup and re-check routes), 2 (revocations written) |
 | 5 | ky-kubernetes | `openpgpkey.krotrimail.com` and `wkd.<region>.krotrimail.com` routes, certificate push for custom `openpgpkey.<domain>` names, delegated `acme.krotrimail.com` zone, the per-cell withdrawal-mask key as a Secret kept out of state backups, drop `ClientHost`/`ClientAddr`/`RequestPath` from the WKD and lookup routers, `RLIMIT_CORE` 0 for KyPost, no CDN on WKD names | 3 |
-| 6 | KyPost-Server frontend and native clients | Two switches in Settings › Encryption, the versioned opt-in confirmation (guessable, durable, not revocation), the opt-out bound text, the "waiting for DNS" state, the unverified label, the `key_changed`, "new key added" and revoked-key reviews | 2, 4 |
+| 6 | KyPost-Server frontend and native clients | Two switches in Settings › Encryption, the versioned opt-in confirmation (guessable, durable, not revocation), the opt-out bound text, the "waiting for DNS" state, the unverified label, the `key_changed`, "new key added" and revoked-key reviews, the blocking revoked chip in compose, the opt-out note on revocations, native clients calling resolve before encrypting on the device | 2, 4 |
 | 7 | KyIdentity-server web | The org policy control and the "lookups suspended" notice in the admin UI; the staff review and lift controls, and the per-org daily lookup, miss and miss-ratio view | 1 |
 
 Custom-domain serving and writes stay off in every PR until the release gate in §2 "Custom
@@ -966,8 +1054,8 @@ mask that PR 2 persists, so it follows PR 2.
   replicas (SQLite and PostgreSQL). The WKD limiter key is the keyed hash, never the raw IP.
 - **Resolver (PR 4):**
   - `POST /api/pgp/recipients/resolve`, mail send and keyserver resolve, called with an ordinary
-    session and no recent step-up (and with an MCP token), make **no** KyIdentity call for an
-    internal-only cross-org address. With a paired device they make exactly one. A fake KyIdentity
+    session and no recent step-up (and with an MCP token), make **no** KyIdentity lookup call for an
+    internal-only cross-org address with no pin. With a paired device they make exactly one. A fake KyIdentity
     counts the calls. Mutation: default `internalLookup` to true, and the test fails;
   - the ladder order in multi mode, and a single-tenant install with two local accounts and a WKD-published recipient resolving exactly as today (golden);
   - an outside domain never reaches KyIdentity;
@@ -1020,6 +1108,24 @@ mask that PR 2 persists, so it follows PR 2.
   still fills the slot; mutation: call `pickWKD` on the internal path, and the test fails); a
   revocation signed by the pinned key marks it `revoked`, and one signed by any other key is
   ignored; a miss never clears a pin.
+- **Revoked pins (PR 1, 3, 4, 6):** with a fake clock, a fake KyIdentity and a fake WKD server:
+  - pin a usable key for a Krotri address and, separately, for an outside address; publish its
+    signed revocation (through the directory row, and on the outside WKD server); advance past the
+    window; compose blocks encryption to that pin, sends nothing to that recipient, encrypted or
+    plain, and shows it as revoked (mutation: return the usable pin before the re-check, and the
+    test fails). Repeat through mail send and a scheduled send;
+  - inside the window no re-check call is made; outside it exactly one is made per pinned
+    recipient;
+  - a re-check that times out, errors or gets 429 leaves the pin usable and does not advance
+    `revocation_checked_at`;
+  - re-checks that answer `null`, hundreds of them, change neither the lookup nor the miss
+    counters (mutation: charge them to the miss bucket, and the test fails), and still run while
+    the org's lookups are suspended;
+  - the re-check answer never contains a current certificate, or a revocation for a fingerprint
+    not named, and its `null` is byte-identical for no row, not opted in and not revoked;
+  - a public WKD hit for a row with a revoked key carries the current certificates followed by the
+    revoked one, and `gpg --import` of that body shows the old key revoked;
+  - a single-tenant install makes no re-check (golden).
 - **Logs and audit:** the existing `vocabulary_test.go` and AST log-privacy tests cover the new
   code. A new test greps every log line, metric label and audit row emitted during the suites
   above, on both services, for the test addresses, their `hu`, fingerprints and client IPs. An
@@ -1029,6 +1135,8 @@ mask that PR 2 persists, so it follows PR 2.
     see the miss within 6 minutes; repeat with the cell's route to KyIdentity blocked, and see the
     miss on every cell within 10 minutes;
   - a second org on the cell looks up the first, and gets a miss before opt-in and a hit after;
+  - that second org pins the key, the first user revokes it while opted in, and the second
+    org's compose shows the recipient as revoked and blocks encryption within an hour;
   - a custom staging domain with both CNAMEs gets a certificate and serves.
 
 ## 6. Decisions (owner, 18 Dec 2026)
