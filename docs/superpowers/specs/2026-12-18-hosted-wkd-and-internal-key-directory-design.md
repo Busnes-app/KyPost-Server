@@ -783,7 +783,9 @@ client ──► caller cell KyPost ──► KyIdentity key_directory ◄──
 ### Key changes and revocations: never silent
 
 Today a pin that disagrees with a discovered key is `key_changed` and refused (RES:268-291). This
-design keeps that and adds what the user sees. It applies to `internal` and `wkd` answers alike.
+design keeps that and adds what the user sees. The `key_changed` refusal and its review apply to
+`internal` and `wkd` answers alike. The empty-slot rule below does not: it is stricter for
+`internal`.
 
 - **First contact.** A key pinned from an `internal` answer is shown as "From the Krotri
   directory, not verified", with its fingerprint, in the contact view and on the compose
@@ -828,10 +830,14 @@ New order in `resolveRecipient` and `keyResolver.resolve` (RES:227-294, PQC:141-
      (see "Custom domains: release gate and fail-closed state");
    - the address is not in the sender's own org.
 
-   KyPost never sends an outside address to KyIdentity. The answer passes `wkdCertificates` and
-   `pickWKD` exactly like a WKD answer: TOFU-pinned as source `internal`, unverified, and refused
-   as `key_changed` when a pin disputes it. v6 is chosen when the sender can use it, as for WKD
-   (RES:276-283).
+   KyPost never sends an outside address to KyIdentity. The answer passes `wkdCertificates` like
+   a WKD answer, but the pick is `pickInternal`, a variant of `pickWKD`. Both hold each slot to
+   its own pin and refuse a disputed pin as `key_changed`. They differ on an empty slot beside an
+   existing pin (a new v6 beside a pinned v4): `pickWKD` fills it, as today, while `pickInternal`
+   refuses to fill it and returns the key as a pending "new key added" for the user to review
+   ("Key changes and revocations: never silent"). Until the user accepts it, the key is not
+   pinned and not used. A contact with no pin at all is TOFU-pinned as source `internal`,
+   unverified. v6 is chosen when the sender can use it, as for WKD (RES:276-283).
 4. **Public WKD**: unchanged. For a Krotri-domain address it runs only when step 3 missed. Most
    such addresses will have no public row, so the step costs one fetch, which is cheap and needs
    no special case.
@@ -917,8 +923,8 @@ Flags, all off by default:
 |---|---|---|---|
 | 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, heartbeat (cell lease), public feed (with `halt`) and lookup routes, eligibility, per-`sub` and sublinear per-org limits, throttle and suspension with ops alerts, server-side `wkd_dns` check, fail-closed custom-domain state, revocation field, cleanup on erase, org deletion, domain state and suspension, org policy, audit rows with the allowed identifiers only | KyIdentity PR #471 (domain → org → cell table and export), merged 18 Dec as `44b67a13`; its production export gates custom domains only |
 | 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by `PUT /api/pgp/directory/opt-in` (step-up to turn on, none to turn off, consent text version recorded) (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, persisted local withdrawal mask (keyed MACs under the cell's mask key, removal on feed confirmation, 50-hour maximum age, fail closed on a missing key), heartbeat, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
-| 3 | KyPost-Server | Public snapshot (memory only, complete-load rule, 10-minute freshness gate inside `snapshot.Lookup`, `halt`), multi-mode `handleWKD` from the snapshot, local mask applied, identical misses, exact cache directives, per-cell miss cap | 1 (independent of 2) |
-| 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal`, no silent repin or added key, revocation handling, fail-closed domain-table freshness | 1, 2 |
+| 3 | KyPost-Server | Public snapshot (memory only, complete-load rule, 10-minute freshness gate inside `snapshot.Lookup`, `halt`), multi-mode `handleWKD` from the snapshot, local mask (built in PR 2) applied, identical misses, exact cache directives, per-cell miss cap | 1, 2 (the mask) |
+| 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal`, `pickInternal` (no silent repin or added key), revocation handling, fail-closed domain-table freshness | 1, 2 |
 | 5 | ky-kubernetes | `openpgpkey.krotrimail.com` and `wkd.<region>.krotrimail.com` routes, certificate push for custom `openpgpkey.<domain>` names, delegated `acme.krotrimail.com` zone, the per-cell withdrawal-mask key as a Secret kept out of state backups, drop `ClientHost`/`ClientAddr`/`RequestPath` from the WKD and lookup routers, `RLIMIT_CORE` 0 for KyPost, no CDN on WKD names | 3 |
 | 6 | KyPost-Server frontend and native clients | Two switches in Settings › Encryption, the versioned opt-in confirmation (guessable, durable, not revocation), the opt-out bound text, the "waiting for DNS" state, the unverified label, the `key_changed`, "new key added" and revoked-key reviews | 2, 4 |
 | 7 | KyIdentity-server web | The org policy control and the "lookups suspended" notice in the admin UI; the staff review and lift controls, and the per-org daily lookup, miss and miss-ratio view | 1 |
@@ -926,8 +932,9 @@ Flags, all off by default:
 Custom-domain serving and writes stay off in every PR until the release gate in §2 "Custom
 domains: release gate and fail-closed state" is met; `krotrimail.com` can launch first.
 
-PRs 2 to 4 stay separate because they can be reviewed independently. Each is branched from
-`main`, not stacked, except where the table says it depends on another PR's merged contract.
+PRs 2 to 4 stay separate so each can be reviewed on its own. Each is branched from `main`, not
+stacked, and opens only after the PRs it depends on in the table have merged: PR 3 applies the
+mask that PR 2 persists, so it follows PR 2.
 
 ### Test plan
 
@@ -1008,8 +1015,11 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   resolver sends nothing to KyIdentity; a binding without both CNAMEs `ok` is stored but not
   served; a lapse removes the rows at the next poll.
 - **Key changes (PR 4, 6):** an `internal` answer never changes a pin or fills an empty slot
-  beside a pin without a user action; a revocation signed by the pinned key marks it `revoked`,
-  and one signed by any other key is ignored; a miss never clears a pin.
+  beside a pin without a user action (a new v6 beside a pinned v4 comes back from
+  `pickInternal` as a pending "new key added", while the same `wkd` answer through `pickWKD`
+  still fills the slot; mutation: call `pickWKD` on the internal path, and the test fails); a
+  revocation signed by the pinned key marks it `revoked`, and one signed by any other key is
+  ignored; a miss never clears a pin.
 - **Logs and audit:** the existing `vocabulary_test.go` and AST log-privacy tests cover the new
   code. A new test greps every log line, metric label and audit row emitted during the suites
   above, on both services, for the test addresses, their `hu`, fingerprints and client IPs. An
