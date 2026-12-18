@@ -1128,3 +1128,296 @@ func TestDeviceAuthRemoteAttackerAndTwoReplicaWrongBurst(t *testing.T) {
 		}
 	}
 }
+
+// TestDeviceAuthKnownDeviceSameSourceBoundedCooldownRecovery proves that a
+// known paired device's per-(source, deviceID) failure lockout uses a short,
+// bounded 60-second cooldown (shared uniformly with unknown device IDs so
+// Retry-After never leaks device-ID existence), enforces cache-after-lockout
+// ordering during cooldown, recovers automatically once the 60s cooldown
+// elapses, and caps a fresh brute-force burst at deviceMaxFailures again — in
+// both in-memory and shared-state modes.
+func TestDeviceAuthKnownDeviceSameSourceBoundedCooldownRecovery(t *testing.T) {
+	if deviceLockoutFor > 60*time.Second {
+		t.Fatalf("deviceLockoutFor = %v, want <= 60s", deviceLockoutFor)
+	}
+	maxRetrySec := int(deviceLockoutFor.Seconds())
+
+	parseRetryAfter := func(t *testing.T, rec *httptest.ResponseRecorder) int {
+		t.Helper()
+		raw := rec.Header().Get("Retry-After")
+		if raw == "" {
+			t.Fatal("missing Retry-After header on 429 response")
+		}
+		sec, err := strconv.Atoi(raw)
+		if err != nil {
+			t.Fatalf("parse Retry-After=%q: %v", raw, err)
+		}
+		return sec
+	}
+
+	t.Run("in-memory", func(t *testing.T) {
+		srv := newTestServer(t)
+		userID := srv.mustBootstrapUserID(t)
+		deviceID, deviceSecret := pairNativeDevice(t, srv, userID, "victim-bounded-mem")
+
+		now := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+		srv.deviceLockout.now = func() time.Time { return now }
+
+		const sharedSource = "198.51.100.77:43210"
+
+		// Warm the verified-secret cache on the victim device so we prove the
+		// known-device lockout is checked strictly BEFORE the cache.
+		warmReq := deviceRequest(deviceID, deviceSecret)
+		warmReq.RemoteAddr = sharedSource
+		warmRec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(warmRec, warmReq)
+		if warmRec.Code != http.StatusOK {
+			t.Fatalf("warm valid auth status = %d, want 200", warmRec.Code)
+		}
+
+		var verifyCalls atomic.Int64
+		prevVerify := verifyDeviceSecret
+		verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+			verifyCalls.Add(1)
+			return prevVerify(ctx, encoded, candidate)
+		}
+		t.Cleanup(func() { verifyDeviceSecret = prevVerify })
+
+		// 1. Same-source attacker sends deviceMaxFailures (10) wrong secrets.
+		for i := range deviceMaxFailures {
+			req := deviceRequest(deviceID, fmt.Sprintf("wrong-%d", i))
+			req.RemoteAddr = sharedSource
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("wrong attempt %d: status = %d, want 401", i+1, rec.Code)
+			}
+		}
+		// 11th wrong guess -> 429, Retry-After <= 60, VerifyDeviceSecret <= 10.
+		overReq := deviceRequest(deviceID, "wrong-over")
+		overReq.RemoteAddr = sharedSource
+		overRec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(overRec, overReq)
+		if overRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("11th wrong guess status = %d, want 429", overRec.Code)
+		}
+		if sec := parseRetryAfter(t, overRec); sec < 1 || sec > maxRetrySec {
+			t.Fatalf("known-device 11th wrong Retry-After = %ds, want in [1, %d]", sec, maxRetrySec)
+		}
+		if got := verifyCalls.Load(); got != deviceMaxFailures {
+			t.Fatalf("VerifyDeviceSecret calls = %d, want %d", got, deviceMaxFailures)
+		}
+
+		// 2. Victim's valid device (even with warm cache!) is temporarily held
+		// during the bounded cooldown (cache-after-lockout ordering).
+		heldReq := deviceRequest(deviceID, deviceSecret)
+		heldReq.RemoteAddr = sharedSource
+		heldRec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(heldRec, heldReq)
+		if heldRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("victim valid request during cooldown status = %d, want 429", heldRec.Code)
+		}
+		if sec := parseRetryAfter(t, heldRec); sec < 1 || sec > maxRetrySec {
+			t.Fatalf("victim cooldown Retry-After = %ds, want in [1, %d]", sec, maxRetrySec)
+		}
+
+		// 3. Advance clock past the bounded 60s cooldown: victim immediately
+		// authenticates 200 OK.
+		now = now.Add(deviceLockoutFor + time.Second)
+
+		okReq := deviceRequest(deviceID, deviceSecret)
+		okReq.RemoteAddr = sharedSource
+		okRec := httptest.NewRecorder()
+		srv.routes().ServeHTTP(okRec, okReq)
+		if okRec.Code != http.StatusOK {
+			t.Fatalf("victim valid request after 60s cooldown status = %d, want 200", okRec.Code)
+		}
+
+		// Fresh brute-force burst after cooldown recovery is again capped at 10.
+		verifyCalls.Store(0)
+		for i := range deviceMaxFailures + 3 {
+			req := deviceRequest(deviceID, fmt.Sprintf("fresh-wrong-%d", i))
+			req.RemoteAddr = sharedSource
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			if i < deviceMaxFailures {
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("fresh burst %d: status = %d, want 401", i+1, rec.Code)
+				}
+			} else {
+				if rec.Code != http.StatusTooManyRequests {
+					t.Fatalf("fresh burst %d: status = %d, want 429", i+1, rec.Code)
+				}
+				if sec := parseRetryAfter(t, rec); sec < 1 || sec > maxRetrySec {
+					t.Fatalf("fresh burst %d Retry-After = %ds, want in [1, %d]", i+1, sec, maxRetrySec)
+				}
+			}
+		}
+		if got := verifyCalls.Load(); got != deviceMaxFailures {
+			t.Fatalf("fresh burst VerifyDeviceSecret calls = %d, want %d", got, deviceMaxFailures)
+		}
+	})
+
+	t.Run("shared-state", func(t *testing.T) {
+		var a, b *Server
+		if dbbackend.Postgres() {
+			a, b = sharedPair(t)
+		} else {
+			a = newTestServer(t)
+			b = replicaOf(t, a)
+			a.UseSharedState(a.globalStore)
+			b.UseSharedState(a.globalStore)
+		}
+		userID := a.mustBootstrapUserID(t)
+		deviceID, deviceSecret := pairNativeDevice(t, a, userID, "victim-bounded-shared")
+		b.userMu.Lock()
+		b.deviceIndex[deviceID] = userID
+		b.userMu.Unlock()
+
+		const sharedSource = "198.51.100.88:54321"
+
+		// Warm verified-secret cache on both replicas to prove cache-after-lockout.
+		for _, srv := range []*Server{a, b} {
+			req := deviceRequest(deviceID, deviceSecret)
+			req.RemoteAddr = sharedSource
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("warm valid auth status = %d, want 200", rec.Code)
+			}
+		}
+
+		var verifyCalls atomic.Int64
+		prevVerify := verifyDeviceSecret
+		verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+			verifyCalls.Add(1)
+			return prevVerify(ctx, encoded, candidate)
+		}
+		t.Cleanup(func() { verifyDeviceSecret = prevVerify })
+
+		// 1. Same-source attacker sends 10 wrong secrets across replicas A and B.
+		for i := range deviceMaxFailures {
+			req := deviceRequest(deviceID, fmt.Sprintf("shared-wrong-%d", i))
+			req.RemoteAddr = sharedSource
+			rec := httptest.NewRecorder()
+			srv := a
+			if i%2 == 1 {
+				srv = b
+			}
+			srv.routes().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("shared wrong attempt %d: status = %d, want 401", i+1, rec.Code)
+			}
+		}
+		// 11th wrong guess -> 429, Retry-After <= 60, VerifyDeviceSecret <= 10.
+		overReq := deviceRequest(deviceID, "shared-wrong-over")
+		overReq.RemoteAddr = sharedSource
+		overRec := httptest.NewRecorder()
+		b.routes().ServeHTTP(overRec, overReq)
+		if overRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("shared 11th wrong guess status = %d, want 429", overRec.Code)
+		}
+		if sec := parseRetryAfter(t, overRec); sec < 1 || sec > maxRetrySec {
+			t.Fatalf("shared known-device Retry-After = %ds, want in [1, %d]", sec, maxRetrySec)
+		}
+		if got := verifyCalls.Load(); got != deviceMaxFailures {
+			t.Fatalf("shared VerifyDeviceSecret calls = %d, want %d", got, deviceMaxFailures)
+		}
+
+		// 2. Victim's warm-cached valid device is held on BOTH replicas during cooldown.
+		for _, srv := range []*Server{a, b} {
+			req := deviceRequest(deviceID, deviceSecret)
+			req.RemoteAddr = sharedSource
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("shared victim during cooldown status = %d, want 429", rec.Code)
+			}
+			if sec := parseRetryAfter(t, rec); sec < 1 || sec > maxRetrySec {
+				t.Fatalf("shared victim cooldown Retry-After = %ds, want in [1, %d]", sec, maxRetrySec)
+			}
+		}
+
+		// 3. Advance the shared window past the 60s cooldown in security_windows
+		// (keeping the row in place so TakeAttempt's expiry reset path is exercised).
+		dbPath := filepath.Join(a.stateDir, "state.db")
+		var stateDB *sql.DB
+		var err error
+		if dbbackend.Postgres() {
+			stateDB, err = dbbackend.Open(dbPath, dbbackend.Options{Kind: state.Kind})
+		} else {
+			stateDB, err = dbbackend.OpenSQLiteFile(dbPath, "_pragma=busy_timeout(5000)")
+		}
+		if err != nil {
+			t.Fatalf("open state.db: %v", err)
+		}
+		defer func() { _ = stateDB.Close() }()
+		probeReq := deviceRequest(deviceID, deviceSecret)
+		probeReq.RemoteAddr = sharedSource
+		knownStoredKey := sharedKey(a.deviceLockout.name, a.deviceKnownLockoutKey(probeReq, deviceID))
+		shiftMs := (deviceLockoutFor + time.Second).Milliseconds()
+		res, err := stateDB.Exec(`UPDATE security_windows SET expires_at = expires_at - ? WHERE key = ?`, shiftMs, knownStoredKey)
+		if err != nil {
+			t.Fatalf("advance known-device security_window: %v", err)
+		}
+		if rows, _ := res.RowsAffected(); rows != 1 {
+			t.Fatalf("expected 1 known-device security_windows row to advance, got %d", rows)
+		}
+
+		// Victim immediately authenticates 200 OK on BOTH replicas.
+		for _, srv := range []*Server{a, b} {
+			req := deviceRequest(deviceID, deviceSecret)
+			req.RemoteAddr = sharedSource
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("shared victim after 60s cooldown status = %d, want 200", rec.Code)
+			}
+		}
+
+		// Fresh concurrent brute-force burst across both replicas is again capped at 10.
+		verifyCalls.Store(0)
+		const freshBurst = 15
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var got401, got429, badRetry atomic.Int64
+		for i := range freshBurst {
+			wg.Go(func() {
+				req := deviceRequest(deviceID, fmt.Sprintf("shared-fresh-wrong-%d", i))
+				req.RemoteAddr = sharedSource
+				rec := httptest.NewRecorder()
+				srv := a
+				if i%2 == 1 {
+					srv = b
+				}
+				<-start
+				srv.routes().ServeHTTP(rec, req)
+				switch rec.Code {
+				case http.StatusUnauthorized:
+					got401.Add(1)
+				case http.StatusTooManyRequests:
+					got429.Add(1)
+					sec, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+					if err != nil || sec < 1 || sec > maxRetrySec {
+						badRetry.Add(1)
+					}
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		if got := verifyCalls.Load(); got != deviceMaxFailures {
+			t.Fatalf("shared fresh burst VerifyDeviceSecret calls = %d, want %d", got, deviceMaxFailures)
+		}
+		if got := got401.Load(); got != deviceMaxFailures {
+			t.Fatalf("shared fresh burst 401 count = %d, want %d", got, deviceMaxFailures)
+		}
+		if got := got429.Load(); got != freshBurst-deviceMaxFailures {
+			t.Fatalf("shared fresh burst 429 count = %d, want %d", got, freshBurst-deviceMaxFailures)
+		}
+		if got := badRetry.Load(); got != 0 {
+			t.Fatalf("shared fresh burst had %d 429s with Retry-After outside [1, %d]", got, maxRetrySec)
+		}
+	})
+}

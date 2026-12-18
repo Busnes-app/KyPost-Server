@@ -1312,7 +1312,7 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 					writeKDFBusy(w)
 					return
 				}
-				w.Header().Set("Retry-After", strconv.Itoa(int(lockErr.retryAfter.Seconds())+1))
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfterHeaderSeconds(lockErr.retryAfter)))
 				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many failed attempts, try again later"})
 				return
 			}

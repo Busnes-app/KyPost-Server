@@ -47,12 +47,16 @@ const (
 
 	// deviceMaxFailures/deviceLockoutFor guard device secret auth
 	// (deviceAuthFromRequest). Bounds guessing, not CPU; against a 192-bit
-	// random secret the threshold is generous. Unknown device IDs share one
+	// random secret (and 128-bit server-minted device ID) 10 attempts per 60s
+	// keeps brute force cryptographically infeasible while bounding same-NAT
+	// targeted lockout recovery to <= 60s. Unknown device IDs share one
 	// per-source key (deviceUnknownLockoutKey), while known device IDs key on
 	// (source, deviceID) (deviceKnownLockoutKey) so valid devices behind one
-	// NAT or IPv6 /64 never lock each other out.
+	// NAT or IPv6 /64 never lock each other out. Both key families share the
+	// same 60s window so Retry-After and expiry stay identical for existing vs
+	// missing device IDs (no device-ID existence oracle; TestDeviceAuthFailuresAreUniform).
 	deviceMaxFailures = 10
-	deviceLockoutFor  = 15 * time.Minute
+	deviceLockoutFor  = 60 * time.Second
 
 	// loginLockoutSweepThreshold is the size at which sweepIfCrowdedLocked runs
 	// inline. A stream of distinct nonexistent usernames each gets an entry that

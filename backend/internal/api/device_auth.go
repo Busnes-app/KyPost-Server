@@ -225,11 +225,14 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 // (deviceUnknownLockoutKey), bounding table cardinality and isolating
 // unknown-ID floods from paired devices behind the same NAT or IPv6 /64.
 // Known devices read the live device row first, check read-only whether
-// (source, deviceID) is locked out, and on a verified-secret cache hit skip
-// both security_windows writes and secret derivation. Any cache miss (cold
-// replica, rotated secret, or wrong secret) atomically reserves against
-// (source, deviceID) before VerifyDeviceSecret and refunds only on valid
-// credentials or transient KDF/store faults.
+// (source, deviceID) is locked out, and strictly after that consult the
+// verified-secret cache (skipping security_windows writes and secret
+// derivation on cache hits). Any cache miss (cold replica, rotated secret, or
+// wrong secret) atomically reserves against (source, deviceID) with the
+// bounded 60-second cooldown (deviceLockoutFor) before VerifyDeviceSecret and
+// refunds only on valid credentials or transient KDF/store faults. Both
+// unknown and known device keys share the 60-second window so 429 Retry-After
+// and cooldown expiry remain uniform across existing and missing device IDs.
 func (s *Server) deviceAuthFromRequest(r *http.Request) (userID string, device state.NativeDevice, ok bool, retryAfter time.Duration) {
 	userID, device, _, ok, retryAfter = s.deviceAuthSnapshot(r)
 	return
@@ -507,6 +510,16 @@ func (s *Server) meterDeviceWrite(w http.ResponseWriter, r *http.Request, userID
 // server_userscope.go's resolveMailAuthContext doesn't have a ResponseWriter at
 // that point, so it signals the same distinctions via a sentinel error instead
 // (see mailLockedOutError in server_userscope.go).
+// retryAfterHeaderSeconds converts a positive wait duration into an integer
+// HTTP Retry-After header rounded up to whole seconds (minimum 1) without
+// exceeding exact-second window bounds (e.g. 60s -> "60", not "61").
+func retryAfterHeaderSeconds(d time.Duration) int {
+	if d <= 0 {
+		return 1
+	}
+	return int((d + time.Second - 1) / time.Second)
+}
+
 func writeDeviceAuthFailure(w http.ResponseWriter, retryAfter time.Duration) {
 	if retryAfter == retryAfterKDFBusy {
 		writeKDFBusy(w)
@@ -521,7 +534,7 @@ func writeDeviceAuthFailure(w http.ResponseWriter, retryAfter time.Duration) {
 		return
 	}
 	if retryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterHeaderSeconds(retryAfter)))
 		http.Error(w, "too many failed attempts, try again later", http.StatusTooManyRequests)
 		return
 	}
