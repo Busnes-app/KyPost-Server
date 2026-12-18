@@ -582,17 +582,16 @@ func scanPreparedSimpleRow(row [][]byte, rowCount int, dst *mailbox.PreparedPGCh
 	}
 	dst.StoredLimits = mailbox.Limits{MessageBytes: mb, PayloadBytes: pb, Records: rec}
 	dst.Namespace = string(row[7])
-	if row[8] != nil {
-		rgID, err := strconv.Atoi(string(row[8]))
-		if err != nil {
-			return mailbox.ErrPreparation
-		}
-		dst.RefCount = rowCount
-		dst.RefID = rgID
-		if row[9] != nil {
-			dst.RefToken = string(row[9])
-		}
+	if row[8] == nil || row[9] == nil {
+		return mailbox.ErrPreparation
 	}
+	rgID, err := strconv.Atoi(string(row[8]))
+	if err != nil {
+		return mailbox.ErrPreparation
+	}
+	dst.RefCount = rowCount
+	dst.RefID = rgID
+	dst.RefToken = string(row[9])
 	return nil
 }
 

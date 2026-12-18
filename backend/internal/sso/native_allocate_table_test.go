@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -413,5 +414,119 @@ func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
 
 	if _, err := life.AdmitNativeMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts); !errors.Is(err, ErrNativeProvisioning) {
 		t.Fatalf("post-offboarding AdmitNativeMailbox: err=%v, want ErrNativeProvisioning", err)
+	}
+}
+
+// TestTableAdmitRefusesMissingReferenceGeneration verifies that PostgreSQL
+// table-mode in-transaction AdmitOpenMailbox fails closed with
+// mailbox.ErrPreparation when the reference_generation row is absent.
+func TestTableAdmitRefusesMissingReferenceGeneration(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	configDir, stateDir := t.TempDir(), t.TempDir()
+	t.Setenv("CONFIG_DIR", configDir)
+	t.Setenv("STATE_DIR", stateDir)
+	dbbackend.FreshDatabaseForTest(t)
+
+	st, err := state.New(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	docDB, err := volumes.Open(stateDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer docDB.Close()
+	unmountAccounts, err := users.MountAccounts(configDir, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unmountAccounts()
+	accounts, err := users.OpenExisting(t.Context(), configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	master := bytes.Repeat([]byte{13}, 32)
+	orgLookup := func(_ context.Context, owner string) (string, error) {
+		u, err := accounts.Get(owner)
+		if err != nil {
+			return "", err
+		}
+		return u.OrgID, nil
+	}
+	fence := state.VolFence(stateDir)
+	for _, m := range []struct {
+		dir  string
+		root string
+	}{
+		{configDir, "config"},
+		{stateDir, "state"},
+	} {
+		tbl, err := vol.NewTable(docDB, m.root, vol.TableOptions{MasterKey: master, Org: orgLookup})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, err := vol.MountFenced(m.dir, tbl, fence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+
+	life := NewLifecycleStore(configDir)
+	domains := provenNativeDomain(t, configDir)
+	nativeDesired(t, life, "one", "one@example.test", 1, true)
+	u, err := life.AllocateNativeAccount(t.Context(), stateDir, nativeIssuer, "one", domains, accounts, nativeLimits, "")
+	if err != nil {
+		t.Fatalf("AllocateNativeAccount: %v", err)
+	}
+
+	var fastPathFences atomic.Int64
+	prevAdmitFence := admitFenceHook
+	admitFenceHook = func(released bool) {
+		if !released {
+			fastPathFences.Add(1)
+		}
+	}
+	t.Cleanup(func() { admitFenceHook = prevAdmitFence })
+
+	// First call warms the subject-hint cache; second call exercises the PG in-tx fast path.
+	if _, err := life.AdmitOpenMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts, nil); err != nil {
+		t.Fatalf("warmup AdmitOpenMailbox: %v", err)
+	}
+	if _, err := life.AdmitOpenMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts, nil); err != nil {
+		t.Fatalf("initial AdmitOpenMailbox: %v", err)
+	}
+	if fastPathFences.Load() == 0 {
+		t.Fatal("initial AdmitOpenMailbox did not use table-mode PG in-tx admission path")
+	}
+
+	mbPath := filepath.Join(stateDir, "users", u.ID, "mailbox", "mailbox.db")
+	mailRW, err := dbbackend.Open(mbPath, dbbackend.Options{Kind: mailbox.Kind})
+	if err != nil {
+		t.Fatalf("dbbackend.Open: %v", err)
+	}
+	defer mailRW.Close()
+	var origRef string
+	if err := mailRW.QueryRow(`SELECT token FROM reference_generation WHERE id=1`).Scan(&origRef); err != nil {
+		t.Fatalf("read reference_generation: %v", err)
+	}
+	if _, err := mailRW.Exec(`DELETE FROM reference_generation`); err != nil {
+		t.Fatalf("DELETE FROM reference_generation: %v", err)
+	}
+
+	beforeRefuse := fastPathFences.Load()
+	if _, err := life.AdmitOpenMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts, nil); !errors.Is(err, mailbox.ErrPreparation) {
+		t.Fatalf("AdmitOpenMailbox with missing reference_generation row: err=%v, want mailbox.ErrPreparation", err)
+	}
+	if fastPathFences.Load() <= beforeRefuse {
+		t.Fatal("refusal did not run through table-mode PG in-tx admission path")
+	}
+
+	if _, err := mailRW.Exec(`INSERT INTO reference_generation(id, token) VALUES (1, ?)`, origRef); err != nil {
+		t.Fatalf("restore reference_generation: %v", err)
+	}
+	if _, err := life.AdmitOpenMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts, nil); err != nil {
+		t.Fatalf("AdmitOpenMailbox after restoring reference_generation: %v", err)
 	}
 }

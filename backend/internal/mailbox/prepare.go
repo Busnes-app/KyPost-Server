@@ -771,7 +771,8 @@ const PreparedPGTablesSQL = `SELECT
 // PreparedPGContentSQL builds a flat LIMIT 2 content check query across
 // verified stateSchema and mailSchema (executed with QueryExecModeSimpleProtocol
 // so per-schema SQL never pollutes PostgreSQL's prepared-statement cache).
-// Returning up to 2 rows detects extra reference_generation rows (>1) without
+// Inner-joining reference_generation fails closed when the row is absent, and
+// returning up to 2 rows detects extra reference_generation rows (>1) without
 // an aggregate subquery.
 func PreparedPGContentSQL(stateSchema, mailSchema string) (string, bool) {
 	if !validPGSchemaIdent(stateSchema) || !validPGSchemaIdent(mailSchema) {
@@ -782,7 +783,7 @@ func PreparedPGContentSQL(stateSchema, mailSchema string) (string, bool) {
  n.token, rg.id, rg.token
 FROM "` + mailSchema + `".identity i
 JOIN "` + mailSchema + `".namespace n ON n.id=i.id
-LEFT JOIN "` + mailSchema + `".reference_generation rg ON true
+JOIN "` + mailSchema + `".reference_generation rg ON true
 WHERE i.id=1 LIMIT 2`, true
 }
 
@@ -815,7 +816,7 @@ func ValidatePreparedPGResult(rawDoc []byte, got PreparedPGCheck, owner Owner, a
 	if got.Source == "" || got.Source != pa.Source || got.StoredOwner != owner || got.StoredLimits != limits || got.Namespace == "" {
 		return "", ErrPreparation
 	}
-	if got.RefCount > 0 && (got.RefCount != 1 || got.RefID != 1 || !validReferenceGeneration(got.RefToken)) {
+	if got.RefCount != 1 || got.RefID != 1 || !validReferenceGeneration(got.RefToken) {
 		return "", ErrPreparation
 	}
 	client := &Client{store: &Store{owner: got.StoredOwner, namespace: got.Namespace}}
@@ -843,7 +844,7 @@ func checkPreparedMailPG(db *heldDB, owner Owner, limits Limits) (Owner, string,
 	if storedOwner != owner || storedLimits != limits || namespace == "" {
 		return Owner{}, "", ErrPreparation
 	}
-	if refCount > 0 && (refCount != 1 || refID != 1 || !validReferenceGeneration(refToken)) {
+	if refCount != 1 || refID != 1 || !validReferenceGeneration(refToken) {
 		return Owner{}, "", ErrPreparation
 	}
 	return storedOwner, namespace, nil

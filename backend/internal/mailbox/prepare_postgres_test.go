@@ -3,12 +3,16 @@ package mailbox
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -206,8 +210,11 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	}
 
 	// Corrupting reference_generation must be refused on repeat checks.
-	var origRef string
+	var origRef, origNamespace string
 	if err := mailRW.QueryRow(`SELECT token FROM reference_generation WHERE id=1`).Scan(&origRef); err != nil {
+		t.Fatal(err)
+	}
+	if err := mailRW.QueryRow(`SELECT token FROM namespace WHERE id=1`).Scan(&origNamespace); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := mailRW.Exec(`UPDATE reference_generation SET token='not-a-uuid' WHERE id=1`); err != nil {
@@ -221,6 +228,52 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	}
 	if _, err := p.check(owner, "one@example.test", limits); err != nil {
 		t.Fatalf("restored reference_generation refused: %v", err)
+	}
+
+	// Deleting the reference_generation row (refCount == 0) must be refused by
+	// Prepared.check, validatePreparedDatabases, and ValidatePreparedPGResult
+	// (which must also refuse refCount > 1).
+	if _, err := mailRW.Exec(`DELETE FROM reference_generation`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+		t.Fatalf("Prepared.check accepted missing reference_generation row: %v", err)
+	}
+	if _, err := validatePreparedDatabases(dir, owner, limits); !errors.Is(err, ErrPreparation) {
+		t.Fatalf("validatePreparedDatabases accepted missing reference_generation row: %v", err)
+	}
+	rawManifest, err := json.Marshal(preparedAccount{Owner: owner, Address: "one@example.test", Limits: limits, Source: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badCount := range []int{0, 2} {
+		check := PreparedPGCheck{
+			StateTables:  10,
+			MailTables:   9,
+			Source:       source,
+			StoredOwner:  owner,
+			StoredLimits: limits,
+			Namespace:    origNamespace,
+			RefCount:     badCount,
+			RefID:        1,
+			RefToken:     origRef,
+		}
+		if badCount == 0 {
+			check.RefID = 0
+			check.RefToken = ""
+		}
+		if _, err := ValidatePreparedPGResult(rawManifest, check, owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+			t.Fatalf("ValidatePreparedPGResult accepted RefCount=%d: %v", badCount, err)
+		}
+	}
+	if _, err := mailRW.Exec(`INSERT INTO reference_generation(id, token) VALUES (1, ?)`, origRef); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+		t.Fatalf("Prepared.check refused restored reference_generation row: got=%q err=%v", got, err)
+	}
+	if got, err := validatePreparedDatabases(dir, owner, limits); err != nil || got != source {
+		t.Fatalf("validatePreparedDatabases refused restored reference_generation row: got=%q err=%v", got, err)
 	}
 
 	// Mutating state meta.mail_source must be refused on repeat checks.
@@ -397,4 +450,171 @@ func TestOpenExistingMigratesPrePRIndexesAndStampTrigger(t *testing.T) {
 	if got := initCalls.Load(); got != 0 {
 		t.Fatalf("second OpenExisting ran initialize %d time(s), want 0", got)
 	}
+}
+
+// TestInitializeNoMessagesAccessExclusiveLock proves that PostgreSQL initialize()
+// skips DDL on an up-to-date schema (taking zero relation locks on messages,
+// receipts, and changes) and upgrades a pre-PR broad mailbox_stamp trigger via
+// CREATE OR REPLACE TRIGGER (never DROP TRIGGER), so an open REPEATABLE READ
+// ACCESS SHARE reader on messages is never blocked and no ACCESS EXCLUSIVE lock
+// is ever acquired on messages.
+func TestInitializeNoMessagesAccessExclusiveLock(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	root := t.TempDir()
+	owner := preparationOwner()
+	limits := preparationLimits()
+	source, err := PrepareAccount(root, owner, "one@example.test", limits)
+	if err != nil {
+		t.Fatalf("PrepareAccount: %v", err)
+	}
+	dir := filepath.Join(root, "users", owner.Mailbox, "mailbox")
+	mbPath := filepath.Join(dir, "mailbox.db")
+
+	s, err := OpenExisting(dir, owner, limits, source)
+	if err != nil {
+		t.Fatalf("OpenExisting: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.Append(t.Context(), "INBOX", strings.NewReader("From: a@example.test\r\nTo: one@example.test\r\nSubject: hi\r\n\r\nbody"), false); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	roDB, err := dbbackend.Open(mbPath, dbbackend.Options{Kind: Kind, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("dbbackend.Open(ro): %v", err)
+	}
+	defer roDB.Close()
+
+	assertNoAccessExclusive := func(t *testing.T, expectZeroMessageLocks bool) {
+		t.Helper()
+		// Connection A: hold REPEATABLE READ / ACCESS SHARE on messages.
+		txA, err := roDB.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			t.Fatalf("BeginTx(ro): %v", err)
+		}
+		defer func() { _ = txA.Rollback() }()
+		var countBefore int
+		if err := txA.QueryRow(`SELECT count(*) FROM messages`).Scan(&countBefore); err != nil || countBefore != 1 {
+			t.Fatalf("conn A SELECT messages: count=%d err=%v", countBefore, err)
+		}
+		var connALocks int
+		if err := txA.QueryRow(`SELECT count(*) FROM pg_locks l
+		 JOIN pg_class c ON c.oid=l.relation
+		 JOIN pg_namespace ns ON ns.oid=c.relnamespace
+		 WHERE l.pid=pg_backend_pid()
+		   AND ns.nspname=current_schema()
+		   AND c.relname='messages'
+		   AND l.mode='AccessShareLock'
+		   AND l.granted`).Scan(&connALocks); err != nil || connALocks == 0 {
+			t.Fatalf("expected conn A to hold AccessShareLock on messages: count=%d err=%v", connALocks, err)
+		}
+
+		// Inspect pg_locks inside Connection B's initialize() transaction right before commit.
+		var (
+			mu           sync.Mutex
+			seenLocks    []string
+			hookRan      bool
+			hookQueryErr error
+		)
+		prevHook := initializeBeforeCommitHook
+		initializeBeforeCommitHook = func(tx *sql.Tx) {
+			rows, qerr := tx.Query(`SELECT c.relname || ':' || l.mode FROM pg_locks l
+			 JOIN pg_class c ON c.oid=l.relation
+			 JOIN pg_namespace ns ON ns.oid=c.relnamespace
+			 WHERE l.pid=pg_backend_pid()
+			   AND ns.nspname=current_schema()
+			   AND c.relname IN ('messages','receipts','changes')`)
+			mu.Lock()
+			defer mu.Unlock()
+			hookRan = true
+			if qerr != nil {
+				hookQueryErr = qerr
+				return
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var entry string
+				if serr := rows.Scan(&entry); serr != nil {
+					hookQueryErr = serr
+					return
+				}
+				seenLocks = append(seenLocks, entry)
+			}
+			if rerr := rows.Err(); rerr != nil {
+				hookQueryErr = rerr
+			}
+		}
+		t.Cleanup(func() { initializeBeforeCommitHook = prevHook })
+
+		// Connection B: initialize() must complete promptly without blocking on Connection A.
+		initDone := make(chan error, 1)
+		go func() {
+			initDone <- s.initialize()
+		}()
+		select {
+		case err := <-initDone:
+			if err != nil {
+				t.Fatalf("initialize() failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("initialize() blocked on open REPEATABLE READ ACCESS SHARE transaction on messages")
+		}
+		initializeBeforeCommitHook = prevHook
+
+		mu.Lock()
+		ran, qerr, locks := hookRan, hookQueryErr, append([]string(nil), seenLocks...)
+		mu.Unlock()
+		if !ran || qerr != nil {
+			t.Fatalf("initializeBeforeCommitHook: ran=%v err=%v", ran, qerr)
+		}
+		for _, l := range locks {
+			if strings.Contains(l, "AccessExclusiveLock") {
+				t.Fatalf("initialize() acquired ACCESS EXCLUSIVE lock: %v", locks)
+			}
+		}
+		if expectZeroMessageLocks && len(locks) != 0 {
+			t.Fatalf("up-to-date initialize() acquired unexpected relation locks on messages/receipts/changes: %v", locks)
+		}
+
+		// Connection A remains unblocked and commits cleanly.
+		var countAfter int
+		if err := txA.QueryRow(`SELECT count(*) FROM messages`).Scan(&countAfter); err != nil || countAfter != 1 {
+			t.Fatalf("conn A post-initialize SELECT messages: count=%d err=%v", countAfter, err)
+		}
+		if err := txA.Commit(); err != nil {
+			t.Fatalf("conn A commit: %v", err)
+		}
+	}
+
+	// 1. Already up-to-date schema: zero relation locks on messages/receipts/changes.
+	t.Run("up-to-date-schema-zero-locks", func(t *testing.T) {
+		assertNoAccessExclusive(t, true)
+	})
+
+	// 2. Pre-PR broad trigger upgrade: CREATE OR REPLACE TRIGGER upgrades without
+	// taking ACCESS EXCLUSIVE or blocking an open REPEATABLE READ reader.
+	t.Run("broad-trigger-upgrade-no-access-exclusive", func(t *testing.T) {
+		mailRW, err := dbbackend.Open(mbPath, dbbackend.Options{Kind: Kind})
+		if err != nil {
+			t.Fatalf("dbbackend.Open(rw): %v", err)
+		}
+		defer mailRW.Close()
+		if _, err := mailRW.Exec(`CREATE OR REPLACE TRIGGER mailbox_stamp AFTER INSERT OR UPDATE OR DELETE ON messages FOR EACH STATEMENT EXECUTE FUNCTION kypost_catalog.touch_store()`); err != nil {
+			t.Fatalf("downgrade mailbox_stamp: %v", err)
+		}
+		assertNoAccessExclusive(t, false)
+		var trigDef string
+		if err := mailRW.QueryRow(`SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+		 JOIN pg_class c ON c.oid=t.tgrelid
+		 JOIN pg_namespace ns ON ns.oid=c.relnamespace
+		 WHERE ns.nspname=current_schema()
+		   AND c.relname='messages'
+		   AND t.tgname='mailbox_stamp'
+		   AND NOT t.tgisinternal`).Scan(&trigDef); err != nil {
+			t.Fatalf("query upgraded trigger: %v", err)
+		}
+		if !mailboxStampNarrowed(trigDef) {
+			t.Fatalf("mailbox_stamp not narrowed after initialize(): %q", trigDef)
+		}
+	})
 }

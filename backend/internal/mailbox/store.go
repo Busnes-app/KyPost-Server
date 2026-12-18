@@ -317,8 +317,51 @@ FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
 // initializeHook observes Store.initialize invocations in tests.
 var initializeHook func()
 
+// initializeBeforeCommitHook inspects Store.initialize's open transaction
+// immediately before commit in tests.
+var initializeBeforeCommitHook func(*sql.Tx)
+
 func mailboxStampNarrowed(triggerDef string) bool {
 	return strings.Contains(triggerDef, "AFTER INSERT OR DELETE OR UPDATE OF folder, raw, draft, labels ON ")
+}
+
+func ensurePGSchemaPatch(tx *sql.Tx) error {
+	var hasReceiptsIdx, hasChangesIdx bool
+	var stampTriggerDef string
+	if err := tx.QueryRow(`SELECT
+ EXISTS(SELECT 1 FROM pg_index idx
+  JOIN pg_class c ON c.oid=idx.indexrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema() AND c.relname='receipts_message_id' AND idx.indisvalid),
+ EXISTS(SELECT 1 FROM pg_index idx
+  JOIN pg_class c ON c.oid=idx.indexrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema() AND c.relname='changes_message_rev' AND idx.indisvalid),
+ coalesce((SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+  JOIN pg_class c ON c.oid=t.tgrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema()
+    AND c.relname='messages'
+    AND t.tgname='mailbox_stamp'
+    AND NOT t.tgisinternal),'')`).Scan(&hasReceiptsIdx, &hasChangesIdx, &stampTriggerDef); err != nil {
+		return err
+	}
+	if !hasReceiptsIdx {
+		if _, err := tx.Exec(pgReceiptsIndexDDL); err != nil {
+			return err
+		}
+	}
+	if !hasChangesIdx {
+		if _, err := tx.Exec(pgChangesIndexDDL); err != nil {
+			return err
+		}
+	}
+	if !mailboxStampNarrowed(stampTriggerDef) {
+		if _, err := tx.Exec(pgMailboxStampDDL); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) initialize() error {
@@ -331,7 +374,7 @@ func (s *Store) initialize() error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if s.postgres {
-		if _, err = tx.Exec(pgSchemaPatch); err != nil {
+		if err = ensurePGSchemaPatch(tx); err != nil {
 			return err
 		}
 	} else { // dbbackend.Open ran pgSchema
@@ -410,6 +453,9 @@ func (s *Store) initialize() error {
 		if _, err = tx.Exec("INSERT OR IGNORE INTO folders VALUES(?)", folder); err != nil {
 			return err
 		}
+	}
+	if initializeBeforeCommitHook != nil {
+		initializeBeforeCommitHook(tx)
 	}
 	return tx.Commit()
 }

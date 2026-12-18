@@ -71,15 +71,16 @@ CREATE OR REPLACE TRIGGER mailbox_stamp AFTER INSERT OR DELETE OR UPDATE OF fold
 CREATE OR REPLACE TRIGGER import_verdicts_stamp AFTER INSERT OR UPDATE OR DELETE ON import_verdicts FOR EACH STATEMENT EXECUTE FUNCTION kypost_catalog.touch_store();
 ` + outboxFeedbackSchema + junkSchema
 
-// pgSchemaPatch idempotently ensures the hot-path indexes and narrowed
-// mailbox_stamp trigger exist on pre-existing PostgreSQL mailbox schemas when
-// OpenExisting falls through to initialize().
-const pgSchemaPatch = `
-CREATE INDEX IF NOT EXISTS receipts_message_id ON receipts(message_id);
-CREATE INDEX IF NOT EXISTS changes_message_rev ON changes(message_id,revision);
-DROP TRIGGER IF EXISTS mailbox_stamp ON messages;
-CREATE TRIGGER mailbox_stamp AFTER INSERT OR DELETE OR UPDATE OF folder, raw, draft, labels ON messages FOR EACH STATEMENT EXECUTE FUNCTION kypost_catalog.touch_store();
-`
+// Targeted DDL statements applied by ensurePGSchemaPatch only when the schema
+// catalog shows a missing/invalid hot-path index or a missing/broad
+// mailbox_stamp trigger. Skipping already up-to-date objects and replacing the
+// trigger with CREATE OR REPLACE TRIGGER (never DROP TRIGGER) avoids taking an
+// ACCESS EXCLUSIVE lock on messages.
+const (
+	pgReceiptsIndexDDL = `CREATE INDEX IF NOT EXISTS receipts_message_id ON receipts(message_id)`
+	pgChangesIndexDDL  = `CREATE INDEX IF NOT EXISTS changes_message_rev ON changes(message_id,revision)`
+	pgMailboxStampDDL  = `CREATE OR REPLACE TRIGGER mailbox_stamp AFTER INSERT OR DELETE OR UPDATE OF folder, raw, draft, labels ON messages FOR EACH STATEMENT EXECUTE FUNCTION kypost_catalog.touch_store()`
+)
 
 // Kind is the catalog kind of a mailbox.db.
 const Kind = "mailbox"
