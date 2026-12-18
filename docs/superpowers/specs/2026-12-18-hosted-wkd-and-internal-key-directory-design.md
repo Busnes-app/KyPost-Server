@@ -134,6 +134,14 @@ Three facts drive the design:
   bumped by every opt-in, opt-out, key change and address change. KyIdentity refuses a write whose
   revision is lower than or equal to the stored one, including a tombstone's. A delayed retry of an
   old opt-in can never re-publish after an opt-out.
+  - **Tombstones last as long as the subject.** A delete leaves `{address, sub, revision}`, which
+    is kept until that `sub` is erased (`user.erased`, org deletion). It is never purged on a timer,
+    so no retry window, however long, can outlive it.
+  - **Erasure is safe without the tombstone.** Every write must name an active `sub` that owns the
+    address, so an erased `sub` can never write again. KyPost drops a deleted account's pending
+    queue with the account.
+  - **Reuse starts clean.** If the address is reassigned after the 13-month hold, the new owner's
+    first write is a fresh step-up opt-in under a new `sub`. It does not depend on the old floor.
   - Only the cell that homes the org can write a row at all ("Write API"), so no other cell can
     push a row's revision floor up and lock the owner out.
   - **A restore withdraws every publication, fail closed.** A backup taken before an opt-out
@@ -565,6 +573,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   - a lower-revision write after a delete is refused (mutation: drop the check, and the test
     fails);
   - opt in, back up, opt out (once normally, once during a KyIdentity outage so the opt-out is only pending), restore the pre-opt-out backup, reconcile, advance past 48 hours: public and internal lookups stay empty until a fresh step-up opt-in, and no renewal happens for a `needs_reconfirm` opt-in (mutation: skip the restore-generation delete-all, and the test fails);
+  - tombstones: a queued pre-opt-out write replayed months later is refused while the `sub` exists. After the `sub` is erased, a replay naming it is refused as inactive, and the tombstone's removal re-publishes nothing (mutation: purge tombstones on a timer, and the replay test fails);
   - a lease expires 48 hours after its last renewal. A renewal at the stored revision extends it without changing content, and a renewal at any other revision is refused;
   - deletion, erase, org deletion, domain lapse and suspension each remove the row.
 - **No inherited consent (PR 2, 3):** seed accounts with legacy `PublishWKD: true` (absent and explicit), then turn both flags on. No directory row is written, and WKD answers the miss. `PUT /api/pgp/discovery/settings` with the new fields in its body changes nothing. Only a step-up opt-in creates the row. Mutation: read `PublishWKD` in the hosted writer, and the test fails.
