@@ -308,6 +308,17 @@ Client → caller's cell KyPost:
 - **Auth:** `withMailAuth`, and the request must come from a paired device of the account
   (`deviceAuthFromRequest`, `device_auth.go:116`) or a browser session with a completed step-up
   in the last 12 hours. MCP agent tokens are refused. (Question 6.)
+- **The rule lives in the resolver, not only on this route.** The new tier runs inside the
+  shared resolver, so every route that builds a `keyResolver` could reach it. Today those routes
+  are `pgp_keyserver.go:167`, `pgp_resolve_handler.go:94` (`POST /api/pgp/recipients/resolve`,
+  ordinary session) and `server_mail_send.go:850`.
+  - `keyResolver` gets an `internalLookup` field, which defaults to false. One helper sets it from
+    the request's authentication: a paired device, or a session step-up in the last 12 hours, and
+    never an MCP token.
+  - Every one of those call sites builds its resolver through that helper.
+  - Daemon paths, such as scheduled sends and retries, have no request, so they never query the
+    directory. They use only what the user's client already pinned.
+  - The tier refuses to run, with no KyIdentity call, whenever `internalLookup` is false.
 - **One exact address.** It is canonicalized with `parseDeliveryRecipients`, as for every
   discovery path (`backend/AGENTS.md:196`). There is no list, prefix, wildcard, `q`, or batch over
   one address.
@@ -402,6 +413,7 @@ New order in `resolveRecipient` and `keyResolver.resolve` (RES:227-294, PQC:141-
 2. **Same-org PQ** (`internalPQIndexFor`): moved ahead of WKD for same-org addresses, so an
    internal address never triggers a public lookup. The behaviour is otherwise unchanged.
 3. **Cross-org internal directory**, new tier `internal`. It runs only when:
+   - the resolver's `internalLookup` is true (the device or step-up rule under "Lookup endpoint");
    - discovery is enabled;
    - the address is not suppressed;
    - the address is on a Krotri domain, meaning a shared Krotri domain, or a custom domain in the
@@ -499,6 +511,10 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
 - **Limits (PR 1, 3):** per-`sub`, per-miss and per-org buckets are shared across two KyIdentity
   replicas (SQLite and PostgreSQL). The WKD limiter key is the keyed hash, never the raw IP.
 - **Resolver (PR 4):**
+  - `POST /api/pgp/recipients/resolve`, mail send and keyserver resolve, called with an ordinary
+    session and no recent step-up (and with an MCP token), make **no** KyIdentity call for an
+    internal-only cross-org address. With a paired device they make exactly one. A fake KyIdentity
+    counts the calls. Mutation: default `internalLookup` to true, and the test fails;
   - the ladder order;
   - an outside domain never reaches KyIdentity;
   - an `internal` answer that disputes a pin is `key_changed`;
