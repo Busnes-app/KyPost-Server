@@ -1,8 +1,11 @@
 # Opt-in hosted WKD and an internal cross-org key directory, design
 
-Date: 2026-12-18. Status: draft for review, revision 2 (clarifies hash guessability, the
+Date: 2026-12-18. Status: draft for review, revision 3. Revision 2 clarified hash guessability, the
 withdrawal guarantee, org-wide lookup limits, audit contents, snapshot handling, key changes and
-the custom-domain prerequisite). Design only: nothing here is built. Every
+the custom-domain prerequisite. Revision 3 records the owner's answers to questions 1 to 6 (§6),
+states the real cross-org harvesting bound, bounds the lifetime of the withdrawal mask and stores
+it as keyed MACs, and notes that KyIdentity-server PR #471 has merged. Design only: nothing here
+is built. Every
 new behaviour sits behind a flag that is off by default, and single-tenant installs keep their
 current behaviour byte for byte.
 
@@ -63,9 +66,9 @@ their default branch as of 18 Dec.
   cannot reach KyIdentity loses its rows (fail closed). Downstream HTTP caches add at most 5
   minutes (§1 "Withdrawal guarantee").
 - **Key transparency is not used yet.** KyIdentity or the owning cell can substitute a key for a
-  first-time correspondent. That is the same as today's WKD. It is a launch risk the owner must
-  accept (Question 5), key changes are never applied silently, and the internal tier stays
-  unverified until KT proofs ship.
+  first-time correspondent. That is the same as today's WKD. The owner accepted it as a named
+  launch risk (§6, Q5): key changes are never applied silently, and the internal tier stays TOFU
+  and labelled unverified until KT proofs ship.
 
 ## What exists today
 
@@ -82,7 +85,7 @@ their default branch as of 18 Dec.
 | Hosted routes | K8S `docs/DEPLOYMENT-STATE.md:36` | `openpgpkey.*` routes exist only for the old self-hosted domains (`busnes.app`, `kypost.org`, `urlxl.com`). No cell serves WKD for `krotrimail.com`. |
 | Cell TLS | K8S `cell/apps/render.py:106,177` (`domain`, `tls_secret`), `docs/CELL-NETWORK.md:393-401` | One Let's Encrypt wildcard per cell domain, renewed by lego (DNS-01) on a workstation and pushed. |
 | Cell access log | K8S `cell/apps/render.py:41,1569-1571` | Traefik logs 400-599 responses, drops `RequestPath` and `ClientUsername`, **keeps `ClientHost`** (raw client IP). Every WKD miss is a 404, so today it would be logged with the client's IP. |
-| Domain → org → cell | SD:251-276 (`GET /api/suite/v1/org-domains`), CD; in flight: KyIdentity-server PR #471 (a random opaque `_kcdx.<domain>` ownership token, the verified domain → org → cell table and an all-cells export with ETag) | KyIdentity owns custom-domain binding and proof. KyPost filters by `KY_CELLS`. |
+| Domain → org → cell | SD:251-276 (`GET /api/suite/v1/org-domains`), CD; KyIdentity-server PR #471, merged to `master` on 18 Dec as `44b67a13` (a random opaque `_kcdx.<domain>` ownership token, the verified domain → org → cell table and an all-cells export with ETag) | KyIdentity owns custom-domain binding and proof. KyPost filters by `KY_CELLS`. The #471 export is merged but not yet confirmed live in production, which the custom-domain release gate (§2) still requires. |
 | Key transparency | KT | The log supports `kymessages.master`, `kymessages.devices`, `kynotes.identity`, `kydrive.user-key`. No KyPost PGP kind, no production witnesses. |
 | Address hold | BILL:312-314; `docs/NATIVE_ADDRESSING_V2.md:139` | Tenant purge uses KyPost's address tombstones, which keep an address from being reassigned for at least 13 months. KyPost's ledger never reuses generations. |
 
@@ -188,6 +191,12 @@ Three facts drive the design:
     same cell binding as a write. It never changes content, so it cannot resurrect anything, and
     it needs no revision bump.
   - One missed daily renewal does not expire a healthy row.
+  - A row past `expires_at` is withheld from the feed and from lookups at once, before any sweep
+    deletes it. Its deletion leaves the same tombstone `{address, sub, revision}` as a delete, so
+    an expiry never lowers the revision floor.
+  - The owning cell never renews a row it has withdrawn, because its local state no longer holds
+    the row as opted in. If the deletion has not yet reached KyIdentity, a renewal would fail
+    anyway: the cell's local revision has moved past the stored one, which a renewal must name.
   - A row the owning cell has lost track of, for example after a restore or a dead cell, is
     deleted within 48 hours. It stops being served much sooner, under the cell lease below.
 - **Opting out is not revocation.** Correspondents who already pinned the key keep it. The UI
@@ -208,15 +217,60 @@ them, and it does not depend on KyIdentity being reachable.
 | KyIdentity down for every cell | Before the opt-out answers (local mask) | ≤ 10 min (freshness gate) | No lookups are answered at all |
 | Cell restored from backup | Nothing served until the restore delete-all succeeds | ≤ 6 min (no heartbeat, then one poll) | ≤ 5 min |
 
-**The guarantee (Question 2): no Krotri origin serves a withdrawn key more than 10 minutes after
+**The guarantee (§6, Q2): no Krotri origin serves a withdrawn key more than 10 minutes after
 the withdrawal returns.** The mechanisms, all fail closed:
 
-- **Local withdrawal mask.** The owning cell keeps an in-memory set of withdrawn `(domain, hu)`
-  pairs, persisted with the `key_directory_pending` record so a restart reloads it before serving.
-  Its own public WKD answers the miss for them at once. A pair leaves the mask once the feed shows
-  its removal, or its revision has moved past the withdrawal. Public names are pooled across the
-  region's cells, so the mask covers only requests that reach the owning cell; the other rows of
-  this table cover the rest.
+- **Local withdrawal mask.** The owning cell keeps a set of withdrawn `(domain, hu)` pairs, and its
+  own public WKD answers the miss for them at once. Public names are pooled across the region's
+  cells, so the mask covers only requests that reach the owning cell; the other rows of this table
+  cover the rest.
+  - **Stored as keyed MACs, never as `hu`.** `hu` is an unsalted hash of a guessable local part, so
+    a file of raw `hu` values is an offline-guessable list of addresses, and here a list of people
+    who chose to withdraw. Each entry is instead `HMAC-SHA-256(K, domain ‖ 0x00 ‖ hu)` under a
+    per-cell secret `K`, plus `K`'s ID, the withdrawal's revision and the time of the withdrawal.
+    It holds no address, `hu`, `sub` or account ID. `K` is 32 random bytes in the cell's secret
+    store (a Kubernetes Secret, PR 5). It is never written to the state volume or a state backup, so
+    a copy of the mask file alone cannot be tested against guesses. The in-memory set holds the
+    same MACs.
+  - **Checked on every request.** The public handler computes the MAC for every request, hit or
+    miss, before it consults the snapshot. The mask adds the same cost to every answer and no
+    timing difference, and it needs no I/O.
+  - **Persisted before success.** The cell writes and syncs the mask file before the opt-out
+    answers, and a restart reloads it before the first answer (§2 "Public snapshot").
+  - **Leaves on confirmation.** An entry is removed once a complete feed load shows the pair
+    `removed` at a revision at or above the withdrawal's, or `live` at a revision above it (the
+    user opted in again with a step-up).
+  - **Hard maximum age: 50 hours** after the withdrawal, confirmed or not. That is the 48-hour row
+    lease plus 2 hours, which covers a renewal still in flight at the withdrawal, clock skew
+    between the cell and KyIdentity, and the expiry sweep.
+  - **Why removal cannot re-enable a withdrawn key.** Once an entry is gone, the owning cell can
+    answer the pair only from its snapshot. The snapshot serves only from a complete feed load
+    under 10 minutes old (freshness gate), so a stale snapshot serves nothing. The only question
+    is whether KyIdentity's feed can still carry the withdrawn row as `live` at or below the
+    withdrawal's revision. It cannot:
+    - *Removed on confirmation.* The feed has already shown the removal at the withdrawal's
+      revision or later. A row can come back only through a write above that revision. KyIdentity
+      accepts one only from a fresh step-up opt-in ("Write API"), which is a new publication, not
+      the withdrawn one.
+    - *Removed at 50 hours, unconfirmed.* The cell never renews a withdrawn row ("Row leases"), so
+      the row's last renewal came before the withdrawal, and its `expires_at` is no later than 48
+      hours after it. By 50 hours the lease has expired. KyIdentity withholds a row past
+      `expires_at` before its sweep runs, and the expiry leaves a tombstone at the row's revision,
+      so the old row cannot be replayed.
+    - The cell checks this when an entry reaches its age limit. If the snapshot still shows the
+      pair `live` at or below the withdrawal's revision, only a KyIdentity fault can explain it.
+      The cell raises a staff alert and removes the entry anyway, because a faulty KyIdentity could
+      re-publish the row through every other cell regardless. A test covers the invariant.
+  - **Erasure.** Entries carry no account ID or `sub`, so a member's or an org's deletion has
+    nothing to look up. Deletion does not drop entries early, because that would reopen the
+    owning cell's own path before the withdrawal is confirmed. Every entry leaves within the
+    50-hour bound and is unreadable without `K` until then.
+  - **Key rotation fails closed.** New entries use the new `K`. The old `K` is kept until its newest
+    entry is 50 hours old. If the cell cannot load the `K` an entry names, it serves no public WKD
+    answer until that entry is 50 hours old, and raises a health alert.
+  - **A restore** brings back an older mask file. That is safe, because a restore withdraws every
+    publication before the cell serves (§1 "Opting out"). Entries older than 50 hours are dropped
+    on load.
 - **Cell lease (the fail-closed rule).** Each cell's directory-writer credential sends
   `POST /api/suite/v1/key-directory/heartbeat` every 60 s. The heartbeat carries the cell's
   pending deletions, and KyIdentity applies them before it extends the lease. A cell that holds a
@@ -281,7 +335,7 @@ already saved your key keep it; to stop them using it, revoke the key." When the
 
 ### What a public opt-in publishes
 
-- **`hu` is guessable, and this design accepts that (Question 1).** WKD's `hu` is the z-base-32 encoding of
+- **`hu` is guessable, and the owner accepted that (§6, Q1).** WKD's `hu` is the z-base-32 encoding of
   the SHA-1 of the lowercased local part (FETCH:24-43). It has no salt and no secret, because any
   WKD client must be able to compute it from the address. Anyone with a list of likely local parts
   (`info`, `sales`, `j.smith`, `jane.smith`) can compute each `hu` and ask. A hit returns the
@@ -324,7 +378,7 @@ Added once per binding, beside the CD records:
 | `_acme-challenge.openpgpkey.<domain>` | CNAME | `<binding-id>.acme.krotrimail.com.` | Delegates certificate issuance to Krotri (DNS-01) |
 
 - **No new ownership proof.** WKD for a domain needs the KyIdentity binding to be `verified` (CD's
-  `_krotri-domain` proof, or the `_kcdx` token once KyIdentity PR #471 lands). The platform-admin
+  `_krotri-domain` proof, or the `_kcdx` token from KyIdentity PR #471, merged 18 Dec). The platform-admin
   `_kypost-wkd` TXT claim stays for single-tenant only.
 - **Both CNAMEs are checked server-side, not only in the UI.** KyIdentity checks both records
   with its existing CD DNS checker and stores `wkd_dns` (`ok`, `missing` or `conflict`) and when
@@ -333,10 +387,12 @@ Added once per binding, beside the CD records:
 
 ### Custom domains: release gate and fail-closed state
 
-- **Release gate (Question 6).** Custom-domain WKD, public and internal, ships only after KyIdentity-server
-  PR #471 (the `_kcdx` proof and the verified domain → org → cell table) has merged and its
-  all-cells export is live, complete and fresh in production. Until then only `krotrimail.com` and
-  other shared Krotri domains are served, and the write API refuses any custom-domain address.
+- **Release gate (§6, Q6).** Custom-domain WKD, public and internal, ships only once KyIdentity-server
+  PR #471's all-cells export (the `_kcdx` proof and the verified domain → org → cell table) is
+  live, complete and fresh in production. #471 merged to KyIdentity-server `master` on 18 Dec as
+  `44b67a13`, so the remaining condition is the production export. Until it holds, only
+  `krotrimail.com` and other shared Krotri domains are served, and the write API refuses any
+  custom-domain address. `krotrimail.com` launches first.
 - **Activation order.** A custom domain's rows enter the public feed, and its certificate is
   requested, only when all of these hold: the binding is `verified` in the domain table, it maps
   to exactly one org and that org to exactly one cell, and `wkd_dns` is `ok` for both CNAMEs. A
@@ -599,7 +655,7 @@ Checked by KyIdentity before any directory read or budget charge. An ineligible 
 Enforced in KyIdentity, so a budget is the same however many cells or replicas a caller hits.
 Shared across replicas, as SD:16-17's per-client limit already is. Every lookup stays one exact
 address; there is no batch form, and none of these budgets can be spent on more than one address
-per call. Proposed numbers (Question 3):
+per call. Numbers approved by the owner (§6, Q3):
 
 | Key | Burst | Daily ceiling | Why |
 |---|---|---|---|
@@ -611,6 +667,32 @@ per call. Proposed numbers (Question 3):
 Examples for the org miss ceiling: 1 member → 50, 25 → 250, 100 → 500, 400 and more → 1,000. A
 bare `10 × members` would have given a 10,000-member org 100,000 misses a day; this gives it 1,000.
 `m` counts only eligible members, so a burst of new accounts adds nothing for 7 days.
+
+**What these ceilings bound, in plain numbers.** The owner accepted these ceilings (§6, Q3).
+
+- **Misses.** An eligible org can confirm that up to **1,000 addresses a day** are not in the
+  internal directory. A miss does not say whether the address does not exist or has not opted in;
+  both answer the same. The throttle normally stops an org at half that, the soft limit
+  ("Abuse case: org-wide harvesting"), but 1,000 is the hard cap that always holds.
+- **Hits.** Hits are lookups, so an org learns the keys of at most `min(200 × ⌈√m⌉, 5,000)`
+  internally opted-in addresses a day. That lookup ceiling, not the miss ceiling, is the true
+  harvesting bound for addresses that exist.
+- **One account** confirms at most 50 misses and learns at most 200 addresses a day. Several
+  accounts in one org together are held to the org ceilings, not to 50 each.
+- **A day** is a rolling 24 hours, for every ceiling here.
+
+**Coordinated accounts in one org:**
+
+- **Misses count per org as well as per user.** Every lookup is charged to the caller's `sub` and
+  to its org, and the org bucket is the binding one. Rotating lookups across accounts, or deleting
+  and re-creating accounts, buys no budget beyond the org ceiling.
+- **New accounts are not eligible** for their first 7 days, and do not count towards `m` until
+  then, so adding accounts raises neither the caller count nor the ceiling at once.
+- **Spreading across orgs costs more.** Each further org needs a paid plan and 14 days before its
+  first lookup (Eligibility).
+- **Ops sees per-org miss rates.** The staff console shows each org's daily lookups, misses and
+  miss ratio, read from the per-org counters in "Audit and logs". No address is behind those
+  numbers.
 
 - **Over the limit:** KyPost gets 429 and shows "try again later". The limit is not a miss, so
   the caller can tell they were limited, which reveals nothing about any address.
@@ -624,10 +706,20 @@ stop this; the org ceilings, eligibility and the response below do.
 **Response to sustained probing**, evaluated by KyIdentity per org over rolling windows, on
 counters only (no address is kept, see "Audit and logs"):
 
-1. **Throttle.** Triggered when, in 24 hours, the org spends more than half its miss ceiling, or
-   its miss ratio is above 60% across at least 50 lookups. For the next 24 hours each of the
-   org's callers is held to one lookup a minute and half the daily ceilings. Krotri ops get a
-   warning alert naming the `org_id` and the counts.
+1. **Throttle.** Triggered when, in 24 hours, the org spends more than half its miss ceiling (the
+   **soft limit**, `min(25 × ⌈√m⌉, 500)` misses), or its miss ratio is above 60% across at least
+   50 lookups. Krotri ops get a warning alert naming the `org_id` and the counts. From that moment,
+   for 24 hours, each of the org's callers is held to one lookup a minute, and the org's ceilings
+   are halved: at most `min(25 × ⌈√m⌉, 500)` misses and `min(100 × ⌈√m⌉, 2,500)` lookups.
+   - **So the throttle sets a lower soft limit before the hard cap.** Misses are counted over a
+     rolling 24 hours, and the org has already passed half its miss ceiling, so it gets no further
+     misses until its count falls back under the halved ceiling. In normal operation an org's
+     misses stop at the soft limit: 500 a day for the largest orgs.
+   - **The hard cap of 1,000 misses is the bound the design guarantees.** It holds whatever the
+     throttle does, for example once ops lift a throttle or if a burst of concurrent lookups
+     overshoots the trigger. The threat model states this bound, not the soft limit.
+   - Staying under the soft limit avoids the throttle and its alert, but the counters still show
+     the org to ops.
 2. **Suspend.** Triggered when the org hits its miss ceiling on 2 days in any 7, one `sub` hits its
    miss ceiling on 3 days in any 7, or a throttle recurs within 7 days of the last one. Every
    lookup from the org then gets `403 {"reason": "suspended"}`, and Krotri ops are paged. The
@@ -675,7 +767,7 @@ client ──► caller cell KyPost ──► KyIdentity key_directory ◄──
 ### Key transparency
 
 - **Not now.** The KT log has no KyPost kind and no production witnesses (KT "Status").
-- **Gap, and a launch risk that needs the owner's acceptance (Question 5):** KyIdentity, or a
+- **Gap, accepted by the owner as a named launch risk (§6, Q5):** KyIdentity, or a
   compromised owning cell, can substitute a key for a first-time correspondent. TOFU limits that
   to correspondents with no pin. The same holds for public WKD today, and for every WKD on the
   internet. Until KT inclusion proofs ship and clients verify them, the `internal` tier stays TOFU
@@ -698,8 +790,7 @@ design keeps that and adds what the user sees. It applies to `internal` and `wkd
   no pin at all. For a contact that already has a pin, a different fingerprint in a slot that is
   pinned is `key_changed`, and a key in an empty slot beside an existing pin (a new v6 beside a
   pinned v4) is shown as "new key added" and is not used until the user accepts it. (Today's WKD
-  rule that may fill an empty slot automatically is unchanged for `wkd`; tightening it too is
-  left to Question 5.)
+  rule that may fill an empty slot automatically is unchanged for `wkd`, as decided in §6, Q5.)
 - **What `key_changed` looks like.** Compose shows a blocking notice on that recipient:
   "<address>'s key changed since you last wrote. Encryption to them is paused until you review
   it." Review shows the old and new fingerprints and the source of each, and offers "Use the new
@@ -755,7 +846,7 @@ New order in `resolveRecipient` and `keyResolver.resolve` (RES:227-294, PQC:141-
 These rules cover every place a directory request can leave a trace, on both KyPost and KyIdentity.
 They apply the hosted logging rule (`backend/AGENTS.md:24`: no address, no raw IP) and KyIdentity's
 audit rules (`docs/AUDIT-AND-ALERTS.md`). If the install-wide logging privacy plan sets a shorter
-retention, it wins (Question 4).
+retention, it wins (§6, Q4).
 
 **Identifiers an audit row may hold:** the pseudonymous `sub` (KyIdentity's opaque user ID), the
 `org_id`, the cell ID, the action, the scope flags, the revision, a count of certificates, and
@@ -795,13 +886,13 @@ records the counters that triggered it.
 | Threat | Defence | Residual |
 |---|---|---|
 | **Guessing a public address** by computing `hu` for likely local parts | Opt-in only, per-client and per-cell limits, hashed IP keys, plain-words warning at opt-in | **Accepted property of public WKD.** Anyone who guesses an opted-in address gets the address and its key. Limits slow a sweep but cannot stop one good guess. |
-| **Enumerating the internal directory** | Exact address only, no batch, `sub`-bound budgets in KyIdentity, misses counted separately | A patient insider learns at most 50 addresses a day, and only that they opted in internally. |
-| **Org-wide harvesting** (an org pools members' budgets) | Sublinear org ceilings with a hard cap of 1,000 misses a day, eligibility (paid, org ≥ 14 days, account ≥ 7 days), throttle then suspend with an ops page, review and revocation path | An eligible org that stays under the throttle learns at most about 500 misses' worth a day; it is watched by counters and stands to lose lookups and its accounts. |
+| **Enumerating the internal directory** | Exact address only, no batch, `sub`-bound budgets in KyIdentity, misses counted separately | One account confirms at most 50 misses and learns at most 200 opted-in addresses a day. An insider with several accounts in one org is held to the org ceilings in the next row, not to 50 a day. |
+| **Org-wide harvesting** (an org pools or rotates members' budgets) | Org-wide counting of every lookup and miss, so rotating accounts buys nothing; sublinear org ceilings with hard caps; eligibility (paid, org ≥ 14 days, account ≥ 7 days, new accounts not counted for 7 days); per-org miss rates visible to ops; throttle at the soft limit, then suspend with an ops page, review and revocation path | **Accepted by the owner (§6, Q3).** An eligible org can confirm up to 1,000 addresses a day as not in the directory (nonexistent or not opted in), and learn the keys of at most `min(200 × ⌈√m⌉, 5,000)` opted-in addresses a day. In normal operation the throttle stops misses at the soft limit, `min(25 × ⌈√m⌉, 500)` a day, and alerts ops; 1,000 is the bound that holds whatever the throttle does. The org is watched by counters and stands to lose lookups and its accounts. |
 | **Existence oracle** (status, body, headers, timing) | One code path and one answer for every miss. The public path makes no blocking call. The internal path does one indexed read for hit and miss. Tests compare bytes and assert no I/O. | Network jitter swamps the hit/miss difference, and a hit reveals the key anyway. |
 | **Cross-org privacy** | `internal` rows are never in a feed. Lookups are by named `sub`. Own-org answers a miss. The org policy can forbid. | KyIdentity learns which Krotri addresses a user looks up. It already knows the directory. No log keeps it. |
-| **Key substitution** by a hostile writer | KyPost proves the address. KyIdentity checks the UID. Writes are bound to the cell that homes the org (per-cell credential). Conflict serves nothing. TOFU pins, labelled unverified. No silent repin or added key. | **Launch risk needing owner acceptance (Question 5).** A compromised KyIdentity, or the owning cell for its own orgs, can serve a wrong key to a first-time correspondent until KT. |
-| **Withdrawal** (opt-out, deletion, lapse) | Local mask, remove before success, monotonic revision, 5-minute cell lease, 10-minute freshness gate, `max-age=300, must-revalidate` with no `stale-*`, purge if a CDN is ever added | Origins stop within 10 minutes and honest caches within 15, whatever is down. A lookup in flight can return the key once. Pinned copies and caches that ignore HTTP stay. |
-| **Stale or ambiguous custom-domain state** | Release gate on KyIdentity PR #471; fail closed on a missing, stale (> 15 min), incomplete or ambiguous table; activation only with both CNAMEs; withdrawal on lapse | A domain whose DNS breaks stops publishing; that is the intended failure. |
+| **Key substitution** by a hostile writer | KyPost proves the address. KyIdentity checks the UID. Writes are bound to the cell that homes the org (per-cell credential). Conflict serves nothing. TOFU pins, labelled unverified. No silent repin or added key. | **Named launch risk, accepted by the owner (§6, Q5).** A compromised KyIdentity, or the owning cell for its own orgs, can serve a wrong key to a first-time correspondent until KT. |
+| **Withdrawal** (opt-out, deletion, lapse) | Local mask (keyed MACs, never `hu`; 50-hour maximum age), remove before success, monotonic revision, lease expiry leaves a tombstone, 5-minute cell lease, 10-minute freshness gate, `max-age=300, must-revalidate` with no `stale-*`, purge if a CDN is ever added | Origins stop within 10 minutes and honest caches within 15, whatever is down. A lookup in flight can return the key once. Pinned copies and caches that ignore HTTP stay. |
+| **Stale or ambiguous custom-domain state** | Release gate on KyIdentity PR #471's export (merged; live, complete and fresh in production still required); fail closed on a missing, stale (> 15 min), incomplete or ambiguous table; activation only with both CNAMEs; withdrawal on lapse | A domain whose DNS breaks stops publishing; that is the intended failure. |
 | **DoS** | Public: in-memory answers, per-client and per-cell caps, no fan-out. Internal: KyIdentity limits before any read. | A large botnet can push the public path to its 429 cap. Mail is unaffected. |
 | **Hosted logging rule and audit PII** | No per-request logs on either service. Audit rows carry `sub`, `org_id` and counters only. `iphash` limiter keys. Traefik `ClientHost`, `ClientAddr` and `RequestPath` dropped. Snapshot in memory only, no core dumps. | A memory image taken during an incident holds published certificates; it is handled as log data. |
 | **Tombstones and reuse** | Rows deleted on removal, erase, domain lapse and suspension. 13-month hold. New owners start opted out, and a new key triggers `key_changed`. | None known. |
@@ -821,13 +912,13 @@ Flags, all off by default:
 
 | # | Repo | PR | Depends on |
 |---|---|---|---|
-| 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, heartbeat (cell lease), public feed (with `halt`) and lookup routes, eligibility, per-`sub` and sublinear per-org limits, throttle and suspension with ops alerts, server-side `wkd_dns` check, fail-closed custom-domain state, revocation field, cleanup on erase, org deletion, domain state and suspension, org policy, audit rows with the allowed identifiers only | KyIdentity PR #471 (domain → org → cell table and export) |
-| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by `PUT /api/pgp/directory/opt-in` (step-up to turn on, none to turn off, consent text version recorded) (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, persisted local withdrawal mask, heartbeat, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
+| 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, heartbeat (cell lease), public feed (with `halt`) and lookup routes, eligibility, per-`sub` and sublinear per-org limits, throttle and suspension with ops alerts, server-side `wkd_dns` check, fail-closed custom-domain state, revocation field, cleanup on erase, org deletion, domain state and suspension, org policy, audit rows with the allowed identifiers only | KyIdentity PR #471 (domain → org → cell table and export), merged 18 Dec as `44b67a13`; its production export gates custom domains only |
+| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by `PUT /api/pgp/directory/opt-in` (step-up to turn on, none to turn off, consent text version recorded) (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, persisted local withdrawal mask (keyed MACs under the cell's mask key, removal on feed confirmation, 50-hour maximum age, fail closed on a missing key), heartbeat, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
 | 3 | KyPost-Server | Public snapshot (memory only, complete-load rule, 10-minute freshness gate inside `snapshot.Lookup`, `halt`), multi-mode `handleWKD` from the snapshot, local mask applied, identical misses, exact cache directives, per-cell miss cap | 1 (independent of 2) |
 | 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal`, no silent repin or added key, revocation handling, fail-closed domain-table freshness | 1, 2 |
-| 5 | ky-kubernetes | `openpgpkey.krotrimail.com` and `wkd.<region>.krotrimail.com` routes, certificate push for custom `openpgpkey.<domain>` names, delegated `acme.krotrimail.com` zone, drop `ClientHost`/`ClientAddr`/`RequestPath` from the WKD and lookup routers, `RLIMIT_CORE` 0 for KyPost, no CDN on WKD names | 3 |
+| 5 | ky-kubernetes | `openpgpkey.krotrimail.com` and `wkd.<region>.krotrimail.com` routes, certificate push for custom `openpgpkey.<domain>` names, delegated `acme.krotrimail.com` zone, the per-cell withdrawal-mask key as a Secret kept out of state backups, drop `ClientHost`/`ClientAddr`/`RequestPath` from the WKD and lookup routers, `RLIMIT_CORE` 0 for KyPost, no CDN on WKD names | 3 |
 | 6 | KyPost-Server frontend and native clients | Two switches in Settings › Encryption, the versioned opt-in confirmation (guessable, durable, not revocation), the opt-out bound text, the "waiting for DNS" state, the unverified label, the `key_changed`, "new key added" and revoked-key reviews | 2, 4 |
-| 7 | KyIdentity-server web | The org policy control and the "lookups suspended" notice in the admin UI; the staff review and lift controls | 1 |
+| 7 | KyIdentity-server web | The org policy control and the "lookups suspended" notice in the admin UI; the staff review and lift controls, and the per-org daily lookup, miss and miss-ratio view | 1 |
 
 Custom-domain serving and writes stay off in every PR until the release gate in §2 "Custom
 domains: release gate and fail-closed state" is met; `krotrimail.com` can launch first.
@@ -883,7 +974,17 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   - with KyIdentity down, every cell answers the miss at 10 minutes and not before 10 minutes
     minus one poll;
   - a heartbeat carrying an unaccepted deletion does not extend the lease;
-  - a `halt` feed answer empties the snapshot at the next poll.
+  - a `halt` feed answer empties the snapshot at the next poll;
+  - the mask file holds only MACs: a schema test fails on any field beyond the MAC, key ID,
+    revision and time, and a grep of the file for the test `hu` values and addresses finds none;
+  - an entry leaves on a feed removal at or above its revision, and not on one below it;
+  - an unconfirmed entry is dropped at 50 hours, and the owning cell still misses, with a fresh
+    snapshot (the expired lease is withheld) and with a stale one (mutation: let a withdrawn row
+    be renewed, and the test fails);
+  - a mask file naming a key the cell cannot load keeps public WKD dark until its newest entry is
+    50 hours old;
+  - deleting the account or org leaves no entry that names it, and its entries still leave by
+    50 hours.
 - **Cache directives (PR 3):** every public answer, hit, miss, policy and 429, carries exactly the
   `Cache-Control` value in §1, and no `stale-*`, `s-maxage`, `Expires`, `ETag` or `Last-Modified`.
 - **Snapshot (PR 3):** a restarted process misses until a complete load; a partial load does not
@@ -893,7 +994,12 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
 - **Harvesting (PR 1):** the per-org ceilings follow the formula, including the hard cap; an
   ineligible caller (trial org, org younger than 14 days, account younger than 7 days) is refused
   before any read or budget charge; the throttle and suspend stages trigger at their thresholds,
-  raise one alert each, and lift only by staff action; a batch body is refused.
+  raise one alert each, and lift only by staff action; a batch body is refused;
+  - rotating lookups across many accounts of one org stops at the org ceiling, not at
+    accounts × 50 (mutation: charge misses only to the `sub`, and the test fails);
+  - once the throttle starts, the org gets no further miss until its rolling 24-hour count falls
+    under the halved ceiling, and its total never passes 1,000 misses in any 24 hours, even with concurrent lookups at the trigger;
+  - a new account counts towards neither the callers nor `m` until it is 7 days old.
 - **Custom domains (PR 1, 4):** with the domain table missing, older than 15 minutes, incomplete,
   or mapping a domain to two orgs, a write is refused, the domain's rows leave the feed, and the
   resolver sends nothing to KyIdentity; a binding without both CNAMEs `ok` is stored but not
@@ -912,52 +1018,52 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   - a second org on the cell looks up the first, and gets a miss before opt-in and a hit after;
   - a custom staging domain with both CNAMEs gets a certificate and serves.
 
-## 6. Open questions for the owner
+## 6. Decisions (owner, 18 Dec 2026)
 
-Each question has a recommended answer. Questions 1 to 6 come from this revision; 7 to 17 were
-open before it. Three earlier questions are folded in: the rate-limit numbers into 3, launching
-without key transparency into 5, and the stale-snapshot trade-off into 2.
+The owner answered questions 1 to 6 on 18 Dec 2026, each exactly as recommended. The rest of this
+spec cites them as "§6, Q1" and so on.
 
-1. **Hash guessability.** Do you accept that a public WKD opt-in publishes the address and key to
-   anyone who guesses the address, because `hu` is an unsalted hash of the local part?
-   *Recommended: yes, as an accepted property of public WKD, on the condition that the opt-in
-   confirmation says so in the plain words of §2 "What a public opt-in publishes", that the text
-   version is recorded, and that the internal scope is offered as the non-public alternative.*
-2. **Withdrawal guarantee.** What must withdrawal guarantee, including caches and the case where
-   KyIdentity or the owning cell's link to it is down?
-   *Recommended: fail closed. The owning cell stops at once; every Krotri origin stops within 10
-   minutes whatever is down (5-minute cell lease, 10-minute freshness gate); honest HTTP caches
-   within 15 minutes (`max-age=300, must-revalidate`, no `stale-*`); no CDN on WKD names, and a
-   mandatory purge if one is ever added. Accept the cost that a link fault over 5 minutes hides a
-   cell's keys. Show the user the 10- and 15-minute bounds, not the 48-hour lease.*
-3. **Org-wide internal budget and eligibility.** What org-wide ceiling and eligibility rules
-   apply to cross-org lookups?
-   *Recommended: per `sub` 200 lookups and 50 misses a day; per org `min(200 × ⌈√m⌉, 5,000)`
-   lookups and `min(50 × ⌈√m⌉, 1,000)` misses a day over eligible members `m`; eligible only for
-   paid, non-suspended orgs at least 14 days old and accounts at least 7 days old; throttle, then
-   suspend with an ops page, lifted only by Krotri ops after review, with eligibility revocation
-   and account action as escalations. Lookups stay exact-address and non-batch.*
-4. **`sub` in audit rows.** May audit rows carry the pseudonymous `sub`, with what retention and
-   access?
-   *Recommended: yes, `sub` and `org_id` only, never an address, `hu`, fingerprint or IP.
-   Directory-write rows in the org's audit log, readable by its admins and auditors; probing and
-   suspension events as platform rows for Krotri ops only. Retention is KyIdentity's configured
-   audit cutoff, with deletion on member erasure and org deletion. If the install-wide logging
-   privacy plan sets a shorter period, use that.*
-5. **First-contact substitution at launch.** Is it acceptable to launch the internal directory
-   while KyIdentity or a compromised owning cell can substitute a key for a first-time
-   correspondent?
-   *Recommended: accept it for launch as a named risk, because public WKD carries the same risk
-   today, on these conditions: the `internal` tier stays TOFU and labelled unverified, it never
-   repins or adds a key silently, key changes and revocations get the reviews in §3, and the
-   `kypost.pgp` KT kind is scheduled so that KT-verifying clients refuse unproven answers once it
-   ships. Leave `wkd`'s automatic empty-slot fill as it is for now.*
-6. **Domain-table prerequisite.** Is KyIdentity PR #471's domain → org → cell table, with a fresh
-   and complete export, a hard prerequisite for custom-domain WKD, failing closed?
-   *Recommended: yes. No custom-domain write, feed entry, certificate or internal lookup until
-   it is live; missing, stale (over 15 minutes), incomplete or ambiguous state is treated as "not
-   a Krotri domain"; activation needs a `verified` binding and both CNAMEs; a lapse withdraws at
-   the next poll. `krotrimail.com` can launch without waiting for it.*
+1. **Hash guessability: accepted.** A public WKD opt-in publishes the address and its key to
+   anyone who guesses the address, because `hu` is an unsalted hash of the local part. This is an
+   accepted property of public WKD. The conditions: the opt-in confirmation says so in the plain
+   words of §2 "What a public opt-in publishes", the version of that text is recorded with each
+   opt-in, and the internal scope is offered as the non-public alternative.
+2. **Withdrawal: 10 minutes at origins, 15 with caches, fail closed, no CDN.** The owning cell
+   stops at once. Every Krotri origin stops within 10 minutes whatever is down (5-minute cell
+   lease, 10-minute freshness gate). Honest HTTP caches stop within 15 minutes
+   (`max-age=300, must-revalidate`, no `stale-*`). No CDN sits on WKD names, and a purge is
+   mandatory if one is ever added. A link fault over 5 minutes hiding a cell's keys is an accepted
+   cost. Users are shown the 10- and 15-minute bounds, not the 48-hour lease.
+3. **Budgets and eligibility: as written in §3.** Per `sub`, 200 lookups and 50 misses a day. Per
+   org, `min(200 × ⌈√m⌉, 5,000)` lookups and `min(50 × ⌈√m⌉, 1,000)` misses a day over eligible
+   members `m`. Eligible only for paid, non-suspended orgs at least 14 days old and accounts at
+   least 7 days old. Throttle, then suspend with an ops page, lifted only by Krotri ops after
+   review, with eligibility revocation and account action as escalations. Lookups stay
+   exact-address and non-batch. This accepts the ceiling stated in §3 "Rate limits": an eligible
+   org can confirm up to 1,000 addresses a day as not in the directory, and learn the keys of at
+   most `min(200 × ⌈√m⌉, 5,000)` opted-in addresses a day.
+4. **Audit rows: `sub` and `org_id` only.** Never an address, `hu`, fingerprint or IP.
+   Directory-write rows go in the org's audit log, readable by its admins and auditors. Probing
+   and suspension events are platform rows for Krotri ops only. Retention is KyIdentity's
+   configured audit cutoff, with deletion on member erasure and org deletion. If the install-wide
+   logging privacy plan sets a shorter period, that period applies.
+5. **First-contact substitution: launch with it as a named risk.** Public WKD carries the same
+   risk today. The `internal` tier stays TOFU and labelled unverified. It never repins or adds a
+   key silently, and key changes and revocations get the reviews in §3. The `kypost.pgp` KT kind is
+   scheduled, so KT-verifying clients refuse unproven answers once it ships. `wkd`'s automatic
+   empty-slot fill stays as it is for now.
+6. **Custom-domain WKD: gated on KyIdentity-server PR #471's export.** No custom-domain write,
+   feed entry, certificate or internal lookup until the export is live, complete and fresh in
+   production. Missing, stale (over 15 minutes), incomplete or ambiguous state is treated as "not
+   a Krotri domain". Activation needs a `verified` binding and both CNAMEs, and a lapse withdraws
+   at the next poll. `krotrimail.com` launches first, without waiting for it. (#471 merged on 18
+   Dec as `44b67a13`; the production export is what remains.)
+
+## 7. Open questions for the owner
+
+Questions 7 to 17 remain open. Numbering continues from §6 so that references elsewhere in this
+spec stay stable.
+
 7. **Org admin role.** May an org admin only forbid publication (the recommendation), or also
    opt members in?
 8. **Self-hosted default.** Keep `PublishWKD` on by default for single-tenant installs (the
