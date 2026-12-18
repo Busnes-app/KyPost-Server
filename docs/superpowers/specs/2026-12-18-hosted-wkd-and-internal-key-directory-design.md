@@ -511,7 +511,8 @@ Added once per binding, beside the CD records:
 ### Policy file, submission address, cache
 
 - `/.well-known/openpgpkey/<domain>/policy`: 200, empty body (as today, PUB:232-237),
-  `Cache-Control: public, max-age=86400`, the same for every domain, known or not.
+  `Cache-Control: public, max-age=300, must-revalidate`, the same as every other public answer
+  ("Downstream caches and CDN") and the same for every domain, known or not.
 - **No submission address.** `submission-address` answers the miss 404. Keys are published only
   through the user's own opt-in in KyPost, never by mail (no Web Key Service).
 
@@ -548,8 +549,10 @@ One table, `key_directory`:
     raises a staff alert.
   - Revision ordering applies only among the owning cell's writes, so no other cell can raise a
     revision floor.
-  - **Stale writes return the floor.** A write, delete or renewal at or below the stored revision
-    (row or tombstone) is refused with `409 {"stored_revision": n}`. The answer goes only to the
+  - **Stale writes return the floor.** A write or delete at or below the stored revision (row or
+    tombstone) is refused with `409 {"stored_revision": n}`. A renewal is the exception: it is
+    accepted only when it names a revision equal to the stored row's, and any other renewal is
+    refused with the same `409`. The answer goes only to the
     owning cell's credential, so it reveals nothing to anyone else. `DELETE ...?all=1` answers
     `{"max_revision": n}` over the rows and tombstones it covers, and the cell raises its local
     counters to at least that.
