@@ -103,8 +103,18 @@ Three facts drive the design:
 
 ### Defaults
 
-- **Hosted (multi-tenant): both scopes off.** `pgpdiscovery.Load` returns `PublishWKD: false`
-  in multi mode when the file or the field is absent. `PublishInternal` is new, and off everywhere.
+- **Hosted (multi-tenant): both scopes off, in new fields.** Hosted publication never reads the
+  legacy `PublishWKD`. Today `PublishWKD` defaults on (SET:39, SET:60), and any
+  `PUT /api/pgp/discovery/settings` can persist that default as an explicit `true`, so it says
+  nothing about consent.
+  - Two new fields, `HostedPublishPublic` and `HostedPublishInternal`, carry the opt-ins. Each is
+    absent (off) by default.
+  - They are set only by a new step-up-gated route, `PUT /api/pgp/directory/opt-in`. The general
+    settings route ignores them on write.
+  - Each stored opt-in records when it was made, so a restored or migrated file cannot invent one.
+  - Turning the feature flag on publishes no one. An account with legacy `PublishWKD: true` has
+    no directory row, and gets the WKD miss, until it opts in through the new route.
+  - In multi mode the settings UI shows the new switches, not `PublishWKD`.
 - **Single-tenant: unchanged.** `PublishWKD` stays default-on, and serving stays on the current
   `wkdpublish` path, so self-hosted output is byte-identical (golden test). Flipping the
   self-hosted default is a separate decision. (Question 2.)
@@ -476,7 +486,7 @@ Flags, all off by default:
 | # | Repo | PR | Depends on |
 |---|---|---|---|
 | 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, public feed and lookup routes, limits, cleanup on erase, org deletion, domain state and suspension, org policy, audit | brookweed's domain table |
-| 2 | KyPost-Server | Hosted opt-in settings (multi default off, `PublishInternal`, org policy read, step-up to opt in), `provenAddresses` for publication, writer with revision, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
+| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by the step-up-gated `PUT /api/pgp/directory/opt-in` (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
 | 3 | KyPost-Server | Public snapshot (feed poller, 10-minute staleness gate) and multi-mode `handleWKD` from the snapshot, identical misses, per-cell miss cap | 1 (independent of 2) |
 | 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal` | 1, 2 |
 | 5 | ky-kubernetes | `openpgpkey.krotrimail.com` and `wkd.<region>.krotrimail.com` routes, certificate push for custom `openpgpkey.<domain>` names, delegated `acme.krotrimail.com` zone, drop `ClientHost`/`ClientAddr` from the access log | 3 |
@@ -504,6 +514,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
     fails);
   - a lease expires on its own;
   - deletion, erase, org deletion, domain lapse and suspension each remove the row.
+- **No inherited consent (PR 2, 3):** seed accounts with legacy `PublishWKD: true` (absent and explicit), then turn both flags on. No directory row is written, and WKD answers the miss. `PUT /api/pgp/discovery/settings` with the new fields in its body changes nothing. Only a step-up opt-in creates the row. Mutation: read `PublishWKD` in the hosted writer, and the test fails.
 - **Cell binding (PR 1):** in a two-cell test, a write or delete from cell A for an address whose org is homed in cell B is refused. A high-revision write from A changes nothing, and lookups and the public feed stay the same. Cell B's next write still succeeds. The shared `kypost` credential cannot write. A restored cell B resumes from the stored revision. Mutation: drop the `home_region` check, and the test fails.
 - **Ownership (PR 1, 2):** a send-as alias that is not DKIM-proven, an IMAP username, a second
   claimant, a certificate without the UID, and a custom domain not `verified` for the org are each
