@@ -128,9 +128,9 @@ func TestPrepareTableModeWritesNothingToHostDisk(t *testing.T) {
 }
 
 // TestPreparedCheckTableModeVerifiesAndDetectsMutation proves that table-mode
-// PostgreSQL Prepared.check verifies required tables once, skips pg_class scans
-// on repeat checks, and still fails closed (resetting schemaVerified) on any
-// identity, reference_generation, or meta.mail_source mutation.
+// PostgreSQL Prepared.check always verifies required tables via pg_class and
+// fails closed on any identity, reference_generation, meta.mail_source, or
+// dropped required-table mutation on repeat checks.
 func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	stateRoot := t.TempDir()
@@ -170,14 +170,10 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	p := &Prepared{dir: dir}
 	defer p.Close()
 
-	// First check verifies required tables + content and marks schemaVerified.
+	// First and repeat checks verify required tables + content.
 	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
 		t.Fatalf("first check: got=%q err=%v", got, err)
 	}
-	if !p.schemaVerified {
-		t.Fatal("first table-mode check did not mark schemaVerified")
-	}
-	// Repeat check uses the collapsed no-pg_class path.
 	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
 		t.Fatalf("repeat check: got=%q err=%v", got, err)
 	}
@@ -193,15 +189,12 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	}
 	defer stateRW.Close()
 
-	// Mutating identity must be refused and clear schemaVerified.
+	// Mutating identity must be refused.
 	if _, err := mailRW.Exec(`UPDATE identity SET subject='subject-other' WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
 		t.Fatalf("mutated identity accepted: %v", err)
-	}
-	if p.schemaVerified {
-		t.Fatal("refused check left schemaVerified set")
 	}
 	if _, err := mailRW.Exec(`UPDATE identity SET subject=? WHERE id=1`, owner.Subject); err != nil {
 		t.Fatal(err)
@@ -210,7 +203,7 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 		t.Fatalf("restored identity refused: %v", err)
 	}
 
-	// Corrupting reference_generation must be refused even after schemaVerified.
+	// Corrupting reference_generation must be refused on repeat checks.
 	var origRef string
 	if err := mailRW.QueryRow(`SELECT token FROM reference_generation WHERE id=1`).Scan(&origRef); err != nil {
 		t.Fatal(err)
@@ -228,7 +221,7 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 		t.Fatalf("restored reference_generation refused: %v", err)
 	}
 
-	// Mutating state meta.mail_source must be refused even after schemaVerified.
+	// Mutating state meta.mail_source must be refused on repeat checks.
 	if _, err := stateRW.Exec(`UPDATE meta SET value='native:tampered' WHERE key='mail_source'`); err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +231,29 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	if _, err := stateRW.Exec(`UPDATE meta SET value=? WHERE key='mail_source'`, source); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source || !p.schemaVerified {
-		t.Fatalf("restored state refused: got=%q verified=%v err=%v", got, p.schemaVerified, err)
+	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+		t.Fatalf("restored state refused: got=%q err=%v", got, err)
+	}
+
+	// Dropping a required non-meta table in state.db must refuse the next check.
+	if _, err := stateRW.Exec(`DROP TABLE processed`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+		t.Fatalf("dropped state.db required table (processed) accepted: %v", err)
+	}
+	if _, err := stateRW.Exec(`CREATE TABLE processed (uid TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+		t.Fatalf("restored state.db processed table refused: got=%q err=%v", got, err)
+	}
+
+	// Dropping a required non-identity table in mailbox.db must refuse the next check.
+	if _, err := mailRW.Exec(`DROP TABLE messages CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+		t.Fatalf("dropped mailbox.db required table (messages) accepted: %v", err)
 	}
 }

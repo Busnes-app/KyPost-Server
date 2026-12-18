@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -572,75 +573,133 @@ func TestGetNativeDeviceDecryptionErrorPropagatesAtCallers(t *testing.T) {
 	}
 }
 
-// TestDeviceAuthValidDoesNotWriteSecurityWindows proves valid mobile auth checks
-// lockout read-only without writing security_windows, while unknown device IDs
-// and wrong secrets still spend per-source strikes, trigger 429 lockout, and
-// report 503 (retryAfterKDFBusy) if the shared lockout store is unavailable.
-func TestDeviceAuthValidDoesNotWriteSecurityWindows(t *testing.T) {
-	srv := newTestServer(t)
-	srv.UseSharedState(srv.globalStore)
-	userID := srv.mustBootstrapUserID(t)
-	deviceID, deviceSecret := pairNativeDevice(t, srv, userID, "device-no-writes")
+// TestDeviceAuthConcurrentBurstRespectsFailureBudget proves that pre-verification
+// atomic strike reservation bounds concurrent guesses from one source to at most
+// deviceMaxFailures calls through VerifyDeviceSecret, both in memory and on the
+// shared security_windows store, and that a shared store outage answers 503.
+func TestDeviceAuthConcurrentBurstRespectsFailureBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared bool
+	}{
+		{name: "in-memory", shared: false},
+		{name: "shared-state", shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			if tc.shared {
+				srv.UseSharedState(srv.globalStore)
+			}
+			userID := srv.mustBootstrapUserID(t)
+			deviceID, deviceSecret := pairNativeDevice(t, srv, userID, "device-burst")
 
-	// Valid requests write zero rows to security_windows.
-	for i := range 5 {
-		gotUser, _, ok, retryAfter := srv.deviceAuthFromRequest(deviceRequest(deviceID, deviceSecret))
-		if !ok || gotUser != userID || retryAfter != 0 {
-			t.Fatalf("valid attempt %d: user=%q ok=%v retryAfter=%v", i+1, gotUser, ok, retryAfter)
-		}
-	}
-	hits, err := srv.globalStore.AttemptHitsUnder(context.Background(), "lockout:device:")
-	if err != nil {
-		t.Fatalf("AttemptHitsUnder: %v", err)
-	}
-	if hits != 0 {
-		t.Fatalf("valid device auth wrote %d hit(s) to security_windows, want 0", hits)
-	}
+			var verifyCalls atomic.Int64
+			prevVerify := verifyDeviceSecret
+			verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+				verifyCalls.Add(1)
+				time.Sleep(25 * time.Millisecond)
+				return prevVerify(ctx, encoded, candidate)
+			}
+			t.Cleanup(func() { verifyDeviceSecret = prevVerify })
 
-	// Both unknown device ID and wrong secret spend strikes.
-	if _, _, ok, retryAfter := srv.deviceAuthFromRequest(deviceRequest("unknown-device-id", "wrong")); ok || retryAfter != 0 {
-		t.Fatalf("unknown device: ok=%v retryAfter=%v", ok, retryAfter)
-	}
-	if _, _, ok, retryAfter := srv.deviceAuthFromRequest(deviceRequest(deviceID, "wrong-secret")); ok || retryAfter != 0 {
-		t.Fatalf("wrong secret: ok=%v retryAfter=%v", ok, retryAfter)
-	}
-	hits, err = srv.globalStore.AttemptHitsUnder(context.Background(), "lockout:device:")
-	if err != nil {
-		t.Fatalf("AttemptHitsUnder after failures: %v", err)
-	}
-	if hits != 2 {
-		t.Fatalf("security_windows hits after 2 failures = %d, want 2", hits)
-	}
+			const burst = 20
+			start := make(chan struct{})
+			var (
+				wg            sync.WaitGroup
+				authed        atomic.Int64
+				admittedFails atomic.Int64
+				lockedOut     atomic.Int64
+				busyCount     atomic.Int64
+			)
+			for i := range burst {
+				wg.Go(func() {
+					req := deviceRequest(deviceID, "wrong-secret-"+strconv.Itoa(i))
+					req.RemoteAddr = "198.51.100.41:12345"
+					<-start
+					_, _, ok, retryAfter := srv.deviceAuthFromRequest(req)
+					switch {
+					case ok:
+						authed.Add(1)
+					case retryAfter == retryAfterKDFBusy:
+						busyCount.Add(1)
+					case retryAfter > 0:
+						lockedOut.Add(1)
+					default:
+						admittedFails.Add(1)
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
 
-	// A valid request neither increments nor clears the source's existing failures.
-	if _, _, ok, retryAfter := srv.deviceAuthFromRequest(deviceRequest(deviceID, deviceSecret)); !ok || retryAfter != 0 {
-		t.Fatalf("valid request below lockout threshold: ok=%v retryAfter=%v", ok, retryAfter)
-	}
-	hits, err = srv.globalStore.AttemptHitsUnder(context.Background(), "lockout:device:")
-	if err != nil {
-		t.Fatalf("AttemptHitsUnder after valid request: %v", err)
-	}
-	if hits != 2 {
-		t.Fatalf("valid request altered security_windows hits to %d, want 2", hits)
-	}
+			if got := authed.Load(); got != 0 {
+				t.Fatalf("wrong-secret burst authenticated %d request(s), want 0", got)
+			}
+			if got := busyCount.Load(); got != 0 {
+				t.Fatalf("wrong-secret burst hit %d busy response(s), want 0", got)
+			}
+			if got := verifyCalls.Load(); got != deviceMaxFailures {
+				t.Fatalf("VerifyDeviceSecret called %d time(s) for %d concurrent wrong guesses, want %d", got, burst, deviceMaxFailures)
+			}
+			if got := admittedFails.Load(); got != deviceMaxFailures {
+				t.Fatalf("admitted failures (401) = %d, want %d", got, deviceMaxFailures)
+			}
+			if got := lockedOut.Load(); got != burst-deviceMaxFailures {
+				t.Fatalf("pre-verification lockouts (429) = %d, want %d", got, burst-deviceMaxFailures)
+			}
 
-	// Exhaust the remaining budget and confirm even valid credentials are locked out.
-	for i := 2; i < deviceMaxFailures; i++ {
-		if _, _, ok, retryAfter := srv.deviceAuthFromRequest(deviceRequest(deviceID, "wrong-secret")); ok || retryAfter != 0 {
-			t.Fatalf("failure %d: ok=%v retryAfter=%v", i+1, ok, retryAfter)
-		}
-	}
-	if _, _, ok, retryAfter := srv.deviceAuthFromRequest(deviceRequest(deviceID, deviceSecret)); ok || retryAfter <= 0 {
-		t.Fatalf("locked-out valid request: ok=%v retryAfter=%v, want ok=false retryAfter>0", ok, retryAfter)
-	}
+			// Mixed concurrent burst (wrong secrets + unknown IDs) from a second source
+			// shares the same atomic failure budget.
+			verifyCalls.Store(0)
+			admittedFails.Store(0)
+			lockedOut.Store(0)
+			startMixed := make(chan struct{})
+			for i := range burst {
+				wg.Go(func() {
+					id := deviceID
+					if i%2 == 1 {
+						id = "unknown-burst-" + strconv.Itoa(i)
+					}
+					req := deviceRequest(id, "wrong-mixed-"+strconv.Itoa(i))
+					req.RemoteAddr = "198.51.100.42:12345"
+					<-startMixed
+					_, _, ok, retryAfter := srv.deviceAuthFromRequest(req)
+					switch {
+					case ok:
+						authed.Add(1)
+					case retryAfter > 0:
+						lockedOut.Add(1)
+					case retryAfter == 0:
+						admittedFails.Add(1)
+					default:
+						busyCount.Add(1)
+					}
+				})
+			}
+			close(startMixed)
+			wg.Wait()
 
-	// Shared lockout store outage must answer retryAfterKDFBusy (503), never 429/401.
-	if err := srv.globalStore.Close(); err != nil {
-		t.Fatalf("close globalStore: %v", err)
-	}
-	req := deviceRequest(deviceID, deviceSecret)
-	req.RemoteAddr = "198.51.100.88:9999"
-	if _, _, ok, retryAfter := srv.deviceAuthFromRequest(req); ok || retryAfter != retryAfterKDFBusy {
-		t.Fatalf("lockout store outage: ok=%v retryAfter=%v, want ok=false retryAfterKDFBusy", ok, retryAfter)
+			if got := verifyCalls.Load(); got > deviceMaxFailures {
+				t.Fatalf("mixed burst called VerifyDeviceSecret %d time(s), want <= %d", got, deviceMaxFailures)
+			}
+			if got := admittedFails.Load(); got != deviceMaxFailures {
+				t.Fatalf("mixed burst admitted failures = %d, want %d", got, deviceMaxFailures)
+			}
+			if got := lockedOut.Load(); got != burst-deviceMaxFailures {
+				t.Fatalf("mixed burst lockouts = %d, want %d", got, burst-deviceMaxFailures)
+			}
+
+			if tc.shared {
+				// Shared lockout store outage must answer retryAfterKDFBusy (503), never 429/401.
+				if err := srv.globalStore.Close(); err != nil {
+					t.Fatalf("close globalStore: %v", err)
+				}
+				req := deviceRequest(deviceID, deviceSecret)
+				req.RemoteAddr = "198.51.100.88:9999"
+				if _, _, ok, retryAfter := srv.deviceAuthFromRequest(req); ok || retryAfter != retryAfterKDFBusy {
+					t.Fatalf("lockout store outage: ok=%v retryAfter=%v, want ok=false retryAfterKDFBusy", ok, retryAfter)
+				}
+			}
+		})
 	}
 }

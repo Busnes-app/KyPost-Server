@@ -285,10 +285,10 @@ func validatePreparedDatabases(dir string, owner Owner, limits Limits) (string, 
 	var storedOwner Owner
 	var namespace string
 	if stateDB.pg && mailDB.pg {
-		if source, err = checkPreparedStatePG(stateDB, true); err != nil {
+		if source, err = checkPreparedStatePG(stateDB); err != nil {
 			return "", ErrPreparation
 		}
-		if storedOwner, namespace, err = checkPreparedMailPG(mailDB, owner, limits, true); err != nil {
+		if storedOwner, namespace, err = checkPreparedMailPG(mailDB, owner, limits); err != nil {
 			return "", ErrPreparation
 		}
 	} else {
@@ -369,13 +369,9 @@ type Prepared struct {
 	state, mail         *heldDB
 	stateFile, mailFile os.FileInfo
 	// The last native-mailbox.json bytes decoded and their decoding; a check
-	// decodes again only when the bytes it reads differ. schemaVerified records
-	// that table-mode PostgreSQL already passed the required-table check on this
-	// handle, so repeat reads verify identity/namespace/reference_generation/meta
-	// without rescanning pg_class. Guarded by mu.
-	raw            []byte
-	decoded        preparedAccount
-	schemaVerified bool
+	// decodes again only when the bytes it reads differ. Guarded by mu.
+	raw     []byte
+	decoded preparedAccount
 	// Guarded by heldAdmissions: the last pooled admission, for the idle
 	// close, and the admissions checking p now plus open clients holding it.
 	used  time.Time
@@ -666,24 +662,17 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 		}
 	}
 	if p.state.pg && p.mail.pg {
-		checkSchema := !document.IsTable() || !p.schemaVerified
-		source, err := checkPreparedStatePG(p.state, checkSchema)
+		source, err := checkPreparedStatePG(p.state)
 		if err != nil || source != pa.Source {
-			p.schemaVerified = false
 			return "", ErrPreparation
 		}
-		storedOwner, namespace, err := checkPreparedMailPG(p.mail, owner, limits, checkSchema)
+		storedOwner, namespace, err := checkPreparedMailPG(p.mail, owner, limits)
 		if err != nil {
-			p.schemaVerified = false
 			return "", ErrPreparation
 		}
 		client := &Client{store: &Store{owner: storedOwner, namespace: namespace}}
 		if client.MailSourceIdentity() != source {
-			p.schemaVerified = false
 			return "", ErrPreparation
-		}
-		if document.IsTable() {
-			p.schemaVerified = true
 		}
 		return source, nil
 	}
@@ -727,15 +716,13 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 }
 
 const (
-	pgStateCheckWithSchemaSQL = `SELECT
+	pgStateCheckSQL = `SELECT
  (SELECT count(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r','p')
   AND relname IN ('backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections')),
  value
 FROM meta WHERE key='mail_source'`
 
-	pgStateCheckSQL = `SELECT value FROM meta WHERE key='mail_source'`
-
-	pgMailCheckWithSchemaSQL = `SELECT
+	pgMailCheckSQL = `SELECT
  (SELECT count(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind IN ('r','p')
   AND relname IN ('identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage')),
  i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
@@ -744,55 +731,31 @@ FROM meta WHERE key='mail_source'`
  coalesce((SELECT min(token) FROM reference_generation),''),
  coalesce((SELECT min(id) FROM reference_generation),0)
 FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`
-
-	pgMailCheckSQL = `SELECT
- i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
- n.token,
- (SELECT count(*) FROM reference_generation),
- coalesce((SELECT min(token) FROM reference_generation),''),
- coalesce((SELECT min(id) FROM reference_generation),0)
-FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`
 )
 
-func checkPreparedStatePG(db *heldDB, checkSchema bool) (string, error) {
+func checkPreparedStatePG(db *heldDB) (string, error) {
+	var tables int
 	var source string
-	if checkSchema {
-		var tables int
-		if err := db.QueryRow(pgStateCheckWithSchemaSQL).Scan(&tables, &source); err != nil || tables != 10 || source == "" {
-			return "", ErrPreparation
-		}
-		return source, nil
-	}
-	if err := db.QueryRow(pgStateCheckSQL).Scan(&source); err != nil || source == "" {
+	if err := db.QueryRow(pgStateCheckSQL).Scan(&tables, &source); err != nil || tables != 10 || source == "" {
 		return "", ErrPreparation
 	}
 	return source, nil
 }
 
-func checkPreparedMailPG(db *heldDB, owner Owner, limits Limits, checkSchema bool) (Owner, string, error) {
+func checkPreparedMailPG(db *heldDB, owner Owner, limits Limits) (Owner, string, error) {
+	var tables int
 	var storedOwner Owner
 	var storedLimits Limits
 	var namespace string
 	var refCount, refID int
 	var refToken string
-	if checkSchema {
-		var tables int
-		if err := db.QueryRow(pgMailCheckWithSchemaSQL).Scan(
-			&tables,
-			&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
-			&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
-			&namespace, &refCount, &refToken, &refID,
-		); err != nil || tables != 9 {
-			return Owner{}, "", ErrPreparation
-		}
-	} else {
-		if err := db.QueryRow(pgMailCheckSQL).Scan(
-			&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
-			&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
-			&namespace, &refCount, &refToken, &refID,
-		); err != nil {
-			return Owner{}, "", ErrPreparation
-		}
+	if err := db.QueryRow(pgMailCheckSQL).Scan(
+		&tables,
+		&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
+		&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
+		&namespace, &refCount, &refToken, &refID,
+	); err != nil || tables != 9 {
+		return Owner{}, "", ErrPreparation
 	}
 	if storedOwner != owner || storedLimits != limits || namespace == "" {
 		return Owner{}, "", ErrPreparation

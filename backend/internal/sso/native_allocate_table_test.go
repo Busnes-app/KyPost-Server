@@ -5,8 +5,11 @@ package sso
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -107,9 +111,9 @@ func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 	if err != nil || retry.ID != u.ID || retry.NativeMailboxSource != u.NativeMailboxSource {
 		t.Fatalf("retry AllocateNativeAccount: got=%+v want=%+v err=%v", retry, u, err)
 	}
-	// Pure read-only table-mode AdmitOpenMailbox skips fence:sso-lifecycle
-	// (so concurrent reads never starve the poolSize/4 fence slots), while
-	// WithNativeSharedAccess still takes it.
+	// Table-mode AdmitOpenMailbox holds shared fence:sso-lifecycle through
+	// completion so directory offboarding/suspension strictly serializes with it,
+	// while still handling concurrent admissions cleanly even at NativePoolMinimum.
 	beforeAdmit := lifecycleFences.Load()
 	var admitWG sync.WaitGroup
 	for range 12 {
@@ -120,8 +124,8 @@ func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 		})
 	}
 	admitWG.Wait()
-	if got := lifecycleFences.Load() - beforeAdmit; got != 0 {
-		t.Fatalf("table-mode AdmitNativeMailbox took fence:sso-lifecycle %d time(s), want 0", got)
+	if got := lifecycleFences.Load() - beforeAdmit; got != 12 {
+		t.Fatalf("table-mode AdmitNativeMailbox took fence:sso-lifecycle %d time(s), want 12", got)
 	}
 	beforeShared := lifecycleFences.Load()
 	if err := life.WithNativeSharedAccess(t.Context(), stateDir, nativeIssuer, accounts, []string{u.ID}, func(context.Context, map[string]NativeAssignment) error {
@@ -191,5 +195,184 @@ func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 			t.Fatalf("table-mode AllocateNativeAccount touched host %s disk: entries=%v err=%v", name, entries, err)
 		}
+	}
+}
+
+// TestTableAdmitSerializesWithOffboarding proves that PostgreSQL table-mode
+// AdmitOpenMailbox holds shared fence:sso-lifecycle past its authority snapshot
+// through completion: a concurrent directory offboarding waits until the
+// in-flight admission releases the fence, and any admission arriving after
+// offboarding completes is refused.
+func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	configDir, stateDir := t.TempDir(), t.TempDir()
+	t.Setenv("CONFIG_DIR", configDir)
+	t.Setenv("STATE_DIR", stateDir)
+	dbbackend.FreshDatabaseForTest(t)
+
+	st, err := state.New(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	docDB, err := volumes.Open(stateDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer docDB.Close()
+	unmountAccounts, err := users.MountAccounts(configDir, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unmountAccounts()
+
+	accounts, err := users.OpenExisting(context.Background(), configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	master := bytes.Repeat([]byte{10}, 32)
+	orgLookup := func(_ context.Context, owner string) (string, error) {
+		u, err := accounts.Get(owner)
+		if err != nil {
+			return "", err
+		}
+		return u.OrgID, nil
+	}
+
+	var (
+		orderMu            sync.Mutex
+		order              []string
+		watchingOffboard   atomic.Bool
+		exclusiveRequested = make(chan struct{}, 1)
+	)
+	record := func(event string) {
+		orderMu.Lock()
+		order = append(order, event)
+		orderMu.Unlock()
+	}
+
+	rawFence := state.VolFence(stateDir)
+	fence := func(ctx context.Context, name string, shared bool) (context.Context, func(), error) {
+		if name == vol.FenceSSOLifecycle && !shared && watchingOffboard.Load() {
+			select {
+			case exclusiveRequested <- struct{}{}:
+			default:
+			}
+		}
+		fctx, release, err := rawFence(ctx, name, shared)
+		if err != nil {
+			return fctx, release, err
+		}
+		if name == vol.FenceSSOLifecycle && shared && watchingOffboard.Load() {
+			return fctx, func() {
+				record("admit-fence-released")
+				release()
+			}, nil
+		}
+		return fctx, release, nil
+	}
+	for _, m := range []struct {
+		dir  string
+		root string
+	}{
+		{configDir, "config"},
+		{stateDir, "state"},
+	} {
+		tbl, err := vol.NewTable(docDB, m.root, vol.TableOptions{MasterKey: master, Org: orgLookup})
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, err := vol.MountFenced(m.dir, tbl, fence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+	}
+
+	life := NewLifecycleStore(configDir)
+	domains := provenNativeDomain(t, configDir)
+	nativeDesired(t, life, "one", "one@example.test", 1, true)
+	u, err := life.AllocateNativeAccount(context.Background(), stateDir, nativeIssuer, "one", domains, accounts, nativeLimits, "")
+	if err != nil {
+		t.Fatalf("AllocateNativeAccount: %v", err)
+	}
+
+	admitPaused := make(chan struct{})
+	releaseAdmit := make(chan struct{})
+	var pauseOnce sync.Once
+	prevHook := admitAfterSnapshotHook
+	admitAfterSnapshotHook = func() {
+		pauseOnce.Do(func() {
+			close(admitPaused)
+			<-releaseAdmit
+		})
+	}
+	t.Cleanup(func() { admitAfterSnapshotHook = prevHook })
+
+	watchingOffboard.Store(true)
+	admitDone := make(chan error, 1)
+	go func() {
+		_, err := life.AdmitNativeMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts)
+		admitDone <- err
+	}()
+	select {
+	case <-admitPaused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AdmitNativeMailbox to pause after authority snapshot")
+	}
+
+	rawOffboard := fmt.Sprintf(`{"schemas":[%q],"id":"one","externalId":"one","userName":"one","active":false,"emails":[{"value":"one@example.test","primary":true}],"meta":{"version":"W/\"2\""}}`, scimUserSchema)
+	var offboardUser DirectoryUser
+	if err := json.Unmarshal([]byte(rawOffboard), &offboardUser); err != nil {
+		t.Fatal(err)
+	}
+	offboardEv := syncauth.Event{ID: "one-2", Type: "user.updated", At: time.Now()}
+	offboardApplied := make(chan struct{}, 1)
+	offboardDone := make(chan error, 1)
+	go func() {
+		_, err := life.ApplyDirectoryUser(nativeIssuer, offboardEv, offboardUser, EventDigest(offboardEv.Type, []byte(rawOffboard)), func() (bool, error) {
+			record("offboard-applied")
+			select {
+			case offboardApplied <- struct{}{}:
+			default:
+			}
+			if _, derr := accounts.Deactivate(u.ID); derr != nil {
+				return false, derr
+			}
+			return true, nil
+		})
+		offboardDone <- err
+	}()
+
+	select {
+	case <-exclusiveRequested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for offboarding to request exclusive fence:sso-lifecycle")
+	}
+	select {
+	case <-offboardApplied:
+		t.Fatal("offboarding entered while in-flight admission still held fence:sso-lifecycle")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(releaseAdmit)
+	if err := <-admitDone; err != nil {
+		t.Fatalf("in-flight AdmitNativeMailbox failed: %v", err)
+	}
+	if err := <-offboardDone; err != nil {
+		t.Fatalf("concurrent offboarding failed: %v", err)
+	}
+	watchingOffboard.Store(false)
+
+	orderMu.Lock()
+	gotOrder := slices.Clone(order)
+	orderMu.Unlock()
+	wantOrder := []string{"admit-fence-released", "offboard-applied"}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("serialization order = %v, want %v", gotOrder, wantOrder)
+	}
+
+	if _, err := life.AdmitNativeMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts); !errors.Is(err, ErrNativeProvisioning) {
+		t.Fatalf("post-offboarding AdmitNativeMailbox: err=%v, want ErrNativeProvisioning", err)
 	}
 }

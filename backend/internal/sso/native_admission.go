@@ -5,10 +5,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
-	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // AdmitNativeMailbox reads current authority before an operation, never
@@ -20,28 +18,25 @@ func (s *LifecycleStore) AdmitNativeMailbox(ctx context.Context, stateRoot, issu
 	return s.AdmitOpenMailbox(ctx, stateRoot, issuer, userID, mailboxID, accounts, nil)
 }
 
+// admitAfterSnapshotHook runs in tests after readAdmissionSnapshot releases
+// the authority transaction while AdmitOpenMailbox still holds fence:sso-lifecycle.
+var admitAfterSnapshotHook func()
+
 // AdmitOpenMailbox is AdmitNativeMailbox; held is the open client's storage
 // (nil without one), re-validated without reopening its databases.
 //
-// In PostgreSQL table mode, pure read-only admission reads accounts, a
-// REPEATABLE READ authority snapshot, prepared storage and native-domains.json
-// without taking the global sso-lifecycle advisory fence (bounded to poolSize/4
-// slots), and releases the authority transaction before storage/domain reads.
-// Cross-checks across accounts, authority, prepared storage and domains keep
-// any mid-transition state fail-closed; write/provisioning/import/repair paths
-// keep the exclusive/shared fence, and file mode keeps the shared flock.
+// Admission holds the shared directory fence (sso-lifecycle) through
+// completion so offboarding, suspension, promotion and directory writes
+// strictly serialize with it, while releasing the authority snapshot
+// transaction before prepared-storage and domain checks.
 func (s *LifecycleStore) AdmitOpenMailbox(ctx context.Context, stateRoot, issuer, userID, mailboxID string, accounts *users.Store, held *mailbox.Prepared) (NativeAssignment, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if !dbbackend.Postgres() || !vol.OpenDocument(s.path).IsTable() {
-		var release func()
-		var err error
-		ctx, release, err = s.lockDirectoryShared(ctx)
-		if err != nil {
-			return NativeAssignment{}, err
-		}
-		defer release()
+	ctx, release, err := s.lockDirectoryShared(ctx)
+	if err != nil {
+		return NativeAssignment{}, err
 	}
+	defer release()
 	u, err := accounts.Get(userID)
 	if err != nil {
 		return NativeAssignment{}, err
@@ -57,6 +52,9 @@ func (s *LifecycleStore) AdmitOpenMailbox(ctx context.Context, stateRoot, issuer
 	})
 	if err != nil {
 		return NativeAssignment{}, err
+	}
+	if admitAfterSnapshotHook != nil {
+		admitAfterSnapshotHook()
 	}
 	return s.validateAdmissionSnapshot(ctx, stateRoot, issuer, u, mailboxID, held, snap)
 }
