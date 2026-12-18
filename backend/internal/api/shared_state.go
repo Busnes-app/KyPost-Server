@@ -120,17 +120,17 @@ func (l *failureLockout) releaseShared(res lockoutReservation) {
 	_ = l.shared.ReleaseAttempt(ctx, sharedKey(l.name, res.key), l.maxFailures, res.gen)
 }
 
-func (l *failureLockout) lockedForShared(key string) time.Duration {
+func (l *failureLockout) lockedForSharedStrict(key string) (time.Duration, bool) {
 	ctx, cancel := sharedContext()
 	defer cancel()
 	hits, left, err := l.shared.AttemptHits(ctx, sharedKey(l.name, key))
 	if err != nil {
-		return sharedTimeout
+		return sharedTimeout, true
 	}
 	if hits >= l.maxFailures {
-		return left
+		return left, false
 	}
-	return 0
+	return 0, false
 }
 
 func (l *failureLockout) clearShared(key string) {

@@ -159,6 +159,24 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	return body, rev, nil
 }
 
+func (t *Table) openUserBytes(path string, body, wrapped []byte, own, org string) ([]byte, error) {
+	if err := CheckPath(path); err != nil {
+		return nil, err
+	}
+	expected, ownerErr := owner(path)
+	if ownerErr != nil || expected == "" || own != expected {
+		return nil, errOwner
+	}
+	if len(wrapped) == 0 {
+		return nil, errSealed
+	}
+	key, err := t.unwrapDataKey(org, wrapped)
+	if err != nil {
+		return nil, err
+	}
+	return openDocument(body, key, t.binding(path, own, org))
+}
+
 var errOwner = errors.New("vol: document ownership mismatch")
 var errSealed = errors.New("vol: document authentication failed")
 

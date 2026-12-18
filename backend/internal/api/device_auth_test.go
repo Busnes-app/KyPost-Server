@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -201,27 +203,50 @@ func TestDeviceAuthFromRequest_LocksOutAfterMaxFailures(t *testing.T) {
 	}
 }
 
-// The source budget includes failures against different IDs, and successful
-// authentication refunds only its own strike rather than the source's history.
+// Unknown device IDs share one per-source budget without locking out valid
+// paired devices on that same source, while failures against a known device
+// lock only (source, deviceID) and leave both other devices on the same source
+// and the same device from another source usable.
 func TestDeviceAuthFromRequest_LockoutIsPerSource(t *testing.T) {
 	srv := newTestServer(t)
 	userID := srv.mustBootstrapUserID(t)
 	id, secret := pairNativeDevice(t, srv, userID, "device-fine")
+	id2, secret2 := pairNativeDevice(t, srv, userID, "device-sibling")
+
+	// Flood unknown IDs past the per-source unknown budget.
 	for i := 0; i < deviceMaxFailures; i++ {
-		if i == deviceMaxFailures-1 {
-			if _, _, ok, _ := srv.deviceAuthFromRequest(deviceRequest(id, secret)); !ok {
-				t.Fatal("valid request before source limit refused")
-			}
-		}
 		srv.deviceAuthFromRequest(deviceRequest("missing-"+strconv.Itoa(i), "wrong"))
 	}
-	if _, _, ok, wait := srv.deviceAuthFromRequest(deviceRequest(id, secret)); ok || wait <= 0 {
-		t.Fatalf("source limit: ok=%v wait=%v", ok, wait)
+	// Further unknown IDs from this source are locked out (429).
+	if _, _, ok, wait := srv.deviceAuthFromRequest(deviceRequest("missing-extra", "wrong")); ok || wait <= 0 {
+		t.Fatalf("unknown source limit: ok=%v wait=%v, want ok=false wait>0", ok, wait)
+	}
+	// A valid paired device on the EXACT same source must still authenticate.
+	if _, _, ok, wait := srv.deviceAuthFromRequest(deviceRequest(id, secret)); !ok || wait != 0 {
+		t.Fatalf("valid device on same source after unknown flood: ok=%v wait=%v, want ok=true wait=0", ok, wait)
+	}
+
+	// Wrong guesses against id from source A lock out (source A, id) only.
+	srcA := "198.51.100.50:1234"
+	for i := 0; i < deviceMaxFailures; i++ {
+		req := deviceRequest(id, "wrong-secret")
+		req.RemoteAddr = srcA
+		srv.deviceAuthFromRequest(req)
+	}
+	locked := deviceRequest(id, secret)
+	locked.RemoteAddr = srcA
+	if _, _, ok, wait := srv.deviceAuthFromRequest(locked); ok || wait <= 0 {
+		t.Fatalf("(sourceA, id) lockout: ok=%v wait=%v, want ok=false wait>0", ok, wait)
+	}
+	sibling := deviceRequest(id2, secret2)
+	sibling.RemoteAddr = srcA
+	if _, _, ok, wait := srv.deviceAuthFromRequest(sibling); !ok || wait != 0 {
+		t.Fatalf("sibling device on same source: ok=%v wait=%v, want ok=true wait=0", ok, wait)
 	}
 	other := deviceRequest(id, secret)
 	other.RemoteAddr = "198.51.100.99:1234"
 	if _, _, ok, wait := srv.deviceAuthFromRequest(other); !ok || wait != 0 {
-		t.Fatalf("unrelated source: ok=%v wait=%v", ok, wait)
+		t.Fatalf("unrelated source: ok=%v wait=%v, want ok=true wait=0", ok, wait)
 	}
 }
 
@@ -248,8 +273,8 @@ func TestDeviceAuthFromRequest_LockoutClearsAfterExpiry(t *testing.T) {
 
 	// Simulate deviceLockoutFor having elapsed by rewinding the entry's
 	// lockedUntil into the past, exactly as if real time had passed.
-	// The lockout is keyed on the source — see deviceLockoutKey.
-	lockKey := srv.deviceLockoutKey(deviceRequest(deviceID, deviceSecret))
+	// The known-device lockout is keyed on (source, deviceID).
+	lockKey := srv.deviceKnownLockoutKey(deviceRequest(deviceID, deviceSecret), deviceID)
 	srv.deviceLockout.mu.Lock()
 	entry, exists := srv.deviceLockout.entries[lockKey]
 	if !exists {
@@ -467,7 +492,7 @@ func TestDeviceAuthKDFBusyIsBusyNotBadCredentials(t *testing.T) {
 		t.Error("expected a Retry-After header on the 503, so a client knows when to come back")
 	}
 
-	lockKey := srv.deviceLockoutKey(deviceRequest(deviceID, deviceSecret))
+	lockKey := srv.deviceKnownLockoutKey(deviceRequest(deviceID, deviceSecret), deviceID)
 	srv.deviceLockout.mu.Lock()
 	entry, tracked := srv.deviceLockout.entries[lockKey]
 	failures := 0
@@ -548,7 +573,7 @@ func TestGetNativeDeviceDecryptionErrorPropagatesAtCallers(t *testing.T) {
 	}
 	srv.deviceLockout.mu.Lock()
 	var strikes int
-	if entry := srv.deviceLockout.entries[srv.deviceLockoutKey(req)]; entry != nil {
+	if entry := srv.deviceLockout.entries[srv.deviceKnownLockoutKey(req, deviceID)]; entry != nil {
 		strikes = len(entry.strikes)
 	}
 	srv.deviceLockout.mu.Unlock()
@@ -648,21 +673,17 @@ func TestDeviceAuthConcurrentBurstRespectsFailureBudget(t *testing.T) {
 				t.Fatalf("pre-verification lockouts (429) = %d, want %d", got, burst-deviceMaxFailures)
 			}
 
-			// Mixed concurrent burst (wrong secrets + unknown IDs) from a second source
-			// shares the same atomic failure budget.
+			// Concurrent burst of unknown device IDs from a second source is capped
+			// atomically at deviceMaxFailures without touching VerifyDeviceSecret.
 			verifyCalls.Store(0)
 			admittedFails.Store(0)
 			lockedOut.Store(0)
-			startMixed := make(chan struct{})
+			startUnknown := make(chan struct{})
 			for i := range burst {
 				wg.Go(func() {
-					id := deviceID
-					if i%2 == 1 {
-						id = "unknown-burst-" + strconv.Itoa(i)
-					}
-					req := deviceRequest(id, "wrong-mixed-"+strconv.Itoa(i))
+					req := deviceRequest("unknown-burst-"+strconv.Itoa(i), "wrong-unknown-"+strconv.Itoa(i))
 					req.RemoteAddr = "198.51.100.42:12345"
-					<-startMixed
+					<-startUnknown
 					_, _, ok, retryAfter := srv.deviceAuthFromRequest(req)
 					switch {
 					case ok:
@@ -676,21 +697,27 @@ func TestDeviceAuthConcurrentBurstRespectsFailureBudget(t *testing.T) {
 					}
 				})
 			}
-			close(startMixed)
+			close(startUnknown)
 			wg.Wait()
 
-			if got := verifyCalls.Load(); got > deviceMaxFailures {
-				t.Fatalf("mixed burst called VerifyDeviceSecret %d time(s), want <= %d", got, deviceMaxFailures)
+			if got := verifyCalls.Load(); got != 0 {
+				t.Fatalf("unknown burst called VerifyDeviceSecret %d time(s), want 0", got)
 			}
 			if got := admittedFails.Load(); got != deviceMaxFailures {
-				t.Fatalf("mixed burst admitted failures = %d, want %d", got, deviceMaxFailures)
+				t.Fatalf("unknown burst admitted failures = %d, want %d", got, deviceMaxFailures)
 			}
 			if got := lockedOut.Load(); got != burst-deviceMaxFailures {
-				t.Fatalf("mixed burst lockouts = %d, want %d", got, burst-deviceMaxFailures)
+				t.Fatalf("unknown burst lockouts = %d, want %d", got, burst-deviceMaxFailures)
 			}
 
 			if tc.shared {
-				// Shared lockout store outage must answer retryAfterKDFBusy (503), never 429/401.
+				// Warm the verified-secret cache first, then prove a shared lockout store
+				// outage still fails closed with retryAfterKDFBusy (503), never 200/429/401.
+				warmReq := deviceRequest(deviceID, deviceSecret)
+				warmReq.RemoteAddr = "198.51.100.88:9999"
+				if _, _, ok, retryAfter := srv.deviceAuthFromRequest(warmReq); !ok || retryAfter != 0 {
+					t.Fatalf("warm valid auth before outage: ok=%v retryAfter=%v", ok, retryAfter)
+				}
 				if err := srv.globalStore.Close(); err != nil {
 					t.Fatalf("close globalStore: %v", err)
 				}
@@ -701,5 +728,403 @@ func TestDeviceAuthConcurrentBurstRespectsFailureBudget(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestDeviceAuthValidBurstSharedSourceNoLockoutOrWrites proves that 20+
+// concurrent valid requests from distinct paired devices behind ONE shared IPv4
+// NAT and behind ONE shared IPv6 /64 across 2 API replicas all authenticate
+// with zero 429s, and that steady-state repeat requests perform zero
+// security_windows writes and zero VerifyDeviceSecret calls while still
+// immediately invalidating on secret rotation.
+func TestDeviceAuthValidBurstSharedSourceNoLockoutOrWrites(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		name := "in-memory"
+		if shared {
+			name = "shared-state-two-replicas"
+		}
+		t.Run(name, func(t *testing.T) {
+			var a, b *Server
+			if shared {
+				if dbbackend.Postgres() {
+					a, b = sharedPair(t)
+				} else {
+					a = newTestServer(t)
+					b = replicaOf(t, a)
+					a.UseSharedState(a.globalStore)
+					b.UseSharedState(a.globalStore)
+				}
+			} else {
+				a = newTestServer(t)
+				b = a
+			}
+			userID := a.mustBootstrapUserID(t)
+			const numDevices = 20
+			type cred struct {
+				id, secret string
+			}
+			creds := make([]cred, numDevices)
+			for i := range numDevices {
+				id, sec := pairNativeDevice(t, a, userID, fmt.Sprintf("nat-dev-%02d", i))
+				creds[i] = cred{id: id, secret: sec}
+				if b != a {
+					// Populate replica B's in-memory device index hint without touching auth.
+					b.userMu.Lock()
+					b.deviceIndex[id] = userID
+					b.userMu.Unlock()
+				}
+			}
+
+			var verifyCalls atomic.Int64
+			prevVerify := verifyDeviceSecret
+			verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+				verifyCalls.Add(1)
+				return prevVerify(ctx, encoded, candidate)
+			}
+			t.Cleanup(func() { verifyDeviceSecret = prevVerify })
+
+			runWave := func(label string, addrFor func(int) string, replicaFor func(int) *Server) []time.Duration {
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				var okCount, rateLimited, failed atomic.Int64
+				latencies := make([]time.Duration, numDevices)
+				for i := range numDevices {
+					wg.Go(func() {
+						req := deviceRequest(creds[i].id, creds[i].secret)
+						req.RemoteAddr = addrFor(i)
+						srv := replicaFor(i)
+						<-start
+						t0 := time.Now()
+						gotUser, _, ok, retryAfter := srv.deviceAuthFromRequest(req)
+						latencies[i] = time.Since(t0)
+						switch {
+						case ok && gotUser == userID && retryAfter == 0:
+							okCount.Add(1)
+						case retryAfter > 0:
+							rateLimited.Add(1)
+						default:
+							failed.Add(1)
+						}
+					})
+				}
+				close(start)
+				wg.Wait()
+				if got := rateLimited.Load(); got != 0 {
+					t.Fatalf("%s: got %d 429 lockout(s), want 0", label, got)
+				}
+				if got := okCount.Load(); got != numDevices {
+					t.Fatalf("%s: authenticated %d/%d (failed=%d)", label, got, numDevices, failed.Load())
+				}
+				return latencies
+			}
+
+			// 1. Cold wave behind ONE shared IPv4 NAT across replicas A and B.
+			runWave("ipv4-cold", func(int) string { return "198.51.100.10:4444" }, func(i int) *Server {
+				if i%2 == 0 {
+					return a
+				}
+				return b
+			})
+			// Also warm the other replica for each device so both caches are warm.
+			runWave("ipv4-warm-other-replica", func(int) string { return "198.51.100.10:4444" }, func(i int) *Server {
+				if i%2 == 0 {
+					return b
+				}
+				return a
+			})
+
+			// 2. Steady-state wave behind ONE IPv4 AND behind ONE IPv6 /64:
+			// must perform ZERO VerifyDeviceSecret calls and ZERO security_windows writes.
+			var stateDB *sql.DB
+			var beforeRows int
+			if shared {
+				dbPath := filepath.Join(a.stateDir, "state.db")
+				var err error
+				if dbbackend.Postgres() {
+					stateDB, err = dbbackend.Open(dbPath, dbbackend.Options{Kind: state.Kind})
+				} else {
+					stateDB, err = dbbackend.OpenSQLiteFile(dbPath, "_pragma=busy_timeout(5000)")
+				}
+				if err != nil {
+					t.Fatalf("open state db: %v", err)
+				}
+				defer stateDB.Close()
+				if _, err := stateDB.Exec(`DELETE FROM security_windows`); err != nil {
+					t.Fatalf("clear security_windows: %v", err)
+				}
+				if err := stateDB.QueryRow(`SELECT count(*) FROM security_windows`).Scan(&beforeRows); err != nil {
+					t.Fatalf("count security_windows: %v", err)
+				}
+			}
+
+			verifyCalls.Store(0)
+			ipv4Lat := runWave("ipv4-steady", func(int) string { return "198.51.100.10:5555" }, func(i int) *Server {
+				if i%2 == 0 {
+					return a
+				}
+				return b
+			})
+			ipv6Lat := runWave("ipv6-slash64-steady", func(i int) string {
+				return fmt.Sprintf("[2001:db8:abcd:1234::%x]:6666", i+1)
+			}, func(i int) *Server {
+				if i%2 == 0 {
+					return a
+				}
+				return b
+			})
+
+			// 20 concurrent steady-state requests from ONE SINGLE paired device must also succeed with 0 429s.
+			{
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				var singleOK atomic.Int64
+				for i := range numDevices {
+					wg.Go(func() {
+						req := deviceRequest(creds[0].id, creds[0].secret)
+						req.RemoteAddr = "198.51.100.10:7777"
+						srv := a
+						if i%2 == 1 {
+							srv = b
+						}
+						<-start
+						if _, _, ok, wait := srv.deviceAuthFromRequest(req); ok && wait == 0 {
+							singleOK.Add(1)
+						}
+					})
+				}
+				close(start)
+				wg.Wait()
+				if got := singleOK.Load(); got != numDevices {
+					t.Fatalf("single-device steady burst authenticated %d/%d", got, numDevices)
+				}
+			}
+
+			if got := verifyCalls.Load(); got != 0 {
+				t.Fatalf("steady-state valid waves called VerifyDeviceSecret %d time(s), want 0", got)
+			}
+			if shared {
+				var afterRows int
+				if err := stateDB.QueryRow(`SELECT count(*) FROM security_windows`).Scan(&afterRows); err != nil {
+					t.Fatalf("count security_windows after steady waves: %v", err)
+				}
+				if afterRows != beforeRows {
+					t.Fatalf("steady-state valid waves wrote %d security_windows row(s), want 0", afterRows-beforeRows)
+				}
+			}
+
+			allLat := append(ipv4Lat, ipv6Lat...)
+			slices.Sort(allLat)
+			p50 := allLat[len(allLat)/2]
+			p95 := allLat[(len(allLat)*95)/100]
+			p99 := allLat[(len(allLat)*99)/100]
+			t.Logf("%s steady-state valid auth (40 reqs, 0 security_windows writes): p50=%v p95=%v p99=%v", name, p50, p95, p99)
+
+			// 3. Secret rotation in DB immediately invalidates the cache on both replicas.
+			store, err := a.userStore(userID)
+			if err != nil {
+				t.Fatalf("userStore: %v", err)
+			}
+			dev, okDev, err := store.GetNativeDevice(creds[0].id)
+			if err != nil || !okDev {
+				t.Fatalf("GetNativeDevice: ok=%v err=%v", okDev, err)
+			}
+			newSecret := "rotated-secret-value-for-device-0"
+			dev.SecretHash = users.HashDeviceSecret(newSecret)
+			if err := store.UpsertNativeDevice(dev); err != nil {
+				t.Fatalf("UpsertNativeDevice(rotated): %v", err)
+			}
+			oldReq := deviceRequest(creds[0].id, creds[0].secret)
+			oldReq.RemoteAddr = "198.51.100.10:8888"
+			if _, _, ok, _ := a.deviceAuthFromRequest(oldReq); ok {
+				t.Fatal("rotated old secret still authenticated on replica A")
+			}
+			if _, _, ok, _ := b.deviceAuthFromRequest(oldReq); ok {
+				t.Fatal("rotated old secret still authenticated on replica B")
+			}
+			newReq := deviceRequest(creds[0].id, newSecret)
+			newReq.RemoteAddr = "198.51.100.10:8888"
+			if _, _, ok, wait := a.deviceAuthFromRequest(newReq); !ok || wait != 0 {
+				t.Fatalf("rotated new secret on A: ok=%v wait=%v", ok, wait)
+			}
+			if _, _, ok, wait := b.deviceAuthFromRequest(newReq); !ok || wait != 0 {
+				t.Fatalf("rotated new secret on B: ok=%v wait=%v", ok, wait)
+			}
+		})
+	}
+}
+
+// TestDeviceAuthSameSourceAttackerVictimIsolation proves that an attacker
+// flooding unknown device IDs from the same IPv4 NAT or IPv6 /64 hits 429
+// without denying a victim's valid paired device on that exact same source,
+// and cannot distinguish known vs unknown device IDs via 401 vs 429 once
+// locked out.
+func TestDeviceAuthSameSourceAttackerVictimIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		attackerIP string
+		victimIP   string
+	}{
+		{name: "shared-ipv4-nat", attackerIP: "203.0.113.10:1111", victimIP: "203.0.113.10:2222"},
+		{name: "shared-ipv6-slash64", attackerIP: "[2001:db8:feed:cafe::1]:1111", victimIP: "[2001:db8:feed:cafe::2]:2222"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a, b *Server
+			if dbbackend.Postgres() {
+				a, b = sharedPair(t)
+			} else {
+				a = newTestServer(t)
+				b = replicaOf(t, a)
+				a.UseSharedState(a.globalStore)
+				b.UseSharedState(a.globalStore)
+			}
+			userID := a.mustBootstrapUserID(t)
+			victimID, victimSecret := pairNativeDevice(t, a, userID, "victim-phone")
+			b.userMu.Lock()
+			b.deviceIndex[victimID] = userID
+			b.userMu.Unlock()
+
+			// Attacker floods 20 unknown device IDs across both replicas from the shared source.
+			var lockedOut atomic.Int64
+			for i := range deviceMaxFailures + 5 {
+				req := deviceRequest(fmt.Sprintf("attacker-unknown-%d", i), "bad")
+				req.RemoteAddr = tc.attackerIP
+				srv := a
+				if i%2 == 1 {
+					srv = b
+				}
+				_, _, ok, wait := srv.deviceAuthFromRequest(req)
+				if ok {
+					t.Fatal("unknown device authenticated")
+				}
+				if wait > 0 {
+					lockedOut.Add(1)
+				}
+			}
+			if got := lockedOut.Load(); got != 5 {
+				t.Fatalf("attacker unknown-ID 429 count = %d, want 5", got)
+			}
+
+			// Victim's valid paired device on the EXACT same IPv4 / IPv6 /64 authenticates
+			// cleanly on both cold and warm replicas.
+			for _, srv := range []*Server{a, b, a, b} {
+				req := deviceRequest(victimID, victimSecret)
+				req.RemoteAddr = tc.victimIP
+				gotUser, _, ok, wait := srv.deviceAuthFromRequest(req)
+				if !ok || wait != 0 || gotUser != userID {
+					t.Fatalf("victim valid auth behind locked NAT: user=%q ok=%v wait=%v", gotUser, ok, wait)
+				}
+			}
+
+			// Attacker probing victimID with a wrong secret from the locked NAT gets 429
+			// (same status as unknown IDs, closing the 401-vs-429 existence oracle).
+			probe := deviceRequest(victimID, "wrong-guess")
+			probe.RemoteAddr = tc.attackerIP
+			if _, _, ok, wait := a.deviceAuthFromRequest(probe); ok || wait <= 0 {
+				t.Fatalf("locked attacker probing known ID with wrong secret: ok=%v wait=%v, want ok=false wait>0", ok, wait)
+			}
+		})
+	}
+}
+
+// TestDeviceAuthRemoteAttackerAndTwoReplicaWrongBurst proves that:
+//  1. A concurrent wrong-secret burst of 20 guesses against victimDevID from
+//     attackerIP across 2 shared-state replicas calls VerifyDeviceSecret at most
+//     deviceMaxFailures (10) times, refuses the rest with 429, and locks out
+//     (attackerIP, victimDevID) on both replicas.
+//  2. Victim on victimIP authenticates victimDevID 200 cleanly on both replicas.
+func TestDeviceAuthRemoteAttackerAndTwoReplicaWrongBurst(t *testing.T) {
+	var a, b *Server
+	if dbbackend.Postgres() {
+		a, b = sharedPair(t)
+	} else {
+		a = newTestServer(t)
+		b = replicaOf(t, a)
+		a.UseSharedState(a.globalStore)
+		b.UseSharedState(a.globalStore)
+	}
+	userID := a.mustBootstrapUserID(t)
+	victimID, victimSecret := pairNativeDevice(t, a, userID, "victim-remote")
+	b.userMu.Lock()
+	b.deviceIndex[victimID] = userID
+	b.userMu.Unlock()
+
+	// Warm victim's valid secret on replica A so we also prove cache hits do not
+	// weaken wrong-secret rejection or bypass lockouts.
+	warm := deviceRequest(victimID, victimSecret)
+	warm.RemoteAddr = "198.51.100.200:4444"
+	if _, _, ok, wait := a.deviceAuthFromRequest(warm); !ok || wait != 0 {
+		t.Fatalf("initial victim auth: ok=%v wait=%v", ok, wait)
+	}
+
+	var verifyCalls atomic.Int64
+	prevVerify := verifyDeviceSecret
+	verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+		verifyCalls.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return prevVerify(ctx, encoded, candidate)
+	}
+	t.Cleanup(func() { verifyDeviceSecret = prevVerify })
+
+	const burst = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var authed, admittedFails, lockedOut, busy atomic.Int64
+	for i := range burst {
+		wg.Go(func() {
+			req := deviceRequest(victimID, fmt.Sprintf("remote-wrong-%d", i))
+			req.RemoteAddr = "203.0.113.99:5555"
+			srv := a
+			if i%2 == 1 {
+				srv = b
+			}
+			<-start
+			_, _, ok, wait := srv.deviceAuthFromRequest(req)
+			switch {
+			case ok:
+				authed.Add(1)
+			case wait == retryAfterKDFBusy:
+				busy.Add(1)
+			case wait > 0:
+				lockedOut.Add(1)
+			default:
+				admittedFails.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	if got := authed.Load(); got != 0 {
+		t.Fatalf("remote wrong burst authenticated %d, want 0", got)
+	}
+	if got := busy.Load(); got != 0 {
+		t.Fatalf("remote wrong burst busy = %d, want 0", got)
+	}
+	if got := verifyCalls.Load(); got != deviceMaxFailures {
+		t.Fatalf("VerifyDeviceSecret calls across 2 replicas = %d, want %d", got, deviceMaxFailures)
+	}
+	if got := admittedFails.Load(); got != deviceMaxFailures {
+		t.Fatalf("admitted 401 failures = %d, want %d", got, deviceMaxFailures)
+	}
+	if got := lockedOut.Load(); got != burst-deviceMaxFailures {
+		t.Fatalf("pre-verification 429 lockouts = %d, want %d", got, burst-deviceMaxFailures)
+	}
+
+	// Even with the valid secret, attackerIP is now locked out on BOTH replicas.
+	for _, srv := range []*Server{a, b} {
+		req := deviceRequest(victimID, victimSecret)
+		req.RemoteAddr = "203.0.113.99:5555"
+		if _, _, ok, wait := srv.deviceAuthFromRequest(req); ok || wait <= 0 {
+			t.Fatalf("attackerIP with valid secret after lockout: ok=%v wait=%v, want ok=false wait>0", ok, wait)
+		}
+	}
+
+	// Victim on victimIP still authenticates cleanly on BOTH replicas.
+	for _, srv := range []*Server{a, b} {
+		req := deviceRequest(victimID, victimSecret)
+		req.RemoteAddr = "198.51.100.200:4444"
+		if gotUser, _, ok, wait := srv.deviceAuthFromRequest(req); !ok || wait != 0 || gotUser != userID {
+			t.Fatalf("victimIP after remote attacker lockout: user=%q ok=%v wait=%v", gotUser, ok, wait)
+		}
 	}
 }

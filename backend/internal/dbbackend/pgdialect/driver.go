@@ -138,17 +138,27 @@ func NewPool(rawURL string, size int, warm bool) (*pgxpool.Pool, error) {
 	cleanReads := &sync.Map{}
 	pc.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
-		cleanReads.Store(c, &atomic.Bool{})
+		cleanReads.Store(c, &atomic.Int32{})
 		return nil
 	}
 	pc.BeforeClose = func(c *pgx.Conn) {
 		cleanReads.Delete(c)
 	}
 	pc.AfterRelease = func(c *pgx.Conn) bool {
+		var mode int32
+		if v, ok := cleanReads.Load(c); ok {
+			mode = v.(*atomic.Int32).Swap(0)
+		}
+		if mode == 2 {
+			// Unscoped clean read-only tx (SET LOCAL + xact advisory lock + ROLLBACK):
+			// session state was never modified, so no reset statement is needed.
+			lightResetCount.Add(1)
+			return true
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		sqlText := resetSQL
-		if v, ok := cleanReads.Load(c); ok && v.(*atomic.Bool).Swap(false) {
+		if mode == 1 {
 			sqlText = lightResetSQL
 			lightResetCount.Add(1)
 		} else {
@@ -226,6 +236,43 @@ var txSlots sync.Map // *pgxpool.Pool -> *Slots
 func txSlotsFor(pool *pgxpool.Pool) *Slots {
 	s, _ := txSlots.LoadOrStore(pool, NewSlots(int(pool.Config().MaxConns/2)))
 	return s.(*Slots)
+}
+
+// WithCleanReadOnlyPGX borrows one raw *pgx.Conn from pool under its txSlots
+// budget for a caller that runs a self-contained READ ONLY transaction using
+// only transaction-local settings/locks (SET LOCAL, pg_advisory_xact_lock*) and
+// ends with ROLLBACK. When fn returns (clean=true, err=nil), AfterRelease uses
+// lightResetSQL instead of full resetSQL; any error or clean=false falls back
+// to full resetSQL.
+func WithCleanReadOnlyPGX(ctx context.Context, pool *pgxpool.Pool, fn func(context.Context, *pgx.Conn) (clean bool, err error)) error {
+	wait, cancel := context.WithTimeout(ctx, PoolWait)
+	defer cancel()
+	timedOut := func(err error) error {
+		if wait.Err() != nil && ctx.Err() == nil {
+			MarkBusy(ctx)
+			return ErrPoolWait
+		}
+		return err
+	}
+	freeSlot, err := txSlotsFor(pool).Take(wait)
+	if err != nil {
+		return timedOut(err)
+	}
+	defer freeSlot()
+	pc, err := pool.Acquire(wait)
+	if err != nil {
+		return timedOut(err)
+	}
+	defer pc.Release()
+	clean, err := fn(ctx, pc.Conn())
+	if clean && err == nil {
+		if cr, ok := poolCleanReads.Load(pool); ok {
+			if v, ok := cr.(*sync.Map).Load(pc.Conn()); ok {
+				v.(*atomic.Int32).Store(2)
+			}
+		}
+	}
+	return err
 }
 
 // SearchPath is a store schema's search_path: the schema, then public (citext). The
@@ -395,7 +442,7 @@ func (c *conn) markCleanRead() {
 		return
 	}
 	if v, ok := c.c.cleanReads.Load(c.inner.Conn()); ok {
-		v.(*atomic.Bool).Store(true)
+		v.(*atomic.Int32).Store(1)
 	}
 }
 

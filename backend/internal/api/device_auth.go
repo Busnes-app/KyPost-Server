@@ -2,10 +2,16 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -45,10 +51,112 @@ func deviceCredentialsFromRequest(r *http.Request) (deviceID, deviceSecret strin
 	return deviceID, deviceSecret
 }
 
-// deviceLockoutKey meters failed device authentication per source, including
-// unknown IDs. IPv6 addresses share their /64 budget (lockoutKeyForIP).
-func (s *Server) deviceLockoutKey(r *http.Request) string {
-	return lockoutKeyForIP(clientIP(r))
+const (
+	deviceUnknownLockoutPrefix = "device-unknown:"
+	deviceKnownLockoutPrefix   = "device:"
+
+	// deviceSecretCacheGenCap bounds each generation of the verified-secret
+	// cache (two generations => at most 16,384 cached devices per replica).
+	deviceSecretCacheGenCap = 8192
+)
+
+type verifiedDeviceEntry struct {
+	storedHash string
+	digest     [sha256.Size]byte
+}
+
+// deviceSecretCache stores per-process keyed HMAC-SHA256 digests of verified
+// device secrets keyed by (deviceID, live dev.SecretHash). Plaintext secrets
+// are never retained in memory; callers always read the live device row first
+// so deletion or secret rotation invalidates cached entries immediately.
+type deviceSecretCache struct {
+	key  [32]byte
+	mu   sync.RWMutex
+	curr map[string]verifiedDeviceEntry
+	prev map[string]verifiedDeviceEntry
+}
+
+func newDeviceSecretCache() *deviceSecretCache {
+	c := &deviceSecretCache{
+		curr: make(map[string]verifiedDeviceEntry),
+		prev: make(map[string]verifiedDeviceEntry),
+	}
+	if _, err := rand.Read(c.key[:]); err != nil {
+		panic("api: crypto/rand failed initializing device secret cache: " + err.Error())
+	}
+	return c
+}
+
+func (c *deviceSecretCache) digest(deviceID, storedHash, rawSecret string) [sha256.Size]byte {
+	mac := hmac.New(sha256.New, c.key[:])
+	var lenBuf [8]byte
+	for _, part := range [3]string{deviceID, storedHash, rawSecret} {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(part)))
+		_, _ = mac.Write(lenBuf[:])
+		_, _ = mac.Write([]byte(part))
+	}
+	var out [sha256.Size]byte
+	mac.Sum(out[:0])
+	return out
+}
+
+func (c *deviceSecretCache) matches(deviceID, storedHash, candidateSecret string) bool {
+	if c == nil || deviceID == "" || storedHash == "" {
+		return false
+	}
+	c.mu.RLock()
+	entry, ok := c.curr[deviceID]
+	if !ok {
+		entry, ok = c.prev[deviceID]
+	}
+	c.mu.RUnlock()
+	if !ok || entry.storedHash != storedHash {
+		return false
+	}
+	want := c.digest(deviceID, storedHash, candidateSecret)
+	return subtle.ConstantTimeCompare(entry.digest[:], want[:]) == 1
+}
+
+func (c *deviceSecretCache) put(deviceID, storedHash, rawSecret string) {
+	if c == nil || deviceID == "" || storedHash == "" {
+		return
+	}
+	entry := verifiedDeviceEntry{
+		storedHash: storedHash,
+		digest:     c.digest(deviceID, storedHash, rawSecret),
+	}
+	c.mu.Lock()
+	if _, exists := c.curr[deviceID]; !exists && len(c.curr) >= deviceSecretCacheGenCap {
+		c.prev = c.curr
+		c.curr = make(map[string]verifiedDeviceEntry, deviceSecretCacheGenCap/4)
+	}
+	c.curr[deviceID] = entry
+	delete(c.prev, deviceID)
+	c.mu.Unlock()
+}
+
+func (c *deviceSecretCache) delete(deviceID string) {
+	if c == nil || deviceID == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.curr, deviceID)
+	delete(c.prev, deviceID)
+	c.mu.Unlock()
+}
+
+// deviceUnknownLockoutKey meters unknown device IDs per client source (IPv6
+// addresses share their /64 budget via lockoutKeyForIP). Unknown-ID floods
+// stay isolated from known paired devices behind the same NAT or /64.
+func (s *Server) deviceUnknownLockoutKey(r *http.Request) string {
+	return deviceUnknownLockoutPrefix + lockoutKeyForIP(clientIP(r))
+}
+
+// deviceKnownLockoutKey meters failed secret verification for an existing
+// device per (client source, deviceID), preventing both shared-NAT self-lockout
+// across distinct devices and remote victim-wide lockout.
+func (s *Server) deviceKnownLockoutKey(r *http.Request, deviceID string) string {
+	return deviceKnownLockoutPrefix + lockoutKeyForIP(clientIP(r)) + ":" + deviceID
 }
 
 // retryAfterKDFBusy is the retryAfter deviceAuthFromRequest returns when the
@@ -113,10 +221,15 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 // brute-forcing it is not what happened, and neither does a shed one, since no
 // secret was examined at all.
 //
-// Reserve before owner resolution so missing and existing IDs share the same
-// failure budget. The key contains no caller-selected device ID, bounding table
-// cardinality by source rather than by requests. Success refunds only its own
-// reservation, preserving failures against other IDs from the same source.
+// Unknown device IDs atomically reserve against one per-source key
+// (deviceUnknownLockoutKey), bounding table cardinality and isolating
+// unknown-ID floods from paired devices behind the same NAT or IPv6 /64.
+// Known devices read the live device row first, check read-only whether
+// (source, deviceID) is locked out, and on a verified-secret cache hit skip
+// both security_windows writes and secret derivation. Any cache miss (cold
+// replica, rotated secret, or wrong secret) atomically reserves against
+// (source, deviceID) before VerifyDeviceSecret and refunds only on valid
+// credentials or transient KDF/store faults.
 func (s *Server) deviceAuthFromRequest(r *http.Request) (userID string, device state.NativeDevice, ok bool, retryAfter time.Duration) {
 	userID, device, _, ok, retryAfter = s.deviceAuthSnapshot(r)
 	return
@@ -129,17 +242,20 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if deviceID == "" || deviceSecret == "" {
 		return "", state.NativeDevice{}, 0, false, 0
 	}
-	lockoutKey := s.deviceLockoutKey(r)
-	allowed, wait, strike := s.deviceLockout.tryAttempt(lockoutKey)
-	if !allowed {
-		if strike.unavailable {
-			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+	unknownKey := s.deviceUnknownLockoutKey(r)
+	failUnknown := func() (string, state.NativeDevice, uint64, bool, time.Duration) {
+		allowed, wait, strike := s.deviceLockout.tryAttempt(unknownKey)
+		if !allowed {
+			if strike.unavailable {
+				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+			}
+			return "", state.NativeDevice{}, 0, false, wait
 		}
-		return "", state.NativeDevice{}, 0, false, wait
+		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
 	}
 	ownerID, okOwner := s.lookupUserByDevice(deviceID)
 	if !okOwner {
-		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		return failUnknown()
 	}
 	store, err := s.userStore(ownerID)
 	if err != nil {
@@ -147,9 +263,8 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			return "", state.NativeDevice{}, 0, false, 0
 		}
 		if errors.Is(err, users.ErrNotFound) {
-			return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+			return failUnknown()
 		}
-		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
 	dev, okDev, err := store.GetNativeDevice(deviceID)
@@ -157,26 +272,53 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		if s.logger != nil {
 			s.logger.Error("device auth state read failed", "user_id", ownerID, "device_id", deviceID, "error", err.Error())
 		}
-		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
 	if !okDev {
-		return "", state.NativeDevice{}, 0, false, s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike)
+		return failUnknown()
 	}
-	// An untagged (pre-HashDeviceSecret) device secret still costs a derivation
-	// (see users.verifyHash), so this can shed. An error means the secret was never COMPARED —
-	// users.ErrKDFBusy, or this request's context going away — while a stored
-	// hash that is malformed rather than merely wrong comes back (false, nil)
-	// and is an ordinary credential failure. So a shed refunds its strike and
-	// answers busy, exactly as every other derivation call site here does;
-	// counting it would lock a phone out of mail sync over a load spike.
-	okSecret, err := verifyDeviceSecret(r.Context(), dev.SecretHash, deviceSecret)
-	if err != nil {
-		s.deviceLockout.cancelAttempt(strike)
+	knownKey := s.deviceKnownLockoutKey(r, deviceID)
+	wait, unavailable := s.deviceLockout.lockedForStrict(knownKey)
+	if unavailable {
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
-	if !okSecret {
-		return "", state.NativeDevice{}, 0, false, 0
+	if wait > 0 {
+		return "", state.NativeDevice{}, 0, false, wait
+	}
+	var strike lockoutReservation
+	if !s.deviceSecretCache.matches(deviceID, dev.SecretHash, deviceSecret) {
+		var allowed bool
+		allowed, wait, strike = s.deviceLockout.tryAttempt(knownKey)
+		if !allowed {
+			if strike.unavailable {
+				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+			}
+			return "", state.NativeDevice{}, 0, false, wait
+		}
+		// An untagged (pre-HashDeviceSecret) device secret still costs a derivation
+		// (see users.verifyHash), so this can shed. An error means the secret was never COMPARED —
+		// users.ErrKDFBusy, or this request's context going away — while a stored
+		// hash that is malformed rather than merely wrong comes back (false, nil)
+		// and is an ordinary credential failure. So a shed refunds its strike and
+		// answers busy, exactly as every other derivation call site here does;
+		// counting it would lock a phone out of mail sync over a load spike.
+		okSecret, err := verifyDeviceSecret(r.Context(), dev.SecretHash, deviceSecret)
+		if err != nil {
+			s.deviceLockout.cancelAttempt(strike)
+			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+		}
+		if !okSecret {
+			// If this source is already locked out on unknown IDs, return that
+			// cooldown on wrong secrets too so a locked source cannot probe
+			// known vs unknown device IDs via 401 vs 429.
+			if unknownWait, unavail := s.deviceLockout.lockedForStrict(unknownKey); unavail {
+				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
+			} else if unknownWait > 0 {
+				return "", state.NativeDevice{}, 0, false, unknownWait
+			}
+			return "", state.NativeDevice{}, 0, false, 0
+		}
+		s.deviceSecretCache.put(deviceID, dev.SecretHash, deviceSecret)
 	}
 	// Reject a live native SSO device if a matching revocation tombstone already exists
 	// (crash or delete failure between writing the tombstone and removing the live row).
@@ -186,6 +328,9 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
 		if revRetry := s.checkRevokedNativeDevice(r.Context(), deviceID, deviceSecret, strike); revRetry != 0 {
+			if revRetry == retryAfterDeviceRevoked {
+				s.deviceSecretCache.delete(deviceID)
+			}
 			return "", state.NativeDevice{}, 0, false, revRetry
 		}
 	}

@@ -18,20 +18,28 @@ func (s *LifecycleStore) AdmitNativeMailbox(ctx context.Context, stateRoot, issu
 	return s.AdmitOpenMailbox(ctx, stateRoot, issuer, userID, mailboxID, accounts, nil)
 }
 
-// admitAfterSnapshotHook runs in tests after readAdmissionSnapshot releases
-// the authority transaction while AdmitOpenMailbox still holds fence:sso-lifecycle.
+// admitAfterSnapshotHook runs in tests after reading the authority snapshot
+// while AdmitOpenMailbox still holds fence:sso-lifecycle.
 var admitAfterSnapshotHook func()
+
+// admitFenceHook observes transactional shared fence acquire (released=false)
+// and release (released=true) in tests.
+var admitFenceHook func(released bool)
 
 // AdmitOpenMailbox is AdmitNativeMailbox; held is the open client's storage
 // (nil without one), re-validated without reopening its databases.
 //
 // Admission holds the shared directory fence (sso-lifecycle) through
 // completion so offboarding, suspension, promotion and directory writes
-// strictly serialize with it, while releasing the authority snapshot
-// transaction before prepared-storage and domain checks.
+// strictly serialize with it. In PostgreSQL table mode without an already-held
+// fence on ctx, primary-mailbox admission runs inside a single READ COMMITTED
+// READ ONLY transaction holding pg_advisory_xact_lock_shared(fence:sso-lifecycle).
 func (s *LifecycleStore) AdmitOpenMailbox(ctx context.Context, stateRoot, issuer, userID, mailboxID string, accounts *users.Store, held *mailbox.Prepared) (NativeAssignment, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if a, handled, err := s.admitOpenMailboxTablePG(ctx, stateRoot, issuer, userID, mailboxID); handled {
+		return a, err
+	}
 	ctx, release, err := s.lockDirectoryShared(ctx)
 	if err != nil {
 		return NativeAssignment{}, err
@@ -40,6 +48,9 @@ func (s *LifecycleStore) AdmitOpenMailbox(ctx context.Context, stateRoot, issuer
 	u, err := accounts.Get(userID)
 	if err != nil {
 		return NativeAssignment{}, err
+	}
+	if u.SSOSub != "" && u.NativeMailboxIssuer != "" {
+		rememberPGUserSubject(stateRoot, u.ID, u.SSOSub)
 	}
 	if issuer == "" || u.NativeMailboxIssuer != issuer || u.NativeMailboxSource == "" || !u.Active || u.SSOLinkRevoked() {
 		return NativeAssignment{}, ErrNativeProvisioning

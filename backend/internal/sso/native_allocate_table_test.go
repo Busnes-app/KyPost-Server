@@ -67,6 +67,13 @@ func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 		return u.OrgID, nil
 	}
 	var lifecycleFences atomic.Int64
+	prevAdmitFence := admitFenceHook
+	admitFenceHook = func(released bool) {
+		if !released {
+			lifecycleFences.Add(1)
+		}
+	}
+	t.Cleanup(func() { admitFenceHook = prevAdmitFence })
 	rawFence := state.VolFence(stateDir)
 	fence := func(ctx context.Context, name string, shared bool) (context.Context, func(), error) {
 		if name == vol.FenceSSOLifecycle {
@@ -111,9 +118,13 @@ func TestTableAllocateNativeAccountWritesNothingToHostDisk(t *testing.T) {
 	if err != nil || retry.ID != u.ID || retry.NativeMailboxSource != u.NativeMailboxSource {
 		t.Fatalf("retry AllocateNativeAccount: got=%+v want=%+v err=%v", retry, u, err)
 	}
-	// Table-mode AdmitOpenMailbox holds shared fence:sso-lifecycle through
-	// completion so directory offboarding/suspension strictly serializes with it,
-	// while still handling concurrent admissions cleanly even at NativePoolMinimum.
+	// Table-mode AdmitOpenMailbox holds shared fence:sso-lifecycle + per-subject
+	// fence through completion so directory offboarding/suspension strictly
+	// serializes with it, while still handling concurrent admissions cleanly even
+	// at NativePoolMinimum.
+	if _, err := life.AdmitNativeMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts); err != nil {
+		t.Fatalf("warmup table-mode admission failed: %v", err)
+	}
 	beforeAdmit := lifecycleFences.Load()
 	var admitWG sync.WaitGroup
 	for range 12 {
@@ -251,9 +262,16 @@ func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
 		orderMu.Unlock()
 	}
 
+	prevAdmitFence := admitFenceHook
+	admitFenceHook = func(released bool) {
+		if released && watchingOffboard.Load() {
+			record("admit-fence-released")
+		}
+	}
+	t.Cleanup(func() { admitFenceHook = prevAdmitFence })
 	rawFence := state.VolFence(stateDir)
 	fence := func(ctx context.Context, name string, shared bool) (context.Context, func(), error) {
-		if name == vol.FenceSSOLifecycle && !shared && watchingOffboard.Load() {
+		if (name == vol.FenceSSOLifecycle || name == vol.FenceSSOSubjectName(nativeIssuer, "one")) && !shared && watchingOffboard.Load() {
 			select {
 			case exclusiveRequested <- struct{}{}:
 			default:
@@ -263,7 +281,7 @@ func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
 		if err != nil {
 			return fctx, release, err
 		}
-		if name == vol.FenceSSOLifecycle && shared && watchingOffboard.Load() {
+		if name == vol.FenceSSODirectoryRead && shared && watchingOffboard.Load() {
 			return fctx, func() {
 				record("admit-fence-released")
 				release()
@@ -295,6 +313,11 @@ func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
 	u, err := life.AllocateNativeAccount(context.Background(), stateDir, nativeIssuer, "one", domains, accounts, nativeLimits, "")
 	if err != nil {
 		t.Fatalf("AllocateNativeAccount: %v", err)
+	}
+	// One baseline admission warms the subject-fence hint so the interleaving
+	// test below exercises the fast PostgreSQL per-subject transactional path.
+	if _, err := life.AdmitNativeMailbox(t.Context(), stateDir, nativeIssuer, u.ID, u.ID, accounts); err != nil {
+		t.Fatalf("warmup AdmitNativeMailbox: %v", err)
 	}
 
 	admitPaused := make(chan struct{})

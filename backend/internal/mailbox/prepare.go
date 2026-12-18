@@ -742,6 +742,89 @@ func checkPreparedStatePG(db *heldDB) (string, error) {
 	return source, nil
 }
 
+func validPGSchemaIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// PreparedPGTablesSQL checks all ten required state.db tables ($1) and all
+// nine required mailbox.db tables ($2) in pg_class using a single constant SQL
+// statement reusable across all schemas. Joining pg_namespace directly avoids
+// repeated STABLE to_regnamespace evaluations under generic plans.
+const PreparedPGTablesSQL = `SELECT
+ (SELECT count(*) FROM pg_namespace n JOIN pg_class c ON c.relnamespace = n.oid
+  WHERE n.nspname = $1 AND c.relkind IN ('r','p')
+    AND c.relname = ANY(ARRAY['backup_audit','meta','processed','decisions','notifications','native_devices','pull_notifications','deferrals','sorter_predictions','sorter_corrections'])),
+ (SELECT count(*) FROM pg_namespace n JOIN pg_class c ON c.relnamespace = n.oid
+  WHERE n.nspname = $2 AND c.relkind IN ('r','p')
+    AND c.relname = ANY(ARRAY['identity','namespace','incoming_replacements','folders','labels','messages','receipts','changes','usage']))`
+
+// PreparedPGContentSQL builds a flat LIMIT 2 content check query across
+// verified stateSchema and mailSchema (executed with QueryExecModeSimpleProtocol
+// so per-schema SQL never pollutes PostgreSQL's prepared-statement cache).
+// Returning up to 2 rows detects extra reference_generation rows (>1) without
+// an aggregate subquery.
+func PreparedPGContentSQL(stateSchema, mailSchema string) (string, bool) {
+	if !validPGSchemaIdent(stateSchema) || !validPGSchemaIdent(mailSchema) {
+		return "", false
+	}
+	return `SELECT (SELECT value FROM "` + stateSchema + `".meta WHERE key='mail_source'),
+ i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
+ n.token, rg.id, rg.token
+FROM "` + mailSchema + `".identity i
+JOIN "` + mailSchema + `".namespace n ON n.id=i.id
+LEFT JOIN "` + mailSchema + `".reference_generation rg ON true
+WHERE i.id=1 LIMIT 2`, true
+}
+
+// PreparedPGCheck holds the live PostgreSQL fields verified by ValidatePreparedPGResult.
+type PreparedPGCheck struct {
+	StateTables  int
+	MailTables   int
+	Source       string
+	StoredOwner  Owner
+	StoredLimits Limits
+	Namespace    string
+	RefCount     int
+	RefToken     string
+	RefID        int
+}
+
+// ValidatePreparedPGResult checks decoded native-mailbox.json bytes and live
+// PostgreSQL table/content readings against expected owner, address, and limits.
+func ValidatePreparedPGResult(rawDoc []byte, got PreparedPGCheck, owner Owner, address string, limits Limits) (string, error) {
+	if len(rawDoc) == 0 || len(rawDoc) > 8192 || got.StateTables != 10 || got.MailTables != 9 {
+		return "", ErrPreparation
+	}
+	var pa preparedAccount
+	if err := json.Unmarshal(rawDoc, &pa); err != nil {
+		return "", ErrPreparation
+	}
+	if pa.Owner != owner || pa.Address != address || pa.Limits != limits || pa.Source == "" {
+		return "", ErrPreparation
+	}
+	if got.Source == "" || got.Source != pa.Source || got.StoredOwner != owner || got.StoredLimits != limits || got.Namespace == "" {
+		return "", ErrPreparation
+	}
+	if got.RefCount > 0 && (got.RefCount != 1 || got.RefID != 1 || !validReferenceGeneration(got.RefToken)) {
+		return "", ErrPreparation
+	}
+	client := &Client{store: &Store{owner: got.StoredOwner, namespace: got.Namespace}}
+	if client.MailSourceIdentity() != got.Source {
+		return "", ErrPreparation
+	}
+	return got.Source, nil
+}
+
 func checkPreparedMailPG(db *heldDB, owner Owner, limits Limits) (Owner, string, error) {
 	var tables int
 	var storedOwner Owner
