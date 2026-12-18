@@ -624,7 +624,11 @@ Log rules:
        `open` it would refuse real senders, and `open` already admits any test source). The inventory file can't know a host's live state, so the
        **host** enforces this at apply time: `ky-mesh-host` refuses to load a `qualify` ruleset, plain
        or trial, while its live ruleset is `open` (ky-cells #34, docs/MESH.md). An inventory edit from
-       `smtp open` to `smtp qualify` therefore fails on the host, and the `open` rules stay. If a later
+       `smtp open` to `smtp qualify` therefore fails on the host, and the `open` rules stay. The expiry
+       can't close a host that has moved on either. Loading any ruleset without a `qualify` window
+       (`closed` or `open`) disarms the expiry timer, and `smtp-expire` strips only rules tagged
+       `smtp qualify`. The window's `meta time` rules match nothing once they expire, so an `open`
+       host keeps accepting. ky-cells #34 tests that `open` leaves no expiry timer. If a later
        change ever allows `qualify` from `open`, its expiry must put the `open` rules back in the
        same atomic ruleset change that removes the window, with no moment where neither applies.
      - `open`: accept rules for any source.
