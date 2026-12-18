@@ -156,13 +156,13 @@ Three facts drive the design:
   `"pending": true`. The UI shows the bound from "Withdrawal guarantee", not an open-ended
   "pending".
 - **Revisions stop resurrection.** Every write carries the user's `directory_revision`, a counter
-  bumped by every opt-in, opt-out, key change and address change. KyIdentity refuses a write whose
+  bumped by every opt-in, opt-out, key change and address change. KyIdentity refuses a `PUT` whose
   revision is lower than or equal to the stored one, including a tombstone's. A delayed retry of an
   old opt-in can never re-publish after an opt-out.
   - **Tombstones last as long as the subject.** A delete leaves `{address, sub, revision}`, which
     is kept until that `sub` is erased (`user.erased`, org deletion). It is never purged on a timer,
     so no retry window, however long, can outlive it.
-  - **Erasure is safe without the tombstone.** Every write must name an active `sub` that owns the
+  - **Erasure is safe without the tombstone.** Every `PUT` must name an active `sub` that owns the
     address, so an erased `sub` can never write again. KyPost drops a deleted account's pending
     queue with the account.
   - **Reuse starts clean.** If the address is reassigned after the 13-month hold, the new owner's
@@ -269,21 +269,79 @@ the withdrawal returns.** The mechanisms, all fail closed:
     nothing to look up. Deletion does not drop entries early, because that would reopen the
     owning cell's own path before the withdrawal is confirmed. Every entry leaves within the
     50-hour bound and is unreadable without `K` until then.
-  - **Key rotation fails closed.** New entries use the new `K`. The old `K` is kept until its newest
-    entry is 50 hours old. If the cell cannot load the `K` an entry names, it serves no public WKD
-    answer until that entry is 50 hours old, and raises a health alert.
+  - **A missing key fails closed, outside a restore.** The Secret holds a key ring: the active
+    `K` and its ID, plus every older `K` still named by an entry. New entries use the active `K`.
+    If the cell cannot load the `K` an entry names, and the cell has not been restored (below), it
+    serves no public WKD answer until that entry is 50 hours old, and raises a health alert.
   - **A restore** brings back an older mask file. That is safe, because a restore withdraws every
     publication before the cell serves (§1 "Opting out"). Entries older than 50 hours are dropped
     on load.
+  - **A restore drops entries whose `K` is gone.** `K` is kept out of backups, so a restore onto
+    a cluster without the cell's Secret brings back a mask file whose keys no longer exist.
+    Keeping such entries would hold the cell's public WKD dark for up to 50 hours. The mask file
+    records the restore generation it was written under. On load under a newer generation:
+    - entries whose `K` the cell can load are kept, and age out as usual;
+    - entries whose `K` is missing are dropped, with a health event that gives their count and no
+      other content; a missing `K` then raises no alert and darkens nothing;
+    - the cell still serves no public WKD answer until the restore-generation delete-all has
+      succeeded and a complete feed load that began after it has finished.
+
+    Dropping is safe because the restore itself already does what the entries did. The delete-all
+    removed every row homed in this cell, and every local opt-in is `needs_reconfirm`. So the first snapshot the cell may serve holds none of
+    this cell's earlier publications, withdrawn or not. A row can return only through a fresh
+    step-up opt-in after the restore, and a withdrawal after that is masked under the new `K`.
+    The other cells were never covered by this cell's mask; they rely on the feed and the cell
+    lease as before. If the Secret is lost outside a restore, staff can choose the same recovery
+    by running the restore procedure (`docs/CELL-RECOVERY.md`), which bumps the generation, or wait
+    out the 50 hours.
+  - **Rotating `K`** (runbook, added to `docs/CELL-RECOVERY.md` in PR 2; the Secret's shape is
+    PR 5):
+    1. Generate 32 random bytes and a new key ID. Add them to the cell's Secret as the active key,
+       keeping every older key in the ring. Never write a key to the state volume, a backup, a
+       ticket or a log.
+    2. Restart KyPost. New entries use the new key; existing entries keep naming their old key.
+       The key cannot be swapped under existing entries, because the cell holds no `hu` to
+       re-MAC them with.
+    3. Wait until the cell's health endpoint reports no entry naming the old key ID (it reports,
+       per key ID, the count of entries and the age of the newest one, and nothing else). That
+       is at most 50 hours after step 2.
+    4. Remove the old key from the Secret and restart KyPost.
+    - Removing a key too early makes the cell fail closed: public WKD goes dark and a health
+      alert fires. Put the key back to recover, or wait out the 50 hours.
+    - If `K` is exposed, rotate at once. Rotation protects new entries only: entries under the
+      exposed key stay guessable until they age out, at most 50 hours later, so staff treat the
+      exposure as an exposure of the withdrawals made in the 50 hours before it.
 - **Cell lease (the fail-closed rule).** Each cell's directory-writer credential sends
-  `POST /api/suite/v1/key-directory/heartbeat` every 60 s. The heartbeat carries the cell's
-  pending deletions, and KyIdentity applies them before it extends the lease. A cell that holds a
-  deletion KyIdentity has not accepted sends no heartbeat. When a cell's lease is older than 5
+  `POST /api/suite/v1/key-directory/heartbeat` every 60 s. When a cell's lease is older than 5
   minutes, KyIdentity treats every row of every org homed in that cell as withdrawn: it emits them
   as removals in the public feed and answers internal lookups for them with the miss. They return
   when the heartbeat resumes, with no write needed. So an owning cell that cannot reach
   KyIdentity, and therefore cannot deliver an opt-out, loses its users' publication within 5
   minutes instead of 48 hours.
+  - **The heartbeat keeps flowing while deletions are pending, and carries them.** Every
+    heartbeat carries all of the cell's pending deletions, `{sub, address, revision}` each, in
+    pages of at most 500, the last page marked final. KyIdentity extends the lease only on a final
+    page, once every pending deletion of that round has reached it. A cell does not stop its
+    heartbeat because a deletion is pending or refused; only the restore rule in "Opting out"
+    holds it back.
+  - **A delivered deletion withdraws its row even when it cannot be applied.** For each deletion
+    in a heartbeat, KyIdentity applies the delete ("Write API"). If it cannot, and the row at that
+    address is homed in one of the credential's cells, it sets the row's `state` to `withheld`
+    in the same transaction: it leaves the feed as a removal at the next poll and answers lookups
+    with the miss, like a deleted row, and is never renewed again, so it expires within 48 hours
+    at the latest. Only a fresh step-up opt-in's `PUT` above its revision makes it `live` again. A deletion that names a row homed in another cell withholds nothing, because
+    that row was never this cell's to publish. The heartbeat answer lists each deletion as
+    `applied` or `refused` with an error kind, and the cell keeps only the refused ones pending.
+  - **A deletion KyIdentity keeps refusing alerts; it never blacks out the cell.** The cell keeps
+    sending it in every heartbeat, which keeps its row withheld. If it is still refused after 15
+    minutes, the cell raises a staff health alert with the cell ID, the count and the error kinds,
+    and no address. The cell's local mask keeps its own path closed, and every other row of the
+    cell stays served. The cell drops the deletion when the withdrawal's mask entry leaves (on
+    confirmation, or at 50 hours): by then the row's lease has expired and KyIdentity withholds it
+    without any further help. The alert stays until staff clear it.
+  - The only failures that let the cell lease lapse are the ones it exists for: no heartbeat
+    reaches KyIdentity (a network fault, a dead or revoked cell, a restore still pending), or
+    KyIdentity cannot record a page (it is failing itself).
 - **Freshness gate.** A cell answers public WKD from a snapshot only while its last complete feed
   load is under 10 minutes old (§2 "Public snapshot"). When KyIdentity is down for everyone, every
   cell's snapshot goes dark within 10 minutes of KyIdentity's last answer, which is no later than
@@ -409,10 +467,12 @@ Added once per binding, beside the CD records:
   - the consumer's copy of the export is incomplete (a page failed, the ETag changed mid-way) or
     older than 15 minutes.
 
-  Consequences: KyIdentity refuses a write for such an address with the same 404 as an unknown
-  address; the public feed emits its rows as removals; KyPost's writer refuses the write before
-  sending it; and the resolver skips the internal tier for it, so the address is never sent to
-  KyIdentity.
+  Consequences: KyIdentity refuses a `PUT` or renewal for such an address with the same 404 as an
+  unknown address; the public feed emits its rows as removals; KyPost's writer refuses the `PUT`
+  or renewal before sending it; and the resolver skips the internal tier for it, so the address
+  is never sent to KyIdentity. Deletes are exempt on both sides: KyPost still sends them and
+  KyIdentity still applies them (§3 "Write API"), so a stale table can never hold a withdrawal
+  back.
 - **Prompt removal.** When verification lapses (`lapsed`, `releasing`, `removed`, SD:272-276) or
   `wkd_dns` leaves `ok` on two consecutive checks, KyIdentity withdraws the domain's rows in the
   same transaction, so they leave the feed at the next poll (≤ 60 s) and the guarantee in §1
@@ -465,7 +525,9 @@ Added once per binding, beside the CD records:
 - **Revoked keys ride along.** After the current certificates, a hit appends the row's
   `public_revocations`: each revoked certificate with its revocation signature, as concatenated
   binary key blocks. The WKD draft allows a server to return revoked keys beside the current one
-  in this form, so any WKD client, Krotri's or not, can learn the revocation. A row whose user
+  in this form, so any WKD client, Krotri's or not, can learn the revocation. A certificate with
+  a revoked subkey that is still current already carries the revocation in the current
+  certificates, so it is not appended a second time. A row whose user
   revoked a key without a replacement still answers 200, with only the revoked certificate. A
   revoked certificate is never chosen as an encryption key: `wkdCertificates` already drops
   certificates that are not usable (FETCH:226-265), and the revocation is read separately (§3
@@ -545,7 +607,7 @@ One table, `key_directory`:
 | `fingerprints` | For conflict checks and KT later. Never copied into an audit row or a log. |
 | `revocations` | Revoked certificates (each carrying its signed revocation) for keys this address published, each tagged with the scopes it was served in, kept 90 days ("Key changes and revocations"). Removed with the row. |
 | `revision`, `expires_at` | See "Opting out". |
-| `state` | `live` or `conflict`. |
+| `state` | `live`, `conflict`, or `withheld` (a delivered deletion could not be applied; answers as a deleted row and is never renewed, §1 "Cell lease"). |
 
 - **Write API (KyPost only):** `PUT /api/suite/v1/key-directory` and
   `DELETE /api/suite/v1/key-directory` with `{sub, address, public, internal, public_certs, internal_certs, revocations, revision}`.
@@ -559,34 +621,60 @@ One table, `key_directory`:
     given org's rows.
   - Every other write is refused with the same 404 as an unknown address, changes nothing, and
     raises a staff alert.
+  - **Deletes are idempotent.** A delete is bound by its `sub`: the `sub`'s org must be homed in
+    one of the credential's cells, or the delete gets the 404 above. Within that binding, a delete
+    whose address holds no `live` or `withheld` row for that `sub` (no row, a tombstone, a row
+    past `expires_at`, a row KyIdentity already removed on a domain lapse, suspension or conflict,
+    or a row held by another `sub`) answers success and changes nothing beyond raising the
+    tombstone's revision to the delete's, if higher. A delete naming a `sub` KyIdentity has
+    already erased, or whose org it has deleted, also answers success: KyIdentity removed those
+    rows itself. `DELETE ...?all=1` is idempotent the same way.
+  - **Deletes ignore the domain table.** The refusal for a missing, stale or ambiguous domain
+    table (§2 "Custom domains: release gate and fail-closed state") applies to `PUT` and renewals
+    only. A delete, a heartbeat-carried deletion and `DELETE ...?all=1` are applied whatever the
+    table says, because removing a row never needs the domain to be a Krotri domain.
   - Revision ordering applies only among the owning cell's writes, so no other cell can raise a
     revision floor.
-  - **Stale writes return the floor.** A write or delete at or below the stored revision (row or
-    tombstone) is refused with `409 {"stored_revision": n}`. A renewal is the exception: it is
+  - **Stale writes return the floor.** A `PUT` at or below the stored revision (row or
+    tombstone), or a delete at or below the revision of a `live` or `withheld` row, is refused with
+    `409 {"stored_revision": n}`. A delete that finds nothing to remove is the idempotent success
+    above, not a 409. A renewal is the exception: it is
     accepted only when it names a revision equal to the stored row's, and any other renewal is
     refused with the same `409`. The answer goes only to the
     owning cell's credential, so it reveals nothing to anyone else. `DELETE ...?all=1` answers
     `{"max_revision": n}` over the rows and tombstones it covers, and the cell raises its local
     counters to at least that.
-  - **Only a fresh user action may retry above the floor.** A write caused by an action the user
+  - **Only a fresh user action may retry a `PUT` above the floor.** A write caused by an action the user
     just took with a step-up (an opt-in, or a key change while opted in) sets its revision to
     `n + 1` and retries once. A queued retry, a renewal or a reconcile never does. On a 409 it drops
     the write and adopts KyIdentity's state locally, which for a tombstone clears the opt-in. So a
     stale opt-in can never climb over a newer opt-out.
+  - **A delete may always climb.** A delete refused with `409` means the row holds a write at or
+    above the delete's revision. If the cell's local state still holds that address withdrawn,
+    the cell sets the delete's revision to `n + 1` and retries; a delete can only remove, so
+    climbing can never re-publish. If the local state holds the address opted in again (a newer
+    step-up opt-in overtook the delete), the cell drops the delete.
   - **Cell heartbeat.** The same credential sends `POST /api/suite/v1/key-directory/heartbeat`
-    every 60 s, carrying any pending deletions. A cell whose heartbeat is 5 minutes old has all
-    its orgs' rows withheld from the feed and from lookups until it resumes (§1 "Withdrawal
-    guarantee").
+    every 60 s, carrying all pending deletions, and keeps sending it while deletions are pending
+    or refused. A delivered deletion that cannot be applied leaves its row `withheld`. A cell
+    whose heartbeat is 5 minutes old has all its orgs' rows withheld from the feed and from
+    lookups until it resumes (§1 "Withdrawal guarantee", "Cell lease").
   - Staff can revoke a credential. Revoking it stops that cell's heartbeat, writes and lookups at
     once, so its rows stop being served within 5 minutes and expire within 48 hours.
   - The routes stay 404 until per-cell credentials exist, so the feature flag cannot be turned on
     with the shared credential.
-- **KyIdentity's checks on write:** `sub` is active and a member of an org that is not suspended,
+- **KyIdentity's checks on a `PUT`:** `sub` is active and a member of an org that is not suspended,
   and the org's policy allows the scope. The address is either `sub`'s mailbox address on a shared
   Krotri domain, or on a custom domain bound `verified` to `sub`'s org. Each certificate parses,
   is currently usable, and carries `address` as a User ID (the same rule as `validateDiscoveredKey`,
-  FETCH:48-74). Each entry in `revocations` parses, carries `address` as a User ID, and carries a
-  key revocation signature that verifies against its own primary key; anything else is refused.
+  FETCH:48-74). Each entry in `revocations` parses, carries `address` as a User ID, and carries
+  one of two signatures; anything else is refused:
+  - a **key revocation** (signature type 0x20) on its primary key, verifying against that primary
+    key; or
+  - a **subkey revocation** (signature type 0x28) on one of its encryption-capable subkeys, made
+    by and verifying against that certificate's own primary key. The primary key is not revoked.
+    The entry is the certificate with the subkey revocation merged in, so a reader can verify it
+    against a primary key it already holds.
 - **KyPost's check on write:** the address is in `provenAddresses(sub's account)` (PQC:227-266)
   and claimed by exactly one account. That is the same "two claimants serve nothing" rule as
   PUB:274-296 and PQC:205-209.
@@ -817,16 +905,34 @@ design keeps that and adds what the user sees. The `key_changed` refusal and its
   it." Review shows the old and new fingerprints and the source of each, and offers "Use the new
   key" (an explicit action, recorded in the contact's key history) or "Keep the old key". The
   message is not sent to that recipient, encrypted or plain, until the user chooses.
-- **Revocations.** When a publishing user revokes a key while opted in, the owning cell writes
-  the revoked certificate, carrying its signed revocation, into the row's `revocations` beside
-  the new certificate, for 90 days, tagged with the scopes the key was served in. Internal
-  lookups and the re-check below return it, and public WKD appends it to the hit (§2 "Identical
-  answers"). A correspondent whose pin is that fingerprint learns it on the next re-check, even
-  though the pin is still usable locally ("Revocation re-check of pinned keys" below).
-  - A revocation is accepted only if it is signed by the pinned key itself. KyPost verifies that
-    against the key it holds, not against anything KyIdentity says, merges the signature into the
-    stored key, and marks the pin `revoked`. A subkey revocation that leaves the pin with no usable
-    encryption subkey is handled the same way.
+- **Revocations.** When a publishing user revokes a key, or one of its encryption subkeys, while
+  opted in, the owning cell writes the certificate carrying the signed revocation into the row's
+  `revocations`, for 90 days, tagged with the scopes the key was served in ("Write API" lists the
+  two accepted signatures). Internal lookups and the re-check below return it, and public WKD
+  appends it to the hit (§2 "Identical answers"). A correspondent whose pin is that primary
+  fingerprint learns it on the next re-check, even though the pin is still usable locally
+  ("Revocation re-check of pinned keys" below).
+  - **Subkey revocations need no primary revocation.** A user who revokes a compromised
+    encryption subkey and keeps the primary key publishes that subkey revocation the same way. If
+    the certificate still has another valid encryption subkey, it stays in the row's current
+    certificates with the revocation merged in, as well as in `revocations`. If it has none left,
+    it is no longer usable and leaves the current certificates, as a revoked key would.
+  - A revocation is accepted only if it is signed by the pinned primary key itself. KyPost
+    verifies that against the key it holds, not against anything KyIdentity says, and merges only
+    the revocation signature into the stored key: never a new subkey, User ID or binding. A
+    subkey revocation counts only for a subkey already in the stored pin; one for any other
+    subkey changes nothing.
+    - **Key revocation:** the pin is marked `revoked`.
+    - **Subkey revocation, another valid encryption subkey left:** the revoked subkey is never
+      encrypted to again. Compose encrypts to another encryption subkey of the same pinned
+      primary key, chosen only from subkeys already in the stored pin that are bound by the
+      primary, unrevoked and unexpired, with the usual newest-valid-subkey rule. The pin stays
+      usable and needs no review, because the primary key and its owner's binding have not
+      changed. The contact view and the compose chip note "<address> revoked one of their
+      encryption subkeys", with the subkey's fingerprint, and the contact's key history records it.
+    - **Subkey revocation, no valid encryption subkey left:** the pin is marked `revoked`, as for a
+      key revocation. A replacement subkey reaches the pin only through the `key_changed` review
+      below, never through the re-check.
   - **Compose blocks a revoked pin.** The recipient chip shows "<address> revoked this key", with
     the fingerprint. The message is not sent to that recipient, encrypted or plain, until the
     user acts, exactly as for `key_changed`. Review offers "Remove the revoked key" and, when a
@@ -858,8 +964,9 @@ Single-tenant installs keep today's ladder, as the golden test requires.
     at most two.
   - **Every other address:** one public WKD fetch through the existing client (FETCH:130-265), only
     where discovery is enabled and the address is not suppressed, the same gates as discovery.
-    The body is read only for revocations of the pinned fingerprints, verified against the pinned
-    key; any other certificate in it is ignored by the re-check and changes no pin.
+    The body is read only for key and subkey revocations of the pinned primary fingerprints,
+    verified against the pinned key; any other certificate in it is ignored by the re-check and
+    changes no pin.
   - Keyserver lookups are not used for re-checks.
 - **How often.** A re-check runs inside `resolve`, so compose (`POST /api/pgp/recipients/resolve`),
   send and keyserver resolve all share it. It runs only when the contact's
@@ -987,7 +1094,7 @@ records the counters that triggered it.
 | **Existence oracle** (status, body, headers, timing) | One code path and one answer for every miss. The public path makes no blocking call. The internal path does one indexed read for hit and miss. Tests compare bytes and assert no I/O. | Network jitter swamps the hit/miss difference, and a hit reveals the key anyway. |
 | **Cross-org privacy** | `internal` rows are never in a feed. Lookups are by named `sub`. Own-org answers a miss. The org policy can forbid. | KyIdentity learns which Krotri addresses a user looks up. It already knows the directory. No log keeps it. |
 | **Key substitution** by a hostile writer | KyPost proves the address. KyIdentity checks the UID. Writes are bound to the cell that homes the org (per-cell credential). Conflict serves nothing. TOFU pins, labelled unverified. No silent repin or added key. | **Named launch risk, accepted by the owner (§6, Q5).** A compromised KyIdentity, or the owning cell for its own orgs, can serve a wrong key to a first-time correspondent until KT. |
-| **Revoked key still pinned** at a correspondent | Revoked certificates served beside current ones in internal answers and public WKD; re-check of every pin in multi mode (1 hour for Krotri addresses, 24 hours otherwise), on its own budget; revocation verified against the pinned key; compose blocks a revoked pin | A correspondent keeps encrypting to a revoked key for up to one window, longer while the re-check fails (a failure never blocks mail), and indefinitely if the user opts out or the 90 days pass first. Single-tenant installs do not re-check. |
+| **Revoked key still pinned** at a correspondent | Revoked certificates, and certificates carrying an encryption-subkey revocation by their primary key, served beside current ones in internal answers and public WKD; re-check of every pin in multi mode (1 hour for Krotri addresses, 24 hours otherwise), on its own budget; revocation verified against the pinned key; compose blocks a revoked pin | A correspondent keeps encrypting to a revoked key for up to one window, longer while the re-check fails (a failure never blocks mail), and indefinitely if the user opts out or the 90 days pass first. Single-tenant installs do not re-check. |
 | **Withdrawal** (opt-out, deletion, lapse) | Local mask (keyed MACs, never `hu`; 50-hour maximum age), remove before success, monotonic revision, lease expiry leaves a tombstone, 5-minute cell lease, 10-minute freshness gate, `max-age=300, must-revalidate` with no `stale-*`, purge if a CDN is ever added | Origins stop within 10 minutes and honest caches within 15, whatever is down. A lookup in flight can return the key once. Pinned copies and caches that ignore HTTP stay. |
 | **Stale or ambiguous custom-domain state** | Release gate on KyIdentity PR #471's export (merged; live, complete and fresh in production still required); fail closed on a missing, stale (> 15 min), incomplete or ambiguous table; activation only with both CNAMEs; withdrawal on lapse | A domain whose DNS breaks stops publishing; that is the intended failure. |
 | **DoS** | Public: in-memory answers, per-client and per-cell caps, no fan-out. Internal: KyIdentity limits before any read. | A large botnet can push the public path to its 429 cap. Mail is unaffected. |
@@ -1009,12 +1116,12 @@ Flags, all off by default:
 
 | # | Repo | PR | Depends on |
 |---|---|---|---|
-| 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, heartbeat (cell lease), public feed (with `halt`) and lookup routes, eligibility, per-`sub` and sublinear per-org limits, throttle and suspension with ops alerts, server-side `wkd_dns` check, fail-closed custom-domain state, `revocations` (self-signature and UID checked on write, returned beside `certs` in lookups and as `public_revocations` in the feed), the fingerprint-scoped `revocations` re-check route with its own per-`sub` and per-org buckets (never charged to lookup or miss budgets, open while lookups are throttled or suspended), cleanup on erase, org deletion, domain state and suspension, org policy, audit rows with the allowed identifiers only | KyIdentity PR #471 (domain → org → cell table and export), merged 18 Dec as `44b67a13`; its production export gates custom domains only |
-| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by `PUT /api/pgp/directory/opt-in` (step-up to turn on, none to turn off, consent text version recorded) (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, persisted local withdrawal mask (keyed MACs under the cell's mask key, removal on feed confirmation, 50-hour maximum age, fail closed on a missing key), heartbeat, pending retry and daily reconcile, deletion hooks, writing a revoked certificate into `revocations` when an opted-in user revokes a key, `iphash` limiter keys | 1 |
+| 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, heartbeat (cell lease, carrying pending deletions, `withheld` rows for deletions it cannot apply), idempotent deletes exempt from the domain-table refusal, public feed (with `halt`) and lookup routes, eligibility, per-`sub` and sublinear per-org limits, throttle and suspension with ops alerts, server-side `wkd_dns` check, fail-closed custom-domain state, `revocations` (key revocations, and encryption-subkey revocations by the primary key, each signature and the UID checked on write, returned beside `certs` in lookups and as `public_revocations` in the feed), the fingerprint-scoped `revocations` re-check route with its own per-`sub` and per-org buckets (never charged to lookup or miss budgets, open while lookups are throttled or suspended), cleanup on erase, org deletion, domain state and suspension, org policy, audit rows with the allowed identifiers only | KyIdentity PR #471 (domain → org → cell table and export), merged 18 Dec as `44b67a13`; its production export gates custom domains only |
+| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by `PUT /api/pgp/directory/opt-in` (step-up to turn on, none to turn off, consent text version recorded) (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, persisted local withdrawal mask (keyed MACs under the cell's mask-key ring, removal on feed confirmation, 50-hour maximum age, fail closed on a missing key, entries under a lost key dropped after a restore, the `K` rotation runbook in `docs/CELL-RECOVERY.md`), heartbeat that keeps flowing and carries pending deletions, a delete that climbs above the floor, the 15-minute alert for a refused deletion, pending retry and daily reconcile, deletion hooks, writing a revoked certificate into `revocations` when an opted-in user revokes a key or one of its encryption subkeys, `iphash` limiter keys | 1 |
 | 3 | KyPost-Server | Public snapshot (memory only, complete-load rule, 10-minute freshness gate inside `snapshot.Lookup`, `halt`), multi-mode `handleWKD` from the snapshot, local mask (built in PR 2) applied, identical misses, `public_revocations` appended to hits, exact cache directives, per-cell miss cap | 1 (feed with `public_revocations`), 2 (the mask) |
-| 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal`, `pickInternal` (no silent repin or added key), the revocation re-check of every pin (KyIdentity route for Krotri addresses, WKD revocation parse for others, `revocation_checked_at` windows, daemon paths included), the blocking `revoked` tier, fail-closed domain-table freshness | 1 (lookup and re-check routes), 2 (revocations written) |
-| 5 | ky-kubernetes | `openpgpkey.krotrimail.com` and `wkd.<region>.krotrimail.com` routes, certificate push for custom `openpgpkey.<domain>` names, delegated `acme.krotrimail.com` zone, the per-cell withdrawal-mask key as a Secret kept out of state backups, drop `ClientHost`/`ClientAddr`/`RequestPath` from the WKD and lookup routers, `RLIMIT_CORE` 0 for KyPost, no CDN on WKD names | 3 |
-| 6 | KyPost-Server frontend and native clients | Two switches in Settings › Encryption, the versioned opt-in confirmation (guessable, durable, not revocation), the opt-out bound text, the "waiting for DNS" state, the unverified label, the `key_changed`, "new key added" and revoked-key reviews, the blocking revoked chip in compose, the opt-out note on revocations, native clients calling resolve before encrypting on the device | 2, 4 |
+| 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal`, `pickInternal` (no silent repin or added key), the revocation re-check of every pin (KyIdentity route for Krotri addresses, WKD revocation parse for others, `revocation_checked_at` windows, daemon paths included), the blocking `revoked` tier, encryption-subkey revocations (merge only the signature, use another valid subkey already in the pin, `revoked` when none is left), fail-closed domain-table freshness | 1 (lookup and re-check routes), 2 (revocations written) |
+| 5 | ky-kubernetes | `openpgpkey.krotrimail.com` and `wkd.<region>.krotrimail.com` routes, certificate push for custom `openpgpkey.<domain>` names, delegated `acme.krotrimail.com` zone, the per-cell withdrawal-mask key ring as a Secret kept out of state backups, drop `ClientHost`/`ClientAddr`/`RequestPath` from the WKD and lookup routers, `RLIMIT_CORE` 0 for KyPost, no CDN on WKD names | 3 |
+| 6 | KyPost-Server frontend and native clients | Two switches in Settings › Encryption, the versioned opt-in confirmation (guessable, durable, not revocation), the opt-out bound text, the "waiting for DNS" state, the unverified label, the `key_changed`, "new key added" and revoked-key reviews, the blocking revoked chip in compose, the revoked-subkey note, the opt-out note on revocations, native clients calling resolve before encrypting on the device | 2, 4 |
 | 7 | KyIdentity-server web | The org policy control and the "lookups suspended" notice in the admin UI; the staff review and lift controls, and the per-org daily lookup, miss and miss-ratio view | 1 |
 
 Custom-domain serving and writes stay off in every PR until the release gate in §2 "Custom
@@ -1071,7 +1178,19 @@ mask that PR 2 persists, so it follows PR 2.
     heartbeat, and the test fails);
   - with KyIdentity down, every cell answers the miss at 10 minutes and not before 10 minutes
     minus one poll;
-  - a heartbeat carrying an unaccepted deletion does not extend the lease;
+  - deletes are idempotent: deleting an absent, tombstoned, expired or already-removed row, or
+    one for an erased `sub`, answers success, and so does a second `DELETE ...?all=1`;
+  - with the domain table missing, stale or mapping the domain to two orgs, a delete and a
+    heartbeat-carried deletion for that domain are still applied, while a `PUT` is refused;
+  - a delete refused with `409` while the address is still withdrawn locally retries at `n + 1`
+    and succeeds; one overtaken by a newer step-up opt-in is dropped and the opt-in stays;
+  - a deletion KyIdentity refuses for any other reason keeps the heartbeat flowing: the named row
+    is `withheld` (a removal in the feed at the next poll, a miss for lookups), every other row of
+    the cell stays served, and the cell raises one health alert after 15 minutes with no address
+    in it (mutation: stop the heartbeat while a deletion is refused, and the other rows go dark,
+    failing the test);
+  - a heartbeat round that has not delivered every pending deletion (a page lost before the
+    final one) does not extend the lease;
   - a `halt` feed answer empties the snapshot at the next poll;
   - the mask file holds only MACs: a schema test fails on any field beyond the MAC, key ID,
     revision and time, and a grep of the file for the test `hu` values and addresses finds none;
@@ -1079,8 +1198,15 @@ mask that PR 2 persists, so it follows PR 2.
   - an unconfirmed entry is dropped at 50 hours, and the owning cell still misses, with a fresh
     snapshot (the expired lease is withheld) and with a stale one (mutation: let a withdrawn row
     be renewed, and the test fails);
-  - a mask file naming a key the cell cannot load keeps public WKD dark until its newest entry is
-    50 hours old;
+  - outside a restore, a mask file naming a key the cell cannot load keeps public WKD dark until
+    its newest entry is 50 hours old;
+  - restore a cell onto a cluster without its mask-key Secret: the entries under the lost key are
+    dropped on load, public WKD stays dark until the restore delete-all succeeds and a complete
+    feed load after it finishes, and then serves, long before 50 hours; no row the cell published
+    before the restore is served (mutation: drop the entries without waiting for the delete-all,
+    and a withdrawn row is served, failing the test);
+  - the rotation runbook: after a rotation, new entries name the new key, the old key stays
+    needed until its last entry leaves, and removing it early darkens public WKD with an alert;
   - deleting the account or org leaves no entry that names it, and its entries still leave by
     50 hours.
 - **Cache directives (PR 3):** every public answer, hit, miss, policy and 429, carries exactly the
@@ -1125,6 +1251,15 @@ mask that PR 2 persists, so it follows PR 2.
     not named, and its `null` is byte-identical for no row, not opted in and not revoked;
   - a public WKD hit for a row with a revoked key carries the current certificates followed by the
     revoked one, and `gpg --import` of that body shows the old key revoked;
+  - **encryption-subkey revocation:** publish a certificate that keeps its primary key but carries
+    a signed revocation of one encryption subkey, made by the primary. KyIdentity accepts it (and
+    refuses the same revocation signed by any other key). A correspondent who pinned that primary
+    key, at its next re-check past the window, never encrypts to the revoked subkey again. With a
+    second valid encryption subkey already in the pin, compose encrypts to that subkey with no
+    review and shows the subkey note; with none, the pin is `revoked` and compose blocks as for a
+    key revocation. A revocation of a subkey that is not in the pin changes nothing, and the
+    re-check never adds a subkey to a pin (mutation: require a key revocation on the primary in
+    KyIdentity's write check, and the publish is refused, failing the test);
   - a single-tenant install makes no re-check (golden).
 - **Logs and audit:** the existing `vocabulary_test.go` and AST log-privacy tests cover the new
   code. A new test greps every log line, metric label and audit row emitted during the suites
