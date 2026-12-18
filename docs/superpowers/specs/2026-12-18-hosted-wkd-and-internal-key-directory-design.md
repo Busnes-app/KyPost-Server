@@ -122,6 +122,10 @@ Three facts drive the design:
   bumped by every opt-in, opt-out, key change and address change. KyIdentity refuses a write whose
   revision is lower than or equal to the stored one, including a tombstone's. A delayed retry of an
   old opt-in can never re-publish after an opt-out.
+  - Only the cell that homes the org can write a row at all ("Write API"), so no other cell can
+    push a row's revision floor up and lock the owner out.
+  - After a restore, the owning cell reads the stored revision of its own rows and continues from
+    the higher of the two values, so a restored cell is never locked out of its own rows.
 - **Leases bound the worst case.** Every row has `expires_at`, 24 hours after its last write. The
   owning cell re-writes each live row once a day (the reconcile below). A row the owning cell has
   lost track of, for example after a restore or a dead cell, stops being served within 24 hours.
@@ -263,8 +267,22 @@ One table, `key_directory`:
 
 - **Write API (KyPost only):** `PUT /api/suite/v1/key-directory` and
   `DELETE /api/suite/v1/key-directory` with `{sub, address, public, internal, certs, revision}`.
-  The `kypost` confidential client is required, as for `org-domains` (SD:251-256). `404` on a
-  single-tenant install.
+  `404` on a single-tenant install.
+- **Writes are bound to the owning cell.** The shared `kypost` client credential (SD:251-256)
+  cannot write.
+  - KyIdentity issues each cell deployment its own **directory-writer credential**, bound to that
+    deployment's `KY_CELLS`.
+  - A write, including a delete, is accepted only when the org's `home_region` is one of that
+    credential's cells. Orgs never move between cells, so exactly one deployment can ever write a
+    given org's rows.
+  - Every other write is refused with the same 404 as an unknown address, changes nothing, and
+    raises a staff alert.
+  - Revision ordering applies only among the owning cell's writes, so no other cell can raise a
+    revision floor.
+  - Staff can revoke a credential. Revoking it holds that cell's rows: they stay served until
+    their leases expire, and no new writes are accepted.
+  - The routes stay 404 until per-cell credentials exist, so the feature flag cannot be turned on
+    with the shared credential.
 - **KyIdentity's checks on write:** `sub` is active and a member of an org that is not suspended,
   and the org's policy allows the scope. The address is either `sub`'s mailbox address on a shared
   Krotri domain, or on a custom domain bound `verified` to `sub`'s org. Each certificate parses,
@@ -356,12 +374,14 @@ client ──► caller cell KyPost ──► KyIdentity key_directory ◄──
   - an `internal` row in any feed or cell snapshot;
   - a key for an address the writer has not proven;
   - a stale write that re-publishes after opt-out;
+  - a write from a cell that does not home the org;
   - an address in a persistent log.
-- **A known gap: one credential for every cell.** All cells share the `kypost` client
-  credential, so KyIdentity cannot tell which cell wrote a row. A compromised cell can write rows
-  for orgs in other cells, though only certificates that carry the address as a User ID, and the
-  next reconcile from the real owning cell overwrites them (higher revision). Per-cell client
-  credentials would close this. (Question 9.)
+- **Writes stay inside the owning cell.** Each cell writes with its own directory-writer
+  credential, and KyIdentity refuses a write for any org homed outside that credential's cells. A
+  compromised cell can therefore substitute keys only for its own orgs' users, which it can
+  already do today through its own WKD and mail. It cannot touch another cell's rows or their
+  revisions. Lookups still use the shared `kypost` credential, which is read-only for this
+  directory and always names a `sub`.
 
 ### Key transparency
 
@@ -422,7 +442,7 @@ New order in `resolveRecipient` and `keyResolver.resolve` (RES:227-294, PQC:141-
 | **Enumerating the internal directory** | Exact address only, `sub`-bound and org-bound budgets in KyIdentity, misses counted separately, threshold audit | A patient insider learns about 50 addresses a day, and only that they opted in internally. |
 | **Existence oracle** (status, body, headers, timing) | One code path and one answer for every miss. The public path makes no blocking call. The internal path does one indexed read for hit and miss. Tests compare bytes and assert no I/O. | Network jitter swamps the hit/miss difference, and a hit reveals the key anyway. |
 | **Cross-org privacy** | `internal` rows are never in a feed. Lookups are by named `sub`. Own-org answers a miss. The org policy can forbid. | KyIdentity learns which Krotri addresses a user looks up. It already knows the directory. No log keeps it. |
-| **Key substitution** by a hostile writer | KyPost proves the address. KyIdentity checks the UID. Conflict serves nothing. TOFU pins. | A compromised KyIdentity or owning cell can serve a wrong key to a first-time correspondent until KT (gap above). |
+| **Key substitution** by a hostile writer | KyPost proves the address. KyIdentity checks the UID. Writes are bound to the cell that homes the org (per-cell credential). Conflict serves nothing. TOFU pins. | A compromised KyIdentity, or the owning cell for its own orgs, can serve a wrong key to a first-time correspondent until KT (gap above). |
 | **Opt-out races** | Remove before success, monotonic revision, 24-hour lease, 60 s feed, 300 s cache | A lookup in flight during opt-out can still return the key once. Pinned copies stay with correspondents. |
 | **DoS** | Public: in-memory answers, per-client and per-cell caps, no fan-out. Internal: KyIdentity limits before any read. | A large botnet can push the public path to its 429 cap. Mail is unaffected. |
 | **Hosted logging rule** | No per-request KyPost logs. `iphash` limiter keys. Traefik `ClientHost` dropped. | None known. |
@@ -443,7 +463,7 @@ Flags, all off by default:
 
 | # | Repo | PR | Depends on |
 |---|---|---|---|
-| 1 | KyIdentity-server | `key_directory` table, write, public feed and lookup routes, limits, cleanup on erase, org deletion, domain state and suspension, org policy, audit | brookweed's domain table |
+| 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, public feed and lookup routes, limits, cleanup on erase, org deletion, domain state and suspension, org policy, audit | brookweed's domain table |
 | 2 | KyPost-Server | Hosted opt-in settings (multi default off, `PublishInternal`, org policy read, step-up to opt in), `provenAddresses` for publication, writer with revision, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
 | 3 | KyPost-Server | Public snapshot (feed poller, 10-minute staleness gate) and multi-mode `handleWKD` from the snapshot, identical misses, per-cell miss cap | 1 (independent of 2) |
 | 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal` | 1, 2 |
@@ -472,6 +492,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
     fails);
   - a lease expires on its own;
   - deletion, erase, org deletion, domain lapse and suspension each remove the row.
+- **Cell binding (PR 1):** in a two-cell test, a write or delete from cell A for an address whose org is homed in cell B is refused. A high-revision write from A changes nothing, and lookups and the public feed stay the same. Cell B's next write still succeeds. The shared `kypost` credential cannot write. A restored cell B resumes from the stored revision. Mutation: drop the `home_region` check, and the test fails.
 - **Ownership (PR 1, 2):** a send-as alias that is not DKIM-proven, an IMAP username, a second
   claimant, a certificate without the UID, and a custom domain not `verified` for the org are each
   refused.
@@ -512,9 +533,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
 7. **Other apps.** Should KyMessages or KyDrive be allowed internal lookups on a user's behalf
    later, or is it KyPost only?
 8. **Rate limits.** The per-`sub`, per-miss and per-org numbers in the table above.
-9. **Per-cell credentials.** Should KyIdentity issue each cell its own `kypost` credential, so a
-   directory write is bound to the cell that homes the org? This also hardens every other suite
-   route. It is a KyIdentity change outside this design.
+9. **Per-cell credentials.** This design requires KyIdentity to issue each cell deployment its own directory-writer credential (PR 1). The directory stays off until it exists. Should the same per-cell credential later replace the shared `kypost` credential on other suite write routes too?
 10. **Key transparency.** Is it acceptable to launch the internal directory without KT (the gap
     above), or must the `kypost.pgp` KT kind ship first?
 11. **Same-org discovery.** Same-org PQ discovery is not opt-in today (PQC:169-225). Should it
