@@ -741,7 +741,7 @@ supersedes the earlier 90-day, removed-with-the-row rule; §6 "Superseded for sa
   and `retain_until`. What remains names no person or address. It is a public key and its signed
   revocation, readable only by someone who already holds that key, and it protects the erased
   user's correspondents from a key that may be compromised. Erasure removes every other trace as
-  today, and the revision tombstone with the `sub` (§1 "Opting out"). (Question 18.)
+  today, and the revision tombstone with the `sub` (§1 "Opting out"). (Answered: §6 "Superseded for safety".)
 
 ### Lookup endpoint
 
@@ -1419,7 +1419,7 @@ spec cites them as "§6, Q1" and so on.
    at the next poll. `krotrimail.com` launches first, without waiting for it. (#471 merged on 18
    Dec as `44b67a13`; the production export is what remains.)
 
-### Superseded for safety (owner to confirm)
+### Superseded for safety (owner, 18 Dec 2026)
 
 Revision 3 accepted that opting out removed a user's revocations, and that a user revoking a
 compromised key should stay opted in for 90 days, with revocations kept 90 days in any case. A
@@ -1428,11 +1428,13 @@ re-check, find nothing and keep encrypting to a revoked key. That rule is supers
 revocations are kept by fingerprint for as long as the key could be usable, through opt-out, row
 deletion and erasure, and are read after the row is gone only by the fingerprint-scoped re-check
 (§3 "Revocation store"). The opt-out screen no longer asks the user to stay opted in. The owner
-is asked to confirm this replacement, and to answer question 18 on erasure.
+confirmed this replacement on 18 Dec 2026, including keeping the bare revocation (key packet and
+signed revocation only, no address, User ID, `sub` or `org_id`) after `user.erased` until the
+key's expiry plus 30 days, or indefinitely without one (formerly question 18).
 
 ## 7. Open questions for the owner
 
-Questions 7 to 18 remain open. Numbering continues from §6 so that references elsewhere in this
+Questions 7 to 17 remain open; question 18 was answered on 18 Dec (§6 "Superseded for safety"). Numbering continues from §6 so that references elsewhere in this
 spec stay stable.
 
 7. **Org admin role.** May an org admin only forbid publication (the recommendation), or also
@@ -1466,9 +1468,5 @@ spec stay stable.
 17. **Re-confirm after a restore.** A cell restore withdraws every hosted publication until each
     user opts in again (fail closed, "Opting out"). Is that acceptable, or should restores be rare
     enough that a softer rule is worth its risk? (Recommended: accept it.)
-18. **Revocations after erasure.** On `user.erased` the revocation store keeps only the public
-    key packet and its signed revocation, with no address, User ID, `sub` or `org_id`, until the
-    key's expiry plus 30 days (indefinitely without one), so the erased user's correspondents are
-    still told the key is revoked (§3 "Revocation store"). Is that acceptable under the erasure
-    policy, or must erasure delete it too, leaving those correspondents unprotected?
-    (Recommended: keep it.)
+18. **Revocations after erasure.** Answered by the owner on 18 Dec 2026: keep the bare revocation
+    (§6 "Superseded for safety").
