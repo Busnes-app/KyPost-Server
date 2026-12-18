@@ -43,8 +43,10 @@ their default branch as of 18 Dec.
   `public` rows, keyed by `(domain, hu)`, pulled from KyIdentity as a paged feed. A request is
   one map lookup. A miss, whether the address does not exist, is held after deletion, or belongs
   to someone who has not opted in, gets the same 404 from the same code path in the same time.
-  Addresses never leave KyIdentity in the feed; only `hu` does, and `hu` is exactly what WKD
-  publishes anyway.
+  The feed is keyed by `hu` and carries no separate address, `sub` or `org_id`. The certificates
+  do name the address as a User ID, because WKD clients require one, so every cell's snapshot holds
+  the addresses of **public** opt-ins. Those addresses are exactly what the user chose to publish
+  to the internet. Internal-only addresses are never in the feed.
 - **Internal lookups** are a single exact-address query, from the caller's cell KyPost to
   KyIdentity, made on behalf of a signed-in user. KyIdentity rate limits it per user and per
   org, install-wide. `internal` rows are never in any feed, so no cell holds a list of them.
@@ -328,7 +330,8 @@ One table, `key_directory`:
 - **Public feed:** `GET /api/suite/v1/key-directory/public?since=&cursor=&limit=` pages
   `{domain, hu, certs, revision, expires_at}` for `public` rows in `live` state, plus
   `{domain, hu, revision, removed: true}` deletions. Same pattern and ETag as `org-domains`. It
-  never carries `address`, `sub` or `org_id`. Cells keep the result in memory only.
+  carries no separate `address`, `sub` or `org_id`. The certificates' User IDs name the address,
+  which the user published. Cells keep the result in memory only.
 
 ### Lookup endpoint
 
@@ -447,7 +450,9 @@ New order in `resolveRecipient` and `keyResolver.resolve` (RES:227-294, PQC:141-
 
 1. **Pinned contact key** (`verified`): unchanged. No lookup runs.
 2. **Same-org PQ** (`internalPQIndexFor`): in multi mode only, moved ahead of WKD for same-org
-   addresses, so an internal address never triggers a public lookup. Single-tenant installs keep
+   addresses. When the sender can use v6, a same-org recipient with a PQ key is resolved before
+   any public lookup. Otherwise, as today, the recipient may still reach public WKD: step 3 skips
+   own-org addresses, and same-org discovery stays v6-only (PQC:141-161). Single-tenant installs keep
    today's order (contact → WKD → keyserver, then same-org PQ, PQC:141-161), so the resolver
    golden test holds. The behaviour is otherwise unchanged.
 3. **Cross-org internal directory**, new tier `internal`. It runs only when:
@@ -581,7 +586,8 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
 4. **Custom-domain TLS.** Delegated DNS-01 (a second customer CNAME, the recommendation) or
    HTTP-01 on demand in each cell (one CNAME)?
 5. **Residency.** May a public key published by a user in one region be served by cells in
-   another region? (The recommendation is yes: it is public data. The alternative is
+   another region? Every cell's snapshot holds the published certificates, including the address
+   in their User IDs. (The recommendation is yes: it is data the user published. The alternative is
    region-scoped snapshots and a regional `openpgpkey` name per region, which `krotrimail.com`
    cannot have.)
 6. **Who counts as verified.** Paired device, or browser session with a step-up in the last 12
