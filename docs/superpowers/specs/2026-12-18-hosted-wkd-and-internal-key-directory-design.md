@@ -134,8 +134,16 @@ Three facts drive the design:
   old opt-in can never re-publish after an opt-out.
   - Only the cell that homes the org can write a row at all ("Write API"), so no other cell can
     push a row's revision floor up and lock the owner out.
-  - After a restore, the owning cell reads the stored revision of its own rows and continues from
-    the higher of the two values, so a restored cell is never locked out of its own rows.
+  - **After a restore, KyIdentity's newer state wins, including a deletion.** KyIdentity keeps a
+    tombstone `{address, revision}` for every deleted row until the subject is erased.
+    - On its first reconcile after a restore, the owning cell reads the stored revision and state
+      of each of its users' addresses.
+    - Where KyIdentity is newer, the cell adopts KyIdentity's state locally and writes nothing.
+      For a tombstone, that means clearing the restored `HostedPublish*` opt-in.
+    - A restored opt-in can therefore never re-publish an address that was opted out after the
+      backup. Publishing it again needs a fresh step-up opt-in, which takes the next revision above
+      the tombstone's.
+    - Where the cell is newer (the restore lost nothing), it resumes as normal.
 - **Leases bound the worst case.** Every row has `expires_at`, 48 hours after its last write or
   renewal.
   - The owning cell renews each live row once a day with
@@ -526,6 +534,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   - removal before success;
   - a lower-revision write after a delete is refused (mutation: drop the check, and the test
     fails);
+  - opt in, back up, opt out, restore the pre-opt-out backup, reconcile: no row is created, the local opt-in is cleared, and WKD and internal lookups miss until a fresh step-up opt-in (mutation: let reconcile advance past a tombstone, and the test fails);
   - a lease expires 48 hours after its last renewal. A renewal at the stored revision extends it without changing content, and a renewal at any other revision is refused;
   - deletion, erase, org deletion, domain lapse and suspension each remove the row.
 - **No inherited consent (PR 2, 3):** seed accounts with legacy `PublishWKD: true` (absent and explicit), then turn both flags on. No directory row is written, and WKD answers the miss. `PUT /api/pgp/discovery/settings` with the new fields in its body changes nothing. Only a step-up opt-in creates the row. Mutation: read `PublishWKD` in the hosted writer, and the test fails.
