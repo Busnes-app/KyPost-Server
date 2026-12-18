@@ -320,17 +320,30 @@ func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
 		t.Fatalf("warmup AdmitNativeMailbox: %v", err)
 	}
 
+	// Pause admission AFTER full authorization validation (account, directory,
+	// domain, and prepared-mailbox checks) and BEFORE transaction ROLLBACK.
+	// If the transaction had rolled back early, offboarding would acquire the
+	// exclusive subject fence and commit while admission was still validating.
 	admitPaused := make(chan struct{})
 	releaseAdmit := make(chan struct{})
 	var pauseOnce sync.Once
-	prevHook := admitAfterSnapshotHook
-	admitAfterSnapshotHook = func() {
+	prevValidatedHook := admitAfterValidationHook
+	admitAfterValidationHook = func() {
+		record("admit-validated")
 		pauseOnce.Do(func() {
 			close(admitPaused)
 			<-releaseAdmit
 		})
 	}
-	t.Cleanup(func() { admitAfterSnapshotHook = prevHook })
+	t.Cleanup(func() { admitAfterValidationHook = prevValidatedHook })
+
+	var snapshotHookSeen atomic.Bool
+	prevSnapHook := admitAfterSnapshotHook
+	admitAfterSnapshotHook = func() {
+		snapshotHookSeen.Store(true)
+		record("admit-snapshot-loaded")
+	}
+	t.Cleanup(func() { admitAfterSnapshotHook = prevSnapHook })
 
 	watchingOffboard.Store(true)
 	admitDone := make(chan error, 1)
@@ -341,7 +354,7 @@ func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
 	select {
 	case <-admitPaused:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for AdmitNativeMailbox to pause after authority snapshot")
+		t.Fatal("timed out waiting for AdmitNativeMailbox to pause after authorization validation")
 	}
 
 	rawOffboard := fmt.Sprintf(`{"schemas":[%q],"id":"one","externalId":"one","userName":"one","active":false,"emails":[{"value":"one@example.test","primary":true}],"meta":{"version":"W/\"2\""}}`, scimUserSchema)
@@ -370,11 +383,11 @@ func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
 	select {
 	case <-exclusiveRequested:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for offboarding to request exclusive fence:sso-lifecycle")
+		t.Fatal("timed out waiting for offboarding to request exclusive fence")
 	}
 	select {
 	case <-offboardApplied:
-		t.Fatal("offboarding entered while in-flight admission still held fence:sso-lifecycle")
+		t.Fatal("offboarding committed while admission was still inside fenced validation before ROLLBACK")
 	case <-time.After(150 * time.Millisecond):
 	}
 
@@ -387,10 +400,13 @@ func TestTableAdmitSerializesWithOffboarding(t *testing.T) {
 	}
 	watchingOffboard.Store(false)
 
+	if !snapshotHookSeen.Load() {
+		t.Fatal("admitAfterSnapshotHook did not fire during transactional admission")
+	}
 	orderMu.Lock()
 	gotOrder := slices.Clone(order)
 	orderMu.Unlock()
-	wantOrder := []string{"admit-fence-released", "offboard-applied"}
+	wantOrder := []string{"admit-snapshot-loaded", "admit-validated", "admit-fence-released", "offboard-applied"}
 	if !slices.Equal(gotOrder, wantOrder) {
 		t.Fatalf("serialization order = %v, want %v", gotOrder, wantOrder)
 	}

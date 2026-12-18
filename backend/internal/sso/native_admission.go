@@ -22,6 +22,11 @@ func (s *LifecycleStore) AdmitNativeMailbox(ctx context.Context, stateRoot, issu
 // while AdmitOpenMailbox still holds fence:sso-lifecycle.
 var admitAfterSnapshotHook func()
 
+// admitAfterValidationHook runs in tests after authorization validation
+// succeeds while AdmitOpenMailbox still holds its transactional shared fences
+// before ROLLBACK.
+var admitAfterValidationHook func()
+
 // admitFenceHook observes transactional shared fence acquire (released=false)
 // and release (released=true) in tests.
 var admitFenceHook func(released bool)

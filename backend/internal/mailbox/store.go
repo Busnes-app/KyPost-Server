@@ -242,19 +242,33 @@ func open(dir string, owner Owner, limits Limits, source string, pg bool) (*Stor
 		var storedOwner Owner
 		var storedLimits Limits
 		if pg {
-			var refCount, refID, usageCount, folderCount int
-			var refToken string
+			var refCount, refID, usageCount, folderCount, idxCount int
+			var refToken, stampTriggerDef string
 			err = db.QueryRow(`SELECT i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
  n.token,
  (SELECT count(*) FROM reference_generation),
  coalesce((SELECT min(token) FROM reference_generation),''),
  coalesce((SELECT min(id) FROM reference_generation),0),
  (SELECT count(*) FROM usage WHERE id=1),
- (SELECT count(*) FROM folders WHERE name IN ('INBOX','Drafts','Sent','Trash','Junk','Archive'))
+ (SELECT count(*) FROM folders WHERE name IN ('INBOX','Drafts','Sent','Trash','Junk','Archive')),
+ (SELECT count(*) FROM pg_index idx
+  JOIN pg_class c ON c.oid=idx.indexrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema()
+    AND c.relname IN ('receipts_message_id','changes_message_rev')
+    AND idx.indisvalid),
+ coalesce((SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+  JOIN pg_class c ON c.oid=t.tgrelid
+  JOIN pg_namespace ns ON ns.oid=c.relnamespace
+  WHERE ns.nspname=current_schema()
+    AND c.relname='messages'
+    AND t.tgname='mailbox_stamp'
+    AND NOT t.tgisinternal),'')
 FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
 				&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
 				&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
 				&s.namespace, &refCount, &refToken, &refID, &usageCount, &folderCount,
+				&idxCount, &stampTriggerDef,
 			)
 			if err != nil || storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
 				_ = db.Close()
@@ -265,7 +279,7 @@ FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
 					_ = db.Close()
 					return nil, ErrPreparation
 				}
-				if usageCount == 1 && folderCount == 6 {
+				if usageCount == 1 && folderCount == 6 && idxCount == 2 && mailboxStampNarrowed(stampTriggerDef) {
 					s.referenceGeneration = refToken
 					initialized = true
 				}
@@ -300,13 +314,27 @@ FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
 	return s, nil
 }
 
+// initializeHook observes Store.initialize invocations in tests.
+var initializeHook func()
+
+func mailboxStampNarrowed(triggerDef string) bool {
+	return strings.Contains(triggerDef, "AFTER INSERT OR DELETE OR UPDATE OF folder, raw, draft, labels ON ")
+}
+
 func (s *Store) initialize() error {
+	if initializeHook != nil {
+		initializeHook()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if !s.postgres { // dbbackend.Open ran pgSchema
+	if s.postgres {
+		if _, err = tx.Exec(pgSchemaPatch); err != nil {
+			return err
+		}
+	} else { // dbbackend.Open ran pgSchema
 		if _, err = tx.Exec(schema); err != nil {
 			return err
 		}

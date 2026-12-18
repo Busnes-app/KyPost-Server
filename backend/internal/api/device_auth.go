@@ -65,21 +65,47 @@ type verifiedDeviceEntry struct {
 	digest     [sha256.Size]byte
 }
 
+type deviceVerifyFlightKey struct {
+	deviceID   string
+	storedHash string
+	digest     [sha256.Size]byte
+}
+
+type deviceVerifyResult uint8
+
+const (
+	deviceVerifyValid   deviceVerifyResult = iota + 1 // secret verified; cache populated
+	deviceVerifyInvalid                               // secret verified false
+	deviceVerifyBusy                                  // KDF or store fault
+	deviceVerifyAborted                               // leader did not run KDF; followers retry
+)
+
+type deviceVerifyFlight struct {
+	done    chan struct{}
+	result  deviceVerifyResult
+	waiters int
+}
+
 // deviceSecretCache stores per-process keyed HMAC-SHA256 digests of verified
-// device secrets keyed by (deviceID, live dev.SecretHash). Plaintext secrets
-// are never retained in memory; callers always read the live device row first
-// so deletion or secret rotation invalidates cached entries immediately.
+// device secrets keyed by (deviceID, live dev.SecretHash), and coalesces
+// concurrent cold-cache verifications per (deviceID, live dev.SecretHash,
+// keyed digest). Plaintext secrets are never retained in memory; callers
+// always read the live device row first so deletion or secret rotation
+// invalidates cached entries immediately.
 type deviceSecretCache struct {
-	key  [32]byte
-	mu   sync.RWMutex
-	curr map[string]verifiedDeviceEntry
-	prev map[string]verifiedDeviceEntry
+	key      [32]byte
+	mu       sync.RWMutex
+	curr     map[string]verifiedDeviceEntry
+	prev     map[string]verifiedDeviceEntry
+	flightMu sync.Mutex
+	inflight map[deviceVerifyFlightKey]*deviceVerifyFlight
 }
 
 func newDeviceSecretCache() *deviceSecretCache {
 	c := &deviceSecretCache{
-		curr: make(map[string]verifiedDeviceEntry),
-		prev: make(map[string]verifiedDeviceEntry),
+		curr:     make(map[string]verifiedDeviceEntry),
+		prev:     make(map[string]verifiedDeviceEntry),
+		inflight: make(map[deviceVerifyFlightKey]*deviceVerifyFlight),
 	}
 	if _, err := rand.Read(c.key[:]); err != nil {
 		panic("api: crypto/rand failed initializing device secret cache: " + err.Error())
@@ -100,7 +126,7 @@ func (c *deviceSecretCache) digest(deviceID, storedHash, rawSecret string) [sha2
 	return out
 }
 
-func (c *deviceSecretCache) matches(deviceID, storedHash, candidateSecret string) bool {
+func (c *deviceSecretCache) matchesDigest(deviceID, storedHash string, want [sha256.Size]byte) bool {
 	if c == nil || deviceID == "" || storedHash == "" {
 		return false
 	}
@@ -113,17 +139,16 @@ func (c *deviceSecretCache) matches(deviceID, storedHash, candidateSecret string
 	if !ok || entry.storedHash != storedHash {
 		return false
 	}
-	want := c.digest(deviceID, storedHash, candidateSecret)
 	return subtle.ConstantTimeCompare(entry.digest[:], want[:]) == 1
 }
 
-func (c *deviceSecretCache) put(deviceID, storedHash, rawSecret string) {
+func (c *deviceSecretCache) putDigest(deviceID, storedHash string, digest [sha256.Size]byte) {
 	if c == nil || deviceID == "" || storedHash == "" {
 		return
 	}
 	entry := verifiedDeviceEntry{
 		storedHash: storedHash,
-		digest:     c.digest(deviceID, storedHash, rawSecret),
+		digest:     digest,
 	}
 	c.mu.Lock()
 	if _, exists := c.curr[deviceID]; !exists && len(c.curr) >= deviceSecretCacheGenCap {
@@ -133,6 +158,29 @@ func (c *deviceSecretCache) put(deviceID, storedHash, rawSecret string) {
 	c.curr[deviceID] = entry
 	delete(c.prev, deviceID)
 	c.mu.Unlock()
+}
+
+func (c *deviceSecretCache) acquireFlight(key deviceVerifyFlightKey) (*deviceVerifyFlight, bool) {
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if c.inflight == nil {
+		c.inflight = make(map[deviceVerifyFlightKey]*deviceVerifyFlight)
+	}
+	if f, ok := c.inflight[key]; ok {
+		f.waiters++
+		return f, false
+	}
+	f := &deviceVerifyFlight{done: make(chan struct{})}
+	c.inflight[key] = f
+	return f, true
+}
+
+func (c *deviceSecretCache) finishFlight(key deviceVerifyFlightKey, f *deviceVerifyFlight, res deviceVerifyResult) {
+	c.flightMu.Lock()
+	delete(c.inflight, key)
+	f.result = res
+	close(f.done)
+	c.flightMu.Unlock()
 }
 
 func (c *deviceSecretCache) delete(deviceID string) {
@@ -227,12 +275,17 @@ func (s *Server) checkRevokedNativeDevice(ctx context.Context, deviceID, deviceS
 // Known devices read the live device row first, check read-only whether
 // (source, deviceID) is locked out, and strictly after that consult the
 // verified-secret cache (skipping security_windows writes and secret
-// derivation on cache hits). Any cache miss (cold replica, rotated secret, or
-// wrong secret) atomically reserves against (source, deviceID) with the
-// bounded 60-second cooldown (deviceLockoutFor) before VerifyDeviceSecret and
-// refunds only on valid credentials or transient KDF/store faults. Both
-// unknown and known device keys share the 60-second window so 429 Retry-After
-// and cooldown expiry remain uniform across existing and missing device IDs.
+// derivation on cache hits). Cold-cache misses coalesce in single-flight per
+// (deviceID, live dev.SecretHash, keyed digest): the leader reserves against
+// (source, deviceID) with the bounded 60-second cooldown (deviceLockoutFor)
+// before VerifyDeviceSecret, populates the cache and refunds on valid
+// credentials (admitting all coalesced valid followers with zero extra strikes
+// or KDF calls), refunds on transient KDF/store faults, and retains its strike
+// on wrong secrets while each coalesced wrong-secret follower still charges
+// its own (source, deviceID) budget. Distinct wrong secrets have distinct
+// digests and each reserves before VerifyDeviceSecret. Both unknown and known
+// device keys share the 60-second window so 429 Retry-After and cooldown
+// expiry remain uniform across existing and missing device IDs.
 func (s *Server) deviceAuthFromRequest(r *http.Request) (userID string, device state.NativeDevice, ok bool, retryAfter time.Duration) {
 	userID, device, _, ok, retryAfter = s.deviceAuthSnapshot(r)
 	return
@@ -288,41 +341,12 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	if wait > 0 {
 		return "", state.NativeDevice{}, 0, false, wait
 	}
-	var strike lockoutReservation
-	if !s.deviceSecretCache.matches(deviceID, dev.SecretHash, deviceSecret) {
-		var allowed bool
-		allowed, wait, strike = s.deviceLockout.tryAttempt(knownKey)
-		if !allowed {
-			if strike.unavailable {
-				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
-			}
-			return "", state.NativeDevice{}, 0, false, wait
-		}
-		// An untagged (pre-HashDeviceSecret) device secret still costs a derivation
-		// (see users.verifyHash), so this can shed. An error means the secret was never COMPARED —
-		// users.ErrKDFBusy, or this request's context going away — while a stored
-		// hash that is malformed rather than merely wrong comes back (false, nil)
-		// and is an ordinary credential failure. So a shed refunds its strike and
-		// answers busy, exactly as every other derivation call site here does;
-		// counting it would lock a phone out of mail sync over a load spike.
-		okSecret, err := verifyDeviceSecret(r.Context(), dev.SecretHash, deviceSecret)
-		if err != nil {
-			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
-		}
-		if !okSecret {
-			// If this source is already locked out on unknown IDs, return that
-			// cooldown on wrong secrets too so a locked source cannot probe
-			// known vs unknown device IDs via 401 vs 429.
-			if unknownWait, unavail := s.deviceLockout.lockedForStrict(unknownKey); unavail {
-				return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
-			} else if unknownWait > 0 {
-				return "", state.NativeDevice{}, 0, false, unknownWait
-			}
-			return "", state.NativeDevice{}, 0, false, 0
-		}
-		s.deviceSecretCache.put(deviceID, dev.SecretHash, deviceSecret)
+	// Secret verification refunds any reservation on success so downstream
+	// checks (tombstone, deactivation, expiry) hold no lockout strike.
+	if okSecret, secretRetry := s.verifyKnownDeviceSecret(r, knownKey, unknownKey, deviceID, dev.SecretHash, deviceSecret); !okSecret {
+		return "", state.NativeDevice{}, 0, false, secretRetry
 	}
+	var strike lockoutReservation
 	// Reject a live native SSO device if a matching revocation tombstone already exists
 	// (crash or delete failure between writing the tombstone and removing the live row).
 	if dev.SSOIssuer != "" {
@@ -452,6 +476,136 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 	}
 	s.deviceLockout.cancelAttempt(strike)
 	return ownerID, dev, u.NativeSendEpoch, true, 0
+}
+
+// verifyKnownDeviceSecret checks the verified-secret cache and, on cold misses,
+// coalesces concurrent verifications per (deviceID, storedHash, keyed digest).
+// The leader runs VerifyDeviceSecret under a context detached from its own
+// request cancellation so one cancelled caller cannot abort valid followers;
+// followers respect their own request context while waiting.
+func (s *Server) verifyKnownDeviceSecret(r *http.Request, knownKey, unknownKey, deviceID, storedHash, deviceSecret string) (bool, time.Duration) {
+	unknownWrongRetry := func() time.Duration {
+		// If this source is already locked out on unknown IDs, return that
+		// cooldown on wrong secrets too so a locked source cannot probe
+		// known vs unknown device IDs via 401 vs 429.
+		if unknownWait, unavail := s.deviceLockout.lockedForStrict(unknownKey); unavail {
+			return retryAfterKDFBusy
+		} else if unknownWait > 0 {
+			return unknownWait
+		}
+		return 0
+	}
+	if s.deviceSecretCache == nil {
+		allowed, wait, strike := s.deviceLockout.tryAttempt(knownKey)
+		if !allowed {
+			if strike.unavailable {
+				return false, retryAfterKDFBusy
+			}
+			return false, wait
+		}
+		okSecret, err := verifyDeviceSecret(r.Context(), storedHash, deviceSecret)
+		if err != nil {
+			s.deviceLockout.cancelAttempt(strike)
+			return false, retryAfterKDFBusy
+		}
+		if !okSecret {
+			return false, unknownWrongRetry()
+		}
+		s.deviceLockout.cancelAttempt(strike)
+		return true, 0
+	}
+	digest := s.deviceSecretCache.digest(deviceID, storedHash, deviceSecret)
+	if s.deviceSecretCache.matchesDigest(deviceID, storedHash, digest) {
+		return true, 0
+	}
+	flightKey := deviceVerifyFlightKey{
+		deviceID:   deviceID,
+		storedHash: storedHash,
+		digest:     digest,
+	}
+	for {
+		if r.Context().Err() != nil {
+			return false, retryAfterKDFBusy
+		}
+		flight, leader := s.deviceSecretCache.acquireFlight(flightKey)
+		if leader {
+			flightRes := deviceVerifyBusy
+			defer func() {
+				s.deviceSecretCache.finishFlight(flightKey, flight, flightRes)
+			}()
+			// Re-check cache after winning leadership to close the window
+			// between the initial cache miss and a prior leader finishing.
+			if s.deviceSecretCache.matchesDigest(deviceID, storedHash, digest) {
+				flightRes = deviceVerifyValid
+				return true, 0
+			}
+			allowed, wait, strike := s.deviceLockout.tryAttempt(knownKey)
+			if !allowed {
+				flightRes = deviceVerifyAborted
+				if strike.unavailable {
+					return false, retryAfterKDFBusy
+				}
+				return false, wait
+			}
+			// Detach from leader request cancellation so a cancelled leader
+			// does not abort coalesced valid followers; cap derivation wait.
+			verifyCtx, cancelVerify := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+			okSecret, err := verifyDeviceSecret(verifyCtx, storedHash, deviceSecret)
+			cancelVerify()
+			if err != nil {
+				s.deviceLockout.cancelAttempt(strike)
+				flightRes = deviceVerifyBusy
+				return false, retryAfterKDFBusy
+			}
+			if !okSecret {
+				flightRes = deviceVerifyInvalid
+				if r.Context().Err() != nil {
+					return false, retryAfterKDFBusy
+				}
+				return false, unknownWrongRetry()
+			}
+			s.deviceSecretCache.putDigest(deviceID, storedHash, digest)
+			s.deviceLockout.cancelAttempt(strike)
+			flightRes = deviceVerifyValid
+			if r.Context().Err() != nil {
+				return false, retryAfterKDFBusy
+			}
+			return true, 0
+		}
+		select {
+		case <-flight.done:
+		case <-r.Context().Done():
+			return false, retryAfterKDFBusy
+		}
+		switch flight.result {
+		case deviceVerifyValid:
+			return true, 0
+		case deviceVerifyBusy:
+			return false, retryAfterKDFBusy
+		case deviceVerifyInvalid:
+			// Charge each coalesced wrong-secret follower against its own
+			// (source, deviceID) failure budget without repeating KDF work.
+			allowed, wait, strike := s.deviceLockout.tryAttempt(knownKey)
+			if !allowed {
+				if strike.unavailable {
+					return false, retryAfterKDFBusy
+				}
+				return false, wait
+			}
+			return false, unknownWrongRetry()
+		case deviceVerifyAborted:
+			wait, unavailable := s.deviceLockout.lockedForStrict(knownKey)
+			if unavailable {
+				return false, retryAfterKDFBusy
+			}
+			if wait > 0 {
+				return false, wait
+			}
+			if s.deviceSecretCache.matchesDigest(deviceID, storedHash, digest) {
+				return true, 0
+			}
+		}
+	}
 }
 
 func deviceSSOIdentity(dev state.NativeDevice) sso.SessionIdentity {

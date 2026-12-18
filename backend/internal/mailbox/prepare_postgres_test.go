@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -255,5 +257,144 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	}
 	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
 		t.Fatalf("dropped mailbox.db required table (messages) accepted: %v", err)
+	}
+}
+
+// TestOpenExistingMigratesPrePRIndexesAndStampTrigger verifies that PostgreSQL
+// OpenExisting detects a pre-PR mailbox schema missing receipts_message_id /
+// changes_message_rev or carrying the broad mailbox_stamp trigger, falls
+// through to initialize() to install both valid indexes and the narrowed
+// UPDATE OF trigger, and takes the 1-query read-only shortcut on subsequent
+// OpenExisting calls without running initialize().
+func TestOpenExistingMigratesPrePRIndexesAndStampTrigger(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	root := t.TempDir()
+	owner := preparationOwner()
+	limits := preparationLimits()
+	source, err := PrepareAccount(root, owner, "one@example.test", limits)
+	if err != nil {
+		t.Fatalf("PrepareAccount: %v", err)
+	}
+	dir := filepath.Join(root, "users", owner.Mailbox, "mailbox")
+	mbPath := filepath.Join(dir, "mailbox.db")
+
+	// Append a message so we can observe mailbox_stamp behavior on seen updates.
+	s0, err := OpenExisting(dir, owner, limits, source)
+	if err != nil {
+		t.Fatalf("initial OpenExisting: %v", err)
+	}
+	msgID, err := s0.Append(t.Context(), "INBOX", strings.NewReader("From: a@example.test\r\nTo: one@example.test\r\nSubject: hi\r\n\r\nbody"), false)
+	if err != nil {
+		_ = s0.Close()
+		t.Fatalf("Append: %v", err)
+	}
+	if err := s0.Close(); err != nil {
+		t.Fatalf("close s0: %v", err)
+	}
+
+	// Downgrade the schema to match a pre-PR mailbox while keeping the catalog
+	// ddl digest unchanged so dbbackend.Open skips ensureSchema and OpenExisting
+	// itself must detect the missing indexes and old broad trigger.
+	mailRW, err := dbbackend.Open(mbPath, dbbackend.Options{Kind: Kind})
+	if err != nil {
+		t.Fatalf("dbbackend.Open: %v", err)
+	}
+	defer mailRW.Close()
+	for _, stmt := range []string{
+		`DROP INDEX IF EXISTS receipts_message_id`,
+		`DROP INDEX IF EXISTS changes_message_rev`,
+		`DROP TRIGGER IF EXISTS mailbox_stamp ON messages`,
+		`CREATE TRIGGER mailbox_stamp AFTER INSERT OR UPDATE OR DELETE ON messages FOR EACH STATEMENT EXECUTE FUNCTION kypost_catalog.touch_store()`,
+	} {
+		if _, err := mailRW.Exec(stmt); err != nil {
+			t.Fatalf("downgrade %q: %v", stmt, err)
+		}
+	}
+
+	// Confirm the old broad trigger bumps kypost_catalog.stores.stamp on a pure seen update.
+	_, stampBeforeOld, err := dbbackend.StoreStamp(t.Context(), mbPath, Kind)
+	if err != nil {
+		t.Fatalf("StoreStamp before old seen update: %v", err)
+	}
+	if _, err := mailRW.Exec(`UPDATE messages SET seen=1 WHERE id=?`, msgID); err != nil {
+		t.Fatalf("old seen update: %v", err)
+	}
+	_, stampAfterOld, err := dbbackend.StoreStamp(t.Context(), mbPath, Kind)
+	if err != nil {
+		t.Fatalf("StoreStamp after old seen update: %v", err)
+	}
+	if stampAfterOld <= stampBeforeOld {
+		t.Fatalf("expected broad pre-PR trigger to bump stamp on seen update: before=%d after=%d", stampBeforeOld, stampAfterOld)
+	}
+
+	var initCalls atomic.Int64
+	prevInitHook := initializeHook
+	initializeHook = func() { initCalls.Add(1) }
+	t.Cleanup(func() { initializeHook = prevInitHook })
+
+	// First OpenExisting on pre-PR schema must fall through to initialize().
+	s1, err := OpenExisting(dir, owner, limits, source)
+	if err != nil {
+		t.Fatalf("OpenExisting(pre-PR): %v", err)
+	}
+	defer s1.Close()
+	if got := initCalls.Load(); got != 1 {
+		t.Fatalf("OpenExisting(pre-PR) ran initialize %d time(s), want 1", got)
+	}
+
+	// 1. Both hot-path indexes must exist and be valid (indisvalid = true).
+	var validIdx int
+	if err := mailRW.QueryRow(`SELECT count(*) FROM pg_index idx
+	 JOIN pg_class c ON c.oid=idx.indexrelid
+	 JOIN pg_namespace ns ON ns.oid=c.relnamespace
+	 WHERE ns.nspname=current_schema()
+	   AND c.relname IN ('receipts_message_id','changes_message_rev')
+	   AND idx.indisvalid`).Scan(&validIdx); err != nil {
+		t.Fatalf("query pg_index: %v", err)
+	}
+	if validIdx != 2 {
+		t.Fatalf("valid hot-path index count = %d, want 2", validIdx)
+	}
+
+	// 2. mailbox_stamp must have the narrowed UPDATE OF folder, raw, draft, labels definition,
+	// and a pure seen update must no longer bump kypost_catalog.stores.stamp.
+	var trigDef string
+	if err := mailRW.QueryRow(`SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+	 JOIN pg_class c ON c.oid=t.tgrelid
+	 JOIN pg_namespace ns ON ns.oid=c.relnamespace
+	 WHERE ns.nspname=current_schema()
+	   AND c.relname='messages'
+	   AND t.tgname='mailbox_stamp'
+	   AND NOT t.tgisinternal`).Scan(&trigDef); err != nil {
+		t.Fatalf("query pg_trigger: %v", err)
+	}
+	if !mailboxStampNarrowed(trigDef) {
+		t.Fatalf("mailbox_stamp trigger definition = %q, want narrowed UPDATE OF folder, raw, draft, labels", trigDef)
+	}
+
+	_, stampBeforeNew, err := dbbackend.StoreStamp(t.Context(), mbPath, Kind)
+	if err != nil {
+		t.Fatalf("StoreStamp before narrowed seen update: %v", err)
+	}
+	if _, err := mailRW.Exec(`UPDATE messages SET seen=0 WHERE id=?`, msgID); err != nil {
+		t.Fatalf("narrowed seen update: %v", err)
+	}
+	_, stampAfterNew, err := dbbackend.StoreStamp(t.Context(), mbPath, Kind)
+	if err != nil {
+		t.Fatalf("StoreStamp after narrowed seen update: %v", err)
+	}
+	if stampAfterNew != stampBeforeNew {
+		t.Fatalf("narrowed mailbox_stamp bumped stamp on pure seen update: before=%d after=%d", stampBeforeNew, stampAfterNew)
+	}
+
+	// 3. Subsequent OpenExisting must take the 1-query read-only shortcut without initialize().
+	initCalls.Store(0)
+	s2, err := OpenExisting(dir, owner, limits, source)
+	if err != nil {
+		t.Fatalf("second OpenExisting: %v", err)
+	}
+	defer s2.Close()
+	if got := initCalls.Load(); got != 0 {
+		t.Fatalf("second OpenExisting ran initialize %d time(s), want 0", got)
 	}
 }

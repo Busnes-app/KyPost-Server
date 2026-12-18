@@ -194,12 +194,15 @@ func decodeNativeDomainSetCached(body []byte) (NativeDomainSet, error) {
 
 // admitOpenMailboxTablePG executes primary-mailbox admission in PostgreSQL
 // table mode inside a single READ COMMITTED READ ONLY transaction holding
-// pg_advisory_xact_lock_shared(fence:sso-lifecycle). All constant-SQL checks
-// (BEGIN, lock_timeout, shared fence, catalog verification, combined account +
-// volumes + authority read, and pg_class 19-table check) are pipelined in one
-// prepared pgx.Batch, followed by a single simple-protocol round-trip running
-// the per-schema content check and ROLLBACK together (zero per-user prepared
-// statements and zero session-state mutation).
+// pg_advisory_xact_lock_shared(fence:sso-lifecycle) and
+// pg_advisory_xact_lock_shared(fence:sso-subject:<issuer>:<subject>) through
+// snapshot loading AND full authorization validation before ROLLBACK. All
+// constant-SQL checks (BEGIN, lock_timeout, shared fences, catalog
+// verification, combined account + volumes + authority read, and pg_class
+// 19-table check) are pipelined in one prepared pgx.Batch, followed by the
+// per-schema simple-protocol content check, in-transaction validation of the
+// loaded snapshot, and ROLLBACK (zero per-user prepared statements and zero
+// session-state mutation).
 func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot, issuer, userID, mailboxID string) (NativeAssignment, bool, error) {
 	if !dbbackend.Postgres() || s.offline || !s.tableV3.Load() || mailboxID != userID || issuer == "" || !fsutil.SafePathComponent(userID) || state.HasHeldFence(ctx) {
 		return NativeAssignment{}, false, nil
@@ -260,6 +263,7 @@ func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot,
 
 	var (
 		fallback       bool
+		admitted       NativeAssignment
 		catRows        []dbbackend.CatalogRow
 		accountFound   bool
 		accID, accName string
@@ -278,6 +282,7 @@ func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot,
 	)
 
 	pauseHook := admitAfterSnapshotHook
+	validatedHook := admitAfterValidationHook
 	fenceHook := admitFenceHook
 
 	err = dbbackend.WithCleanReadOnlyPGX(ctx, func(ctx context.Context, c *pgx.Conn) (bool, error) {
@@ -409,56 +414,138 @@ func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot,
 			return false, err
 		}
 
-		if pauseHook != nil {
-			pauseHook()
-		}
-
-		// 7. Per-schema user content check + ROLLBACK in ONE simple-protocol
-		// round-trip (zero server-side prepared statements, zero extra ROLLBACK RT).
+		// 7. Per-schema user content check while keeping the transaction and its
+		// shared advisory fences (sso-lifecycle, sso-subject) held until all
+		// authorization validation completes below.
+		txAborted := false
 		if accountFound && prepCheck.StateTables == 10 && prepCheck.MailTables == 9 {
-			if fenceHook != nil {
-				fenceHook(true)
-			}
-			mrr := c.PgConn().Exec(ctx, contentSQL+"; ROLLBACK")
+			mrr := c.PgConn().Exec(ctx, contentSQL)
 			res, rerr := mrr.ReadAll()
 			if rerr != nil {
 				var pgErr *pgconn.PgError
 				if errors.As(rerr, &pgErr) && pgErr.Code == "42P01" {
 					prepRowFound = false
-					// Transaction aborted on 42P01; endTx in defer will ROLLBACK cleanly.
-					return false, nil
+					txAborted = true
+				} else {
+					return false, rerr
 				}
-				return false, rerr
-			}
-			inTx = false
-			if len(res) < 1 {
-				return false, ErrNativeProvisioning
-			}
-			r0 := res[0]
-			if r0.Err != nil {
-				var pgErr *pgconn.PgError
-				if errors.As(r0.Err, &pgErr) && pgErr.Code == "42P01" {
-					prepRowFound = false
-					return true, nil
+			} else {
+				if len(res) < 1 {
+					return false, ErrNativeProvisioning
 				}
-				return false, r0.Err
-			}
-			if len(res) >= 2 && res[1].Err != nil {
-				return false, res[1].Err
-			}
-			if len(r0.Rows) >= 1 {
-				if err := scanPreparedSimpleRow(r0.Rows[0], len(r0.Rows), &prepCheck); err != nil {
-					return false, err
+				r0 := res[0]
+				if r0.Err != nil {
+					var pgErr *pgconn.PgError
+					if errors.As(r0.Err, &pgErr) && pgErr.Code == "42P01" {
+						prepRowFound = false
+						txAborted = true
+					} else {
+						return false, r0.Err
+					}
+				} else if len(r0.Rows) >= 1 {
+					if err := scanPreparedSimpleRow(r0.Rows[0], len(r0.Rows), &prepCheck); err != nil {
+						return false, err
+					}
+					prepRowFound = true
 				}
-				prepRowFound = true
 			}
-			return true, nil
 		}
 
+		// 8. Validate the loaded account, directory, domain, and prepared-mailbox
+		// snapshot INSIDE the fenced transaction before releasing the shared locks.
+		if !accountFound {
+			return false, users.ErrNotFound
+		}
+		u, err := users.DecodeAccountRow(accID, accName, accIssuer, accSub, accRecord)
+		if err != nil {
+			return false, err
+		}
+		if u.SSOSub != expectedSub {
+			// Subject hint did not match live account row: fail closed and retry
+			// through the full fallback path with the live subject.
+			if u.SSOSub != "" {
+				rememberPGUserSubject(absStateRoot, u.ID, u.SSOSub)
+			}
+			fallback = true
+			if err := endTx(); err != nil {
+				return false, err
+			}
+			return !txAborted, nil
+		}
+		if u.NativeMailboxIssuer != issuer || u.NativeMailboxSource == "" || !u.Active || u.SSOLinkRevoked() {
+			return false, ErrNativeProvisioning
+		}
+		if len(authVals) != 24 {
+			return false, ErrNativeProvisioning
+		}
+		stx := &sqliteTx{
+			postgres: true,
+			meta:     authorityRows{},
+			pre:      &subjectRows{issuer: issuer, subject: u.SSOSub},
+		}
+		if authInitVal != "" {
+			stx.meta.add("meta", "initialized", authInitVal)
+		}
+		if authVals[0] != nil {
+			stx.pre.dir = authVals[0:8]
+		}
+		if authVals[8] != nil {
+			stx.pre.account = authVals[8:24]
+		}
+		snap, err := readAdmissionSnapshot(stx, issuer, u, mailboxID)
+		if err != nil {
+			return false, err
+		}
+		if pauseHook != nil {
+			pauseHook()
+		}
+		if restoreHold {
+			return false, ErrNativeRestoreHold
+		}
+		if u.SSOSub == "" {
+			return false, ErrNativeProvisioning
+		}
+		a := snap.acct
+		if !snap.acctOK || a.Owner != (mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: u.SSOSub, Mailbox: u.ID}) || a.Source != u.NativeMailboxSource || a.StateRoot != absStateRoot {
+			return false, ErrNativeProvisioning
+		}
+		if !prepRowFound || !prepOwner.Valid || prepOwner.String != u.ID || len(prepBody) == 0 {
+			return false, mailbox.ErrPreparation
+		}
+		rawPrepDoc, err := prepDoc.OpenTableUserBytes(prepBody, prepWrapped, u.ID, u.OrgID)
+		if err != nil {
+			return false, mailbox.ErrPreparation
+		}
+		source, err := mailbox.ValidatePreparedPGResult(rawPrepDoc, prepCheck, a.Owner, a.Address, a.Limits)
+		if err != nil {
+			return false, err
+		}
+		if source != a.Source {
+			return false, ErrNativeProvisioning
+		}
+		if snap.role == users.RoleAdmin && !a.LegacyMixedUse {
+			return false, ErrNativeAdministrator
+		}
+		domains, err := decodeNativeDomainSetCached(domainsBody)
+		domain := AddressDomain(a.Address)
+		if _, configured := domains.Domains[domain]; err != nil || domains.Issuer != issuer || !configured {
+			return false, ErrNativeProvisioning
+		}
+		address, err := nativePrimary(*snap.dir.Resource, domain, u.OrgID != "")
+		if err != nil || address != a.Address || a.Revision > snap.dir.Revision {
+			return false, ErrNativeProvisioning
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if validatedHook != nil {
+			validatedHook()
+		}
+		admitted = a
 		if err := endTx(); err != nil {
 			return false, err
 		}
-		return true, nil
+		return !txAborted, nil
 	})
 	if fallback {
 		return NativeAssignment{}, false, nil
@@ -466,82 +553,7 @@ func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot,
 	if err != nil {
 		return NativeAssignment{}, true, err
 	}
-	if !accountFound {
-		return NativeAssignment{}, true, users.ErrNotFound
-	}
-	u, err := users.DecodeAccountRow(accID, accName, accIssuer, accSub, accRecord)
-	if err != nil {
-		return NativeAssignment{}, true, err
-	}
-	if u.SSOSub != expectedSub {
-		// Subject hint did not match live account row: fail closed and retry
-		// through the full fallback path with the live subject.
-		if u.SSOSub != "" {
-			rememberPGUserSubject(absStateRoot, u.ID, u.SSOSub)
-		}
-		return NativeAssignment{}, false, nil
-	}
-	if u.NativeMailboxIssuer != issuer || u.NativeMailboxSource == "" || !u.Active || u.SSOLinkRevoked() {
-		return NativeAssignment{}, true, ErrNativeProvisioning
-	}
-	if len(authVals) != 24 {
-		return NativeAssignment{}, true, ErrNativeProvisioning
-	}
-	stx := &sqliteTx{
-		postgres: true,
-		meta:     authorityRows{},
-		pre:      &subjectRows{issuer: issuer, subject: u.SSOSub},
-	}
-	if authInitVal != "" {
-		stx.meta.add("meta", "initialized", authInitVal)
-	}
-	if authVals[0] != nil {
-		stx.pre.dir = authVals[0:8]
-	}
-	if authVals[8] != nil {
-		stx.pre.account = authVals[8:24]
-	}
-	snap, err := readAdmissionSnapshot(stx, issuer, u, mailboxID)
-	if err != nil {
-		return NativeAssignment{}, true, err
-	}
-	if restoreHold {
-		return NativeAssignment{}, true, ErrNativeRestoreHold
-	}
-	if u.SSOSub == "" {
-		return NativeAssignment{}, true, ErrNativeProvisioning
-	}
-	a := snap.acct
-	if !snap.acctOK || a.Owner != (mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: u.SSOSub, Mailbox: u.ID}) || a.Source != u.NativeMailboxSource || a.StateRoot != absStateRoot {
-		return NativeAssignment{}, true, ErrNativeProvisioning
-	}
-	if !prepRowFound || !prepOwner.Valid || prepOwner.String != u.ID || len(prepBody) == 0 {
-		return NativeAssignment{}, true, mailbox.ErrPreparation
-	}
-	rawPrepDoc, err := prepDoc.OpenTableUserBytes(prepBody, prepWrapped, u.ID, u.OrgID)
-	if err != nil {
-		return NativeAssignment{}, true, mailbox.ErrPreparation
-	}
-	source, err := mailbox.ValidatePreparedPGResult(rawPrepDoc, prepCheck, a.Owner, a.Address, a.Limits)
-	if err != nil {
-		return NativeAssignment{}, true, err
-	}
-	if source != a.Source {
-		return NativeAssignment{}, true, ErrNativeProvisioning
-	}
-	if snap.role == users.RoleAdmin && !a.LegacyMixedUse {
-		return NativeAssignment{}, true, ErrNativeAdministrator
-	}
-	domains, err := decodeNativeDomainSetCached(domainsBody)
-	domain := AddressDomain(a.Address)
-	if _, configured := domains.Domains[domain]; err != nil || domains.Issuer != issuer || !configured {
-		return NativeAssignment{}, true, ErrNativeProvisioning
-	}
-	address, err := nativePrimary(*snap.dir.Resource, domain, u.OrgID != "")
-	if err != nil || address != a.Address || a.Revision > snap.dir.Revision {
-		return NativeAssignment{}, true, ErrNativeProvisioning
-	}
-	return a, true, ctx.Err()
+	return admitted, true, nil
 }
 
 func scanPreparedSimpleRow(row [][]byte, rowCount int, dst *mailbox.PreparedPGCheck) error {

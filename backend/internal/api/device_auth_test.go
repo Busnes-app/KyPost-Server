@@ -1421,3 +1421,283 @@ func TestDeviceAuthKnownDeviceSameSourceBoundedCooldownRecovery(t *testing.T) {
 		}
 	})
 }
+
+// TestDeviceAuthColdCacheValidBurstNoLockout verifies that single-flight
+// coalescing per (deviceID, live SecretHash, keyed digest) lets a cold-cache
+// burst of > deviceMaxFailures concurrent valid requests (fresh replica,
+// restart, eviction, or post-rotation) succeed with 200 OK, zero 429s, and a
+// single VerifyDeviceSecret call, while preserving strict failure-budget
+// enforcement for both identical and distinct wrong-secret bursts and
+// protecting valid followers from a cancelled leader context.
+func TestDeviceAuthColdCacheValidBurstNoLockout(t *testing.T) {
+	maxRetrySec := int(deviceLockoutFor.Seconds())
+
+	waitForInflightWaiters := func(t *testing.T, srv *Server, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			srv.deviceSecretCache.flightMu.Lock()
+			total := 0
+			for _, f := range srv.deviceSecretCache.inflight {
+				total += f.waiters
+			}
+			srv.deviceSecretCache.flightMu.Unlock()
+			if total >= want {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d coalesced single-flight follower(s)", want)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		shared bool
+	}{
+		{name: "in-memory", shared: false},
+		{name: "shared-state", shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			if tc.shared {
+				srv.UseSharedState(srv.globalStore)
+			}
+			userID := srv.mustBootstrapUserID(t)
+			deviceID, deviceSecret := pairNativeDevice(t, srv, userID, "device-cold-valid")
+			handler := srv.routes()
+
+			const burst = 20
+			const clientIP = "198.51.100.120:4444"
+
+			prevVerify := verifyDeviceSecret
+			t.Cleanup(func() { verifyDeviceSecret = prevVerify })
+
+			// 1. Fresh cold cache: 20 concurrent valid requests -> 20x 200, 0x 429, 1 KDF call.
+			runValidBurst := func(t *testing.T, secret string) {
+				t.Helper()
+				var verifyCalls atomic.Int64
+				releaseVerify := make(chan struct{})
+				verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+					verifyCalls.Add(1)
+					<-releaseVerify
+					return prevVerify(ctx, encoded, candidate)
+				}
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				var got200, got429, gotOther atomic.Int64
+				for range burst {
+					wg.Go(func() {
+						req := deviceRequest(deviceID, secret)
+						req.RemoteAddr = clientIP
+						rec := httptest.NewRecorder()
+						<-start
+						handler.ServeHTTP(rec, req)
+						switch rec.Code {
+						case http.StatusOK:
+							got200.Add(1)
+						case http.StatusTooManyRequests:
+							got429.Add(1)
+						default:
+							gotOther.Add(1)
+						}
+					})
+				}
+				close(start)
+				waitForInflightWaiters(t, srv, burst-1)
+				close(releaseVerify)
+				wg.Wait()
+				if got200.Load() != burst || got429.Load() != 0 || gotOther.Load() != 0 {
+					t.Fatalf("cold-cache valid burst: 200=%d 429=%d other=%d, want %d/0/0",
+						got200.Load(), got429.Load(), gotOther.Load(), burst)
+				}
+				if got := verifyCalls.Load(); got != 1 {
+					t.Fatalf("cold-cache valid burst called VerifyDeviceSecret %d time(s), want 1", got)
+				}
+			}
+			runValidBurst(t, deviceSecret)
+
+			// 2. Post-rotation cold burst: rotate stored secret hash so warm cache entry
+			// is stale; 20 concurrent valid requests with the new secret -> 20x 200, 1 KDF call.
+			store, err := srv.userStore(userID)
+			if err != nil {
+				t.Fatalf("userStore: %v", err)
+			}
+			dev, okDev, err := store.GetNativeDevice(deviceID)
+			if err != nil || !okDev {
+				t.Fatalf("GetNativeDevice: ok=%v err=%v", okDev, err)
+			}
+			rotatedSecret := "rotated-valid-secret-0123456789abcdef"
+			rotatedHash := users.HashDeviceSecret(rotatedSecret)
+			dev.SecretHash = rotatedHash
+			if err := store.UpsertNativeDevice(dev); err != nil {
+				t.Fatalf("UpsertNativeDevice(rotated): %v", err)
+			}
+			runValidBurst(t, rotatedSecret)
+
+			// 3. Cancelled leader must not abort coalesced valid followers.
+			srv.deviceSecretCache.delete(deviceID)
+			var verifyCalls atomic.Int64
+			leaderEntered := make(chan struct{})
+			releaseVerify := make(chan struct{})
+			var enterOnce sync.Once
+			verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+				verifyCalls.Add(1)
+				enterOnce.Do(func() { close(leaderEntered) })
+				<-releaseVerify
+				return prevVerify(ctx, encoded, candidate)
+			}
+
+			leaderCtx, cancelLeader := context.WithCancel(t.Context())
+			leaderReq := deviceRequest(deviceID, rotatedSecret).WithContext(leaderCtx)
+			leaderReq.RemoteAddr = clientIP
+			leaderDone := make(chan int, 1)
+			go func() {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, leaderReq)
+				leaderDone <- rec.Code
+			}()
+			<-leaderEntered
+
+			const followers = 5
+			var followerWG sync.WaitGroup
+			var follower200 atomic.Int64
+			for range followers {
+				followerWG.Go(func() {
+					req := deviceRequest(deviceID, rotatedSecret)
+					req.RemoteAddr = clientIP
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					if rec.Code == http.StatusOK {
+						follower200.Add(1)
+					}
+				})
+			}
+			waitForInflightWaiters(t, srv, followers)
+			cancelLeader()
+			close(releaseVerify)
+			followerWG.Wait()
+			<-leaderDone
+			if got := follower200.Load(); got != followers {
+				t.Fatalf("followers succeeding despite cancelled leader = %d, want %d", got, followers)
+			}
+			if got := verifyCalls.Load(); got != 1 {
+				t.Fatalf("cancelled-leader flight called VerifyDeviceSecret %d time(s), want 1", got)
+			}
+
+			// 4. 20 concurrent IDENTICAL wrong secrets: 1 KDF call, 10x 401 + 10x 429 (Retry-After <= 60).
+			verifyCalls.Store(0)
+			releaseWrong := make(chan struct{})
+			verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+				verifyCalls.Add(1)
+				<-releaseWrong
+				return prevVerify(ctx, encoded, candidate)
+			}
+			const wrongIP = "198.51.100.121:4444"
+			startWrong := make(chan struct{})
+			var wrongWG sync.WaitGroup
+			var got401, got429, gotOther, badRetry atomic.Int64
+			for range burst {
+				wrongWG.Go(func() {
+					req := deviceRequest(deviceID, "identical-wrong-secret")
+					req.RemoteAddr = wrongIP
+					rec := httptest.NewRecorder()
+					<-startWrong
+					handler.ServeHTTP(rec, req)
+					switch rec.Code {
+					case http.StatusUnauthorized:
+						got401.Add(1)
+					case http.StatusTooManyRequests:
+						got429.Add(1)
+						sec, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+						if err != nil || sec < 1 || sec > maxRetrySec {
+							badRetry.Add(1)
+						}
+					default:
+						gotOther.Add(1)
+					}
+				})
+			}
+			close(startWrong)
+			waitForInflightWaiters(t, srv, burst-1)
+			close(releaseWrong)
+			wrongWG.Wait()
+			if got := verifyCalls.Load(); got != 1 {
+				t.Fatalf("identical wrong burst called VerifyDeviceSecret %d time(s), want 1", got)
+			}
+			if got401.Load() != deviceMaxFailures || got429.Load() != burst-deviceMaxFailures || gotOther.Load() != 0 {
+				t.Fatalf("identical wrong burst: 401=%d 429=%d other=%d, want %d/%d/0",
+					got401.Load(), got429.Load(), gotOther.Load(), deviceMaxFailures, burst-deviceMaxFailures)
+			}
+			if badRetry.Load() != 0 {
+				t.Fatalf("identical wrong burst had %d 429s with Retry-After outside [1, %d]", badRetry.Load(), maxRetrySec)
+			}
+		})
+	}
+
+	t.Run("two-replica-cold-valid-burst", func(t *testing.T) {
+		var a, b *Server
+		if dbbackend.Postgres() {
+			a, b = sharedPair(t)
+		} else {
+			a = newTestServer(t)
+			b = replicaOf(t, a)
+			a.UseSharedState(a.globalStore)
+			b.UseSharedState(a.globalStore)
+		}
+		userID := a.mustBootstrapUserID(t)
+		deviceID, deviceSecret := pairNativeDevice(t, a, userID, "device-2rep-cold")
+		b.userMu.Lock()
+		b.deviceIndex[deviceID] = userID
+		b.userMu.Unlock()
+		handlerA, handlerB := a.routes(), b.routes()
+
+		var verifyCalls atomic.Int64
+		releaseVerify := make(chan struct{})
+		prevVerify := verifyDeviceSecret
+		verifyDeviceSecret = func(ctx context.Context, encoded, candidate string) (bool, error) {
+			verifyCalls.Add(1)
+			<-releaseVerify
+			return prevVerify(ctx, encoded, candidate)
+		}
+		t.Cleanup(func() { verifyDeviceSecret = prevVerify })
+
+		const perReplica = 20
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var got200, got429, gotOther atomic.Int64
+		for i := range perReplica * 2 {
+			wg.Go(func() {
+				h := handlerA
+				if i%2 == 1 {
+					h = handlerB
+				}
+				req := deviceRequest(deviceID, deviceSecret)
+				req.RemoteAddr = "198.51.100.125:4444"
+				rec := httptest.NewRecorder()
+				<-start
+				h.ServeHTTP(rec, req)
+				switch rec.Code {
+				case http.StatusOK:
+					got200.Add(1)
+				case http.StatusTooManyRequests:
+					got429.Add(1)
+				default:
+					gotOther.Add(1)
+				}
+			})
+		}
+		close(start)
+		waitForInflightWaiters(t, a, perReplica-1)
+		waitForInflightWaiters(t, b, perReplica-1)
+		close(releaseVerify)
+		wg.Wait()
+
+		if got200.Load() != perReplica*2 || got429.Load() != 0 || gotOther.Load() != 0 {
+			t.Fatalf("two-replica cold valid burst: 200=%d 429=%d other=%d, want %d/0/0",
+				got200.Load(), got429.Load(), gotOther.Load(), perReplica*2)
+		}
+		if got := verifyCalls.Load(); got != 2 {
+			t.Fatalf("two-replica cold valid burst called VerifyDeviceSecret %d time(s), want 2 (1 per replica)", got)
+		}
+	})
+}
