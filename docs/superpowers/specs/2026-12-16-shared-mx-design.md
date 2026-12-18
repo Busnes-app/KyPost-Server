@@ -621,8 +621,10 @@ Log rules:
      - `closed`: no accept rules.
      - `qualify <source set>`: accept rules limited to the named load sources, with an expiry.
        **Expiry returns to `closed`.** `qualify` is only ever entered from `closed` (from
-       `open` it would refuse real senders, and `open` already admits any test source), so the
-       inventory refuses a `qualify` line on a host whose current state is `open`. If a later
+       `open` it would refuse real senders, and `open` already admits any test source). The inventory file can't know a host's live state, so the
+       **host** enforces this at apply time: `ky-mesh-host` refuses to load a `qualify` ruleset, plain
+       or trial, while its live ruleset is `open` (ky-cells #34, docs/MESH.md). An inventory edit from
+       `smtp open` to `smtp qualify` therefore fails on the host, and the `open` rules stay. If a later
        change ever allows `qualify` from `open`, its expiry must put the `open` rules back in the
        same atomic ruleset change that removes the window, with no moment where neither applies.
      - `open`: accept rules for any source.
@@ -1164,7 +1166,7 @@ firewall admits 9100 from that address only.
 | Relay isolation | Live, step 8 | Before go | From the MX only 2600 answers; from the relay unit, pg-router, API pods, KyIdentity and the internet are unreachable; the live allow list equals the ClusterIP plus ready endpoints; receiving pods on both nodes and after endpoint replacement are reachable |
 | out1 held rehearsal and open | Migration O3, O6 | Before send opens | Held copy signed and unchanged; at open, aligned `dkim=pass` and the expected source IP at an outside receiver |
 | Signer and receipts | Live, step 7 | Before go | Both replicas start; receipts verify |
-| Open state survives a re-check | Staging (ky-cells tests and a staging MX) | Before go | Sequence `open` → 10a-style public re-check → any `qualify` expiry timer firing: an unrelated SMTP sender connects and gets a greeting the whole time; a `qualify` line on an `open` host is refused; a `qualify` window entered from `closed` expires back to `closed` |
+| Open state survives a re-check | Staging (ky-cells tests and a staging MX) | Before go | Sequence `open` → 10a-style public re-check → any `qualify` expiry timer firing: an unrelated SMTP sender connects and gets a greeting the whole time; applying a `qualify` ruleset on a host whose live ruleset is `open` is refused by the host; a `qualify` window entered from `closed` expires back to `closed` |
 | Closed-port regression | Fleet monitor | Always, until go | 25 closed on IPv4 and IPv6 |
 | Qualification load (both configurations) | Step 9 | Before go | Sizing pass criteria |
 | Peer IP preservation, private path | Step 10 | Before go | Rspamd and the probe budget see the sender's private IPv4 address (Hetzner private networks are IPv4 only) |
