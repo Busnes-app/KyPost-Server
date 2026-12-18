@@ -147,8 +147,8 @@ Three facts drive the design:
       call refuses rows homed in other cells, and so cannot touch them.
     - It also marks every local `HostedPublish*` opt-in `needs_reconfirm`. Renewal and reconcile
       skip such opt-ins.
-    - A user publishes again only through a fresh step-up opt-in, which writes at the next revision
-      above KyIdentity's stored one, tombstones included.
+    - A user publishes again only through a fresh step-up opt-in. It learns KyIdentity's floor
+      through the stale-write answer ("Write API") and writes once above it.
     - Until the delete-all succeeds, the writer stays off, so nothing is renewed and every row
       expires within the 48-hour lease even if KyIdentity stays unreachable.
     - The cost: after a restore, every opted-in user is asked to confirm again. (Question 13.)
@@ -312,6 +312,16 @@ One table, `key_directory`:
     raises a staff alert.
   - Revision ordering applies only among the owning cell's writes, so no other cell can raise a
     revision floor.
+  - **Stale writes return the floor.** A write, delete or renewal at or below the stored revision
+    (row or tombstone) is refused with `409 {"stored_revision": n}`. The answer goes only to the
+    owning cell's credential, so it reveals nothing to anyone else. `DELETE ...?all=1` answers
+    `{"max_revision": n}` over the rows and tombstones it covers, and the cell raises its local
+    counters to at least that.
+  - **Only a fresh user action may retry above the floor.** A write caused by an action the user
+    just took with a step-up (an opt-in, or a key change while opted in) sets its revision to
+    `n + 1` and retries once. A queued retry, a renewal or a reconcile never does. On a 409 it drops
+    the write and adopts KyIdentity's state locally, which for a tombstone clears the opt-in. So a
+    stale opt-in can never climb over a newer opt-out.
   - Staff can revoke a credential. Revoking it holds that cell's rows: they stay served until
     their leases expire, and no new writes are accepted.
   - The routes stay 404 until per-cell credentials exist, so the feature flag cannot be turned on
@@ -549,7 +559,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   - a lease expires 48 hours after its last renewal. A renewal at the stored revision extends it without changing content, and a renewal at any other revision is refused;
   - deletion, erase, org deletion, domain lapse and suspension each remove the row.
 - **No inherited consent (PR 2, 3):** seed accounts with legacy `PublishWKD: true` (absent and explicit), then turn both flags on. No directory row is written, and WKD answers the miss. `PUT /api/pgp/discovery/settings` with the new fields in its body changes nothing. Only a step-up opt-in creates the row. Mutation: read `PublishWKD` in the hosted writer, and the test fails.
-- **Cell binding (PR 1):** in a two-cell test, a write, renewal, delete or lookup from cell A naming an address or `sub` whose org is homed in cell B is refused before any directory read or budget charge. A high-revision write from A changes nothing, and lookups and the public feed stay the same. Cell B's next write still succeeds. The shared `kypost` credential cannot write. A restored cell B resumes from the stored revision. Mutation: drop the `home_region` check, and the test fails.
+- **Cell binding (PR 1):** in a two-cell test, a write, renewal, delete or lookup from cell A naming an address or `sub` whose org is homed in cell B is refused before any directory read or budget charge. A high-revision write from A changes nothing, and lookups and the public feed stay the same. Cell B's next write still succeeds. The shared `kypost` credential cannot write. After a restore, cell B's fresh step-up opt-in gets the 409 floor and succeeds on its one retry, while a queued pre-restore opt-in retry that gets a 409 is dropped and clears the local opt-in. Mutation: drop the `home_region` check, and the test fails.
 - **Ownership (PR 1, 2):** a send-as alias that is not DKIM-proven, an IMAP username, a second
   claimant, a certificate without the UID, and a custom domain not `verified` for the org are each
   refused.
