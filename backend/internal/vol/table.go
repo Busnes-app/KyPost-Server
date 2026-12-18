@@ -1,6 +1,7 @@
 package vol
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -10,10 +11,16 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
+
+type cachedDataKey struct {
+	wrapped []byte
+	key     []byte
+}
 
 // Table keeps one root's documents in volumes.db's documents table, PostgreSQL only. Every
 // write takes a fresh revision from the table's one identity sequence, so no two versions of
@@ -26,6 +33,8 @@ type Table struct {
 	master   []byte
 	ownerFor func(context.Context, string, []byte) (string, error)
 	orgFor   func(context.Context, string) (string, error)
+	keyMu    sync.RWMutex
+	keyCache map[string]cachedDataKey
 }
 
 // TableOptions supplies trusted ownership adapters and the provisioned documents.key.
@@ -87,6 +96,38 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if err := CheckPath(path); err != nil {
 		return nil, 0, err
 	}
+	expected, ownerErr := owner(path)
+	if ownerErr == nil && expected != "" {
+		if org, orgErr := t.orgFor(ctx, expected); orgErr == nil {
+			var body, wrapped []byte
+			var rev int64
+			var own sql.NullString
+			err := t.db.QueryRowContext(ctx,
+				`SELECT d.body, d.revision, d.owner, k.wrapped FROM documents d LEFT JOIN doc_keys k ON k.org_id = ? WHERE d.root = ? AND d.path = ?`,
+				org, t.root, path).Scan(&body, &rev, &own, &wrapped)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, 0, fs.ErrNotExist
+			}
+			if err != nil {
+				return nil, 0, err
+			}
+			if !own.Valid || own.String != expected {
+				return nil, 0, errOwner
+			}
+			if len(wrapped) == 0 {
+				return nil, 0, errSealed
+			}
+			key, err := t.unwrapDataKey(org, wrapped)
+			if err != nil {
+				return nil, 0, err
+			}
+			body, err = openDocument(body, key, t.binding(path, own.String, org))
+			if err != nil {
+				return nil, 0, err
+			}
+			return body, rev, nil
+		}
+	}
 	var body []byte
 	var rev int64
 	var own sql.NullString
@@ -98,7 +139,6 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 		return nil, 0, err
 	}
 	// A user path cannot be downgraded into an unsealed platform document by changing metadata.
-	expected, ownerErr := owner(path)
 	if ownerErr == nil && expected != own.String || errors.Is(ownerErr, errNoOwner) && !own.Valid {
 		return nil, 0, errOwner
 	}
@@ -117,6 +157,24 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 		}
 	}
 	return body, rev, nil
+}
+
+func (t *Table) openUserBytes(path string, body, wrapped []byte, own, org string) ([]byte, error) {
+	if err := CheckPath(path); err != nil {
+		return nil, err
+	}
+	expected, ownerErr := owner(path)
+	if ownerErr != nil || expected == "" || own != expected {
+		return nil, errOwner
+	}
+	if len(wrapped) == 0 {
+		return nil, errSealed
+	}
+	key, err := t.unwrapDataKey(org, wrapped)
+	if err != nil {
+		return nil, err
+	}
+	return openDocument(body, key, t.binding(path, own, org))
 }
 
 var errOwner = errors.New("vol: document ownership mismatch")
@@ -142,9 +200,15 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 	if (strings.HasPrefix(path, "mailboxes/") || strings.HasPrefix(path, "pickup/")) && own == "" {
 		return 0, errOwner
 	}
-	// kypg BeginTx takes the schema writer lock before the first query. This
-	// serializes directory usage + insertion even when the org key already exists.
-	tx, err := t.db.BeginTx(ctx, nil)
+	// Scope derived-document writes per owner so unrelated users never block
+	// one another on kypost_volumes while same-owner writes, photo directory
+	// limits, and reference publication still serialize. Platform documents
+	// (own == "") and purge retain the global exclusive schema writer.
+	txCtx := ctx
+	if !t.snapshot && own != "" {
+		txCtx = pgdialect.ScopedWrite(ctx, pgdialect.VolOwner.Key(own))
+	}
+	tx, err := t.db.BeginTx(txCtx, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -297,10 +361,32 @@ func (t *Table) dataKey(ctx context.Context, db keyReader, org string, create bo
 	if err != nil {
 		return nil, errSealed
 	}
+	return t.unwrapDataKey(org, wrapped)
+}
+
+// unwrapDataKey caches the AES-GCM unwrap of wrapped keyed by org and exact
+// ciphertext bytes so reads/writes avoid repeated unwrap work while any SQL
+// update or deletion of doc_keys takes effect immediately.
+func (t *Table) unwrapDataKey(org string, wrapped []byte) ([]byte, error) {
+	t.keyMu.RLock()
+	if cached, ok := t.keyCache[org]; ok && bytes.Equal(cached.wrapped, wrapped) {
+		key := cached.key
+		t.keyMu.RUnlock()
+		return key, nil
+	}
+	t.keyMu.RUnlock()
+
+	aad, _ := json.Marshal([]string{"kypost:document-key:1", org})
 	key, err := openDocument(wrapped, t.master, aad)
 	if err != nil || len(key) != 32 {
 		return nil, errSealed
 	}
+	t.keyMu.Lock()
+	if t.keyCache == nil {
+		t.keyCache = map[string]cachedDataKey{}
+	}
+	t.keyCache[org] = cachedDataKey{wrapped: bytes.Clone(wrapped), key: key}
+	t.keyMu.Unlock()
 	return key, nil
 }
 
@@ -331,7 +417,13 @@ func (t *Table) Remove(ctx context.Context, path string, rev int64) error {
 	if rev <= 0 {
 		return ErrStale
 	}
-	res, err := t.db.ExecContext(ctx, `DELETE FROM documents WHERE root = ? AND path = ? AND revision = ?`, t.root, path, rev)
+	execCtx := ctx
+	if !t.snapshot {
+		if own, err := owner(path); err == nil && own != "" {
+			execCtx = pgdialect.ScopedWrite(ctx, pgdialect.VolOwner.Key(own))
+		}
+	}
+	res, err := t.db.ExecContext(execCtx, `DELETE FROM documents WHERE root = ? AND path = ? AND revision = ?`, t.root, path, rev)
 	if err != nil {
 		return err
 	}

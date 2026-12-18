@@ -1296,6 +1296,7 @@ func csrfCheckOK(r *http.Request, ac AuthContext) bool {
 // and other web-UI-only writes intentionally stay on withAuth only.
 func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(withRequestAdmissionCache(r.Context()))
 		ac, err := s.resolveMailAuthContext(r)
 		if err != nil {
 			if errors.Is(err, errSharedUnavailable) {
@@ -1311,7 +1312,7 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 					writeKDFBusy(w)
 					return
 				}
-				w.Header().Set("Retry-After", strconv.Itoa(int(lockErr.retryAfter.Seconds())+1))
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfterHeaderSeconds(lockErr.retryAfter)))
 				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many failed attempts, try again later"})
 				return
 			}

@@ -117,6 +117,37 @@ func (s *Store) openSubject(ctx context.Context, subject string) string {
 	return string(b)
 }
 
+// openSubjects opens every sealed subject in messages using a single org-key
+// lookup for the whole page, after any database cursor has closed.
+func (s *Store) openSubjects(ctx context.Context, messages []Message) {
+	if s.objects == nil {
+		return
+	}
+	var opener func([]byte) ([]byte, error)
+	initialized := false
+	for i := range messages {
+		rest, ok := strings.CutPrefix(messages[i].Subject, sealedSubject)
+		if !ok {
+			continue
+		}
+		if !initialized {
+			initialized = true
+			var err error
+			opener, err = s.objects.FieldOpener(ctx, s.subjectPath())
+			if err != nil {
+				return
+			}
+		}
+		b, err := base64.RawStdEncoding.DecodeString(rest)
+		if err == nil {
+			b, err = opener(b)
+		}
+		if err == nil {
+			messages[i].Subject = string(b)
+		}
+	}
+}
+
 // name records message id's object in tx.
 func (p *pendingBody) name(ctx context.Context, tx *sql.Tx, id int64) error {
 	if p == nil {
@@ -217,8 +248,21 @@ func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
 		return 0, err
 	}
 	cutoff := now - int64(BodyRetention/time.Second)
+	live, tombstones, orphans, err := s.loadSweepSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
 	for _, key := range keys {
 		object := strings.TrimPrefix(key, s.bodyPrefix)
+		if _, isLive := live[object]; isLive {
+			if _, hasOrphan := orphans[object]; !hasOrphan {
+				continue
+			}
+		} else if at, isTomb := tombstones[object]; isTomb && at > cutoff {
+			continue
+		} else if seenAt, isOrphan := orphans[object]; isOrphan && seenAt > cutoff {
+			continue
+		}
 		drop, err := s.judge(ctx, object, now, cutoff)
 		if err != nil {
 			return deleted, err
@@ -238,6 +282,71 @@ func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
 		deleted++
 	}
 	return deleted, nil
+}
+
+// loadSweepSnapshot loads the live bodies, tombstones and orphans read-only so
+// SweepBodies only opens write transactions for due deletions, newly sighted
+// orphans or restored rows that still carry an orphan marker.
+func (s *Store) loadSweepSnapshot(ctx context.Context) (live map[string]struct{}, tombstones, orphans map[string]int64, err error) {
+	live = map[string]struct{}{}
+	tombstones = map[string]int64{}
+	orphans = map[string]int64{}
+	rows, err := s.db.QueryContext(ctx, "SELECT object FROM bodies")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var obj string
+		if err := rows.Scan(&obj); err != nil {
+			_ = rows.Close()
+			return nil, nil, nil, err
+		}
+		live[obj] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, nil, err
+	}
+	_ = rows.Close()
+
+	rows, err = s.db.QueryContext(ctx, "SELECT object, at FROM body_tombstones")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var obj string
+		var at int64
+		if err := rows.Scan(&obj, &at); err != nil {
+			_ = rows.Close()
+			return nil, nil, nil, err
+		}
+		tombstones[obj] = at
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, nil, err
+	}
+	_ = rows.Close()
+
+	rows, err = s.db.QueryContext(ctx, "SELECT object, seen_at FROM body_orphans")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var obj string
+		var at int64
+		if err := rows.Scan(&obj, &at); err != nil {
+			_ = rows.Close()
+			return nil, nil, nil, err
+		}
+		orphans[obj] = at
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, nil, err
+	}
+	_ = rows.Close()
+	return live, tombstones, orphans, nil
 }
 
 // judge reports whether object may be deleted, recording a first unnamed sighting.

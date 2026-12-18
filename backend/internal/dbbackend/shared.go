@@ -12,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -165,6 +166,28 @@ func TakeKeyHoldSlot(ctx context.Context, org string) (func(), error) {
 		return nil, fmt.Errorf("%w: incoming key hold", ErrPoolWait)
 	}
 	return free, nil
+}
+
+// WithCleanReadOnlyPGX runs fn on a raw *pgx.Conn borrowed from the process's
+// shared pool under its txSlots budget. See pgdialect.WithCleanReadOnlyPGX.
+func WithCleanReadOnlyPGX(ctx context.Context, fn func(context.Context, *pgx.Conn) (clean bool, err error)) error {
+	if !Postgres() {
+		return fmt.Errorf("dbbackend: not configured for PostgreSQL")
+	}
+	s := current()
+	if s.err != nil {
+		return s.err
+	}
+	if _, err := root(ctx); err != nil {
+		return err
+	}
+	mu.Lock()
+	p, err := sharedLocked(s.url)
+	mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return pgdialect.WithCleanReadOnlyPGX(ctx, p, fn)
 }
 
 // Per-org fairness (pgdialect.Slots): WithOrg marks a request's org for every pool budget

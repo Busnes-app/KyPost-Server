@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -849,6 +850,109 @@ func HasPendingOutbound(ctx context.Context, dir string) (bool, error) {
 		}
 	}
 	return pending, err
+}
+
+// outboundProbeBatchSize bounds the PostgreSQL schemas inspected in one
+// HasPendingOutboundMany read-only transaction. Each schema locks outbox,
+// outbox_deliveries, outbox_feedback and their primary keys (6 locks), keeping
+// every transaction below PostgreSQL's default max_locks_per_transaction (64).
+const outboundProbeBatchSize = 8
+
+// HasPendingOutboundMany is HasPendingOutbound batched across many PostgreSQL
+// mailbox directories. It returns a map of dir -> pending for every verified
+// mailbox schema it could inspect; omitted directories (SQLite, missing,
+// pending, purged or failed batches) must fall back to HasPendingOutbound or
+// normal discovery. Like HasPendingOutbound, it is a read-only scheduling hint.
+func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]bool, error) {
+	if !dbbackend.Postgres() || len(dirs) == 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(dirs))
+	byPath := make(map[string]string, len(dirs))
+	for _, d := range dirs {
+		p := filepath.Join(d, "mailbox.db")
+		if _, dup := byPath[p]; dup {
+			continue
+		}
+		paths = append(paths, p)
+		byPath[p] = d
+	}
+	nowUnix := time.Now().Unix()
+	out := make(map[string]bool, len(paths))
+	var firstErr error
+	for len(paths) > 0 {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		batchPaths := paths[:min(len(paths), outboundProbeBatchSize)]
+		paths = paths[len(batchPaths):]
+		err := dbbackend.ReadOnlySchemas(ctx, batchPaths, Kind, func(tx *sql.Tx, schemas map[string]string) error {
+			type entry struct {
+				dir    string
+				schema string
+				table  bool
+			}
+			entries := make([]entry, 0, len(schemas))
+			for _, p := range batchPaths {
+				if s, ok := schemas[p]; ok {
+					d := byPath[p]
+					entries = append(entries, entry{
+						dir:    d,
+						schema: s,
+						table:  vol.OpenDocument(filepath.Join(d, preparationFile)).IsTable(),
+					})
+				}
+			}
+			if len(entries) == 0 {
+				return nil
+			}
+			var b strings.Builder
+			for i, e := range entries {
+				if i > 0 {
+					b.WriteString(" UNION ALL ")
+				}
+				q := dbbackend.QuoteIdent(e.schema)
+				nowExpr := strconv.FormatInt(nowUnix, 10)
+				if e.table {
+					nowExpr = "floor(extract(epoch from statement_timestamp()))::bigint"
+				}
+				b.WriteString("SELECT ")
+				b.WriteString(strconv.Itoa(i))
+				b.WriteString(", EXISTS (SELECT 1 FROM ")
+				b.WriteString(q)
+				b.WriteString(".outbox o JOIN ")
+				b.WriteString(q)
+				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE (d.state IN ('queued','retryable') AND d.next_attempt<=")
+				b.WriteString(nowExpr)
+				b.WriteString(") OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
+				b.WriteString(q)
+				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence))))")
+			}
+			rows, err := tx.QueryContext(ctx, b.String())
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var idx int
+				var pending bool
+				if err := rows.Scan(&idx, &pending); err != nil {
+					return err
+				}
+				if idx >= 0 && idx < len(entries) {
+					out[entries[idx].dir] = pending
+				}
+			}
+			return rows.Err()
+		})
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return out, firstErr
 }
 
 const pendingOutboundSelect = `SELECT DISTINCT o.id,o.created_at FROM outbox o JOIN outbox_deliveries d ON d.job=o.id

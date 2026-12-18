@@ -2,7 +2,9 @@ package vol
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -94,15 +96,24 @@ func mounted(path string, use func(*mount) bool) (*mount, string) {
 // Fence names; a per-ID kind's name is its prefix plus the org, user or mailbox ID.
 // state.HoldFences takes the kinds in its fixed order.
 const (
-	FenceOrg             = "fence:org:"
-	FenceSettings        = "fence:settings:"
-	FenceNativeDomains   = "fence:native-domains"
-	FenceSSOLifecycle    = "fence:sso-lifecycle"
-	FenceMailbox         = "fence:mailbox:"
-	FenceQuota           = "fence:quota:"
-	FenceSSO             = "fence:sso"
-	FenceBackupOperation = "fence:backup-operation"
+	FenceOrg              = "fence:org:"
+	FenceSettings         = "fence:settings:"
+	FenceNativeDomains    = "fence:native-domains"
+	FenceSSOLifecycle     = "fence:sso-lifecycle"
+	FenceSSODirectoryRead = "fence:sso-directory-read"
+	FenceSSOSubject       = "fence:sso-subject:"
+	FenceMailbox          = "fence:mailbox:"
+	FenceQuota            = "fence:quota:"
+	FenceSSO              = "fence:sso"
+	FenceBackupOperation  = "fence:backup-operation"
 )
+
+// FenceSSOSubjectName returns the opaque per-subject lifecycle fence name for
+// (issuer, subject), hashing both so no identifier or delimiter reaches locks.
+func FenceSSOSubjectName(issuer, subject string) string {
+	sum := sha256.Sum256([]byte(issuer + "\x00" + subject))
+	return FenceSSOSubject + hex.EncodeToString(sum[:])
+}
 
 // FenceFunc holds the named fence (state.HoldFences), returning the context the fenced
 // work must use: it is cancelled if the fence is lost.
@@ -156,6 +167,17 @@ func (d *Document) ReadContext(ctx context.Context) ([]byte, error) {
 		d.revision = rev
 	}
 	return body, err
+}
+
+// OpenTableUserBytes authenticates and decrypts raw user-owned document bytes
+// read directly from the table backing d, reusing the table's key unwrap cache
+// and exact AAD binding.
+func (d *Document) OpenTableUserBytes(body, wrapped []byte, own, org string) ([]byte, error) {
+	tbl, ok := d.volume.(*Table)
+	if !ok {
+		return nil, errSealed
+	}
+	return tbl.openUserBytes(d.path, body, wrapped, own, org)
 }
 
 func (d *Document) Write(body []byte) error {
@@ -275,6 +297,9 @@ func (d *Document) Update(operation func() error) error {
 }
 
 func (d *Document) IsTable() bool { return d.file == "" }
+
+// Revision returns the document's last observed or committed table revision.
+func (d *Document) Revision() int64 { return d.revision }
 
 // ObserveModified records the same incarnation whose timestamp was observed,
 // so RemoveIfUnchanged cannot delete a later upload. File callers must hold

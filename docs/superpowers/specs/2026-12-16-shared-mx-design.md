@@ -222,14 +222,15 @@ project. A rebuild runs the same rows (Ops, "Backups").
 | Piece | Built by | Installed in | Check |
 |---|---|---|---|
 | Loopback Unbound resolver; systemd-resolved forwarding only to it | ky-cells #34, `bootstrap.sh mx` | Step 6, before `mesh add` | Step 6: a name resolves through `127.0.0.1`, and DNS from any other user is dropped. Step 8: `kypost-server receiving dnsbl-check` passes, which needs real answers for the RFC 5782 test entries on both lists. A missing or broken resolver makes every lookup "not listed" without refusing mail, so the start check is the only proof it works |
-| Egress refresh timer (fills the mirror and GHCR nftables sets through Unbound, every 5 min, atomic, keeps the old sets on failure) | ky-cells #34, `ky-mesh-host egress-refresh` | Step 6, with `mesh add` | Step 6: the timer is active and both sets are non-empty; `docker pull` of the pinned image by digest succeeds; any other HTTPS destination times out |
+| HTTPS egress through a local tinyproxy (loopback; exact `egress` hostnames from the inventory, anchored allowlist with default deny; CONNECT to 443 only; IP literals refused). apt and Docker use it. NTP only from chrony, only to the inventory's `ntp` addresses (Hetzner's three servers) | ky-cells #34, `bootstrap.sh mx` and the rendered `output` chain | Step 6, with `mesh add` | Step 6: `docker pull` of the pinned image by digest succeeds through the proxy; a CONNECT to any other hostname, to a port other than 443 or to an IP literal is refused; HTTP(S) from any user but tinyproxy is dropped; chrony is synchronised to a listed server |
 | journald 30-day cap and size cap; `kernel.core_pattern=\|/bin/false`; `systemd-coredump` masked | ky-cells #34, `bootstrap.sh mx` | Step 6 | Step 6, after the reboot check: the settings are in force |
-| No swap | **Gap**: not in #34. A small `bootstrap.sh mx` addition (turn swap off, refuse a host that has a swap entry) | Step 6 | Step 6, after the reboot check: `swapon --show` is empty |
-| Floating IPv4 and the second IPv6 on MX 1's interface, for `fb1` (persistent, from the inventory's `feedback` line) | **Gap**: #34 renders the `fb4`/`fb6` firewall sets but doesn't configure the addresses | Step 6 if the owner's resources (step 2a) exist, otherwise before step 8 | Step 8: both addresses on MX 1's interface after a reboot, in `fb4`/`fb6`, and STARTTLS on each serves the MX 1 certificate |
+| No swap | ky-cells #40, `bootstrap.sh mx` (refuses a swap entry in `/etc/fstab`, turns swap off, masks `swap.target`) | Step 6 | Step 6, after the reboot check: `swapon --show` is empty |
+| Floating IPv4 (`/32`) and the second IPv6 (`/64`) on MX 1's interface, for `fb1` (live and in a netplan drop-in, from the inventory's `feedback` line) | ky-cells #40, `ky-mesh-host mx-units` | Step 6 if the owner's resources (step 2a) exist, otherwise before step 8 | Step 8: both addresses on MX 1's interface after a reboot, in `fb4`/`fb6`, and STARTTLS on each serves the MX 1 certificate |
+| Private-network addresses for the qualification window: the MX's Hetzner private IPv4 (`qmbx4`) on each MX, and on MX 1 the alias IP (`qfb4`, **required before go**, owner 18 Dec), listed in the inventory's `qmailbox` and `qfeedback` lines | The owner attaches both MX hosts to the private network and adds the `qfb4` alias IP in the Hetzner Console; the primary private IPv4 comes up by DHCP. ky-cells #34, `mesh`, renders the `qmailbox`/`qfeedback` lines into `qmbx4`/`qfb4`. A ky-cells follow-up (with #40's `ky-mesh-host mx-units`) puts the alias IP on MX 1's interface, live and in a netplan drop-in | Before steps 9–10 | Before the window opens: each MX's private IPv4 is on its interface and in `qmbx4`; on MX 1, the alias IP is on the interface after a reboot and in `qfb4`. Without it, steps 9–10 don't start. The step 9–10 pre-load connection check passes at each listed address |
 | node_exporter | Existing fleet procedure (ky-cells `monitoring/README.md`) | Step 6 | Step 6: the fleet monitor scrapes 9100 |
-| Textfile timer that runs `scripts/mx-proxy-metrics.py` (KyPost #917) over the container's journal | **Gap**: not in #34 or #36 (C3). Belongs with the MX units in ky-cells | Step 8 (it needs the deployed project) | Step 8: `kypost_mx_proxy_*` series appear in the fleet monitor, and the file holds no address, domain or IP |
+| Textfile timer that runs `scripts/mx-proxy-metrics.py` (KyPost #917, vendored by hash) over the container's journal every minute, from a journald cursor, with no network and no capabilities | ky-cells #40, `mx/proxy-metrics/` | Step 8 (it needs the deployed project) | Step 8: `kypost_mx_proxy_*` series appear in the fleet monitor, and the file holds no address, domain or IP |
 
-The gaps are tracked in the build plan under lane C.
+#34 is merged and #40 targets main. Every row has a builder except the `qfb4` alias IP on MX 1's interface, a ky-cells follow-up that must land before steps 9–10; no PR is applied to a host yet.
 
 ### Updates and rollback
 
@@ -369,11 +370,14 @@ The gaps are tracked in the build plan under lane C.
   - DNS on UDP/TCP 53 to any address, **from the local resolver's user only** (`meta skuid`). Each
     MX runs its own recursive resolver (Unbound, from the package mirror) bound to loopback,
     because the blocklist below answers only registered resolver addresses ("DNS blocklists");
-  - NTP;
-  - HTTPS to the package mirror and to GHCR (`ghcr.io` and its blob host), **always on**. The
-    addresses are nftables sets that a timer refills by resolving those names through the local
-    resolver. Certificates also come through GHCR ("SMTP certificate"), so no other HTTPS
-    destination is needed.
+  - NTP only from chrony, only to the inventory's `ntp` addresses (Hetzner's three servers);
+  - HTTP and HTTPS only from the `tinyproxy` user, **always on**. tinyproxy listens on loopback
+    and connects only to the inventory's exact `egress` hostnames (the package mirror, `ghcr.io`
+    and its blob host), only to port 443 for CONNECT, and refuses IP literals. apt and Docker use
+    it. TLS runs end to end through the tunnel, so the client still checks the destination's
+    certificate. The boundary is enforced by user and by name, not by DNS-derived address sets.
+    Certificates also come through GHCR ("SMTP certificate"), so no other HTTPS destination is
+    needed.
 
   **No outbound TCP 25, 465 or 587**: the MX never sends mail, and Maddy's profile has no remote
   delivery target. That also makes backscatter impossible.
@@ -615,12 +619,42 @@ Log rules:
    - The `smtp` directive has three states. Each state applies to both listeners and both
      families:
      - `closed`: no accept rules.
-     - `qualify <source set>`: accept rules limited to the named load sources, with an expiry
-       timer that returns to `closed`.
+     - `qualify <source set>`: accept rules limited to the named load sources, with an expiry.
+       **Expiry returns to `closed`.** `qualify` is only ever entered from `closed` (from
+       `open` it would refuse real senders, and `open` already admits any test source). The inventory file can't know a host's live state, so the
+       **host** enforces this at apply time: `ky-mesh-host` refuses to load a `qualify` ruleset, plain
+       or trial, while its live ruleset is `open` (ky-cells #34, docs/MESH.md). An inventory edit from
+       `smtp open` to `smtp qualify` therefore fails on the host, and the `open` rules stay. The expiry
+       can't close a host that has moved on either. Loading any ruleset without a `qualify` window
+       (`closed` or `open`) disarms the expiry timer, and `smtp-expire` strips only rules tagged
+       `smtp qualify`. The window's `meta time` rules match nothing once they expire, so an `open`
+       host keeps accepting. ky-cells #34 tests that `open` leaves no expiry timer. If a later
+       change ever allows `qualify` from `open`, its expiry must put the `open` rules back in the
+       same atomic ruleset change that removes the window, with no moment where neither applies.
      - `open`: accept rules for any source.
+   - **Private destinations, `qualify` only.** The private-network qualification (Migration
+     steps 9–10) sends to the MX's Hetzner **private** address, which isn't in the public sets.
+     Two more sets hold the private destinations: `qmbx4` (the MX's private IPv4) and `qfb4` (on
+     MX 1, a second private IPv4, a Hetzner alias IP, for the feedback listener; required before
+     go, owner 18 Dec).
+     Hetzner private networks are IPv4 only. In the `qualify` state only, the render adds the
+     same redirect and accept pair for them: `ip daddr @qmbx4 tcp dport 25 redirect to :2525`
+     and `ct original ip daddr @qmbx4 ct original proto-dst 25 tcp dport 2525 accept`, and the
+     same for `@qfb4` and 2526. These rules carry exactly the public rules' limits: the same
+     source list (the six VMs' private addresses), the same `meta time` expiry and expiry timer,
+     and the same session gate. In `closed` and `open` the render emits no rule for the private
+     sets, so port 25 on a private address is dropped; `open` never admits the private path.
+     **`qfb4` is a go prerequisite (owner, 18 Dec).** The `smtp` state is per host and covers both
+     listeners, and `qualify` is refused on an `open` host, so the feedback listener can't be
+     qualified after go. Both Sizing configurations therefore run on MX 1 in the steps 9–10
+     window, before go. Without `qfb4`, steps 9–10 don't start. No load test ever runs against
+     an `open` host carrying real mail.
    The rendered ruleset is validated by `nft -c` in ky-cells tests. Acceptance runs on both
    families, and in the `qualify` and `open` states it also checks that a **direct**
-   connection to 2525 and to 2526 on each public address is dropped. A ky-cells mutation that
+   connection to 2525 and to 2526 on each public address is dropped. It also checks the private
+   destinations: in `qualify`, a listed source reaches port 25 at the private address and an
+   unlisted private source is refused; in `closed` and `open`, port 25 at the private address is
+   refused from every source. A ky-cells mutation that
    removes the `ct original proto-dst 25` match must fail that test. Everything else stays as today: SSH from the owner network, UDP 51820 from linked
    gateway nodes only, and 9100 from the monitor.
 
@@ -990,12 +1024,13 @@ Today nothing receives hosted mail: heuc1 renders `kypost_mx: null` and no recei
 | 3 | KyPost PR: `docker-compose.mx-host.yml`, its compose check, `KYPOST_MADDY_SHA256` (hosted MX only) in place of the hard-coded hash; the read-only `receiving gateway list <id>` command (pins and expiry only) that resumable rotation needs; the proxy's admit, refuse and release log lines (counts only) and the collector test for the Ops counters; the DNS blocklist check and its scoring field ("DNS blocklists"); no feedback partition on a host without `--feedback`; a check that the fork binary's hash equals the 0.9.5 release (so RS's actual-Maddy proofs carry over; re-run them only if it differs) | KyPost | CI |
 | 4 | ky-cells PRs: port-scoped links, a non-k3s `mx` host kind, the three-state `smtp` directive, `cells/heuc-email-<site>.inv`. The `gateway` host relay only after step 4a | ky-cells | `tests/run.sh`; `tests/mutate.sh` with new mutations: an unscoped MX link, 2600 from another peer, `smtp` open by default, a relay without `IPAddressDeny` |
 | 4a | **Relay proof** on a disposable k3s with the cell's CNI and policies: the systemd relay against receiving pods on the gateway node and on another node, endpoint replacement, both gateways, and a real pinned `bind`/`accept` from a stand-in MX. It also shows which destinations are excluded (Cell links) | ky-kubernetes + ky-cells | Permitted and excluded destinations both shown. **Result (#121):** shown only with the ClusterIP + ready-endpoints filter and an endpoint refresher ("Address filters"); the relay design is revised to that and re-reviewed before the C5 relay unit is built. Step 5 admits each gateway's flannel `.0/32` on 2600 |
-| 4b | Renewer on docker.urlxl.us and the pull timer on each MX (ky-cells): the first certificates issued from both CSRs | ky-cells, then Usagi | The MX refuses a certificate for another key or wrong names (test); both hosts hold valid certificates |
+| 4b | Renewer (ky-cells, C2) merged and deployed on docker.urlxl.us with its challenge-zone token and GHCR push identity. No MX is involved yet: the MX keys, CSRs and pull timer come in step 6 | ky-cells, then Usagi | The renewer's tests refuse a CSR outside its allowlist; the MX side refuses a certificate for another key, wrong names, a bad chain or an older expiry (test) |
 | 5 | ky-kubernetes PR: the receiving tier without an in-cell MX, and ingress policy for the gateway nodes. The **receipt signer** goes from verification-only to signing (below). The DB budget is recomputed with the signer (at least 64 plus headroom). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` counting the signer; the relay's k3s integration proof (Cell links) |
-| 6 | Live, MX commissioning, on **each** MX host: `bootstrap.sh mx` and the other step 6 rows of "Host provisioning"; armed rollback, `mesh add` of the unlinked MX, drop `inet filter`, check, cancel, reboot check ("Firewall model"). Then **the gateway key**: pull the admitted KyPost image by digest and run `kypost-server receiving gateway keygen /kypost/mx/mx.key` in it with `KYPOST_MX_DIR` mounted (0600, uid 1000). It prints the key's pin; Usagi records the pin per host (pins are public; the key never leaves the host). Then, by timed trial, the links to two heuc1 gateway nodes per MX and their relay units | Usagi | `mesh status` OK; from the MX, every port on the gateway nodes but 2600 is refused; 25 closed from outside on IPv4 and IPv6; one recorded pin per MX host; the step 6 checks in "Host provisioning" |
+| 6 | Live, MX commissioning, on **each** MX host: `bootstrap.sh mx` and the other step 6 rows of "Host provisioning"; armed rollback, `mesh add` of the unlinked MX, drop `inet filter`, check, cancel, reboot check ("Firewall model"). Then **the gateway key**: pull the admitted KyPost image by digest and run `kypost-server receiving gateway keygen /kypost/mx/mx.key` in it with `KYPOST_MX_DIR` mounted (0600, uid 1000). It prints the key's pin; Usagi records the pin per host (pins are public; the key never leaves the host). Then **the SMTP certificate**: on each MX, generate the TLS key and CSR ("SMTP certificate" 1) and install the pull timer; Usagi copies both CSRs into the renewer's config, runs the renewer once for each host (`--now`), and starts each MX's pull unit once. Then, by timed trial, the links to two heuc1 gateway nodes per MX and their relay units | Usagi | `mesh status` OK; from the MX, every port on the gateway nodes but 2600 is refused; 25 closed from outside on IPv4 and IPv6; one recorded pin per MX host; each MX holds a valid certificate for exactly its names (needed by step 8); the step 6 checks in "Host provisioning" |
 | 7 | Live, cell: render the receiving tier and signer; `receiving init`; keys; `--accept-job kypost` with every replica stopped (CN "Apply" step 5); then on one replica `receiving gateway server-pin` (creates the replicas' TLS key on first run) and `receiving gateway add heuc-email-hel1-1 <mx1 pin>` and `receiving gateway add heuc-email-nbg1-1 <mx2 pin>` with step 6's pins; `receiving gateway list <id>` shows each. Commit the server pin into `mx/eu.remote.json` (`server_pins`) before step 8. Feedback enrolment and reporters (option A) | Usagi | **Both** receiving replicas start (a hosted build refuses without the signer: `receiving_receipts.go:108-135`); a local fixture delivery has a receipt that verifies |
 | 8 | Live, both MX hosts: deploy the pinned Compose project with port 25 closed (MX 1 with the feedback listener), `remote.json` generated from git with step 7's server pin, and `KYPOST_DNSBL_RESOLVER` set to the host Unbound's loopback address; the step 8 rows of "Host provisioning" | Usagi | MX logs show the profile fetched from the cell; generated profile matches the feedback option; relay positive checks (Cell links); the step 8 checks in "Host provisioning", including `receiving dnsbl-check` passing |
-| 9–10 | **One timed qualification window**, owner-approved. The owner creates six short-lived cloud VMs (six IPv4 addresses or six /64s) that can open outbound TCP 25 (Hetzner blocks it on cloud servers unless the account has the unblock, so use such an account or another provider), and deletes them after. Both firewall layers on both MX hosts move to `qualify` for those VMs only; MX 1 runs both Sizing configurations, MX 2 the mailbox one; the window expires back to `closed`. Inside it: the qualification load (Sizing), then the functional checks (STARTTLS, delivery to a staging mailbox, cell outage drill, gateway revocation drill, canary search) | Owner approves; Usagi runs | Sizing pass criteria; each "before go" Test plan row; 25 closed again after the window |
+| 9–10 | **One timed qualification window**, owner-approved, **over Hetzner's private network** (owner, 17 Dec: Hetzner blocks outbound 25 from the load VMs until next month). The owner creates six short-lived cloud VMs in the MX hosts' own project, attached to a private network with the MX hosts, and deletes them after. The VMs send to the MX **private** addresses. Both MX hosts move to `qualify` with the VMs' private addresses as the only sources; the same `smtp_gate`, `meta time` expiry and expiry timer apply, and the window expires back to `closed`. The Hetzner Cloud Firewall's public port 25 stays closed throughout. MX 1 runs both Sizing configurations (its `qfb4` address is required before this window; owner, 18 Dec); MX 2 runs the mailbox one. Inside it: the qualification load (Sizing), then the functional checks (STARTTLS, delivery to a staging mailbox, cell outage drill, gateway revocation drill, canary search) | Owner approves; Usagi runs | Sizing pass criteria; each "before go" Test plan row; **before the load**, an allowed VM completes an SMTP greeting and STARTTLS on port 25 at each MX's private address, and a connection from an unlisted private address (the other MX host's private address, which is never a load source) is refused; a connection from the public side is refused during the window; after the window, port 25 at both the private and public addresses is closed |
+| 10a | **Public-path re-check, next month** (once Hetzner allows outbound 25 from the load VMs): test traffic from public addresses to the public mailbox and feedback addresses, checking peer IP preservation on IPv4 and IPv6, per-peer limits and the served certificates on every name. Receiving may open (step 13) on the private-network result before this runs. **If receiving is already open, both MX hosts stay in `open` and no state changes**: `open` already admits the test sources, and real senders keep flowing. **Only if 10a runs before step 13** does it use a timed `qualify` window, as in steps 9–10 | Owner approves; Usagi runs | Peer IP preservation and per-peer limit rows of the Test plan, on the public path; when run after go, the hosts' `smtp` state is `open` before, during and after, and the external probe never fails |
 | 11 | Production cell: after the UAT wipe and rename to `eu-central-1`, redo the cell-side parts of steps 6–10 against it (links, steps 7–10). Results from heuc1 don't carry over | Usagi | Same checks |
 | 12 | Role addresses: create postmaster@, abuse@ and the other role addresses the interim provider handles, as Krotri mailboxes or aliases. Lower the existing `krotrimail.com` MX TTL to 300. Wait at least twice the **old** TTL, and at least 48 h, before step 14 | Owner | Each exists; the old TTL read from public DNS before the change, and the new TTL visible |
 | 13 | **Owner go**: open port 25 in `eu-cell-mail`, then `smtp open` on both hosts | Owner, then Usagi | External STARTTLS check on every name; served certificates; canary imports through each host. **If out1 can't send on 25 yet (O4)**, the canary is replaced by: the probe checks here, then at step 14 test messages the owner sends from mailboxes at three large providers to the canary mailbox, each seen imported and attributed to MX 1 or MX 2 in the transit logs. The canary alert stays muted until out1 runs it |
@@ -1082,6 +1117,11 @@ What it needs to go live (GATEWAY.md "Before it can open", with status on 17 Dec
 
 The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
 
+**Monitoring out1.** The fleet monitor's SMTP probe agent runs on out1 and is scraped on out1's
+IPv4, 67.217.59.73, port 9100, over the monitor's mutual TLS (ky-cells #36). out1's mesh
+inventory therefore carries a `monitor` line naming the fleet monitor's address, so the rendered
+firewall admits 9100 from that address only.
+
 ## Sizing
 
 - **Profile:** `8gib`, 24 sessions / 4 per peer, 2,250 / 225 transactions a minute, 6 GiB no-swap
@@ -1089,7 +1129,10 @@ The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
   (RS:718-728). It is **unqualified** (RS:751-758). The fork's binary is byte-identical to Maddy 0.9.5
   (maddy #1), so earlier 0.9.5 measurements apply, but the profile still needs qualifying.
 - **Qualification (Migration steps 9–10)** runs on both MX hosts, without k3s, through the real
-  helper and a real cell over WireGuard, on the fork binary. The per-peer cap counts an IPv4
+  helper and a real cell over WireGuard, on the fork binary. The load arrives over Hetzner's
+  private network (owner, 17 Dec). That proves capacity and the gates; what the private path
+  can't show (public peer addresses on both families, the public certificates) is re-checked on
+  the public path next month (step 10a). The per-peer cap counts an IPv4
   address or an IPv6 /64 as one peer (`receiving_mx_proxy.go:144-149`), so the load comes from
   **six distinct effective peers**: six IPv4 addresses or six different /64s (Owner decision 5).
   Two configurations:
@@ -1131,10 +1174,14 @@ The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
 | Relay isolation | Live, step 8 | Before go | From the MX only 2600 answers; from the relay unit, pg-router, API pods, KyIdentity and the internet are unreachable; the live allow list equals the ClusterIP plus ready endpoints; receiving pods on both nodes and after endpoint replacement are reachable |
 | out1 held rehearsal and open | Migration O3, O6 | Before send opens | Held copy signed and unchanged; at open, aligned `dkim=pass` and the expected source IP at an outside receiver |
 | Signer and receipts | Live, step 7 | Before go | Both replicas start; receipts verify |
+| Open state survives a re-check | Staging (ky-cells tests and a staging MX) | Before go | Sequence `open` → 10a-style public re-check → any `qualify` expiry timer firing: an unrelated SMTP sender connects and gets a greeting the whole time; applying a `qualify` ruleset on a host whose live ruleset is `open` is refused by the host; a `qualify` window entered from `closed` expires back to `closed` |
 | Closed-port regression | Fleet monitor | Always, until go | 25 closed on IPv4 and IPv6 |
-| Qualification load (both configurations) | Step 9 | Before go | Sizing pass criteria |
-| Peer IP preservation | Step 10 | Before go | Rspamd and the probe budget see the sender's address on IPv4 and IPv6 |
-| Feedback listener | Step 10 (if option A) | Before go | Feedback addresses reach only the feedback listener, and mailbox addresses only the mailbox one, on both families; mixed recipient lists refused |
+| Qualification load, mailbox configuration | Step 9 | Before go | Sizing pass criteria |
+| Qualification load, feedback configuration | Step 9 (MX 1, at `qfb4`) | Before go | Sizing pass criteria |
+| Peer IP preservation, private path | Step 10 | Before go | Rspamd and the probe budget see the sender's private IPv4 address (Hetzner private networks are IPv4 only) |
+| Peer IP preservation, public path | Step 10a | Before go if 10a runs before step 13; otherwise at 10a, under the owner's accepted residual risk (Owner decision 5) | Rspamd and the probe budget see the sender's public address on IPv4 and IPv6 |
+| Feedback listener, private path | Step 10 (option A, MX 1 at `qfb4`) | Before go | Feedback addresses reach only the feedback listener, and mailbox addresses only the mailbox one, at the private addresses; mixed recipient lists refused |
+| Feedback listener, public path | Step 10a (if option A) | Before go if 10a runs before step 13; otherwise at 10a, under the owner's accepted residual risk (Owner decision 5) | The same separation on IPv4 and IPv6 at the public addresses |
 | Cell outage drill | Step 10 | Before go | Stopping the cell's receiving tier gives `451` at `RCPT`; recovery delivers the retry |
 | Gateway revocation drill | Step 10 | Before go | `receiving gateway revoke` cuts the MX off on the next connection (RS:549) |
 | No mail at rest | Step 10, then quarterly | Before go | Canary search finds nothing after normal runs, `SIGKILL` and OOM |
@@ -1158,7 +1205,13 @@ The canary sender (Owner decision 10) also runs on out1, outside Postfix (Ops).
    is the residency boundary. Certificate renewal runs on a fleet server (docker.urlxl.us), not
    Usagi, with no SSH from the renewer into the MX and no DNS credential on the MX ("SMTP
    certificate").
-5. **Qualification window:** approved, with six short-lived cloud VMs as load sources, deleted
+5. **Qualification window:** approved (17 Dec: run over Hetzner's private network now, receiving
+   may open on that result, and a public-path check repeats next month; step 10a). **Accepted
+   residual risk:** if receiving opens before 10a, the IPv6 path (per-peer `/64` aggregation and
+   IPv6 peer-IP preservation) and the public-path feedback separation are first exercised at 10a,
+   after real mail flows. The owner accepted this on 17 Dec ("Internal test now, public later");
+   10a's checks are then post-go checks, not gates for step 13. The window uses six
+   short-lived cloud VMs as load sources, deleted
    after the window. Port 25 admits only them during the window.
 6. **Outbound HTTPS from the MX:** the package mirror and GHCR only, always on.
 7. **Disk encryption:** none.

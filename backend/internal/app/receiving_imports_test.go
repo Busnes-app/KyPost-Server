@@ -410,7 +410,7 @@ func TestLeasedImportPurgeFence(t *testing.T) {
 		setOrg(t, r.tenancy, receivingOrgA, suitedir.OrgDeleted)
 		// writeMailbox is the step after the first check: only the re-read can stop it.
 		lease(t, r, a.Owner.Mailbox, "w")
-		if err := r.writeMailbox(ctx, "w", d, a.Owner, d.Bindings); !errors.Is(err, tenancy.ErrImportDeleted) {
+		if err := r.writeMailboxWithBatch(ctx, "w", d, a.Owner, d.Bindings, nil); !errors.Is(err, tenancy.ErrImportDeleted) {
 			t.Fatalf("write for a deleted org: %v", err)
 		}
 		if got := inbox(t, r, created[0]); len(got) != 0 {
@@ -433,7 +433,7 @@ func TestLeasedImportPurgeFence(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		lease(t, r, a.Owner.Mailbox, "w")
-		go func() { _, err := r.importObligation(ctx, "w", o, a.Owner.Mailbox); done <- err }()
+		go func() { _, err := r.importObligationWithBatch(ctx, "w", o, a.Owner.Mailbox, nil); done <- err }()
 		time.Sleep(300 * time.Millisecond) // the worker has passed its first check and waits for the lock
 		setOrg(t, r.tenancy, receivingOrgA, suitedir.OrgDeleted)
 		if err := removeStorage(a.Dir(r.stateDir)); err != nil {
@@ -460,7 +460,7 @@ func TestLeasedImportPurgeFence(t *testing.T) {
 		}
 		lease(t, r, m, "slow")
 		done := make(chan error, 1)
-		go func() { _, err := r.importObligation(ctx, "slow", o, m); done <- err }()
+		go func() { _, err := r.importObligationWithBatch(ctx, "slow", o, m, nil); done <- err }()
 		time.Sleep(300 * time.Millisecond)
 		expireImportLease(t, r, m)
 		lease(t, r, m, "new")
@@ -501,7 +501,7 @@ func TestLeasedImportCrashBeforeCompletion(t *testing.T) {
 	for _, u := range created {
 		m := assignment(t, r, u).Owner.Mailbox
 		lease(t, r, m, "crashed")
-		if err := r.writeObligation(ctx, "crashed", d, m); err != nil {
+		if err := r.writeObligationWithBatch(ctx, "crashed", d, m, nil); err != nil {
 			t.Fatal(err)
 		}
 		// Its lease runs out.
@@ -538,7 +538,7 @@ func TestLeasedImportConcurrentCompletion(t *testing.T) {
 			lease(t, r, m, "w")
 			wg.Go(func() {
 				<-start
-				if _, err := r.importObligation(ctx, "w", o, m); err != nil {
+				if _, err := r.importObligationWithBatch(ctx, "w", o, m, nil); err != nil {
 					t.Error(err)
 				}
 			})
@@ -635,7 +635,7 @@ func TestLeasedImportLeases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.writeObligation(ctx, "dead", d, m); err != nil { // killed before Completion
+		if err := r.writeObligationWithBatch(ctx, "dead", d, m, nil); err != nil { // killed before Completion
 			t.Fatal(err)
 		}
 		pass(t, r, "live")

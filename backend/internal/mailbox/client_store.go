@@ -43,10 +43,14 @@ func (s *Store) unreadAfter(ctx context.Context, after int64, limit int) ([]Mess
 		if err != nil {
 			return nil, err
 		}
-		m.Subject = s.openSubject(ctx, m.Subject)
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	s.openSubjects(ctx, out)
+	return out, nil
 }
 
 // errLabelLimit refuses a label past the mailbox's 1000.
@@ -177,8 +181,14 @@ func editFlagsTx(ctx context.Context, tx *sql.Tx, folder string, id int64, seen 
 	if oldSeen == nextSeen && encoded == string(data) {
 		return nil
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE messages SET seen=?,labels=? WHERE id=?", nextSeen, string(data), id); err != nil {
-		return err
+	if encoded == string(data) {
+		if _, err = tx.ExecContext(ctx, "UPDATE messages SET seen=? WHERE id=?", nextSeen, id); err != nil {
+			return err
+		}
+	} else {
+		if _, err = tx.ExecContext(ctx, "UPDATE messages SET seen=?,labels=? WHERE id=?", nextSeen, string(data), id); err != nil {
+			return err
+		}
 	}
 	if err = change(ctx, tx, id, currentFolder, false); err != nil {
 		return err

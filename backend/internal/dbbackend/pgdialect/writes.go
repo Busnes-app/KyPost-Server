@@ -22,6 +22,9 @@ const (
 	IngressDelivery
 	ScheduledUser
 	MaskedOrg
+	VolOwner
+	TenancyStorageOrg
+	IngressRoute
 )
 
 // WriteKey uses PostgreSQL's two-int key space, disjoint from LockKeys.

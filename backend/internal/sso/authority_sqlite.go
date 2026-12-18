@@ -106,6 +106,9 @@ type storeAuthority struct{ s *LifecycleStore }
 func (a storeAuthority) backend(ctx context.Context, write bool) (authorityStore, error) {
 	dir := filepath.Dir(a.s.path)
 	db := filepath.Join(dir, NativeAuthorityFile)
+	if !a.s.offline && a.s.tableV3.Load() {
+		return sqliteAuthority{path: db}, nil
+	}
 	pg, err := onPostgres(db)
 	if err != nil {
 		return nil, err
@@ -133,6 +136,10 @@ func (a storeAuthority) backend(ctx context.Context, write bool) (authorityStore
 		if err := createAuthority(ctx, dir, format == authorityFresh); err != nil {
 			return nil, err
 		}
+		format = authorityV3
+	}
+	if !a.s.offline && pg && format == authorityV3 && vol.OpenDocument(a.s.path).IsTable() {
+		a.s.tableV3.Store(true)
 	}
 	return sqliteAuthority{path: db}, nil
 }

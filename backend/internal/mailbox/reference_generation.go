@@ -43,10 +43,7 @@ func referenceGenerationOn(q interface{ QueryRow(string, ...any) *sql.Row }, pg 
 	if err := q.QueryRow("SELECT count(*),coalesce(min(token),'') FROM reference_generation").Scan(&count, &token); err != nil {
 		return "", err
 	}
-	if count != 1 || len(token) != 36 || token[8] != '-' || token[13] != '-' || token[18] != '-' || token[23] != '-' || token[14] != '4' || !strings.ContainsRune("89ab", rune(token[19])) || strings.ToLower(token) != token {
-		return "", ErrPreparation
-	}
-	if decoded, err := hex.DecodeString(strings.ReplaceAll(token, "-", "")); err != nil || len(decoded) != 16 {
+	if count != 1 || !validReferenceGeneration(token) {
 		return "", ErrPreparation
 	}
 	var id int
@@ -54,6 +51,14 @@ func referenceGenerationOn(q interface{ QueryRow(string, ...any) *sql.Row }, pg 
 		return "", ErrPreparation
 	}
 	return token, nil
+}
+
+func validReferenceGeneration(token string) bool {
+	if len(token) != 36 || token[8] != '-' || token[13] != '-' || token[18] != '-' || token[23] != '-' || token[14] != '4' || !strings.ContainsRune("89ab", rune(token[19])) || strings.ToLower(token) != token {
+		return false
+	}
+	decoded, err := hex.DecodeString(strings.ReplaceAll(token, "-", ""))
+	return err == nil && len(decoded) == 16
 }
 
 // MessageReferenceGeneration is stable for a store lifetime and ordinary reopen.

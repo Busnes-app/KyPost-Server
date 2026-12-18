@@ -103,12 +103,13 @@ func TestNativeRuntimePollsWithoutIMAP(t *testing.T) {
 	}
 	// Saturate the native-only cache while retaining a live caller. A fresh
 	// access must insert within the cap without closing that caller's handle.
+	limit := nativePollerClientLimit()
 	clear(p.nativeMailClients)
-	for i := 0; i < maxRetainedPollerResources; i++ {
+	for i := 0; i < limit; i++ {
 		p.nativeMailClients[strconv.Itoa(i)] = &mailClientEntry{client: held, source: a.Source}
 	}
 	reopened, err := p.mailClientForUser(u.ID, time.Time{})
-	if err != nil || reopened == held || len(p.nativeMailClients) != maxRetainedPollerResources {
+	if err != nil || reopened == held || len(p.nativeMailClients) != limit {
 		t.Fatalf("bounded reopen: %v cache=%d", err, len(p.nativeMailClients))
 	}
 	if _, err := held.ListOverviews(context.Background(), "INBOX", 10); err != nil {

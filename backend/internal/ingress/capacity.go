@@ -9,19 +9,35 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
+
+const schemaBytesCacheTTL = 5 * time.Second
 
 // ponytail: admission reserves are conservative estimates, not a filesystem
 // quota. Shared-volume writers and pinned WAL during recovery still need an
 // operator volume quota; never evict accepted mail to meet a byte budget.
 //
 // On Postgres the bytes are the schema's relations; the database's disk is the server's.
+// Cache the catalog scan briefly while well below physicalLimit, conservatively
+// adding admitted growth between refreshes and bypassing the cache near the ceiling.
 func (s *Store) physicalBytes() (int64, error) {
 	if s.postgres {
-		return dbbackend.SchemaBytes(s.db), nil
+		now := time.Now().UnixNano()
+		if at := s.schemaBytesAt.Load(); at > 0 && now-at < int64(schemaBytesCacheTTL) {
+			est := s.schemaBytesVal.Load() + s.schemaBytesAdded.Load()
+			if est < s.physicalLimit*3/4 {
+				return est, nil
+			}
+		}
+		measured := dbbackend.SchemaBytes(s.db)
+		s.schemaBytesVal.Store(measured)
+		s.schemaBytesAdded.Store(0)
+		s.schemaBytesAt.Store(now)
+		return measured, nil
 	}
 	var total int64
 	for _, suffix := range []string{"", "-wal", "-shm"} {
@@ -41,17 +57,19 @@ func (s *Store) physicalBytes() (int64, error) {
 // It must run before BEGIN IMMEDIATE. A busy reader is reported by SQLite's
 // result, and admission still checks actual bytes under the writer transaction.
 func (s *Store) admissionTx(ctx context.Context) (*sql.Tx, error) {
-	used, err := s.physicalBytes()
-	if err != nil {
-		return nil, err
-	}
-	if !s.postgres && used >= s.physicalLimit-2*s.limits.MessageBytes-(2<<20) && s.checkpointHeadroom() == nil {
-		var busy, pages, checkpointed int
-		if err := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &checkpointed); err != nil {
-			return nil, errors.New("receiving checkpoint failed; preserve mail and repair storage before retrying")
+	if !s.postgres {
+		used, err := s.physicalBytes()
+		if err != nil {
+			return nil, err
 		}
-		if busy != 0 && ctx.Err() != nil {
-			return nil, ctx.Err()
+		if used >= s.physicalLimit-2*s.limits.MessageBytes-(2<<20) && s.checkpointHeadroom() == nil {
+			var busy, pages, checkpointed int
+			if err := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &checkpointed); err != nil {
+				return nil, errors.New("receiving checkpoint failed; preserve mail and repair storage before retrying")
+			}
+			if busy != 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 		}
 	}
 	// Insufficient or unreadable checkpoint headroom skips reclamation. Exact
@@ -83,6 +101,9 @@ func (s *Store) checkAdmission(ctx context.Context, tx *sql.Tx, payload int64) e
 		return fmt.Errorf("%w; receiving database/WAL reserve exhausted", ErrCapacity)
 	}
 	if s.postgres {
+		if payload > 0 {
+			s.schemaBytesAdded.Add(growth)
+		}
 		return nil // no local file to checkpoint or disk to measure
 	}
 	if used >= s.physicalLimit-2*s.limits.MessageBytes-(2<<20) {

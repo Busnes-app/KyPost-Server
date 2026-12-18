@@ -111,6 +111,11 @@ type Store struct {
 	orgOf          func(ctx context.Context, issuer, subject string) (string, error)
 	expiredAt      atomic.Int64
 	prunedBlocksAt atomic.Int64
+	// Short-lived PostgreSQL SchemaBytes cache (capacity.go) to avoid running
+	// pg_total_relation_size catalog scans on every email under the writer lock.
+	schemaBytesVal   atomic.Int64
+	schemaBytesAt    atomic.Int64
+	schemaBytesAdded atomic.Int64
 }
 
 const schema = `
@@ -118,6 +123,8 @@ CREATE TABLE IF NOT EXISTS limits (id INTEGER PRIMARY KEY CHECK(id=1), message_b
 CREATE TABLE IF NOT EXISTS routes (address TEXT PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation INTEGER NOT NULL, active INTEGER NOT NULL, valid_until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS deliveries (gateway TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, created INTEGER NOT NULL, digest TEXT NOT NULL DEFAULT '', raw BLOB, state TEXT NOT NULL DEFAULT 'staged', lease TEXT NOT NULL DEFAULT '', lease_until INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(gateway,id));
 CREATE TABLE IF NOT EXISTS bindings (gateway TEXT NOT NULL, id TEXT NOT NULL, address TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, mailbox TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(gateway,id,address), FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(state) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS bindings_mailbox ON bindings(mailbox,gateway,id);
 ` + orgsTable
 
 // orgsTable is multi mode's per-org fairness (KyPost H8): each bound mailbox's org, so an
@@ -326,6 +333,9 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		if err == nil && !pg {
 			err = addOrgs(db)
 		}
+		if err == nil && !pg {
+			err = addHotPathIndexes(db)
+		}
 		if err != nil {
 			_ = db.Close()
 			return nil, err
@@ -382,6 +392,17 @@ func addOrgs(db *sql.DB) error {
 		return err
 	}
 	_, err := db.Exec(orgsTable + "CREATE INDEX IF NOT EXISTS archived_at ON archived(archived_at);")
+	return err
+}
+
+// addHotPathIndexes adds the pending-deliveries and bindings-by-mailbox indexes to
+// older SQLite files with a read-first check so up-to-date spools take no writer lock.
+func addHotPathIndexes(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('deliveries_pending','bindings_mailbox')").Scan(&n); err != nil || n == 2 {
+		return err
+	}
+	_, err := db.Exec("CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(state) WHERE state='pending'; CREATE INDEX IF NOT EXISTS bindings_mailbox ON bindings(mailbox,gateway,id);")
 	return err
 }
 
@@ -489,7 +510,7 @@ func (s *Store) setRoute(ctx context.Context, r Route, recovery bool) error {
 	var tx *sql.Tx
 	var err error
 	if recovery {
-		tx, err = s.db.BeginTx(ctx, nil)
+		tx, err = s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.IngressRoute.Key(r.Address)), nil)
 	} else {
 		tx, err = s.admissionTx(ctx)
 	}

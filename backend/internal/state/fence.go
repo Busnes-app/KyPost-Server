@@ -3,7 +3,9 @@ package state
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -30,7 +32,7 @@ type Fence struct {
 // fenceOrder is the fixed acquisition order by kind, confirmed against every call site
 // (MH4): the org fence is outermost; native outbound, relay and recovery take the SSO
 // settings fence after the domains and before the directory.
-var fenceOrder = []string{"org", "settings", "native-domains", "sso", "sso-lifecycle", "mailbox", "quota", "backup-operation"}
+var fenceOrder = []string{"org", "settings", "native-domains", "sso", "sso-lifecycle", "sso-directory-read", "sso-subject", "mailbox", "quota", "backup-operation"}
 
 // fencePools holds one handle for fence sessions per schema, shared by every Store in the
 // process. Only a successful open is kept, and a handle is never closed: it keeps no idle
@@ -103,7 +105,7 @@ func fenceKind(name string) string {
 		return ""
 	}
 	kind, id, scoped := strings.Cut(rest, ":")
-	perID := kind == "org" || kind == "settings" || kind == "mailbox" || kind == "quota"
+	perID := kind == "org" || kind == "settings" || kind == "sso-subject" || kind == "mailbox" || kind == "quota"
 	if !slices.Contains(fenceOrder, kind) || scoped != perID || scoped && id == "" {
 		return ""
 	}
@@ -310,6 +312,31 @@ func unlockFences(conn *sql.Conn, set []Fence) error {
 		}
 	}
 	return nil
+}
+
+// HasHeldFence reports whether ctx already carries an active fence session.
+func HasHeldFence(ctx context.Context) bool {
+	_, ok := ctx.Value(heldFencesKey{}).(heldFences)
+	return ok
+}
+
+// FenceKey64 returns the 64-bit PostgreSQL advisory lock key matching
+// HoldFences / fenceKey for stateDir and name, along with the current wait
+// bound and validated fence kind.
+func FenceKey64(stateDir, name string) (key int64, wait time.Duration, kind string, err error) {
+	if !dbbackend.Postgres() {
+		return 0, 0, "", errFencePG
+	}
+	kind = fenceKind(name)
+	if kind == "" {
+		return 0, 0, "", errFence
+	}
+	schema, _, err := dbbackend.SchemaName(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		return 0, 0, "", err
+	}
+	sum := sha256.Sum256([]byte(schema + ":" + fenceName(name)))
+	return int64(binary.BigEndian.Uint64(sum[:8])), fenceWait, kind, nil
 }
 
 // VolFence is vol's FenceFunc for the table mounts of the instance whose state is stateDir.
