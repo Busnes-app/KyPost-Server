@@ -620,10 +620,9 @@ Log rules:
      families:
      - `closed`: no accept rules.
      - `qualify <source set>`: accept rules limited to the named load sources, with an expiry.
-       **Expiry restores the state the host was in before the window, never a fixed
-       `closed`.** `qualify` is only ever entered from `closed` (from `open` it would refuse real
-       senders, and `open` already admits any test source), so the inventory refuses a `qualify`
-       line on a host whose current state is `open`, and expiry returns to `closed`. If a later
+       **Expiry returns to `closed`.** `qualify` is only ever entered from `closed` (from
+       `open` it would refuse real senders, and `open` already admits any test source), so the
+       inventory refuses a `qualify` line on a host whose current state is `open`. If a later
        change ever allows `qualify` from `open`, its expiry must put the `open` rules back in the
        same atomic ruleset change that removes the window, with no moment where neither applies.
      - `open`: accept rules for any source.
@@ -1169,9 +1168,9 @@ firewall admits 9100 from that address only.
 | Closed-port regression | Fleet monitor | Always, until go | 25 closed on IPv4 and IPv6 |
 | Qualification load (both configurations) | Step 9 | Before go | Sizing pass criteria |
 | Peer IP preservation, private path | Step 10 | Before go | Rspamd and the probe budget see the sender's private IPv4 address (Hetzner private networks are IPv4 only) |
-| Peer IP preservation, public path | Step 10a | Before go if 10a runs before step 13, otherwise at 10a | Rspamd and the probe budget see the sender's public address on IPv4 and IPv6 |
+| Peer IP preservation, public path | Step 10a | Before go if 10a runs before step 13; otherwise at 10a, under the owner's accepted residual risk (Owner decision 5) | Rspamd and the probe budget see the sender's public address on IPv4 and IPv6 |
 | Feedback listener, private path | Step 10 (if option A and MX 1 has `qfb4`) | Before go | Feedback addresses reach only the feedback listener, and mailbox addresses only the mailbox one, at the private addresses; mixed recipient lists refused |
-| Feedback listener, public path | Step 10a (if option A) | Before go if 10a runs before step 13, otherwise at 10a | The same separation on IPv4 and IPv6 at the public addresses |
+| Feedback listener, public path | Step 10a (if option A) | Before go if 10a runs before step 13; otherwise at 10a, under the owner's accepted residual risk (Owner decision 5) | The same separation on IPv4 and IPv6 at the public addresses |
 | Cell outage drill | Step 10 | Before go | Stopping the cell's receiving tier gives `451` at `RCPT`; recovery delivers the retry |
 | Gateway revocation drill | Step 10 | Before go | `receiving gateway revoke` cuts the MX off on the next connection (RS:549) |
 | No mail at rest | Step 10, then quarterly | Before go | Canary search finds nothing after normal runs, `SIGKILL` and OOM |
@@ -1196,7 +1195,11 @@ firewall admits 9100 from that address only.
    Usagi, with no SSH from the renewer into the MX and no DNS credential on the MX ("SMTP
    certificate").
 5. **Qualification window:** approved (17 Dec: run over Hetzner's private network now, receiving
-   may open on that result, and a public-path check repeats next month; step 10a), with six
+   may open on that result, and a public-path check repeats next month; step 10a). **Accepted
+   residual risk:** if receiving opens before 10a, the IPv6 path (per-peer `/64` aggregation and
+   IPv6 peer-IP preservation) and the public-path feedback separation are first exercised at 10a,
+   after real mail flows. The owner accepted this on 17 Dec ("Internal test now, public later");
+   10a's checks are then post-go checks, not gates for step 13. The window uses six
    short-lived cloud VMs as load sources, deleted
    after the window. Port 25 admits only them during the window.
 6. **Outbound HTTPS from the MX:** the package mirror and GHCR only, always on.
