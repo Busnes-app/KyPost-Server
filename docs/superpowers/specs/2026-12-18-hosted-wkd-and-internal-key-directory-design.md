@@ -962,11 +962,15 @@ Single-tenant installs keep today's ladder, as the golden test requires.
     matching revocation answers the same `null` after the same single indexed read. KyPost
     takes the fingerprints from the caller's own contact pins, never from a request body, and sends
     at most two.
-  - **Every other address:** one public WKD fetch through the existing client (FETCH:130-265), only
-    where discovery is enabled and the address is not suppressed, the same gates as discovery.
-    The body is read only for key and subkey revocations of the pinned primary fingerprints,
-    verified against the pinned key; any other certificate in it is ignored by the re-check and
-    changes no pin.
+  - **Every other address:** one public WKD fetch using the existing client's bounded, SSRF-safe
+    HTTP fetch (FETCH:130-265), only where discovery is enabled and the address is not
+    suppressed, the same gates as discovery. The re-check does **not** go through
+    `fetchWKDKeys`, which drops revoked certificates and keeps only usable keys: it takes the raw
+    response body from the same fetch and parses every certificate in it, revoked ones
+    included. The body is read only for key and subkey revocations of the pinned primary
+    fingerprints, verified against the pinned key; any other certificate in it is ignored by the
+    re-check and changes no pin. An answer holding only the pinned key's revoked certificate
+    therefore marks the pin revoked.
   - Keyserver lookups are not used for re-checks.
 - **How often.** A re-check runs inside `resolve`, so compose (`POST /api/pgp/recipients/resolve`),
   send and keyserver resolve all share it. It runs only when the contact's
@@ -1240,6 +1244,10 @@ mask that PR 2 persists, so it follows PR 2.
     window; compose blocks encryption to that pin, sends nothing to that recipient, encrypted or
     plain, and shows it as revoked (mutation: return the usable pin before the re-check, and the
     test fails). Repeat through mail send and a scheduled send;
+  - the outside WKD server serves **only** the pinned key's revoked certificate (no usable key):
+    after the window the re-check still marks the pin revoked and compose blocks (mutation:
+    route the re-check through `fetchWKDKeys`, which drops revoked certificates, and the test
+    fails);
   - inside the window no re-check call is made; outside it exactly one is made per pinned
     recipient;
   - a re-check that times out, errors or gets 429 leaves the pin usable and does not advance
