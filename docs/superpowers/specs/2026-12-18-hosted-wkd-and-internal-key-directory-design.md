@@ -261,6 +261,15 @@ Added once per binding, beside the CD records:
 - **The snapshot is unknown until loaded.** Until the first feed load succeeds, or when the last
   successful load is older than 10 minutes, every request gets the miss answer and a health alert
   fires. Serving a stale snapshot past that would serve opted-out keys.
+  - **Why 10 minutes and not the 48-hour lease:** during a KyIdentity outage, a user's opt-out is
+    queued at their own cell and cannot reach any other cell's snapshot. Dropping stale snapshots
+    is the only way every cell honours it within minutes. Serving the last good snapshot up to the
+    lease would keep a withdrawn key public for up to 48 hours.
+  - **The cost:** a KyIdentity outage longer than 10 minutes hides every hosted WKD key,
+    install-wide. Correspondents' pinned keys and the internal directory's own retries are
+    unaffected. New WKD lookups miss and fall back to the keyserver or to the plaintext pickup
+    path. KyIdentity runs replicated, and its deploys stay under that window.
+  - Choosing availability instead is Question 14.
 
 ### Rate limits and logging
 
@@ -614,3 +623,4 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
     and KyIdentity record it as their own invariant? This design relies on the hold and on
     KyPost never reusing an address.
 13. **Re-confirm after a restore.** A cell restore withdraws every hosted publication until each user opts in again (fail closed, "Opting out"). Is that acceptable, or should restores be rare enough that a softer rule is worth its risk?
+14. **Stale public snapshot.** When the KyIdentity feed is unreachable, should cells stop serving public WKD after 10 minutes (the recommendation: an opt-out queued during the outage is honoured within minutes), or keep serving the last good snapshot for longer (WKD keeps working through a long outage, but a withdrawn key stays public until the feed returns)?
