@@ -730,8 +730,11 @@ supersedes the earlier 90-day, removed-with-the-row rule; §6 "Superseded for sa
   domain lapse, suspension, conflict, lease expiry and the restore delete-all
   (`DELETE ...?all=1`) remove rows, never `key_revocations`.
 - **Address-keyed answers stop with the row.** While a `live` row exists, public WKD hits and
-  internal lookups append the `cert` of revocations whose `address` is the row's and whose
-  `scopes` match, newest first, at most 8, which keeps the answer size bounded. With no row they
+  internal lookups append the `cert` of revocations whose `address` is the row's, whose `sub` is
+  the live row's `sub` (the same owner), and whose `scopes` match, newest first, at most 8, which
+  keeps the answer size bounded. A revocation retained from an earlier owner of a reassigned
+  address (after its hold period) is never appended to the new owner's answers; it stays
+  readable only through the fingerprint re-check. With no row they
   answer the same miss as ever (§2 "Identical answers"), so retention reveals nothing to anyone
   who asks by address.
 - **Only the fingerprint re-check reads it after that** (§3 "Revocation re-check of pinned
@@ -1323,6 +1326,10 @@ mask that PR 2 persists, so it follows PR 2.
     window; compose blocks encryption to that pin, sends nothing to that recipient, encrypted or
     plain, and shows it as revoked (mutation: return the usable pin before the re-check, and the
     test fails). Repeat through mail send and a scheduled send;
+  - an address with a retained revocation is reassigned after its hold period and the new owner
+    opts in: the new owner's public WKD and internal answers contain no certificate of the
+    previous owner, while the previous owner's correspondents' fingerprint re-check still returns
+    the revocation (mutation: drop the `sub` match, and the test fails);
   - the outside WKD server serves **only** the pinned key's revoked certificate (no usable key):
     after the window the re-check still marks the pin revoked and compose blocks (mutation:
     route the re-check through `fetchWKDKeys`, which drops revoked certificates, and the test
