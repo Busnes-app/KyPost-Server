@@ -111,8 +111,10 @@ Three facts drive the design:
   nothing about consent.
   - Two new fields, `HostedPublishPublic` and `HostedPublishInternal`, carry the opt-ins. Each is
     absent (off) by default.
-  - They are set only by a new step-up-gated route, `PUT /api/pgp/directory/opt-in`. The general
-    settings route ignores them on write.
+  - They are set only by a new route, `PUT /api/pgp/directory/opt-in`. The general settings route
+    ignores them on write.
+  - That route asks for a step-up only when a field turns **on**. Turning a field off needs only
+    the session, so a user whose step-up has lapsed can still withdraw.
   - Each stored opt-in records when it was made, so a restored or migrated file cannot invent one.
   - Turning the feature flag on publishes no one. An account with legacy `PublishWKD: true` has
     no directory row, and gets the WKD miss, until it opts in through the new route.
@@ -310,13 +312,14 @@ One table, `key_directory`:
 | `domain`, `hu` | For the public feed. `hu` = WKD hash of the local part (FETCH:24-43). |
 | `org_id`, `sub` | Owner. `home_region` is read from the org, never stored twice. |
 | `public`, `internal` | Scope flags. A row with both false is deleted. |
-| `certs` | Binary transferable public keys: v4, then v6 when present. At most 8 and 64 KiB. |
+| `public_certs` | What public WKD serves: the v4 certificate, plus v6 only when `PublishWKDV6` is on. Empty when `public` is false. |
+| `internal_certs` | What internal lookups return: v4, plus v6 whenever the user has one. Empty when `internal` is false. |
 | `fingerprints` | For audit and KT later. |
 | `revision`, `expires_at` | See "Opting out". |
 | `state` | `live` or `conflict`. |
 
 - **Write API (KyPost only):** `PUT /api/suite/v1/key-directory` and
-  `DELETE /api/suite/v1/key-directory` with `{sub, address, public, internal, certs, revision}`.
+  `DELETE /api/suite/v1/key-directory` with `{sub, address, public, internal, public_certs, internal_certs, revision}`.
   `404` on a single-tenant install.
 - **Writes are bound to the owning cell.** The shared `kypost` client credential (SD:251-256)
   cannot write.
@@ -355,7 +358,7 @@ One table, `key_directory`:
   conflict row answers as a miss on every read and raises a staff alert. It never takes the
   newer writer's key.
 - **Public feed:** `GET /api/suite/v1/key-directory/public?since=&cursor=&limit=` pages
-  `{domain, hu, certs, revision, expires_at}` for `public` rows in `live` state, plus
+  `{domain, hu, public_certs, revision, expires_at}` for `public` rows in `live` state, plus
   `{domain, hu, revision, removed: true}` deletions. Same pattern and ETag as `org-domains`. It
   carries no separate `address`, `sub` or `org_id`. The certificates' User IDs name the address,
   which the user published. Cells keep the result in memory only.
@@ -396,7 +399,7 @@ KyPost → KyIdentity:
     cells. The refusal happens before any directory read or budget charge, and answers the same
     404 as a disabled route.
   - A compromised cell can therefore spend only its own users' budgets.
-- KyIdentity rate limits on `sub` and on `sub`'s org (below). It answers `{"certs": "…"}` for an
+- KyIdentity rate limits on `sub` and on `sub`'s org (below). It answers `{"certs": "…"}` (the row's `internal_certs`) for an
   `internal` row in `live` state whose org is not the caller's own, and `{"certs": null}` for
   everything else.
 
@@ -546,7 +549,7 @@ Flags, all off by default:
 | # | Repo | PR | Depends on |
 |---|---|---|---|
 | 1 | KyIdentity-server | Per-cell directory-writer credentials bound to `KY_CELLS`, `key_directory` table, write, public feed and lookup routes, limits, cleanup on erase, org deletion, domain state and suspension, org policy, audit | brookweed's domain table |
-| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by the step-up-gated `PUT /api/pgp/directory/opt-in` (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
+| 2 | KyPost-Server | Hosted opt-in fields `HostedPublishPublic` and `HostedPublishInternal`, set only by `PUT /api/pgp/directory/opt-in` (step-up to turn on, none to turn off) (legacy `PublishWKD` ignored in multi mode), org policy read, `provenAddresses` for publication, writer with revision, pending retry and daily reconcile, deletion hooks, `iphash` limiter keys | 1 |
 | 3 | KyPost-Server | Public snapshot (feed poller, 10-minute staleness gate) and multi-mode `handleWKD` from the snapshot, identical misses, per-cell miss cap | 1 (independent of 2) |
 | 4 | KyPost-Server | `POST /api/pgp/directory/lookup`, the `internal` tier, ladder reorder, contact source `internal` | 1, 2 |
 | 5 | ky-kubernetes | `openpgpkey.krotrimail.com` and `wkd.<region>.krotrimail.com` routes, certificate push for custom `openpgpkey.<domain>` names, delegated `acme.krotrimail.com` zone, drop `ClientHost`/`ClientAddr` from the access log | 3 |
@@ -576,6 +579,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   - tombstones: a queued pre-opt-out write replayed months later is refused while the `sub` exists. After the `sub` is erased, a replay naming it is refused as inactive, and the tombstone's removal re-publishes nothing (mutation: purge tombstones on a timer, and the replay test fails);
   - a lease expires 48 hours after its last renewal. A renewal at the stored revision extends it without changing content, and a renewal at any other revision is refused;
   - deletion, erase, org deletion, domain lapse and suspension each remove the row.
+- **Scopes stay separate (PR 1, 2, 3):** a user opted into both scopes with `PublishWKDV6` off gets a public WKD answer and feed entry with no v6 certificate, while internal lookups return v6. Flipping `internal` to `public` does the same. Turning a scope off with no step-up succeeds, and turning one on without a step-up is refused.
 - **No inherited consent (PR 2, 3):** seed accounts with legacy `PublishWKD: true` (absent and explicit), then turn both flags on. No directory row is written, and WKD answers the miss. `PUT /api/pgp/discovery/settings` with the new fields in its body changes nothing. Only a step-up opt-in creates the row. Mutation: read `PublishWKD` in the hosted writer, and the test fails.
 - **Cell binding (PR 1):** in a two-cell test, a write, renewal, delete or lookup from cell A naming an address or `sub` whose org is homed in cell B is refused before any directory read or budget charge. A high-revision write from A changes nothing, and lookups and the public feed stay the same. Cell B's next write still succeeds. The shared `kypost` credential cannot write. After a restore, cell B's fresh step-up opt-in gets the 409 floor and succeeds on its one retry, while a queued pre-restore opt-in retry that gets a 409 is dropped and clears the local opt-in. Mutation: drop the `home_region` check, and the test fails.
 - **Ownership (PR 1, 2):** a send-as alias that is not DKIM-proven, an IMAP username, a second
