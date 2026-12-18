@@ -136,13 +136,20 @@ Three facts drive the design:
     push a row's revision floor up and lock the owner out.
   - After a restore, the owning cell reads the stored revision of its own rows and continues from
     the higher of the two values, so a restored cell is never locked out of its own rows.
-- **Leases bound the worst case.** Every row has `expires_at`, 24 hours after its last write. The
-  owning cell re-writes each live row once a day (the reconcile below). A row the owning cell has
-  lost track of, for example after a restore or a dead cell, stops being served within 24 hours.
+- **Leases bound the worst case.** Every row has `expires_at`, 48 hours after its last write or
+  renewal.
+  - The owning cell renews each live row once a day with
+    `POST /api/suite/v1/key-directory/renew` `{address, revision}`. A renewal only moves
+    `expires_at`, only for a row whose stored revision equals the given one, and goes through the
+    same cell binding as a write. It never changes content, so it cannot resurrect anything, and
+    it needs no revision bump.
+  - One missed daily renewal does not expire a healthy row.
+  - A row the owning cell has lost track of, for example after a restore or a dead cell, stops
+    being served within 48 hours.
 - **Propagation, normal case:** the row is gone from KyIdentity at once and from internal lookups
   at once. Public snapshots poll every 60 s. Public answers carry `max-age=300`. Worst case for a
   public cache: about 6 minutes. With KyIdentity down, removal waits for the pending retry, bounded
-  by the 24-hour lease.
+  by the 48-hour lease.
 - **Opting out is not revocation.** Correspondents who already pinned the key keep it. The UI
   says so, and points to key revocation for that case.
 
@@ -339,7 +346,12 @@ KyPost → KyIdentity:
 
 `POST /api/suite/v1/key-directory/lookup` `{"sub": "<caller>", "address": "…"}`
 
-- `kypost` client only.
+- **Bound to the caller's cell.** The lookup uses the same per-cell credential as writes (see
+  "Write API"). The shared `kypost` credential has no access to the directory.
+  - KyIdentity refuses a lookup whose `sub` belongs to an org homed outside that credential's
+    cells. The refusal happens before any directory read or budget charge, and answers the same
+    404 as a disabled route.
+  - A compromised cell can therefore spend only its own users' budgets.
 - KyIdentity rate limits on `sub` and on `sub`'s org (below). It answers `{"certs": "…"}` for an
   `internal` row in `live` state whose org is not the caller's own, and `{"certs": null}` for
   everything else.
@@ -401,8 +413,8 @@ client ──► caller cell KyPost ──► KyIdentity key_directory ◄──
   credential, and KyIdentity refuses a write for any org homed outside that credential's cells. A
   compromised cell can therefore substitute keys only for its own orgs' users, which it can
   already do today through its own WKD and mail. It cannot touch another cell's rows or their
-  revisions. Lookups still use the shared `kypost` credential, which is read-only for this
-  directory and always names a `sub`.
+  revisions. Lookups use the same per-cell credential and may name only a `sub` homed in that
+  cell, so a compromised cell cannot borrow other cells' users' lookup budgets.
 
 ### Key transparency
 
@@ -420,8 +432,10 @@ client ──► caller cell KyPost ──► KyIdentity key_directory ◄──
 New order in `resolveRecipient` and `keyResolver.resolve` (RES:227-294, PQC:141-161):
 
 1. **Pinned contact key** (`verified`): unchanged. No lookup runs.
-2. **Same-org PQ** (`internalPQIndexFor`): moved ahead of WKD for same-org addresses, so an
-   internal address never triggers a public lookup. The behaviour is otherwise unchanged.
+2. **Same-org PQ** (`internalPQIndexFor`): in multi mode only, moved ahead of WKD for same-org
+   addresses, so an internal address never triggers a public lookup. Single-tenant installs keep
+   today's order (contact → WKD → keyserver, then same-org PQ, PQC:141-161), so the resolver
+   golden test holds. The behaviour is otherwise unchanged.
 3. **Cross-org internal directory**, new tier `internal`. It runs only when:
    - the resolver's `internalLookup` is true (the device or step-up rule under "Lookup endpoint");
    - discovery is enabled;
@@ -465,7 +479,7 @@ New order in `resolveRecipient` and `keyResolver.resolve` (RES:227-294, PQC:141-
 | **Existence oracle** (status, body, headers, timing) | One code path and one answer for every miss. The public path makes no blocking call. The internal path does one indexed read for hit and miss. Tests compare bytes and assert no I/O. | Network jitter swamps the hit/miss difference, and a hit reveals the key anyway. |
 | **Cross-org privacy** | `internal` rows are never in a feed. Lookups are by named `sub`. Own-org answers a miss. The org policy can forbid. | KyIdentity learns which Krotri addresses a user looks up. It already knows the directory. No log keeps it. |
 | **Key substitution** by a hostile writer | KyPost proves the address. KyIdentity checks the UID. Writes are bound to the cell that homes the org (per-cell credential). Conflict serves nothing. TOFU pins. | A compromised KyIdentity, or the owning cell for its own orgs, can serve a wrong key to a first-time correspondent until KT (gap above). |
-| **Opt-out races** | Remove before success, monotonic revision, 24-hour lease, 60 s feed, 300 s cache | A lookup in flight during opt-out can still return the key once. Pinned copies stay with correspondents. |
+| **Opt-out races** | Remove before success, monotonic revision, 48-hour lease renewed daily, 60 s feed, 300 s cache | A lookup in flight during opt-out can still return the key once. Pinned copies stay with correspondents. |
 | **DoS** | Public: in-memory answers, per-client and per-cell caps, no fan-out. Internal: KyIdentity limits before any read. | A large botnet can push the public path to its 429 cap. Mail is unaffected. |
 | **Hosted logging rule** | No per-request KyPost logs. `iphash` limiter keys. Traefik `ClientHost` dropped. | None known. |
 | **Tombstones and reuse** | Rows deleted on removal, erase, domain lapse and suspension. 13-month hold. New owners start opted out, and a new key triggers `key_changed`. | None known. |
@@ -512,10 +526,10 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
   - removal before success;
   - a lower-revision write after a delete is refused (mutation: drop the check, and the test
     fails);
-  - a lease expires on its own;
+  - a lease expires 48 hours after its last renewal. A renewal at the stored revision extends it without changing content, and a renewal at any other revision is refused;
   - deletion, erase, org deletion, domain lapse and suspension each remove the row.
 - **No inherited consent (PR 2, 3):** seed accounts with legacy `PublishWKD: true` (absent and explicit), then turn both flags on. No directory row is written, and WKD answers the miss. `PUT /api/pgp/discovery/settings` with the new fields in its body changes nothing. Only a step-up opt-in creates the row. Mutation: read `PublishWKD` in the hosted writer, and the test fails.
-- **Cell binding (PR 1):** in a two-cell test, a write or delete from cell A for an address whose org is homed in cell B is refused. A high-revision write from A changes nothing, and lookups and the public feed stay the same. Cell B's next write still succeeds. The shared `kypost` credential cannot write. A restored cell B resumes from the stored revision. Mutation: drop the `home_region` check, and the test fails.
+- **Cell binding (PR 1):** in a two-cell test, a write, renewal, delete or lookup from cell A naming an address or `sub` whose org is homed in cell B is refused before any directory read or budget charge. A high-revision write from A changes nothing, and lookups and the public feed stay the same. Cell B's next write still succeeds. The shared `kypost` credential cannot write. A restored cell B resumes from the stored revision. Mutation: drop the `home_region` check, and the test fails.
 - **Ownership (PR 1, 2):** a send-as alias that is not DKIM-proven, an IMAP username, a second
   claimant, a certificate without the UID, and a custom domain not `verified` for the org are each
   refused.
@@ -526,7 +540,7 @@ PRs 2 to 4 stay separate because they can be reviewed independently. Each is bra
     session and no recent step-up (and with an MCP token), make **no** KyIdentity call for an
     internal-only cross-org address. With a paired device they make exactly one. A fake KyIdentity
     counts the calls. Mutation: default `internalLookup` to true, and the test fails;
-  - the ladder order;
+  - the ladder order in multi mode, and a single-tenant install with two local accounts and a WKD-published recipient resolving exactly as today (golden);
   - an outside domain never reaches KyIdentity;
   - an `internal` answer that disputes a pin is `key_changed`;
   - the v6 choice;
