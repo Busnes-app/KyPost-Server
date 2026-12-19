@@ -190,9 +190,9 @@ func WithCleanReadOnlyPGX(ctx context.Context, fn func(context.Context, *pgx.Con
 	return pgdialect.WithCleanReadOnlyPGX(ctx, p, fn)
 }
 
-// SharedAcquireCount returns the cumulative connection acquire count of the
+// SharedAcquireCountForTest returns the cumulative connection acquire count of the
 // process's shared PostgreSQL pool (0 when no pool is open).
-func SharedAcquireCount() int64 {
+func SharedAcquireCountForTest() int64 {
 	s := current()
 	if s.err != nil || s.url == "" {
 		return 0

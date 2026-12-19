@@ -38,6 +38,29 @@ type meSnapshot struct {
 	filePolicyErr  error
 }
 
+// meDetail is an optional request-scoped carrier populated by currentUser for
+// handleMe so /api/auth/me reuses the live user, session, encryption setup,
+// subscriber ID, and outbound file policy without duplicate lookups.
+type meDetail struct {
+	user         users.User
+	sess         Session
+	subscriberID string
+	setup        encryptionSetup
+	setupErr     error
+	me           *meSnapshot
+}
+
+type meDetailKey struct{}
+
+func withMeDetail(ctx context.Context, d *meDetail) context.Context {
+	return context.WithValue(ctx, meDetailKey{}, d)
+}
+
+func meDetailFromContext(ctx context.Context) *meDetail {
+	d, _ := ctx.Value(meDetailKey{}).(*meDetail)
+	return d
+}
+
 // authSnapshotPG holds the live PostgreSQL state read in one clean read-only
 // transaction for currentUserDetail / handleMe.
 type authSnapshotPG struct {

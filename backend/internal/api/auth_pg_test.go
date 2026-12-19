@@ -292,7 +292,7 @@ func TestHandleMePGCoalescedRoundTrips(t *testing.T) {
 		srv.disableAuthBatchPG = disableBatch
 		defer func() { srv.disableAuthBatchPG = false }()
 		lat := make([]time.Duration, N)
-		before := dbbackend.SharedAcquireCount()
+		before := dbbackend.SharedAcquireCountForTest()
 		for i := range N {
 			start := time.Now()
 			code, body := callMeJSON(t, srv, tok)
@@ -301,7 +301,7 @@ func TestHandleMePGCoalescedRoundTrips(t *testing.T) {
 				t.Fatalf("disableBatch=%v iter %d: %d %#v", disableBatch, i, code, body)
 			}
 		}
-		after := dbbackend.SharedAcquireCount()
+		after := dbbackend.SharedAcquireCountForTest()
 		sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
 		return float64(after-before) / float64(N), lat[N/2], lat[(N*95)/100]
 	}
@@ -320,7 +320,7 @@ func TestHandleMePGCoalescedRoundTrips(t *testing.T) {
 	}
 
 	// Also assert currentUser alone executes in exactly 1 pool acquire per request.
-	beforeCU := dbbackend.SharedAcquireCount()
+	beforeCU := dbbackend.SharedAcquireCountForTest()
 	for i := range N {
 		req := httptest.NewRequest(http.MethodGet, "/api/mailboxes", nil)
 		req.Pattern = "GET /api/mailboxes"
@@ -329,7 +329,7 @@ func TestHandleMePGCoalescedRoundTrips(t *testing.T) {
 			t.Fatalf("currentUser iter %d: ok=%v err=%v", i, ok, err)
 		}
 	}
-	afterCU := dbbackend.SharedAcquireCount()
+	afterCU := dbbackend.SharedAcquireCountForTest()
 	if got := float64(afterCU-beforeCU) / float64(N); got != 1.0 {
 		t.Fatalf("batched currentUser acquires/req = %.2f, want exactly 1.0", got)
 	}
