@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -17,17 +19,27 @@ import (
 )
 
 // One process, one pool. Every store handle (Open, Pool) and the catalog borrow server
-// connections from a single pgxpool per database URL, of KYPOST_DATABASE_POOL_SIZE
-// connections, all opened at start and kept open. A handle keeps no idle connection of its
-// own, so neither a store, an org nor a client session holds one between statements. Each
-// borrow is scoped to its store's schema and checked, and each release resets the session
-// (pgdialect.NewPool, scope); docs/superpowers/specs/2026-11-20-tenancy-design.md,
+// connections from a single pgxpool per database URL, bounded by KYPOST_DATABASE_POOL_SIZE
+// (default 16) with a warm idle floor of KYPOST_DATABASE_MIN_CONNS (default min(size, 4))
+// and 5-minute idle burst reclamation. A handle keeps no idle connection of its own, so
+// neither a store, an org nor a client session holds one between statements. Each borrow
+// is scoped to its store's schema and checked, and each release resets the session
+// (pgdialect.NewPoolWithOptions, scope); docs/superpowers/specs/2026-11-20-tenancy-design.md,
 // "Database connections".
 
-// EnvPoolSize is the server connections one process holds on Postgres.
+// EnvPoolSize is the maximum server connections one process opens on Postgres.
 const EnvPoolSize = "KYPOST_DATABASE_POOL_SIZE"
 
-const defaultPoolSize = 16
+// EnvMinConns is the warm idle connection floor one process keeps open on Postgres.
+// Defaults to min(PoolSize, 4) so first requests hit warm connections without pinning
+// the entire pool size at idle across multi-replica PgBouncer session pools.
+const EnvMinConns = "KYPOST_DATABASE_MIN_CONNS"
+
+const (
+	defaultPoolSize        = 16
+	defaultWarmFloor       = 4
+	defaultMaxConnIdleTime = 5 * time.Minute
+)
 
 // NativePoolMinimum leaves room for liveness, two elected roles, a directory fence,
 // the authority transaction and a document read nested under that transaction.
@@ -46,6 +58,9 @@ func CheckNativePool(native bool) error {
 	}
 	if n < NativePoolMinimum {
 		return fmt.Errorf("%s must be at least %d with native mail on PostgreSQL; use the default %d and budget all process pools", EnvPoolSize, NativePoolMinimum, defaultPoolSize)
+	}
+	if _, err := PoolMinConns(n); err != nil {
+		return err
 	}
 	return nil
 }
@@ -72,13 +87,31 @@ func PoolSize() (int, error) {
 	return n, nil
 }
 
-// Test hooks (SharedPoolForTest): a size below the configurable floor, and a cold pool.
+// PoolMinConns is KYPOST_DATABASE_MIN_CONNS: min(size, 4) by default, from 0 to size.
+func PoolMinConns(size int) (int, error) {
+	if coldForTest.Load() {
+		return 0, nil
+	}
+	raw := os.Getenv(EnvMinConns)
+	if raw == "" {
+		return min(size, defaultWarmFloor), nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > size {
+		return 0, fmt.Errorf("%s must be a whole number from 0 to %d (%s)", EnvMinConns, size, EnvPoolSize)
+	}
+	return n, nil
+}
+
+// Test hooks (SharedPoolForTest): a size below the configurable floor, a cold pool,
+// and an optional short idle timeout for burst-reclamation tests.
 var (
-	poolSizeForTest atomic.Int32
-	coldForTest     atomic.Bool
+	poolSizeForTest    atomic.Int32
+	coldForTest        atomic.Bool
+	maxConnIdleForTest atomic.Int64
 )
 
-// sharedLocked is the pool for rawURL, opened on first use and warm.
+// sharedLocked is the pool for rawURL, opened on first use with a bounded warm floor.
 func sharedLocked(rawURL string) (*pgxpool.Pool, error) {
 	if p := pools[rawURL]; p != nil {
 		return p, nil
@@ -87,11 +120,23 @@ func sharedLocked(rawURL string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
+	minConns, err := PoolMinConns(n)
+	if err != nil {
+		return nil, err
+	}
 	poolURL, err := multiTimeouts(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	p, err := pgdialect.NewPool(poolURL, n, !coldForTest.Load())
+	idleTime := defaultMaxConnIdleTime
+	if testing.Testing() {
+		idleTime = time.Duration(maxConnIdleForTest.Load())
+	}
+	p, err := pgdialect.NewPoolWithOptions(poolURL, pgdialect.PoolOptions{
+		MaxConns:        n,
+		MinConns:        minConns,
+		MaxConnIdleTime: idleTime,
+	})
 	if err != nil {
 		return nil, err
 	}

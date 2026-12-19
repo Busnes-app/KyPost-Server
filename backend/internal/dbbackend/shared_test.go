@@ -437,3 +437,117 @@ func TestReadOnlyServerConnectionIsDestroyed(t *testing.T) {
 		t.Fatal("the rejected connection was lent again")
 	}
 }
+
+func TestPoolMinConnsValidation(t *testing.T) {
+	t.Setenv(EnvMinConns, "")
+	if got, err := PoolMinConns(16); err != nil || got != defaultWarmFloor {
+		t.Fatalf("default PoolMinConns(16) = %d, %v; want %d", got, err, defaultWarmFloor)
+	}
+	if got, err := PoolMinConns(2); err != nil || got != 2 {
+		t.Fatalf("default PoolMinConns(2) = %d, %v; want 2", got, err)
+	}
+	for _, tc := range []struct {
+		raw  string
+		size int
+		want int
+		err  bool
+	}{
+		{"0", 16, 0, false},
+		{"2", 16, 2, false},
+		{"16", 16, 16, false},
+		{"-1", 16, 0, true},
+		{"17", 16, 0, true},
+		{"abc", 16, 0, true},
+	} {
+		t.Setenv(EnvMinConns, tc.raw)
+		got, err := PoolMinConns(tc.size)
+		if (err != nil) != tc.err || (!tc.err && got != tc.want) {
+			t.Errorf("PoolMinConns(%d) with %s=%q: got (%d, %v), want (%d, err=%v)", tc.size, EnvMinConns, tc.raw, got, err, tc.want, tc.err)
+		}
+	}
+}
+
+// TestSharedPoolIdleFloorAndBurstReclamation verifies that a 16-connection pool
+// pre-warms only the bounded idle floor (default 4, or KYPOST_DATABASE_MIN_CONNS),
+// bursts up to MaxConns under concurrent load, and reclaims idle burst connections
+// back to the warm floor after MaxConnIdleTime.
+func TestSharedPoolIdleFloorAndBurstReclamation(t *testing.T) {
+	t.Run("default-floor-burst-and-reclaim", func(t *testing.T) {
+		t.Setenv(EnvMinConns, "")
+		maxConnIdleForTest.Store(int64(300 * time.Millisecond))
+		t.Cleanup(func() { maxConnIdleForTest.Store(0) })
+
+		app := SharedPoolForTest(t, 16, true)
+		db, err := Open(orgStore(t, t.TempDir(), "org-idle"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		// Startup opens only the warm floor (4), not all 16.
+		if got := serverConns(t, app); got != defaultWarmFloor {
+			t.Fatalf("idle startup server connections = %d, want warm floor %d", got, defaultWarmFloor)
+		}
+
+		// Drive concurrent borrows to force burst expansion past the warm floor.
+		ctx := context.Background()
+		const burst = 10
+		ready := make(chan struct{}, burst)
+		release := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, burst)
+		for range burst {
+			wg.Go(func() {
+				c, err := db.Conn(ctx)
+				if err != nil {
+					errs <- err
+					return
+				}
+				defer c.Close()
+				if err := c.QueryRowContext(ctx, `SELECT count(*) FROM org_rows`).Scan(new(int)); err != nil {
+					errs <- err
+					return
+				}
+				ready <- struct{}{}
+				<-release
+			})
+		}
+		for range burst {
+			<-ready
+		}
+		peak := serverConns(t, app)
+		close(release)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if peak <= defaultWarmFloor || peak > 16 {
+			t.Fatalf("burst peak server connections = %d, want (%d, 16]", peak, defaultWarmFloor)
+		}
+
+		// After MaxConnIdleTime, burst connections close while the warm floor stays open.
+		deadline := time.Now().Add(5 * time.Second)
+		got := serverConns(t, app)
+		for got != defaultWarmFloor && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			got = serverConns(t, app)
+		}
+		if got != defaultWarmFloor {
+			t.Fatalf("post-idle server connections = %d (peak was %d), want reclaimed to warm floor %d", got, peak, defaultWarmFloor)
+		}
+	})
+
+	t.Run("configured-min-conns", func(t *testing.T) {
+		t.Setenv(EnvMinConns, "2")
+		app := SharedPoolForTest(t, 16, true)
+		db, err := Open(orgStore(t, t.TempDir(), "org-min2"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if got := serverConns(t, app); got != 2 {
+			t.Fatalf("server connections with %s=2: %d, want 2", EnvMinConns, got)
+		}
+	})
+}
