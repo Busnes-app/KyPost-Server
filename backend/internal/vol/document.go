@@ -154,6 +154,15 @@ func LockDeadline(ctx context.Context) (time.Time, bool) {
 	return d, ok && !d.IsZero()
 }
 
+// WithoutLockDeadline returns a context derived from ctx with any shared
+// LockDeadline cleared while preserving ctx's other values and cancellation.
+func WithoutLockDeadline(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithValue(ctx, lockDeadlineKey{}, time.Time{})
+}
+
 // Lock holds name's fence when path is under a fenced mount (table mode), shared for a
 // Shared mode, and otherwise path's original flock. Use the returned context for the
 // fenced work.

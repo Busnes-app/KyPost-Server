@@ -131,6 +131,10 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.nativeMail {
+			// The pre-write lock deadline has served its purpose once the directory
+			// write commits; clear it so post-commit provisioning keeps the held org
+			// fence and request cancellation without tripping an already-spent budget.
+			postWriteCtx := vol.WithoutLockDeadline(ctx)
 			reconcile := s.reconcileNativeSubject
 			if s.multiTenant() && users.TableMode(s.configDir) {
 				reconcile = s.reconcileNativeSubjectHeld
@@ -140,12 +144,12 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			var err error
 			switch {
 			case !s.multiTenant():
-				err = reconcile(ctx, settings.IssuerURL, u.ID)
+				err = reconcile(postWriteCtx, settings.IssuerURL, u.ID)
 			case status == sso.DirectoryAlreadyApplied:
 				s.kickProvisioning()
 				err = errProvisioningDeferred
 			default:
-				err = s.provisionInline(ctx, reconcile, settings.IssuerURL, u.ID)
+				err = s.provisionInline(postWriteCtx, reconcile, settings.IssuerURL, u.ID)
 			}
 			if err != nil {
 				if !errors.Is(err, errProvisioningDeferred) {
@@ -194,6 +198,9 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		}
 		existing, err := s.users.GetBySSOSubIssuer(settings.IssuerURL, u.ID)
 		if errors.Is(err, users.ErrNotFound) {
+			if err := s.ssoLifecycle.RaiseDirectoryTokenFenceHeld(ctx, settings.IssuerURL, u.ID, *u.Active, time.Now().Unix()+31); err != nil {
+				return false, err
+			}
 			return true, nil // retain the token fence even before local provisioning
 		}
 		if errors.Is(err, users.ErrNativeAccountConflict) {
@@ -205,8 +212,20 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		if !s.peerOrgAdmit(body, existing) {
 			return false, &syncRefusal{http.StatusUnprocessableEntity, errors.New("directory event refused: the subject is bound to another org")}
 		}
+		// Persist the ID-token revocation fence durably before revoking credentials
+		// so that a request cancellation or partial cleanup failure still leaves
+		// pre-reset ID tokens rejected before any retry.
+		if err := s.ssoLifecycle.RaiseDirectoryTokenFenceHeld(ctx, settings.IssuerURL, u.ID, *u.Active, time.Now().Unix()+31); err != nil {
+			return false, err
+		}
 		// Reset transport credentials; the directory identity remains a sign-in path.
-		return true, s.revokeUserCredentials(existing, "", true)
+		if err := s.revokeUserCredentials(existing, "", true); err != nil {
+			return false, err
+		}
+		if s.afterMFAResetCleanup != nil {
+			s.afterMFAResetCleanup()
+		}
+		return true, nil
 	})
 	var refusal *syncRefusal
 	switch {

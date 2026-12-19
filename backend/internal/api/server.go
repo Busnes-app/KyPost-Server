@@ -139,6 +139,10 @@ type Server struct {
 	// Test seams in handleNativeOIDCExchange, nil in production.
 	nativeExchangeBeforeDevicePersist func()
 	nativeExchangeBeforeSetupSession  func()
+	// afterMFAResetCleanup runs in applyVerifiedSync immediately after
+	// revokeUserCredentials finishes on a user.mfa_reset event, before the
+	// directory authority commits the new revision.
+	afterMFAResetCleanup func()
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error

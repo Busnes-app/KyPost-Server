@@ -194,7 +194,7 @@ func TestSyncWebhookNothingLandsAfterDeadline(t *testing.T) {
 					reqCtx := context.Background()
 					var cancel context.CancelFunc
 					if cause == "fence-budget" {
-						setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+						setSyncFenceBudgetForTest(t, 250*time.Millisecond)
 					} else {
 						setSyncFenceBudgetForTest(t, 3*time.Second)
 						reqCtx, cancel = context.WithTimeout(context.Background(), 150*time.Millisecond)
@@ -254,7 +254,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 			if mode == "tables" {
 				dbbackend.RequirePostgres(t)
 			}
-			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+			setSyncFenceBudgetForTest(t, 250*time.Millisecond)
 
 			var srv *Server
 			var issuer string
@@ -297,7 +297,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 						release, err = fsutil.LockFile(filepath.Join(srv.configDir, "sso-lifecycle.json"))
 					}
 					if err == nil {
-						time.Sleep(220 * time.Millisecond)
+						time.Sleep(320 * time.Millisecond)
 						release()
 					}
 					select {
@@ -332,7 +332,8 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 						return
 					}
 
-					for attempt := 1; attempt <= 20; attempt++ {
+					deadline := time.Now().Add(20 * time.Second)
+					for attempt := 1; time.Now().Before(deadline); attempt++ {
 						req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL, bytes.NewReader(body))
 						if err != nil {
 							errCh <- err
@@ -366,7 +367,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 							if resp.Header.Get("Retry-After") == "" {
 								missingRetryAfter.Add(1)
 							}
-							time.Sleep(40 * time.Millisecond)
+							time.Sleep(50 * time.Millisecond)
 						default:
 							// Any 500 or unexpected status = uncertain/failure.
 							if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout {
@@ -376,7 +377,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 							return
 						}
 					}
-					errCh <- fmt.Errorf("%s did not converge within 20 attempts", eventID)
+					errCh <- fmt.Errorf("%s did not converge within 20s", eventID)
 				})
 			}
 

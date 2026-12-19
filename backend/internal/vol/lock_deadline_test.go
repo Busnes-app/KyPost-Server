@@ -57,6 +57,17 @@ func TestLockHonorsSharedDeadlineAndReleasesAfterExpiry(t *testing.T) {
 		t.Fatalf("expired budget Lock err = %v, want ErrLockWait", err)
 	}
 
+	// Clearing the lock deadline lets post-commit work acquire locks while keeping cancellation.
+	cleared := WithoutLockDeadline(expiredCtx)
+	if _, ok := LockDeadline(cleared); ok {
+		t.Fatal("WithoutLockDeadline did not clear deadline")
+	}
+	if _, rel, err := Lock(cleared, path, FenceSSOLifecycle, Gated); err != nil {
+		t.Fatalf("Lock after WithoutLockDeadline failed: %v", err)
+	} else {
+		rel()
+	}
+
 	// A cancelled context must fail with context.Canceled immediately even when unlocked.
 	cancelled, cancel := context.WithCancel(parent)
 	cancel()

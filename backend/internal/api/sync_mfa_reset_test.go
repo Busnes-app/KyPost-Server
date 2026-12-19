@@ -189,3 +189,75 @@ func TestDirectoryMFAResetFencesPreResetDeviceTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectoryMFAResetCancelAfterCleanupRetainsTokenFence(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		name := "single"
+		if multi {
+			name = "multi"
+		}
+		t.Run(name, func(t *testing.T) {
+			srv, idp := nativeSignOnServer(t)
+			srv.pairingSecret = testSyncKey
+			profile := func() map[string]any {
+				if multi {
+					return orgUser("sso-sub-12345", orgA, true)
+				}
+				return scimUser("sso-sub-12345", "alice", true)
+			}
+			if multi {
+				makeMultiTenant(t, srv)
+			}
+			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "create", 1, profile()))
+			claims := func(issued int64, jti string) map[string]any {
+				c := deviceClaims(map[string]any{"iat": issued, "jti": jti})
+				if multi {
+					c["org_id"] = orgA
+				}
+				return c
+			}
+			issuance := time.Now().Unix()
+			idp.SetClaims(claims(issuance, "pre-reset-control"))
+			control := httptest.NewRecorder()
+			srv.handleNativeSignOn(control, signOnRequest(idp.IDToken()))
+			if control.Code != http.StatusOK {
+				t.Fatalf("pre-reset sign-in: %d %s", control.Code, control.Body.String())
+			}
+
+			idp.SetClaims(claims(issuance, "pre-reset-unused"))
+			preResetToken := idp.IDToken()
+
+			// Cancel the request right after credential cleanup finishes and before
+			// the final directory authority update commits.
+			reqCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			srv.afterMFAResetCleanup = cancel
+			rec := postDirectoryWithContext(t, reqCtx, srv, testSyncKey, "user.mfa_reset", "reset-canceled", 2, profile())
+			srv.afterMFAResetCleanup = nil
+			if rec.Code == http.StatusOK {
+				t.Fatalf("canceled mfa_reset unexpectedly returned 200: %s", rec.Body.String())
+			}
+
+			// Before any retry: RevokedBefore must already be durable while Revision
+			// remains at 1 so a retry still finishes cleanly.
+			fence, known, err := srv.ssoLifecycle.Directory(idp.URL(), "sso-sub-12345")
+			if err != nil || !known || fence.RevokedBefore == 0 || fence.Revision != 1 {
+				t.Fatalf("post-cancel directory state = %+v (known=%v err=%v), want RevokedBefore>0 Revision=1", fence, known, err)
+			}
+			rejected := httptest.NewRecorder()
+			srv.handleNativeSignOn(rejected, signOnRequest(preResetToken))
+			if rejected.Code != http.StatusForbidden || !strings.Contains(rejected.Body.String(), "directory access changed") {
+				t.Fatalf("pre-reset token before retry: %d %s, want 403 directory access changed", rejected.Code, rejected.Body.String())
+			}
+
+			// A subsequent retry of the exact same event must converge cleanly to Revision 2.
+			if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.mfa_reset", "reset-canceled", 2, profile())); got != sso.DirectoryApplied {
+				t.Fatalf("retry status = %q, want %q", got, sso.DirectoryApplied)
+			}
+			after, known, err := srv.ssoLifecycle.Directory(idp.URL(), "sso-sub-12345")
+			if err != nil || !known || after.Revision != 2 || after.RevokedBefore < fence.RevokedBefore {
+				t.Fatalf("post-retry directory state = %+v (known=%v err=%v)", after, known, err)
+			}
+		})
+	}
+}

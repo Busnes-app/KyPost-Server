@@ -226,11 +226,46 @@ func (s *LifecycleStore) applyDirectory(ctx context.Context, issuer string, ev s
 	})
 }
 
+// RaiseDirectoryTokenFenceHeld durably raises a subject's ID-token revocation
+// cutoff (RevokedBefore) while the caller already holds the exclusive directory
+// subject lock, without advancing the subject's revision or recording a replay
+// event. Callers use this before credential cleanup so that cancellation or
+// partial failure during cleanup still leaves pre-reset ID tokens rejected
+// before any retry.
+func (s *LifecycleStore) RaiseDirectoryTokenFenceHeld(ctx context.Context, issuer, subject string, active bool, cutoff int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.authority().Update(ctx, func(w authorityWriter) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		key := directoryKey(issuer, subject)
+		cur, existed := f.Directory[key]
+		if !existed {
+			cur.Active = active
+		}
+		if cur.RevokedBefore >= cutoff {
+			return nil
+		}
+		cur.RevokedBefore = cutoff
+		f.Directory[key] = cur
+		return w.PutLifecycle(f)
+	})
+}
+
 // applyDirectoryHeld runs applyDirectory's authority update while the caller
 // already holds LockDirectoryContext(ctx).
 func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if ev.Type == "user.mfa_reset" {
+		return s.applyDirectoryMFAResetHeld(ctx, issuer, ev, subject, revision, digest, active, resource, apply)
 	}
 	status := DirectoryAlreadyApplied
 	err := s.authority().Update(ctx, func(w authorityWriter) error {
@@ -270,19 +305,134 @@ func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, 
 			return ErrDirectoryConflict
 		}
 		if revision > prior.Revision {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			fence, err := apply()
 			if err != nil {
 				return err
 			}
 			state := DirectoryState{Resource: resource, Revision: revision, Digest: digest, Active: active, EventID: ev.ID, RevokedBefore: prior.RevokedBefore}
 			if fence {
-				cutoff := now
-				if ev.Type == "user.mfa_reset" {
-					// Cover the current second and the verifier's 30-second future
-					// skew, measured after credential cleanup has succeeded.
-					cutoff = time.Now().Unix() + 31
-				}
-				state.RevokedBefore = max(prior.RevokedBefore, cutoff)
+				state.RevokedBefore = max(prior.RevokedBefore, now)
+			}
+			if err := s.syncNativeDirectory(w, key, state); err != nil {
+				return err
+			}
+			f.Directory[key] = state
+			if f.RecoveryRepair != nil && f.RecoveryRepair.Issuer == issuer {
+				f.RecoveryRepair = nil
+			}
+			if f.RecoveryReceipt != nil && f.RecoveryReceipt.Challenge.Issuer == issuer {
+				f.RecoveryReceipt = nil
+			}
+			if f.RecoveryChallenge != nil && f.RecoveryChallenge.Issuer == issuer {
+				f.RecoveryChallenge = nil
+			}
+			status = DirectoryApplied
+		} else if err := ctx.Err(); err != nil {
+			return err
+		}
+		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
+		return w.PutLifecycle(f)
+	})
+	return status, err
+}
+
+// applyDirectoryMFAResetHeld runs user.mfa_reset outside an open authority
+// transaction during apply() so the handler can durably raise RevokedBefore
+// via RaiseDirectoryTokenFenceHeld before credential cleanup starts.
+func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
+	key := directoryKey(issuer, subject)
+
+	// Phase 1: check floors, replay ledger, and revision fence before any write.
+	var prior DirectoryState
+	var needsApply bool
+	var alreadyApplied bool
+	err := s.authority().View(ctx, func(r authorityReader) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := r.Lifecycle()
+		if err != nil {
+			return err
+		}
+		if floor, held := f.RecoveryFloors[key]; held && revision <= floor {
+			return ErrDirectoryConflict
+		}
+		if floor, held := f.ReleaseFloors[key]; held && floor.refuses(revision, active) {
+			return ErrDirectoryConflict
+		}
+		now := time.Now().Unix()
+		if seen, ok := f.Events[ev.ID]; ok && seen.ExpiresAt >= now {
+			if seen.Issuer != issuer || seen.Digest != digest {
+				return ErrDirectoryConflict
+			}
+			if !seen.Pending {
+				alreadyApplied = true
+				return nil
+			}
+		}
+		prior = f.Directory[key]
+		releaseEcho := prior.EventID == nativeReleaseEventID && !prior.Active && !active
+		if revision < prior.Revision || (revision == prior.Revision && digest != prior.Digest && !releaseEcho) {
+			return ErrDirectoryConflict
+		}
+		needsApply = revision > prior.Revision
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if alreadyApplied {
+		return DirectoryAlreadyApplied, nil
+	}
+
+	// Phase 2: apply local account/credential mutations while holding the
+	// exclusive directory subject lock without an open authority transaction,
+	// so user.mfa_reset can durably raise RevokedBefore before revoking credentials.
+	var fence bool
+	if needsApply {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		fence, err = apply()
+		if err != nil {
+			return "", err
+		}
+	}
+
+	// Phase 3: persist the updated directory state and replay event.
+	status := DirectoryAlreadyApplied
+	err = s.authority().Update(ctx, func(w authorityWriter) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		now := time.Now().Unix()
+		for id, e := range f.Events {
+			if e.ExpiresAt < now {
+				delete(f.Events, id)
+			}
+		}
+		if needsApply {
+			cur := f.Directory[key]
+			state := DirectoryState{
+				Resource:      resource,
+				Revision:      revision,
+				Digest:        digest,
+				Active:        active,
+				EventID:       ev.ID,
+				RevokedBefore: max(prior.RevokedBefore, cur.RevokedBefore),
+			}
+			if fence {
+				// Cover the current second and the verifier's 30-second future
+				// skew, measured after credential cleanup has succeeded.
+				cutoff := time.Now().Unix() + 31
+				state.RevokedBefore = max(state.RevokedBefore, cutoff)
 			}
 			if err := s.syncNativeDirectory(w, key, state); err != nil {
 				return err
