@@ -661,4 +661,63 @@ func TestJSONAuthorityCommitSecurityAndMonotonicity(t *testing.T) {
 			t.Fatalf("corrupt marker not removed: %v", err)
 		}
 	})
+
+	t.Run("transient-key-read-error-preserves-marker", func(t *testing.T) {
+		setupJSONAuthorityCommitSecretForTest(t)
+		f := v3Fixture(t)
+		writeV2ForTest(t, f.config)
+		life := NewLifecycleStore(f.config).staged()
+		key := directoryKey(nativeIssuer, "one")
+		beforeLedger, err := life.loadNative()
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextRev := beforeLedger.Accounts[key].Revision + 1
+		inactive := false
+		user := DirectoryUser{
+			Schemas:    []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
+			ID:         "one",
+			ExternalID: "one",
+			UserName:   "one",
+			Active:     &inactive,
+		}
+		user.Meta.Version = fmt.Sprintf(`W/"%d"`, nextRev)
+		ev := syncauth.Event{ID: "ev-key-err", Type: "user.deleted", At: time.Now()}
+		digest := EventDigest(ev.Type, []byte(`{"id":"one","active":false}`))
+
+		injected := errors.New("injected crash after ledger write")
+		jsonAuthorityAfterLedgerWriteHook = func() error { return injected }
+		t.Cleanup(func() { jsonAuthorityAfterLedgerWriteHook = nil })
+		if _, err := life.ApplyDirectoryUser(nativeIssuer, ev, user, digest, func() (bool, error) { return true, nil }); !errors.Is(err, injected) {
+			t.Fatalf("first apply err = %v, want injected", err)
+		}
+		jsonAuthorityAfterLedgerWriteHook = nil
+
+		commitPath := filepath.Join(f.config, JSONAuthorityCommitFile)
+		if _, err := os.Stat(commitPath); err != nil {
+			t.Fatalf("expected commit marker after crash: %v", err)
+		}
+
+		// Point TOTP_SECRET_KEY_FILE at a directory so LoadKey fails with a
+		// non-ErrNotExist I/O error (EISDIR), even under root. Recovery must
+		// return the error and keep the marker intact.
+		badKeyDir := t.TempDir()
+		t.Setenv("TOTP_SECRET_KEY_FILE", badKeyDir)
+		if _, _, err := life.Directory(nativeIssuer, "one"); err == nil {
+			t.Fatal("expected error when key read fails with non-ErrNotExist error")
+		}
+		if _, err := os.Stat(commitPath); err != nil {
+			t.Fatalf("transient key error must preserve commit marker: %v", err)
+		}
+
+		// Once the key is readable again, recovery rolls forward cleanly and removes the marker.
+		t.Setenv("TOTP_SECRET_KEY_FILE", "")
+		dirState, known, err := life.Directory(nativeIssuer, "one")
+		if err != nil || !known || dirState.Active || dirState.Revision != nextRev {
+			t.Fatalf("post-recovery directory state = %+v (known=%v err=%v), want rev=%d active=false", dirState, known, err, nextRev)
+		}
+		if _, err := os.Stat(commitPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("commit marker not removed after recovery: %v", err)
+		}
+	})
 }

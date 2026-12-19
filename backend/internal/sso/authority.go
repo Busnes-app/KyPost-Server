@@ -186,10 +186,18 @@ func directoryStateIsAdmin(d DirectoryState) bool {
 	return d.Resource != nil && HasAdminRole(d.Resource.Roles)
 }
 
-// jsonAuthorityCommitLifecycleMonotonic enforces defence-in-depth monotonicity
-// on live-volume recovery: recovery never lowers RevokedBefore, never weakens
-// revisions or floors, and never moves any user to a more permissive state
+// jsonAuthorityCommitLifecycleMonotonic enforces deliberate fail-closed
+// defence-in-depth monotonicity on live-volume recovery: recovery never lowers
+// RevokedBefore, never weakens revisions or floors, never drops an existing
+// directory fence, and never moves any user to a more permissive state
 // (re-enabling an inactive subject or escalating a non-admin to admin).
+//
+// This rejection of more-permissive transitions (such as a rehire or admin
+// promotion) during crash recovery is intentional: crash-marker replay must
+// never grant or restore access on its own. If a crash interrupts a rehire or
+// promotion between ledger and lifecycle writes, dropping the marker leaves
+// the narrower access state intact until KyIdentity's idempotent webhook retry
+// re-applies the event and converges both files.
 func jsonAuthorityCommitLifecycleMonotonic(cur, next lifecycleFile) bool {
 	if cur.NativeProvisioningInitialized && !next.NativeProvisioningInitialized {
 		return false
@@ -205,6 +213,8 @@ func jsonAuthorityCommitLifecycleMonotonic(cur, next lifecycleFile) bool {
 		if nextDir.RevokedBefore < curDir.RevokedBefore {
 			return false
 		}
+		// Deliberately fail closed on more-permissive transitions; KyIdentity
+		// retries interrupted rehire/promotion deliveries idempotently.
 		if !curDir.Active && nextDir.Active {
 			return false
 		}
@@ -277,7 +287,12 @@ func recoverJSONAuthorityCommit(lifePath string) error {
 	}
 	macKey, err := jsonAuthorityCommitMACKey()
 	if err != nil {
-		return dropJSONAuthorityCommit(commitPath, "mac_key_unavailable")
+		if errors.Is(err, os.ErrNotExist) {
+			return dropJSONAuthorityCommit(commitPath, "mac_key_unavailable")
+		}
+		// Preserve the marker on transient key-read errors (I/O, permissions,
+		// unmounted secret dir) so recovery can complete once the key returns.
+		return err
 	}
 	gotMAC, err := hex.DecodeString(rec.MAC)
 	if err != nil || !hmac.Equal(gotMAC, computeJSONAuthorityCommitMAC(macKey, lifePath, rec)) {
