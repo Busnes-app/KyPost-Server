@@ -499,3 +499,47 @@ func TestSyncWebhookErasedHeldLockAnswers503AndNoWrite(t *testing.T) {
 		}
 	})
 }
+
+// TestSyncWebhookSecurityEventBypassesCreateBurst proves that even when all
+// routine sync slots are saturated by a create/update burst, security events
+// (user.mfa_reset, user.deleted) still proceed immediately on the reserved slot.
+func TestSyncWebhookSecurityEventBypassesCreateBurst(t *testing.T) {
+	setSyncFenceBudgetForTest(t, 120*time.Millisecond)
+	srv := newDirectoryTestServer(t)
+
+	// Seed a user first while slots are free.
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "prio-seed", 1, scimUser("sub-prio", "priouser", true))); got != "applied" {
+		t.Fatalf("seed user.created = %q, want applied", got)
+	}
+
+	// Saturate all routine slots (cap-1) and matching total slots, leaving the
+	// single reserved security slot free.
+	nRoutine := cap(srv.syncRoutineSlots)
+	for range nRoutine {
+		srv.syncRoutineSlots <- struct{}{}
+		srv.syncWebhookSlots <- struct{}{}
+	}
+	defer func() {
+		for range nRoutine {
+			<-srv.syncWebhookSlots
+			<-srv.syncRoutineSlots
+		}
+	}()
+
+	// A routine create must answer 503 with Retry-After within syncFenceBudget.
+	recCreate := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.created", "prio-blocked-create", 1, scimUser("sub-blocked", "blocked", true))
+	if recCreate.Code != http.StatusServiceUnavailable {
+		t.Fatalf("routine create under saturated burst: status = %d (%s), want 503", recCreate.Code, recCreate.Body.String())
+	}
+	if recCreate.Header().Get("Retry-After") == "" {
+		t.Fatal("routine create 503 missing Retry-After")
+	}
+
+	// Security events (mfa_reset and deleted) still execute immediately on the reserved slot.
+	if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.mfa_reset", "prio-mfa-reset", 2, scimUser("sub-prio", "priouser", true))); got != "applied" {
+		t.Fatalf("security mfa_reset under saturated burst = %q, want applied", got)
+	}
+	if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.deleted", "prio-delete", 3, scimUser("sub-prio", "priouser", false))); got != "applied" {
+		t.Fatalf("security user.deleted under saturated burst = %q, want applied", got)
+	}
+}

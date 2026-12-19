@@ -498,7 +498,14 @@ func (s *LifecycleStore) syncAddressStates(l *nativeLedger, directory map[string
 	if len(l.Addresses) == 0 {
 		return inactive, nil
 	}
-	domains, err := NewNativeDomainStore(filepath.Dir(s.path)).ReadSet()
+	ds := NewNativeDomainStore(filepath.Dir(s.path))
+	var domains NativeDomainSet
+	var err error
+	if s.offline {
+		domains, err = ds.readSet()
+	} else {
+		domains, err = ds.ReadSet()
+	}
 	if err != nil {
 		return nil, err
 	}

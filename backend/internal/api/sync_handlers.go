@@ -39,29 +39,58 @@ func syncWebhookConcurrency() int {
 	return 4
 }
 
-func (s *Server) acquireSyncSlot(ctx context.Context, deadline time.Time) (func(), bool) {
-	if s.syncWebhookSlots == nil {
-		return func() {}, true
+func isSecuritySyncEvent(eventType string, u sso.DirectoryUser) bool {
+	if eventType == "user.mfa_reset" || eventType == "user.deleted" || eventType == "user.disabled" || eventType == "user.erased" {
+		return true
 	}
+	return u.Active != nil && !*u.Active
+}
+
+func waitSem(ctx context.Context, sem chan struct{}, deadline time.Time) bool {
 	select {
-	case s.syncWebhookSlots <- struct{}{}:
-		return func() { <-s.syncWebhookSlots }, true
+	case sem <- struct{}{}:
+		return true
 	default:
 	}
 	rem := time.Until(deadline)
 	if rem <= 0 {
-		return nil, false
+		return false
 	}
 	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {
-	case s.syncWebhookSlots <- struct{}{}:
-		return func() { <-s.syncWebhookSlots }, true
+	case sem <- struct{}{}:
+		return true
 	case <-ctx.Done():
-		return nil, false
+		return false
 	case <-timer.C:
+		return false
+	}
+}
+
+func (s *Server) acquireSyncSlot(ctx context.Context, security bool, deadline time.Time) (func(), bool) {
+	if s.syncWebhookSlots == nil {
+		return func() {}, true
+	}
+	var releaseRoutine func()
+	if !security && s.syncRoutineSlots != nil {
+		if !waitSem(ctx, s.syncRoutineSlots, deadline) {
+			return nil, false
+		}
+		releaseRoutine = func() { <-s.syncRoutineSlots }
+	}
+	if !waitSem(ctx, s.syncWebhookSlots, deadline) {
+		if releaseRoutine != nil {
+			releaseRoutine()
+		}
 		return nil, false
 	}
+	return func() {
+		<-s.syncWebhookSlots
+		if releaseRoutine != nil {
+			releaseRoutine()
+		}
+	}, true
 }
 
 func writeSyncBusy(w http.ResponseWriter) {
@@ -118,9 +147,11 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Bound total concurrency and lock/fence acquisition across org and directory
 	// locks well below the sender's 5-second timeout so contention answers 503
-	// before borrowing a pool connection or performing any write.
+	// before borrowing a pool connection or performing any write. Security events
+	// (disable, delete, mfa_reset, erased) skip syncRoutineSlots so at least one
+	// slot stays reserved for them during create/update bursts.
 	deadline := time.Now().Add(syncFenceBudget)
-	releaseSlot, ok := s.acquireSyncSlot(r.Context(), deadline)
+	releaseSlot, ok := s.acquireSyncSlot(r.Context(), isSecuritySyncEvent(event.Type, u), deadline)
 	if !ok {
 		writeSyncBusy(w)
 		return

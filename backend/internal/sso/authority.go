@@ -2,6 +2,7 @@ package sso
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -97,6 +98,52 @@ func (s *LifecycleStore) update(fn func(authorityWriter) error) error {
 // ledger is never older than the lifecycle it is checked against.
 type jsonAuthority struct{ path string }
 
+const jsonAuthorityCommitFile = ".sso-authority-commit.json"
+
+type jsonAuthorityCommit struct {
+	LedgerPath string          `json:"ledgerPath,omitempty"`
+	Ledger     json.RawMessage `json:"ledger,omitempty"`
+	LifePath   string          `json:"lifePath,omitempty"`
+	Life       json.RawMessage `json:"life,omitempty"`
+}
+
+// jsonAuthorityAfterLedgerWriteHook is a test seam called in jsonAuthority.Update
+// after native-provisioning.json is persisted and before sso-lifecycle.json is
+// persisted, to verify crash/error recovery via the commit marker.
+var jsonAuthorityAfterLedgerWriteHook func() error
+
+// recoverJSONAuthorityCommit finishes any interrupted two-file JSON authority
+// commit recorded in .sso-authority-commit.json before any reader or retry
+// inspects either file.
+func recoverJSONAuthorityCommit(lifePath string) error {
+	commitPath := filepath.Join(filepath.Dir(lifePath), jsonAuthorityCommitFile)
+	raw, err := os.ReadFile(commitPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var rec jsonAuthorityCommit
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return err
+	}
+	if rec.LedgerPath != "" && len(rec.Ledger) > 0 {
+		if err := fsutil.AtomicWriteFile(rec.LedgerPath, rec.Ledger, 0o600); err != nil {
+			return err
+		}
+	}
+	if rec.LifePath != "" && len(rec.Life) > 0 {
+		if err := fsutil.AtomicWriteFile(rec.LifePath, rec.Life, 0o600); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return fsutil.SyncDir(filepath.Dir(commitPath))
+}
+
 type jsonAuthorityTx struct {
 	path string
 
@@ -123,10 +170,16 @@ type jsonAuthorityTx struct {
 }
 
 func (a jsonAuthority) View(_ context.Context, fn func(authorityReader) error) error {
+	if err := recoverJSONAuthorityCommit(a.path); err != nil {
+		return err
+	}
 	return fn(&jsonAuthorityTx{path: a.path})
 }
 
 func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) error) error {
+	if err := recoverJSONAuthorityCommit(a.path); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -137,8 +190,56 @@ func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	ledgerPath := filepath.Join(filepath.Dir(a.path), nativeProvisioningFile)
+	if t.ledger != nil && t.lifeDirty {
+		ledgerBytes, err := json.MarshalIndent(*t.ledger, "", "  ")
+		if err != nil {
+			return err
+		}
+		lifeBytes, err := json.MarshalIndent(t.life, "", "  ")
+		if err != nil {
+			return err
+		}
+		if t.routes {
+			root := ""
+			for _, m := range t.ledger.Mailboxes {
+				root = m.StateRoot // all mailboxes share it
+			}
+			if err := deactivateRoutes(root, t.inactive); err != nil {
+				if lerr := fsutil.AtomicWriteFile(ledgerPath, ledgerBytes, 0o600); lerr != nil {
+					return lerr
+				}
+				return err
+			}
+		}
+		commitPath := filepath.Join(filepath.Dir(a.path), jsonAuthorityCommitFile)
+		rec := jsonAuthorityCommit{
+			LedgerPath: ledgerPath,
+			Ledger:     ledgerBytes,
+			LifePath:   a.path,
+			Life:       lifeBytes,
+		}
+		if err := fsutil.PersistJSONFile(commitPath, rec); err != nil {
+			return err
+		}
+		if err := fsutil.AtomicWriteFile(ledgerPath, ledgerBytes, 0o600); err != nil {
+			return err
+		}
+		if jsonAuthorityAfterLedgerWriteHook != nil {
+			if err := jsonAuthorityAfterLedgerWriteHook(); err != nil {
+				return err
+			}
+		}
+		if err := fsutil.AtomicWriteFile(a.path, lifeBytes, 0o600); err != nil {
+			return err
+		}
+		if err := os.Remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return fsutil.SyncDir(filepath.Dir(commitPath))
+	}
 	if t.ledger != nil {
-		if err := fsutil.PersistJSONFile(filepath.Join(filepath.Dir(a.path), nativeProvisioningFile), *t.ledger); err != nil {
+		if err := fsutil.PersistJSONFile(ledgerPath, *t.ledger); err != nil {
 			return err
 		}
 	}

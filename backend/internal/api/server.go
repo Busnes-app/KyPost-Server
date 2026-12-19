@@ -146,7 +146,11 @@ type Server struct {
 	// syncWebhookSlots bounds concurrent in-flight directory sync webhooks per
 	// replica so a large burst cannot hold all PostgreSQL pool connections on
 	// fence sessions and starve inner queries past the sender's timeout.
+	// syncRoutineSlots caps non-security events (creates / active updates) to
+	// cap(syncWebhookSlots)-1 so at least one slot stays reserved for security
+	// events (disable, delete, mfa_reset, erased).
 	syncWebhookSlots chan struct{}
+	syncRoutineSlots chan struct{}
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error
@@ -583,6 +587,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		imapLoginLockout:         newFailureLockout(imapLoginMaxFailures, imapLoginLockoutFor),
 		imapListSlots:            make(chan struct{}, maxIMAPListings),
 		syncWebhookSlots:         make(chan struct{}, syncWebhookConcurrency()),
+		syncRoutineSlots:         make(chan struct{}, max(1, syncWebhookConcurrency()-1)),
 		deviceLockout:            newFailureLockout(deviceMaxFailures, deviceLockoutFor),
 		deviceSecretCache:        newDeviceSecretCache(),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/oidcverify"
+	"github.com/Busnes-app/ky-primitives/syncauth"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
@@ -266,5 +268,100 @@ func TestAuthorityLifecycleEditsOnlyByPut(t *testing.T) {
 	after, err := f.life.load()
 	if err != nil || after.Directory[key].Revision != 99 || after.SignOns["jti"] != 1 || after.SignOns["late"] != 0 || after.RecoveryFloors[key] != 7 {
 		t.Fatal("written lifecycle", err)
+	}
+}
+
+// TestJSONAuthorityCrashBetweenLedgerAndLifecycleConvergesOnRetry injects a
+// failure between persisting native-provisioning.json and sso-lifecycle.json
+// on the JSON (files) backend, and proves that the recovery marker converges
+// both files atomically on retry so the native ledger entry exists and the
+// event is applied exactly once.
+func TestJSONAuthorityCrashBetweenLedgerAndLifecycleConvergesOnRetry(t *testing.T) {
+	f := v3Fixture(t)
+	writeV2ForTest(t, f.config)
+	life := NewLifecycleStore(f.config).staged()
+	key := directoryKey(nativeIssuer, "one")
+
+	beforeLedger, err := life.loadNative()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeAcc, ok := beforeLedger.Accounts[key]
+	if !ok {
+		t.Fatalf("missing initial native account for %s", key)
+	}
+	beforeAddr, ok := beforeLedger.stored.Addresses[beforeAcc.Address]
+	if !ok || beforeAddr.State != "active" {
+		t.Fatalf("unexpected initial native address %q: %+v (ok=%v)", beforeAcc.Address, beforeAddr, ok)
+	}
+	nextRev := beforeAcc.Revision + 1
+	inactive := false
+	user := DirectoryUser{
+		Schemas:    []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
+		ID:         "one",
+		ExternalID: "one",
+		UserName:   "one",
+		Active:     &inactive,
+	}
+	user.Meta.Version = fmt.Sprintf(`W/"%d"`, nextRev)
+	ev := syncauth.Event{ID: "ev-json-atomic-crash", Type: "user.deleted", At: time.Now()}
+	digest := EventDigest(ev.Type, []byte(`{"id":"one","active":false}`))
+
+	injected := errors.New("injected crash after ledger write")
+	jsonAuthorityAfterLedgerWriteHook = func() error { return injected }
+	t.Cleanup(func() { jsonAuthorityAfterLedgerWriteHook = nil })
+
+	applyCount := 0
+	_, err = life.ApplyDirectoryUser(nativeIssuer, ev, user, digest, func() (bool, error) {
+		applyCount++
+		return true, nil
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("first apply err = %v, want injected error", err)
+	}
+	if applyCount != 1 {
+		t.Fatalf("applyCount after first attempt = %d, want 1", applyCount)
+	}
+	commitPath := filepath.Join(f.config, jsonAuthorityCommitFile)
+	if _, statErr := os.Stat(commitPath); statErr != nil {
+		t.Fatalf("expected recovery marker %s after mid-commit failure: %v", commitPath, statErr)
+	}
+
+	// Clear fault and retry the exact same event: the recovery marker finishes
+	// sso-lifecycle.json before reading, so both files match and the event is
+	// applied exactly once.
+	jsonAuthorityAfterLedgerWriteHook = nil
+	status, err := life.ApplyDirectoryUser(nativeIssuer, ev, user, digest, func() (bool, error) {
+		applyCount++
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("retry err = %v, want nil", err)
+	}
+	if status != DirectoryAlreadyApplied {
+		t.Fatalf("retry status = %q, want %q", status, DirectoryAlreadyApplied)
+	}
+	if applyCount != 1 {
+		t.Fatalf("applyCount after retry = %d, want 1 (applied exactly once)", applyCount)
+	}
+	if _, statErr := os.Stat(commitPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("recovery marker not cleaned up: %v", statErr)
+	}
+
+	dirState, known, err := life.Directory(nativeIssuer, "one")
+	if err != nil || !known || dirState.Revision != nextRev || dirState.Active || dirState.EventID != ev.ID {
+		t.Fatalf("post-retry directory state = %+v (known=%v err=%v), want rev=%d active=false event=%s", dirState, known, err, nextRev, ev.ID)
+	}
+	afterLedger, err := life.loadNative()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterAcc, ok := afterLedger.Accounts[key]
+	if !ok || afterAcc.Address != beforeAcc.Address {
+		t.Fatalf("post-retry native ledger account missing: %+v (ok=%v)", afterAcc, ok)
+	}
+	afterAddr, ok := afterLedger.stored.Addresses[beforeAcc.Address]
+	if !ok || afterAddr.State != "disabled" || afterAddr.Generation != beforeAddr.Generation+1 {
+		t.Fatalf("post-retry native ledger address %q = %+v (ok=%v), want state=disabled gen=%d", beforeAcc.Address, afterAddr, ok, beforeAddr.Generation+1)
 	}
 }
