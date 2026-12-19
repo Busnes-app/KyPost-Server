@@ -660,7 +660,13 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 			return nil
 		case errors.As(err, &refusal):
+			if refusal.status == http.StatusServiceUnavailable {
+				w.Header().Set("Retry-After", "1")
+			}
 			http.Error(w, refusal.Error(), refusal.status)
+			return nil
+		case !beginFailed && isSyncLockWait(err):
+			writeSyncBusy(w)
 			return nil
 		case beginFailed:
 			s.logger.Error("member erasure not recorded; the sender retries", "event_id", event.ID)
@@ -678,6 +684,10 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 		return nil
 	}
 	if err := s.withAccountOrgFence(r.Context(), org, false, run); err != nil {
+		if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			writeSyncBusy(w)
+			return
+		}
 		s.logger.Error("member erasure not recorded; the sender retries", "event_id", event.ID)
 		http.Error(w, "directory event was not applied", http.StatusInternalServerError)
 	}

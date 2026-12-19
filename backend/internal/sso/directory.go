@@ -176,34 +176,67 @@ func directoryKey(issuer, subject string) string { return issuer + "\x00" + subj
 // happened. apply reports whether the change invalidates ID tokens issued
 // before it, such as a role change or a deactivation.
 func (s *LifecycleStore) ApplyDirectory(issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, apply func() (fence bool, err error)) (string, error) {
-	return s.applyDirectory(issuer, ev, subject, revision, digest, active, nil, apply)
+	return s.applyDirectory(context.Background(), issuer, ev, subject, revision, digest, active, nil, func(context.Context) (bool, error) {
+		return apply()
+	})
 }
 
 // ApplyDirectoryUser is called only after transport signature verification.
 // Desired resource and the access/replay fence publish in the same write.
 // Unknown SCIM extensions are not captured; emails are not inferred aliases.
 func (s *LifecycleStore) ApplyDirectoryUser(issuer string, ev syncauth.Event, resource DirectoryUser, digest string, apply func() (bool, error)) (string, error) {
+	return s.ApplyDirectoryUserContext(context.Background(), issuer, ev, resource, digest, func(context.Context) (bool, error) {
+		return apply()
+	})
+}
+
+// ApplyDirectoryUserContext is ApplyDirectoryUser under ctx, honouring ctx
+// cancellation and any shared vol.LockDeadline across all directory fences.
+func (s *LifecycleStore) ApplyDirectoryUserContext(ctx context.Context, issuer string, ev syncauth.Event, resource DirectoryUser, digest string, apply func(context.Context) (bool, error)) (string, error) {
 	revision, err := resource.Revision(ev.Type)
 	if err != nil {
 		return "", err
 	}
-	return s.applyDirectory(issuer, ev, resource.ID, revision, digest, *resource.Active, &resource, apply)
+	return s.applyDirectory(ctx, issuer, ev, resource.ID, revision, digest, *resource.Active, &resource, apply)
 }
 
-func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
-	ctx, release, err := s.lockDirectorySubject(context.Background(), issuer, subject)
+// ApplyDirectoryUserHeld runs ApplyDirectoryUserContext while the caller
+// already holds LockDirectorySubjectContext(ctx, issuer, resource.ID).
+func (s *LifecycleStore) ApplyDirectoryUserHeld(ctx context.Context, issuer string, ev syncauth.Event, resource DirectoryUser, digest string, apply func(context.Context) (bool, error)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	revision, err := resource.Revision(ev.Type)
+	if err != nil {
+		return "", err
+	}
+	return s.applyDirectoryHeld(ctx, issuer, ev, resource.ID, revision, digest, *resource.Active, &resource, func() (bool, error) {
+		return apply(ctx)
+	})
+}
+
+func (s *LifecycleStore) applyDirectory(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func(context.Context) (bool, error)) (string, error) {
+	fctx, release, err := s.lockDirectorySubject(ctx, issuer, subject)
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	return s.applyDirectoryHeld(ctx, issuer, ev, subject, revision, digest, active, resource, apply)
+	return s.applyDirectoryHeld(fctx, issuer, ev, subject, revision, digest, active, resource, func() (bool, error) {
+		return apply(fctx)
+	})
 }
 
 // applyDirectoryHeld runs applyDirectory's authority update while the caller
 // already holds LockDirectoryContext(ctx).
 func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	status := DirectoryAlreadyApplied
 	err := s.authority().Update(ctx, func(w authorityWriter) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err
@@ -266,6 +299,9 @@ func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, 
 			}
 			status = DirectoryApplied
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
 		return w.PutLifecycle(f)
 	})
@@ -320,6 +356,9 @@ func (s *LifecycleStore) recordDirectoryEventHeld(ctx context.Context, issuer st
 			if !seen.Pending {
 				return nil
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
 		return w.PutLifecycle(f)
@@ -478,6 +517,12 @@ func (s *LifecycleStore) lockDirectoryShared(ctx context.Context) (context.Conte
 		relRead()
 		relLife()
 	}, nil
+}
+
+// LockDirectorySubjectContext acquires the per-subject directory mutation fence
+// under ctx, honouring ctx cancellation and any shared vol.LockDeadline.
+func (s *LifecycleStore) LockDirectorySubjectContext(ctx context.Context, issuer, subject string) (context.Context, func(), error) {
+	return s.lockDirectorySubject(ctx, issuer, subject)
 }
 
 // lockDirectorySubject serializes a single-subject directory mutation

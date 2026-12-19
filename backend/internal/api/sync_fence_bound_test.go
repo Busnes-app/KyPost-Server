@@ -1,0 +1,411 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/ky-primitives/syncauth"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+)
+
+func setSyncFenceBudgetForTest(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := syncFenceBudget
+	syncFenceBudget = d
+	t.Cleanup(func() { syncFenceBudget = old })
+}
+
+func postDirectoryWithContext(t *testing.T, ctx context.Context, srv *Server, key, eventType, eventID string, revision int, user map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	if _, ok := user["meta"]; !ok {
+		user["meta"] = map[string]any{"version": fmt.Sprintf(`W/"%d"`, revision)}
+	}
+	body, err := json.Marshal(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/sync/webhook", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/scim+json")
+	h, err := syncauth.Sign([]byte(key), time.Now().UTC(), eventType, eventID, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Apply(req)
+	srv.handleSyncWebhook(rec, req)
+	return rec
+}
+
+func assertNoDirectoryWrite(t *testing.T, srv *Server, issuer, subject, eventID string, checkTenancy bool) {
+	t.Helper()
+	if _, known, err := srv.ssoLifecycle.Directory(issuer, subject); err != nil || known {
+		t.Fatalf("unexpected directory write for %s: known=%v err=%v", subject, known, err)
+	}
+	if _, err := srv.users.GetBySSOSubIssuer(issuer, subject); !errors.Is(err, users.ErrNotFound) {
+		t.Fatalf("unexpected user write for %s: err=%v", subject, err)
+	}
+	if checkTenancy {
+		if got := subjectOrgRow(t, srv, srv.tenancy, subject); got != "" {
+			t.Fatalf("unexpected subject_orgs binding for %s: %q", subject, got)
+		}
+	}
+	// Also confirm the event ID was not recorded in the replay ledger.
+	if seen, err := srv.ssoLifecycle.DirectoryEventSeen(context.Background(), issuer, eventID, ""); err != nil || seen {
+		t.Fatalf("unexpected event replay record for %s: seen=%v err=%v", eventID, seen, err)
+	}
+}
+
+// TestSyncWebhookHeldLockAnswers503WithRetryAfterAndNoWrite proves that any held
+// lock on the directory sync path answers 503 with Retry-After within syncFenceBudget
+// and writes nothing (no directory row, no user row, no subject-org binding).
+func TestSyncWebhookHeldLockAnswers503WithRetryAfterAndNoWrite(t *testing.T) {
+	t.Run("files", func(t *testing.T) {
+		setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+		srv := newDirectoryTestServer(t)
+		issuer := srv.ssoStore.Load().IssuerURL
+
+		release, err := fsutil.LockFile(filepath.Join(srv.configDir, "sso-lifecycle.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+
+		start := time.Now()
+		rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.created", "held-file-lock-1", 1, scimUser("sub-held-file", "heldfile", true))
+		elapsed := time.Since(start)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d (%s), want 503", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatal("missing Retry-After header on 503")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("elapsed = %v, want bounded near %v", elapsed, syncFenceBudget)
+		}
+		release()
+		assertNoDirectoryWrite(t, srv, issuer, "sub-held-file", "held-file-lock-1", false)
+	})
+
+	t.Run("tables", func(t *testing.T) {
+		dbbackend.RequirePostgres(t)
+		for _, tc := range []struct {
+			name  string
+			fence func(issuer, subject string) string
+		}{
+			{name: "org", fence: func(string, string) string { return vol.FenceOrg + orgA }},
+			{name: "sso-lifecycle", fence: func(string, string) string { return vol.FenceSSOLifecycle }},
+			{name: "sso-directory-read", fence: func(string, string) string { return vol.FenceSSODirectoryRead }},
+			{name: "sso-subject", fence: func(issuer, subject string) string { return vol.FenceSSOSubjectName(issuer, subject) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
+				fx, _ := newOrgFixture(t)
+				srv := fx.srv
+				mountServerDocuments(t, srv)
+				issuer := srv.ssoStore.Load().IssuerURL
+				sub := "sub-held-" + tc.name
+				eventID := "held-table-" + tc.name
+
+				_, release, err := srv.globalStore.HoldFences(context.Background(), []state.Fence{{Name: tc.fence(issuer, sub)}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+
+				start := time.Now()
+				rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.created", eventID, 1, orgUser(sub, orgA, true))
+				elapsed := time.Since(start)
+
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Fatalf("fence %s: status = %d (%s), want 503", tc.name, rec.Code, rec.Body.String())
+				}
+				if rec.Header().Get("Retry-After") == "" {
+					t.Fatalf("fence %s: missing Retry-After header on 503", tc.name)
+				}
+				if elapsed > 2*time.Second {
+					t.Fatalf("fence %s: elapsed = %v, want bounded near %v", tc.name, elapsed, syncFenceBudget)
+				}
+				release()
+				assertNoDirectoryWrite(t, srv, issuer, sub, eventID, true)
+			})
+		}
+	})
+}
+
+// TestSyncWebhookNothingLandsAfterDeadline proves that when either syncFenceBudget or
+// the request context expires while a lock is held, releasing the lock afterwards never
+// lets a late write commit, and a subsequent retry of the exact same event succeeds.
+func TestSyncWebhookNothingLandsAfterDeadline(t *testing.T) {
+	for _, mode := range []string{"files", "tables"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "tables" {
+				dbbackend.RequirePostgres(t)
+			}
+			for _, cause := range []string{"fence-budget", "request-deadline"} {
+				t.Run(cause, func(t *testing.T) {
+					var srv *Server
+					var issuer string
+					var bodyMap map[string]any
+					var checkTenancy bool
+					sub := "sub-late-" + mode + "-" + cause
+					eventID := "evt-late-" + mode + "-" + cause
+
+					if mode == "tables" {
+						fx, _ := newOrgFixture(t)
+						srv = fx.srv
+						mountServerDocuments(t, srv)
+						issuer = srv.ssoStore.Load().IssuerURL
+						bodyMap = orgUser(sub, orgA, true)
+						checkTenancy = true
+					} else {
+						srv = newDirectoryTestServer(t)
+						issuer = srv.ssoStore.Load().IssuerURL
+						bodyMap = scimUser(sub, "late"+cause, true)
+					}
+
+					var release func()
+					var err error
+					if mode == "tables" {
+						_, release, err = srv.globalStore.HoldFences(context.Background(), []state.Fence{{Name: vol.FenceSSODirectoryRead}})
+					} else {
+						release, err = fsutil.LockFile(filepath.Join(srv.configDir, "sso-lifecycle.json"))
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					reqCtx := context.Background()
+					var cancel context.CancelFunc
+					if cause == "fence-budget" {
+						setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+					} else {
+						setSyncFenceBudgetForTest(t, 3*time.Second)
+						reqCtx, cancel = context.WithTimeout(context.Background(), 150*time.Millisecond)
+						defer cancel()
+					}
+
+					// Release the lock AFTER the deadline has passed.
+					released := make(chan struct{})
+					go func() {
+						time.Sleep(350 * time.Millisecond)
+						release()
+						close(released)
+					}()
+
+					done := make(chan *httptest.ResponseRecorder, 1)
+					go func() {
+						done <- postDirectoryWithContext(t, reqCtx, srv, testSyncKey, "user.created", eventID, 1, bodyMap)
+					}()
+
+					rec := <-done
+					if rec.Code != http.StatusServiceUnavailable {
+						<-released
+						t.Fatalf("status = %d (%s), want 503", rec.Code, rec.Body.String())
+					}
+					if rec.Header().Get("Retry-After") == "" {
+						<-released
+						t.Fatal("missing Retry-After header on 503")
+					}
+
+					// Wait past lock release and confirm nothing landed late.
+					<-released
+					time.Sleep(150 * time.Millisecond)
+					assertNoDirectoryWrite(t, srv, issuer, sub, eventID, checkTenancy)
+
+					// Now retry the exact same event with normal budget and verify it applies cleanly.
+					setSyncFenceBudgetForTest(t, 3*time.Second)
+					retryRec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.created", eventID, 1, bodyMap)
+					if got := directoryStatus(t, retryRec); got != "applied" {
+						t.Fatalf("retry status = %q, want applied", got)
+					}
+					if _, known, err := srv.ssoLifecycle.Directory(issuer, sub); err != nil || !known {
+						t.Fatalf("retry did not persist directory state: known=%v err=%v", known, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain simulates KyIdentity's
+// 5-second sync client (where 503 is retryable and 500 or client timeout is
+// "uncertain") firing a concurrent burst of new-org user.created webhooks under
+// active lock contention. Every event must converge with zero uncertain outcomes.
+func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
+	for _, mode := range []string{"files", "tables"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "tables" {
+				dbbackend.RequirePostgres(t)
+			}
+			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+
+			var srv *Server
+			var issuer string
+			if mode == "tables" {
+				fx, _ := newOrgFixture(t)
+				srv = fx.srv
+				mountServerDocuments(t, srv)
+				issuer = srv.ssoStore.Load().IssuerURL
+			} else {
+				srv = newDirectoryTestServer(t)
+				issuer = srv.ssoStore.Load().IssuerURL
+			}
+
+			const burstCount = 40
+			orgIDs := make([]string, burstCount)
+			for i := range burstCount {
+				orgIDs[i] = fmt.Sprintf("1a2b3c4d-0000-4000-8000-%012d", i+100)
+				if mode == "tables" {
+					setOrg(t, srv.tenancy, orgIDs[i], "active", true, `{}`)
+				}
+			}
+
+			ts := httptest.NewServer(http.HandlerFunc(srv.handleSyncWebhook))
+			defer ts.Close()
+			// Mirror KyIdentity's 5-second delivery client timeout.
+			client := &http.Client{Timeout: 5 * time.Second}
+
+			// Inject brief lock contention during the burst so 503 + Retry-After retry
+			// behavior is genuinely exercised rather than passing only when uncontended.
+			stopContend := make(chan struct{})
+			contendDone := make(chan struct{})
+			go func() {
+				defer close(contendDone)
+				for range 3 {
+					var release func()
+					var err error
+					if mode == "tables" {
+						_, release, err = srv.globalStore.HoldFences(context.Background(), []state.Fence{{Name: vol.FenceSSODirectoryRead}})
+					} else {
+						release, err = fsutil.LockFile(filepath.Join(srv.configDir, "sso-lifecycle.json"))
+					}
+					if err == nil {
+						time.Sleep(220 * time.Millisecond)
+						release()
+					}
+					select {
+					case <-stopContend:
+						return
+					case <-time.After(30 * time.Millisecond):
+					}
+				}
+			}()
+
+			var uncertain atomic.Int64
+			var retries503 atomic.Int64
+			var missingRetryAfter atomic.Int64
+			var applied atomic.Int64
+			errCh := make(chan error, burstCount)
+
+			var wg sync.WaitGroup
+			for i := range burstCount {
+				wg.Go(func() {
+					sub := fmt.Sprintf("burst-sub-%03d", i)
+					eventID := fmt.Sprintf("burst-evt-%s-%03d", mode, i)
+					var payload map[string]any
+					if mode == "tables" {
+						payload = orgUser(sub, orgIDs[i], true)
+					} else {
+						payload = scimUser(sub, fmt.Sprintf("burst%03d", i), true)
+					}
+					payload["meta"] = map[string]any{"version": `W/"1"`}
+					body, err := json.Marshal(payload)
+					if err != nil {
+						errCh <- err
+						return
+					}
+
+					for attempt := 1; attempt <= 20; attempt++ {
+						req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL, bytes.NewReader(body))
+						if err != nil {
+							errCh <- err
+							return
+						}
+						req.Header.Set("Content-Type", "application/scim+json")
+						h, err := syncauth.Sign([]byte(testSyncKey), time.Now().UTC(), "user.created", eventID, body)
+						if err != nil {
+							errCh <- err
+							return
+						}
+						h.Apply(req)
+
+						resp, err := client.Do(req)
+						if err != nil {
+							// Transport timeout or connection drop = uncertain in KyIdentity.
+							uncertain.Add(1)
+							errCh <- fmt.Errorf("%s attempt %d transport error (uncertain): %w", eventID, attempt, err)
+							return
+						}
+						rawBody, _ := io.ReadAll(resp.Body)
+						resp.Body.Close()
+
+						switch resp.StatusCode {
+						case http.StatusOK:
+							applied.Add(1)
+							return
+						case http.StatusServiceUnavailable:
+							// Retryable in KyIdentity (uncertain=false).
+							retries503.Add(1)
+							if resp.Header.Get("Retry-After") == "" {
+								missingRetryAfter.Add(1)
+							}
+							time.Sleep(40 * time.Millisecond)
+						default:
+							// Any 500 or unexpected status = uncertain/failure.
+							if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout {
+								uncertain.Add(1)
+							}
+							errCh <- fmt.Errorf("%s attempt %d status %d: %s", eventID, attempt, resp.StatusCode, string(rawBody))
+							return
+						}
+					}
+					errCh <- fmt.Errorf("%s did not converge within 20 attempts", eventID)
+				})
+			}
+
+			wg.Wait()
+			close(stopContend)
+			<-contendDone
+			close(errCh)
+
+			for err := range errCh {
+				t.Error(err)
+			}
+			if got := uncertain.Load(); got != 0 {
+				t.Fatalf("uncertain deliveries = %d, want 0", got)
+			}
+			if got := missingRetryAfter.Load(); got != 0 {
+				t.Fatalf("503 responses missing Retry-After = %d", got)
+			}
+			if got := retries503.Load(); got == 0 {
+				t.Fatal("expected at least one 503 retry under injected contention")
+			}
+			if got := applied.Load(); got != burstCount {
+				t.Fatalf("applied = %d, want %d", got, burstCount)
+			}
+			for i := range burstCount {
+				sub := fmt.Sprintf("burst-sub-%03d", i)
+				if _, known, err := srv.ssoLifecycle.Directory(issuer, sub); err != nil || !known {
+					t.Fatalf("subject %s missing after burst convergence: known=%v err=%v", sub, known, err)
+				}
+			}
+		})
+	}
+}

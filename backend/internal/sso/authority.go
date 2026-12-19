@@ -126,9 +126,15 @@ func (a jsonAuthority) View(_ context.Context, fn func(authorityReader) error) e
 	return fn(&jsonAuthorityTx{path: a.path})
 }
 
-func (a jsonAuthority) Update(_ context.Context, fn func(authorityWriter) error) error {
+func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	t := &jsonAuthorityTx{path: a.path}
 	if err := fn(t); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if t.ledger != nil {
