@@ -235,6 +235,22 @@ func WithCleanReadOnlyPGX(ctx context.Context, fn func(context.Context, *pgx.Con
 	return pgdialect.WithCleanReadOnlyPGX(ctx, p, fn)
 }
 
+// SharedAcquireCountForTest returns the cumulative connection acquire count of the
+// process's shared PostgreSQL pool (0 when no pool is open).
+func SharedAcquireCountForTest() int64 {
+	s := current()
+	if s.err != nil || s.url == "" {
+		return 0
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	p := pools[s.url]
+	if p == nil {
+		return 0
+	}
+	return p.Stat().AcquireCount()
+}
+
 // Per-org fairness (pgdialect.Slots): WithOrg marks a request's org for every pool budget
 // it takes; TrackBusy reports a request whose database work timed out waiting for one.
 type Slots = pgdialect.Slots

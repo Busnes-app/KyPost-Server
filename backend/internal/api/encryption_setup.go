@@ -122,6 +122,11 @@ func canSetUpKey(u users.User, kySignOn bool) bool {
 // confirms saving its secret) and, under a Required incoming policy, incoming
 // encryption turned on.
 func (s *Server) encryptionSetupFor(u users.User, canSetUp bool) (encryptionSetup, error) {
+	settings, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
+	return s.encryptionSetupFromSettings(u, canSetUp, settings, err)
+}
+
+func (s *Server) encryptionSetupFromSettings(u users.User, canSetUp bool, settings config.UserSettings, settingsErr error) (encryptionSetup, error) {
 	p := s.encryptionPolicy()
 	st := encryptionSetup{
 		KeyPolicy:      p.Key,
@@ -131,9 +136,8 @@ func (s *Server) encryptionSetupFor(u users.User, canSetUp bool) (encryptionSetu
 			return e.Slot == users.EnvelopeSlotRecovery
 		}),
 	}
-	settings, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
-	if err != nil {
-		return st, err
+	if settingsErr != nil {
+		return st, settingsErr
 	}
 	st.IncomingEnabled = settings.EncryptIncoming
 	if !canSetUp {
