@@ -616,3 +616,61 @@ func TestSyncWebhookSecurityEventBypassesCreateBurst(t *testing.T) {
 		}
 	})
 }
+
+// TestSyncWebhookCreateDisabledInterleaveLeavesNoActiveMailboxOrAccount proves
+// that releasing the sync slot and org fence before post-commit provisionInline
+// is safe when a user.disabled commits for the same subject in the gap:
+// reconcileNativeSubject re-reads live directory state under its own fences,
+// refuses to provision, leaves no active mailbox or credentials, and stays
+// idempotent with the deferred repairPass worker.
+func TestSyncWebhookCreateDisabledInterleaveLeavesNoActiveMailboxOrAccount(t *testing.T) {
+	for _, mode := range []string{"files", "tables"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "tables" {
+				dbbackend.RequirePostgres(t)
+			}
+			fx, _ := newOrgFixture(t)
+			srv := fx.srv
+			if mode == "tables" {
+				mountServerDocuments(t, srv)
+			}
+			issuer := srv.ssoStore.Load().IssuerURL
+			sub := "sub-interleave-" + mode
+
+			interleaved := false
+			srv.beforeSyncProvisionInline = func(eventID string) {
+				if eventID != "ev-interleave-create" {
+					return
+				}
+				interleaved = true
+				rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.updated", "ev-interleave-disable", 2, orgUser(sub, orgA, false))
+				if got := directoryStatus(t, rec); got != "applied" {
+					t.Errorf("interleaved disable (user.updated active=false) = %q (code=%d body=%s), want applied", got, rec.Code, rec.Body.String())
+				}
+			}
+			t.Cleanup(func() { srv.beforeSyncProvisionInline = nil })
+
+			rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.created", "ev-interleave-create", 1, orgUser(sub, orgA, true))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("user.created status = %d (%s), want 200", rec.Code, rec.Body.String())
+			}
+			if !interleaved {
+				t.Fatal("beforeSyncProvisionInline hook did not run")
+			}
+
+			// Deferred worker pass must also remain an idempotent no-op for the disabled subject.
+			srv.repairPass(context.Background(), issuer)
+
+			dirState, known, err := srv.ssoLifecycle.Directory(issuer, sub)
+			if err != nil || !known || dirState.Revision != 2 || dirState.Active {
+				t.Fatalf("directory state = %+v (known=%v err=%v), want rev=2 active=false", dirState, known, err)
+			}
+			if u, err := srv.users.GetBySSOSubIssuer(issuer, sub); !errors.Is(err, users.ErrNotFound) {
+				t.Fatalf("disabled subject must not have a published account or credentials: user=%+v err=%v", u, err)
+			}
+			if a, reserved, err := srv.ssoLifecycle.NativeAssignment(issuer, sub); err != nil || reserved {
+				t.Fatalf("disabled subject must not have an active mailbox assignment: reserved=%v a=%+v err=%v", reserved, a, err)
+			}
+		})
+	}
+}

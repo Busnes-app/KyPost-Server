@@ -143,6 +143,10 @@ type Server struct {
 	// revokeUserCredentials finishes on a user.mfa_reset event, before the
 	// directory authority commits the new revision.
 	afterMFAResetCleanup func()
+	// beforeSyncProvisionInline runs in handleSyncWebhook after the directory
+	// write commits and sync slots / org fence are released, before post-commit
+	// inline provisioning runs (nil in production).
+	beforeSyncProvisionInline func(eventID string)
 	// syncWebhookSlots bounds concurrent in-flight directory sync webhooks per
 	// replica so a large burst cannot hold all PostgreSQL pool connections on
 	// fence sessions and starve inner queries past the sender's timeout.
