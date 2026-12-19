@@ -260,8 +260,6 @@ type Server struct {
 	// NAT address signs in through it, which login-params' 30 could not carry.
 	ssoStartLimiter       *keyedLimiter
 	nativeStartLimiter    *keyedLimiter
-	nativeFlows           nativeFlowLedger
-	nativeReplicas        atomic.Int32 // live api replicas, refreshed by StartNativeFlowSweeper
 	nativeExchangeLimiter *keyedLimiter
 	keyringBindingLimiter *keyedLimiter
 	androidAssetLinks     string

@@ -2,6 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -14,13 +17,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
@@ -38,13 +39,14 @@ import (
 //
 // Flow:
 //  1. POST /api/auth/native/oidc/start validates keyring_pk + S256 code_challenge, stores
-//     only SHA-256(keyring_pk) (18 min TTL; nothing about the address, whose in-flight
-//     flows are counted per address and per /24 or /48 in memory by nativeFlowLedger),
-//     and returns {authorize_url, state}.
+//     NOTHING, and returns {authorize_url, state}, where state is the flow sealed under a
+//     replica-shared key (nativeFlowToken: nonce, challenge, SHA-256(keyring_pk), issued-at,
+//     expiry <= 18 min; bound to the callback URI, issuer and client).
 //  2. Android signs in at KyIdentity via Custom Tabs and receives the verified https://
 //     App Link at /auth/android/callback (this server's own GET is the fail-closed fallback).
-//  3. POST /api/auth/native/oidc/exchange atomically consumes the flow, verifies PKCE S256
-//     and SHA-256(keyring_pk), exchanges the code at KyIdentity, enforces directory/org/logout
+//  3. POST /api/auth/native/oidc/exchange opens the sealed state, verifies PKCE S256 and
+//     SHA-256(keyring_pk), exchanges the code at KyIdentity (which checks the nonce), records
+//     the state as spent (single use, only after that redemption), enforces directory/org/logout
 //     fences, refuses export_only and admin/staff accounts, and mints:
 //       - a durable paired NativeDevice (X-Kypost-Device-Id / X-Kypost-Device-Secret, 14 d
 //         idle renewed on use / 30 d hard cap, linked to sso_issuer/client_id/sub/sid/iat), AND
@@ -57,22 +59,18 @@ const (
 	nativeSetupTokenPrefix = "kyp_setup_"
 	nativeSetupTokenTTL    = 5 * time.Minute
 
-	// Per-address limits, keyed by the iphash bucket (IPv4, or IPv6 /64), in memory: the pure
-	// start allows 300/min so an office behind one NAT address signs in (what a start can
-	// allocate is bounded by nativeFlowLedger); the exchange, which registers a device, stays
-	// at 20/min; keyring binding at 10/min per credential.
+	// Per-address limits, keyed by the iphash bucket (ssoClient: IPv4, or IPv6 /64), in memory:
+	// the start allows 300/min so an office behind one NAT address signs in (it stores nothing,
+	// so this only bounds CPU); the exchange, which registers a device, stays at 20/min;
+	// keyring binding at 10/min per credential.
 	nativeStartRateBurst       = 300
 	nativeStartRefillPerSec    = 300.0 / 60.0
 	nativeOIDCRateBurst        = 20
 	nativeOIDCRateRefillPerSec = 20.0 / 60.0
-	// nativeFlowsPerClient bounds one address's in-flight flows on a replica (twice the start
-	// rate); nativeFlowLedgerCap bounds them all. The aggregate quotas (state.NativeFlowQuotas)
-	// bind across replicas.
-	nativeFlowsPerClient       = 2 * nativeStartRateBurst
-	nativeFlowLedgerCap        = 2 * state.DefaultMaxNativeFlows
 	keyringBindingRateBurst    = 10
 	keyringBindingRefillPerSec = 10.0 / 60.0
 
+	maxNativeStateLen      = 1024
 	maxNativeStartBytes    = 8 << 10
 	maxNativeExchangeBytes = 24 << 10
 )
@@ -97,134 +95,74 @@ func isNativeSetupRequest(r *http.Request) bool {
 	return ok
 }
 
-// nativeClient is the caller's address bucket (IPv4, or IPv6 /64) as an ephemeral keyed hash
-// (iphash, rotating every 24 h, memory only), for the native sign-in limits and ledger.
-func (s *Server) nativeClient(r *http.Request) string {
-	if s.ipHasher == nil {
-		return ""
-	}
-	return s.ipHasher.HashBucket(clientIP(r))
+// nativeFlowAAD binds a sealed flow to this server's callback and SSO client, so a token minted
+// for another redirect URI, issuer or client does not open.
+const nativeFlowAAD = "kypost-native-flow/1\n"
+
+// nativeFlowToken is what the sealed OAuth state carries between start and exchange. The server
+// stores nothing at start: the app holds this token (as the state) and presents it at exchange.
+type nativeFlowToken struct {
+	Nonce         string `json:"n"` // OIDC nonce, matched against the ID token by provider.Exchange
+	CodeChallenge string `json:"c"` // PKCE S256 challenge of the app's verifier
+	KeyringPKHash string `json:"k"` // SHA-256(keyring_pk), hex
+	IssuedAt      int64  `json:"i"`
+	ExpiresAt     int64  `json:"e"` // IssuedAt + state.NativeFlowTTL
 }
 
-// nativeAggregate is the caller's IPv4 /24 or IPv6 /48 as an ephemeral keyed hash (memory
-// only), for the aggregate quotas. An unparsable address shares the "" aggregate. ponytail:
-// one level only; a holder of many /48s still spreads across them, which the reserve's light
-// threshold and the table cap bound.
-func (s *Server) nativeAggregate(r *http.Request) string {
-	ip, err := netip.ParseAddr(clientIP(r))
-	if err != nil || s.ipHasher == nil {
-		return ""
+// nativeFlowAEAD is AES-256-GCM (random 96-bit nonce) under a key derived by HKDF from the
+// pairing secret, which every replica shares (a fingerprinted replica setting), so any replica
+// opens a token another sealed. nil when no pairing secret is configured: starts then refuse.
+func (s *Server) nativeFlowAEAD() cipher.AEAD {
+	if s.pairingSecret == "" {
+		return nil
 	}
-	bits := 48
-	if ip = ip.Unmap(); ip.Is4() {
-		bits = 24
+	key, err := hkdf.Key(sha256.New, []byte(s.pairingSecret), nil, "kypost native sign-in flow/1", 32)
+	if err != nil {
+		return nil
 	}
-	return s.ipHasher.HashBucket(netip.PrefixFrom(ip, bits).Masked().Addr().String())
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil
+	}
+	return aead
 }
 
-// nativeShare is this replica's part of a fleet-wide quota: quota divided by the live api
-// replicas (at least one), rounded up, so the parts held on every replica sum to about quota.
-func (s *Server) nativeShare(quota int) int {
-	n := max(int(s.nativeReplicas.Load()), 1)
-	return (quota + n - 1) / n
+func nativeFlowAD(redirectURI string, settings sso.SSOSettings) []byte {
+	return []byte(nativeFlowAAD + redirectURI + "\n" + strings.TrimRight(settings.IssuerURL, "/") + "\n" + settings.ClientID)
 }
 
-var (
-	errNativeAddressBusy   = errors.New("too many native sign-ins in flight from this address")
-	errNativeAggregateBusy = errors.New("too many native sign-ins in flight from this network")
-	errNativePendingFull   = errors.New("too many native sign-ins in flight")
-)
-
-// nativeFlowLedger counts in-flight native flows per address and per aggregate (IPv4 /24,
-// IPv6 /48), in memory, so sso_native_flows stores no address. It refuses a new flow when the
-// address holds nativeFlowsPerClient, the aggregate this replica's share of its quota, or the
-// ledger nativeFlowLedgerCap; it never evicts one.
-//
-// Each replica holds at most its share of the aggregate quota, so the quota binds across
-// replicas. ponytail: the per-address cap is per replica (N replicas give an address N x
-// nativeFlowsPerClient), and a flow exchanged on another replica stays counted here until its
-// TTL. Upgrade path: a replica-shared ephemeral key.
-type nativeFlowLedger struct {
-	mu     sync.Mutex
-	at     map[string]nativeFlowEntry
-	counts map[string]int // per address
-	aggs   map[string]int // per aggregate
-	swept  time.Time
-}
-
-type nativeFlowEntry struct {
-	client, agg string
-	expires     time.Time
-}
-
-// reserve records flowState for client in agg, or refuses it. aggCap and lightCap are this
-// replica's shares of the aggregate quota and the light threshold; light reports whether the
-// aggregate held fewer than lightCap flows, which lets the start into the table's reserve.
-func (l *nativeFlowLedger) reserve(flowState, client, agg string, now time.Time, aggCap, lightCap int) (light bool, err error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.at == nil {
-		l.at, l.counts, l.aggs = map[string]nativeFlowEntry{}, map[string]int{}, map[string]int{}
+// sealNativeFlow returns the opaque state for a new flow: base64url(GCM nonce || ciphertext || tag).
+func sealNativeFlow(aead cipher.AEAD, tok nativeFlowToken, ad []byte) (string, error) {
+	plain, err := json.Marshal(tok)
+	if err != nil {
+		return "", err
 	}
-	full := l.counts[client] >= nativeFlowsPerClient || l.aggs[agg] >= aggCap || len(l.at) >= nativeFlowLedgerCap
-	// Expired entries go at most once a second, or every 100ms while a cap binds; the
-	// sweeper takes them every minute regardless.
-	if gap := now.Sub(l.swept); gap >= time.Second || (full && gap >= 100*time.Millisecond) {
-		l.sweepLocked(now)
-	}
-	switch {
-	case l.counts[client] >= nativeFlowsPerClient:
-		return false, errNativeAddressBusy
-	case l.aggs[agg] >= aggCap:
-		return false, errNativeAggregateBusy
-	case len(l.at) >= nativeFlowLedgerCap:
-		return false, errNativePendingFull
-	}
-	light = l.aggs[agg] < lightCap
-	l.at[flowState] = nativeFlowEntry{client: client, agg: agg, expires: now.Add(state.NativeFlowTTL)}
-	l.counts[client]++
-	l.aggs[agg]++
-	return light, nil
+	return base64.RawURLEncoding.EncodeToString(aead.Seal(nil, nil, plain, ad)), nil
 }
 
-// sweep drops expired entries.
-func (l *nativeFlowLedger) sweep(now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.sweepLocked(now)
-}
-
-func (l *nativeFlowLedger) sweepLocked(now time.Time) {
-	l.swept = now
-	for k, e := range l.at {
-		if !now.Before(e.expires) {
-			l.dropLocked(k, e)
-		}
+// openNativeFlow authenticates and decodes a sealed state, refusing a tampered, foreign or
+// expired one, or one whose lifetime exceeds the flow TTL.
+func openNativeFlow(aead cipher.AEAD, sealed string, ad []byte, now time.Time) (nativeFlowToken, bool) {
+	var tok nativeFlowToken
+	raw, err := base64.RawURLEncoding.DecodeString(sealed)
+	if err != nil {
+		return tok, false
 	}
-}
-
-// release frees flowState's slot, if this replica holds it.
-func (l *nativeFlowLedger) release(flowState string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if e, ok := l.at[flowState]; ok {
-		l.dropLocked(flowState, e)
+	plain, err := aead.Open(nil, nil, raw, ad)
+	if err != nil || json.Unmarshal(plain, &tok) != nil {
+		return nativeFlowToken{}, false
 	}
-}
-
-func (l *nativeFlowLedger) dropLocked(flowState string, e nativeFlowEntry) {
-	delete(l.at, flowState)
-	if l.counts[e.client]--; l.counts[e.client] <= 0 {
-		delete(l.counts, e.client)
+	n := now.Unix()
+	if tok.Nonce == "" || tok.CodeChallenge == "" || tok.KeyringPKHash == "" ||
+		n >= tok.ExpiresAt || tok.ExpiresAt-tok.IssuedAt > int64(state.NativeFlowTTL/time.Second) ||
+		tok.IssuedAt > n+60 {
+		return nativeFlowToken{}, false
 	}
-	if l.aggs[e.agg]--; l.aggs[e.agg] <= 0 {
-		delete(l.aggs, e.agg)
-	}
-}
-
-func writeNativePendingFull(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", "30")
-	writeNativeError(w, http.StatusServiceUnavailable, "too_many_pending")
+	return tok, true
 }
 
 func (s *Server) nativeFlowStore() *state.Store {
@@ -359,9 +297,8 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeNativeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 		return
 	}
-	client := s.nativeClient(r)
 	if s.nativeStartLimiter != nil {
-		if ok, wait := s.nativeStartLimiter.allow(client); !ok {
+		if ok, wait := s.nativeStartLimiter.allow(s.ssoClient(r)); !ok {
 			writeRetryAfterRateLimit(w, wait)
 			return
 		}
@@ -391,9 +328,9 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
 		return
 	}
-	flowStore := s.nativeFlowStore()
-	if flowStore == nil {
-		writeUnavailable(w)
+	aead := s.nativeFlowAEAD()
+	if aead == nil {
+		writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
 		return
 	}
 	provider, err := sso.NewProvider(r.Context(), settings, redirectURI)
@@ -402,18 +339,24 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeNativeError(w, http.StatusBadGateway, "discovery_failed")
 		return
 	}
-	stateTok, err := sso.RandomToken(32)
-	if err != nil {
-		writeUnavailable(w)
-		return
-	}
 	nonce, err := sso.RandomToken(32)
 	if err != nil {
 		writeUnavailable(w)
 		return
 	}
-	// The answer is built before anything is reserved or stored, so nothing can fail between
-	// storing the flow and answering with it.
+	// Nothing is stored: the flow is sealed into the state the app carries to the exchange.
+	now := time.Now().UTC()
+	stateTok, err := sealNativeFlow(aead, nativeFlowToken{
+		Nonce:         nonce,
+		CodeChallenge: req.CodeChallenge,
+		KeyringPKHash: sha256Hex(req.KeyringPK),
+		IssuedAt:      now.Unix(),
+		ExpiresAt:     now.Add(state.NativeFlowTTL).Unix(),
+	}, nativeFlowAD(redirectURI, settings))
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
 	u, err := url.Parse(provider.AuthCodeURL(stateTok, nonce, req.CodeChallenge, false))
 	if err != nil {
 		writeUnavailable(w)
@@ -422,36 +365,6 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 	q := u.Query()
 	q.Set(keyringhandoff.Param, req.KeyringPK)
 	u.RawQuery = q.Encode()
-	now := time.Now().UTC()
-	flow := state.NativeFlow{
-		State:         stateTok,
-		Nonce:         nonce,
-		CodeChallenge: req.CodeChallenge,
-		KeyringPKHash: sha256Hex(req.KeyringPK),
-		RedirectURI:   redirectURI,
-		CreatedAt:     now.Unix(),
-		ExpiresAt:     now.Add(state.NativeFlowTTL).Unix(),
-	}
-	aggQuota, lightQuota := state.NativeFlowQuotas()
-	light, err := s.nativeFlows.reserve(stateTok, client, s.nativeAggregate(r), now, s.nativeShare(aggQuota), s.nativeShare(lightQuota))
-	if err != nil {
-		if errors.Is(err, errNativePendingFull) {
-			writeNativePendingFull(w)
-		} else {
-			writeRetryAfterRateLimit(w, 60*time.Second)
-		}
-		return
-	}
-	if err := flowStore.CreateNativeFlow(r.Context(), flow, now, light); err != nil {
-		s.nativeFlows.release(stateTok)
-		if errors.Is(err, state.ErrNativeFlowsFull) {
-			writeNativePendingFull(w)
-			return
-		}
-		s.logger.Error("failed to store native SSO flow", "error", err.Error())
-		writeUnavailable(w)
-		return
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authorize_url": u.String(),
 		"state":         stateTok,
@@ -469,7 +382,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.nativeExchangeLimiter != nil {
-		if ok, wait := s.nativeExchangeLimiter.allow(s.nativeClient(r)); !ok {
+		if ok, wait := s.nativeExchangeLimiter.allow(s.ssoClient(r)); !ok {
 			writeRetryAfterRateLimit(w, wait)
 			return
 		}
@@ -491,7 +404,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	req.DeviceName = strings.TrimSpace(req.DeviceName)
 	req.AppVersion = strings.TrimSpace(req.AppVersion)
 	if req.Code == "" || len(req.Code) > 2048 ||
-		len(req.State) != 64 ||
+		len(req.State) < 64 || len(req.State) > maxNativeStateLen ||
 		!validPKCEVerifier(req.CodeVerifier) ||
 		keyringhandoff.ValidatePublicKey(req.KeyringPK) != nil ||
 		len(req.DeviceName) > maxDeviceTextLen ||
@@ -515,25 +428,45 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeUnavailable(w)
 		return
 	}
-	flowStore := s.nativeFlowStore()
-	if flowStore == nil {
-		writeUnavailable(w)
-		return
-	}
+	// A 64-character state is a legacy flow an older replica stored (rolling deploy; consumed
+	// once, gone at its TTL). Any other state is a sealed flow: opened here, nothing stored.
 	now := time.Now().UTC()
-	flow, err := flowStore.ConsumeNativeFlow(r.Context(), req.State, now)
-	s.nativeFlows.release(req.State)
-	if errors.Is(err, sql.ErrNoRows) {
-		writeNativeError(w, http.StatusNotFound, "flow_not_found")
-		return
+	sealed := len(req.State) != 64
+	var flow state.NativeFlow
+	if sealed {
+		redirectURI := s.nativeRedirectURI()
+		aead := s.nativeFlowAEAD()
+		if redirectURI == "" || aead == nil {
+			writeNativeError(w, http.StatusServiceUnavailable, "sso_unavailable")
+			return
+		}
+		tok, ok := openNativeFlow(aead, req.State, nativeFlowAD(redirectURI, settings), now)
+		if !ok {
+			writeNativeError(w, http.StatusNotFound, "flow_not_found")
+			return
+		}
+		flow = state.NativeFlow{Nonce: tok.Nonce, CodeChallenge: tok.CodeChallenge, KeyringPKHash: tok.KeyringPKHash, RedirectURI: redirectURI}
+	} else {
+		flowStore := s.nativeFlowStore()
+		if flowStore == nil {
+			writeUnavailable(w)
+			return
+		}
+		var err error
+		flow, err = flowStore.ConsumeNativeFlow(r.Context(), req.State, now)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeNativeError(w, http.StatusNotFound, "flow_not_found")
+			return
+		}
+		if err != nil {
+			s.logger.Error("failed to consume native SSO flow", "error", err.Error())
+			writeUnavailable(w)
+			return
+		}
 	}
-	if err != nil {
-		s.logger.Error("failed to consume native SSO flow", "error", err.Error())
-		writeUnavailable(w)
-		return
-	}
-	// Verify PKCE S256 and keyring_pk_hash in constant time after atomic consume so a
-	// failed attempt burns the flow and cannot be retried or probed.
+	// Verify PKCE S256 and keyring_pk_hash in constant time. A legacy flow is already burned;
+	// a sealed one may be retried until it expires, which gains nothing against a 256-bit
+	// verifier at 20 exchanges a minute.
 	gotChal := pkceS256(req.CodeVerifier)
 	gotPKHash := sha256Hex(req.KeyringPK)
 	if subtle.ConstantTimeCompare([]byte(gotChal), []byte(flow.CodeChallenge)) != 1 ||
@@ -556,6 +489,20 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		s.logger.Error("native SSO exchange failed", "error", err.Error())
 		writeNativeError(w, http.StatusBadGateway, "invalid_claims")
 		return
+	}
+	// Single use: the replay record is written only after KyIdentity redeemed a code for this
+	// flow, so only a completed IdP sign-in can create one, and it lapses with the flow.
+	if sealed {
+		fresh, err := s.singleUse.spend("native-flow:"+req.State, state.NativeFlowTTL)
+		if err != nil {
+			s.logger.Error("native SSO replay record failed", "error", err.Error())
+			writeUnavailable(w)
+			return
+		}
+		if !fresh {
+			writeNativeError(w, http.StatusNotFound, "flow_not_found")
+			return
+		}
 	}
 	org, exportOnly, err := tokenOrg(claims)
 	if err != nil {

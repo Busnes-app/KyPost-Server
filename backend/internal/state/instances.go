@@ -134,13 +134,6 @@ func (s *Store) LiveInstances(ctx context.Context) ([]Instance, error) {
 	return live, nil
 }
 
-// LiveInstanceCount counts the instances of role whose liveness lock is held now.
-func (s *Store) LiveInstanceCount(ctx context.Context, role string) (int, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM replica_instances i WHERE i.role = ? AND `+liveSQL("i.instance_id"), role).Scan(&n)
-	return n, err
-}
-
 // InstanceLive reports whether id holds its liveness lock now.
 func (s *Store) InstanceLive(ctx context.Context, id string) (bool, error) {
 	var ok bool

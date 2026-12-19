@@ -13,64 +13,39 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
-// The flow table refuses at its cap instead of evicting, frees expired rows, consumes a flow
-// once, and stores nothing about the client's address.
-func TestNativeFlowCreateConsumeAndCap(t *testing.T) {
-	dir := t.TempDir()
-	st, err := New(dir)
+// insertLegacyNativeFlow writes a row the way a replica older than the sealed start did (with
+// the prefix columns empty, as the schema now requires).
+func insertLegacyNativeFlow(t *testing.T, st *Store, f NativeFlow) {
+	t.Helper()
+	if _, err := st.db.Exec(`INSERT INTO sso_native_flows(state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at)
+		VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?)`, f.State, f.Nonce, f.CodeChallenge, f.KeyringPKHash, f.RedirectURI, f.CreatedAt, f.ExpiresAt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A legacy flow is consumed exactly once, and an expired one not at all.
+func TestNativeFlowConsumeLegacy(t *testing.T) {
+	st, err := New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = st.Close() }()
-
-	t.Cleanup(func() { NativeFlowMaxRowsForTest.Store(0) })
-	NativeFlowMaxRowsForTest.Store(25)
-
 	ctx := context.Background()
 	base := time.Unix(1_700_000_000, 0).UTC()
-	mkFlow := func(id string, createdAt time.Time) NativeFlow {
-		return NativeFlow{
-			State:         id,
-			Nonce:         "n-" + id,
-			CodeChallenge: "c-" + id,
-			KeyringPKHash: "h-" + id,
-			RedirectURI:   "https://mail.example.test/auth/android/callback",
-			CreatedAt:     createdAt.Unix(),
-			ExpiresAt:     createdAt.Add(NativeFlowTTL).Unix(),
-		}
+	for _, id := range []string{"live", "old"} {
+		insertLegacyNativeFlow(t, st, NativeFlow{State: id, Nonce: "n-" + id, CodeChallenge: "c", KeyringPKHash: "h-" + id,
+			RedirectURI: "https://mail.example.test/auth/android/callback", CreatedAt: base.Unix(), ExpiresAt: base.Add(NativeFlowTTL).Unix()})
 	}
-	for i := range 25 {
-		if err := st.CreateNativeFlow(ctx, mkFlow(fmt.Sprintf("f-%02d", i), base), base, true); err != nil {
-			t.Fatalf("seed %d: %v", i, err)
-		}
-	}
-	if err := st.CreateNativeFlow(ctx, mkFlow("over", base), base, true); !errors.Is(err, ErrNativeFlowsFull) {
-		t.Fatalf("at cap: %v, want ErrNativeFlowsFull", err)
-	}
-	var n int
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&n); err != nil || n != 25 {
-		t.Fatalf("rows after refusal = %d (%v); nothing may be evicted", n, err)
-	}
-	got, err := st.ConsumeNativeFlow(ctx, "f-00", base)
-	if err != nil || got.State != "f-00" || got.KeyringPKHash != "h-f-00" {
+	got, err := st.ConsumeNativeFlow(ctx, "live", base)
+	if err != nil || got.State != "live" || got.Nonce != "n-live" || got.KeyringPKHash != "h-live" {
 		t.Fatalf("consume: %+v %v", got, err)
 	}
-	if _, err := st.ConsumeNativeFlow(ctx, "f-00", base); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := st.ConsumeNativeFlow(ctx, "live", base); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("replay: %v, want ErrNoRows", err)
 	}
-	// Once the TTL passes, the expired rows go and new flows fit again.
-	later := base.Add(NativeFlowTTL)
-	if err := st.CreateNativeFlow(ctx, mkFlow("after-expiry", later), later, true); err != nil {
-		t.Fatalf("after expiry: %v", err)
+	if _, err := st.ConsumeNativeFlow(ctx, "old", base.Add(NativeFlowTTL)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expired: %v, want ErrNoRows", err)
 	}
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("rows after expiry = %d (%v), want 1", n, err)
-	}
-	var stored int
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> ''`).Scan(&stored); err != nil || stored != 0 {
-		t.Fatalf("%d rows hold an address prefix (%v)", stored, err)
-	}
-
 }
 
 // A row an older version wrote with its prefixes is blanked at upgrade, and once upgraded the
@@ -148,7 +123,7 @@ func TestNativeFlowsRefuseLegacyPrefixes(t *testing.T) {
 	}
 }
 
-// Expired flows are deleted by the sweep without another start.
+// Expired legacy flows are deleted by the sweep.
 func TestPruneExpiredNativeFlows(t *testing.T) {
 	st, err := New(t.TempDir())
 	if err != nil {
@@ -158,10 +133,7 @@ func TestPruneExpiredNativeFlows(t *testing.T) {
 	ctx := context.Background()
 	base := time.Unix(1_700_000_000, 0).UTC()
 	for i, at := range []time.Time{base, base.Add(time.Minute)} {
-		f := NativeFlow{State: fmt.Sprintf("s-%d", i), Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h", RedirectURI: "r", CreatedAt: at.Unix(), ExpiresAt: at.Add(NativeFlowTTL).Unix()}
-		if err := st.CreateNativeFlow(ctx, f, at, true); err != nil {
-			t.Fatal(err)
-		}
+		insertLegacyNativeFlow(t, st, NativeFlow{State: fmt.Sprintf("s-%d", i), Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h", RedirectURI: "r", CreatedAt: at.Unix(), ExpiresAt: at.Add(NativeFlowTTL).Unix()})
 	}
 	if err := st.PruneExpiredNativeFlows(ctx, base.Add(NativeFlowTTL)); err != nil {
 		t.Fatal(err)
@@ -180,42 +152,6 @@ func TestPruneExpiredNativeFlows(t *testing.T) {
 	}
 	if err := rows.Close(); err != nil || len(left) != 1 || left[0] != "s-1" {
 		t.Fatalf("after the sweep: %v (%v), want only the unexpired s-1", left, err)
-	}
-}
-
-// The last fifth of the table is held for light aggregates: a heavy caller is refused there,
-// a light one still fits, and nothing is evicted either way.
-func TestNativeFlowReserve(t *testing.T) {
-	st, err := New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
-	t.Cleanup(func() { NativeFlowMaxRowsForTest.Store(0) })
-	NativeFlowMaxRowsForTest.Store(10)
-	ctx := context.Background()
-	now := time.Unix(1_700_000_000, 0).UTC()
-	create := func(id string, light bool) error {
-		return st.CreateNativeFlow(ctx, NativeFlow{State: id, Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h", RedirectURI: "r", CreatedAt: now.Unix(), ExpiresAt: now.Add(NativeFlowTTL).Unix()}, now, light)
-	}
-	for i := range 8 {
-		if err := create(fmt.Sprintf("heavy-%d", i), false); err != nil {
-			t.Fatalf("heavy %d below the reserve: %v", i, err)
-		}
-	}
-	if err := create("heavy-reserve", false); !errors.Is(err, ErrNativeFlowsFull) {
-		t.Fatalf("heavy caller in the reserve: %v, want ErrNativeFlowsFull", err)
-	}
-	for i := range 2 {
-		if err := create(fmt.Sprintf("light-%d", i), true); err != nil {
-			t.Fatalf("light %d in the reserve: %v", i, err)
-		}
-	}
-	if err := create("light-over", true); !errors.Is(err, ErrNativeFlowsFull) {
-		t.Fatalf("light caller past the cap: %v", err)
-	}
-	if agg, light := NativeFlowQuotas(); agg != 1 || light != 1 {
-		t.Fatalf("quotas at a cap of 10: aggregate %d light %d", agg, light)
 	}
 }
 

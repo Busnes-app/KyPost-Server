@@ -3,11 +3,11 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -223,17 +223,19 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 		q.Get("keyring_pk") != pk ||
 		q.Get("code_challenge") != challenge ||
 		q.Get("code_challenge_method") != "S256" ||
-		len(q.Get("state")) != 64 || len(q.Get("nonce")) != 64 {
+		q.Get("state") != started.State || len(started.State) <= 64 || len(started.State) > maxNativeStateLen || len(q.Get("nonce")) != 64 {
 		t.Fatalf("unexpected authorize URL query: %v", q)
 	}
 
-	// Verify DB stores ONLY SHA-256(keyring_pk), never the 1,622-char raw keyring_pk.
-	var storedHash string
-	if err := globalDB.QueryRow(`SELECT keyring_pk_hash FROM sso_native_flows WHERE state = ?`, started.State).Scan(&storedHash); err != nil {
-		t.Fatalf("query sso_native_flows: %v", err)
+	// The start stores nothing; the sealed state carries SHA-256(keyring_pk), never the
+	// 1,622-char raw keyring_pk, and the nonce the authorize URL names.
+	if n := countRows(t, globalDB, "sso_native_flows"); n != 0 {
+		t.Fatalf("start stored %d flows", n)
 	}
-	if storedHash != sha256Hex(pk) || strings.Contains(storedHash, pk) || len(storedHash) != 64 {
-		t.Fatalf("stored keyring_pk_hash = %q, want 64-hex SHA-256", storedHash)
+	tok, ok := openNativeFlow(srv.nativeFlowAEAD(), started.State, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()), time.Now())
+	if !ok || tok.KeyringPKHash != sha256Hex(pk) || tok.Nonce != q.Get("nonce") || tok.CodeChallenge != challenge ||
+		tok.ExpiresAt-tok.IssuedAt != int64(state.NativeFlowTTL/time.Second) {
+		t.Fatalf("sealed flow = %+v (%v)", tok, ok)
 	}
 
 	claims := hostedClaims(true)
@@ -449,261 +451,314 @@ func TestNativeStartRateLimit(t *testing.T) {
 	if overEx.Code != http.StatusTooManyRequests || overEx.Header().Get("Retry-After") == "" {
 		t.Fatalf("exchange over limit = %d hdr=%v, want 429+Retry-After", overEx.Code, overEx.Header())
 	}
-}
 
-// TestNativeFlowsKeepNoAddress: stored flows hold no address, prefix or address hash; one
-// address's in-flight flows are capped (429) without touching another address; at the table
-// cap new starts get 503 + Retry-After and an in-flight flow is never evicted: it still
-// exchanges.
-func TestNativeFlowsKeepNoAddress(t *testing.T) {
-	srv, idp, db := nativeMultiSSOServer(t)
-	provisionMember(t, srv, db, "alice", orgA)
-	srv.nativeStartLimiter = nil
-	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
-	pk := testKeyringPK(t)
-
-	// One real flow in flight from an IPv4 office address.
-	verifier, challenge, err := sso.GeneratePKCE()
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
-	startRec := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", body)
-	if startRec.Code != http.StatusOK {
-		t.Fatalf("start: %d %s", startRec.Code, startRec.Body)
-	}
-	var started nativeStartResult
-	if err := json.Unmarshal(startRec.Body.Bytes(), &started); err != nil {
-		t.Fatal(err)
-	}
-	for i := 1; i < nativeFlowsPerClient; i++ {
-		if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", body); r.Code != http.StatusOK {
-			t.Fatalf("in-flight %d: got %d %s", i, r.Code, r.Body)
+	// Keyring binding: 10/min per credential, unchanged (the full flow drives it over HTTP).
+	srv.keyringBindingLimiter.now = srv.nativeStartLimiter.now
+	for i := range 10 {
+		if ok, _ := srv.keyringBindingLimiter.allow("cred"); !ok {
+			t.Fatalf("keyring binding %d refused", i)
 		}
 	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", body); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
-		t.Fatalf("past the per-address in-flight cap: %d %v", r.Code, r.Header())
+	if ok, wait := srv.keyringBindingLimiter.allow("cred"); ok || wait <= 0 {
+		t.Fatalf("11th keyring binding in a minute allowed (%v)", wait)
 	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:30:1::5]:1", body); r.Code != http.StatusOK {
-		t.Fatalf("another address: %d %s", r.Code, r.Body)
-	}
+}
 
-	rows, err := globalDB.Query(`SELECT state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg FROM sso_native_flows`)
+func countRows(t *testing.T, db *sql.DB, table string) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	return n
+}
+
+func stateTables(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	q := `SELECT name FROM sqlite_master WHERE type = 'table'`
+	if dbbackend.Postgres() {
+		q = `SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'`
+	}
+	rows, err := db.Query(q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored := 0
+	defer rows.Close()
+	var names []string
 	for rows.Next() {
-		var cols [8]string
-		if err := rows.Scan(&cols[0], &cols[1], &cols[2], &cols[3], &cols[4], &cols[5], &cols[6], &cols[7]); err != nil {
+		var n string
+		if err := rows.Scan(&n); err != nil {
 			t.Fatal(err)
 		}
-		row := strings.Join(cols[:], "|")
-		for _, trace := range []string{"198.51.100", "2001:db8:30", "v4:", "v6:", "iph_"} {
-			if strings.Contains(row, trace) {
-				t.Fatalf("stored flow holds %q: %s", trace, row)
+		names = append(names, n)
+	}
+	if err := rows.Err(); err != nil || len(names) == 0 {
+		t.Fatalf("no tables listed (%v)", err)
+	}
+	return names
+}
+
+func tableRowCounts(t *testing.T, db *sql.DB) map[string]int {
+	t.Helper()
+	counts := map[string]int{}
+	for _, name := range stateTables(t, db) {
+		counts[name] = countRows(t, db, `"`+name+`"`)
+	}
+	return counts
+}
+
+// refuseTraces fails if any column of any table in db holds one of traces.
+func refuseTraces(t *testing.T, db *sql.DB, traces ...string) {
+	t.Helper()
+	for _, name := range stateTables(t, db) {
+		rows, err := db.Query(`SELECT * FROM "` + name + `"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cols, _ := rows.Columns()
+		for rows.Next() {
+			vals := make([]sql.RawBytes, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				t.Fatal(err)
+			}
+			for i, v := range vals {
+				for _, trace := range traces {
+					if bytes.Contains(v, []byte(trace)) {
+						t.Fatalf("%s.%s holds %q", name, cols[i], trace)
+					}
+				}
 			}
 		}
-		stored++
-	}
-	if err := rows.Close(); err != nil || stored != nativeFlowsPerClient+1 {
-		t.Fatalf("stored %d flows (%v), want %d", stored, err, nativeFlowsPerClient+1)
-	}
-
-	// At the table cap a new start is refused with 503, and no pending flow is evicted.
-	t.Cleanup(func() { state.NativeFlowMaxRowsForTest.Store(0) })
-	state.NativeFlowMaxRowsForTest.Store(int64(stored))
-	full := nativePostJSON(srv, "/api/auth/native/oidc/start", "203.0.113.9:1", body)
-	if full.Code != http.StatusServiceUnavailable || full.Header().Get("Retry-After") == "" || nativeErrorCode(full) != "too_many_pending" {
-		t.Fatalf("at the table cap: %d %v %s, want 503 too_many_pending", full.Code, full.Header(), full.Body)
-	}
-	var count int
-	if err := globalDB.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&count); err != nil || count != stored {
-		t.Fatalf("rows after refusal = %d (%v), want %d", count, err, stored)
-	}
-
-	// The first flow still completes, and frees its address slot.
-	idp.SetClaims(hostedClaims(true))
-	code, st := idp.Authorize(t, started.AuthorizeURL)
-	exRec := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
-		"code": code, "state": st, "code_verifier": verifier, "keyring_pk": pk,
-	})
-	if exRec.Code != http.StatusOK {
-		t.Fatalf("in-flight exchange at cap: %d %s", exRec.Code, exRec.Body)
-	}
-	state.NativeFlowMaxRowsForTest.Store(0)
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", body); r.Code != http.StatusOK {
-		t.Fatalf("start after the exchange freed a slot: %d %s", r.Code, r.Body)
-	}
-}
-
-// TestNativeFlowLedgerRefusesInsteadOfEvicting: the in-memory ledger caps each address, each
-// aggregate and the whole ledger, keeps every entry it admitted, reports whether the aggregate
-// was light, and frees slots on release, expiry and the sweep.
-func TestNativeFlowLedgerRefusesInsteadOfEvicting(t *testing.T) {
-	var l nativeFlowLedger
-	now := time.Unix(1_700_000_000, 0)
-	reserve := func(flow, client, agg string, at time.Time) (bool, error) {
-		return l.reserve(flow, client, agg, at, nativeFlowLedgerCap, 1)
-	}
-	for i := range nativeFlowsPerClient {
-		light, err := reserve(fmt.Sprintf("office-%d", i), "iph_office", "agg_office", now)
-		if err != nil {
-			t.Fatalf("office %d: %v", i, err)
-		}
-		if light != (i == 0) {
-			t.Fatalf("office %d: light = %v", i, light)
-		}
-	}
-	if _, err := reserve("office-over", "iph_office", "agg_office", now); !errors.Is(err, errNativeAddressBusy) {
-		t.Fatalf("past the per-address cap: %v", err)
-	}
-	l.release("office-0")
-	if _, err := reserve("office-again", "iph_office", "agg_office", now); err != nil {
-		t.Fatalf("after release: %v", err)
-	}
-	for i := nativeFlowsPerClient; i < nativeFlowLedgerCap; i++ {
-		if _, err := reserve(fmt.Sprintf("flood-%d", i), fmt.Sprintf("iph_%d", i), fmt.Sprintf("agg_%d", i), now); err != nil {
-			t.Fatalf("flood %d: %v", i, err)
-		}
-	}
-	if _, err := reserve("late", "iph_late", "agg_late", now); !errors.Is(err, errNativePendingFull) {
-		t.Fatalf("full ledger: %v", err)
-	}
-	if _, ok := l.at["office-1"]; !ok || l.counts["iph_office"] != nativeFlowsPerClient || l.aggs["agg_office"] != nativeFlowsPerClient {
-		t.Fatal("a full ledger evicted an in-flight flow")
-	}
-	if _, err := reserve("late", "iph_late", "agg_late", now.Add(state.NativeFlowTTL)); err != nil {
-		t.Fatalf("after the TTL: %v", err)
-	}
-	if len(l.at) != 1 {
-		t.Fatalf("expired entries left: %d", len(l.at)-1)
-	}
-	l.sweep(now.Add(2 * state.NativeFlowTTL))
-	if len(l.at) != 0 || len(l.counts) != 0 || len(l.aggs) != 0 {
-		t.Fatalf("the sweep left %d entries, %d addresses, %d aggregates", len(l.at), len(l.counts), len(l.aggs))
-	}
-
-	// The aggregate cap binds across addresses.
-	for i := range 3 {
-		if _, err := l.reserve(fmt.Sprintf("net-%d", i), fmt.Sprintf("iph_net_%d", i), "agg_net", now, 3, 1); err != nil {
-			t.Fatalf("aggregate flow %d: %v", i, err)
-		}
-	}
-	if _, err := l.reserve("net-over", "iph_net_over", "agg_net", now, 3, 1); !errors.Is(err, errNativeAggregateBusy) {
-		t.Fatalf("past the aggregate cap: %v", err)
-	}
-}
-
-// Each replica holds its share of a fleet-wide quota, so the shares of every live replica sum
-// to about the quota.
-func TestNativeShareDividesAcrossReplicas(t *testing.T) {
-	var s Server
-	for _, tc := range []struct{ replicas, quota, share int }{{0, 1000, 1000}, {1, 1000, 1000}, {3, 1000, 334}, {4, 1000, 250}, {4, 1, 1}} {
-		s.nativeReplicas.Store(int32(tc.replicas))
-		if got := s.nativeShare(tc.quota); got != tc.share {
-			t.Fatalf("%d replicas, quota %d: share %d, want %d", tc.replicas, tc.quota, got, tc.share)
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
 
-// TestNativeAggregateFillLeavesRoom: one IPv4 /24 or IPv6 /48 fills at most its quota, so an
-// unrelated address still starts; once the table reaches its reserve only light aggregates
-// start; nothing is evicted, and a flow started first still exchanges.
-func TestNativeAggregateFillLeavesRoom(t *testing.T) {
+// TestNativeStartStoresNothing: 10,240 starts from as many distinct IPv4 /24s and IPv6 /48s
+// leave no row in any table, so there is nothing to fill and no network quota to bound; an
+// honest sign-in still completes afterwards, and no table holds its address, its /24 or /64,
+// their hashes or an iphash token.
+func TestNativeStartStoresNothing(t *testing.T) {
 	srv, idp, db := nativeMultiSSOServer(t)
-	provisionMember(t, srv, db, "alice", orgA)
-	srv.nativeStartLimiter = nil
+	u := provisionMember(t, srv, db, "alice", orgA)
 	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
-	t.Cleanup(func() { state.NativeFlowMaxRowsForTest.Store(0) })
-	state.NativeFlowMaxRowsForTest.Store(100) // aggregate quota 10, light below 1, reserve 20
-	aggQuota, _ := state.NativeFlowQuotas()
+	pk := testKeyringPK(t)
+	_, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
+
+	before := tableRowCounts(t, globalDB)
+	const flood = 10_240
+	var last nativeStartResult
+	for i := range flood {
+		ip := fmt.Sprintf("10.%d.%d.7:1", i/256, i%256) // a /24 each
+		if i%2 == 1 {
+			ip = fmt.Sprintf("[2001:db8:%x::7]:1", i) // a /48 each
+		}
+		r := nativePostJSON(srv, "/api/auth/native/oidc/start", ip, body)
+		if r.Code != http.StatusOK {
+			t.Fatalf("start %d from %s: %d %s", i, ip, r.Code, r.Body)
+		}
+		if i == flood-1 {
+			_ = json.Unmarshal(r.Body.Bytes(), &last)
+		}
+	}
+	if after := tableRowCounts(t, globalDB); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Fatalf("starts changed stored rows:\nbefore %v\nafter  %v", before, after)
+	}
+	// The sealed state holds only the flow fields, never the caller's address.
+	raw, _ := base64.RawURLEncoding.DecodeString(last.State)
+	plain, err := srv.nativeFlowAEAD().Open(nil, nil, raw, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(plain, &fields); err != nil || len(fields) != 5 || strings.Contains(string(plain), "2001:db8") {
+		t.Fatalf("sealed state = %s (%v)", plain, err)
+	}
+
+	const v4, v6 = "198.51.100.77", "2001:db8:77:1::5"
+	for _, ip := range []string{v4 + ":1", "[" + v6 + "]:1"} {
+		if out, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), pk, ip); rec.Code != http.StatusOK || out.DeviceID == "" {
+			t.Fatalf("honest sign-in from %s after the flood: %d %s", ip, rec.Code, rec.Body)
+		}
+	}
+	userDB := openTestStateDB(t, filepath.Join(srv.userStateDir(u.ID), "state.db"))
+	traces := []string{v4, "198.51.100.", "2001:db8:77", "v4:", "v6:", "iph_", sha256Hex(v4), sha256Hex(v6)}
+	refuseTraces(t, globalDB, traces...)
+	refuseTraces(t, userDB, traces...)
+}
+
+// TestNativeSealedFlowSingleUse: a sealed flow exchanges once; the same state is refused
+// afterwards even with a fresh code from KyIdentity, and a code KyIdentity issued for another
+// flow (another nonce) fails redemption without spending this flow.
+func TestNativeSealedFlowSingleUse(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
+	pk := testKeyringPK(t)
+	begin := func() (nativeStartResult, string) {
+		t.Helper()
+		verifier, challenge, err := sso.GeneratePKCE()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.40:1", map[string]any{
+			"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256",
+		})
+		if r.Code != http.StatusOK {
+			t.Fatalf("start: %d %s", r.Code, r.Body)
+		}
+		var s nativeStartResult
+		_ = json.Unmarshal(r.Body.Bytes(), &s)
+		return s, verifier
+	}
+	exchange := func(code, st, verifier string) *httptest.ResponseRecorder {
+		return nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.40:1", map[string]any{
+			"code": code, "state": st, "code_verifier": verifier, "keyring_pk": pk,
+		})
+	}
+	a, va := begin()
+	b, _ := begin()
+
+	// A code issued for flow b carries b's nonce: flow a's exchange fails at redemption, and
+	// flow a is not spent by it.
+	codeB, _ := idp.AuthorizeFor(t, b.AuthorizeURL, hostedClaims(true))
+	if r := exchange(codeB, a.State, va); r.Code != http.StatusBadGateway || nativeErrorCode(r) != "invalid_claims" {
+		t.Fatalf("other flow's code: %d %s, want 502 invalid_claims", r.Code, r.Body)
+	}
+	codeA, _ := idp.AuthorizeFor(t, a.AuthorizeURL, hostedClaims(true))
+	if r := exchange(codeA, a.State, va); r.Code != http.StatusOK {
+		t.Fatalf("first exchange: %d %s", r.Code, r.Body)
+	}
+	if r := exchange(codeA, a.State, va); r.Code != http.StatusNotFound || nativeErrorCode(r) != "flow_not_found" {
+		t.Fatalf("replay: %d %s, want 404 flow_not_found", r.Code, r.Body)
+	}
+	fresh, _ := idp.AuthorizeFor(t, a.AuthorizeURL, hostedClaims(true))
+	if r := exchange(fresh, a.State, va); r.Code != http.StatusNotFound || nativeErrorCode(r) != "flow_not_found" {
+		t.Fatalf("replay with a fresh code: %d %s, want 404 flow_not_found", r.Code, r.Body)
+	}
+	st, err := srv.userStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devs, _ := st.ListNativeDevicesStrict(); len(devs) != 1 {
+		t.Fatalf("devices minted = %d, want 1", len(devs))
+	}
+}
+
+// TestNativeSealedFlowRefusals: a tampered state, one sealed under another key, for another
+// callback or client, expired, outliving the flow TTL or issued in the future is refused as
+// flow_not_found before KyIdentity is asked; a swapped keyring_pk is refused as invalid_request.
+func TestNativeSealedFlowRefusals(t *testing.T) {
+	srv, _, db := nativeMultiSSOServer(t)
+	u := provisionMember(t, srv, db, "alice", orgA)
 	pk := testKeyringPK(t)
 	verifier, challenge, err := sso.GeneratePKCE()
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
-	start := func(ip string) *httptest.ResponseRecorder {
-		return nativePostJSON(srv, "/api/auth/native/oidc/start", ip, body)
-	}
-	rows := func() int {
+	settings := srv.ssoStore.Load()
+	redirect := srv.nativeRedirectURI()
+	now := time.Now()
+	ttl := state.NativeFlowTTL
+	seal := func(aead cipher.AEAD, ad []byte, issued time.Time, life time.Duration) string {
 		t.Helper()
-		var n int
-		if err := globalDB.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&n); err != nil {
+		s, err := sealNativeFlow(aead, nativeFlowToken{Nonce: "n", CodeChallenge: challenge, KeyringPKHash: sha256Hex(pk),
+			IssuedAt: issued.Unix(), ExpiresAt: issued.Add(life).Unix()}, ad)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return n
+		return s
 	}
+	ad := nativeFlowAD(redirect, settings)
+	good := seal(srv.nativeFlowAEAD(), ad, now, ttl)
+	raw, _ := base64.RawURLEncoding.DecodeString(good)
+	raw[len(raw)/2] ^= 1
+	tampered := base64.RawURLEncoding.EncodeToString(raw)
+	saved := srv.pairingSecret
+	srv.pairingSecret = strings.Repeat("k", 44)
+	otherKey := seal(srv.nativeFlowAEAD(), ad, now, ttl)
+	srv.pairingSecret = saved
+	otherClient := settings
+	otherClient.ClientID = "another-client"
 
-	first := start("198.51.100.1:1")
-	if first.Code != http.StatusOK {
-		t.Fatalf("first start: %d %s", first.Code, first.Body)
+	for name, st := range map[string]string{
+		"tampered":         tampered,
+		"other key":        otherKey,
+		"other callback":   seal(srv.nativeFlowAEAD(), nativeFlowAD("https://other.example.test"+nativeCallbackPath, settings), now, ttl),
+		"other client":     seal(srv.nativeFlowAEAD(), nativeFlowAD(redirect, otherClient), now, ttl),
+		"expired":          seal(srv.nativeFlowAEAD(), ad, now.Add(-ttl-time.Second), ttl),
+		"outlives the TTL": seal(srv.nativeFlowAEAD(), ad, now, ttl+time.Hour),
+		"issued later":     seal(srv.nativeFlowAEAD(), ad, now.Add(time.Hour), ttl),
+		"not base64":       strings.Repeat("!", 100),
+		"too long":         strings.Repeat("A", maxNativeStateLen+1),
+	} {
+		r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.41:1", map[string]any{
+			"code": "c", "state": st, "code_verifier": verifier, "keyring_pk": pk,
+		})
+		want, code := http.StatusNotFound, "flow_not_found"
+		if name == "too long" {
+			want, code = http.StatusBadRequest, "invalid_request"
+		}
+		if r.Code != want || nativeErrorCode(r) != code {
+			t.Errorf("%s: %d %s, want %d %s", name, r.Code, r.Body, want, code)
+		}
 	}
-	var started nativeStartResult
-	if err := json.Unmarshal(first.Body.Bytes(), &started); err != nil {
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.41:1", map[string]any{
+		"code": "c", "state": good, "code_verifier": verifier, "keyring_pk": testKeyringPK(t),
+	}); r.Code != http.StatusBadRequest || nativeErrorCode(r) != "invalid_request" {
+		t.Errorf("swapped keyring_pk: %d %s", r.Code, r.Body)
+	}
+	// No pairing secret: starts refuse instead of sealing under nothing.
+	srv.pairingSecret = ""
+	_, chal, _ := sso.GeneratePKCE()
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.41:1", map[string]any{
+		"keyring_pk": pk, "code_challenge": chal, "code_challenge_method": "S256",
+	}); r.Code != http.StatusServiceUnavailable || nativeErrorCode(r) != "sso_unavailable" {
+		t.Errorf("start without a pairing secret: %d %s", r.Code, r.Body)
+	}
+	srv.pairingSecret = saved
+	if st, err := srv.userStore(u.ID); err == nil {
+		if devs, _ := st.ListNativeDevicesStrict(); len(devs) != 0 {
+			t.Fatalf("refused exchanges minted %d devices", len(devs))
+		}
+	}
+}
+
+// TestNativeLegacyFlowStillExchanges: during a rolling deploy a flow an older replica stored
+// (64-character state) still exchanges on this one, once.
+func TestNativeLegacyFlowStillExchanges(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	pk := testKeyringPK(t)
+	verifier, challenge, err := sso.GeneratePKCE()
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		name      string
-		member    func(i int) string
-		unrelated string
-	}{
-		{"ipv4 /24", func(i int) string { return fmt.Sprintf("198.51.100.%d:1", i+1) }, "203.0.113.5:1"},
-		{"ipv6 /48", func(i int) string { return fmt.Sprintf("[2001:db8:7:%x::1]:1", i+1) }, "[2001:db8:8::1]:1"},
-	} {
-		from := 0
-		if tc.name == "ipv4 /24" {
-			from = 1 // the first flow is already in this /24
-		}
-		for i := from; i < aggQuota; i++ {
-			if r := start(tc.member(i)); r.Code != http.StatusOK {
-				t.Fatalf("%s member %d: %d %s", tc.name, i, r.Code, r.Body)
-			}
-		}
-		if r := start(tc.member(aggQuota)); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
-			t.Fatalf("%s past its quota: %d %v %s", tc.name, r.Code, r.Header(), r.Body)
-		}
-		if r := start(tc.unrelated); r.Code != http.StatusOK {
-			t.Fatalf("%s: an unrelated address was refused: %d %s", tc.name, r.Code, r.Body)
-		}
+	legacy, nonce := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	now := time.Now()
+	if _, err := globalDB.Exec(`INSERT INTO sso_native_flows(state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at)
+		VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?)`, legacy, nonce, challenge, sha256Hex(pk), srv.nativeRedirectURI(), now.Unix(), now.Add(state.NativeFlowTTL).Unix()); err != nil {
+		t.Fatal(err)
 	}
-
-	// A heavy aggregate under its quota, then fresh aggregates up to the reserve.
-	for i := range 5 {
-		if r := start(fmt.Sprintf("198.19.0.%d:1", i+1)); r.Code != http.StatusOK {
-			t.Fatalf("heavy aggregate %d: %d %s", i, r.Code, r.Body)
-		}
+	code, _ := idp.AuthorizeFor(t, "https://idp.example.test/oauth/authorize?code_challenge="+challenge+"&code_challenge_method=S256&nonce="+nonce, hostedClaims(true))
+	ex := map[string]any{"code": code, "state": legacy, "code_verifier": verifier, "keyring_pk": pk}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.42:1", ex); r.Code != http.StatusOK {
+		t.Fatalf("legacy exchange: %d %s", r.Code, r.Body)
 	}
-	for i := 0; rows() < 80; i++ {
-		if r := start(fmt.Sprintf("198.18.%d.%d:1", i/aggQuota, i%aggQuota+1)); r.Code != http.StatusOK {
-			t.Fatalf("filling to the reserve, start %d: %d %s", i, r.Code, r.Body)
-		}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.42:1", ex); r.Code != http.StatusNotFound || nativeErrorCode(r) != "flow_not_found" {
+		t.Fatalf("legacy replay: %d %s", r.Code, r.Body)
 	}
-	if r := start("198.19.0.6:1"); r.Code != http.StatusServiceUnavailable || nativeErrorCode(r) != "too_many_pending" {
-		t.Fatalf("a heavy aggregate in the reserve: %d %s, want 503 too_many_pending", r.Code, r.Body)
-	}
-	if r := start("192.0.2.7:1"); r.Code != http.StatusOK {
-		t.Fatalf("a light aggregate in the reserve: %d %s", r.Code, r.Body)
-	}
-	if n := rows(); n != 81 {
-		t.Fatalf("rows = %d, want 81: nothing evicted, one light start in the reserve", n)
-	}
-
-	idp.SetClaims(hostedClaims(true))
-	code, st := idp.Authorize(t, started.AuthorizeURL)
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.1:1", map[string]any{
-		"code": code, "state": st, "code_verifier": verifier, "keyring_pk": pk,
-	}); r.Code != http.StatusOK {
-		t.Fatalf("the first flow did not exchange: %d %s", r.Code, r.Body)
-	}
-	probe := httptest.NewRequest(http.MethodPost, "/", nil)
-	probe.RemoteAddr = "198.51.100.1:1"
-	srv.nativeFlows.mu.Lock()
-	held := srv.nativeFlows.aggs[srv.nativeAggregate(probe)]
-	srv.nativeFlows.mu.Unlock()
-	if held != aggQuota-1 {
-		t.Fatalf("the /24 holds %d flows after the exchange, want %d", held, aggQuota-1)
+	if n := countRows(t, globalDB, "sso_native_flows"); n != 0 {
+		t.Fatalf("legacy rows left: %d", n)
 	}
 }
 
@@ -738,19 +793,18 @@ func TestNativeExchangeVerification(t *testing.T) {
 	otherVerifier, _, _ := sso.GeneratePKCE()
 	otherPK := testKeyringPK(t)
 
-	// 1. Wrong PKCE verifier -> 400, flow consumed so replay -> 404.
+	// 1. Wrong PKCE verifier -> 400 before KyIdentity is asked, every time (a sealed flow
+	// stores nothing to burn; the verifier is 256 bits and the exchange 20/min).
 	s1, _, c1 := begin()
 	idp.SetClaims(hostedClaims(true))
-	r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
-		"code": c1, "state": s1.State, "code_verifier": otherVerifier, "keyring_pk": pk,
-	})
-	if r.Code != http.StatusBadRequest || nativeErrorCode(r) != "invalid_request" {
-		t.Fatalf("wrong verifier: %d %s", r.Code, r.Body)
-	}
-	if rep := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
-		"code": c1, "state": s1.State, "code_verifier": otherVerifier, "keyring_pk": pk,
-	}); rep.Code != http.StatusNotFound {
-		t.Fatalf("replay after wrong verifier: %d, want 404", rep.Code)
+	var r *httptest.ResponseRecorder
+	for range 2 {
+		r = nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
+			"code": c1, "state": s1.State, "code_verifier": otherVerifier, "keyring_pk": pk,
+		})
+		if r.Code != http.StatusBadRequest || nativeErrorCode(r) != "invalid_request" {
+			t.Fatalf("wrong verifier: %d %s", r.Code, r.Body)
+		}
 	}
 
 	// 2. Swapped keyring_pk -> 400, flow consumed.
@@ -773,15 +827,16 @@ func TestNativeExchangeVerification(t *testing.T) {
 		t.Fatalf("invalid_grant: %d %s, want 400 code_expired", r.Code, r.Body)
 	}
 
-	// 4. Expired flow (>18 min) -> 404.
-	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
-	s4, v4, c4 := begin()
-	if _, err := globalDB.Exec(`UPDATE sso_native_flows SET expires_at = 1 WHERE state = ?`, s4.State); err != nil {
+	// 4. Expired flow (>18 min) -> 404 (TestNativeSealedFlowRefusals covers the other refusals).
+	past := time.Now().Add(-state.NativeFlowTTL - time.Second)
+	s4, err := sealNativeFlow(srv.nativeFlowAEAD(), nativeFlowToken{Nonce: "n", CodeChallenge: pkceS256(otherVerifier), KeyringPKHash: sha256Hex(pk),
+		IssuedAt: past.Unix(), ExpiresAt: past.Add(state.NativeFlowTTL).Unix()}, nativeFlowAD(srv.nativeRedirectURI(), srv.ssoStore.Load()))
+	if err != nil {
 		t.Fatal(err)
 	}
 	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
-		"code": c4, "state": s4.State, "code_verifier": v4, "keyring_pk": pk,
-	}); r.Code != http.StatusNotFound {
+		"code": "c4", "state": s4, "code_verifier": otherVerifier, "keyring_pk": pk,
+	}); r.Code != http.StatusNotFound || nativeErrorCode(r) != "flow_not_found" {
 		t.Fatalf("expired flow: %d, want 404", r.Code)
 	}
 
