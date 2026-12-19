@@ -609,14 +609,15 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, gone
 
 // eraseMember applies a signed user.erased (multi-tenant only): one member's own Delete
 // everything (K "Delete everything"). The replay ledger is checked before taking the org
-// fence and again inside ApplyDirectoryErasure under both the exclusive org fence and the
-// global directory fence (vol.FenceSSOLifecycle), so exact replays return already_applied
-// without calling beginPurgeHeld again and simultaneous events reusing one event ID across
-// different orgs serialize globally before any purge row is persisted. Otherwise the purge
-// is recorded first, so a failure after it still purges; then the event applies as a
-// removal, which revokes their credentials now. A revision-fence conflict is not a failure:
-// the purge does not depend on the revision, and the event ID is still recorded under the
-// same global directory fence so later replays hit the ledger.
+// fence and again under both the exclusive org fence and the global directory fence
+// (vol.FenceSSOLifecycle) before any write (including bindDirectoryOrg and
+// ApplyDirectoryErasureHeld), so a fence wait timeout answers 503 with zero writes, exact
+// replays return already_applied without calling beginPurgeHeld again, and simultaneous
+// events reusing one event ID across different orgs serialize globally before any purge row
+// is persisted. Otherwise the purge is recorded first, so a failure after it still purges;
+// then the event applies as a removal, which revokes their credentials now. A revision-fence
+// conflict is not a failure: the purge does not depend on the revision, and the event ID is
+// still recorded under the same global directory fence so later replays hit the ledger.
 func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer string, event syncauth.Event, u sso.DirectoryUser, body []byte, org string) {
 	digest := sso.EventDigest(event.Type, body)
 	seen, err := s.ssoLifecycle.DirectoryEventSeen(r.Context(), issuer, event.ID, digest)
@@ -634,9 +635,44 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 		return
 	}
 	run := func(ctx context.Context) error {
+		fctx, releaseDir, err := s.ssoLifecycle.LockDirectoryContext(ctx)
+		if err != nil {
+			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				writeSyncBusy(w)
+				return nil
+			}
+			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
+			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			return nil
+		}
+		defer releaseDir()
+
+		seen, err := s.ssoLifecycle.DirectoryEventSeen(fctx, issuer, event.ID, digest)
+		if errors.Is(err, sso.ErrDirectoryConflict) {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return nil
+		}
+		if err != nil {
+			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
+			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			return nil
+		}
+		if seen {
+			writeJSON(w, http.StatusOK, map[string]any{"status": sso.DirectoryAlreadyApplied, "eventId": event.ID, "version": u.Meta.Version})
+			return nil
+		}
+
+		if _, status, err := s.bindDirectoryOrg(fctx, issuer, event.ID, body, &u); err != nil {
+			if status == http.StatusServiceUnavailable {
+				w.Header().Set("Retry-After", "1")
+			}
+			http.Error(w, err.Error(), status)
+			return nil
+		}
+
 		var beginFailed bool
 		scope := tenancy.PurgeScope{Org: org, Subject: u.ID}
-		status, err := s.ssoLifecycle.ApplyDirectoryErasure(ctx, issuer, event, u, digest,
+		status, err := s.ssoLifecycle.ApplyDirectoryErasureHeld(fctx, issuer, event, u, digest,
 			func(ctx context.Context) error {
 				if eraseBeforePurgeHook != nil {
 					eraseBeforePurgeHook(scope)
@@ -665,7 +701,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 			}
 			http.Error(w, refusal.Error(), refusal.status)
 			return nil
-		case !beginFailed && isSyncLockWait(err):
+		case !beginFailed && (isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)):
 			writeSyncBusy(w)
 			return nil
 		case beginFailed:

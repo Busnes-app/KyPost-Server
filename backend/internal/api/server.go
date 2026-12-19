@@ -143,6 +143,10 @@ type Server struct {
 	// revokeUserCredentials finishes on a user.mfa_reset event, before the
 	// directory authority commits the new revision.
 	afterMFAResetCleanup func()
+	// syncWebhookSlots bounds concurrent in-flight directory sync webhooks per
+	// replica so a large burst cannot hold all PostgreSQL pool connections on
+	// fence sessions and starve inner queries past the sender's timeout.
+	syncWebhookSlots chan struct{}
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error
@@ -578,6 +582,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		passwordChangeLockout:    newFailureLockout(passwordChangeMaxFailures, passwordChangeLockoutFor),
 		imapLoginLockout:         newFailureLockout(imapLoginMaxFailures, imapLoginLockoutFor),
 		imapListSlots:            make(chan struct{}, maxIMAPListings),
+		syncWebhookSlots:         make(chan struct{}, syncWebhookConcurrency()),
 		deviceLockout:            newFailureLockout(deviceMaxFailures, deviceLockoutFor),
 		deviceSecretCache:        newDeviceSecretCache(),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),

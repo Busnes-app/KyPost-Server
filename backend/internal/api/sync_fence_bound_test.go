@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
@@ -268,7 +270,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 				issuer = srv.ssoStore.Load().IssuerURL
 			}
 
-			const burstCount = 40
+			const burstCount = 120
 			orgIDs := make([]string, burstCount)
 			for i := range burstCount {
 				orgIDs[i] = fmt.Sprintf("1a2b3c4d-0000-4000-8000-%012d", i+100)
@@ -332,7 +334,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 						return
 					}
 
-					deadline := time.Now().Add(20 * time.Second)
+					deadline := time.Now().Add(30 * time.Second)
 					for attempt := 1; time.Now().Before(deadline); attempt++ {
 						req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL, bytes.NewReader(body))
 						if err != nil {
@@ -377,7 +379,7 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 							return
 						}
 					}
-					errCh <- fmt.Errorf("%s did not converge within 20s", eventID)
+					errCh <- fmt.Errorf("%s did not converge within 30s", eventID)
 				})
 			}
 
@@ -409,4 +411,91 @@ func TestSyncWebhookConcurrentOrgCreationBurstZeroUncertain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSyncWebhookErasedHeldLockAnswers503AndNoWrite proves that user.erased
+// acquires both its org fence and global directory fence before writing any
+// subject_orgs binding, purge row, directory row, or replay record.
+func TestSyncWebhookErasedHeldLockAnswers503AndNoWrite(t *testing.T) {
+	assertNoPurgeRow := func(t *testing.T, srv *Server, org, subject string) {
+		t.Helper()
+		_, err := tenancy.ReadPurgeStatus(context.Background(), srv.tenancy, tenancy.PurgeScope{Org: org, Subject: subject})
+		if !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("unexpected purge row for %s/%s: err=%v", org, subject, err)
+		}
+	}
+
+	t.Run("files", func(t *testing.T) {
+		setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+		srv := newDirectoryTestServer(t)
+		makeMultiTenant(t, srv)
+		issuer := srv.ssoStore.Load().IssuerURL
+
+		release, err := fsutil.LockFile(filepath.Join(srv.configDir, "sso-lifecycle.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+
+		start := time.Now()
+		rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.erased", "erased-held-file-1", 1, orgUser("sub-erased-file", orgA, false))
+		elapsed := time.Since(start)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d (%s), want 503", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatal("missing Retry-After header on 503")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("elapsed = %v, want bounded near %v", elapsed, syncFenceBudget)
+		}
+		release()
+		assertNoDirectoryWrite(t, srv, issuer, "sub-erased-file", "erased-held-file-1", true)
+		assertNoPurgeRow(t, srv, orgA, "sub-erased-file")
+	})
+
+	t.Run("tables", func(t *testing.T) {
+		dbbackend.RequirePostgres(t)
+		for _, tc := range []struct {
+			name  string
+			fence string
+		}{
+			{name: "org", fence: vol.FenceOrg + orgA},
+			{name: "sso-lifecycle", fence: vol.FenceSSOLifecycle},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setSyncFenceBudgetForTest(t, 200*time.Millisecond)
+				fx, _ := newOrgFixture(t)
+				srv := fx.srv
+				mountServerDocuments(t, srv)
+				issuer := srv.ssoStore.Load().IssuerURL
+				sub := "sub-erased-" + tc.name
+				eventID := "erased-held-" + tc.name
+
+				_, release, err := srv.globalStore.HoldFences(context.Background(), []state.Fence{{Name: tc.fence}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+
+				start := time.Now()
+				rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.erased", eventID, 1, orgUser(sub, orgA, false))
+				elapsed := time.Since(start)
+
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Fatalf("fence %s: status = %d (%s), want 503", tc.name, rec.Code, rec.Body.String())
+				}
+				if rec.Header().Get("Retry-After") == "" {
+					t.Fatalf("fence %s: missing Retry-After header on 503", tc.name)
+				}
+				if elapsed > 2*time.Second {
+					t.Fatalf("fence %s: elapsed = %v, want bounded near %v", tc.name, elapsed, syncFenceBudget)
+				}
+				release()
+				assertNoDirectoryWrite(t, srv, issuer, sub, eventID, true)
+				assertNoPurgeRow(t, srv, orgA, sub)
+			})
+		}
+	})
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -28,6 +29,40 @@ const maxSyncEventBytes = 1 << 18
 // lock contention answer 503 with Retry-After before any write instead of timing
 // out and leaving the sender uncertain about whether a write landed.
 var syncFenceBudget = 3 * time.Second
+
+func syncWebhookConcurrency() int {
+	if dbbackend.Postgres() {
+		if n, err := dbbackend.PoolSize(); err == nil && n > 0 {
+			return max(2, n/4)
+		}
+	}
+	return 4
+}
+
+func (s *Server) acquireSyncSlot(ctx context.Context, deadline time.Time) (func(), bool) {
+	if s.syncWebhookSlots == nil {
+		return func() {}, true
+	}
+	select {
+	case s.syncWebhookSlots <- struct{}{}:
+		return func() { <-s.syncWebhookSlots }, true
+	default:
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return nil, false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case s.syncWebhookSlots <- struct{}{}:
+		return func() { <-s.syncWebhookSlots }, true
+	case <-ctx.Done():
+		return nil, false
+	case <-timer.C:
+		return nil, false
+	}
+}
 
 func writeSyncBusy(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")
@@ -81,24 +116,31 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Bound total lock/fence acquisition across org and directory locks well below
-	// the sender's 5-second timeout so contention answers 503 before any write.
-	syncCtx := vol.WithLockDeadline(r.Context(), time.Now().Add(syncFenceBudget))
+	// Bound total concurrency and lock/fence acquisition across org and directory
+	// locks well below the sender's 5-second timeout so contention answers 503
+	// before borrowing a pool connection or performing any write.
+	deadline := time.Now().Add(syncFenceBudget)
+	releaseSlot, ok := s.acquireSyncSlot(r.Context(), deadline)
+	if !ok {
+		writeSyncBusy(w)
+		return
+	}
+	defer releaseSlot()
+	syncCtx := vol.WithLockDeadline(r.Context(), deadline)
 
 	// Admission belongs to the signed event's handoff, before another helper
 	// receives its account ID. Table mode runs this whole boundary under the
 	// shared org fence; an erased member enters the exclusive purge separately.
 	apply := func(ctx context.Context) {
 		if erased {
-			org, status, err := s.bindDirectoryOrg(ctx, settings.IssuerURL, event.ID, body, &u)
-			if err != nil {
-				if status == http.StatusServiceUnavailable {
-					w.Header().Set("Retry-After", "1")
-				}
-				http.Error(w, err.Error(), status)
+			var identity struct {
+				Org string `json:"org_id"`
+			}
+			if json.Unmarshal(body, &identity) != nil || !config.ValidOrgID(identity.Org) {
+				http.Error(w, "invalid directory event: org_id is required", http.StatusBadRequest)
 				return
 			}
-			s.eraseMember(w, r.WithContext(ctx), settings.IssuerURL, event, u, body, org)
+			s.eraseMember(w, r.WithContext(ctx), settings.IssuerURL, event, u, body, identity.Org)
 			return
 		}
 
@@ -219,7 +261,7 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 			return false, err
 		}
 		// Reset transport credentials; the directory identity remains a sign-in path.
-		if err := s.revokeUserCredentials(existing, "", true); err != nil {
+		if err := s.revokeUserCredentialsContext(ctx, existing, "", true); err != nil {
 			return false, err
 		}
 		if s.afterMFAResetCleanup != nil {
@@ -238,7 +280,7 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		}
 		http.Error(w, refusal.Error(), refusal.status)
 		return "", false
-	case isSyncLockWait(err):
+	case isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 		writeSyncBusy(w)
 		return "", false
 	case err != nil:
@@ -331,7 +373,7 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 	}
 
 	if !active {
-		if status, err := s.deactivateAndRevoke(existing.ID); err != nil {
+		if status, err := s.deactivateAndRevoke(ctx, existing.ID); err != nil {
 			return false, &syncRefusal{status, err}
 		}
 		return true, nil
@@ -404,12 +446,15 @@ func (s *Server) provisionDirectoryUser(ctx context.Context, issuer string, u ss
 // inactive; a "deactivate only if active" guard would skip straight past the
 // revocation that never happened and report success. Both steps are
 // idempotent, so repeating them costs nothing and closes that gap.
-func (s *Server) deactivateAndRevoke(userID string) (int, error) {
+func (s *Server) deactivateAndRevoke(ctx context.Context, userID string) (int, error) {
 	deactivated, err := s.users.Deactivate(userID)
 	if err != nil {
 		return syncErrStatus(err, "failed to deactivate user")
 	}
-	if err := s.revokeAllUserCredentials(deactivated); err != nil {
+	if err := s.revokeAllUserCredentialsContext(ctx, deactivated); err != nil {
+		if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")
+		}
 		return http.StatusInternalServerError, errors.New("failed to revoke user credentials")
 	}
 	return 0, nil

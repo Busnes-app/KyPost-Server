@@ -1048,6 +1048,10 @@ func (s *Server) revokeAllUserCredentials(u users.User) error {
 	return s.revokeAllUserCredentialsExcept(u, "")
 }
 
+func (s *Server) revokeAllUserCredentialsContext(ctx context.Context, u users.User) error {
+	return s.revokeUserCredentialsContext(ctx, u, "", false)
+}
+
 // revokeAllUserCredentialsExcept is revokeAllUserCredentials with one session
 // spared. The self-service password change needs this: it must cut off devices
 // exactly like the admin paths do, but logging the user out of the
@@ -1067,6 +1071,16 @@ func (s *Server) revokeNativeRecoveryCredentials(u users.User) error {
 }
 
 func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, preserveSSOLink bool) error {
+	return s.revokeUserCredentialsContext(context.Background(), u, keepSessionToken, preserveSSOLink)
+}
+
+func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool) error {
+	_, bounded := vol.LockDeadline(ctx)
+	if bounded {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	sessionsErr := s.revokeUserSessions(u.ID, keepSessionToken)
 	// Native registration holds this lock from its final subscriber-generation
 	// check through device commit. Keep deletion and subscriber rotation in the
@@ -1078,8 +1092,11 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 	if sessionsErr != nil {
 		errs = append(errs, sessionsErr)
 	}
-	// Unable to take it, revoke anyway: an unserialized revocation still beats none.
-	if release, err := s.holdUserPairing(context.Background(), u.ID); err != nil {
+	if release, err := s.holdUserPairing(ctx, u.ID); err != nil {
+		if bounded && (isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			return fmt.Errorf("pairing lock: %w", err)
+		}
+		// Unable to take it on an unbounded caller, revoke anyway: an unserialized revocation still beats none.
 		errs = append(errs, fmt.Errorf("pairing lock: %w", err))
 	} else {
 		defer release()
@@ -1101,7 +1118,7 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 	// AI agent tokens. Without a global store none can be used either: withMCPAuth
 	// refuses every token then.
 	if s.globalStore != nil {
-		if err := s.globalStore.DeleteUserAgentTokens(context.Background(), u.ID); err != nil {
+		if err := s.globalStore.DeleteUserAgentTokens(ctx, u.ID); err != nil {
 			s.logger.Error("failed to revoke agent tokens", "user_id", u.ID, "error", err.Error())
 			errs = append(errs, fmt.Errorf("revoke AI agent tokens: %w", err))
 		}

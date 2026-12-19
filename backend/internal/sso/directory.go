@@ -538,21 +538,25 @@ func (s *LifecycleStore) reserveDirectoryEventHeld(ctx context.Context, issuer s
 			applied = !seen.Pending
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix(), Pending: true}
 		return w.PutLifecycle(f)
 	})
 	return applied, err
 }
 
-// ApplyDirectoryErasure applies a signed user.erased under the global directory
-// fence (vol.FenceSSOLifecycle). It first commits ev.ID as pending in the replay
-// ledger, then runs beforeApply (which records the purge), then applies the
-// removal and marks ev.ID applied. The reservation is its own commit, so a crash
-// after the purge leaves the ID held: the identical retry resumes, and a
-// conflicting delivery (other digest, so other org or body) returns
-// ErrDirectoryConflict without invoking beforeApply, on any replica. A revision-fence conflict is not a failure for erasure: ev.ID is
-// still recorded under the same fence and the returned status is "erased".
-func (s *LifecycleStore) ApplyDirectoryErasure(
+// ApplyDirectoryErasureHeld applies a signed user.erased while the caller
+// already holds the global directory fence (LockDirectoryContext). It first
+// commits ev.ID as pending in the replay ledger, then runs beforeApply (which
+// records the purge), then applies the removal and marks ev.ID applied. The
+// reservation is its own commit, so a crash after the purge leaves the ID held:
+// the identical retry resumes, and a conflicting delivery (other digest, so
+// other org or body) returns ErrDirectoryConflict without invoking beforeApply,
+// on any replica. A revision-fence conflict is not a failure for erasure: ev.ID
+// is still recorded under the same fence and the returned status is "erased".
+func (s *LifecycleStore) ApplyDirectoryErasureHeld(
 	ctx context.Context,
 	issuer string,
 	ev syncauth.Event,
@@ -567,11 +571,6 @@ func (s *LifecycleStore) ApplyDirectoryErasure(
 	if err != nil {
 		return "", err
 	}
-	ctx, release, err := s.LockDirectoryContext(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer release()
 	applied, err := s.reserveDirectoryEventHeld(ctx, issuer, ev, digest)
 	if err != nil {
 		return "", err
