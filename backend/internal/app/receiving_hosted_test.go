@@ -319,3 +319,33 @@ func TestHostedBindForeignOrg(t *testing.T) {
 		t.Fatalf("foreign org's mail was kept: %s", s)
 	}
 }
+
+// The probe windows store the sending server's /32 or /64 unhashed, under the hosted
+// mail-transit exception: every such row must be gone within 30 days of being written,
+// however the windows are set (TakeAttempt never slides one, and the sweeper deletes an
+// expired row within coordinationCleanupInterval).
+func TestHostedBindProbeRowsExpireWithin30Days(t *testing.T) {
+	const limit = 30 * 24 * time.Hour
+	if probeRetention > limit {
+		t.Fatalf("probeRetention %v is over 30 days", probeRetention)
+	}
+	for _, d := range []time.Duration{probeWindow, probeBlock, 365 * 24 * time.Hour} {
+		if got := probeTTL(d) + coordinationCleanupInterval; got > limit {
+			t.Fatalf("a %v window lives %v, over 30 days", d, got)
+		}
+	}
+	r, _ := importFixture(t, receivingOrgA, receivingOrgB)
+	setRelay(t, r, "example.test")
+	for i := range probeLimit {
+		_ = bindExit(r, fmt.Sprint("p", i), fmt.Sprintf("guess%d@example.test", i), probeSource)
+	}
+	for _, key := range []string{"receiving-probe:" + probeSource + "/32", "receiving-probe-block:" + probeSource + "/32"} {
+		hits, left, err := r.state.AttemptHits(context.Background(), key)
+		if err != nil || hits == 0 {
+			t.Fatalf("%s: hits %d (%v), want a live window", key, hits, err)
+		}
+		if left+coordinationCleanupInterval > limit {
+			t.Fatalf("%s lives %v more", key, left)
+		}
+	}
+}

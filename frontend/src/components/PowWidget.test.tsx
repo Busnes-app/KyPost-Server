@@ -65,6 +65,16 @@ describe("PowWidget", () => {
     expect(solution.number).toBe(7);
   });
 
+  it("names the account it was mounted for, and an empty one before a name is typed", async () => {
+    stubFetch(await challengeFor(1));
+    render(<PowWidget onToken={vi.fn()} account="Alice Smith" />);
+    render(<PowWidget onToken={vi.fn()} />);
+    const urls = () => vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    await waitFor(() => expect(urls()).toHaveLength(2));
+    expect(urls()).toContain("/api/auth/pow-challenge?account=Alice%20Smith");
+    expect(urls()).toContain("/api/auth/pow-challenge?account=");
+  });
+
   it("reports a completed check to the user", async () => {
     stubFetch(await challengeFor(3));
     render(<PowWidget onToken={vi.fn()} />);

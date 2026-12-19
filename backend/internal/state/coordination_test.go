@@ -614,3 +614,34 @@ func TestSchemaPurgesAddressWindows(t *testing.T) {
 		}
 	}
 }
+
+// The sweeper deletes expired windows on SQLite too: the receiving probe budget stores
+// unhashed sending-server prefixes there, which must not outlive their window.
+func TestCleanExpiredCoordinationOnSQLite(t *testing.T) {
+	dbbackend.SetURLForTest(t, "")
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.db.Exec(`INSERT INTO security_windows VALUES ('receiving-probe:192.0.2.7/32', 3, 1), ('receiving-probe:192.0.2.8/32', 3, 9999999999999)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CleanExpiredCoordination(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	rows, err := s.db.Query(`SELECT key FROM security_windows`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		_ = rows.Scan(&k)
+		keys = append(keys, k)
+	}
+	if len(keys) != 1 || keys[0] != "receiving-probe:192.0.2.8/32" {
+		t.Fatalf("after the sweep: %v, want only the live window", keys)
+	}
+}

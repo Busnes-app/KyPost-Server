@@ -344,8 +344,8 @@ func (s *Server) newRecoveryCodes(_ context.Context) (plaintext []string, hashes
 // for this reason, and the latter's comment states the rule; these two were the
 // remaining keyspace that did not.
 //
-// Same shape as deviceLockoutKey and handleChangePassword's: the account
-// identifier, a NUL, and the IP folded to a /64 for IPv6.
+// Same shape as handleChangePassword's: the account and the signed-in credential
+// (signedInCheckKey), so a stolen session is bounded on every replica (#477).
 func (s *Server) mfaConfirmLockoutKey(ac AuthContext, r *http.Request) string {
-	return ac.UserID + "\x00" + s.limiterAddr(r)
+	return s.signedInCheckKey(ac.UserID, r)
 }

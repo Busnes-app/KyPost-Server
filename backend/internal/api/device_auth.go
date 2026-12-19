@@ -203,6 +203,11 @@ func (s *Server) deviceUnknownLockoutKey(r *http.Request) string {
 // deviceKnownLockoutKey meters failed secret verification for an existing
 // device per (client source, deviceID), preventing both shared-NAT self-lockout
 // across distinct devices and remote victim-wide lockout.
+//
+// No account-keyed fleet bound sits behind these (#477): limiterAddr counts per
+// replica, which multiplies an address's budget by the replica count, but a device
+// secret is 24 bytes from crypto/rand (users.HashDeviceSecret), so no budget makes
+// it guessable. These windows bound verification load, not a guessable secret.
 func (s *Server) deviceKnownLockoutKey(r *http.Request, deviceID string) string {
 	return deviceKnownLockoutPrefix + s.limiterAddr(r) + ":" + deviceID
 }

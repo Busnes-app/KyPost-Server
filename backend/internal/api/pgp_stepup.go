@@ -1,6 +1,8 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"strconv"
 
@@ -67,10 +69,34 @@ func (s *Server) confirmAccountCredential(w http.ResponseWriter, r *http.Request
 // attack.
 //
 // A password is a high-entropy secret, so it can be throttled the way
-// handleChangePassword throttles the same secret: per (account, address). The
+// handleChangePassword throttles the same secret: per (account, credential). The
 // two counters guard different things and must not be shared.
 func (s *Server) stepUpLockoutKey(userID string, r *http.Request) string {
-	return clampLockoutKeyComponent(userID) + "\x00" + s.limiterAddr(r)
+	return s.signedInCheckKey(userID, r)
+}
+
+// signedInCheckKey keys a signed-in caller's credential re-check on the account and the
+// credential the request signed in with (its session, or its paired device), not its
+// address. Address keys count per replica (#477), and a thief could always spread over
+// addresses; the credential is the same on every replica and every address, so one
+// stolen session is bounded fleet-wide, and its failures still never touch the owner's
+// other sessions (the reason these keys were never account-wide). A request with neither
+// keeps the address.
+func (s *Server) signedInCheckKey(userID string, r *http.Request) string {
+	cred := ""
+	if ac, ok := authFromContext(r); ok {
+		switch {
+		case ac.SessionCSRFToken != "":
+			cred = "session:" + ac.SessionCSRFToken
+		case ac.DeviceID != "":
+			cred = "device:" + ac.DeviceID
+		}
+	}
+	if cred == "" {
+		return clampLockoutKeyComponent(userID) + "\x00" + s.limiterAddr(r)
+	}
+	sum := sha256.Sum256([]byte(cred))
+	return clampLockoutKeyComponent(userID) + "\x00c:" + hex.EncodeToString(sum[:16])
 }
 
 // confirmAccountCredentialNoRecord is confirmAccountCredential without clearing

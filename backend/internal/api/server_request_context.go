@@ -157,6 +157,11 @@ func clientIP(r *http.Request) string {
 // deadline, or by a hand-built test Server. It fails closed and visibly: one shared,
 // non-empty key (stricter, never a bypass; "" would skip lockout refunds) and one log
 // line, never the raw address.
+//
+// Availability caveat: while it is in use, every address shares that one key, so 50 failed
+// sign-ins from anyone lock every address out of password sign-in (and the other per-address
+// windows fill as one) until the window passes. That is accepted because it only happens in
+// a process that is shutting down; the log line names it if it ever shows up elsewhere.
 func (s *Server) limiterAddr(r *http.Request) string {
 	if s.ipHasher != nil {
 		if token := s.ipHasher.HashBucket(clientIP(r)); token != "" {

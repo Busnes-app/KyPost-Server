@@ -131,6 +131,7 @@ func (s *Server) handlePoWChallenge(w http.ResponseWriter, r *http.Request) {
 	// the /64 is what keeps that true for IPv6, where "a clean address" is one
 	// `ip -6 addr add` away.
 	maxNumber := s.powDifficulty.maxNumberFor(budgetKey, s.powVerifier.BaseMaxNumber(), time.Now())
+	maxNumber = max(maxNumber, s.challengeFrictionPrice(r))
 	ch, err := s.powVerifier.IssueAt(ip, maxNumber)
 	if err != nil {
 		s.logger.Error("could not issue a proof-of-work challenge", "error", err.Error())

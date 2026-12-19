@@ -44,6 +44,7 @@ func (s *Server) UseSharedState(st *state.Store) {
 		"login": s.loginLockout, "review-pairing": s.reviewPairingLockout, "login-ip": s.loginIPLockout,
 		"mcp-ip": s.mcpLockout, "mcp-user": s.mcpUserLockout, "mfa": s.mfaLockout,
 		"password-change": s.passwordChangeLockout, "imap-login": s.imapLoginLockout, "device": s.deviceLockout,
+		"account-friction": s.accountFriction, "account-friction-any": s.accountFrictionAny,
 	} {
 		l.shared, l.name = st, "lockout:"+name
 	}
