@@ -133,14 +133,17 @@ func (r *receivingRuntime) importCoordinator(ctx context.Context, holders []stri
 		}
 
 		mu.Lock()
-		if len(nextSkip) > 0 {
-			skip = nextSkip
-			nextSkip = map[string]bool{}
-		}
+		skip = nextSkip
+		nextSkip = map[string]bool{}
 		hadMore = false
 		ready := make([]ingress.PendingMailbox, 0, len(mailboxes))
+		skippedPending := false
 		for _, m := range mailboxes {
-			if inFlight[m.Mailbox] || skip[m.Mailbox] {
+			if inFlight[m.Mailbox] {
+				continue
+			}
+			if skip[m.Mailbox] {
+				skippedPending = true
 				continue
 			}
 			ready = append(ready, m)
@@ -149,6 +152,7 @@ func (r *receivingRuntime) importCoordinator(ctx context.Context, holders []stri
 		// running, clear skip so a single active mailbox does not sit idle 5s.
 		if len(ready) == 0 && len(mailboxes) > 0 && len(inFlight) == 0 && len(skip) > 0 {
 			skip = nil
+			skippedPending = false
 			ready = mailboxes
 		}
 		overflow := false
@@ -183,7 +187,7 @@ func (r *receivingRuntime) importCoordinator(ctx context.Context, holders []stri
 				return
 			case <-doneCh:
 				mu.Lock()
-				recheck := hadMore
+				recheck := hadMore || skippedPending
 				mu.Unlock()
 				if recheck {
 					continue
@@ -191,6 +195,9 @@ func (r *receivingRuntime) importCoordinator(ctx context.Context, holders []stri
 			case <-ticker.C:
 				continue
 			}
+		}
+		if skippedPending {
+			continue
 		}
 		select {
 		case <-ctx.Done():

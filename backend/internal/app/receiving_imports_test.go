@@ -878,3 +878,52 @@ func TestLeasedImportCoordinatorFansOutAndStops(t *testing.T) {
 		t.Fatalf("coord-2 state = %q, want archived", s)
 	}
 }
+
+// TestLeasedImportCoordinatorClearsSkipWithWaitingMailbox verifies that a
+// mailbox skipped for fairness after hitting importBatch is only skipped for
+// one coordinator pass even while another mailbox remains persistently pending
+// (for example, awaiting org cache population), so all 101 obligations import.
+func TestLeasedImportCoordinatorClearsSkipWithWaitingMailbox(t *testing.T) {
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.gateway = "mx-skip"
+	const total = importBatch + 1
+	for i := range total {
+		deliver(t, r, fmt.Sprintf("batch-%03d", i), "one@example.test")
+	}
+	deliver(t, r, "waiting-org-b", "two@example.test")
+	// Drop receivingOrgB from the entitlement cache while keeping receivingOrgA
+	// active so mailbox two persistently returns more=false while remaining pending.
+	if err := tenancy.ForgetRestored(ctx, r.tenancy); err != nil {
+		t.Fatal(err)
+	}
+	setOrg(t, r.tenancy, receivingOrgA, suitedir.OrgActive)
+
+	holders := []string{"skip-w1", "skip-w2", "skip-w3", "skip-w4"}
+	done := make(chan struct{})
+	go func() {
+		r.importCoordinator(ctx, holders, testLogger(t))
+		close(done)
+	}()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(inbox(t, r, created[0])) == total {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("importCoordinator did not stop after cancel")
+	}
+	if got := len(inbox(t, r, created[0])); got != total {
+		t.Fatalf("imported %d of %d obligations for mailbox one while mailbox two waited", got, total)
+	}
+	if s := stateOf(t, r, "mx-skip", "waiting-org-b"); s == "archived" {
+		t.Fatalf("uncached org mailbox two unexpectedly archived")
+	}
+}
