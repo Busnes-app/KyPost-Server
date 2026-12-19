@@ -1035,8 +1035,13 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 		rules:            p.runnableRules(u.ID),
 		guesses:          map[string]sortGuess{},
 		noPendingNotices: len(settings.PendingNotices) == 0,
-		// usableIncomingKey (incoming_encryption.go:62) returns an error, nil
-		// when u has a usable incoming PGP key, so != nil means no usable key.
+		// Mirrors sealBacklog's own early exit (incoming_seal.go:246:
+		// `if usableIncomingKey(u) != nil || u.IncomingEncryptionPending { return nil }`).
+		// usableIncomingKey (incoming_encryption.go:62) returns a non-nil error when u
+		// lacks a usable key, and IncomingEncryptionPending means an in-progress
+		// incoming-encryption replacement job holds the key (cleared by
+		// incoming_encryption.go, never by sealBacklog), so skipping sealBacklog
+		// avoids opening HoldIncomingKey when it would return nil immediately.
 		noIncomingKey: usableIncomingKey(u) != nil || u.IncomingEncryptionPending,
 	}
 	uc.kycalSub, uc.kycalIssuer = p.kyCalendarIdentity(u, settings)
