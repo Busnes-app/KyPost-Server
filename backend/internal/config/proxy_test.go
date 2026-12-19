@@ -84,3 +84,18 @@ func TestLoadRateLimitExemptCIDRs(t *testing.T) {
 		}
 	}
 }
+
+func TestSSOStartPerMinute(t *testing.T) {
+	for raw, want := range map[string]int{"": DefaultSSOStartPerMinute, " 50 ": 50, "1": 1} {
+		t.Setenv("KYPOST_SSO_START_PER_MINUTE", raw)
+		if got, err := SSOStartPerMinute(); err != nil || got != want {
+			t.Errorf("%q: got %d, %v; want %d", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"0", "-3", "fast", "1.5"} {
+		t.Setenv("KYPOST_SSO_START_PER_MINUTE", raw)
+		if _, err := SSOStartPerMinute(); err == nil {
+			t.Errorf("%q accepted", raw)
+		}
+	}
+}

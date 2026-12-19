@@ -339,7 +339,7 @@ A request from a listed network skips the per-address limits only, and only by d
 | Per-address limit skipped | Office budget in its place |
 |---|---|
 | Proof-of-work challenge budget (30 a minute per address) | 300 a minute |
-| `GET /api/auth/login-params` and the SSO sign-in routes (one shared bucket: 30, then 1 a second per address) | 300 a minute, shared the same way |
+| `GET /api/auth/login-params` (30, then 1 a second per address) and the SSO sign-in starts (`KYPOST_SSO_START_PER_MINUTE`, 300 a minute per address and route) | 300 a minute, shared by both |
 | Failed-sign-in address lock (50 failures in 15 minutes) | 15 failures at once, then 1 a second: the instance-wide sign-in budget's own size. Correct sign-ins hand their place back |
 
 The sign-in budget is sized so that an office failing at full rate for a whole 15-minute lockout window writes under a thousand per-account lockout entries, far below the table's capacity, so a flood from a listed network cannot push other accounts' partial lockouts out of it. The identity provider's back-channel logout is not a sign-in and keeps its per-address limit.

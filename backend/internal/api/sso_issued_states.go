@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
@@ -8,46 +9,143 @@ import (
 const (
 	// issuedSSOStateTTL matches the state cookie's MaxAge.
 	issuedSSOStateTTL = 5 * time.Minute
-	issuedSSOStateCap = 10_000
+	// issuedSSOStateCap bounds the ledger: past it new starts are refused, never an
+	// in-flight one evicted.
+	issuedSSOStateCap = 20_000
 )
+
+var (
+	// errSSOAddressBusy: one address already holds its share of in-flight sign-ins (429).
+	errSSOAddressBusy = errors.New("too many sign-ins in flight from this address")
+	// errSSOPendingFull: the ledger is full (503 with Retry-After).
+	errSSOPendingFull = errors.New("too many sign-ins in flight")
+)
+
+type issuedSSO struct {
+	client string // the ephemeral iphash bucket of the starting address; memory only
+	at     time.Time
+}
 
 // issuedSSOStates holds the states handleSSOLogin issued after charging the
 // sign-in meter, so the callback redeeming one is not charged a second time.
 // The cookie carrying a state is the client's to write, so only this record
 // proves a state was paid for. Each is redeemable once.
+//
+// It is also what bounds a start: at most perClient in flight per address and
+// issuedSSOStateCap in all, refused when over instead of evicting another
+// address's in-flight sign-in. reserve checks both caps and takes the slot under
+// one lock, so concurrent starts cannot pass them; the slot is then either turned
+// into the issued state (commit) or given back (release). A reservation nobody
+// settles (a panic between the two) expires with the TTL like a state. The
+// per-address count is in memory, keyed by the rotating iphash bucket, and never
+// written to the shared table.
+//
+// ponytail: per replica. On PostgreSQL a state redeemed on another replica stays
+// counted here until its TTL, so one replica admits at most perClient starts per
+// address per issuedSSOStateTTL.
 type issuedSSOStates struct {
 	mu sync.Mutex
-	at map[string]time.Time
+	at map[string]issuedSSO
+	// held are reservations not yet issued, apart from at so no caller-supplied
+	// state can name one.
+	held      map[uint64]issuedSSO
+	seq       uint64
+	counts    map[string]int
+	swept     time.Time
+	perClient int // 0 is issuedSSOStateCap
 	// shared, when set (UseSharedState), holds the states as auth_challenges rows, so a
 	// callback on another replica redeems the state this one issued, once.
 	shared sharedRows
 }
 
-func (s *issuedSSOStates) add(state string, now time.Time) {
-	if s.shared != nil {
-		_ = putRow(s.shared, "sso-state", state, "", struct{}{}, now.Add(issuedSSOStateTTL), false) // unrecorded: its callback pays
-		return
-	}
+// ssoReservation is a slot reserve took, for commit or release.
+type ssoReservation uint64
+
+// reserve admits client for one more sign-in now and takes its slot, in one step.
+func (s *issuedSSOStates) reserve(client string, now time.Time) (ssoReservation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.at == nil {
-		s.at = map[string]time.Time{}
+		s.at, s.held, s.counts = map[string]issuedSSO{}, map[uint64]issuedSSO{}, map[string]int{}
 	}
-	if len(s.at) >= issuedSSOStateCap {
-		for k, t := range s.at {
-			if now.Sub(t) > issuedSSOStateTTL {
-				delete(s.at, k)
+	limit := s.perClient
+	if limit <= 0 {
+		limit = issuedSSOStateCap
+	}
+	full := s.counts[client] >= limit || s.lenLocked() >= issuedSSOStateCap
+	// Expired entries go at most once a second, or every 100ms while a cap binds.
+	if gap := now.Sub(s.swept); gap >= time.Second || (full && gap >= 100*time.Millisecond) {
+		s.swept = now
+		for k, e := range s.at {
+			if now.Sub(e.at) > issuedSSOStateTTL {
+				s.dropLocked(k, e)
 			}
 		}
-		if len(s.at) >= issuedSSOStateCap {
-			return // its callback pays, as an unrecorded state does
+		for k, e := range s.held {
+			if now.Sub(e.at) > issuedSSOStateTTL {
+				delete(s.held, k)
+				s.uncountLocked(e.client)
+			}
 		}
 	}
-	s.at[state] = now
+	switch {
+	case s.counts[client] >= limit:
+		return 0, errSSOAddressBusy
+	case s.lenLocked() >= issuedSSOStateCap:
+		return 0, errSSOPendingFull
+	}
+	s.seq++
+	s.held[s.seq] = issuedSSO{client: client, at: now}
+	s.counts[client]++
+	return ssoReservation(s.seq), nil
+}
+
+// commit records state as issued in the slot r reserved. A slot already gone
+// (expired) records nothing locally: that state's callback pays, as an unrecorded one does.
+func (s *issuedSSOStates) commit(r ssoReservation, state string, now time.Time) {
+	s.mu.Lock()
+	if e, ok := s.held[uint64(r)]; ok {
+		delete(s.held, uint64(r))
+		s.at[state] = issuedSSO{client: e.client, at: now}
+	}
+	s.mu.Unlock()
+	if s.shared != nil {
+		// Only the state: no address and no address hash leaves this replica.
+		_ = putRow(s.shared, "sso-state", state, "", struct{}{}, now.Add(issuedSSOStateTTL), false) // unrecorded: its callback pays
+	}
+}
+
+// release gives back the slot r reserved, for a start that issued no state.
+func (s *issuedSSOStates) release(r ssoReservation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.held[uint64(r)]; ok {
+		delete(s.held, uint64(r))
+		s.uncountLocked(e.client)
+	}
+}
+
+func (s *issuedSSOStates) lenLocked() int { return len(s.at) + len(s.held) }
+
+func (s *issuedSSOStates) uncountLocked(client string) {
+	if s.counts[client]--; s.counts[client] <= 0 {
+		delete(s.counts, client)
+	}
+}
+
+func (s *issuedSSOStates) dropLocked(state string, e issuedSSO) {
+	delete(s.at, state)
+	s.uncountLocked(e.client)
 }
 
 // take reports whether state was issued and is unexpired, and forgets it.
 func (s *issuedSSOStates) take(state string, now time.Time) bool {
+	s.mu.Lock()
+	e, ok := s.at[state]
+	if ok {
+		s.dropLocked(state, e)
+	}
+	s.mu.Unlock()
 	if s.shared != nil {
 		return editRow(s.shared, "sso-state", state, func(_ *struct{}, found bool) (rowEdit, bool) {
 			if found {
@@ -56,9 +154,5 @@ func (s *issuedSSOStates) take(state string, now time.Time) bool {
 			return rowKeep, false
 		})
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	t, ok := s.at[state]
-	delete(s.at, state)
-	return ok && now.Sub(t) <= issuedSSOStateTTL
+	return ok && now.Sub(e.at) <= issuedSSOStateTTL
 }
