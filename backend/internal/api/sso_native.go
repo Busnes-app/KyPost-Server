@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
@@ -36,8 +37,8 @@ import (
 //
 // Flow:
 //  1. POST /api/auth/native/oidc/start validates keyring_pk + S256 code_challenge, stores
-//     only SHA-256(keyring_pk) under hierarchical prefix quotas & fair eviction (18 min TTL),
-//     and returns {authorize_url, state}.
+//     only SHA-256(keyring_pk) (18 min TTL; nothing about the address, whose in-flight
+//     flows are counted in memory by nativeFlowLedger), and returns {authorize_url, state}.
 //  2. Android signs in at KyIdentity via Custom Tabs and receives the verified https://
 //     App Link at /auth/android/callback (this server's own GET is the fail-closed fallback).
 //  3. POST /api/auth/native/oidc/exchange atomically consumes the flow, verifies PKCE S256
@@ -54,10 +55,18 @@ const (
 	nativeSetupTokenPrefix = "kyp_setup_"
 	nativeSetupTokenTTL    = 5 * time.Minute
 
-	// Per-prefix rate limits (spec §2.3 step 3 & §5): 20/min per IPv4 /32 or IPv6 /64 on
-	// start and exchange; 10/min per credential on POST /api/auth/sso/keyring-binding.
+	// Per-address limits, keyed by the iphash bucket (IPv4, or IPv6 /64), in memory: the pure
+	// start allows 300/min so an office behind one NAT address signs in (what a start can
+	// allocate is bounded by nativeFlowLedger); the exchange, which registers a device, stays
+	// at 20/min; keyring binding at 10/min per credential.
+	nativeStartRateBurst       = 300
+	nativeStartRefillPerSec    = 300.0 / 60.0
 	nativeOIDCRateBurst        = 20
 	nativeOIDCRateRefillPerSec = 20.0 / 60.0
+	// nativeFlowsPerClient bounds one address's in-flight flows on a replica (twice the start
+	// rate); nativeFlowLedgerCap bounds them all.
+	nativeFlowsPerClient       = 2 * nativeStartRateBurst
+	nativeFlowLedgerCap        = 2 * state.DefaultMaxNativeFlows
 	keyringBindingRateBurst    = 10
 	keyringBindingRefillPerSec = 10.0 / 60.0
 
@@ -83,6 +92,88 @@ func nativeSetupTokenFromContext(r *http.Request) (string, bool) {
 func isNativeSetupRequest(r *http.Request) bool {
 	_, ok := nativeSetupTokenFromContext(r)
 	return ok
+}
+
+// nativeClient is the caller's address bucket (IPv4, or IPv6 /64) as an ephemeral keyed hash
+// (iphash, rotating every 24 h, memory only), for the native sign-in limits and ledger.
+func (s *Server) nativeClient(r *http.Request) string {
+	if s.ipHasher == nil {
+		return ""
+	}
+	return s.ipHasher.HashBucket(clientIP(r))
+}
+
+var (
+	errNativeAddressBusy = errors.New("too many native sign-ins in flight from this address")
+	errNativePendingFull = errors.New("too many native sign-ins in flight")
+)
+
+// nativeFlowLedger counts in-flight native flows per address, in memory, so sso_native_flows
+// stores no address. It refuses a new flow when the address holds nativeFlowsPerClient or the
+// ledger nativeFlowLedgerCap; it never evicts one.
+//
+// ponytail: per replica. A flow exchanged on another replica stays counted here until its TTL,
+// and with N replicas an address holds at most N x nativeFlowsPerClient. Upgrade path: a
+// replica-shared ephemeral key.
+type nativeFlowLedger struct {
+	mu     sync.Mutex
+	at     map[string]nativeFlowEntry
+	counts map[string]int
+	swept  time.Time
+}
+
+type nativeFlowEntry struct {
+	client  string
+	expires time.Time
+}
+
+// reserve records flowState for client, or refuses it.
+func (l *nativeFlowLedger) reserve(flowState, client string, now time.Time) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.at == nil {
+		l.at, l.counts = map[string]nativeFlowEntry{}, map[string]int{}
+	}
+	full := l.counts[client] >= nativeFlowsPerClient || len(l.at) >= nativeFlowLedgerCap
+	// Expired entries go at most once a second, or every 100ms while a cap binds.
+	if gap := now.Sub(l.swept); gap >= time.Second || (full && gap >= 100*time.Millisecond) {
+		l.swept = now
+		for k, e := range l.at {
+			if !now.Before(e.expires) {
+				l.dropLocked(k, e)
+			}
+		}
+	}
+	switch {
+	case l.counts[client] >= nativeFlowsPerClient:
+		return errNativeAddressBusy
+	case len(l.at) >= nativeFlowLedgerCap:
+		return errNativePendingFull
+	}
+	l.at[flowState] = nativeFlowEntry{client: client, expires: now.Add(state.NativeFlowTTL)}
+	l.counts[client]++
+	return nil
+}
+
+// release frees flowState's slot, if this replica holds it.
+func (l *nativeFlowLedger) release(flowState string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e, ok := l.at[flowState]; ok {
+		l.dropLocked(flowState, e)
+	}
+}
+
+func (l *nativeFlowLedger) dropLocked(flowState string, e nativeFlowEntry) {
+	delete(l.at, flowState)
+	if l.counts[e.client]--; l.counts[e.client] <= 0 {
+		delete(l.counts, e.client)
+	}
+}
+
+func writeNativePendingFull(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "30")
+	writeNativeError(w, http.StatusServiceUnavailable, "too_many_pending")
 }
 
 func (s *Server) nativeFlowStore() *state.Store {
@@ -217,9 +308,9 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeNativeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 		return
 	}
-	leaf, mid, agg := state.NativePrefixHierarchy(clientIP(r))
+	client := s.nativeClient(r)
 	if s.nativeStartLimiter != nil {
-		if ok, wait := s.nativeStartLimiter.allow(leaf); !ok {
+		if ok, wait := s.nativeStartLimiter.allow(client); !ok {
 			writeRetryAfterRateLimit(w, wait)
 			return
 		}
@@ -277,15 +368,21 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		CodeChallenge: req.CodeChallenge,
 		KeyringPKHash: sha256Hex(req.KeyringPK),
 		RedirectURI:   redirectURI,
-		PrefixLeaf:    leaf,
-		PrefixMid:     mid,
-		PrefixAgg:     agg,
 		CreatedAt:     now.Unix(),
 		ExpiresAt:     now.Add(state.NativeFlowTTL).Unix(),
 	}
-	if err := flowStore.CreateNativeFlow(r.Context(), flow, now); err != nil {
-		if errors.Is(err, state.ErrNativeFlowQuota) {
+	if err := s.nativeFlows.reserve(stateTok, client, now); err != nil {
+		if errors.Is(err, errNativePendingFull) {
+			writeNativePendingFull(w)
+		} else {
 			writeRetryAfterRateLimit(w, 60*time.Second)
+		}
+		return
+	}
+	if err := flowStore.CreateNativeFlow(r.Context(), flow, now); err != nil {
+		s.nativeFlows.release(stateTok)
+		if errors.Is(err, state.ErrNativeFlowsFull) {
+			writeNativePendingFull(w)
 			return
 		}
 		s.logger.Error("failed to store native SSO flow", "error", err.Error())
@@ -317,9 +414,8 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		writeNativeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
 		return
 	}
-	leaf, _, _ := state.NativePrefixHierarchy(clientIP(r))
 	if s.nativeExchangeLimiter != nil {
-		if ok, wait := s.nativeExchangeLimiter.allow(leaf); !ok {
+		if ok, wait := s.nativeExchangeLimiter.allow(s.nativeClient(r)); !ok {
 			writeRetryAfterRateLimit(w, wait)
 			return
 		}
@@ -372,6 +468,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	}
 	now := time.Now().UTC()
 	flow, err := flowStore.ConsumeNativeFlow(r.Context(), req.State, now)
+	s.nativeFlows.release(req.State)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeNativeError(w, http.StatusNotFound, "flow_not_found")
 		return

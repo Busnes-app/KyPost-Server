@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Changed
+
+- **Native Android sign-in starts fit a large office and store limiter keys as rotating hashes.** `POST /api/auth/native/oidc/start` now allows 300 a minute per IPv4 address or IPv6 /64 (was 20), so an office behind one NAT address can sign in. What a start can allocate is bounded instead: at most 600 in-flight flows per address on each replica (`429`) and 10,000 stored in all (`503 too_many_pending`, `Retry-After: 30`), refused rather than evicted, so a flood cannot cancel sign-ins already started. Pending flows (`sso_native_flows`) no longer store the client's address prefix; the per-address count is in memory, keyed by a 24-hour rotating keyed hash, and legacy prefixes are blanked at upgrade. The native exchange stays at 20 a minute and keyring binding at 10 a minute per credential.
+
 ### Added
 
 - Shared MX host profile (hosted, multi-tenant only): `docker-compose.mx-host.yml`, a standalone host-network file with no published ports and a digest-pinned hosted image, plus `docker-compose.mx-host-feedback.yml`. A hosted MX now checks Maddy against `KYPOST_MADDY_SHA256` from the release pins; self-hosted receiving keeps the built-in 0.9.5 hash and refuses the variable. `receiving gateway list <id>` prints an ID's live pins and expiry, read-only. The MX proxy gives mailbox and feedback listeners separate session budgets and logs count-only admit, refuse and release lines; `scripts/mx-proxy-metrics.py` turns one window of them into node_exporter gauges and skips malformed lines. An MX host without the feedback listener renders no feedback partition.

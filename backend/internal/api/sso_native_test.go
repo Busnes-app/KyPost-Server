@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -391,10 +392,15 @@ func TestNativeStartAndExchangeFullFlow(t *testing.T) {
 	}
 }
 
-// TestNativeStartRateLimit verifies spec §10.2 row 10: 20/min per IPv4 /32 and IPv6 /64
-// on both start and exchange, returning 429 + Retry-After while unrelated prefixes succeed.
+// TestNativeStartRateLimit: the pure start admits an office behind one address (200 Android
+// users from one IPv4 address and from one IPv6 /64), refuses a flood past 300/min per address
+// with 429 + Retry-After while another address still starts, and the exchange, which
+// registers a device, stays at 20/min per address.
 func TestNativeStartRateLimit(t *testing.T) {
 	srv, _, _ := nativeMultiSSOServer(t)
+	frozen := time.Now()
+	srv.nativeStartLimiter.now = func() time.Time { return frozen } // no refill mid-burst
+	srv.nativeExchangeLimiter.now = srv.nativeStartLimiter.now
 	pk := testKeyringPK(t)
 	_, challenge, err := sso.GeneratePKCE()
 	if err != nil {
@@ -404,32 +410,34 @@ func TestNativeStartRateLimit(t *testing.T) {
 
 	for _, tc := range []struct {
 		name      string
-		burstIPs  []string
+		office    func(i int) string
 		unrelated string
 	}{
-		{"ipv4 /32", []string{"198.51.100.20:1000"}, "198.51.100.21:1000"},
-		{"ipv6 /64", []string{"[2001:db8:aaaa:1::1]:1000", "[2001:db8:aaaa:1::2]:1000"}, "[2001:db8:aaaa:2::1]:1000"},
+		{"ipv4", func(int) string { return "198.51.100.20:1000" }, "198.51.100.21:1000"},
+		{"ipv6 /64", func(i int) string { return fmt.Sprintf("[2001:db8:aaaa:1::%x]:1000", i+1) }, "[2001:db8:aaaa:2::1]:1000"},
 	} {
 		t.Run("start/"+tc.name, func(t *testing.T) {
-			for i := range nativeOIDCRateBurst {
-				ip := tc.burstIPs[i%len(tc.burstIPs)]
-				r := nativePostJSON(srv, "/api/auth/native/oidc/start", ip, body)
-				if r.Code != http.StatusOK {
-					t.Fatalf("req %d: got %d %s", i, r.Code, r.Body)
+			for i := range 200 {
+				if r := nativePostJSON(srv, "/api/auth/native/oidc/start", tc.office(i), body); r.Code != http.StatusOK {
+					t.Fatalf("office user %d: got %d %s", i, r.Code, r.Body)
 				}
 			}
-			over := nativePostJSON(srv, "/api/auth/native/oidc/start", tc.burstIPs[0], body)
-			if over.Code != http.StatusTooManyRequests || over.Header().Get("Retry-After") == "" {
-				t.Fatalf("over limit = %d hdr=%v body=%s, want 429+Retry-After", over.Code, over.Header(), over.Body)
+			for i := 200; i < nativeStartRateBurst; i++ {
+				if r := nativePostJSON(srv, "/api/auth/native/oidc/start", tc.office(i), body); r.Code != http.StatusOK {
+					t.Fatalf("start %d: got %d %s", i, r.Code, r.Body)
+				}
 			}
-			other := nativePostJSON(srv, "/api/auth/native/oidc/start", tc.unrelated, body)
-			if other.Code != http.StatusOK {
-				t.Fatalf("unrelated prefix blocked: %d %s", other.Code, other.Body)
+			over := nativePostJSON(srv, "/api/auth/native/oidc/start", tc.office(nativeStartRateBurst), body)
+			if over.Code != http.StatusTooManyRequests || over.Header().Get("Retry-After") == "" {
+				t.Fatalf("flood = %d hdr=%v body=%s, want 429+Retry-After", over.Code, over.Header(), over.Body)
+			}
+			if other := nativePostJSON(srv, "/api/auth/native/oidc/start", tc.unrelated, body); other.Code != http.StatusOK {
+				t.Fatalf("unrelated address blocked: %d %s", other.Code, other.Body)
 			}
 		})
 	}
 
-	// Exchange per-leaf rate limit (20/min).
+	// Exchange: 20/min per address (an IPv6 /64), unchanged.
 	exBody := map[string]any{"code": "c", "state": strings.Repeat("a", 64), "code_verifier": strings.Repeat("v", 43), "keyring_pk": pk}
 	for i := range nativeOIDCRateBurst {
 		r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "[2001:db8:bbbb:1::1]:9999", exBody)
@@ -443,167 +451,125 @@ func TestNativeStartRateLimit(t *testing.T) {
 	}
 }
 
-// TestNativeFlowRowQuotas verifies spec §10.2 row 10 hierarchical quotas:
-// IPv4 /32 (100), IPv4 /24 (500), IPv6 /64 (100), IPv6 /56 (400), IPv6 /48 (1,000).
-func TestNativeFlowRowQuotas(t *testing.T) {
-	srv, _, _ := nativeMultiSSOServer(t)
-	// Bypass per-minute request limiter so we test the DB row quotas directly.
-	srv.nativeStartLimiter = nil
-	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
-	pk := testKeyringPK(t)
-	_, challenge, err := sso.GeneratePKCE()
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	seedRows := func(count int, ipFn func(i int) string, prefix string) {
-		t.Helper()
-		tx, err := globalDB.Begin()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range count {
-			l, m, a := state.NativePrefixHierarchy(ipFn(i))
-			if _, err := tx.Exec(
-				`INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at)
-				 VALUES(?,?,?,?,?,?,?,?,?,?)`,
-				fmt.Sprintf("%s-%04d", prefix, i), "n", challenge, sha256Hex(pk), nativeTestBaseURL+nativeCallbackPath,
-				l, m, a, now.Unix(), now.Add(state.NativeFlowTTL).Unix()); err != nil {
-				_ = tx.Rollback()
-				t.Fatal(err)
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	startBody := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
-
-	// IPv4 /32 at 100 rows -> 429; sibling IP in same /24 succeeds.
-	seedRows(100, func(int) string { return "198.51.100.5" }, "v4leaf")
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.5:1", startBody); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
-		t.Fatalf("v4 /32 quota: got %d %v", r.Code, r.Header())
-	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.6:1", startBody); r.Code != http.StatusOK {
-		t.Fatalf("v4 sibling in /24: got %d %s", r.Code, r.Body)
-	}
-
-	// IPv4 /24 at 500 rows (100 + 1 + 399) -> 429 for new IP in same /24; different /24 succeeds.
-	seedRows(399, func(i int) string { return fmt.Sprintf("198.51.100.%d", 10+(i%200)) }, "v4agg")
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.250:1", startBody); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
-		t.Fatalf("v4 /24 quota: got %d", r.Code)
-	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "203.0.113.1:1", startBody); r.Code != http.StatusOK {
-		t.Fatalf("unrelated v4 /24: got %d %s", r.Code, r.Body)
-	}
-
-	// IPv6 /64 at 100 rows -> 429; sibling /64 in same /56 succeeds.
-	seedRows(100, func(int) string { return "2001:db8:2222:100::1" }, "v6leaf")
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:100::2]:1", startBody); r.Code != http.StatusTooManyRequests {
-		t.Fatalf("v6 /64 quota: got %d", r.Code)
-	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:101::1]:1", startBody); r.Code != http.StatusOK {
-		t.Fatalf("v6 sibling /64: got %d %s", r.Code, r.Body)
-	}
-
-	// IPv6 /56 at 400 rows (100 + 1 + 299) -> 429; sibling /56 in same /48 succeeds.
-	seedRows(299, func(i int) string { return fmt.Sprintf("2001:db8:2222:%04x::1", 0x102+(i%200)) }, "v6mid")
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:1ff::1]:1", startBody); r.Code != http.StatusTooManyRequests {
-		t.Fatalf("v6 /56 quota: got %d", r.Code)
-	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:200::1]:1", startBody); r.Code != http.StatusOK {
-		t.Fatalf("v6 sibling /56: got %d %s", r.Code, r.Body)
-	}
-
-	// IPv6 /48 at 1,000 rows (400 + 1 + 599) -> 429; different /48 succeeds.
-	seedRows(599, func(i int) string { return fmt.Sprintf("2001:db8:2222:%04x::1", 0x300+(i%1000)) }, "v6agg")
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:2222:f000::1]:1", startBody); r.Code != http.StatusTooManyRequests {
-		t.Fatalf("v6 /48 quota: got %d", r.Code)
-	}
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:3333:0::1]:1", startBody); r.Code != http.StatusOK {
-		t.Fatalf("unrelated v6 /48: got %d %s", r.Code, r.Body)
-	}
-}
-
-// TestNativeStartCapNoGlobalLockout verifies spec §10.2 row 10: under a multi-/48 IPv6
-// flood with mixed young (<60s) and old (>60s) rows, an unrelated IPv4 caller succeeds and
-// completes exchange, the heaviest /48 oldest >60s row is evicted first, <60s rows are
-// never evicted, and when no evictable row exists only over-share blocks are refused while
-// fair-share callers use the 10% headroom reserve (bounded at cap + headroom).
-func TestNativeStartCapNoGlobalLockout(t *testing.T) {
+// TestNativeFlowsKeepNoAddress: stored flows hold no address, prefix or address hash; one
+// address's in-flight flows are capped (429) without touching another address; at the table
+// cap new starts get 503 + Retry-After and an in-flight flow is never evicted: it still
+// exchanges.
+func TestNativeFlowsKeepNoAddress(t *testing.T) {
 	srv, idp, db := nativeMultiSSOServer(t)
 	provisionMember(t, srv, db, "alice", orgA)
 	srv.nativeStartLimiter = nil
 	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
-	t.Cleanup(func() { state.NativeFlowMaxRowsForTest.Store(0) })
-	state.NativeFlowMaxRowsForTest.Store(50)
-
 	pk := testKeyringPK(t)
-	_, challenge, err := sso.GeneratePKCE()
+
+	// One real flow in flight from an IPv4 office address.
+	verifier, challenge, err := sso.GeneratePKCE()
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().UTC()
-	insertRow := func(st, ip string, age time.Duration) {
-		t.Helper()
-		l, m, a := state.NativePrefixHierarchy(ip)
-		cr := now.Add(-age)
-		if _, err := globalDB.Exec(
-			`INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at)
-			 VALUES(?,?,?,?,?,?,?,?,?,?)`,
-			st, "n-"+st, challenge, sha256Hex(pk), nativeTestBaseURL+nativeCallbackPath,
-			l, m, a, cr.Unix(), now.Add(state.NativeFlowTTL).Unix()); err != nil {
-			t.Fatal(err)
-		}
+	body := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
+	startRec := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", body)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start: %d %s", startRec.Code, startRec.Body)
 	}
-
-	// Heaviest /48 (26 rows: 25 old >60s + 1 young <60s) + second /48 (22 rows: old) + 2 young legit IPv4 rows = 50 (at cap).
-	for i := range 25 {
-		insertRow(fmt.Sprintf("heavy-old-%02d", i), fmt.Sprintf("2001:db8:aaaa:%x::1", i), 2*time.Minute+time.Duration(25-i)*time.Second)
-	}
-	insertRow("heavy-young", "2001:db8:aaaa:ff::1", 10*time.Second)
-	for i := range 22 {
-		insertRow(fmt.Sprintf("mid-old-%02d", i), fmt.Sprintf("2001:db8:bbbb:%x::1", i), 3*time.Minute)
-	}
-	insertRow("legit-young-1", "198.51.100.1", 15*time.Second)
-	insertRow("legit-young-2", "198.51.100.2", 15*time.Second)
-
-	// Unrelated IPv4 caller runs full start+exchange at cap: must succeed and evict heavy-old-00 (oldest in heaviest /48).
-	ex, exRec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), pk, "203.0.113.55:4321")
-	if exRec.Code != http.StatusOK || ex.DeviceID == "" {
-		t.Fatalf("unrelated IPv4 full flow under cap flood failed: %d %s", exRec.Code, exRec.Body)
-	}
-	var count int
-	_ = globalDB.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE state='heavy-old-00'`).Scan(&count)
-	if count != 0 {
-		t.Fatal("expected oldest >60s row of heaviest /48 (heavy-old-00) to be evicted first")
-	}
-	_ = globalDB.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE state IN ('heavy-young','legit-young-1','legit-young-2')`).Scan(&count)
-	if count != 3 {
-		t.Fatalf("young (<60s) rows must never be evicted, remaining=%d", count)
-	}
-
-	// Now test no-evictable-victim scenario: wipe and fill cap=50 with ONLY young (<60s) rows from one /48 (over-share, but too young to evict).
-	if _, err := globalDB.Exec(`DELETE FROM sso_native_flows`); err != nil {
+	var started nativeStartResult
+	if err := json.Unmarshal(startRec.Body.Bytes(), &started); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 50 {
-		insertRow(fmt.Sprintf("all-young-%02d", i), fmt.Sprintf("2001:db8:cccc:%x::1", i), 5*time.Second)
-	}
-	startBody := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
-	// Over-share block (2001:db8:cccc::/48) is refused with 429.
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:cccc:999::1]:1", startBody); r.Code != http.StatusTooManyRequests {
-		t.Fatalf("over-share block with no evictable rows: got %d, want 429", r.Code)
-	}
-	// Unrelated fair-share callers enter the 10% headroom reserve (cap=50 -> headroom=5).
-	for i := range 5 {
-		if r := nativePostJSON(srv, "/api/auth/native/oidc/start", fmt.Sprintf("203.0.113.%d:1", 100+i), startBody); r.Code != http.StatusOK {
-			t.Fatalf("fair-share headroom caller %d: got %d %s", i, r.Code, r.Body)
+	for i := 1; i < nativeFlowsPerClient; i++ {
+		if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", body); r.Code != http.StatusOK {
+			t.Fatalf("in-flight %d: got %d %s", i, r.Code, r.Body)
 		}
 	}
-	// Once headroom is exhausted (total == 55), table is hard-bounded.
-	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "203.0.113.200:1", startBody); r.Code != http.StatusTooManyRequests {
-		t.Fatalf("past cap+headroom must fail 429, got %d", r.Code)
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", body); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
+		t.Fatalf("past the per-address in-flight cap: %d %v", r.Code, r.Header())
+	}
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "[2001:db8:30:1::5]:1", body); r.Code != http.StatusOK {
+		t.Fatalf("another address: %d %s", r.Code, r.Body)
+	}
+
+	rows, err := globalDB.Query(`SELECT state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg FROM sso_native_flows`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := 0
+	for rows.Next() {
+		var cols [8]string
+		if err := rows.Scan(&cols[0], &cols[1], &cols[2], &cols[3], &cols[4], &cols[5], &cols[6], &cols[7]); err != nil {
+			t.Fatal(err)
+		}
+		row := strings.Join(cols[:], "|")
+		for _, trace := range []string{"198.51.100", "2001:db8:30", "v4:", "v6:", "iph_"} {
+			if strings.Contains(row, trace) {
+				t.Fatalf("stored flow holds %q: %s", trace, row)
+			}
+		}
+		stored++
+	}
+	if err := rows.Close(); err != nil || stored != nativeFlowsPerClient+1 {
+		t.Fatalf("stored %d flows (%v), want %d", stored, err, nativeFlowsPerClient+1)
+	}
+
+	// At the table cap a new start is refused with 503, and no pending flow is evicted.
+	t.Cleanup(func() { state.NativeFlowMaxRowsForTest.Store(0) })
+	state.NativeFlowMaxRowsForTest.Store(int64(stored))
+	full := nativePostJSON(srv, "/api/auth/native/oidc/start", "203.0.113.9:1", body)
+	if full.Code != http.StatusServiceUnavailable || full.Header().Get("Retry-After") == "" || nativeErrorCode(full) != "too_many_pending" {
+		t.Fatalf("at the table cap: %d %v %s, want 503 too_many_pending", full.Code, full.Header(), full.Body)
+	}
+	var count int
+	if err := globalDB.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&count); err != nil || count != stored {
+		t.Fatalf("rows after refusal = %d (%v), want %d", count, err, stored)
+	}
+
+	// The first flow still completes, and frees its address slot.
+	idp.SetClaims(hostedClaims(true))
+	code, st := idp.Authorize(t, started.AuthorizeURL)
+	exRec := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.30:1", map[string]any{
+		"code": code, "state": st, "code_verifier": verifier, "keyring_pk": pk,
+	})
+	if exRec.Code != http.StatusOK {
+		t.Fatalf("in-flight exchange at cap: %d %s", exRec.Code, exRec.Body)
+	}
+	state.NativeFlowMaxRowsForTest.Store(0)
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/start", "198.51.100.30:1", body); r.Code != http.StatusOK {
+		t.Fatalf("start after the exchange freed a slot: %d %s", r.Code, r.Body)
+	}
+}
+
+// TestNativeFlowLedgerRefusesInsteadOfEvicting: the in-memory ledger caps each address and
+// the whole ledger, keeps every entry it admitted, and frees slots on release and expiry.
+func TestNativeFlowLedgerRefusesInsteadOfEvicting(t *testing.T) {
+	var l nativeFlowLedger
+	now := time.Unix(1_700_000_000, 0)
+	for i := range nativeFlowsPerClient {
+		if err := l.reserve(fmt.Sprintf("office-%d", i), "iph_office", now); err != nil {
+			t.Fatalf("office %d: %v", i, err)
+		}
+	}
+	if err := l.reserve("office-over", "iph_office", now); !errors.Is(err, errNativeAddressBusy) {
+		t.Fatalf("past the per-address cap: %v", err)
+	}
+	l.release("office-0")
+	if err := l.reserve("office-again", "iph_office", now); err != nil {
+		t.Fatalf("after release: %v", err)
+	}
+	for i := nativeFlowsPerClient; i < nativeFlowLedgerCap; i++ {
+		if err := l.reserve(fmt.Sprintf("flood-%d", i), fmt.Sprintf("iph_%d", i), now); err != nil {
+			t.Fatalf("flood %d: %v", i, err)
+		}
+	}
+	if err := l.reserve("late", "iph_late", now); !errors.Is(err, errNativePendingFull) {
+		t.Fatalf("full ledger: %v", err)
+	}
+	if _, ok := l.at["office-1"]; !ok || l.counts["iph_office"] != nativeFlowsPerClient {
+		t.Fatal("a full ledger evicted an in-flight flow")
+	}
+	if err := l.reserve("late", "iph_late", now.Add(state.NativeFlowTTL)); err != nil {
+		t.Fatalf("after the TTL: %v", err)
+	}
+	if len(l.at) != 1 {
+		t.Fatalf("expired entries left: %d", len(l.at)-1)
 	}
 }
 

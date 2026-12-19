@@ -9,84 +9,77 @@ import (
 	"time"
 )
 
-func TestNativePrefixHierarchy(t *testing.T) {
-	leaf, mid, agg := NativePrefixHierarchy("203.0.113.42")
-	if leaf != "v4:203.0.113.42/32" || mid != "v4:203.0.113.0/24" || agg != "v4:203.0.113.0/24" {
-		t.Fatalf("ipv4 hierarchy = (%q, %q, %q)", leaf, mid, agg)
-	}
-	leaf, mid, agg = NativePrefixHierarchy("::ffff:203.0.113.42")
-	if leaf != "v4:203.0.113.42/32" || mid != "v4:203.0.113.0/24" || agg != "v4:203.0.113.0/24" {
-		t.Fatalf("v4-mapped ipv6 hierarchy = (%q, %q, %q)", leaf, mid, agg)
-	}
-	leaf, mid, agg = NativePrefixHierarchy("2001:db8:abcd:1234::9")
-	if leaf != "v6:2001:db8:abcd:1234::/64" || mid != "v6:2001:db8:abcd:1200::/56" || agg != "v6:2001:db8:abcd::/48" {
-		t.Fatalf("ipv6 hierarchy = (%q, %q, %q)", leaf, mid, agg)
-	}
-	leaf, mid, agg = NativePrefixHierarchy("not-an-ip")
-	if leaf != "unknown:/0" || mid != "unknown:/0" || agg != "unknown:/0" {
-		t.Fatalf("invalid ip hierarchy = (%q, %q, %q)", leaf, mid, agg)
-	}
-}
-
-func TestNativeFlowCreateConsumeAndFairEviction(t *testing.T) {
-	st, err := New(t.TempDir())
+// The flow table refuses at its cap instead of evicting, frees expired rows, consumes a flow
+// once, and stores nothing about the client's address (legacy prefixes are blanked at open).
+func TestNativeFlowCreateConsumeAndCap(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	t.Cleanup(func() { NativeFlowMaxRowsForTest.Store(0) })
 	NativeFlowMaxRowsForTest.Store(25)
 
 	ctx := context.Background()
 	base := time.Unix(1_700_000_000, 0).UTC()
-
-	mkFlow := func(id, ip string, createdAt time.Time) NativeFlow {
-		l, m, a := NativePrefixHierarchy(ip)
+	mkFlow := func(id string, createdAt time.Time) NativeFlow {
 		return NativeFlow{
 			State:         id,
 			Nonce:         "n-" + id,
 			CodeChallenge: "c-" + id,
 			KeyringPKHash: "h-" + id,
 			RedirectURI:   "https://mail.example.test/auth/android/callback",
-			PrefixLeaf:    l,
-			PrefixMid:     m,
-			PrefixAgg:     a,
 			CreatedAt:     createdAt.Unix(),
 			ExpiresAt:     createdAt.Add(NativeFlowTTL).Unix(),
 		}
 	}
-
-	// Fill 21 old rows from one IPv6 /48 across distinct /64s (above /48 fair share of 20).
-	for i := range 21 {
-		ip := fmt.Sprintf("2001:db8:1111:%x::1", i)
-		if err := st.CreateNativeFlow(ctx, mkFlow(fmt.Sprintf("flood-%02d", i), ip, base.Add(-2*time.Minute)), base); err != nil {
-			t.Fatalf("seed flood %d: %v", i, err)
+	for i := range 25 {
+		if err := st.CreateNativeFlow(ctx, mkFlow(fmt.Sprintf("f-%02d", i), base), base); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
 		}
 	}
-	// Fill 4 young rows (<60 s old) from distinct unrelated IPv4 addresses to hit cap=25.
-	for i := range 4 {
-		ip := fmt.Sprintf("198.51.100.%d", i+1)
-		if err := st.CreateNativeFlow(ctx, mkFlow(fmt.Sprintf("legit-%02d", i), ip, base.Add(-10*time.Second)), base); err != nil {
-			t.Fatalf("seed legit %d: %v", i, err)
-		}
+	if err := st.CreateNativeFlow(ctx, mkFlow("over", base), base); !errors.Is(err, ErrNativeFlowsFull) {
+		t.Fatalf("at cap: %v, want ErrNativeFlowsFull", err)
+	}
+	var n int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&n); err != nil || n != 25 {
+		t.Fatalf("rows after refusal = %d (%v); nothing may be evicted", n, err)
+	}
+	got, err := st.ConsumeNativeFlow(ctx, "f-00", base)
+	if err != nil || got.State != "f-00" || got.KeyringPKHash != "h-f-00" {
+		t.Fatalf("consume: %+v %v", got, err)
+	}
+	if _, err := st.ConsumeNativeFlow(ctx, "f-00", base); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("replay: %v, want ErrNoRows", err)
+	}
+	// Once the TTL passes, the expired rows go and new flows fit again.
+	later := base.Add(NativeFlowTTL)
+	if err := st.CreateNativeFlow(ctx, mkFlow("after-expiry", later), later); err != nil {
+		t.Fatalf("after expiry: %v", err)
+	}
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("rows after expiry = %d (%v), want 1", n, err)
+	}
+	var stored int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> ''`).Scan(&stored); err != nil || stored != 0 {
+		t.Fatalf("%d rows hold an address prefix (%v)", stored, err)
 	}
 
-	// An unrelated IPv4 caller arrives at cap: must succeed by evicting the oldest over-share
-	// row (flood-00), leaving all young legit rows intact.
-	if err := st.CreateNativeFlow(ctx, mkFlow("victim-check", "203.0.113.9", base), base); err != nil {
-		t.Fatalf("unrelated caller at cap failed: %v", err)
+	// A row an older version wrote with its prefixes is blanked when the store next opens.
+	if _, err := st.db.Exec(`INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at)
+		VALUES('legacy','n','c','h','r','v4:198.51.100.7/32','v4:198.51.100.0/24','v4:198.51.100.0/24',1,9999999999)`); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := st.ConsumeNativeFlow(ctx, "flood-00", base); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("expected flood-00 evicted, got err=%v", err)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
 	}
-	got, err := st.ConsumeNativeFlow(ctx, "legit-00", base)
-	if err != nil || got.State != "legit-00" {
-		t.Fatalf("legit-00 should survive eviction: got=%+v err=%v", got, err)
+	if st, err = New(dir); err != nil {
+		t.Fatal(err)
 	}
-	// Atomic single-use consume: replay must return sql.ErrNoRows.
-	if _, err := st.ConsumeNativeFlow(ctx, "legit-00", base); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("expected replay ErrNoRows, got %v", err)
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> ''`).Scan(&stored); err != nil || stored != 0 {
+		t.Fatalf("reopen left %d legacy prefixes (%v)", stored, err)
 	}
 }
 
