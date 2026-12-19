@@ -1035,7 +1035,9 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 		rules:            p.runnableRules(u.ID),
 		guesses:          map[string]sortGuess{},
 		noPendingNotices: len(settings.PendingNotices) == 0,
-		noIncomingKey:    usableIncomingKey(u) != nil || u.IncomingEncryptionPending,
+		// usableIncomingKey (incoming_encryption.go:62) returns an error, nil
+		// when u has a usable incoming PGP key, so != nil means no usable key.
+		noIncomingKey: usableIncomingKey(u) != nil || u.IncomingEncryptionPending,
 	}
 	uc.kycalSub, uc.kycalIssuer = p.kyCalendarIdentity(u, settings)
 	uc.kycalOrg = u.OrgID
