@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -109,6 +110,31 @@ func TestExternalCellBudgetDefaultIsShared(t *testing.T) {
 	lower, _ := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": "multi", variable: "400"}), nil)
 	if names := Diff(baseline, lower); !slices.Equal(names, []string{variable}) {
 		t.Fatal("replica budget mismatch was accepted", names)
+	}
+}
+
+// The SSO start rate joins the record only when changed: unset and the Compose default
+// leave an existing record byte for byte as it was.
+func TestSSOStartRateDefaultKeepsTheRecord(t *testing.T) {
+	key := fingerprintKey(t)
+	const variable = "KYPOST_SSO_START_PER_MINUTE"
+	unset, err := Fingerprint(key, env(nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"300", " 300 "} {
+		got, _ := Fingerprint(key, env(map[string]string{variable: v}), nil)
+		if !maps.Equal(unset, got) {
+			t.Fatalf("%s=%q changed the record", variable, v)
+		}
+	}
+	raised, _ := Fingerprint(key, env(map[string]string{variable: "600"}), nil)
+	if _, ok := raised[variable]; !ok {
+		t.Fatalf("a changed %s did not join the record", variable)
+	}
+	other, _ := Fingerprint(key, env(map[string]string{variable: "900"}), nil)
+	if names := Diff(raised, other); !slices.Equal(names, []string{variable}) {
+		t.Fatal("two different SSO start rates were not told apart", names)
 	}
 }
 

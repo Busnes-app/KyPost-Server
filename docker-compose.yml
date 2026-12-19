@@ -91,6 +91,8 @@ services:
       # Office networks that skip the per-address sign-in limits; never the
       # proxy's own address, which would exempt everyone. See .env.example.
       RATE_LIMIT_EXEMPT_CIDRS: ${RATE_LIMIT_EXEMPT_CIDRS:-}
+      # SSO sign-in starts per address per minute (default 300). See .env.example.
+      KYPOST_SSO_START_PER_MINUTE: ${KYPOST_SSO_START_PER_MINUTE:-300}
       # Optional inbound TLS. Set both to serve HTTPS directly instead of plain
       # HTTP; leave both empty for the default. Setting only one is a startup
       # error rather than a silent fallback to cleartext.

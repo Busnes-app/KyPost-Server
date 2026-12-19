@@ -194,7 +194,7 @@ func TestSelfHostedBrowserSSODomainRouting(t *testing.T) {
 		}
 	})
 	t.Run("rate limited by source rather than email", func(t *testing.T) {
-		srv.loginParamsLimiter = newKeyedLimiter(1, 0.01)
+		srv.ssoStartLimiter = newKeyedLimiter(1, 0.01)
 		if w := post(routePath, `{"email":"known@example.test"}`); w.Code != http.StatusOK {
 			t.Fatalf("first route lookup: %d %s", w.Code, w.Body)
 		}
