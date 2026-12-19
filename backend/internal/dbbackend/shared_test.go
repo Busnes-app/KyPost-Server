@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -375,7 +377,7 @@ func TestBorrowScopingIsBounded(t *testing.T) {
 	RequirePostgres(t)
 	raw := current().url
 	relay := pgtest.NewRelay(t, pgtest.Target(t, raw))
-	p, err := pgdialect.NewPool(relay.URL(t, raw), 1, true)
+	p, err := pgdialect.NewPool(relay.URL(t, raw), pgdialect.PoolOptions{MaxConns: 1, MinConns: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,5 +437,187 @@ func TestReadOnlyServerConnectionIsDestroyed(t *testing.T) {
 	}
 	if after == before {
 		t.Fatal("the rejected connection was lent again")
+	}
+}
+
+func TestPoolMinConnsValidation(t *testing.T) {
+	t.Setenv(EnvMinConns, "")
+	if got, err := PoolMinConns(16); err != nil || got != defaultWarmFloor {
+		t.Fatalf("default PoolMinConns(16) = %d, %v; want %d", got, err, defaultWarmFloor)
+	}
+	if got, err := PoolMinConns(2); err != nil || got != 2 {
+		t.Fatalf("default PoolMinConns(2) = %d, %v; want 2", got, err)
+	}
+	for _, tc := range []struct {
+		raw  string
+		size int
+		want int
+		err  bool
+	}{
+		{"0", 16, 0, false},
+		{"2", 16, 2, false},
+		{"16", 16, 16, false},
+		{"-1", 16, 0, true},
+		{"17", 16, 0, true},
+		{"abc", 16, 0, true},
+	} {
+		t.Setenv(EnvMinConns, tc.raw)
+		got, err := PoolMinConns(tc.size)
+		if (err != nil) != tc.err || (!tc.err && got != tc.want) {
+			t.Errorf("PoolMinConns(%d) with %s=%q: got (%d, %v), want (%d, err=%v)", tc.size, EnvMinConns, tc.raw, got, err, tc.want, tc.err)
+		}
+	}
+}
+
+// TestSharedPoolIdleFloorAndBurstReclamation verifies that a 16-connection pool
+// pre-warms only the bounded idle floor (default 4, or KYPOST_DATABASE_MIN_CONNS),
+// bursts up to MaxConns under concurrent load, and reclaims idle burst connections
+// back to the warm floor after MaxConnIdleTime.
+func TestSharedPoolIdleFloorAndBurstReclamation(t *testing.T) {
+	t.Run("default-floor-burst-and-reclaim", func(t *testing.T) {
+		t.Setenv(EnvMinConns, "")
+		maxConnIdleForTest.Store(int64(600 * time.Millisecond))
+		t.Cleanup(func() { maxConnIdleForTest.Store(0) })
+
+		app := SharedPoolForTest(t, 16, true)
+		db, err := Open(orgStore(t, t.TempDir(), "org-idle"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		// Startup opens only the warm floor (4), not all 16.
+		if got := serverConns(t, app); got < 1 || got > defaultWarmFloor {
+			t.Fatalf("idle startup server connections = %d, want in [1, %d]", got, defaultWarmFloor)
+		}
+
+		// Drive concurrent borrows to force burst expansion past the warm floor.
+		ctx := context.Background()
+		const burst = 10
+		ready := make(chan struct{}, burst)
+		release := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, burst)
+		for range burst {
+			wg.Go(func() {
+				c, err := db.Conn(ctx)
+				if err != nil {
+					errs <- err
+					return
+				}
+				defer c.Close()
+				if err := c.QueryRowContext(ctx, `SELECT count(*) FROM org_rows`).Scan(new(int)); err != nil {
+					errs <- err
+					return
+				}
+				ready <- struct{}{}
+				<-release
+			})
+		}
+		for range burst {
+			<-ready
+		}
+		peak := serverConns(t, app)
+		close(release)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if peak <= defaultWarmFloor || peak > 16 {
+			t.Fatalf("burst peak server connections = %d, want (%d, 16]", peak, defaultWarmFloor)
+		}
+
+		// After MaxConnIdleTime, burst connections close while the warm floor stays open.
+		// Allow a 1-conn tolerance around defaultWarmFloor while pgxpool's health check
+		// reaps and refills idle connections on the shortened test window.
+		deadline := time.Now().Add(5 * time.Second)
+		got := serverConns(t, app)
+		for (got > defaultWarmFloor || got < defaultWarmFloor-1) && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			got = serverConns(t, app)
+		}
+		if got > defaultWarmFloor || got < defaultWarmFloor-1 {
+			t.Fatalf("post-idle server connections = %d (peak was %d), want reclaimed near warm floor %d", got, peak, defaultWarmFloor)
+		}
+	})
+
+	t.Run("unreachable-startup-does-not-stall", func(t *testing.T) {
+		start := time.Now()
+		p, err := pgdialect.NewPool("postgres://127.0.0.1:1/kypost?sslmode=disable&connect_timeout=1", pgdialect.PoolOptions{MaxConns: 4, MinConns: 4})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("NewPool returned unexpected config error: %v", err)
+		}
+		p.Close()
+		if elapsed > time.Second {
+			t.Fatalf("NewPool against unreachable server stalled %v, want prompt return", elapsed)
+		}
+	})
+
+	t.Run("configured-min-conns", func(t *testing.T) {
+		t.Setenv(EnvMinConns, "2")
+		app := SharedPoolForTest(t, 16, true)
+		db, err := Open(orgStore(t, t.TempDir(), "org-min2"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if got := serverConns(t, app); got != 2 {
+			t.Fatalf("server connections with %s=2: %d, want 2", EnvMinConns, got)
+		}
+	})
+}
+
+// TestSharedPoolFirstStepRampBurstLatency drives a sudden 100-user step burst
+// (300 requests across 100 concurrent callers) against an idle pool with
+// MinConns=4 vs MinConns=16 (MaxConns=16), verifying zero errors, bounded
+// server connection count, and logging p50/p95/p99 latency for both settings.
+func TestSharedPoolFirstStepRampBurstLatency(t *testing.T) {
+	runStep := func(minConns int) (p50, p95, p99 time.Duration, peak int) {
+		t.Setenv(EnvMinConns, strconv.Itoa(minConns))
+		app := SharedPoolForTest(t, 16, true)
+		db, err := Open(orgStore(t, t.TempDir(), fmt.Sprintf("org-ramp-%d", minConns)), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		const callers, perCaller = 100, 3
+		lat := make([]time.Duration, callers*perCaller)
+		errs := make(chan error, callers*perCaller)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Go(func() {
+				<-start
+				for j := range perCaller {
+					t0 := time.Now()
+					err := db.QueryRowContext(context.Background(), `SELECT count(*) FROM org_rows`).Scan(new(int))
+					lat[i*perCaller+j] = time.Since(t0)
+					if err != nil {
+						errs <- err
+					}
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		peak = serverConns(t, app)
+		close(errs)
+		for err := range errs {
+			t.Fatalf("minConns=%d burst query failed: %v", minConns, err)
+		}
+		slices.Sort(lat)
+		n := len(lat)
+		return lat[n/2], lat[(n*95)/100], lat[(n*99)/100], peak
+	}
+
+	p50Min4, p95Min4, p99Min4, peakMin4 := runStep(4)
+	p50Min16, p95Min16, p99Min16, peakMin16 := runStep(16)
+	t.Logf("100-caller first-step burst (MaxConns=16, 300 queries): MinConns=4 (peak=%d p50=%v p95=%v p99=%v) vs MinConns=16 (peak=%d p50=%v p95=%v p99=%v)",
+		peakMin4, p50Min4, p95Min4, p99Min4, peakMin16, p50Min16, p95Min16, p99Min16)
+	if peakMin4 < 4 || peakMin4 > 16 {
+		t.Fatalf("MinConns=4 burst peak = %d, want [4, 16]", peakMin4)
 	}
 }

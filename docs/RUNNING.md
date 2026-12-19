@@ -143,9 +143,11 @@ The directories stay: JSON settings, keys and contacts are still files in `CONFI
 
 Connections require a writable primary (`target_session_attrs=read-write` unless the URL
 sets another value), connect within 5 s, wait at most 5 s for a lock (SQLite's busy
-timeout) and end a transaction left idle for 30 s. Each process keeps one pool of
-`KYPOST_DATABASE_POOL_SIZE` connections (default 16), opened at start and kept open, shared
-by every account, org and store; see "Connection budget" under
+timeout) and end a transaction left idle for 30 s. Each process keeps one pool of up to
+`KYPOST_DATABASE_POOL_SIZE` connections (default 16), pre-warming `KYPOST_DATABASE_MIN_CONNS`
+(default `min(size, 4)`), bursting up to the pool ceiling under load, and closing idle burst
+connections above the floor after 5 minutes; all accounts, orgs and stores share the pool.
+See "Connection budget" under
 [Drain and readiness](#drain-and-readiness).
 
 ### The single writer
@@ -534,9 +536,12 @@ running backups up to 16 minutes. A daemon gives up its role first, so another t
 while it drains. The Docker healthcheck still uses `/api/health`.
 
 **Connection budget.** Each KyPost process (the api, the daemon, and the receiving
-processes when enabled) holds exactly `KYPOST_DATABASE_POOL_SIZE` server connections
-(default 16, from 4 to 1000; native-mail server/daemon startup requires at least 6). It opens them at start and keeps
-them open, however many accounts, orgs or connected devices it serves. Every store borrows
+processes when enabled) holds up to `KYPOST_DATABASE_POOL_SIZE` server connections
+(default 16, from 4 to 1000; native-mail server/daemon startup requires at least 6). At start
+it pre-warms `KYPOST_DATABASE_MIN_CONNS` connections (default `min(KYPOST_DATABASE_POOL_SIZE, 4)`,
+from 0 to `KYPOST_DATABASE_POOL_SIZE`), bursts up to `KYPOST_DATABASE_POOL_SIZE` under load,
+and closes idle burst connections above the warm floor after 5 minutes while leaving PgBouncer
+session-pool headroom for other pods and rolling upgrades. Every store borrows
 one per statement or transaction. Role, backup and pairing locks and fence sessions borrow
 from the same pool, with fence sessions capped at a quarter of it; transactions take at most half, so single
 statements retain headroom in a suitably sized pool. Native admission can hold three
