@@ -206,7 +206,7 @@ K6). "Multi-only" means the store or column exists only in a multi install (K3).
 | `admin.env`, `first-run-password.txt` | `app/bootstrap.go:42`, `users/users.go:858,870` | – | Not created in multi mode (K6). |
 | Root `config.yaml`, `mail-defaults.json`, `sso.json` | `app/app.go:150`, `api/server_mail_defaults.go:26`, `sso/sso.go:89` | P | Install settings. One issuer for every org (decision 2). |
 | `sso-lifecycle.json`, `native-provisioning.json` | `sso/lifecycle.go:91`, `sso/native_provision.go:73` | P | v2 authority formats, left as stubs once v3 exists (`sso/authority_v3.go:28-30`). K2 requires v3. |
-| `.sso-authority-commit.json` | `sso/authority.go` (`JSONAuthorityCommitFile`) | P | Transient two-file commit marker for offline v1/v2 JSON authority updates; rolled forward or cleaned up on read, update, migration and restore. Never written in v3 or multi/table mode. |
+| `.sso-authority-commit.json` | `sso/authority.go` (`JSONAuthorityCommitFile`) | P | Live-volume HMAC-authenticated commit marker for offline v1/v2 JSON authority updates; excluded from backups and deleted without applying on restore. Never written in v3 or multi/table mode; cross-replica file-mode safety relies on the shared volume honouring `flock`. |
 | `native-domains.json` | `sso/native_domain.go:25-27,68-74` | P | Platform domains only (K9). |
 | `native-relay.json` (relay credentials and every domain's DKIM private key) | `api/native_relay_handlers.go:47`, `mailmsg/domain_relay.go:28-42` | P | One relay profile for the platform domains. |
 | `wkd-domains.json` | `wkdpublish/store.go:74` | P | WKD on platform domains, staff-run. |

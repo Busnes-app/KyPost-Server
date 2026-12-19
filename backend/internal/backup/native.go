@@ -29,7 +29,21 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
+// discardJSONAuthorityCommit deletes any leftover live-volume JSON authority
+// commit marker from staged backup/restore directories so a marker never
+// crosses backup/restore boundaries or mutates restored authority files.
+func discardJSONAuthorityCommit(dir string) error {
+	p := filepath.Join(dir, "config", sso.JSONAuthorityCommitFile)
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func nativeSnapshot(dir string) (bool, error) {
+	if err := discardJSONAuthorityCommit(dir); err != nil {
+		return true, err
+	}
 	release, err := documentSnapshot(dir, true)
 	if err != nil {
 		return true, err
@@ -117,7 +131,7 @@ func validateNativePayload(ctx context.Context, files []recoveryclient.File, sta
 			if _, err := ingress.ParseBlocks(f.Data); err != nil {
 				return fmt.Errorf("refusing to seal %s: %w", f.Path, err)
 			}
-		case volumes.File, "native-provisioning.json", sso.NativeAuthorityFile, sso.NativeDomainsFile, sso.JSONAuthorityCommitFile, "native-mailbox.json", "mailbox.db", "ingress.db", "native-relay.json":
+		case volumes.File, "native-provisioning.json", sso.NativeAuthorityFile, sso.NativeDomainsFile, "native-mailbox.json", "mailbox.db", "ingress.db", "native-relay.json":
 			native = true
 		case "sso-lifecycle.json":
 			var doc struct {
@@ -153,7 +167,7 @@ func validateNativePayload(ctx context.Context, files []recoveryclient.File, sta
 		}
 		// Validate ownership metadata, relay ciphertext/key and database snapshots.
 		base := filepath.Base(f.Path)
-		if base != "users.json" && base != "sso-lifecycle.json" && base != sso.JSONAuthorityCommitFile && base != "native-domain.json" && base != sso.NativeDomainsFile && base != "native-provisioning.json" && base != "native-mailbox.json" && base != "native-relay.json" && base != "native-relay.key" && base != "documents.key" && base != "imap-config.key" && base != "pickup-store.key" && !snapshotDatabase(base) {
+		if base != "users.json" && base != "sso-lifecycle.json" && base != "native-domain.json" && base != sso.NativeDomainsFile && base != "native-provisioning.json" && base != "native-mailbox.json" && base != "native-relay.json" && base != "native-relay.key" && base != "documents.key" && base != "imap-config.key" && base != "pickup-store.key" && !snapshotDatabase(base) {
 			continue
 		}
 		path := filepath.Join(dir, f.Path)
@@ -187,6 +201,9 @@ var recordQualification = (*sso.LifecycleStore).RecordNativeRestoreQualification
 // QuarantineNativeRestore is post-decryption product validation. It never
 // opens a capsule or handles shares. Leave all restored data intact on failure.
 func QuarantineNativeRestore(dir string) (bool, error) {
+	if err := discardJSONAuthorityCommit(dir); err != nil {
+		return true, err
+	}
 	release, err := documentSnapshot(dir, true)
 	if err != nil {
 		return true, err

@@ -3,14 +3,21 @@ package sso
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
 
@@ -101,15 +108,19 @@ func (s *LifecycleStore) update(fn func(authorityWriter) error) error {
 // ledger is never older than the lifecycle it is checked against.
 type jsonAuthority struct{ path string }
 
-// JSONAuthorityCommitFile is the per-volume commit marker used by jsonAuthority
+// JSONAuthorityCommitFile is the live-volume commit marker used by jsonAuthority
 // to make paired native-provisioning.json and sso-lifecycle.json writes crash-atomic.
+// It never crosses backups or restores (excluded at collection, discarded on restore).
 const JSONAuthorityCommitFile = ".sso-authority-commit.json"
+
+const jsonAuthorityCommitMACInfo = "kypost:sso:json-authority-commit-mac"
 
 type jsonAuthorityCommit struct {
 	PrevLedgerSHA256 string `json:"prevLedgerSha256,omitempty"`
 	PrevLifeSHA256   string `json:"prevLifeSha256,omitempty"`
 	Ledger           []byte `json:"ledger,omitempty"`
 	Life             []byte `json:"life,omitempty"`
+	MAC              string `json:"mac,omitempty"`
 }
 
 // jsonAuthorityAfterLedgerWriteHook is a test seam called in jsonAuthority.Update
@@ -139,6 +150,85 @@ func isJSONObject(b []byte) bool {
 	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed)
 }
 
+// jsonAuthorityCommitMACKey derives a per-install HMAC key from the existing
+// totp-secret.key in SECRET_DIR (outside CONFIG_DIR) mixed with PAIRING_SECRET
+// when configured in the environment (outside both the volume and backups).
+// It never creates a new key.
+func jsonAuthorityCommitMACKey() ([]byte, error) {
+	master, err := cryptutil.LoadKey(config.SecretFile("TOTP_SECRET_KEY_FILE", "totp-secret.key"))
+	if err != nil {
+		return nil, err
+	}
+	var salt []byte
+	if envSecret := strings.TrimSpace(os.Getenv("PAIRING_SECRET")); envSecret != "" {
+		salt = []byte(envSecret)
+	}
+	return hkdf.Key(sha256.New, master, salt, jsonAuthorityCommitMACInfo, 32)
+}
+
+func computeJSONAuthorityCommitMAC(key []byte, lifePath string, rec jsonAuthorityCommit) []byte {
+	mac := hmac.New(sha256.New, key)
+	writeField := func(b []byte) {
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		_, _ = mac.Write(lenBuf[:])
+		_, _ = mac.Write(b)
+	}
+	writeField([]byte(filepath.Clean(lifePath)))
+	writeField([]byte(rec.PrevLedgerSHA256))
+	writeField([]byte(rec.PrevLifeSHA256))
+	writeField(rec.Ledger)
+	writeField(rec.Life)
+	return mac.Sum(nil)
+}
+
+func directoryStateIsAdmin(d DirectoryState) bool {
+	return d.Resource != nil && HasAdminRole(d.Resource.Roles)
+}
+
+// jsonAuthorityCommitLifecycleMonotonic enforces defence-in-depth monotonicity
+// on live-volume recovery: recovery never lowers RevokedBefore, never weakens
+// revisions or floors, and never moves any user to a more permissive state
+// (re-enabling an inactive subject or escalating a non-admin to admin).
+func jsonAuthorityCommitLifecycleMonotonic(cur, next lifecycleFile) bool {
+	if cur.NativeProvisioningInitialized && !next.NativeProvisioningInitialized {
+		return false
+	}
+	for k, curDir := range cur.Directory {
+		nextDir, ok := next.Directory[k]
+		if !ok {
+			return false
+		}
+		if nextDir.Revision < curDir.Revision {
+			return false
+		}
+		if nextDir.RevokedBefore < curDir.RevokedBefore {
+			return false
+		}
+		if !curDir.Active && nextDir.Active {
+			return false
+		}
+		if !directoryStateIsAdmin(curDir) && directoryStateIsAdmin(nextDir) {
+			return false
+		}
+	}
+	for k, curFloor := range cur.RecoveryFloors {
+		if next.RecoveryFloors[k] < curFloor {
+			return false
+		}
+	}
+	for k, curFloor := range cur.ReleaseFloors {
+		nextFloor, ok := next.ReleaseFloors[k]
+		if !ok || nextFloor.Revision < curFloor.Revision {
+			return false
+		}
+		if nextFloor.Revision == curFloor.Revision && !curFloor.Active && nextFloor.Active {
+			return false
+		}
+	}
+	return true
+}
+
 func removeJSONAuthorityCommit(commitPath string) error {
 	if err := os.Remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -146,12 +236,17 @@ func removeJSONAuthorityCommit(commitPath string) error {
 	return fsutil.SyncDir(filepath.Dir(commitPath))
 }
 
-// recoverJSONAuthorityCommit finishes any interrupted two-file JSON authority
-// commit recorded in .sso-authority-commit.json before any reader, retry,
-// migration, or restore inspects either file. Paths are always resolved relative
-// to lifePath's directory so restored volumes recover in place. Stale markers
-// (beside v3 authority, older than on-disk authority files, or unreadable) are
-// removed without rolling back newer state or wedging restore.
+func dropJSONAuthorityCommit(commitPath, reason string) error {
+	slog.Warn("sso: dropped json authority commit marker", "reason", reason)
+	return removeJSONAuthorityCommit(commitPath)
+}
+
+// recoverJSONAuthorityCommit finishes an authenticated, monotonic, interrupted
+// two-file JSON authority commit on the live volume recorded in
+// .sso-authority-commit.json before any reader, retry, or migration inspects
+// either file. Markers with a missing/invalid MAC, mismatched pre-images,
+// non-monotonic security state, or leftover beside v3 authority are logged and
+// deleted without modifying authority files.
 func recoverJSONAuthorityCommit(lifePath string) error {
 	dir := filepath.Dir(lifePath)
 	commitPath := filepath.Join(dir, JSONAuthorityCommitFile)
@@ -165,20 +260,28 @@ func recoverJSONAuthorityCommit(lifePath string) error {
 	// v3 authority owns the directory; never let a leftover v2 commit marker
 	// overwrite v3 stubs.
 	if _, err := os.Lstat(filepath.Join(dir, NativeAuthorityFile)); err == nil {
-		return removeJSONAuthorityCommit(commitPath)
+		return dropJSONAuthorityCommit(commitPath, "v3_present")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	ledgerPath := filepath.Join(dir, nativeProvisioningFile)
 	if ok, _ := jsonStub(lifePath, lifecycleStubV3); ok {
-		return removeJSONAuthorityCommit(commitPath)
+		return dropJSONAuthorityCommit(commitPath, "v3_stub_present")
 	}
 	if ok, _ := jsonStub(ledgerPath, ledgerStubV3); ok {
-		return removeJSONAuthorityCommit(commitPath)
+		return dropJSONAuthorityCommit(commitPath, "v3_stub_present")
 	}
 	var rec jsonAuthorityCommit
-	if err := json.Unmarshal(raw, &rec); err != nil || !isJSONObject(rec.Ledger) || !isJSONObject(rec.Life) {
-		return removeJSONAuthorityCommit(commitPath)
+	if err := json.Unmarshal(raw, &rec); err != nil || !isJSONObject(rec.Ledger) || !isJSONObject(rec.Life) || rec.MAC == "" {
+		return dropJSONAuthorityCommit(commitPath, "malformed")
+	}
+	macKey, err := jsonAuthorityCommitMACKey()
+	if err != nil {
+		return dropJSONAuthorityCommit(commitPath, "mac_key_unavailable")
+	}
+	gotMAC, err := hex.DecodeString(rec.MAC)
+	if err != nil || !hmac.Equal(gotMAC, computeJSONAuthorityCommitMAC(macKey, lifePath, rec)) {
+		return dropJSONAuthorityCommit(commitPath, "mac_invalid")
 	}
 	diskLedgerHash, ledgerExists, err := fileSHA256Hex(ledgerPath)
 	if err != nil {
@@ -199,17 +302,35 @@ func recoverJSONAuthorityCommit(lifePath string) error {
 		}
 		return diskExists && diskHash == prevHash
 	}
-	if matchesPreOrPost(diskLedgerHash, ledgerExists, rec.PrevLedgerSHA256, postLedgerHash) &&
-		matchesPreOrPost(diskLifeHash, lifeExists, rec.PrevLifeSHA256, postLifeHash) {
-		if !ledgerExists || diskLedgerHash != postLedgerHash {
-			if err := fsutil.AtomicWriteFile(ledgerPath, rec.Ledger, 0o600); err != nil {
-				return err
-			}
+	if !matchesPreOrPost(diskLedgerHash, ledgerExists, rec.PrevLedgerSHA256, postLedgerHash) ||
+		!matchesPreOrPost(diskLifeHash, lifeExists, rec.PrevLifeSHA256, postLifeHash) {
+		return dropJSONAuthorityCommit(commitPath, "stale_preimage")
+	}
+	var nextLife lifecycleFile
+	if err := decodeLifecycle(rec.Life, &nextLife); err != nil {
+		return dropJSONAuthorityCommit(commitPath, "invalid_lifecycle")
+	}
+	if lifeExists {
+		curRaw, err := os.ReadFile(lifePath)
+		if err != nil {
+			return err
 		}
-		if !lifeExists || diskLifeHash != postLifeHash {
-			if err := fsutil.AtomicWriteFile(lifePath, rec.Life, 0o600); err != nil {
-				return err
-			}
+		var curLife lifecycleFile
+		if err := decodeLifecycle(curRaw, &curLife); err != nil {
+			return dropJSONAuthorityCommit(commitPath, "unreadable_current_lifecycle")
+		}
+		if !jsonAuthorityCommitLifecycleMonotonic(curLife, nextLife) {
+			return dropJSONAuthorityCommit(commitPath, "non_monotonic")
+		}
+	}
+	if !ledgerExists || diskLedgerHash != postLedgerHash {
+		if err := fsutil.AtomicWriteFile(ledgerPath, rec.Ledger, 0o600); err != nil {
+			return err
+		}
+	}
+	if !lifeExists || diskLifeHash != postLifeHash {
+		if err := fsutil.AtomicWriteFile(lifePath, rec.Life, 0o600); err != nil {
+			return err
 		}
 	}
 	return removeJSONAuthorityCommit(commitPath)
@@ -283,23 +404,30 @@ func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) erro
 				return err
 			}
 		}
-		prevLedgerHash, _, err := fileSHA256Hex(ledgerPath)
-		if err != nil {
-			return err
-		}
-		prevLifeHash, _, err := fileSHA256Hex(a.path)
-		if err != nil {
-			return err
-		}
 		commitPath := filepath.Join(filepath.Dir(a.path), JSONAuthorityCommitFile)
-		rec := jsonAuthorityCommit{
-			PrevLedgerSHA256: prevLedgerHash,
-			PrevLifeSHA256:   prevLifeHash,
-			Ledger:           ledgerBytes,
-			Life:             lifeBytes,
-		}
-		if err := fsutil.PersistJSONFile(commitPath, rec); err != nil {
-			return err
+		wroteCommit := false
+		if macKey, macErr := jsonAuthorityCommitMACKey(); macErr == nil {
+			prevLedgerHash, _, err := fileSHA256Hex(ledgerPath)
+			if err != nil {
+				return err
+			}
+			prevLifeHash, _, err := fileSHA256Hex(a.path)
+			if err != nil {
+				return err
+			}
+			rec := jsonAuthorityCommit{
+				PrevLedgerSHA256: prevLedgerHash,
+				PrevLifeSHA256:   prevLifeHash,
+				Ledger:           ledgerBytes,
+				Life:             lifeBytes,
+			}
+			rec.MAC = hex.EncodeToString(computeJSONAuthorityCommitMAC(macKey, a.path, rec))
+			if err := fsutil.PersistJSONFile(commitPath, rec); err != nil {
+				return err
+			}
+			wroteCommit = true
+		} else if !errors.Is(macErr, os.ErrNotExist) {
+			return macErr
 		}
 		if err := fsutil.AtomicWriteFile(ledgerPath, ledgerBytes, 0o600); err != nil {
 			return err
@@ -312,7 +440,10 @@ func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) erro
 		if err := fsutil.AtomicWriteFile(a.path, lifeBytes, 0o600); err != nil {
 			return err
 		}
-		return removeJSONAuthorityCommit(commitPath)
+		if wroteCommit {
+			return removeJSONAuthorityCommit(commitPath)
+		}
+		return nil
 	}
 	if t.ledger != nil {
 		if err := fsutil.PersistJSONFile(ledgerPath, *t.ledger); err != nil {

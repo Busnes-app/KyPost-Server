@@ -502,44 +502,117 @@ func TestSyncWebhookErasedHeldLockAnswers503AndNoWrite(t *testing.T) {
 
 // TestSyncWebhookSecurityEventBypassesCreateBurst proves that even when all
 // routine sync slots are saturated by a create/update burst, security events
-// (user.mfa_reset, user.deleted) still proceed immediately on the reserved slot.
+// (user.mfa_reset, user.deleted, admin role removals, and multi-tenant staff
+// demotions) still proceed immediately on the reserved slot.
 func TestSyncWebhookSecurityEventBypassesCreateBurst(t *testing.T) {
-	setSyncFenceBudgetForTest(t, 120*time.Millisecond)
-	srv := newDirectoryTestServer(t)
+	t.Run("single-tenant", func(t *testing.T) {
+		setSyncFenceBudgetForTest(t, 120*time.Millisecond)
+		srv := newDirectoryTestServer(t)
+		issuer := srv.ssoStore.Load().IssuerURL
 
-	// Seed a user first while slots are free.
-	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "prio-seed", 1, scimUser("sub-prio", "priouser", true))); got != "applied" {
-		t.Fatalf("seed user.created = %q, want applied", got)
-	}
-
-	// Saturate all routine slots (cap-1) and matching total slots, leaving the
-	// single reserved security slot free.
-	nRoutine := cap(srv.syncRoutineSlots)
-	for range nRoutine {
-		srv.syncRoutineSlots <- struct{}{}
-		srv.syncWebhookSlots <- struct{}{}
-	}
-	defer func() {
-		for range nRoutine {
-			<-srv.syncWebhookSlots
-			<-srv.syncRoutineSlots
+		// Seed a regular user and two admins (so demoting one is allowed by
+		// the last-active-admin guard) while slots are free.
+		if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "prio-seed", 1, scimUser("sub-prio", "priouser", true))); got != "applied" {
+			t.Fatalf("seed user.created = %q, want applied", got)
 		}
-	}()
+		admin1 := scimUser("sub-admin-1", "adminone", true)
+		admin1["roles"] = []map[string]any{{"value": "kypost.admin"}}
+		if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "prio-seed-admin-1", 1, admin1)); got != "applied" {
+			t.Fatalf("seed admin1 = %q, want applied", got)
+		}
+		admin2 := scimUser("sub-admin-2", "admintwo", true)
+		admin2["roles"] = []map[string]any{{"value": "kypost.admin"}}
+		if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "prio-seed-admin-2", 1, admin2)); got != "applied" {
+			t.Fatalf("seed admin2 = %q, want applied", got)
+		}
 
-	// A routine create must answer 503 with Retry-After within syncFenceBudget.
-	recCreate := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.created", "prio-blocked-create", 1, scimUser("sub-blocked", "blocked", true))
-	if recCreate.Code != http.StatusServiceUnavailable {
-		t.Fatalf("routine create under saturated burst: status = %d (%s), want 503", recCreate.Code, recCreate.Body.String())
-	}
-	if recCreate.Header().Get("Retry-After") == "" {
-		t.Fatal("routine create 503 missing Retry-After")
-	}
+		// Saturate all routine slots (cap-1) and matching total slots, leaving the
+		// single reserved security slot free.
+		nRoutine := cap(srv.syncRoutineSlots)
+		for range nRoutine {
+			srv.syncRoutineSlots <- struct{}{}
+			srv.syncWebhookSlots <- struct{}{}
+		}
+		defer func() {
+			for range nRoutine {
+				<-srv.syncWebhookSlots
+				<-srv.syncRoutineSlots
+			}
+		}()
 
-	// Security events (mfa_reset and deleted) still execute immediately on the reserved slot.
-	if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.mfa_reset", "prio-mfa-reset", 2, scimUser("sub-prio", "priouser", true))); got != "applied" {
-		t.Fatalf("security mfa_reset under saturated burst = %q, want applied", got)
-	}
-	if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.deleted", "prio-delete", 3, scimUser("sub-prio", "priouser", false))); got != "applied" {
-		t.Fatalf("security user.deleted under saturated burst = %q, want applied", got)
-	}
+		// Routine create and routine non-admin update must answer 503 with Retry-After.
+		recCreate := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.created", "prio-blocked-create", 1, scimUser("sub-blocked", "blocked", true))
+		if recCreate.Code != http.StatusServiceUnavailable {
+			t.Fatalf("routine create under saturated burst: status = %d (%s), want 503", recCreate.Code, recCreate.Body.String())
+		}
+		if recCreate.Header().Get("Retry-After") == "" {
+			t.Fatal("routine create 503 missing Retry-After")
+		}
+		recUpdate := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.updated", "prio-blocked-update", 2, scimUser("sub-prio", "priouser", true))
+		if recUpdate.Code != http.StatusServiceUnavailable {
+			t.Fatalf("routine non-admin update under saturated burst: status = %d (%s), want 503", recUpdate.Code, recUpdate.Body.String())
+		}
+
+		// Active update removing kypost.admin from an existing administrator
+		// must bypass routine slots and demote via the reserved security slot.
+		demote := scimUser("sub-admin-1", "adminone", true)
+		demote["roles"] = []map[string]any{}
+		if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.updated", "prio-demote-admin-1", 2, demote)); got != "applied" {
+			t.Fatalf("admin role removal under saturated burst = %q, want applied", got)
+		}
+		gotAdmin, err := srv.users.GetBySSOSubIssuer(issuer, "sub-admin-1")
+		if err != nil || gotAdmin.Role != users.RoleUser {
+			t.Fatalf("post-demotion user = %+v (err=%v), want RoleUser", gotAdmin, err)
+		}
+
+		// Security events (mfa_reset and deleted) still execute immediately on the reserved slot.
+		if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.mfa_reset", "prio-mfa-reset", 3, scimUser("sub-prio", "priouser", true))); got != "applied" {
+			t.Fatalf("security mfa_reset under saturated burst = %q, want applied", got)
+		}
+		if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.deleted", "prio-delete", 4, scimUser("sub-prio", "priouser", false))); got != "applied" {
+			t.Fatalf("security user.deleted under saturated burst = %q, want applied", got)
+		}
+	})
+
+	t.Run("multi-tenant-staff-demotion", func(t *testing.T) {
+		setSyncFenceBudgetForTest(t, 120*time.Millisecond)
+		srv := newDirectoryTestServer(t)
+		makeMultiTenant(t, srv)
+		issuer := srv.ssoStore.Load().IssuerURL
+
+		staff1 := orgUser("sub-staff-1", srv.staffOrg, true)
+		staff1["roles"] = []map[string]any{{"value": "kypost.admin"}}
+		if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "prio-staff-seed-1", 1, staff1)); got != "applied" {
+			t.Fatalf("seed staff1 = %q, want applied", got)
+		}
+		staff2 := orgUser("sub-staff-2", srv.staffOrg, true)
+		staff2["roles"] = []map[string]any{{"value": "kypost.admin"}}
+		if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "prio-staff-seed-2", 1, staff2)); got != "applied" {
+			t.Fatalf("seed staff2 = %q, want applied", got)
+		}
+
+		nRoutine := cap(srv.syncRoutineSlots)
+		for range nRoutine {
+			srv.syncRoutineSlots <- struct{}{}
+			srv.syncWebhookSlots <- struct{}{}
+		}
+		defer func() {
+			for range nRoutine {
+				<-srv.syncWebhookSlots
+				<-srv.syncRoutineSlots
+			}
+		}()
+
+		// Active staff-org update removing kypost.admin will be turned inactive
+		// by bindDirectoryOrg and must use the reserved security slot.
+		demoteStaff := orgUser("sub-staff-1", srv.staffOrg, true)
+		demoteStaff["roles"] = []map[string]any{}
+		if got := directoryStatus(t, postDirectoryWithContext(t, context.Background(), srv, testSyncKey, "user.updated", "prio-staff-demote-1", 2, demoteStaff)); got != "applied" {
+			t.Fatalf("staff demotion under saturated burst = %q, want applied", got)
+		}
+		gotStaff, err := srv.users.GetBySSOSubIssuer(issuer, "sub-staff-1")
+		if err != nil || gotStaff.Active {
+			t.Fatalf("post-demotion staff user = %+v (err=%v), want Active=false", gotStaff, err)
+		}
+	})
 }

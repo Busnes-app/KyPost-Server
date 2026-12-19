@@ -39,11 +39,37 @@ func syncWebhookConcurrency() int {
 	return 4
 }
 
-func isSecuritySyncEvent(eventType string, u sso.DirectoryUser) bool {
+func (s *Server) isSecuritySyncEvent(issuer, eventType string, body []byte, u sso.DirectoryUser) bool {
 	if eventType == "user.mfa_reset" || eventType == "user.deleted" || eventType == "user.disabled" || eventType == "user.erased" {
 		return true
 	}
-	return u.Active != nil && !*u.Active
+	if u.Active != nil && !*u.Active {
+		return true
+	}
+	if sso.HasAdminRole(u.Roles) {
+		return false
+	}
+	// Multi-tenant: bindDirectoryOrg turns any staff-org update without
+	// kypost.admin into an inactive user, revoking staff admin access;
+	// customer accounts cannot hold admin roles under K7.
+	if s.multiTenant() {
+		var ev struct {
+			OrgID string `json:"org_id"`
+		}
+		return json.Unmarshal(body, &ev) == nil && s.staffOrg != "" && ev.OrgID == s.staffOrg
+	}
+	// Single-tenant: an active update without kypost.admin removes privileges
+	// when the subject currently holds the administrator role.
+	if eventType != "user.created" {
+		existing, err := s.users.GetBySSOSubIssuer(issuer, u.ID)
+		if err == nil && existing.Role == users.RoleAdmin {
+			return true
+		}
+		if err != nil && !errors.Is(err, users.ErrNotFound) {
+			return true
+		}
+	}
+	return false
 }
 
 func waitSem(ctx context.Context, sem chan struct{}, deadline time.Time) bool {
@@ -151,7 +177,7 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 	// (disable, delete, mfa_reset, erased) skip syncRoutineSlots so at least one
 	// slot stays reserved for them during create/update bursts.
 	deadline := time.Now().Add(syncFenceBudget)
-	releaseSlot, ok := s.acquireSyncSlot(r.Context(), isSecuritySyncEvent(event.Type, u), deadline)
+	releaseSlot, ok := s.acquireSyncSlot(r.Context(), s.isSecuritySyncEvent(settings.IssuerURL, event.Type, body, u), deadline)
 	if !ok {
 		writeSyncBusy(w)
 		return

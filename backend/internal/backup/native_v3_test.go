@@ -106,21 +106,32 @@ func TestNativeBackupAcceptsV3Snapshot(t *testing.T) {
 	}
 }
 
-// TestNativeBackupAndRestoreRecoverJSONAuthorityCommitMarker verifies that a
-// sealed volume carrying a stale or pending .sso-authority-commit.json marker
-// validates during backup, passes drill checks, and recovers cleanly during
-// offline restore quarantine without wedging or overwriting v3 stubs.
-func TestNativeBackupAndRestoreRecoverJSONAuthorityCommitMarker(t *testing.T) {
-	t.Run("v3-stale-marker", func(t *testing.T) {
+// TestNativeBackupExcludesAndRestoreDiscardsJSONAuthorityCommitMarker verifies
+// that .sso-authority-commit.json never crosses backups or restores: Collect
+// excludes it from capsules, and QuarantineNativeRestore / nativeSnapshot delete
+// any marker present in staging (even a crafted marker with matching pre-image
+// hashes) without ever applying it.
+func TestNativeBackupExcludesAndRestoreDiscardsJSONAuthorityCommitMarker(t *testing.T) {
+	t.Run("backup-excludes-and-v3-restore-discards", func(t *testing.T) {
 		s, _ := nativeService(t)
 		commitPath := filepath.Join(s.dirs.Config, sso.JSONAuthorityCommitFile)
 		if err := os.WriteFile(commitPath, []byte(`{"ledger":"eyJ2ZXJzaW9uIjoyfQ==","life":"e30="}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		payload, err := s.Collect()
+		if err != nil {
+			t.Fatalf("collect with commit marker failed: %v", err)
+		}
+		for _, f := range payload.Files {
+			if f.Path == "config/"+sso.JSONAuthorityCommitFile {
+				t.Fatalf("backup payload must exclude %s", f.Path)
+			}
+		}
+
 		key := pinTestKey(t, s)
 		res, err := s.Run(context.Background())
 		if err != nil {
-			t.Fatalf("backup with stale commit marker failed: %v", err)
+			t.Fatalf("backup run failed: %v", err)
 		}
 		raw, err := os.ReadFile(res.LocalPath)
 		if err != nil {
@@ -131,84 +142,101 @@ func TestNativeBackupAndRestoreRecoverJSONAuthorityCommitMarker(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Inject a crafted marker into the restored staging directory; drill and
+		// QuarantineNativeRestore must discard it without touching v3 authority.
+		lifeBefore, err := os.ReadFile(ssotest.LifecyclePath(filepath.Join(dir, "config")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config", sso.JSONAuthorityCommitFile), []byte(`{"ledger":"eyJ2ZXJzaW9uIjoyfQ==","life":"e30="}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		for _, check := range drillChecks(dir, manifest) {
 			if !check.Passed {
 				t.Errorf("drill check %s failed", check.Name)
 			}
 		}
+		if err := os.WriteFile(filepath.Join(dir, "config", sso.JSONAuthorityCommitFile), []byte(`{"ledger":"eyJ2ZXJzaW9uIjoyfQ==","life":"e30="}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if native, err := QuarantineNativeRestore(dir); err != nil || !native {
-			t.Fatalf("restore with stale commit marker failed: native=%v err=%v", native, err)
+			t.Fatalf("restore with crafted commit marker failed: native=%v err=%v", native, err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "config", sso.JSONAuthorityCommitFile)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("stale commit marker survived restore: %v", err)
+			t.Fatalf("crafted commit marker survived restore: %v", err)
+		}
+		if lifeAfter, err := os.ReadFile(ssotest.LifecyclePath(filepath.Join(dir, "config"))); err != nil || !bytes.Equal(lifeBefore, lifeAfter) {
+			t.Fatalf("v3 lifecycle stub modified by restored marker: err=%v", err)
 		}
 	})
 
-	t.Run("v1-pending-and-stale-markers", func(t *testing.T) {
+	t.Run("restore-discards-crafted-v1-marker-with-matching-preimages", func(t *testing.T) {
 		s, _ := nativeService(t)
 		if err := sso.WriteNativeV1ForTest(s.dirs.Config, filepath.Join(s.dirs.Secret, "native-relay.key")); err != nil {
-			t.Fatal(err)
-		}
-		ledgerPath := ssotest.LedgerPath(s.dirs.Config)
-		lifePath := ssotest.LifecyclePath(s.dirs.Config)
-		goodLedger, err := os.ReadFile(ledgerPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		goodLife, err := os.ReadFile(lifePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Simulate an interrupted commit where native-provisioning.json already
-		// holds the committed ledger while sso-lifecycle.json still holds an
-		// older pre-commit lifecycle, and .sso-authority-commit.json carries
-		// both committed payloads.
-		staleLife := []byte(`{"nativeProvisioningInitialized":false,"logouts":{},"directory":{},"events":{},"signOns":{}}`)
-		if err := os.WriteFile(lifePath, staleLife, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		staleLifeSum := sha256.Sum256(staleLife)
-		marker, err := json.Marshal(struct {
-			PrevLedgerSHA256 string `json:"prevLedgerSha256"`
-			PrevLifeSHA256   string `json:"prevLifeSha256"`
-			Ledger           []byte `json:"ledger"`
-			Life             []byte `json:"life"`
-		}{
-			PrevLedgerSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
-			PrevLifeSHA256:   hex.EncodeToString(staleLifeSum[:]),
-			Ledger:           goodLedger,
-			Life:             goodLife,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(s.dirs.Config, sso.JSONAuthorityCommitFile), marker, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		key := pinTestKey(t, s)
 		res, err := s.Run(context.Background())
 		if err != nil {
-			t.Fatalf("backup with pending commit marker failed: %v", err)
+			t.Fatalf("backup run failed: %v", err)
 		}
 		raw, err := os.ReadFile(res.LocalPath)
 		if err != nil {
 			t.Fatal(err)
 		}
 		dir := filepath.Join(t.TempDir(), "restored-v1")
-		manifest, _, err := capsule.Open(raw, key, dir)
+		if _, _, err := capsule.Open(raw, key, dir); err != nil {
+			t.Fatal(err)
+		}
+		// Craft a marker matching the restored files' exact SHA-256 pre-images
+		// with an older/downgraded lifecycle payload; restore must discard it
+		// and preserve the restored authority bytes intact.
+		restoredLedgerPath := ssotest.LedgerPath(filepath.Join(dir, "config"))
+		restoredLifePath := ssotest.LifecyclePath(filepath.Join(dir, "config"))
+		curLedger, err := os.ReadFile(restoredLedgerPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, check := range drillChecks(dir, manifest) {
-			if !check.Passed {
-				t.Errorf("drill check %s failed", check.Name)
-			}
+		curLife, err := os.ReadFile(restoredLifePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ledgerSum := sha256.Sum256(curLedger)
+		lifeSum := sha256.Sum256(curLife)
+		downgradedLife := []byte(`{"nativeProvisioningInitialized":false,"logouts":{},"directory":{},"events":{},"signOns":{}}`)
+		marker, err := json.Marshal(struct {
+			PrevLedgerSHA256 string `json:"prevLedgerSha256"`
+			PrevLifeSHA256   string `json:"prevLifeSha256"`
+			Ledger           []byte `json:"ledger"`
+			Life             []byte `json:"life"`
+			MAC              string `json:"mac"`
+		}{
+			PrevLedgerSHA256: hex.EncodeToString(ledgerSum[:]),
+			PrevLifeSHA256:   hex.EncodeToString(lifeSum[:]),
+			Ledger:           curLedger,
+			Life:             downgradedLife,
+			MAC:              "0000000000000000000000000000000000000000000000000000000000000000",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config", sso.JSONAuthorityCommitFile), marker, 0o600); err != nil {
+			t.Fatal(err)
 		}
 		if native, err := QuarantineNativeRestore(dir); err != nil || !native {
-			t.Fatalf("restore with pending commit marker failed: native=%v err=%v", native, err)
+			t.Fatalf("restore with crafted v1 commit marker failed: native=%v err=%v", native, err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "config", sso.JSONAuthorityCommitFile)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("pending commit marker survived restore: %v", err)
+			t.Fatalf("crafted commit marker survived restore: %v", err)
+		}
+		// Ensure the downgraded payload was NOT installed (QuarantineNativeRestore
+		// fences tokens on the intact authority rather than resetting it).
+		afterLife, err := os.ReadFile(restoredLifePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(afterLife, downgradedLife) {
+			t.Fatal("crafted commit marker replaced restored sso-lifecycle.json")
 		}
 	})
 }

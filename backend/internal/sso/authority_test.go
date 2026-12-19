@@ -5,6 +5,8 @@ package sso
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +19,8 @@ import (
 	"github.com/Busnes-app/ky-primitives/oidcverify"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 )
@@ -271,12 +275,23 @@ func TestAuthorityLifecycleEditsOnlyByPut(t *testing.T) {
 	}
 }
 
+func setupJSONAuthorityCommitSecretForTest(t *testing.T) {
+	t.Helper()
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+	t.Setenv("PAIRING_SECRET", "test-pairing-secret-outside-backup-0123456789abcdef")
+	if _, err := cryptutil.LoadOrCreateKey(config.SecretFile("TOTP_SECRET_KEY_FILE", "totp-secret.key")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestJSONAuthorityCrashBetweenLedgerAndLifecycleConvergesOnRetry injects a
 // failure between persisting native-provisioning.json and sso-lifecycle.json
-// on the JSON (files) backend, and proves that the recovery marker converges
-// both files atomically on retry so the native ledger entry exists and the
-// event is applied exactly once.
+// on the JSON (files) backend, and proves that the authenticated recovery
+// marker converges both files atomically on retry so the native ledger entry
+// exists and the event is applied exactly once.
 func TestJSONAuthorityCrashBetweenLedgerAndLifecycleConvergesOnRetry(t *testing.T) {
+	setupJSONAuthorityCommitSecretForTest(t)
 	f := v3Fixture(t)
 	writeV2ForTest(t, f.config)
 	life := NewLifecycleStore(f.config).staged()
@@ -366,12 +381,200 @@ func TestJSONAuthorityCrashBetweenLedgerAndLifecycleConvergesOnRetry(t *testing.
 	}
 }
 
-// TestJSONAuthorityCommitRecoveryRelocatedAndStale verifies that a pending
-// commit marker recovers inside a relocated (restored) directory, and that
-// stale markers (older than current files, beside v3 authority, or corrupt)
-// are cleaned up without rolling back newer state or wedging reads/migrations.
-func TestJSONAuthorityCommitRecoveryRelocatedAndStale(t *testing.T) {
-	t.Run("relocated-directory-recovers-in-place", func(t *testing.T) {
+// TestJSONAuthorityCommitSecurityAndMonotonicity verifies that:
+//   - a crafted marker placed on the live volume with matching pre-image hashes
+//     but without a valid MAC is dropped without replacing authority files;
+//   - a marker relocated to another path fails MAC verification and is dropped;
+//   - even an authenticated marker cannot regress security state (lowering
+//     RevokedBefore, re-enabling an inactive user, or escalating to admin);
+//   - a stale marker beside v3 authority or corrupt JSON is dropped without wedging;
+//   - an honest interrupted commit on the live volume recovers cleanly on MigrateAuthority.
+func TestJSONAuthorityCommitSecurityAndMonotonicity(t *testing.T) {
+	t.Run("crafted-marker-without-valid-mac-dropped", func(t *testing.T) {
+		setupJSONAuthorityCommitSecretForTest(t)
+		f := v3Fixture(t)
+		writeV2ForTest(t, f.config)
+		life := NewLifecycleStore(f.config).staged()
+		key := directoryKey(nativeIssuer, "one")
+
+		// Capture older (active) files first.
+		oldLedgerBytes, err := os.ReadFile(filepath.Join(f.config, nativeProvisioningFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldLifeBytes, err := os.ReadFile(filepath.Join(f.config, "sso-lifecycle.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Advance to disabled + high RevokedBefore.
+		beforeLedger, err := life.loadNative()
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextRev := beforeLedger.Accounts[key].Revision + 1
+		inactive := false
+		user := DirectoryUser{
+			Schemas:    []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
+			ID:         "one",
+			ExternalID: "one",
+			UserName:   "one",
+			Active:     &inactive,
+		}
+		user.Meta.Version = fmt.Sprintf(`W/"%d"`, nextRev)
+		ev := syncauth.Event{ID: "ev-disable-cur", Type: "user.deleted", At: time.Now()}
+		digest := EventDigest(ev.Type, []byte(`{"id":"one","active":false}`))
+		if _, err := life.ApplyDirectoryUser(nativeIssuer, ev, user, digest, func() (bool, error) { return true, nil }); err != nil {
+			t.Fatal(err)
+		}
+		curDir, known, err := life.Directory(nativeIssuer, "one")
+		if err != nil || !known || curDir.Active || curDir.RevokedBefore == 0 {
+			t.Fatalf("expected disabled user with RevokedBefore>0, got %+v (known=%v err=%v)", curDir, known, err)
+		}
+
+		// Plant a crafted marker whose pre-image hashes match the current files
+		// and whose payloads are the older active files, with a forged MAC.
+		curLedgerHash, _, err := fileSHA256Hex(filepath.Join(f.config, nativeProvisioningFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		curLifeHash, _, err := fileSHA256Hex(filepath.Join(f.config, "sso-lifecycle.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		crafted := jsonAuthorityCommit{
+			PrevLedgerSHA256: curLedgerHash,
+			PrevLifeSHA256:   curLifeHash,
+			Ledger:           oldLedgerBytes,
+			Life:             oldLifeBytes,
+			MAC:              strings.Repeat("ab", 32),
+		}
+		commitPath := filepath.Join(f.config, JSONAuthorityCommitFile)
+		if err := fsutil.PersistJSONFile(commitPath, crafted); err != nil {
+			t.Fatal(err)
+		}
+
+		afterDir, known, err := life.Directory(nativeIssuer, "one")
+		if err != nil || !known || afterDir.Active || afterDir.Revision != nextRev || afterDir.RevokedBefore != curDir.RevokedBefore {
+			t.Fatalf("crafted marker replaced authority: got %+v (known=%v err=%v), want rev=%d active=false revokedBefore=%d", afterDir, known, err, nextRev, curDir.RevokedBefore)
+		}
+		if _, err := os.Stat(commitPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("crafted marker not deleted: %v", err)
+		}
+	})
+
+	t.Run("authenticated-non-monotonic-marker-rejected", func(t *testing.T) {
+		setupJSONAuthorityCommitSecretForTest(t)
+		f := v3Fixture(t)
+		writeV2ForTest(t, f.config)
+		life := NewLifecycleStore(f.config).staged()
+		key := directoryKey(nativeIssuer, "one")
+
+		beforeLedger, err := life.loadNative()
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextRev := beforeLedger.Accounts[key].Revision + 1
+		inactive := false
+		user := DirectoryUser{
+			Schemas:    []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
+			ID:         "one",
+			ExternalID: "one",
+			UserName:   "one",
+			Active:     &inactive,
+		}
+		user.Meta.Version = fmt.Sprintf(`W/"%d"`, nextRev)
+		ev := syncauth.Event{ID: "ev-disable-mono", Type: "user.deleted", At: time.Now()}
+		digest := EventDigest(ev.Type, []byte(`{"id":"one","active":false}`))
+		if _, err := life.ApplyDirectoryUser(nativeIssuer, ev, user, digest, func() (bool, error) { return true, nil }); err != nil {
+			t.Fatal(err)
+		}
+
+		curLedgerRaw, err := os.ReadFile(filepath.Join(f.config, nativeProvisioningFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		curLifeRaw, err := os.ReadFile(filepath.Join(f.config, "sso-lifecycle.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var curLife lifecycleFile
+		if err := decodeLifecycle(curLifeRaw, &curLife); err != nil {
+			t.Fatal(err)
+		}
+		curDir := curLife.Directory[key]
+
+		macKey, err := jsonAuthorityCommitMACKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		lifePath := filepath.Join(f.config, "sso-lifecycle.json")
+		commitPath := filepath.Join(f.config, JSONAuthorityCommitFile)
+
+		for _, tc := range []struct {
+			name   string
+			mutate func(*lifecycleFile)
+		}{
+			{
+				name: "lower-revoked-before",
+				mutate: func(l *lifecycleFile) {
+					d := l.Directory[key]
+					d.RevokedBefore = curDir.RevokedBefore - 1
+					l.Directory[key] = d
+				},
+			},
+			{
+				name: "re-enable-inactive-user",
+				mutate: func(l *lifecycleFile) {
+					d := l.Directory[key]
+					d.Revision = curDir.Revision + 1
+					d.Active = true
+					l.Directory[key] = d
+				},
+			},
+			{
+				name: "escalate-to-admin",
+				mutate: func(l *lifecycleFile) {
+					d := l.Directory[key]
+					d.Revision = curDir.Revision + 1
+					res := *d.Resource
+					res.Roles = json.RawMessage(`[{"value":"kypost.admin"}]`)
+					d.Resource = &res
+					l.Directory[key] = d
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				downgraded := curLife.clone()
+				tc.mutate(&downgraded)
+				badLifeRaw, err := json.MarshalIndent(downgraded, "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := jsonAuthorityCommit{
+					PrevLedgerSHA256: bytesSHA256Hex(curLedgerRaw),
+					PrevLifeSHA256:   bytesSHA256Hex(curLifeRaw),
+					Ledger:           curLedgerRaw,
+					Life:             badLifeRaw,
+				}
+				rec.MAC = hex.EncodeToString(computeJSONAuthorityCommitMAC(macKey, lifePath, rec))
+				if err := fsutil.PersistJSONFile(commitPath, rec); err != nil {
+					t.Fatal(err)
+				}
+
+				gotDir, known, err := life.Directory(nativeIssuer, "one")
+				if err != nil || !known || gotDir.Active || gotDir.Revision != curDir.Revision || gotDir.RevokedBefore != curDir.RevokedBefore || directoryStateIsAdmin(gotDir) {
+					t.Fatalf("%s: non-monotonic marker was applied: got %+v (known=%v err=%v)", tc.name, gotDir, known, err)
+				}
+				if _, err := os.Stat(commitPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s: non-monotonic marker not deleted: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("relocated-marker-rejected-and-live-migrate-recovers", func(t *testing.T) {
+		setupJSONAuthorityCommitSecretForTest(t)
 		f := v3Fixture(t)
 		writeV2ForTest(t, f.config)
 		life := NewLifecycleStore(f.config).staged()
@@ -390,7 +593,7 @@ func TestJSONAuthorityCommitRecoveryRelocatedAndStale(t *testing.T) {
 			Active:     &inactive,
 		}
 		user.Meta.Version = fmt.Sprintf(`W/"%d"`, nextRev)
-		ev := syncauth.Event{ID: "ev-relocate-crash", Type: "user.deleted", At: time.Now()}
+		ev := syncauth.Event{ID: "ev-live-crash", Type: "user.deleted", At: time.Now()}
 		digest := EventDigest(ev.Type, []byte(`{"id":"one","active":false}`))
 
 		injected := errors.New("injected crash")
@@ -401,8 +604,8 @@ func TestJSONAuthorityCommitRecoveryRelocatedAndStale(t *testing.T) {
 		}
 		jsonAuthorityAfterLedgerWriteHook = nil
 
-		// Copy config files to a completely different directory (simulating restore).
-		relocated := filepath.Join(t.TempDir(), "restored-config")
+		// Copying the marker to a different directory invalidates its path-bound MAC.
+		relocated := filepath.Join(t.TempDir(), "relocated-config")
 		if err := os.MkdirAll(relocated, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -422,126 +625,36 @@ func TestJSONAuthorityCommitRecoveryRelocatedAndStale(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		origCommitRaw, err := os.ReadFile(filepath.Join(f.config, JSONAuthorityCommitFile))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Reading the relocated store recovers inside relocated without touching f.config.
-		relocatedLife := NewLifecycleStore(relocated).staged()
-		dirState, known, err := relocatedLife.Directory(nativeIssuer, "one")
-		if err != nil || !known || dirState.Revision != nextRev || dirState.Active || dirState.EventID != ev.ID {
-			t.Fatalf("relocated directory state = %+v (known=%v err=%v), want rev=%d active=false", dirState, known, err, nextRev)
+		relocatedDir, known, err := NewLifecycleStore(relocated).staged().Directory(nativeIssuer, "one")
+		if err != nil || !known || !relocatedDir.Active || relocatedDir.Revision == nextRev {
+			t.Fatalf("relocated marker should have been dropped without applying: got %+v (known=%v err=%v)", relocatedDir, known, err)
 		}
 		if _, err := os.Stat(filepath.Join(relocated, JSONAuthorityCommitFile)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("relocated marker should be removed, err = %v", err)
-		}
-		if afterOrig, err := os.ReadFile(filepath.Join(f.config, JSONAuthorityCommitFile)); err != nil || !bytes.Equal(afterOrig, origCommitRaw) {
-			t.Fatalf("recovery in relocated dir touched original dir: err=%v", err)
+			t.Fatalf("relocated marker not deleted: %v", err)
 		}
 
-		// MigrateAuthority on the original torn dir also recovers cleanly instead of wedging.
+		// On the original live volume, MigrateAuthority verifies the MAC and rolls forward cleanly.
 		if _, err := MigrateAuthority(context.Background(), f.config); err != nil {
-			t.Fatalf("MigrateAuthority with pending commit marker failed: %v", err)
+			t.Fatalf("MigrateAuthority with live commit marker failed: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(f.config, JSONAuthorityCommitFile)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("marker should be removed after MigrateAuthority, err = %v", err)
 		}
-	})
-
-	t.Run("stale-older-marker-does-not-rollback-newer-state", func(t *testing.T) {
-		f := v3Fixture(t)
-		writeV2ForTest(t, f.config)
-		life := NewLifecycleStore(f.config).staged()
-		key := directoryKey(nativeIssuer, "one")
-		beforeLedger, err := life.loadNative()
-		if err != nil {
-			t.Fatal(err)
-		}
-		rev1 := beforeLedger.Accounts[key].Revision + 1
-		inactive := false
-		user1 := DirectoryUser{
-			Schemas:    []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
-			ID:         "one",
-			ExternalID: "one",
-			UserName:   "one",
-			Active:     &inactive,
-		}
-		user1.Meta.Version = fmt.Sprintf(`W/"%d"`, rev1)
-		ev1 := syncauth.Event{ID: "ev-stale-1", Type: "user.deleted", At: time.Now()}
-		digest1 := EventDigest(ev1.Type, []byte(`{"id":"one","active":false}`))
-
-		injected := errors.New("injected crash rev1")
-		jsonAuthorityAfterLedgerWriteHook = func() error { return injected }
-		t.Cleanup(func() { jsonAuthorityAfterLedgerWriteHook = nil })
-		if _, err := life.ApplyDirectoryUser(nativeIssuer, ev1, user1, digest1, func() (bool, error) { return true, nil }); !errors.Is(err, injected) {
-			t.Fatalf("err = %v, want injected", err)
-		}
-		jsonAuthorityAfterLedgerWriteHook = nil
-		staleMarker, err := os.ReadFile(filepath.Join(f.config, JSONAuthorityCommitFile))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Finish rev1 and advance to rev2 (active=true).
-		active := true
-		user2 := DirectoryUser{
-			Schemas:    []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
-			ID:         "one",
-			ExternalID: "one",
-			UserName:   "one",
-			Active:     &active,
-		}
-		user2.Meta.Version = fmt.Sprintf(`W/"%d"`, rev1+1)
-		ev2 := syncauth.Event{ID: "ev-stale-2", Type: "user.updated", At: time.Now()}
-		digest2 := EventDigest(ev2.Type, []byte(`{"id":"one","active":true}`))
-		if _, err := life.ApplyDirectoryUser(nativeIssuer, ev2, user2, digest2, func() (bool, error) { return true, nil }); err != nil {
-			t.Fatalf("rev2 apply: %v", err)
-		}
-
-		// Re-plant the stale rev1 marker (simulating a stale marker on a restored volume).
-		if err := os.WriteFile(filepath.Join(f.config, JSONAuthorityCommitFile), staleMarker, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		dirState, known, err := life.Directory(nativeIssuer, "one")
-		if err != nil || !known || dirState.Revision != rev1+1 || !dirState.Active || dirState.EventID != ev2.ID {
-			t.Fatalf("stale marker rolled back newer state: got %+v (known=%v err=%v), want rev=%d active=true", dirState, known, err, rev1+1)
-		}
-		if _, err := os.Stat(filepath.Join(f.config, JSONAuthorityCommitFile)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("stale marker not removed: %v", err)
+		liveDir, known, err := NewLifecycleStore(f.config).Directory(nativeIssuer, "one")
+		if err != nil || !known || liveDir.Active || liveDir.Revision != nextRev {
+			t.Fatalf("live volume after MigrateAuthority = %+v (known=%v err=%v), want rev=%d active=false", liveDir, known, err, nextRev)
 		}
 	})
 
 	t.Run("stale-marker-beside-v3-or-corrupt-does-not-wedge", func(t *testing.T) {
-		// Stale marker beside v3 authority leaves stubs intact and removes marker.
+		setupJSONAuthorityCommitSecretForTest(t)
 		f := v3Fixture(t)
-		lifeStubBefore, err := os.ReadFile(filepath.Join(f.config, "sso-lifecycle.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		commitPath := filepath.Join(f.config, JSONAuthorityCommitFile)
-		staleJSON := []byte(`{"ledger":"eyJ2ZXJzaW9uIjoyfQ==","life":"e30="}`)
-		if err := os.WriteFile(commitPath, staleJSON, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, v, err := NewLifecycleStore(f.config).historicalAuthority(); err != nil || v != 3 {
-			t.Fatalf("v3 historicalAuthority with stale marker = v%d err=%v, want v3 nil", v, err)
-		}
-		if _, err := os.Stat(commitPath); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("stale marker beside v3 not removed: %v", err)
-		}
-		if lifeStubAfter, err := os.ReadFile(filepath.Join(f.config, "sso-lifecycle.json")); err != nil || !bytes.Equal(lifeStubBefore, lifeStubAfter) {
-			t.Fatalf("v3 lifecycle stub modified by stale marker: err=%v", err)
-		}
-
-		// Corrupt marker beside intact v2 files removes marker without wedging.
-		f2 := v3Fixture(t)
-		writeV2ForTest(t, f2.config)
-		corruptPath := filepath.Join(f2.config, JSONAuthorityCommitFile)
+		writeV2ForTest(t, f.config)
+		corruptPath := filepath.Join(f.config, JSONAuthorityCommitFile)
 		if err := os.WriteFile(corruptPath, []byte(`{corrupt`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, known, err := NewLifecycleStore(f2.config).staged().Directory(nativeIssuer, "one"); err != nil || !known {
+		if _, known, err := NewLifecycleStore(f.config).staged().Directory(nativeIssuer, "one"); err != nil || !known {
 			t.Fatalf("corrupt marker wedged intact v2 store: known=%v err=%v", known, err)
 		}
 		if _, err := os.Stat(corruptPath); !errors.Is(err, os.ErrNotExist) {
