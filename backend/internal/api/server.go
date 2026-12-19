@@ -139,6 +139,9 @@ type Server struct {
 	// Test seams in handleNativeOIDCExchange, nil in production.
 	nativeExchangeBeforeDevicePersist func()
 	nativeExchangeBeforeSetupSession  func()
+	// disableAuthBatchPG forces currentUserDetail onto the unbatched path in
+	// parity and regression tests.
+	disableAuthBatchPG bool
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error

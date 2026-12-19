@@ -639,6 +639,12 @@ func loadUserSettingsContext(ctx context.Context, doc *vol.Document) (UserSettin
 		}
 		return UserSettings{}, err
 	}
+	return DecodeUserSettings(b)
+}
+
+// DecodeUserSettings parses raw YAML user settings bytes into a normalized
+// UserSettings value, applying the same defaults as LoadUserSettings.
+func DecodeUserSettings(b []byte) (UserSettings, error) {
 	s := DefaultUserSettings()
 	if err := yaml.Unmarshal(b, &s); err != nil {
 		return UserSettings{}, err
