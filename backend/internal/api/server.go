@@ -601,7 +601,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		tlsPinLimiter:            newKeyedLimiter(tlsPinRateBurst, tlsPinRefillPerSec),
 		relayIdentity:            relayIdentity,
 		loginParamsLimiter:       newKeyedLimiter(loginParamsBurst, loginParamsRefillPerSec),
-		nativeStartLimiter:       newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
+		nativeStartLimiter:       newKeyedLimiter(nativeStartRateBurst, nativeStartRefillPerSec),
 		nativeExchangeLimiter:    newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
 		keyringBindingLimiter:    newKeyedLimiter(keyringBindingRateBurst, keyringBindingRefillPerSec),
 		deviceRescan:             newKeyedLimiter(1, 1/deviceRescanInterval.Seconds()),

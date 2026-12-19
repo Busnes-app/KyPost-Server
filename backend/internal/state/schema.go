@@ -409,7 +409,7 @@ CREATE TABLE IF NOT EXISTS replica_instances (
 	started_at  INTEGER NOT NULL
 );
 -- Pending unauthenticated native Android OIDC + keyring_pk flows (18 min TTL, root state.db).
--- Stores only SHA-256(keyring_pk); prefix columns enforce hierarchical quotas and fair eviction.
+-- Stores only SHA-256(keyring_pk); the prefix_* columns are written empty (kept for rolling deploys).
 CREATE TABLE IF NOT EXISTS sso_native_flows (
 	state           TEXT PRIMARY KEY,
 	nonce           TEXT NOT NULL,
@@ -422,9 +422,18 @@ CREATE TABLE IF NOT EXISTS sso_native_flows (
 	created_at      INTEGER NOT NULL,
 	expires_at      INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS sso_native_flows_leaf ON sso_native_flows(prefix_leaf);
-CREATE INDEX IF NOT EXISTS sso_native_flows_mid ON sso_native_flows(prefix_mid);
-CREATE INDEX IF NOT EXISTS sso_native_flows_agg ON sso_native_flows(prefix_agg);
+DROP INDEX IF EXISTS sso_native_flows_leaf;
+DROP INDEX IF EXISTS sso_native_flows_mid;
+DROP INDEX IF EXISTS sso_native_flows_agg;
+UPDATE sso_native_flows SET prefix_leaf = '', prefix_mid = '', prefix_agg = '' WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> '';
+-- An older replica still writing a prefix during a rolling deploy fails instead (its start
+-- answers an error; its eviction rolls back with the insert).
+CREATE TRIGGER IF NOT EXISTS sso_native_flows_no_prefix_insert BEFORE INSERT ON sso_native_flows
+WHEN NEW.prefix_leaf <> '' OR NEW.prefix_mid <> '' OR NEW.prefix_agg <> ''
+BEGIN SELECT RAISE(ABORT, 'sso_native_flows stores no address prefix'); END;
+CREATE TRIGGER IF NOT EXISTS sso_native_flows_no_prefix_update BEFORE UPDATE ON sso_native_flows
+WHEN NEW.prefix_leaf <> '' OR NEW.prefix_mid <> '' OR NEW.prefix_agg <> ''
+BEGIN SELECT RAISE(ABORT, 'sso_native_flows stores no address prefix'); END;
 CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
 -- 100-day revocation tombstones for revoked native SSO devices (root state.db), keeping
 -- per-user native_devices live-only while allowing verified secret checks to return device_revoked.

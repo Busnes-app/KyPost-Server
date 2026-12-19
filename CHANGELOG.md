@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Changed
+
+- **Native Android sign-in starts store nothing on the server.** `POST /api/auth/native/oidc/start` seals the flow (OIDC nonce, PKCE challenge, `SHA-256(keyring_pk)`, issued-at, an expiry of at most 18 minutes) under AES-256-GCM with a key derived from the replica-shared `PAIRING_SECRET`, bound to the callback URI, issuer and client, and returns it as the OAuth `state`, which the app already carries to the exchange. Nothing is written, so no number of networks can fill a table and block other sign-ins: the per-address flow ledger, network quotas, replica shares, table cap and reserve are gone. The start allows 300 a minute per IPv4 address or IPv6 /64 (was 20), in memory, as CPU protection only. `POST /api/auth/native/oidc/exchange` opens and checks the state (`404 flow_not_found` if it is tampered, foreign, expired or already used), and, only after KyIdentity has redeemed the code, records it spent once across replicas for the flow TTL. The exchange stays at 20 a minute and keyring binding at 10 a minute per credential. `sso_native_flows` is no longer written: rows an older replica stored are still exchanged until they expire and are deleted each minute; their address prefixes are blanked at upgrade, and the table refuses any prefix an older replica tries to write during a rolling deploy. No client change is needed.
+
 ### Added
 
 - Shared MX host profile (hosted, multi-tenant only): `docker-compose.mx-host.yml`, a standalone host-network file with no published ports and a digest-pinned hosted image, plus `docker-compose.mx-host-feedback.yml`. A hosted MX now checks Maddy against `KYPOST_MADDY_SHA256` from the release pins; self-hosted receiving keeps the built-in 0.9.5 hash and refuses the variable. `receiving gateway list <id>` prints an ID's live pins and expiry, read-only. The MX proxy gives mailbox and feedback listeners separate session budgets and logs count-only admit, refuse and release lines; `scripts/mx-proxy-metrics.py` turns one window of them into node_exporter gauges and skips malformed lines. An MX host without the feedback listener renders no feedback partition.
