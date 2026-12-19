@@ -396,6 +396,7 @@ type Server struct {
 	// provisionKick wakes the provisioning worker; inlineProvision and inlineProvisionRate bound provisioning done inside a directory event.
 	provisionKick       chan struct{}
 	inlineProvision     chan struct{}
+	inlineProvisionPG   chan struct{}
 	inlineProvisionRate *keyedLimiter
 
 	// maskedIdle is when each account was last seen without masked addresses.
@@ -556,6 +557,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		ssoStates:                issuedSSOStates{perClient: 2 * ssoStartRate},
 		provisionKick:            make(chan struct{}, 1),
 		inlineProvision:          make(chan struct{}, inlineProvisionSlots),
+		inlineProvisionPG:        make(chan struct{}, max(1, syncWebhookConcurrency()/2)),
 		inlineProvisionRate:      newKeyedLimiter(inlineProvisionBurst, 1),
 		cfg:                      cfg,
 		onConfigUpdated:          onConfigUpdated,

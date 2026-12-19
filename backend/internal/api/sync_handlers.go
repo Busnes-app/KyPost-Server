@@ -176,18 +176,27 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 	// before borrowing a pool connection or performing any write. Security events
 	// (disable, delete, mfa_reset, erased) skip syncRoutineSlots so at least one
 	// slot stays reserved for them during create/update bursts.
-	deadline := time.Now().Add(syncFenceBudget)
-	releaseSlot, ok := s.acquireSyncSlot(r.Context(), s.isSecuritySyncEvent(settings.IssuerURL, event.Type, body, u), deadline)
+	now := time.Now()
+	deadline := now.Add(syncFenceBudget)
+	// Cap slot wait at half the budget so any request that wins a slot still
+	// retains at least half of syncFenceBudget for database fence acquisition
+	// instead of entering HoldFences near expiry and discarding connections.
+	slotDeadline := now.Add(syncFenceBudget / 2)
+	releaseSlot, ok := s.acquireSyncSlot(r.Context(), s.isSecuritySyncEvent(settings.IssuerURL, event.Type, body, u), slotDeadline)
 	if !ok {
 		writeSyncBusy(w)
 		return
 	}
-	defer releaseSlot()
 	syncCtx := vol.WithLockDeadline(r.Context(), deadline)
 
 	// Admission belongs to the signed event's handoff, before another helper
-	// receives its account ID. Table mode runs this whole boundary under the
-	// shared org fence; an erased member enters the exclusive purge separately.
+	// receives its account ID. Table mode runs this boundary under the shared
+	// org fence; an erased member enters the exclusive purge separately.
+	// Release the sync slot and org fence immediately once the directory write
+	// commits so post-commit inline provisioning cannot hold sync slots or
+	// exhaust fence sessions during a burst.
+	var syncStatus string
+	var syncApplied bool
 	apply := func(ctx context.Context) {
 		if erased {
 			var identity struct {
@@ -224,41 +233,8 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		status, applied := s.applyVerifiedSync(w, r.WithContext(fctx), settings, event, u, body, revision)
+		syncStatus, syncApplied = s.applyVerifiedSync(w, r.WithContext(fctx), settings, event, u, body, revision)
 		releaseDir()
-		if !applied {
-			return
-		}
-		if s.nativeMail {
-			// The pre-write lock deadline has served its purpose once the directory
-			// write commits; clear it so post-commit provisioning keeps the held org
-			// fence and request cancellation without tripping an already-spent budget.
-			postWriteCtx := vol.WithoutLockDeadline(ctx)
-			reconcile := s.reconcileNativeSubject
-			if s.multiTenant() && users.TableMode(s.configDir) {
-				reconcile = s.reconcileNativeSubjectHeld
-			}
-			// Multi-tenant: a replay has nothing new to provision (the worker finishes any earlier
-			// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
-			var err error
-			switch {
-			case !s.multiTenant():
-				err = reconcile(postWriteCtx, settings.IssuerURL, u.ID)
-			case status == sso.DirectoryAlreadyApplied:
-				s.kickProvisioning()
-				err = errProvisioningDeferred
-			default:
-				err = s.provisionInline(postWriteCtx, reconcile, settings.IssuerURL, u.ID)
-			}
-			if err != nil {
-				if !errors.Is(err, errProvisioningDeferred) {
-					s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", err.Error())
-				}
-				writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version, "mailboxStatus": "pending"})
-				return
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version})
 	}
 
 	if s.multiTenant() && users.TableMode(s.configDir) && !erased {
@@ -266,6 +242,7 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			Org string `json:"org_id"`
 		}
 		if json.Unmarshal(body, &identity) != nil || !config.ValidOrgID(identity.Org) {
+			releaseSlot()
 			http.Error(w, "invalid directory event: org_id is required", http.StatusBadRequest)
 			return
 		}
@@ -279,12 +256,41 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			apply(ctx)
 			return nil
 		})
+		releaseSlot()
 		if err != nil {
 			writeSyncBusy(w)
+			return
 		}
+	} else {
+		apply(syncCtx)
+		releaseSlot()
+	}
+
+	if !syncApplied {
 		return
 	}
-	apply(syncCtx)
+	if s.nativeMail {
+		// Multi-tenant: a replay has nothing new to provision (the worker finishes any earlier
+		// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
+		var err error
+		switch {
+		case !s.multiTenant():
+			err = s.reconcileNativeSubject(r.Context(), settings.IssuerURL, u.ID)
+		case syncStatus == sso.DirectoryAlreadyApplied:
+			s.kickProvisioning()
+			err = errProvisioningDeferred
+		default:
+			err = s.provisionInline(r.Context(), s.reconcileNativeSubject, settings.IssuerURL, u.ID)
+		}
+		if err != nil {
+			if !errors.Is(err, errProvisioningDeferred) {
+				s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", err.Error())
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": syncStatus, "eventId": event.ID, "version": u.Meta.Version, "mailboxStatus": "pending"})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": syncStatus, "eventId": event.ID, "version": u.Meta.Version})
 }
 
 // applyVerifiedSync receives only a verified, org-admitted directory event whose
