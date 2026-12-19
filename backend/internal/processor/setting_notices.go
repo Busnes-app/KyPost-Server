@@ -22,6 +22,9 @@ const settingNoticeLife = 7 * 24 * time.Hour
 // removed only after logging a structured error so no notice is dropped
 // silently.
 func (p *Poller) deliverSettingNotices(ctx context.Context, uc userCtx) {
+	if uc.noPendingNotices {
+		return
+	}
 	path := p.userSettingsPath(uc.id)
 	st, err := config.LoadUserSettings(path)
 	if err != nil || len(st.PendingNotices) == 0 {
