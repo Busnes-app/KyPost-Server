@@ -103,7 +103,7 @@ var fileClass = map[string]string{
 	"users.json": org, "admin.env": absent, "first-run-password.txt": absent,
 	// Install settings; config.yaml is also the per-user settings file (D), see perUser.
 	"config.yaml": platform, "mail-defaults.json": platform, "sso.json": platform,
-	"sso-lifecycle.json": platform, "native-provisioning.json": platform,
+	"sso-lifecycle.json": platform, "native-provisioning.json": platform, ".sso-authority-commit.json": platform,
 	"native-domains.json": platform, "native-relay.json": platform, "wkd-domains.json": platform, "kycalendar-e2ee.json": platform,
 	"receiving.conf": platform, "quota-": derived,
 	// Single mode only: multi mode keeps them in tenancy.db (receiving tier R7).

@@ -1,7 +1,10 @@
 package sso
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -98,13 +101,15 @@ func (s *LifecycleStore) update(fn func(authorityWriter) error) error {
 // ledger is never older than the lifecycle it is checked against.
 type jsonAuthority struct{ path string }
 
-const jsonAuthorityCommitFile = ".sso-authority-commit.json"
+// JSONAuthorityCommitFile is the per-volume commit marker used by jsonAuthority
+// to make paired native-provisioning.json and sso-lifecycle.json writes crash-atomic.
+const JSONAuthorityCommitFile = ".sso-authority-commit.json"
 
 type jsonAuthorityCommit struct {
-	LedgerPath string          `json:"ledgerPath,omitempty"`
-	Ledger     json.RawMessage `json:"ledger,omitempty"`
-	LifePath   string          `json:"lifePath,omitempty"`
-	Life       json.RawMessage `json:"life,omitempty"`
+	PrevLedgerSHA256 string `json:"prevLedgerSha256,omitempty"`
+	PrevLifeSHA256   string `json:"prevLifeSha256,omitempty"`
+	Ledger           []byte `json:"ledger,omitempty"`
+	Life             []byte `json:"life,omitempty"`
 }
 
 // jsonAuthorityAfterLedgerWriteHook is a test seam called in jsonAuthority.Update
@@ -112,11 +117,44 @@ type jsonAuthorityCommit struct {
 // persisted, to verify crash/error recovery via the commit marker.
 var jsonAuthorityAfterLedgerWriteHook func() error
 
+func fileSHA256Hex(path string) (string, bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), true, nil
+}
+
+func bytesSHA256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func isJSONObject(b []byte) bool {
+	trimmed := bytes.TrimSpace(b)
+	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed)
+}
+
+func removeJSONAuthorityCommit(commitPath string) error {
+	if err := os.Remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return fsutil.SyncDir(filepath.Dir(commitPath))
+}
+
 // recoverJSONAuthorityCommit finishes any interrupted two-file JSON authority
-// commit recorded in .sso-authority-commit.json before any reader or retry
-// inspects either file.
+// commit recorded in .sso-authority-commit.json before any reader, retry,
+// migration, or restore inspects either file. Paths are always resolved relative
+// to lifePath's directory so restored volumes recover in place. Stale markers
+// (beside v3 authority, older than on-disk authority files, or unreadable) are
+// removed without rolling back newer state or wedging restore.
 func recoverJSONAuthorityCommit(lifePath string) error {
-	commitPath := filepath.Join(filepath.Dir(lifePath), jsonAuthorityCommitFile)
+	dir := filepath.Dir(lifePath)
+	commitPath := filepath.Join(dir, JSONAuthorityCommitFile)
 	raw, err := os.ReadFile(commitPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -124,24 +162,57 @@ func recoverJSONAuthorityCommit(lifePath string) error {
 	if err != nil {
 		return err
 	}
+	// v3 authority owns the directory; never let a leftover v2 commit marker
+	// overwrite v3 stubs.
+	if _, err := os.Lstat(filepath.Join(dir, NativeAuthorityFile)); err == nil {
+		return removeJSONAuthorityCommit(commitPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	ledgerPath := filepath.Join(dir, nativeProvisioningFile)
+	if ok, _ := jsonStub(lifePath, lifecycleStubV3); ok {
+		return removeJSONAuthorityCommit(commitPath)
+	}
+	if ok, _ := jsonStub(ledgerPath, ledgerStubV3); ok {
+		return removeJSONAuthorityCommit(commitPath)
+	}
 	var rec jsonAuthorityCommit
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := json.Unmarshal(raw, &rec); err != nil || !isJSONObject(rec.Ledger) || !isJSONObject(rec.Life) {
+		return removeJSONAuthorityCommit(commitPath)
+	}
+	diskLedgerHash, ledgerExists, err := fileSHA256Hex(ledgerPath)
+	if err != nil {
 		return err
 	}
-	if rec.LedgerPath != "" && len(rec.Ledger) > 0 {
-		if err := fsutil.AtomicWriteFile(rec.LedgerPath, rec.Ledger, 0o600); err != nil {
-			return err
-		}
-	}
-	if rec.LifePath != "" && len(rec.Life) > 0 {
-		if err := fsutil.AtomicWriteFile(rec.LifePath, rec.Life, 0o600); err != nil {
-			return err
-		}
-	}
-	if err := os.Remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	diskLifeHash, lifeExists, err := fileSHA256Hex(lifePath)
+	if err != nil {
 		return err
 	}
-	return fsutil.SyncDir(filepath.Dir(commitPath))
+	postLedgerHash := bytesSHA256Hex(rec.Ledger)
+	postLifeHash := bytesSHA256Hex(rec.Life)
+	matchesPreOrPost := func(diskHash string, diskExists bool, prevHash, postHash string) bool {
+		if diskExists && diskHash == postHash {
+			return true
+		}
+		if prevHash == "" {
+			return !diskExists
+		}
+		return diskExists && diskHash == prevHash
+	}
+	if matchesPreOrPost(diskLedgerHash, ledgerExists, rec.PrevLedgerSHA256, postLedgerHash) &&
+		matchesPreOrPost(diskLifeHash, lifeExists, rec.PrevLifeSHA256, postLifeHash) {
+		if !ledgerExists || diskLedgerHash != postLedgerHash {
+			if err := fsutil.AtomicWriteFile(ledgerPath, rec.Ledger, 0o600); err != nil {
+				return err
+			}
+		}
+		if !lifeExists || diskLifeHash != postLifeHash {
+			if err := fsutil.AtomicWriteFile(lifePath, rec.Life, 0o600); err != nil {
+				return err
+			}
+		}
+	}
+	return removeJSONAuthorityCommit(commitPath)
 }
 
 type jsonAuthorityTx struct {
@@ -212,12 +283,20 @@ func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) erro
 				return err
 			}
 		}
-		commitPath := filepath.Join(filepath.Dir(a.path), jsonAuthorityCommitFile)
+		prevLedgerHash, _, err := fileSHA256Hex(ledgerPath)
+		if err != nil {
+			return err
+		}
+		prevLifeHash, _, err := fileSHA256Hex(a.path)
+		if err != nil {
+			return err
+		}
+		commitPath := filepath.Join(filepath.Dir(a.path), JSONAuthorityCommitFile)
 		rec := jsonAuthorityCommit{
-			LedgerPath: ledgerPath,
-			Ledger:     ledgerBytes,
-			LifePath:   a.path,
-			Life:       lifeBytes,
+			PrevLedgerSHA256: prevLedgerHash,
+			PrevLifeSHA256:   prevLifeHash,
+			Ledger:           ledgerBytes,
+			Life:             lifeBytes,
 		}
 		if err := fsutil.PersistJSONFile(commitPath, rec); err != nil {
 			return err
@@ -233,10 +312,7 @@ func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) erro
 		if err := fsutil.AtomicWriteFile(a.path, lifeBytes, 0o600); err != nil {
 			return err
 		}
-		if err := os.Remove(commitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return fsutil.SyncDir(filepath.Dir(commitPath))
+		return removeJSONAuthorityCommit(commitPath)
 	}
 	if t.ledger != nil {
 		if err := fsutil.PersistJSONFile(ledgerPath, *t.ledger); err != nil {

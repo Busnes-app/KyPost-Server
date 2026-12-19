@@ -603,6 +603,9 @@ func (s *LifecycleStore) historicalAuthority() (lifecycleFile, nativeAssignments
 			return lifecycleFile{}, nativeAssignments{}, 0, ErrNativeMigration
 		}
 	}
+	if err := recoverJSONAuthorityCommit(s.path); err != nil {
+		return lifecycleFile{}, nativeAssignments{}, 0, err
+	}
 	var life lifecycleFile
 	var l *nativeLedger
 	if wal, walErr := os.Lstat(path + "-wal"); walErr == nil && wal.Size() > 0 {

@@ -5,6 +5,10 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -100,4 +104,111 @@ func TestNativeBackupAcceptsV3Snapshot(t *testing.T) {
 	if _, err := s.Collect(); err == nil {
 		t.Fatal("v2 ledger beside native-authority.db collected")
 	}
+}
+
+// TestNativeBackupAndRestoreRecoverJSONAuthorityCommitMarker verifies that a
+// sealed volume carrying a stale or pending .sso-authority-commit.json marker
+// validates during backup, passes drill checks, and recovers cleanly during
+// offline restore quarantine without wedging or overwriting v3 stubs.
+func TestNativeBackupAndRestoreRecoverJSONAuthorityCommitMarker(t *testing.T) {
+	t.Run("v3-stale-marker", func(t *testing.T) {
+		s, _ := nativeService(t)
+		commitPath := filepath.Join(s.dirs.Config, sso.JSONAuthorityCommitFile)
+		if err := os.WriteFile(commitPath, []byte(`{"ledger":"eyJ2ZXJzaW9uIjoyfQ==","life":"e30="}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		key := pinTestKey(t, s)
+		res, err := s.Run(context.Background())
+		if err != nil {
+			t.Fatalf("backup with stale commit marker failed: %v", err)
+		}
+		raw, err := os.ReadFile(res.LocalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(t.TempDir(), "restored-v3")
+		manifest, _, err := capsule.Open(raw, key, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range drillChecks(dir, manifest) {
+			if !check.Passed {
+				t.Errorf("drill check %s failed", check.Name)
+			}
+		}
+		if native, err := QuarantineNativeRestore(dir); err != nil || !native {
+			t.Fatalf("restore with stale commit marker failed: native=%v err=%v", native, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "config", sso.JSONAuthorityCommitFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale commit marker survived restore: %v", err)
+		}
+	})
+
+	t.Run("v1-pending-and-stale-markers", func(t *testing.T) {
+		s, _ := nativeService(t)
+		if err := sso.WriteNativeV1ForTest(s.dirs.Config, filepath.Join(s.dirs.Secret, "native-relay.key")); err != nil {
+			t.Fatal(err)
+		}
+		ledgerPath := ssotest.LedgerPath(s.dirs.Config)
+		lifePath := ssotest.LifecyclePath(s.dirs.Config)
+		goodLedger, err := os.ReadFile(ledgerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		goodLife, err := os.ReadFile(lifePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate an interrupted commit where native-provisioning.json already
+		// holds the committed ledger while sso-lifecycle.json still holds an
+		// older pre-commit lifecycle, and .sso-authority-commit.json carries
+		// both committed payloads.
+		staleLife := []byte(`{"nativeProvisioningInitialized":false,"logouts":{},"directory":{},"events":{},"signOns":{}}`)
+		if err := os.WriteFile(lifePath, staleLife, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		staleLifeSum := sha256.Sum256(staleLife)
+		marker, err := json.Marshal(struct {
+			PrevLedgerSHA256 string `json:"prevLedgerSha256"`
+			PrevLifeSHA256   string `json:"prevLifeSha256"`
+			Ledger           []byte `json:"ledger"`
+			Life             []byte `json:"life"`
+		}{
+			PrevLedgerSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
+			PrevLifeSHA256:   hex.EncodeToString(staleLifeSum[:]),
+			Ledger:           goodLedger,
+			Life:             goodLife,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.dirs.Config, sso.JSONAuthorityCommitFile), marker, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		key := pinTestKey(t, s)
+		res, err := s.Run(context.Background())
+		if err != nil {
+			t.Fatalf("backup with pending commit marker failed: %v", err)
+		}
+		raw, err := os.ReadFile(res.LocalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(t.TempDir(), "restored-v1")
+		manifest, _, err := capsule.Open(raw, key, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range drillChecks(dir, manifest) {
+			if !check.Passed {
+				t.Errorf("drill check %s failed", check.Name)
+			}
+		}
+		if native, err := QuarantineNativeRestore(dir); err != nil || !native {
+			t.Fatalf("restore with pending commit marker failed: native=%v err=%v", native, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "config", sso.JSONAuthorityCommitFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pending commit marker survived restore: %v", err)
+		}
+	})
 }
