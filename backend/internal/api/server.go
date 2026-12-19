@@ -257,6 +257,7 @@ type Server struct {
 	loginParamsLimiter    *keyedLimiter
 	nativeStartLimiter    *keyedLimiter
 	nativeFlows           nativeFlowLedger
+	nativeReplicas        atomic.Int32 // live api replicas, refreshed by StartNativeFlowSweeper
 	nativeExchangeLimiter *keyedLimiter
 	keyringBindingLimiter *keyedLimiter
 	androidAssetLinks     string

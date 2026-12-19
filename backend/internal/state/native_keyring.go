@@ -55,6 +55,17 @@ func maxNativeFlows() int {
 	return DefaultMaxNativeFlows
 }
 
+// NativeFlowQuotas derive from the table cap. One IPv4 /24 or IPv6 /48 holds at most
+// aggregate in-flight flows across every replica. The last fifth of the table is a reserve
+// that only a light aggregate (one holding fewer than light flows) may enter, so callers
+// outside saturated aggregates can still start while a flood holds the rest.
+func NativeFlowQuotas() (aggregate, light int) {
+	n := maxNativeFlows()
+	return max(n/10, 1), max(n/100, 1)
+}
+
+func nativeFlowReserve(n int) int { return n / 5 }
+
 // NativeFlow is one pending Android OIDC + keyring_pk authorization. Only SHA-256(keyring_pk) is
 // kept, and nothing about the client's address: the API counts in-flight flows per address in
 // memory (nativeFlowLedger).
@@ -64,9 +75,10 @@ type NativeFlow struct {
 }
 
 // CreateNativeFlow stores flow in root state.db, refusing with ErrNativeFlowsFull at the global
-// cap. The prefix_* columns stay (older replicas read them during a rolling deploy) and are
-// written empty.
-func (s *Store) CreateNativeFlow(ctx context.Context, f NativeFlow, now time.Time) error {
+// cap, or in the reserve unless the caller's aggregate is light (NativeFlowQuotas). It never
+// evicts a stored flow. The prefix_* columns stay for older replicas to read during a rolling
+// deploy; the schema refuses any write that is not empty there.
+func (s *Store) CreateNativeFlow(ctx context.Context, f NativeFlow, now time.Time, light bool) error {
 	return s.txContext(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM sso_native_flows WHERE expires_at <= ?`, now.UTC().Unix()); err != nil {
 			return err
@@ -75,7 +87,7 @@ func (s *Store) CreateNativeFlow(ctx context.Context, f NativeFlow, now time.Tim
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sso_native_flows`).Scan(&total); err != nil {
 			return err
 		}
-		if total >= maxNativeFlows() {
+		if n := maxNativeFlows(); total >= n || (!light && total >= n-nativeFlowReserve(n)) {
 			return ErrNativeFlowsFull
 		}
 		_, err := tx.ExecContext(ctx,
@@ -84,6 +96,13 @@ func (s *Store) CreateNativeFlow(ctx context.Context, f NativeFlow, now time.Tim
 			f.State, f.Nonce, f.CodeChallenge, f.KeyringPKHash, f.RedirectURI, f.CreatedAt, f.ExpiresAt)
 		return err
 	})
+}
+
+// PruneExpiredNativeFlows deletes expired flows, so nothing about a lapsed sign-in waits for
+// the next start to be removed.
+func (s *Store) PruneExpiredNativeFlows(ctx context.Context, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sso_native_flows WHERE expires_at <= ?`, now.UTC().Unix())
+	return err
 }
 
 // ConsumeNativeFlow atomically deletes and returns the live flow for state.

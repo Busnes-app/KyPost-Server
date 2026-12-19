@@ -537,39 +537,173 @@ func TestNativeFlowsKeepNoAddress(t *testing.T) {
 	}
 }
 
-// TestNativeFlowLedgerRefusesInsteadOfEvicting: the in-memory ledger caps each address and
-// the whole ledger, keeps every entry it admitted, and frees slots on release and expiry.
+// TestNativeFlowLedgerRefusesInsteadOfEvicting: the in-memory ledger caps each address, each
+// aggregate and the whole ledger, keeps every entry it admitted, reports whether the aggregate
+// was light, and frees slots on release, expiry and the sweep.
 func TestNativeFlowLedgerRefusesInsteadOfEvicting(t *testing.T) {
 	var l nativeFlowLedger
 	now := time.Unix(1_700_000_000, 0)
+	reserve := func(flow, client, agg string, at time.Time) (bool, error) {
+		return l.reserve(flow, client, agg, at, nativeFlowLedgerCap, 1)
+	}
 	for i := range nativeFlowsPerClient {
-		if err := l.reserve(fmt.Sprintf("office-%d", i), "iph_office", now); err != nil {
+		light, err := reserve(fmt.Sprintf("office-%d", i), "iph_office", "agg_office", now)
+		if err != nil {
 			t.Fatalf("office %d: %v", i, err)
 		}
+		if light != (i == 0) {
+			t.Fatalf("office %d: light = %v", i, light)
+		}
 	}
-	if err := l.reserve("office-over", "iph_office", now); !errors.Is(err, errNativeAddressBusy) {
+	if _, err := reserve("office-over", "iph_office", "agg_office", now); !errors.Is(err, errNativeAddressBusy) {
 		t.Fatalf("past the per-address cap: %v", err)
 	}
 	l.release("office-0")
-	if err := l.reserve("office-again", "iph_office", now); err != nil {
+	if _, err := reserve("office-again", "iph_office", "agg_office", now); err != nil {
 		t.Fatalf("after release: %v", err)
 	}
 	for i := nativeFlowsPerClient; i < nativeFlowLedgerCap; i++ {
-		if err := l.reserve(fmt.Sprintf("flood-%d", i), fmt.Sprintf("iph_%d", i), now); err != nil {
+		if _, err := reserve(fmt.Sprintf("flood-%d", i), fmt.Sprintf("iph_%d", i), fmt.Sprintf("agg_%d", i), now); err != nil {
 			t.Fatalf("flood %d: %v", i, err)
 		}
 	}
-	if err := l.reserve("late", "iph_late", now); !errors.Is(err, errNativePendingFull) {
+	if _, err := reserve("late", "iph_late", "agg_late", now); !errors.Is(err, errNativePendingFull) {
 		t.Fatalf("full ledger: %v", err)
 	}
-	if _, ok := l.at["office-1"]; !ok || l.counts["iph_office"] != nativeFlowsPerClient {
+	if _, ok := l.at["office-1"]; !ok || l.counts["iph_office"] != nativeFlowsPerClient || l.aggs["agg_office"] != nativeFlowsPerClient {
 		t.Fatal("a full ledger evicted an in-flight flow")
 	}
-	if err := l.reserve("late", "iph_late", now.Add(state.NativeFlowTTL)); err != nil {
+	if _, err := reserve("late", "iph_late", "agg_late", now.Add(state.NativeFlowTTL)); err != nil {
 		t.Fatalf("after the TTL: %v", err)
 	}
 	if len(l.at) != 1 {
 		t.Fatalf("expired entries left: %d", len(l.at)-1)
+	}
+	l.sweep(now.Add(2 * state.NativeFlowTTL))
+	if len(l.at) != 0 || len(l.counts) != 0 || len(l.aggs) != 0 {
+		t.Fatalf("the sweep left %d entries, %d addresses, %d aggregates", len(l.at), len(l.counts), len(l.aggs))
+	}
+
+	// The aggregate cap binds across addresses.
+	for i := range 3 {
+		if _, err := l.reserve(fmt.Sprintf("net-%d", i), fmt.Sprintf("iph_net_%d", i), "agg_net", now, 3, 1); err != nil {
+			t.Fatalf("aggregate flow %d: %v", i, err)
+		}
+	}
+	if _, err := l.reserve("net-over", "iph_net_over", "agg_net", now, 3, 1); !errors.Is(err, errNativeAggregateBusy) {
+		t.Fatalf("past the aggregate cap: %v", err)
+	}
+}
+
+// Each replica holds its share of a fleet-wide quota, so the shares of every live replica sum
+// to about the quota.
+func TestNativeShareDividesAcrossReplicas(t *testing.T) {
+	var s Server
+	for _, tc := range []struct{ replicas, quota, share int }{{0, 1000, 1000}, {1, 1000, 1000}, {3, 1000, 334}, {4, 1000, 250}, {4, 1, 1}} {
+		s.nativeReplicas.Store(int32(tc.replicas))
+		if got := s.nativeShare(tc.quota); got != tc.share {
+			t.Fatalf("%d replicas, quota %d: share %d, want %d", tc.replicas, tc.quota, got, tc.share)
+		}
+	}
+}
+
+// TestNativeAggregateFillLeavesRoom: one IPv4 /24 or IPv6 /48 fills at most its quota, so an
+// unrelated address still starts; once the table reaches its reserve only light aggregates
+// start; nothing is evicted, and a flow started first still exchanges.
+func TestNativeAggregateFillLeavesRoom(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	srv.nativeStartLimiter = nil
+	globalDB := openTestStateDB(t, filepath.Join(srv.stateDir, "state.db"))
+	t.Cleanup(func() { state.NativeFlowMaxRowsForTest.Store(0) })
+	state.NativeFlowMaxRowsForTest.Store(100) // aggregate quota 10, light below 1, reserve 20
+	aggQuota, _ := state.NativeFlowQuotas()
+	pk := testKeyringPK(t)
+	verifier, challenge, err := sso.GeneratePKCE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"keyring_pk": pk, "code_challenge": challenge, "code_challenge_method": "S256"}
+	start := func(ip string) *httptest.ResponseRecorder {
+		return nativePostJSON(srv, "/api/auth/native/oidc/start", ip, body)
+	}
+	rows := func() int {
+		t.Helper()
+		var n int
+		if err := globalDB.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	first := start("198.51.100.1:1")
+	if first.Code != http.StatusOK {
+		t.Fatalf("first start: %d %s", first.Code, first.Body)
+	}
+	var started nativeStartResult
+	if err := json.Unmarshal(first.Body.Bytes(), &started); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		member    func(i int) string
+		unrelated string
+	}{
+		{"ipv4 /24", func(i int) string { return fmt.Sprintf("198.51.100.%d:1", i+1) }, "203.0.113.5:1"},
+		{"ipv6 /48", func(i int) string { return fmt.Sprintf("[2001:db8:7:%x::1]:1", i+1) }, "[2001:db8:8::1]:1"},
+	} {
+		from := 0
+		if tc.name == "ipv4 /24" {
+			from = 1 // the first flow is already in this /24
+		}
+		for i := from; i < aggQuota; i++ {
+			if r := start(tc.member(i)); r.Code != http.StatusOK {
+				t.Fatalf("%s member %d: %d %s", tc.name, i, r.Code, r.Body)
+			}
+		}
+		if r := start(tc.member(aggQuota)); r.Code != http.StatusTooManyRequests || r.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s past its quota: %d %v %s", tc.name, r.Code, r.Header(), r.Body)
+		}
+		if r := start(tc.unrelated); r.Code != http.StatusOK {
+			t.Fatalf("%s: an unrelated address was refused: %d %s", tc.name, r.Code, r.Body)
+		}
+	}
+
+	// A heavy aggregate under its quota, then fresh aggregates up to the reserve.
+	for i := range 5 {
+		if r := start(fmt.Sprintf("198.19.0.%d:1", i+1)); r.Code != http.StatusOK {
+			t.Fatalf("heavy aggregate %d: %d %s", i, r.Code, r.Body)
+		}
+	}
+	for i := 0; rows() < 80; i++ {
+		if r := start(fmt.Sprintf("198.18.%d.%d:1", i/aggQuota, i%aggQuota+1)); r.Code != http.StatusOK {
+			t.Fatalf("filling to the reserve, start %d: %d %s", i, r.Code, r.Body)
+		}
+	}
+	if r := start("198.19.0.6:1"); r.Code != http.StatusServiceUnavailable || nativeErrorCode(r) != "too_many_pending" {
+		t.Fatalf("a heavy aggregate in the reserve: %d %s, want 503 too_many_pending", r.Code, r.Body)
+	}
+	if r := start("192.0.2.7:1"); r.Code != http.StatusOK {
+		t.Fatalf("a light aggregate in the reserve: %d %s", r.Code, r.Body)
+	}
+	if n := rows(); n != 81 {
+		t.Fatalf("rows = %d, want 81: nothing evicted, one light start in the reserve", n)
+	}
+
+	idp.SetClaims(hostedClaims(true))
+	code, st := idp.Authorize(t, started.AuthorizeURL)
+	if r := nativePostJSON(srv, "/api/auth/native/oidc/exchange", "198.51.100.1:1", map[string]any{
+		"code": code, "state": st, "code_verifier": verifier, "keyring_pk": pk,
+	}); r.Code != http.StatusOK {
+		t.Fatalf("the first flow did not exchange: %d %s", r.Code, r.Body)
+	}
+	probe := httptest.NewRequest(http.MethodPost, "/", nil)
+	probe.RemoteAddr = "198.51.100.1:1"
+	srv.nativeFlows.mu.Lock()
+	held := srv.nativeFlows.aggs[srv.nativeAggregate(probe)]
+	srv.nativeFlows.mu.Unlock()
+	if held != aggQuota-1 {
+		t.Fatalf("the /24 holds %d flows after the exchange, want %d", held, aggQuota-1)
 	}
 }
 

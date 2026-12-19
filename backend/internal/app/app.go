@@ -643,6 +643,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 		srv.StartPoWSweeper,
 		srv.StartUserStoreSweeper,
 		srv.StartConfigFollower,
+		srv.StartNativeFlowSweeper,
 	}...)
 	elected := elect(ctx, d, worker.RoleAPISweepers, func(owned context.Context) {
 		wait := runSweepers(owned, d.logger, sweeperDrain, []func(context.Context){
@@ -651,6 +652,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartContactPhotoSweeper,
 			srv.StartContactsTombstoneSweeper,
 			srv.StartRevokedNativeDeviceSweeper,
+			srv.StartNativeFlowRowSweeper,
 			srv.StartEnvelopeSweeper,
 			srv.StartBodySweeper,
 			srv.StartVersionMonitor,

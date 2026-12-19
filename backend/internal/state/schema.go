@@ -426,6 +426,14 @@ DROP INDEX IF EXISTS sso_native_flows_leaf;
 DROP INDEX IF EXISTS sso_native_flows_mid;
 DROP INDEX IF EXISTS sso_native_flows_agg;
 UPDATE sso_native_flows SET prefix_leaf = '', prefix_mid = '', prefix_agg = '' WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> '';
+-- An older replica still writing a prefix during a rolling deploy fails instead (its start
+-- answers an error; its eviction rolls back with the insert).
+CREATE TRIGGER IF NOT EXISTS sso_native_flows_no_prefix_insert BEFORE INSERT ON sso_native_flows
+WHEN NEW.prefix_leaf <> '' OR NEW.prefix_mid <> '' OR NEW.prefix_agg <> ''
+BEGIN SELECT RAISE(ABORT, 'sso_native_flows stores no address prefix'); END;
+CREATE TRIGGER IF NOT EXISTS sso_native_flows_no_prefix_update BEFORE UPDATE ON sso_native_flows
+WHEN NEW.prefix_leaf <> '' OR NEW.prefix_mid <> '' OR NEW.prefix_agg <> ''
+BEGIN SELECT RAISE(ABORT, 'sso_native_flows stores no address prefix'); END;
 CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
 -- 100-day revocation tombstones for revoked native SSO devices (root state.db), keeping
 -- per-user native_devices live-only while allowing verified secret checks to return device_revoked.

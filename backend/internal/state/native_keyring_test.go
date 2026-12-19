@@ -5,12 +5,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // The flow table refuses at its cap instead of evicting, frees expired rows, consumes a flow
-// once, and stores nothing about the client's address (legacy prefixes are blanked at open).
+// once, and stores nothing about the client's address.
 func TestNativeFlowCreateConsumeAndCap(t *testing.T) {
 	dir := t.TempDir()
 	st, err := New(dir)
@@ -36,11 +40,11 @@ func TestNativeFlowCreateConsumeAndCap(t *testing.T) {
 		}
 	}
 	for i := range 25 {
-		if err := st.CreateNativeFlow(ctx, mkFlow(fmt.Sprintf("f-%02d", i), base), base); err != nil {
+		if err := st.CreateNativeFlow(ctx, mkFlow(fmt.Sprintf("f-%02d", i), base), base, true); err != nil {
 			t.Fatalf("seed %d: %v", i, err)
 		}
 	}
-	if err := st.CreateNativeFlow(ctx, mkFlow("over", base), base); !errors.Is(err, ErrNativeFlowsFull) {
+	if err := st.CreateNativeFlow(ctx, mkFlow("over", base), base, true); !errors.Is(err, ErrNativeFlowsFull) {
 		t.Fatalf("at cap: %v, want ErrNativeFlowsFull", err)
 	}
 	var n int
@@ -56,7 +60,7 @@ func TestNativeFlowCreateConsumeAndCap(t *testing.T) {
 	}
 	// Once the TTL passes, the expired rows go and new flows fit again.
 	later := base.Add(NativeFlowTTL)
-	if err := st.CreateNativeFlow(ctx, mkFlow("after-expiry", later), later); err != nil {
+	if err := st.CreateNativeFlow(ctx, mkFlow("after-expiry", later), later, true); err != nil {
 		t.Fatalf("after expiry: %v", err)
 	}
 	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&n); err != nil || n != 1 {
@@ -67,19 +71,151 @@ func TestNativeFlowCreateConsumeAndCap(t *testing.T) {
 		t.Fatalf("%d rows hold an address prefix (%v)", stored, err)
 	}
 
-	// A row an older version wrote with its prefixes is blanked when the store next opens.
-	if _, err := st.db.Exec(`INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at)
-		VALUES('legacy','n','c','h','r','v4:198.51.100.7/32','v4:198.51.100.0/24','v4:198.51.100.0/24',1,9999999999)`); err != nil {
+}
+
+// A row an older version wrote with its prefixes is blanked at upgrade, and once upgraded the
+// table refuses any write that would put a prefix back (an older replica still running in a
+// rolling deploy): its insert fails, as does an update, and nothing about the address persists.
+func TestNativeFlowsRefuseLegacyPrefixes(t *testing.T) {
+	dir := t.TempDir()
+	const legacy = `INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at)
+		VALUES('legacy','n','c','h','r','v4:198.51.100.7/32','v4:198.51.100.0/24','v4:198.51.100.0/24',1,9999999999)`
+	if dbbackend.Postgres() {
+		old := pgSchema
+		for _, line := range []string{
+			"ALTER TABLE sso_native_flows DROP CONSTRAINT IF EXISTS sso_native_flows_no_prefix;\n",
+			"ALTER TABLE sso_native_flows ADD CONSTRAINT sso_native_flows_no_prefix CHECK (prefix_leaf = '' AND prefix_mid = '' AND prefix_agg = '') NOT VALID;\n",
+			"UPDATE sso_native_flows SET prefix_leaf = '', prefix_mid = '', prefix_agg = '' WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> '';\n",
+		} {
+			if !strings.Contains(old, line) {
+				t.Fatalf("pgSchema no longer holds %q", line)
+			}
+			old = strings.Replace(old, line, "", 1)
+		}
+		db, err := dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: Kind, DDL: old, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(legacy); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		st, err := New(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.Exec(`DROP TRIGGER sso_native_flows_no_prefix_insert; DROP TRIGGER sso_native_flows_no_prefix_update`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.Exec(legacy); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := New(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Close(); err != nil {
+	defer func() { _ = st.Close() }()
+	prefixed := func() int {
+		t.Helper()
+		var n int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> ''`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := prefixed(); n != 0 {
+		t.Fatalf("upgrade left %d legacy prefixes", n)
+	}
+	if _, err := st.db.Exec(strings.Replace(legacy, "'legacy'", "'old-writer'", 1)); err == nil {
+		t.Fatal("an old-style insert with prefixes was accepted")
+	}
+	if _, err := st.db.Exec(`UPDATE sso_native_flows SET prefix_leaf = 'v4:198.51.100.7/32' WHERE state = 'legacy'`); err == nil {
+		t.Fatal("an update writing a prefix was accepted")
+	}
+	var rows int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rows = %d (%v), want only the blanked legacy row", rows, err)
+	}
+	if n := prefixed(); n != 0 {
+		t.Fatalf("%d rows hold a prefix after old-style writes", n)
+	}
+}
+
+// Expired flows are deleted by the sweep without another start.
+func TestPruneExpiredNativeFlows(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if st, err = New(dir); err != nil {
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+	base := time.Unix(1_700_000_000, 0).UTC()
+	for i, at := range []time.Time{base, base.Add(time.Minute)} {
+		f := NativeFlow{State: fmt.Sprintf("s-%d", i), Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h", RedirectURI: "r", CreatedAt: at.Unix(), ExpiresAt: at.Add(NativeFlowTTL).Unix()}
+		if err := st.CreateNativeFlow(ctx, f, at, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PruneExpiredNativeFlows(ctx, base.Add(NativeFlowTTL)); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> ''`).Scan(&stored); err != nil || stored != 0 {
-		t.Fatalf("reopen left %d legacy prefixes (%v)", stored, err)
+	var left []string
+	rows, err := st.db.Query(`SELECT state FROM sso_native_flows`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, s)
+	}
+	if err := rows.Close(); err != nil || len(left) != 1 || left[0] != "s-1" {
+		t.Fatalf("after the sweep: %v (%v), want only the unexpired s-1", left, err)
+	}
+}
+
+// The last fifth of the table is held for light aggregates: a heavy caller is refused there,
+// a light one still fits, and nothing is evicted either way.
+func TestNativeFlowReserve(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	t.Cleanup(func() { NativeFlowMaxRowsForTest.Store(0) })
+	NativeFlowMaxRowsForTest.Store(10)
+	ctx := context.Background()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	create := func(id string, light bool) error {
+		return st.CreateNativeFlow(ctx, NativeFlow{State: id, Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h", RedirectURI: "r", CreatedAt: now.Unix(), ExpiresAt: now.Add(NativeFlowTTL).Unix()}, now, light)
+	}
+	for i := range 8 {
+		if err := create(fmt.Sprintf("heavy-%d", i), false); err != nil {
+			t.Fatalf("heavy %d below the reserve: %v", i, err)
+		}
+	}
+	if err := create("heavy-reserve", false); !errors.Is(err, ErrNativeFlowsFull) {
+		t.Fatalf("heavy caller in the reserve: %v, want ErrNativeFlowsFull", err)
+	}
+	for i := range 2 {
+		if err := create(fmt.Sprintf("light-%d", i), true); err != nil {
+			t.Fatalf("light %d in the reserve: %v", i, err)
+		}
+	}
+	if err := create("light-over", true); !errors.Is(err, ErrNativeFlowsFull) {
+		t.Fatalf("light caller past the cap: %v", err)
+	}
+	if agg, light := NativeFlowQuotas(); agg != 1 || light != 1 {
+		t.Fatalf("quotas at a cap of 10: aggregate %d light %d", agg, light)
 	}
 }
 

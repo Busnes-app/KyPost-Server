@@ -14,6 +14,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -38,7 +39,8 @@ import (
 // Flow:
 //  1. POST /api/auth/native/oidc/start validates keyring_pk + S256 code_challenge, stores
 //     only SHA-256(keyring_pk) (18 min TTL; nothing about the address, whose in-flight
-//     flows are counted in memory by nativeFlowLedger), and returns {authorize_url, state}.
+//     flows are counted per address and per /24 or /48 in memory by nativeFlowLedger),
+//     and returns {authorize_url, state}.
 //  2. Android signs in at KyIdentity via Custom Tabs and receives the verified https://
 //     App Link at /auth/android/callback (this server's own GET is the fail-closed fallback).
 //  3. POST /api/auth/native/oidc/exchange atomically consumes the flow, verifies PKCE S256
@@ -64,7 +66,8 @@ const (
 	nativeOIDCRateBurst        = 20
 	nativeOIDCRateRefillPerSec = 20.0 / 60.0
 	// nativeFlowsPerClient bounds one address's in-flight flows on a replica (twice the start
-	// rate); nativeFlowLedgerCap bounds them all.
+	// rate); nativeFlowLedgerCap bounds them all. The aggregate quotas (state.NativeFlowQuotas)
+	// bind across replicas.
 	nativeFlowsPerClient       = 2 * nativeStartRateBurst
 	nativeFlowLedgerCap        = 2 * state.DefaultMaxNativeFlows
 	keyringBindingRateBurst    = 10
@@ -103,56 +106,101 @@ func (s *Server) nativeClient(r *http.Request) string {
 	return s.ipHasher.HashBucket(clientIP(r))
 }
 
+// nativeAggregate is the caller's IPv4 /24 or IPv6 /48 as an ephemeral keyed hash (memory
+// only), for the aggregate quotas. An unparsable address shares the "" aggregate. ponytail:
+// one level only; a holder of many /48s still spreads across them, which the reserve's light
+// threshold and the table cap bound.
+func (s *Server) nativeAggregate(r *http.Request) string {
+	ip, err := netip.ParseAddr(clientIP(r))
+	if err != nil || s.ipHasher == nil {
+		return ""
+	}
+	bits := 48
+	if ip = ip.Unmap(); ip.Is4() {
+		bits = 24
+	}
+	return s.ipHasher.HashBucket(netip.PrefixFrom(ip, bits).Masked().Addr().String())
+}
+
+// nativeShare is this replica's part of a fleet-wide quota: quota divided by the live api
+// replicas (at least one), rounded up, so the parts held on every replica sum to about quota.
+func (s *Server) nativeShare(quota int) int {
+	n := max(int(s.nativeReplicas.Load()), 1)
+	return (quota + n - 1) / n
+}
+
 var (
-	errNativeAddressBusy = errors.New("too many native sign-ins in flight from this address")
-	errNativePendingFull = errors.New("too many native sign-ins in flight")
+	errNativeAddressBusy   = errors.New("too many native sign-ins in flight from this address")
+	errNativeAggregateBusy = errors.New("too many native sign-ins in flight from this network")
+	errNativePendingFull   = errors.New("too many native sign-ins in flight")
 )
 
-// nativeFlowLedger counts in-flight native flows per address, in memory, so sso_native_flows
-// stores no address. It refuses a new flow when the address holds nativeFlowsPerClient or the
+// nativeFlowLedger counts in-flight native flows per address and per aggregate (IPv4 /24,
+// IPv6 /48), in memory, so sso_native_flows stores no address. It refuses a new flow when the
+// address holds nativeFlowsPerClient, the aggregate this replica's share of its quota, or the
 // ledger nativeFlowLedgerCap; it never evicts one.
 //
-// ponytail: per replica. A flow exchanged on another replica stays counted here until its TTL,
-// and with N replicas an address holds at most N x nativeFlowsPerClient. Upgrade path: a
-// replica-shared ephemeral key.
+// Each replica holds at most its share of the aggregate quota, so the quota binds across
+// replicas. ponytail: the per-address cap is per replica (N replicas give an address N x
+// nativeFlowsPerClient), and a flow exchanged on another replica stays counted here until its
+// TTL. Upgrade path: a replica-shared ephemeral key.
 type nativeFlowLedger struct {
 	mu     sync.Mutex
 	at     map[string]nativeFlowEntry
-	counts map[string]int
+	counts map[string]int // per address
+	aggs   map[string]int // per aggregate
 	swept  time.Time
 }
 
 type nativeFlowEntry struct {
-	client  string
-	expires time.Time
+	client, agg string
+	expires     time.Time
 }
 
-// reserve records flowState for client, or refuses it.
-func (l *nativeFlowLedger) reserve(flowState, client string, now time.Time) error {
+// reserve records flowState for client in agg, or refuses it. aggCap and lightCap are this
+// replica's shares of the aggregate quota and the light threshold; light reports whether the
+// aggregate held fewer than lightCap flows, which lets the start into the table's reserve.
+func (l *nativeFlowLedger) reserve(flowState, client, agg string, now time.Time, aggCap, lightCap int) (light bool, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.at == nil {
-		l.at, l.counts = map[string]nativeFlowEntry{}, map[string]int{}
+		l.at, l.counts, l.aggs = map[string]nativeFlowEntry{}, map[string]int{}, map[string]int{}
 	}
-	full := l.counts[client] >= nativeFlowsPerClient || len(l.at) >= nativeFlowLedgerCap
-	// Expired entries go at most once a second, or every 100ms while a cap binds.
+	full := l.counts[client] >= nativeFlowsPerClient || l.aggs[agg] >= aggCap || len(l.at) >= nativeFlowLedgerCap
+	// Expired entries go at most once a second, or every 100ms while a cap binds; the
+	// sweeper takes them every minute regardless.
 	if gap := now.Sub(l.swept); gap >= time.Second || (full && gap >= 100*time.Millisecond) {
-		l.swept = now
-		for k, e := range l.at {
-			if !now.Before(e.expires) {
-				l.dropLocked(k, e)
-			}
-		}
+		l.sweepLocked(now)
 	}
 	switch {
 	case l.counts[client] >= nativeFlowsPerClient:
-		return errNativeAddressBusy
+		return false, errNativeAddressBusy
+	case l.aggs[agg] >= aggCap:
+		return false, errNativeAggregateBusy
 	case len(l.at) >= nativeFlowLedgerCap:
-		return errNativePendingFull
+		return false, errNativePendingFull
 	}
-	l.at[flowState] = nativeFlowEntry{client: client, expires: now.Add(state.NativeFlowTTL)}
+	light = l.aggs[agg] < lightCap
+	l.at[flowState] = nativeFlowEntry{client: client, agg: agg, expires: now.Add(state.NativeFlowTTL)}
 	l.counts[client]++
-	return nil
+	l.aggs[agg]++
+	return light, nil
+}
+
+// sweep drops expired entries.
+func (l *nativeFlowLedger) sweep(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sweepLocked(now)
+}
+
+func (l *nativeFlowLedger) sweepLocked(now time.Time) {
+	l.swept = now
+	for k, e := range l.at {
+		if !now.Before(e.expires) {
+			l.dropLocked(k, e)
+		}
+	}
 }
 
 // release frees flowState's slot, if this replica holds it.
@@ -168,6 +216,9 @@ func (l *nativeFlowLedger) dropLocked(flowState string, e nativeFlowEntry) {
 	delete(l.at, flowState)
 	if l.counts[e.client]--; l.counts[e.client] <= 0 {
 		delete(l.counts, e.client)
+	}
+	if l.aggs[e.agg]--; l.aggs[e.agg] <= 0 {
+		delete(l.aggs, e.agg)
 	}
 }
 
@@ -361,6 +412,16 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeUnavailable(w)
 		return
 	}
+	// The answer is built before anything is reserved or stored, so nothing can fail between
+	// storing the flow and answering with it.
+	u, err := url.Parse(provider.AuthCodeURL(stateTok, nonce, req.CodeChallenge, false))
+	if err != nil {
+		writeUnavailable(w)
+		return
+	}
+	q := u.Query()
+	q.Set(keyringhandoff.Param, req.KeyringPK)
+	u.RawQuery = q.Encode()
 	now := time.Now().UTC()
 	flow := state.NativeFlow{
 		State:         stateTok,
@@ -371,7 +432,9 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:     now.Unix(),
 		ExpiresAt:     now.Add(state.NativeFlowTTL).Unix(),
 	}
-	if err := s.nativeFlows.reserve(stateTok, client, now); err != nil {
+	aggQuota, lightQuota := state.NativeFlowQuotas()
+	light, err := s.nativeFlows.reserve(stateTok, client, s.nativeAggregate(r), now, s.nativeShare(aggQuota), s.nativeShare(lightQuota))
+	if err != nil {
 		if errors.Is(err, errNativePendingFull) {
 			writeNativePendingFull(w)
 		} else {
@@ -379,7 +442,7 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := flowStore.CreateNativeFlow(r.Context(), flow, now); err != nil {
+	if err := flowStore.CreateNativeFlow(r.Context(), flow, now, light); err != nil {
 		s.nativeFlows.release(stateTok)
 		if errors.Is(err, state.ErrNativeFlowsFull) {
 			writeNativePendingFull(w)
@@ -389,15 +452,6 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		writeUnavailable(w)
 		return
 	}
-	rawURL := provider.AuthCodeURL(stateTok, nonce, req.CodeChallenge, false)
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		writeUnavailable(w)
-		return
-	}
-	q := u.Query()
-	q.Set(keyringhandoff.Param, req.KeyringPK)
-	u.RawQuery = q.Encode()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authorize_url": u.String(),
 		"state":         stateTok,

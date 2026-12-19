@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS sso_native_flows (
 DROP INDEX IF EXISTS sso_native_flows_leaf;
 DROP INDEX IF EXISTS sso_native_flows_mid;
 DROP INDEX IF EXISTS sso_native_flows_agg;
+ALTER TABLE sso_native_flows DROP CONSTRAINT IF EXISTS sso_native_flows_no_prefix;
+ALTER TABLE sso_native_flows ADD CONSTRAINT sso_native_flows_no_prefix CHECK (prefix_leaf = '' AND prefix_mid = '' AND prefix_agg = '') NOT VALID;
 UPDATE sso_native_flows SET prefix_leaf = '', prefix_mid = '', prefix_agg = '' WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> '';
 CREATE INDEX IF NOT EXISTS sso_native_flows_expiry ON sso_native_flows(expires_at);
 CREATE TABLE IF NOT EXISTS revoked_native_devices (
