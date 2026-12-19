@@ -255,8 +255,12 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		}
 
 		// If the per-user state store is already warm on this replica, we can read
-		// subscriber_id in Batch 2 via simple protocol (never polluting pgx's prepared
+		// subscriber_id via simple protocol (never polluting pgx's prepared
 		// statement cache with per-user schemas).
+		// Taking userMu while holding this pooled connection cannot deadlock:
+		// acquireUserStore (server_userscope.go:67-93) runs construct after
+		// mu.Unlock() via per-key singleflight, so no pool connection or I/O is
+		// ever opened while userMu is held (enforced by lock_order_test.go).
 		var userStateQ string
 		if wantMe && snap.sess.UserID != "" {
 			s.userMu.Lock()
