@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -244,31 +245,32 @@ func TestRevocationKeepsTheLinkWhenItIsTheOnlyCredential(t *testing.T) {
 }
 
 // The public SSO routes reach an outbound request to the operator's identity
-// provider, and nothing else in front of them bounds it.
+// provider, and nothing else in front of them bounds it. The start limit is per
+// address and generous — an office of 200 behind one NAT address signs in — but a
+// flood past it still gets 429, and password login-params keeps its own budget.
 func TestSSOLoginIsRateLimitedPerIP(t *testing.T) {
 	srv, _ := setupSSOTestServer(t)
-	if srv.loginParamsLimiter == nil {
-		t.Fatal("no login params limiter on the test server")
-	}
+	srv.loginParamsLimiter = newKeyedLimiter(1, 0)
 
 	const flooder = "203.0.113.44"
-	limited := false
-	for i := range loginParamsBurst + 1 {
+	for i := range config.DefaultSSOStartPerMinute + 1 {
 		req := httptest.NewRequest(http.MethodGet, "/api/auth/oidc/login", nil)
 		req.Host = ssoTestHost
 		req.RemoteAddr = flooder + ":50000"
 		rec := httptest.NewRecorder()
 		srv.handleSSOLogin(rec, req)
-		if rec.Code == http.StatusTooManyRequests {
-			limited = true
+		if i == config.DefaultSSOStartPerMinute {
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("start %d from one address answered %d, want 429 with Retry-After", i+1, rec.Code)
+			}
 			break
 		}
 		if rec.Code != http.StatusFound {
-			t.Fatalf("request %d: status = %d, want 302: %s", i, rec.Code, strings.TrimSpace(rec.Body.String()))
+			t.Fatalf("start %d of an office behind one address: status = %d, want 302: %s", i+1, rec.Code, strings.TrimSpace(rec.Body.String()))
 		}
 	}
-	if !limited {
-		t.Fatalf("%d SSO login requests from one address were all served; the route is unmetered", loginParamsBurst+1)
+	if ok, _ := srv.loginParamsLimiter.allow(lockoutKeyForIP(flooder)); !ok {
+		t.Fatal("SSO starts spent the password login-params budget")
 	}
 
 	// Another address still signs in: the meter is per IP, not global.

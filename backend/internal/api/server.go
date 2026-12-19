@@ -266,7 +266,11 @@ type Server struct {
 	// ~5us HMAC at 0.2 core-seconds: sixteen free requests emptied the bucket and
 	// denied sign-in to the whole instance, with no per-IP proxy rule able to
 	// restore it.
-	loginParamsLimiter    *keyedLimiter
+	loginParamsLimiter *keyedLimiter
+	// ssoStartLimiter meters the pure SSO sign-in starts (ssoStartLimited) per address,
+	// keyed by the rotating iphash bucket, in memory on each replica: an office behind one
+	// NAT address signs in through it, which login-params' 30 could not carry.
+	ssoStartLimiter       *keyedLimiter
 	nativeStartLimiter    *keyedLimiter
 	nativeExchangeLimiter *keyedLimiter
 	keyringBindingLimiter *keyedLimiter
@@ -539,7 +543,14 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		globalStore = nil
 	}
 
+	// app.Run refused a bad value at startup; only a caller that skipped it gets the default.
+	ssoStartRate, err := config.SSOStartPerMinute()
+	if err != nil {
+		ssoStartRate = config.DefaultSSOStartPerMinute
+	}
 	s := &Server{
+		ssoStartLimiter:          newKeyedLimiter(float64(ssoStartRate), float64(ssoStartRate)/60),
+		ssoStates:                issuedSSOStates{perClient: 2 * ssoStartRate},
 		provisionKick:            make(chan struct{}, 1),
 		inlineProvision:          make(chan struct{}, inlineProvisionSlots),
 		inlineProvisionRate:      newKeyedLimiter(inlineProvisionBurst, 1),
