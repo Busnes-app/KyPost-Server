@@ -72,7 +72,7 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 
 		// An SSO sign-in state.
 		st := "state-" + string(rune('a'+round))
-		a.ssoStates.add(st, "iph_test", now)
+		a.ssoStates.issue(st, "iph_test", now)
 		if n := race(func(srv *Server) bool { return srv.ssoStates.take(st, time.Now()) }, a, b); n != 1 {
 			t.Fatalf("round %d: SSO state taken %d times", round, n)
 		}

@@ -32,17 +32,24 @@ type issuedSSO struct {
 // proves a state was paid for. Each is redeemable once.
 //
 // It is also what bounds a start: at most perClient in flight per address and
-// issuedSSOStateCap in all, refused when over (admit) instead of evicting another
-// address's in-flight sign-in. The per-address count is in memory, keyed by the
-// rotating iphash bucket, and never written to the shared table.
+// issuedSSOStateCap in all, refused when over instead of evicting another
+// address's in-flight sign-in. reserve checks both caps and takes the slot under
+// one lock, so concurrent starts cannot pass them; the slot is then either turned
+// into the issued state (commit) or given back (release). A reservation nobody
+// settles (a panic between the two) expires with the TTL like a state. The
+// per-address count is in memory, keyed by the rotating iphash bucket, and never
+// written to the shared table.
 //
 // ponytail: per replica. On PostgreSQL a state redeemed on another replica stays
 // counted here until its TTL, so one replica admits at most perClient starts per
-// address per issuedSSOStateTTL. admit and add are two locks, so concurrent starts
-// can pass the caps by the requests in flight between them.
+// address per issuedSSOStateTTL.
 type issuedSSOStates struct {
-	mu        sync.Mutex
-	at        map[string]issuedSSO
+	mu sync.Mutex
+	at map[string]issuedSSO
+	// held are reservations not yet issued, apart from at so no caller-supplied
+	// state can name one.
+	held      map[uint64]issuedSSO
+	seq       uint64
 	counts    map[string]int
 	swept     time.Time
 	perClient int // 0 is issuedSSOStateCap
@@ -51,15 +58,21 @@ type issuedSSOStates struct {
 	shared sharedRows
 }
 
-// admit reports whether client may start another sign-in now.
-func (s *issuedSSOStates) admit(client string, now time.Time) error {
+// ssoReservation is a slot reserve took, for commit or release.
+type ssoReservation uint64
+
+// reserve admits client for one more sign-in now and takes its slot, in one step.
+func (s *issuedSSOStates) reserve(client string, now time.Time) (ssoReservation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.at == nil {
+		s.at, s.held, s.counts = map[string]issuedSSO{}, map[uint64]issuedSSO{}, map[string]int{}
+	}
 	limit := s.perClient
 	if limit <= 0 {
 		limit = issuedSSOStateCap
 	}
-	full := s.counts[client] >= limit || len(s.at) >= issuedSSOStateCap
+	full := s.counts[client] >= limit || s.lenLocked() >= issuedSSOStateCap
 	// Expired entries go at most once a second, or every 100ms while a cap binds.
 	if gap := now.Sub(s.swept); gap >= time.Second || (full && gap >= 100*time.Millisecond) {
 		s.swept = now
@@ -68,34 +81,61 @@ func (s *issuedSSOStates) admit(client string, now time.Time) error {
 				s.dropLocked(k, e)
 			}
 		}
+		for k, e := range s.held {
+			if now.Sub(e.at) > issuedSSOStateTTL {
+				delete(s.held, k)
+				s.uncountLocked(e.client)
+			}
+		}
 	}
 	switch {
 	case s.counts[client] >= limit:
-		return errSSOAddressBusy
-	case len(s.at) >= issuedSSOStateCap:
-		return errSSOPendingFull
+		return 0, errSSOAddressBusy
+	case s.lenLocked() >= issuedSSOStateCap:
+		return 0, errSSOPendingFull
 	}
-	return nil
+	s.seq++
+	s.held[s.seq] = issuedSSO{client: client, at: now}
+	s.counts[client]++
+	return ssoReservation(s.seq), nil
 }
 
-func (s *issuedSSOStates) add(state, client string, now time.Time) {
+// commit records state as issued in the slot r reserved. A slot already gone
+// (expired) records nothing locally: that state's callback pays, as an unrecorded one does.
+func (s *issuedSSOStates) commit(r ssoReservation, state string, now time.Time) {
 	s.mu.Lock()
-	if s.at == nil {
-		s.at, s.counts = map[string]issuedSSO{}, map[string]int{}
+	if e, ok := s.held[uint64(r)]; ok {
+		delete(s.held, uint64(r))
+		s.at[state] = issuedSSO{client: e.client, at: now}
 	}
-	s.at[state] = issuedSSO{client: client, at: now}
-	s.counts[client]++
 	s.mu.Unlock()
 	if s.shared != nil {
+		// Only the state: no address and no address hash leaves this replica.
 		_ = putRow(s.shared, "sso-state", state, "", struct{}{}, now.Add(issuedSSOStateTTL), false) // unrecorded: its callback pays
+	}
+}
+
+// release gives back the slot r reserved, for a start that issued no state.
+func (s *issuedSSOStates) release(r ssoReservation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.held[uint64(r)]; ok {
+		delete(s.held, uint64(r))
+		s.uncountLocked(e.client)
+	}
+}
+
+func (s *issuedSSOStates) lenLocked() int { return len(s.at) + len(s.held) }
+
+func (s *issuedSSOStates) uncountLocked(client string) {
+	if s.counts[client]--; s.counts[client] <= 0 {
+		delete(s.counts, client)
 	}
 }
 
 func (s *issuedSSOStates) dropLocked(state string, e issuedSSO) {
 	delete(s.at, state)
-	if s.counts[e.client]--; s.counts[e.client] <= 0 {
-		delete(s.counts, e.client)
-	}
+	s.uncountLocked(e.client)
 }
 
 // take reports whether state was issued and is unexpired, and forgets it.

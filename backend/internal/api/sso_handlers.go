@@ -263,7 +263,7 @@ func (s *Server) ssoRateLimited(w http.ResponseWriter, r *http.Request) bool {
 // spends one token from each — at KYPOST_SSO_START_PER_MINUTE per address (IPv4, or
 // IPv6 /64), and answers 429 when the caller is over it. Generous because a whole
 // office signs in from one NAT address; what a start can allocate is bounded by
-// ssoStates.admit instead. Steps that register or bind something (native sign-on, the
+// ssoStates.reserve instead. Steps that register or bind something (native sign-on, the
 // native exchange, keyring binding) and an unissued callback keep ssoRateLimited.
 //
 // An allowlisted office network skips it while the shared office budget lasts.
@@ -400,8 +400,8 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := s.ssoClient(r)
-	if err := s.ssoStates.admit(client, time.Now()); err != nil {
+	slot, err := s.ssoStates.reserve(s.ssoClient(r), time.Now())
+	if err != nil {
 		code, retry := http.StatusTooManyRequests, "60"
 		if errors.Is(err, errSSOPendingFull) {
 			code, retry = http.StatusServiceUnavailable, "30"
@@ -412,9 +412,10 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, mode, false, loginHint, keyringPK)
 	if !ok {
-		return // startSSOFlow wrote the response
+		s.ssoStates.release(slot) // no state issued: the slot goes back
+		return                    // startSSOFlow wrote the response
 	}
-	s.ssoStates.add(state, client, time.Now())
+	s.ssoStates.commit(slot, state, time.Now())
 	if loopMarker != "" {
 		writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
 	}

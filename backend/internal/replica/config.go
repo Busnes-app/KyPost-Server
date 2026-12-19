@@ -41,7 +41,7 @@ var Shared = map[string]func(string) string{
 	"CAPTCHA_PROVIDER": lower, "CAPTCHA_SITE_KEY": trim, "CAPTCHA_SECRET_KEY": trim,
 	"TRUSTED_PROXY_CIDRS": networks, "TRUSTED_PROXY_HEADER": lower, "RATE_LIMIT_EXEMPT_CIDRS": networks,
 	"SANDBOX_PRIVATE_HOSTS": list, "ALLOW_INSECURE_SMTP": lower, "ALLOW_INSECURE_HTTP": lower,
-	"KYPOST_NATIVE_MAIL": lower, "KYPOST_NATIVE_RECEIVING": lower, "KYPOST_MAILBOX_QUOTA_BYTES": trim, "KYPOST_SSO_START_PER_MINUTE": trim,
+	"KYPOST_NATIVE_MAIL": lower, "KYPOST_NATIVE_RECEIVING": lower, "KYPOST_MAILBOX_QUOTA_BYTES": trim,
 	"KYPOST_RECEIVING_RSPAMD": lower, "KYPOST_CLOUDFLARE_RECEIVING_ORIGIN": trim, "KYPOST_NATIVE_RESTORE_RELEASE": lower,
 	"KYPOST_KYCALENDAR_URL": trim, "KYPOST_KYCALENDAR_SECRET_FILE": trim, "KYPOST_KYCALENDAR_ALLOW_PRIVATE": lower, "KYPOST_CALENDAR_SENDING_KEYS_FILE": trim,
 	"KYPOST_KYDRIVE_URL": trim, "KYPOST_KYDRIVE_SECRET_FILE": trim, "KYPOST_KYDRIVE_ALLOW_PRIVATE": lower,
@@ -72,7 +72,10 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	// install. Joining only when set leaves every existing record unchanged.
 	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,
 	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim, tenancy.FeedbackDKIMSelectorEnv: trim,
-	config.AndroidAssetLinksEnv: trim}
+	config.AndroidAssetLinksEnv: trim,
+	// Each replica meters SSO starts in its own memory; its default compares as unset, so
+	// the Compose default leaves every existing record unchanged.
+	"KYPOST_SSO_START_PER_MINUTE": unlessDefault(strconv.Itoa(config.DefaultSSOStartPerMinute))}
 
 // PerHost settings may differ between replicas: listeners, logging, resources, the local
 // model service, receiving concurrency, scratch and tools, the database URL itself, test and
@@ -127,6 +130,16 @@ func number(def string) func(string) string {
 		}
 		if n, err := strconv.ParseFloat(v, 64); err == nil {
 			return strconv.FormatFloat(n, 'g', -1, 64)
+		}
+		return v
+	}
+}
+
+// unlessDefault compares a setting as written, its default as unset.
+func unlessDefault(def string) func(string) string {
+	return func(v string) string {
+		if v = trim(v); v == def {
+			return ""
 		}
 		return v
 	}
