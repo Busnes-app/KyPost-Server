@@ -39,6 +39,11 @@ func TestLimiterAddrFoldsPrefixesAndHidesTheAddress(t *testing.T) {
 			}
 		}
 	}
+	// A closed hasher fails closed and visibly: one non-empty shared key, never the address.
+	srv.closeIPHasher()
+	if k := key("203.0.113.7:1"); k != unknownLimiterAddr {
+		t.Errorf("limiter key after the hasher closed = %q, want %q", k, unknownLimiterAddr)
+	}
 }
 
 // The end-to-end shape of the same thing, through a real lockout. Mirrors

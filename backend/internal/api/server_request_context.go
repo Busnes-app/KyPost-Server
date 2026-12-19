@@ -150,12 +150,30 @@ func clientIP(r *http.Request) string {
 // Deliberately NOT applied where the caller's real address is wanted in memory: the MFA
 // push's ipAddress, /api/status's clientIp, the address handed to a CAPTCHA provider, the
 // proof-of-work challenge binding and office-network matching.
+//
+// The hasher lives as long as the server: NewServer builds it and Shutdown closes it only
+// after the HTTP server has drained, and net/http always sets RemoteAddr to an address.
+// So unknownLimiterAddr is reached only by a handler still running past a Shutdown
+// deadline, or by a hand-built test Server. It fails closed and visibly: one shared,
+// non-empty key (stricter, never a bypass; "" would skip lockout refunds) and one log
+// line, never the raw address.
 func (s *Server) limiterAddr(r *http.Request) string {
-	if s.ipHasher == nil {
-		return ""
+	if s.ipHasher != nil {
+		if token := s.ipHasher.HashBucket(clientIP(r)); token != "" {
+			return token
+		}
 	}
-	return s.ipHasher.HashBucket(clientIP(r))
+	if s.logger != nil {
+		unknownLimiterAddrOnce.Do(func() {
+			s.logger.Error("limiter: no address token (hasher closed or missing); per-address limits share one bucket")
+		})
+	}
+	return unknownLimiterAddr
 }
+
+const unknownLimiterAddr = "iph_unknown"
+
+var unknownLimiterAddrOnce sync.Once
 
 // parseClientAddr normalizes a proxy-supplied address, returning "" if it is not
 // one.
