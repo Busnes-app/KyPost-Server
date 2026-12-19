@@ -42,7 +42,7 @@ func TestAfterReleaseLightVsFullReset(t *testing.T) {
 	if rawURL == "" {
 		t.Skip("KYPOST_TEST_DATABASE_URL not set")
 	}
-	p, err := NewPool(rawURL, 1, false)
+	p, err := NewPool(rawURL, PoolOptions{MaxConns: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

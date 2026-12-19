@@ -26,6 +26,7 @@ version.
 
 ### Fixed
 
+- Capacity for shared office addresses: SSO sign-in starts (the sign-in route, the browser's domain-routing check and the email-first route) now have their own per-address limit, `KYPOST_SSO_START_PER_MINUTE` (default 300 a minute per IPv4 address or IPv6 /64, per replica), instead of sharing password login-params' 30, so an office of 200 behind one address signs in within a minute. Each address may hold at most twice that many sign-ins in flight and the server 20,000; past either, new starts get 429 or 503 with `Retry-After`, and no sign-in in flight is dropped (previously a full table stopped recording states and their callbacks were charged). The address is counted only as an in-memory rotating keyed hash. Password sign-in, native sign-on, the native exchange and keyring binding keep their limits.
 - Native encrypted contact photos now share the address book transfer limits. Busy clients receive a retry interval.
 
 - The replica proxy now allows 11 minutes for native encrypted address-book

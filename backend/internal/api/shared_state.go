@@ -224,23 +224,28 @@ func encodeSession(sess Session) (string, error) {
 // lookupSession reads the session behind token. ok false with a nil error is "no session";
 // an error is "unknown", which callers answer with 503, never 401.
 func (s *Server) lookupSession(ctx context.Context, token string) (Session, bool, error) {
+	sess, _, ok, err := s.lookupSessionWithSSOEpoch(ctx, token)
+	return sess, ok, err
+}
+
+func (s *Server) lookupSessionWithSSOEpoch(ctx context.Context, token string) (Session, uint64, bool, error) {
 	if s.shared == nil {
 		s.sessMu.RLock()
 		sess, ok := s.sessions[token]
 		s.sessMu.RUnlock()
-		return sess, ok, nil
+		return sess, s.ssoEpoch.Load(), ok, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, sharedTimeout)
 	defer cancel()
-	data, ok, err := s.shared.Session(ctx, sessionHash(token))
+	data, epoch, ok, err := s.shared.SessionWithSSOEpoch(ctx, sessionHash(token))
 	if err != nil || !ok {
-		return Session{}, false, err
+		return Session{}, 0, false, err
 	}
 	var sess Session
 	if err := json.Unmarshal([]byte(data), &sess); err != nil {
-		return Session{}, false, err
+		return Session{}, 0, false, err
 	}
-	return sess, true, nil
+	return sess, epoch, true, nil
 }
 
 // changeSession applies change to token's session if it still exists, and reports whether it

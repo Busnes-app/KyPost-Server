@@ -38,7 +38,7 @@ func (s *Server) ssoLoginDomains(ctx context.Context, settings sso.SSOSettings) 
 
 func (s *Server) handleSSOLoginRoute(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if s.ssoRateLimited(w, r) {
+	if s.ssoStartLimited(w, r, "sso-route") {
 		return
 	}
 	settings := s.ssoStore.Load()

@@ -77,9 +77,10 @@ func TestExemptNetworkSkipsPerIPPreLoginLimits(t *testing.T) {
 	}
 }
 
-// The SSO start route shares login-params' per-IP bucket; the office skips it.
+// The SSO start route has its own per-address limit; the office skips it.
 func TestExemptNetworkSkipsTheSSOStartLimit(t *testing.T) {
 	srv := officeServer(t)
+	srv.ssoStartLimiter = newKeyedLimiter(30, 0)
 	if err := srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: "https://127.0.0.1:1", ClientID: "kypost"}); err != nil {
 		t.Fatal(err)
 	}
@@ -360,6 +361,7 @@ func TestOfficeBudgetFallsBackToThePerIPLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv.serverBaseURL = "https://mail.example.test"
+	srv.ssoStartLimiter = newKeyedLimiter(0, 0) // past the office budget a start meets its own per-address limit
 	if code := exemptGet(srv, "/api/auth/oidc/login", officeIP, ""); code != http.StatusTooManyRequests {
 		t.Fatalf("SSO start past both budgets answered %d, want 429", code)
 	}

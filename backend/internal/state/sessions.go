@@ -72,6 +72,24 @@ func (s *Store) Session(ctx context.Context, tokenHash string) (data string, ok 
 	return data, err == nil, err
 }
 
+// SessionWithSSOEpoch reads a live session's data together with the current
+// sso_epoch in a single query on the shared state store.
+func (s *Store) SessionWithSSOEpoch(ctx context.Context, tokenHash string) (data string, ssoEpoch uint64, ok bool, err error) {
+	var epochStr string
+	err = s.db.QueryRowContext(ctx, `SELECT s.data, COALESCE((SELECT value FROM meta WHERE key = ?), '0') FROM sessions s WHERE s.token_hash = ? AND s.expires_at > `+nowMillis(), metaSSOEpoch, tokenHash).Scan(&data, &epochStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	ssoEpoch, err = strconv.ParseUint(epochStr, 10, 64)
+	if err != nil {
+		return "", 0, false, err
+	}
+	return data, ssoEpoch, true, nil
+}
+
 // UpdateSession rewrites a session's data if it still holds old and returns whether it did:
 // a compare-and-swap, so a one-time grant on the session is spent once across replicas.
 func (s *Store) UpdateSession(ctx context.Context, tokenHash, old, data string, expiresMs int64) (bool, error) {

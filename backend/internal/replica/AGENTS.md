@@ -25,6 +25,8 @@ The PostgreSQL replica startup checks: one volume set, one host, no single-consu
 
 - Outbound scanner settings are `Shared` and compared as their effective values (unset is the default; `KYPOST_OUTBOUND_SCAN` is `PerHost` because the build and the shared URL decide it), so a replica without scanning is refused beside one that scans, in either start order. Upgraded records merge the five entries once.
 
+- `KYPOST_SSO_START_PER_MINUTE` joins the fingerprint only when set to something other than its default (300; `unlessDefault`), so unset and the Compose default leave every existing record unchanged (`TestSSOStartRateDefaultKeepsTheRecord`). Each replica meters SSO starts in its own memory.
+
 - `KYPOST_RECEIPT_SIGNER_DATABASE_URL` belongs to receiving processes only and stays outside the shared replica fingerprint.
 
 ## Verification

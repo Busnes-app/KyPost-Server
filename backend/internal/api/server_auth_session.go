@@ -953,7 +953,8 @@ func (s *Server) revokeUserSessions(userID, keepToken string) error {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	ac, ok, err := s.currentUser(r)
+	var detail meDetail
+	ac, ok, err := s.currentUser(r.WithContext(withMeDetail(r.Context(), &detail)))
 	if err != nil {
 		writeUnavailable(w)
 		return
@@ -962,20 +963,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 		return
 	}
-	u, err := s.users.Get(ac.UserID)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "subscriberId": ""})
-		return
-	}
-	// Read, never mint: this is a GET the frontend polls on every auth refresh,
-	// and GetOrCreateSubscriberID made each one a file-locked write. The mint
-	// belongs to handleNotificationPairing, which is where a subscriber ID is
-	// actually about to be used. currentUser already checked active status and
-	// restore holds; userSubscriberID reads only state.db without re-running
-	// full native-authority and mailbox.db validation on every poll.
-	subscriberID := s.userSubscriberID(u)
-	setup, err := s.encryptionSetupFor(u, canSetUpKey(u, ac.SSOSession))
-	setup.Required = ac.KeySetupGate && (setup.Required || err != nil)
+	u := detail.user
+	sess := detail.sess
+	meSnap := detail.me
+	setup := detail.setup
+	setup.Required = ac.KeySetupGate && (setup.Required || detail.setupErr != nil)
 	me := map[string]any{
 		"encryptionSetup":    setup,
 		"authenticated":      true,
@@ -985,7 +977,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"mustChangePassword": u.MustChangePassword,
 		"hasPassword":        u.HasLocalCredential(),
 		"ssoSession":         ac.SSOSession,
-		"subscriberId":       subscriberID,
+		"subscriberId":       detail.subscriberID,
 		"ssoSub":             u.SSOSub,
 		"ssoUsername":        u.SSOUsername,
 		"ssoEmail":           u.SSOEmail,
@@ -1001,7 +993,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	// A hosted member's mail key is held by the browser from the suite keyring (keyring_sso.go);
 	// the scope names the cached key it may use. Admin, staff and export-only sessions have none.
 	if s.multiTenant() && ac.SSOSession && !ac.ExportOnly {
-		if sess, _, ok := s.sessionOf(r); ok && !sess.SSOAppAdmin && sess.SSO.Subject != "" {
+		if !sess.SSOAppAdmin && sess.SSO.Subject != "" {
 			me["keyring"] = map[string]string{"issuer": sess.SSO.Issuer, "orgId": u.OrgID, "userId": sess.SSO.Subject, "clientId": sess.SSO.ClientID}
 		}
 	}
@@ -1010,7 +1002,15 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	// Native mail only: external IMAP/SMTP accounts are outside the policy.
 	if scan, err := config.OutboundScanning(); err == nil && scan.Enabled && u.NativeMailboxSource != "" {
-		if local, warmup, err := sso.FilePolicy(s.nativeDomains); err == nil {
+		var local []string
+		var warmup bool
+		var fpErr error
+		if meSnap != nil && meSnap.hasFilePolicy {
+			local, warmup, fpErr = meSnap.localDomains, meSnap.outboundWarmup, meSnap.filePolicyErr
+		} else {
+			local, warmup, fpErr = sso.FilePolicy(s.nativeDomains)
+		}
+		if fpErr == nil {
 			me["outboundFiles"] = map[string]any{"localDomains": local, "allowed": !warmup}
 		}
 	}
@@ -1406,36 +1406,110 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		return AuthContext{}, false, nil
 	}
 
+	detail := meDetailFromContext(r.Context())
+	wantMe := detail != nil
 	now := time.Now()
-	// A lookup under the read lock (or one database read): the common case is a live session
-	// touched moments ago that needs no rewrite. An error is "unknown", not "signed out".
-	sess, ok, err := s.lookupSession(r.Context(), cookie.Value)
-	if err != nil {
-		return AuthContext{}, false, err
-	}
-	if !ok || sess.NativeSetupOnly {
-		return AuthContext{}, false, nil
-	}
-	// An export-only session is unauthenticated outside the export routes; it is kept, so
-	// the export it was minted for still works.
-	if sess.ExportOnly && !exportOnlyRoutes[r.Pattern] {
-		return AuthContext{}, false, nil
+	wantFilePolicy := false
+	if wantMe && s.nativeDomains != nil {
+		if scan, err := config.OutboundScanning(); err == nil && scan.Enabled {
+			wantFilePolicy = true
+		}
 	}
 
-	// Idle timeout, then the absolute cap. The cap is checked separately so
-	// that renewing below can never push a session past maxLife.
-	if s.sessionExpired(sess, now) {
-		if s.shared != nil {
-			// Tokens are 24 random bytes, so the row is this session.
+	var (
+		sess        Session
+		epoch       uint64
+		u           users.User
+		uErr        error
+		orgErr      error
+		restoreHeld bool
+		meSnap      *meSnapshot
+	)
+
+	if snap, usedBatch, err := s.readAuthSnapshotPG(r.Context(), r, cookie.Value, wantMe, wantFilePolicy); usedBatch {
+		if err != nil {
+			return AuthContext{}, false, err
+		}
+		if !snap.sessionFound || snap.sess.NativeSetupOnly {
+			return AuthContext{}, false, nil
+		}
+		// An export-only session is unauthenticated outside the export routes; it is kept, so
+		// the export it was minted for still works.
+		if snap.sess.ExportOnly && !exportOnlyRoutes[r.Pattern] {
+			return AuthContext{}, false, nil
+		}
+		if s.sessionExpired(snap.sess, now) {
 			_ = s.dropSession(r.Context(), cookie.Value)
-		} else {
-			s.sessMu.Lock()
-			// Re-check identity before deleting: deleting a session this goroutine never
-			// validated is wrong even if a re-mint under one key cannot happen today.
-			if cur, still := s.sessions[cookie.Value]; still && cur.IssuedAt.Equal(sess.IssuedAt) {
-				delete(s.sessions, cookie.Value)
+			return AuthContext{}, false, nil
+		}
+		sess = snap.sess
+		epoch = snap.ssoEpoch
+		u = snap.user
+		uErr = snap.userErr
+		if uErr == nil {
+			orgErr = s.evalOrgStatusPG(u.OrgID, snap.org, sess.ExportOnly, now)
+		}
+		restoreHeld = snap.restoreHeld && (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "")
+		meSnap = snap.me
+	} else {
+		// A lookup under the read lock (or one database read): the common case is a live session
+		// touched moments ago that needs no rewrite. An error is "unknown", not "signed out".
+		var ok bool
+		sess, epoch, ok, err = s.lookupSessionWithSSOEpoch(r.Context(), cookie.Value)
+		if err != nil {
+			return AuthContext{}, false, err
+		}
+		if !ok || sess.NativeSetupOnly {
+			return AuthContext{}, false, nil
+		}
+		// An export-only session is unauthenticated outside the export routes; it is kept, so
+		// the export it was minted for still works.
+		if sess.ExportOnly && !exportOnlyRoutes[r.Pattern] {
+			return AuthContext{}, false, nil
+		}
+
+		// Idle timeout, then the absolute cap. The cap is checked separately so
+		// that renewing below can never push a session past maxLife.
+		if s.sessionExpired(sess, now) {
+			if s.shared != nil {
+				// Tokens are 24 random bytes, so the row is this session.
+				_ = s.dropSession(r.Context(), cookie.Value)
+			} else {
+				s.sessMu.Lock()
+				// Re-check identity before deleting: deleting a session this goroutine never
+				// validated is wrong even if a re-mint under one key cannot happen today.
+				if cur, still := s.sessions[cookie.Value]; still && cur.IssuedAt.Equal(sess.IssuedAt) {
+					delete(s.sessions, cookie.Value)
+				}
+				s.sessMu.Unlock()
 			}
-			s.sessMu.Unlock()
+			return AuthContext{}, false, nil
+		}
+
+		u, uErr = s.users.Get(sess.UserID)
+		switch {
+		case uErr != nil:
+		case sess.ExportOnly:
+			orgErr = s.orgExportable(r.Context(), u.OrgID)
+		default:
+			orgErr = s.orgServe(r.Context(), u.OrgID)
+		}
+		if uErr == nil {
+			restoreHeld = s.requireAccountRestoreReleased(u) != nil
+		}
+	}
+
+	// An SSO session lives only as long as the link and the trust settings it
+	// was minted under.
+	ssoStale := sess.SSO.Subject != "" && (u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
+	// Multi mode: the account's org must be served now (tenancy design "Org status"). A
+	// cache that cannot be read answers 503 and keeps the session.
+	if orgErr != nil && !errors.Is(orgErr, tenancy.ErrNotServed) {
+		return AuthContext{}, false, orgErr
+	}
+	if uErr != nil || !u.Active || ssoStale || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil {
+		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
+			return AuthContext{}, false, derr
 		}
 		return AuthContext{}, false, nil
 	}
@@ -1458,41 +1532,11 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 			return AuthContext{}, false, err
 		}
 	}
-
-	// An SSO session lives only as long as the link and the trust settings it
-	// was minted under.
-	var epoch uint64
-	if sess.SSO.Subject != "" {
-		if epoch, err = s.currentSSOEpoch(r.Context()); err != nil {
-			return AuthContext{}, false, err
-		}
-	}
-	u, err := s.users.Get(sess.UserID)
-	ssoStale := sess.SSO.Subject != "" && (u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
-	// Multi mode: the account's org must be served now (tenancy design "Org status"). A
-	// cache that cannot be read answers 503 and keeps the session.
-	orgErr := error(nil)
-	switch {
-	case err != nil:
-	case sess.ExportOnly:
-		orgErr = s.orgExportable(r.Context(), u.OrgID)
-	default:
-		orgErr = s.orgServe(r.Context(), u.OrgID)
-	}
-	if orgErr != nil && !errors.Is(orgErr, tenancy.ErrNotServed) {
-		return AuthContext{}, false, orgErr
-	}
-	if err != nil || !u.Active || ssoStale || s.requireAccountRestoreReleased(u) != nil || s.multiTenant() && u.OrgID == "" || orgErr != nil {
-		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
-			return AuthContext{}, false, derr
-		}
-		return AuthContext{}, false, nil
-	}
 	role := u.Role
 	if sess.SSO.Subject != "" && !sess.SSOAppAdmin && role == users.RoleAdmin {
 		role = users.RoleUser
 	}
-	return AuthContext{
+	ac := AuthContext{
 		NativeSendEpoch:    u.NativeSendEpoch,
 		UserID:             u.ID,
 		OrgID:              u.OrgID,
@@ -1505,7 +1549,25 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		// This request authenticated by cookie, so it carries an ambient
 		// credential and csrfCheckOK must enforce the double submit.
 		SessionCSRFToken: sess.CSRFToken,
-	}, true, nil
+	}
+	if detail != nil {
+		detail.user = u
+		detail.sess = sess
+		detail.me = meSnap
+		// Read, never mint: this is a GET the frontend polls on every auth refresh,
+		// and GetOrCreateSubscriberID made each one a file-locked write.
+		if meSnap != nil && meSnap.hasSubID {
+			detail.subscriberID = meSnap.subscriberID
+		} else {
+			detail.subscriberID = s.userSubscriberID(u)
+		}
+		if meSnap != nil && meSnap.hasSettings {
+			detail.setup, detail.setupErr = s.encryptionSetupFromSettings(u, canSetUpKey(u, ac.SSOSession), meSnap.settings, meSnap.settingsErr)
+		} else {
+			detail.setup, detail.setupErr = s.encryptionSetupFor(u, canSetUpKey(u, ac.SSOSession))
+		}
+	}
+	return ac, true, nil
 }
 
 // advanceSessionOnActivity applies activity updates to cur at now (clamped

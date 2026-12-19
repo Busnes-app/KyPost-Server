@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +37,77 @@ func FilePolicy(store *NativeDomainStore) (local []string, warmup bool, err erro
 	// ponytail: KyPost has no first-payment signal yet, so every hosted account
 	// is treated as before its first payment. Replace with the paid-send ramp
 	// (warm-up until 7 days after first payment) when that feed lands.
+	return local, config.HostedBuild, nil
+}
+
+// FilePolicySnapshotPaths lists the config-root documents needed to evaluate
+// FilePolicyFromSnapshot with the same format validation as FilePolicy.
+var FilePolicySnapshotPaths = []string{
+	legacyNativeDomainFile,
+	nativeLifecycleFile,
+	nativeProvisioningFile,
+	NativeDomainsFile,
+}
+
+// FilePolicyFromSnapshot evaluates FilePolicy from a pre-read consistent
+// snapshot of FilePolicySnapshotPaths plus whether NativeAuthorityFile exists.
+// It applies the exact same v3/tombstone format checks and domain decoding as
+// FilePolicy(store).
+func FilePolicyFromSnapshot(docs map[string][]byte, authorityPresent bool) (local []string, warmup bool, err error) {
+	tombstone := false
+	if raw, ok := docs[legacyNativeDomainFile]; ok {
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) == nil && len(doc) == 1 && doc["migratedTo"] == NativeDomainsFile {
+			tombstone = true
+		} else {
+			return nil, false, outboundscan.ErrPending
+		}
+	}
+	classifyStub := func(name string, want map[string]any) int {
+		raw, ok := docs[name]
+		if !ok {
+			return fileAbsent
+		}
+		var got map[string]any
+		if json.Unmarshal(raw, &got) == nil && reflect.DeepEqual(got, want) {
+			return fileStub
+		}
+		return fileData
+	}
+	l := classifyStub(nativeLifecycleFile, lifecycleStubV3)
+	p := classifyStub(nativeProvisioningFile, ledgerStubV3)
+	format := authorityV2
+	switch {
+	case authorityPresent && l == fileStub && p == fileStub:
+		format = authorityV3
+	case authorityPresent && l != fileData && p == fileAbsent:
+		format = authorityFreshCrash
+	case !authorityPresent && l == fileAbsent && p == fileAbsent:
+		format = authorityFresh
+	case authorityPresent || l == fileStub || p == fileStub:
+		return nil, false, outboundscan.ErrPending
+	}
+	if format == authorityV2 {
+		return nil, false, outboundscan.ErrPending
+	}
+	if tombstone {
+		if _, ok := docs[NativeDomainsFile]; !ok {
+			return nil, false, outboundscan.ErrPending
+		}
+		if _, ok := docs[nativeProvisioningFile]; !ok {
+			return nil, false, outboundscan.ErrPending
+		}
+	}
+	domains, err := decodeNativeDomainSetBytes(docs[NativeDomainsFile])
+	if err != nil {
+		return nil, false, outboundscan.ErrPending
+	}
+	local = []string{}
+	for domain, d := range domains.Domains {
+		if d.Established {
+			local = append(local, domain)
+		}
+	}
 	return local, config.HostedBuild, nil
 }
 

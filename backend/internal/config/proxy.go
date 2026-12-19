@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/Busnes-app/ky-primitives/netallow"
@@ -67,4 +68,23 @@ func LoadRateLimitExemptCIDRs() (string, error) {
 		return "", fmt.Errorf("RATE_LIMIT_EXEMPT_CIDRS: %w", err)
 	}
 	return l.String(), nil
+}
+
+// DefaultSSOStartPerMinute is the per-address SSO sign-in start rate: an office of 200
+// behind one NAT address signs in within a minute.
+const DefaultSSOStartPerMinute = 300
+
+// SSOStartPerMinute reads KYPOST_SSO_START_PER_MINUTE, the SSO sign-in starts one
+// address (IPv4, or IPv6 /64) may begin per minute; unset is DefaultSSOStartPerMinute.
+// Anything but a whole number from 1 refuses startup.
+func SSOStartPerMinute() (int, error) {
+	raw := strings.TrimSpace(os.Getenv("KYPOST_SSO_START_PER_MINUTE"))
+	if raw == "" {
+		return DefaultSSOStartPerMinute, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, errors.New("KYPOST_SSO_START_PER_MINUTE must be a whole number of sign-ins per minute, at least 1")
+	}
+	return n, nil
 }
