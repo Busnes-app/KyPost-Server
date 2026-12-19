@@ -108,14 +108,14 @@ func (s *Server) handlePoWChallenge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "proof-of-work is not enabled", http.StatusNotFound)
 		return
 	}
-	// The exact address for the challenge binding below, and its /64 for the two
-	// budgets — an IPv6 client can otherwise mint a fresh budget per request by
+	// The exact address for the challenge binding below, and its limiterAddr bucket
+	// (IPv4, or IPv6 by its /64) for the two budgets — an IPv6 client can otherwise mint a fresh budget per request by
 	// rotating inside its own prefix. The binding stays on the full address on
 	// purpose: it is what stops a cheap challenge fetched from one address being
 	// spent from an escalated one, and a client whose address moves mid-solve is
 	// refunded by handleLogin rather than penalised.
 	ip := clientIP(r)
-	budgetKey := lockoutKeyForIP(ip)
+	budgetKey := s.limiterAddr(r)
 	if !s.officeDraw(r, s.officePoW) {
 		if ok, retryAfter := s.powChallenges.allow(budgetKey); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retryAfter.Seconds()))))

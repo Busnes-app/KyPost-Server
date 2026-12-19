@@ -114,7 +114,7 @@ func forwardedClient(r *http.Request, header string) string {
 // clientIP is the caller's address: from clientIPHeader when the peer is a
 // trusted proxy, else the peer itself. The other header is never read, since a
 // proxy passes unknown headers through from the client. Lockout callers must
-// fold it with lockoutKeyForIP.
+// use limiterAddr instead.
 func clientIP(r *http.Request) string {
 	if proxyHeadersTrusted(r) {
 		if ip := forwardedClient(r, clientIPHeader); ip != "" {
@@ -128,45 +128,33 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// lockoutKeyForIP normalizes an address for use as a lockout or rate-limit map
-// key, collapsing IPv6 onto its /64 prefix and passing IPv4 through unchanged.
+// limiterAddr is the client's part of every per-address lockout and rate-limit key: the
+// ky-primitives iphash bucket token of clientIP (IPv4 as is, IPv6 by its /64) under this
+// server's in-memory key, which rotates every 24 hours. No raw address, and no plain hash
+// of one, reaches a limiter map or the shared security_windows table: a SHA-256 of an
+// IPv4 address is reversed by hashing all 2^32 of them.
 //
-// Every key in this package is a budget of N attempts per window, which bounds
-// an attacker only if acquiring the next key costs something. For IPv4 it does;
-// for IPv6 it costs nothing — the smallest allocation a residential ISP hands
-// out is a /64, so one visitor holds 2^64 addresses and SLAAC privacy extensions
-// already rotate through them unprompted. Keyed on the full address, every
-// control here is defeated by one `ip -6 addr add`.
+// Every key in this package is a budget of N attempts per window, which bounds an
+// attacker only if acquiring the next key costs something. For IPv4 it does; for IPv6 it
+// costs nothing — the smallest allocation a residential ISP hands out is a /64, so one
+// visitor holds 2^64 addresses and SLAAC privacy extensions already rotate through them.
+// /64 and not /56 or /48: a /64 is the one length guaranteed to belong to a single
+// subscriber (RFC 6177); a /48 key puts unrelated people in one bucket.
 //
-// /64 and not /56 or /48: a /64 is the one length guaranteed to belong to a
-// single subscriber, being the smallest SLAAC-capable unit and the minimum
-// assignment RFC 6177 tells ISPs to make. Masking further would be closer to one
-// budget per subscriber, but on a provider handing /64s to distinct customers a
-// /48 key puts unrelated people in one bucket, where a stranger's failures lock
-// you out.
+// ponytail: each replica hashes under its own key, so on PostgreSQL every per-address
+// window (and every account+address window) binds per replica: N replicas give an address
+// N× its budget, and a key rotation starts fresh windows. Address-free limits (the
+// instance login budget, per-account lockouts, office budgets) stay shared. Upgrade path:
+// a replica-shared ephemeral key that is never written down.
 //
-// Deliberately NOT applied where the caller's real address is wanted: logging,
-// the MFA push's ipAddress, /api/status's clientIp, the address handed to a
-// CAPTCHA provider (Turnstile's siteverify wants a real remoteip), and the
-// proof-of-work challenge binding, which compares the exact address a challenge
-// was issued to.
-func lockoutKeyForIP(ip string) string {
-	parsed := net.ParseIP(strings.TrimSpace(ip))
-	if parsed == nil {
-		// Not an address at all: an empty RemoteAddr from a synthetic request, or
-		// a value some future caller passed in. Pass it through rather than
-		// collapsing every unparseable value onto one shared key.
-		return ip
+// Deliberately NOT applied where the caller's real address is wanted in memory: the MFA
+// push's ipAddress, /api/status's clientIp, the address handed to a CAPTCHA provider, the
+// proof-of-work challenge binding and office-network matching.
+func (s *Server) limiterAddr(r *http.Request) string {
+	if s.ipHasher == nil {
+		return ""
 	}
-	if v4 := parsed.To4(); v4 != nil {
-		// Canonical 4-byte form, so ::ffff:203.0.113.7 and 203.0.113.7 are one
-		// key rather than two budgets for one host.
-		return v4.String()
-	}
-	// Suffixed because this is a prefix and not an address. Without it a log line
-	// or a test failure reads as though a caller connected from 2001:db8:1:2::,
-	// and the value would be indistinguishable from a client that really did.
-	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	return s.ipHasher.HashBucket(clientIP(r))
 }
 
 // parseClientAddr normalizes a proxy-supplied address, returning "" if it is not

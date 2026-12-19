@@ -51,7 +51,7 @@ func (s *Server) confirmAccountCredential(w http.ResponseWriter, r *http.Request
 	if !s.confirmAccountCredentialNoRecord(w, r, userID, authSecret) {
 		return false
 	}
-	s.passwordChangeLockout.recordSuccess(stepUpLockoutKey(userID, r))
+	s.passwordChangeLockout.recordSuccess(s.stepUpLockoutKey(userID, r))
 	return true
 }
 
@@ -69,8 +69,8 @@ func (s *Server) confirmAccountCredential(w http.ResponseWriter, r *http.Request
 // A password is a high-entropy secret, so it can be throttled the way
 // handleChangePassword throttles the same secret: per (account, address). The
 // two counters guard different things and must not be shared.
-func stepUpLockoutKey(userID string, r *http.Request) string {
-	return clampLockoutKeyComponent(userID) + "\x00" + lockoutKeyForIP(clientIP(r))
+func (s *Server) stepUpLockoutKey(userID string, r *http.Request) string {
+	return clampLockoutKeyComponent(userID) + "\x00" + s.limiterAddr(r)
 }
 
 // confirmAccountCredentialNoRecord is confirmAccountCredential without clearing
@@ -88,7 +88,7 @@ func (s *Server) confirmAccountCredentialNoRecord(w http.ResponseWriter, r *http
 		http.Error(w, "user unavailable", http.StatusInternalServerError)
 		return false
 	}
-	lockKey := stepUpLockoutKey(userID, r)
+	lockKey := s.stepUpLockoutKey(userID, r)
 	allowed, _, strike := s.passwordChangeLockout.tryAttempt(lockKey)
 	if !allowed {
 		http.Error(w, "too many attempts, try again later", http.StatusTooManyRequests)

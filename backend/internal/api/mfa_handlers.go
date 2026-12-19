@@ -139,7 +139,7 @@ func (s *Server) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 	// and a password change clears no MFA state, so it survived the victim's
 	// own remediation. Checked here rather than at setup because handing out a
 	// secret is harmless; committing it is not.
-	allowed, retryAfter, strike := s.loginLockout.tryAttempt(mfaConfirmLockoutKey(ac, r))
+	allowed, retryAfter, strike := s.loginLockout.tryAttempt(s.mfaConfirmLockoutKey(ac, r))
 	if !allowed {
 		retrySeconds := int(retryAfter.Seconds()) + 1
 		w.Header().Set("Retry-After", strconv.Itoa(retrySeconds))
@@ -162,7 +162,7 @@ func (s *Server) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
 		return
 	}
-	s.loginLockout.recordSuccess(mfaConfirmLockoutKey(ac, r))
+	s.loginLockout.recordSuccess(s.mfaConfirmLockoutKey(ac, r))
 	if u.TOTPEnabled {
 		http.Error(w, "two-factor auth is already enabled", http.StatusConflict)
 		return
@@ -274,7 +274,7 @@ func (s *Server) requirePasswordConfirm(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return users.User{}, false
 	}
-	allowed, retryAfter, strike := s.loginLockout.tryAttempt(mfaConfirmLockoutKey(ac, r))
+	allowed, retryAfter, strike := s.loginLockout.tryAttempt(s.mfaConfirmLockoutKey(ac, r))
 	if !allowed {
 		retrySeconds := int(retryAfter.Seconds()) + 1
 		w.Header().Set("Retry-After", strconv.Itoa(retrySeconds))
@@ -313,7 +313,7 @@ func (s *Server) requirePasswordConfirm(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
 		return users.User{}, false
 	}
-	s.loginLockout.recordSuccess(mfaConfirmLockoutKey(ac, r))
+	s.loginLockout.recordSuccess(s.mfaConfirmLockoutKey(ac, r))
 	return u, true
 }
 
@@ -346,6 +346,6 @@ func (s *Server) newRecoveryCodes(_ context.Context) (plaintext []string, hashes
 //
 // Same shape as deviceLockoutKey and handleChangePassword's: the account
 // identifier, a NUL, and the IP folded to a /64 for IPv6.
-func mfaConfirmLockoutKey(ac AuthContext, r *http.Request) string {
-	return ac.UserID + "\x00" + lockoutKeyForIP(clientIP(r))
+func (s *Server) mfaConfirmLockoutKey(ac AuthContext, r *http.Request) string {
+	return ac.UserID + "\x00" + s.limiterAddr(r)
 }

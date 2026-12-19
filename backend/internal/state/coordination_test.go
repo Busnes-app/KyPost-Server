@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -571,5 +572,45 @@ func TestLeasedWriteAfterTakeoverWritesNothing(t *testing.T) {
 	}
 	if err := b.RecordProcessedDecisionUnder(&Lease{Key: old.Key, Holder: "host-b", Window: time.Minute}, d); err != nil {
 		t.Fatal("the holder's own record:", err)
+	}
+}
+
+// The schema purges every lockout, budget and meter window keyed the old way (a SHA-256 of a
+// raw client address, alone or after an account), and keeps current k2 keys and every other
+// window.
+func TestSchemaPurgesAddressWindows(t *testing.T) {
+	s, _ := twoReplicas(t)
+	ctx := context.Background()
+	old := []string{
+		"lockout:login-ip:" + strings.Repeat("a", 64),
+		"budget:office-login:" + strings.Repeat("b", 64),
+		"meter:login-params:" + strings.Repeat("c", 64),
+		"meter:pow-escalation:" + strings.Repeat("d", 64) + ":" + strings.Repeat("e", 64),
+	}
+	kept := []string{
+		"lockout:login-ip:k2:" + strings.Repeat("a", 64),
+		"meter:pow-escalation:k2:" + strings.Repeat("d", 64) + ":" + strings.Repeat("e", 64),
+		"push-org:" + strings.Repeat("f", 64), "push-install",
+	}
+	for _, key := range append(slices.Clone(old), kept...) {
+		if _, _, _, err := s.TakeAttempt(ctx, key, 5, time.Hour); err != nil {
+			t.Fatal(key, err)
+		}
+	}
+	if !strings.Contains(pgSchema, purgeAddressWindows) {
+		t.Fatal("the Postgres schema does not run the purge")
+	}
+	if _, err := s.db.ExecContext(ctx, purgeAddressWindows); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range old {
+		if hits, _, err := s.AttemptHits(ctx, key); err != nil || hits != 0 {
+			t.Errorf("%s survived the purge (%d, %v)", key, hits, err)
+		}
+	}
+	for _, key := range kept {
+		if hits, _, err := s.AttemptHits(ctx, key); err != nil || hits != 1 {
+			t.Errorf("%s was purged (%d, %v)", key, hits, err)
+		}
 	}
 }

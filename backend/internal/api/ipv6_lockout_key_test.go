@@ -1,70 +1,43 @@
 package api
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
 
 // An IPv6 client holds a whole /64 — the smallest allocation a residential ISP
 // hands out — and SLAAC privacy extensions already rotate through it unasked.
-// Keyed on the full address, every budget in this package resets for free at each
-// new one, which is the same "attempts per key" control IPv4 callers cannot
-// escape. lockoutKeyForIP folds IPv6 to its /64 so the budget follows the
-// subscriber rather than the address.
-func TestLockoutKeyForIP(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"IPv4 passes through", "203.0.113.7", "203.0.113.7"},
-		{
-			// Otherwise one host spends two budgets depending on how it reached us.
-			"IPv4-mapped IPv6 folds onto the IPv4 key",
-			"::ffff:203.0.113.7", "203.0.113.7",
-		},
-		{"IPv6 masks to its /64", "2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"},
-		{"IPv6 already on the prefix", "2001:db8:1:2::", "2001:db8:1:2::/64"},
-		{"loopback", "::1", "::/64"},
-		{
-			// The value is a prefix, not an address, and has to be readable as one
-			// in a log line or a test failure.
-			"the key is suffixed so it cannot be read as an address",
-			"2001:db8::dead:beef", "2001:db8::/64",
-		},
-		{
-			// Not an address: a synthetic request with an empty RemoteAddr, say.
-			// Passed through rather than collapsed onto one shared key with every
-			// other unparseable value.
-			"unparseable passes through", "not-an-ip", "not-an-ip",
-		},
-		{"empty passes through", "", ""},
-		{"surrounding space is ignored", "  2001:db8:1:2::9  ", "2001:db8:1:2::/64"},
+// limiterAddr folds IPv6 to its /64 so the budget follows the subscriber rather
+// than the address, and never returns the address itself or a plain hash of it.
+func TestLimiterAddrFoldsPrefixesAndHidesTheAddress(t *testing.T) {
+	srv := newTestServer(t)
+	key := func(remote string) string {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = remote
+		return srv.limiterAddr(req)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := lockoutKeyForIP(tc.in); got != tc.want {
-				t.Errorf("lockoutKeyForIP(%q) = %q, want %q", tc.in, got, tc.want)
+	v4 := key("203.0.113.7:1")
+	if v4 != key("[::ffff:203.0.113.7]:2") {
+		t.Error("an IPv4-mapped address spent a second budget for one host")
+	}
+	first, second, other := key("[2001:db8:aaaa:1::1]:1"), key("[2001:db8:aaaa:1:ffff:ffff:ffff:ffff]:1"), key("[2001:db8:aaaa:2::1]:1")
+	if first != second {
+		t.Error("addresses in one /64 got different keys: an IPv6 caller resets its budget by rotating inside its prefix")
+	}
+	if first == other || v4 == first || v4 == key("203.0.113.8:1") {
+		t.Error("two subscribers share a key, so a stranger's failures lock you out")
+	}
+	for _, k := range []string{v4, first, other} {
+		if !strings.HasPrefix(k, "iph_") {
+			t.Errorf("limiter key %q is not an iphash token", k)
+		}
+		for _, trace := range []string{"203.0.113", "2001:db8", sha256Hex("203.0.113.7"), sha256Hex("2001:db8:aaaa:1::/64")} {
+			if strings.Contains(k, trace) {
+				t.Errorf("limiter key %q holds %q", k, trace)
 			}
-		})
-	}
-}
-
-// Two addresses in one /64 must share a budget, and two /64s must not. The second
-// half is what stops this from being a fix that trades one bug for a worse one:
-// masking too far would put unrelated subscribers in one bucket, where a
-// stranger's failures lock you out.
-func TestLockoutKeyForIPSeparatesPrefixesNotAddresses(t *testing.T) {
-	const (
-		first  = "2001:db8:aaaa:1::1"
-		second = "2001:db8:aaaa:1:ffff:ffff:ffff:ffff"
-		other  = "2001:db8:aaaa:2::1"
-	)
-	if lockoutKeyForIP(first) != lockoutKeyForIP(second) {
-		t.Errorf("addresses in one /64 got different keys (%q vs %q): an IPv6 caller "+
-			"resets its budget by rotating inside its own prefix",
-			lockoutKeyForIP(first), lockoutKeyForIP(second))
-	}
-	if lockoutKeyForIP(first) == lockoutKeyForIP(other) {
-		t.Errorf("two different /64s share the key %q: unrelated subscribers land in "+
-			"one bucket, so a stranger's failures lock you out", lockoutKeyForIP(first))
+		}
 	}
 }
 

@@ -126,7 +126,7 @@ func (s *Server) handleSSOBackchannelLogout(w http.ResponseWriter, r *http.Reque
 	}
 	revoked += again
 	if s.loginParamsLimiter != nil {
-		s.loginParamsLimiter.refund(lockoutKeyForIP(clientIP(r)), gen)
+		s.loginParamsLimiter.refund(s.limiterAddr(r), gen)
 	}
 	s.logger.Info("SSO back-channel logout applied", "jti", claims.JWTID, "sessions", strconv.Itoa(revoked))
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})

@@ -194,17 +194,17 @@ func (c *deviceSecretCache) delete(deviceID string) {
 }
 
 // deviceUnknownLockoutKey meters unknown device IDs per client source (IPv6
-// addresses share their /64 budget via lockoutKeyForIP). Unknown-ID floods
+// addresses share their /64 budget via limiterAddr). Unknown-ID floods
 // stay isolated from known paired devices behind the same NAT or /64.
 func (s *Server) deviceUnknownLockoutKey(r *http.Request) string {
-	return deviceUnknownLockoutPrefix + lockoutKeyForIP(clientIP(r))
+	return deviceUnknownLockoutPrefix + s.limiterAddr(r)
 }
 
 // deviceKnownLockoutKey meters failed secret verification for an existing
 // device per (client source, deviceID), preventing both shared-NAT self-lockout
 // across distinct devices and remote victim-wide lockout.
 func (s *Server) deviceKnownLockoutKey(r *http.Request, deviceID string) string {
-	return deviceKnownLockoutPrefix + lockoutKeyForIP(clientIP(r)) + ":" + deviceID
+	return deviceKnownLockoutPrefix + s.limiterAddr(r) + ":" + deviceID
 }
 
 // retryAfterKDFBusy is the retryAfter deviceAuthFromRequest returns when the

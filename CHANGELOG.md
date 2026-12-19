@@ -35,6 +35,8 @@ version.
 
 ### Security
 
+- Store limiter keys as rotating hashes. Every per-address lockout and rate limit (sign-in, step-up, MFA confirm, device credentials, login-params, proof-of-work, MCP, WKD, push polls, SES and TLS-pin) keys on the in-memory `iphash` bucket token (IPv4, or IPv6 by its /64), which rotates every 24 hours. The PostgreSQL shared table no longer holds a SHA-256 of a client address, and the schema purges the windows earlier versions wrote. On PostgreSQL each replica hashes under its own key, so per-address windows count per replica; the instance sign-in budget and per-account lockouts stay shared.
+
 - Update the standalone IMAP module to golang.org/x/net v0.64.0 for GO-2026-7051 and GO-2026-7052. The server already used that version.
 
 ### Added

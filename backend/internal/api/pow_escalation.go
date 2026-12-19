@@ -77,7 +77,7 @@ func (e *powEscalationEntry) total() int {
 // is issued before the user has typed a username.
 //
 // ponytail: the outer key is still the client IP, as a /64 for IPv6 (see
-// lockoutKeyForIP). Ceiling: an attacker rotating across DIFFERENT prefixes gets
+// limiterAddr). Ceiling: an attacker rotating across DIFFERENT prefixes gets
 // base difficulty at each, and everyone behind one shared address shares one
 // budget. Rotation inside a single IPv6 prefix no longer buys anything, which is
 // the case that was free. Upgrade path: none planned — narrowing
@@ -98,7 +98,7 @@ type powEscalation struct {
 // difficulty is one range sum.
 func powSharedPrefix(ip string) string {
 	sum := sha256.Sum256([]byte(ip))
-	return "meter:pow-escalation:" + hex.EncodeToString(sum[:]) + ":"
+	return "meter:pow-escalation:" + sharedKeyTag + hex.EncodeToString(sum[:]) + ":"
 }
 
 func powSharedKey(ip, account string) string {

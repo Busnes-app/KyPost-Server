@@ -272,7 +272,7 @@ func (s *Server) ssoMeter(w http.ResponseWriter, r *http.Request) (bool, int64) 
 	if s.loginParamsLimiter == nil {
 		return false, 0
 	}
-	ok, wait, gen := s.loginParamsLimiter.allowGen(lockoutKeyForIP(clientIP(r)))
+	ok, wait, gen := s.loginParamsLimiter.allowGen(s.limiterAddr(r))
 	if ok {
 		return false, gen
 	}
@@ -450,7 +450,7 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 	if u.TOTPEnabled && !s.confirmSecondFactor(w, r, u, strings.TrimSpace(req.Code)) {
 		return
 	}
-	s.passwordChangeLockout.recordSuccess(stepUpLockoutKey(ac.UserID, r))
+	s.passwordChangeLockout.recordSuccess(s.stepUpLockoutKey(ac.UserID, r))
 	s.mfaLockout.recordSuccess(ac.UserID)
 
 	// The flow is built BEFORE the grant, so a failure here — discovery, PKCE,

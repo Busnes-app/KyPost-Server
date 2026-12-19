@@ -32,7 +32,7 @@ func TestBackupRoutesRequireAdminCSRFAndCredential(t *testing.T) {
 	routes := map[string]string{"run": "POST", "drill": "POST", "export-capsule": "POST", "pair-remote": "POST", "pin-key": "POST", "pairing": "DELETE", "schedule": "PUT"}
 	for path, method := range routes {
 		t.Run(path, func(t *testing.T) {
-			srv.passwordChangeLockout.recordSuccess(clampLockoutKeyComponent(admin.ID) + "\x00" + lockoutKeyForIP("192.0.2.1"))
+			srv.passwordChangeLockout.recordSuccess(clampLockoutKeyComponent(admin.ID) + "\x00" + srv.ipHasher.HashBucket("192.0.2.1"))
 			for _, c := range []struct {
 				token, csrf, body string
 				want              int

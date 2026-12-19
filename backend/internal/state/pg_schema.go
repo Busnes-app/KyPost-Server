@@ -102,6 +102,7 @@ CREATE INDEX IF NOT EXISTS calendar_sealed_sends_expiry ON calendar_sealed_sends
 CREATE TABLE IF NOT EXISTS ooo_senders (sender TEXT PRIMARY KEY, period TEXT NOT NULL, at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS security_windows (key TEXT PRIMARY KEY, hits BIGINT NOT NULL, expires_at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS security_windows_expiry ON security_windows(expires_at);
+` + purgeAddressWindows + `
 CREATE TABLE IF NOT EXISTS spent_challenges (salt TEXT PRIMARY KEY, expires_at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS spent_challenges_expiry ON spent_challenges(expires_at);
 CREATE TABLE IF NOT EXISTS replay_ids (id TEXT PRIMARY KEY, attempt TEXT NOT NULL, expires_at BIGINT NOT NULL);
@@ -140,6 +141,12 @@ CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devic
 ALTER TABLE spam_report_intents ADD COLUMN IF NOT EXISTS move_next_attempt_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE spam_report_cancel_fences ADD COLUMN IF NOT EXISTS move_next_attempt_at BIGINT NOT NULL DEFAULT 0;
 `
+
+// purgeAddressWindows drops the lockout, budget and meter windows written before limiter
+// keys became rotating iphash tokens: their keys were SHA-256 of raw client addresses, which
+// hashing every IPv4 address reverses. Current keys carry the k2 tag (api sharedKey), so a
+// later rerun of pgSchema only drops untagged keys an older replica wrote.
+const purgeAddressWindows = `DELETE FROM security_windows WHERE (key LIKE 'lockout:%' OR key LIKE 'budget:%' OR key LIKE 'meter:%') AND key NOT LIKE '%:k2:%';`
 
 // Kind is the catalog kind of a state.db.
 const Kind = "state"

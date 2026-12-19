@@ -208,7 +208,7 @@ func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httpt
 	}
 	// A refused credential confirmation strikes the caller's step-up lockout; clear it so
 	// the next call is answered on its own merits.
-	fx.srv.passwordChangeLockout.recordSuccess(stepUpLockoutKey(fx.a.ID, httptest.NewRequest(http.MethodGet, "/", nil)))
+	fx.srv.passwordChangeLockout.recordSuccess(fx.srv.stepUpLockoutKey(fx.a.ID, httptest.NewRequest(http.MethodGet, "/", nil)))
 	var header map[string]string
 	if c.header != "" {
 		header = map[string]string{c.header: id}
