@@ -97,7 +97,7 @@ func PoolMinConns(size int) (int, error) {
 		return min(size, defaultWarmFloor), nil
 	}
 	n, err := strconv.Atoi(raw)
-	if err != nil || n < 0 || n > size {
+	if err != nil || n < 0 || n > 1000 || n > size {
 		return 0, fmt.Errorf("%s must be a whole number from 0 to %d (%s)", EnvMinConns, size, EnvPoolSize)
 	}
 	return n, nil

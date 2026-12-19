@@ -7,6 +7,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -127,10 +128,13 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	if _, set := cfg.RuntimeParams["search_path"]; set {
 		return nil, errors.New("the database URL must not set search_path")
 	}
-	if opts.MaxConns < 1 {
-		return nil, errors.New("database pool size must be at least 1")
+	if opts.MaxConns < 1 || opts.MaxConns > math.MaxInt32 {
+		return nil, errors.New("database pool size must be between 1 and 2147483647")
 	}
 	minConns := max(0, min(opts.MinConns, opts.MaxConns))
+	if minConns > math.MaxInt32 {
+		minConns = math.MaxInt32
+	}
 	cfg.RuntimeParams["search_path"] = Unscoped
 	pc, err := pgxpool.ParseConfig("")
 	if err != nil {
