@@ -69,7 +69,7 @@ func (s *Server) handleSSOConfig(w http.ResponseWriter, r *http.Request) {
 	if s.multiTenant() {
 		view["hosted"] = true
 	} else if settings.Enabled && r.URL.Query().Get("browser") == "1" {
-		if s.ssoRateLimited(w, r) {
+		if s.ssoStartLimited(w, r, "sso-config") {
 			return
 		}
 		view["domainRouting"] = len(s.ssoLoginDomains(r.Context(), settings)) > 0
@@ -258,6 +258,37 @@ func (s *Server) ssoRateLimited(w http.ResponseWriter, r *http.Request) bool {
 	return !s.officeDraw(r, s.officeLoginParams) && s.ssoMetered(w, r)
 }
 
+// ssoStartLimited meters a pure SSO sign-in start — the login route, the browser's
+// domain-routing probe and the email-first route, each its own bucket so one sign-in
+// spends one token from each — at KYPOST_SSO_START_PER_MINUTE per address (IPv4, or
+// IPv6 /64), and answers 429 when the caller is over it. Generous because a whole
+// office signs in from one NAT address; what a start can allocate is bounded by
+// ssoStates.admit instead. Steps that register or bind something (native sign-on, the
+// native exchange, keyring binding) and an unissued callback keep ssoRateLimited.
+//
+// An allowlisted office network skips it while the shared office budget lasts.
+func (s *Server) ssoStartLimited(w http.ResponseWriter, r *http.Request, route string) bool {
+	if s.officeDraw(r, s.officeLoginParams) {
+		return false
+	}
+	ok, wait := s.ssoStartLimiter.allow(route + ":" + s.ssoClient(r))
+	if ok {
+		return false
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+	http.Error(w, "too many sign-in attempts right now, try again shortly", http.StatusTooManyRequests)
+	return true
+}
+
+// ssoClient is the caller's address bucket (IPv4, or IPv6 /64) as an ephemeral keyed
+// hash, for the in-memory SSO start accounting; the address itself is never kept.
+func (s *Server) ssoClient(r *http.Request) string {
+	if s.ipHasher == nil {
+		return ""
+	}
+	return s.ipHasher.HashBucket(clientIP(r))
+}
+
 // ssoMetered is ssoRateLimited without the office-network exemption, for the
 // SSO requests that are not a sign-in: spending another session's link grant,
 // and the identity provider's back-channel logout.
@@ -353,7 +384,7 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.ssoRateLimited(w, r) {
+	if s.ssoStartLimited(w, r, "sso-login") {
 		return
 	}
 
@@ -369,11 +400,21 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	client := s.ssoClient(r)
+	if err := s.ssoStates.admit(client, time.Now()); err != nil {
+		code, retry := http.StatusTooManyRequests, "60"
+		if errors.Is(err, errSSOPendingFull) {
+			code, retry = http.StatusServiceUnavailable, "30"
+		}
+		w.Header().Set("Retry-After", retry)
+		http.Error(w, "too many sign-ins in progress right now, try again shortly", code)
+		return
+	}
 	authorizeURL, state, ok := s.startSSOFlow(w, r, settings, mode, false, loginHint, keyringPK)
 	if !ok {
 		return // startSSOFlow wrote the response
 	}
-	s.ssoStates.add(state, time.Now())
+	s.ssoStates.add(state, client, time.Now())
 	if loopMarker != "" {
 		writeSSOLoopCookie(w, loopMarker, int(ssoroute.LoopWindow/time.Second))
 	}
