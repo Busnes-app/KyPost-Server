@@ -151,7 +151,6 @@ func (r *receivingRuntime) importCoordinator(ctx context.Context, holders []stri
 		// If every pending mailbox was skipped for fairness and nothing else is
 		// running, clear skip so a single active mailbox does not sit idle 5s.
 		if len(ready) == 0 && len(mailboxes) > 0 && len(inFlight) == 0 && len(skip) > 0 {
-			skip = nil
 			skippedPending = false
 			ready = mailboxes
 		}
