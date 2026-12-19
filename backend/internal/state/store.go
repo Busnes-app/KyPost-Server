@@ -34,6 +34,7 @@ type Store struct {
 	sesCellEval atomic.Int64
 	// sesSwept is when SweepSES last ran (Unix seconds).
 	sesSwept atomic.Int64
+	closed   atomic.Bool
 }
 
 // Native notification delivery modes. "push" (the default) sends via the
@@ -300,10 +301,27 @@ func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
 // wants the fd back now. Safe to call twice, and safe while another goroutine
 // still holds the Store — which is why the idle-store eviction does NOT call it.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return nil
+	}
+	s.closed.Store(true)
+	if s.db == nil {
 		return nil
 	}
 	return s.db.Close()
+}
+
+// BaseDir returns the store's state directory.
+func (s *Store) BaseDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.baseDir
+}
+
+// Closed reports whether Close has been called on this handle.
+func (s *Store) Closed() bool {
+	return s == nil || s.closed.Load()
 }
 
 // path/decisionsPath name the legacy JSON files. They exist only so the

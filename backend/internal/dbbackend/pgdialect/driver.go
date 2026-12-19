@@ -7,6 +7,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -109,10 +110,17 @@ var poolCleanReads sync.Map // *pgxpool.Pool -> *sync.Map
 // Test-observable reset counters (pgdialect tests only).
 var lightResetCount, fullResetCount atomic.Int64
 
-// NewPool is a process's one pool of server connections: size connections at most, every one
-// opened at start and kept open (warm) when warm is set. Connections start Unscoped, and every
-// release resets them (resetSQL). Each borrow scopes its connection (NewConnector).
-func NewPool(rawURL string, size int, warm bool) (*pgxpool.Pool, error) {
+// PoolOptions controls a shared pgxpool's connection sizing and idle reclamation.
+type PoolOptions struct {
+	MaxConns        int
+	MinConns        int           // connections opened at start and kept warm while idle
+	MaxConnIdleTime time.Duration // when > 0, closes idle burst connections above MinConns
+}
+
+// NewPool opens a process's shared pgxpool with bounded warm floor (MinConns),
+// burst ceiling (MaxConns), and optional idle burst reclamation (MaxConnIdleTime).
+// Connections start Unscoped and every release resets them (resetSQL / lightResetSQL).
+func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	cfg, err := Config(rawURL)
 	if err != nil {
 		return nil, err
@@ -120,20 +128,35 @@ func NewPool(rawURL string, size int, warm bool) (*pgxpool.Pool, error) {
 	if _, set := cfg.RuntimeParams["search_path"]; set {
 		return nil, errors.New("the database URL must not set search_path")
 	}
+	if opts.MaxConns < 1 || opts.MaxConns > math.MaxInt32 {
+		return nil, errors.New("database pool size must be between 1 and 2147483647")
+	}
+	minConns := max(0, min(opts.MinConns, opts.MaxConns))
+	if minConns > math.MaxInt32 {
+		minConns = math.MaxInt32
+	}
 	cfg.RuntimeParams["search_path"] = Unscoped
 	pc, err := pgxpool.ParseConfig("")
 	if err != nil {
 		return nil, err
 	}
 	pc.ConnConfig = cfg
-	pc.MaxConns = int32(size)
-	if warm {
-		pc.MinConns = int32(size)
+	pc.MaxConns = int32(opts.MaxConns)
+	pc.MinConns = int32(minConns)
+	if opts.MaxConnIdleTime > 0 {
+		pc.MaxConnIdleTime = opts.MaxConnIdleTime
+		if opts.MaxConnIdleTime < pc.HealthCheckPeriod {
+			pc.HealthCheckPeriod = max(50*time.Millisecond, opts.MaxConnIdleTime/2)
+		}
 	}
 	if testing.Testing() {
-		// A synctest bubble's clock runs years ahead: no lifetime expiry, so a borrow in a
-		// bubble never closes a connection the process opened (puddle's WaitGroup).
+		// A synctest bubble's clock runs years ahead: no lifetime or default idle
+		// expiry, so a borrow in a bubble never closes a connection the process
+		// opened (puddle's WaitGroup).
 		pc.MaxConnLifetime = 0
+		if opts.MaxConnIdleTime == 0 {
+			pc.MaxConnIdleTime = 0
+		}
 	}
 	cleanReads := &sync.Map{}
 	pc.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
@@ -172,32 +195,35 @@ func NewPool(rawURL string, size int, warm bool) (*pgxpool.Pool, error) {
 		return nil, err
 	}
 	poolCleanReads.Store(p, cleanReads)
-	if !warm {
+	if minConns == 0 {
 		return p, nil
 	}
-	fill(p, size)
+	waitWarm(p, minConns)
 	return p, nil
 }
 
-// fill opens a warm pool's connections before its first borrow, so a borrow never waits
-// on a connect (nor, in a test, creates one inside a synctest bubble). A connect that fails
-// is left to the pool's health check.
-func fill(p *pgxpool.Pool, size int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	held := make(chan *pgxpool.Conn, size)
-	var wg sync.WaitGroup
-	for range size {
-		wg.Go(func() {
-			if c, err := p.Acquire(ctx); err == nil {
-				held <- c
-			}
-		})
-	}
-	wg.Wait()
-	close(held)
-	for c := range held {
-		c.Release()
+// waitWarm waits briefly for pgxpool's own startup createIdleResources(MinConns)
+// to open minConns warm idle connections before the first borrow, without racing
+// Acquire against createIdleResources (which would double-open connections when
+// MinConns < MaxConns). If startup connects fail or finish short of minConns, it
+// returns promptly once construction stops and leaves recovery to the pool's
+// health check.
+func waitWarm(p *pgxpool.Pool, minConns int) {
+	start := time.Now()
+	deadline := start.Add(2 * time.Second)
+	sawActivity := false
+	for time.Now().Before(deadline) {
+		st := p.Stat()
+		if int(st.IdleConns()) >= minConns {
+			return
+		}
+		if st.ConstructingConns() > 0 || st.TotalConns() > 0 || st.NewConnsCount() > 0 {
+			sawActivity = true
+		}
+		if st.ConstructingConns() == 0 && (sawActivity || time.Since(start) >= 50*time.Millisecond) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

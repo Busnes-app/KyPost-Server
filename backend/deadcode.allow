@@ -47,6 +47,7 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FreshDatabaseForT
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CatalogUnderForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.RemoveFileForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.OnPostgresTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SharedAcquireCountForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SkipOnPostgres
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.RequirePostgres
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsolateForTest

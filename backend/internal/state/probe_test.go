@@ -43,7 +43,7 @@ func (g *gatedConn) Ping(ctx context.Context) error {
 func gatedLockConn(t *testing.T) (*sql.Conn, *gatedConnector) {
 	t.Helper()
 	dbbackend.RequirePostgres(t)
-	pool, err := pgdialect.NewPool(os.Getenv(dbbackend.EnvTestURL), 4, false)
+	pool, err := pgdialect.NewPool(os.Getenv(dbbackend.EnvTestURL), pgdialect.PoolOptions{MaxConns: 4})
 	if err != nil {
 		t.Fatal(err)
 	}

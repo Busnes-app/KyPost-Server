@@ -401,7 +401,7 @@ func relayedStore(t *testing.T, dir string) (*Store, *pgtest.Relay) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := pgdialect.NewPool(relay.URL(t, raw), 4, false)
+	p, err := pgdialect.NewPool(relay.URL(t, raw), pgdialect.PoolOptions{MaxConns: 4})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -148,9 +148,12 @@ type Server struct {
 	// fence sessions and starve inner queries past the sender's timeout.
 	// syncRoutineSlots caps non-security events (creates / active updates) to
 	// cap(syncWebhookSlots)-1 so at least one slot stays reserved for security
-	// events (disable, delete, mfa_reset, erased).
+	// events (disable, delete, mfa_reset, erased, role removals).
 	syncWebhookSlots chan struct{}
 	syncRoutineSlots chan struct{}
+	// disableAuthBatchPG forces currentUserDetail onto the unbatched path in
+	// parity and regression tests.
+	disableAuthBatchPG bool
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error
