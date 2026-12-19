@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -375,7 +377,7 @@ func TestBorrowScopingIsBounded(t *testing.T) {
 	RequirePostgres(t)
 	raw := current().url
 	relay := pgtest.NewRelay(t, pgtest.Target(t, raw))
-	p, err := pgdialect.NewPool(relay.URL(t, raw), 1, true)
+	p, err := pgdialect.NewPool(relay.URL(t, raw), pgdialect.PoolOptions{MaxConns: 1, MinConns: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,4 +552,56 @@ func TestSharedPoolIdleFloorAndBurstReclamation(t *testing.T) {
 			t.Fatalf("server connections with %s=2: %d, want 2", EnvMinConns, got)
 		}
 	})
+}
+
+// TestSharedPoolFirstStepRampBurstLatency measures a sudden 100-user step burst
+// (300 requests across 100 concurrent callers) against an idle pool with
+// MinConns=4 vs MinConns=16 (MaxConns=16), verifying burst expansion stays
+// well within latency bounds and produces no errors.
+func TestSharedPoolFirstStepRampBurstLatency(t *testing.T) {
+	runStep := func(minConns int) (p50, p95, p99 time.Duration) {
+		t.Setenv(EnvMinConns, strconv.Itoa(minConns))
+		SharedPoolForTest(t, 16, true)
+		db, err := Open(orgStore(t, t.TempDir(), fmt.Sprintf("org-ramp-%d", minConns)), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		const callers, perCaller = 100, 3
+		lat := make([]time.Duration, callers*perCaller)
+		errs := make(chan error, callers*perCaller)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Go(func() {
+				<-start
+				for j := range perCaller {
+					t0 := time.Now()
+					err := db.QueryRowContext(context.Background(), `SELECT count(*) FROM org_rows`).Scan(new(int))
+					lat[i*perCaller+j] = time.Since(t0)
+					if err != nil {
+						errs <- err
+					}
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("minConns=%d burst query failed: %v", minConns, err)
+		}
+		slices.Sort(lat)
+		n := len(lat)
+		return lat[n/2], lat[(n*95)/100], lat[(n*99)/100]
+	}
+
+	p50Min4, p95Min4, p99Min4 := runStep(4)
+	p50Min16, p95Min16, p99Min16 := runStep(16)
+	t.Logf("100-caller first-step burst (MaxConns=16, 300 queries): MinConns=4 (p50=%v p95=%v p99=%v) vs MinConns=16 (p50=%v p95=%v p99=%v)",
+		p50Min4, p95Min4, p99Min4, p50Min16, p95Min16, p99Min16)
+	if p95Min4 > 500*time.Millisecond {
+		t.Fatalf("MinConns=4 first-step burst p95 = %v, exceeds 500ms", p95Min4)
+	}
 }

@@ -24,7 +24,7 @@ import (
 // and 5-minute idle burst reclamation. A handle keeps no idle connection of its own, so
 // neither a store, an org nor a client session holds one between statements. Each borrow
 // is scoped to its store's schema and checked, and each release resets the session
-// (pgdialect.NewPoolWithOptions, scope); docs/superpowers/specs/2026-11-20-tenancy-design.md,
+// (pgdialect.NewPool, scope); docs/superpowers/specs/2026-11-20-tenancy-design.md,
 // "Database connections".
 
 // EnvPoolSize is the maximum server connections one process opens on Postgres.
@@ -132,7 +132,7 @@ func sharedLocked(rawURL string) (*pgxpool.Pool, error) {
 	if testing.Testing() {
 		idleTime = time.Duration(maxConnIdleForTest.Load())
 	}
-	p, err := pgdialect.NewPoolWithOptions(poolURL, pgdialect.PoolOptions{
+	p, err := pgdialect.NewPool(poolURL, pgdialect.PoolOptions{
 		MaxConns:        n,
 		MinConns:        minConns,
 		MaxConnIdleTime: idleTime,

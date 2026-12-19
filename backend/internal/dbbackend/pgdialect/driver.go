@@ -116,21 +116,10 @@ type PoolOptions struct {
 	MaxConnIdleTime time.Duration // when > 0, closes idle burst connections above MinConns
 }
 
-// NewPool is a process's one pool of server connections: size connections at most, every one
-// opened at start and kept open (warm) when warm is set. Connections start Unscoped, and every
-// release resets them (resetSQL). Each borrow scopes its connection (NewConnector).
-func NewPool(rawURL string, size int, warm bool) (*pgxpool.Pool, error) {
-	minConns := 0
-	if warm {
-		minConns = size
-	}
-	return NewPoolWithOptions(rawURL, PoolOptions{MaxConns: size, MinConns: minConns})
-}
-
-// NewPoolWithOptions opens a process's shared pgxpool with bounded warm floor
-// (MinConns), burst ceiling (MaxConns), and optional idle burst reclamation
-// (MaxConnIdleTime). Connections start Unscoped and every release resets them.
-func NewPoolWithOptions(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
+// NewPool opens a process's shared pgxpool with bounded warm floor (MinConns),
+// burst ceiling (MaxConns), and optional idle burst reclamation (MaxConnIdleTime).
+// Connections start Unscoped and every release resets them (resetSQL / lightResetSQL).
+func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	cfg, err := Config(rawURL)
 	if err != nil {
 		return nil, err
