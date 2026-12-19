@@ -244,6 +244,25 @@ func TestQuietMailboxPostgresIdleTransactionsAndWake(t *testing.T) {
 	}
 }
 
+func TestQuietRecheckStaggeredWithinBound(t *testing.T) {
+	half := quietRecheck / 2
+	buckets := map[int]bool{}
+	for i := range 200 {
+		key := quietKey(fmt.Sprintf("user-%03d", i), "")
+		d := quietRecheckFor(key)
+		if d < half || d > quietRecheck {
+			t.Fatalf("quietRecheckFor(%q) = %v, want in [%v, %v]", key, d, half, quietRecheck)
+		}
+		if d2 := quietRecheckFor(key); d2 != d {
+			t.Fatalf("quietRecheckFor(%q) not deterministic: %v vs %v", key, d, d2)
+		}
+		buckets[int((d-half)/(time.Minute/2))] = true
+	}
+	if len(buckets) < 6 {
+		t.Fatalf("expected staggered recheck windows across [5m, 10m], got only %d buckets", len(buckets))
+	}
+}
+
 func quietHarness(t *testing.T, p *Poller, u users.User) (polled func(func()) int, appendTo func(string)) {
 	t.Helper()
 	ctx := context.Background()

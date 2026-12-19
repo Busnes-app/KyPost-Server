@@ -109,6 +109,8 @@ type Poller struct {
 	quiet   map[string]quietMailbox
 
 	userMu            sync.Mutex
+	ssoStore          *sso.Store
+	ssoLifecycle      *sso.LifecycleStore
 	stores            map[string]*state.Store
 	nativeMailClients map[string]*mailClientEntry
 	mailClients       map[string]*mailClientEntry
@@ -193,6 +195,14 @@ type userCtx struct {
 	ooo config.OutOfOffice
 	// receiptOnly suppresses the polling health and AI-credit writes.
 	receiptOnly bool
+	// mailCache reuses the cache store opened in mailboxTickContext for sealBacklog.
+	mailCache *mailcache.Store
+	// noPendingNotices and noIncomingKey are set by mailboxTickContext when the
+	// freshly loaded user settings / account record already prove there are no
+	// pending setting notices or usable incoming PGP key this tick. Zero-value
+	// userCtx values in unit tests stay false (fail-open to checking).
+	noPendingNotices bool
+	noIncomingKey    bool
 }
 
 var errIncomingEncryptionExtraMailbox = errors.New("incoming encryption is on for the owner of an extra mailbox; disable it or the mailbox")
@@ -285,11 +295,15 @@ func (p *Poller) userStore(userID string) (*state.Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := sso.NewLifecycleStore(p.configDir).ValidateNativeUserStorage(p.stateDir, u); err != nil {
+		if err := p.lifecycleStore().ValidateNativeUserStorage(p.stateDir, u); err != nil {
 			return nil, err
 		}
 		source = u.NativeMailboxSource
 	}
+	return p.openUserStoreWithSource(userID, source)
+}
+
+func (p *Poller) openUserStoreWithSource(userID, source string) (*state.Store, error) {
 	p.userMu.Lock()
 	defer p.userMu.Unlock()
 	if st, ok := p.stores[userID]; ok {
@@ -590,7 +604,7 @@ func (p *Poller) activeExtraMailboxes() map[string][]string {
 	if !p.nativeMail {
 		return extras
 	}
-	mailboxes, err := sso.NewLifecycleStore(p.configDir).NativeMailboxesWithoutAddresses()
+	mailboxes, err := p.lifecycleStore().NativeMailboxesWithoutAddresses()
 	if err != nil {
 		p.log.Error("failed to list extra mailboxes", "error", err.Error())
 		return extras
@@ -923,17 +937,27 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 
 	p.checkPendingSendAsAliases(ctx, u.ID, uc.mail)
 	// After the check above, so it sees the freshest verdict for the account's
-	// own address and doesn't probe an address just proven.
-	p.ensureOwnAddressProven(u.ID)
+	// own address and doesn't probe an address just proven. Native accounts
+	// never use IMAP own-address probes (ensureOwnAddressProven returns early).
+	if u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
+		p.ensureOwnAddressProven(u.ID)
+	}
 	// Verified aliases are no longer added to the key as User IDs: that needed
 	// server custody, now retired, and nothing replaces it. WKD still serves the
 	// key for such an alias while recipients reject it for missing the address.
 
 	// Mail stored while the owner had no usable key is sealed once they have one.
-	if cache, err := p.mailboxCacheStore(u.ID, a); err != nil {
-		p.log.Error("incoming backlog encryption paused", "user_id", u.ID, "error", err.Error())
-	} else if err := p.sealBacklog(ctx, uc, cache); err != nil {
-		p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error_kind", processorErrorKind(err))
+	if !uc.noIncomingKey {
+		cache := uc.mailCache
+		var err error
+		if cache == nil {
+			cache, err = p.mailboxCacheStore(u.ID, a)
+		}
+		if err != nil {
+			p.log.Error("incoming backlog encryption paused", "user_id", u.ID, "error", err.Error())
+		} else if err := p.sealBacklog(ctx, uc, cache); err != nil {
+			p.log.Error("incoming backlog encryption paused; plaintext mail retained until it resumes", "user_id", u.ID, "error_kind", processorErrorKind(err))
+		}
 	}
 
 	p.recordTick(uc, len(messages), res, checkpointHeld)
@@ -954,7 +978,14 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 		p.log.Error("mailbox admission refused", "user_id", u.ID, "error", err.Error())
 		return userCtx{}, a, err
 	}
-	primary, err := p.userStore(u.ID)
+	var primary *state.Store
+	if mailboxID == "" && a.Source != "" {
+		// mailClientForMailbox just admitted this primary native mailbox and
+		// verified its storage ownership, so skip a duplicate ValidateNativeUserStorage.
+		primary, err = p.openUserStoreWithSource(u.ID, a.Source)
+	} else {
+		primary, err = p.userStore(u.ID)
+	}
 	if err != nil {
 		p.log.Error("failed to open user state store", "user_id", u.ID, "error", err.Error())
 		return userCtx{}, a, err
@@ -1003,6 +1034,8 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 		keywordMappings:  settings.Labels.KeywordMappings,
 		rules:            p.runnableRules(u.ID),
 		guesses:          map[string]sortGuess{},
+		noPendingNotices: len(settings.PendingNotices) == 0,
+		noIncomingKey:    usableIncomingKey(u) != nil || u.IncomingEncryptionPending,
 	}
 	uc.kycalSub, uc.kycalIssuer = p.kyCalendarIdentity(u, settings)
 	uc.kycalOrg = u.OrgID
@@ -1014,6 +1047,7 @@ func (p *Poller) mailboxTickContext(u users.User, mailboxID string, imapConfigMo
 	if err != nil {
 		return userCtx{}, a, err
 	}
+	uc.mailCache = boundCache
 	source := imapadapter.MailSourceIdentity(uc.mail)
 	if err = boundCache.CheckMailSource(source); err != nil {
 		return userCtx{}, a, err

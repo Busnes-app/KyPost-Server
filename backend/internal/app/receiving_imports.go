@@ -58,63 +58,146 @@ func startLeasedImport(ctx context.Context, d runDeps) (<-chan struct{}, error) 
 		return nil, err
 	}
 	r.hostedPoller.SetOrgGate(&tenancy.Gate{DB: r.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
-	var wg sync.WaitGroup
-	for range importWorkers {
+	holders := make([]string, importWorkers)
+	for i := range holders {
 		holder, err := fsutil.NewUUIDv4()
 		if err != nil {
 			_ = r.close()
 			return nil, err
 		}
-		wg.Go(func() { r.importLoop(ctx, holder, d.logger) })
+		holders[i] = holder
 	}
 	go func() {
-		wg.Wait()
+		r.importCoordinator(ctx, holders, d.logger)
 		_ = r.close()
 		close(done)
 	}()
 	return done, nil
 }
 
-func (r *receivingRuntime) importLoop(ctx context.Context, holder string, logger *logging.Logger) {
+// importCoordinator polls PendingMailboxes on a single 5-second cadence and
+// fans pending mailboxes out across up to len(holders) concurrent workers,
+// avoiding len(holders) independent idle database polls when no mail is staged.
+func (r *receivingRuntime) importCoordinator(ctx context.Context, holders []string, logger *logging.Logger) {
+	jobs := make(chan ingress.PendingMailbox, len(holders))
+	doneCh := make(chan struct{}, 1)
+	var mu sync.Mutex
+	inFlight := map[string]bool{}
+	nextSkip := map[string]bool{}
+	hadMore := false
+
+	var workers sync.WaitGroup
+	for _, holder := range holders {
+		workers.Go(func() {
+			for m := range jobs {
+				more, err := r.importMailbox(ctx, holder, m, logger)
+				if err != nil {
+					logger.Error("receiving import deferred; holding bytes retained", "error", err.Error())
+				}
+				mu.Lock()
+				delete(inFlight, m.Mailbox)
+				if more {
+					nextSkip[m.Mailbox] = true
+					hadMore = true
+				}
+				mu.Unlock()
+				select {
+				case doneCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}
+	defer func() {
+		close(jobs)
+		workers.Wait()
+	}()
+
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+
 	var skip map[string]bool
 	for {
-		skip = r.importPass(ctx, holder, skip, logger)
+		if ctx.Err() != nil {
+			return
+		}
+		mailboxes, err := r.holding.PendingMailboxes(ctx)
+		if err != nil {
+			logger.Error("receiving buffer unavailable; preserve storage and repair", "error", err.Error())
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			continue
+		}
+
+		mu.Lock()
+		if len(nextSkip) > 0 {
+			skip = nextSkip
+			nextSkip = map[string]bool{}
+		}
+		hadMore = false
+		ready := make([]ingress.PendingMailbox, 0, len(mailboxes))
+		for _, m := range mailboxes {
+			if inFlight[m.Mailbox] || skip[m.Mailbox] {
+				continue
+			}
+			ready = append(ready, m)
+		}
+		// If every pending mailbox was skipped for fairness and nothing else is
+		// running, clear skip so a single active mailbox does not sit idle 5s.
+		if len(ready) == 0 && len(mailboxes) > 0 && len(inFlight) == 0 && len(skip) > 0 {
+			skip = nil
+			ready = mailboxes
+		}
+		overflow := false
+		for _, m := range ready {
+			inFlight[m.Mailbox] = true
+			select {
+			case jobs <- m:
+			default:
+				delete(inFlight, m.Mailbox)
+				overflow = true
+			}
+			if overflow {
+				break
+			}
+		}
+		busy := len(inFlight) > 0
+		morePending := hadMore
+		mu.Unlock()
+
+		if overflow || morePending {
+			select {
+			case <-ctx.Done():
+				return
+			case <-doneCh:
+			case <-ticker.C:
+			}
+			continue
+		}
+		if busy {
+			select {
+			case <-ctx.Done():
+				return
+			case <-doneCh:
+				mu.Lock()
+				recheck := hadMore
+				mu.Unlock()
+				if recheck {
+					continue
+				}
+			case <-ticker.C:
+				continue
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
-}
-
-// importPass runs one batch for each mailbox with pending mail, except those whose batch
-// hit its bound in the previous pass, so another worker can take them. It returns the
-// mailboxes whose batch hit the bound this time.
-func (r *receivingRuntime) importPass(ctx context.Context, holder string, skip map[string]bool, logger *logging.Logger) map[string]bool {
-	mailboxes, err := r.holding.PendingMailboxes(ctx)
-	if err != nil {
-		logger.Error("receiving buffer unavailable; preserve storage and repair", "error", err.Error())
-		return nil
-	}
-	next := map[string]bool{}
-	for _, m := range mailboxes {
-		if ctx.Err() != nil {
-			break
-		}
-		if skip[m.Mailbox] {
-			continue
-		}
-		more, err := r.importMailbox(ctx, holder, m, logger)
-		if err != nil {
-			logger.Error("receiving import deferred; holding bytes retained", "error", err.Error())
-		}
-		if more {
-			next[m.Mailbox] = true
-		}
-	}
-	return next
 }
 
 // batchMailbox holds the opened mailbox.Store for the current importMailbox

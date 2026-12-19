@@ -255,6 +255,9 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 			return err
 		}
 	}
+	if err := touchOutboxStamp(ctx, tx); err != nil {
+		return err
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
@@ -461,6 +464,9 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 	}
 	if outcome == "accepted" || outcome == "failed" {
 		s.compactOutbound(ctx, tx, master, id)
+	}
+	if err := touchOutboxStamp(ctx, tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -852,6 +858,27 @@ func HasPendingOutbound(ctx context.Context, dir string) (bool, error) {
 	return pending, err
 }
 
+// touchOutboxStamp advances the mailbox's PostgreSQL catalog stamp inside the
+// caller's outbox transaction so stamp-gated outbox discovery wakes on any
+// replica after QueueOutbound or CompleteOutbound commits.
+func touchOutboxStamp(ctx context.Context, tx *sql.Tx) error {
+	if !dbbackend.Postgres() {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "UPDATE kypost_catalog.stores SET stamp = stamp + 1 WHERE schema = current_schema()")
+	return err
+}
+
+// OutboundProbe is HasPendingOutboundMany's per-mailbox scheduling hint.
+// Due reports work ready for recovery now; Active reports any unfinished row
+// (including future retryable or in-flight submitting deliveries) so callers
+// only quiet-skip mailboxes proven empty until their catalog stamp changes.
+type OutboundProbe struct {
+	Due    bool
+	Active bool
+	Schema string
+}
+
 // outboundProbeBatchSize bounds the PostgreSQL schemas inspected in one
 // HasPendingOutboundMany read-only transaction. Each schema locks outbox,
 // outbox_deliveries, outbox_feedback and their primary keys (6 locks), keeping
@@ -859,11 +886,12 @@ func HasPendingOutbound(ctx context.Context, dir string) (bool, error) {
 const outboundProbeBatchSize = 8
 
 // HasPendingOutboundMany is HasPendingOutbound batched across many PostgreSQL
-// mailbox directories. It returns a map of dir -> pending for every verified
-// mailbox schema it could inspect; omitted directories (SQLite, missing,
-// pending, purged or failed batches) must fall back to HasPendingOutbound or
-// normal discovery. Like HasPendingOutbound, it is a read-only scheduling hint.
-func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]bool, error) {
+// mailbox directories. It returns a map of dir -> OutboundProbe for every
+// verified mailbox schema it could inspect; omitted directories (SQLite,
+// missing, pending, purged or failed batches) must fall back to
+// HasPendingOutbound or normal discovery. Like HasPendingOutbound, it is a
+// read-only scheduling hint.
+func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]OutboundProbe, error) {
 	if !dbbackend.Postgres() || len(dirs) == 0 {
 		return nil, nil
 	}
@@ -881,7 +909,7 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]bool
 		byPath[p] = d
 	}
 	nowUnix := time.Now().Unix()
-	out := make(map[string]bool, len(paths))
+	out := make(map[string]OutboundProbe, len(paths))
 	var firstErr error
 	for len(paths) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -929,6 +957,12 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]bool
 				b.WriteString(nowExpr)
 				b.WriteString(") OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
+				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))), EXISTS (SELECT 1 FROM ")
+				b.WriteString(q)
+				b.WriteString(".outbox o JOIN ")
+				b.WriteString(q)
+				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE d.state IN ('queued','retryable','submitting') OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
+				b.WriteString(q)
 				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence))))")
 			}
 			rows, err := tx.QueryContext(ctx, b.String())
@@ -938,12 +972,12 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]bool
 			defer rows.Close()
 			for rows.Next() {
 				var idx int
-				var pending bool
-				if err := rows.Scan(&idx, &pending); err != nil {
+				var due, active bool
+				if err := rows.Scan(&idx, &due, &active); err != nil {
 					return err
 				}
 				if idx >= 0 && idx < len(entries) {
-					out[entries[idx].dir] = pending
+					out[entries[idx].dir] = OutboundProbe{Due: due, Active: active, Schema: entries[idx].schema}
 				}
 			}
 			return rows.Err()

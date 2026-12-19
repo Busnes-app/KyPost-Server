@@ -29,8 +29,26 @@ func (p *Poller) nativeMailboxAssignment(ctx context.Context, userID, mailboxID 
 	return p.openMailboxAssignment(ctx, userID, mailboxID, nil)
 }
 
+func (p *Poller) ssoSettingsStore() *sso.Store {
+	p.userMu.Lock()
+	defer p.userMu.Unlock()
+	if p.ssoStore == nil {
+		p.ssoStore = sso.NewStore(p.configDir)
+	}
+	return p.ssoStore
+}
+
+func (p *Poller) lifecycleStore() *sso.LifecycleStore {
+	p.userMu.Lock()
+	defer p.userMu.Unlock()
+	if p.ssoLifecycle == nil {
+		p.ssoLifecycle = sso.NewLifecycleStore(p.configDir)
+	}
+	return p.ssoLifecycle
+}
+
 func (p *Poller) openMailboxAssignment(ctx context.Context, userID, mailboxID string, held *mailbox.Prepared) (sso.NativeAssignment, bool, error) {
-	return sso.AdmitUserMailbox(ctx, p.nativeMail, sso.NewStore(p.configDir), sso.NewLifecycleStore(p.configDir), p.users, p.stateDir, userID, mailboxID, held)
+	return sso.AdmitUserMailbox(ctx, p.nativeMail, p.ssoSettingsStore(), p.lifecycleStore(), p.users, p.stateDir, userID, mailboxID, held)
 }
 
 // mailClientForMailbox returns the admitted mailbox's client ("" is the
