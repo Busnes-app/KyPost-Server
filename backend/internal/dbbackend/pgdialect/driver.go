@@ -202,19 +202,25 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	return p, nil
 }
 
-// waitWarm waits for pgxpool's own startup createIdleResources(MinConns) to open
-// minConns warm idle connections before the first borrow, without racing Acquire
-// against createIdleResources (which would double-open connections when MinConns < MaxConns).
-// If startup connects fail, it returns once construction stops and leaves recovery to
-// the pool's health check.
+// waitWarm waits briefly for pgxpool's own startup createIdleResources(MinConns)
+// to open minConns warm idle connections before the first borrow, without racing
+// Acquire against createIdleResources (which would double-open connections when
+// MinConns < MaxConns). If startup connects fail or finish short of minConns, it
+// returns promptly once construction stops and leaves recovery to the pool's
+// health check.
 func waitWarm(p *pgxpool.Pool, minConns int) {
-	deadline := time.Now().Add(10 * time.Second)
+	start := time.Now()
+	deadline := start.Add(2 * time.Second)
+	sawActivity := false
 	for time.Now().Before(deadline) {
 		st := p.Stat()
 		if int(st.IdleConns()) >= minConns {
 			return
 		}
-		if st.TotalConns() == 0 && st.ConstructingConns() == 0 && st.NewConnsCount() > 0 {
+		if st.ConstructingConns() > 0 || st.TotalConns() > 0 || st.NewConnsCount() > 0 {
+			sawActivity = true
+		}
+		if st.ConstructingConns() == 0 && (sawActivity || time.Since(start) >= 50*time.Millisecond) {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
