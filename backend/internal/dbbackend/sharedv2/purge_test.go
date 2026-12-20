@@ -1,0 +1,277 @@
+package sharedv2_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type member struct {
+	Kind   string `json:"kind"`
+	Issuer string `json:"issuer"`
+	ID     string `json:"id"`
+}
+
+type order struct {
+	V        string   `json:"v"`
+	Cell     string   `json:"cell"`
+	OrgID    string   `json:"org_id"`
+	Subject  string   `json:"subject"`
+	Members  []member `json:"members"`
+	Nonce    string   `json:"nonce"`
+	IssuedAt int64    `json:"issued_at"`
+}
+
+func newOrder(org, subject string, ids ...string) order {
+	o := order{V: "kypost-purge-order/1", Cell: "testcell", OrgID: org, Subject: subject, IssuedAt: time.Now().Unix()}
+	var n [12]byte
+	_, _ = rand.Read(n[:])
+	o.Nonce = hex.EncodeToString(n[:])
+	for _, id := range ids {
+		o.Members = append(o.Members, member{Kind: "mailbox", Issuer: "iss", ID: id})
+	}
+	return o
+}
+
+func (o order) bytes() []byte { b, _ := json.Marshal(o); return b }
+
+func authorize(c *pgx.Conn, key int16, body, sig []byte) error {
+	_, err := c.Exec(context.Background(), `SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3)`, body, key, sig)
+	return err
+}
+
+func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	p := e.connect(t, "kypost_purge")
+	k := e.connect(t, "kypost")
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+
+	good := newOrder("orgA", "subjectA", "mbxA").bytes()
+	stale := newOrder("orgA", "subjectA", "mbxA")
+	stale.IssuedAt -= 600
+	wrongCell := newOrder("orgA", "subjectA", "mbxA")
+	wrongCell.Cell = "othercell"
+	tampered := append([]byte(nil), good...)
+	tampered[len(tampered)-2] ^= 1
+	for name, try := range map[string]func() error{
+		"signed by another key":  func() error { return authorize(p, 1, good, ed25519.Sign(other, good)) },
+		"unsigned":               func() error { return authorize(p, 1, good, make([]byte, 64)) },
+		"unknown key id":         func() error { return authorize(p, 7, good, ed25519.Sign(e.purgePriv, good)) },
+		"tampered after signing": func() error { return authorize(p, 1, tampered, ed25519.Sign(e.purgePriv, good)) },
+		"stale":                  func() error { b := stale.bytes(); return authorize(p, 1, b, ed25519.Sign(e.purgePriv, b)) },
+		"another cell":           func() error { b := wrongCell.bytes(); return authorize(p, 1, b, ed25519.Sign(e.purgePriv, b)) },
+		"runtime role calls it":  func() error { return authorize(k, 1, good, ed25519.Sign(e.purgePriv, good)) },
+		"runtime inserts a purge": func() error {
+			_, err := k.Exec(ctx, `INSERT INTO kypost_tenancy.org_purges VALUES ('orgA', 'subjectA', 0, 0)`)
+			return err
+		},
+		"runtime purges directly": func() error {
+			_, err := k.Exec(ctx, `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`)
+			return err
+		},
+	} {
+		if err := try(); sqlState(err) != "42501" {
+			t.Errorf("%s: %v, want SQLSTATE 42501", name, err)
+		}
+	}
+	// No order, or only a legacy (unsigned) org_purges row, authorizes nothing.
+	if _, err := p.Exec(ctx, `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`); err == nil || !strings.Contains(err.Error(), "no authorized purge") {
+		t.Errorf("purge without an order: %v", err)
+	}
+	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgB', 'subjectB', 0, 0);
+		INSERT INTO kypost_tenancy.org_purge_members VALUES ('orgB', 'subjectB', 'mailbox', 'iss', 'mbxB')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Exec(ctx, `SELECT kypost_mail.sys_purge_mailbox('orgB', 'mbxB')`); err == nil || !strings.Contains(err.Error(), "no authorized purge") {
+		t.Errorf("purge under a legacy unsigned row: %v", err)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_mail.mailboxes`); n != 2 {
+		t.Fatalf("refused attempts removed mailboxes: %d left", n)
+	}
+
+	// The genuine order works once; its replay is refused.
+	if err := authorize(p, 1, good, ed25519.Sign(e.purgePriv, good)); err != nil {
+		t.Fatalf("a signed order: %v", err)
+	}
+	if err := authorize(p, 1, good, ed25519.Sign(e.purgePriv, good)); sqlState(err) != "42501" {
+		t.Errorf("replayed order: %v", err)
+	}
+}
+
+func TestRuntimeDeleteDeniedOnParentTables(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	c := e.connect(t, "kypost")
+	tx := e.capTx(t, c, "mailbox", "orgA", "mbxA", soon(), "")
+	for _, table := range []string{"mailboxes", "messages", "changes", "outbox", "outbox_deliveries", "mailbox_dirty"} {
+		wantDenied(t, tx, "42501", `DELETE FROM kypost_mail.`+table)
+	}
+	_ = tx.Rollback(ctx)
+	tx = e.capTx(t, c, "scope", "orgA", "userA", soon(), "")
+	wantDenied(t, tx, "42501", `DELETE FROM kypost_user_state.scopes`)
+	wantDenied(t, tx, "42501", `UPDATE kypost_user_state.scopes SET status = 'purged'`)
+	_ = tx.Rollback(ctx)
+
+	// Even an owner-level delete cannot orphan children: every FK is RESTRICT.
+	if _, err := e.super.Exec(ctx, `DELETE FROM kypost_mail.mailboxes WHERE mailbox_id = 'mbxA'`); sqlState(err) != "23001" {
+		t.Errorf("superuser parent delete with children: %v, want restrict_violation", err)
+	}
+	// The status lifecycle is one-way, and purged needs a signed purge.
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_mail.mailboxes SET status = 'purged' WHERE mailbox_id = 'mbxA'`); sqlState(err) != "42501" {
+		t.Errorf("unauthorized purged status: %v", err)
+	}
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_mail.mailboxes SET status = 'pending' WHERE mailbox_id = 'mbxA'`); sqlState(err) != "42501" {
+		t.Errorf("back to pending: %v", err)
+	}
+
+	// The authorized path: a signed order, then kypost_purge erases A only,
+	// leaving a tombstone for A's S3 body.
+	p := e.connect(t, "kypost_purge")
+	o := newOrder("orgA", "subjectA", "mbxA", "userA").bytes()
+	if err := authorize(p, 1, o, ed25519.Sign(e.purgePriv, o)); err != nil {
+		t.Fatal(err)
+	}
+	var rows int64
+	if err := p.QueryRow(ctx, `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`).Scan(&rows); err != nil || rows == 0 {
+		t.Fatalf("authorized purge: %d rows, %v", rows, err)
+	}
+	if err := p.QueryRow(ctx, `SELECT kypost_user_state.sys_purge_scope('orgA', 'userA')`).Scan(&rows); err != nil || rows == 0 {
+		t.Fatalf("authorized scope purge: %d rows, %v", rows, err)
+	}
+	for sql, want := range map[string]int{
+		`SELECT count(*) FROM kypost_mail.mailboxes WHERE org_id = 'orgA'`:                                     0,
+		`SELECT count(*) FROM kypost_mail.messages WHERE org_id = 'orgA'`:                                      0,
+		`SELECT count(*) FROM kypost_user_state.scopes WHERE org_id = 'orgA'`:                                  0,
+		`SELECT count(*) FROM kypost_mail.body_tombstones WHERE object = 'obj-mbxA' AND at = 0`:                1,
+		`SELECT count(*) FROM kypost_mail.messages WHERE org_id = 'orgB'`:                                      2,
+		`SELECT count(*) FROM kypost_user_state.processed WHERE org_id = 'orgB'`:                               1,
+		`SELECT count(*) FROM kypost_tenancy.org_purges WHERE org_id = 'orgA' AND auth_order_hash IS NOT NULL`: 1,
+	} {
+		if n := count(t, e.super, sql); n != want {
+			t.Errorf("%s = %d, want %d", sql, n, want)
+		}
+	}
+	// The order covered mbxA, not mbxB.
+	if _, err := p.Exec(ctx, `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxB')`); sqlState(err) != "42501" {
+		t.Errorf("purging a mailbox the order does not name: %v", err)
+	}
+	// Purge evidence is permanent and one-way.
+	for _, sql := range []string{
+		`DELETE FROM kypost_tenancy.org_purges WHERE org_id = 'orgA'`,
+		`UPDATE kypost_tenancy.org_purges SET auth_order_hash = '\x00' WHERE org_id = 'orgA'`,
+	} {
+		if _, err := e.super.Exec(ctx, sql); sqlState(err) != "42501" {
+			t.Errorf("%s: %v", sql, err)
+		}
+	}
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_tenancy.org_purges SET state = 'db_rows_removed' WHERE org_id = 'orgA'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_tenancy.org_purges SET state = 'admission_blocked' WHERE org_id = 'orgA'`); sqlState(err) != "42501" {
+		t.Errorf("purge state moved backwards: %v", err)
+	}
+}
+
+// ed25519_verify against Go's RFC 8032 implementation, including the
+// canonical-encoding and malleability rejections.
+func TestEd25519VerifyMatchesRFC8032(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	verify := func(pub, msg, sig []byte) bool {
+		var ok *bool
+		if err := e.super.QueryRow(ctx, `SELECT kypost_rls.ed25519_verify($1, $2, $3)`, pub, msg, sig).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok != nil && *ok
+	}
+	// RFC 8032 §7.1 TEST 1 and TEST 2, as published.
+	for _, v := range [][3]string{
+		{"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
+			"e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"},
+		{"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
+			"92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"},
+	} {
+		pub, _ := hex.DecodeString(v[0])
+		msg, _ := hex.DecodeString(v[1])
+		sig, _ := hex.DecodeString(v[2])
+		if !verify(pub, append([]byte{}, msg...), sig) {
+			t.Errorf("RFC 8032 vector %s refused", v[0][:8])
+		}
+	}
+	// Go signs with the TEST 1 seed and two random keys.
+	seed, _ := hex.DecodeString("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+	rfc := ed25519.NewKeyFromSeed(seed)
+	if got := hex.EncodeToString(rfc.Public().(ed25519.PublicKey)); got != "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" {
+		t.Fatalf("RFC 8032 TEST 1 public key %s", got)
+	}
+	keys := []ed25519.PrivateKey{rfc}
+	for range 2 {
+		_, k, _ := ed25519.GenerateKey(rand.Reader)
+		keys = append(keys, k)
+	}
+	long := make([]byte, 1023)
+	_, _ = rand.Read(long)
+	for i, k := range keys {
+		pub := k.Public().(ed25519.PublicKey)
+		msg := [][]byte{{}, []byte("r"), long}[i] // {} not nil: nil is SQL NULL
+		sig := ed25519.Sign(k, msg)
+		if !verify(pub, msg, sig) {
+			t.Fatalf("key %d: a valid signature was refused", i)
+		}
+		bad := append([]byte(nil), sig...)
+		bad[0] ^= 1
+		if verify(pub, msg, bad) {
+			t.Errorf("key %d: tampered R accepted", i)
+		}
+		bad = append([]byte(nil), sig...)
+		bad[40] ^= 1
+		if verify(pub, msg, bad) {
+			t.Errorf("key %d: tampered S accepted", i)
+		}
+		if verify(pub, append(append([]byte(nil), msg...), 'x'), sig) {
+			t.Errorf("key %d: tampered message accepted", i)
+		}
+		if verify(keys[(i+1)%len(keys)].Public().(ed25519.PublicKey), msg, sig) {
+			t.Errorf("key %d: another key's public half accepted", i)
+		}
+		// S + L verifies the same group equation but is not canonical.
+		l, _ := new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
+		s := new(big.Int).SetBytes(reverse(sig[32:]))
+		s.Add(s, l)
+		mall := append(append([]byte(nil), sig[:32]...), reverse(leftPad(s.Bytes(), 32))...)
+		if verify(pub, msg, mall) {
+			t.Errorf("key %d: malleable S + L accepted", i)
+		}
+	}
+	// A non-canonical public key (y >= p) is refused rather than reduced.
+	p := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
+	nonCanon := reverse(leftPad(new(big.Int).Add(p, big.NewInt(1)).Bytes(), 32))
+	if verify(nonCanon, []byte{}, make([]byte, 64)) {
+		t.Error("non-canonical public key accepted")
+	}
+}
+
+func reverse(b []byte) []byte {
+	r := make([]byte, len(b))
+	for i := range b {
+		r[len(b)-1-i] = b[i]
+	}
+	return r
+}
+
+func leftPad(b []byte, n int) []byte {
+	if len(b) > n {
+		panic(fmt.Sprintf("%d bytes do not fit %d", len(b), n))
+	}
+	return append(make([]byte, n-len(b)), b...)
+}

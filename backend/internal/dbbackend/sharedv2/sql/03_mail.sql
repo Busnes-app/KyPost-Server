@@ -1,0 +1,288 @@
+-- Spec §2.2: kypost_mail, 21 logical tables. Every tenant table leads with
+-- (org_id, mailbox_id); every child FK is ON DELETE RESTRICT, so a parent row
+-- leaves only through the explicit deletes of sys_purge_mailbox.
+
+-- 1. Parent mailbox row.
+CREATE TABLE IF NOT EXISTS kypost_mail.mailboxes (
+    org_id                TEXT     NOT NULL,
+    mailbox_id            TEXT     NOT NULL,
+    issuer                TEXT     NOT NULL,
+    subject               TEXT     NOT NULL,
+    status                TEXT     NOT NULL DEFAULT 'pending'
+                                   CHECK (status IN ('pending', 'active', 'purged')),
+    purged_at             BIGINT   NOT NULL DEFAULT 0,
+    message_bytes_limit   BIGINT   NOT NULL,
+    payload_bytes_limit   BIGINT   NOT NULL,
+    records_limit         BIGINT   NOT NULL,
+    namespace_token       TEXT     NOT NULL,
+    ref_gen_token         TEXT     NOT NULL,
+    active_thread_key_ver SMALLINT NOT NULL DEFAULT 1,
+    records               BIGINT   NOT NULL DEFAULT 0,
+    payload_bytes         BIGINT   NOT NULL DEFAULT 0,
+    next_message_id       BIGINT   NOT NULL DEFAULT 1,
+    next_change_rev       BIGINT   NOT NULL DEFAULT 1,
+    stamp                 BIGINT   NOT NULL DEFAULT 1,
+    created_at            BIGINT   NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id),
+    UNIQUE (mailbox_id)
+) WITH (fillfactor = 50);
+CREATE INDEX IF NOT EXISTS mailboxes_org_active
+    ON kypost_mail.mailboxes (org_id) INCLUDE (records, payload_bytes)
+    WHERE status = 'active';
+
+-- 2. Poller quiet-skip wake queue (its triggers land with the PR 2 store).
+CREATE SEQUENCE IF NOT EXISTS kypost_mail.mailbox_dirty_seq;
+CREATE TABLE IF NOT EXISTS kypost_mail.mailbox_dirty (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    dirty_seq  BIGINT NOT NULL DEFAULT pg_catalog.nextval('kypost_mail.mailbox_dirty_seq'::pg_catalog.regclass),
+    PRIMARY KEY (org_id, mailbox_id),
+    FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS mailbox_dirty_seq ON kypost_mail.mailbox_dirty (dirty_seq);
+
+-- 3-4. Folders and labels.
+CREATE TABLE IF NOT EXISTS kypost_mail.folders (
+    org_id     TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, name),
+    FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_mail.labels (
+    org_id     TEXT          NOT NULL,
+    mailbox_id TEXT          NOT NULL,
+    name       public.citext NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, name),
+    FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
+);
+
+-- 5. Skinny messages, 16-way HASH(mailbox_id).
+--    body_state: 0 = expunged tombstone, 1 = inline in message_bodies, 2 = S3 in bodies.
+CREATE TABLE IF NOT EXISTS kypost_mail.messages (
+    org_id         TEXT     NOT NULL,
+    mailbox_id     TEXT     NOT NULL,
+    id             BIGINT   NOT NULL,
+    folder         TEXT     NOT NULL,
+    body_state     SMALLINT NOT NULL CHECK (body_state IN (0, 1, 2)),
+    size_bytes     BIGINT   NOT NULL DEFAULT 0,
+    is_pgp         BOOLEAN  NOT NULL DEFAULT FALSE,
+    digest         TEXT     NOT NULL,
+    sender         TEXT     NOT NULL,
+    subject        TEXT     NOT NULL,
+    sent_to        TEXT     NOT NULL,
+    cc             TEXT     NOT NULL,
+    bcc            TEXT     NOT NULL,
+    at_utc         TEXT     NOT NULL,
+    seen           BOOLEAN  NOT NULL DEFAULT FALSE,
+    starred        BOOLEAN  NOT NULL DEFAULT FALSE,
+    draft          BOOLEAN  NOT NULL DEFAULT FALSE,
+    labels         TEXT     NOT NULL DEFAULT '[]',
+    copy_id        TEXT     NOT NULL DEFAULT '',
+    thread_key_ver SMALLINT NOT NULL DEFAULT 0,
+    thread_own     BYTEA,
+    thread_refs    BYTEA[],
+    PRIMARY KEY (org_id, mailbox_id, id),
+    FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, mailbox_id, folder) REFERENCES kypost_mail.folders (org_id, mailbox_id, name) ON DELETE RESTRICT
+) PARTITION BY HASH (mailbox_id);
+CREATE INDEX IF NOT EXISTS messages_folder_live
+    ON kypost_mail.messages (org_id, mailbox_id, folder, id DESC) WHERE body_state > 0;
+CREATE INDEX IF NOT EXISTS messages_folder_digest
+    ON kypost_mail.messages (org_id, mailbox_id, folder, digest) WHERE body_state > 0;
+CREATE INDEX IF NOT EXISTS messages_thread_backfill
+    ON kypost_mail.messages (org_id, mailbox_id, id) WHERE body_state > 0 AND thread_key_ver = 0;
+
+-- 6. Cold inline bodies, 16-way HASH(mailbox_id), LZ4 TOAST.
+CREATE TABLE IF NOT EXISTS kypost_mail.message_bodies (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    message_id BIGINT NOT NULL,
+    raw        BYTEA  COMPRESSION lz4 NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, message_id),
+    FOREIGN KEY (org_id, mailbox_id, message_id)
+        REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+) PARTITION BY HASH (mailbox_id);
+
+-- 7. Sync change log, 16-way HASH(mailbox_id).
+CREATE TABLE IF NOT EXISTS kypost_mail.changes (
+    org_id     TEXT    NOT NULL,
+    mailbox_id TEXT    NOT NULL,
+    revision   BIGINT  NOT NULL,
+    message_id BIGINT  NOT NULL,
+    folder     TEXT    NOT NULL,
+    removed    BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (org_id, mailbox_id, revision),
+    FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
+) PARTITION BY HASH (mailbox_id);
+CREATE INDEX IF NOT EXISTS changes_message_rev
+    ON kypost_mail.changes (org_id, mailbox_id, message_id, revision);
+
+DO $parts$
+BEGIN
+    FOR i IN 0..15 LOOP
+        EXECUTE pg_catalog.format(
+            'CREATE TABLE IF NOT EXISTS kypost_mail.%I PARTITION OF kypost_mail.messages
+                 FOR VALUES WITH (MODULUS 16, REMAINDER %s)
+                 WITH (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02)',
+            pg_catalog.format('messages_p%s', pg_catalog.lpad(i::TEXT, 2, '0')), i);
+        EXECUTE pg_catalog.format(
+            'CREATE TABLE IF NOT EXISTS kypost_mail.%I PARTITION OF kypost_mail.message_bodies
+                 FOR VALUES WITH (MODULUS 16, REMAINDER %s)
+                 WITH (autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02)',
+            pg_catalog.format('message_bodies_p%s', pg_catalog.lpad(i::TEXT, 2, '0')), i);
+        EXECUTE pg_catalog.format(
+            'CREATE TABLE IF NOT EXISTS kypost_mail.%I PARTITION OF kypost_mail.changes
+                 FOR VALUES WITH (MODULUS 16, REMAINDER %s)
+                 WITH (autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02)',
+            pg_catalog.format('changes_p%s', pg_catalog.lpad(i::TEXT, 2, '0')), i);
+    END LOOP;
+END
+$parts$;
+
+-- 8-21. Unpartitioned children.
+CREATE TABLE IF NOT EXISTS kypost_mail.incoming_replacements (
+    org_id          TEXT   NOT NULL,
+    mailbox_id      TEXT   NOT NULL,
+    source_id       BIGINT NOT NULL,
+    marker          TEXT   NOT NULL,
+    source_hash     TEXT   NOT NULL,
+    ciphertext_hash TEXT   NOT NULL,
+    replacement_id  BIGINT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, source_id),
+    UNIQUE (org_id, mailbox_id, marker),
+    UNIQUE (org_id, mailbox_id, replacement_id),
+    FOREIGN KEY (org_id, mailbox_id, source_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, mailbox_id, replacement_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_mail.shared_reads (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    member     TEXT   NOT NULL,
+    message_id BIGINT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, member, message_id),
+    FOREIGN KEY (org_id, mailbox_id, message_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS shared_reads_message ON kypost_mail.shared_reads (org_id, mailbox_id, message_id);
+CREATE TABLE IF NOT EXISTS kypost_mail.imported (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    message_id BIGINT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, message_id),
+    FOREIGN KEY (org_id, mailbox_id, message_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_mail.import_verdicts (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    message_id BIGINT NOT NULL,
+    label      TEXT   NOT NULL,
+    detail     TEXT   NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, message_id),
+    FOREIGN KEY (org_id, mailbox_id, message_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_mail.receipts (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    gateway    TEXT   NOT NULL,
+    delivery   TEXT   NOT NULL,
+    envelope   TEXT   NOT NULL,
+    digest     TEXT   NOT NULL,
+    message_id BIGINT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, gateway, delivery),
+    FOREIGN KEY (org_id, mailbox_id, message_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS receipts_message ON kypost_mail.receipts (org_id, mailbox_id, message_id);
+CREATE TABLE IF NOT EXISTS kypost_mail.outbox (
+    org_id        TEXT   NOT NULL,
+    mailbox_id    TEXT   NOT NULL,
+    id            TEXT   NOT NULL,
+    ciphertext    BYTEA  NOT NULL,
+    sent_bytes    BIGINT NOT NULL,
+    sent_reserved BIGINT NOT NULL,
+    sent_id       BIGINT,
+    created_at    BIGINT NOT NULL DEFAULT (pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT),
+    PRIMARY KEY (org_id, mailbox_id, id),
+    FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT,
+    FOREIGN KEY (org_id, mailbox_id, sent_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS outbox_reserved ON kypost_mail.outbox (org_id, mailbox_id) WHERE sent_reserved = 1;
+CREATE TABLE IF NOT EXISTS kypost_mail.outbox_independent (
+    org_id     TEXT NOT NULL,
+    mailbox_id TEXT NOT NULL,
+    job        TEXT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, job),
+    FOREIGN KEY (org_id, mailbox_id, job) REFERENCES kypost_mail.outbox (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_mail.outbox_deliveries (
+    org_id       TEXT   NOT NULL,
+    mailbox_id   TEXT   NOT NULL,
+    job          TEXT   NOT NULL,
+    sequence     BIGINT NOT NULL,
+    state        TEXT   NOT NULL CHECK (state IN ('queued', 'submitting', 'accepted', 'retryable', 'failed', 'uncertain', 'quarantined')),
+    claim        TEXT   NOT NULL DEFAULT '',
+    attempts     BIGINT NOT NULL DEFAULT 0,
+    next_attempt BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (org_id, mailbox_id, job, sequence),
+    FOREIGN KEY (org_id, mailbox_id, job) REFERENCES kypost_mail.outbox (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS outbox_deliveries_pending
+    ON kypost_mail.outbox_deliveries (next_attempt, org_id, mailbox_id)
+    WHERE state IN ('queued', 'retryable', 'submitting');
+CREATE TABLE IF NOT EXISTS kypost_mail.outbox_feedback (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    job        TEXT   NOT NULL,
+    sequence   BIGINT NOT NULL,
+    id         TEXT   NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, job, sequence),
+    FOREIGN KEY (org_id, mailbox_id, job, sequence)
+        REFERENCES kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_mail.bodies (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    message_id BIGINT NOT NULL,
+    object     TEXT   NOT NULL UNIQUE,
+    size       BIGINT NOT NULL,
+    sha256     BYTEA  NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, message_id),
+    FOREIGN KEY (org_id, mailbox_id, message_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+);
+-- No FK to mailboxes: S3 tombstones outlive mailbox erasure until SweepBodies
+-- confirms the object is gone.
+CREATE TABLE IF NOT EXISTS kypost_mail.body_tombstones (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    object     TEXT   NOT NULL UNIQUE,
+    at         BIGINT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, object)
+);
+CREATE INDEX IF NOT EXISTS body_tombstones_at ON kypost_mail.body_tombstones (at);
+CREATE TABLE IF NOT EXISTS kypost_mail.body_orphans (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    object     TEXT   NOT NULL UNIQUE,
+    seen_at    BIGINT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, object)
+);
+CREATE INDEX IF NOT EXISTS body_orphans_seen_at ON kypost_mail.body_orphans (seen_at);
+CREATE TABLE IF NOT EXISTS kypost_mail.message_junk_links (
+    org_id     TEXT   NOT NULL,
+    mailbox_id TEXT   NOT NULL,
+    message_id BIGINT NOT NULL,
+    intent_id  TEXT   NOT NULL,
+    generation BIGINT NOT NULL,
+    canceled   BIGINT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, message_id, intent_id, generation),
+    FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_mail.message_junk_fences (
+    org_id                  TEXT   NOT NULL,
+    mailbox_id              TEXT   NOT NULL,
+    message_id              BIGINT NOT NULL,
+    actor                   TEXT   NOT NULL,
+    nonce                   TEXT   NOT NULL,
+    cancel_fence_generation BIGINT NOT NULL,
+    PRIMARY KEY (org_id, mailbox_id, message_id, actor, nonce),
+    FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
+);

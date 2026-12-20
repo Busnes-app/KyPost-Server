@@ -1,0 +1,103 @@
+-- Ownership and function ACLs, normalized last so every run converges.
+-- kypost_owner owns every schema, table, sequence and trigger function;
+-- kypost_sysfn owns only the capability verifiers, the Ed25519 helpers and
+-- the SECURITY DEFINER system/purge functions. EXECUTE is revoked from PUBLIC
+-- on every function and granted back only where the spec allows it.
+DO $own$
+DECLARE
+    v_schemas CONSTANT TEXT[] := ARRAY['kypost_rls', 'kypost_mail', 'kypost_user_state', 'kypost_catalog',
+        'kypost_state', 'kypost_ingress', 'kypost_tenancy', 'kypost_volumes', 'kypost_native_authority',
+        'kypost_cloudflare'];
+    t record;
+BEGIN
+    FOR t IN SELECT n.nspname FROM pg_catalog.pg_namespace AS n WHERE n.nspname = ANY (v_schemas) LOOP
+        EXECUTE pg_catalog.format('ALTER SCHEMA %I OWNER TO kypost_owner', t.nspname);
+        EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA %I FROM PUBLIC', t.nspname);
+    END LOOP;
+    FOR t IN
+        SELECT n.nspname, c.relname, c.relkind
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = ANY (v_schemas) AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+          AND pg_catalog.pg_get_userbyid(c.relowner) <> 'kypost_owner'
+          -- Sequences owned by a column move with their table.
+          AND NOT (c.relkind = 'S' AND EXISTS (
+              SELECT 1 FROM pg_catalog.pg_depend AS d
+              WHERE d.objid = c.oid AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype IN ('a', 'i')))
+        ORDER BY c.relkind = 'S', 1, 2
+    LOOP
+        IF t.relkind = 'S' THEN
+            EXECUTE pg_catalog.format('ALTER SEQUENCE %I.%I OWNER TO kypost_owner', t.nspname, t.relname);
+        ELSE
+            EXECUTE pg_catalog.format('ALTER TABLE %I.%I OWNER TO kypost_owner', t.nspname, t.relname);
+        END IF;
+    END LOOP;
+    FOR t IN
+        SELECT p.oid::pg_catalog.regprocedure AS fn, p.prosecdef, p.proname, n.nspname
+        FROM pg_catalog.pg_proc AS p
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+        WHERE n.nspname = ANY (v_schemas)
+    LOOP
+        IF t.prosecdef OR (t.nspname = 'kypost_rls' AND (t.proname = 'capability' OR t.proname LIKE 'ed\_%' OR t.proname = 'ed25519_verify')) THEN
+            EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_sysfn', t.fn);
+        ELSE
+            EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
+        END IF;
+        EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, kypost, kypost_receiving, kypost_purge', t.fn);
+    END LOOP;
+    -- Only a superuser or kypost_owner may own the database, so no runtime
+    -- role inherits CREATE on it.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_database AS d
+               WHERE d.datname = pg_catalog.current_database()
+                 AND pg_catalog.pg_get_userbyid(d.datdba) IN ('kypost', 'kypost_receiving', 'kypost_purge', 'kypost_sysfn')) THEN
+        EXECUTE pg_catalog.format('ALTER DATABASE %I OWNER TO kypost_owner', pg_catalog.current_database());
+    END IF;
+    EXECUTE pg_catalog.format('REVOKE CREATE ON DATABASE %I FROM PUBLIC, kypost, kypost_receiving, kypost_purge', pg_catalog.current_database());
+    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO kypost, kypost_receiving, kypost_purge', pg_catalog.current_database());
+END
+$own$;
+
+-- kypost_sysfn: explicit minimal DML for its functions. No CREATE, ALTER,
+-- DROP or TRUNCATE anywhere; no SELECT on messages.subject or
+-- message_bodies.raw (column-level grants on the two body-bearing tables).
+GRANT USAGE ON SCHEMA kypost_rls, kypost_mail, kypost_user_state, kypost_tenancy TO kypost_sysfn;
+GRANT SELECT ON kypost_rls.scope_keys, kypost_rls.purge_verify_keys TO kypost_sysfn;
+GRANT SELECT, INSERT ON kypost_rls.purge_nonces TO kypost_sysfn;
+GRANT SELECT, INSERT ON kypost_tenancy.org_purges, kypost_tenancy.org_purge_members TO kypost_sysfn;
+-- sys_purge_* lock the authorizing row FOR SHARE, which PostgreSQL gates on
+-- UPDATE; state is the only column forbid_purge_regression lets move.
+GRANT UPDATE (state) ON kypost_tenancy.org_purges TO kypost_sysfn;
+GRANT SELECT (org_id, mailbox_id, id), DELETE ON kypost_mail.messages TO kypost_sysfn;
+GRANT SELECT (org_id, mailbox_id, message_id), DELETE ON kypost_mail.message_bodies TO kypost_sysfn;
+GRANT SELECT, DELETE ON
+    kypost_mail.mailbox_dirty, kypost_mail.folders, kypost_mail.labels, kypost_mail.changes,
+    kypost_mail.incoming_replacements, kypost_mail.shared_reads, kypost_mail.imported, kypost_mail.import_verdicts,
+    kypost_mail.receipts, kypost_mail.outbox, kypost_mail.outbox_independent, kypost_mail.outbox_deliveries,
+    kypost_mail.outbox_feedback, kypost_mail.bodies, kypost_mail.message_junk_links, kypost_mail.message_junk_fences,
+    kypost_mail.mailboxes,
+    kypost_user_state.scopes, kypost_user_state.scope_meta, kypost_user_state.decisions, kypost_user_state.processed,
+    kypost_user_state.notifications, kypost_user_state.native_devices, kypost_user_state.pull_notifications,
+    kypost_user_state.deferrals, kypost_user_state.sorter_predictions, kypost_user_state.sorter_corrections,
+    kypost_user_state.snoozes, kypost_user_state.ooo_messages, kypost_user_state.ooo_senders
+TO kypost_sysfn;
+GRANT SELECT, INSERT ON kypost_mail.body_tombstones TO kypost_sysfn;
+GRANT UPDATE (status, purged_at) ON kypost_mail.mailboxes, kypost_user_state.scopes TO kypost_sysfn;
+
+-- Verifier helpers stay sysfn-only; the three verifiers go to the roles that
+-- run under RLS.
+GRANT EXECUTE ON FUNCTION
+    kypost_rls.verified_mailbox_cap(), kypost_rls.verified_scope_cap(), kypost_rls.verified_org_cap()
+TO kypost, kypost_receiving;
+GRANT EXECUTE ON FUNCTION
+    kypost_mail.sys_org_usage_totals(TEXT[]),
+    kypost_mail.sys_pending_outbox_mailboxes(BIGINT, INTEGER),
+    kypost_mail.sys_dirty_mailboxes(BIGINT, INTEGER),
+    kypost_mail.sys_due_body_tombstones(BIGINT, INTEGER),
+    kypost_user_state.sys_due_snoozes(BIGINT, INTEGER),
+    kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT)
+TO kypost;
+GRANT EXECUTE ON FUNCTION
+    kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA),
+    kypost_mail.sys_purge_mailbox(TEXT, TEXT),
+    kypost_user_state.sys_purge_scope(TEXT, TEXT)
+TO kypost_purge;

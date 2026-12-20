@@ -1,0 +1,66 @@
+package sharedv2_test
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
+)
+
+// Until the PR 2/3 stores land, nothing outside this package may name the
+// shared schemas: no runtime path may reach shared_v2 tables before cutover.
+func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
+	root, err := filepath.Abs("../../..") // backend/
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, _ := filepath.Abs(".")
+	fset := token.NewFileSet()
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if path == self || d.Name() == "node_modules" || d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING &&
+				(strings.Contains(lit.Value, "kypost_mail.") || strings.Contains(lit.Value, "kypost_user_state.")) {
+				t.Errorf("%s names a shared_v2 schema outside internal/dbbackend/sharedv2", fset.Position(lit.Pos()))
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParsePurgeKeys(t *testing.T) {
+	pub := strings.Repeat("ab", 32)
+	keys, err := sharedv2.ParsePurgeKeys([]byte("# authority\n1 cell-a " + pub + "\n\n2 cell-b " + pub + "\n"))
+	if err != nil || len(keys) != 2 || keys[1].ID != 2 || keys[1].Cell != "cell-b" || len(keys[0].PublicKey) != 32 {
+		t.Fatalf("ParsePurgeKeys: %+v, %v", keys, err)
+	}
+	for _, bad := range []string{"", "1 cell", "0 cell " + pub, "1 c " + pub + "\n1 c " + pub, "1 cell abcd", "1 cell " + pub + " extra"} {
+		if _, err := sharedv2.ParsePurgeKeys([]byte(bad)); err == nil {
+			t.Errorf("ParsePurgeKeys accepted %q", bad)
+		}
+	}
+}

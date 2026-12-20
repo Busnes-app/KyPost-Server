@@ -1,0 +1,283 @@
+package sharedv2_test
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
+)
+
+const msgs = `SELECT count(*) FROM kypost_mail.messages`
+
+// wantDenied runs sql in a savepoint and requires SQLSTATE code.
+func wantDenied(t *testing.T, tx pgx.Tx, code, sql string, args ...any) {
+	t.Helper()
+	ctx := context.Background()
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sp.Exec(ctx, sql, args...)
+	_ = sp.Rollback(ctx)
+	if got := sqlState(err); got != code {
+		t.Errorf("%s: err %v (SQLSTATE %q), want SQLSTATE %s", sql, err, got, code)
+	}
+}
+
+func TestSharedTableRLSRejectsCrossTenantAndGUCForgery(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	c := e.connect(t, "kypost")
+	exp := soon()
+
+	// No capability, or any forged/stale/mismatched one, sees nothing.
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, tx, msgs); n != 0 {
+		t.Errorf("no capability: %d rows", n)
+	}
+	_ = tx.Rollback(ctx)
+	for name, cap := range map[string][5]string{
+		// kind, org, entity, exp, sig ("" = valid for these fields)
+		"GUC forgery: B's ids, A's signature": {"mailbox", "orgB", "mbxB", "", mac(e.secret, 1, "mailbox", "orgA", "mbxA", exp)},
+		"org swapped under a valid entity":    {"mailbox", "orgB", "mbxA", "", mac(e.secret, 1, "mailbox", "orgA", "mbxA", exp)},
+		"zero signature":                      {"mailbox", "orgA", "mbxA", "", "1." + strings.Repeat("0", 64)},
+		"unknown key id":                      {"mailbox", "orgA", "mbxA", "", "9" + mac(e.secret, 1, "mailbox", "orgA", "mbxA", exp)[1:]},
+		"wrong kind (scope cap on mail)":      {"scope", "orgA", "mbxA", "", ""},
+		"org cap on mail":                     {"org", "orgA", "orgA", "", ""},
+		"expired":                             {"mailbox", "orgA", "mbxA", "past", ""},
+		"expiry beyond the 60 s ceiling":      {"mailbox", "orgA", "mbxA", "far", ""},
+		"malformed signature":                 {"mailbox", "orgA", "mbxA", "", "1.xyz"},
+	} {
+		x := exp
+		switch cap[3] {
+		case "past":
+			x = time.Now().Add(-time.Second).Unix()
+		case "far":
+			x = time.Now().Add(5 * time.Minute).Unix()
+		}
+		sig := cap[4]
+		if sig == "" {
+			sig = mac(e.secret, 1, cap[0], cap[1], cap[2], x)
+		}
+		tx := e.capTx(t, c, cap[0], cap[1], cap[2], x, sig)
+		if n := count(t, tx, msgs); n != 0 {
+			t.Errorf("%s: read %d rows", name, n)
+		}
+		_ = tx.Rollback(ctx)
+	}
+
+	tx = e.capTx(t, c, "mailbox", "orgA", "mbxA", exp, "")
+	if n := count(t, tx, `SELECT count(*) FROM kypost_mail.messages WHERE subject = 'subject subjectA'`); n != 2 {
+		t.Fatalf("A's capability read %d of A's messages, want 2", n)
+	}
+	if n := count(t, tx, `SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = 'mbxB'`); n != 0 {
+		t.Errorf("A's capability read %d of B's messages", n)
+	}
+	// Rewriting the GUCs mid-query cannot widen the verified scope: the
+	// verifier runs once per statement and the MAC no longer matches.
+	if n := count(t, tx, `SELECT count(*) FROM kypost_mail.messages
+		WHERE pg_catalog.set_config('kypost.entity_id', 'mbxB', true) IS NOT NULL`); n != 2 {
+		t.Errorf("mid-query set_config: %d rows, want A's 2", n)
+	}
+	if n := count(t, tx, msgs); n != 0 {
+		t.Errorf("after rewriting entity_id to B: %d rows visible", n)
+	}
+	_ = tx.Rollback(ctx)
+
+	tx = e.capTx(t, c, "mailbox", "orgA", "mbxA", exp, "")
+	// Writes into B, or rebinding A's rows to B, are refused.
+	wantDenied(t, tx, "42501", `INSERT INTO kypost_mail.folders (org_id, mailbox_id, name) VALUES ('orgB', 'mbxB', 'X')`)
+	wantDenied(t, tx, "42501", `UPDATE kypost_mail.messages SET org_id = 'orgB' WHERE mailbox_id = 'mbxA'`)
+	wantDenied(t, tx, "42501", `UPDATE kypost_mail.folders SET mailbox_id = 'mbxB' WHERE mailbox_id = 'mbxA'`)
+	// Parents, partitions, keys and the verifier internals are out of reach.
+	wantDenied(t, tx, "42501", `DELETE FROM kypost_mail.mailboxes WHERE mailbox_id = 'mbxA'`)
+	wantDenied(t, tx, "42501", `SELECT count(*) FROM kypost_mail.messages_p00`)
+	wantDenied(t, tx, "42501", `SELECT count(*) FROM kypost_rls.scope_keys`)
+	wantDenied(t, tx, "42501", `SELECT * FROM kypost_rls.capability(ARRAY['mailbox'])`)
+	wantDenied(t, tx, "42501", `SELECT kypost_rls.ed_le('\x00')`)
+	wantDenied(t, tx, "42501", `SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`)
+	wantDenied(t, tx, "42501", `SET ROLE kypost_sysfn`)
+	if _, err := tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = true WHERE mailbox_id = 'mbxA'`); err != nil {
+		t.Errorf("A updating its own messages: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The capability is transaction-local: the same session, reused, holds none.
+	tx, err = c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, tx, msgs); n != 0 {
+		t.Errorf("a reused session read %d rows after its scoped transaction ended", n)
+	}
+	_ = tx.Rollback(ctx)
+
+	// User state: a scope capability reads only its own scope.
+	tx = e.capTx(t, c, "scope", "orgA", "userA", exp, "")
+	if n := count(t, tx, `SELECT count(*) FROM kypost_user_state.processed`); n != 1 {
+		t.Errorf("A's scope capability read %d processed rows, want 1", n)
+	}
+	wantDenied(t, tx, "42501", `INSERT INTO kypost_user_state.snoozes (org_id, scope_id, message_id, wake_at) VALUES ('orgB', 'userB', 'x', 1)`)
+	wantDenied(t, tx, "42501", `DELETE FROM kypost_user_state.scopes`)
+	_ = tx.Rollback(ctx)
+}
+
+// The Go side: ScopedTx's signature verifies in SQL, the runtime role passes
+// the shared-v2 check probe, and the pool's reuse carries nothing over.
+func TestScopedTxAgreesWithTheVerifier(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	dbbackend.SetURLForTest(t, e.roleURL("kypost"))
+	n := 0
+	err := dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: "orgA", EntityID: "mbxA"},
+		dbbackend.TxOptions{Lock: true}, func(ctx context.Context, tx pgx.Tx) error {
+			return tx.QueryRow(ctx, msgs).Scan(&n)
+		})
+	if err != nil || n != 2 {
+		t.Fatalf("ScopedTx(A): %d rows, %v; want 2", n, err)
+	}
+	err = dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgB", EntityID: "userB"},
+		dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM kypost_state.sessions`).Scan(&n); err != nil {
+				return err
+			}
+			if n != 1 {
+				t.Errorf("ScopedTx(state B) read %d sessions, want 1", n)
+			}
+			return tx.QueryRow(ctx, msgs).Scan(&n)
+		})
+	if err != nil || n != 0 {
+		t.Fatalf("a scope capability read %d messages, %v", n, err)
+	}
+	// An ID carrying a quote travels escaped inside the one-message BEGIN.
+	err = dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeOrg, OrgID: "o'); RESET ROLE; --", EntityID: "o'); RESET ROLE; --"},
+		dbbackend.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+			var org *string
+			if err := tx.QueryRow(ctx, `SELECT v.org_id FROM kypost_rls.verified_org_cap() AS v`).Scan(&org); err != nil {
+				return err
+			}
+			if org == nil || *org != "o'); RESET ROLE; --" {
+				t.Errorf("quoted org verified as %v", org)
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := sharedv2.Check(ctx, &out); err != nil || !strings.Contains(out.String(), "passed") {
+		t.Fatalf("shared-v2 check as kypost: %v %q", err, out.String())
+	}
+	// The same check run as a superuser must fail: it proves containment.
+	dbbackend.SetURLForTest(t, e.url)
+	if err := sharedv2.Check(ctx, &out); err == nil || !strings.Contains(err.Error(), "not contained") {
+		t.Fatalf("shared-v2 check as superuser: %v", err)
+	}
+}
+
+func TestCapabilityRefusedWhenTransactionHeldPastExpiry(t *testing.T) {
+	e := setup(t)
+	c := e.connect(t, "kypost")
+	tx := e.capTx(t, c, "mailbox", "orgA", "mbxA", time.Now().Add(2*time.Second).Unix(), "")
+	if n := count(t, tx, msgs); n != 2 {
+		t.Fatalf("before expiry: %d rows, want 2", n)
+	}
+	time.Sleep(3 * time.Second)
+	if n := count(t, tx, msgs); n != 0 {
+		t.Fatalf("a statement after expiry in the same transaction read %d rows", n)
+	}
+}
+
+// A statement that starts before expiry is judged at its start
+// (statement_timestamp) and may finish after it; statement_timeout bounds
+// that in-flight window (30 s on the runtime role).
+func TestCapabilityInFlightStatementBoundedByStatementTimeout(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	c := e.connect(t, "kypost")
+	var timeout string
+	if err := c.QueryRow(ctx, `SHOW statement_timeout`).Scan(&timeout); err != nil || timeout != "30s" {
+		t.Fatalf("runtime statement_timeout = %q, %v; want 30s", timeout, err)
+	}
+	tx := e.capTx(t, c, "mailbox", "orgA", "mbxA", time.Now().Add(time.Second).Unix(), "")
+	if n := count(t, tx, `SELECT count(*) FROM kypost_mail.messages, pg_catalog.pg_sleep(2)`); n != 2 {
+		t.Fatalf("a statement started inside the window read %d rows, want 2", n)
+	}
+	if n := count(t, tx, msgs); n != 0 {
+		t.Fatalf("the next statement, after expiry, read %d rows", n)
+	}
+	_ = tx.Rollback(ctx)
+	tx = e.capTx(t, c, "mailbox", "orgA", "mbxA", soon(), "")
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '1s'`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := tx.Exec(ctx, `SELECT count(*) FROM kypost_mail.messages, pg_catalog.pg_sleep(3)`)
+	if sqlState(err) != "57014" {
+		t.Fatalf("an in-flight statement past statement_timeout: %v, want 57014", err)
+	}
+}
+
+// Runtime reads of fixed tables are bound to the capability too; raw ingress
+// belongs to kypost_receiving alone.
+func TestRuntimeDeniedOtherTenantIngressAndFixedTables(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	c := e.connect(t, "kypost")
+
+	tx := e.capTx(t, c, "org", "orgA", "orgA", soon(), "")
+	wantDenied(t, tx, "42501", `SELECT count(*) FROM kypost_ingress.deliveries`)
+	for sql, want := range map[string]int{
+		`SELECT count(*) FROM kypost_ingress.mail_blocks`:                          1,
+		`SELECT count(*) FROM kypost_ingress.mail_blocks WHERE org = 'orgB'`:       0,
+		`SELECT count(*) FROM kypost_tenancy.user_orgs`:                            1,
+		`SELECT count(*) FROM kypost_native_authority.mailboxes`:                   1,
+		`SELECT count(*) FROM kypost_native_authority.mailboxes WHERE id = 'mbxB'`: 0,
+		`SELECT count(*) FROM kypost_state.sessions`:                               0, // a user-scoped table
+	} {
+		if n := count(t, tx, sql); n != want {
+			t.Errorf("org cap A: %s = %d, want %d", sql, n, want)
+		}
+	}
+	wantDenied(t, tx, "42501", `INSERT INTO kypost_ingress.mail_blocks (org, account, id, kind, value) VALUES ('orgB', 'userB', 'x', 'address', 'y@example.org')`)
+	wantDenied(t, tx, "42501", `INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 's', 0, 0)`)
+	wantDenied(t, tx, "42501", `INSERT INTO kypost_native_authority.mailboxes (id, issuer, subject, kind, state, state_root, message_bytes, payload_bytes, records)
+		VALUES ('m', 'iss', 'subjectA', 'extra', 'active', '', 1, 1, 1)`)
+	_ = tx.Rollback(ctx)
+
+	tx = e.capTx(t, c, "scope", "orgA", "userA", soon(), "")
+	for sql, want := range map[string]int{
+		`SELECT count(*) FROM kypost_volumes.documents`:     1,
+		`SELECT count(*) FROM kypost_state.sessions`:        1,
+		`SELECT count(*) FROM kypost_state.scheduled_sends`: 1,
+	} {
+		if n := count(t, tx, sql); n != want {
+			t.Errorf("scope cap A: %s = %d, want %d", sql, n, want)
+		}
+	}
+	wantDenied(t, tx, "42501", `UPDATE kypost_state.sessions SET user_id = 'userB'`)
+	_ = tx.Rollback(ctx)
+
+	// kypost_receiving: raw ingress, but no tenant mail and no capability bypass.
+	r := e.connect(t, "kypost_receiving")
+	rtx, err := r.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rtx.Rollback(ctx) }()
+	if n := count(t, rtx, `SELECT count(*) FROM kypost_ingress.deliveries`); n != 2 {
+		t.Errorf("receiving read %d ingress deliveries, want 2", n)
+	}
+	wantDenied(t, rtx, "42501", `SELECT count(*) FROM kypost_mail.messages`)
+	wantDenied(t, rtx, "42501", `SELECT count(*) FROM kypost_state.sessions`)
+	wantDenied(t, rtx, "42501", `SELECT kypost_mail.sys_dirty_mailboxes(0, 10)`)
+}
