@@ -1,0 +1,212 @@
+-- Spec §2.3: kypost_user_state, 13 logical tables (the 31 root-only clones are
+-- not recreated). scope_id is user.ID (scope_kind 'user') or an extra
+-- mailbox's ID (scope_kind 'mailbox').
+
+CREATE TABLE IF NOT EXISTS kypost_user_state.scopes (
+    org_id                TEXT   NOT NULL,
+    scope_id              TEXT   NOT NULL,
+    scope_kind            TEXT   NOT NULL CHECK (scope_kind IN ('user', 'mailbox')),
+    status                TEXT   NOT NULL DEFAULT 'pending'
+                                 CHECK (status IN ('pending', 'active', 'purged')),
+    purged_at             BIGINT NOT NULL DEFAULT 0,
+    mail_source           TEXT   NOT NULL DEFAULT '',
+    subscriber_id         TEXT,
+    native_delivery_mode  TEXT   NOT NULL DEFAULT '',
+    push_auth_scope       TEXT   NOT NULL DEFAULT '',
+    checkpoint            TEXT   NOT NULL DEFAULT '',
+    pull_seq              BIGINT NOT NULL DEFAULT 0,
+    next_decision_id      BIGINT NOT NULL DEFAULT 1,
+    next_correction_rowid BIGINT NOT NULL DEFAULT 1,
+    created_at            BIGINT NOT NULL,
+    PRIMARY KEY (org_id, scope_id),
+    UNIQUE (scope_id)
+) WITH (fillfactor = 50);
+CREATE UNIQUE INDEX IF NOT EXISTS scopes_subscriber_id
+    ON kypost_user_state.scopes (subscriber_id)
+    WHERE subscriber_id IS NOT NULL AND subscriber_id <> '' AND status = 'active';
+
+CREATE TABLE IF NOT EXISTS kypost_user_state.scope_meta (
+    org_id   TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    key      TEXT NOT NULL,
+    value    TEXT NOT NULL,
+    PRIMARY KEY (org_id, scope_id, key),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+
+-- Weekly RANGE(at_unix) partitions are created and dropped by the PR 3
+-- retention worker; until then every row lands in decisions_default, whose
+-- inserted_at index bounds the 30-day sweep of late or malformed timestamps.
+CREATE TABLE IF NOT EXISTS kypost_user_state.decisions (
+    org_id      TEXT   NOT NULL,
+    scope_id    TEXT   NOT NULL,
+    at_unix     BIGINT NOT NULL,
+    id          BIGINT NOT NULL,
+    inserted_at BIGINT NOT NULL DEFAULT (pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.clock_timestamp()))::BIGINT),
+    message_id  TEXT   NOT NULL DEFAULT '',
+    sender      TEXT   NOT NULL DEFAULT '',
+    sent_to     TEXT   NOT NULL DEFAULT '',
+    subject     TEXT   NOT NULL DEFAULT '',
+    label       TEXT   NOT NULL DEFAULT '',
+    status      TEXT   NOT NULL DEFAULT '',
+    detail      TEXT   NOT NULL DEFAULT '',
+    at_utc      TEXT   NOT NULL DEFAULT '',
+    PRIMARY KEY (org_id, scope_id, at_unix, id),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+) PARTITION BY RANGE (at_unix);
+CREATE INDEX IF NOT EXISTS decisions_message ON kypost_user_state.decisions (org_id, scope_id, message_id);
+CREATE INDEX IF NOT EXISTS decisions_at_unix ON kypost_user_state.decisions (at_unix);
+CREATE TABLE IF NOT EXISTS kypost_user_state.decisions_default
+    PARTITION OF kypost_user_state.decisions DEFAULT;
+CREATE INDEX IF NOT EXISTS decisions_default_inserted_at ON kypost_user_state.decisions_default (inserted_at);
+
+-- 16-way HASH(scope_id): RANGE(seen_at) would break cross-week dedup under
+-- PostgreSQL's partition-key-in-every-unique-constraint rule.
+CREATE TABLE IF NOT EXISTS kypost_user_state.processed (
+    org_id     TEXT   NOT NULL,
+    scope_id   TEXT   NOT NULL,
+    message_id TEXT   NOT NULL,
+    seen_at    BIGINT NOT NULL,
+    PRIMARY KEY (org_id, scope_id, message_id),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+) PARTITION BY HASH (scope_id);
+CREATE INDEX IF NOT EXISTS processed_seen_at ON kypost_user_state.processed (seen_at);
+DO $parts$
+BEGIN
+    FOR i IN 0..15 LOOP
+        EXECUTE pg_catalog.format(
+            'CREATE TABLE IF NOT EXISTS kypost_user_state.%I PARTITION OF kypost_user_state.processed
+                 FOR VALUES WITH (MODULUS 16, REMAINDER %s)',
+            pg_catalog.format('processed_p%s', pg_catalog.lpad(i::TEXT, 2, '0')), i);
+    END LOOP;
+END
+$parts$;
+
+CREATE TABLE IF NOT EXISTS kypost_user_state.notifications (
+    org_id     TEXT   NOT NULL,
+    scope_id   TEXT   NOT NULL,
+    endpoint   TEXT   NOT NULL,
+    auth       TEXT   NOT NULL DEFAULT '',
+    p256dh     TEXT   NOT NULL DEFAULT '',
+    user_agent TEXT   NOT NULL DEFAULT '',
+    updated_at TEXT   NOT NULL DEFAULT '',
+    seq        BIGINT NOT NULL,
+    PRIMARY KEY (org_id, scope_id, endpoint),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_user_state.native_devices (
+    org_id                       TEXT   NOT NULL,
+    scope_id                     TEXT   NOT NULL,
+    device_id                    TEXT   NOT NULL UNIQUE,
+    platform                     TEXT   NOT NULL DEFAULT '',
+    push_token                   TEXT   NOT NULL DEFAULT '',
+    device_name                  TEXT   NOT NULL DEFAULT '',
+    app_version                  TEXT   NOT NULL DEFAULT '',
+    user_agent                   TEXT   NOT NULL DEFAULT '',
+    registered_at                TEXT   NOT NULL DEFAULT '',
+    updated_at                   TEXT   NOT NULL DEFAULT '',
+    user_id                      TEXT   NOT NULL DEFAULT '',
+    mfa_approver                 BIGINT NOT NULL DEFAULT 0,
+    transport                    TEXT   NOT NULL DEFAULT '',
+    secret_hash                  TEXT   NOT NULL DEFAULT '',
+    seq                          BIGINT NOT NULL,
+    enrollment_public_key        TEXT   NOT NULL DEFAULT '',
+    enrollment_key_at            TEXT   NOT NULL DEFAULT '',
+    enrollment_envelope_versions TEXT   NOT NULL DEFAULT '[]',
+    encryption_enrolled          BIGINT NOT NULL DEFAULT 0,
+    enrolled_version             BIGINT NOT NULL DEFAULT 0,
+    enrolled_generation          BIGINT NOT NULL DEFAULT 0,
+    enrolled_fingerprint         TEXT   NOT NULL DEFAULT '',
+    p256dh                       TEXT   NOT NULL DEFAULT '',
+    auth                         TEXT   NOT NULL DEFAULT '',
+    openpgp                      TEXT   NOT NULL DEFAULT '["v4"]',
+    sso_issuer                   TEXT   NOT NULL DEFAULT '',
+    sso_client_id                TEXT   NOT NULL DEFAULT '',
+    sso_subject                  TEXT   NOT NULL DEFAULT '',
+    sso_sid                      TEXT   NOT NULL DEFAULT '',
+    sso_issued_at                BIGINT NOT NULL DEFAULT 0,
+    expires_at                   BIGINT NOT NULL DEFAULT 0,
+    book_org                     TEXT   NOT NULL DEFAULT '',
+    hard_expires_at              BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (org_id, scope_id, device_id),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS native_devices_push ON kypost_user_state.native_devices (org_id, scope_id, push_token, platform);
+CREATE TABLE IF NOT EXISTS kypost_user_state.pull_notifications (
+    org_id     TEXT   NOT NULL,
+    scope_id   TEXT   NOT NULL,
+    seq        BIGINT NOT NULL,
+    title      TEXT   NOT NULL DEFAULT '',
+    body       TEXT   NOT NULL DEFAULT '',
+    data       TEXT   NOT NULL DEFAULT '',
+    created_at TEXT   NOT NULL DEFAULT '',
+    device_ids TEXT   NOT NULL DEFAULT '',
+    PRIMARY KEY (org_id, scope_id, seq),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_user_state.deferrals (
+    org_id     TEXT   NOT NULL,
+    scope_id   TEXT   NOT NULL,
+    message_id TEXT   NOT NULL,
+    attempts   BIGINT NOT NULL DEFAULT 0,
+    first_at   BIGINT NOT NULL,
+    last_at    BIGINT NOT NULL,
+    PRIMARY KEY (org_id, scope_id, message_id),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS deferrals_first_at ON kypost_user_state.deferrals (org_id, scope_id, first_at);
+CREATE TABLE IF NOT EXISTS kypost_user_state.sorter_predictions (
+    org_id     TEXT   NOT NULL,
+    scope_id   TEXT   NOT NULL,
+    message_id TEXT   NOT NULL,
+    check_hash TEXT   NOT NULL,
+    model      TEXT   NOT NULL,
+    vec        BYTEA  NOT NULL,
+    predicted  TEXT   NOT NULL,
+    at_unix    BIGINT NOT NULL,
+    PRIMARY KEY (org_id, scope_id, message_id),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS sorter_predictions_at ON kypost_user_state.sorter_predictions (org_id, scope_id, at_unix);
+CREATE TABLE IF NOT EXISTS kypost_user_state.sorter_corrections (
+    org_id     TEXT   NOT NULL,
+    scope_id   TEXT   NOT NULL,
+    message_id TEXT   NOT NULL,
+    label      TEXT   NOT NULL,
+    model      TEXT   NOT NULL,
+    vec        BYTEA  NOT NULL,
+    at_unix    BIGINT NOT NULL,
+    rowid      BIGINT NOT NULL, -- allocated from scopes.next_correction_rowid
+    PRIMARY KEY (org_id, scope_id, message_id),
+    UNIQUE (org_id, scope_id, rowid),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS sorter_corrections_label ON kypost_user_state.sorter_corrections (org_id, scope_id, label, at_unix);
+CREATE TABLE IF NOT EXISTS kypost_user_state.snoozes (
+    org_id     TEXT   NOT NULL,
+    scope_id   TEXT   NOT NULL,
+    message_id TEXT   NOT NULL,
+    wake_at    BIGINT NOT NULL,
+    inbox_id   TEXT   NOT NULL DEFAULT '',
+    woken_at   BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (org_id, scope_id, message_id),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS snoozes_due ON kypost_user_state.snoozes (wake_at, org_id, scope_id) WHERE woken_at = 0;
+CREATE TABLE IF NOT EXISTS kypost_user_state.ooo_messages (
+    org_id      TEXT   NOT NULL,
+    scope_id    TEXT   NOT NULL,
+    message_key TEXT   NOT NULL,
+    at          BIGINT NOT NULL,
+    PRIMARY KEY (org_id, scope_id, message_key),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS kypost_user_state.ooo_senders (
+    org_id   TEXT   NOT NULL,
+    scope_id TEXT   NOT NULL,
+    sender   TEXT   NOT NULL,
+    period   TEXT   NOT NULL,
+    at       BIGINT NOT NULL,
+    PRIMARY KEY (org_id, scope_id, sender),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);

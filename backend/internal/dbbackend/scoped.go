@@ -1,0 +1,270 @@
+package dbbackend
+
+// Capability-scoped transactions for the shared_v2 layout (KyPost database
+// redesign, spec §4.1 Layer 3). PostgreSQL row-level security on kypost_mail,
+// kypost_user_state and the per-tenant fixed tables admits only rows of the
+// tenant named by a short-lived HMAC capability that ScopedTx signs here and
+// kypost_rls.verified_*_cap() verifies in the database. Raw GUCs are never
+// trusted: a forged or expired capability verifies to (NULL, NULL).
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
+)
+
+// ScopeKind is the capability kind; the SQL verifiers match it exactly.
+type ScopeKind string
+
+const (
+	ScopeOrg     ScopeKind = "org"     // org-keyed fixed tables (verified_org_cap)
+	ScopeState   ScopeKind = "scope"   // kypost_user_state and user-keyed fixed tables (verified_scope_cap)
+	ScopeMailbox ScopeKind = "mailbox" // kypost_mail and mailbox-keyed fixed tables (verified_mailbox_cap)
+)
+
+// Scope names the one tenant entity a transaction may touch. For ScopeOrg the
+// entity is the org itself.
+type Scope struct {
+	Kind     ScopeKind
+	OrgID    string
+	EntityID string
+}
+
+// ScopeKeyFile in SECRET_DIR holds the capability signing keys, one per line:
+// "<key id> <base64 32-byte secret>". The highest ID signs; every listed key
+// must already be loaded into kypost_rls.scope_keys (kypost-server shared-v2
+// provision) before a process signs with it.
+const ScopeKeyFile = "rls-scope.key"
+
+// CapabilityTTL leaves 5 s of clock skew under the verifier's 60 s hard ceiling.
+const CapabilityTTL = 55 * time.Second
+
+// ScopeKey is one capability signing key.
+type ScopeKey struct {
+	ID     int16
+	Secret []byte
+}
+
+// ParseScopeKeys reads a ScopeKeyFile. Errors never quote key material.
+func ParseScopeKeys(b []byte) ([]ScopeKey, error) {
+	var keys []ScopeKey
+	seen := map[int16]bool{}
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	for line := 1; sc.Scan(); line++ {
+		text := strings.TrimSpace(sc.Text())
+		if text == "" || strings.HasPrefix(text, "#") {
+			continue
+		}
+		fields := strings.Fields(text)
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("%s line %d: want \"<key id> <base64 secret>\"", ScopeKeyFile, line)
+		}
+		id, err := strconv.ParseInt(fields[0], 10, 16)
+		if err != nil || id < 1 {
+			return nil, fmt.Errorf("%s line %d: key id must be 1..32767", ScopeKeyFile, line)
+		}
+		secret, err := base64.StdEncoding.DecodeString(fields[1])
+		if err != nil || len(secret) != 32 {
+			return nil, fmt.Errorf("%s line %d: secret must be 32 bytes of base64", ScopeKeyFile, line)
+		}
+		if seen[int16(id)] {
+			return nil, fmt.Errorf("%s line %d: duplicate key id %d", ScopeKeyFile, line, id)
+		}
+		seen[int16(id)] = true
+		keys = append(keys, ScopeKey{ID: int16(id), Secret: secret})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("%s holds no key", ScopeKeyFile)
+	}
+	return keys, nil
+}
+
+// Pads returns the RFC 2104 inner and outer padded keys kypost_rls.scope_keys stores.
+func (k ScopeKey) Pads() (ipad, opad []byte) {
+	ipad, opad = make([]byte, sha256.BlockSize), make([]byte, sha256.BlockSize)
+	copy(ipad, k.Secret)
+	copy(opad, k.Secret)
+	for i := range ipad {
+		ipad[i] ^= 0x36
+		opad[i] ^= 0x5c
+	}
+	return ipad, opad
+}
+
+// capabilityInput is the verifier's length-prefixed canonical MAC input.
+func capabilityInput(s Scope, exp int64, kid int16) []byte {
+	b := []byte("v1")
+	for _, f := range []string{string(s.Kind), s.OrgID, s.EntityID} {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(f)))
+		b = append(b, f...)
+	}
+	b = binary.BigEndian.AppendUint64(b, uint64(exp))
+	return binary.BigEndian.AppendUint16(b, uint16(kid))
+}
+
+// sign returns the kypost.cap_sig value "<kid>.<hex mac>".
+func (k ScopeKey) sign(s Scope, exp int64) string {
+	m := hmac.New(sha256.New, k.Secret)
+	m.Write(capabilityInput(s, exp, k.ID))
+	return strconv.Itoa(int(k.ID)) + "." + hex.EncodeToString(m.Sum(nil))
+}
+
+func (s Scope) check() error {
+	switch s.Kind {
+	case ScopeOrg, ScopeState, ScopeMailbox:
+	default:
+		return fmt.Errorf("dbbackend: unknown scope kind %q", s.Kind)
+	}
+	for _, v := range []string{s.OrgID, s.EntityID} {
+		if v == "" || len(v) > 255 || !utf8.ValidString(v) || strings.ContainsRune(v, 0) {
+			return errors.New("dbbackend: scope IDs must be 1-255 bytes of UTF-8 without NUL")
+		}
+	}
+	if s.Kind == ScopeOrg && s.EntityID != s.OrgID {
+		return errors.New("dbbackend: an org scope's entity is the org")
+	}
+	return nil
+}
+
+var scopeKeys sync.Map // key file path -> []ScopeKey (read once per process)
+
+func signingKey() (ScopeKey, error) {
+	path := filepath.Join(config.SecretDir(), ScopeKeyFile)
+	if v, ok := scopeKeys.Load(path); ok {
+		return newest(v.([]ScopeKey)), nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ScopeKey{}, fmt.Errorf("dbbackend: reading %s: %w", ScopeKeyFile, err)
+	}
+	keys, err := ParseScopeKeys(b)
+	if err != nil {
+		return ScopeKey{}, err
+	}
+	v, _ := scopeKeys.LoadOrStore(path, keys)
+	return newest(v.([]ScopeKey)), nil
+}
+
+func newest(keys []ScopeKey) ScopeKey {
+	best := keys[0]
+	for _, k := range keys[1:] {
+		if k.ID > best.ID {
+			best = k
+		}
+	}
+	return best
+}
+
+// TxOptions shape a ScopedTx.
+type TxOptions struct {
+	ReadOnly bool // BEGIN READ ONLY: replica-compatible reads
+	// Lock takes the entity's advisory transaction lock (pgdialect.MailboxWrite or
+	// UserStateWrite) in the same round trip, for multi-table mutations. Pure
+	// flag flips leave it off.
+	Lock bool
+}
+
+// ScopedTx runs fn in one READ COMMITTED transaction on the shared pool whose
+// capability admits exactly s. BEGIN, the transaction-local capability GUCs
+// and the optional entity lock go out as one simple-protocol message, so a
+// scoped transaction costs no round trip beyond an unscoped BEGIN. Queries keep
+// their explicit org/entity predicates; RLS is the backstop, not the filter.
+func ScopedTx(ctx context.Context, s Scope, o TxOptions, fn func(context.Context, pgx.Tx) error) error {
+	if err := s.check(); err != nil {
+		return err
+	}
+	if o.Lock && s.Kind == ScopeOrg {
+		return errors.New("dbbackend: org scopes take no entity lock")
+	}
+	key, err := signingKey()
+	if err != nil {
+		return err
+	}
+	sel := current()
+	if sel.err != nil {
+		return sel.err
+	}
+	if sel.url == "" {
+		return errors.New("dbbackend: scoped transactions need PostgreSQL")
+	}
+	mu.Lock()
+	pool, err := sharedLocked(sel.url)
+	mu.Unlock()
+	if err != nil {
+		return err
+	}
+	// clean=false: the borrow always gets the full session reset on release.
+	return pgdialect.WithCleanReadOnlyPGX(ctx, pool, func(ctx context.Context, c *pgx.Conn) (bool, error) {
+		// Signed only once a connection is held, so time spent waiting for the
+		// pool (up to pgdialect.PoolWait) never eats into the capability's TTL.
+		exp := time.Now().Add(CapabilityTTL).Unix()
+		begin, err := beginScoped(c, s, o, exp, key.sign(s, exp))
+		if err != nil {
+			return false, err
+		}
+		tx, err := c.BeginTx(ctx, pgx.TxOptions{BeginQuery: begin})
+		if err != nil {
+			_, _ = c.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+			return false, scrub(err, sel.url)
+		}
+		if err := fn(ctx, tx); err != nil {
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+			return false, err
+		}
+		return false, tx.Commit(ctx)
+	})
+}
+
+func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (string, error) {
+	org, err := c.PgConn().EscapeString(s.OrgID)
+	if err != nil {
+		return "", err
+	}
+	entity, err := c.PgConn().EscapeString(s.EntityID)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("BEGIN ISOLATION LEVEL READ COMMITTED")
+	// Explicit either way, so a session or role default_transaction_read_only
+	// never decides the mode.
+	if o.ReadOnly {
+		b.WriteString(" READ ONLY")
+	} else {
+		b.WriteString(" READ WRITE")
+	}
+	fmt.Fprintf(&b, "; SELECT pg_catalog.set_config('kypost.cap_kind', '%s', true), pg_catalog.set_config('kypost.org_id', '%s', true),"+
+		" pg_catalog.set_config('kypost.entity_id', '%s', true), pg_catalog.set_config('kypost.cap_exp', '%d', true),"+
+		" pg_catalog.set_config('kypost.cap_sig', '%s', true)", s.Kind, org, entity, exp, sig)
+	if o.Lock {
+		scope := pgdialect.MailboxWrite
+		if s.Kind == ScopeState {
+			scope = pgdialect.UserStateWrite
+		}
+		k := scope.Key(s.OrgID, s.EntityID)
+		fmt.Fprintf(&b, "; SELECT pg_catalog.pg_advisory_xact_lock(%d, %d)", int32(k>>32), int32(k))
+	}
+	return b.String(), nil
+}

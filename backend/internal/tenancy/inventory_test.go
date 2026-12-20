@@ -129,7 +129,7 @@ var fileClass = map[string]string{
 	"relay-identity.key": platform, "scheduled-send.key": platform, "push_relay_key": platform,
 	"apns_relay_key": platform, "notifications-vapid-private.pem": platform, "cloudflare-receiving.json": platform,
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
-	"imap-import.key": platform, "receiving-tls.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,
+	"imap-import.key": platform, "receiving-tls.key": platform, "rls-scope.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,
 	"forwarding.json": absent, // operator-provisioned dedicated-install relay and keys
 	"local.key":       absent, "receipt-signer": platform,
 	// The databases, classified table by table above.
