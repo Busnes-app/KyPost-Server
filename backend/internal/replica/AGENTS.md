@@ -27,6 +27,8 @@ The PostgreSQL replica startup checks: one volume set, one host, no single-consu
 
 - `KYPOST_SSO_START_PER_MINUTE` joins the fingerprint only when set to something other than its default (300; `unlessDefault`), so unset and the Compose default leave every existing record unchanged (`TestSSOStartRateDefaultKeepsTheRecord`). Each replica meters SSO starts in its own memory.
 
+- `KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN` is `Shared` and compared as its effective value (`number("64")`), so a replica cannot silently disable schema retirement (`0`) or run a different cap; changing it requires stopping all replicas and running `accept-replica-config` (`TestMaxSchemasPerConnIsSharedAndNormalized`). `KYPOST_DATABASE_MAX_CONN_LIFETIME` stays `PerHost` alongside `KYPOST_DATABASE_POOL_SIZE` and `KYPOST_DATABASE_MIN_CONNS` because pool sizing/lifetime is process-local and startup enforces a mandatory `10s..24h` floor (cannot be disabled).
+
 - `KYPOST_RECEIPT_SIGNER_DATABASE_URL` belongs to receiving processes only and stays outside the shared replica fingerprint.
 
 ## Verification

@@ -3,9 +3,12 @@ package pgdialect
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestIsCleanReadQuery(t *testing.T) {
@@ -164,4 +167,118 @@ func TestAfterReleaseLightVsFullReset(t *testing.T) {
 			t.Fatal("expected division by zero")
 		}
 	})
+}
+
+func TestAfterReleaseRetiresAtMaxSchemasPerConn(t *testing.T) {
+	rawURL := os.Getenv("KYPOST_TEST_DATABASE_URL")
+	if rawURL == "" {
+		t.Skip("KYPOST_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	admin, err := NewPool(rawURL, PoolOptions{MaxConns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+
+	prefix := fmt.Sprintf("kt_retire_%d_", time.Now().UnixNano())
+	schemas := []string{prefix + "a", prefix + "b", prefix + "c", prefix + "d"}
+	for _, s := range schemas {
+		if _, err := admin.Exec(ctx, fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS "%s"`, s)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = admin.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS "%s" CASCADE`, s))
+		})
+	}
+
+	p, err := NewPool(rawURL, PoolOptions{MaxConns: 1, MinConns: 1, MaxSchemasPerConn: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	pidFor := func(schema string, readOnly bool) int {
+		t.Helper()
+		db := sql.OpenDB(NewConnector(p, readOnly, schema))
+		db.SetMaxIdleConns(0)
+		defer db.Close()
+		var pid int
+		if err := db.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+			t.Fatalf("schema %s: %v", schema, err)
+		}
+		return pid
+	}
+
+	beforeRetires := schemaRetireCount.Load()
+	pid1 := pidFor(schemas[0], true)
+	pid2 := pidFor(schemas[1], true)
+	// Repeating already-seen schemas does not count toward the distinct cap.
+	pid1Again := pidFor(schemas[0], true)
+	if pid2 != pid1 || pid1Again != pid1 {
+		t.Fatalf("connection retired early: pid1=%d pid2=%d pid1Again=%d", pid1, pid2, pid1Again)
+	}
+	if got := schemaRetireCount.Load() - beforeRetires; got != 0 {
+		t.Fatalf("schemaRetireCount incremented before cap: %d", got)
+	}
+
+	// Touching the 3rd distinct schema hits MaxSchemasPerConn=3 and retires on release.
+	pid3 := pidFor(schemas[2], true)
+	if pid3 != pid1 {
+		t.Fatalf("expected 3rd borrow to use existing conn before retiring: pid1=%d pid3=%d", pid1, pid3)
+	}
+	// Wait briefly for AfterRelease to finish closing the retired connection.
+	deadline := time.Now().Add(2 * time.Second)
+	for schemaRetireCount.Load()-beforeRetires < 1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := schemaRetireCount.Load() - beforeRetires; got != 1 {
+		t.Fatalf("expected 1 schema retirement, got %d", got)
+	}
+	pid4 := pidFor(schemas[3], true)
+	if pid4 == pid1 {
+		t.Fatalf("expected fresh backend PID after schema-cap retirement, still got %d", pid4)
+	}
+
+	// Verify NoteConnSchema counts raw WithCleanReadOnlyPGX schema touches too,
+	// and a dirty borrow hitting the cap still releases advisory locks before closing.
+	// pid4 already touched schemas[3] (1 of 3). Add 2 more via NoteConnSchema + dirty lock.
+	var pidRaw int
+	err = WithCleanReadOnlyPGX(ctx, p, func(ctx context.Context, c *pgx.Conn) (bool, error) {
+		NoteConnSchema(c, schemas[0])
+		if err := c.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pidRaw); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pidRaw != pid4 {
+		t.Fatalf("expected WithCleanReadOnlyPGX to reuse pid4=%d, got %d", pid4, pidRaw)
+	}
+
+	// 3rd distinct schema on pid4 is a dirty borrow holding an advisory lock.
+	rwDB := sql.OpenDB(NewConnector(p, false, schemas[1]))
+	rwDB.SetMaxIdleConns(0)
+	defer rwDB.Close()
+	var won bool
+	if err := rwDB.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(88877766)").Scan(&won); err != nil || !won {
+		t.Fatalf("advisory lock on retiring dirty borrow: won=%v err=%v", won, err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for schemaRetireCount.Load()-beforeRetires < 2 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := schemaRetireCount.Load() - beforeRetires; got != 2 {
+		t.Fatalf("expected 2nd schema retirement after NoteConnSchema + dirty borrow, got %d", got)
+	}
+	var held int
+	if err := admin.QueryRow(ctx, "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=88877766").Scan(&held); err != nil || held != 0 {
+		t.Fatalf("advisory lock leaked on retiring dirty borrow: held=%d err=%v", held, err)
+	}
+	pid5 := pidFor(schemas[2], true)
+	if pid5 == pid4 {
+		t.Fatalf("expected fresh backend PID after 2nd retirement, still got %d", pid5)
+	}
 }
