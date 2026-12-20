@@ -5,6 +5,7 @@
 -- Classes:
 --   rls     per-tenant: SELECT/INSERT/UPDATE/DELETE for kypost under FORCE RLS
 --   rls_ro  per-tenant: SELECT for kypost under FORCE RLS (writes via authority sync only)
+--   rls_once per-tenant write-once bindings: SELECT/INSERT for kypost under FORCE RLS
 --   ingress raw delivery/routing/counters: no kypost access; kypost_receiving only
 --   select  governance/platform: SELECT only for kypost
 --   dml     platform, no tenant content: SELECT/INSERT/UPDATE/DELETE for kypost
@@ -101,8 +102,8 @@ FROM (VALUES
     ('kypost_state', 'peer_complaint_pins', 'dml', NULL),
     ('kypost_state', 'krotri_dest_circuits', 'dml', NULL),
 
-    ('kypost_tenancy', 'user_orgs', 'rls', 'ORG(org_id)'),
-    ('kypost_tenancy', 'subject_orgs', 'rls', 'ORG(org_id)'),
+    ('kypost_tenancy', 'user_orgs', 'rls_once', 'ORG(org_id)'),
+    ('kypost_tenancy', 'subject_orgs', 'rls_once', 'ORG(org_id)'),
     ('kypost_tenancy', 'import_leases', 'rls', 'MBX(mailbox)'),
     ('kypost_tenancy', 'retired_bindings', 'rls', 'MBX(mailbox)'),
     ('kypost_tenancy', 'mailbox_members', 'rls', 'MBX(mailbox)'),
@@ -191,6 +192,8 @@ BEGIN
         CASE t.class
         WHEN 'rls' THEN
             EXECUTE pg_catalog.format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I.%I TO kypost', t.nsp, t.rel);
+        WHEN 'rls_once' THEN
+            EXECUTE pg_catalog.format('GRANT SELECT, INSERT ON %I.%I TO kypost', t.nsp, t.rel);
         WHEN 'rls_ro', 'select' THEN
             EXECUTE pg_catalog.format('GRANT SELECT ON %I.%I TO kypost', t.nsp, t.rel);
         WHEN 'dml' THEN
@@ -202,7 +205,7 @@ BEGIN
         ELSE
             RAISE EXCEPTION 'unknown class % for %.%', t.class, t.nsp, t.rel;
         END CASE;
-        IF t.class IN ('rls', 'rls_ro') THEN
+        IF t.class IN ('rls', 'rls_once', 'rls_ro') THEN
             EXECUTE pg_catalog.format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', t.nsp, t.rel);
             EXECUTE pg_catalog.format('ALTER TABLE %I.%I FORCE ROW LEVEL SECURITY', t.nsp, t.rel);
             EXECUTE pg_catalog.format('DROP POLICY IF EXISTS tenant_iso ON %I.%I', t.nsp, t.rel);
@@ -219,6 +222,35 @@ BEGIN
 END
 $fixed$;
 
+-- Per-account rows in org-bound tables: any capability of the org reads
+-- them, but only the owning account's scope capability writes them.
+DO $owned$
+DECLARE
+    t record;
+    v_own TEXT;
+BEGIN
+    FOR t IN SELECT * FROM (VALUES
+        ('kypost_ingress', 'mail_blocks', 'account'),
+        ('kypost_ingress', 'mail_block_days', 'account'),
+        ('kypost_ingress', 'org_block_requests', 'account'),
+        ('kypost_ingress', 'org_block_audit', 'account'),
+        ('kypost_ingress', 'forward_jobs', 'owner')
+    ) AS v(nsp, rel, col)
+    WHERE pg_catalog.to_regclass(pg_catalog.quote_ident(v.nsp) || '.' || pg_catalog.quote_ident(v.rel)) IS NOT NULL LOOP
+        v_own := pg_catalog.format('(SELECT v.scope_id FROM kypost_rls.verified_scope_cap() AS v) = %I', t.col);
+        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_insert ON %I.%I', t.nsp, t.rel);
+        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_update ON %I.%I', t.nsp, t.rel);
+        EXECUTE pg_catalog.format('DROP POLICY IF EXISTS owner_delete ON %I.%I', t.nsp, t.rel);
+        EXECUTE pg_catalog.format('CREATE POLICY owner_insert ON %I.%I AS RESTRICTIVE FOR INSERT TO kypost WITH CHECK (%s)',
+            t.nsp, t.rel, v_own);
+        EXECUTE pg_catalog.format('CREATE POLICY owner_update ON %I.%I AS RESTRICTIVE FOR UPDATE TO kypost USING (%s) WITH CHECK (%s)',
+            t.nsp, t.rel, v_own, v_own);
+        EXECUTE pg_catalog.format('CREATE POLICY owner_delete ON %I.%I AS RESTRICTIVE FOR DELETE TO kypost USING (%s)',
+            t.nsp, t.rel, v_own);
+    END LOOP;
+END
+$owned$;
+
 -- Sequences behind kypost's writable fixed tables (identity / serial columns).
 DO $seqs$
 DECLARE
@@ -233,7 +265,7 @@ BEGIN
         JOIN pg_catalog.pg_namespace AS cn ON cn.oid = c.relnamespace
         JOIN kypost_fixed_inventory AS i ON i.nsp = cn.nspname AND i.rel = c.relname
         WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype IN ('a', 'i')
-          AND i.class IN ('rls', 'dml', 'append')
+          AND i.class IN ('rls', 'rls_once', 'dml', 'append')
     LOOP
         EXECUTE pg_catalog.format('GRANT USAGE ON SEQUENCE %I.%I TO kypost', t.seq_nsp, t.seq_rel);
     END LOOP;

@@ -100,6 +100,50 @@ CREATE OR REPLACE TRIGGER forbid_status_regression
     FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)
     EXECUTE FUNCTION kypost_mail.forbid_status_regression('scope_id');
 
+-- Erasure is final: no role may insert a parent row a recorded purge covers
+-- (the whole org, or a member naming the row by kind and ID; signed or
+-- legacy). An insert takes the org's purge-admission lock shared and
+-- sys_authorize_purge takes it exclusively before its completeness check, so
+-- of an insert and an authorization racing on one org, the later one sees the
+-- other's commit. Seeing it needs a fresh snapshot per statement, so both
+-- sides require READ COMMITTED (ScopedTx always begins at it).
+-- ponytail: one lock per org serializes parent inserts against an
+-- authorization only; parent inserts never block each other.
+CREATE OR REPLACE FUNCTION kypost_mail.forbid_purged_admission()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_entity TEXT := pg_catalog.to_jsonb(NEW) ->> TG_ARGV[0];
+    v_kind   TEXT := COALESCE(TG_ARGV[1], pg_catalog.to_jsonb(NEW) ->> 'scope_kind');
+BEGIN
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION '%.% rows are admitted only at READ COMMITTED', TG_TABLE_SCHEMA, TG_TABLE_NAME
+            USING ERRCODE = '42501';
+    END IF;
+    PERFORM pg_catalog.pg_advisory_xact_lock_shared(
+        pg_catalog.hashtextextended('kypost-purge-admission/' || NEW.org_id, 0));
+    IF EXISTS (
+        SELECT 1 FROM kypost_tenancy.org_purges AS p
+        WHERE p.org_id = NEW.org_id
+          AND (p.subject = '' OR EXISTS (
+              SELECT 1 FROM kypost_tenancy.org_purge_members AS m
+              WHERE m.org_id = p.org_id AND m.subject = p.subject AND m.kind = v_kind AND m.id = v_entity))
+    ) THEN
+        RAISE EXCEPTION '%.% % is covered by a recorded purge', TG_TABLE_SCHEMA, TG_TABLE_NAME, v_entity
+            USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER forbid_purged_admission
+    BEFORE INSERT ON kypost_mail.mailboxes
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.forbid_purged_admission('mailbox_id', 'mailbox');
+CREATE OR REPLACE TRIGGER forbid_purged_admission
+    BEFORE INSERT ON kypost_user_state.scopes
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.forbid_purged_admission('scope_id');
+
 -- Least-privilege runtime DML. Parent / lifecycle-gated tables get no DELETE:
 -- their rows leave only through sys_purge_mailbox / sys_purge_scope.
 GRANT USAGE ON SCHEMA kypost_mail, kypost_user_state, kypost_rls TO kypost;

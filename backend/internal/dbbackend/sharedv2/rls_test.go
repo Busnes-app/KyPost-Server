@@ -281,3 +281,54 @@ func TestRuntimeDeniedOtherTenantIngressAndFixedTables(t *testing.T) {
 	wantDenied(t, rtx, "42501", `SELECT count(*) FROM kypost_state.sessions`)
 	wantDenied(t, rtx, "42501", `SELECT kypost_mail.sys_dirty_mailboxes(0, 10)`)
 }
+
+// Within one org, an account's scope capability writes only its own rows of
+// the per-account fixed tables, and no runtime capability deletes an org
+// binding: bindings are write-once.
+func TestRuntimeCannotWriteSiblingAccountRows(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_ingress.mail_blocks (org, account, id, kind, value) VALUES ('orgA', 'userA2', 'b', 'address', 'z@example.org');
+		INSERT INTO kypost_ingress.mail_block_days (org, account, day, count) VALUES ('orgA', 'userA2', 1, 1);
+		INSERT INTO kypost_ingress.forward_jobs (gateway, delivery, mailbox, destination, cell, org, owner, revision, expires, payload)
+		VALUES ('gw', 'mbxA', 'mbxA', 'dest', 'c', 'orgA', 'userA2', 1, 1, '\x00');
+		INSERT INTO kypost_tenancy.user_orgs (user_id, org_id) VALUES ('userA2', 'orgA');
+		INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectA2', 'orgA')`); err != nil {
+		t.Fatal(err)
+	}
+	c := e.connect(t, "kypost")
+	tx := e.capTx(t, c, "scope", "orgA", "userA", soon(), "")
+	for _, sql := range []string{
+		`DELETE FROM kypost_ingress.mail_blocks WHERE account = 'userA2'`,
+		`UPDATE kypost_ingress.mail_blocks SET value = 'evil@example.org' WHERE account = 'userA2'`,
+		`DELETE FROM kypost_ingress.mail_block_days WHERE account = 'userA2'`,
+		`UPDATE kypost_ingress.forward_jobs SET destination = 'evil' WHERE owner = 'userA2'`,
+		`DELETE FROM kypost_ingress.forward_jobs WHERE owner = 'userA2'`,
+	} {
+		if tag, err := tx.Exec(ctx, sql); err != nil || tag.RowsAffected() != 0 {
+			t.Errorf("%s: %v rows, err %v; want 0 rows", sql, tag.RowsAffected(), err)
+		}
+	}
+	wantDenied(t, tx, "42501", `INSERT INTO kypost_ingress.mail_blocks (org, account, id, kind, value) VALUES ('orgA', 'userA2', 'b2', 'domain', 'example.org')`)
+	wantDenied(t, tx, "42501", `DELETE FROM kypost_tenancy.subject_orgs WHERE subject = 'subjectA2'`)
+	wantDenied(t, tx, "42501", `DELETE FROM kypost_tenancy.user_orgs WHERE user_id = 'userA2'`)
+	// The account's own rows stay writable.
+	if tag, err := tx.Exec(ctx, `DELETE FROM kypost_ingress.mail_blocks WHERE account = 'userA'`); err != nil || tag.RowsAffected() != 1 {
+		t.Errorf("deleting the account's own block: %v rows, err %v", tag.RowsAffected(), err)
+	}
+	_ = tx.Rollback(ctx)
+
+	// An org capability still reads every account's blocks, but writes none.
+	tx = e.capTx(t, c, "org", "orgA", "orgA", soon(), "")
+	if n := count(t, tx, `SELECT count(*) FROM kypost_ingress.mail_blocks`); n != 2 {
+		t.Errorf("org cap reads %d blocks, want 2", n)
+	}
+	if tag, err := tx.Exec(ctx, `DELETE FROM kypost_ingress.mail_blocks`); err != nil || tag.RowsAffected() != 0 {
+		t.Errorf("org cap deleted %d blocks, err %v", tag.RowsAffected(), err)
+	}
+	_ = tx.Rollback(ctx)
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_ingress.forward_jobs WHERE owner = 'userA2' AND destination = 'dest'`); n != 1 {
+		t.Error("the sibling's forward job changed")
+	}
+}

@@ -448,3 +448,119 @@ func TestSignedOrderAdoptsLegacyPurgeRow(t *testing.T) {
 		t.Error("the refused adoption changed the legacy row")
 	}
 }
+
+const insertMailbox = `INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
+	VALUES ($1, $2, 'iss', $3, 'active', 1, 1, 1, 'ns', 'rg', 1)`
+
+// Erasure is final: once a purge is recorded, no runtime capability may
+// re-insert the parent row it covers, and an insert racing an authorization
+// of the same org cannot slip past it in either order.
+func TestPurgedParentCannotBeReadmitted(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	p := e.connect(t, "kypost_purge")
+	k := e.connect(t, "kypost")
+	signed := func(o order) (body, sig []byte) { body = o.bytes(); return body, ed25519.Sign(e.purgePriv, body) }
+	auth := func(o order) error { body, sig := signed(o); return authorize(p, 1, body, sig) }
+	refused := func(err error, why string) bool {
+		return sqlState(err) == "42501" && strings.Contains(err.Error(), why)
+	}
+	insert := func(tx pgx.Tx, sql string, args ...any) error {
+		sp, err := tx.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = sp.Exec(ctx, sql, args...)
+		_ = sp.Rollback(ctx)
+		return err
+	}
+
+	// A member purge runs to completion; the erased mailbox and scope stay out.
+	if err := auth(memberPurge("A")); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`SELECT kypost_mail.sys_purge_mailbox('orgA', 'mbxA')`, `SELECT kypost_user_state.sys_purge_scope('orgA', 'userA')`} {
+		if _, err := p.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	tx := e.capTx(t, k, "mailbox", "orgA", "mbxA", soon(), "")
+	if err := insert(tx, insertMailbox, "orgA", "mbxA", "subjectA"); !refused(err, "recorded purge") {
+		t.Errorf("re-inserting the erased mailbox: %v", err)
+	}
+	_ = tx.Rollback(ctx)
+	tx = e.capTx(t, k, "scope", "orgA", "userA", soon(), "")
+	if err := insert(tx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
+		VALUES ('orgA', 'userA', 'user', 'active', 1)`); !refused(err, "recorded purge") {
+		t.Errorf("re-inserting the erased scope: %v", err)
+	}
+	_ = tx.Rollback(ctx)
+	// The member purge covers only its members: another mailbox of the org is admitted.
+	tx = e.capTx(t, k, "mailbox", "orgA", "mbxOther", soon(), "")
+	if _, err := tx.Exec(ctx, insertMailbox, "orgA", "mbxOther", "subjectOther"); err != nil {
+		t.Errorf("a mailbox the member purge does not cover: %v", err)
+	}
+	_ = tx.Rollback(ctx)
+	// Admission requires READ COMMITTED, where each statement sees the latest commits.
+	rr, err := k.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := soon()
+	if _, err := rr.Exec(ctx, setCapSQL, "mailbox", "orgA", "mbxOther", fmt.Sprint(exp), mac(e.secret, 1, "mailbox", "orgA", "mbxOther", exp)); err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(rr, insertMailbox, "orgA", "mbxOther", "subjectOther"); !refused(err, "READ COMMITTED") {
+		t.Errorf("admission at REPEATABLE READ: %v", err)
+	}
+	_ = rr.Rollback(ctx)
+
+	// Insert first: the authorization waits for it, then sees the mailbox its
+	// order omits and is refused.
+	tx = e.capTx(t, k, "mailbox", "orgB", "mbxLate", soon(), "")
+	if _, err := tx.Exec(ctx, insertMailbox, "orgB", "mbxLate", "subjectB"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- auth(memberPurge("B")) }()
+	select {
+	case err := <-done:
+		t.Fatalf("authorization did not wait for the racing insert: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !refused(err, "omits") {
+		t.Errorf("authorization racing an insert it omits: %v", err)
+	}
+
+	// Authorization first: a whole-org purge of B; the insert waits for it,
+	// then sees it and is refused.
+	members := append(tenant("B"), member{"mailbox", "", "mbxLate"})
+	ptx, err := p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ptx.Rollback(ctx) }()
+	body, sig := signed(newOrder("orgB", "", members...))
+	if _, err := ptx.Exec(ctx, `SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3)`, body, int16(1), sig); err != nil {
+		t.Fatal(err)
+	}
+	tx = e.capTx(t, k, "mailbox", "orgB", "mbxLater", soon(), "")
+	go func() {
+		_, err := tx.Exec(ctx, insertMailbox, "orgB", "mbxLater", "subjectB")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("insert did not wait for the racing authorization: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := ptx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !refused(err, "recorded purge") {
+		t.Errorf("insert racing a whole-org authorization: %v", err)
+	}
+}

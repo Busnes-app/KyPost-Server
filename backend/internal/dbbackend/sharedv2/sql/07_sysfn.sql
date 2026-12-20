@@ -160,6 +160,9 @@ DECLARE
     v_ok     BOOLEAN;
     v_n      BIGINT;
 BEGIN
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'purge order refused: authorize at READ COMMITTED' USING ERRCODE = '42501';
+    END IF;
     IF p_order_bytes IS NULL OR p_sig IS NULL OR p_key_id IS NULL
        OR pg_catalog.length(p_order_bytes) > 65536 OR pg_catalog.length(p_sig) <> 64 THEN
         RAISE EXCEPTION 'purge order refused: malformed' USING ERRCODE = '42501';
@@ -198,6 +201,10 @@ BEGIN
     -- subject, which must itself be a 'subject' member.
     v_org := v_order ->> 'org_id';
     v_subj := v_order ->> 'subject';
+    -- Serialize with parent inserts of this org (forbid_purged_admission):
+    -- every check below runs after any racing insert has committed.
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended('kypost-purge-admission/' || v_org, 0));
     IF v_subj <> '' THEN
         SELECT e ->> 'issuer' INTO v_iss
         FROM pg_catalog.jsonb_array_elements(v_order -> 'members') AS e
