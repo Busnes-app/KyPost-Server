@@ -219,13 +219,18 @@ BEGIN
                 WHERE b.mailbox_id = v_id AND b.org_id = v_org
                   AND (v_subj = '' OR (b.issuer = v_iss AND b.subject = v_subj)))
             -- A user scope of this org; in a member purge, a user whose
-            -- account (when one is recorded) is that subject's.
+            -- account is positively that subject's. The account's SSO
+            -- issuer/subject (kypost_volumes.accounts, the table-mode
+            -- users.json) is the only user -> subject relation, as in the
+            -- legacy snapshot (api/tenancy_purge.go): a user with no account
+            -- row is bound to no subject and is refused. The completeness
+            -- check below uses the same predicate.
             WHEN 'user' THEN v_member ->> 'issuer' = '' AND EXISTS (
                 SELECT 1 FROM kypost_user_state.scopes AS s
                 WHERE s.scope_id = v_id AND s.org_id = v_org AND s.scope_kind = 'user')
-                AND (v_subj = '' OR NOT EXISTS (
+                AND (v_subj = '' OR EXISTS (
                     SELECT 1 FROM kypost_volumes.accounts AS a
-                    WHERE a.id = v_id AND (a.issuer, a.subject) IS DISTINCT FROM (v_iss, v_subj)))
+                    WHERE a.id = v_id AND a.issuer = v_iss AND a.subject = v_subj))
             -- A subject recorded for this org; in a member purge, that subject.
             WHEN 'subject' THEN v_member ->> 'issuer' <> '' AND (v_subj = '' OR v_id = v_subj) AND EXISTS (
                 SELECT 1 FROM kypost_tenancy.subject_orgs AS o

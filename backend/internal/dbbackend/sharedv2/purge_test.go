@@ -109,7 +109,10 @@ func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
 	// Validly signed but wrong orders: every member must be bound to the
 	// order's org and subject by rows already in the database, and the order
 	// may omit nothing the purged scope owns.
-	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ('orgA', 'userC', 'user', 'active', 1);
+	// userC: another subject's user in org A. userD (org A) and userE (org B):
+	// user scopes with no account row, so bound to no subject (council r2).
+	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
+		VALUES ('orgA', 'userC', 'user', 'active', 1), ('orgA', 'userD', 'user', 'active', 1), ('orgB', 'userE', 'user', 'active', 1);
 		INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES ('userC', 'userC', 'iss', 'subjectC', '\x00')`); err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +132,7 @@ func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
 		"a foreign mailbox":                   memberPurge("A", member{"mailbox", "", "mbxB"}),
 		"a foreign user":                      memberPurge("A", member{"user", "", "userB"}),
 		"another subject's user in the org":   memberPurge("A", member{"user", "", "userC"}),
+		"an unbound user scope in the org":    memberPurge("A", member{"user", "", "userD"}),
 		"a foreign subject":                   memberPurge("A", member{"subject", "iss", "subjectB"}),
 		"an unknown member kind":              memberPurge("A", member{"device", "", "dev-userA"}),
 		"a mailbox member with an issuer":     newOrder("orgA", "subjectA", member{"subject", "iss", "subjectA"}, member{"mailbox", "iss", "mbxA"}, member{"user", "", "userA"}),
@@ -150,8 +154,9 @@ func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
 			t.Errorf("%s: %v, want a 42501 purge order refusal", name, err)
 		}
 	}
-	// A complete whole-org purge (subject "") is accepted.
-	if err := signed(newOrder("orgB", "", tenant("B")...)); err != nil {
+	// A complete whole-org purge (subject "") is accepted; it stays
+	// org-scoped, so it includes the org's unbound user scope.
+	if err := signed(newOrder("orgB", "", append(tenant("B"), member{"user", "", "userE"})...)); err != nil {
 		t.Errorf("a complete org purge: %v", err)
 	}
 
