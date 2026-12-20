@@ -65,8 +65,9 @@ GRANT SELECT ON kypost_rls.scope_keys, kypost_rls.purge_verify_keys TO kypost_sy
 GRANT SELECT, INSERT ON kypost_rls.purge_nonces TO kypost_sysfn;
 GRANT SELECT, INSERT ON kypost_tenancy.org_purges, kypost_tenancy.org_purge_members TO kypost_sysfn;
 -- sys_purge_* lock the authorizing row FOR SHARE, which PostgreSQL gates on
--- UPDATE; state is the only column forbid_purge_regression lets move.
-GRANT UPDATE (state) ON kypost_tenancy.org_purges TO kypost_sysfn;
+-- UPDATE. forbid_purge_regression lets state move forward and
+-- auth_order_hash be set once (sys_authorize_purge adopting a legacy row).
+GRANT UPDATE (state, auth_order_hash) ON kypost_tenancy.org_purges TO kypost_sysfn;
 -- sys_authorize_purge binds every order member to these rows (org, subject).
 GRANT USAGE ON SCHEMA kypost_volumes TO kypost_sysfn;
 GRANT SELECT ON kypost_tenancy.subject_orgs TO kypost_sysfn;

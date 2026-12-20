@@ -215,11 +215,12 @@ func ScopedTx(ctx context.Context, s Scope, o TxOptions, fn func(context.Context
 	if err != nil {
 		return err
 	}
-	exp := time.Now().Add(CapabilityTTL).Unix()
-	sig := key.sign(s, exp)
 	// clean=false: the borrow always gets the full session reset on release.
 	return pgdialect.WithCleanReadOnlyPGX(ctx, pool, func(ctx context.Context, c *pgx.Conn) (bool, error) {
-		begin, err := beginScoped(c, s, o, exp, sig)
+		// Signed only once a connection is held, so time spent waiting for the
+		// pool (up to pgdialect.PoolWait) never eats into the capability's TTL.
+		exp := time.Now().Add(CapabilityTTL).Unix()
+		begin, err := beginScoped(c, s, o, exp, key.sign(s, exp))
 		if err != nil {
 			return false, err
 		}
@@ -247,8 +248,12 @@ func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (stri
 	}
 	var b strings.Builder
 	b.WriteString("BEGIN ISOLATION LEVEL READ COMMITTED")
+	// Explicit either way, so a session or role default_transaction_read_only
+	// never decides the mode.
 	if o.ReadOnly {
 		b.WriteString(" READ ONLY")
+	} else {
+		b.WriteString(" READ WRITE")
 	}
 	fmt.Fprintf(&b, "; SELECT pg_catalog.set_config('kypost.cap_kind', '%s', true), pg_catalog.set_config('kypost.org_id', '%s', true),"+
 		" pg_catalog.set_config('kypost.entity_id', '%s', true), pg_catalog.set_config('kypost.cap_exp', '%d', true),"+

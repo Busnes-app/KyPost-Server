@@ -1,9 +1,12 @@
 package dbbackend
 
 import (
+	"context"
 	"encoding/base64"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // The SQL side (kypost_rls.capability) is proven against these signatures in
@@ -42,5 +45,37 @@ func TestScopeKeysAndCapabilityInput(t *testing.T) {
 	}
 	if err := (Scope{ScopeOrg, "o", "o"}).check(); err != nil {
 		t.Error(err)
+	}
+}
+
+// beginScoped names the transaction mode either way, so a session whose
+// default_transaction_read_only is on still gets a writable scoped
+// transaction (and a ReadOnly one stays read-only).
+func TestBeginScopedIsExplicitlyReadWrite(t *testing.T) {
+	RequirePostgres(t)
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, current().url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close(ctx) }()
+	if _, err := c.Exec(ctx, `SET default_transaction_read_only = on`); err != nil {
+		t.Fatal(err)
+	}
+	for _, ro := range []bool{false, true} {
+		begin, err := beginScoped(c, Scope{ScopeMailbox, "o", "m"}, TxOptions{ReadOnly: ro}, 1, "1."+strings.Repeat("0", 64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := c.BeginTx(ctx, pgx.TxOptions{BeginQuery: begin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mode string
+		err = tx.QueryRow(ctx, `SHOW transaction_read_only`).Scan(&mode)
+		_ = tx.Rollback(ctx)
+		if want := map[bool]string{false: "off", true: "on"}[ro]; err != nil || mode != want {
+			t.Errorf("ReadOnly=%t: transaction_read_only = %q, %v; want %s", ro, mode, err, want)
+		}
 	}
 }

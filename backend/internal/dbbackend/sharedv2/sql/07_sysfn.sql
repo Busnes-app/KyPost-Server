@@ -6,7 +6,9 @@
 
 -- Purge evidence columns (§4.2): the four-state lifecycle and the hash of the
 -- signed order that authorized the row. Legacy rows carry no hash, so no
--- sys_purge_* call accepts them until a signed order re-authorizes the scope.
+-- sys_purge_* call accepts them until sys_authorize_purge adopts the row:
+-- a fully checked signed order for the same (org_id, subject) sets the hash
+-- once, only if every legacy member snapshot row is also in the order.
 ALTER TABLE kypost_tenancy.org_purges
     ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'admission_blocked'
         CHECK (state IN ('admission_blocked', 'db_rows_removed', 's3_objects_deleted', 'backups_expired')),
@@ -26,7 +28,7 @@ BEGIN
     END IF;
     IF NEW.org_id IS DISTINCT FROM OLD.org_id OR NEW.subject IS DISTINCT FROM OLD.subject
        OR NEW.started_at IS DISTINCT FROM OLD.started_at
-       OR NEW.auth_order_hash IS DISTINCT FROM OLD.auth_order_hash THEN
+       OR (OLD.auth_order_hash IS NOT NULL AND NEW.auth_order_hash IS DISTINCT FROM OLD.auth_order_hash) THEN
         RAISE EXCEPTION 'org_purges identity and authorization are immutable' USING ERRCODE = '42501';
     END IF;
     IF pg_catalog.array_position(v_order, NEW.state) < pg_catalog.array_position(v_order, OLD.state) THEN
@@ -156,6 +158,7 @@ DECLARE
     v_kind   TEXT;
     v_id     TEXT;
     v_ok     BOOLEAN;
+    v_n      BIGINT;
 BEGIN
     IF p_order_bytes IS NULL OR p_sig IS NULL OR p_key_id IS NULL
        OR pg_catalog.length(p_order_bytes) > 65536 OR pg_catalog.length(p_sig) <> 64 THEN
@@ -269,13 +272,24 @@ BEGIN
     EXCEPTION WHEN unique_violation THEN
         RAISE EXCEPTION 'purge order refused: replayed' USING ERRCODE = '42501';
     END;
-    BEGIN
-        INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at, state, auth_order_hash)
-        VALUES (v_org, v_subj, 0,
-                pg_catalog.floor(pg_catalog.date_part('epoch', v_now))::BIGINT, 'admission_blocked', v_hash);
-    EXCEPTION WHEN unique_violation THEN
+    -- A new scope gets a new row. An unsigned legacy row for the same scope
+    -- is adopted (hash set once, its started_at and state kept) only when its
+    -- member snapshot adds nothing the signed order lacks, so no unsigned
+    -- member gains authority. Any other existing row is refused.
+    INSERT INTO kypost_tenancy.org_purges AS p (org_id, subject, step, started_at, state, auth_order_hash)
+    VALUES (v_org, v_subj, 0,
+            pg_catalog.floor(pg_catalog.date_part('epoch', v_now))::BIGINT, 'admission_blocked', v_hash)
+    ON CONFLICT (org_id, subject) DO UPDATE SET auth_order_hash = EXCLUDED.auth_order_hash
+    WHERE p.auth_order_hash IS NULL AND p.state = 'admission_blocked'
+      AND NOT EXISTS (
+          SELECT 1 FROM kypost_tenancy.org_purge_members AS m
+          WHERE m.org_id = v_org AND m.subject = v_subj
+            AND NOT (v_order -> 'members') @> pg_catalog.jsonb_build_array(
+                pg_catalog.jsonb_build_object('kind', m.kind, 'issuer', m.issuer, 'id', m.id)));
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    IF v_n = 0 THEN
         RAISE EXCEPTION 'purge order refused: a purge for this scope is already recorded' USING ERRCODE = '42501';
-    END;
+    END IF;
     INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id)
     SELECT v_org, v_subj, e ->> 'kind', e ->> 'issuer', e ->> 'id'
     FROM pg_catalog.jsonb_array_elements(v_order -> 'members') AS e

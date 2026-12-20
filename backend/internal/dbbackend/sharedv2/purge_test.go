@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -393,5 +394,57 @@ func TestPurgeMemberKindMustMatchTheResource(t *testing.T) {
 	// A scope already erased is a no-op for an authorized member.
 	if err := call("kypost_user_state.sys_purge_scope", "orgA", "userA"); err != nil {
 		t.Errorf("re-running an erased scope's purge: %v", err)
+	}
+}
+
+// An unsigned legacy org_purges row is adopted by a fully checked signed
+// order for the same (org_id, subject): the hash is set once and the legacy
+// started_at/step are kept, but only if the legacy member snapshot adds
+// nothing the order lacks.
+func TestSignedOrderAdoptsLegacyPurgeRow(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 'subjectA', 3, 42), ('orgB', 'subjectB', 0, 7);
+		INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES
+		       ('orgA', 'subjectA', 'mailbox', '', 'mbxA'), ('orgA', 'subjectA', 'user', '', 'userA'),
+		       ('orgB', 'subjectB', 'mailbox', '', 'mbxB'), ('orgB', 'subjectB', 'mailbox', '', 'mbxX')`); err != nil {
+		t.Fatal(err)
+	}
+	p := e.connect(t, "kypost_purge")
+	purge := func(org, mbx string) error {
+		_, err := p.Exec(ctx, `SELECT kypost_mail.sys_purge_mailbox($1, $2)`, org, mbx)
+		return err
+	}
+	refusedAsRecorded := func(err error) bool {
+		return sqlState(err) == "42501" && strings.Contains(err.Error(), "already recorded")
+	}
+	if err := purge("orgA", "mbxA"); sqlState(err) != "42501" {
+		t.Fatalf("purge under the unsigned legacy row: %v", err)
+	}
+	a := memberPurge("A").bytes()
+	if err := authorize(p, 1, a, ed25519.Sign(e.purgePriv, a)); err != nil {
+		t.Fatalf("adopting the legacy row: %v", err)
+	}
+	sum := sha256.Sum256(a)
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_tenancy.org_purges
+		WHERE org_id = 'orgA' AND subject = 'subjectA' AND auth_order_hash = $1 AND started_at = 42 AND step = 3`, sum[:]); n != 1 {
+		t.Fatal("the adopted row does not carry the order's hash with its legacy started_at and step")
+	}
+	// Adopted once: a second signed order for the scope is refused.
+	again := memberPurge("A").bytes()
+	if err := authorize(p, 1, again, ed25519.Sign(e.purgePriv, again)); !refusedAsRecorded(err) {
+		t.Errorf("a second order for an adopted scope: %v", err)
+	}
+	if err := purge("orgA", "mbxA"); err != nil {
+		t.Fatalf("purge under the adopted row: %v", err)
+	}
+	// A legacy snapshot naming a member the order lacks (mbxX) is not adopted.
+	b := memberPurge("B").bytes()
+	if err := authorize(p, 1, b, ed25519.Sign(e.purgePriv, b)); !refusedAsRecorded(err) {
+		t.Errorf("adopting a legacy row with an unsigned extra member: %v", err)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE org_id = 'orgB' AND auth_order_hash IS NULL`); n != 1 {
+		t.Error("the refused adoption changed the legacy row")
 	}
 }
