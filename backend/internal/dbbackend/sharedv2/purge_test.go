@@ -31,15 +31,22 @@ type order struct {
 	IssuedAt int64    `json:"issued_at"`
 }
 
-func newOrder(org, subject string, ids ...string) order {
-	o := order{V: "kypost-purge-order/1", Cell: "testcell", OrgID: org, Subject: subject, IssuedAt: time.Now().Unix()}
+func newOrder(org, subject string, members ...member) order {
+	o := order{V: "kypost-purge-order/1", Cell: "testcell", OrgID: org, Subject: subject, Members: members, IssuedAt: time.Now().Unix()}
 	var n [12]byte
 	_, _ = rand.Read(n[:])
 	o.Nonce = hex.EncodeToString(n[:])
-	for _, id := range ids {
-		o.Members = append(o.Members, member{Kind: "mailbox", Issuer: "iss", ID: id})
-	}
 	return o
+}
+
+// tenant returns seeded tenant x's complete members: its subject, mailbox and user.
+func tenant(x string) []member {
+	return []member{{"subject", "iss", "subject" + x}, {"mailbox", "", "mbx" + x}, {"user", "", "user" + x}}
+}
+
+// memberPurge is the complete, correct order erasing seeded tenant x's subject.
+func memberPurge(x string, extra ...member) order {
+	return newOrder("org"+x, "subject"+x, append(tenant(x), extra...)...)
 }
 
 func (o order) bytes() []byte { b, _ := json.Marshal(o); return b }
@@ -56,10 +63,10 @@ func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
 	k := e.connect(t, "kypost")
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
 
-	good := newOrder("orgA", "subjectA", "mbxA").bytes()
-	stale := newOrder("orgA", "subjectA", "mbxA")
+	good := memberPurge("A").bytes()
+	stale := memberPurge("A")
 	stale.IssuedAt -= 600
-	wrongCell := newOrder("orgA", "subjectA", "mbxA")
+	wrongCell := memberPurge("A")
 	wrongCell.Cell = "othercell"
 	tampered := append([]byte(nil), good...)
 	tampered[len(tampered)-2] ^= 1
@@ -97,6 +104,55 @@ func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM kypost_mail.mailboxes`); n != 2 {
 		t.Fatalf("refused attempts removed mailboxes: %d left", n)
+	}
+
+	// Validly signed but wrong orders: every member must be bound to the
+	// order's org and subject by rows already in the database, and the order
+	// may omit nothing the purged scope owns.
+	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ('orgA', 'userC', 'user', 'active', 1);
+		INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES ('userC', 'userC', 'iss', 'subjectC', '\x00')`); err != nil {
+		t.Fatal(err)
+	}
+	signed := func(o order) error { b := o.bytes(); return authorize(p, 1, b, ed25519.Sign(e.purgePriv, b)) }
+	without := func(drop string) []member {
+		var m []member
+		for _, x := range tenant("A") {
+			if x.Kind != drop {
+				m = append(m, x)
+			}
+		}
+		return m
+	}
+	for name, o := range map[string]order{
+		"another org's id":                    newOrder("orgB", "subjectA", tenant("A")...),
+		"a subject the members do not share":  newOrder("orgA", "subjectB", append(without("subject"), member{"subject", "iss", "subjectB"})...),
+		"a foreign mailbox":                   memberPurge("A", member{"mailbox", "", "mbxB"}),
+		"a foreign user":                      memberPurge("A", member{"user", "", "userB"}),
+		"another subject's user in the org":   memberPurge("A", member{"user", "", "userC"}),
+		"a foreign subject":                   memberPurge("A", member{"subject", "iss", "subjectB"}),
+		"an unknown member kind":              memberPurge("A", member{"device", "", "dev-userA"}),
+		"a mailbox member with an issuer":     newOrder("orgA", "subjectA", member{"subject", "iss", "subjectA"}, member{"mailbox", "iss", "mbxA"}, member{"user", "", "userA"}),
+		"the purged subject missing":          newOrder("orgA", "subjectA", without("subject")...),
+		"an owned mailbox missing":            newOrder("orgA", "subjectA", without("mailbox")...),
+		"an owned user missing":               newOrder("orgA", "subjectA", without("user")...),
+		"an org purge missing the org's user": newOrder("orgB", "", member{"subject", "iss", "subjectB"}, member{"mailbox", "", "mbxB"}),
+	} {
+		// Each case in its own rolled-back transaction, so one wrongly
+		// accepted order cannot mask another as "already recorded".
+		tx, err := p.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := o.bytes()
+		_, err = tx.Exec(ctx, `SELECT kypost_tenancy.sys_authorize_purge($1, $2, $3)`, b, int16(1), ed25519.Sign(e.purgePriv, b))
+		_ = tx.Rollback(ctx)
+		if sqlState(err) != "42501" || !strings.Contains(err.Error(), "purge order refused") {
+			t.Errorf("%s: %v, want a 42501 purge order refusal", name, err)
+		}
+	}
+	// A complete whole-org purge (subject "") is accepted.
+	if err := signed(newOrder("orgB", "", tenant("B")...)); err != nil {
+		t.Errorf("a complete org purge: %v", err)
 	}
 
 	// The genuine order works once; its replay is refused.
@@ -137,7 +193,7 @@ func TestRuntimeDeleteDeniedOnParentTables(t *testing.T) {
 	// The authorized path: a signed order, then kypost_purge erases A only,
 	// leaving a tombstone for A's S3 body.
 	p := e.connect(t, "kypost_purge")
-	o := newOrder("orgA", "subjectA", "mbxA", "userA").bytes()
+	o := memberPurge("A").bytes()
 	if err := authorize(p, 1, o, ed25519.Sign(e.purgePriv, o)); err != nil {
 		t.Fatal(err)
 	}

@@ -227,6 +227,7 @@ func (e *env) seed(t *testing.T) {
 			`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, seq) VALUES (@org, @usr, 'dev-' || @usr, 1)`,
 			`INSERT INTO kypost_ingress.deliveries (gateway, id, sender, created, digest, raw, state) VALUES ('gw', @mbx, 's', 1, 'd', 'raw', 'new')`,
 			`INSERT INTO kypost_ingress.mail_blocks (org, account, id, kind, value) VALUES (@org, @usr, 'b', 'address', 'x@example.org')`,
+			`INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES (@usr, @usr, 'iss', @subj, '\x00')`,
 			`INSERT INTO kypost_volumes.documents (root, path, owner, body, updated_at) VALUES ('state', 'p-' || @usr, @usr, 'b', 1)`,
 			`INSERT INTO kypost_state.sessions (token_hash, user_id, sso_subject, data, expires_at) VALUES ('h-' || @usr, @usr, '', '', 1)`,
 			`INSERT INTO kypost_state.scheduled_sends (id, user_id, mailbox, send_at, status, summary, created_at) VALUES ('s-' || @usr, @usr, @mbx, 1, 'pending', 'x', 1)`,
