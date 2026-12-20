@@ -62,7 +62,9 @@ var Shared = map[string]func(string) string{
 	"KYPOST_OUTBOUND_SCAN_TIMEOUT_SECONDS": number("10"),
 	// Per-connection schema retirement cap protects the shared Postgres database from
 	// RelCache/CatCache bloat across per-user schemas; compare effective value (default 64)
-	// so one replica cannot silently run disabled (0) or a higher cap.
+	// so one replica cannot silently run disabled (0) or a higher cap. Upgrading an older
+	// record merges this key automatically (Diff skips names absent from stored and
+	// CheckConfig merges them), so no accept-replica-config step is needed at default 64.
 	"KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN": number("64"),
 }
 
