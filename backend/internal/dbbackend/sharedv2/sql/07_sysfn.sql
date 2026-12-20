@@ -299,7 +299,7 @@ BEGIN
     FROM kypost_tenancy.org_purges AS p
     JOIN kypost_tenancy.org_purge_members AS m ON m.org_id = p.org_id AND m.subject = p.subject
     WHERE p.org_id = p_org_id AND p.state = 'admission_blocked' AND p.auth_order_hash IS NOT NULL
-      AND m.kind IN ('mailbox', 'user') AND m.id = p_mailbox_id
+      AND m.kind = 'mailbox' AND m.id = p_mailbox_id -- exact kind: a primary mailbox shares its user's ID
     FOR SHARE OF p;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'no authorized purge covers this mailbox' USING ERRCODE = '42501';
@@ -364,15 +364,24 @@ DECLARE
     v_rows BIGINT := 0;
     v_n    BIGINT;
     v_t    TEXT;
+    v_kind TEXT;
 BEGIN
+    -- The member must name this scope by its own kind ('user' or 'mailbox'):
+    -- a user scope shares its ID with the user's primary mailbox.
+    SELECT s.scope_kind INTO v_kind FROM kypost_user_state.scopes AS s
+    WHERE s.org_id = p_org_id AND s.scope_id = p_scope_id
+    FOR UPDATE;
     PERFORM 1
     FROM kypost_tenancy.org_purges AS p
     JOIN kypost_tenancy.org_purge_members AS m ON m.org_id = p.org_id AND m.subject = p.subject
     WHERE p.org_id = p_org_id AND p.state = 'admission_blocked' AND p.auth_order_hash IS NOT NULL
-      AND m.kind IN ('mailbox', 'user') AND m.id = p_scope_id
+      AND m.kind = COALESCE(v_kind, m.kind) AND m.id = p_scope_id
     FOR SHARE OF p;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'no authorized purge covers this scope' USING ERRCODE = '42501';
+    END IF;
+    IF v_kind IS NULL THEN
+        RETURN 0; -- already erased: every user_state child FKs to scopes, so nothing remains
     END IF;
     UPDATE kypost_user_state.scopes SET status = 'purged',
         purged_at = pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT

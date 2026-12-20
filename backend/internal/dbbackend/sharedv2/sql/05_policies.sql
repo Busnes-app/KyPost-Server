@@ -16,7 +16,9 @@ $fn$;
 
 -- One-way lifecycle: pending -> active; into 'purged' only with a live
 -- authorized org_purges row naming the entity; 'purged' is terminal.
--- TG_ARGV[0] names the entity column (mailbox_id or scope_id).
+-- TG_ARGV[0] names the entity column (mailbox_id or scope_id); TG_ARGV[1]
+-- is the purge member kind that names it, or absent to use the row's
+-- scope_kind. The kind must match: a primary mailbox shares its user's ID.
 CREATE OR REPLACE FUNCTION kypost_mail.forbid_status_regression()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -24,6 +26,7 @@ SET search_path = pg_catalog
 AS $fn$
 DECLARE
     v_entity TEXT := pg_catalog.to_jsonb(NEW) ->> TG_ARGV[0];
+    v_kind   TEXT := COALESCE(TG_ARGV[1], pg_catalog.to_jsonb(NEW) ->> 'scope_kind');
 BEGIN
     IF OLD.status = 'purged' THEN
         RAISE EXCEPTION '%.% % is purged; purged is terminal', TG_TABLE_SCHEMA, TG_TABLE_NAME, v_entity
@@ -41,7 +44,7 @@ BEGIN
         WHERE p.org_id = NEW.org_id
           AND p.state = 'admission_blocked'
           AND p.auth_order_hash IS NOT NULL
-          AND m.id = v_entity
+          AND m.kind = v_kind AND m.id = v_entity
     ) THEN
         RAISE EXCEPTION '%.% % has no authorized purge', TG_TABLE_SCHEMA, TG_TABLE_NAME, v_entity
             USING ERRCODE = '42501';
@@ -91,7 +94,7 @@ $policies$;
 CREATE OR REPLACE TRIGGER forbid_status_regression
     BEFORE UPDATE OF status ON kypost_mail.mailboxes
     FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)
-    EXECUTE FUNCTION kypost_mail.forbid_status_regression('mailbox_id');
+    EXECUTE FUNCTION kypost_mail.forbid_status_regression('mailbox_id', 'mailbox');
 CREATE OR REPLACE TRIGGER forbid_status_regression
     BEFORE UPDATE OF status ON kypost_user_state.scopes
     FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)

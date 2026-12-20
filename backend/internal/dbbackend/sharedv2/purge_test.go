@@ -336,3 +336,62 @@ func leftPad(b []byte, n int) []byte {
 	}
 	return append(make([]byte, n-len(b)), b...)
 }
+
+// A user's primary mailbox shares the user's ID (spec §2: mailbox_id ==
+// user.ID, scope_id == user.ID), so a purge member authorizes only the
+// resource of its own kind. Purge rows are recorded directly to reach the
+// execution-side checks; rows inserted already 'purged' skip the status
+// trigger, isolating the sys_purge_* check from it.
+func TestPurgeMemberKindMustMatchTheResource(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
+		VALUES ('orgA', 'userA', 'iss', 'subjectA', 'purged', 1, 1, 1, 'ns', 'rg', 1),
+		       ('orgA', 'userA2', 'iss', 'subjectA', 'active', 1, 1, 1, 'ns', 'rg', 1),
+		       ('orgB', 'userB', 'iss', 'subjectB', 'active', 1, 1, 1, 'ns', 'rg', 1),
+		       ('orgB', 'userQ', 'iss', 'subjectB', 'active', 1, 1, 1, 'ns', 'rg', 1);
+		INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ('orgB', 'userQ', 'user', 'purged', 1);
+		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at, state, auth_order_hash)
+		VALUES ('orgA', 'subjectA', 0, 0, 'admission_blocked', '\x01'), ('orgB', 'subjectB', 0, 0, 'admission_blocked', '\x02');
+		INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES
+		       ('orgA', 'subjectA', 'user', '', 'userA'), ('orgA', 'subjectA', 'user', '', 'userA2'),
+		       ('orgB', 'subjectB', 'mailbox', '', 'userB'), ('orgB', 'subjectB', 'mailbox', '', 'userQ')`); err != nil {
+		t.Fatal(err)
+	}
+	p := e.connect(t, "kypost_purge")
+	call := func(fn, org, id string) error {
+		_, err := p.Exec(ctx, `SELECT `+fn+`($1, $2)`, org, id)
+		return err
+	}
+	exists := func(sql, id string) bool { return count(t, e.super, sql, id) == 1 }
+	const mbx = `SELECT count(*) FROM kypost_mail.mailboxes WHERE mailbox_id = $1`
+	const scope = `SELECT count(*) FROM kypost_user_state.scopes WHERE scope_id = $1`
+
+	// A 'user' member does not authorize the mailbox sharing its ID ...
+	if err := call("kypost_mail.sys_purge_mailbox", "orgA", "userA"); sqlState(err) != "42501" || !exists(mbx, "userA") {
+		t.Errorf("mailbox purge under a user member: %v", err)
+	}
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_mail.mailboxes SET status = 'purged' WHERE mailbox_id = 'userA2'`); sqlState(err) != "42501" {
+		t.Errorf("mailbox marked purged under a user member: %v", err)
+	}
+	// ... but does authorize its user scope.
+	if err := call("kypost_user_state.sys_purge_scope", "orgA", "userA"); err != nil || exists(scope, "userA") {
+		t.Errorf("scope purge under its user member: %v", err)
+	}
+	// A 'mailbox' member does not authorize the user scope sharing its ID ...
+	if err := call("kypost_user_state.sys_purge_scope", "orgB", "userQ"); sqlState(err) != "42501" || !exists(scope, "userQ") {
+		t.Errorf("scope purge under a mailbox member: %v", err)
+	}
+	if _, err := e.super.Exec(ctx, `UPDATE kypost_user_state.scopes SET status = 'purged' WHERE scope_id = 'userB'`); sqlState(err) != "42501" {
+		t.Errorf("scope marked purged under a mailbox member: %v", err)
+	}
+	// ... but does authorize its mailbox.
+	if err := call("kypost_mail.sys_purge_mailbox", "orgB", "userQ"); err != nil || exists(mbx, "userQ") {
+		t.Errorf("mailbox purge under its mailbox member: %v", err)
+	}
+	// A scope already erased is a no-op for an authorized member.
+	if err := call("kypost_user_state.sys_purge_scope", "orgA", "userA"); err != nil {
+		t.Errorf("re-running an erased scope's purge: %v", err)
+	}
+}
