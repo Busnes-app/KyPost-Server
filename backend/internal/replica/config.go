@@ -60,6 +60,10 @@ var Shared = map[string]func(string) string{
 	"KYPOST_OUTBOUND_RSPAMD_URL":   trim,
 	"KYPOST_OUTBOUND_REJECT_SCORE": number("15"), "KYPOST_OUTBOUND_SPAM_STRIKES": number("3"),
 	"KYPOST_OUTBOUND_SCAN_TIMEOUT_SECONDS": number("10"),
+	// Per-connection schema retirement cap protects the shared Postgres database from
+	// RelCache/CatCache bloat across per-user schemas; compare effective value (default 64)
+	// so one replica cannot silently run disabled (0) or a higher cap.
+	"KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN": number("64"),
 }
 
 // MultiShared are shared settings only multi mode sets (KY_CELLS, the cells this deployment
@@ -89,7 +93,9 @@ var PerHost = []string{
 	"CLASSIFY_PACE_MS", "EMBED_MODEL_DIR", "EMBED_MIN_CONFIDENCE",
 	"KYPOST_RECEIVING_CONCURRENCY", "KYPOST_RECEIVING_IP_CONCURRENCY", "KYPOST_RECEIVING_RATE_PER_MINUTE",
 	"KYPOST_RECEIVING_IP_RATE_PER_MINUTE", "KYPOST_BACKUP_SCRATCH_DIR", "KYPOST_RESTIC_BINARY",
-	"KYPOST_DATABASE_URL", "KYPOST_RECEIPT_SIGNER_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "KYPOST_DATABASE_POOL_SIZE", "KYPOST_DATABASE_MIN_CONNS", "KYPOST_DATABASE_MAX_CONN_LIFETIME", "KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",
+	// Process-local database pool tuning (API, daemon, and receiving size pools independently;
+	// KYPOST_DATABASE_MAX_CONN_LIFETIME cannot be disabled — startup enforces 10s..24h).
+	"KYPOST_DATABASE_URL", "KYPOST_RECEIPT_SIGNER_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "KYPOST_DATABASE_POOL_SIZE", "KYPOST_DATABASE_MIN_CONNS", "KYPOST_DATABASE_MAX_CONN_LIFETIME", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",
 	"SMTP_HOST", "SMTP_PORT", "KYPOST_REPLICAS", "KYPOST_POSTGRES_PASSWORD", "KYPOST_POSTGRES_MAX_CONNECTIONS",
 	"KYPOST_REPLICA_SUBNET", "KYPOST_PROXY_IP", "KYPOST_EDGE_TRUSTED_PROXY", // the replica overlay's Compose inputs
 	"TRUST_PROXY_HEADERS", // retired; only warned about
