@@ -1,48 +1,53 @@
 # KyPost Database Redesign (Shared Tables, Pre-Launch)
 
-- **Date:** 2026-12-20
-- **Status:** Design spec for Daybreak Blue council and owner approval (no code, schema, or deployment changes in this PR)
+- **Date:** 2026-12-20 (Revision 2 — addressing Daybreak Blue Council Round 1 findings)
+- **Status:** Design spec for Daybreak Blue council Round 2 and owner approval (no code, schema, or deployment changes in this PR)
 - **Pinned baseline:** `Busnes-app/KyPost-Server` `origin/main` (`9622a0c9`, including `#931`); `Busnes-app/ky-kubernetes` `origin/master` (`a4a40d2d`, including `#140`)
-- **Primary evidence:** `~/.local/state/load-tests/2026-12-19-uat-max/REPORT.md` (Run 21u), `Busnes-app/KyPost-Server#931` (1,000-schema PG18 benchmark), `Busnes-app/ky-kubernetes#140`, `docs/agents/product-decisions.md`, `KROTRI_LOGGING_PRIVACY_PLAN.md`
+- **Primary evidence (measured facts):** `~/.local/state/load-tests/2026-12-19-uat-max/REPORT.md` (Run 21u), `Busnes-app/KyPost-Server#931` (1,000-schema PG18 benchmark), `Busnes-app/ky-kubernetes#140`, `docs/agents/product-decisions.md`, `KROTRI_LOGGING_PRIVACY_PLAN.md`
+- **Numbers convention:** Every metric derived from Run 21u, `#931`, or direct code inspection is labeled **measured**; every projected post-redesign metric is labeled **modeled estimate** or **target** and mapped to an executable benchmark/test in Section 7.2.
 
 ---
 
 ## Executive Summary
 
-The hosted UAT stress test (Run 21u, 20 Dec 2026) exposed a structural scaling defect in KyPost's PostgreSQL layout: storing each user and extra mailbox in its own pair of PostgreSQL schemas (`kypost_f_<hash>` for `mailbox.db` and `state.db`) causes unbounded per-backend `RelCache`/`CatCache` growth (~204 KiB per touched schema, never freed by `DISCARD ALL`), which OOM-killed the CX33 Patroni leader at 300 active users. Merged stopgaps (`KyPost-Server#931` + `ky-kubernetes#140`) bound backend memory in the short term by aggressively killing and re-forking pooled connections, but leave linear `O(N)` catalog growth, millions of Linux directory entries in `PGDATA/base/<dboid>/`, zero prepared-statement reuse, `O(N)` daemon sweeps, and DDL lock contention during provisioning.
+The hosted UAT stress test (Run 21u, 20 Dec 2026) exposed a structural scaling defect in KyPost's PostgreSQL layout: storing each user and extra mailbox in its own pair of PostgreSQL schemas (`kypost_f_<hash>` for `mailbox.db` and `state.db`) causes unbounded per-backend `RelCache`/`CatCache` growth (**measured:** ~204 KiB per touched schema, ~0.2% freed by `DISCARD ALL`), which OOM-killed the CX33 Patroni leader at 300 active users. Merged stopgaps (`KyPost-Server#931` + `ky-kubernetes#140`) bound backend RAM only by continuously killing and re-forking pooled connections (`server_lifetime=1`), leaving linear `O(N)` catalog growth, millions of Linux directory entries in `PGDATA/base/<dboid>/`, zero prepared-statement reuse, `O(N)` daemon sweeps, and DDL lock contention during provisioning.
 
-**Recommendation:** Before Krotri launch, consolidate the `2N` dynamic `kypost_f_*` schemas into **two fixed shared schemas** — **`kypost_mail`** (21 logical tables; 16-way `HASH(mailbox_id)` partitioning on `messages`, `message_bodies`, and `changes`) and **`kypost_user_state`** (13 logical tables, dropping 31 unused root-table clones; weekly `RANGE(at_unix)` partitioning on `decisions` and 16-way `HASH(scope_id)` partitioning on `processed`) — while keeping the 7 fixed `O(1)` install-wide schemas unchanged.
+**Recommendation:** Before Krotri launch, consolidate the `2N` dynamic `kypost_f_*` schemas into **two fixed shared schemas** — **`kypost_mail`** (21 logical tables; target 16-way `HASH(mailbox_id)` partitioning on `messages`, `message_bodies`, and `changes`) and **`kypost_user_state`** (13 logical tables, dropping 31 unused root-table clones; weekly `RANGE(at_unix)` partitioning on `decisions` and target 16-way `HASH(scope_id)` partitioning on `processed`) — plus a private **`kypost_rls`** capability-key schema, while keeping the 7 fixed `O(1)` install-wide schemas unchanged.
 
-Tenant isolation is enforced **by construction** across four layers: (1) composite `(org_id, mailbox_id)` / `(org_id, scope_id)` keys with composite FKs and write-once immutability triggers; (2) role-separated PostgreSQL `ENABLE` + `FORCE ROW LEVEL SECURITY` where the runtime role `kypost` (`NOSUPERUSER NOBYPASSRLS`) has a pure-conjunctive policy (no `OR`, no `system` GUC bypass) and only 8 narrow `SECURITY DEFINER` system functions owned by `kypost_owner`; (3) a typed Go `ScopedTx` wrapper pipelining `SET LOCAL` + query in zero extra RTTs; and (4) automated negative proof and `EXPLAIN` partition-pruning CI gates.
+Tenant isolation is enforced **by construction** across four layers without trusting session-settable GUCs:
+1. Structural composite `(org_id, mailbox_id)` / `(org_id, scope_id)` keys, composite FKs, and write-once immutability triggers (`forbid_tenant_rebind`).
+2. **Capability-bound, role-separated `FORCE ROW LEVEL SECURITY`:** three non-superuser roles (`kypost_owner` table owner, `kypost_sysfn` minimal-grant `SECURITY DEFINER` owner, and `kypost` `LOGIN NOBYPASSRLS` runtime role). RLS policies **never** trust raw `current_setting('kypost.*')` values; they bind `org_id` and `mailbox_id`/`scope_id` exclusively to the return values of `kypost_rls.verified_mailbox_cap()` / `verified_scope_cap()`, which verify a short-lived HMAC-SHA256 capability token using a signing key in `kypost_rls.scope_keys` unreadable by `kypost`. Arbitrary SQL executed on a `kypost` connection (including `SET LOCAL kypost.org_id = '<victim>'` or mid-query `set_config`) cannot forge another tenant's identity. All 8 cell-wide background/purge functions are hardened `SECURITY DEFINER` routines owned by `kypost_sysfn` with `SET search_path = pg_catalog`, fully schema-qualified bodies, `REVOKE ALL FROM PUBLIC`, and atomic one-way purge authorization.
+3. Typed Go `ScopedTx` / `ScopedReadTx` signing short-lived per-transaction capabilities and pipelining `SET LOCAL` + query in zero extra RTTs, alongside explicit `WHERE` predicates for SQLite parity.
+4. Automated negative tests (explicitly including `kypost` forging another tenant's GUCs), prepared-plan/generic-plan partition-pruning `EXPLAIN` gates, and CI AST lint.
 
-In parallel, this redesign fixes seven hot-path efficacy bottlenecks found in the current code: splitting cold `raw` bodies out of `messages` for HOT flag updates, eliminating up to 1,000 N+1 S3/SQL reads per `/api/inbox/conversations` call via org-keyed HMAC threading tokens, skipping PGP bodies before S3 fetch in `SearchMessages`, dropping full-table JSONB scans in `ListLabels`, replacing `PrepareAccount` DDL storms with 3 `INSERT`s (< 2 ms), collapsing auth/admission queries into single prepared batches, and eliminating `O(N)` idle background sweeps (cutting idle DB calls from 1,028/s to < 10/s). Total DB objects become **constant at ~1,000 `pg_class` entries (~950 physical files)** from 1k to 100k mailboxes per cell, per-backend RSS plateaus at **~8–14 MiB**, and UAT's 1,001 test orgs migrate in a **~1–2 minute** resumable, SHA-256-verified maintenance window.
+In parallel, this redesign fixes seven hot-path efficacy bottlenecks: splitting cold `raw` bodies out of `messages` for HOT flag updates (with a complete `mailbox_dirty` consumer/mutation-class contract), eliminating up to 1,000 N+1 SQL/S3 reads per `/api/inbox/conversations` call via versioned org-keyed HMAC threading tokens, skipping PGP bodies before S3 fetch in `SearchMessages`, querying `labels` directly in `ListLabels`, replacing `PrepareAccount` DDL storms with 3 `INSERT`s, collapsing auth/admission into single prepared batches, and eliminating `O(N)` idle sweeps. Total DB objects stay **constant at ~1,050 `pg_class` entries (~955 physical files)** regardless of tenant count, with a modeled target of **~8–14 MiB** backend RSS. Pre-launch migration runs in a maintenance window with **RPO = 0 rollback throughout a bounded pre-traffic acceptance window**, bounded chunked canonical SHA-256 verification, and compare-and-repair `--resume`.
 
-A cross-suite survey confirms **KyPost is the only hosted app using per-user schemas**; all six sibling hosted apps already use single shared schemas keyed by `org_id`/`tenant_id` (their separate Run 21u follow-ups are cataloged in Section 8).
+A cross-suite survey confirms **KyPost is the only hosted app using per-user schemas**; all six sibling hosted apps already use single shared schemas keyed by `org_id`/`tenant_id` (their separate Run 21u follow-ups are listed in Section 8 under their own independent repo gates).
 
 ---
 
 ## 1. Problem Statement, Evidence, and Current Schema Map
 
-### 1.1 Run 21u OOM Failure and Stopgap Limits
+### 1.1 Measured Run 21u OOM Failure and Stopgap Limits
 
-During UAT Run 21u (`~/.local/state/load-tests/2026-12-19-uat-max/REPORT.md`), the Patroni leader `heuc1-db-fsn1-1` (Hetzner CX33, 4 vCPU, 7.7 GiB RAM, live `shared_buffers = 2.5 GB` vs `2 GB` in `postgresql-sizing.conf`, `work_mem = 16 MB × hash_mem_multiplier = 2`, `max_connections = 300`, no swap) hit kernel OOM at 03:11:08Z under 300 concurrent active users:
+During UAT Run 21u (`~/.local/state/load-tests/2026-12-19-uat-max/REPORT.md`), the Patroni leader `heuc1-db-fsn1-1` (Hetzner CX33, 4 vCPU, 7.7 GiB RAM, live `shared_buffers = 2.5 GB` vs `2 GB` in `postgresql-sizing.conf`, `work_mem = 16 MB × hash_mem_multiplier = 2`, `max_connections = 300`, no swap) hit kernel OOM at 03:11:08Z under 300 concurrent active users (**all numbers below are measured**):
 
 - **Kernel OOM victim:** a `kypost@kypost` PostgreSQL backend holding **320 MiB private RSS** (+1.4 GiB shared buffers). Across 118 backends, PostgreSQL private RSS totaled ~5.0 GiB.
 - **Post-failover idle footprint:** 15 minutes after failover to `heuc1-db-nbg1-1`, with no active load, KyPost's 37 session-mode backends still held **1.16 GiB private RSS** (largest 109 MiB and climbing); KyIdentity's 18 held 475 MiB (~26 MiB/backend); all other apps totaled < 100 MiB.
-- **Root cause:** PostgreSQL allocates per-backend `RelCache` and `CatCache` entries in `CacheMemoryContext` for every distinct relation/schema a backend touches and never releases them until backend exit (`DISCARD ALL` frees ~0.2%). On UAT (~1,000 test users), KyPost created ~1,007 schemas (`2N` per-user schemas + 7 fixed schemas).
+- **Root cause:** PostgreSQL allocates per-backend `RelCache`/`CatCache` entries in `CacheMemoryContext` for every distinct relation/schema touched and never releases them until backend exit (`DISCARD ALL` frees ~0.2%). On UAT (~1,000 test users), KyPost created ~1,007 schemas (`2N` per-user schemas + 7 fixed schemas).
 - **Controlled PG18 reproduction (`KyPost-Server#931`):** Against 1,000 dynamic schemas (500 mailbox + 500 state) over 16 pooled connections running 4,000 concurrent requests:
-  - Single long-lived backend `RssAnon` grew from **2.98 MiB → 203.57 MiB** (~204 KiB/schema; 250–320 MiB under full table/write mix).
+  - Single long-lived backend `RssAnon` grew from **2.98 MiB → 203.57 MiB** (~204 KiB/schema; 250–320 MiB under full write traffic).
   - Unbounded 16-connection pool reached **1,083.4 MiB** total (climbing toward 3.2+ GiB), p95 **27.4 ms**, p99 **103.4 ms**, elapsed 5.232 s.
   - With stopgap `#931` (`KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN=64`, `KYPOST_DATABASE_MAX_CONN_LIFETIME=5m`, `MaxConnIdleTime=1m`) + `ky-kubernetes#140` (PgBouncer `server_lifetime=300`, `server_idle_timeout=60`, `kypost` per-DB `server_lifetime=1`): 16-connection pool bounded flat at **155.3 MiB** (max 13.2 MiB, cap 17.4 MiB), p95 **24.1 ms**, p99 **37.6 ms**.
 
-**Additional Run 21u KyPost failures tied to the same architecture:**
+**Additional measured Run 21u KyPost failures from the same layout:**
 1. **Directory-sync provisioning cliff:** 216 of 1,001 `lt21u` test accounts stalled > 5 s and parked in `uncertain` during concurrent burst provisioning because `PrepareAccount` executes full DDL for 2 schemas (65 tables, 113 indexes, 11 triggers, 309 catalog files) under `pg_catalog` lock contention.
 2. **Idle background churn:** KyPost generated **1,028 DB calls/s while completely idle** across 1,000 users due to per-schema probing (`HasPendingOutboundMany`, `StoreStamps`, `ReadUsageMany`, device/subscriber rescans).
 
-**Why the `#931`/`#140` stopgap is not viable post-launch:**
-- **Connection fork storm:** `server_lifetime = 1` on PgBouncer forces PostgreSQL to fork and tear down backends continuously under sustained traffic, destroying OS page-cache/plan locality and preventing prepared statement reuse.
-- **Unbounded catalog & filesystem growth:** At 10,000 mailboxes per cell, `2N` schemas produce **3.09 million files inside a single Linux directory** (`PGDATA/base/<dboid>/`) and ~18 million `pg_attribute` rows (~3.5–5 GiB `pg_catalog`). At 100,000 mailboxes, 30.9 million files exhaust ext4 inodes/HTree performance, bloat `pg_catalog` past 35 GiB, and break `pgBackRest`, `pg_upgrade`, and autovacuum.
-- **Schema migrations scale linearly:** Any `ALTER TABLE` or index addition must iterate `2N` schemas (`ensurePGSchemaPatch`), turning a 10 ms migration into hours of lock/catalog churn.
+**Why `#931`/`#140` is only a pre-launch stopgap:**
+- **Connection fork storm:** `server_lifetime = 1` continuously destroys/forks PG backends under load, defeating prepared statement reuse and plan caching.
+- **Unbounded catalog & filesystem growth:** At 10k mailboxes/cell, `2N` schemas create **3.09M files in one Linux directory** (`PGDATA/base/<dboid>/`) and ~18M `pg_attribute` rows (~3.8 GiB `pg_catalog`). At 100k mailboxes, 30.9M files break ext4 HTree/inode scaling, `pgBackRest`, `pg_upgrade`, and autovacuum.
+- **Linear migration time:** Any DDL change must iterate `2N` schemas (`ensurePGSchemaPatch`), turning milliseconds into hours.
 
 ### 1.2 Exact Current Schema Map (`origin/main` `9622a0c9`)
 
@@ -53,7 +58,7 @@ Verified directly from `backend/internal/tenancy/inventory_test.go`, `dbbackend/
 | Schema | Logical Store | Tables | Key Contents & Notes |
 |---|---|---:|---|
 | `kypost_catalog` | Catalog | 1 | `stores(path, schema, kind, ddl, stamp)` + `touch_store()` trigger fn. Tracks fixed schemas only after redesign. |
-| `kypost_state` | `state/state.db` | 43 | Install-wide root state: `sessions`, `session_revocations`, `auth_challenges`, `scheduled_sends`, `send_ledger`, `external_cell_send_ledger`, `ses_*` (6 tables), `direct_deliveries`, `spam_report_*` / `junk_sender*` / `krotri_*` / `peer_complaint_pins` / `actor_daily_report_meters` (8 tables), `agent_tokens`, `calendar_sealed_sends`, `security_windows`, `spent_challenges`, `replay_ids`, `import_jobs`, `replica_instances`, `sso_native_flows`, `revoked_native_devices`, `backup_audit`, `meta`. |
+| `kypost_state` | `state/state.db` | 43 | Install-wide root state: `sessions`, `session_revocations`, `auth_challenges`, `scheduled_sends`, `send_ledger`, `external_cell_send_ledger`, `ses_*` (6), `direct_deliveries`, `spam_report_*`/`junk_sender*`/`krotri_*`/`peer_complaint_pins`/`actor_daily_report_meters` (8), `agent_tokens`, `calendar_sealed_sends`, `security_windows`, `spent_challenges`, `replay_ids`, `import_jobs`, `replica_instances`, `sso_native_flows`, `revoked_native_devices`, `backup_audit`, `meta`. |
 | `kypost_ingress` | `state/receiving/ingress.db` | 25 | `routes`, `bindings`, `deliveries`, `delivery_orgs`, `sealed`, `archived`, `limits`, `copy_receipts`, `copy_junk`, `mail_blocks*` (3), `org_block_*` (3), `forward_*` (10). |
 | `kypost_native_authority` | `config/native-authority.db` | 15 | `directory`, `directory_primary_emails`, `accounts`, `mailboxes`, `addresses`, `address_history`, `routes_pending`, `directory_events`, `logouts`, `sign_ons`, `release_floors`, `recovery_floors`, `recovery_barriers`, `lifecycle_records`, `meta` (11 triggers). |
 | `kypost_tenancy` | `state/tenancy.db` | 20 | `orgs`, `foreign_orgs`, `user_orgs`, `subject_orgs`, `receiving_gateways`, `sender_blocks`, `sender_evidence`, `send_domains`, `org_purges`, `org_purge_members`, `address_tombstones`, `restore_reads`, `purged_mailboxes`, `import_leases`, `retired_bindings`, `mailbox_members`, `org_storage`, `masked_creations`, `mailbox_report_grants`, `shared_junk_moves` (4 triggers). |
@@ -66,22 +71,12 @@ Verified directly from `backend/internal/tenancy/inventory_test.go`, `dbbackend/
 Every hosted user creates two `kypost_f_*` schemas (and every extra/shared mailbox creates two more):
 
 1. **Per-user / per-extra-mailbox `state.db`** (`state/users/<userID>/state.db` or `state/mailboxes/<mailboxID>/state.db`):
-   - Runs the entire `state/pg_schema.go`, creating **43 base tables**, **~81 indexes** (43 PK/unique + 38 explicit), **~43 TOAST tables + 43 TOAST indexes**, and **3 sequences** = **~213 `pg_class` entries and ~213 files in `PGDATA/base/<dboid>/`**.
-   - **Code audit finding:** Across all non-test callers of `userStore()` and `mailboxStore()` (`backend/internal/api/`, `backend/internal/processor/`, `backend/internal/sso/`), **only 12 of the 43 tables are ever used per user or mailbox**:
-     `meta`, `processed`, `decisions`, `notifications`, `native_devices`, `pull_notifications`, `deferrals`, `sorter_predictions`, `sorter_corrections`, `snoozes`, `ooo_messages`, `ooo_senders`.
-   - The other **31 tables** (`sessions`, `ses_*`, `spam_report_*`, `scheduled_sends`, `send_ledger`, `backup_audit`, `agent_tokens`, `replica_instances`, etc.) are **always-empty clones** of root-only `kypost_state` tables — multiplying wasted `pg_class`/`pg_attribute` bloat by 3.6× per user.
-
+   - Runs all of `state/pg_schema.go`, creating **43 base tables**, **~81 indexes** (43 PK/unique + 38 explicit), **~43 TOAST tables + 43 TOAST indexes**, and **3 sequences** = **~213 `pg_class` entries / files**.
+   - **Code audit (`backend/internal/{api,processor,sso}/`):** Only **12 of the 43 tables** are ever used per user/mailbox (`meta`, `processed`, `decisions`, `notifications`, `native_devices`, `pull_notifications`, `deferrals`, `sorter_predictions`, `sorter_corrections`, `snoozes`, `ooo_messages`, `ooo_senders`). The remaining **31 tables** are always-empty clones of root-only `kypost_state` tables.
 2. **Per-mailbox `mailbox.db`** (`state/users/<userID>/mailbox/mailbox.db` or `state/mailboxes/<mailboxID>/mailbox.db`):
-   - Runs `mailbox/pg_schema.go` + `outbox_feedback.go` + `junk.go`, creating **22 base tables** (`identity`, `namespace`, `reference_generation`, `usage`, `folders`, `labels`, `messages`, `incoming_replacements`, `shared_reads`, `imported`, `import_verdicts`, `receipts`, `changes`, `outbox`, `outbox_independent`, `outbox_deliveries`, `outbox_feedback`, `bodies`, `body_tombstones`, `body_orphans`, `message_junk_links`, `message_junk_fences`), **32 indexes** (22 PK + 3 UNIQUE + 7 explicit), **~20 TOAST tables + 20 TOAST indexes**, **2 sequences**, **9 PL/pgSQL trigger functions**, and **11 triggers** (9 usage row triggers + 2 `kypost_catalog.touch_store()` statement triggers) = **~96 `pg_class` entries / files**.
+   - Runs `mailbox/pg_schema.go` + `outbox_feedback.go` + `junk.go`, creating **22 base tables**, **32 indexes**, **~20 TOAST tables + 20 TOAST indexes**, **2 sequences**, **9 PL/pgSQL functions**, and **11 triggers** = **~96 `pg_class` entries / files**.
 
-**Per single-mailbox user total:** **2 schemas, 65 base tables, 113 indexes, ~126 TOAST relations, 5 sequences, 9 functions, 11 triggers = ~309 `pg_class` rows / disk files and ~1,800 `pg_attribute` rows.**
-
-#### C. Current Runtime Mechanics (What Changes vs. What Stays)
-
-- **Connection scoping today (`dbbackend/shared.go`, `pgdialect/driver.go`):** One `pgxpool` per process (`KYPOST_DATABASE_POOL_SIZE` default 16, `MinConns` 4). Every borrow sets `search_path` to the target `kypost_f_*` schema and checks `current_schema()`; release runs `lightResetSQL` or `resetSQL` and closes the connection after `MaxSchemasPerConn=64`.
-- **Write serialization today (`pgdialect/writes.go`):** Root tables use per-entity `WriteScope` advisory xact locks (`SendOrg`, `SessionUser`, `VolOwner`, etc.); per-user schemas take a schema-wide `pg_advisory_xact_lock(LockKeys(schema))`.
-- **Object storage today (`mailbox/bodies.go`):** In multi mode, bodies `>= ObjectThreshold` (`128 KiB`) are encrypted with the org data key and stored in S3 under `<cell>/<org>/<mailbox>/<object>`; smaller bodies sit inline in `messages.raw BYTEA`, and `messages.raw IS NOT NULL` is overloaded as the live-vs-tombstone marker.
-- **Self-hosted single-tenant mode:** Uses SQLite files under `STATE_DIR` (or single-tenant PostgreSQL) with `ObjectThreshold` disabled (all bodies inline). Public images never enable multi-tenant mode.
+**Measured per single-mailbox user total:** **2 schemas, 65 base tables, 113 indexes, ~126 TOAST relations, 5 sequences, 9 functions, 11 triggers = ~309 `pg_class` rows / disk files and ~1,800 `pg_attribute` rows.**
 
 ---
 
@@ -89,65 +84,66 @@ Every hosted user creates two `kypost_f_*` schemas (and every extra/shared mailb
 
 ### 2.1 Design Principles
 
-1. **Constant `O(1)` catalog size:** Total schemas, tables, indexes, functions, and `PGDATA/base/<dboid>/` files are completely independent of user, mailbox, or org count.
-2. **Minimal blast radius on fixed schemas:** Keep all 7 fixed schemas (`kypost_catalog`, `kypost_state`, `kypost_ingress`, `kypost_native_authority`, `kypost_tenancy`, `kypost_volumes`, `kypost_receipt`) structurally intact; replace only the `2N` dynamic schemas with two fixed schemas: **`kypost_mail`** and **`kypost_user_state`**.
-3. **Zero cross-tenant sequence oracles & zero ID renumbering:** Replace global/per-schema `IDENTITY` sequences on `messages`, `changes`, `decisions`, and `sorter_corrections` with per-mailbox/per-scope monotonic counters on the parent row (`mailboxes`, `scopes`). This hides global mail volume across tenants, keeps `messages.id` within `int32` / existing `n1:<gen>:<id>` wire formats, and preserves 100% of existing message IDs and sync revisions across migration.
-4. **Hot/cold column split:** Keep `messages` skinny (~300 B/row, `fillfactor=85`) for fast folder listings and pure HOT updates on `seen`/`starred` flips; isolate inline `raw BYTEA` bodies in `kypost_mail.message_bodies`.
-5. **Respect PostgreSQL 18 partitioning uniqueness rules:** Only partition a table on a key that is a subset of every `PRIMARY KEY` / `UNIQUE` constraint (e.g., `HASH(mailbox_id)` on `messages`/`message_bodies`/`changes`; `RANGE(at_unix)` on append-only `decisions`; `HASH(scope_id)` — **not** `RANGE(seen_at)` — on deduplicating `processed`).
+1. **Constant `O(1)` catalog size:** Total schemas, tables, indexes, functions, and `PGDATA/base/<dboid>/` files are independent of user, mailbox, or org count.
+2. **Minimal blast radius on fixed schemas:** Keep all 7 fixed schemas intact; replace only `2N` dynamic schemas with `kypost_mail`, `kypost_user_state`, and the tiny internal `kypost_rls` capability schema.
+3. **Zero cross-tenant sequence oracles & zero ID renumbering:** Replace per-schema `IDENTITY` sequences on `messages`, `changes`, `decisions`, and `sorter_corrections` with per-mailbox/per-scope monotonic counters on parent rows (`mailboxes`, `scopes`). Existing IDs and `n1:<gen>:<id>` references survive migration unchanged.
+4. **Hot/cold column split:** Keep `messages` skinny (~300 B/row, `fillfactor=85`) for fast listings and pure HOT updates on `seen`/`starred`; isolate inline `raw BYTEA` bodies in `kypost_mail.message_bodies`.
+5. **Respect PostgreSQL 18 partition-key uniqueness rules:** Partition only on keys contained in every PK/UNIQUE constraint (`HASH(mailbox_id)` on `messages`/`message_bodies`/`changes`; `RANGE(at_unix)` on append-only `decisions`; `HASH(scope_id)` — **not** `RANGE(seen_at)` — on deduplicating `processed`).
 
 ### 2.2 Target Schema 1: `kypost_mail` (21 Logical Tables)
 
-All tenant tables carry `(org_id TEXT NOT NULL, mailbox_id TEXT NOT NULL)` as leading key columns. For a user's primary mailbox, `mailbox_id == user.ID`; for an extra/shared mailbox, `mailbox_id == native_mailbox.ID` (both are globally unique in `kypost_native_authority.mailboxes`).
+All tenant tables carry leading `(org_id TEXT NOT NULL, mailbox_id TEXT NOT NULL)`. For a user's primary mailbox, `mailbox_id == user.ID`; for an extra/shared mailbox, `mailbox_id == native_mailbox.ID` (globally unique in `kypost_native_authority.mailboxes`).
 
 ```sql
-CREATE SCHEMA kypost_mail;
+CREATE SCHEMA kypost_mail AUTHORIZATION kypost_owner;
 
 -- 1. Parent mailbox row: absorbs identity, namespace, reference_generation, usage,
---    per-mailbox monotonic counters, lifecycle status, and quiet-skip stamp.
---    fillfactor=50 keeps counter/usage/stamp updates 100% HOT (unindexed columns).
+--    per-mailbox monotonic counters, one-way lifecycle status, and stamp.
+--    fillfactor=50 + unindexed mutable counters keeps updates 100% HOT.
 CREATE TABLE kypost_mail.mailboxes (
-    org_id               TEXT   NOT NULL,
-    mailbox_id           TEXT   NOT NULL,
-    issuer               TEXT   NOT NULL,
-    subject              TEXT   NOT NULL,
-    status               TEXT   NOT NULL DEFAULT 'pending'
-                                CHECK (status IN ('pending', 'active', 'purged')),
-    purged_at            BIGINT NOT NULL DEFAULT 0,
-    message_bytes_limit  BIGINT NOT NULL,
-    payload_bytes_limit  BIGINT NOT NULL,
-    records_limit        BIGINT NOT NULL,
-    namespace_token      TEXT   NOT NULL,
-    ref_gen_token        TEXT   NOT NULL,
-    -- Hot mutable accounting/counter columns (explicitly UNINDEXED for HOT updates):
-    records              BIGINT NOT NULL DEFAULT 0,
-    payload_bytes        BIGINT NOT NULL DEFAULT 0,
-    next_message_id      BIGINT NOT NULL DEFAULT 1,
-    next_change_rev      BIGINT NOT NULL DEFAULT 1,
-    stamp                BIGINT NOT NULL DEFAULT 1,
-    created_at           BIGINT NOT NULL,
+    org_id               TEXT     NOT NULL,
+    mailbox_id           TEXT     NOT NULL,
+    issuer               TEXT     NOT NULL,
+    subject              TEXT     NOT NULL,
+    status               TEXT     NOT NULL DEFAULT 'pending'
+                                  CHECK (status IN ('pending', 'active', 'purged')),
+    purged_at            BIGINT   NOT NULL DEFAULT 0,
+    message_bytes_limit  BIGINT   NOT NULL,
+    payload_bytes_limit  BIGINT   NOT NULL,
+    records_limit        BIGINT   NOT NULL,
+    namespace_token      TEXT     NOT NULL,
+    ref_gen_token        TEXT     NOT NULL,
+    active_thread_key_ver SMALLINT NOT NULL DEFAULT 1,
+    -- Hot unindexed mutable accounting/counter columns:
+    records              BIGINT   NOT NULL DEFAULT 0,
+    payload_bytes        BIGINT   NOT NULL DEFAULT 0,
+    next_message_id      BIGINT   NOT NULL DEFAULT 1,
+    next_change_rev      BIGINT   NOT NULL DEFAULT 1,
+    stamp                BIGINT   NOT NULL DEFAULT 1,
+    created_at           BIGINT   NOT NULL,
     PRIMARY KEY (org_id, mailbox_id),
-    UNIQUE (mailbox_id)  -- enforces single-org ownership at the DB level
+    UNIQUE (mailbox_id)
 ) WITH (fillfactor = 50);
 
--- Fast O(1) org quota rollup (sys_org_usage_totals) and active lookup:
 CREATE INDEX mailboxes_org_active
     ON kypost_mail.mailboxes (org_id) INCLUDE (records, payload_bytes)
     WHERE status = 'active';
 
--- 2. Poller quiet-skip wake queue: replaces O(N) kypost_catalog.StoreStamps scans.
---    Upsert ON CONFLICT (org_id, mailbox_id) DO UPDATE SET dirty_seq = nextval('kypost_mail.mailbox_dirty_seq')
---    on non-flag message or import_verdict change; poller queries WHERE dirty_seq > $last_seen in O(changed).
+-- 2. Poller quiet-skip wake queue (replaces O(N) kypost_catalog.StoreStamps scans;
+--    see Section 3.2 for exhaustive consumer & mutation-class contract).
 CREATE SEQUENCE kypost_mail.mailbox_dirty_seq;
+ALTER SEQUENCE kypost_mail.mailbox_dirty_seq OWNER TO kypost_owner;
+
 CREATE TABLE kypost_mail.mailbox_dirty (
     org_id      TEXT   NOT NULL,
     mailbox_id  TEXT   NOT NULL,
-    dirty_seq   BIGINT NOT NULL DEFAULT nextval('kypost_mail.mailbox_dirty_seq'),
+    dirty_seq   BIGINT NOT NULL DEFAULT pg_catalog.nextval('kypost_mail.mailbox_dirty_seq'),
     PRIMARY KEY (org_id, mailbox_id),
     FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE CASCADE
 );
 CREATE INDEX mailbox_dirty_seq ON kypost_mail.mailbox_dirty (dirty_seq);
 
--- 3–4. Folders and Labels (per-mailbox; ListLabels queries labels directly).
+-- 3–4. Folders and Labels.
 CREATE TABLE kypost_mail.folders (
     org_id      TEXT NOT NULL,
     mailbox_id  TEXT NOT NULL,
@@ -164,41 +160,38 @@ CREATE TABLE kypost_mail.labels (
     FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE CASCADE
 );
 
--- 5. Skinny messages table: 16-way HASH(mailbox_id).
+-- 5. Skinny messages table: target 16-way HASH(mailbox_id) (validated in PR 2/PR 5 benchmark).
 --    body_state: 0 = expunged tombstone, 1 = inline in message_bodies, 2 = S3 in bodies.
---    No raw BYTEA here; fillfactor=85 gives pure HOT updates on seen/starred/labels flips.
 CREATE TABLE kypost_mail.messages (
-    org_id       TEXT     NOT NULL,
-    mailbox_id   TEXT     NOT NULL,
-    id           BIGINT   NOT NULL, -- allocated from mailboxes.next_message_id
-    folder       TEXT     NOT NULL,
-    body_state   SMALLINT NOT NULL CHECK (body_state IN (0, 1, 2)),
-    size_bytes   BIGINT   NOT NULL DEFAULT 0, -- exact raw RFC822 byte length
-    is_pgp       BOOLEAN  NOT NULL DEFAULT FALSE,
-    digest       TEXT     NOT NULL,
-    sender       TEXT     NOT NULL,
-    subject      TEXT     NOT NULL,
-    sent_to      TEXT     NOT NULL,
-    cc           TEXT     NOT NULL,
-    bcc          TEXT     NOT NULL,
-    at_utc       TEXT     NOT NULL,
-    seen         BOOLEAN  NOT NULL DEFAULT FALSE,
-    starred      BOOLEAN  NOT NULL DEFAULT FALSE,
-    draft        BOOLEAN  NOT NULL DEFAULT FALSE,
-    labels       TEXT     NOT NULL DEFAULT '[]',
-    copy_id      TEXT     NOT NULL DEFAULT '',
-    -- Org-keyed 16-byte HMAC-SHA256 threading tokens (Sections 3.1 #4 and 4.2; zero plaintext):
-    thread_own   BYTEA,
-    thread_refs  BYTEA[],
+    org_id         TEXT     NOT NULL,
+    mailbox_id     TEXT     NOT NULL,
+    id             BIGINT   NOT NULL, -- allocated from mailboxes.next_message_id
+    folder         TEXT     NOT NULL,
+    body_state     SMALLINT NOT NULL CHECK (body_state IN (0, 1, 2)),
+    size_bytes     BIGINT   NOT NULL DEFAULT 0,
+    is_pgp         BOOLEAN  NOT NULL DEFAULT FALSE,
+    digest         TEXT     NOT NULL,
+    sender         TEXT     NOT NULL,
+    subject        TEXT     NOT NULL,
+    sent_to        TEXT     NOT NULL,
+    cc             TEXT     NOT NULL,
+    bcc            TEXT     NOT NULL,
+    at_utc         TEXT     NOT NULL,
+    seen           BOOLEAN  NOT NULL DEFAULT FALSE,
+    starred        BOOLEAN  NOT NULL DEFAULT FALSE,
+    draft          BOOLEAN  NOT NULL DEFAULT FALSE,
+    labels         TEXT     NOT NULL DEFAULT '[]',
+    copy_id        TEXT     NOT NULL DEFAULT '',
+    -- Versioned org-keyed 16-byte HMAC-SHA256 threading tokens (Section 4.3):
+    thread_key_ver SMALLINT NOT NULL DEFAULT 0,
+    thread_own     BYTEA,
+    thread_refs    BYTEA[],
     PRIMARY KEY (org_id, mailbox_id, id),
     FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE CASCADE,
     FOREIGN KEY (org_id, mailbox_id, folder) REFERENCES kypost_mail.folders (org_id, mailbox_id, name)
 ) PARTITION BY HASH (mailbox_id);
-
--- 16 fixed child partitions (messages_p00 .. messages_p15), each WITH (fillfactor = 85,
--- autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02):
--- CREATE TABLE kypost_mail.messages_p00 PARTITION OF kypost_mail.messages
---   FOR VALUES WITH (MODULUS 16, REMAINDER 0) WITH (fillfactor = 85); ...
+-- 16 fixed child partitions messages_p00..p15, WITH (fillfactor = 85,
+-- autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02).
 
 CREATE INDEX messages_folder_live
     ON kypost_mail.messages (org_id, mailbox_id, folder, id DESC)
@@ -206,9 +199,11 @@ CREATE INDEX messages_folder_live
 CREATE INDEX messages_folder_digest
     ON kypost_mail.messages (org_id, mailbox_id, folder, digest)
     WHERE body_state > 0;
+CREATE INDEX messages_thread_backfill
+    ON kypost_mail.messages (org_id, mailbox_id, id)
+    WHERE body_state > 0 AND thread_key_ver = 0;
 
 -- 6. Cold inline bodies (< ObjectThreshold): 16-way HASH(mailbox_id), LZ4 TOAST.
---    Write-once per message (deleted on expunge or S3 promotion).
 CREATE TABLE kypost_mail.message_bodies (
     org_id      TEXT   NOT NULL,
     mailbox_id  TEXT   NOT NULL,
@@ -218,7 +213,6 @@ CREATE TABLE kypost_mail.message_bodies (
     FOREIGN KEY (org_id, mailbox_id, message_id)
         REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE CASCADE
 ) PARTITION BY HASH (mailbox_id);
--- 16 fixed child partitions message_bodies_p00 .. message_bodies_p15.
 
 -- 7. Sync change log: 16-way HASH(mailbox_id).
 CREATE TABLE kypost_mail.changes (
@@ -233,10 +227,9 @@ CREATE TABLE kypost_mail.changes (
 ) PARTITION BY HASH (mailbox_id);
 CREATE INDEX changes_message_rev
     ON kypost_mail.changes (org_id, mailbox_id, message_id, revision);
--- 16 fixed child partitions changes_p00 .. changes_p15.
 ```
 
-**Remaining 14 unpartitioned tables in `kypost_mail`** (all keyed with leading `(org_id, mailbox_id)` and composite FKs to `mailboxes` / `messages` — PostgreSQL 18 supports FKs referencing the partitioned `messages(org_id, mailbox_id, id)` primary key; note `body_tombstones` and `body_orphans` **intentionally omit** a FK to `mailboxes` so pending S3 deletion tombstones survive mailbox erasure until `SweepBodies` confirms S3 object removal):
+**Remaining 14 unpartitioned tables in `kypost_mail`** (all keyed by leading `(org_id, mailbox_id)` with composite FKs to `mailboxes`/`messages`; `body_tombstones` and `body_orphans` **intentionally omit** a FK to `mailboxes` so S3 deletion tombstones survive mailbox erasure until `SweepBodies` confirms S3 object removal):
 
 | # | Table | Primary Key | Key Constraints & Hot Indexes |
 |---:|---|---|---|
@@ -245,24 +238,24 @@ CREATE INDEX changes_message_rev
 | 10 | `imported` | `(org_id, mailbox_id, message_id)` | FK to `messages`. |
 | 11 | `import_verdicts` | `(org_id, mailbox_id, message_id)` | `label`, `detail`; FK to `messages`. |
 | 12 | `receipts` | `(org_id, mailbox_id, gateway, delivery)` | Index `(org_id, mailbox_id, message_id)`, FK to `messages`. |
-| 13 | `outbox` | `(org_id, mailbox_id, id)` | `ciphertext BYTEA`, `sent_bytes`, `sent_reserved`, `sent_id`, `created_at`; partial index `(org_id, mailbox_id) WHERE sent_reserved = 1` for pending Sent-save recovery. |
+| 13 | `outbox` | `(org_id, mailbox_id, id)` | `ciphertext BYTEA`, `sent_bytes`, `sent_reserved`, `sent_id`, `created_at`; partial index `(org_id, mailbox_id) WHERE sent_reserved = 1`. |
 | 14 | `outbox_independent` | `(org_id, mailbox_id, job)` | FK to `outbox(org_id, mailbox_id, id)`. |
-| 15 | `outbox_deliveries` | `(org_id, mailbox_id, job, sequence)` | State CHECK unchanged; **partial index `(next_attempt, org_id, mailbox_id) WHERE state IN ('queued','retryable','submitting')`** enables `O(due)` cell-wide outbox dispatch! |
-| 16 | `outbox_feedback` | `(org_id, mailbox_id, job, sequence)` | FK `ON DELETE CASCADE` to `outbox_deliveries`; small table scanned directly by `sys_pending_outbox_mailboxes` when non-empty. |
+| 15 | `outbox_deliveries` | `(org_id, mailbox_id, job, sequence)` | State CHECK unchanged; **partial index `(next_attempt, org_id, mailbox_id) WHERE state IN ('queued','retryable','submitting')`**. |
+| 16 | `outbox_feedback` | `(org_id, mailbox_id, job, sequence)` | FK `ON DELETE CASCADE` to `outbox_deliveries`. |
 | 17 | `bodies` | `(org_id, mailbox_id, message_id)` | `object TEXT NOT NULL UNIQUE`, `size BIGINT`, `sha256 BYTEA`; FK to `messages`. |
-| 18 | `body_tombstones` | `(org_id, mailbox_id, object)` | `UNIQUE(object)`, `at BIGINT NOT NULL`; **no FK to `mailboxes`** (must outlive erasure until S3 sweep completes); **index `(at)`** enables `O(expired)` cell-wide S3 cleanup. |
+| 18 | `body_tombstones` | `(org_id, mailbox_id, object)` | `UNIQUE(object)`, `at BIGINT NOT NULL`; **no FK to `mailboxes`**; index `(at)`. |
 | 19 | `body_orphans` | `(org_id, mailbox_id, object)` | `UNIQUE(object)`, `seen_at BIGINT NOT NULL`; **no FK to `mailboxes`**; index `(seen_at)`. |
 | 20 | `message_junk_links` | `(org_id, mailbox_id, message_id, intent_id, generation)` | `canceled BIGINT`. |
 | 21 | `message_junk_fences` | `(org_id, mailbox_id, message_id, actor, nonce)` | `cancel_fence_generation BIGINT`. |
 
-**Usage accounting triggers:** Instead of `9 × N` per-schema PL/pgSQL functions and `11 × N` triggers, `kypost_mail` defines **5 shared `TG_OP` PL/pgSQL trigger functions** (`trg_messages_usage`, `trg_message_bodies_usage`, `trg_bodies_usage`, `trg_outbox_usage`, `trg_outbox_delivery_usage`) updating `mailboxes.records` and `mailboxes.payload_bytes` by `(org_id, mailbox_id)`. Because `mailboxes` has `fillfactor = 50` and `records`/`payload_bytes` are unindexed, trigger updates stay 100% HOT inside the writer's transaction while guaranteeing quota accounting can never drift even on cascade or recovery deletes. `mailbox_dirty` is bumped explicitly inside non-flag message/verdict mutators (zero overhead on `seen`/`starred` flag flips).
+**Shared triggers (replacing `9 × N` functions and `11 × N` triggers):** `kypost_mail` defines **5 shared `TG_OP` usage trigger functions** (`trg_messages_usage`, `trg_message_bodies_usage`, `trg_bodies_usage`, `trg_outbox_usage`, `trg_outbox_delivery_usage`) plus **2 shared `mailbox_dirty` wake triggers** (Section 3.2) and **2 shared immutability/status triggers** (`forbid_tenant_rebind`, `forbid_status_regression`).
 
-### 2.3 Target Schema 2: `kypost_user_state` (13 Tables — 31 Empty Clones Removed)
+### 2.3 Target Schema 2: `kypost_user_state` (13 Logical Tables — 31 Empty Clones Removed)
 
-Each scope is keyed by `(org_id TEXT NOT NULL, scope_id TEXT NOT NULL)`, where `scope_id == user.ID` (`scope_kind = 'user'`) for primary user state (devices, notifications, primary mail processing) and `scope_id == mailbox.ID` (`scope_kind = 'mailbox'`) for extra-mailbox mail processing (`processed`, `decisions`, `snoozes`, `checkpoint`).
+Each scope is keyed by `(org_id TEXT NOT NULL, scope_id TEXT NOT NULL)`, where `scope_id == user.ID` (`scope_kind = 'user'`) for primary user state and `scope_id == mailbox.ID` (`scope_kind = 'mailbox'`) for extra-mailbox mail processing.
 
 ```sql
-CREATE SCHEMA kypost_user_state;
+CREATE SCHEMA kypost_user_state AUTHORIZATION kypost_owner;
 
 -- 1. Parent scope row: typed hot meta columns + per-scope monotonic counters.
 CREATE TABLE kypost_user_state.scopes (
@@ -273,7 +266,7 @@ CREATE TABLE kypost_user_state.scopes (
                                  CHECK (status IN ('pending', 'active', 'purged')),
     purged_at             BIGINT NOT NULL DEFAULT 0,
     mail_source           TEXT   NOT NULL DEFAULT '',
-    subscriber_id         TEXT,  -- NULL when unset; UNIQUE index below gives O(1) lookup
+    subscriber_id         TEXT,
     native_delivery_mode  TEXT   NOT NULL DEFAULT '',
     push_auth_scope       TEXT   NOT NULL DEFAULT '',
     checkpoint            TEXT   NOT NULL DEFAULT '',
@@ -290,8 +283,7 @@ CREATE UNIQUE INDEX scopes_subscriber_id
     ON kypost_user_state.scopes (subscriber_id)
     WHERE subscriber_id IS NOT NULL AND subscriber_id <> '' AND status = 'active';
 
--- 2. Rare / extensible key-value metadata (preserves lossless migration for all remaining
---    meta keys such as sorter_generation, last_poll_tick, push_auth_swept_at, etc.):
+-- 2. Rare / extensible KV metadata (lossless migration for remaining meta keys).
 CREATE TABLE kypost_user_state.scope_meta (
     org_id    TEXT NOT NULL,
     scope_id  TEXT NOT NULL,
@@ -302,12 +294,15 @@ CREATE TABLE kypost_user_state.scope_meta (
 );
 
 -- 3. Decisions (30-day rolling retention per KROTRI_LOGGING_PRIVACY_PLAN.md Decision #3):
---    Weekly RANGE(at_unix) partitions => retention expiry is < 1 ms DROP TABLE with 0 bloat!
+--    Weekly RANGE(at_unix) partitions => normal expiry is < 1 ms DROP TABLE with 0 bloat.
+--    Late or malformed timestamps (at_unix = 0 or out-of-window) route to decisions_default,
+--    which is explicitly swept on inserted_at < now - 30d so no row escapes the 30-day cap!
 CREATE TABLE kypost_user_state.decisions (
     org_id      TEXT   NOT NULL,
     scope_id    TEXT   NOT NULL,
     at_unix     BIGINT NOT NULL,
     id          BIGINT NOT NULL, -- allocated from scopes.next_decision_id
+    inserted_at BIGINT NOT NULL DEFAULT (pg_catalog.floor(pg_catalog.extract(epoch from pg_catalog.clock_timestamp()))::bigint),
     message_id  TEXT   NOT NULL DEFAULT '',
     sender      TEXT   NOT NULL DEFAULT '',
     sent_to     TEXT   NOT NULL DEFAULT '',
@@ -321,12 +316,11 @@ CREATE TABLE kypost_user_state.decisions (
 ) PARTITION BY RANGE (at_unix);
 CREATE INDEX decisions_message
     ON kypost_user_state.decisions (org_id, scope_id, message_id);
--- Rolling weekly partitions: 5 active weeks + 4 pre-created future weeks + default safety partition (~10 partitions).
+-- Index on decisions_default ONLY for bounded 30-day retention sweep of late/malformed timestamps:
+-- CREATE INDEX decisions_default_inserted_at ON kypost_user_state.decisions_default (inserted_at);
 
--- 4. Processed deduplication table: MUST NOT be RANGE(seen_at) partitioned because
---    PostgreSQL requires the partition key in any UNIQUE/PK constraint, which would
---    break cross-week (org_id, scope_id, message_id) deduplication!
---    Use 16-way HASH(scope_id) + chunked retention delete on (seen_at).
+-- 4. Processed deduplication table: 16-way HASH(scope_id) (NOT RANGE(seen_at), which would
+--    break cross-week (org_id, scope_id, message_id) deduplication under PG's partition PK rule).
 CREATE TABLE kypost_user_state.processed (
     org_id      TEXT   NOT NULL,
     scope_id    TEXT   NOT NULL,
@@ -336,59 +330,58 @@ CREATE TABLE kypost_user_state.processed (
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE CASCADE
 ) PARTITION BY HASH (scope_id);
 CREATE INDEX processed_seen_at ON kypost_user_state.processed (seen_at);
--- 16 fixed partitions processed_p00 .. processed_p15.
 ```
 
-**Remaining 9 unpartitioned tables in `kypost_user_state`** (all with leading `(org_id, scope_id)` PK and `FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes ON DELETE CASCADE`):
+**Remaining 9 unpartitioned tables in `kypost_user_state`** (leading `(org_id, scope_id)` PK + FK `ON DELETE CASCADE` to `scopes`): `notifications` (`endpoint`), `native_devices` (`device_id`, plus **`UNIQUE(device_id)`** and index `(org_id, scope_id, push_token, platform)`), `pull_notifications` (`seq`), `deferrals` (`message_id`, idx `(org_id, scope_id, first_at)`), `sorter_predictions` (`message_id`, idx `(org_id, scope_id, at_unix)`), `sorter_corrections` (`message_id`, `UNIQUE(org_id, scope_id, rowid)`, idx `(org_id, scope_id, label, at_unix)`), `snoozes` (`message_id`, **partial index `(wake_at, org_id, scope_id) WHERE woken_at = 0`**), `ooo_messages` (`message_key`), and `ooo_senders` (`sender`).
 
-| # | Table | Primary Key | Key Indexes & Notes |
-|---:|---|---|---|
-| 5 | `notifications` | `(org_id, scope_id, endpoint)` | WebPush subscriptions. |
-| 6 | `native_devices` | `(org_id, scope_id, device_id)` | **`UNIQUE (device_id)`** replaces in-memory `deviceIndex` / `os.ReadDir` rescans with O(1) lookup; index `(org_id, scope_id, push_token, platform)`. |
-| 7 | `pull_notifications` | `(org_id, scope_id, seq)` | Short-lived pull queue; `seq` from `scopes.pull_seq`. |
-| 8 | `deferrals` | `(org_id, scope_id, message_id)` | Index `(org_id, scope_id, first_at)`. |
-| 9 | `sorter_predictions` | `(org_id, scope_id, message_id)` | Index `(org_id, scope_id, at_unix)`. |
-| 10 | `sorter_corrections` | `(org_id, scope_id, message_id)` | `rowid BIGINT NOT NULL` (from `scopes.next_correction_rowid`), `UNIQUE(org_id, scope_id, rowid)`, index `(org_id, scope_id, label, at_unix)`. |
-| 11 | `snoozes` | `(org_id, scope_id, message_id)` | **Partial index `(wake_at, org_id, scope_id) WHERE woken_at = 0`** replaces `O(N)` per-user snooze scans with `O(due)`. |
-| 12 | `ooo_messages` | `(org_id, scope_id, message_key)` | Out-of-office reply dedup. |
-| 13 | `ooo_senders` | `(org_id, scope_id, sender)` | Out-of-office per-sender cooldown. |
-
-**31 root-only tables intentionally omitted from `kypost_user_state`:** `backup_audit`, `scheduled_sends`, `send_ledger`, `external_cell_send_ledger`, `ses_messages`, `ses_events`, `ses_suppressions`, `ses_pending`, `ses_pauses`, `direct_deliveries`, `ses_message_aliases`, `agent_tokens`, `calendar_sealed_sends`, `security_windows`, `spent_challenges`, `replay_ids`, `sessions`, `session_revocations`, `auth_challenges`, `import_jobs`, `replica_instances`, `sso_native_flows`, `revoked_native_devices`, `spam_report_intents`, `spam_report_cancel_fences`, `junk_senders`, `junk_sender_links`, `peer_complaint_pins`, `krotri_inflight_leases`, `krotri_dest_circuits`, `actor_daily_report_meters`. These remain exclusively in root `kypost_state`.
+**31 root-only tables omitted from `kypost_user_state`** (remain exclusively in root `kypost_state`): `backup_audit`, `scheduled_sends`, `send_ledger`, `external_cell_send_ledger`, `ses_messages`, `ses_events`, `ses_suppressions`, `ses_pending`, `ses_pauses`, `direct_deliveries`, `ses_message_aliases`, `agent_tokens`, `calendar_sealed_sends`, `security_windows`, `spent_challenges`, `replay_ids`, `sessions`, `session_revocations`, `auth_challenges`, `import_jobs`, `replica_instances`, `sso_native_flows`, `revoked_native_devices`, `spam_report_intents`, `spam_report_cancel_fences`, `junk_senders`, `junk_sender_links`, `peer_complaint_pins`, `krotri_inflight_leases`, `krotri_dest_circuits`, `actor_daily_report_meters`.
 
 ### 2.4 Alternatives Considered and Rejected
 
 | Option | Isolation Model | Why Rejected / Accepted |
 |---|---|---|
-| **A1. Keep per-user schemas + `#931`/`#140` pooling stopgaps** | Separate `kypost_f_*` schemas | **Rejected.** Bounds RAM only by killing backends every 1 s (`server_lifetime=1`) or 64 schemas; still explodes to 3.09M files at 10k mailboxes and 30.9M files at 100k mailboxes (breaks ext4, `pg_catalog`, `pgBackRest`, `pg_upgrade`, DDL migrations, and provisioning latency). |
-| **A2. Schema-per-org (`kypost_org_<id>`)** | 1–2 schemas per org | **Rejected.** Krotri Personal/Couple/Family tiers are overwhelmingly 1–2 users per org (~80–90% of mailboxes are 1-user orgs). At 10k–100k mailboxes, schema-per-org still creates 16k–180k schemas — reproducing the exact same `RelCache` OOM, directory-file cliff, and DDL migration cliff as per-user schemas. |
-| **A3. Database-per-org** | Separate PG database per org | **Rejected** at org granularity (keep **database-per-cell** as the macro sharding boundary). PgBouncer maintains separate server pools per database; 10k databases cannot share a 300–568 connection pool, cross-DB queries to `kypost_tenancy`/`kypost_native_authority`/`kypost_ingress` break transactional atomicity, and each DB carries its own `pg_catalog` copy. |
-| **A4. Partition-per-org (`PARTITION BY LIST (org_id)`)** | Native PG partition per org | **Rejected.** Every partition is a full `pg_class` relation with its own heap file, indexes, TOAST table, and `RelCache` entry. 10k–100k orgs × even 4 partitioned tables creates 40k–400k partitions (> 1M files), severe planner overhead, and `ACCESS EXCLUSIVE` parent lock stalls during `ATTACH`/`DETACH PARTITION`. |
-| **A5. Fixed shared tables + fixed hash/range partitions + role-separated RLS (Recommended)** | Composite `(org_id, mailbox_id)` + `FORCE RLS` (`NOBYPASSRLS`) + `ScopedTx` | **Accepted.** Strict `O(1)` catalog (~1,000 `pg_class` rows / ~950 physical files forever), constant ~8–14 MiB backend RSS, 100% prepared-statement reuse, zero DDL during provisioning, instant `DROP TABLE` for 30-day `decisions`, 1-of-16 partition pruning + parallel autovacuum, and cryptographic-strength isolation proof via `NOBYPASSRLS`. |
+| **A1. Keep per-user schemas + `#931`/`#140` stopgaps** | `2N` `kypost_f_*` schemas | **Rejected.** Bounds RAM only by killing backends every 1 s (`server_lifetime=1`); still creates 3.09M files at 10k mailboxes and 30.9M at 100k mailboxes (breaks ext4, `pg_catalog`, `pgBackRest`, `pg_upgrade`, migrations, and provisioning latency). |
+| **A2. Schema-per-org (`kypost_org_<id>`)** | 1–2 schemas per org | **Rejected.** Krotri Personal/Couple/Family plans are predominantly 1–2 users/org (~80–90% 1-user orgs). At 10k–100k mailboxes, schema-per-org still creates 16k–180k schemas — reproducing the same `RelCache` OOM and directory-file cliffs. |
+| **A3. Database-per-org** | Separate PG DB per org | **Rejected** at org granularity (keep **database-per-cell** as the macro sharding boundary). PgBouncer pools cannot be shared across 10k databases, and cross-DB transactions against `kypost_tenancy`/`kypost_native_authority`/`kypost_ingress` lose atomicity. |
+| **A4. Partition-per-org (`PARTITION BY LIST (org_id)`)** | Native PG partition per org | **Rejected.** Every partition is a full `pg_class` relation with its own heap/index/TOAST files and `RelCache` entry — producing 40k–400k+ partitions (> 1M files) and `ACCESS EXCLUSIVE` attach/detach lock stalls. |
+| **A5. Fixed shared tables + fixed hash/range partitions + capability-bound RLS (Recommended)** | Composite keys + `FORCE RLS` bound to unforgeable HMAC capability (`NOBYPASSRLS`) + `ScopedTx` | **Accepted.** Strict `O(1)` catalog (~1,050 `pg_class` entries / ~955 physical files forever), constant target ~8–14 MiB backend RSS, prepared-statement reuse, zero DDL during provisioning, zero-bloat weekly `decisions` drops, and DB-enforced tenant isolation that resists both missing predicates and arbitrary SQL/GUC forgery on the runtime connection. |
 
 ### 2.5 Quantitative Comparison at 1k / 10k / 100k Mailboxes per Cell
 
-**Workload assumptions per mailbox (typical hosted mail profile):**
-- 2,000 live messages/mailbox: 85% (1,700) `< 64 KiB` (avg 12 KiB uncompressed → ~6 KiB LZ4 in `message_bodies`); 15% (300) `>= 64 KiB` in S3 (only 160 B row in `bodies`).
-- `messages` row ≈ 320 B (heap + 24 B header + `fillfactor=85` → ~380 B/row); `changes` ≈ 2,000 rows × 90 B; 30-day `decisions` ≈ 600 rows × 220 B; 30-day `processed` ≈ 600 rows × 80 B.
-- Cell target pool sizes from `ky-kubernetes`: `standard` CX33 = **52** KyPost PG conns; `scale-5k` CCX33 = **104** KyPost PG conns (or **~48** with optional PR 6b transaction mode).
+> **Note on status:** Figures for *Current (Pre-`#931`)* and *Stopgap (`#931`+`#140`)* at 1k mailboxes are **measured** from Run 21u / `#931` and projected linearly from verified catalog counts (`309 pg_class/mailbox`). Figures for *Shared Tables (Proposed)* are **analytical sizing models / targets** under the explicit assumptions below and MUST be validated by the PR 1 / PR 2 / PR 5 benchmarks in Section 7.2.
 
-| Metric | Current (Pre-`#931`) | Stopgap (`#931`+`#140`) | Schema-per-Org (~0.85 orgs/mbx) | **Shared Tables (Proposed)** |
+**Modeling assumptions per mailbox:** 2,000 live messages (85% `< 64 KiB`, avg 12 KiB uncompressed → modeled ~6 KiB LZ4 in `message_bodies`; 15% `>= 64 KiB` in S3 with 160 B row in `bodies`), skinny `messages` ≈ 380 B/row at `fillfactor=85`, `changes` ≈ 2,000 × 90 B, 30-day `decisions` ≈ 600 × 220 B, 30-day `processed` ≈ 600 × 80 B. Pool sizes from `ky-kubernetes`: `standard` CX33 = 52 KyPost PG conns; `scale-5k` CCX33 = 104 conns (modeled ~48 with optional PR 6b transaction mode).
+
+| Metric | Current (Pre-`#931`) | Stopgap (`#931`+`#140`) | Schema-per-Org (~0.85 orgs/mbx) | **Shared Tables (Proposed — Modeled Target)** |
 |---|---|---|---|---|
-| **Schemas** (1k / 10k / 100k mbx) | 2,007 / 20,007 / 200,007 | 2,007 / 20,007 / 200,007 | ~1,707 / ~17,007 / ~170,007 | **9 / 9 / 9** *(fixed)* |
-| **`pg_class` entries / `base/<dboid>/` files** | 309k / 3.09M / **30.9M** *(breaks ext4)* | 309k / 3.09M / **30.9M** | ~263k / ~2.63M / **~26.3M** | **~1,040 (~950 files) at all scales** |
-| **`pg_attribute` rows / `pg_catalog` size** | 1.8M (~380 MiB) / 18M (~3.8 GiB) / 180M (~38 GiB) | Same (380 MiB / 3.8 GiB / 38 GiB) | ~1.5M / ~15M / ~150M | **~7,500 (~12 MiB) at all scales** |
-| **Per-backend `RssAnon`** (1k / 10k / 100k) | 204–320 MiB / **OOM** / **OOM** | 13–44 MiB *(via churn)* | 175–280 MiB / **OOM** / **OOM** | **8–14 MiB / 8–14 MiB / 8–14 MiB** |
-| **Total KyPost PG RAM (52 / 104 conns)** | **10–30 GiB (OOMs CX33)** | 0.7–2.3 GiB / 1.4–4.5 GiB | **9–26 GiB (OOMs)** | **0.4–0.7 GiB / 0.8–1.5 GiB** |
-| **PG backend fork rate @ 1,000 req/s** | ~0/s (until OOM) | **~16–52 forks/s** (`server_lifetime=1`) | ~0/s (until OOM) | **~0.03 forks/s** (1 h lifetime) |
-| **Prepared statement reuse** | ~0% (schema-qualified/reset) | ~0% (backend killed) | Low | **> 99%** (fixed tables + plans) |
-| **`messages` heap (1k / 10k / 100k)** | Mixed with `raw` (~21 / 210 / 2,100 GB) | Same | Same | **0.76 GB / 7.6 GB / 76 GB** *(4.75 GB/part @ 100k)* |
-| **`messages` PK + folder idx (total / per part)** | Scattered across 2k–200k tiny trees | Same | Same | 1k: **260 MB** (16 MB/p) · 10k: **2.6 GB** (162 MB/p) · 100k: **26 GB** (1.6 GB/p) |
-| **`messages` B-tree height per partition** | 2 (but `N` cold trees) | 2 (`N` cold trees) | 2 (`N` cold trees) | **3** (1k, 10k) / **4** (100k) — hot upper levels pinned in `shared_buffers` |
-| **`message_bodies` inline LZ4 (1k / 10k / 100k)** | Inside `messages` (bloats scans) | Same | Same | **10.2 GB / 102 GB / 1.02 TB** *(64 GB/part @ 100k; cold, never scanned by List)* |
-| **Provision 1 new user (DDL + files)** | 50–200 ms, 309 files, catalog lock | Same | Same (for 1-user org) | **< 2 ms, 3 `INSERT`s, 0 DDL** |
-| **Schema migration (`ADD COLUMN` / `CREATE INDEX`)** | `2N` tables (minutes–hours) | Same | `~1.7N` tables | **1 logical table (ms–seconds)** |
+| **Schemas** (1k / 10k / 100k mbx) | 2,007 / 20,007 / 200,007 *(exact)* | 2,007 / 20,007 / 200,007 *(exact)* | ~1,707 / ~17,007 / ~170,007 | **10 / 10 / 10** *(7 fixed + `kypost_mail`, `kypost_user_state`, `kypost_rls`)* |
+| **`pg_class` entries / `base/<dboid>/` files** | 309k / 3.09M / **30.9M** *(exact)* | 309k / 3.09M / **30.9M** | ~263k / ~2.63M / **~26.3M** | **~1,050 (~955 files) constant** |
+| **`pg_attribute` rows / `pg_catalog` size** | 1.8M (~380 MiB) / 18M (~3.8 GiB) / 180M (~38 GiB) | Same | ~1.5M / ~15M / ~150M | **~7,800 (~12 MiB) constant** |
+| **Per-backend `RssAnon`** | **204–320 MiB** *(measured @1k)* → **OOM** | **13–44 MiB** *(measured via churn)* | ~175–280 MiB → **OOM** | **Target: ≤ 14 MiB (cap 18 MiB)** *(B1)* |
+| **Total KyPost PG RAM (52 / 104 conns)** | **10–30 GiB (OOMs CX33)** | 0.7–2.3 / 1.4–4.5 GiB | **9–26 GiB (OOMs)** | **Target: ≤ 0.75 GiB / ≤ 1.5 GiB** *(B1)* |
+| **PG backend fork rate @ 1,000 req/s** | ~0/s (until OOM) | **~16–52 forks/s** (`server_lifetime=1`) | ~0/s (until OOM) | **Target: < 0.05 forks/s** (1 h lifetime) |
+| **Prepared statement hit rate** | ~0% | ~0% | Low | **Target: > 99%** *(B2)* |
+| **`messages` heap (1k / 10k / 100k)** | Mixed with `raw` (~21 / 210 / 2,100 GB) | Same | Same | **Modeled: 0.76 / 7.6 / 76 GB** *(4.75 GB/part @100k)* |
+| **`messages` PK + folder idx (total / per part)** | Scattered across 2k–200k trees | Same | Same | **Modeled:** 1k: 260 MB (16 MB/p) · 10k: 2.6 GB (162 MB/p) · 100k: 26 GB (1.6 GB/p) *(B3)* |
+| **`messages` B-tree height per partition** | 2 (`N` cold trees) | 2 (`N` cold trees) | 2 (`N` cold trees) | **Modeled: 3** (1k, 10k) / **4** (100k) *(B3)* |
+| **`message_bodies` inline LZ4 (1k / 10k / 100k)** | Inside `messages` | Same | Same | **Modeled: 10.2 / 102 / 1,020 GB** *(cold; never scanned by List)* |
+| **Provision 1 new user** | **50–200 ms**, 309 files *(measured cliff)* | Same | Same (1-user org) | **Target: < 2 ms p95, < 50 ms p99**, 3 `INSERT`s *(B4)* |
 
-**Sizing conclusion:** On `scale-5k` (CCX33, 32 GiB RAM, `shared_buffers = 8 GB`), 10,000 mailboxes (up to 5,000 simultaneous active users) fit their entire `messages` PK + folder indexes (**2.6 GB**) and hot working set cleanly inside `shared_buffers` with < 1.5 GiB backend RAM. At 50k–100k mailboxes, horizontal cell sharding (multiple cells per `ky-tenancy-cells-decision.md`, each sized to 5k–10k active users / 10k–25k total mailboxes) keeps every active cell comfortably inside NVMe and `shared_buffers` envelopes without ever approaching a catalog or filesystem limit.
+*(Benchmark tags `B1`–`B5` refer to the concrete validation plans in Section 7.2.)*
+
+### 2.6 Operational "When a Cell Is Full" Gate
+
+A hosted cell is an independent Patroni cluster + S3 prefix. Rather than waiting for performance degradation, a cell enforces an automated two-tier **Cell-Full Operational Gate** (monitored continuously; tripping any **Admission-Close** mark stops new-org placement into that cell while keeping existing orgs well inside SLO; tripping any **Rebalance** mark triggers org moves to a newer cell):
+
+| Dimension (CCX33 `scale-5k` Cell) | Admission-Close Threshold (Stop New Orgs) | Hard Cap / Rebalance Trigger |
+|---|---|---|
+| **Simultaneous active users** (7-day p95 peak) | **4,000** active users | **5,000** active users (SLO gate: p95 < 500 ms, p99 < 1,000 ms, drop < 0.1%) |
+| **Total provisioned mailboxes** | **20,000** mailboxes | **25,000** mailboxes *(largest intended cell size; B3 benchmark target)* |
+| **Hot index working set vs. `shared_buffers` (8 GB)** | `messages` + `changes` + active indexes > **6.0 GB** (75% of `shared_buffers`) OR buffer hit ratio **< 99.0%** over 24 h | > **7.0 GB** or buffer hit ratio **< 98.5%** |
+| **PG NVMe disk utilization** (incl. `pg_wal` + `pgBackRest` spool) | **65%** used | **80%** used |
+| **DB CPU / autovacuum headroom** | Sustained leader CPU **> 60%** (1 h) OR any partition dead-tuple ratio > **20%** sustained | Sustained leader CPU **> 75%** OR wraparound age > **400M** xids |
+
+*(On `standard` CX33 cells, the same percentage gates apply with scaled caps: 1,000 active users / 5,000 mailboxes admission-close, 1.5 GB index working set against 2 GB `shared_buffers`.)*
 
 ---
 
@@ -396,219 +389,269 @@ CREATE INDEX processed_seen_at ON kypost_user_state.processed (seen_at);
 
 ### 3.1 Hot-Path Query & I/O Redesign
 
-| # | Hot Path | Current Code & Bottleneck | Redesigned Path & Expected Plan |
+| # | Hot Path | Current Code & Measured Bottleneck | Redesigned Path & Target Plan |
 |---:|---|---|---|
-| 1 | **`GET /api/auth/me`** (`api/auth_pg.go`) | 2 batches + 3rd simple-protocol round trip into `kypost_f_<h>.meta` for `subscriber_id`. | Fold `LEFT JOIN kypost_user_state.scopes` into Batch 2 (scoped by `org_id`/`user_id`). **3 → 2 RTTs**, prepared plan. |
-| 2 | **Native admission** (`sso/native_admission_pg.go`) | Queries `kypost_catalog.stores`, `pg_class` (19 tables), plus simple-protocol `PreparedPGContentSQL` across 2 schemas; pins `heldAdmissions` (`Prepared` pool ≈ 420 KiB/mailbox pod RAM). | **1 prepared `pgx.Batch`** verifying `kypost_mail.mailboxes` (`status='active'`, owner, limits, tokens) + `kypost_user_state.scopes` (`status='active'`, `mail_source`). Retire `heldAdmissions` cache completely. |
-| 3 | **Inbox / folder listing** (`mailbox/store.go:762`) | `SELECT ..., length(raw) + COALESCE((SELECT size FROM bodies WHERE message_id=m.id), 0) FROM messages m WHERE folder=$1 AND raw IS NOT NULL ORDER BY id DESC` — decompresses inline TOAST `raw` and runs a correlated subquery per row! | `SELECT id, folder, body_state, size_bytes, is_pgp, digest, sender, subject, sent_to, cc, bcc, at_utc, seen, starred, draft, labels, copy_id FROM kypost_mail.messages WHERE org_id=$1 AND mailbox_id=$2 AND folder=$3 AND body_state > 0 ORDER BY id DESC LIMIT $4`. **1-of-16 partition prune + single index scan (`messages_folder_live`), 0 TOAST reads, 0 correlated subqueries.** |
-| 4 | **Conversations / Threading** (`api/conversations.go` + `mailbox/client.go:356`) | Lists 500 `INBOX` + 500 `Sent` and loops **up to 1,000 N+1 `SELECT raw` + synchronous S3 `GetObject` calls** to parse `Message-ID`, `In-Reply-To`, `References`! | Compute 16-byte org-keyed HMAC tokens (`thread_own`, `thread_refs`) at `Append`/`Import` time using `HKDF-SHA256(org_data_key, "kypost-thread-id-v1")` over canonical RFC 5322 msg-ids and store on `kypost_mail.messages`. `/api/inbox/conversations` reads them directly in the 2 folder listing queries: **1,000 SQL + S3 GETs → 2 indexed SQL queries, 0 S3 GETs, 0 plaintext metadata in PG/WAL**. |
-| 5 | **Message search** (`mailbox/client.go:484-492`) | Downloads PGP-encrypted bodies from S3, parses MIME, then checks `!p.Content.PGPEncrypted` and discards them; fetches inline bodies one by one. | Filter `AND is_pgp = FALSE` before body fetch (**0 wasted S3 GETs on encrypted mail**); batch-fetch candidate inline bodies via `SELECT message_id, raw FROM kypost_mail.message_bodies WHERE org_id=$1 AND mailbox_id=$2 AND message_id = ANY($3)` in 1 query; cap concurrent S3 reads. |
-| 6 | **Flag flips & `ListLabels`** (`mailbox/client_store.go:84`) | `UPDATE messages SET seen=1` copies inline compressed `raw` bytes (write amp); `ListLabels` runs `UNION SELECT value::citext FROM messages, jsonb_array_elements_text(messages.labels::jsonb) WHERE raw IS NOT NULL` (full mailbox scan!). | Skinny `messages` (`fillfactor=85`) turns flag/label updates into **pure HOT updates** (0 index writes for `seen`/`starred`, 0 `raw` copy, 0 `mailbox_dirty` bump). `ListLabels` queries `kypost_mail.labels` directly (already kept in sync by `ensureLabelTx` on every write). |
-| 7 | **Sync cursors & poller quiet-skip** (`processor/quiet.go`, `mailbox/store.go`) | `StoreStamps` scans all `N` rows in `kypost_catalog.stores`; poller opens `N` schemas. | Poller calls `sys_dirty_mailboxes(since_seq)` reading `kypost_mail.mailbox_dirty(dirty_seq)` in **`O(changed_mailboxes)`**; `Changes(since_rev)` hits `changes` PK in 1-of-16 partition. |
-| 8 | **Provisioning & directory-sync bursts** (`mailbox/prepare.go`, `api/server_userscope.go`) | Creates 2 schemas / 65 tables / 113 indexes / 11 triggers (50–200 ms + `pg_catalog` lock contention → 216/1,001 `uncertain` timeouts in Run 21u). | `PrepareAccount` executes 3 `INSERT`s (`mailboxes`, default `folders`, `scopes`) in one transaction (**< 2 ms, zero DDL**). Pair with a bounded 3 s fence wait budget returning HTTP `503` on `ErrFenceWait` instead of stalling callers past their 5 s deadline. |
-| 9 | **Idle background sweeps** (`api/tenancy_storage.go`, `app/native_outbound.go`, `api/server_userscope.go`, `mailbox/bodies.go`, `state/snoozes.go`) | `ReadUsageMany` (24-schema chunks), `HasPendingOutboundMany` (8-schema chunks for `max_locks_per_transaction=64`), `rescanDeviceIndex`/`rescanSubscriberIndex` (`os.ReadDir` — broken without volumes!), `SweepBodies`, `DueSnoozes` → **1,028 idle DB calls/s** at 1k users. | Replaced by 5 narrow `SECURITY DEFINER` queries hitting global/partial indexes (`mailboxes_org_active`, `outbox_deliveries` partial index, `body_tombstones(at)`, `snoozes` partial index, `native_devices(device_id)` / `scopes(subscriber_id)` UNIQUE indexes). Idle DB rate drops from **1,028/s → < 10/s constant** at 1k, 10k, and 100k users. |
+| 1 | **`GET /api/auth/me`** (`api/auth_pg.go`) | 2 batches + 3rd simple-protocol RTT into `kypost_f_<h>.meta` for `subscriber_id`. | Fold `LEFT JOIN kypost_user_state.scopes` into Batch 2. **3 → 2 RTTs**, prepared plan. |
+| 2 | **Native admission** (`sso/native_admission_pg.go`) | Queries `kypost_catalog.stores`, `pg_class` (19 tables), + simple-protocol 2-schema checks; pins `heldAdmissions` (`Prepared` pool ≈ 420 KiB/mailbox pod RAM). | **1 prepared `pgx.Batch`** checking `mailboxes` (`status='active'`, owner, limits, tokens) + `scopes` (`status='active'`, `mail_source`). Retire `heldAdmissions`. |
+| 3 | **Inbox / folder listing** (`mailbox/store.go:762`) | `SELECT ..., length(raw) + COALESCE((SELECT size FROM bodies ...), 0)` — decompresses inline TOAST `raw` and runs a correlated subquery per row. | Index scan on `messages_folder_live (org_id, mailbox_id, folder, id DESC) WHERE body_state > 0` within 1-of-16 partition; reads `size_bytes`, `is_pgp`, `body_state` directly. **0 TOAST reads, 0 subqueries.** |
+| 4 | **Conversations / Threading** (`api/conversations.go` + `mailbox/client.go:356`) | Lists 500 `INBOX` + 500 `Sent` and loops **up to 1,000 N+1 `SELECT raw` + synchronous S3 GETs** for `Message-ID`/`In-Reply-To`/`References`. | Read versioned 16-byte org-keyed HMAC tokens (`thread_key_ver`, `thread_own`, `thread_refs`) directly in the 2 folder queries (Section 4.3). **1,000 SQL/S3 GETs → 2 indexed SQL queries, 0 S3 GETs.** |
+| 5 | **Message search** (`mailbox/client.go:484-492`) | Downloads PGP bodies from S3, parses MIME, then discards `!p.Content.PGPEncrypted`; N+1 inline fetches. | Filter `AND is_pgp = FALSE` before body fetch (**0 wasted S3 GETs on PGP mail**); batch-fetch inline bodies in 1 `message_id = ANY($3)` query; bound concurrent S3 GETs. |
+| 6 | **Flag flips & `ListLabels`** (`mailbox/client_store.go:84`) | `UPDATE messages SET seen=1` copies inline compressed `raw`; `ListLabels` runs full-table JSONB expansion on `messages.labels`. | Skinny `messages` (`fillfactor=85`) executes `seen`/`starred` as **pure HOT updates** (0 index writes, 0 `raw` copy, 0 `mailbox_dirty` wake). `ListLabels` queries `kypost_mail.labels` directly. |
+| 7 | **Sync cursors & poller quiet-skip** (`processor/quiet.go`) | `StoreStamps` scans all `N` rows in `kypost_catalog.stores`. | Poller calls `sys_dirty_mailboxes(since_seq)` reading `mailbox_dirty(dirty_seq)` in `O(changed_mailboxes)` (Section 3.2); `Changes(since_rev)` hits 1-of-16 `changes` partition PK. |
+| 8 | **Provisioning & directory-sync bursts** (`mailbox/prepare.go`) | 2-schema DDL (309 files, `pg_catalog` lock contention → **measured 216/1,001 `uncertain` timeouts** in Run 21u). | `PrepareAccount` runs 3 `INSERT`s (`mailboxes`, default `folders`, `scopes`) in 1 tx (**target < 2 ms p95, 0 DDL**), paired with a 3 s fence budget returning HTTP `503` on `ErrFenceWait`. |
+| 9 | **Background sweeps & idle churn** (`tenancy_storage.go`, `native_outbound.go`, `server_userscope.go`, `bodies.go`, `snoozes.go`) | 24-schema usage chunks, 8-schema outbox chunks, `os.ReadDir` device rescans → **measured 1,028 idle DB calls/s** at 1k users. | Replaced by narrow `SECURITY DEFINER` partial/unique-index queries (`mailboxes_org_active`, `outbox_deliveries` partial idx, `body_tombstones(at)`, `snoozes` partial idx, `native_devices(device_id)` / `scopes(subscriber_id)`). **Target: < 10 idle DB calls/s constant** *(B4)*. |
 
-### 3.2 Write Locking, Write Amplification, Vacuum, and Bloat
+### 3.2 Complete `StoreStamp` Consumer Inventory & `mailbox_dirty` Mutation Contract
 
-- **Per-mailbox/per-scope concurrency (`pgdialect/writes.go`):** Append two new `WriteScope` values without renumbering existing scopes: `MailboxWrite` (keyed by `org_id, mailbox_id`) and `UserStateWrite` (keyed by `org_id, scope_id`). Complex multi-table mutations (`Append`, `Expunge`, `Outbox`, `Prepare`, `Purge`, `SetDevice`) take `pg_advisory_xact_lock` on that key (preserving `TestSingleWriterPerSchema` semantics at per-mailbox/per-scope granularity with zero cell-wide lock). Pure flag flips (`seen`, `starred`) run as lock-free `AtomicWrite` (`READ COMMITTED`) directly on `kypost_mail.messages`.
-- **`fillfactor` & HOT updates:**
-  - `kypost_mail.mailboxes` and `kypost_user_state.scopes`: `fillfactor = 50`; all hot mutable counters (`records`, `payload_bytes`, `next_message_id`, `next_change_rev`, `stamp`, `pull_seq`, `next_decision_id`, `next_correction_rowid`) are unindexed → updates stay 100% HOT on the same 8 KiB page with zero index churn.
-  - `kypost_mail.messages_*` (16 partitions): `fillfactor = 85`; `seen`, `starred`, `labels` are unindexed → flag and label updates are pure HOT updates.
-- **TOAST compression:** Set `ALTER TABLE kypost_mail.message_bodies ALTER COLUMN raw SET COMPRESSION lz4` (native in PostgreSQL 18). Email text/HTML compresses ~2× at minimal CPU and prevents `messages` heap bloat.
-- **Autovacuum tuning:** On `messages_p00..p15`, `message_bodies_p00..p15`, `changes_p00..p15`, and `processed_p00..p15`, set `autovacuum_vacuum_scale_factor = 0.05` and `autovacuum_analyze_scale_factor = 0.02`. Sixteen hash partitions allow PostgreSQL's `autovacuum_max_workers` to vacuum busy partitions in parallel without single-table wraparound stalls.
-- **Zero-bloat 30-day retention:**
-  - `kypost_user_state.decisions`: automated partition maintenance job (running on the daemon leader under a fenced advisory lock) pre-creates 4 future weekly UTC partitions and runs `DROP TABLE kypost_user_state.decisions_w<YYYY>_<WW>` once a partition's upper bound is > 30 days old — **< 1 ms, zero dead tuples, zero WAL bloat**.
-  - `kypost_user_state.processed`: chunked `DELETE FROM kypost_user_state.processed_p<NN> WHERE ctid IN (SELECT ctid FROM kypost_user_state.processed_p<NN> WHERE seen_at < $cutoff LIMIT 5000)` per partition keeps `VACUUM` bounded while preserving cross-week deduplication.
+An exhaustive audit of `origin/main` (`9622a0c9`) confirms **exactly two** runtime consumers of `kypost_catalog.stores.stamp` (`StoreStamp`/`StoreStamps`):
 
-### 3.3 S3 `ObjectThreshold` Economics (Hetzner Object Storage)
+1. **`processor/quiet.go`** (`stampQuiet`, `loadQuietStamps`, `skipQuiet`): Skips polling a native mailbox for up to `quietRecheck` (10 min, jittered `[5m, 10m]`) when unchanged since a clean pass. Needs wakeup on mail arrivals, expunges, folder moves, draft state changes, label edits, and `import_verdicts` updates. Timed snoozes are decoupled onto `sys_due_snoozes`, with `quietRecheck` kept as a 10-minute safety backstop.
+2. **`app/native_outbound.go`** (`startNativeOutboundRuntime`): Previously read `StoreStamps` (bumped by `touchOutboxStamp` in `QueueOutbound`/`CompleteOutbound`) solely to avoid probing empty per-user schemas. **Under shared tables, `native_outbound.go` is decoupled from `mailbox_dirty` entirely** and calls `kypost_mail.sys_pending_outbox_mailboxes(now, limit)` directly on the `outbox_deliveries` partial index + `outbox(sent_reserved=1)` + `outbox_feedback`.
 
-From `memory/load-test-results.md` and `memory/kypost-s3-defaults-v1-vds.md`, Hetzner Object Storage imposes two binding constraints:
-1. **64 KiB minimum billable object size** (every object `< 64 KiB` is billed as 64 KiB).
-2. **750 requests/s per bucket/IP** rate limit (shared across KyPost, KyDrive, KyNotes if on the same bucket/egress IP, or per dedicated KyPost bucket).
+**Exhaustive `kypost_mail` mutation-class wake matrix (enforced by 2 shared triggers so no caller can forget, with mandatory per-class tests):**
 
-| `ObjectThreshold` | Mail in S3 | S3 Billing Overhead | PG NVMe (`message_bodies` @ 10k mbx, LZ4) | Est. S3 GET+PUT/s @ 5k Active Users | Assessment |
+| Mutation Class | Wakes `mailbox_dirty`? | Enforcement Mechanism | Required Test |
+|---|---|---|---|
+| `messages` `INSERT` (receive, append, import, draft, replacement) | **Yes** | `AFTER INSERT` trigger on `messages` | `TestDirtyWakesOnMessageInsert` |
+| `messages` `DELETE` or expunge (`body_state → 0`) | **Yes** | `AFTER DELETE` / `UPDATE OF body_state` trigger on `messages` | `TestDirtyWakesOnMessageExpunge` |
+| `messages` `UPDATE` of `folder`, `body_state`, `draft`, `labels` | **Yes** | `AFTER UPDATE OF folder, body_state, draft, labels` trigger (matches existing `mailbox_stamp` contract) | `TestDirtyWakesOnStructuralMessageUpdate` |
+| `import_verdicts` `INSERT` / `UPDATE` / `DELETE` | **Yes** | `AFTER INSERT OR UPDATE OR DELETE` trigger on `import_verdicts` (matches `import_verdicts_stamp`) | `TestDirtyWakesOnImportVerdict` |
+| `messages` `UPDATE` of **`seen` or `starred` ONLY** | **No** *(pure HOT)* | Excluded from `UPDATE OF` column list; zero `mailbox_dirty` write | `TestSeenStarredSkipsMailboxDirtyAndStaysHOT` (asserts `n_tup_hot_upd` increments, `dirty_seq` unchanged) |
+| `shared_reads` `INSERT` / `DELETE` | **No** | Per-member read tracking only; no poller consumer | `TestSharedReadsSkipsMailboxDirty` |
+| `outbox` / `outbox_deliveries` / `outbox_feedback` | **No** *(decoupled)* | Outbox worker queries `sys_pending_outbox_mailboxes` directly | `TestOutboxDiscoveryIndependentOfMailboxDirty` |
+| `bodies` / `body_tombstones` / `body_orphans` | **No** *(decoupled)* | Body sweeper queries `sys_due_body_tombstones` directly | `TestBodySweepSkipsMailboxDirty` |
+| `messages` `UPDATE` of `thread_key_ver`/`thread_own`/`thread_refs` (backfill) | **No** | Excluded from `UPDATE OF` list; avoids waking poller on background backfill | `TestThreadBackfillSkipsMailboxDirty` |
+
+### 3.3 Write Locking, Vacuum, Bloat, and TOAST Tuning
+
+- **Per-mailbox/per-scope concurrency (`pgdialect/writes.go`):** Append `MailboxWrite` (keyed by `org_id, mailbox_id`) and `UserStateWrite` (keyed by `org_id, scope_id`) without renumbering existing `WriteScope` constants. Complex multi-table mutations (`Append`, `Expunge`, `Outbox`, `Prepare`, `Purge`, `SetDevice`) take `pg_advisory_xact_lock` on that entity key (zero cell-wide serialization); pure `seen`/`starred` flag flips run lock-free `AtomicWrite` (`READ COMMITTED`).
+- **`fillfactor` & HOT:** `mailboxes` and `scopes` use `fillfactor = 50` with all hot mutable counters unindexed; `messages_p00..p15` use `fillfactor = 85` with `seen`, `starred`, `labels` unindexed.
+- **TOAST compression:** `ALTER TABLE kypost_mail.message_bodies ALTER COLUMN raw SET COMPRESSION lz4`.
+- **Autovacuum & retention:** `autovacuum_vacuum_scale_factor = 0.05`, `autovacuum_analyze_scale_factor = 0.02` on hash partitions (parallelized across `autovacuum_max_workers`). Weekly `decisions` partitions drop in `< 1 ms` once > 30 days old; `decisions_default` is swept daily via `DELETE ... WHERE inserted_at < now - 30d` (catching late/malformed timestamps cleanly); `processed` uses chunked `ctid` deletes (`LIMIT 5000` per partition).
+
+### 3.4 S3 `ObjectThreshold` Economics (Hetzner Object Storage)
+
+**Measured provider constraints (`memory/load-test-results.md`):** Hetzner Object Storage enforces a **64 KiB minimum billable object size** and a **750 requests/s per-bucket/IP limit**.
+
+| `ObjectThreshold` | Modeled Share in S3 | S3 Billing Overhead | Modeled PG NVMe @10k mbx (LZ4) | Modeled S3 ops/s @5k Active | Assessment |
 |---|---:|---:|---:|---:|---|
-| **`0 B`** (all in S3) | 100% | **~5–6.4× wasted billing** on 10–12 KiB mail | ~0 GB | **700–1,200+ req/s** *(trips 750 req/s cap!)* | **Reject** — violates Hetzner billing floor and rate limit. |
-| **`64 KiB` (Recommended hosted default)** | ~15–20% (attachments/newsletters) | **1.0× (zero billing-floor waste)** | **~65–102 GB** (~4–6 GB/partition) | **~100–200 req/s** *(safe headroom)* | **Recommended** — matches Hetzner's exact 64 KiB billing floor, trims PG NVMe ~30–40% vs 128 KiB, avoids S3 cap. |
-| **`128 KiB` (Current constant)** | ~10–12% | 1.0× | ~130–160 GB | ~60–120 req/s | Acceptable fallback if NVMe is abundant and S3 egress is tighter. |
+| **`0 B`** | 100% | **~5–6.4× waste** on typical 10–12 KiB mail | ~0 GB | **~700–1,200+ req/s** *(trips 750 cap)* | **Reject.** |
+| **`64 KiB` (Working target)** | ~15–20% | **1.0× (exact billing floor)** | ~65–102 GB | ~100–200 req/s | **Working target — finalize from measured PR 4 size-distribution & request-cost benchmark (Owner Q3).** |
+| **`128 KiB` (Current constant)** | ~10–12% | 1.0× | ~130–160 GB | ~60–120 req/s | Safe fallback if S3 req/s headroom is tighter than NVMe. |
 
-Make `KYPOST_BODY_OBJECT_THRESHOLD` configurable (default `64 KiB` in hosted multi-tenant mode; disabled/all-inline in self-hosted single-tenant mode). Changing the threshold affects new appends only — existing rows resolve cleanly via `messages.body_state` (`1 = message_bodies`, `2 = bodies/S3`).
+Make `KYPOST_BODY_OBJECT_THRESHOLD` env-configurable (hosted multi-tenant only; self-hosted single-tenant keeps all bodies inline). Changing the threshold affects new appends only; existing messages resolve transparently via `messages.body_state`.
 
-### 3.4 Connection Pooling: PgBouncer Session vs. Transaction Mode
+### 3.5 Connection Pooling (PgBouncer Session vs. Transaction Mode) & Read Replicas
 
-Today `ky-kubernetes` pins `kypost` to PgBouncer `pool_mode = session` (`pool_size = 52` on `standard`, `104` on `scale-5k`) and added `server_lifetime = 1` in `#140` as an OOM stopgap.
-
-- **Immediate win (PRs 1–5, keeping `pool_mode = session`):** Removing `2N` schemas lets us immediately **revert `server_lifetime = 1`** back to `3600` (and raise `KYPOST_DATABASE_MAX_CONN_LIFETIME` to `30m–1h`, removing `MaxSchemasPerConn`). Backends stay warm at ~8–14 MiB with > 99% prepared-statement reuse and zero fork storms.
-- **Transaction-mode feasibility (PR 6b, post-cutover optimization):** Eliminating `search_path` switching removes one blocker; our `ScopedTx` uses transaction-local `set_config(..., true)` (`SET LOCAL`), which resets automatically on `COMMIT`/`ROLLBACK` and is 100% transaction-mode safe! The **only** remaining session-scoped features in KyPost are session advisory locks in `state.HoldFences`, `state.WithLock`, and `RegisterInstance` (`pg_advisory_lock`).
-- **Dual-DSN split for `transaction` mode:**
-  - `KYPOST_DATABASE_URL` → PgBouncer `pool_mode = transaction` with PgBouncer ≥ 1.26.2 `max_prepared_statements = 256` (handles 99.9% of API, processor, and receiving queries; cuts `scale-5k` PG backends from `104` → `~32`).
-  - `KYPOST_DATABASE_SESSION_URL` → PgBouncer `pool_mode = session`, `pool_size = 16` (used exclusively by `HoldFences`, `WithLock`, `RegisterInstance`, and maintenance).
-  - Recommended as **PR 6b** after PRs 1–5 land and pass UAT Run 22u, keeping pre-launch risk tightly bounded.
-
-### 3.5 Read Replicas and Cell-Level Sharding Fit
-
-- **Read replicas:** Because `ScopedTx` binds tenant GUCs via `SET LOCAL` inside `BEGIN READ ONLY` transactions and runs zero DDL or `search_path` switches, read-only endpoints (`List`, `conversations`, `SearchMessages`, admin usage) can cleanly target a Patroni synchronous standby in the future with LSN-stickiness (`pg_current_wal_lsn()` / short write-stickiness cookie) when a cell approaches read CPU limits. No read-replica routing is required for pre-launch.
-- **Cell sharding fit (`ky-tenancy-cells-decision.md`):** Shared tables raise a single cell's database ceiling from ~1k–3k mailboxes (catalog-bound) to **25k–50k mailboxes** on CCX33, while keeping the cell sizing target at 5,000 simultaneous active users (p95 < 500 ms, p99 < 1,000 ms, drop < 0.1%). Each cell remains an independent Patroni cluster + S3 prefix; adding cells scales Krotri horizontally with zero shared-DB bottlenecks.
+- **Immediate PR 1–5 gain (`pool_mode = session`):** Removing `2N` schemas lets `ky-kubernetes` revert `#140`'s `server_lifetime = 1` back to `3600` (and remove `MaxSchemasPerConn` churn). Backends stay warm with target `RssAnon ≤ 14 MiB` and > 99% prepared-statement reuse.
+- **Transaction-mode dual-DSN path (PR 6b, post-cutover):** `ScopedTx` uses transaction-local `set_config(..., true)`, which is transaction-mode safe. Known session-scoped holdouts today are `state.HoldFences`, `state.WithLock`, and `RegisterInstance` (`pg_advisory_lock`). Splitting `KYPOST_DATABASE_URL` (`pool_mode = transaction`, PgBouncer ≥ 1.26.2 `max_prepared_statements = 256`) and `KYPOST_DATABASE_SESSION_URL` (`pool_mode = session`, `pool_size = 16`) can halve `scale-5k` PG backends (104 → ~48), **gated on a mandatory full session-state code audit** (`SET`, temp tables, `LISTEN/NOTIFY`, `pg_advisory_lock`, `PREPARE`, `WITH HOLD` cursors) before enablement (Owner Q5).
+- **Read replicas:** `ScopedReadTx` (`BEGIN READ ONLY` + `SET LOCAL` capability) is cleanly compatible with future Patroni standby read routing + LSN stickiness; not required pre-launch.
 
 ---
 
 ## 4. Security, Privacy, and Operational Invariants
 
-### 4.1 Four-Layer Tenant Isolation by Construction
+### 4.1 Four-Layer Tenant Isolation by Construction (Unforgeable Capability-Bound RLS)
 
-Moving from schema-per-user to shared tables shifts tenant isolation from `search_path` separation to relational keys. To ensure **a bug in any single Go query cannot read or mutate another tenant's data**, isolation is enforced across four independent layers:
+#### Threat Model (Explicit & Honest)
+- **What Layers 1–4 block:** (1) any Go query missing or mistyping a `WHERE org_id/mailbox_id` predicate; (2) any pooled-connection state bleed across transactions; (3) **SQL injection or arbitrary SQL executed over a runtime `kypost` DB connection**, including direct `SET LOCAL kypost.org_id = '<victim>'` or mid-query `set_config(...)` forgery attempts; and (4) unauthorized cross-tenant `SECURITY DEFINER` calls or purge without an authoritative `org_purges` record.
+- **What DB-tier RLS cannot block (stated honestly):** full **Go application process RCE** on a KyPost pod holding the `kypost_rls` capability-signing key (a compromised Go process already holds the signing key, org data keys, and credentials to mint capabilities for any tenant in the cell). Key separation still contains DB-layer compromises, compromised SQL/BI/debug sessions, and arbitrary SQL injection bugs before they can cross tenants.
 
 #### Layer 1 — Structural Keys, Composite FKs, and Immutability Triggers
-- Every row in `kypost_mail` carries `(org_id, mailbox_id)`; every row in `kypost_user_state` carries `(org_id, scope_id)`.
-- Every child FK is composite (`FOREIGN KEY (org_id, mailbox_id, message_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id)`), making cross-tenant references impossible at the database constraint layer.
-- `UNIQUE (mailbox_id)` on `mailboxes` and `UNIQUE (scope_id)` on `scopes` prevent any mailbox or scope from being claimed by a second org.
-- A shared `BEFORE UPDATE` trigger on every tenant table (`forbid_tenant_rebind()`) rejects any `UPDATE` that changes `OLD.org_id`, `OLD.mailbox_id`, or `OLD.scope_id` (`RAISE EXCEPTION 'tenant scope is immutable' USING ERRCODE = '42501'`).
+- Leading `(org_id, mailbox_id)` / `(org_id, scope_id)` PKs and composite FKs on every tenant table; `UNIQUE(mailbox_id)` and `UNIQUE(scope_id)` enforce single-org ownership.
+- Shared `BEFORE UPDATE` trigger `forbid_tenant_rebind()` raises SQLSTATE `42501` if any `UPDATE` modifies `org_id`, `mailbox_id`, or `scope_id`.
+- Shared `BEFORE UPDATE` trigger `forbid_status_regression()` enforces one-way transitions on `mailboxes.status` and `scopes.status`: `pending → active` is permitted normally; transitioning into `'purged'` requires a live authoritative `org_purges` row (executed via `sys_purge_*`); and `'purged'` is terminal and irreversible (`42501` on any attempt to leave `'purged'`).
 
-#### Layer 2 — Role-Separated PostgreSQL RLS (`NOBYPASSRLS`, Pure Conjunctive, Zero GUC Backdoor)
-- **Role separation:**
-  - `kypost_owner` (`NOLOGIN`, owns `kypost_mail`, `kypost_user_state`, all tables, triggers, and the 8 system functions below; granted to `kypost_migrator` only during migrations).
-  - `kypost` (runtime application role: **`NOSUPERUSER NOBYPASSRLS`**; granted `SELECT, INSERT, UPDATE, DELETE` on tenant tables and `EXECUTE` on the 8 system functions only — **never** `CREATE`, `ALTER`, `DROP`, or table ownership).
-- **Pure-conjunctive `FORCE ROW LEVEL SECURITY` on every table in `kypost_mail` and `kypost_user_state`:**
-  ```sql
-  ALTER TABLE kypost_mail.messages ENABLE ROW LEVEL SECURITY;
-  ALTER TABLE kypost_mail.messages FORCE ROW LEVEL SECURITY;
+#### Layer 2 — Three-Role Separation & Capability-Bound `FORCE ROW LEVEL SECURITY`
 
-  CREATE POLICY tenant_mailbox_iso ON kypost_mail.messages
-      FOR ALL TO kypost
-      USING (
-          org_id     = NULLIF(current_setting('kypost.org_id', true), '')
-      AND mailbox_id = NULLIF(current_setting('kypost.mailbox_id', true), '')
-      )
-      WITH CHECK (
-          org_id     = NULLIF(current_setting('kypost.org_id', true), '')
-      AND mailbox_id = NULLIF(current_setting('kypost.mailbox_id', true), '')
-      );
-  ```
-  *(Analogous policy on `kypost_user_state.*` checking `kypost.org_id` and `kypost.scope_id`.)*
-- **Why pure conjunctive (NO `OR`, NO `kypost.mode = 'system'` GUC):**
-  1. **Security:** Even if an attacker achieved arbitrary SQL execution as `kypost`, they cannot escalate to a "system mode" by running `SET LOCAL kypost.mode = 'system'` — no such bypass exists. An unscoped session (`current_setting` unset or `''`) evaluates `col = NULL` → `UNKNOWN`, failing **closed** (0 rows visible on `SELECT`, `42501` error on `INSERT`/`UPDATE`/`DELETE`).
-  2. **Query-plan safety:** An `OR` branch in an RLS predicate defeats PostgreSQL partition pruning and forces full-index or sequential scans. A pure `org_id = ... AND mailbox_id = ...` predicate merges directly with B-tree index quals and triggers **1-of-16 hash partition pruning** on every query.
-- **Shared mailboxes:** Extra/shared mailboxes live under the **same `org_id`** as their org members (`kypost_tenancy.mailbox_members`). After authorization checks membership, `ScopedTx` binds `(org_id, extra_mailbox_id)` — identical pure-conjunctive policy, zero special cases.
-- **Narrow `SECURITY DEFINER` system functions (complete, audited catalog of 8):**
-  All legitimate cell-wide background operations use 8 minimal `SECURITY DEFINER` functions owned by `kypost_owner` (`SET search_path = pg_catalog, kypost_mail, kypost_user_state, kypost_tenancy; REVOKE ALL FROM PUBLIC; GRANT EXECUTE TO kypost;`). **None return message bodies, subjects, senders, headers, or user PII:**
+1. **Three non-superuser roles (least privilege):**
+   - **`kypost_owner`** (`NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`): owns schemas `kypost_mail`, `kypost_user_state`, `kypost_rls` and all tables, sequences, indexes, and triggers. Assumed only by `kypost_migrator` during migrations.
+   - **`kypost_sysfn`** (`NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS`): owns **only** the 2 capability verifiers (`kypost_rls.verified_*_cap`) and the 8 audited `SECURITY DEFINER` system functions below. Granted **explicit minimal table DML** (read-only on routing/usage/queue/scope-key tables; `INSERT` on `body_tombstones`; `UPDATE`/`DELETE` ONLY on purge target tables; **zero `CREATE`, `ALTER`, `DROP`, `TRUNCATE`**; zero `SELECT` on `messages.subject`/`message_bodies.raw`).
+   - **`kypost`** (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`): runtime application role. Granted `USAGE` (**never `CREATE`**) on `kypost_mail`, `kypost_user_state`, `kypost_rls`, and fixed app schemas; `SELECT, INSERT, UPDATE, DELETE` on tenant tables (gated by `FORCE ROW LEVEL SECURITY`); `USAGE` on `kypost_mail.mailbox_dirty_seq`; `EXECUTE` on the 2 capability verifiers and 8 `sys_*` functions; **zero privileges on `kypost_rls.scope_keys`**.
+   - **Schema lock-down (pinned in PR 1 migration):** `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` and `REVOKE ALL ON SCHEMA kypost_mail, kypost_user_state, kypost_rls, kypost_tenancy FROM PUBLIC;`. Every schema in any function body is owned by `kypost_owner` (or the existing fixed-schema owner) with `CREATE` denied to `kypost` and `PUBLIC`.
 
-  | # | Function | Caller | Returns / Effect (Zero PII) |
-  |---:|---|---|---|
-  | 1 | `kypost_mail.sys_org_usage_totals(p_org_ids TEXT[])` | `api/tenancy_storage.go` | `(org_id, total_records, total_payload_bytes)` aggregated over `status='active'` mailboxes. |
-  | 2 | `kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_limit INT)` | `app/native_outbound.go` | `(org_id, mailbox_id, has_due, has_active)` from partial index on `outbox_deliveries` + `outbox(sent_reserved=1)` + `outbox_feedback`. |
-  | 3 | `kypost_mail.sys_dirty_mailboxes(p_since_seq BIGINT, p_limit INT)` | `processor/quiet.go` | `(org_id, mailbox_id, dirty_seq)` for poller quiet-skip. |
-  | 4 | `kypost_mail.sys_due_body_tombstones(p_before BIGINT, p_limit INT)` | `mailbox/bodies.go` | `(org_id, mailbox_id, object)` expired past `BodyRetention` for S3 deletion. |
-  | 5 | `kypost_user_state.sys_due_snoozes(p_now BIGINT, p_limit INT)` | `state/snoozes.go` | `(org_id, scope_id)` having `woken_at = 0 AND wake_at <= p_now`. |
-  | 6 | `kypost_user_state.sys_lookup_routing_owner(p_kind TEXT, p_key TEXT)` | `api/device_auth.go`, push routes | `(org_id, scope_id)` for exact `device_id` or `subscriber_id` (caller then opens a normal `ScopedTx` for that owner). |
-  | 7 | `kypost_mail.sys_purge_mailbox(p_org_id TEXT, p_mailbox_id TEXT)` | `tenancy/purge.go` | **Checks inside SQL** that a live `kypost_tenancy.org_purges` (or `purged_mailboxes`) row exists for `(p_org_id, p_mailbox_id)` before tombstoning S3 objects into `body_tombstones` and deleting mailbox rows. Fails with `42501` without a recorded purge order. |
-  | 8 | `kypost_user_state.sys_purge_scope(p_org_id TEXT, p_scope_id TEXT)` | `tenancy/purge.go` | **Checks inside SQL** that a live `kypost_tenancy.org_purges` (or `purged_mailboxes`) row exists for `(p_org_id, p_scope_id)` before deleting user/mailbox state rows. Fails with `42501` without a recorded purge order. |
+2. **Why raw custom GUCs are NOT trusted — and how capability-bound RLS works:**
+   Custom GUCs (`SET LOCAL kypost.org_id = ...`) are freely settable by any session on a `kypost` connection; checking `current_setting('kypost.org_id')` directly only defends against accidental missing `WHERE` clauses, not forged `SET` statements. Instead:
+   - Private table `kypost_rls.scope_keys(key_id SMALLINT PRIMARY KEY, secret BYTEA NOT NULL, active BOOLEAN NOT NULL, expires_at BIGINT NOT NULL)` (owned by `kypost_owner`; `SELECT` granted **only** to `kypost_sysfn`; zero grants to `kypost` or `PUBLIC`) holds overlapping 256-bit HMAC signing keys shared only with the Go `ScopedTx` signer (from K8s Secret / `SecretDir`, supporting zero-downtime key rotation via `key_id`).
+   - Two tiny `STABLE SECURITY DEFINER` functions owned by `kypost_sysfn` with `SET search_path = pg_catalog` and **pure `pg_catalog.sha256()` RFC 2104 HMAC-SHA256** (zero external extension required) verify `(kind, org_id, entity_id, exp, kid, mac)` from the transaction's GUCs over an unambiguous **length-prefixed canonical input** (`'v1' || int4_be(len(kind)) || kind || int4_be(len(org_id)) || org_id || int4_be(len(entity_id)) || entity_id || int8_be(exp) || int2_be(kid)`), check `pg_catalog.transaction_timestamp()` so expiry is genuinely `STABLE` (`tx_unix <= exp <= tx_unix + 120`, avoiding mid-transaction expiry under `statement_timeout = 60s`), compare the 32-byte MAC via constant-time XOR-fold over `get_byte`, and **return the verified `(org_id, entity_id)` tuple — or `(NULL, NULL)` on any missing, forged, expired, or wrong-kind token**:
+     ```sql
+     -- Pure conjunctive RLS bound ONLY to verified capability outputs (never raw current_setting!):
+     ALTER TABLE kypost_mail.messages ENABLE ROW LEVEL SECURITY;
+     ALTER TABLE kypost_mail.messages FORCE ROW LEVEL SECURITY;
+
+     CREATE POLICY tenant_mailbox_iso ON kypost_mail.messages
+         FOR ALL TO kypost
+         USING (
+             org_id     = (SELECT v.org_id     FROM kypost_rls.verified_mailbox_cap() AS v)
+         AND mailbox_id = (SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v)
+         )
+         WITH CHECK (
+             org_id     = (SELECT v.org_id     FROM kypost_rls.verified_mailbox_cap() AS v)
+         AND mailbox_id = (SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v)
+         );
+     ```
+     *(Analogous policy on every table in `kypost_user_state` calling `kypost_rls.verified_scope_cap()`.)*
+   - **Why this defeats both direct GUC forgery AND mid-query `set_config` attacks:**
+     - If SQL running as `kypost` executes `SET LOCAL kypost.org_id = 'victim'; SET LOCAL kypost.mailbox_id = 'vmbx';`, `verified_mailbox_cap()` fails MAC verification and returns `(NULL, NULL)` → `org_id = NULL` evaluates `UNKNOWN` → **0 rows read, `42501` on write**.
+     - Even if SQL inside a valid Tenant A transaction tries a mid-query `set_config('kypost.org_id', 'victim', true)` race, `org_id`/`mailbox_id` are compared strictly against the `InitPlan` output `v` (which can **only** ever be Tenant A or `NULL`, never `'victim'`).
+     - Because `(SELECT v.org_id ...)` and `(SELECT v.mailbox_id ...)` are uncorrelated `STABLE` scalar `InitPlan`s, PostgreSQL evaluates the HMAC **once per query** (~1 µs) and passes the resulting scalar parameters into both B-tree `Index Cond` and PG18 **Run-Time Partition Pruning** (verified under `force_generic_plan` in Layer 4!).
+   - **Shared mailboxes:** Extra/shared mailboxes share the same `org_id`; after `kypost_tenancy.mailbox_members` authorizes access, `ScopedTx` mints a capability for `(org_id, extra_mailbox_id)`. Zero special-case policy branches.
+
+3. **Hardened catalog of 8 `SECURITY DEFINER` system functions:**
+   Every function below is owned by `kypost_sysfn` (`NOLOGIN NOSUPERUSER`), declares **`SET search_path = pg_catalog`** (zero user/temp schemas), **explicitly schema-qualifies every identifier and operator in its body**, executes `REVOKE ALL ON FUNCTION ... FROM PUBLIC; GRANT EXECUTE ON FUNCTION ... TO kypost;` in the creating migration transaction, and **returns zero message bodies, subjects, senders, headers, or PII**:
+
+   | # | Function | Caller | Minimal `kypost_sysfn` Grants & Behavior |
+   |---:|---|---|---|
+   | 1 | `kypost_mail.sys_org_usage_totals(p_org_ids TEXT[])` | `api/tenancy_storage.go` | `SELECT` on `mailboxes`; returns `(org_id, total_records, total_payload_bytes)` for `status='active'`. |
+   | 2 | `kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_limit INT)` | `app/native_outbound.go` | `SELECT` on `outbox_deliveries`, `outbox`, `outbox_feedback`; returns `(org_id, mailbox_id, has_due, has_active)`. |
+   | 3 | `kypost_mail.sys_dirty_mailboxes(p_since_seq BIGINT, p_limit INT)` | `processor/quiet.go` | `SELECT` on `mailbox_dirty`; returns `(org_id, mailbox_id, dirty_seq)`. |
+   | 4 | `kypost_mail.sys_due_body_tombstones(p_before BIGINT, p_limit INT)` | `mailbox/bodies.go` | `SELECT` on `body_tombstones`; returns `(org_id, mailbox_id, object)` expired past `BodyRetention`. |
+   | 5 | `kypost_user_state.sys_due_snoozes(p_now BIGINT, p_limit INT)` | `state/snoozes.go` | `SELECT` on `snoozes`; returns `(org_id, scope_id)` where `woken_at = 0 AND wake_at <= p_now`. |
+   | 6 | `kypost_user_state.sys_lookup_routing_owner(p_kind TEXT, p_key TEXT)` | `api/device_auth.go`, push routes | `SELECT` on `native_devices`, `scopes`; returns `(org_id, scope_id)` for exact `device_id` or `subscriber_id`. |
+   | 7 | `kypost_mail.sys_purge_mailbox(p_org_id TEXT, p_mailbox_id TEXT)` | `tenancy/purge.go` | Atomically checks `EXISTS (... FROM kypost_tenancy.org_purges p JOIN kypost_tenancy.org_purge_members m ... WHERE p.state = 'admission_blocked' AND m.id = p_mailbox_id FOR SHARE)` (`42501` if absent), transitions `mailboxes.status = 'purged'` (one-way), copies `bodies.object` → `body_tombstones(at = 0)`, deletes child & parent rows. |
+   | 8 | `kypost_user_state.sys_purge_scope(p_org_id TEXT, p_scope_id TEXT)` | `tenancy/purge.go` | Same atomic `org_purges` + `org_purge_members` `FOR SHARE` check (`42501` if absent), sets `scopes.status = 'purged'` (one-way), deletes child & parent rows. |
 
 #### Layer 3 — Typed Go `ScopedTx` / `ScopedReadTx` Wrapper
-- Every store operation enters through `dbbackend.ScopedTx(ctx, Scope{OrgID, EntityID}, fn)` (or `ScopedReadTx`).
-- On PostgreSQL, `ScopedTx` pipelines `BEGIN [READ ONLY]`, `SELECT set_config('kypost.org_id', $1, true), set_config('kypost.mailbox_id', $2, true)`, and the first query via `pgx.Batch` (**0 extra network RTT**). Because `is_local = true`, Postgres unconditionally clears the GUCs on `COMMIT` or `ROLLBACK` — eliminating pooled-connection bleed across requests.
-- Application SQL still includes explicit `WHERE org_id = $1 AND mailbox_id = $2` so SQLite (which has no RLS) enforces the exact same predicate and PG's planner sees constant-folded partition keys directly.
+- Every tenant store call enters via `dbbackend.ScopedTx(ctx, Scope{Kind, OrgID, EntityID}, fn)` (or `ScopedReadTx`).
+- On PostgreSQL, `ScopedTx` computes the short-lived HMAC capability (`exp = now + 60s`) in Go memory using the active key from `SecretDir` and pipelines `BEGIN [READ ONLY]`, one `SELECT pg_catalog.set_config(...)` call setting all 5 transaction-local GUCs (`is_local = true`), and the first query in one `pgx.Batch` (**0 extra RTTs**). Explicit `WHERE org_id = $1 AND mailbox_id = $2` remains on every query for SQLite parity.
 
-#### Layer 4 — Automated Negative Proof & Planner Verification
-- **Negative RLS proof suite (`TestSharedTableRLSRejectsCrossTenant`):** Runs against real PG18 as the `NOBYPASSRLS` `kypost` role with `pool_size = 1`:
-  1. Unscoped `SELECT` on every table in `kypost_mail` and `kypost_user_state` returns 0 rows; unscoped `INSERT`/`UPDATE`/`DELETE` fails with SQLSTATE `42501`.
-  2. Tenant A `SELECT` / `UPDATE` / `DELETE` / `JOIN` omitting `WHERE` clauses never sees or mutates Tenant B's rows; explicit `WHERE org_id = 'B'` returns 0 rows.
-  3. Pooled connection reuse (`pool_size = 1`) after committed, rolled-back, and errored Tenant A transactions cannot leak GUCs to Tenant B.
-  4. `UPDATE ... SET org_id = 'B'` fails with `42501` (`forbid_tenant_rebind`).
-  5. `sys_purge_mailbox` without a live `kypost_tenancy.org_purges` / `purged_mailboxes` row fails with `42501`.
-- **Planner assertion (`TestSharedTablePartitionPruningAndIndexUse`):** Runs `EXPLAIN (ANALYZE, FORMAT JSON)` as `kypost` under active RLS on `messages`, `message_bodies`, `changes`, `decisions`, and `processed`, asserting exactly **1 partition scanned** (not 16) and **Index Scan** (zero `Seq Scan`).
-- **CI AST lint:** Static check failing the build if any Go package references `kypost_mail.` or `kypost_user_state.` outside the `ScopedTx` store packages.
+#### Layer 4 — Automated Negative Proof & Prepared-Plan Pruning Verification
+- **`TestSharedTableRLSRejectsCrossTenantAndGUCForgery`** (runs against real PG18 as `kypost` `NOBYPASSRLS` with `pool_size = 1`):
+  1. **Direct GUC forgery test (mandatory):** `kypost` executes `SET LOCAL kypost.org_id = '<tenantB>'; SET LOCAL kypost.mailbox_id = '<mbxB>'; SELECT * FROM kypost_mail.messages;` (and every other tenant table) → **0 rows returned**; `INSERT`/`UPDATE`/`DELETE` → SQLSTATE `42501`.
+  2. **Forged / expired / wrong-kind capability test:** forged MAC, `exp < now`, or a valid `scope` capability presented to `kypost_mail.*` → **0 rows** / `42501`.
+  3. **Mid-query `set_config` race test:** inside a valid Tenant A `ScopedTx`, executing `SELECT * FROM kypost_mail.messages WHERE pg_catalog.set_config('kypost.org_id', '<tenantB>', true) IS NOT NULL` never returns a Tenant B row.
+  4. **Key confidentiality test:** `SELECT * FROM kypost_rls.scope_keys` as `kypost` fails with `42501 permission denied`.
+  5. **Missing-predicate, pool-reuse (`pool_size=1`), immutability (`UPDATE SET org_id`), and unauthorized `sys_purge_*` tests:** all fail closed (`0` rows / `42501`).
+- **`TestSharedTablePreparedPlanPruningAndIndexUse`** (runs via real `pgxpool` with prepared statements enabled as `kypost` `NOBYPASSRLS`):
+  - Runs `EXPLAIN (ANALYZE, FORMAT JSON)` on every hot query across `messages`, `message_bodies`, `changes`, `decisions`, `processed` — testing **both** with explicit `WHERE org_id = $1 AND mailbox_id = $2` and relying solely on the capability RLS predicate — plus all 8 `SECURITY DEFINER` functions, under **(a) `force_custom_plan`**, **(b) `force_generic_plan`**, and **(c) default `auto` after ≥ 10 repeated prepared executions**.
+  - Asserts `Subplans Removed == 15` (1 of 16 hash partitions scanned), active-week pruning on `decisions`, and Index Scan (zero `Seq Scan`).
+- **CI AST lint:** Fails CI if any Go package references `kypost_mail.` or `kypost_user_state.` outside the `ScopedTx` store packages.
 
-### 4.2 E2EE / Sealed Fields, Privacy, Erasure, and Audit
+### 4.2 Erasure State Machine, Evidence, and Post-Restore Reconciliation
 
-- **E2EE & sealed data unchanged:** `kypost_volumes.documents` (org-key AEAD), `outbox.ciphertext`, `scheduled_sends.sealed`/`summary`, `native_devices` enrollment keys, and PGP-encrypted bodies (`message_bodies.raw` / S3 objects) remain cryptographically untouched.
-- **Zero-plaintext threading tokens (`thread_own`, `thread_refs`):** Derived via `HMAC-SHA256(HKDF(org_data_key, "kypost-thread-id-v1"), canonical_rfc5322_msg_id)[:16]` (in self-hosted single-tenant mode without `volumes.doc_keys`, derived from the local install secret, or left `NULL` with automatic header-parse fallback). Keyless WAL/DB inspection reveals only opaque 16-byte pseudorandom tokens, satisfying KyPost's keyless WAL-scan privacy test (`TestWALScanNoPlaintext`). Re-keying an org simply re-computes tokens for that org's messages; missing tokens (`NULL`) fall back to header parse during lazy backfill.
-- **Hosted logging & IP privacy (`KROTRI_LOGGING_PRIVACY_PLAN.md`):** No raw IP addresses or PII are added to any table or log. `kypost_user_state.decisions` and `processed` maintain their documented 30-day rolling retention window (now enforced cleanly by weekly `DROP TABLE` and chunked `ctid` deletes; unparseable `at_unix = 0` legacy decision rows route to `decisions_default` so they retain legacy non-expiry behavior). `native_devices.user_agent` remains scrubbed/empty in hosted mode.
-- **Erasure ("Delete everything") & 13-month address tombstones:** `tenancy/purge.go` replaces `DROP SCHEMA kypost_f_* CASCADE` with `sys_purge_mailbox` / `sys_purge_scope`:
-  1. Verifies an authoritative `kypost_tenancy.org_purges` (or `purged_mailboxes`) row inside SQL, marks `mailboxes.status = 'purged'` / `scopes.status = 'purged'` as an immediate admission barrier, and records `kypost_tenancy.purged_mailboxes` + `kypost_tenancy.address_tombstones` (retained ≥ 13 months from tombstoning).
-  2. Moves every `bodies.object` for that mailbox into `kypost_mail.body_tombstones` with `at = 0` (immediate S3 sweep eligibility). Because `body_tombstones` and `body_orphans` intentionally carry **no FK to `mailboxes`**, they survive parent deletion until `SweepBodies` confirms S3 deletion and deletes each tombstone via `ScopedTx(org_id, mailbox_id)`.
-  3. Explicitly deletes all child rows (`bodies`, `outbox*`, `message_bodies`, `messages`, `changes`, `folders`, `labels`, `mailbox_dirty`, `kypost_user_state.*`) and then deletes the `mailboxes` and `scopes` parent rows in the same transaction — leaving zero user PII in `kypost_mail`/`kypost_user_state` while `kypost_tenancy.purged_mailboxes` + `org_purges` block admission and survive backup restore.
-- **Audit fail-closed:** `kypost_state.backup_audit`, `kypost_ingress.org_block_audit`, and `kypost_ingress.forward_audit` remain in their fixed root schemas with unchanged fail-closed behavior.
+Building on KyPost's existing `tenancy_purge.go` and `tenancy_restore.go`, every org or member erasure follows an **atomic, monotonic, one-way 4-state lifecycle** in `kypost_tenancy.org_purges` (enforced by a `BEFORE UPDATE OR DELETE` trigger `forbid_purge_regression()` disallowing row deletion or backward state transitions):
 
-### 4.3 Backups, Restore, Org Moves Between Cells, and Self-Hosted Mode
+| State | Atomic Actions | Durable Evidence Required Before Advancing |
+|---|---|---|
+| **1. `admission_blocked`** | `StartPurge` locks `orgs` row, writes `org_purges(state='admission_blocked', started_at)` + `org_purge_members` snapshot, and **writes the signed erasure intent to the independent S3 erasure ledger before any row deletes**. Revokes sessions, deletes agent tokens & scheduled sends, cancels active imports, transitions `mailboxes.status` & `scopes.status` → `'purged'` (irreversible), purges ingress routes/bindings/blocks. | `org_purges.started_at`, `state = 'admission_blocked'`, independent S3 erasure-ledger intent written, `mailboxes`/`scopes` status `'purged'`, 0 active sessions & routes verified. |
+| **2. `db_rows_removed`** | `sys_purge_mailbox` & `sys_purge_scope` copy all `bodies.object` keys to `body_tombstones(at = 0)` and delete all `kypost_mail.*` + `kypost_user_state.*` rows; `volumes.PurgeDocuments` + `volumes.PurgeKey` destroy sealed documents and the org data key (cryptographic shredding); `purgeLedger` writes 13-month `kypost_tenancy.address_tombstones` + `purged_mailboxes`; `purgeLeft` verifies 0 rows across every store. | `org_purges.db_removed_at`, `state = 'db_rows_removed'`, `purged_mailboxes` + `address_tombstones` rows committed, `backup_audit` row (`outcome = 'db_verified'`, counts = 0). |
+| **3. `s3_objects_deleted`** | Deletes all current objects under `<cell>/<org>/` (or member `<cell>/<org>/<mailbox>/`) via `objects.RemoveAll`, sweeps matching `body_tombstones`/`body_orphans` rows, and confirms **0 remaining live objects** via `ListObjectsV2` prefix verification. Records `storage_erasure_due_at = s3_deleted_at + max(s3_version_lifecycle_days, pgbackrest_retention_days)` (35 days hosted default) and appends a signed completion record to the independent erasure ledger. | `org_purges.s3_deleted_at`, `state = 's3_objects_deleted'`, `storage_erasure_due_at`, `backup_audit` row (`outcome = 's3_verified'`, `remaining_objects = 0`), independent erasure-ledger completion receipt written. |
+| **4. `backups_expired`** *(terminal)* | Reached once `now >= storage_erasure_due_at` AND verified that the oldest retained `pgBackRest` snapshot and S3 noncurrent-version lifecycle cutoff postdate `s3_deleted_at`. | `org_purges.backups_expired_at`, `state = 'backups_expired'`, `backup_audit` row (`outcome = 'backups_expired'`). |
 
-- **Hosted backups (`pgBackRest`):** Reducing `PGDATA/base/<dboid>/` from 309k–30.9M files to ~950 files slashes `pgBackRest` manifest size, checkpoint `fsync` jitter, and backup/restore wall time by an order of magnitude while keeping continuous WAL PITR identical.
-- **Self-hosted backups (`kycap/3` + `restic`):** `backend/internal/backup/postgres.go` (`ImportDatabases` / export) adapts to read/write `kypost_mail` and `kypost_user_state` sliced by `(org_id, mailbox_id)` / `(org_id, scope_id)`. Existing `kycap/3` capsules (holding per-user SQLite `mailbox.db`/`state.db` files) remain 100% restorable into a `shared_v2` PostgreSQL database via the same mapping layer as the migration tool.
-- **Org moves between cells (`ky-launch#23`):** Shared tables make cross-cell org moves dramatically simpler and safer than moving `2N` hashed schemas:
-  1. Set `kypost_tenancy.orgs.state = 'moving'` (returns `503 Retry-After` for writes to that org; MX defers `451`).
-  2. Stream `COPY (SELECT ... FROM <table> WHERE org_id = $1) TO STDOUT (FORMAT binary)` across `kypost_mail`, `kypost_user_state`, `kypost_volumes`, `kypost_tenancy`, `kypost_native_authority`, `kypost_ingress`, and `kypost_state` into the destination cell.
-  3. Copy S3 objects under `<src_cell>/<org>/` → `<dst_cell>/<org>/` and rewrite `bodies.object` prefix inside the destination import transaction.
-  4. Verify exact per-table row counts + SHA-256 content digests; atomically flip cell routing in KyIdentity/ingress; purge source org rows after soak.
-- **Self-hosted single-tenant mode:** Public images keep multi-tenant mode disabled. **Recommended path:** use the **same logical schema** (`org_id = 'local'`, `mailbox_id = <user/mailbox id>`) in both single-tenant SQLite and PostgreSQL (one SQL query set, zero dual-adapter drift, seamless SQLite → Postgres `migrate-to-postgres`). Existing self-hosted SQLite installs stay single-file per user or run a one-time local schema upgrade on startup (flagged in Owner Question #1).
+**Surviving Backup Restore (Independent Erasure Ledger + Mandatory Restore Reconciliation):**
+Restoring a `pgBackRest` snapshot taken before an erasure would otherwise resurrect deleted DB rows and dangling S3 pointers. KyPost prevents resurrection through two independent mechanisms enforced during its mandatory restore hold (`tenancy.FenceRestored` + `restore_reads`):
+1. **Independent deletion ledger outside the DB backup boundary:**
+   - Whole-org and member erasures are authoritatively retained in **KyIdentity** (`GET /api/suite/orgs` `deleted` and `GET /api/suite/erased`, separate DB/cluster).
+   - In addition, KyPost writes append-only signed JSON erasure records (covering whole-org/member purges **and** user-initiated immediate message expunges with S3 object keys) to a separate S3 prefix/bucket excluded from DB rollback (`<erasure-ledger-bucket>/<cell>/ledger/<YYYY-MM>/<id>.json`, retention ≥ 13 months, object-lock/append-only).
+2. **Mandatory restore reconciliation before hold release (`tenancy_restore.go`):**
+   - After any DB restore, KyPost boots with client traffic held (`503`) until reconciliation completes:
+     1. Reads KyIdentity `/api/suite/orgs` + `/api/suite/erased` from revision 0 **and** reads all cell erasure-ledger records timestamped after the restored DB's recovery LSN/timestamp.
+     2. Re-runs States `1 → 3` for every post-snapshot org/member erasure (re-blocking admission, re-deleting resurrected DB rows in `kypost_mail`/`kypost_user_state`/`volumes`, re-running `objects.RemoveAll` + `ListObjectsV2` check, and re-creating `address_tombstones` + `purged_mailboxes`).
+     3. Re-applies post-snapshot immediate message expunges from the ledger and reconciles `kypost_mail.bodies` against S3 (any restored `bodies` row whose S3 object was already permanently deleted post-snapshot is transitioned to `body_state = 0` tombstone instead of serving broken reads).
+     4. Records `restore_reads` and permits staff hold release **only** after all replayed purges reach `s3_objects_deleted` with zero residual rows/objects.
+   - **Mandatory test (`TestRestoreReappliesPostSnapshotErasuresAndS3Deletes`):** Snapshots PG + S3, completes an org erasure + a single-message immediate expunge, restores the pre-erasure PG snapshot, runs restore reconciliation, and asserts 0 resurrected DB rows, 0 live S3 objects, intact 13-month address tombstones, and blocked hold release if reconciliation is incomplete.
+
+### 4.3 E2EE / Sealed Data, Privacy, and Threading Tokens
+
+- **E2EE & sealed fields unchanged:** `kypost_volumes.documents` (org-key AEAD), `outbox.ciphertext`, `scheduled_sends.sealed`/`summary`, `native_devices` enrollment keys, and PGP-encrypted bodies remain unchanged.
+- **Hosted IP privacy (`KROTRI_LOGGING_PRIVACY_PLAN.md`):** Zero raw IPs or PII added to any table or log; 30-day rolling retention on `decisions` (weekly `DROP TABLE` + `decisions_default` `inserted_at` sweep) and `processed` (chunked `ctid` deletes); `native_devices.user_agent` remains scrubbed in hosted mode; `backup_audit`, `org_block_audit`, and `forward_audit` stay fail-closed.
+- **Versioned org-keyed HMAC threading tokens (`thread_key_ver`, `thread_own`, `thread_refs`):**
+  - **Derivation:** `HMAC-SHA256(HKDF-SHA256(org_data_key_vN, salt=org_id, info="kypost-thread-id-v1|" || ver), canonical_msg_id)[:16]` (in self-hosted mode without `volumes.doc_keys`, derived from the local install secret or left `thread_key_ver = 0` with header-parse fallback).
+  - **Threat model & within-org equality leakage:**
+    - *Cross-org / keyless WAL or DB dump:* Tokens are opaque 16-byte pseudorandom tags keyed per org; two different orgs receiving the exact same `Message-ID` produce unlinkable tags (`TestWALScanNoPlaintext`).
+    - *Within-org equality leakage (accepted trade-off):* Two messages in the **same org** sharing a `Message-ID` / `In-Reply-To` / `References` produce identical tags. A raw DB reader without the org key can therefore infer which rows within one org belong to the same thread graph, though not plaintext `Message-ID`s or domains. This is accepted because PG already stores unencrypted envelope metadata (`at_utc`, `folder`, `sender`, `subject`) per message, and outer `Message-ID` headers traverse SMTP MTAs in plaintext.
+  - **Key versioning, rotation, deletion, and resumable backfill:**
+    - `mailboxes.active_thread_key_ver` tracks the current org key version; each message records `thread_key_ver`. On key rotation, `active_thread_key_ver` increments; `/api/inbox/conversations` falls back transparently to header parsing for any listed message whose `thread_key_ver <> active_thread_key_ver` while a resumable keyset worker (`WHERE org_id=$1 AND mailbox_id=$2 AND thread_key_ver < $ver AND id > $cursor ORDER BY id LIMIT 200`, using `messages_thread_backfill` index) recomputes tokens in bounded batches without waking `mailbox_dirty`. Org erasure destroys `org_data_key` (`volumes.PurgeKey`) and deletes all `messages` rows.
+  - **Safe canonicalisation of malformed / huge headers:**
+    - Read at most **64 KiB** of header bytes (stop at `\r\n\r\n`/`\n\n`); parse angle-bracketed `<id>` tokens using a **linear-time, non-backtracking scanner** (no catastrophic regex); drop any single token **> 512 bytes**; cap extracted `thread_refs` at **64 unique tokens per message**; strip RFC 5322 comments/CFWS, lowercase ASCII domain part, deduplicate preserving order; silently skip malformed tokens without failing append or listing.
+
+### 4.4 Backups, Org Moves Between Cells, and Self-Hosted Mode
+
+- **Hosted `pgBackRest`:** Reducing `PGDATA/base/<dboid>/` from 309k–30.9M files to ~955 files cuts manifest size and checkpoint `fsync` jitter dramatically while keeping continuous WAL PITR identical.
+- **Self-hosted `kycap/3` + `restic`:** `backend/internal/backup/postgres.go` streams `(org_id, mailbox_id)` / `(org_id, scope_id)` slices into/out of `kypost_mail` and `kypost_user_state`, preserving restore compatibility with existing `kycap/3` capsules.
+- **Org moves between cells (`ky-launch#23`):** Freeze org (`orgs.state = 'moving'`, `503` writes, `451` MX) → `COPY (... WHERE org_id = $1) TO STDOUT (FORMAT binary)` across shared tables → copy S3 `<src_cell>/<org>/` → `<dst_cell>/<org>/` and rewrite `bodies.object` prefix → chunked SHA-256 verification → flip routing → purge source after soak.
+- **Self-hosted single-tenant mode:** Public images keep multi-tenant mode disabled. **New installs** bootstrap directly on the `shared_v2` logical schema (`org_id = 'local'`); **existing self-hosted SQLite installs** use an explicit, backup-protected one-time upgrade path (verified snapshot before conversion, never silent mutation — Owner Q1).
 
 ---
 
 ## 5. Pre-Launch Migration Plan
 
-### 5.1 Strategy: Short Maintenance Window (Not Dual-Write)
+### 5.1 Rollback & Recovery-Point Boundary (Explicit & Honest)
 
-Pre-launch, there are zero paying customers on hosted Krotri; only UAT (`heuc1-uat`, 1,001 `lt21u` orgs) and staging have data, and fresh production cells will bootstrap directly on `shared_v2` with **0 minutes of migration**. An online dual-write/shadow-read migration would add months of complex code and bug surface for no user benefit. A **short maintenance window** running a single idempotent, resumable, checksum-verified CLI command (`kypost-server migrate-shared-tables`) is faster, simpler, and provably lossless.
+Pre-launch, there are zero paying customers (only UAT's 1,001 `lt21u` orgs and staging; fresh production cells bootstrap natively on `shared_v2` with **0 minutes of migration**). We therefore use a short maintenance window with an explicit **Bounded Pre-Traffic Acceptance Window** before the point of no return:
+
+- **Phase A — Migration + Bounded Pre-Traffic Acceptance Window (External traffic HELD — RPO = 0, rollback < 10 s):**
+  - Client HTTP ingress returns `503 Retry-After` and Maddy MX defers `451` throughout copy, verification, **and** live acceptance testing.
+  - Because zero external writes occur during Phase A and legacy `kypost_f_*` schemas are never mutated, aborting at any point in Phase A rolls back with **zero data loss (RPO = 0)** in **< 10 seconds** (restore `USAGE` on `kypost_f_*`, delete `storage_layout` key, `DROP SCHEMA kypost_mail, kypost_user_state, kypost_rls, kypost_migration CASCADE`, redeploy legacy image).
+- **Phase B — Post-Cutover (External traffic OPEN — explicit RPO disclosure):**
+  - Once external traffic opens, **rollback = `pgBackRest` restore to the pre-window backup**, which explicitly has **RPO = pre-window backup timestamp** (any live client writes committed after Phase B opened would be lost; deferred inbound MX mail retries automatically).
+  - **Policy:** Legacy `kypost_f_*` schemas remain untouched and revoked from `kypost` until an explicit post-soak operator decision runs `--drop-legacy --confirm`. If a migration of this class were ever required *post-launch* on paying customers, a tested reverse-CDC change-capture stream back to legacy schemas (or forward-only remediation) would be mandatory — which is why this redesign is gated **pre-launch**.
 
 ### 5.2 Execution Steps (`kypost-server migrate-shared-tables`)
 
 1. **Live Pre-Flight (`--check`, read-only, before window):**
-   - Verifies PostgreSQL ≥ 18, `kypost_owner` / `kypost` role separation (`kypost` is `NOSUPERUSER NOBYPASSRLS`), and free PG disk headroom ≥ 2.5× current `kypost_f_*` total relation size.
-   - Maps every settled `kypost_catalog.stores` entry (`kind IN ('mailbox', 'state')`, excluding root `state/state.db`) to its authoritative `(org_id, mailbox_id|scope_id)` via `kypost_tenancy.user_orgs` + `kypost_native_authority.mailboxes`. Fails closed on any unmapped or orphaned schema.
-   - **31-table emptiness guard:** Queries all 31 root-only tables across every per-user `state.db` schema and **aborts loudly** if any row exists in any of them (guarantees zero silent data loss).
-2. **Pre-Window Backup:** Take and verify a full `pgBackRest` backup (and verify WAL archiving is healthy).
-3. **Enter Maintenance Window:**
-   - Scale `kypost` API, daemon, and receiving pods to `0` (Maddy MX holds inbound mail cleanly with `451` temporary deferral — zero mail loss).
-   - Confirm zero active `kypost` write sessions in `pg_stat_activity`.
-4. **Create Target Schemas (`kypost_owner`):**
-   - Apply `kypost_mail`, `kypost_user_state`, RLS policies, 8 `SECURITY DEFINER` functions, and `kypost_migration.progress` checkpoint table:
+   - Verifies PG ≥ 18, `kypost_owner`/`kypost_sysfn`/`kypost` role separation (`kypost` `NOBYPASSRLS`), `kypost_rls.scope_keys` loaded, and PG disk headroom ≥ 2.5× current `kypost_f_*` size.
+   - Maps every settled `kypost_catalog.stores` entry (`kind IN ('mailbox','state')`, excluding root `state/state.db`) to `(org_id, entity_id)` via `kypost_tenancy.user_orgs` + `kypost_native_authority.mailboxes`; aborts on any orphan.
+   - **31-table emptiness guard:** Verifies all 31 root-only tables across every per-user `state.db` have `0` rows (aborts loudly otherwise).
+2. **Pre-Window Backup:** Take and verify a full `pgBackRest` backup + confirm WAL archiving.
+3. **Enter Maintenance Window (External Traffic Held):** Scale `kypost` API/daemon/receiving pods to `0`; confirm zero active `kypost` write sessions; hold ingress (`503`) and Maddy MX (`451`).
+4. **Provision Target Schemas & Checkpoint Tables (`kypost_owner`):**
+   - Apply `kypost_mail`, `kypost_user_state`, `kypost_rls`, `FORCE RLS`, 8 hardened `SECURITY DEFINER` functions, and persisted chunk-level checkpoint tables:
      ```sql
      CREATE TABLE kypost_migration.progress (
-         store_path   TEXT PRIMARY KEY,
+         store_path    TEXT PRIMARY KEY,
          legacy_schema TEXT NOT NULL UNIQUE,
-         kind         TEXT NOT NULL CHECK (kind IN ('mailbox', 'state')),
-         org_id       TEXT NOT NULL,
-         entity_id    TEXT NOT NULL,
-         state        TEXT NOT NULL CHECK (state IN ('pending', 'copied', 'verified')),
-         row_counts   JSONB NOT NULL DEFAULT '{}',
-         content_sha256 TEXT NOT NULL DEFAULT '',
-         updated_at   BIGINT NOT NULL
+         kind          TEXT NOT NULL CHECK (kind IN ('mailbox', 'state')),
+         org_id        TEXT NOT NULL,
+         entity_id     TEXT NOT NULL,
+         state         TEXT NOT NULL CHECK (state IN ('pending', 'copying', 'verified')),
+         updated_at    BIGINT NOT NULL
+     );
+
+     CREATE TABLE kypost_migration.table_checkpoints (
+         store_path      TEXT   NOT NULL REFERENCES kypost_migration.progress (store_path),
+         table_name      TEXT   NOT NULL,
+         last_pk_json    JSONB,
+         chunks_done     INT    NOT NULL DEFAULT 0,
+         rows_verified   BIGINT NOT NULL DEFAULT 0,
+         src_sha256      TEXT   NOT NULL DEFAULT '',
+         dst_sha256      TEXT   NOT NULL DEFAULT '',
+         state           TEXT   NOT NULL CHECK (state IN ('pending', 'copied', 'verified')),
+         updated_at      BIGINT NOT NULL,
+         PRIMARY KEY (store_path, table_name)
      );
      ```
-5. **Resumable Parallel Server-Side Copy (`--workers=4` on CX33, `--workers=8` on CCX33):**
-   - Seed `kypost_migration.progress` with all mapped legacy schemas (`ON CONFLICT DO NOTHING` so `--resume` skips already-`verified` schemas).
-   - Each worker claims one `pending` schema and copies all tables in **one transaction** using server-side `INSERT INTO kypost_mail.<table> SELECT ... FROM <legacy>.<table> ON CONFLICT DO NOTHING` — **zero row payloads cross the network to Go**:
-     - For `mailbox`: populates `mailboxes` (computing `next_message_id = COALESCE(MAX(id), 0) + 1`, `next_change_rev = COALESCE(MAX(revision), 0) + 1`, preserving exact `stamp`, `usage`, `identity`, `namespace`, `reference_generation`), splits `messages` (`body_state` = `1` if `raw` non-empty, `2` if `bodies` row exists, else `0`; `size_bytes` = `COALESCE(length(raw), bodies.size, 0)`; `is_pgp` detected from inline headers/content-type) + `message_bodies` (inline `raw` only), and copies all remaining 17 tables (`folders`, `labels`, `changes`, `incoming_replacements`, `shared_reads`, `imported`, `import_verdicts`, `receipts`, `outbox*`, `bodies*`, `message_junk_*`) verbatim.
-     - For `state`: populates `scopes` (extracting typed `meta` columns, `next_decision_id = COALESCE(MAX(id), 0) + 1`, `next_correction_rowid = COALESCE(MAX(rowid), 0) + 1`), copies remaining `meta` keys to `scope_meta`, and copies all 11 active tables verbatim (`decisions` routes automatically into the matching weekly partition; `at_unix` coalesced to `0` if `NULL`).
-   - **Threading token backfill:** Inline messages (`body_state = 1`) can have `thread_own`/`thread_refs` populated either in a fast post-copy worker pass (inside the window for UAT, < 15 s) or asynchronously online after cutover (messages with `thread_own IS NULL` fall back transparently to header parsing until backfilled, so large migrations never stall the maintenance window on S3 reads!).
-6. **Per-User / Per-Mailbox Verification (`--verify-only` also runnable independently):**
-   - For every migrated schema, runs a verification query comparing **exact per-table row counts** AND an **order-independent SHA-256 content digest** (`encode(sha256(string_agg(row_hash, '' ORDER BY pk)), 'hex')` over every primary key and canonical column digest — including `sha256(raw)` for `message_bodies` and `sha256` for `bodies`) between `<legacy>.*` and `kypost_mail`/`kypost_user_state WHERE org_id = $1 AND entity_id = $2`.
-   - Verifies `mailboxes.records` and `mailboxes.payload_bytes` match legacy `usage` exactly.
-   - Marks `kypost_migration.progress.state = 'verified'`. Any single mismatch aborts cutover with a full diff report.
-7. **Cutover Fence & Deploy:**
+5. **Resumable Parallel Chunked Copy & Compare-on-Resume (`--workers=4..8`, chunk size = 1,000 rows):**
+   - Workers copy each `(legacy_schema, table_name)` in deterministic topological FK order (parents before children; reverse FK order when pruning) in bounded keyset-paginated chunks of **1,000 rows** ordered by primary key (constant worker RAM even on 500k-message whale mailboxes).
+   - **No blind `ON CONFLICT DO NOTHING` on resume:** Every chunk executes a **compare-and-repair upsert** (`INSERT INTO target ... ON CONFLICT (pk) DO UPDATE SET <non-pk cols> = EXCLUDED.<cols> WHERE target.* IS DISTINCT FROM EXCLUDED.*`), and on `--resume` any table in `state <> 'verified'` also prunes any extra target rows in that `(org_id, entity_id)` key range not present in legacy (reverse FK order) before re-verifying from chunk 0.
+   - Maps `mailboxes` (`next_message_id`, `next_change_rev`, `usage`, `stamp`), splits `messages` (`body_state`, `size_bytes`, `is_pgp`, `thread_key_ver = 0` for async post-cutover backfill or fast inline pass) + `message_bodies`, and maps `scopes` + `scope_meta` + 11 active `kypost_user_state` tables (`at_unix` `NULL` → `0` into `decisions_default`).
+6. **Bounded Chunked Canonical SHA-256 Verification (`--verify-only` also standalone):**
+   - **No unbounded `string_agg`:** For every `(legacy_schema, table_name)`, streams bounded **1,000-row** keyset-ordered chunks from both source and target and computes an **unambiguous, typed, length-prefixed canonical row hash** (`0x00` for `NULL`, `0x01 || int4_be(len) || typed_bytes` per column in fixed ordinal order, with `bytea` bodies pre-hashed via `pg_catalog.sha256(raw)` so large inline payloads stay bounded).
+   - Chains each chunk into a persisted rolling digest (`rolling_sha256 = sha256(prev || int4_be(chunk_rows) || chunk_sha256)`) stored in `table_checkpoints` (`src_sha256`, `dst_sha256`, `rows_verified`). Also verifies `mailboxes.records` and `mailboxes.payload_bytes` match legacy `usage` exactly.
+   - Marks `table_checkpoints.state = 'verified'` (and `progress.state = 'verified'` once all tables match). **Any single count or chunk-hash mismatch aborts cutover with the exact `(store_path, table_name, chunk_index, src_hash, dst_hash)`.**
+7. **Cutover Fence & Bounded Pre-Traffic Acceptance Window (RPO = 0 Gate):**
    - Verify `SELECT count(*) FROM kypost_migration.progress WHERE state <> 'verified'` is `0`.
-   - Record `storage_layout = 'shared_v2'` in `kypost_state.meta` (fail-closed startup guard: `shared_v2` binaries refuse to boot on an unmigrated DB, and legacy binaries refuse to boot once `shared_v2` is recorded).
-   - Revoke `USAGE` on legacy `kypost_f_*` schemas from runtime role `kypost` (so no code path can accidentally touch them during soak, while preserving them intact for instant rollback).
-   - Deploy `shared_v2` KyPost image + revert `ky-kubernetes` PgBouncer `server_lifetime=1` → `3600`, and scale pods back up.
-8. **Rollback Paths:**
-   - **Pre-cutover / zero-write rollback (< 10 seconds):** Keep pods scaled to `0` (or scale back to `0` before enabling traffic), restore `USAGE` on `kypost_f_*`, delete `storage_layout` from `kypost_state.meta`, `DROP SCHEMA kypost_mail, kypost_user_state, kypost_migration CASCADE`, and redeploy the previous image. Legacy `kypost_f_*` schemas were **never written to or dropped**.
-   - **Post-cutover rollback (after live writes):** Restore the pre-window `pgBackRest` snapshot (acceptable for UAT/staging; production launches cleanly on `shared_v2` with zero legacy schemas).
-9. **Post-Soak Legacy Schema Drop (`--drop-legacy --confirm`):**
-   - After a 24–72 h soak and green UAT Run 22u, run `kypost-server migrate-shared-tables --drop-legacy --confirm`, which drops legacy `kypost_f_*` schemas in **throttled batches of 20 schemas with 500 ms pauses**, deletes their obsolete rows from `kypost_catalog.stores`, drops `kypost_migration`, and runs `VACUUM ANALYZE pg_catalog.pg_class, pg_catalog.pg_attribute, pg_catalog.pg_index, pg_catalog.pg_depend`.
+   - Record `storage_layout = 'shared_v2'` in `kypost_state.meta` (fail-closed binary startup guard) and `REVOKE USAGE` on legacy `kypost_f_*` schemas from `kypost`.
+   - Deploy `shared_v2` pods + revert PgBouncer `server_lifetime=1` → `3600` while **external client ingress (`503`) and MX (`451`) stay held**.
+   - Execute the **bounded pre-traffic acceptance checklist** (target ≤ 5 min):
+     1. Live RLS forgery probe as `kypost` (`SET LOCAL` another tenant's IDs → 0 rows).
+     2. Read-only smoke across sampled migrated orgs (`/api/auth/me`, admission, `List`, `conversations`, `ListLabels`, `ReadUsageMany`, `Changes`).
+     3. End-to-end write/send/receive/flag/purge test on an isolated **synthetic canary org** (zero mutations to migrated orgs).
+     4. Live `EXPLAIN` partition-pruning check + PG backend `RssAnon` check.
+   - **Go / No-Go:** Pass → open ingress & MX (entering Phase B). Fail → execute < 10 s **RPO = 0 rollback**!
+8. **Post-Soak Legacy Cleanup (`--drop-legacy --confirm`):**
+   - Only after 24–72 h soak, green Run 22u, and explicit operator sign-off: drop legacy `kypost_f_*` schemas in throttled 20-schema batches (500 ms pause), delete their rows from `kypost_catalog.stores`, drop `kypost_migration`, and run `VACUUM ANALYZE pg_catalog.pg_class, pg_catalog.pg_attribute, pg_catalog.pg_index, pg_catalog.pg_depend`.
 
-### 5.3 UAT Rehearsal (1,001 `lt21u` Orgs) and Timing Estimates
+### 5.3 Representative Data-Volume Benchmark & Timing Targets
 
-| Environment / Dataset | Legacy Schemas | Data Size | `--check` (live) | Maintenance Window (Copy + Verify + Cutover) | Throttled Legacy Drop (online, post-soak) |
+> **Important:** UAT's 1,001 `lt21u` orgs hold only ~1–2 GiB of light synthetic mail; exercising org count alone is **not** sufficient proof of production-density migration speed or memory safety. Before PR 5 merges, **Benchmark B5** (Section 7.2) MUST measure migration throughput on a representative **1,000-mailbox / 2M-message / ~15 GiB staging corpus** (including 20k+ message whale mailboxes) on CCX33, validating chunk memory, WAL rate, forced-crash `--resume` compare/repair, and wall time.
+
+| Environment / Dataset | Legacy Schemas | Data Volume | `--check` (Target) | Maintenance Window incl. Acceptance (Target) | Throttled Legacy Drop (Target) |
 |---|---:|---:|---:|---:|---:|
-| **UAT (`heuc1-uat`, 1,001 `lt21u` orgs)** | ~2,000 | ~1–2 GiB | ~15 s | **~1–2 minutes** (4 workers) | ~50 s (100 batches × 500 ms) |
-| **Hypothetical 10k Mailboxes (CCX33)** | 20,000 | ~100 GiB | ~2 min | **~15–20 minutes** (8 workers, async `thread_*` S3 backfill) | ~8 min (1,000 batches × 500 ms) |
-| **Fresh Production Cell Launch** | 0 | 0 | N/A | **0 minutes** (bootstraps natively into `shared_v2`) | N/A |
-
-**UAT Run 22u acceptance gate (rehearsing migration + load):**
-1. Run `migrate-shared-tables --check`, execute the maintenance window on `heuc1-uat` against all 1,001 existing `lt21u` orgs (verifying 100% row counts & SHA-256 digests), and exercise the < 10 s rollback drill on a staging snapshot first.
-2. Re-run the stress test (`300 → 1,000` active users on CX33; `5,000` active users on CCX33 `scale-5k`) with `server_lifetime = 3600` restored:
-   - KyPost per-backend `RssAnon` plateaus **≤ 18 MiB**; zero OOMs.
-   - Directory-sync provisioning burst of 1,000 accounts: **0 `uncertain` timeouts** (p99 < 250 ms).
-   - Idle DB call rate across 1,000+ users: **< 10 calls/s** (down from 1,028/s).
-   - Cell SLO met: **p95 < 500 ms, p99 < 1,000 ms, drop < 0.1%**.
+| **UAT (`heuc1-uat`, 1,001 `lt21u` orgs)** | ~2,000 | ~1–2 GiB | ~15 s | **Target: ~5–7 min** (copy/verify ~1–2 min + ≤ 5 min acceptance) | ~50 s (100 × 500 ms) |
+| **PR 5 Staging Data-Volume Benchmark (B5)** | 2,000 | **~15 GiB** (2M msgs, whale boxes) | ~30 s | **Measured in B5** (target < 10 min copy/verify) | ~50 s |
+| **Hypothetical 10k Mailboxes (CCX33)** | 20,000 | ~100 GiB | ~2 min | **Modeled target: ~20–25 min** (extrapolated from B5) | ~8 min |
+| **Fresh Production Cell Launch** | 0 | 0 | N/A | **0 minutes** (native `shared_v2` bootstrap) | N/A |
 
 ---
 
@@ -616,61 +659,71 @@ Pre-launch, there are zero paying customers on hosted Krotri; only UAT (`heuc1-u
 
 | Risk | Likelihood / Impact | Concrete Mitigation |
 |---|---|---|
-| **RLS predicate defeats partition pruning or index scan** | Medium / High | Policy is strictly pure-conjunctive (`org_id = ... AND mailbox_id = ...`) with zero `OR` branches; `EXPLAIN (ANALYZE, FORMAT JSON)` CI test asserts 1-of-16 partition scan and zero `Seq Scan` as `NOBYPASSRLS` `kypost` role. |
-| **Partition-key uniqueness trap on `processed`** | Prevented by design | Do **not** range-partition `processed` by `seen_at` (would break cross-week dedup). Keep 16-way `HASH(scope_id)` with `PRIMARY KEY (org_id, scope_id, message_id)` + chunked `ctid` deletes. |
-| **Hot-row contention on `mailboxes` / `scopes` counters** | Low / Medium | A single mailbox's mutations are already serialized per mailbox (`MailboxWrite`); `fillfactor = 50` + unindexed counter/usage/stamp columns keep updates 100% HOT; pure `seen`/`starred` flag flips do not touch `mailboxes` at all. |
-| **`SECURITY DEFINER` privilege escalation** | Low / Critical | Catalog strictly capped at 8 audited functions; every function pins `SET search_path = pg_catalog, ...`, returns zero PII/mail content, and `sys_purge_*` verifies an authoritative `kypost_tenancy` purge record inside SQL. Reviewed by Daybreak Blue council. |
-| **Migration catalog lock storm during `DROP SCHEMA`** | Medium / Medium | Never drop `2N` schemas in one transaction; drop in throttled 20-schema batches with 500 ms pauses after soak, followed by `VACUUM ANALYZE pg_catalog.*`. |
-| **Hetzner S3 750 req/s limit at `64 KiB` threshold** | Low / Medium | Eliminating `/api/inbox/conversations` N+1 S3 GETs (Section 3.1 #4) and `SearchMessages` PGP S3 GETs (#5) saves far more S3 requests than lowering 128 KiB → 64 KiB adds (~100–200 req/s at 5k active users). Keep `KYPOST_BODY_OBJECT_THRESHOLD` env-tunable. |
-| **Self-hosted SQLite regression** | Medium / Medium | Keep `org_id = 'local'` single logical schema so SQLite and Postgres share the same SQL and tests; run full SQLite + Postgres test matrix in CI before removing legacy code in PR 6a. |
-| **Missing `decisions` weekly partition at week rollover** | Low / High | Pre-create 4 weeks ahead + attach a `decisions_default` safety partition + alert if lookahead drops below 2 weeks so writes never fail even if the maintenance loop stalls. |
+| **GUC forgery or SQLi crossing tenants on `kypost` conn** | Closed at DB tier | RLS policies never trust raw `current_setting`; they compare only against `kypost_rls.verified_*_cap()` HMAC outputs using keys unreadable by `kypost` (tested explicitly in Layer 4). Go-process RCE threat boundary documented honestly in Section 4.1. |
+| **Generic prepared plan defeats partition pruning under RLS** | Medium / High | Capability verifiers are `STABLE` scalar `InitPlan`s returning scalar keys; mandatory CI gate runs `EXPLAIN (ANALYZE, FORMAT JSON)` under `force_custom_plan`, `force_generic_plan`, and 10+ pooled executions (B2). |
+| **Post-cutover rollback data loss** | Managed pre-launch | Bounded pre-traffic acceptance window gives **RPO = 0** rollback (< 10 s) before opening traffic; post-cutover RPO = pre-window backup stated explicitly; fresh production cells launch natively with zero migration. |
+| **Backup restore resurrects erased data or S3 objects** | Prevented by protocol | Independent external erasure ledger (KyIdentity + append-only S3 ledger) + mandatory `FenceRestored` reconciliation re-applying DB deletes, S3 deletes, and 13-month tombstones before hold release (`TestRestoreReappliesPostSnapshotErasuresAndS3Deletes`). |
+| **`SECURITY DEFINER` search_path or privilege escalation** | Low / Critical | Dedicated non-superuser `NOLOGIN` `kypost_sysfn` with minimal per-table grants, `SET search_path = pg_catalog`, fully schema-qualified bodies, `REVOKE ALL FROM PUBLIC` in migration, locked-down schema `CREATE` grants, one-way purge triggers. |
+| **Migration OOM or silent divergence on crash/resume** | Prevented by design | Bounded 1,000-row keyset chunks with typed canonical SHA-256 rolling checkpoints; compare-and-repair upsert + extra-row prune + full chunk re-verification on `--resume`; validated on 15 GiB / whale-mailbox corpus (B5). |
+| **Skipping flag updates breaks a `StoreStamp` consumer** | Prevented by audit | Exhaustive 2-consumer inventory (Section 3.2): outbox decoupled to partial index, poller `mailbox_dirty` triggers match exact existing `mailbox_stamp`/`import_verdicts_stamp` columns, per-class tests required. |
+| **Late/malformed `decisions` timestamps escape 30-day cap** | Low / Medium | `decisions_default` carries `inserted_at` index swept daily (`< now - 30d`), enforcing `KROTRI_LOGGING_PRIVACY_PLAN.md` even on unparseable timestamps. |
 
 ---
 
-## 7. Phased Pre-Launch Build Plan
+## 7. Phased Pre-Launch Build Plan & Benchmark/Test Matrix
 
-Sized for a pre-launch timeline (~2–3 weeks of focused engineering + Daybreak Blue council passes, ≤ 3 rounds/PR per owner rule). PRs 1–5 are the **launch-blocking core**; PR 6 is post-cutover cleanup and optional transaction-mode pooling.
+### 7.1 Phased PR Breakdown (~2–3 Weeks Pre-Launch; ≤ 3 Daybreak Rounds/PR)
 
-| PR | Scope & Deliverables | Daybreak Council? | Required Verification & Tests |
+| PR | Scope & Deliverables | Daybreak Council? | Key Gates |
 |---|---|---|---|
-| **PR 1: Foundation, DDL, Roles & RLS** | `kypost_mail` + `kypost_user_state` DDL migrations, `kypost_owner` / `kypost` role bootstrap, pure-conjunctive `FORCE RLS`, `forbid_tenant_rebind` triggers, 8 `SECURITY DEFINER` functions, `dbbackend.ScopedTx` / `ScopedReadTx` + `MailboxWrite` / `UserStateWrite` scopes, `storage_layout` fence. | **Yes (Daybreak Blue)** — tenancy, RLS, `SECURITY DEFINER` | `TestSharedTableRLSRejectsCrossTenant` (`NOBYPASSRLS`, `pool_size=1`), `TestSharedTablePartitionPruningAndIndexUse` (`EXPLAIN JSON`), `TestSysPurgeRequiresOrder`, CI AST lint. |
-| **PR 2: `kypost_mail` Store & Hot-Path Fixes** | Shared-table `mailbox.Store` behind `shared_v2` layout: `mailboxes` counters + usage triggers + `mailbox_dirty`, split `message_bodies` (LZ4), `body_state`/`size_bytes`/`is_pgp`, `List` without `raw`/subquery, `ListLabels` fix, `SearchMessages` `is_pgp` skip + batch body fetch, 3-`INSERT` `PrepareAccount`. | **Yes (Daybreak Blue)** — core mail store, concurrency | Full `internal/mailbox` + `internal/api` + `internal/processor` suite on PG18 `shared_v2`, HOT-update verification (`pg_stat_user_tables.n_tup_hot_upd`), concurrent `Append`/flag/outbox race tests. |
-| **PR 3: `kypost_user_state` Store & O(1) Sweeps** | Shared-table `state.Store` (12 active tables + `scopes` + `scope_meta`), weekly `decisions` partition manager + `processed` chunked retention, collapsed `api/auth_pg.go` & `sso/native_admission_pg.go` (retire `heldAdmissions`), O(1) `ReadUsageMany`, `HasPendingOutboundMany`, `SweepBodies`, `DueSnoozes`, device/subscriber DB lookup, 3 s directory-sync fence budget (`503`). | **Yes (Daybreak Blue)** — auth/admission, tenancy | `internal/state`, `internal/sso`, `internal/api` suites on PG18 `shared_v2`, 1,000-account burst provisioning test (0 `uncertain`), idle DB call counter test (< 10/s). |
-| **PR 4: HMAC Threading Tokens & 64 KiB S3 Default** | Org-keyed `HKDF-SHA256` 16-byte `thread_own`/`thread_refs` populated on append/import + async lazy backfill; update `api/conversations.go` to read tokens with 0 S3 GETs; configurable `KYPOST_BODY_OBJECT_THRESHOLD` (hosted default `64 KiB`). | **Yes (Daybreak Blue)** — key derivation, privacy | `TestWALScanNoPlaintext` (verify zero plaintext `Message-ID`s in WAL/DB), `TestConversationsZeroS3Reads`, threshold boundary & mixed-state (`body_state=1,2`) tests. |
-| **PR 5: Erasure, Backup/Org-Move, Migration CLI & UAT Proof** | Update `tenancy/purge.go` to `sys_purge_*`, update `backup/postgres.go` (`kycap/3` + cell org-move export/import), implement `kypost-server migrate-shared-tables` (`--check`, resumable workers, SHA-256 verifier, `--drop-legacy`), `ky-kubernetes` PR reverting `server_lifetime=1` → `3600`. | **Yes (Daybreak Blue)** — erasure, migration | Migration round-trip + forced-crash `--resume` test, tampered-row verifier rejection test, 13-month tombstone + post-restore erasure survival test, **UAT 1,001-org migration rehearsal + Run 22u acceptance pass**. |
-| **PR 6a/6b: Cleanup & Optional Transaction Mode** *(post-cutover)* | **6a:** Remove legacy `kypost_f_*` runtime code & `MaxSchemasPerConn` churn; finalize self-hosted SQLite v2 parity. **6b:** Dual-DSN PgBouncer `pool_mode=transaction` (`max_prepared_statements=256`) + `pool_mode=session` (`pool_size=16`) for `HoldFences`/`WithLock`. | **6a:** Low-risk cleanup; **6b:** Daybreak Blue (pooling/locking) | Full self-hosted SQLite + Postgres CI matrix; `scale-5k` 5,000-user load verification at ~48 KyPost PG backends. |
+| **PR 1: Foundation, Roles, Capability RLS & Hardened `SECURITY DEFINER`** | `kypost_mail`, `kypost_user_state`, `kypost_rls` DDL; 3-role split (`kypost_owner`, `kypost_sysfn`, `kypost` `NOBYPASSRLS`); schema lock-down; RFC 2104 `pg_catalog.sha256` capability verifiers + `FORCE RLS`; 8 hardened `SECURITY DEFINER` functions; `forbid_tenant_rebind`, `forbid_status_regression`, `forbid_purge_regression`; `ScopedTx` + `MailboxWrite`/`UserStateWrite`; `storage_layout` fence. | **Yes (Daybreak Blue)** | Layer 4 GUC-forgery negative tests, `force_generic_plan` + 10-exec prepared pruning (`B2`), CI AST lint. |
+| **PR 2: `kypost_mail` Store, HOT Updates & `mailbox_dirty` Contract** | Shared-table `mailbox.Store`: `mailboxes` counters + 5 usage triggers + 2 `mailbox_dirty` triggers, LZ4 `message_bodies`, `body_state`/`size_bytes`/`is_pgp`, `List` without TOAST/subquery, `ListLabels` direct lookup, `SearchMessages` `is_pgp` skip + batch fetch, 3-`INSERT` `PrepareAccount`. | **Yes (Daybreak Blue)** | All 9 `mailbox_dirty` mutation-class tests (Section 3.2), HOT-update counter proof, CCX33 25k-mailbox growth benchmark (`B3`), `B1` RSS test. |
+| **PR 3: `kypost_user_state` Store & `O(1)` Sweeps** | Shared-table `state.Store` (13 tables, dropping 31 unused clones), weekly `decisions` partition manager + `decisions_default` 30-day `inserted_at` sweep, `processed` chunked deletes, collapsed `auth_pg.go` & `native_admission_pg.go` (retire `heldAdmissions`), `O(1)` usage/outbox/body/snooze/device/subscriber lookups, 3 s directory-sync fence (`503`). | **Yes (Daybreak Blue)** | 1,000-account burst provisioning + idle DB call benchmark (`B4`), full `state`/`sso`/`api` PG18 suites. |
+| **PR 4: Versioned HMAC Threading Tokens & Threshold Benchmark** | `thread_key_ver`/`thread_own`/`thread_refs` with safe linear-time 64 KiB/512 B/64-ref canonicaliser, rotation + resumable backfill, `/api/inbox/conversations` 0-S3-GET path, configurable `KYPOST_BODY_OBJECT_THRESHOLD` + corpus histogram/cost benchmark. | **Yes (Daybreak Blue)** | `TestWALScanNoPlaintext`, malformed/huge-header fuzz tests, rotation/backfill resume test, S3 size-distribution measurement for Owner Q3. |
+| **PR 5: 4-State Erasure, Restore Reconciliation, Migration CLI & UAT Proof** | 4-state `org_purges` + independent S3 erasure ledger + `tenancy_restore.go` reconciliation; `backup/postgres.go` (`kycap/3` + cell org-move); `migrate-shared-tables` (1,000-row chunked compare-and-repair + canonical SHA-256 checkpoints); `ky-kubernetes` `server_lifetime=1 → 3600`; staging 15 GiB benchmark (`B5`) + UAT 1,001-org rehearsal & Run 22u. | **Yes (Daybreak Blue)** | `TestRestoreReappliesPostSnapshotErasuresAndS3Deletes`, forced-crash `--resume` divergence/repair test, `B5` 15 GiB benchmark, UAT RPO=0 rollback drill + Run 22u acceptance pass. |
+| **PR 6a/6b: Cleanup & Optional Transaction Mode** *(post-cutover)* | **6a:** Remove legacy `kypost_f_*` runtime code & `MaxSchemasPerConn`; finalize self-hosted SQLite backup-protected upgrade path. **6b:** Mandatory session-state code audit → dual-DSN PgBouncer `transaction` (`max_prepared_statements=256`) + `session` lock pool. | **6a:** Low-risk; **6b:** Daybreak Blue | Full SQLite + PG18 CI matrix; session-state audit checklist + `scale-5k` load run at ~48 KyPost backends. |
+
+### 7.2 Concrete Benchmark & Test Plan (Validating All Modeled Targets)
+
+| ID | Benchmark / Test | Environment & Dataset | Measured Targets to Validate |
+|---|---|---|---|
+| **B1** | **Backend RSS & Connection Stability** | PG18 + PgBouncer (`server_lifetime=3600`, 16 and 104 conns), 10,000 mailboxes, 100k mixed requests across all tenants. | `RssAnon` plateaus **≤ 14 MiB** (cap 18 MiB), total 104-conn RAM **≤ 1.5 GiB**, fork rate **< 0.05/s**. |
+| **B2** | **Prepared-Plan & Generic-Plan Partition Pruning** | PG18 via real `pgxpool`, `kypost` `NOBYPASSRLS`, capability RLS active; `force_custom_plan`, `force_generic_plan`, and 10+ `auto` execs. | `Subplans Removed = 15` on all 4 hash-partitioned tables; active-week pruning on `decisions`; 0 `Seq Scan` across hot queries & all 8 `sys_*` functions; prepared hit rate **> 99%**. |
+| **B3** | **Max-Cell Growth & Partition Count (16 vs. 32)** | CCX33 PG18 (`shared_buffers=8GB`) seeded to **25,000 mailboxes / 50M `messages` rows** (largest intended cell). | Measure actual `messages` + index GB, `pgstatindex` B-tree height (3 vs 4), p95/p99 `List`/`SetFlags`/`Append`/`Changes`, HOT update ratio, autovacuum cycle time; decide 16 vs 32 hash partitions empirically. |
+| **B4** | **Burst Provisioning & Idle Call Rate** | 1,000-account concurrent directory-sync burst + 10 min idle observation over 1,000+ mailboxes. | `PrepareAccount` **< 2 ms p95 / < 50 ms p99**, **0 `uncertain`** timeouts; idle DB calls **< 10/s**. |
+| **B5** | **Representative Data-Volume Migration & Crash-Resume** | Staging CCX33 with **1,000 legacy orgs / 2,000 `kypost_f_*` schemas / 2M messages / ~15 GiB** (incl. 20k+ message whale mailboxes). | Measure wall time (target < 10 min copy/verify), worker peak RAM (bounded by 1,000-row chunks), WAL GB generated, `SIGKILL` mid-table `--resume` compare/repair accuracy, tampered-row verifier rejection, and `< 10 s` RPO=0 pre-traffic rollback drill. |
 
 ---
 
 ## 8. Cross-Suite Hosted Database Survey & Follow-Ups
 
-Every sibling hosted application was inspected on disk (`/home/yoshi/git/busnes.app/*`) for per-user/per-tenant schemas and Run 21u stress-test DB hazards. **None of the six sibling apps use per-user or per-tenant schemas** — all six already use a single shared schema keyed by `org_id`/`tenant_id` (or Vaultwarden's shared UUID-keyed tables). Separate follow-up tickets (outside this KyPost spec) are listed below:
+Every sibling hosted application was inspected on disk (`/home/yoshi/git/busnes.app/*`). **None of the six sibling apps use per-user or per-tenant schemas** — all six already use a single shared schema keyed by `org_id`/`tenant_id` (or Vaultwarden's UUID-keyed tables). Follow-ups below belong to **their own independent repo PRs, reviews, and release gates** (not coupled to KyPost PRs 1–5):
 
-| App (Repo) | Current Schema Layout | Per-Tenant Schema Hazard? | Observed Efficacy / Run 21u Follow-Ups |
+| App (Repo) | Current Layout | Per-Tenant Schema Hazard? | Run 21u / Efficacy Follow-Ups (Own Repo Gates) |
 |---|---|---|---|
-| **KyIdentity** (`KyIdentity-server`) | Single shared PG schema (`org_id`-keyed; `pgxpool`). | **No.** | (1) Verify per-backend RSS (26 MiB/conn = 475 MiB across 18 backends in Run 21u) stabilizes after `#140` `server_lifetime=300`; (2) atomic pool saturation above ~40 sign-ins/s; (3) cross-zone pod RTT between API and DB; (4) residual global writer lock on `alerts`/logout-delivery. |
-| **KyNotes** (`kynotes-server`) | Single shared PG schema (`org_id`-keyed, `pgdialect` + per-org advisory locks). | **No.** | (1) **Critical Run 21u bug:** returned **72× HTTP 401 instead of 503** during DB failover (signing active users out); (2) audit remaining `pgdialect` writer lock gate (`0x4b79_4e6f_0001`); (3) tune per-replica DB admission queue and monitor `SweepOrphanObjects` at scale. |
-| **KyDrive** (`KyDrive-server`) | Single shared PG schema (`org_id`-keyed, `volumes`/vault + S3). | **No.** | (1) **Critical Run 21u bug:** returned **67× HTTP 401 instead of 503** during DB failover; (2) PG pool defaults to `SERIALIZABLE` (SSI retry overhead; `perf/scale-5k-users` moving vault writes to `READ COMMITTED`); (3) replace cell-wide upload-completion advisory lock with per-org/per-upload lock. |
-| **KyCalendar** (`KyCalendar`) | Single shared PG schema (`org_id`-keyed; returned 503 cleanly on failover). | **No.** | (1) Move feed sealing outside per-org advisory lock (`C1/H2`); (2) audit dual-org cross-org invitation lock ordering; (3) keep session-mode PgBouncer pin (or dual-DSN split) for `Serialized`/`WithLock`. |
-| **KyMessages** (`KyMessages-Native`) | Single shared PG schema (`org_id`-keyed + `LISTEN/NOTIFY`). | **No.** | (1) **Critical Run 21u bug:** returned **81× HTTP 401 instead of 503** during DB failover; (2) process-wide `syncMu` + `sso_generation(1)` contention during directory/revocation bursts; (3) ensure `LISTEN/NOTIFY` stays pinned on a dedicated session connection per pod. |
-| **KyVault** (`ky-vault-backend`, Vaultwarden fork) | Single shared PG schema (Diesel, UUID/org-keyed; already supports `DATABASE_LISTEN_URL` split). | **No.** | (1) Excluded from Run 21u — qualify under authenticated stress load before launch; (2) `DATABASE_MAX_CONNS = 2` in `standard` sizing likely too low under concurrent vault syncs. |
-| **Cluster HA** (`ky-kubernetes` Patroni) | Cell Patroni cluster (`heuc1-db-*`). | N/A | **Run 21u HA blocker:** Patroni rewind role lacked `CONNECT` on `postgres`, preventing sync standby rejoin after OOM failover. Apply and verify `cell/db-a/patroni-rewind-grants.sql` on every cell. |
+| **KyIdentity** (`KyIdentity-server`) | Single shared PG schema (`org_id`-keyed). | **No.** | Verify 26 MiB/backend RSS (475 MiB / 18 conns in Run 21u) stabilizes after `#140` `server_lifetime=300`; atomic pool saturation > 40 sign-ins/s; cross-zone pod RTT; residual global writer lock on `alerts`/logout-delivery. |
+| **KyNotes** (`kynotes-server`) | Single shared PG schema (`org_id`-keyed). | **No.** | **Run 21u HA bug:** returned **72× HTTP 401 instead of 503** on DB failover (signing users out); audit remaining `pgdialect` writer lock gate (`0x4b79_4e6f_0001`); tune admission queue & monitor `SweepOrphanObjects`. |
+| **KyDrive** (`KyDrive-server`) | Single shared PG schema (`org_id`-keyed). | **No.** | **Run 21u HA bug:** returned **67× HTTP 401 instead of 503** on DB failover; PG pool defaults to `SERIALIZABLE` (`perf/scale-5k-users` moving vault writes to `READ COMMITTED`); replace cell-wide upload-completion lock with per-org/upload lock. |
+| **KyCalendar** (`KyCalendar`) | Single shared PG schema (`org_id`-keyed; returned 503 cleanly). | **No.** | Move feed sealing outside per-org advisory lock (`C1/H2`); audit dual-org invitation lock ordering; retain session-mode pin (or dual-DSN split) for `Serialized`/`WithLock`. |
+| **KyMessages** (`KyMessages-Native`) | Single shared PG schema (`org_id`-keyed + `LISTEN/NOTIFY`). | **No.** | **Run 21u HA bug:** returned **81× HTTP 401 instead of 503** on DB failover; process-wide `syncMu` + `sso_generation(1)` contention on directory bursts; dedicated `LISTEN/NOTIFY` session conn per pod. |
+| **KyVault** (`ky-vault-backend`) | Single shared PG schema (Diesel; supports `DATABASE_LISTEN_URL`). | **No.** | Excluded from Run 21u — qualify under authenticated load before launch; `DATABASE_MAX_CONNS = 2` in `standard` likely low under concurrent syncs. |
+| **Cluster HA** (`ky-kubernetes` Patroni) | Cell Patroni cluster (`heuc1-db-*`). | N/A | **Run 21u HA blocker:** Patroni rewind role lacked `CONNECT` on `postgres`, blocking sync standby rejoin after OOM failover. Apply & verify `cell/db-a/patroni-rewind-grants.sql` on every cell. |
 
 ---
 
 ## 9. Open Questions for the Owner
 
-1. **Self-hosted single-tenant SQLite schema parity:** Should self-hosted single-tenant SQLite adopt the same `shared_v2` logical schema (`org_id = 'local'`) so KyPost maintains a single SQL codebase across SQLite and PostgreSQL, or keep a legacy SQLite query adapter?
-   - **Recommended:** **Adopt the same logical schema (`org_id = 'local'`)** on both SQLite and PostgreSQL (one SQL query layer, zero dual-code drift, trivial SQLite → Postgres migration; automatic one-time local SQLite upgrade on startup for self-hosters).
-2. **PostgreSQL role separation (`kypost_owner` vs. `kypost` `NOBYPASSRLS`):** Approve splitting DB credentials so runtime pods connect as `kypost` (`NOSUPERUSER NOBYPASSRLS`) with `FORCE ROW LEVEL SECURITY` and only the 8 audited `SECURITY DEFINER` system functions, while migrations run as `kypost_owner`?
-   - **Recommended:** **Yes.** Without role separation (`NOBYPASSRLS`), RLS is bypassed by the table owner and provides no defense-in-depth against a query bug or SQL injection.
-3. **Hosted S3 `ObjectThreshold` default (`64 KiB` vs. `128 KiB`):** Should hosted multi-tenant mode lower the default S3 spill threshold from `128 KiB` to `64 KiB` (configurable via `KYPOST_BODY_OBJECT_THRESHOLD`) to match Hetzner Object Storage's exact 64 KiB minimum billable size and trim PG NVMe by ~30–40%?
-   - **Recommended:** **Yes, `64 KiB` default in hosted mode** (with env override), paired with PR 4's threading-token and `is_pgp` fixes so S3 request rates stay well under Hetzner's 750 req/s cap.
-4. **Launch partitioning scope (16-way hash + weekly `decisions` range):** Approve shipping fixed 16-way `HASH(mailbox_id)` partitioning on `messages`/`message_bodies`/`changes`, 16-way `HASH(scope_id)` on `processed`, and weekly `RANGE(at_unix)` on `decisions` from day one (as opposed to adding partitioning post-launch)?
-   - **Recommended:** **Yes, from day one.** Changing an unpartitioned table to partitioned later requires a full table rewrite under lock; fixed 16-way hash + weekly range adds only ~58 child relations (~220 KiB `RelCache`) while eliminating future rewrites and giving instant zero-bloat 30-day `decisions` drops.
-5. **PgBouncer transaction-mode dual-DSN timing (PR 6b):** Should PgBouncer transaction mode (`KYPOST_DATABASE_URL` transaction pool + `KYPOST_DATABASE_SESSION_URL` session lock pool) ship **after** PRs 1–5 cutover and UAT Run 22u, or be pulled into the pre-launch core?
-   - **Recommended:** **Ship after PRs 1–5 (PR 6b).** Shared tables on `session` mode (with `server_lifetime=1` reverted) already hold 104 `scale-5k` backends under ~1.5 GiB total RAM and pass the 5,000-user cell SLO; staging PR 6b separately reduces pre-launch blast radius.
-6. **Launch gate on PRs 1–5 + UAT rehearsal:** Confirm that hosted Krotri launch is gated on PRs 1–5 merging, migrating UAT's 1,001 `lt21u` orgs cleanly, and passing Run 22u acceptance gates (so production cells launch natively on `shared_v2` with zero post-launch data move)?
-   - **Recommended:** **Yes.** Directly satisfies the owner directive to avoid a post-launch data move.
-7. **Parallelizing sibling Run 21u fixes (`401 → 503` on DB failover + Patroni rewind grant):** Confirm whether the coordinator should spin up parallel follow-up PRs for KyNotes/KyDrive/KyMessages returning HTTP 401 on DB failover (220 false sign-outs in Run 21u) and verifying `patroni-rewind-grants.sql` on every cell while KyPost PRs 1–5 execute?
-   - **Recommended:** **Yes, in parallel.** Those three `401 → 503` fixes and the Patroni rewind grant are small, independent, and high-severity HA blockers for launch.
+1. **Self-hosted SQLite parity (new installs vs. existing installs):** Should **new** self-hosted SQLite installs ship directly on the `shared_v2` logical schema (`org_id = 'local'`), while **existing** self-hosted SQLite installs migrate via an explicit, backup-protected one-time upgrade command (taking a verified pre-upgrade snapshot before converting) — or should KyPost carry a dual-query legacy SQLite adapter?
+   - **Recommended:** **New installs on `shared_v2` (`org_id = 'local'`) + explicit backup-protected one-time upgrade path for existing self-hosted SQLite installs** (eliminates dual-SQL drift without risking silent in-place upgrades).
+2. **Three-role separation & capability-bound RLS (`kypost_owner` / `kypost_sysfn` / `kypost` `NOBYPASSRLS`):** Approve splitting DB credentials and provisioning the `kypost_rls` HMAC capability key so runtime `kypost` connections cannot read another tenant even via direct `SET LOCAL` GUC forgery, with only the 8 hardened `SECURITY DEFINER` functions?
+   - **Recommended:** **Yes.** Closes session-settable GUC forgery at the DB tier while preserving generic-plan partition pruning and zero extra RTTs.
+3. **Hosted S3 `ObjectThreshold` (measurement-driven selection):** Approve making `KYPOST_BODY_OBJECT_THRESHOLD` env-configurable with `64 KiB` as the working hosted target, and locking the final launch default from **PR 4's measured object-size distribution and Hetzner 750 req/s + 64 KiB billing-floor cost benchmark** rather than hard-coding it up front?
+   - **Recommended:** **Yes.** Lets the final default reflect measured mail-size histograms and S3 request headroom rather than estimates.
+4. **Launch partitioning count & late/malformed `decisions` timestamp policy:** Approve shipping day-one hash/range partitioning with **16 vs. 32 hash partitions chosen from PR 2/B3's 25k-mailbox CCX33 benchmark**, and enforcing a **30-day `inserted_at` sweep on `decisions_default`** so late or malformed timestamps cannot outlive the 30-day rolling log retention rule?
+   - **Recommended:** **Yes to both.** Avoids post-launch table rewrites, bases partition count on real CCX33 measurements, and closes the retention gap on malformed timestamps.
+5. **PgBouncer transaction-mode dual-DSN timing & audit gate (PR 6b):** Confirm shipping PgBouncer `pool_mode = transaction` (`KYPOST_DATABASE_URL` + `KYPOST_DATABASE_SESSION_URL`) **after** PRs 1–5 cutover and UAT Run 22u, gated on a completed **full session-state code audit** (`SET`, temp tables, `LISTEN`, `pg_advisory_lock`, `PREPARE`, cursors)?
+   - **Recommended:** **Yes.** Shared tables on `session` mode (with `server_lifetime=1` reverted) already meet `scale-5k` memory targets; requiring the session-state audit prevents subtle pooling regressions.
+6. **Pre-launch gate & expanded acceptance criteria:** Confirm gating hosted Krotri launch on PRs 1–5 passing: (a) UAT 1,001-org migration + Run 22u SLO, (b) `B5` 15 GiB data-volume benchmark + forced-crash partial-migration `--resume` compare/repair test, (c) `< 10 s` RPO = 0 pre-traffic rollback drill + explicit post-cutover RPO disclosure, and (d) S3 deletion & post-restore erasure reconciliation proof (`TestRestoreReappliesPostSnapshotErasuresAndS3Deletes`)?
+   - **Recommended:** **Yes.** Proves zero-loss pre-traffic abort, real data-volume throughput, crash recovery, and post-restore erasure integrity before launch.
+7. **Parallelizing sibling Run 21u fixes under independent gates:** Confirm kicking off parallel follow-up work for KyNotes/KyDrive/KyMessages `401 → 503` on DB failover and `patroni-rewind-grants.sql` cell verification, with **each repo keeping its own independent review, CI, and release gates** (decoupled from KyPost PRs 1–5)?
+   - **Recommended:** **Yes.** Keeps high-severity HA fixes moving without tangling KyPost's DB redesign schedule.
