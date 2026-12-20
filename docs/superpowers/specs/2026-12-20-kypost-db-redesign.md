@@ -1,7 +1,7 @@
 # KyPost Database Redesign (Shared Tables, Pre-Launch)
 
-- **Date:** 2026-12-20 (Revision 2 — addressing Daybreak Blue Council Round 1 findings)
-- **Status:** Design spec for Daybreak Blue council Round 2 and owner approval (no code, schema, or deployment changes in this PR)
+- **Date:** 2026-12-20 (Revision 3 — addressing Daybreak Blue Council Round 2 findings)
+- **Status:** Design spec for Daybreak Blue council Round 3 (final) and owner approval (no code, schema, or deployment changes in this PR)
 - **Pinned baseline:** `Busnes-app/KyPost-Server` `origin/main` (`9622a0c9`, including `#931`); `Busnes-app/ky-kubernetes` `origin/master` (`a4a40d2d`, including `#140`)
 - **Primary evidence (measured facts):** `~/.local/state/load-tests/2026-12-19-uat-max/REPORT.md` (Run 21u), `Busnes-app/KyPost-Server#931` (1,000-schema PG18 benchmark), `Busnes-app/ky-kubernetes#140`, `docs/agents/product-decisions.md`, `KROTRI_LOGGING_PRIVACY_PLAN.md`
 - **Numbers convention:** Every metric derived from Run 21u, `#931`, or direct code inspection is labeled **measured**; every projected post-redesign metric is labeled **modeled estimate** or **target** and mapped to an executable benchmark/test in Section 7.2.
@@ -16,11 +16,11 @@ The hosted UAT stress test (Run 21u, 20 Dec 2026) exposed a structural scaling d
 
 Tenant isolation is enforced **by construction** across four layers without trusting session-settable GUCs:
 1. Structural composite `(org_id, mailbox_id)` / `(org_id, scope_id)` keys, composite FKs, and write-once immutability triggers (`forbid_tenant_rebind`).
-2. **Capability-bound, role-separated `FORCE ROW LEVEL SECURITY`:** three non-superuser roles (`kypost_owner` table owner, `kypost_sysfn` minimal-grant `SECURITY DEFINER` owner, and `kypost` `LOGIN NOBYPASSRLS` runtime role). RLS policies **never** trust raw `current_setting('kypost.*')` values; they bind `org_id` and `mailbox_id`/`scope_id` exclusively to the return values of `kypost_rls.verified_mailbox_cap()` / `verified_scope_cap()`, which verify a short-lived HMAC-SHA256 capability token using a signing key in `kypost_rls.scope_keys` unreadable by `kypost`. Arbitrary SQL executed on a `kypost` connection (including `SET LOCAL kypost.org_id = '<victim>'` or mid-query `set_config`) cannot forge another tenant's identity. All 8 cell-wide background/purge functions are hardened `SECURITY DEFINER` routines owned by `kypost_sysfn` with `SET search_path = pg_catalog`, fully schema-qualified bodies, `REVOKE ALL FROM PUBLIC`, and atomic one-way purge authorization.
+2. **Capability-bound, role-separated `FORCE ROW LEVEL SECURITY`:** three non-superuser roles (`kypost_owner` table owner, `kypost_sysfn` minimal-grant `SECURITY DEFINER` owner, and `kypost` `LOGIN NOBYPASSRLS` runtime role with PG18 `statement_timeout = 30s`, `idle_in_transaction_session_timeout = 15s`, `transaction_timeout = 60s`). RLS policies **never** trust raw `current_setting('kypost.*')` values; each policy clause evaluates a single composite-returning call `(org_id, mailbox_id) = (SELECT v.org_id, v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v)` (1 verifier call per `SELECT`/`INSERT`/`DELETE`, ≤ 2 per `UPDATE`) verifying a short-lived HMAC-SHA256 capability against `pg_catalog.statement_timestamp()` (genuinely `STABLE`, advancing at every statement inside an open transaction) and a hard 60 s transaction-lifetime bound using a key in `kypost_rls.scope_keys` unreadable by `kypost`. Arbitrary SQL on a `kypost` connection (including `SET LOCAL kypost.org_id = '<victim>'`, mid-query `set_config`, or holding a transaction open past `exp` even after `SET transaction_timeout = 0`) is refused. All 8 cell-wide background/purge functions are hardened `SECURITY DEFINER` routines owned by `kypost_sysfn` with `SET search_path = pg_catalog`, fully schema-qualified bodies, `REVOKE ALL FROM PUBLIC`, and atomic one-way purge authorization.
 3. Typed Go `ScopedTx` / `ScopedReadTx` signing short-lived per-transaction capabilities and pipelining `SET LOCAL` + query in zero extra RTTs, alongside explicit `WHERE` predicates for SQLite parity.
 4. Automated negative tests (explicitly including `kypost` forging another tenant's GUCs), prepared-plan/generic-plan partition-pruning `EXPLAIN` gates, and CI AST lint.
 
-In parallel, this redesign fixes seven hot-path efficacy bottlenecks: splitting cold `raw` bodies out of `messages` for HOT flag updates (with a complete `mailbox_dirty` consumer/mutation-class contract), eliminating up to 1,000 N+1 SQL/S3 reads per `/api/inbox/conversations` call via versioned org-keyed HMAC threading tokens, skipping PGP bodies before S3 fetch in `SearchMessages`, querying `labels` directly in `ListLabels`, replacing `PrepareAccount` DDL storms with 3 `INSERT`s, collapsing auth/admission into single prepared batches, and eliminating `O(N)` idle sweeps. Total DB objects stay **constant at ~1,050 `pg_class` entries (~955 physical files)** regardless of tenant count, with a modeled target of **~8–14 MiB** backend RSS. Pre-launch migration runs in a maintenance window with **RPO = 0 rollback throughout a bounded pre-traffic acceptance window**, bounded chunked canonical SHA-256 verification, and compare-and-repair `--resume`.
+In parallel, this redesign fixes seven hot-path efficacy bottlenecks: splitting cold `raw` bodies out of `messages` for HOT flag updates (with a complete `mailbox_dirty` consumer/mutation-class contract), eliminating up to 1,000 N+1 SQL/S3 reads per `/api/inbox/conversations` call via versioned org-keyed HMAC threading tokens, skipping PGP bodies before S3 fetch in `SearchMessages`, querying `labels` directly in `ListLabels`, replacing `PrepareAccount` DDL storms with 3 `INSERT`s, collapsing auth/admission into single prepared batches, and eliminating `O(N)` idle sweeps. Total DB objects stay **constant at ~1,050 `pg_class` entries (~955 physical files)** regardless of tenant count, with a modeled target of **~8–14 MiB** backend RSS. Pre-launch migration runs under a **hard total Phase A hold budget** (15 min UAT / 45 min max large cell, safely covered by RFC 5321's ≥ 4–5 day retry window), full DB-role write fencing (`ALTER ROLE kypost NOLOGIN` + legacy schema `REVOKE`), pre-cutover/pre-rollback source-change proof, **RPO = 0 rollback throughout Phase A**, bounded chunked canonical SHA-256 verification, and compare-and-repair `--resume`.
 
 A cross-suite survey confirms **KyPost is the only hosted app using per-user schemas**; all six sibling hosted apps already use single shared schemas keyed by `org_id`/`tenant_id` (their separate Run 21u follow-ups are listed in Section 8 under their own independent repo gates).
 
@@ -467,34 +467,53 @@ Make `KYPOST_BODY_OBJECT_THRESHOLD` env-configurable (hosted multi-tenant only; 
 1. **Three non-superuser roles (least privilege):**
    - **`kypost_owner`** (`NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`): owns schemas `kypost_mail`, `kypost_user_state`, `kypost_rls` and all tables, sequences, indexes, and triggers. Assumed only by `kypost_migrator` during migrations.
    - **`kypost_sysfn`** (`NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS`): owns **only** the 2 capability verifiers (`kypost_rls.verified_*_cap`) and the 8 audited `SECURITY DEFINER` system functions below. Granted **explicit minimal table DML** (read-only on routing/usage/queue/scope-key tables; `INSERT` on `body_tombstones`; `UPDATE`/`DELETE` ONLY on purge target tables; **zero `CREATE`, `ALTER`, `DROP`, `TRUNCATE`**; zero `SELECT` on `messages.subject`/`message_bodies.raw`).
-   - **`kypost`** (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`): runtime application role. Granted `USAGE` (**never `CREATE`**) on `kypost_mail`, `kypost_user_state`, `kypost_rls`, and fixed app schemas; `SELECT, INSERT, UPDATE, DELETE` on tenant tables (gated by `FORCE ROW LEVEL SECURITY`); `USAGE` on `kypost_mail.mailbox_dirty_seq`; `EXECUTE` on the 2 capability verifiers and 8 `sys_*` functions; **zero privileges on `kypost_rls.scope_keys`**.
+   - **`kypost`** (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`): runtime application role. Configured with server-side PG18 lifetime bounds:
+     ```sql
+     ALTER ROLE kypost SET statement_timeout = '30s';
+     ALTER ROLE kypost SET idle_in_transaction_session_timeout = '15s';
+     ALTER ROLE kypost SET transaction_timeout = '60s';
+     ```
+     Granted `USAGE` (**never `CREATE`**) on `kypost_mail`, `kypost_user_state`, `kypost_rls`, and fixed app schemas; `SELECT, INSERT, UPDATE, DELETE` on tenant tables (gated by `FORCE ROW LEVEL SECURITY`); `USAGE` on `kypost_mail.mailbox_dirty_seq`; `EXECUTE` on the 2 capability verifiers and 8 `sys_*` functions; **zero privileges on `kypost_rls.scope_keys`**.
    - **Schema lock-down (pinned in PR 1 migration):** `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` and `REVOKE ALL ON SCHEMA kypost_mail, kypost_user_state, kypost_rls, kypost_tenancy FROM PUBLIC;`. Every schema in any function body is owned by `kypost_owner` (or the existing fixed-schema owner) with `CREATE` denied to `kypost` and `PUBLIC`.
 
-2. **Why raw custom GUCs are NOT trusted — and how capability-bound RLS works:**
-   Custom GUCs (`SET LOCAL kypost.org_id = ...`) are freely settable by any session on a `kypost` connection; checking `current_setting('kypost.org_id')` directly only defends against accidental missing `WHERE` clauses, not forged `SET` statements. Instead:
+2. **Why raw custom GUCs are NOT trusted — and how single-call capability-bound RLS with transaction-lifetime enforcement works:**
+   Custom GUCs (`SET LOCAL kypost.org_id = ...`) are freely settable by any session on a `kypost` connection; checking `current_setting('kypost.org_id')` directly only defends against accidental missing `WHERE` clauses, not forged `SET` statements. Furthermore, checking expiry against `transaction_timestamp()` alone would allow a transaction opened before `exp` to outlive `exp` (and `statement_timeout` does not bound multi-statement transactions, while `transaction_timeout` is `PGC_USERSET`). Instead:
    - Private table `kypost_rls.scope_keys(key_id SMALLINT PRIMARY KEY, secret BYTEA NOT NULL, active BOOLEAN NOT NULL, expires_at BIGINT NOT NULL)` (owned by `kypost_owner`; `SELECT` granted **only** to `kypost_sysfn`; zero grants to `kypost` or `PUBLIC`) holds overlapping 256-bit HMAC signing keys shared only with the Go `ScopedTx` signer (from K8s Secret / `SecretDir`, supporting zero-downtime key rotation via `key_id`).
-   - Two tiny `STABLE SECURITY DEFINER` functions owned by `kypost_sysfn` with `SET search_path = pg_catalog` and **pure `pg_catalog.sha256()` RFC 2104 HMAC-SHA256** (zero external extension required) verify `(kind, org_id, entity_id, exp, kid, mac)` from the transaction's GUCs over an unambiguous **length-prefixed canonical input** (`'v1' || int4_be(len(kind)) || kind || int4_be(len(org_id)) || org_id || int4_be(len(entity_id)) || entity_id || int8_be(exp) || int2_be(kid)`), check `pg_catalog.transaction_timestamp()` so expiry is genuinely `STABLE` (`tx_unix <= exp <= tx_unix + 120`, avoiding mid-transaction expiry under `statement_timeout = 60s`), compare the 32-byte MAC via constant-time XOR-fold over `get_byte`, and **return the verified `(org_id, entity_id)` tuple — or `(NULL, NULL)` on any missing, forged, expired, or wrong-kind token**:
+   - Two tiny `STABLE SECURITY DEFINER` composite-returning functions owned by `kypost_sysfn` (`kypost_rls.verified_mailbox_cap() RETURNS TABLE(org_id TEXT, mailbox_id TEXT)` and `kypost_rls.verified_scope_cap() RETURNS TABLE(org_id TEXT, scope_id TEXT)`) with `SET search_path = pg_catalog` and **pure `pg_catalog.sha256()` RFC 2104 HMAC-SHA256** verify `(kind, org_id, entity_id, exp, kid, mac)` over an unambiguous **length-prefixed canonical input** (`'v1' || int4_be(len(kind)) || kind || int4_be(len(org_id)) || org_id || int4_be(len(entity_id)) || entity_id || int8_be(exp) || int2_be(kid)`), compare the 32-byte MAC via constant-time XOR-fold over `pg_catalog.get_byte`, and enforce **three non-overridable wall-clock & transaction-lifetime bounds** using strictly `STABLE` PostgreSQL built-ins — `tx_start_unix = floor(extract(epoch from pg_catalog.transaction_timestamp()))::bigint` and `stmt_unix = floor(extract(epoch from pg_catalog.statement_timestamp()))::bigint` (unlike `transaction_timestamp()`, `statement_timestamp()` advances to current wall-clock time at the start of **every** new SQL statement in an open transaction while keeping `STABLE` volatility 100% truthful for `InitPlan` optimization):
+     1. **`stmt_unix <= exp`** — advances on every statement inside an open transaction; holding a transaction open past `exp` immediately fails even if the session ran `SET LOCAL transaction_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0;`.
+     2. **`stmt_unix - tx_start_unix <= 60`** — hard unforgeable 60 s ceiling on transaction age enforced inside the verifier itself (matching `kypost`'s `transaction_timeout = '60s'` default, immune to session `SET`).
+     3. **`exp <= tx_start_unix + 60` AND `exp <= stmt_unix + 60`** — rejects any overlong capability that a single bounded transaction could outlive or replay beyond 60 s.
+     On any failure, the verifier returns `(NULL, NULL)`.
+   - **Single composite-returning call per policy clause (never calling the verifier twice in `USING`):**
      ```sql
-     -- Pure conjunctive RLS bound ONLY to verified capability outputs (never raw current_setting!):
      ALTER TABLE kypost_mail.messages ENABLE ROW LEVEL SECURITY;
      ALTER TABLE kypost_mail.messages FORCE ROW LEVEL SECURITY;
 
      CREATE POLICY tenant_mailbox_iso ON kypost_mail.messages
          FOR ALL TO kypost
          USING (
-             org_id     = (SELECT v.org_id     FROM kypost_rls.verified_mailbox_cap() AS v)
-         AND mailbox_id = (SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v)
+             (org_id, mailbox_id) = (
+                 SELECT v.org_id, v.mailbox_id
+                 FROM kypost_rls.verified_mailbox_cap() AS v
+             )
          )
          WITH CHECK (
-             org_id     = (SELECT v.org_id     FROM kypost_rls.verified_mailbox_cap() AS v)
-         AND mailbox_id = (SELECT v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v)
+             (org_id, mailbox_id) = (
+                 SELECT v.org_id, v.mailbox_id
+                 FROM kypost_rls.verified_mailbox_cap() AS v
+             )
          );
      ```
-     *(Analogous policy on every table in `kypost_user_state` calling `kypost_rls.verified_scope_cap()`.)*
-   - **Why this defeats both direct GUC forgery AND mid-query `set_config` attacks:**
-     - If SQL running as `kypost` executes `SET LOCAL kypost.org_id = 'victim'; SET LOCAL kypost.mailbox_id = 'vmbx';`, `verified_mailbox_cap()` fails MAC verification and returns `(NULL, NULL)` → `org_id = NULL` evaluates `UNKNOWN` → **0 rows read, `42501` on write**.
-     - Even if SQL inside a valid Tenant A transaction tries a mid-query `set_config('kypost.org_id', 'victim', true)` race, `org_id`/`mailbox_id` are compared strictly against the `InitPlan` output `v` (which can **only** ever be Tenant A or `NULL`, never `'victim'`).
-     - Because `(SELECT v.org_id ...)` and `(SELECT v.mailbox_id ...)` are uncorrelated `STABLE` scalar `InitPlan`s, PostgreSQL evaluates the HMAC **once per query** (~1 µs) and passes the resulting scalar parameters into both B-tree `Index Cond` and PG18 **Run-Time Partition Pruning** (verified under `force_generic_plan` in Layer 4!).
+     *(Analogous single-call policy on every table in `kypost_user_state` calling `kypost_rls.verified_scope_cap()`.)*
+   - **Verified call-count & security invariants:**
+     - **Call count (honest & empirically verified in B1):** Because `(org_id, mailbox_id) = (SELECT v.org_id, v.mailbox_id FROM ...)` compiles to a single multi-column uncorrelated `InitPlan` returning `($0, $1)` and decomposing to `org_id = $0 AND mailbox_id = $1`:
+       - `SELECT`, `INSERT`, and `DELETE` invoke `verified_*_cap()` **exactly once per statement** (never per row).
+       - `UPDATE` evaluates `USING` and `WITH CHECK`, invoking `verified_*_cap()` **at most twice per statement** (1 per policy clause, never per row).
+       - **B1** (`track_functions = 'all'` via `pg_stat_user_functions`) and **B2** (`EXPLAIN (ANALYZE, FORMAT JSON)`) explicitly verify both the call-count ratio (`1.0` on `SELECT`/`INSERT`/`DELETE`, `≤ 2.0` on `UPDATE`), verifier microsecond latency, and PG18 Run-Time Partition Pruning (`Subplans Removed = 15`) under `force_generic_plan`! (If PG18 `partprune.c` ever requires explicit scalar bindings for generic-plan hash pruning on composite `SubLink`, B2 catches it in PR 1 before PR 2 begins.)
+     - **Why this defeats direct GUC forgery, mid-query `set_config`, and held-transaction replay:**
+       - `SET LOCAL kypost.org_id = 'victim'; SET LOCAL kypost.mailbox_id = 'vmbx';` → MAC fails → `(NULL, NULL)` → `(org_id, mailbox_id) = (NULL, NULL)` is `UNKNOWN` → **0 rows read, `42501` on write**.
+       - Mid-query `set_config('kypost.org_id', 'victim', true)` inside a valid Tenant A transaction → `InitPlan` output `($0, $1)` can **only** ever be Tenant A or `(NULL, NULL)`, never `'victim'`.
+       - Transaction held open past `exp` (even after `SET LOCAL transaction_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0;`) → next statement re-evaluates the `InitPlan`, reads live `statement_timestamp()`, sees `stmt_unix > exp` (or `stmt_unix - tx_start_unix > 60`), returns `(NULL, NULL)` → **0 rows read, `42501` on write**.
    - **Shared mailboxes:** Extra/shared mailboxes share the same `org_id`; after `kypost_tenancy.mailbox_members` authorizes access, `ScopedTx` mints a capability for `(org_id, extra_mailbox_id)`. Zero special-case policy branches.
 
 3. **Hardened catalog of 8 `SECURITY DEFINER` system functions:**
@@ -519,9 +538,10 @@ Make `KYPOST_BODY_OBJECT_THRESHOLD` env-configurable (hosted multi-tenant only; 
 - **`TestSharedTableRLSRejectsCrossTenantAndGUCForgery`** (runs against real PG18 as `kypost` `NOBYPASSRLS` with `pool_size = 1`):
   1. **Direct GUC forgery test (mandatory):** `kypost` executes `SET LOCAL kypost.org_id = '<tenantB>'; SET LOCAL kypost.mailbox_id = '<mbxB>'; SELECT * FROM kypost_mail.messages;` (and every other tenant table) → **0 rows returned**; `INSERT`/`UPDATE`/`DELETE` → SQLSTATE `42501`.
   2. **Forged / expired / wrong-kind capability test:** forged MAC, `exp < now`, or a valid `scope` capability presented to `kypost_mail.*` → **0 rows** / `42501`.
-  3. **Mid-query `set_config` race test:** inside a valid Tenant A `ScopedTx`, executing `SELECT * FROM kypost_mail.messages WHERE pg_catalog.set_config('kypost.org_id', '<tenantB>', true) IS NOT NULL` never returns a Tenant B row.
-  4. **Key confidentiality test:** `SELECT * FROM kypost_rls.scope_keys` as `kypost` fails with `42501 permission denied`.
-  5. **Missing-predicate, pool-reuse (`pool_size=1`), immutability (`UPDATE SET org_id`), and unauthorized `sys_purge_*` tests:** all fail closed (`0` rows / `42501`).
+  3. **Held-transaction expiry & lifetime enforcement test (`TestCapabilityRefusedWhenTransactionHeldPastExpiry`, mandatory):** Open a transaction as `kypost` with a short-lived capability (`exp = now + 2s`), confirm `SELECT` returns Tenant A's rows, then hold the same transaction open past `exp` (testing both default role timeouts and explicit `SET LOCAL transaction_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0;` override) → subsequent `SELECT` returns **0 rows** and `INSERT`/`UPDATE` fails with `42501`. Also verify capabilities with `exp > tx_start + 60s` are rejected immediately and role defaults terminate idle/overlong transactions with `25P03`/`25P04`.
+  4. **Mid-query `set_config` race test:** inside a valid Tenant A `ScopedTx`, executing `SELECT * FROM kypost_mail.messages WHERE pg_catalog.set_config('kypost.org_id', '<tenantB>', true) IS NOT NULL` never returns a Tenant B row.
+  5. **Key confidentiality test:** `SELECT * FROM kypost_rls.scope_keys` as `kypost` fails with `42501 permission denied`.
+  6. **Missing-predicate, pool-reuse (`pool_size=1`), immutability (`UPDATE SET org_id`), and unauthorized `sys_purge_*` tests:** all fail closed (`0` rows / `42501`).
 - **`TestSharedTablePreparedPlanPruningAndIndexUse`** (runs via real `pgxpool` with prepared statements enabled as `kypost` `NOBYPASSRLS`):
   - Runs `EXPLAIN (ANALYZE, FORMAT JSON)` on every hot query across `messages`, `message_bodies`, `changes`, `decisions`, `processed` — testing **both** with explicit `WHERE org_id = $1 AND mailbox_id = $2` and relying solely on the capability RLS predicate — plus all 8 `SECURITY DEFINER` functions, under **(a) `force_custom_plan`**, **(b) `force_generic_plan`**, and **(c) default `auto` after ≥ 10 repeated prepared executions**.
   - Asserts `Subplans Removed == 15` (1 of 16 hash partitions scanned), active-week pruning on `decisions`, and Index Scan (zero `Seq Scan`).
@@ -538,18 +558,56 @@ Building on KyPost's existing `tenancy_purge.go` and `tenancy_restore.go`, every
 | **3. `s3_objects_deleted`** | Deletes all current objects under `<cell>/<org>/` (or member `<cell>/<org>/<mailbox>/`) via `objects.RemoveAll`, sweeps matching `body_tombstones`/`body_orphans` rows, and confirms **0 remaining live objects** via `ListObjectsV2` prefix verification. Records `storage_erasure_due_at = s3_deleted_at + max(s3_version_lifecycle_days, pgbackrest_retention_days)` (35 days hosted default) and appends a signed completion record to the independent erasure ledger. | `org_purges.s3_deleted_at`, `state = 's3_objects_deleted'`, `storage_erasure_due_at`, `backup_audit` row (`outcome = 's3_verified'`, `remaining_objects = 0`), independent erasure-ledger completion receipt written. |
 | **4. `backups_expired`** *(terminal)* | Reached once `now >= storage_erasure_due_at` AND verified that the oldest retained `pgBackRest` snapshot and S3 noncurrent-version lifecycle cutoff postdate `s3_deleted_at`. | `org_purges.backups_expired_at`, `state = 'backups_expired'`, `backup_audit` row (`outcome = 'backups_expired'`). |
 
-**Surviving Backup Restore (Independent Erasure Ledger + Mandatory Restore Reconciliation):**
-Restoring a `pgBackRest` snapshot taken before an erasure would otherwise resurrect deleted DB rows and dangling S3 pointers. KyPost prevents resurrection through two independent mechanisms enforced during its mandatory restore hold (`tenancy.FenceRestored` + `restore_reads`):
-1. **Independent deletion ledger outside the DB backup boundary:**
-   - Whole-org and member erasures are authoritatively retained in **KyIdentity** (`GET /api/suite/orgs` `deleted` and `GET /api/suite/erased`, separate DB/cluster).
-   - In addition, KyPost writes append-only signed JSON erasure records (covering whole-org/member purges **and** user-initiated immediate message expunges with S3 object keys) to a separate S3 prefix/bucket excluded from DB rollback (`<erasure-ledger-bucket>/<cell>/ledger/<YYYY-MM>/<id>.json`, retention ≥ 13 months, object-lock/append-only).
-2. **Mandatory restore reconciliation before hold release (`tenancy_restore.go`):**
-   - After any DB restore, KyPost boots with client traffic held (`503`) until reconciliation completes:
-     1. Reads KyIdentity `/api/suite/orgs` + `/api/suite/erased` from revision 0 **and** reads all cell erasure-ledger records timestamped after the restored DB's recovery LSN/timestamp.
-     2. Re-runs States `1 → 3` for every post-snapshot org/member erasure (re-blocking admission, re-deleting resurrected DB rows in `kypost_mail`/`kypost_user_state`/`volumes`, re-running `objects.RemoveAll` + `ListObjectsV2` check, and re-creating `address_tombstones` + `purged_mailboxes`).
-     3. Re-applies post-snapshot immediate message expunges from the ledger and reconciles `kypost_mail.bodies` against S3 (any restored `bodies` row whose S3 object was already permanently deleted post-snapshot is transitioned to `body_state = 0` tombstone instead of serving broken reads).
-     4. Records `restore_reads` and permits staff hold release **only** after all replayed purges reach `s3_objects_deleted` with zero residual rows/objects.
-   - **Mandatory test (`TestRestoreReappliesPostSnapshotErasuresAndS3Deletes`):** Snapshots PG + S3, completes an org erasure + a single-message immediate expunge, restores the pre-erasure PG snapshot, runs restore reconciliation, and asserts 0 resurrected DB rows, 0 live S3 objects, intact 13-month address tombstones, and blocked hold release if reconciliation is incomplete.
+**Surviving Backup Restore (Independent Erasure Ledger Specification + Mandatory Restore Reconciliation):**
+Restoring a `pgBackRest` snapshot taken before an erasure would otherwise resurrect deleted DB rows and dangling S3 pointers. KyPost prevents resurrection via an **Independent Erasure Ledger** paired with KyIdentity and mandatory restore hold reconciliation (`tenancy.FenceRestored` + `restore_reads`):
+
+1. **Ledger Record Schema & Field-Level PII / Sensitivity Classification:**
+   Each erasure transition (`intent` at State 1, `s3_deleted` at State 3, and immediate user message expunges) writes an immutable JSON object at `<cell>/<YYYY-MM>/<event_id>.json`:
+   ```json
+   {
+     "version": 1,
+     "event_id": "01J...",
+     "cell": "heuc1",
+     "kind": "org_purge | member_purge | message_expunge",
+     "phase": "intent | s3_deleted",
+     "recorded_at_unix": 1797782400,
+     "org_id": "org_...",
+     "scope_hash": "hex(HMAC-SHA256(ledger_hmac_key, kind || org_id || subject_or_mailbox_id))",
+     "mailbox_ids": ["mbx_..."],
+     "object_keys_sealed": "base64(AEAD_Encrypt(ledger_aead_key, json_array_of_s3_keys))",
+     "address_tombstones": ["hex(HMAC-SHA256(tombstone_key, lower_address))"],
+     "db_lsn_at_intent": "0/1A2B3C4D",
+     "sig": "hex(Ed25519_Sign(cell_ledger_signing_key, canonical_payload))"
+   }
+   ```
+
+   | Field(s) | PII / Sensitivity Classification | Protection & Rationale |
+   |---|---|---|
+   | `version`, `event_id`, `cell`, `kind`, `phase`, `recorded_at_unix`, `db_lsn_at_intent`, `sig` | **Operational metadata (Non-PII)** | Ordering and authenticity metadata only. |
+   | `org_id`, `mailbox_ids` | **Pseudonymous tenant/entity IDs (Internal-sensitive)** | Opaque random identifiers (no email, name, subject, or IP); restricted to private bucket + IAM because erasure timing/volume is sensitive. |
+   | `scope_hash`, `address_tombstones` | **Keyed pseudonymous digests (Sensitive, non-reversible without key)** | `HMAC-SHA256` using dedicated keys (`TombstoneKey` / `ledger_hmac_key`); zero plaintext addresses or subjects. |
+   | `object_keys_sealed` | **Sensitive structural metadata (AEAD-encrypted)** | S3 object keys (`<cell>/<org>/<mailbox>/<obj>`) are application-layer AEAD-encrypted with a dedicated cell `ledger_aead_key` (distinct from `volumes.PurgeKey` so restore reconciliation can still decrypt object keys after the org data key is destroyed, and distinct from DB secrets). Zero message content or headers ever enter the ledger. |
+
+2. **Encryption, Integrity & Split Least-Privilege Access Controls:**
+   - **Confidentiality & integrity:** Bucket SSE-KMS/SSE-S3 **plus** application-layer AEAD on `object_keys_sealed` (rotated annually with key-version prefix) and `Ed25519` signature (`sig`) verified on every restore read (unsigned/tampered entries abort reconciliation loudly).
+   - **Split IAM credentials (distinct from the mail-body bucket credentials):**
+     - Runtime `kypost` pods hold **`erasure-ledger-writer`**: **`s3:PutObject` ONLY** (append-only; **NO `s3:DeleteObject`, NO `s3:DeleteObjectVersion`, NO `s3:PutObjectRetention`, NO `s3:PutBucketLifecycle`**).
+     - Restore reconciliation holds **`erasure-ledger-reader`**: **`s3:ListBucket` + `s3:GetObject` ONLY** (read-only).
+
+3. **Durability Independent of Both the DB AND the Reconciled Mail-Body S3 Bucket:**
+   - **Authoritative copy #1 (org & member erasures):** **KyIdentity** (`GET /api/suite/orgs` `deleted` and `GET /api/suite/erased`), running on an independent database/service outside KyPost's Patroni cluster and `pgBackRest` backup repository.
+   - **Independent copy #2 (all erasures incl. immediate message expunges & S3 object keys):** Dedicated **separate S3 bucket in an isolated storage account/project** — separate from both the `pgBackRest` repository bucket AND the KyPost mail-body S3 bucket it reconciles — configured with **S3 Object Lock (Compliance/Governance mode, 13-month retention)** + versioning. Neither a Patroni DB restore nor a mail-body bucket incident can roll back or erase the ledger.
+
+4. **Failure & Recovery Behavior If the Ledger Is Unavailable or Rolled Back:**
+   - **During live erasure:** **Fail-closed** — if writing the State 1 `intent` record fails, `StartPurge` / immediate-expunge retries with backoff and **refuses to advance from `admission_blocked` to `db_rows_removed`** (users remain blocked; no live DB rows are removed without durable external intent).
+   - **During restore hold (`FenceRestored`):** **Fail-closed** — if KyIdentity OR the S3 erasure ledger is unreachable or fails `Ed25519` signature verification, `restore_reads` cannot be recorded and client traffic stays held (`503`).
+   - **Catastrophic recovery if the S3 erasure-ledger bucket itself is permanently lost or rolled back:**
+     1. **Org & member erasures still survive 100%** via **KyIdentity** (`/api/suite/orgs` + `/api/suite/erased` from revision 0), which replays `volumes.PurgeKey`, DB deletes, `objects.RemoveAll`, and 13-month tombstones independently of the S3 ledger.
+     2. **Individual message expunges:** Operators execute an explicit, audited fallback (`kypost-server reconcile-s3-orphans --confirm-ledger-lost`) that cross-checks `kypost_mail.bodies` against the mail-body bucket (transitioning any deleted-object row to `body_state = 0` tombstone), writes a critical `backup_audit` incident (`outcome = 'ledger_lost_manual_override'`), and requires explicit dual-operator/owner sign-off to release the restore hold.
+
+5. **Mandatory Restore Reconciliation Gate & Test:**
+   - Before `restore_reads` allows releasing the hold, KyPost replays States `1 → 3` for every post-snapshot erasure from KyIdentity + the S3 erasure ledger, reconciles immediate expunges and missing S3 objects, and verifies 0 resurrected DB rows and 0 live S3 objects.
+   - **Mandatory test (`TestRestoreReappliesPostSnapshotErasuresAndS3Deletes`):** Snapshots PG + S3, completes an org erasure + single-message immediate expunge, restores the pre-erasure PG snapshot, verifies hold blocks release when the ledger is unreachable or tampered, runs full reconciliation, and asserts 0 resurrected DB rows, 0 live S3 objects, and intact 13-month address tombstones.
 
 ### 4.3 E2EE / Sealed Data, Privacy, and Threading Tokens
 
@@ -576,25 +634,47 @@ Restoring a `pgBackRest` snapshot taken before an erasure would otherwise resurr
 
 ## 5. Pre-Launch Migration Plan
 
-### 5.1 Rollback & Recovery-Point Boundary (Explicit & Honest)
+### 5.1 Rollback Boundary, Hard Total Phase A Hold Budget & RFC 5321 Retry Coverage
 
-Pre-launch, there are zero paying customers (only UAT's 1,001 `lt21u` orgs and staging; fresh production cells bootstrap natively on `shared_v2` with **0 minutes of migration**). We therefore use a short maintenance window with an explicit **Bounded Pre-Traffic Acceptance Window** before the point of no return:
+Pre-launch, there are zero paying customers (only UAT's 1,001 `lt21u` orgs and staging; fresh production cells bootstrap natively on `shared_v2` with **0 minutes of migration**). We use a short maintenance window split into two explicit phases with a **hard total Phase A hold budget** covering scale-down, copy, verification, cutover fence, **and** the bounded pre-traffic acceptance checklist:
 
-- **Phase A — Migration + Bounded Pre-Traffic Acceptance Window (External traffic HELD — RPO = 0, rollback < 10 s):**
-  - Client HTTP ingress returns `503 Retry-After` and Maddy MX defers `451` throughout copy, verification, **and** live acceptance testing.
-  - Because zero external writes occur during Phase A and legacy `kypost_f_*` schemas are never mutated, aborting at any point in Phase A rolls back with **zero data loss (RPO = 0)** in **< 10 seconds** (restore `USAGE` on `kypost_f_*`, delete `storage_layout` key, `DROP SCHEMA kypost_mail, kypost_user_state, kypost_rls, kypost_migration CASCADE`, redeploy legacy image).
+- **Phase A — Full Write Freeze + Copy/Verify + Bounded Pre-Traffic Acceptance Window (External traffic HELD — RPO = 0, rollback < 10 s):**
+  - Client HTTP ingress returns `503 Retry-After: 300` (sessions stay intact; never `401`) and Maddy MX responds `451 4.7.1 Temporary maintenance; please retry` across the **entire** Phase A duration.
+  - **Hard Total Phase A Hold Budgets (wall clock from traffic hold to Go/No-Go):**
+    - **UAT (`heuc1-uat`, 1,001 `lt21u` orgs, ~1–2 GiB):** Copy + verify cutoff **≤ 10 min** (target ~1–2 min) + acceptance checklist **≤ 5 min** → **Hard Total Phase A Hold Budget = `15 minutes`**.
+    - **Hypothetical large cell (up to 10k mailboxes / ~100 GiB, calibrated by B5):** Copy + verify cutoff **≤ 35 min** (target ~15–20 min) + acceptance checklist **≤ 5 min** + 5 min margin → **Hard Total Phase A Hold Budget = `45 minutes`**. (If B5 projects copy + verify > 35 min for a target cell, do **not** run an offline window — split/rebalance first.)
+    - **Fresh production cells:** **`0 minutes`** (native `shared_v2` bootstrap).
+  - **Deterministic Operator Abort Rule on Budget Breach:** A countdown timer starts when ingress goes `503` / MX goes `451`. If copy + verify is incomplete at `T + (Total Budget − 5 min)`, OR any acceptance check fails, OR Go/No-Go has not cleared at **`T + Total Budget`**: **ABORT immediately** → run the **Source-Change Proof** (Section 5.2, Steps 3 & 7) confirming zero legacy mutations → execute `< 10 s` **RPO = 0 rollback** (drop `kypost_mail`, `kypost_user_state`, `kypost_rls`, `kypost_migration`, delete any reserved `canary_org_id` test rows if present, remove `storage_layout`, restore `USAGE`/`LOGIN` on legacy `kypost_f_*`, redeploy legacy image) → **reopen traffic on legacy**. Never stretch a failing maintenance window past its hard hold budget; diagnose offline from `kypost_migration.table_checkpoints`.
+  - **RFC 5321 External Sender Retry Coverage:** Under **RFC 5321 §4.5.4.1**, compliant sending MTAs retry transient `451` deferrals for **at least 4–5 days**, with an RFC-recommended initial retry interval of ≥ 30 min (in practice, Gmail, Microsoft 365/Exchange Online, Amazon SES, Fastmail, and Postfix perform first retries within **1–15 minutes** and continue exponentially over 24–72+ hours). A **15-minute hard cap on UAT (45 minutes absolute ceiling on a 100 GiB cell)** is **> 100× shorter** than RFC 5321's minimum retry window and sits inside the first 1–2 retry attempts of major senders — guaranteeing **zero bounced or lost inbound mail** whether Phase A commits or aborts back to legacy.
 - **Phase B — Post-Cutover (External traffic OPEN — explicit RPO disclosure):**
-  - Once external traffic opens, **rollback = `pgBackRest` restore to the pre-window backup**, which explicitly has **RPO = pre-window backup timestamp** (any live client writes committed after Phase B opened would be lost; deferred inbound MX mail retries automatically).
-  - **Policy:** Legacy `kypost_f_*` schemas remain untouched and revoked from `kypost` until an explicit post-soak operator decision runs `--drop-legacy --confirm`. If a migration of this class were ever required *post-launch* on paying customers, a tested reverse-CDC change-capture stream back to legacy schemas (or forward-only remediation) would be mandatory — which is why this redesign is gated **pre-launch**.
+  - Once external traffic opens, **rollback = `pgBackRest` restore to the pre-window backup**, which explicitly has **RPO = pre-window backup timestamp** (live client writes committed after Phase B opened would be lost).
+  - **Policy:** Legacy `kypost_f_*` schemas remain untouched and revoked from `kypost` until an explicit post-soak operator decision runs `--drop-legacy --confirm`. If this migration were ever required *post-launch* on paying customers, a tested reverse-CDC change-capture stream back to legacy schemas (or forward-only remediation) would be mandatory — which is why this redesign MUST land pre-launch.
 
-### 5.2 Execution Steps (`kypost-server migrate-shared-tables`)
+### 5.2 Exhaustive Legacy Writer Freeze, Source-Change Proof & Execution Steps (`kypost-server migrate-shared-tables`)
+
+#### Complete Inventory & Multi-Layer Fence of Every Legacy-Schema Writer (Active for ALL of Phase A)
+
+Verified from `ky-kubernetes` (`origin/master:cell/apps/render.py`) and `KyPost-Server`:
+
+| Legacy Writer / Trigger | Phase A Fence Mechanism |
+|---|---|
+| **`kypost` Deployment** (API replicas: REST/IMAP, `/api/auth/oidc/backchannel-logout`, suite directory & SES/SNS webhooks, purge endpoints) | Traefik maintenance middleware (`503 Retry-After: 300`) + scale Deployment to `0` during copy/verify; acceptance-window canary pods run with legacy `kypost_f_*` schemas `REVOKE`d at PG ACL level. |
+| **`kypost-daemon` Deployment** (poller, native outbox, scheduled sends, snoozes, `SweepBodies`, retention cleanup, `runPurges`) | Scale Deployment to `0` for copy/verify; acceptance-window pods run `shared_v2`-only with legacy schemas `REVOKE`d. |
+| **`kypost-receiving` Deployment & `kypost-mx-<hid>` (Maddy MX)** | Scale `kypost-receiving` to `0` (verified Maddy MX returns `451 4.7.1` on receiving unavailable, deferring inbound SMTP cleanly without DB access). |
+| **External webhooks / callers** (KyIdentity backchannel logout & directory push, Amazon SES/SNS feedback, billing/provisioning hooks) | Blocked at Traefik (`503`) + `kypost` scaled to `0`; all callers natively retry on `503`. |
+| **K8s CronJobs, maintenance Jobs & ad-hoc admin sessions** | Suspend all KyPost `CronJob`s (`spec.suspend = true`), verify zero running KyPost `Job` pods, and enforce the hard DB-role lock below. |
+| **Hard PostgreSQL Role & ACL Fence (defense-in-depth)** | Execute `ALTER ROLE kypost NOLOGIN;` + `pg_terminate_backend` on all `kypost` sessions for all of copy + verify (making it **physically impossible** for any forgotten pod, job, or cron using `kypost` to write). Before re-enabling `ALTER ROLE kypost LOGIN` for the pre-traffic canary acceptance window, **first `REVOKE USAGE` and `REVOKE ALL ON ALL TABLES` on every `kypost_f_*` schema from `kypost`** so legacy schemas remain 100% write-locked for the **entire** Phase A duration. |
+
+#### Step-by-Step Runbook
 
 1. **Live Pre-Flight (`--check`, read-only, before window):**
    - Verifies PG ≥ 18, `kypost_owner`/`kypost_sysfn`/`kypost` role separation (`kypost` `NOBYPASSRLS`), `kypost_rls.scope_keys` loaded, and PG disk headroom ≥ 2.5× current `kypost_f_*` size.
    - Maps every settled `kypost_catalog.stores` entry (`kind IN ('mailbox','state')`, excluding root `state/state.db`) to `(org_id, entity_id)` via `kypost_tenancy.user_orgs` + `kypost_native_authority.mailboxes`; aborts on any orphan.
    - **31-table emptiness guard:** Verifies all 31 root-only tables across every per-user `state.db` have `0` rows (aborts loudly otherwise).
 2. **Pre-Window Backup:** Take and verify a full `pgBackRest` backup + confirm WAL archiving.
-3. **Enter Maintenance Window (External Traffic Held):** Scale `kypost` API/daemon/receiving pods to `0`; confirm zero active `kypost` write sessions; hold ingress (`503`) and Maddy MX (`451`).
+3. **Enter Maintenance Window, Fence All Writers & Record Freeze Marker (Countdown Timer Starts):**
+   - Apply every writer fence in the table above (Traefik `503`, Maddy `451`, scale `kypost`/`kypost-daemon`/`kypost-receiving` to `0`, suspend CronJobs, `ALTER ROLE kypost NOLOGIN` + `pg_terminate_backend`, confirm `0` non-migrator sessions in `pg_stat_activity`).
+   - **Record Legacy Source Freeze Marker (`kypost_migration.freeze_marker`):** Capture cluster `pg_current_wal_lsn()`, `pg_stat_user_tables` write-counter baseline (`n_tup_ins + n_tup_upd + n_tup_del`) across all `kypost_f_*` schemas and the 7 fixed schemas, and per-legacy-table `(row_count, max_xmin)` (`MAX(xmin::text::bigint)`).
 4. **Provision Target Schemas & Checkpoint Tables (`kypost_owner`):**
    - Apply `kypost_mail`, `kypost_user_state`, `kypost_rls`, `FORCE RLS`, 8 hardened `SECURITY DEFINER` functions, and persisted chunk-level checkpoint tables:
      ```sql
@@ -629,16 +709,17 @@ Pre-launch, there are zero paying customers (only UAT's 1,001 `lt21u` orgs and s
    - **No unbounded `string_agg`:** For every `(legacy_schema, table_name)`, streams bounded **1,000-row** keyset-ordered chunks from both source and target and computes an **unambiguous, typed, length-prefixed canonical row hash** (`0x00` for `NULL`, `0x01 || int4_be(len) || typed_bytes` per column in fixed ordinal order, with `bytea` bodies pre-hashed via `pg_catalog.sha256(raw)` so large inline payloads stay bounded).
    - Chains each chunk into a persisted rolling digest (`rolling_sha256 = sha256(prev || int4_be(chunk_rows) || chunk_sha256)`) stored in `table_checkpoints` (`src_sha256`, `dst_sha256`, `rows_verified`). Also verifies `mailboxes.records` and `mailboxes.payload_bytes` match legacy `usage` exactly.
    - Marks `table_checkpoints.state = 'verified'` (and `progress.state = 'verified'` once all tables match). **Any single count or chunk-hash mismatch aborts cutover with the exact `(store_path, table_name, chunk_index, src_hash, dst_hash)`.**
-7. **Cutover Fence & Bounded Pre-Traffic Acceptance Window (RPO = 0 Gate):**
-   - Verify `SELECT count(*) FROM kypost_migration.progress WHERE state <> 'verified'` is `0`.
-   - Record `storage_layout = 'shared_v2'` in `kypost_state.meta` (fail-closed binary startup guard) and `REVOKE USAGE` on legacy `kypost_f_*` schemas from `kypost`.
-   - Deploy `shared_v2` pods + revert PgBouncer `server_lifetime=1` → `3600` while **external client ingress (`503`) and MX (`451`) stay held**.
-   - Execute the **bounded pre-traffic acceptance checklist** (target ≤ 5 min):
-     1. Live RLS forgery probe as `kypost` (`SET LOCAL` another tenant's IDs → 0 rows).
+7. **Cutover Fence, Pre-Traffic Acceptance Window & Mandatory Source-Change Proof (RPO = 0 Gate):**
+   - Verify `SELECT count(*) FROM kypost_migration.progress WHERE state <> 'verified'` is `0` AND verify elapsed time `< Total Budget − 5 min` (else abort immediately).
+   - Record `storage_layout = 'shared_v2'` in `kypost_state.meta` (fail-closed startup guard), **`REVOKE USAGE` and `REVOKE ALL ON ALL TABLES` on every legacy `kypost_f_*` schema from `kypost`**, and ONLY THEN run `ALTER ROLE kypost LOGIN;` and deploy `shared_v2` pods + revert PgBouncer `server_lifetime=1 → 3600` while **external client ingress (`503`) and MX (`451`) stay held**.
+   - Execute the **bounded pre-traffic acceptance checklist** (≤ 5 min):
+     1. Live RLS forgery & held-tx expiry probes as `kypost` (`SET LOCAL` another tenant's IDs → 0 rows).
      2. Read-only smoke across sampled migrated orgs (`/api/auth/me`, admission, `List`, `conversations`, `ListLabels`, `ReadUsageMany`, `Changes`).
-     3. End-to-end write/send/receive/flag/purge test on an isolated **synthetic canary org** (zero mutations to migrated orgs).
+     3. End-to-end write/append/flag/search/purge test scoped strictly to a reserved synthetic `kypost_migration_canary` org inside `kypost_mail` + `kypost_user_state` (zero writes to any migrated org in `kypost_f_*` or the 7 fixed schemas; any canary state is cleanly removed on abort).
      4. Live `EXPLAIN` partition-pruning check + PG backend `RssAnon` check.
-   - **Go / No-Go:** Pass → open ingress & MX (entering Phase B). Fail → execute < 10 s **RPO = 0 rollback**!
+   - **Mandatory Source-Change Proof (executed BOTH right before opening traffic AND right before completing any Phase A rollback):**
+     - Re-checks `kypost_migration.freeze_marker`: confirms `pg_stat_user_tables` write-counter delta = `0` across all `kypost_f_*` schemas and non-canary/non-`storage_layout` tables of the 7 fixed schemas, per-legacy-table `(row_count, max_xmin)` is unchanged from Step 3, **and** re-verifies legacy `src_sha256` digests match `kypost_migration.table_checkpoints` (proving **zero bytes changed in any legacy schema** throughout Phase A!). Any discrepancy aborts cutover loudly and alerts the operator to investigate the unfenced writer.
+   - **Go / No-Go (must clear before `T + Total Hold Budget`):** Pass → open Traefik ingress, resume CronJobs, and bring up `kypost-receiving` (entering Phase B). Fail or budget reached → execute `< 10 s` **RPO = 0 rollback** after confirming the Source-Change Proof!
 8. **Post-Soak Legacy Cleanup (`--drop-legacy --confirm`):**
    - Only after 24–72 h soak, green Run 22u, and explicit operator sign-off: drop legacy `kypost_f_*` schemas in throttled 20-schema batches (500 ms pause), delete their rows from `kypost_catalog.stores`, drop `kypost_migration`, and run `VACUUM ANALYZE pg_catalog.pg_class, pg_catalog.pg_attribute, pg_catalog.pg_index, pg_catalog.pg_depend`.
 
@@ -646,12 +727,12 @@ Pre-launch, there are zero paying customers (only UAT's 1,001 `lt21u` orgs and s
 
 > **Important:** UAT's 1,001 `lt21u` orgs hold only ~1–2 GiB of light synthetic mail; exercising org count alone is **not** sufficient proof of production-density migration speed or memory safety. Before PR 5 merges, **Benchmark B5** (Section 7.2) MUST measure migration throughput on a representative **1,000-mailbox / 2M-message / ~15 GiB staging corpus** (including 20k+ message whale mailboxes) on CCX33, validating chunk memory, WAL rate, forced-crash `--resume` compare/repair, and wall time.
 
-| Environment / Dataset | Legacy Schemas | Data Volume | `--check` (Target) | Maintenance Window incl. Acceptance (Target) | Throttled Legacy Drop (Target) |
-|---|---:|---:|---:|---:|---:|
-| **UAT (`heuc1-uat`, 1,001 `lt21u` orgs)** | ~2,000 | ~1–2 GiB | ~15 s | **Target: ~5–7 min** (copy/verify ~1–2 min + ≤ 5 min acceptance) | ~50 s (100 × 500 ms) |
+| Environment / Dataset | Legacy Schemas | Data Volume | `--check` (Target) | Copy+Verify Target / Hard Phase A Hold Budget | Throttled Legacy Drop (Target) |
+|---|---:|---:|---:|---|---|
+| **UAT (`heuc1-uat`, 1,001 `lt21u` orgs)** | ~2,000 | ~1–2 GiB | ~15 s | Target ~1–2 min (+ ≤ 5 min accept) / **Hard cap: `15 min`** | ~50 s (100 × 500 ms) |
 | **PR 5 Staging Data-Volume Benchmark (B5)** | 2,000 | **~15 GiB** (2M msgs, whale boxes) | ~30 s | **Measured in B5** (target < 10 min copy/verify) | ~50 s |
-| **Hypothetical 10k Mailboxes (CCX33)** | 20,000 | ~100 GiB | ~2 min | **Modeled target: ~20–25 min** (extrapolated from B5) | ~8 min |
-| **Fresh Production Cell Launch** | 0 | 0 | N/A | **0 minutes** (native `shared_v2` bootstrap) | N/A |
+| **Hypothetical 10k Mailboxes (CCX33)** | 20,000 | ~100 GiB | ~2 min | Modeled ~15–20 min (+ ≤ 5 min accept) / **Hard cap: `45 min`** | ~8 min |
+| **Fresh Production Cell Launch** | 0 | 0 | N/A | **`0 min`** (native `shared_v2` bootstrap) | N/A |
 
 ---
 
@@ -687,7 +768,7 @@ Pre-launch, there are zero paying customers (only UAT's 1,001 `lt21u` orgs and s
 
 | ID | Benchmark / Test | Environment & Dataset | Measured Targets to Validate |
 |---|---|---|---|
-| **B1** | **Backend RSS & Connection Stability** | PG18 + PgBouncer (`server_lifetime=3600`, 16 and 104 conns), 10,000 mailboxes, 100k mixed requests across all tenants. | `RssAnon` plateaus **≤ 14 MiB** (cap 18 MiB), total 104-conn RAM **≤ 1.5 GiB**, fork rate **< 0.05/s**. |
+| **B1** | **Backend RSS, Connection Stability & Verifier Cost** | PG18 + PgBouncer (`server_lifetime=3600`, 16 and 104 conns, `track_functions = 'all'`), 10,000 mailboxes, 100k mixed requests across all tenants. | `RssAnon` plateaus **≤ 14 MiB** (cap 18 MiB), total 104-conn RAM **≤ 1.5 GiB**, fork rate **< 0.05/s**; `pg_stat_user_functions` proves verifier call ratio **`1.0` per `SELECT`/`INSERT`/`DELETE`**, **`≤ 2.0` per `UPDATE`** (never `O(rows)`), and measures actual `self_time / calls` latency (target **< 50 µs** p95) + delta vs. non-RLS baseline. |
 | **B2** | **Prepared-Plan & Generic-Plan Partition Pruning** | PG18 via real `pgxpool`, `kypost` `NOBYPASSRLS`, capability RLS active; `force_custom_plan`, `force_generic_plan`, and 10+ `auto` execs. | `Subplans Removed = 15` on all 4 hash-partitioned tables; active-week pruning on `decisions`; 0 `Seq Scan` across hot queries & all 8 `sys_*` functions; prepared hit rate **> 99%**. |
 | **B3** | **Max-Cell Growth & Partition Count (16 vs. 32)** | CCX33 PG18 (`shared_buffers=8GB`) seeded to **25,000 mailboxes / 50M `messages` rows** (largest intended cell). | Measure actual `messages` + index GB, `pgstatindex` B-tree height (3 vs 4), p95/p99 `List`/`SetFlags`/`Append`/`Changes`, HOT update ratio, autovacuum cycle time; decide 16 vs 32 hash partitions empirically. |
 | **B4** | **Burst Provisioning & Idle Call Rate** | 1,000-account concurrent directory-sync burst + 10 min idle observation over 1,000+ mailboxes. | `PrepareAccount` **< 2 ms p95 / < 50 ms p99**, **0 `uncertain`** timeouts; idle DB calls **< 10/s**. |
