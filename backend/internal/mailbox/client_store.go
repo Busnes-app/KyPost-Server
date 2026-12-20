@@ -24,6 +24,9 @@ func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 	return m, err
 }
 func (s *Store) metadata(ctx context.Context, folder string, id int64) (Message, error) {
+	if s.shared != nil {
+		return s.metadataShared(ctx, folder, id)
+	}
 	m, err := scanMessage(s.db.QueryRowContext(ctx, "SELECT "+metadataColumns+" FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL", folder, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, ErrNotFound
@@ -32,6 +35,9 @@ func (s *Store) metadata(ctx context.Context, folder string, id int64) (Message,
 	return m, err
 }
 func (s *Store) unreadAfter(ctx context.Context, after int64, limit int) ([]Message, error) {
+	if s.shared != nil {
+		return s.unreadAfterShared(ctx, after, limit)
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+metadataColumns+" FROM messages WHERE folder='INBOX' AND seen=0 AND raw IS NOT NULL AND id>? AND id NOT IN (SELECT message_id FROM imported) ORDER BY id LIMIT ?", after, limit)
 	if err != nil {
 		return nil, err
@@ -76,6 +82,9 @@ func ensureLabelTx(ctx context.Context, tx *sql.Tx, label string) error {
 	return err
 }
 func (s *Store) ensureLabel(ctx context.Context, label string) error {
+	if s.shared != nil {
+		return s.ensureLabelTxShared(ctx, label)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -87,6 +96,9 @@ func (s *Store) ensureLabel(ctx context.Context, label string) error {
 	return tx.Commit()
 }
 func (s *Store) labels(ctx context.Context) ([]string, error) {
+	if s.shared != nil {
+		return s.labelsShared(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	rows, err := s.db.QueryContext(ctx, pick(s.postgres, "SELECT name COLLATE NOCASE FROM labels UNION SELECT value COLLATE NOCASE FROM messages,json_each(messages.labels) WHERE messages.raw IS NOT NULL ORDER BY 1 LIMIT 1001",
@@ -119,6 +131,9 @@ func (s *Store) labels(ctx context.Context) ([]string, error) {
 // editFlags reads and edits within one immediate transaction across processes.
 // The legacy label interface has no folder argument; native IDs are owner-wide.
 func (s *Store) editFlags(ctx context.Context, folder string, id int64, seen *bool, label string, add bool) error {
+	if s.shared != nil {
+		return s.editFlagsShared(ctx, folder, id, seen, label, add)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -139,54 +154,24 @@ func editFlagsTx(ctx context.Context, tx *sql.Tx, folder string, id int64, seen 
 	if err != nil {
 		return err
 	}
-	nextSeen := oldSeen
-	if seen != nil {
-		nextSeen = *seen
-	}
-	labels := []string{}
-	if err = json.Unmarshal([]byte(encoded), &labels); err != nil {
-		return err
-	}
-	if label != "" {
-		next := []string{}
-		found := false
-		for _, old := range labels {
-			if strings.EqualFold(old, label) {
-				found = true
-				if add {
-					next = append(next, old)
-				}
-			} else {
-				next = append(next, old)
-			}
-		}
-		if add && !found {
-			if len(next) >= 100 {
-				return errors.New("too many mailbox labels")
-			}
-			next = append(next, label)
-		}
-		labels = next
-		if add {
-			if err = ensureLabelTx(ctx, tx, label); err != nil {
-				return err
-			}
-		}
-	}
-	sort.Strings(labels)
-	data, err := json.Marshal(labels)
+	nextSeen, data, err := editedFlags(oldSeen, encoded, seen, label, add)
 	if err != nil {
 		return err
 	}
-	if oldSeen == nextSeen && encoded == string(data) {
+	if add && label != "" {
+		if err = ensureLabelTx(ctx, tx, label); err != nil {
+			return err
+		}
+	}
+	if oldSeen == nextSeen && encoded == data {
 		return nil
 	}
-	if encoded == string(data) {
+	if encoded == data {
 		if _, err = tx.ExecContext(ctx, "UPDATE messages SET seen=? WHERE id=?", nextSeen, id); err != nil {
 			return err
 		}
 	} else {
-		if _, err = tx.ExecContext(ctx, "UPDATE messages SET seen=?,labels=? WHERE id=?", nextSeen, string(data), id); err != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE messages SET seen=?,labels=? WHERE id=?", nextSeen, data, id); err != nil {
 			return err
 		}
 	}
@@ -198,6 +183,9 @@ func editFlagsTx(ctx context.Context, tx *sql.Tx, folder string, id int64, seen 
 func (s *Store) createFolder(ctx context.Context, parent, target string) error {
 	if !validFolder(target) {
 		return errors.New("invalid folder")
+	}
+	if s.shared != nil {
+		return s.createFolderShared(ctx, parent, target, false)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -227,6 +215,9 @@ func (s *Store) deleteFolderToParent(ctx context.Context, folder string) error {
 		return errors.New("folder must have a parent mailbox")
 	}
 	parent := folder[:i]
+	if s.shared != nil {
+		return s.deleteFolderToParentShared(ctx, folder, parent)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -304,6 +295,9 @@ func (s *Store) deleteFolderToParent(ctx context.Context, folder string) error {
 
 // Size predicate is evaluated by SQLite before the BLOB crosses into Go.
 func (s *Store) rawWithin(ctx context.Context, folder string, id, limit int64) ([]byte, error) {
+	if s.shared != nil {
+		return s.rawShared(ctx, folder, id, limit)
+	}
 	var raw []byte
 	var size int64
 	var copyID string
@@ -320,4 +314,44 @@ func (s *Store) rawWithin(ctx context.Context, folder string, id, limit int64) (
 		return nil, mailmsg.ErrMessageTooLarge
 	}
 	return s.body(ctx, s.db, id, raw, limit)
+}
+
+// editedFlags applies a seen edit and one label addition or removal to a
+// message's current seen flag and encoded labels.
+func editedFlags(oldSeen bool, encoded string, seen *bool, label string, add bool) (bool, string, error) {
+	nextSeen := oldSeen
+	if seen != nil {
+		nextSeen = *seen
+	}
+	labels := []string{}
+	if err := json.Unmarshal([]byte(encoded), &labels); err != nil {
+		return false, "", err
+	}
+	if label != "" {
+		next := []string{}
+		found := false
+		for _, old := range labels {
+			if strings.EqualFold(old, label) {
+				found = true
+				if add {
+					next = append(next, old)
+				}
+			} else {
+				next = append(next, old)
+			}
+		}
+		if add && !found {
+			if len(next) >= 100 {
+				return false, "", errors.New("too many mailbox labels")
+			}
+			next = append(next, label)
+		}
+		labels = next
+	}
+	sort.Strings(labels)
+	data, err := json.Marshal(labels)
+	if err != nil {
+		return false, "", err
+	}
+	return nextSeen, string(data), nil
 }

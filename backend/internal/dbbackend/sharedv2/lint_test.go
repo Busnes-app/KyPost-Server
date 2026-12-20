@@ -12,8 +12,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 )
 
-// Until the PR 2/3 stores land, nothing outside this package may name the
-// shared schemas: no runtime path may reach shared_v2 tables before cutover.
+// Spec §4.1 Layer 4 lint: only this package and the ScopedTx store files may
+// name the shared schemas (internal/mailbox/shared*.go since PR 2; the state
+// store joins in PR 3), so no other path reaches shared_v2 tables.
 func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 	root, err := filepath.Abs("../../..") // backend/
 	if err != nil {
@@ -31,7 +32,7 @@ func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") {
+		if !strings.HasSuffix(path, ".go") || filepath.Base(filepath.Dir(path)) == "mailbox" && strings.HasPrefix(d.Name(), "shared") {
 			return nil
 		}
 		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
@@ -41,7 +42,7 @@ func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 		ast.Inspect(f, func(n ast.Node) bool {
 			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING &&
 				(strings.Contains(lit.Value, "kypost_mail.") || strings.Contains(lit.Value, "kypost_user_state.")) {
-				t.Errorf("%s names a shared_v2 schema outside internal/dbbackend/sharedv2", fset.Position(lit.Pos()))
+				t.Errorf("%s names a shared_v2 schema outside internal/dbbackend/sharedv2 and the ScopedTx stores", fset.Position(lit.Pos()))
 			}
 			return true
 		})

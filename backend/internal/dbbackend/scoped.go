@@ -237,6 +237,26 @@ func ScopedTx(ctx context.Context, s Scope, o TxOptions, fn func(context.Context
 	})
 }
 
+// Rescope re-signs the capability of a ScopedTx transaction for s, so one
+// transaction can write two entities' tables atomically (mailbox preparation
+// inserts the mailbox under its mailbox capability, then its scope under the
+// scope capability). It grants nothing a ScopedTx for s would not: both are
+// signed with this process's key. The entity lock is not taken again.
+func Rescope(ctx context.Context, tx pgx.Tx, s Scope) error {
+	if err := s.check(); err != nil {
+		return err
+	}
+	key, err := signingKey()
+	if err != nil {
+		return err
+	}
+	exp := time.Now().Add(CapabilityTTL).Unix()
+	_, err = tx.Exec(ctx, `SELECT pg_catalog.set_config('kypost.cap_kind', $1, true), pg_catalog.set_config('kypost.org_id', $2, true),
+ pg_catalog.set_config('kypost.entity_id', $3, true), pg_catalog.set_config('kypost.cap_exp', $4, true),
+ pg_catalog.set_config('kypost.cap_sig', $5, true)`, string(s.Kind), s.OrgID, s.EntityID, strconv.FormatInt(exp, 10), key.sign(s, exp))
+	return err
+}
+
 func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (string, error) {
 	org, err := c.PgConn().EscapeString(s.OrgID)
 	if err != nil {

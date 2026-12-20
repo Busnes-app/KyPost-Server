@@ -213,12 +213,12 @@ func (e *env) seed(t *testing.T) {
 			`INSERT INTO kypost_mail.folders (org_id, mailbox_id, name) VALUES (@org, @mbx, 'INBOX')`,
 			`INSERT INTO kypost_mail.messages (org_id, mailbox_id, id, folder, body_state, digest, sender, subject, sent_to, cc, bcc, at_utc)
 			 SELECT @org, @mbx, g, 'INBOX', 1, 'd', 's', 'subject ' || @subj, 't', '', '', 'now' FROM generate_series(1, 2) AS g`,
+			// The messages insert's trigger creates the mailbox_dirty row.
 			`INSERT INTO kypost_mail.message_bodies (org_id, mailbox_id, message_id, raw) VALUES (@org, @mbx, 1, 'raw')`,
 			`INSERT INTO kypost_mail.bodies (org_id, mailbox_id, message_id, object, size, sha256) VALUES (@org, @mbx, 2, 'obj-' || @mbx, 1, '\x00')`,
 			`INSERT INTO kypost_mail.changes (org_id, mailbox_id, revision, message_id, folder) VALUES (@org, @mbx, 1, 1, 'INBOX')`,
 			`INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES (@org, @mbx, 'job', 'c', 0, 1)`,
 			`INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES (@org, @mbx, 'job', 1, 'queued')`,
-			`INSERT INTO kypost_mail.mailbox_dirty (org_id, mailbox_id) VALUES (@org, @mbx)`,
 			`INSERT INTO kypost_mail.labels (org_id, mailbox_id, name) VALUES (@org, @mbx, 'Work')`,
 			`INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, subscriber_id, created_at) VALUES (@org, @usr, 'user', 'active', 'sub-' || @usr, 1)`,
 			`INSERT INTO kypost_user_state.processed (org_id, scope_id, message_id, seen_at) VALUES (@org, @usr, 'm1', 1)`,

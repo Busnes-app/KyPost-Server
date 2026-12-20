@@ -453,64 +453,110 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 		if len(messages) == 0 {
 			break
 		}
-		for _, m := range messages {
+		// Header matches first; the bodies still needed for this page come in
+		// one batch (skipping OpenPGP mail, whose body never matches), within
+		// the remaining byte budget.
+		found := make([]bool, len(messages))
+		var need []int64
+		budget, short := used, int64(-1)
+		for i, m := range messages {
+			o := nativeOverview(m)
+			found[i] = (field == "sender" || field == "all") && strings.Contains(strings.ToLower(o.Sender), query) || (field == "subject" || field == "all") && strings.Contains(strings.ToLower(o.Subject), query)
+			if found[i] || field != "body" && field != "all" || m.PGP || short >= 0 {
+				continue
+			}
+			if budget += m.Size; budget > batchBytes {
+				short = m.ID
+				continue
+			}
+			need = append(need, m.ID)
+		}
+		bodies, err := c.store.rawMany(ctx, folder, need, mailmsg.MaxInboundMessageBytes)
+		if err != nil {
+			return nil, err
+		}
+		for i, m := range messages {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			cursor = m.ID
 			o := nativeOverview(m)
-			found := (field == "sender" || field == "all") && strings.Contains(strings.ToLower(o.Sender), query) || (field == "subject" || field == "all") && strings.Contains(strings.ToLower(o.Subject), query)
-			if !found && (field == "body" || field == "all") {
-				raw, err := c.raw(ctx, folder, int(m.ID))
-				if errors.Is(err, ErrNotFound) {
-					continue
-				}
-				if err != nil {
-					return nil, err
-				}
+			if m.ID == short {
+				return nil, errors.New("mailbox search byte budget exceeded; narrow the search")
+			}
+			raw, fetched := bodies[m.ID]
+			if !found[i] && fetched {
 				used += int64(len(raw))
 				if used > batchBytes {
 					return nil, errors.New("mailbox search byte budget exceeded; narrow the search")
 				}
-				if field == "all" {
-					headers, err := mail.ReadMessage(bytes.NewReader(raw))
-					if err != nil {
-						return nil, imapadapter.ErrMalformedMIME
-					}
-					for _, values := range headers.Header {
-						for _, value := range values {
-							if strings.Contains(strings.ToLower(enmime.DecodeRFC2047(value)), query) {
-								found = true
-								break
-							}
-						}
-						if found {
-							break
-						}
-					}
+				ok, err := bodyMatches(raw, field, query, &used)
+				if err != nil {
+					return nil, err
 				}
-				if !found {
-					p, err := imapadapter.ParseRawContent(raw)
-					if errors.Is(err, imapadapter.ErrMalformedMIME) {
-						continue
-					}
-					if err != nil {
-						return nil, err
-					}
-					used += int64(len(p.Text) + len(p.HTML))
-					if used > batchBytes {
-						return nil, errors.New("mailbox search byte budget exceeded; narrow the search")
-					}
-					found = !p.Content.PGPEncrypted && strings.Contains(strings.ToLower(p.Text+"\n"+p.HTML), query)
-				}
+				found[i] = ok
 			}
-			if found {
+			if found[i] {
 				out = append(out, o)
 				if len(out) == limit {
 					return out, nil
 				}
 			}
 		}
+	}
+	return out, nil
+}
+
+// bodyMatches reports whether raw's headers ("all") or decoded text contain
+// query, charging the decoded text to used.
+func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
+	if field == "all" {
+		headers, err := mail.ReadMessage(bytes.NewReader(raw))
+		if err != nil {
+			return false, imapadapter.ErrMalformedMIME
+		}
+		for _, values := range headers.Header {
+			for _, value := range values {
+				if strings.Contains(strings.ToLower(enmime.DecodeRFC2047(value)), query) {
+					return true, nil
+				}
+			}
+		}
+	}
+	p, err := imapadapter.ParseRawContent(raw)
+	if errors.Is(err, imapadapter.ErrMalformedMIME) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	*used += int64(len(p.Text) + len(p.HTML))
+	if *used > batchBytes {
+		return false, errors.New("mailbox search byte budget exceeded; narrow the search")
+	}
+	return !p.Content.PGPEncrypted && strings.Contains(strings.ToLower(p.Text+"\n"+p.HTML), query), nil
+}
+
+// rawMany reads the live messages among ids in folder, each within limit,
+// omitting missing ones; the shared_v2 layout also omits OpenPGP mail and
+// reads them all in one query.
+func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64) (map[int64][]byte, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if s.shared != nil {
+		return s.rawManyShared(ctx, folder, ids, limit)
+	}
+	out := make(map[int64][]byte, len(ids))
+	for _, id := range ids {
+		raw, err := s.rawWithin(ctx, folder, id, limit)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out[id] = raw
 	}
 	return out, nil
 }

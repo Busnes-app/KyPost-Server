@@ -1,0 +1,1013 @@
+package mailbox
+
+// The shared_v2 store (KyPost database redesign PR 2, spec §2.2/§3): the same
+// Store on the shared kypost_mail tables, every statement inside a
+// dbbackend.ScopedTx whose capability admits exactly this mailbox. Explicit
+// (org_id, mailbox_id) predicates stay on every query; capability RLS is the
+// backstop. Message IDs and change revisions come from the parent row's
+// counters, bodies live in message_bodies (inline) or bodies (object), and
+// the shared triggers keep usage and mailbox_dirty current.
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+)
+
+// errSharedPending answers every store operation not yet on the shared_v2
+// layout: outbox, junk links, incoming encryption, re-encryption, export and
+// body sweeps arrive in PR 2b. A shared store's db is a handle that always
+// fails with it, so an unported path fails closed instead of reaching a
+// per-user schema.
+var errSharedPending = errors.New("mailbox: operation not yet available on the shared_v2 layout")
+
+// ponytail: one failing database/sql handle stands in for every unported
+// method; PR 2b removes it once the last method has a shared branch.
+type pendingConnector struct{}
+
+func (pendingConnector) Connect(context.Context) (driver.Conn, error) { return nil, errSharedPending }
+func (pendingConnector) Driver() driver.Driver                        { return pendingDriver{} }
+
+type pendingDriver struct{}
+
+func (pendingDriver) Open(string) (driver.Conn, error) { return nil, errSharedPending }
+
+var defaultFolders = []string{"INBOX", "Drafts", "Sent", "Trash", "Junk", "Archive"}
+
+// mailboxScope is mailbox's capability scope in org.
+func mailboxScope(org, mailbox string) dbbackend.Scope {
+	return dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: org, EntityID: mailbox}
+}
+
+// PrepareShared publishes an empty shared_v2 mailbox in one transaction of
+// three INSERTs: the parent row, its default folders and its user-state scope
+// (scope_kind "user" for a user's primary mailbox, whose ID is the user's,
+// "mailbox" for an extra one). A retry with the same owner and limits is a
+// no-op; any other existing row is ErrPreparation.
+func PrepareShared(ctx context.Context, org string, owner Owner, limits Limits, primary bool) error {
+	if !validText(org, 256) || !validText(owner.Issuer, 2048) || !validText(owner.Subject, 512) ||
+		!fsutil.SafePathComponent(owner.Mailbox) || !limits.valid() {
+		return errors.New("invalid mailbox identity or limits")
+	}
+	namespace, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return err
+	}
+	generation, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return err
+	}
+	kind := "mailbox"
+	if primary {
+		kind = "user"
+	}
+	scope := mailboxScope(org, owner.Mailbox)
+	return dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{Lock: true}, func(ctx context.Context, tx pgx.Tx) error {
+		now := time.Now().Unix()
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, issuer, subject, status,
+ message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
+ VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING`,
+			org, owner.Mailbox, owner.Issuer, owner.Subject, limits.MessageBytes, limits.PayloadBytes, int64(limits.Records),
+			namespace, generation, now); err != nil {
+			return err
+		}
+		var got Owner
+		var gotLimits Limits
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT issuer, subject, mailbox_id, status, message_bytes_limit, payload_bytes_limit, records_limit
+ FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, owner.Mailbox).Scan(
+			&got.Issuer, &got.Subject, &got.Mailbox, &status, &gotLimits.MessageBytes, &gotLimits.PayloadBytes, &gotLimits.Records); err != nil {
+			return err
+		}
+		if got != owner || gotLimits != limits || status != "active" {
+			return ErrPreparation
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.folders (org_id, mailbox_id, name)
+ SELECT $1, $2, f FROM pg_catalog.unnest($3::text[]) AS f ON CONFLICT DO NOTHING`, org, owner.Mailbox, defaultFolders); err != nil {
+			return err
+		}
+		if err := dbbackend.Rescope(ctx, tx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: owner.Mailbox}); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
+ VALUES ($1, $2, $3, 'active', $4) ON CONFLICT DO NOTHING`, org, owner.Mailbox, kind, now)
+		return err
+	})
+}
+
+// OpenShared opens org's prepared shared_v2 mailbox owner.Mailbox. The parent
+// row must be active and bound to owner and limits, as OpenExisting requires
+// of a per-user database.
+func OpenShared(ctx context.Context, org string, owner Owner, limits Limits) (*Store, error) {
+	if !validText(org, 256) || !validText(owner.Issuer, 2048) || !validText(owner.Subject, 512) ||
+		!fsutil.SafePathComponent(owner.Mailbox) || !limits.valid() {
+		return nil, errors.New("invalid mailbox identity or limits")
+	}
+	scope := mailboxScope(org, owner.Mailbox)
+	s := &Store{db: sql.OpenDB(pendingConnector{}), owner: owner, limits: limits, postgres: true, table: true, shared: &scope}
+	err := dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
+		var got Owner
+		var gotLimits Limits
+		var status string
+		err := tx.QueryRow(ctx, `SELECT issuer, subject, mailbox_id, status, message_bytes_limit, payload_bytes_limit, records_limit,
+ namespace_token, ref_gen_token FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, owner.Mailbox).Scan(
+			&got.Issuer, &got.Subject, &got.Mailbox, &status, &gotLimits.MessageBytes, &gotLimits.PayloadBytes, &gotLimits.Records,
+			&s.namespace, &s.referenceGeneration)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrPreparation
+		}
+		if err != nil {
+			return err
+		}
+		if got != owner || gotLimits != limits || status != "active" || s.namespace == "" || !validReferenceGeneration(s.referenceGeneration) {
+			return ErrPreparation
+		}
+		return nil
+	})
+	if err != nil {
+		_ = s.db.Close()
+		return nil, err
+	}
+	return placed(s, nil)
+}
+
+// tx runs fn in a scoped transaction on this mailbox. lock takes the
+// mailbox's advisory write lock: multi-table mutations take it, flag edits
+// and reads do not (spec §3.3).
+func (s *Store) tx(ctx context.Context, readOnly, lock bool, fn func(context.Context, pgx.Tx) error) error {
+	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
+}
+
+func (s *Store) org() string { return s.shared.OrgID }
+func (s *Store) mbx() string { return s.shared.EntityID }
+
+// changeShared appends one change event, its revision from the parent row.
+func (s *Store) changeShared(ctx context.Context, tx pgx.Tx, id int64, folder string, removed bool) error {
+	_, err := tx.Exec(ctx, `WITH r AS (UPDATE kypost_mail.mailboxes SET next_change_rev = next_change_rev + 1
+ WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_change_rev - 1 AS rev)
+ INSERT INTO kypost_mail.changes (org_id, mailbox_id, revision, message_id, folder, removed)
+ SELECT $1, $2, r.rev, $3, $4, $5 FROM r`, s.org(), s.mbx(), id, folder, removed)
+	return err
+}
+
+// appendShared is append's transaction on the shared layout. a carries what
+// append prepared before it: the stored bytes, the object (if any) and the
+// receipt, import and verdict inputs.
+type appendShared struct {
+	folder, gateway, delivery, envelope, digest string
+	copy                                        deliveryCopy
+	raw, stored                                 []byte
+	pending                                     *pendingBody
+	sealed, atRest, sorted, draft, isPGP        bool
+	members                                     []string
+	imported                                    *ImportMeta
+	verdict                                     Verdict
+}
+
+func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, error) {
+	var id int64
+	var dup bool
+	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		if a.gateway != "" {
+			var oldEnvelope, oldDigest, oldCopyID string
+			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, m.copy_id FROM kypost_mail.receipts AS r
+ JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.message_id
+ WHERE r.org_id = $1 AND r.mailbox_id = $2 AND m.mailbox_id = $2 AND r.gateway = $3 AND r.delivery = $4`,
+				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID)
+			if err == nil {
+				legacyMatch := oldCopyID == "" && a.copy.id == "" && a.copy.digest != "" && oldDigest == a.copy.digest
+				if oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
+					return ErrConflict
+				}
+				return nil
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		if a.imported != nil {
+			err := tx.QueryRow(ctx, `SELECT id FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND digest = $4 AND body_state > 0 LIMIT 1`,
+				s.org(), s.mbx(), a.folder, a.digest).Scan(&id)
+			if err == nil {
+				dup = true
+				return nil
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		var used Usage
+		if err := tx.QueryRow(ctx, `SELECT records, payload_bytes FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`,
+			s.org(), s.mbx()).Scan(&used.Records, &used.Bytes); err != nil {
+			return err
+		}
+		if !used.Fits(s.limits, int64(len(a.raw))) {
+			return ErrCapacity
+		}
+		if err := s.checkPool(ctx, int64(len(a.raw)), a.gateway != ""); err != nil {
+			return err
+		}
+		headers, at, err := rawMetadata(a.raw)
+		if err != nil {
+			return err
+		}
+		subject := headers.Get("Subject")
+		if a.atRest {
+			if subject, err = s.sealSubject(ctx, subject); err != nil {
+				return err
+			}
+		}
+		seen, starred := a.folder != "INBOX" && !a.draft, false
+		if a.imported != nil {
+			seen, starred = !a.imported.Unseen, a.imported.Starred
+			if !a.imported.Received.IsZero() {
+				at = a.imported.Received.UTC()
+			}
+		}
+		state := 1
+		if a.pending != nil {
+			state = 2
+		}
+		if err := tx.QueryRow(ctx, `UPDATE kypost_mail.mailboxes SET next_message_id = next_message_id + 1
+ WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1`, s.org(), s.mbx()).Scan(&id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.messages (org_id, mailbox_id, id, folder, body_state, size_bytes, is_pgp,
+ digest, sender, subject, sent_to, cc, bcc, at_utc, seen, starred, draft, copy_id)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+			s.org(), s.mbx(), id, a.folder, state, int64(len(a.raw)), a.isPGP, a.digest, headers.Get("From"), subject,
+			headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, a.draft, a.copy.id); err != nil {
+			return err
+		}
+		if a.pending == nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.message_bodies (org_id, mailbox_id, message_id, raw) VALUES ($1, $2, $3, $4)`,
+				s.org(), s.mbx(), id, a.stored); err != nil {
+				return err
+			}
+		} else if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.bodies (org_id, mailbox_id, message_id, object, size, sha256)
+ VALUES ($1, $2, $3, $4, $5, $6)`, s.org(), s.mbx(), id, a.pending.object, a.pending.size, a.pending.sum[:]); err != nil {
+			return err
+		}
+		if a.sealed {
+			for _, member := range a.members {
+				if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.shared_reads (org_id, mailbox_id, member, message_id) VALUES ($1, $2, $3, $4)`,
+					s.org(), s.mbx(), member, id); err != nil {
+					return err
+				}
+			}
+		}
+		if a.gateway != "" {
+			if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.receipts (org_id, mailbox_id, gateway, delivery, envelope, digest, message_id)
+ VALUES ($1, $2, $3, $4, $5, $6, $7)`, s.org(), s.mbx(), a.gateway, a.delivery, a.envelope, a.digest, id); err != nil {
+				return err
+			}
+		}
+		if a.imported != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.imported (org_id, mailbox_id, message_id) VALUES ($1, $2, $3)`,
+				s.org(), s.mbx(), id); err != nil {
+				return err
+			}
+		}
+		folder := a.folder
+		if a.sorted {
+			if folder, err = s.applyVerdictShared(ctx, tx, id, at, a.verdict); err != nil {
+				return err
+			}
+		}
+		if err := s.changeShared(ctx, tx, id, folder, false); err != nil {
+			return err
+		}
+		// From here the commit's outcome may be unknown even on error, so a
+		// named object is the orphan sweep's to judge (commitBody).
+		if a.pending != nil {
+			a.pending.committing = true
+			if bodyCommitHook != nil {
+				return bodyCommitHook()
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if dup {
+		return id, ErrDuplicate
+	}
+	s.notifyPoolCommit(ctx)
+	return id, nil
+}
+
+// applyVerdictShared is applyVerdictTx on the shared layout.
+func (s *Store) applyVerdictShared(ctx context.Context, tx pgx.Tx, id int64, at time.Time, v Verdict) (string, error) {
+	folder := v.Folder
+	if folder == "Archive" {
+		folder = "Archive/" + at.Format("2006")
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.folders (org_id, mailbox_id, name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+			s.org(), s.mbx(), folder); err != nil {
+			return "", err
+		}
+	}
+	if folder != "" && folder != "INBOX" {
+		ok, err := s.folderExists(ctx, tx, folder)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			folder = ""
+		}
+	}
+	labels := []string{}
+	seen := map[string]bool{}
+	for _, l := range v.Labels {
+		l = strings.TrimSpace(l)
+		if l == "" || seen[strings.ToLower(l)] || len(labels) >= 100 {
+			continue
+		}
+		if err := s.ensureLabelShared(ctx, tx, l); errors.Is(err, errLabelLimit) {
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		seen[strings.ToLower(l)] = true
+		labels = append(labels, l)
+	}
+	sort.Strings(labels)
+	encoded, err := json.Marshal(labels)
+	if err != nil {
+		return "", err
+	}
+	if folder == "" {
+		folder = "INBOX"
+	}
+	if _, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4, labels = $5, folder = $6
+ WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, v.Seen, string(encoded), folder); err != nil {
+		return "", err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO kypost_mail.import_verdicts (org_id, mailbox_id, message_id, label, detail) VALUES ($1, $2, $3, $4, $5)`,
+		s.org(), s.mbx(), id, v.Label, v.Detail)
+	return folder, err
+}
+
+func (s *Store) folderExists(ctx context.Context, tx pgx.Tx, name string) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.folders WHERE org_id = $1 AND mailbox_id = $2 AND name = $3)`,
+		s.org(), s.mbx(), name).Scan(&ok)
+	return ok, err
+}
+
+// ensureLabelShared adds label to the catalog, at most 1,000 per mailbox.
+// Names compare case-insensitively (citext).
+func (s *Store) ensureLabelShared(ctx context.Context, tx pgx.Tx, label string) error {
+	var exists bool
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.bool_or(name = $3::public.citext) IS TRUE, pg_catalog.count(*)
+ FROM kypost_mail.labels WHERE org_id = $1 AND mailbox_id = $2`, s.org(), s.mbx(), label).Scan(&exists, &count); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	if count >= 1000 {
+		return errLabelLimit
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO kypost_mail.labels (org_id, mailbox_id, name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+		s.org(), s.mbx(), label)
+	return err
+}
+
+// storedBody is one message's body as its row describes it: inline raw, or
+// the object a bodies row names (state 2). Objects are read after the
+// transaction, so no connection waits on object storage.
+type storedBody struct {
+	id     int64
+	raw    []byte
+	object string
+	size   int64
+	sum    []byte
+	copyID string
+}
+
+const sharedBodySelect = `SELECT m.id, m.copy_id, m.size_bytes, b.raw, o.object, o.size, o.sha256
+ FROM kypost_mail.messages AS m
+ LEFT JOIN kypost_mail.message_bodies AS b ON b.org_id = m.org_id AND b.mailbox_id = m.mailbox_id AND b.message_id = m.id AND b.mailbox_id = $2
+ LEFT JOIN kypost_mail.bodies AS o ON o.org_id = m.org_id AND o.mailbox_id = m.mailbox_id AND o.message_id = m.id`
+
+// resolve returns b's bytes, reading and checking its object when it has one.
+func (s *Store) resolve(ctx context.Context, b storedBody, limit int64) ([]byte, error) {
+	if b.object == "" {
+		if b.raw == nil {
+			return nil, ErrNotFound // expunged or replaced since the row was read
+		}
+		return b.raw, nil
+	}
+	if s.objects == nil {
+		return nil, errors.New("mailbox object storage is not configured")
+	}
+	if b.size > limit {
+		return nil, mailmsg.ErrMessageTooLarge
+	}
+	return s.readObject(ctx, b.object, b.size, b.sum)
+}
+
+func scanBody(row pgx.Row) (storedBody, int64, error) {
+	var b storedBody
+	var size int64
+	var object *string
+	var osize *int64
+	err := row.Scan(&b.id, &b.copyID, &size, &b.raw, &object, &osize, &b.sum)
+	if object != nil {
+		b.object = *object
+	}
+	if osize != nil {
+		b.size = *osize
+	}
+	return b, size, err
+}
+
+// rawShared reads one live message, refusing one over limit (its stamped
+// copy's limit for a received copy) before its bytes leave the database.
+func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) ([]byte, error) {
+	var b storedBody
+	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		var size int64
+		var err error
+		b, size, err = scanBody(tx.QueryRow(ctx, `SELECT m.id, m.copy_id, m.size_bytes,
+ CASE WHEN m.size_bytes <= CASE WHEN m.copy_id = '' THEN $5::bigint ELSE $6::bigint END THEN b.raw END, o.object, o.size, o.sha256
+ FROM kypost_mail.messages AS m
+ LEFT JOIN kypost_mail.message_bodies AS b ON b.org_id = m.org_id AND b.mailbox_id = m.mailbox_id AND b.message_id = m.id AND b.mailbox_id = $2
+ LEFT JOIN kypost_mail.bodies AS o ON o.org_id = m.org_id AND o.mailbox_id = m.mailbox_id AND o.message_id = m.id
+ WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.id = $4 AND m.body_state > 0`,
+			s.org(), s.mbx(), folder, id, limit, StampedCopyLimit(limit)))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err == nil && size > copyReadLimit(limit, b.copyID) {
+			return mailmsg.ErrMessageTooLarge
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
+}
+
+// rawManyShared reads the live, non-PGP messages among ids in folder in one
+// query (spec §3.1 #5: PGP bodies are never fetched for search), then their
+// objects with at most four reads in flight.
+func (s *Store) rawManyShared(ctx context.Context, folder string, ids []int64, limit int64) (map[int64][]byte, error) {
+	var bodies []storedBody
+	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, sharedBodySelect+`
+ WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.id = ANY ($4) AND m.body_state > 0 AND NOT m.is_pgp
+   AND m.size_bytes <= CASE WHEN m.copy_id = '' THEN $5::bigint ELSE $6::bigint END`,
+			s.org(), s.mbx(), folder, ids, limit, StampedCopyLimit(limit))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			b, _, err := scanBody(rows)
+			if err != nil {
+				return err
+			}
+			bodies = append(bodies, b)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.resolveMany(ctx, bodies, limit)
+}
+
+// readShared runs fn in a read-only scoped transaction.
+func (s *Store) readShared(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	return s.tx(ctx, true, false, fn)
+}
+
+func (s *Store) hasReceiptShared(ctx context.Context, gateway, delivery string) (bool, error) {
+	var ok bool
+	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.receipts
+ WHERE org_id = $1 AND mailbox_id = $2 AND gateway = $3 AND delivery = $4)`, s.org(), s.mbx(), gateway, delivery).Scan(&ok)
+	})
+	return ok, err
+}
+
+func (s *Store) envelopeShared(ctx context.Context, id int64) (string, error) {
+	var envelope string
+	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT envelope FROM kypost_mail.receipts WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 LIMIT 1`,
+			s.org(), s.mbx(), id).Scan(&envelope)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return envelope, err
+}
+
+const sharedMetadata = `SELECT id, folder, sender, subject, sent_to, cc, bcc, at_utc, seen, starred, draft, labels, size_bytes, is_pgp
+ FROM kypost_mail.messages`
+
+func scanShared(row pgx.Row) (Message, error) {
+	var m Message
+	var labels string
+	if err := row.Scan(&m.ID, &m.Folder, &m.Sender, &m.Subject, &m.To, &m.CC, &m.BCC, &m.AtUTC, &m.Seen, &m.Starred, &m.Draft,
+		&labels, &m.Size, &m.PGP); err != nil {
+		return m, err
+	}
+	return m, json.Unmarshal([]byte(labels), &m.Labels)
+}
+
+// listShared reads messages from one index range scan of messages_folder_live
+// in a single hash partition: no body is read and no subquery runs (spec
+// §3.1 #3).
+func (s *Store) listShared(ctx context.Context, query string, args ...any) ([]Message, error) {
+	out := []Message{}
+	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, append([]any{s.org(), s.mbx()}, args...)...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			m, err := scanShared(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, m)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.openSubjects(ctx, out)
+	return out, nil
+}
+
+const sharedListLive = sharedMetadata + ` WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND body_state > 0`
+
+func (s *Store) listPageShared(ctx context.Context, folder string, before int64, limit int) ([]Message, error) {
+	if before == 0 {
+		return s.listShared(ctx, sharedListLive+` ORDER BY id DESC LIMIT $4`, folder, limit)
+	}
+	return s.listShared(ctx, sharedListLive+` AND id < $4 ORDER BY id DESC LIMIT $5`, folder, before, limit)
+}
+
+func (s *Store) metadataShared(ctx context.Context, folder string, id int64) (Message, error) {
+	out, err := s.listShared(ctx, sharedMetadata+` WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = $4 AND body_state > 0`, folder, id)
+	if err == nil && len(out) == 0 {
+		return Message{}, ErrNotFound
+	}
+	if err != nil {
+		return Message{}, err
+	}
+	return out[0], nil
+}
+
+func (s *Store) unreadAfterShared(ctx context.Context, after int64, limit int) ([]Message, error) {
+	return s.listShared(ctx, sharedMetadata+` AS m WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = 'INBOX' AND NOT m.seen
+ AND m.body_state > 0 AND m.id > $3
+ AND NOT EXISTS (SELECT 1 FROM kypost_mail.imported AS i WHERE i.org_id = $1 AND i.mailbox_id = $2 AND i.message_id = m.id)
+ ORDER BY m.id LIMIT $4`, after, limit)
+}
+
+// changesShared bounds the page by the parent row's revision counter, read
+// first: revisions are allocated under that row's lock, so every revision at
+// or below it has committed.
+func (s *Store) changesShared(ctx context.Context, after int64, limit int) ([]Change, int64, error) {
+	var high int64
+	result := []Change{}
+	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT next_change_rev - 1 FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`,
+			s.org(), s.mbx()).Scan(&high); err != nil {
+			return err
+		}
+		if after > high {
+			return ErrCursor
+		}
+		rows, err := tx.Query(ctx, `SELECT revision, message_id, folder, removed FROM kypost_mail.changes
+ WHERE org_id = $1 AND mailbox_id = $2 AND revision > $3 AND revision <= $4 ORDER BY revision LIMIT $5`,
+			s.org(), s.mbx(), after, high, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c Change
+			if err := rows.Scan(&c.Revision, &c.ID, &c.Folder, &c.Removed); err != nil {
+				return err
+			}
+			result = append(result, c)
+		}
+		return rows.Err()
+	})
+	if errors.Is(err, ErrCursor) {
+		return nil, high, err
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	return result, high, nil
+}
+
+// updateShared is Update: seen/starred/labels of one live message, locked
+// FOR UPDATE; a seen/starred-only change stays a HOT update.
+func (s *Store) updateShared(ctx context.Context, folder string, id int64, seen, starred bool, labels []string, data string) error {
+	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+		var oldSeen, oldStarred bool
+		var oldLabels string
+		err := tx.QueryRow(ctx, `SELECT seen, starred, labels FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = $4 AND body_state > 0 FOR UPDATE`,
+			s.org(), s.mbx(), folder, id).Scan(&oldSeen, &oldStarred, &oldLabels)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		for _, label := range labels {
+			if err := s.ensureLabelShared(ctx, tx, label); err != nil {
+				return err
+			}
+		}
+		if oldSeen == seen && oldStarred == starred && oldLabels == data {
+			return nil
+		}
+		if oldLabels == data {
+			_, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4, starred = $5 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+				s.org(), s.mbx(), id, seen, starred)
+		} else {
+			_, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4, starred = $5, labels = $6 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+				s.org(), s.mbx(), id, seen, starred, data)
+		}
+		if err != nil {
+			return err
+		}
+		return s.changeShared(ctx, tx, id, folder, false)
+	})
+}
+
+func (s *Store) setStarredShared(ctx context.Context, folder string, id int64, starred bool) error {
+	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+		var old bool
+		err := tx.QueryRow(ctx, `SELECT starred FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = $4 AND body_state > 0 FOR UPDATE`,
+			s.org(), s.mbx(), folder, id).Scan(&old)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil || old == starred {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.messages SET starred = $4 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+			s.org(), s.mbx(), id, starred); err != nil {
+			return err
+		}
+		return s.changeShared(ctx, tx, id, folder, false)
+	})
+}
+
+// editFlagsShared is editFlagsTx: seen and one label edit, folder "" for any.
+func (s *Store) editFlagsShared(ctx context.Context, folder string, id int64, seen *bool, label string, add bool) error {
+	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+		var currentFolder, encoded string
+		var oldSeen bool
+		err := tx.QueryRow(ctx, `SELECT folder, seen, labels FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND ($4 = '' OR folder = $4) AND body_state > 0 FOR UPDATE`,
+			s.org(), s.mbx(), id, folder).Scan(&currentFolder, &oldSeen, &encoded)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		nextSeen, data, err := editedFlags(oldSeen, encoded, seen, label, add)
+		if err != nil {
+			return err
+		}
+		if add && label != "" {
+			if err := s.ensureLabelShared(ctx, tx, label); err != nil {
+				return err
+			}
+		}
+		if oldSeen == nextSeen && encoded == data {
+			return nil
+		}
+		if encoded == data {
+			_, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+				s.org(), s.mbx(), id, nextSeen)
+		} else {
+			_, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4, labels = $5 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+				s.org(), s.mbx(), id, nextSeen, data)
+		}
+		if err != nil {
+			return err
+		}
+		return s.changeShared(ctx, tx, id, currentFolder, false)
+	})
+}
+
+// relocateShared is relocate: a move keeps the ID and emits removal and
+// arrival; a delete expunges in place. An expunge never deletes the message
+// row (runtime DELETE on messages is revoked): body_state 0 keeps the ID,
+// receipt and change history while the inline body row goes and an object
+// body becomes a tombstone for the body sweep.
+func (s *Store) relocateShared(ctx context.Context, folder string, id int64, target, member string, revision int64) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		var current string
+		err := tx.QueryRow(ctx, `SELECT folder FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND body_state > 0 FOR UPDATE`, s.org(), s.mbx(), id).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if member != "" {
+			folder = current
+			var granted, linked, moved bool
+			if err := tx.QueryRow(ctx, `SELECT
+ EXISTS (SELECT 1 FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 AND member = $4),
+ EXISTS (SELECT 1 FROM kypost_mail.message_junk_links WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 AND canceled = 0),
+ EXISTS (SELECT 1 FROM kypost_mail.changes WHERE org_id = $1 AND mailbox_id = $2 AND revision > $5 AND message_id = $3 AND removed)`,
+				s.org(), s.mbx(), id, member, revision).Scan(&granted, &linked, &moved); err != nil {
+				return err
+			}
+			if !granted || moved || target == "INBOX" && (linked || current != "Junk") {
+				return ErrNotFound
+			}
+		} else if current != folder {
+			return ErrNotFound
+		}
+		if target == folder {
+			return nil
+		}
+		if target == "" {
+			if err := s.expungeShared(ctx, tx, id); err != nil {
+				return err
+			}
+		} else {
+			ok, err := s.folderExists(ctx, tx, target)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return ErrNotFound
+			}
+			if _, err := tx.Exec(ctx, `UPDATE kypost_mail.messages SET folder = $4 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+				s.org(), s.mbx(), id, target); err != nil {
+				return err
+			}
+		}
+		if err := s.changeShared(ctx, tx, id, folder, true); err != nil {
+			return err
+		}
+		if target != "" {
+			return s.changeShared(ctx, tx, id, target, false)
+		}
+		return nil
+	})
+}
+
+func (s *Store) expungeShared(ctx context.Context, tx pgx.Tx, id int64) error {
+	for _, q := range []string{
+		`DELETE FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
+		`UPDATE kypost_mail.messages SET body_state = 0, size_bytes = 0, is_pgp = FALSE, sender = '', subject = '', sent_to = '',
+ cc = '', bcc = '', labels = '[]' WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+		`DELETE FROM kypost_mail.message_bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
+		`INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at)
+ SELECT org_id, mailbox_id, object, pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::bigint
+ FROM kypost_mail.bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
+		`DELETE FROM kypost_mail.bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
+	} {
+		if _, err := tx.Exec(ctx, q, s.org(), s.mbx(), id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) foldersShared(ctx context.Context) ([]string, error) {
+	out := []string{}
+	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT name FROM kypost_mail.folders WHERE org_id = $1 AND mailbox_id = $2 ORDER BY name`, s.org(), s.mbx())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			out = append(out, name)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// createFolderShared adds target, refusing a missing parent ("" for none).
+// exclusive refuses an existing target (CreateFolder); otherwise it is a no-op.
+func (s *Store) createFolderShared(ctx context.Context, parent, target string, exclusive bool) error {
+	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+		if parent != "" {
+			ok, err := s.folderExists(ctx, tx, parent)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return ErrNotFound
+			}
+		}
+		q := `INSERT INTO kypost_mail.folders (org_id, mailbox_id, name) VALUES ($1, $2, $3)`
+		if !exclusive {
+			q += ` ON CONFLICT DO NOTHING`
+		}
+		_, err := tx.Exec(ctx, q, s.org(), s.mbx(), target)
+		return err
+	})
+}
+
+// liveIDs lists folder's live message IDs above after, in order, at most limit (0: all).
+func (s *Store) liveIDs(ctx context.Context, tx pgx.Tx, folder string, after int64, limit int) ([]int64, error) {
+	q := `SELECT id FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND body_state > 0 AND id > $4 ORDER BY id`
+	args := []any{s.org(), s.mbx(), folder, after}
+	if limit > 0 {
+		q += ` LIMIT $5`
+		args = append(args, limit)
+	}
+	rows, err := tx.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	return ids, err
+}
+
+func (s *Store) childCount(ctx context.Context, tx pgx.Tx, folder string) (int, error) {
+	var n int
+	err := tx.QueryRow(ctx, `SELECT pg_catalog.count(*) FROM kypost_mail.folders
+ WHERE org_id = $1 AND mailbox_id = $2 AND pg_catalog.starts_with(name, $3 || '/')`, s.org(), s.mbx(), folder).Scan(&n)
+	return n, err
+}
+
+func (s *Store) dropFolder(ctx context.Context, tx pgx.Tx, name, tombstones string) error {
+	if _, err := tx.Exec(ctx, `UPDATE kypost_mail.messages SET folder = $4 WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND body_state = 0`,
+		s.org(), s.mbx(), name, tombstones); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM kypost_mail.folders WHERE org_id = $1 AND mailbox_id = $2 AND name = $3`, s.org(), s.mbx(), name)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// deleteFolderShared is DeleteFolder: refuses live mail and children.
+func (s *Store) deleteFolderShared(ctx context.Context, name string) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		var live bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND body_state > 0)`, s.org(), s.mbx(), name).Scan(&live); err != nil {
+			return err
+		}
+		if live {
+			return errors.New("folder contains mail; move it before deletion")
+		}
+		n, err := s.childCount(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		if n != 0 {
+			return errors.New("folder contains children; remove them first")
+		}
+		return s.dropFolder(ctx, tx, name, "Trash")
+	})
+}
+
+// moveAll moves folder's live messages to target with removal/arrival events.
+func (s *Store) moveAll(ctx context.Context, tx pgx.Tx, folder, target string) error {
+	ids, err := s.liveIDs(ctx, tx, folder, 0, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE kypost_mail.messages SET folder = $4 WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND body_state > 0`,
+		s.org(), s.mbx(), folder, target); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := s.changeShared(ctx, tx, id, folder, true); err != nil {
+			return err
+		}
+		if err := s.changeShared(ctx, tx, id, target, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteFolderToParentShared is deleteFolderToParent: live mail moves to the
+// parent, then the empty leaf goes, in one transaction.
+func (s *Store) deleteFolderToParentShared(ctx context.Context, folder, parent string) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		n, err := s.childCount(ctx, tx, folder)
+		if err != nil {
+			return err
+		}
+		if n != 0 {
+			return errors.New("folder has subfolders; remove them first")
+		}
+		ok, err := s.folderExists(ctx, tx, parent)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if err := s.moveAll(ctx, tx, folder, parent); err != nil {
+			return err
+		}
+		return s.dropFolder(ctx, tx, folder, parent)
+	})
+}
+
+// renameFolderShared is RenameFolder: the subtree and its mail move in one
+// transaction.
+func (s *Store) renameFolderShared(ctx context.Context, folder, target string) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT name FROM kypost_mail.folders WHERE org_id = $1 AND mailbox_id = $2
+ AND (name = $3 OR pg_catalog.starts_with(name, $3 || '/')) ORDER BY name`, s.org(), s.mbx(), folder)
+		if err != nil {
+			return err
+		}
+		names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		if len(names) == 0 || names[0] != folder {
+			return ErrNotFound
+		}
+		for _, name := range names {
+			newName := target + strings.TrimPrefix(name, folder)
+			if !validFolder(newName) {
+				return errors.New("renamed folder path exceeds limit")
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.folders (org_id, mailbox_id, name) VALUES ($1, $2, $3)`,
+				s.org(), s.mbx(), newName); err != nil {
+				return err
+			}
+			if err := s.moveAll(ctx, tx, name, newName); err != nil {
+				return err
+			}
+			if err := s.dropFolder(ctx, tx, name, newName); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// labelsShared reads the label catalog directly (spec §3.1 #6): every label a
+// message carries was added to it by the same write.
+func (s *Store) labelsShared(ctx context.Context) ([]string, error) {
+	var out []string
+	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT name::text FROM kypost_mail.labels WHERE org_id = $1 AND mailbox_id = $2 ORDER BY name LIMIT 1001`,
+			s.org(), s.mbx())
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > 1000 {
+		return nil, errors.New("mailbox label catalog exceeds limit; reconcile stored labels")
+	}
+	return out, nil
+}
+
+func (s *Store) ensureLabelTxShared(ctx context.Context, label string) error {
+	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error { return s.ensureLabelShared(ctx, tx, label) })
+}

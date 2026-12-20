@@ -6,6 +6,8 @@
 # package's unexported state. A _test.go file is visible only to its own
 # package, and a helper package would need that state exported, so the hook has
 # to live in a production file. Keep it that way only while that is true.
+# The one other kind is the shared_v2 store section below, which the storage
+# cutover makes reachable.
 
 # Lowers Argon2id cost for test suites; panics outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/users.SetHashParamsForTest
@@ -67,3 +69,14 @@ github.com/Busnes-app/kypost-server/backend/internal/tenancy.SetGrant
 # Full-window receipt verifier compatibility tests. Reporting checks freshness after fences.
 github.com/Busnes-app/kypost-server/backend/internal/receipt.Verify
 github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
+
+# The shared_v2 mailbox store (spec §7.1 PR 2): no runtime path opens the
+# shared layout until the cutover PR wires it (dbbackend refuses shared_v2
+# until then). The cutover deletes this section.
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.Rescope
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.mailboxScope
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.OpenShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingConnector.Connect
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingConnector.Driver
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingDriver.Open
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareShared
