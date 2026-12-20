@@ -261,13 +261,14 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		// acquireUserStore (server_userscope.go:67-93) runs construct after
 		// mu.Unlock() via per-key singleflight, so no pool connection or I/O is
 		// ever opened while userMu is held (enforced by lock_order_test.go).
-		var userStateQ string
+		var userStateSchema, userStateQ string
 		if wantMe && snap.sess.UserID != "" {
 			s.userMu.Lock()
 			_, warm := s.userStores[snap.sess.UserID]
 			s.userMu.Unlock()
 			if warm {
 				if us, _, err := dbbackend.SchemaName(filepath.Join(s.userStateDir(snap.sess.UserID), "state.db")); err == nil && validPGAuthIdent(us) {
+					userStateSchema = us
 					userStateQ = `"` + us + `"`
 				}
 			}
@@ -397,7 +398,9 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		}
 
 		// Read warm per-user subscriber_id with simple protocol so per-user schemas
-		// never populate pgx's server-side prepared-statement cache.
+		// never populate pgx's server-side prepared-statement cache, and count the
+		// schema against the connection's MaxSchemasPerConn budget.
+		dbbackend.NoteConnSchema(conn, userStateSchema)
 		var subID string
 		subErr := conn.QueryRow(
 			ctx,

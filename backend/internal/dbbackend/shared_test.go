@@ -621,3 +621,120 @@ func TestSharedPoolFirstStepRampBurstLatency(t *testing.T) {
 		t.Fatalf("MinConns=4 burst peak = %d, want [4, 16]", peakMin4)
 	}
 }
+
+func TestPoolLifetimeAndSchemaCapValidation(t *testing.T) {
+	t.Setenv(EnvMaxConnLifetime, "")
+	if got, err := PoolMaxConnLifetime(); err != nil || got != defaultMaxConnLifetime {
+		t.Fatalf("default PoolMaxConnLifetime() = %v, %v; want %v", got, err, defaultMaxConnLifetime)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+		err  bool
+	}{
+		{"10s", 10 * time.Second, false},
+		{"3m", 3 * time.Minute, false},
+		{"24h", 24 * time.Hour, false},
+		{"0s", 0, true},
+		{"5s", 0, true},
+		{"-1m", 0, true},
+		{"25h", 0, true},
+		{"notaduration", 0, true},
+	} {
+		t.Setenv(EnvMaxConnLifetime, tc.raw)
+		got, err := PoolMaxConnLifetime()
+		if (err != nil) != tc.err || (!tc.err && got != tc.want) {
+			t.Errorf("PoolMaxConnLifetime() with %s=%q: got (%v, %v), want (%v, err=%v)", EnvMaxConnLifetime, tc.raw, got, err, tc.want, tc.err)
+		}
+	}
+
+	t.Setenv(EnvMaxSchemasPerConn, "")
+	if got, err := PoolMaxSchemasPerConn(); err != nil || got != defaultMaxSchemasPerConn {
+		t.Fatalf("default PoolMaxSchemasPerConn() = %d, %v; want %d", got, err, defaultMaxSchemasPerConn)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want int
+		err  bool
+	}{
+		{"0", 0, false},
+		{"32", 32, false},
+		{"64", 64, false},
+		{"10000", 10000, false},
+		{"-1", 0, true},
+		{"10001", 0, true},
+		{"abc", 0, true},
+	} {
+		t.Setenv(EnvMaxSchemasPerConn, tc.raw)
+		got, err := PoolMaxSchemasPerConn()
+		if (err != nil) != tc.err || (!tc.err && got != tc.want) {
+			t.Errorf("PoolMaxSchemasPerConn() with %s=%q: got (%d, %v), want (%d, err=%v)", EnvMaxSchemasPerConn, tc.raw, got, err, tc.want, tc.err)
+		}
+	}
+}
+
+// TestSharedPoolMaxConnLifetimeRecyclesWarmConns verifies that even warm-floor
+// connections (MinConns) recycle to fresh PostgreSQL backends once MaxConnLifetime
+// elapses, rather than staying open indefinitely.
+func TestSharedPoolMaxConnLifetimeRecyclesWarmConns(t *testing.T) {
+	maxConnLifetimeForTest.Store(int64(400 * time.Millisecond))
+	t.Cleanup(func() { maxConnLifetimeForTest.Store(0) })
+
+	SharedPoolForTest(t, 1, true)
+	db, err := Open(orgStore(t, t.TempDir(), "org-life"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	var initialPID int
+	if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&initialPID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	var afterPID int
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&afterPID); err != nil {
+			t.Fatal(err)
+		}
+		if afterPID != initialPID {
+			return
+		}
+	}
+	t.Fatalf("warm connection did not recycle after MaxConnLifetime: initialPID=%d afterPID=%d", initialPID, afterPID)
+}
+
+// TestSharedPoolMaxSchemasPerConnRecyclesBackends verifies that dbbackend's shared
+// pool retires and replaces PostgreSQL backends once a connection has scoped to
+// MaxSchemasPerConn distinct stores.
+func TestSharedPoolMaxSchemasPerConnRecyclesBackends(t *testing.T) {
+	maxSchemasPerConnForTest.Store(3)
+	t.Cleanup(func() { maxSchemasPerConnForTest.Store(0) })
+
+	SharedPoolForTest(t, 1, true)
+	dir := t.TempDir()
+	ctx := context.Background()
+	stores := make([]*sql.DB, 5)
+	for i := range stores {
+		db, err := Open(orgStore(t, dir, fmt.Sprintf("org-cap-%d", i)), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		stores[i] = db
+	}
+
+	pids := map[int]struct{}{}
+	for _, db := range stores {
+		var pid int
+		if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		pids[pid] = struct{}{}
+	}
+	if len(pids) < 2 {
+		t.Fatalf("expected backend retirement across %d distinct stores with cap=3, saw only %d PID(s): %v", len(stores), len(pids), pids)
+	}
+}
