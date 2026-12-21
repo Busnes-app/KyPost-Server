@@ -20,7 +20,7 @@ import { decryptMessage, verifySignedMessage } from "../lib/pgpClient";
 import { getPGPMessagePayload } from "../api/pgp";
 import { listContacts } from "../api/contacts";
 import { privateContacts } from "../lib/contactBook";
-import { listHeaders, listKey, listSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
+import { listGeneration, listHeaders, listKey, listSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
 import { accountAddress, isClientProtected, needsUnlock, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
@@ -304,6 +304,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
     let cancelled = false;
     setDecryptingId(message.messageId);
+    const listGen = listGeneration();
     (async () => {
       try {
         const payload = await getPGPMessagePayload(listedMailbox, message.messageId);
@@ -313,7 +314,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           firstAddressFromText(message.sender || "")
         );
         if (cancelled) return;
-        rememberDecrypted(listKey(box, listedMailbox, message), result.protectedHeaders, result.body, result.bodyMode);
+        rememberDecrypted(listKey(box, listedMailbox, message), listGen, result.protectedHeaders, result.body, result.bodyMode);
         setDecrypted((prev) => ({
           ...prev,
           [decryptedKey(message.messageId)]: {
@@ -837,11 +838,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // Encrypted rows on screen get their real Subject, From and snippet from this
   // browser (read/listHeaders.ts); the server only has the outer placeholder.
   const visibleItems = useMemo(() => (searchMode ? searchResults : pageRows.map((row) => row.lead)), [searchMode, searchResults, pageRows]);
-  useListHeaders(box, listedMailbox, visibleItems, pgpSession?.unlocked === true);
+  const vaultOpen = pgpSession?.unlocked === true;
+  useListHeaders(box, listedMailbox, visibleItems, vaultOpen);
   // The user's own names for bare sender addresses, from the hosted address book
-  // this browser decrypts (never a server lookup). Read once per mailbox view.
+  // this browser decrypts (never a server lookup). Read on each unlock, dropped
+  // on lock like the decrypted rows; a failed read leaves bare addresses.
   const [contactNames, setContactNames] = useState<Map<string, string>>(() => new Map());
   useEffect(() => {
+    if (!vaultOpen) {
+      setContactNames(new Map());
+      return;
+    }
     if (!privateContacts()) return;
     let live = true;
     listContacts().then(
@@ -860,7 +867,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       () => {}
     );
     return () => { live = false; };
-  }, []);
+  }, [vaultOpen]);
 
   const allRowsSelected = pageRows.length > 0 && pageRows.every((row) => rowIds(row).every((id) => selectedMessageIds.includes(id)));
   const updatedLabel = formatUpdatedLabel(lastLoadedAt, Date.now());

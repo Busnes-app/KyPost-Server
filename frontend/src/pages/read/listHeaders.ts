@@ -3,7 +3,7 @@ import { getJSON, mailboxHeaders } from "../../api/client";
 import { firstAddressFromText } from "../../lib/addressText";
 import { resolveBodyMode } from "../../lib/emailHtml";
 import { displayName, senderName } from "./format";
-import { onVaultChange } from "../../lib/keyVault";
+import { isUnlocked, onVaultChange } from "../../lib/keyVault";
 import { decryptForList } from "../../lib/pgpClient";
 import { isClientProtected, needsUnlock } from "../../lib/pgpSession";
 import type { InboxEmail } from "./types";
@@ -78,17 +78,21 @@ export function listHeaders(key: string): ListHeaders | undefined {
   return cache.get(key) ?? undefined;
 }
 
-/** One line of plain text, like the server's inboxPreview: HTML through an inert document, no markup kept. */
+/** One line of plain text, like the server's inboxPreview: HTML reduced to its text, no markup kept. */
 export function listSnippet(body: string, mode?: string): string {
   let text = body.slice(0, SNIPPET_INPUT);
   if (resolveBodyMode(text, mode) === "html") {
-    // DOMParser's document has no browsing context: nothing runs, nothing loads.
-    const doc = new DOMParser().parseFromString(text, "text/html");
-    doc.querySelectorAll("head, style, script, template, noscript").forEach((e) => e.remove());
-    // Blocks and breaks end a word; textContent alone would glue "there" to "you".
-    doc.querySelectorAll("address, article, aside, blockquote, br, dd, div, dl, dt, footer, h1, h2, h3, h4, h5, h6, header, hr, li, ol, p, pre, section, table, td, th, tr, ul")
-      .forEach((e) => e.after(" "));
-    text = doc.body?.textContent ?? "";
+    // The message's markup never becomes elements here, so nothing in it
+    // (an <img>, a srcset, a stylesheet) is fetched before the user opens it
+    // and allows remote images. Tags go by pattern; only tag-free text, every
+    // "<" escaped, reaches DOMParser, which then just decodes entities.
+    text = text
+      .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
+      .replace(/<(head|style|script|template|noscript|title|textarea|xmp)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, " ")
+      // Blocks and breaks end a word: "there" and "you" must not glue together.
+      .replace(/<\/?(?:address|article|aside|blockquote|br|dd|div|dl|dt|footer|h[1-6]|header|hr|li|ol|p|pre|section|table|td|th|tr|ul)\b[^>]*>?/gi, " ")
+      .replace(/<[a-z/!?][^>]*>?/gi, "");
+    text = new DOMParser().parseFromString(text.replace(/</g, "&lt;"), "text/html").body?.textContent ?? "";
   }
   return Array.from(text.replace(/\p{Cc}/gu, " ").split(/\s+/).filter(Boolean).join(" ")).slice(0, SNIPPET_RUNES).join("");
 }
@@ -105,8 +109,18 @@ export function listSenderName(outer: string, protectedFrom: string | undefined,
   return inner || displayName(outer) || (address && contactName(address)) || senderName(outer);
 }
 
-/** Fills the cache from a message the reader just decrypted, so its row matches. */
-export function rememberDecrypted(key: string, headers: { subject?: string; from?: string }, body: string, mode?: string) {
+/** The vault generation: a decrypt started under an older one must not fill the cache. */
+export function listGeneration(): number {
+  return generation;
+}
+
+/**
+ * Fills the cache from a message the reader just decrypted, so its row
+ * matches. `gen` is listGeneration() from before the decrypt started: a lock
+ * since then cleared the cache, and this late result must not refill it.
+ */
+export function rememberDecrypted(key: string, gen: number, headers: { subject?: string; from?: string }, body: string, mode?: string) {
+  if (gen !== generation || !isUnlocked()) return;
   remember(key, { subject: headers.subject, from: headers.from, snippet: listSnippet(body, mode) });
 }
 
@@ -184,5 +198,6 @@ export function resetListHeaders() {
   cache.clear();
   pending = [];
   running.clear();
+  decrypting = Promise.resolve();
   generation++;
 }

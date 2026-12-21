@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
@@ -31,19 +31,42 @@ vi.mock("../lib/pgpClient", () => ({
   verifySignedMessage: vi.fn()
 }));
 
+// The vault and the session that mirrors it, locked and unlocked by each test.
+const vault = vi.hoisted(() => ({
+  unlocked: true,
+  vaultListeners: new Set<(unlocked: boolean) => void>(),
+  sessionListener: (_s: { unlocked: boolean }) => {},
+  set(unlocked: boolean) {
+    this.unlocked = unlocked;
+    for (const l of this.vaultListeners) l(unlocked);
+    this.sessionListener({ unlocked });
+  }
+}));
+vi.mock("../lib/keyVault", async (original) => ({
+  ...(await original<typeof import("../lib/keyVault")>()),
+  isUnlocked: () => vault.unlocked,
+  onVaultChange: (l: (unlocked: boolean) => void) => {
+    vault.vaultListeners.add(l);
+    return () => vault.vaultListeners.delete(l);
+  }
+}));
 vi.mock("../lib/pgpSession", () => ({
   accountAddress: () => "me@example.com",
   isClientProtected: () => true,
-  needsUnlock: () => false,
+  needsUnlock: () => !vault.unlocked,
   subscribePGPSession: (l: (s: { unlocked: boolean }) => void) => {
-    l({ unlocked: true });
+    vault.sessionListener = l;
+    l({ unlocked: vault.unlocked });
     return () => {};
   }
 }));
 
 vi.mock("../lib/contactBook", () => ({ privateContacts: () => true }));
+// The address book opens only with the vault, like the hosted one.
 vi.mock("../api/contacts", () => ({
-  listContacts: () => Promise.resolve([{ uid: "c1", fn: "Sam from contacts", emails: [{ value: "Sam@example.com" }] }])
+  listContacts: () => vault.unlocked
+    ? Promise.resolve([{ uid: "c1", fn: "Sam from contacts", emails: [{ value: "Sam@example.com" }] }])
+    : Promise.reject(new Error("locked"))
 }));
 
 import { ReadPage } from "./ReadPage";
@@ -75,6 +98,7 @@ let release: () => void = () => {};
 beforeEach(() => {
   vi.clearAllMocks();
   resetListHeaders();
+  vault.unlocked = true;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   getJSON.mockImplementation((url: string) => {
     if (url.startsWith("/api/inbox?")) return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: rows } });
@@ -97,6 +121,11 @@ afterEach(cleanup);
 
 function rowFor(text: string) {
   return screen.getByText(text).closest("tr")!;
+}
+
+/** The list row for a sender; the reader may show the same address. */
+function listRow(sender: string) {
+  return screen.getAllByText(sender).map((e) => e.closest("tr")).find(Boolean)!;
 }
 
 describe("encrypted rows in the inbox list", () => {
@@ -143,5 +172,36 @@ describe("encrypted rows in the inbox list", () => {
     // "Quarterly…" last, so sorting keeps the server's fields and its paging.
     expect(order).toHaveLength(4);
     expect(order[3]).toContain("Plain hello");
+  });
+
+  it("keep the placeholder when the vault locks while the reader is still decrypting", async () => {
+    // The list's own decrypts never finish here: only the reader can fill a row.
+    let finish: (v: unknown) => void = () => {};
+    const done = new Promise((resolve) => { finish = resolve; });
+    decryptMessage.mockReturnValue(done);
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={["/"]}><ReadPage /></MemoryRouter>);
+    await user.click(await screen.findByText("alex@example.com"));
+    await waitFor(() => expect(decryptMessage).toHaveBeenCalled());
+
+    act(() => vault.set(false));
+    await act(async () => {
+      finish({ body: "<p>Numbers are attached.</p>", bodyMode: "html", protectedHeaders: { subject: "Quarterly plan" }, signed: false, verified: false, attachments: [] });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    const alex = listRow("alex@example.com");
+    expect(within(alex).getByText(PLACEHOLDER)).toBeTruthy();
+    expect(within(alex).queryByText("Quarterly plan")).toBeNull();
+    expect(within(alex).queryByText("Numbers are attached.")).toBeNull();
+  });
+
+  it("read the contact names once the vault unlocks, not only at mount", async () => {
+    vault.unlocked = false;
+    render(<MemoryRouter initialEntries={["/"]}><ReadPage /></MemoryRouter>);
+    await waitFor(() => expect(screen.getAllByText(PLACEHOLDER)).toHaveLength(3));
+    expect(screen.queryByText("Sam from contacts")).toBeNull();
+    act(() => vault.set(true));
+    release();
+    expect(within(await screen.findByText("Lunch on Friday?").then((e) => e.closest("tr")!)).getByText("Sam from contacts")).toBeTruthy();
   });
 });

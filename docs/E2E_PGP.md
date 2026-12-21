@@ -1197,8 +1197,11 @@ or the search results) from `/api/mail/pgp-payload`, four at a time, decrypts
 them one at a time (`decryptForList`: no signature check, no attachment
 decoded) and shows the protected Subject, a snippet of the body, and the name
 of a protected From whose address is the outer sender's, else the user's own
-contact name for a bare sender address. These live only in page memory
-(`pages/read/listHeaders.ts`), cleared when the vault locks; nothing is
+contact name for a bare sender address. The snippet is cut from the HTML
+by pattern, never parsed into elements, so listing a message loads none of
+its remote images or styles. These live only in page memory
+(`pages/read/listHeaders.ts`), cleared when the vault locks (a decrypt still
+running then cannot refill them); nothing is
 written to storage or sent back. A row keeps the placeholder while it waits,
 when it cannot be decrypted, and when its ciphertext is over 2 MiB (main-thread
 cost) until the reader opens it. Sorting and server search still use the

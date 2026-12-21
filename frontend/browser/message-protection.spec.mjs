@@ -40,8 +40,8 @@ async function prepare(page) {
 
   // The first poll otherwise lands up to 90 s after start, so the first test
   // after a cold server would find an empty list. Ask for one now, then wait
-  // until every fixture message (three, plus two per seeded copy) is listed.
-  const want = 3 + 2 * copies;
+  // until every fixture message (four, plus two per seeded copy) is listed.
+  const want = 4 + 2 * copies;
   await expect.poll(async () => page.evaluate(async () => {
     const csrf = decodeURIComponent(document.cookie.match(/(?:^|; )csrf_token=([^;]*)/)?.[1] ?? '');
     await fetch('/api/admin/mail/poll-now', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: '{}' });
@@ -107,12 +107,17 @@ test('reader explains sender encryption and arrival sealing after opening the ci
 test('the inbox list shows the real subject, snippet and sender of encrypted mail', async ({ page }, info) => {
   test.skip(copies > 0, 'the extra copies make sender names ambiguous');
   await prepare(page);
+  // Riley's HTML body asks for remote images, a srcset, a CSS background and a
+  // stylesheet, all on pixel.invalid. Listing it must fetch none of them.
+  const pixels = [];
+  page.context().on('request', (r) => { if (new URL(r.url()).hostname.endsWith('pixel.invalid')) pixels.push(r.url()); });
   await page.goto('/read');
   const row = (sender) => page.locator('.inbox-row').filter({ has: page.getByText(sender, { exact: true }) });
 
   // Locked: the list has only what the server holds.
   await expect(row('Jordan')).toContainText(PLACEHOLDER);
   await expect(row('Casey')).toContainText(PLACEHOLDER);
+  await expect(row('Riley')).toContainText(PLACEHOLDER);
 
   // Morgan's outer Subject is real; opening it asks for the vault. Jordan and Casey stay unopened.
   await page.locator('.inbox-row').getByText('Morgan', { exact: true }).click();
@@ -125,7 +130,12 @@ test('the inbox list shows the real subject, snippet and sender of encrypted mai
   await expect(row('Jordan').locator('.inbox-snippet')).toHaveText('The workshop starts at 10. Bring your notebook.');
   await expect(row('Casey').locator('.inbox-subject')).toHaveText('Earlier mail');
   await expect(row('Casey').locator('.inbox-snippet')).toContainText('These are the earlier notes.');
+  await expect(row('Riley').locator('.inbox-subject')).toHaveText('Open day');
+  await expect(row('Riley').locator('.inbox-snippet')).toHaveText('See the new building on Saturday. Doors open at 9. Map attached at the desk.');
   await expect(page.locator('.inbox-row').getByText(PLACEHOLDER)).toHaveCount(0);
+  // Riley's row is never opened: anything its markup fetched would come from listing it.
+  await page.waitForTimeout(1_000);
+  expect(pixels).toEqual([]);
   await page.locator('.inbox-table-wrap').screenshot({ path: info.outputPath('list.png') });
 });
 

@@ -13,7 +13,7 @@ vi.mock("../../api/client", () => ({
 const decryptForList = vi.fn();
 vi.mock("../../lib/pgpClient", () => ({ decryptForList: (payload: string) => decryptForList(payload) }));
 
-const session = vi.hoisted(() => ({ client: true, locked: false }));
+const session = vi.hoisted(() => ({ client: true, locked: false, vaultOpen: true }));
 vi.mock("../../lib/pgpSession", () => ({
   isClientProtected: () => session.client,
   needsUnlock: () => session.client && session.locked
@@ -21,13 +21,14 @@ vi.mock("../../lib/pgpSession", () => ({
 
 const vault = vi.hoisted(() => ({ listener: (_unlocked: boolean) => {} }));
 vi.mock("../../lib/keyVault", () => ({
+  isUnlocked: () => session.vaultOpen,
   onVaultChange: (l: (unlocked: boolean) => void) => {
     vault.listener = l;
     return () => {};
   }
 }));
 
-import { LIST_DECRYPT_MAX, listHeaders, listKey, listSenderName, listSnippet, rememberDecrypted, resetListHeaders, useListHeaders } from "./listHeaders";
+import { LIST_DECRYPT_MAX, listGeneration, listHeaders, listKey, listSenderName, listSnippet, rememberDecrypted, resetListHeaders, useListHeaders } from "./listHeaders";
 import type { InboxEmail } from "./types";
 
 const row = (id: string, extra: Partial<InboxEmail> = {}): InboxEmail => ({
@@ -47,6 +48,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   session.client = true;
   session.locked = false;
+  session.vaultOpen = true;
   getJSON.mockImplementation((url: string) => Promise.resolve({ encryptedPayload: `cipher:${new URL(url, "http://x").searchParams.get("messageId")}` }));
   decryptForList.mockImplementation((payload: string) =>
     Promise.resolve({ protectedHeaders: { subject: `Real ${payload.slice(7)}` }, body: `<p>Hello <b>${payload.slice(7)}</b></p><style>p{}</style>`, bodyMode: "html" })
@@ -62,6 +64,20 @@ describe("listSnippet", () => {
   it("keeps a plain body's angle brackets and caps at 200 characters", () => {
     expect(listSnippet("mail <me@example.com>\tnow", "plain")).toBe("mail <me@example.com> now");
     expect(listSnippet("é".repeat(500), "plain")).toHaveLength(200);
+  });
+  it("never turns the sender's markup into elements that could load a remote image", () => {
+    const parse = vi.spyOn(DOMParser.prototype, "parseFromString");
+    const html = [
+      '<p>Hi <img src="https://tracker.example/open.gif" alt="pixel"> there</p>',
+      '<picture><source srcset="https://tracker.example/a.png 1x"></picture>',
+      '<div style="background:url(https://tracker.example/b.png)">Tom &amp; Jerry &lt;3</div>',
+      '<link rel="stylesheet" href="https://tracker.example/c.css"><!-- <img src="https://tracker.example/d.gif"> -->',
+      '<table background="https://tracker.example/e.png"><tr><td>cell</td></tr></table>bye <img src=https://tracker.example/f.gif'
+    ].join("");
+    expect(listSnippet(html, "html")).toBe("Hi there Tom & Jerry <3 cell bye");
+    // Whatever reaches the parser has no markup left to build an element from.
+    for (const [input] of parse.mock.calls) expect(input).not.toContain("<");
+    parse.mockRestore();
   });
 });
 
@@ -141,7 +157,7 @@ describe("useListHeaders", () => {
     rerender({ n: 2 });
     expect(getJSON).toHaveBeenCalledTimes(2);
     // Opening the big one in the reader fills its row.
-    rememberDecrypted(keyOf(items[1]), { subject: "Big report" }, "see attached", "plain");
+    rememberDecrypted(keyOf(items[1]), listGeneration(), { subject: "Big report" }, "see attached", "plain");
     expect(listHeaders(keyOf(items[1]))).toEqual({ subject: "Big report", from: undefined, snippet: "see attached" });
   });
 
@@ -162,6 +178,21 @@ describe("useListHeaders", () => {
     await waitFor(() => expect(listHeaders(keyOf(items[0]))?.subject).toBe("Real 1"));
     act(() => vault.listener(false));
     expect(listHeaders(keyOf(items[0]))).toBeUndefined();
+  });
+
+  it("drops a reader's result that finishes after the vault locked, even once it is open again", () => {
+    const key = keyOf(row("1"));
+    const gen = listGeneration();
+    session.vaultOpen = false;
+    vault.listener(false);
+    rememberDecrypted(key, gen, { subject: "Late" }, "late", "plain");
+    expect(listHeaders(key)).toBeUndefined();
+    session.vaultOpen = true;
+    vault.listener(true);
+    rememberDecrypted(key, gen, { subject: "Late" }, "late", "plain");
+    expect(listHeaders(key)).toBeUndefined();
+    rememberDecrypted(key, listGeneration(), { subject: "Fresh" }, "fresh", "plain");
+    expect(listHeaders(key)?.subject).toBe("Fresh");
   });
 
   it("keys a row by mailbox, folder, UID, time and sender so a reused UID is not mislabelled", async () => {
