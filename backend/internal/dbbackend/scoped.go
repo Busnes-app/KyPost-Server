@@ -237,14 +237,26 @@ func ScopedTx(ctx context.Context, s Scope, o TxOptions, fn func(context.Context
 	})
 }
 
-// Rescope re-signs the capability of a ScopedTx transaction for s, so one
-// transaction can write two entities' tables atomically (mailbox preparation
-// inserts the mailbox under its mailbox capability, then its scope under the
-// scope capability). It grants nothing a ScopedTx for s would not: both are
-// signed with this process's key. The entity lock is not taken again.
+// ErrRescope refuses any Rescope other than the one transition it allows.
+var ErrRescope = errors.New("dbbackend: a scoped transaction may move only from its mailbox capability to the same org's user-state scope of the same ID")
+
+// Rescope re-signs a ScopedTx transaction's capability for s, so mailbox
+// preparation can insert the mailbox under its mailbox capability and then its
+// scope under the scope capability in one transaction. It allows exactly that
+// transition: the transaction's capability must verify (in SQL, as policies
+// do) as a mailbox capability, and s must be the user-state scope with that
+// capability's org and entity ID; anything else is ErrRescope, refused before
+// signing. The entity lock is not taken again.
 func Rescope(ctx context.Context, tx pgx.Tx, s Scope) error {
 	if err := s.check(); err != nil {
 		return err
+	}
+	var org, entity *string
+	if err := tx.QueryRow(ctx, `SELECT v.org_id, v.mailbox_id FROM kypost_rls.verified_mailbox_cap() AS v`).Scan(&org, &entity); err != nil {
+		return err
+	}
+	if s.Kind != ScopeState || org == nil || entity == nil || *org != s.OrgID || *entity != s.EntityID {
+		return ErrRescope
 	}
 	key, err := signingKey()
 	if err != nil {
