@@ -24,11 +24,23 @@ function json(status: number, body: unknown) {
 
 let role = "user";
 let username = "gwen";
+let ssoUsername: string | undefined;
+let ssoEmail: string | undefined;
+let mailboxes: Array<{ id: string; kind: "primary"; addresses: Array<{ address: string; kind: "primary" }> }> = [];
 
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    if (url === "/api/auth/me") return json(200, { authenticated: true, userId: "u1", username, role });
-    if (url === "/api/mailboxes") return json(200, { mailboxes: [] });
+    if (url === "/api/auth/me") {
+      return json(200, {
+        authenticated: true,
+        userId: "u1",
+        username,
+        role,
+        ...(ssoUsername ? { ssoUsername } : {}),
+        ...(ssoEmail ? { ssoEmail } : {}),
+      });
+    }
+    if (url === "/api/mailboxes") return json(200, { mailboxes });
     if (url.startsWith("/api/inbox/folders")) return json(200, { folders: [] });
     if (url.startsWith("/api/inbox?")) {
       return json(200, {
@@ -47,6 +59,9 @@ afterEach(() => {
   window.sessionStorage.clear();
   role = "user";
   username = "gwen";
+  ssoUsername = undefined;
+  ssoEmail = undefined;
+  mailboxes = [];
 });
 
 describe("sidebar account role line", () => {
@@ -80,5 +95,25 @@ describe("sidebar account role line", () => {
       vi.doUnmock("./brand");
       vi.resetModules();
     }
+  });
+
+  it("replaces synthetic native-<uuid> usernames with the member's SSO identity or mailbox address", async () => {
+    const { App } = await import("./App");
+    username = "native-f9800f7f-f4ef-45e5-beb3-fad656094004";
+    ssoUsername = "maya@staging.krotrimail.com";
+    ssoEmail = "maya@staging.krotrimail.com";
+    render(<MemoryRouter initialEntries={["/read"]}><App /></MemoryRouter>);
+    await screen.findByText("Primary inbox", {}, { timeout: 5000 });
+    const nameEl = document.querySelector(".ky-user-name");
+    expect(nameEl?.textContent).toBe("maya@staging.krotrimail.com");
+    expect(nameEl?.getAttribute("title")).toBe("maya@staging.krotrimail.com");
+
+    cleanup();
+    ssoUsername = undefined;
+    ssoEmail = undefined;
+    mailboxes = [{ id: "u1", kind: "primary", addresses: [{ address: "noah@staging.krotrimail.com", kind: "primary" }] }];
+    render(<MemoryRouter initialEntries={["/read"]}><App /></MemoryRouter>);
+    await screen.findByText("Primary inbox", {}, { timeout: 5000 });
+    expect(document.querySelector(".ky-user-name")?.textContent).toBe("noah@staging.krotrimail.com");
   });
 });
