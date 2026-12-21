@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // Shared security state for PostgreSQL replicas. NewServer keeps everything in process
@@ -88,9 +90,25 @@ func (s *Server) holdUserPairing(ctx context.Context, userID string) (func(), er
 	if s.shared == nil {
 		return func() {}, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, pairingLockWait)
+	wait := pairingLockWait
+	boundedByLockDeadline := false
+	if deadline, ok := vol.LockDeadline(ctx); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil, fmt.Errorf("%w: pairing lock budget exhausted", state.ErrFenceWait)
+		}
+		if rem < wait {
+			wait = rem
+			boundedByLockDeadline = true
+		}
+	}
+	holdCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	return s.shared.Hold(ctx, "pairing:"+userID)
+	release, err := s.shared.Hold(holdCtx, "pairing:"+userID)
+	if err != nil && boundedByLockDeadline && (errors.Is(err, context.DeadlineExceeded) || errors.Is(holdCtx.Err(), context.DeadlineExceeded)) {
+		return nil, fmt.Errorf("%w: %w", state.ErrFenceWait, err)
+	}
+	return release, err
 }
 
 func sharedContext() (context.Context, context.CancelFunc) {

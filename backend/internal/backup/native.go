@@ -29,7 +29,21 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
+// discardJSONAuthorityCommit deletes any leftover live-volume JSON authority
+// commit marker from staged backup/restore directories so a marker never
+// crosses backup/restore boundaries or mutates restored authority files.
+func discardJSONAuthorityCommit(dir string) error {
+	p := filepath.Join(dir, "config", sso.JSONAuthorityCommitFile)
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func nativeSnapshot(dir string) (bool, error) {
+	if err := discardJSONAuthorityCommit(dir); err != nil {
+		return true, err
+	}
 	release, err := documentSnapshot(dir, true)
 	if err != nil {
 		return true, err
@@ -187,6 +201,9 @@ var recordQualification = (*sso.LifecycleStore).RecordNativeRestoreQualification
 // QuarantineNativeRestore is post-decryption product validation. It never
 // opens a capsule or handles shares. Leave all restored data intact on failure.
 func QuarantineNativeRestore(dir string) (bool, error) {
+	if err := discardJSONAuthorityCommit(dir); err != nil {
+		return true, err
+	}
 	release, err := documentSnapshot(dir, true)
 	if err != nil {
 		return true, err

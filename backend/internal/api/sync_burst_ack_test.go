@@ -2,10 +2,12 @@ package api
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,6 +18,8 @@ import (
 const kyIdentityDeliveryTimeout = 5 * time.Second
 
 // A burst of sign-ups must be acknowledged inside KyIdentity's timeout, event after event.
+// When lock contention hits syncFenceBudget, KyPost answers 503 + Retry-After before the
+// 5-second timeout and the sender retries cleanly until every event is applied.
 // KT_BURST sets the size (default 100); the PR's table used 1,000 on PostgreSQL.
 func TestDirectoryBurstAckTime(t *testing.T) {
 	n := 100
@@ -23,8 +27,11 @@ func TestDirectoryBurstAckTime(t *testing.T) {
 		n = v
 	}
 	fx, _ := newOrgFixture(t)
+	issuer := fx.srv.ssoStore.Load().IssuerURL
 	var mu sync.Mutex
 	var acks []time.Duration
+	var allAttempts []time.Duration
+	var busyRetries atomic.Int64
 	var wg sync.WaitGroup
 	next := make(chan int)
 	start := time.Now()
@@ -32,15 +39,39 @@ func TestDirectoryBurstAckTime(t *testing.T) {
 		wg.Go(func() {
 			for i := range next {
 				sub := fmt.Sprintf("ackburst-%d", i)
-				at := time.Now()
-				rec := postDirectory(t, fx.srv, testSyncKey, "user.created", "ev-"+sub, 1, orgUser(sub, orgA, true))
-				d := time.Since(at)
-				if rec.Code != 200 {
-					t.Errorf("%s: %d %s", sub, rec.Code, rec.Body)
+				for attempt := 0; ; attempt++ {
+					at := time.Now()
+					rec := postDirectory(t, fx.srv, testSyncKey, "user.created", "ev-"+sub, 1, orgUser(sub, orgA, true))
+					d := time.Since(at)
+					mu.Lock()
+					allAttempts = append(allAttempts, d)
+					mu.Unlock()
+					if rec.Code == http.StatusServiceUnavailable {
+						if rec.Header().Get("Retry-After") == "" {
+							t.Errorf("%s: 503 missing Retry-After", sub)
+							break
+						}
+						if d > kyIdentityDeliveryTimeout {
+							t.Errorf("%s: 503 took %s, past KyIdentity's %s timeout", sub, d, kyIdentityDeliveryTimeout)
+							break
+						}
+						busyRetries.Add(1)
+						if attempt >= 10 {
+							t.Errorf("%s: still 503 after %d attempts: %s", sub, attempt+1, rec.Body)
+							break
+						}
+						time.Sleep(25 * time.Millisecond)
+						continue
+					}
+					if rec.Code != http.StatusOK {
+						t.Errorf("%s: %d %s", sub, rec.Code, rec.Body)
+						break
+					}
+					mu.Lock()
+					acks = append(acks, d)
+					mu.Unlock()
+					break
 				}
-				mu.Lock()
-				acks = append(acks, d)
-				mu.Unlock()
 			}
 		})
 	}
@@ -50,10 +81,25 @@ func TestDirectoryBurstAckTime(t *testing.T) {
 	close(next)
 	wg.Wait()
 	total := time.Since(start)
+	if len(acks) != n {
+		t.Fatalf("applied %d/%d events (busy retries=%d)", len(acks), n, busyRetries.Load())
+	}
+	for i := range n {
+		sub := fmt.Sprintf("ackburst-%d", i)
+		if d, known, err := fx.srv.ssoLifecycle.Directory(issuer, sub); err != nil || !known || !d.Active || d.Revision != 1 {
+			t.Fatalf("subject %s = %+v (known=%v err=%v), want active rev=1", sub, d, known, err)
+		}
+	}
 	slices.Sort(acks)
+	slices.Sort(allAttempts)
 	p50, p99, worst := acks[len(acks)/2], acks[len(acks)*99/100], acks[len(acks)-1]
-	t.Logf("RESULT events=%d total=%s events_per_s=%.1f ack_p50=%s ack_p99=%s ack_max=%s", n, total.Round(time.Millisecond), float64(n)/total.Seconds(), p50, p99, worst)
-	if worst > kyIdentityDeliveryTimeout {
-		t.Fatalf("an event was acknowledged after %s, past KyIdentity's %s timeout", worst, kyIdentityDeliveryTimeout)
+	worstAttempt := allAttempts[len(allAttempts)-1]
+	t.Logf("RESULT events=%d total=%s events_per_s=%.1f retries=%d ack_p50=%s ack_p99=%s ack_max=%s attempt_max=%s",
+		n, total.Round(time.Millisecond), float64(n)/total.Seconds(), busyRetries.Load(), p50, p99, worst, worstAttempt)
+	if worstAttempt > kyIdentityDeliveryTimeout {
+		t.Fatalf("an attempt took %s, past KyIdentity's %s timeout", worstAttempt, kyIdentityDeliveryTimeout)
+	}
+	if p99 > kyIdentityDeliveryTimeout {
+		t.Fatalf("successful ack p99 = %s, past KyIdentity's %s timeout", p99, kyIdentityDeliveryTimeout)
 	}
 }

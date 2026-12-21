@@ -133,10 +133,11 @@ func (s *Store) WithFences(ctx context.Context, fences []Fence, work func(contex
 // nested set waits on conn, so the probe skips that tick rather than reading a blocked
 // connection as a lost one; the waiting holder writes nothing meanwhile.
 type fenceSession struct {
-	schema string
-	conn   *sql.Conn
-	mu     sync.Mutex
-	lost   context.CancelCauseFunc // ends ownership: a fence a failed unlock left held
+	schema        string
+	conn          *sql.Conn
+	mu            sync.Mutex
+	lockTimeoutMS int64                   // current PostgreSQL session lock_timeout in ms (under mu)
+	lost          context.CancelCauseFunc // ends ownership: a fence a failed unlock left held
 }
 
 // heldFences is what an owned context carries: its session and the highest kind rank held.
@@ -147,17 +148,45 @@ type heldFences struct {
 
 type heldFencesKey struct{}
 
+// fenceWaitBudget computes the remaining wait duration and absolute deadline for a fence
+// acquisition, honouring the earliest of fenceWait, any shared vol.LockDeadline carried by
+// ctx, and ctx's own deadline.
+func fenceWaitBudget(ctx context.Context) (time.Duration, time.Time) {
+	now := time.Now()
+	deadline := now.Add(fenceWait)
+	if d, ok := vol.LockDeadline(ctx); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	return deadline.Sub(now), deadline
+}
+
+func setSessionLockTimeout(ctx context.Context, conn *sql.Conn, ms int64) error {
+	_, err := conn.ExecContext(ctx, `SELECT set_config('lock_timeout', $1, false)`, fmt.Sprintf("%dms", ms))
+	return err
+}
+
+func lockDeadlineExpired(ctx context.Context) bool {
+	d, ok := vol.LockDeadline(ctx)
+	return ok && !time.Now().Before(d)
+}
+
 // HoldFences takes every fence of the set on one dedicated session (fencePool), in fenceOrder
 // (then by name), so fences within one request never wait on each other, including two
 // whose keys collide. A set taken under a context HoldFences returned joins that session
 // (re-entrant there); it must not rank before a fence already held. Each set is acquired
-// within fenceWait or the call fails with ErrFenceWait. Until release the session is probed
-// as WithLock's is: a probe that fails cancels the owned context with ErrOwnershipLost. The
-// outermost release discards the session, which releases every fence; a nested release
-// unlocks only its own set. release is idempotent.
+// within fenceWait (or any earlier vol.LockDeadline / ctx deadline) or the call fails with
+// ErrFenceWait. Until release the session is probed as WithLock's is: a probe that fails
+// cancels the owned context with ErrOwnershipLost. The outermost release discards the session,
+// which releases every fence; a nested release unlocks only its own set. release is idempotent.
 func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context, func(), error) {
 	if !dbbackend.Postgres() {
 		return nil, nil, errFencePG
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	rank := make(map[string]int, len(fences))
 	for _, f := range fences {
@@ -184,7 +213,14 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 		}
 		return held.session.nest(ctx, set, max(top, held.rank))
 	}
-	wait, cancelWait := context.WithTimeout(ctx, fenceWait)
+	budget, deadline := fenceWaitBudget(ctx)
+	if budget <= 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("%w: %s", ErrFenceWait, fenceKind(set[0].Name))
+	}
+	wait, cancelWait := context.WithDeadline(ctx, deadline)
 	defer cancelWait()
 	pool, err := fencePool(s.baseDir)
 	if err != nil {
@@ -202,18 +238,37 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 			free()
 		}
 	}
+	var timeoutMS int64
 	if err == nil {
-		// lock_timeout backs the context up on the server; the session is discarded after. A lock
-		// timeout (55P03) or a deadlock PostgreSQL detects (40P01) is a bounded wait too.
-		_, err = conn.ExecContext(wait, `SELECT set_config('lock_timeout', $1, false)`, fmt.Sprintf("%dms", fenceWait.Milliseconds()))
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			if cerr := ctx.Err(); cerr != nil {
+				err = cerr
+			} else {
+				dbbackend.MarkBusy(ctx)
+				err = fmt.Errorf("%w: no fence session", ErrFenceWait)
+			}
+		} else {
+			// lock_timeout backs the context up on the server; the session is discarded after. A lock
+			// timeout (55P03) or a deadlock PostgreSQL detects (40P01) is a bounded wait too.
+			timeoutMS = max(int64(1), rem.Milliseconds())
+			err = setSessionLockTimeout(wait, conn, timeoutMS)
+		}
 	}
-	if err != nil && wait.Err() != nil && ctx.Err() == nil {
+	if err != nil && wait.Err() != nil && ctx.Err() == nil && !errors.Is(err, ErrFenceWait) {
 		// The wait ran out before the locks: for a slot, a connection or its setup.
 		dbbackend.MarkBusy(ctx)
 		err = fmt.Errorf("%w: no fence session", ErrFenceWait)
 	}
 	if err == nil {
-		err = lockFences(ctx, wait, conn, set)
+		err = lockFences(ctx, wait, conn, set, deadline, &timeoutMS)
+	}
+	if err == nil {
+		if cerr := ctx.Err(); cerr != nil {
+			err = cerr
+		} else if lockDeadlineExpired(ctx) {
+			err = fmt.Errorf("%w: %s", ErrFenceWait, fenceKind(set[len(set)-1].Name))
+		}
 	}
 	if err != nil {
 		if conn != nil {
@@ -223,7 +278,7 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 		return nil, nil, err
 	}
 	owned, cancel := context.WithCancelCause(ctx)
-	session := &fenceSession{schema: schema, conn: conn, lost: cancel}
+	session := &fenceSession{schema: schema, conn: conn, lockTimeoutMS: timeoutMS, lost: cancel}
 	probeDone := make(chan struct{})
 	go func() {
 		defer close(probeDone)
@@ -243,10 +298,47 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 // nest takes set on an already held session. Its wait outlasts lock_timeout by a second, so
 // PostgreSQL ends a long wait with 55P03 and the session survives it.
 func (f *fenceSession) nest(ctx context.Context, set []Fence, rank int) (context.Context, func(), error) {
-	wait, cancelWait := context.WithTimeout(ctx, fenceWait+time.Second)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	budget, deadline := fenceWaitBudget(ctx)
+	if budget <= 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("%w: %s", ErrFenceWait, fenceKind(set[0].Name))
+	}
+	wait, cancelWait := context.WithDeadline(ctx, deadline.Add(time.Second))
 	defer cancelWait()
 	f.mu.Lock()
-	err := lockFences(ctx, wait, f.conn, set)
+	var err error
+	if cerr := ctx.Err(); cerr != nil {
+		err = cerr
+	} else if rem := time.Until(deadline); rem <= 0 {
+		err = fmt.Errorf("%w: %s", ErrFenceWait, fenceKind(set[0].Name))
+	} else {
+		timeoutMS := max(int64(1), rem.Milliseconds())
+		if timeoutMS != f.lockTimeoutMS {
+			if err = setSessionLockTimeout(wait, f.conn, timeoutMS); err == nil {
+				f.lockTimeoutMS = timeoutMS
+			}
+		}
+		if err == nil {
+			err = lockFences(ctx, wait, f.conn, set, deadline, &f.lockTimeoutMS)
+		}
+		if err == nil {
+			if cerr := ctx.Err(); cerr != nil {
+				err = cerr
+			} else if lockDeadlineExpired(ctx) {
+				err = fmt.Errorf("%w: %s", ErrFenceWait, fenceKind(set[len(set)-1].Name))
+			}
+			if err != nil {
+				if uerr := unlockFences(f.conn, set); uerr != nil {
+					err = errors.Join(err, errFenceStuck, uerr)
+				}
+			}
+		}
+	}
 	f.mu.Unlock()
 	if errors.Is(err, errFenceStuck) {
 		f.lost(fmt.Errorf("%w: %v", ErrOwnershipLost, err))
@@ -270,8 +362,36 @@ func (f *fenceSession) nest(ctx context.Context, set []Fence, rank int) (context
 
 // lockFences takes set in order on conn. A set that fails part way is released by the
 // caller: the outermost by discarding the session, a nested one here.
-func lockFences(ctx, wait context.Context, conn *sql.Conn, set []Fence) error {
+func lockFences(ctx, wait context.Context, conn *sql.Conn, set []Fence, deadline time.Time, currentTimeoutMS *int64) error {
 	for i, f := range set {
+		if i > 0 {
+			if err := ctx.Err(); err != nil {
+				if uerr := unlockFences(conn, set[:i]); uerr != nil {
+					return errors.Join(err, errFenceStuck, uerr)
+				}
+				return err
+			}
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				err := fmt.Errorf("%w: %s", ErrFenceWait, fenceKind(f.Name))
+				if uerr := unlockFences(conn, set[:i]); uerr != nil {
+					return errors.Join(err, errFenceStuck, uerr)
+				}
+				return err
+			}
+			timeoutMS := max(int64(1), rem.Milliseconds())
+			if currentTimeoutMS == nil || timeoutMS != *currentTimeoutMS {
+				if err := setSessionLockTimeout(wait, conn, timeoutMS); err != nil {
+					if uerr := unlockFences(conn, set[:i]); uerr != nil {
+						return errors.Join(err, errFenceStuck, uerr)
+					}
+					return err
+				}
+				if currentTimeoutMS != nil {
+					*currentTimeoutMS = timeoutMS
+				}
+			}
+		}
 		fn := "pg_advisory_lock"
 		if f.Shared {
 			fn = "pg_advisory_lock_shared"

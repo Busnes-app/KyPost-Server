@@ -34,7 +34,7 @@ var HostFiles = []string{"state/imports/*/upload-*", "state/mail-bulk.json", "st
 var Targets = map[string]Target{
 	"users.json": TargetDatabase, "admin.env": TargetAbsent, "first-run-password.txt": TargetAbsent,
 	"config.yaml": TargetDocuments, "mail-defaults.json": TargetDocuments, "sso.json": TargetDocuments,
-	"sso-lifecycle.json": TargetDocuments, "native-provisioning.json": TargetDocuments,
+	"sso-lifecycle.json": TargetDocuments, "native-provisioning.json": TargetDocuments, ".sso-authority-commit.json": TargetAbsent,
 	"native-domains.json": TargetDocuments, "native-relay.json": TargetDocuments, "wkd-domains.json": TargetDocuments, "kycalendar-e2ee.json": TargetDocuments,
 	"receiving.conf": TargetAbsent, "quota-": TargetFence,
 	"sender-blocks.json": TargetAbsent, "sender-evidence.json": TargetAbsent, "sender-evidence.damaged.json": TargetAbsent,

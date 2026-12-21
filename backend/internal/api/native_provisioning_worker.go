@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -417,6 +418,15 @@ func (s *Server) provisionInline(ctx context.Context, reconcile func(context.Con
 	default:
 		s.kickProvisioning()
 		return errProvisioningDeferred
+	}
+	if dbbackend.Postgres() && s.inlineProvisionPG != nil {
+		select {
+		case s.inlineProvisionPG <- struct{}{}:
+			defer func() { <-s.inlineProvisionPG }()
+		default:
+			s.kickProvisioning()
+			return errProvisioningDeferred
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, inlineProvisionBudget)
 	defer cancel()

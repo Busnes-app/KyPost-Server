@@ -623,7 +623,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	setupExpiresAt := mintNow.Add(nativeSetupTokenTTL)
 
 	// Persist the paired device FIRST, then mint the epoch- and revocation-fenced setup
-	// session SECOND (respecting sessMu < pairingMu < userMu because the two locks are
+	// session SECOND (respecting pairingMu < sessMu < userMu because the two locks are
 	// never nested). If an SSO config change or account revocation completes before or
 	// between the two writes, mintNativeSetupSession fails its atomic SSOEpoch/revocation
 	// fence check and we remove the device before returning 403 session_revoked; if one
@@ -957,7 +957,7 @@ func (s *Server) removeRevokedNativeDevice(ctx context.Context, store *state.Sto
 }
 
 // revokeNativeSetupSessions deletes matching NativeSetupOnly sessions of userID.
-// Must never be called while holding pairingMu or userMu (lock order: sessMu < pairingMu < userMu).
+// Must never be called while holding userMu (lock order: pairingMu < sessMu < userMu).
 func (s *Server) revokeNativeSetupSessions(ctx context.Context, userID string, match func(Session) bool) error {
 	if userID == "" {
 		return nil
@@ -985,7 +985,7 @@ func (s *Server) revokeNativeSetupSessions(ctx context.Context, userID string, m
 }
 
 // revokeNativeSetupSessionsForDevices invalidates setup sessions bound to any device in deviceIDs.
-// Must never be called while holding pairingMu or userMu.
+// Must never be called while holding userMu.
 func (s *Server) revokeNativeSetupSessionsForDevices(ctx context.Context, userID string, deviceIDs ...string) error {
 	if userID == "" || len(deviceIDs) == 0 {
 		return nil
@@ -1006,7 +1006,7 @@ func (s *Server) revokeNativeSetupSessionsForDevices(ctx context.Context, userID
 }
 
 // revokeAllNativeSetupSessionsForUser invalidates every setup session belonging to userID.
-// Must never be called while holding pairingMu or userMu.
+// Must never be called while holding userMu.
 func (s *Server) revokeAllNativeSetupSessionsForUser(ctx context.Context, userID string) error {
 	return s.revokeNativeSetupSessions(ctx, userID, func(Session) bool { return true })
 }

@@ -176,34 +176,102 @@ func directoryKey(issuer, subject string) string { return issuer + "\x00" + subj
 // happened. apply reports whether the change invalidates ID tokens issued
 // before it, such as a role change or a deactivation.
 func (s *LifecycleStore) ApplyDirectory(issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, apply func() (fence bool, err error)) (string, error) {
-	return s.applyDirectory(issuer, ev, subject, revision, digest, active, nil, apply)
+	return s.applyDirectory(context.Background(), issuer, ev, subject, revision, digest, active, nil, func(context.Context) (bool, error) {
+		return apply()
+	})
 }
 
 // ApplyDirectoryUser is called only after transport signature verification.
 // Desired resource and the access/replay fence publish in the same write.
 // Unknown SCIM extensions are not captured; emails are not inferred aliases.
 func (s *LifecycleStore) ApplyDirectoryUser(issuer string, ev syncauth.Event, resource DirectoryUser, digest string, apply func() (bool, error)) (string, error) {
+	return s.ApplyDirectoryUserContext(context.Background(), issuer, ev, resource, digest, func(context.Context) (bool, error) {
+		return apply()
+	})
+}
+
+// ApplyDirectoryUserContext is ApplyDirectoryUser under ctx, honouring ctx
+// cancellation and any shared vol.LockDeadline across all directory fences.
+func (s *LifecycleStore) ApplyDirectoryUserContext(ctx context.Context, issuer string, ev syncauth.Event, resource DirectoryUser, digest string, apply func(context.Context) (bool, error)) (string, error) {
 	revision, err := resource.Revision(ev.Type)
 	if err != nil {
 		return "", err
 	}
-	return s.applyDirectory(issuer, ev, resource.ID, revision, digest, *resource.Active, &resource, apply)
+	return s.applyDirectory(ctx, issuer, ev, resource.ID, revision, digest, *resource.Active, &resource, apply)
 }
 
-func (s *LifecycleStore) applyDirectory(issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
-	ctx, release, err := s.lockDirectorySubject(context.Background(), issuer, subject)
+// ApplyDirectoryUserHeld runs ApplyDirectoryUserContext while the caller
+// already holds LockDirectorySubjectContext(ctx, issuer, resource.ID).
+func (s *LifecycleStore) ApplyDirectoryUserHeld(ctx context.Context, issuer string, ev syncauth.Event, resource DirectoryUser, digest string, apply func(context.Context) (bool, error)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	revision, err := resource.Revision(ev.Type)
+	if err != nil {
+		return "", err
+	}
+	return s.applyDirectoryHeld(ctx, issuer, ev, resource.ID, revision, digest, *resource.Active, &resource, func() (bool, error) {
+		return apply(ctx)
+	})
+}
+
+func (s *LifecycleStore) applyDirectory(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func(context.Context) (bool, error)) (string, error) {
+	fctx, release, err := s.lockDirectorySubject(ctx, issuer, subject)
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	return s.applyDirectoryHeld(ctx, issuer, ev, subject, revision, digest, active, resource, apply)
+	return s.applyDirectoryHeld(fctx, issuer, ev, subject, revision, digest, active, resource, func() (bool, error) {
+		return apply(fctx)
+	})
+}
+
+// RaiseDirectoryTokenFenceHeld durably raises a subject's ID-token revocation
+// cutoff (RevokedBefore) while the caller already holds the exclusive directory
+// subject lock, without advancing the subject's revision or recording a replay
+// event. Callers use this before credential cleanup so that cancellation or
+// partial failure during cleanup still leaves pre-reset ID tokens rejected
+// before any retry.
+func (s *LifecycleStore) RaiseDirectoryTokenFenceHeld(ctx context.Context, issuer, subject string, active bool, cutoff int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.authority().Update(ctx, func(w authorityWriter) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		key := directoryKey(issuer, subject)
+		cur, existed := f.Directory[key]
+		if !existed {
+			cur.Active = active
+		}
+		if cur.RevokedBefore >= cutoff {
+			return nil
+		}
+		cur.RevokedBefore = cutoff
+		f.Directory[key] = cur
+		return w.PutLifecycle(f)
+	})
 }
 
 // applyDirectoryHeld runs applyDirectory's authority update while the caller
 // already holds LockDirectoryContext(ctx).
 func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if ev.Type == "user.mfa_reset" {
+		return s.applyDirectoryMFAResetHeld(ctx, issuer, ev, subject, revision, digest, active, resource, apply)
+	}
 	status := DirectoryAlreadyApplied
 	err := s.authority().Update(ctx, func(w authorityWriter) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f, err := w.Lifecycle()
 		if err != nil {
 			return err
@@ -237,19 +305,16 @@ func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, 
 			return ErrDirectoryConflict
 		}
 		if revision > prior.Revision {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			fence, err := apply()
 			if err != nil {
 				return err
 			}
 			state := DirectoryState{Resource: resource, Revision: revision, Digest: digest, Active: active, EventID: ev.ID, RevokedBefore: prior.RevokedBefore}
 			if fence {
-				cutoff := now
-				if ev.Type == "user.mfa_reset" {
-					// Cover the current second and the verifier's 30-second future
-					// skew, measured after credential cleanup has succeeded.
-					cutoff = time.Now().Unix() + 31
-				}
-				state.RevokedBefore = max(prior.RevokedBefore, cutoff)
+				state.RevokedBefore = max(prior.RevokedBefore, now)
 			}
 			if err := s.syncNativeDirectory(w, key, state); err != nil {
 				return err
@@ -265,6 +330,127 @@ func (s *LifecycleStore) applyDirectoryHeld(ctx context.Context, issuer string, 
 				f.RecoveryChallenge = nil
 			}
 			status = DirectoryApplied
+		} else if err := ctx.Err(); err != nil {
+			return err
+		}
+		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
+		return w.PutLifecycle(f)
+	})
+	return status, err
+}
+
+// applyDirectoryMFAResetHeld runs user.mfa_reset outside an open authority
+// transaction during apply() so the handler can durably raise RevokedBefore
+// via RaiseDirectoryTokenFenceHeld before credential cleanup starts.
+func (s *LifecycleStore) applyDirectoryMFAResetHeld(ctx context.Context, issuer string, ev syncauth.Event, subject string, revision int64, digest string, active bool, resource *DirectoryUser, apply func() (bool, error)) (string, error) {
+	key := directoryKey(issuer, subject)
+
+	// Phase 1: check floors, replay ledger, and revision fence before any write.
+	var prior DirectoryState
+	var needsApply bool
+	var alreadyApplied bool
+	err := s.authority().View(ctx, func(r authorityReader) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := r.Lifecycle()
+		if err != nil {
+			return err
+		}
+		if floor, held := f.RecoveryFloors[key]; held && revision <= floor {
+			return ErrDirectoryConflict
+		}
+		if floor, held := f.ReleaseFloors[key]; held && floor.refuses(revision, active) {
+			return ErrDirectoryConflict
+		}
+		now := time.Now().Unix()
+		if seen, ok := f.Events[ev.ID]; ok && seen.ExpiresAt >= now {
+			if seen.Issuer != issuer || seen.Digest != digest {
+				return ErrDirectoryConflict
+			}
+			if !seen.Pending {
+				alreadyApplied = true
+				return nil
+			}
+		}
+		prior = f.Directory[key]
+		releaseEcho := prior.EventID == nativeReleaseEventID && !prior.Active && !active
+		if revision < prior.Revision || (revision == prior.Revision && digest != prior.Digest && !releaseEcho) {
+			return ErrDirectoryConflict
+		}
+		needsApply = revision > prior.Revision
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if alreadyApplied {
+		return DirectoryAlreadyApplied, nil
+	}
+
+	// Phase 2: apply local account/credential mutations while holding the
+	// exclusive directory subject lock without an open authority transaction,
+	// so user.mfa_reset can durably raise RevokedBefore before revoking credentials.
+	var fence bool
+	if needsApply {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		fence, err = apply()
+		if err != nil {
+			return "", err
+		}
+	}
+
+	// Phase 3: persist the updated directory state and replay event.
+	status := DirectoryAlreadyApplied
+	err = s.authority().Update(ctx, func(w authorityWriter) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f, err := w.Lifecycle()
+		if err != nil {
+			return err
+		}
+		now := time.Now().Unix()
+		for id, e := range f.Events {
+			if e.ExpiresAt < now {
+				delete(f.Events, id)
+			}
+		}
+		if needsApply {
+			cur := f.Directory[key]
+			state := DirectoryState{
+				Resource:      resource,
+				Revision:      revision,
+				Digest:        digest,
+				Active:        active,
+				EventID:       ev.ID,
+				RevokedBefore: max(prior.RevokedBefore, cur.RevokedBefore),
+			}
+			if fence {
+				// Cover the current second and the verifier's 30-second future
+				// skew, measured after credential cleanup has succeeded.
+				cutoff := time.Now().Unix() + 31
+				state.RevokedBefore = max(state.RevokedBefore, cutoff)
+			}
+			if err := s.syncNativeDirectory(w, key, state); err != nil {
+				return err
+			}
+			f.Directory[key] = state
+			if f.RecoveryRepair != nil && f.RecoveryRepair.Issuer == issuer {
+				f.RecoveryRepair = nil
+			}
+			if f.RecoveryReceipt != nil && f.RecoveryReceipt.Challenge.Issuer == issuer {
+				f.RecoveryReceipt = nil
+			}
+			if f.RecoveryChallenge != nil && f.RecoveryChallenge.Issuer == issuer {
+				f.RecoveryChallenge = nil
+			}
+			status = DirectoryApplied
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
 		return w.PutLifecycle(f)
@@ -321,6 +507,9 @@ func (s *LifecycleStore) recordDirectoryEventHeld(ctx context.Context, issuer st
 				return nil
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix()}
 		return w.PutLifecycle(f)
 	})
@@ -349,21 +538,25 @@ func (s *LifecycleStore) reserveDirectoryEventHeld(ctx context.Context, issuer s
 			applied = !seen.Pending
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f.Events[ev.ID] = directoryEvent{Issuer: issuer, Digest: digest, ExpiresAt: ev.At.Add(syncauth.DefaultWindow).Unix(), Pending: true}
 		return w.PutLifecycle(f)
 	})
 	return applied, err
 }
 
-// ApplyDirectoryErasure applies a signed user.erased under the global directory
-// fence (vol.FenceSSOLifecycle). It first commits ev.ID as pending in the replay
-// ledger, then runs beforeApply (which records the purge), then applies the
-// removal and marks ev.ID applied. The reservation is its own commit, so a crash
-// after the purge leaves the ID held: the identical retry resumes, and a
-// conflicting delivery (other digest, so other org or body) returns
-// ErrDirectoryConflict without invoking beforeApply, on any replica. A revision-fence conflict is not a failure for erasure: ev.ID is
-// still recorded under the same fence and the returned status is "erased".
-func (s *LifecycleStore) ApplyDirectoryErasure(
+// ApplyDirectoryErasureHeld applies a signed user.erased while the caller
+// already holds the global directory fence (LockDirectoryContext). It first
+// commits ev.ID as pending in the replay ledger, then runs beforeApply (which
+// records the purge), then applies the removal and marks ev.ID applied. The
+// reservation is its own commit, so a crash after the purge leaves the ID held:
+// the identical retry resumes, and a conflicting delivery (other digest, so
+// other org or body) returns ErrDirectoryConflict without invoking beforeApply,
+// on any replica. A revision-fence conflict is not a failure for erasure: ev.ID
+// is still recorded under the same fence and the returned status is "erased".
+func (s *LifecycleStore) ApplyDirectoryErasureHeld(
 	ctx context.Context,
 	issuer string,
 	ev syncauth.Event,
@@ -378,11 +571,6 @@ func (s *LifecycleStore) ApplyDirectoryErasure(
 	if err != nil {
 		return "", err
 	}
-	ctx, release, err := s.LockDirectoryContext(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer release()
 	applied, err := s.reserveDirectoryEventHeld(ctx, issuer, ev, digest)
 	if err != nil {
 		return "", err
@@ -478,6 +666,12 @@ func (s *LifecycleStore) lockDirectoryShared(ctx context.Context) (context.Conte
 		relRead()
 		relLife()
 	}, nil
+}
+
+// LockDirectorySubjectContext acquires the per-subject directory mutation fence
+// under ctx, honouring ctx cancellation and any shared vol.LockDeadline.
+func (s *LifecycleStore) LockDirectorySubjectContext(ctx context.Context, issuer, subject string) (context.Context, func(), error) {
+	return s.lockDirectorySubject(ctx, issuer, subject)
 }
 
 // lockDirectorySubject serializes a single-subject directory mutation
