@@ -84,15 +84,18 @@ export function listSnippet(body: string, mode?: string): string {
   if (resolveBodyMode(text, mode) === "html") {
     // The message's markup never becomes elements here, so nothing in it
     // (an <img>, a srcset, a stylesheet) is fetched before the user opens it
-    // and allows remote images. Tags go by pattern; only tag-free text, every
-    // "<" escaped, reaches DOMParser, which then just decodes entities.
-    text = text
+    // and allows remote images. Tags go by pattern, in one pass; whatever
+    // that leaves or reassembles ("<scr<script>ipt>") is then escaped, every
+    // "<" and ">", so DOMParser gets plain text and only decodes entities.
+    const plain = text
       .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
       .replace(/<(head|style|script|template|noscript|title|textarea|xmp)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, " ")
       // Blocks and breaks end a word: "there" and "you" must not glue together.
       .replace(/<\/?(?:address|article|aside|blockquote|br|dd|div|dl|dt|footer|h[1-6]|header|hr|li|ol|p|pre|section|table|td|th|tr|ul)\b[^>]*>?/gi, " ")
-      .replace(/<[a-z/!?][^>]*>?/gi, "");
-    text = new DOMParser().parseFromString(text.replace(/</g, "&lt;"), "text/html").body?.textContent ?? "";
+      .replace(/<[a-z/!?][^>]*>?/gi, "")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+    text = new DOMParser().parseFromString(plain, "text/html").body?.textContent ?? "";
   }
   return Array.from(text.replace(/\p{Cc}/gu, " ").split(/\s+/).filter(Boolean).join(" ")).slice(0, SNIPPET_RUNES).join("");
 }

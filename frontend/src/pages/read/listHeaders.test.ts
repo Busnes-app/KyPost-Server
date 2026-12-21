@@ -79,6 +79,18 @@ describe("listSnippet", () => {
     for (const [input] of parse.mock.calls) expect(input).not.toContain("<");
     parse.mockRestore();
   });
+  it("escapes nested and fragmented tags that one pass of tag removal would reassemble", () => {
+    const parse = vi.spyOn(DOMParser.prototype, "parseFromString");
+    const snippet = listSnippet('<p>a<scr<script>ipt>alert(1)</script> b <<img src=x>img src="https://tracker.example/g.gif"> c &lt;3</p>', "html");
+    expect(parse).toHaveBeenCalled();
+    for (const [input] of parse.mock.calls) {
+      expect(input).not.toContain("<");
+      expect(input).not.toContain(">");
+    }
+    // Plain text: what was left of the fragments shows as characters, never as markup.
+    expect(snippet).toBe('aimg src="https://tracker.example/g.gif"> c <3');
+    parse.mockRestore();
+  });
 });
 
 describe("listSenderName", () => {
