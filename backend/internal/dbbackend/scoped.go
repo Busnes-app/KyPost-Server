@@ -396,13 +396,13 @@ func proofInput(label string, exp int64, kid int16, fields ...string) []byte {
 	return binary.BigEndian.AppendUint16(b, uint16(kid))
 }
 
-// ErrResolverRows reports a bootstrap resolver that returned more than one
-// row; the resolvers return at most one, so this never picks among them.
+// ErrResolverRows reports a resolver that returned more than one row; the
+// resolvers return at most one, so this never picks among them.
 var ErrResolverRows = errors.New("dbbackend: a bootstrap resolver returned more than one row")
 
-// ResolvedScope reads a bootstrap resolver's result: the one (org, scope) it
-// bound, or ok false when it matched nothing. More than one row is
-// ErrResolverRows.
+// ResolvedScope reads a resolver's result: the one (org, scope) a bootstrap
+// resolver bound, or a dispatch resolver returned, or ok false when it
+// matched nothing. More than one row is ErrResolverRows.
 func ResolvedScope(rows pgx.Rows) (org, scope string, ok bool, err error) {
 	defer rows.Close()
 	for rows.Next() {

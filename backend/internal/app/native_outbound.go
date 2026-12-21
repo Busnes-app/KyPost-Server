@@ -181,21 +181,7 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 								return
 							}
 						}
-						ids, err := sender.Pending(ctx, mailboxID, 50)
-						if err != nil {
-							if ctx.Err() == nil {
-								d.logger.Error("native outbox discovery deferred; retain queued mail", "error", "mailbox storage unavailable")
-							}
-							return
-						}
-						for _, id := range ids {
-							if ctx.Err() != nil {
-								return
-							}
-							if err := sender.Recover(ctx, mailboxID, id); err != nil && ctx.Err() == nil {
-								d.logger.Error("native outbox recovery deferred; inspect delivery evidence before resubmitting", "correlation_id", id, "error", "storage, sender authority or relay unavailable")
-							}
-						}
+						drainOutbox(ctx, d, sender, mailboxID)
 					}(mailboxID, dir, inBatch && batchDue)
 				}
 				workers.Wait()
@@ -209,6 +195,78 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 	}()
 	return done
 }
+
+// drainOutbox recovers up to 50 of mailboxID's pending outbox jobs.
+func drainOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, mailboxID string) {
+	ids, err := sender.Pending(ctx, mailboxID, 50)
+	if err != nil {
+		if ctx.Err() == nil {
+			d.logger.Error("native outbox discovery deferred; retain queued mail", "error", "mailbox storage unavailable")
+		}
+		return
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := sender.Recover(ctx, mailboxID, id); err != nil && ctx.Err() == nil {
+			d.logger.Error("native outbox recovery deferred; inspect delivery evidence before resubmitting", "correlation_id", id, "error", "storage, sender authority or relay unavailable")
+		}
+	}
+}
+
+// outboxPassShared is one pass of the native outbox loop on the shared_v2
+// layout (KyPost database redesign PR 3c, spec §3.1 row 9): discovery is one
+// sys_pending_outbox_mailboxes call naming only the mailboxes with due work
+// (a due delivery, or an accepted one still owing its Sent copy or
+// feedback: what drainOutbox's Pending returns), instead of every mailbox's
+// catalog stamp and outbox probe, and each is passed to drain (the legacy
+// loop's drainOutbox), four at a time. A mailbox whose only work is in
+// flight is left to its submitter. No runtime path calls it until the
+// cutover.
+//
+// Discovery pages on (org, mailbox) from *after, the caller's cursor, so
+// mailboxes that stay due (say, held by their org's sending policy) never
+// hide later ones. A pass reads at most outboxSharedPages pages of
+// outboxSharedPage; one that stops there leaves *after at its last mailbox
+// for the next pass, and the last page resets it to the start.
+func outboxPassShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef, drain func(ctx context.Context, mailboxID string)) error {
+	slots := make(chan struct{}, 4)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	for range outboxSharedPages {
+		pending, err := mailbox.PendingOutboxShared(ctx, now, *after, outboxSharedPage)
+		if err != nil {
+			return err
+		}
+		for _, p := range pending {
+			if !p.Due {
+				continue
+			}
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			workers.Add(1)
+			go func(mailboxID string) {
+				defer workers.Done()
+				defer func() { <-slots }()
+				drain(ctx, mailboxID)
+			}(p.Mailbox)
+		}
+		if len(pending) < outboxSharedPage {
+			*after = mailbox.MailboxRef{}
+			return nil
+		}
+		*after = pending[len(pending)-1].MailboxRef
+	}
+	return nil
+}
+
+// One pass considers at most 20,000 mailboxes with outbox work; tests
+// shrink these.
+var outboxSharedPage, outboxSharedPages = 1000, 20
 
 // outboxMailboxes lists every mailbox (primary or extra) of a published
 // native user with storage: each has its own outbox, and disabled ones still

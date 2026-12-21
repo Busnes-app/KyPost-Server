@@ -512,10 +512,14 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := PreflightPushAuthKey(ctx, s.baseDir); err != nil {
+	base, err := s.base()
+	if err != nil {
 		return err
 	}
-	if err := sweepLocalPushAuthFiles(ctx, s.baseDir); err != nil {
+	if err := PreflightPushAuthKey(ctx, base); err != nil {
+		return err
+	}
+	if err := sweepLocalPushAuthFiles(ctx, base); err != nil {
 		return err
 	}
 	swept, err := metaString(s.db, metaPushAuthSweptAt)
