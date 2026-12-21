@@ -81,6 +81,8 @@ function accountDisplayName(auth: AuthState, mailboxes: UserMailbox[]): string {
   if (ssoUsername) return ssoUsername;
   const ssoEmail = auth.ssoEmail?.trim();
   if (ssoEmail) return ssoEmail;
+  // readMailboxes (src/app/mailboxes.ts) normalizes /api/mailboxes wire entries
+  // ({ address, kind }) into UserMailbox.addresses: string[], primary first.
   const primaryAddress = mailboxes.find((m) => m.kind === "primary")?.addresses[0] ?? mailboxes[0]?.addresses[0];
   if (primaryAddress) return primaryAddress;
   return username;

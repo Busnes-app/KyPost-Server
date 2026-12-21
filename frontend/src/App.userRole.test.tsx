@@ -111,6 +111,8 @@ describe("sidebar account role line", () => {
     cleanup();
     ssoUsername = undefined;
     ssoEmail = undefined;
+    // GET /api/mailboxes wire shape uses { address, kind } objects; App parses
+    // them via readMailboxes (src/app/mailboxes.ts) into UserMailbox.addresses: string[].
     mailboxes = [{ id: "u1", kind: "primary", addresses: [{ address: "noah@staging.krotrimail.com", kind: "primary" }] }];
     render(<MemoryRouter initialEntries={["/read"]}><App /></MemoryRouter>);
     await screen.findByText("Primary inbox", {}, { timeout: 5000 });
