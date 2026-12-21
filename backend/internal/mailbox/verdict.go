@@ -138,7 +138,10 @@ type ImportVerdict struct {
 
 // ImportVerdict reports message id's unrecorded import verdict.
 func (c *Client) ImportVerdict(ctx context.Context, id int64) (ImportVerdict, bool, error) {
-	all, err := c.importVerdicts(ctx, "WHERE v.message_id=?", id)
+	if id <= 0 {
+		return ImportVerdict{}, false, nil
+	}
+	all, err := c.importVerdicts(ctx, id)
 	if err != nil || len(all) == 0 {
 		return ImportVerdict{}, false, err
 	}
@@ -148,12 +151,20 @@ func (c *Client) ImportVerdict(ctx context.Context, id int64) (ImportVerdict, bo
 // FiledImportVerdicts lists unrecorded verdicts the poller's unread INBOX fetch never
 // reaches: messages outside INBOX, and read ones in it (a rule that only marks read).
 func (c *Client) FiledImportVerdicts(ctx context.Context) ([]ImportVerdict, error) {
-	return c.importVerdicts(ctx, "WHERE (m.folder<>'INBOX' OR m.seen<>0) ORDER BY v.message_id LIMIT 100")
+	return c.importVerdicts(ctx, 0)
 }
 
-func (c *Client) importVerdicts(ctx context.Context, where string, args ...any) ([]ImportVerdict, error) {
+// importVerdicts lists message id's verdict, or the filed ones for id 0.
+func (c *Client) importVerdicts(ctx context.Context, id int64) ([]ImportVerdict, error) {
 	if err := c.checkAccess(ctx); err != nil {
 		return nil, err
+	}
+	if c.store.shared != nil {
+		return c.store.importVerdictsShared(ctx, id)
+	}
+	where, args := "WHERE (m.folder<>'INBOX' OR m.seen<>0) ORDER BY v.message_id LIMIT 100", []any(nil)
+	if id > 0 {
+		where, args = "WHERE v.message_id=?", []any{id}
 	}
 	rows, err := c.store.db.QueryContext(ctx, "SELECT v.message_id,m.folder,m.sender,v.label,v.detail,m.labels FROM import_verdicts v JOIN messages m ON m.id=v.message_id "+where, args...)
 	if err != nil {
@@ -177,6 +188,9 @@ func (c *Client) importVerdicts(ctx context.Context, where string, args ...any) 
 func (c *Client) ClearImportVerdict(ctx context.Context, id int64) error {
 	if err := c.checkAccess(ctx); err != nil {
 		return err
+	}
+	if c.store.shared != nil {
+		return c.store.clearImportVerdictShared(ctx, id)
 	}
 	_, err := c.store.db.ExecContext(ctx, "DELETE FROM import_verdicts WHERE message_id=?", id)
 	return err

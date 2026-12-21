@@ -28,6 +28,30 @@ minutes, and observed polling, classifier and push failures remain in the report
 A fresh heartbeat proves liveness; inspect poll completion logs, queue backlog
 and message delivery separately to establish progress and capacity.
 
+### Shared-table PostgreSQL foundation (pre-release)
+
+`kypost-server shared-v2 provision` prepares a PostgreSQL 18 database for the
+shared-table layout of the database redesign
+([spec](superpowers/specs/2026-12-20-kypost-db-redesign.md)). It is an operator
+tool for staging the later migration. Nothing in this release reads the new
+schemas, and the server refuses to start on a provisioned database
+(`storage_layout = shared_v2`). It needs:
+
+- `--database-url-file`: a file holding a **superuser** URL (creating a
+  `BYPASSRLS` role requires one). This is not the runtime `KYPOST_DATABASE_URL`.
+- `--scope-keys` (default `SECRET_DIR/rls-scope.key`): lines of
+  `<key id> <base64 32 random bytes>`, the capability signing keys. Every
+  replica needs the same file; the highest ID signs.
+- `--purge-verify-keys`: lines of `<key id> <cell> <hex Ed25519 public key>`,
+  the purge authority's verify keys.
+
+It refuses a database that still holds per-user `kypost_f_*` schemas. Rerunning
+it is safe and is how keys rotate: keys absent from the files are deactivated.
+`kypost-server shared-v2 check`, run with the runtime role's
+`KYPOST_DATABASE_URL`, fails unless that role is contained (no superuser, no
+`BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
+refused.
+
 ## Updating KyPost
 
 KyPost checks GitHub releases hourly. When a newer KyPost release is found, it

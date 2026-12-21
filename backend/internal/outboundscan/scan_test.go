@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -132,10 +135,300 @@ func TestOutsideFilesRefusedByContent(t *testing.T) {
 	if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, true); err != ErrWarmupFiles {
 		t.Fatalf("warm-up outside attachment: %v", err)
 	}
-	// A body with a calendar alternative and signature data is not a file.
-	signed := []byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nhi\r\n--a\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\n--a--\r\n--s\r\nContent-Type: application/pgp-signature\r\n\r\nsig\r\n--s--\r\n")
+	// A body with a calendar alternative and valid detached signature is not a file.
+	identity, err := pgpmailtest.GenerateIdentity("Calendar sig test", "b@local.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calBody := []byte("From: b@local.test\r\nTo: a@outside.test\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nhi\r\n--a\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\n--a--\r\n")
+	signed, err := pgpmailtest.SignMIME(calBody, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := Check(context.Background(), c, one("a@outside.test", signed), []string{"local.test"}, true); err != nil {
 		t.Fatalf("body-only message refused: %v", err)
+	}
+}
+
+// Real OpenSSL 4.1.1 cms -sign detached DER fixture (classified as files under no-files policy).
+const opensslCMSSignDER = "MIIC6QYJKoZIhvcNAQcCoIIC2jCCAtYCAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBoIIBZjCCAWIwggEIoAMCAQICFDeM/LSV5HvAGXmU72DpzMnSdp1xMAoGCCqGSM49BAMCMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdDAeFw0yNjEyMjEwMjA5MjFaFw0yNjEyMjIwMjA5MjFaMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNg3LTM9+6kSlEBQCJlNKwI8dpyydakdjC62rgbxGoXF1ERu5XKsYWZo1PbxTmY6Yxj016Av5GMZE83T8TF8fpujMjAwMB0GA1UdDgQWBBSthzwylbG4ZkVkTd1SFWyUgnSEvDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCID0YXnSTUTwtiHDhgeX7BhiHSGQnVI/23iQCi0wPA3O0AiEA+Dg8H/sZzGD5KBtbgDiN3AOA7sBZcbL1wzkVDy/5HmUxggFJMIIBRQIBATAvMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdAIUN4z8tJXke8AZeZTvYOnMydJ2nXEwCwYJYIZIAWUDBAIBoIGtMBgGCSqGSIb3DQEJAzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMTAyMDkyMVowLwYJKoZIhvcNAQkEMSIEICnG5ORDrVlT2UESBdIaoff5Xik+IiqI2FCxrOD14eoCMEIGCSqGSIb3DQEJDzE1MDMwCwYJYIZIAWUDBAEqMAsGCWCGSAFlAwQBFjALBglghkgBZQMEAQIwCgYIKoZIhvcNAwcwCgYIKoZIzj0EAwIERjBEAiAdS58rx1+bGEm7dTz0dJJiGzWSH2x4Zx+QRLmd3LFsswIgSrnyvFRhEHwf64N0F1lb679DITxJ5adRSI0eDlj/Ivw="
+
+func extractSignatureBody(t *testing.T, signedMIME []byte) string {
+	t.Helper()
+	idx := bytes.Index(signedMIME, []byte("-----BEGIN PGP SIGNATURE-----"))
+	end := bytes.Index(signedMIME, []byte("-----END PGP SIGNATURE-----"))
+	if idx < 0 || end < idx {
+		t.Fatalf("missing PGP signature block in fixture")
+	}
+	return string(signedMIME[idx : end+len("-----END PGP SIGNATURE-----")])
+}
+
+type nopWriteCloser struct{ *bytes.Buffer }
+
+func (nopWriteCloser) Close() error { return nil }
+
+func armorPGPBlock(t *testing.T, blockType string, payload []byte) string {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := armor.Encode(&buf, blockType, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
+}
+
+func TestSignedPlainMessageAllowedDuringWarmupAndOutside(t *testing.T) {
+	c, calls := fixture(t, cleanVerdict)
+	identity, err := pgpmailtest.GenerateIdentity("Scanner test", "b@local.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedPGP, err := pgpmailtest.SignMIME(plain("hello signed world"), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	armoredSig := extractSignatureBody(t, signedPGP)
+	block, err := armor.Decode(strings.NewReader(armoredSig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binarySig, err := io.ReadAll(block.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm-up local send (internal) and outside send must both allow RFC 3156
+	// signed plain mail carrying name="signature.asc" and attachment disposition.
+	if verdict, err := Check(context.Background(), c, one("a@local.test", signedPGP), []string{"local.test"}, true); err != nil || verdict != "internal" {
+		t.Fatalf("warmup internal signed plain: verdict=%q err=%v", verdict, err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("internal signed plain hit scanner %d times", calls.Load())
+	}
+	if verdict, err := Check(context.Background(), c, one("a@outside.test", signedPGP), []string{"local.test"}, true); err != nil || verdict != "clean" {
+		t.Fatalf("warmup outside signed plain: verdict=%q err=%v", verdict, err)
+	}
+	if verdict, err := Check(context.Background(), c, one("a@outside.test", signedPGP), []string{"local.test"}, false); err != nil || verdict != "clean" {
+		t.Fatalf("post-warmup outside signed plain: verdict=%q err=%v", verdict, err)
+	}
+
+	// Binary OpenPGP detached signature (base64-encoded tag-2 packet) is allowed.
+	binarySigned := []byte("From: b@local.test\r\nTo: a@outside.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"openpgp-digital-signature.sig\"\r\nContent-Disposition: attachment; filename=\"openpgp-digital-signature.sig\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(binarySig) + "\r\n--s--\r\n")
+	if _, err := Check(context.Background(), c, one("a@local.test", binarySigned), []string{"local.test"}, true); err != nil {
+		t.Fatalf("warmup binary PGP signed plain: %v", err)
+	}
+
+	// Nested multipart/signed (each strictly two parts with valid detached signatures) is allowed.
+	nestedSigned, err := pgpmailtest.SignMIME(signedPGP, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(context.Background(), c, one("a@local.test", nestedSigned), []string{"local.test"}, true); err != nil {
+		t.Fatalf("warmup nested signed plain: %v", err)
+	}
+
+	// Signed spam to outside recipient is still caught by Rspamd.
+	signedGTUBE, err := pgpmailtest.SignMIME(plain(gtube), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(context.Background(), c, one("a@outside.test", signedGTUBE), []string{"local.test"}, true); err != ErrSpam {
+		t.Fatalf("signed GTUBE: %v, want ErrSpam", err)
+	}
+
+	// Signed message carrying an actual attachment is still refused.
+	signedWithFile, err := pgpmailtest.SignMIME(withFile("report.pdf", "application/pdf", "%PDF"), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(context.Background(), c, one("a@local.test", signedWithFile), []string{"local.test"}, true); err != ErrWarmupFiles {
+		t.Fatalf("warmup signed with attachment: %v, want ErrWarmupFiles", err)
+	}
+	if _, err := Check(context.Background(), c, one("a@outside.test", signedWithFile), []string{"local.test"}, false); err != ErrFiles {
+		t.Fatalf("outside signed with attachment: %v, want ErrFiles", err)
+	}
+
+	// Build OpenPGP literal-data packet wrapped in PGP SIGNATURE armor.
+	var litBuf bytes.Buffer
+	litWriter, err := packet.SerializeLiteral(nopWriteCloser{&litBuf}, true, "secret.bin", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = litWriter.Write([]byte("arbitrary file bytes"))
+	_ = litWriter.Close()
+	armoredLiteral := armorPGPBlock(t, "PGP SIGNATURE", litBuf.Bytes())
+	armoredSigPlusLiteral := armorPGPBlock(t, "PGP SIGNATURE", append(append([]byte{}, binarySig...), litBuf.Bytes()...))
+
+	// Armor with unconsumed content inserted before the closing delimiter must fail.
+	armoredUnconsumed := strings.Replace(armoredSig, "\n-----END PGP SIGNATURE-----", "\nextra-unconsumed-content\n-----END PGP SIGNATURE-----", 1)
+	armoredBlankAndExtra := strings.Replace(armoredSig, "\n-----END PGP SIGNATURE-----", "\n\nextra-after-blank\n-----END PGP SIGNATURE-----", 1)
+
+	// Structural and content-validation refusals: non-signature bytes, bad part
+	// ordering/count, mismatched protocol, duplicate signature parts, unconsumed
+	// armor bytes, CMS/PKCS#7 parts, bad filenames/dispositions, and oversize signatures.
+	big := strings.Repeat("A", maxSignatureBytes+1)
+	refuseCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			"file bytes labeled as pgp-signature",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\nMZ\x90\x00not-a-signature\r\n--s--\r\n"),
+		},
+		{
+			"cms pkcs7-signature classified as files",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhello world\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Disposition: attachment; filename=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + opensslCMSSignDER + "\r\n--s--\r\n"),
+		},
+		{
+			"file bytes labeled as pkcs7-signature",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Disposition: attachment; filename=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString([]byte("not-a-cms-signature")) + "\r\n--s--\r\n"),
+		},
+		{
+			"signature part first",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + armoredSig + "\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s--\r\n"),
+		},
+		{
+			"one-part multipart/signed",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s--\r\n"),
+		},
+		{
+			"three-part multipart/signed",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + armoredSig + "\r\n--s\r\nContent-Type: text/plain\r\n\r\nextra\r\n--s--\r\n"),
+		},
+		{
+			"two signature parts",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + armoredSig + "\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + armoredSig + "\r\n--s--\r\n"),
+		},
+		{
+			"mismatched protocol pgp vs pkcs7",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + opensslCMSSignDER + "\r\n--s--\r\n"),
+		},
+		{
+			"mismatched protocol pkcs7 vs pgp",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + armoredSig + "\r\n--s--\r\n"),
+		},
+		{
+			"missing protocol parameter",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + armoredSig + "\r\n--s--\r\n"),
+		},
+		{
+			"armored literal data packet",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + armoredLiteral + "\r\n--s--\r\n"),
+		},
+		{
+			"armored signature followed by literal data packet",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + armoredSigPlusLiteral + "\r\n--s--\r\n"),
+		},
+		{
+			"armored signature with leading junk",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\nsmuggled-prefix\r\n" + armoredSig + "\r\n--s--\r\n"),
+		},
+		{
+			"armored signature with unconsumed trailing content before END",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n" + armoredUnconsumed + "\r\n--s--\r\n"),
+		},
+		{
+			"armored signature with blank line and unconsumed content before END",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n" + armoredBlankAndExtra + "\r\n--s--\r\n"),
+		},
+		{
+			"armored signature with oversized comment header",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n" + strings.Replace(armoredSig, "-----BEGIN PGP SIGNATURE-----\n", "-----BEGIN PGP SIGNATURE-----\nComment: "+strings.Repeat("x", maxArmorHeaderBytes+1)+"\n", 1) + "\r\n--s--\r\n"),
+		},
+		{
+			"disguised exe filename on valid signature",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"invoice.exe\"\r\nContent-Disposition: attachment; filename=\"invoice.exe\"\r\n\r\n" + armoredSig + "\r\n--s--\r\n"),
+		},
+		{
+			"path traversal filename on valid signature",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"../signature.asc\"\r\n\r\n" + armoredSig + "\r\n--s--\r\n"),
+		},
+		{
+			"dot-only extension filename",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\".asc\"\r\n\r\n" + armoredSig + "\r\n--s--\r\n"),
+		},
+		{
+			"unknown disposition on valid signature",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: form-data; filename=\"signature.asc\"\r\n\r\n" + armoredSig + "\r\n--s--\r\n"),
+		},
+		{
+			"valid signature outside multipart/signed",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n" + armoredSig + "\r\n--x--\r\n"),
+		},
+		{
+			"oversized signature",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n" + big + "\r\n--s--\r\n"),
+		},
+	}
+	for _, tc := range refuseCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Check(context.Background(), c, one("a@local.test", tc.raw), []string{"local.test"}, true); err != ErrWarmupFiles {
+				t.Fatalf("warmup: got %v, want ErrWarmupFiles", err)
+			}
+			if _, err := Check(context.Background(), c, one("a@outside.test", tc.raw), []string{"local.test"}, false); err != ErrFiles {
+				t.Fatalf("outside: got %v, want ErrFiles", err)
+			}
+		})
+	}
+}
+
+func TestRejectUnsupportedPacketAfterDetachedSignature(t *testing.T) {
+	c, _ := fixture(t, cleanVerdict)
+	identity, err := pgpmailtest.GenerateIdentity("Packet test", "b@local.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedPGP, err := pgpmailtest.SignMIME(plain("hello"), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := armor.Decode(strings.NewReader(extractSignatureBody(t, signedPGP)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binarySig, err := io.ReadAll(block.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unsupported/private OpenPGP packet (new-format tag 61 = 0xc0|61 = 0xfd, length 12).
+	unsupportedPkt := append([]byte{0xfd, 12}, []byte("hidden-bytes")...)
+	// New-format tag 2 with partial body length (0xc2, 0xe0 = 1 byte partial, 0x00 = 0 end).
+	partialLenPkt := []byte{0xc2, 0xe0, 0x04, 0x00}
+	// Old-format tag 2 with indeterminate length (0x80 | (2<<2) | 3 = 0x8b).
+	indeterminatePkt := append([]byte{0x8b}, binarySig[2:]...)
+
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"armored sig plus unsupported tag-61 packet", append(append([]byte{}, binarySig...), unsupportedPkt...)},
+		{"binary sig plus unsupported tag-61 packet", append(append([]byte{}, binarySig...), unsupportedPkt...)},
+		{"sig plus partial-length tag-2 packet", append(append([]byte{}, binarySig...), partialLenPkt...)},
+		{"indeterminate-length old-format tag-2 packet", indeterminatePkt},
+		{"sig plus trailing byte", append(append([]byte{}, binarySig...), 0x00)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sigPart string
+			if strings.HasPrefix(tc.name, "binary") {
+				sigPart = "Content-Type: application/pgp-signature; name=\"signature.sig\"\r\nContent-Disposition: attachment; filename=\"signature.sig\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(tc.raw)
+			} else {
+				sigPart = "Content-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n" + armorPGPBlock(t, "PGP SIGNATURE", tc.raw)
+			}
+			msg := []byte("From: b@local.test\r\nTo: a@outside.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhello\r\n--s\r\n" + sigPart + "\r\n--s--\r\n")
+			if _, err := Check(context.Background(), c, one("a@local.test", msg), []string{"local.test"}, true); err != ErrWarmupFiles {
+				t.Fatalf("warmup: got %v, want ErrWarmupFiles", err)
+			}
+			if _, err := Check(context.Background(), c, one("a@outside.test", msg), []string{"local.test"}, false); err != ErrFiles {
+				t.Fatalf("outside: got %v, want ErrFiles", err)
+			}
+		})
 	}
 }
 

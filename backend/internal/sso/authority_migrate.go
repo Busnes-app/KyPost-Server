@@ -194,6 +194,9 @@ func MigrateAuthority(ctx context.Context, configDir string) (bool, error) {
 		return false, errors.Join(err, errors.New("native-domain.json still holds version-1 data; the version-1 migration must finish first"))
 	}
 	lifePath, ledgerPath := filepath.Join(configDir, nativeLifecycleFile), filepath.Join(configDir, nativeProvisioningFile)
+	if err := recoverJSONAuthorityCommit(lifePath); err != nil {
+		return false, err
+	}
 	l, err := stubFile(lifePath, lifecycleStubV3)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", nativeLifecycleFile, err)

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,24 +129,76 @@ const (
 	Shared                    // fsutil.LockFileShared
 )
 
+// ErrLockWait reports that a file lock was not acquired within the caller's
+// WithLockDeadline wait budget. Table-mode callers receive state.ErrFenceWait.
+var ErrLockWait = errors.New("vol: lock wait timed out")
+
+type lockDeadlineKey struct{}
+
+// WithLockDeadline returns a context carrying an absolute deadline shared across
+// every vol.Lock and state.HoldFences acquisition under it. If ctx already carries
+// an earlier lock deadline, that earlier deadline is preserved.
+func WithLockDeadline(ctx context.Context, deadline time.Time) context.Context {
+	if deadline.IsZero() {
+		return ctx
+	}
+	if prev, ok := LockDeadline(ctx); ok && prev.Before(deadline) {
+		return ctx
+	}
+	return context.WithValue(ctx, lockDeadlineKey{}, deadline)
+}
+
+// LockDeadline returns the shared lock-acquisition deadline carried by ctx, if any.
+func LockDeadline(ctx context.Context) (time.Time, bool) {
+	d, ok := ctx.Value(lockDeadlineKey{}).(time.Time)
+	return d, ok && !d.IsZero()
+}
+
 // Lock holds name's fence when path is under a fenced mount (table mode), shared for a
 // Shared mode, and otherwise path's original flock. Use the returned context for the
 // fenced work.
 func Lock(ctx context.Context, path, name string, mode LockMode) (context.Context, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if m, _ := mounted(path, func(m *mount) bool { return m.fence != nil }); m != nil {
 		return m.fence(ctx, name, mode == Shared)
+	}
+	deadline, hasBudget := LockDeadline(ctx)
+	if hasBudget && !time.Now().Before(deadline) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrLockWait, name)
+	}
+	waitCtx := ctx
+	if hasBudget {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
 	}
 	var release func()
 	var err error
 	switch mode {
 	case Gated:
-		release, err = fsutil.LockFileGated(ctx, path)
+		release, err = fsutil.LockFileGated(waitCtx, path)
 	case Shared:
-		release, err = fsutil.LockFileShared(ctx, path)
+		release, err = fsutil.LockFileShared(waitCtx, path)
 	default:
-		release, err = fsutil.LockFileContext(ctx, path)
+		release, err = fsutil.LockFileContext(waitCtx, path)
 	}
-	return ctx, release, err
+	if err != nil {
+		if hasBudget && waitCtx.Err() != nil && ctx.Err() == nil {
+			return nil, nil, fmt.Errorf("%w: %s", ErrLockWait, name)
+		}
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, nil, err
+	}
+	if hasBudget && !time.Now().Before(deadline) {
+		release()
+		return nil, nil, fmt.Errorf("%w: %s", ErrLockWait, name)
+	}
+	return ctx, release, nil
 }
 
 // Mkdir preserves each file store's original directory mode. Table documents create

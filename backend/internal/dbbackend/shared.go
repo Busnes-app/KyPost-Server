@@ -20,10 +20,13 @@ import (
 
 // One process, one pool. Every store handle (Open, Pool) and the catalog borrow server
 // connections from a single pgxpool per database URL, bounded by KYPOST_DATABASE_POOL_SIZE
-// (default 16) with a warm idle floor of KYPOST_DATABASE_MIN_CONNS (default min(size, 4))
-// and 5-minute idle burst reclamation. A handle keeps no idle connection of its own, so
-// neither a store, an org nor a client session holds one between statements. Each borrow
-// is scoped to its store's schema and checked, and each release resets the session
+// (default 16) with a warm idle floor of KYPOST_DATABASE_MIN_CONNS (default min(size, 4)),
+// 1-minute idle burst reclamation, 5-minute connection lifetime recycling with jitter
+// (KYPOST_DATABASE_MAX_CONN_LIFETIME), and a 64-schema per-connection retirement cap
+// (KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN) to bound PostgreSQL RelCache/CatCache growth
+// across per-user schemas. A handle keeps no idle connection of its own, so neither a
+// store, an org nor a client session holds one between statements. Each borrow is scoped
+// to its store's schema and checked, and each release resets the session
 // (pgdialect.NewPool, scope); docs/superpowers/specs/2026-11-20-tenancy-design.md,
 // "Database connections".
 
@@ -35,10 +38,24 @@ const EnvPoolSize = "KYPOST_DATABASE_POOL_SIZE"
 // the entire pool size at idle across multi-replica PgBouncer session pools.
 const EnvMinConns = "KYPOST_DATABASE_MIN_CONNS"
 
+// EnvMaxConnLifetime bounds how long any pooled Postgres connection stays open
+// before pgxpool retires it (with jitter) so backend processes recycle cleanly.
+const EnvMaxConnLifetime = "KYPOST_DATABASE_MAX_CONN_LIFETIME"
+
+// EnvMaxSchemasPerConn bounds how many distinct store schemas one pooled Postgres
+// connection may scope to before AfterRelease closes it, capping PostgreSQL's
+// per-backend RelCache/CatCache memory growth across per-user schemas.
+const EnvMaxSchemasPerConn = "KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN"
+
 const (
-	defaultPoolSize        = 16
-	defaultWarmFloor       = 4
-	defaultMaxConnIdleTime = 5 * time.Minute
+	defaultPoolSize          = 16
+	defaultWarmFloor         = 4
+	defaultMaxConnIdleTime   = 1 * time.Minute
+	defaultMaxConnLifetime   = 5 * time.Minute
+	minMaxConnLifetime       = 10 * time.Second
+	maxMaxConnLifetime       = 24 * time.Hour
+	defaultMaxSchemasPerConn = 64
+	maxSchemasPerConnLimit   = 10000
 )
 
 // NativePoolMinimum leaves room for liveness, two elected roles, a directory fence,
@@ -60,6 +77,12 @@ func CheckNativePool(native bool) error {
 		return fmt.Errorf("%s must be at least %d with native mail on PostgreSQL; use the default %d and budget all process pools", EnvPoolSize, NativePoolMinimum, defaultPoolSize)
 	}
 	if _, err := PoolMinConns(n); err != nil {
+		return err
+	}
+	if _, err := PoolMaxConnLifetime(); err != nil {
+		return err
+	}
+	if _, err := PoolMaxSchemasPerConn(); err != nil {
 		return err
 	}
 	return nil
@@ -103,15 +126,45 @@ func PoolMinConns(size int) (int, error) {
 	return n, nil
 }
 
+// PoolMaxConnLifetime is KYPOST_DATABASE_MAX_CONN_LIFETIME: 5m by default, from 10s to 24h.
+func PoolMaxConnLifetime() (time.Duration, error) {
+	raw := os.Getenv(EnvMaxConnLifetime)
+	if raw == "" {
+		return defaultMaxConnLifetime, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < minMaxConnLifetime || d > maxMaxConnLifetime {
+		return 0, fmt.Errorf("%s must be a duration from %s to %s", EnvMaxConnLifetime, minMaxConnLifetime, maxMaxConnLifetime)
+	}
+	return d, nil
+}
+
+// PoolMaxSchemasPerConn is KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN: 64 by default,
+// from 0 (disabled) to 10000.
+func PoolMaxSchemasPerConn() (int, error) {
+	raw := os.Getenv(EnvMaxSchemasPerConn)
+	if raw == "" {
+		return defaultMaxSchemasPerConn, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > maxSchemasPerConnLimit {
+		return 0, fmt.Errorf("%s must be a whole number from 0 to %d", EnvMaxSchemasPerConn, maxSchemasPerConnLimit)
+	}
+	return n, nil
+}
+
 // Test hooks (SharedPoolForTest): a size below the configurable floor, a cold pool,
-// and an optional short idle timeout for burst-reclamation tests.
+// and optional short idle/lifetime/schema-retirement bounds for pool tests.
 var (
-	poolSizeForTest    atomic.Int32
-	coldForTest        atomic.Bool
-	maxConnIdleForTest atomic.Int64
+	poolSizeForTest          atomic.Int32
+	coldForTest              atomic.Bool
+	maxConnIdleForTest       atomic.Int64
+	maxConnLifetimeForTest   atomic.Int64
+	maxSchemasPerConnForTest atomic.Int32 // -1 = disabled, 0 = default/env, >0 = explicit cap
 )
 
-// sharedLocked is the pool for rawURL, opened on first use with a bounded warm floor.
+// sharedLocked is the pool for rawURL, opened on first use with a bounded warm floor,
+// connection lifetime, idle reclamation, and per-connection schema retirement cap.
 func sharedLocked(rawURL string) (*pgxpool.Pool, error) {
 	if p := pools[rawURL]; p != nil {
 		return p, nil
@@ -124,18 +177,42 @@ func sharedLocked(rawURL string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
+	lifetime, err := PoolMaxConnLifetime()
+	if err != nil {
+		return nil, err
+	}
+	maxSchemas, err := PoolMaxSchemasPerConn()
+	if err != nil {
+		return nil, err
+	}
 	poolURL, err := multiTimeouts(rawURL)
 	if err != nil {
 		return nil, err
 	}
 	idleTime := defaultMaxConnIdleTime
+	lifetimeJitter := min(time.Minute, lifetime/5)
 	if testing.Testing() {
 		idleTime = time.Duration(maxConnIdleForTest.Load())
+		lifetime = time.Duration(maxConnLifetimeForTest.Load())
+		if lifetime > 0 {
+			lifetimeJitter = min(time.Minute, lifetime/5)
+		} else {
+			lifetimeJitter = 0
+		}
+		switch override := int(maxSchemasPerConnForTest.Load()); {
+		case override < 0:
+			maxSchemas = 0
+		case override > 0:
+			maxSchemas = override
+		}
 	}
 	p, err := pgdialect.NewPool(poolURL, pgdialect.PoolOptions{
-		MaxConns:        n,
-		MinConns:        minConns,
-		MaxConnIdleTime: idleTime,
+		MaxConns:              n,
+		MinConns:              minConns,
+		MaxConnIdleTime:       idleTime,
+		MaxConnLifetime:       lifetime,
+		MaxConnLifetimeJitter: lifetimeJitter,
+		MaxSchemasPerConn:     maxSchemas,
 	})
 	if err != nil {
 		return nil, err
@@ -211,6 +288,12 @@ func TakeKeyHoldSlot(ctx context.Context, org string) (func(), error) {
 		return nil, fmt.Errorf("%w: incoming key hold", ErrPoolWait)
 	}
 	return free, nil
+}
+
+// NoteConnSchema records that a raw *pgx.Conn borrowed via WithCleanReadOnlyPGX
+// queried schema, so the connection counts toward MaxSchemasPerConn retirement.
+func NoteConnSchema(c *pgx.Conn, schema string) {
+	pgdialect.NoteConnSchema(c, schema)
 }
 
 // WithCleanReadOnlyPGX runs fn on a raw *pgx.Conn borrowed from the process's

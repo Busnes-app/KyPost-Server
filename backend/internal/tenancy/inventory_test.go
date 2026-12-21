@@ -103,7 +103,7 @@ var fileClass = map[string]string{
 	"users.json": org, "admin.env": absent, "first-run-password.txt": absent,
 	// Install settings; config.yaml is also the per-user settings file (D), see perUser.
 	"config.yaml": platform, "mail-defaults.json": platform, "sso.json": platform,
-	"sso-lifecycle.json": platform, "native-provisioning.json": platform,
+	"sso-lifecycle.json": platform, "native-provisioning.json": platform, ".sso-authority-commit.json": platform,
 	"native-domains.json": platform, "native-relay.json": platform, "wkd-domains.json": platform, "kycalendar-e2ee.json": platform,
 	"receiving.conf": platform, "quota-": derived,
 	// Single mode only: multi mode keeps them in tenancy.db (receiving tier R7).
@@ -129,7 +129,7 @@ var fileClass = map[string]string{
 	"relay-identity.key": platform, "scheduled-send.key": platform, "push_relay_key": platform,
 	"apns_relay_key": platform, "notifications-vapid-private.pem": platform, "cloudflare-receiving.json": platform,
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
-	"imap-import.key": platform, "receiving-tls.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,
+	"imap-import.key": platform, "receiving-tls.key": platform, "rls-scope.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,
 	"forwarding.json": absent, // operator-provisioned dedicated-install relay and keys
 	"local.key":       absent, "receipt-signer": platform,
 	// The databases, classified table by table above.

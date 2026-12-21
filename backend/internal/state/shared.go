@@ -1,0 +1,687 @@
+package state
+
+// The shared_v2 store (KyPost database redesign PR 3, spec §2.3): the same
+// Store on the shared kypost_user_state tables, every statement inside a
+// dbbackend.ScopedTx whose capability admits exactly this scope. Explicit
+// (org_id, scope_id) predicates stay on every query; capability RLS is the
+// backstop. Hot meta keys are columns of the scope row, the rest live in
+// scope_meta; decision IDs come from the row's counter. The 31 root-only
+// tables have no shared twin, so their methods reach s.db and fail closed.
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+)
+
+// errSharedPending is what a shared store's legacy handle answers
+// (dbbackend.FailingDB): every root-only method on a scope store.
+var errSharedPending = errors.New("state: operation not available on a shared_v2 user-state scope")
+
+// ErrScopeNotActive is OpenShared on a scope that is missing, pending or purged.
+var ErrScopeNotActive = errors.New("state: user-state scope is not active")
+
+// sharedChunk bounds each retention DELETE, so no transaction holds many row
+// locks or runs near the runtime role's statement timeout.
+const sharedChunk = 1000
+
+// OpenShared opens org's user-state scope scopeID (a user's ID, or an extra
+// mailbox's), whose row mailbox.PrepareShared inserts. The row must be active.
+func OpenShared(ctx context.Context, org, scopeID string) (*Store, error) {
+	if !fsutil.SafePathComponent(scopeID) {
+		return nil, errors.New("invalid user-state scope")
+	}
+	scope := dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: scopeID}
+	s := &Store{db: dbbackend.FailingDB(errSharedPending), shared: &scope}
+	err := s.stx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		var status string
+		err := tx.QueryRow(ctx, `SELECT status FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`,
+			org, scopeID).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && status != "active" {
+			return ErrScopeNotActive
+		}
+		return err
+	})
+	if err != nil {
+		_ = s.db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// stx runs fn in a scoped transaction on this scope. lock takes the scope's
+// advisory write lock: read-modify-write sequences (counters, limits, the
+// device merge) take it; single-row upserts and reads do not.
+func (s *Store) stx(ctx context.Context, readOnly, lock bool, fn func(context.Context, pgx.Tx) error) error {
+	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
+}
+
+func (s *Store) org() string { return s.shared.OrgID }
+func (s *Store) sid() string { return s.shared.EntityID }
+
+// exec runs one statement whose $1 and $2 are this scope's org and ID.
+func (s *Store) exec(q string, args ...any) (int64, error) {
+	var n int64
+	err := s.stx(context.Background(), false, false, func(ctx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, q, append([]any{s.org(), s.sid()}, args...)...)
+		n = tag.RowsAffected()
+		return err
+	})
+	return n, err
+}
+
+// row reads one row of a statement whose $1 and $2 are this scope's org and ID.
+func (s *Store) row(q string, args []any, dest ...any) error {
+	return s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, q, append([]any{s.org(), s.sid()}, args...)...).Scan(dest...)
+	})
+}
+
+// metaRW is this store's meta inside one transaction, on either layout.
+type metaRW interface {
+	get(key string) (string, error)
+	set(key, value string) error
+}
+
+type sqlMeta struct {
+	q interface {
+		queryer
+		execer
+	}
+}
+
+func (m sqlMeta) get(key string) (string, error) { return metaString(m.q, key) }
+func (m sqlMeta) set(key, value string) error    { return setMeta(m.q, key, value) }
+
+// scopeColumns are the meta keys spec §2.3 makes columns of the scope row
+// (pull_seq, a counter, is used directly); every other key is a scope_meta row.
+var scopeColumns = map[string]string{
+	metaCheckpoint:    "checkpoint",
+	metaSubscriberID:  "subscriber_id",
+	metaDeliveryMode:  "native_delivery_mode",
+	metaPushAuthScope: "push_auth_scope",
+	metaMailSource:    "mail_source",
+}
+
+type pgMeta struct {
+	ctx context.Context
+	tx  pgx.Tx
+	s   *Store
+}
+
+func (m pgMeta) get(key string) (string, error) {
+	var v string
+	if col, ok := scopeColumns[key]; ok {
+		return v, m.tx.QueryRow(m.ctx, `SELECT COALESCE(`+col+`, '') FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`,
+			m.s.org(), m.s.sid()).Scan(&v)
+	}
+	err := m.tx.QueryRow(m.ctx, `SELECT value FROM kypost_user_state.scope_meta WHERE org_id = $1 AND scope_id = $2 AND key = $3`,
+		m.s.org(), m.s.sid(), key).Scan(&v)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return v, err
+}
+
+func (m pgMeta) set(key, value string) error {
+	if col, ok := scopeColumns[key]; ok {
+		tag, err := m.tx.Exec(m.ctx, `UPDATE kypost_user_state.scopes SET `+col+` = $3 WHERE org_id = $1 AND scope_id = $2`,
+			m.s.org(), m.s.sid(), value)
+		if err == nil && tag.RowsAffected() != 1 {
+			err = ErrScopeNotActive
+		}
+		return err
+	}
+	_, err := m.tx.Exec(m.ctx, `INSERT INTO kypost_user_state.scope_meta (org_id, scope_id, key, value) VALUES ($1, $2, $3, $4)
+ ON CONFLICT (org_id, scope_id, key) DO UPDATE SET value = excluded.value`, m.s.org(), m.s.sid(), key, value)
+	return err
+}
+
+// metaTx runs fn over this store's meta: reads as single statements, writes
+// in one transaction (under the scope lock on the shared layout).
+func (s *Store) metaTx(write bool, fn func(metaRW) error) error {
+	if s.shared != nil {
+		return s.stx(context.Background(), !write, write, func(ctx context.Context, tx pgx.Tx) error { return fn(pgMeta{ctx, tx, s}) })
+	}
+	if !write {
+		return fn(sqlMeta{s.db})
+	}
+	return s.tx(func(tx *sql.Tx) error { return fn(sqlMeta{tx}) })
+}
+
+// metaGet reads one meta key on either layout.
+func (s *Store) metaGet(key string) (v string, err error) {
+	err = s.metaTx(false, func(m metaRW) error { v, err = m.get(key); return err })
+	return v, err
+}
+
+// metaSet writes one meta key on either layout.
+func (s *Store) metaSet(key, value string) error {
+	return s.metaTx(true, func(m metaRW) error { return m.set(key, value) })
+}
+
+func (s *Store) resetUIDNamespaceShared(checkpoint string) error {
+	return s.stx(context.Background(), false, true, func(ctx context.Context, tx pgx.Tx) error {
+		for _, q := range []string{
+			`DELETE FROM kypost_user_state.processed WHERE org_id = $1 AND scope_id = $2`,
+			`DELETE FROM kypost_user_state.deferrals WHERE org_id = $1 AND scope_id = $2`,
+			`UPDATE kypost_user_state.snoozes SET inbox_id = '' WHERE org_id = $1 AND scope_id = $2 AND woken_at > 0`,
+		} {
+			if _, err := tx.Exec(ctx, q, s.org(), s.sid()); err != nil {
+				return err
+			}
+		}
+		return pgMeta{ctx, tx, s}.set(metaCheckpoint, checkpoint)
+	})
+}
+
+func (s *Store) markProcessedShared(ctx context.Context, tx pgx.Tx, ids ...string) error {
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.processed (org_id, scope_id, message_id, seen_at) VALUES ($1, $2, $3, $4)
+ ON CONFLICT (org_id, scope_id, message_id) DO UPDATE SET seen_at = excluded.seen_at`, s.org(), s.sid(), id, time.Now().UTC().Unix()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// insertDecisionShared appends d with the next ID from the scope row. An
+// unparsable time is at_unix 0, which no weekly partition holds: the row
+// lands in decisions_default and expires by inserted_at (spec §2.3).
+func (s *Store) insertDecisionShared(ctx context.Context, tx pgx.Tx, d Decision) error {
+	if d.AtUTC == "" {
+		d.AtUTC = time.Now().UTC().Format(time.RFC3339)
+	}
+	var at int64
+	if t, err := time.Parse(time.RFC3339, d.AtUTC); err == nil {
+		at = t.Unix()
+	}
+	tag, err := tx.Exec(ctx, `WITH n AS (UPDATE kypost_user_state.scopes SET next_decision_id = next_decision_id + 1
+ WHERE org_id = $1 AND scope_id = $2 RETURNING next_decision_id - 1 AS id)
+ INSERT INTO kypost_user_state.decisions (org_id, scope_id, at_unix, id, message_id, sender, sent_to, subject, label, status, detail, at_utc)
+ SELECT $1, $2, $3, n.id, $4, $5, $6, $7, $8, $9, $10, $11 FROM n`,
+		s.org(), s.sid(), at, d.MessageID, d.Sender, d.SentTo, d.Subject, d.Label, d.Status, d.Detail, d.AtUTC)
+	if err == nil && tag.RowsAffected() != 1 {
+		err = ErrScopeNotActive
+	}
+	return err
+}
+
+// renewLeaseShared is renewLease on the root store's replay_ids (a
+// platform table the runtime role writes), inside the scope's transaction:
+// on the shared layout message claims are leases of the root store.
+func renewLeaseShared(ctx context.Context, tx pgx.Tx, l *Lease) error {
+	if l == nil {
+		return nil
+	}
+	tag, err := tx.Exec(ctx, `UPDATE kypost_state.replay_ids SET expires_at = CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT) + $1
+ WHERE id = $2 AND attempt = $3`, l.Window.Milliseconds(), l.Key, l.Holder)
+	if err == nil && tag.RowsAffected() != 1 {
+		err = ErrLeaseLost
+	}
+	return err
+}
+
+// recordShared writes d (if any) under l, retires ids and clears their
+// deferrals in one transaction: RecordProcessedDecisionUnder,
+// AddDecisionUnder and RecordReplacementDecision.
+func (s *Store) recordShared(l *Lease, d *Decision, ids ...string) error {
+	return s.stx(context.Background(), false, false, func(ctx context.Context, tx pgx.Tx) error {
+		if err := renewLeaseShared(ctx, tx, l); err != nil {
+			return err
+		}
+		if d != nil {
+			if err := s.insertDecisionShared(ctx, tx, *d); err != nil {
+				return err
+			}
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		if err := s.markProcessedShared(ctx, tx, ids...); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM kypost_user_state.deferrals WHERE org_id = $1 AND scope_id = $2 AND message_id = ANY ($3)`,
+			s.org(), s.sid(), ids)
+		return err
+	})
+}
+
+// cleanupShared is Cleanup in chunks. Decisions are not here: their 30-day
+// retention is the tenant-wide ExpireSharedDecisions.
+func (s *Store) cleanupShared(cutoff time.Time) error {
+	now := time.Now()
+	for _, q := range []struct {
+		table, key, where string
+		arg               int64
+	}{
+		{"processed", "message_id", "seen_at < $3", cutoff.Unix()},
+		{"deferrals", "message_id", "first_at < $3", cutoff.Unix()},
+		{"sorter_predictions", "message_id", "at_unix < $3", cutoff.Unix()},
+		{"snoozes", "message_id", "woken_at > 0 AND woken_at < $3", now.Add(-WokenPinDays * 24 * time.Hour).Unix()},
+	} {
+		for {
+			n, err := s.exec(`DELETE FROM kypost_user_state.`+q.table+` WHERE org_id = $1 AND scope_id = $2 AND `+q.key+` IN (
+ SELECT `+q.key+` FROM kypost_user_state.`+q.table+` WHERE org_id = $1 AND scope_id = $2 AND `+q.where+` LIMIT `+fmt.Sprint(sharedChunk)+`)`, q.arg)
+			if err != nil {
+				return err
+			}
+			if n < sharedChunk {
+				break
+			}
+		}
+	}
+	return s.metaSet(metaLastCleanup, now.UTC().Format(time.RFC3339))
+}
+
+func (s *Store) recordDeferralShared(messageID string) (attempts int, err error) {
+	now := time.Now().UTC().Unix()
+	err = s.stx(context.Background(), false, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `INSERT INTO kypost_user_state.deferrals (org_id, scope_id, message_id, attempts, first_at, last_at)
+ VALUES ($1, $2, $3, 1, $4, $4)
+ ON CONFLICT (org_id, scope_id, message_id) DO UPDATE SET attempts = deferrals.attempts + 1, last_at = excluded.last_at
+ RETURNING attempts`, s.org(), s.sid(), messageID, now).Scan(&attempts)
+	})
+	return attempts, err
+}
+
+func (s *Store) decisionsShared(limit int) ([]Decision, error) {
+	if limit <= 0 {
+		limit = -1
+	}
+	var out []Decision
+	err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT message_id, sender, sent_to, subject, label, status, detail, at_utc
+ FROM kypost_user_state.decisions WHERE org_id = $1 AND scope_id = $2 ORDER BY id DESC LIMIT NULLIF($3, -1)`, s.org(), s.sid(), limit)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (d Decision, err error) {
+			return d, r.Scan(&d.MessageID, &d.Sender, &d.SentTo, &d.Subject, &d.Label, &d.Status, &d.Detail, &d.AtUTC)
+		})
+		return err
+	})
+	if out == nil {
+		out = []Decision{}
+	}
+	return out, err
+}
+
+func (s *Store) redactPullNotificationsShared(messageRef, title, body string, pattern []byte) error {
+	return s.stx(context.Background(), false, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT seq, data FROM kypost_user_state.pull_notifications
+ WHERE org_id = $1 AND scope_id = $2 AND strpos(data, $3) > 0`, s.org(), s.sid(), string(pattern))
+		if err != nil {
+			return err
+		}
+		type hit struct {
+			Seq  int64
+			Data string
+		}
+		hits, err := pgx.CollectRows(rows, pgx.RowToStructByPos[hit])
+		if err != nil {
+			return err
+		}
+		for _, h := range hits {
+			raw, ok, err := redactedPullData(h.Data, messageRef)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `UPDATE kypost_user_state.pull_notifications SET title = $4, body = $5, data = $6
+ WHERE org_id = $1 AND scope_id = $2 AND seq = $3`, s.org(), s.sid(), h.Seq, title, body, raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) enqueuePullShared(n PullNotification, data, deviceIDs string) error {
+	return s.stx(context.Background(), false, false, func(ctx context.Context, tx pgx.Tx) error {
+		var seq int64
+		if err := tx.QueryRow(ctx, `UPDATE kypost_user_state.scopes SET pull_seq = pull_seq + 1
+ WHERE org_id = $1 AND scope_id = $2 RETURNING pull_seq`, s.org(), s.sid()).Scan(&seq); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.pull_notifications (org_id, scope_id, seq, title, body, data, created_at, device_ids)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, s.org(), s.sid(), seq, n.Title, n.Body, data, n.CreatedAt, deviceIDs); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM kypost_user_state.pull_notifications WHERE org_id = $1 AND scope_id = $2 AND seq <= $3`,
+			s.org(), s.sid(), seq-maxPullNotifications)
+		return err
+	})
+}
+
+// pullRow is one stored pull notification before decoding.
+type pullRow struct {
+	Seq                                     int64
+	Title, Body, Data, CreatedAt, DeviceIDs string
+}
+
+func (s *Store) pullAfterShared(after int64) (cursor int64, out []pullRow, err error) {
+	err = s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT pull_seq FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`,
+			s.org(), s.sid()).Scan(&cursor); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT seq, title, body, data, created_at, device_ids FROM kypost_user_state.pull_notifications
+ WHERE org_id = $1 AND scope_id = $2 AND seq > $3 ORDER BY seq`, s.org(), s.sid(), after)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowToStructByPos[pullRow])
+		return err
+	})
+	return cursor, out, err
+}
+
+// pushAuthScopeShared returns the scope row's WebPush sealing scope,
+// creating it first when create is set (spec §2.3 push_auth_scope).
+func (s *Store) pushAuthScopeShared(ctx context.Context, tx pgx.Tx, create bool) (string, error) {
+	var scope string
+	if !create {
+		return pgMeta{ctx, tx, s}.get(metaPushAuthScope)
+	}
+	fresh, err := fsutil.NewUUIDv4()
+	if err != nil {
+		return "", err
+	}
+	err = tx.QueryRow(ctx, `UPDATE kypost_user_state.scopes SET push_auth_scope = CASE WHEN push_auth_scope = '' THEN $3 ELSE push_auth_scope END
+ WHERE org_id = $1 AND scope_id = $2 RETURNING push_auth_scope`, s.org(), s.sid(), fresh).Scan(&scope)
+	return scope, err
+}
+
+func (s *Store) listSubscriptionsShared() ([]NotificationSubscription, error) {
+	var out []NotificationSubscription
+	err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT endpoint, auth, p256dh, user_agent, updated_at FROM kypost_user_state.notifications
+ WHERE org_id = $1 AND scope_id = $2 ORDER BY seq`, s.org(), s.sid())
+		if err != nil {
+			return err
+		}
+		if out, err = pgx.CollectRows(rows, pgx.RowToStructByPos[NotificationSubscription]); err != nil {
+			return err
+		}
+		scope, err := s.pushAuthScopeShared(ctx, tx, false)
+		for i := range out {
+			if err == nil {
+				out[i].Auth, err = openPushAuth(scope, "notifications", out[i].Endpoint, out[i].Auth)
+			}
+		}
+		return err
+	})
+	if out == nil {
+		out = []NotificationSubscription{}
+	}
+	return out, err
+}
+
+func (s *Store) upsertSubscriptionShared(sub NotificationSubscription) error {
+	return s.stx(context.Background(), false, true, func(ctx context.Context, tx pgx.Tx) error {
+		var exists bool
+		var n, seq int
+		if err := tx.QueryRow(ctx, `SELECT bool_or(endpoint = $3) IS TRUE, count(*), COALESCE(max(seq), -1) + 1
+ FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2`, s.org(), s.sid(), sub.Endpoint).Scan(&exists, &n, &seq); err != nil {
+			return err
+		}
+		if !exists && n >= MaxNotificationSubscriptions {
+			return ErrRegistrationLimit
+		}
+		var sealed string
+		if sub.Auth != "" {
+			scope, err := s.pushAuthScopeShared(ctx, tx, true)
+			if err != nil {
+				return err
+			}
+			if sealed, err = sealPushAuth(scope, "notifications", sub.Endpoint, sub.Auth); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.notifications (org_id, scope_id, endpoint, auth, p256dh, user_agent, updated_at, seq)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ ON CONFLICT (org_id, scope_id, endpoint) DO UPDATE SET auth = excluded.auth, p256dh = excluded.p256dh,
+ user_agent = excluded.user_agent, updated_at = excluded.updated_at`,
+			s.org(), s.sid(), sub.Endpoint, sealed, sub.P256DH, sub.UserAgent, sub.UpdatedAt, seq)
+		return err
+	})
+}
+
+// ExpireSharedDecisions is the cell's two-stage 30-day decisions retention
+// (spec §2.3): one call rotates the weekly partitions (dropping every week
+// wholly past the cutoff, creating the next four), then deletes what remains
+// past the cutoff in chunks of sharedChunk, each its own transaction. now
+// may only be earlier than the database clock (tests pin it); the functions
+// never take a later one. It returns the rows deleted.
+func ExpireSharedDecisions(ctx context.Context, now time.Time) (int64, error) {
+	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `SELECT * FROM kypost_user_state.sys_rotate_decision_partitions()`)
+		return err
+	})
+	var total int64
+	for err == nil {
+		var n int64
+		err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT kypost_user_state.sys_expire_decisions($1, $2)`, now.Unix(), sharedChunk).Scan(&n)
+		})
+		total += n
+		if n < sharedChunk {
+			break
+		}
+	}
+	return total, err
+}
+
+// redactedPullData is a pull notification's data reduced to its message
+// reference, URL and mailbox, when it names messageRef.
+func redactedPullData(data, messageRef string) (string, bool, error) {
+	var m map[string]string
+	if json.Unmarshal([]byte(data), &m) != nil || m["messageId"] != messageRef {
+		return "", false, nil
+	}
+	kept := map[string]string{}
+	for _, k := range []string{"messageId", "url", "mailbox"} {
+		if v, ok := m[k]; ok {
+			kept[k] = v
+		}
+	}
+	raw, err := json.Marshal(kept)
+	return string(raw), err == nil, err
+}
+
+func (s *Store) recordSorterCorrectionShared(messageID, check, label string) (changed bool, err error) {
+	err = s.stx(context.Background(), false, true, func(ctx context.Context, tx pgx.Tx) error {
+		var gotCheck, model, predicted string
+		var vec []byte
+		err := tx.QueryRow(ctx, `SELECT check_hash, model, vec, predicted FROM kypost_user_state.sorter_predictions
+ WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`, s.org(), s.sid(), messageID).Scan(&gotCheck, &model, &vec, &predicted)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && gotCheck != check {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var tag pgconn.CommandTag
+		if label == predicted {
+			tag, err = tx.Exec(ctx, `DELETE FROM kypost_user_state.sorter_corrections WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`,
+				s.org(), s.sid(), messageID)
+		} else {
+			tag, err = tx.Exec(ctx, `WITH n AS (UPDATE kypost_user_state.scopes SET next_correction_rowid = next_correction_rowid + 1
+ WHERE org_id = $1 AND scope_id = $2 RETURNING next_correction_rowid - 1 AS rowid)
+ INSERT INTO kypost_user_state.sorter_corrections (org_id, scope_id, message_id, label, model, vec, at_unix, rowid)
+ SELECT $1, $2, $3, $4, $5, $6, $7, n.rowid FROM n
+ ON CONFLICT (org_id, scope_id, message_id) DO UPDATE SET label = excluded.label, model = excluded.model,
+ vec = excluded.vec, at_unix = excluded.at_unix WHERE sorter_corrections.label <> excluded.label`,
+				s.org(), s.sid(), messageID, label, model, vec, time.Now().Unix())
+		}
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM kypost_user_state.sorter_corrections WHERE org_id = $1 AND scope_id = $2 AND label = $3
+ AND message_id NOT IN (SELECT message_id FROM kypost_user_state.sorter_corrections WHERE org_id = $1 AND scope_id = $2 AND label = $3
+ ORDER BY at_unix DESC, rowid DESC LIMIT $4)`, s.org(), s.sid(), label, MaxSorterCorrectionsPerLabel); err != nil {
+			return err
+		}
+		changed = true
+		m := pgMeta{ctx, tx, s}
+		gen, err := m.get(metaSorterGeneration)
+		if err != nil {
+			return err
+		}
+		return m.set(metaSorterGeneration, nextGeneration(gen))
+	})
+	return changed, err
+}
+
+func (s *Store) sorterCorrectionsShared(model string) (out []SorterExample, err error) {
+	err = s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT label, vec FROM kypost_user_state.sorter_corrections WHERE org_id = $1 AND scope_id = $2 AND model = $3
+ ORDER BY at_unix, rowid`, s.org(), s.sid(), model)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (SorterExample, error) {
+			var e SorterExample
+			var raw []byte
+			if err := r.Scan(&e.Label, &raw); err != nil {
+				return e, err
+			}
+			e.Vec, err = decodeVec(raw)
+			return e, err
+		})
+		return err
+	})
+	if len(out) == 0 {
+		out = nil
+	}
+	return out, err
+}
+
+func (s *Store) snoozeShared(messageID string, wakeAt int64) error {
+	return s.stx(context.Background(), false, true, func(ctx context.Context, tx pgx.Tx) error {
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM kypost_user_state.snoozes WHERE org_id = $1 AND scope_id = $2 AND message_id <> $3`,
+			s.org(), s.sid(), messageID).Scan(&n); err != nil {
+			return err
+		}
+		if n >= MaxSnoozes {
+			return ErrTooManySnoozes
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.snoozes (org_id, scope_id, message_id, wake_at) VALUES ($1, $2, $3, $4)
+ ON CONFLICT (org_id, scope_id, message_id) DO UPDATE SET wake_at = excluded.wake_at, inbox_id = '', woken_at = 0`,
+			s.org(), s.sid(), messageID, wakeAt)
+		return err
+	})
+}
+
+func (s *Store) snoozesShared(where string, args ...any) (out []Snooze, err error) {
+	err = s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT message_id, wake_at, inbox_id, woken_at FROM kypost_user_state.snoozes
+ WHERE org_id = $1 AND scope_id = $2 AND `+where, append([]any{s.org(), s.sid()}, args...)...)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Snooze])
+		return err
+	})
+	if len(out) == 0 {
+		out = nil
+	}
+	return out, err
+}
+
+func (s *Store) claimOOOShared(ctx context.Context, messageKey, sender, period string, now int64) (claimed bool, err error) {
+	err = s.stx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		for _, q := range []struct {
+			sql string
+			at  int64
+		}{
+			{`DELETE FROM kypost_user_state.ooo_messages WHERE org_id = $1 AND scope_id = $2 AND at <= $3`, now - oooMessageKeep},
+			{`DELETE FROM kypost_user_state.ooo_senders WHERE org_id = $1 AND scope_id = $2 AND at <= $3`, now - OOOSenderWindow},
+		} {
+			if _, err := tx.Exec(ctx, q.sql, s.org(), s.sid(), q.at); err != nil {
+				return err
+			}
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.ooo_messages (org_id, scope_id, message_key, at) VALUES ($1, $2, $3, $4)
+ ON CONFLICT DO NOTHING`, s.org(), s.sid(), messageKey, now)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		var known bool
+		var total int
+		if err := tx.QueryRow(ctx, `SELECT bool_or(sender = $3) IS TRUE, count(*) FROM kypost_user_state.ooo_senders
+ WHERE org_id = $1 AND scope_id = $2`, s.org(), s.sid(), sender).Scan(&known, &total); err != nil {
+			return err
+		}
+		if !known && total >= MaxOOOSenders {
+			return nil
+		}
+		tag, err = tx.Exec(ctx, `INSERT INTO kypost_user_state.ooo_senders (org_id, scope_id, sender, period, at) VALUES ($1, $2, $3, $4, $5)
+ ON CONFLICT (org_id, scope_id, sender) DO UPDATE SET period = excluded.period, at = excluded.at
+ WHERE ooo_senders.period <> excluded.period`, s.org(), s.sid(), sender, period, now)
+		claimed = tag.RowsAffected() == 1
+		return err
+	})
+	return claimed, err
+}
+
+// Single statements the legacy methods run on the shared layout: $1 and $2
+// are the scope, the method's own arguments follow.
+const (
+	sharedMarkWoken        = `UPDATE kypost_user_state.snoozes SET inbox_id = $3, woken_at = $4 WHERE org_id = $1 AND scope_id = $2 AND message_id = $5`
+	sharedDropSnooze       = `DELETE FROM kypost_user_state.snoozes WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
+	sharedRecordPrediction = `INSERT INTO kypost_user_state.sorter_predictions (org_id, scope_id, message_id, check_hash, model, vec, predicted, at_unix)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ ON CONFLICT (org_id, scope_id, message_id) DO UPDATE SET check_hash = excluded.check_hash, model = excluded.model,
+ vec = excluded.vec, predicted = excluded.predicted, at_unix = excluded.at_unix`
+	sharedPrediction       = `SELECT check_hash, predicted FROM kypost_user_state.sorter_predictions WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
+	sharedForgetPrediction = `DELETE FROM kypost_user_state.sorter_predictions WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
+	sharedFailedDecisions  = `SELECT count(*) FROM kypost_user_state.decisions WHERE org_id = $1 AND scope_id = $2
+ AND status = 'failed' AND at_unix >= $3`
+	sharedSeen             = `SELECT count(*) FROM kypost_user_state.processed WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
+	sharedProcessedSince   = `SELECT count(*) FROM kypost_user_state.processed WHERE org_id = $1 AND scope_id = $2 AND seen_at >= $3`
+	sharedClearDeferral    = `DELETE FROM kypost_user_state.deferrals WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
+	sharedDeferralAttempts = `SELECT attempts FROM kypost_user_state.deferrals WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
+	sharedDeferralStats    = `SELECT count(*), min(first_at) FROM kypost_user_state.deferrals WHERE org_id = $1 AND scope_id = $2`
+	sharedHasDecision      = `SELECT count(*) FROM kypost_user_state.decisions WHERE org_id = $1 AND scope_id = $2 AND message_id = $3 AND status = $4`
+	sharedRedactDecisions  = `UPDATE kypost_user_state.decisions SET subject = '' WHERE org_id = $1 AND scope_id = $2
+ AND message_id = $3 AND subject <> ''`
+	sharedRemoveSubscription = `DELETE FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3`
+	sharedRenewDevice        = `UPDATE kypost_user_state.native_devices SET expires_at = $3, hard_expires_at = $4
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $5 AND secret_hash = $6 AND expires_at = $7
+   AND (hard_expires_at = 0 OR hard_expires_at = $4)`
+	sharedRemoveDevice     = `DELETE FROM kypost_user_state.native_devices WHERE org_id = $1 AND scope_id = $2 AND device_id = $3`
+	sharedSetEnrollmentKey = `UPDATE kypost_user_state.native_devices
+ SET enrollment_public_key = $3, enrollment_key_at = $4, enrollment_envelope_versions = $5, openpgp = $6, updated_at = $7
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $8`
+	sharedRecordDelivery = `UPDATE kypost_user_state.native_devices
+ SET encryption_enrolled = 0, enrolled_version = $3, enrolled_generation = $4, enrolled_fingerprint = $5, updated_at = $6
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $7`
+	sharedConfirmEnrollment = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, openpgp = COALESCE($3, openpgp), updated_at = $4
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $5 AND enrolled_version = $6 AND enrolled_generation = $7 AND enrolled_fingerprint = $8`
+	sharedSetEnrolled = `UPDATE kypost_user_state.native_devices SET encryption_enrolled = 1, openpgp = COALESCE($3, openpgp), updated_at = $4
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $5`
+	sharedClearEnrolled = `UPDATE kypost_user_state.native_devices
+ SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', openpgp = COALESCE($3, openpgp), updated_at = $4
+ WHERE org_id = $1 AND scope_id = $2 AND device_id = $5`
+	sharedClearEnrollments = `UPDATE kypost_user_state.native_devices
+ SET enrollment_public_key = '', enrollment_key_at = '', enrollment_envelope_versions = '[]',
+     encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', updated_at = $3
+ WHERE org_id = $1 AND scope_id = $2 AND (enrollment_public_key <> '' OR enrollment_key_at <> ''
+    OR encryption_enrolled <> 0 OR enrollment_envelope_versions NOT IN ('[]', '[2]')
+    OR enrolled_version <> 0 OR enrolled_generation <> 0 OR enrolled_fingerprint <> '')`
+	sharedSetMFAApprover = `UPDATE kypost_user_state.native_devices SET mfa_approver = $3, updated_at = $4 WHERE org_id = $1 AND scope_id = $2 AND device_id = $5`
+)

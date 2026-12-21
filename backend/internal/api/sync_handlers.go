@@ -7,18 +7,126 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // maxSyncEventBytes bounds a directory event body. A SCIM User is a few
 // hundred bytes.
 const maxSyncEventBytes = 1 << 18
+
+// syncFenceBudget bounds the total wait across all locks/fences on a directory
+// sync webhook. Staying well below KyIdentity's 5-second delivery timeout lets
+// lock contention answer 503 with Retry-After before any write instead of timing
+// out and leaving the sender uncertain about whether a write landed.
+var syncFenceBudget = 3 * time.Second
+
+func syncWebhookConcurrency() int {
+	if dbbackend.Postgres() {
+		if n, err := dbbackend.PoolSize(); err == nil && n > 0 {
+			return max(2, n/4)
+		}
+	}
+	return 4
+}
+
+func (s *Server) isSecuritySyncEvent(issuer, eventType string, body []byte, u sso.DirectoryUser) bool {
+	if eventType == "user.mfa_reset" || eventType == "user.deleted" || eventType == "user.disabled" || eventType == "user.erased" {
+		return true
+	}
+	if u.Active != nil && !*u.Active {
+		return true
+	}
+	if sso.HasAdminRole(u.Roles) {
+		return false
+	}
+	// Multi-tenant: bindDirectoryOrg turns any staff-org update without
+	// kypost.admin into an inactive user, revoking staff admin access;
+	// customer accounts cannot hold admin roles under K7.
+	if s.multiTenant() {
+		var ev struct {
+			OrgID string `json:"org_id"`
+		}
+		return json.Unmarshal(body, &ev) == nil && s.staffOrg != "" && ev.OrgID == s.staffOrg
+	}
+	// Single-tenant: an active update without kypost.admin removes privileges
+	// when the subject currently holds the administrator role.
+	if eventType != "user.created" {
+		existing, err := s.users.GetBySSOSubIssuer(issuer, u.ID)
+		if err == nil && existing.Role == users.RoleAdmin {
+			return true
+		}
+		if err != nil && !errors.Is(err, users.ErrNotFound) {
+			return true
+		}
+	}
+	return false
+}
+
+func waitSem(ctx context.Context, sem chan struct{}, deadline time.Time) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func (s *Server) acquireSyncSlot(ctx context.Context, security bool, deadline time.Time) (func(), bool) {
+	if s.syncWebhookSlots == nil {
+		return func() {}, true
+	}
+	var releaseRoutine func()
+	if !security && s.syncRoutineSlots != nil {
+		if !waitSem(ctx, s.syncRoutineSlots, deadline) {
+			return nil, false
+		}
+		releaseRoutine = func() { <-s.syncRoutineSlots }
+	}
+	if !waitSem(ctx, s.syncWebhookSlots, deadline) {
+		if releaseRoutine != nil {
+			releaseRoutine()
+		}
+		return nil, false
+	}
+	return func() {
+		<-s.syncWebhookSlots
+		if releaseRoutine != nil {
+			releaseRoutine()
+		}
+	}, true
+}
+
+func writeSyncBusy(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "directory account authority is busy; retry later", http.StatusServiceUnavailable)
+}
+
+func isSyncLockWait(err error) bool {
+	return errors.Is(err, state.ErrFenceWait) || errors.Is(err, vol.ErrLockWait)
+}
 
 // handleSyncWebhook receives KySignOn's desired state for one subject: a
 // SCIM User signed with syncauth, whose meta.version is a monotonic
@@ -63,24 +171,71 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Bound total concurrency and lock/fence acquisition across org and directory
+	// locks well below the sender's 5-second timeout so contention answers 503
+	// before borrowing a pool connection or performing any write. Security events
+	// (disable, delete, mfa_reset, erased) skip syncRoutineSlots so at least one
+	// slot stays reserved for them during create/update bursts.
+	now := time.Now()
+	deadline := now.Add(syncFenceBudget)
+	// Cap slot wait at half the budget so any request that wins a slot still
+	// retains at least half of syncFenceBudget for database fence acquisition
+	// instead of entering HoldFences near expiry and discarding connections.
+	slotDeadline := now.Add(syncFenceBudget / 2)
+	releaseSlot, ok := s.acquireSyncSlot(r.Context(), s.isSecuritySyncEvent(settings.IssuerURL, event.Type, body, u), slotDeadline)
+	if !ok {
+		writeSyncBusy(w)
+		return
+	}
+	syncCtx := vol.WithLockDeadline(r.Context(), deadline)
+
 	// Admission belongs to the signed event's handoff, before another helper
-	// receives its account ID. Table mode runs this whole boundary under the
-	// shared org fence; an erased member enters the exclusive purge separately.
+	// receives its account ID. Table mode runs this boundary under the shared
+	// org fence; an erased member enters the exclusive purge separately.
+	// Release the sync slot and org fence immediately once the directory write
+	// commits so post-commit inline provisioning cannot hold sync slots or
+	// exhaust fence sessions during a burst.
+	var syncStatus string
+	var syncApplied bool
 	apply := func(ctx context.Context) {
-		request := r.WithContext(ctx)
-		if s.multiTenant() {
-			org, status, err := s.bindDirectoryOrg(ctx, settings.IssuerURL, event.ID, body, &u)
-			if err != nil {
-				http.Error(w, err.Error(), status)
+		if s.multiTenant() && erased {
+			// Multi-tenant only; erased is already gated by s.multiTenant() above.
+			var identity struct {
+				Org string `json:"org_id"`
+			}
+			if json.Unmarshal(body, &identity) != nil || !config.ValidOrgID(identity.Org) {
+				http.Error(w, "invalid directory event: org_id is required", http.StatusBadRequest)
 				return
 			}
-			if erased {
-				s.eraseMember(w, request, settings.IssuerURL, event, u, body, org)
+			s.eraseMember(w, r.WithContext(ctx), settings.IssuerURL, event, u, body, identity.Org)
+			return
+		}
+
+		// Acquire every required directory lock before any write (including subject-org
+		// binding) so a lock wait timeout cleanly answers 503 with no side effects.
+		fctx, releaseDir, err := s.ssoLifecycle.LockDirectorySubjectContext(ctx, settings.IssuerURL, u.ID)
+		if err != nil {
+			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				writeSyncBusy(w)
+				return
+			}
+			s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
+			http.Error(w, "directory event was not applied", http.StatusInternalServerError)
+			return
+		}
+		if s.multiTenant() {
+			if _, status, err := s.bindDirectoryOrg(fctx, settings.IssuerURL, event.ID, body, &u); err != nil {
+				releaseDir()
+				if status == http.StatusServiceUnavailable {
+					w.Header().Set("Retry-After", "1")
+				}
+				http.Error(w, err.Error(), status)
 				return
 			}
 		}
 
-		s.applyVerifiedSync(w, request, settings, event, u, body, revision)
+		syncStatus, syncApplied = s.applyVerifiedSync(w, r.WithContext(fctx), settings, event, u, body, revision)
+		releaseDir()
 	}
 
 	if s.multiTenant() && users.TableMode(s.configDir) && !erased {
@@ -88,10 +243,11 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			Org string `json:"org_id"`
 		}
 		if json.Unmarshal(body, &identity) != nil || !config.ValidOrgID(identity.Org) {
+			releaseSlot()
 			http.Error(w, "invalid directory event: org_id is required", http.StatusBadRequest)
 			return
 		}
-		err := s.withAccountOrgFence(r.Context(), identity.Org, true, func(ctx context.Context) error {
+		err := s.withAccountOrgFence(syncCtx, identity.Org, true, func(ctx context.Context) error {
 			// Re-read the cache under the fence before any provisioning write.
 			if identity.Org != s.staffOrg {
 				if _, err := tenancy.LookupOrg(ctx, s.tenancy, identity.Org); err != nil {
@@ -101,23 +257,59 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 			apply(ctx)
 			return nil
 		})
+		releaseSlot()
 		if err != nil {
-			http.Error(w, "directory account authority is busy; retry later", http.StatusServiceUnavailable)
+			writeSyncBusy(w)
+			return
 		}
+	} else {
+		apply(syncCtx)
+		releaseSlot()
+	}
+
+	if !syncApplied {
 		return
 	}
-	apply(r.Context())
+	if s.beforeSyncProvisionInline != nil {
+		s.beforeSyncProvisionInline(event.ID)
+	}
+	if s.nativeMail {
+		// Multi-tenant: a replay has nothing new to provision (the worker finishes any earlier
+		// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
+		var err error
+		switch {
+		case !s.multiTenant():
+			err = s.reconcileNativeSubject(r.Context(), settings.IssuerURL, u.ID)
+		case syncStatus == sso.DirectoryAlreadyApplied:
+			s.kickProvisioning()
+			err = errProvisioningDeferred
+		default:
+			err = s.provisionInline(r.Context(), s.reconcileNativeSubject, settings.IssuerURL, u.ID)
+		}
+		if err != nil {
+			if !errors.Is(err, errProvisioningDeferred) {
+				s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", err.Error())
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": syncStatus, "eventId": event.ID, "version": u.Meta.Version, "mailboxStatus": "pending"})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": syncStatus, "eventId": event.ID, "version": u.Meta.Version})
 }
 
-// applyVerifiedSync receives only a verified, org-admitted directory event.
-func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, event syncauth.Event, u sso.DirectoryUser, body []byte, revision int64) {
-	status, err := s.ssoLifecycle.ApplyDirectoryUser(settings.IssuerURL, event, u, sso.EventDigest(event.Type, body), func() (bool, error) {
-		fence, err := s.applyDirectoryUserContext(r.Context(), settings.IssuerURL, u)
+// applyVerifiedSync receives only a verified, org-admitted directory event whose
+// directory subject lock is already held on r.Context().
+func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, settings sso.SSOSettings, event syncauth.Event, u sso.DirectoryUser, body []byte, revision int64) (string, bool) {
+	status, err := s.ssoLifecycle.ApplyDirectoryUserHeld(r.Context(), settings.IssuerURL, event, u, sso.EventDigest(event.Type, body), func(ctx context.Context) (bool, error) {
+		fence, err := s.applyDirectoryUserContext(ctx, settings.IssuerURL, u)
 		if err != nil || event.Type != "user.mfa_reset" {
 			return fence, err
 		}
 		existing, err := s.users.GetBySSOSubIssuer(settings.IssuerURL, u.ID)
 		if errors.Is(err, users.ErrNotFound) {
+			if err := s.ssoLifecycle.RaiseDirectoryTokenFenceHeld(ctx, settings.IssuerURL, u.ID, *u.Active, time.Now().Unix()+31); err != nil {
+				return false, err
+			}
 			return true, nil // retain the token fence even before local provisioning
 		}
 		if errors.Is(err, users.ErrNativeAccountConflict) {
@@ -129,49 +321,42 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		if !s.peerOrgAdmit(body, existing) {
 			return false, &syncRefusal{http.StatusUnprocessableEntity, errors.New("directory event refused: the subject is bound to another org")}
 		}
+		// Persist the ID-token revocation fence durably before revoking credentials
+		// so that a request cancellation or partial cleanup failure still leaves
+		// pre-reset ID tokens rejected before any retry.
+		if err := s.ssoLifecycle.RaiseDirectoryTokenFenceHeld(ctx, settings.IssuerURL, u.ID, *u.Active, time.Now().Unix()+31); err != nil {
+			return false, err
+		}
 		// Reset transport credentials; the directory identity remains a sign-in path.
-		return true, s.revokeUserCredentials(existing, "", true)
+		if err := s.revokeUserCredentialsContext(ctx, existing, "", true); err != nil {
+			return false, err
+		}
+		if s.afterMFAResetCleanup != nil {
+			s.afterMFAResetCleanup()
+		}
+		return true, nil
 	})
 	var refusal *syncRefusal
 	switch {
 	case errors.Is(err, sso.ErrDirectoryConflict):
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-		return
+		return "", false
 	case errors.As(err, &refusal):
+		if refusal.status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", "1")
+		}
 		http.Error(w, refusal.Error(), refusal.status)
-		return
+		return "", false
+	case isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+		writeSyncBusy(w)
+		return "", false
 	case err != nil:
 		s.logger.Error("directory event was not applied", "event_id", event.ID, "error", err.Error())
 		http.Error(w, "directory event was not applied", http.StatusInternalServerError)
-		return
+		return "", false
 	}
 	s.logger.Info("directory event "+status, "event_id", event.ID, "revision", strconv.FormatInt(revision, 10))
-	if s.nativeMail {
-		reconcile := s.reconcileNativeSubject
-		if s.multiTenant() && users.TableMode(s.configDir) {
-			reconcile = s.reconcileNativeSubjectHeld
-		}
-		// Multi-tenant: a replay has nothing new to provision (the worker finishes any earlier
-		// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
-		var err error
-		switch {
-		case !s.multiTenant():
-			err = reconcile(r.Context(), settings.IssuerURL, u.ID)
-		case status == sso.DirectoryAlreadyApplied:
-			s.kickProvisioning()
-			err = errProvisioningDeferred
-		default:
-			err = s.provisionInline(r.Context(), reconcile, settings.IssuerURL, u.ID)
-		}
-		if err != nil {
-			if !errors.Is(err, errProvisioningDeferred) {
-				s.logger.Error("native mailbox provisioning pending", "event_id", event.ID, "error", err.Error())
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version, "mailboxStatus": "pending"})
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": status, "eventId": event.ID, "version": u.Meta.Version})
+	return status, true
 }
 
 // verifySyncEvent checks the syncauth signature against the pairing secret and
@@ -255,7 +440,7 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 	}
 
 	if !active {
-		if status, err := s.deactivateAndRevoke(existing.ID); err != nil {
+		if status, err := s.deactivateAndRevoke(ctx, existing.ID); err != nil {
 			return false, &syncRefusal{status, err}
 		}
 		return true, nil
@@ -328,12 +513,15 @@ func (s *Server) provisionDirectoryUser(ctx context.Context, issuer string, u ss
 // inactive; a "deactivate only if active" guard would skip straight past the
 // revocation that never happened and report success. Both steps are
 // idempotent, so repeating them costs nothing and closes that gap.
-func (s *Server) deactivateAndRevoke(userID string) (int, error) {
+func (s *Server) deactivateAndRevoke(ctx context.Context, userID string) (int, error) {
 	deactivated, err := s.users.Deactivate(userID)
 	if err != nil {
 		return syncErrStatus(err, "failed to deactivate user")
 	}
-	if err := s.revokeAllUserCredentials(deactivated); err != nil {
+	if err := s.revokeAllUserCredentialsContext(ctx, deactivated); err != nil {
+		if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")
+		}
 		return http.StatusInternalServerError, errors.New("failed to revoke user credentials")
 	}
 	return 0, nil

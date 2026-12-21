@@ -7,12 +7,39 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendadmit"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
+
+// outboxQuietRecheck bounds how long a PostgreSQL mailbox proven empty of
+// unfinished outbound work is skipped while its catalog stamp stays unchanged.
+const outboxQuietRecheck = 10 * time.Minute
+
+type outboxQuietEntry struct {
+	stamp int64
+	at    time.Time
+}
+
+// outboxAllQuiet reports whether every PostgreSQL mailbox schema in stamps was
+// proven to have zero unfinished outbound deliveries at that exact stamp within
+// outboxQuietRecheck. Any new, mutated, active, dropped, or expired schema
+// returns false so the pass probes dirty mailboxes.
+func outboxAllQuiet(initialized bool, quiet map[string]outboxQuietEntry, stamps map[string]int64, now time.Time) bool {
+	if !initialized || stamps == nil || len(quiet) != len(stamps) {
+		return false
+	}
+	for schema, stamp := range stamps {
+		q, ok := quiet[schema]
+		if !ok || q.stamp != stamp || now.Sub(q.at) >= outboxQuietRecheck {
+			return false
+		}
+	}
+	return true
+}
 
 // Each API/daemon process may discover the same work: durable claims arbitrate.
 // Cancellation stops new claims and shutdown joins bounded in-flight SMTP/finalization.
@@ -43,18 +70,41 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 
 func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.NativeOutbound) <-chan struct{} {
 	done := make(chan struct{})
+	life := sso.NewLifecycleStore(sender.ConfigDir)
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
+		quiet := map[string]outboxQuietEntry{}
+		quietInitialized := false
 		for {
 			if ctx.Err() != nil {
 				return
 			}
+			now := time.Now()
+			var stamps map[string]int64
+			if dbbackend.Postgres() {
+				if s, err := dbbackend.StoreStamps(ctx, mailbox.Kind); err == nil {
+					stamps = s
+					if outboxAllQuiet(quietInitialized, quiet, stamps, now) {
+						select {
+						case <-ctx.Done():
+							return
+						case <-ticker.C:
+							continue
+						}
+					}
+					for schema := range quiet {
+						if _, exists := stamps[schema]; !exists {
+							delete(quiet, schema)
+						}
+					}
+				}
+			}
 			all, err := d.users.List()
 			var mailboxes []sso.NativeMailbox
 			if err == nil {
-				mailboxes, err = sso.NewLifecycleStore(sender.ConfigDir).NativeMailboxesWithoutAddresses()
+				mailboxes, err = life.NativeMailboxesWithoutAddresses()
 			}
 			if err != nil {
 				d.logger.Error("native outbox discovery deferred; retain queued mail", "error", "account storage unavailable")
@@ -67,20 +117,49 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 				}
 				ids := outboxMailboxes(all, mailboxes)
 				probeDirs := make([]string, 0, len(ids))
+				skippedQuiet := make(map[string]bool)
 				for _, id := range ids {
-					if dir := dirs[id]; dir != "" {
-						probeDirs = append(probeDirs, filepath.Join(dir, "mailbox"))
+					dir := dirs[id]
+					if dir == "" {
+						continue
 					}
+					mbDir := filepath.Join(dir, "mailbox")
+					if stamps != nil {
+						if schema, _, err := dbbackend.SchemaName(filepath.Join(mbDir, "mailbox.db")); err == nil {
+							if q, ok := quiet[schema]; ok && stamps[schema] == q.stamp && now.Sub(q.at) < outboxQuietRecheck {
+								skippedQuiet[id] = true
+								continue
+							}
+						}
+					}
+					probeDirs = append(probeDirs, mbDir)
 				}
 				batched, _ := mailbox.HasPendingOutboundMany(ctx, probeDirs)
+				if stamps != nil {
+					for _, res := range batched {
+						if res.Schema == "" {
+							continue
+						}
+						if stamp, ok := stamps[res.Schema]; ok && !res.Due && !res.Active {
+							quiet[res.Schema] = outboxQuietEntry{stamp: stamp, at: now}
+						} else {
+							delete(quiet, res.Schema)
+						}
+					}
+					quietInitialized = true
+				}
 				slots := make(chan struct{}, 4)
 				var workers sync.WaitGroup
 				for _, mailboxID := range ids {
+					if skippedQuiet[mailboxID] {
+						continue
+					}
 					dir := dirs[mailboxID]
-					batchPending, inBatch := false, false
+					batchDue, inBatch := false, false
 					if dir != "" && len(batched) > 0 {
-						batchPending, inBatch = batched[filepath.Join(dir, "mailbox")]
-						if inBatch && !batchPending {
+						res, ok := batched[filepath.Join(dir, "mailbox")]
+						batchDue, inBatch = res.Due, ok
+						if inBatch && !batchDue {
 							continue
 						}
 					}
@@ -117,7 +196,7 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 								d.logger.Error("native outbox recovery deferred; inspect delivery evidence before resubmitting", "correlation_id", id, "error", "storage, sender authority or relay unavailable")
 							}
 						}
-					}(mailboxID, dir, inBatch && batchPending)
+					}(mailboxID, dir, inBatch && batchDue)
 				}
 				workers.Wait()
 			}

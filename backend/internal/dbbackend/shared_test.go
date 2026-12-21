@@ -50,6 +50,20 @@ func orgStore(t *testing.T, dir, org string) string {
 
 func testBaseURL(*testing.T) string { return os.Getenv(EnvTestURL) }
 
+// settledConns polls appName's server connections until ok accepts the count
+// or 5 s pass, and returns the last count: pgxpool warms its floor and reaps
+// idle burst connections in the background, so a single count races it.
+func settledConns(t *testing.T, appName string, ok func(int) bool) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	got := serverConns(t, appName)
+	for !ok(got) && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		got = serverConns(t, appName)
+	}
+	return got
+}
+
 // Two orgs interleaving on one pooled connection never see or write each other's rows: every
 // borrow is scoped to its store and every release resets the session. Both use the same
 // statement texts, so a cached statement or plan from the other org would show here too.
@@ -531,12 +545,7 @@ func TestSharedPoolIdleFloorAndBurstReclamation(t *testing.T) {
 		// After MaxConnIdleTime, burst connections close while the warm floor stays open.
 		// Allow a 1-conn tolerance around defaultWarmFloor while pgxpool's health check
 		// reaps and refills idle connections on the shortened test window.
-		deadline := time.Now().Add(5 * time.Second)
-		got := serverConns(t, app)
-		for (got > defaultWarmFloor || got < defaultWarmFloor-1) && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-			got = serverConns(t, app)
-		}
+		got := settledConns(t, app, func(n int) bool { return n <= defaultWarmFloor && n >= defaultWarmFloor-1 })
 		if got > defaultWarmFloor || got < defaultWarmFloor-1 {
 			t.Fatalf("post-idle server connections = %d (peak was %d), want reclaimed near warm floor %d", got, peak, defaultWarmFloor)
 		}
@@ -557,13 +566,21 @@ func TestSharedPoolIdleFloorAndBurstReclamation(t *testing.T) {
 
 	t.Run("configured-min-conns", func(t *testing.T) {
 		t.Setenv(EnvMinConns, "2")
+		// Open may borrow while the floor is still warming, so the pool can
+		// briefly hold a third connection; a short idle time reaps it. With
+		// the default floor (4) the settled count is 3-4, never 2.
+		maxConnIdleForTest.Store(int64(600 * time.Millisecond))
+		t.Cleanup(func() { maxConnIdleForTest.Store(0) })
 		app := SharedPoolForTest(t, 16, true)
 		db, err := Open(orgStore(t, t.TempDir(), "org-min2"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if got := serverConns(t, app); got != 2 {
+		// Past the reap window the floor has finished warming, so a count of
+		// 2 is the settled floor rather than a warm-up in progress.
+		time.Sleep(1500 * time.Millisecond)
+		if got := settledConns(t, app, func(n int) bool { return n == 2 }); got != 2 {
 			t.Fatalf("server connections with %s=2: %d, want 2", EnvMinConns, got)
 		}
 	})
@@ -619,5 +636,122 @@ func TestSharedPoolFirstStepRampBurstLatency(t *testing.T) {
 		peakMin4, p50Min4, p95Min4, p99Min4, peakMin16, p50Min16, p95Min16, p99Min16)
 	if peakMin4 < 4 || peakMin4 > 16 {
 		t.Fatalf("MinConns=4 burst peak = %d, want [4, 16]", peakMin4)
+	}
+}
+
+func TestPoolLifetimeAndSchemaCapValidation(t *testing.T) {
+	t.Setenv(EnvMaxConnLifetime, "")
+	if got, err := PoolMaxConnLifetime(); err != nil || got != defaultMaxConnLifetime {
+		t.Fatalf("default PoolMaxConnLifetime() = %v, %v; want %v", got, err, defaultMaxConnLifetime)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+		err  bool
+	}{
+		{"10s", 10 * time.Second, false},
+		{"3m", 3 * time.Minute, false},
+		{"24h", 24 * time.Hour, false},
+		{"0s", 0, true},
+		{"5s", 0, true},
+		{"-1m", 0, true},
+		{"25h", 0, true},
+		{"notaduration", 0, true},
+	} {
+		t.Setenv(EnvMaxConnLifetime, tc.raw)
+		got, err := PoolMaxConnLifetime()
+		if (err != nil) != tc.err || (!tc.err && got != tc.want) {
+			t.Errorf("PoolMaxConnLifetime() with %s=%q: got (%v, %v), want (%v, err=%v)", EnvMaxConnLifetime, tc.raw, got, err, tc.want, tc.err)
+		}
+	}
+
+	t.Setenv(EnvMaxSchemasPerConn, "")
+	if got, err := PoolMaxSchemasPerConn(); err != nil || got != defaultMaxSchemasPerConn {
+		t.Fatalf("default PoolMaxSchemasPerConn() = %d, %v; want %d", got, err, defaultMaxSchemasPerConn)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want int
+		err  bool
+	}{
+		{"0", 0, false},
+		{"32", 32, false},
+		{"64", 64, false},
+		{"10000", 10000, false},
+		{"-1", 0, true},
+		{"10001", 0, true},
+		{"abc", 0, true},
+	} {
+		t.Setenv(EnvMaxSchemasPerConn, tc.raw)
+		got, err := PoolMaxSchemasPerConn()
+		if (err != nil) != tc.err || (!tc.err && got != tc.want) {
+			t.Errorf("PoolMaxSchemasPerConn() with %s=%q: got (%d, %v), want (%d, err=%v)", EnvMaxSchemasPerConn, tc.raw, got, err, tc.want, tc.err)
+		}
+	}
+}
+
+// TestSharedPoolMaxConnLifetimeRecyclesWarmConns verifies that even warm-floor
+// connections (MinConns) recycle to fresh PostgreSQL backends once MaxConnLifetime
+// elapses, rather than staying open indefinitely.
+func TestSharedPoolMaxConnLifetimeRecyclesWarmConns(t *testing.T) {
+	maxConnLifetimeForTest.Store(int64(400 * time.Millisecond))
+	t.Cleanup(func() { maxConnLifetimeForTest.Store(0) })
+
+	SharedPoolForTest(t, 1, true)
+	db, err := Open(orgStore(t, t.TempDir(), "org-life"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	var initialPID int
+	if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&initialPID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	var afterPID int
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&afterPID); err != nil {
+			t.Fatal(err)
+		}
+		if afterPID != initialPID {
+			return
+		}
+	}
+	t.Fatalf("warm connection did not recycle after MaxConnLifetime: initialPID=%d afterPID=%d", initialPID, afterPID)
+}
+
+// TestSharedPoolMaxSchemasPerConnRecyclesBackends verifies that dbbackend's shared
+// pool retires and replaces PostgreSQL backends once a connection has scoped to
+// MaxSchemasPerConn distinct stores.
+func TestSharedPoolMaxSchemasPerConnRecyclesBackends(t *testing.T) {
+	maxSchemasPerConnForTest.Store(3)
+	t.Cleanup(func() { maxSchemasPerConnForTest.Store(0) })
+
+	SharedPoolForTest(t, 1, true)
+	dir := t.TempDir()
+	ctx := context.Background()
+	stores := make([]*sql.DB, 5)
+	for i := range stores {
+		db, err := Open(orgStore(t, dir, fmt.Sprintf("org-cap-%d", i)), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		stores[i] = db
+	}
+
+	pids := map[int]struct{}{}
+	for _, db := range stores {
+		var pid int
+		if err := db.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		pids[pid] = struct{}{}
+	}
+	if len(pids) < 2 {
+		t.Fatalf("expected backend retirement across %d distinct stores with cap=3, saw only %d PID(s): %v", len(stores), len(pids), pids)
 	}
 }

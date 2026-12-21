@@ -19,6 +19,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -273,9 +274,11 @@ func (s *Server) scheduleSend(w http.ResponseWriter, r *http.Request, ac AuthCon
 		http.Error(w, "this message is too large to schedule; send it now instead", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if err := fsutil.CheckDriveReserve(s.stateDir, int64(len(sealed))); err != nil {
-		http.Error(w, "the server is low on disk space; send now or retry later", http.StatusInsufficientStorage)
-		return
+	if !dbbackend.Postgres() {
+		if err := fsutil.CheckDriveReserve(s.stateDir, int64(len(sealed))); err != nil {
+			http.Error(w, "the server is low on disk space; send now or retry later", http.StatusInsufficientStorage)
+			return
+		}
 	}
 	err = s.globalStore.AddScheduledSend(r.Context(), state.ScheduledSend{ID: id, UserID: j.UserID, Mailbox: j.Mailbox, SendAt: sendAt.Unix(), CreatedAt: time.Now().Unix(), Sealed: sealed, Summary: summary}, maxScheduledPending, scheduledMaxUserBytes)
 	if errors.Is(err, state.ErrScheduledFull) {

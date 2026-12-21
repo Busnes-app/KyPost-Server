@@ -3,6 +3,7 @@ package processor
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"os"
 	"time"
 
@@ -14,6 +15,16 @@ import (
 // mailbox (owner decision, 2026-11-16): snoozed mail, send-as checks and other
 // timed work run at most this late.
 const quietRecheck = 10 * time.Minute
+
+// quietRecheckFor spreads quiet recheck expiry deterministically across
+// [quietRecheck/2, quietRecheck] per mailbox so bursts of mailboxes created
+// together (or after a daemon restart) do not all expire in the same tick.
+func quietRecheckFor(key string) time.Duration {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	half := quietRecheck / 2
+	return half + time.Duration(h.Sum64()%uint64(half+1))
+}
 
 // mailboxStamp is mailbox.db's and its WAL's size and modification time. A
 // commit changes one of them; one it misses (same size within a timestamp
@@ -74,8 +85,8 @@ func (p *Poller) loadQuietStamps(ctx context.Context) map[string]int64 {
 	p.quietMu.Lock()
 	now := time.Now()
 	anyFresh := false
-	for _, q := range p.quiet {
-		if now.Sub(q.at) < quietRecheck {
+	for k, q := range p.quiet {
+		if now.Sub(q.at) < quietRecheckFor(k) {
 			anyFresh = true
 			break
 		}
@@ -100,7 +111,7 @@ func (p *Poller) skipQuiet(key string, pgStamps map[string]int64) bool {
 	p.quietMu.Lock()
 	q, ok := p.quiet[key]
 	p.quietMu.Unlock()
-	if !ok || time.Since(q.at) >= quietRecheck {
+	if !ok || time.Since(q.at) >= quietRecheckFor(key) {
 		return false
 	}
 	if dbbackend.Postgres() {

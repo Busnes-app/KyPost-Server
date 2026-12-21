@@ -186,6 +186,7 @@ The file names are the ones `TestEveryStoreIsClassified` lists (`tenancy/invento
 | `mail-defaults.json` | `api/server_mail_defaults.go:26` | P | `documents` | Admin-edited at runtime |
 | `sso.json` | `sso/sso.go:94` | P | `documents` | Admin-edited at runtime |
 | `sso-lifecycle.json`, `native-provisioning.json` | `sso/lifecycle.go:97`, `sso/native_provision.go:73` | P | `documents` (stubs) | v3 leaves them as stubs (K inventory). The stubs are still read, and the directory fence names the lifecycle file. Whether a v3 multi install reads the stubs' contents is unverified, so MH2 moves them rather than dropping them. |
+| `.sso-authority-commit.json` | `sso/authority.go` (`JSONAuthorityCommitFile`) | P | absent | Live-volume HMAC-authenticated commit marker for offline v1/v2 JSON authority updates; excluded from backups and deleted without applying on restore. Never written in v3 or table mode; cross-replica file-mode safety relies on the shared volume honouring `flock`. |
 | `native-domains.json` | `sso/native_domain.go:27` | P | `documents` | Platform domains (K9). It is also the domain fence's name. |
 | `native-relay.json` (relay credentials and **every DKIM private key**, sealed under `native-relay.key`) | `api/native_relay_handlers.go:47` | P | `documents` | The sealed bytes move unchanged. The sealing key stays in `SECRET_DIR` (MH5). |
 | `wkd-domains.json` | `wkdpublish/store.go:74` | P | `documents` | |

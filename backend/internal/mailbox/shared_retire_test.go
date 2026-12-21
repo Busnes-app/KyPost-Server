@@ -1,0 +1,258 @@
+package mailbox_test
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+)
+
+const monthAgo = `extract(epoch FROM now())::bigint - 31 * 86400`
+
+// seedJobs gives mbx five outbox jobs, j1 the only finished one past
+// retention: j2 is still queued, j3 is recent, j4 has accounting work left
+// and j5 still reserves its Sent copy.
+func seedJobs(t *testing.T, e *sharedv2test.Env, mbx string) {
+	t.Helper()
+	for _, q := range []string{
+		`INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved, created_at) VALUES
+ ($1, $2, 'j1', '\x0102', 5, 0, ` + monthAgo + `), ($1, $2, 'j2', '\x01', 0, 0, ` + monthAgo + `),
+ ($1, $2, 'j3', '\x01', 0, 0, DEFAULT), ($1, $2, 'j4', '\x01', 0, 0, ` + monthAgo + `), ($1, $2, 'j5', '\x01', 3, 1, ` + monthAgo + `)`,
+		`INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES
+ ($1, $2, 'j1', 1, 'accepted'), ($1, $2, 'j1', 2, 'failed'), ($1, $2, 'j2', 1, 'accepted'), ($1, $2, 'j2', 2, 'queued'),
+ ($1, $2, 'j3', 1, 'accepted'), ($1, $2, 'j4', 1, 'accepted'), ($1, $2, 'j5', 1, 'accepted')`,
+		`INSERT INTO kypost_mail.outbox_independent (org_id, mailbox_id, job) VALUES ($1, $2, 'j1')`,
+		`INSERT INTO kypost_mail.outbox_feedback (org_id, mailbox_id, job, sequence, id) VALUES ($1, $2, 'j4', 1, 'f')`,
+	} {
+		if _, err := e.Super.Exec(context.Background(), q, org, mbx); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+func retire(ctx context.Context, mbx string) (messages, jobs int64, err error) {
+	err = dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: org, EntityID: mbx}, dbbackend.TxOptions{},
+		func(ctx context.Context, tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT messages, jobs FROM kypost_mail.sys_retire_mailbox_rows(100)`).Scan(&messages, &jobs)
+		})
+	return messages, jobs, err
+}
+
+// Cutover prerequisite (spec §7.1 PR 5): an expunged message's row, with
+// every remaining personal field, and a finished outbox job are removed once
+// BodyRetention has passed; nothing else is, in this or another mailbox.
+func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	a, b := sharedStore(t, "mbxA"), sharedStore(t, "mbxB")
+	var ids []int64
+	for _, d := range []string{"d1", "d2", "d3"} {
+		ids = append(ids, importMsg(t, a, d, "subject "+d, "body "+d))
+	}
+	old, recent, live := ids[0], ids[1], ids[2]
+	bOld := importMsg(t, b, "d1", "other", "body")
+	for _, x := range []struct {
+		s  *mailbox.Store
+		id int64
+	}{{a, old}, {a, recent}, {b, bOld}} {
+		if err := x.s.Delete(ctx, "INBOX", x.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The expunge itself leaves only the digest on the tombstone.
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.messages WHERE body_state = 0 AND (sender <> ''
+ OR subject <> '' OR sent_to <> '' OR cc <> '' OR bcc <> '' OR at_utc <> '' OR labels <> '[]' OR thread_own IS NOT NULL
+ OR thread_refs IS NOT NULL OR expunged_at = 0)`); n != 0 {
+		t.Fatalf("%d expunged rows keep a personal field or lack expunged_at", n)
+	}
+	for _, q := range []string{
+		`UPDATE kypost_mail.messages SET expunged_at = ` + monthAgo + ` WHERE org_id = $1 AND id = $2 AND mailbox_id IN ('mbxA', 'mbxB')`,
+		`INSERT INTO kypost_mail.imported (org_id, mailbox_id, message_id) VALUES ($1, 'mbxA', $2)`,
+		`INSERT INTO kypost_mail.import_verdicts (org_id, mailbox_id, message_id, label, detail) VALUES ($1, 'mbxA', $2, 'l', 'd')`,
+		`INSERT INTO kypost_mail.message_junk_links (org_id, mailbox_id, message_id, intent_id, generation, canceled) VALUES ($1, 'mbxA', $2, 'i', 1, 0)`,
+		`INSERT INTO kypost_mail.message_junk_fences (org_id, mailbox_id, message_id, actor, nonce, cancel_fence_generation) VALUES ($1, 'mbxA', $2, 'a', 'n', 1)`,
+		`INSERT INTO kypost_mail.incoming_replacements (org_id, mailbox_id, source_id, marker, source_hash, ciphertext_hash, replacement_id)
+ VALUES ($1, 'mbxA', $2, 'mk', 'sh', 'ch', ` + "(SELECT max(id) FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = 'mbxA'))",
+	} {
+		if _, err := e.Super.Exec(ctx, q, org, old); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET expunged_at = `+monthAgo+` WHERE org_id = $1 AND mailbox_id = 'mbxB'`, org); err != nil {
+		t.Fatal(err)
+	}
+	seedJobs(t, e, "mbxA")
+	seedJobs(t, e, "mbxB")
+	// A finished job's Sent copy that is expunged but still named stays too.
+	sent := importMsg(t, a, "d4", "sent", "body")
+	if err := a.Delete(ctx, "INBOX", sent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET expunged_at = `+monthAgo+` WHERE org_id = $1 AND mailbox_id = 'mbxA' AND id = $2;
+`, org, sent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.outbox SET sent_id = $2 WHERE org_id = $1 AND mailbox_id = 'mbxA' AND id = 'j2'`, org, sent); err != nil {
+		t.Fatal(err)
+	}
+	beforeB := e.Int(t, `SELECT (SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = 'mbxB')
+ + (SELECT count(*) FROM kypost_mail.outbox WHERE mailbox_id = 'mbxB') + (SELECT count(*) FROM kypost_mail.outbox_deliveries WHERE mailbox_id = 'mbxB')`)
+
+	messages, jobs, err := retire(ctx, "mbxA")
+	if err != nil || messages != 1 || jobs != 1 {
+		t.Fatalf("retire = %d messages, %d jobs, %v; want 1, 1", messages, jobs, err)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = 'mbxA' AND id = ANY ($2)`,
+		org, []int64{recent, live, sent}); n != 3 {
+		t.Fatalf("%d of the recent, live and still-named messages kept, want 3", n)
+	}
+	// Nothing that names the retired message remains but its bare delivery
+	// key and its change events, and neither holds a content-derived or
+	// personal value. covered is every column that names a message; the
+	// columns found from foreign keys to messages and by name must all be in
+	// it, so a relationship added later fails here until it is covered.
+	covered := []string{
+		// Foreign keys to messages.
+		"bodies.message_id", "imported.message_id", "import_verdicts.message_id", "incoming_replacements.replacement_id",
+		"incoming_replacements.source_id", "message_bodies.message_id", "outbox.sent_id", "shared_reads.message_id",
+		// No foreign key: changes is partitioned, a receipt outlives its
+		// message (reduced to the delivery key), the junk rows key the intent.
+		"changes.message_id", "message_junk_fences.message_id", "message_junk_links.message_id", "receipts.message_id",
+		"messages.id",
+	}
+	rows, err := e.Super.Query(ctx, `SELECT k.relname || '.' || a.attname FROM pg_catalog.pg_constraint AS c
+ JOIN pg_catalog.pg_class AS k ON k.oid = c.conrelid
+ CROSS JOIN LATERAL unnest(c.conkey, c.confkey) AS f(con, ref)
+ JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.conrelid AND a.attnum = f.con
+ JOIN pg_catalog.pg_attribute AS r ON r.attrelid = c.confrelid AND r.attnum = f.ref
+ WHERE c.contype = 'f' AND c.conparentid = 0 AND c.confrelid = 'kypost_mail.messages'::regclass AND r.attname = 'id'
+ UNION
+ SELECT c.table_name || '.' || c.column_name FROM information_schema.columns AS c
+ JOIN pg_catalog.pg_class AS k ON k.relname = c.table_name AND k.relnamespace = 'kypost_mail'::regnamespace AND NOT k.relispartition
+ WHERE c.table_schema = 'kypost_mail' AND c.column_name IN ('message_id', 'source_id', 'replacement_id', 'sent_id')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(found) < 8 {
+		t.Fatalf("message references = %v, %v", found, err)
+	}
+	for _, ref := range found {
+		if !slices.Contains(covered, ref) {
+			t.Errorf("%s names a message but retirement and this test do not cover it", ref)
+		}
+	}
+	for _, ref := range covered {
+		table, column, _ := strings.Cut(ref, ".")
+		n := e.Int(t, `SELECT count(*) FROM kypost_mail.`+table+` WHERE org_id = $1 AND mailbox_id = 'mbxA' AND `+column+` = $2`, org, old)
+		if table == "changes" {
+			if n == 0 {
+				t.Error("the retired message's change events are gone")
+			}
+			if n := e.Int(t, `SELECT count(*) FROM kypost_mail.changes WHERE org_id = $1 AND mailbox_id = 'mbxA' AND message_id = $2 AND folder <> ''`,
+				org, old); n != 0 {
+				t.Errorf("%d change events of the retired message keep a folder name", n)
+			}
+		} else if n != 0 {
+			t.Errorf("%s still names the retired message in %d rows", ref, n)
+		}
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.incoming_replacements WHERE org_id = $1 AND mailbox_id = 'mbxA'`, org); n != 0 {
+		t.Error("incoming_replacements keeps the retired source")
+	}
+	// The receipt is the bare delivery key; a kept message's receipt is whole.
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.receipts WHERE org_id = $1 AND mailbox_id = 'mbxA' AND gateway = 'gw' AND delivery = 'd1'
+ AND envelope = '' AND digest = '' AND message_id = 0`, org); n != 1 {
+		t.Fatal("the retired message's receipt is not reduced to its delivery key")
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.receipts WHERE org_id = $1 AND mailbox_id = 'mbxA' AND message_id = $2
+ AND envelope <> '' AND digest <> ''`, org, recent); n != 1 {
+		t.Fatal("a kept message's receipt lost its envelope or digest")
+	}
+	if got := strings.Join(jobsOf(t, e, "mbxA"), ","); got != "j2,j3,j4,j5" {
+		t.Errorf("jobs left = %s, want j2,j3,j4,j5", got)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.outbox_deliveries WHERE mailbox_id = 'mbxA' AND job = 'j1'`); n != 0 {
+		t.Error("the retired job's deliveries remain")
+	}
+	if n := e.Int(t, `SELECT (SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = 'mbxB')
+ + (SELECT count(*) FROM kypost_mail.outbox WHERE mailbox_id = 'mbxB') + (SELECT count(*) FROM kypost_mail.outbox_deliveries WHERE mailbox_id = 'mbxB')`); n != beforeB {
+		t.Errorf("retiring mbxA changed mbxB: %d rows, was %d", n, beforeB)
+	}
+	usageMatches(t, e, "mbxA")
+	usageMatches(t, e, "mbxB")
+
+	// A late gateway retry of the retired delivery is answered as delivered
+	// (ID 0) and not stored again, whatever its bytes.
+	for _, body := range []string{"body d1", "other bytes"} {
+		got, err := a.Import(ctx, receipt("d1"), strings.NewReader(string(msg("subject d1", body))))
+		if err != nil || got != 0 {
+			t.Fatalf("replay of a retired delivery = %d, %v; want 0, nil", got, err)
+		}
+	}
+	if ok, err := a.HasReceipt(ctx, "gw", "d1"); err != nil || !ok {
+		t.Fatalf("HasReceipt of a retired delivery = %v, %v", ok, err)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = 'mbxA'`, org); n != 3 {
+		t.Fatalf("the replay stored a message: %d rows", n)
+	}
+
+	// The store's entry point retires mbxB through its own capability.
+	if m, j, err := b.RetireExpunged(ctx); err != nil || m != 1 || j != 1 {
+		t.Fatalf("RetireExpunged(mbxB) = %d, %d, %v", m, j, err)
+	}
+	usageMatches(t, e, "mbxB")
+}
+
+func jobsOf(t *testing.T, e *sharedv2test.Env, mbx string) []string {
+	t.Helper()
+	rows, err := e.Super.Query(context.Background(), `SELECT id FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 ORDER BY id`, org, mbx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// The runtime role reaches only its capability's mailbox through the
+// function, and still cannot delete these rows itself.
+func TestRetireExpungedNeedsMailboxCapability(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	sharedStore(t, "mbxA")
+	conn, err := pgx.Connect(ctx, e.RoleURL("kypost"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, `SELECT * FROM kypost_mail.sys_retire_mailbox_rows(10)`); err == nil || !strings.Contains(err.Error(), "42501") {
+		t.Fatalf("retire without a capability: %v", err)
+	}
+	err = dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: "mbxA"}, dbbackend.TxOptions{},
+		func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `SELECT * FROM kypost_mail.sys_retire_mailbox_rows(10)`)
+			return err
+		})
+	if err == nil || !strings.Contains(err.Error(), "42501") {
+		t.Fatalf("retire under a user-state capability: %v", err)
+	}
+	for _, table := range []string{"messages", "outbox", "outbox_deliveries"} {
+		err := dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: org, EntityID: "mbxA"}, dbbackend.TxOptions{},
+			func(ctx context.Context, tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `DELETE FROM kypost_mail.`+table+` WHERE org_id = $1 AND mailbox_id = 'mbxA'`, org)
+				return err
+			})
+		if err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("runtime DELETE on %s: %v", table, err)
+		}
+	}
+}

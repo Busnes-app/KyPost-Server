@@ -6,6 +6,8 @@
 # package's unexported state. A _test.go file is visible only to its own
 # package, and a helper package would need that state exported, so the hook has
 # to live in a production file. Keep it that way only while that is true.
+# The one other kind is the shared_v2 store section below, which the storage
+# cutover makes reachable.
 
 # Lowers Argon2id cost for test suites; panics outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/users.SetHashParamsForTest
@@ -38,12 +40,14 @@ github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetDirectTransportF
 github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetRelayTransportForTest
 
 # The Postgres test hooks every store package's tests share: they point the
-# process at a database (SetURLForTest, ReloadForTest, FreshDatabaseForTest),
+# process at a database (SetURLForTest, ReloadForTest, FreshDatabaseForTest,
+# BubblePoolForTest for synctest bubbles),
 # read the catalog, drop one database, and skip by backend. They reach
 # dbbackend's unexported selection; the mutating ones panic outside a test binary.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SetURLForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ReloadForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FreshDatabaseForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BubblePoolForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CatalogUnderForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.RemoveFileForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.OnPostgresTest
@@ -67,3 +71,32 @@ github.com/Busnes-app/kypost-server/backend/internal/tenancy.SetGrant
 # Full-window receipt verifier compatibility tests. Reporting checks freshness after fences.
 github.com/Busnes-app/kypost-server/backend/internal/receipt.Verify
 github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
+
+# The shared_v2 mailbox and user-state stores (spec §7.1 PRs 2 and 3): no
+# runtime path opens the shared layout until the cutover PR wires it
+# (dbbackend refuses shared_v2 until then). The cutover deletes this section.
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.Rescope
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SystemTx
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FailingDB
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Connect
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Driver
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingDriver.Open
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.mailboxScope
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.OpenShared
+github.com/Busnes-app/kypost-server/backend/internal/state.OpenShared
+github.com/Busnes-app/kypost-server/backend/internal/state.ExpireSharedDecisions
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.ConvergeLimitsShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.ReadUsageShared
+# PR 3b: the shared_v2 bootstrap (session and login resolvers, the auth
+# snapshot and native admission), same section and lifetime as above.
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BootstrapConn
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ResolvedScope
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SessionProof
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LoginProof
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.resolverProof
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.proofInput
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.bindSQL
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsLockWait
+github.com/Busnes-app/kypost-server/backend/internal/api.Server.readAuthSnapshotShared
+github.com/Busnes-app/kypost-server/backend/internal/sso.LifecycleStore.admitOpenMailboxShared

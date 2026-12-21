@@ -104,21 +104,73 @@ const resetSQL = `SELECT pg_advisory_unlock_all(); RESET ALL; UNLISTEN *; CLOSE 
 // set_config, cursor, temp table, or error. Any doubt falls back to resetSQL.
 const lightResetSQL = `SELECT set_config('search_path', '""', false), set_config('default_transaction_read_only', 'off', false)`
 
-// poolCleanReads maps each pool created by NewPool to its *sync.Map of *pgx.Conn -> *atomic.Bool.
-var poolCleanReads sync.Map // *pgxpool.Pool -> *sync.Map
+// connState tracks per-connection release-reset mode and distinct store schemas
+// touched by a pooled *pgx.Conn so AfterRelease can retire connections before
+// PostgreSQL's per-backend RelCache/CatCache grows unboundedly across per-user
+// schemas (kypost_f_*).
+type connState struct {
+	cleanMode  atomic.Int32
+	maxSchemas int
+	mu         sync.Mutex
+	schemas    map[string]struct{}
+}
 
-// Test-observable reset counters (pgdialect tests only).
-var lightResetCount, fullResetCount atomic.Int64
+func (s *connState) noteSchema(schema string) {
+	if s.maxSchemas <= 0 || schema == "" || schema == "public" {
+		return
+	}
+	s.mu.Lock()
+	if s.schemas == nil {
+		s.schemas = make(map[string]struct{})
+	}
+	s.schemas[schema] = struct{}{}
+	s.mu.Unlock()
+}
 
-// PoolOptions controls a shared pgxpool's connection sizing and idle reclamation.
+func (s *connState) shouldRetire() bool {
+	if s.maxSchemas <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	n := len(s.schemas)
+	s.mu.Unlock()
+	return n >= s.maxSchemas
+}
+
+// connStates maps each live pooled *pgx.Conn to its *connState (added in
+// AfterConnect, removed in BeforeClose).
+var connStates sync.Map // *pgx.Conn -> *connState
+
+// NoteConnSchema records that a pooled *pgx.Conn queried a store schema so the
+// pool's MaxSchemasPerConn retirement budget counts direct raw-conn queries
+// (WithCleanReadOnlyPGX) alongside scoped database/sql borrows.
+func NoteConnSchema(c *pgx.Conn, schema string) {
+	if c == nil || schema == "" || schema == "public" {
+		return
+	}
+	if v, ok := connStates.Load(c); ok {
+		v.(*connState).noteSchema(schema)
+	}
+}
+
+// Test-observable reset and retirement counters (pgdialect tests only).
+var lightResetCount, fullResetCount, schemaRetireCount atomic.Int64
+
+// PoolOptions controls a shared pgxpool's connection sizing, lifetime, and
+// per-connection schema retirement bounds.
 type PoolOptions struct {
-	MaxConns        int
-	MinConns        int           // connections opened at start and kept warm while idle
-	MaxConnIdleTime time.Duration // when > 0, closes idle burst connections above MinConns
+	MaxConns              int
+	MinConns              int           // connections opened at start and kept warm while idle
+	MaxConnIdleTime       time.Duration // when > 0, closes idle burst connections above MinConns
+	MaxConnLifetime       time.Duration // when > 0, retires pooled connections after this age
+	MaxConnLifetimeJitter time.Duration // optional random jitter added to MaxConnLifetime
+	MaxSchemasPerConn     int           // when > 0, retires a connection after touching this many distinct schemas
 }
 
 // NewPool opens a process's shared pgxpool with bounded warm floor (MinConns),
-// burst ceiling (MaxConns), and optional idle burst reclamation (MaxConnIdleTime).
+// burst ceiling (MaxConns), optional idle burst reclamation (MaxConnIdleTime),
+// optional connection lifetime recycling (MaxConnLifetime + jitter), and
+// optional per-connection schema retirement (MaxSchemasPerConn).
 // Connections start Unscoped and every release resets them (resetSQL / lightResetSQL).
 func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	cfg, err := Config(rawURL)
@@ -149,28 +201,53 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 			pc.HealthCheckPeriod = max(50*time.Millisecond, opts.MaxConnIdleTime/2)
 		}
 	}
+	if opts.MaxConnLifetime > 0 {
+		pc.MaxConnLifetime = opts.MaxConnLifetime
+		if opts.MaxConnLifetimeJitter > 0 {
+			pc.MaxConnLifetimeJitter = opts.MaxConnLifetimeJitter
+		}
+		if opts.MaxConnLifetime < pc.HealthCheckPeriod {
+			pc.HealthCheckPeriod = max(50*time.Millisecond, opts.MaxConnLifetime/2)
+		}
+	}
 	if testing.Testing() {
-		// A synctest bubble's clock runs years ahead: no lifetime or default idle
-		// expiry, so a borrow in a bubble never closes a connection the process
-		// opened (puddle's WaitGroup).
-		pc.MaxConnLifetime = 0
+		// A synctest bubble's clock runs years ahead: disable default lifetime and
+		// idle expiry unless a test explicitly requests one, so a borrow in a bubble
+		// never closes a connection the process opened (puddle's WaitGroup).
+		if opts.MaxConnLifetime == 0 {
+			pc.MaxConnLifetime = 0
+		}
 		if opts.MaxConnIdleTime == 0 {
 			pc.MaxConnIdleTime = 0
 		}
 	}
-	cleanReads := &sync.Map{}
+	maxSchemas := max(0, opts.MaxSchemasPerConn)
 	pc.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
-		cleanReads.Store(c, &atomic.Int32{})
+		connStates.Store(c, &connState{maxSchemas: maxSchemas})
 		return nil
 	}
 	pc.BeforeClose = func(c *pgx.Conn) {
-		cleanReads.Delete(c)
+		connStates.Delete(c)
 	}
 	pc.AfterRelease = func(c *pgx.Conn) bool {
 		var mode int32
-		if v, ok := cleanReads.Load(c); ok {
-			mode = v.(*atomic.Int32).Swap(0)
+		var retire bool
+		if v, ok := connStates.Load(c); ok {
+			st := v.(*connState)
+			mode = st.cleanMode.Swap(0)
+			retire = st.shouldRetire()
+		}
+		if retire {
+			schemaRetireCount.Add(1)
+			if mode == 0 {
+				// Release any session advisory locks or session state before closing
+				// rather than relying solely on TCP teardown.
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = c.Exec(ctx, resetSQL)
+				cancel()
+			}
+			return false
 		}
 		if mode == 2 {
 			// Unscoped clean read-only tx (SET LOCAL + xact advisory lock + ROLLBACK):
@@ -194,7 +271,6 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	poolCleanReads.Store(p, cleanReads)
 	if minConns == 0 {
 		return p, nil
 	}
@@ -244,11 +320,7 @@ func NewRowWriterConnector(pool *pgxpool.Pool, schema string) driver.Connector {
 
 func newConnector(pool *pgxpool.Pool, readOnly, rowWrites bool, schema string) driver.Connector {
 	writer, _ := LockKeys(SearchPath(schema))
-	var cr *sync.Map
-	if v, ok := poolCleanReads.Load(pool); ok {
-		cr = v.(*sync.Map)
-	}
-	return &connector{base: stdlib.GetPoolConnector(pool), txSlots: txSlotsFor(pool), cleanReads: cr, readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
+	return &connector{base: stdlib.GetPoolConnector(pool), txSlots: txSlotsFor(pool), readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
 }
 
 // Transactions may hold at most half of a pool, and fence sessions (state) a quarter, so a
@@ -292,10 +364,8 @@ func WithCleanReadOnlyPGX(ctx context.Context, pool *pgxpool.Pool, fn func(conte
 	defer pc.Release()
 	clean, err := fn(ctx, pc.Conn())
 	if clean && err == nil {
-		if cr, ok := poolCleanReads.Load(pool); ok {
-			if v, ok := cr.(*sync.Map).Load(pc.Conn()); ok {
-				v.(*atomic.Int32).Store(2)
-			}
+		if v, ok := connStates.Load(pc.Conn()); ok {
+			v.(*connState).cleanMode.Store(2)
 		}
 	}
 	return err
@@ -323,13 +393,12 @@ func LockKeys(schema string) (writer, migration int64) {
 }
 
 type connector struct {
-	base       driver.Connector
-	txSlots    *Slots
-	cleanReads *sync.Map
-	readOnly   bool
-	lockKey    int64
-	rowWrites  bool
-	schema     string
+	base      driver.Connector
+	txSlots   *Slots
+	readOnly  bool
+	lockKey   int64
+	rowWrites bool
+	schema    string
 }
 
 // Connect borrows nothing: the conn borrows a server connection at its first use (borrow) and
@@ -436,6 +505,9 @@ func scope(ctx context.Context, c *pgx.Conn, schema string, readOnly, atomic boo
 		}
 		return ErrScope
 	}
+	if schema != "" {
+		NoteConnSchema(c, schema)
+	}
 	return nil
 }
 
@@ -464,11 +536,11 @@ type conn struct {
 }
 
 func (c *conn) markCleanRead() {
-	if c.c.cleanReads == nil || c.inner == nil {
+	if c.inner == nil {
 		return
 	}
-	if v, ok := c.c.cleanReads.Load(c.inner.Conn()); ok {
-		v.(*atomic.Int32).Store(1)
+	if v, ok := connStates.Load(c.inner.Conn()); ok {
+		v.(*connState).cleanMode.Store(1)
 	}
 }
 

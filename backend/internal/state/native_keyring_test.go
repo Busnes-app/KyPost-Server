@@ -5,88 +5,153 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
-func TestNativePrefixHierarchy(t *testing.T) {
-	leaf, mid, agg := NativePrefixHierarchy("203.0.113.42")
-	if leaf != "v4:203.0.113.42/32" || mid != "v4:203.0.113.0/24" || agg != "v4:203.0.113.0/24" {
-		t.Fatalf("ipv4 hierarchy = (%q, %q, %q)", leaf, mid, agg)
-	}
-	leaf, mid, agg = NativePrefixHierarchy("::ffff:203.0.113.42")
-	if leaf != "v4:203.0.113.42/32" || mid != "v4:203.0.113.0/24" || agg != "v4:203.0.113.0/24" {
-		t.Fatalf("v4-mapped ipv6 hierarchy = (%q, %q, %q)", leaf, mid, agg)
-	}
-	leaf, mid, agg = NativePrefixHierarchy("2001:db8:abcd:1234::9")
-	if leaf != "v6:2001:db8:abcd:1234::/64" || mid != "v6:2001:db8:abcd:1200::/56" || agg != "v6:2001:db8:abcd::/48" {
-		t.Fatalf("ipv6 hierarchy = (%q, %q, %q)", leaf, mid, agg)
-	}
-	leaf, mid, agg = NativePrefixHierarchy("not-an-ip")
-	if leaf != "unknown:/0" || mid != "unknown:/0" || agg != "unknown:/0" {
-		t.Fatalf("invalid ip hierarchy = (%q, %q, %q)", leaf, mid, agg)
+// insertLegacyNativeFlow writes a row the way a replica older than the sealed start did (with
+// the prefix columns empty, as the schema now requires).
+func insertLegacyNativeFlow(t *testing.T, st *Store, f NativeFlow) {
+	t.Helper()
+	if _, err := st.db.Exec(`INSERT INTO sso_native_flows(state, nonce, code_challenge, keyring_pk_hash, redirect_uri, prefix_leaf, prefix_mid, prefix_agg, created_at, expires_at)
+		VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?)`, f.State, f.Nonce, f.CodeChallenge, f.KeyringPKHash, f.RedirectURI, f.CreatedAt, f.ExpiresAt); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestNativeFlowCreateConsumeAndFairEviction(t *testing.T) {
+// A legacy flow is consumed exactly once, and an expired one not at all.
+func TestNativeFlowConsumeLegacy(t *testing.T) {
 	st, err := New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
-
-	t.Cleanup(func() { NativeFlowMaxRowsForTest.Store(0) })
-	NativeFlowMaxRowsForTest.Store(25)
-
+	defer func() { _ = st.Close() }()
 	ctx := context.Background()
 	base := time.Unix(1_700_000_000, 0).UTC()
+	for _, id := range []string{"live", "old"} {
+		insertLegacyNativeFlow(t, st, NativeFlow{State: id, Nonce: "n-" + id, CodeChallenge: "c", KeyringPKHash: "h-" + id,
+			RedirectURI: "https://mail.example.test/auth/android/callback", CreatedAt: base.Unix(), ExpiresAt: base.Add(NativeFlowTTL).Unix()})
+	}
+	got, err := st.ConsumeNativeFlow(ctx, "live", base)
+	if err != nil || got.State != "live" || got.Nonce != "n-live" || got.KeyringPKHash != "h-live" {
+		t.Fatalf("consume: %+v %v", got, err)
+	}
+	if _, err := st.ConsumeNativeFlow(ctx, "live", base); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("replay: %v, want ErrNoRows", err)
+	}
+	if _, err := st.ConsumeNativeFlow(ctx, "old", base.Add(NativeFlowTTL)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expired: %v, want ErrNoRows", err)
+	}
+}
 
-	mkFlow := func(id, ip string, createdAt time.Time) NativeFlow {
-		l, m, a := NativePrefixHierarchy(ip)
-		return NativeFlow{
-			State:         id,
-			Nonce:         "n-" + id,
-			CodeChallenge: "c-" + id,
-			KeyringPKHash: "h-" + id,
-			RedirectURI:   "https://mail.example.test/auth/android/callback",
-			PrefixLeaf:    l,
-			PrefixMid:     m,
-			PrefixAgg:     a,
-			CreatedAt:     createdAt.Unix(),
-			ExpiresAt:     createdAt.Add(NativeFlowTTL).Unix(),
+// A row an older version wrote with its prefixes is blanked at upgrade, and once upgraded the
+// table refuses any write that would put a prefix back (an older replica still running in a
+// rolling deploy): its insert fails, as does an update, and nothing about the address persists.
+func TestNativeFlowsRefuseLegacyPrefixes(t *testing.T) {
+	dir := t.TempDir()
+	const legacy = `INSERT INTO sso_native_flows(state,nonce,code_challenge,keyring_pk_hash,redirect_uri,prefix_leaf,prefix_mid,prefix_agg,created_at,expires_at)
+		VALUES('legacy','n','c','h','r','v4:198.51.100.7/32','v4:198.51.100.0/24','v4:198.51.100.0/24',1,9999999999)`
+	if dbbackend.Postgres() {
+		old := pgSchema
+		for _, line := range []string{
+			"ALTER TABLE sso_native_flows DROP CONSTRAINT IF EXISTS sso_native_flows_no_prefix;\n",
+			"ALTER TABLE sso_native_flows ADD CONSTRAINT sso_native_flows_no_prefix CHECK (prefix_leaf = '' AND prefix_mid = '' AND prefix_agg = '') NOT VALID;\n",
+			"UPDATE sso_native_flows SET prefix_leaf = '', prefix_mid = '', prefix_agg = '' WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> '';\n",
+		} {
+			if !strings.Contains(old, line) {
+				t.Fatalf("pgSchema no longer holds %q", line)
+			}
+			old = strings.Replace(old, line, "", 1)
+		}
+		db, err := dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{Kind: Kind, DDL: old, Create: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(legacy); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		st, err := New(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.Exec(`DROP TRIGGER sso_native_flows_no_prefix_insert; DROP TRIGGER sso_native_flows_no_prefix_update`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.Exec(legacy); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
 		}
 	}
-
-	// Fill 21 old rows from one IPv6 /48 across distinct /64s (above /48 fair share of 20).
-	for i := range 21 {
-		ip := fmt.Sprintf("2001:db8:1111:%x::1", i)
-		if err := st.CreateNativeFlow(ctx, mkFlow(fmt.Sprintf("flood-%02d", i), ip, base.Add(-2*time.Minute)), base); err != nil {
-			t.Fatalf("seed flood %d: %v", i, err)
+	st, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	prefixed := func() int {
+		t.Helper()
+		var n int
+		if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows WHERE prefix_leaf <> '' OR prefix_mid <> '' OR prefix_agg <> ''`).Scan(&n); err != nil {
+			t.Fatal(err)
 		}
+		return n
 	}
-	// Fill 4 young rows (<60 s old) from distinct unrelated IPv4 addresses to hit cap=25.
-	for i := range 4 {
-		ip := fmt.Sprintf("198.51.100.%d", i+1)
-		if err := st.CreateNativeFlow(ctx, mkFlow(fmt.Sprintf("legit-%02d", i), ip, base.Add(-10*time.Second)), base); err != nil {
-			t.Fatalf("seed legit %d: %v", i, err)
-		}
+	if n := prefixed(); n != 0 {
+		t.Fatalf("upgrade left %d legacy prefixes", n)
 	}
+	if _, err := st.db.Exec(strings.Replace(legacy, "'legacy'", "'old-writer'", 1)); err == nil {
+		t.Fatal("an old-style insert with prefixes was accepted")
+	}
+	if _, err := st.db.Exec(`UPDATE sso_native_flows SET prefix_leaf = 'v4:198.51.100.7/32' WHERE state = 'legacy'`); err == nil {
+		t.Fatal("an update writing a prefix was accepted")
+	}
+	var rows int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM sso_native_flows`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rows = %d (%v), want only the blanked legacy row", rows, err)
+	}
+	if n := prefixed(); n != 0 {
+		t.Fatalf("%d rows hold a prefix after old-style writes", n)
+	}
+}
 
-	// An unrelated IPv4 caller arrives at cap: must succeed by evicting the oldest over-share
-	// row (flood-00), leaving all young legit rows intact.
-	if err := st.CreateNativeFlow(ctx, mkFlow("victim-check", "203.0.113.9", base), base); err != nil {
-		t.Fatalf("unrelated caller at cap failed: %v", err)
+// Expired legacy flows are deleted by the sweep.
+func TestPruneExpiredNativeFlows(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := st.ConsumeNativeFlow(ctx, "flood-00", base); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("expected flood-00 evicted, got err=%v", err)
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+	base := time.Unix(1_700_000_000, 0).UTC()
+	for i, at := range []time.Time{base, base.Add(time.Minute)} {
+		insertLegacyNativeFlow(t, st, NativeFlow{State: fmt.Sprintf("s-%d", i), Nonce: "n", CodeChallenge: "c", KeyringPKHash: "h", RedirectURI: "r", CreatedAt: at.Unix(), ExpiresAt: at.Add(NativeFlowTTL).Unix()})
 	}
-	got, err := st.ConsumeNativeFlow(ctx, "legit-00", base)
-	if err != nil || got.State != "legit-00" {
-		t.Fatalf("legit-00 should survive eviction: got=%+v err=%v", got, err)
+	if err := st.PruneExpiredNativeFlows(ctx, base.Add(NativeFlowTTL)); err != nil {
+		t.Fatal(err)
 	}
-	// Atomic single-use consume: replay must return sql.ErrNoRows.
-	if _, err := st.ConsumeNativeFlow(ctx, "legit-00", base); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("expected replay ErrNoRows, got %v", err)
+	var left []string
+	rows, err := st.db.Query(`SELECT state FROM sso_native_flows`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, s)
+	}
+	if err := rows.Close(); err != nil || len(left) != 1 || left[0] != "s-1" {
+		t.Fatalf("after the sweep: %v (%v), want only the unexpired s-1", left, err)
 	}
 }
 

@@ -59,7 +59,7 @@ import (
 
 // Server holds the HTTP surface and its process-wide state.
 //
-// LOCK ORDER: encPolicyMu before cfgMu before sessMu before pairingMu before userMu before ollamaMu before serverMu before
+// LOCK ORDER: encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
 // pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu. Never the reverse.
 // The sso-lifecycle file lock (sso.LifecycleStore) ranks before all of them and
 // is not modelled by lockRank or TestLockOrderIsRespected: hold no Server mutex
@@ -139,6 +139,22 @@ type Server struct {
 	// Test seams in handleNativeOIDCExchange, nil in production.
 	nativeExchangeBeforeDevicePersist func()
 	nativeExchangeBeforeSetupSession  func()
+	// afterMFAResetCleanup runs in applyVerifiedSync immediately after
+	// revokeUserCredentials finishes on a user.mfa_reset event, before the
+	// directory authority commits the new revision.
+	afterMFAResetCleanup func()
+	// beforeSyncProvisionInline runs in handleSyncWebhook after the directory
+	// write commits and sync slots / org fence are released, before post-commit
+	// inline provisioning runs (nil in production).
+	beforeSyncProvisionInline func(eventID string)
+	// syncWebhookSlots bounds concurrent in-flight directory sync webhooks per
+	// replica so a large burst cannot hold all PostgreSQL pool connections on
+	// fence sessions and starve inner queries past the sender's timeout.
+	// syncRoutineSlots caps non-security events (creates / active updates) to
+	// cap(syncWebhookSlots)-1 so at least one slot stays reserved for security
+	// events (disable, delete, mfa_reset, erased, role removals).
+	syncWebhookSlots chan struct{}
+	syncRoutineSlots chan struct{}
 	// disableAuthBatchPG forces currentUserDetail onto the unbatched path in
 	// parity and regression tests.
 	disableAuthBatchPG bool
@@ -389,6 +405,7 @@ type Server struct {
 	// provisionKick wakes the provisioning worker; inlineProvision and inlineProvisionRate bound provisioning done inside a directory event.
 	provisionKick       chan struct{}
 	inlineProvision     chan struct{}
+	inlineProvisionPG   chan struct{}
 	inlineProvisionRate *keyedLimiter
 
 	// maskedIdle is when each account was last seen without masked addresses.
@@ -549,6 +566,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		ssoStates:                issuedSSOStates{perClient: 2 * ssoStartRate},
 		provisionKick:            make(chan struct{}, 1),
 		inlineProvision:          make(chan struct{}, inlineProvisionSlots),
+		inlineProvisionPG:        make(chan struct{}, max(1, syncWebhookConcurrency()/2)),
 		inlineProvisionRate:      newKeyedLimiter(inlineProvisionBurst, 1),
 		cfg:                      cfg,
 		onConfigUpdated:          onConfigUpdated,
@@ -593,6 +611,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		passwordChangeLockout:    newFailureLockout(passwordChangeMaxFailures, passwordChangeLockoutFor),
 		imapLoginLockout:         newFailureLockout(imapLoginMaxFailures, imapLoginLockoutFor),
 		imapListSlots:            make(chan struct{}, maxIMAPListings),
+		syncWebhookSlots:         make(chan struct{}, syncWebhookConcurrency()),
+		syncRoutineSlots:         make(chan struct{}, max(1, syncWebhookConcurrency()-1)),
 		deviceLockout:            newFailureLockout(deviceMaxFailures, deviceLockoutFor),
 		deviceSecretCache:        newDeviceSecretCache(),
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),
@@ -606,7 +626,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		tlsPinLimiter:            newKeyedLimiter(tlsPinRateBurst, tlsPinRefillPerSec),
 		relayIdentity:            relayIdentity,
 		loginParamsLimiter:       newKeyedLimiter(loginParamsBurst, loginParamsRefillPerSec),
-		nativeStartLimiter:       newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
+		nativeStartLimiter:       newKeyedLimiter(nativeStartRateBurst, nativeStartRefillPerSec),
 		nativeExchangeLimiter:    newKeyedLimiter(nativeOIDCRateBurst, nativeOIDCRateRefillPerSec),
 		keyringBindingLimiter:    newKeyedLimiter(keyringBindingRateBurst, keyringBindingRefillPerSec),
 		deviceRescan:             newKeyedLimiter(1, 1/deviceRescanInterval.Seconds()),

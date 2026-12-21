@@ -138,6 +138,113 @@ func TestSSOStartRateDefaultKeepsTheRecord(t *testing.T) {
 	}
 }
 
+// KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN is Shared (canonical default 64) so a replica
+// cannot silently disable schema retirement (0) or run a mismatched cap; changing it
+// requires accept-replica-config. KYPOST_DATABASE_MAX_CONN_LIFETIME stays PerHost
+// (process-local pool tuning with a mandatory 10s..24h floor).
+func TestMaxSchemasPerConnIsSharedAndNormalized(t *testing.T) {
+	key := fingerprintKey(t)
+	const sharedVar = "KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN"
+	const perHostVar = "KYPOST_DATABASE_MAX_CONN_LIFETIME"
+
+	if _, ok := Shared[sharedVar]; !ok {
+		t.Fatalf("%s must be classified in Shared", sharedVar)
+	}
+	if slices.Contains(PerHost, sharedVar) {
+		t.Fatalf("%s must not be in PerHost", sharedVar)
+	}
+	if !slices.Contains(PerHost, perHostVar) {
+		t.Fatalf("%s must remain in PerHost", perHostVar)
+	}
+
+	baseline, err := Fingerprint(key, env(nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"64", " 64 "} {
+		got, err := Fingerprint(key, env(map[string]string{sharedVar: v}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if names := Diff(baseline, got); len(names) != 0 {
+			t.Fatalf("%s=%q differed from unset default: %v", sharedVar, v, names)
+		}
+	}
+	for _, mismatchVal := range []string{"0", "128"} {
+		got, err := Fingerprint(key, env(map[string]string{sharedVar: mismatchVal}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if names := Diff(baseline, got); !slices.Equal(names, []string{sharedVar}) {
+			t.Fatalf("%s=%q vs default: got diff %v, want [%s]", sharedVar, mismatchVal, names, sharedVar)
+		}
+	}
+	diffLife, err := Fingerprint(key, env(map[string]string{perHostVar: "2m"}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := Diff(baseline, diffLife); len(names) != 0 {
+		t.Fatalf("per-host %s changed fingerprint: %v", perHostVar, names)
+	}
+
+	// Upgrade compatibility: an older release wrote a stored fingerprint without
+	// KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN. Diff ignores missing keys and CheckConfig
+	// merges the default (64) into the stored record without requiring accept-replica-config;
+	// afterward a replica setting 0 (disabled) is refused naming only that field.
+	preUpgrade := maps.Clone(baseline)
+	delete(preUpgrade, sharedVar)
+	if names := Diff(preUpgrade, baseline); len(names) != 0 {
+		t.Fatalf("pre-upgrade record without %s differed from default: %v", sharedVar, names)
+	}
+
+	// End-to-end CheckConfig upgrade merge + refusal of mismatched cap (0).
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := globalStore(t, dir)
+	t.Setenv(sharedVar, "")
+	liveBase, err := Fingerprint(key, os.Getenv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedPreUpgrade := maps.Clone(liveBase)
+	delete(storedPreUpgrade, sharedVar)
+	rawPre, err := json.Marshal(storedPreUpgrade)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(FingerprintSetting, string(rawPre)); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckConfig(ctx, st, key, nil); err != nil {
+		t.Fatalf("CheckConfig failed on pre-upgrade record without %s: %v", sharedVar, err)
+	}
+	mergedRaw, err := st.Setting(FingerprintSetting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var merged map[string]string
+	if err := json.Unmarshal([]byte(mergedRaw), &merged); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := merged[sharedVar]; !ok {
+		t.Fatalf("CheckConfig did not merge %s into pre-upgrade record", sharedVar)
+	}
+	t.Setenv(sharedVar, "0")
+	err = CheckConfig(ctx, st, key, nil)
+	if !errors.Is(err, ErrConfigMismatch) || !strings.Contains(err.Error(), sharedVar) {
+		t.Fatalf("CheckConfig with %s=0 after merge: got %v, want ErrConfigMismatch naming %s", sharedVar, err, sharedVar)
+	}
+	if got := Diff(merged, func() map[string]string {
+		fp, err := Fingerprint(key, os.Getenv, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fp
+	}()); !slices.Equal(got, []string{sharedVar}) {
+		t.Fatalf("Diff after merge with %s=0: got %v, want [%s]", sharedVar, got, sharedVar)
+	}
+}
+
 func TestEverySharedFieldIsCompared(t *testing.T) {
 	key := fingerprintKey(t)
 	base := map[string]string{}

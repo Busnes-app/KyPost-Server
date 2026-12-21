@@ -419,6 +419,8 @@ func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot,
 		// authorization validation completes below.
 		txAborted := false
 		if accountFound && prepCheck.StateTables == 10 && prepCheck.MailTables == 9 {
+			dbbackend.NoteConnSchema(c, stateSchema)
+			dbbackend.NoteConnSchema(c, mailSchema)
 			mrr := c.PgConn().Exec(ctx, contentSQL)
 			res, rerr := mrr.ReadAll()
 			if rerr != nil {

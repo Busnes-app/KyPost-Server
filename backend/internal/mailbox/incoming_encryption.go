@@ -59,6 +59,9 @@ func (c *Client) PrepareIncoming(ctx context.Context, uid int, _ bool) (imapadap
 	if uid <= 0 {
 		return imapadapter.IncomingSource{}, errors.New("invalid incoming UID")
 	}
+	if c.store.shared != nil {
+		return c.prepareIncomingShared(ctx, uid)
+	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return imapadapter.IncomingSource{}, err
@@ -85,12 +88,22 @@ func (c *Client) PrepareIncoming(ctx context.Context, uid int, _ bool) (imapadap
 	if raw, err = c.store.body(ctx, tx, int64(uid), raw, limit); err != nil {
 		return imapadapter.IncomingSource{}, err
 	}
+	source, err := c.incomingSource(uid, raw, seen, starred, draft, encoded, at)
+	if err != nil {
+		return imapadapter.IncomingSource{}, err
+	}
+	return source, tx.Commit()
+}
+
+// incomingSource is message uid's snapshot: its bytes, labels and flags as
+// IMAP flags, and its stored date.
+func (c *Client) incomingSource(uid int, raw []byte, seen, starred, draft bool, labels, at string) (imapadapter.IncomingSource, error) {
 	date, err := time.Parse(time.RFC3339, at)
 	if err != nil {
 		return imapadapter.IncomingSource{}, errors.New("native source date invalid; original preserved")
 	}
 	flags := []string{}
-	if err = json.Unmarshal([]byte(encoded), &flags); err != nil {
+	if err = json.Unmarshal([]byte(labels), &flags); err != nil {
 		return imapadapter.IncomingSource{}, err
 	}
 	if seen {
@@ -102,8 +115,7 @@ func (c *Client) PrepareIncoming(ctx context.Context, uid int, _ bool) (imapadap
 	if draft {
 		flags = append(flags, `\Draft`)
 	}
-	source := imapadapter.IncomingSource{UID: uid, UIDValidity: 1, AccountHash: c.incomingAccount(), Hash: hashIncoming(raw), Raw: raw, Flags: flags, Date: date}
-	return source, tx.Commit()
+	return imapadapter.IncomingSource{UID: uid, UIDValidity: 1, AccountHash: c.incomingAccount(), Hash: hashIncoming(raw), Raw: raw, Flags: flags, Date: date}, nil
 }
 
 // ReplaceIncoming commits replacement, original tombstone and receipt together.
@@ -124,6 +136,9 @@ func (c *Client) ReplaceIncoming(ctx context.Context, source imapadapter.Incomin
 	parsed, err := imapadapter.ParseRawContent(encrypted)
 	if err != nil || !parsed.Content.PGPEncrypted {
 		return 0, errors.New("incoming replacement is not readable PGP/MIME ciphertext; original preserved")
+	}
+	if c.store.shared != nil {
+		return c.replaceIncomingShared(ctx, source, marker, encrypted, headers)
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -268,6 +283,9 @@ func (c *Client) ApplyIncomingAction(ctx context.Context, source imapadapter.Inc
 		target = "Trash"
 	default:
 		return errors.New("unsupported native incoming action")
+	}
+	if c.store.shared != nil {
+		return c.applyIncomingActionShared(ctx, source, uid, marker, encrypted, action, target, value)
 	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {

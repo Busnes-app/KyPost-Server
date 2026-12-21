@@ -1,0 +1,212 @@
+package sharedv2_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+)
+
+func TestProvisionIsIdempotentAndHardened(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey)) // a second run converges
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_mail.messages`); n != 4 {
+		t.Fatalf("re-provisioning changed data: %d messages, want 4", n)
+	}
+
+	rows, err := e.super.Query(ctx, `SELECT rolname, rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication, rolbypassrls, rolcanlogin
+		FROM pg_catalog.pg_roles WHERE rolname LIKE 'kypost%' ORDER BY 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type attrs struct{ priv, bypass, login bool }
+	got := map[string]attrs{}
+	for rows.Next() {
+		var name string
+		var a attrs
+		if err := rows.Scan(&name, &a.priv, &a.bypass, &a.login); err != nil {
+			t.Fatal(err)
+		}
+		got[name] = a
+	}
+	for name, want := range map[string]attrs{
+		"kypost_owner": {}, "kypost_sysfn": {bypass: true},
+		"kypost": {login: true}, "kypost_receiving": {login: true}, "kypost_purge": {login: true},
+	} {
+		if got[name] != want {
+			t.Errorf("role %s = %+v, want %+v", name, got[name], want)
+		}
+	}
+
+	// Every SECURITY DEFINER function: owned by kypost_sysfn, search_path pinned
+	// to pg_catalog. No function in a provisioned schema is executable by PUBLIC.
+	type fn struct {
+		name, owner, config string
+		definer, public     bool
+	}
+	rows, err = e.super.Query(ctx, `SELECT p.oid::regprocedure::text, pg_get_userbyid(p.proowner), COALESCE(array_to_string(p.proconfig, ','), ''),
+		p.prosecdef, EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS a
+		                     WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')
+		FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
+		WHERE n.nspname LIKE 'kypost\_%' AND n.nspname <> 'kypost_receipt'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	definers := 0
+	for rows.Next() {
+		var f fn
+		if err := rows.Scan(&f.name, &f.owner, &f.config, &f.definer, &f.public); err != nil {
+			t.Fatal(err)
+		}
+		if f.public {
+			t.Errorf("%s is executable by PUBLIC", f.name)
+		}
+		if f.definer {
+			definers++
+			// #11 creates and drops decision partitions, which needs the table owner.
+			owner, config := "kypost_sysfn", "search_path=pg_catalog"
+			if f.name == "kypost_user_state.sys_rotate_decision_partitions()" {
+				owner, config = "kypost_owner", "search_path=pg_catalog,lock_timeout=1s"
+			}
+			if f.owner != owner || f.config != config {
+				t.Errorf("SECURITY DEFINER %s: owner %s, config %q", f.name, f.owner, f.config)
+			}
+		}
+	}
+	if definers != 17 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers
+		t.Errorf("%d SECURITY DEFINER functions, want 17", definers)
+	}
+
+	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
+	if n := count(t, e.super, `SELECT count(*) FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+		WHERE n.nspname IN ('kypost_mail', 'kypost_user_state') AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+		  AND c.relrowsecurity AND c.relforcerowsecurity AND pg_get_userbyid(c.relowner) = 'kypost_owner'
+		  AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = c.oid AND p.polname = 'tenant_iso')`); n != 34 {
+		t.Errorf("%d shared tables are owned, forced and policed, want 34 (21 mail + 13 user state)", n)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM pg_namespace AS n
+		WHERE (n.nspname LIKE 'kypost\_%' OR n.nspname = 'public')
+		  AND (has_schema_privilege('kypost', n.oid, 'CREATE') OR has_schema_privilege('kypost_receiving', n.oid, 'CREATE')
+		       OR has_schema_privilege('kypost_purge', n.oid, 'CREATE'))`); n != 0 {
+		t.Errorf("a workload role can CREATE in %d schemas", n)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM kypost_state.meta WHERE key = 'storage_layout' AND value = 'shared_v2'`); n != 1 {
+		t.Error("storage_layout is not recorded")
+	}
+
+	// The fence: this build's stores refuse the shared_v2 database.
+	dbbackend.SetURLForTest(t, e.url)
+	_, err = dbbackend.Open(filepath.Join(t.TempDir(), "x.db"), dbbackend.Options{Kind: state.Kind, Create: true})
+	if !errors.Is(err, dbbackend.ErrSharedLayout) {
+		t.Fatalf("opening a store on a shared_v2 database: %v, want ErrSharedLayout", err)
+	}
+	// It records the layout, which the replica fingerprint's key
+	// requirement follows (app.replicaSignerFiles).
+	if !dbbackend.SharedLayoutSeen() {
+		t.Error("the fence did not record the shared_v2 layout")
+	}
+
+	// A database still holding per-user legacy schemas is refused.
+	if _, err := e.super.Exec(ctx, `CREATE SCHEMA kypost_f_00`); err != nil {
+		t.Fatal(err)
+	}
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	err = sharedv2.Provision(ctx, e.super, e.scopeKeys(t), purge)
+	if err == nil || !strings.Contains(err.Error(), "kypost_f_") {
+		t.Fatalf("provisioning over legacy schemas: %v", err)
+	}
+}
+
+// A database the PR 1 build provisioned, whose mailboxes_org_active included
+// the usage counters, converges to the key-only index on re-provisioning.
+func TestProvisionConvergesMailboxesOrgActive(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `DROP INDEX kypost_mail.mailboxes_org_active;
+CREATE INDEX mailboxes_org_active ON kypost_mail.mailboxes (org_id) INCLUDE (records, payload_bytes) WHERE status = 'active'`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	var def string
+	if err := e.super.QueryRow(ctx, `SELECT pg_get_indexdef('kypost_mail.mailboxes_org_active'::regclass)`).Scan(&def); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(def, "INCLUDE") || !strings.Contains(def, "(org_id) WHERE (status = 'active'::text)") {
+		t.Fatalf("mailboxes_org_active did not converge: %s", def)
+	}
+}
+
+// A database provisioned before PR 2b (receipts bound to messages, no
+// expunged_at) converges on re-provisioning.
+func TestProvisionConvergesRetentionSchema(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `ALTER TABLE kypost_mail.receipts DROP CONSTRAINT receipts_mailbox_fkey;
+ALTER TABLE kypost_mail.receipts ADD FOREIGN KEY (org_id, mailbox_id, message_id)
+    REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT;
+DROP INDEX kypost_mail.messages_expunged;
+ALTER TABLE kypost_mail.messages DROP COLUMN expunged_at`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	var fks []string
+	rows, err := e.super.Query(ctx, `SELECT conname || ' ' || confrelid::regclass::text FROM pg_constraint
+ WHERE conrelid = 'kypost_mail.receipts'::regclass AND contype = 'f' ORDER BY 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var fk string
+		if err := rows.Scan(&fk); err != nil {
+			t.Fatal(err)
+		}
+		fks = append(fks, fk)
+	}
+	if strings.Join(fks, ",") != "receipts_mailbox_fkey kypost_mail.mailboxes" {
+		t.Fatalf("receipts foreign keys = %v", fks)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM pg_attribute WHERE attrelid = 'kypost_mail.messages'::regclass AND attname = 'expunged_at'`); n != 1 {
+		t.Fatal("expunged_at was not added")
+	}
+}
+
+func TestScopeKeyRotationRetiresTheOldKey(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	k2 := dbbackend.ScopeKey{ID: 2, Secret: make([]byte, 32)}
+	_, _ = rand.Read(k2.Secret)
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	if err := sharedv2.Provision(ctx, e.super, []dbbackend.ScopeKey{k2}, purge); err != nil {
+		t.Fatal(err)
+	}
+	c := e.connect(t, "kypost")
+	exp := soon()
+	if n := count(t, e.capTx(t, c, "mailbox", "orgA", "mbxA", exp, ""), `SELECT count(*) FROM kypost_mail.messages`); n != 0 {
+		t.Fatalf("a capability signed with the retired key 1 read %d rows", n)
+	}
+	sig := mac(k2.Secret, 2, "mailbox", "orgA", "mbxA", exp)
+	if n := count(t, e.capTx(t, c, "mailbox", "orgA", "mbxA", exp, sig), `SELECT count(*) FROM kypost_mail.messages`); n != 2 {
+		t.Fatalf("a capability signed with the new key 2 read %d rows, want 2", n)
+	}
+}
+
+// The bootstrap resolvers rely on unique lookup keys; provisioning refuses a
+// database where one is missing, naming it.
+func TestProvisionRequiresUniqueLookupKeys(t *testing.T) {
+	e := setup(t)
+	if _, err := e.super.Exec(context.Background(), `ALTER TABLE kypost_volumes.accounts DROP CONSTRAINT accounts_username_key`); err != nil {
+		t.Fatal(err)
+	}
+	err := sharedv2.Provision(context.Background(), e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}})
+	if err == nil || !strings.Contains(err.Error(), "kypost_volumes.accounts needs a unique key on (username)") {
+		t.Fatalf("provisioning without a unique username: %v", err)
+	}
+}

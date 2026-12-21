@@ -42,6 +42,7 @@ func TestTableOutboxRetryWindowUsesDatabaseClock(t *testing.T) {
 		}
 	}
 	synctest.Test(t, func(t *testing.T) {
+		dbbackend.BubblePoolForTest(t)
 		slow, err := Open(dir, testOwner, testLimits)
 		must(t, err)
 		defer slow.Close()
@@ -59,10 +60,11 @@ func TestTableOutboxRetryWindowUsesDatabaseClock(t *testing.T) {
 	_, err = fast.db.Exec(`UPDATE outbox_deliveries SET next_attempt=unixepoch()+600 WHERE job=?`, outboxTestID)
 	must(t, err)
 	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(80 * 365 * 24 * time.Hour) // before the bubble's pool exists
+		dbbackend.BubblePoolForTest(t)
 		future, err := Open(dir, testOwner, testLimits)
 		must(t, err)
 		defer future.Close()
-		time.Sleep(80 * 365 * 24 * time.Hour)
 		if !time.Now().After(realNow.Add(10 * time.Minute)) {
 			t.Fatal("future clock did not advance beyond retry")
 		}
@@ -83,6 +85,7 @@ func TestTableOutboxRetryWindowUsesDatabaseClock(t *testing.T) {
 	_, err = fast.db.Exec(`UPDATE outbox_deliveries SET next_attempt=unixepoch()-1 WHERE job=?`, outboxTestID)
 	must(t, err)
 	synctest.Test(t, func(t *testing.T) {
+		dbbackend.BubblePoolForTest(t)
 		slow, err := Open(dir, testOwner, testLimits)
 		must(t, err)
 		defer slow.Close()
@@ -119,6 +122,7 @@ func TestUnmigratedOutboxRetryKeepsReplicaClock(t *testing.T) {
 	fast := openTest(t, dir, testOwner, testLimits)
 	must(t, fast.QueueOutbound(t.Context(), outboxMaster, outboxTestID, outboxTestJob()))
 	synctest.Test(t, func(t *testing.T) {
+		dbbackend.BubblePoolForTest(t)
 		slow, err := Open(dir, testOwner, testLimits)
 		must(t, err)
 		defer slow.Close()

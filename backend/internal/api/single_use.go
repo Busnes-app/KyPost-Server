@@ -63,13 +63,18 @@ func newSingleUseTokens() *singleUseTokens {
 // The token is hashed before it is stored — see the type comment. A caller
 // passing an already-opaque id loses nothing by it.
 func (t *singleUseTokens) consume(token string, ttl time.Duration) bool {
+	ok, err := t.spend(token, ttl)
+	return ok && err == nil
+}
+
+// spend is consume that tells a store failure (err) apart from a token already spent.
+func (t *singleUseTokens) spend(token string, ttl time.Duration) (bool, error) {
 	sum := sha256.Sum256([]byte(token))
 	id := hex.EncodeToString(sum[:])
 	if t.shared != nil {
 		ctx, cancel := sharedContext()
 		defer cancel()
-		ok, err := t.shared.SpendChallenge(ctx, "single:"+id, time.Now().Add(ttl).UnixMilli())
-		return ok && err == nil
+		return t.shared.SpendChallenge(ctx, "single:"+id, time.Now().Add(ttl).UnixMilli())
 	}
 
 	t.mu.Lock()
@@ -85,10 +90,10 @@ func (t *singleUseTokens) consume(token string, ttl time.Duration) bool {
 	}
 
 	if exp, spent := t.seen[id]; spent && now.Before(exp) {
-		return false
+		return false, nil
 	}
 	t.seen[id] = now.Add(ttl)
-	return true
+	return true, nil
 }
 
 // qrTokenSingleUseTTL is how long a spent QR token is remembered.

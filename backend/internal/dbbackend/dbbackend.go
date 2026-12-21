@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -142,6 +143,11 @@ func root(ctx context.Context) (*sql.DB, error) {
 	if err := catalog.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("connecting to Postgres at %s: %w", where, scrub(err, s.url))
 	}
+	if err := checkLayout(ctx, catalog); errors.Is(err, ErrSharedLayout) {
+		return nil, fmt.Errorf("Postgres at %s: %w", where, err)
+	} else if err != nil {
+		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
+	}
 	if err := checkServer(ctx, catalog); err != nil {
 		return nil, fmt.Errorf("Postgres at %s: %w", where, scrub(err, s.url))
 	}
@@ -199,6 +205,41 @@ func checkServer(ctx context.Context, db *sql.DB) error {
 		return errLocale
 	}
 	return nil
+}
+
+// ErrSharedLayout refuses a database provisioned for the shared_v2 layout (KyPost
+// database redesign): this build's stores serve only the per-store schema layout.
+var ErrSharedLayout = errors.New("this database uses the shared_v2 storage layout, which this build's stores do not serve yet; run a shared_v2 release")
+
+var sharedLayoutSeen atomic.Bool
+
+// SharedLayoutSeen reports whether this process found a database recording
+// the shared_v2 layout. The replica fingerprint derives its rls-scope.key
+// requirement from it, so once the cutover lets such a database open, the
+// key is required without another change.
+func SharedLayoutSeen() bool { return sharedLayoutSeen.Load() }
+
+// checkLayout is the storage_layout fence: kypost_state.meta records
+// storage_layout = shared_v2 once a database is provisioned for shared tables
+// (kypost-server shared-v2 provision), and every store open then refuses.
+func checkLayout(ctx context.Context, db *sql.DB) error {
+	var present bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('kypost_state.meta') IS NOT NULL`).Scan(&present); err != nil || !present {
+		return err
+	}
+	var layout string
+	err := db.QueryRowContext(ctx, `SELECT value FROM kypost_state.meta WHERE key = 'storage_layout'`).Scan(&layout)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("reading the storage layout: %w", err)
+	case layout == "shared_v2":
+		sharedLayoutSeen.Store(true)
+		return ErrSharedLayout
+	default:
+		return fmt.Errorf("unknown storage layout %q", layout)
+	}
 }
 
 var errLocale = errors.New("the Postgres database must use encoding UTF8 with the C locale (LC_COLLATE and LC_CTYPE C), so names compare exactly as on SQLite; create it with CREATE DATABASE kypost ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0")

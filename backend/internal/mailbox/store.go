@@ -49,8 +49,8 @@ type Limits struct {
 // plus 1 MiB). Exempt paths pass exempt: their bytes are already accounted.
 // Exact replays and idempotent re-commits return before reaching it.
 func (s *Store) checkReserve(n int64, exempt bool) error {
-	if exempt {
-		return nil
+	if exempt || s.postgres { // shared_v2 stores are postgres too
+		return nil // on Postgres storage lives in the DB and object store, not s.dir
 	}
 	if err := fsutil.CheckDriveReserve(s.dir, 2*n+1<<20); err != nil {
 		return fmt.Errorf("%w: %w", ErrCapacity, err)
@@ -104,6 +104,10 @@ type Message struct {
 	Labels                                      []string
 	// Size is the stored raw message's length in bytes.
 	Size int64
+	// PGP is set on the shared_v2 layout when the stored bytes are
+	// OpenPGP-encrypted, so search skips them before fetching (always false on
+	// per-user databases, which read the body to find out).
+	PGP bool
 }
 type Change struct {
 	Revision, ID int64
@@ -121,6 +125,7 @@ type Store struct {
 	table               bool
 	objects             *vol.Object // nil in single mode: every body stays in raw
 	bodyPrefix          string
+	shared              *dbbackend.Scope // non-nil: the shared_v2 kypost_mail layout (shared.go)
 }
 
 const schema = `
@@ -556,6 +561,9 @@ func copyReadLimit(limit int64, copyID string) int64 {
 
 // HasReceipt reports whether the mailbox holds delivery (gateway, delivery)'s receipt.
 func (s *Store) HasReceipt(ctx context.Context, gateway, delivery string) (bool, error) {
+	if s.shared != nil {
+		return s.hasReceiptShared(ctx, gateway, delivery)
+	}
 	var n int
 	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM receipts WHERE gateway=? AND delivery=?", gateway, delivery).Scan(&n)
 	return n > 0, err
@@ -612,6 +620,15 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		return 0, err
 	}
 	defer s.release(ctx, pending)
+	if s.shared != nil {
+		isPGP := sealed || pgpBody(raw)
+		if err := s.checkReserve(int64(len(raw)), true); err != nil {
+			return 0, err
+		}
+		return s.appendSharedTx(ctx, appendShared{folder: folder, gateway: gateway, delivery: delivery, envelope: envelope, digest: digest,
+			copy: copy, raw: raw, stored: stored, pending: pending, sealed: sealed, atRest: atRest, sorted: sorted, draft: draft,
+			isPGP: isPGP, members: members, imported: imported, verdict: verdict})
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -722,6 +739,9 @@ func change(ctx context.Context, tx *sql.Tx, id int64, folder string, removed bo
 	return err
 }
 func (s *Store) Raw(ctx context.Context, folder string, id int64) ([]byte, error) {
+	if s.shared != nil {
+		return s.rawShared(ctx, folder, id, s.limits.MessageBytes)
+	}
 	var raw []byte
 	var copyID string
 	err := s.db.QueryRowContext(ctx, "SELECT raw,copy_id FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL", folder, id).Scan(&raw, &copyID)
@@ -739,7 +759,14 @@ func (s *Store) Raw(ctx context.Context, folder string, id int64) ([]byte, error
 // receipt (drafts, Sent, file imports) has none.
 func (s *Store) DeliveredTo(ctx context.Context, id int64) ([]string, error) {
 	var envelope string
-	err := s.db.QueryRowContext(ctx, "SELECT envelope FROM receipts WHERE message_id=? LIMIT 1", id).Scan(&envelope)
+	var err error
+	if s.shared != nil {
+		if envelope, err = s.envelopeShared(ctx, id); envelope == "" && err == nil {
+			return nil, nil
+		}
+	} else {
+		err = s.db.QueryRowContext(ctx, "SELECT envelope FROM receipts WHERE message_id=? LIMIT 1", id).Scan(&envelope)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -762,6 +789,9 @@ func (s *Store) DeliveredTo(ctx context.Context, id int64) ([]string, error) {
 func (s *Store) List(ctx context.Context, folder string, before int64, limit int) ([]Message, error) {
 	if !validFolder(folder) || before < 0 || limit < 1 || limit > 1000 {
 		return nil, errors.New("invalid mailbox page")
+	}
+	if s.shared != nil {
+		return s.listPageShared(ctx, folder, before, limit)
 	}
 	// Postgres types a bare ?=0 as int4, too small for a cursor past 2^31.
 	rows, err := s.db.QueryContext(ctx, pick(s.postgres, `SELECT id,folder,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,length(raw)+coalesce((SELECT size FROM bodies WHERE message_id=messages.id),0) FROM messages WHERE folder=? AND raw IS NOT NULL AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`,
@@ -796,6 +826,9 @@ func (s *Store) List(ctx context.Context, folder string, before int64, limit int
 func (s *Store) Changes(ctx context.Context, after int64, limit int) ([]Change, int64, error) {
 	if after < 0 || limit < 1 || limit > 1000 {
 		return nil, 0, ErrCursor
+	}
+	if s.shared != nil {
+		return s.changesShared(ctx, after, limit)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -851,6 +884,9 @@ func (s *Store) Update(ctx context.Context, folder string, id int64, seen, starr
 	if err != nil {
 		return err
 	}
+	if s.shared != nil {
+		return s.updateShared(ctx, folder, id, seen, starred, labels, string(data))
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -884,6 +920,9 @@ func (s *Store) Update(ctx context.Context, folder string, id int64, seen, starr
 
 // setStarred flags or unflags one message (IMAP \Flagged); unchanged is a no-op.
 func (s *Store) setStarred(ctx context.Context, folder string, id int64, starred bool) error {
+	if s.shared != nil {
+		return s.setStarredShared(ctx, folder, id, starred)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -918,6 +957,9 @@ func (s *Store) Delete(ctx context.Context, folder string, id int64) error {
 	return s.relocate(ctx, folder, id, "", "", 0)
 }
 func (s *Store) relocate(ctx context.Context, folder string, id int64, target, member string, revision int64) error {
+	if s.shared != nil {
+		return s.relocateShared(ctx, folder, id, target, member, revision)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -982,6 +1024,9 @@ func (s *Store) relocate(ctx context.Context, folder string, id int64, target, m
 }
 
 func (s *Store) Folders(ctx context.Context) ([]string, error) {
+	if s.shared != nil {
+		return s.foldersShared(ctx)
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT name FROM folders ORDER BY name")
 	if err != nil {
 		return nil, err
@@ -1001,6 +1046,9 @@ func (s *Store) CreateFolder(ctx context.Context, name string) error {
 	if !validFolder(name) {
 		return errors.New("invalid folder")
 	}
+	if s.shared != nil {
+		return s.createFolderShared(ctx, "", name, true)
+	}
 	_, err := s.db.ExecContext(ctx, "INSERT INTO folders VALUES(?)", name)
 	return err
 }
@@ -1011,6 +1059,9 @@ func (s *Store) DeleteFolder(ctx context.Context, name string) error {
 		if name == special {
 			return errors.New("cannot delete system folder")
 		}
+	}
+	if s.shared != nil {
+		return s.deleteFolderShared(ctx, name)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1058,6 +1109,9 @@ func (s *Store) RenameFolder(ctx context.Context, folder, target string) error {
 		if folder == special {
 			return errors.New("cannot rename system folder")
 		}
+	}
+	if s.shared != nil {
+		return s.renameFolderShared(ctx, folder, target)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
