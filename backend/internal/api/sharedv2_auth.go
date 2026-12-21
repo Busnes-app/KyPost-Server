@@ -44,8 +44,12 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 	qctx, cancel := context.WithTimeout(ctx, sharedTimeout)
 	defer cancel()
 
+	proofExp, proof, err := dbbackend.SessionProof(tokenHash)
+	if err != nil {
+		return authSnapshotPG{}, err
+	}
 	var snap authSnapshotPG
-	err := dbbackend.BootstrapConn(qctx, func(ctx context.Context, c *pgx.Conn) error {
+	err = dbbackend.BootstrapConn(qctx, func(ctx context.Context, c *pgx.Conn) error {
 		open := true
 		defer func() {
 			if open {
@@ -54,7 +58,7 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		}()
 		var b1 pgx.Batch
 		b1.Queue(dbbackend.BootstrapBegin)
-		b1.Queue(`SELECT org_id, scope_id FROM kypost_state.sys_resolve_session($1)`, tokenHash)
+		b1.Queue(`SELECT org_id, scope_id FROM kypost_state.sys_resolve_session($1, $2, $3)`, tokenHash, proofExp, proof)
 		b1.Queue(`SELECT COALESCE((SELECT value FROM kypost_state.meta WHERE key = 'sso_epoch'), '0'),
  EXISTS (SELECT 1 FROM kypost_volumes.documents WHERE root = 'state' AND path = $1)`, sso.NativeRestoreHoldFile)
 		if wantMe && wantFilePolicy {

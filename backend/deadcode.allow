@@ -91,6 +91,10 @@ github.com/Busnes-app/kypost-server/backend/internal/mailbox.ReadUsageShared
 # snapshot and native admission), same section and lifetime as above.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BootstrapConn
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ResolvedScope
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SessionProof
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LoginProof
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.resolverProof
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.proofInput
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.bindSQL
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsLockWait
 github.com/Busnes-app/kypost-server/backend/internal/api.Server.readAuthSnapshotShared

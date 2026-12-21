@@ -108,6 +108,11 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	if !errors.Is(err, dbbackend.ErrSharedLayout) {
 		t.Fatalf("opening a store on a shared_v2 database: %v, want ErrSharedLayout", err)
 	}
+	// It records the layout, which the replica fingerprint's key
+	// requirement follows (app.replicaSignerFiles).
+	if !dbbackend.SharedLayoutSeen() {
+		t.Error("the fence did not record the shared_v2 layout")
+	}
 
 	// A database still holding per-user legacy schemas is refused.
 	if _, err := e.super.Exec(ctx, `CREATE SCHEMA kypost_f_00`); err != nil {
