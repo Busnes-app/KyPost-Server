@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -35,18 +36,27 @@ func (s *Server) StartBodySweeper(ctx context.Context) {
 }
 
 // sweepBodies is one pass over every native mailbox. One mailbox's failure is logged and
-// skipped, so it cannot stop the others' cleanup.
+// skipped, so it cannot stop the others' cleanup. Purged mailboxes have already had their
+// storage and object prefixes removed by runPurges and are skipped without error.
 func (s *Server) sweepBodies(ctx context.Context) (deleted int) {
 	all, err := s.ssoLifecycle.NativeMailboxesWithoutAddresses()
 	if err != nil {
 		s.logger.Error("message body sweep could not list mailboxes", "error", err.Error())
 		return 0
 	}
+	var purged map[string]bool
+	if s.tenancy != nil {
+		purged, err = tenancy.PurgedMailboxes(ctx, s.tenancy)
+		if err != nil {
+			s.logger.Error("message body sweep could not list purged mailboxes", "error", err.Error())
+			return 0
+		}
+	}
 	for _, m := range all {
 		if ctx.Err() != nil {
 			return deleted
 		}
-		if !m.Prepared {
+		if !m.Prepared || purged[m.ID] {
 			continue
 		}
 		a, ok, err := s.ssoLifecycle.NativeMailboxAssignment(m.ID)
@@ -64,6 +74,11 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted int) {
 			_ = box.Close()
 		}
 		if err != nil {
+			if s.tenancy != nil {
+				if gone, perr := tenancy.MailboxPurged(ctx, s.tenancy, m.ID); perr == nil && gone {
+					continue
+				}
+			}
 			s.logger.Error("message body sweep failed for a mailbox", "target", m.ID, "error", err.Error())
 		}
 	}
