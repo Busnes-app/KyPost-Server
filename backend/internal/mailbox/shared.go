@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/mail"
 	"sort"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 // errSharedPending is what a shared store's legacy handle answers
@@ -59,7 +61,7 @@ func PrepareShared(ctx context.Context, org string, owner Owner, limits Limits, 
 		kind = "user"
 	}
 	scope := mailboxScope(org, owner.Mailbox)
-	return dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{Lock: true}, func(ctx context.Context, tx pgx.Tx) error {
+	err = dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{Lock: true, LockWait: PrepareFenceWait}, func(ctx context.Context, tx pgx.Tx) error {
 		now := time.Now().Unix()
 		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, issuer, subject, status,
  message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
@@ -90,7 +92,19 @@ func PrepareShared(ctx context.Context, org string, owner Owner, limits Limits, 
  VALUES ($1, $2, $3, 'active', $4) ON CONFLICT DO NOTHING`, org, owner.Mailbox, kind, now)
 		return err
 	})
+	if dbbackend.IsLockWait(err) {
+		// A directory-sync burst waits at most this long for one mailbox; the
+		// request answers 503 with Retry-After (MarkBusy) and the sync
+		// retries, rather than parking the account as uncertain.
+		dbbackend.MarkBusy(ctx)
+		return fmt.Errorf("%w: mailbox preparation", state.ErrFenceWait)
+	}
+	return err
 }
+
+// PrepareFenceWait bounds PrepareShared's wait for its mailbox's lock (spec
+// §3.1 row 8).
+const PrepareFenceWait = 3 * time.Second
 
 // OpenShared opens org's prepared shared_v2 mailbox owner.Mailbox. The parent
 // row must be active and bound to owner and limits, as OpenExisting requires

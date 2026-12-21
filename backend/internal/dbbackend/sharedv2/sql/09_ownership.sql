@@ -1,8 +1,8 @@
 -- Ownership and function ACLs, normalized last so every run converges.
 -- kypost_owner owns every schema, table, sequence and trigger function;
 -- kypost_sysfn owns only the capability verifiers, the Ed25519 helpers and
--- the SECURITY DEFINER system/purge functions but one: kypost_owner owns
--- sys_rotate_decision_partitions. EXECUTE is revoked from PUBLIC
+-- the SECURITY DEFINER functions (system, purge, bootstrap resolvers) but
+-- one: kypost_owner owns sys_rotate_decision_partitions. EXECUTE is revoked from PUBLIC
 -- on every function and granted back only where the spec allows it.
 DO $own$
 DECLARE
@@ -101,6 +101,12 @@ GRANT UPDATE (envelope, digest, message_id) ON kypost_mail.receipts TO kypost_sy
 GRANT UPDATE (folder) ON kypost_mail.changes TO kypost_sysfn;
 -- sys_expire_decisions sweeps the default partition by inserted_at.
 GRANT SELECT, DELETE ON kypost_user_state.decisions_default TO kypost_sysfn;
+-- The bootstrap resolvers (#13, #14) read only the columns that map a key to
+-- its (org, scope): never session data or an account record.
+GRANT USAGE ON SCHEMA kypost_state TO kypost_sysfn;
+GRANT SELECT (token_hash, user_id, expires_at) ON kypost_state.sessions TO kypost_sysfn;
+GRANT SELECT (username) ON kypost_volumes.accounts TO kypost_sysfn;
+GRANT SELECT ON kypost_tenancy.user_orgs TO kypost_sysfn;
 
 -- Verifier helpers stay sysfn-only; the three verifiers go to the roles that
 -- run under RLS.
@@ -116,7 +122,9 @@ GRANT EXECUTE ON FUNCTION
     kypost_user_state.sys_due_snoozes(BIGINT, INTEGER),
     kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT),
     kypost_user_state.sys_rotate_decision_partitions(),
-    kypost_user_state.sys_expire_decisions(BIGINT, INTEGER)
+    kypost_user_state.sys_expire_decisions(BIGINT, INTEGER),
+    kypost_state.sys_resolve_session(TEXT),
+    kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT)
 TO kypost;
 GRANT EXECUTE ON FUNCTION
     kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA),

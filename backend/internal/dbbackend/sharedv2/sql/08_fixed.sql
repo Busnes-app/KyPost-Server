@@ -29,7 +29,9 @@ FROM (VALUES
     ('kypost_catalog', 'stores', 'select', NULL),
 
     ('kypost_volumes', 'accounts', 'rls', 'USR(id)'),
-    ('kypost_volumes', 'documents', 'rls', 'USR(owner)'),
+    -- Platform documents (owner NULL, vol's P rows) carry no tenant data and
+    -- stay reachable; a user, mailbox or pickup path is never one (vol.owner).
+    ('kypost_volumes', 'documents', 'rls', '(owner IS NULL AND pg_catalog.split_part(path, ''/'', 1) NOT IN (''users'', ''mailboxes'', ''pickup'')) OR USR(owner)'),
     ('kypost_volumes', 'doc_keys', 'rls', 'ORG(org_id)'),
 
     ('kypost_ingress', 'deliveries', 'ingress', NULL),
@@ -279,3 +281,37 @@ GRANT USAGE ON ALL SEQUENCES IN SCHEMA kypost_ingress TO kypost_receiving;
 
 -- Purge workload: only the three purge functions (granted in 09).
 GRANT USAGE ON SCHEMA kypost_tenancy, kypost_mail, kypost_user_state TO kypost_purge;
+
+-- #13 and #14 (PR 3b): the bootstrap resolvers. A request that carries only a
+-- session token, or only a sign-in identity, has no capability yet; each
+-- returns the opaque (org, scope) to sign one for, and nothing else. An
+-- unknown key, an expired session and an account without an org binding all
+-- return no row. They are defined here, after the fixed tables are checked.
+CREATE OR REPLACE FUNCTION kypost_state.sys_resolve_session(p_token_hash TEXT)
+RETURNS TABLE (org_id TEXT, scope_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT o.org_id, s.user_id
+    FROM kypost_state.sessions AS s
+    JOIN kypost_tenancy.user_orgs AS o ON o.user_id = s.user_id
+    WHERE s.token_hash = p_token_hash
+      AND s.expires_at > pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()) * 1000)::BIGINT
+$fn$;
+
+-- A sign-in names (issuer, subject), or a username when the issuer is ''.
+CREATE OR REPLACE FUNCTION kypost_volumes.sys_resolve_login(p_issuer TEXT, p_subject TEXT, p_username TEXT)
+RETURNS TABLE (org_id TEXT, scope_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT o.org_id, a.id
+    FROM kypost_volumes.accounts AS a
+    JOIN kypost_tenancy.user_orgs AS o ON o.user_id = a.id
+    WHERE p_issuer <> '' AND a.issuer = p_issuer AND a.subject = p_subject
+    UNION ALL
+    SELECT o.org_id, a.id
+    FROM kypost_volumes.accounts AS a
+    JOIN kypost_tenancy.user_orgs AS o ON o.user_id = a.id
+    WHERE p_issuer = '' AND p_username <> '' AND a.username = p_username
+$fn$;

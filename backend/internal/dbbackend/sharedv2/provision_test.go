@@ -81,8 +81,8 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 15 { // 3 verifiers + the 12 audited system/purge functions
-		t.Errorf("%d SECURITY DEFINER functions, want 15", definers)
+	if definers != 17 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers
+		t.Errorf("%d SECURITY DEFINER functions, want 17", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.

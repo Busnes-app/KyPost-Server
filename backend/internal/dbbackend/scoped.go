@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -186,6 +187,16 @@ type TxOptions struct {
 	// UserStateWrite) in the same round trip, for multi-table mutations. Pure
 	// flag flips leave it off.
 	Lock bool
+	// LockWait, when set, bounds every lock wait in the transaction (the entity
+	// lock included) with lock_timeout; a wait past it fails with SQLSTATE
+	// 55P03, which IsLockWait reports.
+	LockWait time.Duration
+}
+
+// IsLockWait reports a lock wait that ran past TxOptions.LockWait.
+func IsLockWait(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
 // ScopedTx runs fn in one READ COMMITTED transaction on the shared pool whose
@@ -252,6 +263,11 @@ func sharedTx(ctx context.Context, url string, begin func(*pgx.Conn) (string, er
 		tx, err := c.BeginTx(ctx, pgx.TxOptions{BeginQuery: begin})
 		if err != nil {
 			_, _ = c.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+			// A server-reported error (a lock wait, say) cannot quote the
+			// client's URL; keep it typed so callers can tell it apart.
+			if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) {
+				return false, pgErr
+			}
 			return false, scrub(err, url)
 		}
 		if err := fn(ctx, tx); err != nil {
@@ -287,11 +303,64 @@ func Rescope(ctx context.Context, tx pgx.Tx, s Scope) error {
 	if err != nil {
 		return err
 	}
-	exp := time.Now().Add(CapabilityTTL).Unix()
-	_, err = tx.Exec(ctx, `SELECT pg_catalog.set_config('kypost.cap_kind', $1, true), pg_catalog.set_config('kypost.org_id', $2, true),
- pg_catalog.set_config('kypost.entity_id', $3, true), pg_catalog.set_config('kypost.cap_exp', $4, true),
- pg_catalog.set_config('kypost.cap_sig', $5, true)`, string(s.Kind), s.OrgID, s.EntityID, strconv.FormatInt(exp, 10), key.sign(s, exp))
+	q, args := bindSQL(key, s)
+	_, err = tx.Exec(ctx, q, args...)
 	return err
+}
+
+const bindQuery = `SELECT pg_catalog.set_config('kypost.cap_kind', $1, true), pg_catalog.set_config('kypost.org_id', $2, true),
+ pg_catalog.set_config('kypost.entity_id', $3, true), pg_catalog.set_config('kypost.cap_exp', $4, true),
+ pg_catalog.set_config('kypost.cap_sig', $5, true)`
+
+func bindSQL(key ScopeKey, s Scope) (string, []any) {
+	exp := time.Now().Add(CapabilityTTL).Unix()
+	return bindQuery, []any{string(s.Kind), s.OrgID, s.EntityID, strconv.FormatInt(exp, 10), key.sign(s, exp)}
+}
+
+// BootstrapBegin opens a BootstrapConn transaction.
+const BootstrapBegin = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
+
+// BootstrapConn lends fn one connection of the shared pool for a read-only
+// transaction that starts with no capability, for a request that carries
+// only a credential (a session token, a sign-in identity). fn queues
+// BootstrapBegin at the head of its first batch, beside a bootstrap resolver
+// (kypost_state.sys_resolve_session, kypost_volumes.sys_resolve_login) that
+// returns the opaque scope the credential belongs to; it queues Bind for
+// exactly that scope at the head of its next batch and ends the transaction
+// with ROLLBACK, so resolving costs no round trip of its own. Until Bind, RLS
+// admits no tenant row. The connection is fully reset on release.
+func BootstrapConn(ctx context.Context, fn func(context.Context, *pgx.Conn) error) error {
+	sel := current()
+	if sel.err != nil {
+		return sel.err
+	}
+	if sel.url == "" {
+		return errors.New("dbbackend: bootstrap transactions need PostgreSQL")
+	}
+	mu.Lock()
+	pool, err := sharedLocked(sel.url)
+	mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return pgdialect.WithCleanReadOnlyPGX(ctx, pool, func(ctx context.Context, c *pgx.Conn) (bool, error) {
+		return false, fn(ctx, c)
+	})
+}
+
+// Bind returns the statement, to queue in a BootstrapConn batch, that binds
+// the transaction to s. s must be a scope a bootstrap resolver returned in this
+// transaction; Bind adds no authority the resolver did not grant.
+func Bind(s Scope) (string, []any, error) {
+	if err := s.check(); err != nil {
+		return "", nil, err
+	}
+	key, err := signingKey()
+	if err != nil {
+		return "", nil, err
+	}
+	q, args := bindSQL(key, s)
+	return q, args, nil
 }
 
 func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (string, error) {
@@ -315,6 +384,9 @@ func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (stri
 	fmt.Fprintf(&b, "; SELECT pg_catalog.set_config('kypost.cap_kind', '%s', true), pg_catalog.set_config('kypost.org_id', '%s', true),"+
 		" pg_catalog.set_config('kypost.entity_id', '%s', true), pg_catalog.set_config('kypost.cap_exp', '%d', true),"+
 		" pg_catalog.set_config('kypost.cap_sig', '%s', true)", s.Kind, org, entity, exp, sig)
+	if o.LockWait > 0 {
+		fmt.Fprintf(&b, "; SELECT pg_catalog.set_config('lock_timeout', '%dms', true)", o.LockWait.Milliseconds())
+	}
 	if o.Lock {
 		scope := pgdialect.MailboxWrite
 		if s.Kind == ScopeState {
