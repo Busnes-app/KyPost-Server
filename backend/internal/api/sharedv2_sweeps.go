@@ -92,6 +92,15 @@ func (s *Server) lookupUserByRouteShared(ctx context.Context, kind, key string) 
 // retention, and a mailbox whose bodies were all inline has no tombstone to
 // be found by; such retention needs its own discovery (a sys function over
 // an expunged_at index), which the cutover adds before enabling this sweep.
+// Orphaned objects are not found either. A mailbox whose only leftover is an
+// object whose row never committed has no tombstone, so it is never visited,
+// and the object is never marked or deleted. Two kinds need discovery. A
+// mailbox already in body_orphans can be found by a sys function over that
+// table. A first sighting has no row at all, so it needs a listing of the
+// object store. Today the legacy sweep makes it by visiting every prepared
+// mailbox (sweepBodies, body_sweep.go:41), listing the mailbox's object prefix
+// (mailbox/bodies.go:278) and recording an unnamed object (judge,
+// mailbox/bodies.go:430; judgeShared, mailbox/shared_retire.go:100).
 func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef) (deleted int) {
 	err := bodySweepPassShared(ctx, now, after, func(m mailbox.MailboxRef) {
 		a, ok, err := s.ssoLifecycle.NativeMailboxAssignment(m.Mailbox)
