@@ -148,10 +148,11 @@ func TestBootstrapResolversAndBind(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A platform row may not sit at a user, mailbox or pickup path, so a user
-	// document cannot be turned into a platform one.
+	// The runtime role reads platform documents but never writes one: not at
+	// a platform path, not at a user, mailbox or pickup path, and a user
+	// document cannot be turned into one.
 	u1 := dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgA", EntityID: "u1"}
-	for _, path := range []string{"users/u1/y.json", "mailboxes/m/y.json", "pickup/y.json"} {
+	for _, path := range []string{"native-domains-2.json", "users/u1/y.json", "mailboxes/m/y.json", "pickup/y.json"} {
 		err := dbbackend.ScopedTx(ctx, u1, dbbackend.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `INSERT INTO kypost_volumes.documents (root, path, owner, body, updated_at) VALUES ('state', $1, NULL, '\x00', 0)`, path)
 			return err
@@ -167,5 +168,23 @@ func TestBootstrapResolversAndBind(t *testing.T) {
 		})
 	if code := sqlState(err); code != "42501" {
 		t.Errorf("unowning a user document: %v, want 42501", err)
+	}
+	for _, q := range []string{
+		`UPDATE kypost_volumes.documents SET body = '\x01' WHERE path = 'native-domains.json'`,
+		`UPDATE kypost_volumes.documents SET owner = 'u1' WHERE path = 'native-domains.json'`,
+		`DELETE FROM kypost_volumes.documents WHERE path = 'native-domains.json'`,
+	} {
+		var n int64
+		err := dbbackend.ScopedTx(ctx, u1, dbbackend.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, q)
+			n = tag.RowsAffected()
+			return err
+		})
+		if err != nil || n != 0 {
+			t.Errorf("%s: %d rows, %v; want none", q, n, err)
+		}
+	}
+	if got := e.Int(t, `SELECT count(*) FROM kypost_volumes.documents WHERE path = 'native-domains.json' AND owner IS NULL AND body = '\x7b7d'`); got != 1 {
+		t.Errorf("platform document changed under a capability")
 	}
 }

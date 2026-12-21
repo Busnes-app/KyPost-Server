@@ -29,9 +29,7 @@ FROM (VALUES
     ('kypost_catalog', 'stores', 'select', NULL),
 
     ('kypost_volumes', 'accounts', 'rls', 'USR(id)'),
-    -- Platform documents (owner NULL, vol's P rows) carry no tenant data and
-    -- stay reachable; a user, mailbox or pickup path is never one (vol.owner).
-    ('kypost_volumes', 'documents', 'rls', '(owner IS NULL AND pg_catalog.split_part(path, ''/'', 1) NOT IN (''users'', ''mailboxes'', ''pickup'')) OR USR(owner)'),
+    ('kypost_volumes', 'documents', 'rls', 'USR(owner)'),
     ('kypost_volumes', 'doc_keys', 'rls', 'ORG(org_id)'),
 
     ('kypost_ingress', 'deliveries', 'ingress', NULL),
@@ -223,6 +221,17 @@ BEGIN
     END LOOP;
 END
 $fixed$;
+
+-- Platform documents (owner NULL: vol's P rows, such as the native domain set
+-- and the restore hold) carry no tenant data. The runtime role may read them
+-- under any capability, or none (the bootstrap transaction before it binds),
+-- but never write them: this policy is SELECT only, and tenant_iso still
+-- admits only the caller's own rows for INSERT, UPDATE and DELETE. A user,
+-- mailbox or pickup path is never a platform document (vol.owner), so an
+-- ownerless row there stays invisible.
+DROP POLICY IF EXISTS platform_read ON kypost_volumes.documents;
+CREATE POLICY platform_read ON kypost_volumes.documents FOR SELECT TO kypost
+    USING (owner IS NULL AND pg_catalog.split_part(path, '/', 1) NOT IN ('users', 'mailboxes', 'pickup'));
 
 -- Per-account rows in org-bound tables: any capability of the org reads
 -- them, but only the owning account's scope capability writes them.
