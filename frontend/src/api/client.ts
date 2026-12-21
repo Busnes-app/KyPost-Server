@@ -175,9 +175,9 @@ async function requestJSON<T>(path: string, init?: RequestInit, capturedCsrfToke
   return response.json() as Promise<T>;
 }
 
-// The optional headers carry an X-KyPost-Mailbox selection.
-export async function getJSON<T>(path: string, headers?: Record<string, string>): Promise<T> {
-  return requestJSON<T>(path, headers && { headers });
+// The optional headers carry an X-KyPost-Mailbox selection; the signal cancels the request.
+export async function getJSON<T>(path: string, headers?: Record<string, string>, signal?: AbortSignal): Promise<T> {
+  return requestJSON<T>(path, (headers || signal) && { headers, signal });
 }
 
 // The optional headers carry a KySignOn step-up grant (see api/stepup.ts);

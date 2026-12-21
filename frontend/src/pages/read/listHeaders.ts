@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { getJSON, mailboxHeaders } from "../../api/client";
 import { firstAddressFromText } from "../../lib/addressText";
-import { displayName, senderName } from "./format";
+import { NAME_HEADER_MAX, displayName, senderName } from "./format";
 import { isUnlocked, onVaultChange } from "../../lib/keyVault";
 import { decryptForList } from "../../lib/pgpClient";
 import { isClientProtected, needsUnlock } from "../../lib/pgpSession";
@@ -41,12 +41,12 @@ let notifyTimer: ReturnType<typeof setTimeout> | undefined;
 type Job = { key: string; folder: string; box: string; messageId: string };
 let pending: Job[] = [];
 /**
- * Jobs in flight, as generation + key. A job outdated by forget() stays here
- * until it settles, so it still counts against FETCHES, yet the same row's
- * new job is a different entry and is neither blocked by it nor removed by
- * its settling.
+ * Jobs in flight, as generation + key, with the controller that cancels them.
+ * A job outdated by forget() or no longer on screen is aborted and removed at
+ * once, so it frees its FETCHES slot; the same row's new job is a different
+ * entry and is neither blocked by it nor removed by its settling.
  */
-const running = new Set<string>();
+const running = new Map<string, AbortController>();
 let generation = 0;
 let decrypting: Promise<unknown> = Promise.resolve();
 
@@ -64,6 +64,7 @@ function forget() {
   cache.clear();
   pending = [];
   generation++;
+  abortRunning(() => true);
   notify();
 }
 
@@ -74,12 +75,20 @@ onVaultChange((unlocked) => {
 /** The account and mailbox the cache holds rows for. */
 let scope: string | undefined;
 
-/** The row's key: UIDs are folder-local and can be reused, so time and sender pin the message. */
+/**
+ * The row's key: UIDs are folder-local and can be reused, so time and sender pin the message.
+ * ponytail: list rows carry no UIDVALIDITY or content id, so a reused UID with the same
+ * sender and second-precision time would show the old row's headers. The server's mail
+ * cache makes the same assumption (mailcache/store.go, warm-state carry-over); plumbing
+ * UIDVALIDITY through the adapter and the list response would fix both.
+ */
 export function listKey(box: string, folder: string, item: Pick<InboxEmail, "messageId" | "atUtc" | "sender">): string {
   return [box, folder, item.messageId, item.atUtc, item.sender].join("\u0000");
 }
 
 function remember(key: string, value: ListHeaders | null) {
+  // The cache holds only what a row can show, however long the sender made the headers.
+  if (value) value = { ...value, subject: value.subject?.slice(0, NAME_HEADER_MAX), from: value.from?.slice(0, NAME_HEADER_MAX) };
   cache.delete(key);
   cache.set(key, value);
   if (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value!);
@@ -169,7 +178,10 @@ export function listSnippet(body: string, mode?: string): string {
  * sender pose as someone else), the outer display name, the user's own
  * contact name for that address, then the address.
  */
-export function listSenderName(outer: string, protectedFrom: string | undefined, contactName: (address: string) => string | undefined): string {
+export function listSenderName(fullOuter: string, fullFrom: string | undefined, contactName: (address: string) => string | undefined): string {
+  // Sender-written headers are capped before any parsing: no real name is this long.
+  const outer = fullOuter.slice(0, NAME_HEADER_MAX);
+  const protectedFrom = fullFrom?.slice(0, NAME_HEADER_MAX);
   const address = firstAddressFromText(outer).toLowerCase();
   const inner = protectedFrom && address && firstAddressFromText(protectedFrom).toLowerCase() === address ? displayName(protectedFrom) : "";
   return inner || displayName(outer) || (address && contactName(address)) || senderName(outer);
@@ -190,31 +202,43 @@ export function rememberDecrypted(key: string, gen: number, headers: { subject?:
   remember(key, { subject: headers.subject, from: headers.from, snippet: listSnippet(body, mode) });
 }
 
+/** Aborts the running jobs whose key matches, freeing their slots now rather than when they settle. */
+function abortRunning(stale: (key: string) => boolean) {
+  for (const [entry, controller] of running) {
+    if (!stale(entry.slice(entry.indexOf("\u0000") + 1))) continue;
+    controller.abort();
+    running.delete(entry);
+  }
+}
+
 function pump() {
   while (running.size < FETCHES && pending.length > 0) {
     const job = pending.shift()!;
     const entry = `${generation}\u0000${job.key}`;
     if (cache.has(job.key) || running.has(entry)) continue;
-    running.add(entry);
-    void run(job, generation).finally(() => {
-      running.delete(entry);
+    const controller = new AbortController();
+    running.set(entry, controller);
+    void run(job, generation, controller.signal).finally(() => {
+      if (running.get(entry) === controller) running.delete(entry);
       pump();
     });
   }
 }
 
-async function run(job: Job, gen: number) {
+async function run(job: Job, gen: number, signal: AbortSignal) {
+  // An aborted job's row left the list or the vault locked: it must not fill the cache.
+  const stale = () => gen !== generation || signal.aborted;
   try {
     const params = new URLSearchParams({ mailbox: job.folder, messageId: job.messageId });
-    const { encryptedPayload } = await getJSON<{ encryptedPayload: string }>(`/api/mail/pgp-payload?${params}`, mailboxHeaders(job.box));
-    if (gen !== generation) return;
+    const { encryptedPayload } = await getJSON<{ encryptedPayload: string }>(`/api/mail/pgp-payload?${params}`, mailboxHeaders(job.box), signal);
+    if (stale()) return;
     if (encryptedPayload.length > LIST_DECRYPT_MAX) return remember(job.key, null);
     // Decrypts queue behind each other and yield between, so the list stays responsive.
     const task = decrypting.then(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
-      if (gen !== generation) return;
+      if (stale()) return;
       const out = await decryptForList(encryptedPayload);
-      if (gen !== generation) return;
+      if (stale()) return;
       remember(job.key, {
         subject: out.protectedHeaders.subject,
         from: out.protectedHeaders.from,
@@ -225,7 +249,7 @@ async function run(job: Job, gen: number) {
     await task;
   } catch {
     // The placeholder stays; reloading the page tries again.
-    if (gen === generation) remember(job.key, null);
+    if (!stale()) remember(job.key, null);
   }
 }
 
@@ -251,9 +275,11 @@ export function useListHeaders(account: string, box: string, folder: string, ite
   useEffect(() => {
     if (scope !== undefined && scope !== owner) forget();
     scope = owner;
-    pending = wanted
-      .map((item) => ({ key: listKey(box, folder, item), folder, box, messageId: item.messageId }))
-      .filter((job) => !cache.has(job.key));
+    const jobs = wanted.map((item) => ({ key: listKey(box, folder, item), folder, box, messageId: item.messageId }));
+    // A job for a row that left the list is aborted so the new rows get its slot.
+    const keys = new Set(jobs.map((job) => job.key));
+    abortRunning((key) => !keys.has(key));
+    pending = jobs.filter((job) => !cache.has(job.key));
     pump();
     return () => {
       pending = [];
@@ -268,7 +294,7 @@ export function useListHeaders(account: string, box: string, folder: string, ite
 export function resetListHeaders() {
   cache.clear();
   pending = [];
-  running.clear();
+  abortRunning(() => true);
   decrypting = Promise.resolve();
   scope = undefined;
   generation++;

@@ -68,7 +68,7 @@ import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
 import { applyInboxDelta, messageIDsIn, withRestored, withoutMessages } from "./read/inboxDelta";
-import { formatBytes, formatTimestamp, formatInboxListTime, formatReaderTime, formatUpdatedLabel } from "./read/format";
+import { displayName, displayText, formatBytes, formatTimestamp, formatInboxListTime, formatReaderTime, formatUpdatedLabel } from "./read/format";
 import {
   ensureSubjectPrefix,
   escapeHtml,
@@ -97,6 +97,17 @@ function bytesToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   }
   return btoa(binary);
+}
+
+/** How much of a sender-written name and subject a row shows. */
+const NAME_SHOWN = 80;
+const SUBJECT_SHOWN = 200;
+
+/** The reader's sender: a capped, cleaned name and the full address, or the cleaned value. */
+function readerSender(sender: string): string {
+  const name = displayText(displayName(sender), NAME_SHOWN);
+  const address = displayText(firstAddressFromText(sender), 320);
+  return (name && address ? `${name} <${address}>` : displayText(sender, 400)) || "-";
 }
 
 export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin = "", chatOrigin = "" }: ReadPageProps) {
@@ -939,27 +950,34 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     return item.pgpEncrypted ? listHeaders(listKey(box, listedMailbox, item)) : undefined;
   }
 
+  // Sender-written text is capped, stripped of controls and direction-isolated
+  // (dir="auto"), so a long or right-to-left name cannot push out or reorder the
+  // rest of the row. The address is spoken after the name; on touch, opening the
+  // message shows it in the reader.
   function messageUnit(item: InboxEmail, open: () => void, row?: ListRow) {
     const count = row ? rowCount(row) : 1;
     const group = row && count > 1 ? row : undefined;
     const at = group ? rowNewest(group) : item.atUtc;
     const inner = rowInner(item);
-    const subject = inner?.subject || item.subject;
-    const snippet = inner?.snippet || item.preview;
+    const subject = displayText(inner?.subject || item.subject, SUBJECT_SHOWN);
+    const snippet = displayText(inner?.snippet || item.preview || "", SUBJECT_SHOWN);
+    const name = displayText(group ? rowSenders(group) : listSenderName(item.sender, inner?.from, (address) => contactNames.get(address)), NAME_SHOWN);
+    const address = group ? "" : displayText(firstAddressFromText(item.sender), NAME_SHOWN);
     return (
       <button type="button" className="inbox-unit" onClick={open}>
         {group ? <span className="visually-hidden">Conversation, {count} messages.</span> : null}
-        <span className="inbox-from" title={group ? undefined : item.sender || undefined}>
-          {group ? rowSenders(group) : listSenderName(item.sender, inner?.from, (address) => contactNames.get(address))}
+        <span className="inbox-from" title={group ? undefined : address || undefined}>
+          <bdi>{name}</bdi>
+          {address && address !== name ? <span className="visually-hidden">, {address}</span> : null}
           {group ? <span className="inbox-thread-count" aria-hidden="true">{count}</span> : null}
         </span>
         <span className="inbox-line">
           {(group ? group.members.some((m) => m.hasAttachments) : item.hasAttachments) ? <span className="inbox-attachment-icon" title="Has attachments" role="img" aria-label="Has attachments"><PaperclipIcon /></span> : null}
-          <span className="inbox-subject">{subject || "(no subject)"}</span>
+          <span className="inbox-subject" dir="auto">{subject || "(no subject)"}</span>
           {(item.keywords ?? []).map((kw) => (
             <span key={kw} className="inbox-keyword-chip">{kw}</span>
           ))}
-          {snippet ? <span className="inbox-snippet">{snippet}</span> : null}
+          {snippet ? <span className="inbox-snippet" dir="auto">{snippet}</span> : null}
         </span>
         <time className="inbox-time" dateTime={at} title={formatTimestamp(at)}>
           {formatInboxListTime(at)}{snoozeBadge(item)}{flagBadge(row ? rowIds(row) : [item.messageId])}
@@ -2380,7 +2398,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 );
               })()}
               <div className="email-reader-facts email-reader-from">
-                <p><strong>Sender</strong><span className="email-reader-sender">{selected.sender || "-"}</span>
+                <p><strong>Sender</strong><span className="email-reader-sender" dir="auto">{readerSender(selected.sender || "")}</span>
                   <ChatButton className="email-reader-chat" address={firstAddressFromText(selected.sender || "")} origin={chatOrigin} /></p>
                 <time dateTime={selected.atUtc}>{formatReaderTime(selected.atUtc)}</time>
               </div>

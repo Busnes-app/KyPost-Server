@@ -6,7 +6,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 
 const getJSON = vi.fn();
 vi.mock("../../api/client", () => ({
-  getJSON: (url: string, headers?: Record<string, string>) => getJSON(url, headers),
+  getJSON: (url: string, headers?: Record<string, string>, signal?: AbortSignal) => getJSON(url, headers, signal),
   mailboxHeaders: (id: string) => ({ "X-KyPost-Mailbox": id })
 }));
 
@@ -171,15 +171,36 @@ describe("useListHeaders", () => {
     expect(most).toBe(1);
   });
 
-  it("drops rows that left the screen before their turn", async () => {
-    const hold = new Promise(() => {});
-    getJSON.mockReturnValue(hold);
+  it("aborts the requests of rows that left the screen, so four stuck requests never block the next page", async () => {
+    // Page one's requests never answer on their own, as on a stalled connection.
+    const signals: AbortSignal[] = [];
+    getJSON.mockImplementation((url: string, _headers: unknown, signal: AbortSignal) => {
+      if (url.includes("messageId=b")) return Promise.resolve({ encryptedPayload: `cipher:${new URL(url, "http://x").searchParams.get("messageId")}` });
+      signals.push(signal);
+      return new Promise(() => {});
+    });
     const first = Array.from({ length: 6 }, (_, i) => row(`a${i}`));
+    const next = [row("b0"), row("b1")];
     const { rerender } = renderHook(({ items }) => useListHeaders(session.account, "", "INBOX", items, true), { initialProps: { items: first } });
     expect(getJSON).toHaveBeenCalledTimes(4);
-    rerender({ items: [row("b0")] });
-    // a4 and a5 were waiting and are no longer wanted; b0 waits for a free slot.
-    expect(getJSON).toHaveBeenCalledTimes(4);
+    rerender({ items: [first[0], ...next] });
+    // a0 is still on screen and keeps its request; a1-a3 are cancelled, a4 and a5 never start.
+    expect(signals.map((signal) => signal.aborted)).toEqual([false, true, true, true]);
+    await waitFor(() => expect(next.every((item) => listHeaders(keyOf(item))?.subject === `Real ${item.messageId}`)).toBe(true));
+    expect(getJSON.mock.calls.map((call) => new URL(call[0], "http://x").searchParams.get("messageId"))).toEqual(["a0", "a1", "a2", "a3", "b0", "b1"]);
+  });
+
+  it("decrypts nothing for a row whose request was aborted after its payload arrived", async () => {
+    let answer: () => void = () => {};
+    getJSON.mockImplementation(() => new Promise((resolve) => { answer = () => resolve({ encryptedPayload: "cipher:a" }); }));
+    const { rerender } = renderHook(({ items }) => useListHeaders(session.account, "", "INBOX", items, true), { initialProps: { items: [row("a")] } });
+    rerender({ items: [] });
+    await act(async () => {
+      answer();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(decryptForList).not.toHaveBeenCalled();
+    expect(listHeaders(keyOf(row("a")))).toBeUndefined();
   });
 
   it("keeps the placeholder for a failed or oversized row and never retries it", async () => {
@@ -259,11 +280,18 @@ describe("useListHeaders", () => {
     beforeEach(() => {
       calls = [];
       inFlight = most = 0;
-      getJSON.mockImplementation((url: string) => {
+      getJSON.mockImplementation((url: string, _headers: unknown, signal: AbortSignal) => {
         const id = new URL(url, "http://x").searchParams.get("messageId")!;
         most = Math.max(most, ++inFlight);
-        return new Promise((resolve) => {
-          calls.push({ id, answer: () => { inFlight--; resolve({ encryptedPayload: `cipher:${id}` }); } });
+        // Like fetch: an abort ends the request at once and rejects it.
+        return new Promise((resolve, reject) => {
+          const call = { id, answer: () => { inFlight--; resolve({ encryptedPayload: `cipher:${id}` }); } };
+          calls.push(call);
+          signal.addEventListener("abort", () => {
+            calls.splice(calls.indexOf(call), 1);
+            inFlight--;
+            reject(new DOMException("aborted", "AbortError"));
+          });
         });
       });
     });
@@ -284,7 +312,7 @@ describe("useListHeaders", () => {
       rerender({ unlocked: false });
       act(() => vault.listener(true));
       rerender({ unlocked: true });
-      await waitFor(() => expect(calls).toHaveLength(2));
+      await waitFor(() => expect(getJSON).toHaveBeenCalledTimes(2));
       await answerAll();
       await waitFor(() => expect(listHeaders(keyOf(items[0]))?.subject).toBe("Real 1"));
     });
@@ -295,7 +323,7 @@ describe("useListHeaders", () => {
       await waitFor(() => expect(calls).toHaveLength(1));
       rerender({ box: "mbx-b" });
       rerender({ box: "mbx-a" });
-      await waitFor(() => expect(calls.filter((c) => c.id === "1").length).toBeGreaterThanOrEqual(2));
+      await waitFor(() => expect(getJSON.mock.calls.filter((call) => call[0].includes("messageId=1")).length).toBeGreaterThanOrEqual(2));
       await answerAll();
       await waitFor(() => expect(listHeaders(listKey("mbx-a", "INBOX", items[0]))?.subject).toBe("Real 1"));
     });

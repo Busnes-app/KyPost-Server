@@ -11,6 +11,7 @@ import { ComposeWindow } from "./components/ComposeWindow";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
+import { announceSessionChange, watchSessionChanges } from "./lib/sessionSync";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
@@ -230,6 +231,25 @@ export function App() {
   useEffect(() => {
     initializeAuth();
   }, []);
+
+  // Other tabs (lib/sessionSync.ts): this tab's account changing tells them,
+  // and theirs makes this tab drop what only it holds and reload as whoever
+  // is signed in now. Nothing shared is cleared here: the cached hosted key
+  // in IndexedDB may already be the new account's.
+  const shownIdentity = auth === null ? undefined : auth.authenticated ? (auth.userId ?? "") : null;
+  useEffect(() => {
+    if (shownIdentity !== undefined) announceSessionChange();
+  }, [shownIdentity]);
+  const shown = useRef(shownIdentity);
+  shown.current = shownIdentity;
+  const otherTabChangedSession = useEffectEvent(() => {
+    clearPGPSession();
+    clearReauth();
+    // This tab's compose buffer goes as at logout: its account is no longer the one signed in.
+    if (auth?.userId) clearDraftSnapshot(auth.userId);
+    window.location.reload();
+  });
+  useEffect(() => watchSessionChanges(() => shown.current, otherTabChangedSession), []);
 
   // A KyCalendar task's link, /read?flag=<ref> (docs/KYCALENDAR.md, Tasks): open the flagged
   // message in its mailbox, or say it is gone.

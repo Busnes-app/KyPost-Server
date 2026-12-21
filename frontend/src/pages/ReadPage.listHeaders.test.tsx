@@ -160,6 +160,34 @@ describe("encrypted rows in the inbox list", () => {
     expect(getJSON.mock.calls.filter(([url]) => String(url).startsWith("/api/mail/pgp-payload?") && String(url).includes("messageId=4"))).toHaveLength(0);
   });
 
+  it("cap and direction-isolate sender-written names and subjects, and give the address without hover", async () => {
+    const sender = `"\u202Eevil\u202C ${"Long".repeat(50)}" <evil@example.com>`;
+    const subject = `\u202Etxt.exe\u0000 ${"مرحبا ".repeat(60)}`;
+    getJSON.mockImplementation((url: string) => {
+      if (url.startsWith("/api/inbox?")) return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [{ messageId: "9", sender, subject, status: "read", atUtc: "2026-12-19T10:00:00Z" }] } });
+      if (url.startsWith("/api/labels")) return Promise.resolve({ configured: [], imap: [] });
+      return Promise.resolve({});
+    });
+    const user = userEvent.setup();
+    const { container } = render(<MemoryRouter initialEntries={["/"]}><ReadPage /></MemoryRouter>);
+    const shown = await waitFor(() => container.querySelector<HTMLElement>(".inbox-subject") ?? Promise.reject(new Error("no row")));
+    const row = shown.closest("tr")!;
+    expect(shown.getAttribute("dir")).toBe("auto");
+    expect(shown.textContent).toMatch(/^txt\.exe مرحبا/);
+    expect(shown.textContent!.length).toBeLessThanOrEqual(200);
+    const name = row.querySelector(".inbox-from bdi")!;
+    expect(name.textContent).toMatch(/^evil LongLong.*…$/);
+    expect(name.textContent!.length).toBe(80);
+    expect(within(row).getByText(", evil@example.com").className).toBe("visually-hidden");
+    expect(row.textContent).not.toMatch(/[\u0000\u202a-\u202e]/);
+
+    await user.click(shown);
+    const reader = await waitFor(() => container.querySelector<HTMLElement>(".email-reader-sender") ?? Promise.reject(new Error("no reader")));
+    expect(reader.getAttribute("dir")).toBe("auto");
+    expect(reader.textContent).toMatch(/^evil LongLong.*… <evil@example\.com>$/);
+    expect(reader.textContent).not.toMatch(/[\u202a-\u202e]/);
+  });
+
   it("sorts by the server's subject, as before", async () => {
     release();
     const user = userEvent.setup();
