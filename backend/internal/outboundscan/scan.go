@@ -7,10 +7,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -460,11 +459,95 @@ const (
 	maxSignaturePackets      = 8
 	maxArmorHeaderBytes      = 512
 	maxSignatureNotationSize = 512
+	maxCMSAlgParamBytes      = 256
+	maxCMSCertificatesBytes  = 12 << 10
+	maxCMSCRLsBytes          = 4 << 10
 	maxCMSSIDBytes           = 1024
 	maxCMSSignatureBytes     = 5120
 	maxCMSSignedAttrsBytes   = 2048
 	maxCMSUnsignedAttrsBytes = 4096
 )
+
+// validateRawOpenPGPSignaturePackets walks the raw RFC 4880 / 9580 packet
+// framing directly so unknown, unsupported, partial-length, indeterminate, or
+// trailing packets can never be skipped by a higher-level packet reader.
+// Every packet must have tag 2 (Signature).
+func validateRawOpenPGPSignaturePackets(data []byte) (int, bool) {
+	pos := 0
+	count := 0
+	for pos < len(data) {
+		hdr := data[pos]
+		if hdr&0x80 == 0 {
+			return 0, false
+		}
+		pos++
+		var tag byte
+		var bodyLen uint64
+		if hdr&0x40 != 0 {
+			// New-format packet header (RFC 4880 §4.2.2).
+			tag = hdr & 0x3f
+			if pos >= len(data) {
+				return 0, false
+			}
+			b0 := data[pos]
+			pos++
+			switch {
+			case b0 < 192:
+				bodyLen = uint64(b0)
+			case b0 <= 223:
+				if pos >= len(data) {
+					return 0, false
+				}
+				bodyLen = (uint64(b0-192) << 8) + uint64(data[pos]) + 192
+				pos++
+			case b0 == 255:
+				if len(data)-pos < 4 {
+					return 0, false
+				}
+				bodyLen = uint64(binary.BigEndian.Uint32(data[pos : pos+4]))
+				pos += 4
+			default:
+				// Partial body lengths (224..254) are refused for detached signatures.
+				return 0, false
+			}
+		} else {
+			// Old-format packet header (RFC 4880 §4.2.1).
+			tag = (hdr >> 2) & 0x0f
+			switch hdr & 0x03 {
+			case 0:
+				if len(data)-pos < 1 {
+					return 0, false
+				}
+				bodyLen = uint64(data[pos])
+				pos++
+			case 1:
+				if len(data)-pos < 2 {
+					return 0, false
+				}
+				bodyLen = uint64(binary.BigEndian.Uint16(data[pos : pos+2]))
+				pos += 2
+			case 2:
+				if len(data)-pos < 4 {
+					return 0, false
+				}
+				bodyLen = uint64(binary.BigEndian.Uint32(data[pos : pos+4]))
+				pos += 4
+			default:
+				// Indeterminate-length old-format packets are refused.
+				return 0, false
+			}
+		}
+		if tag != 2 || bodyLen == 0 || bodyLen > uint64(len(data)-pos) {
+			return 0, false
+		}
+		pos += int(bodyLen)
+		count++
+		if count > maxSignaturePackets {
+			return 0, false
+		}
+	}
+	return count, count > 0
+}
 
 // validPGPSignature checks that decoded contains only OpenPGP detached
 // document Signature packets (tag 2), either as one clean ASCII-armored
@@ -509,8 +592,12 @@ func validPGPSignature(decoded []byte) bool {
 			return false
 		}
 	}
+	rawCount, ok := validateRawOpenPGPSignaturePackets(pktBytes)
+	if !ok {
+		return false
+	}
 	pr := packet.NewReader(bytes.NewReader(pktBytes))
-	count := 0
+	parsedCount := 0
 	for {
 		p, err := pr.Next()
 		if errors.Is(err, io.EOF) {
@@ -533,12 +620,9 @@ func validPGPSignature(decoded []byte) bool {
 		if notationBytes > maxSignatureNotationSize {
 			return false
 		}
-		count++
-		if count > maxSignaturePackets {
-			return false
-		}
+		parsedCount++
 	}
-	return count > 0
+	return parsedCount == rawCount
 }
 
 var (
@@ -546,121 +630,223 @@ var (
 	oidCMSData       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
 )
 
-type cmsContentInfo struct {
-	ContentType asn1.ObjectIdentifier
-	Content     asn1.RawValue `asn1:"explicit,tag:0"`
+// asn1CompoundElements unpacks every child TLV of a compound DER container,
+// failing on BER indefinite-length encodings or trailing unparsed bytes.
+func asn1CompoundElements(bytes []byte) ([]asn1.RawValue, bool) {
+	var elems []asn1.RawValue
+	for rem := bytes; len(rem) > 0; {
+		var elem asn1.RawValue
+		var err error
+		rem, err = asn1.Unmarshal(rem, &elem)
+		if err != nil {
+			return nil, false
+		}
+		elems = append(elems, elem)
+	}
+	return elems, true
 }
 
-type cmsEncapContentInfo struct {
-	ContentType asn1.ObjectIdentifier
-	Content     asn1.RawValue `asn1:"explicit,optional,tag:0"`
+func asn1SequenceElements(der []byte) ([]asn1.RawValue, bool) {
+	var seq asn1.RawValue
+	rest, err := asn1.Unmarshal(der, &seq)
+	if err != nil || len(rest) != 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound {
+		return nil, false
+	}
+	return asn1CompoundElements(seq.Bytes)
 }
 
-type cmsSignedData struct {
-	Version          int
-	DigestAlgorithms asn1.RawValue
-	EncapContentInfo cmsEncapContentInfo
-	Certificates     asn1.RawValue `asn1:"optional,tag:0"`
-	CRLs             asn1.RawValue `asn1:"optional,tag:1"`
-	SignerInfos      asn1.RawValue
+func asn1SetElements(raw asn1.RawValue) ([]asn1.RawValue, bool) {
+	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagSet || !raw.IsCompound {
+		return nil, false
+	}
+	return asn1CompoundElements(raw.Bytes)
 }
 
-type cmsSignerInfo struct {
-	Version            int
-	SID                asn1.RawValue
-	DigestAlgorithm    pkix.AlgorithmIdentifier
-	SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
-	SignatureAlgorithm pkix.AlgorithmIdentifier
-	Signature          []byte
-	UnsignedAttrs      asn1.RawValue `asn1:"optional,tag:1"`
+func asn1ContextElements(raw asn1.RawValue, tag int) ([]asn1.RawValue, bool) {
+	if raw.Class != asn1.ClassContextSpecific || raw.Tag != tag || !raw.IsCompound {
+		return nil, false
+	}
+	return asn1CompoundElements(raw.Bytes)
 }
 
-// validPKCS7Signature checks that decoded is a single DER-encoded CMS/PKCS#7
-// SignedData structure with detached (absent) eContent, valid certificates/CRLs,
-// at least one SignerInfo, and no trailing bytes.
+func validASN1Int(raw asn1.RawValue, allowed ...int) bool {
+	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagInteger || raw.IsCompound {
+		return false
+	}
+	var v int
+	rest, err := asn1.Unmarshal(raw.FullBytes, &v)
+	if err != nil || len(rest) != 0 {
+		return false
+	}
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
+}
+
+func validASN1OID(raw asn1.RawValue, want asn1.ObjectIdentifier) bool {
+	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagOID || raw.IsCompound {
+		return false
+	}
+	var oid asn1.ObjectIdentifier
+	rest, err := asn1.Unmarshal(raw.FullBytes, &oid)
+	if err != nil || len(rest) != 0 || len(oid) == 0 {
+		return false
+	}
+	return want == nil || oid.Equal(want)
+}
+
+func validCMSAlgorithmIdentifier(raw asn1.RawValue) bool {
+	elems, ok := asn1SequenceElements(raw.FullBytes)
+	if !ok || len(elems) < 1 || len(elems) > 2 {
+		return false
+	}
+	if !validASN1OID(elems[0], nil) {
+		return false
+	}
+	return len(elems) == 1 || len(elems[1].FullBytes) <= maxCMSAlgParamBytes
+}
+
+func validCMSAttributeSet(raw asn1.RawValue, tag int, maxBytes int) bool {
+	if len(raw.Bytes) > maxBytes {
+		return false
+	}
+	attrs, ok := asn1ContextElements(raw, tag)
+	if !ok {
+		return false
+	}
+	for _, attr := range attrs {
+		elems, ok := asn1SequenceElements(attr.FullBytes)
+		if !ok || len(elems) != 2 || !validASN1OID(elems[0], nil) {
+			return false
+		}
+		if _, ok := asn1SetElements(elems[1]); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func validCMSSignerIdentifier(raw asn1.RawValue) bool {
+	if len(raw.Bytes) == 0 || len(raw.FullBytes) > maxCMSSIDBytes {
+		return false
+	}
+	// RFC 5652 §5.3: IssuerAndSerialNumber (SEQUENCE of 2) or [0] IMPLICIT SubjectKeyIdentifier.
+	if raw.Class == asn1.ClassContextSpecific && raw.Tag == 0 && !raw.IsCompound {
+		return true
+	}
+	elems, ok := asn1SequenceElements(raw.FullBytes)
+	return ok && len(elems) == 2 && elems[1].Class == asn1.ClassUniversal && elems[1].Tag == asn1.TagInteger && !elems[1].IsCompound
+}
+
+func validCMSSignerInfo(raw asn1.RawValue) bool {
+	elems, ok := asn1SequenceElements(raw.FullBytes)
+	if !ok || len(elems) < 5 || len(elems) > 7 {
+		return false
+	}
+	if !validASN1Int(elems[0], 1, 3) || !validCMSSignerIdentifier(elems[1]) || !validCMSAlgorithmIdentifier(elems[2]) {
+		return false
+	}
+	i := 3
+	if i < len(elems) && elems[i].Class == asn1.ClassContextSpecific && elems[i].Tag == 0 {
+		if !validCMSAttributeSet(elems[i], 0, maxCMSSignedAttrsBytes) {
+			return false
+		}
+		i++
+	}
+	if i+2 > len(elems) {
+		return false
+	}
+	if !validCMSAlgorithmIdentifier(elems[i]) {
+		return false
+	}
+	i++
+	sig := elems[i]
+	if sig.Class != asn1.ClassUniversal || sig.Tag != asn1.TagOctetString || sig.IsCompound || len(sig.Bytes) == 0 || len(sig.Bytes) > maxCMSSignatureBytes {
+		return false
+	}
+	i++
+	if i < len(elems) && elems[i].Class == asn1.ClassContextSpecific && elems[i].Tag == 1 {
+		if !validCMSAttributeSet(elems[i], 1, maxCMSUnsignedAttrsBytes) {
+			return false
+		}
+		i++
+	}
+	return i == len(elems)
+}
+
+// validPKCS7Signature validates a DER-encoded CMS/PKCS#7 SignedData structure
+// element-by-element with exact field consumption at every nesting level:
+// detached (absent) eContent, bounded DER certificates/CRLs (without requiring
+// Go's x509 parser to accept every legacy CA), valid SignerInfo entries, and no
+// extra fields or trailing bytes. BER indefinite-length encodings fail closed.
 func validPKCS7Signature(decoded []byte) bool {
 	if len(decoded) == 0 {
 		return false
 	}
-	var ci cmsContentInfo
-	rest, err := asn1.Unmarshal(decoded, &ci)
-	if err != nil || len(rest) != 0 || !ci.ContentType.Equal(oidCMSSignedData) {
+	ciElems, ok := asn1SequenceElements(decoded)
+	if !ok || len(ciElems) != 2 || !validASN1OID(ciElems[0], oidCMSSignedData) {
 		return false
 	}
-	if ci.Content.Class != asn1.ClassContextSpecific || ci.Content.Tag != 0 || !ci.Content.IsCompound {
+	contentElems, ok := asn1ContextElements(ciElems[1], 0)
+	if !ok || len(contentElems) != 1 {
 		return false
 	}
-	var sd cmsSignedData
-	rest, err = asn1.Unmarshal(ci.Content.Bytes, &sd)
-	if err != nil || len(rest) != 0 {
+	sdElems, ok := asn1SequenceElements(contentElems[0].FullBytes)
+	if !ok || len(sdElems) < 4 || len(sdElems) > 6 {
 		return false
 	}
-	switch sd.Version {
-	case 1, 3, 4, 5:
-	default:
+	if !validASN1Int(sdElems[0], 1, 3, 4, 5) {
 		return false
 	}
-	if !sd.EncapContentInfo.ContentType.Equal(oidCMSData) || len(sd.EncapContentInfo.Content.FullBytes) != 0 {
+	algs, ok := asn1SetElements(sdElems[1])
+	if !ok {
 		return false
 	}
-	if sd.DigestAlgorithms.Class != asn1.ClassUniversal || sd.DigestAlgorithms.Tag != asn1.TagSet || !sd.DigestAlgorithms.IsCompound {
-		return false
-	}
-	for rem := sd.DigestAlgorithms.Bytes; len(rem) > 0; {
-		var alg pkix.AlgorithmIdentifier
-		if rem, err = asn1.Unmarshal(rem, &alg); err != nil || len(alg.Algorithm) == 0 {
+	for _, alg := range algs {
+		if !validCMSAlgorithmIdentifier(alg) {
 			return false
 		}
 	}
-	if len(sd.Certificates.FullBytes) > 0 {
-		if sd.Certificates.Class != asn1.ClassContextSpecific || sd.Certificates.Tag != 0 || !sd.Certificates.IsCompound {
-			return false
-		}
-		for rem := sd.Certificates.Bytes; len(rem) > 0; {
-			var rawCert asn1.RawValue
-			if rem, err = asn1.Unmarshal(rem, &rawCert); err != nil {
-				return false
-			}
-			if _, err = x509.ParseCertificate(rawCert.FullBytes); err != nil {
-				return false
-			}
-		}
-	}
-	if len(sd.CRLs.FullBytes) > 0 {
-		if sd.CRLs.Class != asn1.ClassContextSpecific || sd.CRLs.Tag != 1 || !sd.CRLs.IsCompound {
-			return false
-		}
-		for rem := sd.CRLs.Bytes; len(rem) > 0; {
-			var rawCRL asn1.RawValue
-			if rem, err = asn1.Unmarshal(rem, &rawCRL); err != nil {
-				return false
-			}
-			if _, err = x509.ParseRevocationList(rawCRL.FullBytes); err != nil {
-				return false
-			}
-		}
-	}
-	if sd.SignerInfos.Class != asn1.ClassUniversal || sd.SignerInfos.Tag != asn1.TagSet || !sd.SignerInfos.IsCompound {
+	// EncapsulatedContentInfo must contain ONLY oidCMSData (detached: eContent absent).
+	eciElems, ok := asn1SequenceElements(sdElems[2].FullBytes)
+	if !ok || len(eciElems) != 1 || !validASN1OID(eciElems[0], oidCMSData) {
 		return false
 	}
-	signers := 0
-	for rem := sd.SignerInfos.Bytes; len(rem) > 0; {
-		var si cmsSignerInfo
-		if rem, err = asn1.Unmarshal(rem, &si); err != nil {
+	i := 3
+	if i < len(sdElems) && sdElems[i].Class == asn1.ClassContextSpecific && sdElems[i].Tag == 0 {
+		if len(sdElems[i].Bytes) > maxCMSCertificatesBytes {
 			return false
 		}
-		if (si.Version != 1 && si.Version != 3) || len(si.Signature) == 0 || len(si.Signature) > maxCMSSignatureBytes || len(si.SID.Bytes) == 0 || len(si.SID.Bytes) > maxCMSSIDBytes || len(si.DigestAlgorithm.Algorithm) == 0 || len(si.SignatureAlgorithm.Algorithm) == 0 {
+		if _, ok := asn1ContextElements(sdElems[i], 0); !ok {
 			return false
 		}
-		if len(si.SignedAttrs.Bytes) > maxCMSSignedAttrsBytes || len(si.UnsignedAttrs.Bytes) > maxCMSUnsignedAttrsBytes {
+		i++
+	}
+	if i < len(sdElems) && sdElems[i].Class == asn1.ClassContextSpecific && sdElems[i].Tag == 1 {
+		if len(sdElems[i].Bytes) > maxCMSCRLsBytes {
 			return false
 		}
-		signers++
-		if signers > maxSignaturePackets {
+		if _, ok := asn1ContextElements(sdElems[i], 1); !ok {
+			return false
+		}
+		i++
+	}
+	if i != len(sdElems)-1 {
+		return false
+	}
+	signers, ok := asn1SetElements(sdElems[i])
+	if !ok || len(signers) == 0 || len(signers) > maxSignaturePackets {
+		return false
+	}
+	for _, si := range signers {
+		if !validCMSSignerInfo(si) {
 			return false
 		}
 	}
-	return signers > 0
+	return true
 }
 
 // Resolve once, then dial only private addresses. No proxy, redirect or public DNS target.

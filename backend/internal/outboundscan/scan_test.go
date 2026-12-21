@@ -157,6 +157,45 @@ func TestOutsideFilesRefusedByContent(t *testing.T) {
 	}
 }
 
+type testCMSContentInfo struct {
+	ContentType asn1.ObjectIdentifier
+	Content     asn1.RawValue `asn1:"explicit,tag:0"`
+}
+
+type testCMSEncapContentInfo struct {
+	ContentType asn1.ObjectIdentifier
+	Content     asn1.RawValue `asn1:"explicit,optional,tag:0"`
+}
+
+type testCMSSignedData struct {
+	Version          int
+	DigestAlgorithms asn1.RawValue
+	EncapContentInfo testCMSEncapContentInfo
+	Certificates     asn1.RawValue `asn1:"optional,tag:0"`
+	CRLs             asn1.RawValue `asn1:"optional,tag:1"`
+	SignerInfos      asn1.RawValue
+}
+
+type testCMSSignerInfo struct {
+	Version            int
+	SID                asn1.RawValue
+	DigestAlgorithm    pkix.AlgorithmIdentifier
+	SignedAttrs        asn1.RawValue `asn1:"optional,tag:0"`
+	SignatureAlgorithm pkix.AlgorithmIdentifier
+	Signature          []byte
+	UnsignedAttrs      asn1.RawValue `asn1:"optional,tag:1"`
+}
+
+// Real OpenSSL 4.1.1 cms -sign fixtures (P-256 self-signed test cert for b@local.test):
+// - opensslCMSSignDER: `openssl cms -sign -outform DER` (detached definite-length DER, passes)
+// - opensslCMSSignStreamSMIME: `openssl cms -sign -stream -outform SMIME` smime.p7s part (detached DER, passes)
+// - opensslCMSSignStreamBER: `openssl cms -sign -stream -outform DER` (BER indefinite-length, refused)
+const (
+	opensslCMSSignDER         = "MIIC6QYJKoZIhvcNAQcCoIIC2jCCAtYCAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBoIIBZjCCAWIwggEIoAMCAQICFDeM/LSV5HvAGXmU72DpzMnSdp1xMAoGCCqGSM49BAMCMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdDAeFw0yNjEyMjEwMjA5MjFaFw0yNjEyMjIwMjA5MjFaMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNg3LTM9+6kSlEBQCJlNKwI8dpyydakdjC62rgbxGoXF1ERu5XKsYWZo1PbxTmY6Yxj016Av5GMZE83T8TF8fpujMjAwMB0GA1UdDgQWBBSthzwylbG4ZkVkTd1SFWyUgnSEvDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCID0YXnSTUTwtiHDhgeX7BhiHSGQnVI/23iQCi0wPA3O0AiEA+Dg8H/sZzGD5KBtbgDiN3AOA7sBZcbL1wzkVDy/5HmUxggFJMIIBRQIBATAvMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdAIUN4z8tJXke8AZeZTvYOnMydJ2nXEwCwYJYIZIAWUDBAIBoIGtMBgGCSqGSIb3DQEJAzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMTAyMDkyMVowLwYJKoZIhvcNAQkEMSIEICnG5ORDrVlT2UESBdIaoff5Xik+IiqI2FCxrOD14eoCMEIGCSqGSIb3DQEJDzE1MDMwCwYJYIZIAWUDBAEqMAsGCWCGSAFlAwQBFjALBglghkgBZQMEAQIwCgYIKoZIhvcNAwcwCgYIKoZIzj0EAwIERjBEAiAdS58rx1+bGEm7dTz0dJJiGzWSH2x4Zx+QRLmd3LFsswIgSrnyvFRhEHwf64N0F1lb679DITxJ5adRSI0eDlj/Ivw="
+	opensslCMSSignStreamSMIME = "MIIC6wYJKoZIhvcNAQcCoIIC3DCCAtgCAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBoIIBZjCCAWIwggEIoAMCAQICFEAnbCPtYqrptFTyDPhxrlKgpHt8MAoGCCqGSM49BAMCMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdDAeFw0yNjEyMjEwMjA5MjlaFw0yNjEyMjIwMjA5MjlaMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCvwoqgQUMW6AKtcuDdzBC5udZGoH/ZrQVs1icKHkeBzoBWpnVttEMO5fP19m8D8jDNNXUyAlHjs+/m61Q7fVFOjMjAwMB0GA1UdDgQWBBRaWvsHbx8R9ebJ405msmcEzd4IdjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQD7sS+QEbRMsqXtLCjJAtfAF/zyenUE6fReEd6RGDKiGAIgI/9Hp5IYK3Rj7g+orzHJUhDUUrq5VttNj0qJA5vLNncxggFLMIIBRwIBATAvMBcxFTATBgNVBAMMDGJAbG9jYWwudGVzdAIUQCdsI+1iqum0VPIM+HGuUqCke3wwCwYJYIZIAWUDBAIBoIGtMBgGCSqGSIb3DQEJAzELBgkqhkiG9w0BBwEwHAYJKoZIhvcNAQkFMQ8XDTI2MTIyMTAyMDkyOVowLwYJKoZIhvcNAQkEMSIEICnG5ORDrVlT2UESBdIaoff5Xik+IiqI2FCxrOD14eoCMEIGCSqGSIb3DQEJDzE1MDMwCwYJYIZIAWUDBAEqMAsGCWCGSAFlAwQBFjALBglghkgBZQMEAQIwCgYIKoZIhvcNAwcwCgYIKoZIzj0EAwIESDBGAiEAykkq00F+8/lZ0PZ/etNxfXfBkxtJgnoi13azFKTFH6cCIQCbhYtPTjBkZPCGX+tuXp3bTCZ9KbvU4bPmHMLkKVHNdw=="
+	opensslCMSSignStreamBER   = "MIAGCSqGSIb3DQEHAqCAMIACAQExDTALBglghkgBZQMEAgEwgAYJKoZIhvcNAQcBoIAkgAQpQ29udGVudC1UeXBlOiB0ZXh0L3BsYWluDQoNCmhlbGxvIHdvcmxkDQoAAAAAAACgggFmMIIBYjCCAQigAwIBAgIUN4z8tJXke8AZeZTvYOnMydJ2nXEwCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwMYkBsb2NhbC50ZXN0MB4XDTI2MTIyMTAyMDkyMVoXDTI2MTIyMjAyMDkyMVowFzEVMBMGA1UEAwwMYkBsb2NhbC50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2DctMz37qRKUQFAImU0rAjx2nLJ1qR2MLrauBvEahcXURG7lcqxhZmjU9vFOZjpjGPTXoC/kYxkTzdPxMXx+m6MyMDAwHQYDVR0OBBYEFK2HPDKVsbhmRWRN3VIVbJSCdIS8MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgPRhedJNRPC2IcOGB5fsGGIdIZCdUj/beJAKLTA8Dc7QCIQD4ODwf+xnMYPkoG1uAOI3cA4DuwFlxsvXDORUPL/keZTGCAUowggFGAgEBMC8wFzEVMBMGA1UEAwwMYkBsb2NhbC50ZXN0AhQ3jPy0leR7wBl5lO9g6czJ0nadcTALBglghkgBZQMEAgGgga0wGAYJKoZIhvcNAQkDMQsGCSqGSIb3DQEHATAcBgkqhkiG9w0BCQUxDxcNMjYxMjIxMDIwOTIxWjAvBgkqhkiG9w0BCQQxIgQgKcbk5EOtWVPZQRIF0hqh9/leKT4iKojYULGs4PXh6gIwQgYJKoZIhvcNAQkPMTUwMzALBglghkgBZQMEASowCwYJYIZIAWUDBAEWMAsGCWCGSAFlAwQBAjAKBggqhkiG9w0DBzAKBggqhkjOPQQDAgRHMEUCIQC+rQQMrClGpgaxfRxuLlam7fs9f4SGUaitfO8f6tqGUgIgWK3zfW9c0yuBjDkqaMpx3TSObkP9G2hO8CROLj3+QwEAAAAAAAA="
+)
+
 func makeTestCMSSignature(t *testing.T, withCert bool, embeddedContent []byte, signerCount int) []byte {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -191,7 +230,7 @@ func makeTestCMSSignature(t *testing.T, withCert bool, embeddedContent []byte, s
 	}
 	var signerSetBytes []byte
 	for range signerCount {
-		siDER, err := asn1.Marshal(cmsSignerInfo{
+		siDER, err := asn1.Marshal(testCMSSignerInfo{
 			Version:            1,
 			SID:                asn1.RawValue{FullBytes: sidDER},
 			DigestAlgorithm:    pkix.AlgorithmIdentifier{Algorithm: sha256OID},
@@ -211,10 +250,10 @@ func makeTestCMSSignature(t *testing.T, withCert bool, embeddedContent []byte, s
 		}
 		encapContent = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: octets}
 	}
-	sd := cmsSignedData{
+	sd := testCMSSignedData{
 		Version:          1,
 		DigestAlgorithms: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: algDER},
-		EncapContentInfo: cmsEncapContentInfo{ContentType: oidCMSData, Content: encapContent},
+		EncapContentInfo: testCMSEncapContentInfo{ContentType: oidCMSData, Content: encapContent},
 		SignerInfos:      asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: signerSetBytes},
 	}
 	if withCert {
@@ -224,7 +263,7 @@ func makeTestCMSSignature(t *testing.T, withCert bool, embeddedContent []byte, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	ciDER, err := asn1.Marshal(cmsContentInfo{
+	ciDER, err := asn1.Marshal(testCMSContentInfo{
 		ContentType: oidCMSSignedData,
 		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: sdDER},
 	})
@@ -326,6 +365,55 @@ func TestSignedPlainMessageAllowedDuringWarmupAndOutside(t *testing.T) {
 		}
 	}
 
+	// Real OpenSSL cms -sign detached DER and -stream SMIME fixtures pass.
+	for _, tc := range []struct {
+		name string
+		b64  string
+	}{
+		{"openssl cms -sign DER", opensslCMSSignDER},
+		{"openssl cms -sign -stream SMIME", opensslCMSSignStreamSMIME},
+	} {
+		smime := []byte("From: b@local.test\r\nTo: a@outside.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"; micalg=\"sha-256\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhello world\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Disposition: attachment; filename=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + tc.b64 + "\r\n--s--\r\n")
+		if _, err := Check(context.Background(), c, one("a@local.test", smime), []string{"local.test"}, true); err != nil {
+			t.Fatalf("%s warmup: %v", tc.name, err)
+		}
+		if _, err := Check(context.Background(), c, one("a@outside.test", smime), []string{"local.test"}, false); err != nil {
+			t.Fatalf("%s outside: %v", tc.name, err)
+		}
+	}
+
+	// Non-x509 DER CertificateChoices entry (e.g. legacy CA or attribute cert
+	// that Go's x509 parser rejects) still passes when bounded inside [0].
+	{
+		sha256OID := asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
+		ecdsaSHA256OID := asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}
+		algDER, _ := asn1.Marshal(pkix.AlgorithmIdentifier{Algorithm: sha256OID})
+		sidDER, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, Bytes: bytes.Repeat([]byte{0x11}, 20)})
+		siDER, _ := asn1.Marshal(testCMSSignerInfo{
+			Version:            3,
+			SID:                asn1.RawValue{FullBytes: sidDER},
+			DigestAlgorithm:    pkix.AlgorithmIdentifier{Algorithm: sha256OID},
+			SignatureAlgorithm: pkix.AlgorithmIdentifier{Algorithm: ecdsaSHA256OID},
+			Signature:          bytes.Repeat([]byte{0x42}, 64),
+		})
+		oddCertDER, _ := asn1.Marshal(struct{ Tag int }{Tag: -1}) // valid DER, not parseable by x509.ParseCertificate
+		sdDER, _ := asn1.Marshal(testCMSSignedData{
+			Version:          3,
+			DigestAlgorithms: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: algDER},
+			EncapContentInfo: testCMSEncapContentInfo{ContentType: oidCMSData},
+			Certificates:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: oddCertDER},
+			SignerInfos:      asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: siDER},
+		})
+		ciDER, _ := asn1.Marshal(testCMSContentInfo{
+			ContentType: oidCMSSignedData,
+			Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: sdDER},
+		})
+		smime := []byte("From: b@local.test\r\nTo: a@outside.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Disposition: attachment; filename=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(ciDER) + "\r\n--s--\r\n")
+		if _, err := Check(context.Background(), c, one("a@local.test", smime), []string{"local.test"}, true); err != nil {
+			t.Fatalf("CMS with non-x509 DER cert entry: %v", err)
+		}
+	}
+
 	// Signed spam to outside recipient is still caught by Rspamd.
 	signedGTUBE, err := pgpmailtest.SignMIME(plain(gtube), identity)
 	if err != nil {
@@ -362,9 +450,53 @@ func TestSignedPlainMessageAllowedDuringWarmupAndOutside(t *testing.T) {
 	cmsEmbedded := makeTestCMSSignature(t, true, []byte("smuggled file bytes"), 1)
 	cmsNoSigners := makeTestCMSSignature(t, true, nil, 0)
 	cmsTrailing := append(append([]byte{}, cmsValid...), []byte("trailing-file-bytes")...)
-	cmsWrongOID, _ := asn1.Marshal(cmsContentInfo{
+	cmsWrongOID, _ := asn1.Marshal(testCMSContentInfo{
 		ContentType: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 3}, // id-envelopedData
 		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: []byte{0x04, 0x03, 'a', 'b', 'c'}},
+	})
+
+	// CMS sequences with extra unmatched inner elements (which Go's struct
+	// asn1.Unmarshal would silently ignore) must be refused at every level.
+	extraField, _ := asn1.Marshal([]byte("smuggled-inner-field"))
+	var cmsValidCI testCMSContentInfo
+	_, _ = asn1.Unmarshal(cmsValid, &cmsValidCI)
+	var cmsValidSD testCMSSignedData
+	_, _ = asn1.Unmarshal(cmsValidCI.Content.Bytes, &cmsValidSD)
+	cmsExtraInContentInfo, _ := asn1.Marshal(struct {
+		ContentType asn1.ObjectIdentifier
+		Content     asn1.RawValue `asn1:"explicit,tag:0"`
+		Extra       []byte
+	}{oidCMSSignedData, cmsValidCI.Content, []byte("extra-ci")})
+	cmsExtraInSignedDataInner, _ := asn1.Marshal(struct {
+		Version          int
+		DigestAlgorithms asn1.RawValue
+		EncapContentInfo testCMSEncapContentInfo
+		Certificates     asn1.RawValue `asn1:"optional,tag:0"`
+		SignerInfos      asn1.RawValue
+		Extra            []byte
+	}{cmsValidSD.Version, cmsValidSD.DigestAlgorithms, cmsValidSD.EncapContentInfo, cmsValidSD.Certificates, cmsValidSD.SignerInfos, []byte("extra-sd")})
+	cmsExtraInSignedData, _ := asn1.Marshal(testCMSContentInfo{
+		ContentType: oidCMSSignedData,
+		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: cmsExtraInSignedDataInner},
+	})
+	var firstSI asn1.RawValue
+	_, _ = asn1.Unmarshal(cmsValidSD.SignerInfos.Bytes, &firstSI)
+	extraSIBytes, _ := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: append(append([]byte{}, firstSI.Bytes...), extraField...)})
+	cmsExtraInSignerInfoSD := cmsValidSD
+	cmsExtraInSignerInfoSD.SignerInfos = asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true, Bytes: extraSIBytes}
+	cmsExtraInSignerInfoSDBytes, _ := asn1.Marshal(cmsExtraInSignerInfoSD)
+	cmsExtraInSignerInfo, _ := asn1.Marshal(testCMSContentInfo{
+		ContentType: oidCMSSignedData,
+		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: cmsExtraInSignerInfoSDBytes},
+	})
+	// Oversized certificates block (> maxCMSCertificatesBytes) must be refused.
+	bigCertOctets, _ := asn1.Marshal(bytes.Repeat([]byte{0x33}, maxCMSCertificatesBytes+1))
+	cmsOversizedCertsSD := cmsValidSD
+	cmsOversizedCertsSD.Certificates = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: bigCertOctets}
+	cmsOversizedCertsSDBytes, _ := asn1.Marshal(cmsOversizedCertsSD)
+	cmsOversizedCerts, _ := asn1.Marshal(testCMSContentInfo{
+		ContentType: oidCMSSignedData,
+		Content:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: cmsOversizedCertsSDBytes},
 	})
 
 	// Structural and content-validation refusals: non-signature bytes, bad part
@@ -444,6 +576,26 @@ func TestSignedPlainMessageAllowedDuringWarmupAndOutside(t *testing.T) {
 			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(cmsWrongOID) + "\r\n--s--\r\n"),
 		},
 		{
+			"cms extra field inside ContentInfo sequence",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(cmsExtraInContentInfo) + "\r\n--s--\r\n"),
+		},
+		{
+			"cms extra field inside SignedData sequence",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(cmsExtraInSignedData) + "\r\n--s--\r\n"),
+		},
+		{
+			"cms extra field inside SignerInfo sequence",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(cmsExtraInSignerInfo) + "\r\n--s--\r\n"),
+		},
+		{
+			"cms oversized certificates block",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(cmsOversizedCerts) + "\r\n--s--\r\n"),
+		},
+		{
+			"openssl cms -sign -stream BER indefinite length",
+			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhello world\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + opensslCMSSignStreamBER + "\r\n--s--\r\n"),
+		},
+		{
 			"disguised exe filename on valid signature",
 			[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"invoice.exe\"\r\nContent-Disposition: attachment; filename=\"invoice.exe\"\r\n\r\n" + armoredSig + "\r\n--s--\r\n"),
 		},
@@ -478,6 +630,60 @@ func TestSignedPlainMessageAllowedDuringWarmupAndOutside(t *testing.T) {
 				t.Fatalf("warmup: got %v, want ErrWarmupFiles", err)
 			}
 			if _, err := Check(context.Background(), c, one("a@outside.test", tc.raw), []string{"local.test"}, false); err != ErrFiles {
+				t.Fatalf("outside: got %v, want ErrFiles", err)
+			}
+		})
+	}
+}
+
+func TestRejectUnsupportedPacketAfterDetachedSignature(t *testing.T) {
+	c, _ := fixture(t, cleanVerdict)
+	identity, err := pgpmailtest.GenerateIdentity("Packet test", "b@local.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedPGP, err := pgpmailtest.SignMIME(plain("hello"), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := armor.Decode(strings.NewReader(extractSignatureBody(t, signedPGP)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binarySig, err := io.ReadAll(block.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unsupported/private OpenPGP packet (new-format tag 61 = 0xc0|61 = 0xfd, length 12).
+	unsupportedPkt := append([]byte{0xfd, 12}, []byte("hidden-bytes")...)
+	// New-format tag 2 with partial body length (0xc2, 0xe0 = 1 byte partial, 0x00 = 0 end).
+	partialLenPkt := []byte{0xc2, 0xe0, 0x04, 0x00}
+	// Old-format tag 2 with indeterminate length (0x80 | (2<<2) | 3 = 0x8b).
+	indeterminatePkt := append([]byte{0x8b}, binarySig[2:]...)
+
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"armored sig plus unsupported tag-61 packet", append(append([]byte{}, binarySig...), unsupportedPkt...)},
+		{"binary sig plus unsupported tag-61 packet", append(append([]byte{}, binarySig...), unsupportedPkt...)},
+		{"sig plus partial-length tag-2 packet", append(append([]byte{}, binarySig...), partialLenPkt...)},
+		{"indeterminate-length old-format tag-2 packet", indeterminatePkt},
+		{"sig plus trailing byte", append(append([]byte{}, binarySig...), 0x00)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sigPart string
+			if strings.HasPrefix(tc.name, "binary") {
+				sigPart = "Content-Type: application/pgp-signature; name=\"signature.sig\"\r\nContent-Disposition: attachment; filename=\"signature.sig\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(tc.raw)
+			} else {
+				sigPart = "Content-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n" + armorPGPBlock(t, "PGP SIGNATURE", tc.raw)
+			}
+			msg := []byte("From: b@local.test\r\nTo: a@outside.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhello\r\n--s\r\n" + sigPart + "\r\n--s--\r\n")
+			if _, err := Check(context.Background(), c, one("a@local.test", msg), []string{"local.test"}, true); err != ErrWarmupFiles {
+				t.Fatalf("warmup: got %v, want ErrWarmupFiles", err)
+			}
+			if _, err := Check(context.Background(), c, one("a@outside.test", msg), []string{"local.test"}, false); err != ErrFiles {
 				t.Fatalf("outside: got %v, want ErrFiles", err)
 			}
 		})
