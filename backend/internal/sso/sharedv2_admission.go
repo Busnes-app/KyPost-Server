@@ -82,11 +82,12 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		br1 := c.SendBatch(wait, &b1)
 		var org, scope string
 		err := func() error {
-			if _, err := br1.Exec(); err != nil {
-				return err
-			}
-			if _, err := br1.Exec(); err != nil {
-				return mapFenceBatchErr(ctx, wait, rootMeta.fenceKind, err)
+			// The server flushes the batch's results only at its Sync, so a
+			// fence wait past the deadline can surface on any earlier result.
+			for range 2 {
+				if _, err := br1.Exec(); err != nil {
+					return mapFenceBatchErr(ctx, wait, rootMeta.fenceKind, err)
+				}
 			}
 			if _, err := br1.Exec(); err != nil {
 				return mapFenceBatchErr(ctx, wait, subFenceKind, err)

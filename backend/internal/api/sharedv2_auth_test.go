@@ -77,6 +77,15 @@ func TestAuthSnapshotSharedReadsOnlyTheSessionsScope(t *testing.T) {
 		t.Fatalf("org B session: user %q, subscriber %q, org %+v, err %v", snap.user.ID, snap.me.subscriberID, snap.org, err)
 	}
 
+	// A record whose org disagrees with the binding the session resolved
+	// through is not the session's account.
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_volumes.accounts SET record = $1 WHERE id = 'u2'`, account("u2", "orgA")); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := s.readAuthSnapshotShared(ctx, "tok2", false, false); err != nil || snap.userFound || snap.userErr == nil {
+		t.Fatalf("mismatched org: found %t, userErr %v, err %v", snap.userFound, snap.userErr, err)
+	}
+
 	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_volumes.documents (root, path, owner, body, updated_at) VALUES ('state', $1, NULL, '\x00', 0)`, sso.NativeRestoreHoldFile); err != nil {
 		t.Fatal(err)
 	}

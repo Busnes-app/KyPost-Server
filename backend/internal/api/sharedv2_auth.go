@@ -159,9 +159,13 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		case err != nil:
 			return err
 		default:
-			if u, decErr := users.DecodeAccountRow(id, name, issuer, subject, record); decErr != nil {
+			switch u, decErr := users.DecodeAccountRow(id, name, issuer, subject, record); {
+			case decErr != nil:
 				snap.userErr = decErr
-			} else {
+			case u.OrgID != org:
+				// The record must agree with the binding the session resolved through.
+				snap.userErr = errors.New("account org disagrees with its binding")
+			default:
 				snap.userFound, snap.user = true, u
 			}
 			if orgStatus.Valid {
