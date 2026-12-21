@@ -52,6 +52,39 @@ it is safe and is how keys rotate: keys absent from the files are deactivated.
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
 refused.
 
+### Body size histogram
+
+`kypost-server body-size-histogram -corpus synthetic|real -mail-rate N
+-read-rate N` measures the stored message body sizes of a hosted PostgreSQL
+install and models each candidate `KYPOST_BODY_OBJECT_THRESHOLD`
+([CONFIGURATION.md](CONFIGURATION.md)) against them. The hosted build runs it.
+It prints JSON aggregates (no org, mailbox or message identifier). Run it as the
+runtime role (the runtime `KYPOST_DATABASE_URL`) from the same image version as
+the servers: it refuses bad flags before connecting, then runs the database
+startup check (`dbbackend.Check`, which creates the `citext` extension and the
+catalog if they are missing), and measures in read-only transactions. A database
+error is reported as a fixed message with its SQLSTATE, never the driver's text,
+which can name a mailbox's schema; run it again.
+
+- `-corpus` (required): `synthetic` for generated test mail, `real` for
+  customers' mail. The report carries it.
+- `-mail-rate`: messages stored per second (above 0); `-read-rate`: bodies read
+  per second (0 or more). Both are at most 100000, and model the request rate
+  and how fast the disk fills.
+- `-max-schemas` (default 5000): refuses a catalog with more mailbox schemas
+  instead of reading part of it. `-statement-timeout` (default 30s, at least
+  1ms) bounds each read of 32 schemas.
+
+A mailbox moved, deleted or being prepared between the listing and its read
+fails the run with a count; run it again.
+
+For each candidate (8, 16, 32, 64, 128 and 256 KiB) it reports the share of
+messages and bytes that would be objects, billable bytes with the 64 KiB
+minimum, database bytes left, PUT and GET per second against the 750 per
+second cap, and days until a 75 GB and a 160 GB disk fills from empty. Sizes
+are the sealed bodies as stored; row overhead, indexes and WAL are not counted.
+The measurement informs the launch default; it does not set it.
+
 ## Updating KyPost
 
 KyPost checks GitHub releases hourly. When a newer KyPost release is found, it

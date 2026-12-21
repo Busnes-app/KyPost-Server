@@ -37,8 +37,59 @@ func TestSingleRefusesObjectStorage(t *testing.T) {
 		}
 	}
 	clearS3(t)
+	t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", "65536")
+	if _, _, err := Tenancy(); err == nil || !strings.Contains(err.Error(), "KYPOST_BODY_OBJECT_THRESHOLD") {
+		t.Errorf("threshold in single mode: %v", err)
+	}
+	t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", "")
 	if _, _, err := Tenancy(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The threshold defaults to 128 KiB, accepts 8 KiB to 4 MiB and refuses 0, anything outside
+// and anything that is not a whole number of bytes.
+func TestObjectThreshold(t *testing.T) {
+	for raw, want := range map[string]int{"": 128 << 10, " 8192 ": 8 << 10, "65536": 64 << 10, "4194304": 4 << 20} {
+		t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", raw)
+		if got, err := ObjectThreshold(); err != nil || got != want {
+			t.Errorf("%q: %d, %v; want %d", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"0", "8191", "4194305", "-1", "64k", "1e5"} {
+		t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", raw)
+		if _, err := ObjectThreshold(); err == nil || !strings.Contains(err.Error(), "8 KiB") {
+			t.Errorf("%q accepted: %v", raw, err)
+		}
+	}
+	// A multi start refuses it with the rest of its tenancy, before any store opens.
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_STAFF_ORG_ID", "0b8f4d2e-6c1a-4e3b-9f7d-5a2c8e1b4d60")
+	t.Setenv("KY_CELLS", "test-1")
+	if _, _, err := Tenancy(); err == nil || !strings.Contains(err.Error(), "KYPOST_BODY_OBJECT_THRESHOLD") {
+		t.Errorf("multi start with threshold 0: %v", err)
+	}
+	// Compose passes an unset variable as empty: in multi mode that is the default.
+	t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", " ")
+	if mode, _, err := Tenancy(); err != nil || mode != TenancyMulti {
+		t.Errorf("multi start with an empty threshold: %q %v", mode, err)
+	}
+	if got, err := ObjectThreshold(); err != nil || got != DefaultObjectThreshold {
+		t.Errorf("empty threshold: %d %v", got, err)
+	}
+}
+
+// Compose passes an unset variable as empty: a single-mode start does not refuse it.
+func TestSingleAcceptsAnEmptyObjectThreshold(t *testing.T) {
+	t.Setenv("KYPOST_TENANCY", "")
+	t.Setenv("KYPOST_STAFF_ORG_ID", "")
+	t.Setenv("KY_CELLS", "")
+	clearS3(t)
+	for _, v := range []string{"", " "} {
+		t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", v)
+		if mode, _, err := Tenancy(); err != nil || mode != TenancySingle {
+			t.Errorf("%q in single mode: %q %v", v, mode, err)
+		}
 	}
 }
 

@@ -20,11 +20,25 @@ import (
 
 // Message bodies in object storage, multi mode only
 // (docs/superpowers/specs/2026-11-22-multi-host-replicas-design.md, "MH11 object storage,
-// amended"). A body of ObjectThreshold bytes or more is written to the bucket before its
-// row commits; the row keeps raw empty and a bodies row names the object.
+// amended"). A body at or over the threshold (ObjectThreshold, or KYPOST_BODY_OBJECT_THRESHOLD
+// in a multi process) is written to the bucket before its row commits; the row keeps raw empty
+// and a bodies row names the object.
 
 // ObjectThreshold is the smallest body that goes to object storage (spec default).
 const ObjectThreshold = 128 << 10
+
+// objectThreshold is the threshold in force: ObjectThreshold, or the process's
+// KYPOST_BODY_OBJECT_THRESHOLD (SetObjectThreshold).
+var objectThreshold = ObjectThreshold
+
+// SetObjectThreshold sets the smallest body later stores write to object storage; 0 restores
+// ObjectThreshold. Like SetObjectBodies, only a multi process calls it, before any store opens.
+func SetObjectThreshold(n int) {
+	if n <= 0 {
+		n = ObjectThreshold
+	}
+	objectThreshold = n
+}
 
 // BodyRetention keeps an expunged or unnamed object, so any capsule within the capsule
 // retention restores with every body. Spec default until K open question 7 fixes it.
@@ -75,7 +89,7 @@ type pendingBody struct {
 // the upload, and returns what the row keeps in raw: the body itself, or empty. always
 // stores it there whatever its size (a keyless owner's mail, atRest).
 func (s *Store) stash(ctx context.Context, raw []byte, always bool) ([]byte, *pendingBody, error) {
-	if s.objects == nil || len(raw) < ObjectThreshold && !always {
+	if s.objects == nil || len(raw) < objectThreshold && !always {
 		return raw, nil, nil
 	}
 	id, err := vol.NewObjectID()
