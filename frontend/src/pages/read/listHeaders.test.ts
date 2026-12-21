@@ -79,7 +79,7 @@ describe("listSnippet", () => {
     for (const [input] of parse.mock.calls) expect(input).not.toContain("<");
     parse.mockRestore();
   });
-  it("escapes nested and fragmented tags that one pass of tag removal would reassemble", () => {
+  it("leaves nested and fragmented tags as plain text, never markup", () => {
     const parse = vi.spyOn(DOMParser.prototype, "parseFromString");
     const snippet = listSnippet('<p>a<scr<script>ipt>alert(1)</script> b <<img src=x>img src="https://tracker.example/g.gif"> c &lt;3</p>', "html");
     expect(parse).toHaveBeenCalled();
@@ -88,8 +88,19 @@ describe("listSnippet", () => {
       expect(input).not.toContain(">");
     }
     // Plain text: what was left of the fragments shows as characters, never as markup.
-    expect(snippet).toBe('aimg src="https://tracker.example/g.gif"> c <3');
+    expect(snippet).toBe('aipt>alert(1) b <img src="https://tracker.example/g.gif"> c <3');
     parse.mockRestore();
+  });
+  it("keeps bare angle brackets in text and skips unclosed markup to the end, in one pass", () => {
+    expect(listSnippet("<p>a > b < c, 1<2</p><div>x</div>", "html")).toBe("a > b < c, 1<2 x");
+    // Sender-written input with nothing closed: everything after the first
+    // opener is markup. Large on purpose; each search starts past the last.
+    const many = (s: string) => s.repeat(20_000);
+    expect(listSnippet(`<p>head</p>${many("x <script")}`, "html")).toBe("head x");
+    expect(listSnippet(`<p>head</p>${many("y <!--")}`, "html")).toBe("head y");
+    expect(listSnippet(`<p>head</p><script>${many("</script")}`, "html")).toBe("head");
+    expect(listSnippet(`<p>head</p>${many("<a")}`, "html")).toBe("head");
+    expect(listSnippet(`<p>head</p>${many("<style>s</style>z ")}`, "html")).toBe(`head${" z".repeat(98)}`);
   });
 });
 

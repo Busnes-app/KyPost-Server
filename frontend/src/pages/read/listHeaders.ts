@@ -78,24 +78,66 @@ export function listHeaders(key: string): ListHeaders | undefined {
   return cache.get(key) ?? undefined;
 }
 
+// Elements whose content is not text to show, skipped to their end tag.
+// Not <head>: its end tag is optional, and what it holds (title, style,
+// script) is skipped here anyway.
+const SKIPPED = new Map(["style", "script", "template", "noscript", "title", "textarea", "xmp"].map((name) => [name, new RegExp(`</${name}\\b`, "gi")]));
+// Blocks and breaks end a word: "there" and "you" must not glue together.
+const BLOCKS = new Set("address article aside blockquote br dd div dl dt footer h1 h2 h3 h4 h5 h6 header hr li ol p pre section table td th tr ul".split(" "));
+const TAG_NAME = /\/?([a-z][a-z0-9-]*)?/iy;
+
+/**
+ * The text of an HTML body with every tag left out and every remaining "<"
+ * and ">" escaped, for DOMParser to decode entities in and nothing more.
+ * One pass that only appends: each search starts past the last, and a
+ * missing end ends the input, so sender-written markup stays linear.
+ */
+function htmlText(html: string): string {
+  let out = "";
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    out += html.slice(i, lt < 0 ? html.length : lt).replaceAll(">", "&gt;");
+    if (lt < 0) break;
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      out += " ";
+      i = end < 0 ? html.length : end + 3;
+      continue;
+    }
+    if (!/[a-z/!?]/i.test(html[lt + 1] ?? "")) {
+      out += "&lt;";
+      i = lt + 1;
+      continue;
+    }
+    TAG_NAME.lastIndex = lt + 1;
+    const [opened, rawName] = TAG_NAME.exec(html) ?? [""];
+    const name = rawName?.toLowerCase() ?? "";
+    const gt = html.indexOf(">", lt + 1);
+    i = gt < 0 ? html.length : gt + 1;
+    const close = opened.startsWith("/") ? undefined : SKIPPED.get(name);
+    if (close) {
+      close.lastIndex = i;
+      const at = close.exec(html)?.index ?? -1;
+      const closeEnd = at < 0 ? -1 : html.indexOf(">", at);
+      i = closeEnd < 0 ? html.length : closeEnd + 1;
+      out += " ";
+    } else if (BLOCKS.has(name)) {
+      out += " ";
+    }
+  }
+  return out;
+}
+
 /** One line of plain text, like the server's inboxPreview: HTML reduced to its text, no markup kept. */
 export function listSnippet(body: string, mode?: string): string {
   let text = body.slice(0, SNIPPET_INPUT);
   if (resolveBodyMode(text, mode) === "html") {
     // The message's markup never becomes elements here, so nothing in it
     // (an <img>, a srcset, a stylesheet) is fetched before the user opens it
-    // and allows remote images. Tags go by pattern, in one pass; whatever
-    // that leaves or reassembles ("<scr<script>ipt>") is then escaped, every
-    // "<" and ">", so DOMParser gets plain text and only decodes entities.
-    const plain = text
-      .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
-      .replace(/<(head|style|script|template|noscript|title|textarea|xmp)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, " ")
-      // Blocks and breaks end a word: "there" and "you" must not glue together.
-      .replace(/<\/?(?:address|article|aside|blockquote|br|dd|div|dl|dt|footer|h[1-6]|header|hr|li|ol|p|pre|section|table|td|th|tr|ul)\b[^>]*>?/gi, " ")
-      .replace(/<[a-z/!?][^>]*>?/gi, "")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-    text = new DOMParser().parseFromString(plain, "text/html").body?.textContent ?? "";
+    // and allows remote images: DOMParser only ever gets htmlText's
+    // tag-free text, and only decodes its entities.
+    text = new DOMParser().parseFromString(htmlText(text), "text/html").body?.textContent ?? "";
   }
   return Array.from(text.replace(/\p{Cc}/gu, " ").split(/\s+/).filter(Boolean).join(" ")).slice(0, SNIPPET_RUNES).join("");
 }

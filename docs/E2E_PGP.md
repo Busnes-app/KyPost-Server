@@ -1198,7 +1198,7 @@ them one at a time (`decryptForList`: no signature check, no attachment
 decoded) and shows the protected Subject, a snippet of the body, and the name
 of a protected From whose address is the outer sender's, else the user's own
 contact name for a bare sender address. The snippet is cut from the HTML
-by pattern, never parsed into elements, so listing a message loads none of
+by a single-pass scanner, never parsed into elements, so listing a message loads none of
 its remote images or styles. These live only in page memory
 (`pages/read/listHeaders.ts`), cleared when the vault locks (a decrypt still
 running then cannot refill them); nothing is
