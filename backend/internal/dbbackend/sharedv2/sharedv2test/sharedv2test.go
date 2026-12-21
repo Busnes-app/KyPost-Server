@@ -38,6 +38,7 @@ type Env struct {
 	SuperURL string
 	Super    *pgx.Conn
 	Purge    ed25519.PrivateKey // signs purge orders for key 1, cell "testcell"
+	ScopeKey dbbackend.ScopeKey // key 1, the runtime's capability and proof key
 }
 
 // Setup provisions a fresh database, skipping without KYPOST_TEST_DATABASE_URL.
@@ -82,6 +83,7 @@ func Setup(t testing.TB) *Env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	e.ScopeKey = keys[0]
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	e.Purge = priv
 	if e.Super, err = pgx.Connect(context.Background(), e.SuperURL); err != nil {

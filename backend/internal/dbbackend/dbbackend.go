@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -210,6 +211,14 @@ func checkServer(ctx context.Context, db *sql.DB) error {
 // database redesign): this build's stores serve only the per-store schema layout.
 var ErrSharedLayout = errors.New("this database uses the shared_v2 storage layout, which this build's stores do not serve yet; run a shared_v2 release")
 
+var sharedLayoutSeen atomic.Bool
+
+// SharedLayoutSeen reports whether this process found a database recording
+// the shared_v2 layout. The replica fingerprint derives its rls-scope.key
+// requirement from it, so once the cutover lets such a database open, the
+// key is required without another change.
+func SharedLayoutSeen() bool { return sharedLayoutSeen.Load() }
+
 // checkLayout is the storage_layout fence: kypost_state.meta records
 // storage_layout = shared_v2 once a database is provisioned for shared tables
 // (kypost-server shared-v2 provision), and every store open then refuses.
@@ -226,6 +235,7 @@ func checkLayout(ctx context.Context, db *sql.DB) error {
 	case err != nil:
 		return fmt.Errorf("reading the storage layout: %w", err)
 	case layout == "shared_v2":
+		sharedLayoutSeen.Store(true)
 		return ErrSharedLayout
 	default:
 		return fmt.Errorf("unknown storage layout %q", layout)

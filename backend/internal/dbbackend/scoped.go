@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -186,6 +187,16 @@ type TxOptions struct {
 	// UserStateWrite) in the same round trip, for multi-table mutations. Pure
 	// flag flips leave it off.
 	Lock bool
+	// LockWait, when set, bounds every lock wait in the transaction (the entity
+	// lock included) with lock_timeout; a wait past it fails with SQLSTATE
+	// 55P03, which IsLockWait reports.
+	LockWait time.Duration
+}
+
+// IsLockWait reports a lock wait that ran past TxOptions.LockWait.
+func IsLockWait(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
 }
 
 // ScopedTx runs fn in one READ COMMITTED transaction on the shared pool whose
@@ -252,6 +263,11 @@ func sharedTx(ctx context.Context, url string, begin func(*pgx.Conn) (string, er
 		tx, err := c.BeginTx(ctx, pgx.TxOptions{BeginQuery: begin})
 		if err != nil {
 			_, _ = c.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+			// A server-reported error (a lock wait, say) cannot quote the
+			// client's URL; keep it typed so callers can tell it apart.
+			if pgErr := (*pgconn.PgError)(nil); errors.As(err, &pgErr) {
+				return false, pgErr
+			}
 			return false, scrub(err, url)
 		}
 		if err := fn(ctx, tx); err != nil {
@@ -287,11 +303,121 @@ func Rescope(ctx context.Context, tx pgx.Tx, s Scope) error {
 	if err != nil {
 		return err
 	}
-	exp := time.Now().Add(CapabilityTTL).Unix()
-	_, err = tx.Exec(ctx, `SELECT pg_catalog.set_config('kypost.cap_kind', $1, true), pg_catalog.set_config('kypost.org_id', $2, true),
- pg_catalog.set_config('kypost.entity_id', $3, true), pg_catalog.set_config('kypost.cap_exp', $4, true),
- pg_catalog.set_config('kypost.cap_sig', $5, true)`, string(s.Kind), s.OrgID, s.EntityID, strconv.FormatInt(exp, 10), key.sign(s, exp))
+	q, args := bindSQL(key, s)
+	_, err = tx.Exec(ctx, q, args...)
 	return err
+}
+
+const bindQuery = `SELECT pg_catalog.set_config('kypost.cap_kind', $1, true), pg_catalog.set_config('kypost.org_id', $2, true),
+ pg_catalog.set_config('kypost.entity_id', $3, true), pg_catalog.set_config('kypost.cap_exp', $4, true),
+ pg_catalog.set_config('kypost.cap_sig', $5, true)`
+
+func bindSQL(key ScopeKey, s Scope) (string, []any) {
+	exp := time.Now().Add(CapabilityTTL).Unix()
+	return bindQuery, []any{string(s.Kind), s.OrgID, s.EntityID, strconv.FormatInt(exp, 10), key.sign(s, exp)}
+}
+
+// BootstrapBegin opens a BootstrapConn transaction.
+const BootstrapBegin = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
+
+// BootstrapConn lends fn one connection of the shared pool for a read-only
+// transaction that starts with no capability, for a request that carries
+// only a credential (a session token, a sign-in identity). fn queues
+// BootstrapBegin at the head of its first batch, beside a bootstrap resolver
+// (kypost_state.sys_resolve_session, kypost_volumes.sys_resolve_login). The
+// resolver binds the transaction to the one scope the credential belongs to,
+// in SQL, and returns it (read it with ResolvedScope); the runtime cannot
+// bind a bootstrap transaction to anything else. fn ends the transaction with
+// ROLLBACK, so resolving costs no round trip of its own. Until a resolver
+// matches, RLS admits no tenant row. The connection is fully reset on release.
+func BootstrapConn(ctx context.Context, fn func(context.Context, *pgx.Conn) error) error {
+	sel := current()
+	if sel.err != nil {
+		return sel.err
+	}
+	if sel.url == "" {
+		return errors.New("dbbackend: bootstrap transactions need PostgreSQL")
+	}
+	mu.Lock()
+	pool, err := sharedLocked(sel.url)
+	mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return pgdialect.WithCleanReadOnlyPGX(ctx, pool, func(ctx context.Context, c *pgx.Conn) (bool, error) {
+		return false, fn(ctx, c)
+	})
+}
+
+// Resolver proofs: a bootstrap resolver binds only for a caller that proves
+// it holds the scope key (kypost_rls.verify_proof), so SQL run as the kypost
+// role alone, which cannot read the key, cannot name an identity and bind
+// it. Pass the returned expiry and proof as the resolver's last two
+// arguments, in the same transaction, within ProofTTL.
+const (
+	ProofTTL     = 25 * time.Second // the database accepts at most 30 s ahead
+	proofSession = "session-v1"
+	proofLogin   = "login-v1"
+)
+
+// SessionProof proves the runtime resolves tokenHash
+// (kypost_state.sys_resolve_session).
+func SessionProof(tokenHash string) (exp int64, proof string, err error) {
+	return resolverProof(proofSession, tokenHash)
+}
+
+// LoginProof proves the runtime resolves this sign-in for kind
+// (kypost_volumes.sys_resolve_login).
+func LoginProof(issuer, subject, username string, kind ScopeKind) (exp int64, proof string, err error) {
+	return resolverProof(proofLogin, issuer, subject, username, string(kind))
+}
+
+func resolverProof(label string, fields ...string) (int64, string, error) {
+	key, err := signingKey()
+	if err != nil {
+		return 0, "", err
+	}
+	exp := time.Now().Add(ProofTTL).Unix()
+	m := hmac.New(sha256.New, key.Secret)
+	m.Write(proofInput(label, exp, key.ID, fields...))
+	return exp, strconv.Itoa(int(key.ID)) + "." + hex.EncodeToString(m.Sum(nil)), nil
+}
+
+// proofInput is verify_proof's MAC input: the label and each field
+// length-prefixed, then the expiry and key ID. Its 4-byte length prefix
+// keeps it apart from capabilityInput, which starts "v1".
+func proofInput(label string, exp int64, kid int16, fields ...string) []byte {
+	var b []byte
+	for _, f := range append([]string{label}, fields...) {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(f)))
+		b = append(b, f...)
+	}
+	b = binary.BigEndian.AppendUint64(b, uint64(exp))
+	return binary.BigEndian.AppendUint16(b, uint16(kid))
+}
+
+// ErrResolverRows reports a bootstrap resolver that returned more than one
+// row; the resolvers return at most one, so this never picks among them.
+var ErrResolverRows = errors.New("dbbackend: a bootstrap resolver returned more than one row")
+
+// ResolvedScope reads a bootstrap resolver's result: the one (org, scope) it
+// bound, or ok false when it matched nothing. More than one row is
+// ErrResolverRows.
+func ResolvedScope(rows pgx.Rows) (org, scope string, ok bool, err error) {
+	defer rows.Close()
+	for rows.Next() {
+		if ok {
+			return "", "", false, ErrResolverRows
+		}
+		if err := rows.Scan(&org, &scope); err != nil {
+			return "", "", false, err
+		}
+		ok = true
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", false, err
+	}
+	return org, scope, ok, nil
 }
 
 func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (string, error) {
@@ -315,6 +441,9 @@ func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (stri
 	fmt.Fprintf(&b, "; SELECT pg_catalog.set_config('kypost.cap_kind', '%s', true), pg_catalog.set_config('kypost.org_id', '%s', true),"+
 		" pg_catalog.set_config('kypost.entity_id', '%s', true), pg_catalog.set_config('kypost.cap_exp', '%d', true),"+
 		" pg_catalog.set_config('kypost.cap_sig', '%s', true)", s.Kind, org, entity, exp, sig)
+	if o.LockWait > 0 {
+		fmt.Fprintf(&b, "; SELECT pg_catalog.set_config('lock_timeout', '%dms', true)", o.LockWait.Milliseconds())
+	}
 	if o.Lock {
 		scope := pgdialect.MailboxWrite
 		if s.Kind == ScopeState {

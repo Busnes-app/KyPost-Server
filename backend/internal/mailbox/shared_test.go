@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 const org = "orgA"
@@ -639,5 +640,41 @@ func TestSharedPurgeErasesStoreRows(t *testing.T) {
 	}
 	if err := mailbox.PrepareShared(ctx, org, owner("mbxA"), limits, true); err == nil {
 		t.Fatal("re-prepared a purged mailbox")
+	}
+}
+
+// A directory-sync preparation waits at most PrepareFenceWait for a mailbox
+// whose lock another transaction holds, then fails as a fence wait that
+// marks the request busy (withPoolBusy answers 503 with Retry-After),
+// and succeeds once the lock is free.
+func TestPrepareSharedFenceWaitIsBounded(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx := context.Background()
+	holding, release, held := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		held <- dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: org, EntityID: "mbxF"},
+			dbbackend.TxOptions{Lock: true}, func(context.Context, pgx.Tx) error {
+				close(holding)
+				<-release
+				return nil
+			})
+	}()
+	<-holding
+	start := time.Now()
+	reqCtx, busy := dbbackend.TrackBusy(ctx)
+	err := mailbox.PrepareShared(reqCtx, org, owner("mbxF"), limits, true)
+	waited := time.Since(start)
+	close(release)
+	if herr := <-held; herr != nil {
+		t.Fatal(herr)
+	}
+	if !errors.Is(err, state.ErrFenceWait) || !busy() {
+		t.Fatalf("preparing a held mailbox: %v (busy %t), want ErrFenceWait and a 503", err, busy())
+	}
+	if waited < mailbox.PrepareFenceWait-100*time.Millisecond || waited > mailbox.PrepareFenceWait+2*time.Second {
+		t.Fatalf("waited %v for the held mailbox, want about %v", waited, mailbox.PrepareFenceWait)
+	}
+	if err := mailbox.PrepareShared(ctx, org, owner("mbxF"), limits, true); err != nil {
+		t.Fatalf("preparing once the lock is free: %v", err)
 	}
 }
