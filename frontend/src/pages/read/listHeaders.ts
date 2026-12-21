@@ -13,8 +13,9 @@ import type { InboxEmail } from "./types";
 // lists only the outer placeholder Subject and sends no preview for encrypted
 // mail, and must never see these.
 //
-// Held in this module's memory only, never in storage: gone on reload, and
-// cleared the moment the vault locks (which sign-out does). A row shows the
+// Held in this module's memory only, never in storage: gone on reload,
+// cleared the moment the vault locks (which sign-out does), and when the
+// list moves to another mailbox or account. Folders of one mailbox share it. A row shows the
 // placeholder while it waits, when it failed, and above LIST_DECRYPT_MAX.
 
 export type ListHeaders = { subject?: string; from?: string; snippet: string };
@@ -53,13 +54,20 @@ function notify() {
   }, 16);
 }
 
-onVaultChange((unlocked) => {
-  if (unlocked) return;
+/** Forgets every row and outdates every decrypt still running. */
+function forget() {
   cache.clear();
   pending = [];
   generation++;
   notify();
+}
+
+onVaultChange((unlocked) => {
+  if (!unlocked) forget();
 });
+
+/** The account and mailbox the cache holds rows for. */
+let scope: string | undefined;
 
 /** The row's key: UIDs are folder-local and can be reused, so time and sender pin the message. */
 export function listKey(box: string, folder: string, item: Pick<InboxEmail, "messageId" | "atUtc" | "sender">): string {
@@ -211,8 +219,9 @@ async function run(job: Job, gen: number) {
  * Decrypts the given rows' headers, in order, replacing whatever earlier rows
  * were still waiting: only what is on screen is worth the work. Encrypted rows
  * only, and only while the vault is open; nothing prompts for an unlock.
+ * `account` is the signed-in user: another one, or another `box`, starts empty.
  */
-export function useListHeaders(box: string, folder: string, items: InboxEmail[], unlocked: boolean): number {
+export function useListHeaders(account: string, box: string, folder: string, items: InboxEmail[], unlocked: boolean): number {
   const seen = useSyncExternalStore(
     (l) => {
       listeners.add(l);
@@ -224,7 +233,10 @@ export function useListHeaders(box: string, folder: string, items: InboxEmail[],
     ? items.filter((item) => item.pgpEncrypted && !item.pgpDecryptError)
     : [];
   const signature = wanted.map((item) => listKey(box, folder, item)).join("\n");
+  const owner = [account, box].join("\u0000");
   useEffect(() => {
+    if (scope !== undefined && scope !== owner) forget();
+    scope = owner;
     pending = wanted
       .map((item) => ({ key: listKey(box, folder, item), folder, box, messageId: item.messageId }))
       .filter((job) => !cache.has(job.key));
@@ -234,7 +246,7 @@ export function useListHeaders(box: string, folder: string, items: InboxEmail[],
     };
     // signature names exactly the rows in `wanted`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signature]);
+  }, [signature, owner]);
   return seen;
 }
 
@@ -244,5 +256,6 @@ export function resetListHeaders() {
   pending = [];
   running.clear();
   decrypting = Promise.resolve();
+  scope = undefined;
   generation++;
 }

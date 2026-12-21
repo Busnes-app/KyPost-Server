@@ -1200,8 +1200,8 @@ of a protected From whose address is the outer sender's, else the user's own
 contact name for a bare sender address. The snippet is cut from the HTML
 by a single-pass scanner, never parsed into elements, so listing a message loads none of
 its remote images or styles. These live only in page memory
-(`pages/read/listHeaders.ts`), cleared when the vault locks (a decrypt still
-running then cannot refill them); nothing is
+(`pages/read/listHeaders.ts`), cleared when the vault locks or the list moves
+to another mailbox or account (a decrypt still running then cannot refill them); nothing is
 written to storage or sent back. A row keeps the placeholder while it waits,
 when it cannot be decrypted, and when its ciphertext is over 2 MiB (main-thread
 cost) until the reader opens it. Sorting and server search still use the

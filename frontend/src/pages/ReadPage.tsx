@@ -839,7 +839,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // browser (read/listHeaders.ts); the server only has the outer placeholder.
   const visibleItems = useMemo(() => (searchMode ? searchResults : pageRows.map((row) => row.lead)), [searchMode, searchResults, pageRows]);
   const vaultOpen = pgpSession?.unlocked === true;
-  useListHeaders(box, listedMailbox, visibleItems, vaultOpen);
+  useListHeaders(auth.userId ?? "", box, listedMailbox, visibleItems, vaultOpen);
   // The user's own names for bare sender addresses, from the hosted address book
   // this browser decrypts (never a server lookup). Read on each unlock, dropped
   // on lock like the decrypted rows; a failed read leaves bare addresses.

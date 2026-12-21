@@ -195,6 +195,30 @@ describe("encrypted rows in the inbox list", () => {
     expect(within(alex).queryByText("Numbers are attached.")).toBeNull();
   });
 
+  it("keep the placeholder when the vault locks and unlocks again before a reader decrypt finishes", async () => {
+    // The list's own decrypts never finish here, and only the reader decrypts
+    // started before the lock ever do: the row can fill only from a stale result.
+    const finishes: ((v: unknown) => void)[] = [];
+    let stale = true;
+    decryptMessage.mockImplementation(() => new Promise((resolve) => { if (stale) finishes.push(resolve); }));
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={["/"]}><ReadPage /></MemoryRouter>);
+    await user.click(await screen.findByText("alex@example.com"));
+    await waitFor(() => expect(decryptMessage).toHaveBeenCalled());
+
+    act(() => vault.set(false));
+    stale = false;
+    act(() => vault.set(true));
+    await act(async () => {
+      for (const finish of finishes) finish({ body: "<p>Numbers are attached.</p>", bodyMode: "html", protectedHeaders: { subject: "Quarterly plan" }, signed: false, verified: false, attachments: [] });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    const alex = listRow("alex@example.com");
+    expect(within(alex).getByText(PLACEHOLDER)).toBeTruthy();
+    expect(within(alex).queryByText("Quarterly plan")).toBeNull();
+    expect(within(alex).queryByText("Numbers are attached.")).toBeNull();
+  });
+
   it("read the contact names once the vault unlocks, not only at mount", async () => {
     vault.unlocked = false;
     render(<MemoryRouter initialEntries={["/"]}><ReadPage /></MemoryRouter>);

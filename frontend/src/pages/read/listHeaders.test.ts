@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 
 // The inbox row of a client-protected message: decrypted here, cached in
 // memory only, placeholder while waiting or after a failure.
@@ -13,7 +13,7 @@ vi.mock("../../api/client", () => ({
 const decryptForList = vi.fn();
 vi.mock("../../lib/pgpClient", () => ({ decryptForList: (payload: string) => decryptForList(payload) }));
 
-const session = vi.hoisted(() => ({ client: true, locked: false, vaultOpen: true }));
+const session = vi.hoisted(() => ({ client: true, locked: false, vaultOpen: true, account: "me@example.com" }));
 vi.mock("../../lib/pgpSession", () => ({
   isClientProtected: () => session.client,
   needsUnlock: () => session.client && session.locked
@@ -49,13 +49,18 @@ beforeEach(() => {
   session.client = true;
   session.locked = false;
   session.vaultOpen = true;
+  session.account = "me@example.com";
   getJSON.mockImplementation((url: string) => Promise.resolve({ encryptedPayload: `cipher:${new URL(url, "http://x").searchParams.get("messageId")}` }));
   decryptForList.mockImplementation((payload: string) =>
     Promise.resolve({ protectedHeaders: { subject: `Real ${payload.slice(7)}` }, body: `<p>Hello <b>${payload.slice(7)}</b></p><style>p{}</style>`, bodyMode: "html" })
   );
 });
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  // Unmount every hook: a mounted one re-renders on the next test's updates.
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("listSnippet", () => {
   it("flattens html to one line of text without style or script", () => {
@@ -120,7 +125,7 @@ describe("listSenderName", () => {
 describe("useListHeaders", () => {
   it("decrypts the rows on screen and shows their real subject and snippet", async () => {
     const items = [row("1"), row("2"), row("3", { pgpEncrypted: false }), row("4", { pgpDecryptError: "bad" })];
-    renderHook(() => useListHeaders("", "INBOX", items, true));
+    renderHook(() => useListHeaders(session.account, "", "INBOX", items, true));
     await waitFor(() => expect(listHeaders(keyOf(items[1]))?.subject).toBe("Real 2"));
     expect(listHeaders(keyOf(items[0]))).toEqual({ subject: "Real 1", from: undefined, snippet: "Hello 1" });
     // Plain and server-failed rows are never fetched.
@@ -141,7 +146,7 @@ describe("useListHeaders", () => {
       return { protectedHeaders: { subject: "s" }, body: "b", bodyMode: "plain" };
     });
     const items = Array.from({ length: 10 }, (_, i) => row(String(i)));
-    renderHook(() => useListHeaders("", "INBOX", items, true));
+    renderHook(() => useListHeaders(session.account, "", "INBOX", items, true));
     expect(getJSON).toHaveBeenCalledTimes(4);
     for (let i = 0; i < 10; i++) {
       await waitFor(() => expect(releases.length).toBeGreaterThan(i));
@@ -156,7 +161,7 @@ describe("useListHeaders", () => {
     const hold = new Promise(() => {});
     getJSON.mockReturnValue(hold);
     const first = Array.from({ length: 6 }, (_, i) => row(`a${i}`));
-    const { rerender } = renderHook(({ items }) => useListHeaders("", "INBOX", items, true), { initialProps: { items: first } });
+    const { rerender } = renderHook(({ items }) => useListHeaders(session.account, "", "INBOX", items, true), { initialProps: { items: first } });
     expect(getJSON).toHaveBeenCalledTimes(4);
     rerender({ items: [row("b0")] });
     // a4 and a5 were waiting and are no longer wanted; b0 waits for a free slot.
@@ -171,7 +176,7 @@ describe("useListHeaders", () => {
     );
     decryptForList.mockRejectedValue(new Error("no key opens this"));
     const items = [row("bad"), row("big")];
-    const { rerender } = renderHook(({ n }) => useListHeaders("", "INBOX", items.slice(0, n), true), { initialProps: { n: 2 } });
+    const { rerender } = renderHook(({ n }) => useListHeaders(session.account, "", "INBOX", items.slice(0, n), true), { initialProps: { n: 2 } });
     await waitFor(() => expect(getJSON).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(decryptForList).toHaveBeenCalledTimes(1));
     expect(listHeaders(keyOf(items[0]))).toBeUndefined();
@@ -186,21 +191,50 @@ describe("useListHeaders", () => {
 
   it("does nothing while the vault is locked or for a server-protected account", () => {
     session.locked = true;
-    renderHook(() => useListHeaders("", "INBOX", [row("1")], true));
+    renderHook(() => useListHeaders(session.account, "", "INBOX", [row("1")], true));
     session.locked = false;
     session.client = false;
-    renderHook(() => useListHeaders("", "INBOX", [row("1")], true));
+    renderHook(() => useListHeaders(session.account, "", "INBOX", [row("1")], true));
     session.client = true;
-    renderHook(() => useListHeaders("", "INBOX", [row("1")], false));
+    renderHook(() => useListHeaders(session.account, "", "INBOX", [row("1")], false));
     expect(getJSON).not.toHaveBeenCalled();
   });
 
   it("forgets every decrypted row when the vault locks", async () => {
     const items = [row("1")];
-    renderHook(() => useListHeaders("", "INBOX", items, true));
+    renderHook(() => useListHeaders(session.account, "", "INBOX", items, true));
     await waitFor(() => expect(listHeaders(keyOf(items[0]))?.subject).toBe("Real 1"));
     act(() => vault.listener(false));
     expect(listHeaders(keyOf(items[0]))).toBeUndefined();
+  });
+
+  it("forgets one mailbox's rows on a switch to another mailbox or account, and a late job writes nothing", async () => {
+    const [a, late] = [row("1"), row("2")];
+    let finishLate: (v: unknown) => void = () => {};
+    getJSON.mockImplementation((url: string) => {
+      const id = new URL(url, "http://x").searchParams.get("messageId");
+      return id === "2" ? new Promise((resolve) => { finishLate = resolve; }) : Promise.resolve({ encryptedPayload: `cipher:${id}` });
+    });
+    const { rerender } = renderHook(({ box, folder }) => useListHeaders(session.account, box, folder, [a, late], true), { initialProps: { box: "mbx-a", folder: "INBOX" } });
+    await waitFor(() => expect(listHeaders(listKey("mbx-a", "INBOX", a))?.subject).toBe("Real 1"));
+
+    // Another folder of the same mailbox keeps what was decrypted.
+    rerender({ box: "mbx-a", folder: "Archive" });
+    expect(listHeaders(listKey("mbx-a", "INBOX", a))?.subject).toBe("Real 1");
+
+    rerender({ box: "mbx-b", folder: "INBOX" });
+    expect(listHeaders(listKey("mbx-a", "INBOX", a))).toBeUndefined();
+    await act(async () => {
+      finishLate({ encryptedPayload: "cipher:2" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(listHeaders(listKey("mbx-a", "INBOX", late))).toBeUndefined();
+
+    // Same mailbox id, another signed-in account: forgotten too.
+    await waitFor(() => expect(listHeaders(listKey("mbx-b", "INBOX", a))?.subject).toBe("Real 1"));
+    session.account = "other@example.com";
+    rerender({ box: "mbx-b", folder: "INBOX" });
+    expect(listHeaders(listKey("mbx-b", "INBOX", a))).toBeUndefined();
   });
 
   it("drops a reader's result that finishes after the vault locked, even once it is open again", () => {
@@ -220,7 +254,7 @@ describe("useListHeaders", () => {
 
   it("keys a row by mailbox, folder, UID, time and sender so a reused UID is not mislabelled", async () => {
     const items = [row("7")];
-    renderHook(() => useListHeaders("", "INBOX", items, true));
+    renderHook(() => useListHeaders(session.account, "", "INBOX", items, true));
     await waitFor(() => expect(listHeaders(keyOf(items[0]))?.subject).toBe("Real 7"));
     expect(listHeaders(listKey("mbx-1", "INBOX", items[0]))).toBeUndefined();
     expect(listHeaders(listKey("", "Archive", items[0]))).toBeUndefined();
