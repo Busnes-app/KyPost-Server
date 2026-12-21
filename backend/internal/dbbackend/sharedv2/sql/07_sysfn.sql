@@ -426,8 +426,12 @@ $fn$;
 --  - messages expunged before then (body_state 0) that no remaining job's
 --    Sent copy names and no object body still backs: the row goes with its
 --    imported/verdict/replacement/junk/shared-read rows. Its receipt keeps
---    only the replay identity (gateway, delivery, digest, ID): the envelope
---    is cleared, so a late gateway retry is still recognized, never stored.
+--    only the delivery key (gateway, delivery: opaque gateway IDs, never
+--    content); envelope, content digest and message ID are cleared, since
+--    receiving may present that delivery for as long as any bound mailbox's
+--    obligation is open, and a late retry must be answered as delivered,
+--    never stored. Its change events keep revision, ID and removed but lose
+--    the folder name.
 -- At most p_limit of each per call; the usage and mailbox_dirty triggers
 -- fire as for any delete. No row locks: neither state can be left once
 -- reached, and a Sent copy named concurrently fails the delete on its FK
@@ -481,7 +485,9 @@ BEGIN
     DELETE FROM kypost_mail.message_junk_links WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.message_junk_fences WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.message_bodies WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
-    UPDATE kypost_mail.receipts SET envelope = '' WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    UPDATE kypost_mail.receipts SET envelope = '', digest = '', message_id = 0
+        WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    UPDATE kypost_mail.changes SET folder = '' WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.messages WHERE org_id = v_org AND mailbox_id = v_mbx AND id = ANY (v_ids);
     RETURN QUERY SELECT pg_catalog.cardinality(v_ids)::BIGINT, pg_catalog.cardinality(v_jobs)::BIGINT;
 END

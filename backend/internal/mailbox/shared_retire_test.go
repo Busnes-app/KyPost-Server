@@ -111,23 +111,47 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 		org, []int64{recent, live, sent}); n != 3 {
 		t.Fatalf("%d of the recent, live and still-named messages kept, want 3", n)
 	}
-	for _, table := range []string{"messages", "imported", "import_verdicts", "message_junk_links", "message_junk_fences",
-		"shared_reads", "message_bodies", "bodies"} {
-		col := "message_id"
-		if table == "messages" {
-			col = "id"
-		}
-		if n := e.Int(t, `SELECT count(*) FROM kypost_mail.`+table+` WHERE org_id = $1 AND mailbox_id = 'mbxA' AND `+col+` = $2`, org, old); n != 0 {
-			t.Errorf("%s keeps %d rows of the retired message", table, n)
+	// Nothing that names the retired message remains but its bare delivery
+	// key and its change events, and neither holds a content-derived or
+	// personal value. Every table with a message column is checked, so a
+	// table added later is covered too.
+	rows, err := e.Super.Query(ctx, `SELECT c.table_name, c.column_name FROM information_schema.columns AS c
+ JOIN pg_catalog.pg_class AS k ON k.relname = c.table_name AND k.relnamespace = 'kypost_mail'::regnamespace AND NOT k.relispartition
+ WHERE c.table_schema = 'kypost_mail' AND c.column_name IN ('message_id', 'source_id', 'replacement_id', 'sent_id')
+    OR c.table_schema = 'kypost_mail' AND c.table_name = 'messages' AND c.column_name = 'id'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type ref struct{ Table, Column string }
+	refs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ref])
+	if err != nil || len(refs) < 12 {
+		t.Fatalf("message columns = %v, %v", refs, err)
+	}
+	for _, r := range refs {
+		n := e.Int(t, `SELECT count(*) FROM kypost_mail.`+r.Table+` WHERE org_id = $1 AND mailbox_id = 'mbxA' AND `+r.Column+` = $2`, org, old)
+		if r.Table == "changes" {
+			if n == 0 {
+				t.Error("the retired message's change events are gone")
+			}
+			if n := e.Int(t, `SELECT count(*) FROM kypost_mail.changes WHERE org_id = $1 AND mailbox_id = 'mbxA' AND message_id = $2 AND folder <> ''`,
+				org, old); n != 0 {
+				t.Errorf("%d change events of the retired message keep a folder name", n)
+			}
+		} else if n != 0 {
+			t.Errorf("%s.%s still names the retired message in %d rows", r.Table, r.Column, n)
 		}
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.incoming_replacements WHERE org_id = $1 AND mailbox_id = 'mbxA'`, org); n != 0 {
 		t.Error("incoming_replacements keeps the retired source")
 	}
-	// The receipt keeps only its replay identity.
+	// The receipt is the bare delivery key; a kept message's receipt is whole.
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.receipts WHERE org_id = $1 AND mailbox_id = 'mbxA' AND gateway = 'gw' AND delivery = 'd1'
+ AND envelope = '' AND digest = '' AND message_id = 0`, org); n != 1 {
+		t.Fatal("the retired message's receipt is not reduced to its delivery key")
+	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.receipts WHERE org_id = $1 AND mailbox_id = 'mbxA' AND message_id = $2
- AND envelope = '' AND digest <> ''`, org, old); n != 1 {
-		t.Fatal("the retired message's receipt is not kept without its envelope")
+ AND envelope <> '' AND digest <> ''`, org, recent); n != 1 {
+		t.Fatal("a kept message's receipt lost its envelope or digest")
 	}
 	if got := strings.Join(jobsOf(t, e, "mbxA"), ","); got != "j2,j3,j4,j5" {
 		t.Errorf("jobs left = %s, want j2,j3,j4,j5", got)
@@ -142,10 +166,16 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 	usageMatches(t, e, "mbxA")
 	usageMatches(t, e, "mbxB")
 
-	// A late gateway retry of the retired delivery is recognized, not stored again.
-	got, err := a.Import(ctx, receipt("d1"), strings.NewReader(string(msg("subject d1", "body d1"))))
-	if err != nil || got != old {
-		t.Fatalf("replay of a retired delivery = %d, %v; want %d", got, err, old)
+	// A late gateway retry of the retired delivery is answered as delivered
+	// (ID 0) and not stored again, whatever its bytes.
+	for _, body := range []string{"body d1", "other bytes"} {
+		got, err := a.Import(ctx, receipt("d1"), strings.NewReader(string(msg("subject d1", body))))
+		if err != nil || got != 0 {
+			t.Fatalf("replay of a retired delivery = %d, %v; want 0, nil", got, err)
+		}
+	}
+	if ok, err := a.HasReceipt(ctx, "gw", "d1"); err != nil || !ok {
+		t.Fatalf("HasReceipt of a retired delivery = %v, %v", ok, err)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.messages WHERE org_id = $1 AND mailbox_id = 'mbxA'`, org); n != 3 {
 		t.Fatalf("the replay stored a message: %d rows", n)

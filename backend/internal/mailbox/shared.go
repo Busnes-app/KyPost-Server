@@ -186,15 +186,19 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 		if a.gateway != "" {
 			var oldEnvelope, oldDigest, oldCopyID string
 			// A retired message (sys_retire_mailbox_rows) leaves its receipt
-			// with no row to join and its envelope cleared: the digest alone
-			// then recognizes the replay.
+			// as the bare delivery key (envelope and digest empty, message 0):
+			// a replay of that delivery is answered as delivered, ID 0, and
+			// nothing is stored. Callers ignore Import's ID.
 			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, COALESCE(m.copy_id, '') FROM kypost_mail.receipts AS r
  LEFT JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.message_id AND m.mailbox_id = $2
  WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.gateway = $3 AND r.delivery = $4`,
 				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID)
+			if err == nil && oldDigest == "" {
+				return nil
+			}
 			if err == nil {
 				legacyMatch := oldCopyID == "" && a.copy.id == "" && a.copy.digest != "" && oldDigest == a.copy.digest
-				if oldEnvelope != a.envelope && oldEnvelope != "" || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
+				if oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
 					return ErrConflict
 				}
 				return nil
