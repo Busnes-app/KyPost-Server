@@ -1,0 +1,116 @@
+package mailbox
+
+import (
+	"context"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+)
+
+// The tenant-wide discovery queries of the shared_v2 layout (KyPost database
+// redesign PR 3c, spec §2.3 #1–#4): each is one call of an audited system
+// function on a connection holding no capability, returning only the
+// identifiers of mailboxes that have work, so a sweep visits O(changed)
+// mailboxes instead of reading every mailbox's store. The per-mailbox work
+// then runs under that mailbox's own capability. No runtime path calls them
+// until the cutover.
+
+// MailboxRef names one shared_v2 mailbox.
+type MailboxRef struct{ Org, Mailbox string }
+
+// PendingOutbox is a mailbox with outbox work: Due has a delivery whose next
+// attempt is due, Active one being submitted or a Sent copy still reserved.
+type PendingOutbox struct {
+	MailboxRef
+	Due, Active bool
+}
+
+// DirtyMailbox is a mailbox whose poller-visible state changed at Seq.
+type DirtyMailbox struct {
+	MailboxRef
+	Seq int64
+}
+
+// OrgUsageShared is each org's stored usage summed over its active mailboxes
+// (sys_org_usage_totals); an org with none is absent.
+func OrgUsageShared(ctx context.Context, orgs []string) (map[string]Usage, error) {
+	out := make(map[string]Usage, len(orgs))
+	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT org_id, total_records, total_payload_bytes FROM kypost_mail.sys_org_usage_totals($1)`, orgs)
+		if err != nil {
+			return err
+		}
+		var org string
+		var u Usage
+		_, err = pgx.ForEachRow(rows, []any{&org, &u.Records, &u.Bytes}, func() error {
+			out[org] = u
+			return nil
+		})
+		return err
+	})
+	return out, err
+}
+
+// PendingOutboxShared lists up to limit mailboxes with outbox work at now
+// (sys_pending_outbox_mailboxes), ordered by org and mailbox.
+func PendingOutboxShared(ctx context.Context, now time.Time, limit int) ([]PendingOutbox, error) {
+	var out []PendingOutbox
+	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id, has_due, has_active FROM kypost_mail.sys_pending_outbox_mailboxes($1, $2)`, now.Unix(), limit)
+		if err != nil {
+			return err
+		}
+		var p PendingOutbox
+		_, err = pgx.ForEachRow(rows, []any{&p.Org, &p.Mailbox, &p.Due, &p.Active}, func() error {
+			out = append(out, p)
+			return nil
+		})
+		return err
+	})
+	return out, err
+}
+
+// DirtyMailboxesShared lists up to limit mailboxes whose state changed after
+// sequence since (sys_dirty_mailboxes), in sequence order.
+func DirtyMailboxesShared(ctx context.Context, since int64, limit int) ([]DirtyMailbox, error) {
+	var out []DirtyMailbox
+	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id, dirty_seq FROM kypost_mail.sys_dirty_mailboxes($1, $2)`, since, limit)
+		if err != nil {
+			return err
+		}
+		var d DirtyMailbox
+		_, err = pgx.ForEachRow(rows, []any{&d.Org, &d.Mailbox, &d.Seq}, func() error {
+			out = append(out, d)
+			return nil
+		})
+		return err
+	})
+	return out, err
+}
+
+// DueBodyTombstonesShared lists the distinct mailboxes among up to limit
+// object-body tombstones written before the body retention window
+// (sys_due_body_tombstones), oldest first.
+func DueBodyTombstonesShared(ctx context.Context, now time.Time, limit int) ([]MailboxRef, error) {
+	var out []MailboxRef
+	seen := map[MailboxRef]bool{}
+	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id FROM kypost_mail.sys_due_body_tombstones($1, $2)`, now.Add(-BodyRetention).Unix(), limit)
+		if err != nil {
+			return err
+		}
+		var m MailboxRef
+		_, err = pgx.ForEachRow(rows, []any{&m.Org, &m.Mailbox}, func() error {
+			if !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+			return nil
+		})
+		return err
+	})
+	return out, err
+}
