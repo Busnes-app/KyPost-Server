@@ -141,14 +141,21 @@ test('list decryption of a few hundred messages keeps the page responsive', asyn
   await cdp.send('Performance.enable');
   const cpu = async () => (await cdp.send('Performance.getMetrics')).metrics.find((m) => m.name === 'TaskDuration').value;
 
+  // The first full listing of a few hundred IMAP messages takes seconds
+  // server-side; wait for that response, then for the table it fills.
+  const navigated = Date.now();
+  const listed = page.waitForResponse((r) => r.url().includes('/api/inbox?') && r.url().includes('since=0'), { timeout: 60_000 });
   await page.goto('/read');
+  const inboxResponse = await listed;
+  const inboxMs = Date.now() - navigated;
   const rows = page.locator('.inbox-row');
-  await expect(rows).toHaveCount(20);
+  await expect(rows).toHaveCount(20, { timeout: 30_000 });
+  const firstRenderMs = Date.now() - navigated;
   await rows.filter({ hasText: 'Morgan' }).locator('.inbox-unit').click();
   await unlockVault(page);
   await page.locator('.email-reader-backdrop').getByRole('button', { name: 'Close', exact: true }).click();
 
-  const report = {};
+  const report = { firstLoad: { inboxStatus: inboxResponse.status(), inboxResponseMs: inboxMs, rowsVisibleMs: firstRenderMs } };
   for (const pageNo of [1, 2]) {
     if (pageNo > 1) await page.getByRole('navigation', { name: 'Email pages' }).getByRole('button', { name: String(pageNo), exact: true }).click();
     const started = Date.now();
