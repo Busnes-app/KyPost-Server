@@ -32,6 +32,9 @@ if (process.env.KYPOST_BROWSER_IMAP_REPO) {
     const tls = ensureCert({ keyDir: join(dir, 'imap-key'), publishDir, hostnames: ['localhost'], ips: ['127.0.0.1'], log: () => {} });
     env.SSL_CERT_FILE = join(publishDir, 'kypost-demo-mail.crt');
     env.SANDBOX_PRIVATE_HOSTS = 'localhost';
+    // No Ollama runs here: without this every fixture message waits out the
+    // classifier's transient-error retries (~10 s each) before it is listed.
+    env.KYPOST_DISABLE_AI_SORTING = 'true';
     const mailbox = store.forUser('lock-fixture');
     const wires = {};
     for (const name of ['arrival', 'sender', 'legacy']) {

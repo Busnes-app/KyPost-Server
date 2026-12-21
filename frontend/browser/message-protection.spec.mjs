@@ -10,7 +10,7 @@ const privateKey = readFileSync(new URL('../../testdata/openpgp-v6/v4.sec.asc', 
 const PLACEHOLDER = '[Encrypted] Email sent by Krotri Mail';
 const copies = Number(process.env.KYPOST_BROWSER_LIST_COPIES || 0);
 
-/** Points the admin at the fixture IMAP account and imports the fixture key, once. */
+/** Points the admin at the fixture IMAP account, imports the fixture key and waits for the mail, once. */
 async function prepare(page) {
   await page.goto('/read');
   const configured = await page.evaluate(async (port) => {
@@ -37,6 +37,19 @@ async function prepare(page) {
     await prompt.getByRole('button', { name: 'Continue' }).click();
     await expect(page.getByText('PGP identity imported and encrypted with your account password.')).toBeVisible();
   }
+
+  // The first poll otherwise lands up to 90 s after start, so the first test
+  // after a cold server would find an empty list. Ask for one now, then wait
+  // until every fixture message (three, plus two per seeded copy) is listed.
+  const want = 3 + 2 * copies;
+  await expect.poll(async () => page.evaluate(async () => {
+    const csrf = decodeURIComponent(document.cookie.match(/(?:^|; )csrf_token=([^;]*)/)?.[1] ?? '');
+    await fetch('/api/admin/mail/poll-now', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: '{}' });
+    const r = await fetch('/api/inbox?limit=500&bodies=0');
+    if (!r.ok) return 0;
+    const data = await r.json();
+    return Object.values(data.byTab ?? {}).flat().filter((m) => /@example\.test>?$/.test(m.sender)).length;
+  }), { message: `waiting for ${want} fixture messages to be listed`, timeout: 180_000, intervals: [2_000, 5_000] }).toBeGreaterThanOrEqual(want);
 }
 
 /** Opening an encrypted message asks for the vault; this answers it. */
@@ -117,7 +130,8 @@ test('the inbox list shows the real subject, snippet and sender of encrypted mai
 });
 
 test('list decryption of a few hundred messages keeps the page responsive', async ({ page }, info) => {
-  test.skip(copies < 100, 'set KYPOST_BROWSER_LIST_COPIES=150 for a ~300-message mailbox');
+  test.skip(copies < 20, 'set KYPOST_BROWSER_LIST_COPIES (150 for a ~300-message mailbox)');
+  test.setTimeout(300_000);
   await prepare(page);
   await page.addInitScript(() => {
     window.__longTasks = [];
