@@ -28,8 +28,8 @@ import (
 var lockRank = map[string]int{
 	"encPolicyMu":     0,
 	"cfgMu":           1,
-	"sessMu":          2,
-	"pairingMu":       3,
+	"pairingMu":       2,
+	"sessMu":          3,
 	"userMu":          4,
 	"ollamaMu":        5,
 	"serverMu":        6,

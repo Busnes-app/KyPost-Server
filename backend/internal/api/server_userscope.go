@@ -1081,13 +1081,12 @@ func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User,
 			return err
 		}
 	}
-	sessionsErr := s.revokeUserSessions(u.ID, keepSessionToken)
-	// Native registration holds this lock from its final subscriber-generation
-	// check through device commit. Keep deletion and subscriber rotation in the
-	// same critical section so the two credential paths cannot interleave; on
-	// replicas the user's pairing lock makes it one section across processes.
-	// On bounded sync-webhook callers, honor vol.LockDeadline / ctx instead of
-	// blocking past KyIdentity's webhook timeout.
+	// Native registration holds pairingMu from its final subscriber-generation
+	// check through device commit. Acquire pairingMu and the cross-replica
+	// pairing lock BEFORE revoking sessions or devices so a bounded sync-webhook
+	// timeout returns 503 + Retry-After with zero session/credential side effects,
+	// while still bumping the session revocation fence (under sessMu, rank > pairingMu)
+	// before sweeping devices to preserve sso_native's persist-then-mint invariant.
 	if bounded {
 		if !s.pairingMu.TryLock() {
 			rem := time.Until(deadline)
@@ -1118,9 +1117,6 @@ func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User,
 	}
 	defer s.pairingMu.Unlock()
 	var errs []error
-	if sessionsErr != nil {
-		errs = append(errs, sessionsErr)
-	}
 	if release, err := s.holdUserPairing(ctx, u.ID); err != nil {
 		if bounded && (isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			return fmt.Errorf("pairing lock: %w", err)
@@ -1129,6 +1125,9 @@ func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User,
 		errs = append(errs, fmt.Errorf("pairing lock: %w", err))
 	} else {
 		defer release()
+	}
+	if err := s.revokeUserSessions(u.ID, keepSessionToken); err != nil {
+		errs = append(errs, err)
 	}
 	if err := s.revokeUserDevices(u.ID); err != nil {
 		errs = append(errs, err)

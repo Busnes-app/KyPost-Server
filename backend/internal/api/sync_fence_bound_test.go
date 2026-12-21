@@ -678,7 +678,8 @@ func TestSyncWebhookCreateDisabledInterleaveLeavesNoActiveMailboxOrAccount(t *te
 // TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter proves that on the
 // bounded sync-webhook path, holding s.pairingMu (as native registration does)
 // causes user.mfa_reset and user.disabled webhooks to return 503 + Retry-After
-// within syncFenceBudget rather than blocking past KyIdentity's timeout.
+// within syncFenceBudget without revoking the user's active sessions, and that
+// retrying once pairingMu releases applies the event and revokes the session.
 func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -691,12 +692,25 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
 			srv := newDirectoryTestServer(t)
+			issuer := srv.ssoStore.Load().IssuerURL
 			sub := "sub-pairing-mu-" + tc.name
 
 			seed := scimUser(sub, "pairingmu"+tc.name, true)
 			if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "seed-"+tc.name, 1, seed)); got != "applied" {
 				t.Fatalf("seed user = %q, want applied", got)
 			}
+			seededUser, err := srv.users.GetBySSOSubIssuer(issuer, sub)
+			if err != nil {
+				t.Fatalf("lookup seeded user: %v", err)
+			}
+			tok := "sess-pairing-mu-" + tc.name
+			srv.sessMu.Lock()
+			srv.sessions[tok] = Session{
+				UserID:    seededUser.ID,
+				IssuedAt:  time.Now(),
+				ExpiresAt: time.Now().Add(time.Hour),
+			}
+			srv.sessMu.Unlock()
 
 			srv.pairingMu.Lock()
 			released := false
@@ -720,12 +734,28 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 				t.Fatalf("elapsed = %v, want bounded near %v", elapsed, syncFenceBudget)
 			}
 
+			// The bounded 503 must not have revoked the user's active session.
+			srv.sessMu.RLock()
+			_, stillPresent := srv.sessions[tok]
+			srv.sessMu.RUnlock()
+			if !stillPresent {
+				t.Fatal("503 on held pairingMu prematurely revoked user session")
+			}
+
 			srv.pairingMu.Unlock()
 			released = true
 
 			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-pairing-mu-"+tc.name, 2, scimUser(sub, "pairingmu"+tc.name, tc.active))
 			if got := directoryStatus(t, retry); got != "applied" {
 				t.Fatalf("retry after pairingMu unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())
+			}
+
+			// Once the retry succeeds, the user's session must be revoked.
+			srv.sessMu.RLock()
+			_, afterRetry := srv.sessions[tok]
+			srv.sessMu.RUnlock()
+			if afterRetry {
+				t.Fatal("user session survived successful revocation retry")
 			}
 		})
 	}
