@@ -698,6 +698,17 @@ func TestJSONAuthorityCommitSecurityAndMonotonicity(t *testing.T) {
 			t.Fatalf("expected commit marker after crash: %v", err)
 		}
 
+		// Point TOTP_SECRET_KEY_FILE at an absent path (os.ErrNotExist, e.g.
+		// unmounted SECRET_DIR). Recovery must fail closed and preserve the marker
+		// rather than silently dropping crash-atomicity.
+		t.Setenv("TOTP_SECRET_KEY_FILE", filepath.Join(t.TempDir(), "missing-totp-secret.key"))
+		if _, _, err := life.Directory(nativeIssuer, "one"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing key err = %v, want os.ErrNotExist", err)
+		}
+		if _, err := os.Stat(commitPath); err != nil {
+			t.Fatalf("missing key error must preserve commit marker: %v", err)
+		}
+
 		// Point TOTP_SECRET_KEY_FILE at a directory so LoadKey fails with a
 		// non-ErrNotExist I/O error (EISDIR), even under root. Recovery must
 		// return the error and keep the marker intact.

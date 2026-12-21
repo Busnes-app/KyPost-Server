@@ -298,11 +298,9 @@ func recoverJSONAuthorityCommit(lifePath string) error {
 	}
 	macKey, err := jsonAuthorityCommitMACKey(false)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return dropJSONAuthorityCommit(commitPath, "mac_key_unavailable")
-		}
-		// Preserve the marker on transient key-read errors (I/O, permissions,
-		// unmounted secret dir) so recovery can complete once the key returns.
+		// Fail closed whenever the MAC key cannot be loaded (including
+		// os.ErrNotExist, such as an unmounted SECRET_DIR) and keep the marker
+		// intact so crash-atomicity is never silently dropped.
 		return err
 	}
 	gotMAC, err := hex.DecodeString(rec.MAC)
