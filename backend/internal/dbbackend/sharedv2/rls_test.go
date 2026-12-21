@@ -3,6 +3,7 @@ package sharedv2_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -330,5 +331,56 @@ func TestRuntimeCannotWriteSiblingAccountRows(t *testing.T) {
 	_ = tx.Rollback(ctx)
 	if n := count(t, e.super, `SELECT count(*) FROM kypost_ingress.forward_jobs WHERE owner = 'userA2' AND destination = 'dest'`); n != 1 {
 		t.Error("the sibling's forward job changed")
+	}
+}
+
+// Rescope allows only mailbox capability -> user-state scope of the same org
+// and ID; every other target, and a tampered or non-mailbox capability, is
+// refused before anything is signed.
+func TestRescopeAllowsOnlyMailboxToItsOwnScope(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	dbbackend.SetURLForTest(t, e.roleURL("kypost"))
+	mailbox := dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: "orgA", EntityID: "mbxA"}
+	refused := func(name string, from dbbackend.Scope, tamper string, to dbbackend.Scope) {
+		t.Helper()
+		err := dbbackend.ScopedTx(ctx, from, dbbackend.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+			if tamper != "" {
+				if _, err := tx.Exec(ctx, tamper); err != nil {
+					return err
+				}
+			}
+			return dbbackend.Rescope(ctx, tx, to)
+		})
+		if !errors.Is(err, dbbackend.ErrRescope) {
+			t.Errorf("%s: %v, want ErrRescope", name, err)
+		}
+	}
+	refused("cross-org", mailbox, "", dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgB", EntityID: "mbxA"})
+	refused("other entity", mailbox, "", dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgA", EntityID: "mbxB"})
+	refused("mailbox kind", mailbox, "", dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: "orgA", EntityID: "mbxB"})
+	refused("org kind", mailbox, "", dbbackend.Scope{Kind: dbbackend.ScopeOrg, OrgID: "orgA", EntityID: "orgA"})
+	refused("from a scope capability", dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgA", EntityID: "mbxA"}, "",
+		dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgA", EntityID: "mbxA"})
+	refused("tampered org", mailbox, `SELECT pg_catalog.set_config('kypost.org_id', 'orgB', true)`,
+		dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgB", EntityID: "mbxA"})
+	refused("tampered entity", mailbox, `SELECT pg_catalog.set_config('kypost.entity_id', 'mbxB', true)`,
+		dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgA", EntityID: "mbxB"})
+
+	// The allowed transition: afterwards the scope capability holds and the
+	// mailbox one no longer does.
+	var org, scope *string
+	var messages int
+	err := dbbackend.ScopedTx(ctx, mailbox, dbbackend.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+		if err := dbbackend.Rescope(ctx, tx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgA", EntityID: "mbxA"}); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT v.org_id, v.scope_id FROM kypost_rls.verified_scope_cap() AS v`).Scan(&org, &scope); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, msgs).Scan(&messages)
+	})
+	if err != nil || org == nil || scope == nil || *org != "orgA" || *scope != "mbxA" || messages != 0 {
+		t.Fatalf("after Rescope: scope capability %v/%v, %d messages visible, %v", org, scope, messages, err)
 	}
 }

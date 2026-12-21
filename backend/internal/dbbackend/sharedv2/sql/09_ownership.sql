@@ -87,6 +87,10 @@ GRANT SELECT, DELETE ON
 TO kypost_sysfn;
 GRANT SELECT, INSERT ON kypost_mail.body_tombstones TO kypost_sysfn;
 GRANT UPDATE (status, purged_at) ON kypost_mail.mailboxes, kypost_user_state.scopes TO kypost_sysfn;
+-- sys_purge_mailbox's deletes fire the shared usage and mailbox_dirty triggers.
+GRANT UPDATE (records, payload_bytes) ON kypost_mail.mailboxes TO kypost_sysfn;
+GRANT INSERT, UPDATE ON kypost_mail.mailbox_dirty TO kypost_sysfn;
+GRANT USAGE ON SEQUENCE kypost_mail.mailbox_dirty_seq TO kypost_sysfn;
 
 -- Verifier helpers stay sysfn-only; the three verifiers go to the roles that
 -- run under RLS.

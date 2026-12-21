@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -204,6 +207,11 @@ func (s *Store) body(ctx context.Context, q rowQuerier, id int64, raw []byte, li
 	if size > limit {
 		return nil, mailmsg.ErrMessageTooLarge
 	}
+	return s.readObject(ctx, object, size, sum)
+}
+
+// readObject reads a body object and checks it against its row's size and SHA-256.
+func (s *Store) readObject(ctx context.Context, object string, size int64, sum []byte) ([]byte, error) {
 	b, _, err := s.objects.Read(ctx, s.bodyPrefix+object)
 	if err != nil {
 		return nil, fmt.Errorf("mailbox body unavailable: %w", err)
@@ -212,6 +220,30 @@ func (s *Store) body(ctx context.Context, q rowQuerier, id int64, raw []byte, li
 		return nil, errBody
 	}
 	return b, nil
+}
+
+// resolveMany resolves bodies, at most four object reads in flight (spec §3.1 #5).
+func (s *Store) resolveMany(ctx context.Context, bodies []storedBody, limit int64) (map[int64][]byte, error) {
+	out := make(map[int64][]byte, len(bodies))
+	var mu sync.Mutex
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(4)
+	for _, b := range bodies {
+		g.Go(func() error {
+			raw, err := s.resolve(gctx, b, copyReadLimit(limit, b.copyID))
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			out[b.id] = raw
+			mu.Unlock()
+			return nil
+		})
+	}
+	return out, g.Wait()
 }
 
 func (s *Store) epoch() string {

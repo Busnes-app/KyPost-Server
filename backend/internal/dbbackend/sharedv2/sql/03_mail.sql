@@ -26,9 +26,20 @@ CREATE TABLE IF NOT EXISTS kypost_mail.mailboxes (
     PRIMARY KEY (org_id, mailbox_id),
     UNIQUE (mailbox_id)
 ) WITH (fillfactor = 50);
+-- No INCLUDE of the counters: an included column is an indexed column, and
+-- would make every usage-counter update non-HOT. The PR 1 build included
+-- them, so a database it provisioned rebuilds the index once.
+DO $idx$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_index AS i
+               WHERE i.indexrelid = pg_catalog.to_regclass('kypost_mail.mailboxes_org_active')
+                 AND i.indnatts <> i.indnkeyatts) THEN
+        DROP INDEX kypost_mail.mailboxes_org_active;
+    END IF;
+END
+$idx$;
 CREATE INDEX IF NOT EXISTS mailboxes_org_active
-    ON kypost_mail.mailboxes (org_id) INCLUDE (records, payload_bytes)
-    WHERE status = 'active';
+    ON kypost_mail.mailboxes (org_id) WHERE status = 'active';
 
 -- 2. Poller quiet-skip wake queue (its triggers land with the PR 2 store).
 CREATE SEQUENCE IF NOT EXISTS kypost_mail.mailbox_dirty_seq;
@@ -286,3 +297,143 @@ CREATE TABLE IF NOT EXISTS kypost_mail.message_junk_fences (
     PRIMARY KEY (org_id, mailbox_id, message_id, actor, nonce),
     FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
 );
+
+-- Spec §2.2 shared triggers (PR 2 store). Five usage triggers keep the parent
+-- row's records / payload_bytes in the writing transaction, with the legacy
+-- per-schema arithmetic: a message is one record whatever its state; live
+-- bytes are its inline body or its object; queued mail is charged as before.
+-- Counters are unindexed, so these updates stay HOT.
+CREATE OR REPLACE FUNCTION kypost_mail.trg_messages_usage()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        UPDATE kypost_mail.mailboxes SET records = records + 1
+        WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    ELSE
+        UPDATE kypost_mail.mailboxes SET records = records - 1
+        WHERE org_id = OLD.org_id AND mailbox_id = OLD.mailbox_id;
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT OR DELETE ON kypost_mail.messages
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_messages_usage();
+
+CREATE OR REPLACE FUNCTION kypost_mail.trg_message_bodies_usage()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        UPDATE kypost_mail.mailboxes SET payload_bytes = payload_bytes + pg_catalog.octet_length(NEW.raw)
+        WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    ELSIF TG_OP = 'UPDATE' THEN
+        UPDATE kypost_mail.mailboxes
+        SET payload_bytes = payload_bytes - pg_catalog.octet_length(OLD.raw) + pg_catalog.octet_length(NEW.raw)
+        WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    ELSE
+        UPDATE kypost_mail.mailboxes SET payload_bytes = payload_bytes - pg_catalog.octet_length(OLD.raw)
+        WHERE org_id = OLD.org_id AND mailbox_id = OLD.mailbox_id;
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT OR DELETE OR UPDATE OF raw ON kypost_mail.message_bodies
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_message_bodies_usage();
+
+CREATE OR REPLACE FUNCTION kypost_mail.trg_bodies_usage()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        UPDATE kypost_mail.mailboxes SET payload_bytes = payload_bytes + NEW.size
+        WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    ELSIF TG_OP = 'UPDATE' THEN
+        UPDATE kypost_mail.mailboxes SET payload_bytes = payload_bytes - OLD.size + NEW.size
+        WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    ELSE
+        UPDATE kypost_mail.mailboxes SET payload_bytes = payload_bytes - OLD.size
+        WHERE org_id = OLD.org_id AND mailbox_id = OLD.mailbox_id;
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT OR DELETE OR UPDATE OF size ON kypost_mail.bodies
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_bodies_usage();
+
+CREATE OR REPLACE FUNCTION kypost_mail.trg_outbox_usage()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $fn$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        UPDATE kypost_mail.mailboxes
+        SET records = records + 1 + NEW.sent_reserved,
+            payload_bytes = payload_bytes + pg_catalog.octet_length(NEW.ciphertext) + NEW.sent_bytes
+        WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    ELSE
+        UPDATE kypost_mail.mailboxes
+        SET records = records + NEW.sent_reserved - OLD.sent_reserved,
+            payload_bytes = payload_bytes + pg_catalog.octet_length(NEW.ciphertext) - pg_catalog.octet_length(OLD.ciphertext)
+                            + NEW.sent_bytes - OLD.sent_bytes
+        WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT OR UPDATE ON kypost_mail.outbox
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_outbox_usage();
+
+CREATE OR REPLACE FUNCTION kypost_mail.trg_outbox_delivery_usage()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $fn$
+BEGIN
+    UPDATE kypost_mail.mailboxes SET records = records + 1
+    WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    RETURN NULL;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT ON kypost_mail.outbox_deliveries
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_outbox_delivery_usage();
+
+-- Spec §3.2: the two mailbox_dirty wake triggers. Every structural message
+-- change and every import_verdicts change re-queues the mailbox for the
+-- poller; seen/starred flips, thread-token backfill, shared reads, outbox and
+-- body bookkeeping never do (they are outside these column lists and tables).
+CREATE OR REPLACE FUNCTION kypost_mail.trg_mailbox_dirty()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_org TEXT;
+    v_mbx TEXT;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        v_org := OLD.org_id;
+        v_mbx := OLD.mailbox_id;
+    ELSE
+        v_org := NEW.org_id;
+        v_mbx := NEW.mailbox_id;
+    END IF;
+    INSERT INTO kypost_mail.mailbox_dirty (org_id, mailbox_id) VALUES (v_org, v_mbx)
+    ON CONFLICT (org_id, mailbox_id)
+        DO UPDATE SET dirty_seq = pg_catalog.nextval('kypost_mail.mailbox_dirty_seq'::pg_catalog.regclass);
+    RETURN NULL;
+END
+$fn$;
+CREATE OR REPLACE TRIGGER mailbox_dirty
+    AFTER INSERT OR DELETE OR UPDATE OF folder, body_state, draft, labels ON kypost_mail.messages
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_mailbox_dirty();
+CREATE OR REPLACE TRIGGER mailbox_dirty
+    AFTER INSERT OR UPDATE OR DELETE ON kypost_mail.import_verdicts
+    FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_mailbox_dirty();
