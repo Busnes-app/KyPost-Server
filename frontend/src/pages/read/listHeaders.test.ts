@@ -190,6 +190,26 @@ describe("useListHeaders", () => {
     expect(getJSON.mock.calls.map((call) => new URL(call[0], "http://x").searchParams.get("messageId"))).toEqual(["a0", "a1", "a2", "a3", "b0", "b1"]);
   });
 
+  it("aborts the running requests when the last list unmounts, so the next list starts fresh ones", async () => {
+    const signals: AbortSignal[] = [];
+    getJSON.mockImplementation((_url: string, _headers: unknown, signal: AbortSignal) => {
+      signals.push(signal);
+      return new Promise(() => {});
+    });
+    const items = Array.from({ length: 4 }, (_, i) => row(String(i)));
+    const first = renderHook(() => useListHeaders(session.account, "", "INBOX", items, true));
+    const second = renderHook(() => useListHeaders(session.account, "", "INBOX", items, true));
+    expect(getJSON).toHaveBeenCalledTimes(4);
+    first.unmount();
+    // Another list is still on screen: its rows keep their requests.
+    expect(signals.some((signal) => signal.aborted)).toBe(false);
+    second.unmount();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    renderHook(() => useListHeaders(session.account, "", "INBOX", items, true));
+    expect(getJSON).toHaveBeenCalledTimes(8);
+    expect(signals.slice(4).some((signal) => signal.aborted)).toBe(false);
+  });
+
   it("decrypts nothing for a row whose request was aborted after its payload arrived", async () => {
     let answer: () => void = () => {};
     getJSON.mockImplementation(() => new Promise((resolve) => { answer = () => resolve({ encryptedPayload: "cipher:a" }); }));

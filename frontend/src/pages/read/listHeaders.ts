@@ -74,6 +74,8 @@ onVaultChange((unlocked) => {
 
 /** The account and mailbox the cache holds rows for. */
 let scope: string | undefined;
+/** How many lists are mounted; the last one to go aborts what is still running. */
+let mounted = 0;
 
 /**
  * The row's key: UIDs are folder-local and can be reused, so time and sender pin the message.
@@ -287,6 +289,13 @@ export function useListHeaders(account: string, box: string, folder: string, ite
     // signature names exactly the rows in `wanted`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signature, owner]);
+  useEffect(() => {
+    mounted++;
+    return () => {
+      // With no list on screen, nothing running is wanted: free the slots for the next one.
+      if (--mounted === 0) abortRunning(() => true);
+    };
+  }, []);
   return seen;
 }
 
