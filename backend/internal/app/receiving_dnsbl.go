@@ -37,15 +37,45 @@ import (
 // Lookups go only to KYPOST_DNSBL_RESOLVER, a literal loopback IP:port (the host's Unbound,
 // which recurses from the registered address), and ask only for A records. Each transaction
 // is looked up once: later RCPTs and accept reuse the verdict from STATE_DIR. The cell never
-// queries the lists. IPv6 peers are not checked (both lists are IPv4 only).
+// queries the lists. An IPv6 peer is asked only of lists marked ipv6 (RFC 5782 section 2.4
+// nibble names); BRBL and SCBL are IPv4 only, so today IPv6 peers are not checked. An IPv6
+// list needs Owner decision 8's terms check first (shared MX design, "DNS blocklists").
 
 type receivingDNSBL struct {
 	name, zone, symbol string
+	ipv6               bool // the list answers RFC 5782 section 2.4 IPv6 queries
 }
 
 var receivingDNSBLs = []receivingDNSBL{
-	{"brbl", "b.barracudacentral.org", "KRT_RBL_BRBL"},
-	{"spamcop", "bl.spamcop.net", "KRT_RBL_SPAMCOP"},
+	{"brbl", "b.barracudacentral.org", "KRT_RBL_BRBL", false},
+	{"spamcop", "bl.spamcop.net", "KRT_RBL_SPAMCOP", false},
+}
+
+// receivingDNSBLPeer parses a peer and reports whether any list covers its family. An
+// IPv4-mapped IPv6 peer counts as IPv4.
+func receivingDNSBLPeer(ip string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	addr = addr.Unmap()
+	return addr, addr.Is4() || slices.ContainsFunc(receivingDNSBLs, func(l receivingDNSBL) bool { return l.ipv6 })
+}
+
+// receivingDNSBLQuery is RFC 5782's query prefix for addr: the IPv4 octets reversed, or the
+// 32 IPv6 nibbles reversed, each a label.
+func receivingDNSBLQuery(addr netip.Addr) string {
+	if addr.Is4() {
+		o := addr.As4()
+		return fmt.Sprintf("%d.%d.%d.%d", o[3], o[2], o[1], o[0])
+	}
+	const hexDigits = "0123456789abcdef"
+	b := addr.As16()
+	labels := make([]byte, 0, 64)
+	for i := len(b) - 1; i >= 0; i-- {
+		labels = append(labels, hexDigits[b[i]&0xf], '.', hexDigits[b[i]>>4], '.')
+	}
+	return string(labels[:len(labels)-1])
 }
 
 const (
@@ -107,8 +137,8 @@ func lookupReceivingDNSBL(ctx context.Context, host string) ([]string, error) {
 // receivingDNSBLHits returns the names of the lists that list ip, in receivingDNSBLs order.
 // It never fails: a list that cannot be read counts as not listing the peer.
 func receivingDNSBLHits(ctx context.Context, ip string) []string {
-	addr, err := netip.ParseAddr(ip)
-	if err != nil || !addr.Unmap().Is4() {
+	addr, ok := receivingDNSBLPeer(ip)
+	if !ok {
 		return nil
 	}
 	if _, ok, err := receivingDNSBLServer(); err != nil || !ok {
@@ -119,28 +149,14 @@ func receivingDNSBLHits(ctx context.Context, ip string) []string {
 		logReceivingDNSBL("resolver", result)
 		return nil
 	}
-	octets := addr.Unmap().As4()
-	reversed := netip.AddrFrom4([4]byte{octets[3], octets[2], octets[1], octets[0]}).String()
+	query := receivingDNSBLQuery(addr)
 	listed := make([]bool, len(receivingDNSBLs))
 	var wg sync.WaitGroup
 	for i, list := range receivingDNSBLs {
-		wg.Go(func() {
-			lookup, cancel := context.WithTimeout(ctx, receivingDNSBLTimeout)
-			defer cancel()
-			answers, err := receivingDNSBLLookup(lookup, reversed+"."+list.zone+".")
-			var dnsErr *net.DNSError
-			switch {
-			case errors.As(err, &dnsErr) && dnsErr.IsNotFound:
-			case err != nil:
-				logReceivingDNSBL(list.name, "error")
-			case len(answers) > 0 && !slices.ContainsFunc(answers, func(a string) bool { return a != "127.0.0.2" }):
-				listed[i] = true
-				logReceivingDNSBL(list.name, "listed")
-			default:
-				// Lists answer other codes for refused or rate-limited resolvers.
-				logReceivingDNSBL(list.name, "error")
-			}
-		})
+		if addr.Is6() && !list.ipv6 {
+			continue // an IPv4-only list is never asked about an IPv6 peer
+		}
+		wg.Go(func() { listed[i] = askReceivingDNSBL(ctx, list, query) })
 	}
 	wg.Wait()
 	var hits []string
@@ -152,6 +168,29 @@ func receivingDNSBLHits(ctx context.Context, ip string) []string {
 	return hits
 }
 
+// askReceivingDNSBL asks one list about one RFC 5782 query prefix. Only an exact 127.0.0.2
+// answer lists it; an error, a timeout or another answer is logged and counts as not listed.
+func askReceivingDNSBL(ctx context.Context, list receivingDNSBL, query string) bool {
+	lookup, cancel := context.WithTimeout(ctx, receivingDNSBLTimeout)
+	defer cancel()
+	answers, err := receivingDNSBLLookup(lookup, query+"."+list.zone+".")
+	var dnsErr *net.DNSError
+	switch {
+	case errors.As(err, &dnsErr) && dnsErr.IsNotFound:
+		return false
+	case err != nil:
+		logReceivingDNSBL(list.name, "error")
+		return false
+	case len(answers) > 0 && !slices.ContainsFunc(answers, func(a string) bool { return a != "127.0.0.2" }):
+		logReceivingDNSBL(list.name, "listed")
+		return true
+	default:
+		// Lists answer other codes for refused or rate-limited resolvers.
+		logReceivingDNSBL(list.name, "error")
+		return false
+	}
+}
+
 // receivingDNSBLVerdict returns a transaction's blocklist hits. A bind (fresh false) reuses
 // the transaction's stored verdict, so its RCPTs cost one lookup; accept (fresh true) always
 // looks up again, so a listing that appears after RCPT still counts, and falls back to the
@@ -159,7 +198,7 @@ func receivingDNSBLHits(ctx context.Context, ip string) []string {
 // on the host at once; a lookup with no slot and no stored verdict counts as not listed. Any
 // failure to use the store only costs a repeat lookup.
 func receivingDNSBLVerdict(ctx context.Context, txID, ip string, fresh bool) []string {
-	if addr, err := netip.ParseAddr(ip); err != nil || !addr.Unmap().Is4() {
+	if _, ok := receivingDNSBLPeer(ip); !ok {
 		return nil
 	}
 	if _, ok, err := receivingDNSBLServer(); err != nil || !ok {
@@ -284,7 +323,8 @@ func runReceivingDNSBLSweep() error {
 // runReceivingDNSBLCheck is the MX launcher's startup check. A malformed resolver setting
 // refuses the start. Everything else only warns, because the lists must never stop mail: the
 // event log must take a line from this Go process, and each list must answer its RFC 5782
-// test entry (127.0.0.2) through the configured resolver, or it counts as not listed.
+// test entry (127.0.0.2, and ::ffff:7f00:2 for an IPv6 list) through the configured resolver,
+// or it counts as not listed.
 func runReceivingDNSBLCheck(output io.Writer) error {
 	if os.Getenv("KYPOST_RECEIVING_REMOTE") == "" {
 		return errors.New("receiving dnsbl-check runs on a hosted MX only (KYPOST_RECEIVING_REMOTE)")
@@ -308,8 +348,11 @@ func runReceivingDNSBLCheck(output io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*receivingDNSBLTimeout)
 	defer cancel()
 	hits := receivingDNSBLHits(ctx, "127.0.0.2")
+	// RFC 5782 section 5: an IPv6 list's test entry is ::ffff:7f00:2, asked in nibble form
+	// (receivingDNSBLHits would unmap it to 127.0.0.2).
+	testV6 := receivingDNSBLQuery(netip.MustParseAddr("::ffff:7f00:2"))
 	for _, list := range receivingDNSBLs {
-		if !slices.Contains(hits, list.name) {
+		if !slices.Contains(hits, list.name) || (list.ipv6 && !askReceivingDNSBL(ctx, list, testV6)) {
 			_, _ = fmt.Fprintf(output, "warning: %s did not list its test entry through %s; it counts as not listed until it does\n", list.zone, os.Getenv(receivingDNSBLResolverEnv))
 		}
 	}
