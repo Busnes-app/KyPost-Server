@@ -80,6 +80,11 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   path). `Store.Sync` never sets or clears it — `imapadapter.ListOverviews`
   deliberately never fetches bodies, so `Sync` has nothing to write there;
   it only carries forward whatever `Body` an entry already had.
+- **`PGPBodyOmitted` is the one empty `Body` that is warm** (a classified,
+  encrypted message with no decrypt error: the server holds no plaintext by
+  design). `Snapshot` counts it warm, and the API's cursor path
+  (`serveInbox` `needBodies`) does not re-fetch it, so a since=0 snapshot,
+  which is every native read, costs no body fetch for mail already classified.
 - **A cached PGP signature verdict is only valid while the address book that
   produced it is unchanged.** An entry carries `PGPVerdictSchemaVersion` (the
   rules it was computed under) and `ContactKeyGen` (`contacts.Store.PGPKeyGeneration`

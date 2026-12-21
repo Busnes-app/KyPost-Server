@@ -81,8 +81,8 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 15 { // 3 verifiers + the 12 audited system/purge functions
-		t.Errorf("%d SECURITY DEFINER functions, want 15", definers)
+	if definers != 17 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers
+		t.Errorf("%d SECURITY DEFINER functions, want 17", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
@@ -107,6 +107,11 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	_, err = dbbackend.Open(filepath.Join(t.TempDir(), "x.db"), dbbackend.Options{Kind: state.Kind, Create: true})
 	if !errors.Is(err, dbbackend.ErrSharedLayout) {
 		t.Fatalf("opening a store on a shared_v2 database: %v, want ErrSharedLayout", err)
+	}
+	// It records the layout, which the replica fingerprint's key
+	// requirement follows (app.replicaSignerFiles).
+	if !dbbackend.SharedLayoutSeen() {
+		t.Error("the fence did not record the shared_v2 layout")
 	}
 
 	// A database still holding per-user legacy schemas is refused.
@@ -190,5 +195,18 @@ func TestScopeKeyRotationRetiresTheOldKey(t *testing.T) {
 	sig := mac(k2.Secret, 2, "mailbox", "orgA", "mbxA", exp)
 	if n := count(t, e.capTx(t, c, "mailbox", "orgA", "mbxA", exp, sig), `SELECT count(*) FROM kypost_mail.messages`); n != 2 {
 		t.Fatalf("a capability signed with the new key 2 read %d rows, want 2", n)
+	}
+}
+
+// The bootstrap resolvers rely on unique lookup keys; provisioning refuses a
+// database where one is missing, naming it.
+func TestProvisionRequiresUniqueLookupKeys(t *testing.T) {
+	e := setup(t)
+	if _, err := e.super.Exec(context.Background(), `ALTER TABLE kypost_volumes.accounts DROP CONSTRAINT accounts_username_key`); err != nil {
+		t.Fatal(err)
+	}
+	err := sharedv2.Provision(context.Background(), e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}})
+	if err == nil || !strings.Contains(err.Error(), "kypost_volumes.accounts needs a unique key on (username)") {
+		t.Fatalf("provisioning without a unique username: %v", err)
 	}
 }

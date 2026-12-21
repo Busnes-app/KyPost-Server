@@ -12,9 +12,13 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 )
 
-// Spec §4.1 Layer 4 lint: only this package and the ScopedTx store files may
+// Spec §4.1 Layer 4 lint: only this package and the shared-layout files may
 // name the shared schemas (internal/mailbox/shared*.go since PR 2,
-// internal/state/shared*.go since PR 3), so no other path reaches shared_v2 tables.
+// internal/state/shared*.go since PR 3, internal/api/sharedv2_*.go and
+// internal/sso/sharedv2_*.go since PR 3b), so no other path reaches shared_v2 tables.
+// sharedLayoutFiles is the file-name prefix that marks a shared-layout file, by directory.
+var sharedLayoutFiles = map[string]string{"mailbox": "shared", "state": "shared", "api": "sharedv2_", "sso": "sharedv2_"}
+
 func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 	root, err := filepath.Abs("../../..") // backend/
 	if err != nil {
@@ -32,7 +36,7 @@ func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 			}
 			return nil
 		}
-		if dir := filepath.Base(filepath.Dir(path)); !strings.HasSuffix(path, ".go") || (dir == "mailbox" || dir == "state") && strings.HasPrefix(d.Name(), "shared") {
+		if dir := filepath.Base(filepath.Dir(path)); !strings.HasSuffix(path, ".go") || sharedLayoutFiles[dir] != "" && strings.HasPrefix(d.Name(), sharedLayoutFiles[dir]) {
 			return nil
 		}
 		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)

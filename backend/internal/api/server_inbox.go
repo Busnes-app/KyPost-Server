@@ -773,7 +773,12 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		// response then reported "not signed" for a message nobody examined,
 		// and the client's signature verification never ran. See
 		// mailcache.Entry.PGPClassified.
-		if e.Body == "" || !e.PGPClassified {
+		//
+		// PGPBodyOmitted is the one empty body that is warm: a client-protected
+		// message the server classified and can never read, so fetching it
+		// again finds nothing new. Without it every since=0 load (every load
+		// for a native mailbox) re-fetched each encrypted message in the window.
+		if (e.Body == "" && !e.PGPBodyOmitted) || !e.PGPClassified {
 			needBodies = append(needBodies, e.UID)
 		}
 	}
