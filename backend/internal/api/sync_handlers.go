@@ -198,7 +198,8 @@ func (s *Server) handleSyncWebhook(w http.ResponseWriter, r *http.Request) {
 	var syncStatus string
 	var syncApplied bool
 	apply := func(ctx context.Context) {
-		if erased {
+		if s.multiTenant() && erased {
+			// Multi-tenant only; erased is already gated by s.multiTenant() above.
 			var identity struct {
 				Org string `json:"org_id"`
 			}
