@@ -237,6 +237,69 @@ describe("useListHeaders", () => {
     expect(listHeaders(listKey("mbx-b", "INBOX", a))).toBeUndefined();
   });
 
+  describe("a row whose fetch was outdated while in flight", () => {
+    // Every payload request waits until the test answers it.
+    let calls: { id: string; answer: () => void }[] = [];
+    let inFlight = 0;
+    let most = 0;
+    beforeEach(() => {
+      calls = [];
+      inFlight = most = 0;
+      getJSON.mockImplementation((url: string) => {
+        const id = new URL(url, "http://x").searchParams.get("messageId")!;
+        most = Math.max(most, ++inFlight);
+        return new Promise((resolve) => {
+          calls.push({ id, answer: () => { inFlight--; resolve({ encryptedPayload: `cipher:${id}` }); } });
+        });
+      });
+    });
+    const answerAll = async () => {
+      while (calls.length > 0) {
+        await act(async () => {
+          calls.shift()!.answer();
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        });
+      }
+    };
+
+    it("fills from the new job after a lock and unlock", async () => {
+      const items = [row("1")];
+      const { rerender } = renderHook(({ unlocked }) => useListHeaders(session.account, "", "INBOX", items, unlocked), { initialProps: { unlocked: true } });
+      await waitFor(() => expect(calls).toHaveLength(1));
+      act(() => vault.listener(false));
+      rerender({ unlocked: false });
+      act(() => vault.listener(true));
+      rerender({ unlocked: true });
+      await waitFor(() => expect(calls).toHaveLength(2));
+      await answerAll();
+      await waitFor(() => expect(listHeaders(keyOf(items[0]))?.subject).toBe("Real 1"));
+    });
+
+    it("fills from the new job after leaving the mailbox and coming back", async () => {
+      const items = [row("1")];
+      const { rerender } = renderHook(({ box }) => useListHeaders(session.account, box, "INBOX", items, true), { initialProps: { box: "mbx-a" } });
+      await waitFor(() => expect(calls).toHaveLength(1));
+      rerender({ box: "mbx-b" });
+      rerender({ box: "mbx-a" });
+      await waitFor(() => expect(calls.filter((c) => c.id === "1").length).toBeGreaterThanOrEqual(2));
+      await answerAll();
+      await waitFor(() => expect(listHeaders(listKey("mbx-a", "INBOX", items[0]))?.subject).toBe("Real 1"));
+    });
+
+    it("never has more than four payload requests in flight, old ones included", async () => {
+      const items = Array.from({ length: 10 }, (_, i) => row(String(i)));
+      const { rerender } = renderHook(({ unlocked }) => useListHeaders(session.account, "", "INBOX", items, unlocked), { initialProps: { unlocked: true } });
+      await waitFor(() => expect(calls).toHaveLength(4));
+      act(() => vault.listener(false));
+      rerender({ unlocked: false });
+      act(() => vault.listener(true));
+      rerender({ unlocked: true });
+      await answerAll();
+      await waitFor(() => expect(items.every((item) => listHeaders(keyOf(item))?.subject === `Real ${item.messageId}`)).toBe(true));
+      expect(most).toBe(4);
+    });
+  });
+
   it("drops a reader's result that finishes after the vault locked, even once it is open again", () => {
     const key = keyOf(row("1"));
     const gen = listGeneration();

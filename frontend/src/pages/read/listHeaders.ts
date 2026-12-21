@@ -41,6 +41,12 @@ let notifyTimer: ReturnType<typeof setTimeout> | undefined;
 
 type Job = { key: string; folder: string; box: string; messageId: string };
 let pending: Job[] = [];
+/**
+ * Jobs in flight, as generation + key. A job outdated by forget() stays here
+ * until it settles, so it still counts against FETCHES, yet the same row's
+ * new job is a different entry and is neither blocked by it nor removed by
+ * its settling.
+ */
 const running = new Set<string>();
 let generation = 0;
 let decrypting: Promise<unknown> = Promise.resolve();
@@ -180,10 +186,11 @@ export function rememberDecrypted(key: string, gen: number, headers: { subject?:
 function pump() {
   while (running.size < FETCHES && pending.length > 0) {
     const job = pending.shift()!;
-    if (cache.has(job.key) || running.has(job.key)) continue;
-    running.add(job.key);
+    const entry = `${generation}\u0000${job.key}`;
+    if (cache.has(job.key) || running.has(entry)) continue;
+    running.add(entry);
     void run(job, generation).finally(() => {
-      running.delete(job.key);
+      running.delete(entry);
       pump();
     });
   }
