@@ -55,7 +55,7 @@ func startReplica(ctx context.Context, d runDeps, role string) (id string, relea
 	if _, err = cryptutil.LoadOrCreateKey(totp); err == nil {
 		var keys map[string]string
 		if table {
-			keys = replicaSignerFiles(config.SecretDir(), false)
+			keys = replicaSignerFiles(config.SecretDir(), dbbackend.SharedLayoutSeen())
 		}
 		err = replica.CheckConfig(ctx, d.store, totp, keys)
 	}
@@ -217,7 +217,7 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) error {
 	}
 	var keys map[string]string
 	if table {
-		keys = replicaSignerFiles(config.SecretDir(), false)
+		keys = replicaSignerFiles(config.SecretDir(), dbbackend.SharedLayoutSeen())
 	}
 	if _, err := tenancy.LoadFeedbackSigner(config.SecretDir()); err != nil {
 		return err
@@ -266,8 +266,9 @@ func checkpointSQLite(logger *logging.Logger, roots ...string) {
 // always fingerprinted, so a replica without it fails the check by name (a
 // fingerprint ignores a key only one side has). On today's layout it exists
 // only once shared-v2 provision has loaded it, so it joins when present.
-// Every caller passes shared false: this build refuses a shared_v2 database
-// before here (dbbackend.ErrSharedLayout), and the cutover passes the layout.
+// Callers pass dbbackend.SharedLayoutSeen(): this build refuses a shared_v2
+// database before here (dbbackend.ErrSharedLayout), and once the cutover lets
+// one open, the layout it records turns the requirement on.
 func replicaSignerFiles(secretDir string, shared bool) map[string]string {
 	keys := provisionedKeys(secretDir)
 	if strings.TrimSpace(os.Getenv(tenancy.FeedbackDKIMSelectorEnv)) != "" {

@@ -233,16 +233,19 @@ DROP POLICY IF EXISTS platform_read ON kypost_volumes.documents;
 CREATE POLICY platform_read ON kypost_volumes.documents FOR SELECT TO kypost
     USING (owner IS NULL AND pg_catalog.lower(pg_catalog.split_part(path, '/', 1)) NOT IN ('users', 'mailboxes', 'pickup'));
 -- The table's own CHECK already refuses an empty, absolute or trailing-slash
--- path, an empty segment and a . or .. segment; this one refuses a
--- case variant of a reserved first segment, so the policy's spelling is
--- the only one stored.
+-- path, an empty segment and a . or .. segment. This one limits the first
+-- segment to ASCII letters, digits and ._@+=,~- (no percent or other
+-- encoding, no look-alike characters) and refuses a case variant of a
+-- reserved one, so the policy's spelling is the only one stored.
 DO $docpath$
 BEGIN
+    ALTER TABLE kypost_volumes.documents DROP CONSTRAINT IF EXISTS documents_reserved_segment;
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
-                   WHERE conrelid = 'kypost_volumes.documents'::pg_catalog.regclass AND conname = 'documents_reserved_segment') THEN
-        ALTER TABLE kypost_volumes.documents ADD CONSTRAINT documents_reserved_segment
-            CHECK (pg_catalog.lower(pg_catalog.split_part(path, '/', 1)) NOT IN ('users', 'mailboxes', 'pickup')
-                   OR pg_catalog.split_part(path, '/', 1) IN ('users', 'mailboxes', 'pickup'));
+                   WHERE conrelid = 'kypost_volumes.documents'::pg_catalog.regclass AND conname = 'documents_first_segment') THEN
+        ALTER TABLE kypost_volumes.documents ADD CONSTRAINT documents_first_segment
+            CHECK (pg_catalog.split_part(path, '/', 1) ~ '^[A-Za-z0-9._@+=,~-]+$'
+                   AND (pg_catalog.lower(pg_catalog.split_part(path, '/', 1)) NOT IN ('users', 'mailboxes', 'pickup')
+                        OR pg_catalog.split_part(path, '/', 1) IN ('users', 'mailboxes', 'pickup')));
     END IF;
 END
 $docpath$;
@@ -307,13 +310,15 @@ GRANT USAGE ON SCHEMA kypost_tenancy, kypost_mail, kypost_user_state TO kypost_p
 
 -- #13 and #14 (PR 3b): the bootstrap resolvers. A request that carries only a
 -- session token, or only a sign-in identity, has no capability yet. Each
--- resolver looks the key up, and only when exactly one org-bound row matches
--- does it bind the transaction to that row's scope (bind_capability below)
--- and return the opaque (org, scope), nothing else. An unknown key, an
--- expired session, an account without an org binding and a key matching
--- more than one row all return no row and bind nothing. The runtime has no
--- bootstrap call that binds a scope of its own choosing. They are defined
--- here, after the fixed tables are checked.
+-- resolver first checks a proof (verify_proof below) that the caller holds
+-- the scope key, which the runtime holds and the kypost role cannot read,
+-- so SQL run as kypost alone cannot name an identity and bind it. It then
+-- looks the key up, and only when exactly one org-bound row matches does it
+-- bind the transaction to that row's scope (bind_capability below) and
+-- return the opaque (org, scope), nothing else. A missing, wrong or expired
+-- proof, an unknown key, an expired session, an account without an org
+-- binding and a key matching more than one row all return no row and bind
+-- nothing. They are defined here, after the fixed tables are checked.
 
 -- Each lookup key is unique, so a resolver's single row is the only one; a
 -- database missing one of these keys is refused.
@@ -397,7 +402,71 @@ BEGIN
 END
 $fn$;
 
-CREATE OR REPLACE FUNCTION kypost_state.sys_resolve_session(p_token_hash TEXT)
+-- verify_proof checks a resolver proof "<kid>.<hex mac>": HMAC-SHA-256
+-- under scope key kid, active and unexpired, of
+--   int4_be(len(label)) || label || for each field int4_be(len) || field
+--   || int8_be(exp) || int2_be(kid)
+-- (dbbackend.proofInput; the 4-byte length prefix keeps it apart from a
+-- capability's 'v1' MAC input). exp, unix seconds, must lie within
+-- [transaction start, transaction start + 30 s]. The comparison is constant
+-- time. SECURITY INVOKER and executable only by kypost_sysfn, so only the
+-- resolvers reach it. Anything malformed is false.
+CREATE OR REPLACE FUNCTION kypost_rls.verify_proof(p_label TEXT, p_fields TEXT[], p_exp BIGINT, p_proof TEXT)
+RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_tx   TIMESTAMPTZ := pg_catalog.transaction_timestamp();
+    v_kid  INTEGER;
+    v_ipad BYTEA;
+    v_opad BYTEA;
+    v_b    BYTEA;
+    v_msg  BYTEA;
+    v_want BYTEA;
+    v_mac  BYTEA;
+    v_f    TEXT;
+    v_diff INTEGER := 0;
+BEGIN
+    IF p_label IS NULL OR p_fields IS NULL OR pg_catalog.array_position(p_fields, NULL) IS NOT NULL
+       OR p_exp IS NULL OR p_proof IS NULL OR p_proof !~ '^[0-9]{1,5}\.[0-9a-f]{64}$'
+       OR p_exp < 0 OR p_exp > 999999999999 THEN
+        RETURN false;
+    END IF;
+    IF pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) < v_tx
+       OR pg_catalog.to_timestamp(p_exp::DOUBLE PRECISION) > v_tx + INTERVAL '30 seconds' THEN
+        RETURN false;
+    END IF;
+    v_kid := pg_catalog.split_part(p_proof, '.', 1)::INTEGER;
+    IF v_kid < 1 OR v_kid > 32767 THEN
+        RETURN false;
+    END IF;
+    SELECT k.ipad, k.opad INTO v_ipad, v_opad
+    FROM kypost_rls.scope_keys AS k
+    WHERE k.key_id = v_kid::SMALLINT
+      AND k.active
+      AND (k.expires_at = 0 OR pg_catalog.to_timestamp(k.expires_at::DOUBLE PRECISION) > pg_catalog.statement_timestamp());
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    v_b := pg_catalog.convert_to(p_label, 'UTF8');
+    v_msg := pg_catalog.int4send(pg_catalog.length(v_b)) || v_b;
+    FOREACH v_f IN ARRAY p_fields LOOP
+        v_b := pg_catalog.convert_to(v_f, 'UTF8');
+        v_msg := v_msg || pg_catalog.int4send(pg_catalog.length(v_b)) || v_b;
+    END LOOP;
+    v_msg := v_msg || pg_catalog.int8send(p_exp) || pg_catalog.int2send(v_kid::SMALLINT);
+    v_want := pg_catalog.sha256(v_opad || pg_catalog.sha256(v_ipad || v_msg));
+    v_mac := pg_catalog.decode(pg_catalog.split_part(p_proof, '.', 2), 'hex');
+    FOR i IN 0..31 LOOP
+        v_diff := v_diff | (pg_catalog.get_byte(v_want, i) # pg_catalog.get_byte(v_mac, i));
+    END LOOP;
+    RETURN v_diff = 0;
+END
+$fn$;
+
+DROP FUNCTION IF EXISTS kypost_state.sys_resolve_session(TEXT);
+CREATE OR REPLACE FUNCTION kypost_state.sys_resolve_session(p_token_hash TEXT, p_exp BIGINT, p_proof TEXT)
 RETURNS TABLE (org_id TEXT, scope_id TEXT)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog
@@ -405,6 +474,9 @@ AS $fn$
 DECLARE
     v_n BIGINT;
 BEGIN
+    IF NOT COALESCE(kypost_rls.verify_proof('session-v1', ARRAY[p_token_hash], p_exp, p_proof), false) THEN
+        RETURN;
+    END IF;
     SELECT pg_catalog.count(*), pg_catalog.min(o.org_id), pg_catalog.min(s.user_id) INTO v_n, org_id, scope_id
     FROM kypost_state.sessions AS s
     JOIN kypost_tenancy.user_orgs AS o ON o.user_id = s.user_id
@@ -422,7 +494,9 @@ $fn$;
 -- p_kind is the capability to bind: 'scope' for the account, or 'mailbox'
 -- for its primary mailbox, whose ID is the account's.
 DROP FUNCTION IF EXISTS kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT);
-CREATE OR REPLACE FUNCTION kypost_volumes.sys_resolve_login(p_issuer TEXT, p_subject TEXT, p_username TEXT, p_kind TEXT)
+DROP FUNCTION IF EXISTS kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT, TEXT);
+CREATE OR REPLACE FUNCTION kypost_volumes.sys_resolve_login(p_issuer TEXT, p_subject TEXT, p_username TEXT, p_kind TEXT,
+    p_exp BIGINT, p_proof TEXT)
 RETURNS TABLE (org_id TEXT, scope_id TEXT)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog
@@ -430,6 +504,9 @@ AS $fn$
 DECLARE
     v_n BIGINT;
 BEGIN
+    IF NOT COALESCE(kypost_rls.verify_proof('login-v1', ARRAY[p_issuer, p_subject, p_username, p_kind], p_exp, p_proof), false) THEN
+        RETURN;
+    END IF;
     SELECT pg_catalog.count(*), pg_catalog.min(o.org_id), pg_catalog.min(a.id) INTO v_n, org_id, scope_id
     FROM kypost_volumes.accounts AS a
     JOIN kypost_tenancy.user_orgs AS o ON o.user_id = a.id

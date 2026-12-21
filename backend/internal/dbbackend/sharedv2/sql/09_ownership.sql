@@ -1,8 +1,9 @@
 -- Ownership and function ACLs, normalized last so every run converges.
 -- kypost_owner owns every schema, table, sequence and trigger function;
--- kypost_sysfn owns only the capability verifiers and binder, the Ed25519
--- helpers and the SECURITY DEFINER functions (system, purge, bootstrap
--- resolvers) but one: kypost_owner owns sys_rotate_decision_partitions.
+-- kypost_sysfn owns only the capability verifiers, binder and proof check,
+-- the Ed25519 helpers and the SECURITY DEFINER functions (system, purge,
+-- bootstrap resolvers) but one: kypost_owner owns
+-- sys_rotate_decision_partitions.
 -- EXECUTE is revoked from PUBLIC on every function and granted back only
 -- where the spec allows it.
 DO $own$
@@ -43,7 +44,7 @@ BEGIN
         IF t.nspname = 'kypost_user_state' AND t.proname = 'sys_rotate_decision_partitions' THEN
             -- Partition DDL needs the table's owner (07_sysfn.sql #11).
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
-        ELSIF t.prosecdef OR (t.nspname = 'kypost_rls' AND (t.proname IN ('capability', 'bind_capability') OR t.proname LIKE 'ed\_%' OR t.proname = 'ed25519_verify')) THEN
+        ELSIF t.prosecdef OR (t.nspname = 'kypost_rls' AND (t.proname IN ('capability', 'bind_capability', 'verify_proof') OR t.proname LIKE 'ed\_%' OR t.proname = 'ed25519_verify')) THEN
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_sysfn', t.fn);
         ELSE
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
@@ -124,8 +125,8 @@ GRANT EXECUTE ON FUNCTION
     kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT),
     kypost_user_state.sys_rotate_decision_partitions(),
     kypost_user_state.sys_expire_decisions(BIGINT, INTEGER),
-    kypost_state.sys_resolve_session(TEXT),
-    kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT, TEXT)
+    kypost_state.sys_resolve_session(TEXT, BIGINT, TEXT),
+    kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT, TEXT, BIGINT, TEXT)
 TO kypost;
 GRANT EXECUTE ON FUNCTION
     kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA),

@@ -349,6 +349,53 @@ func BootstrapConn(ctx context.Context, fn func(context.Context, *pgx.Conn) erro
 	})
 }
 
+// Resolver proofs: a bootstrap resolver binds only for a caller that proves
+// it holds the scope key (kypost_rls.verify_proof), so SQL run as the kypost
+// role alone, which cannot read the key, cannot name an identity and bind
+// it. Pass the returned expiry and proof as the resolver's last two
+// arguments, in the same transaction, within ProofTTL.
+const (
+	ProofTTL     = 25 * time.Second // the database accepts at most 30 s ahead
+	proofSession = "session-v1"
+	proofLogin   = "login-v1"
+)
+
+// SessionProof proves the runtime resolves tokenHash
+// (kypost_state.sys_resolve_session).
+func SessionProof(tokenHash string) (exp int64, proof string, err error) {
+	return resolverProof(proofSession, tokenHash)
+}
+
+// LoginProof proves the runtime resolves this sign-in for kind
+// (kypost_volumes.sys_resolve_login).
+func LoginProof(issuer, subject, username string, kind ScopeKind) (exp int64, proof string, err error) {
+	return resolverProof(proofLogin, issuer, subject, username, string(kind))
+}
+
+func resolverProof(label string, fields ...string) (int64, string, error) {
+	key, err := signingKey()
+	if err != nil {
+		return 0, "", err
+	}
+	exp := time.Now().Add(ProofTTL).Unix()
+	m := hmac.New(sha256.New, key.Secret)
+	m.Write(proofInput(label, exp, key.ID, fields...))
+	return exp, strconv.Itoa(int(key.ID)) + "." + hex.EncodeToString(m.Sum(nil)), nil
+}
+
+// proofInput is verify_proof's MAC input: the label and each field
+// length-prefixed, then the expiry and key ID. Its 4-byte length prefix
+// keeps it apart from capabilityInput, which starts "v1".
+func proofInput(label string, exp int64, kid int16, fields ...string) []byte {
+	var b []byte
+	for _, f := range append([]string{label}, fields...) {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(f)))
+		b = append(b, f...)
+	}
+	b = binary.BigEndian.AppendUint64(b, uint64(exp))
+	return binary.BigEndian.AppendUint16(b, uint16(kid))
+}
+
 // ErrResolverRows reports a bootstrap resolver that returned more than one
 // row; the resolvers return at most one, so this never picks among them.
 var ErrResolverRows = errors.New("dbbackend: a bootstrap resolver returned more than one row")

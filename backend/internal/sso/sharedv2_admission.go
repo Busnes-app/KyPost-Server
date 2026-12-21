@@ -18,8 +18,8 @@ import (
 )
 
 // resolveLoginQ resolves a sign-in identity and binds the given capability
-// kind for it (kypost_volumes.sys_resolve_login).
-const resolveLoginQ = `SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_login($1, $2, '', $3)`
+// kind for it (kypost_volumes.sys_resolve_login), given a LoginProof.
+const resolveLoginQ = `SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_login($1, $2, '', $3, $4, $5)`
 
 // admitOpenMailboxShared is admitOpenMailboxTablePG on the shared_v2 layout
 // (KyPost database redesign PR 3b, spec §3.1 row 2). The per-user schemas'
@@ -66,6 +66,14 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 	}
 	defer freeSlot()
 
+	mailboxExp, mailboxProof, err := dbbackend.LoginProof(hint.SSOIssuer, hint.SSOSub, "", dbbackend.ScopeMailbox)
+	if err != nil {
+		return NativeAssignment{}, err
+	}
+	scopeExp, scopeProof, err := dbbackend.LoginProof(hint.SSOIssuer, hint.SSOSub, "", dbbackend.ScopeState)
+	if err != nil {
+		return NativeAssignment{}, err
+	}
 	var admitted NativeAssignment
 	err = dbbackend.BootstrapConn(ctx, func(ctx context.Context, c *pgx.Conn) error {
 		open := true
@@ -84,7 +92,7 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		b1.Queue(`SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock_shared($2)`, rootMeta.fenceKey, subFenceKey)
 		// The resolver binds the account's primary mailbox (its ID is the
 		// account's) for step 2's mailbox row.
-		b1.Queue(resolveLoginQ, hint.SSOIssuer, hint.SSOSub, string(dbbackend.ScopeMailbox))
+		b1.Queue(resolveLoginQ, hint.SSOIssuer, hint.SSOSub, string(dbbackend.ScopeMailbox), mailboxExp, mailboxProof)
 		br1 := c.SendBatch(wait, &b1)
 		var org, scope string
 		err := func() error {
@@ -122,7 +130,7 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		var b2 pgx.Batch
 		b2.Queue(`SELECT issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token
  FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, mailboxID)
-		b2.Queue(resolveLoginQ, hint.SSOIssuer, hint.SSOSub, string(dbbackend.ScopeState))
+		b2.Queue(resolveLoginQ, hint.SSOIssuer, hint.SSOSub, string(dbbackend.ScopeState), scopeExp, scopeProof)
 		b2.Queue(rootMeta.volAuthQ, NativeRestoreHoldFile, NativeDomainsFile, prepRelPath, issuer, userID)
 		b2.Queue(`SELECT status, mail_source FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`, org, userID)
 		br2 := c.SendBatch(ctx, &b2)
