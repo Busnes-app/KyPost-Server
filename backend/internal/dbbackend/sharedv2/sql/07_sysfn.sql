@@ -116,16 +116,21 @@ AS $fn$
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
--- #4
-CREATE OR REPLACE FUNCTION kypost_mail.sys_due_body_tombstones(p_before BIGINT, p_limit INTEGER)
-RETURNS TABLE (org_id TEXT, mailbox_id TEXT, object TEXT)
+-- #4: the distinct mailboxes with a tombstone written before p_before, as
+-- a keyset page on (org, mailbox) after (p_after_org, p_after_mailbox), so
+-- mailboxes whose sweep keeps failing (their tombstones stay due) never
+-- hide later ones.
+DROP FUNCTION IF EXISTS kypost_mail.sys_due_body_tombstones(BIGINT, INTEGER);
+CREATE OR REPLACE FUNCTION kypost_mail.sys_due_body_tombstones(p_before BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
-    SELECT t.org_id, t.mailbox_id, t.object
+    SELECT t.org_id, t.mailbox_id
     FROM kypost_mail.body_tombstones AS t
-    WHERE t.at < p_before
-    ORDER BY t.at
+    WHERE t.at < p_before AND (t.org_id, t.mailbox_id) > (p_after_org, p_after_mailbox)
+    GROUP BY t.org_id, t.mailbox_id
+    ORDER BY 1, 2
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 

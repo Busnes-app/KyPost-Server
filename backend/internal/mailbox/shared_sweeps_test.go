@@ -99,8 +99,11 @@ func TestSharedSweepDiscovery(t *testing.T) {
 	// Tombstones: only those past body retention, one entry per mailbox.
 	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at) VALUES ($1, 'mbxA', 'old1', 1), ($1, 'mbxA', 'old2', 2)`, org)
 	asRuntime(t, "mbxQ", `INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at) VALUES ($1, 'mbxQ', 'fresh', $2)`, org, time.Now().Unix())
-	due, err := mailbox.DueBodyTombstonesShared(ctx, time.Now(), 10)
+	due, err := mailbox.DueBodyTombstonesShared(ctx, time.Now(), mailbox.MailboxRef{}, 10)
 	if err != nil || len(due) != 1 || due[0] != (mailbox.MailboxRef{Org: org, Mailbox: "mbxA"}) {
 		t.Fatalf("due tombstones %+v, %v", due, err)
+	}
+	if due, err := mailbox.DueBodyTombstonesShared(ctx, time.Now(), due[0], 10); err != nil || len(due) != 0 {
+		t.Fatalf("due tombstones after the last: %+v, %v", due, err)
 	}
 }

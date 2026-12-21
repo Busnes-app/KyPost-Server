@@ -104,6 +104,7 @@ github.com/Busnes-app/kypost-server/backend/internal/sso.LifecycleStore.admitOpe
 github.com/Busnes-app/kypost-server/backend/internal/api.Server.lookupUserByRouteShared
 github.com/Busnes-app/kypost-server/backend/internal/api.Server.orgUsagesShared
 github.com/Busnes-app/kypost-server/backend/internal/api.Server.sweepBodiesShared
+github.com/Busnes-app/kypost-server/backend/internal/api.bodySweepPassShared
 github.com/Busnes-app/kypost-server/backend/internal/app.outboxPassShared
 github.com/Busnes-app/kypost-server/backend/internal/ingress.PruneForwardJobsShared
 github.com/Busnes-app/kypost-server/backend/internal/ingress.PruneMailBlocksShared

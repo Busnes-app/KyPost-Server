@@ -93,23 +93,21 @@ func DirtyMailboxesShared(ctx context.Context, since int64, limit int) ([]DirtyM
 	return out, err
 }
 
-// DueBodyTombstonesShared lists the distinct mailboxes among up to limit
-// object-body tombstones written before the body retention window
-// (sys_due_body_tombstones), oldest first.
-func DueBodyTombstonesShared(ctx context.Context, now time.Time, limit int) ([]MailboxRef, error) {
+// DueBodyTombstonesShared lists up to limit mailboxes with an object-body
+// tombstone written before the body retention window, after the keyset
+// after, ordered by org and mailbox (sys_due_body_tombstones). The zero
+// MailboxRef starts at the first; the last one returned is the next page's
+// after.
+func DueBodyTombstonesShared(ctx context.Context, now time.Time, after MailboxRef, limit int) ([]MailboxRef, error) {
 	var out []MailboxRef
-	seen := map[MailboxRef]bool{}
 	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id FROM kypost_mail.sys_due_body_tombstones($1, $2)`, now.Add(-BodyRetention).Unix(), limit)
+		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id FROM kypost_mail.sys_due_body_tombstones($1, $2, $3, $4)`, now.Add(-BodyRetention).Unix(), after.Org, after.Mailbox, limit)
 		if err != nil {
 			return err
 		}
 		var m MailboxRef
 		_, err = pgx.ForEachRow(rows, []any{&m.Org, &m.Mailbox}, func() error {
-			if !seen[m] {
-				seen[m] = true
-				out = append(out, m)
-			}
+			out = append(out, m)
 			return nil
 		})
 		return err

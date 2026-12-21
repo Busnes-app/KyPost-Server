@@ -85,25 +85,18 @@ func (s *Server) lookupUserByRouteShared(ctx context.Context, kind, key string) 
 
 // sweepBodiesShared is sweepBodies on the shared_v2 layout: it visits only
 // the mailboxes with an object-body tombstone past retention
-// (sys_due_body_tombstones), each under its own capability.
+// (sys_due_body_tombstones), each under its own capability, paging from the
+// caller's cursor *after (bodySweepPassShared).
 //
 // ponytail: the shared SweepBodies also retires expunged rows past
 // retention, and a mailbox whose bodies were all inline has no tombstone to
 // be found by; such retention needs its own discovery (a sys function over
 // an expunged_at index), which the cutover adds before enabling this sweep.
-func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time) (deleted int) {
-	due, err := mailbox.DueBodyTombstonesShared(ctx, now, 1000)
-	if err != nil {
-		s.logger.Error("message body sweep could not list due mailboxes", "error", err.Error())
-		return 0
-	}
-	for _, m := range due {
-		if ctx.Err() != nil {
-			return deleted
-		}
+func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef) (deleted int) {
+	err := bodySweepPassShared(ctx, now, after, func(m mailbox.MailboxRef) {
 		a, ok, err := s.ssoLifecycle.NativeMailboxAssignment(m.Mailbox)
 		if err == nil && !ok {
-			continue
+			return
 		}
 		var box *mailbox.Store
 		if err == nil {
@@ -118,6 +111,40 @@ func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time) (deleted 
 		if err != nil {
 			s.logger.Error("message body sweep failed for a mailbox", "target", m.Mailbox, "error", err.Error())
 		}
+	})
+	if err != nil && ctx.Err() == nil {
+		s.logger.Error("message body sweep could not list due mailboxes", "error", err.Error())
 	}
 	return deleted
 }
+
+// bodySweepPassShared passes each mailbox with a due body tombstone to
+// sweep, paging on (org, mailbox) from *after, so mailboxes whose sweep
+// keeps failing (their tombstones stay due) never hide later ones. A pass
+// reads at most bodySweepPages pages of bodySweepPage; one that stops there
+// leaves *after at its last mailbox for the next pass, and the last page
+// resets it to the start.
+func bodySweepPassShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef, sweep func(mailbox.MailboxRef)) error {
+	for range bodySweepPages {
+		due, err := mailbox.DueBodyTombstonesShared(ctx, now, *after, bodySweepPage)
+		if err != nil {
+			return err
+		}
+		for _, m := range due {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			sweep(m)
+		}
+		if len(due) < bodySweepPage {
+			*after = mailbox.MailboxRef{}
+			return nil
+		}
+		*after = due[len(due)-1]
+	}
+	return nil
+}
+
+// One pass visits at most 1,000 mailboxes, as before paging; tests shrink
+// these.
+var bodySweepPage, bodySweepPages = 500, 2

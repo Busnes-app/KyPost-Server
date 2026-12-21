@@ -472,7 +472,7 @@ func TestBodySweepSkipsMailboxDirty(t *testing.T) {
 	if dirty(t, e, "mbxA") != seq {
 		t.Fatal("body bookkeeping woke the poller")
 	}
-	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.sys_due_body_tombstones(2, 10) WHERE object = 'o0'`); n != 1 {
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.sys_due_body_tombstones(2, '', '', 10) WHERE mailbox_id = 'mbxA'`); n != 1 {
 		t.Fatal("sys_due_body_tombstones does not find the due tombstone")
 	}
 	usageMatches(t, e, "mbxA")

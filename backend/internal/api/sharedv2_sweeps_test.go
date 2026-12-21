@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -73,7 +74,46 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 			t.Errorf("subscriber %q: (%q, %t), want %q", c.key, user, ok, c.user)
 		}
 	}
-	if n := srv.sweepBodiesShared(ctx, time.Now()); n != 0 {
+	var after mailbox.MailboxRef
+	if n := srv.sweepBodiesShared(ctx, time.Now(), &after); n != 0 {
 		t.Errorf("body sweep with nothing due deleted %d", n)
+	}
+}
+
+// Mailboxes whose body sweep keeps failing (their tombstones stay due) never
+// hide later ones, in another org: discovery pages on (org, mailbox), a pass
+// stopped by its page budget carries its cursor to the next, and the cursor
+// wraps after the last page. A tombstone inside retention is never listed.
+func TestBodySweepPassSharedPagesPastFailingMailboxes(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at) VALUES
+		('orgA', 'f1', 'o1', 1), ('orgA', 'f1', 'o2', 2), ('orgA', 'f2', 'o3', 1), ('orgA', 'f3', 'o4', 1),
+		('orgA', 'fresh', 'o5', $1), ('orgB', 'b1', 'o6', 1)`, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	page, pages := bodySweepPage, bodySweepPages
+	t.Cleanup(func() { bodySweepPage, bodySweepPages = page, pages })
+	var after mailbox.MailboxRef
+	pass := func() []string {
+		t.Helper()
+		var swept []string
+		if err := bodySweepPassShared(ctx, time.Now(), &after, func(m mailbox.MailboxRef) {
+			swept = append(swept, m.Org+"/"+m.Mailbox) // fails: its tombstones stay due
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return swept
+	}
+
+	bodySweepPage, bodySweepPages = 2, 1
+	for i, want := range [][]string{{"orgA/f1", "orgA/f2"}, {"orgA/f3", "orgB/b1"}, nil, {"orgA/f1", "orgA/f2"}} {
+		if got := pass(); !slices.Equal(got, want) {
+			t.Fatalf("pass %d swept %v, want %v", i+1, got, want)
+		}
+	}
+	after, bodySweepPages = mailbox.MailboxRef{}, 3
+	if got := pass(); !slices.Equal(got, []string{"orgA/f1", "orgA/f2", "orgA/f3", "orgB/b1"}) || after != (mailbox.MailboxRef{}) {
+		t.Fatalf("one pass swept %v, cursor %+v; want every due mailbox", got, after)
 	}
 }
