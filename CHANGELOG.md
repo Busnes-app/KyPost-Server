@@ -21,6 +21,7 @@ version.
 
 ### Fixed
 
+- **The encryption engine downloads only when first needed again, and a failed download says so.** The web app's OpenPGP engine had been folded into the main script; it is a separate download again, fetched on first use. If that download fails (offline, or a tab opened before an update), the app shows "The encryption engine could not load. Check your connection and reload the page." and tries again on the next use. A hosted sign-in waits for the engine before it uses its one-time handoff, so a failed load no longer spends it, and the retry button finishes that sign-in. CI now also runs the tab-strip and engine browser checks on every pull request.
 - **Inbox loads no longer re-read every encrypted message.** On a client-protected account the server holds no plaintext for encrypted mail, and the inbox's full listing treated that empty body as "not fetched yet". Every full listing therefore fetched and parsed each encrypted message in the 500-message window again: every load of a hosted (native) mailbox, including the web app's 15-second refresh, and every first load of an IMAP one. With ~300 encrypted messages that took about 6.7 s. Classified encrypted mail now counts as already fetched, so only new mail is read.
 
 ### Changed

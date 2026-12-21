@@ -3,14 +3,15 @@
 // loads, runs it on openpgp.js-made v4 history and the RFC 9980 fixtures,
 // and checks the module is sent precompressed and fails cleanly.
 import { test, expect } from '@playwright/test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { engineChunk } from './setup.mjs';
 
-const assets = new URL('../dist/assets/', import.meta.url);
-const chunk = '/assets/' + readdirSync(assets).find((f) => /^pgpEngineWasm-.*\.js$/.test(f));
 const fx = (name) => readFileSync(new URL(`../../testdata/openpgp-v6/${name}`, import.meta.url), 'utf8');
 const ring = JSON.parse(readFileSync(new URL('../../testdata/pgp-keyring-v1.json', import.meta.url), 'utf8'));
 
 test.beforeEach(({}, info) => test.skip(info.project.name !== 'light-1280', 'engine behaviour does not depend on theme or width'));
+let chunk;
+test.beforeEach(() => { chunk = engineChunk(); });
 
 async function openApp(page) {
   const violations = [];

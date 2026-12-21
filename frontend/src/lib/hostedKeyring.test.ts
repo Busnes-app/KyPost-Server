@@ -25,6 +25,13 @@ const memStore: KeyringStore = {
 };
 vi.mock("../ky-ui/keyring.js", async (original) => ({ ...(await original<object>()), openKeyringStore: () => memStore }));
 
+// The engine's chunk fetch failing (offline, or an old tab after a deploy), as engineModule reports it.
+const engine = vi.hoisted(() => ({ fails: false }));
+vi.mock("./pgpEngine", async (original) => {
+  const real = await original<typeof import("./pgpEngine")>();
+  return { ...real, engineModule: () => (engine.fails ? Promise.reject(new real.PgpEngineLoadError()) : real.engineModule()) };
+});
+
 type Call = { path: string; body: Record<string, unknown> };
 let calls: Call[];
 let user: PGPBootstrap;
@@ -68,7 +75,7 @@ const loc = { origin: "https://mail.example.test", pathname: "/read", search: ""
 
 beforeEach(() => {
   vi.resetModules();
-  calls = []; binding = null; failPqc = false; failClient = false;
+  calls = []; binding = null; failPqc = false; failClient = false; engine.fails = false;
   seeds.clear(); kekRecord = undefined; store.clear(); loc.hash = ""; loc.replace.mockClear();
   user = { hasIdentity: false, protection: "", fingerprint: "", keyId: "", publicKey: "", keySource: "", createdAt: "", wrappedPrivateKey: "", unlockRequired: false,
     canDecryptServerSide: false, migrationAvailable: false, signerKeys: [], suggestedUserIDs: ["member@example.test"], displayName: "Member", pgpRevision: 0 };
@@ -144,6 +151,23 @@ describe("hosted keyring", () => {
     const reopened = await parseKeyring(vault.requireUnlockedKeyMaterial());
     expect(reopened.activeKeys.map((k) => k.info.version).sort()).toEqual([4, 6]);
     expect((await import("./pgpSession")).pgpSessionState().unlocked).toBe(true);
+  });
+
+  it("stops on the engine's own message, claiming and saving nothing, when the engine cannot load; a later try finishes", async () => {
+    const { mod } = await handoff();
+    engine.fails = true;
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "retry", message: "The encryption engine could not load. Check your connection and reload the page." });
+    // Nothing spent or half-written: no binding claimed, the seed kept, no key cached or sent.
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/oidc/login"]);
+    expect(seeds.size).toBe(1);
+    expect(kekRecord).toBeUndefined();
+    expect(loc.replace).toHaveBeenCalledTimes(1); // the sign-in only, no restart
+
+    engine.fails = false;
+    await mod.retryHostedSetup(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/oidc/login", "/api/auth/sso/keyring-binding", "/api/pgp/identity/client", "/api/pgp/identity/pqc"]);
   });
 
   it("goes straight to the retry screen after a failure between the two writes, with no restart", async () => {
