@@ -69,6 +69,25 @@ function composeLinkRoute(search: string) {
   return <Navigate to="/read" replace />;
 }
 
+// Hosted native SSO accounts whose IdP username cannot serve as a local login
+// name receive a synthetic "native-<uuid>" internal username; prefer the
+// member's SSO identity or primary mailbox address in the sidebar footer.
+const SYNTHETIC_NATIVE_USERNAME = /^native-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function accountDisplayName(auth: AuthState, mailboxes: UserMailbox[]): string {
+  const username = auth.username?.trim() ?? "";
+  if (username && !SYNTHETIC_NATIVE_USERNAME.test(username)) return username;
+  const ssoUsername = auth.ssoUsername?.trim();
+  if (ssoUsername) return ssoUsername;
+  const ssoEmail = auth.ssoEmail?.trim();
+  if (ssoEmail) return ssoEmail;
+  // readMailboxes (src/app/mailboxes.ts) normalizes /api/mailboxes wire entries
+  // ({ address, kind }) into UserMailbox.addresses: string[], primary first.
+  const primaryAddress = mailboxes.find((m) => m.kind === "primary")?.addresses[0] ?? mailboxes[0]?.addresses[0];
+  if (primaryAddress) return primaryAddress;
+  return username;
+}
+
 export function App() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -996,7 +1015,10 @@ export function App() {
           {auth.authenticated ? (
             <div className="ky-user">
               <div className="ky-user-copy">
-                <p className="ky-user-name">{auth.username}</p>
+                {(() => {
+                  const label = accountDisplayName(auth, mailboxes);
+                  return <p className="ky-user-name" title={label}>{label}</p>;
+                })()}
                 {isAdmin || profile !== "krotri" ? (
                   <p className="ky-user-role">{isAdmin ? "Administrator" : "Everyday account"}</p>
                 ) : null}

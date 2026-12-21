@@ -1,14 +1,19 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
 )
@@ -67,5 +72,63 @@ func TestBodySweepVisitsEveryMailbox(t *testing.T) {
 		if keys, err := objects.List(ctx, vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA, mb)); err != nil || len(keys) != 0 {
 			t.Fatalf("mailbox %s keeps %v (%s): %v", mb, keys, key, err)
 		}
+	}
+}
+
+// Purged mailboxes keep tombstone rows in the native authority ledger so IDs and
+// generations are never reused, while their mailbox storage and object prefixes are
+// gone. sweepBodies must skip them without logging per-mailbox errors while still
+// reporting genuine errors on unpurged mailboxes.
+func TestBodySweepSkipsPurgedMailboxes(t *testing.T) {
+	px := newPurgeFixture(t)
+	ctx := context.Background()
+
+	// Purge orgA completely; its mailboxes stay as disabled tombstones in the ledger
+	// and are recorded in purged_mailboxes, while their storage is removed.
+	setOrg(t, px.db, orgA, "deleted", false, `{}`)
+	if err := px.srv.runPurges(ctx, time.Now()); err != nil {
+		t.Fatalf("runPurges: %v", err)
+	}
+	purged, err := tenancy.PurgedMailboxes(ctx, px.db)
+	if err != nil {
+		t.Fatalf("PurgedMailboxes: %v", err)
+	}
+	for _, id := range []string{px.a.ID, px.a.extra} {
+		if !purged[id] {
+			t.Fatalf("expected %s in purged_mailboxes, got %v", id, purged)
+		}
+	}
+	if purged[px.b.ID] {
+		t.Fatalf("live mailbox %s must not be in purged_mailboxes", px.b.ID)
+	}
+
+	var logBuf bytes.Buffer
+	captureLogger, err := logging.NewWithOutput(&logBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	px.srv.logger = captureLogger
+
+	// Purged orgA mailboxes must not trigger OpenExisting errors; live orgB still
+	// opens cleanly.
+	if n := px.srv.sweepBodies(ctx); n != 0 {
+		t.Fatalf("sweepBodies deleted %d without object store, want 0", n)
+	}
+	if strings.Contains(logBuf.String(), "message body sweep failed for a mailbox") {
+		t.Fatalf("unexpected sweep error logs for purged mailboxes:\n%s", logBuf.String())
+	}
+
+	// Verify the error log still fires for a genuine failure on a non-purged mailbox
+	// (e.g. missing manifest on live orgB).
+	bAssign, ok, err := px.srv.ssoLifecycle.NativeMailboxAssignment(px.b.ID)
+	if err != nil || !ok {
+		t.Fatalf("orgB assignment: ok=%v err=%v", ok, err)
+	}
+	if err := os.RemoveAll(filepath.Join(bAssign.Dir(px.srv.stateDir), "mailbox")); err != nil {
+		t.Fatalf("remove live orgB mailbox dir: %v", err)
+	}
+	_ = px.srv.sweepBodies(ctx)
+	if !strings.Contains(logBuf.String(), "message body sweep failed for a mailbox") || !strings.Contains(logBuf.String(), px.b.ID) {
+		t.Fatalf("expected sweep error log for broken live mailbox %s, got:\n%s", px.b.ID, logBuf.String())
 	}
 }

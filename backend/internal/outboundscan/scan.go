@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,6 +22,9 @@ import (
 	"net/textproto"
 	"sort"
 	"strings"
+
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -255,7 +259,7 @@ func (n newlineStripper) Read(p []byte) (int, error) {
 	return j, err
 }
 
-func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, depth int) error {
+func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, expectedSigProtocol string, depth int) error {
 	w.parts++
 	if depth > 20 || w.parts > 1000 {
 		return ErrMetadata
@@ -284,6 +288,29 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 			return ErrFiles
 		}
 	}
+	// RFC 1847 / 3156: detached OpenPGP signature parts are permitted ONLY as the
+	// second part of a two-part multipart/signed entity matching its protocol.
+	// CMS/PKCS#7 signature parts remain classified as files under the no-files rule.
+	if expectedSigProtocol != "" {
+		if typ != expectedSigProtocol || typ != "application/pgp-signature" {
+			return ErrFiles
+		}
+		if disposition != "" && disposition != "inline" && disposition != "attachment" {
+			return ErrFiles
+		}
+		if !signatureFilename(typ, details["filename"]) || !signatureFilename(typ, params["name"]) {
+			return ErrFiles
+		}
+		data, err := w.spend(body, maxSignatureBytes)
+		if err != nil {
+			return err
+		}
+		decoded, err := decodeSignatureTransfer(h, data, maxSignatureBytes)
+		if err != nil || !validPGPSignature(decoded) {
+			return ErrFiles
+		}
+		return nil
+	}
 	if disposition == "attachment" || details["filename"] != "" || params["name"] != "" {
 		return ErrFiles
 	}
@@ -299,12 +326,6 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 	case "text/rfc822-headers":
 		_, err := w.spend(body, maxControlBytes)
 		return err
-	case "application/pgp-signature", "application/pkcs7-signature":
-		if parent != "multipart/signed" {
-			return ErrFiles
-		}
-		_, err := w.spend(body, maxSignatureBytes)
-		return err
 	}
 	// Only the containers compose builds: digest (and the like) give untyped
 	// parts another default type, which could carry an embedded message's files.
@@ -317,6 +338,50 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 		return ErrFiles
 	}
 	reader := multipart.NewReader(body, params["boundary"])
+	if typ == "multipart/signed" {
+		protocol := strings.ToLower(strings.TrimSpace(params["protocol"]))
+		if protocol != "application/pgp-signature" {
+			return ErrFiles
+		}
+		// Part 1: signed content (never a detached signature part).
+		signedPart, err := reader.NextRawPart()
+		if err == io.EOF {
+			return ErrFiles
+		}
+		if err != nil {
+			return ErrMetadata
+		}
+		err = w.walk(signedPart.Header, signedPart, "", depth+1)
+		_ = signedPart.Close()
+		if err != nil {
+			return err
+		}
+		// Part 2: detached signature matching the container's protocol.
+		sigPart, err := reader.NextRawPart()
+		if err == io.EOF {
+			return ErrFiles
+		}
+		if err != nil {
+			return ErrMetadata
+		}
+		err = w.walk(sigPart.Header, sigPart, protocol, depth+1)
+		_ = sigPart.Close()
+		if err != nil {
+			return err
+		}
+		// RFC 1847: multipart/signed must contain exactly two parts.
+		extraPart, err := reader.NextRawPart()
+		if err == io.EOF {
+			return nil
+		}
+		if extraPart != nil {
+			_ = extraPart.Close()
+		}
+		if err != nil {
+			return ErrMetadata
+		}
+		return ErrFiles
+	}
 	for {
 		part, err := reader.NextRawPart()
 		if err == io.EOF {
@@ -325,12 +390,282 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 		if err != nil {
 			return ErrMetadata
 		}
-		err = w.walk(part.Header, part, typ, depth+1)
+		err = w.walk(part.Header, part, "", depth+1)
 		_ = part.Close()
 		if err != nil {
 			return err
 		}
 	}
+}
+
+// signatureFilename allows omitted or standard detached-signature basenames
+// (e.g. signature.asc, signature.sig) while rejecting non-signature filenames.
+func signatureFilename(typ, name string) bool {
+	if name == "" {
+		return true
+	}
+	if len(name) > 128 || strings.ContainsAny(name, "/\\\x00\r\n") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	lower := strings.ToLower(name)
+	switch typ {
+	case "application/pgp-signature":
+		return (strings.HasSuffix(lower, ".asc") && len(lower) > len(".asc")) ||
+			(strings.HasSuffix(lower, ".sig") && len(lower) > len(".sig"))
+	default:
+		return false
+	}
+}
+
+func decodeSignatureTransfer(h textproto.MIMEHeader, data []byte, limit int64) ([]byte, error) {
+	var r io.Reader = bytes.NewReader(data)
+	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
+	case "", "7bit", "8bit", "binary":
+		return data, nil
+	case "base64":
+		r = base64.NewDecoder(base64.StdEncoding, newlineStripper{r})
+	case "quoted-printable":
+		r = quotedprintable.NewReader(r)
+	default:
+		return nil, ErrFiles
+	}
+	decoded, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil || int64(len(decoded)) > limit {
+		return nil, ErrFiles
+	}
+	return decoded, nil
+}
+
+const (
+	maxSignaturePackets      = 8
+	maxArmorHeaderBytes      = 512
+	maxSignatureNotationSize = 512
+)
+
+// validateRawOpenPGPSignaturePackets walks the raw RFC 4880 / 9580 packet
+// framing directly so unknown, unsupported, partial-length, indeterminate, or
+// trailing packets can never be skipped by a higher-level packet reader.
+// Every packet must have tag 2 (Signature).
+func validateRawOpenPGPSignaturePackets(data []byte) (int, bool) {
+	pos := 0
+	count := 0
+	for pos < len(data) {
+		hdr := data[pos]
+		if hdr&0x80 == 0 {
+			return 0, false
+		}
+		pos++
+		var tag byte
+		var bodyLen uint64
+		if hdr&0x40 != 0 {
+			// New-format packet header (RFC 4880 §4.2.2).
+			tag = hdr & 0x3f
+			if pos >= len(data) {
+				return 0, false
+			}
+			b0 := data[pos]
+			pos++
+			switch {
+			case b0 < 192:
+				bodyLen = uint64(b0)
+			case b0 <= 223:
+				if pos >= len(data) {
+					return 0, false
+				}
+				bodyLen = (uint64(b0-192) << 8) + uint64(data[pos]) + 192
+				pos++
+			case b0 == 255:
+				if len(data)-pos < 4 {
+					return 0, false
+				}
+				bodyLen = uint64(binary.BigEndian.Uint32(data[pos : pos+4]))
+				pos += 4
+			default:
+				// Partial body lengths (224..254) are refused for detached signatures.
+				return 0, false
+			}
+		} else {
+			// Old-format packet header (RFC 4880 §4.2.1).
+			tag = (hdr >> 2) & 0x0f
+			switch hdr & 0x03 {
+			case 0:
+				if len(data)-pos < 1 {
+					return 0, false
+				}
+				bodyLen = uint64(data[pos])
+				pos++
+			case 1:
+				if len(data)-pos < 2 {
+					return 0, false
+				}
+				bodyLen = uint64(binary.BigEndian.Uint16(data[pos : pos+2]))
+				pos += 2
+			case 2:
+				if len(data)-pos < 4 {
+					return 0, false
+				}
+				bodyLen = uint64(binary.BigEndian.Uint32(data[pos : pos+4]))
+				pos += 4
+			default:
+				// Indeterminate-length old-format packets are refused.
+				return 0, false
+			}
+		}
+		if tag != 2 || bodyLen == 0 || bodyLen > uint64(len(data)-pos) {
+			return 0, false
+		}
+		pos += int(bodyLen)
+		count++
+		if count > maxSignaturePackets {
+			return 0, false
+		}
+	}
+	return count, count > 0
+}
+
+// decodeStrictPGPSignatureArmor validates the entire ASCII-armored PGP SIGNATURE
+// block from opening to closing delimiter, rejecting unconsumed lines or bytes
+// between the base64 body / CRC-24 checksum and the END delimiter.
+func decodeStrictPGPSignatureArmor(trimmed []byte) ([]byte, bool) {
+	normalized := strings.ReplaceAll(string(trimmed), "\r\n", "\n")
+	if strings.Contains(normalized, "\r") {
+		return nil, false
+	}
+	const (
+		beginLine = "-----BEGIN PGP SIGNATURE-----\n"
+		endLine   = "\n-----END PGP SIGNATURE-----"
+	)
+	if !strings.HasPrefix(normalized, beginLine) ||
+		!strings.HasSuffix(normalized, endLine) ||
+		strings.Count(normalized, "-----BEGIN ") != 1 ||
+		strings.Count(normalized, "-----END ") != 1 {
+		return nil, false
+	}
+	inner := normalized[len(beginLine) : len(normalized)-len(endLine)]
+	var headerSection, armorBody string
+	if strings.HasPrefix(inner, "\n") {
+		armorBody = inner[1:]
+	} else {
+		var ok bool
+		headerSection, armorBody, ok = strings.Cut(inner, "\n\n")
+		if !ok || len(headerSection) > maxArmorHeaderBytes {
+			return nil, false
+		}
+		for _, line := range strings.Split(headerSection, "\n") {
+			k, _, ok := strings.Cut(line, ":")
+			if !ok || strings.TrimSpace(k) == "" {
+				return nil, false
+			}
+		}
+	}
+	if len(armorBody) == 0 {
+		return nil, false
+	}
+	lines := strings.Split(armorBody, "\n")
+	// Optional single CRC-24 checksum line (=XXXX) allowed only as the final line.
+	if last := lines[len(lines)-1]; strings.HasPrefix(last, "=") {
+		if len(last) != 5 || !isBase64Chars(last[1:], false) {
+			return nil, false
+		}
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return nil, false
+	}
+	var b64 strings.Builder
+	for i, line := range lines {
+		if line == "" || !isBase64Chars(line, i == len(lines)-1) {
+			return nil, false
+		}
+		b64.WriteString(line)
+	}
+	directBytes, err := base64.StdEncoding.DecodeString(b64.String())
+	if err != nil || len(directBytes) == 0 || int64(len(directBytes)) > maxSignatureBytes {
+		return nil, false
+	}
+	block, err := armor.Decode(strings.NewReader(normalized))
+	if err != nil || block.Type != "PGP SIGNATURE" {
+		return nil, false
+	}
+	armorBytes, err := io.ReadAll(io.LimitReader(block.Body, maxSignatureBytes+1))
+	if err != nil || !bytes.Equal(directBytes, armorBytes) {
+		return nil, false
+	}
+	return directBytes, true
+}
+
+func isBase64Chars(s string, allowTrailingPad bool) bool {
+	padStarted := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+		if isAlpha {
+			if padStarted {
+				return false
+			}
+			continue
+		}
+		if c == '=' && allowTrailingPad {
+			padStarted = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// validPGPSignature checks that decoded contains only OpenPGP detached
+// document Signature packets (tag 2), either as one clean ASCII-armored
+// PGP SIGNATURE block or raw binary signature packets.
+func validPGPSignature(decoded []byte) bool {
+	trimmed := bytes.TrimSpace(decoded)
+	if len(trimmed) == 0 {
+		return false
+	}
+	pktBytes := decoded
+	if bytes.Contains(trimmed, []byte("-----BEGIN ")) || bytes.Contains(trimmed, []byte("-----END ")) {
+		var ok bool
+		pktBytes, ok = decodeStrictPGPSignatureArmor(trimmed)
+		if !ok {
+			return false
+		}
+	}
+	rawCount, ok := validateRawOpenPGPSignaturePackets(pktBytes)
+	if !ok {
+		return false
+	}
+	pr := packet.NewReader(bytes.NewReader(pktBytes))
+	parsedCount := 0
+	for {
+		p, err := pr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return false
+		}
+		sig, ok := p.(*packet.Signature)
+		if !ok {
+			return false
+		}
+		if sig.SigType != packet.SigTypeBinary && sig.SigType != packet.SigTypeText {
+			return false
+		}
+		notationBytes := 0
+		for _, n := range sig.Notations {
+			notationBytes += len(n.Name) + len(n.Value)
+		}
+		if notationBytes > maxSignatureNotationSize {
+			return false
+		}
+		parsedCount++
+	}
+	return parsedCount == rawCount
 }
 
 // Resolve once, then dial only private addresses. No proxy, redirect or public DNS target.

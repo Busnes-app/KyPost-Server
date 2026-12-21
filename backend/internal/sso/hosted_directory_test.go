@@ -114,3 +114,118 @@ func TestHostedDirectoryMailboxAllocation(t *testing.T) {
 		})
 	}
 }
+
+func TestSuiteEmailDomainsPreservesTransientErrors(t *testing.T) {
+	settings := SSOSettings{Enabled: true, IssuerURL: nativeIssuer, ClientID: "kypost", ClientSecret: "suite-secret"}
+	transportErr := errors.New("connection refused")
+
+	for _, tc := range []struct {
+		name          string
+		roundTrip     func(*http.Request) (*http.Response, error)
+		wantIs        error
+		wantNotDomain bool
+		wantSubstring string
+	}{
+		{
+			name:          "deadline-exceeded",
+			roundTrip:     func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded },
+			wantIs:        context.DeadlineExceeded,
+			wantNotDomain: true,
+		},
+		{
+			name:          "context-canceled",
+			roundTrip:     func(*http.Request) (*http.Response, error) { return nil, context.Canceled },
+			wantIs:        context.Canceled,
+			wantNotDomain: true,
+		},
+		{
+			name:          "transport-error",
+			roundTrip:     func(*http.Request) (*http.Response, error) { return nil, transportErr },
+			wantIs:        transportErr,
+			wantNotDomain: true,
+		},
+		{
+			name: "http-429",
+			roundTrip: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader(`{"error":"rate_limit_exceeded"}`)), Header: make(http.Header)}, nil
+			},
+			wantNotDomain: true,
+			wantSubstring: "429",
+		},
+		{
+			name: "http-503",
+			roundTrip: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
+			},
+			wantNotDomain: true,
+			wantSubstring: "503",
+		},
+		{
+			name: "http-403-remains-domain-refusal",
+			roundTrip: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(`{"error":"forbidden"}`)), Header: make(http.Header)}, nil
+			},
+			wantIs: ErrNativeDomain,
+		},
+		{
+			name: "invalid-json-remains-domain-refusal",
+			roundTrip: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`not-json`)), Header: make(http.Header)}, nil
+			},
+			wantIs: ErrNativeDomain,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := SetTransport(hostedDomainsTransport(tc.roundTrip))
+			t.Cleanup(func() { SetTransport(prior) })
+
+			_, err := settings.SuiteEmailDomains(context.Background())
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Fatalf("err = %v, want errors.Is(..., %v)", err, tc.wantIs)
+			}
+			if tc.wantNotDomain && errors.Is(err, ErrNativeDomain) {
+				t.Fatalf("transient error %v was misclassified as ErrNativeDomain", err)
+			}
+			if tc.wantSubstring != "" && !strings.Contains(err.Error(), tc.wantSubstring) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantSubstring)
+			}
+		})
+	}
+
+	// End-to-end through AllocateNativeAccount: a timeout fetching suite domains
+	// must surface context.DeadlineExceeded (not ErrNativeDomain) and write nothing.
+	t.Run("allocate-surfaces-deadline-and-writes-nothing", func(t *testing.T) {
+		config, root := t.TempDir(), t.TempDir()
+		life := NewLifecycleStore(config)
+		domains := provenNativeDomain(t, config)
+		if err := NewStore(config).Save(settings); err != nil {
+			t.Fatal(err)
+		}
+		prior := SetTransport(hostedDomainsTransport(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}))
+		t.Cleanup(func() { SetTransport(prior) })
+		accounts, err := users.LoadOrMigrate(context.Background(), config, filepath.Join(config, "admin.env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostedDesired(t, life, "member-timeout", "signin@example.test", "member-timeout@example.test", 1)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err = life.AllocateNativeAccount(ctx, root, nativeIssuer, "member-timeout", domains, accounts, nativeLimits, heldOrg)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrNativeDomain) {
+			t.Fatalf("AllocateNativeAccount err = %v, want context.DeadlineExceeded (not ErrNativeDomain)", err)
+		}
+		if _, found, rerr := life.NativeAssignment(nativeIssuer, "member-timeout"); rerr != nil || found {
+			t.Fatalf("unexpected assignment after timeout: found=%v err=%v", found, rerr)
+		}
+		if _, uerr := accounts.GetBySSOSub("member-timeout"); !errors.Is(uerr, users.ErrNotFound) {
+			t.Fatalf("unexpected user published after timeout: %v", uerr)
+		}
+	})
+}

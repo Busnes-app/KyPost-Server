@@ -462,6 +462,24 @@ func MailboxPurged(ctx context.Context, db *sql.DB, mailbox string) (bool, error
 	return n > 0, err
 }
 
+// PurgedMailboxes returns the set of mailbox IDs removed by finished purges.
+func PurgedMailboxes(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT mailbox FROM purged_mailboxes`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 // RestoreRead reports whether RecordRestoreRead ran for epoch.
 func RestoreRead(ctx context.Context, db *sql.DB, epoch string) (bool, error) {
 	var n int

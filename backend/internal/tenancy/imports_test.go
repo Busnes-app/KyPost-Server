@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // RX R8 leases: one holder at a time, renewal by the holder only, expiry, and release
@@ -201,6 +203,7 @@ func TestImportLeaseIgnoresReplicaClockSkew(t *testing.T) {
 	defer fast.Close()
 	realNow := time.Now()
 	synctest.Test(t, func(t *testing.T) {
+		dbbackend.BubblePoolForTest(t)
 		slow, err := Open(root, true)
 		if err != nil {
 			t.Fatal(err)
@@ -217,12 +220,13 @@ func TestImportLeaseIgnoresReplicaClockSkew(t *testing.T) {
 		t.Fatal("fast replica stole a live lease", ok, err)
 	}
 	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(2 * ImportLease) // before the bubble's pool exists
+		dbbackend.BubblePoolForTest(t)
 		slow, err := Open(root, true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer slow.Close()
-		time.Sleep(2 * ImportLease)
 		if ok, err := TakeImportLease(ctx, slow, "skewed", "fast"); err != nil || ok {
 			t.Fatal("local clock advancement expired a database lease", ok, err)
 		}
@@ -241,6 +245,7 @@ func TestImportLeaseIgnoresReplicaClockSkew(t *testing.T) {
 		t.Fatal("database-expired lease was not taken", ok, err)
 	}
 	synctest.Test(t, func(t *testing.T) {
+		dbbackend.BubblePoolForTest(t)
 		slow, err := Open(root, true)
 		if err != nil {
 			t.Fatal(err)
