@@ -13,6 +13,8 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -209,25 +211,48 @@ func ScopedTx(ctx context.Context, s Scope, o TxOptions, fn func(context.Context
 	if sel.url == "" {
 		return errors.New("dbbackend: scoped transactions need PostgreSQL")
 	}
+	return sharedTx(ctx, sel.url, func(c *pgx.Conn) (string, error) {
+		// Signed only once a connection is held, so time spent waiting for the
+		// pool (up to pgdialect.PoolWait) never eats into the capability's TTL.
+		exp := time.Now().Add(CapabilityTTL).Unix()
+		return beginScoped(c, s, o, exp, key.sign(s, exp))
+	}, fn)
+}
+
+// SystemTx runs fn in one READ COMMITTED transaction on the shared pool that
+// carries no capability: RLS admits no tenant row, so it is only for the
+// tenant-wide sys_* functions granted to the runtime role (spec §4.1 Layer
+// 2.3), such as the decisions retention.
+func SystemTx(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	sel := current()
+	if sel.err != nil {
+		return sel.err
+	}
+	if sel.url == "" {
+		return errors.New("dbbackend: system transactions need PostgreSQL")
+	}
+	return sharedTx(ctx, sel.url, func(*pgx.Conn) (string, error) {
+		return "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE", nil
+	}, fn)
+}
+
+func sharedTx(ctx context.Context, url string, begin func(*pgx.Conn) (string, error), fn func(context.Context, pgx.Tx) error) error {
 	mu.Lock()
-	pool, err := sharedLocked(sel.url)
+	pool, err := sharedLocked(url)
 	mu.Unlock()
 	if err != nil {
 		return err
 	}
 	// clean=false: the borrow always gets the full session reset on release.
 	return pgdialect.WithCleanReadOnlyPGX(ctx, pool, func(ctx context.Context, c *pgx.Conn) (bool, error) {
-		// Signed only once a connection is held, so time spent waiting for the
-		// pool (up to pgdialect.PoolWait) never eats into the capability's TTL.
-		exp := time.Now().Add(CapabilityTTL).Unix()
-		begin, err := beginScoped(c, s, o, exp, key.sign(s, exp))
+		begin, err := begin(c)
 		if err != nil {
 			return false, err
 		}
 		tx, err := c.BeginTx(ctx, pgx.TxOptions{BeginQuery: begin})
 		if err != nil {
 			_, _ = c.Exec(context.WithoutCancel(ctx), "ROLLBACK")
-			return false, scrub(err, sel.url)
+			return false, scrub(err, url)
 		}
 		if err := fn(ctx, tx); err != nil {
 			_ = tx.Rollback(context.WithoutCancel(ctx))
@@ -300,3 +325,20 @@ func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (stri
 	}
 	return b.String(), nil
 }
+
+// FailingDB is a database/sql handle whose every call returns err. A
+// shared_v2 store sets it as its legacy handle: every method has a ScopedTx
+// branch, so nothing reaches it, and a path that forgot one fails closed
+// instead of reaching a per-user schema.
+// ponytail: one failing handle guards every legacy query path (and keeps
+// Close uniform) instead of a nil check per method.
+func FailingDB(err error) *sql.DB { return sql.OpenDB(failingConnector{err}) }
+
+type failingConnector struct{ err error }
+
+func (c failingConnector) Connect(context.Context) (driver.Conn, error) { return nil, c.err }
+func (c failingConnector) Driver() driver.Driver                        { return failingDriver(c) }
+
+type failingDriver failingConnector
+
+func (d failingDriver) Open(string) (driver.Conn, error) { return nil, d.err }

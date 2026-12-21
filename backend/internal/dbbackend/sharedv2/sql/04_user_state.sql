@@ -34,9 +34,10 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.scope_meta (
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
 
--- Weekly RANGE(at_unix) partitions are created and dropped by the PR 3
--- retention worker; until then every row lands in decisions_default, whose
--- inserted_at index bounds the 30-day sweep of late or malformed timestamps.
+-- Weekly RANGE(at_unix) partitions are created and dropped by
+-- sys_rotate_decision_partitions (07_sysfn.sql #11); a row no week covers
+-- lands in decisions_default, whose inserted_at index bounds the 30-day
+-- sweep of late or malformed timestamps (#12).
 CREATE TABLE IF NOT EXISTS kypost_user_state.decisions (
     org_id      TEXT   NOT NULL,
     scope_id    TEXT   NOT NULL,

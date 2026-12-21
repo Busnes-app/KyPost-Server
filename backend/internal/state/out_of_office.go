@@ -19,6 +19,13 @@ const (
 // OOOSenderWindow ago, or the sender table is full. One transaction, so a
 // retry or a second worker never claims the same reply twice.
 func (s *Store) ClaimOutOfOfficeReply(ctx context.Context, messageKey, sender, period string, now int64) (bool, error) {
+	if s.shared != nil {
+		claimed, err := s.claimOOOShared(ctx, messageKey, sender, period, now)
+		if err != nil {
+			return false, fmt.Errorf("claim out-of-office reply: %w", err)
+		}
+		return claimed, nil
+	}
 	claimed := false
 	err := s.txContext(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM ooo_messages WHERE at <= ?`, now-oooMessageKeep); err != nil {

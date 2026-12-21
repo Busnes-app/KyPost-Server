@@ -1,8 +1,9 @@
 -- Spec §4.1 Layer 2.3: the audited SECURITY DEFINER system and purge
--- functions, nine from the spec plus #10 (PR 2b retention). Each is owned by
--- kypost_sysfn, pins search_path = pg_catalog, schema-qualifies every
--- relation and function, and returns no body, subject, sender, header or
--- PII. #1-#6 and #10 are executable by kypost; #7-#9 only by kypost_purge.
+-- functions, nine from the spec plus #10 (PR 2b retention) and #11/#12 (PR 3
+-- decisions retention). Each is owned by kypost_sysfn (#11 by kypost_owner),
+-- pins search_path = pg_catalog, schema-qualifies every relation and
+-- function, and returns no body, subject, sender, header or PII. #1-#6 and
+-- #10-#12 are executable by kypost; #7-#9 only by kypost_purge.
 
 -- Purge evidence columns (§4.2): the four-state lifecycle and the hash of the
 -- signed order that authorized the row. Legacy rows carry no hash, so no
@@ -490,5 +491,92 @@ BEGIN
     UPDATE kypost_mail.changes SET folder = '' WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
     DELETE FROM kypost_mail.messages WHERE org_id = v_org AND mailbox_id = v_mbx AND id = ANY (v_ids);
     RETURN QUERY SELECT pg_catalog.cardinality(v_ids)::BIGINT, pg_catalog.cardinality(v_jobs)::BIGINT;
+END
+$fn$;
+
+-- #11 and #12 (PR 3): the two-stage 30-day decisions retention of spec §2.3,
+-- one tenant-wide sweep per cell. Weekly partitions are named
+-- decisions_w<N> and hold at_unix in [N * 604800, (N + 1) * 604800).
+--
+-- #11 drops every weekly partition wholly older than 30 days and creates the
+-- weeks from the one holding the cutoff to four ahead. It is the one function
+-- owned by kypost_owner, since only the table's owner may run partition DDL;
+-- it reads no tenant row (the default-partition check is EXISTS only). A week
+-- whose rows already sit in decisions_default (the sweep did not run for four
+-- weeks) is not created: those rows stay there under #12's sweep.
+-- ponytail: CREATE ... PARTITION OF and DROP take the parent's ACCESS
+-- EXCLUSIVE lock for milliseconds once a week; lock_timeout makes a busy
+-- moment fail the call instead of queueing writers, and the next run retries.
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_rotate_decision_partitions()
+RETURNS TABLE (created INTEGER, dropped INTEGER)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+SET lock_timeout = '1s'
+AS $fn$
+DECLARE
+    c_week  CONSTANT BIGINT := 604800;
+    v_now   BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT;
+    v_first BIGINT := (v_now - 2592000) / c_week;
+    v_w     BIGINT;
+    v_name  TEXT;
+    r       record;
+BEGIN
+    created := 0;
+    dropped := 0;
+    FOR r IN
+        SELECT c.relname, pg_catalog.substring(c.relname, '^decisions_w([0-9]{1,12})$')::BIGINT AS w
+        FROM pg_catalog.pg_inherits AS i
+        JOIN pg_catalog.pg_class AS c ON c.oid = i.inhrelid
+        WHERE i.inhparent = 'kypost_user_state.decisions'::pg_catalog.regclass
+          AND c.relname ~ '^decisions_w[0-9]{1,12}$'
+    LOOP
+        IF r.w < v_first THEN
+            EXECUTE pg_catalog.format('DROP TABLE kypost_user_state.%I', r.relname);
+            dropped := dropped + 1;
+        END IF;
+    END LOOP;
+    FOR v_w IN v_first .. v_now / c_week + 4 LOOP
+        v_name := 'decisions_w' || v_w;
+        CONTINUE WHEN pg_catalog.to_regclass('kypost_user_state.' || v_name) IS NOT NULL
+            OR EXISTS (SELECT 1 FROM kypost_user_state.decisions_default AS d
+                       WHERE d.at_unix >= v_w * c_week AND d.at_unix < (v_w + 1) * c_week);
+        EXECUTE pg_catalog.format('CREATE TABLE kypost_user_state.%I PARTITION OF kypost_user_state.decisions FOR VALUES FROM (%s) TO (%s)',
+            v_name, v_w * c_week, (v_w + 1) * c_week);
+        created := created + 1;
+    END LOOP;
+    RETURN NEXT;
+END
+$fn$;
+
+-- #12 deletes at most p_limit decisions older than 30 days, tenant-wide:
+-- first rows whose own at_unix is past the cutoff (in practice the one
+-- weekly partition straddling it, #11 having dropped the older ones, plus
+-- any dated rows in decisions_default), then decisions_default rows with no
+-- usable timestamp (at_unix <= 0) inserted before it. p_now only moves the
+-- cutoff earlier: a caller cannot expire a row before its 30 days.
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_expire_decisions(p_now BIGINT, p_limit INTEGER)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_cutoff BIGINT := LEAST(p_now,
+        pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT) - 2592000;
+    v_n BIGINT;
+    v_m BIGINT;
+BEGIN
+    DELETE FROM kypost_user_state.decisions AS d
+    WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
+        SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions AS x
+        WHERE x.at_unix > 0 AND x.at_unix < v_cutoff
+        LIMIT GREATEST(p_limit, 0));
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    DELETE FROM kypost_user_state.decisions_default AS d
+    WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
+        SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions_default AS x
+        WHERE x.at_unix <= 0 AND x.inserted_at < v_cutoff
+        LIMIT GREATEST(p_limit - v_n, 0));
+    GET DIAGNOSTICS v_m = ROW_COUNT;
+    RETURN v_n + v_m;
 END
 $fn$;

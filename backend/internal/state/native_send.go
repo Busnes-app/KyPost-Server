@@ -28,6 +28,9 @@ func (s *Store) WithNativeSendDevice(ctx context.Context, deviceID string, actio
 	if deviceID == "" || action == nil {
 		return ErrNativeSendDevice
 	}
+	if s.shared != nil {
+		return s.withSendDeviceShared(ctx, deviceID, action)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

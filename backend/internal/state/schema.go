@@ -670,6 +670,7 @@ const (
 	// the daemon retrains a user's sorter only when the API process (or it) has
 	// actually recorded something new.
 	metaSorterGeneration = "sorter_generation"
+	metaMailSource       = "mail_source"
 )
 
 // OpenReadOnly inspects an existing bootstrapped database without migrations,

@@ -71,13 +71,18 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 		}
 		if f.definer {
 			definers++
-			if f.owner != "kypost_sysfn" || f.config != "search_path=pg_catalog" {
+			// #11 creates and drops decision partitions, which needs the table owner.
+			owner, config := "kypost_sysfn", "search_path=pg_catalog"
+			if f.name == "kypost_user_state.sys_rotate_decision_partitions()" {
+				owner, config = "kypost_owner", "search_path=pg_catalog,lock_timeout=1s"
+			}
+			if f.owner != owner || f.config != config {
 				t.Errorf("SECURITY DEFINER %s: owner %s, config %q", f.name, f.owner, f.config)
 			}
 		}
 	}
-	if definers != 13 { // 3 verifiers + the 10 audited system/purge functions
-		t.Errorf("%d SECURITY DEFINER functions, want 13", definers)
+	if definers != 15 { // 3 verifiers + the 12 audited system/purge functions
+		t.Errorf("%d SECURITY DEFINER functions, want 15", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.

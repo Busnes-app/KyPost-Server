@@ -2,6 +2,7 @@ package mailbox_test
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,23 +114,44 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 	}
 	// Nothing that names the retired message remains but its bare delivery
 	// key and its change events, and neither holds a content-derived or
-	// personal value. Every table with a message column is checked, so a
-	// table added later is covered too.
-	rows, err := e.Super.Query(ctx, `SELECT c.table_name, c.column_name FROM information_schema.columns AS c
+	// personal value. covered is every column that names a message; the
+	// columns found from foreign keys to messages and by name must all be in
+	// it, so a relationship added later fails here until it is covered.
+	covered := []string{
+		// Foreign keys to messages.
+		"bodies.message_id", "imported.message_id", "import_verdicts.message_id", "incoming_replacements.replacement_id",
+		"incoming_replacements.source_id", "message_bodies.message_id", "outbox.sent_id", "shared_reads.message_id",
+		// No foreign key: changes is partitioned, a receipt outlives its
+		// message (reduced to the delivery key), the junk rows key the intent.
+		"changes.message_id", "message_junk_fences.message_id", "message_junk_links.message_id", "receipts.message_id",
+		"messages.id",
+	}
+	rows, err := e.Super.Query(ctx, `SELECT k.relname || '.' || a.attname FROM pg_catalog.pg_constraint AS c
+ JOIN pg_catalog.pg_class AS k ON k.oid = c.conrelid
+ CROSS JOIN LATERAL unnest(c.conkey, c.confkey) AS f(con, ref)
+ JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.conrelid AND a.attnum = f.con
+ JOIN pg_catalog.pg_attribute AS r ON r.attrelid = c.confrelid AND r.attnum = f.ref
+ WHERE c.contype = 'f' AND c.conparentid = 0 AND c.confrelid = 'kypost_mail.messages'::regclass AND r.attname = 'id'
+ UNION
+ SELECT c.table_name || '.' || c.column_name FROM information_schema.columns AS c
  JOIN pg_catalog.pg_class AS k ON k.relname = c.table_name AND k.relnamespace = 'kypost_mail'::regnamespace AND NOT k.relispartition
- WHERE c.table_schema = 'kypost_mail' AND c.column_name IN ('message_id', 'source_id', 'replacement_id', 'sent_id')
-    OR c.table_schema = 'kypost_mail' AND c.table_name = 'messages' AND c.column_name = 'id'`)
+ WHERE c.table_schema = 'kypost_mail' AND c.column_name IN ('message_id', 'source_id', 'replacement_id', 'sent_id')`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	type ref struct{ Table, Column string }
-	refs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ref])
-	if err != nil || len(refs) < 12 {
-		t.Fatalf("message columns = %v, %v", refs, err)
+	found, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(found) < 8 {
+		t.Fatalf("message references = %v, %v", found, err)
 	}
-	for _, r := range refs {
-		n := e.Int(t, `SELECT count(*) FROM kypost_mail.`+r.Table+` WHERE org_id = $1 AND mailbox_id = 'mbxA' AND `+r.Column+` = $2`, org, old)
-		if r.Table == "changes" {
+	for _, ref := range found {
+		if !slices.Contains(covered, ref) {
+			t.Errorf("%s names a message but retirement and this test do not cover it", ref)
+		}
+	}
+	for _, ref := range covered {
+		table, column, _ := strings.Cut(ref, ".")
+		n := e.Int(t, `SELECT count(*) FROM kypost_mail.`+table+` WHERE org_id = $1 AND mailbox_id = 'mbxA' AND `+column+` = $2`, org, old)
+		if table == "changes" {
 			if n == 0 {
 				t.Error("the retired message's change events are gone")
 			}
@@ -138,7 +160,7 @@ func TestRetireExpungedRemovesRowsAndPersonalFields(t *testing.T) {
 				t.Errorf("%d change events of the retired message keep a folder name", n)
 			}
 		} else if n != 0 {
-			t.Errorf("%s.%s still names the retired message in %d rows", r.Table, r.Column, n)
+			t.Errorf("%s still names the retired message in %d rows", ref, n)
 		}
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.incoming_replacements WHERE org_id = $1 AND mailbox_id = 'mbxA'`, org); n != 0 {

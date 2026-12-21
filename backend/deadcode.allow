@@ -72,15 +72,19 @@ github.com/Busnes-app/kypost-server/backend/internal/tenancy.SetGrant
 github.com/Busnes-app/kypost-server/backend/internal/receipt.Verify
 github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
 
-# The shared_v2 mailbox store (spec §7.1 PR 2): no runtime path opens the
-# shared layout until the cutover PR wires it (dbbackend refuses shared_v2
-# until then). The cutover deletes this section.
+# The shared_v2 mailbox and user-state stores (spec §7.1 PRs 2 and 3): no
+# runtime path opens the shared layout until the cutover PR wires it
+# (dbbackend refuses shared_v2 until then). The cutover deletes this section.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.Rescope
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SystemTx
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FailingDB
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Connect
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Driver
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingDriver.Open
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.mailboxScope
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.OpenShared
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingConnector.Connect
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingConnector.Driver
-github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingDriver.Open
+github.com/Busnes-app/kypost-server/backend/internal/state.OpenShared
+github.com/Busnes-app/kypost-server/backend/internal/state.ExpireSharedDecisions
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.ConvergeLimitsShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.ReadUsageShared
