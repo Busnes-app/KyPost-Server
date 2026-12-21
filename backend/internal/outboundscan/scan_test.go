@@ -139,6 +139,75 @@ func TestOutsideFilesRefusedByContent(t *testing.T) {
 	}
 }
 
+func TestSignedPlainMessageAllowedDuringWarmupAndOutside(t *testing.T) {
+	c, calls := fixture(t, cleanVerdict)
+	identity, err := pgpmailtest.GenerateIdentity("Scanner test", "b@local.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedPGP, err := pgpmailtest.SignMIME(plain("hello signed world"), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Warm-up local send (internal) and outside send must both allow RFC 3156
+	// signed plain mail carrying name="signature.asc" and attachment disposition.
+	if verdict, err := Check(context.Background(), c, one("a@local.test", signedPGP), []string{"local.test"}, true); err != nil || verdict != "internal" {
+		t.Fatalf("warmup internal signed plain: verdict=%q err=%v", verdict, err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("internal signed plain hit scanner %d times", calls.Load())
+	}
+	if verdict, err := Check(context.Background(), c, one("a@outside.test", signedPGP), []string{"local.test"}, true); err != nil || verdict != "clean" {
+		t.Fatalf("warmup outside signed plain: verdict=%q err=%v", verdict, err)
+	}
+	if verdict, err := Check(context.Background(), c, one("a@outside.test", signedPGP), []string{"local.test"}, false); err != nil || verdict != "clean" {
+		t.Fatalf("post-warmup outside signed plain: verdict=%q err=%v", verdict, err)
+	}
+	// S/MIME detached signature with standard smime.p7s name/disposition is also allowed.
+	smime := []byte("From: b@local.test\r\nTo: a@outside.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Disposition: attachment; filename=\"smime.p7s\"\r\n\r\nsig\r\n--s--\r\n")
+	if _, err := Check(context.Background(), c, one("a@local.test", smime), []string{"local.test"}, true); err != nil {
+		t.Fatalf("warmup S/MIME signed plain: %v", err)
+	}
+	// Signed spam to outside recipient is still caught by Rspamd.
+	signedGTUBE, err := pgpmailtest.SignMIME(plain(gtube), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(context.Background(), c, one("a@outside.test", signedGTUBE), []string{"local.test"}, true); err != ErrSpam {
+		t.Fatalf("signed GTUBE: %v, want ErrSpam", err)
+	}
+	// Signed message carrying an actual attachment is still refused.
+	signedWithFile, err := pgpmailtest.SignMIME(withFile("report.pdf", "application/pdf", "%PDF"), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(context.Background(), c, one("a@local.test", signedWithFile), []string{"local.test"}, true); err != ErrWarmupFiles {
+		t.Fatalf("warmup signed with attachment: %v, want ErrWarmupFiles", err)
+	}
+	if _, err := Check(context.Background(), c, one("a@outside.test", signedWithFile), []string{"local.test"}, false); err != ErrFiles {
+		t.Fatalf("outside signed with attachment: %v, want ErrFiles", err)
+	}
+	// Disguised filenames, wrong parent, unknown disposition, or oversized
+	// signatures are still refused.
+	big := strings.Repeat("A", maxSignatureBytes+1)
+	for _, raw := range [][]byte{
+		[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"invoice.exe\"\r\nContent-Disposition: attachment; filename=\"invoice.exe\"\r\n\r\nMZ\r\n--s--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"../signature.asc\"\r\n\r\nsig\r\n--s--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\".asc\"\r\n\r\nsig\r\n--s--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: form-data; filename=\"signature.asc\"\r\n\r\nsig\r\n--s--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\nsig\r\n--x--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\nContent-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n" + big + "\r\n--s--\r\n"),
+		[]byte("From: b@local.test\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pkcs7-signature\"\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nhi\r\n--s\r\nContent-Type: application/pkcs7-signature; name=\"payload.asc\"\r\n\r\nsig\r\n--s--\r\n"),
+	} {
+		if _, err := Check(context.Background(), c, one("a@local.test", raw), []string{"local.test"}, true); err != ErrWarmupFiles {
+			t.Fatalf("disguised signature warmup: %v, want ErrWarmupFiles\n%.200s", err, raw)
+		}
+		if _, err := Check(context.Background(), c, one("a@outside.test", raw), []string{"local.test"}, false); err != ErrFiles {
+			t.Fatalf("disguised signature outside: %v, want ErrFiles\n%.200s", err, raw)
+		}
+	}
+}
+
 func TestWholeMessagePolicy(t *testing.T) {
 	identity, err := pgpmailtest.GenerateIdentity("Scanner test", "a@outside.test")
 	if err != nil {

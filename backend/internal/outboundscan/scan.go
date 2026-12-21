@@ -284,6 +284,19 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 			return ErrFiles
 		}
 	}
+	if typ == "application/pgp-signature" || typ == "application/pkcs7-signature" {
+		if parent != "multipart/signed" {
+			return ErrFiles
+		}
+		if disposition != "" && disposition != "inline" && disposition != "attachment" {
+			return ErrFiles
+		}
+		if !signatureFilename(typ, details["filename"]) || !signatureFilename(typ, params["name"]) {
+			return ErrFiles
+		}
+		_, err := w.spend(body, maxSignatureBytes)
+		return err
+	}
 	if disposition == "attachment" || details["filename"] != "" || params["name"] != "" {
 		return ErrFiles
 	}
@@ -298,12 +311,6 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 		return calendarFile(h, data)
 	case "text/rfc822-headers":
 		_, err := w.spend(body, maxControlBytes)
-		return err
-	case "application/pgp-signature", "application/pkcs7-signature":
-		if parent != "multipart/signed" {
-			return ErrFiles
-		}
-		_, err := w.spend(body, maxSignatureBytes)
 		return err
 	}
 	// Only the containers compose builds: digest (and the like) give untyped
@@ -330,6 +337,33 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, parent string, dep
 		if err != nil {
 			return err
 		}
+	}
+}
+
+// signatureFilename allows omitted or standard detached-signature basenames
+// (e.g. signature.asc, smime.p7s) so RFC 3156 / S/MIME signed plain mail is
+// not mistaken for an attachment while rejecting disguised non-signature files.
+func signatureFilename(typ, name string) bool {
+	if name == "" {
+		return true
+	}
+	if len(name) > 128 || strings.ContainsAny(name, "/\\\x00\r\n") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	lower := strings.ToLower(name)
+	switch typ {
+	case "application/pgp-signature":
+		return (strings.HasSuffix(lower, ".asc") && len(lower) > len(".asc")) ||
+			(strings.HasSuffix(lower, ".sig") && len(lower) > len(".sig"))
+	case "application/pkcs7-signature":
+		return strings.HasSuffix(lower, ".p7s") && len(lower) > len(".p7s")
+	default:
+		return false
 	}
 }
 
