@@ -166,7 +166,11 @@ func TestReplicaFingerprintTakesTheScopeKeyOncePresent(t *testing.T) {
 	if _, ok := replicaSignerFiles(secretDir, false)[dbbackend.ScopeKeyFile]; ok {
 		t.Fatal("today's layout fingerprinted a missing rls-scope.key")
 	}
-	_, err := replica.Fingerprint(totp, func(string) string { return "" }, replicaSignerFiles(secretDir, true))
+	shared, ok := replicaSignerFiles(secretDir, true)[dbbackend.ScopeKeyFile]
+	if !ok {
+		t.Fatal("the shared layout skipped a missing rls-scope.key")
+	}
+	_, err := replica.Fingerprint(totp, func(string) string { return "" }, map[string]string{dbbackend.ScopeKeyFile: shared})
 	if err == nil || !strings.Contains(err.Error(), dbbackend.ScopeKeyFile) {
 		t.Fatalf("a shared-layout replica without rls-scope.key: %v", err)
 	}
