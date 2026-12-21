@@ -447,12 +447,12 @@ func TestOutboxDiscoveryIndependentOfMailboxDirty(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	sharedStore(t, "mbxA")
 	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, 'mbxA', 'j1', '\x00', 0, 1)`, org)
-	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxA', 'j1', 1, 'queued')`, org)
-	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_feedback (org_id, mailbox_id, job, sequence, id) VALUES ($1, 'mbxA', 'j1', 1, 'f')`, org)
+	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxA', 'j1', 0, 'queued')`, org)
+	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_feedback (org_id, mailbox_id, job, sequence, id) VALUES ($1, 'mbxA', 'j1', 0, 'f')`, org)
 	if dirty(t, e, "mbxA") != 0 {
 		t.Fatal("outbox writes woke the poller")
 	}
-	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.sys_pending_outbox_mailboxes(extract(epoch FROM now())::bigint, 10) WHERE mailbox_id = 'mbxA' AND has_due`); n != 1 {
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.sys_pending_outbox_mailboxes(extract(epoch FROM now())::bigint, '', '', 10) WHERE mailbox_id = 'mbxA' AND has_due`); n != 1 {
 		t.Fatal("sys_pending_outbox_mailboxes does not find the queued job")
 	}
 	usageMatches(t, e, "mbxA")
@@ -472,7 +472,7 @@ func TestBodySweepSkipsMailboxDirty(t *testing.T) {
 	if dirty(t, e, "mbxA") != seq {
 		t.Fatal("body bookkeeping woke the poller")
 	}
-	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.sys_due_body_tombstones(2, 10) WHERE object = 'o0'`); n != 1 {
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.sys_due_body_tombstones(2, '', '', 10) WHERE mailbox_id = 'mbxA'`); n != 1 {
 		t.Fatal("sys_due_body_tombstones does not find the due tombstone")
 	}
 	usageMatches(t, e, "mbxA")

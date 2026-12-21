@@ -330,7 +330,13 @@ BEGIN
         ('kypost_state', 'sessions', ARRAY['token_hash']),
         ('kypost_volumes', 'accounts', ARRAY['username']),
         ('kypost_volumes', 'accounts', ARRAY['issuer', 'subject']),
-        ('kypost_tenancy', 'user_orgs', ARRAY['user_id'])
+        ('kypost_tenancy', 'user_orgs', ARRAY['user_id']),
+        -- The dispatch resolvers (#17, #18, PR 3c).
+        ('kypost_native_authority', 'addresses', ARRAY['address']),
+        ('kypost_native_authority', 'mailboxes', ARRAY['id']),
+        ('kypost_tenancy', 'subject_orgs', ARRAY['issuer', 'subject']),
+        ('kypost_state', 'ses_messages', ARRAY['message_id']),
+        ('kypost_state', 'ses_message_aliases', ARRAY['message_id'])
     ) AS v(nsp, rel, cols) LOOP
         IF NOT EXISTS (
             SELECT 1 FROM pg_catalog.pg_index AS i
@@ -518,4 +524,100 @@ BEGIN
     PERFORM kypost_rls.bind_capability(p_kind, org_id, scope_id);
     RETURN NEXT;
 END
+$fn$;
+
+-- #15 and #16 (PR 3c): the tenant-wide ingress prunes. Under a capability a
+-- runtime DELETE would reach only the caller's own rows, so the expiry
+-- sweeps run here. Neither takes an argument: the cutoffs are the
+-- database clock and the stores' fixed retention, so no caller can prune
+-- more than retention allows.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_prune_mail_blocks()
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_now BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT;
+    v_days BIGINT;
+    v_requests BIGINT;
+BEGIN
+    -- 30 days of block counts (ingress.PruneMailBlockDays), then expired
+    -- org block requests (pruneOrgBlockRequests).
+    DELETE FROM kypost_ingress.mail_block_days AS d WHERE d.day < v_now / 86400 - 29;
+    GET DIAGNOSTICS v_days = ROW_COUNT;
+    DELETE FROM kypost_ingress.org_block_requests AS r WHERE r.expires <= v_now;
+    GET DIAGNOSTICS v_requests = ROW_COUNT;
+    RETURN v_days + v_requests;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_prune_forward_jobs()
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_now BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT;
+    v_jobs BIGINT;
+BEGIN
+    -- ingress.PruneForwardJobs: a job past its expiry, whose delivery is no
+    -- longer pending, or whose attempt began over 40 s ago loses its
+    -- ciphertext; such an attempt becomes uncertain; attempts and receipts
+    -- older than 30 days go.
+    DELETE FROM kypost_ingress.forward_jobs AS j
+    WHERE j.expires <= v_now
+       OR NOT EXISTS (SELECT 1 FROM kypost_ingress.deliveries AS d
+                      WHERE d.gateway = j.gateway AND d.id = j.delivery AND d.state = 'pending')
+       OR EXISTS (SELECT 1 FROM kypost_ingress.forward_attempts AS x
+                  WHERE x.gateway = j.gateway AND x.delivery = j.delivery AND x.mailbox = j.mailbox
+                    AND x.destination = j.destination AND x.outcome = 'begun' AND x.began <= v_now - 40);
+    GET DIAGNOSTICS v_jobs = ROW_COUNT;
+    UPDATE kypost_ingress.forward_attempts AS x SET outcome = 'uncertain'
+    WHERE x.outcome = 'begun' AND x.began <= v_now - 40;
+    DELETE FROM kypost_ingress.forward_attempts AS x WHERE x.began <= v_now - 2592000;
+    DELETE FROM kypost_ingress.forward_receipts AS r WHERE r.arrived <= v_now - 2592000;
+    RETURN v_jobs;
+END
+$fn$;
+
+-- #17 and #18 (PR 3c): the dispatch resolvers. Local delivery and
+-- out-of-office hold only an address, and relay feedback only the relay's
+-- message ID; each returns the opaque (org, owner) to sign a capability for,
+-- and nothing else. Unknown, inactive and unbound keys all return no row, as
+-- does a key matching more than one (the keys are unique: $uniq$ above).
+--
+-- An address resolves as written when the ledger holds it, in any state (an
+-- inactive one refuses rather than falling to its plus base); only then
+-- p_base, the caller's sso.PlusBase of it. The address and its mailbox must
+-- both be active.
+CREATE OR REPLACE FUNCTION kypost_native_authority.sys_resolve_address(p_address TEXT, p_base TEXT)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT pg_catalog.min(o.org_id), pg_catalog.min(m.id)
+    FROM kypost_native_authority.addresses AS a
+    JOIN kypost_native_authority.mailboxes AS m ON m.id = a.mailbox
+    JOIN kypost_tenancy.subject_orgs AS o ON o.issuer = m.issuer AND o.subject = m.subject
+    WHERE a.address = COALESCE(
+            (SELECT x.address FROM kypost_native_authority.addresses AS x WHERE x.address = p_address),
+            (SELECT x.address FROM kypost_native_authority.addresses AS x WHERE x.address = p_base))
+      AND a.state = 'active' AND m.state = 'active'
+    HAVING pg_catalog.count(*) = 1
+$fn$;
+
+-- A relay message ID resolves as recorded, else through its alias
+-- (state.resolveSESMessage); the owner's org is its binding, not the row's.
+CREATE OR REPLACE FUNCTION kypost_state.sys_resolve_relay_message(p_message_id TEXT)
+RETURNS TABLE (org_id TEXT, scope_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT pg_catalog.min(o.org_id), pg_catalog.min(m.user_id)
+    FROM kypost_state.ses_messages AS m
+    JOIN kypost_tenancy.user_orgs AS o ON o.user_id = m.user_id
+    WHERE m.message_id = COALESCE(
+            (SELECT x.message_id FROM kypost_state.ses_messages AS x WHERE x.message_id = p_message_id),
+            (SELECT a.canonical_id FROM kypost_state.ses_message_aliases AS a WHERE a.message_id = p_message_id))
+    HAVING pg_catalog.count(*) = 1
 $fn$;

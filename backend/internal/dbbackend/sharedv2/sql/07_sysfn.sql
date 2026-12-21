@@ -54,27 +54,51 @@ AS $fn$
     GROUP BY m.org_id
 $fn$;
 
--- #2
-CREATE OR REPLACE FUNCTION kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_limit INTEGER)
+-- #2: a mailbox has due work when the legacy pendingOutbound query would
+-- return a job: a queued or retryable delivery whose attempt is due and
+-- which may be sent (its job is independent, it is sequence 0, or the job's
+-- sequence 0 is accepted; primary-key lookups), or an accepted delivery
+-- whose job still holds a Sent reservation or has feedback pending. Each source is pending-only (a partial index or rows
+-- deleted when done), so the scan follows outstanding work, not history.
+-- Pages are a keyset on (org, mailbox): the mailboxes after (p_after_org,
+-- p_after_mailbox), in that order, so a caller walks every page and no
+-- first page that stays due can hide later ones.
+DROP FUNCTION IF EXISTS kypost_mail.sys_pending_outbox_mailboxes(BIGINT, INTEGER);
+CREATE OR REPLACE FUNCTION kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
 RETURNS TABLE (org_id TEXT, mailbox_id TEXT, has_due BOOLEAN, has_active BOOLEAN)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
-    WITH d AS (
+    SELECT w.org_id, w.mailbox_id, pg_catalog.bool_or(w.due), pg_catalog.bool_or(w.active)
+    FROM (
         SELECT od.org_id, od.mailbox_id,
-               pg_catalog.bool_or(od.state IN ('queued', 'retryable') AND od.next_attempt <= p_now) AS due,
-               pg_catalog.bool_or(od.state = 'submitting') AS active
+               od.state IN ('queued', 'retryable') AND od.next_attempt <= p_now
+                   AND (od.sequence = 0
+                        OR EXISTS (SELECT 1 FROM kypost_mail.outbox_independent AS i
+                                   WHERE i.org_id = od.org_id AND i.mailbox_id = od.mailbox_id AND i.job = od.job)
+                        OR EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS p
+                                   WHERE p.org_id = od.org_id AND p.mailbox_id = od.mailbox_id AND p.job = od.job
+                                     AND p.sequence = 0 AND p.state = 'accepted')),
+               od.state = 'submitting'
         FROM kypost_mail.outbox_deliveries AS od
         WHERE od.state IN ('queued', 'retryable', 'submitting')
-        GROUP BY od.org_id, od.mailbox_id
-    ), r AS (
-        SELECT DISTINCT o.org_id, o.mailbox_id
+          AND (od.org_id, od.mailbox_id) > (p_after_org, p_after_mailbox)
+        UNION ALL
+        SELECT o.org_id, o.mailbox_id,
+               EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS od
+                       WHERE od.org_id = o.org_id AND od.mailbox_id = o.mailbox_id AND od.job = o.id
+                         AND od.state = 'accepted'), TRUE
         FROM kypost_mail.outbox AS o
         WHERE o.sent_reserved = 1
-    )
-    SELECT COALESCE(d.org_id, r.org_id), COALESCE(d.mailbox_id, r.mailbox_id),
-           COALESCE(d.due, FALSE), COALESCE(d.active, FALSE) OR r.org_id IS NOT NULL
-    FROM d FULL JOIN r ON r.org_id = d.org_id AND r.mailbox_id = d.mailbox_id
+          AND (o.org_id, o.mailbox_id) > (p_after_org, p_after_mailbox)
+        UNION ALL
+        SELECT f.org_id, f.mailbox_id, od.state = 'accepted', TRUE
+        FROM kypost_mail.outbox_feedback AS f
+        JOIN kypost_mail.outbox_deliveries AS od
+          ON od.org_id = f.org_id AND od.mailbox_id = f.mailbox_id AND od.job = f.job AND od.sequence = f.sequence
+        WHERE (f.org_id, f.mailbox_id) > (p_after_org, p_after_mailbox)
+    ) AS w (org_id, mailbox_id, due, active)
+    GROUP BY w.org_id, w.mailbox_id
     ORDER BY 1, 2
     LIMIT GREATEST(p_limit, 0)
 $fn$;
@@ -92,28 +116,38 @@ AS $fn$
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
--- #4
-CREATE OR REPLACE FUNCTION kypost_mail.sys_due_body_tombstones(p_before BIGINT, p_limit INTEGER)
-RETURNS TABLE (org_id TEXT, mailbox_id TEXT, object TEXT)
+-- #4: the distinct mailboxes with a tombstone written before p_before, as
+-- a keyset page on (org, mailbox) after (p_after_org, p_after_mailbox), so
+-- mailboxes whose sweep keeps failing (their tombstones stay due) never
+-- hide later ones.
+DROP FUNCTION IF EXISTS kypost_mail.sys_due_body_tombstones(BIGINT, INTEGER);
+CREATE OR REPLACE FUNCTION kypost_mail.sys_due_body_tombstones(p_before BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
-    SELECT t.org_id, t.mailbox_id, t.object
+    SELECT t.org_id, t.mailbox_id
     FROM kypost_mail.body_tombstones AS t
-    WHERE t.at < p_before
-    ORDER BY t.at
+    WHERE t.at < p_before AND (t.org_id, t.mailbox_id) > (p_after_org, p_after_mailbox)
+    GROUP BY t.org_id, t.mailbox_id
+    ORDER BY 1, 2
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
--- #5
-CREATE OR REPLACE FUNCTION kypost_user_state.sys_due_snoozes(p_now BIGINT, p_limit INTEGER)
+-- #5: the distinct scopes with a snooze due at p_now, as a keyset page on
+-- (org, scope) after (p_after_org, p_after_scope), so a caller reads every
+-- page however many scopes fall due at once.
+DROP FUNCTION IF EXISTS kypost_user_state.sys_due_snoozes(BIGINT, INTEGER);
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_due_snoozes(p_now BIGINT, p_after_org TEXT, p_after_scope TEXT, p_limit INTEGER)
 RETURNS TABLE (org_id TEXT, scope_id TEXT)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
-    SELECT DISTINCT s.org_id, s.scope_id
+    SELECT s.org_id, s.scope_id
     FROM kypost_user_state.snoozes AS s
-    WHERE s.woken_at = 0 AND s.wake_at <= p_now
+    WHERE s.woken_at = 0 AND s.wake_at <= p_now AND (s.org_id, s.scope_id) > (p_after_org, p_after_scope)
+    GROUP BY s.org_id, s.scope_id
+    ORDER BY 1, 2
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 

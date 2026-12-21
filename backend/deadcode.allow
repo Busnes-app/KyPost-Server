@@ -76,7 +76,6 @@ github.com/Busnes-app/kypost-server/backend/internal/receipt.VerifyLocal
 # runtime path opens the shared layout until the cutover PR wires it
 # (dbbackend refuses shared_v2 until then). The cutover deletes this section.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.Rescope
-github.com/Busnes-app/kypost-server/backend/internal/dbbackend.SystemTx
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FailingDB
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Connect
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.failingConnector.Driver
@@ -100,3 +99,25 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.bindSQL
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsLockWait
 github.com/Busnes-app/kypost-server/backend/internal/api.Server.readAuthSnapshotShared
 github.com/Busnes-app/kypost-server/backend/internal/sso.LifecycleStore.admitOpenMailboxShared
+# PR 3c: the shared_v2 sweeps (O(1) discovery, ingress prunes, the dispatch
+# resolvers and their caller twins), same section and lifetime as above.
+github.com/Busnes-app/kypost-server/backend/internal/api.Server.lookupUserByRouteShared
+github.com/Busnes-app/kypost-server/backend/internal/api.Server.orgUsagesShared
+github.com/Busnes-app/kypost-server/backend/internal/api.Server.sweepBodiesShared
+github.com/Busnes-app/kypost-server/backend/internal/api.bodySweepPassShared
+github.com/Busnes-app/kypost-server/backend/internal/app.outboxPassShared
+github.com/Busnes-app/kypost-server/backend/internal/ingress.PruneForwardJobsShared
+github.com/Busnes-app/kypost-server/backend/internal/ingress.PruneMailBlocksShared
+github.com/Busnes-app/kypost-server/backend/internal/ingress.pruneShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.DirtyMailboxesShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.DueBodyTombstonesShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.OrgUsageShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.PendingOutboxShared
+github.com/Busnes-app/kypost-server/backend/internal/processor.sharedQuiet.load
+github.com/Busnes-app/kypost-server/backend/internal/processor.sharedQuiet.setQuiet
+github.com/Busnes-app/kypost-server/backend/internal/processor.sharedQuiet.skip
+github.com/Busnes-app/kypost-server/backend/internal/processor.sharedQuiet.stamp
+github.com/Busnes-app/kypost-server/backend/internal/sso.NativeAddressOwnerShared
+github.com/Busnes-app/kypost-server/backend/internal/state.DueSnoozesShared
+github.com/Busnes-app/kypost-server/backend/internal/state.RoutingOwnerShared
+github.com/Busnes-app/kypost-server/backend/internal/state.SESMessageAccountShared

@@ -15,9 +15,10 @@ import (
 // Spec §4.1 Layer 4 lint: only this package and the shared-layout files may
 // name the shared schemas (internal/mailbox/shared*.go since PR 2,
 // internal/state/shared*.go since PR 3, internal/api/sharedv2_*.go and
-// internal/sso/sharedv2_*.go since PR 3b), so no other path reaches shared_v2 tables.
+// internal/sso/sharedv2_*.go since PR 3b, internal/processor/sharedv2_*.go and
+// internal/app/sharedv2_*.go since PR 3c), so no other path reaches shared_v2 tables.
 // sharedLayoutFiles is the file-name prefix that marks a shared-layout file, by directory.
-var sharedLayoutFiles = map[string]string{"mailbox": "shared", "state": "shared", "api": "sharedv2_", "sso": "sharedv2_"}
+var sharedLayoutFiles = map[string]string{"mailbox": "shared", "state": "shared", "api": "sharedv2_", "sso": "sharedv2_", "processor": "sharedv2_", "app": "sharedv2_"}
 
 func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 	root, err := filepath.Abs("../../..") // backend/
