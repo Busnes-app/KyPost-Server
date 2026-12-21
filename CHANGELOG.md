@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Fixed
+
+- **Inbox loads no longer re-read every encrypted message.** On a client-protected account the server holds no plaintext for encrypted mail, and the inbox's full listing treated that empty body as "not fetched yet". Every full listing therefore fetched and parsed each encrypted message in the 500-message window again: every load of a hosted (native) mailbox, including the web app's 15-second refresh, and every first load of an IMAP one. With ~300 encrypted messages that took about 6.7 s. Classified encrypted mail now counts as already fetched, so only new mail is read.
+
 ### Changed
 
 - **Hosted MX IPv6 readiness.** The MX helper's DNS blocklist check can ask IPv6 lists by RFC 5782 nibble name (a per-list `ipv6` flag; `receiving dnsbl-check` asks such a list's `::ffff:7f00:2` test entry). No list is marked IPv6, so IPv6 peers stay unchecked until an IPv6 feed is approved (shared MX design, Owner decision 8). `TestMXProxyDualStack` proves the shared MX's `[::]:2525` socket hands IPv4 senders to Maddy as `PROXY TCP4` and IPv6 senders as `PROXY TCP6`, and that the per-peer cap counts an IPv6 /64 as one peer. The shared MX design gains the owner's IPv6 DNS checklist: PTR on both families before any A/AAAA, the exact records, and a forward-confirmed PTR check at step 10a.
