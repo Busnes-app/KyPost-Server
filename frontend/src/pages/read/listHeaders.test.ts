@@ -96,6 +96,20 @@ describe("listSnippet", () => {
     expect(snippet).toBe('aipt>alert(1) b <img src="https://tracker.example/g.gif"> c <3');
     parse.mockRestore();
   });
+  it("tells an undeclared body's type by pattern, never handing its markup to the parser", () => {
+    const parse = vi.spyOn(DOMParser.prototype, "parseFromString");
+    expect(listSnippet('<html><body><p>Hello</p><img src="https://tracker.example/u.gif"><div style="background:url(https://tracker.example/v.png)">there</div></body></html>')).toBe("Hello there");
+    expect(listSnippet("Hi <br/>you")).toBe("Hi you");
+    for (const [input] of parse.mock.calls) expect(input).not.toContain("<");
+    parse.mockRestore();
+  });
+  it("keeps an undeclared plain body that only has angle brackets as text", () => {
+    const parse = vi.spyOn(DOMParser.prototype, "parseFromString");
+    expect(listSnippet("Write to <user@example.com> or <a@example.com> today")).toBe("Write to <user@example.com> or <a@example.com> today");
+    expect(listSnippet("if a < b and c > d")).toBe("if a < b and c > d");
+    expect(parse).not.toHaveBeenCalled();
+    parse.mockRestore();
+  });
   it("keeps bare angle brackets in text and skips unclosed markup to the end, in one pass", () => {
     expect(listSnippet("<p>a > b < c, 1<2</p><div>x</div>", "html")).toBe("a > b < c, 1<2 x");
     // Sender-written input with nothing closed: everything after the first

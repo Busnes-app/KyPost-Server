@@ -1,7 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { getJSON, mailboxHeaders } from "../../api/client";
 import { firstAddressFromText } from "../../lib/addressText";
-import { resolveBodyMode } from "../../lib/emailHtml";
 import { displayName, senderName } from "./format";
 import { isUnlocked, onVaultChange } from "../../lib/keyVault";
 import { decryptForList } from "../../lib/pgpClient";
@@ -143,10 +142,18 @@ function htmlText(html: string): string {
   return out;
 }
 
+/**
+ * A tag of a common HTML element: how a body whose type nobody declared is
+ * told to be HTML here, by pattern, never by parsing it (the reader's
+ * looksLikeHtml does parse). The name must end at a space, "/" or ">", so a
+ * bare address like <a@example.com> or text like "a < b" stays plain.
+ */
+const HTML_TAG = /<\/?(?:!doctype|a|b|body|blockquote|br|center|div|em|font|h[1-6]|head|hr|html|i|img|li|meta|ol|p|pre|span|strong|style|table|td|th|title|tr|u|ul)(?=[\s/>])/i;
+
 /** One line of plain text, like the server's inboxPreview: HTML reduced to its text, no markup kept. */
 export function listSnippet(body: string, mode?: string): string {
   let text = body.slice(0, SNIPPET_INPUT);
-  if (resolveBodyMode(text, mode) === "html") {
+  if (mode === "html" || (mode !== "plain" && HTML_TAG.test(text))) {
     // The message's markup never becomes elements here, so nothing in it
     // (an <img>, a srcset, a stylesheet) is fetched before the user opens it
     // and allows remote images: DOMParser only ever gets htmlText's
