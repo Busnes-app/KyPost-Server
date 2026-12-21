@@ -492,6 +492,16 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (Na
 	dnsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	values, lookupErr := s.lookup(dnsCtx, d.RecordName()+".")
+	// Transient DNS lookup errors (timeouts, SERVFAIL, network errors) fail this
+	// call closed without clearing the stored VerifiedUntil so concurrent
+	// already-verified operations are not disrupted by an unrelated lookup blip.
+	// Only a clean non-matching answer or an authoritative NXDOMAIN (IsNotFound)
+	// clears the stored proof.
+	var dnsErr *net.DNSError
+	nxdomain := errors.As(lookupErr, &dnsErr) && dnsErr.IsNotFound
+	if lookupErr != nil && !nxdomain {
+		return d, lookupErr
+	}
 	match := false
 	if lookupErr == nil {
 		for _, v := range values {

@@ -50,6 +50,20 @@ func orgStore(t *testing.T, dir, org string) string {
 
 func testBaseURL(*testing.T) string { return os.Getenv(EnvTestURL) }
 
+// settledConns polls appName's server connections until ok accepts the count
+// or 5 s pass, and returns the last count: pgxpool warms its floor and reaps
+// idle burst connections in the background, so a single count races it.
+func settledConns(t *testing.T, appName string, ok func(int) bool) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	got := serverConns(t, appName)
+	for !ok(got) && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		got = serverConns(t, appName)
+	}
+	return got
+}
+
 // Two orgs interleaving on one pooled connection never see or write each other's rows: every
 // borrow is scoped to its store and every release resets the session. Both use the same
 // statement texts, so a cached statement or plan from the other org would show here too.
@@ -531,12 +545,7 @@ func TestSharedPoolIdleFloorAndBurstReclamation(t *testing.T) {
 		// After MaxConnIdleTime, burst connections close while the warm floor stays open.
 		// Allow a 1-conn tolerance around defaultWarmFloor while pgxpool's health check
 		// reaps and refills idle connections on the shortened test window.
-		deadline := time.Now().Add(5 * time.Second)
-		got := serverConns(t, app)
-		for (got > defaultWarmFloor || got < defaultWarmFloor-1) && time.Now().Before(deadline) {
-			time.Sleep(100 * time.Millisecond)
-			got = serverConns(t, app)
-		}
+		got := settledConns(t, app, func(n int) bool { return n <= defaultWarmFloor && n >= defaultWarmFloor-1 })
 		if got > defaultWarmFloor || got < defaultWarmFloor-1 {
 			t.Fatalf("post-idle server connections = %d (peak was %d), want reclaimed near warm floor %d", got, peak, defaultWarmFloor)
 		}
@@ -557,13 +566,21 @@ func TestSharedPoolIdleFloorAndBurstReclamation(t *testing.T) {
 
 	t.Run("configured-min-conns", func(t *testing.T) {
 		t.Setenv(EnvMinConns, "2")
+		// Open may borrow while the floor is still warming, so the pool can
+		// briefly hold a third connection; a short idle time reaps it. With
+		// the default floor (4) the settled count is 3-4, never 2.
+		maxConnIdleForTest.Store(int64(600 * time.Millisecond))
+		t.Cleanup(func() { maxConnIdleForTest.Store(0) })
 		app := SharedPoolForTest(t, 16, true)
 		db, err := Open(orgStore(t, t.TempDir(), "org-min2"), Options{Kind: "test", DDL: orgRowsDDL, Create: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if got := serverConns(t, app); got != 2 {
+		// Past the reap window the floor has finished warming, so a count of
+		// 2 is the settled floor rather than a warm-up in progress.
+		time.Sleep(1500 * time.Millisecond)
+		if got := settledConns(t, app, func(n int) bool { return n == 2 }); got != 2 {
 			t.Fatalf("server connections with %s=2: %d, want 2", EnvMinConns, got)
 		}
 	})

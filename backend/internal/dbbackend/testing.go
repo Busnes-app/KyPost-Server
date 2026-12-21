@@ -127,6 +127,56 @@ func SetURLForTest(t testing.TB, rawURL string) {
 	})
 }
 
+// BubblePoolForTest gives a synctest bubble connections of its own. Call it
+// first inside synctest.Test with the bubble's t (a no-op on SQLite): it
+// points the process at the same database through a new pool (its own
+// application_name) and catalog handle, both created on first use inside the
+// bubble and closed by the bubble's cleanup, which then restores the outer
+// selection, catalog and pool untouched. A bubble must never borrow from a
+// pool created outside it: when pgxpool opens a connection there, puddle's
+// WaitGroup is used from inside and outside the bubble, a fatal error. Take a
+// long fake-time sleep before the call: the pool's health check ticks in the
+// bubble's time.
+func BubblePoolForTest(t *testing.T) {
+	t.Helper()
+	if !testing.Testing() {
+		panic("dbbackend: test hook called outside a test binary")
+	}
+	if !OnPostgresTest() {
+		return // SQLite: no pool
+	}
+	u, err := url.Parse(current().url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	q := u.Query()
+	q.Set("application_name", "kt_bubble_"+hex.EncodeToString(b[:]))
+	u.RawQuery = q.Encode()
+	own := u.String()
+	mu.Lock()
+	old, oldCatalog, oldReady := selected, catalog, ready
+	selected, catalog, ready = &selection{url: own}, nil, false
+	sweptURLs[own] = true // same database: the outer URL's sweep already ran
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		if catalog != nil {
+			_ = catalog.Close()
+		}
+		p := pools[own]
+		delete(pools, own)
+		delete(sweptURLs, own)
+		selected, catalog, ready = old, oldCatalog, oldReady
+		mu.Unlock()
+		if p != nil {
+			keyHoldSlots.Delete(p)
+			p.Close()
+		}
+	})
+}
+
 // ReloadForTest rereads the environment, for tests of the configuration itself.
 func ReloadForTest(t testing.TB) {
 	t.Helper()

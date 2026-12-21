@@ -7,8 +7,12 @@ set -euo pipefail
 base=http://127.0.0.1:9000
 user=kypost-ci pass=kypost-ci-secret-not-a-real-credential
 auth=(--max-time 10 --aws-sigv4 aws:amz:us-east-1:s3 --user "$user:$pass")
+# Docker Hub refuses GitHub-hosted runners intermittently: pull through Google's mirror
+# (digest-pinned, same bytes as pgsty/minio on Docker Hub), retrying once after a pause.
+image=mirror.gcr.io/pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+docker pull -q "$image" >/dev/null || { sleep 20; docker pull -q "$image" >/dev/null; }
 docker run -d --name kypost-s3 -p 127.0.0.1:9000:9000 -e MINIO_ROOT_USER="$user" -e MINIO_ROOT_PASSWORD="$pass" \
-  pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372 server /data >/dev/null
+  "$image" server /data >/dev/null
 # In the pinned fork, /live and /ready can succeed before bucket metadata and IAM initialize.
 if ! curl -fsS --connect-timeout 1 --max-time 2 --retry 60 --retry-all-errors --retry-delay 1 --retry-max-time 60 \
   -o /dev/null "$base/minio/health/cluster"; then
