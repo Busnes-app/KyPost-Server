@@ -586,7 +586,10 @@ the MX helper, not Maddy, checks whether an IPv4 peer is on Barracuda BRBL
   (`mx dnsbl lookup`, results `error`, `off`, `misconfigured`, `busy`; a listing logs
   `listed`), naming the list, never the peer. Maddy discards helper stderr, so
   `start-receiving.sh` points `KYPOST_RECEIVING_EVENT_LOG` at its own stderr.
-- **Other.** IPv6 peers are not checked. Self-hosted profiles have no blocklists. Upgrade the
+- **Other.** IPv6 peers are not checked: an IPv6 peer is asked only of lists marked `ipv6`
+  (RFC 5782 nibble names; `receiving dnsbl-check` then also asks its `::ffff:7f00:2` test
+  entry), and neither list is. Adding one needs an approved commercial feed (Owner decision 8).
+  Self-hosted profiles have no blocklists. Upgrade the
   cells' replicas before the MX: an older replica refuses the `rbl` field.
 
 The live proof is `DNSBL_PROOF=true KYPOST_DNSBL_RESOLVER=127.0.0.53:53 go test ./internal/app -run
@@ -650,7 +653,9 @@ hosted build on the replicas; public release images refuse multi mode:
   `docker-compose.mx-host.yml`, alone, plus `docker-compose.mx-8gib.yml` on an 8 GiB host. It is
   a standalone file, not an overlay, with host networking and no published ports: the proxy
   listens dual-stack on `[::]:2525`, sees each sender's real address, and the host's nftables
-  alone decide whether port 25 reaches it. Set the same variables as `docker-compose.mx.yml`
+  alone decide whether port 25 reaches it. IPv4 senders arrive as IPv4-mapped addresses and reach
+  Maddy as `PROXY TCP4` with plain IPv4 (`TestMXProxyDualStack`). Publish an MX name's AAAA only
+  after its PTR ([IPv6 records](superpowers/specs/2026-12-16-shared-mx-design.md#ipv6-records-owner-checklist)). Set the same variables as `docker-compose.mx.yml`
   except `KYPOST_SMTP_BIND`/`KYPOST_SMTP_PORT`, plus `KYPOST_IMAGE_DIGEST`, the admitted
   `ghcr.io/busnes-app/hosted/kypost` digest (64 hex digits); the release pins supply it and
   `KYPOST_MADDY_SHA256`. The host that serves a feedback domain adds

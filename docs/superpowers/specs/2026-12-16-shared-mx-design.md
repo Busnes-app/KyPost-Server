@@ -696,7 +696,7 @@ All mail and app records stay DNS-only on Cloudflare. Names are the owner's (Own
 | `mx1.eu.krotrimail.com` A / AAAA | 5.222.125.141 / 2a01:4f9:c015:1a53::1 | Before go (harmless without MX) |
 | `mx2.eu.krotrimail.com` A / AAAA | 46.224.222.241 / 2a01:4f8:1c16:4457::1 | Before go |
 | `mx.eu.krotrimail.com` A / AAAA | Both hosts' addresses (pooled; never the feedback addresses) | Before go |
-| PTR | MX 1's addresses → `mx1.eu.krotrimail.com`; MX 2's → `mx2.eu.krotrimail.com` (Hetzner console) | Before go |
+| PTR | MX 1's addresses → `mx1.eu.krotrimail.com`; MX 2's → `mx2.eu.krotrimail.com` (Hetzner console), IPv4 **and** IPv6 | Before go, and before any A/AAAA naming that address ("IPv6 records") |
 | `fb1.eu.krotrimail.com` A / AAAA, PTR | The Floating IPv4 and the second IPv6 on MX 1 only, never a mailbox address | Before go |
 | `krotrimail.com` MX | `10 mx1.eu.krotrimail.com` and `10 mx2.eu.krotrimail.com` (equal preference) | At go, after the live check |
 | Custom-domain MX (customers) | `10 mx.eu.krotrimail.com` (the org's region) | When custom domains open ("Custom domains") |
@@ -710,6 +710,47 @@ All mail and app records stay DNS-only on Cloudflare. Names are the owner's (Own
 | MTA-STS | `_mta-sts.krotrimail.com` TXT `v=STSv1; id=<date>` and `https://mta-sts.krotrimail.com/.well-known/mta-sts.txt` with `mode: testing`, `mx: mx1.eu.krotrimail.com`, `mx: mx2.eu.krotrimail.com`, `max_age: 86400`. After two weeks of clean TLS reports: `mode: enforce`, `max_age: 1209600`. | At go |
 | TLS-RPT | `_smtp._tls.krotrimail.com` TXT `v=TLSRPTv1; rua=mailto:tls-reports@krotrimail.com` | At go |
 | DANE | Not possible while the zone is on Cloudflare without DNSSEC; revisit if DNSSEC is enabled. | — |
+
+#### IPv6 records (owner checklist)
+
+The MX hosts take IPv6 already: the dual-stack `[::]:2525` socket (`docker-compose.mx-host.yml`,
+proven by `TestMXProxyDualStack`), `mbx6`/`fb6` in the ky-cells ruleset, and the out1 probe's
+`family: ipv6` targets. What remains is DNS, in this order, for **every** MX host. A host without
+its own PTR on both families gets no A or AAAA record. A third MX (`heuc-email-fsn1-1`,
+`mx3.eu.krotrimail.com`) joins this list only once its inventory exists with the owner's IPv6 and
+pinned host key.
+
+1. **PTR, Hetzner** (Cloud console: Server → Networking → Edit reverse DNS, for the IPv4 and for
+   the exact IPv6 address, not the /64; or `hcloud server set-rdns <server> --ip <addr> --hostname
+   <name>`):
+
+   | Address | PTR |
+   |---|---|
+   | `5.222.125.141` | `mx1.eu.krotrimail.com` |
+   | `2a01:4f9:c015:1a53::1` | `mx1.eu.krotrimail.com` |
+   | `46.224.222.241` | `mx2.eu.krotrimail.com` |
+   | `2a01:4f8:1c16:4457::1` | `mx2.eu.krotrimail.com` |
+   | MX 1's Floating IPv4 and second IPv6 (when they exist) | `fb1.eu.krotrimail.com` |
+
+2. **Check each PTR** from outside Hetzner before going on:
+   `dig +short -x 2a01:4f9:c015:1a53::1` must print exactly `mx1.eu.krotrimail.com.`, and the
+   same for each row above.
+3. **AAAA, Cloudflare** (DNS-only, TTL 300; the A records beside them if not yet published):
+
+   | Name | AAAA |
+   |---|---|
+   | `mx1.eu.krotrimail.com` | `2a01:4f9:c015:1a53::1` |
+   | `mx2.eu.krotrimail.com` | `2a01:4f8:1c16:4457::1` |
+   | `mx.eu.krotrimail.com` | `2a01:4f9:c015:1a53::1` and `2a01:4f8:1c16:4457::1` (never a feedback address) |
+   | `fb1.eu.krotrimail.com` | MX 1's second IPv6 (when it exists) |
+
+4. **Forward-confirmed check** (step 10a, and after any record change): for each name and family,
+   every address `dig +short AAAA <name>` (and `A`) returns must have a PTR naming the host's own
+   name (`mx1.eu`, `mx2.eu` or `fb1.eu`; the pooled `mx.eu` resolves to addresses whose PTR is
+   `mx1.eu` or `mx2.eu`), and that name must resolve back to the address.
+
+The MX hosts never send, so no receiving peer checks their PTR. Matching PTRs keep the published
+names consistent for sender-side checks and for any future sending from these addresses.
 
 The MTA-STS policy file is static. Serve it from the site's static hosting rather than from a
 cell, so an outage of a cell does not break policy fetches for every cell. Its certificate must
@@ -821,7 +862,11 @@ for free. Checked 17 Dec:
 | Mailspike | A free community list with no published terms for commercial volume. | No, until its terms are confirmed in writing. |
 | SORBS, UCEPROTECT levels 2–3 | SORBS is closed; UCEPROTECT 2–3 list whole networks. | No. |
 
-Both chosen lists are IPv4 only, so IPv6 senders aren't checked. Blocklist lookups send the
+Both chosen lists are IPv4 only, so IPv6 senders aren't checked. The helper can ask an IPv6
+list (RFC 5782 section 2.4 nibble names, a list marked `ipv6`, its `::ffff:7f00:2` test entry
+in `receiving dnsbl-check`), but none is enabled: an IPv6-capable feed (a paid Spamhaus DQS or
+Abusix) needs its own terms check and owner approval under this decision, then a score-only
+symbol; the two-list reject rule stays BRBL and SCBL. Blocklist lookups send the
 connecting MTA's address (never a user's) to Barracuda and SpamCop through the MX's own resolver;
 no lookup result is logged beyond the transit logs.
 
@@ -1030,7 +1075,7 @@ Today nothing receives hosted mail: heuc1 renders `kypost_mx: null` and no recei
 | 7 | Live, cell: render the receiving tier and signer; `receiving init`; keys; `--accept-job kypost` with every replica stopped (CN "Apply" step 5); then on one replica `receiving gateway server-pin` (creates the replicas' TLS key on first run) and `receiving gateway add heuc-email-hel1-1 <mx1 pin>` and `receiving gateway add heuc-email-nbg1-1 <mx2 pin>` with step 6's pins; `receiving gateway list <id>` shows each. Commit the server pin into `mx/eu.remote.json` (`server_pins`) before step 8. Feedback enrolment and reporters (option A) | Usagi | **Both** receiving replicas start (a hosted build refuses without the signer: `receiving_receipts.go:108-135`); a local fixture delivery has a receipt that verifies |
 | 8 | Live, both MX hosts: deploy the pinned Compose project with port 25 closed (MX 1 with the feedback listener), `remote.json` generated from git with step 7's server pin, and `KYPOST_DNSBL_RESOLVER` set to the host Unbound's loopback address; the step 8 rows of "Host provisioning" | Usagi | MX logs show the profile fetched from the cell; generated profile matches the feedback option; relay positive checks (Cell links); the step 8 checks in "Host provisioning", including `receiving dnsbl-check` passing |
 | 9–10 | **One timed qualification window**, owner-approved, **over Hetzner's private network** (owner, 17 Dec: Hetzner blocks outbound 25 from the load VMs until next month). The owner creates six short-lived cloud VMs in the MX hosts' own project, attached to a private network with the MX hosts, and deletes them after. The VMs send to the MX **private** addresses. Both MX hosts move to `qualify` with the VMs' private addresses as the only sources; the same `smtp_gate`, `meta time` expiry and expiry timer apply, and the window expires back to `closed`. The Hetzner Cloud Firewall's public port 25 stays closed throughout. MX 1 runs both Sizing configurations (its `qfb4` address is required before this window; owner, 18 Dec); MX 2 runs the mailbox one. Inside it: the qualification load (Sizing), then the functional checks (STARTTLS, delivery to a staging mailbox, cell outage drill, gateway revocation drill, canary search) | Owner approves; Usagi runs | Sizing pass criteria; each "before go" Test plan row; **before the load**, an allowed VM completes an SMTP greeting and STARTTLS on port 25 at each MX's private address, and a connection from an unlisted private address (the other MX host's private address, which is never a load source) is refused; a connection from the public side is refused during the window; after the window, port 25 at both the private and public addresses is closed |
-| 10a | **Public-path re-check, next month** (once Hetzner allows outbound 25 from the load VMs): test traffic from public addresses to the public mailbox and feedback addresses, checking peer IP preservation on IPv4 and IPv6, per-peer limits and the served certificates on every name. Receiving may open (step 13) on the private-network result before this runs. **If receiving is already open, both MX hosts stay in `open` and no state changes**: `open` already admits the test sources, and real senders keep flowing. **Only if 10a runs before step 13** does it use a timed `qualify` window, as in steps 9–10 | Owner approves; Usagi runs | Peer IP preservation and per-peer limit rows of the Test plan, on the public path; when run after go, the hosts' `smtp` state is `open` before, during and after, and the external probe never fails |
+| 10a | **Public-path re-check, next month** (once Hetzner allows outbound 25 from the load VMs): test traffic from public addresses to the public mailbox and feedback addresses, checking peer IP preservation on IPv4 and IPv6, per-peer limits (an IPv6 /64 counts as one peer; its /56 ceiling is under "Qualification") and the served certificates on every name, on both families. Before it, the forward-confirmed PTR check of "IPv6 records" passes for every MX name on IPv4 and IPv6. Receiving may open (step 13) on the private-network result before this runs. **If receiving is already open, both MX hosts stay in `open` and no state changes**: `open` already admits the test sources, and real senders keep flowing. **Only if 10a runs before step 13** does it use a timed `qualify` window, as in steps 9–10 | Owner approves; Usagi runs | Peer IP preservation and per-peer limit rows of the Test plan, on the public path; every MX address has a PTR to its own name that resolves back ("IPv6 records" 4); when run after go, the hosts' `smtp` state is `open` before, during and after, and the external probe never fails |
 | 11 | Production cell: after the UAT wipe and rename to `eu-central-1`, redo the cell-side parts of steps 6–10 against it (links, steps 7–10). Results from heuc1 don't carry over | Usagi | Same checks |
 | 12 | Role addresses: create postmaster@, abuse@ and the other role addresses the interim provider handles, as Krotri mailboxes or aliases. Lower the existing `krotrimail.com` MX TTL to 300. Wait at least twice the **old** TTL, and at least 48 h, before step 14 | Owner | Each exists; the old TTL read from public DNS before the change, and the new TTL visible |
 | 13 | **Owner go**: open port 25 in `eu-cell-mail`, then `smtp open` on both hosts | Owner, then Usagi | External STARTTLS check on every name; served certificates; canary imports through each host. **If out1 can't send on 25 yet (O4)**, the canary is replaced by: the probe checks here, then at step 14 test messages the owner sends from mailboxes at three large providers to the canary mailbox, each seen imported and attributed to MX 1 or MX 2 in the transit logs. The canary alert stays muted until out1 runs it |
@@ -1133,8 +1178,11 @@ firewall admits 9100 from that address only.
   private network (owner, 17 Dec). That proves capacity and the gates; what the private path
   can't show (public peer addresses on both families, the public certificates) is re-checked on
   the public path next month (step 10a). The per-peer cap counts an IPv4
-  address or an IPv6 /64 as one peer (`receiving_mx_proxy.go:144-149`), so the load comes from
+  address or an IPv6 /64 as one peer (`mxPeer` in `receiving_mx_proxy.go`), so the load comes from
   **six distinct effective peers**: six IPv4 addresses or six different /64s (Owner decision 5).
+  **Known ceiling:** a sender holding a delegated /56 can open up to 256 /64 budgets (a /48,
+  65,536), bounded only by the host's global session ceiling. The upgrade path is a second,
+  aggregate cap per /56 or /48 beside the /64 one.
   Two configurations:
   1. mailbox only: 24 concurrent 24 MiB messages, 4 per peer;
   2. mailbox plus feedback (option A only):
@@ -1180,6 +1228,7 @@ firewall admits 9100 from that address only.
 | Qualification load, feedback configuration | Step 9 (MX 1, at `qfb4`) | Before go | Sizing pass criteria |
 | Peer IP preservation, private path | Step 10 | Before go | Rspamd and the probe budget see the sender's private IPv4 address (Hetzner private networks are IPv4 only) |
 | Peer IP preservation, public path | Step 10a | Before go if 10a runs before step 13; otherwise at 10a, under the owner's accepted residual risk (Owner decision 5) | Rspamd and the probe budget see the sender's public address on IPv4 and IPv6 |
+| MX PTR, both families | Owner ("IPv6 records" 2), then step 10a | Before each AAAA (and A) is published, and at 10a | Every address of every MX name has a PTR naming that host's own name, which resolves back to it |
 | Feedback listener, private path | Step 10 (option A, MX 1 at `qfb4`) | Before go | Feedback addresses reach only the feedback listener, and mailbox addresses only the mailbox one, at the private addresses; mixed recipient lists refused |
 | Feedback listener, public path | Step 10a (if option A) | Before go if 10a runs before step 13; otherwise at 10a, under the owner's accepted residual risk (Owner decision 5) | The same separation on IPv4 and IPv6 at the public addresses |
 | Cell outage drill | Step 10 | Before go | Stopping the cell's receiving tier gives `451` at `RCPT`; recovery delivers the retry |

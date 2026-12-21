@@ -190,12 +190,7 @@ func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admissi
 			return err
 		}
 		deadline := time.Now().Add(lifetime)
-		ip := client.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
-		bits := 32
-		if ip.Is6() {
-			bits = 64
-		}
-		peer := netip.PrefixFrom(ip, bits).Masked()
+		peer := mxPeer(client.RemoteAddr().(*net.TCPAddr).AddrPort().Addr())
 		if !admission.admit(peer, target) {
 			// No workers or buffers are allocated for over-budget clients.
 			_ = client.Close()
@@ -209,6 +204,22 @@ func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admissi
 			bridgeMX(client, socket, deadline)
 		}()
 	}
+}
+
+// mxPeer is the per-peer cap's unit: an IPv4 address (IPv4-mapped included, as the
+// dual-stack [::] socket reports IPv4 senders), or an IPv6 /64, one site's usual allocation.
+// Every other IPv6 form (IPv4-compatible ::a.b.c.d, 6to4 2002::/16, NAT64 64:ff9b::/96) is
+// keyed by its own /64 too.
+// ponytail: one /64 is one peer, so a sender with a delegated /56 gets up to 256 per-peer
+// budgets (a /48, 65,536), bounded only by the global ceiling. Upgrade path: a second,
+// aggregate cap per /56 or /48 alongside this one.
+func mxPeer(ip netip.Addr) netip.Prefix {
+	ip = ip.Unmap().WithZone("")
+	bits := 32
+	if ip.Is6() {
+		bits = 64
+	}
+	return netip.PrefixFrom(ip, bits).Masked()
 }
 
 func bridgeMX(client *net.TCPConn, socket string, deadline time.Time) {
