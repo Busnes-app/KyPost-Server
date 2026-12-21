@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -304,6 +305,42 @@ func TestDirtyWakesOnStructuralMessageUpdate(t *testing.T) {
 		if dirty(t, e, "mbxA") <= seq {
 			t.Errorf("%s did not wake the poller", step.name)
 		}
+	}
+}
+
+// Label edits race deliveries on one mailbox. Both fire mailbox_dirty and
+// bump the parent row, in opposite orders; the write lock serializes them, so
+// neither side ever fails (40P01 or otherwise).
+func TestSharedLabelEditsRaceAppends(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx := context.Background()
+	s := sharedStore(t, "mbxA")
+	id := importMsg(t, s, "seed", "hi", "body")
+	const rounds = 200
+	errs := make(chan error, 3*rounds)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range rounds {
+			if _, err := s.Import(ctx, receipt(fmt.Sprintf("race-%d", i)), bytes.NewReader(msg("race", fmt.Sprint(i)))); err != nil {
+				errs <- fmt.Errorf("append %d: %w", i, err)
+			}
+		}
+	})
+	wg.Go(func() {
+		for i := range rounds {
+			label := fmt.Sprintf("L%d", i%4)
+			if err := s.Update(ctx, "INBOX", id, i%2 == 0, false, []string{label}); err != nil {
+				errs <- fmt.Errorf("update %d: %w", i, err)
+			}
+			if err := s.EditLabelForTest(ctx, id, "X"+label, i%2 == 0); err != nil {
+				errs <- fmt.Errorf("label edit %d: %w", i, err)
+			}
+		}
+	})
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
 
