@@ -245,12 +245,17 @@ func (s *Store) setDevicePushShared(deviceID, secretHash, transport, pushToken, 
 	return n, err
 }
 
-// withSendDeviceShared fences the device as the legacy immediate transaction
-// does: the scope lock holds off the upsert and merge, the row lock every
-// single-row update.
+// withSendDeviceShared fences only the sending device: its row is held FOR
+// SHARE while action runs, so every change to that device (update, merge,
+// re-registration, prune, removal) waits for the action, and the action's
+// commit is ordered against it. The scope lock is not taken, so a slow action
+// delays nothing else in the scope; other sends from the same device share
+// the row. Callers keep network I/O outside action (see WithNativeSendDevice);
+// the runtime role's idle-in-transaction and transaction timeouts end any
+// fence held past them.
 func (s *Store) withSendDeviceShared(ctx context.Context, deviceID string, action func(NativeDevice) error) error {
-	return s.stx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
-		d, err := s.openDevicesShared(ctx, tx, `AND device_id = $3 FOR UPDATE`, deviceID)
+	return s.stx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+		d, err := s.openDevicesShared(ctx, tx, `AND device_id = $3 FOR SHARE`, deviceID)
 		if err != nil {
 			return err
 		}

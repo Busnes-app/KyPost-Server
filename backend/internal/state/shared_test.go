@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,6 +241,7 @@ func TestSharedStateDevices(t *testing.T) {
 	if err := b.WithNativeSendDevice(context.Background(), "dev1", func(state.NativeDevice) error { return nil }); !errors.Is(err, state.ErrNativeSendDevice) {
 		t.Fatalf("scope B sent through scope A's device: %v", err)
 	}
+	sendFenceIsDeviceOnly(t, a)
 	// device_id is unique across the cell.
 	if err := b.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "dev1", Platform: "ios"}); err == nil {
 		t.Fatal("scope B took scope A's device ID")
@@ -490,5 +492,80 @@ func TestDecisionsExact30DayCutoffAcrossWeeklyPartition(t *testing.T) {
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions WHERE message_id IN ('recent', 'undated')`); n != 2 {
 		t.Fatal("a future now expired rows inside their 30 days")
+	}
+}
+
+// A slow action under the send fence holds off changes to its device only:
+// another registration, a scope write and a second send from the same device
+// proceed, and re-pairing or removing the device waits until the action returns.
+func sendFenceIsDeviceOnly(t *testing.T, a *state.Store) {
+	t.Helper()
+	ctx := context.Background()
+	must(t, a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "slow", Platform: "ios", SecretHash: "hs"}))
+	started, release, sent := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var finished atomic.Bool
+	go func() {
+		sent <- a.WithNativeSendDevice(ctx, "slow", func(state.NativeDevice) error {
+			close(started)
+			<-release
+			finished.Store(true)
+			return nil
+		})
+	}()
+	<-started
+	within := func(what string, f func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- f() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s during a slow send: %v", what, err)
+			}
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("%s waited for a slow send on another device", what)
+		}
+	}
+	within("registering another device", func() error {
+		return a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "other", Platform: "ios"})
+	})
+	within("a scope write", func() error { return a.SetCheckpoint("42") })
+	within("a second send from the device", func() error {
+		return a.WithNativeSendDevice(ctx, "slow", func(state.NativeDevice) error { return nil })
+	})
+	// Re-pairing (an update) and removal of the fenced device both wait.
+	changes := []func() error{
+		func() error {
+			return a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "slow", Platform: "ios", SecretHash: "hs2"})
+		},
+		func() error { _, err := a.RemoveNativeDevice("slow"); return err },
+	}
+	waited := make(chan error, len(changes))
+	for _, change := range changes {
+		go func() {
+			err := change()
+			if err == nil && !finished.Load() {
+				err = errors.New("the device changed while its send was in its fence")
+			}
+			waited <- err
+		}()
+	}
+	select {
+	case err := <-waited:
+		close(release)
+		t.Fatalf("a change to the device did not wait for the send fence: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	must(t, <-sent)
+	for range changes {
+		must(t, <-waited)
+	}
+	if _, err := a.RemoveNativeDevice("slow"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.RemoveNativeDevice("other"); err != nil || !ok {
+		t.Fatalf("RemoveNativeDevice(other) = %v, %v", ok, err)
 	}
 }
