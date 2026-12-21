@@ -34,7 +34,12 @@ import (
 // real one; it must stay under 10 database transactions a second. A round
 // costs the same whatever the mailbox count: each of its five queries is one
 // transaction plus the pool's session reset when the connection is returned
-// (pgdialect), so ten. Without STRICT the latency figures are reported,
+// (pgdialect), so ten, and each pooled connection reused after more than 1 s
+// idle first runs pgxpool's "-- ping" health check, one transaction more.
+// The round's queries alternate between two connections (a release resets
+// its connection while the next query takes the other), so at a tick over
+// 1 s that is two pings: twelve a round, as a statement log of the idle
+// window shows. Without STRICT the latency figures are reported,
 // labelled "scaled": a shared test host is not the B4 machine.
 func TestB4SharedBurstAndIdle(t *testing.T) {
 	if os.Getenv("KYPOST_BENCH_SHARED") != "1" {
@@ -147,8 +152,10 @@ func TestB4SharedBurstAndIdle(t *testing.T) {
 	if rate >= 10 {
 		t.Errorf("idle rate %.2f transactions/s, B4 target < 10", rate)
 	}
-	if per := float64(calls) / float64(rounds); per > 11 {
-		t.Errorf("%.2f transactions per discovery round, want two per query (10)", per)
+	// Two per query, a ping per connection (two), and one of slack for
+	// background the quiet window did not match.
+	if per := float64(calls) / float64(rounds); per > 13 {
+		t.Errorf("%.2f transactions per discovery round, want two per query and two pings (12)", per)
 	}
 }
 
