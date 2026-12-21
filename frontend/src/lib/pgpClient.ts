@@ -268,6 +268,24 @@ export async function decryptMessage(
 }
 
 /**
+ * Decrypts a message only for its inbox row: the protected headers and the
+ * display body, nothing else. No signature is checked (a row shows no badge;
+ * the reader still verifies on open) and no attachment is decoded, so a row
+ * costs the decrypt and a header parse. Throws VaultLockedError if locked.
+ */
+export async function decryptForList(payload: string): Promise<{ protectedHeaders: ProtectedHeaders; body: string; bodyMode?: BodyMode }> {
+  const engine = await pgpEngine();
+  const result = await engine.decrypt({
+    armoredMessage: extractArmoredMessage(payload),
+    decryptionKeys: await ringKeys(),
+    verificationKeys: [],
+    maxBytes: MAX_DECRYPTED_BYTES
+  });
+  const parsed = parseMimeContent(result.data, { maxAttachments: 0, maxAttachmentBytes: 0 });
+  return { protectedHeaders: parsed?.protectedHeaders ?? {}, body: parsed ? parsed.body : result.data, bodyMode: parsed?.mode };
+}
+
+/**
  * Verifies a detached signature over an RFC 3156 signed part, and returns the
  * body parsed out of the part it just verified.
  *

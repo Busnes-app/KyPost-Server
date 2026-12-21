@@ -1,0 +1,188 @@
+import { useEffect, useSyncExternalStore } from "react";
+import { getJSON, mailboxHeaders } from "../../api/client";
+import { firstAddressFromText } from "../../lib/addressText";
+import { resolveBodyMode } from "../../lib/emailHtml";
+import { displayName, senderName } from "./format";
+import { onVaultChange } from "../../lib/keyVault";
+import { decryptForList } from "../../lib/pgpClient";
+import { isClientProtected, needsUnlock } from "../../lib/pgpSession";
+import type { InboxEmail } from "./types";
+
+// The inbox row of a client-protected message: its real Subject, a protected
+// From and a snippet, out of the ciphertext this browser opens. The server
+// lists only the outer placeholder Subject and sends no preview for encrypted
+// mail, and must never see these.
+//
+// Held in this module's memory only, never in storage: gone on reload, and
+// cleared the moment the vault locks (which sign-out does). A row shows the
+// placeholder while it waits, when it failed, and above LIST_DECRYPT_MAX.
+
+export type ListHeaders = { subject?: string; from?: string; snippet: string };
+
+/** Distinct entries kept; the oldest go first. Five pages of 500 rows. */
+const MAX_ENTRIES = 2500;
+/** Payloads fetched at once; decrypts still run one at a time. */
+const FETCHES = 4;
+/**
+ * ponytail: the engine is synchronous WebAssembly on the main thread, about
+ * 22 ms per armored MiB on an M-series laptop. Bigger payloads (attachments)
+ * keep the placeholder until the reader opens them, which fills the row.
+ * Upgrade path: run the engine in a Worker and drop this cap.
+ */
+export const LIST_DECRYPT_MAX = 2 << 20;
+const SNIPPET_RUNES = 200;
+const SNIPPET_INPUT = 32 << 10;
+
+const cache = new Map<string, ListHeaders | null>();
+let version = 0;
+const listeners = new Set<() => void>();
+let notifyTimer: ReturnType<typeof setTimeout> | undefined;
+
+type Job = { key: string; folder: string; box: string; messageId: string };
+let pending: Job[] = [];
+const running = new Set<string>();
+let generation = 0;
+let decrypting: Promise<unknown> = Promise.resolve();
+
+function notify() {
+  // One render for a burst of rows, not one per row.
+  notifyTimer ??= setTimeout(() => {
+    notifyTimer = undefined;
+    version++;
+    for (const l of listeners) l();
+  }, 16);
+}
+
+onVaultChange((unlocked) => {
+  if (unlocked) return;
+  cache.clear();
+  pending = [];
+  generation++;
+  notify();
+});
+
+/** The row's key: UIDs are folder-local and can be reused, so time and sender pin the message. */
+export function listKey(box: string, folder: string, item: Pick<InboxEmail, "messageId" | "atUtc" | "sender">): string {
+  return [box, folder, item.messageId, item.atUtc, item.sender].join("\u0000");
+}
+
+function remember(key: string, value: ListHeaders | null) {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value!);
+  notify();
+}
+
+/** What the row should show instead of the outer envelope; undefined while unknown or failed. */
+export function listHeaders(key: string): ListHeaders | undefined {
+  return cache.get(key) ?? undefined;
+}
+
+/** One line of plain text, like the server's inboxPreview: HTML through an inert document, no markup kept. */
+export function listSnippet(body: string, mode?: string): string {
+  let text = body.slice(0, SNIPPET_INPUT);
+  if (resolveBodyMode(text, mode) === "html") {
+    // DOMParser's document has no browsing context: nothing runs, nothing loads.
+    const doc = new DOMParser().parseFromString(text, "text/html");
+    doc.querySelectorAll("head, style, script, template, noscript").forEach((e) => e.remove());
+    // Blocks and breaks end a word; textContent alone would glue "there" to "you".
+    doc.querySelectorAll("address, article, aside, blockquote, br, dd, div, dl, dt, footer, h1, h2, h3, h4, h5, h6, header, hr, li, ol, p, pre, section, table, td, th, tr, ul")
+      .forEach((e) => e.after(" "));
+    text = doc.body?.textContent ?? "";
+  }
+  return Array.from(text.replace(/\p{Cc}/gu, " ").split(/\s+/).filter(Boolean).join(" ")).slice(0, SNIPPET_RUNES).join("");
+}
+
+/**
+ * The name a row shows for its sender, best first: a protected From name whose
+ * address is the outer sender's (a name over another address would let a
+ * sender pose as someone else), the outer display name, the user's own
+ * contact name for that address, then the address.
+ */
+export function listSenderName(outer: string, protectedFrom: string | undefined, contactName: (address: string) => string | undefined): string {
+  const address = firstAddressFromText(outer).toLowerCase();
+  const inner = protectedFrom && address && firstAddressFromText(protectedFrom).toLowerCase() === address ? displayName(protectedFrom) : "";
+  return inner || displayName(outer) || (address && contactName(address)) || senderName(outer);
+}
+
+/** Fills the cache from a message the reader just decrypted, so its row matches. */
+export function rememberDecrypted(key: string, headers: { subject?: string; from?: string }, body: string, mode?: string) {
+  remember(key, { subject: headers.subject, from: headers.from, snippet: listSnippet(body, mode) });
+}
+
+function pump() {
+  while (running.size < FETCHES && pending.length > 0) {
+    const job = pending.shift()!;
+    if (cache.has(job.key) || running.has(job.key)) continue;
+    running.add(job.key);
+    void run(job, generation).finally(() => {
+      running.delete(job.key);
+      pump();
+    });
+  }
+}
+
+async function run(job: Job, gen: number) {
+  try {
+    const params = new URLSearchParams({ mailbox: job.folder, messageId: job.messageId });
+    const { encryptedPayload } = await getJSON<{ encryptedPayload: string }>(`/api/mail/pgp-payload?${params}`, mailboxHeaders(job.box));
+    if (gen !== generation) return;
+    if (encryptedPayload.length > LIST_DECRYPT_MAX) return remember(job.key, null);
+    // Decrypts queue behind each other and yield between, so the list stays responsive.
+    const task = decrypting.then(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (gen !== generation) return;
+      const out = await decryptForList(encryptedPayload);
+      if (gen !== generation) return;
+      remember(job.key, {
+        subject: out.protectedHeaders.subject,
+        from: out.protectedHeaders.from,
+        snippet: listSnippet(out.body, out.bodyMode)
+      });
+    });
+    decrypting = task.catch(() => {});
+    await task;
+  } catch {
+    // The placeholder stays; reloading the page tries again.
+    if (gen === generation) remember(job.key, null);
+  }
+}
+
+/**
+ * Decrypts the given rows' headers, in order, replacing whatever earlier rows
+ * were still waiting: only what is on screen is worth the work. Encrypted rows
+ * only, and only while the vault is open; nothing prompts for an unlock.
+ */
+export function useListHeaders(box: string, folder: string, items: InboxEmail[], unlocked: boolean): number {
+  const seen = useSyncExternalStore(
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    () => version
+  );
+  const wanted = unlocked && isClientProtected() && !needsUnlock()
+    ? items.filter((item) => item.pgpEncrypted && !item.pgpDecryptError)
+    : [];
+  const signature = wanted.map((item) => listKey(box, folder, item)).join("\n");
+  useEffect(() => {
+    pending = wanted
+      .map((item) => ({ key: listKey(box, folder, item), folder, box, messageId: item.messageId }))
+      .filter((job) => !cache.has(job.key));
+    pump();
+    return () => {
+      pending = [];
+    };
+    // signature names exactly the rows in `wanted`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signature]);
+  return seen;
+}
+
+/** Test hook: forget every row. */
+export function resetListHeaders() {
+  cache.clear();
+  pending = [];
+  running.clear();
+  generation++;
+}

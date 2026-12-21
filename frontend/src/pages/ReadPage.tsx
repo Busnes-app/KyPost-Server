@@ -18,6 +18,9 @@ import { ChatButton } from "../components/ChatButton";
 import { isFlaggedPhishing } from "../lib/phishing";
 import { decryptMessage, verifySignedMessage } from "../lib/pgpClient";
 import { getPGPMessagePayload } from "../api/pgp";
+import { listContacts } from "../api/contacts";
+import { privateContacts } from "../lib/contactBook";
+import { listHeaders, listKey, listSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
 import { accountAddress, isClientProtected, needsUnlock, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
@@ -65,7 +68,7 @@ import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
 import { applyInboxDelta, messageIDsIn, withRestored, withoutMessages } from "./read/inboxDelta";
-import { formatBytes, formatTimestamp, formatInboxListTime, formatReaderTime, formatUpdatedLabel, senderName } from "./read/format";
+import { formatBytes, formatTimestamp, formatInboxListTime, formatReaderTime, formatUpdatedLabel } from "./read/format";
 import {
   ensureSubjectPrefix,
   escapeHtml,
@@ -174,7 +177,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const [decryptingId, setDecryptingId] = useState("");
   const [verifyingId, setVerifyingId] = useState("");
   const [pgpUnlockOpen, setPgpUnlockOpen] = useState(false);
-  const [, setPgpSession] = useState<PGPSessionState | null>(null);
+  const [pgpSession, setPgpSession] = useState<PGPSessionState | null>(null);
   // "" once a body has arrived (or none was expected), "loading" while the
   // fetch is in flight, otherwise the failure to show in the body's place —
   // an empty pane must not read as "this message has no text" when the fetch
@@ -310,6 +313,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           firstAddressFromText(message.sender || "")
         );
         if (cancelled) return;
+        rememberDecrypted(listKey(box, listedMailbox, message), result.protectedHeaders, result.body, result.bodyMode);
         setDecrypted((prev) => ({
           ...prev,
           [decryptedKey(message.messageId)]: {
@@ -830,6 +834,34 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     EMAILS_PER_PAGE
   );
 
+  // Encrypted rows on screen get their real Subject, From and snippet from this
+  // browser (read/listHeaders.ts); the server only has the outer placeholder.
+  const visibleItems = useMemo(() => (searchMode ? searchResults : pageRows.map((row) => row.lead)), [searchMode, searchResults, pageRows]);
+  useListHeaders(box, listedMailbox, visibleItems, pgpSession?.unlocked === true);
+  // The user's own names for bare sender addresses, from the hosted address book
+  // this browser decrypts (never a server lookup). Read once per mailbox view.
+  const [contactNames, setContactNames] = useState<Map<string, string>>(() => new Map());
+  useEffect(() => {
+    if (!privateContacts()) return;
+    let live = true;
+    listContacts().then(
+      (contacts) => {
+        if (!live) return;
+        const names = new Map<string, string>();
+        for (const c of contacts) {
+          if (c.deleted || !c.fn?.trim()) continue;
+          for (const e of c.emails ?? []) {
+            const address = e.value.trim().toLowerCase();
+            if (address && !names.has(address)) names.set(address, c.fn.trim());
+          }
+        }
+        setContactNames(names);
+      },
+      () => {}
+    );
+    return () => { live = false; };
+  }, []);
+
   const allRowsSelected = pageRows.length > 0 && pageRows.every((row) => rowIds(row).every((id) => selectedMessageIds.includes(id)));
   const updatedLabel = formatUpdatedLabel(lastLoadedAt, Date.now());
 
@@ -895,24 +927,32 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // bold the subject.
   // A conversation row rolls up its senders, count, newest time and unread,
   // attachment and flag state from all its messages.
+  // An encrypted row shows what this browser decrypted, the outer envelope until then.
+  function rowInner(item: InboxEmail) {
+    return item.pgpEncrypted ? listHeaders(listKey(box, listedMailbox, item)) : undefined;
+  }
+
   function messageUnit(item: InboxEmail, open: () => void, row?: ListRow) {
     const count = row ? rowCount(row) : 1;
     const group = row && count > 1 ? row : undefined;
     const at = group ? rowNewest(group) : item.atUtc;
+    const inner = rowInner(item);
+    const subject = inner?.subject || item.subject;
+    const snippet = inner?.snippet || item.preview;
     return (
       <button type="button" className="inbox-unit" onClick={open}>
         {group ? <span className="visually-hidden">Conversation, {count} messages.</span> : null}
         <span className="inbox-from" title={group ? undefined : item.sender || undefined}>
-          {group ? rowSenders(group) : senderName(item.sender)}
+          {group ? rowSenders(group) : listSenderName(item.sender, inner?.from, (address) => contactNames.get(address))}
           {group ? <span className="inbox-thread-count" aria-hidden="true">{count}</span> : null}
         </span>
         <span className="inbox-line">
           {(group ? group.members.some((m) => m.hasAttachments) : item.hasAttachments) ? <span className="inbox-attachment-icon" title="Has attachments" role="img" aria-label="Has attachments"><PaperclipIcon /></span> : null}
-          <span className="inbox-subject">{item.subject || "(no subject)"}</span>
+          <span className="inbox-subject">{subject || "(no subject)"}</span>
           {(item.keywords ?? []).map((kw) => (
             <span key={kw} className="inbox-keyword-chip">{kw}</span>
           ))}
-          {item.preview ? <span className="inbox-snippet">{item.preview}</span> : null}
+          {snippet ? <span className="inbox-snippet">{snippet}</span> : null}
         </span>
         <time className="inbox-time" dateTime={at} title={formatTimestamp(at)}>
           {formatInboxListTime(at)}{snoozeBadge(item)}{flagBadge(row ? rowIds(row) : [item.messageId])}
@@ -2115,7 +2155,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                                 return e.target.checked ? [...rest, ...ids] : rest;
                               });
                             }}
-                            aria-label={count > 1 ? `Select conversation ${item.subject || item.messageId}, ${count} messages` : `Select email ${item.subject || item.messageId}`}
+                            aria-label={count > 1 ? `Select conversation ${rowInner(item)?.subject || item.subject || item.messageId}, ${count} messages` : `Select email ${rowInner(item)?.subject || item.subject || item.messageId}`}
                           />
                         </label>
                       </td>

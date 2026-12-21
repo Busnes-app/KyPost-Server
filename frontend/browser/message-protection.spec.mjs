@@ -7,7 +7,11 @@ test.skip(!process.env.KYPOST_BROWSER_IMAP_REPO, 'requires the local demo IMAP f
 
 const privateKey = readFileSync(new URL('../../testdata/openpgp-v6/v4.sec.asc', import.meta.url), 'utf8');
 
-test('reader explains sender encryption and arrival sealing after opening the ciphertext', async ({ page }, info) => {
+const PLACEHOLDER = '[Encrypted] Email sent by Krotri Mail';
+const copies = Number(process.env.KYPOST_BROWSER_LIST_COPIES || 0);
+
+/** Points the admin at the fixture IMAP account and imports the fixture key, once. */
+async function prepare(page) {
   await page.goto('/read');
   const configured = await page.evaluate(async (port) => {
     const csrf = decodeURIComponent(document.cookie.match(/(?:^|; )csrf_token=([^;]*)/)?.[1] ?? '');
@@ -33,7 +37,19 @@ test('reader explains sender encryption and arrival sealing after opening the ci
     await prompt.getByRole('button', { name: 'Continue' }).click();
     await expect(page.getByText('PGP identity imported and encrypted with your account password.')).toBeVisible();
   }
+}
 
+/** Opening an encrypted message asks for the vault; this answers it. */
+async function unlockVault(page) {
+  const unlock = page.getByRole('dialog', { name: 'Unlock your PGP key' });
+  await expect(unlock).toBeVisible();
+  await unlock.getByLabel('Account password').fill(ADMIN.password);
+  await unlock.getByRole('button', { name: 'Unlock', exact: true }).click();
+}
+
+test('reader explains sender encryption and arrival sealing after opening the ciphertext', async ({ page }, info) => {
+  test.skip(copies > 0, 'the extra copies make sender names ambiguous');
+  await prepare(page);
   await page.goto('/read');
   const reader = page.locator('.email-reader-backdrop');
   const lock = reader.locator('.email-reader-protection');
@@ -73,4 +89,68 @@ test('reader explains sender encryption and arrival sealing after opening the ci
   await expect(reader.getByRole('heading', { name: 'Earlier mail' })).toBeVisible();
   await expect(reader.getByText('These are the earlier notes.')).toBeVisible();
   await expect(lock).toHaveCount(0);
+});
+
+test('the inbox list shows the real subject, snippet and sender of encrypted mail', async ({ page }, info) => {
+  test.skip(copies > 0, 'the extra copies make sender names ambiguous');
+  await prepare(page);
+  await page.goto('/read');
+  const row = (sender) => page.locator('.inbox-row').filter({ has: page.getByText(sender, { exact: true }) });
+
+  // Locked: the list has only what the server holds.
+  await expect(row('Jordan')).toContainText(PLACEHOLDER);
+  await expect(row('Casey')).toContainText(PLACEHOLDER);
+
+  // Morgan's outer Subject is real; opening it asks for the vault. Jordan and Casey stay unopened.
+  await page.locator('.inbox-row').getByText('Morgan', { exact: true }).click();
+  await unlockVault(page);
+  const reader = page.locator('.email-reader-backdrop');
+  await expect(reader.getByRole('heading', { name: 'Notes for our next meeting' })).toBeVisible();
+  await reader.getByRole('button', { name: 'Close', exact: true }).click();
+
+  await expect(row('Jordan').locator('.inbox-subject')).toHaveText('Thursday workshop');
+  await expect(row('Jordan').locator('.inbox-snippet')).toHaveText('The workshop starts at 10. Bring your notebook.');
+  await expect(row('Casey').locator('.inbox-subject')).toHaveText('Earlier mail');
+  await expect(row('Casey').locator('.inbox-snippet')).toContainText('These are the earlier notes.');
+  await expect(page.locator('.inbox-row').getByText(PLACEHOLDER)).toHaveCount(0);
+  await page.locator('.inbox-table-wrap').screenshot({ path: info.outputPath('list.png') });
+});
+
+test('list decryption of a few hundred messages keeps the page responsive', async ({ page }, info) => {
+  test.skip(copies < 100, 'set KYPOST_BROWSER_LIST_COPIES=150 for a ~300-message mailbox');
+  await prepare(page);
+  await page.addInitScript(() => {
+    window.__longTasks = [];
+    new PerformanceObserver((l) => window.__longTasks.push(...l.getEntries().map((e) => e.duration))).observe({ type: 'longtask', buffered: true });
+  });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Performance.enable');
+  const cpu = async () => (await cdp.send('Performance.getMetrics')).metrics.find((m) => m.name === 'TaskDuration').value;
+
+  await page.goto('/read');
+  const rows = page.locator('.inbox-row');
+  await expect(rows).toHaveCount(20);
+  await rows.filter({ hasText: 'Morgan' }).locator('.inbox-unit').click();
+  await unlockVault(page);
+  await page.locator('.email-reader-backdrop').getByRole('button', { name: 'Close', exact: true }).click();
+
+  const report = {};
+  for (const pageNo of [1, 2]) {
+    if (pageNo > 1) await page.getByRole('navigation', { name: 'Email pages' }).getByRole('button', { name: String(pageNo), exact: true }).click();
+    const started = Date.now();
+    const cpuBefore = await cpu();
+    await page.evaluate(() => { window.__longTasks = []; });
+    await expect(rows.getByText(PLACEHOLDER)).toHaveCount(0, { timeout: 30_000 });
+    const longTasks = await page.evaluate(() => window.__longTasks);
+    report[`page${pageNo}`] = { decryptedMs: Date.now() - started, cpuSeconds: +((await cpu()) - cpuBefore).toFixed(3), longTasks };
+    // No frame-dropping work: nothing near the 200 ms a user notices as a stall.
+    expect(Math.max(0, ...longTasks)).toBeLessThan(200);
+  }
+  report.listed = await page.evaluate(async () => {
+    const t = performance.now();
+    const data = await (await fetch('/api/inbox?limit=500&bodies=0&preview=1&since=0')).json();
+    return { rows: Object.values(data.byTab ?? {}).flat().length, fetchMs: Math.round(performance.now() - t) };
+  });
+  await info.attach('list-perf.json', { body: JSON.stringify(report, null, 2), contentType: 'application/json' });
+  console.log(JSON.stringify(report));
 });

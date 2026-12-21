@@ -33,10 +33,17 @@ if (process.env.KYPOST_BROWSER_IMAP_REPO) {
     env.SSL_CERT_FILE = join(publishDir, 'kypost-demo-mail.crt');
     env.SANDBOX_PRIVATE_HOSTS = 'localhost';
     const mailbox = store.forUser('lock-fixture');
+    const wires = {};
     for (const name of ['arrival', 'sender', 'legacy']) {
-      const wire = await readFile(new URL(`fixtures/${name}.eml`, import.meta.url), 'utf8');
-      addMessage(mailbox, 'INBOX', wire.replace(/\r?\n/g, '\r\n'));
+      wires[name] = (await readFile(new URL(`fixtures/${name}.eml`, import.meta.url), 'utf8')).replace(/\r?\n/g, '\r\n');
     }
+    // KYPOST_BROWSER_LIST_COPIES=N first adds N copies of each placeholder-subject
+    // fixture, for the list-decrypt performance check in message-protection.spec.mjs.
+    for (let i = 0; i < Number(process.env.KYPOST_BROWSER_LIST_COPIES || 0); i++) {
+      addMessage(mailbox, 'INBOX', wires.arrival);
+      addMessage(mailbox, 'INBOX', wires.legacy);
+    }
+    for (const wire of Object.values(wires)) addMessage(mailbox, 'INBOX', wire);
     const imap = createServer(tls, (socket) => {
       socket.on('error', () => {});
       createImapSession(socket, { log: () => {}, allowLogin: (user, pass) => user === 'lock-fixture@example.test' && pass === 'browser-fixture' });

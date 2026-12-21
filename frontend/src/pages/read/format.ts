@@ -45,10 +45,14 @@ export function formatReaderTime(value: string): string {
   return date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 }
 
+/** The display name of a single "Name <address>", or "". */
+export function displayName(sender: string): string {
+  return sender.match(/^\s*"?([^"<]*?)"?\s*<[^>]*>\s*$/)?.[1]?.trim() ?? "";
+}
+
 /** The display name from `Name <address>`, else the bare address. */
 export function senderName(sender: string): string {
-  const named = sender.match(/^\s*"?([^"<]*?)"?\s*<[^>]*>\s*$/)?.[1]?.trim();
-  return named || sender.replace(/[<>]/g, "").trim() || "-";
+  return displayName(sender) || sender.replace(/[<>]/g, "").trim() || "-";
 }
 
 export function formatUpdatedLabel(lastLoadedAt: Date | null, now: number): string {

@@ -36,6 +36,8 @@ npx playwright install chromium   # once per Playwright version
 SHOTS_DIR=/path/to/shots flock /tmp/ky-heavy-test.lock npm run test:browser
 ```
 
+`message-protection.spec.mjs` also checks that, once the vault is open, unopened encrypted rows list their real Subject and snippet. With `KYPOST_BROWSER_LIST_COPIES=150` the server first seeds 150 copies of each placeholder fixture (~300 messages); then only its performance test runs, recording decrypt time, CPU and long tasks for two list pages (`list-perf.json`).
+
 To run just the real mail-reader regression and capture both lock states: `KYPOST_BROWSER_IMAP_REPO=~/git/kypost-demo-IMAP npm run test:browser -- message-protection.spec.mjs` (same port lock as above).
 
 `pgp-wasm.spec.mjs` also opens the shared Go X-Wing v6 enrollment vector, seals/opens through the production WASM bridge and refuses changed binding under the app-shell CSP.

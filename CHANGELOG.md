@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Fixed
+
+- **The inbox list shows the real subject of end-to-end encrypted mail.** A client-protected (hosted) inbox listed every encrypted message as "[Encrypted] Email sent by Krotri Mail" with a bare address until it was opened. With the vault unlocked, the web app now decrypts the rows on screen and lists the real Subject, a snippet and the sender's name (a protected From name for the same address, else the sender's own name, else your contact's name). Decryption stays in the browser and in page memory: the server still holds only the placeholder, nothing is stored, and locking the vault forgets it. A row keeps the placeholder while decrypting, if it cannot be decrypted, and, for ciphertext over 2 MiB, until it is opened. Sorting and search are unchanged.
+
 ### Changed
 
 - **Hosted MX IPv6 readiness.** The MX helper's DNS blocklist check can ask IPv6 lists by RFC 5782 nibble name (a per-list `ipv6` flag; `receiving dnsbl-check` asks such a list's `::ffff:7f00:2` test entry). No list is marked IPv6, so IPv6 peers stay unchecked until an IPv6 feed is approved (shared MX design, Owner decision 8). `TestMXProxyDualStack` proves the shared MX's `[::]:2525` socket hands IPv4 senders to Maddy as `PROXY TCP4` and IPv6 senders as `PROXY TCP6`, and that the per-peer cap counts an IPv6 /64 as one peer. The shared MX design gains the owner's IPv6 DNS checklist: PTR on both families before any A/AAAA, the exact records, and a forward-confirmed PTR check at step 10a.

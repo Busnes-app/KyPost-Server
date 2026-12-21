@@ -4,7 +4,7 @@ import { describe, it, expect, vi } from "vitest";
 vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import * as openpgp from "openpgp";
 
-import { buildEncryptedDraft, buildEncryptedSentCopy, buildSignedDelivery, decryptMessage, encryptedAttachmentBudget, openSealedToSelf, sealToSelf, verifySignedMessage } from "./pgpClient";
+import { buildEncryptedDraft, buildEncryptedSentCopy, buildSignedDelivery, decryptForList, decryptMessage, encryptedAttachmentBudget, openSealedToSelf, sealToSelf, verifySignedMessage } from "./pgpClient";
 import { unlockWithArmoredKey, lock } from "./keyVault";
 import { decodeRFC2047 } from "./mimeContent";
 import { signatureState } from "../pages/read/signature";
@@ -723,4 +723,51 @@ describe("a key that arrives in the message never counts as verified (#450)", ()
     expect(result.signerUnconfirmed).toBe(false);
     expect(result.signerFingerprint).not.toBe("");
   }, 30000);
+});
+
+describe("decryptForList", () => {
+  it("returns the protected Subject and From and the body, signed or not, without decoding attachments", async () => {
+    const me = await generateTestKey("Me", "me@example.com");
+    const alex = await generateTestKey("Alex", "alex@example.com");
+    const entity = [
+      "Subject: =?UTF-8?B?UXVhcnRlcmx5IHBsYW4g4pyT?=",
+      "From: Alex Doe <alex@example.com>",
+      'Content-Type: multipart/mixed; boundary="b1"; protected-headers="v1"',
+      "",
+      "--b1",
+      'Content-Type: text/rfc822-headers; protected-headers="v1"',
+      "",
+      "Subject: Quarterly plan",
+      "",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Numbers attached.",
+      "--b1",
+      'Content-Type: application/pdf; name="plan.pdf"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      btoa("%PDF-1.7 not decoded"),
+      "--b1--",
+      ""
+    ].join("\r\n");
+    const ciphertext = await encryptSignedFor(me.publicKey, alex.privateKey, entity);
+    unlockWithArmoredKey(me.privateKey);
+    try {
+      const out = await decryptForList(ciphertext);
+      expect(out.protectedHeaders.subject).toBe("Quarterly plan \u2713");
+      expect(out.protectedHeaders.from).toBe("Alex Doe <alex@example.com>");
+      expect(out.body).toBe("Numbers attached.");
+      expect(out.bodyMode).toBe("plain");
+    } finally {
+      lock();
+    }
+  });
+
+  it("refuses while the vault is locked", async () => {
+    const me = await generateTestKey("Me", "me@example.com");
+    const ciphertext = await encryptSignedFor(me.publicKey, me.privateKey, "Subject: x\r\nContent-Type: text/plain\r\n\r\nbody");
+    lock();
+    await expect(decryptForList(ciphertext)).rejects.toThrow();
+  });
 });
