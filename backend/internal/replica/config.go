@@ -74,6 +74,8 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	// MH11 object storage: every replica of a cell writes one bucket with one identity.
 	"KYPOST_S3_ENDPOINT": trim, "KYPOST_S3_BUCKET": trim, "KYPOST_S3_REGION": trim, "KYPOST_S3_ACCESS_KEY": trim,
 	"KYPOST_S3_SECRET_KEY": trim, "KYPOST_S3_SECRET_KEY_FILE": trim, "KYPOST_S3_PREFIX": trim,
+	// Every replica places a body the same way; the default compares as unset.
+	"KYPOST_BODY_OBJECT_THRESHOLD": unlessDefault(strconv.Itoa(config.DefaultObjectThreshold)),
 	// SES feedback and the install's send quota (either mode): one topic and one limit per
 	// install. Joining only when set leaves every existing record unchanged.
 	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,

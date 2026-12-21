@@ -52,6 +52,30 @@ it is safe and is how keys rotate: keys absent from the files are deactivated.
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
 refused.
 
+### Body size histogram
+
+`kypost-server body-size-histogram -corpus synthetic|real -mail-rate N
+-read-rate N` measures the stored message body sizes of a hosted PostgreSQL
+install and models each candidate `KYPOST_BODY_OBJECT_THRESHOLD`
+([CONFIGURATION.md](CONFIGURATION.md)) against them. It only reads, prints JSON
+aggregates (no org, mailbox or message identifier) and runs with the runtime
+`KYPOST_DATABASE_URL`:
+
+- `-corpus` (required): `synthetic` for generated test mail, `real` for
+  customers' mail. The report carries it.
+- `-mail-rate`: messages stored per second; `-read-rate`: bodies read per
+  second. Both model the request rate and how fast the disk fills.
+- `-max-schemas` (default 5000): refuses a catalog with more mailbox schemas
+  instead of reading part of it. `-statement-timeout` (default 30s) bounds each
+  read of 32 schemas.
+
+For each candidate (8, 16, 32, 64, 128 and 256 KiB) it reports the share of
+messages and bytes that would be objects, billable bytes with the 64 KiB
+minimum, database bytes left, PUT and GET per second against the 750 per
+second cap, and days until a 75 GB and a 160 GB disk fills from empty. Sizes
+are the sealed bodies as stored; row overhead, indexes and WAL are not counted.
+The measurement informs the launch default; it does not set it.
+
 ## Updating KyPost
 
 KyPost checks GitHub releases hourly. When a newer KyPost release is found, it

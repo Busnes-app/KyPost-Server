@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -56,6 +57,10 @@ func useObjectBodies(client *s3.Client, staffOrg string, cells []string, stateDi
 	if err != nil {
 		return nil, nil, err
 	}
+	threshold, err := config.ObjectThreshold()
+	if err != nil {
+		return nil, nil, err
+	}
 	all, err := vol.NewObject(client, app, cells, nil)
 	if err != nil {
 		return nil, nil, err
@@ -64,6 +69,8 @@ func useObjectBodies(client *s3.Client, staffOrg string, cells []string, stateDi
 	if err != nil {
 		return nil, nil, err
 	}
+	warnObjectThreshold(threshold)
+	mailbox.SetObjectThreshold(threshold)
 	mailbox.SetObjectBodies(placeBodies(client, app, db, staffOrg, cells, stateDir))
 	// The edge's keyless copies open under the same org data key, in memory, at import.
 	placing.unopen = ingress.InstallOrgOpener(func(ctx context.Context, owner mailbox.Owner, aad, raw []byte) ([]byte, error) {
@@ -100,6 +107,17 @@ func placeBodies(client *s3.Client, app string, db *sql.DB, staffOrg string, cel
 	}
 }
 
+// warnObjectThreshold logs, once per installed hook, a threshold below the object billing
+// floor: each smaller body bills as the floor and costs a request against the bucket's cap.
+func warnObjectThreshold(threshold int) {
+	if threshold < config.ObjectBillingFloor {
+		slog.Warn("KYPOST_BODY_OBJECT_THRESHOLD is below the object storage billing floor",
+			"actor", "startup", "task_id", "object-storage", "action", "object_threshold", "target", "KYPOST_BODY_OBJECT_THRESHOLD", "severity", "warning", "result", "below-billing-floor", "threshold_bytes", threshold,
+			"billing_floor_bytes", config.ObjectBillingFloor, "request_cap_per_second", config.ObjectRequestCap,
+			"remediation", "each body under 64 KiB bills as 64 KiB, and every body stored or read is one request against the bucket's 750 requests per second; raise the threshold unless body-size-histogram shows the cost is acceptable")
+	}
+}
+
 var placing struct {
 	sync.Mutex
 	n      int
@@ -113,6 +131,7 @@ func releaseObjectBodies() {
 	defer placing.Unlock()
 	if placing.n--; placing.n == 0 {
 		mailbox.SetObjectBodies(nil)
+		mailbox.SetObjectThreshold(0)
 		placing.unopen()
 		_ = placing.db.Close()
 		placing.all, placing.db = nil, nil

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
@@ -61,4 +62,30 @@ func ObjectPrefix() (string, error) {
 		return "", errors.New("KYPOST_S3_PREFIX must be one key segment: lowercase letters, digits, '.', '_' or '-', no slash and no '..'")
 	}
 	return app, nil
+}
+
+// Body object threshold bounds (KYPOST_BODY_OBJECT_THRESHOLD). The default is the spec's;
+// below ObjectBillingFloor each object bills as that many bytes, and every object is one PUT
+// and one GET per read against a bucket's request cap (ObjectRequestCap per second).
+const (
+	DefaultObjectThreshold = 128 << 10
+	MinObjectThreshold     = 8 << 10
+	MaxObjectThreshold     = 4 << 20
+	ObjectBillingFloor     = 64 << 10
+	ObjectRequestCap       = 750
+)
+
+// ObjectThreshold reads KYPOST_BODY_OBJECT_THRESHOLD, the smallest body a multi process writes
+// to object storage, in bytes. Unset means DefaultObjectThreshold; 0 and values outside 8 KiB
+// to 4 MiB are refused.
+func ObjectThreshold() (int, error) {
+	raw := strings.TrimSpace(os.Getenv("KYPOST_BODY_OBJECT_THRESHOLD"))
+	if raw == "" {
+		return DefaultObjectThreshold, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < MinObjectThreshold || n > MaxObjectThreshold {
+		return 0, errors.New("KYPOST_BODY_OBJECT_THRESHOLD must be a whole number of bytes from 8192 (8 KiB) to 4194304 (4 MiB)")
+	}
+	return n, nil
 }

@@ -19,6 +19,10 @@ version.
 
 ## Unreleased
 
+### Added
+
+- **Configurable object threshold for hosted message bodies.** `KYPOST_BODY_OBJECT_THRESHOLD` sets the smallest body a hosted (multi) install keeps in object storage: a whole number of bytes from 8 KiB to 4 MiB, default 128 KiB as before. `0` or any other value refuses the start, and a self-hosted install refuses the variable. Below 64 KiB the start logs a warning naming the 64 KiB billing floor and the bucket's 750 requests per second. It applies to bodies stored from then on, and replicas must agree on it (set to anything but the default, it joins the replica fingerprint). `kypost-server body-size-histogram` measures stored body sizes, read-only, and models each candidate threshold (8 to 256 KiB): share moved, billable bytes, database bytes left, request rate and days until a 75 GB or 160 GB disk fills. It prints aggregates only and requires a `synthetic` or `real` corpus label. See [OPERATIONS.md](docs/OPERATIONS.md#body-size-histogram).
+
 ### Fixed
 
 - **Inbox loads no longer re-read every encrypted message.** On a client-protected account the server holds no plaintext for encrypted mail, and the inbox's full listing treated that empty body as "not fetched yet". Every full listing therefore fetched and parsed each encrypted message in the 500-message window again: every load of a hosted (native) mailbox, including the web app's 15-second refresh, and every first load of an IMAP one. With ~300 encrypted messages that took about 6.7 s. Classified encrypted mail now counts as already fetched, so only new mail is read.

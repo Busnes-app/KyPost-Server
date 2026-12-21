@@ -98,6 +98,9 @@ func Run(args []string) error {
 	if len(args) > 0 && args[0] == "setup-status" {
 		return runSetupStatus(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == "body-size-histogram" {
+		return runBodySizeHistogram(args[1:], os.Stdout)
+	}
 	if len(args) > 0 && args[0] == "apply-setup" {
 		return runApplySetup(args[1:], os.Stdin, os.Stdout)
 	}

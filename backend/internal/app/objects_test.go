@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -85,6 +86,39 @@ func TestObjectBodiesOutliveAnOverlappingRelease(t *testing.T) {
 	_ = own.Close()
 	if _, scope, err := placeBodies(client, vol.DefaultAppPrefix, placing.db, bodyStaffOrg, cells, stateDir)(bodyOwner(receivingOrgA)); err != nil || scope.Org != receivingOrgA {
 		t.Fatalf("placement after the first release: %+v %v", scope, err)
+	}
+}
+
+// A threshold below the 64 KiB billing floor installs with one warning naming the floor and
+// the request cap; at the floor it is silent; 0 refuses the install.
+func TestObjectThresholdStartupWarning(t *testing.T) {
+	client, err := s3.New(s3.Config{Endpoint: "https://s3.invalid", Bucket: "kypost-test", AccessKey: "k", SecretKey: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := []string{"cell-a"}
+	stateDir := t.TempDir()
+	bodyOrgs(t, cells, stateDir)
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	for raw, warn := range map[string]bool{"32768": true, "65536": false, "": false} {
+		logs.Reset()
+		t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", raw)
+		_, release, err := useObjectBodies(client, bodyStaffOrg, cells, stateDir)
+		if err != nil {
+			t.Fatalf("%q: %v", raw, err)
+		}
+		release()
+		got := strings.Contains(logs.String(), "billing_floor_bytes=65536") && strings.Contains(logs.String(), "request_cap_per_second=750")
+		if got != warn {
+			t.Errorf("%q: warned %v, want %v: %s", raw, got, warn, logs.String())
+		}
+	}
+	t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", "0")
+	if _, _, err := useObjectBodies(client, bodyStaffOrg, cells, stateDir); err == nil {
+		t.Fatal("threshold 0 installed")
 	}
 }
 
