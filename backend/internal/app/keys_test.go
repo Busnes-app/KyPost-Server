@@ -129,10 +129,11 @@ func TestTableModeRequiresProvisionedKeysAndCreatesNone(t *testing.T) {
 }
 
 // rls-scope.key joins the replica fingerprint once provisioned, so replicas
-// signing capabilities with different keys are refused by name.
+// signing capabilities with different keys are refused by name; on the
+// shared layout a replica without it is refused too.
 func TestReplicaFingerprintTakesTheScopeKeyOncePresent(t *testing.T) {
 	secretDir := t.TempDir()
-	if _, ok := replicaSignerFiles(secretDir)[dbbackend.ScopeKeyFile]; ok {
+	if _, ok := replicaSignerFiles(secretDir, false)[dbbackend.ScopeKeyFile]; ok {
 		t.Fatal("rls-scope.key fingerprinted before it was provisioned")
 	}
 	path := filepath.Join(secretDir, dbbackend.ScopeKeyFile)
@@ -145,7 +146,7 @@ func TestReplicaFingerprintTakesTheScopeKeyOncePresent(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		keys := replicaSignerFiles(secretDir)
+		keys := replicaSignerFiles(secretDir, false)
 		fp, err := replica.Fingerprint(totp, func(string) string { return "" }, map[string]string{dbbackend.ScopeKeyFile: keys[dbbackend.ScopeKeyFile]})
 		if err != nil {
 			t.Fatal(err)
@@ -155,5 +156,18 @@ func TestReplicaFingerprintTakesTheScopeKeyOncePresent(t *testing.T) {
 	a, b := fingerprint("1 "+strings.Repeat("A", 43)+"=\n"), fingerprint("1 "+strings.Repeat("B", 43)+"=\n")
 	if diff := replica.Diff(a, b); len(diff) != 1 || diff[0] != dbbackend.ScopeKeyFile {
 		t.Fatalf("a different rls-scope.key differs as %v", diff)
+	}
+
+	// On the shared layout the key is required: a replica without it fails
+	// the check by name instead of matching a record that has it.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := replicaSignerFiles(secretDir, false)[dbbackend.ScopeKeyFile]; ok {
+		t.Fatal("today's layout fingerprinted a missing rls-scope.key")
+	}
+	_, err := replica.Fingerprint(totp, func(string) string { return "" }, replicaSignerFiles(secretDir, true))
+	if err == nil || !strings.Contains(err.Error(), dbbackend.ScopeKeyFile) {
+		t.Fatalf("a shared-layout replica without rls-scope.key: %v", err)
 	}
 }

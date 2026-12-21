@@ -23,13 +23,14 @@ import (
 // readAuthSnapshotShared is readAuthSnapshotPG on the shared_v2 layout (KyPost
 // database redesign PR 3b, spec §3.1 row 1): the same snapshot in two round
 // trips on fixed table names, prepared, with no schema discovery. The first
-// batch resolves the session token to its scope (sys_resolve_session) beside
-// what needs no capability (sso_epoch, the restore hold and the file-policy
-// documents); the second binds that scope and reads the session, account,
-// org, settings and subscriber ID under it, then rolls back. An unknown or
-// expired token is sessionFound false; the caller applies the session's own
-// restrictions and expiry as it does to readAuthSnapshotPG's. No runtime path
-// calls it until the cutover switches the auth path on the storage layout.
+// batch resolves the session token to its scope, which also binds the
+// transaction to it (sys_resolve_session), beside what needs no capability
+// (sso_epoch, the restore hold and the file-policy documents); the second
+// reads the session, account, org, settings and subscriber ID under that
+// scope, then rolls back. An unknown or expired token is sessionFound false;
+// the caller applies the session's own restrictions and expiry as it does to
+// readAuthSnapshotPG's. No runtime path calls it until the cutover switches
+// the auth path on the storage layout.
 func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantMe, wantFilePolicy bool) (authSnapshotPG, error) {
 	var authRel string
 	if wantMe && wantFilePolicy {
@@ -68,7 +69,11 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 			if _, err := br1.Exec(); err != nil {
 				return err
 			}
-			if err := br1.QueryRow().Scan(&org, &userID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			rows, err := br1.Query()
+			if err != nil {
+				return err
+			}
+			if org, userID, _, err = dbbackend.ResolvedScope(rows); err != nil {
 				return err
 			}
 			if err := br1.QueryRow().Scan(&epochStr, &snap.restoreHeld); err != nil {
@@ -106,10 +111,6 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 			return err
 		}
 
-		bind, bindArgs, err := dbbackend.Bind(dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: userID})
-		if err != nil {
-			return err
-		}
 		var settingsRel string
 		if wantMe {
 			if rel, relErr := filepath.Rel(s.configDir, s.userSettingsPath(userID)); relErr == nil && !strings.HasPrefix(rel, "..") {
@@ -117,7 +118,6 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 			}
 		}
 		var b2 pgx.Batch
-		b2.Queue(bind, bindArgs...)
 		b2.Queue(`SELECT data FROM kypost_state.sessions
  WHERE token_hash = $1 AND user_id = $2 AND expires_at > floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`, tokenHash, userID)
 		b2.Queue(`SELECT a.id, a.username, a.issuer, a.subject, a.record, o.status, o.enabled, o.polled_at,
@@ -133,9 +133,6 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		b2.Queue(`ROLLBACK`)
 		br2 := c.SendBatch(ctx, &b2)
 		defer br2.Close()
-		if _, err := br2.Exec(); err != nil {
-			return err
-		}
 		var sessData string
 		switch err := br2.QueryRow().Scan(&sessData); {
 		case errors.Is(err, pgx.ErrNoRows):
