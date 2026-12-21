@@ -88,3 +88,11 @@ github.com/Busnes-app/kypost-server/backend/internal/state.ExpireSharedDecisions
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.ConvergeLimitsShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.ReadUsageShared
+# PR 3b: the shared_v2 bootstrap (session and login resolvers, the auth
+# snapshot and native admission), same section and lifetime as above.
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.BootstrapConn
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.Bind
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.bindSQL
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsLockWait
+github.com/Busnes-app/kypost-server/backend/internal/api.Server.readAuthSnapshotShared
+github.com/Busnes-app/kypost-server/backend/internal/sso.LifecycleStore.admitOpenMailboxShared

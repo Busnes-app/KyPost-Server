@@ -265,14 +265,13 @@ func checkpointSQLite(logger *logging.Logger, roots ...string) {
 // rls-scope.key signs shared_v2 capabilities and exists only once shared-v2
 // provision has loaded it, so it joins when present: a replica with other
 // bytes is refused, and one without it cannot sign at all.
-func statOK(p string) bool { _, err := os.Stat(p); return err == nil }
-
 func replicaSignerFiles(secretDir string) map[string]string {
 	keys := provisionedKeys(secretDir)
 	if strings.TrimSpace(os.Getenv(tenancy.FeedbackDKIMSelectorEnv)) != "" {
 		keys[tenancy.FeedbackDKIMKeyFile] = filepath.Join(secretDir, tenancy.FeedbackDKIMKeyFile)
 	}
-	if p := filepath.Join(secretDir, dbbackend.ScopeKeyFile); statOK(p) {
+	p := filepath.Join(secretDir, dbbackend.ScopeKeyFile)
+	if _, err := os.Stat(p); err == nil {
 		keys[dbbackend.ScopeKeyFile] = p
 	}
 	return keys
