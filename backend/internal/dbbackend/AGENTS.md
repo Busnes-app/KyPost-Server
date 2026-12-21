@@ -32,6 +32,7 @@ Chooses where every store keeps its databases: SQLite files (default) or one Pos
 ## Work Guidance
 
 - Add a translator rule only when it is true token by token; otherwise give the statement a Postgres text at its call site.
+- A synctest bubble that reaches Postgres calls `BubblePoolForTest(t)` first, with the bubble's `t`. That gives the bubble its own pool and catalog handle, created and closed inside it. Borrowing from a pool created outside a bubble is a fatal `WaitGroup` error whenever pgxpool opens a connection inside the bubble. Take long fake-time sleeps before the call: the pool's health check ticks in bubble time.
 
 ## Verification
 
