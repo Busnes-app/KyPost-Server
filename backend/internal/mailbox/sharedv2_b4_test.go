@@ -152,8 +152,8 @@ func TestB4SharedBurstAndIdle(t *testing.T) {
 	if rate >= 10 {
 		t.Errorf("idle rate %.2f transactions/s, B4 target < 10", rate)
 	}
-	// Two per query, a ping per connection (two), and one of slack for
-	// background the quiet window did not match.
+	// Twelve expected (two per query, plus a ping per connection), and one of
+	// slack for background the quiet window did not match.
 	if per := float64(calls) / float64(rounds); per > 13 {
 		t.Errorf("%.2f transactions per discovery round, want two per query and two pings (12)", per)
 	}
