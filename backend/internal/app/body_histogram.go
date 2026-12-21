@@ -18,10 +18,20 @@ import (
 )
 
 // body-size-histogram measures the stored body sizes of today's hosted layout and models each
-// candidate object threshold against them: read-only, aggregates only, never an org, mailbox
-// or message identifier. The launch threshold is the owner's decision; this only informs it.
+// candidate object threshold against them: aggregates only, never an org, mailbox or message
+// identifier. It validates its flags before connecting, then runs the startup check every
+// command runs (dbbackend.Check, which creates citext and the catalog if absent) and measures
+// in read-only transactions. The launch threshold is the owner's decision; this only informs it.
 
-const histogramUsage = "usage: kypost-server body-size-histogram -corpus synthetic|real -mail-rate MESSAGES_PER_SECOND -read-rate READS_PER_SECOND [-max-schemas N] [-statement-timeout D]"
+const histogramUsage = "usage: kypost-server body-size-histogram -corpus synthetic|real -mail-rate MESSAGES_PER_SECOND -read-rate READS_PER_SECOND [-max-schemas N] [-statement-timeout D (at least 1ms)]; rates are above 0 (reads may be 0) and at most 100000 per second. It measures in read-only transactions, after the same startup check as every other command; run it as the runtime role from the servers' image version"
+
+// maxHistogramRate bounds both modeled rates (per second), far above any cell and the 750
+// req/s cap, so the model's products stay finite.
+const maxHistogramRate = 100_000
+
+// histogramListed runs between listing the catalog and reading the schemas (tests: the
+// catalog changing under the measurement). nil outside tests.
+var histogramListed func()
 
 // histogramBounds are the candidate thresholds and the histogram's bucket edges: bucket 0 is
 // under 8 KiB, bucket i holds [histogramBounds[i-1], histogramBounds[i]), the last 256 KiB up.
@@ -83,14 +93,19 @@ func runBodySizeHistogram(args []string, out io.Writer) error {
 	readRate := fs.Float64("read-rate", 0, "message bodies read per second to model")
 	maxSchemas := fs.Int("max-schemas", 5000, "refuse a catalog holding more mailbox schemas")
 	timeout := fs.Duration("statement-timeout", defaultHistogramTimeout, "bound on each chunk's query")
+	// NaN fails every comparison and infinity the upper bound, so both are refused here.
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || (*corpus != "synthetic" && *corpus != "real") ||
-		!(*mailRate > 0) || !(*readRate >= 0) || *maxSchemas < 1 || *timeout <= 0 {
+		!(*mailRate > 0 && *mailRate <= maxHistogramRate) || !(*readRate >= 0 && *readRate <= maxHistogramRate) ||
+		*maxSchemas < 1 || *timeout < time.Millisecond {
 		return errors.New(histogramUsage)
 	}
 	if !dbbackend.Postgres() {
 		return errors.New("body-size-histogram reads the hosted PostgreSQL layout: set KYPOST_DATABASE_URL or KYPOST_DATABASE_URL_FILE")
 	}
 	ctx := context.Background()
+	if err := dbbackend.Check(ctx); err != nil {
+		return err
+	}
 	h, schemas, err := measureBodySizes(ctx, *maxSchemas, *timeout)
 	if err != nil {
 		return err
@@ -134,6 +149,9 @@ func measureBodySizes(ctx context.Context, maxSchemas int, timeout time.Duration
 	if len(paths) > maxSchemas {
 		return h, 0, fmt.Errorf("the catalog holds %d mailbox schemas, over -max-schemas %d; raise it to measure them all", len(paths), maxSchemas)
 	}
+	if histogramListed != nil {
+		histogramListed()
+	}
 	bounds := make([]string, len(histogramBounds))
 	for i, b := range histogramBounds {
 		bounds[i] = strconv.FormatInt(b, 10)
@@ -143,6 +161,7 @@ func measureBodySizes(ctx context.Context, maxSchemas int, timeout time.Duration
 	for len(paths) > 0 {
 		chunk := paths[:min(len(paths), histogramChunk)]
 		paths = paths[len(chunk):]
+		before := read
 		err := dbbackend.ReadOnlySchemas(ctx, chunk, mailbox.Kind, func(tx *sql.Tx, schemas map[string]string) error {
 			if _, err := tx.ExecContext(ctx, "SELECT set_config('statement_timeout', ?, true)", strconv.FormatInt(timeout.Milliseconds(), 10)); err != nil {
 				return err
@@ -196,6 +215,11 @@ func measureBodySizes(ctx context.Context, maxSchemas int, timeout time.Duration
 		})
 		if err != nil {
 			return h, read, err
+		}
+		// A schema moved, purged or being prepared since the listing is not read; a report
+		// without it would look complete. Counts only: a path names its user.
+		if missed := len(chunk) - (read - before); missed > 0 {
+			return h, read, fmt.Errorf("%d of the %d mailbox schemas listed changed before they were read (moved, deleted or being prepared), so the measurement is incomplete; run it again", missed, len(chunk))
 		}
 	}
 	return h, read, nil

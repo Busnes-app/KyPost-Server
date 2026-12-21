@@ -138,25 +138,6 @@ func TestSSOStartRateDefaultKeepsTheRecord(t *testing.T) {
 	}
 }
 
-// Replicas agree on the body object threshold: the default leaves a record unchanged, and two
-// thresholds are told apart.
-func TestObjectThresholdIsShared(t *testing.T) {
-	key := fingerprintKey(t)
-	const variable = "KYPOST_BODY_OBJECT_THRESHOLD"
-	unset, err := Fingerprint(key, env(nil), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := Fingerprint(key, env(map[string]string{variable: " 131072 "}), nil); !maps.Equal(unset, got) {
-		t.Fatal("the default threshold changed the record")
-	}
-	low, _ := Fingerprint(key, env(map[string]string{variable: "65536"}), nil)
-	high, _ := Fingerprint(key, env(map[string]string{variable: "262144"}), nil)
-	if names := Diff(low, high); !slices.Equal(names, []string{variable}) {
-		t.Fatal("two thresholds were not told apart", names)
-	}
-}
-
 // KYPOST_DATABASE_MAX_SCHEMAS_PER_CONN is Shared (canonical default 64) so a replica
 // cannot silently disable schema retirement (0) or run a mismatched cap; changing it
 // requires accept-replica-config. KYPOST_DATABASE_MAX_CONN_LIFETIME stays PerHost

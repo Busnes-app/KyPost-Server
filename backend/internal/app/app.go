@@ -71,6 +71,10 @@ func Run(args []string) error {
 	if len(args) > 0 && args[0] == "shared-v2" {
 		return runSharedV2(args[1:], os.Stdout)
 	}
+	// Validates its flags before connecting, then runs dbbackend.Check itself.
+	if len(args) > 0 && args[0] == "body-size-histogram" {
+		return runBodySizeHistogram(args[1:], os.Stdout)
+	}
 	// The MX init container checks the image before it has keys, stores or a network.
 	if slices.Equal(args, []string{"receiving", "config", "--check-profile"}) {
 		if os.Getenv("KYPOST_TENANCY") != config.TenancyMulti || strings.TrimSpace(os.Getenv("KYPOST_RECEIVING_REMOTE")) == "" {
@@ -97,9 +101,6 @@ func Run(args []string) error {
 	}
 	if len(args) > 0 && args[0] == "setup-status" {
 		return runSetupStatus(args[1:], os.Stdout)
-	}
-	if len(args) > 0 && args[0] == "body-size-histogram" {
-		return runBodySizeHistogram(args[1:], os.Stdout)
 	}
 	if len(args) > 0 && args[0] == "apply-setup" {
 		return runApplySetup(args[1:], os.Stdin, os.Stdout)

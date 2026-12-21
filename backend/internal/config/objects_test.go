@@ -69,6 +69,28 @@ func TestObjectThreshold(t *testing.T) {
 	if _, _, err := Tenancy(); err == nil || !strings.Contains(err.Error(), "KYPOST_BODY_OBJECT_THRESHOLD") {
 		t.Errorf("multi start with threshold 0: %v", err)
 	}
+	// Compose passes an unset variable as empty: in multi mode that is the default.
+	t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", " ")
+	if mode, _, err := Tenancy(); err != nil || mode != TenancyMulti {
+		t.Errorf("multi start with an empty threshold: %q %v", mode, err)
+	}
+	if got, err := ObjectThreshold(); err != nil || got != DefaultObjectThreshold {
+		t.Errorf("empty threshold: %d %v", got, err)
+	}
+}
+
+// Compose passes an unset variable as empty: a single-mode start does not refuse it.
+func TestSingleAcceptsAnEmptyObjectThreshold(t *testing.T) {
+	t.Setenv("KYPOST_TENANCY", "")
+	t.Setenv("KYPOST_STAFF_ORG_ID", "")
+	t.Setenv("KY_CELLS", "")
+	clearS3(t)
+	for _, v := range []string{"", " "} {
+		t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", v)
+		if mode, _, err := Tenancy(); err != nil || mode != TenancySingle {
+			t.Errorf("%q in single mode: %q %v", v, mode, err)
+		}
+	}
 }
 
 // Multi mode requires the endpoint, bucket, access key and one secret; no refusal echoes one.

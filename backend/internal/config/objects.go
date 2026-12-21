@@ -76,8 +76,8 @@ const (
 )
 
 // ObjectThreshold reads KYPOST_BODY_OBJECT_THRESHOLD, the smallest body a multi process writes
-// to object storage, in bytes. Unset means DefaultObjectThreshold; 0 and values outside 8 KiB
-// to 4 MiB are refused.
+// to object storage, in bytes. Unset or empty (Compose passes an unset variable as empty)
+// means DefaultObjectThreshold; 0 and values outside 8 KiB to 4 MiB are refused.
 func ObjectThreshold() (int, error) {
 	raw := strings.TrimSpace(os.Getenv("KYPOST_BODY_OBJECT_THRESHOLD"))
 	if raw == "" {

@@ -164,18 +164,64 @@ func TestBodySizeHistogram(t *testing.T) {
 		}
 	}
 
+	err = runBodySizeHistogram([]string{"-corpus", "real", "-mail-rate", "5", "-read-rate", "20", "-max-schemas", "1"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "over -max-schemas 1") {
+		t.Fatalf("over the bound: %v", err)
+	}
+
+	// A mailbox deleted between the listing and the read fails the run, naming counts only.
+	histogramListed = func() {
+		tx, err := dbbackend.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, "DELETE FROM kypost_catalog.stores WHERE path=?", "state/users/"+ids[0]+"/mailbox/mailbox.db"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { histogramListed = nil })
+	_, _, err = measureBodySizes(ctx, 10, defaultHistogramTimeout)
+	if err == nil || !strings.Contains(err.Error(), "1 of the 2 mailbox schemas") || !strings.Contains(err.Error(), "run it again") {
+		t.Fatalf("a schema gone before its read: %v", err)
+	}
+	for _, l := range leaks {
+		if strings.Contains(err.Error(), l) {
+			t.Errorf("the refusal names %q", l)
+		}
+	}
+}
+
+// Every malformed flag is refused before any database connection: on SQLite too, where a
+// valid command line would be refused for its backend instead.
+func TestBodySizeHistogramFlags(t *testing.T) {
+	ok := []string{"-corpus", "real", "-mail-rate", "5", "-read-rate", "20"}
+	with := func(extra ...string) []string { return append(append([]string{}, ok...), extra...) }
 	for _, args := range [][]string{
 		{"-mail-rate", "5", "-read-rate", "20"},
 		{"-corpus", "staging", "-mail-rate", "5", "-read-rate", "20"},
 		{"-corpus", "real", "-mail-rate", "0", "-read-rate", "20"},
-		{"-corpus", "real", "-mail-rate", "5", "-read-rate", "20", "-max-schemas", "0"},
+		with("-max-schemas", "0"),
+		with("-statement-timeout", "999us"),
+		with("-statement-timeout", "0s"),
+		with("-statement-timeout", "-1s"),
+		with("-mail-rate", "NaN"),
+		with("-mail-rate", "Inf"),
+		with("-mail-rate", "+Inf"),
+		with("-mail-rate", "1e400"),
+		with("-mail-rate", "100001"),
+		with("-read-rate", "NaN"),
+		with("-read-rate", "Inf"),
+		with("-read-rate", "-1"),
+		with("-read-rate", "100001"),
+		with("stray"),
 	} {
+		var out bytes.Buffer
 		if err := runBodySizeHistogram(args, &out); err == nil || err.Error() != histogramUsage {
 			t.Errorf("%q: %v", args, err)
 		}
-	}
-	err = runBodySizeHistogram([]string{"-corpus", "real", "-mail-rate", "5", "-read-rate", "20", "-max-schemas", "1"}, &out)
-	if err == nil || !strings.Contains(err.Error(), "over -max-schemas 1") {
-		t.Fatalf("over the bound: %v", err)
 	}
 }

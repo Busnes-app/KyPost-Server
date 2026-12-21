@@ -57,17 +57,24 @@ refused.
 `kypost-server body-size-histogram -corpus synthetic|real -mail-rate N
 -read-rate N` measures the stored message body sizes of a hosted PostgreSQL
 install and models each candidate `KYPOST_BODY_OBJECT_THRESHOLD`
-([CONFIGURATION.md](CONFIGURATION.md)) against them. It only reads, prints JSON
-aggregates (no org, mailbox or message identifier) and runs with the runtime
-`KYPOST_DATABASE_URL`:
+([CONFIGURATION.md](CONFIGURATION.md)) against them. The hosted build runs it.
+It prints JSON aggregates (no org, mailbox or message identifier). Run it as the
+runtime role (the runtime `KYPOST_DATABASE_URL`) from the same image version as
+the servers: it refuses bad flags before connecting, then runs the same startup
+check as every other command (which creates the `citext` extension and the
+catalog if they are missing), and measures in read-only transactions.
 
 - `-corpus` (required): `synthetic` for generated test mail, `real` for
   customers' mail. The report carries it.
-- `-mail-rate`: messages stored per second; `-read-rate`: bodies read per
-  second. Both model the request rate and how fast the disk fills.
+- `-mail-rate`: messages stored per second (above 0); `-read-rate`: bodies read
+  per second (0 or more). Both are at most 100000, and model the request rate
+  and how fast the disk fills.
 - `-max-schemas` (default 5000): refuses a catalog with more mailbox schemas
-  instead of reading part of it. `-statement-timeout` (default 30s) bounds each
-  read of 32 schemas.
+  instead of reading part of it. `-statement-timeout` (default 30s, at least
+  1ms) bounds each read of 32 schemas.
+
+A mailbox moved, deleted or being prepared between the listing and its read
+fails the run with a count; run it again.
 
 For each candidate (8, 16, 32, 64, 128 and 256 KiB) it reports the share of
 messages and bytes that would be objects, billable bytes with the 64 KiB
