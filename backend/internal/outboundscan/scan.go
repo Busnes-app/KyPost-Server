@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -289,10 +288,11 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, expectedSigProtoco
 			return ErrFiles
 		}
 	}
-	// RFC 1847 / 3156 / 5751: detached signature parts are permitted ONLY as the
+	// RFC 1847 / 3156: detached OpenPGP signature parts are permitted ONLY as the
 	// second part of a two-part multipart/signed entity matching its protocol.
+	// CMS/PKCS#7 signature parts remain classified as files under the no-files rule.
 	if expectedSigProtocol != "" {
-		if typ != expectedSigProtocol {
+		if typ != expectedSigProtocol || typ != "application/pgp-signature" {
 			return ErrFiles
 		}
 		if disposition != "" && disposition != "inline" && disposition != "attachment" {
@@ -306,19 +306,7 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, expectedSigProtoco
 			return err
 		}
 		decoded, err := decodeSignatureTransfer(h, data, maxSignatureBytes)
-		if err != nil {
-			return ErrFiles
-		}
-		switch typ {
-		case "application/pgp-signature":
-			if !validPGPSignature(decoded) {
-				return ErrFiles
-			}
-		case "application/pkcs7-signature":
-			if !validPKCS7Signature(decoded) {
-				return ErrFiles
-			}
-		default:
+		if err != nil || !validPGPSignature(decoded) {
 			return ErrFiles
 		}
 		return nil
@@ -352,7 +340,7 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, expectedSigProtoco
 	reader := multipart.NewReader(body, params["boundary"])
 	if typ == "multipart/signed" {
 		protocol := strings.ToLower(strings.TrimSpace(params["protocol"]))
-		if protocol != "application/pgp-signature" && protocol != "application/pkcs7-signature" {
+		if protocol != "application/pgp-signature" {
 			return ErrFiles
 		}
 		// Part 1: signed content (never a detached signature part).
@@ -411,7 +399,7 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, expectedSigProtoco
 }
 
 // signatureFilename allows omitted or standard detached-signature basenames
-// (e.g. signature.asc, smime.p7s) while rejecting non-signature filenames.
+// (e.g. signature.asc, signature.sig) while rejecting non-signature filenames.
 func signatureFilename(typ, name string) bool {
 	if name == "" {
 		return true
@@ -429,8 +417,6 @@ func signatureFilename(typ, name string) bool {
 	case "application/pgp-signature":
 		return (strings.HasSuffix(lower, ".asc") && len(lower) > len(".asc")) ||
 			(strings.HasSuffix(lower, ".sig") && len(lower) > len(".sig"))
-	case "application/pkcs7-signature":
-		return strings.HasSuffix(lower, ".p7s") && len(lower) > len(".p7s")
 	default:
 		return false
 	}
@@ -459,13 +445,6 @@ const (
 	maxSignaturePackets      = 8
 	maxArmorHeaderBytes      = 512
 	maxSignatureNotationSize = 512
-	maxCMSAlgParamBytes      = 256
-	maxCMSCertificatesBytes  = 12 << 10
-	maxCMSCRLsBytes          = 4 << 10
-	maxCMSSIDBytes           = 1024
-	maxCMSSignatureBytes     = 5120
-	maxCMSSignedAttrsBytes   = 2048
-	maxCMSUnsignedAttrsBytes = 4096
 )
 
 // validateRawOpenPGPSignaturePackets walks the raw RFC 4880 / 9580 packet
@@ -549,6 +528,97 @@ func validateRawOpenPGPSignaturePackets(data []byte) (int, bool) {
 	return count, count > 0
 }
 
+// decodeStrictPGPSignatureArmor validates the entire ASCII-armored PGP SIGNATURE
+// block from opening to closing delimiter, rejecting unconsumed lines or bytes
+// between the base64 body / CRC-24 checksum and the END delimiter.
+func decodeStrictPGPSignatureArmor(trimmed []byte) ([]byte, bool) {
+	normalized := strings.ReplaceAll(string(trimmed), "\r\n", "\n")
+	if strings.Contains(normalized, "\r") {
+		return nil, false
+	}
+	const (
+		beginLine = "-----BEGIN PGP SIGNATURE-----\n"
+		endLine   = "\n-----END PGP SIGNATURE-----"
+	)
+	if !strings.HasPrefix(normalized, beginLine) ||
+		!strings.HasSuffix(normalized, endLine) ||
+		strings.Count(normalized, "-----BEGIN ") != 1 ||
+		strings.Count(normalized, "-----END ") != 1 {
+		return nil, false
+	}
+	inner := normalized[len(beginLine) : len(normalized)-len(endLine)]
+	var headerSection, armorBody string
+	if strings.HasPrefix(inner, "\n") {
+		armorBody = inner[1:]
+	} else {
+		var ok bool
+		headerSection, armorBody, ok = strings.Cut(inner, "\n\n")
+		if !ok || len(headerSection) > maxArmorHeaderBytes {
+			return nil, false
+		}
+		for _, line := range strings.Split(headerSection, "\n") {
+			k, _, ok := strings.Cut(line, ":")
+			if !ok || strings.TrimSpace(k) == "" {
+				return nil, false
+			}
+		}
+	}
+	if len(armorBody) == 0 {
+		return nil, false
+	}
+	lines := strings.Split(armorBody, "\n")
+	// Optional single CRC-24 checksum line (=XXXX) allowed only as the final line.
+	if last := lines[len(lines)-1]; strings.HasPrefix(last, "=") {
+		if len(last) != 5 || !isBase64Chars(last[1:], false) {
+			return nil, false
+		}
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return nil, false
+	}
+	var b64 strings.Builder
+	for i, line := range lines {
+		if line == "" || !isBase64Chars(line, i == len(lines)-1) {
+			return nil, false
+		}
+		b64.WriteString(line)
+	}
+	directBytes, err := base64.StdEncoding.DecodeString(b64.String())
+	if err != nil || len(directBytes) == 0 || int64(len(directBytes)) > maxSignatureBytes {
+		return nil, false
+	}
+	block, err := armor.Decode(strings.NewReader(normalized))
+	if err != nil || block.Type != "PGP SIGNATURE" {
+		return nil, false
+	}
+	armorBytes, err := io.ReadAll(io.LimitReader(block.Body, maxSignatureBytes+1))
+	if err != nil || !bytes.Equal(directBytes, armorBytes) {
+		return nil, false
+	}
+	return directBytes, true
+}
+
+func isBase64Chars(s string, allowTrailingPad bool) bool {
+	padStarted := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+		if isAlpha {
+			if padStarted {
+				return false
+			}
+			continue
+		}
+		if c == '=' && allowTrailingPad {
+			padStarted = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // validPGPSignature checks that decoded contains only OpenPGP detached
 // document Signature packets (tag 2), either as one clean ASCII-armored
 // PGP SIGNATURE block or raw binary signature packets.
@@ -559,36 +629,9 @@ func validPGPSignature(decoded []byte) bool {
 	}
 	pktBytes := decoded
 	if bytes.Contains(trimmed, []byte("-----BEGIN ")) || bytes.Contains(trimmed, []byte("-----END ")) {
-		normalized := strings.ReplaceAll(string(trimmed), "\r\n", "\n")
-		if strings.Contains(normalized, "\r") {
-			return false
-		}
-		if !strings.HasPrefix(normalized, "-----BEGIN PGP SIGNATURE-----\n") ||
-			!strings.HasSuffix(normalized, "\n-----END PGP SIGNATURE-----") ||
-			strings.Count(normalized, "-----BEGIN ") != 1 ||
-			strings.Count(normalized, "-----END ") != 1 {
-			return false
-		}
-		// Bound armor header lines before the blank separator line.
-		afterBegin := normalized[len("-----BEGIN PGP SIGNATURE-----\n"):]
-		var headerSection string
-		if !strings.HasPrefix(afterBegin, "\n") {
-			var ok bool
-			headerSection, _, ok = strings.Cut(afterBegin, "\n\n")
-			if !ok {
-				return false
-			}
-		}
-		if len(headerSection) > maxArmorHeaderBytes {
-			return false
-		}
-		block, err := armor.Decode(strings.NewReader(normalized))
-		if err != nil || block.Type != "PGP SIGNATURE" {
-			return false
-		}
-		var readErr error
-		pktBytes, readErr = io.ReadAll(io.LimitReader(block.Body, maxSignatureBytes+1))
-		if readErr != nil || len(pktBytes) == 0 || int64(len(pktBytes)) > maxSignatureBytes {
+		var ok bool
+		pktBytes, ok = decodeStrictPGPSignatureArmor(trimmed)
+		if !ok {
 			return false
 		}
 	}
@@ -623,230 +666,6 @@ func validPGPSignature(decoded []byte) bool {
 		parsedCount++
 	}
 	return parsedCount == rawCount
-}
-
-var (
-	oidCMSSignedData = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
-	oidCMSData       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
-)
-
-// asn1CompoundElements unpacks every child TLV of a compound DER container,
-// failing on BER indefinite-length encodings or trailing unparsed bytes.
-func asn1CompoundElements(bytes []byte) ([]asn1.RawValue, bool) {
-	var elems []asn1.RawValue
-	for rem := bytes; len(rem) > 0; {
-		var elem asn1.RawValue
-		var err error
-		rem, err = asn1.Unmarshal(rem, &elem)
-		if err != nil {
-			return nil, false
-		}
-		elems = append(elems, elem)
-	}
-	return elems, true
-}
-
-func asn1SequenceElements(der []byte) ([]asn1.RawValue, bool) {
-	var seq asn1.RawValue
-	rest, err := asn1.Unmarshal(der, &seq)
-	if err != nil || len(rest) != 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound {
-		return nil, false
-	}
-	return asn1CompoundElements(seq.Bytes)
-}
-
-func asn1SetElements(raw asn1.RawValue) ([]asn1.RawValue, bool) {
-	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagSet || !raw.IsCompound {
-		return nil, false
-	}
-	return asn1CompoundElements(raw.Bytes)
-}
-
-func asn1ContextElements(raw asn1.RawValue, tag int) ([]asn1.RawValue, bool) {
-	if raw.Class != asn1.ClassContextSpecific || raw.Tag != tag || !raw.IsCompound {
-		return nil, false
-	}
-	return asn1CompoundElements(raw.Bytes)
-}
-
-func validASN1Int(raw asn1.RawValue, allowed ...int) bool {
-	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagInteger || raw.IsCompound {
-		return false
-	}
-	var v int
-	rest, err := asn1.Unmarshal(raw.FullBytes, &v)
-	if err != nil || len(rest) != 0 {
-		return false
-	}
-	for _, a := range allowed {
-		if v == a {
-			return true
-		}
-	}
-	return false
-}
-
-func validASN1OID(raw asn1.RawValue, want asn1.ObjectIdentifier) bool {
-	if raw.Class != asn1.ClassUniversal || raw.Tag != asn1.TagOID || raw.IsCompound {
-		return false
-	}
-	var oid asn1.ObjectIdentifier
-	rest, err := asn1.Unmarshal(raw.FullBytes, &oid)
-	if err != nil || len(rest) != 0 || len(oid) == 0 {
-		return false
-	}
-	return want == nil || oid.Equal(want)
-}
-
-func validCMSAlgorithmIdentifier(raw asn1.RawValue) bool {
-	elems, ok := asn1SequenceElements(raw.FullBytes)
-	if !ok || len(elems) < 1 || len(elems) > 2 {
-		return false
-	}
-	if !validASN1OID(elems[0], nil) {
-		return false
-	}
-	return len(elems) == 1 || len(elems[1].FullBytes) <= maxCMSAlgParamBytes
-}
-
-func validCMSAttributeSet(raw asn1.RawValue, tag int, maxBytes int) bool {
-	if len(raw.Bytes) > maxBytes {
-		return false
-	}
-	attrs, ok := asn1ContextElements(raw, tag)
-	if !ok {
-		return false
-	}
-	for _, attr := range attrs {
-		elems, ok := asn1SequenceElements(attr.FullBytes)
-		if !ok || len(elems) != 2 || !validASN1OID(elems[0], nil) {
-			return false
-		}
-		if _, ok := asn1SetElements(elems[1]); !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func validCMSSignerIdentifier(raw asn1.RawValue) bool {
-	if len(raw.Bytes) == 0 || len(raw.FullBytes) > maxCMSSIDBytes {
-		return false
-	}
-	// RFC 5652 §5.3: IssuerAndSerialNumber (SEQUENCE of 2) or [0] IMPLICIT SubjectKeyIdentifier.
-	if raw.Class == asn1.ClassContextSpecific && raw.Tag == 0 && !raw.IsCompound {
-		return true
-	}
-	elems, ok := asn1SequenceElements(raw.FullBytes)
-	return ok && len(elems) == 2 && elems[1].Class == asn1.ClassUniversal && elems[1].Tag == asn1.TagInteger && !elems[1].IsCompound
-}
-
-func validCMSSignerInfo(raw asn1.RawValue) bool {
-	elems, ok := asn1SequenceElements(raw.FullBytes)
-	if !ok || len(elems) < 5 || len(elems) > 7 {
-		return false
-	}
-	if !validASN1Int(elems[0], 1, 3) || !validCMSSignerIdentifier(elems[1]) || !validCMSAlgorithmIdentifier(elems[2]) {
-		return false
-	}
-	i := 3
-	if i < len(elems) && elems[i].Class == asn1.ClassContextSpecific && elems[i].Tag == 0 {
-		if !validCMSAttributeSet(elems[i], 0, maxCMSSignedAttrsBytes) {
-			return false
-		}
-		i++
-	}
-	if i+2 > len(elems) {
-		return false
-	}
-	if !validCMSAlgorithmIdentifier(elems[i]) {
-		return false
-	}
-	i++
-	sig := elems[i]
-	if sig.Class != asn1.ClassUniversal || sig.Tag != asn1.TagOctetString || sig.IsCompound || len(sig.Bytes) == 0 || len(sig.Bytes) > maxCMSSignatureBytes {
-		return false
-	}
-	i++
-	if i < len(elems) && elems[i].Class == asn1.ClassContextSpecific && elems[i].Tag == 1 {
-		if !validCMSAttributeSet(elems[i], 1, maxCMSUnsignedAttrsBytes) {
-			return false
-		}
-		i++
-	}
-	return i == len(elems)
-}
-
-// validPKCS7Signature validates a DER-encoded CMS/PKCS#7 SignedData structure
-// element-by-element with exact field consumption at every nesting level:
-// detached (absent) eContent, bounded DER certificates/CRLs (without requiring
-// Go's x509 parser to accept every legacy CA), valid SignerInfo entries, and no
-// extra fields or trailing bytes. BER indefinite-length encodings fail closed.
-func validPKCS7Signature(decoded []byte) bool {
-	if len(decoded) == 0 {
-		return false
-	}
-	ciElems, ok := asn1SequenceElements(decoded)
-	if !ok || len(ciElems) != 2 || !validASN1OID(ciElems[0], oidCMSSignedData) {
-		return false
-	}
-	contentElems, ok := asn1ContextElements(ciElems[1], 0)
-	if !ok || len(contentElems) != 1 {
-		return false
-	}
-	sdElems, ok := asn1SequenceElements(contentElems[0].FullBytes)
-	if !ok || len(sdElems) < 4 || len(sdElems) > 6 {
-		return false
-	}
-	if !validASN1Int(sdElems[0], 1, 3, 4, 5) {
-		return false
-	}
-	algs, ok := asn1SetElements(sdElems[1])
-	if !ok {
-		return false
-	}
-	for _, alg := range algs {
-		if !validCMSAlgorithmIdentifier(alg) {
-			return false
-		}
-	}
-	// EncapsulatedContentInfo must contain ONLY oidCMSData (detached: eContent absent).
-	eciElems, ok := asn1SequenceElements(sdElems[2].FullBytes)
-	if !ok || len(eciElems) != 1 || !validASN1OID(eciElems[0], oidCMSData) {
-		return false
-	}
-	i := 3
-	if i < len(sdElems) && sdElems[i].Class == asn1.ClassContextSpecific && sdElems[i].Tag == 0 {
-		if len(sdElems[i].Bytes) > maxCMSCertificatesBytes {
-			return false
-		}
-		if _, ok := asn1ContextElements(sdElems[i], 0); !ok {
-			return false
-		}
-		i++
-	}
-	if i < len(sdElems) && sdElems[i].Class == asn1.ClassContextSpecific && sdElems[i].Tag == 1 {
-		if len(sdElems[i].Bytes) > maxCMSCRLsBytes {
-			return false
-		}
-		if _, ok := asn1ContextElements(sdElems[i], 1); !ok {
-			return false
-		}
-		i++
-	}
-	if i != len(sdElems)-1 {
-		return false
-	}
-	signers, ok := asn1SetElements(sdElems[i])
-	if !ok || len(signers) == 0 || len(signers) > maxSignaturePackets {
-		return false
-	}
-	for _, si := range signers {
-		if !validCMSSignerInfo(si) {
-			return false
-		}
-	}
-	return true
 }
 
 // Resolve once, then dial only private addresses. No proxy, redirect or public DNS target.
