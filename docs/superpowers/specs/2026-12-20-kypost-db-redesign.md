@@ -835,6 +835,9 @@ Verified from `ky-kubernetes` (`origin/master:cell/apps/render.py`) and `KyPost-
 - Lift `ErrSharedLayout` and choose the auth snapshot, native admission and store opens by the recorded layout.
 - Confirm the replica fingerprint then requires `rls-scope.key`: `app.replicaSignerFiles` follows `dbbackend.SharedLayoutSeen()`, which the layout check sets (`TestProvisionIsIdempotentAndHardened`, `TestReplicaFingerprintTakesTheScopeKeyOncePresent`).
 - Set `scopes.mail_source` at provisioning, and delete the shared-layout section of `deadcode.allow`.
+- A resolver proof stays valid for up to 30 s, so resolver arguments must never be logged. Send them as bound parameters over the extended protocol, and check the cell's Postgres configuration: `log_statement`, `auto_explain`, error context and `pg_stat_statements` constants. If that cannot be guaranteed, bind the proof to the backend PID or the transaction, or add a nonce.
+- Every caller of `admitOpenMailboxShared` passes a hint whose (issuer, subject) came from a verified OIDC callback or session, never from client input, with a test. It has no runtime caller before the cutover.
+- The proof expiry is checked against `transaction_timestamp()`, so a bootstrap transaction must stay short: assert its time budget, or check against `clock_timestamp()` instead.
 
 ### 7.2 Concrete Benchmark & Test Plan (Validating All Modeled Targets)
 
