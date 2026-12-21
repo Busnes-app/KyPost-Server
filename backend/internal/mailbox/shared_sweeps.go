@@ -54,7 +54,7 @@ func OrgUsageShared(ctx context.Context, orgs []string) (map[string]Usage, error
 }
 
 // PendingOutboxShared lists up to limit mailboxes with outbox work at now
-// (sys_pending_outbox_mailboxes), ordered by org and mailbox.
+// (sys_pending_outbox_mailboxes): Due ones first, then by org and mailbox.
 func PendingOutboxShared(ctx context.Context, now time.Time, limit int) ([]PendingOutbox, error) {
 	var out []PendingOutbox
 	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {

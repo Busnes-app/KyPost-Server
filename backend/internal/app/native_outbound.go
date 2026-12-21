@@ -217,11 +217,13 @@ func drainOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, mail
 
 // outboxPassShared is one pass of the native outbox loop on the shared_v2
 // layout (KyPost database redesign PR 3c, spec §3.1 row 9): discovery is one
-// sys_pending_outbox_mailboxes call naming only the mailboxes with a due
-// delivery, instead of every mailbox's catalog stamp and outbox probe, and
-// each is passed to drain (the legacy loop's drainOutbox), four at a time. A
-// mailbox whose only work is in flight is left to its submitter. No runtime
-// path calls it until the cutover.
+// sys_pending_outbox_mailboxes call naming only the mailboxes with due work
+// (a due delivery, or an accepted one still owing its Sent copy or
+// feedback: what drainOutbox's Pending returns), instead of every mailbox's
+// catalog stamp and outbox probe, and each is passed to drain (the legacy
+// loop's drainOutbox), four at a time. A mailbox whose only work is in
+// flight is left to its submitter. No runtime path calls it until the
+// cutover.
 //
 // ponytail: one call of at most outboxSharedLimit mailboxes per pass; more
 // due mailboxes than that wait for the next 30 s tick. Upgrade path: page on

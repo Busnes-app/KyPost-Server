@@ -54,28 +54,39 @@ AS $fn$
     GROUP BY m.org_id
 $fn$;
 
--- #2
+-- #2: a mailbox has due work when the legacy pendingOutbound query would
+-- return a job: a queued or retryable delivery whose attempt is due, or an
+-- accepted delivery whose job still holds a Sent reservation or has
+-- feedback pending. Each source is pending-only (a partial index or rows
+-- deleted when done), so the scan follows outstanding work, not history.
+-- Mailboxes with due work sort first, so the limit never drops one for a
+-- mailbox that is only in flight.
 CREATE OR REPLACE FUNCTION kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_limit INTEGER)
 RETURNS TABLE (org_id TEXT, mailbox_id TEXT, has_due BOOLEAN, has_active BOOLEAN)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
-    WITH d AS (
+    SELECT w.org_id, w.mailbox_id, pg_catalog.bool_or(w.due), pg_catalog.bool_or(w.active)
+    FROM (
         SELECT od.org_id, od.mailbox_id,
-               pg_catalog.bool_or(od.state IN ('queued', 'retryable') AND od.next_attempt <= p_now) AS due,
-               pg_catalog.bool_or(od.state = 'submitting') AS active
+               od.state IN ('queued', 'retryable') AND od.next_attempt <= p_now, od.state = 'submitting'
         FROM kypost_mail.outbox_deliveries AS od
         WHERE od.state IN ('queued', 'retryable', 'submitting')
-        GROUP BY od.org_id, od.mailbox_id
-    ), r AS (
-        SELECT DISTINCT o.org_id, o.mailbox_id
+        UNION ALL
+        SELECT o.org_id, o.mailbox_id,
+               EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS od
+                       WHERE od.org_id = o.org_id AND od.mailbox_id = o.mailbox_id AND od.job = o.id
+                         AND od.state = 'accepted'), TRUE
         FROM kypost_mail.outbox AS o
         WHERE o.sent_reserved = 1
-    )
-    SELECT COALESCE(d.org_id, r.org_id), COALESCE(d.mailbox_id, r.mailbox_id),
-           COALESCE(d.due, FALSE), COALESCE(d.active, FALSE) OR r.org_id IS NOT NULL
-    FROM d FULL JOIN r ON r.org_id = d.org_id AND r.mailbox_id = d.mailbox_id
-    ORDER BY 1, 2
+        UNION ALL
+        SELECT f.org_id, f.mailbox_id, od.state = 'accepted', TRUE
+        FROM kypost_mail.outbox_feedback AS f
+        JOIN kypost_mail.outbox_deliveries AS od
+          ON od.org_id = f.org_id AND od.mailbox_id = f.mailbox_id AND od.job = f.job AND od.sequence = f.sequence
+    ) AS w (org_id, mailbox_id, due, active)
+    GROUP BY w.org_id, w.mailbox_id
+    ORDER BY pg_catalog.bool_or(w.due) DESC, 1, 2
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
