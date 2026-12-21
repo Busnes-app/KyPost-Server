@@ -2,16 +2,20 @@ package mailbox
 
 import (
 	"context"
-
-	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
 // Hooks for the external shared_v2 tests (shared_test.go), which import the
 // fixed stores and so cannot live in this package.
 
-func (s *Store) RawManyForTest(ctx context.Context, folder string, ids []int64) (map[int64][]byte, error) {
-	return s.rawMany(ctx, folder, ids, mailmsg.MaxInboundMessageBytes)
+// WatchSearchFetchesForTest records every search body fetch until the
+// returned func is called.
+func WatchSearchFetchesForTest() (fetches *[][]int64, stop func()) {
+	fetches = new([][]int64)
+	searchFetched = func(ids []int64) { *fetches = append(*fetches, append([]int64(nil), ids...)) }
+	return fetches, func() { searchFetched = nil }
 }
+
+const SearchBatchBytes = searchBatchBytes
 
 func (s *Store) LabelsForTest(ctx context.Context) ([]string, error) { return s.labels(ctx) }
 

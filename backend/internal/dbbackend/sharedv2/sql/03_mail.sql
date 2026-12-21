@@ -27,7 +27,17 @@ CREATE TABLE IF NOT EXISTS kypost_mail.mailboxes (
     UNIQUE (mailbox_id)
 ) WITH (fillfactor = 50);
 -- No INCLUDE of the counters: an included column is an indexed column, and
--- would make every usage-counter update non-HOT.
+-- would make every usage-counter update non-HOT. The PR 1 build included
+-- them, so a database it provisioned rebuilds the index once.
+DO $idx$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_index AS i
+               WHERE i.indexrelid = pg_catalog.to_regclass('kypost_mail.mailboxes_org_active')
+                 AND i.indnatts <> i.indnkeyatts) THEN
+        DROP INDEX kypost_mail.mailboxes_org_active;
+    END IF;
+END
+$idx$;
 CREATE INDEX IF NOT EXISTS mailboxes_org_active
     ON kypost_mail.mailboxes (org_id) WHERE status = 'active';
 

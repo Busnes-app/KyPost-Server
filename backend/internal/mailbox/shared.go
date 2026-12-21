@@ -464,14 +464,14 @@ func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) (
 	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
 }
 
-// rawManyShared reads the live, non-PGP messages among ids in folder in one
-// query (spec §3.1 #5: PGP bodies are never fetched for search), then their
-// objects with at most four reads in flight.
+// rawManyShared reads the live messages among ids in folder in one query,
+// then their objects with at most four reads in flight. Search never asks
+// it for OpenPGP mail in a body search (spec §3.1 #5).
 func (s *Store) rawManyShared(ctx context.Context, folder string, ids []int64, limit int64) (map[int64][]byte, error) {
 	var bodies []storedBody
 	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, sharedBodySelect+`
- WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.id = ANY ($4) AND m.body_state > 0 AND NOT m.is_pgp
+ WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.id = ANY ($4) AND m.body_state > 0
    AND m.size_bytes <= CASE WHEN m.copy_id = '' THEN $5::bigint ELSE $6::bigint END`,
 			s.org(), s.mbx(), folder, ids, limit, StampedCopyLimit(limit))
 		if err != nil {

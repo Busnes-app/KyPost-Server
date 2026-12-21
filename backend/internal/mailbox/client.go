@@ -453,16 +453,18 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 		if len(messages) == 0 {
 			break
 		}
-		// Header matches first; the bodies still needed for this page come in
-		// one batch (skipping OpenPGP mail, whose body never matches), within
-		// the remaining byte budget.
+		// Header matches first; then the bodies still needed for this page,
+		// within the remaining byte budget (searchBodies bounds how many are
+		// held at once). A body search skips OpenPGP mail, whose text never
+		// matches; "all" still reads its plaintext headers.
 		found := make([]bool, len(messages))
 		var need []int64
+		sizes := map[int64]int64{}
 		budget, short := used, int64(-1)
 		for i, m := range messages {
 			o := nativeOverview(m)
 			found[i] = (field == "sender" || field == "all") && strings.Contains(strings.ToLower(o.Sender), query) || (field == "subject" || field == "all") && strings.Contains(strings.ToLower(o.Subject), query)
-			if found[i] || field != "body" && field != "all" || m.PGP || short >= 0 {
+			if found[i] || field != "body" && field != "all" || m.PGP && field == "body" || short >= 0 {
 				continue
 			}
 			if budget += m.Size; budget > batchBytes {
@@ -470,11 +472,9 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 				continue
 			}
 			need = append(need, m.ID)
+			sizes[m.ID] = m.Size
 		}
-		bodies, err := c.store.rawMany(ctx, folder, need, mailmsg.MaxInboundMessageBytes)
-		if err != nil {
-			return nil, err
-		}
+		body := c.store.searchBodies(ctx, folder, need, sizes)
 		for i, m := range messages {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -484,7 +484,10 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 			if m.ID == short {
 				return nil, errors.New("mailbox search byte budget exceeded; narrow the search")
 			}
-			raw, fetched := bodies[m.ID]
+			raw, fetched, err := body(m.ID)
+			if err != nil {
+				return nil, err
+			}
 			if !found[i] && fetched {
 				used += int64(len(raw))
 				if used > batchBytes {
@@ -537,9 +540,48 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 	return !p.Content.PGPEncrypted && strings.Contains(strings.ToLower(p.Text+"\n"+p.HTML), query), nil
 }
 
+// searchBatchBytes bounds one shared_v2 search fetch (a larger message
+// comes alone).
+const searchBatchBytes = 8 << 20
+
+// searchFetched, when set by a test, sees every search body fetch.
+var searchFetched func(ids []int64)
+
+// searchBodies returns a reader of ids' bodies, asked for in ids' order;
+// any other ID reads as absent. The legacy layout reads one message per
+// call, as it always has; shared_v2 reads the next messages up to
+// searchBatchBytes in one query. A page never holds more than that.
+func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64) func(id int64) ([]byte, bool, error) {
+	var batch map[int64][]byte
+	return func(id int64) ([]byte, bool, error) {
+		if raw, ok := batch[id]; ok {
+			delete(batch, id)
+			return raw, true, nil
+		}
+		if len(ids) == 0 || ids[0] != id {
+			return nil, false, nil
+		}
+		n, total := 1, sizes[id]
+		for s.shared != nil && n < len(ids) && total+sizes[ids[n]] <= searchBatchBytes {
+			total += sizes[ids[n]]
+			n++
+		}
+		if searchFetched != nil {
+			searchFetched(ids[:n])
+		}
+		var err error
+		if batch, err = s.rawMany(ctx, folder, ids[:n], mailmsg.MaxInboundMessageBytes); err != nil {
+			return nil, false, err
+		}
+		ids = ids[n:]
+		raw, ok := batch[id]
+		delete(batch, id)
+		return raw, ok, nil
+	}
+}
+
 // rawMany reads the live messages among ids in folder, each within limit,
-// omitting missing ones; the shared_v2 layout also omits OpenPGP mail and
-// reads them all in one query.
+// omitting missing ones; the shared_v2 layout reads them in one query.
 func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64) (map[int64][]byte, error) {
 	if len(ids) == 0 {
 		return nil, nil

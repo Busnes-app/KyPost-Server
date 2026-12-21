@@ -115,6 +115,25 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	}
 }
 
+// A database the PR 1 build provisioned, whose mailboxes_org_active included
+// the usage counters, converges to the key-only index on re-provisioning.
+func TestProvisionConvergesMailboxesOrgActive(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `DROP INDEX kypost_mail.mailboxes_org_active;
+CREATE INDEX mailboxes_org_active ON kypost_mail.mailboxes (org_id) INCLUDE (records, payload_bytes) WHERE status = 'active'`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	var def string
+	if err := e.super.QueryRow(ctx, `SELECT pg_get_indexdef('kypost_mail.mailboxes_org_active'::regclass)`).Scan(&def); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(def, "INCLUDE") || !strings.Contains(def, "(org_id) WHERE (status = 'active'::text)") {
+		t.Fatalf("mailboxes_org_active did not converge: %s", def)
+	}
+}
+
 func TestScopeKeyRotationRetiresTheOldKey(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()

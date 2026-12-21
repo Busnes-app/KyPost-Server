@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -456,17 +457,22 @@ const pgpMessage = "From: a@example.org\r\nTo: b@example.org\r\nSubject: secret\
 	"--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA needle\r\n-----END PGP MESSAGE-----\r\n--b--\r\n"
 
 // Spec §3.1 #5: OpenPGP mail is marked at append and never fetched for a
-// body search; the other bodies of a page come back in one batch.
+// body search; "all" still matches its plaintext headers. The other bodies
+// of a page come back in batches of at most SearchBatchBytes.
 func TestSharedSearchSkipsPGPBodies(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	ctx := context.Background()
 	s := sharedStore(t, "mbxA")
-	plain := importMsg(t, s, "d1", "one", "needle here")
-	pgp, err := s.Import(ctx, receipt("d2"), strings.NewReader(pgpMessage))
+	c, err := mailbox.NewClient(s, "b@example.org")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := importMsg(t, s, "d3", "three", "nothing")
+	plain := importMsg(t, s, "d1", "one", "needle here")
+	pgp, err := s.Import(ctx, receipt("d2"), strings.NewReader(strings.Replace(pgpMessage, "\r\nSubject:", "\r\nCc: carol@example.org\r\nSubject:", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	importMsg(t, s, "d3", "three", "nothing")
 	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = 'mbxA' AND is_pgp`); n != 1 {
 		t.Fatalf("%d messages marked PGP, want 1", n)
 	}
@@ -474,12 +480,59 @@ func TestSharedSearchSkipsPGPBodies(t *testing.T) {
 	if err != nil || len(list) != 3 || !list[1].PGP || list[0].PGP {
 		t.Fatalf("List PGP flags = %+v, %v", list, err)
 	}
-	bodies, err := s.RawManyForTest(ctx, "INBOX", []int64{plain, pgp, other, 999})
+	fetches, stop := mailbox.WatchSearchFetchesForTest()
+	defer stop()
+	hits, err := c.SearchMessages(ctx, "INBOX", "body", "needle", 10, 0)
+	if err != nil || len(hits) != 1 || hits[0].UID != int(plain) {
+		t.Fatalf("body search = %+v, %v", hits, err)
+	}
+	if len(*fetches) != 1 || len((*fetches)[0]) != 2 || slices.Contains((*fetches)[0], pgp) {
+		t.Fatalf("body search fetched %v: want the two plain bodies in one batch", *fetches)
+	}
+	*fetches = nil
+	hits, err = c.SearchMessages(ctx, "INBOX", "all", "carol@example.org", 10, 0)
+	if err != nil || len(hits) != 1 || hits[0].UID != int(pgp) {
+		t.Fatalf("all search on an OpenPGP header = %+v, %v", hits, err)
+	}
+	if len(*fetches) != 1 || !slices.Contains((*fetches)[0], pgp) {
+		t.Fatalf("all search fetched %v", *fetches)
+	}
+}
+
+// A search page holds at most SearchBatchBytes of bodies at once (or one
+// larger message), however large the page.
+func TestSharedSearchFetchIsBounded(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx := context.Background()
+	s := sharedStore(t, "mbxA")
+	c, err := mailbox.NewClient(s, "b@example.org")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bodies) != 2 || bodies[pgp] != nil || !bytes.Contains(bodies[plain], []byte("needle")) || bodies[other] == nil {
-		t.Fatalf("batch fetch returned %d bodies (PGP included: %v)", len(bodies), bodies[pgp] != nil)
+	body := strings.Repeat(strings.Repeat("x", 76)+"\r\n", 3<<20/78)
+	sizes := map[int64]int64{}
+	for i := range 5 {
+		id := importMsg(t, s, fmt.Sprintf("d%d", i), "big", body)
+		sizes[id] = int64(len(msg("big", body)))
+	}
+	fetches, stop := mailbox.WatchSearchFetchesForTest()
+	defer stop()
+	if _, err := c.SearchMessages(ctx, "INBOX", "body", "absent", 10, 0); err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, ids := range *fetches {
+		var held int64
+		for _, id := range ids {
+			held += sizes[id]
+		}
+		if len(ids) > 1 && held > mailbox.SearchBatchBytes {
+			t.Errorf("one fetch held %d bytes (%d messages)", held, len(ids))
+		}
+		total += len(ids)
+	}
+	if total != 5 || len(*fetches) < 3 {
+		t.Fatalf("fetches = %v, want all 5 bodies in batches of at most two", *fetches)
 	}
 }
 

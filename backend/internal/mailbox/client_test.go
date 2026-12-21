@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -353,6 +354,31 @@ func TestNativeClientMalformedMIMEIsPerMessage(t *testing.T) {
 	must(t, err)
 	if len(hits) != 1 || hits[0].UID != good {
 		t.Fatal("all search omitted recipients")
+	}
+}
+
+// The legacy layout reads one search body at a time, never a page at once.
+func TestNativeClientSearchFetchesOneBodyAtATime(t *testing.T) {
+	ctx := context.Background()
+	s, c := newTestClient(t)
+	for i := range 4 {
+		importClient(t, s, fmt.Sprintf("m%d", i), testRaw)
+	}
+	fetches, stop := WatchSearchFetchesForTest()
+	defer stop()
+	for _, field := range []string{"body", "all"} {
+		*fetches = nil
+		if _, err := c.SearchMessages(ctx, "", field, "absent-term", 10, 0); err != nil {
+			t.Fatal(err)
+		}
+		if len(*fetches) != 4 {
+			t.Fatalf("%s search made %d fetches, want 4", field, len(*fetches))
+		}
+		for _, ids := range *fetches {
+			if len(ids) != 1 {
+				t.Fatalf("%s search fetched %d bodies at once", field, len(ids))
+			}
+		}
 	}
 }
 
