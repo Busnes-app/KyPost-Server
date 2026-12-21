@@ -48,7 +48,7 @@ const (
 
 func (s *Server) withSESRateLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if ok, wait := s.sesLimiter.allow(lockoutKeyForIP(clientIP(r))); !ok {
+		if ok, wait := s.sesLimiter.allow(s.limiterAddr(r)); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
 			http.Error(w, "too many notifications; retry", http.StatusServiceUnavailable)
 			return

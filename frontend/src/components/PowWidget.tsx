@@ -10,6 +10,10 @@ import { ShieldCheckIcon } from "../pages/read/icons";
 // very first paint instead of after a remote script arrives.
 type PowWidgetProps = {
   onToken: (token: string) => void;
+  // account is the username as typed when this mount began ("" before one is). The
+  // server prices a name under shared failure pressure at its ceiling (#477), and a
+  // request that names no account at all pays the ceiling whenever any name does.
+  account?: string;
 };
 
 type Phase = "working" | "done" | "failed";
@@ -29,7 +33,7 @@ function canRunSecurityCheck(): boolean {
   return window.isSecureContext && Boolean(globalThis.crypto?.subtle);
 }
 
-export function PowWidget({ onToken }: PowWidgetProps) {
+export function PowWidget({ onToken, account = "" }: PowWidgetProps) {
   const [phase, setPhase] = useState<Phase>("working");
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
@@ -51,7 +55,7 @@ export function PowWidget({ onToken }: PowWidgetProps) {
 
     (async () => {
       try {
-        const challenge = await getJSON<PowChallenge>("/api/auth/pow-challenge");
+        const challenge = await getJSON<PowChallenge>(`/api/auth/pow-challenge?account=${encodeURIComponent(account)}`);
         if (cancelled) return;
         const token = await solvePowChallenge(challenge, (fraction) => {
           if (!cancelled) setProgress(fraction);

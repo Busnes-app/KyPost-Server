@@ -15,6 +15,8 @@ type CaptchaWidgetProps = {
   provider: CaptchaProvider;
   siteKey: string;
   onToken: (token: string) => void;
+  // account goes to the proof-of-work challenge; see PowWidget.
+  account?: string;
 };
 
 // Third-party script sources, each pinned and — where the CDN serves immutable
@@ -73,7 +75,7 @@ declare global {
   }
 }
 
-export function CaptchaWidget({ provider, siteKey, onToken }: CaptchaWidgetProps) {
+export function CaptchaWidget({ provider, siteKey, onToken, account }: CaptchaWidgetProps) {
   // Every hook here runs unconditionally, including on the "pow" path that
   // needs none of them, and the pow branch returns below them rather than
   // above. Returning early instead is safe only while provider is invariant
@@ -98,7 +100,7 @@ export function CaptchaWidget({ provider, siteKey, onToken }: CaptchaWidgetProps
   }, [provider, callbackName]);
 
   if (provider === "pow") {
-    return <PowWidget onToken={onToken} />;
+    return <PowWidget onToken={onToken} account={account} />;
   }
 
   // data-theme: both providers render a light box by default, which sat on the

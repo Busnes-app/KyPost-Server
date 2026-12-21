@@ -3,10 +3,13 @@ package api
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/captcha"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 const (
@@ -77,7 +80,7 @@ func (e *powEscalationEntry) total() int {
 // is issued before the user has typed a username.
 //
 // ponytail: the outer key is still the client IP, as a /64 for IPv6 (see
-// lockoutKeyForIP). Ceiling: an attacker rotating across DIFFERENT prefixes gets
+// limiterAddr). Ceiling: an attacker rotating across DIFFERENT prefixes gets
 // base difficulty at each, and everyone behind one shared address shares one
 // budget. Rotation inside a single IPv6 prefix no longer buys anything, which is
 // the case that was free. Upgrade path: none planned — narrowing
@@ -98,7 +101,7 @@ type powEscalation struct {
 // difficulty is one range sum.
 func powSharedPrefix(ip string) string {
 	sum := sha256.Sum256([]byte(ip))
-	return "meter:pow-escalation:" + hex.EncodeToString(sum[:]) + ":"
+	return "meter:pow-escalation:" + sharedKeyTag + hex.EncodeToString(sum[:]) + ":"
 }
 
 func powSharedKey(ip, account string) string {
@@ -249,4 +252,67 @@ func (p *powEscalation) sweepExpiredLocked(now time.Time) {
 			delete(p.entries, ip)
 		}
 	}
+}
+
+// accountFrictionFailures failed sign-ins on one username inside powEscalationDecay, from
+// any address on any replica, put that name behind a proof at powMaxNumberCeiling (#477).
+// Address windows count per replica (each hashes addresses under its own key), so this
+// shared count is the fleet-wide bound per name. It is friction, never a lock (owner,
+// 19 Dec): the right password with the longer proof still signs in. Keyed on the folded
+// name whether or not an account has it, so it tells no account apart.
+const accountFrictionFailures = 10
+
+// accountFrictionOn reports whether the configured check is the self-hosted proof of work,
+// the only one whose price this server sets. ponytail: with a third-party CAPTCHA every
+// try is already a human challenge, and with none the per-replica windows and the
+// instance KDF budget are the bound; a priced challenge for those needs its own design.
+func (s *Server) accountFrictionOn() bool {
+	return s.powVerifier != nil && s.captchaVerifier == captcha.Verifier(s.powVerifier)
+}
+
+// needsAccountFriction reports whether account (folded as verifyLogin folds it) is under
+// friction. A store that cannot answer counts as under it: the cost is a longer proof.
+func (s *Server) needsAccountFriction(account string) bool {
+	if !s.accountFrictionOn() || account == "" {
+		return false
+	}
+	wait, unavailable := s.accountFriction.lockedForStrict(account)
+	return wait > 0 || unavailable
+}
+
+// recordAccountFriction counts one failed sign-in on account and, once the name is under
+// friction, (re)starts accountFrictionAny for clients that do not name an account.
+func (s *Server) recordAccountFriction(account string) {
+	if !s.accountFrictionOn() || account == "" {
+		return
+	}
+	s.accountFriction.tryAttempt(account)
+	if s.accountFriction.lockedFor(account) > 0 {
+		s.accountFrictionAny.recordSuccess(accountFrictionAnyKey)
+		s.accountFrictionAny.tryAttempt(accountFrictionAnyKey)
+	}
+}
+
+const accountFrictionAnyKey = "any"
+
+// challengeFrictionPrice is the least maxnumber a challenge for this request carries. A
+// request naming an account (`account=`, empty before a name is typed) pays the ceiling
+// only for a name under friction. ponytail: one that names none at all (the Android
+// pairing client today) pays it whenever any name is under friction, so it is slowed and
+// never refused; the ceiling is install-wide for such clients until they name the account.
+func (s *Server) challengeFrictionPrice(r *http.Request) int {
+	if !s.accountFrictionOn() {
+		return 0
+	}
+	q := r.URL.Query()
+	if q.Has("account") {
+		if s.needsAccountFriction(clampLockoutKeyComponent(users.NormalizeUsername(q.Get("account")))) {
+			return powMaxNumberCeiling
+		}
+		return 0
+	}
+	if s.accountFrictionAny.lockedFor(accountFrictionAnyKey) > 0 {
+		return powMaxNumberCeiling
+	}
+	return 0
 }

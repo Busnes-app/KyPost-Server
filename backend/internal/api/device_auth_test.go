@@ -977,6 +977,7 @@ func TestDeviceAuthSameSourceAttackerVictimIsolation(t *testing.T) {
 				a.UseSharedState(a.globalStore)
 				b.UseSharedState(a.globalStore)
 			}
+			shareLimiterKey(a, b)
 			userID := a.mustBootstrapUserID(t)
 			victimID, victimSecret := pairNativeDevice(t, a, userID, "victim-phone")
 			b.userMu.Lock()
@@ -1042,6 +1043,7 @@ func TestDeviceAuthRemoteAttackerAndTwoReplicaWrongBurst(t *testing.T) {
 		a.UseSharedState(a.globalStore)
 		b.UseSharedState(a.globalStore)
 	}
+	shareLimiterKey(a, b)
 	userID := a.mustBootstrapUserID(t)
 	victimID, victimSecret := pairNativeDevice(t, a, userID, "victim-remote")
 	b.userMu.Lock()
@@ -1268,6 +1270,7 @@ func TestDeviceAuthKnownDeviceSameSourceBoundedCooldownRecovery(t *testing.T) {
 			a.UseSharedState(a.globalStore)
 			b.UseSharedState(a.globalStore)
 		}
+		shareLimiterKey(a, b)
 		userID := a.mustBootstrapUserID(t)
 		deviceID, deviceSecret := pairNativeDevice(t, a, userID, "victim-bounded-shared")
 		b.userMu.Lock()

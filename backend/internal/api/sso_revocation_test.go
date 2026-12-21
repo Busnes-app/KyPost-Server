@@ -269,7 +269,7 @@ func TestSSOLoginIsRateLimitedPerIP(t *testing.T) {
 			t.Fatalf("start %d of an office behind one address: status = %d, want 302: %s", i+1, rec.Code, strings.TrimSpace(rec.Body.String()))
 		}
 	}
-	if ok, _ := srv.loginParamsLimiter.allow(lockoutKeyForIP(flooder)); !ok {
+	if ok, _ := srv.loginParamsLimiter.allow(srv.ipHasher.HashBucket(flooder)); !ok {
 		t.Fatal("SSO starts spent the password login-params budget")
 	}
 

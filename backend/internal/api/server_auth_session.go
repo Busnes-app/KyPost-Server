@@ -289,7 +289,7 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 			officeRefund(s.officeLogin, officeGen)
 		}
 	}
-	ipLockoutKey := lockoutKeyForIP(clientIP(r))
+	ipLockoutKey := s.limiterAddr(r)
 	ipLocked := func(retryAfter time.Duration) {
 		retrySeconds := int(retryAfter.Seconds()) + 1
 		w.Header().Set("Retry-After", strconv.Itoa(retrySeconds))
@@ -339,6 +339,24 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 		}
 	}
 
+	// The account this attempt targeted, folded the same way GetByUsername
+	// resolves it and the lockout key below is built — so escalation, lockout
+	// and lookup all agree on what "the same account" means.
+	powAccount := clampLockoutKeyComponent(users.NormalizeUsername(username))
+
+	// Account friction (#477), before any strike: a name with accountFrictionFailures
+	// recent failures from anywhere needs a proof at the ceiling. A cheaper one is
+	// refused like a failed check and costs nothing else; the widget remounts naming the
+	// account and fetches the longer proof. Never a lock: that proof always passes here.
+	if s.needsAccountFriction(powAccount) && s.powVerifier.SolvedMaxNumber(captchaToken) < powMaxNumberCeiling {
+		refundOffice()
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error":      "this account needs a longer security check; it runs now, then sign in again",
+			"powAccount": true,
+		})
+		return users.User{}, false
+	}
+
 	var ipStrike lockoutReservation // zero when exempt: cancelAttempt ignores it
 	// releaseIPStrike refunds this attempt's address strike, or the office's
 	// reserved failure, for an attempt that was not a failure.
@@ -367,7 +385,7 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// Clamped: NormalizeUsername folds case and trims but does not truncate, and
 	// the body allows 64 KiB, so without this the caller sizes the lockout
 	// table's memory as well as populating it.
-	lockoutKey := clampLockoutKeyComponent(users.NormalizeUsername(username)) + "\x00" + lockoutKeyForIP(clientIP(r))
+	lockoutKey := clampLockoutKeyComponent(users.NormalizeUsername(username)) + "\x00" + s.limiterAddr(r)
 	allowed, retryAfter, strike := accountLockout.tryAttempt(lockoutKey)
 	if !allowed {
 		retrySeconds := int(retryAfter.Seconds()) + 1
@@ -378,11 +396,6 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 		})
 		return users.User{}, false
 	}
-
-	// The account this attempt targeted, folded the same way GetByUsername
-	// resolves it and the lockout key above is built — so escalation, lockout
-	// and lookup all agree on what "the same account" means.
-	powAccount := clampLockoutKeyComponent(users.NormalizeUsername(username))
 
 	// Failures are padded from here (settleCredentialTiming); before the lookup,
 	// whose own cost differs between a hit and a miss.
@@ -416,7 +429,8 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 		// Make the next challenge from this address more expensive. Recorded
 		// for the unknown-username case too: spraying a list of guessed
 		// usernames is exactly the pattern this is here to price.
-		s.powDifficulty.recordFailure(lockoutKeyForIP(clientIP(r)), powAccount, time.Now())
+		s.powDifficulty.recordFailure(s.limiterAddr(r), powAccount, time.Now())
+		s.recordAccountFriction(powAccount)
 		// No recordFailure on the lockout: tryAttempt already spent the strike.
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 		return users.User{}, false
@@ -439,7 +453,8 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	}
 	if !verified {
 		s.settleCredentialTiming(r.Context(), credentialStart)
-		s.powDifficulty.recordFailure(lockoutKeyForIP(clientIP(r)), powAccount, time.Now())
+		s.powDifficulty.recordFailure(s.limiterAddr(r), powAccount, time.Now())
+		s.recordAccountFriction(powAccount)
 		http.Error(w, "invalid credentials", http.StatusUnauthorized)
 		return users.User{}, false
 	}
@@ -459,7 +474,7 @@ func (s *Server) verifyLogin(w http.ResponseWriter, r *http.Request, accountLock
 	// account's credential — and nothing about any other account they have
 	// been guessing at from the same address. Forgive only this one; see
 	// powEscalation.clearAccount.
-	s.powDifficulty.clearAccount(lockoutKeyForIP(clientIP(r)), powAccount)
+	s.powDifficulty.clearAccount(s.limiterAddr(r), powAccount)
 	return u, true
 }
 
@@ -1116,12 +1131,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	// The existing test's own comment named the risk: "Inverted, this branch
 	// turns the endpoint into a password reset for anyone holding a cookie."
 	//
-	// Keyed on user AND client IP, like the login lockout and for the same reason:
-	// on the user alone, an attacker holding a stolen cookie burns the whole budget
-	// from their own machine and locks the real owner out of changing their
-	// password — during the incident where changing it is the remedy. Keyed on the
-	// pair, a thief locks out only themselves.
-	lockKey := ac.UserID + "\x00" + lockoutKeyForIP(clientIP(r))
+	// Keyed on user AND the signed-in credential (signedInCheckKey): on the user alone,
+	// an attacker holding a stolen cookie burns the whole budget from their own machine
+	// and locks the real owner out of changing their password — during the incident
+	// where changing it is the remedy. Keyed on the pair, a thief locks out only
+	// themselves, on every replica and from every address (#477).
+	lockKey := s.signedInCheckKey(ac.UserID, r)
 	allowed, retryAfter, strike := s.passwordChangeLockout.tryAttempt(lockKey)
 	if !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))

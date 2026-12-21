@@ -322,6 +322,11 @@ type Server struct {
 	// loginIPLockout is a second, coarser lockout keyed on the client IP ALONE,
 	// so a caller cycling through usernames from one address runs out of budget.
 	loginIPLockout *failureLockout
+	// accountFriction counts failed sign-ins per username from any address; past
+	// accountFrictionFailures the name needs a proof at the PoW ceiling (#477).
+	// accountFrictionAny is held while any name is under it. See needsAccountFriction.
+	accountFriction    *failureLockout
+	accountFrictionAny *failureLockout
 	// exemptNetworks is the office-network allowlist (RATE_LIMIT_EXEMPT_CIDRS
 	// plus the admin setting) whose requests may skip per-IP limits, each by
 	// drawing on that limit's shared office budget below. See officeDraw.
@@ -641,6 +646,8 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		powDifficulty:            newPowEscalation(),
 		loginRateLimiter:         newKeyedLimiter(loginKDFBurstSeconds, loginKDFDutyCycle),
 		loginIPLockout:           newFailureLockout(loginIPMaxFailures, loginIPLockoutFor),
+		accountFriction:          newFailureLockout(accountFrictionFailures, powEscalationDecay),
+		accountFrictionAny:       newFailureLockout(1, powEscalationDecay),
 		officePoW:                newOfficeRequestBudget(),
 		officeLoginParams:        newOfficeRequestBudget(),
 		officeLogin:              newOfficeLoginBudget(),

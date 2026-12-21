@@ -634,6 +634,9 @@ function PasswordLogin({ auth, onAuthChanged, mode = "login", initialUsername = 
             provider={captchaConfig.provider}
             siteKey={captchaConfig.siteKey}
             onToken={setCaptchaToken}
+            // Read when the widget remounts after an attempt, so a name the server
+            // asks a longer check for gets one on the next try.
+            account={username}
           />
         </div>
       ) : (
