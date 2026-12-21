@@ -103,6 +103,11 @@ CREATE INDEX IF NOT EXISTS messages_folder_digest
     ON kypost_mail.messages (org_id, mailbox_id, folder, digest) WHERE body_state > 0;
 CREATE INDEX IF NOT EXISTS messages_thread_backfill
     ON kypost_mail.messages (org_id, mailbox_id, id) WHERE body_state > 0 AND thread_key_ver = 0;
+-- When the message was expunged (body_state 0): sys_retire_mailbox_rows
+-- removes the row once BodyRetention has passed.
+ALTER TABLE kypost_mail.messages ADD COLUMN IF NOT EXISTS expunged_at BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS messages_expunged
+    ON kypost_mail.messages (org_id, mailbox_id, expunged_at) WHERE body_state = 0;
 
 -- 6. Cold inline bodies, 16-way HASH(mailbox_id), LZ4 TOAST.
 CREATE TABLE IF NOT EXISTS kypost_mail.message_bodies (
@@ -200,9 +205,23 @@ CREATE TABLE IF NOT EXISTS kypost_mail.receipts (
     digest     TEXT   NOT NULL,
     message_id BIGINT NOT NULL,
     PRIMARY KEY (org_id, mailbox_id, gateway, delivery),
-    FOREIGN KEY (org_id, mailbox_id, message_id) REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
+    CONSTRAINT receipts_mailbox_fkey FOREIGN KEY (org_id, mailbox_id)
+        REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS receipts_message ON kypost_mail.receipts (org_id, mailbox_id, message_id);
+-- A receipt outlives its retired message (gateway, delivery, digest and ID,
+-- envelope cleared), so a late replay of that delivery is still recognized:
+-- it binds to the mailbox, not the message.
+ALTER TABLE kypost_mail.receipts DROP CONSTRAINT IF EXISTS receipts_org_id_mailbox_id_message_id_fkey;
+DO $fk$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint
+                   WHERE conname = 'receipts_mailbox_fkey' AND conrelid = 'kypost_mail.receipts'::pg_catalog.regclass) THEN
+        ALTER TABLE kypost_mail.receipts ADD CONSTRAINT receipts_mailbox_fkey FOREIGN KEY (org_id, mailbox_id)
+            REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT;
+    END IF;
+END
+$fk$;
 CREATE TABLE IF NOT EXISTS kypost_mail.outbox (
     org_id        TEXT   NOT NULL,
     mailbox_id    TEXT   NOT NULL,
@@ -378,6 +397,11 @@ BEGIN
         SET records = records + 1 + NEW.sent_reserved,
             payload_bytes = payload_bytes + pg_catalog.octet_length(NEW.ciphertext) + NEW.sent_bytes
         WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    ELSIF TG_OP = 'DELETE' THEN
+        UPDATE kypost_mail.mailboxes
+        SET records = records - 1 - OLD.sent_reserved,
+            payload_bytes = payload_bytes - pg_catalog.octet_length(OLD.ciphertext) - OLD.sent_bytes
+        WHERE org_id = OLD.org_id AND mailbox_id = OLD.mailbox_id;
     ELSE
         UPDATE kypost_mail.mailboxes
         SET records = records + NEW.sent_reserved - OLD.sent_reserved,
@@ -388,7 +412,7 @@ BEGIN
     RETURN NULL;
 END
 $fn$;
-CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT OR UPDATE ON kypost_mail.outbox
+CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT OR UPDATE OR DELETE ON kypost_mail.outbox
     FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_outbox_usage();
 
 CREATE OR REPLACE FUNCTION kypost_mail.trg_outbox_delivery_usage()
@@ -397,12 +421,17 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog
 AS $fn$
 BEGIN
-    UPDATE kypost_mail.mailboxes SET records = records + 1
-    WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    IF TG_OP = 'INSERT' THEN
+        UPDATE kypost_mail.mailboxes SET records = records + 1
+        WHERE org_id = NEW.org_id AND mailbox_id = NEW.mailbox_id;
+    ELSE
+        UPDATE kypost_mail.mailboxes SET records = records - 1
+        WHERE org_id = OLD.org_id AND mailbox_id = OLD.mailbox_id;
+    END IF;
     RETURN NULL;
 END
 $fn$;
-CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT ON kypost_mail.outbox_deliveries
+CREATE OR REPLACE TRIGGER mailbox_usage AFTER INSERT OR DELETE ON kypost_mail.outbox_deliveries
     FOR EACH ROW EXECUTE FUNCTION kypost_mail.trg_outbox_delivery_usage();
 
 -- Spec §3.2: the two mailbox_dirty wake triggers. Every structural message

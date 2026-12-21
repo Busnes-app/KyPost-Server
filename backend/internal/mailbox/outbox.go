@@ -175,24 +175,12 @@ func (s *Store) validateOutbound(job OutboundJob) error {
 // every delivery and reserves Sent capacity before any network I/O. Exact
 // idempotent replay retains all states; differing intent is never adopted.
 func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job OutboundJob) error {
-	if err := s.validateOutbound(job); err != nil {
-		return err
-	}
-	key, err := s.outboundKey(master, id)
+	plain, sealed, err := s.sealOutbound(master, id, job)
 	if err != nil {
 		return err
 	}
-	plain, err := json.Marshal(job)
-	if err != nil {
-		return err
-	}
-	envelope, err := cryptutil.Seal(plain, key)
-	if err != nil {
-		return ErrOutbound
-	}
-	sealed, err := json.Marshal(envelope)
-	if err != nil || len(sealed) > maxOutboundBytes {
-		return ErrOutbound
+	if s.shared != nil {
+		return s.queueOutboundShared(ctx, master, id, job, plain, sealed)
 	}
 	release, err := s.clearOutboundIdle()
 	if err != nil {
@@ -213,12 +201,7 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		if err != nil {
 			return err
 		}
-		old, _ := json.Marshal(prior)
-		if prior.intent != nil {
-			sum := sha256.Sum256(plain)
-			old, plain = prior.intent, sum[:]
-		}
-		if !bytes.Equal(old, plain) {
+		if !sameOutbound(prior, plain) {
 			return ErrConflict
 		}
 		return tx.Commit()
@@ -227,19 +210,8 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 	if err = tx.QueryRowContext(ctx, "SELECT records,payload_bytes FROM usage WHERE id=1").Scan(&count, &used); err != nil {
 		return err
 	}
-	reserved := 0
-	if len(job.Sent) > 0 {
-		reserved = 1
-	}
-	if count+int64(1+len(job.Deliveries)+reserved) > int64(s.limits.Records) || int64(len(sealed)+len(job.Sent)) > s.limits.PayloadBytes-used {
-		return ErrCapacity
-	}
-	// The Sent copy is counted here, before sending, so filing it after the
-	// relay accepted the mail (FileOutboundSent) never has to be refused.
-	if err := s.checkReserve(int64(len(sealed)+len(job.Sent)), false); err != nil {
-		return err
-	}
-	if err := s.checkPool(ctx, int64(len(sealed)+len(job.Sent)), false); err != nil {
+	reserved, err := s.outboundFits(ctx, Usage{Records: count, Bytes: used}, job, sealed)
+	if err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO outbox(id,ciphertext,sent_bytes,sent_reserved) VALUES(?,?,?,?)", id, sealed, len(job.Sent), reserved); err != nil {
@@ -265,20 +237,118 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 	return nil
 }
 
+// sealOutbound validates job and seals it for id: the plain JSON (for exact
+// replay) and the stored ciphertext.
+func (s *Store) sealOutbound(master []byte, id string, job OutboundJob) (plain, sealed []byte, err error) {
+	if err := s.validateOutbound(job); err != nil {
+		return nil, nil, err
+	}
+	key, err := s.outboundKey(master, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if plain, err = json.Marshal(job); err != nil {
+		return nil, nil, err
+	}
+	envelope, err := cryptutil.Seal(plain, key)
+	if err != nil {
+		return nil, nil, ErrOutbound
+	}
+	sealed, err = json.Marshal(envelope)
+	if err != nil || len(sealed) > maxOutboundBytes {
+		return nil, nil, ErrOutbound
+	}
+	return plain, sealed, nil
+}
+
+// sameOutbound reports whether a replayed QueueOutbound carries prior's exact
+// intent; a compacted prior keeps only its digest.
+func sameOutbound(prior OutboundJob, plain []byte) bool {
+	old, _ := json.Marshal(prior)
+	if prior.intent != nil {
+		sum := sha256.Sum256(plain)
+		old, plain = prior.intent, sum[:]
+	}
+	return bytes.Equal(old, plain)
+}
+
+// outboundFits checks a new job against the mailbox's usage and the drive and
+// pool reserves, returning its Sent reservation (0 or 1). The Sent copy is
+// counted here, before sending, so filing it after the relay accepted the mail
+// (FileOutboundSent) never has to be refused.
+func (s *Store) outboundFits(ctx context.Context, used Usage, job OutboundJob, sealed []byte) (int, error) {
+	reserved := 0
+	if len(job.Sent) > 0 {
+		reserved = 1
+	}
+	if used.Records+int64(1+len(job.Deliveries)+reserved) > int64(s.limits.Records) || int64(len(sealed)+len(job.Sent)) > s.limits.PayloadBytes-used.Bytes {
+		return 0, ErrCapacity
+	}
+	if err := s.checkReserve(int64(len(sealed)+len(job.Sent)), false); err != nil {
+		return 0, err
+	}
+	return reserved, s.checkPool(ctx, int64(len(sealed)+len(job.Sent)), false)
+}
+
+// outboxRow is one job as checkOutbound reads it, loaded by either layout:
+// the row (ciphertext NULL past maxOutboundBytes), its filed Sent copy's
+// digest (nil without one), its independence marker count and its deliveries
+// in sequence order.
+type outboxRow struct {
+	raw                           []byte
+	size, sentBytes, sentReserved int64
+	sentID                        sql.NullInt64
+	sentDigest                    *string
+	independent                   int
+	deliveries                    []outboxDelivery
+}
+
+type outboxDelivery struct {
+	OutboundStatus
+	claim string
+}
+
 func (s *Store) readOutbound(ctx context.Context, tx *sql.Tx, master []byte, id string) (OutboundJob, []OutboundStatus, int64, error) {
 	key, err := s.outboundKey(master, id)
 	if err != nil {
 		return OutboundJob{}, nil, 0, err
 	}
-	var raw []byte
-	var size, sentBytes, sentReserved int64
-	var sentID sql.NullInt64
-	err = tx.QueryRowContext(ctx, "SELECT CASE WHEN length(ciphertext)<=? THEN ciphertext ELSE NULL END,length(ciphertext),sent_bytes,sent_reserved,sent_id FROM outbox WHERE id=?", maxOutboundBytes, id).Scan(&raw, &size, &sentBytes, &sentReserved, &sentID)
-	if err != nil {
+	var r outboxRow
+	if tx.QueryRowContext(ctx, "SELECT CASE WHEN length(ciphertext)<=? THEN ciphertext ELSE NULL END,length(ciphertext),sent_bytes,sent_reserved,sent_id FROM outbox WHERE id=?", maxOutboundBytes, id).Scan(&r.raw, &r.size, &r.sentBytes, &r.sentReserved, &r.sentID) != nil {
 		return OutboundJob{}, nil, 0, ErrOutbound
 	}
-	envelope, ok := cryptutil.ParseEnvelope(raw)
-	if !ok || size > maxOutboundBytes {
+	if r.sentID.Valid {
+		var digest string
+		if tx.QueryRowContext(ctx, "SELECT digest FROM messages WHERE id=?", r.sentID.Int64).Scan(&digest) == nil {
+			r.sentDigest = &digest
+		}
+	}
+	if tx.QueryRowContext(ctx, "SELECT count(*) FROM outbox_independent WHERE job=?", id).Scan(&r.independent) != nil {
+		return OutboundJob{}, nil, 0, ErrOutbound
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT sequence,state,attempts,next_attempt,claim FROM outbox_deliveries WHERE job=? ORDER BY sequence", id)
+	if err != nil {
+		return OutboundJob{}, nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() && len(r.deliveries) <= 100 {
+		var d outboxDelivery
+		if err = rows.Scan(&d.Sequence, &d.State, &d.Attempts, &d.NextAttempt, &d.claim); err != nil {
+			return OutboundJob{}, nil, 0, err
+		}
+		r.deliveries = append(r.deliveries, d)
+	}
+	if rows.Err() != nil {
+		return OutboundJob{}, nil, 0, ErrOutbound
+	}
+	return s.checkOutbound(key, r)
+}
+
+// checkOutbound opens and checks a loaded job: whole or compacted, its
+// reservation, its filed Sent copy and every delivery's state.
+func (s *Store) checkOutbound(key []byte, r outboxRow) (OutboundJob, []OutboundStatus, int64, error) {
+	envelope, ok := cryptutil.ParseEnvelope(r.raw)
+	if !ok || r.size > maxOutboundBytes {
 		return OutboundJob{}, nil, 0, ErrOutbound
 	}
 	plain, err := cryptutil.Open(envelope, key)
@@ -286,10 +356,8 @@ func (s *Store) readOutbound(ctx context.Context, tx *sql.Tx, master []byte, id 
 		return OutboundJob{}, nil, 0, ErrOutbound
 	}
 	var job OutboundJob
-	filed := func(digest string) bool {
-		var hash string
-		return tx.QueryRowContext(ctx, "SELECT digest FROM messages WHERE id=?", sentID.Int64).Scan(&hash) == nil && hash == digest
-	}
+	sentBytes, sentReserved, sentID := r.sentBytes, r.sentReserved, r.sentID
+	filed := func(digest string) bool { return r.sentDigest != nil && *r.sentDigest == digest }
 	if bytes.HasPrefix(plain, outboundReceiptPrefix) {
 		var r outboundReceipt
 		if json.Unmarshal(plain, &r) != nil {
@@ -310,24 +378,12 @@ func (s *Store) readOutbound(ctx context.Context, tx *sql.Tx, master []byte, id 
 	} else if sentBytes != int64(len(job.Sent)) || (len(job.Sent) > 0 && sentReserved != 1) || (len(job.Sent) == 0 && sentReserved != 0) {
 		return OutboundJob{}, nil, 0, ErrOutbound
 	}
-	if job.Independent {
-		var marker int
-		if tx.QueryRowContext(ctx, "SELECT count(*) FROM outbox_independent WHERE job=?", id).Scan(&marker) != nil || marker != 1 {
-			return OutboundJob{}, nil, 0, ErrOutbound
-		}
+	if job.Independent && r.independent != 1 {
+		return OutboundJob{}, nil, 0, ErrOutbound
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT sequence,state,attempts,next_attempt,claim FROM outbox_deliveries WHERE job=? ORDER BY sequence", id)
-	if err != nil {
-		return OutboundJob{}, nil, 0, err
-	}
-	defer rows.Close()
 	statuses := []OutboundStatus{}
-	for rows.Next() {
-		var status OutboundStatus
-		var claim string
-		if err = rows.Scan(&status.Sequence, &status.State, &status.Attempts, &status.NextAttempt, &claim); err != nil {
-			return OutboundJob{}, nil, 0, err
-		}
+	for _, d := range r.deliveries {
+		status, claim := d.OutboundStatus, d.claim
 		if status.Sequence != len(statuses) || status.Attempts < 0 || status.Attempts > 6 || status.NextAttempt < 0 || (status.State == "queued" && (status.Attempts != 0 || claim != "")) || (status.State != "queued" && status.State != "quarantined" && (!outboundID(claim) || status.Attempts == 0)) {
 			return OutboundJob{}, nil, 0, ErrOutbound
 		}
@@ -342,7 +398,7 @@ func (s *Store) readOutbound(ctx context.Context, tx *sql.Tx, master []byte, id 
 		}
 		statuses = append(statuses, status)
 	}
-	if rows.Err() != nil || len(statuses) != len(job.Deliveries) {
+	if len(statuses) != len(job.Deliveries) {
 		return OutboundJob{}, nil, 0, ErrOutbound
 	}
 	return job, statuses, sentID.Int64, nil
@@ -351,6 +407,9 @@ func (s *Store) readOutbound(ctx context.Context, tx *sql.Tx, master []byte, id 
 // ReadOutbound reads a whole or compacted job. A compacted job carries only
 // From, RelayGeneration and one empty OutboundDelivery per delivery.
 func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (OutboundJob, []OutboundStatus, int64, error) {
+	if s.shared != nil {
+		return s.readOutboundShared(ctx, master, id)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return OutboundJob{}, nil, 0, err
@@ -368,6 +427,9 @@ func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (Out
 // authority locks before network I/O. A submitting/crashed job is never reclaimed
 // on lease expiry. Historical backup evidence is not authority to call this.
 func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
+	if s.shared != nil {
+		return s.claimOutboundShared(ctx, master, id, sequence, generation)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return OutboundDelivery{}, "", err
@@ -417,6 +479,9 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 	if !outboundID(id) || !outboundID(claim) {
 		return ErrOutbound
 	}
+	if s.shared != nil {
+		return s.completeOutboundShared(ctx, master, id, sequence, claim, submission, feedbackID)
+	}
 	release, err := s.clearOutboundIdle()
 	if err != nil {
 		return err
@@ -432,22 +497,10 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 	if err = tx.QueryRowContext(ctx, "SELECT state,claim,attempts FROM outbox_deliveries WHERE job=? AND sequence=?", id, sequence).Scan(&state, &token, &attempts); err != nil || state != "submitting" || token != claim || attempts < 1 || attempts > 6 {
 		return ErrOutbound
 	}
-	outcome := "uncertain"
-	var retryAt, retryDelay int64
-	if submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed) {
-		outcome = "accepted"
-	} else if !errors.Is(submission, mailmsg.ErrSMTPAcceptanceUncertain) {
-		var response *textproto.Error
-		if errors.As(submission, &response) && response.Code >= 400 && response.Code <= 599 {
-			outcome = "failed"
-			if response.Code < 500 && attempts < 6 {
-				outcome = "retryable"
-				retryDelay = int64(30 * (1 << (attempts - 1)))
-				if !s.table {
-					retryAt = time.Now().Add(time.Duration(retryDelay) * time.Second).Unix()
-				}
-			}
-		}
+	outcome, retryDelay := outboundOutcome(submission, attempts)
+	var retryAt int64
+	if outcome == "retryable" && !s.table {
+		retryAt = time.Now().Add(time.Duration(retryDelay) * time.Second).Unix()
 	}
 	nextAttempt := "?"
 	if s.table && outcome == "retryable" {
@@ -471,6 +524,22 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 	return tx.Commit()
 }
 
+// outboundOutcome maps a submission's result on its attempts-th attempt to
+// the delivery's state and, when retryable, its backoff in seconds.
+func outboundOutcome(submission error, attempts int) (string, int64) {
+	if submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed) {
+		return "accepted", 0
+	}
+	var response *textproto.Error
+	if errors.Is(submission, mailmsg.ErrSMTPAcceptanceUncertain) || !errors.As(submission, &response) || response.Code < 400 || response.Code > 599 {
+		return "uncertain", 0
+	}
+	if response.Code < 500 && attempts < 6 {
+		return "retryable", int64(30 * (1 << (attempts - 1)))
+	}
+	return "failed", 0
+}
+
 // compactOutbound replaces a finished job's sealed intent with a sealed
 // receipt, so mail nobody can see or resend stops filling the quota. Finished
 // means every delivery is accepted or failed and the Sent copy is filed (or
@@ -487,17 +556,28 @@ func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, 
 		return
 	}
 	job, statuses, sent, err := s.readOutbound(ctx, tx, master, id)
-	if err != nil || job.intent != nil || (len(job.Sent) > 0 && sent == 0) {
+	if err != nil {
 		return
+	}
+	if sealed := s.outboundReceipt(master, id, job, statuses, sent); sealed != nil {
+		_, _ = tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=? WHERE id=?", sealed, id)
+	}
+}
+
+// outboundReceipt seals the receipt that replaces a finished job's intent
+// (see compactOutbound), or returns nil while the job is not finished.
+func (s *Store) outboundReceipt(master []byte, id string, job OutboundJob, statuses []OutboundStatus, sent int64) []byte {
+	if job.intent != nil || (len(job.Sent) > 0 && sent == 0) {
+		return nil
 	}
 	for _, status := range statuses {
 		if status.State != "accepted" && status.State != "failed" {
-			return
+			return nil
 		}
 	}
 	plain, err := json.Marshal(job)
 	if err != nil {
-		return
+		return nil
 	}
 	intent := sha256.Sum256(plain)
 	receipt := outboundReceipt{Receipt: 1, Independent: job.Independent, From: job.From, RelayGeneration: job.RelayGeneration, Deliveries: len(job.Deliveries), Intent: intent[:]}
@@ -507,20 +587,25 @@ func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, 
 	plain, err = json.Marshal(receipt)
 	key, keyErr := s.outboundKey(master, id)
 	if err != nil || keyErr != nil {
-		return
+		return nil
 	}
 	envelope, err := cryptutil.Seal(plain, key)
 	if err != nil {
-		return
+		return nil
 	}
-	if sealed, err := json.Marshal(envelope); err == nil {
-		_, _ = tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=? WHERE id=?", sealed, id)
+	sealed, err := json.Marshal(envelope)
+	if err != nil {
+		return nil
 	}
+	return sealed
 }
 
 // FileOutboundSent commits the reserved exact copy and receipt together. Retry
 // returns the original ID even after move/deletion and never submits SMTP.
 func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) (int64, error) {
+	if s.shared != nil {
+		return s.fileOutboundSentShared(ctx, master, id)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -533,16 +618,9 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	if sent > 0 {
 		return sent, tx.Commit()
 	}
-	accepted := false
-	for _, status := range statuses {
-		accepted = accepted || status.State == "accepted"
-	}
-	if !accepted || len(job.Sent) == 0 {
-		return 0, ErrOutbound
-	}
-	headers, at, err := rawMetadata(job.Sent)
+	headers, at, err := sentCopy(job, statuses)
 	if err != nil {
-		return 0, ErrOutbound
+		return 0, err
 	}
 	stored, pending, err := s.stash(ctx, job.Sent, false)
 	if err != nil {
@@ -563,6 +641,23 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	}
 	s.compactOutbound(ctx, tx, master, id)
 	return sent, commitBody(tx, pending)
+}
+
+// sentCopy checks that job's Sent copy may be filed (some delivery was
+// accepted) and returns its headers and date.
+func sentCopy(job OutboundJob, statuses []OutboundStatus) (mail.Header, time.Time, error) {
+	accepted := false
+	for _, status := range statuses {
+		accepted = accepted || status.State == "accepted"
+	}
+	if !accepted || len(job.Sent) == 0 {
+		return nil, time.Time{}, ErrOutbound
+	}
+	headers, at, err := rawMetadata(job.Sent)
+	if err != nil {
+		return nil, time.Time{}, ErrOutbound
+	}
+	return headers, at, nil
 }
 
 // ValidateOutboundSnapshot reads a frozen backup database without migrating it.
@@ -692,21 +787,13 @@ func ValidateOutboundSnapshot(ctx context.Context, path string, master []byte, r
 // QueuedOutboundFrom lists the From address of every job with a queued or
 // retryable delivery. Submitting and uncertain attempts never count.
 func (s *Store) QueuedOutboundFrom(ctx context.Context, master []byte) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT job FROM outbox_deliveries WHERE state IN ('queued','retryable') ORDER BY job")
-	if err != nil {
-		return nil, err
+	var ids []string
+	var err error
+	if s.shared != nil {
+		ids, err = s.queuedOutboundShared(ctx)
+	} else {
+		ids, err = queuedOutbound(ctx, s.db)
 	}
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	err = rows.Err()
-	_ = rows.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -721,11 +808,31 @@ func (s *Store) QueuedOutboundFrom(ctx context.Context, master []byte) ([]string
 	return from, nil
 }
 
+func queuedOutbound(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT DISTINCT job FROM outbox_deliveries WHERE state IN ('queued','retryable') ORDER BY job")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // QuarantineOutbound retains unclaimed intent after authority/configuration
 // changes. It never recalls an already-authorized in-flight submission.
 func (s *Store) QuarantineOutbound(ctx context.Context, id string, sequence int) error {
 	if !outboundID(id) || sequence < 0 {
 		return ErrOutbound
+	}
+	if s.shared != nil {
+		return s.quarantineOutboundShared(ctx, id, sequence)
 	}
 	result, err := s.db.ExecContext(ctx, "UPDATE outbox_deliveries SET state='quarantined',next_attempt=0 WHERE job=? AND sequence=? AND state IN ('queued','retryable','quarantined')", id, sequence)
 	if err != nil {
@@ -752,6 +859,9 @@ func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, no
 	if !outboundID(id) {
 		return false, ErrOutbound
 	}
+	if s.shared != nil {
+		return s.expireOutboundShared(ctx, master, id, now)
+	}
 	release, err := s.clearOutboundIdle()
 	if err != nil {
 		return false, err
@@ -773,14 +883,9 @@ func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, no
 	if job.intent != nil {
 		return true, nil
 	}
-	if job.ExpiresAt == 0 || len(job.Sent) > 0 || now.Unix() < job.ExpiresAt {
-		return false, ErrOutbound
-	}
-	ending := "'queued','retryable','quarantined','uncertain'"
-	if now.Unix() >= job.ExpiresAt+int64(submittingGrace/time.Second) {
-		ending += ",'submitting'"
-	} else if slices.ContainsFunc(statuses, func(st OutboundStatus) bool { return st.State == "submitting" }) {
-		return false, nil
+	ending, wait, err := expiryEnding(job, statuses, now)
+	if err != nil || wait {
+		return false, err
 	}
 	// A failed delivery carries a claim and an attempt (readOutbound); one never tried gets a
 	// fresh claim that no submission holds.
@@ -797,6 +902,21 @@ func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, no
 	}
 	job, _, _, err = s.ReadOutbound(ctx, master, id)
 	return err == nil && job.intent != nil, err
+}
+
+// expiryEnding lists, as SQL, the delivery states an expired job's ending
+// fails; wait reports a submission still within its grace.
+func expiryEnding(job OutboundJob, statuses []OutboundStatus, now time.Time) (ending string, wait bool, err error) {
+	if job.ExpiresAt == 0 || len(job.Sent) > 0 || now.Unix() < job.ExpiresAt {
+		return "", false, ErrOutbound
+	}
+	ending = "'queued','retryable','quarantined','uncertain'"
+	if now.Unix() >= job.ExpiresAt+int64(submittingGrace/time.Second) {
+		ending += ",'submitting'"
+	} else if slices.ContainsFunc(statuses, func(st OutboundStatus) bool { return st.State == "submitting" }) {
+		return "", true, nil
+	}
+	return ending, false, nil
 }
 
 // submittingGrace is how long after expiry an in-flight submission may still finish.
@@ -1002,6 +1122,9 @@ const tablePendingOutboundSQL = pendingOutboundSelect + "unixepoch()" + pendingO
 func (s *Store) PendingOutbound(ctx context.Context, limit int) ([]string, error) {
 	if limit < 1 || limit > 1000 {
 		return nil, ErrOutbound
+	}
+	if s.shared != nil {
+		return s.pendingOutboundShared(ctx, limit)
 	}
 	query, args := pendingOutboundSQL, []any{time.Now().Unix(), limit}
 	if s.table {

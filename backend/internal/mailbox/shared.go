@@ -14,26 +14,26 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"net/mail"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
-// errSharedPending answers every store operation not yet on the shared_v2
-// layout: outbox, junk links, incoming encryption, re-encryption, export and
-// body sweeps arrive in PR 2b. A shared store's db is a handle that always
-// fails with it, so an unported path fails closed instead of reaching a
-// per-user schema.
-var errSharedPending = errors.New("mailbox: operation not yet available on the shared_v2 layout")
+// errSharedPending is what a shared store's db answers. Every Store method
+// has a shared branch, so nothing reaches it; a future path that forgot one
+// fails closed instead of reaching a per-user schema.
+var errSharedPending = errors.New("mailbox: operation not available on the shared_v2 layout")
 
-// ponytail: one failing database/sql handle stands in for every unported
-// method; PR 2b removes it once the last method has a shared branch.
+// ponytail: one failing database/sql handle guards every legacy query path
+// (and keeps Close uniform) instead of a nil check per method.
 type pendingConnector struct{}
 
 func (pendingConnector) Connect(context.Context) (driver.Conn, error) { return nil, errSharedPending }
@@ -144,8 +144,8 @@ func OpenShared(ctx context.Context, org string, owner Owner, limits Limits) (*S
 
 // tx runs fn in a scoped transaction on this mailbox. lock takes the
 // mailbox's advisory write lock: multi-table mutations and every write that
-// fires mailbox_dirty (labels, folder, body_state, draft) take it; seen and
-// starred flips and reads do not (spec §3.3). Those writers lock the dirty
+// fires mailbox_dirty (labels, folder, body_state, draft, import_verdicts)
+// take it; seen and starred flips and reads do not (spec §3.3). Those writers lock the dirty
 // row and the parent mailboxes row in different orders (append bumps
 // next_message_id before its INSERT fires the trigger; an edit fires it
 // before changeShared), so only the lock keeps them from deadlocking.
@@ -185,10 +185,17 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		if a.gateway != "" {
 			var oldEnvelope, oldDigest, oldCopyID string
-			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, m.copy_id FROM kypost_mail.receipts AS r
- JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.message_id
- WHERE r.org_id = $1 AND r.mailbox_id = $2 AND m.mailbox_id = $2 AND r.gateway = $3 AND r.delivery = $4`,
+			// A retired message (sys_retire_mailbox_rows) leaves its receipt
+			// as the bare delivery key (envelope and digest empty, message 0):
+			// a replay of that delivery is answered as delivered, ID 0, and
+			// nothing is stored. Callers ignore Import's ID.
+			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, COALESCE(m.copy_id, '') FROM kypost_mail.receipts AS r
+ LEFT JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.message_id AND m.mailbox_id = $2
+ WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.gateway = $3 AND r.delivery = $4`,
 				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID)
+			if err == nil && oldDigest == "" {
+				return nil
+			}
 			if err == nil {
 				legacyMatch := oldCopyID == "" && a.copy.id == "" && a.copy.digest != "" && oldDigest == a.copy.digest
 				if oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
@@ -212,9 +219,8 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 				return err
 			}
 		}
-		var used Usage
-		if err := tx.QueryRow(ctx, `SELECT records, payload_bytes FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`,
-			s.org(), s.mbx()).Scan(&used.Records, &used.Bytes); err != nil {
+		used, err := s.usageShared(ctx, tx)
+		if err != nil {
 			return err
 		}
 		if !used.Fits(s.limits, int64(len(a.raw))) {
@@ -240,28 +246,9 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 				at = a.imported.Received.UTC()
 			}
 		}
-		state := 1
-		if a.pending != nil {
-			state = 2
-		}
-		if err := tx.QueryRow(ctx, `UPDATE kypost_mail.mailboxes SET next_message_id = next_message_id + 1
- WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1`, s.org(), s.mbx()).Scan(&id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.messages (org_id, mailbox_id, id, folder, body_state, size_bytes, is_pgp,
- digest, sender, subject, sent_to, cc, bcc, at_utc, seen, starred, draft, copy_id)
- VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
-			s.org(), s.mbx(), id, a.folder, state, int64(len(a.raw)), a.isPGP, a.digest, headers.Get("From"), subject,
-			headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339), seen, starred, a.draft, a.copy.id); err != nil {
-			return err
-		}
-		if a.pending == nil {
-			if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.message_bodies (org_id, mailbox_id, message_id, raw) VALUES ($1, $2, $3, $4)`,
-				s.org(), s.mbx(), id, a.stored); err != nil {
-				return err
-			}
-		} else if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.bodies (org_id, mailbox_id, message_id, object, size, sha256)
- VALUES ($1, $2, $3, $4, $5, $6)`, s.org(), s.mbx(), id, a.pending.object, a.pending.size, a.pending.sum[:]); err != nil {
+		if id, err = s.insertMessageShared(ctx, tx, newMessage{folder: a.folder, raw: a.raw, stored: a.stored, pending: a.pending,
+			isPGP: a.isPGP, digest: a.digest, headers: headers, subject: subject, at: at.Format(time.RFC3339), seen: seen, starred: starred, draft: a.draft,
+			copyID: a.copy.id}); err != nil {
 			return err
 		}
 		if a.sealed {
@@ -293,15 +280,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 		if err := s.changeShared(ctx, tx, id, folder, false); err != nil {
 			return err
 		}
-		// From here the commit's outcome may be unknown even on error, so a
-		// named object is the orphan sweep's to judge (commitBody).
-		if a.pending != nil {
-			a.pending.committing = true
-			if bodyCommitHook != nil {
-				return bodyCommitHook()
-			}
-		}
-		return nil
+		return committing(a.pending)
 	})
 	if err != nil {
 		return 0, err
@@ -311,6 +290,75 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 	}
 	s.notifyPoolCommit(ctx)
 	return id, nil
+}
+
+// usageShared reads the trigger-kept counters on the parent row.
+func (s *Store) usageShared(ctx context.Context, tx pgx.Tx) (Usage, error) {
+	var used Usage
+	err := tx.QueryRow(ctx, `SELECT records, payload_bytes FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`,
+		s.org(), s.mbx()).Scan(&used.Records, &used.Bytes)
+	return used, err
+}
+
+// newMessage is one message row and its body as insertMessageShared writes it.
+type newMessage struct {
+	folder, digest, subject, copyID, labels, at string
+	raw, stored                                 []byte
+	pending                                     *pendingBody
+	isPGP, seen, starred, draft                 bool
+	headers                                     mail.Header
+}
+
+// insertMessageShared takes the next message ID from the parent row and
+// writes m's row with its inline body or its object's bodies row.
+func (s *Store) insertMessageShared(ctx context.Context, tx pgx.Tx, m newMessage) (int64, error) {
+	state := 1
+	if m.pending != nil {
+		state = 2
+	}
+	if m.labels == "" {
+		m.labels = "[]"
+	}
+	var id int64
+	if err := tx.QueryRow(ctx, `UPDATE kypost_mail.mailboxes SET next_message_id = next_message_id + 1
+ WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1`, s.org(), s.mbx()).Scan(&id); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.messages (org_id, mailbox_id, id, folder, body_state, size_bytes, is_pgp,
+ digest, sender, subject, sent_to, cc, bcc, at_utc, seen, starred, draft, copy_id, labels)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+		s.org(), s.mbx(), id, m.folder, state, int64(len(m.raw)), m.isPGP, m.digest, m.headers.Get("From"), m.subject,
+		m.headers.Get("To"), m.headers.Get("Cc"), m.headers.Get("Bcc"), m.at, m.seen, m.starred, m.draft,
+		m.copyID, m.labels); err != nil {
+		return 0, err
+	}
+	if m.pending == nil {
+		_, err := tx.Exec(ctx, `INSERT INTO kypost_mail.message_bodies (org_id, mailbox_id, message_id, raw) VALUES ($1, $2, $3, $4)`,
+			s.org(), s.mbx(), id, m.stored)
+		return id, err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO kypost_mail.bodies (org_id, mailbox_id, message_id, object, size, sha256)
+ VALUES ($1, $2, $3, $4, $5, $6)`, s.org(), s.mbx(), id, m.pending.object, m.pending.size, m.pending.sum[:])
+	return id, err
+}
+
+// committing marks p's object as the orphan sweep's to judge from here on:
+// the commit's outcome may be unknown even on error (commitBody).
+func committing(p *pendingBody) error {
+	if p == nil {
+		return nil
+	}
+	p.committing = true
+	if bodyCommitHook != nil {
+		return bodyCommitHook()
+	}
+	return nil
+}
+
+// pgpBody reports whether raw is OpenPGP-encrypted mail (spec §3.1 #5).
+func pgpBody(raw []byte) bool {
+	p, err := imapadapter.ParseRawContent(raw)
+	return err == nil && p.Content.PGPEncrypted
 }
 
 // applyVerdictShared is applyVerdictTx on the shared layout.
@@ -693,41 +741,46 @@ func (s *Store) setStarredShared(ctx context.Context, folder string, id int64, s
 // A label edit takes the write lock (see tx); a seen-only flip does not.
 func (s *Store) editFlagsShared(ctx context.Context, folder string, id int64, seen *bool, label string, add bool) error {
 	return s.tx(ctx, false, label != "", func(ctx context.Context, tx pgx.Tx) error {
-		var currentFolder, encoded string
-		var oldSeen bool
-		err := tx.QueryRow(ctx, `SELECT folder, seen, labels FROM kypost_mail.messages
- WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND ($4 = '' OR folder = $4) AND body_state > 0 FOR UPDATE`,
-			s.org(), s.mbx(), id, folder).Scan(&currentFolder, &oldSeen, &encoded)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
-		nextSeen, data, err := editedFlags(oldSeen, encoded, seen, label, add)
-		if err != nil {
-			return err
-		}
-		if add && label != "" {
-			if err := s.ensureLabelShared(ctx, tx, label); err != nil {
-				return err
-			}
-		}
-		if oldSeen == nextSeen && encoded == data {
-			return nil
-		}
-		if encoded == data {
-			_, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
-				s.org(), s.mbx(), id, nextSeen)
-		} else {
-			_, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4, labels = $5 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
-				s.org(), s.mbx(), id, nextSeen, data)
-		}
-		if err != nil {
-			return err
-		}
-		return s.changeShared(ctx, tx, id, currentFolder, false)
+		return s.editFlagsSharedTx(ctx, tx, folder, id, seen, label, add)
 	})
+}
+
+// editFlagsSharedTx is editFlagsTx on the shared layout.
+func (s *Store) editFlagsSharedTx(ctx context.Context, tx pgx.Tx, folder string, id int64, seen *bool, label string, add bool) error {
+	var currentFolder, encoded string
+	var oldSeen bool
+	err := tx.QueryRow(ctx, `SELECT folder, seen, labels FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND ($4 = '' OR folder = $4) AND body_state > 0 FOR UPDATE`,
+		s.org(), s.mbx(), id, folder).Scan(&currentFolder, &oldSeen, &encoded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	nextSeen, data, err := editedFlags(oldSeen, encoded, seen, label, add)
+	if err != nil {
+		return err
+	}
+	if add && label != "" {
+		if err := s.ensureLabelShared(ctx, tx, label); err != nil {
+			return err
+		}
+	}
+	if oldSeen == nextSeen && encoded == data {
+		return nil
+	}
+	if encoded == data {
+		_, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+			s.org(), s.mbx(), id, nextSeen)
+	} else {
+		_, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4, labels = $5 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+			s.org(), s.mbx(), id, nextSeen, data)
+	}
+	if err != nil {
+		return err
+	}
+	return s.changeShared(ctx, tx, id, currentFolder, false)
 }
 
 // relocateShared is relocate: a move keeps the ID and emits removal and
@@ -792,14 +845,34 @@ func (s *Store) relocateShared(ctx context.Context, folder string, id int64, tar
 	})
 }
 
+// sharedExpungeRow tombstones a message row: only its digest stays (an
+// outbox receipt checks its filed Sent copy against it), and expunged_at
+// starts BodyRetention before sys_retire_mailbox_rows removes the row.
+const sharedExpungeRow = `UPDATE kypost_mail.messages SET body_state = 0, size_bytes = 0, is_pgp = FALSE, sender = '',
+ subject = '', sent_to = '', cc = '', bcc = '', at_utc = '', labels = '[]', thread_own = NULL, thread_refs = NULL,
+ expunged_at = ` + sharedNow + `
+ WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`
+
 func (s *Store) expungeShared(ctx context.Context, tx pgx.Tx, id int64) error {
 	for _, q := range []string{
 		`DELETE FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
-		`UPDATE kypost_mail.messages SET body_state = 0, size_bytes = 0, is_pgp = FALSE, sender = '', subject = '', sent_to = '',
- cc = '', bcc = '', labels = '[]' WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+		sharedExpungeRow,
+	} {
+		if _, err := tx.Exec(ctx, q, s.org(), s.mbx(), id); err != nil {
+			return err
+		}
+	}
+	return s.dropBodyShared(ctx, tx, id)
+}
+
+// dropBodyShared removes message id's body: an inline row goes, an object
+// becomes a tombstone for the body sweep (never deleted here, so a capsule
+// taken before still restores it).
+func (s *Store) dropBodyShared(ctx context.Context, tx pgx.Tx, id int64) error {
+	for _, q := range []string{
 		`DELETE FROM kypost_mail.message_bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
 		`INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at)
- SELECT org_id, mailbox_id, object, pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::bigint
+ SELECT org_id, mailbox_id, object, ` + sharedNow + `
  FROM kypost_mail.bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
 		`DELETE FROM kypost_mail.bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
 	} {

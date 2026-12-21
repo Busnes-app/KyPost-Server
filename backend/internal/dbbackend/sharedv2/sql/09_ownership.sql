@@ -72,7 +72,7 @@ GRANT UPDATE (state, auth_order_hash) ON kypost_tenancy.org_purges TO kypost_sys
 GRANT USAGE ON SCHEMA kypost_volumes TO kypost_sysfn;
 GRANT SELECT ON kypost_tenancy.subject_orgs TO kypost_sysfn;
 GRANT SELECT (id, issuer, subject) ON kypost_volumes.accounts TO kypost_sysfn;
-GRANT SELECT (org_id, mailbox_id, id), DELETE ON kypost_mail.messages TO kypost_sysfn;
+GRANT SELECT (org_id, mailbox_id, id, body_state, expunged_at), DELETE ON kypost_mail.messages TO kypost_sysfn;
 GRANT SELECT (org_id, mailbox_id, message_id), DELETE ON kypost_mail.message_bodies TO kypost_sysfn;
 GRANT SELECT, DELETE ON
     kypost_mail.mailbox_dirty, kypost_mail.folders, kypost_mail.labels, kypost_mail.changes,
@@ -91,6 +91,10 @@ GRANT UPDATE (status, purged_at) ON kypost_mail.mailboxes, kypost_user_state.sco
 GRANT UPDATE (records, payload_bytes) ON kypost_mail.mailboxes TO kypost_sysfn;
 GRANT INSERT, UPDATE ON kypost_mail.mailbox_dirty TO kypost_sysfn;
 GRANT USAGE ON SEQUENCE kypost_mail.mailbox_dirty_seq TO kypost_sysfn;
+-- sys_retire_mailbox_rows keeps a retired message's receipt as its bare
+-- delivery key and its change events without the folder.
+GRANT UPDATE (envelope, digest, message_id) ON kypost_mail.receipts TO kypost_sysfn;
+GRANT UPDATE (folder) ON kypost_mail.changes TO kypost_sysfn;
 
 -- Verifier helpers stay sysfn-only; the three verifiers go to the roles that
 -- run under RLS.
@@ -102,6 +106,7 @@ GRANT EXECUTE ON FUNCTION
     kypost_mail.sys_pending_outbox_mailboxes(BIGINT, INTEGER),
     kypost_mail.sys_dirty_mailboxes(BIGINT, INTEGER),
     kypost_mail.sys_due_body_tombstones(BIGINT, INTEGER),
+    kypost_mail.sys_retire_mailbox_rows(INTEGER),
     kypost_user_state.sys_due_snoozes(BIGINT, INTEGER),
     kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT)
 TO kypost;

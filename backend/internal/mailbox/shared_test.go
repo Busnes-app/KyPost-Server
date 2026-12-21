@@ -240,12 +240,13 @@ func TestSharedStoreRoundTrip(t *testing.T) {
 	}
 }
 
-// Every unported operation fails closed on the shared layout.
-func TestSharedStoreUnportedOperationsFailClosed(t *testing.T) {
+// A shared store's legacy handle fails every call, so a path that reached it
+// would fail closed rather than touch another database.
+func TestSharedStoreLegacyHandleFailsClosed(t *testing.T) {
 	sharedv2test.Setup(t)
 	s := sharedStore(t, "mbxA")
-	if _, err := s.PendingOutbound(context.Background(), 10); err == nil || !strings.Contains(err.Error(), "shared_v2") {
-		t.Fatalf("PendingOutbound on the shared layout: %v", err)
+	if err := s.LegacyHandleForTest(); err == nil || !strings.Contains(err.Error(), "shared_v2") {
+		t.Fatalf("legacy handle on the shared layout: %v", err)
 	}
 }
 

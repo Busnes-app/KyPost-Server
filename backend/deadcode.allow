@@ -82,3 +82,5 @@ github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingConnector.Co
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingConnector.Driver
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.pendingDriver.Open
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.ConvergeLimitsShared
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.ReadUsageShared
