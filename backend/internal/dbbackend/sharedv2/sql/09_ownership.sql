@@ -115,6 +115,13 @@ GRANT SELECT (gateway, delivery, mailbox, destination, expires), DELETE ON kypos
 GRANT SELECT (gateway, id, state) ON kypost_ingress.deliveries TO kypost_sysfn;
 GRANT SELECT (gateway, delivery, mailbox, destination, outcome, began), UPDATE (outcome), DELETE ON kypost_ingress.forward_attempts TO kypost_sysfn;
 GRANT SELECT (arrived), DELETE ON kypost_ingress.forward_receipts TO kypost_sysfn;
+-- The dispatch resolvers (#17, #18) read only the columns that map a key to
+-- its owner.
+GRANT USAGE ON SCHEMA kypost_native_authority TO kypost_sysfn;
+GRANT SELECT (address, mailbox, state) ON kypost_native_authority.addresses TO kypost_sysfn;
+GRANT SELECT (id, issuer, subject, state) ON kypost_native_authority.mailboxes TO kypost_sysfn;
+GRANT SELECT (message_id, user_id) ON kypost_state.ses_messages TO kypost_sysfn;
+GRANT SELECT (message_id, canonical_id) ON kypost_state.ses_message_aliases TO kypost_sysfn;
 
 -- Verifier helpers stay sysfn-only; the three verifiers go to the roles that
 -- run under RLS.
@@ -132,7 +139,9 @@ GRANT EXECUTE ON FUNCTION
     kypost_user_state.sys_rotate_decision_partitions(),
     kypost_user_state.sys_expire_decisions(BIGINT, INTEGER),
     kypost_state.sys_resolve_session(TEXT),
-    kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT)
+    kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT),
+    kypost_native_authority.sys_resolve_address(TEXT, TEXT),
+    kypost_state.sys_resolve_relay_message(TEXT)
 TO kypost;
 -- The ingress prunes run from whichever workload drives receiving.
 GRANT EXECUTE ON FUNCTION

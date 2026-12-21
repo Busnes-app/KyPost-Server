@@ -378,3 +378,42 @@ BEGIN
     RETURN v_jobs;
 END
 $fn$;
+
+-- #17 and #18 (PR 3c): the dispatch resolvers. Local delivery and
+-- out-of-office hold only an address, and relay feedback only the relay's
+-- message ID; each returns the opaque (org, owner) to sign a capability for,
+-- and nothing else. Unknown, inactive and unbound keys all return no row.
+--
+-- An address resolves as written when the ledger holds it, in any state (an
+-- inactive one refuses rather than falling to its plus base); only then
+-- p_base, the caller's sso.PlusBase of it. The address and its mailbox must
+-- both be active.
+CREATE OR REPLACE FUNCTION kypost_native_authority.sys_resolve_address(p_address TEXT, p_base TEXT)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT o.org_id, m.id
+    FROM kypost_native_authority.addresses AS a
+    JOIN kypost_native_authority.mailboxes AS m ON m.id = a.mailbox
+    JOIN kypost_tenancy.subject_orgs AS o ON o.issuer = m.issuer AND o.subject = m.subject
+    WHERE a.address = COALESCE(
+            (SELECT x.address FROM kypost_native_authority.addresses AS x WHERE x.address = p_address),
+            (SELECT x.address FROM kypost_native_authority.addresses AS x WHERE x.address = p_base))
+      AND a.state = 'active' AND m.state = 'active'
+$fn$;
+
+-- A relay message ID resolves as recorded, else through its alias
+-- (state.resolveSESMessage); the owner's org is its binding, not the row's.
+CREATE OR REPLACE FUNCTION kypost_state.sys_resolve_relay_message(p_message_id TEXT)
+RETURNS TABLE (org_id TEXT, scope_id TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT o.org_id, m.user_id
+    FROM kypost_state.ses_messages AS m
+    JOIN kypost_tenancy.user_orgs AS o ON o.user_id = m.user_id
+    WHERE m.message_id = COALESCE(
+            (SELECT x.message_id FROM kypost_state.ses_messages AS x WHERE x.message_id = p_message_id),
+            (SELECT a.canonical_id FROM kypost_state.ses_message_aliases AS a WHERE a.message_id = p_message_id))
+$fn$;

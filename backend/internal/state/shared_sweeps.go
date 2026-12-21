@@ -66,3 +66,21 @@ func RoutingOwnerShared(ctx context.Context, kind, key string) (org, scope strin
 	})
 	return org, scope, ok, err
 }
+
+// SESMessageAccountShared is SESMessageAccount on the shared_v2 layout
+// (kypost_state.sys_resolve_relay_message, KyPost database redesign PR 3c):
+// relay feedback carries only the relay's message ID, so it resolves to the
+// sending account and its org binding, and the events are then recorded
+// under that scope's capability. An unknown or unbound ID is ("", "") as
+// before. The ID is the relay's, not a credential; the notice's signature is
+// verified first. No runtime path calls it until the cutover.
+func SESMessageAccountShared(ctx context.Context, messageID string) (userID, orgID string, err error) {
+	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `SELECT org_id, scope_id FROM kypost_state.sys_resolve_relay_message($1)`, messageID).Scan(&orgID, &userID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return userID, orgID, err
+}

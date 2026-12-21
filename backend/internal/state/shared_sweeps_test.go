@@ -9,8 +9,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
-// Due snoozes name only the scopes with a snooze due; routing lookups return
-// only the owning (org, scope), and every miss looks the same.
+// Due snoozes name only the scopes with a snooze due; routing and relay
+// message lookups return only the owning (org, scope), and every miss looks
+// the same.
 func TestSharedSnoozeAndRoutingDiscovery(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	ctx := context.Background()
@@ -62,5 +63,32 @@ func TestSharedSnoozeAndRoutingDiscovery(t *testing.T) {
 	}
 	if _, _, ok, err := state.RoutingOwnerShared(ctx, state.RouteSubscriber, "sub-2"); ok || err != nil {
 		t.Errorf("a cleared subscriber still routes (%t, %v)", ok, err)
+	}
+
+	// A relay message ID resolves as recorded or through its alias, to the
+	// sender's bound org (not the row's); every miss is ("", "").
+	for _, q := range []string{
+		`INSERT INTO kypost_tenancy.user_orgs (user_id, org_id) VALUES ('u1', 'orgA'), ('u2', 'orgB')`,
+		`INSERT INTO kypost_state.ses_messages (message_id, user_id, org_id, at, recipients) VALUES
+ ('m1', 'u1', 'orgA', 0, 1), ('m2', 'u2', 'orgA', 0, 1), ('m3', 'u3', 'orgB', 0, 1)`,
+		`INSERT INTO kypost_state.ses_message_aliases (message_id, canonical_id) VALUES ('alias-m2', 'm2'), ('alias-m3', 'm3')`,
+	} {
+		if _, err := e.Super.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for _, c := range []struct{ id, user, org string }{
+		{"m1", "u1", "orgA"},
+		{"m2", "u2", "orgB"}, // the binding wins over the row's org
+		{"alias-m2", "u2", "orgB"},
+		{"m3", "", ""}, // an unbound sender
+		{"alias-m3", "", ""},
+		{"unknown", "", ""},
+		{"", "", ""},
+	} {
+		user, org, err := state.SESMessageAccountShared(ctx, c.id)
+		if err != nil || user != c.user || org != c.org {
+			t.Errorf("relay message %q: (%q, %q, %v), want (%q, %q)", c.id, user, org, err, c.user, c.org)
+		}
 	}
 }
