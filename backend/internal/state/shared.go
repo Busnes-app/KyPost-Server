@@ -216,6 +216,16 @@ func (s *Store) insertDecisionShared(ctx context.Context, tx pgx.Tx, d Decision)
 	return err
 }
 
+// base is the store's directory. A shared_v2 scope has none, so a method
+// that derives a schema, fence pool or file from it fails closed, naming the
+// scope, instead of resolving a relative path (PR 3c).
+func (s *Store) base() (string, error) {
+	if s.shared != nil {
+		return "", fmt.Errorf("%w (scope %s/%s has no directory)", errSharedPending, s.org(), s.sid())
+	}
+	return s.baseDir, nil
+}
+
 // Shared reports whether s is a shared_v2 user-state scope (OpenShared).
 func (s *Store) Shared() bool { return s != nil && s.shared != nil }
 
