@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -133,6 +134,101 @@ func TestReceivingDNSBLHits(t *testing.T) {
 	}
 	if len(*queries) != 2 {
 		t.Fatalf("non-IPv4 peers were looked up: %v", *queries)
+	}
+}
+
+// RFC 5782 query names: reversed octets for IPv4 and reversed nibbles for IPv6 (its section
+// 2.4 example). An IPv6 peer is asked only of lists marked ipv6, by nibble name, through the
+// same verdict path; IPv4 peers still ask every list; the startup check asks an IPv6 list for
+// its ::ffff:7f00:2 test entry. No shipped list is IPv6 (Owner decision 8), so a test list
+// stands in.
+func TestReceivingDNSBLIPv6(t *testing.T) {
+	const rfcName = "b.a.9.8.7.6.5.0.4.0.0.0.3.0.0.0.2.0.0.0.1.0.0.0.8.b.d.0.1.0.0.2"
+	for ip, want := range map[string]string{
+		"192.0.2.7":                 "7.2.0.192",
+		"2001:db8:1:2:3:4:567:89ab": rfcName,
+		"::ffff:7f00:2":             "2.0.0.0.0.0.f.7.f.f.f.f.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0",
+	} {
+		if got := receivingDNSBLQuery(netip.MustParseAddr(ip)); got != want {
+			t.Fatalf("%s: %s, want %s", ip, got, want)
+		}
+	}
+	for _, list := range receivingDNSBLs {
+		if list.ipv6 {
+			t.Fatalf("%s is marked IPv6 without an owner-approved terms check (Owner decision 8)", list.name)
+		}
+	}
+	previous := receivingDNSBLs
+	receivingDNSBLs = append(slices.Clone(previous), receivingDNSBL{"v6test", "v6.dnsbl.test", "KRT_RBL_V6TEST", true})
+	t.Cleanup(func() { receivingDNSBLs = previous })
+	t.Setenv(receivingDNSBLResolverEnv, "127.0.0.1:53")
+	t.Setenv("STATE_DIR", t.TempDir())
+	var mu sync.Mutex
+	var queries []string
+	listed := map[string]bool{
+		rfcName + ".v6.dnsbl.test.": true,
+		"7.2.0.192.v6.dnsbl.test.":  true,
+		"2.0.0.0.0.0.f.7.f.f.f.f.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.v6.dnsbl.test.": true,
+		"2.0.0.127.v6.dnsbl.test.":          true,
+		"2.0.0.127.b.barracudacentral.org.": true,
+		"2.0.0.127.bl.spamcop.net.":         true,
+	}
+	previousLookup := receivingDNSBLLookup
+	receivingDNSBLLookup = func(_ context.Context, host string) ([]string, error) {
+		mu.Lock()
+		queries = append(queries, host)
+		mu.Unlock()
+		if listed[host] {
+			return []string{"127.0.0.2"}, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	t.Cleanup(func() { receivingDNSBLLookup = previousLookup })
+	reset := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		got := slices.Sorted(slices.Values(queries))
+		queries = nil
+		return got
+	}
+
+	if hits := receivingDNSBLVerdict(context.Background(), "tx-v6", "2001:db8:1:2:3:4:567:89ab", true); !slices.Equal(hits, []string{"v6test"}) {
+		t.Fatalf("IPv6 peer hits %v", hits)
+	}
+	if got := reset(); !slices.Equal(got, []string{rfcName + ".v6.dnsbl.test."}) {
+		t.Fatalf("IPv6 peer asked %v; only the IPv6 list, by nibble name", got)
+	}
+	if hits := receivingDNSBLHits(context.Background(), "2001:db8::8"); hits != nil {
+		t.Fatalf("unlisted IPv6 peer hits %v", hits)
+	}
+	if got := reset(); len(got) != 1 || !strings.HasSuffix(got[0], ".8.b.d.0.1.0.0.2.v6.dnsbl.test.") {
+		t.Fatalf("unlisted IPv6 peer asked %v", got)
+	}
+	if hits := receivingDNSBLHits(context.Background(), "fe80::1%eth0"); hits != nil || len(reset()) != 0 {
+		t.Fatalf("a zoned address was looked up: %v", hits)
+	}
+	if hits := receivingDNSBLHits(context.Background(), "192.0.2.7"); !slices.Equal(hits, []string{"v6test"}) {
+		t.Fatalf("IPv4 peer hits %v", hits)
+	}
+	if got := reset(); !slices.Equal(got, []string{"7.2.0.192.b.barracudacentral.org.", "7.2.0.192.bl.spamcop.net.", "7.2.0.192.v6.dnsbl.test."}) {
+		t.Fatalf("IPv4 peer asked %v", got)
+	}
+
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_STAFF_ORG_ID", tlsStaffOrg)
+	t.Setenv("KY_CELLS", "test-1")
+	t.Setenv("KYPOST_RECEIVING_REMOTE", "/kypost/mx/remote.json")
+	t.Setenv(receivingEventLogEnv, "")
+	var out bytes.Buffer
+	if err := runReceivingDNSBLCheck(&out); err != nil || out.Len() != 0 {
+		t.Fatalf("every test entry answered, yet: %v %q", err, out.String())
+	}
+	if got := reset(); !slices.Contains(got, "2.0.0.0.0.0.f.7.f.f.f.f.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.v6.dnsbl.test.") {
+		t.Fatalf("the IPv6 list's test entry was not asked: %v", got)
+	}
+	delete(listed, "2.0.0.0.0.0.f.7.f.f.f.f.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.v6.dnsbl.test.")
+	if err := runReceivingDNSBLCheck(&out); err != nil || !strings.Contains(out.String(), "v6.dnsbl.test did not list its test entry") {
+		t.Fatalf("a missing IPv6 test entry was not warned: %v %q", err, out.String())
 	}
 }
 

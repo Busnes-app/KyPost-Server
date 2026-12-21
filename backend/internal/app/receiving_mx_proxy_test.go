@@ -13,10 +13,12 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/smtp"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -337,6 +339,86 @@ func TestDualListenerMXProxySharedAdmission(t *testing.T) {
 	}
 	if dialFrom(8, lnA) {
 		t.Fatal("a seventh mailbox session exceeded the mailbox ceiling")
+	}
+}
+
+// The hosted MX listens on one dual-stack [::] socket (docker-compose.mx-host.yml). An IPv4
+// sender reaches it as an IPv4-mapped address and must reach Maddy as PROXY TCP4 with plain
+// IPv4 addresses; an IPv6 sender as PROXY TCP6. The per-peer cap counts an IPv4 address or an
+// IPv6 /64.
+func TestMXProxyDualStack(t *testing.T) {
+	for _, tc := range []struct{ ip, want string }{
+		{"192.0.2.7", "192.0.2.7/32"},
+		{"::ffff:192.0.2.7", "192.0.2.7/32"},
+		{"2001:db8:1:2::1", "2001:db8:1:2::/64"},
+		{"2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"},
+		{"2001:db8:1:3::1", "2001:db8:1:3::/64"},
+		{"fe80::1%eth0", "fe80::/64"},
+	} {
+		if got := mxPeer(netip.MustParseAddr(tc.ip)).String(); got != tc.want {
+			t.Fatalf("mxPeer(%s) = %s, want %s", tc.ip, got, tc.want)
+		}
+	}
+
+	if probe, err := net.Listen("tcp6", "[::1]:0"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("CI needs IPv6 loopback for the dual-stack proof: %v", err)
+		}
+		t.Skipf("no IPv6 loopback here: %v", err)
+	} else {
+		_ = probe.Close()
+	}
+	root, err := os.MkdirTemp("/tmp", "mxp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	socket := mxSocket(root)
+	backend, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+	go func() {
+		for {
+			c, err := backend.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				line, _ := bufio.NewReader(conn).ReadString('\n')
+				_, _ = conn.Write([]byte(line))
+			}(c)
+		}
+	}()
+	// The same listen call as runMXProxy, on the hosted MX's unspecified IPv6 address.
+	listener, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(netip.MustParseAddrPort("[::]:0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	admission := newMXProxyAdmission(4, 2, 0)
+	admission.log = slog.New(slog.DiscardHandler)
+	go func() { _ = serveMXProxyWithAdmission(listener, socket, admission, 5*time.Second) }()
+
+	for _, tc := range []struct{ dial, family, addr string }{
+		{"127.0.0.1", "TCP4", "127.0.0.1"},
+		{"::1", "TCP6", "::1"},
+	} {
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(tc.dial, strconv.Itoa(port)), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		line, err := bufio.NewReader(c).ReadString('\n')
+		_ = c.Close()
+		src := c.LocalAddr().(*net.TCPAddr).Port
+		want := fmt.Sprintf("PROXY %s %s %s %d %d\r\n", tc.family, tc.addr, tc.addr, src, port)
+		if err != nil || line != want {
+			t.Fatalf("%s sender: PROXY line %q (%v), want %q", tc.dial, line, err, want)
+		}
 	}
 }
 

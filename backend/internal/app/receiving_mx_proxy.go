@@ -190,12 +190,7 @@ func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admissi
 			return err
 		}
 		deadline := time.Now().Add(lifetime)
-		ip := client.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
-		bits := 32
-		if ip.Is6() {
-			bits = 64
-		}
-		peer := netip.PrefixFrom(ip, bits).Masked()
+		peer := mxPeer(client.RemoteAddr().(*net.TCPAddr).AddrPort().Addr())
 		if !admission.admit(peer, target) {
 			// No workers or buffers are allocated for over-budget clients.
 			_ = client.Close()
@@ -209,6 +204,17 @@ func serveMXProxyWithAdmission(listener *net.TCPListener, socket string, admissi
 			bridgeMX(client, socket, deadline)
 		}()
 	}
+}
+
+// mxPeer is the per-peer cap's unit: an IPv4 address (IPv4-mapped included, as the
+// dual-stack [::] socket reports IPv4 senders), or an IPv6 /64, one site's usual allocation.
+func mxPeer(ip netip.Addr) netip.Prefix {
+	ip = ip.Unmap().WithZone("")
+	bits := 32
+	if ip.Is6() {
+		bits = 64
+	}
+	return netip.PrefixFrom(ip, bits).Masked()
 }
 
 func bridgeMX(client *net.TCPConn, socket string, deadline time.Time) {
