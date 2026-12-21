@@ -354,6 +354,13 @@ func TestMXProxyDualStack(t *testing.T) {
 		{"2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"},
 		{"2001:db8:1:3::1", "2001:db8:1:3::/64"},
 		{"fe80::1%eth0", "fe80::/64"},
+		// Only ::ffff:0:0/96 is IPv4; the other IPv4-embedding forms stay IPv6 /64 peers.
+		{"::192.0.2.7", "::/64"},
+		{"2002:c000:207::1", "2002:c000:207::/64"},
+		{"64:ff9b::192.0.2.7", "64:ff9b::/64"},
+		// Two /64s of one /56 are separate peers (the documented ponytail ceiling).
+		{"2001:db8:1:100::1", "2001:db8:1:100::/64"},
+		{"2001:db8:1:1ff::1", "2001:db8:1:1ff::/64"},
 	} {
 		if got := mxPeer(netip.MustParseAddr(tc.ip)).String(); got != tc.want {
 			t.Fatalf("mxPeer(%s) = %s, want %s", tc.ip, got, tc.want)

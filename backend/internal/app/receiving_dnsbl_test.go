@@ -124,7 +124,7 @@ func TestReceivingDNSBLHits(t *testing.T) {
 		})
 	}
 	queries := fakeDNSBL(t, map[string]string{"brbl": "listed", "spamcop": "listed"})
-	for _, ip := range []string{"2001:db8::7", "not-an-ip", ""} {
+	for _, ip := range []string{"2001:db8::7", "::192.0.2.7", "2002:c000:207::1", "64:ff9b::192.0.2.7", "not-an-ip", ""} {
 		if hits := receivingDNSBLHits(context.Background(), ip); hits != nil {
 			t.Fatalf("%q: %v", ip, hits)
 		}
@@ -203,6 +203,16 @@ func TestReceivingDNSBLIPv6(t *testing.T) {
 	}
 	if got := reset(); len(got) != 1 || !strings.HasSuffix(got[0], ".8.b.d.0.1.0.0.2.v6.dnsbl.test.") {
 		t.Fatalf("unlisted IPv6 peer asked %v", got)
+	}
+	// IPv4-compatible, 6to4 and NAT64 peers stay IPv6: only the IPv6 list, by nibble name.
+	for _, ip := range []string{"::192.0.2.7", "2002:c000:207::1", "64:ff9b::192.0.2.7"} {
+		want := receivingDNSBLQuery(netip.MustParseAddr(ip)) + ".v6.dnsbl.test."
+		if hits := receivingDNSBLHits(context.Background(), ip); hits != nil {
+			t.Fatalf("%s: hits %v", ip, hits)
+		}
+		if got := reset(); !slices.Equal(got, []string{want}) || len(want) != len(rfcName+".v6.dnsbl.test.") {
+			t.Fatalf("%s asked %v, want only %s", ip, got, want)
+		}
 	}
 	if hits := receivingDNSBLHits(context.Background(), "fe80::1%eth0"); hits != nil || len(reset()) != 0 {
 		t.Fatalf("a zoned address was looked up: %v", hits)
