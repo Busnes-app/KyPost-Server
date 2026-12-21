@@ -15,15 +15,17 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // body-size-histogram measures the stored body sizes of today's hosted layout and models each
 // candidate object threshold against them: aggregates only, never an org, mailbox or message
-// identifier. It validates its flags before connecting, then runs the startup check every
-// command runs (dbbackend.Check, which creates citext and the catalog if absent) and measures
-// in read-only transactions. The launch threshold is the owner's decision; this only informs it.
+// identifier (a database error is replaced by measureFailed, as its text can name a schema).
+// It validates its flags before connecting, then runs the database startup check
+// (dbbackend.Check, which creates citext and the catalog if absent) and measures in read-only
+// transactions. The launch threshold is the owner's decision; this only informs it.
 
-const histogramUsage = "usage: kypost-server body-size-histogram -corpus synthetic|real -mail-rate MESSAGES_PER_SECOND -read-rate READS_PER_SECOND [-max-schemas N] [-statement-timeout D (at least 1ms)]; rates are above 0 (reads may be 0) and at most 100000 per second. It measures in read-only transactions, after the same startup check as every other command; run it as the runtime role from the servers' image version"
+const histogramUsage = "usage: kypost-server body-size-histogram -corpus synthetic|real -mail-rate MESSAGES_PER_SECOND -read-rate READS_PER_SECOND [-max-schemas N] [-statement-timeout D (at least 1ms)]; rates are above 0 (reads may be 0) and at most 100000 per second. It runs the database startup check (dbbackend.Check, which creates citext and the catalog if absent), then measures in read-only transactions; run it as the runtime role from the servers' image version"
 
 // maxHistogramRate bounds both modeled rates (per second), far above any cell and the 750
 // req/s cap, so the model's products stay finite.
@@ -138,7 +140,7 @@ func measureBodySizes(ctx context.Context, maxSchemas int, timeout time.Duration
 	}
 	stores, err := dbbackend.Stores(ctx)
 	if err != nil {
-		return h, 0, err
+		return h, 0, measureFailed("listing the catalog", err)
 	}
 	var paths []string
 	for _, s := range stores {
@@ -214,7 +216,7 @@ func measureBodySizes(ctx context.Context, maxSchemas int, timeout time.Duration
 			return rows.Err()
 		})
 		if err != nil {
-			return h, read, err
+			return h, read, measureFailed("reading a mailbox", err)
 		}
 		// A schema moved, purged or being prepared since the listing is not read; a report
 		// without it would look complete. Counts only: a path names its user.
@@ -223,6 +225,20 @@ func measureBodySizes(ctx context.Context, maxSchemas int, timeout time.Duration
 		}
 	}
 	return h, read, nil
+}
+
+// measureFailed stands in for a database error, whose text can name a mailbox's schema or
+// table: a fixed message, the SQLSTATE when there is one, and the remedy.
+func measureFailed(stage string, err error) error {
+	msg := "body-size-histogram: the measurement failed while " + stage
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) {
+		msg += " (SQLSTATE " + pg.Code + ")"
+		if pg.Code == "57014" { // query_canceled: the statement timeout
+			msg += "; raise -statement-timeout or"
+		}
+	}
+	return errors.New(msg + "; run it again")
 }
 
 // modelThresholds prices each candidate threshold against the histogram: bodies at or over

@@ -193,6 +193,41 @@ func TestBodySizeHistogram(t *testing.T) {
 			t.Errorf("the refusal names %q", l)
 		}
 	}
+
+	// A mailbox table dropped after the listing fails with a fixed message and its SQLSTATE:
+	// never the driver's text, which names the schema, and no report.
+	var dropped string
+	for _, s := range stores {
+		if s.Path == "state/users/"+ids[1]+"/mailbox/mailbox.db" {
+			dropped = s.Schema
+		}
+	}
+	if dropped == "" {
+		t.Fatal("no schema for the second mailbox")
+	}
+	histogramListed = func() {
+		tx, err := dbbackend.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, "DROP TABLE "+dbbackend.QuoteIdent(dropped)+".messages CASCADE"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out.Reset()
+	err = runBodySizeHistogram([]string{"-corpus", "synthetic", "-mail-rate", "5", "-read-rate", "20"}, &out)
+	if err == nil || err.Error() != "body-size-histogram: the measurement failed while reading a mailbox (SQLSTATE 42P01); run it again" || out.Len() != 0 {
+		t.Fatalf("a table gone before its read: %v, printed %q", err, out.String())
+	}
+	for _, l := range append(leaks, "messages", "kypost_f_") {
+		if strings.Contains(err.Error(), l) {
+			t.Errorf("the failure names %q", l)
+		}
+	}
 }
 
 // Every malformed flag is refused before any database connection: on SQLite too, where a

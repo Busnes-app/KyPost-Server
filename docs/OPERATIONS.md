@@ -60,9 +60,11 @@ install and models each candidate `KYPOST_BODY_OBJECT_THRESHOLD`
 ([CONFIGURATION.md](CONFIGURATION.md)) against them. The hosted build runs it.
 It prints JSON aggregates (no org, mailbox or message identifier). Run it as the
 runtime role (the runtime `KYPOST_DATABASE_URL`) from the same image version as
-the servers: it refuses bad flags before connecting, then runs the same startup
-check as every other command (which creates the `citext` extension and the
-catalog if they are missing), and measures in read-only transactions.
+the servers: it refuses bad flags before connecting, then runs the database
+startup check (`dbbackend.Check`, which creates the `citext` extension and the
+catalog if they are missing), and measures in read-only transactions. A database
+error is reported as a fixed message with its SQLSTATE, never the driver's text,
+which can name a mailbox's schema; run it again.
 
 - `-corpus` (required): `synthetic` for generated test mail, `real` for
   customers' mail. The report carries it.
