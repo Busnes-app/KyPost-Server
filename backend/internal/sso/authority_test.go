@@ -504,7 +504,7 @@ func TestJSONAuthorityCommitSecurityAndMonotonicity(t *testing.T) {
 		}
 		curDir := curLife.Directory[key]
 
-		macKey, err := jsonAuthorityCommitMACKey()
+		macKey, err := jsonAuthorityCommitMACKey(false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -718,6 +718,75 @@ func TestJSONAuthorityCommitSecurityAndMonotonicity(t *testing.T) {
 		}
 		if _, err := os.Stat(commitPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("commit marker not removed after recovery: %v", err)
+		}
+	})
+
+	t.Run("update-creates-missing-mac-key-and-never-falls-back-silently", func(t *testing.T) {
+		secretDir := t.TempDir()
+		t.Setenv("SECRET_DIR", secretDir)
+		t.Setenv("TOTP_SECRET_KEY_FILE", "")
+		t.Setenv("PAIRING_SECRET", "")
+		keyPath := filepath.Join(secretDir, "totp-secret.key")
+		if _, err := os.Stat(keyPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected totp-secret.key absent before update: %v", err)
+		}
+
+		f := v3Fixture(t)
+		writeV2ForTest(t, f.config)
+		life := NewLifecycleStore(f.config).staged()
+		key := directoryKey(nativeIssuer, "one")
+		beforeLedger, err := life.loadNative()
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextRev := beforeLedger.Accounts[key].Revision + 1
+		inactive := false
+		user := DirectoryUser{
+			Schemas:    []string{"urn:ietf:params:scim:schemas:core:2.0:User"},
+			ID:         "one",
+			ExternalID: "one",
+			UserName:   "one",
+			Active:     &inactive,
+		}
+		user.Meta.Version = fmt.Sprintf(`W/"%d"`, nextRev)
+		ev := syncauth.Event{ID: "ev-create-key", Type: "user.deleted", At: time.Now()}
+		digest := EventDigest(ev.Type, []byte(`{"id":"one","active":false}`))
+
+		injected := errors.New("injected crash after ledger write")
+		jsonAuthorityAfterLedgerWriteHook = func() error { return injected }
+		t.Cleanup(func() { jsonAuthorityAfterLedgerWriteHook = nil })
+		if _, err := life.ApplyDirectoryUser(nativeIssuer, ev, user, digest, func() (bool, error) { return true, nil }); !errors.Is(err, injected) {
+			t.Fatalf("apply err = %v, want injected", err)
+		}
+		jsonAuthorityAfterLedgerWriteHook = nil
+
+		if _, err := os.Stat(keyPath); err != nil {
+			t.Fatalf("expected Update to create totp-secret.key: %v", err)
+		}
+		commitPath := filepath.Join(f.config, JSONAuthorityCommitFile)
+		if _, err := os.Stat(commitPath); err != nil {
+			t.Fatalf("expected commit marker after Update with freshly created key: %v", err)
+		}
+		dirState, known, err := life.Directory(nativeIssuer, "one")
+		if err != nil || !known || dirState.Active || dirState.Revision != nextRev {
+			t.Fatalf("recovered directory state = %+v (known=%v err=%v), want rev=%d active=false", dirState, known, err, nextRev)
+		}
+		if _, err := os.Stat(commitPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("commit marker not removed after recovery: %v", err)
+		}
+
+		// When the key path cannot be created (parent is a regular file), Update
+		// must fail closed rather than silently writing without a commit marker.
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TOTP_SECRET_KEY_FILE", filepath.Join(blocker, "totp-secret.key"))
+		user2 := user
+		user2.Meta.Version = fmt.Sprintf(`W/"%d"`, nextRev+1)
+		ev2 := syncauth.Event{ID: "ev-uncreatable-key", Type: "user.deleted", At: time.Now()}
+		if _, err := life.ApplyDirectoryUser(nativeIssuer, ev2, user2, EventDigest(ev2.Type, []byte(`{"id":"one","active":false,"n":2}`)), func() (bool, error) { return true, nil }); err == nil {
+			t.Fatal("expected error when totp-secret.key cannot be created")
 		}
 	})
 }

@@ -674,3 +674,59 @@ func TestSyncWebhookCreateDisabledInterleaveLeavesNoActiveMailboxOrAccount(t *te
 		})
 	}
 }
+
+// TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter proves that on the
+// bounded sync-webhook path, holding s.pairingMu (as native registration does)
+// causes user.mfa_reset and user.disabled webhooks to return 503 + Retry-After
+// within syncFenceBudget rather than blocking past KyIdentity's timeout.
+func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		eventType string
+		active    bool
+	}{
+		{name: "mfa_reset", eventType: "user.mfa_reset", active: true},
+		{name: "disabled", eventType: "user.updated", active: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+			srv := newDirectoryTestServer(t)
+			sub := "sub-pairing-mu-" + tc.name
+
+			seed := scimUser(sub, "pairingmu"+tc.name, true)
+			if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "seed-"+tc.name, 1, seed)); got != "applied" {
+				t.Fatalf("seed user = %q, want applied", got)
+			}
+
+			srv.pairingMu.Lock()
+			released := false
+			defer func() {
+				if !released {
+					srv.pairingMu.Unlock()
+				}
+			}()
+
+			start := time.Now()
+			rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "held-pairing-mu-"+tc.name, 2, scimUser(sub, "pairingmu"+tc.name, tc.active))
+			elapsed := time.Since(start)
+
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d (%s), want 503", rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatal("missing Retry-After header on 503")
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("elapsed = %v, want bounded near %v", elapsed, syncFenceBudget)
+			}
+
+			srv.pairingMu.Unlock()
+			released = true
+
+			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-pairing-mu-"+tc.name, 2, scimUser(sub, "pairingmu"+tc.name, tc.active))
+			if got := directoryStatus(t, retry); got != "applied" {
+				t.Fatalf("retry after pairingMu unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())
+			}
+		})
+	}
+}

@@ -1075,7 +1075,7 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 }
 
 func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool) error {
-	_, bounded := vol.LockDeadline(ctx)
+	deadline, bounded := vol.LockDeadline(ctx)
 	if bounded {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1086,7 +1086,36 @@ func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User,
 	// check through device commit. Keep deletion and subscriber rotation in the
 	// same critical section so the two credential paths cannot interleave; on
 	// replicas the user's pairing lock makes it one section across processes.
-	s.pairingMu.Lock()
+	// On bounded sync-webhook callers, honor vol.LockDeadline / ctx instead of
+	// blocking past KyIdentity's webhook timeout.
+	if bounded {
+		if !s.pairingMu.TryLock() {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return fmt.Errorf("pairing lock: %w: pairing mutex budget exhausted", state.ErrFenceWait)
+			}
+			timer := time.NewTimer(rem)
+			ticker := time.NewTicker(5 * time.Millisecond)
+			locked := false
+			for !locked {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					ticker.Stop()
+					return fmt.Errorf("pairing lock: %w", ctx.Err())
+				case <-timer.C:
+					ticker.Stop()
+					return fmt.Errorf("pairing lock: %w: pairing mutex budget exhausted", state.ErrFenceWait)
+				case <-ticker.C:
+					locked = s.pairingMu.TryLock()
+				}
+			}
+			timer.Stop()
+			ticker.Stop()
+		}
+	} else {
+		s.pairingMu.Lock()
+	}
 	defer s.pairingMu.Unlock()
 	var errs []error
 	if sessionsErr != nil {

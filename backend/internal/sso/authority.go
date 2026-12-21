@@ -150,12 +150,23 @@ func isJSONObject(b []byte) bool {
 	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed)
 }
 
-// jsonAuthorityCommitMACKey derives a per-install HMAC key from the existing
-// totp-secret.key in SECRET_DIR (outside CONFIG_DIR) mixed with PAIRING_SECRET
-// when configured in the environment (outside both the volume and backups).
-// It never creates a new key.
-func jsonAuthorityCommitMACKey() ([]byte, error) {
-	master, err := cryptutil.LoadKey(config.SecretFile("TOTP_SECRET_KEY_FILE", "totp-secret.key"))
+// jsonAuthorityCommitMACKey derives a per-install HMAC key from totp-secret.key
+// in SECRET_DIR (outside CONFIG_DIR) mixed with PAIRING_SECRET when configured
+// in the environment (outside both the volume and backups). When create is true
+// (used by jsonAuthority.Update), it calls LoadOrCreateKey so crash-atomicity
+// is always active even before NewServer runs; recovery passes create=false so
+// read paths never create key material.
+func jsonAuthorityCommitMACKey(create bool) ([]byte, error) {
+	keyPath := config.SecretFile("TOTP_SECRET_KEY_FILE", "totp-secret.key")
+	var (
+		master []byte
+		err    error
+	)
+	if create {
+		master, err = cryptutil.LoadOrCreateKey(keyPath)
+	} else {
+		master, err = cryptutil.LoadKey(keyPath)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +296,7 @@ func recoverJSONAuthorityCommit(lifePath string) error {
 	if err := json.Unmarshal(raw, &rec); err != nil || !isJSONObject(rec.Ledger) || !isJSONObject(rec.Life) || rec.MAC == "" {
 		return dropJSONAuthorityCommit(commitPath, "malformed")
 	}
-	macKey, err := jsonAuthorityCommitMACKey()
+	macKey, err := jsonAuthorityCommitMACKey(false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return dropJSONAuthorityCommit(commitPath, "mac_key_unavailable")
@@ -420,29 +431,27 @@ func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) erro
 			}
 		}
 		commitPath := filepath.Join(filepath.Dir(a.path), JSONAuthorityCommitFile)
-		wroteCommit := false
-		if macKey, macErr := jsonAuthorityCommitMACKey(); macErr == nil {
-			prevLedgerHash, _, err := fileSHA256Hex(ledgerPath)
-			if err != nil {
-				return err
-			}
-			prevLifeHash, _, err := fileSHA256Hex(a.path)
-			if err != nil {
-				return err
-			}
-			rec := jsonAuthorityCommit{
-				PrevLedgerSHA256: prevLedgerHash,
-				PrevLifeSHA256:   prevLifeHash,
-				Ledger:           ledgerBytes,
-				Life:             lifeBytes,
-			}
-			rec.MAC = hex.EncodeToString(computeJSONAuthorityCommitMAC(macKey, a.path, rec))
-			if err := fsutil.PersistJSONFile(commitPath, rec); err != nil {
-				return err
-			}
-			wroteCommit = true
-		} else if !errors.Is(macErr, os.ErrNotExist) {
-			return macErr
+		macKey, err := jsonAuthorityCommitMACKey(true)
+		if err != nil {
+			return err
+		}
+		prevLedgerHash, _, err := fileSHA256Hex(ledgerPath)
+		if err != nil {
+			return err
+		}
+		prevLifeHash, _, err := fileSHA256Hex(a.path)
+		if err != nil {
+			return err
+		}
+		rec := jsonAuthorityCommit{
+			PrevLedgerSHA256: prevLedgerHash,
+			PrevLifeSHA256:   prevLifeHash,
+			Ledger:           ledgerBytes,
+			Life:             lifeBytes,
+		}
+		rec.MAC = hex.EncodeToString(computeJSONAuthorityCommitMAC(macKey, a.path, rec))
+		if err := fsutil.PersistJSONFile(commitPath, rec); err != nil {
+			return err
 		}
 		if err := fsutil.AtomicWriteFile(ledgerPath, ledgerBytes, 0o600); err != nil {
 			return err
@@ -455,10 +464,7 @@ func (a jsonAuthority) Update(ctx context.Context, fn func(authorityWriter) erro
 		if err := fsutil.AtomicWriteFile(a.path, lifeBytes, 0o600); err != nil {
 			return err
 		}
-		if wroteCommit {
-			return removeJSONAuthorityCommit(commitPath)
-		}
-		return nil
+		return removeJSONAuthorityCommit(commitPath)
 	}
 	if t.ledger != nil {
 		if err := fsutil.PersistJSONFile(ledgerPath, *t.ledger); err != nil {

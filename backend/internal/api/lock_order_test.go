@@ -321,7 +321,7 @@ func mutexCall(call *ast.CallExpr) (lock, method string, ok bool) {
 		return "", "", false
 	}
 	switch sel.Sel.Name {
-	case "Lock", "RLock", "Unlock", "RUnlock":
+	case "Lock", "RLock", "TryLock", "Unlock", "RUnlock":
 	default:
 		return "", "", false
 	}
