@@ -91,6 +91,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": mailbox.ErrPoolFull.Error(), "ok": false})
 			return
 		}
+		if s.logger != nil && sendErr != nil {
+			s.logger.Error("native outbound submission not confirmed", "correlation_id", id, "reason", nativeSendErrorReason(sendErr))
+		}
 		message := "native submission was not confirmed; inspect this outbox job before resubmitting to avoid duplicates"
 		if errors.Is(sendErr, sso.ErrNativeOutboundStale) || errors.Is(sendErr, sso.ErrNativeProvisioning) {
 			message = "native sender authority changed; reload account and domain setup before sending"
@@ -300,4 +303,31 @@ func writeSafetyRefusal(w http.ResponseWriter, err error) {
 		return
 	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "not sent: safety checks are temporarily unavailable; try again shortly", "ok": false})
+}
+
+// nativeSendErrorReason maps an unconfirmed native send error to a bounded
+// static token for instance logs, never exposing provider text, paths or PII.
+func nativeSendErrorReason(err error) string {
+	switch {
+	case errors.Is(err, mailmsg.ErrDomainRelay):
+		return "domain_relay"
+	case errors.Is(err, sso.ErrNativeDomain):
+		return "domain_proof"
+	case errors.Is(err, sso.ErrNativeRestoreHold):
+		return "restore_hold"
+	case errors.Is(err, sso.ErrNativeOutboundStale):
+		return "stale_authority"
+	case errors.Is(err, sso.ErrNativeProvisioning):
+		return "provisioning"
+	case errors.Is(err, sso.ErrNativeOutboundHeld):
+		return "held"
+	case errors.Is(err, sso.ErrNativeOutboundSuppressed):
+		return "suppressed"
+	case errors.Is(err, mailbox.ErrCapacity):
+		return "capacity"
+	case errors.Is(err, mailbox.ErrOutbound):
+		return "outbox_storage"
+	default:
+		return "unconfirmed"
+	}
 }

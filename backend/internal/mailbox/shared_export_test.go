@@ -20,6 +20,10 @@ const SearchBatchBytes = searchBatchBytes
 
 func (s *Store) LabelsForTest(ctx context.Context) ([]string, error) { return s.labels(ctx) }
 
+func (s *Store) EditLabelForTest(ctx context.Context, id int64, label string, add bool) error {
+	return s.editFlags(ctx, "", id, nil, label, add)
+}
+
 func (s *Store) SetSeenForTest(ctx context.Context, folder string, id int64, seen bool) error {
 	return s.editFlags(ctx, folder, id, &seen, "", false)
 }

@@ -1,13 +1,19 @@
 package mailbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 // New growth (drafts and appends, imports, outgoing jobs) is refused inside
@@ -15,6 +21,7 @@ import (
 // already accepted by the receiving buffer still imports, replays still
 // answer and a Sent copy reserved at queue time still files.
 func TestMailboxWritesKeepTheDriveReserve(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "measures the local drive; on Postgres the server holds the data")
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "mailbox")
 	s := openTest(t, dir, testOwner, testLimits)
@@ -59,5 +66,63 @@ func TestMailboxWritesKeepTheDriveReserve(t *testing.T) {
 	must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, outboxTestJob())) // exact replay
 	if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); err != nil {
 		t.Fatalf("Sent copy refused after sending: %v", err)
+	}
+}
+
+// In Postgres table mode the mailbox lives in Postgres and object storage, so
+// the pod's local state directory has no per-user mailbox directory on disk.
+// Writes (drafts, QueueOutbound, and same-cell native-local imports) must not
+// statfs the absent local path and fail with ENOENT/ErrCapacity.
+func TestPostgresMailboxWritesIgnoreMissingLocalDir(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	db, err := volumes.Open(root, true)
+	must(t, err)
+	defer db.Close()
+	table, err := vol.NewTable(db, "state", vol.TableOptions{
+		MasterKey: bytes.Repeat([]byte{7}, 32),
+		Org:       func(context.Context, string) (string, error) { return "", nil },
+	})
+	must(t, err)
+	unmount, err := vol.Mount(root, table)
+	must(t, err)
+	defer unmount()
+
+	dir := filepath.Join(root, "users", "u-missing-local", "mailbox")
+	s := openTest(t, dir, testOwner, testLimits)
+	defer s.Close()
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected absent local dir in table mode, got err=%v", err)
+	}
+
+	defer func(orig func(string) (uint64, uint64, error)) { fsutil.DiskSpace = orig }(fsutil.DiskSpace)
+	fsutil.DiskSpace = func(path string) (uint64, uint64, error) {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(path, &st); err != nil {
+			return 0, 0, err
+		}
+		unit := uint64(st.Frsize)
+		if unit == 0 {
+			unit = uint64(st.Bsize)
+		}
+		return st.Bavail * unit, st.Blocks * unit, nil
+	}
+
+	draft := "From: one@example.test\r\nTo: b@outside.test\r\nSubject: draft\r\n\r\nsmall\r\n"
+	if _, err := s.Append(ctx, "Drafts", strings.NewReader(draft), true); err != nil {
+		t.Fatalf("Append on Postgres with missing local dir: %v", err)
+	}
+	if err := s.QueueOutbound(ctx, outboxMaster, outboxTestID, outboxTestJob()); err != nil {
+		t.Fatalf("QueueOutbound on Postgres with missing local dir: %v", err)
+	}
+	localReceipt := Receipt{
+		Gateway:    LocalDeliveryGateway,
+		Delivery:   "local-1",
+		Sender:     "a@example.test",
+		Recipients: []Recipient{{Address: "one@example.test", Generation: 1}},
+	}
+	if _, err := s.Import(ctx, localReceipt, strings.NewReader(draft)); err != nil {
+		t.Fatalf("native-local Import on Postgres with missing local dir: %v", err)
 	}
 }

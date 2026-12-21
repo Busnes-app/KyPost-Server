@@ -241,8 +241,10 @@ func (s *Store) importVerdictsShared(ctx context.Context, id int64) ([]ImportVer
 	return out, err
 }
 
+// clearImportVerdictShared fires mailbox_dirty, so it takes the write lock
+// (see tx).
 func (s *Store) clearImportVerdictShared(ctx context.Context, id int64) error {
-	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `DELETE FROM kypost_mail.import_verdicts WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`, s.org(), s.mbx(), id)
 		return err
 	})

@@ -143,8 +143,12 @@ func OpenShared(ctx context.Context, org string, owner Owner, limits Limits) (*S
 }
 
 // tx runs fn in a scoped transaction on this mailbox. lock takes the
-// mailbox's advisory write lock: multi-table mutations take it, flag edits
-// and reads do not (spec §3.3).
+// mailbox's advisory write lock: multi-table mutations and every write that
+// fires mailbox_dirty (labels, folder, body_state, draft, import_verdicts)
+// take it; seen and starred flips and reads do not (spec §3.3). Those writers lock the dirty
+// row and the parent mailboxes row in different orders (append bumps
+// next_message_id before its INSERT fires the trigger; an edit fires it
+// before changeShared), so only the lock keeps them from deadlocking.
 func (s *Store) tx(ctx context.Context, readOnly, lock bool, fn func(context.Context, pgx.Tx) error) error {
 	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
 }
@@ -670,9 +674,12 @@ func (s *Store) changesShared(ctx context.Context, after int64, limit int) ([]Ch
 }
 
 // updateShared is Update: seen/starred/labels of one live message, locked
-// FOR UPDATE; a seen/starred-only change stays a HOT update.
+// FOR UPDATE; a seen/starred-only change stays a HOT update. It takes the
+// write lock because it may change labels (see tx).
+// ponytail: even a seen/starred-only Update waits for the lock; split on a
+// pre-read if Update ever becomes a hot flag path (flags use editFlags).
 func (s *Store) updateShared(ctx context.Context, folder string, id int64, seen, starred bool, labels []string, data string) error {
-	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var oldSeen, oldStarred bool
 		var oldLabels string
 		err := tx.QueryRow(ctx, `SELECT seen, starred, labels FROM kypost_mail.messages
@@ -727,8 +734,9 @@ func (s *Store) setStarredShared(ctx context.Context, folder string, id int64, s
 }
 
 // editFlagsShared is editFlagsTx: seen and one label edit, folder "" for any.
+// A label edit takes the write lock (see tx); a seen-only flip does not.
 func (s *Store) editFlagsShared(ctx context.Context, folder string, id int64, seen *bool, label string, add bool) error {
-	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+	return s.tx(ctx, false, label != "", func(ctx context.Context, tx pgx.Tx) error {
 		return s.editFlagsSharedTx(ctx, tx, folder, id, seen, label, add)
 	})
 }
