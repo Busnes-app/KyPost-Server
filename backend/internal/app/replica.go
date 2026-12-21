@@ -55,7 +55,7 @@ func startReplica(ctx context.Context, d runDeps, role string) (id string, relea
 	if _, err = cryptutil.LoadOrCreateKey(totp); err == nil {
 		var keys map[string]string
 		if table {
-			keys = replicaSignerFiles(config.SecretDir())
+			keys = replicaSignerFiles(config.SecretDir(), false)
 		}
 		err = replica.CheckConfig(ctx, d.store, totp, keys)
 	}
@@ -217,7 +217,7 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) error {
 	}
 	var keys map[string]string
 	if table {
-		keys = replicaSignerFiles(config.SecretDir())
+		keys = replicaSignerFiles(config.SecretDir(), false)
 	}
 	if _, err := tenancy.LoadFeedbackSigner(config.SecretDir()); err != nil {
 		return err
@@ -262,16 +262,19 @@ func checkpointSQLite(logger *logging.Logger, roots ...string) {
 }
 
 // replicaSignerFiles are the key files every replica must hold byte for byte.
-// rls-scope.key signs shared_v2 capabilities and exists only once shared-v2
-// provision has loaded it, so it joins when present: a replica with other
-// bytes is refused, and one without it cannot sign at all.
-func replicaSignerFiles(secretDir string) map[string]string {
+// rls-scope.key signs shared_v2 capabilities. On the shared layout it is
+// always fingerprinted, so a replica without it fails the check by name (a
+// fingerprint ignores a key only one side has). On today's layout it exists
+// only once shared-v2 provision has loaded it, so it joins when present.
+// Every caller passes shared false: this build refuses a shared_v2 database
+// before here (dbbackend.ErrSharedLayout), and the cutover passes the layout.
+func replicaSignerFiles(secretDir string, shared bool) map[string]string {
 	keys := provisionedKeys(secretDir)
 	if strings.TrimSpace(os.Getenv(tenancy.FeedbackDKIMSelectorEnv)) != "" {
 		keys[tenancy.FeedbackDKIMKeyFile] = filepath.Join(secretDir, tenancy.FeedbackDKIMKeyFile)
 	}
 	p := filepath.Join(secretDir, dbbackend.ScopeKeyFile)
-	if _, err := os.Stat(p); err == nil {
+	if _, err := os.Stat(p); err == nil || shared {
 		keys[dbbackend.ScopeKeyFile] = p
 	}
 	return keys

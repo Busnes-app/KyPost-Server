@@ -17,6 +17,10 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
+// resolveLoginQ resolves a sign-in identity and binds the given capability
+// kind for it (kypost_volumes.sys_resolve_login).
+const resolveLoginQ = `SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_login($1, $2, '', $3)`
+
 // admitOpenMailboxShared is admitOpenMailboxTablePG on the shared_v2 layout
 // (KyPost database redesign PR 3b, spec §3.1 row 2). The per-user schemas'
 // catalog, pg_class and content checks become the mailbox's kypost_mail row
@@ -78,7 +82,9 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		b1.Queue(dbbackend.BootstrapBegin)
 		b1.Queue(`SELECT set_config('lock_timeout', $1, true)`, fmt.Sprintf("%dms", fenceWait.Milliseconds()))
 		b1.Queue(`SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock_shared($2)`, rootMeta.fenceKey, subFenceKey)
-		b1.Queue(`SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_login($1, $2, '')`, hint.SSOIssuer, hint.SSOSub)
+		// The resolver binds the account's primary mailbox (its ID is the
+		// account's) for step 2's mailbox row.
+		b1.Queue(resolveLoginQ, hint.SSOIssuer, hint.SSOSub, string(dbbackend.ScopeMailbox))
 		br1 := c.SendBatch(wait, &b1)
 		var org, scope string
 		err := func() error {
@@ -92,7 +98,11 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 			if _, err := br1.Exec(); err != nil {
 				return mapFenceBatchErr(ctx, wait, subFenceKind, err)
 			}
-			if err := br1.QueryRow().Scan(&org, &scope); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			rows, err := br1.Query()
+			if err != nil {
+				return err
+			}
+			if org, scope, _, err = dbbackend.ResolvedScope(rows); err != nil {
 				return err
 			}
 			return br1.Close()
@@ -106,28 +116,18 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		}
 
 		// 2. The mailbox row under its capability, then the account,
-		// authority and scope rows under the user's.
-		bindMailbox, mailboxArgs, err := dbbackend.Bind(dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: org, EntityID: mailboxID})
-		if err != nil {
-			return err
-		}
-		bindScope, scopeArgs, err := dbbackend.Bind(dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: userID})
-		if err != nil {
-			return err
-		}
+		// authority and scope rows under the user's: the resolver again,
+		// binding the scope. It refuses a transaction bound to another
+		// (org, entity), and must resolve to the same one.
 		var b2 pgx.Batch
-		b2.Queue(bindMailbox, mailboxArgs...)
 		b2.Queue(`SELECT issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token
  FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, mailboxID)
-		b2.Queue(bindScope, scopeArgs...)
+		b2.Queue(resolveLoginQ, hint.SSOIssuer, hint.SSOSub, string(dbbackend.ScopeState))
 		b2.Queue(rootMeta.volAuthQ, NativeRestoreHoldFile, NativeDomainsFile, prepRelPath, issuer, userID)
 		b2.Queue(`SELECT status, mail_source FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`, org, userID)
 		br2 := c.SendBatch(ctx, &b2)
 		defer br2.Close()
 
-		if _, err := br2.Exec(); err != nil {
-			return err
-		}
 		var box mailbox.Owner
 		var boxLimits mailbox.Limits
 		var boxStatus, namespace, refGen string
@@ -139,8 +139,14 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 			return err
 		}
 		box.Mailbox = mailboxID
-		if _, err := br2.Exec(); err != nil {
+		rows, err := br2.Query()
+		if err != nil {
 			return err
+		}
+		if org2, scope2, ok, err := dbbackend.ResolvedScope(rows); err != nil {
+			return err
+		} else if !ok || org2 != org || scope2 != userID {
+			return ErrNativeProvisioning
 		}
 		vrows, err := br2.Query()
 		if err != nil {

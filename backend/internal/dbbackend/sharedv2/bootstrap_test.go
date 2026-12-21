@@ -13,11 +13,12 @@ import (
 )
 
 // The bootstrap resolvers (#13, #14) map a credential to the opaque scope it
-// belongs to and nothing else: an unknown or expired key, a wrong issuer and
-// an account without an org binding all look the same, a bootstrap
-// transaction reads no tenant row until it binds the resolved scope, and
-// binding it reveals only that scope's rows.
-func TestBootstrapResolversAndBind(t *testing.T) {
+// belongs to and bind the transaction to exactly that scope, in SQL: an
+// unknown or expired key, a wrong issuer, an account without an org binding
+// and a key matching two bindings all look the same and bind nothing. The
+// runtime cannot bind a bootstrap transaction itself, nor move a resolved
+// one to another scope, and a bound transaction sees only its scope's rows.
+func TestBootstrapResolversBindOnlyWhatTheyResolve(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	ctx := context.Background()
 	now := time.Now().UnixMilli()
@@ -41,33 +42,46 @@ func TestBootstrapResolversAndBind(t *testing.T) {
 		}
 	}
 
-	// resolve runs q in a bootstrap transaction: BEGIN and the resolver in
-	// one batch, as a caller does.
-	resolve := func(q string, args ...any) (org, scope string) {
+	// bootstrap runs one bootstrap transaction: BEGIN and the queries in one
+	// batch, as a caller does. Each query's result is the resolved scope when
+	// it is a resolver, else what the transaction sees.
+	const visible = `SELECT (SELECT coalesce(string_agg(token_hash, ',' ORDER BY token_hash), '') FROM kypost_state.sessions),
+ (SELECT string_agg(path, ',' ORDER BY path) FROM kypost_volumes.documents)`
+	type step struct {
+		q    string
+		args []any
+	}
+	bootstrap := func(steps ...step) (got [][2]string, err error) {
 		t.Helper()
-		err := dbbackend.BootstrapConn(ctx, func(ctx context.Context, c *pgx.Conn) error {
+		err = dbbackend.BootstrapConn(ctx, func(ctx context.Context, c *pgx.Conn) error {
 			defer func() { _, _ = c.Exec(ctx, "ROLLBACK") }()
 			b := &pgx.Batch{}
 			b.Queue(dbbackend.BootstrapBegin)
-			b.Queue(q, args...)
+			for _, s := range steps {
+				b.Queue(s.q, s.args...)
+			}
 			br := c.SendBatch(ctx, b)
 			defer br.Close()
 			if _, err := br.Exec(); err != nil {
 				return err
 			}
-			err := br.QueryRow().Scan(&org, &scope)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
+			for range steps {
+				rows, err := br.Query()
+				if err != nil {
+					return err
+				}
+				a, b, _, err := dbbackend.ResolvedScope(rows)
+				if err != nil {
+					return err
+				}
+				got = append(got, [2]string{a, b})
 			}
-			return err
+			return nil
 		})
-		if err != nil {
-			t.Fatalf("%s %v: %v", q, args, err)
-		}
-		return org, scope
+		return got, err
 	}
 	const session = `SELECT org_id, scope_id FROM kypost_state.sys_resolve_session($1)`
-	const login = `SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_login($1, $2, $3)`
+	const login = `SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_login($1, $2, $3, $4)`
 	for _, c := range []struct {
 		name, q    string
 		args       []any
@@ -78,76 +92,108 @@ func TestBootstrapResolversAndBind(t *testing.T) {
 		{"expired session", session, []any{"old1"}, "", ""},
 		{"unknown session", session, []any{"nope"}, "", ""},
 		{"session of an unbound account", session, []any{"live3"}, "", ""},
-		{"sign-in by subject", login, []any{"https://id", "s1", ""}, "orgA", "u1"},
-		{"sign-in by username", login, []any{"", "", "alice"}, "orgA", "u1"},
-		{"wrong issuer", login, []any{"https://other", "s1", ""}, "", ""},
-		{"unknown subject, known username", login, []any{"https://id", "nope", "alice"}, "", ""},
-		{"unknown username", login, []any{"", "", "nobody"}, "", ""},
-		{"empty username", login, []any{"", "", ""}, "", ""},
-		{"unbound account", login, []any{"", "", "carol"}, "", ""},
+		{"sign-in by subject", login, []any{"https://id", "s1", "", "scope"}, "orgA", "u1"},
+		{"sign-in by username", login, []any{"", "", "alice", "scope"}, "orgA", "u1"},
+		{"sign-in for the mailbox", login, []any{"https://id", "s1", "", "mailbox"}, "orgA", "u1"},
+		{"wrong issuer", login, []any{"https://other", "s1", "", "scope"}, "", ""},
+		{"unknown subject, known username", login, []any{"https://id", "nope", "alice", "scope"}, "", ""},
+		{"unknown username", login, []any{"", "", "nobody", "scope"}, "", ""},
+		{"empty username", login, []any{"", "", "", "scope"}, "", ""},
+		{"unbound account", login, []any{"", "", "carol", "scope"}, "", ""},
 	} {
-		if org, scope := resolve(c.q, c.args...); org != c.org || scope != c.scope {
-			t.Errorf("%s: (%q, %q), want (%q, %q)", c.name, org, scope, c.org, c.scope)
+		got, err := bootstrap(step{c.q, c.args}, step{visible, nil})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got[0] != [2]string{c.org, c.scope} {
+			t.Errorf("%s: resolved %q, want (%q, %q)", c.name, got[0], c.org, c.scope)
+		}
+		// Bound, a scope capability sees that account's sessions and
+		// documents; a mailbox capability, and no capability, see platform
+		// documents only.
+		want := [2]string{"", "native-domains.json"}
+		if c.org == "orgA" && (len(c.args) < 4 || c.args[3] == "scope") {
+			want = [2]string{"live1,old1", "native-domains.json,users/u1/x.json"}
+		} else if c.org == "orgB" {
+			want = [2]string{"live2", "native-domains.json"}
+		}
+		if got[1] != want {
+			t.Errorf("%s: sees %q, want %q", c.name, got[1], want)
 		}
 	}
 
-	// Unbound, the transaction sees platform documents only; bound to the
-	// resolved scope, exactly that account's rows as well. Two round trips.
-	err := dbbackend.BootstrapConn(ctx, func(ctx context.Context, c *pgx.Conn) error {
-		b := &pgx.Batch{}
-		b.Queue(dbbackend.BootstrapBegin)
-		b.Queue(session, "live1")
-		b.Queue(`SELECT (SELECT count(*) FROM kypost_state.sessions), (SELECT count(*) FROM kypost_volumes.documents)`)
-		br := c.SendBatch(ctx, b)
-		var org, scope string
-		var sessions, docs int64
-		_, err := br.Exec()
-		if err == nil {
-			err = br.QueryRow().Scan(&org, &scope)
+	// Only the resolvers bind: the runtime cannot call the binder, and a
+	// resolved transaction cannot be moved to another (org, entity), by
+	// either resolver. The same identity may move between its own mailbox
+	// and scope capabilities, as admission does.
+	if _, err := bootstrap(step{`SELECT kypost_rls.bind_capability('scope', 'orgB', 'u2'), '', ''`, nil}); sqlState(err) != "42501" {
+		t.Errorf("binding without a resolver: %v, want 42501", err)
+	}
+	for _, c := range []struct {
+		name   string
+		second step
+	}{
+		{"another session", step{session, []any{"live2"}}},
+		{"another sign-in", step{login, []any{"https://id", "s2", "", "scope"}}},
+	} {
+		if _, err := bootstrap(step{session, []any{"live1"}}, c.second); sqlState(err) != "42501" {
+			t.Errorf("rebinding to %s: %v, want 42501", c.name, err)
 		}
-		if err == nil {
-			err = br.QueryRow().Scan(&sessions, &docs)
+	}
+	got, err := bootstrap(step{login, []any{"https://id", "s1", "", "mailbox"}}, step{login, []any{"https://id", "s1", "", "scope"}}, step{visible, nil})
+	if err != nil || got[2] != [2]string{"live1,old1", "native-domains.json,users/u1/x.json"} {
+		t.Errorf("mailbox then scope of one account: %q, %v", got, err)
+	}
+
+	// A caller never picks among rows: two rows are ErrResolverRows.
+	if _, err := bootstrap(step{`SELECT * FROM (VALUES ('orgA', 'u1'), ('orgB', 'u1')) AS v`, nil}); !errors.Is(err, dbbackend.ErrResolverRows) {
+		t.Errorf("two resolver rows: %v, want ErrResolverRows", err)
+	}
+	// Were a lookup key ever bound twice, the resolvers match nothing
+	// rather than pick an org. (Provisioning refuses a database without
+	// the unique keys; TestProvisionRequiresUniqueLookupKeys.)
+	for _, q := range []string{
+		`ALTER TABLE kypost_tenancy.user_orgs DROP CONSTRAINT user_orgs_pkey`,
+		`INSERT INTO kypost_tenancy.user_orgs (user_id, org_id) VALUES ('u1', 'orgB')`,
+	} {
+		if _, err := e.Super.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
 		}
-		if cerr := br.Close(); err == nil {
-			err = cerr
+	}
+	for _, s := range []step{{session, []any{"live1"}}, {login, []any{"", "", "alice", "scope"}}} {
+		got, err := bootstrap(s, step{visible, nil})
+		if err != nil || got[0] != [2]string{} || got[1] != [2]string{"", "native-domains.json"} {
+			t.Errorf("%v with two bindings: %q, %v; want no row and nothing bound", s.args, got, err)
 		}
-		if err != nil {
-			return err
+	}
+}
+
+// The documents table stores only canonical paths, so platform_read's
+// first-segment test cannot be sidestepped by spelling.
+func TestDocumentPathsAreCanonical(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	for _, path := range []string{"/users/u1/x.json", "Users/u1/x.json", "USERS/x", "Mailboxes/m/x", "PICKUP/x",
+		"a/../users/x", "./users/x", "users//x", "users/x/", "", "users/./x"} {
+		_, err := e.Super.Exec(ctx, `INSERT INTO kypost_volumes.documents (root, path, owner, body, updated_at) VALUES ('state', $1, NULL, '\x00', 0)`, path)
+		if sqlState(err) != "23514" {
+			t.Errorf("%q: %v, want a check violation", path, err)
 		}
-		if sessions != 0 || docs != 1 {
-			t.Errorf("unbound: %d sessions, %d documents visible, want 0 and the one platform document", sessions, docs)
+	}
+	for _, path := range []string{"users/u1/x.json", "usersx/y", "native-domains.json"} {
+		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_volumes.documents (root, path, owner, body, updated_at) VALUES ('state', $1, NULL, '\x00', 0)`, path); err != nil {
+			t.Errorf("%q: %v", path, err)
 		}
-		q, args, err := dbbackend.Bind(dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: scope})
-		if err != nil {
-			return err
-		}
-		b = &pgx.Batch{}
-		b.Queue(q, args...)
-		b.Queue(`SELECT pg_catalog.string_agg(token_hash, ',' ORDER BY token_hash) FROM kypost_state.sessions`)
-		b.Queue(`SELECT pg_catalog.string_agg(path, ',' ORDER BY path) FROM kypost_volumes.documents`)
-		b.Queue(`ROLLBACK`)
-		br = c.SendBatch(ctx, b)
-		defer br.Close()
-		if _, err := br.Exec(); err != nil {
-			return err
-		}
-		var tokens, paths string
-		if err := br.QueryRow().Scan(&tokens); err != nil {
-			return err
-		}
-		if err := br.QueryRow().Scan(&paths); err != nil {
-			return err
-		}
-		if tokens != "live1,old1" || paths != "native-domains.json,users/u1/x.json" {
-			t.Errorf("bound to u1: sessions %q, documents %q", tokens, paths)
-		}
-		_, err = br.Exec()
-		return err
-	})
-	if err != nil {
+	}
+}
+
+func TestPlatformDocumentsAreReadOnly(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_volumes.documents (root, path, owner, body, updated_at) VALUES
+ ('config', 'native-domains.json', NULL, '\x7b7d', 0), ('state', 'users/u1/x.json', 'u1', '\x00', 0)`); err != nil {
 		t.Fatal(err)
 	}
-
 	// The runtime role reads platform documents but never writes one: not at
 	// a platform path, not at a user, mailbox or pickup path, and a user
 	// document cannot be turned into one.
@@ -161,7 +207,7 @@ func TestBootstrapResolversAndBind(t *testing.T) {
 			t.Errorf("platform document at %s: %v, want 42501", path, err)
 		}
 	}
-	err = dbbackend.ScopedTx(ctx, u1, dbbackend.TxOptions{},
+	err := dbbackend.ScopedTx(ctx, u1, dbbackend.TxOptions{},
 		func(ctx context.Context, tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `UPDATE kypost_volumes.documents SET owner = NULL WHERE path = 'users/u1/x.json'`)
 			return err

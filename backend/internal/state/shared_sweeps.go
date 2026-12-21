@@ -57,11 +57,11 @@ func RoutingOwnerShared(ctx context.Context, kind, key string) (org, scope strin
 		return "", "", false, nil
 	}
 	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `SELECT org_id, scope_id FROM kypost_user_state.sys_lookup_routing_owner($1, $2)`, kind, key).Scan(&org, &scope)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+		rows, err := tx.Query(ctx, `SELECT org_id, scope_id FROM kypost_user_state.sys_lookup_routing_owner($1, $2)`, kind, key)
+		if err != nil {
+			return err
 		}
-		ok = err == nil
+		org, scope, ok, err = dbbackend.ResolvedScope(rows)
 		return err
 	})
 	return org, scope, ok, err
@@ -76,10 +76,11 @@ func RoutingOwnerShared(ctx context.Context, kind, key string) (org, scope strin
 // verified first. No runtime path calls it until the cutover.
 func SESMessageAccountShared(ctx context.Context, messageID string) (userID, orgID string, err error) {
 	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `SELECT org_id, scope_id FROM kypost_state.sys_resolve_relay_message($1)`, messageID).Scan(&orgID, &userID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+		rows, err := tx.Query(ctx, `SELECT org_id, scope_id FROM kypost_state.sys_resolve_relay_message($1)`, messageID)
+		if err != nil {
+			return err
 		}
+		orgID, userID, _, err = dbbackend.ResolvedScope(rows)
 		return err
 	})
 	return userID, orgID, err

@@ -2,7 +2,6 @@ package sso
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -22,11 +21,11 @@ import (
 func NativeAddressOwnerShared(ctx context.Context, address string) (org, mailbox string, ok bool, err error) {
 	address = strings.ToLower(strings.TrimSpace(address))
 	err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `SELECT org_id, mailbox_id FROM kypost_native_authority.sys_resolve_address($1, $2)`, address, PlusBase(address)).Scan(&org, &mailbox)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
+		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id FROM kypost_native_authority.sys_resolve_address($1, $2)`, address, PlusBase(address))
+		if err != nil {
+			return err
 		}
-		ok = err == nil
+		org, mailbox, ok, err = dbbackend.ResolvedScope(rows)
 		return err
 	})
 	return org, mailbox, ok, err

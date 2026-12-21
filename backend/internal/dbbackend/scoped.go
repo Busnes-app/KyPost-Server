@@ -324,11 +324,12 @@ const BootstrapBegin = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
 // transaction that starts with no capability, for a request that carries
 // only a credential (a session token, a sign-in identity). fn queues
 // BootstrapBegin at the head of its first batch, beside a bootstrap resolver
-// (kypost_state.sys_resolve_session, kypost_volumes.sys_resolve_login) that
-// returns the opaque scope the credential belongs to; it queues Bind for
-// exactly that scope at the head of its next batch and ends the transaction
-// with ROLLBACK, so resolving costs no round trip of its own. Until Bind, RLS
-// admits no tenant row. The connection is fully reset on release.
+// (kypost_state.sys_resolve_session, kypost_volumes.sys_resolve_login). The
+// resolver binds the transaction to the one scope the credential belongs to,
+// in SQL, and returns it (read it with ResolvedScope); the runtime cannot
+// bind a bootstrap transaction to anything else. fn ends the transaction with
+// ROLLBACK, so resolving costs no round trip of its own. Until a resolver
+// matches, RLS admits no tenant row. The connection is fully reset on release.
 func BootstrapConn(ctx context.Context, fn func(context.Context, *pgx.Conn) error) error {
 	sel := current()
 	if sel.err != nil {
@@ -348,19 +349,28 @@ func BootstrapConn(ctx context.Context, fn func(context.Context, *pgx.Conn) erro
 	})
 }
 
-// Bind returns the statement, to queue in a BootstrapConn batch, that binds
-// the transaction to s. s must be a scope a bootstrap resolver returned in this
-// transaction; Bind adds no authority the resolver did not grant.
-func Bind(s Scope) (string, []any, error) {
-	if err := s.check(); err != nil {
-		return "", nil, err
+// ErrResolverRows reports a resolver that returned more than one row; the
+// resolvers return at most one, so this never picks among them.
+var ErrResolverRows = errors.New("dbbackend: a bootstrap resolver returned more than one row")
+
+// ResolvedScope reads a resolver's result: the one (org, scope) a bootstrap
+// resolver bound, or a dispatch resolver returned, or ok false when it
+// matched nothing. More than one row is ErrResolverRows.
+func ResolvedScope(rows pgx.Rows) (org, scope string, ok bool, err error) {
+	defer rows.Close()
+	for rows.Next() {
+		if ok {
+			return "", "", false, ErrResolverRows
+		}
+		if err := rows.Scan(&org, &scope); err != nil {
+			return "", "", false, err
+		}
+		ok = true
 	}
-	key, err := signingKey()
-	if err != nil {
-		return "", nil, err
+	if err := rows.Err(); err != nil {
+		return "", "", false, err
 	}
-	q, args := bindSQL(key, s)
-	return q, args, nil
+	return org, scope, ok, nil
 }
 
 func beginScoped(c *pgx.Conn, s Scope, o TxOptions, exp int64, sig string) (string, error) {

@@ -192,3 +192,16 @@ func TestScopeKeyRotationRetiresTheOldKey(t *testing.T) {
 		t.Fatalf("a capability signed with the new key 2 read %d rows, want 2", n)
 	}
 }
+
+// The bootstrap resolvers rely on unique lookup keys; provisioning refuses a
+// database where one is missing, naming it.
+func TestProvisionRequiresUniqueLookupKeys(t *testing.T) {
+	e := setup(t)
+	if _, err := e.super.Exec(context.Background(), `ALTER TABLE kypost_volumes.accounts DROP CONSTRAINT accounts_username_key`); err != nil {
+		t.Fatal(err)
+	}
+	err := sharedv2.Provision(context.Background(), e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}})
+	if err == nil || !strings.Contains(err.Error(), "kypost_volumes.accounts needs a unique key on (username)") {
+		t.Fatalf("provisioning without a unique username: %v", err)
+	}
+}
