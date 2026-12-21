@@ -1,0 +1,123 @@
+package api
+
+import (
+	"context"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+)
+
+// The api's background sweeps on the shared_v2 layout (KyPost database
+// redesign PR 3c, spec §3.1 row 9). Each finds its work with one discovery
+// call instead of opening every mailbox or user store, then does the work
+// as the legacy sweep does. No runtime path calls them until the cutover.
+
+// orgUsagesShared is the storage report's per-org usage for chunk: photos and
+// held bytes as orgUsage counts them, and stored mail from one
+// sys_org_usage_totals call for the chunk instead of a read of every member
+// mailbox. Mail is read before held bytes, as orgUsage's per-mailbox path
+// reads them, so an import moving out of holding is never counted twice. An
+// org whose members cannot be read is returned in failed.
+func (s *Server) orgUsagesShared(ctx context.Context, h *ingress.Store, chunk []tenancy.StorageReportOrg, photos map[string]int64, mailboxesOf func(string) ([]sso.NativeMailbox, error)) (sums map[string]int64, failed []tenancy.StorageReportOrg, err error) {
+	ids := make([]string, len(chunk))
+	for i, org := range chunk {
+		ids[i] = org.ID
+	}
+	mail, err := mailbox.OrgUsageShared(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	var held map[string]int64
+	if h != nil {
+		if held, err = h.HeldBytesByMailbox(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+	sums = make(map[string]int64, len(chunk))
+	for _, org := range chunk {
+		total, ok := mail[org.ID].Bytes, true
+		for _, id := range org.UserIDs {
+			p, have := photos[id]
+			if !have {
+				if p, err = s.contactPhotoBytesUsed(id); err != nil {
+					ok = false
+					break
+				}
+			}
+			boxes, err := mailboxesOf(id)
+			if err != nil {
+				ok = false
+				break
+			}
+			total += p
+			for _, m := range boxes {
+				total += held[m.ID]
+			}
+		}
+		if !ok {
+			failed = append(failed, org)
+			continue
+		}
+		sums[org.ID] = total
+	}
+	return sums, failed, nil
+}
+
+// lookupUserByRouteShared is lookupUserByDevice and lookupUserBySubscriber on
+// the shared_v2 layout: one sys_lookup_routing_owner call instead of an
+// index rebuilt by rescanning every user store. kind is state.RouteDevice or
+// state.RouteSubscriber; the caller still verifies the device secret or the
+// pairing under the returned user's own scope.
+func (s *Server) lookupUserByRouteShared(ctx context.Context, kind, key string) (string, bool) {
+	_, scope, ok, err := state.RoutingOwnerShared(ctx, kind, key)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Error("routing owner lookup failed", "error", err.Error())
+		}
+		return "", false
+	}
+	return scope, ok
+}
+
+// sweepBodiesShared is sweepBodies on the shared_v2 layout: it visits only
+// the mailboxes with an object-body tombstone past retention
+// (sys_due_body_tombstones), each under its own capability.
+//
+// ponytail: the shared SweepBodies also retires expunged rows past
+// retention, and a mailbox whose bodies were all inline has no tombstone to
+// be found by; such retention needs its own discovery (a sys function over
+// an expunged_at index), which the cutover adds before enabling this sweep.
+func (s *Server) sweepBodiesShared(ctx context.Context, now time.Time) (deleted int) {
+	due, err := mailbox.DueBodyTombstonesShared(ctx, now, 1000)
+	if err != nil {
+		s.logger.Error("message body sweep could not list due mailboxes", "error", err.Error())
+		return 0
+	}
+	for _, m := range due {
+		if ctx.Err() != nil {
+			return deleted
+		}
+		a, ok, err := s.ssoLifecycle.NativeMailboxAssignment(m.Mailbox)
+		if err == nil && !ok {
+			continue
+		}
+		var box *mailbox.Store
+		if err == nil {
+			box, err = mailbox.OpenShared(ctx, m.Org, a.Owner, a.Limits)
+		}
+		if err == nil {
+			var n int
+			n, err = box.SweepBodies(ctx)
+			deleted += n
+			_ = box.Close()
+		}
+		if err != nil {
+			s.logger.Error("message body sweep failed for a mailbox", "target", m.Mailbox, "error", err.Error())
+		}
+	}
+	return deleted
+}
