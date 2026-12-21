@@ -678,8 +678,9 @@ func TestSyncWebhookCreateDisabledInterleaveLeavesNoActiveMailboxOrAccount(t *te
 // TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter proves that on the
 // bounded sync-webhook path, holding s.pairingMu (as native registration does)
 // causes user.mfa_reset and user.disabled webhooks to return 503 + Retry-After
-// within syncFenceBudget without revoking the user's active sessions, and that
-// retrying once pairingMu releases applies the event and revokes the session.
+// within syncFenceBudget without revoking the user's active sessions, bumping
+// the session revocation fence (revokedAt), or removing device credentials, and
+// that retrying once pairingMu releases applies the event and revokes all of them.
 func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -703,6 +704,15 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 			if err != nil {
 				t.Fatalf("lookup seeded user: %v", err)
 			}
+			deviceID, _ := pairNativeDevice(t, srv, seededUser.ID, "pairing-mu-device-"+tc.name)
+			store, err := srv.userStore(seededUser.ID)
+			if err != nil {
+				t.Fatalf("open user store: %v", err)
+			}
+			subBefore, err := store.GetOrCreateSubscriberID()
+			if err != nil {
+				t.Fatalf("subscriber id before: %v", err)
+			}
 			tok := "sess-pairing-mu-" + tc.name
 			srv.sessMu.Lock()
 			srv.sessions[tok] = Session{
@@ -710,7 +720,12 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 				IssuedAt:  time.Now(),
 				ExpiresAt: time.Now().Add(time.Hour),
 			}
+			revokedAtBefore := srv.revokedAt[seededUser.ID]
 			srv.sessMu.Unlock()
+			revMarkBefore, err := srv.revocationMark(context.Background())
+			if err != nil {
+				t.Fatalf("revocationMark before: %v", err)
+			}
 
 			srv.pairingMu.Lock()
 			released := false
@@ -734,12 +749,25 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 				t.Fatalf("elapsed = %v, want bounded near %v", elapsed, syncFenceBudget)
 			}
 
-			// The bounded 503 must not have revoked the user's active session.
+			// The bounded 503 must leave the session, revocation fence, and device credentials unchanged.
 			srv.sessMu.RLock()
 			_, stillPresent := srv.sessions[tok]
+			revokedAtAfter503 := srv.revokedAt[seededUser.ID]
 			srv.sessMu.RUnlock()
 			if !stillPresent {
 				t.Fatal("503 on held pairingMu prematurely revoked user session")
+			}
+			if revokedAtAfter503 != revokedAtBefore {
+				t.Fatalf("503 on held pairingMu bumped revokedAt: before=%d after=%d", revokedAtBefore, revokedAtAfter503)
+			}
+			if revoked, err := srv.revokedSince(context.Background(), seededUser.ID, revMarkBefore); err != nil || revoked {
+				t.Fatalf("503 on held pairingMu advanced revocation fence: revoked=%v err=%v", revoked, err)
+			}
+			if _, ok, err := store.GetNativeDevice(deviceID); err != nil || !ok {
+				t.Fatalf("503 on held pairingMu removed device credential: ok=%v err=%v", ok, err)
+			}
+			if subAfter503, err := store.GetOrCreateSubscriberID(); err != nil || subAfter503 != subBefore {
+				t.Fatalf("503 on held pairingMu rotated subscriber id: before=%q after=%q err=%v", subBefore, subAfter503, err)
 			}
 
 			srv.pairingMu.Unlock()
@@ -750,12 +778,154 @@ func TestSyncWebhookHeldPairingMutexAnswers503WithRetryAfter(t *testing.T) {
 				t.Fatalf("retry after pairingMu unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())
 			}
 
-			// Once the retry succeeds, the user's session must be revoked.
+			// Once the retry succeeds, the session, revocation fence, and device credentials must all be revoked.
 			srv.sessMu.RLock()
 			_, afterRetry := srv.sessions[tok]
+			revokedAtAfterRetry := srv.revokedAt[seededUser.ID]
 			srv.sessMu.RUnlock()
 			if afterRetry {
 				t.Fatal("user session survived successful revocation retry")
+			}
+			if revokedAtAfterRetry <= revokedAtBefore {
+				t.Fatalf("revokedAt did not advance after retry: before=%d after=%d", revokedAtBefore, revokedAtAfterRetry)
+			}
+			if revoked, err := srv.revokedSince(context.Background(), seededUser.ID, revMarkBefore); err != nil || !revoked {
+				t.Fatalf("revocation fence did not advance after retry: revoked=%v err=%v", revoked, err)
+			}
+			if _, ok, err := store.GetNativeDevice(deviceID); err != nil || ok {
+				t.Fatalf("device credential survived retry: ok=%v err=%v", ok, err)
+			}
+			if subAfterRetry, err := store.GetOrCreateSubscriberID(); err != nil || subAfterRetry == subBefore {
+				t.Fatalf("subscriber id did not rotate after retry: before=%q after=%q err=%v", subBefore, subAfterRetry, err)
+			}
+		})
+	}
+}
+
+// TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter proves that in
+// shared/PostgreSQL mode, when local s.pairingMu is acquired and the
+// cross-replica holdUserPairing lock times out against syncFenceBudget, the
+// bounded sync-webhook returns 503 + Retry-After with the shared session,
+// revocation fence, and device credentials all unchanged, and revokes them once
+// the cross-replica lock releases and the sender retries.
+func TestSyncWebhookHeldSharedPairingLockAnswers503WithRetryAfter(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	for _, tc := range []struct {
+		name      string
+		eventType string
+		active    bool
+	}{
+		{name: "mfa_reset", eventType: "user.mfa_reset", active: true},
+		{name: "disabled", eventType: "user.updated", active: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setSyncFenceBudgetForTest(t, 150*time.Millisecond)
+			srv := newDirectoryTestServer(t)
+			srv.UseSharedState(srv.globalStore)
+			issuer := srv.ssoStore.Load().IssuerURL
+			sub := "sub-shared-pairing-" + tc.name
+
+			seed := scimUser(sub, "sharedpair"+tc.name, true)
+			if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "seed-shared-"+tc.name, 1, seed)); got != "applied" {
+				t.Fatalf("seed user = %q, want applied", got)
+			}
+			seededUser, err := srv.users.GetBySSOSubIssuer(issuer, sub)
+			if err != nil {
+				t.Fatalf("lookup seeded user: %v", err)
+			}
+			deviceID, _ := pairNativeDevice(t, srv, seededUser.ID, "shared-pairing-device-"+tc.name)
+			store, err := srv.userStore(seededUser.ID)
+			if err != nil {
+				t.Fatalf("open user store: %v", err)
+			}
+			subBefore, err := store.GetOrCreateSubscriberID()
+			if err != nil {
+				t.Fatalf("subscriber id before: %v", err)
+			}
+			tok := "sess-shared-pairing-" + tc.name
+			if err := srv.putSharedSession(context.Background(), tok, Session{
+				UserID:    seededUser.ID,
+				IssuedAt:  time.Now(),
+				ExpiresAt: time.Now().Add(time.Hour),
+			}); err != nil {
+				t.Fatalf("seed shared session: %v", err)
+			}
+			revGenBefore, err := srv.shared.RevocationGen(context.Background(), seededUser.ID)
+			if err != nil {
+				t.Fatalf("RevocationGen before: %v", err)
+			}
+			revMarkBefore, err := srv.revocationMark(context.Background())
+			if err != nil {
+				t.Fatalf("revocationMark before: %v", err)
+			}
+
+			// Hold only the cross-replica pairing advisory lock so local pairingMu
+			// is acquired first and holdUserPairing times out inside the budget.
+			releasePairing, err := srv.shared.Hold(context.Background(), "pairing:"+seededUser.ID)
+			if err != nil {
+				t.Fatalf("hold cross-replica pairing lock: %v", err)
+			}
+			released := false
+			defer func() {
+				if !released {
+					releasePairing()
+				}
+			}()
+
+			start := time.Now()
+			rec := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "held-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
+			elapsed := time.Since(start)
+
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d (%s), want 503", rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatal("missing Retry-After header on 503")
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("elapsed = %v, want bounded near %v", elapsed, syncFenceBudget)
+			}
+
+			// The bounded 503 must leave the shared session, revocation fence, and device credentials unchanged.
+			if _, stillPresent, err := srv.lookupSession(context.Background(), tok); err != nil || !stillPresent {
+				t.Fatalf("503 on held cross-replica pairing lock prematurely revoked shared session: present=%v err=%v", stillPresent, err)
+			}
+			if revGenAfter503, err := srv.shared.RevocationGen(context.Background(), seededUser.ID); err != nil || revGenAfter503 != revGenBefore {
+				t.Fatalf("503 on held cross-replica pairing lock bumped RevocationGen: before=%d after=%d err=%v", revGenBefore, revGenAfter503, err)
+			}
+			if revoked, err := srv.revokedSince(context.Background(), seededUser.ID, revMarkBefore); err != nil || revoked {
+				t.Fatalf("503 on held cross-replica pairing lock advanced revocation fence: revoked=%v err=%v", revoked, err)
+			}
+			if _, ok, err := store.GetNativeDevice(deviceID); err != nil || !ok {
+				t.Fatalf("503 on held cross-replica pairing lock removed device credential: ok=%v err=%v", ok, err)
+			}
+			if subAfter503, err := store.GetOrCreateSubscriberID(); err != nil || subAfter503 != subBefore {
+				t.Fatalf("503 on held cross-replica pairing lock rotated subscriber id: before=%q after=%q err=%v", subBefore, subAfter503, err)
+			}
+
+			releasePairing()
+			released = true
+
+			retry := postDirectoryWithContext(t, context.Background(), srv, testSyncKey, tc.eventType, "retry-shared-pairing-"+tc.name, 2, scimUser(sub, "sharedpair"+tc.name, tc.active))
+			if got := directoryStatus(t, retry); got != "applied" {
+				t.Fatalf("retry after cross-replica pairing unlock = %q (code=%d body=%s), want applied", got, retry.Code, retry.Body.String())
+			}
+
+			// Once the retry succeeds, the shared session, revocation fence, and device credentials must all be revoked.
+			if _, afterRetry, err := srv.lookupSession(context.Background(), tok); err != nil || afterRetry {
+				t.Fatalf("shared session survived successful revocation retry: present=%v err=%v", afterRetry, err)
+			}
+			if revGenAfterRetry, err := srv.shared.RevocationGen(context.Background(), seededUser.ID); err != nil || revGenAfterRetry <= revGenBefore {
+				t.Fatalf("RevocationGen did not advance after retry: before=%d after=%d err=%v", revGenBefore, revGenAfterRetry, err)
+			}
+			if revoked, err := srv.revokedSince(context.Background(), seededUser.ID, revMarkBefore); err != nil || !revoked {
+				t.Fatalf("revocation fence did not advance after retry: revoked=%v err=%v", revoked, err)
+			}
+			if _, ok, err := store.GetNativeDevice(deviceID); err != nil || ok {
+				t.Fatalf("device credential survived retry: ok=%v err=%v", ok, err)
+			}
+			if subAfterRetry, err := store.GetOrCreateSubscriberID(); err != nil || subAfterRetry == subBefore {
+				t.Fatalf("subscriber id did not rotate after retry: before=%q after=%q err=%v", subBefore, subAfterRetry, err)
 			}
 		})
 	}
