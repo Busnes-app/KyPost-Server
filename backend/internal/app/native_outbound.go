@@ -219,14 +219,14 @@ func drainOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, mail
 // layout (KyPost database redesign PR 3c, spec §3.1 row 9): discovery is one
 // sys_pending_outbox_mailboxes call naming only the mailboxes with a due
 // delivery, instead of every mailbox's catalog stamp and outbox probe, and
-// each is drained as the legacy loop drains it, four at a time. A mailbox
-// whose only work is in flight is left to its submitter. No runtime path
-// calls it until the cutover.
+// each is passed to drain (the legacy loop's drainOutbox), four at a time. A
+// mailbox whose only work is in flight is left to its submitter. No runtime
+// path calls it until the cutover.
 //
 // ponytail: one call of at most outboxSharedLimit mailboxes per pass; more
 // due mailboxes than that wait for the next 30 s tick. Upgrade path: page on
 // (org, mailbox) once the function takes a cursor.
-func outboxPassShared(ctx context.Context, d runDeps, sender sso.NativeOutbound, now time.Time) error {
+func outboxPassShared(ctx context.Context, now time.Time, drain func(ctx context.Context, mailboxID string)) error {
 	pending, err := mailbox.PendingOutboxShared(ctx, now, outboxSharedLimit)
 	if err != nil {
 		return err
@@ -247,7 +247,7 @@ func outboxPassShared(ctx context.Context, d runDeps, sender sso.NativeOutbound,
 		go func(mailboxID string) {
 			defer workers.Done()
 			defer func() { <-slots }()
-			drainOutbox(ctx, d, sender, mailboxID)
+			drain(ctx, mailboxID)
 		}(p.Mailbox)
 	}
 	return nil

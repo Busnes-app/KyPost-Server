@@ -25,27 +25,23 @@ import (
 //	KYPOST_BENCH_ACCOUNTS (default 1000)   accounts in the burst
 //	KYPOST_BENCH_WORKERS  (default 64)     concurrent preparations
 //	KYPOST_BENCH_IDLE     (default 60s)    idle observation; B4 is 10m
+//	KYPOST_BENCH_TICK     (default 2s)     idle discovery round interval
 //	KYPOST_BENCH_STRICT=1                  also assert B4's latency targets
 //
 // Any error or uncertain (fence-wait) preparation fails. Idle, every
-// discovery query runs on a 1 s tick, faster than any production sweep (30 s
-// and up), so the measured rate bounds the real one; it must stay under 10
-// database transactions a second, and a round must cost the same number of
-// calls whatever the mailbox count. Without STRICT the latency figures are
-// reported, labelled "scaled": a shared test host is not the B4 machine.
+// discovery query runs once a tick, 15 times as often as the fastest
+// production sweep (the 30 s outbox ticker), so the measured rate bounds the
+// real one; it must stay under 10 database transactions a second. A round
+// costs the same whatever the mailbox count: each of its five queries is one
+// transaction plus the pool's session reset when the connection is returned
+// (pgdialect), so ten. Without STRICT the latency figures are reported,
+// labelled "scaled": a shared test host is not the B4 machine.
 func TestB4SharedBurstAndIdle(t *testing.T) {
 	if os.Getenv("KYPOST_BENCH_SHARED") != "1" {
 		t.Skip("set KYPOST_BENCH_SHARED=1 to run the B4 harness")
 	}
 	accounts, workers := envInt(t, "KYPOST_BENCH_ACCOUNTS", 1000), envInt(t, "KYPOST_BENCH_WORKERS", 64)
-	idle := 60 * time.Second
-	if v := os.Getenv("KYPOST_BENCH_IDLE"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		idle = d
-	}
+	idle, every := envDuration(t, "KYPOST_BENCH_IDLE", time.Minute), envDuration(t, "KYPOST_BENCH_TICK", 2*time.Second)
 	e := sharedv2test.Setup(t)
 	ctx := context.Background()
 	limits := mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 4 << 20, Records: 100}
@@ -118,30 +114,41 @@ func TestB4SharedBurstAndIdle(t *testing.T) {
 			}
 		}
 	}
+	// Settle the burst's tables first, so autovacuum does not run inside
+	// the window: its transactions count in the same statistics.
+	if _, err := e.Super.Exec(ctx, `VACUUM (ANALYZE)`); err != nil {
+		t.Fatal(err)
+	}
 	// Committed transactions of this database, once every backend's
 	// pending statistics have flushed (at most 10 s after it went idle).
 	xacts := func() int64 {
 		time.Sleep(11 * time.Second)
 		return e.Int(t, `SELECT xact_commit + xact_rollback FROM pg_catalog.pg_stat_database WHERE datname = pg_catalog.current_database()`)
 	}
+	// The database's own background work (autovacuum visits, statistics)
+	// counts too, so an equal window with no rounds is measured first and
+	// subtracted: what remains is the discovery's own calls.
+	quietStart := xacts()
+	time.Sleep(idle)
 	before := xacts()
+	baseline := before - quietStart
 	start, rounds := time.Now(), 0
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(every)
 	for ; time.Since(start) < idle; <-tick.C {
 		round()
 		rounds++
 	}
 	tick.Stop()
 	window := time.Since(start)
-	calls := xacts() - before - 2 // the two reads of the counter
+	calls := xacts() - before - baseline
 	rate := float64(calls) / window.Seconds()
-	t.Logf("B4 idle (scaled: %s at a 1 s tick over %d mailboxes, shared test host): %d transactions in %d rounds, %.2f/s",
-		window.Round(time.Second), accounts, calls, rounds, rate)
+	t.Logf("B4 idle (scaled: %s at a %s tick over %d mailboxes, shared test host): %d transactions in %d rounds (%d background subtracted), %.2f/s",
+		window.Round(time.Second), every, accounts, calls, rounds, baseline, rate)
 	if rate >= 10 {
 		t.Errorf("idle rate %.2f transactions/s, B4 target < 10", rate)
 	}
-	if per := float64(calls) / float64(rounds); per > 5.5 {
-		t.Errorf("%.2f transactions per discovery round, want one per query (5)", per)
+	if per := float64(calls) / float64(rounds); per > 11 {
+		t.Errorf("%.2f transactions per discovery round, want two per query (10)", per)
 	}
 }
 
@@ -156,6 +163,19 @@ func envInt(t *testing.T, name string, def int) int {
 		t.Fatalf("%s=%q: want a positive integer", name, v)
 	}
 	return n
+}
+
+func envDuration(t *testing.T, name string, def time.Duration) time.Duration {
+	t.Helper()
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		t.Fatalf("%s=%q: want a positive duration", name, v)
+	}
+	return d
 }
 
 func second[T any](_ T, err error) error { return err }

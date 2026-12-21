@@ -108,7 +108,6 @@ github.com/Busnes-app/kypost-server/backend/internal/mailbox.DirtyMailboxesShare
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.DueBodyTombstonesShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.OrgUsageShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.PendingOutboxShared
-github.com/Busnes-app/kypost-server/backend/internal/processor.oooAddressOrgShared
 github.com/Busnes-app/kypost-server/backend/internal/processor.sharedQuiet.load
 github.com/Busnes-app/kypost-server/backend/internal/processor.sharedQuiet.setQuiet
 github.com/Busnes-app/kypost-server/backend/internal/processor.sharedQuiet.skip

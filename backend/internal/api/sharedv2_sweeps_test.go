@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -57,5 +59,21 @@ func TestOrgUsagesSharedSumsEachOrg(t *testing.T) {
 	}
 	if _, ok := sums["orgC"]; ok || len(failed) != 1 || failed[0].ID != "orgC" {
 		t.Errorf("unreadable org: sums %v, failed %v", sums, failed)
+	}
+
+	// Push routing names the subscriber's account and nothing for a miss;
+	// with no body tombstone due, the body sweep opens no mailbox.
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.scopes SET subscriber_id = 'sub-3' WHERE scope_id = 'u3'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		key, user string
+	}{{"sub-3", "u3"}, {"sub-unknown", ""}, {"", ""}} {
+		if user, ok := srv.lookupUserByRouteShared(ctx, state.RouteSubscriber, c.key); user != c.user || ok != (c.user != "") {
+			t.Errorf("subscriber %q: (%q, %t), want %q", c.key, user, ok, c.user)
+		}
+	}
+	if n := srv.sweepBodiesShared(ctx, time.Now()); n != 0 {
+		t.Errorf("body sweep with nothing due deleted %d", n)
 	}
 }
