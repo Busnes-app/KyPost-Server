@@ -1,8 +1,8 @@
--- Spec §4.1 Layer 2.3: the nine audited SECURITY DEFINER system and purge
--- functions. Each is owned by kypost_sysfn, pins search_path = pg_catalog,
--- schema-qualifies every relation and function, and returns no body,
--- subject, sender, header or PII. #1-#6 are executable by kypost; #7-#9 only
--- by kypost_purge.
+-- Spec §4.1 Layer 2.3: the audited SECURITY DEFINER system and purge
+-- functions, nine from the spec plus #10 (PR 2b retention). Each is owned by
+-- kypost_sysfn, pins search_path = pg_catalog, schema-qualifies every
+-- relation and function, and returns no body, subject, sender, header or
+-- PII. #1-#6 and #10 are executable by kypost; #7-#9 only by kypost_purge.
 
 -- Purge evidence columns (§4.2): the four-state lifecycle and the hash of the
 -- signed order that authorized the row. Legacy rows carry no hash, so no
@@ -416,5 +416,73 @@ BEGIN
         v_rows := v_rows + v_n;
     END LOOP;
     RETURN v_rows;
+END
+$fn$;
+
+-- #10: retires one mailbox's finished rows past BodyRetention (30 days), the
+-- mailbox being the one the caller's verified mailbox capability names:
+--  - outbox jobs whose every delivery is accepted or failed, with no Sent
+--    copy still reserved and no accounting work left, created before then;
+--  - messages expunged before then (body_state 0) that no remaining job's
+--    Sent copy names and no object body still backs: the row goes with its
+--    imported/verdict/replacement/junk/shared-read rows. Its receipt keeps
+--    only the replay identity (gateway, delivery, digest, ID): the envelope
+--    is cleared, so a late gateway retry is still recognized, never stored.
+-- At most p_limit of each per call; the usage and mailbox_dirty triggers
+-- fire as for any delete. No row locks: neither state can be left once
+-- reached, and a Sent copy named concurrently fails the delete on its FK
+-- (the next call retries).
+CREATE OR REPLACE FUNCTION kypost_mail.sys_retire_mailbox_rows(p_limit INTEGER)
+RETURNS TABLE (messages BIGINT, jobs BIGINT)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_org    TEXT;
+    v_mbx    TEXT;
+    v_cutoff BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT - 2592000;
+    v_jobs   TEXT[];
+    v_ids    BIGINT[];
+BEGIN
+    SELECT c.org_id, c.mailbox_id INTO v_org, v_mbx FROM kypost_rls.verified_mailbox_cap() AS c;
+    IF v_org IS NULL OR v_mbx IS NULL THEN
+        RAISE EXCEPTION 'no verified mailbox capability' USING ERRCODE = '42501';
+    END IF;
+    SELECT COALESCE(pg_catalog.array_agg(d.id), '{}') INTO v_jobs FROM (
+        SELECT o.id FROM kypost_mail.outbox AS o
+        WHERE o.org_id = v_org AND o.mailbox_id = v_mbx AND o.created_at < v_cutoff AND o.sent_reserved = 0
+          AND NOT EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS d
+                          WHERE d.org_id = o.org_id AND d.mailbox_id = o.mailbox_id AND d.job = o.id
+                            AND d.state NOT IN ('accepted', 'failed'))
+          AND NOT EXISTS (SELECT 1 FROM kypost_mail.outbox_feedback AS f
+                          WHERE f.org_id = o.org_id AND f.mailbox_id = o.mailbox_id AND f.job = o.id)
+        ORDER BY o.created_at, o.id
+        LIMIT GREATEST(p_limit, 0)
+    ) AS d;
+    DELETE FROM kypost_mail.outbox_independent WHERE org_id = v_org AND mailbox_id = v_mbx AND job = ANY (v_jobs);
+    DELETE FROM kypost_mail.outbox_deliveries WHERE org_id = v_org AND mailbox_id = v_mbx AND job = ANY (v_jobs);
+    DELETE FROM kypost_mail.outbox WHERE org_id = v_org AND mailbox_id = v_mbx AND id = ANY (v_jobs);
+
+    SELECT COALESCE(pg_catalog.array_agg(d.id), '{}') INTO v_ids FROM (
+        SELECT m.id FROM kypost_mail.messages AS m
+        WHERE m.org_id = v_org AND m.mailbox_id = v_mbx AND m.body_state = 0 AND m.expunged_at < v_cutoff
+          AND NOT EXISTS (SELECT 1 FROM kypost_mail.outbox AS o
+                          WHERE o.org_id = m.org_id AND o.mailbox_id = m.mailbox_id AND o.sent_id = m.id)
+          AND NOT EXISTS (SELECT 1 FROM kypost_mail.bodies AS b
+                          WHERE b.org_id = m.org_id AND b.mailbox_id = m.mailbox_id AND b.message_id = m.id)
+        ORDER BY m.expunged_at, m.id
+        LIMIT GREATEST(p_limit, 0)
+    ) AS d;
+    DELETE FROM kypost_mail.shared_reads WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    DELETE FROM kypost_mail.imported WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    DELETE FROM kypost_mail.import_verdicts WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    DELETE FROM kypost_mail.incoming_replacements WHERE org_id = v_org AND mailbox_id = v_mbx
+        AND (source_id = ANY (v_ids) OR replacement_id = ANY (v_ids));
+    DELETE FROM kypost_mail.message_junk_links WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    DELETE FROM kypost_mail.message_junk_fences WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    DELETE FROM kypost_mail.message_bodies WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    UPDATE kypost_mail.receipts SET envelope = '' WHERE org_id = v_org AND mailbox_id = v_mbx AND message_id = ANY (v_ids);
+    DELETE FROM kypost_mail.messages WHERE org_id = v_org AND mailbox_id = v_mbx AND id = ANY (v_ids);
+    RETURN QUERY SELECT pg_catalog.cardinality(v_ids)::BIGINT, pg_catalog.cardinality(v_jobs)::BIGINT;
 END
 $fn$;

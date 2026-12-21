@@ -76,8 +76,8 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 12 { // 3 verifiers + the 9 audited system/purge functions
-		t.Errorf("%d SECURITY DEFINER functions, want 12", definers)
+	if definers != 13 { // 3 verifiers + the 10 audited system/purge functions
+		t.Errorf("%d SECURITY DEFINER functions, want 13", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
@@ -131,6 +131,40 @@ CREATE INDEX mailboxes_org_active ON kypost_mail.mailboxes (org_id) INCLUDE (rec
 	}
 	if strings.Contains(def, "INCLUDE") || !strings.Contains(def, "(org_id) WHERE (status = 'active'::text)") {
 		t.Fatalf("mailboxes_org_active did not converge: %s", def)
+	}
+}
+
+// A database provisioned before PR 2b (receipts bound to messages, no
+// expunged_at) converges on re-provisioning.
+func TestProvisionConvergesRetentionSchema(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if _, err := e.super.Exec(ctx, `ALTER TABLE kypost_mail.receipts DROP CONSTRAINT receipts_mailbox_fkey;
+ALTER TABLE kypost_mail.receipts ADD FOREIGN KEY (org_id, mailbox_id, message_id)
+    REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT;
+DROP INDEX kypost_mail.messages_expunged;
+ALTER TABLE kypost_mail.messages DROP COLUMN expunged_at`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, e.purgePriv.Public().(ed25519.PublicKey))
+	var fks []string
+	rows, err := e.super.Query(ctx, `SELECT conname || ' ' || confrelid::regclass::text FROM pg_constraint
+ WHERE conrelid = 'kypost_mail.receipts'::regclass AND contype = 'f' ORDER BY 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var fk string
+		if err := rows.Scan(&fk); err != nil {
+			t.Fatal(err)
+		}
+		fks = append(fks, fk)
+	}
+	if strings.Join(fks, ",") != "receipts_mailbox_fkey kypost_mail.mailboxes" {
+		t.Fatalf("receipts foreign keys = %v", fks)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM pg_attribute WHERE attrelid = 'kypost_mail.messages'::regclass AND attname = 'expunged_at'`); n != 1 {
+		t.Fatal("expunged_at was not added")
 	}
 }
 

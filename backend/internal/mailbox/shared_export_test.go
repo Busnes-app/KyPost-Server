@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"testing"
 )
 
 // Hooks for the external shared_v2 tests (shared_test.go), which import the
@@ -24,3 +25,23 @@ func (s *Store) SetSeenForTest(ctx context.Context, folder string, id int64, see
 }
 
 const SharedListLiveSQL = sharedListLive
+
+var (
+	OutboxTestJob    = outboxTestJob
+	IndependentJob   = independentJob
+	OutboxMaster     = outboxMaster
+	OutboxGeneration = outboxGeneration
+)
+
+const OutboxTestID = outboxTestID
+
+var LargeRaw = largeRaw
+
+// FakeObjectBodiesForTest installs a fake object store for every store
+// opened after it; keys lists one mailbox's objects.
+func FakeObjectBodiesForTest(t *testing.T) (keys func(mailbox string) []string) {
+	f := objectBodiesOnHetzner(t)
+	return func(mbx string) []string { return f.keys(t, Owner{Mailbox: mbx}) }
+}
+
+func (s *Store) LegacyHandleForTest() error { return s.db.PingContext(context.Background()) }

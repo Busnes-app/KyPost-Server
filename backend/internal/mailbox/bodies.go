@@ -266,8 +266,12 @@ func (s *Store) tombstone(ctx context.Context, tx *sql.Tx, id int64) error {
 // SweepBodies deletes this mailbox's objects that a tombstone older than BodyRetention
 // names, and those no row has named for BodyRetention since the sweep first saw them (a
 // write whose row never committed, or a row a restore dropped). Clocks are the database's.
-// The elected api-sweepers worker runs it.
+// The elected api-sweepers worker runs it. On the shared layout it first
+// retires the mailbox's rows past BodyRetention (RetireExpunged).
 func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
+	if _, _, err := s.RetireExpunged(ctx); err != nil {
+		return 0, err
+	}
 	if s.objects == nil {
 		return 0, nil
 	}
@@ -276,14 +280,17 @@ func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
 		return 0, err
 	}
 	var now int64
-	if err := s.db.QueryRowContext(ctx, "SELECT "+s.epoch()).Scan(&now); err != nil {
-		return 0, err
+	var live map[string]struct{}
+	var tombstones, orphans map[string]int64
+	if s.shared != nil {
+		now, live, tombstones, orphans, err = s.sweepSnapshotShared(ctx)
+	} else if err = s.db.QueryRowContext(ctx, "SELECT "+s.epoch()).Scan(&now); err == nil {
+		live, tombstones, orphans, err = s.loadSweepSnapshot(ctx)
 	}
-	cutoff := now - int64(BodyRetention/time.Second)
-	live, tombstones, orphans, err := s.loadSweepSnapshot(ctx)
 	if err != nil {
 		return 0, err
 	}
+	cutoff := now - int64(BodyRetention/time.Second)
 	for _, key := range keys {
 		object := strings.TrimPrefix(key, s.bodyPrefix)
 		if _, isLive := live[object]; isLive {
@@ -295,7 +302,11 @@ func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
 		} else if seenAt, isOrphan := orphans[object]; isOrphan && seenAt > cutoff {
 			continue
 		}
-		drop, err := s.judge(ctx, object, now, cutoff)
+		judge := s.judge
+		if s.shared != nil {
+			judge = s.judgeShared
+		}
+		drop, err := judge(ctx, object, now, cutoff)
 		if err != nil {
 			return deleted, err
 		}
@@ -304,6 +315,14 @@ func (s *Store) SweepBodies(ctx context.Context) (deleted int, err error) {
 		}
 		if err := s.objects.Remove(ctx, key, 1); err != nil {
 			return deleted, err
+		}
+		// The tombstone and orphan marker go only once the object is gone.
+		if s.shared != nil {
+			if err := s.forgetObjectShared(ctx, object); err != nil {
+				return deleted, err
+			}
+			deleted++
+			continue
 		}
 		if _, err := s.db.ExecContext(ctx, "DELETE FROM body_tombstones WHERE object=?", object); err != nil {
 			return deleted, err

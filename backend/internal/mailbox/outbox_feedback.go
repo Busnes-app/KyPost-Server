@@ -30,6 +30,9 @@ type OutboundFeedback struct {
 }
 
 func (s *Store) PendingOutboundFeedback(ctx context.Context, id string) ([]OutboundFeedback, error) {
+	if s.shared != nil {
+		return s.pendingOutboundFeedbackShared(ctx, id)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT f.sequence,f.id,d.state FROM outbox_feedback f
  LEFT JOIN outbox_deliveries d ON d.job=f.job AND d.sequence=f.sequence WHERE f.job=? ORDER BY f.sequence LIMIT 101`, id)
 	if err != nil {
@@ -54,6 +57,9 @@ func (s *Store) PendingOutboundFeedback(ctx context.Context, id string) ([]Outbo
 // AcknowledgeOutboundFeedback follows the shared ledger's idempotent commit.
 // A crash before this deletion leaves accounting work, never an SMTP claim.
 func (s *Store) AcknowledgeOutboundFeedback(ctx context.Context, master []byte, id string, sequence int, feedbackID string) error {
+	if s.shared != nil {
+		return s.acknowledgeOutboundFeedbackShared(ctx, master, id, sequence, feedbackID)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

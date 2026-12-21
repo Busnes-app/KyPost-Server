@@ -12,6 +12,9 @@ func (s *Store) ListShared(ctx context.Context, member, folder string, before in
 	if err != nil {
 		return nil, err
 	}
+	if s.shared != nil {
+		return s.listSharedShared(ctx, member, folder, before, limit)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.sender,m.at_utc,m.seen FROM shared_reads r
 		JOIN messages m ON m.id=r.message_id WHERE r.member=? AND m.folder=? AND m.raw IS NOT NULL
 		AND (CAST(? AS BIGINT)=0 OR r.message_id<?) ORDER BY r.message_id DESC LIMIT ?`, member, folder, before, before, limit)
@@ -32,6 +35,9 @@ func (s *Store) ListShared(ctx context.Context, member, folder string, before in
 
 // SharedFolders reveals no folder that has only other recipients' mail.
 func (s *Store) SharedFolders(ctx context.Context, member string) ([]string, error) {
+	if s.shared != nil {
+		return s.sharedFoldersShared(ctx, member)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT m.folder FROM shared_reads r JOIN messages m
 		ON m.id=r.message_id WHERE r.member=? AND m.raw IS NOT NULL ORDER BY m.folder LIMIT 1000`, member)
 	if err != nil {
@@ -55,6 +61,9 @@ func (s *Store) RawShared(ctx context.Context, member, folder string, id int64) 
 	folder, err := normalizeFolder(folder)
 	if err != nil {
 		return nil, err
+	}
+	if s.shared != nil {
+		return s.rawSharedShared(ctx, member, folder, id)
 	}
 	opts := sql.TxOptions{ReadOnly: true}
 	if s.postgres {

@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS message_junk_fences (
 `
 
 func (s *Store) ReportCopy(ctx context.Context, id int64) (string, error) {
+	if s.shared != nil {
+		return s.reportCopyShared(ctx, id)
+	}
 	var cid string
 	err := s.db.QueryRowContext(ctx, "SELECT copy_id FROM messages WHERE id=? AND raw IS NOT NULL", id).Scan(&cid)
 	return cid, err
@@ -31,6 +34,9 @@ type JunkChange struct {
 }
 
 func (s *Store) ApplyJunk(ctx context.Context, j JunkChange) (string, error) {
+	if s.shared != nil {
+		return s.applyJunkShared(ctx, j)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
@@ -109,6 +115,9 @@ func (s *Store) ApplyJunk(ctx context.Context, j JunkChange) (string, error) {
 // SharedJunkRevision binds a selected source folder to a change watermark.
 // No user-provided folder name needs to be retained in the work queue.
 func (s *Store) SharedJunkRevision(ctx context.Context, member, folder string, id int64) (int64, error) {
+	if s.shared != nil {
+		return s.sharedJunkRevisionShared(ctx, member, folder, id)
+	}
 	var rev int64
 	err := s.db.QueryRowContext(ctx, `SELECT (SELECT coalesce(max(revision),0) FROM changes)
  FROM messages m JOIN shared_reads r ON r.message_id=m.id

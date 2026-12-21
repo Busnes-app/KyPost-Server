@@ -59,6 +59,9 @@ func (c *Client) ExportCount(ctx context.Context, folders []string) (int, error)
 	}
 	total := 0
 	for _, folder := range folders {
+		if c.store.shared != nil {
+			return c.store.exportCountShared(ctx, folders)
+		}
 		var n int
 		if err := c.store.db.QueryRowContext(ctx, "SELECT count(*) FROM messages WHERE folder=? AND raw IS NOT NULL", folder).Scan(&n); err != nil {
 			return 0, err
@@ -101,28 +104,52 @@ func (c *Client) Export(ctx context.Context, folders []string, fn func(ExportMes
 	return nil
 }
 
+// exportRow is one exported message's ID, stored date and receipt envelope.
+type exportRow struct {
+	id           int64
+	at, envelope string
+}
+
 func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]ExportMessage, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.at_utc,coalesce((SELECT envelope FROM receipts WHERE message_id=m.id LIMIT 1),'') FROM messages m WHERE m.folder=? AND m.raw IS NOT NULL AND m.id>? ORDER BY m.id LIMIT ?`, folder, after, exportPage)
+	var page []exportRow
+	var err error
+	if s.shared != nil {
+		page, err = s.exportPageShared(ctx, folder, after)
+	} else {
+		page, err = s.exportRows(ctx, folder, after)
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []ExportMessage{}
-	for rows.Next() {
-		m := ExportMessage{Folder: folder}
-		var at, envelope string
-		if err = rows.Scan(&m.ID, &at, &envelope); err != nil {
-			return nil, err
-		}
-		m.At, _ = time.Parse(time.RFC3339, at)
-		if envelope != "" {
+	for _, row := range page {
+		m := ExportMessage{ID: row.id, Folder: folder}
+		m.At, _ = time.Parse(time.RFC3339, row.at)
+		if row.envelope != "" {
 			var r Receipt
-			if err = json.Unmarshal([]byte(envelope), &r); err != nil {
+			if err = json.Unmarshal([]byte(row.envelope), &r); err != nil {
 				return nil, err
 			}
 			m.Sender = r.Sender
 		}
 		out = append(out, m)
+	}
+	return out, nil
+}
+
+func (s *Store) exportRows(ctx context.Context, folder string, after int64) ([]exportRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.at_utc,coalesce((SELECT envelope FROM receipts WHERE message_id=m.id LIMIT 1),'') FROM messages m WHERE m.folder=? AND m.raw IS NOT NULL AND m.id>? ORDER BY m.id LIMIT ?`, folder, after, exportPage)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []exportRow
+	for rows.Next() {
+		var r exportRow
+		if err = rows.Scan(&r.id, &r.at, &r.envelope); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

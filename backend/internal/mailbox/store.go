@@ -22,7 +22,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -622,12 +621,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 	}
 	defer s.release(ctx, pending)
 	if s.shared != nil {
-		isPGP := sealed
-		if !isPGP {
-			if p, err := imapadapter.ParseRawContent(raw); err == nil {
-				isPGP = p.Content.PGPEncrypted
-			}
-		}
+		isPGP := sealed || pgpBody(raw)
 		if err := s.checkReserve(int64(len(raw)), true); err != nil {
 			return 0, err
 		}

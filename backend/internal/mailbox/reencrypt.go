@@ -44,6 +44,9 @@ func (c *Client) ListFolderMessageUIDs(ctx context.Context, folder string, after
 	if limit <= 0 {
 		return nil, nil
 	}
+	if c.store.shared != nil {
+		return c.store.listFolderIDsShared(ctx, folder, int64(afterUID), limit)
+	}
 	rows, err := c.store.db.QueryContext(
 		ctx,
 		"SELECT id FROM messages WHERE folder=? AND raw IS NOT NULL AND id>? ORDER BY id ASC LIMIT ?",
@@ -98,6 +101,9 @@ func (c *Client) ReplaceRawMessageCAS(ctx context.Context, folder string, uid in
 	}
 	if int64(len(newRaw)) > c.store.limits.MessageBytes {
 		return 0, mailmsg.ErrMessageTooLarge
+	}
+	if c.store.shared != nil {
+		return c.replaceRawCASShared(ctx, folder, uid, expectedSHA256, newRaw)
 	}
 
 	tx, err := c.store.db.BeginTx(ctx, nil)
@@ -212,6 +218,9 @@ func (c *Client) MessagesAfter(ctx context.Context, after int64, limit int) ([]R
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
 		return nil, err
+	}
+	if c.store.shared != nil {
+		return c.store.messagesAfterShared(ctx, after, limit)
 	}
 	rows, err := c.store.db.QueryContext(ctx, "SELECT folder,id FROM messages WHERE raw IS NOT NULL AND id>? AND (id IN (SELECT message_id FROM receipts) OR id IN (SELECT message_id FROM imported)) ORDER BY id LIMIT ?", after, limit)
 	if err != nil {
