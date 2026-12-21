@@ -447,8 +447,8 @@ func TestOutboxDiscoveryIndependentOfMailboxDirty(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	sharedStore(t, "mbxA")
 	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, 'mbxA', 'j1', '\x00', 0, 1)`, org)
-	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxA', 'j1', 1, 'queued')`, org)
-	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_feedback (org_id, mailbox_id, job, sequence, id) VALUES ($1, 'mbxA', 'j1', 1, 'f')`, org)
+	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxA', 'j1', 0, 'queued')`, org)
+	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_feedback (org_id, mailbox_id, job, sequence, id) VALUES ($1, 'mbxA', 'j1', 0, 'f')`, org)
 	if dirty(t, e, "mbxA") != 0 {
 		t.Fatal("outbox writes woke the poller")
 	}

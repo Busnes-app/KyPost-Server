@@ -25,7 +25,7 @@ func TestOutboxPassSharedDrainsOnlyDueMailboxes(t *testing.T) {
 	}
 	for _, q := range []string{
 		`INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ('orgA', 'due', 'j1', '\x00', 0, 0)`,
-		`INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ('orgA', 'due', 'j1', 1, 'queued')`,
+		`INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ('orgA', 'due', 'j1', 0, 'queued')`,
 		`INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ('orgA', 'sent', 'j2', '\x00', 1, 1)`,
 		`INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ('orgA', 'sent', 'j2', 0, 'accepted')`,
 		`INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ('orgA', 'feedback', 'j3', '\x00', 0, 0)`,

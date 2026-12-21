@@ -39,7 +39,7 @@ func TestSharedSweepDiscovery(t *testing.T) {
 
 	// Outbox: a queued delivery is due; the quiet mailbox is absent.
 	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, 'mbxA', 'j1', '\x00', 0, 0)`, org)
-	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxA', 'j1', 1, 'queued')`, org)
+	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxA', 'j1', 0, 'queued')`, org)
 	pending, err := mailbox.PendingOutboxShared(ctx, time.Now(), 10)
 	if err != nil || len(pending) != 1 || pending[0].Mailbox != "mbxA" || !pending[0].Due {
 		t.Fatalf("pending outbox %+v, %v", pending, err)
@@ -56,6 +56,41 @@ func TestSharedSweepDiscovery(t *testing.T) {
 	pending, err = mailbox.PendingOutboxShared(ctx, time.Now(), 10)
 	if err != nil || len(pending) != 2 || pending[1].Mailbox != "mbxA" || pending[1].Due || !pending[1].Active {
 		t.Fatalf("pending outbox %+v, %v; want mbxA in flight after mbxQ", pending, err)
+	}
+	// A later delivery due by time is sendable only like the legacy query
+	// says: while its job's sequence 0 is unaccepted and the job is not
+	// independent it is not due; accepting sequence 0, or marking the job
+	// independent, makes it due.
+	mbxADue := func() bool {
+		t.Helper()
+		pending, err := mailbox.PendingOutboxShared(ctx, time.Now(), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range pending {
+			if p.Mailbox == "mbxA" {
+				return p.Due
+			}
+		}
+		return false
+	}
+	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, 'mbxA', 'j3', '\x00', 0, 0)`, org)
+	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state, next_attempt) VALUES ($1, 'mbxA', 'j3', 0, 'queued', $2), ($1, 'mbxA', 'j3', 1, 'retryable', 0)`, org, time.Now().Add(time.Hour).Unix())
+	if mbxADue() {
+		t.Fatal("a later delivery behind an unaccepted sequence 0 is reported due")
+	}
+	asRuntime(t, "mbxA", `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting' WHERE org_id = $1 AND mailbox_id = 'mbxA' AND job = 'j3' AND sequence = 0`, org)
+	if mbxADue() {
+		t.Fatal("a later delivery behind a submitting sequence 0 is reported due")
+	}
+	asRuntime(t, "mbxA", `UPDATE kypost_mail.outbox_deliveries SET state = 'accepted' WHERE org_id = $1 AND mailbox_id = 'mbxA' AND job = 'j3' AND sequence = 0`, org)
+	if !mbxADue() {
+		t.Fatal("a later delivery after an accepted sequence 0 is not reported due")
+	}
+	asRuntime(t, "mbxA", `UPDATE kypost_mail.outbox_deliveries SET state = 'queued' WHERE org_id = $1 AND mailbox_id = 'mbxA' AND job = 'j3' AND sequence = 0`, org)
+	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_independent (org_id, mailbox_id, job) VALUES ($1, 'mbxA', 'j3')`, org)
+	if !mbxADue() {
+		t.Fatal("a later delivery of an independent job is not reported due")
 	}
 
 	// Tombstones: only those past body retention, one entry per mailbox.

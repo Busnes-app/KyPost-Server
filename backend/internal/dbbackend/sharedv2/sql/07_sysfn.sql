@@ -55,9 +55,10 @@ AS $fn$
 $fn$;
 
 -- #2: a mailbox has due work when the legacy pendingOutbound query would
--- return a job: a queued or retryable delivery whose attempt is due, or an
--- accepted delivery whose job still holds a Sent reservation or has
--- feedback pending. Each source is pending-only (a partial index or rows
+-- return a job: a queued or retryable delivery whose attempt is due and
+-- which may be sent (its job is independent, it is sequence 0, or the job's
+-- sequence 0 is accepted; primary-key lookups), or an accepted delivery
+-- whose job still holds a Sent reservation or has feedback pending. Each source is pending-only (a partial index or rows
 -- deleted when done), so the scan follows outstanding work, not history.
 -- Mailboxes with due work sort first, so the limit never drops one for a
 -- mailbox that is only in flight.
@@ -69,7 +70,14 @@ AS $fn$
     SELECT w.org_id, w.mailbox_id, pg_catalog.bool_or(w.due), pg_catalog.bool_or(w.active)
     FROM (
         SELECT od.org_id, od.mailbox_id,
-               od.state IN ('queued', 'retryable') AND od.next_attempt <= p_now, od.state = 'submitting'
+               od.state IN ('queued', 'retryable') AND od.next_attempt <= p_now
+                   AND (od.sequence = 0
+                        OR EXISTS (SELECT 1 FROM kypost_mail.outbox_independent AS i
+                                   WHERE i.org_id = od.org_id AND i.mailbox_id = od.mailbox_id AND i.job = od.job)
+                        OR EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS p
+                                   WHERE p.org_id = od.org_id AND p.mailbox_id = od.mailbox_id AND p.job = od.job
+                                     AND p.sequence = 0 AND p.state = 'accepted')),
+               od.state = 'submitting'
         FROM kypost_mail.outbox_deliveries AS od
         WHERE od.state IN ('queued', 'retryable', 'submitting')
         UNION ALL
