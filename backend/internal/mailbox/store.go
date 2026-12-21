@@ -49,8 +49,8 @@ type Limits struct {
 // plus 1 MiB). Exempt paths pass exempt: their bytes are already accounted.
 // Exact replays and idempotent re-commits return before reaching it.
 func (s *Store) checkReserve(n int64, exempt bool) error {
-	if exempt {
-		return nil
+	if exempt || s.postgres {
+		return nil // on Postgres storage lives in the DB and object store, not s.dir
 	}
 	if err := fsutil.CheckDriveReserve(s.dir, 2*n+1<<20); err != nil {
 		return fmt.Errorf("%w: %w", ErrCapacity, err)
