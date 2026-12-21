@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -359,6 +360,17 @@ func TestSharedStateFailsClosed(t *testing.T) {
 		"TakeLease":  func() error { _, err := a.TakeLease(ctx, "k", "h", time.Minute); return err }(),
 	} {
 		if err == nil || !strings.Contains(err.Error(), "shared_v2") {
+			t.Errorf("%s on a scope store: %v", name, err)
+		}
+	}
+	// A scope has no directory: what would derive a fence pool or sweep files
+	// from one fails closed, naming the scope, even run from inside STATE_DIR.
+	t.Chdir(os.Getenv("STATE_DIR"))
+	for name, err := range map[string]error{
+		"HoldFences":      func() error { _, _, err := a.HoldFences(ctx, []state.Fence{{Name: "fence:sso-lifecycle"}}); return err }(),
+		"SealAllPushAuth": a.SealAllPushAuth(ctx),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "shared_v2") || !strings.Contains(err.Error(), "orgA/userA") {
 			t.Errorf("%s on a scope store: %v", name, err)
 		}
 	}

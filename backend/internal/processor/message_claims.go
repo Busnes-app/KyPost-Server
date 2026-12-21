@@ -36,7 +36,7 @@ type messageClaims struct {
 }
 
 type claimed struct {
-	store *state.Store
+	store *state.Store // nil: a shared_v2 claim, a lease of the root store
 	key   string
 }
 
@@ -58,7 +58,13 @@ func (c *messageClaims) take(store *state.Store, userID, messageID string) (leas
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	beforeClaim()
-	if won, err := store.TakeLease(ctx, lease.Key, lease.Holder, lease.Window); err != nil || !won {
+	take := store.TakeLease
+	if store.Shared() {
+		// A shared_v2 scope store holds no coordination tables: the claim is
+		// a lease of the root store, which the scope's record renews.
+		take, store = state.TakeLeaseShared, nil
+	}
+	if won, err := take(ctx, lease.Key, lease.Holder, lease.Window); err != nil || !won {
 		return nil, false
 	}
 	c.held = append(c.held, claimed{store, lease.Key})
@@ -69,7 +75,11 @@ func (c *messageClaims) take(store *state.Store, userID, messageID string) (leas
 func (c *messageClaims) release() {
 	for _, h := range c.held {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = h.store.UndoReplay(ctx, h.key, c.token)
+		if h.store == nil {
+			_ = state.UndoReplayShared(ctx, h.key, c.token)
+		} else {
+			_ = h.store.UndoReplay(ctx, h.key, c.token)
+		}
 		cancel()
 	}
 }

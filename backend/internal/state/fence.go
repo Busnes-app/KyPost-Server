@@ -203,7 +203,11 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 		return cmp.Or(cmp.Compare(rank[a.Name], rank[b.Name]), strings.Compare(a.Name, b.Name))
 	})
 	top := rank[set[len(set)-1].Name]
-	schema, _, err := dbbackend.SchemaName(filepath.Join(s.baseDir, "state.db"))
+	base, err := s.base()
+	if err != nil {
+		return nil, nil, err
+	}
+	schema, _, err := dbbackend.SchemaName(filepath.Join(base, "state.db"))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -222,7 +226,7 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 	}
 	wait, cancelWait := context.WithDeadline(ctx, deadline)
 	defer cancelWait()
-	pool, err := fencePool(s.baseDir)
+	pool, err := fencePool(base)
 	if err != nil {
 		return nil, nil, err
 	}
