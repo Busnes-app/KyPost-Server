@@ -151,11 +151,13 @@ test('list decryption of a few hundred messages keeps the page responsive', asyn
   const rows = page.locator('.inbox-row');
   await expect(rows).toHaveCount(20, { timeout: 30_000 });
   const firstRenderMs = Date.now() - navigated;
-  await rows.filter({ hasText: 'Morgan' }).locator('.inbox-unit').click();
+  const report = { firstLoad: { inboxStatus: inboxResponse.status(), inboxResponseMs: inboxMs, rowsVisibleMs: firstRenderMs } };
+  // Attach now, so the first-load numbers survive a later failure.
+  await info.attach('list-first-load.json', { body: JSON.stringify(report.firstLoad, null, 2), contentType: 'application/json' });
+  await rows.filter({ hasText: 'Morgan' }).locator('.inbox-unit').click({ timeout: 10_000 });
   await unlockVault(page);
   await page.locator('.email-reader-backdrop').getByRole('button', { name: 'Close', exact: true }).click();
 
-  const report = { firstLoad: { inboxStatus: inboxResponse.status(), inboxResponseMs: inboxMs, rowsVisibleMs: firstRenderMs } };
   for (const pageNo of [1, 2]) {
     if (pageNo > 1) await page.getByRole('navigation', { name: 'Email pages' }).getByRole('button', { name: String(pageNo), exact: true }).click();
     const started = Date.now();

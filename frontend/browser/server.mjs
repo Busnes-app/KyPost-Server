@@ -42,9 +42,12 @@ if (process.env.KYPOST_BROWSER_IMAP_REPO) {
     }
     // KYPOST_BROWSER_LIST_COPIES=N first adds N copies of each placeholder-subject
     // fixture, for the list-decrypt performance check in message-protection.spec.mjs.
+    // Copies are dated a day earlier so the three originals (Morgan included) stay
+    // on page 1 of the newest-first list.
+    const older = (wire) => wire.replace(/^Date: .*$/m, 'Date: Tue, 1 Dec 2026 16:21:00 +0000');
     for (let i = 0; i < Number(process.env.KYPOST_BROWSER_LIST_COPIES || 0); i++) {
-      addMessage(mailbox, 'INBOX', wires.arrival);
-      addMessage(mailbox, 'INBOX', wires.legacy);
+      addMessage(mailbox, 'INBOX', older(wires.arrival));
+      addMessage(mailbox, 'INBOX', older(wires.legacy));
     }
     for (const wire of Object.values(wires)) addMessage(mailbox, 'INBOX', wire);
     const imap = createServer(tls, (socket) => {
