@@ -54,11 +54,13 @@ func OrgUsageShared(ctx context.Context, orgs []string) (map[string]Usage, error
 }
 
 // PendingOutboxShared lists up to limit mailboxes with outbox work at now
-// (sys_pending_outbox_mailboxes): Due ones first, then by org and mailbox.
-func PendingOutboxShared(ctx context.Context, now time.Time, limit int) ([]PendingOutbox, error) {
+// after the keyset after, ordered by org and mailbox
+// (sys_pending_outbox_mailboxes). The zero MailboxRef starts at the first;
+// the last one returned is the next page's after.
+func PendingOutboxShared(ctx context.Context, now time.Time, after MailboxRef, limit int) ([]PendingOutbox, error) {
 	var out []PendingOutbox
 	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id, has_due, has_active FROM kypost_mail.sys_pending_outbox_mailboxes($1, $2)`, now.Unix(), limit)
+		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id, has_due, has_active FROM kypost_mail.sys_pending_outbox_mailboxes($1, $2, $3, $4)`, now.Unix(), after.Org, after.Mailbox, limit)
 		if err != nil {
 			return err
 		}

@@ -452,7 +452,7 @@ func TestOutboxDiscoveryIndependentOfMailboxDirty(t *testing.T) {
 	if dirty(t, e, "mbxA") != 0 {
 		t.Fatal("outbox writes woke the poller")
 	}
-	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.sys_pending_outbox_mailboxes(extract(epoch FROM now())::bigint, 10) WHERE mailbox_id = 'mbxA' AND has_due`); n != 1 {
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.sys_pending_outbox_mailboxes(extract(epoch FROM now())::bigint, '', '', 10) WHERE mailbox_id = 'mbxA' AND has_due`); n != 1 {
 		t.Fatal("sys_pending_outbox_mailboxes does not find the queued job")
 	}
 	usageMatches(t, e, "mbxA")

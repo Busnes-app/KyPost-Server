@@ -541,7 +541,7 @@ Make `KYPOST_BODY_OBJECT_THRESHOLD` env-configurable (hosted multi-tenant only; 
    | # | Function | Allowed Caller Role | Minimal `kypost_sysfn` Grants & Behavior |
    |---:|---|---|---|
    | 1 | `kypost_mail.sys_org_usage_totals(p_org_ids TEXT[])` | `kypost` (`api/tenancy_storage.go`) | `SELECT` on `mailboxes`; returns `(org_id, total_records, total_payload_bytes)` for `status='active'`. |
-   | 2 | `kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_limit INT)` | `kypost` (`app/native_outbound.go`) | `SELECT` on `outbox_deliveries`, `outbox`, `outbox_feedback`; returns `(org_id, mailbox_id, has_due, has_active)`. |
+   | 2 | `kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INT)` | `kypost` (`app/native_outbound.go`) | `SELECT` on `outbox_deliveries`, `outbox`, `outbox_feedback`; returns `(org_id, mailbox_id, has_due, has_active)` for mailboxes after `(p_after_org, p_after_mailbox)`, ordered by (org, mailbox) (a keyset page; PR 3c). |
    | 3 | `kypost_mail.sys_dirty_mailboxes(p_since_seq BIGINT, p_limit INT)` | `kypost` (`processor/quiet.go`) | `SELECT` on `mailbox_dirty`; returns `(org_id, mailbox_id, dirty_seq)`. |
    | 4 | `kypost_mail.sys_due_body_tombstones(p_before BIGINT, p_limit INT)` | `kypost` (`mailbox/bodies.go`) | `SELECT` on `body_tombstones`; returns `(org_id, mailbox_id, object)` expired past `BodyRetention`. |
    | 5 | `kypost_user_state.sys_due_snoozes(p_now BIGINT, p_limit INT)` | `kypost` (`state/snoozes.go`) | `SELECT` on `snoozes`; returns `(org_id, scope_id)` where `woken_at = 0 AND wake_at <= p_now`. |

@@ -40,22 +40,25 @@ func TestSharedSweepDiscovery(t *testing.T) {
 	// Outbox: a queued delivery is due; the quiet mailbox is absent.
 	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, 'mbxA', 'j1', '\x00', 0, 0)`, org)
 	asRuntime(t, "mbxA", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxA', 'j1', 0, 'queued')`, org)
-	pending, err := mailbox.PendingOutboxShared(ctx, time.Now(), 10)
+	pending, err := mailbox.PendingOutboxShared(ctx, time.Now(), mailbox.MailboxRef{}, 10)
 	if err != nil || len(pending) != 1 || pending[0].Mailbox != "mbxA" || !pending[0].Due {
 		t.Fatalf("pending outbox %+v, %v", pending, err)
 	}
 	// An accepted delivery still owing its Sent copy is due; a mailbox only
-	// in flight is not, and sorts after it, so a limit of 1 keeps the due one.
+	// in flight is not. Pages are a keyset on (org, mailbox).
 	asRuntime(t, "mbxQ", `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) VALUES ($1, 'mbxQ', 'j2', '\x00', 1, 1)`, org)
 	asRuntime(t, "mbxQ", `INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) VALUES ($1, 'mbxQ', 'j2', 0, 'accepted')`, org)
 	asRuntime(t, "mbxA", `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting' WHERE org_id = $1 AND mailbox_id = 'mbxA'`, org)
-	pending, err = mailbox.PendingOutboxShared(ctx, time.Now(), 1)
-	if err != nil || len(pending) != 1 || pending[0].Mailbox != "mbxQ" || !pending[0].Due {
-		t.Fatalf("pending outbox, limit 1: %+v, %v; want mbxQ due", pending, err)
+	pending, err = mailbox.PendingOutboxShared(ctx, time.Now(), mailbox.MailboxRef{}, 1)
+	if err != nil || len(pending) != 1 || pending[0].Mailbox != "mbxA" || pending[0].Due || !pending[0].Active {
+		t.Fatalf("pending outbox, first page of 1: %+v, %v; want mbxA in flight", pending, err)
 	}
-	pending, err = mailbox.PendingOutboxShared(ctx, time.Now(), 10)
-	if err != nil || len(pending) != 2 || pending[1].Mailbox != "mbxA" || pending[1].Due || !pending[1].Active {
-		t.Fatalf("pending outbox %+v, %v; want mbxA in flight after mbxQ", pending, err)
+	pending, err = mailbox.PendingOutboxShared(ctx, time.Now(), pending[0].MailboxRef, 1)
+	if err != nil || len(pending) != 1 || pending[0].Mailbox != "mbxQ" || !pending[0].Due {
+		t.Fatalf("pending outbox, page after mbxA: %+v, %v; want mbxQ due", pending, err)
+	}
+	if pending, err = mailbox.PendingOutboxShared(ctx, time.Now(), pending[0].MailboxRef, 1); err != nil || len(pending) != 0 {
+		t.Fatalf("pending outbox after the last: %+v, %v", pending, err)
 	}
 	// A later delivery due by time is sendable only like the legacy query
 	// says: while its job's sequence 0 is unaccepted and the job is not
@@ -63,7 +66,7 @@ func TestSharedSweepDiscovery(t *testing.T) {
 	// independent, makes it due.
 	mbxADue := func() bool {
 		t.Helper()
-		pending, err := mailbox.PendingOutboxShared(ctx, time.Now(), 10)
+		pending, err := mailbox.PendingOutboxShared(ctx, time.Now(), mailbox.MailboxRef{}, 10)
 		if err != nil {
 			t.Fatal(err)
 		}

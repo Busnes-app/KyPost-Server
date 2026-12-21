@@ -225,37 +225,48 @@ func drainOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, mail
 // flight is left to its submitter. No runtime path calls it until the
 // cutover.
 //
-// ponytail: one call of at most outboxSharedLimit mailboxes per pass; more
-// due mailboxes than that wait for the next 30 s tick. Upgrade path: page on
-// (org, mailbox) once the function takes a cursor.
-func outboxPassShared(ctx context.Context, now time.Time, drain func(ctx context.Context, mailboxID string)) error {
-	pending, err := mailbox.PendingOutboxShared(ctx, now, outboxSharedLimit)
-	if err != nil {
-		return err
-	}
+// Discovery pages on (org, mailbox) from *after, the caller's cursor, so
+// mailboxes that stay due (say, held by their org's sending policy) never
+// hide later ones. A pass reads at most outboxSharedPages pages of
+// outboxSharedPage; one that stops there leaves *after at its last mailbox
+// for the next pass, and the last page resets it to the start.
+func outboxPassShared(ctx context.Context, now time.Time, after *mailbox.MailboxRef, drain func(ctx context.Context, mailboxID string)) error {
 	slots := make(chan struct{}, 4)
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	for _, p := range pending {
-		if !p.Due {
-			continue
+	for range outboxSharedPages {
+		pending, err := mailbox.PendingOutboxShared(ctx, now, *after, outboxSharedPage)
+		if err != nil {
+			return err
 		}
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-			return ctx.Err()
+		for _, p := range pending {
+			if !p.Due {
+				continue
+			}
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			workers.Add(1)
+			go func(mailboxID string) {
+				defer workers.Done()
+				defer func() { <-slots }()
+				drain(ctx, mailboxID)
+			}(p.Mailbox)
 		}
-		workers.Add(1)
-		go func(mailboxID string) {
-			defer workers.Done()
-			defer func() { <-slots }()
-			drain(ctx, mailboxID)
-		}(p.Mailbox)
+		if len(pending) < outboxSharedPage {
+			*after = mailbox.MailboxRef{}
+			return nil
+		}
+		*after = pending[len(pending)-1].MailboxRef
 	}
 	return nil
 }
 
-const outboxSharedLimit = 5000
+// One pass considers at most 20,000 mailboxes with outbox work; tests
+// shrink these.
+var outboxSharedPage, outboxSharedPages = 1000, 20
 
 // outboxMailboxes lists every mailbox (primary or extra) of a published
 // native user with storage: each has its own outbox, and disabled ones still

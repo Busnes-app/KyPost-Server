@@ -60,9 +60,11 @@ $fn$;
 -- sequence 0 is accepted; primary-key lookups), or an accepted delivery
 -- whose job still holds a Sent reservation or has feedback pending. Each source is pending-only (a partial index or rows
 -- deleted when done), so the scan follows outstanding work, not history.
--- Mailboxes with due work sort first, so the limit never drops one for a
--- mailbox that is only in flight.
-CREATE OR REPLACE FUNCTION kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_limit INTEGER)
+-- Pages are a keyset on (org, mailbox): the mailboxes after (p_after_org,
+-- p_after_mailbox), in that order, so a caller walks every page and no
+-- first page that stays due can hide later ones.
+DROP FUNCTION IF EXISTS kypost_mail.sys_pending_outbox_mailboxes(BIGINT, INTEGER);
+CREATE OR REPLACE FUNCTION kypost_mail.sys_pending_outbox_mailboxes(p_now BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
 RETURNS TABLE (org_id TEXT, mailbox_id TEXT, has_due BOOLEAN, has_active BOOLEAN)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
@@ -80,6 +82,7 @@ AS $fn$
                od.state = 'submitting'
         FROM kypost_mail.outbox_deliveries AS od
         WHERE od.state IN ('queued', 'retryable', 'submitting')
+          AND (od.org_id, od.mailbox_id) > (p_after_org, p_after_mailbox)
         UNION ALL
         SELECT o.org_id, o.mailbox_id,
                EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS od
@@ -87,14 +90,16 @@ AS $fn$
                          AND od.state = 'accepted'), TRUE
         FROM kypost_mail.outbox AS o
         WHERE o.sent_reserved = 1
+          AND (o.org_id, o.mailbox_id) > (p_after_org, p_after_mailbox)
         UNION ALL
         SELECT f.org_id, f.mailbox_id, od.state = 'accepted', TRUE
         FROM kypost_mail.outbox_feedback AS f
         JOIN kypost_mail.outbox_deliveries AS od
           ON od.org_id = f.org_id AND od.mailbox_id = f.mailbox_id AND od.job = f.job AND od.sequence = f.sequence
+        WHERE (f.org_id, f.mailbox_id) > (p_after_org, p_after_mailbox)
     ) AS w (org_id, mailbox_id, due, active)
     GROUP BY w.org_id, w.mailbox_id
-    ORDER BY pg_catalog.bool_or(w.due) DESC, 1, 2
+    ORDER BY 1, 2
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 

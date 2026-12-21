@@ -132,7 +132,7 @@ GRANT EXECUTE ON FUNCTION
 TO kypost, kypost_receiving;
 GRANT EXECUTE ON FUNCTION
     kypost_mail.sys_org_usage_totals(TEXT[]),
-    kypost_mail.sys_pending_outbox_mailboxes(BIGINT, INTEGER),
+    kypost_mail.sys_pending_outbox_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
     kypost_mail.sys_dirty_mailboxes(BIGINT, INTEGER),
     kypost_mail.sys_due_body_tombstones(BIGINT, INTEGER),
     kypost_mail.sys_retire_mailbox_rows(INTEGER),
