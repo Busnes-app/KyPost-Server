@@ -13,14 +13,16 @@ import (
 // ScopeRef names one shared_v2 user-state scope.
 type ScopeRef struct{ Org, Scope string }
 
-// DueSnoozesShared lists up to limit scopes with a snooze due at now
-// (kypost_user_state.sys_due_snoozes, KyPost database redesign PR 3c), from a
-// connection holding no capability; waking them then runs under each
-// scope's own. No runtime path calls it until the cutover.
-func DueSnoozesShared(ctx context.Context, now time.Time, limit int) ([]ScopeRef, error) {
+// DueSnoozesShared lists up to limit scopes with a snooze due at now after
+// the keyset after, ordered by org and scope
+// (kypost_user_state.sys_due_snoozes, KyPost database redesign PR 3c), from
+// a connection holding no capability; waking them then runs under each
+// scope's own. The zero ScopeRef starts at the first; the last one returned
+// is the next page's after. No runtime path calls it until the cutover.
+func DueSnoozesShared(ctx context.Context, now time.Time, after ScopeRef, limit int) ([]ScopeRef, error) {
 	var out []ScopeRef
 	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT org_id, scope_id FROM kypost_user_state.sys_due_snoozes($1, $2)`, now.Unix(), limit)
+		rows, err := tx.Query(ctx, `SELECT org_id, scope_id FROM kypost_user_state.sys_due_snoozes($1, $2, $3, $4)`, now.Unix(), after.Org, after.Scope, limit)
 		if err != nil {
 			return err
 		}

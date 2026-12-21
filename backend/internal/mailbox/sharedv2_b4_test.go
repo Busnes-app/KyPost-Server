@@ -107,7 +107,7 @@ func TestB4SharedBurstAndIdle(t *testing.T) {
 			second(mailbox.PendingOutboxShared(ctx, now, mailbox.MailboxRef{}, 1000)),
 			second(mailbox.DirtyMailboxesShared(ctx, 0, 1000)),
 			second(mailbox.DueBodyTombstonesShared(ctx, now, mailbox.MailboxRef{}, 1000)),
-			second(state.DueSnoozesShared(ctx, now, 1000)),
+			second(state.DueSnoozesShared(ctx, now, state.ScopeRef{}, 1000)),
 		} {
 			if err != nil {
 				t.Fatal(err)

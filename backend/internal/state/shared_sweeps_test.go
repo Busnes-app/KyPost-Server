@@ -31,9 +31,12 @@ func TestSharedSnoozeAndRoutingDiscovery(t *testing.T) {
 		}
 	}
 
-	due, err := state.DueSnoozesShared(ctx, now, 10)
+	due, err := state.DueSnoozesShared(ctx, now, state.ScopeRef{}, 10)
 	if err != nil || len(due) != 1 || due[0] != (state.ScopeRef{Org: "orgA", Scope: "u1"}) {
 		t.Fatalf("due snoozes %+v, %v; want orgA/u1 only", due, err)
+	}
+	if due, err := state.DueSnoozesShared(ctx, now, due[0], 10); err != nil || len(due) != 0 {
+		t.Fatalf("due snoozes after the last: %+v, %v", due, err)
 	}
 
 	for _, c := range []struct {

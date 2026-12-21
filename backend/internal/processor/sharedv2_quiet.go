@@ -35,7 +35,7 @@ type sharedQuietEntry struct {
 	at  time.Time
 }
 
-const sharedQuietPage = 1000
+var sharedQuietPage = 1000 // a var so tests can shrink it
 
 // load refreshes the dirty sequences and the due snoozes at now.
 //
@@ -64,13 +64,20 @@ func (q *sharedQuiet) load(ctx context.Context, now time.Time) error {
 			break
 		}
 	}
-	scopes, err := state.DueSnoozesShared(ctx, now, sharedQuietPage)
-	if err != nil {
-		return err
-	}
-	due := make(map[state.ScopeRef]bool, len(scopes))
-	for _, s := range scopes {
-		due[s] = true
+	due := map[state.ScopeRef]bool{}
+	var after state.ScopeRef
+	for {
+		page, err := state.DueSnoozesShared(ctx, now, after, sharedQuietPage)
+		if err != nil {
+			return err
+		}
+		for _, s := range page {
+			due[s] = true
+		}
+		if len(page) < sharedQuietPage {
+			break
+		}
+		after = page[len(page)-1]
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()

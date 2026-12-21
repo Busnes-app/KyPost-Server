@@ -134,15 +134,20 @@ AS $fn$
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 
--- #5
-CREATE OR REPLACE FUNCTION kypost_user_state.sys_due_snoozes(p_now BIGINT, p_limit INTEGER)
+-- #5: the distinct scopes with a snooze due at p_now, as a keyset page on
+-- (org, scope) after (p_after_org, p_after_scope), so a caller reads every
+-- page however many scopes fall due at once.
+DROP FUNCTION IF EXISTS kypost_user_state.sys_due_snoozes(BIGINT, INTEGER);
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_due_snoozes(p_now BIGINT, p_after_org TEXT, p_after_scope TEXT, p_limit INTEGER)
 RETURNS TABLE (org_id TEXT, scope_id TEXT)
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
-    SELECT DISTINCT s.org_id, s.scope_id
+    SELECT s.org_id, s.scope_id
     FROM kypost_user_state.snoozes AS s
-    WHERE s.woken_at = 0 AND s.wake_at <= p_now
+    WHERE s.woken_at = 0 AND s.wake_at <= p_now AND (s.org_id, s.scope_id) > (p_after_org, p_after_scope)
+    GROUP BY s.org_id, s.scope_id
+    ORDER BY 1, 2
     LIMIT GREATEST(p_limit, 0)
 $fn$;
 

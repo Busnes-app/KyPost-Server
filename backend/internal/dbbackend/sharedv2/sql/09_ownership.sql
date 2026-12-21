@@ -136,7 +136,7 @@ GRANT EXECUTE ON FUNCTION
     kypost_mail.sys_dirty_mailboxes(BIGINT, INTEGER),
     kypost_mail.sys_due_body_tombstones(BIGINT, TEXT, TEXT, INTEGER),
     kypost_mail.sys_retire_mailbox_rows(INTEGER),
-    kypost_user_state.sys_due_snoozes(BIGINT, INTEGER),
+    kypost_user_state.sys_due_snoozes(BIGINT, TEXT, TEXT, INTEGER),
     kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT),
     kypost_user_state.sys_rotate_decision_partitions(),
     kypost_user_state.sys_expire_decisions(BIGINT, INTEGER),

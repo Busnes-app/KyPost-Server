@@ -104,3 +104,42 @@ func TestSharedQuietSkipSurvivesRestart(t *testing.T) {
 		t.Fatal("a skip outlived the quiet recheck")
 	}
 }
+
+// More scopes with a due snooze than one discovery page: load reads every
+// page, so each is due and none of their mailboxes is skipped.
+func TestSharedQuietLoadsEveryDueSnoozePage(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	now := time.Now()
+	var scopes []state.ScopeRef
+	for _, org := range []string{"orgA", "orgB"} {
+		for _, id := range []string{"u1", "u2", "u3"} {
+			scopes = append(scopes, state.ScopeRef{Org: org, Scope: org + "-" + id})
+		}
+	}
+	for _, sc := range scopes {
+		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ($1, $2, 'user', 'active', 0)`, sc.Org, sc.Scope); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_user_state.snoozes (org_id, scope_id, message_id, wake_at) VALUES ($1, $2, 'm1', $3), ($1, $2, 'm2', $3)`, sc.Org, sc.Scope, now.Unix()-1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := sharedQuietPage
+	t.Cleanup(func() { sharedQuietPage = page })
+	sharedQuietPage = 2
+	q := &sharedQuiet{}
+	if err := q.load(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(q.due) != len(scopes) {
+		t.Fatalf("%d scopes due, want %d", len(q.due), len(scopes))
+	}
+	for _, sc := range scopes {
+		box := mailbox.MailboxRef{Org: sc.Org, Mailbox: sc.Scope}
+		q.setQuiet(box, q.stamp(box), now)
+		if !q.due[sc] || q.skip(box, sc, now) {
+			t.Errorf("scope %+v: due %t, skipped %t; want due and not skipped", sc, q.due[sc], q.skip(box, sc, now))
+		}
+	}
+}
