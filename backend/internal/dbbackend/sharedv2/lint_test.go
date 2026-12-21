@@ -17,7 +17,7 @@ import (
 // internal/state/shared*.go since PR 3, internal/api/sharedv2_*.go and
 // internal/sso/sharedv2_*.go since PR 3b), so no other path reaches shared_v2 tables.
 // sharedLayoutFiles is the file-name prefix that marks a shared-layout file, by directory.
-var sharedLayoutFiles = map[string]string{"mailbox": "shared", "state": "shared", "api": "sharedv2_", "sso": "sharedv2_"}
+var sharedLayoutFiles = map[string]string{"mailbox": "shared", "state": "shared", "api": "sharedv2_", "sso": "sharedv2_", "processor": "sharedv2_"}
 
 func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 	root, err := filepath.Abs("../../..") // backend/

@@ -324,3 +324,57 @@ AS $fn$
     JOIN kypost_tenancy.user_orgs AS o ON o.user_id = a.id
     WHERE p_issuer = '' AND p_username <> '' AND a.username = p_username
 $fn$;
+
+-- #15 and #16 (PR 3c): the tenant-wide ingress prunes. Under a capability a
+-- runtime DELETE would reach only the caller's own rows, so the expiry
+-- sweeps run here. Neither takes an argument: the cutoffs are the
+-- database clock and the stores' fixed retention, so no caller can prune
+-- more than retention allows.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_prune_mail_blocks()
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_now BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT;
+    v_days BIGINT;
+    v_requests BIGINT;
+BEGIN
+    -- 30 days of block counts (ingress.PruneMailBlockDays), then expired
+    -- org block requests (pruneOrgBlockRequests).
+    DELETE FROM kypost_ingress.mail_block_days AS d WHERE d.day < v_now / 86400 - 29;
+    GET DIAGNOSTICS v_days = ROW_COUNT;
+    DELETE FROM kypost_ingress.org_block_requests AS r WHERE r.expires <= v_now;
+    GET DIAGNOSTICS v_requests = ROW_COUNT;
+    RETURN v_days + v_requests;
+END
+$fn$;
+
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_prune_forward_jobs()
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_now BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT;
+    v_jobs BIGINT;
+BEGIN
+    -- ingress.PruneForwardJobs: a job past its expiry, whose delivery is no
+    -- longer pending, or whose attempt began over 40 s ago loses its
+    -- ciphertext; such an attempt becomes uncertain; attempts and receipts
+    -- older than 30 days go.
+    DELETE FROM kypost_ingress.forward_jobs AS j
+    WHERE j.expires <= v_now
+       OR NOT EXISTS (SELECT 1 FROM kypost_ingress.deliveries AS d
+                      WHERE d.gateway = j.gateway AND d.id = j.delivery AND d.state = 'pending')
+       OR EXISTS (SELECT 1 FROM kypost_ingress.forward_attempts AS x
+                  WHERE x.gateway = j.gateway AND x.delivery = j.delivery AND x.mailbox = j.mailbox
+                    AND x.destination = j.destination AND x.outcome = 'begun' AND x.began <= v_now - 40);
+    GET DIAGNOSTICS v_jobs = ROW_COUNT;
+    UPDATE kypost_ingress.forward_attempts AS x SET outcome = 'uncertain'
+    WHERE x.outcome = 'begun' AND x.began <= v_now - 40;
+    DELETE FROM kypost_ingress.forward_attempts AS x WHERE x.began <= v_now - 2592000;
+    DELETE FROM kypost_ingress.forward_receipts AS r WHERE r.arrived <= v_now - 2592000;
+    RETURN v_jobs;
+END
+$fn$;

@@ -216,6 +216,44 @@ func (s *Store) insertDecisionShared(ctx context.Context, tx pgx.Tx, d Decision)
 	return err
 }
 
+// Shared reports whether s is a shared_v2 user-state scope (OpenShared).
+func (s *Store) Shared() bool { return s != nil && s.shared != nil }
+
+// TakeLeaseShared is the root store's TakeLease on the shared_v2 layout (KyPost
+// database redesign PR 3c): a scope store holds no coordination tables, so a
+// message claim is a lease in kypost_state.replay_ids, which the scope's
+// RecordProcessedDecisionUnder renews (renewLeaseShared). It carries no
+// capability: replay_ids is a platform table the runtime role writes.
+func TakeLeaseShared(ctx context.Context, key, holder string, window time.Duration) (bool, error) {
+	if key == "" || len(key) > 400 || holder == "" {
+		return false, errInvalidKey
+	}
+	var won bool
+	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		var got string
+		err := tx.QueryRow(ctx, `INSERT INTO kypost_state.replay_ids AS r (id, attempt, expires_at)
+ VALUES ($1, $2, CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT) + $3)
+ ON CONFLICT (id) DO UPDATE SET expires_at = excluded.expires_at, attempt = excluded.attempt
+ WHERE r.expires_at <= CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT) OR r.attempt = excluded.attempt
+ RETURNING id`, key, holder, window.Milliseconds()).Scan(&got)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		won = err == nil
+		return err
+	})
+	return won, err
+}
+
+// UndoReplayShared is the root store's UndoReplay on the shared_v2 layout:
+// it gives back key only if holder still holds it.
+func UndoReplayShared(ctx context.Context, key, holder string) error {
+	return dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM kypost_state.replay_ids WHERE id = $1 AND attempt = $2`, key, holder)
+		return err
+	})
+}
+
 // renewLeaseShared is renewLease on the root store's replay_ids (a
 // platform table the runtime role writes), inside the scope's transaction:
 // on the shared layout message claims are leases of the root store.

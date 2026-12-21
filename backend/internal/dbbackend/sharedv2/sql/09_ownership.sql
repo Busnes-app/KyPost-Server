@@ -107,6 +107,14 @@ GRANT USAGE ON SCHEMA kypost_state TO kypost_sysfn;
 GRANT SELECT (token_hash, user_id, expires_at) ON kypost_state.sessions TO kypost_sysfn;
 GRANT SELECT (username) ON kypost_volumes.accounts TO kypost_sysfn;
 GRANT SELECT ON kypost_tenancy.user_orgs TO kypost_sysfn;
+-- The ingress prunes (#15, #16) read and delete only expired rows.
+GRANT USAGE ON SCHEMA kypost_ingress TO kypost_sysfn;
+GRANT SELECT (day), DELETE ON kypost_ingress.mail_block_days TO kypost_sysfn;
+GRANT SELECT (expires), DELETE ON kypost_ingress.org_block_requests TO kypost_sysfn;
+GRANT SELECT (gateway, delivery, mailbox, destination, expires), DELETE ON kypost_ingress.forward_jobs TO kypost_sysfn;
+GRANT SELECT (gateway, id, state) ON kypost_ingress.deliveries TO kypost_sysfn;
+GRANT SELECT (gateway, delivery, mailbox, destination, outcome, began), UPDATE (outcome), DELETE ON kypost_ingress.forward_attempts TO kypost_sysfn;
+GRANT SELECT (arrived), DELETE ON kypost_ingress.forward_receipts TO kypost_sysfn;
 
 -- Verifier helpers stay sysfn-only; the three verifiers go to the roles that
 -- run under RLS.
@@ -126,6 +134,11 @@ GRANT EXECUTE ON FUNCTION
     kypost_state.sys_resolve_session(TEXT),
     kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT)
 TO kypost;
+-- The ingress prunes run from whichever workload drives receiving.
+GRANT EXECUTE ON FUNCTION
+    kypost_ingress.sys_prune_mail_blocks(),
+    kypost_ingress.sys_prune_forward_jobs()
+TO kypost, kypost_receiving;
 GRANT EXECUTE ON FUNCTION
     kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA),
     kypost_mail.sys_purge_mailbox(TEXT, TEXT),
