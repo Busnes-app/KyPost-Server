@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -183,14 +184,20 @@ func (settings SSOSettings) SuiteEmailDomains(ctx context.Context) ([]string, er
 	req.SetBasicAuth(settings.ClientID, settings.ClientSecret)
 	resp, err := httpClient().Do(req)
 	if err != nil {
-		return nil, ErrNativeDomain
+		return nil, fmt.Errorf("suite email-domains: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return nil, fmt.Errorf("suite email-domains: unexpected status %d", resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
+	if err != nil {
+		return nil, fmt.Errorf("suite email-domains: %w", err)
+	}
 	var answer struct {
 		Domains []string `json:"domains"`
 	}
-	if err != nil || resp.StatusCode != http.StatusOK || len(raw) > 64<<10 || json.Unmarshal(raw, &answer) != nil || answer.Domains == nil {
+	if resp.StatusCode != http.StatusOK || len(raw) > 64<<10 || json.Unmarshal(raw, &answer) != nil || answer.Domains == nil {
 		return nil, ErrNativeDomain
 	}
 	for _, domain := range answer.Domains {

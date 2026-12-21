@@ -3,11 +3,13 @@ package sso
 import (
 	"context"
 	"errors"
-	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"net"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 func provenNativeDomain(t testing.TB, config string) *NativeDomainStore {
@@ -311,4 +313,88 @@ func TestNativeDomainGenerationSemantics(t *testing.T) {
 	if _, err := s.ReadSet(); !errors.Is(err, ErrNativeDomain) {
 		t.Fatalf("negative generation accepted: %v", err)
 	}
+}
+
+func TestVerifyDomainPreservesVerifiedUntilOnTransientLookupError(t *testing.T) {
+	ctx := context.Background()
+	s := provenNativeDomain(t, t.TempDir())
+	before, err := s.Verify(ctx)
+	if err != nil || !before.Established || before.VerifiedUntil <= time.Now().Unix() {
+		t.Fatalf("initial proof = %+v (err=%v), want established unexpired", before, err)
+	}
+
+	// Transient lookup failures fail this call closed without zeroing stored VerifiedUntil.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "deadline-exceeded", err: context.DeadlineExceeded},
+		{name: "dns-timeout", err: &net.DNSError{Err: "i/o timeout", Name: before.RecordName() + ".", IsTimeout: true}},
+		{name: "servfail", err: errors.New("SERVFAIL")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.SetLookupForTest(func(context.Context, string) ([]string, error) {
+				return nil, tc.err
+			})
+			if _, err := s.VerifyDomain(ctx, before.Domain); !errors.Is(err, tc.err) {
+				t.Fatalf("VerifyDomain err = %v, want %v", err, tc.err)
+			}
+			set, err := s.ReadSet()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := set.Domains[before.Domain]
+			if got.VerifiedUntil != before.VerifiedUntil {
+				t.Fatalf("transient error changed VerifiedUntil from %d to %d", before.VerifiedUntil, got.VerifiedUntil)
+			}
+			if !set.CurrentProof(before) {
+				t.Fatal("transient error invalidated an existing in-flight proof")
+			}
+		})
+	}
+
+	// Authoritative NXDOMAIN (IsNotFound) DOES clear VerifiedUntil.
+	t.Run("nxdomain-clears-verified-until", func(t *testing.T) {
+		nxErr := &net.DNSError{Err: "no such host", Name: before.RecordName() + ".", IsNotFound: true}
+		s.SetLookupForTest(func(context.Context, string) ([]string, error) {
+			return nil, nxErr
+		})
+		if _, err := s.VerifyDomain(ctx, before.Domain); !errors.Is(err, nxErr) {
+			t.Fatalf("VerifyDomain(nxdomain) err = %v, want %v", err, nxErr)
+		}
+		set, err := s.ReadSet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := set.Domains[before.Domain].VerifiedUntil; got != 0 {
+			t.Fatalf("NXDOMAIN retained VerifiedUntil=%d, want 0", got)
+		}
+		if set.CurrentProof(before) {
+			t.Fatal("NXDOMAIN left CurrentProof true")
+		}
+	})
+
+	// Clean non-matching TXT answer ALSO clears VerifiedUntil.
+	t.Run("clean-mismatch-clears-verified-until", func(t *testing.T) {
+		s.SetLookupForTest(func(context.Context, string) ([]string, error) {
+			return []string{before.RecordValue()}, nil
+		})
+		refreshed, err := s.VerifyDomain(ctx, before.Domain)
+		if err != nil || refreshed.VerifiedUntil <= time.Now().Unix() {
+			t.Fatalf("re-verify failed: %+v %v", refreshed, err)
+		}
+		s.SetLookupForTest(func(context.Context, string) ([]string, error) {
+			return []string{"kypost-mail-verify=wrong"}, nil
+		})
+		if _, err := s.VerifyDomain(ctx, before.Domain); !errors.Is(err, ErrNativeDomain) {
+			t.Fatalf("VerifyDomain(mismatch) err = %v, want ErrNativeDomain", err)
+		}
+		set, err := s.ReadSet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := set.Domains[before.Domain].VerifiedUntil; got != 0 {
+			t.Fatalf("clean mismatch retained VerifiedUntil=%d, want 0", got)
+		}
+	})
 }
