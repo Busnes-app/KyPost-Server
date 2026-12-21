@@ -10,6 +10,8 @@ import (
 	"math"
 	"strconv"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // MaxSorterCorrectionsPerLabel bounds the sorter's training data per label; the
@@ -35,6 +37,11 @@ func SorterCheck(sender, subject string) string {
 // RecordSorterPrediction remembers what the sorter made of a message, so a
 // later keyword change can be recognised as a correction.
 func (s *Store) RecordSorterPrediction(messageID, check, model string, vec []float32, predicted string) error {
+	if s.shared != nil {
+		_, err := s.exec(sharedRecordPrediction,
+			messageID, check, model, encodeVec(vec), predicted, time.Now().Unix())
+		return err
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO sorter_predictions(message_id, check_hash, model, vec, predicted, at_unix) VALUES(?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(message_id) DO UPDATE SET check_hash = excluded.check_hash, model = excluded.model,
@@ -45,9 +52,14 @@ func (s *Store) RecordSorterPrediction(messageID, check, model string, vec []flo
 
 // SorterPrediction returns the recorded check and label for messageID.
 func (s *Store) SorterPrediction(messageID string) (check, predicted string, found bool, err error) {
-	err = s.db.QueryRow(`SELECT check_hash, predicted FROM sorter_predictions WHERE message_id = ?`, messageID).
-		Scan(&check, &predicted)
-	if errors.Is(err, sql.ErrNoRows) {
+	if s.shared != nil {
+		err = s.row(sharedPrediction,
+			[]any{messageID}, &check, &predicted)
+	} else {
+		err = s.db.QueryRow(`SELECT check_hash, predicted FROM sorter_predictions WHERE message_id = ?`, messageID).
+			Scan(&check, &predicted)
+	}
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, pgx.ErrNoRows) {
 		return "", "", false, nil
 	}
 	return check, predicted, err == nil, err
@@ -56,7 +68,8 @@ func (s *Store) SorterPrediction(messageID string) (check, predicted string, fou
 // ForgetSorterPrediction drops messageID's prediction, so a later keyword
 // change on it is not learned as the user's correction.
 func (s *Store) ForgetSorterPrediction(messageID string) error {
-	_, err := s.db.Exec(`DELETE FROM sorter_predictions WHERE message_id = ?`, messageID)
+	_, err := s.run(`DELETE FROM sorter_predictions WHERE message_id = ?`,
+		sharedForgetPrediction, messageID)
 	return err
 }
 
@@ -65,6 +78,9 @@ func (s *Store) ForgetSorterPrediction(messageID string) error {
 // matches; relabelling back to the sorter's own answer withdraws an earlier
 // correction instead. Returns whether the training data changed.
 func (s *Store) RecordSorterCorrection(messageID, check, label string) (bool, error) {
+	if s.shared != nil {
+		return s.recordSorterCorrectionShared(messageID, check, label)
+	}
 	changed := false
 	err := s.tx(func(tx *sql.Tx) error {
 		var (
@@ -112,19 +128,27 @@ func bumpSorterGeneration(tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
+	return setMeta(tx, metaSorterGeneration, nextGeneration(cur))
+}
+
+// nextGeneration is the sorter generation after cur ("" or garbage counts as 0).
+func nextGeneration(cur string) string {
 	n, _ := strconv.ParseInt(cur, 10, 64)
-	return setMeta(tx, metaSorterGeneration, strconv.FormatInt(n+1, 10))
+	return strconv.FormatInt(n+1, 10)
 }
 
 // SorterGeneration changes whenever the stored corrections change.
 func (s *Store) SorterGeneration() (string, error) {
-	return metaString(s.db, metaSorterGeneration)
+	return s.metaGet(metaSorterGeneration)
 }
 
 // SorterCorrectionsStrict returns the corrections embedded by model. A read
 // failure is returned, never an empty result: training on nothing would
 // silently forget everything the user taught.
 func (s *Store) SorterCorrectionsStrict(model string) ([]SorterExample, error) {
+	if s.shared != nil {
+		return s.sorterCorrectionsShared(model)
+	}
 	rows, err := s.db.Query(`SELECT label, vec FROM sorter_corrections WHERE model = ? ORDER BY at_unix, rowid`, model)
 	if err != nil {
 		return nil, err

@@ -176,6 +176,9 @@ func (s *Store) GetRevokedNativeDevice(ctx context.Context, deviceID string, now
 // expired devices so they can still answer session_expired. Legacy paired devices are
 // never pruned.
 func (s *Store) PruneExpiredNativeSSODevicesForSlot(now time.Time) ([]string, error) {
+	if s.shared != nil {
+		return s.pruneSSODevicesForSlotShared(now)
+	}
 	var pruned []string
 	err := s.tx(func(tx *sql.Tx) error {
 		n, err := countRows(tx, "native_devices")

@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -35,6 +37,9 @@ type Store struct {
 	// sesSwept is when SweepSES last ran (Unix seconds).
 	sesSwept atomic.Int64
 	closed   atomic.Bool
+	// shared is the user-state scope of a shared_v2 store (shared.go), nil
+	// on the per-user layout.
+	shared *dbbackend.Scope
 }
 
 // Native notification delivery modes. "push" (the default) sends via the
@@ -359,7 +364,7 @@ func (s *Store) txContext(ctx context.Context, fn func(tx *sql.Tx) error) error 
 // mailbox" — so a transient SQLITE_BUSY becomes a full re-scan, and a corrupt
 // database a full re-scan on every single tick, forever.
 func (s *Store) Checkpoint() (string, error) {
-	v, err := metaString(s.db, metaCheckpoint)
+	v, err := s.metaGet(metaCheckpoint)
 	if err != nil {
 		return "", fmt.Errorf("read checkpoint (%s): %w", s.baseDir, err)
 	}
@@ -367,13 +372,16 @@ func (s *Store) Checkpoint() (string, error) {
 }
 
 func (s *Store) SetCheckpoint(value string) error {
-	return setMeta(s.db, metaCheckpoint, value)
+	return s.metaSet(metaCheckpoint, value)
 }
 
 // ResetUIDNamespace forgets the processed set, deferrals and woken-message pins,
 // whose UIDs now name other messages, and restarts the checkpoint in one transaction, so a
 // tick that dies afterwards does not forget the messages it went on to retire.
 func (s *Store) ResetUIDNamespace(checkpoint string) error {
+	if s.shared != nil {
+		return s.resetUIDNamespaceShared(checkpoint)
+	}
 	return s.tx(func(tx *sql.Tx) error {
 		for _, q := range []string{`DELETE FROM processed`, `DELETE FROM deferrals`, `UPDATE snoozes SET inbox_id = '' WHERE woken_at > 0`} {
 			if _, err := tx.Exec(q); err != nil {
@@ -424,24 +432,24 @@ func (s *Store) RecordPollTick(t PollTick) error {
 	if err != nil {
 		return err
 	}
-	return s.tx(func(tx *sql.Tx) error {
+	return s.metaTx(true, func(m metaRW) error {
 		// Sticky: set on the first tick that holds the checkpoint, cleared as
 		// soon as one doesn't. A single held tick is routine; one held for an
 		// hour is a classifier that never came back.
 		if t.CheckpointHeld {
-			held, err := metaString(tx, metaCheckpointHeldSince)
+			held, err := m.get(metaCheckpointHeldSince)
 			if err != nil {
 				return err
 			}
 			if held == "" {
-				if err := setMeta(tx, metaCheckpointHeldSince, t.AtUTC); err != nil {
+				if err := m.set(metaCheckpointHeldSince, t.AtUTC); err != nil {
 					return err
 				}
 			}
-		} else if err := setMeta(tx, metaCheckpointHeldSince, ""); err != nil {
+		} else if err := m.set(metaCheckpointHeldSince, ""); err != nil {
 			return err
 		}
-		return setMeta(tx, metaLastPollTick, string(blob))
+		return m.set(metaLastPollTick, string(blob))
 	})
 }
 
@@ -449,11 +457,11 @@ func (s *Store) RecordPollTick(t PollTick) error {
 // the sticky timestamp since which the checkpoint has been held back ("" when
 // it is advancing normally).
 func (s *Store) LastPollTick() (tick PollTick, ok bool, heldSince string, err error) {
-	raw, err := metaString(s.db, metaLastPollTick)
+	raw, err := s.metaGet(metaLastPollTick)
 	if err != nil {
 		return PollTick{}, false, "", fmt.Errorf("read last poll tick (%s): %w", s.baseDir, err)
 	}
-	heldSince, err = metaString(s.db, metaCheckpointHeldSince)
+	heldSince, err = s.metaGet(metaCheckpointHeldSince)
 	if err != nil {
 		return PollTick{}, false, "", fmt.Errorf("read checkpoint held since (%s): %w", s.baseDir, err)
 	}
@@ -475,6 +483,9 @@ func (s *Store) LastPollTick() (tick PollTick, ok bool, heldSince string, err er
 // counts affected messages, not retry attempts.
 func (s *Store) FailedDecisionsSince(since time.Time) (int, error) {
 	var n int
+	if s.shared != nil {
+		return n, s.row(sharedFailedDecisions, []any{since.Unix()}, &n)
+	}
 	if err := s.db.QueryRow(
 		`SELECT COUNT(*) FROM decisions WHERE status = 'failed' AND at_unix IS NOT NULL AND at_unix >= ?`,
 		since.Unix()).Scan(&n); err != nil {
@@ -485,7 +496,7 @@ func (s *Store) FailedDecisionsSince(since time.Time) (int, error) {
 
 // LastCleanup returns when Cleanup last completed, or "" if it never has.
 func (s *Store) LastCleanup() string {
-	v, _ := metaString(s.db, metaLastCleanup)
+	v, _ := s.metaGet(metaLastCleanup)
 	return v
 }
 
@@ -521,6 +532,10 @@ func (s *Store) DiskUsageBytes() int64 {
 // know" is not "no".
 func (s *Store) Seen(id string) (bool, error) {
 	var n int
+	if s.shared != nil {
+		err := s.row(sharedSeen, []any{id}, &n)
+		return n > 0, err
+	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM processed WHERE message_id = ?`, id).Scan(&n); err != nil {
 		return false, fmt.Errorf("read processed (%s): %w", s.baseDir, err)
 	}
@@ -542,6 +557,9 @@ func markProcessed(e execer, id string) error {
 // that retires the message: the two together are one state change, and this
 // entry point cannot enforce that.
 func (s *Store) MarkProcessed(id string) error {
+	if s.shared != nil {
+		return s.stx(context.Background(), false, false, func(ctx context.Context, tx pgx.Tx) error { return s.markProcessedShared(ctx, tx, id) })
+	}
 	return markProcessed(s.db, id)
 }
 
@@ -570,6 +588,9 @@ func (s *Store) RecordProcessedDecision(d Decision) error {
 // RecordProcessedDecisionUnder is RecordProcessedDecision while l (nil for none) is still
 // held, renewed in the same transaction; a lost lease is ErrLeaseLost and writes nothing.
 func (s *Store) RecordProcessedDecisionUnder(l *Lease, d Decision) error {
+	if s.shared != nil {
+		return s.recordShared(l, &d, d.MessageID)
+	}
 	return s.tx(func(tx *sql.Tx) error {
 		if l != nil {
 			if err := renewLease(context.Background(), tx, l); err != nil {
@@ -592,7 +613,11 @@ func (s *Store) RecordProcessedDecisionUnder(l *Lease, d Decision) error {
 
 func (s *Store) ProcessedSince(since time.Time) int {
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM processed WHERE seen_at >= ?`, since.Unix()).Scan(&n); err != nil {
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM processed WHERE seen_at >= ?`, since.Unix()).Scan(&n)
+	if s.shared != nil {
+		err = s.row(sharedProcessedSince, []any{since.Unix()}, &n)
+	}
+	if err != nil {
 		slog.Error("state read failed", "field", "processed", "dir", s.baseDir, "error", err.Error())
 		return 0
 	}
@@ -606,6 +631,9 @@ func (s *Store) ProcessedSince(since time.Time) int {
 // parse rather than dropping it).
 func (s *Store) Cleanup(keepDays int) error {
 	cutoff := time.Now().Add(-time.Duration(keepDays) * 24 * time.Hour)
+	if s.shared != nil {
+		return s.cleanupShared(cutoff)
+	}
 	return s.tx(func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`DELETE FROM processed WHERE seen_at < ?`, cutoff.Unix()); err != nil {
 			return err
@@ -648,6 +676,13 @@ func (s *Store) Cleanup(keepDays int) error {
 // count attempts cannot enforce the cap, and silently returning 1 forever is
 // exactly the unbounded behaviour this exists to prevent.
 func (s *Store) RecordDeferral(messageID string) (int, error) {
+	if s.shared != nil {
+		attempts, err := s.recordDeferralShared(messageID)
+		if err != nil {
+			return 0, fmt.Errorf("record deferral: %w", err)
+		}
+		return attempts, nil
+	}
 	now := time.Now().UTC().Unix()
 	var attempts int
 	err := s.tx(func(tx *sql.Tx) error {
@@ -675,7 +710,11 @@ func (s *Store) RecordDeferral(messageID string) (int, error) {
 // further meaning, and leaving it behind would make a message that failed once
 // months ago start its next deferral part-way to the cap.
 func (s *Store) ClearDeferral(messageID string) error {
-	if _, err := s.db.Exec(`DELETE FROM deferrals WHERE message_id = ?`, messageID); err != nil {
+	_, err := s.db.Exec(`DELETE FROM deferrals WHERE message_id = ?`, messageID)
+	if s.shared != nil {
+		_, err = s.exec(sharedClearDeferral, messageID)
+	}
+	if err != nil {
 		return fmt.Errorf("clear deferral (%s): %w", s.baseDir, err)
 	}
 	return nil
@@ -685,8 +724,13 @@ func (s *Store) ClearDeferral(messageID string) error {
 // zero when it is not deferred.
 func (s *Store) DeferralAttempts(messageID string) (int, error) {
 	var attempts int
-	err := s.db.QueryRow(`SELECT attempts FROM deferrals WHERE message_id = ?`, messageID).Scan(&attempts)
-	if err == sql.ErrNoRows {
+	var err error
+	if s.shared != nil {
+		err = s.row(sharedDeferralAttempts, []any{messageID}, &attempts)
+	} else {
+		err = s.db.QueryRow(`SELECT attempts FROM deferrals WHERE message_id = ?`, messageID).Scan(&attempts)
+	}
+	if err == sql.ErrNoRows || errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
@@ -702,7 +746,12 @@ func (s *Store) DeferralAttempts(messageID string) (int, error) {
 // retried is normal, and the same number stuck for six hours is not.
 func (s *Store) DeferralStats() (count int, oldestUTC string, err error) {
 	var oldest sql.NullInt64
-	if err := s.db.QueryRow(`SELECT COUNT(*), MIN(first_at) FROM deferrals`).Scan(&count, &oldest); err != nil {
+	if s.shared != nil {
+		err = s.row(sharedDeferralStats, nil, &count, &oldest)
+	} else {
+		err = s.db.QueryRow(`SELECT COUNT(*), MIN(first_at) FROM deferrals`).Scan(&count, &oldest)
+	}
+	if err != nil {
 		return 0, "", fmt.Errorf("read deferral stats (%s): %w", s.baseDir, err)
 	}
 	if oldest.Valid {
@@ -731,11 +780,17 @@ func insertDecision(e execer, d Decision) error {
 // AddDecision appends one classification to the audit log — an INSERT, where
 // the JSON version re-serialized and fsynced the entire history per message.
 func (s *Store) AddDecision(d Decision) error {
+	if s.shared != nil {
+		return s.recordShared(nil, &d)
+	}
 	return insertDecision(s.db, d)
 }
 
 // AddDecisionUnder is AddDecision while l is still held (see RecordProcessedDecisionUnder).
 func (s *Store) AddDecisionUnder(l *Lease, d Decision) error {
+	if s.shared != nil {
+		return s.recordShared(l, &d)
+	}
 	if l == nil {
 		return s.AddDecision(d)
 	}
@@ -760,6 +815,11 @@ func (s *Store) AddDecisionUnder(l *Lease, d Decision) error {
 // that the message is NOT in it.
 func (s *Store) HasDecisionWithStatus(messageID, status string) (bool, error) {
 	var n int
+	if s.shared != nil {
+		err := s.row(sharedHasDecision,
+			[]any{messageID, status}, &n)
+		return n > 0, err
+	}
 	if err := s.db.QueryRow(
 		`SELECT COUNT(*) FROM decisions WHERE message_id = ? AND status = ?`,
 		messageID, status).Scan(&n); err != nil {
@@ -774,6 +834,9 @@ func (s *Store) HasDecisionWithStatus(messageID, status string) (bool, error) {
 // an append-ordered slice, so a row written later carrying an earlier
 // timestamp still came first. Preserved deliberately.
 func (s *Store) DecisionsStrict(limit int) ([]Decision, error) {
+	if s.shared != nil {
+		return s.decisionsShared(limit)
+	}
 	query := `SELECT message_id, sender, sent_to, subject, label, status, detail, at_utc
 	          FROM decisions ORDER BY id DESC`
 	args := []any{}
@@ -802,6 +865,10 @@ func (s *Store) DecisionsStrict(limit int) ([]Decision, error) {
 // RedactDecisionSubjects blanks the subject of every decision for messageID: the
 // backlog sweep calls it once the message is encrypted, so history keeps no plaintext.
 func (s *Store) RedactDecisionSubjects(messageID string) error {
+	if s.shared != nil {
+		_, err := s.exec(sharedRedactDecisions, messageID)
+		return err
+	}
 	_, err := s.db.Exec(`UPDATE decisions SET subject = '' WHERE message_id = ? AND subject <> ''`, messageID)
 	return err
 }
@@ -812,6 +879,9 @@ func (s *Store) RedactPullNotifications(messageRef, title, body string) error {
 	pattern, err := json.Marshal(messageRef)
 	if err != nil {
 		return err
+	}
+	if s.shared != nil {
+		return s.redactPullNotificationsShared(messageRef, title, body, pattern)
 	}
 	return s.tx(func(tx *sql.Tx) error {
 		// LIKE only narrows; the exact match is checked on the decoded payload.
@@ -836,21 +906,14 @@ func (s *Store) RedactPullNotifications(messageRef, title, body string) error {
 			return err
 		}
 		for _, r := range hits {
-			var data map[string]string
-			if json.Unmarshal([]byte(r.data), &data) != nil || data["messageId"] != messageRef {
-				continue
-			}
-			kept := map[string]string{}
-			for _, k := range []string{"messageId", "url", "mailbox"} {
-				if v, ok := data[k]; ok {
-					kept[k] = v
-				}
-			}
-			raw, err := json.Marshal(kept)
+			raw, ok, err := redactedPullData(r.data, messageRef)
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`UPDATE pull_notifications SET title = ?, body = ?, data = ? WHERE seq = ?`, title, body, string(raw), r.seq); err != nil {
+			if !ok {
+				continue
+			}
+			if _, err := tx.Exec(`UPDATE pull_notifications SET title = ?, body = ?, data = ? WHERE seq = ?`, title, body, raw, r.seq); err != nil {
 				return err
 			}
 		}
@@ -861,7 +924,7 @@ func (s *Store) RedactPullNotifications(messageRef, title, body string) error {
 // ---- subscriber id / delivery mode ----------------------------------------
 
 func (s *Store) SubscriberID() string {
-	v, err := metaString(s.db, metaSubscriberID)
+	v, err := s.metaGet(metaSubscriberID)
 	if err != nil {
 		slog.Error("state read failed", "field", "subscriberId", "dir", s.baseDir, "error", err.Error())
 	}
@@ -870,8 +933,8 @@ func (s *Store) SubscriberID() string {
 
 func (s *Store) GetOrCreateSubscriberID() (string, error) {
 	var id string
-	err := s.tx(func(tx *sql.Tx) error {
-		existing, err := metaString(tx, metaSubscriberID)
+	err := s.metaTx(true, func(m metaRW) error {
+		existing, err := m.get(metaSubscriberID)
 		if err != nil {
 			return err
 		}
@@ -884,7 +947,7 @@ func (s *Store) GetOrCreateSubscriberID() (string, error) {
 			return err
 		}
 		id = fresh
-		return setMeta(tx, metaSubscriberID, fresh)
+		return m.set(metaSubscriberID, fresh)
 	})
 	if err != nil {
 		return "", err
@@ -907,8 +970,8 @@ func (s *Store) GetOrCreateSubscriberID() (string, error) {
 // because revocation also deletes every paired device — the subscriber ID is a
 // pairing-time value, and nothing that survives revocation refers to it.
 func (s *Store) RotateSubscriberID() (previous string, err error) {
-	err = s.tx(func(tx *sql.Tx) error {
-		existing, err := metaString(tx, metaSubscriberID)
+	err = s.metaTx(true, func(m metaRW) error {
+		existing, err := m.get(metaSubscriberID)
 		if err != nil {
 			return err
 		}
@@ -917,7 +980,7 @@ func (s *Store) RotateSubscriberID() (previous string, err error) {
 			return err
 		}
 		previous = existing
-		return setMeta(tx, metaSubscriberID, fresh)
+		return m.set(metaSubscriberID, fresh)
 	})
 	if err != nil {
 		return "", err
@@ -936,7 +999,7 @@ func normalizeDeliveryMode(mode string) string {
 }
 
 func (s *Store) NativeDeliveryMode() string {
-	v, err := metaString(s.db, metaDeliveryMode)
+	v, err := s.metaGet(metaDeliveryMode)
 	if err != nil {
 		slog.Error("state read failed", "field", "deliveryMode", "dir", s.baseDir, "error", err.Error())
 	}
@@ -944,7 +1007,7 @@ func (s *Store) NativeDeliveryMode() string {
 }
 
 func (s *Store) SetNativeDeliveryMode(mode string) error {
-	return setMeta(s.db, metaDeliveryMode, normalizeDeliveryMode(mode))
+	return s.metaSet(metaDeliveryMode, normalizeDeliveryMode(mode))
 }
 
 // ---- pull notifications ----------------------------------------------------
@@ -953,6 +1016,24 @@ func (s *Store) SetNativeDeliveryMode(mode string) error {
 // sequence number and trimming to maxPullNotifications, all in one
 // transaction so two processes cannot mint the same seq.
 func (s *Store) EnqueuePullNotification(n PullNotification) error {
+	if strings.TrimSpace(n.CreatedAt) == "" {
+		n.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	data, err := json.Marshal(n.Data)
+	if err != nil {
+		return err
+	}
+	deviceIDs := ""
+	if len(n.DeviceIDs) > 0 {
+		raw, err := json.Marshal(n.DeviceIDs)
+		if err != nil {
+			return err
+		}
+		deviceIDs = string(raw)
+	}
+	if s.shared != nil {
+		return s.enqueuePullShared(n, string(data), deviceIDs)
+	}
 	return s.tx(func(tx *sql.Tx) error {
 		raw, err := metaString(tx, metaPullSeq)
 		if err != nil {
@@ -963,21 +1044,6 @@ func (s *Store) EnqueuePullNotification(n PullNotification) error {
 		var seq int64
 		_, _ = fmt.Sscan(raw, &seq)
 		seq++
-		if strings.TrimSpace(n.CreatedAt) == "" {
-			n.CreatedAt = time.Now().UTC().Format(time.RFC3339)
-		}
-		data, err := json.Marshal(n.Data)
-		if err != nil {
-			return err
-		}
-		deviceIDs := ""
-		if len(n.DeviceIDs) > 0 {
-			raw, err := json.Marshal(n.DeviceIDs)
-			if err != nil {
-				return err
-			}
-			deviceIDs = string(raw)
-		}
 		if _, err := tx.Exec(
 			`INSERT INTO pull_notifications(seq, title, body, data, created_at, device_ids) VALUES(?, ?, ?, ?, ?, ?)`,
 			seq, n.Title, n.Body, string(data), n.CreatedAt, deviceIDs); err != nil {
@@ -998,25 +1064,15 @@ func (s *Store) EnqueuePullNotification(n PullNotification) error {
 // sequence, so a device skipping rows meant for others still advances past
 // them.
 func (s *Store) PullNotificationsAfterStrict(deviceID string, after int64) ([]PullNotification, int64, error) {
-	var cursor int64
-	if raw, err := metaString(s.db, metaPullSeq); err == nil {
-		// Same as EnqueuePullNotification: unparseable means no cursor yet.
-		_, _ = fmt.Sscan(raw, &cursor)
-	}
-	rows, err := s.db.Query(
-		`SELECT seq, title, body, data, created_at, device_ids FROM pull_notifications WHERE seq > ? ORDER BY seq`, after)
+	cursor, stored, err := s.pullAfter(after)
 	if err != nil {
 		slog.Error("state read failed", "field", "pullNotifications", "dir", s.baseDir, "error", err.Error())
 		return nil, cursor, err
 	}
-	defer rows.Close()
 	out := []PullNotification{}
-	for rows.Next() {
-		var n PullNotification
-		var data, deviceIDs string
-		if err := rows.Scan(&n.Seq, &n.Title, &n.Body, &data, &n.CreatedAt, &deviceIDs); err != nil {
-			return nil, cursor, err
-		}
+	for _, r := range stored {
+		n := PullNotification{Seq: r.Seq, Title: r.Title, Body: r.Body, CreatedAt: r.CreatedAt}
+		data, deviceIDs := r.Data, r.DeviceIDs
 		if deviceIDs != "" {
 			if err := json.Unmarshal([]byte(deviceIDs), &n.DeviceIDs); err != nil {
 				return nil, cursor, fmt.Errorf("decode pull notification %d recipients: %w", n.Seq, err)
@@ -1037,12 +1093,42 @@ func (s *Store) PullNotificationsAfterStrict(deviceID string, after int64) ([]Pu
 		}
 		out = append(out, n)
 	}
-	return out, cursor, rows.Err()
+	return out, cursor, nil
+}
+
+// pullAfter reads the pull cursor and the stored notifications after after.
+func (s *Store) pullAfter(after int64) (int64, []pullRow, error) {
+	if s.shared != nil {
+		return s.pullAfterShared(after)
+	}
+	var cursor int64
+	if raw, err := metaString(s.db, metaPullSeq); err == nil {
+		// Same as EnqueuePullNotification: unparseable means no cursor yet.
+		_, _ = fmt.Sscan(raw, &cursor)
+	}
+	rows, err := s.db.Query(
+		`SELECT seq, title, body, data, created_at, device_ids FROM pull_notifications WHERE seq > ? ORDER BY seq`, after)
+	if err != nil {
+		return cursor, nil, err
+	}
+	defer rows.Close()
+	var out []pullRow
+	for rows.Next() {
+		var r pullRow
+		if err := rows.Scan(&r.Seq, &r.Title, &r.Body, &r.Data, &r.CreatedAt, &r.DeviceIDs); err != nil {
+			return cursor, nil, err
+		}
+		out = append(out, r)
+	}
+	return cursor, out, rows.Err()
 }
 
 // ---- web push subscriptions ------------------------------------------------
 
 func (s *Store) ListNotificationSubscriptionsStrict() ([]NotificationSubscription, error) {
+	if s.shared != nil {
+		return s.listSubscriptionsShared()
+	}
 	rows, err := s.db.Query(
 		`SELECT endpoint, auth, p256dh, user_agent, updated_at FROM notifications ORDER BY seq`)
 	if err != nil {
@@ -1114,6 +1200,9 @@ func countRows(q queryer, table string) (int, error) {
 }
 
 func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) error {
+	if s.shared != nil {
+		return s.upsertSubscriptionShared(sub)
+	}
 	return s.tx(func(tx *sql.Tx) error {
 		// Counted inside the transaction that inserts, not by the handler
 		// beforehand: a check followed by a separate write lets N concurrent
@@ -1160,6 +1249,10 @@ func (s *Store) UpsertNotificationSubscription(sub NotificationSubscription) err
 }
 
 func (s *Store) RemoveNotificationSubscription(endpoint string) (bool, error) {
+	if s.shared != nil {
+		n, err := s.exec(sharedRemoveSubscription, endpoint)
+		return n > 0, err
+	}
 	res, err := s.db.Exec(`DELETE FROM notifications WHERE endpoint = ?`, endpoint)
 	if err != nil {
 		return false, err
@@ -1198,15 +1291,7 @@ func scanDeviceRaw(rows interface{ Scan(...any) error }) (NativeDevice, error) {
 }
 
 func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
-	versions, err := encodeEnrollmentVersions(d.EnrollmentEnvelopeVersions)
-	if err != nil {
-		return err
-	}
-	openpgp, err := encodeOpenPGP(d.OpenPGP)
-	if err != nil {
-		return err
-	}
-	sealed, err := sealPushAuth(scope, "native_devices", d.DeviceID, d.Auth)
+	args, err := deviceArgs(scope, d)
 	if err != nil {
 		return err
 	}
@@ -1232,17 +1317,22 @@ func insertDevice(e execer, scope string, d NativeDevice, seq int) error {
 		   sso_subject = excluded.sso_subject, sso_sid = excluded.sso_sid,
 		   sso_issued_at = excluded.sso_issued_at, expires_at = excluded.expires_at,
 		   hard_expires_at = excluded.hard_expires_at, book_org = excluded.book_org`,
-		d.DeviceID, d.Platform, d.PushToken, d.DeviceName, d.AppVersion, d.UserAgent,
-		d.RegisteredAt, d.UpdatedAt, d.UserID, boolToInt(d.MFAApprover), d.Transport, d.SecretHash,
-		d.EnrollmentPublicKey, d.EnrollmentKeyAt, boolToInt(d.EncryptionEnrolled),
-		d.P256DH, sealed, versions, d.EnrolledVersion, d.EnrolledGeneration, d.EnrolledFingerprint, openpgp,
-		d.SSOIssuer, d.SSOClientID, d.SSOSubject, d.SSOSID, d.SSOIssuedAt, d.ExpiresAt, d.HardExpiresAt, d.BookOrg, seq)
+		append(args, seq)...)
 	return err
 }
 
 // RenewNativeDeviceExpiry conditionally slides expires_at (and backfills hard_expires_at)
 // only while deviceID still holds secretHash and prevExpiresAt.
 func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHash string, prevExpiresAt, hardExpiresAt, nextExpiresAt int64) (bool, error) {
+	if s.shared != nil {
+		var n int64
+		err := s.stx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, sharedRenewDevice, s.org(), s.sid(), nextExpiresAt, hardExpiresAt, deviceID, secretHash, prevExpiresAt)
+			n = tag.RowsAffected()
+			return err
+		})
+		return n == 1, err
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE native_devices SET expires_at = ?, hard_expires_at = ?
 		 WHERE device_id = ? AND secret_hash = ? AND expires_at = ?
@@ -1257,6 +1347,9 @@ func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHas
 
 // ListNativeDevicesStrict distinguishes an empty device set from a failed read.
 func (s *Store) ListNativeDevicesStrict() ([]NativeDevice, error) {
+	if s.shared != nil {
+		return s.devicesShared(`ORDER BY seq`)
+	}
 	rows, err := s.db.Query(`SELECT ` + deviceColumns + ` FROM native_devices ORDER BY seq`)
 	if err != nil {
 		return nil, err
@@ -1295,6 +1388,13 @@ func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
 		return NativeDevice{}, false, nil
+	}
+	if s.shared != nil {
+		d, err := s.devicesShared(`AND device_id = $3`, deviceID)
+		if err != nil || len(d) == 0 {
+			return NativeDevice{}, false, err
+		}
+		return d[0], true, nil
 	}
 	rows, err := s.db.Query(`SELECT `+deviceColumns+` FROM native_devices WHERE device_id = ?`, deviceID)
 	if err != nil {
@@ -1348,23 +1448,30 @@ func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 // see enrollmentState, which does that for the enrollment columns exactly as
 // the lines above do for MFAApprover.
 func (s *Store) UpsertNativeDevice(device NativeDevice) error {
+	if s.shared != nil {
+		return s.upsertDeviceShared(device, true)
+	}
 	return s.tx(func(tx *sql.Tx) error { return s.upsertNativeDeviceTx(tx, device, true) })
 }
 
 // UpsertNativeDeviceByID preserves only an exact ID match. Multi-tenant
 // registration uses this so a new server ID is never replaced by a token match.
 func (s *Store) UpsertNativeDeviceByID(device NativeDevice) error {
+	if s.shared != nil {
+		return s.upsertDeviceShared(device, false)
+	}
 	return s.tx(func(tx *sql.Tx) error { return s.upsertNativeDeviceTx(tx, device, false) })
 }
 
-func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken bool) error {
+// prepareDevice normalizes an upserted device before either layout's merge.
+func prepareDevice(device NativeDevice) (NativeDevice, error) {
 	device.DeviceID = strings.TrimSpace(device.DeviceID)
 	device.Platform = strings.ToLower(strings.TrimSpace(device.Platform))
 	device.PushToken = strings.TrimSpace(device.PushToken)
 	if device.DeviceID == "" {
 		id, err := fsutil.NewUUIDv4()
 		if err != nil {
-			return err
+			return device, err
 		}
 		device.DeviceID = id
 	}
@@ -1388,7 +1495,14 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 		device.RegisteredAt = now
 	}
 	device.UpdatedAt = now
+	return device, nil
+}
 
+func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken bool) error {
+	device, err := prepareDevice(device)
+	if err != nil {
+		return err
+	}
 	var scope string
 	if device.Auth != "" {
 		var scopeErr error
@@ -1403,7 +1517,7 @@ func (s *Store) upsertNativeDeviceTx(tx *sql.Tx, device NativeDevice, mergeToken
 	var existingApprover int
 	var existing enrollmentState
 	var existingSSO deviceSSOState
-	err := tx.QueryRow(
+	err = tx.QueryRow(
 		`SELECT seq, registered_at, mfa_approver, secret_hash, book_org,
 		        enrollment_public_key, enrollment_key_at, encryption_enrolled, enrollment_envelope_versions,
 		        enrolled_version, enrolled_generation, enrolled_fingerprint, openpgp,
@@ -1510,11 +1624,8 @@ func (s *Store) RemoveNativeDevice(deviceID string) (bool, error) {
 	if deviceID == "" {
 		return false, nil
 	}
-	res, err := s.db.Exec(`DELETE FROM native_devices WHERE device_id = ?`, deviceID)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
+	n, err := s.run(`DELETE FROM native_devices WHERE device_id = ?`,
+		sharedRemoveDevice, deviceID)
 	return n > 0, err
 }
 
@@ -1646,15 +1757,10 @@ func (s *Store) SetNativeDeviceEnrollmentKey(deviceID, publicKey, at string, ver
 	if err != nil {
 		return NativeDevice{}, err
 	}
-	res, err := s.db.Exec(
-		`UPDATE native_devices
+	n, err := s.run(`UPDATE native_devices
 		 SET enrollment_public_key = ?, enrollment_key_at = ?, enrollment_envelope_versions = ?, openpgp = ?, updated_at = ?
-		 WHERE device_id = ?`,
+		 WHERE device_id = ?`, sharedSetEnrollmentKey,
 		publicKey, at, encodedVersions, encodedOpenPGP, time.Now().UTC().Format(time.RFC3339), deviceID)
-	if err != nil {
-		return NativeDevice{}, err
-	}
-	n, err := res.RowsAffected()
 	if err != nil {
 		return NativeDevice{}, err
 	}
@@ -1687,15 +1793,10 @@ func (s *Store) RecordNativeDeviceDelivery(deviceID string, e DeviceEnrollment) 
 	if deviceID == "" {
 		return fmt.Errorf("delivery: empty device id")
 	}
-	res, err := s.db.Exec(
-		`UPDATE native_devices
+	n, err := s.run(`UPDATE native_devices
 		 SET encryption_enrolled = 0, enrolled_version = ?, enrolled_generation = ?, enrolled_fingerprint = ?, updated_at = ?
-		 WHERE device_id = ?`,
+		 WHERE device_id = ?`, sharedRecordDelivery,
 		e.Version, e.Generation, e.Fingerprint, time.Now().UTC().Format(time.RFC3339), deviceID)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
 	if err != nil {
 		return err
 	}
@@ -1718,14 +1819,10 @@ func (s *Store) ConfirmNativeDeviceEnrollment(deviceID string, e DeviceEnrollmen
 	if err != nil {
 		return false, err
 	}
-	res, err := s.db.Exec(
-		`UPDATE native_devices SET encryption_enrolled = 1, openpgp = COALESCE(?, openpgp), updated_at = ?
+	n, err := s.run(`UPDATE native_devices SET encryption_enrolled = 1, openpgp = COALESCE(?, openpgp), updated_at = ?
 		 WHERE device_id = ? AND enrolled_version = ? AND enrolled_generation = ? AND enrolled_fingerprint = ?`,
+		sharedConfirmEnrollment,
 		caps, time.Now().UTC().Format(time.RFC3339), deviceID, e.Version, e.Generation, e.Fingerprint)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
 	return n == 1, err
 }
 
@@ -1745,16 +1842,14 @@ func (s *Store) SetNativeDeviceEncryptionEnrolled(deviceID string, enrolled bool
 		return err
 	}
 	query := `UPDATE native_devices SET encryption_enrolled = 1, openpgp = COALESCE(?, openpgp), updated_at = ? WHERE device_id = ?`
+	shared := sharedSetEnrolled
 	if !enrolled {
 		query = `UPDATE native_devices
 		 SET encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '', openpgp = COALESCE(?, openpgp), updated_at = ?
 		 WHERE device_id = ?`
+		shared = sharedClearEnrolled
 	}
-	res, err := s.db.Exec(query, caps, time.Now().UTC().Format(time.RFC3339), deviceID)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
+	n, err := s.run(query, shared, caps, time.Now().UTC().Format(time.RFC3339), deviceID)
 	if err != nil {
 		return err
 	}
@@ -1788,19 +1883,15 @@ func (s *Store) SetNativeDeviceEncryptionEnrolled(deviceID string, enrolled bool
 // The pairing itself is untouched — push, sync and the approver flag all keep
 // working. Rotation invalidates a sealing, not a device.
 func (s *Store) ClearDeviceEnrollments() (int, error) {
-	res, err := s.db.Exec(
-		`UPDATE native_devices
+	n, err := s.run(`UPDATE native_devices
 		 SET enrollment_public_key = '', enrollment_key_at = '', enrollment_envelope_versions = '[]',
 		     encryption_enrolled = 0, enrolled_version = 0, enrolled_generation = 0, enrolled_fingerprint = '',
 		     updated_at = ?
 		 WHERE enrollment_public_key != '' OR enrollment_key_at != ''
 		    OR encryption_enrolled != 0 OR enrollment_envelope_versions NOT IN ('[]', '[2]')
 		    OR enrolled_version != 0 OR enrolled_generation != 0 OR enrolled_fingerprint != ''`,
+		sharedClearEnrollments,
 		time.Now().UTC().Format(time.RFC3339))
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.RowsAffected()
 	return int(n), err
 }
 
@@ -1811,13 +1902,9 @@ func (s *Store) SetNativeDeviceMFAApprover(deviceID string, approver bool) (bool
 	if deviceID == "" {
 		return false, nil
 	}
-	res, err := s.db.Exec(
-		`UPDATE native_devices SET mfa_approver = ?, updated_at = ? WHERE device_id = ?`,
+	n, err := s.run(`UPDATE native_devices SET mfa_approver = ?, updated_at = ? WHERE device_id = ?`,
+		sharedSetMFAApprover,
 		boolToInt(approver), time.Now().UTC().Format(time.RFC3339), deviceID)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
 	return n > 0, err
 }
 
@@ -1828,6 +1915,10 @@ func (s *Store) SetNativeDeviceMFAApprover(deviceID string, approver bool) (bool
 // matches deviceID and secretHash.
 func (s *Store) SetNativeDevicePush(deviceID, secretHash, transport, pushToken, p256dh, auth string) (bool, error) {
 	deviceID = strings.TrimSpace(deviceID)
+	if s.shared != nil {
+		n, err := s.setDevicePushShared(deviceID, secretHash, transport, pushToken, p256dh, auth)
+		return n > 0, err
+	}
 	var sealed string
 	if auth != "" {
 		scope, err := ensurePushAuthScope(s.db)
@@ -1856,8 +1947,8 @@ func (s *Store) SetNativeDevicePush(deviceID, secretHash, transport, pushToken, 
 // exactly once until the flag is reset.
 func (s *Store) SetAICreditsExhausted(atUTC string) (bool, error) {
 	transitioned := false
-	err := s.tx(func(tx *sql.Tx) error {
-		cur, err := metaString(tx, metaAICreditsExhausted)
+	err := s.metaTx(true, func(m metaRW) error {
+		cur, err := m.get(metaAICreditsExhausted)
 		if err != nil {
 			return err
 		}
@@ -1867,11 +1958,11 @@ func (s *Store) SetAICreditsExhausted(atUTC string) (bool, error) {
 		if strings.TrimSpace(atUTC) == "" {
 			atUTC = time.Now().UTC().Format(time.RFC3339)
 		}
-		if err := setMeta(tx, metaAICreditsExhausted, "1"); err != nil {
+		if err := m.set(metaAICreditsExhausted, "1"); err != nil {
 			return err
 		}
 		transitioned = true
-		return setMeta(tx, metaAICreditsAt, atUTC)
+		return m.set(metaAICreditsAt, atUTC)
 	})
 	return transitioned, err
 }
@@ -1880,30 +1971,30 @@ func (s *Store) SetAICreditsExhausted(atUTC string) (bool, error) {
 // true->false transition.
 func (s *Store) ClearAICreditsExhausted() (bool, error) {
 	transitioned := false
-	err := s.tx(func(tx *sql.Tx) error {
-		cur, err := metaString(tx, metaAICreditsExhausted)
+	err := s.metaTx(true, func(m metaRW) error {
+		cur, err := m.get(metaAICreditsExhausted)
 		if err != nil {
 			return err
 		}
 		if cur != "1" {
 			return nil
 		}
-		if err := setMeta(tx, metaAICreditsExhausted, "0"); err != nil {
+		if err := m.set(metaAICreditsExhausted, "0"); err != nil {
 			return err
 		}
 		transitioned = true
-		return setMeta(tx, metaAICreditsAt, "")
+		return m.set(metaAICreditsAt, "")
 	})
 	return transitioned, err
 }
 
 func (s *Store) AICreditsExhausted() (bool, string) {
-	flag, err := metaString(s.db, metaAICreditsExhausted)
+	flag, err := s.metaGet(metaAICreditsExhausted)
 	if err != nil {
 		slog.Error("state read failed", "field", "aiCredits", "dir", s.baseDir, "error", err.Error())
 		return false, ""
 	}
-	at, _ := metaString(s.db, metaAICreditsAt)
+	at, _ := s.metaGet(metaAICreditsAt)
 	return flag == "1", at
 }
 
@@ -1919,9 +2010,7 @@ func (s *Store) AICreditsExhausted() (bool, string) {
 // process, the reader is another, and this database is already the thing they
 // share.
 func (s *Store) SetDaemonHealth(report string) error {
-	return s.tx(func(tx *sql.Tx) error {
-		return setMeta(tx, metaDaemonHealth, report)
-	})
+	return s.metaSet(metaDaemonHealth, report)
 }
 
 // DaemonHealth returns the last report the daemon wrote, or "" if it never has.
@@ -1931,7 +2020,7 @@ func (s *Store) SetDaemonHealth(report string) error {
 // MergeDaemonReport treats as unhealthy — and an unreadable state database
 // must not turn the health endpoint itself into a 500.
 func (s *Store) DaemonHealth() string {
-	raw, err := metaString(s.db, metaDaemonHealth)
+	raw, err := s.metaGet(metaDaemonHealth)
 	if err != nil {
 		slog.Error("state read failed", "field", "daemonHealth", "dir", s.baseDir, "error", err.Error())
 		return ""
@@ -1959,8 +2048,8 @@ func (s *Store) setUpdateNotified(key, latestVersion string) (notify bool, err e
 		return false, nil
 	}
 	newlySeen := false
-	err = s.tx(func(tx *sql.Tx) error {
-		cur, err := metaString(tx, key)
+	err = s.metaTx(true, func(m metaRW) error {
+		cur, err := m.get(key)
 		if err != nil {
 			return err
 		}
@@ -1968,7 +2057,7 @@ func (s *Store) setUpdateNotified(key, latestVersion string) (notify bool, err e
 			return nil
 		}
 		newlySeen = true
-		return setMeta(tx, key, latestVersion)
+		return m.set(key, latestVersion)
 	})
 	return newlySeen, err
 }
@@ -1976,6 +2065,9 @@ func (s *Store) setUpdateNotified(key, latestVersion string) (notify bool, err e
 // RecordReplacementDecision commits both UID markers with the decision so a
 // restarted poller cannot classify its own encrypted replacement a second time.
 func (s *Store) RecordReplacementDecision(originalID string, d Decision) error {
+	if s.shared != nil {
+		return s.recordShared(nil, &d, originalID, d.MessageID)
+	}
 	return s.tx(func(tx *sql.Tx) error {
 		if err := insertDecision(tx, d); err != nil {
 			return err

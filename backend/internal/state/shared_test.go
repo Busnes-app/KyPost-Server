@@ -1,0 +1,494 @@
+package state_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+)
+
+// openScope inserts an active user-state scope as mailbox.PrepareShared does
+// and opens it as the runtime role.
+func openScope(t *testing.T, e *sharedv2test.Env, org, id string) *state.Store {
+	t.Helper()
+	if _, err := e.Super.Exec(context.Background(), `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
+ VALUES ($1, $2, 'user', 'active', 0)`, org, id); err != nil {
+		t.Fatal(err)
+	}
+	s, err := state.OpenShared(context.Background(), org, id)
+	if err != nil {
+		t.Fatalf("OpenShared(%s, %s): %v", org, id, err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Meta, processed, decisions, deferrals and pull notifications on the shared
+// tables, each scope seeing only its own rows.
+func TestSharedStateCore(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	a, b := openScope(t, e, "orgA", "userA"), openScope(t, e, "orgA", "userB")
+
+	must(t, a.SetCheckpoint("42"))
+	if cp, err := a.Checkpoint(); err != nil || cp != "42" {
+		t.Fatalf("Checkpoint = %q, %v", cp, err)
+	}
+	must(t, a.RecordPollTick(state.PollTick{Fetched: 3, CheckpointHeld: true}))
+	if tick, ok, held, err := a.LastPollTick(); err != nil || !ok || tick.Fetched != 3 || held == "" {
+		t.Fatalf("LastPollTick = %+v, %v, %q, %v", tick, ok, held, err)
+	}
+	sub, err := a.GetOrCreateSubscriberID()
+	must(t, err)
+	if again, _ := a.GetOrCreateSubscriberID(); again != sub || a.SubscriberID() != sub {
+		t.Fatal("subscriber ID not stable")
+	}
+	if prev, err := a.RotateSubscriberID(); err != nil || prev != sub || a.SubscriberID() == sub {
+		t.Fatalf("RotateSubscriberID = %q, %v", prev, err)
+	}
+	must(t, a.SetNativeDeliveryMode("pull"))
+	if a.NativeDeliveryMode() != state.DeliveryModePull || b.NativeDeliveryMode() != state.DeliveryModePush {
+		t.Fatal("delivery mode not per scope")
+	}
+	if changed, err := a.SetAICreditsExhausted(""); err != nil || !changed {
+		t.Fatalf("SetAICreditsExhausted = %v, %v", changed, err)
+	}
+	if out, _ := a.AICreditsExhausted(); !out {
+		t.Fatal("AI credits flag not stored")
+	}
+	if n, err := a.SetServerUpdateNotified("1.2"); err != nil || !n {
+		t.Fatalf("SetServerUpdateNotified = %v, %v", n, err)
+	}
+	if n, _ := a.SetServerUpdateNotified("1.2"); n {
+		t.Fatal("same version notified twice")
+	}
+	// Hot keys are typed columns of the scope row; the rest are scope_meta rows.
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.scopes WHERE scope_id = 'userA' AND checkpoint = '42'
+ AND native_delivery_mode = 'pull' AND subscriber_id <> ''`); n != 1 {
+		t.Fatal("typed meta keys are not scope columns")
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.scope_meta WHERE scope_id = 'userA' AND key IN ('checkpoint', 'subscriber_id')`); n != 0 {
+		t.Fatal("a typed key leaked into scope_meta")
+	}
+	if cp, _ := b.Checkpoint(); cp != "" || b.SubscriberID() != "" {
+		t.Fatal("scope B sees scope A's meta")
+	}
+	must(t, e.Super.QueryRow(context.Background(), `UPDATE kypost_user_state.scopes SET mail_source = 'imap' WHERE scope_id = 'userA' RETURNING 1`).Scan(new(int)))
+	if a.BindMailSource("imap") != nil || !errors.Is(b.BindMailSource("imap"), state.ErrMailSource) {
+		t.Fatal("BindMailSource does not read the scope's mail_source")
+	}
+
+	must(t, a.MarkProcessed("m1"))
+	must(t, a.RecordProcessedDecision(state.Decision{MessageID: "m2", Status: "failed", Subject: "s2"}))
+	must(t, a.AddDecision(state.Decision{MessageID: "m3", Status: "applied", Subject: "s3"}))
+	must(t, a.RecordReplacementDecision("m4", state.Decision{MessageID: "m5", Status: "applied"}))
+	for _, id := range []string{"m1", "m2", "m4", "m5"} {
+		if seen, err := a.Seen(id); err != nil || !seen {
+			t.Fatalf("Seen(%s) = %v, %v", id, seen, err)
+		}
+	}
+	if seen, _ := b.Seen("m1"); seen {
+		t.Fatal("scope B sees scope A's processed set")
+	}
+	ds, err := a.DecisionsStrict(0)
+	must(t, err)
+	if len(ds) != 3 || ds[0].MessageID != "m5" || ds[2].MessageID != "m2" {
+		t.Fatalf("DecisionsStrict = %+v", ds)
+	}
+	if ds, _ := a.DecisionsStrict(1); len(ds) != 1 {
+		t.Fatal("DecisionsStrict ignores its limit")
+	}
+	if n := e.Int(t, `SELECT next_decision_id FROM kypost_user_state.scopes WHERE scope_id = 'userA'`); n != 4 {
+		t.Fatalf("next_decision_id = %d, want 4", n)
+	}
+	if n, err := a.FailedDecisionsSince(time.Now().Add(-time.Hour)); err != nil || n != 1 {
+		t.Fatalf("FailedDecisionsSince = %d, %v", n, err)
+	}
+	if ok, _ := a.HasDecisionWithStatus("m3", "applied"); !ok {
+		t.Fatal("HasDecisionWithStatus missed m3")
+	}
+	must(t, a.RedactDecisionSubjects("m3"))
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions WHERE scope_id = 'userA' AND subject <> ''`); n != 1 {
+		t.Fatalf("%d decisions keep a subject, want 1", n)
+	}
+	if ds, _ := b.DecisionsStrict(0); len(ds) != 0 {
+		t.Fatal("scope B sees scope A's decisions")
+	}
+
+	for i := 1; i <= 3; i++ {
+		if n, err := a.RecordDeferral("d1"); err != nil || n != i {
+			t.Fatalf("RecordDeferral #%d = %d, %v", i, n, err)
+		}
+	}
+	if n, _, err := a.DeferralStats(); err != nil || n != 1 {
+		t.Fatalf("DeferralStats = %d, %v", n, err)
+	}
+	must(t, a.ClearDeferral("d1"))
+	if n, err := a.DeferralAttempts("d1"); err != nil || n != 0 {
+		t.Fatalf("DeferralAttempts after clear = %d, %v", n, err)
+	}
+	must(t, a.ResetUIDNamespace("7"))
+	if seen, _ := a.Seen("m1"); seen {
+		t.Fatal("ResetUIDNamespace kept the processed set")
+	}
+
+	for i := range 102 {
+		must(t, a.EnqueuePullNotification(state.PullNotification{Title: "t", Data: map[string]string{"messageId": fmt.Sprint(i), "subject": "x"}}))
+	}
+	must(t, a.EnqueuePullNotification(state.PullNotification{Title: "only", DeviceIDs: []string{"dev1"}}))
+	got, cursor, err := a.PullNotificationsAfterStrict("dev2", 0)
+	if err != nil || cursor != 103 || len(got) != 99 || got[0].Seq != 4 {
+		t.Fatalf("PullNotificationsAfterStrict(dev2) = %+v, cursor %d, %v", got, cursor, err)
+	}
+	if got, _, _ := a.PullNotificationsAfterStrict("dev1", 102); len(got) != 1 || got[0].Title != "only" {
+		t.Fatalf("addressed notification = %+v", got)
+	}
+	must(t, a.RedactPullNotifications("50", "New message", ""))
+	if got, _, _ := a.PullNotificationsAfterStrict("dev2", 50); got[0].Title != "New message" || got[0].Data["subject"] != "" {
+		t.Fatalf("redacted notification = %+v", got[0])
+	}
+	if got, cursor, _ := b.PullNotificationsAfterStrict("dev2", 0); len(got) != 0 || cursor != 0 {
+		t.Fatal("scope B sees scope A's pull queue")
+	}
+}
+
+// Web push subscriptions and native devices, with sealed auth and limits.
+func TestSharedStateDevices(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	a, b := openScope(t, e, "orgA", "userA"), openScope(t, e, "orgA", "userB")
+
+	must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/1", Auth: "secret", P256DH: "k"}))
+	subs, err := a.ListNotificationSubscriptionsStrict()
+	if err != nil || len(subs) != 1 || subs[0].Auth != "secret" {
+		t.Fatalf("subscriptions = %+v, %v", subs, err)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.notifications WHERE auth LIKE 'kpps1:%'`); n != 1 {
+		t.Fatal("subscription auth not sealed at rest")
+	}
+	for i := 2; i <= state.MaxNotificationSubscriptions; i++ {
+		must(t, a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: fmt.Sprint("https://push/", i)}))
+	}
+	if err := a.UpsertNotificationSubscription(state.NotificationSubscription{Endpoint: "https://push/x"}); !errors.Is(err, state.ErrRegistrationLimit) {
+		t.Fatalf("subscription over the limit: %v", err)
+	}
+	if ok, err := a.RemoveNotificationSubscription("https://push/1"); err != nil || !ok {
+		t.Fatalf("RemoveNotificationSubscription = %v, %v", ok, err)
+	}
+	if subs, _ := b.ListNotificationSubscriptionsStrict(); len(subs) != 0 {
+		t.Fatal("scope B sees scope A's subscriptions")
+	}
+
+	dev := state.NativeDevice{DeviceID: "dev1", Platform: "Android", PushToken: "tok", Auth: "a1", SecretHash: "h1"}
+	must(t, a.UpsertNativeDevice(dev))
+	got, ok, err := a.GetNativeDevice("dev1")
+	if err != nil || !ok || got.Platform != "android" || got.Auth != "a1" || got.RegisteredAt == "" {
+		t.Fatalf("GetNativeDevice = %+v, %v, %v", got, ok, err)
+	}
+	// A re-registration with the same push token adopts the existing ID.
+	must(t, a.UpsertNativeDevice(state.NativeDevice{Platform: "android", PushToken: "tok", SecretHash: "h2"}))
+	if list, _ := a.ListNativeDevicesStrict(); len(list) != 1 || list[0].DeviceID != "dev1" || list[0].SecretHash != "h2" {
+		t.Fatalf("token merge = %+v", list)
+	}
+	if _, err := a.SetNativeDeviceEnrollmentKey("dev1", "pk", "now", []int{2}); err != nil {
+		t.Fatal(err)
+	}
+	enr := state.DeviceEnrollment{Version: 2, Generation: 5, Fingerprint: "fp"}
+	must(t, a.RecordNativeDeviceDelivery("dev1", enr))
+	if ok, err := a.ConfirmNativeDeviceEnrollment("dev1", enr); err != nil || !ok {
+		t.Fatalf("ConfirmNativeDeviceEnrollment = %v, %v", ok, err)
+	}
+	if got, _, _ := a.GetNativeDevice("dev1"); !got.EncryptionEnrolled || got.EnrolledGeneration != 5 || got.EnrollmentPublicKey != "pk" {
+		t.Fatalf("enrollment = %+v", got)
+	}
+	// A plain upsert keeps the enrollment it may not set.
+	must(t, a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "dev1", Platform: "android", SecretHash: "h2"}))
+	if got, _, _ := a.GetNativeDevice("dev1"); !got.EncryptionEnrolled {
+		t.Fatal("upsert dropped the enrollment")
+	}
+	if n, err := a.ClearDeviceEnrollments(); err != nil || n != 1 {
+		t.Fatalf("ClearDeviceEnrollments = %d, %v", n, err)
+	}
+	if ok, _ := a.SetNativeDeviceMFAApprover("dev1", true); !ok {
+		t.Fatal("SetNativeDeviceMFAApprover missed")
+	}
+	if ok, err := a.SetNativeDevicePush("dev1", "h2", "fcm", "tok2", "p", "a2"); err != nil || !ok {
+		t.Fatalf("SetNativeDevicePush = %v, %v", ok, err)
+	}
+	if ok, _ := a.SetNativeDevicePush("dev1", "wrong", "fcm", "tok3", "p", ""); ok {
+		t.Fatal("SetNativeDevicePush ignored the secret hash")
+	}
+	must(t, a.WithNativeSendDevice(context.Background(), "dev1", func(d state.NativeDevice) error {
+		if d.Auth != "a2" || !d.MFAApprover {
+			return fmt.Errorf("send device = %+v", d)
+		}
+		return nil
+	}))
+	if err := b.WithNativeSendDevice(context.Background(), "dev1", func(state.NativeDevice) error { return nil }); !errors.Is(err, state.ErrNativeSendDevice) {
+		t.Fatalf("scope B sent through scope A's device: %v", err)
+	}
+	// device_id is unique across the cell.
+	if err := b.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "dev1", Platform: "ios"}); err == nil {
+		t.Fatal("scope B took scope A's device ID")
+	}
+
+	// Full: an expired SSO device frees a slot, a live one does not.
+	now := time.Now().Unix()
+	for i := 2; i <= state.MaxNativeDevices; i++ {
+		d := state.NativeDevice{DeviceID: fmt.Sprint("dev", i), Platform: "ios"}
+		if i == 2 {
+			d.SSOIssuer, d.ExpiresAt, d.HardExpiresAt = "https://id", now-10, now+100
+		}
+		must(t, a.UpsertNativeDeviceByID(d))
+	}
+	must(t, a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "devNew", Platform: "ios"}))
+	if _, ok, _ := a.GetNativeDevice("dev2"); ok {
+		t.Fatal("the expired SSO device was not pruned for the new one")
+	}
+	if err := a.UpsertNativeDeviceByID(state.NativeDevice{DeviceID: "devOver", Platform: "ios"}); !errors.Is(err, state.ErrRegistrationLimit) {
+		t.Fatalf("device over the limit: %v", err)
+	}
+	if ok, err := a.RemoveNativeDevice("devNew"); err != nil || !ok {
+		t.Fatalf("RemoveNativeDevice = %v, %v", ok, err)
+	}
+	if list, _ := b.ListNativeDevicesStrict(); len(list) != 0 {
+		t.Fatal("scope B sees scope A's devices")
+	}
+}
+
+// Sorter, snoozes, out-of-office claims and the chunked cleanup.
+func TestSharedStateSorterSnoozesCleanup(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	a, b := openScope(t, e, "orgA", "userA"), openScope(t, e, "orgA", "userB")
+
+	check := state.SorterCheck("s", "subj")
+	must(t, a.RecordSorterPrediction("m1", check, "mdl", []float32{1, 2}, "Work"))
+	if c, p, ok, err := a.SorterPrediction("m1"); err != nil || !ok || c != check || p != "Work" {
+		t.Fatalf("SorterPrediction = %q, %q, %v, %v", c, p, ok, err)
+	}
+	if changed, err := a.RecordSorterCorrection("m1", check, "Home"); err != nil || !changed {
+		t.Fatalf("RecordSorterCorrection = %v, %v", changed, err)
+	}
+	if gen, _ := a.SorterGeneration(); gen != "1" {
+		t.Fatalf("sorter generation = %q", gen)
+	}
+	if ex, err := a.SorterCorrectionsStrict("mdl"); err != nil || len(ex) != 1 || ex[0].Label != "Home" || len(ex[0].Vec) != 2 {
+		t.Fatalf("SorterCorrectionsStrict = %+v, %v", ex, err)
+	}
+	if n := e.Int(t, `SELECT next_correction_rowid FROM kypost_user_state.scopes WHERE scope_id = 'userA'`); n != 2 {
+		t.Fatalf("next_correction_rowid = %d", n)
+	}
+	if ex, _ := b.SorterCorrectionsStrict("mdl"); len(ex) != 0 {
+		t.Fatal("scope B sees scope A's corrections")
+	}
+
+	must(t, a.Snooze("s1", 100))
+	must(t, a.Snooze("s2", 1<<40))
+	if due, err := a.DueSnoozes(200); err != nil || len(due) != 1 || due[0].MessageID != "s1" {
+		t.Fatalf("DueSnoozes = %+v, %v", due, err)
+	}
+	must(t, a.MarkWoken("s1", "inbox1", time.Now().Unix()))
+	if w, _ := a.Woken(); len(w) != 1 || w[0].InboxID != "inbox1" {
+		t.Fatalf("Woken = %+v", w)
+	}
+	must(t, a.DropSnooze("s2"))
+	if l, _ := a.ListSnoozes(); len(l) != 0 {
+		t.Fatalf("ListSnoozes = %+v", l)
+	}
+
+	now := time.Now().Unix()
+	if ok, err := a.ClaimOutOfOfficeReply(ctx, "k1", "x@example.org", "p1", now); err != nil || !ok {
+		t.Fatalf("first OOO claim = %v, %v", ok, err)
+	}
+	if ok, _ := a.ClaimOutOfOfficeReply(ctx, "k2", "x@example.org", "p1", now); ok {
+		t.Fatal("second OOO reply to the same sender in one period")
+	}
+	if ok, _ := b.ClaimOutOfOfficeReply(ctx, "k1", "x@example.org", "p1", now); !ok {
+		t.Fatal("scope B's claim blocked by scope A's")
+	}
+
+	// Cleanup deletes old rows in chunks, only its own.
+	old := time.Now().AddDate(0, 0, -40).Unix()
+	for _, scope := range []string{"userA", "userB"} {
+		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_user_state.processed (org_id, scope_id, message_id, seen_at)
+ SELECT 'orgA', $1, 'old' || g, $2 FROM generate_series(1, 2500) AS g`, scope, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(t, a.MarkProcessed("fresh"))
+	must(t, a.Cleanup(30))
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.processed WHERE scope_id = 'userA'`); n != 1 {
+		t.Fatalf("%d processed rows left in A, want 1", n)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.processed WHERE scope_id = 'userB'`); n != 2500 {
+		t.Fatalf("A's cleanup touched B: %d rows", n)
+	}
+	if a.LastCleanup() == "" {
+		t.Fatal("LastCleanup not recorded")
+	}
+	if w, _ := a.Woken(); len(w) != 1 {
+		t.Fatal("cleanup pruned a recent woken pin")
+	}
+}
+
+// Negative: a scope store reaches no root-only table, OpenShared admits only
+// an active scope of the named org, and a lost lease writes nothing.
+func TestSharedStateFailsClosed(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	a := openScope(t, e, "orgA", "userA")
+	for name, err := range map[string]error{
+		"PutSession": a.PutSession(ctx, "h", "userA", "", "{}", time.Now().Add(time.Hour).UnixMilli(), state.SessionFence{}),
+		"SetSetting": a.SetSetting("k", "v"),
+		"TakeLease":  func() error { _, err := a.TakeLease(ctx, "k", "h", time.Minute); return err }(),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "shared_v2") {
+			t.Errorf("%s on a scope store: %v", name, err)
+		}
+	}
+	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
+ VALUES ('orgA', 'pending1', 'user', 'pending', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{"orgA", "missing"}, {"orgA", "pending1"}, {"orgB", "userA"}} {
+		if _, err := state.OpenShared(ctx, c[0], c[1]); !errors.Is(err, state.ErrScopeNotActive) {
+			t.Errorf("OpenShared(%s, %s) = %v", c[0], c[1], err)
+		}
+	}
+
+	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_state.replay_ids (id, attempt, expires_at) VALUES ('claim', 'mine', 9e15)`); err != nil {
+		t.Fatal(err)
+	}
+	must(t, a.RecordProcessedDecisionUnder(&state.Lease{Key: "claim", Holder: "mine", Window: time.Minute}, state.Decision{MessageID: "m1"}))
+	err := a.RecordProcessedDecisionUnder(&state.Lease{Key: "claim", Holder: "other", Window: time.Minute}, state.Decision{MessageID: "m2"})
+	if !errors.Is(err, state.ErrLeaseLost) {
+		t.Fatalf("write under a lost lease: %v", err)
+	}
+	if seen, _ := a.Seen("m2"); seen {
+		t.Fatal("a lost lease still retired the message")
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions WHERE scope_id = 'userA'`); n != 1 {
+		t.Fatalf("%d decisions, want 1", n)
+	}
+
+	// The runtime role cannot touch another scope's rows even by naming them.
+	err = dbbackend.ScopedTx(ctx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: "orgA", EntityID: "userA"}, dbbackend.TxOptions{},
+		func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.processed (org_id, scope_id, message_id, seen_at) VALUES ('orgA', 'userB', 'x', 0)`)
+			return err
+		})
+	if err == nil || !strings.Contains(err.Error(), "row-level security") {
+		t.Fatalf("insert into another scope: %v", err)
+	}
+}
+
+const week = 604800
+
+// Spec §7.1 PR 3 gate: a decision expires at its own 30-day cutoff to the
+// second, inside the weekly partition that straddles it; wholly expired weeks
+// are dropped; decisions_default rows with no usable time expire by
+// inserted_at. Negative: the runtime role can do none of it directly, and no
+// caller can move the cutoff later.
+func TestDecisionsExact30DayCutoffAcrossWeeklyPartition(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	a := openScope(t, e, "orgA", "userA")
+	b := openScope(t, e, "orgB", "userB")
+
+	now := time.Now().Add(-time.Minute).Truncate(time.Second)
+	cutoff := now.Unix() - 30*86400
+	if cutoff%week == 0 { // keep cutoff-1 and cutoff in one week
+		now, cutoff = now.Add(-2*time.Second), cutoff-2
+	}
+	if _, err := state.ExpireSharedDecisions(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	straddle := fmt.Sprint("decisions_w", cutoff/week)
+	if n := e.Int(t, `SELECT count(*) FROM pg_catalog.pg_inherits WHERE inhparent = 'kypost_user_state.decisions'::regclass
+ AND inhrelid::regclass::text IN ($1, $2)`, "kypost_user_state."+straddle, fmt.Sprint("kypost_user_state.decisions_w", now.Unix()/week+4)); n != 2 {
+		t.Fatalf("rotation did not create the straddling week and four ahead (%d of 2)", n)
+	}
+	// A wholly expired week, as a pre-existing partition.
+	gone := cutoff/week - 2
+	if _, err := e.Super.Exec(ctx, fmt.Sprintf(`SET ROLE kypost_owner; CREATE TABLE kypost_user_state.decisions_w%d
+ PARTITION OF kypost_user_state.decisions FOR VALUES FROM (%d) TO (%d); RESET ROLE`, gone, gone*week, (gone+1)*week)); err != nil {
+		t.Fatal(err)
+	}
+	at := func(s *state.Store, id string, unix int64) {
+		t.Helper()
+		must(t, s.AddDecision(state.Decision{MessageID: id, Status: "applied", AtUTC: time.Unix(unix, 0).UTC().Format(time.RFC3339)}))
+	}
+	at(a, "before", cutoff-1)
+	at(a, "exact", cutoff)
+	at(a, "after", cutoff+1)
+	at(a, "recent", now.Unix()-86400)
+	at(b, "otherBefore", cutoff-1)
+	at(a, "oldWeek", gone*week+5)
+	must(t, a.AddDecision(state.Decision{MessageID: "undated", AtUTC: "not a time"}))
+	must(t, a.AddDecision(state.Decision{MessageID: "undatedOld", AtUTC: "not a time"}))
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.decisions SET inserted_at = $1 WHERE message_id = 'undatedOld'`, cutoff-1); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions WHERE message_id IN ('before', 'exact', 'after')
+ AND tableoid = $1::regclass`, "kypost_user_state."+straddle); n != 3 {
+		t.Fatal("the cutoff rows are not in the straddling weekly partition")
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions_default WHERE message_id LIKE 'undated%' AND at_unix = 0`); n != 2 {
+		t.Fatal("undated decisions did not land in decisions_default")
+	}
+
+	// Negative: no direct partition DDL, default-partition or partition access
+	// for the runtime role.
+	conn, err := pgx.Connect(ctx, e.RoleURL("kypost"))
+	must(t, err)
+	defer conn.Close(ctx)
+	for _, q := range []string{
+		`DROP TABLE kypost_user_state.` + straddle,
+		`CREATE TABLE kypost_user_state.decisions_w1 PARTITION OF kypost_user_state.decisions FOR VALUES FROM (604800) TO (1209600)`,
+		`DELETE FROM kypost_user_state.decisions_default`,
+		`SELECT count(*) FROM kypost_user_state.` + straddle,
+	} {
+		if _, err := conn.Exec(ctx, q); err == nil {
+			t.Errorf("runtime role ran %q", q)
+		}
+	}
+	deleted, err := state.ExpireSharedDecisions(ctx, now)
+	must(t, err)
+	var left []string
+	rows, err := e.Super.Query(ctx, `SELECT message_id FROM kypost_user_state.decisions ORDER BY message_id`)
+	must(t, err)
+	left, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	must(t, err)
+	if got := strings.Join(left, ","); got != "after,exact,recent,undated" || deleted != 3 {
+		t.Fatalf("left = %s (deleted %d), want after,exact,recent,undated (3)", got, deleted)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM pg_catalog.pg_class WHERE relname = $1`, fmt.Sprint("decisions_w", gone)); n != 0 {
+		t.Fatal("the wholly expired week was not dropped")
+	}
+	if ds, _ := a.DecisionsStrict(0); len(ds) != 4 {
+		t.Fatalf("scope A reads %d decisions, want 4", len(ds))
+	}
+
+	// Negative: a later now cannot expire a row before its 30 days (the
+	// database clock bounds it; the cutoff rows are past that by now).
+	if _, err := state.ExpireSharedDecisions(ctx, now.AddDate(0, 3, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions WHERE message_id IN ('recent', 'undated')`); n != 2 {
+		t.Fatal("a future now expired rows inside their 30 days")
+	}
+}

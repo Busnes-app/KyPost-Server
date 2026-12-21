@@ -62,7 +62,12 @@ func (s *Store) BindMailSource(source string) error {
 		return ErrMailSource
 	}
 	var current string
-	if err := s.db.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&current); err != nil {
+	if s.shared != nil {
+		var err error
+		if current, err = s.metaGet(metaMailSource); err != nil {
+			return err
+		}
+	} else if err := s.db.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&current); err != nil {
 		return err
 	}
 	if current != source {

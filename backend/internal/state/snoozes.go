@@ -27,6 +27,12 @@ type Snooze struct {
 // Snooze records messageID as snoozed until wakeAt. Snoozing again replaces the
 // time and clears any earlier wake.
 func (s *Store) Snooze(messageID string, wakeAt int64) error {
+	if s.shared != nil {
+		if err := s.snoozeShared(messageID, wakeAt); err != nil {
+			return fmt.Errorf("snooze: %w", err)
+		}
+		return nil
+	}
 	err := s.tx(func(tx *sql.Tx) error {
 		var n int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM snoozes WHERE message_id <> ?`, messageID).Scan(&n); err != nil {
@@ -48,28 +54,42 @@ func (s *Store) Snooze(messageID string, wakeAt int64) error {
 
 // DueSnoozes lists still-snoozed messages whose wake time is at or before now.
 func (s *Store) DueSnoozes(now int64) ([]Snooze, error) {
+	if s.shared != nil {
+		return s.snoozesShared(`woken_at = 0 AND wake_at <= $3 ORDER BY wake_at`, now)
+	}
 	return s.snoozes(`WHERE woken_at = 0 AND wake_at <= ? ORDER BY wake_at`, now)
 }
 
 // ListSnoozes lists messages that are still snoozed.
 func (s *Store) ListSnoozes() ([]Snooze, error) {
+	if s.shared != nil {
+		return s.snoozesShared(`woken_at = 0 ORDER BY wake_at`)
+	}
 	return s.snoozes(`WHERE woken_at = 0 ORDER BY wake_at`)
 }
 
 // Woken lists woken messages still pinned to the inbox.
 func (s *Store) Woken() ([]Snooze, error) {
+	if s.shared != nil {
+		return s.snoozesShared(`woken_at > 0 AND inbox_id <> '' ORDER BY woken_at DESC`)
+	}
 	return s.snoozes(`WHERE woken_at > 0 AND inbox_id <> '' ORDER BY woken_at DESC`)
 }
 
 // Unpinned lists woken messages whose INBOX id is not known yet.
 func (s *Store) Unpinned() ([]Snooze, error) {
+	if s.shared != nil {
+		return s.snoozesShared(`woken_at > 0 AND inbox_id = ''`)
+	}
 	return s.snoozes(`WHERE woken_at > 0 AND inbox_id = ''`)
 }
 
 // MarkWoken records that messageID is back in INBOX as inboxID. An empty
 // inboxID records the wake without pinning.
 func (s *Store) MarkWoken(messageID, inboxID string, at int64) error {
-	if _, err := s.db.Exec(`UPDATE snoozes SET inbox_id = ?, woken_at = ? WHERE message_id = ?`, inboxID, at, messageID); err != nil {
+	if _, err := s.run(`UPDATE snoozes SET inbox_id = ?, woken_at = ? WHERE message_id = ?`,
+		sharedMarkWoken,
+		inboxID, at, messageID); err != nil {
 		return fmt.Errorf("mark woken (%s): %w", s.baseDir, err)
 	}
 	return nil
@@ -77,7 +97,8 @@ func (s *Store) MarkWoken(messageID, inboxID string, at int64) error {
 
 // DropSnooze forgets messageID.
 func (s *Store) DropSnooze(messageID string) error {
-	if _, err := s.db.Exec(`DELETE FROM snoozes WHERE message_id = ?`, messageID); err != nil {
+	if _, err := s.run(`DELETE FROM snoozes WHERE message_id = ?`,
+		sharedDropSnooze, messageID); err != nil {
 		return fmt.Errorf("drop snooze (%s): %w", s.baseDir, err)
 	}
 	return nil

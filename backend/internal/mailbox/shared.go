@@ -10,8 +10,6 @@ package mailbox
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"net/mail"
@@ -27,21 +25,9 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
-// errSharedPending is what a shared store's db answers. Every Store method
-// has a shared branch, so nothing reaches it; a future path that forgot one
-// fails closed instead of reaching a per-user schema.
+// errSharedPending is what a shared store's legacy handle answers
+// (dbbackend.FailingDB).
 var errSharedPending = errors.New("mailbox: operation not available on the shared_v2 layout")
-
-// ponytail: one failing database/sql handle guards every legacy query path
-// (and keeps Close uniform) instead of a nil check per method.
-type pendingConnector struct{}
-
-func (pendingConnector) Connect(context.Context) (driver.Conn, error) { return nil, errSharedPending }
-func (pendingConnector) Driver() driver.Driver                        { return pendingDriver{} }
-
-type pendingDriver struct{}
-
-func (pendingDriver) Open(string) (driver.Conn, error) { return nil, errSharedPending }
 
 var defaultFolders = []string{"INBOX", "Drafts", "Sent", "Trash", "Junk", "Archive"}
 
@@ -115,7 +101,7 @@ func OpenShared(ctx context.Context, org string, owner Owner, limits Limits) (*S
 		return nil, errors.New("invalid mailbox identity or limits")
 	}
 	scope := mailboxScope(org, owner.Mailbox)
-	s := &Store{db: sql.OpenDB(pendingConnector{}), owner: owner, limits: limits, postgres: true, table: true, shared: &scope}
+	s := &Store{db: dbbackend.FailingDB(errSharedPending), owner: owner, limits: limits, postgres: true, table: true, shared: &scope}
 	err := dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
 		var got Owner
 		var gotLimits Limits

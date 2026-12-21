@@ -1,7 +1,8 @@
 -- Ownership and function ACLs, normalized last so every run converges.
 -- kypost_owner owns every schema, table, sequence and trigger function;
 -- kypost_sysfn owns only the capability verifiers, the Ed25519 helpers and
--- the SECURITY DEFINER system/purge functions. EXECUTE is revoked from PUBLIC
+-- the SECURITY DEFINER system/purge functions but one: kypost_owner owns
+-- sys_rotate_decision_partitions. EXECUTE is revoked from PUBLIC
 -- on every function and granted back only where the spec allows it.
 DO $own$
 DECLARE
@@ -38,7 +39,10 @@ BEGIN
         JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
         WHERE n.nspname = ANY (v_schemas)
     LOOP
-        IF t.prosecdef OR (t.nspname = 'kypost_rls' AND (t.proname = 'capability' OR t.proname LIKE 'ed\_%' OR t.proname = 'ed25519_verify')) THEN
+        IF t.nspname = 'kypost_user_state' AND t.proname = 'sys_rotate_decision_partitions' THEN
+            -- Partition DDL needs the table's owner (07_sysfn.sql #11).
+            EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
+        ELSIF t.prosecdef OR (t.nspname = 'kypost_rls' AND (t.proname = 'capability' OR t.proname LIKE 'ed\_%' OR t.proname = 'ed25519_verify')) THEN
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_sysfn', t.fn);
         ELSE
             EXECUTE pg_catalog.format('ALTER FUNCTION %s OWNER TO kypost_owner', t.fn);
@@ -95,6 +99,8 @@ GRANT USAGE ON SEQUENCE kypost_mail.mailbox_dirty_seq TO kypost_sysfn;
 -- delivery key and its change events without the folder.
 GRANT UPDATE (envelope, digest, message_id) ON kypost_mail.receipts TO kypost_sysfn;
 GRANT UPDATE (folder) ON kypost_mail.changes TO kypost_sysfn;
+-- sys_expire_decisions sweeps the default partition by inserted_at.
+GRANT SELECT, DELETE ON kypost_user_state.decisions_default TO kypost_sysfn;
 
 -- Verifier helpers stay sysfn-only; the three verifiers go to the roles that
 -- run under RLS.
@@ -108,7 +114,9 @@ GRANT EXECUTE ON FUNCTION
     kypost_mail.sys_due_body_tombstones(BIGINT, INTEGER),
     kypost_mail.sys_retire_mailbox_rows(INTEGER),
     kypost_user_state.sys_due_snoozes(BIGINT, INTEGER),
-    kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT)
+    kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT),
+    kypost_user_state.sys_rotate_decision_partitions(),
+    kypost_user_state.sys_expire_decisions(BIGINT, INTEGER)
 TO kypost;
 GRANT EXECUTE ON FUNCTION
     kypost_tenancy.sys_authorize_purge(BYTEA, SMALLINT, BYTEA),

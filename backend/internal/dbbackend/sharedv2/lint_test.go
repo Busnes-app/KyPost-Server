@@ -13,8 +13,8 @@ import (
 )
 
 // Spec §4.1 Layer 4 lint: only this package and the ScopedTx store files may
-// name the shared schemas (internal/mailbox/shared*.go since PR 2; the state
-// store joins in PR 3), so no other path reaches shared_v2 tables.
+// name the shared schemas (internal/mailbox/shared*.go since PR 2,
+// internal/state/shared*.go since PR 3), so no other path reaches shared_v2 tables.
 func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 	root, err := filepath.Abs("../../..") // backend/
 	if err != nil {
@@ -32,7 +32,7 @@ func TestNoSharedSchemaLiteralsOutsideSharedV2(t *testing.T) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || filepath.Base(filepath.Dir(path)) == "mailbox" && strings.HasPrefix(d.Name(), "shared") {
+		if dir := filepath.Base(filepath.Dir(path)); !strings.HasSuffix(path, ".go") || (dir == "mailbox" || dir == "state") && strings.HasPrefix(d.Name(), "shared") {
 			return nil
 		}
 		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
