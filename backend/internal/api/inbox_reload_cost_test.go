@@ -185,3 +185,49 @@ func TestInboxCursorFromQuery(t *testing.T) {
 		}
 	}
 }
+
+// A client-protected account's encrypted mail has no body on the server, by
+// design: the browser fetches the ciphertext on open. The cache records that
+// as PGPBodyOmitted, and the delta path must count it as warm. It did not, so
+// every since=0 load (every load for a native mailbox, which always answers a
+// full snapshot) FETCHed and parsed every encrypted message in the window
+// again: ~6.7 s for 300 messages in the browser harness.
+func TestServeInbox_SnapshotDoesNotRefetchBodylessEncryptedMail(t *testing.T) {
+	srv := newTestServer(t)
+	u := clientProtectedUser(t, srv)
+	cache := testInboxCache(t)
+	cfg := config.Default()
+
+	const n = 40
+	fake := &fakeMailClient{
+		overviews:               inboxTestOverviews(n),
+		bodies:                  map[int]string{},
+		bodyPGPEncrypted:        map[int]bool{},
+		bodyPGPEncryptedPayload: map[int]string{},
+	}
+	for i := 1; i <= n; i++ {
+		fake.bodies[i] = ""
+		fake.bodyPGPEncrypted[i] = true
+		fake.bodyPGPEncryptedPayload[i] = "-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----"
+	}
+
+	for load := 1; load <= 3; load++ {
+		rec := httptest.NewRecorder()
+		srv.serveInbox(rec, context.Background(), u.ID, fake, cache, cfg, "", 500, 0, true, false, true)
+		if rec.Code != 200 {
+			t.Fatalf("load %d: status = %d, body=%s", load, rec.Code, rec.Body.String())
+		}
+		got := allEmails(decodeInboxResponse(t, rec))
+		if len(got) != n {
+			t.Fatalf("load %d: %d rows, want %d", load, len(got), n)
+		}
+		for _, e := range got {
+			if !e.PGPEncrypted || e.PGPDecryptError != "" || e.Body != "" || e.Preview != "" {
+				t.Fatalf("load %d: encrypted row lost its classification or gained content: %+v", load, e)
+			}
+		}
+	}
+	if fake.bodiesCalls != 1 {
+		t.Fatalf("three full snapshots fetched bodies %d times, want once", fake.bodiesCalls)
+	}
+}
