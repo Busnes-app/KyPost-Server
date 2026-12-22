@@ -7,11 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,9 +28,12 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
+	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
 // TestFenceRestoredDatabase runs fence-restored-database's work on a hosted cell's database
@@ -99,6 +105,11 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if err := tenancy.SetMailboxMembers(ctx, px.db, b.extra, []string{b.ID}); err != nil {
 		t.Fatal(err)
 	}
+	// A mailbox nobody shares any more, whose junk one account may still report.
+	if err := errors.Join(tenancy.SetMailboxMembers(ctx, px.db, b.ID, []string{b.ID}), tenancy.SetReportGrant(ctx, px.db, b.ID, b.ID, true),
+		tenancy.SetMailboxMembers(ctx, px.db, b.ID, nil)); err != nil {
+		t.Fatal(err)
+	}
 	pin, revoked := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	for _, spki := range []string{pin, revoked} {
 		if _, err := tenancy.AddGateway(ctx, px.db, "mx-1", spki, time.Now().Add(-time.Hour)); err != nil {
@@ -123,8 +134,9 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if _, err := cryptutil.LoadOrCreateKey(filepath.Join(secrets, "native-relay.key")); err != nil {
 		t.Fatal(err)
 	}
+	accepted := 0
 	database := func() *backup.RestoredDatabase {
-		return &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: life}
+		return &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: life, Accept: func(context.Context) error { accepted++; return nil }}
 	}
 	alone := func(context.Context) error { return nil }
 
@@ -140,8 +152,10 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if s := report.Sending; s.Stopped != 1 || s.Uncertain != 1 || s.ScheduledReturned != 1 || s.ScheduledInterrupted != 1 {
 		t.Errorf("sending: %+v", s)
 	}
-	if m := report.SharedMailboxes; len(m) != 1 || m[0].Org != orgB || m[0].Mailbox != b.extra || !slices.Equal(m[0].Members, []string{b.ID}) {
-		t.Errorf("shared mailboxes: %+v", m)
+	want := []tenancy.RestoredMembers{{Org: orgB, Mailbox: b.extra, Members: []string{b.ID}}, {Org: orgB, Mailbox: b.ID, Members: []string{}, Reporters: []string{b.ID}}}
+	slices.SortFunc(want, func(x, y tenancy.RestoredMembers) int { return strings.Compare(x.Mailbox, y.Mailbox) })
+	if !reflect.DeepEqual(report.SharedMailboxes, want) {
+		t.Errorf("shared mailboxes: %+v, want %+v", report.SharedMailboxes, want)
 	}
 	if g := report.Gateways; len(g) != 1 || g[0].ID != "mx-1" || g[0].SPKI != pin {
 		t.Errorf("gateways: %+v", g)
@@ -153,9 +167,9 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatalf("before the fences the probes saw only %q: %v", left, err)
 	}
 
-	// A crash before every step leaves the hold without a marker; the repeat finishes.
+	// A crash before every step but the first leaves the hold without a marker; the repeat finishes.
 	crash := errors.New("crash")
-	for _, step := range []string{"forwarding", "mailboxes", "state", "credentials", "organisations", "tokens", "qualification"} {
+	for _, step := range []string{"hold", "earlier qualification", "earlier release", "epoch", "forwarding", "mailboxes", "state", "credentials", "organisations", "tokens", "qualification"} {
 		r := database()
 		if _, err := r.Inspect(ctx); err != nil {
 			t.Fatal(step, err)
@@ -169,27 +183,46 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		if err := r.Fence(ctx, alone); !errors.Is(err, crash) {
 			t.Fatalf("%s: no such step: %v", step, err)
 		}
-		if err := sso.RequireNativeRestoreReleased(srv.stateDir); !errors.Is(err, sso.ErrNativeRestoreHold) {
-			t.Fatalf("%s: no hold after a crash: %v", step, err)
+		if err := sso.RequireNativeRestoreReleased(srv.stateDir); errors.Is(err, sso.ErrNativeRestoreHold) == (step == "hold") {
+			t.Fatalf("%s: hold after a crash: %v", step, err)
 		}
 		if _, err := life.CheckNativeRestoreQualification(srv.stateDir); err == nil {
 			t.Fatalf("%s: qualified after a crash", step)
 		}
 	}
-	// Another process that appears during the run keeps the marker from being written.
-	other := database()
-	if _, err := other.Inspect(ctx); err != nil {
-		t.Fatal(err)
+	// Another process ends the run whenever it is seen: before the hold, right after it, and
+	// before the marker.
+	for seen := 1; seen <= 3; seen++ {
+		other, asked := database(), 0
+		if _, err := other.Inspect(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Fence(ctx, func(context.Context) error {
+			if asked++; asked == seen {
+				return crash
+			}
+			return nil
+		}); !errors.Is(err, crash) {
+			t.Fatalf("fenced beside another process (%d): %v", seen, err)
+		}
+		if _, err := life.CheckNativeRestoreQualification(srv.stateDir); err == nil {
+			t.Fatalf("qualified beside another process (%d)", seen)
+		}
 	}
-	if err := other.Fence(ctx, func(context.Context) error { return errors.New("another session") }); err == nil {
-		t.Fatal("fenced beside another process")
+	if accepted != 0 {
+		t.Fatal("servers may start on a database that is not fenced")
 	}
 	r := database()
 	if _, err := r.Inspect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Fence(ctx, alone); err != nil {
-		t.Fatal(err)
+	r.Accept = func(context.Context) error {
+		_, err := life.CheckNativeRestoreQualification(srv.stateDir)
+		accepted++
+		return err
+	}
+	if err := r.Fence(ctx, alone); err != nil || accepted != 1 {
+		t.Fatal(accepted, err)
 	}
 	q, err := life.CheckNativeRestoreQualification(srv.stateDir)
 	if err != nil {
@@ -216,7 +249,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM orgs`, 0},
 		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM receiving_gateways WHERE revoked_at IS NULL`, 0},
 		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM receiving_gateways WHERE revoked_at IS NOT NULL`, 1},
-		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM mailbox_members`, 0},
+		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT (SELECT count(*) FROM mailbox_members)+(SELECT count(*) FROM mailbox_report_grants)`, 0},
 		{filepath.Join(srv.stateDir, tenancy.File), "tenancy", `SELECT count(*) FROM org_storage WHERE seq > 1700000000000 AND ceiling_bytes=0 AND expires_at=0 AND used_bytes=5`, 1},
 	} {
 		if n := count(c.path, c.kind, c.query); n != c.want {
@@ -328,7 +361,30 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	seedDevice(fx, fx.b)
 	fx.message(fx.b)
 
+	bucket, _ := objecttest.NewFake(t, true, "test-1")
+	// mark raises the restore mark as a running server does and reports a database behind it.
+	mark := func(st *state.Store) (behind bool) {
+		t.Helper()
+		seen, err := bucket.RestoreMark(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mark, err := st.RaiseRestoreMark(ctx, seen, -time.Hour)
+		if err == nil && mark > seen {
+			err = bucket.SetRestoreMark(ctx, mark)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mark < seen
+	}
+	if mark(old.globalStore) {
+		t.Fatal("behind before any backup")
+	}
 	restore := dbbackend.BackupForTest(t)
+	if mark(old.globalStore) {
+		t.Fatal("behind after the backup")
+	}
 	if err := old.nativeOutbound().Recover(ctx, b.ID, queued); err != nil || len(sent) != 1 {
 		t.Fatalf("the queued mail before the restore: sent %d: %v", len(sent), err)
 	}
@@ -344,14 +400,57 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 		return []string{d.RecordValue()}, err
 	})
 	srv.useTenancy(old.tenancy, staffOrg)
-	restored := &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: srv.ssoLifecycle}
-	report, err := restored.Inspect(ctx)
-	if err != nil || len(report.Refusals) != 0 || report.Sending.Stopped != 1 {
-		t.Fatalf("report: %+v %v", report, err)
+	restored := &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: srv.ssoLifecycle, Accept: func(ctx context.Context) error {
+		seen, err := bucket.RestoreMark(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = srv.globalStore.AcceptRestoreMark(ctx, seen)
+		return err
+	}}
+	if !mark(srv.globalStore) {
+		t.Fatal("the restored database passes for a current one")
 	}
-	if err := restored.Fence(ctx, func(context.Context) error { return nil }); err != nil {
+	// Servers that start beside the run and want to send the restored queue: one comes and
+	// goes while the command waits for other sessions, which that wait cannot notice, and one
+	// starts during the inspection and stays. Neither may send.
+	tried := make(chan struct{}, 1)
+	server := func(ctx context.Context) {
+		worker.Run(ctx, srv.globalStore, worker.RoleMailRuntime, worker.Options{Retry: 20 * time.Millisecond}, []worker.Job{{Run: func(ctx context.Context) {
+			_ = srv.nativeOutbound().Recover(ctx, b.ID, queued)
+			tried <- struct{}{}
+			<-ctx.Done()
+		}}})
+	}
+	brief := func() {
+		short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer stop()
+		server(short)
+	}
+	staying, stop := context.WithCancel(ctx)
+	defer stop()
+	var once sync.Once
+	var stopped sync.WaitGroup
+	if err := restored.Run(ctx, srv.globalStore, func(context.Context) error { once.Do(brief); return nil }, func(report *backup.RestoreReport) error {
+		if len(report.Refusals) != 0 || report.Sending.Stopped != 1 {
+			return fmt.Errorf("report: %+v", report)
+		}
+		stopped.Go(func() { server(staying) })
+		time.Sleep(300 * time.Millisecond)
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
+	if mark(srv.globalStore) {
+		t.Fatal("still behind after the fences")
+	}
+	select {
+	case <-tried: // only now, held
+	case <-time.After(10 * time.Second):
+		t.Fatal("the server never got its role")
+	}
+	stop()
+	stopped.Wait()
 	if err := srv.nativeOutbound().Recover(ctx, b.ID, queued); len(sent) != 1 {
 		t.Fatalf("the restore sent a mail again: %v", err)
 	}

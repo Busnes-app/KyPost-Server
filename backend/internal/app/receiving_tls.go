@@ -339,7 +339,7 @@ func runReceivingGateway(args []string, output io.Writer) (result error) {
 }
 
 // runReceivingServeTLS answers MX hosts on a private address until SIGTERM.
-func runReceivingServeTLS(address string) error {
+func runReceivingServeTLS(address string, guard *restoreGuard) error {
 	db, err := receivingMultiStore()
 	if err != nil {
 		return err
@@ -384,7 +384,8 @@ func runReceivingServeTLS(address string) error {
 		return err
 	}
 	slog.Info("receiving server listening", "actor", "receiving-tls", "task_id", "native-receiving")
-	return serveReceiving(ctx, ln, func(conn net.Conn) { r.serveTLS(conn, db, cert) })
+	ctx, ended := guard.watch(ctx, r.state)
+	return ended(serveReceiving(ctx, ln, func(conn net.Conn) { r.serveTLS(conn, db, cert) }))
 }
 
 // serveTLS authenticates one MX host by its pin, then answers one command under that
