@@ -8,6 +8,9 @@ import { ComposeWindow } from "../components/ComposeWindow";
 const postHeaders = vi.fn((_headers: Record<string, string>) => undefined);
 const postJSON = vi.fn(async (_url: string, _body: unknown): Promise<Record<string, unknown>> => ({ scheduled: true }));
 vi.mock("../api/client", () => ({
+  isSessionChanged: (e: { status?: number; body?: { sessionChanged?: boolean } }) => e?.status === 409 && e.body?.sessionChanged === true,
+  sessionMovedNow: () => false,
+  subscribeSessionMoved: () => () => {},
   HttpError: class HttpError extends Error {
     constructor(message: string, public status: number, public body: unknown) { super(message); }
   },

@@ -1,6 +1,6 @@
 import { privateContacts, withBook, saveRow, findRow, withPhotoBook } from "../lib/contactBook";
 import { credentialFields, deriveCredential } from "./auth";
-import { getJSON, postJSON, putJSON, deleteJSON, postFormData } from "./client";
+import { apiURL, getJSON, postJSON, putJSON, deleteJSON, postFormData } from "./client";
 import { withSSOStepUp } from "./stepup";
 
 export type ContactValue = {
@@ -257,7 +257,7 @@ export async function bulkDeleteContacts(ids: string[]): Promise<BulkDeleteResul
 }
 
 export function exportContactsUrl(format: "vcard" | "csv"): string {
-  return `/api/contacts/export?format=${encodeURIComponent(format)}`;
+  return apiURL(`/api/contacts/export?format=${encodeURIComponent(format)}`);
 }
 
 type ImportResult = {
@@ -280,7 +280,7 @@ export function importContacts(file: File): Promise<ImportResult> {
 
 export function contactPhotoUrl(uid: string): string {
   if (privateContacts()) throw new Error("Encrypted photos must be opened locally.");
-  return `/api/contacts/${encodeURIComponent(uid)}/photo`;
+  return apiURL(`/api/contacts/${encodeURIComponent(uid)}/photo`);
 }
 
 export function uploadContactPhoto(uid: string, file: File): Promise<{ photoRef: string; photoUrl: string }> {

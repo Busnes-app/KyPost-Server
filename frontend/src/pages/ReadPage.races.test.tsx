@@ -9,6 +9,7 @@ const getJSON = vi.fn();
 const postJSON = vi.fn();
 
 vi.mock("../api/client", () => ({
+  apiURL: (path: string) => path,
   getJSON: (url: string) => getJSON(url),
   selectedMailboxId: () => "",
   postJSON: (url: string, body: unknown) => postJSON(url, body),
