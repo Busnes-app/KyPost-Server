@@ -24,6 +24,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
@@ -80,7 +81,8 @@ func TestSenderNameSetting(t *testing.T) {
 	// name again (checked as it is saved) clears that.
 	if err := config.UpdateUserSettings(srv.userSettingsPath(u.ID), func(st *config.UserSettings) error {
 		chosen := "Ada Byron"
-		st.SenderName, st.SenderNameRefused = &chosen, true
+		st.SenderName = &chosen
+		st.RecordNameCheck(chosen, false)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -309,8 +311,8 @@ func TestSignInNameIsCheckedInTheBackground(t *testing.T) {
 	set("Ada Lovelace", http.StatusConflict)
 	signIn("Ada Lovelace")
 	fx.srv.nameChecks.Wait()
-	if got := settings().EffectiveSenderName(); got != "" {
-		t.Fatalf("a refused name still used: %q", got)
+	if st := settings(); st.EffectiveSenderName() != "" || !st.NameRefused("Ada Lovelace") {
+		t.Fatalf("a refused name still used: %q, recorded refused %v", st.EffectiveSenderName(), st.NameRefused("Ada Lovelace"))
 	}
 
 	// New and unavailable: pending (address only) until a later sign-in approves it.
@@ -327,22 +329,22 @@ func TestSignInNameIsCheckedInTheBackground(t *testing.T) {
 		t.Fatalf("pending name not approved at the next sign-in: %q", got)
 	}
 
-	// A late answer about an old claim writes nothing.
+	// One check at a time per account: a sign-in while one runs records its
+	// claim but skips the check (the next sign-in asks), and the late answer
+	// about the old claim does not become the name.
 	hold("Old Name")
 	signIn("Old Name")
 	waitArrived("Old Name")
 	signIn("New Name")
-	deadline := time.Now().Add(10 * time.Second)
-	for settings().EffectiveSenderName() != "New Name" {
-		if time.Now().After(deadline) {
-			t.Fatal("the newer claim was never approved")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
 	release("Old Name")
 	fx.srv.nameChecks.Wait()
-	if st := settings(); st.EffectiveSenderName() != "New Name" || st.IdentityClaim != "New Name" {
-		t.Fatalf("a late answer for an old claim was stored: %+v", st.IdentityClaim)
+	if st := settings(); st.EffectiveSenderName() != "" || st.IdentityClaim != "New Name" {
+		t.Fatalf("while a check ran: effective %q, claim %q", st.EffectiveSenderName(), st.IdentityClaim)
+	}
+	signIn("New Name")
+	fx.srv.nameChecks.Wait()
+	if got := settings().EffectiveSenderName(); got != "New Name" {
+		t.Fatalf("the newer claim was not checked at the next sign-in: %q", got)
 	}
 
 	// A changed claim is not used until approved, even with an approved one before it.
@@ -373,8 +375,8 @@ func TestSignInNameIsCheckedInTheBackground(t *testing.T) {
 	set("Ada Typed", 0)
 	signIn("New Name")
 	fx.srv.nameChecks.Wait()
-	if st := settings(); st.SenderNameRefused || st.EffectiveSenderName() != "Ada Typed" {
-		t.Fatalf("a typed name approved again: refused %v, effective %q", st.SenderNameRefused, st.EffectiveSenderName())
+	if st := settings(); st.NameRefused("Ada Typed") || st.EffectiveSenderName() != "Ada Typed" {
+		t.Fatalf("a typed name approved again: refused %v, effective %q", st.NameRefused("Ada Typed"), st.EffectiveSenderName())
 	}
 
 	// An erased account: a late answer recreates nothing.
@@ -794,6 +796,256 @@ func TestReleasedClientHeadersPassTheSenderNameRule(t *testing.T) {
 		}
 		if err := checkCopyName(raw); err != nil {
 			t.Errorf("%s copy refused: %v", name, err)
+		}
+	}
+}
+
+// The longest name the settings accept (each character four bytes, so every
+// byte is escaped), beside the longest valid address, keeps every line under
+// SMTP's 998 octets wherever From is built or checked: mail the server builds
+// (sent now, scheduled, held), its copy sealed for storage, and client-built
+// signed mail, which the client folds the same way.
+func TestLongestSenderNameFitsTheFromLine(t *testing.T) {
+	name := strings.Repeat("\U0001F600", config.MaxSenderNameRunes)
+	if clean, err := config.CleanSenderName(name); err != nil || clean != name {
+		t.Fatal("the longest name is not accepted:", err)
+	}
+	addr := strings.Repeat("a", 64) + "@" + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 57) + ".com"
+	if len(addr) != 254 {
+		t.Fatal(len(addr))
+	}
+	fits := func(label string, raw []byte) {
+		t.Helper()
+		if _, err := mailmsg.PrepareSMTPMessage(raw); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		msg, err := mail.ReadMessage(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(label, err)
+		}
+		if from, err := msg.Header.AddressList("From"); err != nil || len(from) != 1 || from[0].Name != name || from[0].Address != addr {
+			t.Fatalf("%s: From %v %v", label, from, err)
+		}
+	}
+	f := newScheduledFixture(t, "250 queued")
+	if err := writeIMAPConfigPayload(f.srv.userIMAPConfigPath(f.userID), f.srv.imapConfigKeyPath, imapConfigPayload{
+		Host: "imap.example.com", Port: 993, Username: addr, Password: "pw", Mailbox: "INBOX", SMTPHost: f.smtp.host, SMTPPort: f.smtp.port, UpdatedAt: "test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setSenderName(t, f.srv, f.userID, name)
+	last := func() []byte {
+		f.smtp.mu.Lock()
+		defer f.smtp.mu.Unlock()
+		return []byte(f.smtp.data[len(f.smtp.data)-1])
+	}
+	if rec := f.post("/api/mail/send", map[string]any{"to": "bob@example.com", "body": "b"}); rec.Code != 200 {
+		t.Fatalf("send: %d %s", rec.Code, rec.Body.String())
+	}
+	built := last()
+	fits("sent now", built)
+	at := sendTime()
+	id := f.schedule(t, at, nil)
+	f.srv.sweepScheduledSends(context.Background(), clockAt(at))
+	if row := f.row(t, id); row.Status != "sent" {
+		t.Fatalf("scheduled: %+v", row)
+	}
+	fits("scheduled", last())
+	f.setSendDelay(t, 30)
+	id, at = f.hold(t, nil)
+	f.srv.sweepScheduledSends(context.Background(), clockAt(at))
+	if row := f.row(t, id); row.Status != "sent" {
+		t.Fatalf("held: %+v", row)
+	}
+	fits("held", last())
+
+	owner, err := pgpmailtest.GenerateIdentity("Owner", "owner@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := pgpmail.EncryptStoredMIME(built, owner.ArmoredPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fits("sealed copy", sealed)
+
+	from := (&mail.Address{Name: name, Address: addr}).String()
+	unfolded := strings.Replace(signedDelivery, "From: alice@example.com\r\n", "From: "+from+"\r\n", 1)
+	folded := strings.Replace(signedDelivery, "From: alice@example.com\r\n", "From: "+mailmsg.FoldEncodedWords(from)+"\r\n", 1)
+	if err := checkDeliveryName(folded, true, name); err != nil {
+		t.Fatal("client-built signed mail, folded:", err)
+	}
+	fits("client-built signed", []byte(folded))
+	if _, err := mailmsg.PrepareSMTPMessage([]byte(unfolded)); err == nil {
+		t.Fatal("an unfolded From line over 998 octets is not refused before sending")
+	}
+}
+
+// Background name checks: one at a time per account, at most maxNameChecks
+// across the server, none once stopped; stopping cancels the running ones.
+func TestNameCheckAdmission(t *testing.T) {
+	var s Server
+	var dones []func()
+	var ctxs []context.Context
+	for i := range maxNameChecks {
+		ctx, done, ok := s.startNameCheck(string(rune('a' + i)))
+		if !ok {
+			t.Fatal("refused within the limit:", i)
+		}
+		dones, ctxs = append(dones, done), append(ctxs, ctx)
+	}
+	if _, _, ok := s.startNameCheck("another"); ok {
+		t.Fatal("admitted past the server-wide limit")
+	}
+	dones[0]()
+	if _, _, ok := s.startNameCheck("b"); ok {
+		t.Fatal("a second check for an account with one running")
+	}
+	ctx, done, ok := s.startNameCheck("a")
+	if !ok {
+		t.Fatal("not admitted once the account's check ended")
+	}
+	dones, ctxs = append(dones[1:], done), append(ctxs[1:], ctx)
+	stopped := make(chan struct{})
+	go func() {
+		s.stopNameChecks()
+		close(stopped)
+	}()
+	for _, ctx := range ctxs {
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("a running check was not cancelled at shutdown")
+		}
+	}
+	for _, done := range dones {
+		done()
+	}
+	<-stopped
+	if _, _, ok := s.startNameCheck("late"); ok {
+		t.Fatal("admitted after shutdown")
+	}
+}
+
+// A check still waiting on the service at Shutdown is cancelled and stores
+// nothing; Shutdown does not wait for the service's answer.
+func TestNameChecksStopAtShutdown(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	arrived, gate := make(chan struct{}, 1), make(chan struct{})
+	namePolicyFixture(t, fx.srv, func(w http.ResponseWriter, check suiteNameRequest) {
+		arrived <- struct{}{}
+		<-gate
+		allowTestName(w, check)
+	})
+	t.Cleanup(func() { close(gate) }) // before the fixture's own cleanup waits on it
+	fx.srv.rememberIdentityName(fx.a.ID, "Ada Lovelace")
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the check never reached the service")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		fx.srv.stopNameChecks()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown waited for the service's answer")
+	}
+	st, err := config.LoadUserSettings(fx.srv.userSettingsPath(fx.a.ID))
+	if err != nil || st.IdentityClaim != "Ada Lovelace" || st.IdentityName != "" || st.RefusedNames != nil {
+		t.Fatalf("a cancelled check stored an answer: %+v %v", st, err)
+	}
+}
+
+// Erasure holds each account's settings lock while it removes the account's
+// directories, so a settings update already between its check and its write
+// (check, erase, write) finishes first and the erasure then removes it all.
+func TestPurgeWaitsForASettingsUpdate(t *testing.T) {
+	configDir, stateDir := t.TempDir(), t.TempDir()
+	path := config.UserSettingsPath(configDir, "u1")
+	if err := config.UpdateUserSettings(path, func(*config.UserSettings) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	checked, write := make(chan struct{}), make(chan struct{})
+	updated := make(chan error, 1)
+	go func() {
+		updated <- config.UpdateExistingUserSettings(path, func(st *config.UserSettings) error {
+			close(checked)
+			<-write
+			st.IdentityName = "Ada"
+			return nil
+		})
+	}()
+	<-checked
+	erased := make(chan error, 1)
+	go func() { erased <- PurgeStorage(context.Background(), configDir, stateDir, []string{"u1"}, nil) }()
+	select {
+	case err := <-erased:
+		t.Fatal("the erasure did not wait for the update between its check and its write:", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(write)
+	if err := <-updated; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-erased; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(config.UserDir(configDir, "u1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the account's settings survived the erasure:", err)
+	}
+}
+
+// Scheduled or held mail whose From carries a name refused since it was
+// written comes back as a draft with the reason, unsent and unchanged; it is
+// judged from stored settings only.
+func TestQueuedMailWithARefusedNameComesBack(t *testing.T) {
+	long := strings.Repeat("\U0001F600", config.MaxSenderNameRunes) // folded over many lines
+	refuse := func(f *scheduledFixture, name string) {
+		t.Helper()
+		if err := config.UpdateUserSettings(f.srv.userSettingsPath(f.userID), func(st *config.UserSettings) error {
+			st.RecordNameCheck(name, false)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, held := range []bool{false, true} {
+		f := newScheduledFixture(t, "250 queued")
+		setSenderName(t, f.srv, f.userID, long)
+		var id string
+		at := sendTime()
+		if held {
+			f.setSendDelay(t, 30)
+			id, at = f.hold(t, nil)
+		} else {
+			id = f.schedule(t, at, nil)
+		}
+		refuse(f, long)
+		f.srv.sweepScheduledSends(context.Background(), clockAt(at))
+		assertReturned(t, f, id, reasonName)
+		if name := fromName(f.fake.savedDrafts[0].Raw); name != "" && name != long {
+			t.Fatalf("held %v: the draft's From was rewritten: %q", held, name)
+		}
+	}
+
+	// A bare From, or a name merely older than the current one, goes out;
+	// so does a name whose check never answered (nothing recorded).
+	f := newScheduledFixture(t, "250 queued")
+	setSenderName(t, f.srv, f.userID, "Ada Lovelace")
+	at := sendTime()
+	older := f.schedule(t, at, nil)
+	setSenderName(t, f.srv, f.userID, "")
+	bare := f.schedule(t, at, nil)
+	setSenderName(t, f.srv, f.userID, "Ada Byron")
+	refuse(f, "Ada Byron")
+	f.srv.sweepScheduledSends(context.Background(), clockAt(at))
+	for label, id := range map[string]string{"older name": older, "bare": bare} {
+		if row := f.row(t, id); row.Status != "sent" {
+			t.Errorf("%s: %+v", label, row)
 		}
 	}
 }

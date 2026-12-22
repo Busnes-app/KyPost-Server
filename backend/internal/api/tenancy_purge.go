@@ -410,6 +410,18 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 			locks[id] = release
 		}
 	}
+	// Each user's settings lock, held until their directory is gone: a writer
+	// that must not recreate it (config.UpdateExistingUserSettings) checks and
+	// writes under the same lock, so it runs wholly before or after this.
+	for _, id := range userIDs {
+		path := config.UserSettingsPath(configDir, id)
+		var release func()
+		ctx, release, err = vol.Lock(ctx, path, config.UserSettingsFence(path), vol.Exclusive)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	for _, dir := range dirs {
 		if dbbackend.Postgres() {
 			if users.TableMode(configDir) {

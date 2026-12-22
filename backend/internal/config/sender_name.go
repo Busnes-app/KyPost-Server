@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -78,7 +79,7 @@ func blankLetter(r rune) bool {
 func (s UserSettings) EffectiveSenderName() string {
 	raw := s.IdentityName
 	if s.SenderName != nil {
-		if s.SenderNameRefused {
+		if s.NameRefused(*s.SenderName) {
 			return ""
 		}
 		raw = *s.SenderName
@@ -88,4 +89,29 @@ func (s UserSettings) EffectiveSenderName() string {
 		return ""
 	}
 	return name
+}
+
+// MaxRefusedNames bounds RefusedNames.
+const MaxRefusedNames = 16
+
+// NameRefused reports whether a reserved-name check refused name, as last
+// recorded (RecordNameCheck).
+func (s UserSettings) NameRefused(name string) bool {
+	return name != "" && slices.Contains(s.RefusedNames, name)
+}
+
+// RecordNameCheck keeps RefusedNames in step with a reserved-name check's
+// answer about name: refused adds it (newest last), allowed removes it.
+// ponytail: only the newest MaxRefusedNames refusals are kept, so held or
+// scheduled mail carrying an older one goes out; a per-message verdict
+// stored at queue time would be the upgrade if accounts collect more.
+func (s *UserSettings) RecordNameCheck(name string, allowed bool) {
+	s.RefusedNames = slices.DeleteFunc(s.RefusedNames, func(n string) bool { return n == name })
+	if !allowed && name != "" {
+		s.RefusedNames = append(s.RefusedNames, name)
+		s.RefusedNames = s.RefusedNames[max(0, len(s.RefusedNames)-MaxRefusedNames):]
+	}
+	if len(s.RefusedNames) == 0 {
+		s.RefusedNames = nil
+	}
 }

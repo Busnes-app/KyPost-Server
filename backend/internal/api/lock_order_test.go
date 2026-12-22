@@ -40,6 +40,7 @@ var lockRank = map[string]int{
 	"exportMu":        11,
 	"importPublishMu": 12,
 	"importMu":        13,
+	"nameCheckMu":     14,
 }
 
 // TestEveryServerMutexIsRanked closes the hole that made the ordering check

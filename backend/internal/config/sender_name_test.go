@@ -1,8 +1,12 @@
 package config
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCleanSenderName(t *testing.T) {
@@ -64,7 +68,8 @@ func TestEffectiveSenderName(t *testing.T) {
 		{UserSettings{IdentityName: "Leo Brandt"}, "Leo Brandt"},
 		{UserSettings{IdentityName: "Leo Brandt", SenderName: name("Leo B.")}, "Leo B."},
 		{UserSettings{IdentityName: "Leo Brandt", SenderName: name("")}, ""},
-		{UserSettings{IdentityName: "Leo Brandt", SenderName: name("Leo B."), SenderNameRefused: true}, ""},
+		{UserSettings{IdentityName: "Leo Brandt", SenderName: name("Leo B."), RefusedNames: []string{"Leo B."}}, ""},
+		{UserSettings{IdentityName: "Leo Brandt", SenderName: name("Leo B."), RefusedNames: []string{"Leo Brandt"}}, "Leo B."},
 		{UserSettings{IdentityClaim: "Leo Brandt"}, ""},
 		{UserSettings{IdentityName: "leo@krotrimail.com"}, ""},
 		{UserSettings{SenderName: name("Leo\u202eodnarB")}, ""},
@@ -75,4 +80,71 @@ func TestEffectiveSenderName(t *testing.T) {
 			t.Errorf("%+v: %q, want %q", c.settings, got, c.want)
 		}
 	}
+}
+
+func TestRecordNameCheck(t *testing.T) {
+	var st UserSettings
+	st.RecordNameCheck("Ada", false)
+	st.RecordNameCheck("Ada", false)
+	if !st.NameRefused("Ada") || len(st.RefusedNames) != 1 {
+		t.Fatalf("refused: %q", st.RefusedNames)
+	}
+	st.RecordNameCheck("Ada", true)
+	if st.NameRefused("Ada") || st.RefusedNames != nil {
+		t.Fatalf("approved again: %q", st.RefusedNames)
+	}
+	for i := range MaxRefusedNames + 1 {
+		st.RecordNameCheck(strings.Repeat("n", i+1), false)
+	}
+	if len(st.RefusedNames) != MaxRefusedNames || st.NameRefused("n") || !st.NameRefused(strings.Repeat("n", MaxRefusedNames+1)) {
+		t.Fatalf("bounded, oldest dropped: %q", st.RefusedNames)
+	}
+	if st.NameRefused("") {
+		t.Fatal("no name is never refused")
+	}
+}
+
+// UpdateExistingUserSettings never brings an erased account back: not when
+// it was never written, and not when the erasure lands between the update's
+// check and its write (check, erase, write): the erasure holds the settings
+// lock, so the update, waiting on it, then finds the account gone.
+func TestUpdateExistingUserSettingsNeverRecreatesAnErasedAccount(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "users", "u1")
+	path := filepath.Join(dir, "config.yaml")
+	name := func(st *UserSettings) error {
+		st.IdentityName = "Ada"
+		return nil
+	}
+	gone := func(label string) {
+		t.Helper()
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: the erased account's directory is back: %v", label, err)
+		}
+	}
+	if err := UpdateExistingUserSettings(path, name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("never written:", err)
+	}
+	gone("never written")
+
+	if err := UpdateUserSettings(path, func(*UserSettings) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateExistingUserSettings(path, name); err != nil {
+		t.Fatal("a live account:", err)
+	}
+	release, err := LockUserSettings(path) // the erasure, as api.PurgeStorage takes it
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- UpdateExistingUserSettings(path, name) }()
+	time.Sleep(50 * time.Millisecond) // the update is waiting for the lock (either order ends the same)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-done; !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("erased while the update waited:", err)
+	}
+	gone("erased while the update waited")
 }

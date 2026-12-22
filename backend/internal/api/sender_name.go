@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -46,7 +48,7 @@ type senderNameView struct {
 }
 
 func newSenderNameView(st config.UserSettings, address string) senderNameView {
-	return senderNameView{Name: st.SenderName, IdentityName: st.IdentityName, Effective: st.EffectiveSenderName(), Address: address, NameRefused: st.SenderName != nil && st.SenderNameRefused}
+	return senderNameView{Name: st.SenderName, IdentityName: st.IdentityName, Effective: st.EffectiveSenderName(), Address: address, NameRefused: st.SenderName != nil && st.NameRefused(*st.SenderName)}
 }
 
 // personalAddress is the From personalFrom accepts for userID on their primary
@@ -119,7 +121,10 @@ func (s *Server) handleSenderName(w http.ResponseWriter, r *http.Request) {
 		if !sameSenderName(st.SenderName, name) {
 			st.QueueNotice("sender name")
 		}
-		st.SenderName, st.SenderNameRefused = name, false
+		st.SenderName = name
+		if name != nil {
+			st.RecordNameCheck(*name, true) // checked just now (hosted), or nothing to check
+		}
 		saved = *st
 		return nil
 	})
@@ -204,51 +209,92 @@ func (s *Server) rememberIdentityName(userID, claim string) {
 	if !s.multiTenant() || (claim == "" && chosen == "") {
 		return
 	}
-	s.nameChecks.Add(1)
+	ctx, done, ok := s.startNameCheck(userID)
+	if !ok {
+		return // one is running for this account, or too many are: the next sign-in asks
+	}
 	go func() {
-		defer s.nameChecks.Done()
-		s.recheckSenderNames(userID, claim, chosen)
+		defer done()
+		s.recheckSenderNames(ctx, userID, claim, chosen)
 	}()
+}
+
+// maxNameChecks bounds the background name checks running across the server.
+const maxNameChecks = 8
+
+// startNameCheck admits one background name check for userID: none while one
+// runs for the account, none past maxNameChecks, none after Shutdown. ctx is
+// cancelled at Shutdown; done must be called when the check ends.
+func (s *Server) startNameCheck(userID string) (ctx context.Context, done func(), ok bool) {
+	s.nameCheckMu.Lock()
+	defer s.nameCheckMu.Unlock()
+	if s.nameCheckClosed || len(s.nameCheckRunning) >= maxNameChecks || s.nameCheckRunning[userID] != nil {
+		return nil, nil, false
+	}
+	if s.nameCheckRunning == nil {
+		s.nameCheckRunning = map[string]context.CancelFunc{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.nameCheckRunning[userID] = cancel
+	s.nameChecks.Add(1)
+	return ctx, func() {
+		cancel()
+		s.nameCheckMu.Lock()
+		delete(s.nameCheckRunning, userID)
+		s.nameCheckMu.Unlock()
+		s.nameChecks.Done()
+	}, true
+}
+
+// stopNameChecks cancels the background name checks and admits no more; a
+// cancelled check stores nothing.
+func (s *Server) stopNameChecks() {
+	s.nameCheckMu.Lock()
+	s.nameCheckClosed = true
+	for _, cancel := range s.nameCheckRunning {
+		cancel()
+	}
+	s.nameCheckMu.Unlock()
+	s.nameChecks.Wait()
 }
 
 // recheckSenderNames asks the reserved-name check about a sign-in's claim and
 // the user's chosen name, and stores only what it learned:
+//   - each answer is recorded against its name (RecordNameCheck): a refused
+//     name, chosen or claimed, is not used, and scheduled or held mail
+//     carrying it is not sent; an approved one is cleared;
 //   - claim approved: it becomes IdentityName; refused: IdentityName is "";
 //     unavailable: nothing changes (an approved name stays in use, a pending
-//     one stays pending and the next sign-in asks again);
-//   - chosen refused: SenderNameRefused, so it is no longer used and the
-//     settings say so; approved again: cleared; unavailable: nothing changes.
+//     one stays pending and the next sign-in asks again).
 //
-// A result is stored only while it is still about what is stored (the same
-// claim, the same chosen name) and the account still exists, so a late answer
-// for an old claim or an erased account writes nothing.
+// IdentityName changes only while the claim is still the stored one, so a
+// late answer for an old claim does not replace a newer one; an erased
+// account is never written (UpdateExistingUserSettings). A cancelled check
+// (Shutdown) has no answer and stores nothing.
 // ponytail: an unavailable check is retried at the next sign-in, not on a
 // timer; a backoff retry would be the upgrade if sign-ins turn out too rare.
-func (s *Server) recheckSenderNames(userID, claim, chosen string) {
-	claimOK, claimKnown := s.senderNameVerdict(userID, claim, "identity_name")
-	chosenOK, chosenKnown := s.senderNameVerdict(userID, chosen, "sender_name")
+func (s *Server) recheckSenderNames(ctx context.Context, userID, claim, chosen string) {
+	claimOK, claimKnown := s.senderNameVerdict(ctx, userID, claim, "identity_name")
+	chosenOK, chosenKnown := s.senderNameVerdict(ctx, userID, chosen, "sender_name")
 	if !claimKnown && !chosenKnown {
 		return
 	}
-	// An erased account's directory is gone, and UpdateUserSettings would
-	// create it again.
-	// ponytail: an erasure between this check and the write can leave one
-	// settings file behind; a per-account erase lock would close that window.
-	if _, err := os.Stat(s.userConfigDir(userID)); err != nil {
-		return
-	}
-	if err := config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
-		if claimKnown && st.IdentityClaim == claim {
-			st.IdentityName = ""
-			if claimOK {
-				st.IdentityName = claim
+	err := config.UpdateExistingUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
+		if claimKnown {
+			st.RecordNameCheck(claim, claimOK)
+			if st.IdentityClaim == claim {
+				st.IdentityName = ""
+				if claimOK {
+					st.IdentityName = claim
+				}
 			}
 		}
-		if chosenKnown && st.SenderName != nil && *st.SenderName == chosen {
-			st.SenderNameRefused = !chosenOK
+		if chosenKnown {
+			st.RecordNameCheck(chosen, chosenOK)
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.logger.Warn("sender name check not recorded", "user_id", userID)
 	}
 }
@@ -257,13 +303,12 @@ func (s *Server) recheckSenderNames(userID, claim, chosen string) {
 // (allowed) and whether the check answered at all (known); "" has nothing to
 // check. A refusal is ErrNameUnavailable or ErrInvalidName; anything else,
 // the service or its directory unreachable included, is not an answer.
-func (s *Server) senderNameVerdict(userID, name, field string) (allowed, known bool) {
+func (s *Server) senderNameVerdict(ctx context.Context, userID, name, field string) (allowed, known bool) {
 	if name == "" {
 		return false, false
 	}
-	// The sign-in carries no request context down here; the check bounds
-	// itself (tenancy's nameCheckTimeout).
-	decision, err := s.checkSenderName(context.Background(), userID, name)
+	// ctx ends only at Shutdown; the check bounds itself (tenancy's nameCheckTimeout).
+	decision, err := s.checkSenderName(ctx, userID, name)
 	switch {
 	case err == nil:
 		s.auditNameDecision(decision, field, userID)
@@ -322,6 +367,53 @@ func (s *Server) withSenderName(userID, from string) string {
 		return from
 	}
 	return sanitizeHeaderValue((&mail.Address{Name: name, Address: from}).String())
+}
+
+// queuedNameRefused reports whether scheduled or held mail carries, in a
+// From, a name the reserved-name check refused after it was written, judged
+// from stored settings only (no new check). Such mail is not sent, and since
+// its bytes may be signed it is not rewritten either: it comes back as a
+// draft (reasonName). A bare From, a name merely older than the current one,
+// or one whose check never answered goes out.
+func (s *Server) queuedNameRefused(userID string, deliveries []mailbox.OutboundDelivery) (bool, error) {
+	var st *config.UserSettings
+	for _, d := range deliveries {
+		name := fromName(d.Raw)
+		if name == "" {
+			continue
+		}
+		if st == nil {
+			loaded, err := config.LoadUserSettings(s.userSettingsPath(userID))
+			if err != nil {
+				return false, err
+			}
+			st = &loaded
+		}
+		if st.NameRefused(name) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// fromName is the display name in raw's From header; "" when none or unreadable.
+func fromName(raw []byte) string {
+	head, _, found := bytes.Cut(raw, []byte("\r\n\r\n"))
+	if !found {
+		head, _, found = bytes.Cut(raw, []byte("\n\n"))
+	}
+	if !found {
+		return ""
+	}
+	hdr, err := parseDeliveryHeaders(string(head))
+	if err != nil {
+		return ""
+	}
+	from, err := mail.ParseAddress(hdr.Get("From"))
+	if err != nil {
+		return ""
+	}
+	return from.Name
 }
 
 // errSenderNameChanged: a client-built message carries a name that is no

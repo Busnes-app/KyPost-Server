@@ -327,15 +327,17 @@ type UserSettings struct {
 	RefusePlusAddresses bool `yaml:"refusePlusAddresses,omitempty" json:"-"`
 	// SenderName is the user's own choice of the name their mail carries
 	// beside their primary address: nil follows IdentityName, "" is address
-	// only; SenderNameRefused marks it refused by a later reserved-name check
-	// (not used until chosen again). IdentityClaim is KyIdentity's name claim
-	// from their latest sign-in; IdentityName is that claim once approved ("" while
-	// pending or refused). Read them through EffectiveSenderName; served only
-	// by /api/mail/sender-name. Personal data: never logged.
-	SenderName        *string `yaml:"senderName,omitempty" json:"-"`
-	SenderNameRefused bool    `yaml:"senderNameRefused,omitempty" json:"-"`
-	IdentityClaim     string  `yaml:"identityClaim,omitempty" json:"-"`
-	IdentityName      string  `yaml:"identityName,omitempty" json:"-"`
+	// only. IdentityClaim is KyIdentity's name claim from their latest
+	// sign-in; IdentityName is that claim once approved ("" while pending or
+	// refused). RefusedNames are the names a later reserved-name check refused
+	// (RecordNameCheck): a chosen one is not used until chosen again, and
+	// scheduled or held mail carrying one is not sent. Read them through
+	// EffectiveSenderName and NameRefused; served only by
+	// /api/mail/sender-name. Personal data: never logged.
+	SenderName    *string  `yaml:"senderName,omitempty" json:"-"`
+	IdentityClaim string   `yaml:"identityClaim,omitempty" json:"-"`
+	IdentityName  string   `yaml:"identityName,omitempty" json:"-"`
+	RefusedNames  []string `yaml:"refusedNames,omitempty" json:"-"`
 	// MaskedAddresses are the user's own masked and disposable addresses,
 	// never removed: a deleted one stays here and reserved in the ledger.
 	MaskedAddresses []MaskedAddress `yaml:"maskedAddresses,omitempty" json:"-"`
@@ -698,7 +700,7 @@ func LoadUserSettingsForSave(path string) (UserSettings, func(UserSettings) erro
 // LockUserSettings holds the user's settings lock (vol.Lock), the one UpdateUserSettings
 // takes: before the domain fence. path is UserSettingsPath's.
 func LockUserSettings(path string) (func(), error) {
-	_, release, err := vol.Lock(context.Background(), path, vol.FenceSettings+filepath.Base(filepath.Dir(path)), vol.Exclusive)
+	_, release, err := vol.Lock(context.Background(), path, UserSettingsFence(path), vol.Exclusive)
 	return release, err
 }
 
@@ -740,20 +742,49 @@ func UpdateUserSettings(path string, mutate func(*UserSettings) error) error {
 	if err := doc.Mkdir(0o755); err != nil {
 		return fmt.Errorf("mkdir user settings dir: %w", err)
 	}
+	return updateUserSettings(doc, path, vol.Exclusive, mutate)
+}
+
+// UpdateExistingUserSettings is UpdateUserSettings for a writer that must not
+// bring an erased account back, such as a late background answer: it creates
+// neither the account's directory (not even for its lock) nor the file, and
+// answers os.ErrNotExist once either is gone. Erasure (api.PurgeStorage)
+// holds the same settings lock while it removes the directory, so the
+// existence check and the write here are one step against it.
+func UpdateExistingUserSettings(path string, mutate func(*UserSettings) error) error {
+	return updateUserSettings(vol.OpenDocument(path), path, vol.ExclusiveExisting, mutate)
+}
+
+// UserSettingsFence names the lock LockUserSettings takes for path.
+func UserSettingsFence(path string) string {
+	return vol.FenceSettings + filepath.Base(filepath.Dir(path))
+}
+
+func updateUserSettings(doc *vol.Document, path string, mode vol.LockMode, mutate func(*UserSettings) error) error {
 	return vol.Retry(func() error {
-		release, err := LockUserSettings(path)
+		_, release, err := vol.Lock(context.Background(), path, UserSettingsFence(path), mode)
 		if err != nil {
 			return err
 		}
 		defer release()
-		settings, err := loadUserSettings(doc)
-		if err != nil {
+		body, err := doc.Read()
+		missing := errors.Is(err, os.ErrNotExist)
+		switch {
+		case missing && mode == vol.ExclusiveExisting:
+			return os.ErrNotExist
+		case err != nil && !missing:
 			return fmt.Errorf("load user settings: %w", err)
+		}
+		settings := DefaultUserSettings()
+		if !missing {
+			if settings, err = DecodeUserSettings(body); err != nil {
+				return fmt.Errorf("load user settings: %w", err)
+			}
 		}
 		if err := mutate(&settings); err != nil {
 			return err
 		}
-		body, err := yaml.Marshal(settings)
+		body, err = yaml.Marshal(settings)
 		if err != nil {
 			return err
 		}

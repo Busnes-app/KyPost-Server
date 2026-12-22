@@ -60,7 +60,7 @@ import (
 // Server holds the HTTP surface and its process-wide state.
 //
 // LOCK ORDER: encPolicyMu before cfgMu before pairingMu before sessMu before userMu before ollamaMu before serverMu before
-// pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu. Never the reverse.
+// pinProbeMu before linuxClientMu before backupDrainMu before stepUpMu before exportMu before importPublishMu before importMu before nameCheckMu. Never the reverse.
 // The sso-lifecycle file lock (sso.LifecycleStore) ranks before all of them and
 // is not modelled by lockRank or TestLockOrderIsRespected: hold no Server mutex
 // when calling LockDirectory, ApplyDirectory, RecordLogout or RecordSignOnJTI.
@@ -481,8 +481,11 @@ type Server struct {
 	httpServer *http.Server
 
 	// nameChecks tracks sign-in name checks running in the background
-	// (rememberIdentityName); tests wait on it.
-	nameChecks sync.WaitGroup
+	// (rememberIdentityName, startNameCheck); Shutdown cancels and waits.
+	nameChecks       sync.WaitGroup
+	nameCheckMu      sync.Mutex
+	nameCheckRunning map[string]context.CancelFunc
+	nameCheckClosed  bool
 }
 
 func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Service, usersStore *users.Store, onConfigUpdated func(config.Config), wkdStore *wkdpublish.Store) *Server {
@@ -1342,6 +1345,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	httpErr := s.httpServer.Shutdown(ctx)
 	s.cancelImports()
+	s.stopNameChecks()
 	backupCtx, cancel := context.WithTimeout(context.Background(), depositBudget)
 	defer cancel()
 	return errors.Join(httpErr, s.waitForBackups(backupCtx))
