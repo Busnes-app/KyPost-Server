@@ -175,6 +175,11 @@ func decodeMailRequest(r *http.Request, limits ...int) (mailRequest, string, err
 		return mailRequest{}, err.Error(), err
 	}
 
+	// A browser-encrypted draft carries no name outside the encryption (checkCopyName).
+	if err := checkCopyName(raw.PGPDraft); err != nil {
+		return mailRequest{}, "encrypted draft: " + err.Error(), err
+	}
+
 	var calendarReplyICS *string
 	if raw.CalendarReply != nil {
 		calendarReplyICS = &raw.CalendarReply.ICS
@@ -717,7 +722,14 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fromMsg, fromStatus)
 			return
 		}
-
+	}
+	// Mail built here in the clear carries the user's name beside their own
+	// primary address; encrypted mail keeps the outer From bare, a send-as
+	// alias's display name included.
+	if req.Encrypt {
+		headerFrom = envelopeFrom
+	} else if personalFrom(native, a, ac.UserID, headerFrom, accountAddr) {
+		headerFrom = s.withSenderName(ac.UserID, headerFrom)
 	}
 	autocryptHeader := s.outboundAutocryptHeader(ac.UserID, envelopeFrom)
 	// An organizer's calendar server cannot open a PGP-wrapped REPLY, so the

@@ -33,7 +33,13 @@ func LockFile(path string) (release func(), err error) {
 // LockFileContext cancels contention without abandoning a goroutine holding a
 // future lock. Filesystem open/fsync itself still requires a healthy volume.
 func LockFileContext(ctx context.Context, path string) (release func(), err error) {
-	return lockSibling(ctx, path, ".lock", syscall.LOCK_EX)
+	return lockSibling(ctx, path, ".lock", syscall.LOCK_EX, true)
+}
+
+// LockExistingFileContext is LockFileContext for a writer that must not
+// create path's directory: it fails (os.ErrNotExist) once the directory is gone.
+func LockExistingFileContext(ctx context.Context, path string) (release func(), err error) {
+	return lockSibling(ctx, path, ".lock", syscall.LOCK_EX, false)
 }
 
 // LockFileShared holds path's lock together with other LockFileShared
@@ -77,19 +83,21 @@ func TryLockFile(path string) (release func(), err error) {
 }
 
 func lockGated(ctx context.Context, path string, how int) (func(), error) {
-	pass, err := lockSibling(ctx, path, ".gate", how)
+	pass, err := lockSibling(ctx, path, ".gate", how, true)
 	if err != nil {
 		return nil, err
 	}
 	defer pass()
-	return lockSibling(ctx, path, ".lock", how)
+	return lockSibling(ctx, path, ".lock", how, true)
 }
 
-func lockSibling(ctx context.Context, path, suffix string, how int) (release func(), err error) {
+func lockSibling(ctx context.Context, path, suffix string, how int, mkdir bool) (release func(), err error) {
 	// Per-user state dirs are created lazily by the stores' own save paths, so
 	// on a first-ever write the directory may not exist yet.
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, fmt.Errorf("create dir for lock file %s: %w", path, err)
+	if mkdir {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return nil, fmt.Errorf("create dir for lock file %s: %w", path, err)
+		}
 	}
 	f, err := os.OpenFile(path+suffix, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

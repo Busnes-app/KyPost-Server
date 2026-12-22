@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -352,13 +353,16 @@ func TestNativeMailboxClientAPI(t *testing.T) {
 		ics.Header().Get("X-Content-Type-Options") != "nosniff" || !bytes.HasPrefix(ics.Body.Bytes(), []byte("BEGIN:VCALENDAR")) {
 		t.Fatalf("invite download headers %v body %q", ics.Header(), ics.Body.String())
 	}
-	requireOK(request("POST", "/api/mail/draft", map[string]any{"to": "tester@example.com", "pgpDraft": string(encrypted)}, false, owner))
+	// A client's own draft names its sender bare (checkCopyName); this one
+	// reuses the received message's ciphertext under the owner's address.
+	ownDraft := regexp.MustCompile(`(?m)^From: [^\r\n]*`).ReplaceAllLiteral(encrypted, []byte("From: tester@example.com"))
+	requireOK(request("POST", "/api/mail/draft", map[string]any{"to": "tester@example.com", "pgpDraft": string(ownDraft)}, false, owner))
 	copies, err := store.List(ctx, "Drafts", 0, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
 	exact, err := store.Raw(ctx, "Drafts", copies[0].ID)
-	if err != nil || !bytes.Equal(exact, []byte(strings.TrimSpace(string(encrypted)))) {
+	if err != nil || !bytes.Equal(exact, []byte(strings.TrimSpace(string(ownDraft)))) {
 		t.Fatal("client encrypted draft reconstructed")
 	}
 	// Snapshot retained UID1 before the signed INBOX message existed; restore

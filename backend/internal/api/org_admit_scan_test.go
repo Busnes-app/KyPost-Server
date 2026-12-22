@@ -54,6 +54,7 @@ var orgAdmitExempt = map[string]string{
 	"handlePushFinish":                 orgExemptAuthN + " (the approved push challenge's account)",
 	"handleReviewPairing":              orgExemptAuthN + " (the password's account)",
 	"admitNativeSignOn":                orgExemptAuthN + " (the device sign-on token's account, org-checked by resolveSSOUser, PR 2)",
+	"resolveSSOUserMode":               orgExemptAuthN + " (the verified sign-in token's account, which it finds or provisions; rememberIdentityName reads only that account)",
 	"handleNativeOIDCExchange":         orgExemptAuthN + " (the native OIDC exchange's account, org-checked by tokenOrg and resolveSSOUser)",
 	"withNativeSetupAuth":              orgExemptAuthN + " (the narrow native setup token's account; checks orgServe and sets AuthContext.OrgID)",
 	"linkSSOIdentity":                  "SSO link; it answers 404 in multi mode (PR 2) before this lookup",
