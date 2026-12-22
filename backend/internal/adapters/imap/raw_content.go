@@ -14,9 +14,15 @@ import (
 
 var ErrMalformedMIME = errors.New("mail MIME cannot be parsed; original mail retained")
 
+// ErrInlineParseLimit reports that a message exceeded the raw-size, header-size,
+// or MIME-part budget for synchronous inline parsing.
+var ErrInlineParseLimit = errors.New("message exceeds inline MIME parse limits")
+
 // ParsedContent reuses IMAP's rendering, signer binding and PGP candidate rules
 // for permanent raw mail. It never decrypts or reconstructs signed MIME.
 type ParsedContent struct {
+	Header       mail.Header
+	Overview     Overview
 	Content      MessageContent
 	Text, HTML   string
 	Attachments  []mailmsg.Attachment
@@ -91,7 +97,47 @@ func CalendarMethod(ics []byte) string {
 	return ""
 }
 
+// ParseRawContentBounded parses raw like ParseRawContent, but fails fast with
+// ErrInlineParseLimit before or during parsing when raw exceeds maxRawBytes,
+// its top-level header block exceeds maxHeaderBytes, or it contains more than
+// maxMIMEParts MIME parts (enforced early by enmime.MaxMIMEParts). Zero or
+// negative limits disable the corresponding check.
+func ParseRawContentBounded(raw []byte, maxRawBytes, maxHeaderBytes, maxMIMEParts int) (ParsedContent, error) {
+	if maxRawBytes > 0 && len(raw) > maxRawBytes {
+		return ParsedContent{}, ErrInlineParseLimit
+	}
+	if maxHeaderBytes > 0 && headerBlockExceeds(raw, maxHeaderBytes) {
+		return ParsedContent{}, ErrInlineParseLimit
+	}
+	return parseRawContent(raw, maxMIMEParts)
+}
+
+// headerBlockExceeds reports whether the RFC 5322 header block of raw exceeds
+// limit bytes without allocating or scanning beyond limit+2 bytes.
+func headerBlockExceeds(raw []byte, limit int) bool {
+	if len(raw) <= limit {
+		return false
+	}
+	if raw[0] == '\n' || (len(raw) >= 2 && raw[0] == '\r' && raw[1] == '\n') {
+		return false
+	}
+	scanEnd := min(len(raw), limit+2)
+	for i := 0; i < scanEnd; i++ {
+		if raw[i] != '\n' {
+			continue
+		}
+		if i+1 >= len(raw) || raw[i+1] == '\n' || (raw[i+1] == '\r' && i+2 < len(raw) && raw[i+2] == '\n') {
+			return i+1 > limit
+		}
+	}
+	return true
+}
+
 func ParseRawContent(raw []byte) (ParsedContent, error) {
+	return parseRawContent(raw, 0)
+}
+
+func parseRawContent(raw []byte, maxMIMEParts int) (ParsedContent, error) {
 	if int64(len(raw)) > mailmsg.MaxInboundMessageBytes {
 		return ParsedContent{}, mailmsg.ErrMessageTooLarge
 	}
@@ -99,9 +145,21 @@ func ParseRawContent(raw []byte) (ParsedContent, error) {
 	if err != nil {
 		return ParsedContent{}, ErrMalformedMIME
 	}
-	env, err := enmime.ReadEnvelope(bytes.NewReader(raw))
-	if err != nil {
-		return ParsedContent{}, ErrMalformedMIME
+	var env *enmime.Envelope
+	if maxMIMEParts > 0 {
+		env, err = enmime.NewParser(enmime.MaxMIMEParts(maxMIMEParts)).ReadEnvelope(bytes.NewReader(raw))
+		if err != nil {
+			var tooMany *enmime.TooManyPartsError
+			if errors.As(err, &tooMany) {
+				return ParsedContent{}, ErrInlineParseLimit
+			}
+			return ParsedContent{}, ErrMalformedMIME
+		}
+	} else {
+		env, err = enmime.ReadEnvelope(bytes.NewReader(raw))
+		if err != nil {
+			return ParsedContent{}, ErrMalformedMIME
+		}
 	}
 	e := emailFromHeaders(m.Header)
 	e.Text, e.HTML = env.Text, env.HTML
@@ -120,7 +178,7 @@ func ParseRawContent(raw []byte) (ParsedContent, error) {
 	if body == "" && isPGPMIMERootContentType(m.Header.Get("Content-Type")) {
 		payload = pgpEnvelopePayload(e.Attachments)
 	}
-	result := ParsedContent{Content: MessageContent{Body: body, BodyMode: mode, Sender: singleMailboxSender(e), HasAttachments: len(e.Attachments) > 0, PGPEncryptedPayload: payload, PGPEncrypted: payload != "", PGPSignaturePayload: ""}, Text: text, HTML: html, Attachments: []mailmsg.Attachment{}, MIMEWarnings: len(env.Errors) > 0}
+	result := ParsedContent{Header: m.Header, Overview: overviewFromEmail(0, e), Content: MessageContent{Body: body, BodyMode: mode, Sender: singleMailboxSender(e), HasAttachments: len(e.Attachments) > 0, PGPEncryptedPayload: payload, PGPEncrypted: payload != "", PGPSignaturePayload: ""}, Text: text, HTML: html, Attachments: []mailmsg.Attachment{}, MIMEWarnings: len(env.Errors) > 0}
 	if payload != "" {
 		result.Content.HasAttachments = false
 	} else if body != "" {
