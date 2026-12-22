@@ -259,18 +259,20 @@ var readTries = [2]struct {
 }{{time.Second, 4 << 20}, {5 * time.Second, 1 << 20}}
 
 // ReadBody is Read for a body of size bytes under a time limit, asked once more if the
-// first try stalled or broke off. An answer (missing, refused, not authentic) is final: the
-// client has already repeated those that are worth it.
+// first try ran out of time, whatever it reported, or broke off. An answer (missing,
+// refused, not authentic) is final: the client has already repeated those that are worth it.
 func (o *Object) ReadBody(ctx context.Context, path string, size int64) ([]byte, error) {
 	var body []byte
 	var err error
 	for _, try := range readTries {
 		tctx, cancel := context.WithTimeout(ctx, try.base+time.Duration(size)*time.Second/time.Duration(try.rate))
 		body, _, err = o.Read(tctx, path)
+		ranOut := tctx.Err() != nil
 		cancel()
-		var answer *s3.Error
-		broke := errors.Is(err, context.DeadlineExceeded) || errors.As(err, &answer) && answer.StatusCode == 0
-		if !broke || ctx.Err() != nil {
+		var s3err *s3.Error // status 0: no answer, or one cut off in the body
+		fromS3 := errors.As(err, &s3err)
+		final := err == nil || errors.Is(err, errObject) || fromS3 && s3err.StatusCode != 0
+		if final || !ranOut && !fromS3 || ctx.Err() != nil {
 			break
 		}
 	}
