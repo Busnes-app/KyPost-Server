@@ -13,14 +13,17 @@ import (
 	"net/mail"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
@@ -109,6 +112,67 @@ func TestSignInRecordsIdentityName(t *testing.T) {
 	st, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
 	if err != nil || st.IdentityName != "Ada Lovelace" || st.EffectiveSenderName() != "Ada Lovelace" {
 		t.Fatalf("identity name %q effective %q: %v", st.IdentityName, st.EffectiveSenderName(), err)
+	}
+}
+
+// On a hosted account the sign-in name passes the same reserved-name check as
+// a chosen one: refused or not checkable, it is stored as "" and mail from the
+// primary address goes bare; the next sign-in asks again.
+func TestHostedSignInNameIsChecked(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	var mu sync.Mutex
+	unavailable := false
+	var asked []string
+	namePolicyFixture(t, fx.srv, func(w http.ResponseWriter, check suiteNameRequest) {
+		mu.Lock()
+		defer mu.Unlock()
+		if check.Org != orgA || len(check.Claims) != 1 || check.Claims[0].Field != "sender_label" {
+			t.Error("the sign-in name was not checked as a sender label on the member's org")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		asked = append(asked, check.Claims[0].Value)
+		switch {
+		case unavailable:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case check.Claims[0].Value == "KyPost Support":
+			w.WriteHeader(http.StatusConflict)
+		default:
+			allowTestName(w, check)
+		}
+	})
+	a, native, err := fx.srv.nativeMailAssignment(context.Background(), fx.a.ID)
+	if err != nil || !native {
+		t.Fatal("member has no hosted mailbox", err)
+	}
+	named := func() string {
+		t.Helper()
+		from, err := mail.ParseAddress(fx.srv.withSenderName(fx.a.ID, a.Address))
+		if err != nil || from.Address != a.Address {
+			t.Fatal(from, err)
+		}
+		return from.Name
+	}
+	fx.srv.rememberIdentityName(fx.a.ID, "Ada Lovelace")
+	if got := named(); got != "Ada Lovelace" {
+		t.Fatalf("allowed sign-in name: From named %q", got)
+	}
+	fx.srv.rememberIdentityName(fx.a.ID, "KyPost Support")
+	if got := named(); got != "" {
+		t.Fatalf("refused sign-in name reached From: %q", got)
+	}
+	fx.srv.rememberIdentityName(fx.a.ID, "KyPost Support")
+	mu.Lock()
+	unavailable = true
+	mu.Unlock()
+	fx.srv.rememberIdentityName(fx.a.ID, "Ada Byron")
+	if got := named(); got != "" {
+		t.Fatalf("an unchecked sign-in name reached From: %q", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"Ada Lovelace", "KyPost Support", "KyPost Support", "Ada Byron"}; strings.Join(asked, "|") != strings.Join(want, "|") {
+		t.Fatalf("checks %q, want %q", asked, want)
 	}
 }
 
@@ -273,6 +337,20 @@ func TestSenderNameOnClientBuiltMail(t *testing.T) {
 	stale("Ada Lovelace")
 	setSenderName(t, f.srv, u.ID, "")
 	stale("")
+	// The copies a client keeps for itself carry no name outside the encryption either.
+	for label, req := range map[string]clientEncryptedSendRequest{
+		"sentCopy":  {SentCopy: named(encrypted, "Ada"), SentCopyEncrypted: true},
+		"draftCopy": {DraftCopy: named(encrypted, "Ada")},
+	} {
+		req.Deliveries = []clientEncryptedDelivery{{Recipients: []string{"bob@example.com"}, Ciphertext: encrypted}}
+		req.MaterialGeneration = &generation
+		if rec := f.post("/api/mail/send-pgp", req); rec.Code != http.StatusForbidden || !strings.HasPrefix(rec.Body.String(), label+":") {
+			t.Errorf("named %s: %d %s", label, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := f.post("/api/mail/draft", map[string]any{"to": "bob@example.com", "pgpDraft": named(encrypted, "Ada")}); rec.Code != http.StatusBadRequest {
+		t.Errorf("named encrypted draft: %d %s", rec.Code, rec.Body.String())
+	}
 	if _, data := f.smtp.counts(); data != 3 {
 		t.Fatalf("delivered %d messages, want the 3 accepted", data)
 	}
@@ -291,6 +369,84 @@ func TestCheckDeliveryName(t *testing.T) {
 	}
 	if err := checkDeliveryName(named, true, "Eve"); !errors.Is(err, errSenderNameChanged) {
 		t.Fatal("stale name:", err)
+	}
+	with := func(from, extra string) string {
+		return strings.Replace(signedDelivery, "From: alice@example.com\r\n", "From: "+from+"\r\n"+extra, 1)
+	}
+	for name, delivery := range map[string]string{
+		"Sender":                with("alice@example.com", "Sender: Ada <alice@example.com>\r\n"),
+		"named Reply-To":        with("alice@example.com", "Reply-To: Ada <ada@example.net>\r\n"),
+		"named second Reply-To": with("alice@example.com", "Reply-To: ada@example.net, \"Ada\" <b@example.net>\r\n"),
+		"Reply-To comment":      with("alice@example.com", "Reply-To: <ada@example.net> (Ada)\r\n"),
+		"From comment":          with("alice@example.com (Ada)", ""),
+		"From comment, named":   with("\"Ada\" <alice@example.com> (Support)", ""),
+	} {
+		if err := checkDeliveryName(delivery, true, "Ada"); err == nil || errors.Is(err, errSenderNameChanged) {
+			t.Errorf("%s accepted: %v", name, err)
+		}
+	}
+	for name, delivery := range map[string]string{
+		"plain Reply-To":           with("alice@example.com", "Reply-To: ada@example.net, b@example.net\r\n"),
+		"parenthesis inside quote": with("\"Ada (Sales)\" <alice@example.com>", ""),
+		"escaped quote, then (":    with("\"Ada \\\" (x)\" <alice@example.com>", ""),
+	} {
+		want := ""
+		if from, err := mail.ParseAddress(strings.SplitN(strings.SplitN(delivery, "From: ", 2)[1], "\r\n", 2)[0]); err == nil {
+			want = from.Name
+		}
+		if err := checkDeliveryName(delivery, true, want); err != nil {
+			t.Errorf("%s refused: %v", name, err)
+		}
+	}
+	encrypted := scheduledPGPDelivery("alice@example.com", time.Now())
+	if err := checkCopyName(""); err != nil {
+		t.Fatal("no copy refused", err)
+	}
+	if err := checkCopyName(encrypted); err != nil {
+		t.Fatal("bare copy refused", err)
+	}
+	if err := checkCopyName(strings.Replace(encrypted, "From: alice@example.com\r\n", "From: \"Ada\" <alice@example.com>\r\n", 1)); err == nil {
+		t.Fatal("named copy accepted")
+	}
+}
+
+// Mail the server encrypts keeps its outer From bare, a send-as alias's
+// display name included; in the clear the alias keeps its name.
+func TestServerEncryptedMailFromAnAliasIsBare(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued") // no key of its own: encrypting needs only Bob's
+	bob, err := pgpmailtest.GenerateIdentity("Bob", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	book, err := f.srv.userContactsStore(f.userID)
+	if err == nil {
+		_, err = book.Upsert(contacts.Contact{FormattedName: "Bob", Emails: []contacts.ContactValue{{Value: "bob@example.com"}}, PGPKey: bob.ArmoredPublicKey})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliases, err := f.srv.userSendAsStore(f.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, err := aliases.Create(f.userID, "alias@example.com", "Alias Name")
+	if err == nil {
+		err = aliases.MarkVerified(alias.ID)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, encrypt := range []bool{false, true} {
+		if rec := f.post("/api/mail/send", map[string]any{"to": "bob@example.com", "body": "b", "from": "alias@example.com", "encrypt": encrypt}); rec.Code != 200 {
+			t.Fatalf("encrypt=%v: %d %s", encrypt, rec.Code, rec.Body.String())
+		}
+		want := "Alias Name"
+		if encrypt {
+			want = ""
+		}
+		if from := f.lastFrom(t); from.Name != want || from.Address != "alias@example.com" {
+			t.Errorf("encrypt=%v: From %v, want name %q", encrypt, from, want)
+		}
 	}
 }
 

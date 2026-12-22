@@ -170,6 +170,18 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no deliveries supplied", http.StatusBadRequest)
 		return
 	}
+	// The copies kept in Sent and Drafts carry no name outside the encryption
+	// either; a Sent copy that is not ciphertext is dropped later (sentCopyDraft).
+	keptSent := req.SentCopy
+	if !req.SentCopyEncrypted {
+		keptSent = ""
+	}
+	for _, c := range []struct{ label, raw string }{{"sentCopy", keptSent}, {"draftCopy", req.DraftCopy}} {
+		if err := checkCopyName(c.raw); err != nil {
+			http.Error(w, c.label+": "+err.Error(), http.StatusForbidden)
+			return
+		}
+	}
 	if !s.preflightHostedRecipients(w, r, all) {
 		return
 	}

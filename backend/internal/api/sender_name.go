@@ -22,9 +22,10 @@ import (
 // Where it goes:
 //   - mail the server builds in the clear (POST /api/mail/send without
 //     encrypt) gets it in the From header (withSenderName);
-//   - encrypted mail gets it only inside the ciphertext, in the protected From
-//     the client writes; the outer From stays the bare address
-//     (checkDeliveryName refuses anything else);
+//   - encrypted mail keeps the outer From bare, a send-as alias's name
+//     included; a client may carry the name inside the ciphertext, for display
+//     only (checkDeliveryName refuses a name outside it, and checkCopyName one
+//     on a Sent copy or draft);
 //   - masked, plus-tagged, shared-mailbox and send-as addresses never carry
 //     it (personalFrom); a send-as alias keeps its own display name;
 //   - auto-replies and forwarding are unchanged (no name), and scheduled or
@@ -44,21 +45,22 @@ func newSenderNameView(st config.UserSettings, address string) senderNameView {
 	return senderNameView{Name: st.SenderName, IdentityName: st.IdentityName, Effective: st.EffectiveSenderName(), Address: address}
 }
 
-// personalAddress is the From personalFrom accepts for userID: their own
-// hosted mailbox's address, else their mail account's; "" when neither. A
-// client names that From only, so it never sends a name the server refuses.
+// personalAddress is the From personalFrom accepts for userID on their primary
+// mailbox, computed the way the send routes do (personalAddressOf): a client
+// names that From only, so it never sends a name the server refuses.
 func (s *Server) personalAddress(ctx context.Context, userID string) string {
-	if a, native, err := s.nativeMailAssignment(ctx, userID); err != nil || native {
-		if err != nil || a.Owner.Mailbox != userID {
-			return ""
-		}
-		return a.Address
+	a, native, err := s.nativeMailAssignment(ctx, userID)
+	if err != nil {
+		return ""
+	}
+	if native {
+		return personalAddressOf(true, a, userID, "")
 	}
 	payload, exists, err := s.outboundMailConfig(userID)
 	if err != nil || !exists {
 		return ""
 	}
-	return sanitizeHeaderValue(strings.TrimSpace(payload.Username))
+	return personalAddressOf(false, a, userID, sanitizeHeaderValue(payload.Username))
 }
 
 // handleSenderName reads (session or paired device) and sets (session, behind
@@ -100,7 +102,7 @@ func (s *Server) handleSenderName(w http.ResponseWriter, r *http.Request) {
 		}
 		name = &clean
 		if clean != "" {
-			if decision, err = s.checkSenderName(r, ac.UserID, clean); err != nil {
+			if decision, err = s.checkSenderName(r.Context(), ac.UserID, clean); err != nil {
 				if !writeNameRefusal(w, err) {
 					http.Error(w, "your sender name could not be checked; try again", http.StatusServiceUnavailable)
 				}
@@ -133,7 +135,7 @@ func sameSenderName(a, b *string) bool {
 // checkSenderName asks KyIdentity's reserved-name check (hosted only, as for
 // send-as labels) whether name may go beside the user's primary address, so it
 // cannot pose as the service or its support.
-func (s *Server) checkSenderName(r *http.Request, userID, name string) (string, error) {
+func (s *Server) checkSenderName(ctx context.Context, userID, name string) (string, error) {
 	if !s.multiTenant() {
 		return "", nil
 	}
@@ -141,7 +143,7 @@ func (s *Server) checkSenderName(r *http.Request, userID, name string) (string, 
 	if err != nil {
 		return "", err
 	}
-	a, native, err := s.nativeMailAssignment(r.Context(), userID)
+	a, native, err := s.nativeMailAssignment(ctx, userID)
 	if err != nil || !native {
 		return "", errors.Join(errSenderNameAddress, err)
 	}
@@ -150,7 +152,7 @@ func (s *Server) checkSenderName(r *http.Request, userID, name string) (string, 
 		return "", tenancy.ErrNameCheck
 	}
 	dir := s.ssoStore.Load().NameCheckDirectory()
-	return tenancy.CheckReservedNames(r.Context(), s.tenancy, s.cells, dir, u.OrgID, target, tenancy.SendAsNameClaims(a.Address, name)[1:])
+	return tenancy.CheckReservedNames(ctx, s.tenancy, s.cells, dir, u.OrgID, target, tenancy.SendAsNameClaims(a.Address, name)[1:])
 }
 
 var errSenderNameAddress = errors.New("no primary address to name")
@@ -159,14 +161,34 @@ var errSenderNameAddress = errors.New("no primary address to name")
 const identityNameMax = 1024
 
 // rememberIdentityName keeps the identity provider's name claim from a
-// sign-in: the sender name until the user chooses one. It writes only when the
-// claim changed, and a failed write never fails the sign-in.
+// sign-in: the sender name until the user chooses one. A claim goes through
+// the same reserved-name check as a chosen name (checkSenderName); one refused
+// or not checkable is stored as "", so the address goes bare, and the next
+// sign-in asks again. It writes only when the stored value changes, and no
+// outcome fails the sign-in.
 func (s *Server) rememberIdentityName(userID, name string) {
-	if len(name) > identityNameMax {
+	if clean, err := config.CleanSenderName(name); err != nil || len(name) > identityNameMax {
 		name = ""
+	} else {
+		name = clean
 	}
 	path := s.userSettingsPath(userID)
-	if st, err := config.LoadUserSettings(path); err == nil && st.IdentityName == name {
+	st, err := config.LoadUserSettings(path)
+	if err == nil && st.IdentityName == name {
+		return
+	}
+	if name != "" {
+		// The sign-in paths carry no request context down here; the check
+		// bounds itself (tenancy's nameCheckTimeout), and only a changed
+		// claim pays for it.
+		decision, cerr := s.checkSenderName(context.Background(), userID, name)
+		if cerr != nil {
+			name = ""
+		} else {
+			s.auditNameDecision(decision, "identity_name", userID)
+		}
+	}
+	if err == nil && st.IdentityName == name {
 		return
 	}
 	if err := config.UpdateUserSettings(path, func(st *config.UserSettings) error {
@@ -181,10 +203,20 @@ func (s *Server) rememberIdentityName(userID, name string) {
 // mailbox, the only From that carries their name: not a shared mailbox's, a
 // masked or plus-tagged one, or a send-as alias.
 func personalFrom(native bool, a sso.NativeAssignment, userID, from, accountAddr string) bool {
+	addr := personalAddressOf(native, a, userID, accountAddr)
+	return addr != "" && strings.EqualFold(from, addr)
+}
+
+// personalAddressOf is the one address that carries the user's name: their own
+// hosted mailbox's (a), else their mail account's (accountAddr); "" when neither.
+func personalAddressOf(native bool, a sso.NativeAssignment, userID, accountAddr string) string {
 	if native {
-		return a.Owner.Mailbox == userID && strings.EqualFold(from, a.Address)
+		if a.Owner.Mailbox != userID {
+			return ""
+		}
+		return a.Address
 	}
-	return accountAddr != "" && from == accountAddr
+	return accountAddr
 }
 
 // senderName is the name mail from a personal From may carry now, or "" when
@@ -219,8 +251,12 @@ func writeSenderNameChanged(w http.ResponseWriter, current string) {
 }
 
 // checkDeliveryName applies the sender-name rule to one client-built message
-// whose From address validateDeliveryFrom already accepted. No release of any
-// client writes a name there, so the rule refuses nothing they send:
+// whose From address validateDeliveryFrom already accepted, and to the copies
+// a client stores in Sent and Drafts (checkCopyName). No release of any client
+// writes a name, a Sender, a Reply-To or a comment there, so the rule refuses
+// nothing they send:
+//   - no Sender header, no display name or comment in Reply-To, and no
+//     comment in From ("a@b (Name)"): the name goes only where it is checked;
 //   - an encrypted message's outer From is the bare address; its name belongs
 //     inside the ciphertext, where the server never sees it;
 //   - only a personal From (personalFrom) may carry a name at all;
@@ -230,6 +266,23 @@ func checkDeliveryName(delivery string, personal bool, allowed string) error {
 	hdr, err := deliveryHeaderFields(delivery)
 	if err != nil {
 		return err
+	}
+	if len(hdr["Sender"]) > 0 {
+		return errors.New("a client-built message carries no Sender header; From names the sender")
+	}
+	for _, v := range hdr["Reply-To"] {
+		list, err := mail.ParseAddressList(v)
+		if err != nil || hasComment(v) {
+			return errors.New("the Reply-To header holds plain addresses only")
+		}
+		for _, a := range list {
+			if a.Name != "" {
+				return errors.New("the Reply-To header holds plain addresses only")
+			}
+		}
+	}
+	if hasComment(hdr.Get("From")) {
+		return errors.New("the From header carries no comment")
 	}
 	from, err := mail.ParseAddress(hdr.Get("From"))
 	if err != nil || from.Name == "" {
@@ -245,6 +298,33 @@ func checkDeliveryName(delivery string, personal bool, allowed string) error {
 		return errSenderNameChanged
 	}
 	return nil
+}
+
+// hasComment reports an RFC 5322 comment, a "(" outside a quoted string: an
+// old-style place for a display name that no client of ours writes.
+func hasComment(v string) bool {
+	quoted := false
+	for i := 0; i < len(v); i++ {
+		switch c := v[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case !quoted && c == '(':
+			return true
+		}
+	}
+	return false
+}
+
+// checkCopyName applies checkDeliveryName to an encrypted copy a client stores
+// for itself (Sent copy, draft, draftCopy): no name anywhere in its outer
+// headers, as on an encrypted delivery. "" (no copy) passes.
+func checkCopyName(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	return checkDeliveryName(raw, false, "")
 }
 
 // refuseDeliveryName answers checkDeliveryName's refusal for delivery i; it
