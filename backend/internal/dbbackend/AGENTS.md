@@ -6,7 +6,7 @@ Chooses where every store keeps its databases: SQLite files (default) or one Pos
 
 ## Ownership
 
-`dbbackend.go` (selection, startup checks, schema names, catalog, opens, staging for mailbox preparation), `batch.go` (batched read-only catalog resolution across schemas), `tombstone.go` (table-mode directory deletion markers and atomic schema removal), `copy.go` (the SQLite↔Postgres table copy, export, import, fingerprint, row counts), `scoped.go` (shared_v2 capability-scoped transactions, `ScopedTx`), `testing.go` (the test hook), `sharedv2/` (the shared_v2 foundation provisioner, see its AGENTS.md), and `pgdialect/` (KyIdentity's translator and `kypg` driver), and `pgtest/` (test-only: a freezable TCP relay for outage tests).
+`dbbackend.go` (selection, startup checks, schema names, catalog, opens, staging for mailbox preparation), `fixed.go` (`ProvisionFixed`: the install-wide schemas in the shared_v2 provisioning transaction), `batch.go` (batched read-only catalog resolution across schemas), `tombstone.go` (table-mode directory deletion markers and atomic schema removal), `copy.go` (the SQLite↔Postgres table copy, export, import, fingerprint, row counts), `scoped.go` (shared_v2 capability-scoped transactions, `ScopedTx`), `testing.go` (the test hook), `sharedv2/` (the shared_v2 foundation provisioner, see its AGENTS.md), and `pgdialect/` (KyIdentity's translator and `kypg` driver), and `pgtest/` (test-only: a freezable TCP relay for outage tests).
 
 ## Local Contracts
 

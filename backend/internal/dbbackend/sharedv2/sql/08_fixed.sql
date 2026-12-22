@@ -158,7 +158,7 @@ BEGIN
     FROM pg_catalog.unnest(v_required) AS s
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace AS n WHERE n.nspname = s);
     IF v_missing IS NOT NULL THEN
-        RAISE EXCEPTION 'fixed schemas missing: %; start a multi-tenant release once before provisioning', v_missing;
+        RAISE EXCEPTION 'fixed schemas missing: %', v_missing;
     END IF;
 
     -- Every table of a fixed schema must be classified, and every classified

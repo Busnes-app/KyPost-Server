@@ -1,6 +1,6 @@
 // Package sharedv2test provisions a fresh shared_v2 database for the shared
-// store packages' tests (test-only, like pgtest). The fixed schemas come from
-// the real store DDL, as provisioning requires.
+// store packages' tests (test-only, like pgtest). Provisioning creates the
+// fixed schemas from the real store DDL.
 package sharedv2test
 
 import (
@@ -25,12 +25,6 @@ import (
 	_ "github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
-// The fixed stores' production catalog paths (dbbackend.rootSchemas), by Kind.File.
-var fixedStores = map[string]string{
-	"state.db": "state/state.db", "ingress.db": "state/receiving/ingress.db", "cloudflare.db": "state/receiving/cloudflare.db",
-	"native-authority.db": "config/native-authority.db", "volumes.db": "state/volumes.db", "tenancy.db": "state/tenancy.db",
-}
-
 // Env is one provisioned database. The process points at it as the runtime
 // role kypost (so ScopedTx runs under capability RLS), with a scope key in
 // SECRET_DIR; Super is a superuser session for setup and inspection.
@@ -52,28 +46,12 @@ func Setup(t testing.TB) *Env {
 	t.Setenv("SECRET_DIR", secret)
 	t.Setenv("KYPOST_TENANCY", "multi")
 	e := &Env{SuperURL: dbbackend.FreshDatabaseForTest(t)}
-	for _, k := range dbbackend.KindsForTest() {
-		rel, ok := fixedStores[k.File]
-		if !ok {
-			continue
-		}
-		p := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		db, err := dbbackend.Open(p, dbbackend.Options{Kind: k.Name, DDL: k.DDL, Create: true})
-		if err == nil {
-			err = db.Ping()
-			_ = db.Close()
-		}
-		if err != nil {
-			t.Fatalf("creating fixed store %s: %v", k.Name, err)
-		}
-	}
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
-	if err := os.MkdirAll(secret, 0o700); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{"secret", "state", "config"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	line := []byte("1 " + base64.StdEncoding.EncodeToString(key) + "\n")
 	if err := os.WriteFile(filepath.Join(secret, dbbackend.ScopeKeyFile), line, 0o600); err != nil {

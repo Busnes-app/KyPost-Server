@@ -31,14 +31,7 @@ import (
 	_ "github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
-// The fixed stores' production catalog paths (dbbackend.rootSchemas), by Kind.File.
-var fixedStores = map[string]string{
-	"state.db": "state/state.db", "ingress.db": "state/receiving/ingress.db", "cloudflare.db": "state/receiving/cloudflare.db",
-	"native-authority.db": "config/native-authority.db", "volumes.db": "state/volumes.db", "tenancy.db": "state/tenancy.db",
-}
-
-// env is one fresh database holding today's fixed schemas (created by the real
-// store DDL), then provisioned for shared_v2, plus two seeded tenants A and B.
+// env is one empty database provisioned for shared_v2, plus two seeded tenants A and B.
 type env struct {
 	url       string // superuser
 	super     *pgx.Conn
@@ -57,24 +50,6 @@ func setup(t *testing.T) *env {
 	t.Setenv("SECRET_DIR", e.secretDir)
 	t.Setenv("KYPOST_TENANCY", "multi")
 	e.url = dbbackend.FreshDatabaseForTest(t)
-	for _, k := range dbbackend.KindsForTest() {
-		rel, ok := fixedStores[k.File]
-		if !ok {
-			continue
-		}
-		p := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		db, err := dbbackend.Open(p, dbbackend.Options{Kind: k.Name, DDL: k.DDL, Create: true})
-		if err != nil {
-			t.Fatalf("creating fixed store %s: %v", k.Name, err)
-		}
-		if err := db.Ping(); err != nil {
-			t.Fatal(err)
-		}
-		_ = db.Close()
-	}
 	e.super = e.connect(t, "")
 	e.secret = make([]byte, 32)
 	_, _ = rand.Read(e.secret)
