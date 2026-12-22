@@ -40,13 +40,17 @@ func (s *Server) followConfig() { s.followConfigContext(context.Background()) }
 func (s *Server) followConfigContext(ctx context.Context) {
 	s.cfgMu.RLock()
 	previous := s.cfgStamp
+	prevGen := s.cfgGen
 	s.cfgMu.RUnlock()
 	rev, table, err := vol.OpenDocument(s.configPath).TableRevision(ctx)
-	stamp := fileIdentity{revision: rev, ok: err == nil}
+	stamp := fileIdentity{revision: rev, table: true, ok: err == nil}
 	if !table {
 		stamp = fileIdentityOf(s.configPath)
 	}
 	if stamp == previous || !stamp.ok {
+		return
+	}
+	if stamp.table && previous.table && stamp.revision <= previous.revision {
 		return
 	}
 	next, err := config.LoadContext(ctx, s.configPath)
@@ -55,7 +59,11 @@ func (s *Server) followConfigContext(ctx context.Context) {
 		return
 	}
 	s.cfgMu.Lock()
-	if s.cfgStamp != previous {
+	if s.cfgStamp != previous || s.cfgGen != prevGen {
+		s.cfgMu.Unlock()
+		return
+	}
+	if stamp.table && s.cfgStamp.table && stamp.revision <= s.cfgStamp.revision {
 		s.cfgMu.Unlock()
 		return
 	}
@@ -67,11 +75,24 @@ func (s *Server) followConfigContext(ctx context.Context) {
 	}
 	next.Notifications = s.cfg.Notifications
 	s.cfg, s.cfgStamp = next, stamp
-	cb := s.onConfigUpdated
+	s.cfgGen++
 	s.cfgMu.Unlock()
-	if cb != nil {
-		cb(next)
+	s.notifyConfigUpdated()
+}
+
+// notifyConfigUpdated delivers the latest committed config to onConfigUpdated
+// in strictly monotonic generation order without holding cfgMu across the call.
+func (s *Server) notifyConfigUpdated() {
+	s.onConfigMu.Lock()
+	defer s.onConfigMu.Unlock()
+	s.cfgMu.RLock()
+	cfg, cb, gen := s.cfg, s.onConfigUpdated, s.cfgGen
+	s.cfgMu.RUnlock()
+	if cb == nil || gen <= s.notifiedGen {
+		return
 	}
+	cb(cfg)
+	s.notifiedGen = gen
 }
 
 // followExemptNetworks rebuilds the office list when the stored networks changed.

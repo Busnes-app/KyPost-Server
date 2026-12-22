@@ -112,7 +112,11 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 		msg.HasAttachments = parsed.Content.HasAttachments
 	}
 	uc.headers = map[int]map[string][]string{0: head.Header}
-	outcome := rules.Evaluate(ctx, rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: uc.headers[0]}, uc.rules)
+	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: uc.headers[0]}
+	if local && !rules.WithinInlineBudget(evalInput, uc.rules) {
+		return mailbox.Verdict{}, false, nil
+	}
+	outcome := rules.Evaluate(ctx, evalInput, uc.rules)
 	if err := ctx.Err(); err != nil {
 		return mailbox.Verdict{}, false, err
 	}

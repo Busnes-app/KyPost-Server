@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -271,6 +272,140 @@ func TestLocalPreSort50RecipientsSlowRulesWholeSendBudget(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("classifier called %d times on local pre-sort; want 0", calls.Load())
+	}
+}
+
+// Uses a real expensive legal regex rule set (matching rules/budget_test.go's
+// 25-alternative legal pattern, with NO artificial sleep) to prove that:
+//  1. Over-budget legal rule sets defer unlabelled in milliseconds across 50
+//     recipients without entering an uninterruptible regex match past 1.5 s;
+//  2. In-budget legal regex rule sets still pre-sort cleanly under 200 ms.
+func TestLocalPreSortExpensiveLegalRuleSetDefersFast(t *testing.T) {
+	var alts []string
+	for i := 0; i < 25; i++ {
+		alts = append(alts, fmt.Sprintf("wo%02drd[0-9a-z]+", i))
+	}
+	pattern := "(" + strings.Join(alts, "|") + ")"
+
+	t.Run("over-budget-50-recipients-defers-fast", func(t *testing.T) {
+		p, uc, owner, _, _, _, calls, _ := importSortFixture(t)
+		p.DisableAISorting()
+		rs, err := p.userRulesStore(uc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 20 legal rules × 50 legal regex conditions on body (1,000 regex ops on ~100 KiB body).
+		for r := range 20 {
+			conds := make([]rules.Condition, 50)
+			for c := range conds {
+				conds[c] = rules.Condition{Field: "body", Comparator: "regex", Value: pattern}
+			}
+			if _, err := rs.Upsert(rules.Rule{
+				Name:    fmt.Sprintf("expensive-%02d", r),
+				Enabled: true,
+				Order:   r,
+				Match:   rules.MatchGroup{Op: "anyof", Conditions: conds},
+				Actions: []rules.Action{{Type: "archive"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		t.Cleanup(mailbox.InstallLocalSorter(p.SortLocalIncoming))
+		largeBody := strings.Repeat("harmless filler text ", 5000) // ~105 KiB
+		raw := importRaw("expensive-rules-test", largeBody)
+
+		sendCtx := mailbox.WithLocalSortBudget(t.Context())
+		start := time.Now()
+		for i := range 50 {
+			if v, ok := mailbox.SortLocal(sendCtx, owner, raw); ok {
+				t.Fatalf("recipient %d: over-budget legal rule set unexpectedly sorted inline: %+v", i, v)
+			}
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("50 recipients with expensive legal rules took %s; want fast pre-check deferral well under 1.5s", elapsed)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("classifier called %d times; want 0", calls.Load())
+		}
+	})
+
+	t.Run("in-budget-legal-regex-sorts-under-200ms", func(t *testing.T) {
+		p, uc, owner, _, _, _, calls, _ := importSortFixture(t)
+		p.DisableAISorting()
+		rs, err := p.userRulesStore(uc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 4 rules × 4 regex conditions = 16 ops × ~8 KiB body <= 128 KiB inline cap.
+		for r := range 4 {
+			conds := make([]rules.Condition, 4)
+			for c := range conds {
+				conds[c] = rules.Condition{Field: "body", Comparator: "regex", Value: pattern}
+			}
+			if _, err := rs.Upsert(rules.Rule{
+				Name:    fmt.Sprintf("bounded-%02d", r),
+				Enabled: true,
+				Order:   r,
+				Match:   rules.MatchGroup{Op: "anyof", Conditions: conds},
+				Actions: []rules.Action{{Type: "archive"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		body := strings.Repeat("harmless filler text ", 390)
+		raw := importRaw("bounded-regex-test", body)
+		start := time.Now()
+		v, ok := p.SortLocalIncoming(t.Context(), owner, raw)
+		elapsed := time.Since(start)
+		if !ok || v.Label != "Primary" {
+			t.Fatalf("in-budget legal regex verdict=%+v ok=%v; want Primary", v, ok)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("in-budget legal regex sort took %s; want < 200ms", elapsed)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("classifier called %d times; want 0", calls.Load())
+		}
+	})
+}
+
+// Verifies concurrent config updates/reloads cannot install an older config over
+// a newer one and onConfigUpdated notifications are delivered monotonically.
+func TestPollerReloadStampOrderingAndMonotonicCallback(t *testing.T) {
+	p, _, _, _, _, _, _, _ := importSortFixture(t)
+	cfgPath := filepath.Join(p.configDir, "config.yaml")
+	initial := config.Default()
+	initial.Labels.Allowlist = []string{"Primary", "Promotions"}
+	if err := config.Save(cfgPath, initial); err != nil {
+		t.Fatal(err)
+	}
+	p.SetConfigPath(cfgPath)
+
+	var seen []string
+	p.SetOnConfigUpdated(func(cfg config.Config) {
+		if len(cfg.Labels.Allowlist) > 0 {
+			seen = append(seen, cfg.Labels.Allowlist[0])
+		}
+	})
+
+	newer := initial
+	newer.Labels.Allowlist = []string{"Urgent", "Promotions"}
+	if err := config.Save(cfgPath, newer); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an older reload whose observed generation/stamp predates a newer
+	// committed config: reloadConfigIfChanged must not regress p.cfg or emit an
+	// older label after "Urgent".
+	p.UpdateConfig(newer)
+	p.reloadConfigIfChanged(t.Context())
+	if got := p.currentConfig().Labels.Allowlist[0]; got != "Urgent" {
+		t.Fatalf("current allowlist[0] = %q; want Urgent", got)
+	}
+	if len(seen) == 0 || seen[len(seen)-1] != "Urgent" {
+		t.Fatalf("callback sequence = %v; want latest Urgent", seen)
 	}
 }
 

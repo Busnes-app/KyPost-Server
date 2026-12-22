@@ -50,12 +50,13 @@ type configStamp struct {
 	revision int64
 	mod      time.Time
 	ino      uint64
+	table    bool
 	ok       bool
 }
 
 func configStampOf(ctx context.Context, path string) configStamp {
 	if rev, table, err := vol.OpenDocument(path).TableRevision(ctx); table {
-		return configStamp{revision: rev, ok: err == nil}
+		return configStamp{revision: rev, table: true, ok: err == nil}
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -77,7 +78,10 @@ type Poller struct {
 	cfgMu           sync.RWMutex
 	cfgPath         string
 	cfgStamp        configStamp
+	cfgGen          uint64
 	onConfigUpdated func(config.Config)
+	cbMu            sync.Mutex
+	notifiedGen     uint64
 
 	log   *logging.Logger
 	users *users.Store
@@ -745,6 +749,17 @@ func (p *Poller) TriggerUnreadSweep() {
 // never took effect until restart).
 func (p *Poller) UpdateConfig(cfg config.Config) {
 	p.cfgMu.Lock()
+	if !p.commitConfigLocked(cfg) {
+		p.cfgMu.Unlock()
+		return
+	}
+	p.cfgMu.Unlock()
+	p.notifyConfigUpdated()
+}
+
+// commitConfigLocked installs cfg under p.cfgMu, refusing if redaction patterns
+// do not compile. Returns true if committed.
+func (p *Poller) commitConfigLocked(cfg config.Config) bool {
 	patternsChanged := !slices.Equal(p.cfg.Redaction.Patterns, cfg.Redaction.Patterns)
 	if patternsChanged {
 		re, err := redaction.New(cfg.Redaction.Patterns)
@@ -755,18 +770,31 @@ func (p *Poller) UpdateConfig(cfg config.Config) {
 			// rebuild never retried, and redaction silently kept enforcing the
 			// OLD set while the API reported the new one as live — a privacy
 			// control failing open and quietly.
-			p.log.Error("refusing config update: redaction patterns do not compile", "error", err.Error())
-			p.cfgMu.Unlock()
-			return
+			if p.log != nil {
+				p.log.Error("refusing config update: redaction patterns do not compile", "error", err.Error())
+			}
+			return false
 		}
 		p.redaction = re
 	}
 	p.cfg = cfg
-	cb := p.onConfigUpdated
-	p.cfgMu.Unlock()
-	if cb != nil {
-		cb(cfg)
+	p.cfgGen++
+	return true
+}
+
+// notifyConfigUpdated delivers the latest committed config to onConfigUpdated
+// in strictly monotonic generation order without holding cfgMu across the call.
+func (p *Poller) notifyConfigUpdated() {
+	p.cbMu.Lock()
+	defer p.cbMu.Unlock()
+	p.cfgMu.RLock()
+	cfg, cb, gen := p.cfg, p.onConfigUpdated, p.cfgGen
+	p.cfgMu.RUnlock()
+	if cb == nil || gen <= p.notifiedGen {
+		return
 	}
+	cb(cfg)
+	p.notifiedGen = gen
 }
 
 func (p *Poller) currentConfig() config.Config {
@@ -1783,40 +1811,55 @@ func (p *Poller) notifyMessageTooLarge(uc userCtx, msg imapadapter.Message) erro
 func (p *Poller) reloadConfigIfNeeded() {
 	p.cfgMu.RLock()
 	path := p.cfgPath
+	previous := p.cfgStamp
+	prevGen := p.cfgGen
 	p.cfgMu.RUnlock()
 	if strings.TrimSpace(path) == "" {
 		return
 	}
 	stamp := configStampOf(context.Background(), path)
+	if stamp.table && previous.table && stamp.revision < previous.revision {
+		return
+	}
 	next, err := config.Load(path)
 	if err != nil {
 		p.log.Error("failed to reload config for poll tick", "error", err.Error())
 		return
 	}
-	p.UpdateConfig(next)
-	if stamp.ok {
-		p.cfgMu.Lock()
-		if p.cfgPath == path {
-			p.cfgStamp = stamp
-		}
+	p.cfgMu.Lock()
+	if p.cfgPath != path || p.cfgGen != prevGen || p.cfgStamp != previous {
 		p.cfgMu.Unlock()
+		return
 	}
+	if !p.commitConfigLocked(next) {
+		p.cfgMu.Unlock()
+		return
+	}
+	if stamp.ok {
+		p.cfgStamp = stamp
+	}
+	p.cfgMu.Unlock()
+	p.notifyConfigUpdated()
 }
 
 // reloadConfigIfChanged reloads cfgPath only when its table revision or file
-// identity changed since startup or the last reload. Read/parse failures keep
-// the current config active.
+// identity changed since startup or the last reload. Rechecks the observed
+// revision/generation under cfgMu before committing so concurrent reloads can
+// never reinstall older settings. Read/parse failures keep the current config.
 func (p *Poller) reloadConfigIfChanged(ctx context.Context) {
 	p.cfgMu.RLock()
 	path := p.cfgPath
 	previous := p.cfgStamp
-	cur := p.cfg
+	prevGen := p.cfgGen
 	p.cfgMu.RUnlock()
 	if path == "" || ctx.Err() != nil {
 		return
 	}
 	stamp := configStampOf(ctx, path)
 	if !stamp.ok || stamp == previous {
+		return
+	}
+	if stamp.table && previous.table && stamp.revision <= previous.revision {
 		return
 	}
 	next, err := config.LoadContext(ctx, path)
@@ -1826,18 +1869,24 @@ func (p *Poller) reloadConfigIfChanged(ctx context.Context) {
 		}
 		return
 	}
+	p.cfgMu.Lock()
+	if p.cfgPath != path || p.cfgGen != prevGen || p.cfgStamp != previous {
+		p.cfgMu.Unlock()
+		return
+	}
 	if next.Timezone == "" {
-		next.Timezone = cur.Timezone
+		next.Timezone = p.cfg.Timezone
 	}
 	if len(next.Labels.Allowlist) == 0 {
-		next.Labels.Allowlist = cur.Labels.Allowlist
+		next.Labels.Allowlist = p.cfg.Labels.Allowlist
 	}
-	p.UpdateConfig(next)
-	p.cfgMu.Lock()
-	if p.cfgPath == path {
-		p.cfgStamp = stamp
+	if !p.commitConfigLocked(next) {
+		p.cfgMu.Unlock()
+		return
 	}
+	p.cfgStamp = stamp
 	p.cfgMu.Unlock()
+	p.notifyConfigUpdated()
 }
 
 func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.Message) error {
