@@ -65,3 +65,56 @@ func TestDaemonHeartbeatContinuesDuringBlockedTick(t *testing.T) {
 	}
 	t.Fatal("long poll tick prevented the independent daemon heartbeat")
 }
+
+// A tick that hangs after a good one must not keep reporting the good one's verdict.
+func TestDaemonHealthReportsAStuckTick(t *testing.T) {
+	prevHeartbeat := daemonHeartbeatInterval
+	daemonHeartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { daemonHeartbeatInterval = prevHeartbeat })
+	mail := &blockingMailbox{entered: make(chan struct{}, 1)}
+	p, user := newTickTestPoller(t, mail)
+	p.cfg.Scan.IntervalSeconds = 1
+	p.tickSem = make(chan struct{}, 1)
+	p.tickSem <- struct{}{}
+	if err := os.WriteFile(p.userIMAPConfigPath(user.ID), []byte("test client"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.globalStore = store
+	p.health.MarkHealthy() // the last finished tick was good
+	p.Start()
+	t.Cleanup(func() { p.Stop(); p.Wait(); _ = store.Close() })
+	select {
+	case <-mail.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tick did not reach the mailbox")
+	}
+	age := func(d time.Duration) {
+		p.pollWorkMu.Lock()
+		defer p.pollWorkMu.Unlock()
+		if len(p.pollWork) != 1 {
+			t.Fatalf("%d pieces in progress, want the mailbox", len(p.pollWork))
+		}
+		for _, w := range p.pollWork {
+			w.since = time.Now().Add(-d)
+		}
+	}
+	served := func() health.Status {
+		time.Sleep(200 * time.Millisecond)
+		return health.MergeDaemonReport(health.Status{Healthy: true}, store.DaemonHealth(), time.Now())
+	}
+	age(tickTimeout + time.Minute)
+	if st := served(); !st.Healthy {
+		t.Fatalf("a long scan is reported as stuck: %v", st.FailureReason)
+	}
+	age(pollStuckAfter + time.Minute)
+	if st := served(); st.Healthy || st.DaemonStale || len(st.FailureReason) != 1 {
+		t.Fatalf("a stuck tick is reported healthy=%v stale=%v %v", st.Healthy, st.DaemonStale, st.FailureReason)
+	}
+	if !p.health.GetStatus().Healthy {
+		t.Fatal("the report changed the daemon's own health, which restarts it")
+	}
+}

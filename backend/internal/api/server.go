@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1619,6 +1620,25 @@ func (s *Server) mergedHealthStatus() health.Status {
 	return st
 }
 
+// currentPollTick is the stored tick's time, or the daemon's last poll cycle
+// when that is later and vouches for userID: a fresh report, the user not among
+// those it missed and that list complete. A stored tick older than two refreshes
+// is left as it is: a polled mailbox's is rewritten about hourly
+// (state.PollTickRefresh plus the quiet recheck), so this account was not polled,
+// for example because it was deactivated (those are not listed).
+func (s *Server) currentPollTick(userID, tickAt string) string {
+	st := s.mergedHealthStatus()
+	if st.DaemonStale || st.PollCycleUTC == "" || st.PollMissedMore || slices.Contains(st.PollMissed, userID) {
+		return tickAt
+	}
+	at, err := time.Parse(time.RFC3339, tickAt)
+	cycle, cerr := time.Parse(time.RFC3339, st.PollCycleUTC)
+	if err != nil || cerr != nil || !cycle.After(at) || time.Since(at) > 2*state.PollTickRefresh {
+		return tickAt
+	}
+	return st.PollCycleUTC
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RLock()
 	cfg := s.cfg
@@ -1658,6 +1678,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("status: poll tick read failed", "error", tickErr.Error())
 	} else {
 		if ok {
+			if ac, authed := authFromContext(r); authed {
+				tick.AtUTC = s.currentPollTick(ac.UserID, tick.AtUTC)
+			}
 			resp["lastPollTick"] = tick
 		}
 		if heldSince != "" {
