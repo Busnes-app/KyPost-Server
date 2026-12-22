@@ -443,7 +443,7 @@ BEGIN
         purged_at = pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT
     WHERE org_id = p_org_id AND scope_id = p_scope_id AND status <> 'purged';
     FOREACH v_t IN ARRAY ARRAY['scope_meta', 'decisions', 'processed', 'notifications', 'native_devices',
-        'pull_notifications', 'deferrals', 'sorter_predictions', 'sorter_corrections', 'snoozes',
+        'pull_notifications', 'pending_notifications', 'deferrals', 'sorter_predictions', 'sorter_corrections', 'snoozes',
         'ooo_messages', 'ooo_senders', 'scopes'] LOOP
         EXECUTE pg_catalog.format('DELETE FROM kypost_user_state.%I WHERE org_id = $1 AND scope_id = $2', v_t)
             USING p_org_id, p_scope_id;

@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
@@ -82,16 +84,16 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 22 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list
-		t.Errorf("%d SECURITY DEFINER functions, want 22", definers)
+	if definers != 23 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list + the unsettled-mailbox list
+		t.Errorf("%d SECURITY DEFINER functions, want 23", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
 	if n := count(t, e.super, `SELECT count(*) FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
 		WHERE n.nspname IN ('kypost_mail', 'kypost_user_state') AND c.relkind IN ('r', 'p') AND NOT c.relispartition
 		  AND c.relrowsecurity AND c.relforcerowsecurity AND pg_get_userbyid(c.relowner) = 'kypost_owner'
-		  AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = c.oid AND p.polname = 'tenant_iso')`); n != 34 {
-		t.Errorf("%d shared tables are owned, forced and policed, want 34 (21 mail + 13 user state)", n)
+		  AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = c.oid AND p.polname = 'tenant_iso')`); n != 35 {
+		t.Errorf("%d shared tables are owned, forced and policed, want 35 (21 mail + 14 user state)", n)
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM pg_namespace AS n
 		WHERE (n.nspname LIKE 'kypost\_%' OR n.nspname = 'public')
@@ -123,6 +125,45 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	err = sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge)
 	if err == nil || !strings.Contains(err.Error(), "kypost_f_") {
 		t.Fatalf("provisioning over legacy schemas: %v", err)
+	}
+}
+
+// Another database's provisioning holds the cluster-wide role rows: this one
+// waits, loses the race for the row, rolls back whole and runs again.
+func TestProvisionRetriesALostRoleRace(t *testing.T) {
+	e := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	release, err := sharedv2test.LockRoles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	other, err := e.connect(t, "").Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Rollback(context.Background()) }()
+	if _, err := other.Exec(ctx, `ALTER ROLE kypost_owner NOLOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	conn := e.connect(t, "")
+	pid := conn.PgConn().PID()
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	done := make(chan error, 1)
+	go func() { done <- sharedv2.Provision(ctx, conn, e.scopeKeys(t), purge) }()
+	for count(t, e.super, fmt.Sprintf(`SELECT count(*) FROM pg_stat_activity WHERE pid = %d AND wait_event_type = 'Lock'`, pid)) == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("provisioning did not wait for the role row: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := other.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("provisioning after a lost role race: %v", err)
 	}
 }
 

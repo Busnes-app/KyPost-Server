@@ -58,7 +58,7 @@ func splitMessage(raw []byte) (envelope textproto.MIMEHeader, content []byte, er
 	return header, buf.Bytes(), nil
 }
 
-// writeEnvelopeHeaders refolds encoded Subjects and Autocrypt keydata after
+// writeEnvelopeHeaders refolds encoded Subjects and Froms and Autocrypt keydata after
 // splitMessage unfolds them, preserving SMTP physical-line limits.
 func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 	for _, name := range envelopeHeaderOrder {
@@ -69,7 +69,7 @@ func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 		switch name {
 		case "Autocrypt":
 			v = mailmsg.FoldHeaderValue(v)
-		case "Subject":
+		case "Subject", "From":
 			v = mailmsg.FoldEncodedWords(v)
 		}
 		_, _ = io.WriteString(w, name+": "+v+"\r\n")

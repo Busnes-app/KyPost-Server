@@ -963,6 +963,7 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			http.Error(w, "Access denied: this account is not available right now. Contact support.", http.StatusForbidden)
 			return users.User{}, standing
 		}
+		s.rememberIdentityName(user.ID, claims.Name)
 		return user, nil
 	}
 	if errors.Is(err, users.ErrNativeAccountConflict) {
@@ -1005,6 +1006,7 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		http.Error(w, "failed to auto-provision user: "+errCreate.Error(), http.StatusInternalServerError)
 		return users.User{}, errCreate
 	}
+	s.rememberIdentityName(created.ID, claims.Name)
 	return created, nil
 }
 
