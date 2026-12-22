@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -141,18 +142,10 @@ func (s *Server) handleUsersUpdate(w http.ResponseWriter, r *http.Request) {
 	// session and agent token from before is refused from now on; deleting them is
 	// tidying up. An administrator changing their own role moves the session in
 	// use to the new generation; if that fails, it ends like the others.
-	keep := ""
 	if sess, token, ok := s.sessionOf(r); ok && sess.UserID == u.ID {
-		if _, err := s.changeSession(r.Context(), token, func(cur *Session) bool {
-			cur.CredentialGeneration = u.CredentialGeneration
-			return true
-		}); err == nil {
-			keep = token
-		} else {
-			s.logger.Error("own session not moved to the new role", "user_id", u.ID, "error", err.Error())
-		}
+		s.moveOwnSession(r.Context(), token, u)
 	}
-	s.tidyRoleCredentials(r.Context(), u.ID, keep)
+	s.cleanUpCredentials(r.Context(), u)
 	s.logger.Info("user role updated", "user_id", u.ID, "role", string(u.Role))
 	writeJSON(w, http.StatusOK, u.Public())
 }
@@ -248,6 +241,7 @@ func (s *Server) handleUsersDeactivate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "user deactivated but credential revocation failed; retry immediately", http.StatusInternalServerError)
 		return
 	}
+	_ = s.users.ClearCredentialCleanup(u.ID, u.CredentialGeneration)
 	s.logger.Info("user deactivated", "user_id", u.ID)
 	writeJSON(w, http.StatusOK, u.Public())
 }
@@ -437,7 +431,12 @@ func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User,
 	if err := s.revokeAllUserCredentialsContext(ctx, u); err != nil {
 		return users.User{}, err
 	}
-	return s.users.Reactivate(u.ID)
+	active, err := s.users.Reactivate(u.ID)
+	if err == nil && active.CredentialCleanupPending {
+		// Everything was just ended, so nothing older is owed.
+		_ = s.users.ClearCredentialCleanup(active.ID, active.CredentialGeneration)
+	}
+	return active, err
 }
 
 // activationCleanupHook, when set by a test and returning an error, stands in
@@ -445,23 +444,101 @@ func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User,
 var activationCleanupHook func() error
 
 // credentialCleanupHook, when set by a test and returning an error, stands in
-// for every delete in tidyRoleCredentials failing.
+// for every delete in cleanUpCredentials failing.
 var credentialCleanupHook func() error
 
-// tidyRoleCredentials deletes the sessions and AI agent tokens a role change
-// left behind, except keepToken. The generation already refuses them, so a
-// failure is logged and changes nothing for the account. Paired devices and
-// CardDAV never reach a role-gated route, so a role change keeps them.
-func (s *Server) tidyRoleCredentials(ctx context.Context, userID, keepToken string) {
-	if credentialCleanupHook != nil && credentialCleanupHook() != nil {
+// moveOwnSession moves the caller's session to u's new credential generation,
+// so an administrator who changed their own role, or a recovery operator whose
+// account it changed, stays signed in. A failure ends it like the others.
+func (s *Server) moveOwnSession(ctx context.Context, token string, u users.User) {
+	if _, err := s.changeSession(ctx, token, func(cur *Session) bool {
+		cur.CredentialGeneration = u.CredentialGeneration
+		return true
+	}); err != nil {
+		s.logger.Error("own session not moved to the new generation", "user_id", u.ID, "error", err.Error())
+	}
+}
+
+// cleanUpCredentials deletes u's sessions and AI agent tokens from any credential
+// generation but u's, then clears the clean-up the account owes. The generation
+// already refuses them, so this matters only to a replica or rollback that does
+// not check it. A failure is logged and stays owed: StartCredentialCleanupSweeper
+// retries it. Paired devices and CardDAV never reach a role-gated route, so a
+// role change keeps them; activateAccount ends them before an account returns.
+func (s *Server) cleanUpCredentials(ctx context.Context, u users.User) {
+	if !u.CredentialCleanupPending {
 		return
 	}
-	if err := s.revokeUserSessions(userID, keepToken); err != nil {
-		s.logger.Error("sessions from before a role change not deleted", "user_id", userID, "error", err.Error())
+	err := s.deleteStaleCredentials(ctx, u.ID, u.CredentialGeneration)
+	if err == nil {
+		err = s.users.ClearCredentialCleanup(u.ID, u.CredentialGeneration)
+	}
+	if err != nil {
+		s.logger.Error("credentials from an earlier generation not deleted yet; retried by the sweeper", "user_id", u.ID, "error", err.Error())
+	}
+}
+
+func (s *Server) deleteStaleCredentials(ctx context.Context, userID string, generation uint64) error {
+	if credentialCleanupHook != nil {
+		if err := credentialCleanupHook(); err != nil {
+			return err
+		}
+	}
+	if s.shared != nil {
+		ctx, cancel := sharedContext()
+		defer cancel()
+		rows, err := s.shared.UserSessions(ctx, userID)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			var sess Session
+			if json.Unmarshal([]byte(row.Data), &sess) == nil && sess.CredentialGeneration == generation {
+				continue
+			}
+			if err := s.shared.DeleteSession(ctx, row.Hash); err != nil {
+				return err
+			}
+		}
+	} else {
+		s.sessMu.Lock()
+		for token, sess := range s.sessions {
+			if sess.UserID == userID && sess.CredentialGeneration != generation {
+				delete(s.sessions, token)
+			}
+		}
+		s.sessMu.Unlock()
 	}
 	if s.globalStore != nil {
-		if err := s.globalStore.DeleteUserAgentTokens(ctx, userID); err != nil {
-			s.logger.Error("agent tokens from before a role change not deleted", "user_id", userID, "error", err.Error())
+		return s.globalStore.DeleteStaleAgentTokens(ctx, userID, generation)
+	}
+	return nil
+}
+
+// StartCredentialCleanupSweeper retries, every minute, the clean-up of any account
+// that still owes one, so a failed delete or a restart cannot leave it undone.
+func (s *Server) StartCredentialCleanupSweeper(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.sweepCredentialCleanup(ctx)
+		}
+	}
+}
+
+func (s *Server) sweepCredentialCleanup(ctx context.Context) {
+	all, err := s.users.List()
+	if err != nil {
+		s.logger.Error("credential clean-up sweep could not list accounts", "error", err.Error())
+		return
+	}
+	for _, u := range all {
+		if u.CredentialCleanupPending && ctx.Err() == nil {
+			s.cleanUpCredentials(ctx, u)
 		}
 	}
 }

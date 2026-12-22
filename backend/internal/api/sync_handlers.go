@@ -459,7 +459,7 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		existing = updated
 		fence = true
 		// The new credential generation already refuses them; this tidies up.
-		s.tidyRoleCredentials(ctx, existing.ID, "")
+		s.cleanUpCredentials(ctx, existing)
 	}
 	if !existing.Active {
 		// The account stays inactive until activateAccount has ended every
@@ -523,7 +523,12 @@ func (s *Server) deactivateAndRevoke(ctx context.Context, userID string) (int, e
 	if err != nil {
 		return syncErrStatus(err, "failed to deactivate user")
 	}
-	return s.revokeForSync(ctx, deactivated)
+	if status, err := s.revokeForSync(ctx, deactivated); err != nil {
+		return status, err
+	}
+	// Everything was just ended; a failure here only leaves it to the sweeper.
+	_ = s.users.ClearCredentialCleanup(deactivated.ID, deactivated.CredentialGeneration)
+	return 0, nil
 }
 
 // revokeForSync ends every credential u holds, within the sync deadline.

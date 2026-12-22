@@ -90,6 +90,18 @@ type accountReader interface {
 
 // DecodeAccountRow unmarshals an accounts table row and verifies its SQL
 // routing columns against the JSON record.
+// DecodeAccountRowGeneration is DecodeAccountRow for a row read with its
+// credential_generation column. The column is kept apart from the record so a
+// replica that predates it, rewriting the record without the field, cannot
+// lower it; the higher of the two counts.
+func DecodeAccountRowGeneration(id, name string, issuer, subject sql.NullString, raw []byte, generation int64) (User, error) {
+	u, err := DecodeAccountRow(id, name, issuer, subject, raw)
+	if err == nil && generation > 0 && uint64(generation) > u.CredentialGeneration {
+		u.CredentialGeneration = uint64(generation)
+	}
+	return u, err
+}
+
 func DecodeAccountRow(id, name string, issuer, subject sql.NullString, raw []byte) (User, error) {
 	var u User
 	if err := json.Unmarshal(raw, &u); err != nil {
@@ -104,7 +116,7 @@ func DecodeAccountRow(id, name string, issuer, subject sql.NullString, raw []byt
 // readAccounts validates the SQL routing columns against the actual record.
 // A corrupt binding is an error, never an absent or unbound account.
 func readAccounts(ctx context.Context, db accountReader, suffix string, args ...any) (usersFile, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id,username,issuer,subject,record FROM accounts `+suffix, args...)
+	rows, err := db.QueryContext(ctx, `SELECT id,username,issuer,subject,record,credential_generation FROM accounts `+suffix, args...)
 	if err != nil {
 		return usersFile{}, err
 	}
@@ -114,10 +126,11 @@ func readAccounts(ctx context.Context, db accountReader, suffix string, args ...
 		var id, name string
 		var issuer, subject sql.NullString
 		var raw []byte
-		if err := rows.Scan(&id, &name, &issuer, &subject, &raw); err != nil {
+		var generation int64
+		if err := rows.Scan(&id, &name, &issuer, &subject, &raw, &generation); err != nil {
 			return usersFile{}, err
 		}
-		u, err := DecodeAccountRow(id, name, issuer, subject, raw)
+		u, err := DecodeAccountRowGeneration(id, name, issuer, subject, raw, generation)
 		if err != nil {
 			return usersFile{}, err
 		}
@@ -337,9 +350,9 @@ func (s *Store) writeAccounts(f usersFile) error {
 			if err = s.activeAccounts.QueryRowContext(s.accountsContext, `SELECT id FROM accounts WHERE id=? FOR UPDATE`, u.ID).Scan(&held); err != nil {
 				return err
 			}
-			_, err = s.activeAccounts.ExecContext(s.accountsContext, `UPDATE accounts SET username=?,issuer=?,subject=?,record=?,revision=nextval(pg_get_serial_sequence('accounts','revision')) WHERE id=?`, NormalizeUsername(u.Username), issuer, subject, raw, u.ID)
+			_, err = s.activeAccounts.ExecContext(s.accountsContext, `UPDATE accounts SET username=?,issuer=?,subject=?,record=?,credential_generation=?,revision=nextval(pg_get_serial_sequence('accounts','revision')) WHERE id=?`, NormalizeUsername(u.Username), issuer, subject, raw, int64(u.CredentialGeneration), u.ID)
 		} else {
-			_, err = s.activeAccounts.ExecContext(s.accountsContext, `INSERT INTO accounts(id,username,issuer,subject,record) VALUES(?,?,?,?,?)`, u.ID, NormalizeUsername(u.Username), issuer, subject, raw)
+			_, err = s.activeAccounts.ExecContext(s.accountsContext, `INSERT INTO accounts(id,username,issuer,subject,record,credential_generation) VALUES(?,?,?,?,?,?)`, u.ID, NormalizeUsername(u.Username), issuer, subject, raw, int64(u.CredentialGeneration))
 		}
 		if err != nil {
 			return accountError(err)

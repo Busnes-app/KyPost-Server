@@ -360,3 +360,73 @@ func TestEnableDeliveryNeverRevivesOldDevice(t *testing.T) {
 		t.Fatal("the old device signs in on the reactivated account")
 	}
 }
+
+// A failed clean-up is owed in the account record and retried by the sweeper on
+// another process: it deletes the old session there and leaves a newer one.
+func TestCredentialCleanupRetriedAfterRestart(t *testing.T) {
+	a, b := sharedPair(t)
+	const password = "retry-password-long"
+	u, err := a.users.Create(context.Background(), "retry-user", password, users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.users.ClearMustChangePassword(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	old := cookieValue(loginCookies(t, a, "retry-user", password), "kypost_session")
+	func() {
+		failCredentialCleanup(t)
+		defer func() { credentialCleanupHook = nil }()
+		if rec := putRole(a, a.mustBootstrapUserID(t), u.ID, "admin"); rec.Code != http.StatusOK {
+			t.Fatalf("role change: %d %s", rec.Code, rec.Body.String())
+		}
+	}()
+	if owed, _ := a.users.Get(u.ID); !owed.CredentialCleanupPending || !sessionStored(a, old) {
+		t.Fatalf("test setup: pending %v, old session stored %v", owed.CredentialCleanupPending, sessionStored(a, old))
+	}
+	fresh := cookieValue(loginCookies(t, b, "retry-user", password), "kypost_session")
+	b.sweepCredentialCleanup(context.Background())
+	if sessionStored(b, old) {
+		t.Fatal("the sweeper on the other process did not delete the old session")
+	}
+	if _, ok := cookieAlive(b, fresh); !ok {
+		t.Fatal("the sweeper deleted a session issued after the change")
+	}
+	if after, _ := b.users.Get(u.ID); after.CredentialCleanupPending {
+		t.Fatal("the sweeper left the clean-up owed")
+	}
+}
+
+// Setting the role an account already has changes nothing: its other sessions
+// and agent tokens stay, and the generation does not rise.
+func TestSameRoleAgainKeepsSessions(t *testing.T) {
+	srv := newTestServer(t)
+	admin := srv.mustBootstrapUserID(t)
+	u, err := srv.users.Create(context.Background(), "same-role", "same-role-password", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := mintSessionForTest(srv, u.ID)
+	tokenID, _ := seedAgentToken(t, srv, u.ID, state.AgentScopeRead, time.Now())
+	other, _ := mintSessionForTest(srv, admin)
+	for range 2 {
+		if rec := putRole(srv, admin, u.ID, "user"); rec.Code != http.StatusOK {
+			t.Fatalf("same role: %d %s", rec.Code, rec.Body.String())
+		}
+		if rec := putRole(srv, admin, admin, "admin"); rec.Code != http.StatusOK {
+			t.Fatalf("own same role: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if _, ok := cookieAlive(srv, sess); !ok {
+		t.Fatal("setting the same role ended the account's session")
+	}
+	if _, ok := cookieAlive(srv, other); !ok {
+		t.Fatal("setting one's own role again ended one's other session")
+	}
+	if _, err := srv.globalStore.AgentToken(context.Background(), tokenID); err != nil {
+		t.Fatalf("setting the same role ended an agent token: %v", err)
+	}
+	if after, _ := srv.users.Get(u.ID); after.CredentialGeneration != 0 {
+		t.Fatalf("generation rose to %d without a change", after.CredentialGeneration)
+	}
+}

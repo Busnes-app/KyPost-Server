@@ -115,6 +115,13 @@ func (s *Store) SetAgentTokenScope(ctx context.Context, userID, id, scope string
 	return s.oneAgentToken(s.db.ExecContext(ctx, `UPDATE agent_tokens SET scope=? WHERE id=? AND user_id=?`, scope, id, userID))
 }
 
+// DeleteStaleAgentTokens deletes userID's tokens from any credential generation
+// but generation.
+func (s *Store) DeleteStaleAgentTokens(ctx context.Context, userID string, generation uint64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE user_id = ? AND credential_generation <> ?`, userID, generation)
+	return err
+}
+
 // RenewAgentToken rotates userID's token id to a fresh secret hash and lifetime.
 func (s *Store) RenewAgentToken(ctx context.Context, userID, id, hash string, createdAt, expiresAt int64, generation uint64) error {
 	return s.oneAgentToken(s.db.ExecContext(ctx,

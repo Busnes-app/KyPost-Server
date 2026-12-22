@@ -277,7 +277,7 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		// Batch 2: account + org serving status (+ user settings + subscriber_id for /api/auth/me) + ROLLBACK.
 		var b2 pgx.Batch
 		b2.Queue(
-			`SELECT a.id, a.username, a.issuer, a.subject, a.record, `+
+			`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, `+
 				`o.status, o.enabled, o.polled_at `+
 				`FROM `+volQ+`.accounts a `+
 				`LEFT JOIN `+tenQ+`.orgs o ON o.id = (convert_from(a.record, 'UTF8')::jsonb->>'orgId') `+
@@ -307,10 +307,11 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		var id, name string
 		var issuer, subject sql.NullString
 		var record []byte
+		var generation int64
 		var orgStatus sql.NullString
 		var orgEnabled sql.NullInt64
 		var orgPolled sql.NullInt64
-		accErr := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &orgStatus, &orgEnabled, &orgPolled)
+		accErr := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgPolled)
 		switch {
 		case errors.Is(accErr, pgx.ErrNoRows):
 			snap.userFound = false
@@ -328,7 +329,7 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 			}
 			return false, accErr
 		default:
-			u, decErr := users.DecodeAccountRow(id, name, issuer, subject, record)
+			u, decErr := users.DecodeAccountRowGeneration(id, name, issuer, subject, record, generation)
 			if decErr != nil {
 				snap.userFound = false
 				snap.userErr = decErr

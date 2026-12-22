@@ -145,12 +145,17 @@ func (s *Store) DeactivateForRestoreRelease(ctx context.Context, prepare func(cu
 			return nil
 		}
 		for _, id := range deactivate {
-			if err = change(id, func(u *User) bool { u.Active, u.DeactivatedAt = false, now; return true }); err != nil {
+			if err = change(id, func(u *User) bool { u.Active, u.DeactivatedAt = false, now; u.RaiseCredentialGeneration(); return true }); err != nil {
 				return err
 			}
 		}
 		for _, id := range demote {
-			if err = change(id, func(u *User) bool { ok := u.Role == RoleAdmin; u.Role = RoleUser; return ok }); err != nil {
+			if err = change(id, func(u *User) bool {
+				ok := u.Role == RoleAdmin
+				u.Role = RoleUser
+				u.RaiseCredentialGeneration()
+				return ok
+			}); err != nil {
 				return err
 			}
 		}

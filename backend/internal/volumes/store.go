@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS doc_keys (org_id TEXT PRIMARY KEY, wrapped BLOB NOT N
 CREATE TABLE IF NOT EXISTS accounts (
  id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, issuer TEXT, subject TEXT,
  revision INTEGER NOT NULL, record BLOB NOT NULL, complaint_alias_id TEXT,
+ credential_generation INTEGER NOT NULL DEFAULT 0,
  UNIQUE(issuer,subject), CHECK((issuer IS NULL)=(subject IS NULL)),
  CHECK(issuer IS NULL OR (issuer<>'' AND subject<>'')));
 
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS accounts (
  UNIQUE(issuer,subject), CHECK((issuer IS NULL)=(subject IS NULL)),
  CHECK(issuer IS NULL OR (issuer<>'' AND subject<>'')));
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS complaint_alias_id TEXT;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS credential_generation BIGINT NOT NULL DEFAULT 0;
 
 `
 
@@ -112,6 +114,12 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 			err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='complaint_alias_id')").Scan(&present)
 			if err == nil && !present {
 				_, err = tx.Exec("ALTER TABLE accounts ADD COLUMN complaint_alias_id TEXT")
+			}
+			if err == nil {
+				err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='credential_generation')").Scan(&present)
+			}
+			if err == nil && !present {
+				_, err = tx.Exec("ALTER TABLE accounts ADD COLUMN credential_generation INTEGER NOT NULL DEFAULT 0")
 			}
 		}
 		if err == nil {
