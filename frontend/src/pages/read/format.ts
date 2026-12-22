@@ -45,10 +45,45 @@ export function formatReaderTime(value: string): string {
   return date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 }
 
+/** The longest From a name is read from; a longer one shows its address. */
+export const NAME_HEADER_MAX = 4096;
+
+/**
+ * The display name of a single "Name <address>", or "". One pass over a
+ * capped input, so a sender-written header of any size costs little: the
+ * name is everything before the first "<", optionally quoted, and the
+ * first ">" after it must end the value.
+ */
+export function displayName(sender: string): string {
+  const value = sender.slice(0, NAME_HEADER_MAX).trim();
+  const open = value.indexOf("<");
+  if (open < 0 || value.indexOf(">", open) !== value.length - 1) return "";
+  let name = value.slice(0, open).trim();
+  if (name.startsWith('"')) name = name.slice(1);
+  if (name.endsWith('"')) name = name.slice(0, -1);
+  return name.includes('"') ? "" : name.trim();
+}
+
+/** C0 and C1 controls, shown as spaces. */
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
+/** Bidi embeddings, overrides, isolates and marks: sender-written text must not reorder what is around it. */
+const BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * Sender-written text (a name, subject or snippet) as one line of at most `max`
+ * characters: controls become spaces, bidi controls are dropped, and a longer
+ * value ends in "…". Render it in an element with dir="auto" so its direction
+ * stays isolated from the row around it.
+ */
+export function displayText(value: string, max: number): string {
+  const text = value.slice(0, max * 4).replace(BIDI, "").replace(CONTROLS, " ").replace(/\s+/g, " ").trim();
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("").trimEnd()}…` : text;
+}
+
 /** The display name from `Name <address>`, else the bare address. */
 export function senderName(sender: string): string {
-  const named = sender.match(/^\s*"?([^"<]*?)"?\s*<[^>]*>\s*$/)?.[1]?.trim();
-  return named || sender.replace(/[<>]/g, "").trim() || "-";
+  return displayName(sender) || sender.replace(/[<>]/g, "").trim() || "-";
 }
 
 export function formatUpdatedLabel(lastLoadedAt: Date | null, now: number): string {

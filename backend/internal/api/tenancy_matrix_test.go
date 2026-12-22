@@ -206,9 +206,12 @@ func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httpt
 		j := strings.Index(path[i:], "}")
 		path = path[:i] + id + path[i+j+1:]
 	}
-	// A refused credential confirmation strikes the caller's step-up lockout; clear it so
-	// the next call is answered on its own merits.
-	fx.srv.passwordChangeLockout.recordSuccess(stepUpLockoutKey(fx.a.ID, httptest.NewRequest(http.MethodGet, "/", nil)))
+	// A refused credential confirmation strikes the caller's step-up lockout, which keys on
+	// the session (authRequestAs's), not the address; clear that key so the next call is
+	// answered on its own merits.
+	signedIn := httptest.NewRequest(http.MethodGet, "/", nil)
+	signedIn = signedIn.WithContext(withAuthContext(signedIn.Context(), AuthContext{UserID: fx.a.ID, SessionCSRFToken: "csrf-token-" + fx.a.ID}))
+	fx.srv.passwordChangeLockout.recordSuccess(fx.srv.stepUpLockoutKey(fx.a.ID, signedIn))
 	var header map[string]string
 	if c.header != "" {
 		header = map[string]string{c.header: id}

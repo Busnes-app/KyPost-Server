@@ -32,11 +32,13 @@ This directory owns the disposable server launch (`server.mjs`), the global setu
 From `frontend/`, with Node 26:
 
 ```sh
-npm ci && npm run build
+npm ci && npm run build:pgp-wasm && npm run build
 (cd ../backend && go build -buildvcs=false -trimpath -o ../frontend/.browser/server ./cmd)
 npx playwright install chromium   # once per Playwright version
 SHOTS_DIR=/path/to/shots flock /tmp/ky-heavy-test.lock npm run test:browser
 ```
+
+`message-protection.spec.mjs` also checks that, once the vault is open, unopened encrypted rows list their real Subject and snippet, and that listing `fixtures/pixel.eml` (Riley: HTML with remote images, a srcset, a CSS background and a stylesheet on `pixel.invalid`, encrypted to `testdata/openpgp-v6/v4.pub.asc`) requests none of them, nor does `fixtures/bare.eml` (Quinn: bare HTML with no MIME headers, so no declared type, also asking for `pixel.invalid` resources). With the IMAP fixture the server runs with `KYPOST_DISABLE_AI_SORTING=true` (no Ollama here, so the classifier would hold each message ~10 s), and every test first asks `POST /api/admin/mail/poll-now` and waits until all fixture messages are listed, so no test depends on the 90 s first poll or on running after another. With `KYPOST_BROWSER_LIST_COPIES=N` (20 or more) the server first seeds N copies of each placeholder fixture (150 gives ~300 messages); dated a day before the five originals so those stay on page 1; then only its performance test runs, recording decrypt time, CPU and long tasks for two list pages (`list-perf.json`).
 
 To run just the real mail-reader regression and capture both lock states: `KYPOST_BROWSER_IMAP_REPO=~/git/kypost-demo-IMAP npm run test:browser -- message-protection.spec.mjs` (same port lock as above).
 

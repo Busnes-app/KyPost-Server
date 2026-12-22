@@ -231,7 +231,7 @@ func TestNativeSignOnRefusals(t *testing.T) {
 		}, want: http.StatusBadRequest, wantBody: "invalid request"},
 		"rateLimited": {claims: deviceClaims(nil), setup: func(s *Server, _ *ssotest.IdP) {
 			for range loginParamsBurst + 1 {
-				s.loginParamsLimiter.allow(lockoutKeyForIP(clientIP(signOnRequest("x"))))
+				s.loginParamsLimiter.allow(s.limiterAddr(signOnRequest("x")))
 			}
 		}, want: http.StatusTooManyRequests, wantBody: "too many sign-in attempts"},
 		"deactivatedUser": {claims: deviceClaims(nil), setup: func(s *Server, _ *ssotest.IdP) {

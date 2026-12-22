@@ -89,7 +89,7 @@ func TestPendingSuccessDoesNotBridgeExpiredWindow(t *testing.T) {
 	const ip = "198.51.100.92:4000"
 	ipReq := httptest.NewRequest(http.MethodPost, "/", nil)
 	ipReq.RemoteAddr = ip
-	key := lockoutKeyForIP(clientIP(ipReq))
+	key := srv.limiterAddr(ipReq)
 
 	if ok, _, _ := l.tryAttempt(key); !ok {
 		t.Fatal("failure at 0 refused")

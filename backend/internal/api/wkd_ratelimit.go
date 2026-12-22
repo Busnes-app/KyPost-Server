@@ -31,7 +31,7 @@ const (
 func (s *Server) withWKDRateLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.wkdLimiter != nil {
-			if ok, retryAfter := s.wkdLimiter.allow(lockoutKeyForIP(clientIP(r))); !ok {
+			if ok, retryAfter := s.wkdLimiter.allow(s.limiterAddr(r)); !ok {
 				seconds := int(math.Ceil(retryAfter.Seconds()))
 				if seconds < 1 {
 					seconds = 1
@@ -69,7 +69,7 @@ const (
 func (s *Server) withPushPollRateLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.pushPollLimiter != nil {
-			if ok, retryAfter := s.pushPollLimiter.allow(lockoutKeyForIP(clientIP(r))); !ok {
+			if ok, retryAfter := s.pushPollLimiter.allow(s.limiterAddr(r)); !ok {
 				seconds := int(math.Ceil(retryAfter.Seconds()))
 				if seconds < 1 {
 					seconds = 1

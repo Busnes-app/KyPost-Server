@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -571,5 +572,76 @@ func TestLeasedWriteAfterTakeoverWritesNothing(t *testing.T) {
 	}
 	if err := b.RecordProcessedDecisionUnder(&Lease{Key: old.Key, Holder: "host-b", Window: time.Minute}, d); err != nil {
 		t.Fatal("the holder's own record:", err)
+	}
+}
+
+// The schema purges every lockout, budget and meter window keyed the old way (a SHA-256 of a
+// raw client address, alone or after an account), and keeps current k2 keys and every other
+// window.
+func TestSchemaPurgesAddressWindows(t *testing.T) {
+	s, _ := twoReplicas(t)
+	ctx := context.Background()
+	old := []string{
+		"lockout:login-ip:" + strings.Repeat("a", 64),
+		"budget:office-login:" + strings.Repeat("b", 64),
+		"meter:login-params:" + strings.Repeat("c", 64),
+		"meter:pow-escalation:" + strings.Repeat("d", 64) + ":" + strings.Repeat("e", 64),
+	}
+	kept := []string{
+		"lockout:login-ip:k2:" + strings.Repeat("a", 64),
+		"meter:pow-escalation:k2:" + strings.Repeat("d", 64) + ":" + strings.Repeat("e", 64),
+		"push-org:" + strings.Repeat("f", 64), "push-install",
+	}
+	for _, key := range append(slices.Clone(old), kept...) {
+		if _, _, _, err := s.TakeAttempt(ctx, key, 5, time.Hour); err != nil {
+			t.Fatal(key, err)
+		}
+	}
+	if !strings.Contains(pgSchema, purgeAddressWindows) {
+		t.Fatal("the Postgres schema does not run the purge")
+	}
+	if _, err := s.db.ExecContext(ctx, purgeAddressWindows); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range old {
+		if hits, _, err := s.AttemptHits(ctx, key); err != nil || hits != 0 {
+			t.Errorf("%s survived the purge (%d, %v)", key, hits, err)
+		}
+	}
+	for _, key := range kept {
+		if hits, _, err := s.AttemptHits(ctx, key); err != nil || hits != 1 {
+			t.Errorf("%s was purged (%d, %v)", key, hits, err)
+		}
+	}
+}
+
+// The sweeper deletes expired windows on SQLite too: the receiving probe budget stores
+// unhashed sending-server prefixes there, which must not outlive their window.
+func TestCleanExpiredCoordinationOnSQLite(t *testing.T) {
+	dbbackend.SetURLForTest(t, "")
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.db.Exec(`INSERT INTO security_windows VALUES ('receiving-probe:192.0.2.7/32', 3, 1), ('receiving-probe:192.0.2.8/32', 3, 9999999999999)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CleanExpiredCoordination(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	rows, err := s.db.Query(`SELECT key FROM security_windows`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		_ = rows.Scan(&k)
+		keys = append(keys, k)
+	}
+	if len(keys) != 1 || keys[0] != "receiving-probe:192.0.2.8/32" {
+		t.Fatalf("after the sweep: %v, want only the live window", keys)
 	}
 }

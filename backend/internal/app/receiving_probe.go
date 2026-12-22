@@ -21,11 +21,27 @@ import (
 
 // The refused-recipient budget (RX open question 5): relay-domain refusals per source IP
 // (IPv4 /32, IPv6 /64), probeLimit in probeWindow, then exit 13 for probeBlock.
+//
+// The windows (`receiving-probe:` and `receiving-probe-block:` in security_windows) store
+// the sending server's /32 or /64 unhashed: it is mail-transit data, which the hosted
+// privacy rule keeps for at most a rolling 30 days (backend/AGENTS.md, Privacy). A window
+// never slides (TakeAttempt keeps its first expiry), so a row lives at most its window
+// plus one coordinationCleanupInterval; probeTTL caps every window so that stays inside
+// probeRetention, whatever the variables below are set to.
 var (
 	probeLimit  = 50
 	probeWindow = 10 * time.Minute
 	probeBlock  = 10 * time.Minute
 )
+
+// probeRetention is the mail-transit retention limit for a stored probe source.
+const probeRetention = 30 * 24 * time.Hour
+
+// probeTTL is d capped so the row, swept up to coordinationCleanupInterval after it
+// expires, is gone within probeRetention.
+func probeTTL(d time.Duration) time.Duration {
+	return min(d, probeRetention-coordinationCleanupInterval)
+}
 
 var (
 	errOrgUnavailable = &receivingCommandError{err: errors.New("the recipient's org is not receiving now"), code: 12}
@@ -104,9 +120,9 @@ func (r *receivingRuntime) probeBudget(ctx context.Context, recipient, source st
 	}
 	return func(ctx context.Context) error {
 		// The probeLimit-th refusal in a window starts the block.
-		_, _, ok, err := r.state.TakeAttempt(ctx, "receiving-probe:"+prefix, probeLimit-1, probeWindow)
+		_, _, ok, err := r.state.TakeAttempt(ctx, "receiving-probe:"+prefix, probeLimit-1, probeTTL(probeWindow))
 		if err == nil && !ok {
-			_, _, _, err = r.state.TakeAttempt(ctx, blocked, 1, probeBlock)
+			_, _, _, err = r.state.TakeAttempt(ctx, blocked, 1, probeTTL(probeBlock))
 		}
 		return err
 	}, nil

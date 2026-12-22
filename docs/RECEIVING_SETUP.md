@@ -620,6 +620,12 @@ addresses included. Primary domains are never budgeted. A large provider's share
 budget, which delays its relay-domain mail for everyone behind it until the block ends; senders
 retry, so nothing is lost.
 
+The budget's two windows (`receiving-probe:` and `receiving-probe-block:` in `security_windows`)
+store the sending server's /32 or /64 as it is. That is mail-transit data, which the hosted
+privacy rule allows only for a rolling 30 days. A window never slides, `probeTTL` caps every
+window below 30 days, and the elected sweeper deletes expired rows every 10 minutes on PostgreSQL
+and SQLite alike, so no stored source lasts 30 days (`TestHostedBindProbeRowsExpireWithin30Days`).
+
 ### Compose profile
 
 Two files, both checked by `scripts/check-replicas-compose.py`. Use a qualified

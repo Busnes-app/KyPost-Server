@@ -154,7 +154,7 @@ const (
 func (s *Server) withTLSPinRateLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.tlsPinLimiter != nil {
-			if ok, retryAfter := s.tlsPinLimiter.allow(lockoutKeyForIP(clientIP(r))); !ok {
+			if ok, retryAfter := s.tlsPinLimiter.allow(s.limiterAddr(r)); !ok {
 				w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(retryAfter.Seconds())))))
 				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many requests"})
 				return

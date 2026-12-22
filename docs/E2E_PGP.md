@@ -1191,7 +1191,22 @@ server ignores them. To, Cc, Bcc and Subject travel inside the ciphertext as
 protected headers, so reopening a draft from the Drafts folder decrypts it in
 the browser and restores recipients, subject, body and attachments. The
 reader now shows the protected Subject for every decrypted message instead
-of the outer placeholder. The compose autosave snapshot in `sessionStorage`
+of the outer placeholder. The inbox list does too, as of 2026-12-21: while the
+vault is unlocked the browser fetches each encrypted row on screen (the page,
+or the search results) from `/api/mail/pgp-payload`, four at a time, decrypts
+them one at a time (`decryptForList`: no signature check, no attachment
+decoded) and shows the protected Subject, a snippet of the body, and the name
+of a protected From whose address is the outer sender's, else the user's own
+contact name for a bare sender address. The snippet is cut from the HTML
+by a single-pass scanner, never parsed into elements (a body that declares
+no type is recognised as HTML by a tag-name pattern, not by parsing it), so
+listing a message loads none of its remote images or styles. These live only in page memory
+(`pages/read/listHeaders.ts`), cleared when the vault locks or the list moves
+to another mailbox or account (a decrypt still running then cannot refill them); nothing is
+written to storage or sent back. A row keeps the placeholder while it waits,
+when it cannot be decrypted, and when its ciphertext is over 2 MiB (main-thread
+cost) until the reader opens it. Sorting and server search still use the
+outer fields. The compose autosave snapshot in `sessionStorage`
 is sealed to the same key while the vault is unlocked; with the vault locked
 nothing is written, and after a reload the snapshot waits for an unlock
 before it is restored. Accounts with no PGP identity keep a plaintext

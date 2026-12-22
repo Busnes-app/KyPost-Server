@@ -76,7 +76,7 @@ func (s *Server) handleMailBlocks(w http.ResponseWriter, r *http.Request) {
 			if !s.confirmAccountCredentialNoRecord(w, r, ac.UserID, authSecret) || u.TOTPEnabled && !s.confirmSecondFactor(w, r, u, strings.TrimSpace(code)) {
 				return
 			}
-			s.passwordChangeLockout.recordSuccess(stepUpLockoutKey(ac.UserID, r))
+			s.passwordChangeLockout.recordSuccess(s.stepUpLockoutKey(ac.UserID, r))
 			s.mfaLockout.recordSuccess(ac.UserID)
 		}
 	}

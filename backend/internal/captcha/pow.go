@@ -256,6 +256,25 @@ func (v *PoWVerifier) Verify(ctx context.Context, token, remoteIP string) (bool,
 	return true, nil
 }
 
+// SolvedMaxNumber is the difficulty this server signed into a solution token, or 0 for a
+// token that does not decode or whose signature is not this server's. It checks nothing
+// else: call it after Verify has accepted the token, to ask how much work it proved.
+func (v *PoWVerifier) SolvedMaxNumber(token string) int {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(token))
+	if err != nil {
+		return 0
+	}
+	var sol solution
+	if json.Unmarshal(raw, &sol) != nil {
+		return 0
+	}
+	want := v.sign(sol.Salt, sol.Challenge, sol.MaxNumber, sol.Expires, sol.ClientIP)
+	if subtle.ConstantTimeCompare([]byte(sol.Signature), []byte(want)) != 1 {
+		return 0
+	}
+	return sol.MaxNumber
+}
+
 // consume records salt as spent, returning false if it already was. Doing the
 // check and the insert under one lock closes the same TOCTOU window
 // ConsumeTOTPStep (mfa.go) and consumedNativePairingNonces.consume

@@ -82,7 +82,7 @@ KyPost binary turns on a fake. DNS comes from dnsmasq through the system
 resolver, identity from a real KyIdentity, and mail from real SMTP. The only
 stand-ins are outside KyPost: the TLS front and the fixture's 465 listener.
 
-**Inputs.** Build the frontend first (`cd frontend && npm ci && npm run build`).
+**Inputs.** Build the frontend first (`cd frontend && npm ci && npm run build:pgp-wasm && npm run build`).
 Then set:
 
 - `KPH_KYIDENTITY_SRC`: a KyIdentity-server checkout. The harness builds

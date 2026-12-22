@@ -1,0 +1,48 @@
+Subject: [Encrypted] Email sent by Krotri Mail
+From: Riley <riley@example.test>
+To: lock-fixture@example.test
+Date: Wed, 2 Dec 2026 16:21:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=0b6a9e411b20f6b06675b02c6f6b3b69b46fbe6af5036b4ae133dd0eca27
+
+--0b6a9e411b20f6b06675b02c6f6b3b69b46fbe6af5036b4ae133dd0eca27
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--0b6a9e411b20f6b06675b02c6f6b3b69b46fbe6af5036b4ae133dd0eca27
+Content-Disposition: inline; filename="encrypted.asc"
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+wV4DsgOS2JeBt4MSAQdARuT7sXtjx5JDDBoau/Tq6MWqCaY4tlwukO5V7SVc
+a00wo8ELvAOfI0H5S9pnkCPL4c9lAfc9LM1MK6Lk5RtGZMiQNNcrr6g8vBBu
+0mYahbfp0sORAXlZgyuUWZZHA3Zf2Y2a/Ot3WbSGJFpQySzUsV+u8jK3dkk7
+Dd11qMLXgZzk6LYt8793X1l01e4eA0TFLSRbgW9VzF6eEOtJXOCa5wSpCazZ
+uoavnxjTMig/DirMqXxs0/aDoXtQlXNLHw4YA+f/RftVFdYAYZlpl804aO/d
+a3D7XIQOhfoKI/Txy+f9WMHsu131TR4b330b1e0/5sDwitfg/9Qh8pSMwr9z
+1QS3tUsomXq1I8hctzpGODhpB6J0rjIkEo5WOTiNSphgkn5QHpXgmlJkPzd0
+LHdezck4v/2O9A5dwrOCTISpIJMl6NMetf7xf+VB/vdlt9Z53FPjIHK/Tsw/
+MpvNxICQQajWCKR8HqauskKrADPry0OAxAxm9qZHNSN7TqEkfIhhjQdZqu+n
+jASEfR5iYO5JtFbdtJzSeNVUJ+3v53exTFRFseu7t0DYGvoxJnA8y8CU7Sg+
+L0aHc2jHARxSKlKSCISIFws02jkuJCYNO9/inGc20bBnUp93wo6fZ7ki8WCs
+37l5+TzQBdLBC2hxZC+7uWvHngZ1p7s30TzsxXF6eKhF17ZQmv6QcJqV4WzZ
+YRBsZVb3YkAj2AXcbTU9GhKXg1IA4iznuKUEEPn5i4RZ33J+wVad0YVr1AkT
+DQnBaXk8Uu3tMLIpaNfzcmAOSthnW5kxb3lpiPfyd6YxaCJILXnWVG7US3R3
+dqH5U2pL2Taq3IHLwSYyB+pVfszbLi+EEUdlfofV09mmIiJFnHZknSzrKHp0
+MI2lsosaRaYxrMk9LbnCWhWGa2SpryxXzOX9UEjbm3yt+8Kq/yVuZhoHD3OT
+pJFFidvk/PEU8Wt6LJd2Vt61Mttm+Rfps782IOCxnuY169W8WqASNlb3bVHK
+pzo2VInRALpQR+26+1zGSvDSGR9x5jBvMebBcdqxSiphjsumhBZS/AXZWte4
+J3gAbzyjNIMfEnl2vZSuokr4vjv1BYh9/nYGHVBA0h99ETQDiedLwOB+IUrs
+CO4kxjdnccvafJn4sBLhAG2H8eeHnuce5jvp4cbqzqkNIlUk65or9mMjbuDS
+Wy7hsf78Gz723MCJ4IerQV6s1VwMqnCF/qhZlaA/C5qWjRrJ5o0rkMCywPoQ
+EhVA0LnHRW+6zHJ2ZkjOQygmTHbTiQoyjME4mUJSjI5M62hp0sWcyzXFd2VD
+ACSMxHs6/uffDMhvEPt9LdP99NzyPRc/iIXBco0XfkzCdQfvczQpEVyRHphB
+dYSgQ2nYwEACkrXBfmJiXU3tFYsoTew+Vy3wpHfAfTo80Azj8TXKeLgyzIRY
+7vPW7KNWkWiyEsLCtQOZYyYuiukSgdnZnDSeFKTvo5oJLBVY31YqdFRxlnfC
+NNCPt7Tqj5sbbOpy+LkXqyl+hBOjKK63pHVb90uItJC2CKj7tByx2oFaWbcU
+gHhgMV/v01ujDIZhpgu1WEuktTnG2cA1E9jHckEgg6Toxg==
+=GEWN
+-----END PGP MESSAGE-----
+--0b6a9e411b20f6b06675b02c6f6b3b69b46fbe6af5036b4ae133dd0eca27--

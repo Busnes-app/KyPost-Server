@@ -2082,8 +2082,9 @@ differ. Defaults taken here, not by the owner, are marked *default*. Line refere
 
 **What moves, and the threshold.** The unit stays a whole `raw`, attachments inside it
 (`messages` rows, Drafts and Sent included). A body of **128 KiB or more** goes to the bucket;
-a smaller one stays in `messages.raw`. *Default:* 128 KiB, the earlier placeholder, kept as a
-constant until K open question 8's capacity run measures it. Below it, a list, search or sync
+a smaller one stays in `messages.raw`. *Default:* 128 KiB, the earlier placeholder, until K
+open question 8's capacity run measures it; `KYPOST_BODY_OBJECT_THRESHOLD` overrides it (8 KiB
+to 4 MiB, database redesign spec §3.4). Below it, a list, search or sync
 never makes an object read per message; above it are the attachments, which carry most of the
 bytes. `outbox.ciphertext`, `ingress.db` `deliveries.raw` and every `documents` row stay in
 PostgreSQL, as the table above says.

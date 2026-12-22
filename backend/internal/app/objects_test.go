@@ -3,7 +3,9 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/s3"
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -85,6 +88,58 @@ func TestObjectBodiesOutliveAnOverlappingRelease(t *testing.T) {
 	_ = own.Close()
 	if _, scope, err := placeBodies(client, vol.DefaultAppPrefix, placing.db, bodyStaffOrg, cells, stateDir)(bodyOwner(receivingOrgA)); err != nil || scope.Org != receivingOrgA {
 		t.Fatalf("placement after the first release: %+v %v", scope, err)
+	}
+}
+
+// A threshold below the 64 KiB billing floor installs with one warning naming the floor and
+// the request cap, every field surviving the production vocabulary filter; at the floor it
+// is silent; 0 refuses the install.
+func TestObjectThresholdStartupWarning(t *testing.T) {
+	client, err := s3.New(s3.Config{Endpoint: "https://s3.invalid", Bucket: "kypost-test", AccessKey: "k", SecretKey: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := []string{"cell-a"}
+	stateDir := t.TempDir()
+	bodyOrgs(t, cells, stateDir)
+	var logs bytes.Buffer
+	logger, err := logging.NewWithOutput(&logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logger.Handler()))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	for raw, warn := range map[string]bool{"32768": true, "65536": false, "": false} {
+		logs.Reset()
+		t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", raw)
+		_, release, err := useObjectBodies(client, bodyStaffOrg, cells, stateDir)
+		if err != nil {
+			t.Fatalf("%q: %v", raw, err)
+		}
+		release()
+		if !warn {
+			if strings.Contains(logs.String(), "object_threshold") {
+				t.Errorf("%q warned: %s", raw, logs.String())
+			}
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+			t.Fatalf("%q: %v: %s", raw, err, logs.String())
+		}
+		for k, v := range map[string]string{"limit": "32768", "minimum": "65536", "hard_cap": "750", "action": "object_threshold", "result": "below-billing-floor"} {
+			if record[k] != v {
+				t.Errorf("%s = %v, want %s: %s", k, record[k], v, logs.String())
+			}
+		}
+		if record["remedy"] == nil || record["dropped_fields"] != nil {
+			t.Errorf("fields dropped: %s", logs.String())
+		}
+	}
+	t.Setenv("KYPOST_BODY_OBJECT_THRESHOLD", "0")
+	if _, _, err := useObjectBodies(client, bodyStaffOrg, cells, stateDir); err == nil {
+		t.Fatal("threshold 0 installed")
 	}
 }
 

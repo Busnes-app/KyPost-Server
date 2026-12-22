@@ -146,6 +146,38 @@ func TestObjectBodies(t *testing.T) {
 	}
 }
 
+// A lowered threshold (KYPOST_BODY_OBJECT_THRESHOLD) moves a body between it and the default
+// to the bucket and keeps a smaller one in raw; 0 restores the default.
+func TestObjectThresholdSetting(t *testing.T) {
+	ctx := context.Background()
+	f := objectBodiesOnHetzner(t)
+	SetObjectThreshold(16 << 10)
+	t.Cleanup(func() { SetObjectThreshold(0) })
+	sized := func(marker string, n int) []byte {
+		return fmt.Appendf(nil, "From: sender@outside.test\r\nTo: alice@example.test\r\nSubject: %s\r\n\r\n%s", marker, strings.Repeat("x", n))
+	}
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	// Append, as a keyless owner's Import goes to the bucket whatever its size.
+	mid, err := s.Append(ctx, "INBOX", bytes.NewReader(sized("mid", 24<<10)), false)
+	must(t, err)
+	small, err := s.Append(ctx, "INBOX", bytes.NewReader(sized("small", 8<<10)), false)
+	must(t, err)
+	for id, want := range map[int64]bool{mid: true, small: false} {
+		var n int
+		must(t, s.db.QueryRow("SELECT count(*) FROM bodies WHERE message_id=?", id).Scan(&n))
+		if (n == 1) != want {
+			t.Fatalf("message %d in the bucket: %v, want %v", id, n == 1, want)
+		}
+	}
+	if keys := f.keys(t, testOwner); len(keys) != 1 {
+		t.Fatalf("bucket holds %d objects", len(keys))
+	}
+	SetObjectThreshold(0)
+	if objectThreshold != ObjectThreshold {
+		t.Fatalf("reset left %d", objectThreshold)
+	}
+}
+
 // A crash between the object write and the commit acknowledges nothing and leaves one
 // orphan, which the sweep keeps for the retention and then deletes; the redelivery is stored.
 func TestObjectBodyCrashBeforeCommit(t *testing.T) {
