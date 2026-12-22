@@ -1210,7 +1210,10 @@ outer fields. The compose autosave snapshot in `sessionStorage`
 is sealed to the same key while the vault is unlocked; with the vault locked
 nothing is written, and after a reload the snapshot waits for an unlock
 before it is restored. Accounts with no PGP identity keep a plaintext
-snapshot, since there is no key to seal to. Until the PGP bootstrap has
+snapshot, since there is no key to seal to. When such an account gets its own
+key, that snapshot is sealed at the first unlock and is not restored before
+it; until then its text stays readable in that tab's storage, for at most the
+snapshot's 24 hours. Until the PGP bootstrap has
 answered, the browser neither saves a draft nor writes a snapshot: an
 unloaded or failed bootstrap must not read as "not client custody". The
 server backstops this: a plaintext draft from a client-custody account is

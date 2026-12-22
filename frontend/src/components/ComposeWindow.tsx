@@ -44,14 +44,14 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
         className="compose-backdrop"
         aria-labelledby="compose-window-title"
         onCancel={(event) => {
-          if (composeSending) {
+          if (composeSending || composeSavingDraft) {
             event.preventDefault();
             return;
           }
           closeComposeWindow();
         }}
         onClick={(event) => {
-          if (event.target === composeDialogRef.current && !composeSending) {
+          if (event.target === composeDialogRef.current && !composeSending && !composeSavingDraft) {
             closeComposeWindow();
           }
         }}
@@ -242,6 +242,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                   <input
                     type="checkbox"
                     checked={composeEncrypt}
+                    disabled={composeSending || composeSavingDraft}
                     onChange={(e) => {
                       setComposeEncryptOverridden(true);
                       setComposeEncrypt(e.target.checked);

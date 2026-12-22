@@ -16,6 +16,7 @@ vi.mock("../api/client", () => ({
   HttpError: class HttpError extends Error {
     constructor(message: string, public status: number, public body: unknown) { super(message); }
   },
+  getJSON: async () => ({ contacts: [] }),
   postJSON: (url: string, body: unknown, headers?: Record<string, string>) => { postHeaders(headers ?? {}); return postJSON(url, body); },
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),
   selectedMailboxId: () => "",
@@ -25,11 +26,13 @@ vi.mock("../api/client", () => ({
 const sendClientEncryptedMail = vi.fn(async (_req: Record<string, unknown>) => ({ scheduled: true }));
 const getPGPBootstrap = vi.fn(async (): Promise<{ protection: string }> => ({ protection: "" }));
 const resolveRecipientKeys = vi.fn(async (addresses: string[], _sign?: boolean) => ({ results: addresses.map((address) => ({ address, usable: true, publicKey: "key", tier: "verified" })) }));
+const getPGPDiscoverySettings = vi.fn(async (): Promise<{ autoEncryptWhenKeyKnown: boolean } | null> => null);
+const checkPGPRecipients = vi.fn(async (_addresses: string[]): Promise<{ results: Record<string, unknown>[] }> => ({ results: [] }));
 vi.mock("../api/pgp", () => ({
-  checkPGPRecipients: async () => ({ results: [] }),
+  checkPGPRecipients: (addresses: string[]) => checkPGPRecipients(addresses),
   createSealedPickup: vi.fn(),
   getPGPBootstrap: () => getPGPBootstrap(),
-  getPGPDiscoverySettings: async () => null,
+  getPGPDiscoverySettings: () => getPGPDiscoverySettings(),
   resolveRecipientKeys: (addresses: string[], sign?: boolean) => resolveRecipientKeys(addresses, sign),
   sendClientEncryptedMail: (req: Record<string, unknown>) => sendClientEncryptedMail(req)
 }));
@@ -42,6 +45,7 @@ vi.mock("../api/scheduled", () => ({
   cancelScheduled: (mailbox: string, id: string) => cancelScheduled(mailbox, id)
 }));
 
+const pgpListeners = new Set<() => void>();
 const session: { clientProtected: boolean; custody?: string; locked?: boolean } = { clientProtected: false };
 vi.mock("../lib/pgpSession", () => ({
   accountAddress: () => "alice@example.com",
@@ -50,7 +54,12 @@ vi.mock("../lib/pgpSession", () => ({
   needsUnlock: () => session.locked ?? false,
   pgpCustody: () => session.custody ?? (session.clientProtected ? "client" : "other"),
   pgpSessionState: () => ({ bootstrap: { keyring: { materialGeneration: 1 } } }),
-  subscribePGPSession: () => () => {}
+  subscribePGPSession: (listener: (s: object) => void) => {
+    const call = () => listener({ unlocked: false });
+    pgpListeners.add(call);
+    call();
+    return () => pgpListeners.delete(call);
+  }
 }));
 vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true }));
 
@@ -511,6 +520,95 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     expect(result.current.composeEncrypt).toBe(true);
     await act(() => result.current.saveComposeDraft());
     expect(postJSON).not.toHaveBeenCalled();
+  });
+
+  it("stores the Encrypt choice at once, so a reload within the second keeps it", async () => {
+    vi.useFakeTimers();
+    const result = openWith(false);
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(await stored()).toMatchObject({ subject: "private plans", encrypt: false });
+    // More text is still waiting for its second when Encrypt is ticked.
+    act(() => result.current.setComposeSubject("private plans, part two"));
+    act(() => result.current.setComposeEncrypt(true));
+    expect(await stored()).toMatchObject({ subject: "private plans, part two", encrypt: true });
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(await stored()).toMatchObject({ encrypt: true });
+    cleanup();
+    const { result: reloaded } = renderHook(() => useCompose({ userId: "u1", mailboxes: [] }));
+    act(() => reloaded.current.openComposeWindow());
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(reloaded.current.composeEncrypt).toBe(true);
+  });
+
+  it("stores a choice made before the PGP state had loaded, once it has", async () => {
+    session.custody = "unknown";
+    openWith(true);
+    expect(await stored()).toBeNull();
+    session.custody = "other";
+    act(() => pgpListeners.forEach((tell) => tell()));
+    expect(await stored()).toMatchObject({ subject: "private plans", encrypt: true });
+  });
+
+  it("keeps the text when the window closes right after the refusal, or right after typing", async () => {
+    const result = openWith(true);
+    act(() => result.current.setComposeSubject("last words"));
+    await act(() => result.current.saveComposeDraft());
+    expect(await stored()).toMatchObject({ subject: "last words", encrypt: true });
+    act(() => result.current.setComposeSubject("very last words"));
+    act(() => result.current.closeComposeWindow());
+    expect(await stored()).toMatchObject({ subject: "very last words", encrypt: true });
+  });
+
+  it("does not bring a saved draft back as an unsent one", async () => {
+    vi.useFakeTimers();
+    const result = openWith(false);
+    await act(() => result.current.saveComposeDraft());
+    expect(drafts()).toHaveLength(1);
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    act(() => result.current.closeComposeWindow());
+    expect(await stored()).toBeNull();
+  });
+
+  it("holds Encrypt and the window still while a draft is being saved", async () => {
+    vi.useFakeTimers();
+    getPGPDiscoverySettings.mockResolvedValueOnce({ autoEncryptWhenKeyKnown: true });
+    checkPGPRecipients.mockResolvedValue({ results: [{ address: "bob@example.com", hasKey: true, tier: "verified" }] });
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const result = openWith(false);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const answer = deferred<Record<string, unknown>>();
+    postJSON.mockReturnValueOnce(answer.promise);
+    let saving!: Promise<void>;
+    act(() => { saving = result.current.saveComposeDraft(); });
+    const { unmount } = render(createElement(ComposeWindow, { compose: result.current, mailboxes: [] }));
+    const encrypt = screen.getByRole("checkbox", { name: "Encrypt", hidden: true });
+    act(() => encrypt.click());
+    const dialog = document.querySelector("dialog.compose-backdrop")!;
+    const escape = new Event("cancel", { cancelable: true });
+    act(() => { dialog.dispatchEvent(escape); });
+    act(() => { dialog.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    // Nor does the account's automatic Encrypt tick it meanwhile.
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(escape.defaultPrevented).toBe(true);
+    expect(result.current.composeOpen).toBe(true);
+    expect(result.current.composeEncrypt).toBe(false);
+    expect(drafts()[0][1]).toMatchObject({ encrypt: false });
+    unmount();
+    await act(async () => { answer.resolve({ ok: true }); await saving; });
+    expect(result.current.composeSuccess).toBe("Draft saved.");
+    checkPGPRecipients.mockReset().mockResolvedValue({ results: [] });
+  });
+
+  it("seals a stored copy once the new key is unlocked, with no compose window open", async () => {
+    openWith(true);
+    const key = "kypost-compose-draft:u1";
+    expect(window.sessionStorage.getItem(key)).toContain("private plans");
+    cleanup();
+    renderHook(() => useCompose({ userId: "u1", mailboxes: [] }));
+    session.clientProtected = true;
+    await act(async () => pgpListeners.forEach((tell) => tell()));
+    expect(window.sessionStorage.getItem(key)).not.toContain("private plans");
+    expect(window.sessionStorage.getItem(key)).toContain("sealed-test");
   });
 
   it("saves the readable draft only after Turn off Encrypt, saying so", async () => {

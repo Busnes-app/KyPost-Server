@@ -49,7 +49,8 @@ import {
   loadDraftSnapshot,
   purgeExpiredDraftSnapshots,
   restoreNotice,
-  saveDraftSnapshot
+  saveDraftSnapshot,
+  sealStoredSnapshot
 } from "../app/draftAutosave";
 import { useComposeDrive } from "./useComposeDrive";
 import { APP_NAME } from "../brand";
@@ -322,47 +323,77 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       .catch(() => setSendAsOptions([]));
   }
 
-  // Debounced autosave of the open compose window. 1s after typing stops is
-  // short enough that almost nothing is lost and long enough that a keystroke
-  // is not a localStorage write.
-  //
+  // Autosave of the open compose window: 1s after typing stops, which is short
+  // enough that almost nothing is lost and long enough that a keystroke is not
+  // a storage write. The Encrypt choice is written at once: a reload that lost
+  // it could end in a readable draft. autosavePending says a write is still
+  // waiting; autosaveNow makes it early, before a draft save or a close.
+  const autosavePending = useRef(false);
+  const autosaveRun = useRef(0);
+  const autosavedEncrypt = useRef(false);
+  // The last write was skipped because the PGP state had not loaded.
+  const autosaveUnknown = useRef(false);
+
   // The Quill editor's live HTML is read here rather than relying on
   // composeHtmlBody: the editor writes through onChange, so on a hard crash
   // the last keystrokes may not have reached React state yet — which is
   // precisely the moment this exists for.
+  function autosaveNow() {
+    autosavePending.current = false;
+    if (!composeOpen || !userId || composeSnapshotKept.current) return;
+    const run = ++autosaveRun.current;
+    autosaveUnknown.current = pgpCustody() === "unknown";
+    const fields = {
+      to: serializeRecipientField(composeTo),
+      cc: serializeRecipientField(composeCc),
+      bcc: serializeRecipientField(composeBcc),
+      subject: composeSubject,
+      attachments: composeAttachments
+    };
+    const body = quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody;
+    // A window holding only its inserted signature is still blank: saving it
+    // would offer a signature back as an "unsent draft" next time.
+    const signature = signatureRef.current?.block;
+    const blank = !hasContent({ ...fields, body: signature ? body.replace(signature, "") : body });
+    void saveDraftSnapshot(userId, {
+      ...fields,
+      body: blank ? "" : body,
+      mailbox: composeMailbox,
+      from: composeFrom,
+      encrypt: composeEncrypt
+    }).then((status) => {
+      if (run === autosaveRun.current && status !== "skipped") setComposeAutosaveFailed(status === "failed");
+    });
+  }
+
+  const autosaveEvent = useEffectEvent(autosaveNow);
   useEffect(() => {
+    const encryptChanged = autosavedEncrypt.current !== composeEncrypt;
+    autosavedEncrypt.current = composeEncrypt;
     if (!composeOpen || !userId || composeSnapshotKept.current) {
       return;
     }
-    let active = true;
+    if (encryptChanged) autosaveEvent();
+    else autosavePending.current = true;
     const timer = setTimeout(() => {
-      const fields = {
-        to: serializeRecipientField(composeTo),
-        cc: serializeRecipientField(composeCc),
-        bcc: serializeRecipientField(composeBcc),
-        subject: composeSubject,
-        attachments: composeAttachments
-      };
-      const body = quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody;
-      // A window holding only its inserted signature is still blank: saving it
-      // would offer a signature back as an "unsent draft" next time.
-      const signature = signatureRef.current?.block;
-      const blank = !hasContent({ ...fields, body: signature ? body.replace(signature, "") : body });
-      void saveDraftSnapshot(userId, {
-        ...fields,
-        body: blank ? "" : body,
-        mailbox: composeMailbox,
-        from: composeFrom,
-        encrypt: composeEncrypt
-      }).then((status) => {
-        if (active && status !== "skipped") setComposeAutosaveFailed(status === "failed");
-      });
+      if (autosavePending.current) autosaveEvent();
     }, 1000);
     return () => {
-      active = false;
+      autosavePending.current = false;
+      autosaveRun.current += 1;
       clearTimeout(timer);
     };
   }, [composeOpen, userId, composeTo, composeCc, composeBcc, composeSubject, composeHtmlBody, composeAttachments, composeMailbox, composeFrom, composeEncrypt]);
+
+  // The key state changed. A copy stored before the account had its own key is
+  // sealed once that key is open, compose window or not; what was typed before
+  // the state had loaded at all is written now that it has.
+  const pgpChanged = useEffectEvent(() => {
+    if (!userId) return;
+    void sealStoredSnapshot(userId);
+    if (autosaveUnknown.current && pgpCustody() === "other" && !composeIsBlank()) autosaveNow();
+  });
+  useEffect(() => subscribePGPSession(() => pgpChanged()), [userId]);
 
   function stopSignature() {
     signatureLoad.current += 1;
@@ -577,6 +608,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   }
 
   function closeComposeWindow() {
+    // Closing keeps the text for next time, so the last second of it too. A
+    // sign-out has already dropped the PGP state, and then nothing is written.
+    if (autosavePending.current) autosaveNow();
     setComposeOpen(false);
     resetComposeForm();
   }
@@ -609,6 +643,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     if (!pgpDiscoverySettings?.autoEncryptWhenKeyKnown) return;
     if (composeEncrypt) return;
     if (composeEncryptOverridden) return;
+    // A save or send under way uses the choice it started with.
+    if (composeSending || composeSavingDraft) return;
     const addresses = [composeTo, composeCc, composeBcc]
       .flatMap((f) => [...f.tokens.map((t) => t.email), f.draft])
       .map((a) => a.trim())
@@ -633,7 +669,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       cancelled = true;
       clearTimeout(timeoutId);
     };
-  }, [pgpDiscoverySettings, composeEncrypt, composeEncryptOverridden, composeTo, composeCc, composeBcc]);
+  }, [pgpDiscoverySettings, composeEncrypt, composeEncryptOverridden, composeSending, composeSavingDraft, composeTo, composeCc, composeBcc]);
 
   useEffect(() => {
     if (!composeEncrypt) {
@@ -1165,6 +1201,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       setComposeError("TO is required.");
       return;
     }
+    // Kept in this browser before anything can refuse the save.
+    if (autosavePending.current) autosaveNow();
     setComposeSavingDraft(true);
     setComposeError("");
     setComposeEncryptBlocked("");

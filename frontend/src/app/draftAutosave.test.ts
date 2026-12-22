@@ -6,6 +6,7 @@ import {
   purgeExpiredDraftSnapshots,
   restoreNotice,
   saveDraftSnapshot,
+  sealStoredSnapshot,
   type DraftInput,
   type DraftSnapshot
 } from "./draftAutosave";
@@ -247,6 +248,19 @@ describe("sealed snapshots on a client-custody account", () => {
     expect(window.sessionStorage.getItem(`kypost-compose-draft:${USER}`)).toBeNull();
   });
 
+  it("does not let an older seal finish over a newer save", async () => {
+    let release = () => {};
+    vault.sealGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const older = saveDraftSnapshot(USER, draft({ subject: "x", encrypt: false }));
+    vault.sealGate = null;
+    await saveDraftSnapshot(USER, draft({ subject: "x", encrypt: true }));
+    release();
+    expect(await older).toBe("skipped");
+    expect((await load(USER))?.encrypt).toBe(true);
+  });
+
   it("neither writes nor clears while the PGP state is unknown", async () => {
     await saveDraftSnapshot(USER, draft({ subject: "known" }));
     vault.unknown = true;
@@ -293,6 +307,55 @@ describe("sealed snapshots on a client-custody account", () => {
     );
     vault.locked = true;
     expect(await loadDraftSnapshot(USER)).toBeNull();
+  });
+});
+
+describe("a snapshot stored before the account had its own key", () => {
+  const key = `kypost-compose-draft:${USER}`;
+  const raw = () => window.sessionStorage.getItem(key) ?? "";
+
+  beforeEach(async () => {
+    await saveDraftSnapshot(USER, draft({ subject: "secret", encrypt: true }));
+    vault.clientProtected = true;
+    vault.locked = true;
+  });
+
+  it("waits for the unlock, then is sealed with its age and choice kept", async () => {
+    const savedAt = JSON.parse(raw()).savedAt;
+    expect(await loadDraftSnapshot(USER)).toBe("locked");
+    await sealStoredSnapshot(USER);
+    expect(raw()).toContain("secret"); // no key to seal to yet, and it may be the only copy
+
+    vault.locked = false;
+    await sealStoredSnapshot(USER);
+    expect(raw()).not.toContain("secret");
+    expect(JSON.parse(raw())).toMatchObject({ savedAt, sealed: expect.stringContaining("sealed:") });
+    expect(await load(USER)).toMatchObject({ subject: "secret", encrypt: true });
+  });
+
+  it("never seals over a newer save or a clear", async () => {
+    vault.locked = false;
+    for (const change of [() => saveDraftSnapshot(USER, draft({ subject: "newer" })), async () => clearDraftSnapshot(USER)]) {
+      window.sessionStorage.setItem(key, JSON.stringify({ version: 2, savedAt: new Date().toISOString(), fields: draft({ subject: "secret" }) }));
+      let release = () => {};
+      vault.sealGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const sealing = sealStoredSnapshot(USER);
+      vault.sealGate = null;
+      await change();
+      const after = raw();
+      release();
+      await sealing;
+      expect(raw()).toBe(after);
+    }
+  });
+
+  it("keeps the copy when sealing fails", async () => {
+    vault.locked = false;
+    vault.sealGate = Promise.reject(new Error("no engine"));
+    await sealStoredSnapshot(USER);
+    expect(raw()).toContain("secret");
   });
 });
 
