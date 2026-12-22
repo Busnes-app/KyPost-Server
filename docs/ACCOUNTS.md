@@ -16,6 +16,12 @@ Commands and unlinked file paths below are relative to the repository root.
 - Logout invalidates the server-side session and clears the cookie.
 - A deactivation or a role change takes effect on the user's next request, not
   at the next login.
+- A role change ends the account's browser sessions and AI agent tokens before it is
+  written. If they cannot be ended, the role stays as it was and the change reports an
+  error; try again. Paired devices keep working: nothing they can reach depends on the
+  role. Administrators who change their own role stay signed in on the page they used.
+- Don't change roles while an update is rolling out. A server still on the earlier
+  version changes a role without marking older sign-ins as ended.
 
 ## Users and Roles
 

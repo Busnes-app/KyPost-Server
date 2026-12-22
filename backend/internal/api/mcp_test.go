@@ -83,7 +83,8 @@ func seedAgentToken(t *testing.T, s *Server, userID, scope string, created time.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.globalStore.CreateAgentToken(context.Background(), state.AgentToken{ID: id, UserID: userID, Label: "agent", Hash: hash, Scope: scope, CreatedAt: created.Unix()}, maxAgentTokensPerUser); err != nil {
+	u, _ := s.users.Get(userID)
+	if err := s.globalStore.CreateAgentToken(context.Background(), state.AgentToken{ID: id, UserID: userID, Label: "agent", Hash: hash, Scope: scope, CreatedAt: created.Unix(), CredentialGeneration: u.CredentialGeneration}, maxAgentTokensPerUser); err != nil {
 		t.Fatal(err)
 	}
 	return id, token

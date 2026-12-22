@@ -371,6 +371,37 @@ func runRestoreStatus(stdout io.Writer) error {
 	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Geteuid() {
 		return fmt.Errorf("run as the owner of %s: docker compose exec --user kypost kypost-server kypost-server restore status", stateDir)
 	}
+	mode, _, err := config.Tenancy()
+	if err != nil {
+		return err
+	}
+	// In table mode the hold, the lifecycle and the accounts are rows.
+	releaseDocuments, err := startDocuments(context.Background(), configDir, stateDir, config.SecretDir(), mode)
+	if err != nil {
+		return err
+	}
+	defer releaseDocuments()
+	accounts, err := restoreStatusAccounts(configDir)
+	if err != nil {
+		return fmt.Errorf("account authority is unreadable: %w", err)
+	}
+	key := api.ReadPairingSecret(config.SecretFile("PAIRING_SECRET_FILE", "pairing.key"))
+	st := sso.NewLifecycleStore(configDir).NativeRestoreReleaseStatus(stateDir, config.SecretDir(), sso.NewStore(configDir).Load(), []byte(key), accounts, time.Now().UTC())
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(st)
+}
+
+// restoreStatusAccounts reads every account. A file is read as it is: users.OpenExisting
+// would leave a lock file beside it, and status takes no locks.
+func restoreStatusAccounts(configDir string) ([]users.User, error) {
+	if users.TableMode(configDir) {
+		store, err := users.OpenExisting(context.Background(), configDir)
+		if err != nil {
+			return nil, err
+		}
+		return store.List()
+	}
 	var doc struct {
 		Users []users.User `json:"users"`
 	}
@@ -378,12 +409,5 @@ func runRestoreStatus(stdout io.Writer) error {
 	if err == nil {
 		err = json.Unmarshal(raw, &doc)
 	}
-	if err != nil {
-		return fmt.Errorf("account authority is unreadable: %w", err)
-	}
-	key := api.ReadPairingSecret(config.SecretFile("PAIRING_SECRET_FILE", "pairing.key"))
-	st := sso.NewLifecycleStore(configDir).NativeRestoreReleaseStatus(stateDir, config.SecretDir(), sso.NewStore(configDir).Load(), []byte(key), doc.Users, time.Now().UTC())
-	enc := json.NewEncoder(stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(st)
+	return doc.Users, err
 }

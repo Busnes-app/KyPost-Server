@@ -690,6 +690,11 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 }
 
 func (s *Store) fileOutboundSent(ctx context.Context, master []byte, id string) (int64, error) {
+	ready, err := s.prepareSent(ctx, master, id)
+	if err != nil {
+		return 0, err
+	}
+	defer ready.release(ctx, s)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -709,30 +714,21 @@ func (s *Store) fileOutboundSent(ctx context.Context, master []byte, id string) 
 	if err != nil {
 		return 0, err
 	}
-	// The copy is sealed here, on every filing attempt, so no stored row ever
-	// holds it readable; the digest stays the job's so a retry still matches.
-	var held, used, created int64
-	if err = tx.QueryRowContext(ctx, "SELECT o.sent_bytes,u.payload_bytes,o.created_at FROM outbox o, usage u WHERE o.id=? AND u.id=1", id).Scan(&held, &used, &created); err != nil {
+	var used int64
+	if err = tx.QueryRowContext(ctx, "SELECT payload_bytes FROM usage WHERE id=1").Scan(&used); err != nil {
 		return 0, err
 	}
-	_, copyRaw, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
-	if err != nil {
-		return 0, ownCopyFailed(created, err)
+	if err = ready.matches(job, used, s.limits.PayloadBytes); err != nil {
+		return 0, err
 	}
-	defer releaseKey()
-	headers, _, err := rawMetadata(copyRaw)
+	headers, _, err := rawMetadata(ready.raw)
 	if err != nil {
 		return 0, ErrOutbound
 	}
-	stored, pending, err := s.stash(ctx, copyRaw, false)
-	if err != nil {
+	if err = tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES('Sent',?,?,?,?,?,?,?,?,1,0) RETURNING id`, ready.stored, hashIncoming(job.Sent), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339)).Scan(&sent); err != nil {
 		return 0, err
 	}
-	defer s.release(ctx, pending)
-	if err = tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES('Sent',?,?,?,?,?,?,?,?,1,0) RETURNING id`, stored, hashIncoming(job.Sent), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339)).Scan(&sent); err != nil {
-		return 0, err
-	}
-	if err = pending.name(ctx, tx, sent); err != nil {
+	if err = ready.pending.name(ctx, tx, sent); err != nil {
 		return 0, err
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE outbox SET sent_id=?,sent_bytes=0,sent_reserved=0 WHERE id=?", sent, id); err != nil {
@@ -742,10 +738,10 @@ func (s *Store) fileOutboundSent(ctx context.Context, master []byte, id string) 
 		return 0, err
 	}
 	s.compactOutbound(ctx, tx, master, id)
-	if err = commitBody(tx, pending); err != nil {
+	if err = commitBody(tx, ready.pending); err != nil {
 		return 0, err
 	}
-	if int64(len(copyRaw)) > held {
+	if ready.extra() > 0 {
 		// Bytes the queueing did not count: a storage report taken since copyRoom
 		// asked the pool for them saw them in no table yet.
 		s.notifyPoolCommit(ctx)
@@ -816,6 +812,80 @@ func (s *Store) endOwnCopy(ctx context.Context, master []byte, id string, noRoom
 	}
 	s.compactOutbound(ctx, tx, master, id)
 	return tx.Commit()
+}
+
+// readySent is a Sent copy as its row will keep it, made by prepareSent.
+type readySent struct {
+	plain       [sha256.Size]byte // of the job's copy it was made from
+	raw, stored []byte
+	sealed      bool
+	pending     *pendingBody
+	held        int64 // what the job held for it
+	releaseKey  func()
+}
+
+// prepareSent seals job id's Sent copy and uploads it if it belongs in object storage,
+// before the transaction that files it, so neither the seal nor a slow bucket holds the
+// mailbox's lock or a database connection. Sealed first: no readable byte of an encrypted
+// account's copy reaches the bucket, and no stored row ever holds one. It is sealed anew on
+// every attempt. The key hold and the upload stay until release, after the commit. nil
+// means there is nothing to seal: the copy is filed already, or a notice is owed for it.
+func (s *Store) prepareSent(ctx context.Context, master []byte, id string) (*readySent, error) {
+	job, statuses, sent, err := s.ReadOutbound(ctx, master, id)
+	if err != nil || sent > 0 || job.NoticeOwed() {
+		return nil, err
+	}
+	if _, _, err := sentCopy(job, statuses); err != nil {
+		return nil, err
+	}
+	held, used, created, err := s.sentHeld(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	sealed, raw, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
+	if err != nil {
+		return nil, ownCopyFailed(created, err)
+	}
+	stored, pending, err := s.stash(ctx, raw, false)
+	if err != nil {
+		releaseKey()
+		return nil, err
+	}
+	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey}, nil
+}
+
+// sentHeld is what job id holds for its Sent copy, what the mailbox uses, and when the
+// job was queued (Unix seconds).
+func (s *Store) sentHeld(ctx context.Context, id string) (held, used, created int64, err error) {
+	if s.shared != nil {
+		return s.sentHeldShared(ctx, id)
+	}
+	err = s.db.QueryRowContext(ctx, "SELECT o.sent_bytes,u.payload_bytes,o.created_at FROM outbox o, usage u WHERE o.id=? AND u.id=1", id).Scan(&held, &used, &created)
+	return held, used, created, err
+}
+
+// extra is how far the copy grew past what its job held.
+func (r *readySent) extra() int64 { return int64(len(r.raw)) - r.held }
+
+// matches checks, in the filing transaction, that job still holds the copy r was made
+// from and that what it grew by still fits a mailbox using used bytes of limit; else a
+// later attempt prepares it again.
+func (r *readySent) matches(job OutboundJob, used, limit int64) error {
+	if r == nil || r.plain != sha256.Sum256(job.Sent) {
+		return ErrOutbound
+	}
+	if r.extra() > 0 && used+r.extra() > limit {
+		return ErrCapacity
+	}
+	return nil
+}
+
+// release drops an upload no row names and ends the key hold.
+func (r *readySent) release(ctx context.Context, s *Store) {
+	if r != nil {
+		s.release(ctx, r.pending)
+		r.releaseKey()
+	}
 }
 
 // sentCopy checks that job's Sent copy may be filed (some delivery was

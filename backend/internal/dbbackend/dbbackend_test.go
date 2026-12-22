@@ -355,6 +355,14 @@ func TestSkipStaleSweepSkipsOrphanCleanup(t *testing.T) {
 		t.Fatalf("orphan1 before sweep: exists=%v err=%v", ok, err)
 	}
 
+	// Another test's table-mode store: in use, though its directory was never made.
+	live := filepath.Join(t.TempDir(), "users", "a", "state.db")
+	db, err := Open(live, Options{Kind: "test", DDL: `CREATE TABLE IF NOT EXISTS t (a TEXT)`, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
 	// Child helper process opt-out: fresh startup skips dropping stale schemas.
 	t.Setenv(EnvTestSkipStaleSweep, "1")
 	mu.Lock()
@@ -379,6 +387,9 @@ func TestSkipStaleSweepSkipsOrphanCleanup(t *testing.T) {
 	}
 	if ok, err := Exists(orphan1); err != nil || ok {
 		t.Fatalf("orphan1 survived normal sweep: exists=%v err=%v", ok, err)
+	}
+	if ok, err := Exists(live); err != nil || !ok {
+		t.Fatalf("the sweep dropped a live store without a directory: exists=%v err=%v", ok, err)
 	}
 
 	// Re-entering root after ready=false (e.g. SetURLForTest restore) does not re-sweep the same URL.

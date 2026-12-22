@@ -194,12 +194,13 @@ func (s *Store) compactOutboundShared(ctx context.Context, tx pgx.Tx, master []b
 
 func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id string) (int64, error) {
 	var sent int64
-	var pending *pendingBody
-	grew, told := false, false
-	defer func() { s.release(ctx, pending) }()
-	releaseKey := func() {}
-	defer func() { releaseKey() }() // after the commit, which comes after the callback
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	told := false
+	ready, err := s.prepareSent(ctx, master, id)
+	if err != nil {
+		return 0, err
+	}
+	defer ready.release(ctx, s) // the key hold too: after the commit, which comes after the callback
+	err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, filed, err := s.loadOutboundShared(ctx, tx, master, id)
 		if err != nil {
 			return err
@@ -215,32 +216,19 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		if err != nil {
 			return err
 		}
-		// Sealed on every filing attempt (FileOutboundSent); the digest stays the job's.
-		var held, created int64
-		if err := tx.QueryRow(ctx, `SELECT sent_bytes, created_at FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id).Scan(&held, &created); err != nil {
-			return err
-		}
 		used, err := s.usageShared(ctx, tx)
 		if err != nil {
 			return err
 		}
-		releaseKey() // s.tx runs this callback once today; a second run would drop the first hold
-		sealed, copyRaw, release, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used.Bytes))
-		releaseKey = release
-		if err != nil {
-			return ownCopyFailed(created, err)
+		if err := ready.matches(job, used.Bytes, s.limits.PayloadBytes); err != nil {
+			return err
 		}
-		grew = int64(len(copyRaw)) > held
-		headers, _, err := rawMetadata(copyRaw)
+		headers, _, err := rawMetadata(ready.raw)
 		if err != nil {
 			return ErrOutbound
 		}
-		var stored []byte
-		if stored, pending, err = s.stash(ctx, copyRaw, false); err != nil {
-			return err
-		}
-		if sent, err = s.insertMessageShared(ctx, tx, newMessage{folder: "Sent", raw: copyRaw, stored: stored, pending: pending,
-			isPGP: sealed || pgpBody(copyRaw), digest: hashIncoming(job.Sent), headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), seen: true}); err != nil {
+		if sent, err = s.insertMessageShared(ctx, tx, newMessage{folder: "Sent", raw: ready.raw, stored: ready.stored, pending: ready.pending,
+			isPGP: ready.sealed || pgpBody(ready.raw), digest: hashIncoming(job.Sent), headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), seen: true}); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox SET sent_id = $4, sent_bytes = 0, sent_reserved = 0
@@ -253,18 +241,31 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		if err := s.compactOutboundShared(ctx, tx, master, id); err != nil {
 			return err
 		}
-		return committing(pending)
+		return committing(ready.pending)
 	})
 	if err != nil {
 		return 0, err
 	}
-	if grew || told {
+	if told || sent > 0 && ready != nil && ready.extra() > 0 {
 		s.notifyPoolCommit(ctx) // as in FileOutboundSent and fileCopyNotice
 	}
 	if told {
 		return 0, ErrOwnCopyNotKept
 	}
 	return sent, nil
+}
+
+func (s *Store) sentHeldShared(ctx context.Context, id string) (held, used, created int64, err error) {
+	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT sent_bytes, created_at FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+			s.org(), s.mbx(), id).Scan(&held, &created); err != nil {
+			return err
+		}
+		u, err := s.usageShared(ctx, tx)
+		used = u.Bytes
+		return err
+	})
+	return held, used, created, err
 }
 
 // fileCopyNoticeShared is fileCopyNotice on the shared layout, inside the caller's

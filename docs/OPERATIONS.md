@@ -85,6 +85,23 @@ second cap, and days until a 75 GB and a 160 GB disk fills from empty. Sizes
 are the sealed bodies as stored; row overhead, indexes and WAL are not counted.
 The measurement informs the launch default; it does not set it.
 
+Changing the threshold moves nothing: it places bodies stored from then on, and
+every existing body stays where it is and stays readable. It also does not
+shrink a database that already holds larger bodies.
+
+A lower threshold trades database disk, WAL and backup size for object reads.
+Listing a folder reads no bodies. Opening a message over the threshold is one
+read. These read many, at most four at once: an inbox load that finds new mail,
+a search (it stops with an error after five seconds), and, on today's table
+layout, every load of the conversation view. Measure the bucket's read time from
+the servers before lowering it.
+
+A read that gets no answer within about a second (longer for a large body) is
+asked once more, with a longer limit. If that fails too, an inbox load lists the
+message without its body and asks again next time, opening the message answers
+502, the poller stops before it and retries on its next pass, and a search or
+the conversation view that needs it fails.
+
 ## Updating KyPost
 
 KyPost checks GitHub releases hourly. When a newer KyPost release is found, it

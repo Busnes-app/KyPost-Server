@@ -54,7 +54,19 @@ type Status struct {
 	// nothing this server exists to do happens without the poller.
 	DaemonHeartbeatUTC string `json:"daemonHeartbeatUtc,omitempty"`
 	DaemonStale        bool   `json:"daemonStale,omitempty"`
+
+	// The poll cycle, reaching the API through the DaemonReport: when the
+	// daemon's last tick ended, and the active users it does not vouch for:
+	// a mailbox the tick did not visit (no settings) or that failed in it. A list
+	// cut at MaxPollMissed says so (PollMissedMore). Not served here (user IDs):
+	// /api/status reads it for its own user only.
+	PollCycleUTC   string   `json:"-"`
+	PollMissed     []string `json:"-"`
+	PollMissedMore bool     `json:"-"`
 }
+
+// MaxPollMissed caps the users a report lists as not vouched for.
+const MaxPollMissed = 200
 
 type Service struct {
 	mu             sync.Mutex
@@ -115,7 +127,17 @@ func (s *Service) SetStatus(st Status) {
 	if s.unhealthySince != nil {
 		st.UnhealthyFor = int64(time.Since(*s.unhealthySince).Seconds())
 	}
+	// The poll cycle is SetPollCycle's alone.
+	st.PollCycleUTC, st.PollMissed, st.PollMissedMore = s.status.PollCycleUTC, s.status.PollMissed, s.status.PollMissedMore
 	s.status = st
+}
+
+// SetPollCycle records the end of a poll tick and the users it does not vouch for.
+func (s *Service) SetPollCycle(at time.Time, missed []string, more bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status.PollCycleUTC = at.UTC().Format(time.RFC3339)
+	s.status.PollMissed, s.status.PollMissedMore = slices.Clone(missed), more
 }
 
 func (s *Service) MarkHealthy() {
@@ -134,6 +156,7 @@ func (s *Service) GetStatus() Status {
 	// ever hold the same array. Fixed here rather than only at the one caller
 	// that appends, because every future caller inherits it.
 	st.FailureReason = slices.Clone(st.FailureReason)
+	st.PollMissed = slices.Clone(st.PollMissed)
 	if s.unhealthySince != nil {
 		st.UnhealthyFor = int64(time.Since(*s.unhealthySince).Seconds())
 	}

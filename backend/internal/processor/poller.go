@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -137,6 +138,11 @@ type Poller struct {
 	// quiet holds native mailboxes the tick may pass over (quiet.go).
 	quietMu sync.Mutex
 	quiet   map[string]quietMailbox
+
+	// pollWork is what the running tick is doing now (beginPoll), so a tick
+	// that hangs is reported (pollStuck).
+	pollWorkMu sync.Mutex
+	pollWork   map[string]*pollWork
 
 	userMu            sync.Mutex
 	ssoStore          *sso.Store
@@ -567,7 +573,14 @@ func (p *Poller) reportDaemonHealth() {
 	if p.globalStore == nil || p.health == nil {
 		return
 	}
-	encoded, err := health.NewDaemonReport(p.health.GetStatus(), time.Now()).Encode()
+	st := p.health.GetStatus()
+	// The last finished tick's verdict says nothing about one that hangs. Reported
+	// only: this process's own health, which restarts it, stays the ticks' to set.
+	if p.pollStuck(time.Now()) {
+		st.Healthy = false
+		st.FailureReason = append(st.FailureReason, "poll tick is stuck")
+	}
+	encoded, err := health.NewDaemonReport(st, time.Now()).Encode()
 	if err != nil {
 		p.log.Error("failed to encode daemon health report", "error", err.Error())
 		return
@@ -843,6 +856,8 @@ func (p *Poller) tick() {
 		return
 	}
 
+	endReading := p.beginPoll("", "")
+	defer endReading()
 	all, err := p.users.List()
 	if err != nil {
 		p.log.Error("failed to list users for poll tick", "error", err.Error())
@@ -858,6 +873,16 @@ func (p *Poller) tick() {
 	quiet := 0
 	extras := p.activeExtraMailboxes()
 	pgStamps := p.loadQuietStamps(p.lifetimeCtx())
+	// The users this tick does not vouch for: a mailbox it did not poll, or one
+	// that failed. Guarded by resMu.
+	missed := map[string]bool{}
+	failed := func(userID string) {
+		resMu.Lock()
+		defer resMu.Unlock()
+		usersFailed++
+		missed[userID] = true
+	}
+	endReading()
 
 	for _, u := range all {
 		if !u.Active {
@@ -867,13 +892,17 @@ func (p *Poller) tick() {
 		if u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
 			fi, err := os.Stat(p.userIMAPConfigPath(u.ID))
 			if err != nil {
-				// No external mailbox configured yet.
+				// No external mailbox configured, or no longer.
+				resMu.Lock()
+				missed[u.ID] = true
+				resMu.Unlock()
 				continue
 			}
 			modTime = fi.ModTime()
 		}
 		for _, mailboxID := range append([]string{""}, extras[u.ID]...) {
-			if p.skipQuiet(quietKey(u.ID, mailboxID), pgStamps) {
+			key := quietKey(u.ID, mailboxID)
+			if p.skipQuiet(key, pgStamps) {
 				quiet++
 				continue
 			}
@@ -883,18 +912,15 @@ func (p *Poller) tick() {
 			go func(u users.User, mailboxID string, modTime time.Time) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				defer p.beginPoll(key, u.ID)()
 				defer func() {
 					if r := recover(); r != nil {
 						p.log.Error("user poll tick panic", "user_id", u.ID, "panic", fmt.Sprint(r))
-						resMu.Lock()
-						usersFailed++
-						resMu.Unlock()
+						failed(u.ID)
 					}
 				}()
 				if err := p.tickMailbox(u, mailboxID, modTime); err != nil {
-					resMu.Lock()
-					usersFailed++
-					resMu.Unlock()
+					failed(u.ID)
 				}
 			}(u, mailboxID, modTime)
 		}
@@ -914,6 +940,13 @@ func (p *Poller) tick() {
 	}
 	p.log.Info("poll tick completed", tickFields...)
 
+	// The poll cycle: the tick's end and the users it does not vouch for.
+	// ponytail: with more than health.MaxPollMissed accounts without a mailbox the list is
+	// always cut and every status page shows its stored record; list only accounts that
+	// ever had one if an install gets there.
+	cut, more := cutMissed(missed)
+	p.health.SetPollCycle(time.Now(), cut, more)
+
 	// Fault isolation: one broken mailbox must not restart the container.
 	// Only flip global health when every polled mailbox failed.
 	if usersPolled > 0 && usersFailed == usersPolled {
@@ -921,6 +954,61 @@ func (p *Poller) tick() {
 		return
 	}
 	p.health.MarkHealthy()
+}
+
+// cutMissed returns missed sorted, at most health.MaxPollMissed of it, and
+// whether others were left out.
+func cutMissed(missed map[string]bool) ([]string, bool) {
+	ids := slices.Sorted(maps.Keys(missed))
+	return ids[:min(len(ids), health.MaxPollMissed)], len(ids) > health.MaxPollMissed
+}
+
+// pollWork is one piece of the running tick: reading what there is to poll
+// (key ""), or one mailbox (its quietKey).
+type pollWork struct {
+	user   string
+	since  time.Time
+	logged bool
+}
+
+// pollStuckAfter is how long one piece of a tick may run before the poll cycle
+// counts as stuck. tickTimeout ends a mailbox's own work at 8 minutes; the rest
+// covers finishing its last message.
+const pollStuckAfter = 15 * time.Minute
+
+// beginPoll records that key's piece of the tick has begun; the returned func ends it.
+func (p *Poller) beginPoll(key, user string) (end func()) {
+	p.pollWorkMu.Lock()
+	defer p.pollWorkMu.Unlock()
+	if p.pollWork == nil {
+		p.pollWork = map[string]*pollWork{}
+	}
+	p.pollWork[key] = &pollWork{user: user, since: time.Now()}
+	return func() {
+		p.pollWorkMu.Lock()
+		defer p.pollWorkMu.Unlock()
+		delete(p.pollWork, key)
+	}
+}
+
+// pollStuck reports whether a piece of the running tick has taken longer than
+// pollStuckAfter, and logs each such piece once. The tick cannot end while one
+// does, so nothing is polled again until it returns.
+func (p *Poller) pollStuck(now time.Time) bool {
+	p.pollWorkMu.Lock()
+	defer p.pollWorkMu.Unlock()
+	stuck := false
+	for _, w := range p.pollWork {
+		if now.Sub(w.since) <= pollStuckAfter {
+			continue
+		}
+		stuck = true
+		if !w.logged {
+			w.logged = true
+			p.log.Error("poll tick is stuck; no mailbox is polled again until it returns", "user_id", w.user)
+		}
+	}
+	return stuck
 }
 
 // mailCacheEntriesFromMessages converts freshly fetched UNSEEN messages into
@@ -1501,6 +1589,9 @@ func (p *Poller) commitCheckpoint(uc userCtx, checkpoint, next string, deferredI
 		p.log.Info("holding poll checkpoint below deferred messages so they are retried",
 			"user_id", uc.id, "deferred", strconv.Itoa(len(deferredIDs)),
 			"checkpoint", clamped, "fetched_through", next)
+	}
+	if clamped == checkpoint {
+		return held // an idle pass: PostgreSQL would write a new version of the same row
 	}
 	if err := uc.store.SetCheckpoint(clamped); err != nil {
 		p.log.Error("failed to persist checkpoint", "user_id", uc.id, "error", err.Error())

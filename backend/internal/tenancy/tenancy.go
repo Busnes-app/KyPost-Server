@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS orgs (
  revision INTEGER NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
  quotas_json TEXT NOT NULL, polled_at INTEGER NOT NULL, home_region TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS foreign_orgs (id TEXT PRIMARY KEY, home_region TEXT NOT NULL, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS org_poll (id INTEGER PRIMARY KEY CHECK(id = 1), polled_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS user_orgs (user_id TEXT PRIMARY KEY, org_id TEXT NOT NULL CHECK(org_id <> ''));
 CREATE INDEX IF NOT EXISTS user_orgs_org ON user_orgs(org_id);
 CREATE TABLE IF NOT EXISTS subject_orgs (
@@ -107,6 +108,7 @@ CREATE TABLE IF NOT EXISTS orgs (
  revision BIGINT NOT NULL, enabled BIGINT NOT NULL CHECK(enabled IN (0,1)),
  quotas_json TEXT NOT NULL, polled_at BIGINT NOT NULL, home_region TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS foreign_orgs (id TEXT PRIMARY KEY, home_region TEXT NOT NULL, revision BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS org_poll (id BIGINT PRIMARY KEY CHECK(id = 1), polled_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS user_orgs (user_id TEXT PRIMARY KEY, org_id TEXT NOT NULL CHECK(org_id <> ''));
 CREATE INDEX IF NOT EXISTS user_orgs_org ON user_orgs(org_id);
 CREATE TABLE IF NOT EXISTS subject_orgs (

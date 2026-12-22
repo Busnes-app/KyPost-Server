@@ -484,6 +484,47 @@ func TestAccountStandingRefusalsFirst(t *testing.T) {
 	}
 }
 
+// A web session from an earlier generation is over at once, whatever the org cache
+// knows; one from after it is kept while the cache is out of date or unreadable.
+func TestEarlierGenerationRefusedBeforeStaleCache(t *testing.T) {
+	for _, cache := range []string{"stale", "unreadable"} {
+		t.Run(cache, func(t *testing.T) {
+			srv, _, db := nativeMultiSSOServer(t)
+			alice := provisionMember(t, srv, db, "alice", orgA)
+			old, _ := mintSessionForTest(srv, alice.ID)
+			old = renameSession(t, srv, old, "earlier")
+			// A hosted member's role never changes; a deactivation raises it the same way.
+			if _, err := srv.users.Deactivate(alice.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := srv.users.Reactivate(alice.ID); err != nil {
+				t.Fatal(err)
+			}
+			fresh, _ := mintSessionForTest(srv, alice.ID)
+			if cache == "stale" {
+				agePoll(t, db, orgA, tenancy.StaleAfter+time.Minute)
+			} else if _, err := db.Exec(`ALTER TABLE orgs RENAME TO orgs_away`); err != nil {
+				t.Fatal(err)
+			}
+			check := func(token string) error {
+				req := httptest.NewRequest(http.MethodGet, "/api/contacts", nil)
+				req.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
+				_, ok, err := srv.currentUser(req)
+				if ok {
+					t.Error("a session worked without a known org status")
+				}
+				return err
+			}
+			if err := check(old); err != nil || sessionStored(srv, old) {
+				t.Errorf("earlier generation: %v, still stored %v; want refused and dropped", err, sessionStored(srv, old))
+			}
+			if err := check(fresh); err == nil || !sessionStored(srv, fresh) {
+				t.Errorf("current generation: %v, still stored %v; want come back later and kept", err, sessionStored(srv, fresh))
+			}
+		})
+	}
+}
+
 // A paired device and an agent token get every known refusal at once, a stale or
 // unreadable org cache or not; the cache alone is "try again later".
 func TestDeviceAndAgentRefusalsBeforeStaleCache(t *testing.T) {
@@ -540,6 +581,8 @@ func TestDeviceAndAgentRefusalsBeforeStaleCache(t *testing.T) {
 		{"deactivated", account("active", false), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
 		{"no org", account("orgId", ""), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
 		{"link revoked", account("ssoLinkRevokedAt", 1), retryAfterDeviceRevoked, 0, 0},
+		// A role change ends agent tokens; paired devices carry no generation and stay.
+		{"earlier generation", account("credentialGeneration", 1), live, live, http.StatusUnauthorized},
 		{"password change owed", account("mustChangePassword", true), 0, 0, 0},
 		{"administrator", account("role", users.RoleAdmin), live, live, http.StatusForbidden},
 		{"sign-in expired", func(t *testing.T) {
@@ -1091,6 +1134,56 @@ func TestOrgCacheOutageIsRetryable(t *testing.T) {
 	}
 	if w := rawMCP(t, fx.srv, listToolsRPC, bearerHeader(agentToken)); w.Code != http.StatusServiceUnavailable {
 		t.Errorf("mcp: %d, want 503", w.Code)
+	}
+}
+
+// A poll that cannot apply one org stamps nobody it did not write: neither that org
+// nor an unchanged one reads fresher, and the next poll applies the change.
+func TestOrgPollerStampsNothingWhenAnOrgCannotBeApplied(t *testing.T) {
+	if dbbackend.Postgres() {
+		t.Skip("the failure is a SQLite trigger")
+	}
+	fx, _ := newOrgFixture(t)
+	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
+	idp := newOrgsIdP(t)
+	pointAtOrgs(t, srv, idp, "suite-secret")
+	if _, err := db.Exec(`DELETE FROM orgs`); err != nil {
+		t.Fatal(err)
+	}
+	const unchanged = "00000000-0000-4000-8000-000000000001"
+	now := time.Now()
+	idp.set(0, listed(unchanged, "active", 1), listed(orgA, "active", 5), listed(orgB, "active", 6))
+	if err := srv.pollOrgs(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := orgRow(t, db, orgA), orgRow(t, db, orgB), orgRow(t, db, unchanged)
+
+	if _, err := db.Exec(`CREATE TRIGGER refuse_b BEFORE UPDATE ON orgs WHEN NEW.id = '` + orgB + `' AND NEW.revision = 8 BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(10 * time.Minute)
+	idp.set(0, listed(orgA, "active", 7), listed(orgB, "suspended", 8))
+	if err := srv.pollOrgs(ctx, later); err == nil {
+		t.Fatal("poll succeeded")
+	}
+	if got := orgRow(t, db, orgB); got != b {
+		t.Fatalf("the org that could not be applied changed: %+v -> %+v", b, got)
+	}
+	if got := orgRow(t, db, unchanged); got != c {
+		t.Fatalf("an unchanged org reads fresher after a failed poll: %+v -> %+v", c, got)
+	}
+	if got := orgRow(t, db, orgA); got.Revision != 7 || !got.PolledAt.After(a.PolledAt) {
+		t.Fatalf("the applied org: %+v", got)
+	}
+
+	if _, err := db.Exec(`DROP TRIGGER refuse_b`); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.pollOrgs(ctx, later.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := orgRow(t, db, orgB); got.Status != "suspended" {
+		t.Fatalf("the next poll did not apply the change: %+v", got)
 	}
 }
 
