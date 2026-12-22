@@ -1754,6 +1754,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 				resp["externalSendBudget"] = budget
 			}
 		}
+		if s.objects != nil {
+			if lost, err := s.globalStore.LostBodies(); err != nil {
+				s.logger.Error("status: lost message count read failed", "error", err.Error())
+			} else {
+				resp["lostMessageBodies"] = lost
+			}
+		}
 	}
 
 	writeJSON(w, http.StatusOK, resp)

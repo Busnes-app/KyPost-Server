@@ -64,6 +64,15 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "message not found", http.StatusNotFound)
 		return
 	}
+	if content.Lost {
+		writeJSON(w, http.StatusGone, map[string]any{"code": "body_lost", "error": imapadapter.ErrBodyLost.Error()})
+		return
+	}
+	if content.Unavailable {
+		s.logger.Error("message body unavailable", "uid", strconv.Itoa(uid))
+		http.Error(w, "failed to fetch message", http.StatusBadGateway)
+		return
+	}
 	if content.ParseError {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "message MIME cannot be parsed; original mail retained"})
 		return

@@ -569,7 +569,7 @@ func (s *Store) bodyRowShared(ctx context.Context, folder string, id, limit int6
 // rawManyShared reads the live messages among ids in folder in one query,
 // then their objects with at most four reads in flight. Search never asks
 // it for OpenPGP mail in a body search (spec §3.1 #5).
-func (s *Store) rawManyShared(ctx context.Context, folder string, ids []int64, limit int64) (map[int64][]byte, error) {
+func (s *Store) rawManyShared(ctx context.Context, folder string, ids []int64, limit int64) (map[int64]bodyResult, error) {
 	var bodies []storedBody
 	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, sharedBodySelect+`
@@ -592,7 +592,7 @@ func (s *Store) rawManyShared(ctx context.Context, folder string, ids []int64, l
 	if err != nil {
 		return nil, err
 	}
-	return s.resolveMany(ctx, bodies, limit)
+	return s.resolveMany(ctx, bodies, limit), nil
 }
 
 // readShared runs fn in a read-only scoped transaction.
@@ -1141,4 +1141,23 @@ func (s *Store) labelsShared(ctx context.Context) ([]string, error) {
 
 func (s *Store) ensureLabelTxShared(ctx context.Context, label string) error {
 	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error { return s.ensureLabelShared(ctx, tx, label) })
+}
+
+// bodySizesShared is bodySizes on the shared layout.
+func (s *Store) bodySizesShared(ctx context.Context, folder string, ids []int64) (map[int64]int64, error) {
+	sizes := make(map[int64]int64, len(ids))
+	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id, size_bytes FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = ANY ($4) AND body_state > 0`, s.org(), s.mbx(), folder, ids)
+		if err != nil {
+			return err
+		}
+		var id, size int64
+		_, err = pgx.ForEachRow(rows, []any{&id, &size}, func() error {
+			sizes[id] = size
+			return nil
+		})
+		return err
+	})
+	return sizes, err
 }

@@ -17,6 +17,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/jhillyerd/enmime/v2"
 )
 
@@ -185,9 +186,21 @@ func (c *Client) raw(ctx context.Context, folder string, uid int) ([]byte, error
 	return c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
 }
 
+func int64s(ids []int) []int64 {
+	out := make([]int64, len(ids))
+	for i, id := range ids {
+		out[i] = int64(id)
+	}
+	return out
+}
+
 // parsed reads through raw; its callers admit first.
 func (c *Client) parsed(ctx context.Context, folder string, uid int) (imapadapter.ParsedContent, int64, error) {
-	raw, err := c.raw(ctx, folder, uid)
+	return parseStored(c.raw(ctx, folder, uid))
+}
+
+// parseStored parses a stored message as read (or its read error) and prices the work.
+func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
 	if err != nil {
 		return imapadapter.ParsedContent{}, 0, err
 	}
@@ -213,17 +226,27 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 	if len(uids) > batchCount {
 		return nil, errors.New("mailbox body batch exceeds message limit")
 	}
+	folder, err := normalizeFolder(folder)
+	if err != nil {
+		return nil, err
+	}
+	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
 	out := map[int]imapadapter.MessageContent{}
 	var used int64
-	for _, uid := range uids {
+	for i, uid := range uids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if _, seen := out[uid]; seen {
 			continue
 		}
-		p, size, err := c.parsed(ctx, folder, uid)
+		p, size, err := parseStored(read(i, batchBytes-used))
 		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		// One body the bucket does not give must not cost the caller the others.
+		if errors.Is(err, errUnavailable) && ctx.Err() == nil {
+			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: c.store.bodyLost(ctx, int64(uid), err)}
 			continue
 		}
 		if err != nil && !errors.Is(err, imapadapter.ErrMalformedMIME) && !errors.Is(err, mailmsg.ErrMessageTooLarge) {
@@ -274,6 +297,9 @@ func (c *Client) ListUnreadMessages(ctx context.Context, folder string, limit in
 		if !ok || b.TooLarge {
 			continue
 		}
+		if b.Unavailable { // this list has no way to say so
+			return nil, errUnavailable
+		}
 		out = append(out, imapadapter.UnreadMessage{MessageID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SenderBindingAddress: o.SenderBindingAddress, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Status: o.Status, Body: b.Body, BodyMode: b.BodyMode, HasAttachments: b.HasAttachments, PGPEncryptedPayload: b.PGPEncryptedPayload, PGPEncrypted: b.PGPEncrypted, PGPSignaturePayload: b.PGPSignaturePayload})
 	}
 	return out, nil
@@ -320,17 +346,27 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 	if err != nil {
 		return nil, checkpoint, err
 	}
+	ids := make([]int64, len(messages))
+	for i, m := range messages {
+		ids[i] = m.ID
+	}
+	read := c.store.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes)
 	out := []imapadapter.Message{}
 	var used int64
 	next := after
-	for _, m := range messages {
+	for i, m := range messages {
 		o := nativeOverview(m)
-		p, size, err := c.parsed(ctx, "INBOX", int(m.ID))
+		p, size, err := parseStored(read(i, batchBytes-used))
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
+		lost := err != nil && c.store.bodyLost(ctx, m.ID, err)
+		// Hand over the mail before an unreadable body; the checkpoint stays before it.
+		if errors.Is(err, errUnavailable) && !lost && len(out) > 0 {
+			break
+		}
 		tooLarge := errors.Is(err, mailmsg.ErrMessageTooLarge)
-		malformed := errors.Is(err, imapadapter.ErrMalformedMIME)
+		malformed := lost || errors.Is(err, imapadapter.ErrMalformedMIME)
 		if err != nil && !tooLarge && !malformed {
 			return nil, checkpoint, err
 		}
@@ -342,7 +378,7 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 		if err != nil {
 			return nil, checkpoint, err
 		}
-		out = append(out, imapadapter.Message{DeliveredTo: delivered, ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed})
+		out = append(out, imapadapter.Message{DeliveredTo: delivered, ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost})
 		next = m.ID
 	}
 	return out, strconv.FormatInt(next, 10), nil
@@ -389,14 +425,19 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 			return nil, err
 		}
 	}
+	folder, err := normalizeFolder(folder)
+	if err != nil {
+		return nil, err
+	}
+	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
 	out := map[int][]string{}
 	var used int64
-	for _, uid := range uids {
+	for i, uid := range uids {
 		if _, exists := out[uid]; exists {
 			continue
 		}
-		raw, err := c.raw(ctx, folder, uid)
-		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) {
+		raw, err := read(i, batchBytes-used)
+		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) || err != nil && c.store.bodyLost(ctx, int64(uid), err) {
 			continue
 		}
 		if err != nil {
@@ -430,6 +471,11 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 	}
 	return out, nil
 }
+
+// SearchMessages returns the newest matches. When it cannot look at every message (one that
+// cannot be read now, its time or its byte budget), it returns what it found with an error
+// that is imapadapter.ErrIncomplete. A message whose body is lost is matched by its sender and
+// subject only, and does not make a search incomplete.
 func (c *Client) SearchMessages(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, error) {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
@@ -466,14 +512,24 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 	out := []imapadapter.Overview{}
 	var used int64
 	cursor := int64(before)
+	var incomplete error // the reason, once a body was left out
+	unanswered := 0
+	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// stop ends the scan at err: with what was found if it is this search's own time or budget.
+	stop := func(err error) ([]imapadapter.Overview, error) {
+		if caller.Err() == nil && (ctx.Err() != nil || errors.Is(err, errSearchBudget)) {
+			return out, fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
+		}
+		return nil, err
+	}
 	defer cancel()
 	// ponytail: bounded full scan, no plaintext search index. Add an index only
 	// after representative storage tests; encrypted bodies are never decrypted.
 	for {
 		messages, err := c.store.List(ctx, folder, cursor, 200)
 		if err != nil {
-			return nil, err
+			return stop(err)
 		}
 		if len(messages) == 0 {
 			break
@@ -489,7 +545,7 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 		for i, m := range messages {
 			o := nativeOverview(m)
 			found[i] = (field == "sender" || field == "all") && strings.Contains(strings.ToLower(o.Sender), query) || (field == "subject" || field == "all") && strings.Contains(strings.ToLower(o.Subject), query)
-			if found[i] || field != "body" && field != "all" || m.PGP && field == "body" || short >= 0 {
+			if found[i] || field != "body" && field != "all" || m.PGP && field == "body" || short >= 0 || unanswered == maxUnanswered {
 				continue
 			}
 			if budget += m.Size; budget > batchBytes {
@@ -502,38 +558,52 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 		body := c.store.searchBodies(ctx, folder, need, sizes)
 		for i, m := range messages {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return stop(err)
 			}
 			cursor = m.ID
 			o := nativeOverview(m)
 			if m.ID == short {
-				return nil, errors.New("mailbox search byte budget exceeded; narrow the search")
+				return stop(errSearchBudget)
+			}
+			if unanswered == maxUnanswered && !found[i] {
+				continue
 			}
 			raw, fetched, err := body(m.ID)
+			if errors.Is(err, errUnavailable) && ctx.Err() == nil {
+				if vol.NoAnswer(err) {
+					unanswered++
+				}
+				if !c.store.bodyLost(ctx, m.ID, err) {
+					incomplete = fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
+				}
+				continue
+			}
 			if err != nil {
-				return nil, err
+				return stop(err)
 			}
 			if !found[i] && fetched {
 				used += int64(len(raw))
 				if used > batchBytes {
-					return nil, errors.New("mailbox search byte budget exceeded; narrow the search")
+					return stop(errSearchBudget)
 				}
 				ok, err := bodyMatches(raw, field, query, &used)
 				if err != nil {
-					return nil, err
+					return stop(err)
 				}
 				found[i] = ok
 			}
 			if found[i] {
 				out = append(out, o)
 				if len(out) == limit {
-					return out, nil
+					return out, incomplete
 				}
 			}
 		}
 	}
-	return out, nil
+	return out, incomplete
 }
+
+var errSearchBudget = errors.New("mailbox search byte budget exceeded; narrow the search")
 
 // bodyMatches reports whether raw's headers ("all") or decoded text contain
 // query, charging the decoded text to used.
@@ -560,12 +630,12 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 	}
 	*used += int64(len(p.Text) + len(p.HTML))
 	if *used > batchBytes {
-		return false, errors.New("mailbox search byte budget exceeded; narrow the search")
+		return false, errSearchBudget
 	}
 	return !p.Content.PGPEncrypted && strings.Contains(strings.ToLower(p.Text+"\n"+p.HTML), query), nil
 }
 
-// searchBatchBytes bounds one shared_v2 search fetch (a larger message
+// searchBatchBytes bounds one batched search fetch (a larger message
 // comes alone).
 const searchBatchBytes = 8 << 20
 
@@ -573,21 +643,23 @@ const searchBatchBytes = 8 << 20
 var searchFetched func(ids []int64)
 
 // searchBodies returns a reader of ids' bodies, asked for in ids' order;
-// any other ID reads as absent. The legacy layout reads one message per
-// call, as it always has; shared_v2 reads the next messages up to
-// searchBatchBytes in one query. A page never holds more than that.
+// any other ID reads as absent. With object storage or shared_v2 it reads the
+// next messages up to searchBatchBytes together (rawMany), so a search does not
+// wait for one object after another; otherwise one message per call. A page
+// never holds more than that. A body that cannot be read is an error only when its message
+// is reached: a page may be full before.
 func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64) func(id int64) ([]byte, bool, error) {
-	var batch map[int64][]byte
+	var batch map[int64]bodyResult
 	return func(id int64) ([]byte, bool, error) {
-		if raw, ok := batch[id]; ok {
+		if r, ok := batch[id]; ok {
 			delete(batch, id)
-			return raw, true, nil
+			return r.raw, true, r.err
 		}
 		if len(ids) == 0 || ids[0] != id {
 			return nil, false, nil
 		}
 		n, total := 1, sizes[id]
-		for s.shared != nil && n < len(ids) && total+sizes[ids[n]] <= searchBatchBytes {
+		for (s.shared != nil || s.objects != nil) && n < len(ids) && total+sizes[ids[n]] <= searchBatchBytes {
 			total += sizes[ids[n]]
 			n++
 		}
@@ -599,31 +671,30 @@ func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, si
 			return nil, false, err
 		}
 		ids = ids[n:]
-		raw, ok := batch[id]
+		r, ok := batch[id]
 		delete(batch, id)
-		return raw, ok, nil
+		return r.raw, ok, r.err
 	}
 }
 
 // rawMany reads the live messages among ids in folder, each within limit,
-// omitting missing ones; the shared_v2 layout reads them in one query.
-func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64) (map[int64][]byte, error) {
+// omitting missing ones, each other failure under its own ID; the shared_v2 layout reads them in one query, and
+// today's layout up to four at once when bodies may be objects.
+func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64) (map[int64]bodyResult, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	if s.shared != nil {
 		return s.rawManyShared(ctx, folder, ids, limit)
 	}
-	out := make(map[int64][]byte, len(ids))
-	for _, id := range ids {
-		raw, err := s.rawWithin(ctx, folder, id, limit)
+	out := make(map[int64]bodyResult, len(ids))
+	read := s.readAhead(ctx, folder, ids, limit)
+	for i, id := range ids {
+		raw, err := read(i, searchBatchBytes)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		out[id] = raw
+		out[id] = bodyResult{raw, err}
 	}
 	return out, nil
 }

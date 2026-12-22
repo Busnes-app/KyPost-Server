@@ -742,3 +742,66 @@ DELETE FROM kypost_mail.message_bodies WHERE mailbox_id = 'mbxA' AND message_id 
 		t.Fatalf("pass after the retry: %+v, %v", res, err)
 	}
 }
+
+// On the shared layout too a body lost for good holds up its mailbox for an hour, not for
+// ever: the poller then steps over it, and sys_missing_bodies lists the mailbox until the
+// body is back.
+func TestSharedLostBody(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	o, bucket := mailbox.FakeObjectBucketForTest(t)
+	mailbox.SetObjectThreshold(1024)
+	t.Cleanup(func() { mailbox.SetObjectThreshold(0) })
+	s := sharedStore(t, "mbxA")
+	for _, id := range []string{"<a@x.test>", "<b@x.test>", "<c@x.test>"} {
+		appendThread(t, s, bigThreadMsg(id))
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.messages SET seen = false WHERE mailbox_id = 'mbxA'`); err != nil {
+		t.Fatal(err)
+	}
+	key, err := s.BodyKeyForTest(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bucket.Delete(ctx, key, ""); err != nil {
+		t.Fatal(err)
+	}
+	c := client(t, s)
+	polls := 0
+	for {
+		polls++
+		mail, next, err := c.ListUnreadInbox(ctx, "1")
+		if err == nil {
+			if len(mail) != 2 || !mail[0].Lost || mail[1].Lost || next != "3" {
+				t.Fatalf("handed over %+v, checkpoint %s", mail, next)
+			}
+			break
+		}
+		if polls == 10 {
+			t.Fatalf("still held up after %d polls: %v", polls, err)
+		}
+		if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = missing_since - 600 WHERE missing_tries > 0`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if polls != 7 {
+		t.Errorf("lost after %d polls ten minutes apart, want 7", polls)
+	}
+	missing := func() int {
+		t.Helper()
+		m, err := mailbox.MissingBodiesShared(ctx, mailbox.MailboxRef{}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(m)
+	}
+	if n, err := s.LostBodies(ctx); err != nil || n != 1 || missing() != 1 {
+		t.Fatalf("%d lost bodies, %d mailboxes listed: %v", n, missing(), err)
+	}
+	if _, err := o.Write(ctx, key, bigThreadMsg("<b@x.test>"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.LostBodies(ctx); err != nil || n != 0 || missing() != 0 {
+		t.Fatalf("%d lost bodies, %d mailboxes listed after the restore: %v", n, missing(), err)
+	}
+}

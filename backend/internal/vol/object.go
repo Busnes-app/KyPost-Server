@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -47,7 +48,9 @@ var (
 	ErrCell = errors.New("vol: object belongs to a cell this deployment does not serve")
 	// ErrWriteOnce is a write at a revision other than 0: objects are never replaced.
 	ErrWriteOnce = errors.New("vol: objects are written once")
-	errObject    = errors.New("vol: object authentication failed")
+	// ErrDamaged is an object that was read whole and does not open.
+	ErrDamaged = fmt.Errorf("%w: damaged", errObject)
+	errObject  = errors.New("vol: object authentication failed")
 )
 
 // DefaultAppPrefix is KyPost's first object-key segment (KYPOST_S3_PREFIX).
@@ -240,13 +243,56 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 		return nil, 0, err
 	}
 	if len(sealed) < 1 || sealed[0] != objectVersion {
-		return nil, 0, errObject
+		return nil, 0, ErrDamaged
 	}
 	body, err := aead.Open(nil, nil, sealed[1:], binding(path))
 	if err != nil || len(body) > MaxObject {
-		return nil, 0, errObject
+		return nil, 0, ErrDamaged
 	}
 	return body, 1, nil
+}
+
+// readTries are ReadBody's two attempts: base plus the body's size at rate bytes a second.
+// From a hosted cell a read takes under 0.1 s at the 95th percentile, but one in a few
+// hundred stalls for seconds, so the first try is cut short and a second one asked; that
+// one waits long enough for a bucket that is only slow. Variables for tests.
+var readTries = [2]struct {
+	base time.Duration
+	rate int64
+}{{time.Second, 4 << 20}, {5 * time.Second, 1 << 20}}
+
+// ReadBody is Read for a body of size bytes under a time limit, asked once more if the
+// first try ran out of time, whatever it reported, or broke off. An answer (missing,
+// refused, not authentic) is final: the client has already repeated those that are worth it.
+func (o *Object) ReadBody(ctx context.Context, path string, size int64) ([]byte, error) {
+	var body []byte
+	var err error
+	for _, try := range readTries {
+		tctx, cancel := context.WithTimeout(ctx, try.base+time.Duration(size)*time.Second/time.Duration(try.rate))
+		body, _, err = o.Read(tctx, path)
+		ranOut := tctx.Err() != nil
+		cancel()
+		var s3err *s3.Error // status 0: no answer, or one cut off in the body
+		fromS3 := errors.As(err, &s3err)
+		final := err == nil || errors.Is(err, errObject) || fromS3 && s3err.StatusCode != 0
+		if ranOut && !final && !errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+		}
+		if final || !ranOut && !fromS3 || ctx.Err() != nil {
+			break
+		}
+	}
+	return body, err
+}
+
+// NoAnswer reports whether a ReadBody error says that the bucket did not answer: out of
+// time, broken off, throttled or a server error. The others are about that one object.
+func NoAnswer(err error) bool {
+	var e *s3.Error
+	if errors.As(err, &e) && !e.Missing {
+		return e.StatusCode == 0 || e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 // Write stores path at revision 0 with a plain PUT. Callers write only fresh NewObjectID keys;

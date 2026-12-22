@@ -416,6 +416,12 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
 			return
 		}
+		for _, c := range bodies {
+			if c.Unavailable && !c.Lost { // a rule must not judge a body nobody read
+				http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
+				return
+			}
+		}
 	}
 
 	var headerLines map[int][]string
@@ -445,6 +451,9 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		if err := r.Context().Err(); err != nil {
 			result.Scanned = result.Applied + result.Failed
 			break
+		}
+		if bodies[ov.UID].Lost { // nothing to judge, and waiting would stop every later run
+			continue
 		}
 		body := ""
 		if bodies != nil {

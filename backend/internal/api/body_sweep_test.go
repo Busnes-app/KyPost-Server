@@ -41,7 +41,7 @@ func TestBodySweepVisitsEveryMailbox(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := px.srv.sweepBodies(ctx); n != 0 {
+	if n, _ := px.srv.sweepBodies(ctx); n != 0 {
 		t.Fatalf("first pass deleted %d, want 0 (sightings only)", n)
 	}
 	for mb := range orphans {
@@ -50,29 +50,66 @@ func TestBodySweepVisitsEveryMailbox(t *testing.T) {
 			t.Fatal(mb, ok, err)
 		}
 		path := filepath.Join(a.Dir(px.srv.stateDir), "mailbox", "mailbox.db")
-		var db *sql.DB
-		if dbbackend.Postgres() {
-			db, err = dbbackend.Open(path, dbbackend.Options{Kind: mailbox.Kind})
-		} else {
-			db, err = sql.Open("sqlite", path)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
+		db := openMailboxDB(t, path)
 		res, err := db.Exec("UPDATE body_orphans SET seen_at=seen_at-?", int64((mailbox.BodyRetention + time.Hour).Seconds()))
 		_ = db.Close()
 		if n, _ := res.RowsAffected(); err != nil || n != 1 {
 			t.Fatalf("mailbox %s: %d sightings, %v", mb, n, err)
 		}
 	}
-	if n := px.srv.sweepBodies(ctx); n != len(orphans) {
+	if n, _ := px.srv.sweepBodies(ctx); n != len(orphans) {
 		t.Fatalf("second pass deleted %d, want %d", n, len(orphans))
 	}
+	// A body the poller found lost is counted until it reads again.
+	a, ok, err := px.srv.ssoLifecycle.NativeMailboxAssignment(px.a.ID)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	box, err := mailbox.OpenExisting(filepath.Join(a.Dir(px.srv.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := box.Append(ctx, "INBOX", strings.NewReader("From: a@outside.test\r\n\r\n"+strings.Repeat("text\r\n", 30000)), false); err != nil {
+		t.Fatal(err)
+	}
+	_ = box.Close()
+	keys, err := objects.List(ctx, vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA, px.a.ID))
+	if err != nil || len(keys) != 1 {
+		t.Fatal(keys, err)
+	}
+	if err := objects.Remove(ctx, keys[0], 1); err != nil {
+		t.Fatal(err)
+	}
+	db := openMailboxDB(t, filepath.Join(a.Dir(px.srv.stateDir), "mailbox", "mailbox.db"))
+	if _, err := db.Exec("UPDATE bodies SET missing_since=1,missing_tries=7"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	if _, lost := px.srv.sweepBodies(ctx); lost != 1 {
+		t.Fatalf("sweep found %d lost bodies, want 1", lost)
+	}
 	for mb, key := range orphans {
+		if mb == px.a.ID {
+			continue
+		}
 		if keys, err := objects.List(ctx, vol.BodyPrefix(vol.DefaultAppPrefix, cell, orgA, mb)); err != nil || len(keys) != 0 {
 			t.Fatalf("mailbox %s keeps %v (%s): %v", mb, keys, key, err)
 		}
 	}
+}
+
+func openMailboxDB(t *testing.T, path string) (db *sql.DB) {
+	t.Helper()
+	var err error
+	if dbbackend.Postgres() {
+		db, err = dbbackend.Open(path, dbbackend.Options{Kind: mailbox.Kind})
+	} else {
+		db, err = sql.Open("sqlite", path)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
 }
 
 // Purged mailboxes keep tombstone rows in the native authority ledger so IDs and
@@ -111,7 +148,7 @@ func TestBodySweepSkipsPurgedMailboxes(t *testing.T) {
 
 	// Purged orgA mailboxes must not trigger OpenExisting errors; live orgB still
 	// opens cleanly.
-	if n := px.srv.sweepBodies(ctx); n != 0 {
+	if n, _ := px.srv.sweepBodies(ctx); n != 0 {
 		t.Fatalf("sweepBodies deleted %d without object store, want 0", n)
 	}
 	if strings.Contains(logBuf.String(), "message body sweep failed for a mailbox") {
@@ -127,7 +164,7 @@ func TestBodySweepSkipsPurgedMailboxes(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(bAssign.Dir(px.srv.stateDir), "mailbox")); err != nil {
 		t.Fatalf("remove live orgB mailbox dir: %v", err)
 	}
-	_ = px.srv.sweepBodies(ctx)
+	_, _ = px.srv.sweepBodies(ctx)
 	if !strings.Contains(logBuf.String(), "message body sweep failed for a mailbox") || !strings.Contains(logBuf.String(), px.b.ID) {
 		t.Fatalf("expected sweep error log for broken live mailbox %s, got:\n%s", px.b.ID, logBuf.String())
 	}
