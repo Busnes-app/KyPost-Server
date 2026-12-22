@@ -430,3 +430,65 @@ func TestSameRoleAgainKeepsSessions(t *testing.T) {
 		t.Fatalf("generation rose to %d without a change", after.CredentialGeneration)
 	}
 }
+
+// Reactivating an account that is already active ends nothing: a double click or
+// a retry keeps the session made in between. Two activations at once clean up
+// once, before the account is active.
+func TestReactivateTwiceKeepsNewSessions(t *testing.T) {
+	srv := newTestServer(t)
+	admin := srv.mustBootstrapUserID(t)
+	u, err := srv.users.Create(context.Background(), "twice", "twice-password-long", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.users.Deactivate(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	reactivate := func() int {
+		r := httptest.NewRequest(http.MethodPost, "/api/users/"+u.ID+"/reactivate", nil)
+		authRequestAs(srv, r, admin)
+		r.SetPathValue("id", u.ID)
+		rec := httptest.NewRecorder()
+		srv.handleUsersReactivate(rec, r)
+		return rec.Code
+	}
+	if code := reactivate(); code != http.StatusOK {
+		t.Fatalf("first reactivate: %d", code)
+	}
+	between, _ := mintSessionForTest(srv, u.ID)
+	tokenID, _ := seedAgentToken(t, srv, u.ID, state.AgentScopeRead, time.Now())
+	if code := reactivate(); code != http.StatusOK {
+		t.Fatalf("second reactivate: %d", code)
+	}
+	if _, ok := cookieAlive(srv, between); !ok {
+		t.Fatal("reactivating an active account ended the session made in between")
+	}
+	if _, err := srv.globalStore.AgentToken(context.Background(), tokenID); err != nil {
+		t.Fatalf("reactivating an active account ended an agent token: %v", err)
+	}
+
+	// Two at once: each either activates or finds it active; neither cleans up after.
+	if _, err := srv.users.Deactivate(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, _ := srv.users.Get(u.ID)
+	done := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := srv.activateAccount(context.Background(), current)
+			done <- err
+		}()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, _ := mintSessionForTest(srv, u.ID)
+	if _, err := srv.activateAccount(context.Background(), current); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cookieAlive(srv, after); !ok {
+		t.Fatal("an activation of an active account ended a new session")
+	}
+}

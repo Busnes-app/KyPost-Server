@@ -419,24 +419,46 @@ func writeUserStoreError(w http.ResponseWriter, err error) {
 
 // activateAccount is the only way an existing account becomes active again
 // (admin route and directory; native recovery holds the account until its own
-// clean-up has finished). It first ends every credential the account ever had
-// (sessions, paired devices, CardDAV, agent tokens), and activates only once
-// that has worked, so a failure leaves it inactive and a retry starts over.
+// clean-up has finished). An account already active is returned as it is, so a
+// double click or a retried request ends nothing. Otherwise it first ends every
+// credential the account ever had (sessions, paired devices, CardDAV, agent
+// tokens) and activates only once that has worked, so a failure leaves it
+// inactive and a retry starts over. The check, the clean-up and the write run
+// under one per-user pairing lock, so of two activations at once only the first
+// cleans up and the second finds the account active.
 func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User, error) {
-	if activationCleanupHook != nil {
-		if err := activationCleanupHook(); err != nil {
-			return users.User{}, err
+	var current users.User
+	err := s.revokeUserCredentialsHeld(ctx, u, "", false, func() (bool, error) {
+		cur, err := s.users.Get(u.ID)
+		if err != nil {
+			return false, err
 		}
-	}
-	if err := s.revokeAllUserCredentialsContext(ctx, u); err != nil {
+		current = cur
+		if cur.Active {
+			return false, nil
+		}
+		if activationCleanupHook != nil {
+			if err := activationCleanupHook(); err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	}, func() error {
+		active, err := s.users.Reactivate(u.ID)
+		if err != nil {
+			return err
+		}
+		current = active
+		if active.CredentialCleanupPending {
+			// Everything was just ended, so nothing older is owed.
+			_ = s.users.ClearCredentialCleanup(active.ID, active.CredentialGeneration)
+		}
+		return nil
+	})
+	if err != nil {
 		return users.User{}, err
 	}
-	active, err := s.users.Reactivate(u.ID)
-	if err == nil && active.CredentialCleanupPending {
-		// Everything was just ended, so nothing older is owed.
-		_ = s.users.ClearCredentialCleanup(active.ID, active.CredentialGeneration)
-	}
-	return active, err
+	return current, nil
 }
 
 // activationCleanupHook, when set by a test and returning an error, stands in
