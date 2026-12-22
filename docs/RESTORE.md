@@ -385,7 +385,10 @@ Do not prune while a restore reads the repository.
 (run as the `STATE_DIR` owner) and `GET /api/admin/native-recovery/status`
 (administrator) print the same JSON. Both change no state, take no locks and
 run no DNS lookups; SQLite may create -shm/-wal companions beside mailbox
-databases, which is why the CLI must run as the `STATE_DIR` owner. Reads are not
+databases, which is why the CLI must run as the `STATE_DIR` owner. On an install that keeps
+its documents in PostgreSQL the CLI reads the hold and the accounts there and
+needs every provisioned key in `SECRET_DIR`. A hosted build has no `restore`
+command; use the API. Reads are not
 fenced and can mix two moments, so status is advisory; the release re-checks
 under its locks. Status shows reasons, never evidence, digests or nonces. `held:false` with `released:true` means a release completed: `resyncSubjects` lists active subjects still at their release floor, and `nextSteps` names the KyIdentity resync they need. `held:false` and `released:false` means there is nothing to release. Otherwise each
 precondition of docs/NATIVE_RESTORE_RELEASE.md (#331) has `ok` and `reasons`:

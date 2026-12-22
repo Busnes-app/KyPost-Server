@@ -75,7 +75,7 @@ func (s *LifecycleStore) CheckNativeRestoreQualification(stateRoot string) (Nati
 	var reasons []string
 	epoch, err := nativeRecoveryEpoch(stateRoot)
 	if err != nil {
-		if _, statErr := os.Lstat(filepath.Join(stateRoot, NativeRestoreHoldFile)); errors.Is(statErr, os.ErrNotExist) {
+		if held, err := vol.Exists(filepath.Join(stateRoot, NativeRestoreHoldFile)); err == nil && !held {
 			reasons = append(reasons, "no native restore hold")
 		} else {
 			reasons = append(reasons, "native restore hold has no usable epoch")

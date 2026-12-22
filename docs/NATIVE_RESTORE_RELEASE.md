@@ -62,7 +62,7 @@ The writes, in order, each a crash point:
 6. **Accounts** (a) in `users.json`.
 7. **Ledger**: reservations at a rewritten row's revision follow it, address states are recomputed and non-active routes written inactive. A route still pending (receiving database busy) is not a failure: every later commit and the worker retry it, and import already quarantines on the ledger generation.
 8. **Lifecycle**: one write of the rows (b), release floors for every evidence subject, and `RevokedBefore` raised to now + 31 s for every evidence subject with a directory row and every published native mailbox. An evidence-active subject with no row has no ID-token fence to raise; evidence-inactive ones get a row in this write.
-9. **Rename**: re-read the hold epoch; rename `native-restore-hold.json` → `native-restore-released.json` (epoch kept), `SyncDir`. `RequireNativeRestoreReleased` looks only for the hold, so this is release.
+9. **Rename**: re-read the hold epoch; rename `native-restore-hold.json` → `native-restore-released.json` (epoch kept), `SyncDir`. `RequireNativeRestoreReleased` looks only for the hold, so this is release. In table mode both names are document rows: every reader goes through `vol.Exists`/`vol.OpenDocument`, never the file system.
 10. Completion audit under the release's original actor and time, naming the changed accounts, then `restoreRelease.completedAt`.
 
 Crash safety:
