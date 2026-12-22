@@ -7,6 +7,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -41,8 +44,14 @@ func (c *writeCounter) Write(p []byte) (int, error) {
 // signOutOnWrite ends the export's session on its first write.
 type signOutOnWrite struct {
 	*httptest.ResponseRecorder
-	end    func()
-	writes int
+	end       func()
+	writes    int
+	deadlines []time.Time
+}
+
+func (c *signOutOnWrite) SetWriteDeadline(at time.Time) error {
+	c.deadlines = append(c.deadlines, at)
+	return nil
 }
 
 func (c *signOutOnWrite) Write(p []byte) (int, error) {
@@ -347,7 +356,7 @@ func TestMailExport(t *testing.T) {
 	}
 
 	// A session that ends mid-export (here, signed out once the first bytes
-	// are written) stops it between messages.
+	// are written) stops it.
 	prior := exportSessionRecheck
 	exportSessionRecheck = 0
 	srv.sessMu.Lock()
@@ -366,6 +375,46 @@ func TestMailExport(t *testing.T) {
 	}()
 	if ending.writes == 0 || strings.Count(ending.Body.String(), "\nFrom ") >= 120 || len(srv.exporting) != 0 {
 		t.Fatal("export after sign-out", ending.writes, len(srv.exporting))
+	}
+
+	// Within one large message too: nothing follows the chunk during which the
+	// session ended, in either format, and the export is audited as failed. Each
+	// chunk has its own write deadline, never later than the message's.
+	random := make([]byte, 768<<10) // does not compress; one line, so one write
+	_, _ = rand.Read(random)
+	large := append([]byte("Subject: large\r\n\r\n"), base64.StdEncoding.EncodeToString(random)...)
+	put(one.ID, extra.ID, "Large", large)
+	for _, format := range []string{"mbox", "eml-zip"} {
+		srv.sessMu.Lock()
+		srv.sessions["export-stop"] = Session{UserID: one.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "stop-csrf"}
+		srv.sessMu.Unlock()
+		var audit bytes.Buffer
+		url := grant(stopper, `"format":"`+format+`","mailbox":"`+extra.ID+`","folder":"Large",`)
+		quiet := srv.logger
+		if srv.logger, err = logging.NewWithOutput(&audit); err != nil {
+			t.Fatal(err)
+		}
+		exportSessionRecheck = 0
+		started := time.Now()
+		ending := &signOutOnWrite{ResponseRecorder: httptest.NewRecorder(), end: func() { _ = srv.dropSession(ctx, "export-stop") }}
+		func() {
+			defer func() {
+				exportSessionRecheck, srv.logger = prior, quiet
+				if p := recover(); p != http.ErrAbortHandler {
+					t.Fatal(format, "a large message did not stop with its session", p)
+				}
+			}()
+			serve(ending, "GET", url, stopper, "", nil)
+		}()
+		if n := ending.Body.Len(); n == 0 || n > exportChunk || ending.writes != 1 {
+			t.Fatalf("%s: %d bytes in %d writes, want one chunk of the large message", format, n, ending.writes)
+		}
+		if log := audit.String(); !strings.Contains(log, `"result":"failed"`) || strings.Contains(log, `"result":"finished"`) {
+			t.Fatalf("%s: audit %s", format, log)
+		}
+		if len(ending.deadlines) != 1 || ending.deadlines[0].After(time.Now().Add(exportWriteWindow(exportChunk))) || ending.deadlines[0].Before(started) {
+			t.Fatalf("%s: write deadlines %v", format, ending.deadlines)
+		}
 	}
 
 	// Over real HTTP/1.1 an aborted stream is a truncated chunked body, not a
@@ -440,6 +489,21 @@ func (o *onFirstWrite) Write(p []byte) (int, error) {
 }
 
 func (o *onFirstWrite) Unwrap() http.ResponseWriter { return o.ResponseWriter }
+
+// A slow reader never holds an export longer than the whole message's window.
+func TestExportWriterDeadlines(t *testing.T) {
+	out := &signOutOnWrite{ResponseRecorder: httptest.NewRecorder(), end: func() {}}
+	until := time.Now().Add(10 * time.Second)
+	w := &exportWriter{w: out, rc: http.NewResponseController(out), checked: time.Now(), until: until, live: func() bool { return true }}
+	if n, err := w.Write(make([]byte, 2*exportChunk+1)); err != nil || n != 2*exportChunk+1 || w.n != int64(n) || out.writes != 3 {
+		t.Fatal("chunks", n, err, w.n, out.writes)
+	}
+	for _, at := range out.deadlines {
+		if !at.Equal(until) {
+			t.Fatalf("a chunk may take until %s, past the message's %s", at, until)
+		}
+	}
+}
 
 func TestExportWriteWindow(t *testing.T) {
 	for size, want := range map[int]time.Duration{0: 30 * time.Second, 64 << 10: 31 * time.Second, 25 << 20: 430 * time.Second} {

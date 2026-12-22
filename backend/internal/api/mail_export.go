@@ -36,8 +36,8 @@ const (
 	exportHTTP10 = "mbox export needs HTTP/1.1 between the proxy and KyPost (nginx: proxy_http_version 1.1), where a cut-off download is detectable; or choose EML zip"
 )
 
-// exportWriteWindow is the time a reader gets for one message: 30 seconds
-// plus the message at 64 KiB/s, so a 25 MiB message fits a slow link while a
+// exportWriteWindow is the time a reader gets for one message, or one chunk of
+// it: 30 seconds plus its size at 64 KiB/s, so a 25 MiB message fits a slow link while a
 // stalled reader loses its slot.
 func exportWriteWindow(size int) time.Duration {
 	return 30*time.Second + time.Duration(size)*time.Second/(64<<10)
@@ -253,26 +253,18 @@ func (s *Server) handleExportDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	s.auditExport(g, "started", 0, 0)
-	counted := &countingWriter{w: w}
-	buffered := bufio.NewWriterSize(counted, 64<<10)
+	counted := &exportWriter{w: w, rc: http.NewResponseController(w), checked: time.Now(), until: time.Now().Add(exportWriteWindow(0)), live: func() bool {
+		_, live, err := s.currentUser(r)
+		return err == nil && live
+	}}
+	buffered := bufio.NewWriterSize(counted, exportChunk)
 	var archive *zip.Writer
 	if g.Format == "eml-zip" {
 		archive = zip.NewWriter(buffered)
 	}
-	rc := http.NewResponseController(w)
 	messages := 0
-	checked := time.Now()
 	err := ex.Export(r.Context(), folders, func(m mailbox.ExportMessage) error {
-		// A session that ended mid-export (sign-out, role change, deactivation)
-		// stops it; checked between messages, at most every few seconds.
-		if time.Since(checked) > exportSessionRecheck {
-			if _, live, err := s.currentUser(r); err != nil || !live {
-				return errExportSessionEnded
-			}
-			checked = time.Now()
-		}
-		// Unsupported only on test writers; the server-wide timeout then applies.
-		_ = rc.SetWriteDeadline(time.Now().Add(exportWriteWindow(len(m.Raw))))
+		counted.until = time.Now().Add(exportWriteWindow(len(m.Raw)))
 		messages++
 		if archive != nil {
 			return mailbox.WriteEML(archive, m)
@@ -310,15 +302,47 @@ func (s *Server) auditExport(g exportGrant, result string, messages int, bytes i
 	slog.New(s.logger.Handler()).Info("mail export", "actor", g.User, "action", "mail_export", "target", cmp.Or(g.Mailbox, g.User), "format", logging.Escape(g.Format), "messages", int64(messages), "bytes", bytes, "result", result, "correlation_id", g.Correlation)
 }
 
-type countingWriter struct {
-	w io.Writer
-	n int64
+// exportChunk bounds one write to the client.
+const exportChunk = 64 << 10
+
+// exportWriter is where an export's bytes leave. Before a chunk, at most every
+// exportSessionRecheck, it confirms the session, so a sign-out, role change or
+// deactivation stops the export within a message too. A chunk that stalls ends the
+// export after its own window, and never later than until, the whole message's.
+type exportWriter struct {
+	w       io.Writer
+	rc      *http.ResponseController
+	live    func() bool
+	checked time.Time
+	until   time.Time
+	n       int64
 }
 
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
+func (e *exportWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		if time.Since(e.checked) > exportSessionRecheck {
+			if !e.live() {
+				return written, errExportSessionEnded
+			}
+			e.checked = time.Now()
+		}
+		chunk := p[:min(len(p), exportChunk)]
+		deadline := time.Now().Add(exportWriteWindow(len(chunk)))
+		if e.until.Before(deadline) {
+			deadline = e.until
+		}
+		// Unsupported only on test writers; the server-wide timeout then applies.
+		_ = e.rc.SetWriteDeadline(deadline)
+		n, err := e.w.Write(chunk)
+		written += n
+		e.n += int64(n)
+		if err != nil {
+			return written, err
+		}
+		p = p[n:]
+	}
+	return written, nil
 }
 
 // putExportGrant records the one unspent export grant of its user, dropping expired ones.
