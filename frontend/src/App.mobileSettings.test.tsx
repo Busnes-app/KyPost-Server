@@ -17,6 +17,9 @@ vi.mock("./lib/pgpSession", () => ({
   accountAddress: () => "",
 }));
 
+const { wipeSeedByScan } = vi.hoisted(() => ({ wipeSeedByScan: vi.fn(async () => {}) }));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeSeedByScan }));
+
 function json(status: number, body: unknown) {
   return {
     ok: status >= 200 && status < 300,
@@ -233,5 +236,13 @@ describe("Settings behind the account footer's gear", () => {
     render(<MemoryRouter initialEntries={["/apps"]}><App /></MemoryRouter>);
     const sections = await screen.findByRole("navigation", { name: "Settings sections" }, { timeout: 5000 });
     expect(within(sections).getByRole("link", { name: "Phones & apps" }).getAttribute("aria-current")).toBe("page");
+  });
+});
+
+describe("the account footer's Sign out", () => {
+  it("wipes a sign-in seed held in this browser", async () => {
+    const foot = await renderAt("/read");
+    await userEvent.click(within(foot).getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(wipeSeedByScan).toHaveBeenCalledTimes(1));
   });
 });

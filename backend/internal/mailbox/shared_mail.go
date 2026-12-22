@@ -582,6 +582,23 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 		if stored, pending, err = s.stash(ctx, newRaw, false); err != nil {
 			return err
 		}
+		// The tokens follow the new bytes too, at the version read under the
+		// row lock a rotation waits for (insertMessageShared), taken after the
+		// upload; the body's usage trigger and changeShared below take the
+		// same lock, so it is never upgraded.
+		var ver int
+		if err := tx.QueryRow(ctx, `SELECT active_thread_key_ver FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2 FOR NO KEY UPDATE`,
+			s.org(), s.mbx()).Scan(&ver); err != nil {
+			return err
+		}
+		if threadVersionHook != nil {
+			threadVersionHook()
+		}
+		k, err := s.threadKey(ctx, ver)
+		if err != nil {
+			return err
+		}
+		ver, own, parents := k.columns(headers)
 		if err := s.dropBodyShared(ctx, tx, int64(uid)); err != nil {
 			return err
 		}
@@ -589,8 +606,10 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 		if pending != nil {
 			state = 2
 		}
-		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.messages SET body_state = $4, size_bytes = $5, is_pgp = $6, subject = $7
- WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), int64(uid), state, int64(len(newRaw)), pgpBody(newRaw), headers.Get("Subject")); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.messages SET body_state = $4, size_bytes = $5, is_pgp = $6, subject = $7,
+ thread_key_ver = $8, thread_own = $9, thread_refs = $10
+ WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), int64(uid), state, int64(len(newRaw)), pgpBody(newRaw), headers.Get("Subject"),
+			ver, own, parents); err != nil {
 			return err
 		}
 		if pending == nil {

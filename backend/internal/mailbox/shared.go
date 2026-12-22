@@ -344,25 +344,36 @@ func (s *Store) insertMessageShared(ctx context.Context, tx pgx.Tx, m newMessage
 	if m.labels == "" {
 		m.labels = "[]"
 	}
+	// The token version is read under this row lock, which a rotation's
+	// UPDATE waits for, so no row lands at a version the backfill has passed.
 	var id int64
+	var ver int
 	if err := tx.QueryRow(ctx, `UPDATE kypost_mail.mailboxes SET next_message_id = next_message_id + 1
- WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1`, s.org(), s.mbx()).Scan(&id); err != nil {
+ WHERE org_id = $1 AND mailbox_id = $2 RETURNING next_message_id - 1, active_thread_key_ver`, s.org(), s.mbx()).Scan(&id, &ver); err != nil {
 		return 0, err
 	}
+	if threadVersionHook != nil {
+		threadVersionHook()
+	}
+	k, err := s.threadKey(ctx, ver)
+	if err != nil {
+		return 0, err
+	}
+	ver, own, parents := k.columns(m.headers)
 	if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.messages (org_id, mailbox_id, id, folder, body_state, size_bytes, is_pgp,
- digest, sender, subject, sent_to, cc, bcc, at_utc, seen, starred, draft, copy_id, labels)
- VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+ digest, sender, subject, sent_to, cc, bcc, at_utc, seen, starred, draft, copy_id, labels, thread_key_ver, thread_own, thread_refs)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
 		s.org(), s.mbx(), id, m.folder, state, int64(len(m.raw)), m.isPGP, m.digest, m.headers.Get("From"), m.subject,
 		m.headers.Get("To"), m.headers.Get("Cc"), m.headers.Get("Bcc"), m.at, m.seen, m.starred, m.draft,
-		m.copyID, m.labels); err != nil {
+		m.copyID, m.labels, ver, own, parents); err != nil {
 		return 0, err
 	}
 	if m.pending == nil {
-		_, err := tx.Exec(ctx, `INSERT INTO kypost_mail.message_bodies (org_id, mailbox_id, message_id, raw) VALUES ($1, $2, $3, $4)`,
+		_, err = tx.Exec(ctx, `INSERT INTO kypost_mail.message_bodies (org_id, mailbox_id, message_id, raw) VALUES ($1, $2, $3, $4)`,
 			s.org(), s.mbx(), id, m.stored)
 		return id, err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO kypost_mail.bodies (org_id, mailbox_id, message_id, object, size, sha256)
+	_, err = tx.Exec(ctx, `INSERT INTO kypost_mail.bodies (org_id, mailbox_id, message_id, object, size, sha256)
  VALUES ($1, $2, $3, $4, $5, $6)`, s.org(), s.mbx(), id, m.pending.object, m.pending.size, m.pending.sum[:])
 	return id, err
 }
@@ -524,6 +535,15 @@ func scanBody(row pgx.Row) (storedBody, int64, error) {
 // rawShared reads one live message, refusing one over limit (its stamped
 // copy's limit for a received copy) before its bytes leave the database.
 func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) ([]byte, error) {
+	b, err := s.bodyRowShared(ctx, folder, id, limit)
+	if err != nil {
+		return nil, err
+	}
+	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
+}
+
+// bodyRowShared is rawShared's row read: where the body is, not its bytes.
+func (s *Store) bodyRowShared(ctx context.Context, folder string, id, limit int64) (storedBody, error) {
 	var b storedBody
 	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
 		var size int64
@@ -543,10 +563,7 @@ func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) (
 		}
 		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
+	return b, err
 }
 
 // rawManyShared reads the live messages among ids in folder in one query,
