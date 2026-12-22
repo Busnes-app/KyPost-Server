@@ -160,17 +160,39 @@ func CheckFilingMarksPoolDirty(t *testing.T, s *Store, stored func() int64) {
 }
 
 // CheckOwnCopiesGrantMembersNothing: members' keys are in the seal of a shared
-// mailbox, but the owner's drafts and Sent copies stay out of what members list.
+// mailbox, but the owner's drafts and Sent copies, saved, filed or imported, stay out
+// of what members list and read.
 func CheckOwnCopiesGrantMembersNothing(t *testing.T, s *Store) {
 	t.Cleanup(InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
 		return append(bytes.Clone(raw), "sealed\r\n"...), []string{"member-1"}, func() {}, nil
 	}))
 	ctx := context.Background()
-	_, err := s.Append(ctx, "Drafts", bytes.NewReader(ownCopyJob().Sent), true)
-	must(t, err)
 	acceptedOwnCopy(t, s, ownCopyJob())
-	_, err = s.FileOutboundSent(ctx, outboxMaster, outboxTestID)
+	_, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID)
 	must(t, err)
+	for _, folder := range []string{"Sent", "Drafts"} {
+		_, err := s.Append(ctx, folder, bytes.NewReader(ownCopyJob().Sent), folder == "Drafts")
+		must(t, err)
+		_, err = s.append(ctx, folder, bytes.NewReader(testRaw), "", "", "", false, &ImportMeta{})
+		must(t, err)
+	}
+	stored := 0
+	for _, folder := range []string{"Sent", "Drafts"} {
+		copies, err := s.List(ctx, folder, 0, 10)
+		must(t, err)
+		stored += len(copies)
+		if shared, err := s.ListShared(ctx, "member-1", folder, 0, 10); err != nil || len(shared) != 0 {
+			t.Fatalf("a member lists %d of the owner's copies in %s (%v)", len(shared), folder, err)
+		}
+		for _, m := range copies {
+			if _, err := s.RawShared(ctx, "member-1", folder, m.ID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("a member reads the owner's copy %d in %s: %v", m.ID, folder, err)
+			}
+		}
+	}
+	if stored != 5 {
+		t.Fatalf("test setup: %d copies stored, want 5", stored)
+	}
 	if folders, err := s.SharedFolders(ctx, "member-1"); err != nil || len(folders) != 0 {
 		t.Fatalf("a member sees %v (%v)", folders, err)
 	}

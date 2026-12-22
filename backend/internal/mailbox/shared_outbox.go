@@ -222,7 +222,7 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		if err != nil {
 			return err
 		}
-		sealed, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used.Bytes))
+		sealed, copyRaw, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used.Bytes))
 		if err != nil {
 			return ownCopyFailed(created, err)
 		}

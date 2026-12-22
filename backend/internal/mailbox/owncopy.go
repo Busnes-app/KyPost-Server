@@ -202,47 +202,47 @@ var ownCopyProbe = []byte("Subject: probe\r\n\r\nprobe\r\n")
 // largest files (or signed or encrypted blocks) left out, each replaced by a
 // note, until its sealed form fits; a note replaces the body as a last resort,
 // so a copy always remains. dropped names what was left out.
-func (s *Store) sealOwnCopy(ctx context.Context, raw []byte, limit int64) (sealed bool, out []byte, members []string, release func(), dropped []string, err error) {
+func (s *Store) sealOwnCopy(ctx context.Context, raw []byte, limit int64) (sealed bool, out []byte, release func(), dropped []string, err error) {
 	ctx = OwnCopy(ctx)
 	noop := func() {}
 	if pgpBody(raw) {
-		return false, raw, nil, noop, nil, nil
+		return false, raw, noop, nil, nil
 	}
 	// A small copy is sealed and measured; only a large one is judged by its size
 	// first, so it is not sealed twice.
 	if len(raw) <= largeSealBytes || OwnCopyFits(len(raw), limit) {
-		sealed, out, members, release, err = SealFor(ctx, s.owner, raw)
+		sealed, out, _, release, err = SealFor(ctx, s.owner, raw)
 		if err != nil {
-			return false, nil, nil, noop, nil, err
+			return false, nil, noop, nil, err
 		}
 		if !sealed || int64(len(out)) <= limit {
-			return sealed, out, members, release, nil, nil
+			return sealed, out, release, nil, nil
 		}
 		release()
 	} else {
 		probe, _, _, probeRelease, err := SealFor(ctx, s.owner, ownCopyProbe)
 		probeRelease()
 		if err != nil {
-			return false, nil, nil, noop, nil, err
+			return false, nil, noop, nil, err
 		}
 		if !probe {
-			return false, raw, nil, noop, nil, nil
+			return false, raw, noop, nil, nil
 		}
 	}
 	fitted, dropped := fitOwnCopy(raw, limit)
 	for {
-		sealed, out, members, release, err = SealFor(ctx, s.owner, fitted)
+		sealed, out, _, release, err = SealFor(ctx, s.owner, fitted)
 		if err != nil {
-			return false, nil, nil, noop, nil, err
+			return false, nil, noop, nil, err
 		}
 		if int64(len(out)) <= limit {
-			return sealed, out, members, release, dropped, nil
+			return sealed, out, release, dropped, nil
 		}
 		release()
 		// The estimate was short: leave out one more part and seal again.
 		smaller, more := fitOwnCopy(fitted, int64(len(fitted))*limit/int64(len(out))-(64<<10))
 		if len(smaller) >= len(fitted) { // already down to the note: it has no room
-			return false, nil, nil, noop, nil, ErrSealTooLarge
+			return false, nil, noop, nil, ErrSealTooLarge
 		}
 		fitted, dropped = smaller, append(dropped, more...)
 	}

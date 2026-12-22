@@ -269,7 +269,7 @@ func TestSealOwnCopyDecidesBeforeLeavingOut(t *testing.T) {
 		t.Cleanup(InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
 			return raw, nil, func() {}, nil
 		}))
-		sealed, out, _, release, dropped, err := s.sealOwnCopy(context.Background(), near, limit)
+		sealed, out, release, dropped, err := s.sealOwnCopy(context.Background(), near, limit)
 		release()
 		if err != nil || sealed || !bytes.Equal(out, near) || dropped != nil {
 			t.Fatalf("sealed %v, changed %v, dropped %q, %v", sealed, !bytes.Equal(out, near), dropped, err)
@@ -284,7 +284,7 @@ func TestSealOwnCopyDecidesBeforeLeavingOut(t *testing.T) {
 		"client-encrypted": pgpMIME(bytes.Repeat([]byte("REVG\r\n"), (limit-8192)/6)),
 	} {
 		t.Run(name, func(t *testing.T) {
-			sealed, out, _, release, dropped, err := s.sealOwnCopy(context.Background(), raw, limit)
+			sealed, out, release, dropped, err := s.sealOwnCopy(context.Background(), raw, limit)
 			release()
 			if err != nil || sealed || !bytes.Equal(out, raw) || dropped != nil {
 				t.Fatalf("sealed %v, changed %v, dropped %q, %v", sealed, !bytes.Equal(out, raw), dropped, err)
@@ -293,7 +293,7 @@ func TestSealOwnCopyDecidesBeforeLeavingOut(t *testing.T) {
 	}
 	t.Run("inline PGP", func(t *testing.T) {
 		inline := bytes.Replace(near, []byte("The files are attached."), []byte("-----BEGIN PGP MESSAGE-----\r\nhQEMA\r\n-----END PGP MESSAGE-----"), 1)
-		sealed, out, _, release, _, err := s.sealOwnCopy(context.Background(), inline, limit)
+		sealed, out, release, _, err := s.sealOwnCopy(context.Background(), inline, limit)
 		release()
 		if err != nil || !sealed || int64(len(out)) > limit {
 			t.Fatalf("inline PGP: sealed %v, %d bytes, %v", sealed, len(out), err)

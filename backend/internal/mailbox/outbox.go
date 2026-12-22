@@ -715,7 +715,7 @@ func (s *Store) fileOutboundSent(ctx context.Context, master []byte, id string) 
 	if err = tx.QueryRowContext(ctx, "SELECT o.sent_bytes,u.payload_bytes,o.created_at FROM outbox o, usage u WHERE o.id=? AND u.id=1", id).Scan(&held, &used, &created); err != nil {
 		return 0, err
 	}
-	_, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
+	_, copyRaw, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
 	if err != nil {
 		return 0, ownCopyFailed(created, err)
 	}

@@ -626,8 +626,8 @@ stored as it is. An account without its own key is unchanged.
   either, it waits with the same pauses and arrives once. Calendar invitations and pulse mail written straight
   to Sent go without a stored copy, and the server logs their IDs.
 - An own copy always needs the account's own key. In a shared mailbox the members'
-  keys are added to the owner's, never used instead of it, and members see no more of
-  the owner's drafts and Sent copies than before.
+  keys are added to the owner's, never used instead of it, and members get no
+  access to the owner's drafts and Sent copies, saved, filed or imported.
 - An import into Sent or Drafts is an own copy too and is sealed whatever the policy.
 - Whether a copy is sealed is decided first: a copy already encrypted (PGP/MIME) or
   one the seal leaves as it is (no key) is stored byte for byte. A copy that is sealed
