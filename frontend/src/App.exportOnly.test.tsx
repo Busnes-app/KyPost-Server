@@ -17,7 +17,9 @@ vi.mock("./api/client", () => ({
   },
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),
   selectMailbox: () => {},
-  bindSessionUser: (id: string) => bound.push(id),
+  bindSessionUser: (id: string) => bound.push(id) > 0,
+  sessionMovedNow: () => false,
+  subscribeSessionMoved: () => () => {},
   selectedMailboxId: () => "",
   onMailboxGone: () => {},
   mailboxHeaders: () => ({})

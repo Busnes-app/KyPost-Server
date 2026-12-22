@@ -1,13 +1,14 @@
 import { LoginLoader } from "./LoginLoader";
 import { type DragEvent, type MouseEvent as ReactMouseEvent, type ReactElement, lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
-import { bindSessionUser, deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, toErrorMessage } from "./api/client";
+import { bindSessionUser, deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, sessionMovedNow, toErrorMessage } from "./api/client";
 import { AuthContext, type AuthState } from "./auth";
 import { ExportOnlyPage } from "./pages/ExportOnlyPage";
 import { AppRail, loadSuiteApps, type SuiteApp } from "./components/AppRail";
 import { calendarOrigin } from "./lib/meetingLink";
 import { chatOrigin } from "./api/kymessage";
 import { ComposeWindow } from "./components/ComposeWindow";
+import { SessionMovedNotice } from "./components/SessionMovedNotice";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
@@ -187,12 +188,16 @@ export function App() {
   async function loadAuth(): Promise<boolean> {
     try {
       const next = await getJSON<AuthState>("/api/auth/me");
+      setUnavailable(false);
+      // Another account in this tab's cookie leaves the tab as it is, refused
+      // and showing SessionMovedNotice, until it is reloaded.
+      if (!bindSessionUser(next.authenticated && !next.exportOnly ? (next.userId ?? "") : "")) {
+        return false;
+      }
       // Before the first render of a mail page, so its first request already follows the selection.
       const restored = next.authenticated && next.userId ? loadMailboxSelection(next.userId) : "";
       selectMailbox(restored);
       setSelectedMailbox(restored);
-      bindSessionUser(next.authenticated && !next.exportOnly ? (next.userId ?? "") : "");
-      setUnavailable(false);
       // An export-only session reaches nothing but the export: signed out everywhere else.
       setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
       return false;
@@ -397,6 +402,11 @@ export function App() {
   }
 
   async function logout() {
+    // The cookie is another account's now: signing out would sign that one out.
+    if (sessionMovedNow()) {
+      window.location.reload();
+      return;
+    }
     try {
       // Drop this browser's push subscription BEFORE the session goes away.
       // The DELETE route requires a live session, so doing it afterwards would
@@ -1042,6 +1052,7 @@ export function App() {
         {/* One boundary for every lazy page. The fallback is deliberately
             quiet: the chunks are same-origin and small, and a spinner that
             flashes for 30 ms is worse than nothing. */}
+        <SessionMovedNotice />
         {mailboxNotice && onReadPage ? (
           <p className="notice notice-warning" role="alert">
             {mailboxNotice}{" "}

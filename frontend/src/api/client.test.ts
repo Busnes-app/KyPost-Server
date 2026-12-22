@@ -256,3 +256,45 @@ describe("mailbox selection", () => {
     expect(gone).not.toHaveBeenCalled();
   });
 });
+
+describe("a tab whose sign-in another account took", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  // The binding is module state: each case is a fresh tab.
+  async function freshTab() {
+    vi.resetModules();
+    return import("./client");
+  }
+
+  it("is marked by the server's refusal, then requests nothing but who is signed in", async () => {
+    const tab = await freshTab();
+    const fetchMock = vi.fn().mockResolvedValueOnce(fakeJSONResponse(409, { error: "changed", sessionChanged: true })).mockResolvedValue(fakeJSONResponse(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    const moved = vi.fn();
+    tab.subscribeSessionMoved(moved);
+    tab.bindSessionUser("a");
+    expect(tab.isSessionChanged(await tab.postJSON("/api/mail/draft", {}).catch((e: unknown) => e))).toBe(true);
+    expect(moved).toHaveBeenCalledTimes(1);
+    for (const call of [() => tab.getJSON("/api/inbox"), () => tab.postJSON("/api/inbox/actions", {}), () => tab.uploadWithProgress("/api/kydrive/upload", new Blob(["x"]), () => {})]) {
+      expect(tab.isSessionChanged(await call().catch((e: unknown) => e))).toBe(true);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await tab.getJSON("/api/auth/me");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("never rebinds to another account, but binds again after signing out", async () => {
+    const tab = await freshTab();
+    expect(tab.bindSessionUser("a")).toBe(true);
+    expect(tab.bindSessionUser("a")).toBe(true);
+    expect(tab.sessionMovedNow()).toBe(false);
+    expect(tab.bindSessionUser("")).toBe(true);
+    expect(tab.bindSessionUser("b")).toBe(true);
+    expect(tab.sessionMovedNow()).toBe(false);
+    expect(tab.bindSessionUser("c")).toBe(false);
+    expect(tab.sessionMovedNow()).toBe(true);
+  });
+});

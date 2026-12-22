@@ -76,10 +76,53 @@ let mailboxGone: (id: string) => void = () => {};
 
 /** The account this tab is signed in as; every write names it (see requestResponse). */
 let sessionUser = "";
+// Set once this tab's cookie belongs to another account; only a reload clears it.
+let sessionMoved = false;
+const sessionMovedListeners = new Set<() => void>();
+const sessionMovedText = "This tab is now signed in as a different account; nothing was sent or changed.";
 
-/** Binds this tab's writes to an account, from /api/auth/me; "" when signed out. */
-export function bindSessionUser(id: string) {
+/**
+ * Binds this tab's writes to an account, from /api/auth/me; "" when signed out.
+ * A tab bound to one account never becomes another's: given a different one it
+ * keeps its binding, so the server keeps refusing its writes, marks the tab
+ * moved and answers false.
+ */
+export function bindSessionUser(id: string): boolean {
+  if (sessionUser && id && id !== sessionUser) {
+    markSessionMoved();
+    return false;
+  }
   sessionUser = id;
+  return true;
+}
+
+function markSessionMoved() {
+  if (sessionMoved) return;
+  sessionMoved = true;
+  sessionMovedListeners.forEach((listener) => listener());
+}
+
+/** Whether this tab's cookie now belongs to another account (see bindSessionUser). */
+export function sessionMovedNow(): boolean {
+  return sessionMoved;
+}
+
+export function subscribeSessionMoved(listener: () => void): () => void {
+  sessionMovedListeners.add(listener);
+  return () => { sessionMovedListeners.delete(listener); };
+}
+
+/** The server's 409 for a write from a tab whose cookie another account now holds. */
+export function isSessionChanged(e: unknown): boolean {
+  return e instanceof HttpError && e.status === 409 && typeof e.body === "object" && e.body !== null && (e.body as { sessionChanged?: unknown }).sessionChanged === true;
+}
+
+// A moved tab requests nothing but /api/auth/me: no write, poll or read of the
+// other account's mail leaves it, and every caller gets the server's refusal.
+function refuseMovedRequest(path: string) {
+  if (sessionMoved && path !== "/api/auth/me") {
+    throw new HttpError(`request failed: 409 - ${sessionMovedText}`, 409, { error: sessionMovedText, sessionChanged: true });
+  }
 }
 
 /** Selects the mailbox every scoped request follows; "" is the primary. */
@@ -102,6 +145,7 @@ export function mailboxHeaders(id: string): Record<string, string> {
 }
 
 async function requestResponse(path: string, init?: RequestInit, capturedCsrfToken?: string): Promise<Response> {
+  refuseMovedRequest(path);
   const method = (init?.method ?? "GET").toUpperCase();
   const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
   const mailbox = MAILBOX_HEADER in headers ? headers[MAILBOX_HEADER] : mailboxScoped.test(path) ? selectedMailbox : "";
@@ -175,7 +219,9 @@ async function requestResponse(path: string, init?: RequestInit, capturedCsrfTok
       mailboxGone(mailbox);
     }
     const message = detail ? `request failed: ${response.status} - ${detail}` : `request failed: ${response.status}`;
-    throw new HttpError(message, response.status, body);
+    const error = new HttpError(message, response.status, body);
+    if (isSessionChanged(error)) markSessionMoved();
+    throw error;
   }
   return response;
 }
@@ -271,6 +317,7 @@ export async function downloadFile(path: string, name: string): Promise<void> {
 // 401 recovery and HttpError as requestJSON. Aborting `signal` aborts it.
 export function uploadWithProgress<T>(path: string, body: Blob, onProgress: (loaded: number, total: number) => void, signal?: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    refuseMovedRequest(path);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", path);
     xhr.withCredentials = true;
@@ -291,7 +338,9 @@ export function uploadWithProgress<T>(path: string, body: Blob, onProgress: (loa
       try { data = JSON.parse(xhr.responseText); } catch { data = undefined; }
       if (xhr.status < 200 || xhr.status >= 300) {
         const detail = typeof data === "object" && data !== null && typeof (data as { error?: unknown }).error === "string" ? (data as { error: string }).error : "";
-        reject(new HttpError(detail ? `request failed: ${xhr.status} - ${detail}` : `request failed: ${xhr.status}`, xhr.status, data));
+        const error = new HttpError(detail ? `request failed: ${xhr.status} - ${detail}` : `request failed: ${xhr.status}`, xhr.status, data);
+        if (isSessionChanged(error)) markSessionMoved();
+        reject(error);
         return;
       }
       resolve(data as T);
