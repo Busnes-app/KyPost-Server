@@ -1,7 +1,6 @@
 package processor
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"mime"
@@ -91,6 +90,8 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	// and armored ciphertext payload) before switching to header-only sorting.
 	// Confirmed encrypted mail uses only the outer headers the server already sees:
 	// no body access, no new logging, and no content-based classification.
+	header := parsed.Header
+	o := parsed.Overview
 	encrypted := parsed.Content.PGPEncrypted
 	if encrypted {
 		if hosted == nil && !local {
@@ -98,11 +99,6 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 		}
 		parsed = imapadapter.ParsedContent{}
 	}
-	head, err := mail.ReadMessage(bytes.NewReader(raw))
-	if err != nil {
-		return mailbox.Verdict{}, false, nil
-	}
-	o := imapadapter.OverviewFromHeaders(0, head.Header)
 	msg := imapadapter.Message{ID: "import", Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, PGPEncrypted: encrypted}
 	if !encrypted {
 		msg.Body = parsed.Text
@@ -118,7 +114,7 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 			return mailbox.Verdict{}, false, nil
 		}
 	}
-	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: head.Header}
+	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: header}
 	uc, rulesComplete, err := p.importSortContext(ctx, u.ID, forward || hosted != nil || local, local, evalInput)
 	if err != nil {
 		if errors.Is(err, errInlineRuleBudget) {
@@ -132,7 +128,7 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	uc.receiptOnly = hosted != nil || local
 	ctx, cancel := context.WithTimeout(ctx, perMessageTimeout)
 	defer cancel()
-	uc.headers = map[int]map[string][]string{0: head.Header}
+	uc.headers = map[int]map[string][]string{0: header}
 	outcome := rules.Evaluate(ctx, evalInput, uc.rules)
 	if err := ctx.Err(); err != nil {
 		return mailbox.Verdict{}, false, err
@@ -263,14 +259,14 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 		return v, true, nil
 	}
 	clean := rulesComplete && ctx.Err() == nil && !parsed.MIMEWarnings &&
-		!forbiddenForwardMIME(head.Header, parsed) && !unsafeForwardLabel(v.Folder) && !unsafeForwardLabel(v.Label) &&
+		!forbiddenForwardMIME(header, parsed) && !unsafeForwardLabel(v.Folder) && !unsafeForwardLabel(v.Label) &&
 		scanForAppImpersonation(msg.Subject, msg.Body, msg.BodyHTML).Reason == ""
 	for _, label := range v.Labels {
 		clean = clean && !unsafeForwardLabel(label)
 	}
 	if hosted != nil {
 		if clean && !discard && hosted.optional.Err() == nil {
-			v.AutoReplyPeriod = hosted.autoReply(hosted.optional, u, uc, head.Header)
+			v.AutoReplyPeriod = hosted.autoReply(hosted.optional, u, uc, header)
 		}
 	} else if !local {
 		v.ForwardClean = clean && classified
@@ -318,10 +314,13 @@ const (
 	// during MIME parsing on the synchronous local pre-sort path. Applies
 	// identically to plaintext and PGP-encrypted messages so large or
 	// structurally expensive messages defer immediately to the poller without
-	// outliving the 1.5 s whole-send budget.
-	maxInlineRawBytes       = 256 << 10
-	maxInlineHeaderBytes    = 32 << 10
-	maxInlineMIMEParts      = 64
+	// outliving the 1.5 s whole-send budget. Calibrated from CI worst-case
+	// adversarial HTML + quoted-printable + RFC 2047 timings (256 KiB / 32 KiB
+	// header / 64 parts took 629 ms under -race; 64 KiB / 8 KiB / 16 parts
+	// keeps worst-case single-recipient work well under 100 ms non-race).
+	maxInlineRawBytes       = 64 << 10
+	maxInlineHeaderBytes    = 8 << 10
+	maxInlineMIMEParts      = 16
 	maxInlinePhishScanBytes = 2 << 20
 )
 

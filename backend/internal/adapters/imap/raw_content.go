@@ -21,6 +21,8 @@ var ErrInlineParseLimit = errors.New("message exceeds inline MIME parse limits")
 // ParsedContent reuses IMAP's rendering, signer binding and PGP candidate rules
 // for permanent raw mail. It never decrypts or reconstructs signed MIME.
 type ParsedContent struct {
+	Header       mail.Header
+	Overview     Overview
 	Content      MessageContent
 	Text, HTML   string
 	Attachments  []mailmsg.Attachment
@@ -176,7 +178,7 @@ func parseRawContent(raw []byte, maxMIMEParts int) (ParsedContent, error) {
 	if body == "" && isPGPMIMERootContentType(m.Header.Get("Content-Type")) {
 		payload = pgpEnvelopePayload(e.Attachments)
 	}
-	result := ParsedContent{Content: MessageContent{Body: body, BodyMode: mode, Sender: singleMailboxSender(e), HasAttachments: len(e.Attachments) > 0, PGPEncryptedPayload: payload, PGPEncrypted: payload != "", PGPSignaturePayload: ""}, Text: text, HTML: html, Attachments: []mailmsg.Attachment{}, MIMEWarnings: len(env.Errors) > 0}
+	result := ParsedContent{Header: m.Header, Overview: overviewFromEmail(0, e), Content: MessageContent{Body: body, BodyMode: mode, Sender: singleMailboxSender(e), HasAttachments: len(e.Attachments) > 0, PGPEncryptedPayload: payload, PGPEncrypted: payload != "", PGPSignaturePayload: ""}, Text: text, HTML: html, Attachments: []mailmsg.Attachment{}, MIMEWarnings: len(env.Errors) > 0}
 	if payload != "" {
 		result.Content.HasAttachments = false
 	} else if body != "" {

@@ -312,7 +312,7 @@ func TestLocalPreSortExpensiveLegalRuleSetDefersFast(t *testing.T) {
 		}
 
 		t.Cleanup(mailbox.InstallLocalSorter(p.SortLocalIncoming))
-		largeBody := strings.Repeat("harmless filler text ", 5000) // ~105 KiB
+		largeBody := strings.Repeat("harmless filler text ", 2200) // ~46 KiB (< maxInlineRawBytes so WithinInlineBudget runs)
 		raw := importRaw("expensive-rules-test", largeBody)
 
 		sendCtx := mailbox.WithLocalSortBudget(t.Context())
@@ -920,18 +920,16 @@ func TestLocalPreSortRawHeaderAndPartBoundsTimed50Recipients(t *testing.T) {
 
 	t.Run("worst-case-under-limit-timed-50-recipients", func(t *testing.T) {
 		// Build a worst-case legal message just under all three limits:
-		//  - ~30 KiB folded RFC 2047 Subject + 32-address To header (< 32 KiB)
-		//  - 64 MIME parts (63 quoted-printable text parts + 1 HTML part
-		//    forcing html2text conversion when text is empty? Include an HTML-only
-		//    single-part sub-case AND this 64-part quoted-printable case)
-		//  - Total raw size just under maxInlineRawBytes (256 KiB).
+		//  - ~7 KiB folded RFC 2047 Subject + 32-address To header (< 8 KiB)
+		//  - 16 MIME parts (1 QP HTML part forcing html2text + 15 QP attachments)
+		//  - Total raw size just under maxInlineRawBytes (64 KiB).
 		var toAddrs []string
 		for i := range 32 {
 			toAddrs = append(toAddrs, fmt.Sprintf("\"User %02d\" <u%02d+tag@example.test>", i, i))
 		}
 		var subj strings.Builder
 		subj.WriteString("Subject: =?UTF-8?Q?worst?=")
-		for subj.Len() < 24<<10 {
+		for subj.Len() < 5600 {
 			subj.WriteString("\r\n =?UTF-8?Q?=5Fencoded=5Fword=5Fsegment=5F0123456789?=")
 		}
 		var b strings.Builder
@@ -945,16 +943,14 @@ func TestLocalPreSortRawHeaderAndPartBoundsTimed50Recipients(t *testing.T) {
 		if hdrBytes >= maxInlineHeaderBytes {
 			t.Fatalf("constructed header = %d B; want < %d B", hdrBytes, maxInlineHeaderBytes)
 		}
-		// 64 MIME parts: first part HTML (triggers html2text because there is no text/plain),
-		// remaining 63 parts quoted-printable attachments filling up to just under 256 KiB.
 		const totalParts = maxInlineMIMEParts
 		htmlChunk := "<p><b>hello</b> <a href=3D\"https://example.test/p\">world</a> &amp; more text</p>\r\n"
 		b.WriteString("--wbound\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
-		for range 750 { // ~60 KiB of valid QP HTML triggering html2text
+		for range 180 { // ~14.5 KiB of valid QP HTML triggering html2text
 			b.WriteString(htmlChunk)
 		}
 		const partHdrLen = 180
-		remPerPart := (maxInlineRawBytes-b.Len()-2048)/(totalParts-1) - partHdrLen
+		remPerPart := (maxInlineRawBytes-b.Len()-1024)/(totalParts-1) - partHdrLen
 		qpLine := strings.Repeat("=41=42=43", 8) + "=\r\n"
 		for i := 1; i < totalParts; i++ {
 			fmt.Fprintf(&b, "--wbound\r\nContent-Type: application/octet-stream; name=\"f%02d.bin\"\r\nContent-Disposition: attachment; filename=\"f%02d.bin\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n", i, i)
@@ -967,8 +963,8 @@ func TestLocalPreSortRawHeaderAndPartBoundsTimed50Recipients(t *testing.T) {
 		}
 		b.WriteString("--wbound--\r\n")
 		raw := []byte(b.String())
-		if len(raw) > maxInlineRawBytes || len(raw) < maxInlineRawBytes-16384 {
-			t.Fatalf("worst-case raw len = %d; want within [%d, %d]", len(raw), maxInlineRawBytes-16384, maxInlineRawBytes)
+		if len(raw) > maxInlineRawBytes || len(raw) < maxInlineRawBytes-8192 {
+			t.Fatalf("worst-case raw len = %d; want within [%d, %d]", len(raw), maxInlineRawBytes-8192, maxInlineRawBytes)
 		}
 
 		// Measure a single recipient first.
@@ -979,8 +975,8 @@ func TestLocalPreSortRawHeaderAndPartBoundsTimed50Recipients(t *testing.T) {
 			t.Fatalf("worst-case single recipient verdict=%+v ok=%v; want Primary", v, ok)
 		}
 		// Leave headroom for -race on CI runners while still catching regressions.
-		if singleElapsed >= 500*time.Millisecond {
-			t.Fatalf("worst-case single recipient took %s; want < 500ms", singleElapsed)
+		if singleElapsed >= 400*time.Millisecond {
+			t.Fatalf("worst-case single recipient took %s; want < 400ms", singleElapsed)
 		}
 
 		// Measure 50 recipients under the real shared WithLocalSortBudget (1.5 s).
