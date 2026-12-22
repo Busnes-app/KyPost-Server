@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -745,7 +746,9 @@ func SQLiteOnly(path string) error {
 
 // OnlySession refuses while any session but this process's own, which carry name as their
 // application_name, is connected to the database. A role that may not see other sessions'
-// details still sees that they exist.
+// details still sees that they exist. Sessions a stopped process or PgBouncer leaves behind
+// (its login query runs in this database, and it closes one a second after its last use) get
+// onlySessionWait to go.
 func OnlySession(ctx context.Context, name string) error {
 	cat, err := root(ctx)
 	if err != nil {
@@ -756,17 +759,28 @@ func OnlySession(ctx context.Context, name string) error {
 		return scrub(err, current().url)
 	}
 	if own != name {
-		return errors.New("the database URL sets its own application_name; remove it so that this command can tell its sessions from others")
+		return errors.New("the database URL or the pooler sets another application_name; remove it so that this command can tell its sessions from others")
 	}
-	var others int
-	var roles string
-	// Background workers have no role; a pooler or a monitor counts as somebody else.
-	if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT usename::text, ', '), '') FROM pg_stat_activity
+	for deadline := time.Now().Add(onlySessionWait); ; {
+		var others int
+		var roles string
+		// Background workers have no role; a pooler or a monitor counts as somebody else.
+		if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT usename::text, ', '), '') FROM pg_stat_activity
  WHERE datname = current_database() AND usesysid IS NOT NULL AND application_name IS DISTINCT FROM ?`, name).Scan(&others, &roles); err != nil {
-		return scrub(err, current().url)
+			return scrub(err, current().url)
+		}
+		if others == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%d other sessions are connected to this database (roles: %s); stop every KyPost process and close them first", others, roles)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
-	if others != 0 {
-		return fmt.Errorf("%d other sessions are connected to this database (roles: %s); stop every KyPost process and close them first", others, roles)
-	}
-	return nil
 }
+
+const onlySessionWait = 10 * time.Second

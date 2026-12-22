@@ -60,8 +60,10 @@ and every device, session and permission removed since the backup is valid again
 Run `kypost-server fence-restored-database` after **every** such restore, before
 any KyPost process starts. Nothing refuses a start without it yet.
 
-1. Keep every KyPost process stopped (servers, workers, MX hosts), and any
-   pooler or monitor disconnected from the database.
+1. Keep every KyPost process stopped (servers, workers, MX hosts), and keep
+   monitors and `psql` out of the database. PgBouncer may stay: the command waits
+   10 seconds for what it or a stopped process leaves behind, so it needs a short
+   `server_lifetime` for this database.
 2. With the cell's own environment, keys and image version, run
    `kypost-server fence-restored-database`. It changes nothing, prints a report
    and exits non-zero. Keep the report: it holds lists the next step removes.
@@ -71,7 +73,9 @@ any KyPost process starts. Nothing refuses a start without it yet.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
    Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
    challenge, evidence, repair, release. It is refused until KyIdentity has
-   answered since the restore. Remove the variable again afterwards.
+   answered since the restore. Afterwards stop KyPost, remove the variable, run
+   `kypost-server accept-replica-config` (it is a setting every replica must
+   share) and start again.
 5. Add back what the report lists, and re-check what it says it does not cover.
 
 It refuses, changing nothing, when another session is connected, when `--confirm`
@@ -99,7 +103,7 @@ The report (IDs, counts and public keys; no address, subject or secret):
   after the backup can appear again.
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
-restore to mail received and sent, on a throwaway database.
+restore to mail received and sent and through PgBouncer, on a throwaway database.
 
 ### Body size histogram
 

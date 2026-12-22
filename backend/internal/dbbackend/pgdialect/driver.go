@@ -230,6 +230,12 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	pc.BeforeClose = func(c *pgx.Conn) {
 		connStates.Delete(c)
 	}
+	fullReset := resetSQL
+	if name := cfg.RuntimeParams["application_name"]; name != "" {
+		// RESET ALL goes back to the value the server session started with. Behind PgBouncer
+		// that is not this client's name, and dbbackend.OnlySession tells sessions by it.
+		fullReset += `; SELECT set_config('application_name', '` + strings.ReplaceAll(name, "'", "''") + `', false)`
+	}
 	pc.AfterRelease = func(c *pgx.Conn) bool {
 		var mode int32
 		var retire bool
@@ -257,7 +263,7 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		sqlText := resetSQL
+		sqlText := fullReset
 		if mode == 1 {
 			sqlText = lightResetSQL
 			lightResetCount.Add(1)
