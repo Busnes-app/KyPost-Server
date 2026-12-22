@@ -368,7 +368,7 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   every mailbox-writing process: `app.Run` and the receiving runtime). That covers
   native SMTP, relay, the Cloudflare pickup, multi-mode obligations, quarantine
   release and mbox/EML/zip/IMAP imports. Drafts and Sent copies are not incoming
-  mail and are unchanged. The seal (`processor.IncomingSeal`) resolves the owner's
+  mail; they are sealed as [own copies](#own-copies). The seal (`processor.IncomingSeal`) resolves the owner's
   account by its frozen issuer and subject and encrypts with
   `pgpmail.EncryptStoredMIME`: the complete original message inside, a placeholder
   outer subject, routing headers outside. At the hosted edge, `pgpmail.EncryptArrivalMIME`
@@ -424,7 +424,8 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   key, the daemon's backlog sweep (`Poller.sealBacklog`) encrypts that mail in
   place in every folder, up to 100 messages per mailbox each tick, resuming from a
   cursor bound to the mailbox's source. Only received and imported mail is swept;
-  drafts and Sent copies are left as they are. A message moved or deleted while a
+  drafts and Sent copies stored before own copies were sealed are left as they are. A
+  message moved or deleted while a
   tick runs ends that tick without advancing the cursor, so it is never skipped.
   Each batch takes its own hold on the key before reading it and keeps it through
   its commits, so the key cannot be deleted or replaced while mail is encrypted to
@@ -608,6 +609,60 @@ return that string as `messageId`; external IMAP responses retain a numeric UID.
 Stale/foreign/bare native IDs return 400 before MIME lookup; refresh the mailbox.
 See [wire contract](PLATFORM_BASELINE.md#7-inbox-listing-and-message-bodies) and
 [implementation checks](TURNKEY_MAIL_PHASE1.md#native-incoming-encryption-recovery).
+
+## Own copies
+
+The Sent and Drafts copies an account stores of its own mail go through the same
+installed seal as received mail (`mailbox.sealOwnCopy`), whatever route wrote them:
+the plain send route, scheduled and held sends, auto-replies, calendar and pulse
+mail, paired devices and shared mailboxes. A copy a client already encrypted is
+stored as it is. An account without its own key is unchanged.
+
+- The incoming-encryption policy does not apply to own copies.
+- An end-to-end encrypted account whose key is not usable keeps no copy: the plain
+  route answers 409 (`keyNeeded`) before anything goes out. A calendar reply and an
+  auto-reply still go: their copy waits in the outbox under the server's key, retried
+  with pauses from a minute up to six hours. So does a copy with no room, not even
+  for a note. Seven days after queueing the copy goes, and the job keeps only its
+  receipt and, until it is delivered, a notice for the account: the recipients, the
+  date and the reason, not the subject. If the mailbox has no room for the notice
+  either, it waits with the same pauses and arrives once. Calendar invitations and pulse mail written straight
+  to Sent go without a stored copy, and the server logs their IDs.
+- An own copy always needs the account's own key. In a shared mailbox the members'
+  keys are added to the owner's, never used instead of it, and members get no
+  access to the owner's drafts and Sent copies, saved, filed or imported.
+- An import into Sent or Drafts is an own copy too and is sealed whatever the policy.
+- Whether a copy is sealed is decided first: a copy already encrypted (PGP/MIME) or
+  one the seal leaves as it is (no key) is stored byte for byte. A copy that is sealed
+  and would exceed the room it has leaves out its largest files first, each replaced
+  by a short note naming it. A signed or encrypted part is never entered: it stays
+  whole or is replaced whole by a note, with its text above the note. If even the
+  text is too large, the routing headers and a note remain. The plain route's
+  response says so (`warning`).
+- The outbox holds the sealed upper bound for a Sent copy when the mailbox has it,
+  else what is free, never refusing more than a plain copy would; the filed copy fits
+  what was held plus what the mailbox and the organisation have free, so neither goes
+  over its quota.
+- One seal over 8 MiB runs at a time per process.
+- The subject column holds the placeholder; Message-ID, In-Reply-To and References
+  stay outside the seal, so threading is unchanged.
+- Not covered: a replica running an earlier version still stores readable own
+  copies until it is updated, so the pass that seals existing copies runs only once
+  every replica is updated.
+
+### Copies in an outside mailbox (IMAP)
+
+KyPost seals the copies it stores itself, for accounts with client protection. When a
+self-hosted KyPost files a copy in an outside IMAP mailbox instead, the Sent copy of
+ordinary, unencrypted mail stays readable there, so that provider and the account's
+other mail apps can read it (owner, 2026-12-22). The Sent copy of a message sent
+encrypted is filed encrypted, or not at all.
+
+Drafts filed there follow the same rules as KyPost's own. With client protection only
+a draft the client encrypted is accepted; a plaintext one is refused (409). Without it
+a draft is filed as written, except one marked Encrypt (`encrypt: true` in the request)
+that is not encrypted: it is refused for every account. A client that does not send the
+field yet must refuse such a draft itself.
 
 ## Status
 
