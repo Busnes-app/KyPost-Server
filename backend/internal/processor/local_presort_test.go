@@ -413,6 +413,94 @@ func TestPollerReloadStampOrderingAndMonotonicCallback(t *testing.T) {
 	}
 }
 
+// A local message matching a system-notice/app-impersonation lure AND an
+// archive rule must defer to the poller so the warning keyword and audit
+// decision are applied before the archive rule files the message.
+func TestLocalPreSortDefersNoticeLureToPollerBeforeArchiveRule(t *testing.T) {
+	p, uc, _ := incomingPollerForTest(t)
+	if _, err := p.users.ClearPGPIdentity(uc.id, nil); err != nil {
+		t.Fatal(err)
+	}
+	const issuer = "https://identity.example.test"
+	if err := p.users.LinkSSOIssuer(issuer, uc.id, "alice-sub", "alice", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	owner := mailbox.Owner{Issuer: issuer, Subject: "alice-sub", Mailbox: uc.id}
+	p.DisableAISorting()
+	t.Cleanup(mailbox.InstallLocalSorter(p.SortLocalIncoming))
+
+	rs, err := p.userRulesStore(uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rs.Upsert(rules.Rule{
+		Name:    "archive-notices",
+		Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "subject", Comparator: "contains", Value: "Message rejected"}}},
+		Actions: []rules.Action{{Type: "archive"}, {Type: "stop"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), owner, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	client, err := mailbox.NewClient(store, "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc.mail, uc.mailbox, uc.primary, uc.encryptIncoming = client, uc.id, uc.store, false
+	uc.rules, _ = p.checkedRules(uc.id)
+
+	ctx := t.Context()
+	raw := []byte("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Message rejected: too large to process\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\nnotice body\r\n")
+	if v, ok := mailbox.SortLocal(ctx, owner, raw); ok {
+		t.Fatalf("expected notice lure to defer to poller, got verdict=%+v", v)
+	}
+	if _, err := store.Import(ctx, mailbox.Receipt{
+		Gateway:    mailbox.LocalDeliveryGateway,
+		Delivery:   "notice-lure:0",
+		Sender:     "bob@example.com",
+		Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}},
+	}, bytes.NewReader(raw)); err != nil {
+		t.Fatal(err)
+	}
+
+	unread, _, err := client.ListUnreadInbox(ctx, "")
+	if err != nil || len(unread) != 1 {
+		t.Fatalf("expected deferred message unread in INBOX: unread=%+v err=%v", unread, err)
+	}
+	res := p.processBatch(ctx, uc, unread, nil, false, nil)
+	if res.failed != 0 || res.ledgerErr != nil {
+		t.Fatalf("processBatch failed: %+v", res)
+	}
+	p.recordFiledVerdicts(ctx, uc)
+
+	archived, err := store.List(ctx, "Archive/2026", 0, 10)
+	if err != nil || len(archived) != 1 {
+		t.Fatalf("archived messages = %+v, err=%v; want 1 archived message", archived, err)
+	}
+	if !hasPhishKeyword(archived[0].Labels) {
+		t.Fatalf("archived message labels = %v; want %s keyword", archived[0].Labels, phishKeyword)
+	}
+	decisions, err := uc.store.DecisionsStrict(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAudit := false
+	for _, d := range decisions {
+		if d.Status == decisionStatusFlaggedPhishing && strings.Contains(d.Detail, reasonSystemNotice) {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected %s audit decision, got %+v", decisionStatusFlaggedPhishing, decisions)
+	}
+}
+
 func TestLocalPreSortTimeoutAndCorruptRulesFallBackUnlabelled(t *testing.T) {
 	p, uc, owner, _, _, _, _, _ := importSortFixture(t)
 

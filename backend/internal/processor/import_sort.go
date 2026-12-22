@@ -101,6 +101,15 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 		msg.BodyHTML = parsed.HTML
 		msg.HasAttachments = parsed.Content.HasAttachments
 	}
+	if local && !encrypted {
+		// Defer oversized or system-notice/app-impersonation matches to the
+		// poller's scan-before-rules path so warning keywords and audit
+		// decisions are applied before any archive/move/read rule runs.
+		if len(msg.Subject)+len(msg.Body)+len(msg.BodyHTML) > maxInlinePhishScanBytes ||
+			scanForAppImpersonation(msg.Subject, msg.Body, msg.BodyHTML).Reason != "" {
+			return mailbox.Verdict{}, false, nil
+		}
+	}
 	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: head.Header}
 	uc, rulesComplete, err := p.importSortContext(ctx, u.ID, forward || hosted != nil || local, local, evalInput)
 	if err != nil {
@@ -291,6 +300,8 @@ func unsafeForwardMediaType(media string) bool {
 	}
 	return false
 }
+
+const maxInlinePhishScanBytes = 2 << 20
 
 var errInlineRuleBudget = errors.New("inline rule budget exceeded")
 
