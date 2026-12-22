@@ -59,7 +59,7 @@ const (
 	nativeSetupTokenPrefix = "kyp_setup_"
 	nativeSetupTokenTTL    = 5 * time.Minute
 
-	// Per-address limits, keyed by the iphash bucket (ssoClient: IPv4, or IPv6 /64), in memory:
+	// Per-address limits, keyed by the iphash bucket (limiterAddr: IPv4, or IPv6 /64), in memory:
 	// the start allows 300/min so an office behind one NAT address signs in (it stores nothing,
 	// so this only bounds CPU); the exchange, which registers a device, stays at 20/min;
 	// keyring binding at 10/min per credential.
@@ -298,7 +298,7 @@ func (s *Server) handleNativeOIDCStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.nativeStartLimiter != nil {
-		if ok, wait := s.nativeStartLimiter.allow(s.ssoClient(r)); !ok {
+		if ok, wait := s.nativeStartLimiter.allow(s.limiterAddr(r)); !ok {
 			writeRetryAfterRateLimit(w, wait)
 			return
 		}
@@ -382,7 +382,7 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.nativeExchangeLimiter != nil {
-		if ok, wait := s.nativeExchangeLimiter.allow(s.ssoClient(r)); !ok {
+		if ok, wait := s.nativeExchangeLimiter.allow(s.limiterAddr(r)); !ok {
 			writeRetryAfterRateLimit(w, wait)
 			return
 		}

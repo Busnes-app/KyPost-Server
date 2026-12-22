@@ -40,6 +40,8 @@ export type MimeAttachment = {
 export type ProtectedHeaders = {
   classicalRecipients?: string;
   subject?: string;
+  /** A protected From, when the sender put one inside; the inbox list takes only its name. */
+  from?: string;
   to?: string;
   cc?: string;
   bcc?: string;
@@ -456,7 +458,7 @@ function readProtectedHeaders(headers: Map<string, string>): ProtectedHeaders {
   const out: ProtectedHeaders = {};
   const classical = headers.get("x-kypost-classical-recipients");
   if (classical) out.classicalRecipients = classical;
-  for (const name of ["subject", "to", "cc", "bcc"] as const) {
+  for (const name of ["subject", "from", "to", "cc", "bcc"] as const) {
     const value = headers.get(name);
     if (value !== undefined) out[name] = decodeRFC2047(value);
   }

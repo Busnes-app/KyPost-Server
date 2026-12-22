@@ -34,6 +34,11 @@ func TestHostedBuildRun(t *testing.T) {
 			t.Errorf("%s: %v", cmd, err)
 		}
 	}
+	// body-size-histogram runs in the hosted build: past the gate, its bad flag is refused
+	// before any database connection.
+	if err := Run([]string{"body-size-histogram", "-no-such-flag"}); err == nil || err.Error() != histogramUsage {
+		t.Errorf("body-size-histogram: %v", err)
+	}
 }
 
 // A hosted server mode refuses the Ky web app before anything else runs, and lets the Krotri

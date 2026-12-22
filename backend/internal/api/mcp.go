@@ -122,7 +122,7 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 			mcpChallenge(w)
 			return
 		}
-		ipKey := lockoutKeyForIP(clientIP(r))
+		ipKey := s.limiterAddr(r)
 		allowed, retryAfter, strike := s.mcpLockout.tryAttempt(ipKey)
 		if !allowed && strike.unavailable {
 			writeUnavailable(w)

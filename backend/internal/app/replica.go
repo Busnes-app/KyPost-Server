@@ -131,11 +131,9 @@ func runMailRuntime(owned context.Context, d runDeps) {
 const coordinationCleanupInterval = 10 * time.Minute
 
 // cleanCoordination deletes expired shared windows, challenges, replay IDs, sessions and
-// one-time authority, on PostgreSQL.
+// one-time authority. SQLite runs it too: the receiving probe budget writes security_windows
+// on either backend, and its stored sources must go within probeRetention.
 func cleanCoordination(ctx context.Context, st *state.Store, report func(error)) {
-	if !dbbackend.Postgres() {
-		return
-	}
 	t := time.NewTicker(coordinationCleanupInterval)
 	defer t.Stop()
 	for {

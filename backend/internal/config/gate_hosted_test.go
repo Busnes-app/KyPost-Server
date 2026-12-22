@@ -44,7 +44,8 @@ func TestHostedBuildCommands(t *testing.T) {
 	t.Setenv("KYPOST_TENANCY", "multi")
 	t.Setenv("KYPOST_NATIVE_MAIL", "true")
 	for _, args := range [][]string{nil, {"--mode", "server"}, {"--mode", "daemon"}, {"-mode", "bootstrap-admin"},
-		{"receiving", "serve", "--tls"}, {"receiving", "gateway"}, {"accept-replica-config", "x"}, {"migrate-native"}} {
+		{"receiving", "serve", "--tls"}, {"receiving", "gateway"}, {"accept-replica-config", "x"}, {"migrate-native"},
+		{"body-size-histogram", "-corpus", "synthetic"}} {
 		if err := HostedCommand(args); err != nil {
 			t.Errorf("%q: %v", args, err)
 		}

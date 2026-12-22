@@ -73,12 +73,18 @@ func Tenancy() (mode, staffOrg string, err error) {
 		if s3Set() {
 			return "", "", errors.New("KYPOST_S3_* is set, but KYPOST_TENANCY is not multi: a self-hosted install keeps message bodies in its database")
 		}
+		if strings.TrimSpace(os.Getenv("KYPOST_BODY_OBJECT_THRESHOLD")) != "" {
+			return "", "", errors.New("KYPOST_BODY_OBJECT_THRESHOLD is set, but KYPOST_TENANCY is not multi: a self-hosted install keeps message bodies in its database")
+		}
 		return TenancySingle, "", nil
 	case TenancyMulti:
 		if !ValidOrgID(staffOrg) {
 			return "", "", errors.New("KYPOST_TENANCY=multi requires KYPOST_STAFF_ORG_ID, the staff org's id as a lowercase UUID")
 		}
 		if _, err := Cells(cells); err != nil {
+			return "", "", err
+		}
+		if _, err := ObjectThreshold(); err != nil {
 			return "", "", err
 		}
 		return TenancyMulti, staffOrg, nil

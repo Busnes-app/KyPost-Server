@@ -298,7 +298,7 @@ func TestSSOStateSharedRowCarriesNoAddress(t *testing.T) {
 		t.Fatalf("shared writes = %d, want 1", len(rows.puts))
 	}
 	p := rows.puts[0]
-	hash := srv.ssoClient(req)
+	hash := srv.limiterAddr(req)
 	if !strings.HasPrefix(p.key, "sso-state:") || p.owner != "" || p.data != "{}" {
 		t.Fatalf("sso-state row = %+v, want key sso-state:<state>, no owner, data {}", p)
 	}

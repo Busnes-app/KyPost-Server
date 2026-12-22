@@ -16,7 +16,7 @@ const (
 	powChallengeWindowLen = time.Minute
 )
 
-// newPowChallengeLimiter meters challenges per client IP (lockoutKeyForIP):
+// newPowChallengeLimiter meters challenges per client address (limiterAddr):
 // powChallengeBurst at once, refilling powChallengeBurst per window. At most
 // twice the burst in any one window, the same ceiling the fixed window had.
 func newPowChallengeLimiter() *keyedLimiter {

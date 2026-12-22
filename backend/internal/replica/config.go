@@ -95,6 +95,9 @@ var PerHost = []string{
 	"CLASSIFY_PACE_MS", "EMBED_MODEL_DIR", "EMBED_MIN_CONFIDENCE",
 	"KYPOST_RECEIVING_CONCURRENCY", "KYPOST_RECEIVING_IP_CONCURRENCY", "KYPOST_RECEIVING_RATE_PER_MINUTE",
 	"KYPOST_RECEIVING_IP_RATE_PER_MINUTE", "KYPOST_BACKUP_SCRATCH_DIR", "KYPOST_RESTIC_BINARY",
+	// Only where a replica places new bodies: every body resolves through its bodies row, so
+	// replicas that differ store differently but read alike (CONFIGURATION.md asks for one value).
+	"KYPOST_BODY_OBJECT_THRESHOLD",
 	// Process-local database pool tuning (API, daemon, and receiving size pools independently;
 	// KYPOST_DATABASE_MAX_CONN_LIFETIME cannot be disabled — startup enforces 10s..24h).
 	"KYPOST_DATABASE_URL", "KYPOST_RECEIPT_SIGNER_DATABASE_URL", "KYPOST_DATABASE_URL_FILE", "KYPOST_DATABASE_POOL_SIZE", "KYPOST_DATABASE_MIN_CONNS", "KYPOST_DATABASE_MAX_CONN_LIFETIME", "PGSSLMODE", "BOOTSTRAP_ADMIN_USER", "BOOTSTRAP_ADMIN_PASS",

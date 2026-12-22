@@ -271,22 +271,13 @@ func (s *Server) ssoStartLimited(w http.ResponseWriter, r *http.Request, route s
 	if s.officeDraw(r, s.officeLoginParams) {
 		return false
 	}
-	ok, wait := s.ssoStartLimiter.allow(route + ":" + s.ssoClient(r))
+	ok, wait := s.ssoStartLimiter.allow(route + ":" + s.limiterAddr(r))
 	if ok {
 		return false
 	}
 	w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 	http.Error(w, "too many sign-in attempts right now, try again shortly", http.StatusTooManyRequests)
 	return true
-}
-
-// ssoClient is the caller's address bucket (IPv4, or IPv6 /64) as an ephemeral keyed
-// hash, for the in-memory SSO start accounting; the address itself is never kept.
-func (s *Server) ssoClient(r *http.Request) string {
-	if s.ipHasher == nil {
-		return ""
-	}
-	return s.ipHasher.HashBucket(clientIP(r))
 }
 
 // ssoMetered is ssoRateLimited without the office-network exemption, for the
@@ -303,7 +294,7 @@ func (s *Server) ssoMeter(w http.ResponseWriter, r *http.Request) (bool, int64) 
 	if s.loginParamsLimiter == nil {
 		return false, 0
 	}
-	ok, wait, gen := s.loginParamsLimiter.allowGen(lockoutKeyForIP(clientIP(r)))
+	ok, wait, gen := s.loginParamsLimiter.allowGen(s.limiterAddr(r))
 	if ok {
 		return false, gen
 	}
@@ -400,7 +391,7 @@ func (s *Server) handleSSOLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slot, err := s.ssoStates.reserve(s.ssoClient(r), time.Now())
+	slot, err := s.ssoStates.reserve(s.limiterAddr(r), time.Now())
 	if err != nil {
 		code, retry := http.StatusTooManyRequests, "60"
 		if errors.Is(err, errSSOPendingFull) {
@@ -492,7 +483,7 @@ func (s *Server) handleSSOLinkStart(w http.ResponseWriter, r *http.Request) {
 	if u.TOTPEnabled && !s.confirmSecondFactor(w, r, u, strings.TrimSpace(req.Code)) {
 		return
 	}
-	s.passwordChangeLockout.recordSuccess(stepUpLockoutKey(ac.UserID, r))
+	s.passwordChangeLockout.recordSuccess(s.stepUpLockoutKey(ac.UserID, r))
 	s.mfaLockout.recordSuccess(ac.UserID)
 
 	// The flow is built BEFORE the grant, so a failure here — discovery, PKCE,

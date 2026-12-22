@@ -257,7 +257,7 @@ func (s *Server) confirmForwardingActor(w http.ResponseWriter, r *http.Request, 
 	if !s.confirmAccountCredentialNoRecord(w, r, u.ID, c.AuthSecret) || u.TOTPEnabled && !s.confirmSecondFactor(w, r, u, strings.TrimSpace(c.Code)) {
 		return false
 	}
-	s.passwordChangeLockout.recordSuccess(stepUpLockoutKey(u.ID, r))
+	s.passwordChangeLockout.recordSuccess(s.stepUpLockoutKey(u.ID, r))
 	s.mfaLockout.recordSuccess(u.ID)
 	return true
 }
@@ -305,7 +305,7 @@ func (s *Server) handleForwardingConfirm(w http.ResponseWriter, r *http.Request)
 		invalid()
 		return
 	}
-	if ok, _ := s.forwardConfirmLimiter.allow(lockoutKeyForIP(clientIP(r))); !ok {
+	if ok, _ := s.forwardConfirmLimiter.allow(s.limiterAddr(r)); !ok {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}

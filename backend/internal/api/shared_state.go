@@ -46,6 +46,7 @@ func (s *Server) UseSharedState(st *state.Store) {
 		"login": s.loginLockout, "review-pairing": s.reviewPairingLockout, "login-ip": s.loginIPLockout,
 		"mcp-ip": s.mcpLockout, "mcp-user": s.mcpUserLockout, "mfa": s.mfaLockout,
 		"password-change": s.passwordChangeLockout, "imap-login": s.imapLoginLockout, "device": s.deviceLockout,
+		"account-friction": s.accountFriction, "account-friction-any": s.accountFrictionAny,
 	} {
 		l.shared, l.name = st, "lockout:"+name
 	}
@@ -72,12 +73,18 @@ func (s *Server) UseSharedState(st *state.Store) {
 	s.powDifficulty.shared = st
 }
 
-// sharedKey is how a lockout or budget key is stored: hashed, so no username, address or
-// NUL separator reaches the table, and every key is one length.
+// sharedKey is how a lockout or budget key is stored: hashed, so no username or NUL
+// separator reaches the table, and every key is one length. Per-address parts are already
+// limiterAddr tokens, so the hash never covers an address.
+//
+// sharedKeyTag marks keys written since then. Older versions hashed raw addresses, which
+// SHA-256 alone does not hide; pgSchema purges every untagged lockout, budget and meter key.
 func sharedKey(name, key string) string {
 	sum := sha256.Sum256([]byte(key))
-	return name + ":" + hex.EncodeToString(sum[:])
+	return name + ":" + sharedKeyTag + hex.EncodeToString(sum[:])
 }
+
+const sharedKeyTag = "k2:"
 
 // pairingLockWait bounds waiting for a user's pairing lock: another replica's revocation or
 // approval holds it for at most a few file and database writes.
