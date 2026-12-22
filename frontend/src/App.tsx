@@ -508,8 +508,16 @@ export function App() {
     // A held send's copy for reopening is the same kind of buffer. The
     // server still holds and sends it.
     compose.resetHeldSends();
+    // An open compose window and its attachments close before the binding
+    // goes, so nothing can show or autosave them under the next account.
+    compose.closeComposeWindow();
     bindSessionUser("");
     setAuth({ authenticated: false, locallySignedOut: true });
+    // Then a fresh page, so nothing else of the account signed out stays in
+    // memory (an open message, a search, contacts, any screen's state) for
+    // whoever signs in next in this tab. signedOut keeps a hosted sign-in
+    // from starting again by itself.
+    window.location.assign("/login?signedOut=1");
   }
 
   // This tab's mail and decrypted key close; the screen replaces the app.
@@ -521,7 +529,8 @@ export function App() {
 
   // When the tab is shown or focused again: a signed-out page must not stay up
   // over a live session (another tab may have signed in meanwhile), so it asks
-  // once more and opens the app if the browser is signed in; an open mailbox
+  // once more and, if the browser is signed in, reloads: a fresh page, with
+  // nothing in memory from the account signed out here; an open mailbox
   // whose session another tab is signing out (the flag holds its mark) closes.
   const signedOutPage = auth !== null && !auth.authenticated && !auth.exportOnly && !signOutState;
   const openMark = auth?.authenticated && !signOutState ? (auth.sessionMark ?? "") : "";
@@ -529,7 +538,7 @@ export function App() {
     if (openMark && signOutFlag() === openMark) closeForSignOut("notYet");
     if (!signedOutPage) return;
     getJSON<AuthState>("/api/auth/me").then((next) => {
-      if (next.authenticated) void loadAuth();
+      if (next.authenticated) window.location.reload();
     }, () => {});
   });
   const watchOnShow = signedOutPage || openMark !== "";

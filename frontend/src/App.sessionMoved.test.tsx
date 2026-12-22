@@ -111,7 +111,9 @@ it("does not sign out the account another tab signed in, and keeps its sign-in s
   const signOut = (await screen.findAllByRole("button", { name: "Sign out" }, { timeout: 5000 }))[0];
   me = asB; // another tab signs in as B; this one has not noticed yet
   await userEvent.click(signOut);
-  expect((await screen.findAllByText(moved)).length).toBeGreaterThan(0);
+  // Whichever notices first: a poll marks the tab moved (the notice), or the
+  // sign-out itself is refused (its "Not signed out." screen).
+  expect((await screen.findAllByText(new RegExp(`${moved.source}|^Not signed out\\.$`))).length).toBeGreaterThan(0);
   const logout = calls.filter((c) => c.url === "/api/auth/logout");
   expect(logout.every((c) => c.headers["X-KyPost-User"] === "user-a")).toBe(true);
   expect(wipeSeedByScan).not.toHaveBeenCalled();

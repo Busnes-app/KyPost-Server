@@ -8,13 +8,19 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
-const { wipeSeedByScan, forgetHostedKeyring, clearPGPSession, clearDraftSnapshot } = vi.hoisted(() => ({
+const { wipeSeedByScan, forgetHostedKeyring, clearPGPSession, clearDraftSnapshot, compose } = vi.hoisted(() => ({
+  compose: { current: null as null | ReturnType<typeof import("./hooks/useCompose").useCompose> },
   wipeSeedByScan: vi.fn(async () => {}),
   forgetHostedKeyring: vi.fn(async () => {}),
   clearPGPSession: vi.fn(),
   clearDraftSnapshot: vi.fn(),
 }));
 vi.mock("./app/draftAutosave", async (original) => ({ ...(await original<object>()), clearDraftSnapshot }));
+// The real compose hook, kept where a test can fill in a draft.
+vi.mock("./hooks/useCompose", async (original) => {
+  const real = await original<typeof import("./hooks/useCompose")>();
+  return { ...real, useCompose: (...args: Parameters<typeof real.useCompose>) => (compose.current = real.useCompose(...args)) };
+});
 vi.mock("./lib/pgpSession", () => ({
   subscribePGPSession: () => () => {},
   loadPGPSession: async () => ({ bootstrap: null, unlocked: false }),
@@ -27,10 +33,14 @@ vi.mock("./lib/pgpSession", () => ({
 }));
 vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeSeedByScan, forgetHostedKeyring }));
 vi.mock("./pages/EncryptionSetupPage", () => ({ EncryptionSetupPage: () => <p>Mailbox open</p> }));
-// Like the real page, it sends a signed-in visitor on to the mail.
+// Like the real page, it sends a signed-in visitor on to the mail; Sign in
+// stands for a sign-in through its form.
 vi.mock("./pages/LoginPage", async () => {
   const { Navigate } = await import("react-router");
-  return { LoginPage: ({ auth }: { auth: { authenticated: boolean } }) => auth.authenticated ? <Navigate to="/read" replace /> : <p>Sign-in page</p> };
+  return {
+    LoginPage: ({ auth, onAuthChanged }: { auth: { authenticated: boolean }; onAuthChanged: () => void }) =>
+      auth.authenticated ? <Navigate to="/read" replace /> : <><p>Sign-in page</p><button type="button" onClick={onAuthChanged}>Sign in</button></>,
+  };
 });
 
 const json = (status: number, body: unknown) => ({
@@ -46,6 +56,8 @@ const asB = { authenticated: true, userId: "user-b", username: "bea", role: "use
 let me: Record<string, unknown> | "down" | 403;
 let logout: (headers: Record<string, string>) => Response | "down" | "never";
 let calls: Call[];
+let assign: ReturnType<typeof vi.fn>;
+let reload: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   vi.resetModules(); // the client's binding is module state; each test starts a fresh tab
@@ -57,6 +69,10 @@ beforeEach(() => {
   clearPGPSession.mockClear();
   clearDraftSnapshot.mockClear();
   document.cookie = "csrf_token=csrf; Path=/";
+  // A confirmed sign-out, and a signed-out page over a live session, load a fresh page.
+  assign = vi.fn();
+  reload = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign, reload });
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const headers = (init?.headers ?? {}) as Record<string, string>;
     calls.push({ url, headers });
@@ -118,6 +134,7 @@ for (const [name, failure] of [["a 503", () => json(503, { error: "unavailable" 
     logout = () => json(200, { ok: true });
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Sign-in page")).toBeTruthy();
+    expect(assign).toHaveBeenCalledWith("/login?signedOut=1");
     const retry = logoutCalls()[1];
     expect(retry.headers["X-KyPost-User"]).toBe("user-a"); // still bound until confirmed
     expect(retry.headers["X-KyPost-Session"]).toBe(markA);
@@ -233,16 +250,70 @@ it("signs out even when dropping the push subscription hangs", async () => {
   expect(await screen.findByText("Sign-in page")).toBeTruthy();
 }, 10000);
 
-it("does not stay signed out over a live session: it asks again when the tab is shown", async () => {
+it("does not stay signed out over a live session: it reloads when the tab is shown", async () => {
+  logout = () => {
+    me = { authenticated: false };
+    return json(200, { ok: true });
+  };
   await renderApp();
   await signOut();
   expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(reload).not.toHaveBeenCalled(); // still signed out: stays
   me = { ...asA, sessionMark: markA2 }; // signed in again in another tab
   act(() => {
     document.dispatchEvent(new Event("visibilitychange"));
   });
-  expect(await screen.findByText("Mailbox open")).toBeTruthy();
+  await waitFor(() => expect(reload).toHaveBeenCalled());
 });
+
+const draftKeys = () => Object.keys(window.sessionStorage).filter((k) => /user-[ab]/.test(k));
+
+// A confirmed sign-out leaves nothing of the account's compose (text,
+// attachment) to show or to autosave under whoever signs in next: through
+// another tab, through this tab's sign-in form, or the same person again.
+for (const [name, next, viaForm] of [
+  ["another account through a second tab", asB, false],
+  ["another account through this tab's sign-in form", asB, true],
+  ["the same person signing in again", { ...asA, sessionMark: markA2 }, true],
+] as const) {
+  it(`keeps no draft or attachment of the account signed out for ${name}`, async () => {
+    await renderApp();
+    expect(await screen.findByText("Mailbox open", {}, { timeout: 5000 })).toBeTruthy();
+    act(() => compose.current!.openComposeWindow());
+    act(() => compose.current!.setComposeSubject("Alice's unsent draft"));
+    const files = [new File(["secret"], "secret.txt", { type: "text/plain" })];
+    await act(async () => {
+      await compose.current!.handleAttachmentPick({ target: { files, value: "" } } as never);
+    });
+    expect(compose.current!.composeAttachments).toHaveLength(1);
+    await signOut();
+    expect(await screen.findByText("Sign-in page")).toBeTruthy();
+    expect(assign).toHaveBeenCalledWith("/login?signedOut=1");
+    expect(compose.current!.composeOpen).toBe(false);
+    expect(compose.current!.composeSubject).toBe("");
+    expect(compose.current!.composeAttachments).toHaveLength(0);
+
+    me = next;
+    if (viaForm) {
+      await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      expect(await screen.findByText("Mailbox open")).toBeTruthy();
+    } else {
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => expect(reload).toHaveBeenCalled());
+    }
+    await new Promise((r) => setTimeout(r, 1200)); // past compose autosave's 1 s
+    expect(compose.current!.composeOpen).toBe(false);
+    expect(compose.current!.composeSubject).toBe("");
+    expect(screen.queryByText("secret.txt")).toBeNull();
+    expect(draftKeys()).toEqual([]);
+  }, 15000);
+}
 
 it("closes another open tab of the session being signed out when it is shown", async () => {
   await renderApp();
