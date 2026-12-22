@@ -49,3 +49,11 @@ func FakeObjectBodiesForTest(t *testing.T) (keys func(mailbox string) []string) 
 }
 
 func (s *Store) LegacyHandleForTest() error { return s.db.PingContext(context.Background()) }
+
+// SetApplyVerdictHookForTest installs a hook inside applyVerdictTx/applyVerdictShared
+// right before writing import_verdicts and returns a cleanup function.
+func SetApplyVerdictHookForTest(fn func(ctx context.Context, exec func(string) error) error) func() {
+	prev := applyVerdictTestHook
+	applyVerdictTestHook = fn
+	return func() { applyVerdictTestHook = prev }
+}

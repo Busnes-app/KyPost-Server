@@ -1,7 +1,10 @@
 package mailbox
 
 import (
+	"bytes"
 	"context"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,26 +19,148 @@ func TestSortLocalPanicRecoversAndFallsBack(t *testing.T) {
 	}
 }
 
-func TestSortLocalTimeoutBoundsSlowSorter(t *testing.T) {
+// 50 recipients under a single whole-send budget: once the shared budget is
+// spent, remaining recipients skip sorting immediately and fall back unlabelled
+// instead of paying LocalSortTimeout per recipient.
+func TestSortLocalWholeSendBudget50RecipientsSlowRules(t *testing.T) {
 	orig := LocalSortTimeout
-	LocalSortTimeout = 40 * time.Millisecond
+	LocalSortTimeout = 60 * time.Millisecond
 	t.Cleanup(func() { LocalSortTimeout = orig })
 
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	var calls atomic.Int32
+	t.Cleanup(InstallLocalSorter(func(ctx context.Context, _ Owner, _ []byte) (Verdict, bool) {
+		calls.Add(1)
+		timer := time.NewTimer(20 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return Verdict{Label: "Primary", Labels: []string{"Primary"}}, true
+		case <-ctx.Done():
+			return Verdict{}, false
+		}
+	}))
+
+	sendCtx := WithLocalSortBudget(t.Context())
+	raw := []byte("From: a@b.test\r\n\r\nhi\r\n")
+	start := time.Now()
+	sorted, unlabelled := 0, 0
+	for i := range 50 {
+		owner := Owner{Issuer: "https://id.example.test", Subject: "s", Mailbox: "m"}
+		if v, ok := SortLocal(sendCtx, owner, raw); ok {
+			if v.Label != "Primary" {
+				t.Fatalf("recipient %d: got label %q, want Primary", i, v.Label)
+			}
+			sorted++
+		} else {
+			unlabelled++
+		}
+	}
+	elapsed := time.Since(start)
+	if sorted < 1 || unlabelled < 35 {
+		t.Fatalf("50 slow recipients: sorted=%d unlabelled=%d (calls=%d); want early recipients sorted and remainder unlabelled", sorted, unlabelled, calls.Load())
+	}
+	if calls.Load() > 20 {
+		t.Fatalf("sorter invoked %d times for 50 recipients after shared budget spent; want early cutoff", calls.Load())
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("50 recipients took %s; want bounded by single whole-send budget %s", elapsed, LocalSortTimeout)
+	}
+}
+
+// A sorter that ignores ctx.Done() must not leave an abandoned goroutine holding
+// a connection, lock, or tenant scope after SortLocal returns; its late verdict
+// is discarded and subsequent recipients in the same send skip sorting.
+func TestSortLocalIgnoringCancellationNoLeakedGoroutine(t *testing.T) {
+	orig := LocalSortTimeout
+	LocalSortTimeout = 25 * time.Millisecond
+	t.Cleanup(func() { LocalSortTimeout = orig })
+
+	var inFlight atomic.Int32
+	var calls atomic.Int32
 	t.Cleanup(InstallLocalSorter(func(context.Context, Owner, []byte) (Verdict, bool) {
-		<-release // deliberately ignores ctx to prove the caller deadline still bounds delivery
+		calls.Add(1)
+		inFlight.Add(1)
+		defer inFlight.Add(-1)
+		time.Sleep(60 * time.Millisecond) // deliberately ignores ctx.Done()
 		return Verdict{Label: "Primary", Labels: []string{"Primary"}}, true
 	}))
 
-	start := time.Now()
-	v, ok := SortLocal(t.Context(), Owner{Issuer: "https://id.example.test", Subject: "s", Mailbox: "m"}, []byte("From: a@b.test\r\n\r\nhi\r\n"))
-	elapsed := time.Since(start)
+	sendCtx := WithLocalSortBudget(t.Context())
+	owner := Owner{Issuer: "https://id.example.test", Subject: "s", Mailbox: "m"}
+	raw := []byte("From: a@b.test\r\n\r\nhi\r\n")
+
+	v, ok := SortLocal(sendCtx, owner, raw)
 	if ok || v.Label != "" {
-		t.Fatalf("slow sorter returned verdict=%+v ok=%v; want zero, false", v, ok)
+		t.Fatalf("sorter ignoring cancellation returned verdict=%+v ok=%v; want zero, false", v, ok)
 	}
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("SortLocal took %s; want bounded near %s", elapsed, LocalSortTimeout)
+	if got := inFlight.Load(); got != 0 {
+		t.Fatalf("abandoned sorter still running after SortLocal returned: inFlight=%d", got)
+	}
+	// Remaining 49 recipients in the same send must immediately see the spent
+	// budget without invoking the misbehaving sorter again.
+	for range 49 {
+		if v2, ok2 := SortLocal(sendCtx, owner, raw); ok2 || v2.Label != "" {
+			t.Fatalf("post-budget recipient returned verdict=%+v ok=%v; want zero, false", v2, ok2)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("sorter called %d times after budget expired; want 1", calls.Load())
+	}
+}
+
+// If writing the optional label or import verdict fails during a same-cell local
+// delivery, delivery must NOT fail: the savepoint rolls back only the partial
+// verdict writes and stores the message cleanly unlabelled in INBOX for the poller.
+func TestLocalImportFailingVerdictWriteStillStoresUnlabelled(t *testing.T) {
+	ctx := t.Context()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	client, err := NewClient(s, "alice@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prev := applyVerdictTestHook
+	applyVerdictTestHook = func(_ context.Context, exec func(string) error) error {
+		// Execute a real failing SQL statement inside applyVerdictTx AFTER
+		// ensureLabelTx and UPDATE messages have already run, verifying both
+		// SQLite and PostgreSQL subtransaction rollback cleanly recover.
+		return exec("INSERT INTO nonexistent_verdict_fail_table VALUES (1)")
+	}
+	t.Cleanup(func() { applyVerdictTestHook = prev })
+
+	verdict := Verdict{
+		Folder: "Archive",
+		Seen:   true,
+		Label:  "Primary",
+		Labels: []string{"Primary"},
+		Detail: "sorted at import",
+	}
+	id, err := s.Import(
+		WithVerdicts(ctx, map[Owner]Verdict{testOwner: verdict}),
+		Receipt{
+			Gateway:    LocalDeliveryGateway,
+			Delivery:   "fail-verdict:0",
+			Sender:     "sender@example.test",
+			Recipients: []Recipient{{Address: "alice@example.test", Generation: 1}},
+		},
+		bytes.NewReader(testRaw),
+	)
+	if err != nil {
+		t.Fatalf("local delivery failed when verdict write failed: %v", err)
+	}
+
+	inbox, err := s.List(ctx, "INBOX", 0, 10)
+	if err != nil || len(inbox) != 1 || inbox[0].ID != id {
+		t.Fatalf("INBOX after failed verdict write = %+v, err=%v; want message %d in INBOX", inbox, err, id)
+	}
+	if inbox[0].Seen || len(inbox[0].Labels) != 0 {
+		t.Fatalf("partial verdict leaked onto stored message: seen=%v labels=%v", inbox[0].Seen, inbox[0].Labels)
+	}
+	if _, hasVerdict, err := client.ImportVerdict(ctx, id); err != nil || hasVerdict {
+		t.Fatalf("unexpected import verdict after rollback: has=%v err=%v", hasVerdict, err)
+	}
+	if hasReceipt, err := s.HasReceipt(ctx, LocalDeliveryGateway, "fail-verdict:0"); err != nil || !hasReceipt {
+		t.Fatalf("local receipt missing: has=%v err=%v", hasReceipt, err)
 	}
 }
 

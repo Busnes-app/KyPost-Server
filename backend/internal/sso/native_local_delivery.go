@@ -74,13 +74,21 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 
 	life := NewLifecycleStore(s.ConfigDir)
 
-	// Pre-delivery sorting (rules/classifier) runs outside the authority fences so
-	// no network I/O or slow rule runs while locks are held. Any fault, timeout, or
-	// panic returns ok=false so the message is stored unlabelled for the poller.
-	if previewAddr, _, aerr := life.NativeAddressForContext(deliverCtx, rcpt); aerr == nil && previewAddr.Mailbox != "" {
-		if preview, ok, merr := life.NativeMailboxAssignment(previewAddr.Mailbox); merr == nil && ok {
-			if v, sorted := mailbox.SortLocal(deliverCtx, preview.Owner, raw); sorted {
-				deliverCtx = mailbox.WithVerdicts(deliverCtx, map[mailbox.Owner]mailbox.Verdict{preview.Owner: v})
+	// Pre-delivery sorting runs outside the authority fences so slow rules never
+	// hold directory/users locks. Check personal/org sender blocks read-only FIRST
+	// so a blocked sender costs zero sort work and learns nothing from rule timing;
+	// the authoritative block check still runs under the fences below (recording
+	// mail_block_days once and closing any TOCTOU window).
+	if ctx.Err() == nil && s.Accounts != nil {
+		if previewAddr, _, aerr := life.NativeAddressForContext(deliverCtx, rcpt); aerr == nil && previewAddr.Mailbox != "" {
+			if preview, ok, merr := life.NativeMailboxAssignment(previewAddr.Mailbox); merr == nil && ok {
+				if previewUser, uerr := s.Accounts.Get(preview.UserID()); uerr == nil {
+					if blocked, berr := s.isLocalBlockedReadOnly(deliverCtx, preview, previewUser.OrgID, c.from, raw); berr == nil && !blocked {
+						if v, sorted := mailbox.SortLocal(ctx, preview.Owner, raw); sorted {
+							deliverCtx = mailbox.WithVerdicts(deliverCtx, map[mailbox.Owner]mailbox.Verdict{preview.Owner: v})
+						}
+					}
+				}
 			}
 		}
 	}
@@ -311,12 +319,23 @@ func (s NativeOutbound) isLocalBlocked(ctx context.Context, recipient NativeAssi
 	return CheckLocalMailBlock(ctx, s.StateRoot, recipient, orgID, from, raw)
 }
 
+func (s NativeOutbound) isLocalBlockedReadOnly(ctx context.Context, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
+	if s.LocalBlocked != nil {
+		return s.LocalBlocked(ctx, recipient, orgID, from, raw)
+	}
+	return checkLocalMailBlock(ctx, s.StateRoot, recipient, orgID, from, raw, false)
+}
+
 // CheckLocalMailBlock checks the optional receiving ingress store for personal or
 // org sender blocks matching (from, raw). When no receiving store has been
 // initialized anywhere, no blocks exist; any other read error is returned so the
 // delivery retries instead of skipping blocks. Matching deliveries increment mail_block_days
 // and report blocked=true so the caller drops them silently.
 func CheckLocalMailBlock(ctx context.Context, stateRoot string, recipient NativeAssignment, orgID, from string, raw []byte) (bool, error) {
+	return checkLocalMailBlock(ctx, stateRoot, recipient, orgID, from, raw, true)
+}
+
+func checkLocalMailBlock(ctx context.Context, stateRoot string, recipient NativeAssignment, orgID, from string, raw []byte, recordDrop bool) (bool, error) {
 	dir := filepath.Join(stateRoot, "receiving")
 	if dbbackend.Postgres() {
 		// Replica state is ephemeral: blocks live in Postgres, so ask the catalog.
@@ -348,8 +367,10 @@ func CheckLocalMailBlock(ctx context.Context, stateRoot string, recipient Native
 	if _, hit := blocked[recipient.Owner.Mailbox]; !hit {
 		return false, nil
 	}
-	if err := holding.RecordMailBlockDrop(ctx, scope); err != nil {
-		return false, err
+	if recordDrop {
+		if err := holding.RecordMailBlockDrop(ctx, scope); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }

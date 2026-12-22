@@ -157,10 +157,120 @@ func TestLocalAndHostedEncryptedPreSortOuterHeadersOnly(t *testing.T) {
 			// 4) Outer multipart/encrypted header with non-PGP octet-stream is not treated as encrypted.
 			nonPGP := []byte("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: notice\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"fake4\"\r\n\r\n--fake4\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--fake4\r\nContent-Type: application/octet-stream\r\n\r\nnot-a-pgp-message\r\n--fake4--\r\n")
 			v, ok = mode.run(nonPGP)
-			if !ok || strings.Contains(v.Detail, "message is encrypted") {
+			if mode.name == "local" {
+				// With AI sorting enabled on the fixture, non-encrypted mail without a
+				// stopping rule defers to the poller (ok=false) rather than taking the
+				// encrypted header-only branch or calling the classifier.
+				if ok {
+					t.Fatalf("non-PGP octet-stream on local AI-enabled fixture unexpectedly returned verdict=%+v", v)
+				}
+			} else if !ok || strings.Contains(v.Detail, "message is encrypted") {
 				t.Fatalf("non-PGP octet-stream treated as encrypted: verdict=%+v ok=%v", v, ok)
 			}
 		})
+	}
+}
+
+// Self-hosted with AI sorting on: SortLocalIncoming never invokes the classifier
+// and never commits a fallback label in place of classification (including when
+// the classifier would be rate-limited). Non-stopped plaintext is deferred to
+// the poller (ok=false), while stopping rules and confirmed encrypted mail still
+// sort deterministically.
+func TestLocalPreSortSelfHostedAISortingDefersToPoller(t *testing.T) {
+	p, uc, owner, _, _, _, calls, _ := importSortFixture(t)
+	rs, err := p.userRulesStore(uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rs.Upsert(rules.Rule{
+		Name:    "archive-stop",
+		Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "subject", Comparator: "contains", Value: "archive-now"}}},
+		Actions: []rules.Action{{Type: "archive"}, {Type: "stop"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	before := calls.Load()
+	if v, ok := p.SortLocalIncoming(t.Context(), owner, importRaw("plain-needs-ai", "hello")); ok {
+		t.Fatalf("AI-enabled local plaintext returned verdict=%+v; want ok=false (defer to poller)", v)
+	}
+	if calls.Load() != before {
+		t.Fatalf("SortLocalIncoming called classifier %d times; want 0", calls.Load()-before)
+	}
+
+	// Deterministic stopping rule still applies without touching the classifier.
+	if v, ok := p.SortLocalIncoming(t.Context(), owner, importRaw("please archive-now", "hello")); !ok || v.Folder != "Archive" {
+		t.Fatalf("stopping rule verdict=%+v ok=%v; want Folder=Archive", v, ok)
+	}
+	// Confirmed encrypted mail still pre-sorts via outer headers with 0 classifier calls.
+	enc := pgpEncryptedRaw("bob@example.com", "alice@example.com", pgpmail.OuterPlaceholderSubject, "", "opaque")
+	if v, ok := p.SortLocalIncoming(t.Context(), owner, enc); !ok || v.Label != "Primary" {
+		t.Fatalf("encrypted local verdict=%+v ok=%v; want Primary", v, ok)
+	}
+	if calls.Load() != before {
+		t.Fatalf("SortLocalIncoming called classifier %d times; want 0", calls.Load()-before)
+	}
+}
+
+// 50 recipients evaluated through real SortLocalIncoming + rules.Evaluate under
+// one shared WithLocalSortBudget: total time is bounded by the single whole-send
+// budget and remaining recipients fall back unlabelled cleanly.
+func TestLocalPreSort50RecipientsSlowRulesWholeSendBudget(t *testing.T) {
+	p, uc, owner, _, _, _, calls, _ := importSortFixture(t)
+	p.DisableAISorting()
+	rs, err := p.userRulesStore(uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rs.Upsert(rules.Rule{
+		Name:    "promo-subject",
+		Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "subject", Comparator: "contains", Value: "promo"}}},
+		Actions: []rules.Action{{Type: "keyword", Value: "Promotions"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := mailbox.LocalSortTimeout
+	mailbox.LocalSortTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { mailbox.LocalSortTimeout = orig })
+
+	var invocations atomic.Int32
+	t.Cleanup(mailbox.InstallLocalSorter(func(ctx context.Context, o mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
+		invocations.Add(1)
+		timer := time.NewTimer(40 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return mailbox.Verdict{}, false
+		}
+		return p.SortLocalIncoming(ctx, o, raw)
+	}))
+
+	sendCtx := mailbox.WithLocalSortBudget(t.Context())
+	raw := importRaw("promo newsletter", "hello")
+	start := time.Now()
+	sorted, unlabelled := 0, 0
+	for range 50 {
+		if v, ok := mailbox.SortLocal(sendCtx, owner, raw); ok {
+			if v.Label != "Promotions" {
+				t.Fatalf("sorted label = %q, want Promotions", v.Label)
+			}
+			sorted++
+		} else {
+			unlabelled++
+		}
+	}
+	if sorted < 1 || unlabelled < 35 {
+		t.Fatalf("50 recipients: sorted=%d unlabelled=%d invocations=%d", sorted, unlabelled, invocations.Load())
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("50 recipients took %s; want bounded by whole-send budget", time.Since(start))
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("classifier called %d times on local pre-sort; want 0", calls.Load())
 	}
 }
 
@@ -214,6 +324,10 @@ func TestLocalPreSortPollerExactOnceSelfHostedHostedAndMuted(t *testing.T) {
 			owner := mailbox.Owner{Issuer: issuer, Subject: "alice-sub", Mailbox: uc.id}
 			if tc.hosted {
 				p.SetOrgGate(noopOrgGate{})
+				p.DisableAISorting()
+			} else if !tc.encrypted {
+				// Self-hosted deterministic mode (AI sorting off) pre-sorts plaintext at import;
+				// self-hosted with AI sorting on is covered by TestLocalPreSortSelfHostedAISortingDefersToPoller.
 				p.DisableAISorting()
 			}
 

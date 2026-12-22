@@ -273,8 +273,33 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 		}
 		folder := a.folder
 		if a.sorted {
-			if folder, err = s.applyVerdictShared(ctx, tx, id, at, a.verdict); err != nil {
-				return err
+			if a.gateway == LocalDeliveryGateway {
+				// Isolate optional local-delivery verdict/label writes behind a savepoint so
+				// any failure rolls back only the verdict and stores the message unlabelled.
+				if _, err := tx.Exec(ctx, "SAVEPOINT apply_verdict"); err != nil {
+					return err
+				}
+				nextFolder, verr := s.applyVerdictShared(ctx, tx, id, at, a.verdict)
+				if verr != nil {
+					if ctx.Err() != nil {
+						return verr
+					}
+					if _, rerr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT apply_verdict"); rerr != nil {
+						return rerr
+					}
+					if _, rerr := tx.Exec(ctx, "RELEASE SAVEPOINT apply_verdict"); rerr != nil {
+						return rerr
+					}
+				} else {
+					if _, rerr := tx.Exec(ctx, "RELEASE SAVEPOINT apply_verdict"); rerr != nil {
+						return rerr
+					}
+					folder = nextFolder
+				}
+			} else {
+				if folder, err = s.applyVerdictShared(ctx, tx, id, at, a.verdict); err != nil {
+					return err
+				}
 			}
 		}
 		if err := s.changeShared(ctx, tx, id, folder, false); err != nil {
@@ -406,6 +431,14 @@ func (s *Store) applyVerdictShared(ctx context.Context, tx pgx.Tx, id int64, at 
 	if _, err = tx.Exec(ctx, `UPDATE kypost_mail.messages SET seen = $4, labels = $5, folder = $6
  WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, v.Seen, string(encoded), folder); err != nil {
 		return "", err
+	}
+	if applyVerdictTestHook != nil {
+		if err = applyVerdictTestHook(ctx, func(q string) error {
+			_, qerr := tx.Exec(ctx, q)
+			return qerr
+		}); err != nil {
+			return "", err
+		}
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO kypost_mail.import_verdicts (org_id, mailbox_id, message_id, label, detail) VALUES ($1, $2, $3, $4, $5)`,
 		s.org(), s.mbx(), id, v.Label, v.Detail)

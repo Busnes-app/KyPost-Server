@@ -55,8 +55,8 @@ func (s *Server) followConfigContext(ctx context.Context) {
 		return
 	}
 	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
 	if s.cfgStamp != previous {
+		s.cfgMu.Unlock()
 		return
 	}
 	if next.Timezone == "" {
@@ -67,6 +67,11 @@ func (s *Server) followConfigContext(ctx context.Context) {
 	}
 	next.Notifications = s.cfg.Notifications
 	s.cfg, s.cfgStamp = next, stamp
+	cb := s.onConfigUpdated
+	s.cfgMu.Unlock()
+	if cb != nil {
+		cb(next)
+	}
 }
 
 // followExemptNetworks rebuilds the office list when the stored networks changed.

@@ -33,9 +33,15 @@ func (p *Poller) SortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 
 // SortLocalIncoming is the import sorter for same-cell native-to-native deliveries
 // (both hosted multi-tenant and self-hosted single-tenant, keyed, keyless, and
-// already-encrypted). Read-only with respect to recipient settings/state; any fault
-// or deadline returns ok=false so delivery stores the message unlabelled for the poller.
+// already-encrypted). Runs only deterministic rules and the fallback label — never
+// a classifier or embedding call; messages that would need AI classification are
+// left unlabelled (ok=false) for the poller. Any fault or cancelled context returns
+// ok=false so delivery stores the message unlabelled for the poller.
 func (p *Poller) SortLocalIncoming(ctx context.Context, owner mailbox.Owner, raw []byte) (mailbox.Verdict, bool) {
+	if ctx.Err() != nil {
+		return mailbox.Verdict{}, false
+	}
+	p.reloadConfigIfChanged(ctx)
 	v, ok, _ := p.sortIncoming(ctx, owner, raw, false, true, nil)
 	return v, ok
 }
@@ -53,6 +59,9 @@ type hostedSort struct {
 }
 
 func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []byte, forward, local bool, hosted *hostedSort) (mailbox.Verdict, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return mailbox.Verdict{}, false, err
+	}
 	if hosted == nil && !local && p.globalStore != nil && p.globalStore.IncomingEncryptionOff() {
 		return mailbox.Verdict{}, false, nil
 	}
@@ -62,6 +71,9 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	}
 	if hosted == nil && !local && usableIncomingKey(u) != nil {
 		return mailbox.Verdict{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return mailbox.Verdict{}, false, err
 	}
 	parsed, err := imapadapter.ParseRawContent(raw)
 	if err != nil {
@@ -82,7 +94,7 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if err != nil {
 		return mailbox.Verdict{}, false, nil
 	}
-	uc, rulesComplete, err := p.importSortContext(u.ID, forward || hosted != nil || local)
+	uc, rulesComplete, err := p.importSortContext(ctx, u.ID, forward || hosted != nil || local, local)
 	if err != nil {
 		if hosted == nil && !local {
 			p.log.Error("import sorting skipped; the poller files this message", "user_id", u.ID, "error", err.Error())
@@ -153,15 +165,23 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 		v.Detail = "rule(s) applied at import: " + strings.Join(outcome.Matched, ", ")
 	}
 	if !outcome.Stopped {
-		if encrypted {
-			// Match Poller.handleMessage/tagWithFallbackLabel for encrypted mail:
-			// keep any allowlisted label a header rule already applied, otherwise
-			// apply the owner's fallback label without inspecting body content.
+		if local && !encrypted && uc.autoLabelEnabled {
+			// Self-hosted with AI sorting on: never call the classifier on the send path
+			// and never commit a fallback label in its place; leave it for the poller.
+			return mailbox.Verdict{}, false, nil
+		}
+		if encrypted || local {
+			// Match Poller.handleMessage/tagWithFallbackLabel: keep any allowlisted label
+			// a rule already applied, otherwise apply deterministic ruleLabel (plaintext
+			// only) or the owner's fallback label without calling the classifier.
 			have := make([]string, 0, len(labels))
 			for _, l := range labels {
 				have = append(have, l)
 			}
 			label := existingLabel(have, uc.allowlist, uc.keywordMappings)
+			if label == "" && !encrypted {
+				label = ruleLabel(uc, msg, 0)
+			}
 			if label == "" {
 				label = disabledLabelingFallback(uc.allowlist)
 			}
@@ -186,16 +206,13 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 			if hosted == nil || decisionCtx.Err() == nil {
 				label, detail, decided, err = p.chooseLabel(decisionCtx, uc, msg, 0, p.classifier.OnMachine(), importWhat)
 			}
-			if local && ctx.Err() != nil {
-				return mailbox.Verdict{}, false, ctx.Err()
-			}
 			switch {
 			case errors.Is(err, errIncomingRateLimited):
 				label, detail = disabledLabelingFallback(uc.allowlist), "classifier rate limit reached; "+importWhat
 			case err != nil:
-				if hosted == nil && !local {
+				if hosted == nil {
 					p.log.Error("import classification failed; fallback label applied", "user_id", u.ID, "error", err.Error())
-				} else if hosted != nil {
+				} else {
 					p.log.Error("edge classification failed; fallback label applied", "user_id", u.ID)
 				}
 				label, detail = disabledLabelingFallback(uc.allowlist), "classifier unavailable; "+importWhat
@@ -217,7 +234,7 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 		v.Labels = append(v.Labels, l)
 	}
 	slices.Sort(v.Labels)
-	if encrypted {
+	if encrypted || local {
 		return v, true, nil
 	}
 	clean := rulesComplete && ctx.Err() == nil && !parsed.MIMEWarnings &&
@@ -272,13 +289,22 @@ func unsafeForwardMediaType(media string) bool {
 }
 
 // importSortContext loads what sorting one message needs, and nothing that touches the
-// mailbox: settings, runnable rules, known senders and the embedding head.
-func (p *Poller) importSortContext(userID string, readOnly bool) (userCtx, bool, error) {
-	primary, err := p.userStore(userID)
-	if err != nil {
+// mailbox: settings, runnable rules, known senders and (for non-local paths that may
+// classify) the per-user state store, tuning text and embedding head.
+func (p *Poller) importSortContext(ctx context.Context, userID string, readOnly, local bool) (userCtx, bool, error) {
+	if err := ctx.Err(); err != nil {
 		return userCtx{}, false, err
 	}
+	var primary *state.Store
+	if !local {
+		var err error
+		primary, err = p.userStore(userID)
+		if err != nil {
+			return userCtx{}, false, err
+		}
+	}
 	var settings config.UserSettings
+	var err error
 	if readOnly {
 		settings, err = config.LoadUserSettings(p.userSettingsPath(userID))
 		config.SeedUserLabels(&settings, p.currentConfig())
@@ -289,16 +315,25 @@ func (p *Poller) importSortContext(userID string, readOnly bool) (userCtx, bool,
 	if err != nil {
 		return userCtx{}, false, err
 	}
+	if err := ctx.Err(); err != nil {
+		return userCtx{}, false, err
+	}
 	activeRules, rulesComplete := p.checkedRules(userID)
 	uc := userCtx{id: userID, store: primary, primary: primary, autoLabelEnabled: settings.Labels.AutoApplyEnabled && !p.aiSortingDisabled, ruleSort: settings.Labels.AutoApplyEnabled && p.aiSortingDisabled,
 		allowlist: settings.Labels.Allowlist, keywordMappings: settings.Labels.KeywordMappings, rules: activeRules, guesses: map[string]sortGuess{}}
-	if b, err := vol.OpenDocument(p.userTuningPath(userID)).Read(); err == nil {
-		uc.tuning = strings.TrimSpace(string(b))
+	if !local {
+		if b, err := vol.OpenDocument(p.userTuningPath(userID)).Read(); err == nil {
+			uc.tuning = strings.TrimSpace(string(b))
+		}
 	}
-	if cs, err := p.userContactsStore(userID); err == nil {
-		uc.knownSenders, _ = knownSenders(cs)
+	if ctx.Err() == nil && (!local || uc.ruleSort) {
+		if cs, err := p.userContactsStore(userID); err == nil {
+			uc.knownSenders, _ = knownSenders(cs)
+		}
 	}
-	uc.head = p.userHead(userID, primary, settings.Labels)
+	if !local {
+		uc.head = p.userHead(userID, primary, settings.Labels)
+	}
 	return uc, rulesComplete, nil
 }
 

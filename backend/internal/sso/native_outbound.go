@@ -995,6 +995,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 	if accepted && len(job.Sent) > 0 && sent == 0 {
 		filingErr = errors.Join(filingErr, s.FileSent(ctx, mailboxID, id))
 	}
+	recoverCtx := mailbox.WithLocalSortBudget(ctx)
 	for _, status := range statuses {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1005,7 +1006,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 		if (status.State != "queued" && status.State != "retryable") || status.NextAttempt > time.Now().Unix() {
 			continue
 		}
-		result, submitErr := s.Submit(ctx, mailboxID, id, status.Sequence)
+		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
 		if errors.Is(submitErr, ErrNativeOutboundHeld) || errors.Is(submitErr, state.ErrExternalCellBudget) || errors.Is(submitErr, state.ErrSendQuota) {
 			return filingErr
 		}

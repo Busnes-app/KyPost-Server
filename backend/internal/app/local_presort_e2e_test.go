@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -104,7 +105,7 @@ func TestRunServerLocalPreSortVisibleBeforeAndAfterDaemon(t *testing.T) {
 			}
 
 			// Exactly what runServer does: install local sorter without starting any poller.
-			_, stopLocal, err := installLocalSorter(d, newClassifierClient(cfg))
+			_, stopLocal, err := installLocalSorter(d)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -302,6 +303,186 @@ func TestRunServerLocalPreSortVisibleBeforeAndAfterDaemon(t *testing.T) {
 			}
 			if decisions, err := bobStateRead.DecisionsStrict(0); err != nil || len(decisions) != 2 {
 				t.Fatalf("reverse order: decisions=%d err=%v; want 2", len(decisions), err)
+			}
+		})
+	}
+}
+
+// Proves that reloading config.yaml updates the active local-delivery sorter in
+// every process mode: --mode server, --mode daemon (both standby and elected
+// runDaemonRole), and --mode all (shared poller).
+func TestLocalSorterReloadEveryMode(t *testing.T) {
+	for _, mode := range []string{"server", "daemon-standby", "daemon-elected", "all"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			r, created := receivingFixtureIn(t, "", "")
+			alice, bob := created[0], created[1]
+
+			secretDir := t.TempDir()
+			t.Setenv("CONFIG_DIR", r.configDir)
+			t.Setenv("STATE_DIR", r.stateDir)
+			t.Setenv("SECRET_DIR", secretDir)
+			t.Setenv("LOG_DIR", t.TempDir())
+
+			logger, err := logging.NewWithOutput(io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Default()
+			cfg.Labels.Allowlist = []string{"Primary", "Promotions"}
+			cfgPath := filepath.Join(r.configDir, "config.yaml")
+			if err := config.Save(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+
+			// Keep Bob's per-user allowlist empty so it seeds from the live global config.
+			bobSettingsPath := config.UserSettingsPath(r.configDir, bob.ID)
+			if err := config.SaveUserSettings(bobSettingsPath, config.UserSettings{}); err != nil {
+				t.Fatal(err)
+			}
+
+			d := runDeps{
+				nativeMail:        true,
+				aiSortingOffCause: config.AIOffSetting,
+				cfg:               cfg,
+				configPath:        cfgPath,
+				configDir:         r.configDir,
+				stateDir:          r.stateDir,
+				logger:            logger,
+				store:             r.state,
+				users:             r.accounts,
+				health:            health.NewService(),
+			}
+
+			var (
+				localSorter   *processor.Poller
+				electedPoller *processor.Poller
+				allPoller     *processor.Poller
+			)
+			switch mode {
+			case "server":
+				var stopLocal func()
+				localSorter, stopLocal, err = installLocalSorter(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(stopLocal)
+				_ = newAPIServer(d, localSorter.UpdateConfig)
+			case "daemon-standby":
+				var stopLocal func()
+				localSorter, stopLocal, err = installLocalSorter(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(stopLocal)
+			case "daemon-elected":
+				var stopLocal func()
+				localSorter, stopLocal, err = installLocalSorter(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(stopLocal)
+				electedPoller, err = processor.New(d.cfg, d.logger, d.store, d.users, d.stateDir, d.configDir, d.health, newClassifierClient(d.cfg), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(electedPoller.Stop)
+				electedPoller.DisableAISorting()
+				electedPoller.EnableNativeMail()
+				electedPoller.SetConfigPath(d.configPath)
+				electedPoller.SetOnConfigUpdated(localSorter.UpdateConfig)
+			case "all":
+				allPoller, err = processor.New(d.cfg, d.logger, d.store, d.users, d.stateDir, d.configDir, d.health, newClassifierClient(d.cfg), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(allPoller.Stop)
+				allPoller.DisableAISorting()
+				allPoller.EnableNativeMail()
+				allPoller.SetConfigPath(d.configPath)
+				t.Cleanup(mailbox.InstallSorter(allPoller.SortIncoming))
+				t.Cleanup(mailbox.InstallLocalSorter(allPoller.SortLocalIncoming))
+				_ = newAPIServer(d, allPoller.UpdateConfig)
+			}
+
+			sender := sso.NativeOutbound{
+				ConfigDir:  r.configDir,
+				StateRoot:  r.stateDir,
+				SecretDir:  secretDir,
+				Accounts:   r.accounts,
+				Domains:    r.domains,
+				Settings:   sso.NewStore(r.configDir),
+				Logger:     logger,
+				SendLedger: r.state,
+				Feedback:   r.state,
+				Safety:     r.state,
+			}
+
+			sendAndReadLabels := func(subject string) []string {
+				raw := []byte("From: one@example.test\r\nTo: two@example.test\r\nSubject: " + subject + "\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\nbody-" + subject + "\r\n")
+				id, err := fsutil.NewUUIDv4()
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := sender.Send(ctx, alice.ID, id, mailbox.OutboundJob{
+					From:            "one@example.test",
+					NativeSendEpoch: alice.NativeSendEpoch,
+					PGPRevision:     alice.PGPRevision,
+					Deliveries:      []mailbox.OutboundDelivery{{Recipients: []string{"two@example.test"}, Raw: raw}},
+					Sent:            raw,
+				})
+				if err != nil || !res.Accepted {
+					t.Fatalf("Send(%s): res=%+v err=%v", subject, res, err)
+				}
+				a := assignment(t, r, bob)
+				box, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer box.Close()
+				list, err := box.List(ctx, "INBOX", 0, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, m := range list {
+					if m.Subject == subject {
+						return m.Labels
+					}
+				}
+				t.Fatalf("message %q not found in bob INBOX: %+v", subject, list)
+				return nil
+			}
+
+			if labels := sendAndReadLabels("before-reload"); !slices.Contains(labels, "Primary") {
+				t.Fatalf("%s before reload: labels=%v, want Primary", mode, labels)
+			}
+
+			// Reload global config with a new fallback label.
+			updated := cfg
+			updated.Labels.Allowlist = []string{"Urgent", "Promotions"}
+			if err := config.Save(cfgPath, updated); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "server":
+				localSorter.UpdateConfig(updated)
+			case "daemon-elected":
+				electedPoller.TriggerNow()
+				// Reset Bob's settings to unseeded so the next delivery proves
+				// localSorter itself received the reloaded global config (not a
+				// cached copy written to Bob's settings.json by electedPoller).
+				if err := config.SaveUserSettings(bobSettingsPath, config.UserSettings{}); err != nil {
+					t.Fatal(err)
+				}
+			case "all":
+				allPoller.UpdateConfig(updated)
+			case "daemon-standby":
+				// Standby daemon has no poller tick or API callback; SortLocalIncoming
+				// reloads config.yaml automatically when the file/table stamp changes.
+			}
+
+			if labels := sendAndReadLabels("after-reload"); !slices.Contains(labels, "Urgent") {
+				t.Fatalf("%s after reload: labels=%v, want Urgent", mode, labels)
 			}
 		})
 	}

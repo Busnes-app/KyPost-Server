@@ -718,8 +718,34 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		}
 	}
 	if sorted {
-		if folder, err = applyVerdictTx(ctx, tx, id, at, verdict); err != nil {
-			return 0, err
+		if gateway == LocalDeliveryGateway {
+			// Same-cell local delivery must never fail because writing its optional
+			// label or verdict failed: isolate the verdict writes behind a savepoint
+			// and fall back to storing the message unlabelled in INBOX for the poller.
+			if _, err = tx.ExecContext(ctx, "SAVEPOINT apply_verdict"); err != nil {
+				return 0, err
+			}
+			nextFolder, verr := applyVerdictTx(ctx, tx, id, at, verdict)
+			if verr != nil {
+				if ctx.Err() != nil {
+					return 0, verr
+				}
+				if _, rerr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT apply_verdict"); rerr != nil {
+					return 0, rerr
+				}
+				if _, rerr := tx.ExecContext(ctx, "RELEASE SAVEPOINT apply_verdict"); rerr != nil {
+					return 0, rerr
+				}
+			} else {
+				if _, rerr := tx.ExecContext(ctx, "RELEASE SAVEPOINT apply_verdict"); rerr != nil {
+					return 0, rerr
+				}
+				folder = nextFolder
+			}
+		} else {
+			if folder, err = applyVerdictTx(ctx, tx, id, at, verdict); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if err = pending.name(ctx, tx, id); err != nil {

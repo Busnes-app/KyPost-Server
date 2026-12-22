@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
@@ -44,14 +45,39 @@ import (
 // this mainly overlaps IMAP fetch latency across users.
 const maxConcurrentUserTicks = 4
 
+type configStamp struct {
+	size     int64
+	revision int64
+	mod      time.Time
+	ino      uint64
+	ok       bool
+}
+
+func configStampOf(ctx context.Context, path string) configStamp {
+	if rev, table, err := vol.OpenDocument(path).TableRevision(ctx); table {
+		return configStamp{revision: rev, ok: err == nil}
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return configStamp{}
+	}
+	st, _ := fi.Sys().(*syscall.Stat_t)
+	if st == nil {
+		return configStamp{}
+	}
+	return configStamp{size: fi.Size(), mod: fi.ModTime(), ino: st.Ino, ok: true}
+}
+
 // Poller polls every active user's mailbox each tick. Global config (scan
 // interval, rate-limit policy, labels, redaction) is shared; IMAP
 // credentials, checkpoint/processed state, tuning prompt, and notification
 // preferences are loaded per user.
 type Poller struct {
-	cfg     config.Config
-	cfgMu   sync.RWMutex
-	cfgPath string
+	cfg             config.Config
+	cfgMu           sync.RWMutex
+	cfgPath         string
+	cfgStamp        configStamp
+	onConfigUpdated func(config.Config)
 
 	log   *logging.Logger
 	users *users.Store
@@ -408,8 +434,23 @@ func (p *Poller) userContactsStore(userID string) (*contacts.Store, error) {
 }
 
 func (p *Poller) SetConfigPath(path string) {
+	trimmed := strings.TrimSpace(path)
+	var stamp configStamp
+	if trimmed != "" {
+		stamp = configStampOf(context.Background(), trimmed)
+	}
 	p.cfgMu.Lock()
-	p.cfgPath = strings.TrimSpace(path)
+	p.cfgPath = trimmed
+	p.cfgStamp = stamp
+	p.cfgMu.Unlock()
+}
+
+// SetOnConfigUpdated registers a listener invoked whenever UpdateConfig commits
+// a new config, keeping a process's passive local sorter in step with an elected
+// daemon poller across config reloads.
+func (p *Poller) SetOnConfigUpdated(fn func(config.Config)) {
+	p.cfgMu.Lock()
+	p.onConfigUpdated = fn
 	p.cfgMu.Unlock()
 }
 
@@ -721,7 +762,11 @@ func (p *Poller) UpdateConfig(cfg config.Config) {
 		p.redaction = re
 	}
 	p.cfg = cfg
+	cb := p.onConfigUpdated
 	p.cfgMu.Unlock()
+	if cb != nil {
+		cb(cfg)
+	}
 }
 
 func (p *Poller) currentConfig() config.Config {
@@ -1742,12 +1787,57 @@ func (p *Poller) reloadConfigIfNeeded() {
 	if strings.TrimSpace(path) == "" {
 		return
 	}
+	stamp := configStampOf(context.Background(), path)
 	next, err := config.Load(path)
 	if err != nil {
 		p.log.Error("failed to reload config for poll tick", "error", err.Error())
 		return
 	}
 	p.UpdateConfig(next)
+	if stamp.ok {
+		p.cfgMu.Lock()
+		if p.cfgPath == path {
+			p.cfgStamp = stamp
+		}
+		p.cfgMu.Unlock()
+	}
+}
+
+// reloadConfigIfChanged reloads cfgPath only when its table revision or file
+// identity changed since startup or the last reload. Read/parse failures keep
+// the current config active.
+func (p *Poller) reloadConfigIfChanged(ctx context.Context) {
+	p.cfgMu.RLock()
+	path := p.cfgPath
+	previous := p.cfgStamp
+	cur := p.cfg
+	p.cfgMu.RUnlock()
+	if path == "" || ctx.Err() != nil {
+		return
+	}
+	stamp := configStampOf(ctx, path)
+	if !stamp.ok || stamp == previous {
+		return
+	}
+	next, err := config.LoadContext(ctx, path)
+	if err != nil {
+		if p.log != nil {
+			p.log.Error("config.yaml changed but could not be read; keeping the settings in use", "error", err.Error())
+		}
+		return
+	}
+	if next.Timezone == "" {
+		next.Timezone = cur.Timezone
+	}
+	if len(next.Labels.Allowlist) == 0 {
+		next.Labels.Allowlist = cur.Labels.Allowlist
+	}
+	p.UpdateConfig(next)
+	p.cfgMu.Lock()
+	if p.cfgPath == path {
+		p.cfgStamp = stamp
+	}
+	p.cfgMu.Unlock()
 }
 
 func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.Message) error {

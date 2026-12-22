@@ -38,14 +38,39 @@ type Verdict struct {
 // message to the poller. It runs outside every directory and users fence.
 type Sorter func(ctx context.Context, owner Owner, raw []byte) (v Verdict, ok bool)
 
-// LocalSortTimeout bounds in-process pre-sorting on the same-cell local delivery
-// path so a slow rule or fault never delays delivery. A var so tests can shrink it.
-var LocalSortTimeout = 2 * time.Second
+// LocalSortTimeout bounds total in-process pre-sorting time across a whole
+// same-cell local send (not per recipient) so slow rules or a large recipient
+// list never delay delivery. Once spent, remaining recipients are stored
+// unlabelled for the poller. A var so tests can shrink it.
+var LocalSortTimeout = 1500 * time.Millisecond
 
 var (
 	sorter      atomic.Pointer[Sorter]
 	localSorter atomic.Pointer[Sorter]
 )
+
+// applyVerdictTestHook, when set by tests, runs inside applyVerdictTx and
+// applyVerdictShared right before inserting into import_verdicts.
+var applyVerdictTestHook func(ctx context.Context, exec func(string) error) error
+
+type localSortDeadlineKey struct{}
+
+// WithLocalSortBudget attaches a single shared pre-sort deadline for an entire
+// multi-recipient send (preserving any deadline already set on ctx). Once the
+// deadline passes, subsequent SortLocal calls return ok=false immediately.
+func WithLocalSortBudget(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(localSortDeadlineKey{}).(time.Time); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, localSortDeadlineKey{}, time.Now().Add(LocalSortTimeout))
+}
+
+func localSortDeadline(ctx context.Context) time.Time {
+	if d, ok := ctx.Value(localSortDeadlineKey{}).(time.Time); ok {
+		return d
+	}
+	return time.Now().Add(LocalSortTimeout)
+}
 
 // InstallSorter installs the process's import sorter, like InstallSeal. Only a process
 // that also polls installs one: it holds the owner's rules and the classifier.
@@ -78,10 +103,12 @@ func Sort(ctx context.Context, owner Owner, raw []byte) (Verdict, bool) {
 }
 
 // SortLocal runs the installed local sorter (falling back to the general import sorter
-// when only that is installed) behind a tight timeout and panic barrier. Any panic,
-// timeout, or fault returns ok=false so delivery stores the message unlabelled for the
-// poller rather than failing, stalling, or duplicating.
-func SortLocal(ctx context.Context, owner Owner, raw []byte) (Verdict, bool) {
+// when only that is installed) synchronously on the caller's goroutine under the
+// whole-send budget and a panic barrier. Running synchronously guarantees no abandoned
+// goroutine can outlive cancellation holding a connection, lock, or tenant scope.
+// Any spent budget, panic, timeout, or fault returns ok=false so delivery stores the
+// message unlabelled for the poller rather than failing, stalling, or duplicating.
+func SortLocal(ctx context.Context, owner Owner, raw []byte) (v Verdict, ok bool) {
 	f := localSorter.Load()
 	if f == nil {
 		f = sorter.Load()
@@ -89,32 +116,22 @@ func SortLocal(ctx context.Context, owner Owner, raw []byte) (Verdict, bool) {
 	if f == nil {
 		return Verdict{}, false
 	}
-	sortCtx, cancel := context.WithTimeout(ctx, LocalSortTimeout)
-	defer cancel()
-	type sortResult struct {
-		v  Verdict
-		ok bool
-	}
-	done := make(chan sortResult, 1)
-	go func() {
-		defer func() {
-			if recover() != nil {
-				done <- sortResult{}
-			}
-		}()
-		v, ok := (*f)(sortCtx, owner, raw)
-		if sortCtx.Err() != nil {
-			done <- sortResult{}
-			return
-		}
-		done <- sortResult{v: v, ok: ok}
-	}()
-	select {
-	case res := <-done:
-		return res.v, res.ok
-	case <-sortCtx.Done():
+	deadline := localSortDeadline(ctx)
+	if !time.Now().Before(deadline) || ctx.Err() != nil {
 		return Verdict{}, false
 	}
+	sortCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	defer func() {
+		if recover() != nil {
+			v, ok = Verdict{}, false
+		}
+	}()
+	v, ok = (*f)(sortCtx, owner, raw)
+	if sortCtx.Err() != nil {
+		return Verdict{}, false
+	}
+	return v, ok
 }
 
 type verdictsKey struct{}
@@ -180,6 +197,14 @@ func applyVerdictTx(ctx context.Context, tx *sql.Tx, id int64, at time.Time, v V
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE messages SET folder=? WHERE id=?", folder, id); err != nil {
 		return "", err
+	}
+	if applyVerdictTestHook != nil {
+		if err = applyVerdictTestHook(ctx, func(q string) error {
+			_, qerr := tx.ExecContext(ctx, q)
+			return qerr
+		}); err != nil {
+			return "", err
+		}
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO import_verdicts(message_id,label,detail) VALUES(?,?,?)", id, v.Label, v.Detail)
 	return folder, err
