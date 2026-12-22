@@ -340,6 +340,19 @@ func setupRoots() error {
 			return errors.New("run apply-setup as the runtime user (--user kypost)")
 		}
 	}
+	// Setup reads and creates files. In table mode it would miss the restore hold and
+	// write settings the server never reads.
+	mode, _, e := config.Tenancy()
+	if e != nil {
+		return e
+	}
+	table, e := documentTableMode(context.Background(), config.StateDir(), mode)
+	if e != nil {
+		return e
+	}
+	if table {
+		return errors.New("setup commands work on installs that keep their settings in files; this one keeps them in PostgreSQL, use the Server settings")
+	}
 	return nil
 }
 
