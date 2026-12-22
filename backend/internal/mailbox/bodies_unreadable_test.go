@@ -74,21 +74,48 @@ func TestOneUnreadableBody(t *testing.T) {
 		t.Errorf("search past the unreadable body: %d matches: %v", len(got), err)
 	}
 
-	// A bucket that gives nothing is not asked for every message of the page.
-	for _, uid := range uids {
-		b.deny(objectPath(t, s, uid))
+	// A page of older bodies in the bucket with newer ones that the rows hold, and an unknown
+	// message, which is left out.
+	for i := range 2 {
+		id, err := s.Append(ctx, "INBOX", strings.NewReader(fmt.Sprintf("From: b@outside.test\r\nTo: alice@example.test\r\nSubject: s\r\n\r\ninrow%d", i)), false)
+		must(t, err)
+		uids = append(uids, int(id))
 	}
-	b.watchFree()
-	if bodies, err = c.GetMessageBodies(ctx, "INBOX", uids); err != nil || len(bodies) != 6 {
-		t.Fatalf("page of a dead bucket: %d of 6 messages: %v", len(bodies), err)
-	}
-	for uid, got := range bodies {
-		if !got.Unavailable {
-			t.Errorf("message %d of a dead bucket is not marked", uid)
+	page := append(slices.Clone(uids), 1<<30)
+	marked := func(name string, want int) {
+		t.Helper()
+		b.watchFree()
+		bodies, err := c.GetMessageBodies(ctx, "INBOX", page)
+		if err != nil || len(bodies) != len(uids) {
+			t.Fatalf("%s: %d of %d messages: %v", name, len(bodies), len(uids), err)
+		}
+		for i, uid := range uids {
+			if bodies[uid].Unavailable != (i < want) || i >= want && bodies[uid].Body == "" {
+				t.Errorf("%s: message %d: unavailable %v, body %.20q", name, i, bodies[uid].Unavailable, bodies[uid].Body)
+			}
 		}
 	}
-	if b.total != maxUnavailable {
-		t.Errorf("%d reads of a dead bucket, want %d", b.total, maxUnavailable)
+	// Objects that are gone for good are answers: five of them do not cost the sixth.
+	b.mu.Lock()
+	b.denied = nil
+	b.mu.Unlock()
+	for _, uid := range uids[:5] {
+		path := objectPath(t, s, uid)
+		b.mu.Lock()
+		delete(b.objects, path)
+		b.mu.Unlock()
+	}
+	marked("five lost objects", 5)
+	if len(b.asked) != 6 {
+		t.Errorf("%d objects asked for, want all 6", len(b.asked))
+	}
+	// A bucket that does not answer is not asked for every message of the page.
+	b.mu.Lock()
+	b.dead = true
+	b.mu.Unlock()
+	marked("dead bucket", 6)
+	if len(b.asked) != maxUnanswered {
+		t.Errorf("%d objects of a dead bucket asked for, want %d", len(b.asked), maxUnanswered)
 	}
 	b.watchFree()
 	if got, err := c.SearchMessages(ctx, "INBOX", "all", "a3@", 50, 0); !errors.Is(err, imapadapter.ErrIncomplete) || len(got) != 1 {

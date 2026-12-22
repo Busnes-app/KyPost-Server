@@ -31,7 +31,8 @@ type watchedBucket struct {
 	http           http.RoundTripper
 	want           int
 	reading, peak  int
-	total          int
+	asked          map[string]bool // paths
+	dead           bool            // breaks every read off
 	denied         map[string]bool
 	together       chan struct{}
 	togetherClosed bool
@@ -79,7 +80,8 @@ func (b *watchedBucket) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	b.mu.Lock()
 	b.reading++
-	b.total++
+	b.asked[r.URL.Path] = true
+	dead := b.dead
 	b.peak = max(b.peak, b.reading)
 	if b.reading == b.want && !b.togetherClosed {
 		close(b.together)
@@ -97,6 +99,9 @@ func (b *watchedBucket) RoundTrip(r *http.Request) (*http.Response, error) {
 	case <-r.Context().Done():
 		return nil, r.Context().Err()
 	}
+	if dead {
+		return nil, io.ErrUnexpectedEOF
+	}
 	time.Sleep(20 * time.Millisecond) // long enough for one read too many to show in peak
 	return b.http.RoundTrip(r)
 }
@@ -105,7 +110,7 @@ func (b *watchedBucket) RoundTrip(r *http.Request) (*http.Response, error) {
 func (b *watchedBucket) watch(want int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.want, b.peak, b.total, b.together, b.togetherClosed = want, 0, 0, make(chan struct{}), false
+	b.want, b.peak, b.asked, b.together, b.togetherClosed = want, 0, map[string]bool{}, make(chan struct{}), false
 }
 
 func (b *watchedBucket) set(refuse bool, onPut func()) {
@@ -117,7 +122,7 @@ func (b *watchedBucket) set(refuse bool, onPut func()) {
 // watchedBodies installs a watchedBucket at the lowest threshold a hosted install accepts.
 func watchedBodies(t *testing.T) *watchedBucket {
 	t.Helper()
-	b := &watchedBucket{objects: map[string][]byte{}, want: 2, together: make(chan struct{})}
+	b := &watchedBucket{objects: map[string][]byte{}, want: 2, asked: map[string]bool{}, together: make(chan struct{})}
 	srv := httptest.NewTLSServer(b)
 	t.Cleanup(srv.Close)
 	client := srv.Client()

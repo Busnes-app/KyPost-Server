@@ -17,6 +17,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/jhillyerd/enmime/v2"
 )
 
@@ -37,10 +38,6 @@ func (c *Client) MessageReferenceGeneration() string { return c.store.MessageRef
 
 const batchBytes = int64(192 << 20)
 const batchCount = 1000
-
-// maxUnavailable is how many unreadable bodies a page tries before it stops asking the
-// bucket: each can take ReadBody's two full tries.
-const maxUnavailable = 4
 
 // NewClient borrows the store; the caller owns its lifetime and closure.
 func NewClient(store *Store, from string) (*Client, error) {
@@ -236,16 +233,11 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
 	out := map[int]imapadapter.MessageContent{}
 	var used int64
-	unavailable := 0
 	for i, uid := range uids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if _, seen := out[uid]; seen {
-			continue
-		}
-		if unavailable == maxUnavailable {
-			out[uid] = imapadapter.MessageContent{Unavailable: true}
 			continue
 		}
 		p, size, err := parseStored(read(i, batchBytes-used))
@@ -254,11 +246,7 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 		}
 		// One body the bucket does not give must not cost the caller the others.
 		if errors.Is(err, errUnavailable) && ctx.Err() == nil {
-			lost := c.store.bodyLost(ctx, int64(uid), err)
-			if !lost {
-				unavailable++
-			}
-			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: lost}
+			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: c.store.bodyLost(ctx, int64(uid), err)}
 			continue
 		}
 		if err != nil && !errors.Is(err, imapadapter.ErrMalformedMIME) && !errors.Is(err, mailmsg.ErrMessageTooLarge) {
@@ -525,7 +513,7 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 	var used int64
 	cursor := int64(before)
 	var incomplete error // the reason, once a body was left out
-	unavailable := 0
+	unanswered := 0
 	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	// stop ends the scan at err: with what was found if it is this search's own time or budget.
@@ -557,7 +545,7 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 		for i, m := range messages {
 			o := nativeOverview(m)
 			found[i] = (field == "sender" || field == "all") && strings.Contains(strings.ToLower(o.Sender), query) || (field == "subject" || field == "all") && strings.Contains(strings.ToLower(o.Subject), query)
-			if found[i] || field != "body" && field != "all" || m.PGP && field == "body" || short >= 0 || unavailable == maxUnavailable {
+			if found[i] || field != "body" && field != "all" || m.PGP && field == "body" || short >= 0 || unanswered == maxUnanswered {
 				continue
 			}
 			if budget += m.Size; budget > batchBytes {
@@ -577,13 +565,15 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 			if m.ID == short {
 				return stop(errSearchBudget)
 			}
-			if unavailable == maxUnavailable && !found[i] {
+			if unanswered == maxUnanswered && !found[i] {
 				continue
 			}
 			raw, fetched, err := body(m.ID)
 			if errors.Is(err, errUnavailable) && ctx.Err() == nil {
+				if vol.NoAnswer(err) {
+					unanswered++
+				}
 				if !c.store.bodyLost(ctx, m.ID, err) {
-					unavailable++
 					incomplete = fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
 				}
 				continue
