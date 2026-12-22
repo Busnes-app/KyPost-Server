@@ -27,19 +27,20 @@ import (
 // person to remember.
 var lockRank = map[string]int{
 	"encPolicyMu":     0,
-	"cfgMu":           1,
-	"pairingMu":       2,
-	"sessMu":          3,
-	"userMu":          4,
-	"ollamaMu":        5,
-	"serverMu":        6,
-	"pinProbeMu":      7,
-	"linuxClientMu":   8,
-	"backupDrainMu":   9,
-	"stepUpMu":        10,
-	"exportMu":        11,
-	"importPublishMu": 12,
-	"importMu":        13,
+	"onConfigMu":      1,
+	"cfgMu":           2,
+	"pairingMu":       3,
+	"sessMu":          4,
+	"userMu":          5,
+	"ollamaMu":        6,
+	"serverMu":        7,
+	"pinProbeMu":      8,
+	"linuxClientMu":   9,
+	"backupDrainMu":   10,
+	"stepUpMu":        11,
+	"exportMu":        12,
+	"importPublishMu": 13,
+	"importMu":        14,
 }
 
 // TestEveryServerMutexIsRanked closes the hole that made the ordering check
