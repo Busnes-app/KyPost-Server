@@ -204,16 +204,26 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		if sent = filed; sent > 0 {
 			return nil
 		}
-		headers, at, err := sentCopy(job, statuses)
+		_, at, err := sentCopy(job, statuses)
 		if err != nil {
 			return err
 		}
-		var stored []byte
-		if stored, pending, err = s.stash(ctx, job.Sent, false); err != nil {
+		// Sealed on every filing attempt (FileOutboundSent); the digest stays the job's.
+		sealed, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.limits.MessageBytes)
+		if err != nil {
 			return err
 		}
-		if sent, err = s.insertMessageShared(ctx, tx, newMessage{folder: "Sent", raw: job.Sent, stored: stored, pending: pending,
-			isPGP: pgpBody(job.Sent), digest: hashIncoming(job.Sent), headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), seen: true}); err != nil {
+		defer releaseKey()
+		headers, _, err := rawMetadata(copyRaw)
+		if err != nil {
+			return ErrOutbound
+		}
+		var stored []byte
+		if stored, pending, err = s.stash(ctx, copyRaw, false); err != nil {
+			return err
+		}
+		if sent, err = s.insertMessageShared(ctx, tx, newMessage{folder: "Sent", raw: copyRaw, stored: stored, pending: pending,
+			isPGP: sealed || pgpBody(copyRaw), digest: hashIncoming(job.Sent), headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339), seen: true}); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox SET sent_id = $4, sent_bytes = 0, sent_reserved = 0

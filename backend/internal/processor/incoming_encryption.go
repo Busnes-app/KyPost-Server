@@ -59,6 +59,9 @@ func (p *Poller) incomingJobPath(userID string) string {
 	return filepath.Join(p.userStateDir(userID), "incoming-encryption.json")
 }
 
+// UsableIncomingKey reports why u's mail cannot be encrypted to its key, or nil.
+func UsableIncomingKey(u users.User) error { return usableIncomingKey(u) }
+
 func usableIncomingKey(u users.User) error {
 	if !u.Active || u.PGPProtection() != users.PGPProtectionClient || strings.TrimSpace(u.PGPPrivateKeyWrapped) == "" || u.PGPFingerprint == "" {
 		return errors.New("incoming encryption requires an active account with a client-protected PGP key; set up or recover your key in Security")

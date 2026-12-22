@@ -618,11 +618,22 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	if sent > 0 {
 		return sent, tx.Commit()
 	}
-	headers, at, err := sentCopy(job, statuses)
+	_, at, err := sentCopy(job, statuses)
 	if err != nil {
 		return 0, err
 	}
-	stored, pending, err := s.stash(ctx, job.Sent, false)
+	// The copy is sealed here, on every filing attempt, so no stored row ever
+	// holds it readable; the digest stays the job's so a retry still matches.
+	_, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.limits.MessageBytes)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseKey()
+	headers, _, err := rawMetadata(copyRaw)
+	if err != nil {
+		return 0, ErrOutbound
+	}
+	stored, pending, err := s.stash(ctx, copyRaw, false)
 	if err != nil {
 		return 0, err
 	}

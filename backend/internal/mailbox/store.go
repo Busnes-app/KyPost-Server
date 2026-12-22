@@ -607,6 +607,15 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		if err != nil {
 			return 0, err
 		}
+	} else if ownCopyFolder(folder) {
+		// The account's own Sent or Drafts copy: sealed like received mail, large
+		// files left out of the copy so it fits (sealOwnCopy).
+		var release func()
+		sealed, raw, members, release, _, err = s.sealOwnCopy(ctx, raw, limit)
+		defer release()
+		if err != nil {
+			return 0, err
+		}
 	}
 	// Only sealed deliveries carry a verdict. Hosted keyless deliveries can also
 	// carry one when their body and subject are stored under the org key.

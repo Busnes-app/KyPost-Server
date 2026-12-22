@@ -606,6 +606,28 @@ Stale/foreign/bare native IDs return 400 before MIME lookup; refresh the mailbox
 See [wire contract](PLATFORM_BASELINE.md#7-inbox-listing-and-message-bodies) and
 [implementation checks](TURNKEY_MAIL_PHASE1.md#native-incoming-encryption-recovery).
 
+## Own copies
+
+The Sent and Drafts copies an account stores of its own mail go through the same
+installed seal as received mail (`mailbox.sealOwnCopy`), whatever route wrote them:
+the plain send route, scheduled and held sends, auto-replies, calendar and pulse
+mail, paired devices and shared mailboxes. A copy a client already encrypted is
+stored as it is. An account without its own key is unchanged.
+
+- The incoming-encryption policy does not apply to own copies.
+- An end-to-end encrypted account whose key is not usable keeps no copy: the plain
+  route answers 409 (`keyNeeded`) before anything goes out. A calendar reply and an
+  auto-reply still go: their copy waits in the outbox, stored nowhere, until it can be
+  sealed or the job expires. Calendar invitations and pulse mail written straight to
+  Sent go without a stored copy, and the server logs their IDs.
+- A copy whose sealed form would exceed the mailbox's message limit leaves out its
+  largest files first, each replaced by a short note naming it; if even the text is
+  too large, the routing headers and a note remain. The plain route's response says
+  so (`warning`).
+- One seal over 8 MiB runs at a time per process.
+- The subject column holds the placeholder; Message-ID, In-Reply-To and References
+  stay outside the seal, so threading is unchanged.
+
 ## Status
 
 ### Corrections to an earlier version of this document
