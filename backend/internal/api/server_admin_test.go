@@ -202,6 +202,9 @@ func TestStatusTakesThePollCycleOnlyForACurrentUser(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	at := func(age time.Duration) string { return now.Add(-age).Format(time.RFC3339) }
 	cycle := at(time.Minute)
+	// One process for both (mode "all"): its own cycle must not stand in for a
+	// report that is stale or has none.
+	srv.health.SetPollCycle(now.Add(-time.Minute), nil, false)
 	for name, tc := range map[string]struct {
 		st     health.Status
 		report time.Time
