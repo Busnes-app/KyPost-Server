@@ -434,7 +434,13 @@ func (p *Poller) recordImportVerdict(ctx context.Context, uc userCtx, mail impor
 	if err := record(d); err != nil {
 		return &retryableErr{err: err}
 	}
-	return mail.ClearImportVerdict(ctx, v.ID)
+	// Recorded and notified: failing the message now would record it as failed and
+	// notify again. A row left behind goes once the message is read or filed
+	// (recordFiledVerdicts finds it already recorded).
+	if err := mail.ClearImportVerdict(ctx, v.ID); err != nil {
+		p.log.Error("cannot clear a recorded import verdict", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
+	}
+	return nil
 }
 
 // importVerdicts is the native mailbox surface for verdicts recorded at import.
