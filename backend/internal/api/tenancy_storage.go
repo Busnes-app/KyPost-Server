@@ -198,7 +198,7 @@ func (s *Server) withHolding(f func(h *ingress.Store) error) error {
 }
 
 // orgPoolRoom is nil when org may store add more bytes now. The staff org is exempt; an
-// org with no grant, an expired one, or one it would pass gets mailbox.ErrPoolFull.
+// org with no grant, one KyIdentity has not renewed for a day, or one it would pass gets mailbox.ErrPoolFull.
 func (s *Server) orgPoolRoom(ctx context.Context, org string, add int64) error {
 	if !s.multiTenant() || add <= 0 || org != "" && org == s.staffOrg {
 		return nil

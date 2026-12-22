@@ -135,7 +135,7 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 			s.logger.Error("restore hold stays: an erased subject's purge cannot start", "revision", strconv.FormatInt(stuck.revision, 10))
 		} else if err != nil && ctx.Err() == nil {
 			// The error can quote an org ID; the line names none.
-			s.logger.Error("org entitlements not refreshed; members are refused once the cache is 15 minutes old", "error", "suite directory unavailable or its answer malformed")
+			s.logger.Error("org entitlements not refreshed; members get a 503 once the cache is 24 hours old", "error", "suite directory unavailable or its answer malformed")
 		}
 		// Grants expire on their own, so a failed poll does not stop the report. Its errors
 		// can quote an org ID; the line names none.

@@ -22,11 +22,17 @@ import (
 // The org storage pool (K "Quotas"; KyIdentity tenancy spec "Org storage pool", S4).
 // KyPost reports its usage per org to POST /api/suite/storage and gets a headroom grant: a
 // ceiling on its own usage, kept in org_storage so every replica checks one figure. A
-// write that adds bytes fits only while the grant is unexpired and usage plus the write
-// stays within the ceiling.
+// write that adds bytes fits only while the grant is unexpired, or could not be renewed for
+// less than grantOutage, and usage plus the write stays within the ceiling.
 
 // GrantTTL bounds a grant's life whatever ttl_seconds says (KyIdentity answers 900).
 const GrantTTL = 15 * time.Minute
+
+// grantOutage is how long past its expiry a grant that could not be renewed is still
+// spent, so that sending and storing outlast a KyIdentity outage as long as sign-ins do
+// (StaleAfter after the report at most). The ceiling still holds, and any answer replaces
+// the grant at once.
+const grantOutage = StaleAfter - GrantTTL
 
 // MaxStorageReports is the most reports one request carries (KyIdentity's bound).
 const MaxStorageReports = 500
@@ -315,7 +321,7 @@ const (
 // org with no pool (KyIdentity has not reported one) gets the temporary answer and no
 // grace (K open question 15).
 func (g Grant) Mail(used, add int64, now time.Time) (answer PoolMail, firstOver, graceEnd time.Time) {
-	if now.Before(g.Expires) && used >= 0 && add >= 0 && used <= g.Ceiling && add <= g.Ceiling-used {
+	if now.Before(g.Expires.Add(grantOutage)) && used >= 0 && add >= 0 && used <= g.Ceiling && add <= g.Ceiling-used {
 		return PoolMailAccept, time.Time{}, time.Time{}
 	}
 	if g.PoolBytes <= 0 {
@@ -361,7 +367,7 @@ func ReserveStorage(ctx context.Context, db *sql.DB, org string, add int64, now 
 	res, err := db.ExecContext(storageOrgWriteCtx(ctx, org), `UPDATE org_storage SET used_bytes = used_bytes + ?, admitted_bytes = admitted_bytes + ?, dirty_gen = dirty_gen + 1
  WHERE org_id = ? AND expires_at > ? AND used_bytes >= 0 AND used_bytes <= ceiling_bytes
  AND ? <= ceiling_bytes - used_bytes AND admitted_bytes <= 9223372036854775807 - ?`,
-		add, add, org, now.Unix(), add, add)
+		add, add, org, now.Add(-grantOutage).Unix(), add, add)
 	if err != nil {
 		return false, err
 	}

@@ -272,7 +272,7 @@ func TestPoolMail(t *testing.T) {
 		{name: "3 days after the overage ran out", g: at(over, func(g *Grant) { g.OverSince = now.Add(-4 * day); g.GraceEnd = now.Add(-3 * day) }), used: 18 * gb, add: 1, at: now, want: PoolMailRefuse},
 		{name: "KyIdentity's earlier date wins", g: at(over, func(g *Grant) { g.OverSince = now.Add(-10 * day); g.FirstOver = now.Add(-day) }), used: 18 * gb, add: 1, at: now, want: PoolMailRefuse},
 		{name: "the earlier date wins", g: at(over, func(g *Grant) { g.OverSince = now.Add(-day); g.FirstOver = now.Add(-10 * day) }), used: 18 * gb, add: 1, at: now, want: PoolMailRefuse},
-		{name: "an expired grant falls to the rule", g: at(over, func(g *Grant) { g.Ceiling = 1 << 40; g.Expires = now }), used: 18 * gb, add: gb, at: now, want: PoolMailAccept, first: true},
+		{name: "an expired grant falls to the rule", g: at(over, func(g *Grant) { g.Ceiling = 1 << 40; g.Expires = now.Add(-grantOutage) }), used: 18 * gb, add: gb, at: now, want: PoolMailAccept, first: true},
 		{name: "a future date is now", g: at(over, func(g *Grant) { g.OverSince = now.Add(day) }), used: 18 * gb, add: gb, at: now, want: PoolMailAccept, first: true},
 	} {
 		got, first, end := c.g.Mail(c.used, c.add, c.at)
@@ -373,6 +373,40 @@ func TestStorageReportSnapshotRefreshesMembershipAndPreservesReservations(t *tes
 
 // Reservations serialize per org, and a report answer never erases growth admitted
 // while it measured usage or waited for KyIdentity. Failed writes stay conservative.
+// While KyIdentity cannot be reached, the last grant is spent for a day after its report:
+// writes and incoming mail fit up to its ceiling, not past it, and no overrun starts.
+func TestStorageGrantOutlastsAnOutage(t *testing.T) {
+	ctx, db := context.Background(), openCache(t).DB
+	reported := time.Now().Truncate(time.Second)
+	seq, _, err := NextStorageSeq(ctx, db, orgOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetGrant(ctx, db, orgOne, seq, Grant{Ceiling: 20, PoolBytes: 1000, Expires: reported.Add(GrantTTL)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		after time.Duration
+		add   int64
+		want  bool
+	}{{23 * time.Hour, 10, true}, {23 * time.Hour, 11, false}, {StaleAfter, 10, false}} {
+		at := reported.Add(c.after)
+		if ok, err := ReserveStorage(ctx, db, orgOne, c.add, at); err != nil || ok != c.want {
+			t.Errorf("a write of %d bytes %v after the report: %v %v, want %v", c.add, c.after, ok, err, c.want)
+		}
+	}
+	g, err := StorageGrant(ctx, db, orgOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer, over, _ := g.Mail(g.Used, 10, reported.Add(23*time.Hour)); answer != PoolMailAccept || !over.IsZero() {
+		t.Errorf("mail 23 hours after the report: %v, overrun from %v", answer, over)
+	}
+	if _, over, _ := g.Mail(g.Used, 10, reported.Add(StaleAfter)); over.IsZero() {
+		t.Error("a day after the report the grant still answers for mail")
+	}
+}
+
 func TestStorageReservationsSurviveReport(t *testing.T) {
 	ctx, db := context.Background(), openCache(t).DB
 	seq, _, err := NextStorageSeq(ctx, db, orgOne)
@@ -429,7 +463,7 @@ func TestStorageReservationsSurviveReport(t *testing.T) {
 	if ok, err := ReserveStorage(ctx, db, orgTwo, 1, time.Now()); err != nil || ok {
 		t.Fatalf("missing org borrowed a grant: %v %v", ok, err)
 	}
-	if ok, err := ReserveStorage(ctx, db, orgOne, 1, expiry); err != nil || ok {
+	if ok, err := ReserveStorage(ctx, db, orgOne, 1, expiry.Add(grantOutage)); err != nil || ok {
 		t.Fatalf("expired grant: %v %v", ok, err)
 	}
 }
