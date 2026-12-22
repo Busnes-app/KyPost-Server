@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -321,19 +322,22 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 		}
 	}
 	prefix := issuer + "\x00"
-	s.repairBackoff.Range(func(k, _ any) bool {
-		if ks, ok := k.(string); ok {
-			if sub, match := strings.CutPrefix(ks, prefix); match {
-				if _, still := activeSet[sub]; !still {
-					s.repairBackoff.Delete(k)
+	for _, m := range []*sync.Map{&s.repairBackoff, &s.repairFailingSince} {
+		m.Range(func(k, _ any) bool {
+			if ks, ok := k.(string); ok {
+				if sub, match := strings.CutPrefix(ks, prefix); match {
+					if _, still := activeSet[sub]; !still {
+						m.Delete(k)
+					}
 				}
 			}
-		}
-		return true
-	})
+			return true
+		})
+	}
 	if len(subjects) == 0 {
 		return
 	}
+	defer s.logStuckProvisioning(prefix, now)
 
 	// Snapshot durable domain generation before reconciling so a concurrent
 	// configure or verify on another replica is never bound to an older failure.
@@ -373,18 +377,46 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 			rctx, sink := withRepairVersionSink(ctx)
 			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil {
 				s.logger.Error("native mailbox repair pending", "error", err.Error())
+				s.repairFailingSince.LoadOrStore(repairBackoffKey(issuer, subject), now)
 				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {
 					s.recordRepairBackoff(issuer, subject, sink.ver, domainGen)
 				}
 				return
 			}
 			s.repairBackoff.Delete(repairBackoffKey(issuer, subject))
+			s.repairFailingSince.Delete(repairBackoffKey(issuer, subject))
 		})
 	}
 	wg.Wait()
 }
 
 const repairWorkers = 4
+
+// stuckProvisioningAfter is how long a subject's repair may keep failing before each pass
+// logs the backlog. A directory event for such a subject was acknowledged, so nothing
+// else reports it. ponytail: the age is this process's, so a restart restarts it (the
+// subjects stay listed and reappear after another stuckProvisioningAfter); a durable
+// first-failure time is the upgrade if that proves too slow.
+const stuckProvisioningAfter = 15 * time.Minute
+
+// logStuckProvisioning logs how many subjects under prefix have failed for at least
+// stuckProvisioningAfter and the oldest one's age, never who they are.
+func (s *Server) logStuckProvisioning(prefix string, now time.Time) {
+	n, oldest := 0, time.Duration(0)
+	s.repairFailingSince.Range(func(k, v any) bool {
+		if ks, _ := k.(string); strings.HasPrefix(ks, prefix) {
+			if age := now.Sub(v.(time.Time)); age >= stuckProvisioningAfter {
+				n, oldest = n+1, max(oldest, age)
+			}
+		}
+		return true
+	})
+	if n > 0 {
+		s.logger.Warn("native mailbox provisioning stuck", "deferred", strconv.Itoa(n),
+			"unhealthy_for_seconds", strconv.Itoa(int(oldest.Seconds())),
+			"remedy", "these accounts were acknowledged to KyIdentity but have no mailbox; see the native mailbox repair pending errors")
+	}
+}
 
 // kickProvisioning asks the sweepers' provisioning worker, if this replica runs it, to pass now.
 // Any other replica's worker finds the work at its next minute.
