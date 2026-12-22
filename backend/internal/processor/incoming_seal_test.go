@@ -985,3 +985,48 @@ func TestOwnCopyNeedsTheOwnersKey(t *testing.T) {
 		t.Fatalf("with a usable owner key: owner reads %v, member reads %v", readable(sealed, ownerKey), readable(sealed, memberKey))
 	}
 }
+
+// Setting up a key while a large own copy of an account without one is being stored:
+// refused as busy until the copy is committed, then it works. Never a readable copy
+// stored after the account became end-to-end encrypted.
+func TestKeySetupWaitsForALargeOwnCopy(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	u, err := p.users.CreateSSOUserIssuer(issuer, "late-key", users.RoleUser, "late-key-sub", "late-key", "late-key@example.com", "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := pgpmailtest.GenerateIdentity("late-key", "late-key@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUp := func() error {
+		_, err := p.users.SetPGPIdentityClientProtected(u.ID, id.Fingerprint, id.KeyID, id.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil)
+		return err
+	}
+	box, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), mailbox.Owner{Issuer: issuer, Subject: "late-key-sub", Mailbox: "late-key-box"},
+		mailbox.Limits{MessageBytes: 12 << 20, PayloadBytes: 64 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	t.Cleanup(mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore, nil)))
+	// The pool is asked after the copy was judged and before it is committed.
+	var during error
+	asked := false
+	mailbox.SetPoolCheck(func(context.Context, mailbox.Owner, int64) error {
+		asked, during = true, setUp()
+		return nil
+	})
+	t.Cleanup(func() { mailbox.SetPoolCheck(nil) })
+	raw := append([]byte("From: late-key@example.com\r\nTo: b@example.com\r\nSubject: large\r\n\r\n"), strings.Repeat("A large message.\r\n", 10<<20/18)...)
+	if _, err := box.Append(context.Background(), "Sent", bytes.NewReader(raw), false); err != nil {
+		t.Fatal(err)
+	}
+	if !asked || !errors.Is(during, users.ErrIncomingEncryptionPending) {
+		t.Fatalf("key setup while the copy was being stored (asked %v): %v, want refused as busy", asked, during)
+	}
+	if err := setUp(); err != nil {
+		t.Fatalf("key setup after the commit: %v", err)
+	}
+}

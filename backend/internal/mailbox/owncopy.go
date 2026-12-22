@@ -201,7 +201,8 @@ var ownCopyProbe = []byte("Subject: probe\r\n\r\nprobe\r\n")
 // byte for byte, whatever its size. Only a copy that will be sealed has its
 // largest files (or signed or encrypted blocks) left out, each replaced by a
 // note, until its sealed form fits; a note replaces the body as a last resort,
-// so a copy always remains. dropped names what was left out.
+// so a copy always remains. dropped names what was left out. release ends the
+// key hold; call it only after the commit. It is never nil.
 func (s *Store) sealOwnCopy(ctx context.Context, raw []byte, limit int64) (sealed bool, out []byte, release func(), dropped []string, err error) {
 	ctx = OwnCopy(ctx)
 	noop := func() {}
@@ -221,13 +222,15 @@ func (s *Store) sealOwnCopy(ctx context.Context, raw []byte, limit int64) (seale
 		release()
 	} else {
 		probe, _, _, probeRelease, err := SealFor(ctx, s.owner, ownCopyProbe)
-		probeRelease()
 		if err != nil {
 			return false, nil, noop, nil, err
 		}
 		if !probe {
-			return false, raw, noop, nil, nil
+			// Kept readable, so the hold is the caller's until its commit: no key can be
+			// set up in between.
+			return false, raw, probeRelease, nil, nil
 		}
+		probeRelease()
 	}
 	fitted, dropped := fitOwnCopy(raw, limit)
 	for {

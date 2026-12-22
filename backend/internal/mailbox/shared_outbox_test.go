@@ -287,6 +287,21 @@ func TestSharedOwnCopyLayouts(t *testing.T) {
 		mailbox.CheckFilingMarksPoolDirty(t, s, func() int64 { return stored(t, e) })
 		usageMatches(t, e, "mbxA")
 	})
+	t.Run("key held until committed", func(t *testing.T) {
+		_, s := setup(t)
+		reader, err := mailbox.OpenShared(context.Background(), org, owner("mbxA"), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		mailbox.CheckKeyHeldUntilCommitted(t, s, func(folder string) int {
+			messages, err := reader.List(context.Background(), folder, 0, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(messages)
+		})
+	})
 	t.Run("members get no grant", func(t *testing.T) {
 		_, s := setup(t)
 		mailbox.CheckOwnCopiesGrantMembersNothing(t, s)

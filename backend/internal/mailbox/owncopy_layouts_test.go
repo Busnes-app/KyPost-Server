@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -203,6 +204,51 @@ func CheckOwnCopiesGrantMembersNothing(t *testing.T, s *Store) {
 	}
 }
 
+// CheckKeyHeldUntilCommitted: an account without a key keeps its own copies as they
+// are, so no key may be set up between that decision and the commit: the hold ends
+// only once the copy is stored, small or too large to seal whole, saved or filed.
+// stored counts a folder's messages as another connection sees them.
+func CheckKeyHeldUntilCommitted(t *testing.T, s *Store, stored func(folder string) int) {
+	holds := 0
+	var early []string
+	want := map[string]int{}
+	folder := "Drafts"
+	t.Cleanup(InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+		holds++
+		return raw, nil, func() {
+			holds--
+			if n := stored(folder); n != want[folder] {
+				early = append(early, fmt.Sprintf("%s: %d stored, want %d", folder, n, want[folder]))
+			}
+		}, nil
+	}))
+	ctx := context.Background()
+	large := padTo(t, int(s.limits.MessageBytes)-4096)
+	if len(large) <= largeSealBytes || OwnCopyFits(len(large), s.limits.MessageBytes) {
+		t.Fatal("test setup: the copy should be too large to seal whole")
+	}
+	for name, raw := range map[string][]byte{"small": ownCopyJob().Sent, "large": large} {
+		folder = "Drafts"
+		want[folder]++
+		_, err := s.Append(ctx, folder, bytes.NewReader(raw), true)
+		must(t, err)
+		folder = "Sent"
+		want[folder]++
+		job := ownCopyJob()
+		job.Sent = raw
+		id := map[string]string{"small": outboxTestID, "large": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}[name]
+		must(t, s.QueueOutbound(ctx, outboxMaster, id, job))
+		_, claim, err := s.ClaimOutbound(ctx, outboxMaster, id, 0, outboxGeneration)
+		must(t, err)
+		must(t, s.CompleteOutbound(ctx, outboxMaster, id, 0, claim, nil))
+		_, err = s.FileOutboundSent(ctx, outboxMaster, id)
+		must(t, err)
+		if len(early) != 0 || holds != 0 {
+			t.Fatalf("%s: the key hold ended before the commit (%q), %d holds left", name, early, holds)
+		}
+	}
+}
+
 func TestOwnCopyLayouts(t *testing.T) {
 	open := func(t *testing.T) *Store {
 		return openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
@@ -219,6 +265,15 @@ func TestOwnCopyLayouts(t *testing.T) {
 		s := openTest(t, dir, testOwner, testLimits)
 		reporter := openTest(t, dir, testOwner, testLimits) // reads while s holds its transaction
 		CheckFilingMarksPoolDirty(t, s, func() int64 { return outboxUsage(t, reporter) })
+	})
+	t.Run("key held until committed", func(t *testing.T) {
+		dir, large := filepath.Join(t.TempDir(), "mailbox"), Limits{MessageBytes: 12 << 20, PayloadBytes: 128 << 20, Records: 20000}
+		reader := openTest(t, dir, testOwner, large)
+		CheckKeyHeldUntilCommitted(t, openTest(t, dir, testOwner, large), func(folder string) int {
+			messages, err := reader.List(context.Background(), folder, 0, 10)
+			must(t, err)
+			return len(messages)
+		})
 	})
 	t.Run("members get no grant", func(t *testing.T) { CheckOwnCopiesGrantMembersNothing(t, open(t)) })
 }

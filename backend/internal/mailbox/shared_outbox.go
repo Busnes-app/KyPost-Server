@@ -197,6 +197,8 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 	var pending *pendingBody
 	grew, told := false, false
 	defer func() { s.release(ctx, pending) }()
+	releaseKey := func() {}
+	defer func() { releaseKey() }() // after the commit, which comes after the callback
 	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, filed, err := s.loadOutboundShared(ctx, tx, master, id)
 		if err != nil {
@@ -222,12 +224,12 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		if err != nil {
 			return err
 		}
-		sealed, copyRaw, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used.Bytes))
+		sealed, copyRaw, release, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used.Bytes))
+		releaseKey = release
 		if err != nil {
 			return ownCopyFailed(created, err)
 		}
 		grew = int64(len(copyRaw)) > held
-		defer releaseKey()
 		headers, _, err := rawMetadata(copyRaw)
 		if err != nil {
 			return ErrOutbound
