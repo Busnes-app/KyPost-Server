@@ -1,6 +1,6 @@
 import type { Group } from "../api/groups";
 import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
-import { getJSON, putJSON, postJSON } from "../api/client";
+import { apiURL, getJSON, putJSON, postJSON } from "../api/client";
 import type { Contact, ContactInput } from "../api/contacts";
 import type { KeyringScope } from "./hostedKeyring";
 import { isUnlocked, requireUnlockedKeyMaterial } from "./keyVault";
@@ -100,7 +100,7 @@ async function migrate(rows: Contact[], stage: Stage, omitMissing: boolean) {
     if (row.photoRef && staged.has(row.photoRef)) {
       row.photoRef = staged.get(row.photoRef);
     } else if (row.photoRef) {
-      const res = await fetch("/api/contacts/" + encodeURIComponent(row.uid) + "/photo", { redirect: "error", cache: "no-store" });
+      const res = await fetch(apiURL("/api/contacts/" + encodeURIComponent(row.uid) + "/photo"), { redirect: "error", cache: "no-store" });
       if (res.status === 404) {
         if (!omitMissing) throw new MissingContactPhoto();
         delete row.photoRef;

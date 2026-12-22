@@ -28,6 +28,8 @@ vi.mock("./api/client", () => ({
 
 const { wipeSeedByScan, forgetHostedKeyring } = vi.hoisted(() => ({ wipeSeedByScan: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}) }));
 vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeSeedByScan, forgetHostedKeyring }));
+const { clearDraftSnapshot } = vi.hoisted(() => ({ clearDraftSnapshot: vi.fn() }));
+vi.mock("./app/draftAutosave", async (original) => ({ ...(await original<object>()), clearDraftSnapshot }));
 
 import { App } from "./App";
 
@@ -38,6 +40,7 @@ afterEach(() => {
   postJSON.mockImplementation(async () => ({}));
   wipeSeedByScan.mockClear();
   forgetHostedKeyring.mockClear();
+  clearDraftSnapshot.mockClear();
 });
 
 describe("App for an export-only session", () => {
@@ -65,7 +68,7 @@ describe("App for an export-only session", () => {
     expect(bound).toEqual(["u1"]);
   });
 
-  it("forgets the hosted key and wipes a held sign-in seed on sign-out", async () => {
+  it("forgets the hosted key, wipes a held sign-in seed and clears the draft snapshot on sign-out", async () => {
     const assign = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign });
     getJSON.mockImplementation(async (url: string) => {
@@ -82,6 +85,7 @@ describe("App for an export-only session", () => {
     await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
     expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
     expect(forgetHostedKeyring).toHaveBeenCalledTimes(1);
+    expect(clearDraftSnapshot).toHaveBeenCalledWith("u1");
     vi.unstubAllGlobals();
   });
 
@@ -105,6 +109,7 @@ describe("App for an export-only session", () => {
     expect(assign).not.toHaveBeenCalled();
     expect(wipeSeedByScan).not.toHaveBeenCalled();
     expect(forgetHostedKeyring).not.toHaveBeenCalled();
+    expect(clearDraftSnapshot).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
   });
 });

@@ -114,6 +114,18 @@ export function subscribeSessionMoved(listener: () => void): () => void {
   return () => { sessionMovedListeners.delete(listener); };
 }
 
+/**
+ * A same-origin API URL the browser fetches by itself (a link, an image, a
+ * download, a navigation), which can carry no header: it names this tab's
+ * account in the kypostUser query parameter, so the server refuses it (409)
+ * once another tab has signed this browser in as someone else. Every such URL
+ * goes through here (api/client.apiUrls.test.ts checks).
+ */
+export function apiURL(path: string): string {
+  if (!sessionUser) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}kypostUser=${encodeURIComponent(sessionUser)}`;
+}
+
 /** The server's 409 for a write from a tab whose cookie another account now holds. */
 export function isSessionChanged(e: unknown): boolean {
   return e instanceof HttpError && e.status === 409 && typeof e.body === "object" && e.body !== null && (e.body as { sessionChanged?: unknown }).sessionChanged === true;

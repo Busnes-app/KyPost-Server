@@ -185,10 +185,20 @@ export function App() {
     await loadAuth();
   }
 
+  // Each /api/auth/me call, and each sign-out, gets a number; an answer to a
+  // call since superseded is ignored, so a late answer about the account
+  // signed out cannot bind, or mark moved, a tab now signed in as another.
+  const authCall = useRef(0);
+
   // Reports whether KyPost is still unavailable.
   async function loadAuth(): Promise<boolean> {
+    const call = ++authCall.current;
     try {
       const next = await getJSON<AuthState>("/api/auth/me");
+      if (call !== authCall.current) return false;
+      // A signed-in answer must name its account: without one, this tab's
+      // requests would name none and nothing could refuse them.
+      if (next.authenticated && !next.userId) throw new Error("the sign-in answer names no account");
       setUnavailable(false);
       // Another account in this tab's cookie leaves the tab as it is, refused
       // and showing SessionMovedNotice, until it is reloaded.
@@ -203,6 +213,7 @@ export function App() {
       setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
       return false;
     } catch (e) {
+      if (call !== authCall.current) return false;
       // A moved tab stays as it is, notice and Reload included, whatever /me
       // says now: a sign-in form here could never sign in (every request but
       // /me is refused until a reload), and it would hide the text on screen.
@@ -430,6 +441,7 @@ export function App() {
       if (!refused) throw e;
     } finally {
       if (!refused) {
+        authCall.current++; // a /me answer still on its way is about the account signed out
         chooseMailbox("");
         setMailboxNotice("");
         // Drop the unwrapped private key with the session. Leaving it in memory

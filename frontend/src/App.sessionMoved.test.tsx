@@ -136,3 +136,55 @@ it("stays on the notice, with its text and Reload, when /api/auth/me then says s
     expect(screen.getAllByRole("button", { name: "Reload" }).length).toBeGreaterThan(0);
   }
 });
+
+it("ignores a late /api/auth/me answer about the account signed out, in either order", async () => {
+  for (const [lateArrives, late] of [
+    ["before B signs in", () => json(200, asA)],
+    ["after B is signed in", () => json(200, asA)],
+    ["after B is signed in", () => json(503, {})], // a late failure must not mark B's tab unavailable
+  ] as const) {
+    cleanup();
+    vi.resetModules();
+    me = asA; // on the setup page, whose Finish setup re-reads /api/auth/me
+    await renderApp("/read");
+    const real = vi.mocked(fetch).getMockImplementation()!;
+    let answerLate: (r: Response) => void = () => {};
+    let held = false;
+    vi.mocked(fetch).mockImplementation((url, init) => {
+      if (url === "/api/auth/me" && !held) {
+        held = true;
+        calls.push({ url: String(url), method: "GET", headers: {}, body: "" });
+        return new Promise<Response>((resolve) => { answerLate = resolve; });
+      }
+      return real(url, init);
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Finish setup", hidden: true }, { timeout: 5000 }));
+    await waitFor(() => expect(held).toBe(true));
+    await userEvent.click((await screen.findAllByRole("button", { name: "Sign out", hidden: true }))[0]);
+    if (lateArrives === "before B signs in") {
+      answerLate(late());
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    me = asB;
+    await userEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(calls.some((c) => c.url === "/api/mailboxes" && calls.indexOf(c) > calls.findIndex((x) => x.url === "/api/auth/logout"))).toBe(true));
+    if (lateArrives === "after B is signed in") {
+      answerLate(late());
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(screen.queryByText(moved)).toBeNull();
+    expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+    const { postJSON, sessionMovedNow } = await import("./api/client");
+    expect(sessionMovedNow()).toBe(false);
+    await postJSON("/api/mail/draft", {});
+    expect(calls[calls.length - 1].headers["X-KyPost-User"]).toBe("user-b");
+  }
+});
+
+it("does not show the signed-in app for a signed-in answer that names no account", async () => {
+  me = { authenticated: true, username: "ann", role: "user" };
+  await renderApp("/read");
+  await new Promise((r) => setTimeout(r, 100));
+  expect(screen.queryAllByRole("button", { name: "Sign out" })).toHaveLength(0);
+  expect(calls.map((c) => c.url)).toEqual(["/api/auth/me"]);
+});

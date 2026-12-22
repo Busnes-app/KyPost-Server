@@ -55,6 +55,20 @@ func TestRequestsFromAnotherAccountsTabAreRefused(t *testing.T) {
 	if rec := request(http.MethodGet, "/api/mail/signatures", f.userID, nil); rec.Code != http.StatusOK {
 		t.Fatalf("own read: %d %s", rec.Code, rec.Body.String())
 	}
+	// A link, image or download the browser fetches by itself names the account
+	// in the query instead: an attachment or the contacts export from an old tab.
+	for _, path := range []string{"/api/mail/attachment?mailbox=INBOX&messageId=1&index=0&", "/api/contacts/export?format=vcard&", "/api/mail/signatures?"} {
+		if rec := request(http.MethodGet, path+"kypostUser=someone-else", "", nil); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"sessionChanged":true`) {
+			t.Fatalf("%s named another account in the query: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := request(http.MethodGet, "/api/mail/signatures?kypostUser="+f.userID, "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("own read named in the query: %d %s", rec.Code, rec.Body.String())
+	}
+	// Only a GET or HEAD reads the query: a write names its account in the header.
+	if rec := request(http.MethodPut, "/api/mail/signatures?kypostUser=someone-else", "", map[string]any{"signatures": []any{}}); rec.Code == http.StatusConflict {
+		t.Fatalf("a write took the account from the query: %d %s", rec.Code, rec.Body.String())
+	}
 	for _, user := range []string{f.userID, ""} {
 		if rec := request(http.MethodPost, "/api/mail/draft", user, draft); rec.Code != http.StatusOK {
 			t.Fatalf("own draft (header %q): %d %s", user, rec.Code, rec.Body.String())
