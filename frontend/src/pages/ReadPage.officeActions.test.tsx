@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router";
 
 const getJSON = vi.fn();
 vi.mock("../api/client", () => ({
+  apiURL: (path: string) => path,
   getJSON: (url: string) => getJSON(url),
   getBytes: () => Promise.resolve(new Uint8Array()),
   mailboxHeaders: (id: string) => ({ "X-KyPost-Mailbox": id }),

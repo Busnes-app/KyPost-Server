@@ -1,6 +1,10 @@
 import { AuthContext, type AuthState } from "../auth";
-import { postJSON } from "../api/client";
-import { forgetHostedKeyring, wipeSeedByScan } from "../lib/hostedKeyring";
+import { useState } from "react";
+import { requestSignOut } from "../app/signOut";
+import { SignOutPending, type SignOutScreen } from "../components/SignOutPending";
+import { SessionMovedNotice } from "../components/SessionMovedNotice";
+import { clearDraftSnapshot } from "../app/draftAutosave";
+import { wipeForSignOut } from "../lib/hostedKeyring";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
@@ -11,15 +15,30 @@ import { MailExport } from "../settings/sections/MailExport";
  * scheduled for deletion): the server answers only the export routes, so nothing else is shown.
  */
 export function ExportOnlyPage({ auth }: { auth: AuthState }) {
+  const [screen, setScreen] = useState<SignOutScreen | "">("");
+  // Signed out only once the server confirms it (app/signOut.ts). The export
+  // closes at once: in an outage the answer can take a while.
   async function signOut() {
-    try {
-      await postJSON<{ ok: boolean }>("/api/auth/logout", {});
-    } finally {
-      // The hosted key and any held sign-in seed go with the session, as on the main sign-out.
-      await Promise.all([forgetHostedKeyring(), wipeSeedByScan()]).catch(() => {});
-      window.location.assign("/login");
+    setScreen("signing");
+    const result = await requestSignOut(auth.sessionMark ?? "");
+    // Refused: another tab signed this browser in as someone else, or again.
+    // Their session, key and sign-in seed stay; nothing is signed out.
+    if (result === "refused") {
+      setScreen("moved");
+      return;
     }
+    // Not confirmed: the session may be live, so nothing shared is wiped.
+    if (result === "notYet") {
+      setScreen("notYet");
+      return;
+    }
+    // The hosted key, any held sign-in seed and the autosaved draft go with the
+    // session, as on the main sign-out.
+    if (auth.userId) clearDraftSnapshot(auth.userId);
+    await wipeForSignOut();
+    window.location.assign("/login");
   }
+  if (screen) return <SignOutPending screen={screen} onRetry={signOut} />;
   return (
     <main className="ky-auth">
       <div className="ky-auth-theme" />
@@ -29,6 +48,7 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
           <h1>{APP_NAME}</h1>
         </div>
         <div className="ky-auth-card">
+          <SessionMovedNotice />
           <div role="status">
             <h2>This account is being deleted</h2>
             <p>Download a copy of your mail now. When the deletion completes, it cannot be recovered. Nothing else in {APP_NAME} is available.</p>

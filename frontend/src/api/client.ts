@@ -50,6 +50,21 @@ function readCsrfToken(): string {
 
 export class BrowserSessionChanged extends Error {}
 
+// postSignOut ends this tab's session, naming it by mark (from /api/auth/me) so
+// it ends nothing else: a different session answers 409 sessionChanged. A
+// lost csrf_token cookie would refuse every retry with 403 while the session
+// lives, so without one the token comes from /api/auth/csrf (which reads the
+// session; a session already gone answers 401 there, as sign-out would).
+// The signal cancels both.
+export async function postSignOut(mark: string, signal?: AbortSignal): Promise<void> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (mark) headers["X-KyPost-Session"] = mark;
+  if (!readCsrfToken()) {
+    headers["X-CSRF-Token"] = (await getJSON<{ csrfToken: string }>("/api/auth/csrf", undefined, signal)).csrfToken;
+  }
+  await requestJSON<{ ok: boolean }>("/api/auth/logout", { method: "POST", headers, body: "{}", signal });
+}
+
 // A different tab can sign in as the same user with a new cookie. Use the
 // captured CSRF token so the server refuses a write even if the cookie changes
 // after the last browser-side check but before the request arrives.
@@ -74,6 +89,71 @@ const mailboxScoped = /^\/api\/(inbox(\/folders|\/actions|\/conversations)?|snoo
 let selectedMailbox = "";
 let mailboxGone: (id: string) => void = () => {};
 
+/** The account this tab is signed in as; every request names it (see requestResponse). */
+let sessionUser = "";
+// Set once this tab's cookie belongs to another account; only a reload clears it.
+let sessionMoved = false;
+const sessionMovedListeners = new Set<() => void>();
+const sessionMovedText = "This tab is now signed in as a different account; nothing was sent or changed.";
+
+/**
+ * Binds this tab's writes to an account, from /api/auth/me; "" when signed out.
+ * A tab bound to one account never becomes another's: given a different one it
+ * keeps its binding, so the server keeps refusing its writes, marks the tab
+ * moved and answers false. A moved tab binds nothing more, not even "" (signed
+ * out): only a reload starts it again, so what it shows stays on screen.
+ */
+export function bindSessionUser(id: string): boolean {
+  if (sessionMoved) return false;
+  if (sessionUser && id && id !== sessionUser) {
+    markSessionMoved();
+    return false;
+  }
+  sessionUser = id;
+  return true;
+}
+
+function markSessionMoved() {
+  if (sessionMoved) return;
+  sessionMoved = true;
+  sessionMovedListeners.forEach((listener) => listener());
+}
+
+/** Whether this tab's cookie now belongs to another account (see bindSessionUser). */
+export function sessionMovedNow(): boolean {
+  return sessionMoved;
+}
+
+export function subscribeSessionMoved(listener: () => void): () => void {
+  sessionMovedListeners.add(listener);
+  return () => { sessionMovedListeners.delete(listener); };
+}
+
+/**
+ * A same-origin API URL the browser fetches by itself (a link, an image, a
+ * download, a navigation), which can carry no header: it names this tab's
+ * account in the kypostUser query parameter, so the server refuses it (409)
+ * once another tab has signed this browser in as someone else. Every such URL
+ * goes through here (api/client.apiUrls.test.ts checks).
+ */
+export function apiURL(path: string): string {
+  if (!sessionUser) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}kypostUser=${encodeURIComponent(sessionUser)}`;
+}
+
+/** The server's 409 for a write from a tab whose cookie another account now holds. */
+export function isSessionChanged(e: unknown): boolean {
+  return e instanceof HttpError && e.status === 409 && typeof e.body === "object" && e.body !== null && (e.body as { sessionChanged?: unknown }).sessionChanged === true;
+}
+
+// A moved tab requests nothing but /api/auth/me: no write, poll or read of the
+// other account's mail leaves it, and every caller gets the server's refusal.
+function refuseMovedRequest(path: string) {
+  if (sessionMoved && path !== "/api/auth/me") {
+    throw new HttpError(`request failed: 409 - ${sessionMovedText}`, 409, { error: sessionMovedText, sessionChanged: true });
+  }
+}
+
 /** Selects the mailbox every scoped request follows; "" is the primary. */
 export function selectMailbox(id: string) {
   selectedMailbox = id;
@@ -94,6 +174,7 @@ export function mailboxHeaders(id: string): Record<string, string> {
 }
 
 async function requestResponse(path: string, init?: RequestInit, capturedCsrfToken?: string): Promise<Response> {
+  refuseMovedRequest(path);
   const method = (init?.method ?? "GET").toUpperCase();
   const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
   const mailbox = MAILBOX_HEADER in headers ? headers[MAILBOX_HEADER] : mailboxScoped.test(path) ? selectedMailbox : "";
@@ -106,6 +187,16 @@ async function requestResponse(path: string, init?: RequestInit, capturedCsrfTok
     if (csrfToken) {
       headers["X-CSRF-Token"] = csrfToken;
     }
+  }
+  // Names the account this tab is signed in as, so the server refuses the
+  // request (409) when another tab has since signed this browser in as someone
+  // else: no write lands in that account and no poll shows its mail here. A
+  // caller's own value (a send bound to who pressed Send) wins. Sign-out and
+  // the other /api/auth/ routes that act on the session carry it too, so an old
+  // tab cannot sign the new account out; the sign-in routes are public and
+  // ignore it, and /api/auth/me is how a tab learns who it is.
+  if (sessionUser && !("X-KyPost-User" in headers) && path !== "/api/auth/me") {
+    headers["X-KyPost-User"] = sessionUser;
   }
   const response = await fetch(path, {
     credentials: "include",
@@ -160,7 +251,9 @@ async function requestResponse(path: string, init?: RequestInit, capturedCsrfTok
       mailboxGone(mailbox);
     }
     const message = detail ? `request failed: ${response.status} - ${detail}` : `request failed: ${response.status}`;
-    throw new HttpError(message, response.status, body);
+    const error = new HttpError(message, response.status, body);
+    if (isSessionChanged(error)) markSessionMoved();
+    throw error;
   }
   return response;
 }
@@ -252,15 +345,17 @@ export async function downloadFile(path: string, name: string): Promise<void> {
 }
 
 // uploadWithProgress POSTs a raw file through XMLHttpRequest, the one browser
-// API that reports upload progress, with the same CSRF header, credentials,
+// API that reports upload progress, with the same CSRF and account headers, credentials,
 // 401 recovery and HttpError as requestJSON. Aborting `signal` aborts it.
 export function uploadWithProgress<T>(path: string, body: Blob, onProgress: (loaded: number, total: number) => void, signal?: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    refuseMovedRequest(path);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", path);
     xhr.withCredentials = true;
     const csrfToken = readCsrfToken();
     if (csrfToken) xhr.setRequestHeader("X-CSRF-Token", csrfToken);
+    if (sessionUser) xhr.setRequestHeader("X-KyPost-User", sessionUser);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : body.size);
     xhr.onerror = () => reject(new Error("The upload failed; check your connection and try again."));
@@ -275,7 +370,9 @@ export function uploadWithProgress<T>(path: string, body: Blob, onProgress: (loa
       try { data = JSON.parse(xhr.responseText); } catch { data = undefined; }
       if (xhr.status < 200 || xhr.status >= 300) {
         const detail = typeof data === "object" && data !== null && typeof (data as { error?: unknown }).error === "string" ? (data as { error: string }).error : "";
-        reject(new HttpError(detail ? `request failed: ${xhr.status} - ${detail}` : `request failed: ${xhr.status}`, xhr.status, data));
+        const error = new HttpError(detail ? `request failed: ${xhr.status} - ${detail}` : `request failed: ${xhr.status}`, xhr.status, data);
+        if (isSessionChanged(error)) markSessionMoved();
+        reject(error);
         return;
       }
       resolve(data as T);
