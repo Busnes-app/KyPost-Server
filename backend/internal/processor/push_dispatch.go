@@ -2,6 +2,8 @@ package processor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -24,6 +26,17 @@ type WebPushOutcome struct {
 	Sent          int
 	Failed        int
 	Removed       int
+	// Open names (WebPushKey) the subscriptions this call did not reach and
+	// that are not gone: worth another try later.
+	Open []string
+}
+
+// WebPushKey names a subscription without its endpoint (which for some push
+// services is the browser's credential): what a pending notification stores
+// for a subscription it has still to reach.
+func WebPushKey(endpoint string) string {
+	sum := sha256.Sum256([]byte(endpoint))
+	return hex.EncodeToString(sum[:16])
 }
 
 // pushFanoutBudget bounds ONE fanout — every destination together, not each.
@@ -56,6 +69,12 @@ func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyP
 	if err != nil {
 		return WebPushOutcome{}, err
 	}
+	return SendWebPushTo(ctx, store, subs, publicKey, privateKeyPath, ttlSeconds, payloadBytes)
+}
+
+// SendWebPushTo is SendWebPush to exactly subs (a caller-filtered subset of
+// store's subscriptions).
+func SendWebPushTo(ctx context.Context, store *state.Store, subs []state.NotificationSubscription, publicKey, privateKeyPath string, ttlSeconds int, payloadBytes []byte) (WebPushOutcome, error) {
 	if len(subs) == 0 {
 		return WebPushOutcome{}, nil
 	}
@@ -94,6 +113,7 @@ func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyP
 	sent := 0
 	failed := 0
 	staleEndpoints := []string{}
+	var open []string
 	for i, sub := range subs {
 		// Budget spent (or shutdown): stop dialling. The rest are counted
 		// failed because that is what they are — the notification did not
@@ -101,6 +121,9 @@ func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyP
 		// abandoned fanout look like a complete one.
 		if ctx.Err() != nil {
 			failed += len(subs) - i
+			for _, rest := range subs[i:] {
+				open = append(open, WebPushKey(rest.Endpoint))
+			}
 			break
 		}
 		resp, err := webpush.SendNotificationWithContext(ctx, payloadBytes, &webpush.Subscription{
@@ -112,6 +135,7 @@ func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyP
 		}, options)
 		if err != nil {
 			failed++
+			open = append(open, WebPushKey(sub.Endpoint))
 			continue
 		}
 		_ = resp.Body.Close()
@@ -122,6 +146,8 @@ func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyP
 		failed++
 		if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
 			staleEndpoints = append(staleEndpoints, sub.Endpoint)
+		} else {
+			open = append(open, WebPushKey(sub.Endpoint))
 		}
 	}
 
@@ -133,7 +159,7 @@ func SendWebPush(ctx context.Context, store *state.Store, publicKey, privateKeyP
 		}
 	}
 
-	return WebPushOutcome{Subscriptions: len(subs), Sent: sent, Failed: failed, Removed: removed}, nil
+	return WebPushOutcome{Subscriptions: len(subs), Sent: sent, Failed: failed, Removed: removed, Open: open}, nil
 }
 
 // NativePushOutcome summarizes one SendNativePush call.
@@ -146,6 +172,9 @@ type NativePushOutcome struct {
 	// (server-side, fetched by the paired device over plain HTTP) instead of
 	// being dispatched through the relay.
 	Queued bool
+	// Open names (device ID) the devices this call did not reach and that are
+	// not gone: worth another try later.
+	Open []string
 }
 
 // Transient-failure retry for a single device send.
@@ -283,7 +312,7 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 	queueErr := store.EnqueuePullNotification(state.PullNotification{Title: message.Title, Body: message.Body, Data: message.Data, DeviceIDs: deviceIDs})
 	if store.NativeDeliveryMode() == state.DeliveryModePull {
 		if queueErr != nil {
-			return NativePushOutcome{Devices: len(devices), Queued: true}, queueErr
+			return NativePushOutcome{Devices: len(devices), Queued: true, Open: deviceIDs}, queueErr
 		}
 		return NativePushOutcome{Devices: len(devices), Sent: 1, Queued: true}, nil
 	}
@@ -302,9 +331,18 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 	// relay is failing.
 	relayResponded := make(map[string]bool) // platform -> responded
 	relayFailure := make(map[string]string) // platform -> failure reason
+	var open []string
+	reopen := func(d state.NativeDevice) {
+		if id := strings.TrimSpace(d.DeviceID); id != "" {
+			open = append(open, id)
+		}
+	}
 	for i, device := range devices {
 		if ctx.Err() != nil {
 			failed += len(devices) - i
+			for _, rest := range devices[i:] {
+				reopen(rest)
+			}
 			break
 		}
 		platform := strings.ToLower(strings.TrimSpace(device.Platform))
@@ -334,6 +372,7 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 				// their own host controls outright. See
 				// classifyNativePushFailure.
 				relayFailure[platform] = classifyNativePushFailure(platform, err)
+				reopen(device)
 			}
 			if onDeviceError != nil {
 				onDeviceError(device, platform, err)
@@ -356,5 +395,5 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 		}
 	}
 
-	return NativePushOutcome{Devices: len(devices), Sent: sent, Failed: failed, Removed: removed}, nil
+	return NativePushOutcome{Devices: len(devices), Sent: sent, Failed: failed, Removed: removed, Open: open}, nil
 }

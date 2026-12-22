@@ -96,24 +96,25 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.notifications (
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
 -- Part B (spec §3.2 item 3): a new-mail notification recorded in the same
--- transaction as its message's decision, and deleted once it has been sent.
--- lease_until (database clock, epoch seconds) is when another worker may
--- send it again; native_sent records that the native channel was tried, so a
--- resend repeats only the web channel (a same-tag replacement). It holds only
--- what the notification shows (the decision row already keeps sender and
--- subject).
+-- transaction as its message's decision, until every destination is reached,
+-- gone, or the notification is too old to be useful. It stores no content: a
+-- resend reads sender and subject from the message, after checking it is still
+-- unread in INBOX. claim is the current sender's token, required by every
+-- write; lease_until (database clock, epoch seconds) is when another worker may
+-- claim it. open_web (WebPushKey) and open_native (device IDs) are the
+-- destinations still to reach; NULL is every current one (not tried yet).
 CREATE TABLE IF NOT EXISTS kypost_user_state.pending_notifications (
     org_id      TEXT    NOT NULL,
     scope_id    TEXT    NOT NULL,
     message_id  TEXT    NOT NULL,
-    sender      TEXT    NOT NULL DEFAULT '',
-    subject     TEXT    NOT NULL DEFAULT '',
-    pgp         BOOLEAN NOT NULL DEFAULT FALSE,
     label       TEXT    NOT NULL DEFAULT '',
     keywords    TEXT    NOT NULL DEFAULT '[]',
+    created_at  BIGINT  NOT NULL DEFAULT pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT,
     lease_until BIGINT  NOT NULL,
+    claim       TEXT    NOT NULL DEFAULT '',
     attempts    INTEGER NOT NULL DEFAULT 1,
-    native_sent BOOLEAN NOT NULL DEFAULT FALSE,
+    open_web    TEXT[],
+    open_native TEXT[],
     PRIMARY KEY (org_id, scope_id, message_id),
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );

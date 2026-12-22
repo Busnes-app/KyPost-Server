@@ -13,20 +13,26 @@ import (
 
 // sharedWake is the poller's wake loop on the shared_v2 layout (KyPost
 // database redesign Part B, spec §3.2), replacing PR 3c's sharedQuiet and its
-// in-memory marks and [5m, 10m] rechecks. Every wakeTick, the first at once,
-// it lists from the primary the unsettled mailboxes (dirty_seq > settled_seq,
-// sys_unsettled_mailboxes) and those with a due snooze (sys_due_snoozes), and
-// hands each to one of wakeWorkers unless it is already in flight or backing
-// off. A clean pass settles the mailbox at the dirty_seq listed before the
-// pass began (mailbox.SettleDirtyShared: settled_seq only grows and never
-// passes dirty_seq), so a write during the pass, a transaction that commits
-// late, or a crash before the settle leaves it unsettled for a later tick, and
-// a restart needs nothing kept in memory. A listing that fails dispatches
-// nothing and settles nothing: it is logged and the loop backs off; it is
-// never read as "nothing to do". A separate safety-net pass visits every
-// mailbox (all) with one worker, paced to finish within safetyNetPass, and
-// never settles. No runtime path runs it until the cutover (PR 5), which
-// injects process (the mailbox pass) and all (the cell's mailboxes).
+// in-memory marks and [5m, 10m] rechecks. A lister walks the unsettled
+// mailboxes (dirty_seq > settled_seq, sys_unsettled_mailboxes, oldest
+// dirty_seq first) a page at a time, and at the start of each walk the
+// mailboxes with a due snooze (sys_due_snoozes). It hands each mailbox not in
+// flight or backing off to the first free worker, as soon as one is free,
+// taking the organisations of a page in turn. The cursor moves past a page only
+// once all of it was handed out, and the walk starts again from the oldest row
+// at least every wakeRestart, so an old row is never skipped for long and the
+// rows a restart cut off are listed again. A clean pass settles the mailbox at
+// the dirty_seq listed before the pass began (mailbox.SettleDirtyShared:
+// settled_seq only grows and never passes dirty_seq), so a write during the
+// pass, a transaction that commits late, or a crash before the settle leaves it
+// unsettled for a later walk, and a restart needs nothing kept in memory. A
+// listing that fails hands out nothing and settles nothing: it is logged and
+// the lister backs off; it is never read as "nothing to do". At the end of the
+// set the lister waits wakeTick before the next walk. A separate
+// safety-net pass visits every mailbox (all) with one worker, paced so a full
+// pass takes safetyNetPass, and never settles. No runtime path runs it until
+// the cutover (PR 5), which injects process (the mailbox pass) and all (the
+// cell's mailboxes).
 type sharedWake struct {
 	// process runs one pass over a mailbox; clean is false when it left
 	// work for later (a deferred or failed message, a held checkpoint).
@@ -39,13 +45,18 @@ type sharedWake struct {
 	unsettled func(ctx context.Context, after mailbox.DirtyMailbox, limit int) ([]mailbox.DirtyMailbox, error)
 	snoozes   func(ctx context.Context, now time.Time, after state.ScopeRef, limit int) ([]state.ScopeRef, error)
 	settle    func(ctx context.Context, d mailbox.DirtyMailbox) error
+	restart   time.Duration // wakeRestart, shorter in tests
 
-	sem      chan struct{}
+	work     chan wakeItem // unbuffered: a send completes when a worker takes it
 	wg       sync.WaitGroup
-	cursor   mailbox.DirtyMailbox // the unsettled keyset to resume after; the run loop's alone
 	mu       sync.Mutex
 	inflight map[mailbox.MailboxRef]bool
 	backoff  map[mailbox.MailboxRef]wakeBackoff
+}
+
+type wakeItem struct {
+	m   mailbox.MailboxRef
+	seq int64 // 0 for a due snooze: passed, never settled for it
 }
 
 type wakeBackoff struct {
@@ -54,21 +65,23 @@ type wakeBackoff struct {
 }
 
 const (
-	wakeTick       = 2500 * time.Millisecond
-	wakeWorkers    = 4
-	wakePage       = 1000 // sys_unsettled_mailboxes' own cap
-	wakePages      = 5    // per tick; past them the cursor carries to the next
-	wakeListMax    = time.Minute
-	wakeMailboxMax = 5 * time.Minute
-	safetyNetPass  = 5 * time.Hour // spec: a full pass within 6 h
-	safetyNetCell  = 25000         // the first pass's pace assumes a full cell
+	wakeTick         = 2500 * time.Millisecond // the pause when nothing is due
+	wakeRestart      = 10 * time.Second        // the walk starts again from the oldest row at least this often
+	wakeWorkers      = 4
+	wakePage         = 1000 // sys_unsettled_mailboxes' own cap
+	wakeListMax      = time.Minute
+	wakeMailboxMax   = 5 * time.Minute
+	safetyNetPass    = 5 * time.Hour // spec: a full pass within 6 h
+	safetyNetCell    = 25000         // the first pass's pace assumes a full cell
+	safetyNetPaceMin = 100 * time.Millisecond
+	safetyNetPaceMax = time.Minute
 )
 
 func newSharedWake(log *slog.Logger, process func(context.Context, mailbox.MailboxRef) (bool, error),
 	all func(context.Context, mailbox.MailboxRef, int) ([]mailbox.MailboxRef, error)) *sharedWake {
-	return &sharedWake{process: process, all: all, log: log,
+	return &sharedWake{process: process, all: all, log: log, restart: wakeRestart,
 		unsettled: mailbox.UnsettledMailboxesShared, snoozes: state.DueSnoozesShared, settle: mailbox.SettleDirtyShared,
-		sem: make(chan struct{}, wakeWorkers), inflight: map[mailbox.MailboxRef]bool{}, backoff: map[mailbox.MailboxRef]wakeBackoff{}}
+		work: make(chan wakeItem), inflight: map[mailbox.MailboxRef]bool{}, backoff: map[mailbox.MailboxRef]wakeBackoff{}}
 }
 
 // backoffFor is wakeTick doubled per failure, up to limit.
@@ -76,40 +89,90 @@ func backoffFor(failures int, limit time.Duration) time.Duration {
 	return min(wakeTick<<min(failures, 16), limit)
 }
 
-// run drives the wake loop and the safety net until ctx ends, then waits for
-// every pass it started.
+// safetyNetPace is the pause between safety-net passes when the previous full
+// pass listed listed mailboxes: a full pass in safetyNetPass, within
+// [safetyNetPaceMin, safetyNetPaceMax].
+func safetyNetPace(listed int) time.Duration {
+	return min(max(safetyNetPass/time.Duration(max(listed, 1)), safetyNetPaceMin), safetyNetPaceMax)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// run drives the lister, the workers and the safety net until ctx ends, then
+// waits for every pass it started.
 func (w *sharedWake) run(ctx context.Context) {
+	for range wakeWorkers {
+		w.wg.Add(1)
+		go func() {
+			defer w.wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case it := <-w.work:
+					w.visit(ctx, it)
+				}
+			}
+		}()
+	}
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
 		w.safetyNet(ctx)
 	}()
 	defer w.wg.Wait()
-	delay, failures := time.Duration(0), 0
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(delay):
-		}
-		if err := w.tick(ctx); err != nil {
+	w.list(ctx)
+}
+
+// list is the lister: see sharedWake.
+func (w *sharedWake) list(ctx context.Context) {
+	var cursor mailbox.DirtyMailbox // zero: the oldest row
+	restartAt := time.Now().Add(w.restart)
+	failures := 0
+	for ctx.Err() == nil {
+		items, full, err := w.page(ctx, cursor)
+		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			failures++
-			delay = backoffFor(failures, wakeListMax)
+			delay := backoffFor(failures, wakeListMax)
 			w.log.Error("cannot list mailboxes to wake; nothing dispatched or settled, retrying after a backoff",
 				"error", err.Error(), "attempts", strconv.Itoa(failures), "interval", delay.String())
+			sleepCtx(ctx, delay)
 			continue
 		}
-		delay, failures = wakeTick, 0
+		failures = 0
+		complete := w.handOut(ctx, items, restartAt)
+		switch {
+		case !complete: // restart due: the rest of the page is listed again
+			cursor, restartAt = mailbox.DirtyMailbox{}, time.Now().Add(w.restart)
+		case full != nil:
+			cursor = *full
+		default: // the end of the unsettled set: a new walk after a pause,
+			// so a snooze its pass did not consume is not listed in a loop
+			cursor, restartAt = mailbox.DirtyMailbox{}, time.Now().Add(w.restart)
+			sleepCtx(ctx, wakeTick)
+		}
 	}
 }
 
-// tick lists what is due and dispatches it. Every listing must succeed
-// before anything is dispatched.
-func (w *sharedWake) tick(ctx context.Context) error {
-	now := time.Now()
+// page lists one page of unsettled mailboxes after cursor (and, at the start
+// of a walk, every due snooze) and returns what may be handed out now, the
+// organisations taken in turn. full is the page's last row when the page was
+// full (more may follow), else nil. Every listing must succeed.
+func (w *sharedWake) page(ctx context.Context, cursor mailbox.DirtyMailbox) (items []wakeItem, full *mailbox.DirtyMailbox, err error) {
+	got, err := w.unsettled(ctx, cursor, wakePage)
+	if err != nil {
+		return nil, nil, err
+	}
 	seqs := map[mailbox.MailboxRef]int64{}
 	var order []mailbox.MailboxRef
 	add := func(m mailbox.MailboxRef, seq int64) {
@@ -118,113 +181,112 @@ func (w *sharedWake) tick(ctx context.Context) error {
 		}
 		seqs[m] = max(seqs[m], seq)
 	}
-	after := w.cursor
-	for page := 0; ; page++ {
-		if page == wakePages {
-			break // the rest next tick, from after
-		}
-		got, err := w.unsettled(ctx, after, wakePage)
-		if err != nil {
-			return err
-		}
-		for _, d := range got {
-			add(d.MailboxRef, d.Seq)
-		}
-		if len(got) < wakePage {
-			after = mailbox.DirtyMailbox{}
-			break
-		}
-		after = got[len(got)-1]
+	for _, d := range got {
+		add(d.MailboxRef, d.Seq)
+	}
+	if len(got) == wakePage {
+		full = &got[len(got)-1]
 	}
 	// A snooze is due on a scope; a mailbox's user-state scope shares its ID
 	// (a primary mailbox its user's). It is passed, never settled for it (seq 0).
-	var scope state.ScopeRef
-	for {
-		got, err := w.snoozes(ctx, now, scope, wakePage)
-		if err != nil {
-			return err
+	if cursor == (mailbox.DirtyMailbox{}) {
+		var scope state.ScopeRef
+		for {
+			due, err := w.snoozes(ctx, time.Now(), scope, wakePage)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, s := range due {
+				add(mailbox.MailboxRef{Org: s.Org, Mailbox: s.Scope}, 0)
+			}
+			if len(due) < wakePage {
+				break
+			}
+			scope = due[len(due)-1]
 		}
-		for _, s := range got {
-			add(mailbox.MailboxRef{Org: s.Org, Mailbox: s.Scope}, 0)
-		}
-		if len(got) < wakePage {
-			break
-		}
-		scope = got[len(got)-1]
 	}
-	w.cursor = after
+	// The organisations in turn: each one's first, then each one's second...
+	byOrg := map[string][]mailbox.MailboxRef{}
+	var orgs []string
 	for _, m := range order {
-		if !w.dispatch(ctx, m, seqs[m], now) {
-			break // every worker busy: the rest stay unsettled for the next tick
+		if _, ok := byOrg[m.Org]; !ok {
+			orgs = append(orgs, m.Org)
+		}
+		byOrg[m.Org] = append(byOrg[m.Org], m)
+	}
+	for round := 0; len(items) < len(order); round++ {
+		for _, org := range orgs {
+			if round < len(byOrg[org]) {
+				m := byOrg[org][round]
+				items = append(items, wakeItem{m: m, seq: seqs[m]})
+			}
 		}
 	}
-	return nil
+	return items, full, nil
 }
 
-// dispatch starts a pass over m unless it is in flight or backing off; it
-// reports false when no worker is free.
-func (w *sharedWake) dispatch(ctx context.Context, m mailbox.MailboxRef, seq int64, now time.Time) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.inflight[m] || now.Before(w.backoff[m].until) {
-		return true
+// handOut gives each item not in flight or backing off to the next free
+// worker, waiting for one. complete is false when restartAt passed first.
+func (w *sharedWake) handOut(ctx context.Context, items []wakeItem, restartAt time.Time) (complete bool) {
+	for _, it := range items {
+		if !time.Now().Before(restartAt) {
+			return false
+		}
+		w.mu.Lock()
+		busy := w.inflight[it.m] || time.Now().Before(w.backoff[it.m].until)
+		if !busy {
+			w.inflight[it.m] = true
+		}
+		w.mu.Unlock()
+		if busy {
+			continue
+		}
+		select {
+		case w.work <- it:
+		case <-ctx.Done():
+			w.mu.Lock()
+			delete(w.inflight, it.m)
+			w.mu.Unlock()
+			return false
+		}
 	}
-	select {
-	case w.sem <- struct{}{}:
-	default:
-		return false
-	}
-	w.inflight[m] = true
-	w.wg.Add(1)
-	go func() {
-		defer w.wg.Done()
-		defer func() { <-w.sem }()
-		w.visit(ctx, m, seq)
-	}()
 	return true
 }
 
-// visit passes over m and settles it at seq when the pass was clean.
-func (w *sharedWake) visit(ctx context.Context, m mailbox.MailboxRef, seq int64) {
-	clean, err := w.process(ctx, m)
-	if err == nil && clean && seq > 0 {
-		err = w.settle(ctx, mailbox.DirtyMailbox{MailboxRef: m, Seq: seq})
+// visit passes over it.m and settles it at it.seq when the pass was clean.
+func (w *sharedWake) visit(ctx context.Context, it wakeItem) {
+	clean, err := w.process(ctx, it.m)
+	if err == nil && clean && it.seq > 0 {
+		err = w.settle(ctx, mailbox.DirtyMailbox{MailboxRef: it.m, Seq: it.seq})
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.inflight, m)
+	delete(w.inflight, it.m)
 	if err == nil && clean {
-		delete(w.backoff, m)
+		delete(w.backoff, it.m)
 		return
 	}
 	// ponytail: an entry stays for a mailbox that is never passed cleanly
 	// again (purged); it is a few words each, bounded by the cell.
-	b := w.backoff[m]
+	b := w.backoff[it.m]
 	b.failures++
 	wait := backoffFor(b.failures, wakeMailboxMax)
 	b.until = time.Now().Add(wait)
-	w.backoff[m] = b
+	w.backoff[it.m] = b
 	if err != nil && ctx.Err() == nil {
 		w.log.Error("mailbox pass failed; left unsettled and retried after a backoff",
-			"target", m.Mailbox, "error", err.Error(), "attempts", strconv.Itoa(b.failures), "interval", wait.String())
+			"target", it.m.Mailbox, "error", err.Error(), "attempts", strconv.Itoa(b.failures), "interval", wait.String())
 	}
 }
 
-// safetyNet visits every mailbox, one at a time, paced so a pass over the
-// count the previous pass saw takes safetyNetPass. It skips a mailbox in
-// flight and settles nothing: it only catches what the wake loop missed.
+// safetyNet visits every mailbox, one at a time, paced by safetyNetPace for
+// the count the previous pass listed (busy ones included, so a pass that
+// found every mailbox in flight does not stop the next). It skips a mailbox
+// in flight and settles nothing: it only catches what the wake loop missed.
 func (w *sharedWake) safetyNet(ctx context.Context) {
-	sleep := func(d time.Duration) bool {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(d):
-			return true
-		}
-	}
-	total := safetyNetCell
+	listed := safetyNetCell
 	for {
-		pace := safetyNetPass / time.Duration(max(total, 1))
+		pace := safetyNetPace(listed)
 		n := 0
 		var after mailbox.MailboxRef
 		for {
@@ -234,13 +296,14 @@ func (w *sharedWake) safetyNet(ctx context.Context) {
 					return
 				}
 				w.log.Error("safety-net pass cannot list mailboxes; retrying", "error", err.Error(), "interval", wakeListMax.String())
-				if !sleep(wakeListMax) {
+				if !sleepCtx(ctx, wakeListMax) {
 					return
 				}
 				continue
 			}
 			for _, m := range page {
-				if !sleep(pace) {
+				n++
+				if !sleepCtx(ctx, pace) {
 					return
 				}
 				w.mu.Lock()
@@ -258,16 +321,15 @@ func (w *sharedWake) safetyNet(ctx context.Context) {
 				w.mu.Lock()
 				delete(w.inflight, m)
 				w.mu.Unlock()
-				n++
 			}
 			if len(page) < wakePage {
 				break
 			}
 			after = page[len(page)-1]
 		}
-		if n == 0 && !sleep(wakeListMax) {
+		if n == 0 && !sleepCtx(ctx, wakeListMax) {
 			return
 		}
-		total = n
+		listed = n
 	}
 }

@@ -263,17 +263,18 @@ type importVerdicts interface {
 }
 
 // recordFiledVerdicts records verdicts for mail filed out of INBOX or marked read at
-// import, which the unread INBOX fetch never reaches. Best effort: a failure retries next
-// tick.
-func (p *Poller) recordFiledVerdicts(ctx context.Context, uc userCtx) {
+// import, which the unread INBOX fetch never reaches. A failure is logged and returned:
+// the shared layout's pass then ends unclean (passEnd), so the mailbox stays unsettled
+// and is passed again; today's layout retries it next tick.
+func (p *Poller) recordFiledVerdicts(ctx context.Context, uc userCtx) error {
 	mail, ok := uc.mail.(importVerdicts)
 	if !ok {
-		return
+		return nil
 	}
 	filed, err := mail.FiledImportVerdicts(ctx)
 	if err != nil {
 		p.log.Error("cannot list import verdicts", "user_id", uc.id, "error", err.Error())
-		return
+		return err
 	}
 	for _, v := range filed {
 		if seen, err := uc.store.Seen(strconv.FormatInt(v.ID, 10)); err == nil && seen {
@@ -282,7 +283,8 @@ func (p *Poller) recordFiledVerdicts(ctx context.Context, uc userCtx) {
 		}
 		if err := p.recordImportVerdict(ctx, uc, mail, v, false); err != nil {
 			p.log.Error("cannot record import verdict", "user_id", uc.id, "error", err.Error())
-			return
+			return err
 		}
 	}
+	return nil
 }

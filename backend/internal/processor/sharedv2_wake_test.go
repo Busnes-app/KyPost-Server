@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -48,14 +50,23 @@ func (f *wakeFake) wake(t *testing.T) (*sharedWake, *bytes.Buffer) {
 		}
 		return out[:min(len(out), limit)], nil
 	})
-	w.unsettled = func(context.Context, mailbox.DirtyMailbox, int) ([]mailbox.DirtyMailbox, error) {
+	w.unsettled = func(_ context.Context, after mailbox.DirtyMailbox, limit int) ([]mailbox.DirtyMailbox, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.listErr > 0 {
 			f.listErr--
 			return nil, errors.New("connection refused")
 		}
-		return slices.Clone(f.unsettled), nil
+		// sys_unsettled_mailboxes: a keyset page on (dirty_seq, org, mailbox).
+		key := func(d mailbox.DirtyMailbox) string {
+			return fmt.Sprintf("%020d/%s/%s", d.Seq, d.Org, d.Mailbox)
+		}
+		out := slices.Clone(f.unsettled)
+		slices.SortFunc(out, func(a, b mailbox.DirtyMailbox) int { return strings.Compare(key(a), key(b)) })
+		if after != (mailbox.DirtyMailbox{}) {
+			out = slices.DeleteFunc(out, func(d mailbox.DirtyMailbox) bool { return key(d) <= key(after) })
+		}
+		return out[:min(len(out), limit)], nil
 	}
 	w.snoozes = func(context.Context, time.Time, state.ScopeRef, int) ([]state.ScopeRef, error) {
 		f.mu.Lock()
@@ -165,17 +176,163 @@ func TestSharedWakeSnoozeIsPassedNotSettled(t *testing.T) {
 }
 
 // The safety net visits every mailbox, paced at first for a full cell, then
-// for the count it saw, and settles nothing.
+// for the count it listed, within a floor and a ceiling, and settles nothing.
 func TestSharedWakeSafetyNetPaced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &wakeFake{start: time.Now(), all: []mailbox.MailboxRef{ref("a"), ref("b"), ref("c")}}
 		w, _ := f.wake(t)
 		pace := safetyNetPass / safetyNetCell
-		runWake(w, 3*pace+safetyNetPass/3+time.Second)
+		runWake(w, 3*pace+safetyNetPaceMax+time.Second)
 		visits, settled := f.snapshot()
-		want := []string{"a@" + pace.String(), "b@" + (2 * pace).String(), "c@" + (3 * pace).String(), "a@" + (3*pace + safetyNetPass/3).String()}
+		// Three mailboxes would pace at 5 h / 3; the ceiling keeps it at a minute.
+		want := []string{"a@" + pace.String(), "b@" + (2 * pace).String(), "c@" + (3 * pace).String(), "a@" + (3*pace + safetyNetPaceMax).String()}
 		if !slices.Equal(visits, want) || len(settled) != 0 {
 			t.Fatalf("visits %v (want %v), settled %v", visits, want, settled)
+		}
+	})
+	if got := safetyNetPace(1 << 30); got != safetyNetPaceMin {
+		t.Fatalf("a huge cell paces at %v, want the floor %v", got, safetyNetPaceMin)
+	}
+}
+
+// A pass that finds every mailbox in flight still counts them: the next pass
+// is paced for the count listed, not for zero (which paced five hours a
+// mailbox).
+func TestSharedWakeSafetyNetCountsBusyMailboxes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &wakeFake{start: time.Now()}
+		for i := range 400 {
+			f.all = append(f.all, ref(fmt.Sprintf("m%03d", i)))
+		}
+		w, _ := f.wake(t)
+		for _, m := range f.all {
+			w.inflight[m] = true // every mailbox busy for the first pass
+		}
+		first := 400 * (safetyNetPass / safetyNetCell)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			w.safetyNet(ctx)
+			close(done)
+		}()
+		time.Sleep(first + time.Second) // the first pass has listed all 400, visited none
+		synctest.Wait()
+		w.mu.Lock()
+		clear(w.inflight)
+		w.mu.Unlock()
+		next := safetyNetPass / 400
+		time.Sleep(next)
+		synctest.Wait()
+		cancel()
+		<-done
+		visits, _ := f.snapshot()
+		if want := "m000@" + (first + next).String(); len(visits) != 1 || visits[0] != want {
+			t.Fatalf("visits %v, want [%s]", visits, want)
+		}
+	})
+}
+
+// Work goes out as soon as a worker is free, not once per tick: 200 passes of
+// 50 ms on 4 workers finish in about 2.5 s.
+func TestSharedWakeHandsOutAsWorkersFree(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &wakeFake{start: time.Now()}
+		for i := range 200 {
+			f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: ref(fmt.Sprintf("m%03d", i)), Seq: int64(i + 1)})
+		}
+		w, _ := f.wake(t)
+		process := w.process
+		w.process = func(ctx context.Context, m mailbox.MailboxRef) (bool, error) {
+			time.Sleep(50 * time.Millisecond)
+			return process(ctx, m)
+		}
+		runWake(w, 3*time.Second)
+		if _, settled := f.snapshot(); len(settled) != 200 {
+			t.Fatalf("%d of 200 settled in 3 s", len(settled))
+		}
+	})
+}
+
+// A page's organisations take turns: one with a single row at the end of a
+// page behind another's 900 is passed in the first round, not after them.
+func TestSharedWakeSharesBetweenOrganisations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &wakeFake{start: time.Now()}
+		for i := range 900 {
+			f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: "big", Mailbox: fmt.Sprintf("b%03d", i)}, Seq: int64(i + 1)})
+		}
+		f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: "small", Mailbox: "s"}, Seq: 901})
+		w, _ := f.wake(t)
+		process := w.process
+		w.process = func(ctx context.Context, m mailbox.MailboxRef) (bool, error) {
+			time.Sleep(50 * time.Millisecond)
+			return process(ctx, m)
+		}
+		runWake(w, 60*time.Millisecond)
+		// A visit is logged when its 50 ms pass ends: the first round ends at 50 ms.
+		if visits, _ := f.snapshot(); !slices.Contains(visits, "s@50ms") {
+			t.Fatalf("the small organisation waited behind the big one: %v", visits)
+		}
+	})
+}
+
+// A backlog of 5,000 unsettled mailboxes across 20 organisations, with new
+// ones arriving faster than they can be passed, so the walk never reaches the
+// end of the set: every backlog row, one skipped while backing off included,
+// gets its turn within the backlog's own pass time plus one restart of the
+// walk (here 5,000 × 10 ms / 4 workers + 10 s = 22.5 s), not after the stream
+// ends.
+func TestSharedWakeBacklogDoesNotStarveOldRows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &wakeFake{start: time.Now()}
+		for i := range 5000 {
+			f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: fmt.Sprintf("o%02d", i%20), Mailbox: fmt.Sprintf("old%04d", i)}, Seq: int64(i + 1)})
+		}
+		w, _ := f.wake(t)
+		process := w.process
+		failed := map[string]bool{}
+		w.process = func(ctx context.Context, m mailbox.MailboxRef) (bool, error) {
+			time.Sleep(10 * time.Millisecond)
+			// Every 100th old row fails its first pass: it backs off while
+			// the walk moves on, and only a restart of the walk comes back to it.
+			if i, err := strconv.Atoi(strings.TrimPrefix(m.Mailbox, "old")); err == nil && i%100 == 99 {
+				f.mu.Lock()
+				first := !failed[m.Mailbox]
+				failed[m.Mailbox] = true
+				f.mu.Unlock()
+				if first {
+					return false, nil
+				}
+			}
+			return process(ctx, m)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		streamed := make(chan struct{})
+		go func() { // 500 new mailboxes a second, more than the 400 passes a second
+			defer close(streamed)
+			seq := int64(5000)
+			for i := 0; ctx.Err() == nil; i++ {
+				time.Sleep(2 * time.Millisecond)
+				seq++
+				f.mu.Lock()
+				f.unsettled = append(f.unsettled, mailbox.DirtyMailbox{MailboxRef: mailbox.MailboxRef{Org: fmt.Sprintf("o%02d", i%20), Mailbox: fmt.Sprintf("new%06d", i)}, Seq: seq})
+				f.mu.Unlock()
+			}
+		}()
+		bound := 5000*10*time.Millisecond/wakeWorkers + wakeRestart
+		runWake(w, bound)
+		cancel()
+		<-streamed
+		visits, _ := f.snapshot()
+		passed := map[string]bool{}
+		for _, v := range visits {
+			passed[strings.SplitN(v, "@", 2)[0]] = true
+		}
+		for i := range 5000 {
+			if m := fmt.Sprintf("old%04d", i); !passed[m] {
+				t.Fatalf("backlog row %s not passed within %v (%d passes in all)", m, bound, len(visits))
+			}
 		}
 	})
 }

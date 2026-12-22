@@ -53,7 +53,8 @@ func TestMessageClaimsOnSharedScopeUseTheRootStore(t *testing.T) {
 
 // A shared-layout pass that ends with a notification still pending is not
 // clean (errNotificationsHeld), so the mailbox stays unsettled until it is
-// resent; the ledger's error comes first, and none pending ends it cleanly.
+// resent; the ledger's error comes first, then a failed import-verdict pass,
+// and none pending ends it cleanly.
 func TestSharedPassEndHoldsPendingNotifications(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	ctx := context.Background()
@@ -66,24 +67,29 @@ func TestSharedPassEndHoldsPendingNotifications(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	if err := passEnd(store, nil); err != nil {
+	if err := passEnd(store, nil, nil); err != nil {
 		t.Fatalf("nothing pending: %v", err)
 	}
+	filed := errors.New("filed verdicts")
+	if err := passEnd(store, nil, filed); !errors.Is(err, filed) {
+		t.Fatalf("a failed import-verdict pass ended clean: %v", err)
+	}
 	// A worker died after the decision: its notification is leased and pending.
-	if err := store.RecordProcessedDecisionNotifying(nil, state.Decision{MessageID: "m1"}, &state.PendingNotification{MessageID: "m1"}); err != nil {
+	n := &state.PendingNotification{MessageID: "m1"}
+	if err := store.RecordProcessedDecisionNotifying(nil, state.Decision{MessageID: "m1"}, n); err != nil {
 		t.Fatal(err)
 	}
-	if err := passEnd(store, nil); !errors.Is(err, errNotificationsHeld) {
+	if err := passEnd(store, nil, nil); !errors.Is(err, errNotificationsHeld) {
 		t.Fatalf("pending notification: %v", err)
 	}
 	ledger := errors.New("ledger")
-	if err := passEnd(store, ledger); !errors.Is(err, ledger) {
+	if err := passEnd(store, ledger, filed); !errors.Is(err, ledger) {
 		t.Fatalf("ledger error: %v", err)
 	}
-	if err := store.DonePendingNotification("m1"); err != nil {
-		t.Fatal(err)
+	if held, err := store.SettlePendingNotification(n, []string{}, []string{}, 0); err != nil || !held {
+		t.Fatal(held, err)
 	}
-	if err := passEnd(store, nil); err != nil {
+	if err := passEnd(store, nil, nil); err != nil {
 		t.Fatalf("sent: %v", err)
 	}
 }

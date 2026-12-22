@@ -299,7 +299,7 @@ func (s *Store) recordNotifyingShared(l *Lease, d *Decision, n *PendingNotificat
 			}
 		}
 		if n != nil {
-			if err := s.insertPendingNotificationShared(ctx, tx, *n); err != nil {
+			if err := s.insertPendingNotificationShared(ctx, tx, n); err != nil {
 				return err
 			}
 		}

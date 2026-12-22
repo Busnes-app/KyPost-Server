@@ -915,7 +915,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// mail. An unreadable pending set fails the pass, so the mailbox stays
 	// unsettled and is retried; it is never read as "none" (shared layout
 	// only: today's layout keeps none).
-	if err := p.resumePendingNotifications(uc); err != nil {
+	if err := p.resumePendingNotifications(ctx, uc); err != nil {
 		return err
 	}
 
@@ -940,7 +940,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	if mailboxID == "" {
 		p.deliverSettingNotices(ctx, uc)
 	}
-	p.recordFiledVerdicts(ctx, uc)
+	filedErr := p.recordFiledVerdicts(ctx, uc)
 	checkpointHeld := p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
 
 	p.checkPendingSendAsAliases(ctx, u.ID, uc.mail)
@@ -974,7 +974,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	}
 	// Returned last: the work this tick did is persisted; the error only changes
 	// the tick's reported outcome (see tick's usersFailed accounting).
-	return passEnd(uc.store, res.ledgerErr)
+	return passEnd(uc.store, res.ledgerErr, filedErr)
 }
 
 // mailboxTickContext admits the mailbox and loads what one tick needs: its
@@ -1632,7 +1632,7 @@ func (p *Poller) recordMessageFailure(store *state.Store, userID string, uc user
 	if writeErr != nil {
 		p.log.Error("failed to record message failure", "user_id", userID, "message_id", msg.ID, "error", writeErr.Error())
 	}
-	p.sendPending(uc, pending)
+	p.notify(uc, pending, msg, "", nil)
 }
 
 // sendRejectionNotice matches mailmsg.SMTPDeliver's signature. A
@@ -1950,6 +1950,15 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 }
 
 func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string) {
+	p.webPushTo(uc, msg, selectedLabel, messageKeywords, nil)
+}
+
+// webPushTo sends msg's web push to the user's subscriptions named in only
+// (WebPushKey), or to every one when only is nil, and returns the keys still
+// to reach: empty when nothing is left (sent, gone, or nothing to send), nil
+// when the subscriptions could not be listed (every one is still open).
+func (p *Poller) webPushTo(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string, only []string) []string {
+	done := []string{}
 	cfg := p.currentConfig()
 	if !shouldSendNotification(uc.settings, selectedLabel, messageKeywords) {
 		p.log.Info(
@@ -1959,13 +1968,16 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 			"message_id", msg.ID,
 			"mode", strings.ToLower(strings.TrimSpace(uc.settings.Mode)),
 		)
-		return
+		return done
 	}
 
 	subs, err := uc.primaryStore().ListNotificationSubscriptionsStrict()
 	if err != nil {
 		p.log.Error("failed to list notification subscriptions", "user_id", uc.id, "error", err.Error())
-		return
+		return nil
+	}
+	if only != nil {
+		subs = slices.DeleteFunc(subs, func(sub state.NotificationSubscription) bool { return !slices.Contains(only, WebPushKey(sub.Endpoint)) })
 	}
 	if len(subs) == 0 {
 		p.log.Info(
@@ -1974,14 +1986,18 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 			"user_id", uc.id,
 			"message_id", msg.ID,
 		)
-		return
+		return done
+	}
+	keys := make([]string, 0, len(subs))
+	for _, sub := range subs {
+		keys = append(keys, WebPushKey(sub.Endpoint))
 	}
 
 	privateKeyPath := strings.TrimSpace(cfg.Notifications.PrivateKeyPath)
 	publicKey := strings.TrimSpace(cfg.Notifications.PublicKey)
 	if privateKeyPath == "" || publicKey == "" {
 		p.log.Error("notifications enabled but vapid key material missing")
-		return
+		return keys
 	}
 
 	// Web push payloads are encrypted to the browser's own subscription keys
@@ -2004,7 +2020,7 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 	reference := imapadapter.MessageReference(uc.mail, strings.TrimSpace(msg.ID))
 	if reference == "" {
 		p.log.Error("cannot create message notification reference", "user_id", uc.id)
-		return
+		return done
 	}
 	linkParams.Set("message", reference)
 	if tab := strings.TrimSpace(selectedLabel); tab != "" {
@@ -2023,13 +2039,13 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		p.log.Error("failed to marshal notification payload", "error", err.Error())
-		return
+		return done
 	}
 
-	outcome, err := SendWebPush(p.lifetimeCtx(), uc.primaryStore(), publicKey, privateKeyPath, 300, payloadBytes)
+	outcome, err := SendWebPushTo(p.lifetimeCtx(), uc.primaryStore(), subs, publicKey, privateKeyPath, 300, payloadBytes)
 	if err != nil {
 		p.log.Error("failed to load notification private key", "error", err.Error())
-		return
+		return keys
 	}
 
 	p.log.Info(
@@ -2041,20 +2057,34 @@ func (p *Poller) maybeSendPushNotification(uc userCtx, msg imapadapter.Message, 
 		"failed", strconv.Itoa(outcome.Failed),
 		"removed_stale", strconv.Itoa(outcome.Removed),
 	)
+	if outcome.Open == nil {
+		return done
+	}
+	return outcome.Open
 }
 
 func (p *Poller) maybeSendNativePushNotification(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string) {
+	p.nativePushTo(uc, msg, selectedLabel, messageKeywords, nil)
+}
+
+// nativePushTo is webPushTo for the native channel: the devices named in
+// only (device ID), or every one when only is nil.
+func (p *Poller) nativePushTo(uc userCtx, msg imapadapter.Message, selectedLabel string, messageKeywords []string, only []string) []string {
+	done := []string{}
 	if !shouldSendNotification(uc.settings, selectedLabel, messageKeywords) {
-		return
+		return done
 	}
 
 	devices, err := uc.primaryStore().ListNativeDevicesStrict()
 	if err != nil {
 		p.log.Error("failed to list native devices", "user_id", uc.id, "error", err.Error())
-		return
+		return nil
+	}
+	if only != nil {
+		devices = slices.DeleteFunc(devices, func(d state.NativeDevice) bool { return !slices.Contains(only, strings.TrimSpace(d.DeviceID)) })
 	}
 	if len(devices) == 0 {
-		return
+		return done
 	}
 
 	includeContent := nativePushIncludesContent(uc.settings, msg)
@@ -2064,7 +2094,7 @@ func (p *Poller) maybeSendNativePushNotification(uc userCtx, msg imapadapter.Mes
 	wireMessage.ID = imapadapter.MessageReference(uc.mail, strings.TrimSpace(msg.ID))
 	if wireMessage.ID == "" {
 		p.log.Error("cannot create native message notification reference", "user_id", uc.id)
-		return
+		return done
 	}
 	data := buildNativePushData(wireMessage, messageKeywords, title, body, includeContent)
 	if uc.mailbox != "" {
@@ -2076,7 +2106,7 @@ func (p *Poller) maybeSendNativePushNotification(uc userCtx, msg imapadapter.Mes
 	// instead of a generic fallback.
 	notification := NativePushMessage{Title: title, Body: body, Data: data, Org: uc.kycalOrg}
 
-	outcome, err := SendNativePush(p.lifetimeCtx(), p.nativePushDispatcher, p.health, uc.primaryStore(), notification, func(device state.NativeDevice, platform string, sendErr error) {
+	outcome, err := SendNativePushToDevices(p.lifetimeCtx(), p.nativePushDispatcher, p.health, uc.primaryStore(), devices, notification, func(device state.NativeDevice, platform string, sendErr error) {
 		// This fires only after sendWithRetry has spent its attempts — transient
 		// failures (relay unreachable, upstream 5xx, 429) are retried with backoff,
 		// honouring the relay's Retry-After. What reaches here is a relay that stayed
@@ -2104,10 +2134,10 @@ func (p *Poller) maybeSendNativePushNotification(uc userCtx, msg imapadapter.Mes
 	if outcome.Queued {
 		if err != nil {
 			p.log.Error("failed to queue native pull notification", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
-			return
+			return outcome.Open
 		}
 		p.log.Info("new-email native notification queued for pull", "user_id", uc.id, "message_id", msg.ID)
-		return
+		return done
 	}
 
 	p.log.Info(
@@ -2119,6 +2149,10 @@ func (p *Poller) maybeSendNativePushNotification(uc userCtx, msg imapadapter.Mes
 		"failed", strconv.Itoa(outcome.Failed),
 		"removed_stale", strconv.Itoa(outcome.Removed),
 	)
+	if outcome.Open == nil {
+		return done
+	}
+	return outcome.Open
 }
 
 func shouldSendNotification(settings config.UserNotificationSettings, selectedLabel string, messageKeywords []string) bool {
