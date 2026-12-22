@@ -231,6 +231,21 @@ func TestSenderNameOnMailTheServerBuilds(t *testing.T) {
 	if from := f.lastFrom(t); from.Name != "Ada Lövelace" {
 		t.Fatal("scheduled mail took the name from when it went out:", from)
 	}
+	// A mail account signed in with a username that is not a plain address
+	// has no address to name: GET answers "", and the send check names nothing.
+	if err := writeIMAPConfigPayload(f.srv.userIMAPConfigPath(f.userID), f.srv.imapConfigKeyPath, imapConfigPayload{
+		Host: "imap.example.com", Port: 993, Username: "alice", Password: "pw", Mailbox: "INBOX", SMTPHost: f.smtp.host, SMTPPort: f.smtp.port, UpdatedAt: "test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/mail/sender-name", nil)
+	authRequestAs(f.srv, req, f.userID)
+	rec = httptest.NewRecorder()
+	f.srv.routes().ServeHTTP(rec, req)
+	view = senderNameView{}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &view) != nil || view.Address != "" {
+		t.Fatalf("a username that is not an address: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // On a hosted mailbox only the user's own primary address carries the name:
@@ -287,8 +302,12 @@ func TestSenderNameOnlyBesideTheOwnPrimary(t *testing.T) {
 		}
 		return list[0]
 	}
-	if got := sentFrom(""); got.Name != "Ada Lovelace" || got.Address != a.Address {
-		t.Fatal("primary", got)
+	// The masked address exists before the GET (alias first); the address GET
+	// names is still the one the send check names, and only that one.
+	for _, from := range []string{"", view.Address} {
+		if got := sentFrom(from); got.Name != "Ada Lovelace" || got.Address != a.Address {
+			t.Fatal("primary", from, got)
+		}
 	}
 	for _, from := range []string{m.Address, "one+news@example.test"} {
 		if got := sentFrom(from); got.Name != "" || got.Address != from {
@@ -329,12 +348,37 @@ func TestSenderNameOnClientBuiltMail(t *testing.T) {
 		var got struct {
 			Changed bool    `json:"senderNameChanged"`
 			Name    *string `json:"senderName"`
+			Address string  `json:"address"`
 		}
-		if rec.Code != http.StatusConflict || json.Unmarshal(rec.Body.Bytes(), &got) != nil || !got.Changed || got.Name == nil || *got.Name != want {
+		if rec.Code != http.StatusConflict || json.Unmarshal(rec.Body.Bytes(), &got) != nil || !got.Changed || got.Name == nil || *got.Name != want || got.Address != "alice@example.com" {
 			t.Fatalf("stale name: %d %s", rec.Code, rec.Body.String())
 		}
 	}
 	stale("Ada Lovelace")
+	// A name on another authorized From (here an unnamed send-as alias; also
+	// what an old primary looks like once the primary changed) is the same
+	// retryable 409, naming the address that carries the name now.
+	aliases, err := f.srv.userSendAsStore(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, err := aliases.Create(u.ID, "plain@example.com", "")
+	if err == nil {
+		err = aliases.MarkVerified(alias.ID)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	onAlias := strings.Replace(signedDelivery, "From: alice@example.com\r\n", "From: \"Ada Lovelace\" <plain@example.com>\r\n", 1)
+	rec := f.post("/api/mail/send-pgp", clientEncryptedSendRequest{From: "plain@example.com", Deliveries: []clientEncryptedDelivery{{Recipients: []string{"bob@example.com"}, Ciphertext: onAlias}}, MaterialGeneration: &generation})
+	var moved struct {
+		Changed bool   `json:"senderNameChanged"`
+		Name    string `json:"senderName"`
+		Address string `json:"address"`
+	}
+	if rec.Code != http.StatusConflict || json.Unmarshal(rec.Body.Bytes(), &moved) != nil || !moved.Changed || moved.Name != "Ada Lovelace" || moved.Address != "alice@example.com" {
+		t.Fatalf("a name on another From: %d %s", rec.Code, rec.Body.String())
+	}
 	setSenderName(t, f.srv, u.ID, "")
 	stale("")
 	// The copies a client keeps for itself carry no name outside the encryption either.
@@ -364,8 +408,8 @@ func TestCheckDeliveryName(t *testing.T) {
 	if err := checkDeliveryName(named, true, "Ada"); err != nil {
 		t.Fatal("current name refused", err)
 	}
-	if err := checkDeliveryName(named, false, "Ada"); err == nil || errors.Is(err, errSenderNameChanged) {
-		t.Fatal("a name on an address that carries none:", err)
+	if err := checkDeliveryName(named, false, "Ada"); !errors.Is(err, errSenderNameChanged) {
+		t.Fatal("a name on an address that carries none is a retryable race (the primary changed):", err)
 	}
 	if err := checkDeliveryName(named, true, "Eve"); !errors.Is(err, errSenderNameChanged) {
 		t.Fatal("stale name:", err)
@@ -472,24 +516,37 @@ func TestServerEncryptedMailFromAnAliasIsBare(t *testing.T) {
 	}
 }
 
-func TestPersonalFrom(t *testing.T) {
+// GET's address and the send check (personalFrom) come from one function, so
+// they agree: the send check names exactly the From that equals address, for
+// a hosted primary, a shared mailbox, a mail account, and an account whose
+// username is not a plain address (no personal address, nothing named).
+func TestPersonalAddressAgreesWithTheSendCheck(t *testing.T) {
 	own := sso.NativeAssignment{Owner: mailbox.Owner{Mailbox: "u1"}, Address: "one@example.test"}
 	shared := sso.NativeAssignment{Owner: mailbox.Owner{Mailbox: "box-team"}, Address: "team@example.test"}
+	froms := []string{"one@example.test", "One@Example.test", "one+news@example.test", "masked.word.1234@example.test", "team@example.test", "alice@example.com", "alias@example.com", "alice"}
 	for _, tc := range []struct {
-		native bool
-		a      sso.NativeAssignment
-		from   string
-		want   bool
+		name    string
+		native  bool
+		a       sso.NativeAssignment
+		account string
+		want    string
 	}{
-		{true, own, "One@Example.test", true},
-		{true, own, "one+news@example.test", false},
-		{true, own, "masked.word.1234@example.test", false},
-		{true, shared, "team@example.test", false},
-		{false, sso.NativeAssignment{}, "alice@example.com", true},
-		{false, sso.NativeAssignment{}, "alias@example.com", false},
+		{"hosted primary", true, own, "", "one@example.test"},
+		{"shared mailbox", true, shared, "", ""},
+		{"mail account", false, sso.NativeAssignment{}, "alice@example.com", "alice@example.com"},
+		{"mail account, spaced", false, sso.NativeAssignment{}, " alice@example.com ", "alice@example.com"},
+		{"username, not an address", false, sso.NativeAssignment{}, "alice", ""},
+		{"named username", false, sso.NativeAssignment{}, "Alice <alice@example.com>", ""},
+		{"no account", false, sso.NativeAssignment{}, "", ""},
 	} {
-		if got := personalFrom(tc.native, tc.a, "u1", tc.from, "alice@example.com"); got != tc.want {
-			t.Errorf("%v %s: %v", tc.native, tc.from, got)
+		address := personalAddressOf(tc.native, tc.a, "u1", tc.account)
+		if address != tc.want {
+			t.Errorf("%s: address %q, want %q", tc.name, address, tc.want)
+		}
+		for _, from := range froms {
+			if got, want := personalFrom(tc.native, tc.a, "u1", from, tc.account), address != "" && strings.EqualFold(from, address); got != want {
+				t.Errorf("%s: send check names %s: %v, but address is %q", tc.name, from, got, address)
+			}
 		}
 	}
 }

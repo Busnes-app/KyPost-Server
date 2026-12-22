@@ -60,7 +60,7 @@ func (s *Server) personalAddress(ctx context.Context, userID string) string {
 	if err != nil || !exists {
 		return ""
 	}
-	return personalAddressOf(false, a, userID, sanitizeHeaderValue(payload.Username))
+	return personalAddressOf(false, a, userID, payload.Username)
 }
 
 // handleSenderName reads (session or paired device) and sets (session, behind
@@ -208,7 +208,9 @@ func personalFrom(native bool, a sso.NativeAssignment, userID, from, accountAddr
 }
 
 // personalAddressOf is the one address that carries the user's name: their own
-// hosted mailbox's (a), else their mail account's (accountAddr); "" when neither.
+// hosted mailbox's (a), else their mail account's username when it is a plain
+// address (accountAddr, as stored); "" when neither. GET /api/mail/sender-name
+// (address) and the send check (personalFrom) both use it, so they agree.
 func personalAddressOf(native bool, a sso.NativeAssignment, userID, accountAddr string) string {
 	if native {
 		if a.Owner.Mailbox != userID {
@@ -216,7 +218,11 @@ func personalAddressOf(native bool, a sso.NativeAssignment, userID, accountAddr 
 		}
 		return a.Address
 	}
-	return accountAddr
+	plain := strings.TrimSpace(accountAddr)
+	if parsed, err := mail.ParseAddress(plain); err != nil || parsed.Name != "" || parsed.Address != plain {
+		return ""
+	}
+	return plain
 }
 
 // senderName is the name mail from a personal From may carry now, or "" when
@@ -243,14 +249,16 @@ func (s *Server) withSenderName(userID, from string) string {
 }
 
 // errSenderNameChanged: a client-built message carries a name that is no
-// longer the user's (changed in another tab or on another device while it was
-// being written). Nothing was sent; the client refreshes the name and retries.
+// longer the user's, or on a From that is no longer the one that carries it
+// (changed in another tab, on another device or by an admin while it was being
+// written). Nothing was sent; the client refreshes and retries, draft kept.
 var errSenderNameChanged = errors.New("your sender name changed while this message was being written; nothing was sent, review it and send again")
 
 // writeSenderNameChanged answers errSenderNameChanged as a retryable 409 that
-// carries the current name, so the client can rebuild without another request.
-func writeSenderNameChanged(w http.ResponseWriter, current string) {
-	writeJSON(w, http.StatusConflict, map[string]any{"error": errSenderNameChanged.Error(), "senderNameChanged": true, "senderName": current})
+// carries the current name and the address that carries it (GET's address),
+// so the client can rebuild without another request.
+func writeSenderNameChanged(w http.ResponseWriter, current, address string) {
+	writeJSON(w, http.StatusConflict, map[string]any{"error": errSenderNameChanged.Error(), "senderNameChanged": true, "senderName": current, "address": address})
 }
 
 // checkDeliveryName applies the sender-name rule to one client-built message
@@ -264,9 +272,11 @@ func writeSenderNameChanged(w http.ResponseWriter, current string) {
 //     it is checked;
 //   - an encrypted message's outer From is literally the bare address; its
 //     name belongs inside the ciphertext, where the server never sees it;
-//   - only a personal From (personalFrom) may carry a name at all;
-//   - one in the clear (signed only) may carry allowed, the user's name now,
-//     and any other is errSenderNameChanged: a retryable race, not misuse.
+//   - only a personal From (personalFrom) may carry a name at all, and one in
+//     the clear (signed only) only allowed, the user's name now. Any other
+//     name, or a name on another From, is errSenderNameChanged: a client that
+//     follows GET's name and address meets it only by racing a change (the
+//     name, or the primary address), so it is retryable, not misuse.
 func checkDeliveryName(delivery string, personal bool, allowed string) error {
 	hdr, err := deliveryHeaderFields(delivery)
 	if err != nil {
@@ -308,9 +318,7 @@ func checkDeliveryName(delivery string, personal bool, allowed string) error {
 		return nil
 	case from.Name == "":
 		return nil
-	case !personal:
-		return errors.New("mail from this address carries no name")
-	case from.Name != allowed:
+	case !personal, from.Name != allowed:
 		return errSenderNameChanged
 	}
 	return nil
@@ -346,13 +354,13 @@ func checkCopyName(raw string) error {
 
 // refuseDeliveryName answers checkDeliveryName's refusal for delivery i; it
 // reports whether it wrote.
-func refuseDeliveryName(w http.ResponseWriter, i int, delivery string, personal bool, allowed string) bool {
+func (s *Server) refuseDeliveryName(w http.ResponseWriter, r *http.Request, userID string, i int, delivery string, personal bool, allowed string) bool {
 	err := checkDeliveryName(delivery, personal, allowed)
 	switch {
 	case err == nil:
 		return false
 	case errors.Is(err, errSenderNameChanged):
-		writeSenderNameChanged(w, allowed)
+		writeSenderNameChanged(w, allowed, s.personalAddress(r.Context(), userID))
 	default:
 		http.Error(w, fmt.Sprintf("delivery %d: %s", i, err), http.StatusForbidden)
 	}

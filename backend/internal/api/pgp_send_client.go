@@ -263,7 +263,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, fmt.Sprintf("delivery %d: %s", i, err), http.StatusForbidden)
 				return
 			}
-			if refuseDeliveryName(w, i, raw, personal, name) {
+			if s.refuseDeliveryName(w, r, ac.UserID, i, raw, personal, name) {
 				return
 			}
 			deliveries = append(deliveries, mailbox.OutboundDelivery{Recipients: recipients, Raw: []byte(raw)})
@@ -327,7 +327,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("delivery %d: %s", i, err), http.StatusForbidden)
 			return
 		}
-		if refuseDeliveryName(w, i, ciphertext, personal, name) {
+		if s.refuseDeliveryName(w, r, ac.UserID, i, ciphertext, personal, name) {
 			return
 		}
 	}
