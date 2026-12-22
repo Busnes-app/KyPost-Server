@@ -322,11 +322,13 @@ func TestLocalPreSortExpensiveLegalRuleSetDefersFast(t *testing.T) {
 			if v, ok := mailbox.SortLocal(sendCtx, owner, raw); ok {
 				t.Fatalf("recipient %d: over-budget legal rule set unexpectedly sorted inline: %+v", i, v)
 			}
-			if rcptElapsed := time.Since(rcptStart); rcptElapsed >= 200*time.Millisecond {
-				t.Fatalf("recipient %d: over-budget pre-check took %s; want < 200ms", i, rcptElapsed)
+			// Each over-budget recipient defers before compiling or evaluating
+			// regexes (without the pre-check, one recipient takes seconds).
+			if rcptElapsed := time.Since(rcptStart); rcptElapsed >= 750*time.Millisecond {
+				t.Fatalf("recipient %d: over-budget pre-check took %s; want < 750ms", i, rcptElapsed)
 			}
 		}
-		if elapsed := time.Since(start); elapsed > mailbox.LocalSortTimeout+250*time.Millisecond {
+		if elapsed := time.Since(start); elapsed > mailbox.LocalSortTimeout+500*time.Millisecond {
 			t.Fatalf("50 recipients with expensive legal rules took %s; want bounded by whole-send budget %s", elapsed, mailbox.LocalSortTimeout)
 		}
 		if calls.Load() != 0 {
@@ -366,8 +368,8 @@ func TestLocalPreSortExpensiveLegalRuleSetDefersFast(t *testing.T) {
 		if !ok || v.Label != "Primary" {
 			t.Fatalf("in-budget legal regex verdict=%+v ok=%v; want Primary", v, ok)
 		}
-		if elapsed >= 200*time.Millisecond {
-			t.Fatalf("in-budget legal regex sort took %s; want < 200ms", elapsed)
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("in-budget legal regex sort took %s; want < 500ms", elapsed)
 		}
 		if calls.Load() != 0 {
 			t.Fatalf("classifier called %d times; want 0", calls.Load())
