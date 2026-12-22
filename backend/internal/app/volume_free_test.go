@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -54,7 +53,7 @@ func enterTableMode(t *testing.T, st *state.Store, configDir, stateDir, secretDi
 // A server that starts while fence-restored-database runs waits until it has finished: the
 // receiving import and the API send mail without a worker role.
 func TestStartWaitsForARestoreRun(t *testing.T) {
-	dbbackend.RequirePostgres(t)
+	dbbackend.FreshDatabaseForTest(t) // its own: the end of this test ends every lock's session
 	d := newGracefulShutdownTestDeps(t)
 	started := make(chan error, 1)
 	if won, err := d.store.WithLock(t.Context(), "role:"+worker.RoleRestore, func(context.Context) error {
@@ -79,13 +78,13 @@ func TestStartWaitsForARestoreRun(t *testing.T) {
 	}
 	// A run that dies has nobody to let the server go: its database session ends with it.
 	if _, err := d.store.WithLock(t.Context(), "role:"+worker.RoleRestore, func(context.Context) error {
-		db, err := sql.Open("pgx", os.Getenv(dbbackend.EnvURL))
+		tx, err := dbbackend.Begin(t.Context())
 		if err != nil {
 			return err
 		}
-		defer db.Close()
+		defer func() { _ = tx.Rollback() }()
 		var ended int
-		if err := db.QueryRow(`SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM (SELECT DISTINCT pid FROM pg_locks WHERE locktype='advisory' AND granted
+		if err := tx.QueryRow(`SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM (SELECT DISTINCT pid FROM pg_locks WHERE locktype='advisory' AND granted AND pid<>pg_backend_pid()
  AND database=(SELECT oid FROM pg_database WHERE datname=current_database())) l`).Scan(&ended); err != nil || ended == 0 {
 			return fmt.Errorf("ended %d sessions: %v", ended, err)
 		}
