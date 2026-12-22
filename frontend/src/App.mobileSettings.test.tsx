@@ -17,8 +17,8 @@ vi.mock("./lib/pgpSession", () => ({
   accountAddress: () => "",
 }));
 
-const { wipeSeedByScan } = vi.hoisted(() => ({ wipeSeedByScan: vi.fn(async () => {}) }));
-vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeSeedByScan }));
+const { wipeForSignOut } = vi.hoisted(() => ({ wipeForSignOut: vi.fn(async () => {}) }));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut }));
 
 function json(status: number, body: unknown) {
   return {
@@ -243,6 +243,6 @@ describe("the account footer's Sign out", () => {
   it("wipes a sign-in seed held in this browser", async () => {
     const foot = await renderAt("/read");
     await userEvent.click(within(foot).getByRole("button", { name: "Sign out" }));
-    await waitFor(() => expect(wipeSeedByScan).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(wipeForSignOut).toHaveBeenCalledTimes(1));
   });
 });

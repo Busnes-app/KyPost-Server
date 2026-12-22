@@ -19,6 +19,9 @@ export type EncryptionSetup = {
 export type AuthState = {
   authenticated: boolean;
   userId?: string;
+  // Names this sign-in (not a credential): a sign-out sends it so it can only
+  // end this session. Absent on older servers.
+  sessionMark?: string;
   username?: string;
   role?: Role;
   mustChangePassword?: boolean;
