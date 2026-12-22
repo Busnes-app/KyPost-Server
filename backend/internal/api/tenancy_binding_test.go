@@ -574,8 +574,15 @@ func TestTenancyNativeMemberProvisioning(t *testing.T) {
 		u["meta"] = map[string]any{"version": fmt.Sprintf(`W/"%d"`, revision)}
 		return u
 	}
-	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "n-1", 1, event("one", 1)))
-	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "n-2", 1, event("two", 1, "kypost.admin")))
+	for i, sub := range []string{"one", "two"} {
+		var roles []any
+		if sub == "two" {
+			roles = []any{"kypost.admin"}
+		}
+		rec := postDirectory(t, srv, testSyncKey, "user.created", fmt.Sprintf("n-%d", i+1), 1, event(sub, 1, roles...))
+		finishProvisioning(t, srv, rec, sub)
+		directoryStatus(t, rec)
+	}
 	for _, sub := range []string{"one", "two"} {
 		u, err := srv.users.GetBySSOSub(sub)
 		if err != nil || u.NativeMailboxSource == "" || u.SSOEmail != sub+"@signin.test" || u.Role != users.RoleUser || u.OrgID != orgA || userOrgRow(t, db, u.ID) != orgA {
