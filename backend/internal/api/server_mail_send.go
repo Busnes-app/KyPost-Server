@@ -204,7 +204,7 @@ func decodeMailRequest(r *http.Request, limits ...int) (mailRequest, string, err
 // refuseOtherSession answers 409 when the web client names, in X-KyPost-User,
 // an account other than the session's: the tab started this request signed in
 // as someone else (another tab changed the cookie), so it must not act as this
-// one. Every cookie-session write already passes it in refuseOtherTabWrite.
+// one. Every cookie-session request already passes it in withAuth and withMailAuth.
 func refuseOtherSession(w http.ResponseWriter, r *http.Request, ac AuthContext) bool {
 	if want := r.Header.Get("X-KyPost-User"); want != "" && want != ac.UserID {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "this tab is now signed in as a different account; nothing was sent or changed", "sessionChanged": true})

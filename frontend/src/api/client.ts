@@ -74,7 +74,7 @@ const mailboxScoped = /^\/api\/(inbox(\/folders|\/actions|\/conversations)?|snoo
 let selectedMailbox = "";
 let mailboxGone: (id: string) => void = () => {};
 
-/** The account this tab is signed in as; every write names it (see requestResponse). */
+/** The account this tab is signed in as; every request names it (see requestResponse). */
 let sessionUser = "";
 // Set once this tab's cookie belongs to another account; only a reload clears it.
 let sessionMoved = false;
@@ -158,13 +158,14 @@ async function requestResponse(path: string, init?: RequestInit, capturedCsrfTok
     if (csrfToken) {
       headers["X-CSRF-Token"] = csrfToken;
     }
-    // Names the account this tab is signed in as, so the server refuses the
-    // write (409) when another tab has since signed this browser in as someone
-    // else. A caller's own value (a send bound to who pressed Send) wins; the
-    // auth routes are how the account changes, so they are left alone.
-    if (sessionUser && !("X-KyPost-User" in headers) && !path.startsWith("/api/auth/")) {
-      headers["X-KyPost-User"] = sessionUser;
-    }
+  }
+  // Names the account this tab is signed in as, so the server refuses the
+  // request (409) when another tab has since signed this browser in as someone
+  // else: no write lands in that account and no poll shows its mail here. A
+  // caller's own value (a send bound to who pressed Send) wins; the auth
+  // routes are how the account changes, so they are left alone.
+  if (sessionUser && !("X-KyPost-User" in headers) && !path.startsWith("/api/auth/")) {
+    headers["X-KyPost-User"] = sessionUser;
   }
   const response = await fetch(path, {
     credentials: "include",

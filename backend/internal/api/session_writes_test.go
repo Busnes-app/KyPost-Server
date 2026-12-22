@@ -9,12 +9,12 @@ import (
 	"testing"
 )
 
-// A web tab names the account it is signed in as on every write. After another
+// A web tab names the account it is signed in as on every request. After another
 // tab in the same browser signs in as someone else, the cookie is the new
-// account's: a write from the old tab must be refused before it lands there,
-// on withMailAuth routes (draft) and withAuth routes (settings) alike. Reads
-// and writes naming the session's own account go through.
-func TestWritesFromAnotherAccountsTabAreRefused(t *testing.T) {
+// account's: a request from the old tab must be refused before it lands there
+// or reads from there, on withMailAuth routes (draft) and withAuth routes
+// (settings) alike. Requests naming the session's own account, or none, go through.
+func TestRequestsFromAnotherAccountsTabAreRefused(t *testing.T) {
 	f := newScheduledFixture(t, "250 queued")
 	request := func(method, path, user string, body any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(body)
@@ -44,8 +44,12 @@ func TestWritesFromAnotherAccountsTabAreRefused(t *testing.T) {
 		t.Fatalf("%d drafts saved from another account's tab", n)
 	}
 
-	if rec := request(http.MethodGet, "/api/mail/signatures", "someone-else", nil); rec.Code == http.StatusConflict {
-		t.Fatalf("a read was refused: %s", rec.Body.String())
+	// A read too: a poll from the old tab must not show it the new account's mail.
+	if rec := request(http.MethodGet, "/api/mail/signatures", "someone-else", nil); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"sessionChanged":true`) {
+		t.Fatalf("a read from another account's tab: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := request(http.MethodGet, "/api/mail/signatures", f.userID, nil); rec.Code != http.StatusOK {
+		t.Fatalf("own read: %d %s", rec.Code, rec.Body.String())
 	}
 	for _, user := range []string{f.userID, ""} {
 		if rec := request(http.MethodPost, "/api/mail/draft", user, draft); rec.Code != http.StatusOK {

@@ -158,9 +158,13 @@ describe("the account a write names", () => {
     }
   });
 
-  it("leaves reads, the auth routes, signed-out tabs and a caller's own value alone", async () => {
+  it("names it on reads too, so a poll cannot show another account's mail", async () => {
     bindSessionUser("u1");
-    expect(await userFor(() => getJSON("/api/inbox?limit=1"))).toBeNull();
+    expect(await userFor(() => getJSON("/api/inbox?limit=1"))).toBe("u1");
+  });
+
+  it("leaves the auth routes, signed-out tabs and a caller's own value alone", async () => {
+    bindSessionUser("u1");
     expect(await userFor(() => postJSON("/api/auth/logout", {}))).toBeNull();
     expect(await userFor(() => postJSON("/api/mail/send", {}, { "X-KyPost-User": "pressed-send-as" }))).toBe("pressed-send-as");
     bindSessionUser("");
