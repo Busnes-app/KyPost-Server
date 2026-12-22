@@ -135,6 +135,10 @@ func TestNativeAuthUnreadableHoldKeepsSession(t *testing.T) {
 	}
 	cookie := sessionCookieFrom(rec)
 	markAuthRestoreNative(t, s, u.ID, "both")
+	held, err := s.users.Get(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stateDir := s.stateDir
 	notDir := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
@@ -146,7 +150,14 @@ func TestNativeAuthUnreadableHoldKeepsSession(t *testing.T) {
 	if _, ok, err := s.currentUser(req); ok || err == nil {
 		t.Fatalf("unreadable hold marker: ok %v err %v, want 503", ok, err)
 	}
+	// MCP agent tokens: "try again later" (503 from its caller), not a dead token.
+	if ok, err := s.agentAccountActive(held); ok || err == nil {
+		t.Fatalf("MCP under an unreadable hold marker: ok %v err %v, want an error", ok, err)
+	}
 	s.stateDir = stateDir
+	if ok, err := s.agentAccountActive(held); !ok || err != nil {
+		t.Fatalf("MCP after the marker reads again: ok %v err %v", ok, err)
+	}
 	if _, ok, err := s.currentUser(req); !ok || err != nil {
 		t.Fatalf("session lost to an unreadable hold marker: ok %v err %v", ok, err)
 	}
@@ -301,5 +312,34 @@ func TestNativeAuthRestoreProvisionedDerivedPushAndQR(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.stateDir, sso.NativeRestoreHoldFile)); err != nil {
 		t.Fatal("hold changed", err)
+	}
+}
+
+// Sign-in with a hold marker that cannot be read answers 503 (try again), not the
+// hold's 403; once it reads again, sign-in works.
+func TestNativeAuthUnreadableHoldAtSignIn(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "breaks the state directory path; PostgreSQL reads the marker in the auth batch")
+	t.Setenv("STATE_DIR", t.TempDir())
+	s, idp := setupSSOTestServer(t)
+	ssoSignIn(t, s, idp, "unreadable-sso", "sid-1")
+	u, err := s.users.GetBySSOSub("unreadable-sso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	markAuthRestoreNative(t, s, u.ID, "both")
+	stateDir := s.stateDir
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.stateDir = filepath.Join(notDir, "state")
+	idp.SetClaims(map[string]any{"sub": "unreadable-sso", "preferred_username": "u_unreadable-sso", "sid": "sid-2", "roles": []string{}})
+	if rec := runSSOFlow(t, s, idp, nil, false); rec.Code != http.StatusServiceUnavailable || sessionCookieFrom(rec) != nil || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("sign-in under an unreadable hold marker: %d %s, want 503", rec.Code, rec.Body.String())
+	}
+	s.stateDir = stateDir
+	idp.SetClaims(map[string]any{"sub": "unreadable-sso", "preferred_username": "u_unreadable-sso", "sid": "sid-3", "roles": []string{}})
+	if rec := runSSOFlow(t, s, idp, nil, false); rec.Code != http.StatusFound {
+		t.Fatalf("sign-in after the marker reads again: %d", rec.Code)
 	}
 }

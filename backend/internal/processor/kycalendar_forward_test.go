@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -211,18 +212,18 @@ func TestForwardInvitationRetriesBounded(t *testing.T) {
 		if pause := time.Until(q[0].next); pause < time.Minute<<want-5*time.Second || pause > time.Minute<<want {
 			t.Fatalf("attempt %d: pause %v, want %v", want+1, pause, time.Minute<<want)
 		}
-		p.retryForwards(t.Context(), "u1") // not due yet: nothing posted
+		p.retryForwards(t.Context(), uc) // not due yet: nothing posted
 		if len(fake.ids) != want+1 {
 			t.Fatalf("posted before its pause ended: %d", len(fake.ids))
 		}
 		due(0)
-		p.retryForwards(t.Context(), "u1")
+		p.retryForwards(t.Context(), uc)
 	}
 	fake.mu.Lock()
 	fake.status = http.StatusOK
 	fake.mu.Unlock()
 	due(0)
-	p.retryForwards(t.Context(), "u1")
+	p.retryForwards(t.Context(), uc)
 	if len(fake.ids) != 5 || len(pending()) != 0 {
 		t.Fatalf("after KyCalendar recovered: %d posts, %d pending", len(fake.ids), len(pending()))
 	}
@@ -238,14 +239,92 @@ func TestForwardInvitationRetriesBounded(t *testing.T) {
 	fake.mu.Unlock()
 	p.forwardInvitation(t.Context(), uc, imapadapter.Message{ID: "7", HasAttachments: true})
 	due(forwardRetryFor - time.Minute)
-	p.retryForwards(t.Context(), "u1")
+	p.retryForwards(t.Context(), uc)
 	if len(pending()) != 1 {
 		t.Fatal("dropped before forwardRetryFor")
 	}
 	due(time.Minute)
-	p.retryForwards(t.Context(), "u1")
+	p.retryForwards(t.Context(), uc)
 	if len(pending()) != 0 {
 		t.Fatalf("still pending after forwardRetryFor: %d", len(pending()))
+	}
+}
+
+// The queue is bounded per user and in all, and checked before each post: one
+// user filling their share leaves room for another's invitation, an expired
+// forward is dropped unposted (with every user's on any pass), and a forward for
+// an account linked anew since is dropped, never posted under the old identity.
+func TestForwardQueueBounds(t *testing.T) {
+	stubAlignment(t, map[string]string{"From: alice@example.com": "alice@example.com"})
+	p, fake := newForwardPoller(t)
+	fake.status = http.StatusServiceUnavailable
+	user := func(id string, n int) userCtx {
+		mail := map[int][]byte{}
+		for i := range n {
+			mail[i+1] = inviteMail("alice@example.com", strings.Replace(forwardICS, "UID:", "UID:"+id+strconv.Itoa(i), 1))
+		}
+		return userCtx{id: id, kycalSub: "sub-" + id, kycalIssuer: "iss", mail: inviteMailClient{&noopMailClient{}, mail}}
+	}
+	count := func(id string) int {
+		p.itip.mu.Lock()
+		defer p.itip.mu.Unlock()
+		return p.itip.countLocked(id)
+	}
+	due := func(back time.Duration) {
+		p.itip.mu.Lock()
+		defer p.itip.mu.Unlock()
+		for i := range p.itip.pending {
+			p.itip.pending[i].next = time.Now().Add(-time.Second)
+			p.itip.pending[i].first = p.itip.pending[i].first.Add(-back)
+		}
+	}
+	posts := func() int {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return len(fake.ids)
+	}
+
+	a, b := user("ua", maxForwardPerUser+4), user("ub", 1)
+	for i := range maxForwardPerUser + 4 {
+		p.forwardInvitation(t.Context(), a, imapadapter.Message{ID: strconv.Itoa(i + 1), HasAttachments: true})
+	}
+	p.forwardInvitation(t.Context(), b, imapadapter.Message{ID: "1", HasAttachments: true})
+	if count("ua") != maxForwardPerUser || count("ub") != 1 {
+		t.Fatalf("queued: ua %d (cap %d), ub %d", count("ua"), maxForwardPerUser, count("ub"))
+	}
+	fake.mu.Lock()
+	fake.status = http.StatusOK
+	fake.mu.Unlock()
+	due(0)
+	before := posts()
+	p.retryForwards(t.Context(), b)
+	if posts() != before+1 || count("ub") != 0 {
+		t.Fatalf("the other user's invitation: %d posts, %d pending", posts()-before, count("ub"))
+	}
+
+	// Expired: dropped on another user's pass, before anything is posted.
+	due(forwardRetryFor)
+	before = posts()
+	p.retryForwards(t.Context(), b)
+	p.retryForwards(t.Context(), a)
+	if count("ua") != 0 || posts() != before {
+		t.Fatalf("expired forwards: %d pending, %d posted", count("ua"), posts()-before)
+	}
+
+	// Linked anew: the queued forward names the old account and is dropped.
+	fake.mu.Lock()
+	fake.status = http.StatusServiceUnavailable
+	fake.mu.Unlock()
+	p.forwardInvitation(t.Context(), b, imapadapter.Message{ID: "1", HasAttachments: true})
+	fake.mu.Lock()
+	fake.status = http.StatusOK
+	fake.mu.Unlock()
+	due(0)
+	b.kycalSub = "sub-ub-relinked"
+	before = posts()
+	p.retryForwards(t.Context(), b)
+	if posts() != before || count("ub") != 0 {
+		t.Fatalf("relinked: %d posted, %d pending", posts()-before, count("ub"))
 	}
 }
 

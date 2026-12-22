@@ -1,11 +1,13 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
 // handlePGPQRToken mints a short-TTL token (session auth) that a scanning
@@ -60,9 +62,14 @@ func (s *Server) handlePGPQRKey(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := claims.Sub
 	u, err := s.users.Get(userID)
-	if err == nil && s.requireAccountRestoreReleased(u) != nil {
-		http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
-		return
+	if err == nil {
+		if rerr := s.requireAccountRestoreReleased(u); errors.Is(rerr, sso.ErrNativeRestoreHold) {
+			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
+			return
+		} else if rerr != nil { // an unreadable marker: the token stays unused
+			writeTryLater(w)
+			return
+		}
 	}
 	// Single use. A two-minute window is not a substitute for it: the token
 	// travels in a URL and in a QR code on a screen, so anyone who photographs

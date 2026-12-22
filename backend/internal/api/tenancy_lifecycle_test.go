@@ -225,6 +225,20 @@ func TestOrgStatusAtSignIn(t *testing.T) {
 			t.Errorf("%s: status %d, session %v; want session %v", c.name, rec.Code, got, c.served)
 		}
 	}
+	// A confirmed refusal about the account is not hidden by a stale cache: a
+	// revoked link is refused (403), not "try again".
+	alice, err := srv.users.GetBySSOSub("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.users.RevokeSSOLink(alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	setOrg(t, db, orgA, "active", true, `{}`)
+	agePoll(t, db, orgA, time.Hour)
+	if rec := signInRecorder(t, srv, idp, claims); rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
+		t.Errorf("revoked link under a stale cache: status %d, want 403", rec.Code)
+	}
 
 	dsrv, didp := nativeSignOnServer(t)
 	dsrv.pairingSecret = testSyncKey

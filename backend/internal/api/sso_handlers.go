@@ -928,10 +928,11 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			orgErr = s.orgServe(context.Background(), org)
 		}
 	}
-	if errors.Is(orgErr, tenancy.ErrStale) {
-		w.Header().Set("Retry-After", "60")
-		http.Error(w, brand.Name()+" is temporarily unavailable. Try again in a few minutes.", http.StatusServiceUnavailable)
-		return users.User{}, orgErr
+	// A stale cache is answered only after the account's confirmed refusals and a
+	// hold in place, so it never hides them.
+	stale := errors.Is(orgErr, tenancy.ErrStale)
+	if stale {
+		orgErr = nil
 	}
 	if errors.Is(orgErr, tenancy.ErrNotServed) {
 		s.orgRefused("sign_in_org_status", user.ID)
@@ -947,9 +948,10 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		err = users.ErrNativeAccountConflict
 	}
 	if err == nil {
-		if err := s.requireAccountRestoreReleased(user); err != nil {
+		restoreErr := s.requireAccountRestoreReleased(user)
+		if errors.Is(restoreErr, sso.ErrNativeRestoreHold) {
 			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
-			return users.User{}, err
+			return users.User{}, restoreErr
 		}
 		// The account still knows this subject — that is how directory sync
 		// addresses it — but a revocation said it is no longer a credential.
@@ -962,6 +964,14 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			}
 			http.Error(w, "Access denied: this SSO link was revoked. "+remediation, http.StatusForbidden)
 			return users.User{}, errors.New("sso link revoked")
+		}
+		// Temporary: an out-of-date org cache or an unreadable hold marker.
+		if stale || restoreErr != nil {
+			writeTryLater(w)
+			if stale {
+				return users.User{}, tenancy.ErrStale
+			}
+			return users.User{}, restoreErr
 		}
 		return user, nil
 	}

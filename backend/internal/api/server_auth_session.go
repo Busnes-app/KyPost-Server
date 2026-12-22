@@ -775,7 +775,16 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	u, err := s.users.Get(ch.UserID)
-	if err != nil || !u.Active || s.requireAccountRestoreReleased(u) != nil || !u.TOTPEnabled || u.TOTPSecretEnc == "" {
+	restoreErr := error(nil)
+	if err == nil && u.Active {
+		restoreErr = s.requireAccountRestoreReleased(u)
+	}
+	if err == nil && u.Active && restoreErr != nil && !errors.Is(restoreErr, sso.ErrNativeRestoreHold) {
+		s.mfaLockout.cancelAttempt(strike) // an unreadable hold marker: try again later
+		writeTryLater(w)
+		return
+	}
+	if err != nil || !u.Active || restoreErr != nil || !u.TOTPEnabled || u.TOTPSecretEnc == "" {
 		// The account changed underneath the challenge; no code was offered,
 		// so the strike tryAttempt reserved goes back.
 		s.mfaLockout.cancelAttempt(strike)
@@ -860,7 +869,16 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.users.Get(ch.UserID)
-	if err != nil || !u.Active || s.requireAccountRestoreReleased(u) != nil || !u.TOTPEnabled {
+	restoreErr := error(nil)
+	if err == nil && u.Active {
+		restoreErr = s.requireAccountRestoreReleased(u)
+	}
+	if err == nil && u.Active && restoreErr != nil && !errors.Is(restoreErr, sso.ErrNativeRestoreHold) {
+		s.mfaLockout.cancelAttempt(strike) // an unreadable hold marker: try again later
+		writeTryLater(w)
+		return
+	}
+	if err != nil || !u.Active || restoreErr != nil || !u.TOTPEnabled {
 		s.mfaLockout.cancelAttempt(strike)
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
@@ -378,7 +379,15 @@ func (s *Server) handlePushFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.users.Get(userID)
-	if err != nil || !u.Active || s.requireAccountRestoreReleased(u) != nil {
+	if err == nil && u.Active {
+		if rerr := s.requireAccountRestoreReleased(u); rerr != nil && !errors.Is(rerr, sso.ErrNativeRestoreHold) {
+			writeTryLater(w) // an unreadable hold marker: try again later
+			return
+		} else if rerr != nil {
+			err = rerr
+		}
+	}
+	if err != nil || !u.Active {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}

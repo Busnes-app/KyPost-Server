@@ -159,8 +159,11 @@ message ID, so a message seen again is the same event. KyCalendar answers
 of the account is out of date) or network failure is retried at the user's
 poll ticks after pauses from 1 minute doubling to 30 minutes, for 6 hours
 from the first attempt, then dropped with an error log; the message stays in
-the mailbox with its RSVP card. Retries live in memory (at most 256 across
-users), so a restart drops them. KyCalendar's errors never fail the
+the mailbox with its RSVP card. Retries live in memory: at most 16 per user and
+256 (8 MiB) across users, expired ones of every user dropped on each pass, and a
+retry for an account linked anew since is dropped, never posted under the old
+identity; each drop is logged with its reason. A restart drops them. This holds
+for self-hosted installs too. KyCalendar's errors never fail the
 message, and the logs carry IDs only.
 
 ### Provenance

@@ -1806,8 +1806,13 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     sender-block request answer `503` with `Retry-After`, never "sending is paused", an
     approval refusal or the payment text (`Gate.CheckExternal` returns `ErrStale` before
     the payment check); a due scheduled send is retried with no reason shown, and an
-    out-of-office reply is skipped as `unavailable`. An org whose last known state is not
-    served answers as before.
+    out-of-office reply is skipped as `unavailable`. Sign-in answers the account's confirmed
+    refusals (a revoked link, a restore hold in place) before a stale cache, so a stale
+    cache never hides them; an unreadable hold marker is "try again" (`503`) at sign-in,
+    TOTP and push MFA, MCP and the PGP key link, and the session check. Password sign-in
+    keeps its uniform `401` there, so it stays no oracle for native accounts. Pickup links
+    check no org status: a link holder reads a message already sent. An org whose last
+    known state is not served answers as before.
     Device auth
     answers busy. CardDAV, after the password is verified, and
     MCP answer `503`. A `401` would make a client drop a working password or re-pair.

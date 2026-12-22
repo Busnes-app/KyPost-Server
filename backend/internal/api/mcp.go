@@ -1313,8 +1313,14 @@ func (t mcpTools) createDraft(ctx context.Context, _ *mcp.CallToolRequest, in dr
 }
 
 func (s *Server) agentAccountActive(u users.User) (bool, error) {
-	if !u.Active || s.requireAccountRestoreReleased(u) != nil {
+	if !u.Active {
 		return false, nil
+	}
+	// A hold in place refuses; an unreadable marker is "try again later" (503).
+	if err := s.requireAccountRestoreReleased(u); errors.Is(err, sso.ErrNativeRestoreHold) {
+		return false, nil
+	} else if err != nil {
+		return false, err
 	}
 	return s.orgServed(context.Background(), u)
 }

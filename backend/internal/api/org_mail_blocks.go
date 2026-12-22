@@ -45,7 +45,7 @@ func (s *Server) routesOrgMailBlocks(mux *http.ServeMux) {
 func orgBlockReply(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, tenancy.ErrStale):
-		writeUnavailable(w)
+		writeTryLater(w) // also the public approval route: no session to speak of
 	case errors.Is(err, ingress.ErrOrgBlockApproval), errors.Is(err, tenancy.ErrNotServed), errors.Is(err, tenancy.ErrOrgCell):
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Organization approval is missing, expired or no longer valid."})
 	case errors.Is(err, ingress.ErrMailBlockNotFound):
