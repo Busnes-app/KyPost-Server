@@ -209,6 +209,12 @@ type PullNotification struct {
 	// the pull queue must not widen that to every paired device. Not part of
 	// the wire shape: the client sees only what was addressed to it.
 	DeviceIDs []string `json:"-"`
+	// Since, when set, marks a repeat of a new-mail notification first recorded
+	// then: on the shared layout it adds nothing for a device that already has
+	// an entry for the message (Data's messageId and mailbox) from then on, nor
+	// one the cap would already have trimmed. Not stored; ignored on today's
+	// layout, which never repeats.
+	Since time.Time `json:"-"`
 }
 
 type stateFile struct {
@@ -1043,6 +1049,16 @@ func (s *Store) SetNativeDeliveryMode(mode string) error {
 
 // ---- pull notifications ----------------------------------------------------
 
+// pullDeviceIDs is ids as stored in device_ids: a JSON list, or empty for every
+// device.
+func pullDeviceIDs(ids []string) (string, error) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(ids)
+	return string(raw), err
+}
+
 // EnqueuePullNotification appends to the App Pull queue, assigning the next
 // sequence number and trimming to maxPullNotifications, all in one
 // transaction so two processes cannot mint the same seq.
@@ -1054,16 +1070,12 @@ func (s *Store) EnqueuePullNotification(n PullNotification) error {
 	if err != nil {
 		return err
 	}
-	deviceIDs := ""
-	if len(n.DeviceIDs) > 0 {
-		raw, err := json.Marshal(n.DeviceIDs)
-		if err != nil {
-			return err
-		}
-		deviceIDs = string(raw)
-	}
 	if s.shared != nil {
-		return s.enqueuePullShared(n, string(data), deviceIDs)
+		return s.enqueuePullShared(n, string(data))
+	}
+	deviceIDs, err := pullDeviceIDs(n.DeviceIDs)
+	if err != nil {
+		return err
 	}
 	return s.tx(func(tx *sql.Tx) error {
 		raw, err := metaString(tx, metaPullSeq)

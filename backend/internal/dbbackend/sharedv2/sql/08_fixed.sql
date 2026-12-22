@@ -642,3 +642,23 @@ AS $fn$
     ORDER BY 1, 2
     LIMIT LEAST(GREATEST(p_limit, 0), 1000)
 $fn$;
+
+-- #20 (Part B, spec §3.2): the unsettled mailboxes (dirty_seq > settled_seq)
+-- with the dirty_seq to settle at, oldest first, as a keyset page on
+-- (dirty_seq, org, mailbox) over the partial index mailbox_dirty_unsettled.
+-- It returns only the pair and the sequence, at most 1,000 rows a call
+-- whatever p_limit asks; the pass and the settle run under each mailbox's own
+-- capability. It spans orgs as the other sweep discovery functions do: the
+-- runtime role's poller serves every org of its cell.
+CREATE OR REPLACE FUNCTION kypost_mail.sys_unsettled_mailboxes(p_after_seq BIGINT, p_after_org TEXT, p_after_mailbox TEXT, p_limit INTEGER)
+RETURNS TABLE (org_id TEXT, mailbox_id TEXT, dirty_seq BIGINT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    SELECT d.org_id, d.mailbox_id, d.dirty_seq
+    FROM kypost_mail.mailbox_dirty AS d
+    WHERE d.dirty_seq > d.settled_seq
+      AND (d.dirty_seq, d.org_id, d.mailbox_id) > (p_after_seq, p_after_org, p_after_mailbox)
+    ORDER BY d.dirty_seq, d.org_id, d.mailbox_id
+    LIMIT LEAST(GREATEST(p_limit, 0), 1000)
+$fn$;

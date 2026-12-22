@@ -101,20 +101,29 @@ func Setup(t testing.TB) *Env {
 const rolesLock int64 = 0x4b79_5332_526f_6c65 // "KyS2Role"
 
 // Provision is sharedv2.Provision under a lock taken in the database
-// KYPOST_TEST_DATABASE_URL names. The roles it asserts are cluster-wide, while
-// its own advisory lock holds only within one database, so test packages
-// provisioning their databases at once would update the same role rows
-// together and fail with "tuple concurrently updated".
+// KYPOST_TEST_DATABASE_URL names (LockRoles), so test packages provisioning
+// their databases at once take turns instead of racing for the role rows.
 func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []sharedv2.PurgeKey) error {
-	lock, err := pgx.Connect(ctx, os.Getenv(dbbackend.EnvTestURL))
+	release, err := LockRoles(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = lock.Close(context.Background()) }() // releases the lock
-	if _, err := lock.Exec(ctx, `SELECT pg_catalog.pg_advisory_lock($1)`, rolesLock); err != nil {
-		return err
-	}
+	defer release()
 	return sharedv2.Provision(ctx, conn, scope, purge)
+}
+
+// LockRoles keeps every other test package from provisioning until release.
+func LockRoles(ctx context.Context) (release func(), err error) {
+	lock, err := pgx.Connect(ctx, os.Getenv(dbbackend.EnvTestURL))
+	if err != nil {
+		return nil, err
+	}
+	release = func() { _ = lock.Close(context.Background()) }
+	if _, err := lock.Exec(ctx, `SELECT pg_catalog.pg_advisory_lock($1)`, rolesLock); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // RoleURL is the database URL for role, trust authentication as in CI.

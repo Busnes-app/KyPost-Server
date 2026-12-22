@@ -321,7 +321,9 @@ func (m Message) Build() []byte {
 		bodyEncoded = base64.StdEncoding.EncodeToString([]byte(m.Body))
 	}
 	var msg bytes.Buffer
-	msg.WriteString("From: " + SanitizeHeaderValue(m.From) + "\r\n")
+	// A long display name is many encoded words; one per line keeps the From
+	// line under SMTP's 998 octets (the longest name and address need it).
+	msg.WriteString("From: " + FoldEncodedWords(SanitizeHeaderValue(m.From)) + "\r\n")
 	msg.WriteString("To: " + strings.Join(sanitizeHeaderValues(m.To), ", ") + "\r\n")
 	if len(m.CC) > 0 {
 		msg.WriteString("Cc: " + strings.Join(sanitizeHeaderValues(m.CC), ", ") + "\r\n")
