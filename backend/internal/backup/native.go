@@ -198,6 +198,36 @@ func validateNativePayload(ctx context.Context, files []recoveryclient.File, sta
 // recordQualification is replaced only by tests that fail the last stage alone.
 var recordQualification = (*sso.LifecycleStore).RecordNativeRestoreQualification
 
+// beginRestoreHold removes any earlier qualification and holds native mail under a new
+// epoch, so from here nothing can be released until every later stage has succeeded.
+func beginRestoreHold(stateDir string) error {
+	path := filepath.Join(stateDir, sso.NativeRestoreHoldFile)
+	// A hold persists even when ownership validation fails. Fresh external
+	// reconciliation, not old backup evidence, must authorize its future release.
+	// Persist an unusable epoch first: crypto/rand may terminate the process.
+	// No outstanding reconciliation survives a failed generation attempt.
+	hold := map[string]any{"version": 1, "epoch": "", "reason": "restore_requires_identity_domain_receiver_reconciliation"}
+	// The qualification marker exists only once this run's stages all succeed.
+	if err := vol.RemoveFile(filepath.Join(stateDir, sso.NativeRestoreQualificationFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot remove an earlier native restore qualification; keep workers stopped and preserve the restored data: %w", err)
+	}
+	holdBody, _ := json.MarshalIndent(hold, "", "  ")
+	holdErr := vol.OpenDocument(path).Replace(holdBody)
+	if holdErr != nil {
+		return fmt.Errorf("cannot persist native restore hold; keep workers stopped: %w", holdErr)
+	}
+	epoch, epochErr := fsutil.NewUUIDv4()
+	if epochErr != nil {
+		return fmt.Errorf("cannot create native restore epoch; preserve the held restored data and keep workers stopped: %w", epochErr)
+	}
+	hold["epoch"] = epoch
+	holdBody, _ = json.MarshalIndent(hold, "", "  ")
+	if err := vol.OpenDocument(path).Replace(holdBody); err != nil {
+		return fmt.Errorf("cannot persist native restore epoch; preserve the held restored data and keep workers stopped: %w", err)
+	}
+	return nil
+}
+
 // QuarantineNativeRestore is post-decryption product validation. It never
 // opens a capsule or handles shares. Leave all restored data intact on failure.
 func QuarantineNativeRestore(dir string) (bool, error) {
@@ -211,28 +241,8 @@ func QuarantineNativeRestore(dir string) (bool, error) {
 	defer release()
 	path := filepath.Join(dir, "state", sso.NativeRestoreHoldFile)
 	prior, priorErr := vol.Exists(path)
-	// A hold persists even when ownership validation fails. Fresh external
-	// reconciliation, not old backup evidence, must authorize its future release.
-	// Persist an unusable epoch first: crypto/rand may terminate the process.
-	// No outstanding reconciliation survives a failed generation attempt.
-	hold := map[string]any{"version": 1, "epoch": "", "reason": "restore_requires_identity_domain_receiver_reconciliation"}
-	// The qualification marker exists only once this run's stages all succeed.
-	if err := vol.RemoveFile(filepath.Join(dir, "state", sso.NativeRestoreQualificationFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return true, fmt.Errorf("cannot remove an earlier native restore qualification; keep workers stopped and preserve staging: %w", err)
-	}
-	holdBody, _ := json.MarshalIndent(hold, "", "  ")
-	holdErr := vol.OpenDocument(path).Replace(holdBody)
-	if holdErr != nil {
-		return true, fmt.Errorf("cannot persist native restore hold; keep workers stopped: %w", holdErr)
-	}
-	epoch, epochErr := fsutil.NewUUIDv4()
-	if epochErr != nil {
-		return true, fmt.Errorf("cannot create native restore epoch; preserve held staging and keep workers stopped: %w", epochErr)
-	}
-	hold["epoch"] = epoch
-	holdBody, _ = json.MarshalIndent(hold, "", "  ")
-	if err := vol.OpenDocument(path).Replace(holdBody); err != nil {
-		return true, fmt.Errorf("cannot persist native restore epoch; preserve held staging and keep workers stopped: %w", err)
+	if err := beginRestoreHold(filepath.Join(dir, "state")); err != nil {
+		return true, err
 	}
 	native, checkErr := nativeSnapshot(dir)
 	if checkErr != nil {
@@ -296,8 +306,7 @@ func quarantineRestoredOutbox(path string) (err error) {
 	if tables != 2 {
 		return mailbox.ErrOutbound
 	}
-	_, err = db.Exec("UPDATE outbox_deliveries SET state='quarantined',next_attempt=0 WHERE state IN ('queued','retryable')")
-	return err
+	return mailbox.QuarantineRestoredOutbox(db)
 }
 
 // fenceRestoredNativeAccounts runs after historical qualification. The whole
@@ -371,14 +380,7 @@ func revokeRestoredDeviceCredentials(path, source string) (err error) {
 	if storedSource != source {
 		return state.ErrMailSource
 	}
-	subscriber, err := fsutil.NewUUIDv4()
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec("DELETE FROM native_devices; DELETE FROM notifications"); err != nil {
-		return err
-	}
-	if _, err := tx.Exec("INSERT INTO meta(key,value) VALUES('subscriber_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", subscriber); err != nil {
+	if err := state.RevokeRestoredDevices(tx); err != nil {
 		return err
 	}
 	return tx.Commit()

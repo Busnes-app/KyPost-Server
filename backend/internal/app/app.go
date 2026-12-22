@@ -71,6 +71,9 @@ func Run(args []string) error {
 	if len(args) > 0 && args[0] == "shared-v2" {
 		return runSharedV2(args[1:], os.Stdout)
 	}
+	if len(args) > 0 && args[0] == fenceRestoredCommand {
+		return runFenceRestored(args[1:], os.Stdout)
+	}
 	// Validates its flags before connecting, then runs dbbackend.Check itself.
 	if len(args) > 0 && args[0] == "body-size-histogram" {
 		return runBodySizeHistogram(args[1:], os.Stdout)

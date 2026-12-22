@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -86,6 +87,71 @@ func FreshDatabaseForTest(t testing.TB) string {
 		}
 	})
 	return fresh
+}
+
+// EnvTestPgBackRest names a program that BackupForTest runs with "backup" and then "restore":
+// a real pgBackRest backup and restore of the whole test server.
+const EnvTestPgBackRest = "KYPOST_TEST_PGBACKREST"
+
+// BackupForTest backs up the FreshDatabaseForTest database and returns its restore. Without
+// EnvTestPgBackRest a template copy stands in: the same rows, sequences and schemas. Open
+// handles stay usable, as a pool is after its server restarted.
+func BackupForTest(t testing.TB) (restore func()) {
+	t.Helper()
+	u, err := url.Parse(current().url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := strings.TrimPrefix(u.Path, "/")
+	if !strings.HasPrefix(name, "kt_db_") {
+		t.Fatal("BackupForTest needs FreshDatabaseForTest")
+	}
+	run := func(step string, statements ...string) {
+		t.Helper()
+		if program := os.Getenv(EnvTestPgBackRest); program != "" {
+			if out, err := exec.Command(program, step).CombinedOutput(); err != nil {
+				t.Fatalf("%s: %v\n%s", step, err, out)
+			}
+		} else {
+			admin := *u
+			admin.Path = "/postgres"
+			db, err := sql.Open("pgx", admin.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, q := range statements {
+				if _, err := db.Exec(q); err != nil {
+					t.Fatal(q, err)
+				}
+			}
+		}
+		ResetPoolsForTest()
+	}
+	saved := name + "_saved"
+	run("backup", `ALTER DATABASE `+name+` ALLOW_CONNECTIONS false`,
+		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='`+name+`'`,
+		`CREATE DATABASE `+saved+` TEMPLATE `+name, `ALTER DATABASE `+name+` ALLOW_CONNECTIONS true`)
+	t.Cleanup(func() {
+		if db, err := sql.Open("pgx", current().url); err == nil {
+			_, _ = db.Exec(`DROP DATABASE IF EXISTS ` + saved)
+			_ = db.Close()
+		}
+	})
+	return func() {
+		t.Helper()
+		run("restore", `DROP DATABASE `+name+` WITH (FORCE)`, `CREATE DATABASE `+name+` TEMPLATE `+saved)
+	}
+}
+
+// ResetPoolsForTest closes this process's connections as they come free. With EnvMinConns 0
+// none is opened again before the next statement.
+func ResetPoolsForTest() {
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range pools {
+		p.Reset()
+	}
 }
 
 // SetURLForTest points the process at rawURL ("" for SQLite) until the test ends.

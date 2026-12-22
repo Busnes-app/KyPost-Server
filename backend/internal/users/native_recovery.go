@@ -168,3 +168,24 @@ func (s *Store) DeactivateForRestoreRelease(ctx context.Context, prepare func(cu
 		return nil
 	}, commit)
 }
+
+// ClearRestoredCredentials removes every account's password, authenticator and recovery
+// codes after a database restore, which may have brought back ones their owners had
+// changed. Encrypted private keys and the salt their owners unlock them with stay.
+func (s *Store) ClearRestoredCredentials(ctx context.Context) error {
+	if err := s.lockContext(ctx); err != nil {
+		return err
+	}
+	defer s.mu.Unlock()
+	return s.withWriteLock(ctx, func() error {
+		f, err := s.readFileUnlocked()
+		if err != nil {
+			return err
+		}
+		for i := range f.Users {
+			u := &f.Users[i]
+			u.PasswordHash, u.TOTPEnabled, u.TOTPSecretEnc, u.TOTPConfirmedAt, u.RecoveryCodesHash, u.PushMFAEnabled = "", false, "", "", nil, false
+		}
+		return s.writeFileUnlocked(f)
+	})
+}

@@ -52,6 +52,55 @@ it is safe and is how keys rotate: keys absent from the files are deactivated.
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
 refused.
 
+### After restoring a hosted database
+
+A hosted cell's PostgreSQL is restored by PostgreSQL's own backup (for example
+pgBackRest), which knows nothing about mail: every queued mail is queued again,
+and every device, session and permission removed since the backup is valid again.
+Run `kypost-server fence-restored-database` after **every** such restore, before
+any KyPost process starts. Nothing refuses a start without it yet.
+
+1. Keep every KyPost process stopped (servers, workers, MX hosts), and any
+   pooler or monitor disconnected from the database.
+2. With the cell's own environment, keys and image version, run
+   `kypost-server fence-restored-database`. It changes nothing, prints a report
+   and exits non-zero. Keep the report: it holds lists the next step removes.
+3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
+   names it. The reason and the report go to the audit log before the first
+   change. If it stops, repeat the same command; mail stays held.
+4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
+   Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
+   challenge, evidence, repair, release. It is refused until KyIdentity has
+   answered since the restore. Remove the variable again afterwards.
+5. Add back what the report lists, and re-check what it says it does not cover.
+
+It refuses, changing nothing, when another session is connected, when `--confirm`
+names another cell, and when the database holds a table or document this version
+does not know or a key that does not open (`refusals`): use the version that ran
+before the restore, or a newer one.
+
+What it does: queued mail is stopped for good and a mail that was being sent stays
+uncertain, so nothing is sent twice; scheduled mail returns to Drafts;
+forwarding is off; message references, sessions, paired devices, push targets,
+agent tokens, app passwords, local passwords and stored outside passwords end;
+sign-in tokens from before the restore are refused; outside sending waits 24
+hours; the organisation list is read again from KyIdentity, and storage reports
+continue above every number used before.
+
+The report (IDs, counts and public keys; no address, subject or secret):
+
+- `sharedMailboxes` (mailbox, members and who may report junk, as IDs, per
+  organisation) and `gateways` (ID and key fingerprint): removed, because a member
+  or key may have been removed since the backup. Add them again.
+- `missingBodies`: messages per mailbox whose content the bucket no longer holds.
+- `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the
+  receipt signing keys and their restored state.
+- `notCovered`: read it every time. Above all, a single message deleted for good
+  after the backup can appear again.
+
+`scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
+restore to mail received and sent, on a throwaway database.
+
 ### Body size histogram
 
 `kypost-server body-size-histogram -corpus synthetic|real -mail-rate N

@@ -85,30 +85,38 @@ func fenceSnapshotForwarding(ctx context.Context, path string) (err error) {
 	if tables != 5 {
 		return errors.New("incomplete forwarding schema in ingress snapshot")
 	}
-	for _, stmt := range []string{
-		`DELETE FROM forward_jobs`,
-		`DELETE FROM forward_arrivals`,
-		`UPDATE forward_destinations SET token_hash='',verify_by=0,verified_until=0,authority=''
-		 WHERE token_hash<>'' OR verify_by<>0 OR verified_until<>0 OR authority<>''`,
-		`UPDATE forward_settings SET enabled=0,revision=revision+1,changed=unixepoch() WHERE enabled<>0`,
-		`UPDATE forward_attempts SET outcome='uncertain' WHERE outcome='begun'`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
-	}
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('forward_redirect_grants','forward_redirect_arrivals')`).Scan(&tables); err != nil {
 		return err
 	}
 	if tables == 1 {
 		return errors.New("incomplete redirect schema in ingress snapshot")
 	}
-	if tables == 2 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM forward_redirect_grants; DELETE FROM forward_redirect_arrivals`); err != nil {
+	if err := fenceForwarding(ctx, tx, tables == 2); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// fenceForwarding removes every queued forward and every confirmed target. redirects says
+// whether the database has the redirect tables; a capsule can be older.
+func fenceForwarding(ctx context.Context, tx *sql.Tx, redirects bool) error {
+	stmts := []string{
+		`DELETE FROM forward_jobs`,
+		`DELETE FROM forward_arrivals`,
+		`UPDATE forward_destinations SET token_hash='',verify_by=0,verified_until=0,authority=''
+		 WHERE token_hash<>'' OR verify_by<>0 OR verified_until<>0 OR authority<>''`,
+		`UPDATE forward_settings SET enabled=0,revision=revision+1,changed=unixepoch() WHERE enabled<>0`,
+		`UPDATE forward_attempts SET outcome='uncertain' WHERE outcome='begun'`,
+	}
+	if redirects {
+		stmts = append(stmts, `DELETE FROM forward_redirect_grants`, `DELETE FROM forward_redirect_arrivals`)
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func fenceRestoredForwarding(dir string) error {

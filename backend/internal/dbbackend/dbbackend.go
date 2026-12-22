@@ -742,3 +742,31 @@ func SQLiteOnly(path string) error {
 	}
 	return nil
 }
+
+// OnlySession refuses while any session but this process's own, which carry name as their
+// application_name, is connected to the database. A role that may not see other sessions'
+// details still sees that they exist.
+func OnlySession(ctx context.Context, name string) error {
+	cat, err := root(ctx)
+	if err != nil {
+		return err
+	}
+	var own string
+	if err := cat.QueryRowContext(ctx, `SELECT current_setting('application_name')`).Scan(&own); err != nil {
+		return scrub(err, current().url)
+	}
+	if own != name {
+		return errors.New("the database URL sets its own application_name; remove it so that this command can tell its sessions from others")
+	}
+	var others int
+	var roles string
+	// Background workers have no role; a pooler or a monitor counts as somebody else.
+	if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT usename::text, ', '), '') FROM pg_stat_activity
+ WHERE datname = current_database() AND usesysid IS NOT NULL AND application_name IS DISTINCT FROM ?`, name).Scan(&others, &roles); err != nil {
+		return scrub(err, current().url)
+	}
+	if others != 0 {
+		return fmt.Errorf("%d other sessions are connected to this database (roles: %s); stop every KyPost process and close them first", others, roles)
+	}
+	return nil
+}

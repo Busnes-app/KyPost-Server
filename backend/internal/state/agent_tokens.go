@@ -4,11 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
-	"os"
-	"path/filepath"
-
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // Agent token scopes. The scope lives in the row, never in the token, so a
@@ -181,31 +176,4 @@ func (s *Store) ExpireIdleAgentTokens(ctx context.Context, cutoff int64, id stri
 		gone = append(gone, t)
 	}
 	return gone, rows.Err()
-}
-
-// FenceRestoredAgentTokens runs on stopped restore staging and revokes every
-// agent token: the backup may hold tokens the user had already revoked, and an
-// agent reconnects with a fresh token after a restore.
-func FenceRestoredAgentTokens(stateDir string) (err error) {
-	if err := dbbackend.SQLiteOnly(filepath.Join(stateDir, "state.db")); err != nil {
-		return err
-	}
-	absolute, err := filepath.Abs(filepath.Join(stateDir, "state.db"))
-	if err != nil {
-		return err
-	}
-	if _, err := os.Lstat(absolute); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: absolute}).String()+"?mode=rw&_pragma=busy_timeout(5000)")
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	var tables int
-	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='agent_tokens'").Scan(&tables); err != nil || tables == 0 {
-		return err
-	}
-	_, err = db.Exec(`DELETE FROM agent_tokens`)
-	return err
 }
