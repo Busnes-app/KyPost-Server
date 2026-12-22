@@ -224,6 +224,7 @@ func (e *env) seed(t *testing.T) {
 			`INSERT INTO kypost_user_state.processed (org_id, scope_id, message_id, seen_at) VALUES (@org, @usr, 'm1', 1)`,
 			`INSERT INTO kypost_user_state.decisions (org_id, scope_id, at_unix, id) VALUES (@org, @usr, 1, 1)`,
 			`INSERT INTO kypost_user_state.snoozes (org_id, scope_id, message_id, wake_at) VALUES (@org, @usr, 'm1', 1)`,
+			`INSERT INTO kypost_user_state.pending_notifications (org_id, scope_id, message_id, lease_until) VALUES (@org, @usr, 'm1', 1)`,
 			`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, seq) VALUES (@org, @usr, 'dev-' || @usr, 1)`,
 			`INSERT INTO kypost_ingress.deliveries (gateway, id, sender, created, digest, raw, state) VALUES ('gw', @mbx, 's', 1, 'd', 'raw', 'new')`,
 			`INSERT INTO kypost_ingress.mail_blocks (org, account, id, kind, value) VALUES (@org, @usr, 'b', 'address', 'x@example.org')`,

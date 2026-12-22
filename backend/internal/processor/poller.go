@@ -911,6 +911,14 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// Before fetchUnread, so a woken IMAP message is processed as new this tick.
 	p.wakeSnoozed(ctx, uc)
 
+	// A notification a dead worker left pending goes out again before new
+	// mail. An unreadable pending set fails the pass, so the mailbox stays
+	// unsettled and is retried; it is never read as "none" (shared layout
+	// only: today's layout keeps none).
+	if err := p.resumePendingNotifications(uc); err != nil {
+		return err
+	}
+
 	// Before the fetch: mail landing after it changes the stamp.
 	var quiet quietMailbox
 	if a.Owner.Mailbox != "" {
@@ -966,7 +974,7 @@ func (p *Poller) tickMailbox(u users.User, mailboxID string, imapConfigModTime t
 	}
 	// Returned last: the work this tick did is persisted; the error only changes
 	// the tick's reported outcome (see tick's usersFailed accounting).
-	return res.ledgerErr
+	return passEnd(uc.store, res.ledgerErr)
 }
 
 // mailboxTickContext admits the mailbox and loads what one tick needs: its
@@ -1592,8 +1600,9 @@ func (p *Poller) recordMessageFailure(store *state.Store, userID string, uc user
 	// A deferred message records the decision only: it is deliberately left
 	// unmarked so the next tick retries it.
 	var writeErr error
+	pending := pendingFor(uc, msg, "", nil)
 	if retire {
-		writeErr = store.RecordProcessedDecisionUnder(uc.claim, decision)
+		writeErr = store.RecordProcessedDecisionNotifying(uc.claim, decision, pending)
 	} else {
 		p.log.Info("transient failure; leaving message unmarked so it is retried next poll tick", "user_id", userID, "message_id", msg.ID)
 		// Record and notify ONCE per message, not once per attempt. A deferred
@@ -1612,7 +1621,7 @@ func (p *Poller) recordMessageFailure(store *state.Store, userID string, uc user
 		if reported || readErr != nil {
 			return
 		}
-		writeErr = store.AddDecisionUnder(uc.claim, decision)
+		writeErr = store.AddDecisionNotifying(uc.claim, decision, pending)
 	}
 	if errors.Is(writeErr, state.ErrLeaseLost) {
 		return // another host took the message over; it reports the outcome
@@ -1623,8 +1632,7 @@ func (p *Poller) recordMessageFailure(store *state.Store, userID string, uc user
 	if writeErr != nil {
 		p.log.Error("failed to record message failure", "user_id", userID, "message_id", msg.ID, "error", writeErr.Error())
 	}
-	p.maybeSendPushNotification(uc, msg, "", nil)
-	p.maybeSendNativePushNotification(uc, msg, "", nil)
+	p.sendPending(uc, pending)
 }
 
 // sendRejectionNotice matches mailmsg.SMTPDeliver's signature. A
@@ -1827,18 +1835,16 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		selected = classifier.SelectLabelFromText(allowlist, label)
 		if selected == "" {
 			p.log.Info("classification skipped", "user_id", uc.id, "message_id", msg.ID, "reason", "no known label returned", "allowlist_count", strconv.Itoa(len(allowlist)))
-			if err := uc.record(state.Decision{
+			if err := p.recordNotifying(uc, state.Decision{
 				MessageID: msg.ID,
 				Sender:    msg.Sender,
 				SentTo:    msg.SentTo,
 				Subject:   msg.Subject,
 				Status:    "skipped",
 				Detail:    "no known label returned",
-			}); err != nil {
+			}, msg, "", nil); err != nil {
 				return &retryableErr{err: err}
 			}
-			p.maybeSendPushNotification(uc, msg, "", nil)
-			p.maybeSendNativePushNotification(uc, msg, "", nil)
 			return nil
 		}
 	}
@@ -1858,7 +1864,7 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		return &retryableErr{err: err}
 	}
 	p.log.Info("label applied", "user_id", uc.id, "message_id", msg.ID)
-	if err := uc.record(state.Decision{
+	if err := p.recordNotifying(uc, state.Decision{
 		MessageID: msg.ID,
 		Sender:    msg.Sender,
 		SentTo:    msg.SentTo,
@@ -1866,12 +1872,10 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 		Label:     selected,
 		Status:    "applied",
 		Detail:    detail,
-	}); err != nil {
+	}, msg, selected, keywords); err != nil {
 		return &retryableErr{err: err}
 	}
 	p.rememberPrediction(uc, msg, guess, selected)
-	p.maybeSendPushNotification(uc, msg, selected, keywords)
-	p.maybeSendNativePushNotification(uc, msg, selected, keywords)
 	return nil
 }
 
@@ -1939,11 +1943,9 @@ func (p *Poller) applyFilterRules(ctx context.Context, uc userCtx, msg imapadapt
 		}
 		return false, nil
 	}
-	if err := uc.record(decision); err != nil {
+	if err := p.recordNotifying(uc, decision, msg, "", nil); err != nil {
 		return false, &retryableErr{err: err}
 	}
-	p.maybeSendPushNotification(uc, msg, "", nil)
-	p.maybeSendNativePushNotification(uc, msg, "", nil)
 	return true, nil
 }
 
@@ -2421,7 +2423,7 @@ func (p *Poller) tagWithLabel(ctx context.Context, uc userCtx, msg imapadapter.M
 		p.log.Error("label apply failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapadapter.ErrorKind(err))
 		return &retryableErr{err: err}
 	}
-	if err := uc.record(state.Decision{
+	if err := p.recordNotifying(uc, state.Decision{
 		MessageID: msg.ID,
 		Sender:    msg.Sender,
 		SentTo:    msg.SentTo,
@@ -2429,11 +2431,9 @@ func (p *Poller) tagWithLabel(ctx context.Context, uc userCtx, msg imapadapter.M
 		Label:     defaultLabel,
 		Status:    "applied",
 		Detail:    reason + "; tagged " + defaultLabel,
-	}); err != nil {
+	}, msg, defaultLabel, keywords); err != nil {
 		return &retryableErr{err: err}
 	}
-	p.maybeSendPushNotification(uc, msg, defaultLabel, keywords)
-	p.maybeSendNativePushNotification(uc, msg, defaultLabel, keywords)
 	return nil
 }
 

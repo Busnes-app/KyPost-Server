@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -579,5 +580,74 @@ func sendFenceIsDeviceOnly(t *testing.T, a *state.Store) {
 	}
 	if ok, err := a.RemoveNativeDevice("other"); err != nil || !ok {
 		t.Fatalf("RemoveNativeDevice(other) = %v, %v", ok, err)
+	}
+}
+
+// Part B (spec §3.2 item 3): a decision and its pending notification commit
+// together; a worker that dies before deleting it leaves it for a later pass
+// once its lease runs out, with the native channel skipped once it was tried;
+// a lost lease writes neither; a nil notification writes none.
+func TestSharedPendingNotifications(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	a := openScope(t, e, "orgA", "userA")
+	pending := func() int64 {
+		return e.Int(t, `SELECT count(*) FROM kypost_user_state.pending_notifications WHERE scope_id = 'userA'`)
+	}
+	n := &state.PendingNotification{MessageID: "m1", Sender: "s@x.test", Subject: "Hi", Label: "Primary", Keywords: []string{"k"}}
+	must(t, a.RecordProcessedDecisionNotifying(nil, state.Decision{MessageID: "m1", Status: "applied"}, n))
+	if seen, err := a.Seen("m1"); err != nil || !seen || pending() != 1 {
+		t.Fatalf("decision and notification not written together: seen %v, %v, %d pending", seen, err, pending())
+	}
+	if lease := e.Int(t, `SELECT lease_until - floor(date_part('epoch', now()))::bigint FROM kypost_user_state.pending_notifications WHERE message_id = 'm1'`); lease < 290 || lease > 300 {
+		t.Fatalf("lease %d s, want about %d", lease, int(state.NotificationLease/time.Second))
+	}
+	// Still leased to its sender: nothing to claim, but the pass is not clean.
+	if got, err := a.ClaimPendingNotifications(10); err != nil || len(got) != 0 {
+		t.Fatalf("claimed a leased notification: %+v, %v", got, err)
+	}
+	if held, err := a.PendingNotificationsHeld(); err != nil || !held {
+		t.Fatalf("leased notification not held: %v, %v", held, err)
+	}
+	// The sender died: once the lease runs out the next pass claims it, as
+	// the same notification.
+	expire := func() {
+		t.Helper()
+		if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.pending_notifications SET lease_until = 0`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expire()
+	got, err := a.ClaimPendingNotifications(10)
+	if err != nil || len(got) != 1 || got[0].MessageID != "m1" || got[0].Subject != "Hi" || got[0].Label != "Primary" ||
+		!slices.Equal(got[0].Keywords, []string{"k"}) || got[0].Attempts != 2 || got[0].NativeSent {
+		t.Fatalf("claim after the lease: %+v, %v", got, err)
+	}
+	if again, err := a.ClaimPendingNotifications(10); err != nil || len(again) != 0 {
+		t.Fatalf("a claim renews the lease: %+v, %v", again, err)
+	}
+	must(t, a.MarkPendingNativeSent("m1"))
+	expire()
+	if got, err := a.ClaimPendingNotifications(10); err != nil || len(got) != 1 || !got[0].NativeSent || got[0].Attempts != 3 {
+		t.Fatalf("claim after the native send: %+v, %v", got, err)
+	}
+	must(t, a.DonePendingNotification("m1"))
+	if held, err := a.PendingNotificationsHeld(); err != nil || held || pending() != 0 {
+		t.Fatalf("done notification still pending: %v, %v", held, err)
+	}
+
+	// A lost lease writes neither the decision nor the notification.
+	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_state.replay_ids (id, attempt, expires_at) VALUES ('claim', 'mine', 9e15)`); err != nil {
+		t.Fatal(err)
+	}
+	err = a.RecordProcessedDecisionNotifying(&state.Lease{Key: "claim", Holder: "other", Window: time.Minute}, state.Decision{MessageID: "m2"},
+		&state.PendingNotification{MessageID: "m2"})
+	if !errors.Is(err, state.ErrLeaseLost) || pending() != 0 {
+		t.Fatalf("lost lease: %v, %d pending", err, pending())
+	}
+	// No notification to send: no row.
+	must(t, a.AddDecisionNotifying(nil, state.Decision{MessageID: "m3", Status: "failed"}, nil))
+	if pending() != 0 {
+		t.Fatal("a nil notification left a row")
 	}
 }

@@ -95,6 +95,28 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.notifications (
     PRIMARY KEY (org_id, scope_id, endpoint),
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
+-- Part B (spec §3.2 item 3): a new-mail notification recorded in the same
+-- transaction as its message's decision, and deleted once it has been sent.
+-- lease_until (database clock, epoch seconds) is when another worker may
+-- send it again; native_sent records that the native channel was tried, so a
+-- resend repeats only the web channel (a same-tag replacement). It holds only
+-- what the notification shows (the decision row already keeps sender and
+-- subject).
+CREATE TABLE IF NOT EXISTS kypost_user_state.pending_notifications (
+    org_id      TEXT    NOT NULL,
+    scope_id    TEXT    NOT NULL,
+    message_id  TEXT    NOT NULL,
+    sender      TEXT    NOT NULL DEFAULT '',
+    subject     TEXT    NOT NULL DEFAULT '',
+    pgp         BOOLEAN NOT NULL DEFAULT FALSE,
+    label       TEXT    NOT NULL DEFAULT '',
+    keywords    TEXT    NOT NULL DEFAULT '[]',
+    lease_until BIGINT  NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 1,
+    native_sent BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (org_id, scope_id, message_id),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
 CREATE TABLE IF NOT EXISTS kypost_user_state.native_devices (
     org_id                       TEXT   NOT NULL,
     scope_id                     TEXT   NOT NULL,

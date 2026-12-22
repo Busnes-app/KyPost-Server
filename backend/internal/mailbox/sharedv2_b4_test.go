@@ -110,7 +110,7 @@ func TestB4SharedBurstAndIdle(t *testing.T) {
 		for _, err := range []error{
 			second(mailbox.OrgUsageShared(ctx, orgs)),
 			second(mailbox.PendingOutboxShared(ctx, now, mailbox.MailboxRef{}, 1000)),
-			second(mailbox.DirtyMailboxesShared(ctx, 0, 1000)),
+			second(mailbox.UnsettledMailboxesShared(ctx, mailbox.DirtyMailbox{}, 1000)),
 			second(mailbox.DueBodyTombstonesShared(ctx, now, mailbox.MailboxRef{}, 1000)),
 			second(state.DueSnoozesShared(ctx, now, state.ScopeRef{}, 1000)),
 		} {

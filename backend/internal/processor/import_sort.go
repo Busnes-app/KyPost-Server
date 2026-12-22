@@ -244,12 +244,13 @@ func (p *Poller) importSortContext(userID string, readOnly bool) (userCtx, bool,
 // folder, flags and labels were applied in its storing transaction) and drops the row.
 func (p *Poller) recordImportVerdict(ctx context.Context, uc userCtx, mail importVerdicts, v mailbox.ImportVerdict, notify bool) error {
 	msg := imapadapter.Message{ID: strconv.FormatInt(v.ID, 10), Sender: v.Sender, Subject: pgpmail.OuterPlaceholderSubject, PGPEncrypted: true, Keywords: v.Labels}
-	if err := uc.record(state.Decision{MessageID: msg.ID, Sender: v.Sender, Subject: pgpmail.OuterPlaceholderSubject, Label: v.Label, Status: "applied", Detail: v.Detail}); err != nil {
-		return &retryableErr{err: err}
+	d := state.Decision{MessageID: msg.ID, Sender: v.Sender, Subject: pgpmail.OuterPlaceholderSubject, Label: v.Label, Status: "applied", Detail: v.Detail}
+	record := uc.record
+	if notify { // the decision and its pending notification commit together, then it is sent
+		record = func(d state.Decision) error { return p.recordNotifying(uc, d, msg, v.Label, v.Labels) }
 	}
-	if notify {
-		p.maybeSendPushNotification(uc, msg, v.Label, v.Labels)
-		p.maybeSendNativePushNotification(uc, msg, v.Label, v.Labels)
+	if err := record(d); err != nil {
+		return &retryableErr{err: err}
 	}
 	return mail.ClearImportVerdict(ctx, v.ID)
 }

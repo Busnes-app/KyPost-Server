@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
@@ -47,5 +48,42 @@ func TestMessageClaimsOnSharedScopeUseTheRootStore(t *testing.T) {
 	// The released holder's record is refused: its lease is gone.
 	if err := store.RecordProcessedDecisionUnder(lease, state.Decision{MessageID: "m2"}); err == nil {
 		t.Fatal("a released claim still recorded")
+	}
+}
+
+// A shared-layout pass that ends with a notification still pending is not
+// clean (errNotificationsHeld), so the mailbox stays unsettled until it is
+// resent; the ledger's error comes first, and none pending ends it cleanly.
+func TestSharedPassEndHoldsPendingNotifications(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
+ VALUES ('orgA', 'u1', 'user', 'active', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.OpenShared(ctx, "orgA", "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := passEnd(store, nil); err != nil {
+		t.Fatalf("nothing pending: %v", err)
+	}
+	// A worker died after the decision: its notification is leased and pending.
+	if err := store.RecordProcessedDecisionNotifying(nil, state.Decision{MessageID: "m1"}, &state.PendingNotification{MessageID: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := passEnd(store, nil); !errors.Is(err, errNotificationsHeld) {
+		t.Fatalf("pending notification: %v", err)
+	}
+	ledger := errors.New("ledger")
+	if err := passEnd(store, ledger); !errors.Is(err, ledger) {
+		t.Fatalf("ledger error: %v", err)
+	}
+	if err := store.DonePendingNotification("m1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := passEnd(store, nil); err != nil {
+		t.Fatalf("sent: %v", err)
 	}
 }

@@ -283,12 +283,23 @@ func renewLeaseShared(ctx context.Context, tx pgx.Tx, l *Lease) error {
 // deferrals in one transaction: RecordProcessedDecisionUnder,
 // AddDecisionUnder and RecordReplacementDecision.
 func (s *Store) recordShared(l *Lease, d *Decision, ids ...string) error {
+	return s.recordNotifyingShared(l, d, nil, ids...)
+}
+
+// recordNotifyingShared is recordShared that also leaves n pending in the
+// same transaction (shared_notifications.go).
+func (s *Store) recordNotifyingShared(l *Lease, d *Decision, n *PendingNotification, ids ...string) error {
 	return s.stx(context.Background(), false, false, func(ctx context.Context, tx pgx.Tx) error {
 		if err := renewLeaseShared(ctx, tx, l); err != nil {
 			return err
 		}
 		if d != nil {
 			if err := s.insertDecisionShared(ctx, tx, *d); err != nil {
+				return err
+			}
+		}
+		if n != nil {
+			if err := s.insertPendingNotificationShared(ctx, tx, *n); err != nil {
 				return err
 			}
 		}

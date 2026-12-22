@@ -81,16 +81,16 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 21 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers
-		t.Errorf("%d SECURITY DEFINER functions, want 21", definers)
+	if definers != 22 { // 3 verifiers + the 12 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the unsettled-mailbox list
+		t.Errorf("%d SECURITY DEFINER functions, want 22", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
 	if n := count(t, e.super, `SELECT count(*) FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
 		WHERE n.nspname IN ('kypost_mail', 'kypost_user_state') AND c.relkind IN ('r', 'p') AND NOT c.relispartition
 		  AND c.relrowsecurity AND c.relforcerowsecurity AND pg_get_userbyid(c.relowner) = 'kypost_owner'
-		  AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = c.oid AND p.polname = 'tenant_iso')`); n != 34 {
-		t.Errorf("%d shared tables are owned, forced and policed, want 34 (21 mail + 13 user state)", n)
+		  AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = c.oid AND p.polname = 'tenant_iso')`); n != 35 {
+		t.Errorf("%d shared tables are owned, forced and policed, want 35 (21 mail + 14 user state)", n)
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM pg_namespace AS n
 		WHERE (n.nspname LIKE 'kypost\_%' OR n.nspname = 'public')

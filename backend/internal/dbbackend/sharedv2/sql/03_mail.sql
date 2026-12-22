@@ -51,6 +51,14 @@ CREATE TABLE IF NOT EXISTS kypost_mail.mailbox_dirty (
     FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS mailbox_dirty_seq ON kypost_mail.mailbox_dirty (dirty_seq);
+-- Part B (spec §3.2): the poller settles a mailbox at the dirty_seq it read
+-- before a clean pass; a mailbox is due while dirty_seq > settled_seq, so a
+-- late commit or a write during the pass is never skipped, and no global
+-- watermark exists. The partial index holds only unsettled mailboxes, so an
+-- idle cell's wake query reads an empty index.
+ALTER TABLE kypost_mail.mailbox_dirty ADD COLUMN IF NOT EXISTS settled_seq BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS mailbox_dirty_unsettled
+    ON kypost_mail.mailbox_dirty (dirty_seq, org_id, mailbox_id) WHERE dirty_seq > settled_seq;
 
 -- 3-4. Folders and labels.
 CREATE TABLE IF NOT EXISTS kypost_mail.folders (
@@ -454,9 +462,11 @@ BEGIN
         v_org := NEW.org_id;
         v_mbx := NEW.mailbox_id;
     END IF;
+    -- dirty_seq only grows, whatever order concurrent writers drew their
+    -- sequence numbers in, so every write lands above any settled_seq.
     INSERT INTO kypost_mail.mailbox_dirty (org_id, mailbox_id) VALUES (v_org, v_mbx)
     ON CONFLICT (org_id, mailbox_id)
-        DO UPDATE SET dirty_seq = pg_catalog.nextval('kypost_mail.mailbox_dirty_seq'::pg_catalog.regclass);
+        DO UPDATE SET dirty_seq = GREATEST(kypost_mail.mailbox_dirty.dirty_seq + 1, EXCLUDED.dirty_seq);
     RETURN NULL;
 END
 $fn$;
