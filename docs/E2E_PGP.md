@@ -617,16 +617,30 @@ stored as it is. An account without its own key is unchanged.
 - The incoming-encryption policy does not apply to own copies.
 - An end-to-end encrypted account whose key is not usable keeps no copy: the plain
   route answers 409 (`keyNeeded`) before anything goes out. A calendar reply and an
-  auto-reply still go: their copy waits in the outbox, stored nowhere, until it can be
-  sealed or the job expires. Calendar invitations and pulse mail written straight to
-  Sent go without a stored copy, and the server logs their IDs.
-- A copy whose sealed form would exceed the mailbox's message limit leaves out its
-  largest files first, each replaced by a short note naming it; if even the text is
-  too large, the routing headers and a note remain. The plain route's response says
-  so (`warning`).
+  auto-reply still go: their copy waits in the outbox under the server's key, retried
+  with pauses from a minute up to six hours. After seven days it ends: the job keeps
+  only its receipt, and the account gets a notice in its Inbox naming the recipients
+  and the date, not the subject. Calendar invitations and pulse mail written straight
+  to Sent go without a stored copy, and the server logs their IDs.
+- An import into Sent or Drafts is an own copy too and is sealed whatever the policy.
+- Whether a copy is sealed is decided first: a copy already encrypted (PGP/MIME) or
+  one the seal leaves as it is (no key) is stored byte for byte. A copy that is sealed
+  and would exceed the room it has leaves out its largest files first, each replaced
+  by a short note naming it. A signed or encrypted part is never entered: it stays
+  whole or is replaced whole by a note, with its text above the note. If even the
+  text is too large, the routing headers and a note remain. The plain route's
+  response says so (`warning`).
+- The outbox holds the sealed upper bound for a Sent copy when the mailbox has it,
+  else what is free, never refusing more than a plain copy would; the filed copy fits
+  what was held plus what is free, so the mailbox never goes over its quota.
 - One seal over 8 MiB runs at a time per process.
 - The subject column holds the placeholder; Message-ID, In-Reply-To and References
   stay outside the seal, so threading is unchanged.
+- Not covered: a replica running an earlier version still stores readable own
+  copies until it is updated, so the pass that seals existing copies runs only once
+  every replica is updated. A mailbox on the account's own outside mail server
+  (IMAP) keeps its Sent and Drafts as they are: sealing them would make them
+  unreadable in other mail programs, and that choice is the owner's.
 
 ## Status
 

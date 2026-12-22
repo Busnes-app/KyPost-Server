@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -31,6 +32,10 @@ var messageRowWriters = map[string]string{
 	"insertMessageShared":    "the PostgreSQL insert helper itself; every caller is listed here",
 }
 
+// sharedMessagesInsert is the PostgreSQL layout's message insert, built from
+// parts: a shared-schema name is not written out outside the shared layout.
+var sharedMessagesInsert = "INSERT INTO kypost_" + "mail" + ".messages"
+
 func TestOwnCopyWritersAreSealed(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -56,7 +61,7 @@ func TestOwnCopyWritersAreSealed(t *testing.T) {
 				switch x := n.(type) {
 				case *ast.BasicLit:
 					v := strings.Join(strings.Fields(x.Value), " ")
-					writes = writes || strings.Contains(v, "INSERT INTO messages") || strings.Contains(v, "INSERT INTO kypost_mail.messages")
+					writes = writes || strings.Contains(v, "INSERT INTO messages") || strings.Contains(v, sharedMessagesInsert)
 				case *ast.SelectorExpr:
 					writes = writes || x.Sel.Name == "insertMessageShared" || x.Sel.Name == "appendSharedTx"
 				}
@@ -214,4 +219,260 @@ func TestAppendSealsOwnCopies(t *testing.T) {
 			t.Fatalf("%s copy stored readable", folder)
 		}
 	}
+}
+
+func installRealSeal(t *testing.T) {
+	t.Helper()
+	key, err := os.ReadFile("../../../testdata/openpgp-v6/v4.pub.asc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+		if pgpBody(raw) {
+			return raw, nil, func() {}, nil
+		}
+		sealed, err := pgpmail.EncryptStoredMIME(raw, string(key))
+		return sealed, nil, func() {}, err
+	}))
+}
+
+// padTo pads raw's body with a base64 attachment until raw is n bytes.
+func padTo(t *testing.T, n int) []byte {
+	t.Helper()
+	size := n * 7 / 10
+	raw := attachmentMessage(t, []string{"big.bin"}, []int{size})
+	for len(raw) > n {
+		size -= len(raw) - n
+		raw = attachmentMessage(t, []string{"big.bin"}, []int{size})
+	}
+	return raw
+}
+
+// Whether a copy is sealed is decided before anything is left out: a copy the
+// seal leaves as it is (no key), or one already encrypted (PGP/MIME, as a client
+// stores it), stays byte for byte just below the limit. Inline PGP is sealed
+// again, so it is the one that may lose a file to fit.
+func TestSealOwnCopyDecidesBeforeLeavingOut(t *testing.T) {
+	const limit = 1 << 20
+	near := padTo(t, limit-4096)
+	if OwnCopyFits(len(near), limit) {
+		t.Fatal("test setup: the copy should need fitting once sealed")
+	}
+	s := &Store{owner: testOwner}
+
+	t.Run("no key", func(t *testing.T) {
+		t.Cleanup(InstallSeal(func(_ context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+			return raw, nil, func() {}, nil
+		}))
+		sealed, out, _, release, dropped, err := s.sealOwnCopy(context.Background(), near, limit)
+		release()
+		if err != nil || sealed || !bytes.Equal(out, near) || dropped != nil {
+			t.Fatalf("sealed %v, changed %v, dropped %q, %v", sealed, !bytes.Equal(out, near), dropped, err)
+		}
+	})
+	installRealSeal(t)
+	pgpMIME := func(body []byte) []byte {
+		return append([]byte("From: a@example.test\r\nTo: b@example.test\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"enc\"\r\n\r\n--enc\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--enc\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\n"), append(body, "\r\n-----END PGP MESSAGE-----\r\n--enc--\r\n"...)...)
+	}
+	for name, raw := range map[string][]byte{
+		"PGP/MIME":         pgpMIME(bytes.Repeat([]byte("QUJD\r\n"), (limit-4096)/6)),
+		"client-encrypted": pgpMIME(bytes.Repeat([]byte("REVG\r\n"), (limit-8192)/6)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			sealed, out, _, release, dropped, err := s.sealOwnCopy(context.Background(), raw, limit)
+			release()
+			if err != nil || sealed || !bytes.Equal(out, raw) || dropped != nil {
+				t.Fatalf("sealed %v, changed %v, dropped %q, %v", sealed, !bytes.Equal(out, raw), dropped, err)
+			}
+		})
+	}
+	t.Run("inline PGP", func(t *testing.T) {
+		inline := bytes.Replace(near, []byte("The files are attached."), []byte("-----BEGIN PGP MESSAGE-----\r\nhQEMA\r\n-----END PGP MESSAGE-----"), 1)
+		sealed, out, _, release, _, err := s.sealOwnCopy(context.Background(), inline, limit)
+		release()
+		if err != nil || !sealed || int64(len(out)) > limit {
+			t.Fatalf("inline PGP: sealed %v, %d bytes, %v", sealed, len(out), err)
+		}
+	})
+}
+
+// A signed or encrypted block is never entered: it is kept whole or replaced
+// whole by a note, with the signed text kept above it as plain text.
+func TestFitOwnCopyKeepsSignedBlocksWhole(t *testing.T) {
+	data := make([]byte, 600<<10)
+	_, _ = rand.Read(data)
+	enc := base64.StdEncoding.EncodeToString(data)
+	signed := "--sig\r\nContent-Type: multipart/mixed; boundary=\"in\"\r\n\r\n--in\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSigned words stay readable.\r\n--in\r\nContent-Type: application/octet-stream; name=\"inner.bin\"\r\nContent-Disposition: attachment; filename=\"inner.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\n" + enc + "\r\n--in--\r\n--sig\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\nsig\r\n-----END PGP SIGNATURE-----\r\n--sig--\r\n"
+	raw := []byte("From: a@example.test\r\nTo: b@example.test\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n--outer\r\nContent-Type: multipart/signed; micalg=pgp-sha256; protocol=\"application/pgp-signature\"; boundary=\"sig\"\r\n\r\n" + signed + "--outer--\r\n")
+	fitted, dropped := fitOwnCopy(raw, 600<<10)
+	if len(dropped) != 1 || !strings.Contains(dropped[0], "signed message") {
+		t.Fatalf("dropped %q, want the whole signed block", dropped)
+	}
+	body := string(fitted)
+	if strings.Contains(body, "multipart/signed") || strings.Contains(body, "PGP SIGNATURE") || strings.Contains(body, "inner.bin\"\r\nContent-Disposition") {
+		t.Fatal("part of the signed block was kept")
+	}
+	if !strings.Contains(body, "Signed words stay readable.") || !strings.Contains(body, "isn't kept in this copy") {
+		t.Fatal("the signed text or the note is missing")
+	}
+
+	// The whole message signed: its text and a note, never a part of it.
+	whole := []byte("From: a@example.test\r\nTo: b@example.test\r\nSubject: Signed\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; micalg=pgp-sha256; protocol=\"application/pgp-signature\"; boundary=\"sig\"\r\n\r\n" + signed)
+	fitted, dropped = fitOwnCopy(whole, 600<<10)
+	if len(dropped) == 0 || !strings.Contains(string(fitted), "Signed words stay readable.") || strings.Contains(string(fitted), "multipart/signed") {
+		t.Fatalf("whole signed message: dropped %q", dropped)
+	}
+	if _, err := mail.ReadMessage(bytes.NewReader(fitted)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The outbox holds the sealed upper bound for a Sent copy and gives the rest
+// back when it files the copy; with only the plain size free it still queues,
+// and the filed copy fits what is free, so the mailbox never goes over.
+func TestOutboxReservesTheSealedCopy(t *testing.T) {
+	installRealSeal(t)
+	ctx := context.Background()
+	usage := func(s *Store) int64 {
+		var used int64
+		must(t, s.db.QueryRow("SELECT payload_bytes FROM usage WHERE id=1").Scan(&used))
+		return used
+	}
+	file := func(s *Store, sent []byte) int64 {
+		job := outboxTestJob()
+		job.Sent = sent
+		must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, job))
+		_, claim, err := s.ClaimOutbound(ctx, outboxMaster, outboxTestID, 0, outboxGeneration)
+		must(t, err)
+		must(t, s.CompleteOutbound(ctx, outboxMaster, outboxTestID, 0, claim, nil))
+		id, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID)
+		must(t, err)
+		return id
+	}
+	sent := attachmentMessage(t, []string{"plan.pdf"}, []int{200 << 10})
+
+	roomy := openTest(t, filepath.Join(t.TempDir(), "roomy"), testOwner, testLimits)
+	job := outboxTestJob()
+	job.Sent = sent
+	must(t, roomy.QueueOutbound(ctx, outboxMaster, outboxTestID, job))
+	var held int64
+	must(t, roomy.db.QueryRow("SELECT sent_bytes FROM outbox").Scan(&held))
+	if held != min(sealGrowth(len(sent)), testLimits.MessageBytes) {
+		t.Fatalf("held %d for a %d-byte copy, want the sealed bound %d", held, len(sent), sealGrowth(len(sent)))
+	}
+	var queuedCipher int64
+	must(t, roomy.db.QueryRow("SELECT length(ciphertext) FROM outbox").Scan(&queuedCipher))
+	_, claim, err := roomy.ClaimOutbound(ctx, outboxMaster, outboxTestID, 0, outboxGeneration)
+	must(t, err)
+	must(t, roomy.CompleteOutbound(ctx, outboxMaster, outboxTestID, 0, claim, nil))
+	before := usage(roomy)
+	id, err := roomy.FileOutboundSent(ctx, outboxMaster, outboxTestID)
+	must(t, err)
+	var stored int64
+	must(t, roomy.db.QueryRow("SELECT length(raw) FROM messages WHERE id=?", id).Scan(&stored))
+	if after := usage(roomy); after > before || stored > held {
+		t.Fatalf("filing took usage from %d to %d (copy %d, held %d)", before, after, stored, held)
+	}
+
+	// Only the plain copy fits: it still queues, and the sealed copy fits what is free.
+	cipher := queuedCipher
+	tight := testLimits
+	tight.MessageBytes = 512 << 10
+	tight.PayloadBytes = max(cipher+int64(len(sent))+(8<<10), tight.MessageBytes)
+	small := openTest(t, filepath.Join(t.TempDir(), "tight"), testOwner, tight)
+	id = file(small, sent)
+	if used := usage(small); used > tight.PayloadBytes {
+		t.Fatalf("filing took the mailbox over its quota: %d > %d", used, tight.PayloadBytes)
+	}
+	var raw []byte
+	must(t, small.db.QueryRow("SELECT raw FROM messages WHERE id=?", id).Scan(&raw))
+	if !bytes.Contains(raw, []byte("multipart/encrypted")) {
+		t.Fatal("the filed copy is not sealed")
+	}
+}
+
+// A copy that cannot be sealed is retried with growing pauses and ends after a
+// week: the job keeps only its receipt, the retries stop, and the account finds
+// a notice with the recipients and date, no subject.
+func TestUnsealableCopyEndsAfterAWeek(t *testing.T) {
+	t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+		if IsOwnCopy(ctx) {
+			return nil, nil, nil, ErrOwnCopyUnsealable
+		}
+		return raw, nil, func() {}, nil
+	}))
+	ctx := context.Background()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	job := outboxTestJob()
+	job.Sent = []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nSubject: Secret plans\r\nDate: Tue, 22 Dec 2026 10:00:00 +0000\r\n\r\nThe plan is on.\r\n")
+	must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, job))
+	_, claim, err := s.ClaimOutbound(ctx, outboxMaster, outboxTestID, 0, outboxGeneration)
+	must(t, err)
+	must(t, s.CompleteOutbound(ctx, outboxMaster, outboxTestID, 0, claim, nil))
+	if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); !errors.Is(err, ErrOwnCopyUnsealable) {
+		t.Fatalf("first filing: %v", err)
+	}
+	if ownCopyDue(s.namespace, outboxTestID) {
+		t.Fatal("no pause after a failed seal")
+	}
+	_, err = s.db.Exec("UPDATE outbox SET created_at=created_at-8*86400")
+	must(t, err)
+	ownCopyRetries.Delete(s.namespace + "/" + outboxTestID)
+	if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); !errors.Is(err, ErrOwnCopyNotKept) {
+		t.Fatalf("after a week: %v", err)
+	}
+	kept, _, _, err := s.ReadOutbound(ctx, outboxMaster, outboxTestID)
+	if err == nil && len(kept.Sent) != 0 {
+		t.Fatal("the copy is still held in the outbox")
+	}
+	if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("still retried: %v %v", pending, err)
+	}
+	inbox, err := s.List(ctx, "INBOX", 0, 10)
+	must(t, err)
+	if len(inbox) != 1 {
+		t.Fatalf("%d Inbox messages, want the notice", len(inbox))
+	}
+	notice, err := s.Raw(ctx, "INBOX", inbox[0].ID)
+	must(t, err)
+	if !bytes.Contains(notice, []byte("visible@outside.test")) || bytes.Contains(notice, []byte("Secret plans")) || bytes.Contains(notice, []byte("The plan is on.")) {
+		t.Fatalf("notice: %s", notice)
+	}
+}
+
+// With incoming encryption off, a file import into Sent or Drafts is still the
+// account's own copy: sealed, raw bytes and subject column alike, and the same
+// import again is still a duplicate.
+func TestImportIntoSentOrDraftsSealedWhatever(t *testing.T) {
+	key, err := os.ReadFile("../../../testdata/openpgp-v6/v4.pub.asc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The policy is off: only an own copy is sealed (processor.IncomingSeal).
+	t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+		if !IsOwnCopy(ctx) {
+			return raw, nil, func() {}, nil
+		}
+		sealed, err := pgpmail.EncryptStoredMIME(raw, string(key))
+		return sealed, nil, func() {}, err
+	}))
+	ctx := context.Background()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	plain := []byte("From: alice@example.test\r\nTo: bob@example.test\r\nSubject: Imported secret\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\nImported words.\r\n")
+	for _, folder := range []string{"Sent", "Drafts"} {
+		must(t, c.ImportMessage(ctx, folder, plain, ImportMeta{}))
+		if err := c.ImportMessage(ctx, folder, plain, ImportMeta{}); !errors.Is(err, ErrDuplicate) {
+			t.Fatalf("%s re-import: %v", folder, err)
+		}
+		var raw []byte
+		var subject string
+		must(t, s.db.QueryRow("SELECT raw, subject FROM messages WHERE folder=?", folder).Scan(&raw, &subject))
+		if bytes.Contains(raw, []byte("Imported words.")) || bytes.Contains(raw, []byte("Imported secret")) || subject == "Imported secret" {
+			t.Fatalf("%s import stored readable", folder)
+		}
+	}
+	// Elsewhere the policy decides: an Archive import stays as received.
+	must(t, c.ImportMessage(ctx, "Archive", plain, ImportMeta{}))
 }

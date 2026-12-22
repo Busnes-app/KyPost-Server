@@ -3,6 +3,7 @@ package mailbox
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"net/textproto"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Own copies (Sent and Drafts written by the account itself, not received or
@@ -27,6 +30,65 @@ type ownCopyKey struct{}
 // account without a usable key gets ErrOwnCopyUnsealable instead of a readable copy.
 func OwnCopy(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ownCopyKey{}, true)
+}
+
+// ErrOwnCopyNotKept ends a Sent copy that could not be sealed for ownCopyKeepFor:
+// the job keeps only its receipt and the account gets a notice in its Inbox.
+var ErrOwnCopyNotKept = errors.New("the Sent copy could not be kept encrypted and was dropped")
+
+// ownCopyKeepFor is how long an unsealable Sent copy is retried before it ends.
+const ownCopyKeepFor = 7 * 24 * time.Hour
+
+// ownCopyRetries spaces the retries of an unsealable Sent copy per job, doubling
+// from a minute to six hours; a restart starts the pauses over.
+var ownCopyRetries sync.Map // namespace/id -> ownCopyRetry
+
+type ownCopyRetry struct {
+	next time.Time
+	wait time.Duration
+}
+
+// ownCopyDue reports whether a filing attempt may seal now.
+func ownCopyDue(namespace, id string) bool {
+	r, ok := ownCopyRetries.Load(namespace + "/" + id)
+	return !ok || !time.Now().Before(r.(ownCopyRetry).next)
+}
+
+// ownCopyGiveUp records a failed seal and reports whether the job, created at
+// created (Unix seconds), is past ownCopyKeepFor.
+func ownCopyGiveUp(namespace, id string, created int64) bool {
+	key := namespace + "/" + id
+	if time.Since(time.Unix(created, 0)) >= ownCopyKeepFor {
+		ownCopyRetries.Delete(key)
+		return true
+	}
+	wait := time.Minute
+	if r, ok := ownCopyRetries.Load(key); ok {
+		wait = min(r.(ownCopyRetry).wait*2, 6*time.Hour)
+	}
+	ownCopyRetries.Store(key, ownCopyRetry{next: time.Now().Add(wait), wait: wait})
+	return false
+}
+
+// noticeCopyNotKept tells the account, in its Inbox, that its copy of a message it
+// sent was not kept: recipients and date only, no subject or content.
+func (s *Store) noticeCopyNotKept(ctx context.Context, sent []byte) {
+	to, date, from := "", "", ""
+	if msg, err := mail.ReadMessage(bytes.NewReader(sent)); err == nil {
+		from = msg.Header.Get("From")
+		to = strings.TrimSpace(strings.Join(slices.DeleteFunc([]string{msg.Header.Get("To"), msg.Header.Get("Cc")}, func(v string) bool { return v == "" }), ", "))
+		date = msg.Header.Get("Date")
+	}
+	if to == "" {
+		to = "your recipients"
+	}
+	if date == "" {
+		date = "the day it was sent"
+	}
+	text := "Your copy of the message to " + to + " on " + date + " couldn't be kept, because your encryption key couldn't be used for seven days. The message itself was sent."
+	notice := "From: " + from + "\r\nTo: " + from + "\r\nSubject: A copy of a sent message couldn't be kept\r\nDate: " + time.Now().UTC().Format(time.RFC1123Z) +
+		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + qpEncode(text) + "\r\n"
+	_, _ = s.append(ctx, "INBOX", strings.NewReader(notice), "", "", "", false, nil)
 }
 
 // ownCopyFolder is a folder the account writes its own copies to.
@@ -47,17 +109,47 @@ func OwnCopyFits(n int, limit int64) bool { return sealGrowth(n) <= limit }
 // the ciphertext plus line breaks; measured 1.35x for the largest plain send.
 func sealGrowth(n int) int64 { return int64(n)*14/10 + 64<<10 }
 
-// sealOwnCopy seals raw as the account's own copy so it fits limit. Attachments are
-// left out largest first, each replaced by a short note, until it fits, and the
-// body itself as a last resort: a copy always remains. Sizes are decided before
-// sealing, so a large message is sealed once. dropped names what was left out.
+// ownCopyProbe is a tiny message that asks the seal whether it would encrypt an
+// own copy for this owner at all, before anything is left out of a large one.
+var ownCopyProbe = []byte("Subject: probe\r\n\r\nprobe\r\n")
+
+// sealOwnCopy seals raw as the account's own copy so it fits limit. Whether it is
+// sealed at all is decided first: a copy already encrypted (PGP/MIME, as a client
+// stores it), or one the seal leaves as it is (an account without a key), stays
+// byte for byte, whatever its size. Only a copy that will be sealed has its
+// largest files (or signed or encrypted blocks) left out, each replaced by a
+// note, until its sealed form fits; a note replaces the body as a last resort,
+// so a copy always remains. dropped names what was left out.
 func (s *Store) sealOwnCopy(ctx context.Context, raw []byte, limit int64) (sealed bool, out []byte, members []string, release func(), dropped []string, err error) {
 	ctx = OwnCopy(ctx)
+	noop := func() {}
+	if pgpBody(raw) {
+		return false, raw, nil, noop, nil, nil
+	}
+	if OwnCopyFits(len(raw), limit) {
+		sealed, out, members, release, err = SealFor(ctx, s.owner, raw)
+		if err != nil {
+			return false, nil, nil, noop, nil, err
+		}
+		if !sealed || int64(len(out)) <= limit {
+			return sealed, out, members, release, nil, nil
+		}
+		release()
+	} else {
+		probe, _, _, probeRelease, err := SealFor(ctx, s.owner, ownCopyProbe)
+		probeRelease()
+		if err != nil {
+			return false, nil, nil, noop, nil, err
+		}
+		if !probe {
+			return false, raw, nil, noop, nil, nil
+		}
+	}
 	fitted, dropped := fitOwnCopy(raw, limit)
 	for {
 		sealed, out, members, release, err = SealFor(ctx, s.owner, fitted)
 		if err != nil {
-			return false, nil, nil, func() {}, nil, err
+			return false, nil, nil, noop, nil, err
 		}
 		if int64(len(out)) <= limit {
 			return sealed, out, members, release, dropped, nil
@@ -66,7 +158,7 @@ func (s *Store) sealOwnCopy(ctx context.Context, raw []byte, limit int64) (seale
 		// The estimate was short: leave out one more part and seal again.
 		smaller, more := fitOwnCopy(fitted, int64(len(fitted))*limit/int64(len(out))-(64<<10))
 		if len(more) == 0 && bytes.Equal(smaller, fitted) {
-			return false, nil, nil, func() {}, nil, ErrSealTooLarge
+			return false, nil, nil, noop, nil, ErrSealTooLarge
 		}
 		fitted, dropped = smaller, append(dropped, more...)
 	}
@@ -85,6 +177,17 @@ func fitOwnCopy(raw []byte, limit int64) ([]byte, []string) {
 	header := rawHeader(raw)
 	body, _ := io.ReadAll(msg.Body)
 	tree, err := parsePart(textproto.MIMEHeader(msg.Header), body, 0)
+	if err == nil && tree.block != "" {
+		// The whole message is signed: keep its text and a note, never a part of it.
+		tree.drop()
+		out := routingHeaders(raw)
+		out = append(out, "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n"...)
+		out = append(out, tree.body...)
+		if sealGrowth(len(out)) <= limit {
+			return out, []string{tree.note}
+		}
+		return bodyNotice(raw, []string{tree.note}), []string{tree.note, "the message body"}
+	}
 	if err != nil || len(tree.parts) == 0 {
 		return bodyNotice(raw, nil), []string{"the message body"}
 	}
@@ -102,14 +205,18 @@ func fitOwnCopy(raw []byte, limit int64) ([]byte, []string) {
 	return bodyNotice(raw, dropped), append(dropped, "the message body")
 }
 
-// mimePart is one parsed part: a leaf keeps its raw (still encoded) body.
+// mimePart is one parsed part: a leaf keeps its raw (still encoded) body. A
+// rebuilt multipart drops its preamble and epilogue, text no client shows.
 type mimePart struct {
 	header   textproto.MIMEHeader
 	body     []byte
 	boundary string
-	preamble []byte
 	parts    []*mimePart
 	note     string
+	// block is "signed" or "encrypted" for a multipart/signed or
+	// multipart/encrypted part: kept whole or replaced whole, never entered,
+	// so a signature is never left over parts that changed.
+	block string
 }
 
 const maxOwnCopyDepth = 8
@@ -117,6 +224,14 @@ const maxOwnCopyDepth = 8
 func parsePart(h textproto.MIMEHeader, body []byte, depth int) (*mimePart, error) {
 	p := &mimePart{header: h, body: body}
 	mediaType, params, err := mime.ParseMediaType(h.Get("Content-Type"))
+	switch mediaType {
+	case "multipart/signed":
+		p.block = "signed"
+		return p, nil
+	case "multipart/encrypted":
+		p.block = "encrypted"
+		return p, nil
+	}
 	if err != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" || depth >= maxOwnCopyDepth {
 		return p, nil
 	}
@@ -144,6 +259,9 @@ func parsePart(h textproto.MIMEHeader, body []byte, depth int) (*mimePart, error
 
 // attachments lists the leaves that are files: a filename or an attachment disposition.
 func (p *mimePart) attachments(out []*mimePart) []*mimePart {
+	if p.block != "" {
+		return append(out, p)
+	}
 	if p.boundary != "" {
 		for _, c := range p.parts {
 			out = c.attachments(out)
@@ -158,8 +276,21 @@ func (p *mimePart) attachments(out []*mimePart) []*mimePart {
 	return out
 }
 
-// drop replaces the leaf with a note naming the file left out of this copy.
+// drop replaces the leaf with a note naming the file left out of this copy. A
+// signed or encrypted block is replaced whole: its readable text, if any, is kept
+// above the note as plain text (the copy is sealed), the rest is not.
 func (p *mimePart) drop() {
+	if p.block != "" {
+		text := blockText(p.header, p.body, 0)
+		p.note = "The " + p.block + " message (" + approxSize(len(p.body)) + ") isn't kept in this copy."
+		if text != "" {
+			text += "\r\n\r\n"
+		}
+		p.header = textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}, "Content-Transfer-Encoding": {"quoted-printable"}}
+		p.body = []byte(qpEncode(text+"["+p.note+"]") + "\r\n")
+		p.block = ""
+		return
+	}
 	_, dparams, _ := mime.ParseMediaType(p.header.Get("Content-Disposition"))
 	_, cparams, _ := mime.ParseMediaType(p.header.Get("Content-Type"))
 	name := dparams["filename"]
@@ -172,6 +303,50 @@ func (p *mimePart) drop() {
 	p.note = fmt.Sprintf("%s (%s) was sent, but isn't kept in this copy.", name, approxSize(decodedSize(p)))
 	p.header = textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}, "Content-Transfer-Encoding": {"quoted-printable"}}
 	p.body = []byte(qpEncode(p.note) + "\r\n")
+}
+
+// maxKeptText bounds the text kept from a signed block that is left out.
+const maxKeptText = 1 << 20
+
+// blockText is the first text/plain part inside a block, decoded, for the note
+// that replaces the block; "" for an encrypted block or one without text.
+func blockText(h textproto.MIMEHeader, body []byte, depth int) string {
+	mediaType, params, err := mime.ParseMediaType(h.Get("Content-Type"))
+	if err != nil && h.Get("Content-Type") != "" || depth >= maxOwnCopyDepth || mediaType == "multipart/encrypted" {
+		return ""
+	}
+	if strings.HasPrefix(mediaType, "multipart/") {
+		r := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		for {
+			part, err := r.NextRawPart()
+			if err != nil {
+				return ""
+			}
+			b, err := io.ReadAll(io.LimitReader(part, maxKeptText*2))
+			if err != nil {
+				return ""
+			}
+			if text := blockText(part.Header, b, depth+1); text != "" {
+				return text
+			}
+		}
+	}
+	if mediaType != "" && mediaType != "text/plain" {
+		return ""
+	}
+	var decoded []byte
+	switch strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding"))) {
+	case "quoted-printable":
+		decoded, _ = io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body)))
+	case "base64":
+		decoded, _ = io.ReadAll(base64.NewDecoder(base64.StdEncoding, bytes.NewReader(bytes.Join(bytes.Fields(body), nil))))
+	default:
+		decoded = body
+	}
+	if len(decoded) > maxKeptText {
+		decoded = decoded[:maxKeptText]
+	}
+	return strings.TrimSpace(string(decoded))
 }
 
 func (p *mimePart) render() []byte {
@@ -215,8 +390,8 @@ func rawHeader(raw []byte) []byte {
 	return append(append([]byte{}, raw...), "\r\n\r\n"...)
 }
 
-// bodyNotice keeps raw's routing headers and replaces its content with a note.
-func bodyNotice(raw []byte, dropped []string) []byte {
+// routingHeaders is raw's address, subject, date and threading headers.
+func routingHeaders(raw []byte) []byte {
 	var keep bytes.Buffer
 	if msg, err := mail.ReadMessage(bytes.NewReader(raw)); err == nil {
 		for _, k := range []string{"From", "To", "Cc", "Bcc", "Subject", "Date", "Message-Id", "In-Reply-To", "References", "Reply-To"} {
@@ -225,6 +400,13 @@ func bodyNotice(raw []byte, dropped []string) []byte {
 			}
 		}
 	}
+	return keep.Bytes()
+}
+
+// bodyNotice keeps raw's routing headers and replaces its content with a note.
+func bodyNotice(raw []byte, dropped []string) []byte {
+	var keep bytes.Buffer
+	keep.Write(routingHeaders(raw))
 	text := "This message was sent, but it was too large to keep in this copy."
 	if len(dropped) > 0 {
 		text += "\r\n\r\n" + strings.Join(dropped, "\r\n")
