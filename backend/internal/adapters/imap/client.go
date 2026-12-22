@@ -21,7 +21,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
 
 	goimap "github.com/BrianLeishman/go-imap"
-	pgpcrypto "github.com/ProtonMail/gopenpgp/v3/crypto"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
@@ -324,6 +323,7 @@ const (
 // attachment content, which is up to mailmsg.MaxInboundMessageBytes.
 var (
 	armoredMessagePrefix   = []byte("-----BEGIN PGP MESSAGE-----")
+	armoredMessageEnd      = []byte("-----END PGP MESSAGE-----")
 	armoredSignaturePrefix = []byte("-----BEGIN PGP SIGNATURE-----")
 	pgpVersionPrefix       = []byte("version:")
 )
@@ -333,20 +333,13 @@ var (
 // envelope detector does; two spellings of "is this ciphertext" is how the
 // listing and the download came to disagree in the first place.
 //
-// The prefix test is a necessary condition for pgpcrypto.IsPGPMessage — its
-// regexp is anchored with ^ and no (?m) flag, so the armor header must be the
-// first bytes — and it is checked first for a reason that is not micro-
-// optimization. IsPGPMessage takes a string, so calling it means COPYING the
-// whole attachment (up to mailmsg.MaxInboundMessageBytes), and it compiles its
-// regexp on every call. This runs per attachment, per message, on every poll
-// tick, where nearly every part is an ordinary file that fails at byte 0. The
-// guard keeps the copy and the compile for the parts that can actually match,
-// and the delegation keeps the END-marker check, so the verdict is unchanged.
+// The verdict is pgpcrypto.IsPGPMessage's exactly (TestIsArmoredPGPMessage compares them):
+// the armor header is the first bytes and the END marker follows after at least one byte.
+// That function runs a regexp over a copy of the whole part, which was most of the CPU
+// time of opening, polling and searching encrypted mail; this is two byte searches.
 func IsArmoredPGPMessage(content []byte) bool {
-	if !bytes.HasPrefix(content, armoredMessagePrefix) {
-		return false
-	}
-	return pgpcrypto.IsPGPMessage(string(content))
+	rest, ok := bytes.CutPrefix(content, armoredMessagePrefix)
+	return ok && len(rest) > 1 && bytes.Contains(rest[1:], armoredMessageEnd)
 }
 
 // isPGPVersionPart matches the RFC 3156 control part. goimap normally drops it

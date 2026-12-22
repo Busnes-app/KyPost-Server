@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	goimap "github.com/BrianLeishman/go-imap"
+	pgpcrypto "github.com/ProtonMail/gopenpgp/v3/crypto"
 	"github.com/jhillyerd/enmime/v2"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -159,14 +160,14 @@ func TestIsPGPEnvelopePartType(t *testing.T) {
 
 // IsArmoredPGPMessage is the single definition of "is this ciphertext" — the
 // api attachment endpoints call it rather than matching the prefix themselves.
-// The prefix guard in front of gopenpgp must not change any verdict: gopenpgp's
-// regexp is ^-anchored and also requires the END marker.
+// Its byte searches must give gopenpgp's verdict: that regexp is ^-anchored and also
+// requires the END marker, after at least one byte.
 func TestIsArmoredPGPMessage(t *testing.T) {
 	if !IsArmoredPGPMessage([]byte(armoredCiphertext)) {
 		t.Error("a complete armored message was not recognised")
 	}
-	// Header without a terminator is not a message. The prefix guard alone
-	// would have said yes; delegating to gopenpgp is what keeps this false.
+	// Header without a terminator is not a message. The prefix alone
+	// would say yes; the END marker is what keeps this false.
 	if IsArmoredPGPMessage([]byte("-----BEGIN PGP MESSAGE-----\r\n\r\nhQIMA0\r\n")) {
 		t.Error("an unterminated armor block was accepted")
 	}
@@ -180,6 +181,15 @@ func TestIsArmoredPGPMessage(t *testing.T) {
 	}
 	if IsArmoredPGPMessage(nil) {
 		t.Error("empty content was called ciphertext")
+	}
+	const begin, end = "-----BEGIN PGP MESSAGE-----", "-----END PGP MESSAGE-----"
+	for _, content := range []string{
+		"", begin, end, begin + end, begin + "\n" + end, begin + "\xff" + end, begin + "\x00\r\n" + end + "\ntrailer",
+		begin + end + end, begin + "x" + end[1:], begin[1:] + "x" + end, "\n" + begin + "x" + end, end + begin + "x", armoredCiphertext,
+	} {
+		if got, want := IsArmoredPGPMessage([]byte(content)), pgpcrypto.IsPGPMessage(content); got != want {
+			t.Errorf("%q: %v, gopenpgp says %v", content, got, want)
+		}
 	}
 }
 

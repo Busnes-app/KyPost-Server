@@ -260,6 +260,34 @@ func (s *Store) resolveMany(ctx context.Context, bodies []storedBody, limit int6
 	return out, g.Wait()
 }
 
+// readAhead returns a reader of ids' bodies, asked for by index in ascending order. With
+// object storage it reads up to four ahead at once, so a page of bodies does not wait for one
+// object after another; each body keeps its own error. Without, it reads one per call.
+func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64) func(i int) ([]byte, error) {
+	type result struct {
+		raw []byte
+		err error
+	}
+	var ahead [4]result
+	first, n := 0, 0
+	return func(i int) ([]byte, error) {
+		if s.objects == nil {
+			return s.rawWithin(ctx, folder, ids[i], limit)
+		}
+		if i >= first+n {
+			first, n = i, min(len(ahead), len(ids)-i)
+			var wg sync.WaitGroup
+			for k := range n {
+				wg.Go(func() { ahead[k].raw, ahead[k].err = s.rawWithin(ctx, folder, ids[first+k], limit) })
+			}
+			wg.Wait()
+		}
+		r := ahead[i-first]
+		ahead[i-first] = result{} // held once: the caller's budget counts it from here
+		return r.raw, r.err
+	}
+}
+
 func (s *Store) epoch() string {
 	return pick(s.postgres, "unixepoch()", "floor(extract(epoch from statement_timestamp()))::bigint")
 }
