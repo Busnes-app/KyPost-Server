@@ -165,6 +165,79 @@ func ReplyThreading(messageID, references, inReplyTo string) (string, []string) 
 	return ids[0], capReferences(append(refs, ids[0]))
 }
 
+// Threading bounds (database redesign spec §4.3): the header bytes scanned for
+// one message, and the parents kept.
+const (
+	maxThreadHeaderBytes = 64 << 10
+	maxThreadRefs        = 64
+)
+
+// threadIDPattern is a msg-id as conversation grouping has always matched it
+// (anything but space and angle brackets between "<" and ">", with or without
+// "@"). RE2: linear in its input, with no backtracking. Its bound counts
+// characters, so ThreadIDs also drops a match over maxThreadIDBytes.
+var threadIDPattern = regexp.MustCompile(`<[^<>\s]{1,510}>`)
+
+const maxThreadIDBytes = 512
+
+// ThreadIDs canonicalises a message's threading headers for conversation
+// grouping: its own id (the first msg-id of Message-ID) and its parents (the
+// msg-ids of In-Reply-To, then References, each at most 512 bytes), the ASCII
+// letters after an id's last "@" lowercased, parents deduplicated and capped
+// at maxThreadRefs. Message-ID and In-Reply-To are read from their start and
+// References from its end (oldest first, so its newest ids and a reply's
+// direct parent come last), sharing
+// maxThreadHeaderBytes; References' first id (the thread root) is also read
+// from its first 512 bytes. Past the cap, In-Reply-To and the root stay and
+// the newest References fill the rest. Anything that is not a msg-id is
+// skipped, never an error. ponytail: a msg-id inside an RFC 5322 comment
+// still counts, as it always has; a sender gains nothing from it but joining
+// its own messages.
+func ThreadIDs(messageID, inReplyTo, references string) (own string, parents []string) {
+	budget := maxThreadHeaderBytes
+	canon := func(value string, n int) []string {
+		var ids []string
+		for _, id := range threadIDPattern.FindAllString(value, n) {
+			if len(id) > maxThreadIDBytes {
+				continue
+			}
+			// ASCII letters only: every other byte, valid UTF-8 or not, stays
+			// as sent, so lowercasing never changes an id's length.
+			b := []byte(id)
+			for i := strings.LastIndexByte(id, '@') + 1; i > 0 && i < len(b); i++ {
+				if 'A' <= b[i] && b[i] <= 'Z' {
+					b[i] += 'a' - 'A'
+				}
+			}
+			ids = append(ids, string(b))
+		}
+		return ids
+	}
+	head := func(value string, n int) []string {
+		value = value[:min(len(value), budget)]
+		budget -= len(value)
+		return canon(value, n)
+	}
+	if ids := head(messageID, 1); len(ids) == 1 {
+		own = ids[0]
+	}
+	seen := map[string]bool{}
+	unique := func(ids []string) (out []string) {
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	parents = unique(head(inReplyTo, -1))
+	parents = append(parents, unique(canon(references[:min(len(references), 512)], 1))...)
+	parents = parents[:min(len(parents), maxThreadRefs)]
+	newest := unique(canon(references[len(references)-min(len(references), budget):], -1))
+	return own, append(parents, newest[max(0, len(newest)-(maxThreadRefs-len(parents))):]...)
+}
+
 // sanitizeHeaderValues sanitizes each element of a string slice.
 func sanitizeHeaderValues(values []string) []string {
 	result := make([]string, len(values))

@@ -402,6 +402,9 @@ type Server struct {
 	// repairBackoff paces retries for subjects whose native provisioning failed
 	// at a given directory (revision, digest). Key: issuer + "\x00" + subject.
 	repairBackoff sync.Map
+	// repairFailingSince is when each subject's repair first failed in this process,
+	// cleared when it succeeds or leaves the work list. Same key.
+	repairFailingSince sync.Map
 	// provisionKick wakes the provisioning worker; inlineProvision and inlineProvisionRate bound provisioning done inside a directory event.
 	provisionKick       chan struct{}
 	inlineProvision     chan struct{}

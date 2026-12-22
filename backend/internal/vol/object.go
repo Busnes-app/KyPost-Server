@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -182,6 +184,32 @@ func (o *Object) fieldAEAD(ctx context.Context, path string) (cipher.AEAD, error
 		return nil, ErrPath
 	}
 	return o.aead(ctx, org)
+}
+
+// ThreadKey derives the threading-token key of path's mailbox at version ver from its org
+// data key (HKDF-SHA256, spec §4.3 as built): the info binds the version, org and mailbox,
+// never the cell, so a token never changes with placement. A new version gives unrelated
+// tokens; it does not replace the org data key the tokens derive from.
+func (o *Object) ThreadKey(ctx context.Context, path string, ver int) ([]byte, error) {
+	org, err := o.scope(path)
+	if err != nil {
+		return nil, err
+	}
+	if org == "" || ver < 1 {
+		return nil, ErrPath
+	}
+	if o.key == nil {
+		return nil, errObject
+	}
+	key, err := o.key(ctx, org)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) != 32 {
+		return nil, errObject
+	}
+	info, _ := json.Marshal([]any{"kypost:thread:1", ver, org, strings.Split(path, "/")[5]})
+	return hkdf.Key(sha256.New, key, nil, string(info), 32)
 }
 
 func fieldBinding(path string) []byte {
