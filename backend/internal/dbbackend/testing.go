@@ -210,7 +210,7 @@ func dropStaleTestSchemas(ctx context.Context, db *sql.DB) error {
 			rows.Close()
 			return err
 		}
-		if _, err := os.Stat(filepath.Dir(path)); filepath.IsAbs(path) && os.IsNotExist(err) {
+		if staleTestPath(path) {
 			stale = append(stale, name)
 		}
 	}
@@ -227,6 +227,23 @@ func dropStaleTestSchemas(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// staleTestPath reports whether the test that opened path is over. Table mode never makes a
+// store's directory, so a missing one proves nothing: under the temporary directory the
+// test's own directory there decides. Otherwise a test binary that starts drops the stores
+// another package's test is using on the same server.
+func staleTestPath(path string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	dir := filepath.Dir(path)
+	if rel, err := filepath.Rel(os.TempDir(), dir); err == nil && rel != "." && filepath.IsLocal(rel) {
+		first, _, _ := strings.Cut(rel, string(filepath.Separator))
+		dir = filepath.Join(os.TempDir(), first)
+	}
+	_, err := os.Stat(dir)
+	return os.IsNotExist(err)
 }
 
 // CatalogUnderForTest counts the catalog rows and the schemas whose path is under dir.
