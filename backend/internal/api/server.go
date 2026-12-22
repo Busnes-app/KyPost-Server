@@ -479,6 +479,10 @@ type Server struct {
 	// even been scheduled still has a real server to act on instead of racing
 	// a lazy initialization (see Prepare's doc comment).
 	httpServer *http.Server
+
+	// nameChecks tracks sign-in name checks running in the background
+	// (rememberIdentityName); tests wait on it.
+	nameChecks sync.WaitGroup
 }
 
 func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Service, usersStore *users.Store, onConfigUpdated func(config.Config), wkdStore *wkdpublish.Store) *Server {

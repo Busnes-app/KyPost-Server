@@ -64,6 +64,8 @@ func TestEffectiveSenderName(t *testing.T) {
 		{UserSettings{IdentityName: "Leo Brandt"}, "Leo Brandt"},
 		{UserSettings{IdentityName: "Leo Brandt", SenderName: name("Leo B.")}, "Leo B."},
 		{UserSettings{IdentityName: "Leo Brandt", SenderName: name("")}, ""},
+		{UserSettings{IdentityName: "Leo Brandt", SenderName: name("Leo B."), SenderNameRefused: true}, ""},
+		{UserSettings{IdentityClaim: "Leo Brandt"}, ""},
 		{UserSettings{IdentityName: "leo@krotrimail.com"}, ""},
 		{UserSettings{SenderName: name("Leo\u202eodnarB")}, ""},
 		{UserSettings{}, ""},

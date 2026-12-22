@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/mail"
+	"os"
 	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -39,10 +40,13 @@ type senderNameView struct {
 	Effective string `json:"effective"`
 	// Address is the one From that carries it (personalFrom); "" when none.
 	Address string `json:"address"`
+	// NameRefused: a later reserved-name check refused Name, so it is not
+	// used (Effective is ""); choosing a name again clears it.
+	NameRefused bool `json:"nameRefused"`
 }
 
 func newSenderNameView(st config.UserSettings, address string) senderNameView {
-	return senderNameView{Name: st.SenderName, IdentityName: st.IdentityName, Effective: st.EffectiveSenderName(), Address: address}
+	return senderNameView{Name: st.SenderName, IdentityName: st.IdentityName, Effective: st.EffectiveSenderName(), Address: address, NameRefused: st.SenderName != nil && st.SenderNameRefused}
 }
 
 // personalAddress is the From personalFrom accepts for userID on their primary
@@ -115,7 +119,7 @@ func (s *Server) handleSenderName(w http.ResponseWriter, r *http.Request) {
 		if !sameSenderName(st.SenderName, name) {
 			st.QueueNotice("sender name")
 		}
-		st.SenderName = name
+		st.SenderName, st.SenderNameRefused = name, false
 		saved = *st
 		return nil
 	})
@@ -160,42 +164,114 @@ var errSenderNameAddress = errors.New("no primary address to name")
 // identityNameMax bounds what a sign-in may store; a longer claim is not a usable name anyway.
 const identityNameMax = 1024
 
-// rememberIdentityName keeps the identity provider's name claim from a
-// sign-in: the sender name until the user chooses one. A claim goes through
-// the same reserved-name check as a chosen name (checkSenderName); one refused
-// or not checkable is stored as "", so the address goes bare, and the next
-// sign-in asks again. It writes only when the stored value changes, and no
-// outcome fails the sign-in.
-func (s *Server) rememberIdentityName(userID, name string) {
-	if clean, err := config.CleanSenderName(name); err != nil || len(name) > identityNameMax {
-		name = ""
+// rememberIdentityName records the identity provider's name claim from a
+// sign-in, the sender name until the user chooses one, and checks it, with
+// any name the user typed in the settings, in the background: the sign-in
+// never waits and no outcome fails it. Off hosted mail there is no check and
+// the claim is the name at once. A new or changed claim is not used until the
+// check approves it (address only meanwhile); see recheckSenderNames.
+func (s *Server) rememberIdentityName(userID, claim string) {
+	if clean, err := config.CleanSenderName(claim); err != nil || len(claim) > identityNameMax {
+		claim = ""
 	} else {
-		name = clean
+		claim = clean
 	}
 	path := s.userSettingsPath(userID)
 	st, err := config.LoadUserSettings(path)
-	if err == nil && st.IdentityName == name {
+	if err != nil {
+		s.logger.Warn("sign-in name not recorded", "user_id", userID)
 		return
 	}
-	if name != "" {
-		// The sign-in paths carry no request context down here; the check
-		// bounds itself (tenancy's nameCheckTimeout), and only a changed
-		// claim pays for it.
-		decision, cerr := s.checkSenderName(context.Background(), userID, name)
-		if cerr != nil {
-			name = ""
-		} else {
-			s.auditNameDecision(decision, "identity_name", userID)
+	approved := st.IdentityName
+	if !s.multiTenant() {
+		approved = claim
+	} else if st.IdentityClaim != claim {
+		approved = ""
+	}
+	if st.IdentityClaim != claim || st.IdentityName != approved {
+		if err := config.UpdateUserSettings(path, func(st *config.UserSettings) error {
+			st.IdentityClaim, st.IdentityName = claim, approved
+			return nil
+		}); err != nil {
+			s.logger.Warn("sign-in name not recorded", "user_id", userID)
+			return
 		}
 	}
-	if err == nil && st.IdentityName == name {
+	chosen := ""
+	if st.SenderName != nil {
+		chosen = *st.SenderName
+	}
+	if !s.multiTenant() || (claim == "" && chosen == "") {
 		return
 	}
-	if err := config.UpdateUserSettings(path, func(st *config.UserSettings) error {
-		st.IdentityName = name
+	s.nameChecks.Add(1)
+	go func() {
+		defer s.nameChecks.Done()
+		s.recheckSenderNames(userID, claim, chosen)
+	}()
+}
+
+// recheckSenderNames asks the reserved-name check about a sign-in's claim and
+// the user's chosen name, and stores only what it learned:
+//   - claim approved: it becomes IdentityName; refused: IdentityName is "";
+//     unavailable: nothing changes (an approved name stays in use, a pending
+//     one stays pending and the next sign-in asks again);
+//   - chosen refused: SenderNameRefused, so it is no longer used and the
+//     settings say so; approved again: cleared; unavailable: nothing changes.
+//
+// A result is stored only while it is still about what is stored (the same
+// claim, the same chosen name) and the account still exists, so a late answer
+// for an old claim or an erased account writes nothing.
+// ponytail: an unavailable check is retried at the next sign-in, not on a
+// timer; a backoff retry would be the upgrade if sign-ins turn out too rare.
+func (s *Server) recheckSenderNames(userID, claim, chosen string) {
+	claimOK, claimKnown := s.senderNameVerdict(userID, claim, "identity_name")
+	chosenOK, chosenKnown := s.senderNameVerdict(userID, chosen, "sender_name")
+	if !claimKnown && !chosenKnown {
+		return
+	}
+	// An erased account's directory is gone, and UpdateUserSettings would
+	// create it again.
+	// ponytail: an erasure between this check and the write can leave one
+	// settings file behind; a per-account erase lock would close that window.
+	if _, err := os.Stat(s.userConfigDir(userID)); err != nil {
+		return
+	}
+	if err := config.UpdateUserSettings(s.userSettingsPath(userID), func(st *config.UserSettings) error {
+		if claimKnown && st.IdentityClaim == claim {
+			st.IdentityName = ""
+			if claimOK {
+				st.IdentityName = claim
+			}
+		}
+		if chosenKnown && st.SenderName != nil && *st.SenderName == chosen {
+			st.SenderNameRefused = !chosenOK
+		}
 		return nil
 	}); err != nil {
-		s.logger.Warn("sign-in name not recorded", "user_id", userID)
+		s.logger.Warn("sender name check not recorded", "user_id", userID)
+	}
+}
+
+// senderNameVerdict reports whether name passed the reserved-name check
+// (allowed) and whether the check answered at all (known); "" has nothing to
+// check. A refusal is ErrNameUnavailable or ErrInvalidName; anything else,
+// the service or its directory unreachable included, is not an answer.
+func (s *Server) senderNameVerdict(userID, name, field string) (allowed, known bool) {
+	if name == "" {
+		return false, false
+	}
+	// The sign-in carries no request context down here; the check bounds
+	// itself (tenancy's nameCheckTimeout).
+	decision, err := s.checkSenderName(context.Background(), userID, name)
+	switch {
+	case err == nil:
+		s.auditNameDecision(decision, field, userID)
+		return true, true
+	case errors.Is(err, tenancy.ErrNameUnavailable), errors.Is(err, tenancy.ErrInvalidName):
+		return false, true
+	default:
+		return false, false
 	}
 }
 
@@ -327,15 +403,22 @@ func checkDeliveryName(delivery string, personal bool, allowed string) error {
 // hasCommentOrGroup reports an RFC 5322 comment or group, a "(" or ":"
 // outside a quoted string: old-style places for a display name that no client
 // of ours writes, and that net/mail drops ("Name: a@b;" parses with no name).
+// A ":" inside a domain literal ("a@[IPv6:2001:db8::1]") is part of the address.
 func hasCommentOrGroup(v string) bool {
-	quoted := false
+	quoted, literal := false, false
 	for i := 0; i < len(v); i++ {
 		switch c := v[i]; {
 		case quoted && c == '\\':
 			i++
-		case c == '"':
-			quoted = !quoted
-		case !quoted && (c == '(' || c == ':'):
+		case quoted:
+			quoted = c != '"'
+		case c == '"' && !literal:
+			quoted = true
+		case c == '[':
+			literal = true
+		case c == ']':
+			literal = false
+		case c == '(' || (c == ':' && !literal):
 			return true
 		}
 	}

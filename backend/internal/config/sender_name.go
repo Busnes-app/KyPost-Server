@@ -72,11 +72,15 @@ func blankLetter(r rune) bool {
 
 // EffectiveSenderName is the name the user's mail carries beside their own
 // primary address: their own choice when they made one ("" is address only),
-// else KyIdentity's name for them. A stored value that no longer passes
-// CleanSenderName (edited on disk, or a rule tightened since) is not used.
+// else KyIdentity's approved name for them. A stored value that no longer
+// passes CleanSenderName (edited on disk, or a rule tightened since), or a
+// choice a later check refused, is not used.
 func (s UserSettings) EffectiveSenderName() string {
 	raw := s.IdentityName
 	if s.SenderName != nil {
+		if s.SenderNameRefused {
+			return ""
+		}
 		raw = *s.SenderName
 	}
 	name, err := CleanSenderName(raw)

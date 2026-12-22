@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -75,6 +76,21 @@ func TestSenderNameSetting(t *testing.T) {
 	if _, v := call(http.MethodGet, ""); v.Name == nil || *v.Name != "" || v.Effective != "" {
 		t.Fatalf("address only did not survive a reload: %+v", v)
 	}
+	// A typed name a later check refused is shown as refused; choosing a
+	// name again (checked as it is saved) clears that.
+	if err := config.UpdateUserSettings(srv.userSettingsPath(u.ID), func(st *config.UserSettings) error {
+		chosen := "Ada Byron"
+		st.SenderName, st.SenderNameRefused = &chosen, true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, v := call(http.MethodGet, ""); !v.NameRefused || v.Effective != "" {
+		t.Fatalf("refused later: %+v", v)
+	}
+	if code, v := call(http.MethodPut, `{"name":"Ada Byron"}`); code != 200 || v.NameRefused || v.Effective != "Ada Byron" {
+		t.Fatalf("chosen again: %d %+v", code, v)
+	}
 	if code, v := call(http.MethodPut, `{"name":null}`); code != 200 || v.Name != nil || v.Effective != "Ada Lovelace" {
 		t.Fatalf("back to the sign-in name: %d %+v", code, v)
 	}
@@ -109,6 +125,7 @@ func TestSignInRecordsIdentityName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, w.Body.String())
 	}
+	s.nameChecks.Wait()
 	st, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
 	if err != nil || st.IdentityName != "Ada Lovelace" || st.EffectiveSenderName() != "Ada Lovelace" {
 		t.Fatalf("identity name %q effective %q: %v", st.IdentityName, st.EffectiveSenderName(), err)
@@ -153,19 +170,24 @@ func TestHostedSignInNameIsChecked(t *testing.T) {
 		}
 		return from.Name
 	}
-	fx.srv.rememberIdentityName(fx.a.ID, "Ada Lovelace")
+	signIn := func(claim string) {
+		t.Helper()
+		fx.srv.rememberIdentityName(fx.a.ID, claim)
+		fx.srv.nameChecks.Wait()
+	}
+	signIn("Ada Lovelace")
 	if got := named(); got != "Ada Lovelace" {
 		t.Fatalf("allowed sign-in name: From named %q", got)
 	}
-	fx.srv.rememberIdentityName(fx.a.ID, "KyPost Support")
+	signIn("KyPost Support")
 	if got := named(); got != "" {
 		t.Fatalf("refused sign-in name reached From: %q", got)
 	}
-	fx.srv.rememberIdentityName(fx.a.ID, "KyPost Support")
+	signIn("KyPost Support")
 	mu.Lock()
 	unavailable = true
 	mu.Unlock()
-	fx.srv.rememberIdentityName(fx.a.ID, "Ada Byron")
+	signIn("Ada Byron")
 	if got := named(); got != "" {
 		t.Fatalf("an unchecked sign-in name reached From: %q", got)
 	}
@@ -173,6 +195,202 @@ func TestHostedSignInNameIsChecked(t *testing.T) {
 	defer mu.Unlock()
 	if want := []string{"Ada Lovelace", "KyPost Support", "KyPost Support", "Ada Byron"}; strings.Join(asked, "|") != strings.Join(want, "|") {
 		t.Fatalf("checks %q, want %q", asked, want)
+	}
+}
+
+// The sign-in name check runs in the background on every sign-in, and the
+// sign-in never waits for it: a slow or unavailable service delays nothing.
+// A new name is not used until approved; an approved one that is later
+// refused stops being used, while an unavailable check keeps it; a late
+// answer about an old claim, or for an erased account, writes nothing; a name
+// typed in the settings is rechecked the same way.
+func TestSignInNameIsCheckedInTheBackground(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	var mu sync.Mutex
+	verdict := map[string]int{} // name -> HTTP status; 0 allows
+	gates := map[string]chan struct{}{}
+	arrived := make(chan string, 8)
+	namePolicyFixture(t, fx.srv, func(w http.ResponseWriter, check suiteNameRequest) {
+		name := check.Claims[0].Value
+		mu.Lock()
+		gate, status := gates[name], verdict[name]
+		mu.Unlock()
+		if gate != nil {
+			arrived <- name
+			<-gate
+		}
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		allowTestName(w, check)
+	})
+	// Runs before the fixture's own cleanup, which waits for held requests.
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for name, gate := range gates {
+			close(gate)
+			delete(gates, name)
+		}
+	})
+	waitArrived := func(name string) {
+		t.Helper()
+		select {
+		case got := <-arrived:
+			if got != name {
+				t.Fatalf("check for %q arrived, want %q", got, name)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the check for %q never reached the service", name)
+		}
+	}
+	set := func(name string, status int) {
+		mu.Lock()
+		verdict[name] = status
+		mu.Unlock()
+	}
+	hold := func(name string) chan struct{} {
+		gate := make(chan struct{})
+		mu.Lock()
+		gates[name] = gate
+		mu.Unlock()
+		return gate
+	}
+	release := func(name string) {
+		mu.Lock()
+		close(gates[name])
+		delete(gates, name)
+		mu.Unlock()
+	}
+	settings := func() config.UserSettings {
+		t.Helper()
+		st, err := config.LoadUserSettings(fx.srv.userSettingsPath(fx.a.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	signIn := func(claim string) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fx.srv.rememberIdentityName(fx.a.ID, claim)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the sign-in waited for the name check")
+		}
+	}
+
+	// Slow: the sign-in returns at once; the new name waits for approval.
+	hold("Ada Lovelace")
+	signIn("Ada Lovelace")
+	waitArrived("Ada Lovelace")
+	if got := settings().EffectiveSenderName(); got != "" {
+		t.Fatalf("a name used before its check answered: %q", got)
+	}
+	release("Ada Lovelace")
+	fx.srv.nameChecks.Wait()
+	if got := settings().EffectiveSenderName(); got != "Ada Lovelace" {
+		t.Fatalf("approved name not used: %q", got)
+	}
+
+	// Unchanged and unavailable: the approved name stays in use.
+	set("Ada Lovelace", http.StatusServiceUnavailable)
+	signIn("Ada Lovelace")
+	fx.srv.nameChecks.Wait()
+	if got := settings().EffectiveSenderName(); got != "Ada Lovelace" {
+		t.Fatalf("an unavailable check dropped an approved name: %q", got)
+	}
+	// Approved, then refused: no longer used.
+	set("Ada Lovelace", http.StatusConflict)
+	signIn("Ada Lovelace")
+	fx.srv.nameChecks.Wait()
+	if got := settings().EffectiveSenderName(); got != "" {
+		t.Fatalf("a refused name still used: %q", got)
+	}
+
+	// New and unavailable: pending (address only) until a later sign-in approves it.
+	set("Ada Byron", http.StatusServiceUnavailable)
+	signIn("Ada Byron")
+	fx.srv.nameChecks.Wait()
+	if st := settings(); st.EffectiveSenderName() != "" || st.IdentityClaim != "Ada Byron" {
+		t.Fatalf("pending name: effective %q, claim %q", st.EffectiveSenderName(), st.IdentityClaim)
+	}
+	set("Ada Byron", 0)
+	signIn("Ada Byron")
+	fx.srv.nameChecks.Wait()
+	if got := settings().EffectiveSenderName(); got != "Ada Byron" {
+		t.Fatalf("pending name not approved at the next sign-in: %q", got)
+	}
+
+	// A late answer about an old claim writes nothing.
+	hold("Old Name")
+	signIn("Old Name")
+	waitArrived("Old Name")
+	signIn("New Name")
+	deadline := time.Now().Add(10 * time.Second)
+	for settings().EffectiveSenderName() != "New Name" {
+		if time.Now().After(deadline) {
+			t.Fatal("the newer claim was never approved")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	release("Old Name")
+	fx.srv.nameChecks.Wait()
+	if st := settings(); st.EffectiveSenderName() != "New Name" || st.IdentityClaim != "New Name" {
+		t.Fatalf("a late answer for an old claim was stored: %+v", st.IdentityClaim)
+	}
+
+	// A changed claim is not used until approved, even with an approved one before it.
+	hold("Newer Name")
+	signIn("Newer Name")
+	waitArrived("Newer Name")
+	if got := settings().EffectiveSenderName(); got != "" {
+		t.Fatalf("while a changed claim is checked, From carried %q", got)
+	}
+	release("Newer Name")
+	fx.srv.nameChecks.Wait()
+	signIn("New Name")
+	fx.srv.nameChecks.Wait()
+
+	// A name typed in the settings is rechecked at sign-in.
+	setSenderName(t, fx.srv, fx.a.ID, "Ada Typed")
+	set("Ada Typed", http.StatusConflict)
+	signIn("New Name")
+	fx.srv.nameChecks.Wait()
+	var view senderNameView
+	req := httptest.NewRequest(http.MethodGet, "/api/mail/sender-name", nil)
+	authRequestAs(fx.srv, req, fx.a.ID)
+	rec := httptest.NewRecorder()
+	fx.srv.routes().ServeHTTP(rec, req)
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &view) != nil || !view.NameRefused || view.Effective != "" || view.Name == nil || *view.Name != "Ada Typed" {
+		t.Fatalf("a typed name refused later: %d %s", rec.Code, rec.Body.String())
+	}
+	set("Ada Typed", 0)
+	signIn("New Name")
+	fx.srv.nameChecks.Wait()
+	if st := settings(); st.SenderNameRefused || st.EffectiveSenderName() != "Ada Typed" {
+		t.Fatalf("a typed name approved again: refused %v, effective %q", st.SenderNameRefused, st.EffectiveSenderName())
+	}
+
+	// An erased account: a late answer recreates nothing.
+	hold("Last Name")
+	signIn("Last Name")
+	waitArrived("Last Name") // past the account lookup: only the guards stop the write
+	if _, err := fx.srv.users.RemoveUsers([]string{fx.a.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(fx.srv.userConfigDir(fx.a.ID)); err != nil {
+		t.Fatal(err)
+	}
+	release("Last Name")
+	fx.srv.nameChecks.Wait()
+	if _, err := os.Stat(fx.srv.userConfigDir(fx.a.ID)); !os.IsNotExist(err) {
+		t.Fatal("a late name check recreated an erased account's settings:", err)
 	}
 }
 
@@ -444,6 +662,9 @@ func TestCheckDeliveryName(t *testing.T) {
 	for name, delivery := range map[string]string{
 		"plain Reply-To":           with("alice@example.com", "Reply-To: ada@example.net, b@example.net\r\n"),
 		"parenthesis inside quote": with("\"Ada (Sales)\" <alice@example.com>", ""),
+		"IPv6 literal From":        with("alice@[IPv6:2001:db8::1]", ""),
+		"named IPv6 literal From":  with("\"Ada\" <alice@[IPv6:2001:db8::1]>", ""),
+		"IPv6 literal Reply-To":    with("alice@example.com", "Reply-To: ada@[IPv6:2001:db8::1]\r\n"),
 		"escaped quote, then (":    with("\"Ada \\\" (x)\" <alice@example.com>", ""),
 	} {
 		want := ""
@@ -459,7 +680,10 @@ func TestCheckDeliveryName(t *testing.T) {
 		t.Error("an encoded name that is not the user's:", err)
 	}
 	encrypted := scheduledPGPDelivery("alice@example.com", time.Now())
-	for _, from := range []string{"<alice@example.com>", "\"\" <alice@example.com>", "=?utf-8?q?Ada?= <alice@example.com>", "Team: alice@example.com;", "alice@example.com (Ada)"} {
+	if err := checkDeliveryName(strings.Replace(encrypted, "From: alice@example.com\r\n", "From: alice@[IPv6:2001:db8::1]\r\n", 1), true, "Ada"); err != nil {
+		t.Error("encrypted From with an IPv6 literal refused:", err)
+	}
+	for _, from := range []string{"\"alice\"@example.com", "<alice@example.com>", "\"\" <alice@example.com>", "=?utf-8?q?Ada?= <alice@example.com>", "Team: alice@example.com;", "alice@example.com (Ada)"} {
 		withFrom := strings.Replace(encrypted, "From: alice@example.com\r\n", "From: "+from+"\r\n", 1)
 		if err := checkDeliveryName(withFrom, true, "Ada"); err == nil {
 			t.Errorf("encrypted From %q accepted", from)
