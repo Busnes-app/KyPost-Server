@@ -166,7 +166,7 @@ func ReplyThreading(messageID, references, inReplyTo string) (string, []string) 
 }
 
 // Threading bounds (database redesign spec §4.3): the header bytes scanned for
-// one message, and the parents kept. threadIDPattern bounds one id at 512 bytes.
+// one message, and the parents kept.
 const (
 	maxThreadHeaderBytes = 64 << 10
 	maxThreadRefs        = 64
@@ -174,15 +174,19 @@ const (
 
 // threadIDPattern is a msg-id as conversation grouping has always matched it
 // (anything but space and angle brackets between "<" and ">", with or without
-// "@"), at most 512 bytes. RE2: linear in its input, with no backtracking.
+// "@"). RE2: linear in its input, with no backtracking. Its bound counts
+// characters, so ThreadIDs also drops a match over maxThreadIDBytes.
 var threadIDPattern = regexp.MustCompile(`<[^<>\s]{1,510}>`)
+
+const maxThreadIDBytes = 512
 
 // ThreadIDs canonicalises a message's threading headers for conversation
 // grouping: its own id (the first msg-id of Message-ID) and its parents (the
-// msg-ids of In-Reply-To, then References), the part after an id's last "@"
-// lowercased, parents deduplicated and capped at maxThreadRefs. Message-ID and
-// In-Reply-To are read from their start and References from its end (oldest
-// first, so its newest ids and a reply's direct parent come last), sharing
+// msg-ids of In-Reply-To, then References, each at most 512 bytes), the ASCII
+// letters after an id's last "@" lowercased, parents deduplicated and capped
+// at maxThreadRefs. Message-ID and In-Reply-To are read from their start and
+// References from its end (oldest first, so its newest ids and a reply's
+// direct parent come last), sharing
 // maxThreadHeaderBytes; References' first id (the thread root) is also read
 // from its first 512 bytes. Past the cap, In-Reply-To and the root stay and
 // the newest References fill the rest. Anything that is not a msg-id is
@@ -192,11 +196,20 @@ var threadIDPattern = regexp.MustCompile(`<[^<>\s]{1,510}>`)
 func ThreadIDs(messageID, inReplyTo, references string) (own string, parents []string) {
 	budget := maxThreadHeaderBytes
 	canon := func(value string, n int) []string {
-		ids := threadIDPattern.FindAllString(value, n)
-		for i, id := range ids {
-			if at := strings.LastIndexByte(id, '@'); at >= 0 {
-				ids[i] = id[:at] + strings.ToLower(id[at:])
+		var ids []string
+		for _, id := range threadIDPattern.FindAllString(value, n) {
+			if len(id) > maxThreadIDBytes {
+				continue
 			}
+			// ASCII letters only: every other byte, valid UTF-8 or not, stays
+			// as sent, so lowercasing never changes an id's length.
+			b := []byte(id)
+			for i := strings.LastIndexByte(id, '@') + 1; i > 0 && i < len(b); i++ {
+				if 'A' <= b[i] && b[i] <= 'Z' {
+					b[i] += 'a' - 'A'
+				}
+			}
+			ids = append(ids, string(b))
 		}
 		return ids
 	}

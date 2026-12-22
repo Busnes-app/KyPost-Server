@@ -292,10 +292,18 @@ func (s *Server) handleInboxConversations(w http.ResponseWriter, r *http.Request
 		folder = "INBOX"
 	}
 	for _, sent := range sentFoldersBesides(ctx, client, folder) {
-		// A Sent folder that does not exist or will not list adds no replies.
-		if more, err := listThreadMembers(ctx, client, ver, sent, limit); err == nil {
-			members = append(members, more...)
+		more, err := listThreadMembers(ctx, client, ver, sent, limit)
+		if err != nil && ver >= 0 {
+			// The shared layout lists an absent folder as empty, so an error
+			// here is a database or storage failure, never "no Sent folder":
+			// answering without those replies would hide it.
+			http.Error(w, "failed to fetch sent mail", http.StatusBadGateway)
+			return
 		}
+		// Elsewhere (IMAP, today's layout) a Sent folder that does not exist
+		// or will not list adds no replies: an outside server's odd Sent
+		// folder must not break the inbox.
+		members = append(members, more...)
 	}
 	groups, err := groupThreads(ctx, members)
 	if err != nil {

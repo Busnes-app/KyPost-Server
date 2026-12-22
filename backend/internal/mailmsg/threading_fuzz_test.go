@@ -68,11 +68,13 @@ func FuzzReplyThreading(f *testing.F) {
 
 // FuzzThreadIDs: whatever the three sender-controlled values, only whole
 // msg-ids come out, at most 512 bytes each and maxThreadRefs parents, unique,
-// lowercase after their last "@".
+// with no ASCII capital after their last "@".
 func FuzzThreadIDs(f *testing.F) {
 	f.Add("<a@X.test>", "<b@x.test>", "<a@x.test> <b@x.test>")
 	f.Add("(comment <c@x.test>) <d@x.test>", "", "<<>@>")
 	f.Add(strings.Repeat("<", 1000), strings.Repeat("@>", 1000), "\x00<\xff@x>")
+	f.Add("<"+strings.Repeat("é", 300)+"@x.test>", "<a@"+strings.Repeat("\xff", 400)+">", "<"+strings.Repeat("語", 170)+"@X.TEST>")
+	f.Add("<a@\xffX\xc3>", "<Ä@Ä.TEST>", strings.Repeat("<b@"+strings.Repeat("\xfe", 505)+">", 70))
 	f.Fuzz(func(t *testing.T, messageID, inReplyTo, references string) {
 		own, parents := ThreadIDs(messageID, inReplyTo, references)
 		if len(parents) > maxThreadRefs {
@@ -84,7 +86,7 @@ func FuzzThreadIDs(f *testing.F) {
 				continue
 			}
 			at := strings.LastIndexByte(id, '@')
-			if !wholeThreadID.MatchString(id) || len(id) > 512 || at >= 0 && id[at:] != strings.ToLower(id[at:]) {
+			if !wholeThreadID.MatchString(id) || len(id) > 512 || at >= 0 && strings.ContainsAny(id[at:], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
 				t.Fatalf("not a canonical msg-id: %q", id)
 			}
 			if i > 0 {

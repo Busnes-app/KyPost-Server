@@ -124,4 +124,17 @@ func TestThreadIDs(t *testing.T) {
 	if own, _ := ThreadIDs("<"+strings.Repeat("a", 505)+"@x.test>", "", ""); own != "" {
 		t.Fatalf("oversized id kept: %q", own)
 	}
+	// The bound is in bytes, whatever the characters: 300 two-byte letters
+	// match the pattern's 510 but are 600 bytes.
+	if own, parents := ThreadIDs("<"+strings.Repeat("é", 300)+"@x.test>", "<"+strings.Repeat("é", 250)+"@x.test>", ""); own != "" || len(parents) != 1 || len(parents[0]) != 509 {
+		t.Fatalf("multi-byte bound: %q %q", own, parents)
+	}
+	// Only ASCII letters are lowercased: other bytes, valid or not, stay as sent
+	// (strings.ToLower would turn each invalid byte into three).
+	if own, _ := ThreadIDs("<Ä@Ä.TEST\xff>", "", ""); own != "<Ä@Ä.test\xff>" {
+		t.Fatalf("non-ASCII domain: %q", own)
+	}
+	if own, _ := ThreadIDs("<a@"+strings.Repeat("\xff", 505)+">", "", ""); len(own) != 509 {
+		t.Fatalf("invalid bytes grew: %d bytes", len(own))
+	}
 }

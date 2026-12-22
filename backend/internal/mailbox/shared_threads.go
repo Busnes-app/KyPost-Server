@@ -368,6 +368,7 @@ func (s *Store) BackfillThreadsShared(ctx context.Context) (ThreadBackfill, erro
 			// needs the row to still name the body read: every body writer
 			// locks the message row, so the pointer is re-read after taking
 			// that lock, in a statement of its own (a fresh snapshot).
+			var wrote int64
 			if err := s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
 				guard, args := "", []any{s.org(), s.mbx(), d.id, ver, own, parents}
 				if b.lost != "" {
@@ -382,16 +383,16 @@ func (s *Store) BackfillThreadsShared(ctx context.Context) (ThreadBackfill, erro
 				}
 				tag, err := tx.Exec(ctx, `UPDATE kypost_mail.messages SET thread_key_ver = $4, thread_own = $5, thread_refs = $6
  WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND body_state > 0 AND thread_key_ver < $4`+guard, args...)
-				if err != nil {
-					return err
-				}
-				done.Rewritten += int(tag.RowsAffected())
-				if b.lost != "" && tag.RowsAffected() == 1 {
-					done.Lost = append(done.Lost, LostBody{ID: d.id, Reason: b.lost})
-				}
-				return nil
+				wrote = tag.RowsAffected()
+				return err
 			}); err != nil {
 				return done, err
+			}
+			// Counted once committed: a failed commit rolled the row back, and
+			// the retry reports it.
+			done.Rewritten += int(wrote)
+			if b.lost != "" && wrote == 1 {
+				done.Lost = append(done.Lost, LostBody{ID: d.id, Reason: b.lost})
 			}
 		}
 	}

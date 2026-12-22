@@ -3,10 +3,14 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
@@ -137,7 +141,8 @@ func todayMembers(t *testing.T, c imapadapter.Client, members []threadMember) []
 
 // Tokens and header lines group as today's grouping did for References that
 // are folded, commented, malformed, past 64 ids (the newest end and the root
-// kept) or past 64 KiB, and for ids without "@".
+// kept) or past 64 KiB, and for ids without "@" or of non-ASCII characters
+// under the 512-byte bound.
 func TestThreadIDsGroupLikeToday(t *testing.T) {
 	sharedv2test.Setup(t)
 	ctx := context.Background()
@@ -164,10 +169,12 @@ func TestThreadIDsGroupLikeToday(t *testing.T) {
 		"Subject: long 1\r\nMessage-ID: <long@x.test>",                                             // 12
 		"Subject: long 2\r\nReferences: " + huge.String() + "<long@x.test>",                        // 13
 		"Subject: alone\r\nMessage-ID: <alone@x.test>\r\nReferences: <nobody@x.test>",              // 14
+		"Subject: wide 1\r\nMessage-ID: <" + strings.Repeat("é", 200) + "@bücher.test>",            // 15
+		"Subject: wide 2\r\nIn-Reply-To: <" + strings.Repeat("é", 200) + "@bücher.test>",           // 16
 	} {
 		addThreadMsg(t, s, "INBOX", h)
 	}
-	want := [][]int{{1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10, 11}, {12, 13}, {14}}
+	want := [][]int{{1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10, 11}, {12, 13}, {14}, {15, 16}}
 	members, err := listThreadMembers(ctx, headersOnly{c}, -1, "INBOX", 50)
 	if err != nil {
 		t.Fatal(err)
@@ -206,5 +213,75 @@ func TestThreadListingPinsOneVersion(t *testing.T) {
 	}
 	if got := sortedGroups(groupFor(t, append(inbox, sent...))); len(got) != 1 || len(got[0]) != 2 {
 		t.Fatalf("split across a rotation: %v", got)
+	}
+	// The shared layout lists an absent folder as empty, not as an error.
+	if absent, err := listThreadMembers(ctx, c, ver, "Sent Items", 50); err != nil || len(absent) != 0 {
+		t.Fatalf("absent folder: %v, %v", absent, err)
+	}
+}
+
+// tokenSource is a mail client keeping threading ids: its Sent folder is
+// absent (lists empty) unless sentErr, which its ids then fail with, as a
+// body that will not read does.
+type tokenSource struct {
+	*fakeMailClient
+	sentErr error
+}
+
+func (f tokenSource) ListOverviews(ctx context.Context, folder string, limit int) ([]imapadapter.Overview, error) {
+	if folder == "Sent" && f.sentErr == nil {
+		return []imapadapter.Overview{}, nil
+	}
+	return f.fakeMailClient.ListOverviews(ctx, folder, limit)
+}
+
+func (tokenSource) ThreadVersion(context.Context) (int, error) { return 1, nil }
+
+func (f tokenSource) ThreadIDs(_ context.Context, _ int, folder string, _ []int) (map[int]mailbox.ThreadIDs, error) {
+	if folder == "Sent" && f.sentErr != nil {
+		return nil, f.sentErr
+	}
+	return map[int]mailbox.ThreadIDs{}, nil
+}
+
+// sentFails is an IMAP-style client whose Sent folder will not list.
+type sentFails struct{ *fakeMailClient }
+
+func (f sentFails) ListOverviews(ctx context.Context, folder string, limit int) ([]imapadapter.Overview, error) {
+	if folder == "Sent" {
+		return nil, errors.New("NO [NONEXISTENT] Unknown Mailbox")
+	}
+	return f.fakeMailClient.ListOverviews(ctx, folder, limit)
+}
+
+// On the shared layout a storage error in a Sent folder fails the request,
+// and an absent Sent folder does not; elsewhere a Sent folder that will not
+// list is skipped, as before.
+func TestConversationsSentFolderErrors(t *testing.T) {
+	for name, c := range map[string]struct {
+		client func(*fakeMailClient) imapadapter.Client
+		want   int
+	}{
+		"shared storage error": {func(f *fakeMailClient) imapadapter.Client {
+			return tokenSource{f, errors.New("mailbox body unavailable: connection reset")}
+		}, http.StatusBadGateway},
+		"shared absent Sent":      {func(f *fakeMailClient) imapadapter.Client { return tokenSource{fakeMailClient: f} }, http.StatusOK},
+		"IMAP Sent will not list": {func(f *fakeMailClient) imapadapter.Client { return sentFails{f} }, http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeMailClient{overviews: []imapadapter.Overview{{UID: 1, MessageID: "1", Subject: "Plan", AtUTC: threadDay0.Format(time.RFC3339)}},
+				headerLines: map[int][]string{1: {"Message-ID: <a@x>"}}}
+			srv, userID := mailBodyServer(t, fake)
+			srv.userMu.Lock()
+			srv.userMail[userID].client = c.client(fake)
+			srv.userMu.Unlock()
+			req := httptest.NewRequest(http.MethodGet, "/api/inbox/conversations", nil)
+			authRequestAs(srv, req, userID)
+			rec := httptest.NewRecorder()
+			srv.routes().ServeHTTP(rec, req)
+			if rec.Code != c.want {
+				t.Fatalf("status %d, want %d: %s", rec.Code, c.want, rec.Body.String())
+			}
+		})
 	}
 }

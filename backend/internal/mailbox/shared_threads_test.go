@@ -698,3 +698,47 @@ func TestSharedThreadUnparseableStaleRow(t *testing.T) {
 		t.Fatal("unparseable row not unknown at the new version")
 	}
 }
+
+// A loss is reported only once its write commits: a commit refused once
+// reports nothing, and the retry reports it exactly once.
+func TestSharedThreadLossReportedAfterCommit(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	mailbox.FakeObjectBodiesForTest(t)
+	s := sharedStore(t, "mbxA")
+	appendThread(t, s, threadMsg("<a@x.test>", "", "a"))
+	var part string
+	if err := e.Super.QueryRow(ctx, `SELECT tableoid::regclass::text FROM kypost_mail.messages WHERE mailbox_id = 'mbxA' AND id = 1`).Scan(&part); err != nil {
+		t.Fatal(err)
+	}
+	// A deferred constraint trigger on the row's partition refuses the first
+	// commit that marks it unknown (a sequence, so the refusal itself is not
+	// rolled back with it).
+	if _, err := e.Super.Exec(ctx, `CREATE SEQUENCE public.refuse_once;
+CREATE FUNCTION public.refuse_once() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $fn$
+BEGIN
+    IF pg_catalog.nextval('public.refuse_once') = 1 THEN
+        RAISE EXCEPTION 'commit refused once';
+    END IF;
+    RETURN NULL;
+END
+$fn$;
+CREATE CONSTRAINT TRIGGER refuse_once AFTER UPDATE ON `+part+` DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW WHEN (NEW.thread_refs IS NULL AND NEW.body_state > 0) EXECUTE FUNCTION public.refuse_once();
+DELETE FROM kypost_mail.message_bodies WHERE mailbox_id = 'mbxA' AND message_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RotateThreadKeyShared(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.BackfillThreadsShared(ctx)
+	if err == nil || !strings.Contains(err.Error(), "commit refused once") || res.Rewritten != 0 || len(res.Lost) != 0 {
+		t.Fatalf("refused commit: %+v, %v", res, err)
+	}
+	if res, err := s.BackfillThreadsShared(ctx); err != nil || res.Rewritten != 1 || !slices.Equal(res.Lost, []mailbox.LostBody{{ID: 1, Reason: "missing"}}) {
+		t.Fatalf("retry: %+v, %v", res, err)
+	}
+	if res, err := s.BackfillThreadsShared(ctx); err != nil || res.Rewritten != 0 || len(res.Lost) != 0 {
+		t.Fatalf("pass after the retry: %+v, %v", res, err)
+	}
+}
