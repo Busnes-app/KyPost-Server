@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -56,8 +58,7 @@ func TestQuietMailboxSkippedUntilItChanges(t *testing.T) {
 }
 
 // An idle mailbox writes nothing to its state on a full pass, and the poll cycle in
-// the daemon's health says the poller is current. A mailbox whose pass fails is
-// reported as lagging once the threshold is over.
+// the daemon's health vouches for it. One failed pass, and it does not.
 func TestIdleTickWritesNothingAndPublishesThePollCycle(t *testing.T) {
 	p, _, u, _ := nativeMailboxFixture(t)
 	polled, _ := quietHarness(t, p, u)
@@ -86,50 +87,55 @@ func TestIdleTickWritesNothingAndPublishesThePollCycle(t *testing.T) {
 	}
 	st := p.health.GetStatus()
 	cycle, err := time.Parse(time.RFC3339, st.PollCycleUTC)
-	if err != nil || time.Since(cycle) > 5*time.Second || len(st.PollLagging) != 0 {
-		t.Fatalf("poll cycle %q lagging %v", st.PollCycleUTC, st.PollLagging)
+	if err != nil || time.Since(cycle) > 5*time.Second || slices.Contains(st.PollMissed, u.ID) {
+		t.Fatalf("poll cycle %q missed %v", st.PollCycleUTC, st.PollMissed)
 	}
 
-	// The passes fail from here on: within the threshold nobody lags, after it the user does.
 	p.forgetQuiet()
-	p.nativeMail = false
+	p.nativeMail = false // both mailboxes fail
 	p.tick()
-	if st := p.health.GetStatus(); len(st.PollLagging) != 0 {
-		t.Fatalf("lagging at once: %v", st.PollLagging)
+	if st := p.health.GetStatus(); !slices.Contains(st.PollMissed, u.ID) || st.PollMissedMore {
+		t.Fatalf("missed %v more %v after one failed pass, want the user", st.PollMissed, st.PollMissedMore)
 	}
-	p.pollDoneMu.Lock()
-	for k := range p.pollDone {
-		p.pollDone[k] = time.Now().Add(-time.Hour)
-	}
-	p.pollDoneMu.Unlock()
+	p.nativeMail = true
 	p.tick()
-	if st := p.health.GetStatus(); len(st.PollLagging) != 1 || st.PollLagging[0] != u.ID || st.PollLaggingMore {
-		t.Fatalf("lagging %v more %v, want the user", st.PollLagging, st.PollLaggingMore)
+	if st := p.health.GetStatus(); slices.Contains(st.PollMissed, u.ID) {
+		t.Fatalf("missed %v after a good pass", st.PollMissed)
 	}
 }
 
-// The lagging list holds each user once, counts a mailbox never passed from the
-// poller's start, forgets a mailbox no longer polled, and says when it was cut.
-func TestPollLagging(t *testing.T) {
-	now := time.Now()
-	seen := []polledMailbox{{"a", "a"}, {"a", "a/x"}, {"b", "b"}, {"c", "c"}}
-	done := map[string]time.Time{"a": now.Add(-time.Hour), "a/x": now.Add(-time.Hour), "b": now, "gone": now}
-	kept, lagging, more := pollLagging(seen, done, now.Add(-time.Minute), now, 5*time.Minute)
-	if len(lagging) != 1 || lagging[0] != "a" || more || len(kept) != 3 {
-		t.Fatalf("kept %v lagging %v more %v", kept, lagging, more)
+// A mailbox whose IMAP settings are gone is not vouched for from the next tick on.
+func TestPollCycleMissesAMailboxWithoutSettings(t *testing.T) {
+	p, u := newTickTestPoller(t, &scriptedMailbox{})
+	p.tickSem = make(chan struct{}, 1)
+	p.tickSem <- struct{}{}
+	if err := os.WriteFile(p.userIMAPConfigPath(u.ID), []byte("test client"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if _, lagging, _ = pollLagging(seen, done, now.Add(-time.Hour), now, 5*time.Minute); len(lagging) != 2 {
-		t.Fatalf("a mailbox never passed: %v", lagging)
+	p.tick()
+	if st := p.health.GetStatus(); st.PollCycleUTC == "" || slices.Contains(st.PollMissed, u.ID) {
+		t.Fatalf("cycle %q missed %v after a good poll", st.PollCycleUTC, st.PollMissed)
 	}
-	for n, cut := range map[int]bool{health.MaxPollLagging: false, health.MaxPollLagging + 1: true} {
-		seen = seen[:0]
-		for i := range n {
-			id := strconv.Itoa(i)
-			seen = append(seen, polledMailbox{id, id}, polledMailbox{id, id + "/x"})
-		}
-		if _, lagging, more := pollLagging(seen, nil, now.Add(-time.Hour), now, 5*time.Minute); len(lagging) != health.MaxPollLagging || more != cut {
-			t.Fatalf("%d users: %d listed, more %v", n, len(lagging), more)
-		}
+	if err := os.Remove(p.userIMAPConfigPath(u.ID)); err != nil {
+		t.Fatal(err)
+	}
+	p.tick()
+	if st := p.health.GetStatus(); !slices.Contains(st.PollMissed, u.ID) {
+		t.Fatalf("missed %v without settings, want the user", st.PollMissed)
+	}
+}
+
+func TestCutMissed(t *testing.T) {
+	missed := map[string]bool{}
+	for i := range health.MaxPollMissed {
+		missed[strconv.Itoa(i)] = true
+	}
+	if ids, more := cutMissed(missed); len(ids) != health.MaxPollMissed || more {
+		t.Fatalf("%d listed, more %v", len(ids), more)
+	}
+	missed["one more"] = true
+	if ids, more := cutMissed(missed); len(ids) != health.MaxPollMissed || !more {
+		t.Fatalf("%d listed, more %v, want the list cut", len(ids), more)
 	}
 }
 

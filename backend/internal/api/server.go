@@ -1621,13 +1621,14 @@ func (s *Server) mergedHealthStatus() health.Status {
 }
 
 // currentPollTick is the stored tick's time, or the daemon's last poll cycle
-// when that is later and vouches for userID: a fresh report, the user not
-// lagging and the lagging list complete. A stored tick older than two refreshes
+// when that is later and vouches for userID: a fresh report, the user not among
+// those it missed and that list complete. A stored tick older than two refreshes
 // is left as it is: a polled mailbox's is rewritten about hourly
-// (state.PollTickRefresh plus the quiet recheck), so this user is not polled now.
+// (state.PollTickRefresh plus the quiet recheck), so this account was not polled,
+// for example because it was deactivated (those are not listed).
 func (s *Server) currentPollTick(userID, tickAt string) string {
 	st := s.mergedHealthStatus()
-	if st.DaemonStale || st.PollCycleUTC == "" || st.PollLaggingMore || slices.Contains(st.PollLagging, userID) {
+	if st.DaemonStale || st.PollCycleUTC == "" || st.PollMissedMore || slices.Contains(st.PollMissed, userID) {
 		return tickAt
 	}
 	at, err := time.Parse(time.RFC3339, tickAt)

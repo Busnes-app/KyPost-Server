@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -138,13 +139,10 @@ type Poller struct {
 	quietMu sync.Mutex
 	quiet   map[string]quietMailbox
 
-	// pollDone is when each mailbox (quietKey) was last passed: a completed
-	// tick or a quiet skip. In memory: an idle tick no longer writes its
-	// record (state.RecordPollTick), so this, published as the poll cycle,
-	// says the poller is current. A mailbox not seen yet counts from pollStart.
-	pollDoneMu sync.Mutex
-	pollDone   map[string]time.Time
-	pollStart  time.Time
+	// pollWork is what the running tick is doing now (beginPoll), so a tick
+	// that hangs is reported (pollStuck).
+	pollWorkMu sync.Mutex
+	pollWork   map[string]*pollWork
 
 	userMu            sync.Mutex
 	ssoStore          *sso.Store
@@ -575,7 +573,14 @@ func (p *Poller) reportDaemonHealth() {
 	if p.globalStore == nil || p.health == nil {
 		return
 	}
-	encoded, err := health.NewDaemonReport(p.health.GetStatus(), time.Now()).Encode()
+	st := p.health.GetStatus()
+	// The last finished tick's verdict says nothing about one that hangs. Reported
+	// only: this process's own health, which restarts it, stays the ticks' to set.
+	if p.pollStuck(time.Now()) {
+		st.Healthy = false
+		st.FailureReason = append(st.FailureReason, "poll tick is stuck")
+	}
+	encoded, err := health.NewDaemonReport(st, time.Now()).Encode()
 	if err != nil {
 		p.log.Error("failed to encode daemon health report", "error", err.Error())
 		return
@@ -851,6 +856,8 @@ func (p *Poller) tick() {
 		return
 	}
 
+	endReading := p.beginPoll("", "")
+	defer endReading()
 	all, err := p.users.List()
 	if err != nil {
 		p.log.Error("failed to list users for poll tick", "error", err.Error())
@@ -866,7 +873,16 @@ func (p *Poller) tick() {
 	quiet := 0
 	extras := p.activeExtraMailboxes()
 	pgStamps := p.loadQuietStamps(p.lifetimeCtx())
-	var seen []polledMailbox
+	// The users this tick does not vouch for: a mailbox it did not poll, or one
+	// that failed. Guarded by resMu.
+	missed := map[string]bool{}
+	failed := func(userID string) {
+		resMu.Lock()
+		defer resMu.Unlock()
+		usersFailed++
+		missed[userID] = true
+	}
+	endReading()
 
 	for _, u := range all {
 		if !u.Active {
@@ -876,17 +892,18 @@ func (p *Poller) tick() {
 		if u.NativeMailboxIssuer == "" && u.NativeMailboxSource == "" {
 			fi, err := os.Stat(p.userIMAPConfigPath(u.ID))
 			if err != nil {
-				// No external mailbox configured yet.
+				// No external mailbox configured, or no longer.
+				resMu.Lock()
+				missed[u.ID] = true
+				resMu.Unlock()
 				continue
 			}
 			modTime = fi.ModTime()
 		}
 		for _, mailboxID := range append([]string{""}, extras[u.ID]...) {
 			key := quietKey(u.ID, mailboxID)
-			seen = append(seen, polledMailbox{u.ID, key})
 			if p.skipQuiet(key, pgStamps) {
 				quiet++
-				p.markPollDone(key)
 				continue
 			}
 			usersPolled++
@@ -895,20 +912,15 @@ func (p *Poller) tick() {
 			go func(u users.User, mailboxID string, modTime time.Time) {
 				defer wg.Done()
 				defer func() { <-sem }()
+				defer p.beginPoll(key, u.ID)()
 				defer func() {
 					if r := recover(); r != nil {
 						p.log.Error("user poll tick panic", "user_id", u.ID, "panic", fmt.Sprint(r))
-						resMu.Lock()
-						usersFailed++
-						resMu.Unlock()
+						failed(u.ID)
 					}
 				}()
 				if err := p.tickMailbox(u, mailboxID, modTime); err != nil {
-					resMu.Lock()
-					usersFailed++
-					resMu.Unlock()
-				} else {
-					p.markPollDone(quietKey(u.ID, mailboxID))
+					failed(u.ID)
 				}
 			}(u, mailboxID, modTime)
 		}
@@ -928,18 +940,12 @@ func (p *Poller) tick() {
 	}
 	p.log.Info("poll tick completed", tickFields...)
 
-	// The poll cycle: the users with a mailbox not passed within the lag
-	// threshold (health.PollLagThreshold), published with the tick's end.
-	now := time.Now()
-	p.pollDoneMu.Lock()
-	if p.pollStart.IsZero() {
-		p.pollStart = now
-	}
-	var lagging []string
-	var more bool
-	p.pollDone, lagging, more = pollLagging(seen, p.pollDone, p.pollStart, now, health.PollLagThreshold(p.scanInterval()))
-	p.pollDoneMu.Unlock()
-	p.health.SetPollCycle(now, lagging, more)
+	// The poll cycle: the tick's end and the users it does not vouch for.
+	// ponytail: with more than health.MaxPollMissed accounts without a mailbox the list is
+	// always cut and every status page shows its stored record; list only accounts that
+	// ever had one if an install gets there.
+	cut, more := cutMissed(missed)
+	p.health.SetPollCycle(time.Now(), cut, more)
 
 	// Fault isolation: one broken mailbox must not restart the container.
 	// Only flip global health when every polled mailbox failed.
@@ -950,50 +956,59 @@ func (p *Poller) tick() {
 	p.health.MarkHealthy()
 }
 
-// polledMailbox is a mailbox a tick considered: its user and quietKey.
-type polledMailbox struct{ user, key string }
-
-// pollLagging returns the users with a mailbox in seen not passed within
-// threshold (a mailbox never passed counts from start), at most
-// health.MaxPollLagging of them, more when others were left out, and done
-// narrowed to seen, so a mailbox no longer polled is forgotten.
-func pollLagging(seen []polledMailbox, done map[string]time.Time, start, now time.Time, threshold time.Duration) (kept map[string]time.Time, lagging []string, more bool) {
-	kept = make(map[string]time.Time, len(seen))
-	for _, m := range seen {
-		last, ok := done[m.key]
-		if ok {
-			kept[m.key] = last
-		} else {
-			last = start
-		}
-		if now.Sub(last) <= threshold || slices.Contains(lagging, m.user) {
-			continue
-		}
-		if len(lagging) == health.MaxPollLagging {
-			more = true
-			continue
-		}
-		lagging = append(lagging, m.user)
-	}
-	return kept, lagging, more
+// cutMissed returns missed sorted, at most health.MaxPollMissed of it, and
+// whether others were left out.
+func cutMissed(missed map[string]bool) ([]string, bool) {
+	ids := slices.Sorted(maps.Keys(missed))
+	return ids[:min(len(ids), health.MaxPollMissed)], len(ids) > health.MaxPollMissed
 }
 
-// markPollDone records that the mailbox key was passed now.
-func (p *Poller) markPollDone(key string) {
-	p.pollDoneMu.Lock()
-	defer p.pollDoneMu.Unlock()
-	if p.pollDone == nil {
-		p.pollDone = map[string]time.Time{}
-	}
-	p.pollDone[key] = time.Now()
+// pollWork is one piece of the running tick: reading what there is to poll
+// (key ""), or one mailbox (its quietKey).
+type pollWork struct {
+	user   string
+	since  time.Time
+	logged bool
 }
 
-// scanInterval is the configured poll interval, 90 s when unset.
-func (p *Poller) scanInterval() time.Duration {
-	if d := time.Duration(p.currentConfig().Scan.IntervalSeconds) * time.Second; d > 0 {
-		return d
+// pollStuckAfter is how long one piece of a tick may run before the poll cycle
+// counts as stuck. tickTimeout ends a mailbox's own work at 8 minutes; the rest
+// covers finishing its last message.
+const pollStuckAfter = 15 * time.Minute
+
+// beginPoll records that key's piece of the tick has begun; the returned func ends it.
+func (p *Poller) beginPoll(key, user string) (end func()) {
+	p.pollWorkMu.Lock()
+	defer p.pollWorkMu.Unlock()
+	if p.pollWork == nil {
+		p.pollWork = map[string]*pollWork{}
 	}
-	return 90 * time.Second
+	p.pollWork[key] = &pollWork{user: user, since: time.Now()}
+	return func() {
+		p.pollWorkMu.Lock()
+		defer p.pollWorkMu.Unlock()
+		delete(p.pollWork, key)
+	}
+}
+
+// pollStuck reports whether a piece of the running tick has taken longer than
+// pollStuckAfter, and logs each such piece once. The tick cannot end while one
+// does, so nothing is polled again until it returns.
+func (p *Poller) pollStuck(now time.Time) bool {
+	p.pollWorkMu.Lock()
+	defer p.pollWorkMu.Unlock()
+	stuck := false
+	for _, w := range p.pollWork {
+		if now.Sub(w.since) <= pollStuckAfter {
+			continue
+		}
+		stuck = true
+		if !w.logged {
+			w.logged = true
+			p.log.Error("poll tick is stuck; no mailbox is polled again until it returns", "user_id", w.user)
+		}
+	}
+	return stuck
 }
 
 // mailCacheEntriesFromMessages converts freshly fetched UNSEEN messages into

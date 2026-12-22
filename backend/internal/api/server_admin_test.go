@@ -212,9 +212,9 @@ func TestStatusTakesThePollCycleOnlyForACurrentUser(t *testing.T) {
 		want   string
 	}{
 		"current":                  {health.Status{Healthy: true, PollCycleUTC: cycle}, now, at(65 * time.Minute), cycle},
-		"another user lags":        {health.Status{Healthy: true, PollCycleUTC: cycle, PollLagging: []string{"other"}}, now, at(65 * time.Minute), cycle},
-		"this user lags":           {health.Status{Healthy: true, PollCycleUTC: cycle, PollLagging: []string{"other", "me"}}, now, at(65 * time.Minute), at(65 * time.Minute)},
-		"the list was cut":         {health.Status{Healthy: true, PollCycleUTC: cycle, PollLagging: []string{"other"}, PollLaggingMore: true}, now, at(65 * time.Minute), at(65 * time.Minute)},
+		"another user was missed":  {health.Status{Healthy: true, PollCycleUTC: cycle, PollMissed: []string{"other"}}, now, at(65 * time.Minute), cycle},
+		"this user was missed":     {health.Status{Healthy: true, PollCycleUTC: cycle, PollMissed: []string{"other", "me"}}, now, at(65 * time.Minute), at(65 * time.Minute)},
+		"the list was cut":         {health.Status{Healthy: true, PollCycleUTC: cycle, PollMissed: []string{"other"}, PollMissedMore: true}, now, at(65 * time.Minute), at(65 * time.Minute)},
 		"the daemon stopped":       {health.Status{Healthy: true, PollCycleUTC: cycle}, now.Add(-health.DaemonHeartbeatMaxAge - time.Minute), at(65 * time.Minute), at(65 * time.Minute)},
 		"a daemon without a cycle": {health.Status{Healthy: true}, now, at(65 * time.Minute), at(65 * time.Minute)},
 		"not polled any more":      {health.Status{Healthy: true, PollCycleUTC: cycle}, now, at(3 * time.Hour), at(3 * time.Hour)},
@@ -232,14 +232,14 @@ func TestStatusTakesThePollCycleOnlyForACurrentUser(t *testing.T) {
 		}
 	}
 	// User IDs stay out of the health answer.
-	raw, _ := health.NewDaemonReport(health.Status{Healthy: true, PollCycleUTC: cycle, PollLagging: []string{"someone-lagging"}}, now).Encode()
+	raw, _ := health.NewDaemonReport(health.Status{Healthy: true, PollCycleUTC: cycle, PollMissed: []string{"someone-missed"}}, now).Encode()
 	if err := srv.globalStore.SetDaemonHealth(raw); err != nil {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
 	srv.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
-	if strings.Contains(rec.Body.String(), "someone-lagging") {
-		t.Fatalf("health names a lagging user: %s", rec.Body.String())
+	if strings.Contains(rec.Body.String(), "someone-missed") {
+		t.Fatalf("health names a missed user: %s", rec.Body.String())
 	}
 }
 

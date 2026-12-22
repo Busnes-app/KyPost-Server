@@ -56,23 +56,17 @@ type Status struct {
 	DaemonStale        bool   `json:"daemonStale,omitempty"`
 
 	// The poll cycle, reaching the API through the DaemonReport: when the
-	// daemon's last tick ended, and the users with a mailbox not passed (a
-	// completed tick or a quiet skip) within PollLagThreshold; a list cut at
-	// MaxPollLagging says so (PollLaggingMore). Not served here (user IDs):
+	// daemon's last tick ended, and the active users it does not vouch for:
+	// a mailbox the tick did not visit (no settings) or that failed in it. A list
+	// cut at MaxPollMissed says so (PollMissedMore). Not served here (user IDs):
 	// /api/status reads it for its own user only.
-	PollCycleUTC    string   `json:"-"`
-	PollLagging     []string `json:"-"`
-	PollLaggingMore bool     `json:"-"`
+	PollCycleUTC   string   `json:"-"`
+	PollMissed     []string `json:"-"`
+	PollMissedMore bool     `json:"-"`
 }
 
-// MaxPollLagging caps the lagging users a report lists.
-const MaxPollLagging = 200
-
-// PollLagThreshold is how long a mailbox may go without being passed before
-// its user counts as lagging: three poll intervals, at least five minutes.
-func PollLagThreshold(interval time.Duration) time.Duration {
-	return max(3*interval, 5*time.Minute)
-}
+// MaxPollMissed caps the users a report lists as not vouched for.
+const MaxPollMissed = 200
 
 type Service struct {
 	mu             sync.Mutex
@@ -134,16 +128,16 @@ func (s *Service) SetStatus(st Status) {
 		st.UnhealthyFor = int64(time.Since(*s.unhealthySince).Seconds())
 	}
 	// The poll cycle is SetPollCycle's alone.
-	st.PollCycleUTC, st.PollLagging, st.PollLaggingMore = s.status.PollCycleUTC, s.status.PollLagging, s.status.PollLaggingMore
+	st.PollCycleUTC, st.PollMissed, st.PollMissedMore = s.status.PollCycleUTC, s.status.PollMissed, s.status.PollMissedMore
 	s.status = st
 }
 
-// SetPollCycle records the end of a poll tick and the users lagging at it.
-func (s *Service) SetPollCycle(at time.Time, lagging []string, more bool) {
+// SetPollCycle records the end of a poll tick and the users it does not vouch for.
+func (s *Service) SetPollCycle(at time.Time, missed []string, more bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.status.PollCycleUTC = at.UTC().Format(time.RFC3339)
-	s.status.PollLagging, s.status.PollLaggingMore = slices.Clone(lagging), more
+	s.status.PollMissed, s.status.PollMissedMore = slices.Clone(missed), more
 }
 
 func (s *Service) MarkHealthy() {
@@ -162,7 +156,7 @@ func (s *Service) GetStatus() Status {
 	// ever hold the same array. Fixed here rather than only at the one caller
 	// that appends, because every future caller inherits it.
 	st.FailureReason = slices.Clone(st.FailureReason)
-	st.PollLagging = slices.Clone(st.PollLagging)
+	st.PollMissed = slices.Clone(st.PollMissed)
 	if s.unhealthySince != nil {
 		st.UnhealthyFor = int64(time.Since(*s.unhealthySince).Seconds())
 	}
