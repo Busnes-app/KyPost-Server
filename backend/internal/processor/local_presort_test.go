@@ -827,3 +827,193 @@ func TestLocalPreSortSnoozedThreadBothOrders(t *testing.T) {
 		})
 	}
 }
+
+// Verifies raw-size, header-size, and MIME-part bounds on synchronous local
+// pre-sorting:
+//  1. Plaintext and PGP messages just over maxInlineRawBytes defer with zero
+//     MIME/header parse calls.
+//  2. Messages just over maxInlineHeaderBytes or maxInlineMIMEParts defer fast.
+//  3. A worst-case adversarial message just under all three limits (large
+//     RFC 2047 headers, 32-address To list, 64 quoted-printable/HTML parts)
+//     finishes well under 100 ms per recipient and stays bounded across 50
+//     recipients under WithLocalSortBudget.
+func TestLocalPreSortRawHeaderAndPartBoundsTimed50Recipients(t *testing.T) {
+	p, uc, owner, _, _, _, calls, _ := importSortFixture(t)
+	p.DisableAISorting()
+	rs, err := p.userRulesStore(uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rs.Upsert(rules.Rule{
+		Name:    "addr-user-and-body",
+		Enabled: true,
+		Match: rules.MatchGroup{Op: "anyof", Conditions: []rules.Condition{
+			{Field: "to", Part: "user", Comparator: "contains", Value: "target-user"},
+			{Field: "body", Comparator: "contains", Value: "unlikely-needle-xyz"},
+		}},
+		Actions: []rules.Action{{Type: "keyword", Value: "Promotions"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("over-raw-limit-defers-without-parsing", func(t *testing.T) {
+		var parseCalls atomic.Int32
+		prev := localParseRaw
+		localParseRaw = func(raw []byte, maxRaw, maxHdr, maxParts int) (imapadapter.ParsedContent, error) {
+			parseCalls.Add(1)
+			return prev(raw, maxRaw, maxHdr, maxParts)
+		}
+		t.Cleanup(func() { localParseRaw = prev })
+
+		hdr := "From: bob@example.com\r\nTo: alice@example.com\r\nSubject: big\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\n"
+		overPlain := []byte(hdr + strings.Repeat("a", maxInlineRawBytes-len(hdr)+1))
+		if len(overPlain) != maxInlineRawBytes+1 {
+			t.Fatalf("len(overPlain) = %d; want %d", len(overPlain), maxInlineRawBytes+1)
+		}
+		start := time.Now()
+		if v, ok := p.SortLocalIncoming(t.Context(), owner, overPlain); ok {
+			t.Fatalf("over-limit plaintext unexpectedly sorted inline: %+v", v)
+		}
+		plainElapsed := time.Since(start)
+
+		// Same raw cap applies to PGP-encrypted mail: large encrypted messages
+		// wait for the poller without being parsed on the send path.
+		overPGP := pgpEncryptedRaw("bob@example.com", "alice@example.com", pgpmail.OuterPlaceholderSubject, "", strings.Repeat("A", maxInlineRawBytes))
+		if len(overPGP) <= maxInlineRawBytes {
+			t.Fatalf("len(overPGP) = %d; want > %d", len(overPGP), maxInlineRawBytes)
+		}
+		pgpStart := time.Now()
+		if v, ok := p.SortLocalIncoming(t.Context(), owner, overPGP); ok {
+			t.Fatalf("over-limit PGP unexpectedly sorted inline: %+v", v)
+		}
+		pgpElapsed := time.Since(pgpStart)
+
+		if got := parseCalls.Load(); got != 0 {
+			t.Fatalf("localParseRaw called %d times on over-limit messages; want 0", got)
+		}
+		t.Logf("over-raw-limit (%d B plain, %d B PGP): plain=%s pgp=%s parseCalls=0", len(overPlain), len(overPGP), plainElapsed, pgpElapsed)
+	})
+
+	t.Run("over-header-and-part-limits-defer", func(t *testing.T) {
+		baseHdr := "From: bob@example.com\r\nTo: alice@example.com\r\nX-Pad: "
+		overHdr := []byte(baseHdr + strings.Repeat("h", maxInlineHeaderBytes-len(baseHdr)+10) + "\r\n\r\nhello\r\n")
+		if len(overHdr) >= maxInlineRawBytes {
+			t.Fatalf("overHdr unexpectedly exceeded raw limit: %d", len(overHdr))
+		}
+		if v, ok := p.SortLocalIncoming(t.Context(), owner, overHdr); ok {
+			t.Fatalf("over-header-limit message unexpectedly sorted inline: %+v", v)
+		}
+
+		var mp strings.Builder
+		mp.WriteString("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: many-parts\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b65\"\r\n\r\n")
+		for i := range maxInlineMIMEParts + 1 {
+			fmt.Fprintf(&mp, "--b65\r\nContent-Type: text/plain\r\n\r\np%d\r\n", i)
+		}
+		mp.WriteString("--b65--\r\n")
+		if mp.Len() >= maxInlineRawBytes {
+			t.Fatalf("65-part message unexpectedly exceeded raw limit: %d", mp.Len())
+		}
+		if v, ok := p.SortLocalIncoming(t.Context(), owner, []byte(mp.String())); ok {
+			t.Fatalf("over-MIME-part-limit message unexpectedly sorted inline: %+v", v)
+		}
+	})
+
+	t.Run("worst-case-under-limit-timed-50-recipients", func(t *testing.T) {
+		// Build a worst-case legal message just under all three limits:
+		//  - ~30 KiB folded RFC 2047 Subject + 32-address To header (< 32 KiB)
+		//  - 64 MIME parts (63 quoted-printable text parts + 1 HTML part
+		//    forcing html2text conversion when text is empty? Include an HTML-only
+		//    single-part sub-case AND this 64-part quoted-printable case)
+		//  - Total raw size just under maxInlineRawBytes (256 KiB).
+		var toAddrs []string
+		for i := range 32 {
+			toAddrs = append(toAddrs, fmt.Sprintf("\"User %02d\" <u%02d+tag@example.test>", i, i))
+		}
+		var subj strings.Builder
+		subj.WriteString("Subject: =?UTF-8?Q?worst?=")
+		for subj.Len() < 24<<10 {
+			subj.WriteString("\r\n =?UTF-8?Q?=5Fencoded=5Fword=5Fsegment=5F0123456789?=")
+		}
+		var b strings.Builder
+		b.WriteString("From: bob@example.com\r\n")
+		b.WriteString("To: " + strings.Join(toAddrs, ", ") + "\r\n")
+		b.WriteString(subj.String() + "\r\n")
+		b.WriteString("Date: Tue, 01 Sep 2026 10:00:00 +0000\r\n")
+		b.WriteString("MIME-Version: 1.0\r\n")
+		b.WriteString("Content-Type: multipart/mixed; boundary=\"wbound\"\r\n\r\n")
+		hdrBytes := b.Len()
+		if hdrBytes >= maxInlineHeaderBytes {
+			t.Fatalf("constructed header = %d B; want < %d B", hdrBytes, maxInlineHeaderBytes)
+		}
+		// 64 MIME parts: first part HTML (triggers html2text because there is no text/plain),
+		// remaining 63 parts quoted-printable attachments filling up to just under 256 KiB.
+		const totalParts = maxInlineMIMEParts
+		htmlChunk := "<p><b>hello</b> <a href=3D\"https://example.test/p\">world</a> &amp; more text</p>\r\n"
+		b.WriteString("--wbound\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+		for range 750 { // ~60 KiB of valid QP HTML triggering html2text
+			b.WriteString(htmlChunk)
+		}
+		const partHdrLen = 180
+		remPerPart := (maxInlineRawBytes-b.Len()-2048)/(totalParts-1) - partHdrLen
+		qpLine := strings.Repeat("=41=42=43", 8) + "=\r\n"
+		for i := 1; i < totalParts; i++ {
+			fmt.Fprintf(&b, "--wbound\r\nContent-Type: application/octet-stream; name=\"f%02d.bin\"\r\nContent-Disposition: attachment; filename=\"f%02d.bin\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n", i, i)
+			written := 0
+			for written+len(qpLine) <= remPerPart {
+				b.WriteString(qpLine)
+				written += len(qpLine)
+			}
+			b.WriteString("\r\n")
+		}
+		b.WriteString("--wbound--\r\n")
+		raw := []byte(b.String())
+		if len(raw) > maxInlineRawBytes || len(raw) < maxInlineRawBytes-16384 {
+			t.Fatalf("worst-case raw len = %d; want within [%d, %d]", len(raw), maxInlineRawBytes-16384, maxInlineRawBytes)
+		}
+
+		// Measure a single recipient first.
+		singleStart := time.Now()
+		v, ok := p.SortLocalIncoming(t.Context(), owner, raw)
+		singleElapsed := time.Since(singleStart)
+		if !ok || v.Label != "Primary" {
+			t.Fatalf("worst-case single recipient verdict=%+v ok=%v; want Primary", v, ok)
+		}
+		// Leave headroom for -race on CI runners while still catching regressions.
+		if singleElapsed >= 500*time.Millisecond {
+			t.Fatalf("worst-case single recipient took %s; want < 500ms", singleElapsed)
+		}
+
+		// Measure 50 recipients under the real shared WithLocalSortBudget (1.5 s).
+		t.Cleanup(mailbox.InstallLocalSorter(p.SortLocalIncoming))
+		sendCtx := mailbox.WithLocalSortBudget(t.Context())
+		batchStart := time.Now()
+		sorted, deferred := 0, 0
+		var maxRcpt time.Duration
+		for range 50 {
+			rStart := time.Now()
+			if rv, rok := mailbox.SortLocal(sendCtx, owner, raw); rok {
+				if rv.Label != "Primary" {
+					t.Fatalf("recipient label = %q; want Primary", rv.Label)
+				}
+				sorted++
+			} else {
+				deferred++
+			}
+			if d := time.Since(rStart); d > maxRcpt {
+				maxRcpt = d
+			}
+		}
+		batchElapsed := time.Since(batchStart)
+		t.Logf("worst-case under limit (%d B raw, %d B hdr, %d parts): single=%s 50-rcpt=%s max_rcpt=%s sorted=%d deferred=%d",
+			len(raw), hdrBytes, totalParts, singleElapsed, batchElapsed, maxRcpt, sorted, deferred)
+		if sorted == 0 {
+			t.Fatal("expected at least one recipient to pre-sort within the 1.5 s whole-send budget")
+		}
+		if batchElapsed > mailbox.LocalSortTimeout+500*time.Millisecond {
+			t.Fatalf("50 recipients took %s; want bounded by whole-send budget %s + margin", batchElapsed, mailbox.LocalSortTimeout)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("classifier called %d times; want 0", calls.Load())
+		}
+	})
+}

@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"net/mail"
 	"net/textproto"
 	"strings"
 )
@@ -113,10 +114,27 @@ func inlineConditionWork(c Condition, input EvalInput) (ops int, bytes int64) {
 		return len(input.Keywords), bytes
 	default:
 		val := fieldValue(input, field)
-		ops = 1
 		if c.Part != "" {
-			ops += strings.Count(val, "@")
+			// Guard raw length before parsing so WithinInlineBudget itself never
+			// spends time parsing an oversized address list.
+			if int64(len(val)) > maxInlineNonRegexWorkBytes {
+				return maxInlineRegexOps + 1, int64(len(val))
+			}
+			list, err := mail.ParseAddressList(val)
+			if err != nil {
+				if len(val) == 0 {
+					return 0, 0
+				}
+				return 1, int64(len(val))
+			}
+			// Count each parsed address, matching addressParts/conditionMatches,
+			// and charge both the list parse and the per-address match text.
+			var partBytes int64
+			for _, a := range list {
+				partBytes += int64(len(a.Address))
+			}
+			return len(list), int64(len(val)) + partBytes
 		}
-		return ops, int64(len(val))
+		return 1, int64(len(val))
 	}
 }

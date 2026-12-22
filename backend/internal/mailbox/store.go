@@ -718,6 +718,7 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		}
 	}
 	if sorted {
+		verdict.Plaintext = verdict.Plaintext && !sealed && s.objects == nil
 		if gateway == LocalDeliveryGateway {
 			// Same-cell local delivery must never fail because writing its optional
 			// label or verdict failed: isolate the verdict writes behind a savepoint

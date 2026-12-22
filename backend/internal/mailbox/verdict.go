@@ -29,6 +29,9 @@ type Verdict struct {
 	Label, Detail string
 	// Hosted distinguishes a verdict already made on a hosted copy from live polling.
 	Hosted bool `json:",omitempty"`
+	// Plaintext marks a verdict computed on confirmed non-PGP plaintext mail for a
+	// self-hosted mailbox. Zero value (false) fails closed as encrypted.
+	Plaintext bool `json:"-"`
 	// AutoReplyPeriod is a hosted grant valid only in the original out-of-office period.
 	AutoReplyPeriod string `json:",omitempty"`
 	// ForwardClean is only the per-mailbox sorting result. It says nothing about
@@ -150,6 +153,14 @@ func verdictFor(ctx context.Context, owner Owner) (Verdict, bool) {
 	return v, ok
 }
 
+// plainVerdictTag prefixes import_verdicts.detail on legacy SQLite/PostgreSQL
+// mailboxes when the message was confirmed plaintext at import (not PGP, not
+// sealed, not hosted/object-backed). Reading this flag avoids re-reading and
+// re-parsing m.raw in FiledImportVerdicts without requiring a schema migration;
+// any row without the prefix (encrypted, sealed, hosted, or legacy) fails closed
+// as PGPEncrypted=true.
+const plainVerdictTag = "\x1fplain:"
+
 // applyVerdictTx files message id (just inserted into INBOX, dated at) as v says,
 // records v for the poller and returns the folder it landed in. A folder the mailbox
 // lacks leaves it in INBOX.
@@ -209,7 +220,14 @@ func applyVerdictTx(ctx context.Context, tx *sql.Tx, id int64, at time.Time, v V
 			return "", err
 		}
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO import_verdicts(message_id,label,detail) VALUES(?,?,?)", id, v.Label, v.Detail)
+	detail := v.Detail
+	for strings.HasPrefix(detail, plainVerdictTag) {
+		detail = strings.TrimPrefix(detail, plainVerdictTag)
+	}
+	if v.Plaintext {
+		detail = plainVerdictTag + detail
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO import_verdicts(message_id,label,detail) VALUES(?,?,?)", id, v.Label, detail)
 	return folder, err
 }
 
@@ -258,7 +276,7 @@ func (c *Client) importVerdicts(ctx context.Context, id int64) ([]ImportVerdict,
 	includePlainMeta := c.store.objects == nil && id == 0
 	query := "SELECT v.message_id,m.folder,m.sender,v.label,v.detail,m.labels FROM import_verdicts v JOIN messages m ON m.id=v.message_id " + where
 	if includePlainMeta {
-		query = "SELECT v.message_id,m.folder,m.sender,m.sent_to,m.subject,v.label,v.detail,m.labels,m.raw FROM import_verdicts v JOIN messages m ON m.id=v.message_id " + where
+		query = "SELECT v.message_id,m.folder,m.sender,m.sent_to,m.subject,v.label,v.detail,m.labels FROM import_verdicts v JOIN messages m ON m.id=v.message_id " + where
 	}
 	rows, err := c.store.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -268,24 +286,25 @@ func (c *Client) importVerdicts(ctx context.Context, id int64) ([]ImportVerdict,
 	var out []ImportVerdict
 	for rows.Next() {
 		var v ImportVerdict
-		var labels string
+		var storedDetail, labels string
 		if includePlainMeta {
 			var rawSentTo, rawSubject string
-			var raw []byte
-			if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &rawSentTo, &rawSubject, &v.Label, &v.Detail, &labels, &raw); err != nil {
+			if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &rawSentTo, &rawSubject, &v.Label, &storedDetail, &labels); err != nil {
 				return nil, err
 			}
-			p, perr := imapadapter.ParseRawContent(raw)
-			v.PGPEncrypted = perr != nil || p.Content.PGPEncrypted
+			var isPlain bool
+			v.Detail, isPlain = strings.CutPrefix(storedDetail, plainVerdictTag)
+			v.PGPEncrypted = !isPlain
 			if !v.PGPEncrypted {
 				o := imapadapter.OverviewFromHeaders(int(v.ID), mail.Header{"Subject": {rawSubject}, "To": {rawSentTo}})
 				v.Subject = o.Subject
 				v.SentTo = o.SentTo
 			}
 		} else {
-			if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &v.Label, &v.Detail, &labels); err != nil {
+			if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &v.Label, &storedDetail, &labels); err != nil {
 				return nil, err
 			}
+			v.Detail = strings.TrimPrefix(storedDetail, plainVerdictTag)
 			v.PGPEncrypted = true
 		}
 		_ = json.Unmarshal([]byte(labels), &v.Labels)

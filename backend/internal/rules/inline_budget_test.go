@@ -119,4 +119,31 @@ func TestWithinInlineBudgetRejectsExpensiveLegalRuleSets(t *testing.T) {
 			t.Fatal("disabled rules must not count toward maxInlineRules")
 		}
 	})
+
+	t.Run("address-part-counts-each-address", func(t *testing.T) {
+		rs := []Rule{{
+			Name:    "addr-part-regex",
+			Enabled: true,
+			Match:   MatchGroup{Op: "anyof", Conditions: []Condition{{Field: "to", Part: "user", Comparator: "regex", Value: "(foo|bar)+"}}},
+			Actions: []Action{{Type: "archive"}},
+		}}
+		makeList := func(n int) string {
+			addrs := make([]string, n)
+			for i := range n {
+				addrs[i] = fmt.Sprintf("u%02d+tag@example.test", i)
+			}
+			return strings.Join(addrs, ", ")
+		}
+		if !WithinInlineBudget(EvalInput{Folder: "INBOX", To: makeList(maxInlineRegexOps)}, rs) {
+			t.Fatalf("expected %d addresses to fit within maxInlineRegexOps=%d", maxInlineRegexOps, maxInlineRegexOps)
+		}
+		if WithinInlineBudget(EvalInput{Folder: "INBOX", To: makeList(maxInlineRegexOps + 1)}, rs) {
+			t.Fatalf("expected %d addresses to exceed maxInlineRegexOps=%d", maxInlineRegexOps+1, maxInlineRegexOps)
+		}
+		// Display names containing '@' do not inflate the parsed address count.
+		quoted := `"a@b@c@d@e" <u00+tag@example.test>`
+		if !WithinInlineBudget(EvalInput{Folder: "INBOX", To: quoted}, rs) {
+			t.Fatal("single address with quoted '@' in display name should fit within budget")
+		}
+	})
 }

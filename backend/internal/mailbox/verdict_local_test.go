@@ -188,3 +188,86 @@ func TestSortLocalPrefersLocalAndFallsBackToGeneralSorter(t *testing.T) {
 		t.Fatalf("local sorter precedence: verdict=%+v ok=%v; want Local", v, ok)
 	}
 }
+
+// FiledImportVerdicts reads the persisted plaintext/encrypted flag from
+// import_verdicts without touching or re-parsing m.raw, fails closed on
+// encrypted/legacy/spoofed rows, and never leaks the internal tag in Detail.
+func TestFiledImportVerdictsReadsFlagWithoutParsingRaw(t *testing.T) {
+	ctx := t.Context()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	client, err := NewClient(s, "alice@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	importFiled := func(delivery, subject string, v Verdict) int64 {
+		raw := []byte("From: sender@example.test\r\nTo: alice@example.test\r\nSubject: " + subject + "\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n\r\nhello\r\n")
+		id, err := s.Import(
+			WithVerdicts(ctx, map[Owner]Verdict{testOwner: v}),
+			Receipt{
+				Gateway:    LocalDeliveryGateway,
+				Delivery:   delivery,
+				Sender:     "sender@example.test",
+				Recipients: []Recipient{{Address: "alice@example.test", Generation: 1}},
+			},
+			bytes.NewReader(raw),
+		)
+		if err != nil {
+			t.Fatalf("Import(%s): %v", delivery, err)
+		}
+		return id
+	}
+
+	plainID := importFiled("filed-plain:0", "Plain Subject", Verdict{
+		Folder:    "Archive",
+		Label:     "Primary",
+		Labels:    []string{"Primary"},
+		Detail:    "sorted at import",
+		Plaintext: true,
+	})
+	encID := importFiled("filed-enc:0", "Encrypted Subject", Verdict{
+		Folder:    "Archive",
+		Label:     "Primary",
+		Labels:    []string{"Primary"},
+		Detail:    "message is encrypted; sorted at import",
+		Plaintext: false,
+	})
+	spoofID := importFiled("filed-spoof:0", "Spoofed Subject", Verdict{
+		Folder:    "Archive",
+		Label:     "Primary",
+		Labels:    []string{"Primary"},
+		Detail:    plainVerdictTag + "spoofed detail",
+		Plaintext: false,
+	})
+
+	// Overwrite m.raw with bytes ParseRawContent would reject as malformed MIME:
+	// FiledImportVerdicts must NOT read or parse m.raw.
+	if _, err := s.db.ExecContext(ctx, "UPDATE messages SET raw=? WHERE id IN (?,?,?)", []byte("not-valid-mime-no-headers"), plainID, encID, spoofID); err != nil {
+		t.Fatalf("corrupt raw: %v", err)
+	}
+
+	filed, err := client.FiledImportVerdicts(ctx)
+	if err != nil {
+		t.Fatalf("FiledImportVerdicts: %v", err)
+	}
+	byID := map[int64]ImportVerdict{}
+	for _, v := range filed {
+		byID[v.ID] = v
+	}
+	if len(byID) != 3 {
+		t.Fatalf("filed verdicts = %+v; want 3", filed)
+	}
+
+	pv := byID[plainID]
+	if pv.PGPEncrypted || pv.Subject != "Plain Subject" || pv.SentTo != "alice@example.test" || pv.Detail != "sorted at import" {
+		t.Fatalf("plain filed verdict = %+v; want PGPEncrypted=false, Subject=Plain Subject, SentTo=alice@example.test, clean Detail", pv)
+	}
+	ev := byID[encID]
+	if !ev.PGPEncrypted || ev.Subject != "" || ev.SentTo != "" || ev.Detail != "message is encrypted; sorted at import" {
+		t.Fatalf("encrypted filed verdict = %+v; want PGPEncrypted=true, empty metadata", ev)
+	}
+	sv := byID[spoofID]
+	if !sv.PGPEncrypted || sv.Subject != "" || sv.SentTo != "" || sv.Detail != "spoofed detail" {
+		t.Fatalf("spoofed filed verdict = %+v; want fail-closed PGPEncrypted=true, stripped tag", sv)
+	}
+}

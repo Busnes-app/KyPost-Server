@@ -62,6 +62,9 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if err := ctx.Err(); err != nil {
 		return mailbox.Verdict{}, false, err
 	}
+	if local && len(raw) > maxInlineRawBytes {
+		return mailbox.Verdict{}, false, nil
+	}
 	if hosted == nil && !local && p.globalStore != nil && p.globalStore.IncomingEncryptionOff() {
 		return mailbox.Verdict{}, false, nil
 	}
@@ -75,9 +78,14 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if err := ctx.Err(); err != nil {
 		return mailbox.Verdict{}, false, err
 	}
-	parsed, err := imapadapter.ParseRawContent(raw)
+	var parsed imapadapter.ParsedContent
+	if local {
+		parsed, err = localParseRaw(raw, maxInlineRawBytes, maxInlineHeaderBytes, maxInlineMIMEParts)
+	} else {
+		parsed, err = imapadapter.ParseRawContent(raw)
+	}
 	if err != nil {
-		return mailbox.Verdict{}, false, nil // malformed or too large: as today
+		return mailbox.Verdict{}, false, nil // malformed, too large, or exceeds inline parse limits: defer to poller
 	}
 	// Confirm a valid RFC 3156 PGP/MIME envelope (root header, no readable body,
 	// and armored ciphertext payload) before switching to header-only sorting.
@@ -138,7 +146,11 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	} else if local && usableIncomingKey(u) != nil {
 		importWhat = "sorted at import"
 	}
-	v := mailbox.Verdict{Detail: importWhat, Hosted: hosted != nil || (local && p.orgGate != nil)}
+	v := mailbox.Verdict{
+		Detail:    importWhat,
+		Hosted:    hosted != nil || (local && p.orgGate != nil),
+		Plaintext: !encrypted && hosted == nil && p.orgGate == nil,
+	}
 	if forward && !outcome.Stopped && uc.autoLabelEnabled {
 		return mailbox.Verdict{}, false, nil
 	}
@@ -301,7 +313,21 @@ func unsafeForwardMediaType(media string) bool {
 	return false
 }
 
-const maxInlinePhishScanBytes = 2 << 20
+const (
+	// Raw-byte, header-block, and MIME-part limits enforced BEFORE or early
+	// during MIME parsing on the synchronous local pre-sort path. Applies
+	// identically to plaintext and PGP-encrypted messages so large or
+	// structurally expensive messages defer immediately to the poller without
+	// outliving the 1.5 s whole-send budget.
+	maxInlineRawBytes       = 256 << 10
+	maxInlineHeaderBytes    = 32 << 10
+	maxInlineMIMEParts      = 64
+	maxInlinePhishScanBytes = 2 << 20
+)
+
+// localParseRaw is the bounded MIME parser used by synchronous local pre-sorting;
+// overridden in tests to assert zero parse calls on oversized messages.
+var localParseRaw = imapadapter.ParseRawContentBounded
 
 var errInlineRuleBudget = errors.New("inline rule budget exceeded")
 
