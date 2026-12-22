@@ -143,45 +143,9 @@ func TestReportStorage(t *testing.T) {
 			g[1] = g[0]
 			return g
 		},
-		"grant for another seq": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].Seq++
-			return g
-		},
 		"unknown result": func(r []StorageReport) []StorageResult {
 			g := grants(r)
 			g[0].Result = "granted"
-			return g
-		},
-		"negative ceiling": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].CeilingBytes = -1
-			return g
-		},
-		"oversize ceiling": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].CeilingBytes = 1<<53 + 1
-			return g
-		},
-		"negative pool": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].PoolBytes = -1
-			return g
-		},
-		"oversize org usage": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].OrgUsedBytes = 1<<53 + 1
-			return g
-		},
-		"zero over_since": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			zero := int64(0)
-			g[0].OverSince = &zero
-			return g
-		},
-		"negative ttl": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].TTLSeconds = -1
 			return g
 		},
 	}
@@ -189,6 +153,30 @@ func TestReportStorage(t *testing.T) {
 		idp.answer = func(r []StorageReport) (int, any) { return 200, map[string]any{"results": results(r)} }
 		if _, err := ReportStorage(ctx, dir, reports); !errors.Is(err, ErrStorageAnswer) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A grant's wrong number is no answer for its org alone, so the others still come through.
+	zero := int64(0)
+	for name, spoil := range map[string]func(*StorageResult){
+		"another seq":      func(r *StorageResult) { r.Seq++ },
+		"negative seq":     func(r *StorageResult) { r.Seq = -1 },
+		"negative ceiling": func(r *StorageResult) { r.CeilingBytes = -1 },
+		"oversize ceiling": func(r *StorageResult) { r.CeilingBytes = 1<<53 + 1 },
+		"negative pool":    func(r *StorageResult) { r.PoolBytes = -1 },
+		"oversize pool":    func(r *StorageResult) { r.PoolBytes = 1<<53 + 1 },
+		"negative usage":   func(r *StorageResult) { r.OrgUsedBytes = -1 },
+		"oversize usage":   func(r *StorageResult) { r.OrgUsedBytes = 1<<53 + 1 },
+		"zero over_since":  func(r *StorageResult) { r.OverSince = &zero },
+		"zero ttl":         func(r *StorageResult) { r.TTLSeconds = 0 },
+		"oversize ttl":     func(r *StorageResult) { r.TTLSeconds = 901 },
+	} {
+		idp.answer = func(r []StorageReport) (int, any) {
+			g := grants(r)
+			spoil(&g[0])
+			return 200, map[string]any{"results": g}
+		}
+		if got, err := ReportStorage(ctx, dir, reports); err != nil || got[0].ValidGrant(reports[0].Seq) || !got[1].ValidGrant(reports[1].Seq) {
+			t.Errorf("%s: %+v %v", name, got, err)
 		}
 	}
 	// A stale report and an unknown org are answers, not errors.
@@ -272,7 +260,7 @@ func TestPoolMail(t *testing.T) {
 		{name: "3 days after the overage ran out", g: at(over, func(g *Grant) { g.OverSince = now.Add(-4 * day); g.GraceEnd = now.Add(-3 * day) }), used: 18 * gb, add: 1, at: now, want: PoolMailRefuse},
 		{name: "KyIdentity's earlier date wins", g: at(over, func(g *Grant) { g.OverSince = now.Add(-10 * day); g.FirstOver = now.Add(-day) }), used: 18 * gb, add: 1, at: now, want: PoolMailRefuse},
 		{name: "the earlier date wins", g: at(over, func(g *Grant) { g.OverSince = now.Add(-day); g.FirstOver = now.Add(-10 * day) }), used: 18 * gb, add: 1, at: now, want: PoolMailRefuse},
-		{name: "an expired grant falls to the rule", g: at(over, func(g *Grant) { g.Ceiling = 1 << 40; g.Expires = now }), used: 18 * gb, add: gb, at: now, want: PoolMailAccept, first: true},
+		{name: "an expired grant falls to the rule", g: at(over, func(g *Grant) { g.Ceiling = 1 << 40; g.Expires = now.Add(-grantOutage) }), used: 18 * gb, add: gb, at: now, want: PoolMailAccept, first: true},
 		{name: "a future date is now", g: at(over, func(g *Grant) { g.OverSince = now.Add(day) }), used: 18 * gb, add: gb, at: now, want: PoolMailAccept, first: true},
 	} {
 		got, first, end := c.g.Mail(c.used, c.add, c.at)
@@ -371,6 +359,40 @@ func TestStorageReportSnapshotRefreshesMembershipAndPreservesReservations(t *tes
 	read("added", 30)
 }
 
+// While KyIdentity cannot be reached, the last grant is spent for a day after its report:
+// writes and incoming mail fit up to its ceiling, not past it, and no overrun starts.
+func TestStorageGrantOutlastsAnOutage(t *testing.T) {
+	ctx, db := context.Background(), openCache(t).DB
+	reported := time.Now().Truncate(time.Second)
+	seq, _, err := NextStorageSeq(ctx, db, orgOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetGrant(ctx, db, orgOne, seq, Grant{Ceiling: 20, PoolBytes: 1000, Expires: reported.Add(GrantTTL)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		after time.Duration
+		add   int64
+		want  bool
+	}{{23 * time.Hour, 10, true}, {23 * time.Hour, 11, false}, {StaleAfter, 10, false}} {
+		at := reported.Add(c.after)
+		if ok, err := ReserveStorage(ctx, db, orgOne, c.add, at); err != nil || ok != c.want {
+			t.Errorf("a write of %d bytes %v after the report: %v %v, want %v", c.add, c.after, ok, err, c.want)
+		}
+	}
+	g, err := StorageGrant(ctx, db, orgOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer, over, _ := g.Mail(g.Used, 10, reported.Add(23*time.Hour)); answer != PoolMailAccept || !over.IsZero() {
+		t.Errorf("mail 23 hours after the report: %v, overrun from %v", answer, over)
+	}
+	if _, over, _ := g.Mail(g.Used, 10, reported.Add(StaleAfter)); over.IsZero() {
+		t.Error("a day after the report the grant still answers for mail")
+	}
+}
+
 // Reservations serialize per org, and a report answer never erases growth admitted
 // while it measured usage or waited for KyIdentity. Failed writes stay conservative.
 func TestStorageReservationsSurviveReport(t *testing.T) {
@@ -429,7 +451,7 @@ func TestStorageReservationsSurviveReport(t *testing.T) {
 	if ok, err := ReserveStorage(ctx, db, orgTwo, 1, time.Now()); err != nil || ok {
 		t.Fatalf("missing org borrowed a grant: %v %v", ok, err)
 	}
-	if ok, err := ReserveStorage(ctx, db, orgOne, 1, expiry); err != nil || ok {
+	if ok, err := ReserveStorage(ctx, db, orgOne, 1, expiry.Add(grantOutage)); err != nil || ok {
 		t.Fatalf("expired grant: %v %v", ok, err)
 	}
 }

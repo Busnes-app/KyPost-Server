@@ -98,13 +98,13 @@ func TestOrgCache(t *testing.T) {
 	if _, err := g.DB.Exec(`DELETE FROM orgs`); err != nil {
 		t.Fatal(err)
 	}
-	if err := apply(t, g, "active", 1, true, `{}`, now.Add(-time.Hour)); err != nil {
+	if err := apply(t, g, "active", 1, true, `{}`, now.Add(-StaleAfter-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.Serve(ctx, orgOne); !errors.Is(err, ErrStale) || !errors.Is(err, ErrNotServed) {
 		t.Fatalf("stale active org: %v", err)
 	}
-	if err := apply(t, g, "suspended", 2, true, `{}`, now.Add(-time.Hour)); err != nil {
+	if err := apply(t, g, "suspended", 2, true, `{}`, now.Add(-StaleAfter-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.Serve(ctx, orgOne); errors.Is(err, ErrStale) || !errors.Is(err, ErrNotServed) {
