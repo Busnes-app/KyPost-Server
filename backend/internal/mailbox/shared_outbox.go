@@ -224,6 +224,7 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		if err != nil {
 			return err
 		}
+		releaseKey() // s.tx runs this callback once today; a second run would drop the first hold
 		sealed, copyRaw, release, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used.Bytes))
 		releaseKey = release
 		if err != nil {
