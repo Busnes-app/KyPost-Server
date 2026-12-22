@@ -387,6 +387,15 @@ func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, sna
 // PurgeStorage is purge step 3's storage: each mailbox's under its receiving quota lock,
 // which fences an import write; then the users' directories (paired devices, CardDAV
 // passwords, sealed IMAP and CardDAV client credentials, every per-user file).
+//
+// Each user's settings lock is held too, until their directory is gone: a writer that
+// must not recreate it (config.UpdateExistingUserSettings) checks and writes under the
+// same lock, so it runs wholly before or after this. Locks are taken in fence order
+// (state.fenceOrder: settings before quota; the caller holds only the org fence), each
+// kind sorted by ID. ponytail: every lock is held for the whole step; in file mode that
+// is one open lock file per user and per mailbox, so an organisation of N accounts needs
+// about 2N descriptors (Go raises the soft limit to the hard one at start). Per-user
+// batches would be the upgrade if that ever runs short.
 func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mailboxes []string) error {
 	dirs, err := purgeDirs(configDir, stateDir, userIDs, mailboxes)
 	if err != nil {
@@ -395,13 +404,26 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 	receiving := filepath.Join(stateDir, "receiving")
 	_, noReceiving := os.Lstat(receiving)
 	locks := map[string]func(){}
+	var held []func()
 	defer func() {
 		for _, release := range locks {
 			release()
 		}
+		for _, release := range slices.Backward(held) {
+			release()
+		}
 	}()
+	for _, id := range slices.Sorted(slices.Values(userIDs)) {
+		path := config.UserSettingsPath(configDir, id)
+		var release func()
+		ctx, release, err = vol.Lock(ctx, path, config.UserSettingsFence(path), vol.Exclusive)
+		if err != nil {
+			return err
+		}
+		held = append(held, release)
+	}
 	if noReceiving == nil {
-		for _, id := range mailboxes {
+		for _, id := range slices.Sorted(slices.Values(mailboxes)) {
 			var release func()
 			ctx, release, err = vol.Lock(ctx, filepath.Join(receiving, "quota-"+id), vol.FenceQuota+id, vol.Exclusive)
 			if err != nil {
@@ -409,18 +431,6 @@ func PurgeStorage(ctx context.Context, configDir, stateDir string, userIDs, mail
 			}
 			locks[id] = release
 		}
-	}
-	// Each user's settings lock, held until their directory is gone: a writer
-	// that must not recreate it (config.UpdateExistingUserSettings) checks and
-	// writes under the same lock, so it runs wholly before or after this.
-	for _, id := range userIDs {
-		path := config.UserSettingsPath(configDir, id)
-		var release func()
-		ctx, release, err = vol.Lock(ctx, path, config.UserSettingsFence(path), vol.Exclusive)
-		if err != nil {
-			return err
-		}
-		defer release()
 	}
 	for _, dir := range dirs {
 		if dbbackend.Postgres() {

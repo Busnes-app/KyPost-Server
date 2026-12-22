@@ -21,12 +21,15 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 func setSenderName(t *testing.T, srv *Server, userID, name string) {
@@ -1047,5 +1050,124 @@ func TestQueuedMailWithARefusedNameComesBack(t *testing.T) {
 		if row := f.row(t, id); row.Status != "sent" {
 			t.Errorf("%s: %+v", label, row)
 		}
+	}
+}
+
+// settingsRow reports whether userID's settings document has a row (table mode).
+func settingsRow(t *testing.T, srv *Server, userID string) bool {
+	t.Helper()
+	db, err := volumes.Open(srv.stateDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	path := "users/" + config.SafeUserPathComponent(userID) + "/config.yaml"
+	if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM documents WHERE root = 'config' AND path = ?`, path).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n > 0
+}
+
+// seedSettings gives each member a settings row to erase.
+func seedSettings(t *testing.T, srv *Server, members ...orgMember) {
+	t.Helper()
+	for _, m := range members {
+		if err := config.UpdateUserSettings(srv.userSettingsPath(m.ID), func(st *config.UserSettings) error {
+			st.IdentityClaim = "Ada"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !settingsRow(t, srv, m.ID) {
+			t.Fatal("no settings row to erase for", m.ID)
+		}
+	}
+}
+
+func postMemberErasure(t *testing.T, px *purgeFixture, subject, event string) {
+	t.Helper()
+	if w := postDirectory(t, px.srv, testSyncKey, "user.erased", event, 2, orgUser(subject, orgA, false)); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+// A settings write racing the erasure in table mode (documents in tables, a
+// fenced mount, receiving data, so the erasure takes settings and quota
+// fences on one session): one that read the settings before the erasure, and
+// a background name check answered after it. Neither leaves a row behind or
+// brings one back.
+func TestTableDocumentsLateNameCheckNeverOutlivesTheErasure(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	px := newPurgeFixture(t)
+	arrived, gate := make(chan struct{}, 1), make(chan struct{})
+	var opened sync.Once
+	open := func() { opened.Do(func() { close(gate) }) }
+	t.Cleanup(open) // before the fixture's cleanup, which waits for held requests
+	namePolicyFixture(t, px.srv, func(w http.ResponseWriter, check suiteNameRequest) {
+		arrived <- struct{}{}
+		<-gate
+		allowTestName(w, check)
+	})
+	mountServerDocuments(t, px.srv)
+	seedSettings(t, px.srv, px.a, px.other)
+	ctx := t.Context()
+
+	// 1. A write between its check and its write while member-a is erased.
+	checked, write := make(chan struct{}), make(chan struct{})
+	var first sync.Once
+	updated := make(chan error, 1)
+	go func() {
+		updated <- config.UpdateExistingUserSettings(px.srv.userSettingsPath(px.a.ID), func(st *config.UserSettings) error {
+			first.Do(func() {
+				close(checked)
+				<-write
+			})
+			st.IdentityName = "Ada"
+			return nil
+		})
+	}()
+	<-checked
+	postMemberErasure(t, px, "member-a", "erase-member-a")
+	purged := make(chan error, 1)
+	go func() { purged <- px.srv.runPurges(ctx, time.Now()) }()
+	time.Sleep(200 * time.Millisecond)
+	close(write)
+	<-updated // a refusal or a write before the erasure; the row is what counts
+	if err := <-purged; err != nil {
+		t.Fatal(err)
+	}
+	if settingsRow(t, px.srv, px.a.ID) {
+		t.Fatal("a settings write in flight left a row behind the erasure")
+	}
+
+	// 2. A sign-in's name check still at the service while member-a2 is erased.
+	px.srv.rememberIdentityName(px.other.ID, "Bea")
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the name check never reached the service")
+	}
+	postMemberErasure(t, px, "member-a2", "erase-member-a2")
+	if err := px.srv.runPurges(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if settingsRow(t, px.srv, px.other.ID) {
+		t.Fatal("the erasure left member-a2's settings")
+	}
+	open()
+	px.srv.nameChecks.Wait()
+	if settingsRow(t, px.srv, px.other.ID) {
+		t.Fatal("a late name check brought the erased settings back")
+	}
+	err := config.UpdateExistingUserSettings(px.srv.userSettingsPath(px.other.ID), func(*config.UserSettings) error { return nil })
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a later write was not refused:", err)
+	}
+	if settingsRow(t, px.srv, px.other.ID) {
+		t.Fatal("a later write brought the erased settings back")
+	}
+	if done, err := tenancy.Purged(ctx, px.db, orgA, "member-a2"); err != nil || !done {
+		t.Fatal("member-a2's erasure did not finish", done, err)
 	}
 }
