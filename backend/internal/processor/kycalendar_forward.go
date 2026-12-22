@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,14 +25,30 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
-// Retry bounds for forwards KyCalendar did not take: a few later ticks, then
-// give up. ponytail: in memory, so a restart drops pending retries; the mail
-// itself stays an ordinary message with a working RSVP card.
+// Retry bounds for plaintext forwards KyCalendar did not take (unreachable, 429
+// or 5xx, as its 503 while its own account copy is out of date): pauses from 1 min
+// doubling to forwardRetryMax, retried at the user's next tick once due, until
+// forwardRetryFor after the first attempt. Every pass and every add first drops
+// the expired forwards of all users, so an account no longer polled does not
+// keep its place. One user holds at most maxForwardPerUser, all users together
+// maxForwardPending and maxForwardBytes; whatever is dropped is logged.
+// ponytail: in memory, so a restart drops pending retries; the mail itself stays
+// an ordinary message with a working RSVP card. Not the sealed path's on-disk
+// queue: that holds the object under a server key, weaker at rest than mail a
+// user has encrypted to their own key.
 const (
-	maxForwardAttempts = 3
-	maxForwardPending  = 256
-	forwardTimeout     = 15 * time.Second
+	forwardRetryFor   = 6 * time.Hour
+	forwardRetryMax   = 30 * time.Minute
+	maxForwardPending = 256
+	maxForwardPerUser = 16
+	maxForwardBytes   = 8 << 20
+	forwardTimeout    = 15 * time.Second
 )
+
+// forwardRetry is the pause after a forward's attempts-th failed attempt.
+func forwardRetry(attempts int) time.Duration {
+	return min(time.Minute<<min(max(attempts-1, 0), 10), forwardRetryMax)
+}
 
 // dkimAlignedFrom is the alignment check, a var so tests need no DNS.
 var dkimAlignedFrom = func(raw []byte) string { return imapadapter.DKIMAlignedFrom(raw, nil) }
@@ -43,14 +61,25 @@ type itipForwarder struct {
 	client  *kycalendar.Client
 	mu      sync.Mutex
 	pending []pendingForward
+	bytes   int // the pending forwards' sizes
 	// e2ee caches kycalendar.E2EEMarker once set: it is never unset while running.
 	e2ee atomic.Bool
 }
 
 type pendingForward struct {
 	userID, eventID string
-	body            map[string]any
-	attempts        int
+	// identity is the KyCalendar account the body names (forwardIdentity): a
+	// retry for an account linked anew since is dropped, never posted.
+	identity    string
+	body        map[string]any
+	size        int // the object and sender's bytes, counted against maxForwardBytes
+	attempts    int
+	first, next time.Time // the first attempt; when the next is due
+}
+
+// forwardIdentity is the KyCalendar account a forward body names.
+func forwardIdentity(body map[string]any) string {
+	return fmt.Sprint(body["sub"], "\x00", body["issuer"], "\x00", body["org_id"])
 }
 
 // SetKyCalendar pairs KyCalendar. Startup-only, before Start; nil or an
@@ -232,7 +261,7 @@ func (p *Poller) deliverInbound(ctx context.Context, uc userCtx, item kycalendar
 func (p *Poller) forwardPlain(ctx context.Context, uc userCtx, item kycalendar.DeferredItem) {
 	body := uc.kycalBody()
 	body["from"], body["dkim_aligned"], body["ics"] = item.From, true, string(item.ICS)
-	p.postForward(ctx, pendingForward{userID: uc.id, eventID: item.EventID, body: body})
+	p.postForward(ctx, pendingForward{userID: uc.id, eventID: item.EventID, identity: forwardIdentity(body), body: body, size: len(item.ICS) + len(item.From)})
 }
 
 // postSealed posts item sealed to key (contract section 4b) and reports whether KyCalendar
@@ -418,33 +447,90 @@ func (p *Poller) postForward(ctx context.Context, f pendingForward) {
 			"result", strconv.Itoa(status)+" "+kycalendar.Outcome(answer))
 		return
 	}
+	now := time.Now()
+	if f.first.IsZero() {
+		f.first = now
+	}
 	f.attempts++
 	p.log.Info("kycalendar invitation not taken", "user_id", f.userID, "event_id", f.eventID, "result", strconv.Itoa(status))
-	if f.attempts >= maxForwardAttempts {
-		return
-	}
+	f.next = now.Add(forwardRetry(f.attempts))
 	p.itip.mu.Lock()
-	defer p.itip.mu.Unlock()
-	if len(p.itip.pending) < maxForwardPending {
+	dropped := p.itip.expireLocked(now)
+	reason := ""
+	switch {
+	case now.Sub(f.first) >= forwardRetryFor:
+		reason = "expired"
+	case p.itip.countLocked(f.userID) >= maxForwardPerUser:
+		reason = "user_queue_full"
+	case len(p.itip.pending) >= maxForwardPending || p.itip.bytes+f.size > maxForwardBytes:
+		reason = "queue_full"
+	default:
 		p.itip.pending = append(p.itip.pending, f)
+		p.itip.bytes += f.size
+	}
+	p.itip.mu.Unlock()
+	p.dropForwards(dropped, "expired")
+	if reason != "" {
+		p.dropForwards([]pendingForward{f}, reason)
 	}
 }
 
-// retryForwards re-posts the user's queued forwards, once each per tick.
-func (p *Poller) retryForwards(ctx context.Context, userID string) {
-	p.itip.mu.Lock()
-	var mine []pendingForward
-	kept := p.itip.pending[:0]
-	for _, f := range p.itip.pending {
+// expireLocked removes and returns every user's forwards past forwardRetryFor.
+func (q *itipForwarder) expireLocked(now time.Time) []pendingForward {
+	var expired []pendingForward
+	q.pending = slices.DeleteFunc(q.pending, func(f pendingForward) bool {
+		if now.Sub(f.first) < forwardRetryFor {
+			return false
+		}
+		expired = append(expired, f)
+		q.bytes -= f.size
+		return true
+	})
+	return expired
+}
+
+func (q *itipForwarder) countLocked(userID string) int {
+	n := 0
+	for _, f := range q.pending {
 		if f.userID == userID {
-			mine = append(mine, f)
-		} else {
-			kept = append(kept, f)
+			n++
 		}
 	}
-	p.itip.pending = kept
+	return n
+}
+
+// dropForwards logs each forward given up, and why.
+func (p *Poller) dropForwards(dropped []pendingForward, reason string) {
+	for _, f := range dropped {
+		p.log.Error("kycalendar invitation not forwarded; retry dropped", "user_id", f.userID, "event_id", f.eventID,
+			"reason", reason, "attempts", strconv.Itoa(f.attempts), "remedy", "the invitation stays in the mailbox; add it to the calendar from there")
+	}
+}
+
+// retryForwards re-posts the user's due queued forwards, once each per tick,
+// after dropping every user's expired ones; a forward naming another KyCalendar
+// account than the user's current one is dropped, not posted.
+func (p *Poller) retryForwards(ctx context.Context, uc userCtx) {
+	now := time.Now()
+	identity := forwardIdentity(uc.kycalBody())
+	p.itip.mu.Lock()
+	dropped := p.itip.expireLocked(now)
+	var mine []pendingForward
+	p.itip.pending = slices.DeleteFunc(p.itip.pending, func(f pendingForward) bool {
+		if f.userID != uc.id || f.next.After(now) {
+			return false
+		}
+		mine = append(mine, f)
+		p.itip.bytes -= f.size
+		return true
+	})
 	p.itip.mu.Unlock()
+	p.dropForwards(dropped, "expired")
 	for _, f := range mine {
+		if f.identity != identity {
+			p.dropForwards([]pendingForward{f}, "relinked")
+			continue
+		}
 		p.postForward(ctx, f)
 	}
 }

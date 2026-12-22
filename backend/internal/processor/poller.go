@@ -1299,7 +1299,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 	ownAddress := p.accountAddress(uc.id)
 
 	if uc.kycalSub != "" {
-		p.retryForwards(ctx, uc.id)
+		p.retryForwards(ctx, uc)
 	}
 	var res tickResult
 	claimed := p.messageClaims()
