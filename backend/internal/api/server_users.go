@@ -133,15 +133,29 @@ func (s *Server) handleUsersUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	u, err := s.users.SetRole(id, role)
+	before, err := s.users.Get(id)
 	if err != nil {
 		writeUserStoreError(w, err)
 		return
 	}
-	// SetRole raised the account's credential generation with the role, so every
-	// session and agent token from before is refused from now on; deleting them is
-	// tidying up. An administrator changing their own role moves the session in
-	// use to the new generation; if that fails, it ends like the others.
+	// An administrator changing their own role keeps the session in use.
+	keep := ""
+	if sess, token, ok := s.sessionOf(r); ok && sess.UserID == id {
+		keep = token
+	}
+	u, err := s.changeRole(r.Context(), before, role, keep)
+	if errors.Is(err, errCredentialsNotEnded) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "unavailable", "error": "the role was not changed: the account's sessions could not be ended first; try again"})
+		return
+	}
+	if err != nil {
+		writeUserStoreError(w, err)
+		return
+	}
+	// SetRole raised the account's credential generation with the role, so any
+	// session or agent token made meanwhile is refused from now on; deleting it is
+	// tidying up. The session in use moves to the new generation; if that fails,
+	// it ends like the others.
 	if sess, token, ok := s.sessionOf(r); ok && sess.UserID == u.ID {
 		s.moveOwnSession(r.Context(), token, u)
 	}
@@ -465,6 +479,36 @@ func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User,
 // for activateAccount's credential clean-up failing.
 var activationCleanupHook func() error
 
+// errCredentialsNotEnded refuses a role change whose credentials could not be
+// ended first; the role is unchanged.
+var errCredentialsNotEnded = errors.New("sessions and agent tokens could not be ended")
+
+// changeRole is how a role changes. It first ends u's agent tokens and sessions
+// (except keepToken) and changes nothing when that fails: a replica that does not
+// check credential generations would otherwise accept a left-over session with the
+// new role. SetRole then raises the generation, which refuses whatever was made in
+// between. The role u already has ends nothing.
+func (s *Server) changeRole(ctx context.Context, u users.User, role users.Role, keepToken string) (users.User, error) {
+	if u.Role != role {
+		if s.globalStore != nil {
+			if err := s.globalStore.DeleteUserAgentTokens(ctx, u.ID); err != nil {
+				return users.User{}, errors.Join(errCredentialsNotEnded, err)
+			}
+		}
+		if err := s.revokeUserSessions(u.ID, keepToken); err != nil {
+			return users.User{}, errors.Join(errCredentialsNotEnded, err)
+		}
+		if beforeRoleWriteHook != nil {
+			beforeRoleWriteHook()
+		}
+	}
+	return s.users.SetRole(u.ID, role)
+}
+
+// beforeRoleWriteHook, when set by a test, runs between changeRole ending the
+// credentials and writing the role: where a sign-in on another replica can fall.
+var beforeRoleWriteHook func()
+
 // credentialCleanupHook, when set by a test and returning an error, stands in
 // for every delete in cleanUpCredentials failing.
 var credentialCleanupHook func() error
@@ -481,8 +525,8 @@ func (s *Server) moveOwnSession(ctx context.Context, token string, u users.User)
 	}
 }
 
-// cleanUpCredentials deletes u's sessions and AI agent tokens from any credential
-// generation but u's, then clears the clean-up the account owes. The generation
+// cleanUpCredentials deletes u's sessions and AI agent tokens from before u's
+// credential generation, never from a later one, then clears the clean-up the account owes. The generation
 // already refuses them, so this matters only to a replica or rollback that does
 // not check it. A failure is logged and stays owed: StartCredentialCleanupSweeper
 // retries it. Paired devices and CardDAV never reach a role-gated route, so a
@@ -515,7 +559,7 @@ func (s *Server) deleteStaleCredentials(ctx context.Context, userID string, gene
 		}
 		for _, row := range rows {
 			var sess Session
-			if json.Unmarshal([]byte(row.Data), &sess) == nil && sess.CredentialGeneration == generation {
+			if json.Unmarshal([]byte(row.Data), &sess) == nil && sess.CredentialGeneration >= generation {
 				continue
 			}
 			if err := s.shared.DeleteSession(ctx, row.Hash); err != nil {
@@ -525,7 +569,7 @@ func (s *Server) deleteStaleCredentials(ctx context.Context, userID string, gene
 	} else {
 		s.sessMu.Lock()
 		for token, sess := range s.sessions {
-			if sess.UserID == userID && sess.CredentialGeneration != generation {
+			if sess.UserID == userID && sess.CredentialGeneration < generation {
 				delete(s.sessions, token)
 			}
 		}

@@ -451,7 +451,20 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		// A demotion of the last active admin is refused, not swallowed: the
 		// fence stays at the prior revision, so the same event applies once
 		// the directory has promoted somebody else.
-		updated, err := s.users.SetRole(existing.ID, role)
+		// Checked before changeRole ends anything, so a refused event, redelivered
+		// or not, does not sign the last administrator out.
+		if role != users.RoleAdmin {
+			if last, err := s.isLastActiveAdmin(existing.ID); err != nil {
+				return false, errors.New("failed to set role")
+			} else if last {
+				status, err := syncErrStatus(users.ErrLastActiveAdmin, "failed to set role")
+				return false, &syncRefusal{status, err}
+			}
+		}
+		updated, err := s.changeRole(ctx, existing, role, "")
+		if errors.Is(err, errCredentialsNotEnded) {
+			return false, &syncRefusal{http.StatusServiceUnavailable, errors.New("the user's sessions could not be ended, so the role is unchanged; retry later")}
+		}
 		if err != nil {
 			status, err := syncErrStatus(err, "failed to set role")
 			return false, &syncRefusal{status, err}

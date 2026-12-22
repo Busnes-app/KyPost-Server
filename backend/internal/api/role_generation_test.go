@@ -21,6 +21,17 @@ func failCredentialCleanup(t *testing.T) {
 	t.Cleanup(func() { credentialCleanupHook = nil })
 }
 
+// signInBeforeRoleWrite runs signIn once in the gap between changeRole ending the
+// credentials and writing the role, where another replica's sign-in can fall.
+func signInBeforeRoleWrite(t *testing.T, signIn func()) {
+	t.Helper()
+	beforeRoleWriteHook = func() {
+		beforeRoleWriteHook = nil
+		signIn()
+	}
+	t.Cleanup(func() { beforeRoleWriteHook = nil })
+}
+
 func cookieAlive(srv *Server, token string) (AuthContext, bool) {
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	req.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
@@ -38,9 +49,9 @@ func agentTokenWorks(t *testing.T, srv *Server, token string) bool {
 	return rawMCP(t, srv, listToolsRPC, bearerHeader(token)).Code == http.StatusOK
 }
 
-// A directory promotion whose clean-up fails never gives the old session admin
-// rights: the generation refuses it at once, deleted or not, and the event is
-// applied. Repeated and stale events change nothing.
+// A directory promotion ends the sessions first. One signed in between that and the
+// role write, whose clean-up then fails, never gets admin rights: the generation
+// refuses it, deleted or not. Repeated and stale events change nothing.
 func TestDirectoryPromotionNeverGrantsOldSessionAdmin(t *testing.T) {
 	srv := newDirectoryTestServer(t)
 	const sub = "gen-sub"
@@ -51,11 +62,13 @@ func TestDirectoryPromotionNeverGrantsOldSessionAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, _ := mintSessionForTest(srv, u.ID)
-	if ac, ok := cookieAlive(srv, old); !ok || ac.Role != users.RoleUser {
-		t.Fatalf("before: ok=%v role=%q", ok, ac.Role)
-	}
-
+	var old string
+	signInBeforeRoleWrite(t, func() {
+		old, _ = mintSessionForTest(srv, u.ID)
+		if ac, ok := cookieAlive(srv, old); !ok || ac.Role != users.RoleUser {
+			t.Errorf("before the role write: ok=%v role=%q", ok, ac.Role)
+		}
+	})
 	failCredentialCleanup(t)
 	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-2", 2, scimUser(sub, "gen_user", true, "kypost.admin"))); got != "applied" {
 		t.Fatalf("promotion: %q", got)
@@ -147,10 +160,11 @@ func TestReactivationEndsEveryEarlierCredential(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		old, _ := mintSessionForTest(srv, u.ID)
 		if _, err := srv.users.Deactivate(u.ID); err != nil {
 			t.Fatal(err)
 		}
+		var old string
+		signInBeforeRoleWrite(t, func() { old, _ = mintSessionForTest(srv, u.ID) })
 		failCredentialCleanup(t)
 		if rec := putRole(srv, admin, u.ID, "admin"); rec.Code != http.StatusOK {
 			t.Fatalf("role edit while inactive: %d %s", rec.Code, rec.Body.String())
@@ -189,8 +203,11 @@ func TestAdminRoleChangeEndsSessionsEvenWhenCleanupFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, _ := mintSessionForTest(srv, u.ID)
-	tokenID, token := seedAgentToken(t, srv, u.ID, state.AgentScopeRead, time.Now())
+	var old, tokenID, token string
+	signInBeforeRoleWrite(t, func() {
+		old, _ = mintSessionForTest(srv, u.ID)
+		tokenID, token = seedAgentToken(t, srv, u.ID, state.AgentScopeRead, time.Now())
+	})
 
 	func() {
 		failCredentialCleanup(t)
@@ -209,15 +226,10 @@ func TestAdminRoleChangeEndsSessionsEvenWhenCleanupFails(t *testing.T) {
 		t.Fatalf("test setup: the agent token should still be stored: %v", err)
 	}
 
-	// Demotion: the token was minted as a user, promoted (refused as admin), and
-	// a demotion back must not revive it, even when deleting it fails again.
-	credentialCleanupHook = func() error { return errors.New("injected clean-up failure") }
-	if rec := putRole(srv, admin, u.ID, "user"); rec.Code != http.StatusOK {
-		t.Fatalf("demotion: %d %s", rec.Code, rec.Body.String())
-	}
-	credentialCleanupHook = nil
-	if _, err := srv.globalStore.AgentToken(context.Background(), tokenID); err != nil {
-		t.Fatalf("test setup: the agent token should still be stored: %v", err)
+	// Back to user: written straight to the store, as an earlier delete would end
+	// the token first. The generation alone must keep refusing it.
+	if _, err := srv.users.SetRole(u.ID, users.RoleUser); err != nil {
+		t.Fatal(err)
 	}
 	if agentTokenWorks(t, srv, token) {
 		t.Fatal("an agent token from before two role changes works again")
@@ -236,6 +248,15 @@ func TestAdminRoleChangeEndsSessionsEvenWhenCleanupFails(t *testing.T) {
 	}
 	if _, ok := cookieAlive(srv, other); ok {
 		t.Fatal("self demotion left the administrator's other session working")
+	}
+
+	// Promoted again by somebody else: the cookie kept through the demotion ends,
+	// so it never carries the administrator role a second time.
+	if rec := putRole(srv, u.ID, admin, "admin"); rec.Code != http.StatusOK {
+		t.Fatalf("promotion by another administrator: %d %s", rec.Code, rec.Body.String())
+	}
+	if ac, ok := cookieAlive(srv, "session-token-"+admin); ok {
+		t.Fatalf("the cookie from before the promotion works with role %q", ac.Role)
 	}
 }
 
@@ -291,10 +312,13 @@ func TestRoleChangeRefusesSessionAcrossReplicas(t *testing.T) {
 	if _, err := a.users.ClearMustChangePassword(u.ID); err != nil {
 		t.Fatal(err)
 	}
-	token := cookieValue(loginCookies(t, b, "replica-user", password), "kypost_session")
-	if ac, ok := cookieAlive(b, token); !ok || ac.Role != users.RoleUser {
-		t.Fatalf("signed in on b: ok=%v role=%q", ok, ac.Role)
-	}
+	var token string
+	signInBeforeRoleWrite(t, func() {
+		token = cookieValue(loginCookies(t, b, "replica-user", password), "kypost_session")
+		if ac, ok := cookieAlive(b, token); !ok || ac.Role != users.RoleUser {
+			t.Errorf("signed in on b: ok=%v role=%q", ok, ac.Role)
+		}
+	})
 	failCredentialCleanup(t)
 	if rec := putRole(a, a.mustBootstrapUserID(t), u.ID, "admin"); rec.Code != http.StatusOK {
 		t.Fatalf("role change on a: %d %s", rec.Code, rec.Body.String())
@@ -373,7 +397,10 @@ func TestCredentialCleanupRetriedAfterRestart(t *testing.T) {
 	if _, err := a.users.ClearMustChangePassword(u.ID); err != nil {
 		t.Fatal(err)
 	}
-	old := cookieValue(loginCookies(t, a, "retry-user", password), "kypost_session")
+	var old string
+	signInBeforeRoleWrite(t, func() {
+		old = cookieValue(loginCookies(t, a, "retry-user", password), "kypost_session")
+	})
 	func() {
 		failCredentialCleanup(t)
 		defer func() { credentialCleanupHook = nil }()
@@ -490,5 +517,181 @@ func TestReactivateTwiceKeepsNewSessions(t *testing.T) {
 	}
 	if _, ok := cookieAlive(srv, after); !ok {
 		t.Fatal("an activation of an active account ended a new session")
+	}
+}
+
+// Between a sweep reading an account at one generation and deleting, the role can
+// change again and the person sign in. The late sweep deletes only what is older
+// than what it read, so the new session and agent token stay, on both layouts.
+func TestLateSweepKeepsNewerCredentials(t *testing.T) {
+	check := func(t *testing.T, srv *Server) {
+		ctx := context.Background()
+		u, err := srv.users.Create(ctx, "late-sweep", "late-sweep-password", users.RoleAdmin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin := srv.mustBootstrapUserID(t)
+		var leftover string
+		signInBeforeRoleWrite(t, func() {
+			leftover, _ = mintSessionForTest(srv, u.ID)
+			leftover = renameSession(t, srv, leftover, "leftover")
+		})
+		func() {
+			failCredentialCleanup(t)
+			defer func() { credentialCleanupHook = nil }()
+			if rec := putRole(srv, admin, u.ID, "user"); rec.Code != http.StatusOK {
+				t.Fatalf("first change: %d %s", rec.Code, rec.Body.String())
+			}
+		}()
+		var fresh, tokenID string
+		credentialCleanupHook = func() error {
+			credentialCleanupHook = nil // the sweep holds generation 1 from here on
+			for _, role := range []string{"admin", "user"} {
+				if rec := putRole(srv, admin, u.ID, role); rec.Code != http.StatusOK {
+					t.Errorf("change to %s: %d %s", role, rec.Code, rec.Body.String())
+				}
+			}
+			fresh, _ = mintSessionForTest(srv, u.ID)
+			tokenID, _ = seedAgentToken(t, srv, u.ID, state.AgentScopeRead, time.Now())
+			return nil
+		}
+		t.Cleanup(func() { credentialCleanupHook = nil })
+		srv.sweepCredentialCleanup(ctx)
+		if fresh == "" {
+			t.Fatal("test setup: the sweep did not reach the account")
+		}
+		if ac, ok := cookieAlive(srv, fresh); !ok || ac.Role != users.RoleUser {
+			t.Fatal("a late sweep ended a session signed in after a newer role change")
+		}
+		if _, err := srv.globalStore.AgentToken(ctx, tokenID); err != nil {
+			t.Fatalf("a late sweep ended a newer agent token: %v", err)
+		}
+		if sessionStored(srv, leftover) {
+			t.Fatal("the older session is still stored")
+		}
+	}
+	t.Run("in memory", func(t *testing.T) { check(t, newTestServer(t)) })
+	t.Run("shared", func(t *testing.T) { a, _ := sharedPair(t); check(t, a) })
+}
+
+// renameSession stores token's session under another cookie value.
+func renameSession(t *testing.T, srv *Server, token, to string) string {
+	t.Helper()
+	ctx := context.Background()
+	sess, ok, err := srv.lookupSession(ctx, token)
+	if err != nil || !ok {
+		t.Fatalf("session to rename: %v %v", ok, err)
+	}
+	if srv.shared != nil {
+		err = srv.putSharedSession(ctx, to, sess)
+	} else {
+		err = srv.putSession(to, sess)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.dropSession(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+// A role change ends the account's sessions and agent tokens before it writes the
+// role. When it cannot, it reports the failure and the role stays as it was,
+// through the admin route and the directory; once it can, a repeat goes through.
+func TestRoleUnchangedWhenCredentialsCannotBeEnded(t *testing.T) {
+	closed := func(t *testing.T) *state.Store {
+		st, err := state.New(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	unchanged := func(t *testing.T, srv *Server, before users.User) {
+		t.Helper()
+		after, err := srv.users.Get(before.ID)
+		if err != nil || after.Role != before.Role || after.CredentialGeneration != before.CredentialGeneration {
+			t.Fatalf("role %q generation %d after a refused change, want %q %d (%v)", after.Role, after.CredentialGeneration, before.Role, before.CredentialGeneration, err)
+		}
+	}
+	t.Run("admin route, agent tokens", func(t *testing.T) {
+		srv := newTestServer(t)
+		u, err := srv.users.Create(context.Background(), "stuck", "stuck-password-long", users.RoleUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin, working := srv.mustBootstrapUserID(t), srv.globalStore
+		srv.globalStore = closed(t)
+		if rec := putRole(srv, admin, u.ID, "admin"); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "role was not changed") {
+			t.Fatalf("refusal: %d %s", rec.Code, rec.Body.String())
+		}
+		unchanged(t, srv, u)
+		srv.globalStore = working
+		if rec := putRole(srv, admin, u.ID, "admin"); rec.Code != http.StatusOK {
+			t.Fatalf("repeat: %d %s", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("directory", func(t *testing.T) {
+		srv := newDirectoryTestServer(t)
+		const sub = "stuck-sub"
+		if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-1", 1, scimUser(sub, "stuck_user", true))); got != "applied" {
+			t.Fatalf("create: %q", got)
+		}
+		u, _ := srv.users.GetBySSOSub(sub)
+		promote := func() *httptest.ResponseRecorder {
+			return postDirectory(t, srv, testSyncKey, "user.updated", "ev-2", 2, scimUser(sub, "stuck_user", true, "kypost.admin"))
+		}
+		working := srv.globalStore
+		srv.globalStore = closed(t)
+		if rec := promote(); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("refusal: %d %s", rec.Code, rec.Body.String())
+		}
+		unchanged(t, srv, u)
+		srv.globalStore = working
+		if got := directoryStatus(t, promote()); got != "applied" {
+			t.Fatalf("redelivery: %q", got)
+		}
+		if after, _ := srv.users.Get(u.ID); after.Role != users.RoleAdmin {
+			t.Fatalf("role after the redelivery: %q", after.Role)
+		}
+	})
+	t.Run("shared sessions", func(t *testing.T) {
+		a, _ := sharedPair(t)
+		u, err := a.users.Create(context.Background(), "stuck", "stuck-password-long", users.RoleUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		working := a.shared
+		a.shared = closed(t)
+		_, err = a.changeRole(context.Background(), u, users.RoleAdmin, "")
+		a.shared = working
+		if !errors.Is(err, errCredentialsNotEnded) {
+			t.Fatalf("refusal: %v", err)
+		}
+		unchanged(t, a, u)
+	})
+}
+
+// A directory event that would demote the last administrator is refused before it
+// ends anything, so redelivering it does not keep signing them out.
+func TestRefusedLastAdminDemotionKeepsSessions(t *testing.T) {
+	srv := newDirectoryTestServer(t)
+	const sub = "last-admin"
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-1", 1, scimUser(sub, "last_admin", true, "kypost.admin"))); got != "applied" {
+		t.Fatalf("create: %q", got)
+	}
+	u, _ := srv.users.GetBySSOSub(sub)
+	if _, err := srv.users.SetRole(srv.mustBootstrapUserID(t), users.RoleUser); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := mintSessionForTest(srv, u.ID)
+	if rec := postDirectory(t, srv, testSyncKey, "user.updated", "ev-2", 2, scimUser(sub, "last_admin", true)); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("demotion of the last administrator: %d %s", rec.Code, rec.Body.String())
+	}
+	if ac, ok := cookieAlive(srv, sess); !ok || ac.Role != users.RoleAdmin {
+		t.Fatalf("the refused demotion ended the session: ok=%v role=%q", ok, ac.Role)
 	}
 }

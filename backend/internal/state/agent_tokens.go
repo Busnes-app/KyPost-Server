@@ -115,10 +115,10 @@ func (s *Store) SetAgentTokenScope(ctx context.Context, userID, id, scope string
 	return s.oneAgentToken(s.db.ExecContext(ctx, `UPDATE agent_tokens SET scope=? WHERE id=? AND user_id=?`, scope, id, userID))
 }
 
-// DeleteStaleAgentTokens deletes userID's tokens from any credential generation
-// but generation.
+// DeleteStaleAgentTokens deletes userID's tokens from before generation. Never a
+// later one: a caller holding an old generation must not end what a newer sign-in made.
 func (s *Store) DeleteStaleAgentTokens(ctx context.Context, userID string, generation uint64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE user_id = ? AND credential_generation <> ?`, userID, generation)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM agent_tokens WHERE user_id = ? AND credential_generation < ?`, userID, generation)
 	return err
 }
 
