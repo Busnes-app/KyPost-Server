@@ -128,6 +128,38 @@ func TestLocalAndHostedEncryptedPreSortOuterHeadersOnly(t *testing.T) {
 			if logBuf.Len() != 0 {
 				t.Fatalf("unexpected log output on encrypted pre-sort: %s", logBuf.String())
 			}
+
+			// 3) Outer multipart/encrypted header with readable content must NOT take the
+			// header-only path: body rules must still run and file the message to Junk.
+			for _, bad := range []struct {
+				name string
+				raw  []byte
+			}{
+				{
+					name: "plain-part",
+					raw:  []byte("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: notice\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"fake1\"\r\n\r\n--fake1\r\nContent-Type: text/plain\r\n\r\nhello " + canary + "\r\n--fake1--\r\n"),
+				},
+				{
+					name: "html-part",
+					raw:  []byte("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: notice\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"fake2\"\r\n\r\n--fake2\r\nContent-Type: text/html\r\n\r\n<p>" + canary + "</p>\r\n--fake2--\r\n"),
+				},
+				{
+					name: "plain-alongside-armored-part",
+					raw:  []byte("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: notice\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"fake3\"\r\n\r\n--fake3\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--fake3\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nopaque\r\n-----END PGP MESSAGE-----\r\n--fake3\r\nContent-Type: text/plain\r\n\r\n" + canary + "\r\n--fake3--\r\n"),
+				},
+			} {
+				v, ok := mode.run(bad.raw)
+				if !ok || v.Folder != "Junk" {
+					t.Fatalf("%s: verdict=%+v ok=%v; want Folder=Junk", bad.name, v, ok)
+				}
+			}
+
+			// 4) Outer multipart/encrypted header with non-PGP octet-stream is not treated as encrypted.
+			nonPGP := []byte("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: notice\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"fake4\"\r\n\r\n--fake4\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--fake4\r\nContent-Type: application/octet-stream\r\n\r\nnot-a-pgp-message\r\n--fake4--\r\n")
+			v, ok = mode.run(nonPGP)
+			if !ok || strings.Contains(v.Detail, "message is encrypted") {
+				t.Fatalf("non-PGP octet-stream treated as encrypted: verdict=%+v ok=%v", v, ok)
+			}
 		})
 	}
 }

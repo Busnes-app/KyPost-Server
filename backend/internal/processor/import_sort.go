@@ -63,30 +63,24 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if hosted == nil && !local && usableIncomingKey(u) != nil {
 		return mailbox.Verdict{}, false, nil
 	}
-	head, err := mail.ReadMessage(bytes.NewReader(raw))
+	parsed, err := imapadapter.ParseRawContent(raw)
 	if err != nil {
-		return mailbox.Verdict{}, false, nil
+		return mailbox.Verdict{}, false, nil // malformed or too large: as today
 	}
-	// Encrypted mail uses only the outer headers the server already sees: no body
-	// parsing, no body access, no new logging, and no content-based classification.
-	encrypted := imapadapter.IsPGPMIMERootContentType(head.Header.Get("Content-Type"))
-	var parsed imapadapter.ParsedContent
+	// Confirm a valid RFC 3156 PGP/MIME envelope (root header, no readable body,
+	// and armored ciphertext payload) before switching to header-only sorting.
+	// Confirmed encrypted mail uses only the outer headers the server already sees:
+	// no body access, no new logging, and no content-based classification.
+	encrypted := parsed.Content.PGPEncrypted
 	if encrypted {
 		if hosted == nil && !local {
 			return mailbox.Verdict{}, false, nil // single-tenant receiving leaves encrypted mail to the poller
 		}
-	} else {
-		parsed, err = imapadapter.ParseRawContent(raw)
-		if err != nil {
-			return mailbox.Verdict{}, false, nil // malformed or too large: as today
-		}
-		if parsed.Content.PGPEncrypted {
-			if hosted == nil && !local {
-				return mailbox.Verdict{}, false, nil
-			}
-			encrypted = true
-			parsed = imapadapter.ParsedContent{}
-		}
+		parsed = imapadapter.ParsedContent{}
+	}
+	head, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return mailbox.Verdict{}, false, nil
 	}
 	uc, rulesComplete, err := p.importSortContext(u.ID, forward || hosted != nil || local)
 	if err != nil {
