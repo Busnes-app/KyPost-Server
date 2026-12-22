@@ -682,6 +682,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartReportSweeper,
 			srv.StartSealedSendSweeper,
 			srv.StartAgentTokenSweeper,
+			srv.StartCredentialCleanupSweeper,
 			srv.StartFeedbackSweeper,
 			srv.StartOrgPoller,
 			func(ctx context.Context) {

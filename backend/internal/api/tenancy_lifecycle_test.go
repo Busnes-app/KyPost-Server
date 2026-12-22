@@ -484,6 +484,47 @@ func TestAccountStandingRefusalsFirst(t *testing.T) {
 	}
 }
 
+// A web session from an earlier generation is over at once, whatever the org cache
+// knows; one from after it is kept while the cache is out of date or unreadable.
+func TestEarlierGenerationRefusedBeforeStaleCache(t *testing.T) {
+	for _, cache := range []string{"stale", "unreadable"} {
+		t.Run(cache, func(t *testing.T) {
+			srv, _, db := nativeMultiSSOServer(t)
+			alice := provisionMember(t, srv, db, "alice", orgA)
+			old, _ := mintSessionForTest(srv, alice.ID)
+			old = renameSession(t, srv, old, "earlier")
+			// A hosted member's role never changes; a deactivation raises it the same way.
+			if _, err := srv.users.Deactivate(alice.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := srv.users.Reactivate(alice.ID); err != nil {
+				t.Fatal(err)
+			}
+			fresh, _ := mintSessionForTest(srv, alice.ID)
+			if cache == "stale" {
+				agePoll(t, db, orgA, tenancy.StaleAfter+time.Minute)
+			} else if _, err := db.Exec(`ALTER TABLE orgs RENAME TO orgs_away`); err != nil {
+				t.Fatal(err)
+			}
+			check := func(token string) error {
+				req := httptest.NewRequest(http.MethodGet, "/api/contacts", nil)
+				req.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
+				_, ok, err := srv.currentUser(req)
+				if ok {
+					t.Error("a session worked without a known org status")
+				}
+				return err
+			}
+			if err := check(old); err != nil || sessionStored(srv, old) {
+				t.Errorf("earlier generation: %v, still stored %v; want refused and dropped", err, sessionStored(srv, old))
+			}
+			if err := check(fresh); err == nil || !sessionStored(srv, fresh) {
+				t.Errorf("current generation: %v, still stored %v; want come back later and kept", err, sessionStored(srv, fresh))
+			}
+		})
+	}
+}
+
 // A paired device and an agent token get every known refusal at once, a stale or
 // unreadable org cache or not; the cache alone is "try again later".
 func TestDeviceAndAgentRefusalsBeforeStaleCache(t *testing.T) {
@@ -540,6 +581,8 @@ func TestDeviceAndAgentRefusalsBeforeStaleCache(t *testing.T) {
 		{"deactivated", account("active", false), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
 		{"no org", account("orgId", ""), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
 		{"link revoked", account("ssoLinkRevokedAt", 1), retryAfterDeviceRevoked, 0, 0},
+		// A role change ends agent tokens; paired devices carry no generation and stay.
+		{"earlier generation", account("credentialGeneration", 1), live, live, http.StatusUnauthorized},
 		{"password change owed", account("mustChangePassword", true), 0, 0, 0},
 		{"administrator", account("role", users.RoleAdmin), live, live, http.StatusForbidden},
 		{"sign-in expired", func(t *testing.T) {

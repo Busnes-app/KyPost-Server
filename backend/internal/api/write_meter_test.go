@@ -92,11 +92,13 @@ func TestWithMailAuthDoesNotMeterReads(t *testing.T) {
 func mintSessionForTest(srv *Server, userID string) (string, string) {
 	token := "session-" + userID
 	csrf := "csrf-" + userID
+	u, _ := srv.users.Get(userID)
 	sess := Session{
-		UserID:    userID,
-		IssuedAt:  time.Now(),
-		ExpiresAt: time.Now().Add(24 * time.Hour),
-		CSRFToken: csrf,
+		UserID:               userID,
+		IssuedAt:             time.Now(),
+		ExpiresAt:            time.Now().Add(24 * time.Hour),
+		CSRFToken:            csrf,
+		CredentialGeneration: u.CredentialGeneration,
 	}
 	if srv.shared != nil {
 		if err := srv.putSharedSession(context.Background(), token, sess); err != nil {
