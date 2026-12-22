@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -272,11 +273,24 @@ func (o *Object) ReadBody(ctx context.Context, path string, size int64) ([]byte,
 		var s3err *s3.Error // status 0: no answer, or one cut off in the body
 		fromS3 := errors.As(err, &s3err)
 		final := err == nil || errors.Is(err, errObject) || fromS3 && s3err.StatusCode != 0
+		if ranOut && !final && !errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+		}
 		if final || !ranOut && !fromS3 || ctx.Err() != nil {
 			break
 		}
 	}
 	return body, err
+}
+
+// NoAnswer reports whether a ReadBody error says that the bucket did not answer: out of
+// time, broken off, throttled or a server error. The others are about that one object.
+func NoAnswer(err error) bool {
+	var e *s3.Error
+	if errors.As(err, &e) && !e.Missing {
+		return e.StatusCode == 0 || e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 // Write stores path at revision 0 with a plain PUT. Callers write only fresh NewObjectID keys;

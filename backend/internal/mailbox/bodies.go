@@ -235,8 +235,19 @@ func (s *Store) body(ctx context.Context, q rowQuerier, id int64, raw []byte, li
 	return s.readObject(ctx, object, size, sum)
 }
 
+// maxUnanswered is how many reads a page lets a silent bucket leave unanswered before it
+// asks for no more: each can take ReadBody's two full tries. A missing or damaged object is
+// an answer and does not count.
+const maxUnanswered = 4
+
+// bucketSilent marks a context whose reads take bodies from the row only.
+type bucketSilent struct{}
+
 // readObject reads a body object and checks it against its row's size and SHA-256.
 func (s *Store) readObject(ctx context.Context, object string, size int64, sum []byte) ([]byte, error) {
+	if ctx.Value(bucketSilent{}) != nil {
+		return nil, errUnavailable
+	}
 	if size >= largeBody {
 		select {
 		case largeReads <- struct{}{}:
@@ -288,11 +299,12 @@ func (s *Store) resolveMany(ctx context.Context, bodies []storedBody, limit int6
 // the bytes the caller's budget has left. With object storage it reads up to four ahead at
 // once, so a page of bodies does not wait for one object after another, but never more than
 // searchBatchBytes or that budget together: a larger body is read alone, when it is asked
-// for. Each body keeps its own error. Without object storage it reads one per call.
+// for. Each body keeps its own error. After maxUnanswered reads without an answer it still
+// returns the bodies the rows hold. Without object storage it reads one per call.
 func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64) func(i int, room int64) ([]byte, error) {
-	var ahead [4]bodyResult
+	var ahead [maxUnanswered]bodyResult
 	var sizes map[int64]int64
-	first, n := 0, 0
+	first, n, unanswered := 0, 0, 0
 	return func(i int, room int64) ([]byte, error) {
 		if s.objects == nil {
 			return s.rawWithin(ctx, folder, ids[i], limit)
@@ -305,8 +317,11 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 		}
 		if i >= first+n {
 			first, n = i, 1
-			total := sizes[ids[i]]
-			for n < len(ahead) && i+n < len(ids) && total+sizes[ids[i+n]] <= min(room, searchBatchBytes) {
+			total, most := sizes[ids[i]], maxUnanswered-unanswered
+			if most == 0 {
+				ctx, most = context.WithValue(ctx, bucketSilent{}, true), len(ahead)
+			}
+			for n < most && i+n < len(ids) && total+sizes[ids[i+n]] <= min(room, searchBatchBytes) {
 				total += sizes[ids[i+n]]
 				n++
 			}
@@ -315,6 +330,11 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 				wg.Go(func() { ahead[k].raw, ahead[k].err = s.rawWithin(ctx, folder, ids[first+k], limit) })
 			}
 			wg.Wait()
+			for _, r := range ahead[:n] {
+				if vol.NoAnswer(r.err) {
+					unanswered++
+				}
+			}
 		}
 		r := ahead[i-first]
 		ahead[i-first] = bodyResult{} // held once: the caller's budget counts it from here

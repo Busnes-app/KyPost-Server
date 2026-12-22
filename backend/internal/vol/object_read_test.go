@@ -51,14 +51,15 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 		answer answers
 		asked  int32
 		fails  error // nil: the body is read
+		silent bool  // NoAnswer
 	}{
-		"at once": {func(_ int32, w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }, 1, nil},
+		"at once": {func(_ int32, w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }, 1, nil, false},
 		"the first stalls": {func(try int32, w http.ResponseWriter, r *http.Request) {
 			if try == 1 {
 				stall(r, 5*time.Second)
 			}
 			_, _ = w.Write([]byte(body))
-		}, 2, nil},
+		}, 2, nil, false},
 		"the first stalls in the body": {func(try int32, w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "12")
 			_, _ = w.Write([]byte(body[:3]))
@@ -67,7 +68,7 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 				stall(r, 5*time.Second)
 			}
 			_, _ = w.Write([]byte(body[3:]))
-		}, 2, nil},
+		}, 2, nil, false},
 		"the first breaks off": {func(try int32, w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "12")
 			if try == 1 {
@@ -75,20 +76,24 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			}
 			_, _ = w.Write([]byte(body))
-		}, 2, nil},
+		}, 2, nil, false},
 		"slow, but in time for the second": {func(_ int32, w http.ResponseWriter, r *http.Request) {
 			stall(r, 700*time.Millisecond)
 			_, _ = w.Write([]byte(body))
-		}, 2, nil},
-		"both stall": {func(_ int32, _ http.ResponseWriter, r *http.Request) { stall(r, 5*time.Second) }, 2, context.DeadlineExceeded},
-		"missing":    {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }, 1, fs.ErrNotExist},
-		"refused":    {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }, 1, s3.ErrFailure},
+		}, 2, nil, false},
+		"both stall":     {func(_ int32, _ http.ResponseWriter, r *http.Request) { stall(r, 5*time.Second) }, 2, context.DeadlineExceeded, true},
+		"missing":        {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }, 1, fs.ErrNotExist, false},
+		"refused":        {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }, 1, s3.ErrFailure, false},
+		"a server error": {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotImplemented) }, 1, s3.ErrFailure, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			o, asked := bucket(t, tc.answer)
 			got, err := o.ReadBody(context.Background(), "kypost/cells/cell-a/probe/x", int64(len(body)))
 			if tc.fails == nil && (err != nil || string(got) != body) || !errors.Is(err, tc.fails) {
 				t.Fatalf("read %q: %v, want %v", got, err, tc.fails)
+			}
+			if NoAnswer(err) != tc.silent {
+				t.Fatalf("no answer: %v, want %v: %v", NoAnswer(err), tc.silent, err)
 			}
 			if asked.Load() != tc.asked {
 				t.Fatalf("asked %d times, want %d", asked.Load(), tc.asked)
@@ -110,10 +115,10 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 		stalls bool
 		asked  int32
 		fails  error
-	}{"the key stalls": {true, 2, errObject}, "the key is refused": {false, 1, errKey}} {
+	}{"the key stalls once": {true, 2, errObject}, "the key stalls": {true, 2, context.DeadlineExceeded}, "the key is refused": {false, 1, errKey}} {
 		o, asked := bucket(t, func(_ int32, w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
 		o.key = func(ctx context.Context, _ string) ([]byte, error) {
-			if asked.Load() == 2 {
+			if asked.Load() == 2 && tc.fails == errObject {
 				return make([]byte, 32), nil
 			}
 			if tc.stalls {
@@ -121,7 +126,7 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 			}
 			return nil, errKey
 		}
-		if _, err := o.ReadBody(context.Background(), sealed, int64(len(body))); !errors.Is(err, tc.fails) || asked.Load() != tc.asked {
+		if _, err := o.ReadBody(context.Background(), sealed, int64(len(body))); !errors.Is(err, tc.fails) || asked.Load() != tc.asked || NoAnswer(err) != errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("%s: asked %d times: %v", name, asked.Load(), err)
 		}
 	}

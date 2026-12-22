@@ -38,10 +38,6 @@ func (c *Client) MessageReferenceGeneration() string { return c.store.MessageRef
 const batchBytes = int64(192 << 20)
 const batchCount = 1000
 
-// maxUnavailable is how many unreadable bodies a page tries before it stops asking the
-// bucket: each can take ReadBody's two full tries.
-const maxUnavailable = 4
-
 // NewClient borrows the store; the caller owns its lifetime and closure.
 func NewClient(store *Store, from string) (*Client, error) {
 	a, err := mail.ParseAddress(from)
@@ -236,16 +232,11 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
 	out := map[int]imapadapter.MessageContent{}
 	var used int64
-	unavailable := 0
 	for i, uid := range uids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if _, seen := out[uid]; seen {
-			continue
-		}
-		if unavailable == maxUnavailable {
-			out[uid] = imapadapter.MessageContent{Unavailable: true}
 			continue
 		}
 		p, size, err := parseStored(read(i, batchBytes-used))
@@ -254,7 +245,6 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 		}
 		// One body the bucket does not give must not cost the caller the others.
 		if errors.Is(err, errUnavailable) && ctx.Err() == nil {
-			unavailable++
 			out[uid] = imapadapter.MessageContent{Unavailable: true}
 			continue
 		}
