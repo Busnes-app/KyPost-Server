@@ -28,15 +28,17 @@ const getPGPBootstrap = vi.fn(async (): Promise<{ protection: string }> => ({ pr
 const resolveRecipientKeys = vi.fn(async (addresses: string[], _sign?: boolean) => ({ results: addresses.map((address) => ({ address, usable: true, publicKey: "key", tier: "verified" })) }));
 const getPGPDiscoverySettings = vi.fn(async (): Promise<{ autoEncryptWhenKeyKnown: boolean } | null> => null);
 const checkPGPRecipients = vi.fn(async (_addresses: string[]): Promise<{ results: Record<string, unknown>[] }> => ({ results: [] }));
+const createSealedPickup = vi.fn(async (_address: string, _sealed: unknown) => ({ url: "https://mail.example.com/p/1" }));
 vi.mock("../api/pgp", () => ({
   checkPGPRecipients: (addresses: string[]) => checkPGPRecipients(addresses),
-  createSealedPickup: vi.fn(),
+  createSealedPickup: (address: string, sealed: unknown) => createSealedPickup(address, sealed),
   getPGPBootstrap: () => getPGPBootstrap(),
   getPGPDiscoverySettings: () => getPGPDiscoverySettings(),
   resolveRecipientKeys: (addresses: string[], sign?: boolean) => resolveRecipientKeys(addresses, sign),
   sendClientEncryptedMail: (req: Record<string, unknown>) => sendClientEncryptedMail(req)
 }));
-vi.mock("../api/sendas", () => ({ listSendAsAliases: async () => [] }));
+const listSendAsAliases = vi.fn(async (): Promise<{ address: string; status: string }[]> => []);
+vi.mock("../api/sendas", () => ({ listSendAsAliases: () => listSendAsAliases() }));
 
 const getSendDelay = vi.fn(async () => 0);
 const cancelScheduled = vi.fn(async (_mailbox: string, _id: string): Promise<{ ok: boolean; warning?: string }> => ({ ok: true }));
@@ -66,6 +68,7 @@ vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true }));
 const buildEncryptedDeliveries = vi.fn(async (_envelope: { date?: Date }) => [{ recipients: ["bob@example.com"], ciphertext: "wire" }]);
 const buildEncryptedDraft = vi.fn(async (_envelope: { date?: Date }) => "draft-ciphertext");
 const sealToSelf = vi.fn(async (_text: string): Promise<string> => "sealed-test");
+const openSealedToSelf = vi.fn(async (_sealed: string): Promise<string> => "{}");
 vi.mock("../lib/pgpClient", () => ({
   splitEncryptionGroups: async (groups: unknown[]) => groups,
   buildEncryptedDeliveries: (envelope: { date?: Date }) => buildEncryptedDeliveries(envelope),
@@ -74,6 +77,7 @@ vi.mock("../lib/pgpClient", () => ({
   buildEncryptedSentCopy: async () => "sent-ciphertext",
   buildSignedDelivery: vi.fn(),
   sealToSelf: (text: string) => sealToSelf(text),
+  openSealedToSelf: (sealed: string) => openSealedToSelf(sealed),
   encryptedAttachmentBudget: () => 1 << 20,
   OUTER_PLACEHOLDER_SUBJECT: "[Encrypted] Email sent by Krotri Mail"
 }));
@@ -94,6 +98,10 @@ afterEach(() => {
   // Leftover one-shot answers must not leak into the next test.
   getSendDelay.mockReset().mockResolvedValue(0);
   cancelScheduled.mockReset().mockResolvedValue({ ok: true });
+  openSealedToSelf.mockReset().mockResolvedValue("{}");
+  getPGPDiscoverySettings.mockReset().mockResolvedValue(null);
+  checkPGPRecipients.mockReset().mockResolvedValue({ results: [] });
+  listSendAsAliases.mockReset().mockResolvedValue([]);
   cleanup();
   vi.clearAllMocks();
   vi.useRealTimers();
@@ -641,8 +649,10 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     let saving: Promise<void> = Promise.resolve();
     act(() => { saving = result.current.saveComposeDraft(); });
     act(() => result.current.bindComposeAccount("u2"));
+    session.locked = true; // the next account's key: no unlock prompt for this save
     await act(async () => { check.resolve({ protection: "client" }); await saving; });
     expect(postJSON).not.toHaveBeenCalled();
+    expect(result.current.composeUnlockOpen).toBe(false);
     expect(result.current.composeOpen).toBe(false);
     expect(result.current.composeSubject).toBe("");
   });
@@ -713,5 +723,245 @@ describe("autosave failure notice", () => {
     act(() => result.current.closeComposeWindow());
     await act(async () => { fail(new Error("late refusal")); });
     expect(result.current.composeAutosaveFailed).toBe(false);
+  });
+});
+
+// Something the first account started settles only after another one signed in:
+// nothing of it may reach the second account's window, storage or requests.
+describe("an answer that arrives after another account signed in", () => {
+  const BOB = { tokens: [], draft: "bob@example.com" };
+  function signedInAs(userId: string) {
+    const view = renderHook((props: { userId: string }) => useCompose({ userId: props.userId, mailboxes: [] }), { initialProps: { userId } });
+    const switchTo = (id: string) => {
+      act(() => view.result.current.bindComposeAccount(id));
+      view.rerender({ userId: id });
+    };
+    return { result: view.result, switchTo };
+  }
+  const storeSealed = (userId: string) =>
+    window.sessionStorage.setItem(`kypost-compose-draft:${userId}`, JSON.stringify({ version: 2, savedAt: new Date().toISOString(), sealed: "sealed" }));
+  const opened = (subject: string) => JSON.stringify({ to: "", cc: "", bcc: "", subject, body: "", attachmentNames: [], mailbox: "", from: "", encrypt: false });
+
+  it("does not restore the earlier account's draft", async () => {
+    vi.useFakeTimers();
+    session.clientProtected = true;
+    storeSealed("u1");
+    const open = deferred<string>();
+    openSealedToSelf.mockImplementationOnce(() => open.promise);
+    const { result, switchTo } = signedInAs("u1");
+    act(() => result.current.openComposeWindow());
+    expect(openSealedToSelf).toHaveBeenCalledTimes(1);
+    const lateUnlock = result.current.restoreComposeSnapshot;
+    switchTo("u2");
+    act(() => result.current.openComposeWindow());
+    await act(async () => { open.resolve(opened("Alice's plans")); });
+    storeSealed("u1"); // even with a copy there to read
+    openSealedToSelf.mockResolvedValueOnce(opened("Alice's plans"));
+    await act(() => lateUnlock());
+    await act(() => vi.advanceTimersByTimeAsync(1500));
+    expect(result.current.composeOpen).toBe(true);
+    expect(result.current.composeSubject).toBe("");
+    expect(result.current.composeNotice).toBe("");
+    expect(window.sessionStorage.getItem("kypost-compose-draft:u2")).toBeNull();
+    expect(sealToSelf).not.toHaveBeenCalled();
+  });
+
+  it("puts nothing of the earlier account's draft in place before the next window opens", async () => {
+    session.clientProtected = true;
+    storeSealed("u1");
+    const open = deferred<string>();
+    openSealedToSelf.mockImplementationOnce(() => open.promise);
+    const { result, switchTo } = signedInAs("u1");
+    act(() => result.current.openComposeWindow());
+    switchTo("u2");
+    await act(async () => { open.resolve(opened("Alice's plans")); });
+    expect(result.current.composeSubject).toBe("");
+    expect(result.current.composeNotice).toBe("");
+  });
+
+  it("lets only the newest restore fill the window", async () => {
+    session.clientProtected = true;
+    storeSealed("u1");
+    const first = deferred<string>();
+    openSealedToSelf.mockImplementationOnce(() => first.promise).mockResolvedValueOnce(opened("newest"));
+    const { result } = signedInAs("u1");
+    act(() => result.current.openComposeWindow());
+    await act(() => result.current.restoreComposeSnapshot());
+    await act(async () => { first.resolve(opened("older")); });
+    expect(result.current.composeSubject).toBe("newest");
+  });
+
+  it.each(["read", "unreadable"])("attaches nothing the earlier account picked (%s)", async (outcome) => {
+    session.clientProtected = false;
+    const { result, switchTo } = signedInAs("u1");
+    let reader!: FileReader;
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (this: FileReader) { reader = this; });
+    try {
+      let picking: Promise<void> = Promise.resolve();
+      act(() => { picking = result.current.handleAttachmentPick({ target: { files: [new File(["x"], "alice.txt")], value: "" } } as never); });
+      switchTo("u2");
+      act(() => result.current.openComposeWindow());
+      await act(async () => {
+        (outcome === "read" ? reader.onload : reader.onerror)!.call(reader, {} as never);
+        await picking;
+      });
+      expect(result.current.composeAttachments).toEqual([]);
+      expect(result.current.composeError).toBe("");
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it("keeps no From choice or encryption setting of the earlier account", async () => {
+    session.clientProtected = false;
+    const late = deferred<{ address: string; status: string }[]>();
+    listSendAsAliases.mockResolvedValueOnce([{ address: "alice@example.com", status: "verified" }]);
+    getPGPDiscoverySettings.mockResolvedValueOnce({ autoEncryptWhenKeyKnown: true });
+    const { result, switchTo } = signedInAs("u1");
+    act(() => result.current.openComposeWindow());
+    await waitFor(() => expect(result.current.sendAsOptions).toHaveLength(1));
+    act(() => result.current.closeComposeWindow());
+    listSendAsAliases.mockImplementationOnce(() => late.promise);
+    act(() => result.current.openComposeWindow());
+    getPGPDiscoverySettings.mockImplementationOnce(() => new Promise(() => {}));
+    checkPGPRecipients.mockResolvedValue({ results: [{ address: "bob@example.com", hasKey: true, tier: "verified" }] });
+    listSendAsAliases.mockImplementationOnce(() => new Promise(() => {}));
+    switchTo("u2");
+    act(() => result.current.openComposeWindow());
+    act(() => result.current.setComposeTo(BOB));
+    expect(result.current.sendAsOptions).toEqual([]);
+    await act(async () => { late.resolve([{ address: "alice@example.com", status: "verified" }]); });
+    await act(() => new Promise((r) => setTimeout(r, 400))); // past the recipient check's 300 ms
+    expect(result.current.sendAsOptions).toEqual([]);
+    expect(result.current.composeEncrypt).toBe(false);
+  });
+
+  it("opens no unlock prompt for the earlier account's send", async () => {
+    session.clientProtected = true;
+    session.locked = true;
+    const delay = deferred<number>();
+    getSendDelay.mockImplementationOnce(() => delay.promise);
+    const { result, switchTo } = signedInAs("u1");
+    act(() => { result.current.setComposeTo(BOB); result.current.setComposeEncrypt(true); });
+    let sending: Promise<void> = Promise.resolve();
+    act(() => { sending = result.current.sendComposeEmail(); });
+    await waitFor(() => expect(getSendDelay).toHaveBeenCalled());
+    switchTo("u2");
+    await act(async () => { delay.resolve(0); await sending; });
+    expect(result.current.composeUnlockOpen).toBe(false);
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+  });
+
+  it("names none of the earlier account's recipients, and leaves a send under way alone", async () => {
+    session.clientProtected = true;
+    const built = deferred<{ recipients: string[]; ciphertext: string }[]>();
+    buildEncryptedDeliveries.mockImplementationOnce(() => built.promise);
+    const { result, switchTo } = signedInAs("u1");
+    act(() => { result.current.setComposeTo(BOB); result.current.setComposeEncrypt(true); });
+    let sending: Promise<void> = Promise.resolve();
+    act(() => { sending = result.current.sendComposeEmail(); });
+    await waitFor(() => expect(buildEncryptedDeliveries).toHaveBeenCalled());
+    switchTo("u2");
+    expect(result.current.composeSending).toBe(false);
+    act(() => { result.current.openComposeWindow(); });
+    act(() => { result.current.setComposeTo({ tokens: [], draft: "carol@example.com" }); });
+    getSendDelay.mockImplementationOnce(() => new Promise(() => {}));
+    act(() => { void result.current.sendComposeEmail(); });
+    expect(result.current.composeSending).toBe(true);
+    await act(async () => { built.resolve([{ recipients: ["bob@example.com"], ciphertext: "wire" }]); await sending; });
+    expect(result.current.composeQuantumWarning).toBe("");
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+    expect(result.current.composeSending).toBe(true);
+  });
+
+  it("stores no secure link for the earlier account's send", async () => {
+    session.clientProtected = true;
+    const keys = deferred<{ results: { address: string; usable: boolean; publicKey: string; tier: string }[] }>();
+    resolveRecipientKeys.mockImplementationOnce(() => keys.promise);
+    const { result, switchTo } = signedInAs("u1");
+    act(() => { result.current.setComposeTo(BOB); result.current.setComposeEncrypt(true); result.current.setComposeSendLinkForKeyless(true); });
+    let sending: Promise<void> = Promise.resolve();
+    act(() => { sending = result.current.sendComposeEmail(); });
+    await waitFor(() => expect(resolveRecipientKeys).toHaveBeenCalled());
+    switchTo("u2");
+    await act(async () => { keys.resolve({ results: [{ address: "bob@example.com", usable: false, publicKey: "", tier: "none" }] }); await sending; });
+    expect(createSealedPickup).not.toHaveBeenCalled();
+    expect(postJSON).not.toHaveBeenCalled();
+    expect(result.current.composeError).toBe("");
+  });
+
+  it.each(["secure-link notice", "signed message", "scheduled message"])("posts no %s for the earlier account's send", async (kind) => {
+    session.clientProtected = kind !== "scheduled message";
+    session.custody = "client";
+    const last = deferred<never>();
+    const step = kind === "secure-link notice" ? createSealedPickup : buildEncryptedDraft;
+    step.mockImplementationOnce(() => last.promise);
+    if (kind === "secure-link notice") resolveRecipientKeys.mockResolvedValueOnce({ results: [{ address: "bob@example.com", usable: false, publicKey: "", tier: "none" }] });
+    const { result, switchTo } = signedInAs("u1");
+    act(() => {
+      result.current.setComposeTo(BOB);
+      if (kind === "secure-link notice") { result.current.setComposeEncrypt(true); result.current.setComposeSendLinkForKeyless(true); }
+      if (kind === "signed message") result.current.setComposeSign(true);
+    });
+    let sending: Promise<void> = Promise.resolve();
+    act(() => { sending = result.current.sendComposeEmail(kind === "secure-link notice" ? undefined : new Date(Date.now() + 7_200_000)); });
+    await waitFor(() => expect(step).toHaveBeenCalled());
+    switchTo("u2");
+    await act(async () => { last.resolve((kind === "secure-link notice" ? { url: "https://mail.example.com/p/1" } : "draft") as never); await sending; });
+    expect(postJSON).not.toHaveBeenCalled();
+    expect(sendClientEncryptedMail).not.toHaveBeenCalled();
+    expect(result.current.composeError).toBe("");
+  });
+
+  it("posts no draft, and says nothing, for the earlier account's save", async () => {
+    session.clientProtected = true;
+    const sealed = deferred<string>();
+    buildEncryptedDraft.mockImplementationOnce(() => sealed.promise);
+    const { result, switchTo } = signedInAs("u1");
+    act(() => result.current.setComposeTo(BOB));
+    let saving: Promise<void> = Promise.resolve();
+    act(() => { saving = result.current.saveComposeDraft(); });
+    switchTo("u2");
+    expect(result.current.composeSavingDraft).toBe(false);
+    act(() => result.current.openComposeWindow());
+    await act(async () => { sealed.resolve("alice-draft"); await saving; });
+    expect(postJSON).not.toHaveBeenCalled();
+    expect(result.current.composeSuccess).toBe("");
+  });
+
+  it.each(["saved", "refused"])("says nothing when the earlier account's draft is %s late, and leaves a save under way alone", async (outcome) => {
+    session.clientProtected = false;
+    let settle!: () => void;
+    postJSON.mockImplementationOnce(() => new Promise((ok, no) => { settle = outcome === "saved" ? () => ok({}) : () => no(new Error("alice's refusal")); }));
+    const { result, switchTo } = signedInAs("u1");
+    act(() => result.current.setComposeTo(BOB));
+    let saving: Promise<void> = Promise.resolve();
+    act(() => { saving = result.current.saveComposeDraft(); });
+    switchTo("u2");
+    act(() => result.current.openComposeWindow());
+    act(() => result.current.setComposeTo(BOB));
+    postJSON.mockImplementationOnce(() => new Promise(() => {}));
+    act(() => { void result.current.saveComposeDraft(); });
+    await act(async () => { settle(); await saving; });
+    expect(result.current.composeSuccess).toBe("");
+    expect(result.current.composeError).toBe("");
+    expect(result.current.composeSavingDraft).toBe(true);
+  });
+
+  it("does not reopen a canceled message once other accounts signed in between", async () => {
+    session.clientProtected = false;
+    getSendDelay.mockResolvedValueOnce(20);
+    postJSON.mockResolvedValueOnce({ scheduled: true, delayed: true, id: "held-1", sendAt: new Date(Date.now() + 20_000).toISOString() });
+    const { result, switchTo } = signedInAs("u1");
+    act(() => result.current.setComposeTo(BOB));
+    await act(() => result.current.sendComposeEmail());
+    const canceled = deferred<{ ok: boolean }>();
+    cancelScheduled.mockImplementationOnce(() => canceled.promise);
+    let canceling: Promise<void> = Promise.resolve();
+    act(() => { canceling = result.current.cancelHeldSend("held-1"); });
+    switchTo("u2");
+    switchTo("u1");
+    await act(async () => { canceled.resolve({ ok: true }); await canceling; });
+    expect(result.current.composeOpen).toBe(false);
   });
 });

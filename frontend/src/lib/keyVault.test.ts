@@ -176,6 +176,14 @@ describe("keyVault lock state", () => {
     TIMEOUT
   );
 
+  it("stays locked when it was locked while the password was being checked", async () => {
+    const envelope = await wrapPrivateKey(SECRET, PASSWORD);
+    const unlocking = unlock(envelope, PASSWORD);
+    lock();
+    await expect(unlocking).rejects.toBeInstanceOf(VaultLockedError);
+    expect(isUnlocked()).toBe(false);
+  }, TIMEOUT);
+
   // Anything reachable after a tab close is readable by any script that
   // achieves XSS, which is exactly what this module protects against.
   //

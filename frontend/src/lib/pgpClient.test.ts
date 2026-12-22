@@ -4,8 +4,8 @@ import { describe, it, expect, vi } from "vitest";
 vi.mock("../ky-ui/brand.json", async () => ({ default: (await import("../ky-ui/brand-krotri.json")).default }));
 import * as openpgp from "openpgp";
 
-import { buildEncryptedDraft, buildEncryptedSentCopy, buildSignedDelivery, decryptForList, decryptMessage, encryptedAttachmentBudget, openSealedToSelf, sealToSelf, verifySignedMessage } from "./pgpClient";
-import { unlockWithArmoredKey, lock } from "./keyVault";
+import { buildEncryptedDeliveries, buildEncryptedDraft, buildEncryptedSentCopy, buildSignedDelivery, decryptForList, decryptMessage, encryptedAttachmentBudget, openSealedToSelf, sealToSelf, verifySignedMessage } from "./pgpClient";
+import { unlockWithArmoredKey, lock, VaultLockedError } from "./keyVault";
 import { decodeRFC2047 } from "./mimeContent";
 import { signatureState } from "../pages/read/signature";
 
@@ -769,5 +769,40 @@ describe("decryptForList", () => {
     const ciphertext = await encryptSignedFor(me.publicKey, me.privateKey, "Subject: x\r\nContent-Type: text/plain\r\n\r\nbody");
     lock();
     await expect(decryptForList(ciphertext)).rejects.toThrow();
+  });
+});
+
+// The vault is locked while the engine works, and another key is open by the
+// time it answers: the result was made with the earlier key, so it is dropped.
+describe("work that was under way when the vault locked", () => {
+  const envelope = { from: "ann@example.com", to: ["bob@example.com"], subject: "s" };
+  it.each<[string, "encrypt" | "decrypt" | "signDetached", (own: TestKey, sealed: string) => Promise<unknown>]>([
+    ["a signed delivery's encryption", "encrypt", (own) => buildEncryptedDeliveries(envelope, "text/plain", "x", [{ recipients: ["bob@example.com"], publicKeys: [own.publicKey] }], true)],
+    ["a signature", "signDetached", () => buildSignedDelivery(envelope, "text/plain", "x", ["bob@example.com"])],
+    ["the Sent copy", "encrypt", () => buildEncryptedSentCopy(envelope, "text/plain", "x", false)],
+    ["a draft", "encrypt", () => buildEncryptedDraft(envelope, "text/plain", "x")],
+    ["a sealed text", "encrypt", () => sealToSelf("x")],
+    ["opening a sealed text", "decrypt", (_own, sealed) => openSealedToSelf(sealed)],
+    ["reading a message", "decrypt", (_own, sealed) => decryptMessage(sealed, [], "ann@example.com")],
+    ["a list row", "decrypt", (_own, sealed) => decryptForList(sealed)]
+  ])("throws away %s", async (_name, method, work) => {
+    const own = await generateTestKey("Ann", "ann@example.com");
+    unlockWithArmoredKey(own.privateKey);
+    const sealed = await sealToSelf("kept");
+    const { wasmEngine } = await import("./pgpEngineWasm");
+    const real = wasmEngine[method].bind(wasmEngine) as (...args: unknown[]) => Promise<never>;
+    const spy = vi.spyOn(wasmEngine, method as "encrypt").mockImplementationOnce(async (...args: unknown[]) => {
+      const done = await real(...args);
+      lock();
+      unlockWithArmoredKey(own.privateKey);
+      return done;
+    });
+    try {
+      await expect(work(own, sealed)).rejects.toThrow(VaultLockedError);
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      lock();
+    }
   });
 });

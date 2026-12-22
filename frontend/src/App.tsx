@@ -14,6 +14,7 @@ import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlags } from "
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
+import { setContactSession } from "./lib/contactBook";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { finishSignOutWipe, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
@@ -195,6 +196,18 @@ export function App() {
   // signed out cannot bind, or mark moved, a tab now signed in as another.
   const authCall = useRef(0);
 
+  const lastUser = useRef("");
+  // At every sign-in, before its first render: another account's mail key,
+  // contacts key, open message and stored drafts go, unseen and unsaved.
+  function enterAccount(id: string) {
+    if (lastUser.current && lastUser.current !== id) {
+      clearPGPSession();
+      setContactSession();
+    }
+    lastUser.current = id;
+    compose.bindComposeAccount(id);
+  }
+
   // Reports whether KyPost is still unavailable.
   async function loadAuth(): Promise<boolean> {
     const call = ++authCall.current;
@@ -214,7 +227,7 @@ export function App() {
       setUnavailable(false);
       if (next.authenticated && next.sessionMark && pending.includes(next.sessionMark)) {
         if (!bindSessionUser(next.userId ?? "")) return false;
-        compose.bindComposeAccount(next.userId ?? "");
+        enterAccount(next.userId ?? "");
         setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
         await signOutNow(next.userId ?? "", next.sessionMark);
         return false;
@@ -231,8 +244,8 @@ export function App() {
       if (!bindSessionUser(next.authenticated ? (next.userId ?? "") : "")) {
         return false;
       }
-      // The open message and the stored drafts of any other account go, unseen and unsaved.
-      if (next.authenticated && next.userId) compose.bindComposeAccount(next.userId);
+      if (next.authenticated && next.userId) enterAccount(next.userId);
+      else clearPGPSession(); // the session is gone, and its unlocked key with it
       // Before the first render of a mail page, so its first request already follows the selection.
       const restored = next.authenticated && next.userId ? loadMailboxSelection(next.userId) : "";
       selectMailbox(restored);
@@ -262,6 +275,7 @@ export function App() {
       }
       setUnavailable(false);
       void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
+      clearPGPSession();
       bindSessionUser("");
       setAuth({ authenticated: false });
       return false;

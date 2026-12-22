@@ -101,7 +101,10 @@ The unwrapped key lives in module memory for the life of the page and is
 never written to `localStorage` or `sessionStorage` — both survive a tab
 close and are readable by any script that achieves XSS, which is exactly what
 this protects against. A reload means re-entering the password. There is a
-test asserting nothing lands in either store.
+test asserting nothing lands in either store. The key is dropped when the
+session ends or another account signs in in the tab, counts only for the
+account and fingerprint it was opened for, and work under way when it is
+dropped is thrown away. An outage keeps it.
 
 ### SSO-only accounts
 

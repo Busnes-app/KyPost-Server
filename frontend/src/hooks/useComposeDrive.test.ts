@@ -386,3 +386,15 @@ it("does not open the picker while KyDrive is unavailable", async () => {
   expect(api.pick).not.toHaveBeenCalled();
   api.status = { available: true, origin: "https://drive.example.com", appUrl: "https://drive.example.com/" };
 });
+
+it("a picker that fails after compose was reset says nothing in the next window", async () => {
+  let fail!: (e: Error) => void;
+  api.pick.mockImplementationOnce(() => new Promise((_ok, no) => { fail = no; }));
+  const { setError, view } = setup();
+  await waitFor(() => expect(view.result.current.drive.driveStatus.available).toBe(true));
+  let picking: Promise<void> = Promise.resolve();
+  act(() => { picking = view.result.current.drive.attachFromDrive("copy"); });
+  act(() => view.result.current.drive.resetDrive());
+  await act(async () => { fail(new Error("closed")); await picking; });
+  expect(setError).not.toHaveBeenCalled();
+});
