@@ -306,6 +306,14 @@ describe("sealed snapshots on a client-custody account", () => {
     expect((await load(USER))?.subject).toBe("secret");
   });
 
+  it("keeps a sealed snapshot opened before the PGP state had loaded", async () => {
+    await saveDraftSnapshot(USER, draft({ body: "<p>private</p>" }));
+    vault.unknown = true; // needsUnlock() is false until the bootstrap answers
+    expect(await loadDraftSnapshot(USER)).toBe("locked");
+    vault.unknown = false;
+    expect((await load(USER))?.body).toBe("<p>private</p>");
+  });
+
   it("discards a sealed snapshot the key cannot open", async () => {
     window.sessionStorage.setItem(
       `kypost-compose-draft:${USER}`,

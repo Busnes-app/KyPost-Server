@@ -212,6 +212,11 @@ export function hasContent(draft: Omit<DraftInput, "mailbox" | "from" | "encrypt
   );
 }
 
+/** Whether a snapshot can be written now: the PGP state has loaded, and a key to seal to is open if the account has one. */
+export function canStoreSnapshot(): boolean {
+  return pgpCustody() !== "unknown" && !needsUnlock();
+}
+
 /**
  * saveDraftSnapshot persists a draft, or clears the stored one when the draft
  * is empty. Reports a failed seal/write so compose can warn without throwing
@@ -226,10 +231,8 @@ export function hasContent(draft: Omit<DraftInput, "mailbox" | "from" | "encrypt
  * snapshot for what may be a client-custody account is the wrong default.
  */
 export async function saveDraftSnapshot(userId: string, draft: DraftInput): Promise<"saved" | "skipped" | "failed"> {
-  if (!userId) return "skipped";
+  if (!userId || !canStoreSnapshot()) return "skipped";
   const custody = pgpCustody();
-  if (custody === "unknown") return "skipped";
-  if (custody === "client" && needsUnlock()) return "skipped";
   // Sealing is asynchronous. A clear or a newer save that lands while this
   // seal is in flight must win, or the write below resurrects what was just
   // discarded, or puts back an older Encrypt choice.
@@ -328,7 +331,9 @@ export async function loadDraftSnapshot(userId: string): Promise<DraftSnapshot |
       draftStorage().removeItem(storageKey(userId));
       return null;
     }
-    if (needsUnlock()) return "locked";
+    // A sealed copy is also locked before the PGP state has loaded, or it
+    // would be taken for unreadable below and deleted.
+    if (needsUnlock() || (typeof stored.sealed === "string" && !canStoreSnapshot())) return "locked";
     let fields: Partial<NonNullable<StoredSnapshot["fields"]>> | undefined = stored.fields;
     if (typeof stored.sealed === "string") {
       fields = JSON.parse(await openSealedToSelf(stored.sealed)) as typeof fields;

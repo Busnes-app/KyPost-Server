@@ -557,6 +557,56 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     expect(await stored()).toMatchObject({ subject: "private plans", encrypt: true });
   });
 
+  // No further edit happens in any of these: the text must not wait for one.
+  it.each([
+    ["the PGP state loads with the key already open", "unknown", false],
+    ["the PGP state loads, then the key is unlocked", "unknown", true],
+    ["the key is unlocked", "client", true]
+  ])("seals text typed before it could be stored as soon as %s", async (_when, custody, locked) => {
+    vi.useFakeTimers();
+    const key = "kypost-compose-draft:u1";
+    const written = vi.spyOn(Storage.prototype, "setItem");
+    const tell = () => act(async () => pgpListeners.forEach((call) => call()));
+    try {
+      session.custody = custody;
+      session.locked = custody === "client" && locked;
+      openWith(true);
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(window.sessionStorage.getItem(key)).toBeNull();
+      session.custody = "client";
+      session.locked = locked;
+      await tell();
+      if (locked) {
+        expect(window.sessionStorage.getItem(key)).toBeNull();
+        session.locked = false;
+        await tell();
+      }
+      expect(window.sessionStorage.getItem(key)).toContain("sealed-test");
+      expect(sealToSelf.mock.calls.map(([text]) => JSON.parse(text))).toMatchObject([{ subject: "private plans", encrypt: true }]);
+      expect(JSON.stringify(written.mock.calls)).not.toContain("private plans");
+      // Written once: a later change of the PGP state has nothing left to do.
+      await tell();
+      expect(sealToSelf).toHaveBeenCalledTimes(1);
+    } finally {
+      written.mockRestore();
+    }
+  });
+
+  it("leaves the waiting copy alone when the key opens behind a blank window", async () => {
+    vi.useFakeTimers();
+    const key = "kypost-compose-draft:u1";
+    const waiting = JSON.stringify({ version: 2, savedAt: new Date().toISOString(), sealed: "earlier" });
+    window.sessionStorage.setItem(key, waiting);
+    session.custody = "client";
+    session.locked = true;
+    const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: [] }));
+    act(() => result.current.openComposeWindow());
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    session.locked = false;
+    await act(async () => pgpListeners.forEach((call) => call()));
+    expect(window.sessionStorage.getItem(key)).toBe(waiting);
+  });
+
   it("keeps the text when the window closes right after the refusal, or right after typing", async () => {
     const result = openWith(true);
     act(() => result.current.setComposeSubject("last words"));

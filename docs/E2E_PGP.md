@@ -1211,8 +1211,8 @@ when it cannot be decrypted, and when its ciphertext is over 2 MiB (main-thread
 cost) until the reader opens it. Sorting and server search still use the
 outer fields. The compose autosave snapshot in `sessionStorage`
 is sealed to the same key while the vault is unlocked; with the vault locked
-nothing is written, and after a reload the snapshot waits for an unlock
-before it is restored. Accounts with no PGP identity keep a plaintext
+nothing is written until the unlock, which stores the open message at once,
+and after a reload the snapshot waits for an unlock before it is restored. Accounts with no PGP identity keep a plaintext
 snapshot, since there is no key to seal to. When such an account gets its own
 key, that snapshot is sealed at the first unlock and is not restored before
 it; until then its text stays readable in that tab's storage, for at most the

@@ -44,6 +44,7 @@ import {
   secureLinkWarning
 } from "../app/compose";
 import {
+  canStoreSnapshot,
   clearDraftSnapshot,
   clearOtherDraftSnapshots,
   hasContent,
@@ -351,8 +352,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   const autosavePending = useRef(false);
   const autosaveRun = useRef(0);
   const autosavedEncrypt = useRef(false);
-  // The last write was skipped because the PGP state had not loaded.
-  const autosaveUnknown = useRef(false);
+  // The last write was skipped: the PGP state had not loaded, or the key was locked.
+  const autosaveSkipped = useRef(false);
 
   // The Quill editor's live HTML is read here rather than relying on
   // composeHtmlBody: the editor writes through onChange, so on a hard crash
@@ -362,7 +363,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     autosavePending.current = false;
     if (!composeOpen || !userId || composeSnapshotKept.current) return;
     const run = ++autosaveRun.current;
-    autosaveUnknown.current = pgpCustody() === "unknown";
+    autosaveSkipped.current = !canStoreSnapshot();
     const fields = {
       to: serializeRecipientField(composeTo),
       cc: serializeRecipientField(composeCc),
@@ -407,11 +408,11 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
 
   // The key state changed. A copy stored before the account had its own key is
   // sealed once that key is open, compose window or not; what was typed before
-  // the state had loaded at all is written now that it has.
+  // the state had loaded, or while the key was locked, is written once it can be.
   const pgpChanged = useEffectEvent(() => {
     if (!userId) return;
     void sealStoredSnapshot(userId);
-    if (autosaveUnknown.current && pgpCustody() === "other" && !composeIsBlank()) autosaveNow();
+    if (autosaveSkipped.current && canStoreSnapshot() && !composeIsBlank()) autosaveNow();
   });
   useEffect(() => subscribePGPSession(() => pgpChanged()), [userId]);
 
@@ -544,7 +545,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
    * snapshot behind a locked vault opens the unlock prompt instead; the
    * dialog's onUnlocked calls this again. Nothing is ever restored over
    * typing: if the user dismissed the prompt and started writing, a later
-   * unlock leaves the window alone and the snapshot where it is.
+   * unlock leaves the window alone and stores what is in it now, in place of
+   * the older snapshot.
    */
   async function restoreComposeSnapshot() {
     if (!userId || composeOwner.current !== userId) return;
