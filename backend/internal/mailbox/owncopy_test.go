@@ -9,11 +9,14 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
+	"mime/quotedprintable"
 	"net/mail"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 )
@@ -440,10 +443,78 @@ func TestUnsealableCopyEndsAfterAWeek(t *testing.T) {
 	if len(inbox) != 1 {
 		t.Fatalf("%d Inbox messages, want the notice", len(inbox))
 	}
-	notice, err := s.Raw(ctx, "INBOX", inbox[0].ID)
+	notice := noticeText(t, s, inbox[0].ID)
+	for _, want := range []string{"visible@outside.test", "Tue, 22 Dec 2026", "was sent", "your own copy of it is gone", "can't be recovered", "Your encryption key couldn't be used for seven days", "restore or update your key"} {
+		if !strings.Contains(notice, want) {
+			t.Errorf("the notice does not say %q: %s", want, notice)
+		}
+	}
+	if strings.Contains(notice, "Secret plans") || strings.Contains(notice, "The plan is on.") {
+		t.Fatalf("the notice repeats the message: %s", notice)
+	}
+}
+
+// noticeText is the decoded text of an Inbox notice, headers in front.
+func noticeText(t *testing.T, s *Store, id int64) string {
+	t.Helper()
+	raw, err := s.Raw(context.Background(), "INBOX", id)
 	must(t, err)
-	if !bytes.Contains(notice, []byte("visible@outside.test")) || bytes.Contains(notice, []byte("Secret plans")) || bytes.Contains(notice, []byte("The plan is on.")) {
-		t.Fatalf("notice: %s", notice)
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	must(t, err)
+	text, err := io.ReadAll(quotedprintable.NewReader(msg.Body))
+	must(t, err)
+	return msg.Header.Get("From") + " " + msg.Header.Get("Subject") + "\n" + string(text)
+}
+
+// A key restored within the seven days saves the copy: the next attempt files it
+// sealed, once, and there is no notice. That holds up to the last attempt, even
+// one that comes after the seven days.
+func TestCopyIsFiledOnceTheKeyIsBack(t *testing.T) {
+	key, err := os.ReadFile("../../../testdata/openpgp-v6/v4.pub.asc")
+	must(t, err)
+	for name, age := range map[string]int{"day two": 2, "past the last day": 8} {
+		t.Run(name, func(t *testing.T) {
+			usable := false
+			t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+				if !usable {
+					return nil, nil, nil, ErrOwnCopyUnsealable
+				}
+				sealed, err := pgpmail.EncryptStoredMIME(raw, string(key))
+				return sealed, nil, func() {}, err
+			}))
+			ctx := context.Background()
+			s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+			job := outboxTestJob()
+			job.Sent = []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nSubject: Secret plans\r\n\r\nThe plan is on.\r\n")
+			must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, job))
+			_, claim, err := s.ClaimOutbound(ctx, outboxMaster, outboxTestID, 0, outboxGeneration)
+			must(t, err)
+			must(t, s.CompleteOutbound(ctx, outboxMaster, outboxTestID, 0, claim, nil))
+			if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); !errors.Is(err, ErrOwnCopyUnsealable) {
+				t.Fatalf("first filing: %v", err)
+			}
+			if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 1 {
+				t.Fatalf("not scheduled for a retry: %v %v", pending, err)
+			}
+			usable = true
+			_, err = s.db.Exec("UPDATE outbox SET created_at=created_at-?", age*86400)
+			must(t, err)
+			// The pause passes.
+			ownCopyRetries.Store(s.namespace+"/"+outboxTestID, ownCopyRetry{next: time.Now().Add(-time.Second), wait: time.Minute})
+			sent, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID)
+			must(t, err)
+			raw, err := s.Raw(ctx, "Sent", sent)
+			must(t, err)
+			if !bytes.Contains(raw, []byte("multipart/encrypted")) || bytes.Contains(raw, []byte("The plan is on.")) {
+				t.Fatal("the copy filed after the key came back is not sealed")
+			}
+			if inbox, err := s.List(ctx, "INBOX", 0, 10); err != nil || len(inbox) != 0 {
+				t.Fatalf("a notice for a copy that was kept: %v %v", inbox, err)
+			}
+			if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 0 {
+				t.Fatalf("still retried: %v %v", pending, err)
+			}
+		})
 	}
 }
 
@@ -519,8 +590,16 @@ func TestOwnCopyWithoutRoomStaysInThePoolAndEnds(t *testing.T) {
 	_, err = s.db.Exec("UPDATE outbox SET created_at=created_at-8*86400")
 	must(t, err)
 	ownCopyRetries.Delete(s.namespace + "/" + outboxTestID)
+	plainOnly = 4 << 10 // room for the notice, still none for the copy
 	if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); !errors.Is(err, ErrOwnCopyNotKept) {
 		t.Fatalf("a copy without room does not end: %v", err)
+	}
+	if inbox, err := s.List(ctx, "INBOX", 0, 10); err == nil && len(inbox) == 1 {
+		if notice := noticeText(t, s, inbox[0].ID); !strings.Contains(notice, "There was no room for the encrypted copy") || strings.Contains(notice, "encryption key") {
+			t.Fatalf("the notice gives the wrong reason: %s", notice)
+		}
+	} else {
+		t.Fatalf("no notice: %v %v", inbox, err)
 	}
 	if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 0 {
 		t.Fatalf("still retried: %v %v", pending, err)

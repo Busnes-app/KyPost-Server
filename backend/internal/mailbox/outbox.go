@@ -657,7 +657,7 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	case err == nil:
 		ownCopyRetries.Delete(s.namespace + "/" + id)
 	case errors.Is(err, errOwnCopyEnds):
-		return 0, s.endOwnCopy(ctx, master, id)
+		return 0, s.endOwnCopy(ctx, master, id, err)
 	}
 	return sent, err
 }

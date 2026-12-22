@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 )
 
 // Own copies (Sent and Drafts written by the account itself, not received or
@@ -36,7 +38,8 @@ func OwnCopy(ctx context.Context) context.Context {
 // the job keeps only its receipt and the account gets a notice in its Inbox.
 var ErrOwnCopyNotKept = errors.New("the Sent copy could not be kept encrypted and was dropped")
 
-// errOwnCopyEnds tells FileOutboundSent that a failing copy is past ownCopyKeepFor.
+// errOwnCopyEnds tells FileOutboundSent that a failing copy is past ownCopyKeepFor;
+// the failure it is joined with says why.
 var errOwnCopyEnds = errors.New("the Sent copy is past its last retry")
 
 // ownCopyKeepFor is how long after queueing a Sent copy that cannot be kept sealed
@@ -66,7 +69,7 @@ func (s *Store) ownCopyFailed(id string, created int64, err error) error {
 		return err
 	}
 	if time.Since(time.Unix(created, 0)) >= ownCopyKeepFor {
-		return errOwnCopyEnds
+		return errors.Join(errOwnCopyEnds, err)
 	}
 	key, wait := s.namespace+"/"+id, time.Minute
 	if r, ok := ownCopyRetries.Load(key); ok {
@@ -80,12 +83,12 @@ func (s *Store) ownCopyFailed(id string, created int64, err error) error {
 // the outbox. The notice comes first, so a crash in between repeats it rather than
 // losing it; only a mailbox too full for the notice drops the copy first, to make
 // room. Any failure leaves the job for the next attempt.
-func (s *Store) endOwnCopy(ctx context.Context, master []byte, id string) error {
+func (s *Store) endOwnCopy(ctx context.Context, master []byte, id string, cause error) error {
 	job, _, _, err := s.ReadOutbound(ctx, master, id)
 	if err != nil {
 		return err
 	}
-	noticed := s.noticeCopyNotKept(ctx, job.Sent)
+	noticed := s.noticeCopyNotKept(ctx, job.Sent, cause)
 	if noticed != nil && !errors.Is(noticed, ErrCapacity) {
 		return noticed
 	}
@@ -94,19 +97,22 @@ func (s *Store) endOwnCopy(ctx context.Context, master []byte, id string) error 
 	}
 	ownCopyRetries.Delete(s.namespace + "/" + id)
 	if noticed != nil {
-		noticed = s.noticeCopyNotKept(ctx, job.Sent)
+		noticed = s.noticeCopyNotKept(ctx, job.Sent, cause)
 	}
 	return errors.Join(ErrOwnCopyNotKept, noticed)
 }
 
 // noticeCopyNotKept tells the account, in its Inbox, that its copy of a message it
-// sent was not kept: recipients and date only, no subject or content.
-func (s *Store) noticeCopyNotKept(ctx context.Context, sent []byte) error {
+// sent is gone, and why: recipients and date only, no subject or content.
+func (s *Store) noticeCopyNotKept(ctx context.Context, sent []byte, cause error) error {
 	msg, err := mail.ReadMessage(bytes.NewReader(sent))
 	if err != nil {
 		return err
 	}
-	from := msg.Header.Get("From")
+	own := msg.Header.Get("From")
+	if a, err := mail.ParseAddress(own); err == nil {
+		own = a.Address
+	}
 	to := strings.Join(slices.DeleteFunc([]string{msg.Header.Get("To"), msg.Header.Get("Cc")}, func(v string) bool { return v == "" }), ", ")
 	if plain, err := new(mime.WordDecoder).DecodeHeader(to); err == nil {
 		to = plain
@@ -118,8 +124,13 @@ func (s *Store) noticeCopyNotKept(ctx context.Context, sent []byte) error {
 	if date == "" {
 		date = "the day it was sent"
 	}
-	text := "Your copy of the message to " + to + " on " + date + " couldn't be kept encrypted, so it wasn't kept. The message itself was sent."
-	notice := "From: " + from + "\r\nTo: " + from + "\r\nSubject: A copy of a sent message couldn't be kept\r\nDate: " + time.Now().UTC().Format(time.RFC1123Z) +
+	why := "Your encryption key couldn't be used for seven days, and " + brand.Name() + " doesn't keep a copy that anyone else could read. " +
+		"To keep copies of the mail you send from now on, restore or update your key in Settings, Security."
+	if errors.Is(cause, ErrSealTooLarge) {
+		why = "There was no room for the encrypted copy for seven days. To keep copies of the mail you send from now on, free some space in your mailbox, or ask your administrator for more."
+	}
+	text := "Your message to " + to + " on " + date + " was sent, but your own copy of it is gone: it isn't in Sent and can't be recovered.\r\n\r\n" + why
+	notice := "From: " + brand.Name() + " <" + own + ">\r\nTo: " + own + "\r\nSubject: Your copy of a sent message is gone\r\nDate: " + time.Now().UTC().Format(time.RFC1123Z) +
 		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + qpEncode(text) + "\r\n"
 	_, err = s.append(ctx, "INBOX", strings.NewReader(notice), "", "", "", false, nil)
 	return err
