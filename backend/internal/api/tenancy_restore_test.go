@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // heldAfterRestore puts px where a restore leaves a multi install: the restored org cache
@@ -247,5 +248,41 @@ func TestSuiteErasedRefusesMalformedAnswers(t *testing.T) {
 	defer two.Close()
 	if got, err := suiteErased(ctx, suitedir.Client{Issuer: two.URL}); err != nil || len(got) != 2 || got[1].Sub != "s2" {
 		t.Fatal("two pages:", got, err)
+	}
+}
+
+// On a hosted install the hold is a documents row, not a file: status shows it and the
+// release reaches its own checks instead of answering that there is nothing to release.
+func TestRestoreHoldInDocumentsIsSeenByRelease(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	fx, _ := newOrgFixture(t)
+	withAuditLog(t, fx.srv)
+	directoryStatus(t, postDirectory(t, fx.srv, testSyncKey, "user.created", "ev-staff", 1, orgUser("staff-1", staffOrg, true, "kypost.admin")))
+	mountServerDocuments(t, fx.srv)
+	staff, err := fx.srv.users.GetBySSOSub("staff-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staff, err = fx.srv.users.ClearMustChangePassword(staff.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KYPOST_NATIVE_RESTORE_RELEASE", "true")
+	epoch, err := fsutil.NewUUIDv4()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, _ := json.Marshal(map[string]any{"version": 1, "epoch": epoch, "reason": "restore"})
+	path := filepath.Join(fx.srv.stateDir, sso.NativeRestoreHoldFile)
+	if err := vol.OpenDocument(path).Replace(hold); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the hold is a file; this test needs it as a row:", err)
+	}
+	if w := fx.staffCall(staff, http.MethodPost, "/api/admin/native-recovery/release", `{}`, ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "KyIdentity has not been read in full since this restore") {
+		t.Errorf("release: %d %s, want the KyIdentity gate", w.Code, w.Body)
+	}
+	if st := fx.srv.ssoLifecycle.NativeRestoreReleaseStatus(fx.srv.stateDir, t.TempDir(), fx.srv.ssoStore.Load(), nil, nil, time.Now()); !st.Held || st.Epoch != epoch {
+		t.Errorf("status: held %v epoch %q, want held %q", st.Held, st.Epoch, epoch)
 	}
 }

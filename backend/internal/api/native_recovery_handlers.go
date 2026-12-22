@@ -288,7 +288,7 @@ func (s *Server) handleNativeRecoveryRelease(w http.ResponseWriter, r *http.Requ
 		s.completeNativeRelease(w, actor.ID, record, true)
 		return
 	}
-	if _, err := os.Lstat(filepath.Join(s.stateDir, sso.NativeRestoreHoldFile)); errors.Is(err, os.ErrNotExist) {
+	if held, err := vol.Exists(filepath.Join(s.stateDir, sso.NativeRestoreHoldFile)); err == nil && !held {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "no native restore hold: nothing to release", "restoreHeld": false})
 		return
 	}

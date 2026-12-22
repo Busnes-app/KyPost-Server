@@ -2,7 +2,6 @@ package sso
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +10,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // NativeRestoreReleaseCheck is one hold release precondition. CheckedAtRelease
@@ -49,7 +49,7 @@ func (s *LifecycleStore) NativeRestoreReleaseStatus(stateRoot, secretDir string,
 	} else if !errors.Is(err, cfreceiving.ErrNoCredentials) {
 		st.Cloudflare = "error"
 	}
-	if _, err := os.Lstat(filepath.Join(stateRoot, NativeRestoreHoldFile)); errors.Is(err, os.ErrNotExist) {
+	if held, err := vol.Exists(filepath.Join(stateRoot, NativeRestoreHoldFile)); err == nil && !held {
 		return s.releasedStatus(st, stateRoot, settings)
 	}
 	st.Held = true
