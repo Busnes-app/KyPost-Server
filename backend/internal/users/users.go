@@ -51,13 +51,7 @@ type User struct {
 	// NativeSendEpoch fences local access/credential changes for all accounts.
 	// Used by native sends and administrative recovery; retained persisted field name.
 	// Private authority metadata; never included in Public().
-	NativeSendEpoch uint64 `json:"nativeSendEpoch,omitempty"`
-	// SessionFence (Unix nanoseconds) is written with a role change or a
-	// deactivation and cleared once that change's credential clean-up has
-	// finished. While set, browser sessions issued and AI agent tokens created
-	// before it are refused, so a clean-up interrupted between the two writes
-	// cannot leave an old credential with the new authority. Private; never in Public().
-	SessionFence       int64            `json:"sessionFence,omitempty"`
+	NativeSendEpoch    uint64           `json:"nativeSendEpoch,omitempty"`
 	PGPKeyring         *PGPKeyringState `json:"pgpKeyring,omitempty"`
 	PGPRevision        uint64           `json:"pgpRevision,omitempty"`
 	ID                 string           `json:"id"`
@@ -69,6 +63,13 @@ type User struct {
 	CreatedAt          string           `json:"createdAt"`
 	UpdatedAt          string           `json:"updatedAt"`
 	DeactivatedAt      string           `json:"deactivatedAt,omitempty"`
+	// CredentialGeneration rises with every real role change and every
+	// deactivation, in the same account write. A browser session or AI agent
+	// token is valid only under the generation it was issued with, so one from
+	// before the change is refused for good, whether or not deleting it worked.
+	// Absent (older records) is 0, like every older session and token, so an
+	// upgrade signs nobody out. Private; never in Public().
+	CredentialGeneration uint64 `json:"credentialGeneration,omitempty"`
 	// SendQuota overrides the install-wide quota for this account; nil uses it.
 	SendQuota *config.SendQuota `json:"sendQuota,omitempty"`
 	// KeySetupRequired is an administrator's "Require key setup": the account
@@ -1833,19 +1834,7 @@ func (s *Store) SetRole(id string, role Role) (User, error) {
 	return s.mutateGuarded(id, guard, func(u *User) error {
 		if u.Role != role {
 			u.Role = role
-			u.SessionFence = time.Now().UnixNano()
-		}
-		return nil
-	})
-}
-
-// ClearSessionFence clears the account's session fence once the clean-up it
-// stands for has finished. It clears only the fence the caller cleaned up for:
-// a newer one, written by a later change, stays until its own clean-up.
-func (s *Store) ClearSessionFence(id string, fence int64) (User, error) {
-	return s.mutate(id, func(u *User) error {
-		if u.SessionFence == fence {
-			u.SessionFence = 0
+			u.CredentialGeneration++
 		}
 		return nil
 	})
@@ -1904,7 +1893,7 @@ func (s *Store) ClearMustChangePassword(id string) (User, error) {
 func (s *Store) Deactivate(id string) (User, error) {
 	return s.mutateGuarded(id, guardNotLastActiveAdmin, func(u *User) error {
 		if u.Active {
-			u.SessionFence = time.Now().UnixNano()
+			u.CredentialGeneration++
 		}
 		u.Active = false
 		u.DeactivatedAt = time.Now().UTC().Format(time.RFC3339)

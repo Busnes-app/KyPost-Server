@@ -261,7 +261,16 @@ func (s *Server) handleExportDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	rc := http.NewResponseController(w)
 	messages := 0
+	checked := time.Now()
 	err := ex.Export(r.Context(), folders, func(m mailbox.ExportMessage) error {
+		// A session that ended mid-export (sign-out, role change, deactivation)
+		// stops it; checked between messages, at most every few seconds.
+		if time.Since(checked) > exportSessionRecheck {
+			if _, live, err := s.currentUser(r); err != nil || !live {
+				return errExportSessionEnded
+			}
+			checked = time.Now()
+		}
 		// Unsupported only on test writers; the server-wide timeout then applies.
 		_ = rc.SetWriteDeadline(time.Now().Add(exportWriteWindow(len(m.Raw))))
 		messages++
@@ -283,6 +292,11 @@ func (s *Server) handleExportDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditExport(g, "finished", messages, counted.n)
 }
+
+// exportSessionRecheck is how often a running export confirms its session.
+var exportSessionRecheck = 5 * time.Second
+
+var errExportSessionEnded = errors.New("export stopped: its session ended")
 
 func (s *Server) endExport(user string) {
 	s.exportMu.Lock()

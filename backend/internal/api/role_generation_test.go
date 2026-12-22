@@ -1,0 +1,357 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
+)
+
+// failCredentialCleanup makes every delete a role change attempts fail, as a
+// store outage or a stop right after the role write would.
+func failCredentialCleanup(t *testing.T) {
+	t.Helper()
+	credentialCleanupHook = func() error { return errors.New("injected clean-up failure") }
+	t.Cleanup(func() { credentialCleanupHook = nil })
+}
+
+func cookieAlive(srv *Server, token string) (AuthContext, bool) {
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
+	ac, ok, _ := srv.currentUser(req)
+	return ac, ok
+}
+
+func sessionStored(srv *Server, token string) bool {
+	_, ok, _ := srv.lookupSession(context.Background(), token)
+	return ok
+}
+
+func agentTokenWorks(t *testing.T, srv *Server, token string) bool {
+	t.Helper()
+	return rawMCP(t, srv, listToolsRPC, bearerHeader(token)).Code == http.StatusOK
+}
+
+// A directory promotion whose clean-up fails never gives the old session admin
+// rights: the generation refuses it at once, deleted or not, and the event is
+// applied. Repeated and stale events change nothing.
+func TestDirectoryPromotionNeverGrantsOldSessionAdmin(t *testing.T) {
+	srv := newDirectoryTestServer(t)
+	const sub = "gen-sub"
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-1", 1, scimUser(sub, "gen_user", true))); got != "applied" {
+		t.Fatalf("create: %q", got)
+	}
+	u, err := srv.users.GetBySSOSub(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _ := mintSessionForTest(srv, u.ID)
+	if ac, ok := cookieAlive(srv, old); !ok || ac.Role != users.RoleUser {
+		t.Fatalf("before: ok=%v role=%q", ok, ac.Role)
+	}
+
+	failCredentialCleanup(t)
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-2", 2, scimUser(sub, "gen_user", true, "kypost.admin"))); got != "applied" {
+		t.Fatalf("promotion: %q", got)
+	}
+	after, _ := srv.users.Get(u.ID)
+	if after.Role != users.RoleAdmin || after.CredentialGeneration != u.CredentialGeneration+1 {
+		t.Fatalf("role %q generation %d: the role must be written with a new generation", after.Role, after.CredentialGeneration)
+	}
+	if !sessionStored(srv, old) {
+		t.Fatal("test setup: the injected failure should have left the old session stored")
+	}
+	if ac, ok := cookieAlive(srv, old); ok {
+		t.Fatalf("the old session survived a promotion with role %q", ac.Role)
+	}
+
+	// A new session after the change works; a repeat and a stale event change nothing.
+	fresh, _ := mintSessionForTest(srv, u.ID)
+	if rec := postDirectory(t, srv, testSyncKey, "user.updated", "ev-2", 2, scimUser(sub, "gen_user", true, "kypost.admin")); rec.Code != http.StatusOK {
+		t.Fatalf("repeat: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := postDirectory(t, srv, testSyncKey, "user.updated", "ev-old", 1, scimUser(sub, "gen_user", true)); rec.Code != http.StatusOK && rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("stale event: %d %s", rec.Code, rec.Body.String())
+	}
+	if after, _ = srv.users.Get(u.ID); after.Role != users.RoleAdmin || after.CredentialGeneration != u.CredentialGeneration+1 {
+		t.Fatalf("a repeated or stale event changed the account: role %q generation %d", after.Role, after.CredentialGeneration)
+	}
+	if ac, ok := cookieAlive(srv, fresh); !ok || ac.Role != users.RoleAdmin {
+		t.Fatalf("a session issued after the change: ok=%v role=%q", ok, ac.Role)
+	}
+}
+
+// A name-only directory change keeps the account's sessions and agent tokens.
+func TestDirectoryNameOnlyChangeKeepsSessions(t *testing.T) {
+	srv := newDirectoryTestServer(t)
+	const sub = "rename-sub"
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-1", 1, scimUser(sub, "before_name", true))); got != "applied" {
+		t.Fatalf("create: %q", got)
+	}
+	u, _ := srv.users.GetBySSOSub(sub)
+	sess, _ := mintSessionForTest(srv, u.ID)
+	tokenID, _ := seedAgentToken(t, srv, u.ID, state.AgentScopeRead, time.Now())
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-2", 2, scimUser(sub, "after_name", true))); got != "applied" {
+		t.Fatalf("rename: %q", got)
+	}
+	if _, ok := cookieAlive(srv, sess); !ok {
+		t.Fatal("a name-only change ended the session")
+	}
+	if _, err := srv.globalStore.AgentToken(context.Background(), tokenID); err != nil {
+		t.Fatalf("a name-only change ended an agent token: %v", err)
+	}
+	if after, _ := srv.users.Get(u.ID); after.CredentialGeneration != u.CredentialGeneration {
+		t.Fatal("a name-only change raised the generation")
+	}
+}
+
+// Deactivate, fail the clean-up, change the role, reactivate: nothing from
+// before the deactivation works again, through the directory or the admin route.
+func TestReactivationEndsEveryEarlierCredential(t *testing.T) {
+	t.Run("directory", func(t *testing.T) {
+		srv := newDirectoryTestServer(t)
+		const sub = "cycle-sub"
+		if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-1", 1, scimUser(sub, "cycle_user", true))); got != "applied" {
+			t.Fatalf("create: %q", got)
+		}
+		u, _ := srv.users.GetBySSOSub(sub)
+		old, _ := mintSessionForTest(srv, u.ID)
+		tokenID, _ := seedAgentToken(t, srv, u.ID, state.AgentScopeRead, time.Now())
+		// The disable wrote the account and stopped before its clean-up.
+		if _, err := srv.users.Deactivate(u.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-3", 3, scimUser(sub, "cycle_user", true))); got != "applied" {
+			t.Fatalf("enable: %q", got)
+		}
+		if _, ok := cookieAlive(srv, old); ok || sessionStored(srv, old) {
+			t.Fatal("enable revived a session from before the disable")
+		}
+		if _, err := srv.globalStore.AgentToken(context.Background(), tokenID); !errors.Is(err, state.ErrAgentTokenNotFound) {
+			t.Fatalf("an agent token survived the enable: %v", err)
+		}
+		if after, _ := srv.users.Get(u.ID); !after.Active {
+			t.Fatal("not reactivated")
+		}
+	})
+	t.Run("admin route after a role edit", func(t *testing.T) {
+		srv := newTestServer(t)
+		admin := srv.mustBootstrapUserID(t)
+		u, err := srv.users.Create(context.Background(), "cycle", "cycle-password-long", users.RoleUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old, _ := mintSessionForTest(srv, u.ID)
+		if _, err := srv.users.Deactivate(u.ID); err != nil {
+			t.Fatal(err)
+		}
+		failCredentialCleanup(t)
+		if rec := putRole(srv, admin, u.ID, "admin"); rec.Code != http.StatusOK {
+			t.Fatalf("role edit while inactive: %d %s", rec.Code, rec.Body.String())
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/users/"+u.ID+"/reactivate", nil)
+		authRequestAs(srv, r, admin)
+		r.SetPathValue("id", u.ID)
+		rec := httptest.NewRecorder()
+		srv.handleUsersReactivate(rec, r)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("reactivate: %d %s", rec.Code, rec.Body.String())
+		}
+		if _, ok := cookieAlive(srv, old); ok || sessionStored(srv, old) {
+			t.Fatal("reactivation revived a session from before the deactivation")
+		}
+	})
+}
+
+func putRole(srv *Server, actor, target, role string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPut, "/api/users/"+target, strings.NewReader(`{"role":"`+role+`"}`))
+	r.Header.Set("Content-Type", "application/json")
+	authRequestAs(srv, r, actor)
+	r.SetPathValue("id", target)
+	rec := httptest.NewRecorder()
+	srv.handleUsersUpdate(rec, r)
+	return rec
+}
+
+// The admin role route raises the generation: old sessions and agent tokens are
+// refused even when deleting them fails, up or down. An administrator who
+// changes their own role keeps the session in use, and only that one.
+func TestAdminRoleChangeEndsSessionsEvenWhenCleanupFails(t *testing.T) {
+	srv := newTestServer(t)
+	admin := srv.mustBootstrapUserID(t)
+	u, err := srv.users.Create(context.Background(), "ivy", "ivy-password-long", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _ := mintSessionForTest(srv, u.ID)
+	tokenID, token := seedAgentToken(t, srv, u.ID, state.AgentScopeRead, time.Now())
+
+	func() {
+		failCredentialCleanup(t)
+		defer func() { credentialCleanupHook = nil }()
+		if rec := putRole(srv, admin, u.ID, "admin"); rec.Code != http.StatusOK {
+			t.Fatalf("role change: %d %s", rec.Code, rec.Body.String())
+		}
+	}()
+	if !sessionStored(srv, old) {
+		t.Fatal("test setup: the injected failure should have left the old session stored")
+	}
+	if ac, ok := cookieAlive(srv, old); ok {
+		t.Fatalf("the old session survived a promotion with role %q", ac.Role)
+	}
+	if _, err := srv.globalStore.AgentToken(context.Background(), tokenID); err != nil {
+		t.Fatalf("test setup: the agent token should still be stored: %v", err)
+	}
+
+	// Demotion: the token was minted as a user, promoted (refused as admin), and
+	// a demotion back must not revive it.
+	if rec := putRole(srv, admin, u.ID, "user"); rec.Code != http.StatusOK {
+		t.Fatalf("demotion: %d %s", rec.Code, rec.Body.String())
+	}
+	if agentTokenWorks(t, srv, token) {
+		t.Fatal("an agent token from before two role changes works again")
+	}
+
+	// Self demotion keeps only the session in use.
+	other, _ := mintSessionForTest(srv, admin)
+	if rec := putRole(srv, admin, u.ID, "admin"); rec.Code != http.StatusOK {
+		t.Fatalf("second admin: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := putRole(srv, admin, admin, "user"); rec.Code != http.StatusOK {
+		t.Fatalf("self demotion: %d %s", rec.Code, rec.Body.String())
+	}
+	if ac, ok := cookieAlive(srv, "session-token-"+admin); !ok || ac.Role != users.RoleUser {
+		t.Fatalf("own session after self demotion: ok=%v role=%q", ok, ac.Role)
+	}
+	if _, ok := cookieAlive(srv, other); ok {
+		t.Fatal("self demotion left the administrator's other session working")
+	}
+}
+
+// A session or agent token without a generation (from before generations) and
+// an account without one both count as 0: an upgrade signs nobody out.
+func TestCredentialsWithoutGenerationSurviveUpgrade(t *testing.T) {
+	w := newMCPWorld(t)
+	_, token := seedAgentToken(t, w.srv, w.user.ID, state.AgentScopeRead, time.Now())
+	sess, _ := mintSessionForTest(w.srv, w.user.ID)
+	if w.user.CredentialGeneration != 0 {
+		t.Fatalf("a new account starts at generation %d", w.user.CredentialGeneration)
+	}
+	if _, ok := cookieAlive(w.srv, sess); !ok {
+		t.Fatal("a generation-0 session was refused")
+	}
+	if !agentTokenWorks(t, w.srv, token) {
+		t.Fatal("a generation-0 agent token was refused")
+	}
+}
+
+// A session minted with the generation it read is refused once a role change
+// lands after that read (the sign-in race).
+func TestSessionMintedBeforeRoleChangeIsRefused(t *testing.T) {
+	srv := newTestServer(t)
+	u, err := srv.users.Create(context.Background(), "race", "race-password-long", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, _ := srv.users.Get(u.ID) // what mintSession read
+	if _, err := srv.users.SetRole(u.ID, users.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	token := "session-race"
+	srv.sessMu.Lock()
+	srv.sessions[token] = Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "c", CredentialGeneration: read.CredentialGeneration}
+	srv.sessMu.Unlock()
+	_, _ = srv.users.ClearMustChangePassword(u.ID)
+	if ac, ok := cookieAlive(srv, token); ok {
+		t.Fatalf("a session minted under the old generation acts with role %q", ac.Role)
+	}
+}
+
+// Two replicas on PostgreSQL shared state: a real sign-in on b, a role change
+// on a whose clean-up fails, and b refuses the session from its stored
+// generation alone.
+func TestRoleChangeRefusesSessionAcrossReplicas(t *testing.T) {
+	a, b := sharedPair(t)
+	const password = "replica-password-long"
+	u, err := a.users.Create(context.Background(), "replica-user", password, users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.users.ClearMustChangePassword(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	token := cookieValue(loginCookies(t, b, "replica-user", password), "kypost_session")
+	if ac, ok := cookieAlive(b, token); !ok || ac.Role != users.RoleUser {
+		t.Fatalf("signed in on b: ok=%v role=%q", ok, ac.Role)
+	}
+	failCredentialCleanup(t)
+	if rec := putRole(a, a.mustBootstrapUserID(t), u.ID, "admin"); rec.Code != http.StatusOK {
+		t.Fatalf("role change on a: %d %s", rec.Code, rec.Body.String())
+	}
+	if !sessionStored(b, token) {
+		t.Fatal("test setup: the injected failure should have left the session stored")
+	}
+	if ac, ok := cookieAlive(b, token); ok {
+		t.Fatalf("b accepted a session from before the role change with role %q", ac.Role)
+	}
+}
+
+// A deactivation left a paired device behind. The enable delivery's clean-up
+// fails: the account stays inactive and the event is not applied. The repeated
+// delivery ends the device before activating. The old device never signs in.
+func TestEnableDeliveryNeverRevivesOldDevice(t *testing.T) {
+	srv := newDirectoryTestServer(t)
+	const sub = "device-sub"
+	if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-1", 1, scimUser(sub, "device_user", true))); got != "applied" {
+		t.Fatalf("create: %q", got)
+	}
+	u, _ := srv.users.GetBySSOSub(sub)
+	deviceID, deviceSecret := pairNativeDevice(t, srv, u.ID, "left-behind")
+	deviceWorks := func() bool {
+		_, _, ok, _ := srv.deviceAuthFromRequest(deviceRequest(deviceID, deviceSecret))
+		return ok
+	}
+	if !deviceWorks() {
+		t.Fatal("test setup: the device should work while active")
+	}
+	// The disable wrote the account and stopped before its clean-up.
+	if _, err := srv.users.Deactivate(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	failed := false
+	activationCleanupHook = func() error {
+		if failed {
+			return nil
+		}
+		failed = true
+		return errors.New("injected device revocation failure")
+	}
+	t.Cleanup(func() { activationCleanupHook = nil })
+	enable := func() *httptest.ResponseRecorder {
+		return postDirectory(t, srv, testSyncKey, "user.updated", "ev-3", 3, scimUser(sub, "device_user", true))
+	}
+	if rec := enable(); rec.Code < 500 {
+		t.Fatalf("interrupted enable answered %d, want a retryable error: %s", rec.Code, rec.Body.String())
+	}
+	if after, _ := srv.users.Get(u.ID); after.Active {
+		t.Fatal("the account became active before its old credentials were ended")
+	}
+	if deviceWorks() {
+		t.Fatal("the old device signed in after the interrupted enable")
+	}
+	if got := directoryStatus(t, enable()); got != "applied" {
+		t.Fatalf("repeated enable: %q", got)
+	}
+	if after, _ := srv.users.Get(u.ID); !after.Active {
+		t.Fatal("the repeated enable did not activate")
+	}
+	if deviceWorks() {
+		t.Fatal("the old device signs in on the reactivated account")
+	}
+}

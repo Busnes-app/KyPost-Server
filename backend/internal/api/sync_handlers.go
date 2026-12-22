@@ -458,26 +458,17 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		}
 		existing = updated
 		fence = true
+		// The new credential generation already refuses them; this tidies up.
+		s.tidyRoleCredentials(ctx, existing.ID, "")
 	}
-	reenabled := !existing.Active
-	if reenabled {
-		updated, err := s.users.Reactivate(existing.ID)
-		if err != nil {
-			return false, errors.New("failed to reactivate user")
-		}
-		existing = updated
-	}
-	// The role is written with a session fence, so the credentials it ends are
-	// refused from that write on. A fence still set here is a clean-up an
-	// earlier delivery started and could not finish: this delivery finishes it,
-	// even though the role already matches, and fails until it has.
-	if existing.SessionFence != 0 {
-		fence = true
-		if err := s.finishSessionFence(ctx, existing, "", reenabled); err != nil {
-			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, errSharedUnavailable) {
+	if !existing.Active {
+		// The account stays inactive until activateAccount has ended every
+		// earlier credential; a failure is retried in full by redelivery.
+		if _, err := s.activateAccount(ctx, existing); err != nil {
+			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				return false, &syncRefusal{http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")}
 			}
-			return false, &syncRefusal{http.StatusInternalServerError, errors.New("failed to end the user's sessions")}
+			return false, &syncRefusal{http.StatusInternalServerError, errors.New("failed to reactivate user")}
 		}
 	}
 	return fence, nil
@@ -532,16 +523,16 @@ func (s *Server) deactivateAndRevoke(ctx context.Context, userID string) (int, e
 	if err != nil {
 		return syncErrStatus(err, "failed to deactivate user")
 	}
-	if err := s.revokeAllUserCredentialsContext(ctx, deactivated); err != nil {
+	return s.revokeForSync(ctx, deactivated)
+}
+
+// revokeForSync ends every credential u holds, within the sync deadline.
+func (s *Server) revokeForSync(ctx context.Context, u users.User) (int, error) {
+	if err := s.revokeAllUserCredentialsContext(ctx, u); err != nil {
 		if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")
 		}
 		return http.StatusInternalServerError, errors.New("failed to revoke user credentials")
-	}
-	if deactivated.SessionFence != 0 {
-		if _, err := s.users.ClearSessionFence(deactivated.ID, deactivated.SessionFence); err != nil {
-			return syncErrStatus(err, "failed to finish the deactivation")
-		}
 	}
 	return 0, nil
 }

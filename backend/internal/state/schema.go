@@ -338,7 +338,8 @@ CREATE TABLE IF NOT EXISTS agent_tokens (
 	scope        TEXT NOT NULL,
 	created_at   INTEGER NOT NULL,
 	last_used_at INTEGER NOT NULL DEFAULT 0,
-	expires_at   INTEGER NOT NULL DEFAULT 0
+	expires_at   INTEGER NOT NULL DEFAULT 0,
+	credential_generation INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS agent_tokens_user ON agent_tokens(user_id);
 
@@ -574,6 +575,8 @@ var additiveColumns = []struct{ table, column, ddl string }{
 	{"spam_report_cancel_fences", "move_next_attempt_at", "BIGINT NOT NULL DEFAULT 0"},
 	{"send_ledger", "external_recipients", "INTEGER NOT NULL DEFAULT 0"},
 	{"agent_tokens", "expires_at", "INTEGER NOT NULL DEFAULT 0"},
+	// A token created before generations existed decodes as 0, as does its account.
+	{"agent_tokens", "credential_generation", "INTEGER NOT NULL DEFAULT 0"},
 }
 
 func applyAdditiveColumns(db *sql.DB) error {

@@ -188,9 +188,8 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		// never says which.
 		now := time.Now()
 		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && active && (!s.multiTenant() || user.OrgID != "")
-		// A token from before an unfinished role change or deactivation is over;
-		// one created in that same second is refused too, on the safe side.
-		if ok && user.SessionFence != 0 && tok.CreatedAt <= user.SessionFence/int64(time.Second) {
+		// A token from before a role change or deactivation is over, deleted or not.
+		if ok && tok.CredentialGeneration != user.CredentialGeneration {
 			ok = false
 		}
 		if ok && s.multiTenant() {

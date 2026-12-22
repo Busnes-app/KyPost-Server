@@ -38,6 +38,20 @@ func (c *writeCounter) Write(p []byte) (int, error) {
 	return c.ResponseRecorder.Write(p)
 }
 
+// signOutOnWrite ends the export's session on its first write.
+type signOutOnWrite struct {
+	*httptest.ResponseRecorder
+	end    func()
+	writes int
+}
+
+func (c *signOutOnWrite) Write(p []byte) (int, error) {
+	if c.writes++; c.writes == 1 {
+		c.end()
+	}
+	return c.ResponseRecorder.Write(p)
+}
+
 func TestMailExport(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("SECRET_DIR", t.TempDir())
@@ -330,6 +344,28 @@ func TestMailExport(t *testing.T) {
 	}()
 	if broken.writes != 1 || len(srv.exporting) != 0 || len(srv.exports) != 0 {
 		t.Fatal("failed export state", broken.writes, len(srv.exporting), len(srv.exports))
+	}
+
+	// A session that ends mid-export (here, signed out once the first bytes
+	// are written) stops it between messages.
+	prior := exportSessionRecheck
+	exportSessionRecheck = 0
+	srv.sessMu.Lock()
+	srv.sessions["export-stop"] = Session{UserID: one.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "stop-csrf"}
+	srv.sessMu.Unlock()
+	stopper := caller{"export-stop", "stop-csrf"}
+	ending := &signOutOnWrite{ResponseRecorder: httptest.NewRecorder(), end: func() { _ = srv.dropSession(ctx, "export-stop") }}
+	func() {
+		defer func() {
+			exportSessionRecheck = prior
+			if p := recover(); p != http.ErrAbortHandler {
+				t.Fatal("an export whose session ended did not stop", p)
+			}
+		}()
+		serve(ending, "GET", grant(stopper, `"format":"mbox","mailbox":"`+extra.ID+`",`), stopper, "", nil)
+	}()
+	if ending.writes == 0 || strings.Count(ending.Body.String(), "\nFrom ") >= 120 || len(srv.exporting) != 0 {
+		t.Fatal("export after sign-out", ending.writes, len(srv.exporting))
 	}
 
 	// Over real HTTP/1.1 an aborted stream is a truncated chunked body, not a

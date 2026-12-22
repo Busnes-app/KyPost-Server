@@ -41,6 +41,9 @@ type AgentToken struct {
 	CreatedAt  int64
 	LastUsedAt int64
 	ExpiresAt  int64
+	// CredentialGeneration is the account's users.User.CredentialGeneration
+	// when the token was created; a token from another generation is refused.
+	CredentialGeneration uint64
 }
 
 // LastActive is when t was last used, or created if never used.
@@ -51,11 +54,11 @@ func (t AgentToken) LastActive() int64 {
 	return t.CreatedAt
 }
 
-const agentTokenColumns = `id,user_id,label,hash,scope,created_at,last_used_at,expires_at`
+const agentTokenColumns = `id,user_id,label,hash,scope,created_at,last_used_at,expires_at,credential_generation`
 
 func scanAgentToken(row interface{ Scan(...any) error }) (AgentToken, error) {
 	var t AgentToken
-	err := row.Scan(&t.ID, &t.UserID, &t.Label, &t.Hash, &t.Scope, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt)
+	err := row.Scan(&t.ID, &t.UserID, &t.Label, &t.Hash, &t.Scope, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt, &t.CredentialGeneration)
 	return t, err
 }
 
@@ -66,8 +69,8 @@ func (s *Store) CreateAgentToken(ctx context.Context, t AgentToken, max int) err
 		return errors.New("unknown agent token scope")
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO agent_tokens(`+agentTokenColumns+`)
-		SELECT ?,?,?,?,?,?,0,? WHERE (SELECT count(*) FROM agent_tokens WHERE user_id=?) < ?`,
-		t.ID, t.UserID, t.Label, t.Hash, t.Scope, t.CreatedAt, t.ExpiresAt, t.UserID, max)
+		SELECT ?,?,?,?,?,?,0,?,? WHERE (SELECT count(*) FROM agent_tokens WHERE user_id=?) < ?`,
+		t.ID, t.UserID, t.Label, t.Hash, t.Scope, t.CreatedAt, t.ExpiresAt, t.CredentialGeneration, t.UserID, max)
 	if err != nil {
 		return err
 	}
@@ -113,10 +116,10 @@ func (s *Store) SetAgentTokenScope(ctx context.Context, userID, id, scope string
 }
 
 // RenewAgentToken rotates userID's token id to a fresh secret hash and lifetime.
-func (s *Store) RenewAgentToken(ctx context.Context, userID, id, hash string, createdAt, expiresAt int64) error {
+func (s *Store) RenewAgentToken(ctx context.Context, userID, id, hash string, createdAt, expiresAt int64, generation uint64) error {
 	return s.oneAgentToken(s.db.ExecContext(ctx,
-		`UPDATE agent_tokens SET hash=?, created_at=?, last_used_at=0, expires_at=? WHERE id=? AND user_id=?`,
-		hash, createdAt, expiresAt, id, userID))
+		`UPDATE agent_tokens SET hash=?, created_at=?, last_used_at=0, expires_at=?, credential_generation=? WHERE id=? AND user_id=?`,
+		hash, createdAt, expiresAt, generation, id, userID))
 }
 
 // BackfillAgentTokenExpiry populates expires_at on legacy rows (expires_at = 0):

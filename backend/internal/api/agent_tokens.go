@@ -207,7 +207,7 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 	if s.multiTenant() {
 		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
 	}
-	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: now.Unix(), ExpiresAt: expiresAt}
+	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: now.Unix(), ExpiresAt: expiresAt, CredentialGeneration: ac.CredentialGeneration}
 	switch err := s.globalStore.CreateAgentToken(r.Context(), t, maxAgentTokensPerUser); {
 	case errors.Is(err, state.ErrAgentTokenLimit):
 		http.Error(w, "revoke an AI agent token before creating another", http.StatusConflict)
@@ -311,7 +311,7 @@ func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
 	if s.multiTenant() {
 		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
 	}
-	switch err := s.globalStore.RenewAgentToken(r.Context(), ac.UserID, t.ID, hash, now.Unix(), expiresAt); {
+	switch err := s.globalStore.RenewAgentToken(r.Context(), ac.UserID, t.ID, hash, now.Unix(), expiresAt, ac.CredentialGeneration); {
 	case errors.Is(err, state.ErrAgentTokenNotFound):
 		http.Error(w, "AI agent token not found", http.StatusNotFound)
 		return

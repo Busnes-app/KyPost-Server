@@ -18,7 +18,7 @@ Account validation, mutations, indexes, deep-copy snapshots, table transactions 
 - Account pools use row writes; document pools keep the schema writer lock. Never pass an account pool to a document table. Commit fences returned by recovery callbacks remain held through the account commit. Restore deactivation commits before its external finalizer; a finalizer failure must not roll it back or replay it.
 - The document writer locks the retained account FOR KEY SHARE before any derived body/key creation. Purge deletes accounts before documents. Offline capsule readers validate account routing columns and use exactly one file/table authority.
 
-- `SessionFence` (Unix ns, private) is written by `SetRole` on a real role change and by `Deactivate` on an active account, in the same account write; `ClearSessionFence` clears only the fence the caller finished. API owns enforcement and clean-up.
+- `CredentialGeneration` (private) rises with a real role change in `SetRole` and with `Deactivate` of an active account, in the same account write. Absent is 0. API stamps it on sessions and agent tokens and refuses a mismatch.
 
 - Device slots have one writer, `SetPGPDeviceEnvelope`: v4 for legacy single-key material, v5 for converted complete rings, or v6 X-Wing for either. Validate v6 framing and the canonical enrollment key before mutation; preserve revision, fingerprint and generation binding. The wire contract is [device enrollment](../../../docs/DEVICE_ENROLLMENT.md).
 

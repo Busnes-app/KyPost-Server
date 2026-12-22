@@ -80,6 +80,9 @@ type Session struct {
 	// legacy (0) sessions whose ExpiresAt used the 24h idle window to the 8h
 	// idle deadline and 24h absolute cap.
 	CeilingVersion int `json:",omitempty"`
+	// CredentialGeneration is the account's users.User.CredentialGeneration as
+	// mintSession read it; the session is valid only while they are equal.
+	CredentialGeneration uint64 `json:",omitempty"`
 	// revocations is Server.revocations+1 as read before a password sign-in
 	// checked the credential; zero skips the check.
 	revocations uint64
@@ -194,6 +197,10 @@ func (s *Server) sessionExpired(sess Session, now time.Time) bool {
 type AuthContext struct {
 	// Set only for a verified device credential with a grant for its current org.
 	bookSubject string
+	// CredentialGeneration is the authenticating session's (equal to the
+	// account's when it was checked); credentials minted from it carry it.
+	CredentialGeneration uint64
+
 	// Private witnesses for durable native sends, never client-supplied.
 	NativeSendEpoch uint64
 	DeviceWitness   string
@@ -665,6 +672,9 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 	if !u.Active {
 		return errors.New("account is inactive")
 	}
+	// Read with the account, before the session is written: a role change after
+	// this read leaves the new session on the old generation, so it is refused.
+	sess.CredentialGeneration = u.CredentialGeneration
 	if err := s.requireAccountRestoreReleased(u); err != nil {
 		return err
 	}
@@ -1522,9 +1532,9 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	if orgErr != nil && !errors.Is(orgErr, tenancy.ErrNotServed) {
 		return AuthContext{}, false, orgErr
 	}
-	// A session issued before an unfinished role change or deactivation is over.
-	fenced := uErr == nil && u.SessionFence != 0 && sess.IssuedAt.UnixNano() <= u.SessionFence
-	if uErr != nil || !u.Active || ssoStale || fenced || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil {
+	// A session from before a role change or deactivation is over, deleted or not.
+	stale := uErr == nil && sess.CredentialGeneration != u.CredentialGeneration
+	if uErr != nil || !u.Active || ssoStale || stale || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil {
 		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
 			return AuthContext{}, false, derr
 		}
@@ -1567,6 +1577,7 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		// credential and csrfCheckOK must enforce the double submit.
 		SessionCSRFToken: sess.CSRFToken,
 	}
+	ac.CredentialGeneration = sess.CredentialGeneration
 	if detail != nil {
 		detail.user = u
 		detail.sess = sess
