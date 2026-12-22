@@ -77,6 +77,7 @@ const (
 	reasonLost     = "the scheduled message could not be opened; nothing was sent"
 	reasonGone     = "the account was removed; nothing was sent"
 	reasonNoDraft  = "it could not be saved to Drafts for a week; nothing was sent"
+	reasonName     = "the name beside your address is no longer allowed; review it and send again"
 )
 
 // scheduledJob is the frozen send, sealed at rest. Job holds the deliveries,
@@ -681,6 +682,12 @@ func (s *Server) scheduledAuthority(ctx context.Context, j scheduledJob, now tim
 	}
 	if sso.SenderAuthorityCurrent(u, j.Job) != nil {
 		return reasonKeys, nil
+	}
+	switch refused, err := s.queuedNameRefused(j.UserID, j.Job.Deliveries); {
+	case err != nil:
+		return "", err
+	case refused:
+		return reasonName, nil
 	}
 	if j.Job.DeviceID == "" {
 		return "", nil
