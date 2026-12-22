@@ -77,17 +77,6 @@ func TestAcceptReplicaConfig(t *testing.T) {
 	if err := replica.CheckConfig(ctx, st, key, nil); err != nil {
 		t.Fatalf("after accepting: %v", err)
 	}
-	for _, name := range []string{"KYPOST_S3_ENDPOINT", "KYPOST_S3_BUCKET", "KYPOST_S3_PREFIX"} {
-		t.Setenv(name, "before")
-		if err := runAcceptReplicaConfig(nil, io.Discard); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv(name, "after")
-		out.Reset()
-		if err := runAcceptReplicaConfig(nil, &out); err != nil || !strings.Contains(out.String(), name) || !strings.Contains(out.String(), "check that the copy is complete") {
-			t.Fatalf("a changed %s: %q: %v", name, out.String(), err)
-		}
-	}
 	if err := os.WriteFile(key, []byte(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -106,4 +95,41 @@ func TestAcceptReplicaConfig(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Another bucket, endpoint or prefix may be an incomplete copy, and the hourly check cannot
+// tell a message that was not copied from a lost one: the command says to look first.
+func TestAcceptReplicaConfigObjectStorage(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	secretDir := t.TempDir()
+	t.Setenv("STATE_DIR", t.TempDir())
+	t.Setenv("CONFIG_DIR", t.TempDir())
+	t.Setenv("SECRET_DIR", secretDir)
+	for _, file := range provisionedKeys(secretDir) {
+		if err := os.WriteFile(file, []byte(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dbbackend.FreshDatabaseForTest(t)
+	if err := dbbackend.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KYPOST_TENANCY", "multi")
+	t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+	t.Setenv("KY_CELLS", "eu-central-1")
+	t.Setenv("KYPOST_NATIVE_MAIL", "true")
+	setObjectStorageEnv(t)
+	t.Setenv("KYPOST_S3_PREFIX", "")
+	if err := runAcceptReplicaConfig(nil, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{
+		"KYPOST_S3_ENDPOINT": "https://other.example.test", "KYPOST_S3_BUCKET": "other", "KYPOST_S3_PREFIX": "other",
+	} {
+		t.Setenv(name, value)
+		var out bytes.Buffer
+		if err := runAcceptReplicaConfig(nil, &out); err != nil || !strings.Contains(out.String(), name) || !strings.Contains(out.String(), "check that the copy is complete") {
+			t.Fatalf("a changed %s: %q: %v", name, out.String(), err)
+		}
+	}
 }
