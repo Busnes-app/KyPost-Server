@@ -210,9 +210,14 @@ func TestAdminRoleChangeEndsSessionsEvenWhenCleanupFails(t *testing.T) {
 	}
 
 	// Demotion: the token was minted as a user, promoted (refused as admin), and
-	// a demotion back must not revive it.
+	// a demotion back must not revive it, even when deleting it fails again.
+	credentialCleanupHook = func() error { return errors.New("injected clean-up failure") }
 	if rec := putRole(srv, admin, u.ID, "user"); rec.Code != http.StatusOK {
 		t.Fatalf("demotion: %d %s", rec.Code, rec.Body.String())
+	}
+	credentialCleanupHook = nil
+	if _, err := srv.globalStore.AgentToken(context.Background(), tokenID); err != nil {
+		t.Fatalf("test setup: the agent token should still be stored: %v", err)
 	}
 	if agentTokenWorks(t, srv, token) {
 		t.Fatal("an agent token from before two role changes works again")
