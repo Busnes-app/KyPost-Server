@@ -124,9 +124,10 @@ type FenceFunc func(ctx context.Context, name string, shared bool) (context.Cont
 type LockMode int
 
 const (
-	Exclusive LockMode = iota // fsutil.LockFileContext
-	Gated                     // fsutil.LockFileGated
-	Shared                    // fsutil.LockFileShared
+	Exclusive         LockMode = iota // fsutil.LockFileContext
+	Gated                             // fsutil.LockFileGated
+	Shared                            // fsutil.LockFileShared
+	ExclusiveExisting                 // fsutil.LockExistingFileContext: never creates the directory
 )
 
 // ErrLockWait reports that a file lock was not acquired within the caller's
@@ -181,6 +182,8 @@ func Lock(ctx context.Context, path, name string, mode LockMode) (context.Contex
 		release, err = fsutil.LockFileGated(waitCtx, path)
 	case Shared:
 		release, err = fsutil.LockFileShared(waitCtx, path)
+	case ExclusiveExisting:
+		release, err = fsutil.LockExistingFileContext(waitCtx, path)
 	default:
 		release, err = fsutil.LockFileContext(waitCtx, path)
 	}
