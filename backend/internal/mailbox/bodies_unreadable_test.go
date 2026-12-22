@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
@@ -23,7 +24,7 @@ func objectPath(t *testing.T, s *Store, id int) string {
 }
 
 // One body the bucket does not give costs that message only: a page keeps the others, the
-// poller hands over the mail before it, and a search is refused only if it gets that far.
+// poller hands over the mail before it, and a search that gets that far says it is incomplete.
 func TestOneUnreadableBody(t *testing.T) {
 	ctx := context.Background()
 	b := watchedBodies(t)
@@ -68,7 +69,8 @@ func TestOneUnreadableBody(t *testing.T) {
 	if got, err := c.SearchMessages(ctx, "INBOX", "body", "needle", 1, 0); err != nil || len(got) != 1 || got[0].UID != uids[5] {
 		t.Errorf("search for one: %v: %v", got, err)
 	}
-	if got, err := c.SearchMessages(ctx, "INBOX", "body", "needle", 4, 0); !errors.Is(err, errUnavailable) {
+	// Past the unreadable one it returns the other matches and says that some are missing.
+	if got, err := c.SearchMessages(ctx, "INBOX", "body", "needle", 6, 0); !errors.Is(err, imapadapter.ErrIncomplete) || !errors.Is(err, errUnavailable) || len(got) != 5 {
 		t.Errorf("search past the unreadable body: %d matches: %v", len(got), err)
 	}
 
@@ -87,6 +89,10 @@ func TestOneUnreadableBody(t *testing.T) {
 	}
 	if b.total != maxUnavailable {
 		t.Errorf("%d reads of a dead bucket, want %d", b.total, maxUnavailable)
+	}
+	b.watchFree()
+	if got, err := c.SearchMessages(ctx, "INBOX", "all", "a3@", 50, 0); !errors.Is(err, imapadapter.ErrIncomplete) || len(got) != 1 {
+		t.Errorf("search by sender in a dead bucket: %d matches: %v", len(got), err)
 	}
 	stopped, cancel := context.WithCancel(ctx)
 	cancel()

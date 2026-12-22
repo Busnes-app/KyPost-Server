@@ -30,6 +30,13 @@ func TestQuietMailboxSkippedUntilItChanges(t *testing.T) {
 	polled, appendTo := quietHarness(t, p, u)
 
 	appendTo("")
+	p.tick()
+	p.quietMu.Lock()
+	_, quiet := p.quiet[quietKey(u.ID, "")]
+	p.quietMu.Unlock()
+	if quiet { // it may have stopped before a body it could not read
+		t.Fatal("a pass that found mail left its mailbox quiet")
+	}
 	for range 3 { // process, then passes until labelling's own writes settle
 		p.tick()
 	}

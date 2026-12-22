@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -40,6 +41,7 @@ type fakeMailClient struct {
 
 	bodies          map[int]string
 	bodyUnavailable map[int]bool
+	bodyLost        map[int]bool
 	// headerLines is what FetchHeaderFields returns; headerFields records
 	// the names it was asked for.
 	headerLines map[int][]string
@@ -109,7 +111,7 @@ func (f *fakeMailClient) SearchMessages(_ context.Context, mailbox string, _ str
 	f.searchCalls++
 	f.searchMailbox = mailbox
 	if f.searchErr != nil {
-		return nil, f.searchErr
+		return f.searchResults, f.searchErr
 	}
 	if f.searchResults != nil {
 		return f.searchResults, nil
@@ -126,7 +128,7 @@ func (f *fakeMailClient) GetMessageBodies(_ context.Context, _ string, uids []in
 	out := map[int]imapadapter.MessageContent{}
 	for _, uid := range uids {
 		if f.bodyUnavailable[uid] {
-			out[uid] = imapadapter.MessageContent{Unavailable: true}
+			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: f.bodyLost[uid]}
 		} else if b, ok := f.bodies[uid]; ok {
 			out[uid] = imapadapter.MessageContent{
 				Body:                b,
@@ -1049,6 +1051,17 @@ func TestHandleMailSearch_PopulatesKeywords(t *testing.T) {
 	}
 	if got.Label != "Work" {
 		t.Fatalf("expected Label=Work on search result, got %+v", got)
+	}
+	if strings.Contains(rec.Body.String(), "incomplete") {
+		t.Fatalf("a complete search says %s", rec.Body.String())
+	}
+
+	// A search that could not look at everything answers what it found, and says so.
+	fake.searchErr = fmt.Errorf("%w: storage", imapadapter.ErrIncomplete)
+	rec = httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"incomplete":true`) || !strings.Contains(rec.Body.String(), `"messageId":"1"`) {
+		t.Fatalf("incomplete search: status %d, body=%s", rec.Code, rec.Body.String())
 	}
 }
 

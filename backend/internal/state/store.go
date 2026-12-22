@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -2011,6 +2012,18 @@ func (s *Store) AICreditsExhausted() (bool, string) {
 }
 
 // ---- daemon health --------------------------------------------------------
+
+// SetLostBodies records how many message bodies the last check found lost.
+func (s *Store) SetLostBodies(n int) error { return s.metaSet(metaLostBodies, strconv.Itoa(n)) }
+
+// LostBodies returns the last SetLostBodies, or 0 before the first.
+func (s *Store) LostBodies() (int, error) {
+	raw, err := s.metaGet(metaLostBodies)
+	if err != nil || raw == "" {
+		return 0, err
+	}
+	return strconv.Atoi(raw)
+}
 
 // SetDaemonHealth records the daemon process's latest health report, which the
 // API process reads back through DaemonHealth to serve /api/health.

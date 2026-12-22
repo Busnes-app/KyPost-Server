@@ -28,9 +28,11 @@ func (s *Server) StartBodySweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if deleted := s.sweepBodies(ctx); deleted > 0 {
+			deleted, lost := s.sweepBodies(ctx)
+			if deleted > 0 {
 				s.logger.Info("deleted message bodies past their retention", "removed", strconv.Itoa(deleted))
 			}
+			s.reportLostBodies(lost)
 		}
 	}
 }
@@ -38,23 +40,23 @@ func (s *Server) StartBodySweeper(ctx context.Context) {
 // sweepBodies is one pass over every native mailbox. One mailbox's failure is logged and
 // skipped, so it cannot stop the others' cleanup. Purged mailboxes have already had their
 // storage and object prefixes removed by runPurges and are skipped without error.
-func (s *Server) sweepBodies(ctx context.Context) (deleted int) {
+func (s *Server) sweepBodies(ctx context.Context) (deleted, lost int) {
 	all, err := s.ssoLifecycle.NativeMailboxesWithoutAddresses()
 	if err != nil {
 		s.logger.Error("message body sweep could not list mailboxes", "error", err.Error())
-		return 0
+		return 0, 0
 	}
 	var purged map[string]bool
 	if s.tenancy != nil {
 		purged, err = tenancy.PurgedMailboxes(ctx, s.tenancy)
 		if err != nil {
 			s.logger.Error("message body sweep could not list purged mailboxes", "error", err.Error())
-			return 0
+			return 0, 0
 		}
 	}
 	for _, m := range all {
 		if ctx.Err() != nil {
-			return deleted
+			return deleted, lost
 		}
 		if !m.Prepared || purged[m.ID] {
 			continue
@@ -71,6 +73,10 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted int) {
 			var n int
 			n, err = box.SweepBodies(ctx)
 			deleted += n
+			if err == nil {
+				n, err = box.LostBodies(ctx)
+				lost += n
+			}
 			_ = box.Close()
 		}
 		if err != nil {
@@ -82,5 +88,16 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted int) {
 			s.logger.Error("message body sweep failed for a mailbox", "target", m.ID, "error", err.Error())
 		}
 	}
-	return deleted
+	return deleted, lost
+}
+
+// reportLostBodies publishes how many message bodies are lost (mailbox/lost.go) for the
+// staff status page, and logs an error every pass while there are any.
+func (s *Server) reportLostBodies(lost int) {
+	if lost > 0 {
+		s.logger.Error("stored message bodies are lost", "messages", strconv.Itoa(lost), "remedy", "restore the objects from the bucket's older versions; the messages then read again by themselves")
+	}
+	if err := s.globalStore.SetLostBodies(lost); err != nil {
+		s.logger.Error("could not record the number of lost message bodies", "error", err.Error())
+	}
 }

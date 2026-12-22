@@ -181,7 +181,7 @@ func (p *pendingBody) name(ctx context.Context, tx *sql.Tx, id int64) error {
 	if p == nil {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, "INSERT INTO bodies VALUES(?,?,?,?)", id, p.object, p.size, p.sum[:])
+	_, err := tx.ExecContext(ctx, "INSERT INTO bodies(message_id,object,size,sha256) VALUES(?,?,?,?)", id, p.object, p.size, p.sum[:])
 	return err
 }
 

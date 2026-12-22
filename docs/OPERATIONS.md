@@ -92,15 +92,40 @@ shrink a database that already holds larger bodies.
 A lower threshold trades database disk, WAL and backup size for object reads.
 Listing a folder reads no bodies. Opening a message over the threshold is one
 read. These read many, at most four at once: an inbox load that finds new mail,
-a search (it stops with an error after five seconds), and, on today's table
+a search (it stops after five seconds and says that it is incomplete), and, on today's table
 layout, every load of the conversation view. Measure the bucket's read time from
 the servers before lowering it.
 
 A read that gets no answer within about a second (longer for a large body) is
 asked once more, with a longer limit. If that fails too, an inbox load lists the
 message without its body and asks again next time, opening the message answers
-502, the poller stops before it and retries on its next pass, and a search or
-the conversation view that needs it fails.
+502 and the web app offers Try again, the poller stops before it and retries on
+its next pass, a search returns its other matches and says that it is
+incomplete, and the conversation view that needs it fails.
+
+#### Lost message bodies
+
+A body that is gone from the bucket ("not found") or damaged there must not hold
+up its mailbox for ever. It counts as lost after seven failed reads ten minutes
+apart, so after about an hour, and a try counts only while an older body of the
+same mailbox can be read. An outage, a refused key or a wrong bucket or prefix
+therefore marks nothing. Two limits:
+
+- If the mailbox has no older body in the bucket to compare with, it takes a day,
+  and a damaged body is not marked at all.
+- If every older body of the mailbox is gone too, nothing is marked and its new
+  mail waits, as in an outage.
+
+Then the poller steps over the message: no rules, sorting or automatic reply, one
+failed entry in the decision log, and the person is notified. Sender, subject and
+date stay, and opening the message says that its content was lost.
+
+An hourly check reads these bodies again. While any are lost it logs the error
+`stored message bodies are lost` with their number, which staff also see as
+`lostMessageBodies` in `/api/status`; alert on it from one. To repair, bring the
+object back from the bucket's older versions (remove the delete marker or copy
+the version over the key). The message then opens again at once, and the next
+check takes it off the count. Rules are not run on it afterwards.
 
 ## Updating KyPost
 
