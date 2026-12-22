@@ -11,6 +11,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -70,6 +71,50 @@ func (s *Server) orgServed(ctx context.Context, u users.User) (served bool, err 
 		return false, nil
 	}
 	return err == nil, err
+}
+
+var (
+	errAccountInactive = errors.New("account is deactivated")
+	errLinkRevoked     = errors.New("sso link revoked")
+	errNoOrg           = errors.New("account has no organisation")
+)
+
+// accountStanding is the one ruling on an account at sign-in, the second factor,
+// every session check, a paired device and an agent token. Everything known
+// against it is answered first: a deactivated account, a restore hold in place,
+// a revoked SSO link (ssoLink: the credential came through it), no org in multi
+// mode, an org confirmed not served. Only then is anything temporary answered:
+// an org cache that is out of date or unreadable, or a hold marker that cannot
+// be read (temporary, 503). orgErr is from orgServe or orgExportable,
+// restoreErr from requireAccountRestoreReleased.
+func (s *Server) accountStanding(u users.User, ssoLink bool, orgErr, restoreErr error) (temporary bool, err error) {
+	switch {
+	case !u.Active:
+		return false, errAccountInactive
+	case errors.Is(restoreErr, sso.ErrNativeRestoreHold):
+		return false, restoreErr
+	case ssoLink && u.SSOLinkRevoked():
+		return false, errLinkRevoked
+	case s.multiTenant() && u.OrgID == "":
+		return false, errNoOrg
+	case errors.Is(orgErr, tenancy.ErrNotServed) && !errors.Is(orgErr, tenancy.ErrStale):
+		return false, orgErr
+	case orgErr != nil:
+		return true, orgErr
+	case restoreErr != nil:
+		return true, restoreErr
+	}
+	return false, nil
+}
+
+// secondFactorStanding is accountStanding for the account behind a second-factor
+// challenge; a missing account is refused.
+func (s *Server) secondFactorStanding(ctx context.Context, userID string) (u users.User, temporary bool, err error) {
+	if u, err = s.users.Get(userID); err != nil {
+		return u, false, err
+	}
+	temporary, err = s.accountStanding(u, false, s.orgServe(ctx, u.OrgID), s.requireAccountRestoreReleased(u))
+	return u, temporary, err
 }
 
 // StartOrgPoller refreshes the orgs cache about every minute, on the api-sweepers owner.
@@ -271,7 +316,8 @@ var exportOnlyRoutes = map[string]bool{
 }
 
 // orgExportable is nil while org's members may hold an export-only session: the cache
-// knows it, fresh, as deletion_scheduled and enabled for KyPost. The staff org never is.
+// knows it, fresh, as deletion_scheduled and enabled for KyPost, and tenancy.ErrStale
+// when only the freshness fails. The staff org never is.
 func (s *Server) orgExportable(ctx context.Context, org string) error {
 	if !s.multiTenant() || org == s.staffOrg {
 		return tenancy.ErrNotServed
@@ -280,8 +326,11 @@ func (s *Server) orgExportable(ctx context.Context, org string) error {
 	if err != nil {
 		return err
 	}
-	if !o.Fresh(time.Now()) || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
+	if !o.Known || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
 		return tenancy.ErrNotServed
+	}
+	if !o.Fresh(time.Now()) {
+		return tenancy.ErrStale
 	}
 	return nil
 }

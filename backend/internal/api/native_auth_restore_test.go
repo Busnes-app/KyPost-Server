@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -116,6 +118,49 @@ func TestNativeAuthRestoreDeniesSessionsAndPassword(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+// A hold marker that cannot be read is not a hold: the session is refused with 503 and
+// kept, and works once the marker reads again.
+func TestNativeAuthUnreadableHoldKeepsSession(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "breaks the state directory path; PostgreSQL reads the marker in the auth batch")
+	t.Setenv("STATE_DIR", t.TempDir())
+	s, u := newTestServerWithUser(t)
+	if _, err := s.users.ClearMustChangePassword(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	if err := s.startSession(rec, httptest.NewRequest("POST", "/api/auth/login", nil), u.ID); err != nil {
+		t.Fatal(err)
+	}
+	cookie := sessionCookieFrom(rec)
+	markAuthRestoreNative(t, s, u.ID, "both")
+	held, err := s.users.Get(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := s.stateDir
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.stateDir = filepath.Join(notDir, "state") // Lstat fails with ENOTDIR, not "absent"
+	req := httptest.NewRequest("GET", "/api/mfa/status", nil)
+	req.AddCookie(cookie)
+	if _, ok, err := s.currentUser(req); ok || err == nil {
+		t.Fatalf("unreadable hold marker: ok %v err %v, want 503", ok, err)
+	}
+	// MCP agent tokens: "try again later" (503 from its caller), not a dead token.
+	if temporary, err := s.accountStanding(held, false, nil, s.requireAccountRestoreReleased(held)); !temporary || err == nil {
+		t.Fatalf("MCP under an unreadable hold marker: temporary %v err %v, want try again", temporary, err)
+	}
+	s.stateDir = stateDir
+	if _, err := s.accountStanding(held, false, nil, s.requireAccountRestoreReleased(held)); err != nil {
+		t.Fatalf("MCP after the marker reads again: %v", err)
+	}
+	if _, ok, err := s.currentUser(req); !ok || err != nil {
+		t.Fatalf("session lost to an unreadable hold marker: ok %v err %v", ok, err)
 	}
 }
 
@@ -268,5 +313,113 @@ func TestNativeAuthRestoreProvisionedDerivedPushAndQR(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(s.stateDir, sso.NativeRestoreHoldFile)); err != nil {
 		t.Fatal("hold changed", err)
+	}
+}
+
+// Sign-in with a hold marker that cannot be read answers 503 (try again), not the
+// hold's 403; once it reads again, sign-in works.
+func TestNativeAuthUnreadableHoldAtSignIn(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "breaks the state directory path; PostgreSQL reads the marker in the auth batch")
+	t.Setenv("STATE_DIR", t.TempDir())
+	s, idp := setupSSOTestServer(t)
+	ssoSignIn(t, s, idp, "unreadable-sso", "sid-1")
+	u, err := s.users.GetBySSOSub("unreadable-sso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	markAuthRestoreNative(t, s, u.ID, "both")
+	stateDir := s.stateDir
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.stateDir = filepath.Join(notDir, "state")
+	idp.SetClaims(map[string]any{"sub": "unreadable-sso", "preferred_username": "u_unreadable-sso", "sid": "sid-2", "roles": []string{}})
+	if rec := runSSOFlow(t, s, idp, nil, false); rec.Code != http.StatusServiceUnavailable || sessionCookieFrom(rec) != nil || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("sign-in under an unreadable hold marker: %d %s, want 503", rec.Code, rec.Body.String())
+	}
+	s.stateDir = stateDir
+	idp.SetClaims(map[string]any{"sub": "unreadable-sso", "preferred_username": "u_unreadable-sso", "sid": "sid-3", "roles": []string{}})
+	if rec := runSSOFlow(t, s, idp, nil, false); rec.Code != http.StatusFound {
+		t.Fatalf("sign-in after the marker reads again: %d", rec.Code)
+	}
+	// What is known about the account is answered first, unreadable marker or not.
+	s.stateDir = filepath.Join(notDir, "state")
+	for i, change := range []struct {
+		want string
+		do   func() error
+	}{
+		{"revoked", func() error { return s.users.RevokeSSOLink(u.ID) }},
+		{"deactivated", func() error { _, err := s.users.Deactivate(u.ID); return err }},
+	} {
+		if err := change.do(); err != nil {
+			t.Fatal(err)
+		}
+		idp.SetClaims(map[string]any{"sub": "unreadable-sso", "preferred_username": "u_unreadable-sso", "sid": "sid-r" + string(rune('0'+i)), "roles": []string{}})
+		if rec := runSSOFlow(t, s, idp, nil, false); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), change.want) {
+			t.Fatalf("%s under an unreadable hold marker: %d %s, want 403", change.want, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// The second factor under an unreadable hold marker: 503 that uses up nothing, so
+// the same approved push finishes once the marker reads; a deactivated account
+// is refused, never "try again".
+func TestSecondFactorUnreadableHoldMarker(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "breaks the state directory path; PostgreSQL reads the marker in the auth batch")
+	t.Setenv("STATE_DIR", t.TempDir())
+	s := newTestServer(t)
+	u, err := s.users.Create(context.Background(), "mfa-unreadable", "pw-mfa-unreadable-testpassword", users.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, _ := enrollTOTP(t, s, u.ID)
+	if _, err := s.users.SetPushMFAEnabled(u.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	markAuthRestoreNative(t, s, u.ID, "both")
+	approved := func() (string, string) {
+		ch, err := s.mfaChallenges.Create(u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.mfaChallenges.ResolvePushWithMatch(ch.ID, "test-approved-device", true, ch.MatchDigits); err != nil {
+			t.Fatal(err)
+		}
+		return ch.ID, ch.FinishSecret
+	}
+	totp := func(id string) int {
+		return doJSON(s, s.handleMFATOTP, "POST", "/api/auth/mfa/totp", map[string]string{"challengeId": id, "code": totpCodeForTest(t, secret, time.Now())}).Code
+	}
+	push := func(id, finish string) *httptest.ResponseRecorder {
+		return doJSON(s, s.handlePushFinish, "POST", "/api/auth/mfa/push/finish", map[string]string{"challengeId": id, "finishSecret": finish})
+	}
+	stateDir := s.stateDir
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.stateDir = filepath.Join(notDir, "state")
+	id, finish := approved()
+	if code := totp(id); code != http.StatusServiceUnavailable {
+		t.Fatalf("TOTP under an unreadable marker: %d, want 503", code)
+	}
+	if w := push(id, finish); w.Code != http.StatusServiceUnavailable || sessionCookieFrom(w) != nil {
+		t.Fatalf("push under an unreadable marker: %d, want 503", w.Code)
+	}
+	s.stateDir = stateDir
+	if w := push(id, finish); w.Code != http.StatusOK || sessionCookieFrom(w) == nil {
+		t.Fatalf("the same approved push once the marker reads: %d %s, want a session", w.Code, w.Body.String())
+	}
+	id, finish = approved()
+	if _, err := s.users.Deactivate(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.stateDir = filepath.Join(notDir, "state")
+	if code := totp(id); code != http.StatusUnauthorized {
+		t.Fatalf("deactivated, TOTP under an unreadable marker: %d, want 401", code)
+	}
+	if w := push(id, finish); w.Code != http.StatusUnauthorized {
+		t.Fatalf("deactivated, push under an unreadable marker: %d, want 401", w.Code)
 	}
 }

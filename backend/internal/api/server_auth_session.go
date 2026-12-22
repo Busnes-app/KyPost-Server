@@ -29,7 +29,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
-	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -776,8 +775,13 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, err := s.users.Get(ch.UserID)
-	if err != nil || !u.Active || s.requireAccountRestoreReleased(u) != nil || !u.TOTPEnabled || u.TOTPSecretEnc == "" {
+	u, temporary, err := s.secondFactorStanding(r.Context(), ch.UserID)
+	if temporary {
+		s.mfaLockout.cancelAttempt(strike) // nothing is known against it yet: try again later
+		writeTryLater(w)
+		return
+	}
+	if err != nil || !u.TOTPEnabled || u.TOTPSecretEnc == "" {
 		// The account changed underneath the challenge; no code was offered,
 		// so the strike tryAttempt reserved goes back.
 		s.mfaLockout.cancelAttempt(strike)
@@ -861,8 +865,13 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many attempts, try again later", http.StatusTooManyRequests)
 		return
 	}
-	u, err := s.users.Get(ch.UserID)
-	if err != nil || !u.Active || s.requireAccountRestoreReleased(u) != nil || !u.TOTPEnabled {
+	u, temporary, err := s.secondFactorStanding(r.Context(), ch.UserID)
+	if temporary {
+		s.mfaLockout.cancelAttempt(strike) // nothing is known against it yet: try again later
+		writeTryLater(w)
+		return
+	}
+	if err != nil || !u.TOTPEnabled {
 		s.mfaLockout.cancelAttempt(strike)
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
@@ -1471,13 +1480,13 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	}
 
 	var (
-		sess        Session
-		epoch       uint64
-		u           users.User
-		uErr        error
-		orgErr      error
-		restoreHeld bool
-		meSnap      *meSnapshot
+		sess       Session
+		epoch      uint64
+		u          users.User
+		uErr       error
+		orgErr     error
+		restoreErr error
+		meSnap     *meSnapshot
 	)
 
 	if snap, usedBatch, err := s.readAuthSnapshotPG(r.Context(), r, cookie.Value, wantMe, wantFilePolicy); usedBatch {
@@ -1503,7 +1512,9 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		if uErr == nil {
 			orgErr = s.evalOrgStatusPG(u.OrgID, snap.org, sess.ExportOnly, now)
 		}
-		restoreHeld = snap.restoreHeld && (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "")
+		if snap.restoreHeld && (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "") {
+			restoreErr = sso.ErrNativeRestoreHold
+		}
 		meSnap = snap.me
 	} else {
 		// A lookup under the read lock (or one database read): the common case is a live session
@@ -1549,23 +1560,24 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 			orgErr = s.orgServe(r.Context(), u.OrgID)
 		}
 		if uErr == nil {
-			restoreHeld = s.requireAccountRestoreReleased(u) != nil
+			restoreErr = s.requireAccountRestoreReleased(u)
 		}
 	}
 
 	// An SSO session lives only as long as the link and the trust settings it
 	// was minted under.
-	ssoStale := sess.SSO.Subject != "" && (u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
-	// Multi mode: the account's org must be served now (tenancy design "Org status"). A
-	// cache that cannot be read answers 503 and keeps the session.
-	if orgErr != nil && !errors.Is(orgErr, tenancy.ErrNotServed) {
-		return AuthContext{}, false, orgErr
-	}
-	if uErr != nil || !u.Active || ssoStale || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil {
+	ssoStale := sess.SSO.Subject != "" && (u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
+	// Only a definite refusal ends the session (accountStanding); a temporary
+	// one is 503, and the session stays.
+	temporary, standing := s.accountStanding(u, sess.SSO.Subject != "", orgErr, restoreErr)
+	if uErr != nil || ssoStale || standing != nil && !temporary {
 		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
 			return AuthContext{}, false, derr
 		}
 		return AuthContext{}, false, nil
+	}
+	if standing != nil {
+		return AuthContext{}, false, standing
 	}
 
 	// Sliding idle window for active users; IssuedAt is deliberately carried

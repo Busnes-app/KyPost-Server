@@ -394,6 +394,8 @@ func (p *Poller) admitOOO(ctx context.Context, u users.User, key, sender string,
 		return "send_paused"
 	case errors.As(err, &suppressed):
 		return "suppressed"
+	case errors.Is(err, tenancy.ErrStale):
+		return "unavailable"
 	case errors.Is(err, tenancy.ErrNotServed):
 		return "org_not_served"
 	default:

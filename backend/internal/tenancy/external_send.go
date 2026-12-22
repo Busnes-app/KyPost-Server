@@ -137,6 +137,10 @@ func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localD
 	if err != nil {
 		return nil, empty, err
 	}
+	// A stale cache says nothing about payment: try again, never "unpaid".
+	if err := o.serveErr(now); errors.Is(err, ErrStale) {
+		return nil, empty, err
+	}
 	allowed, ramp := o.ExternalAllowed(now)
 	ceiling := o.External.Ceiling(ramp)
 	if !allowed || ceiling.MessagesPerHour <= 0 || ceiling.RecipientsPerDay <= 0 {

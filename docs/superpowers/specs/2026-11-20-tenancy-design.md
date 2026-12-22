@@ -713,7 +713,7 @@ The elected poller (K8) reads `/api/suite/orgs?since=<revision>` through ky-prim
 | `deleted` | As suspended | As suspended | `550` like unknown | Purged |
 | Staff org (`KYPOST_STAFF_ORG_ID`) | Never gated by the cache (K8). KyIdentity's own refusal still applies at sign-in. | Normal | Normal (staff own no mailboxes, `sso/native_provision.go:686-689`) | Kept |
 | Not in the cache | Refused | Refused | Temporary refusal | Kept |
-| Known, but the cache is stale | Refused once the last good poll is more than 15 minutes old | Refused when stale | Last known status | Kept |
+| Known, but the cache is stale | Refused with `503` once the last good poll is more than 15 minutes old; sessions are kept and work again once the cache is fresh | Refused when stale | Last known status | Kept |
 
 - **Speed.** Sessions are re-read on every request (`currentUser`), so a suspension takes effect on
   the next request after the poll. That is within about 60 s, as T promises.
@@ -1800,9 +1800,32 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     never comes from two reads that disagree. A refused CardDAV password still pays the KDF
     timing.
   - **An unreadable or stale cache is "try again later", never a dead credential.** A
-    stale cache whose last known state is served is `tenancy.ErrStale`, which is still
-    `ErrNotServed` for sign-in and sending. An org whose last known state is not served
-    answers as before. Device auth
+    stale cache whose last known state is served (for an export-only session,
+    `deletion_scheduled`) is `tenancy.ErrStale`, which is still `ErrNotServed` for sending:
+    nothing is sent. Sign-in, an immediate send, the scheduling preflight and an org
+    sender-block request answer `503` with `Retry-After`, never "sending is paused", an
+    approval refusal or the payment text (`Gate.CheckExternal` returns `ErrStale` before
+    the payment check). A due scheduled or held (Send delay) send waits, showing that
+    sending is temporarily unavailable, for up to six hours past its send time while the
+    stale cache is the only thing that ever held it up (`scheduledStaleWindow`; any other
+    failure, a quota or a known pause, before or after the stale cache, keeps the one-hour
+    window), then returns to Drafts with the reason that it could not
+    be sent on time. An out-of-office reply is skipped as `unavailable`. One ruling,
+    `accountStanding` (`api/tenancy_lifecycle.go`), sorts the account at browser and device
+    sign-in, the second factor (TOTP, recovery code, push), the session check (web,
+    export-only, native setup), a paired device's credential and an MCP agent token:
+    everything known against it (deactivated, a restore hold
+    in place, a revoked link for an SSO credential, no org, an org known not served) is
+    answered before anything temporary (a stale or unreadable cache, an unreadable hold
+    marker), so a temporary state never hides a refusal (`TestAccountStandingRefusalsFirst`,
+    `TestDeviceAndAgentRefusalsBeforeStaleCache`).
+    An unreadable hold marker is "try again" (`503`) at sign-in, TOTP and push MFA (the
+    approval is not used up, so the retry finishes), MCP and the PGP key link, and the
+    session check. Password sign-in
+    keeps its uniform `401` there, so it stays no oracle for native accounts. Pickup links
+    check no org status: a link holder reads a message already sent. An org whose last
+    known state is not served answers as before.
+    Device auth
     answers busy. CardDAV, after the password is verified, and
     MCP answer `503`. A `401` would make a client drop a working password or re-pair.
   - Browser sign-in and device sign-on (`resolveSSOUser`, `api/sso_handlers.go:668`): `403`
@@ -1811,9 +1834,11 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     line names no org.
   - Agent tokens, devices and CardDAV passwords are kept, and they work again on resume with
     nothing re-issued. Sessions do not come back, because they were revoked.
-  - **A stale cache drops sessions too.** After a KyIdentity outage longer than 15 minutes,
-    every customer signs in again (owner question 3). Devices, CardDAV and MCP keep their
-    credentials and get busy or `503` until the cache is fresh.
+  - **A stale cache keeps sessions** (owner question 3, decided 2026-12-22, ky-launch#43).
+    Web, export-only and native setup sessions get `503` and are kept, like devices, CardDAV
+    and MCP, until the cache is fresh. Only a definite refusal ends a session: an org known
+    not served, or a restore hold in place. A hold marker that cannot be read is temporary
+    too (`503`, kept).
 - **Sending.** Every send is charged through `chargeSend`, so the org check sits there
   (`api/send_quota.go:59`): immediate sends (`403` "sending is paused for this account"),
   scheduled sends, and KyCalendar and KyPulse mail.
@@ -1900,7 +1925,7 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
   1. `enabled: false` is treated like `suspended` for sign-in, sending and receiving. The data
      is kept.
   2. A malformed or negative quota reads as 0: nothing new is accepted.
-  3. A stale cache drops sessions, not only refuses them.
+  3. A stale cache refuses sessions with `503` and keeps them (decided 2026-12-22).
   4. `mailboxes` counts extra mailboxes only.
   5. Storage quotas apply to received mail only.
   6. A held scheduled send returns to Drafts after the one-hour retry window, not at resume.
