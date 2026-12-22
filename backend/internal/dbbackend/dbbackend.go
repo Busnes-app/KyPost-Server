@@ -748,7 +748,8 @@ func SQLiteOnly(path string) error {
 // application_name, is connected to the database. A role that may not see other sessions'
 // details still sees that they exist. Sessions a stopped process or PgBouncer leaves behind
 // (its login query runs in this database, and it closes one a second after its last use) get
-// onlySessionWait to go.
+// onlySessionWait to go. So a process that comes and goes within it is not reported: what
+// such a process may do is the caller's to prevent, with a lock.
 func OnlySession(ctx context.Context, name string) error {
 	cat, err := root(ctx)
 	if err != nil {

@@ -69,7 +69,9 @@ any KyPost process starts. Nothing refuses a start without it yet.
    and exits non-zero. Keep the report: it holds lists the next step removes.
 3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
    names it. The reason and the report go to the audit log before the first
-   change. If it stops, repeat the same command; mail stays held.
+   change. If it stops, keep everything stopped and repeat the same command until
+   it says it has fenced. A server of this version or a newer one that starts
+   meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
    Follow [the release](NATIVE_RESTORE_RELEASE.md) as a staff administrator:
    challenge, evidence, repair, release. It is refused until KyIdentity has
@@ -93,8 +95,8 @@ continue above every number used before.
 
 The report (IDs, counts and public keys; no address, subject or secret):
 
-- `sharedMailboxes` (mailbox, members and who may report junk, as IDs, per
-  organisation) and `gateways` (ID and key fingerprint): removed, because a member
+- `sharedMailboxes` (mailbox, members and who may report junk, member or not, as
+  IDs, per organisation) and `gateways` (ID and key fingerprint): removed, because a member
   or key may have been removed since the backup. Add them again.
 - `missingBodies`: messages per mailbox whose content the bucket no longer holds.
 - `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the

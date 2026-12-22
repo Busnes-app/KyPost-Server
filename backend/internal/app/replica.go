@@ -51,6 +51,12 @@ func startReplica(ctx context.Context, d runDeps, role string) (id string, relea
 	if err != nil {
 		return "", nil, err
 	}
+	// Registered above, so from here fence-restored-database sees this process's session;
+	// while it runs, no other one gets past this line.
+	if err = d.store.Serialized(ctx, "role:"+worker.RoleRestore, func(context.Context) error { return nil }); err != nil {
+		release()
+		return "", nil, err
+	}
 	totp := config.SecretFile("TOTP_SECRET_KEY_FILE", "totp-secret.key")
 	if _, err = cryptutil.LoadOrCreateKey(totp); err == nil {
 		var keys map[string]string

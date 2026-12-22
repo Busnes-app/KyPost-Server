@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
+	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
 // The fences of `kypost-server fence-restored-database`: a hosted database brought back by
@@ -275,7 +275,13 @@ func column(ctx context.Context, db *sql.DB, query string, each func(string)) er
 
 func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreReport) error {
 	err := r.each(tenancy.Kind, func(_ dbbackend.Store, db *sql.DB) (err error) {
-		report.RestoredLosses, err = tenancy.ReadRestoredLosses(ctx, db, time.Now())
+		report.RestoredLosses, err = tenancy.ReadRestoredLosses(ctx, db, time.Now(), func(mailbox string) (string, error) {
+			a, ok, err := r.Life.NativeMailboxAssignment(mailbox)
+			if err != nil || !ok {
+				return "", err
+			}
+			return tenancy.SubjectOrg(ctx, db, a.Owner.Issuer, a.Owner.Subject)
+		})
 		return err
 	})
 	if err != nil {
@@ -332,16 +338,52 @@ func receiptKeys(ctx context.Context) ([]RestoredReceiptKey, error) {
 	return keys, rows.Err()
 }
 
+// Run is a whole run that may change the database. It holds every worker role and the start
+// of every server process, from before the inspection, which can take long, until the end: a
+// server that starts meanwhile sends nothing of the restored mail, however short it lives.
+// alone, which gives a session time to go, only finds one that is still there. accept gets
+// the report before the first change; its error ends the run without one.
+func (r *RestoredDatabase) Run(ctx context.Context, locks worker.Locker, alone func(context.Context) error, accept func(*RestoreReport) error) error {
+	return withRoles(ctx, locks, []string{worker.RoleRestore, worker.RoleDaemon, worker.RoleAPISweepers, worker.RoleMailRuntime}, func(ctx context.Context) error {
+		if err := alone(ctx); err != nil {
+			return err
+		}
+		report, err := r.Inspect(ctx)
+		if err != nil {
+			return err
+		}
+		if err := accept(report); err != nil {
+			return err
+		}
+		return r.Fence(ctx, alone)
+	})
+}
+
+// withRoles runs work as the holder of every role. Losing one cancels work's context.
+func withRoles(ctx context.Context, locks worker.Locker, roles []string, work func(context.Context) error) error {
+	if len(roles) == 0 {
+		return work(ctx)
+	}
+	won, err := locks.WithLock(ctx, "role:"+roles[0], func(ctx context.Context) error { return withRoles(ctx, locks, roles[1:], work) })
+	if err == nil && !won {
+		err = fmt.Errorf("another process holds the %s role; stop every KyPost process first", roles[0])
+	}
+	return err
+}
+
 // Fence holds the install, runs every fence and then records the qualification marker, in
 // the order QuarantineNativeRestore does. Each step commits before the next. After a failure
 // the hold stands without a marker, so nothing can be released and the whole run is simply
-// repeated. alone is checked again before the marker: it must report any other process.
+// repeated. alone must report any other process: it is asked right before the hold, right
+// after it, since a process admitted before it could still be sending, and before the marker.
 func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context) error) error {
-	// A released marker is an earlier recovery's; its epoch would outlive this hold.
-	if err := vol.RemoveFile(filepath.Join(r.StateDir, sso.NativeRestoreReleasedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := alone(ctx); err != nil {
 		return err
 	}
-	if err := beginRestoreHold(r.StateDir); err != nil {
+	if err := beginRestoreHold(r.StateDir, r.BeforeStep); err != nil {
+		return err
+	}
+	if err := alone(ctx); err != nil {
 		return err
 	}
 	published, err := r.Life.NativeRestoreMailboxes(r.StateDir)

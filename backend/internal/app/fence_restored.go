@@ -20,7 +20,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
-	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
 const fenceRestoredCommand = "fence-restored-database"
@@ -98,39 +97,63 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 	life := sso.NewLifecycleStore(configDir)
 	life.Purged = func(id string) (bool, error) { return tenancy.MailboxPurged(ctx, orgs, id) }
 	restored := &backup.RestoredDatabase{ConfigDir: configDir, StateDir: stateDir, SecretDir: config.SecretDir(), Users: accounts, Life: life}
-	report, err := restored.Inspect(ctx)
-	if err != nil {
-		return err
-	}
 	// Before the first change: the lists in it are gone from the database afterwards.
-	enc := json.NewEncoder(stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(report); err != nil {
-		return err
-	}
-	if len(report.Refusals) != 0 {
-		return errors.New("nothing was changed: this version does not know everything in this database (refusals above); use the version that ran before the restore, or a newer one")
+	show := func(report *backup.RestoreReport) error {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+		if len(report.Refusals) != 0 {
+			return errors.New("nothing was changed: this version does not know everything in this database (refusals above); use the version that ran before the restore, or a newer one")
+		}
+		return nil
 	}
 	if *confirm == "" {
-		return errFenceNotConfirmed
+		report, err := restored.Inspect(ctx)
+		if err == nil {
+			err = show(report)
+		}
+		if err == nil {
+			err = errFenceNotConfirmed
+		}
+		return err
 	}
-	st, err := state.New(stateDir)
+	// Read-only: opening the store to write may change its schema, and a refusal changes nothing.
+	locks, err := state.OpenReadOnly(stateDir)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
-	svc, err := newBackupService(st)
-	if err != nil {
-		return err
-	}
+	defer locks.Close()
 	const action = "admin.fence_restored_database"
-	// The report is in the audit log too, so a crash after a fence cannot lose the lists.
-	if err := svc.Audit(action, "cli", *confirm, "started", map[string]any{"reason": recoveryclient.AuditSafe(*reason), "report": report}); err != nil {
-		return err
-	}
-	err = withRoles(ctx, st, []string{worker.RoleDaemon, worker.RoleAPISweepers, worker.RoleMailRuntime}, func(ctx context.Context) error {
-		return restored.Fence(ctx, alone)
+	var st *state.Store
+	var svc *backup.Service
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
+	err = restored.Run(ctx, locks, alone, func(report *backup.RestoreReport) error {
+		if err := show(report); err != nil {
+			return err
+		}
+		if st, err = state.New(stateDir); err != nil {
+			return err
+		}
+		s, err := newBackupService(st)
+		if err != nil {
+			return err
+		}
+		// The report is in the audit log too, so a crash after a fence cannot lose the lists.
+		if err := s.Audit(action, "cli", *confirm, "started", map[string]any{"reason": recoveryclient.AuditSafe(*reason), "report": report}); err != nil {
+			return err
+		}
+		svc = s
+		return nil
 	})
+	if svc == nil {
+		return err // refused before the first change
+	}
 	details := map[string]any{}
 	if err != nil {
 		details["error"] = recoveryclient.AuditSafe(err.Error())
@@ -139,20 +162,8 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 		err = errors.Join(err, fmt.Errorf("completion audit failed: %w", auditErr))
 	}
 	if err != nil {
-		return fmt.Errorf("the restored database is not finished and stays held; keep every KyPost process stopped and repeat the command: %w", err)
+		return fmt.Errorf("the restored database is not finished; keep every KyPost process stopped and repeat the command: %w", err)
 	}
 	_, err = fmt.Fprintf(stdout, "Fenced at %s. Native mail is held until a staff administrator releases it.\n", time.Now().UTC().Format(time.RFC3339))
-	return err
-}
-
-// withRoles runs work as the holder of every role, so no daemon can start working beside it.
-func withRoles(ctx context.Context, st *state.Store, roles []string, work func(context.Context) error) error {
-	if len(roles) == 0 {
-		return work(ctx)
-	}
-	won, err := st.WithLock(ctx, "role:"+roles[0], func(ctx context.Context) error { return withRoles(ctx, st, roles[1:], work) })
-	if err == nil && !won {
-		err = fmt.Errorf("another process holds the %s role; stop every KyPost process first", roles[0])
-	}
 	return err
 }

@@ -198,32 +198,50 @@ func validateNativePayload(ctx context.Context, files []recoveryclient.File, sta
 // recordQualification is replaced only by tests that fail the last stage alone.
 var recordQualification = (*sso.LifecycleStore).RecordNativeRestoreQualification
 
-// beginRestoreHold removes any earlier qualification and holds native mail under a new
-// epoch, so from here nothing can be released until every later stage has succeeded.
-func beginRestoreHold(stateDir string) error {
-	path := filepath.Join(stateDir, sso.NativeRestoreHoldFile)
+// beginRestoreHold holds native mail under a new epoch and removes what an earlier recovery
+// left, so from here nothing can be released until every later stage has succeeded. The hold
+// comes first and with an epoch no marker can match: a crash after any write leaves native
+// mail refused. before, for tests, is called ahead of each write.
+func beginRestoreHold(stateDir string, before func(string) error) error {
 	// A hold persists even when ownership validation fails. Fresh external
 	// reconciliation, not old backup evidence, must authorize its future release.
-	// Persist an unusable epoch first: crypto/rand may terminate the process.
-	// No outstanding reconciliation survives a failed generation attempt.
-	hold := map[string]any{"version": 1, "epoch": "", "reason": "restore_requires_identity_domain_receiver_reconciliation"}
-	// The qualification marker exists only once this run's stages all succeed.
-	if err := vol.RemoveFile(filepath.Join(stateDir, sso.NativeRestoreQualificationFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cannot remove an earlier native restore qualification; keep workers stopped and preserve the restored data: %w", err)
+	hold := func(epoch string) error {
+		body, _ := json.MarshalIndent(map[string]any{"version": 1, "epoch": epoch, "reason": "restore_requires_identity_domain_receiver_reconciliation"}, "", "  ")
+		return vol.OpenDocument(filepath.Join(stateDir, sso.NativeRestoreHoldFile)).Replace(body)
 	}
-	holdBody, _ := json.MarshalIndent(hold, "", "  ")
-	holdErr := vol.OpenDocument(path).Replace(holdBody)
-	if holdErr != nil {
-		return fmt.Errorf("cannot persist native restore hold; keep workers stopped: %w", holdErr)
+	remove := func(name string) func() error {
+		return func() error {
+			if err := vol.RemoveFile(filepath.Join(stateDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			return nil
+		}
 	}
-	epoch, epochErr := fsutil.NewUUIDv4()
-	if epochErr != nil {
-		return fmt.Errorf("cannot create native restore epoch; preserve the held restored data and keep workers stopped: %w", epochErr)
-	}
-	hold["epoch"] = epoch
-	holdBody, _ = json.MarshalIndent(hold, "", "  ")
-	if err := vol.OpenDocument(path).Replace(holdBody); err != nil {
-		return fmt.Errorf("cannot persist native restore epoch; preserve the held restored data and keep workers stopped: %w", err)
+	for _, step := range []struct {
+		name string
+		run  func() error
+	}{
+		{"hold", func() error { return hold("") }},
+		// The qualification marker exists only once this run's stages all succeed.
+		{"earlier qualification", remove(sso.NativeRestoreQualificationFile)},
+		// A released marker's epoch would outlive this hold.
+		{"earlier release", remove(sso.NativeRestoreReleasedFile)},
+		{"epoch", func() error {
+			epoch, err := fsutil.NewUUIDv4()
+			if err != nil {
+				return err
+			}
+			return hold(epoch)
+		}},
+	} {
+		if before != nil {
+			if err := before(step.name); err != nil {
+				return err
+			}
+		}
+		if err := step.run(); err != nil {
+			return fmt.Errorf("native restore hold (%s) failed; preserve the restored data and keep workers stopped: %w", step.name, err)
+		}
 	}
 	return nil
 }
@@ -241,7 +259,7 @@ func QuarantineNativeRestore(dir string) (bool, error) {
 	defer release()
 	path := filepath.Join(dir, "state", sso.NativeRestoreHoldFile)
 	prior, priorErr := vol.Exists(path)
-	if err := beginRestoreHold(filepath.Join(dir, "state")); err != nil {
+	if err := beginRestoreHold(filepath.Join(dir, "state"), nil); err != nil {
 		return true, err
 	}
 	native, checkErr := nativeSnapshot(dir)

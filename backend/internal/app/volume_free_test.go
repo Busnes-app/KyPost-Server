@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -14,6 +16,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
+	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
 // enterTableMode selects table mode for the roots, as a migrated install (MH8) would.
@@ -45,6 +48,34 @@ func enterTableMode(t *testing.T, st *state.Store, configDir, stateDir, secretDi
 		t.Fatal(err)
 	}
 	t.Cleanup(release)
+}
+
+// A server that starts while fence-restored-database runs waits until it has finished: the
+// receiving import and the API send mail without a worker role.
+func TestStartWaitsForARestoreRun(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	d := newGracefulShutdownTestDeps(t)
+	started := make(chan error, 1)
+	if won, err := d.store.WithLock(t.Context(), "role:"+worker.RoleRestore, func(context.Context) error {
+		go func() {
+			_, release, err := startReplica(context.Background(), d, "api")
+			if err == nil {
+				release()
+			}
+			started <- err
+		}()
+		select {
+		case err := <-started:
+			return fmt.Errorf("a server started during the run: %v", err)
+		case <-time.After(500 * time.Millisecond):
+			return nil
+		}
+	}); err != nil || !won {
+		t.Fatal(won, err)
+	}
+	if err := <-started; err != nil {
+		t.Fatal("no start after the run:", err)
+	}
 }
 
 // With every store off the host's disk (MH7), a table-mode replica starts and registers

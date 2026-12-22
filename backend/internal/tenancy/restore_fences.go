@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -98,7 +100,7 @@ type RestoredLosses struct {
 }
 
 // RestoredMembers is one shared mailbox: its organisation, its members' account IDs and the
-// ones who may report its junk.
+// accounts that may report its junk, member or not.
 type RestoredMembers struct {
 	Org       string   `json:"org"`
 	Mailbox   string   `json:"mailbox"`
@@ -113,41 +115,49 @@ type RestoredGateway struct {
 	Expires time.Time `json:"expires"`
 }
 
-// ReadRestoredLosses lists them, before ForgetRestored removes them.
-func ReadRestoredLosses(ctx context.Context, db *sql.DB, now time.Time) (RestoredLosses, error) {
+// ReadRestoredLosses lists them, before ForgetRestored removes them. orgOf names a mailbox's
+// organisation from its owner ("" when the ledger has no such mailbox): members and
+// reporters are stored apart, so a mailbox can have either alone.
+func ReadRestoredLosses(ctx context.Context, db *sql.DB, now time.Time, orgOf func(mailbox string) (string, error)) (RestoredLosses, error) {
 	out := RestoredLosses{SharedMailboxes: []RestoredMembers{}, Gateways: []RestoredGateway{}}
-	reporters := map[string][]string{}
+	shared := map[string]*RestoredMembers{}
+	of := func(mailbox string) *RestoredMembers {
+		if shared[mailbox] == nil {
+			shared[mailbox] = &RestoredMembers{Mailbox: mailbox, Members: []string{}}
+		}
+		return shared[mailbox]
+	}
 	if err := scan(ctx, db, `SELECT mailbox, actor FROM mailbox_report_grants ORDER BY mailbox, actor`, func(row *sql.Rows) error {
 		var mailbox, actor string
 		err := row.Scan(&mailbox, &actor)
-		reporters[mailbox] = append(reporters[mailbox], actor)
+		of(mailbox).Reporters = append(of(mailbox).Reporters, actor)
 		return err
 	}); err != nil {
 		return out, err
 	}
-	if err := scan(ctx, db, `SELECT mailbox, members FROM mailbox_members ORDER BY mailbox`, func(row *sql.Rows) error {
-		m := RestoredMembers{}
-		var list string
-		if err := row.Scan(&m.Mailbox, &list); err != nil {
+	if err := scan(ctx, db, `SELECT mailbox, members FROM mailbox_members`, func(row *sql.Rows) error {
+		var mailbox, list string
+		if err := row.Scan(&mailbox, &list); err != nil {
 			return err
 		}
-		if json.Unmarshal([]byte(list), &m.Members) != nil {
+		var members []string
+		if json.Unmarshal([]byte(list), &members) != nil {
 			return errors.New("tenancy: a shared mailbox's member list is damaged")
 		}
-		if m.Reporters = reporters[m.Mailbox]; len(m.Members) != 0 {
-			out.SharedMailboxes = append(out.SharedMailboxes, m)
+		if len(members) != 0 {
+			of(mailbox).Members = members
 		}
 		return nil
 	}); err != nil {
 		return out, err
 	}
-	for i, m := range out.SharedMailboxes {
-		// Every member is an account of the owner's org (SetMailboxMembers).
-		org, err := lookup(ctx, db, `SELECT org_id FROM user_orgs WHERE user_id = ?`, m.Members[0])
+	for _, mailbox := range slices.Sorted(maps.Keys(shared)) {
+		org, err := orgOf(mailbox)
 		if err != nil {
 			return out, err
 		}
-		out.SharedMailboxes[i].Org = org
+		shared[mailbox].Org = org
+		out.SharedMailboxes = append(out.SharedMailboxes, *shared[mailbox])
 	}
 	return out, scan(ctx, db, `SELECT id, spki_sha256, expires_at FROM receiving_gateways WHERE revoked_at IS NULL AND retired_at IS NULL AND expires_at > ? ORDER BY id, spki_sha256`, func(row *sql.Rows) error {
 		var g RestoredGateway
