@@ -179,21 +179,6 @@ func TestReportStorage(t *testing.T) {
 			g[0].OverSince = &zero
 			return g
 		},
-		"negative ttl": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].TTLSeconds = -1
-			return g
-		},
-		"no ttl": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].TTLSeconds = 0
-			return g
-		},
-		"ttl over 15 minutes": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].TTLSeconds = 901
-			return g
-		},
 	}
 	for name, results := range malformed {
 		idp.answer = func(r []StorageReport) (int, any) { return 200, map[string]any{"results": results(r)} }

@@ -2193,8 +2193,9 @@ so only tests run any of this.
     - an org is missing, repeated or not in the request;
     - a result other than `ok`, `stale` or `unknown_org`;
     - an `ok` for another `seq`;
-    - a ceiling below 0 or over 2^53;
-    - an `ok` whose TTL is not 1 to 900 seconds, or any negative TTL.
+    - a ceiling below 0 or over 2^53.
+  - An `ok` whose TTL is not 1 to 900 seconds is no answer for its org alone: the org keeps its
+    last grant, and the rest of the answer is applied.
 - **The grant** is a new `tenancy.db` table, `org_storage` (`tenancy/tenancy.go:87`, `:143`).
   Its columns are `org_id`, `seq`, `used_bytes`, `reported_bytes`, `admitted_bytes`, `ceiling_bytes` and `expires_at`. `used_bytes` includes new reservations; `reported_bytes` is the last measured usage; `admitted_bytes` is a monotonic reservation watermark.
   - It is platform class, like the `orgs` cache: byte counts keyed by org

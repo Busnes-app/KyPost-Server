@@ -25,14 +25,13 @@ import (
 // write that adds bytes fits only while the grant is unexpired, or could not be renewed for
 // less than grantOutage, and usage plus the write stays within the ceiling.
 
-// GrantTTL is a grant's longest life; an answer with a longer ttl_seconds is refused
-// (KyIdentity answers 900).
+// GrantTTL is a grant's longest life (KyIdentity answers 900 seconds).
 const GrantTTL = 15 * time.Minute
 
 // grantOutage is how long past its expiry a grant that could not be renewed is still
 // spent, so that sending and storing outlast a KyIdentity outage as long as sign-ins do
-// (StaleAfter after the report at most). The ceiling still holds, and any answer replaces
-// the grant at once.
+// (StaleAfter after the report at most, less by as much as ttl_seconds is under 900). The
+// ceiling still holds, and any answer replaces the grant at once.
 const grantOutage = StaleAfter - GrantTTL
 
 // MaxStorageReports is the most reports one request carries (KyIdentity's bound).
@@ -613,6 +612,12 @@ func ReportStorage(ctx context.Context, dir suitedir.Client, reports []StorageRe
 	return matchResults(reports, answer.Results)
 }
 
+// ValidTTL reports whether an "ok" result's lifetime is in KyIdentity's contract, 1 to 900
+// seconds. One that is not is no answer for its org alone: the others in the batch stand.
+func (r StorageResult) ValidTTL() bool {
+	return r.TTLSeconds >= 1 && r.TTLSeconds <= int64(GrantTTL/time.Second)
+}
+
 // matchResults pairs each report with exactly one result for its org, refusing the whole
 // answer if any result is unknown, repeated, missing or out of range.
 func matchResults(reports []StorageReport, results []StorageResult) ([]StorageResult, error) {
@@ -623,15 +628,10 @@ func matchResults(reports []StorageReport, results []StorageResult) ([]StorageRe
 	for _, r := range results {
 		_, seen := byOrg[r.OrgID]
 		switch {
-		case seen, r.Seq < 0, r.CeilingBytes < 0, r.CeilingBytes > maxBytes, r.TTLSeconds < 0,
+		case seen, r.Seq < 0, r.CeilingBytes < 0, r.CeilingBytes > maxBytes,
 			r.PoolBytes < 0, r.PoolBytes > maxBytes, r.OrgUsedBytes < 0, r.OrgUsedBytes > maxBytes, r.OverSince != nil && *r.OverSince <= 0:
 			return nil, ErrStorageAnswer
-		case r.Result == "ok":
-			// KyIdentity's contract is 1 to 900 seconds; the 24 hours of an outage count from it.
-			if r.TTLSeconds < 1 || r.TTLSeconds > int64(GrantTTL/time.Second) {
-				return nil, ErrStorageAnswer
-			}
-		case r.Result == "stale", r.Result == "unknown_org":
+		case r.Result == "ok", r.Result == "stale", r.Result == "unknown_org":
 		default:
 			return nil, ErrStorageAnswer
 		}

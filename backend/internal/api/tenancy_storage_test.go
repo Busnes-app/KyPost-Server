@@ -37,13 +37,14 @@ type storageIdP struct {
 	status  int
 	result  string
 	room    func(org string, used int64) int64
-	ttl     int64
+	// answer, when set, changes one org's result before it is sent.
+	answer func(*tenancy.StorageResult)
 	// overSince is the org's over_since in every answer, nil while within the pool.
 	overSince *int64
 }
 
 func newStorageIdP(t *testing.T) *storageIdP {
-	idp := &storageIdP{reports: map[string]tenancy.StorageReport{}, room: func(string, int64) int64 { return 1 << 30 }, ttl: 900}
+	idp := &storageIdP{reports: map[string]tenancy.StorageReport{}, room: func(string, int64) int64 { return 1 << 30 }}
 	idp.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if id, secret, ok := r.BasicAuth(); r.Method != http.MethodPost || r.URL.Path != "/api/suite/storage" || !ok || id != "kypost" || secret != "suite-secret" {
 			http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
@@ -67,10 +68,13 @@ func newStorageIdP(t *testing.T) *storageIdP {
 		for _, rep := range body.Reports {
 			idp.reports[rep.OrgID] = rep
 			idp.order = append(idp.order, rep.OrgID)
-			res := tenancy.StorageResult{OrgID: rep.OrgID, Result: "ok", Seq: rep.Seq, CeilingBytes: rep.UsedBytes + idp.room(rep.OrgID, rep.UsedBytes), TTLSeconds: idp.ttl,
+			res := tenancy.StorageResult{OrgID: rep.OrgID, Result: "ok", Seq: rep.Seq, CeilingBytes: rep.UsedBytes + idp.room(rep.OrgID, rep.UsedBytes), TTLSeconds: 900,
 				PoolBytes: 1 << 40, OrgUsedBytes: rep.UsedBytes + 5, OverSince: idp.overSince}
 			if idp.result != "" {
 				res.Result = idp.result
+			}
+			if idp.answer != nil {
+				idp.answer(&res)
 			}
 			results = append(results, res)
 		}
@@ -180,16 +184,33 @@ func TestOrgStoragePool(t *testing.T) {
 		t.Fatalf("org B reported %d bytes it does not hold", repB.UsedBytes)
 	}
 
-	// A grant never lives past 15 minutes: a longer ttl_seconds is no answer, and the last
-	// grant stands.
-	idp.set(func(idp *storageIdP) { idp.ttl = 1 << 62 })
-	if err := srv.reportStorage(ctx); !errors.Is(err, tenancy.ErrStorageAnswer) {
-		t.Fatalf("a huge ttl: %v", err)
+	// A lifetime outside 1 to 900 seconds is no answer for its org alone: org A's last grant
+	// stands, and org B, gone from KyIdentity in the same answer, loses its own.
+	last, _ := tenancy.StorageGrant(ctx, db, orgA)
+	for _, ttl := range []int64{-1, 0, 901, 1 << 62} {
+		check(fx, srv.reportStorage(ctx))
+		if g, _ := tenancy.StorageGrant(ctx, db, orgB); g.Ceiling == 0 {
+			t.Fatalf("org B has no grant to lose: %+v", g)
+		}
+		idp.set(func(idp *storageIdP) {
+			idp.answer = func(r *tenancy.StorageResult) {
+				if r.OrgID == orgA {
+					r.TTLSeconds, r.CeilingBytes = ttl, 1
+				} else {
+					r.Result = "unknown_org"
+				}
+			}
+		})
+		check(fx, srv.reportStorage(ctx))
+		idp.set(func(idp *storageIdP) { idp.answer = nil })
+		if g, _ := tenancy.StorageGrant(ctx, db, orgA); g.Ceiling != last.Ceiling || !g.Expires.After(time.Now()) || g.Expires.After(time.Now().Add(tenancy.GrantTTL)) {
+			t.Fatalf("ttl %d for org A: %+v, want the last grant %+v", ttl, g, last)
+		}
+		if g, _ := tenancy.StorageGrant(ctx, db, orgB); g.Ceiling != 0 || g.Expires.After(time.Now()) {
+			t.Fatalf("ttl %d for org A kept org B's grant: %+v", ttl, g)
+		}
 	}
-	if g, _ := tenancy.StorageGrant(ctx, db, orgA); !g.Expires.After(time.Now()) || g.Expires.After(time.Now().Add(tenancy.GrantTTL)) {
-		t.Fatalf("grant expiry %v after a huge ttl", g.Expires)
-	}
-	idp.set(func(idp *storageIdP) { idp.ttl = 900 })
+	check(fx, srv.reportStorage(ctx))
 
 	// Within the grant every write path stores; the photo counts at once.
 	check(fx, draft(boxA))
