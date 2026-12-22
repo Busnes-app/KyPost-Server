@@ -432,10 +432,10 @@ func FenceRestored(stateDir string) (err error) {
 	return ForgetRestored(context.Background(), db)
 }
 
-// ForgetRestored is FenceRestored's change: the org cache (other cells' orgs too), the
-// finished purges and any restore read go.
+// ForgetRestored is FenceRestored's change: the org cache (other cells' orgs and the poll
+// watermark too, so nothing is fresh before the first poll), the finished purges and any restore read go.
 func ForgetRestored(ctx context.Context, db *sql.DB) error {
-	for _, table := range []string{"orgs", "foreign_orgs"} {
+	for _, table := range []string{"orgs", "foreign_orgs", "org_poll"} {
 		if _, err := db.ExecContext(ctx, `DELETE FROM `+table); err != nil {
 			return err
 		}

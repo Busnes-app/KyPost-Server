@@ -771,6 +771,52 @@ func TestCheckpointHeldSinceIsSticky(t *testing.T) {
 	}
 }
 
+// An idle tick after a stored idle one writes nothing until PollTickRefresh; a
+// tick with news, and the first idle one after it, are written at once.
+func TestIdlePollTickWritesNothing(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for _, step := range []struct {
+		after time.Duration
+		tick  PollTick
+		saved bool
+	}{
+		{0, PollTick{}, true},
+		{90 * time.Second, PollTick{}, false},
+		{PollTickRefresh - time.Second, PollTick{}, false},
+		{PollTickRefresh, PollTick{}, true},
+		{PollTickRefresh + time.Minute, PollTick{SkippedSeen: 1}, true},
+		{PollTickRefresh + 2*time.Minute, PollTick{SkippedSeen: 1}, true},
+		{PollTickRefresh + 3*time.Minute, PollTick{Deferred: 1, CheckpointHeld: true}, true},
+		{PollTickRefresh + 4*time.Minute, PollTick{}, true},
+		{PollTickRefresh + 5*time.Minute, PollTick{}, false},
+		{PollTickRefresh - time.Minute, PollTick{}, true}, // the clock was set back
+	} {
+		step.tick.AtUTC = start.Add(step.after).Format(time.RFC3339)
+		before, _, _, err := store.LastPollTick()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordPollTick(step.tick); err != nil {
+			t.Fatal(err)
+		}
+		got, _, held, err := store.LastPollTick()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := before
+		if step.saved {
+			want = step.tick
+		}
+		if got != want || (held != "") != step.tick.CheckpointHeld {
+			t.Fatalf("after %v: stored %+v held %q, want %+v", step.after, got, held, want)
+		}
+	}
+}
+
 func TestFailedDecisionsSince(t *testing.T) {
 	store, err := New(t.TempDir())
 	if err != nil {

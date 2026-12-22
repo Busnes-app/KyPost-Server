@@ -1137,6 +1137,56 @@ func TestOrgCacheOutageIsRetryable(t *testing.T) {
 	}
 }
 
+// A poll that cannot apply one org stamps nobody it did not write: neither that org
+// nor an unchanged one reads fresher, and the next poll applies the change.
+func TestOrgPollerStampsNothingWhenAnOrgCannotBeApplied(t *testing.T) {
+	if dbbackend.Postgres() {
+		t.Skip("the failure is a SQLite trigger")
+	}
+	fx, _ := newOrgFixture(t)
+	srv, db, ctx := fx.srv, fx.srv.tenancy, context.Background()
+	idp := newOrgsIdP(t)
+	pointAtOrgs(t, srv, idp, "suite-secret")
+	if _, err := db.Exec(`DELETE FROM orgs`); err != nil {
+		t.Fatal(err)
+	}
+	const unchanged = "00000000-0000-4000-8000-000000000001"
+	now := time.Now()
+	idp.set(0, listed(unchanged, "active", 1), listed(orgA, "active", 5), listed(orgB, "active", 6))
+	if err := srv.pollOrgs(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := orgRow(t, db, orgA), orgRow(t, db, orgB), orgRow(t, db, unchanged)
+
+	if _, err := db.Exec(`CREATE TRIGGER refuse_b BEFORE UPDATE ON orgs WHEN NEW.id = '` + orgB + `' AND NEW.revision = 8 BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(10 * time.Minute)
+	idp.set(0, listed(orgA, "active", 7), listed(orgB, "suspended", 8))
+	if err := srv.pollOrgs(ctx, later); err == nil {
+		t.Fatal("poll succeeded")
+	}
+	if got := orgRow(t, db, orgB); got != b {
+		t.Fatalf("the org that could not be applied changed: %+v -> %+v", b, got)
+	}
+	if got := orgRow(t, db, unchanged); got != c {
+		t.Fatalf("an unchanged org reads fresher after a failed poll: %+v -> %+v", c, got)
+	}
+	if got := orgRow(t, db, orgA); got.Revision != 7 || !got.PolledAt.After(a.PolledAt) {
+		t.Fatalf("the applied org: %+v", got)
+	}
+
+	if _, err := db.Exec(`DROP TRIGGER refuse_b`); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.pollOrgs(ctx, later.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := orgRow(t, db, orgB); got.Status != "suspended" {
+		t.Fatalf("the next poll did not apply the change: %+v", got)
+	}
+}
+
 // A backlog past one Orgs call's page bound (100 pages) is read to the end before
 // MarkPolled, so a suspension on page 101 is not hidden behind a fresh stamp.
 func TestOrgPollerReadsPastThePageBound(t *testing.T) {

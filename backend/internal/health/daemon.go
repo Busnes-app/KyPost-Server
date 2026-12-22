@@ -65,6 +65,10 @@ type DaemonReport struct {
 	// anything about the HTTP server it does not run.
 	PollingHealthy bool     `json:"pollingHealthy"`
 	FailureReason  []string `json:"failureReason,omitempty"`
+
+	PollCycleUTC   string   `json:"pollCycleUtc,omitempty"`
+	PollMissed     []string `json:"pollMissed,omitempty"`
+	PollMissedMore bool     `json:"pollMissedMore,omitempty"`
 }
 
 // NewDaemonReport snapshots the parts of st the daemon is the sole observer of.
@@ -81,6 +85,9 @@ func NewDaemonReport(st Status, at time.Time) DaemonReport {
 		AICreditsExhaustedAt:  st.AICreditsExhaustedAt,
 		PollingHealthy:        st.Healthy,
 		FailureReason:         st.FailureReason,
+		PollCycleUTC:          st.PollCycleUTC,
+		PollMissed:            st.PollMissed,
+		PollMissedMore:        st.PollMissedMore,
 	}
 }
 
@@ -166,6 +173,9 @@ func MergeDaemonReport(st Status, raw string, now time.Time) Status {
 			"daemon last reported "+age.Round(time.Second).String()+" ago")
 		return st
 	}
+
+	// Only a fresh report vouches for the poll cycle.
+	st.PollCycleUTC, st.PollMissed, st.PollMissedMore = report.PollCycleUTC, report.PollMissed, report.PollMissedMore
 
 	// A daemon that cannot reach any mailbox is an unhealthy server even though
 	// the API answering this request is fine. This is the signal that used to

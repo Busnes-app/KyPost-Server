@@ -124,7 +124,7 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		var b2 pgx.Batch
 		b2.Queue(`SELECT data FROM kypost_state.sessions
  WHERE token_hash = $1 AND user_id = $2 AND expires_at > floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`, tokenHash, userID)
-		b2.Queue(`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, o.status, o.enabled, o.polled_at,
+		b2.Queue(`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, o.status, o.enabled, `+tenancy.PolledAtSQL("kypost_tenancy.")+`,
  (SELECT sc.subscriber_id FROM kypost_user_state.scopes AS sc WHERE sc.org_id = $2 AND sc.scope_id = a.id)
  FROM kypost_volumes.accounts AS a
  LEFT JOIN kypost_tenancy.orgs AS o ON o.id = (convert_from(a.record, 'UTF8')::jsonb->>'orgId')
