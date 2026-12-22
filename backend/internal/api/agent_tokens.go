@@ -207,7 +207,7 @@ func (s *Server) handleCreateAgentToken(w http.ResponseWriter, r *http.Request) 
 	if s.multiTenant() {
 		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
 	}
-	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: now.Unix(), ExpiresAt: expiresAt}
+	t := state.AgentToken{ID: id, UserID: ac.UserID, Label: label, Hash: hash, Scope: req.Scope, CreatedAt: now.Unix(), ExpiresAt: expiresAt, CredentialGeneration: ac.CredentialGeneration}
 	switch err := s.globalStore.CreateAgentToken(r.Context(), t, maxAgentTokensPerUser); {
 	case errors.Is(err, state.ErrAgentTokenLimit):
 		http.Error(w, "revoke an AI agent token before creating another", http.StatusConflict)
@@ -311,7 +311,7 @@ func (s *Server) handleRenewAgentToken(w http.ResponseWriter, r *http.Request) {
 	if s.multiTenant() {
 		expiresAt = now.Add(agentTokenMaxLifetime).Unix()
 	}
-	switch err := s.globalStore.RenewAgentToken(r.Context(), ac.UserID, t.ID, hash, now.Unix(), expiresAt); {
+	switch err := s.globalStore.RenewAgentToken(r.Context(), ac.UserID, t.ID, hash, now.Unix(), expiresAt, ac.CredentialGeneration); {
 	case errors.Is(err, state.ErrAgentTokenNotFound):
 		http.Error(w, "AI agent token not found", http.StatusNotFound)
 		return
@@ -345,17 +345,6 @@ func (s *Server) handleDeleteAgentToken(w http.ResponseWriter, r *http.Request) 
 	}
 	s.logAgentToken(ac.UserID, "agent_token.revoke", id, "")
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// revokeAgentTokens deletes every agent token userID holds; for paths that
-// revoke tokens without revokeUserCredentials, such as a role change.
-func (s *Server) revokeAgentTokens(userID string) {
-	if s.globalStore == nil {
-		return
-	}
-	if err := s.globalStore.DeleteUserAgentTokens(context.Background(), userID); err != nil {
-		s.logger.Error("failed to revoke agent tokens", "user_id", userID, "error", err.Error())
-	}
 }
 
 // logAgentToken records a token lifecycle event: the owner and the token ID,

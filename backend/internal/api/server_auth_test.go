@@ -19,15 +19,17 @@ import (
 func authRequestAs(s *Server, req *http.Request, userID string) {
 	token := "session-token-" + userID
 	csrfToken := "csrf-token-" + userID
+	u, _ := s.users.Get(userID)
+	gen := u.CredentialGeneration
 	// SteppedUpAt survives, so a test can step a session up between requests.
 	if s.shared != nil {
 		ctx := context.Background()
 		old, _, _ := s.lookupSession(ctx, token)
 		_ = s.dropSession(ctx, token)
-		_ = s.putSharedSession(ctx, token, Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: old.SteppedUpAt})
+		_ = s.putSharedSession(ctx, token, Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: old.SteppedUpAt, CredentialGeneration: gen})
 	} else {
 		s.sessMu.Lock()
-		s.sessions[token] = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: s.sessions[token].SteppedUpAt}
+		s.sessions[token] = Session{UserID: userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(24 * time.Hour), CSRFToken: csrfToken, SteppedUpAt: s.sessions[token].SteppedUpAt, CredentialGeneration: gen}
 		s.sessMu.Unlock()
 	}
 	// Represent a fully-onboarded session: users are created with

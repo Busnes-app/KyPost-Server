@@ -650,7 +650,7 @@ inside a pool is not sold. If it ever is, `mailboxBytes` already expresses it wi
 
 Hosted orgs may send outside Krotri only after their first completed payment. KyIdentity's KyPost-scoped `/api/suite/orgs` adds top-level `external_send` (`none`, `ramp`, `plan`) and `external_send_since` (first completed payment, Unix seconds, absent before payment). These are org-wide authority, never editable `quotas` or client claims. `tenancy.ListOrgs` extends the shared decoder over the same authenticated, bounded, no-redirect HTTP response, preserving pagination/revision checks. Additive tenancy columns cache the fields with their revision; upgrading replays the full feed once. An older writer changing only the revision invalidates payment authority.
 
-Missing, unknown, future, inconsistent or stale authority refuses outside sending. `none` never allows it; `ramp` requires a positive non-future timestamp and locally becomes plan at exactly first payment + seven days, without a timer or changed feed revision; `plan` before that boundary is refused. The normal served-org check still applies. Established domains served by this cell and exact domains from the authenticated suite email-domain list are Krotri destinations; the latter exemption expires after 15 minutes without a successful domain-policy read. A failed domain read never refreshes an old exemption or stops lifecycle processing.
+Missing, unknown, future, inconsistent or stale authority refuses outside sending. `none` never allows it; `ramp` requires a positive non-future timestamp and locally becomes plan at exactly first payment + seven days, without a timer or changed feed revision; `plan` before that boundary is refused. The normal served-org check still applies. Established domains served by this cell and exact domains from the authenticated suite email-domain list are Krotri destinations; the latter exemption expires after 24 hours (`StaleAfter`) without a successful domain-policy read. A failed domain read never refreshes an old exemption or stops lifecycle processing.
 
 KyIdentity also publishes top-level `externalSendPerHour` and `externalRecipientsPerDay`: plan ceilings of 10/50 for Personal/Couple/Family/unknown and 30/200 per Business member. Missing numeric fields conservatively default to 10/50; negative limits refuse outside sending, and values cannot exceed 30/200. During the first seven days these are further clamped to10/50 locally. Existing overall member20/100 or60/1000 ceilings still count all mail; the outside limit is an additional subset, **not additive capacity**. Mixed messages count once ordinarily and only their outside recipients in the extra bucket; exhausting that subset still permits Krotri mail until the ordinary ceiling. The ordinary and outside charge is one statement under the same org writer (`send_ledger.external_recipients`). Org recipients are capped at1,000/day: editable quotas may lower, never raise it.
 
@@ -713,12 +713,14 @@ The elected poller (K8) reads `/api/suite/orgs?since=<revision>` through ky-prim
 | `deleted` | As suspended | As suspended | `550` like unknown | Purged |
 | Staff org (`KYPOST_STAFF_ORG_ID`) | Never gated by the cache (K8). KyIdentity's own refusal still applies at sign-in. | Normal | Normal (staff own no mailboxes, `sso/native_provision.go:686-689`) | Kept |
 | Not in the cache | Refused | Refused | Temporary refusal | Kept |
-| Known, but the cache is stale | Refused with `503` once the last good poll is more than 15 minutes old; sessions are kept and work again once the cache is fresh | Refused when stale | Last known status | Kept |
+| Known, but the cache is stale | Works for 24 hours after the last good poll, then refused with `503`; sessions are kept and work again once the cache is fresh | As for sign-in | Last known status | Kept |
 
 - **Speed.** Sessions are re-read on every request (`currentUser`), so a suspension takes effect on
   the next request after the poll. That is within about 60 s, as T promises.
-- **Staleness.** The 15-minute bound matches the access-token lifetime (T threat model). Open
-  question 5 asks whether that is right.
+- **Staleness.** Signed-in people keep working for 24 hours while KyIdentity cannot be reached
+  (owner decision 2026-12-22, the same limit in every app; it was 15 minutes, the access-token
+  lifetime). The price: a suspension or removal KyIdentity records but cannot deliver takes
+  effect up to a day later. One that is delivered applies at once.
 
 ### Purge (`deleted`)
 
@@ -1197,7 +1199,7 @@ never moves PgBouncer to transaction mode, which breaks session advisory locks.
 | Forged or replayed sync event | Move an account into another org | `syncauth` signature (`api/sync_handlers.go:90-106`), revision fence (`sso/directory.go:181`), write-once `org_id`. A mismatch is refused and audited. |
 | Internet sender | Deliver into the wrong org, or learn which org owns an address | Routing goes by address to one ledger mailbox. Refusals for a suspended or deleted org use the same codes as for a temporary failure or an unknown address. No SMTP answer names an org. |
 | Internet sender | Probe the relay domain for live masked addresses | M's defences (entropy, identical refusals, per-source budget) |
-| User of a suspended or deleted org | Keep reading or sending mail | Session kill on the next request, device and CardDAV refusal, outbox admission refusal, 15-minute stale-cache bound |
+| User of a suspended or deleted org | Keep reading or sending mail | Session kill on the next request, device and CardDAV refusal, outbox admission refusal, 24-hour stale-cache bound |
 | Abusive customer | Burn the shared domains' reputation | Per-org send, masked and storage quotas. Staff can suspend through billing or KyIdentity (T). Platform circuit breaker (M). |
 | Staff, or a stolen staff account | Read customers' mail | No route reads bodies. Org-bound reads are audited per org. KyIdentity pins staff to passkeys and step-up (T "Staff"). Residual risk: staff see envelope metadata in quarantine, and the operator holds every key. |
 | Operator restoring a backup | Roll one org back, or load A's data into B | Whole-install capsules only (R, T). No per-org restore or import in v1. |
@@ -1778,7 +1780,7 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     apply one org leaves the watermark alone (`TestOrgPollerStampsNothingWhenAnOrgCannotBeApplied`).
   - `LookupOrg` (`:81`) reads a row; a missing row is not known.
 - **What "served" means** (`Org.Served`, `:54`): known, `active`, `enabled` for KyPost, and a
-  last good poll no more than 15 minutes old (`StaleAfter`, `:19`; a stamp in the future is
+  last good poll no more than 24 hours old (`StaleAfter`, `:19`; a stamp in the future is
   stale). `enabled: false` is not in K's table. It is read as "not served" (owner question 1
   below).
 - **The gate** is `tenancy.Gate.Serve` (`:215`). The staff org is always served (K8). A nil gate,
@@ -2192,13 +2194,13 @@ so only tests run any of this.
     redirects. It sends 1 to 500 reports and accepts an answer of at most 1 MiB.
   - `ky-primitives` has no POST client, so this one lives in KyPost. Moving it into `suitedir`
     is the upgrade once S merges.
-  - `matchResults` (`:177`) refuses the whole answer when any of these hold, so nothing of it
-    is applied:
-    - an org is missing, repeated or not in the request;
-    - a result other than `ok`, `stale` or `unknown_org`;
-    - an `ok` for another `seq`;
-    - a ceiling below 0 or over 2^53;
-    - a negative TTL.
+  - `matchResults` refuses the whole answer, so nothing of it is applied, when an org is
+    missing, repeated or not in the request, or a result is not `ok`, `stale` or `unknown_org`.
+  - An `ok` with a wrong number is no answer for its org alone (`ValidGrant`): another `seq`, a
+    ceiling, pool or usage below 0 or over 2^53, an `over_since` of 0 or less, or a TTL that is
+    not 1 to 900 seconds. The org keeps its last grant, and the rest of the answer is applied.
+    Another `seq` belongs here because each grant names its own report: the others prove
+    themselves. The numbers of `unknown_org` mean nothing, so it always withdraws the grant.
 - **The grant** is a new `tenancy.db` table, `org_storage` (`tenancy/tenancy.go:87`, `:143`).
   Its columns are `org_id`, `seq`, `used_bytes`, `reported_bytes`, `admitted_bytes`, `ceiling_bytes` and `expires_at`. `used_bytes` includes new reservations; `reported_bytes` is the last measured usage; `admitted_bytes` is a monotonic reservation watermark.
   - It is platform class, like the `orgs` cache: byte counts keyed by org
@@ -2208,12 +2210,22 @@ so only tests run any of this.
     database with an upsert, so two replicas never send the same one.
   - `SetGrant` (`:74`) writes an answer only while its `seq` is still the org's latest. A late
     answer to an older report changes nothing.
+- **During a KyIdentity outage** (the rule for every app; owner decision 2026-12-22,
+  `grantOutage`). Storage may keep growing for 24 hours after the last successful report, up to
+  the ceiling of that report's grant. A lower or withdrawn ceiling that has arrived applies at
+  once: any answer replaces the grant. After 24 hours, or at the ceiling, writes that add bytes
+  are refused until a report succeeds. KyIdentity may give an expired grant's unused headroom to
+  another app, so an organisation's pool can be exceeded by at most that headroom; this is
+  accepted.
+  - KyPost's headroom is at least 256 MiB, or twice the last growth.
+  - The 24 hours limit what people store themselves. Incoming mail keeps its own overage rule
+    during an outage too: 7 days' grace, up to the last known pool plus `max(10%, 2 GB)`.
 - **The report** runs about every 60 s on the `api-sweepers` owner, in `StartOrgPoller` after
   the poll, whether or not the poll succeeded (`api/tenancy_lifecycle.go:75`, `reportStorage`,
   `api/tenancy_storage.go:130`).
   - It covers every cached org that is not `deleted` and not the staff org. `want_bytes` is
     the larger of 256 MiB and twice the growth since the last accepted measurement (`n - last.Reported`, never the reservation-inflated `last.Used`).
-  - The expiry is the time the request was sent plus `min(ttl_seconds, 15 min)`.
+  - The expiry is the time the request was sent plus `ttl_seconds`.
   - `stale` keeps the current grant. `unknown_org` zeroes it.
   - A failed batch logs one line naming no org and is retried at the next poll. The grant
     stands until it expires.
@@ -2460,8 +2472,8 @@ keeps its own name; none is the runtime wiring above.
    export routes under it. It needs a T change. Until that lands, there is no export in the window
    (the former option (b)). Delete everything's path for a holder with other members depends on it (Delete
    everything).
-5. **When a stale entitlement cache fails closed.** *Recommend* 15 minutes for sign-in and sending
-   (the token lifetime). Receiving keeps answering from the last known status, which is the
+5. **When a stale entitlement cache fails closed.** *Decided 2026-12-22:* 24 hours for sessions,
+   devices and sending, in every app. Receiving keeps answering from the last known status, which is the
    Lifecycle table's rule, so a poller outage changes no SMTP answer. That is safe:
    - `deleted` is terminal (T "Account holder guard"), so its `550` cannot become wrong.
    - Leaving `deletion_scheduled` or `suspended` takes a billing call, which the next good poll

@@ -198,7 +198,7 @@ func (s *Server) withHolding(f func(h *ingress.Store) error) error {
 }
 
 // orgPoolRoom is nil when org may store add more bytes now. The staff org is exempt; an
-// org with no grant, an expired one, or one it would pass gets mailbox.ErrPoolFull.
+// org with no grant, one KyIdentity has not renewed for a day, or one it would pass gets mailbox.ErrPoolFull.
 func (s *Server) orgPoolRoom(ctx context.Context, org string, add int64) error {
 	if !s.multiTenant() || add <= 0 || org != "" && org == s.staffOrg {
 		return nil
@@ -297,6 +297,7 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 				return err
 			}
 			var writes []tenancy.GrantWrite
+			badGrant := false
 			for i, r := range results {
 				rep := batch[i]
 				g := used[rep.OrgID]
@@ -304,14 +305,21 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 				case "stale":
 					continue
 				case "ok":
+					if !r.ValidGrant(rep.Seq) {
+						badGrant = true
+						continue
+					}
 					g.Ceiling = r.CeilingBytes
-					g.Expires = sent.Add(time.Duration(min(r.TTLSeconds, int64(tenancy.GrantTTL/time.Second))) * time.Second)
+					g.Expires = sent.Add(time.Duration(r.TTLSeconds) * time.Second)
 					g.PoolBytes, g.OrgUsed = r.PoolBytes, r.OrgUsedBytes
 					if r.OverSince != nil {
 						g.OverSince = time.Unix(*r.OverSince, 0)
 					}
 				}
 				writes = append(writes, tenancy.GrantWrite{Org: rep.OrgID, Seq: rep.Seq, Grant: g})
+			}
+			if badGrant {
+				s.logger.Error("storage report: a grant had another seq, bytes out of range or a lifetime not 1 to 900 seconds; that organisation keeps its last grant")
 			}
 			if err := tenancy.SetGrants(ctx, s.tenancy, writes); err != nil {
 				return err
