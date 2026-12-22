@@ -451,19 +451,33 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		// A demotion of the last active admin is refused, not swallowed: the
 		// fence stays at the prior revision, so the same event applies once
 		// the directory has promoted somebody else.
-		if _, err := s.users.SetRole(existing.ID, role); err != nil {
+		updated, err := s.users.SetRole(existing.ID, role)
+		if err != nil {
 			status, err := syncErrStatus(err, "failed to set role")
 			return false, &syncRefusal{status, err}
 		}
+		existing = updated
 		fence = true
-		if err := s.revokeUserSessions(existing.ID, ""); err != nil {
-			return false, err
-		}
-		s.revokeAgentTokens(existing.ID)
 	}
-	if !existing.Active {
-		if _, err := s.users.Reactivate(existing.ID); err != nil {
+	reenabled := !existing.Active
+	if reenabled {
+		updated, err := s.users.Reactivate(existing.ID)
+		if err != nil {
 			return false, errors.New("failed to reactivate user")
+		}
+		existing = updated
+	}
+	// The role is written with a session fence, so the credentials it ends are
+	// refused from that write on. A fence still set here is a clean-up an
+	// earlier delivery started and could not finish: this delivery finishes it,
+	// even though the role already matches, and fails until it has.
+	if existing.SessionFence != 0 {
+		fence = true
+		if err := s.finishSessionFence(ctx, existing, "", reenabled); err != nil {
+			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, errSharedUnavailable) {
+				return false, &syncRefusal{http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")}
+			}
+			return false, &syncRefusal{http.StatusInternalServerError, errors.New("failed to end the user's sessions")}
 		}
 	}
 	return fence, nil
@@ -523,6 +537,11 @@ func (s *Server) deactivateAndRevoke(ctx context.Context, userID string) (int, e
 			return http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")
 		}
 		return http.StatusInternalServerError, errors.New("failed to revoke user credentials")
+	}
+	if deactivated.SessionFence != 0 {
+		if _, err := s.users.ClearSessionFence(deactivated.ID, deactivated.SessionFence); err != nil {
+			return syncErrStatus(err, "failed to finish the deactivation")
+		}
 	}
 	return 0, nil
 }

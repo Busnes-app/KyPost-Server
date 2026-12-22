@@ -347,17 +347,6 @@ func (s *Server) handleDeleteAgentToken(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// revokeAgentTokens deletes every agent token userID holds; for paths that
-// revoke tokens without revokeUserCredentials, such as a role change.
-func (s *Server) revokeAgentTokens(userID string) {
-	if s.globalStore == nil {
-		return
-	}
-	if err := s.globalStore.DeleteUserAgentTokens(context.Background(), userID); err != nil {
-		s.logger.Error("failed to revoke agent tokens", "user_id", userID, "error", err.Error())
-	}
-}
-
 // logAgentToken records a token lifecycle event: the owner and the token ID,
 // never the token.
 func (s *Server) logAgentToken(userID, action, id, detail string) {

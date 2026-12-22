@@ -1522,7 +1522,9 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	if orgErr != nil && !errors.Is(orgErr, tenancy.ErrNotServed) {
 		return AuthContext{}, false, orgErr
 	}
-	if uErr != nil || !u.Active || ssoStale || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil {
+	// A session issued before an unfinished role change or deactivation is over.
+	fenced := uErr == nil && u.SessionFence != 0 && sess.IssuedAt.UnixNano() <= u.SessionFence
+	if uErr != nil || !u.Active || ssoStale || fenced || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil {
 		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
 			return AuthContext{}, false, derr
 		}

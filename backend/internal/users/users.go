@@ -51,7 +51,13 @@ type User struct {
 	// NativeSendEpoch fences local access/credential changes for all accounts.
 	// Used by native sends and administrative recovery; retained persisted field name.
 	// Private authority metadata; never included in Public().
-	NativeSendEpoch    uint64           `json:"nativeSendEpoch,omitempty"`
+	NativeSendEpoch uint64 `json:"nativeSendEpoch,omitempty"`
+	// SessionFence (Unix nanoseconds) is written with a role change or a
+	// deactivation and cleared once that change's credential clean-up has
+	// finished. While set, browser sessions issued and AI agent tokens created
+	// before it are refused, so a clean-up interrupted between the two writes
+	// cannot leave an old credential with the new authority. Private; never in Public().
+	SessionFence       int64            `json:"sessionFence,omitempty"`
 	PGPKeyring         *PGPKeyringState `json:"pgpKeyring,omitempty"`
 	PGPRevision        uint64           `json:"pgpRevision,omitempty"`
 	ID                 string           `json:"id"`
@@ -1825,7 +1831,22 @@ func (s *Store) SetRole(id string, role Role) (User, error) {
 		guard = nil
 	}
 	return s.mutateGuarded(id, guard, func(u *User) error {
-		u.Role = role
+		if u.Role != role {
+			u.Role = role
+			u.SessionFence = time.Now().UnixNano()
+		}
+		return nil
+	})
+}
+
+// ClearSessionFence clears the account's session fence once the clean-up it
+// stands for has finished. It clears only the fence the caller cleaned up for:
+// a newer one, written by a later change, stays until its own clean-up.
+func (s *Store) ClearSessionFence(id string, fence int64) (User, error) {
+	return s.mutate(id, func(u *User) error {
+		if u.SessionFence == fence {
+			u.SessionFence = 0
+		}
 		return nil
 	})
 }
@@ -1882,6 +1903,9 @@ func (s *Store) ClearMustChangePassword(id string) (User, error) {
 // they can no longer log in, but their data is retained.
 func (s *Store) Deactivate(id string) (User, error) {
 	return s.mutateGuarded(id, guardNotLastActiveAdmin, func(u *User) error {
+		if u.Active {
+			u.SessionFence = time.Now().UnixNano()
+		}
 		u.Active = false
 		u.DeactivatedAt = time.Now().UTC().Format(time.RFC3339)
 		return nil

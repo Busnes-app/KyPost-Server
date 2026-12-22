@@ -188,6 +188,11 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		// never says which.
 		now := time.Now()
 		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && active && (!s.multiTenant() || user.OrgID != "")
+		// A token from before an unfinished role change or deactivation is over;
+		// one created in that same second is refused too, on the safe side.
+		if ok && user.SessionFence != 0 && tok.CreatedAt <= user.SessionFence/int64(time.Second) {
+			ok = false
+		}
 		if ok && s.multiTenant() {
 			if tok.ExpiresAt == 0 {
 				if err := s.globalStore.BackfillAgentTokenExpiry(ctx, now.Unix(), int64(agentTokenMaxLifetime/time.Second), tok.UserID, tok.ID); err != nil {

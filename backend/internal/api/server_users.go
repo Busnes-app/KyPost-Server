@@ -2,8 +2,10 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -136,8 +138,19 @@ func (s *Server) handleUsersUpdate(w http.ResponseWriter, r *http.Request) {
 		writeUserStoreError(w, err)
 		return
 	}
-	// An agent token belongs to an everyday identity; a role change ends it.
-	s.revokeAgentTokens(u.ID)
+	// A role change ends the account's sessions and agent tokens; SetRole wrote
+	// the fence that refuses them, and this ends them. An administrator who
+	// changes their own role keeps the session they are using. A failure leaves
+	// the fence in place and asks for the same request again, which finishes it.
+	keep := ""
+	if sess, token, ok := s.sessionOf(r); ok && sess.UserID == u.ID {
+		keep = token
+	}
+	if err := s.finishSessionFence(r.Context(), u, keep, false); err != nil {
+		s.logger.Error("role changed but sessions were not ended", "user_id", u.ID, "error", err.Error())
+		http.Error(w, "role updated but the user's sessions could not be ended; retry", http.StatusInternalServerError)
+		return
+	}
 	s.logger.Info("user role updated", "user_id", u.ID, "role", string(u.Role))
 	writeJSON(w, http.StatusOK, u.Public())
 }
@@ -233,6 +246,12 @@ func (s *Server) handleUsersDeactivate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "user deactivated but credential revocation failed; retry immediately", http.StatusInternalServerError)
 		return
 	}
+	if u.SessionFence != 0 {
+		if _, err := s.users.ClearSessionFence(u.ID, u.SessionFence); err != nil {
+			writeUserStoreError(w, err)
+			return
+		}
+	}
 	s.logger.Info("user deactivated", "user_id", u.ID)
 	writeJSON(w, http.StatusOK, u.Public())
 }
@@ -246,6 +265,13 @@ func (s *Server) handleUsersReactivate(w http.ResponseWriter, r *http.Request) {
 	u, err := s.users.Reactivate(id)
 	if err != nil {
 		writeUserStoreError(w, err)
+		return
+	}
+	// A fence still set is a deactivation whose clean-up never finished; finish
+	// it, so reactivation cannot bring back a credential from before it.
+	if err := s.finishSessionFence(r.Context(), u, "", true); err != nil {
+		s.logger.Error("reactivated but earlier credentials were not ended", "user_id", u.ID, "error", err.Error())
+		http.Error(w, "user reactivated but earlier credentials could not be ended; retry", http.StatusInternalServerError)
 		return
 	}
 	s.logger.Info("user reactivated", "user_id", u.ID)
@@ -400,4 +426,41 @@ func writeUserStoreError(w http.ResponseWriter, err error) {
 		return
 	}
 	http.Error(w, "user store error", http.StatusInternalServerError)
+}
+
+// sessionFenceHook, when set by a test, runs before finishSessionFence ends
+// anything; an error stands for a clean-up that failed part-way.
+var sessionFenceHook func() error
+
+// finishSessionFence ends what u's session fence stands for, then clears it.
+// A role change ends browser sessions (with their step-up stamps and pending
+// second-factor challenges) and AI agent tokens: their rights follow the role.
+// Paired devices and CardDAV never reach a role-gated route, so a role change
+// keeps them. all is for a fence left by a deactivation, which ends every
+// credential, as deactivation does. keepToken spares the caller's own session.
+func (s *Server) finishSessionFence(ctx context.Context, u users.User, keepToken string, all bool) error {
+	if u.SessionFence == 0 {
+		return nil
+	}
+	if sessionFenceHook != nil {
+		if err := sessionFenceHook(); err != nil {
+			return err
+		}
+	}
+	if all {
+		if err := s.revokeAllUserCredentialsContext(ctx, u); err != nil {
+			return err
+		}
+	} else {
+		if err := s.revokeUserSessions(u.ID, keepToken); err != nil {
+			return err
+		}
+		if s.globalStore != nil {
+			if err := s.globalStore.DeleteUserAgentTokens(ctx, u.ID); err != nil {
+				return fmt.Errorf("revoke AI agent tokens: %w", err)
+			}
+		}
+	}
+	_, err := s.users.ClearSessionFence(u.ID, u.SessionFence)
+	return err
 }
