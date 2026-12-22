@@ -147,7 +147,7 @@ it("is not signed out on a 401 while /api/auth/me is still signed in", async () 
   await renderApp();
   await signOut();
   expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
-  expect(calls.at(-1)?.url).toBe("/api/auth/me");
+  expect(calls[calls.length - 1].url).toBe("/api/auth/me");
   nothingSharedWiped();
   expect(flag()).toBe(markA);
 });
