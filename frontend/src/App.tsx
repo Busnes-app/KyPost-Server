@@ -10,12 +10,12 @@ import { chatOrigin } from "./api/kymessage";
 import { ComposeWindow } from "./components/ComposeWindow";
 import { SessionMovedNotice } from "./components/SessionMovedNotice";
 import { SignOutPending, type SignOutScreen } from "./components/SignOutPending";
-import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlag } from "./app/signOut";
+import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlags } from "./app/signOut";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
-import { wipeSeedByScan } from "./lib/hostedKeyring";
+import { finishSignOutWipe, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -204,22 +204,26 @@ export function App() {
       // A signed-in answer must name its account: without one, this tab's
       // requests would name none and nothing could refuse them.
       if (next.authenticated && !next.userId) throw new Error("the sign-in answer names no account");
-      // An unfinished sign-out (signOutFlag) is finished for the session it
-      // names, and only that one: another session, or none, drops the flag.
-      // A signed-in answer without a mark cannot tell, so it stays unfinished.
-      const pending = signOutFlag();
-      if (pending && next.authenticated && !next.sessionMark) throw new Error("the sign-in answer names no session");
+      // An unfinished sign-out (signOutFlags) is finished for the session it
+      // names, and only that one. The marks of other sessions, which this
+      // browser no longer holds, are dropped: those read here, not one another
+      // tab adds meanwhile. A signed-in answer without a mark cannot tell, so
+      // it stays unfinished.
+      const pending = signOutFlags();
+      if (pending.length && next.authenticated && !next.sessionMark) throw new Error("the sign-in answer names no session");
       setUnavailable(false);
-      if (pending && next.authenticated && next.sessionMark === pending) {
+      if (next.authenticated && next.sessionMark && pending.includes(next.sessionMark)) {
         if (!bindSessionUser(next.userId ?? "")) return false;
         setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
-        await signOutNow(next.userId ?? "", pending);
+        await signOutNow(next.userId ?? "", next.sessionMark);
         return false;
       }
-      if (pending) {
-        clearSignOutFlag();
+      if (pending.length) {
+        pending.forEach(clearSignOutFlag);
         if (!next.authenticated) void forgetKeyring(); // signed out meanwhile: its key goes too
       }
+      // Signed out: what a sign-out here left unwiped goes now (finishSignOutWipe).
+      if (!next.authenticated) void finishSignOutWipe();
       setSignOutState("");
       // Another account in this tab's cookie leaves the tab as it is, refused
       // and showing SessionMovedNotice, until it is reloaded.
@@ -242,7 +246,7 @@ export function App() {
       // With a sign-out unfinished, only a definite "signed out" (a 200 saying
       // so, above) ends it: KyPost answers /me with no error status of its own,
       // so a 401, 403 or 404 here comes from something in front of it.
-      if (signOutFlag()) {
+      if (signOutFlags().length) {
         setSignOutState("notYet");
         return false;
       }
@@ -490,11 +494,6 @@ export function App() {
     // Drop the unwrapped private key with the session. Leaving it in memory
     // after logout would let the next person at this browser read mail.
     clearPGPSession();
-    void forgetKeyring();
-    // A sign-in seed still held here (an abandoned or unfinished hosted
-    // sign-in) goes with the session too. Only on this explicit sign-out: a
-    // refused session can also be another tab mid sign-in, whose seed must last.
-    void wipeSeedByScan();
     // Same reasoning for the security page's re-auth: it is keyed to the
     // username, so a second sign-in as someone else could not inherit it, but
     // signing back in as the SAME user within the window would have walked
@@ -513,6 +512,12 @@ export function App() {
     compose.closeComposeWindow();
     bindSessionUser("");
     setAuth({ authenticated: false, locallySignedOut: true });
+    // The cached hosted key, and any sign-in seed still held here (an
+    // abandoned or unfinished hosted sign-in), go with the session, before the
+    // page navigates away (wipeForSignOut: at most 3 s; the next page retries
+    // what did not finish). Seeds only on this explicit sign-out: a refused
+    // session can also be another tab mid sign-in, whose seed must last.
+    await wipeForSignOut();
     // Then a fresh page, so nothing else of the account signed out stays in
     // memory (an open message, a search, contacts, any screen's state) for
     // whoever signs in next in this tab. signedOut keeps a hosted sign-in
@@ -535,7 +540,7 @@ export function App() {
   const signedOutPage = auth !== null && !auth.authenticated && !auth.exportOnly && !signOutState;
   const openMark = auth?.authenticated && !signOutState ? (auth.sessionMark ?? "") : "";
   const recheckOnShow = useEffectEvent(() => {
-    if (openMark && signOutFlag() === openMark) closeForSignOut("notYet");
+    if (openMark && signOutFlags().includes(openMark)) closeForSignOut("notYet");
     if (!signedOutPage) return;
     getJSON<AuthState>("/api/auth/me").then((next) => {
       if (next.authenticated) window.location.reload();

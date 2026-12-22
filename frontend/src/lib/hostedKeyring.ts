@@ -15,6 +15,7 @@ import {
   openEnvelope,
   openKeyringStore,
   restoreReturnHash,
+  SEED_TTL_MS,
   sealEnvelope,
   stashReturnTo,
   type CachedKek,
@@ -141,8 +142,8 @@ async function claimAndOpen(scope: KeyringScope, redirectUri: string): Promise<C
 
 // consumeHandoff wipes the seed it opened; with no binding there is no key to name, so every
 // seed goes (spec 1.2 binding_expired): this page load's sign-in is the only one in flight.
-// Sign-out wipes them too, whichever tab started the sign-in that left one.
-export async function wipeSeedByScan(): Promise<void> {
+// (Sign-out wipes them too, whichever tab started the sign-in: wipeForSignOut.)
+async function wipeSeedByScan(): Promise<void> {
   await getStore().purgeSeeds(Number.MAX_SAFE_INTEGER).catch(() => {});
 }
 
@@ -293,10 +294,57 @@ export async function retryHostedSetup(scope: KeyringScope): Promise<void> {
 
 /** Sign-out, back-channel logout or a scope change: the cached key goes with the session. */
 export async function forgetHostedKeyring(): Promise<void> {
+  await dropHostedKeyring().catch(() => {});
+}
+
+async function dropHostedKeyring(): Promise<void> {
   setContactSession();
   fragment = null;
   sessionStorage.removeItem(PENDING);
   sessionStorage.removeItem(RESTARTED);
   set({ status: "checking" });
-  await clearCachedKek(getStore()).catch(() => {});
+  await clearCachedKek(getStore());
+}
+
+// The time of a confirmed sign-out whose wipe has not finished, in this tab.
+const SIGN_OUT_WIPE = "kypost.signout-wipe";
+/** The longest a confirmed sign-out waits for its wipe before the page moves on. */
+export const SIGN_OUT_WIPE_LIMIT_MS = 3000;
+
+/**
+ * A confirmed sign-out's wipe of the cached hosted key and every sign-in
+ * seed (whichever tab's), waited for before the page navigates away, which
+ * could cut it off, but at most SIGN_OUT_WIPE_LIMIT_MS: a stuck IndexedDB
+ * must not hold the page. One that fails or is still running stays marked in
+ * this tab, and the next page load, once signed out, tries again
+ * (finishSignOutWipe).
+ */
+export async function wipeForSignOut(): Promise<void> {
+  const at = String(Date.now());
+  try {
+    sessionStorage.setItem(SIGN_OUT_WIPE, at);
+  } catch { /* storage unavailable: no retry, the wipe still runs */ }
+  const wiped = Promise.all([dropHostedKeyring(), getStore().purgeSeeds(Number.MAX_SAFE_INTEGER)]).then(() => unmarkWipe(at), () => {});
+  await Promise.race([wiped, new Promise((resolve) => setTimeout(resolve, SIGN_OUT_WIPE_LIMIT_MS))]);
+}
+
+/**
+ * Retries a sign-out wipe that did not finish (wipeForSignOut); call once the
+ * page knows it is signed out. Only seeds that existed at that sign-out go:
+ * a seed of a sign-in started since, in another tab, expires later than any
+ * of them, so it stays.
+ */
+export async function finishSignOutWipe(): Promise<void> {
+  let at = "";
+  try {
+    at = sessionStorage.getItem(SIGN_OUT_WIPE) ?? "";
+  } catch { /* storage unavailable: nothing marked */ }
+  if (!at) return;
+  await Promise.all([dropHostedKeyring(), getStore().purgeSeeds(Number(at) + SEED_TTL_MS)]).then(() => unmarkWipe(at), () => {});
+}
+
+function unmarkWipe(at: string) {
+  try {
+    if (sessionStorage.getItem(SIGN_OUT_WIPE) === at) sessionStorage.removeItem(SIGN_OUT_WIPE);
+  } catch { /* storage unavailable */ }
 }

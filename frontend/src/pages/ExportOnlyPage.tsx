@@ -4,7 +4,7 @@ import { requestSignOut } from "../app/signOut";
 import { SignOutPending, type SignOutScreen } from "../components/SignOutPending";
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
-import { forgetHostedKeyring, wipeSeedByScan } from "../lib/hostedKeyring";
+import { wipeForSignOut } from "../lib/hostedKeyring";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
@@ -35,7 +35,7 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
     // The hosted key, any held sign-in seed and the autosaved draft go with the
     // session, as on the main sign-out.
     if (auth.userId) clearDraftSnapshot(auth.userId);
-    await Promise.all([forgetHostedKeyring(), wipeSeedByScan()]).catch(() => {});
+    await wipeForSignOut();
     window.location.assign("/login");
   }
   if (screen) return <SignOutPending screen={screen} onRetry={signOut} />;

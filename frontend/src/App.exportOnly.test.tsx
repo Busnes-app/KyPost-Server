@@ -30,8 +30,8 @@ vi.mock("./api/client", () => ({
   mailboxHeaders: () => ({})
 }));
 
-const { wipeSeedByScan, forgetHostedKeyring } = vi.hoisted(() => ({ wipeSeedByScan: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}) }));
-vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeSeedByScan, forgetHostedKeyring }));
+const { wipeForSignOut, forgetHostedKeyring } = vi.hoisted(() => ({ wipeForSignOut: vi.fn(async () => {}), forgetHostedKeyring: vi.fn(async () => {}) }));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, forgetHostedKeyring }));
 const { clearDraftSnapshot } = vi.hoisted(() => ({ clearDraftSnapshot: vi.fn() }));
 vi.mock("./app/draftAutosave", async (original) => ({ ...(await original<object>()), clearDraftSnapshot }));
 
@@ -42,7 +42,7 @@ afterEach(() => {
   getJSON.mockReset();
   postJSON.mockReset();
   postJSON.mockImplementation(async () => ({}));
-  wipeSeedByScan.mockClear();
+  wipeForSignOut.mockReset().mockResolvedValue(undefined);
   forgetHostedKeyring.mockClear();
   clearDraftSnapshot.mockClear();
   document.cookie = "kypost_signout=; Path=/; Max-Age=0";
@@ -86,10 +86,14 @@ describe("App for an export-only session", () => {
         <App />
       </MemoryRouter>
     );
+    let wiped = () => {};
+    wipeForSignOut.mockImplementationOnce(() => new Promise<void>((r) => (wiped = r)));
     fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(wipeForSignOut).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(assign).not.toHaveBeenCalled(); // the page waits for the wipe
+    wiped();
     await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
-    expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
-    expect(forgetHostedKeyring).toHaveBeenCalledTimes(1);
     expect(clearDraftSnapshot).toHaveBeenCalledWith("u1");
     vi.unstubAllGlobals();
   });
@@ -112,7 +116,7 @@ describe("App for an export-only session", () => {
     await waitFor(() => expect(postJSON).toHaveBeenCalledTimes(1));
     expect(await screen.findByText("Not signed out.")).toBeTruthy(); // the export stays closed
     expect(assign).not.toHaveBeenCalled();
-    expect(wipeSeedByScan).not.toHaveBeenCalled();
+    expect(wipeForSignOut).not.toHaveBeenCalled();
     expect(forgetHostedKeyring).not.toHaveBeenCalled();
     expect(clearDraftSnapshot).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
@@ -137,18 +141,18 @@ describe("App for an export-only session", () => {
       expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
       expect(postJSON).toHaveBeenLastCalledWith("0f".repeat(16)); // names the session it ends
       expect(assign).not.toHaveBeenCalled();
-      expect(wipeSeedByScan).not.toHaveBeenCalled();
+      expect(wipeForSignOut).not.toHaveBeenCalled();
       expect(forgetHostedKeyring).not.toHaveBeenCalled();
       expect(clearDraftSnapshot).not.toHaveBeenCalled();
       // Try again, now confirmed, finishes it.
       postJSON.mockImplementation(async () => ({}));
       fireEvent.click(screen.getByRole("button", { name: "Try again" }));
       await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
-      expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
+      expect(wipeForSignOut).toHaveBeenCalledTimes(1);
       expect(clearDraftSnapshot).toHaveBeenCalledWith("u1");
       cleanup();
       assign.mockClear();
-      wipeSeedByScan.mockClear();
+      wipeForSignOut.mockClear();
       forgetHostedKeyring.mockClear();
       clearDraftSnapshot.mockClear();
     }
@@ -179,11 +183,11 @@ describe("App for an export-only session", () => {
       fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
       if (signedOut) {
         await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
-        expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
+        expect(wipeForSignOut).toHaveBeenCalledTimes(1);
       } else {
         expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
         expect(assign).not.toHaveBeenCalled();
-        expect(wipeSeedByScan).not.toHaveBeenCalled();
+        expect(wipeForSignOut).not.toHaveBeenCalled();
       }
       vi.unstubAllGlobals();
     });

@@ -8,9 +8,10 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
-const { wipeSeedByScan, forgetHostedKeyring, clearPGPSession, clearDraftSnapshot, compose } = vi.hoisted(() => ({
+const { wipeForSignOut, finishSignOutWipe, forgetHostedKeyring, clearPGPSession, clearDraftSnapshot, compose } = vi.hoisted(() => ({
   compose: { current: null as null | ReturnType<typeof import("./hooks/useCompose").useCompose> },
-  wipeSeedByScan: vi.fn(async () => {}),
+  wipeForSignOut: vi.fn(async () => {}),
+  finishSignOutWipe: vi.fn(async () => {}),
   forgetHostedKeyring: vi.fn(async () => {}),
   clearPGPSession: vi.fn(),
   clearDraftSnapshot: vi.fn(),
@@ -31,7 +32,7 @@ vi.mock("./lib/pgpSession", () => ({
   needsUnlock: () => false,
   accountAddress: () => "",
 }));
-vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeSeedByScan, forgetHostedKeyring }));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut, finishSignOutWipe, forgetHostedKeyring }));
 vi.mock("./pages/EncryptionSetupPage", () => ({ EncryptionSetupPage: () => <p>Mailbox open</p> }));
 // Like the real page, it sends a signed-in visitor on to the mail; Sign in
 // stands for a sign-in through its form.
@@ -54,7 +55,7 @@ const markA2 = "c".repeat(32); // the same person, signed in again
 const asA = { authenticated: true, userId: "user-a", username: "ann", role: "user", sessionMark: markA, encryptionSetup: { required: true } };
 const asB = { authenticated: true, userId: "user-b", username: "bea", role: "user", sessionMark: "b".repeat(32), encryptionSetup: { required: true } };
 let me: Record<string, unknown> | "down" | 403;
-let logout: (headers: Record<string, string>) => Response | "down" | "never";
+let logout: (headers: Record<string, string>) => Response | Promise<Response> | "down" | "never";
 let calls: Call[];
 let assign: ReturnType<typeof vi.fn>;
 let reload: ReturnType<typeof vi.fn>;
@@ -64,7 +65,8 @@ beforeEach(() => {
   me = asA;
   logout = () => json(200, { ok: true });
   calls = [];
-  wipeSeedByScan.mockClear();
+  wipeForSignOut.mockReset().mockResolvedValue(undefined);
+  finishSignOutWipe.mockClear();
   forgetHostedKeyring.mockClear();
   clearPGPSession.mockClear();
   clearDraftSnapshot.mockClear();
@@ -109,11 +111,11 @@ async function renderApp() {
   render(<MemoryRouter initialEntries={["/read"]}><App /></MemoryRouter>);
 }
 
-const flag = () => /(?:^|; )kypost_signout=([0-9a-f]+)/.exec(document.cookie)?.[1] ?? "";
+const flag = () => /(?:^|; )kypost_signout=([0-9a-f.]+)/.exec(document.cookie)?.[1] ?? "";
 const signOut = async () => userEvent.click((await screen.findAllByRole("button", { name: "Sign out", hidden: true }, { timeout: 5000 }))[0]);
 const logoutCalls = () => calls.filter((c) => c.url === "/api/auth/logout");
 const nothingSharedWiped = () => {
-  expect(wipeSeedByScan).not.toHaveBeenCalled();
+  expect(wipeForSignOut).not.toHaveBeenCalled();
   expect(forgetHostedKeyring).not.toHaveBeenCalled();
   expect(clearDraftSnapshot).not.toHaveBeenCalled();
 };
@@ -138,8 +140,7 @@ for (const [name, failure] of [["a 503", () => json(503, { error: "unavailable" 
     const retry = logoutCalls()[1];
     expect(retry.headers["X-KyPost-User"]).toBe("user-a"); // still bound until confirmed
     expect(retry.headers["X-KyPost-Session"]).toBe(markA);
-    expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
-    expect(forgetHostedKeyring).toHaveBeenCalled();
+    expect(wipeForSignOut).toHaveBeenCalledTimes(1);
     expect(clearDraftSnapshot).toHaveBeenCalledWith("user-a");
     expect(flag()).toBe("");
   });
@@ -153,7 +154,7 @@ it("is signed out on a 401 that /api/auth/me confirms", async () => {
   await renderApp();
   await signOut();
   expect(await screen.findByText("Sign-in page")).toBeTruthy();
-  expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
+  expect(wipeForSignOut).toHaveBeenCalledTimes(1);
   expect(clearDraftSnapshot).toHaveBeenCalledWith("user-a");
   expect(flag()).toBe("");
 });
@@ -208,13 +209,14 @@ it("keeps B's key and seed when A's tab fails to sign out after B signed in else
 });
 
 it("finishes an unfinished sign-out on reload, for that session only", async () => {
-  document.cookie = `kypost_signout=${markA}; Path=/`;
+  const older = "d".repeat(32); // an earlier session's, listed first
+  document.cookie = `kypost_signout=${older}.${markA}; Path=/`;
   await renderApp();
   expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
   expect(logoutCalls()).toHaveLength(1);
   expect(logoutCalls()[0].headers["X-KyPost-Session"]).toBe(markA);
-  expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
-  expect(flag()).toBe("");
+  expect(wipeForSignOut).toHaveBeenCalledTimes(1);
+  expect(flag()).toBe(older);
 });
 
 it("never signs out a later sign-in, the same person's included: another mark drops the flag", async () => {
@@ -323,7 +325,7 @@ it("closes another open tab of the session being signed out when it is shown", a
     window.dispatchEvent(new Event("focus"));
   });
   expect(screen.getByText("Mailbox open")).toBeTruthy();
-  document.cookie = `kypost_signout=${markA}; Path=/`; // a sign-out of this tab's session, unfinished
+  document.cookie = `kypost_signout=${"b".repeat(32)}.${markA}; Path=/`; // and one of this tab's session, unfinished
   act(() => {
     window.dispatchEvent(new Event("focus"));
   });
@@ -334,4 +336,55 @@ it("closes another open tab of the session being signed out when it is shown", a
   await userEvent.click(screen.getByRole("button", { name: "Try again" }));
   expect(await screen.findByText("Sign-in page")).toBeTruthy();
   expect(logoutCalls()[0].headers["X-KyPost-Session"]).toBe(markA);
+});
+
+it("waits for the wipe before it leaves the page", async () => {
+  let wiped = () => {};
+  wipeForSignOut.mockImplementationOnce(() => new Promise<void>((r) => (wiped = r)));
+  await renderApp();
+  await signOut();
+  expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  await waitFor(() => expect(wipeForSignOut).toHaveBeenCalledTimes(1));
+  await new Promise((r) => setTimeout(r, 50));
+  expect(assign).not.toHaveBeenCalled();
+  wiped();
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/login?signedOut=1"));
+});
+
+it("finishes an earlier sign-out's wipe on a signed-out load, and never on a signed-in one", async () => {
+  await renderApp();
+  expect(await screen.findByText("Mailbox open", {}, { timeout: 5000 })).toBeTruthy();
+  expect(finishSignOutWipe).not.toHaveBeenCalled();
+  cleanup();
+  vi.resetModules();
+  me = { authenticated: false };
+  await renderApp();
+  expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
+  expect(finishSignOutWipe).toHaveBeenCalledTimes(1);
+});
+
+// A late answer about one session drops that session's mark only: another
+// tab's unfinished sign-out of the session now held still finishes on reload.
+it("keeps another session's unfinished sign-out when a held answer comes back refused", async () => {
+  const markB = asB.sessionMark;
+  let answer = (_: Response) => {};
+  logout = () => new Promise<Response>((r) => (answer = r));
+  await renderApp();
+  await signOut();
+  await waitFor(() => expect(logoutCalls()).toHaveLength(1));
+  // Meanwhile another tab signs in as B and starts signing B out, unfinished.
+  me = asB;
+  document.cookie = `kypost_signout=${markA}.${markB}; Path=/`;
+  answer(json(409, { error: "another account", sessionChanged: true }));
+  expect(await screen.findByText("Not signed out.")).toBeTruthy();
+  expect(flag()).toBe(markB);
+
+  cleanup();
+  vi.resetModules();
+  logout = () => json(200, { ok: true });
+  await renderApp();
+  expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
+  expect(screen.queryByText("Mailbox open")).toBeNull();
+  expect(logoutCalls()[1].headers["X-KyPost-Session"]).toBe(markB);
+  expect(flag()).toBe("");
 });

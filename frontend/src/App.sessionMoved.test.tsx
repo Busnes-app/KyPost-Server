@@ -19,8 +19,8 @@ vi.mock("./lib/pgpSession", () => ({
 }));
 
 // Two of the places that read /api/auth/me again while the app is open.
-const { wipeSeedByScan } = vi.hoisted(() => ({ wipeSeedByScan: vi.fn(async () => {}) }));
-vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeSeedByScan }));
+const { wipeForSignOut } = vi.hoisted(() => ({ wipeForSignOut: vi.fn(async () => {}) }));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeForSignOut }));
 
 vi.mock("./pages/EncryptionSetupPage", () => ({
   EncryptionSetupPage: ({ onRefresh }: { onRefresh: () => Promise<void> }) => <button type="button" onClick={() => void onRefresh()}>Finish setup</button>,
@@ -45,7 +45,7 @@ beforeEach(() => {
   vi.resetModules(); // the client's binding is module state; each test starts a fresh tab
   me = asA;
   calls = [];
-  wipeSeedByScan.mockClear();
+  wipeForSignOut.mockClear();
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     calls.push({ url, method: init?.method ?? "GET", headers: (init?.headers ?? {}) as Record<string, string>, body: String(init?.body ?? "") });
     if (url === "/api/auth/me") return json(200, me);
@@ -116,7 +116,7 @@ it("does not sign out the account another tab signed in, and keeps its sign-in s
   expect((await screen.findAllByText(new RegExp(`${moved.source}|^Not signed out\\.$`))).length).toBeGreaterThan(0);
   const logout = calls.filter((c) => c.url === "/api/auth/logout");
   expect(logout.every((c) => c.headers["X-KyPost-User"] === "user-a")).toBe(true);
-  expect(wipeSeedByScan).not.toHaveBeenCalled();
+  expect(wipeForSignOut).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
 });
 
