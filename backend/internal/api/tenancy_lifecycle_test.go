@@ -82,11 +82,11 @@ func orgCases() []orgCase {
 				t.Fatal(err)
 			}
 		}, false, tenancy.ReceiveTemporary, false},
-		{"last good poll 14 minutes ago", aged(14 * time.Minute), true, tenancy.ReceiveAccept, false},
-		{"last good poll 16 minutes ago (stale)", aged(16 * time.Minute), false, tenancy.ReceiveAccept, true},
+		{"last good poll 23 hours ago", aged(23 * time.Hour), true, tenancy.ReceiveAccept, false},
+		{"last good poll 25 hours ago (stale)", aged(25 * time.Hour), false, tenancy.ReceiveAccept, true},
 		{"stale and suspended", func(t *testing.T, db *sql.DB) {
 			setOrg(t, db, orgA, "suspended", true, `{}`)
-			agePoll(t, db, orgA, time.Hour)
+			agePoll(t, db, orgA, 25*time.Hour)
 		}, false, tenancy.ReceiveTemporary, false},
 		// Kept credentials work again with nothing re-issued.
 		{"active again", state("active", true), true, tenancy.ReceiveAccept, false},
@@ -310,7 +310,7 @@ func TestScheduledSendWaitsOutStaleOrg(t *testing.T) {
 						t.Fatal(err)
 					}
 				case tc.outbox && d <= tc.outage-20*time.Minute:
-					polled("active", at.Add(d)) // fresh on the sweep's clock, stale on the outbox's
+					polled("active", at.Add(d-tenancy.StaleAfter+time.Minute)) // fresh on the sweep's clock, stale on the outbox's
 				}
 				srv.sweepScheduledSends(ctx, clockAt(at.Add(d)))
 				row := scheduledRow(t, srv, id)
@@ -387,7 +387,7 @@ func TestOrgStatusAtSignIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	setOrg(t, db, orgA, "active", true, `{}`)
-	agePoll(t, db, orgA, time.Hour)
+	agePoll(t, db, orgA, 25*time.Hour)
 	if rec := signInRecorder(t, srv, idp, claims); rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
 		t.Errorf("revoked link under a stale cache: status %d, want 403", rec.Code)
 	}
@@ -422,7 +422,7 @@ func TestOrgStatusAtSignIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	setOrg(t, ddb, orgA, "active", true, `{}`)
-	agePoll(t, ddb, orgA, time.Hour)
+	agePoll(t, ddb, orgA, 25*time.Hour)
 	didp.SetClaims(deviceClaims(map[string]any{"jti": "jti-status-deactivated", "org_id": orgA}))
 	rec := httptest.NewRecorder()
 	dsrv.handleNativeSignOn(rec, signOnRequest(didp.IDToken()))
@@ -856,8 +856,8 @@ func TestStaffKeepTheConsoleWithThePollerFailing(t *testing.T) {
 	if err := fx.srv.pollOrgs(context.Background(), time.Now()); err == nil {
 		t.Fatal("failing poll succeeded")
 	}
-	agePoll(t, fx.srv.tenancy, orgA, time.Hour)
-	agePoll(t, fx.srv.tenancy, orgB, time.Hour)
+	agePoll(t, fx.srv.tenancy, orgA, 25*time.Hour)
+	agePoll(t, fx.srv.tenancy, orgB, 25*time.Hour)
 	if orgRow(t, fx.srv.tenancy, staffOrg).Known {
 		t.Fatal("staff org is cached")
 	}

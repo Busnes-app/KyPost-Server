@@ -2139,7 +2139,7 @@ func TestNativeSetupTokenKeptThroughStaleOrg(t *testing.T) {
 			t.Fatalf("%s: setup session dropped: ok=%v err=%v", what, ok, err)
 		}
 	}
-	agePoll(t, db, orgA, time.Hour)
+	agePoll(t, db, orgA, 25*time.Hour)
 	binding(http.StatusServiceUnavailable, "stale org cache")
 	setOrg(t, db, orgA, "active", true, `{}`)
 	binding(http.StatusOK, "fresh again")
@@ -2151,7 +2151,7 @@ func TestNativeSetupTokenKeptThroughStaleOrg(t *testing.T) {
 	if _, err := srv.users.Deactivate(alice.ID); err != nil {
 		t.Fatal(err)
 	}
-	agePoll(t, db, orgA, time.Hour)
+	agePoll(t, db, orgA, 25*time.Hour)
 	if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", ex.SetupToken, nil); r.Code != http.StatusUnauthorized {
 		t.Fatalf("deactivated under a stale cache: binding = %d %s, want 401", r.Code, r.Body)
 	}
