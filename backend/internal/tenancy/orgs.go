@@ -120,9 +120,9 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 		memberRevision   int64
 		externalRevision int64
 	)
-	err := db.QueryRowContext(ctx, `SELECT status, revision, enabled, quotas_json, polled_at, home_region,
-	 member_send_revision, member_send_per_hour, member_recipients_per_day,
- external_send_revision, external_send, external_send_since, external_send_per_hour, external_recipients_per_day FROM orgs WHERE id = ?`, org).
+	err := db.QueryRowContext(ctx, `SELECT o.status, o.revision, o.enabled, o.quotas_json, `+PolledAtSQL("")+`, o.home_region,
+	 o.member_send_revision, o.member_send_per_hour, o.member_recipients_per_day,
+ o.external_send_revision, o.external_send, o.external_send_since, o.external_send_per_hour, o.external_recipients_per_day FROM orgs AS o WHERE o.id = ?`, org).
 		Scan(&o.Status, &o.Revision, &enabled, &quotas, &polled, &o.HomeRegion, &memberRevision, &o.MemberSendPerHour, &o.MemberRecipientsPerDay, &externalRevision, &o.External.State, &o.External.Since, &o.External.PerHour, &o.External.RecipientsPerDay)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Org{}, nil
@@ -268,17 +268,42 @@ func Foreign(ctx context.Context, db *sql.DB, org string) (bool, error) {
 	return id != "", err
 }
 
-// MarkPolled stamps every cached org with a good poll's time: KyIdentity answered for
-// all of them, changed or not.
-// ponytail: one UPDATE over every row each minute; a separate poll-stamp row is the
-// upgrade if the org count makes this slow.
+// legacyStampEvery is how often MarkPolled still stamps every row's own polled_at, for
+// a replica that reads only the row (a rolling deploy, or a step back one release).
+// Well under StaleAfter, so such a replica never sees a cached org go stale.
+// ponytail: drop the row stamp (and this) one release after the watermark ships.
+const legacyStampEvery = 5 * time.Minute
+
+// MarkPolled records a good poll's time: KyIdentity answered for every cached org,
+// changed or not. One watermark row (org_poll) carries it for all of them, read with
+// each row's own stamp (PolledAtSQL), so a poll writes one row instead of every org.
+// The watermark only moves forward, as each row's stamp did.
 func MarkPolled(ctx context.Context, db *sql.DB, now time.Time) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO org_poll(id, polled_at) VALUES(1, ?1)
+ON CONFLICT(id) DO UPDATE SET polled_at = CASE WHEN org_poll.polled_at < excluded.polled_at THEN excluded.polled_at ELSE org_poll.polled_at END`, now.Unix()); err != nil {
+		return err
+	}
 	// A completed snapshot needs no replay for old rows the feed did not list.
-	_, err := db.ExecContext(ctx, `UPDATE orgs SET polled_at = CASE WHEN polled_at < ?1 THEN ?1 ELSE polled_at END,
+	if _, err := tx.ExecContext(ctx, `UPDATE orgs SET polled_at = CASE WHEN polled_at < ?2 THEN ?1 ELSE polled_at END,
 	 member_send_revision = CASE WHEN member_send_revision = -1 THEN -2 ELSE member_send_revision END,
  external_send_revision = CASE WHEN external_send_revision = -1 THEN -2 ELSE external_send_revision END
-	 WHERE polled_at < ?1 OR member_send_revision = -1 OR external_send_revision = -1`, now.Unix())
-	return err
+	 WHERE polled_at < ?2 OR member_send_revision = -1 OR external_send_revision = -1`, now.Unix(), now.Add(-legacyStampEvery).Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PolledAtSQL is an org's poll stamp in a query over orgs AS o in schema prefix ("" or
+// "schema."): the later of its row's own stamp (set when the row is written) and the
+// last complete poll's watermark. Without a watermark row it is the row's stamp.
+func PolledAtSQL(prefix string) string {
+	w := `(SELECT w.polled_at FROM ` + prefix + `org_poll AS w WHERE w.id = 1)`
+	return `CASE WHEN o.polled_at < ` + w + ` THEN ` + w + ` ELSE o.polled_at END`
 }
 
 // OrgUsers lists the accounts bound to org in user_orgs.

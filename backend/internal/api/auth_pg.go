@@ -278,7 +278,7 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 		var b2 pgx.Batch
 		b2.Queue(
 			`SELECT a.id, a.username, a.issuer, a.subject, a.record, `+
-				`o.status, o.enabled, o.polled_at `+
+				`o.status, o.enabled, `+tenancy.PolledAtSQL(tenQ+".")+` `+
 				`FROM `+volQ+`.accounts a `+
 				`LEFT JOIN `+tenQ+`.orgs o ON o.id = (convert_from(a.record, 'UTF8')::jsonb->>'orgId') `+
 				`WHERE a.id = $1`,
