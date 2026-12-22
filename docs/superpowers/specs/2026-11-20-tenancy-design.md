@@ -1771,6 +1771,11 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     short, so no row is stamped fresh while its change is unread
     (`TestOrgPollerReadsPastThePageBound`). A failed poll stamps nothing. `polled_at` therefore means
     "the last good poll", which is what the stale bound reads.
+    *Changed (2026-12-22):* a good poll writes one row, the watermark `org_poll(id = 1, polled_at)`,
+    instead of every org's. An org's stamp is the later of its row's own and the watermark
+    (`PolledAtSQL`, used by `LookupOrg` and both batched session checks). For one release each row
+    is still stamped every 5 minutes, for a replica that reads only the row. A poll that cannot
+    apply one org leaves the watermark alone (`TestOrgPollerStampsNothingWhenAnOrgCannotBeApplied`).
   - `LookupOrg` (`:81`) reads a row; a missing row is not known.
 - **What "served" means** (`Org.Served`, `:54`): known, `active`, `enabled` for KyPost, and a
   last good poll no more than 15 minutes old (`StaleAfter`, `:19`; a stamp in the future is
@@ -2038,7 +2043,8 @@ tests build the multi paths as PRs 2 to 5 do (`makeMultiTenant`, now through the
     (`backup/native.go:74`). A multi install is held on restore by its ledger, as before.
   - **The restore fence.** `runRestore` calls `tenancy.FenceRestored` (`app/backup.go:214`) on
     the staged SQLite file, before any PostgreSQL import:
-    - it empties the `orgs` cache, so no org is served until a poll after the restore;
+    - it empties the `orgs` cache and the poll watermark, so no org is served until a poll after
+      the restore, however young the backup is;
     - it deletes the finished purge rows, so every deleted org is purged again once KyIdentity
       lists it;
     - live purges keep their snapshot and resume.
