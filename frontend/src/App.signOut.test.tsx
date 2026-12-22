@@ -14,9 +14,14 @@ const { wipeForSignOut, finishSignOutWipe, forgetHostedKeyring, clearPGPSession,
   finishSignOutWipe: vi.fn(async () => {}),
   forgetHostedKeyring: vi.fn(async () => {}),
   clearPGPSession: vi.fn(),
-  clearDraftSnapshot: vi.fn(),
+  clearDraftSnapshot: vi.fn((_userId: string) => {}),
 }));
-vi.mock("./app/draftAutosave", async (original) => ({ ...(await original<object>()), clearDraftSnapshot }));
+// Watched, and still clearing: closing compose stores the text, so the order counts.
+vi.mock("./app/draftAutosave", async (original) => {
+  const real = await original<typeof import("./app/draftAutosave")>();
+  clearDraftSnapshot.mockImplementation(real.clearDraftSnapshot);
+  return { ...real, clearDraftSnapshot };
+});
 // The real compose hook, kept where a test can fill in a draft.
 vi.mock("./hooks/useCompose", async (original) => {
   const real = await original<typeof import("./hooks/useCompose")>();
