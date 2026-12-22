@@ -1,5 +1,7 @@
 import { AuthContext, type AuthState } from "../auth";
-import { isSessionChanged, postJSON } from "../api/client";
+import { useState } from "react";
+import { requestSignOut } from "../app/signOut";
+import { SignOutPending } from "../components/SignOutPending";
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
 import { forgetHostedKeyring, wipeSeedByScan } from "../lib/hostedKeyring";
@@ -13,13 +15,17 @@ import { MailExport } from "../settings/sections/MailExport";
  * scheduled for deletion): the server answers only the export routes, so nothing else is shown.
  */
 export function ExportOnlyPage({ auth }: { auth: AuthState }) {
+  const [notYet, setNotYet] = useState(false);
+  // Signed out only once the server confirms it (app/signOut.ts).
   async function signOut() {
-    try {
-      await postJSON<{ ok: boolean }>("/api/auth/logout", {});
-    } catch (e) {
-      // Refused: another tab signed this browser in as someone else. Their
-      // session, key and sign-in seed stay; SessionMovedNotice offers Reload.
-      if (isSessionChanged(e)) return;
+    const result = await requestSignOut(auth.sessionMark ?? "");
+    // Refused: another tab signed this browser in as someone else, or again.
+    // Their session, key and sign-in seed stay; SessionMovedNotice offers Reload.
+    if (result === "refused") return;
+    // Not confirmed: the session may be live, so nothing shared is wiped.
+    if (result === "notYet") {
+      setNotYet(true);
+      return;
     }
     // The hosted key, any held sign-in seed and the autosaved draft go with the
     // session, as on the main sign-out.
@@ -27,6 +33,7 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
     await Promise.all([forgetHostedKeyring(), wipeSeedByScan()]).catch(() => {});
     window.location.assign("/login");
   }
+  if (notYet) return <SignOutPending onRetry={signOut} />;
   return (
     <main className="ky-auth">
       <div className="ky-auth-theme" />

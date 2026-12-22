@@ -5,16 +5,20 @@ import { MemoryRouter } from "react-router";
 // Hosted mode, while the account's organisation is scheduled for deletion: an export-only
 // session sees only the export page, and the app asks the server for nothing but the export.
 
-const { getJSON, postJSON, bound } = vi.hoisted(() => ({ getJSON: vi.fn(), postJSON: vi.fn(async () => ({})), bound: [] as string[] }));
-vi.mock("./api/client", () => ({
-  getJSON: (url: string) => getJSON(url),
-  postJSON: () => postJSON(),
-  putJSON: async () => ({}),
-  deleteJSON: async () => ({}),
+const { getJSON, postJSON, bound, HttpError } = vi.hoisted(() => ({
+  getJSON: vi.fn(), postJSON: vi.fn(async (..._args: unknown[]) => ({})), bound: [] as string[],
   HttpError: class HttpError extends Error {
     status = 0;
     body: unknown = null;
   },
+}));
+vi.mock("./api/client", () => ({
+  getJSON: (url: string) => getJSON(url),
+  postJSON: () => postJSON(),
+  postSignOut: (mark: string) => postJSON(mark),
+  putJSON: async () => ({}),
+  deleteJSON: async () => ({}),
+  HttpError,
   isSessionChanged: (e: unknown) => (e as { sessionChanged?: boolean }).sessionChanged === true,
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),
   selectMailbox: () => {},
@@ -41,12 +45,13 @@ afterEach(() => {
   wipeSeedByScan.mockClear();
   forgetHostedKeyring.mockClear();
   clearDraftSnapshot.mockClear();
+  document.cookie = "kypost_signout=; Path=/; Max-Age=0";
 });
 
 describe("App for an export-only session", () => {
   it("shows only the export, and requests only what the server admits", async () => {
     getJSON.mockImplementation(async (url: string) => {
-      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true };
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
       if (url === "/api/mailboxes") return { mailboxes: [{ id: "u1", addresses: [{ address: "alice@example.test" }] }] };
       if (url === "/api/export/folders") return { folders: ["INBOX"] };
       throw new Error("unexpected request " + url);
@@ -72,7 +77,7 @@ describe("App for an export-only session", () => {
     const assign = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign });
     getJSON.mockImplementation(async (url: string) => {
-      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true };
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
       if (url === "/api/mailboxes") return { mailboxes: [] };
       return { folders: [] };
     });
@@ -93,7 +98,7 @@ describe("App for an export-only session", () => {
     const assign = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign });
     getJSON.mockImplementation(async (url: string) => {
-      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true };
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
       if (url === "/api/mailboxes") return { mailboxes: [] };
       return { folders: [] };
     });
@@ -110,6 +115,63 @@ describe("App for an export-only session", () => {
     expect(wipeSeedByScan).not.toHaveBeenCalled();
     expect(forgetHostedKeyring).not.toHaveBeenCalled();
     expect(clearDraftSnapshot).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it("is signed out only when the server confirms: a 503 or no answer says Not signed out yet and wipes nothing", async () => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign });
+    getJSON.mockImplementation(async (url: string) => {
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
+      if (url === "/api/mailboxes") return { mailboxes: [] };
+      return { folders: [] };
+    });
+    for (const failure of [() => Object.assign(new HttpError("unavailable"), { status: 503 }), () => new TypeError("Failed to fetch")]) {
+      postJSON.mockImplementation(async () => { throw failure(); });
+      render(
+        <MemoryRouter initialEntries={["/settings/account?tab=export"]}>
+          <App />
+        </MemoryRouter>
+      );
+      fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+      expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+      expect(postJSON).toHaveBeenLastCalledWith("0f".repeat(16)); // names the session it ends
+      expect(assign).not.toHaveBeenCalled();
+      expect(wipeSeedByScan).not.toHaveBeenCalled();
+      expect(forgetHostedKeyring).not.toHaveBeenCalled();
+      expect(clearDraftSnapshot).not.toHaveBeenCalled();
+      // Try again, now confirmed, finishes it.
+      postJSON.mockImplementation(async () => ({}));
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
+      expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
+      expect(clearDraftSnapshot).toHaveBeenCalledWith("u1");
+      cleanup();
+      assign.mockClear();
+      wipeSeedByScan.mockClear();
+      forgetHostedKeyring.mockClear();
+      clearDraftSnapshot.mockClear();
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("is signed out on a 401: the session is already gone", async () => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign });
+    getJSON.mockImplementation(async (url: string) => {
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
+      if (url === "/api/mailboxes") return { mailboxes: [] };
+      return { folders: [] };
+    });
+    postJSON.mockImplementation(async () => { throw Object.assign(new HttpError("unauthorized"), { status: 401 }); });
+    render(
+      <MemoryRouter initialEntries={["/settings/account?tab=export"]}>
+        <App />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
+    expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
     vi.unstubAllGlobals();
   });
 });

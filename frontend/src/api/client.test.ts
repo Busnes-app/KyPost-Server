@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HttpError, SessionExpiredError, bindSessionUser, deleteJSON, getJSON, mailboxHeaders, onMailboxGone, postFormData, postJSON, putJSON, selectMailbox, uploadWithProgress } from "./client";
+import { HttpError, SessionExpiredError, bindSessionUser, deleteJSON, getJSON, mailboxHeaders, onMailboxGone, postFormData, postJSON, postSignOut, putJSON, selectMailbox, uploadWithProgress } from "./client";
 
 function fakeJSONResponse(status: number, body: unknown) {
   return {
@@ -307,5 +307,28 @@ describe("a tab whose sign-in another account took", () => {
     expect(tab.sessionMovedNow()).toBe(false);
     expect(tab.bindSessionUser("c")).toBe(false);
     expect(tab.sessionMovedNow()).toBe(true);
+  });
+});
+
+describe("postSignOut", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.cookie = "csrf_token=; expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  });
+
+  it("names the session it ends, and survives a lost CSRF cookie by asking the session for its token", async () => {
+    const fetchMock = vi.fn(async (url: string) => fakeJSONResponse(200, url === "/api/auth/csrf" ? { csrfToken: "from-session" } : { ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    await postSignOut("ab12");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/auth/csrf", "/api/auth/logout"]);
+    const headers = (fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(headers["X-CSRF-Token"]).toBe("from-session");
+    expect(headers["X-KyPost-Session"]).toBe("ab12");
+
+    document.cookie = "csrf_token=tok-123";
+    fetchMock.mockClear();
+    await postSignOut("ab12");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/auth/logout"]);
+    expect(((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>)["X-CSRF-Token"]).toBe("tok-123");
   });
 });

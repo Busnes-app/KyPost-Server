@@ -50,6 +50,20 @@ function readCsrfToken(): string {
 
 export class BrowserSessionChanged extends Error {}
 
+// postSignOut ends this tab's session, naming it by mark (from /api/auth/me) so
+// it ends nothing else: a different session answers 409 sessionChanged. A
+// lost csrf_token cookie would refuse every retry with 403 while the session
+// lives, so without one the token comes from /api/auth/csrf (which reads the
+// session; a session already gone answers 401 there, as sign-out would).
+export async function postSignOut(mark: string): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (mark) headers["X-KyPost-Session"] = mark;
+  if (!readCsrfToken()) {
+    headers["X-CSRF-Token"] = (await getJSON<{ csrfToken: string }>("/api/auth/csrf")).csrfToken;
+  }
+  await postJSON<{ ok: boolean }>("/api/auth/logout", {}, headers);
+}
+
 // A different tab can sign in as the same user with a new cookie. Use the
 // captured CSRF token so the server refuses a write even if the cookie changes
 // after the last browser-side check but before the request arrives.

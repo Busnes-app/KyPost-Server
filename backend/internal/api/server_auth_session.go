@@ -8,7 +8,9 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -891,8 +893,30 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": u.MustChangePassword})
 }
 
+// sessionMarkHeader carries, on sign-out, the session mark the web client got
+// from /api/auth/me for the session it means to end.
+const sessionMarkHeader = "X-KyPost-Session"
+
+// sessionMark names one sign-in without being a credential: a hash of the
+// session's stored identifier (sessionHash) under a fixed prefix, the same for
+// the session's whole life and different for every sign-in, the same
+// person's included. It cannot be turned back into the token, and it uses no
+// secret that could change under it.
+func sessionMark(token string) string {
+	sum := sha256.Sum256([]byte("kypost session mark\x00" + sessionHash(token)))
+	return hex.EncodeToString(sum[:16])
+}
+
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	c, err := r.Cookie("kypost_session")
+	// A sign-out naming a session (its mark) ends only that one: a page that
+	// began signing out an earlier session, retried after this browser signed
+	// in again, the same person included, ends nothing. Without the header
+	// (devices, older pages) it works as before.
+	if want := r.Header.Get(sessionMarkHeader); want != "" && (err != nil || subtle.ConstantTimeCompare([]byte(sessionMark(c.Value)), []byte(want)) != 1) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "this tab's sign-in has ended or changed; nothing was signed out", "sessionChanged": true})
+		return
+	}
 	if err == nil {
 		if err := s.dropSession(r.Context(), c.Value); err != nil {
 			writeUnavailable(w)
@@ -1004,6 +1028,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	if ac.ExportOnly {
 		me["exportOnly"] = true
+	}
+	if token := currentSessionToken(r); token != "" {
+		me["sessionMark"] = sessionMark(token)
 	}
 	// A hosted member's mail key is held by the browser from the suite keyring (keyring_sso.go);
 	// the scope names the cached key it may use. Admin, staff and export-only sessions have none.

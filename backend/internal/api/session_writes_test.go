@@ -2,11 +2,13 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A web tab names the account it is signed in as on every request. After another
@@ -76,5 +78,79 @@ func TestRequestsFromAnotherAccountsTabAreRefused(t *testing.T) {
 	}
 	if n := len(f.fake.savedDrafts); n != 2 {
 		t.Fatalf("%d own drafts saved, want 2", n)
+	}
+}
+
+// /api/auth/me names the session (sessionMark): the same for its whole life,
+// different for every sign-in, the same person's included. A sign-out naming
+// one ends only that one: a page retrying the sign-out of an earlier session
+// after this browser signed in again ends nothing (409), and without the mark
+// (devices, older pages) a sign-out works as before.
+func TestSignOutEndsOnlyTheMarkedSession(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	signIn := func(token string) {
+		sess := Session{UserID: f.userID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "csrf-" + token}
+		if f.srv.shared != nil {
+			if err := f.srv.putSharedSession(context.Background(), token, sess); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		f.srv.sessMu.Lock()
+		f.srv.sessions[token] = sess
+		f.srv.sessMu.Unlock()
+	}
+	send := func(method, path, token, mark string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader("{}"))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
+		req.Header.Set("X-CSRF-Token", "csrf-"+token)
+		if mark != "" {
+			req.Header.Set("X-KyPost-Session", mark)
+		}
+		rec := httptest.NewRecorder()
+		f.srv.routes().ServeHTTP(rec, req)
+		return rec
+	}
+	markOf := func(token string) string {
+		t.Helper()
+		var me struct {
+			Authenticated bool   `json:"authenticated"`
+			Mark          string `json:"sessionMark"`
+		}
+		rec := send(http.MethodGet, "/api/auth/me", token, "")
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &me) != nil || !me.Authenticated || len(me.Mark) != 32 {
+			t.Fatalf("/api/auth/me: %d %s", rec.Code, rec.Body.String())
+		}
+		return me.Mark
+	}
+	authRequestAs(f.srv, httptest.NewRequest(http.MethodGet, "/", nil), f.userID) // onboarded account
+	signIn("first-sign-in")
+	first := markOf("first-sign-in")
+	if again := markOf("first-sign-in"); again != first {
+		t.Fatal("the mark changed within one session")
+	}
+	if strings.Contains(first, "first-sign-in") || first == sessionHash("first-sign-in")[:32] {
+		t.Fatal("the mark is the token or its stored identifier")
+	}
+	signIn("second-sign-in") // the same person, signed in again
+	second := markOf("second-sign-in")
+	if second == first {
+		t.Fatal("two sign-ins share a mark")
+	}
+	if rec := send(http.MethodPost, "/api/auth/logout", "second-sign-in", first); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"sessionChanged":true`) {
+		t.Fatalf("a sign-out naming the earlier session: %d %s", rec.Code, rec.Body.String())
+	}
+	if markOf("second-sign-in") != second {
+		t.Fatal("the later session did not survive a sign-out meant for the earlier one")
+	}
+	if rec := send(http.MethodPost, "/api/auth/logout", "second-sign-in", second); rec.Code != http.StatusOK {
+		t.Fatalf("a sign-out naming its own session: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := send(http.MethodGet, "/api/auth/me", "second-sign-in", ""); !strings.Contains(rec.Body.String(), `"authenticated":false`) {
+		t.Fatalf("still signed in after its sign-out: %s", rec.Body.String())
+	}
+	if rec := send(http.MethodPost, "/api/auth/logout", "first-sign-in", ""); rec.Code != http.StatusOK {
+		t.Fatalf("a sign-out without a mark: %d %s", rec.Code, rec.Body.String())
 	}
 }

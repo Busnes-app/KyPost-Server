@@ -9,6 +9,8 @@ import { calendarOrigin } from "./lib/meetingLink";
 import { chatOrigin } from "./api/kymessage";
 import { ComposeWindow } from "./components/ComposeWindow";
 import { SessionMovedNotice } from "./components/SessionMovedNotice";
+import { SignOutPending } from "./components/SignOutPending";
+import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlag } from "./app/signOut";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
@@ -96,6 +98,8 @@ export function App() {
   const [auth, setAuth] = useState<(AuthState & { locallySignedOut?: boolean }) | null>(null);
   // The session lookup got no answer, a 5xx or a 429: not signed out, unavailable.
   const [unavailable, setUnavailable] = useState(false);
+  // A sign-out the server has not confirmed (app/signOut.ts): "Not signed out yet".
+  const [signOutPending, setSignOutPending] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [stillUnavailable, setStillUnavailable] = useState(false);
   // The caller's mailboxes and the selected one ("" is the primary); see app/mailboxes.ts.
@@ -199,7 +203,24 @@ export function App() {
       // A signed-in answer must name its account: without one, this tab's
       // requests would name none and nothing could refuse them.
       if (next.authenticated && !next.userId) throw new Error("the sign-in answer names no account");
+      // An unfinished sign-out (signOutFlag) is finished for the session it
+      // names, and only that one: another session, or none, drops the flag.
+      // A signed-in answer without a mark cannot tell, so it stays unfinished.
+      const pending = signOutFlag();
+      if (pending && next.authenticated && !next.sessionMark) throw new Error("the sign-in answer names no session");
       setUnavailable(false);
+      if (pending && next.authenticated && next.sessionMark === pending) {
+        if (!bindSessionUser(next.userId ?? "")) return false;
+        setSignOutPending(true);
+        setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
+        await signOutNow(next.userId ?? "", pending);
+        return false;
+      }
+      if (pending) {
+        clearSignOutFlag();
+        if (!next.authenticated) void forgetKeyring(); // signed out meanwhile: its key goes too
+      }
+      setSignOutPending(false);
       // Another account in this tab's cookie leaves the tab as it is, refused
       // and showing SessionMovedNotice, until it is reloaded.
       if (!bindSessionUser(next.authenticated ? (next.userId ?? "") : "")) {
@@ -220,12 +241,18 @@ export function App() {
       if (sessionMovedNow()) return false;
       // No answer, a 5xx or a 429 says nothing about the session: the server (or its
       // database) is down, and showing the sign-in form would read as "signed out".
-      // Only a real refusal is signed out.
+      // Only a real refusal is signed out. With a sign-out unfinished, it stays so.
       if (!(e instanceof HttpError) || e.status >= 500 || e.status === 429) {
+        if (signOutFlag()) {
+          setSignOutPending(true);
+          return false;
+        }
         setUnavailable(true);
         return true;
       }
       setUnavailable(false);
+      clearSignOutFlag();
+      setSignOutPending(false);
       void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
       bindSessionUser("");
       setAuth({ authenticated: false });
@@ -423,53 +450,88 @@ export function App() {
       window.location.reload();
       return;
     }
-    let refused = false;
-    try {
-      // Drop this browser's push subscription BEFORE the session goes away.
-      // The DELETE route requires a live session, so doing it afterwards would
-      // 401 and leave the row in place — and a web-push subscription is not
-      // tied to the session, so the previous user's mail notifications would
-      // keep arriving on a shared browser indefinitely.
-      await unsubscribeThisDevice();
-      await postJSON<{ ok: boolean }>("/api/auth/logout", {});
-    } catch (e) {
-      // Refused (409): another tab has signed this browser in as someone else
-      // since this tab checked. Nothing is signed out or wiped, since that
-      // session and any sign-in seed it holds are the other account's; the
-      // tab is marked moved and shows SessionMovedNotice with Reload.
-      refused = isSessionChanged(e);
-      if (!refused) throw e;
-    } finally {
-      if (!refused) {
-        authCall.current++; // a /me answer still on its way is about the account signed out
-        chooseMailbox("");
-        setMailboxNotice("");
-        // Drop the unwrapped private key with the session. Leaving it in memory
-        // after logout would let the next person at this browser read mail.
-        clearPGPSession();
-        void forgetKeyring();
-        // A sign-in seed still held here (an abandoned or unfinished hosted
-        // sign-in) goes with the session too. Only on this explicit sign-out: a
-        // refused session can also be another tab mid sign-in, whose seed must last.
-        void wipeSeedByScan();
-        // Same reasoning for the security page's re-auth: it is keyed to the
-        // username, so a second sign-in as someone else could not inherit it, but
-        // signing back in as the SAME user within the window would have walked
-        // straight past a gate whose whole subject is who is sitting here.
-        clearReauth();
-        // Drop the autosaved compose buffer with the session, for the same
-        // reason: the next person at this browser must not read it.
-        if (auth?.userId) {
-          clearDraftSnapshot(auth.userId);
-        }
-        // A held send's copy for reopening is the same kind of buffer. The
-        // server still holds and sends it.
-        compose.resetHeldSends();
-        bindSessionUser("");
-        setAuth({ authenticated: false, locallySignedOut: true });
-      }
-    }
+    await signOutNow(auth?.userId ?? "", auth?.sessionMark ?? "");
   }
+
+  // signOutNow ends the session named by mark and wipes this browser's copy of
+  // the account only once the server confirms it (app/signOut.ts).
+  async function signOutNow(userId: string, mark: string) {
+    setSignOutFlag(mark); // first: a reload from here on finishes this sign-out
+    // Drop this browser's push subscription BEFORE the session goes away.
+    // The DELETE route requires a live session, so doing it afterwards would
+    // 401 and leave the row in place — and a web-push subscription is not
+    // tied to the session, so the previous user's mail notifications would
+    // keep arriving on a shared browser indefinitely. Bounded: in an outage
+    // it must not hold back the sign-out itself.
+    await Promise.race([unsubscribeThisDevice(), new Promise((resolve) => setTimeout(resolve, 3000))]);
+    const result = await requestSignOut(mark);
+    if (result === "refused") {
+      // Refused (409): this browser is signed in as someone else, or signed in
+      // again, since. Nothing is signed out or wiped, since that session and
+      // any sign-in seed it holds are not this tab's; the tab is marked moved
+      // and shows SessionMovedNotice with Reload.
+      setSignOutPending(false);
+      return;
+    }
+    if (result === "notYet") {
+      // Not confirmed: the session may be live. This tab's mail and decrypted
+      // key close; what other tabs share (the cached hosted key, sign-in seeds,
+      // the draft snapshot) and the tab's binding stay until it is confirmed.
+      clearPGPSession();
+      chooseMailbox("");
+      setSignOutPending(true);
+      return;
+    }
+    setSignOutPending(false);
+    authCall.current++; // a /me answer still on its way is about the account signed out
+    chooseMailbox("");
+    setMailboxNotice("");
+    // Drop the unwrapped private key with the session. Leaving it in memory
+    // after logout would let the next person at this browser read mail.
+    clearPGPSession();
+    void forgetKeyring();
+    // A sign-in seed still held here (an abandoned or unfinished hosted
+    // sign-in) goes with the session too. Only on this explicit sign-out: a
+    // refused session can also be another tab mid sign-in, whose seed must last.
+    void wipeSeedByScan();
+    // Same reasoning for the security page's re-auth: it is keyed to the
+    // username, so a second sign-in as someone else could not inherit it, but
+    // signing back in as the SAME user within the window would have walked
+    // straight past a gate whose whole subject is who is sitting here.
+    clearReauth();
+    // Drop the autosaved compose buffer with the session, for the same
+    // reason: the next person at this browser must not read it.
+    if (userId) {
+      clearDraftSnapshot(userId);
+    }
+    // A held send's copy for reopening is the same kind of buffer. The
+    // server still holds and sends it.
+    compose.resetHeldSends();
+    bindSessionUser("");
+    setAuth({ authenticated: false, locallySignedOut: true });
+  }
+
+  // A signed-out page must not stay up over a live session: when the tab is
+  // shown or focused again (another tab may have signed in meanwhile), it asks
+  // once more and opens the app if the browser is signed in.
+  const recheckSignedOut = useEffectEvent(() => {
+    getJSON<AuthState>("/api/auth/me").then((next) => {
+      if (next.authenticated) void loadAuth();
+    }, () => {});
+  });
+  const signedOutPage = auth !== null && !auth.authenticated && !auth.exportOnly && !signOutPending;
+  useEffect(() => {
+    if (!signedOutPage) return;
+    const onShow = () => {
+      if (document.visibilityState !== "hidden") recheckSignedOut();
+    };
+    document.addEventListener("visibilitychange", onShow);
+    window.addEventListener("focus", onShow);
+    return () => {
+      document.removeEventListener("visibilitychange", onShow);
+      window.removeEventListener("focus", onShow);
+    };
+  }, [signedOutPage]);
 
   async function installPwa() {
     const prompt = pwaInstallPrompt;
@@ -660,6 +722,13 @@ export function App() {
 
 
 
+
+  if (signOutPending) {
+    // A tab that knows its session tries the sign-out again; one reloaded
+    // while the server was unreachable first asks which session it holds.
+    const retry = auth?.sessionMark ? () => signOutNow(auth.userId ?? "", auth.sessionMark ?? "") : loadAuth;
+    return <SignOutPending onRetry={retry} />;
+  }
 
   if (unavailable) {
     return (

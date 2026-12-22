@@ -21,8 +21,8 @@ Auth:
 - `GET /api/auth/captcha-config`
 - `GET /api/auth/pow-challenge` (`CAPTCHA_PROVIDER=pow` only)
 - `GET /api/auth/csrf`
-- `GET /api/auth/me` (includes `hasPassword`, false for an SSO-only account, and `encryptionSetup` `{required, offered, hasKey, hasRecovery, incomingEnabled, keyPolicy, incomingPolicy}`; see [first sign-in setup](E2E_PGP.md#first-sign-in-setup); a hosted (multi-tenant) export-only session adds `exportOnly: true` and reaches only the export routes)
-- `POST /api/auth/logout`
+- `GET /api/auth/me` (includes `hasPassword`, false for an SSO-only account, and `encryptionSetup` `{required, offered, hasKey, hasRecovery, incomingEnabled, keyPolicy, incomingPolicy}`; see [first sign-in setup](E2E_PGP.md#first-sign-in-setup); a hosted (multi-tenant) export-only session adds `exportOnly: true` and reaches only the export routes; a cookie session adds `sessionMark`, which names that sign-in without being a credential: the same for its whole life, different for every sign-in)
+- `POST /api/auth/logout` (optional `X-KyPost-Session: <sessionMark>`: ends only the named session; any other answers `409 {"error","sessionChanged":true}` and ends nothing)
 - `GET|POST /api/auth/password` (read a private password-change snapshot, then atomically commit credential and optional PGP rewrap; forced resets preserve the previous sealed key for recovery)
 - `POST /api/auth/step-up` (body `{authSecret, code}`: re-confirms the account credential, and a second factor when one is enrolled, before the Security page renders; a session signed in through KySignOn confirms with KySignOn instead, see below)
 
