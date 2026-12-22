@@ -18,9 +18,11 @@ import (
 // The entitlement cache (K8, K "Lifecycle"). One elected poller writes it from
 // KyIdentity's /api/suite/orgs; every replica reads it.
 
-// StaleAfter is K's stale-cache bound: once the last good poll is older, sign-in and
-// sending are refused (K open question 5, the access-token lifetime).
-const StaleAfter = 15 * time.Minute
+// StaleAfter is how long this cell keeps serving signed-in people while KyIdentity cannot
+// be reached: once the last good poll is older, they get a 503 and keep their session
+// (K open question 5; owner decision 2026-12-22, one limit for every app). A change
+// KyIdentity delivers, a suspension included, applies at the poll that brings it.
+const StaleAfter = 24 * time.Hour
 
 // ErrNotServed refuses sign-in, a session or a send for an org that is not active, is
 // disabled for KyPost, is missing from the cache, or whose cache is stale. It names no org.

@@ -63,6 +63,17 @@ type User struct {
 	CreatedAt          string           `json:"createdAt"`
 	UpdatedAt          string           `json:"updatedAt"`
 	DeactivatedAt      string           `json:"deactivatedAt,omitempty"`
+	// CredentialGeneration rises with every real role change and every
+	// deactivation, in the same account write. A browser session or AI agent
+	// token is valid only under the generation it was issued with, so one from
+	// before the change is refused for good, whether or not deleting it worked.
+	// Absent (older records) is 0, like every older session and token, so an
+	// upgrade signs nobody out. Private; never in Public().
+	CredentialGeneration uint64 `json:"credentialGeneration,omitempty"`
+	// CredentialCleanupPending is set in the write that raises
+	// CredentialGeneration and cleared once the older sessions and agent tokens
+	// are deleted; the API sweeper retries it until then, restarts included.
+	CredentialCleanupPending bool `json:"credentialCleanupPending,omitempty"`
 	// SendQuota overrides the install-wide quota for this account; nil uses it.
 	SendQuota *config.SendQuota `json:"sendQuota,omitempty"`
 	// KeySetupRequired is an administrator's "Require key setup": the account
@@ -1825,9 +1836,31 @@ func (s *Store) SetRole(id string, role Role) (User, error) {
 		guard = nil
 	}
 	return s.mutateGuarded(id, guard, func(u *User) error {
-		u.Role = role
+		if u.Role != role {
+			u.Role = role
+			u.RaiseCredentialGeneration()
+		}
 		return nil
 	})
+}
+
+// RaiseCredentialGeneration ends every session and agent token issued before
+// this write; the clean-up that deletes them is owed until cleared.
+func (u *User) RaiseCredentialGeneration() {
+	u.CredentialGeneration++
+	u.CredentialCleanupPending = true
+}
+
+// ClearCredentialCleanup records that the credentials from before generation are
+// deleted. A later raise owes its own clean-up, so it is left pending.
+func (s *Store) ClearCredentialCleanup(id string, generation uint64) error {
+	_, err := s.mutate(id, func(u *User) error {
+		if u.CredentialGeneration == generation {
+			u.CredentialCleanupPending = false
+		}
+		return nil
+	})
+	return err
 }
 
 // SetSendQuota overrides the account's sending quota; nil returns it to the
@@ -1882,6 +1915,9 @@ func (s *Store) ClearMustChangePassword(id string) (User, error) {
 // they can no longer log in, but their data is retained.
 func (s *Store) Deactivate(id string) (User, error) {
 	return s.mutateGuarded(id, guardNotLastActiveAdmin, func(u *User) error {
+		if u.Active {
+			u.RaiseCredentialGeneration()
+		}
 		u.Active = false
 		u.DeactivatedAt = time.Now().UTC().Format(time.RFC3339)
 		return nil

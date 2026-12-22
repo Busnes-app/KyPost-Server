@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS doc_keys (org_id TEXT PRIMARY KEY, wrapped BLOB NOT N
 CREATE TABLE IF NOT EXISTS accounts (
  id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, issuer TEXT, subject TEXT,
  revision INTEGER NOT NULL, record BLOB NOT NULL, complaint_alias_id TEXT,
+ credential_generation INTEGER NOT NULL DEFAULT 0, credential_cleanup_owed INTEGER NOT NULL DEFAULT 0,
  UNIQUE(issuer,subject), CHECK((issuer IS NULL)=(subject IS NULL)),
  CHECK(issuer IS NULL OR (issuer<>'' AND subject<>'')));
 
@@ -49,6 +50,9 @@ CREATE TABLE IF NOT EXISTS accounts (
  UNIQUE(issuer,subject), CHECK((issuer IS NULL)=(subject IS NULL)),
  CHECK(issuer IS NULL OR (issuer<>'' AND subject<>'')));
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS complaint_alias_id TEXT;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS credential_generation BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS credential_cleanup_owed BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS accounts_credential_cleanup ON accounts(id) WHERE credential_cleanup_owed = 1;
 
 `
 
@@ -108,11 +112,23 @@ func openSQLite(path string, create bool) (*sql.DB, error) {
 		defer func() { _ = tx.Rollback() }()
 		_, err = tx.Exec(sqliteSchema)
 		if err == nil {
-			var present bool
-			err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='complaint_alias_id')").Scan(&present)
-			if err == nil && !present {
-				_, err = tx.Exec("ALTER TABLE accounts ADD COLUMN complaint_alias_id TEXT")
+			for _, column := range [][2]string{
+				{"complaint_alias_id", "TEXT"},
+				{"credential_generation", "INTEGER NOT NULL DEFAULT 0"},
+				{"credential_cleanup_owed", "INTEGER NOT NULL DEFAULT 0"},
+			} {
+				var present bool
+				if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name=?)", column[0]).Scan(&present); err == nil && !present {
+					_, err = tx.Exec("ALTER TABLE accounts ADD COLUMN " + column[0] + " " + column[1])
+				}
+				if err != nil {
+					break
+				}
 			}
+		}
+		if err == nil {
+			// After the columns: an older database gets this one only above.
+			_, err = tx.Exec("CREATE INDEX IF NOT EXISTS accounts_credential_cleanup ON accounts(id) WHERE credential_cleanup_owed = 1")
 		}
 		if err == nil {
 			err = tx.Commit()

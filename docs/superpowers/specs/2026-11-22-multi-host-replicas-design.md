@@ -711,7 +711,7 @@ section is B.
 | Synchronous standby (RX R5) | Under 2 ms added per commit (provisional) | Another availability zone of the same region, never another region |
 | Fence probe | 1 s interval, 1 s timeout, 2 s bound (unchanged) | Inside one region |
 | MX host to a far cell (relay domain only) | 150 ms round trip (provisional) | Two commands per recipient fit easily in RX's 30 s budget (`budget_ms`). |
-| A cell to KyIdentity | The orgs poll's cadence and K's 15-minute stale bound | Not on a request path, except sign-in, which already calls KyIdentity |
+| A cell to KyIdentity | The orgs poll's cadence and K's 24-hour stale bound | Not on a request path, except sign-in, which already calls KyIdentity |
 
 No request path crosses a region except relay-domain mail and sign-in.
 
@@ -1231,7 +1231,7 @@ Verification is recorded at the implementation PR head; no full-check or release
 | A host with a stale image | Mixed versions are not supported (`docs/RUNNING.md:348`). The upgrade stops every replica on every host, which is a full outage across hosts. | — |
 | `migrate-volumes-to-postgres` dies mid-run | The install stays on its files; the next run recreates `volumes.db` | Nothing lost: the record is written last |
 | A whole region lost | Its orgs are down until an operator moves the cell (Regions, failover option 2). Other cells are unaffected, except relay-domain mail for the lost cell, which their MX hosts answer `451`. | Option 2: the replication lag. Option 1: back to the last capsule. |
-| KyIdentity unreachable from a cell | Sign-in fails. After K's 15-minute stale bound, sending fails closed too; receiving keeps the last status. | — |
+| KyIdentity unreachable from a cell | Sign-in fails. Signed-in people keep working for 24 hours; after that sessions, devices and sending answer 503; receiving keeps the last status. | — |
 | A cell's MX hosts cannot reach another cell | Relay-domain mail for that cell gets `451` and is retried by senders | Nothing lost |
 
 ## Residual risks
