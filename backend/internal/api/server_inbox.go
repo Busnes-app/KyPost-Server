@@ -1413,6 +1413,11 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// lostCountingSearch is a mail client that knows which messages' text is lost.
+type lostCountingSearch interface {
+	SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, int, error)
+}
+
 func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	mailClient, err := s.mailFor(r)
 	if err != nil {
@@ -1464,7 +1469,13 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	allowedKeywords := collectAllowedKeywords(s.userLabels(ac.UserID))
 
-	results, err := mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)
+	var results []imapadapter.Overview
+	lost := 0
+	if native, ok := mailClient.(lostCountingSearch); ok {
+		results, lost, err = native.SearchCountingLost(r.Context(), mailbox, field, q, limit, 0)
+	} else {
+		results, err = mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)
+	}
 	incomplete := errors.Is(err, imapadapter.ErrIncomplete)
 	if err != nil && !incomplete {
 		http.Error(w, fmt.Sprintf("search failed: %v", err), http.StatusServiceUnavailable)
@@ -1496,6 +1507,9 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	answer := map[string]any{"results": out}
 	if incomplete {
 		answer["incomplete"] = true
+	}
+	if lost > 0 {
+		answer["lostNotSearched"] = lost
 	}
 	writeJSON(w, http.StatusOK, answer)
 }

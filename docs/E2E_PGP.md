@@ -427,6 +427,9 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   drafts and Sent copies stored before own copies were sealed are left as they are. A
   message moved or deleted while a
   tick runs ends that tick without advancing the cursor, so it is never skipped.
+  A message whose content is lost in object storage is logged, stepped over and
+  encrypted when its content is back; any other failed read stops the sweep until
+  the next tick.
   Each batch takes its own hold on the key before reading it and keeps it through
   its commits, so the key cannot be deleted or replaced while mail is encrypted to
   it, however many of the owner's mailboxes are swept at once; a batch skips its

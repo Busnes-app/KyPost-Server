@@ -1063,6 +1063,24 @@ func TestHandleMailSearch_PopulatesKeywords(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"incomplete":true`) || !strings.Contains(rec.Body.String(), `"messageId":"1"`) {
 		t.Fatalf("incomplete search: status %d, body=%s", rec.Code, rec.Body.String())
 	}
+
+	// Lost text is told with its number: the search is complete, and stays without it.
+	fake.searchErr = nil
+	srv.userMu.Lock()
+	srv.userMail[userID] = &serverMailEntry{client: lostSearchClient{fake}, updatedAt: "test"}
+	srv.userMu.Unlock()
+	rec = httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"lostNotSearched":2`) || strings.Contains(rec.Body.String(), "incomplete") || !strings.Contains(rec.Body.String(), `"messageId":"1"`) {
+		t.Fatalf("search past lost text: status %d, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+type lostSearchClient struct{ *fakeMailClient }
+
+func (c lostSearchClient) SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, int, error) {
+	found, err := c.SearchMessages(ctx, folder, field, query, limit, before)
+	return found, 2, err
 }
 
 func TestFakeMailClient_RemoveLabelRecordsCall(t *testing.T) {

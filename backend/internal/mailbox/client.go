@@ -475,8 +475,20 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 // SearchMessages returns the newest matches. When it cannot look at every message (one that
 // cannot be read now, its time or its byte budget), it returns what it found with an error
 // that is imapadapter.ErrIncomplete. A message whose body is lost is matched by its sender and
-// subject only, and does not make a search incomplete.
+// subject only, and does not make a search incomplete; SearchCountingLost says how many.
 func (c *Client) SearchMessages(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, error) {
+	out, _, err := c.SearchCountingLost(ctx, folder, field, query, limit, before)
+	return out, err
+}
+
+// SearchCountingLost is SearchMessages and the number of messages whose text could not be
+// searched because it is lost: searching again does not help, bringing the objects back does.
+func (c *Client) SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) (found []imapadapter.Overview, lost int, err error) {
+	found, err = c.search(ctx, folder, field, query, limit, before, &lost)
+	return found, lost, err
+}
+
+func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) ([]imapadapter.Overview, error) {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
 		return nil, err
@@ -573,7 +585,9 @@ func (c *Client) SearchMessages(ctx context.Context, folder, field, query string
 				if vol.NoAnswer(err) {
 					unanswered++
 				}
-				if !c.store.bodyLost(ctx, m.ID, err) {
+				if c.store.bodyLost(ctx, m.ID, err) {
+					*lost++
+				} else {
 					incomplete = fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
 				}
 				continue

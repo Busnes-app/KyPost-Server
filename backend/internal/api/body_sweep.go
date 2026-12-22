@@ -76,8 +76,10 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted, lost int, complete b
 			n, err = box.SweepBodies(ctx)
 			deleted += n
 			if err == nil {
-				n, err = box.LostBodies(ctx)
+				var waiting int
+				n, waiting, err = box.LostBodies(ctx)
 				lost += n
+				s.logWaitingBodies(m.ID, waiting)
 			}
 			_ = box.Close()
 		}
@@ -92,6 +94,14 @@ func (s *Server) sweepBodies(ctx context.Context) (deleted, lost int, complete b
 		}
 	}
 	return deleted, lost, complete
+}
+
+// logWaitingBodies says every pass that a mailbox waits at bodies that are gone but do not
+// count as lost, for want of an older body that reads (mailbox/lost.go) or of time.
+func (s *Server) logWaitingBodies(mailboxID string, n int) {
+	if n > 0 {
+		s.logger.Error("stored message bodies are missing or damaged and hold up their mailbox", "target", mailboxID, "messages", strconv.Itoa(n), "remedy", "check the bucket and prefix, then restore the objects from the bucket's older versions; a body counts as lost only while an older one of the mailbox reads")
+	}
 }
 
 // reportLostBodies publishes how many message bodies are lost (mailbox/lost.go) for the

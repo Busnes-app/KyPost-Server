@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"runtime"
 	"slices"
 	"time"
 
@@ -19,9 +20,6 @@ const (
 	lostTries = 7
 	// lostStep apart, the tries take one hour.
 	lostStep = 10 * time.Minute
-	// lostStepAlone applies while no older body can show that the bucket still gives what
-	// was written before: one day.
-	lostStepAlone = 4 * time.Hour
 )
 
 // lossRow is a body's row as a failed read finds it. older are a few of the mailbox's
@@ -34,14 +32,14 @@ type lossRow struct {
 
 // bodyLost reports whether message id's body, whose read failed with readErr, counts as lost,
 // after counting this try if one is due. An outage, a refusal or a key that will not open is
-// never a loss. A try counts only while an older body reads: a wrong bucket or prefix makes
-// every older body "missing" while new ones, written under it, read fine.
+// never a loss. A try counts only while an older body of the mailbox reads: a wrong bucket or
+// prefix makes every older body "missing" while anything written since, in this mailbox or
+// another, reads fine. Without that proof the first try is recorded again and again, so the
+// hour starts when there is one and LostBodies can say that the mailbox waits.
 //
-// ponytail: if every older body of the mailbox is gone too, nothing counts and the mailbox
-// waits, as in an outage; telling that from a wrong prefix needs the operator.
+// ponytail: a mailbox with no older body that reads waits for the operator, however long.
 func (s *Store) bodyLost(ctx context.Context, id int64, readErr error) bool {
-	missing := errors.Is(readErr, fs.ErrNotExist)
-	if !errors.Is(readErr, errUnavailable) || !missing && !errors.Is(readErr, errBody) && !errors.Is(readErr, vol.ErrDamaged) {
+	if !bodyGone(readErr) {
 		return false
 	}
 	r, err := s.lossRow(ctx, id)
@@ -51,24 +49,29 @@ func (s *Store) bodyLost(ctx context.Context, id int64, readErr error) bool {
 	if r.tries >= lostTries {
 		return true
 	}
-	step := lostStep
-	if len(r.older) == 0 {
-		if !missing { // a damaged body looks like a wrong key
-			return false
-		}
-		step = lostStepAlone
-	}
-	if r.now < r.since+r.tries*int64(step/time.Second) {
+	if r.now < r.since+r.tries*int64(lostStep/time.Second) {
 		return false
 	}
-	if len(r.older) > 0 && !slices.ContainsFunc(r.older, func(b storedBody) bool {
+	tries := r.tries + 1
+	if !slices.ContainsFunc(r.older, func(b storedBody) bool {
 		_, err := s.readObject(ctx, b.object, b.size, b.sum)
 		return err == nil
 	}) {
-		return false
+		if r.tries > 1 {
+			return false
+		}
+		tries = 1
 	}
-	counted, err := s.countLoss(ctx, id, r)
-	return err == nil && counted && r.tries+1 >= lostTries
+	if tries == 1 {
+		r.since = r.now
+	}
+	counted, err := s.countLoss(ctx, id, r, tries)
+	return err == nil && counted && tries >= lostTries
+}
+
+// bodyGone reports a failed read that says the object is missing or damaged.
+func bodyGone(err error) bool {
+	return errors.Is(err, errUnavailable) && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, errBody) || errors.Is(err, vol.ErrDamaged))
 }
 
 func (s *Store) lossRow(ctx context.Context, id int64) (lossRow, error) {
@@ -94,16 +97,13 @@ func (s *Store) lossRow(ctx context.Context, id int64) (lossRow, error) {
 	return r, rows.Err()
 }
 
-// countLoss counts one failed read of the object r names, unless another process counted it
-// or the message's body was replaced in between.
-func (s *Store) countLoss(ctx context.Context, id int64, r lossRow) (bool, error) {
-	if r.tries == 0 {
-		r.since = r.now
-	}
+// countLoss records tries failed reads of the object r names, unless another process counted
+// one or the message's body was replaced in between.
+func (s *Store) countLoss(ctx context.Context, id int64, r lossRow, tries int64) (bool, error) {
 	if s.shared != nil {
-		return s.countLossShared(ctx, id, r)
+		return s.countLossShared(ctx, id, r, tries)
 	}
-	res, err := s.db.ExecContext(ctx, "UPDATE bodies SET missing_since=?,missing_tries=missing_tries+1 WHERE message_id=? AND object=? AND missing_tries=?", r.since, id, r.object, r.tries)
+	res, err := s.db.ExecContext(ctx, "UPDATE bodies SET missing_since=?,missing_tries=? WHERE message_id=? AND object=? AND missing_tries=?", r.since, tries, id, r.object, r.tries)
 	if err != nil {
 		return false, err
 	}
@@ -112,31 +112,50 @@ func (s *Store) countLoss(ctx context.Context, id int64, r lossRow) (bool, error
 }
 
 // LostBodies reads every body with a failed read again, clears the count of those that are
-// back, and returns how many are still lost. The elected api-sweepers worker runs it.
-func (s *Store) LostBodies(ctx context.Context) (lost int, err error) {
+// back, and returns how many are still lost, and how many are gone but do not count as lost
+// (yet, or for want of an older body that reads). The elected api-sweepers worker runs it.
+func (s *Store) LostBodies(ctx context.Context) (lost, waiting int, err error) {
 	if s.objects == nil {
-		return 0, nil
+		return 0, 0, nil
 	}
 	missing, err := s.missingBodies(ctx)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	for _, b := range missing {
 		_, err := s.readObject(ctx, b.object, b.size, b.sum)
 		if err == nil {
 			if err := s.clearLoss(ctx, b.id); err != nil {
-				return lost, err
+				return lost, waiting, err
 			}
 			continue
 		}
 		if ctx.Err() != nil {
-			return lost, ctx.Err()
+			return lost, waiting, ctx.Err()
 		}
 		if s.bodyLost(ctx, b.id, err) || b.tries >= lostTries {
 			lost++
+		} else if bodyGone(err) {
+			waiting++
 		}
 	}
-	return lost, nil
+	return lost, waiting, nil
+}
+
+// LostMessages returns the messages whose body counts as lost, as last recorded: nothing is
+// read from the bucket.
+func (c *Client) LostMessages(ctx context.Context) (ids []int64, err error) {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return nil, err
+	}
+	missing, err := c.store.missingBodies(ctx)
+	for _, b := range missing {
+		if b.tries >= lostTries {
+			ids = append(ids, b.id)
+		}
+	}
+	return ids, err
 }
 
 // missingBody is a body with at least one counted failed read.

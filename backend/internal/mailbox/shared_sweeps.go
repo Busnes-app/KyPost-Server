@@ -188,10 +188,10 @@ func (s *Store) lossRowShared(ctx context.Context, id int64) (lossRow, error) {
 	return r, err
 }
 
-func (s *Store) countLossShared(ctx context.Context, id int64, r lossRow) (counted bool, err error) {
+func (s *Store) countLossShared(ctx context.Context, id int64, r lossRow, tries int64) (counted bool, err error) {
 	err = s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = $4, missing_tries = missing_tries + 1
- WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 AND object = $5 AND missing_tries = $6`, s.org(), s.mbx(), id, r.since, r.object, r.tries)
+		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.bodies SET missing_since = $4, missing_tries = $7
+ WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 AND object = $5 AND missing_tries = $6`, s.org(), s.mbx(), id, r.since, r.object, r.tries, tries)
 		counted = tag.RowsAffected() == 1
 		return err
 	})

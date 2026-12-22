@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"runtime"
 	"sort"
 	"strings"
@@ -69,7 +70,8 @@ func (c *Client) ListFolderMessageUIDs(ctx context.Context, folder string, after
 	return out, rows.Err()
 }
 
-// GetRawMessage returns the exact stored RFC 5322 bytes for (folder, uid).
+// GetRawMessage returns the exact stored RFC 5322 bytes for (folder, uid). A body that counts
+// as lost is imapadapter.ErrBodyLost; any other failed read may work later.
 func (c *Client) GetRawMessage(ctx context.Context, folder string, uid int) ([]byte, error) {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
@@ -81,6 +83,9 @@ func (c *Client) GetRawMessage(ctx context.Context, folder string, uid int) ([]b
 	raw, err := c.store.Raw(ctx, folder, int64(uid))
 	if errors.Is(err, ErrNotFound) {
 		return nil, imapadapter.ErrMessageNotFound
+	}
+	if err != nil && c.store.bodyLost(ctx, int64(uid), err) {
+		return nil, fmt.Errorf("%w: %w", imapadapter.ErrBodyLost, err)
 	}
 	return raw, err
 }
