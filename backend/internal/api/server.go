@@ -1004,6 +1004,8 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/forwarding/feedback", withTokenAuth(s.handleForwardFeedback))
 	mux.HandleFunc("GET /api/mail/signatures", s.withMailAuth(s.handleSignatures))
 	mux.HandleFunc("PUT /api/mail/signatures", s.withAuth(withActionDigestLimit(256<<10, s.withSettingStepUp(false, s.handleSignatures))))
+	mux.HandleFunc("GET /api/mail/sender-name", s.withMailAuth(s.handleSenderName))
+	mux.HandleFunc("PUT /api/mail/sender-name", s.withAuth(withActionDigest(s.withSettingStepUp(false, s.handleSenderName))))
 	mux.HandleFunc("GET /api/mail/send-delay", s.withMailAuth(s.handleSendDelay))
 	mux.HandleFunc("PUT /api/mail/send-delay", s.withAuth(s.handleSendDelay))
 	mux.HandleFunc("GET /api/mail/out-of-office", s.withMailAuth(s.handleOutOfOffice))

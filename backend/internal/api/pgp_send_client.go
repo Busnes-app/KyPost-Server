@@ -20,6 +20,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sendas"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
 // maxClientCiphertextBytes bounds one send-pgp request body.
@@ -238,6 +239,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 		if refused {
 			return
 		}
+		personal, name := personalFrom(true, a, ac.UserID, from, ""), s.senderName(ac.UserID)
 		deliveries := []mailbox.OutboundDelivery{}
 		for i, delivery := range req.Deliveries {
 			recipients, _ := parseDeliveryRecipients(delivery.Recipients)
@@ -247,6 +249,9 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 			}
 			if err := validateDeliveryFrom(raw, from); err != nil {
 				http.Error(w, fmt.Sprintf("delivery %d: %s", i, err), http.StatusForbidden)
+				return
+			}
+			if refuseDeliveryName(w, i, raw, personal, name) {
 				return
 			}
 			deliveries = append(deliveries, mailbox.OutboundDelivery{Recipients: recipients, Raw: []byte(raw)})
@@ -292,6 +297,11 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	personal, name := personalFrom(false, sso.NativeAssignment{}, ac.UserID, headerFrom, accountAddr), s.senderName(ac.UserID)
+	if alias, err := mail.ParseAddress(headerFrom); err == nil && alias.Name != "" {
+		// A send-as alias keeps its own display name, as it does today.
+		personal, name = true, alias.Name
+	}
 	// Now that the authorized From is known, bind every delivery's own From to
 	// it. This is the check whose absence let the endpoint relay a fully
 	// caller-chosen From — DKIM-aligned on a shared smarthost — straight past
@@ -303,6 +313,9 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := validateDeliveryFrom(ciphertext, headerFrom); err != nil {
 			http.Error(w, fmt.Sprintf("delivery %d: %s", i, err), http.StatusForbidden)
+			return
+		}
+		if refuseDeliveryName(w, i, ciphertext, personal, name) {
 			return
 		}
 	}
@@ -583,19 +596,9 @@ func requireEncryptedShape(delivery, mediaType string, params map[string]string)
 // deliveryHeaders parses and checks the header block every client delivery
 // must carry, whatever its body shape.
 func deliveryHeaders(delivery string) (textproto.MIMEHeader, error) {
-	headerBlock, _, found := strings.Cut(delivery, "\r\n\r\n")
-	if !found {
-		// Tolerate bare-LF folding from a client that did not use CRLF; the
-		// SMTP layer normalizes on the way out.
-		headerBlock, _, found = strings.Cut(delivery, "\n\n")
-	}
-	if !found {
-		return nil, errors.New("delivery has no header block: expected RFC 5322 headers followed by a blank line")
-	}
-
-	hdr, err := parseDeliveryHeaders(headerBlock)
+	hdr, err := deliveryHeaderFields(delivery)
 	if err != nil {
-		return nil, fmt.Errorf("delivery headers are not parseable: %w", err)
+		return nil, err
 	}
 
 	var missing []string
@@ -635,6 +638,24 @@ func parseDeliveryHeaders(headerBlock string) (textproto.MIMEHeader, error) {
 	return reader.ReadMIMEHeader()
 }
 
+// deliveryHeaderFields parses a client-built message's header block.
+func deliveryHeaderFields(delivery string) (textproto.MIMEHeader, error) {
+	headerBlock, _, found := strings.Cut(delivery, "\r\n\r\n")
+	if !found {
+		// Tolerate bare-LF folding from a client that did not use CRLF; the
+		// SMTP layer normalizes on the way out.
+		headerBlock, _, found = strings.Cut(delivery, "\n\n")
+	}
+	if !found {
+		return nil, errors.New("delivery has no header block: expected RFC 5322 headers followed by a blank line")
+	}
+	hdr, err := parseDeliveryHeaders(headerBlock)
+	if err != nil {
+		return nil, fmt.Errorf("delivery headers are not parseable: %w", err)
+	}
+	return hdr, nil
+}
+
 // validateDeliveryFrom binds a delivery's own From header to the address
 // resolveMailFrom authorized for this caller — their account address, or a
 // verified send-as alias.
@@ -649,16 +670,9 @@ func parseDeliveryHeaders(headerBlock string) (textproto.MIMEHeader, error) {
 //
 // Shape is assumed already checked by validatePGPMimeDeliveryShape.
 func validateDeliveryFrom(delivery, authorizedFrom string) error {
-	headerBlock, _, found := strings.Cut(delivery, "\r\n\r\n")
-	if !found {
-		headerBlock, _, found = strings.Cut(delivery, "\n\n")
-	}
-	if !found {
-		return errors.New("delivery has no header block")
-	}
-	hdr, err := parseDeliveryHeaders(headerBlock)
+	hdr, err := deliveryHeaderFields(delivery)
 	if err != nil {
-		return fmt.Errorf("delivery headers are not parseable: %w", err)
+		return err
 	}
 	if len(hdr["From"]) != 1 {
 		return errors.New("delivery must carry exactly one From header")

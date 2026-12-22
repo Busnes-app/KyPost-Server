@@ -325,6 +325,13 @@ type UserSettings struct {
 	// RefusePlusAddresses refuses mail to user+tag@ (hosted mail; plus
 	// addressing is on by default). Served only by /api/addresses.
 	RefusePlusAddresses bool `yaml:"refusePlusAddresses,omitempty" json:"-"`
+	// SenderName is the user's own choice of the name their mail carries
+	// beside their primary address: nil follows IdentityName, "" is address
+	// only. IdentityName is KyIdentity's name claim from their latest sign-in.
+	// Read them through EffectiveSenderName; served only by
+	// /api/mail/sender-name. Personal data: never logged.
+	SenderName   *string `yaml:"senderName,omitempty" json:"-"`
+	IdentityName string  `yaml:"identityName,omitempty" json:"-"`
 	// MaskedAddresses are the user's own masked and disposable addresses,
 	// never removed: a deleted one stays here and reserved in the ledger.
 	MaskedAddresses []MaskedAddress `yaml:"maskedAddresses,omitempty" json:"-"`

@@ -698,7 +698,11 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fromMsg, fromStatus)
 			return
 		}
-
+	}
+	// Mail built here in the clear carries the user's name beside their own
+	// primary address; encrypted mail keeps the outer From bare.
+	if !req.Encrypt && personalFrom(native, a, ac.UserID, headerFrom, accountAddr) {
+		headerFrom = s.withSenderName(ac.UserID, headerFrom)
 	}
 	autocryptHeader := s.outboundAutocryptHeader(ac.UserID, envelopeFrom)
 	// An organizer's calendar server cannot open a PGP-wrapped REPLY, so the

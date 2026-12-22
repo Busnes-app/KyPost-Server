@@ -1,0 +1,305 @@
+//go:build linux
+
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/mail"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+)
+
+func setSenderName(t *testing.T, srv *Server, userID, name string) {
+	t.Helper()
+	if err := config.UpdateUserSettings(srv.userSettingsPath(userID), func(st *config.UserSettings) error {
+		st.SenderName = &name
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The setting round-trips, follows the sign-in name until the user chooses,
+// refuses what CleanSenderName refuses without touching the stored one, and
+// no log line names it.
+func TestSenderNameSetting(t *testing.T) {
+	srv, u := newTestServerWithUser(t)
+	var logs bytes.Buffer
+	var err error
+	if srv.logger, err = logging.NewWithOutput(&logs); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, body string) (int, senderNameView) {
+		t.Helper()
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		rec := httptest.NewRecorder()
+		srv.handleSenderName(rec, authedRequestForTest(httptest.NewRequest(method, "/api/mail/sender-name", rd), u))
+		var v senderNameView
+		_ = json.Unmarshal(rec.Body.Bytes(), &v)
+		return rec.Code, v
+	}
+	if code, v := call(http.MethodGet, ""); code != 200 || v.Name != nil || v.Effective != "" {
+		t.Fatalf("new account: %d %+v", code, v)
+	}
+	srv.rememberIdentityName(u.ID, "Ada Lovelace")
+	if code, v := call(http.MethodGet, ""); code != 200 || v.Name != nil || v.IdentityName != "Ada Lovelace" || v.Effective != "Ada Lovelace" {
+		t.Fatalf("sign-in name: %d %+v", code, v)
+	}
+	if code, v := call(http.MethodPut, `{"name":"  Ada \t Byron "}`); code != 200 || v.Name == nil || *v.Name != "Ada Byron" || v.Effective != "Ada Byron" {
+		t.Fatalf("chosen: %d %+v", code, v)
+	}
+	if code, v := call(http.MethodPut, `{"name":""}`); code != 200 || v.Name == nil || *v.Name != "" || v.Effective != "" {
+		t.Fatalf("address only: %d %+v", code, v)
+	}
+	if _, v := call(http.MethodGet, ""); v.Name == nil || *v.Name != "" || v.Effective != "" {
+		t.Fatalf("address only did not survive a reload: %+v", v)
+	}
+	if code, v := call(http.MethodPut, `{"name":null}`); code != 200 || v.Name != nil || v.Effective != "Ada Lovelace" {
+		t.Fatalf("back to the sign-in name: %d %+v", code, v)
+	}
+	for _, body := range []string{`{"name":"Ada <ada@example.test>"}`, `{"name":"\u202eAda"}`, `{"name":"Ada","extra":1}`, `{"name":7}`, `not json`} {
+		if code, _ := call(http.MethodPut, body); code != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", body, code)
+		}
+	}
+	if _, v := call(http.MethodGet, ""); v.Name != nil || v.Effective != "Ada Lovelace" {
+		t.Fatalf("a refused name changed the stored one: %+v", v)
+	}
+	st, err := config.LoadUserSettings(srv.userSettingsPath(u.ID))
+	if err != nil || len(st.PendingNotices) != 1 || st.PendingNotices[0].What != "sender name" {
+		t.Fatalf("change notice: %+v %v", st.PendingNotices, err)
+	}
+	if !strings.Contains(logs.String(), "sender name saved") {
+		t.Fatal("the log capture saw nothing")
+	}
+	for _, part := range []string{"Ada", "Byron", "Lovelace"} {
+		if strings.Contains(logs.String(), part) {
+			t.Fatalf("a log line names the sender: %s", logs.String())
+		}
+	}
+}
+
+// A sign-in records the identity provider's name claim as the default.
+func TestSignInRecordsIdentityName(t *testing.T) {
+	s := newNativeRuntimeServer(t)
+	directoryStatus(t, postDirectory(t, s, testSyncKey, "user.created", "name-create", 1, runtimeDirectoryUser(true)))
+	w := httptest.NewRecorder()
+	u, err := s.resolveSSOUser(w, s.ssoStore.Load(), &sso.SSOTokenClaims{Issuer: "https://idp.example", Sub: "native-runtime-one", PreferredUsername: "runtime-one", Name: "Ada Lovelace"}, false)
+	if err != nil {
+		t.Fatal(err, w.Body.String())
+	}
+	st, err := config.LoadUserSettings(s.userSettingsPath(u.ID))
+	if err != nil || st.IdentityName != "Ada Lovelace" || st.EffectiveSenderName() != "Ada Lovelace" {
+		t.Fatalf("identity name %q effective %q: %v", st.IdentityName, st.EffectiveSenderName(), err)
+	}
+}
+
+// lastFrom is the From of the last message the fixture's SMTP accepted.
+func (f *scheduledFixture) lastFrom(t *testing.T) *mail.Address {
+	t.Helper()
+	f.smtp.mu.Lock()
+	data := f.smtp.data[len(f.smtp.data)-1]
+	f.smtp.mu.Unlock()
+	msg, err := mail.ReadMessage(strings.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, err := msg.Header.AddressList("From")
+	if err != nil || len(from) != 1 {
+		t.Fatal("From", from, err)
+	}
+	return from[0]
+}
+
+// Mail the server builds in the clear carries the name beside the account's
+// address, encoded; a scheduled one keeps the name it was composed with.
+func TestSenderNameOnMailTheServerBuilds(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	send := func() {
+		t.Helper()
+		if rec := f.post("/api/mail/send", map[string]any{"to": "bob@example.com", "body": "b"}); rec.Code != 200 {
+			t.Fatalf("send: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	send()
+	if from := f.lastFrom(t); from.Name != "" || from.Address != "alice@example.com" {
+		t.Fatal("no name set, yet From is", from)
+	}
+	setSenderName(t, f.srv, f.userID, "Ada Lövelace")
+	send()
+	if from := f.lastFrom(t); from.Name != "Ada Lövelace" || from.Address != "alice@example.com" {
+		t.Fatal("From", from)
+	}
+
+	at := sendTime()
+	id := f.schedule(t, at, nil)
+	setSenderName(t, f.srv, f.userID, "Someone Else")
+	f.srv.sweepScheduledSends(context.Background(), clockAt(at))
+	if row := f.row(t, id); row.Status != "sent" {
+		t.Fatalf("scheduled: %+v", row)
+	}
+	if from := f.lastFrom(t); from.Name != "Ada Lövelace" {
+		t.Fatal("scheduled mail took the name from when it went out:", from)
+	}
+}
+
+// On a hosted mailbox only the user's own primary address carries the name:
+// a masked or plus-tagged From goes out bare.
+func TestSenderNameOnlyBesideTheOwnPrimary(t *testing.T) {
+	s, u, call := maskedFixture(t)
+	if err := s.globalStore.SetSetting(maskedDomainsSetting, "example.test"); err != nil {
+		t.Fatal(err)
+	}
+	var m config.MaskedAddress
+	if w := call("POST", "/api/addresses/masked", `{"domain":"example.test"}`); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &m) != nil {
+		t.Fatal("masked create", w.Code, w.Body)
+	}
+	if _, err := mailmsg.SaveDomainRelay(context.Background(), filepath.Join(s.configDir, "native-relay.json"), filepath.Join(config.SecretDir(), "native-relay.key"), mailmsg.DomainRelay{Mode: "direct", Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "mail.example.test"}); err != nil {
+		t.Fatal(err)
+	}
+	setSenderName(t, s, u.ID, "Ada Lovelace")
+	a, _, err := s.ssoLifecycle.NativeMailboxAssignment(u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := mailbox.OpenExisting(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	key, err := cryptutil.LoadKey(filepath.Join(config.SecretDir(), "native-relay.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentFrom := func(from string) *mail.Address {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"to": "visible@nowhere.invalid", "subject": "s", "body": "b", "from": from})
+		w := call("POST", "/api/mail/send", string(body))
+		var response struct{ OutboxID string }
+		if json.Unmarshal(w.Body.Bytes(), &response) != nil || response.OutboxID == "" {
+			t.Fatal("send did not queue", from, w.Code, w.Body)
+		}
+		job, _, _, err := box.ReadOutbound(context.Background(), key, response.OutboxID)
+		if err != nil || len(job.Deliveries) != 1 {
+			t.Fatal(err)
+		}
+		msg, err := mail.ReadMessage(bytes.NewReader(job.Deliveries[0].Raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := msg.Header.AddressList("From")
+		if err != nil || len(list) != 1 {
+			t.Fatal("From", list, err)
+		}
+		return list[0]
+	}
+	if got := sentFrom(""); got.Name != "Ada Lovelace" || got.Address != a.Address {
+		t.Fatal("primary", got)
+	}
+	for _, from := range []string{m.Address, "one+news@example.test"} {
+		if got := sentFrom(from); got.Name != "" || got.Address != from {
+			t.Fatal("named", got)
+		}
+	}
+}
+
+// Client-built mail: a bare From is always accepted; a name only in the clear,
+// only the current one, and a stale one is a retryable 409 with the new name.
+func TestSenderNameOnClientBuiltMail(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	u := convertedUser(t, f.srv)
+	f.useAccount(t, u.ID)
+	generation := uint64(1)
+	send := func(delivery string) *httptest.ResponseRecorder {
+		return f.post("/api/mail/send-pgp", clientEncryptedSendRequest{
+			Deliveries:         []clientEncryptedDelivery{{Recipients: []string{"bob@example.com"}, Ciphertext: delivery}},
+			MaterialGeneration: &generation,
+		})
+	}
+	named := func(raw, name string) string {
+		return strings.Replace(raw, "From: alice@example.com\r\n", "From: "+(&mail.Address{Name: name, Address: "alice@example.com"}).String()+"\r\n", 1)
+	}
+	encrypted := scheduledPGPDelivery("alice@example.com", time.Now())
+	setSenderName(t, f.srv, u.ID, "Ada Lovelace")
+	for name, delivery := range map[string]string{"bare signed": signedDelivery, "bare encrypted": encrypted, "current name, signed": named(signedDelivery, "Ada Lovelace")} {
+		if rec := send(delivery); rec.Code != 200 {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := send(named(encrypted, "Ada Lovelace")); rec.Code != http.StatusForbidden {
+		t.Errorf("named outer From on encrypted mail: %d %s", rec.Code, rec.Body.String())
+	}
+	stale := func(want string) {
+		t.Helper()
+		rec := send(named(signedDelivery, "Ada Byron"))
+		var got struct {
+			Changed bool    `json:"senderNameChanged"`
+			Name    *string `json:"senderName"`
+		}
+		if rec.Code != http.StatusConflict || json.Unmarshal(rec.Body.Bytes(), &got) != nil || !got.Changed || got.Name == nil || *got.Name != want {
+			t.Fatalf("stale name: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	stale("Ada Lovelace")
+	setSenderName(t, f.srv, u.ID, "")
+	stale("")
+	if _, data := f.smtp.counts(); data != 3 {
+		t.Fatalf("delivered %d messages, want the 3 accepted", data)
+	}
+}
+
+func TestCheckDeliveryName(t *testing.T) {
+	named := strings.Replace(signedDelivery, "From: alice@example.com\r\n", "From: \"Ada\" <alice@example.com>\r\n", 1)
+	if err := checkDeliveryName(signedDelivery, false, ""); err != nil {
+		t.Fatal("bare From refused", err)
+	}
+	if err := checkDeliveryName(named, true, "Ada"); err != nil {
+		t.Fatal("current name refused", err)
+	}
+	if err := checkDeliveryName(named, false, "Ada"); err == nil || errors.Is(err, errSenderNameChanged) {
+		t.Fatal("a name on an address that carries none:", err)
+	}
+	if err := checkDeliveryName(named, true, "Eve"); !errors.Is(err, errSenderNameChanged) {
+		t.Fatal("stale name:", err)
+	}
+}
+
+func TestPersonalFrom(t *testing.T) {
+	own := sso.NativeAssignment{Owner: mailbox.Owner{Mailbox: "u1"}, Address: "one@example.test"}
+	shared := sso.NativeAssignment{Owner: mailbox.Owner{Mailbox: "box-team"}, Address: "team@example.test"}
+	for _, tc := range []struct {
+		native bool
+		a      sso.NativeAssignment
+		from   string
+		want   bool
+	}{
+		{true, own, "One@Example.test", true},
+		{true, own, "one+news@example.test", false},
+		{true, own, "masked.word.1234@example.test", false},
+		{true, shared, "team@example.test", false},
+		{false, sso.NativeAssignment{}, "alice@example.com", true},
+		{false, sso.NativeAssignment{}, "alias@example.com", false},
+	} {
+		if got := personalFrom(tc.native, tc.a, "u1", tc.from, "alice@example.com"); got != tc.want {
+			t.Errorf("%v %s: %v", tc.native, tc.from, got)
+		}
+	}
+}
