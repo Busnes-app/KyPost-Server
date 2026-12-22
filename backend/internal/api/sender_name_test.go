@@ -380,6 +380,18 @@ func TestCheckDeliveryName(t *testing.T) {
 		"Reply-To comment":      with("alice@example.com", "Reply-To: <ada@example.net> (Ada)\r\n"),
 		"From comment":          with("alice@example.com (Ada)", ""),
 		"From comment, named":   with("\"Ada\" <alice@example.com> (Support)", ""),
+		"folded Sender":         with("alice@example.com", "Sender:\r\n Ada <alice@example.com>\r\n"),
+		"Resent-From":           with("alice@example.com", "Resent-From: Ada <alice@example.com>\r\n"),
+		"Resent-Sender":         with("alice@example.com", "Resent-Sender: alice@example.com\r\n"),
+		"Resent-Reply-To":       with("alice@example.com", "Resent-Reply-To: ada@example.net\r\n"),
+		"second From":           with("alice@example.com", "From: \"Ada\" <alice@example.com>\r\n"),
+		"From group":            with("KyPost Support: alice@example.com;", ""),
+		"Reply-To group":        with("alice@example.com", "Reply-To: KyPost Support: ada@example.net;\r\n"),
+		"folded From comment":   with("alice@example.com\r\n (Ada)", ""),
+		"encoded Reply-To name": with("alice@example.com", "Reply-To: =?utf-8?q?Ada?= <ada@example.net>\r\n"),
+		"two From addresses":    with("alice@example.com, bob@example.com", ""),
+		"invalid UTF-8 name":    with("\"Ad\xffa\" <alice@example.com>", ""),
+		"route address":         with("<@relay.example:alice@example.com>", ""),
 	} {
 		if err := checkDeliveryName(delivery, true, "Ada"); err == nil || errors.Is(err, errSenderNameChanged) {
 			t.Errorf("%s accepted: %v", name, err)
@@ -398,7 +410,17 @@ func TestCheckDeliveryName(t *testing.T) {
 			t.Errorf("%s refused: %v", name, err)
 		}
 	}
+	// An encoded word is the same name once decoded: checked, never a way around.
+	if err := checkDeliveryName(with("=?utf-8?q?KyPost_Support?= <alice@example.com>", ""), true, "Ada"); !errors.Is(err, errSenderNameChanged) {
+		t.Error("an encoded name that is not the user's:", err)
+	}
 	encrypted := scheduledPGPDelivery("alice@example.com", time.Now())
+	for _, from := range []string{"<alice@example.com>", "\"\" <alice@example.com>", "=?utf-8?q?Ada?= <alice@example.com>", "Team: alice@example.com;", "alice@example.com (Ada)"} {
+		withFrom := strings.Replace(encrypted, "From: alice@example.com\r\n", "From: "+from+"\r\n", 1)
+		if err := checkDeliveryName(withFrom, true, "Ada"); err == nil {
+			t.Errorf("encrypted From %q accepted", from)
+		}
+	}
 	if err := checkCopyName(""); err != nil {
 		t.Fatal("no copy refused", err)
 	}
@@ -468,6 +490,29 @@ func TestPersonalFrom(t *testing.T) {
 	} {
 		if got := personalFrom(tc.native, tc.a, "u1", tc.from, "alice@example.com"); got != tc.want {
 			t.Errorf("%v %s: %v", tc.native, tc.from, got)
+		}
+	}
+}
+
+// The exact outer headers released clients write (web pgpClient.ts
+// wrapAsPGPMime and wrapAsSignedMime, Android and Mac/iOS PgpMimeWriter
+// wrapAsPgpMime): the sender-name rule refuses none of them, on a delivery or
+// as a stored copy.
+func TestReleasedClientHeadersPassTheSenderNameRule(t *testing.T) {
+	const body = "\r\nThis is an OpenPGP/MIME encrypted message (RFC 3156).\r\n--kypost-pgp-boundary-0a1b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--kypost-pgp-boundary-0a1b--\r\n"
+	encrypted := "From: alice@example.com\r\nTo: bob@example.com, carol@example.net\r\nCc: dan@example.org\r\nSubject: [Encrypted] Email Sent by KyPost\r\n" +
+		"Date: Tue, 22 Dec 2026 09:00:00 GMT\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"kypost-pgp-boundary-0a1b\"\r\n" + body
+	signed := "From: alice@example.com\r\nTo: bob@example.com\r\nSubject: =?UTF-8?B?UGzDpG5l?=\r\nDate: Tue, 22 Dec 2026 09:00:00 GMT\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/signed; micalg=\"pgp-sha256\"; protocol=\"application/pgp-signature\"; boundary=\"kypost-pgp-boundary-0a1b\"\r\n" + body
+	for name, raw := range map[string]string{"encrypted": encrypted, "signed": signed} {
+		for _, personal := range []bool{true, false} {
+			if err := checkDeliveryName(raw, personal, "Ada"); err != nil {
+				t.Errorf("%s delivery (personal %v) refused: %v", name, personal, err)
+			}
+		}
+		if err := checkCopyName(raw); err != nil {
+			t.Errorf("%s copy refused: %v", name, err)
 		}
 	}
 }

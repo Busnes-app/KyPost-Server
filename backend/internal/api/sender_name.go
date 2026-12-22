@@ -221,6 +221,9 @@ func personalAddressOf(native bool, a sso.NativeAssignment, userID, accountAddr 
 
 // senderName is the name mail from a personal From may carry now, or "" when
 // none or unreadable: a send is never refused over its display name.
+// ponytail: read without a lock, so a message queued just after a name change
+// may go out with the name from a moment earlier. That is accepted; a lock
+// across settings writes and the send queue would be the upgrade.
 func (s *Server) senderName(userID string) string {
 	st, err := config.LoadUserSettings(s.userSettingsPath(userID))
 	if err != nil {
@@ -255,10 +258,12 @@ func writeSenderNameChanged(w http.ResponseWriter, current string) {
 // a client stores in Sent and Drafts (checkCopyName). No release of any client
 // writes a name, a Sender, a Reply-To or a comment there, so the rule refuses
 // nothing they send:
-//   - no Sender header, no display name or comment in Reply-To, and no
-//     comment in From ("a@b (Name)"): the name goes only where it is checked;
-//   - an encrypted message's outer From is the bare address; its name belongs
-//     inside the ciphertext, where the server never sees it;
+//   - one From; no Sender or Resent-* header; Reply-To holds plain addresses;
+//     no comment ("a@b (Name)") or group ("Name: a@b;") in From or Reply-To,
+//     whose names net/mail would drop or misplace: the name goes only where
+//     it is checked;
+//   - an encrypted message's outer From is literally the bare address; its
+//     name belongs inside the ciphertext, where the server never sees it;
 //   - only a personal From (personalFrom) may carry a name at all;
 //   - one in the clear (signed only) may carry allowed, the user's name now,
 //     and any other is errSenderNameChanged: a retryable race, not misuse.
@@ -267,12 +272,17 @@ func checkDeliveryName(delivery string, personal bool, allowed string) error {
 	if err != nil {
 		return err
 	}
-	if len(hdr["Sender"]) > 0 {
-		return errors.New("a client-built message carries no Sender header; From names the sender")
+	for _, h := range []string{"Sender", "Resent-From", "Resent-Sender", "Resent-Reply-To"} {
+		if len(hdr[h]) > 0 {
+			return fmt.Errorf("a client-built message carries no %s header; From names the sender", h)
+		}
+	}
+	if len(hdr["From"]) != 1 {
+		return errors.New("a client-built message carries exactly one From header")
 	}
 	for _, v := range hdr["Reply-To"] {
 		list, err := mail.ParseAddressList(v)
-		if err != nil || hasComment(v) {
+		if err != nil || hasCommentOrGroup(v) {
 			return errors.New("the Reply-To header holds plain addresses only")
 		}
 		for _, a := range list {
@@ -281,17 +291,23 @@ func checkDeliveryName(delivery string, personal bool, allowed string) error {
 			}
 		}
 	}
-	if hasComment(hdr.Get("From")) {
-		return errors.New("the From header carries no comment")
+	raw := strings.TrimSpace(hdr.Get("From"))
+	if hasCommentOrGroup(raw) {
+		return errors.New("the From header carries no comment or group")
 	}
-	from, err := mail.ParseAddress(hdr.Get("From"))
-	if err != nil || from.Name == "" {
+	from, err := mail.ParseAddress(raw)
+	if err != nil {
 		return err
 	}
 	mediaType, _ := deliveryMediaType(hdr)
 	switch {
 	case !strings.EqualFold(mediaType, "multipart/signed"):
-		return errors.New("an encrypted message's outer From must be the address only; the name goes inside the encryption")
+		if raw != from.Address {
+			return errors.New("an encrypted message's outer From must be the address only; the name goes inside the encryption")
+		}
+		return nil
+	case from.Name == "":
+		return nil
 	case !personal:
 		return errors.New("mail from this address carries no name")
 	case from.Name != allowed:
@@ -300,9 +316,10 @@ func checkDeliveryName(delivery string, personal bool, allowed string) error {
 	return nil
 }
 
-// hasComment reports an RFC 5322 comment, a "(" outside a quoted string: an
-// old-style place for a display name that no client of ours writes.
-func hasComment(v string) bool {
+// hasCommentOrGroup reports an RFC 5322 comment or group, a "(" or ":"
+// outside a quoted string: old-style places for a display name that no client
+// of ours writes, and that net/mail drops ("Name: a@b;" parses with no name).
+func hasCommentOrGroup(v string) bool {
 	quoted := false
 	for i := 0; i < len(v); i++ {
 		switch c := v[i]; {
@@ -310,7 +327,7 @@ func hasComment(v string) bool {
 			i++
 		case c == '"':
 			quoted = !quoted
-		case !quoted && c == '(':
+		case !quoted && (c == '(' || c == ':'):
 			return true
 		}
 	}
