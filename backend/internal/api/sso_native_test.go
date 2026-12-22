@@ -2120,3 +2120,27 @@ func TestRevokedNativeDeviceTombstoneQuotaKeepsSurvivingDevice(t *testing.T) {
 		t.Fatalf("tombstones for user = %d err=%v, want the cap (100) plus the protected one", n, err)
 	}
 }
+
+// A native setup token outlives a stale org cache: 503, the session kept, and it works
+// again once the cache is fresh.
+func TestNativeSetupTokenKeptThroughStaleOrg(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	provisionMember(t, srv, db, "alice", orgA)
+	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), testKeyringPK(t), "198.51.100.121:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", rec.Code, rec.Body)
+	}
+	binding := func(want int, what string) {
+		t.Helper()
+		if r := nativeSetupRequest(srv, http.MethodPost, "/api/auth/sso/keyring-binding", ex.SetupToken, nil); r.Code != want {
+			t.Fatalf("%s: binding = %d %s, want %d", what, r.Code, r.Body, want)
+		}
+		if _, ok, err := srv.lookupSession(context.Background(), ex.SetupToken); err != nil || !ok {
+			t.Fatalf("%s: setup session dropped: ok=%v err=%v", what, ok, err)
+		}
+	}
+	agePoll(t, db, orgA, time.Hour)
+	binding(http.StatusServiceUnavailable, "stale org cache")
+	setOrg(t, db, orgA, "active", true, `{}`)
+	binding(http.StatusOK, "fresh again")
+}

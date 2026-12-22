@@ -1432,13 +1432,13 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	}
 
 	var (
-		sess        Session
-		epoch       uint64
-		u           users.User
-		uErr        error
-		orgErr      error
-		restoreHeld bool
-		meSnap      *meSnapshot
+		sess       Session
+		epoch      uint64
+		u          users.User
+		uErr       error
+		orgErr     error
+		restoreErr error
+		meSnap     *meSnapshot
 	)
 
 	if snap, usedBatch, err := s.readAuthSnapshotPG(r.Context(), r, cookie.Value, wantMe, wantFilePolicy); usedBatch {
@@ -1464,7 +1464,9 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		if uErr == nil {
 			orgErr = s.evalOrgStatusPG(u.OrgID, snap.org, sess.ExportOnly, now)
 		}
-		restoreHeld = snap.restoreHeld && (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "")
+		if snap.restoreHeld && (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "") {
+			restoreErr = sso.ErrNativeRestoreHold
+		}
 		meSnap = snap.me
 	} else {
 		// A lookup under the read lock (or one database read): the common case is a live session
@@ -1510,23 +1512,30 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 			orgErr = s.orgServe(r.Context(), u.OrgID)
 		}
 		if uErr == nil {
-			restoreHeld = s.requireAccountRestoreReleased(u) != nil
+			restoreErr = s.requireAccountRestoreReleased(u)
 		}
 	}
 
 	// An SSO session lives only as long as the link and the trust settings it
 	// was minted under.
 	ssoStale := sess.SSO.Subject != "" && (u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
-	// Multi mode: the account's org must be served now (tenancy design "Org status"). A
-	// cache that cannot be read answers 503 and keeps the session.
-	if orgErr != nil && !errors.Is(orgErr, tenancy.ErrNotServed) {
-		return AuthContext{}, false, orgErr
-	}
-	if uErr != nil || !u.Active || ssoStale || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil {
+	// Multi mode: the account's org must be served now (tenancy design "Org status"). Only
+	// a definite refusal ends the session: an org not served, or a restore hold in place.
+	// An org cache that cannot be read or is too old (tenancy.ErrStale), or a hold marker
+	// that cannot be read, is temporary: 503, and the session stays.
+	orgUnknown := orgErr != nil && (!errors.Is(orgErr, tenancy.ErrNotServed) || errors.Is(orgErr, tenancy.ErrStale))
+	held := errors.Is(restoreErr, sso.ErrNativeRestoreHold)
+	if uErr != nil || !u.Active || ssoStale || held || s.multiTenant() && u.OrgID == "" || orgErr != nil && !orgUnknown {
 		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
 			return AuthContext{}, false, derr
 		}
 		return AuthContext{}, false, nil
+	}
+	if orgUnknown {
+		return AuthContext{}, false, orgErr
+	}
+	if restoreErr != nil {
+		return AuthContext{}, false, restoreErr
 	}
 
 	// Sliding idle window for active users; IssuedAt is deliberately carried

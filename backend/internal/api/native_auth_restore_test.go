@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -116,6 +117,38 @@ func TestNativeAuthRestoreDeniesSessionsAndPassword(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+// A hold marker that cannot be read is not a hold: the session is refused with 503 and
+// kept, and works once the marker reads again.
+func TestNativeAuthUnreadableHoldKeepsSession(t *testing.T) {
+	dbbackend.SkipOnPostgres(t, "breaks the state directory path; PostgreSQL reads the marker in the auth batch")
+	t.Setenv("STATE_DIR", t.TempDir())
+	s, u := newTestServerWithUser(t)
+	if _, err := s.users.ClearMustChangePassword(u.ID); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	if err := s.startSession(rec, httptest.NewRequest("POST", "/api/auth/login", nil), u.ID); err != nil {
+		t.Fatal(err)
+	}
+	cookie := sessionCookieFrom(rec)
+	markAuthRestoreNative(t, s, u.ID, "both")
+	stateDir := s.stateDir
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.stateDir = filepath.Join(notDir, "state") // Lstat fails with ENOTDIR, not "absent"
+	req := httptest.NewRequest("GET", "/api/mfa/status", nil)
+	req.AddCookie(cookie)
+	if _, ok, err := s.currentUser(req); ok || err == nil {
+		t.Fatalf("unreadable hold marker: ok %v err %v, want 503", ok, err)
+	}
+	s.stateDir = stateDir
+	if _, ok, err := s.currentUser(req); !ok || err != nil {
+		t.Fatalf("session lost to an unreadable hold marker: ok %v err %v", ok, err)
 	}
 }
 

@@ -107,10 +107,18 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
 			authRequestAs(fx.srv, req, fx.a.ID)
 			_, ok, err := fx.srv.currentUser(req)
-			if err != nil {
-				t.Fatal(err)
+			if (err != nil) != c.retry {
+				t.Errorf("session: err %v, want come back later %v", err, c.retry)
 			}
 			got["session"] = ok
+			if c.retry {
+				// Kept, not dropped: the same session works once the cache is fresh.
+				setOrg(t, db, orgA, "active", true, `{}`)
+				if _, ok, err := fx.srv.currentUser(req); !ok || err != nil {
+					t.Errorf("session after a stale cache: ok %v err %v", ok, err)
+				}
+				c.set(t, db)
+			}
 
 			req = httptest.NewRequest(http.MethodGet, "/api/contacts", nil)
 			setDeviceHeaders(req, deviceID, deviceSecret)
@@ -176,7 +184,11 @@ func TestOrgStatusAtSignIn(t *testing.T) {
 	for _, c := range orgCases() {
 		c.set(t, db)
 		rec := signInRecorder(t, srv, idp, claims)
-		if got := sessionCookieFrom(rec) != nil; got != c.served || !c.served && rec.Code != http.StatusForbidden {
+		refused := http.StatusForbidden
+		if c.retry {
+			refused = http.StatusServiceUnavailable
+		}
+		if got := sessionCookieFrom(rec) != nil; got != c.served || !c.served && rec.Code != refused {
 			t.Errorf("%s: status %d, session %v; want session %v", c.name, rec.Code, got, c.served)
 		}
 	}

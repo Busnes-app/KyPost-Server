@@ -271,7 +271,8 @@ var exportOnlyRoutes = map[string]bool{
 }
 
 // orgExportable is nil while org's members may hold an export-only session: the cache
-// knows it, fresh, as deletion_scheduled and enabled for KyPost. The staff org never is.
+// knows it, fresh, as deletion_scheduled and enabled for KyPost, and tenancy.ErrStale
+// when only the freshness fails. The staff org never is.
 func (s *Server) orgExportable(ctx context.Context, org string) error {
 	if !s.multiTenant() || org == s.staffOrg {
 		return tenancy.ErrNotServed
@@ -280,8 +281,11 @@ func (s *Server) orgExportable(ctx context.Context, org string) error {
 	if err != nil {
 		return err
 	}
-	if !o.Fresh(time.Now()) || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
+	if !o.Known || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
 		return tenancy.ErrNotServed
+	}
+	if !o.Fresh(time.Now()) {
+		return tenancy.ErrStale
 	}
 	return nil
 }

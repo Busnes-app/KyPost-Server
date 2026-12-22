@@ -928,6 +928,11 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			orgErr = s.orgServe(context.Background(), org)
 		}
 	}
+	if errors.Is(orgErr, tenancy.ErrStale) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, brand.Name()+" is temporarily unavailable. Try again in a few minutes.", http.StatusServiceUnavailable)
+		return users.User{}, orgErr
+	}
 	if errors.Is(orgErr, tenancy.ErrNotServed) {
 		s.orgRefused("sign_in_org_status", user.ID)
 		http.Error(w, "Access denied: this account is not available right now. Contact support.", http.StatusForbidden)

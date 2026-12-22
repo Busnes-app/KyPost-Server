@@ -829,16 +829,24 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 		orgErr := error(nil)
 		if uerr == nil {
 			orgErr = s.orgServe(r.Context(), u.OrgID)
-			if orgErr != nil && !errors.Is(orgErr, tenancy.ErrNotServed) {
-				writeUnavailable(w)
-				return
-			}
+		}
+		// As currentUser: an unknown org state (unreadable or stale cache) or an unreadable
+		// hold marker is temporary, 503 with the setup session kept; only a definite
+		// refusal ends it.
+		orgUnknown := orgErr != nil && (!errors.Is(orgErr, tenancy.ErrNotServed) || errors.Is(orgErr, tenancy.ErrStale))
+		var restoreErr error
+		if uerr == nil {
+			restoreErr = s.requireAccountRestoreReleased(u)
 		}
 		ssoStale := sess.SSO.Subject == "" || u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch
-		if uerr != nil || !u.Active || ssoStale || s.requireAccountRestoreReleased(u) != nil || u.OrgID == "" || orgErr != nil ||
+		if uerr != nil || !u.Active || ssoStale || errors.Is(restoreErr, sso.ErrNativeRestoreHold) || u.OrgID == "" || orgErr != nil && !orgUnknown ||
 			sess.NativeSetupDeviceID == "" || sess.NativeSetupSecretHash == "" {
 			_ = s.dropSession(r.Context(), tok)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		if orgUnknown || restoreErr != nil {
+			writeUnavailable(w)
 			return
 		}
 		store, serr := s.userStore(u.ID)

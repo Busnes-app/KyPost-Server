@@ -142,21 +142,24 @@ func TestAuthSnapshotPGParity(t *testing.T) {
 		t.Fatalf("cold userStore /api/auth/me mismatch: code=%d got=%#v want=%#v", codeCold, bodyCold, bodyUnbatched)
 	}
 
-	// 3. Stale org cache refuses and drops the session (matching TestOrgStatusOnEverySurface).
+	// 3. A stale org cache answers 503 on both paths and keeps the session (matching
+	// TestOrgStatusOnEverySurface); it works again once the cache is fresh.
 	staleTime := time.Now().Add(-2 * time.Hour).Unix()
 	if _, err := srv.tenancy.Exec(`UPDATE orgs SET polled_at = ? WHERE id = ?`, staleTime, orgA); err != nil {
 		t.Fatal(err)
 	}
-	codeStale, bodyStale := callMeJSON(t, srv, tok)
-	if codeStale != http.StatusOK || bodyStale["authenticated"] != false {
-		t.Fatalf("stale org: status=%d body=%#v, want 200 authenticated=false", codeStale, bodyStale)
+	for _, unbatched := range []bool{false, true} {
+		srv.disableAuthBatchPG = unbatched
+		if code, body := callMeJSON(t, srv, tok); code != http.StatusServiceUnavailable {
+			t.Fatalf("stale org (unbatched %v): status=%d body=%#v, want 503", unbatched, code, body)
+		}
 	}
+	srv.disableAuthBatchPG = false
 	setOrg(t, srv.tenancy, orgA, suitedir.OrgActive, true, `{}`)
 	codeAfterStale, bodyAfterStale := callMeJSON(t, srv, tok)
-	if codeAfterStale != http.StatusOK || bodyAfterStale["authenticated"] != false {
-		t.Fatalf("dropped session survived after stale org refresh: status=%d body=%#v", codeAfterStale, bodyAfterStale)
+	if codeAfterStale != http.StatusOK || bodyAfterStale["authenticated"] != true {
+		t.Fatalf("session lost to a stale org cache: status=%d body=%#v", codeAfterStale, bodyAfterStale)
 	}
-	tok = seedSharedSSOSession(t, srv, fx.a.User, false)
 
 	// 4. Restore hold drops the session immediately.
 	holdDoc := vol.OpenDocument(filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile))
@@ -221,6 +224,21 @@ func TestAuthSnapshotPGParity(t *testing.T) {
 	codeExpMe, bodyExpMe := callMeJSON(t, srv, tokExport)
 	if codeExpMe != http.StatusOK || bodyExpMe["authenticated"] != true || bodyExpMe["exportOnly"] != true {
 		t.Fatalf("export-only on /api/auth/me: %d %#v, want authenticated=true exportOnly=true", codeExpMe, bodyExpMe)
+	}
+	// A stale cache keeps the export-only session too: 503 on both paths, then it works.
+	if _, err := srv.tenancy.Exec(`UPDATE orgs SET polled_at = ? WHERE id = ?`, staleTime, orgB); err != nil {
+		t.Fatal(err)
+	}
+	for _, unbatched := range []bool{false, true} {
+		srv.disableAuthBatchPG = unbatched
+		if code, body := callMeJSON(t, srv, tokExport); code != http.StatusServiceUnavailable {
+			t.Fatalf("export-only, stale org (unbatched %v): status=%d body=%#v, want 503", unbatched, code, body)
+		}
+	}
+	srv.disableAuthBatchPG = false
+	setOrg(t, srv.tenancy, orgB, suitedir.OrgDeletionScheduled, true, `{}`)
+	if code, body := callMeJSON(t, srv, tokExport); code != http.StatusOK || body["exportOnly"] != true {
+		t.Fatalf("export-only session lost to a stale org cache: %d %#v", code, body)
 	}
 
 	// 7. Suspended org drops session immediately.
