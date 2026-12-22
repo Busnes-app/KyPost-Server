@@ -272,6 +272,10 @@ func (s *Server) handleUsersReactivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.activateAccount(r.Context(), before)
+	if err != nil && !errors.Is(err, errCredentialsNotEnded) {
+		writeUserStoreError(w, err)
+		return
+	}
 	if err != nil {
 		s.logger.Error("earlier credentials not ended; account left inactive", "user_id", id, "error", err.Error())
 		http.Error(w, "earlier sign-ins could not be ended, so the user stays deactivated; retry", http.StatusInternalServerError)
@@ -439,12 +443,15 @@ func writeUserStoreError(w http.ResponseWriter, err error) {
 // tokens) and activates only once that has worked, so a failure leaves it
 // inactive and a retry starts over. The check, the clean-up and the write run
 // under one per-user pairing lock, so of two activations at once only the first
-// cleans up and the second finds the account active.
+// cleans up and the second finds the account active. A failure of the clean-up,
+// rather than of the account store, is errCredentialsNotEnded.
 func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User, error) {
 	var current users.User
+	var storeErr error
 	err := s.revokeUserCredentialsHeld(ctx, u, "", false, func() (bool, error) {
 		cur, err := s.users.Get(u.ID)
 		if err != nil {
+			storeErr = err
 			return false, err
 		}
 		current = cur
@@ -460,6 +467,7 @@ func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User,
 	}, func() error {
 		active, err := s.users.Reactivate(u.ID)
 		if err != nil {
+			storeErr = err
 			return err
 		}
 		current = active
@@ -470,6 +478,10 @@ func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User,
 		return nil
 	})
 	if err != nil {
+		// The clean-up reads the account too; one deleted meanwhile is not found.
+		if storeErr == nil && !errors.Is(err, users.ErrNotFound) {
+			err = errors.Join(errCredentialsNotEnded, err)
+		}
 		return users.User{}, err
 	}
 	return current, nil
@@ -479,8 +491,8 @@ func (s *Server) activateAccount(ctx context.Context, u users.User) (users.User,
 // for activateAccount's credential clean-up failing.
 var activationCleanupHook func() error
 
-// errCredentialsNotEnded refuses a role change whose credentials could not be
-// ended first; the role is unchanged.
+// errCredentialsNotEnded refuses a role change or activation whose credentials
+// could not be ended first; the account is unchanged.
 var errCredentialsNotEnded = errors.New("sessions and agent tokens could not be ended")
 
 // changeRole is how a role changes. It first ends u's agent tokens and sessions
@@ -498,6 +510,14 @@ func (s *Server) changeRole(ctx context.Context, u users.User, role users.Role, 
 		if err := s.revokeUserSessions(u.ID, keepToken); err != nil {
 			return users.User{}, errors.Join(errCredentialsNotEnded, err)
 		}
+		if keepToken != "" {
+			if _, err := s.changeSession(ctx, keepToken, func(cur *Session) bool {
+				cur.MovingUntil = time.Now().Add(sessionMoveWait)
+				return true
+			}); err != nil {
+				return users.User{}, errors.Join(errCredentialsNotEnded, err)
+			}
+		}
 		if beforeRoleWriteHook != nil {
 			beforeRoleWriteHook()
 		}
@@ -513,12 +533,19 @@ var beforeRoleWriteHook func()
 // for every delete in cleanUpCredentials failing.
 var credentialCleanupHook func() error
 
+// sessionMoveWait bounds how long changeRole's kept session may wait for
+// moveOwnSession; after it, a session still on the old generation ends.
+const sessionMoveWait = 30 * time.Second
+
+// errSessionMoving is a session between those two: unavailable, not signed out.
+var errSessionMoving = errors.New("the session is moving to a new credential generation")
+
 // moveOwnSession moves the caller's session to u's new credential generation,
 // so an administrator who changed their own role, or a recovery operator whose
-// account it changed, stays signed in. A failure ends it like the others.
+// account it changed, stays signed in. A failure ends it after sessionMoveWait.
 func (s *Server) moveOwnSession(ctx context.Context, token string, u users.User) {
 	if _, err := s.changeSession(ctx, token, func(cur *Session) bool {
-		cur.CredentialGeneration = u.CredentialGeneration
+		cur.CredentialGeneration, cur.MovingUntil = u.CredentialGeneration, time.Time{}
 		return true
 	}); err != nil {
 		s.logger.Error("own session not moved to the new generation", "user_id", u.ID, "error", err.Error())
@@ -562,18 +589,29 @@ func (s *Server) deleteStaleCredentials(ctx context.Context, userID string, gene
 			if json.Unmarshal([]byte(row.Data), &sess) == nil && sess.CredentialGeneration >= generation {
 				continue
 			}
+			if time.Now().Before(sess.MovingUntil) {
+				return errSessionMoving // stays owed
+			}
 			if err := s.shared.DeleteSession(ctx, row.Hash); err != nil {
 				return err
 			}
 		}
 	} else {
+		moving := false
 		s.sessMu.Lock()
 		for token, sess := range s.sessions {
 			if sess.UserID == userID && sess.CredentialGeneration < generation {
+				if time.Now().Before(sess.MovingUntil) {
+					moving = true
+					continue
+				}
 				delete(s.sessions, token)
 			}
 		}
 		s.sessMu.Unlock()
+		if moving {
+			return errSessionMoving // stays owed
+		}
 	}
 	if s.globalStore != nil {
 		return s.globalStore.DeleteStaleAgentTokens(ctx, userID, generation)

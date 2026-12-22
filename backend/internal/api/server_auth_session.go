@@ -85,6 +85,11 @@ type Session struct {
 	// CredentialGeneration is the account's users.User.CredentialGeneration as
 	// mintSession read it; the session is valid only while they are equal.
 	CredentialGeneration uint64 `json:",omitempty"`
+	// MovingUntil is set just before its own administrator's role change writes the
+	// role, and cleared when moveOwnSession has moved it. Until then a stale
+	// generation answers "unavailable" instead of ending the session; it never lets
+	// the session act.
+	MovingUntil time.Time `json:",omitzero"`
 	// revocations is Server.revocations+1 as read before a password sign-in
 	// checked the credential; zero skips the check.
 	revocations uint64
@@ -1573,7 +1578,19 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	}
 	// A session from before a role change or deactivation is over, deleted or not.
 	stale := uErr == nil && sess.CredentialGeneration != u.CredentialGeneration
-	if uErr != nil || !u.Active || ssoStale || stale || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil {
+	over := uErr != nil || !u.Active || ssoStale || restoreHeld || s.multiTenant() && u.OrgID == "" || orgErr != nil
+	if stale && !over {
+		// Read again: this request may have read the session before it was marked
+		// or moved, and the account after its role was written.
+		cur, ok, err := s.lookupSession(r.Context(), cookie.Value)
+		if err != nil {
+			return AuthContext{}, false, err
+		}
+		if ok && (cur.CredentialGeneration != sess.CredentialGeneration || now.Before(cur.MovingUntil)) {
+			return AuthContext{}, false, errSessionMoving
+		}
+	}
+	if over || stale {
 		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
 			return AuthContext{}, false, derr
 		}

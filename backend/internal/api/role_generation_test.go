@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -756,5 +758,117 @@ func TestTableModeSweepAfterOlderReplicaWrite(t *testing.T) {
 	}
 	if err := srv.sweepCredentialCleanup(context.Background()); err != nil {
 		t.Fatalf("with nothing owed the sweep reads account records: %v", err)
+	}
+}
+
+// Between an administrator's own role change and the move of the session they use,
+// a parallel request on that cookie is told to try again and ends nothing, and a
+// sweep leaves the session and the debt. The session never acts meanwhile, every
+// other session of the account is over, and a move that never comes ends this one.
+func TestOwnSessionSurvivesTheGapInARoleChange(t *testing.T) {
+	check := func(t *testing.T, srv *Server) {
+		ctx := context.Background()
+		change := func(name string) (own, other string, u users.User) {
+			t.Helper()
+			before, err := srv.users.Create(ctx, name, "own-gap-password", users.RoleAdmin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			minted, _ := mintSessionForTest(srv, before.ID)
+			own = renameSession(t, srv, minted, name+"-own")
+			signInBeforeRoleWrite(t, func() {
+				minted, _ := mintSessionForTest(srv, before.ID)
+				other = renameSession(t, srv, minted, name+"-other")
+			})
+			// The gap: the role is written, moveOwnSession has not run.
+			if u, err = srv.changeRole(ctx, before, users.RoleUser, own); err != nil {
+				t.Fatal(err)
+			}
+			return own, other, u
+		}
+		me := func(token string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+			r.AddCookie(&http.Cookie{Name: "kypost_session", Value: token})
+			rec := httptest.NewRecorder()
+			srv.handleMe(rec, r)
+			return rec
+		}
+
+		own, other, u := change("gap")
+		if rec := me(own); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "not been signed out") {
+			t.Fatalf("a parallel request in the gap: %d %s", rec.Code, rec.Body.String())
+		}
+		if _, ok := cookieAlive(srv, other); ok || sessionStored(srv, other) {
+			t.Fatal("another session of the account outlived the role change")
+		}
+		if err := srv.sweepCredentialCleanup(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if owed, _ := srv.users.Get(u.ID); !owed.CredentialCleanupPending || !sessionStored(srv, own) {
+			t.Fatalf("a sweep in the gap: still owed %v, session stored %v", owed.CredentialCleanupPending, sessionStored(srv, own))
+		}
+		srv.moveOwnSession(ctx, own, u)
+		if ac, ok := cookieAlive(srv, own); !ok || ac.Role != users.RoleUser {
+			t.Fatalf("the session in use after the change: ok=%v role=%q", ok, ac.Role)
+		}
+
+		own, _, _ = change("stuck-gap")
+		if _, err := srv.changeSession(ctx, own, func(cur *Session) bool {
+			cur.MovingUntil = time.Now().Add(-time.Second)
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cookieAlive(srv, own); ok || sessionStored(srv, own) {
+			t.Fatal("a session that was never moved is still there after the wait")
+		}
+	}
+	t.Run("in memory", func(t *testing.T) { check(t, newTestServer(t)) })
+	t.Run("shared", func(t *testing.T) { a, _ := sharedPair(t); check(t, a) })
+}
+
+// Reactivating reports an account store failure as what it is, and only a failed
+// clean-up as sign-ins that could not be ended.
+func TestReactivateReportsStoreErrors(t *testing.T) {
+	srv := newTestServer(t)
+	admin := srv.mustBootstrapUserID(t)
+	t.Cleanup(func() { activationCleanupHook = nil })
+	reactivate := func(name string, during func(id string) error) *httptest.ResponseRecorder {
+		t.Helper()
+		u, err := srv.users.Create(context.Background(), name, "store-error-password", users.RoleUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.users.Deactivate(u.ID); err != nil {
+			t.Fatal(err)
+		}
+		activationCleanupHook = func() error { return during(u.ID) }
+		r := httptest.NewRequest(http.MethodPost, "/api/users/"+u.ID+"/reactivate", nil)
+		authRequestAs(srv, r, admin)
+		r.SetPathValue("id", u.ID)
+		rec := httptest.NewRecorder()
+		srv.handleUsersReactivate(rec, r)
+		return rec
+	}
+	deleted := reactivate("deleted-meanwhile", func(id string) error {
+		_, err := srv.users.RemoveUsers([]string{id})
+		return err
+	})
+	if deleted.Code != http.StatusNotFound || !strings.Contains(deleted.Body.String(), "user not found") {
+		t.Fatalf("a user deleted meanwhile: %d %s", deleted.Code, deleted.Body.String())
+	}
+	stuck := reactivate("stuck-clean-up", func(string) error { return errors.New("injected clean-up failure") })
+	if stuck.Code != http.StatusInternalServerError || !strings.Contains(stuck.Body.String(), "could not be ended") {
+		t.Fatalf("a failed clean-up: %d %s", stuck.Code, stuck.Body.String())
+	}
+	u, err := srv.users.Get(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srv.configDir, "users.json"), []byte("unreadable"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.activateAccount(context.Background(), u); err == nil || errors.Is(err, errCredentialsNotEnded) {
+		t.Fatalf("an unreadable account store: %v", err)
 	}
 }
