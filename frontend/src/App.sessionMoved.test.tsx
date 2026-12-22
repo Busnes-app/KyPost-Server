@@ -117,3 +117,22 @@ it("does not sign out the account another tab signed in, and keeps its sign-in s
   expect(wipeSeedByScan).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
 });
+
+it("stays on the notice, with its text and Reload, when /api/auth/me then says signed out", async () => {
+  await renderApp(link);
+  expect(await screen.findByDisplayValue("Report", {}, { timeout: 5000 })).toBeTruthy();
+  me = asB;
+  await userEvent.click(await screen.findByRole("button", { name: "Finish setup", hidden: true }));
+  expect((await screen.findAllByText(moved)).length).toBeGreaterThan(0);
+  for (const signedOut of [{ authenticated: false }, null]) {
+    me = signedOut === null ? { userId: "" } : signedOut; // null: a 401 below
+    if (signedOut === null) {
+      vi.mocked(fetch).mockImplementationOnce(async () => json(401, { error: "unauthorized" }));
+    }
+    await userEvent.click(await screen.findByRole("button", { name: "Finish setup", hidden: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+    expect(screen.getByDisplayValue("Report")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Reload" }).length).toBeGreaterThan(0);
+  }
+});

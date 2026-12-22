@@ -85,9 +85,11 @@ const sessionMovedText = "This tab is now signed in as a different account; noth
  * Binds this tab's writes to an account, from /api/auth/me; "" when signed out.
  * A tab bound to one account never becomes another's: given a different one it
  * keeps its binding, so the server keeps refusing its writes, marks the tab
- * moved and answers false.
+ * moved and answers false. A moved tab binds nothing more, not even "" (signed
+ * out): only a reload starts it again, so what it shows stays on screen.
  */
 export function bindSessionUser(id: string): boolean {
+  if (sessionMoved) return false;
   if (sessionUser && id && id !== sessionUser) {
     markSessionMoved();
     return false;

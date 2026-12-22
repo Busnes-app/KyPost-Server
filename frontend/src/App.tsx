@@ -203,6 +203,10 @@ export function App() {
       setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
       return false;
     } catch (e) {
+      // A moved tab stays as it is, notice and Reload included, whatever /me
+      // says now: a sign-in form here could never sign in (every request but
+      // /me is refused until a reload), and it would hide the text on screen.
+      if (sessionMovedNow()) return false;
       // No answer, a 5xx or a 429 says nothing about the session: the server (or its
       // database) is down, and showing the sign-in form would read as "signed out".
       // Only a real refusal is signed out.
