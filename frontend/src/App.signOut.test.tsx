@@ -1,8 +1,8 @@
-// Signing out is done only when the server confirms it (a 2xx, or a 401 saying
-// the session is gone). Any other failure leaves the session possibly live: the
-// tab closes its mail and key but wipes nothing shared and never says signed
-// out, and a flag cookie holding the session's mark makes a reload, or another
-// tab, finish that sign-out and nothing else.
+// Signing out is done only when the server confirms it (a 2xx, or a 401 that
+// /api/auth/me confirms). The tab closes its mail and key at once; any other
+// outcome leaves the session possibly live, so it wipes nothing shared and
+// never says signed out, and a flag cookie holding the session's mark makes a
+// reload, or another tab, finish that sign-out and nothing else.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -43,8 +43,8 @@ const markA = "a".repeat(32);
 const markA2 = "c".repeat(32); // the same person, signed in again
 const asA = { authenticated: true, userId: "user-a", username: "ann", role: "user", sessionMark: markA, encryptionSetup: { required: true } };
 const asB = { authenticated: true, userId: "user-b", username: "bea", role: "user", sessionMark: "b".repeat(32), encryptionSetup: { required: true } };
-let me: Record<string, unknown> | "down";
-let logout: (headers: Record<string, string>) => Response | "down";
+let me: Record<string, unknown> | "down" | 403;
+let logout: (headers: Record<string, string>) => Response | "down" | "never";
 let calls: Call[];
 
 beforeEach(() => {
@@ -62,14 +62,16 @@ beforeEach(() => {
     calls.push({ url, headers });
     if (url === "/api/auth/me") {
       if (me === "down") throw new TypeError("Failed to fetch");
+      if (me === 403) return json(403, { error: "blocked by a proxy" });
       return json(200, me);
     }
     if (url === "/api/auth/logout") {
       const answer = logout(headers);
       if (answer === "down") throw new TypeError("Failed to fetch");
+      if (answer === "never") return new Promise<Response>(() => {});
       return answer;
     }
-    if (me === "down") throw new TypeError("Failed to fetch");
+    if (me === "down" || me === 403) throw new TypeError("Failed to fetch");
     // Like the server: /api/auth/csrf reads the session and checks no account header.
     if (url === "/api/auth/csrf") return json(200, { csrfToken: "csrf" });
     if (headers["X-KyPost-User"] && headers["X-KyPost-User"] !== me.userId) return json(409, { error: "another account", sessionChanged: true });
@@ -126,14 +128,50 @@ for (const [name, failure] of [["a 503", () => json(503, { error: "unavailable" 
   });
 }
 
-it("is signed out on a 401: the session is already gone", async () => {
-  logout = () => json(401, { error: "unauthorized" });
+it("is signed out on a 401 that /api/auth/me confirms", async () => {
+  logout = () => {
+    me = { authenticated: false };
+    return json(401, { error: "unauthorized" });
+  };
   await renderApp();
   await signOut();
   expect(await screen.findByText("Sign-in page")).toBeTruthy();
   expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
   expect(clearDraftSnapshot).toHaveBeenCalledWith("user-a");
   expect(flag()).toBe("");
+});
+
+// A proxy in front can answer 401 while the session lives.
+it("is not signed out on a 401 while /api/auth/me is still signed in", async () => {
+  logout = () => json(401, { error: "unauthorized" });
+  await renderApp();
+  await signOut();
+  expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+  expect(calls.at(-1)?.url).toBe("/api/auth/me");
+  nothingSharedWiped();
+  expect(flag()).toBe(markA);
+});
+
+it("closes the mail at once and says not yet when the sign-out never answers", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    logout = () => "never";
+    await renderApp();
+    expect(await screen.findByText("Mailbox open", {}, { timeout: 5000 })).toBeTruthy();
+    await signOut();
+    expect(await screen.findByText("Signing out…")).toBeTruthy();
+    expect(screen.queryByText("Mailbox open")).toBeNull();
+    expect(clearPGPSession).toHaveBeenCalled();
+    await waitFor(() => expect(logoutCalls()).toHaveLength(1));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+    nothingSharedWiped();
+    expect(flag()).toBe(markA);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("keeps B's key and seed when A's tab fails to sign out after B signed in elsewhere, then touches nothing of B's", async () => {
@@ -146,7 +184,8 @@ it("keeps B's key and seed when A's tab fails to sign out after B signed in else
   nothingSharedWiped();
   logout = (headers) => headers["X-KyPost-User"] === "user-b" ? json(200, { ok: true }) : json(409, { error: "another account", sessionChanged: true });
   await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-  expect((await screen.findAllByText(/This tab is now signed in as a different account/)).length).toBeGreaterThan(0);
+  expect(await screen.findByText("Not signed out.")).toBeTruthy();
+  expect(screen.queryByText("Mailbox open")).toBeNull();
   nothingSharedWiped();
   expect(flag()).toBe("");
 });
@@ -171,7 +210,7 @@ it("never signs out a later sign-in, the same person's included: another mark dr
   nothingSharedWiped();
 });
 
-for (const [name, answer] of [["no answer", "down" as const], ["a signed-in answer without a mark", { ...asA, sessionMark: undefined }]] as const) {
+for (const [name, answer] of [["no answer", "down" as const], ["a 403 from something in front", 403 as const], ["a signed-in answer without a mark", { ...asA, sessionMark: undefined }]] as const) {
   it(`stays on "Not signed out yet" after a reload with ${name}`, async () => {
     document.cookie = `kypost_signout=${markA}; Path=/`;
     me = answer;
@@ -203,4 +242,25 @@ it("does not stay signed out over a live session: it asks again when the tab is 
     document.dispatchEvent(new Event("visibilitychange"));
   });
   expect(await screen.findByText("Mailbox open")).toBeTruthy();
+});
+
+it("closes another open tab of the session being signed out when it is shown", async () => {
+  await renderApp();
+  expect(await screen.findByText("Mailbox open", {}, { timeout: 5000 })).toBeTruthy();
+  document.cookie = `kypost_signout=${"b".repeat(32)}; Path=/`; // another session's: not this tab's
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(screen.getByText("Mailbox open")).toBeTruthy();
+  document.cookie = `kypost_signout=${markA}; Path=/`; // a sign-out of this tab's session, unfinished
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+  expect(screen.queryByText("Mailbox open")).toBeNull();
+  expect(clearPGPSession).toHaveBeenCalled();
+  nothingSharedWiped();
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  expect(logoutCalls()[0].headers["X-KyPost-Session"]).toBe(markA);
 });

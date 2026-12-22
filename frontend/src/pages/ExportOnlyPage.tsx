@@ -1,7 +1,7 @@
 import { AuthContext, type AuthState } from "../auth";
 import { useState } from "react";
 import { requestSignOut } from "../app/signOut";
-import { SignOutPending } from "../components/SignOutPending";
+import { SignOutPending, type SignOutScreen } from "../components/SignOutPending";
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
 import { forgetHostedKeyring, wipeSeedByScan } from "../lib/hostedKeyring";
@@ -15,16 +15,21 @@ import { MailExport } from "../settings/sections/MailExport";
  * scheduled for deletion): the server answers only the export routes, so nothing else is shown.
  */
 export function ExportOnlyPage({ auth }: { auth: AuthState }) {
-  const [notYet, setNotYet] = useState(false);
-  // Signed out only once the server confirms it (app/signOut.ts).
+  const [screen, setScreen] = useState<SignOutScreen | "">("");
+  // Signed out only once the server confirms it (app/signOut.ts). The export
+  // closes at once: in an outage the answer can take a while.
   async function signOut() {
+    setScreen("signing");
     const result = await requestSignOut(auth.sessionMark ?? "");
     // Refused: another tab signed this browser in as someone else, or again.
-    // Their session, key and sign-in seed stay; SessionMovedNotice offers Reload.
-    if (result === "refused") return;
+    // Their session, key and sign-in seed stay; nothing is signed out.
+    if (result === "refused") {
+      setScreen("moved");
+      return;
+    }
     // Not confirmed: the session may be live, so nothing shared is wiped.
     if (result === "notYet") {
-      setNotYet(true);
+      setScreen("notYet");
       return;
     }
     // The hosted key, any held sign-in seed and the autosaved draft go with the
@@ -33,7 +38,7 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
     await Promise.all([forgetHostedKeyring(), wipeSeedByScan()]).catch(() => {});
     window.location.assign("/login");
   }
-  if (notYet) return <SignOutPending onRetry={signOut} />;
+  if (screen) return <SignOutPending screen={screen} onRetry={signOut} />;
   return (
     <main className="ky-auth">
       <div className="ky-auth-theme" />

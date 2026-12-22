@@ -110,7 +110,7 @@ describe("App for an export-only session", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
     await waitFor(() => expect(postJSON).toHaveBeenCalledTimes(1));
-    await new Promise((r) => setTimeout(r, 0));
+    expect(await screen.findByText("Not signed out.")).toBeTruthy(); // the export stays closed
     expect(assign).not.toHaveBeenCalled();
     expect(wipeSeedByScan).not.toHaveBeenCalled();
     expect(forgetHostedKeyring).not.toHaveBeenCalled();
@@ -155,23 +155,37 @@ describe("App for an export-only session", () => {
     vi.unstubAllGlobals();
   });
 
-  it("is signed out on a 401: the session is already gone", async () => {
-    const assign = vi.fn();
-    vi.stubGlobal("location", { ...window.location, assign });
-    getJSON.mockImplementation(async (url: string) => {
-      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
-      if (url === "/api/mailboxes") return { mailboxes: [] };
-      return { folders: [] };
+  // Something in front of KyPost can answer 401 while the session lives: only
+  // /api/auth/me saying signed out confirms it.
+  for (const [after, signedOut] of [[{ authenticated: false }, true], [{ authenticated: true, userId: "u1", exportOnly: true, sessionMark: "0f".repeat(16) }, false]] as const) {
+    it(`on a 401 is ${signedOut ? "signed out when /me says so" : "not signed out yet while /me is still signed in"}`, async () => {
+      const assign = vi.fn();
+      vi.stubGlobal("location", { ...window.location, assign });
+      let signingOut = false;
+      getJSON.mockImplementation(async (url: string) => {
+        if (url === "/api/auth/me") return signingOut ? after : { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true, sessionMark: "0f".repeat(16) };
+        if (url === "/api/mailboxes") return { mailboxes: [] };
+        return { folders: [] };
+      });
+      postJSON.mockImplementation(async () => {
+        signingOut = true;
+        throw Object.assign(new HttpError("unauthorized"), { status: 401 });
+      });
+      render(
+        <MemoryRouter initialEntries={["/settings/account?tab=export"]}>
+          <App />
+        </MemoryRouter>
+      );
+      fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+      if (signedOut) {
+        await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
+        expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
+      } else {
+        expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+        expect(assign).not.toHaveBeenCalled();
+        expect(wipeSeedByScan).not.toHaveBeenCalled();
+      }
+      vi.unstubAllGlobals();
     });
-    postJSON.mockImplementation(async () => { throw Object.assign(new HttpError("unauthorized"), { status: 401 }); });
-    render(
-      <MemoryRouter initialEntries={["/settings/account?tab=export"]}>
-        <App />
-      </MemoryRouter>
-    );
-    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
-    await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
-    expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
-    vi.unstubAllGlobals();
-  });
+  }
 });

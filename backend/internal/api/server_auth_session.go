@@ -912,8 +912,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// A sign-out naming a session (its mark) ends only that one: a page that
 	// began signing out an earlier session, retried after this browser signed
 	// in again, the same person included, ends nothing. Without the header
-	// (devices, older pages) it works as before.
-	if want := r.Header.Get(sessionMarkHeader); want != "" && (err != nil || subtle.ConstantTimeCompare([]byte(sessionMark(c.Value)), []byte(want)) != 1) {
+	// (devices, older pages), or without a session to compare, it works as
+	// before: with no session cookie nobody is signed in to protect.
+	if want := r.Header.Get(sessionMarkHeader); want != "" && err == nil && subtle.ConstantTimeCompare([]byte(sessionMark(c.Value)), []byte(want)) != 1 {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "this tab's sign-in has ended or changed; nothing was signed out", "sessionChanged": true})
 		return
 	}

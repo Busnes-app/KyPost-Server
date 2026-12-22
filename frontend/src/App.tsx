@@ -1,7 +1,7 @@
 import { LoginLoader } from "./LoginLoader";
 import { type DragEvent, type MouseEvent as ReactMouseEvent, type ReactElement, lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
-import { bindSessionUser, deleteJSON, getJSON, HttpError, isSessionChanged, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, sessionMovedNow, toErrorMessage } from "./api/client";
+import { bindSessionUser, deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, sessionMovedNow, toErrorMessage } from "./api/client";
 import { AuthContext, type AuthState } from "./auth";
 import { ExportOnlyPage } from "./pages/ExportOnlyPage";
 import { AppRail, loadSuiteApps, type SuiteApp } from "./components/AppRail";
@@ -9,7 +9,7 @@ import { calendarOrigin } from "./lib/meetingLink";
 import { chatOrigin } from "./api/kymessage";
 import { ComposeWindow } from "./components/ComposeWindow";
 import { SessionMovedNotice } from "./components/SessionMovedNotice";
-import { SignOutPending } from "./components/SignOutPending";
+import { SignOutPending, type SignOutScreen } from "./components/SignOutPending";
 import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlag } from "./app/signOut";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
@@ -98,8 +98,9 @@ export function App() {
   const [auth, setAuth] = useState<(AuthState & { locallySignedOut?: boolean }) | null>(null);
   // The session lookup got no answer, a 5xx or a 429: not signed out, unavailable.
   const [unavailable, setUnavailable] = useState(false);
-  // A sign-out the server has not confirmed (app/signOut.ts): "Not signed out yet".
-  const [signOutPending, setSignOutPending] = useState(false);
+  // A sign-out under way or not confirmed (app/signOut.ts), or refused because
+  // this browser signed in again since: each replaces the whole app.
+  const [signOutState, setSignOutState] = useState<"" | SignOutScreen>("");
   const [retrying, setRetrying] = useState(false);
   const [stillUnavailable, setStillUnavailable] = useState(false);
   // The caller's mailboxes and the selected one ("" is the primary); see app/mailboxes.ts.
@@ -211,7 +212,6 @@ export function App() {
       setUnavailable(false);
       if (pending && next.authenticated && next.sessionMark === pending) {
         if (!bindSessionUser(next.userId ?? "")) return false;
-        setSignOutPending(true);
         setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
         await signOutNow(next.userId ?? "", pending);
         return false;
@@ -220,7 +220,7 @@ export function App() {
         clearSignOutFlag();
         if (!next.authenticated) void forgetKeyring(); // signed out meanwhile: its key goes too
       }
-      setSignOutPending(false);
+      setSignOutState("");
       // Another account in this tab's cookie leaves the tab as it is, refused
       // and showing SessionMovedNotice, until it is reloaded.
       if (!bindSessionUser(next.authenticated ? (next.userId ?? "") : "")) {
@@ -239,20 +239,21 @@ export function App() {
       // says now: a sign-in form here could never sign in (every request but
       // /me is refused until a reload), and it would hide the text on screen.
       if (sessionMovedNow()) return false;
+      // With a sign-out unfinished, only a definite "signed out" (a 200 saying
+      // so, above) ends it: KyPost answers /me with no error status of its own,
+      // so a 401, 403 or 404 here comes from something in front of it.
+      if (signOutFlag()) {
+        setSignOutState("notYet");
+        return false;
+      }
       // No answer, a 5xx or a 429 says nothing about the session: the server (or its
       // database) is down, and showing the sign-in form would read as "signed out".
-      // Only a real refusal is signed out. With a sign-out unfinished, it stays so.
+      // Only a real refusal is signed out.
       if (!(e instanceof HttpError) || e.status >= 500 || e.status === 429) {
-        if (signOutFlag()) {
-          setSignOutPending(true);
-          return false;
-        }
         setUnavailable(true);
         return true;
       }
       setUnavailable(false);
-      clearSignOutFlag();
-      setSignOutPending(false);
       void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
       bindSessionUser("");
       setAuth({ authenticated: false });
@@ -457,6 +458,7 @@ export function App() {
   // the account only once the server confirms it (app/signOut.ts).
   async function signOutNow(userId: string, mark: string) {
     setSignOutFlag(mark); // first: a reload from here on finishes this sign-out
+    closeForSignOut("signing"); // at once: in an outage the answer can take a while
     // Drop this browser's push subscription BEFORE the session goes away.
     // The DELETE route requires a live session, so doing it afterwards would
     // 401 and leave the row in place — and a web-push subscription is not
@@ -469,20 +471,19 @@ export function App() {
       // Refused (409): this browser is signed in as someone else, or signed in
       // again, since. Nothing is signed out or wiped, since that session and
       // any sign-in seed it holds are not this tab's; the tab is marked moved
-      // and shows SessionMovedNotice with Reload.
-      setSignOutPending(false);
+      // and says so with Reload. The mail stays closed; compose text is in the
+      // tab's draft snapshot, offered again after a reload as this account.
+      setSignOutState("moved");
       return;
     }
     if (result === "notYet") {
-      // Not confirmed: the session may be live. This tab's mail and decrypted
-      // key close; what other tabs share (the cached hosted key, sign-in seeds,
-      // the draft snapshot) and the tab's binding stay until it is confirmed.
-      clearPGPSession();
-      chooseMailbox("");
-      setSignOutPending(true);
+      // Not confirmed: the session may be live. What other tabs share (the
+      // cached hosted key, sign-in seeds, the draft snapshot) and the tab's
+      // binding stay until it is confirmed.
+      setSignOutState("notYet");
       return;
     }
-    setSignOutPending(false);
+    setSignOutState("");
     authCall.current++; // a /me answer still on its way is about the account signed out
     chooseMailbox("");
     setMailboxNotice("");
@@ -511,19 +512,31 @@ export function App() {
     setAuth({ authenticated: false, locallySignedOut: true });
   }
 
-  // A signed-out page must not stay up over a live session: when the tab is
-  // shown or focused again (another tab may have signed in meanwhile), it asks
-  // once more and opens the app if the browser is signed in.
-  const recheckSignedOut = useEffectEvent(() => {
+  // This tab's mail and decrypted key close; the screen replaces the app.
+  function closeForSignOut(screen: SignOutScreen) {
+    clearPGPSession();
+    chooseMailbox("");
+    setSignOutState(screen);
+  }
+
+  // When the tab is shown or focused again: a signed-out page must not stay up
+  // over a live session (another tab may have signed in meanwhile), so it asks
+  // once more and opens the app if the browser is signed in; an open mailbox
+  // whose session another tab is signing out (the flag holds its mark) closes.
+  const signedOutPage = auth !== null && !auth.authenticated && !auth.exportOnly && !signOutState;
+  const openMark = auth?.authenticated && !signOutState ? (auth.sessionMark ?? "") : "";
+  const recheckOnShow = useEffectEvent(() => {
+    if (openMark && signOutFlag() === openMark) closeForSignOut("notYet");
+    if (!signedOutPage) return;
     getJSON<AuthState>("/api/auth/me").then((next) => {
       if (next.authenticated) void loadAuth();
     }, () => {});
   });
-  const signedOutPage = auth !== null && !auth.authenticated && !auth.exportOnly && !signOutPending;
+  const watchOnShow = signedOutPage || openMark !== "";
   useEffect(() => {
-    if (!signedOutPage) return;
+    if (!watchOnShow) return;
     const onShow = () => {
-      if (document.visibilityState !== "hidden") recheckSignedOut();
+      if (document.visibilityState !== "hidden") recheckOnShow();
     };
     document.addEventListener("visibilitychange", onShow);
     window.addEventListener("focus", onShow);
@@ -531,7 +544,7 @@ export function App() {
       document.removeEventListener("visibilitychange", onShow);
       window.removeEventListener("focus", onShow);
     };
-  }, [signedOutPage]);
+  }, [watchOnShow]);
 
   async function installPwa() {
     const prompt = pwaInstallPrompt;
@@ -723,11 +736,11 @@ export function App() {
 
 
 
-  if (signOutPending) {
+  if (signOutState) {
     // A tab that knows its session tries the sign-out again; one reloaded
     // while the server was unreachable first asks which session it holds.
     const retry = auth?.sessionMark ? () => signOutNow(auth.userId ?? "", auth.sessionMark ?? "") : loadAuth;
-    return <SignOutPending onRetry={retry} />;
+    return <SignOutPending screen={signOutState} onRetry={retry} />;
   }
 
   if (unavailable) {

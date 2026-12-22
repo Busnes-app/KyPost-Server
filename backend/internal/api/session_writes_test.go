@@ -153,4 +153,14 @@ func TestSignOutEndsOnlyTheMarkedSession(t *testing.T) {
 	if rec := send(http.MethodPost, "/api/auth/logout", "first-sign-in", ""); rec.Code != http.StatusOK {
 		t.Fatalf("a sign-out without a mark: %d %s", rec.Code, rec.Body.String())
 	}
+	// No session cookie: a marked sign-out has nobody else to protect and
+	// ends as one without a mark. (The route answers 401 before this for a
+	// browser; the handler is reached without a cookie only by other sign-ins.)
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	req.Header.Set("X-KyPost-Session", first)
+	rec := httptest.NewRecorder()
+	f.srv.handleLogout(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Set-Cookie"), "kypost_session=;") {
+		t.Fatalf("a marked sign-out without a session cookie: %d %s", rec.Code, rec.Body.String())
+	}
 }
