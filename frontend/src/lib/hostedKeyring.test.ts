@@ -25,6 +25,13 @@ const memStore: KeyringStore = {
 };
 vi.mock("../ky-ui/keyring.js", async (original) => ({ ...(await original<object>()), openKeyringStore: () => memStore }));
 
+// The engine's chunk fetch failing (offline, or an old tab after a deploy), as engineModule reports it.
+const engine = vi.hoisted(() => ({ fails: false }));
+vi.mock("./pgpEngine", async (original) => {
+  const real = await original<typeof import("./pgpEngine")>();
+  return { ...real, engineModule: () => (engine.fails ? Promise.reject(new real.PgpEngineLoadError()) : real.engineModule()) };
+});
+
 type Call = { path: string; body: Record<string, unknown> };
 let calls: Call[];
 let user: PGPBootstrap;
@@ -68,7 +75,7 @@ const loc = { origin: "https://mail.example.test", pathname: "/read", search: ""
 
 beforeEach(() => {
   vi.resetModules();
-  calls = []; binding = null; failPqc = false; failClient = false;
+  calls = []; binding = null; failPqc = false; failClient = false; engine.fails = false;
   seeds.clear(); kekRecord = undefined; store.clear(); loc.hash = ""; loc.replace.mockClear();
   user = { hasIdentity: false, protection: "", fingerprint: "", keyId: "", publicKey: "", keySource: "", createdAt: "", wrappedPrivateKey: "", unlockRequired: false,
     canDecryptServerSide: false, migrationAvailable: false, signerKeys: [], suggestedUserIDs: ["member@example.test"], displayName: "Member", pgpRevision: 0 };
@@ -144,6 +151,23 @@ describe("hosted keyring", () => {
     const reopened = await parseKeyring(vault.requireUnlockedKeyMaterial());
     expect(reopened.activeKeys.map((k) => k.info.version).sort()).toEqual([4, 6]);
     expect((await import("./pgpSession")).pgpSessionState().unlocked).toBe(true);
+  });
+
+  it("stops on the engine's own message, claiming and saving nothing, when the engine cannot load; a later try finishes", async () => {
+    const { mod } = await handoff();
+    engine.fails = true;
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "retry", message: "The encryption engine could not load. Check your connection and reload the page." });
+    // Nothing spent or half-written: no binding claimed, the seed kept, no key cached or sent.
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/oidc/login"]);
+    expect(seeds.size).toBe(1);
+    expect(kekRecord).toBeUndefined();
+    expect(loc.replace).toHaveBeenCalledTimes(1); // the sign-in only, no restart
+
+    engine.fails = false;
+    await mod.retryHostedSetup(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/oidc/login", "/api/auth/sso/keyring-binding", "/api/pgp/identity/client", "/api/pgp/identity/pqc"]);
   });
 
   it("goes straight to the retry screen after a failure between the two writes, with no restart", async () => {
@@ -258,6 +282,34 @@ describe("hosted keyring", () => {
     expect(kekRecord).toBeDefined();
     await mod.forgetHostedKeyring();
     expect(kekRecord).toBeUndefined();
+  });
+
+  it("wipes a held sign-in seed on sign-out", async () => {
+    const { startHostedSignIn, wipeSeedByScan } = await import("./hostedKeyring");
+    await startHostedSignIn("/read", ISSUER);
+    expect(seeds.size).toBe(1);
+    await wipeSeedByScan();
+    expect(seeds.size).toBe(0);
+  });
+
+  it("sweeps only expired seeds at start, so a sign-in in flight still completes, and creates no database to do it", async () => {
+    const databases = vi.fn(async () => [{ name: "ky-kypost-keyring", version: 1 }]);
+    vi.stubGlobal("indexedDB", { databases });
+    const old = { keyring_pk: "abandoned", seed: new Uint8Array(32).fill(7), expiresAt: Date.now() - 1 };
+    const { mod } = await handoff();
+    // Left by an abandoned sign-in after this one began (starting one sweeps them too).
+    seeds.set(old.keyring_pk, old);
+    await mod.sweepExpiredSeeds();
+    expect([...seeds.keys()]).toEqual([String(calls[0].body.keyring_pk)]);
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(kekRecord).toBeDefined();
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
+
+    // No keyring database in this browser: nothing is opened, so nothing is created.
+    databases.mockResolvedValueOnce([]);
+    seeds.set(old.keyring_pk, old);
+    await mod.sweepExpiredSeeds();
+    expect(seeds.has("abandoned")).toBe(true);
   });
 
   it("aborts a sign-in whose authorize URL names another origin or key", async () => {

@@ -25,6 +25,7 @@
 
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from "@hpke/core";
 import { validateKeyringSnapshot } from "./pgpKeyring";
+import { engineModule } from "./pgpEngine";
 
 /** Seconds per code bucket. Matches GET /api/pgp/qr/token's TTL deliberately. */
 export const CODE_BUCKET_SECONDS = 120;
@@ -403,7 +404,7 @@ async function sealHpkePayload(
   const rawKey = decodeRawKey(publicKeyB64);
   if (version === 6) {
     if (rawKey.length !== 1216) throw new Error("v6 requires an X-Wing device key");
-    const bridge = await (await import("./pgpEngineWasm")).loadBridge();
+    const bridge = await (await engineModule()).loadBridge();
     const payload = new TextEncoder().encode(plaintext);
     let out;
     try { out = bridge.xwingSeal({ publicKey: rawKey, info: envelopeAad(deviceId, pgpFingerprint, version), plaintext: payload }); }
@@ -503,7 +504,7 @@ export async function openDeviceEnvelope({ envelope, version, privateKey, device
   }
   const info = envelopeAad(deviceId, fingerprint, version);
   if (version === 6) {
-    const bridge = await (await import("./pgpEngineWasm")).loadBridge();
+    const bridge = await (await engineModule()).loadBridge();
     const out = bridge.xwingOpen({ seed: privateKey, enc, ct, info });
     if (out.error) throw new Error(out.error);
     if (!isBridgeBytes(out.plaintext)) throw new Error("Invalid X-Wing bridge response");

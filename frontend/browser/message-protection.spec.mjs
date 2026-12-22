@@ -50,6 +50,16 @@ async function prepare(page) {
     const data = await r.json();
     return Object.values(data.byTab ?? {}).flat().filter((m) => /@example\.test>?$/.test(m.sender)).length;
   }), { message: `waiting for ${want} fixture messages to be listed`, timeout: 180_000, intervals: [2_000, 5_000] }).toBeGreaterThanOrEqual(want);
+
+  // A listed message is labelled afterwards, about three a second on a cold
+  // server; until then it sits in Uncategorized rather than in the tab a test
+  // opens, so whichever test ran first used to fail. Wait for every one.
+  await expect.poll(async () => page.evaluate(async () => {
+    const r = await fetch('/api/inbox?limit=500&bodies=0');
+    if (!r.ok) return -1;
+    const data = await r.json();
+    return (data.byTab?.Uncategorized ?? []).filter((m) => /@example\.test>?$/.test(m.sender)).length;
+  }), { message: 'waiting for every fixture message to be labelled', timeout: 180_000, intervals: [2_000, 5_000] }).toBe(0);
 }
 
 /** Opening an encrypted message asks for the vault; this answers it. */

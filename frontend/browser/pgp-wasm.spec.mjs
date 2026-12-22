@@ -3,14 +3,15 @@
 // loads, runs it on openpgp.js-made v4 history and the RFC 9980 fixtures,
 // and checks the module is sent precompressed and fails cleanly.
 import { test, expect } from '@playwright/test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { engineChunk } from './setup.mjs';
 
-const assets = new URL('../dist/assets/', import.meta.url);
-const chunk = '/assets/' + readdirSync(assets).find((f) => /^pgpEngineWasm-.*\.js$/.test(f));
 const fx = (name) => readFileSync(new URL(`../../testdata/openpgp-v6/${name}`, import.meta.url), 'utf8');
 const ring = JSON.parse(readFileSync(new URL('../../testdata/pgp-keyring-v1.json', import.meta.url), 'utf8'));
 
 test.beforeEach(({}, info) => test.skip(info.project.name !== 'light-1280', 'engine behaviour does not depend on theme or width'));
+let chunk;
+test.beforeEach(() => { chunk = engineChunk(); });
 
 async function openApp(page) {
   const violations = [];
@@ -100,6 +101,27 @@ for (const [name, fault] of [['missing', (route) => route.fulfill({ status: 404,
   });
 }
 
+// The engine's JS chunk itself: dropped by a flaky connection, or gone after a
+// deploy (404 on every try). The app's own import goes through engineModule,
+// which turns any failure into PgpEngineLoadError ("...reload the page"),
+// tested in pgpEngine.load.test.ts. What only a browser shows is that a
+// failed module fetch is not remembered: the next import asks again, so the
+// app recovers once the chunk is back. Routed before the app loads, so a
+// successful early load cannot hide the failure.
+for (const [name, fault] of [['dropped', (route) => route.abort('connectionreset')], ['missing', (route) => route.fulfill({ status: 404, body: '' })]]) {
+  test(`a ${name} engine chunk fails each import without hanging, and loads once it is back`, async ({ page }) => {
+    let asked = 0;
+    await page.route(`**${chunk}`, (route) => { asked++; return fault(route); });
+    await openApp(page);
+    const load = () => page.evaluate((chunk) => import(chunk).then((m) => typeof m.wasmEngine.generate, (e) => `failed: ${e.name}`), chunk);
+    expect(await load()).toMatch(/^failed: /);
+    const before = asked;
+    expect(await load()).toMatch(/^failed: /);
+    expect(asked, 'a failed chunk is fetched again, not answered from a cached failure').toBe(before + 1);
+    await page.unroute(`**${chunk}`);
+    expect(await load()).toBe('function');
+  });
+}
 
 test('X-Wing v6 device envelopes run under the app-shell CSP', async ({ page }) => {
   const { violations, csp } = await openApp(page);
