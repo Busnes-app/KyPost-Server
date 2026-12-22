@@ -9,6 +9,9 @@ import type { SignatureSettings } from "../api/signatures";
 // saved draft, and it follows a From change unless the user edited it.
 
 vi.mock("../api/client", () => ({
+  isSessionChanged: (e: { status?: number; body?: { sessionChanged?: boolean } }) => e?.status === 409 && e.body?.sessionChanged === true,
+  sessionMovedNow: () => false,
+  subscribeSessionMoved: () => () => {},
   HttpError: class HttpError extends Error {},
   postJSON: vi.fn(),
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),

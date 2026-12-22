@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
@@ -44,14 +45,43 @@ import (
 // this mainly overlaps IMAP fetch latency across users.
 const maxConcurrentUserTicks = 4
 
+type configStamp struct {
+	size     int64
+	revision int64
+	mod      time.Time
+	ino      uint64
+	table    bool
+	ok       bool
+}
+
+func configStampOf(ctx context.Context, path string) configStamp {
+	if rev, table, err := vol.OpenDocument(path).TableRevision(ctx); table {
+		return configStamp{revision: rev, table: true, ok: err == nil}
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return configStamp{}
+	}
+	st, _ := fi.Sys().(*syscall.Stat_t)
+	if st == nil {
+		return configStamp{}
+	}
+	return configStamp{size: fi.Size(), mod: fi.ModTime(), ino: st.Ino, ok: true}
+}
+
 // Poller polls every active user's mailbox each tick. Global config (scan
 // interval, rate-limit policy, labels, redaction) is shared; IMAP
 // credentials, checkpoint/processed state, tuning prompt, and notification
 // preferences are loaded per user.
 type Poller struct {
-	cfg     config.Config
-	cfgMu   sync.RWMutex
-	cfgPath string
+	cfg             config.Config
+	cfgMu           sync.RWMutex
+	cfgPath         string
+	cfgStamp        configStamp
+	cfgGen          uint64
+	onConfigUpdated func(config.Config)
+	cbMu            sync.Mutex
+	notifiedGen     uint64
 
 	log   *logging.Logger
 	users *users.Store
@@ -416,8 +446,23 @@ func (p *Poller) userContactsStore(userID string) (*contacts.Store, error) {
 }
 
 func (p *Poller) SetConfigPath(path string) {
+	trimmed := strings.TrimSpace(path)
+	var stamp configStamp
+	if trimmed != "" {
+		stamp = configStampOf(context.Background(), trimmed)
+	}
 	p.cfgMu.Lock()
-	p.cfgPath = strings.TrimSpace(path)
+	p.cfgPath = trimmed
+	p.cfgStamp = stamp
+	p.cfgMu.Unlock()
+}
+
+// SetOnConfigUpdated registers a listener invoked whenever UpdateConfig commits
+// a new config, keeping a process's passive local sorter in step with an elected
+// daemon poller across config reloads.
+func (p *Poller) SetOnConfigUpdated(fn func(config.Config)) {
+	p.cfgMu.Lock()
+	p.onConfigUpdated = fn
 	p.cfgMu.Unlock()
 }
 
@@ -712,6 +757,17 @@ func (p *Poller) TriggerUnreadSweep() {
 // never took effect until restart).
 func (p *Poller) UpdateConfig(cfg config.Config) {
 	p.cfgMu.Lock()
+	if !p.commitConfigLocked(cfg) {
+		p.cfgMu.Unlock()
+		return
+	}
+	p.cfgMu.Unlock()
+	p.notifyConfigUpdated()
+}
+
+// commitConfigLocked installs cfg under p.cfgMu, refusing if redaction patterns
+// do not compile. Returns true if committed.
+func (p *Poller) commitConfigLocked(cfg config.Config) bool {
 	patternsChanged := !slices.Equal(p.cfg.Redaction.Patterns, cfg.Redaction.Patterns)
 	if patternsChanged {
 		re, err := redaction.New(cfg.Redaction.Patterns)
@@ -722,14 +778,31 @@ func (p *Poller) UpdateConfig(cfg config.Config) {
 			// rebuild never retried, and redaction silently kept enforcing the
 			// OLD set while the API reported the new one as live — a privacy
 			// control failing open and quietly.
-			p.log.Error("refusing config update: redaction patterns do not compile", "error", err.Error())
-			p.cfgMu.Unlock()
-			return
+			if p.log != nil {
+				p.log.Error("refusing config update: redaction patterns do not compile", "error", err.Error())
+			}
+			return false
 		}
 		p.redaction = re
 	}
 	p.cfg = cfg
-	p.cfgMu.Unlock()
+	p.cfgGen++
+	return true
+}
+
+// notifyConfigUpdated delivers the latest committed config to onConfigUpdated
+// in strictly monotonic generation order without holding cfgMu across the call.
+func (p *Poller) notifyConfigUpdated() {
+	p.cbMu.Lock()
+	defer p.cbMu.Unlock()
+	p.cfgMu.RLock()
+	cfg, cb, gen := p.cfg, p.onConfigUpdated, p.cfgGen
+	p.cfgMu.RUnlock()
+	if cb == nil || gen <= p.notifiedGen {
+		return
+	}
+	cb(cfg)
+	p.notifiedGen = gen
 }
 
 func (p *Poller) currentConfig() config.Config {
@@ -1345,6 +1418,35 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
 			p.outOfOfficeReply(ctx, uc, msg, ownAddress)
 		}
+		// Messages already sorted at import (rules and labels applied in their
+		// storing transaction) skip header re-checks, embedding/LLM rate quota,
+		// and handleMessage's classification path: record once, notify once, drop.
+		if mail, ok := uc.mail.(importVerdicts); ok && !msg.ParseError {
+			id, _ := strconv.ParseInt(strings.TrimSpace(msg.ID), 10, 64)
+			v, found, verr := mail.ImportVerdict(ctx, id)
+			if verr != nil {
+				res.failed++
+				p.settleFailure(uc, msg, &retryableErr{err: verr}, &res)
+				continue
+			}
+			if found {
+				if err := ctx.Err(); err != nil {
+					p.log.Info("shutdown requested, deferring remaining emails", "user_id", uc.id)
+					res.deferFrom(messages[i:])
+					break
+				}
+				messageCtx, messageCancel := context.WithTimeout(ctx, perMessageTimeout)
+				err = p.recordImportVerdict(messageCtx, uc, mail, v, &msg, true)
+				messageCancel()
+				if err != nil {
+					res.failed++
+					p.settleFailure(uc, msg, err, &res)
+				} else {
+					res.processed++
+				}
+				continue
+			}
+		}
 		if headersErr != nil {
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
 			if res.ledgerErr == nil {
@@ -1782,8 +1884,14 @@ func (p *Poller) notifyMessageTooLarge(uc userCtx, msg imapadapter.Message) erro
 func (p *Poller) reloadConfigIfNeeded() {
 	p.cfgMu.RLock()
 	path := p.cfgPath
+	previous := p.cfgStamp
+	prevGen := p.cfgGen
 	p.cfgMu.RUnlock()
 	if strings.TrimSpace(path) == "" {
+		return
+	}
+	stamp := configStampOf(context.Background(), path)
+	if stamp.table && previous.table && stamp.revision < previous.revision {
 		return
 	}
 	next, err := config.Load(path)
@@ -1791,22 +1899,82 @@ func (p *Poller) reloadConfigIfNeeded() {
 		p.log.Error("failed to reload config for poll tick", "error", err.Error())
 		return
 	}
-	p.UpdateConfig(next)
+	p.cfgMu.Lock()
+	if p.cfgPath != path || p.cfgGen != prevGen || p.cfgStamp != previous {
+		p.cfgMu.Unlock()
+		return
+	}
+	if !p.commitConfigLocked(next) {
+		p.cfgMu.Unlock()
+		return
+	}
+	if stamp.ok {
+		p.cfgStamp = stamp
+	}
+	p.cfgMu.Unlock()
+	p.notifyConfigUpdated()
+}
+
+// reloadConfigIfChanged reloads cfgPath only when its table revision or file
+// identity changed since startup or the last reload. Rechecks the observed
+// revision/generation under cfgMu before committing so concurrent reloads can
+// never reinstall older settings. Read/parse failures keep the current config.
+func (p *Poller) reloadConfigIfChanged(ctx context.Context) {
+	p.cfgMu.RLock()
+	path := p.cfgPath
+	previous := p.cfgStamp
+	prevGen := p.cfgGen
+	p.cfgMu.RUnlock()
+	if path == "" || ctx.Err() != nil {
+		return
+	}
+	stamp := configStampOf(ctx, path)
+	if !stamp.ok || stamp == previous {
+		return
+	}
+	if stamp.table && previous.table && stamp.revision <= previous.revision {
+		return
+	}
+	next, err := config.LoadContext(ctx, path)
+	if err != nil {
+		if p.log != nil {
+			p.log.Error("config.yaml changed but could not be read; keeping the settings in use", "error", err.Error())
+		}
+		return
+	}
+	p.cfgMu.Lock()
+	if p.cfgPath != path || p.cfgGen != prevGen || p.cfgStamp != previous {
+		p.cfgMu.Unlock()
+		return
+	}
+	if next.Timezone == "" {
+		next.Timezone = p.cfg.Timezone
+	}
+	if len(next.Labels.Allowlist) == 0 {
+		next.Labels.Allowlist = p.cfg.Labels.Allowlist
+	}
+	if !p.commitConfigLocked(next) {
+		p.cfgMu.Unlock()
+		return
+	}
+	p.cfgStamp = stamp
+	p.cfgMu.Unlock()
+	p.notifyConfigUpdated()
 }
 
 func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.Message) error {
 	if msg.ParseError {
 		return imapadapter.ErrMalformedMIME
 	}
-	// Sorted at import, before the seal: record that verdict, and run nothing again.
-	if mail, ok := uc.mail.(importVerdicts); ok && (msg.PGPEncrypted || p.orgGate != nil) {
+	// Sorted at import: record that verdict, notify once, and run nothing again.
+	if mail, ok := uc.mail.(importVerdicts); ok {
 		id, _ := strconv.ParseInt(strings.TrimSpace(msg.ID), 10, 64)
 		v, found, err := mail.ImportVerdict(ctx, id)
 		if err != nil {
 			return &retryableErr{err: err}
 		}
 		if found {
-			return p.recordImportVerdict(ctx, uc, mail, v, true)
+			return p.recordImportVerdict(ctx, uc, mail, v, &msg, true)
 		}
 	}
 	if uc.encryptIncoming && !msg.PGPEncrypted && !msg.TooLarge {

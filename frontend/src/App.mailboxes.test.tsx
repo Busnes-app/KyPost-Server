@@ -237,11 +237,14 @@ describe("webmail mailbox switcher", () => {
     click.mockRestore();
   });
 
-  it("keeps the primary's attachment a plain link", async () => {
+  it("keeps the primary's attachment a plain link, naming the tab's account", async () => {
     const user = userEvent.setup();
     renderApp();
     await user.click(await screen.findByText("Primary inbox"));
-    expect((await screen.findByRole("link", { name: /plan\.pdf/ })).getAttribute("href")).toContain("/api/mail/attachment?");
+    const href = (await screen.findByRole("link", { name: /plan\.pdf/ })).getAttribute("href") ?? "";
+    expect(href).toContain("/api/mail/attachment?");
+    // The browser fetches it without headers; the server refuses it once another account holds the cookie.
+    expect(new URL(href, "http://x").searchParams.get("kypostUser")).toBe("u1");
   });
 
   it("opens a draft in the mailbox it was read from even after a switch during its fetch", async () => {

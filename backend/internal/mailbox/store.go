@@ -608,13 +608,14 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 			return 0, err
 		}
 	}
-	// Only sealed deliveries carry a verdict. Hosted keyless deliveries can also
-	// carry one when their body and subject are stored under the org key.
+	// Apply an import-time verdict to sealed deliveries, hosted deliveries (keyed,
+	// keyless, or pre-encrypted), and same-cell local deliveries; other plaintext
+	// deliveries stay the poller's.
 	verdict, sorted := verdictFor(ctx, s.owner)
 	// A keyless owner's mail in multi mode: body to object storage whatever its size and
 	// the subject sealed, both under the org data key, so no row holds it in plaintext.
 	atRest := !sealed && s.objects != nil && (gateway != "" || imported != nil)
-	sorted = sorted && (sealed || atRest && verdict.Hosted) && gateway != "" && folder == "INBOX"
+	sorted = sorted && (sealed || verdict.Hosted || gateway == LocalDeliveryGateway) && gateway != "" && folder == "INBOX"
 	stored, pending, err := s.stash(ctx, raw, atRest)
 	if err != nil {
 		return 0, err
@@ -717,8 +718,35 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		}
 	}
 	if sorted {
-		if folder, err = applyVerdictTx(ctx, tx, id, at, verdict); err != nil {
-			return 0, err
+		verdict.Plaintext = verdict.Plaintext && !sealed && s.objects == nil
+		if gateway == LocalDeliveryGateway {
+			// Same-cell local delivery must never fail because writing its optional
+			// label or verdict failed: isolate the verdict writes behind a savepoint
+			// and fall back to storing the message unlabelled in INBOX for the poller.
+			if _, err = tx.ExecContext(ctx, "SAVEPOINT apply_verdict"); err != nil {
+				return 0, err
+			}
+			nextFolder, verr := applyVerdictTx(ctx, tx, id, at, verdict)
+			if verr != nil {
+				if ctx.Err() != nil {
+					return 0, verr
+				}
+				if _, rerr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT apply_verdict"); rerr != nil {
+					return 0, rerr
+				}
+				if _, rerr := tx.ExecContext(ctx, "RELEASE SAVEPOINT apply_verdict"); rerr != nil {
+					return 0, rerr
+				}
+			} else {
+				if _, rerr := tx.ExecContext(ctx, "RELEASE SAVEPOINT apply_verdict"); rerr != nil {
+					return 0, rerr
+				}
+				folder = nextFolder
+			}
+		} else {
+			if folder, err = applyVerdictTx(ctx, tx, id, at, verdict); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if err = pending.name(ctx, tx, id); err != nil {

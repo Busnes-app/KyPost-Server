@@ -1,18 +1,21 @@
 import { LoginLoader } from "./LoginLoader";
 import { type DragEvent, type MouseEvent as ReactMouseEvent, type ReactElement, lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
-import { deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, toErrorMessage } from "./api/client";
+import { bindSessionUser, deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, sessionMovedNow, toErrorMessage } from "./api/client";
 import { AuthContext, type AuthState } from "./auth";
 import { ExportOnlyPage } from "./pages/ExportOnlyPage";
 import { AppRail, loadSuiteApps, type SuiteApp } from "./components/AppRail";
 import { calendarOrigin } from "./lib/meetingLink";
 import { chatOrigin } from "./api/kymessage";
 import { ComposeWindow } from "./components/ComposeWindow";
+import { SessionMovedNotice } from "./components/SessionMovedNotice";
+import { SignOutPending, type SignOutScreen } from "./components/SignOutPending";
+import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlags } from "./app/signOut";
 import { useCompose } from "./hooks/useCompose";
 import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
 import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
-import { wipeSeedByScan } from "./lib/hostedKeyring";
+import { finishSignOutWipe, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -95,6 +98,9 @@ export function App() {
   const [auth, setAuth] = useState<(AuthState & { locallySignedOut?: boolean }) | null>(null);
   // The session lookup got no answer, a 5xx or a 429: not signed out, unavailable.
   const [unavailable, setUnavailable] = useState(false);
+  // A sign-out under way or not confirmed (app/signOut.ts), or refused because
+  // this browser signed in again since: each replaces the whole app.
+  const [signOutState, setSignOutState] = useState<"" | SignOutScreen>("");
   const [retrying, setRetrying] = useState(false);
   const [stillUnavailable, setStillUnavailable] = useState(false);
   // The caller's mailboxes and the selected one ("" is the primary); see app/mailboxes.ts.
@@ -184,19 +190,66 @@ export function App() {
     await loadAuth();
   }
 
+  // Each /api/auth/me call, and each sign-out, gets a number; an answer to a
+  // call since superseded is ignored, so a late answer about the account
+  // signed out cannot bind, or mark moved, a tab now signed in as another.
+  const authCall = useRef(0);
+
   // Reports whether KyPost is still unavailable.
   async function loadAuth(): Promise<boolean> {
+    const call = ++authCall.current;
     try {
       const next = await getJSON<AuthState>("/api/auth/me");
+      if (call !== authCall.current) return false;
+      // A signed-in answer must name its account: without one, this tab's
+      // requests would name none and nothing could refuse them.
+      if (next.authenticated && !next.userId) throw new Error("the sign-in answer names no account");
+      // An unfinished sign-out (signOutFlags) is finished for the session it
+      // names, and only that one. The marks of other sessions, which this
+      // browser no longer holds, are dropped: those read here, not one another
+      // tab adds meanwhile. A signed-in answer without a mark cannot tell, so
+      // it stays unfinished.
+      const pending = signOutFlags();
+      if (pending.length && next.authenticated && !next.sessionMark) throw new Error("the sign-in answer names no session");
+      setUnavailable(false);
+      if (next.authenticated && next.sessionMark && pending.includes(next.sessionMark)) {
+        if (!bindSessionUser(next.userId ?? "")) return false;
+        setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
+        await signOutNow(next.userId ?? "", next.sessionMark);
+        return false;
+      }
+      if (pending.length) {
+        pending.forEach(clearSignOutFlag);
+        if (!next.authenticated) void forgetKeyring(); // signed out meanwhile: its key goes too
+      }
+      // Signed out: what a sign-out here left unwiped goes now (finishSignOutWipe).
+      if (!next.authenticated) void finishSignOutWipe();
+      setSignOutState("");
+      // Another account in this tab's cookie leaves the tab as it is, refused
+      // and showing SessionMovedNotice, until it is reloaded.
+      if (!bindSessionUser(next.authenticated ? (next.userId ?? "") : "")) {
+        return false;
+      }
       // Before the first render of a mail page, so its first request already follows the selection.
       const restored = next.authenticated && next.userId ? loadMailboxSelection(next.userId) : "";
       selectMailbox(restored);
       setSelectedMailbox(restored);
-      setUnavailable(false);
       // An export-only session reaches nothing but the export: signed out everywhere else.
       setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
       return false;
     } catch (e) {
+      if (call !== authCall.current) return false;
+      // A moved tab stays as it is, notice and Reload included, whatever /me
+      // says now: a sign-in form here could never sign in (every request but
+      // /me is refused until a reload), and it would hide the text on screen.
+      if (sessionMovedNow()) return false;
+      // With a sign-out unfinished, only a definite "signed out" (a 200 saying
+      // so, above) ends it: KyPost answers /me with no error status of its own,
+      // so a 401, 403 or 404 here comes from something in front of it.
+      if (signOutFlags().length) {
+        setSignOutState("notYet");
+        return false;
+      }
       // No answer, a 5xx or a 429 says nothing about the session: the server (or its
       // database) is down, and showing the sign-in form would read as "signed out".
       // Only a real refusal is signed out.
@@ -206,6 +259,7 @@ export function App() {
       }
       setUnavailable(false);
       void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
+      bindSessionUser("");
       setAuth({ authenticated: false });
       return false;
     }
@@ -396,41 +450,115 @@ export function App() {
   }
 
   async function logout() {
-    try {
-      // Drop this browser's push subscription BEFORE the session goes away.
-      // The DELETE route requires a live session, so doing it afterwards would
-      // 401 and leave the row in place — and a web-push subscription is not
-      // tied to the session, so the previous user's mail notifications would
-      // keep arriving on a shared browser indefinitely.
-      await unsubscribeThisDevice();
-      await postJSON<{ ok: boolean }>("/api/auth/logout", {});
-    } finally {
-      chooseMailbox("");
-      setMailboxNotice("");
-      // Drop the unwrapped private key with the session. Leaving it in memory
-      // after logout would let the next person at this browser read mail.
-      clearPGPSession();
-      void forgetKeyring();
-      // A sign-in seed still held here (an abandoned or unfinished hosted
-      // sign-in) goes with the session too. Only on this explicit sign-out: a
-      // refused session can also be another tab mid sign-in, whose seed must last.
-      void wipeSeedByScan();
-      // Same reasoning for the security page's re-auth: it is keyed to the
-      // username, so a second sign-in as someone else could not inherit it, but
-      // signing back in as the SAME user within the window would have walked
-      // straight past a gate whose whole subject is who is sitting here.
-      clearReauth();
-      // Drop the autosaved compose buffer with the session, for the same
-      // reason: the next person at this browser must not read it.
-      if (auth?.userId) {
-        clearDraftSnapshot(auth.userId);
-      }
-      // A held send's copy for reopening is the same kind of buffer. The
-      // server still holds and sends it.
-      compose.resetHeldSends();
-      setAuth({ authenticated: false, locallySignedOut: true });
+    // The cookie is another account's now: signing out would sign that one out.
+    if (sessionMovedNow()) {
+      window.location.reload();
+      return;
     }
+    await signOutNow(auth?.userId ?? "", auth?.sessionMark ?? "");
   }
+
+  // signOutNow ends the session named by mark and wipes this browser's copy of
+  // the account only once the server confirms it (app/signOut.ts).
+  async function signOutNow(userId: string, mark: string) {
+    setSignOutFlag(mark); // first: a reload from here on finishes this sign-out
+    closeForSignOut("signing"); // at once: in an outage the answer can take a while
+    // Drop this browser's push subscription BEFORE the session goes away.
+    // The DELETE route requires a live session, so doing it afterwards would
+    // 401 and leave the row in place — and a web-push subscription is not
+    // tied to the session, so the previous user's mail notifications would
+    // keep arriving on a shared browser indefinitely. Bounded: in an outage
+    // it must not hold back the sign-out itself.
+    await Promise.race([unsubscribeThisDevice(), new Promise((resolve) => setTimeout(resolve, 3000))]);
+    const result = await requestSignOut(mark);
+    if (result === "refused") {
+      // Refused (409): this browser is signed in as someone else, or signed in
+      // again, since. Nothing is signed out or wiped, since that session and
+      // any sign-in seed it holds are not this tab's; the tab is marked moved
+      // and says so with Reload. The mail stays closed; compose text is in the
+      // tab's draft snapshot, offered again after a reload as this account.
+      setSignOutState("moved");
+      return;
+    }
+    if (result === "notYet") {
+      // Not confirmed: the session may be live. What other tabs share (the
+      // cached hosted key, sign-in seeds, the draft snapshot) and the tab's
+      // binding stay until it is confirmed.
+      setSignOutState("notYet");
+      return;
+    }
+    setSignOutState("");
+    authCall.current++; // a /me answer still on its way is about the account signed out
+    chooseMailbox("");
+    setMailboxNotice("");
+    // Drop the unwrapped private key with the session. Leaving it in memory
+    // after logout would let the next person at this browser read mail.
+    clearPGPSession();
+    // Same reasoning for the security page's re-auth: it is keyed to the
+    // username, so a second sign-in as someone else could not inherit it, but
+    // signing back in as the SAME user within the window would have walked
+    // straight past a gate whose whole subject is who is sitting here.
+    clearReauth();
+    // Drop the autosaved compose buffer with the session, for the same
+    // reason: the next person at this browser must not read it.
+    if (userId) {
+      clearDraftSnapshot(userId);
+    }
+    // A held send's copy for reopening is the same kind of buffer. The
+    // server still holds and sends it.
+    compose.resetHeldSends();
+    // An open compose window and its attachments close before the binding
+    // goes, so nothing can show or autosave them under the next account.
+    compose.closeComposeWindow();
+    bindSessionUser("");
+    setAuth({ authenticated: false, locallySignedOut: true });
+    // The cached hosted key, and any sign-in seed still held here (an
+    // abandoned or unfinished hosted sign-in), go with the session, before the
+    // page navigates away (wipeForSignOut: at most 3 s; the next page retries
+    // what did not finish). Seeds only on this explicit sign-out: a refused
+    // session can also be another tab mid sign-in, whose seed must last.
+    await wipeForSignOut();
+    // Then a fresh page, so nothing else of the account signed out stays in
+    // memory (an open message, a search, contacts, any screen's state) for
+    // whoever signs in next in this tab. signedOut keeps a hosted sign-in
+    // from starting again by itself.
+    window.location.assign("/login?signedOut=1");
+  }
+
+  // This tab's mail and decrypted key close; the screen replaces the app.
+  function closeForSignOut(screen: SignOutScreen) {
+    clearPGPSession();
+    chooseMailbox("");
+    setSignOutState(screen);
+  }
+
+  // When the tab is shown or focused again: a signed-out page must not stay up
+  // over a live session (another tab may have signed in meanwhile), so it asks
+  // once more and, if the browser is signed in, reloads: a fresh page, with
+  // nothing in memory from the account signed out here; an open mailbox
+  // whose session another tab is signing out (the flag holds its mark) closes.
+  const signedOutPage = auth !== null && !auth.authenticated && !auth.exportOnly && !signOutState;
+  const openMark = auth?.authenticated && !signOutState ? (auth.sessionMark ?? "") : "";
+  const recheckOnShow = useEffectEvent(() => {
+    if (openMark && signOutFlags().includes(openMark)) closeForSignOut("notYet");
+    if (!signedOutPage) return;
+    getJSON<AuthState>("/api/auth/me").then((next) => {
+      if (next.authenticated) window.location.reload();
+    }, () => {});
+  });
+  const watchOnShow = signedOutPage || openMark !== "";
+  useEffect(() => {
+    if (!watchOnShow) return;
+    const onShow = () => {
+      if (document.visibilityState !== "hidden") recheckOnShow();
+    };
+    document.addEventListener("visibilitychange", onShow);
+    window.addEventListener("focus", onShow);
+    return () => {
+      document.removeEventListener("visibilitychange", onShow);
+      window.removeEventListener("focus", onShow);
+    };
+  }, [watchOnShow]);
 
   async function installPwa() {
     const prompt = pwaInstallPrompt;
@@ -621,6 +749,13 @@ export function App() {
 
 
 
+
+  if (signOutState) {
+    // A tab that knows its session tries the sign-out again; one reloaded
+    // while the server was unreachable first asks which session it holds.
+    const retry = auth?.sessionMark ? () => signOutNow(auth.userId ?? "", auth.sessionMark ?? "") : loadAuth;
+    return <SignOutPending screen={signOutState} onRetry={retry} />;
+  }
 
   if (unavailable) {
     return (
@@ -1044,6 +1179,7 @@ export function App() {
         {/* One boundary for every lazy page. The fallback is deliberately
             quiet: the chunks are same-origin and small, and a spinner that
             flashes for 30 ms is worse than nothing. */}
+        <SessionMovedNotice />
         {mailboxNotice && onReadPage ? (
           <p className="notice notice-warning" role="alert">
             {mailboxNotice}{" "}

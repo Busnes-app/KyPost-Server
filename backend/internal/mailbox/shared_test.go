@@ -678,3 +678,57 @@ func TestPrepareSharedFenceWaitIsBounded(t *testing.T) {
 		t.Fatalf("preparing once the lock is free: %v", err)
 	}
 }
+
+// On shared_v2 PostgreSQL, a failing label/verdict write inside a local-delivery
+// Import must roll back only its savepoint (clearing PostgreSQL's 25P02 aborted
+// subtransaction state) and commit the message unlabelled in INBOX.
+func TestSharedLocalImportFailingVerdictWriteStillStoresUnlabelled(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx := context.Background()
+	mbx := "mbxVerdictFail"
+	s := sharedStore(t, mbx)
+	client, err := mailbox.NewClient(s, "b@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(mailbox.SetApplyVerdictHookForTest(func(_ context.Context, exec func(string) error) error {
+		return exec("INSERT INTO kypost_mail.nonexistent_verdict_fail_table VALUES (1)")
+	}))
+
+	verdict := mailbox.Verdict{
+		Folder: "Archive",
+		Seen:   true,
+		Label:  "Primary",
+		Labels: []string{"Primary"},
+		Detail: "sorted at import",
+		Hosted: true,
+	}
+	id, err := s.Import(
+		mailbox.WithVerdicts(ctx, map[mailbox.Owner]mailbox.Verdict{owner(mbx): verdict}),
+		mailbox.Receipt{
+			Gateway:    mailbox.LocalDeliveryGateway,
+			Delivery:   "shared-fail-verdict:0",
+			Sender:     "a@example.org",
+			Recipients: []mailbox.Recipient{{Address: "b@example.org", Generation: 1}},
+		},
+		bytes.NewReader(msg("verdict-fail", "body")),
+	)
+	if err != nil {
+		t.Fatalf("shared local Import failed on verdict write error: %v", err)
+	}
+
+	inbox, err := s.List(ctx, "INBOX", 0, 10)
+	if err != nil || len(inbox) != 1 || inbox[0].ID != id {
+		t.Fatalf("shared INBOX = %+v, err=%v; want message %d in INBOX", inbox, err, id)
+	}
+	if inbox[0].Seen || len(inbox[0].Labels) != 0 {
+		t.Fatalf("partial verdict leaked on shared_v2: seen=%v labels=%v", inbox[0].Seen, inbox[0].Labels)
+	}
+	if _, hasVerdict, err := client.ImportVerdict(ctx, id); err != nil || hasVerdict {
+		t.Fatalf("unexpected shared import verdict after rollback: has=%v err=%v", hasVerdict, err)
+	}
+	if hasReceipt, err := s.HasReceipt(ctx, mailbox.LocalDeliveryGateway, "shared-fail-verdict:0"); err != nil || !hasReceipt {
+		t.Fatalf("shared local receipt missing: has=%v err=%v", hasReceipt, err)
+	}
+}
