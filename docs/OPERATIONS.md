@@ -65,7 +65,8 @@ refuses a start without it in most cases, not in all.
    monitors and `psql` out of the database. PgBouncer may stay: the command waits
    10 seconds for what it or a stopped process leaves behind, so it needs a short
    `server_lifetime` for this database. That closes no session a running process
-   still holds. If one is left, the refusal names its user, application and age.
+   still holds. If one is left, the refusal names its user, its age and, if it is a
+   known one, its application. KyPost's servers have an empty one.
 2. With the cell's own environment, keys and image version, run
    `kypost-server fence-restored-database`. It changes nothing, prints a report
    and exits non-zero. Keep the report: it lists the access the next step removes.
@@ -141,7 +142,9 @@ which only goes up. Running processes check it every minute and raise it about
 every five minutes, first in the database and then in the bucket. A database whose
 mark is below the bucket's has lost what it had already stored: it was restored.
 Then `--mode server`, `--mode daemon` and `receiving serve` refuse to start before
-they open a store, and one that is already running stops within about a minute
+they open a store. A running process also reads the mark on every new database
+connection, before anything else uses it. PostgreSQL ends every connection when it is
+restored, so the process does nothing on the restored database and stops
 (`/readyz` turns 503 first). The log line says how far back the database is and
 names the command. Kubernetes starts the process again and again; it never becomes
 ready, and the line is also in the container's termination message.
@@ -153,7 +156,10 @@ What the check cannot detect:
 - a restore to a time before this version first ran, if the bucket never got a mark;
 - a mark that was deleted from the bucket, or a restored copy that is started with
   another bucket or prefix;
-- commands an operator runs by hand: they do not check.
+- commands an operator runs by hand: they do not check. `receiving bind` and
+  `receiving accept`, which the SMTP engine runs itself without a receiving server, do;
+- a dump loaded into the database without ending its connections: a running process
+  notices within about a minute.
 
 So run the command after every restore, also when KyPost would start.
 

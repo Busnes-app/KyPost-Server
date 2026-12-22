@@ -53,7 +53,7 @@ func startReplica(ctx context.Context, d runDeps, role string) (id string, relea
 	}
 	// Registered above, so from here fence-restored-database sees this process's session;
 	// while it runs, no other one gets past this line.
-	if err = d.store.Serialized(ctx, "role:"+worker.RoleRestore, func(context.Context) error { return nil }); err != nil {
+	if err = awaitRestoreRun(ctx, d.store); err != nil {
 		release()
 		return "", nil, err
 	}
@@ -82,6 +82,12 @@ func startReplica(ctx context.Context, d runDeps, role string) (id string, relea
 		return "", nil, err
 	}
 	return id, release, nil
+}
+
+// awaitRestoreRun returns once no fence-restored-database is at work: a server process goes
+// through it before it listens or works.
+func awaitRestoreRun(ctx context.Context, st *state.Store) error {
+	return st.Serialized(ctx, "role:"+worker.RoleRestore, func(context.Context) error { return nil })
 }
 
 // assertVolumeFree is MH7's start check in table mode: the config and state roots resolve to

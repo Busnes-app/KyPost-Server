@@ -7,7 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -39,7 +43,11 @@ func (e restoredError) Error() string {
 // restoreGuard compares the database's restore mark with the bucket's (state.RestoreMark).
 // The bucket is always read first: a mark that is in it was committed before, so a database
 // that lost nothing is never below it, however many processes raise it.
-type restoreGuard struct{ objects *vol.Object }
+type restoreGuard struct {
+	objects *vol.Object
+	// seen is the highest mark this process knows to be committed in the database.
+	seen atomic.Int64
+}
 
 // checkRestored refuses a hosted server process on a restored database, before it opens a
 // store. It returns nil without object storage or PostgreSQL. A bucket that does not answer
@@ -58,7 +66,7 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	g := &restoreGuard{objects}
+	g := &restoreGuard{objects: objects}
 	bucket, err := objects.RestoreMark(ctx)
 	if err != nil || bucket == 0 {
 		return g, err // no mark anywhere yet: watch creates it
@@ -91,6 +99,7 @@ func checkRestored(ctx context.Context) (*restoreGuard, error) {
 	if mark < bucket {
 		return nil, restoredError{mark, bucket}
 	}
+	g.seen.Store(mark)
 	return g, nil
 }
 
@@ -104,6 +113,7 @@ func (g *restoreGuard) accept(ctx context.Context, st *state.Store) error {
 	if err != nil {
 		return err
 	}
+	g.seen.Store(mark)
 	return g.objects.SetRestoreMark(ctx, mark)
 }
 
@@ -121,26 +131,70 @@ func (g *restoreGuard) tick(ctx context.Context, st *state.Store, age time.Durat
 		return err
 	case mark < bucket:
 		return restoredError{mark, bucket}
-	case mark > bucket:
+	}
+	g.seen.Store(mark) // only tick runs beside checkConnection, so it never goes down
+	if mark > bucket {
 		return g.objects.SetRestoreMark(ctx, mark)
 	}
 	return nil
 }
 
-// watch ticks now and every minute for as long as the process runs. A database that is
-// restored underneath it ends the returned context; ended turns that into the run's error.
+// checkConnection refuses a new connection to a database below the last mark this process
+// saw in it. It asks no bucket: another process may have raised the mark since the last tick,
+// which is within what restoreMarkAge lets go unnoticed until the next one.
+func (g *restoreGuard) checkConnection(ctx context.Context, c *pgx.Conn) error {
+	seen := g.seen.Load() // before the query: what was seen by now was committed by now
+	if seen == 0 {
+		return nil
+	}
+	schema, _, err := dbbackend.SchemaName(filepath.Join(config.StateDir(), "state.db"))
+	if err != nil {
+		return err
+	}
+	var mark int64
+	err = c.QueryRow(ctx, `SELECT value::bigint FROM `+dbbackend.QuoteIdent(schema)+`.meta WHERE key=$1`, state.MetaRestoreMark).Scan(&mark)
+	var pg *pgconn.PgError
+	if errors.Is(err, pgx.ErrNoRows) || errors.As(err, &pg) && pg.Code == "42P01" {
+		mark, err = 0, nil // no mark, or no such store
+	}
+	if err == nil && mark < seen {
+		return restoredError{mark, seen}
+	}
+	return err
+}
+
+// watch ticks now and every minute for as long as the process runs, and checks every database
+// connection it opens in between. PostgreSQL has to end all of them to be restored, so from
+// the first statement on, whoever sends it (a role's work, a request, an import), nothing acts
+// on a restored database. That ends the returned context; ended makes it the run's error.
+//
+// ponytail: a dump loaded into the running database keeps the connections, so the next tick
+// finds it; a hosted cell is restored with pgBackRest, which cannot do that.
 func (g *restoreGuard) watch(ctx context.Context, st *state.Store) (watched context.Context, ended func(error) error) {
 	if g == nil {
 		return ctx, func(err error) error { return err }
 	}
 	ctx, stop := context.WithCancelCause(ctx)
+	stopped := func(err error) bool {
+		var restored restoredError
+		if !errors.As(err, &restored) {
+			return false
+		}
+		if ctx.Err() == nil {
+			slog.Error("stopping: " + restored.Error())
+		}
+		stop(restored)
+		return true
+	}
+	dbbackend.CheckConnections(func(ctx context.Context, c *pgx.Conn) error {
+		err := g.checkConnection(ctx, c)
+		stopped(err)
+		return err
+	})
 	go func() {
 		for {
 			err := g.tick(ctx, st, restoreMarkAge)
-			var restored restoredError
-			if errors.As(err, &restored) {
-				slog.Error("stopping: " + restored.Error())
-				stop(restored)
+			if stopped(err) {
 				return
 			}
 			if err != nil && ctx.Err() == nil {

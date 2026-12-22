@@ -767,8 +767,12 @@ func OnlySession(ctx context.Context, name string) error {
 		var which string
 		// Background workers have no role; a pooler or a monitor counts as somebody else.
 		// Name and age tell a running server from a login lookup that is about to go; a role that
-		// may not see them gets NULL and unknown.
-		if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT format('%s %L since %s', usename, application_name, COALESCE(date_trunc('second', now() - backend_start)::text, 'unknown')), '; '), '') FROM pg_stat_activity
+		// may not see them gets NULL and unknown. Any client picks its own name, so only known
+		// ones are printed; KyPost's servers set none.
+		if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT format('%s %s since %s', usename, CASE
+  WHEN application_name IN ('', 'pgbouncer', 'psql', 'postgres_exporter') THEN quote_literal(application_name)
+  WHEN application_name LIKE 'fence-restored-database-%' THEN 'fence-restored-database'
+  WHEN application_name IS NULL THEN 'unknown' ELSE 'another application' END, COALESCE(date_trunc('second', now() - backend_start)::text, 'unknown')), '; '), '') FROM pg_stat_activity
  WHERE datname = current_database() AND usesysid IS NOT NULL AND application_name IS DISTINCT FROM ?`, name).Scan(&others, &which); err != nil {
 			return scrub(err, current().url)
 		}

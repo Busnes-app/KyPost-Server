@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -139,19 +140,22 @@ func TestFenceRestoredCommand(t *testing.T) {
 			t.Fatalf("%q: %v\n%s", c.args, err, out)
 		}
 	}
-	other, err := sql.Open("pgx", fresh)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	if err := other.Ping(); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := run(confirmed...); err == nil || !regexp.MustCompile(`1 other sessions are connected .*: \S+ '' since \d\d:\d\d:\d\d\)`).MatchString(out) {
-		t.Fatalf("beside another session: %v\n%s", err, out)
-	}
-	if err := other.Close(); err != nil {
-		t.Fatal(err)
+	// Any client picks its own name, so only a known one is repeated.
+	for name, said := range map[string]string{"": "''", "psql": "'psql'", "do as I say": "another application"} {
+		other, err := sql.Open("pgx", fresh+"&application_name="+url.QueryEscape(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Close()
+		if err := other.Ping(); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := run(confirmed...); err == nil || !regexp.MustCompile(`1 other sessions are connected .*: \S+ `+said+` since \d\d:\d\d:\d\d\)`).MatchString(out) {
+			t.Fatalf("beside another session (%q): %v\n%s", name, err, out)
+		}
+		if err := other.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if held, started := held(); held || started != 0 {
 		t.Fatalf("a refused run changed something: held %v, %d runs audited", held, started)

@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
+	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
 // Run 6a P3: on a multi replica `receiving init` creates the PostgreSQL-held buffer,
@@ -204,6 +207,7 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 	}
 
 	stop()
+	receivingStartsKeepToTheRestoreMark(t)
 
 	// The owner-only check stays.
 	if err := os.Chmod(dir, 0o750); err != nil {
@@ -211,5 +215,91 @@ func TestReceivingInitMultiOnPostgres(t *testing.T) {
 	}
 	if _, _, err := replica(); err == nil || !strings.Contains(err.Error(), "owner-only") {
 		t.Fatal("a group-readable receiving directory was accepted:", err)
+	}
+}
+
+// receivingStartsKeepToTheRestoreMark starts both forms of the receiving server while a
+// fence-restored-database is at work: neither listens before it ends. On a restored database
+// neither starts, and the command the SMTP engine runs without a server refuses too.
+func receivingStartsKeepToTheRestoreMark(t *testing.T) {
+	fakeBucketEnv(t)
+	t.Setenv("LOG_DIR", t.TempDir())
+	t.Cleanup(func() { dbbackend.CheckConnections(nil) })
+	st, err := state.New(config.StateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const address = "127.0.0.1:32526"
+	forms := map[string]struct{ args, dial []string }{
+		"socket": {nil, []string{"unix", receivingSocket()}},
+		"tls":    {[]string{"--tls", address}, []string{"tcp", address}},
+	}
+	for name, f := range forms {
+		listens := func() bool {
+			c, err := net.DialTimeout(f.dial[0], f.dial[1], time.Second)
+			if err == nil {
+				_ = c.Close()
+			}
+			return err == nil
+		}
+		ended := make(chan error, 1)
+		if won, err := st.WithLock(t.Context(), "role:"+worker.RoleRestore, func(context.Context) error {
+			go func() { ended <- runReceivingServe(f.args) }()
+			for range 20 {
+				select {
+				case err := <-ended:
+					return fmt.Errorf("ended: %w", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+				if listens() {
+					return errors.New("listens during the run")
+				}
+			}
+			return nil
+		}); err != nil || !won {
+			t.Fatal(name, won, err)
+		}
+		for wait := time.Now(); !listens(); time.Sleep(50 * time.Millisecond) {
+			select {
+			case err := <-ended:
+				t.Fatal(name, "after the run:", err)
+			default:
+			}
+			if time.Since(wait) > 20*time.Second {
+				t.Fatal(name, "does not listen after the run")
+			}
+		}
+		// It listens, so it handles the signal.
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-ended; err != nil {
+			t.Fatal(name, "end:", err)
+		}
+		dbbackend.CheckConnections(nil)
+	}
+
+	g, err := checkRestored(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark, err := st.RestoreMark(t.Context())
+	if err != nil || mark == 0 {
+		t.Fatal("the servers left no mark:", mark, err)
+	}
+	if err := g.objects.SetRestoreMark(t.Context(), mark+600); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range forms {
+		if err := runReceivingServe(f.args); !errors.As(err, new(restoredError)) {
+			t.Error(name, "on a restored database:", err)
+		}
+	}
+	if err := runReceivingCommand([]string{"bind", "restored", tlsSender, "one@example.test"}, nil); !errors.As(err, new(restoredError)) {
+		t.Error("a command without a server on a restored database:", err)
+	}
+	if err := g.accept(t.Context(), st); err != nil {
+		t.Fatal(err)
 	}
 }

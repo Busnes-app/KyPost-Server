@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
+	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
 // fakeBucketEnv points this process and its children at a bucket in memory. A child finds
@@ -90,6 +92,7 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 		if err := ended(nil); !errors.As(err, &restored) {
 			t.Fatalf("%s: a running process ended with: %v", what, err)
 		}
+		dbbackend.CheckConnections(nil)
 		if after, err := st.RestoreMark(ctx); err != nil || after != before {
 			t.Fatalf("%s: the mark went from %d to %d: %v", what, before, after, err)
 		}
@@ -178,5 +181,78 @@ func TestRestoredDatabaseRefusesAStart(t *testing.T) {
 	}
 	if after, err := st.RestoreMark(ctx); err != nil || after != before {
 		t.Fatalf("raised without the bucket: %d, %d: %v", before, after, err)
+	}
+}
+
+// A database that is restored underneath a running process, right after its last look at the
+// mark, gets nothing done: not by a role, which is elected again on it, and not by a request
+// or an import, which has none. The next look would be a minute away.
+func TestNothingActsOnADatabaseRestoredUnderneath(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	dbbackend.FreshDatabaseForTest(t)
+	root := t.TempDir()
+	for key, value := range map[string]string{"CONFIG_DIR": filepath.Join(root, "config"), "STATE_DIR": filepath.Join(root, "state"),
+		"KYPOST_TENANCY": config.TenancyMulti, "KYPOST_STAFF_ORG_ID": "00000000-0000-0000-0000-000000000001", "KY_CELLS": "uat-1", "KYPOST_NATIVE_MAIL": "true"} {
+		t.Setenv(key, value)
+	}
+	fakeBucketEnv(t)
+	ck := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := state.New(config.StateDir())
+	ck(err)
+	defer st.Close()
+	const queued = "test-queued-mail"
+	ck(st.SetSetting(queued, "yes"))
+	restore := dbbackend.BackupForTest(t)
+	ck(st.SetSetting(queued, "sent")) // sent after the backup, so the restored database queues it again
+	g, err := checkRestored(t.Context())
+	ck(err)
+	ck(g.tick(t.Context(), st, 0))
+
+	began := time.Now()
+	ctx, ended := g.watch(t.Context(), st)
+	t.Cleanup(func() { dbbackend.CheckConnections(nil) })
+	var sentAgain, reads, owned atomic.Int64
+	send := func(ctx context.Context) {
+		for ctx.Err() == nil {
+			if v, err := st.Setting(queued); err == nil {
+				reads.Add(1)
+				if v == "yes" {
+					sentAgain.Add(1)
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { send(ctx) })
+	wg.Go(func() {
+		worker.Run(ctx, st, worker.RoleMailRuntime, worker.Options{Retry: 20 * time.Millisecond}, []worker.Job{{Name: "send", Run: func(ctx context.Context) {
+			owned.Add(1)
+			send(ctx)
+		}}})
+	})
+	for owned.Load() == 0 || reads.Load() < 10 {
+		if time.Since(began) > 20*time.Second {
+			t.Fatal("the process never worked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	restore()
+	select {
+	case <-ctx.Done():
+	case <-time.After(restoreMarkEvery - time.Since(began) - 5*time.Second):
+		t.Error("the process went on until the next look at the mark")
+	}
+	if err := ended(nil); !errors.As(err, new(restoredError)) {
+		t.Errorf("the process ended with: %v", err)
+	}
+	wg.Wait()
+	if n := sentAgain.Load(); n != 0 || owned.Load() != 1 {
+		t.Errorf("queued mail was sent %d times from the restored database, and the role was won %d times", n, owned.Load())
 	}
 }

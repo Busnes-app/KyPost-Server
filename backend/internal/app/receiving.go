@@ -327,12 +327,24 @@ func runReceivingCommand(args []string, input io.Reader) error {
 		}
 		defer release()
 	}
+	if args[0] != "init" {
+		// Without a server this command works itself: nothing may do that on a restored database.
+		if _, err := checkRestored(ctx); err != nil {
+			logReceiving(receivingGateway, args, false, err)
+			return &receivingCommandError{err: err, code: 1}
+		}
+	}
 	r, err := openReceivingRuntime(ctx, args[0] == "init")
 	if err != nil {
 		logReceiving(receivingGateway, args, false, err)
 		return &receivingCommandError{err: err, code: receivingExit(err)}
 	}
 	defer r.close()
+	if args[0] != "init" && r.tenancy != nil {
+		if err := awaitRestoreRun(ctx, r.state); err != nil {
+			return &receivingCommandError{err: err, code: 1}
+		}
+	}
 	if r.tenancy != nil && args[0] == "accept" {
 		if err := r.openHostedSorter(); err != nil {
 			return &receivingCommandError{err: err, code: 1}

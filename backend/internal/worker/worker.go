@@ -14,7 +14,7 @@ const (
 	RoleAPISweepers = "api-sweepers" // the api's durable sweepers and coordination cleanup
 	RoleMailRuntime = "mail-runtime" // native outbox recovery and DKIM rotation
 	// RoleRestore is not elected: fence-restored-database holds it, and every server process
-	// waits for it once at its start, before it listens or works (app.startReplica).
+	// waits for it once at its start, before it listens or works (app.awaitRestoreRun).
 	RoleRestore = "restore"
 )
 

@@ -132,6 +132,9 @@ func runReceivingServe(args []string) error {
 	}
 	defer r.close()
 	if r.tenancy != nil {
+		if err := awaitRestoreRun(ctx, r.state); err != nil {
+			return err
+		}
 		if err := r.openHostedSorter(); err != nil {
 			return err
 		}
