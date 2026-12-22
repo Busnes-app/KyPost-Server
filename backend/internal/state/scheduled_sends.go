@@ -36,6 +36,7 @@ var ErrScheduledFull = errors.New("too many scheduled messages, or too much sche
 type ScheduledSend struct {
 	ID, UserID, Mailbox, Status, Reason string
 	SendAt, CreatedAt, ReturningSince   int64
+	NextAttempt                         int64 // set by ClaimScheduledSend only; 0 before the first retry
 	Sealed, Summary                     []byte
 }
 
@@ -97,7 +98,7 @@ func (s *Store) ClaimScheduledSend(ctx context.Context, now int64, claimant stri
 	query := `UPDATE scheduled_sends SET status='sending', claimant=?2
 		WHERE id=(SELECT id FROM scheduled_sends WHERE status='scheduled' AND send_at<=?1 AND next_attempt<=?1
 			AND user_id NOT IN (SELECT user_id FROM scheduled_sends WHERE status='sending') ORDER BY next_attempt, send_at LIMIT 1) AND status='scheduled'
-		RETURNING id,user_id,mailbox,send_at,reason,sealed,summary,created_at`
+		RETURNING id,user_id,mailbox,send_at,reason,sealed,summary,created_at,next_attempt`
 	args := []any{now, claimant}
 	if s.scheduledTableMode() {
 		query = strings.ReplaceAll(query, "<=?1", "<=unixepoch()")
@@ -105,7 +106,7 @@ func (s *Store) ClaimScheduledSend(ctx context.Context, now int64, claimant stri
 		args = []any{claimant}
 	}
 	err := s.db.QueryRowContext(ctx, query, args...).
-		Scan(&r.ID, &r.UserID, &r.Mailbox, &r.SendAt, &r.Reason, &r.Sealed, &r.Summary, &r.CreatedAt)
+		Scan(&r.ID, &r.UserID, &r.Mailbox, &r.SendAt, &r.Reason, &r.Sealed, &r.Summary, &r.CreatedAt, &r.NextAttempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ScheduledSend{}, false, nil
 	}

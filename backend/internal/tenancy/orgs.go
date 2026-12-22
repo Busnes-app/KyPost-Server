@@ -26,9 +26,10 @@ const StaleAfter = 15 * time.Minute
 // disabled for KyPost, is missing from the cache, or whose cache is stale. It names no org.
 var ErrNotServed = errors.New("this account's organisation is not served")
 
-// ErrStale is ErrNotServed for an org whose last known state is served but whose cache
-// is past StaleAfter: an upstream outage, which a credential check answers as "try again
-// later" rather than as a dead credential.
+// ErrStale is ErrNotServed for an org whose last known state allows the credential
+// (served, or for an export-only session deletion_scheduled) but whose cache is past
+// StaleAfter: an upstream outage, which a credential check answers as "try again later"
+// (503, the credential kept) rather than as a dead credential.
 var ErrStale = fmt.Errorf("%w: the entitlement cache is stale", ErrNotServed)
 
 // Quotas are the quotas_json keys KyPost enforces (K "Abuse limits per org"). A missing
@@ -332,13 +333,22 @@ func (g *Gate) ServedOrg(ctx context.Context, org string) (Org, error) {
 	if g.Now != nil {
 		now = g.Now
 	}
+	if err := o.serveErr(now()); err != nil {
+		return Org{}, err
+	}
+	return o, nil
+}
+
+// serveErr is nil when o is served at now, ErrStale when only the cache's age
+// stops it (its last known state is active and enabled), else ErrNotServed.
+func (o Org) serveErr(now time.Time) error {
 	switch {
-	case o.Served(now()):
-		return o, nil
+	case o.Served(now):
+		return nil
 	case o.Known && o.Status == suitedir.OrgActive && o.Enabled:
-		return Org{}, ErrStale
+		return ErrStale
 	default:
-		return Org{}, ErrNotServed
+		return ErrNotServed
 	}
 }
 

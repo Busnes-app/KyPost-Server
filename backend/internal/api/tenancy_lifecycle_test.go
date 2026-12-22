@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -19,11 +20,14 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // setOrg writes org's cache row as a good poll would, now.
@@ -107,10 +111,18 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
 			authRequestAs(fx.srv, req, fx.a.ID)
 			_, ok, err := fx.srv.currentUser(req)
-			if err != nil {
-				t.Fatal(err)
+			if (err != nil) != c.retry {
+				t.Errorf("session: err %v, want come back later %v", err, c.retry)
 			}
 			got["session"] = ok
+			if c.retry {
+				// Kept, not dropped: the same session works once the cache is fresh.
+				setOrg(t, db, orgA, "active", true, `{}`)
+				if _, ok, err := fx.srv.currentUser(req); !ok || err != nil {
+					t.Errorf("session after a stale cache: ok %v err %v", ok, err)
+				}
+				c.set(t, db)
+			}
 
 			req = httptest.NewRequest(http.MethodGet, "/api/contacts", nil)
 			setDeviceHeaders(req, deviceID, deviceSecret)
@@ -136,6 +148,35 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 				t.Fatal(err)
 			}
 			got["send"] = err == nil
+			// A refused send, scheduling preflight or org sender block answers 503 "try
+			// again" for a stale cache, never "paused", "approval" or a payment refusal.
+			refusedSend := http.StatusForbidden
+			if c.retry {
+				refusedSend = http.StatusServiceUnavailable
+			}
+			if err != nil {
+				rec := httptest.NewRecorder()
+				fx.srv.writeSendRefusal(rec, fx.a.ID, 0, err)
+				if rec.Code != refusedSend || c.retry && rec.Header().Get("Retry-After") == "" {
+					t.Errorf("send refusal %d %q, want %d", rec.Code, rec.Body.String(), refusedSend)
+				}
+			}
+			preq := httptest.NewRequest(http.MethodPost, "/api/scheduled", nil)
+			preq = preq.WithContext(withAuthContext(preq.Context(), AuthContext{UserID: fx.a.ID, OrgID: orgA}))
+			prec := httptest.NewRecorder()
+			if ok := fx.srv.preflightHostedRecipients(prec, preq, []string{"r@example.org"}); !c.served && (ok || prec.Code != refusedSend) {
+				t.Errorf("scheduling preflight %v %d, want %d", ok, prec.Code, refusedSend)
+			}
+			if err := fx.srv.orgServe(ctx, orgA); err != nil {
+				rec := httptest.NewRecorder()
+				orgBlockReply(rec, err)
+				if rec.Code != refusedSend {
+					t.Errorf("org sender block %d, want %d", rec.Code, refusedSend)
+				}
+			}
+			if _, _, err := fx.srv.orgGate().CheckExternal(ctx, orgA, []string{"r@outside.example"}, nil, time.Now()); c.retry && !errors.Is(err, tenancy.ErrStale) {
+				t.Errorf("outside recipients under a stale cache: %v, want ErrStale", err)
+			}
 			got["queued send"] = fx.srv.orgGate().Serve(ctx, orgA) == nil
 			// A due scheduled send is held: retried with reasonHeld, which it keeps when it
 			// returns to Drafts past the retry window.
@@ -145,7 +186,11 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 			}
 			job := scheduledJob{ID: "org-scheduled-" + strconv.Itoa(i), UserID: u.ID, Job: mailbox.OutboundJob{NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision}}
 			next, reason := fx.srv.dispatchScheduled(ctx, job, time.Now)
-			got["scheduled send"] = next != state.ScheduledWaiting || reason != reasonHeld
+			wantReason := reasonHeld
+			if c.retry {
+				wantReason = reasonStale // retried, never shown as paused
+			}
+			got["scheduled send"] = next != state.ScheduledWaiting || reason != wantReason
 
 			for surface, ok := range got {
 				if ok != c.served {
@@ -167,6 +212,154 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 	}
 }
 
+// A due scheduled send waits out an out-of-date org cache for six hours past its
+// send time, then returns to Drafts unsent; a status confirmed meanwhile, or any
+// other failure, before or after, keeps the one-hour window.
+func TestScheduledSendWaitsOutStaleOrg(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		outage   time.Duration
+		before   string // holds it up until ten minutes before the hour, when the cache is stale
+		then     string // half an hour in: "suspended" (confirmed) or "unreadable" (cache)
+		outbox   bool   // only the outbox, on its own clock, finds the cache stale
+		want     string
+		wantWhy  string
+		returned time.Duration // first sweep that finds it back in Drafts
+	}{
+		{name: "2 hour outage", outage: 2 * time.Hour, want: "queued", wantWhy: "handed to the outbox for delivery"},
+		{name: "2 hour outage seen by the outbox", outage: 2 * time.Hour, outbox: true, want: "queued", wantWhy: "handed to the outbox for delivery"},
+		{name: "7 hour outage", outage: 7 * time.Hour, want: "returned", wantWhy: reasonLateOrg, returned: scheduledStaleWindow},
+		{name: "confirmed suspended", outage: 2 * time.Hour, then: "suspended", want: "returned", wantWhy: reasonHeld, returned: scheduledRetryWindow},
+		{name: "quota first", outage: 2 * time.Hour, before: "quota", want: "returned", wantWhy: reasonQuota, returned: scheduledRetryWindow},
+		{name: "suspended first", outage: 2 * time.Hour, before: "suspended", want: "returned", wantWhy: reasonHeld, returned: scheduledRetryWindow},
+		{name: "unreadable first", outage: 2 * time.Hour, before: "unreadable", want: "returned", wantWhy: reasonLate, returned: scheduledRetryWindow},
+		{name: "then the cache unreadable", outage: 2 * time.Hour, then: "unreadable", want: "returned", wantWhy: reasonLate, returned: scheduledRetryWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			srv := newNativeRuntimeServer(t)
+			db := makeMultiTenant(t, srv)
+			u := provisionMember(t, srv, db, "alice", orgA)
+			keyPath := filepath.Join(config.SecretDir(), "native-relay.key")
+			if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(srv.configDir, "native-relay.json"), keyPath, mailmsg.DomainRelay{
+				Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "127.0.0.1", Port: 1, Username: "operator-login", Password: "operator-secret",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			a, _, err := srv.nativeMailAssignment(ctx, u.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			box, err := mailbox.OpenExisting(filepath.Join(srv.userStateDir(u.ID), "mailbox"), a.Owner, a.Limits, a.Source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = box.Close() })
+			key, err := cryptutil.LoadKey(keyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := &nativeScheduled{s: srv, u: u, box: box, key: key}
+			id := f.schedule(t, "/api/mail/send", map[string]any{"to": "visible@outside.test", "subject": "later", "body": "native body", "sendAt": sendTime().Format(time.RFC3339)}, nil)
+			// The outage is in the past, so it ends now: the outbox rechecks the org
+			// on the real clock.
+			now := time.Now().Truncate(time.Second)
+			at := now.Add(-tc.outage)
+			global, err := dbbackend.OpenFile(filepath.Join(srv.stateDir, "state.db"), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer global.Close()
+			if _, err := global.Exec(`UPDATE scheduled_sends SET send_at = ?, next_attempt = ? WHERE id = ?`, at.Unix(), at.Unix(), id); err != nil {
+				t.Fatal(err)
+			}
+			// The org's last good poll, on the sweep's clock.
+			polled := func(status string, when time.Time) {
+				setOrg(t, db, orgA, status, true, `{}`)
+				if _, err := db.Exec(`UPDATE orgs SET polled_at = ? WHERE id = ?`, when.Unix(), orgA); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stale := at.Add(-tenancy.StaleAfter - time.Minute)
+			polled("active", stale)
+			switch tc.before {
+			case "quota": // the row a quota refusal leaves, due again at 50 minutes
+				if _, err := global.Exec(`UPDATE scheduled_sends SET reason = ?, next_attempt = ? WHERE id = ?`, reasonQuota, at.Add(50*time.Minute).Unix(), id); err != nil {
+					t.Fatal(err)
+				}
+			case "suspended":
+				polled("suspended", now)
+			case "unreadable":
+				if _, err := db.Exec(`ALTER TABLE orgs RENAME TO orgs_away`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for d := time.Duration(0); d < tc.outage; d += scheduledRetryDelay {
+				switch {
+				case tc.before != "" && d == 50*time.Minute:
+					if tc.before == "unreadable" {
+						if _, err := db.Exec(`ALTER TABLE orgs_away RENAME TO orgs`); err != nil {
+							t.Fatal(err)
+						}
+					}
+					polled("active", stale)
+				case tc.then == "suspended" && d == 30*time.Minute:
+					polled("suspended", at.Add(d))
+				case tc.then == "unreadable" && d == 30*time.Minute:
+					if _, err := db.Exec(`ALTER TABLE orgs RENAME TO orgs_away`); err != nil {
+						t.Fatal(err)
+					}
+				case tc.outbox && d <= tc.outage-20*time.Minute:
+					polled("active", at.Add(d)) // fresh on the sweep's clock, stale on the outbox's
+				}
+				srv.sweepScheduledSends(ctx, clockAt(at.Add(d)))
+				row := scheduledRow(t, srv, id)
+				// Returned at the last sweep whose next retry would fall past the window.
+				if tc.returned > 0 && d+scheduledRetryDelay >= tc.returned {
+					if row.Status != "returned" || row.Reason != tc.wantWhy {
+						t.Fatalf("%v past send time: %s %q, want returned %q", d, row.Status, row.Reason, tc.wantWhy)
+					}
+					continue
+				}
+				why := reasonStale
+				if d >= 30*time.Minute {
+					why = map[string]string{"": reasonStale, "suspended": reasonHeld, "unreadable": ""}[tc.then]
+				}
+				if tc.before != "" { // kept once the cache is stale
+					why = map[string]string{"quota": reasonQuota, "suspended": reasonHeld, "unreadable": ""}[tc.before]
+				}
+				if row.Status != state.ScheduledWaiting || row.Reason != why {
+					t.Fatalf("%v past send time: %s %q, want waiting %q", d, row.Status, row.Reason, why)
+				}
+			}
+			if tc.then == "unreadable" {
+				if _, err := db.Exec(`ALTER TABLE orgs_away RENAME TO orgs`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			polled("active", now)
+			for _, d := range []time.Duration{0, scheduledRetryDelay} {
+				srv.sweepScheduledSends(ctx, clockAt(now.Add(d)))
+			}
+			row := scheduledRow(t, srv, id)
+			_, statuses, _, err := box.ReadOutbound(ctx, key, id)
+			queued := err == nil && len(statuses) == 1
+			if row.Status != tc.want || row.Reason != tc.wantWhy || queued != (tc.want == "queued") {
+				t.Fatalf("after the outage: %s %q, queued %v %v; want %s %q", row.Status, row.Reason, statuses, err, tc.want, tc.wantWhy)
+			}
+		})
+	}
+}
+
+func scheduledRow(t *testing.T, srv *Server, id string) state.ScheduledSend {
+	t.Helper()
+	row, found, err := srv.globalStore.GetScheduledSend(context.Background(), id)
+	if err != nil || !found {
+		t.Fatal(id, found, err)
+	}
+	return row
+}
+
 // Browser sign-in and device sign-on are refused under every status but a served one,
 // with no session and no log line naming the org.
 func TestOrgStatusAtSignIn(t *testing.T) {
@@ -176,9 +369,36 @@ func TestOrgStatusAtSignIn(t *testing.T) {
 	for _, c := range orgCases() {
 		c.set(t, db)
 		rec := signInRecorder(t, srv, idp, claims)
-		if got := sessionCookieFrom(rec) != nil; got != c.served || !c.served && rec.Code != http.StatusForbidden {
+		refused := http.StatusForbidden
+		if c.retry {
+			refused = http.StatusServiceUnavailable
+		}
+		if got := sessionCookieFrom(rec) != nil; got != c.served || !c.served && rec.Code != refused {
 			t.Errorf("%s: status %d, session %v; want session %v", c.name, rec.Code, got, c.served)
 		}
+	}
+	// A confirmed refusal about the account is not hidden by a stale cache: a
+	// revoked link is refused (403), not "try again".
+	alice, err := srv.users.GetBySSOSub("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.users.RevokeSSOLink(alice.ID); err != nil {
+		t.Fatal(err)
+	}
+	setOrg(t, db, orgA, "active", true, `{}`)
+	agePoll(t, db, orgA, time.Hour)
+	if rec := signInRecorder(t, srv, idp, claims); rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
+		t.Errorf("revoked link under a stale cache: status %d, want 403", rec.Code)
+	}
+	// Nor is a deactivated account.
+	bob := provisionMember(t, srv, db, "bob", orgA)
+	if _, err := srv.users.Deactivate(bob.ID); err != nil {
+		t.Fatal(err)
+	}
+	bobClaims := map[string]any{"sub": "bob", "preferred_username": "u_bob", "roles": []string{}, "org_id": orgA}
+	if rec := signInRecorder(t, srv, idp, bobClaims); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "deactivated") || sessionCookieFrom(rec) != nil {
+		t.Errorf("deactivated account under a stale cache: %d %q, want 403 deactivated", rec.Code, rec.Body.String())
 	}
 
 	dsrv, didp := nativeSignOnServer(t)
@@ -192,6 +412,195 @@ func TestOrgStatusAtSignIn(t *testing.T) {
 		dsrv.handleNativeSignOn(rec, signOnRequest(didp.IDToken()))
 		if ok := rec.Code == http.StatusOK; ok != c.served {
 			t.Errorf("device sign-on, %s: status %d, want served %v", c.name, rec.Code, c.served)
+		}
+	}
+	member, err := dsrv.users.GetBySSOSub("sso-sub-12345")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dsrv.users.Deactivate(member.ID); err != nil {
+		t.Fatal(err)
+	}
+	setOrg(t, ddb, orgA, "active", true, `{}`)
+	agePoll(t, ddb, orgA, time.Hour)
+	didp.SetClaims(deviceClaims(map[string]any{"jti": "jti-status-deactivated", "org_id": orgA}))
+	rec := httptest.NewRecorder()
+	dsrv.handleNativeSignOn(rec, signOnRequest(didp.IDToken()))
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "deactivated") {
+		t.Errorf("device sign-on, deactivated under a stale cache: %d %q, want 403 deactivated", rec.Code, rec.Body.String())
+	}
+}
+
+// Every refusal known about an account wins over everything temporary, in any
+// combination: the one ruling that sign-in, the second factor and the session
+// check share.
+func TestAccountStandingRefusalsFirst(t *testing.T) {
+	s := &Server{tenancy: new(sql.DB)} // multi mode; accountStanding reads nothing
+	cacheDown := errors.New("orgs cache: database is locked")
+	markerDown := errors.New("restore hold marker: not a directory")
+	member := users.User{Active: true, OrgID: orgA}
+	refusals := []struct {
+		name               string
+		u                  users.User
+		orgErr, restoreErr error
+		want               error
+	}{
+		{"deactivated", users.User{OrgID: orgA}, nil, nil, errAccountInactive},
+		{"hold in place", member, nil, sso.ErrNativeRestoreHold, sso.ErrNativeRestoreHold},
+		{"link revoked", users.User{Active: true, OrgID: orgA, SSOSub: "sub", SSOLinkRevokedAt: 1}, nil, nil, errLinkRevoked},
+		{"no org", users.User{Active: true}, nil, nil, errNoOrg},
+		{"org not served", member, fmt.Errorf("org: %w", tenancy.ErrNotServed), nil, tenancy.ErrNotServed},
+	}
+	temporaries := []struct {
+		name               string
+		orgErr, restoreErr error
+	}{
+		{"stale cache", fmt.Errorf("org: %w", tenancy.ErrStale), nil},
+		{"unreadable cache", cacheDown, nil},
+		{"unreadable marker", nil, markerDown},
+		{"stale cache and unreadable marker", tenancy.ErrStale, markerDown},
+	}
+	for _, r := range refusals {
+		for _, tmp := range temporaries {
+			// A refusal's own org or marker state is what is known; a temporary
+			// one cannot also be read for the same thing.
+			temporary, err := s.accountStanding(r.u, true, cmp.Or(r.orgErr, tmp.orgErr), cmp.Or(r.restoreErr, tmp.restoreErr))
+			if temporary || !errors.Is(err, r.want) {
+				t.Errorf("%s with %s: temporary %v, %v; want refused %v", r.name, tmp.name, temporary, err, r.want)
+			}
+		}
+	}
+	for _, tmp := range temporaries {
+		if temporary, err := s.accountStanding(member, true, tmp.orgErr, tmp.restoreErr); !temporary || err == nil {
+			t.Errorf("%s alone: temporary %v, %v; want temporary", tmp.name, temporary, err)
+		}
+	}
+	revoked := users.User{Active: true, OrgID: orgA, SSOSub: "sub", SSOLinkRevokedAt: 1}
+	if _, err := s.accountStanding(revoked, false, nil, nil); err != nil {
+		t.Errorf("a revoked link refused a credential that did not come through it: %v", err)
+	}
+	if _, err := (&Server{}).accountStanding(users.User{Active: true}, true, nil, nil); err != nil {
+		t.Errorf("single mode refused an account without an org: %v", err)
+	}
+}
+
+// A paired device and an agent token get every known refusal at once, a stale or
+// unreadable org cache or not; the cache alone is "try again later".
+func TestDeviceAndAgentRefusalsBeforeStaleCache(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), testKeyringPK(t), "198.51.100.90:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", rec.Code, rec.Body)
+	}
+	plainID, plainSecret := pairNativeDevice(t, srv, alice.ID, "plain-device")
+	_, agentToken := seedAgentToken(t, srv, alice.ID, state.AgentScopeRead, time.Now())
+	store, err := srv.userStore(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssoDevice, ok, err := store.GetNativeDevice(ex.DeviceID)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	usersPath := filepath.Join(srv.configDir, "users.json")
+	usersFile, err := os.ReadFile(usersPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// account changes one field of alice's stored record.
+	account := func(field string, value any) func(*testing.T) {
+		return func(t *testing.T) {
+			var file map[string]any
+			if err := json.Unmarshal(usersFile, &file); err != nil {
+				t.Fatal(err)
+			}
+			for _, u := range file["users"].([]any) {
+				if u := u.(map[string]any); u["id"] == alice.ID {
+					u[field] = value
+				}
+			}
+			raw, err := json.Marshal(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(usersPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const live = time.Duration(1) // no refusal
+	for _, c := range []struct {
+		name       string
+		set        func(*testing.T)
+		sso, plain time.Duration
+		mcp        int
+	}{
+		{"none", func(*testing.T) {}, live, live, 0},
+		{"deactivated", account("active", false), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
+		{"no org", account("orgId", ""), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
+		{"link revoked", account("ssoLinkRevokedAt", 1), retryAfterDeviceRevoked, 0, 0},
+		{"password change owed", account("mustChangePassword", true), 0, 0, 0},
+		{"administrator", account("role", users.RoleAdmin), live, live, http.StatusForbidden},
+		{"sign-in expired", func(t *testing.T) {
+			d := ssoDevice
+			d.ExpiresAt = time.Now().Add(-time.Hour).Unix()
+			if err := store.UpsertNativeDeviceByID(d); err != nil {
+				t.Fatal(err)
+			}
+		}, retryAfterSessionExpired, live, 0},
+	} {
+		for _, cache := range []string{"fresh", "stale", "unreadable"} {
+			t.Run(c.name+"/"+cache, func(t *testing.T) {
+				setOrg(t, db, orgA, "active", true, `{}`)
+				t.Cleanup(func() {
+					if err := errors.Join(os.WriteFile(usersPath, usersFile, 0o600), store.UpsertNativeDeviceByID(ssoDevice)); err != nil {
+						t.Fatal(err)
+					}
+				})
+				c.set(t)
+				switch cache {
+				case "stale":
+					agePoll(t, db, orgA, tenancy.StaleAfter+time.Minute)
+				case "unreadable":
+					if _, err := db.Exec(`ALTER TABLE orgs RENAME TO orgs_away`); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						if _, err := db.Exec(`ALTER TABLE orgs_away RENAME TO orgs`); err != nil {
+							t.Fatal(err)
+						}
+					})
+				}
+				for _, d := range []struct {
+					name, id, secret string
+					want             time.Duration
+				}{{"SSO", ex.DeviceID, ex.DeviceSecret, c.sso}, {"plain", plainID, plainSecret, c.plain}} {
+					req := httptest.NewRequest(http.MethodGet, "/api/contacts", nil)
+					setDeviceHeaders(req, d.id, d.secret)
+					_, _, _, ok, retry := srv.deviceAuthSnapshot(req)
+					want, wantOK := d.want, d.want == live && cache == "fresh"
+					if d.want == live {
+						want = 0
+						if cache != "fresh" {
+							want = retryAfterKDFBusy
+						}
+					}
+					if ok != wantOK || retry != want {
+						t.Errorf("%s device: ok %v retry %v, want ok %v retry %v", d.name, ok, retry, wantOK, want)
+					}
+				}
+				want := c.mcp
+				if want == 0 {
+					want = http.StatusOK
+					if cache != "fresh" {
+						want = http.StatusServiceUnavailable
+					}
+				}
+				if w := rawMCP(t, srv, listToolsRPC, bearerHeader(agentToken)); w.Code != want {
+					t.Errorf("mcp: %d %s, want %d", w.Code, w.Body, want)
+				}
+			})
 		}
 	}
 }
