@@ -1,9 +1,7 @@
 // Real ordinary-user conversion, production CSP/API, no mocked transport.
 import { test, expect } from '@playwright/test';
-import { ADMIN } from './setup.mjs';
+import { ADMIN, engineChunk } from './setup.mjs';
 import { mkdir } from 'node:fs/promises';
-import { readdirSync } from 'node:fs';
-const engineChunk = '/assets/' + readdirSync(new URL('../dist/assets/', import.meta.url)).find(name => /^pgpEngineWasm-.*\.js$/.test(name));
 
 test('P4 recovery-first upgrade retains v4 and commits both certificates', async ({ page }) => {
   test.skip(test.info().project.name !== 'light-1280', 'one ceremony on the shared test server');
@@ -78,7 +76,7 @@ test('P4 recovery-first upgrade retains v4 and commits both certificates', async
     const csrf = decodeURIComponent(document.cookie.match(/(?:^|; )csrf_token=([^;]*)/)?.[1] ?? '');
     const response = await fetch('/api/contacts', {method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({fn:'Classical correspondent', emails:[{value:'classical@example.test'}], pgpKey:publicKey})});
     return {status:response.status,body:await response.text()};
-  }, engineChunk);
+  }, engineChunk());
   expect(contact.status,contact.body).toBe(200);
   await page.goto('/read');
   await page.getByRole('button',{name:'New email',exact:true}).click();

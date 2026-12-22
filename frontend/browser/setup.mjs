@@ -3,6 +3,7 @@
 // rotates the forced first-run password, seeds contacts through the app's own
 // API and saves the session for the specs. One sign-in per run.
 import { chromium, expect } from '@playwright/test';
+import { readdirSync } from 'node:fs';
 
 export const PORT = 5391;
 export const PROTECTION_IMAP_PORT = PORT + 1;
@@ -17,6 +18,18 @@ export const CONTACTS = [
   ['Albert Ash', 'albert@example.test'],
   ...Array.from({ length: 22 }, (_, i) => [`Person ${String(i + 1).padStart(2, '0')}`, `person${i + 1}@example.test`]),
 ];
+
+/**
+ * The built engine chunk's URL path. The app reaches the engine only through
+ * a dynamic import (src/lib/pgpEngine.ts engineModule), so the build emits it
+ * as its own chunk; a static import anywhere folds it into index and there is
+ * nothing to load here.
+ */
+export function engineChunk() {
+  const file = readdirSync(new URL('../dist/assets/', import.meta.url)).find((f) => /^pgpEngineWasm-.*\.js$/.test(f));
+  if (!file) throw new Error('dist/assets has no pgpEngineWasm-*.js chunk. Rebuild dist, and keep every import of src/lib/pgpEngineWasm.ts dynamic (through engineModule in src/lib/pgpEngine.ts): a static import puts the engine in the index chunk.');
+  return `/assets/${file}`;
+}
 
 export async function signIn(page, password) {
   await page.goto('/');
