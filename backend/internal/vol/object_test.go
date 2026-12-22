@@ -261,3 +261,37 @@ func TestObjectProbeNeedsVersioningNotConditionalWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A thread key is bound to its version, org and mailbox but not to the cell, and needs a
+// body path and a version of at least 1.
+func TestObjectThreadKey(t *testing.T) {
+	ctx := context.Background()
+	o, _ := objecttest.NewFake(t, false, "c1")
+	o2, _ := objecttest.NewFake(t, false, "c2")
+	path := func(cell, org, mailbox string) string {
+		return vol.BodyPrefix(vol.DefaultAppPrefix, cell, org, mailbox) + "thread"
+	}
+	k1, err := o.ThreadKey(ctx, path("c1", orgA, "mb1"), 1)
+	if err != nil || len(k1) != 32 {
+		t.Fatalf("key %x err %v", k1, err)
+	}
+	same, err := o2.ThreadKey(ctx, path("c2", orgA, "mb1"), 1)
+	if err != nil || !bytes.Equal(same, k1) {
+		t.Fatalf("another cell changed the key: %v", err)
+	}
+	for _, other := range []struct {
+		p   string
+		ver int
+	}{{path("c1", orgA, "mb1"), 2}, {path("c1", orgA, "mb2"), 1}, {path("c1", orgB, "mb1"), 1}} {
+		k, err := o.ThreadKey(ctx, other.p, other.ver)
+		if err != nil || bytes.Equal(k, k1) {
+			t.Fatalf("%s v%d: same key or err %v", other.p, other.ver, err)
+		}
+	}
+	if _, err := o.ThreadKey(ctx, path("c1", orgA, "mb1"), 0); err == nil {
+		t.Fatal("version 0 has a key")
+	}
+	if _, err := o.ThreadKey(ctx, path("c2", orgA, "mb1"), 1); !errors.Is(err, vol.ErrCell) {
+		t.Fatalf("another cell's path: %v", err)
+	}
+}

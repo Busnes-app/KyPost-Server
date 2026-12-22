@@ -22,6 +22,7 @@ import (
 	_ "github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	_ "github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -106,7 +107,7 @@ func (e *env) scopeKeys(t *testing.T) []dbbackend.ScopeKey {
 func (e *env) provision(t *testing.T, pub ed25519.PublicKey) {
 	t.Helper()
 	ctx := context.Background()
-	err := sharedv2.Provision(ctx, e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
+	err := sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: pub}})
 	if err != nil {
 		t.Fatalf("provision: %v", err)
 	}
