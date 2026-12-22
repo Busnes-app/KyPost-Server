@@ -1228,6 +1228,8 @@ copy a held or scheduled send returns to Drafts follows the same rule and
 answers with the same code. The browser does not send such a draft: it keeps
 the message open and offers **Set up a key** and **Turn off Encrypt**. The
 autosave snapshot records the Encrypt choice, so a reload keeps the rule.
+A sign-in deletes the snapshots every other account left in that tab, and an
+open message whose session expired returns only to the account that wrote it.
 
 Because the default *key-custody mode* (`client`) is unchanged, offering this
 choice was safe to ship incrementally: existing installs keep generating

@@ -634,6 +634,19 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     expect(JSON.stringify(postJSON.mock.calls)).not.toContain("private plans");
   });
 
+  it("saves nothing once another account signed in during the key check", async () => {
+    const result = openWith(true);
+    const check = deferred<{ protection: string }>();
+    getPGPBootstrap.mockImplementationOnce(() => check.promise);
+    let saving: Promise<void> = Promise.resolve();
+    act(() => { saving = result.current.saveComposeDraft(); });
+    act(() => result.current.bindComposeAccount("u2"));
+    await act(async () => { check.resolve({ protection: "client" }); await saving; });
+    expect(postJSON).not.toHaveBeenCalled();
+    expect(result.current.composeOpen).toBe(false);
+    expect(result.current.composeSubject).toBe("");
+  });
+
   it("still refuses when the key check fails, and autosave goes on", async () => {
     const result = openWith(true);
     getPGPBootstrap.mockRejectedValueOnce(new Error("offline"));

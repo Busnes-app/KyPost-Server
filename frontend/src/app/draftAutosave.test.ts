@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearDraftSnapshot,
+  clearOtherDraftSnapshots,
   hasContent,
   loadDraftSnapshot,
   purgeExpiredDraftSnapshots,
@@ -246,6 +247,20 @@ describe("sealed snapshots on a client-custody account", () => {
     release();
     await saving;
     expect(window.sessionStorage.getItem(`kypost-compose-draft:${USER}`)).toBeNull();
+  });
+
+  it("drops every other account's copy at sign-in, one still being sealed included", async () => {
+    await saveDraftSnapshot("user-2", draft({ subject: "mine" }));
+    await saveDraftSnapshot("user-3", draft({ subject: "another's" }));
+    let release = () => {};
+    vault.sealGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const saving = saveDraftSnapshot(USER, draft({ subject: "x" })); // nothing stored under USER yet
+    clearOtherDraftSnapshots("user-2");
+    release();
+    await saving;
+    expect(Object.keys(window.sessionStorage)).toEqual(["kypost-compose-draft:user-2"]);
   });
 
   it("does not let an older seal finish over a newer save", async () => {

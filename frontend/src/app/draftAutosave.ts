@@ -388,6 +388,19 @@ export function clearDraftSnapshot(userId: string): void {
   }
 }
 
+/** Drops every other account's draft in this tab, one still being sealed included. Called when userId signs in. */
+export function clearOtherDraftSnapshots(userId: string): void {
+  let stored: string[] = [];
+  try {
+    stored = Object.keys(draftStorage()).filter((k) => k.startsWith(KEY_PREFIX)).map((k) => k.slice(KEY_PREFIX.length));
+  } catch {
+    // See saveDraftSnapshot.
+  }
+  for (const id of new Set([...stored, ...snapshotGeneration.keys()])) {
+    if (id !== userId) clearDraftSnapshot(id);
+  }
+}
+
 /** restoreNotice describes what was recovered, naming any attachments that
  *  could not be, so the user re-attaches them rather than sending without. */
 export function restoreNotice(snapshot: DraftSnapshot): string {

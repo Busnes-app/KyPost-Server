@@ -214,6 +214,7 @@ export function App() {
       setUnavailable(false);
       if (next.authenticated && next.sessionMark && pending.includes(next.sessionMark)) {
         if (!bindSessionUser(next.userId ?? "")) return false;
+        compose.bindComposeAccount(next.userId ?? "");
         setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
         await signOutNow(next.userId ?? "", next.sessionMark);
         return false;
@@ -230,6 +231,8 @@ export function App() {
       if (!bindSessionUser(next.authenticated ? (next.userId ?? "") : "")) {
         return false;
       }
+      // The open message and the stored drafts of any other account go, unseen and unsaved.
+      if (next.authenticated && next.userId) compose.bindComposeAccount(next.userId);
       // Before the first render of a mail page, so its first request already follows the selection.
       const restored = next.authenticated && next.userId ? loadMailboxSelection(next.userId) : "";
       selectMailbox(restored);

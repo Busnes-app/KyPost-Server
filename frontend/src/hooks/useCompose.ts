@@ -45,6 +45,7 @@ import {
 } from "../app/compose";
 import {
   clearDraftSnapshot,
+  clearOtherDraftSnapshots,
   hasContent,
   loadDraftSnapshot,
   purgeExpiredDraftSnapshots,
@@ -143,6 +144,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   useEffect(() => {
     userIdNow.current = userId;
   }, [userId]);
+  // The account the open message was written under. It outlives a lost sign-in,
+  // so the same person signing in again has their text back.
+  const composeOwner = useRef(userId);
   // The sign-in a send started under; every send request is bound to it.
   const sendOwner = useRef<{ session: object; userId?: string } | null>(null);
   const sendOwnerStale = () => {
@@ -168,7 +172,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   const [composeRecipientTiers, setComposeRecipientTiers] = useState<Record<string, PGPRecipientTier>>({});
   const [pgpDiscoverySettings, setPgpDiscoverySettings] = useState<DiscoverySettings | null>(null);
   const [composeEncryptOverridden, setComposeEncryptOverridden] = useState(false);
-  const quillEditorRef = useRef<HTMLDivElement | null>(null);
+  // State, not a ref: the sign-in page replaces the compose window, and the
+  // editor is built again when the window comes back.
+  const [quillHost, setQuillHost] = useState<HTMLDivElement | null>(null);
   const quillInstanceRef = useRef<Quill | null>(null);
   const [quillCtor, setQuillCtor] = useState<typeof Quill | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
@@ -223,15 +229,15 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
 
   useEffect(() => {
     if (!composeOpen) return;
-    if (!quillEditorRef.current) return;
+    if (!quillHost) return;
     if (!quillCtor) return;
 
-    if (quillInstanceRef.current && quillInstanceRef.current.container !== quillEditorRef.current) {
+    if (quillInstanceRef.current && quillInstanceRef.current.container !== quillHost) {
       quillInstanceRef.current = null;
     }
 
     if (!quillInstanceRef.current) {
-      const quill = new quillCtor(quillEditorRef.current, {
+      const quill = new quillCtor(quillHost, {
         theme: "snow"
       });
       quill.on("text-change", () => {
@@ -244,7 +250,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     if (editor && editor.root.innerHTML !== composeHtmlBody) {
       editor.root.innerHTML = composeHtmlBody;
     }
-  }, [composeOpen, composeHtmlBody, quillCtor]);
+  }, [composeOpen, composeHtmlBody, quillCtor, quillHost]);
 
   function resetComposeForm() {
     stopSignature();
@@ -573,7 +579,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     // A draft or reply resolves after its fetches, through the closure its
     // click captured. If a window opened meanwhile, the user is writing in it:
     // replacing it would lose that text (and autosave would bury it).
-    if (composeOpenNow.current) return;
+    // Nor may it open for an account that signed in since.
+    if (composeOpenNow.current || composeOwner.current !== userId) return;
     composeOpenNow.current = true;
     composeSnapshotKept.current = payload.keepSnapshot === true;
     composeSignOverridden.current = false;
@@ -600,6 +607,20 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     // a saved draft already has whatever its author left in it.
     if (payload.intent) startSignature(payload.intent);
     else stopSignature();
+  }
+
+  /**
+   * Called at every sign-in, before its first render: another account's open
+   * message is dropped without storing it, and so are its stored copies.
+   */
+  function bindComposeAccount(id: string) {
+    clearOtherDraftSnapshots(id);
+    if (composeOwner.current === id) return;
+    composeOwner.current = id;
+    composeSnapshotPending.current = false;
+    setComposeUnlockOpen(false);
+    setComposeOpen(false);
+    resetComposeForm();
   }
 
   function trashComposeDraft() {
@@ -1213,6 +1234,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       const cc = serializeRecipientField(composeCc);
       const bcc = serializeRecipientField(composeBcc);
       if (composeEncrypt) await pickUpNewKey();
+      if (composeOwner.current !== userId) return; // another account signed in meanwhile
       // Tri-state on purpose: an unloaded or failed bootstrap must not read
       // as "not client custody" and send the draft in the clear.
       const custody = pgpCustody();
@@ -1322,8 +1344,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign, setComposeSign, composeSignOverridden,
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
-    quillEditorRef, attachmentInputRef,
-    openComposeWindow, openDraftInCompose, closeComposeWindow, trashComposeDraft, sendComposeEmail, saveComposeDraft,
+    quillEditorRef: setQuillHost, attachmentInputRef,
+    openComposeWindow, openDraftInCompose, bindComposeAccount, closeComposeWindow, trashComposeDraft, sendComposeEmail, saveComposeDraft,
     composeHolds: composeHolds.filter((h) => h.userId === userId),
     cancelHeldSend, dismissHeldSend: (id: string) => updateHold(id, null), resetHeldSends,
     drive
