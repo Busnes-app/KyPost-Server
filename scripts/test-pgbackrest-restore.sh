@@ -17,7 +17,7 @@ restore)
 	# As the runbook does: back to the moment of the backup, then a new timeline.
 	in_pg pgbackrest --stanza=t --delta --type=immediate --target-action=promote restore
 	start
-	timeout 60 docker exec -u postgres "$name" sh -c 'until [ "$(psql -Atqc "SELECT pg_is_in_recovery()")" = f ]; do sleep 0.2; done'
+	timeout 60 docker exec -u postgres "$name" sh -c 'until psql -Atqc "SELECT pg_is_in_recovery()" | grep -qx f; do sleep 0.2; done'
 	;;
 "")
 	docker build -q -t kypost-pgbackrest-test - >/dev/null <<'D'
