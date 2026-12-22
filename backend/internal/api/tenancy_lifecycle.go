@@ -79,14 +79,14 @@ var (
 	errNoOrg           = errors.New("account has no organisation")
 )
 
-// accountStanding is the one ruling on an account at sign-in, the second factor
-// and every session check. Everything known against it is answered first: a
-// deactivated account, a restore hold in place, a revoked SSO link (ssoLink: the
-// credential came through it), no org in multi mode, an org confirmed not
-// served. Only then is anything temporary answered: an org cache that is out of
-// date or unreadable, or a hold marker that cannot be read (temporary, 503).
-// orgErr is from orgServe or orgExportable, restoreErr from
-// requireAccountRestoreReleased.
+// accountStanding is the one ruling on an account at sign-in, the second factor,
+// every session check, a paired device and an agent token. Everything known
+// against it is answered first: a deactivated account, a restore hold in place,
+// a revoked SSO link (ssoLink: the credential came through it), no org in multi
+// mode, an org confirmed not served. Only then is anything temporary answered:
+// an org cache that is out of date or unreadable, or a hold marker that cannot
+// be read (temporary, 503). orgErr is from orgServe or orgExportable,
+// restoreErr from requireAccountRestoreReleased.
 func (s *Server) accountStanding(u users.User, ssoLink bool, orgErr, restoreErr error) (temporary bool, err error) {
 	switch {
 	case !u.Active:

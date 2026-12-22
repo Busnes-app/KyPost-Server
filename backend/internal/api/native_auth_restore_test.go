@@ -152,12 +152,12 @@ func TestNativeAuthUnreadableHoldKeepsSession(t *testing.T) {
 		t.Fatalf("unreadable hold marker: ok %v err %v, want 503", ok, err)
 	}
 	// MCP agent tokens: "try again later" (503 from its caller), not a dead token.
-	if ok, err := s.agentAccountActive(held); ok || err == nil {
-		t.Fatalf("MCP under an unreadable hold marker: ok %v err %v, want an error", ok, err)
+	if temporary, err := s.accountStanding(held, false, nil, s.requireAccountRestoreReleased(held)); !temporary || err == nil {
+		t.Fatalf("MCP under an unreadable hold marker: temporary %v err %v, want try again", temporary, err)
 	}
 	s.stateDir = stateDir
-	if ok, err := s.agentAccountActive(held); !ok || err != nil {
-		t.Fatalf("MCP after the marker reads again: ok %v err %v", ok, err)
+	if _, err := s.accountStanding(held, false, nil, s.requireAccountRestoreReleased(held)); err != nil {
+		t.Fatalf("MCP after the marker reads again: %v", err)
 	}
 	if _, ok, err := s.currentUser(req); !ok || err != nil {
 		t.Fatalf("session lost to an unreadable hold marker: ok %v err %v", ok, err)

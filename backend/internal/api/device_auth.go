@@ -381,16 +381,13 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		s.deviceLockout.cancelAttempt(strike)
 		return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 	}
-	served := true
+	// Multi mode refuses a revoked link for every device. userStore above has
+	// already answered for a restore hold.
+	temporary, standing := false, err
 	if err == nil {
-		var orgErr error
-		if served, orgErr = s.orgServed(r.Context(), u); orgErr != nil {
-			// An unreadable org cache is "come back later", not a dead credential.
-			s.deviceLockout.cancelAttempt(strike)
-			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
-		}
+		temporary, standing = s.accountStanding(u, s.multiTenant(), s.orgServe(r.Context(), u.OrgID), nil)
 	}
-	if err != nil || !u.Active || s.multiTenant() && u.OrgID == "" || !served {
+	if standing != nil && !temporary {
 		s.deviceLockout.cancelAttempt(strike)
 		if dev.SSOIssuer != "" {
 			return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
@@ -434,7 +431,7 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 		}
 	}
 	if s.multiTenant() {
-		if u.SSOLinkRevoked() || (dev.SSOSubject != "" && u.SSOSub != dev.SSOSubject) {
+		if dev.SSOSubject != "" && u.SSOSub != dev.SSOSubject {
 			s.deviceLockout.cancelAttempt(strike)
 			if dev.SSOIssuer != "" {
 				return "", state.NativeDevice{}, 0, false, retryAfterDeviceRevoked
@@ -464,6 +461,12 @@ func (s *Server) deviceAuthSnapshot(r *http.Request) (userID string, device stat
 				return "", state.NativeDevice{}, 0, false, retryAfterSessionExpired
 			}
 			return "", state.NativeDevice{}, 0, false, 0
+		}
+		// Last, so it hides none of the refusals above: a stale or unreadable org
+		// cache is "come back later", not a dead credential.
+		if temporary {
+			s.deviceLockout.cancelAttempt(strike)
+			return "", state.NativeDevice{}, 0, false, retryAfterKDFBusy
 		}
 		nextExp := min(now.Add(state.HostedNativeDeviceIdleTTL).Unix(), hardExp)
 		needsWrite := dev.ExpiresAt == 0 || dev.HardExpiresAt == 0 ||
