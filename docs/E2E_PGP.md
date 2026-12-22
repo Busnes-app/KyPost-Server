@@ -365,7 +365,7 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   every mailbox-writing process: `app.Run` and the receiving runtime). That covers
   native SMTP, relay, the Cloudflare pickup, multi-mode obligations, quarantine
   release and mbox/EML/zip/IMAP imports. Drafts and Sent copies are not incoming
-  mail and are unchanged. The seal (`processor.IncomingSeal`) resolves the owner's
+  mail; they are sealed as [own copies](#own-copies). The seal (`processor.IncomingSeal`) resolves the owner's
   account by its frozen issuer and subject and encrypts with
   `pgpmail.EncryptStoredMIME`: the complete original message inside, a placeholder
   outer subject, routing headers outside. At the hosted edge, `pgpmail.EncryptArrivalMIME`
@@ -421,7 +421,8 @@ with no user opt-out. The administrator's Encrypt incoming mail policy defaults 
   key, the daemon's backlog sweep (`Poller.sealBacklog`) encrypts that mail in
   place in every folder, up to 100 messages per mailbox each tick, resuming from a
   cursor bound to the mailbox's source. Only received and imported mail is swept;
-  drafts and Sent copies are left as they are. A message moved or deleted while a
+  drafts and Sent copies stored before own copies were sealed are left as they are. A
+  message moved or deleted while a
   tick runs ends that tick without advancing the cursor, so it is never skipped.
   Each batch takes its own hold on the key before reading it and keeps it through
   its commits, so the key cannot be deleted or replaced while mail is encrypted to
@@ -618,9 +619,10 @@ stored as it is. An account without its own key is unchanged.
 - An end-to-end encrypted account whose key is not usable keeps no copy: the plain
   route answers 409 (`keyNeeded`) before anything goes out. A calendar reply and an
   auto-reply still go: their copy waits in the outbox under the server's key, retried
-  with pauses from a minute up to six hours. After seven days it ends: the job keeps
-  only its receipt, and the account gets a notice in its Inbox naming the recipients
-  and the date, not the subject. Calendar invitations and pulse mail written straight
+  with pauses from a minute up to six hours. So does a copy with no room, not even
+  for a note. Seven days after queueing it ends: the account gets a notice in its
+  Inbox naming the recipients and the date, not the subject, and the job keeps only
+  its receipt. Calendar invitations and pulse mail written straight
   to Sent go without a stored copy, and the server logs their IDs.
 - An import into Sent or Drafts is an own copy too and is sealed whatever the policy.
 - Whether a copy is sealed is decided first: a copy already encrypted (PGP/MIME) or
@@ -632,15 +634,28 @@ stored as it is. An account without its own key is unchanged.
   response says so (`warning`).
 - The outbox holds the sealed upper bound for a Sent copy when the mailbox has it,
   else what is free, never refusing more than a plain copy would; the filed copy fits
-  what was held plus what is free, so the mailbox never goes over its quota.
+  what was held plus what the mailbox and the organisation have free, so neither goes
+  over its quota.
 - One seal over 8 MiB runs at a time per process.
 - The subject column holds the placeholder; Message-ID, In-Reply-To and References
   stay outside the seal, so threading is unchanged.
 - Not covered: a replica running an earlier version still stores readable own
   copies until it is updated, so the pass that seals existing copies runs only once
-  every replica is updated. A mailbox on the account's own outside mail server
-  (IMAP) keeps its Sent and Drafts as they are: sealing them would make them
-  unreadable in other mail programs, and that choice is the owner's.
+  every replica is updated.
+
+### Copies in an outside mailbox (IMAP)
+
+KyPost seals the copies it stores itself, for accounts with client protection. When a
+self-hosted KyPost files a copy in an outside IMAP mailbox instead, the Sent copy of
+ordinary, unencrypted mail stays readable there, so that provider and the account's
+other mail apps can read it (owner, 2026-12-22). The Sent copy of a message sent
+encrypted is filed encrypted, or not at all.
+
+Drafts filed there follow the account, not the message. With client protection only a
+draft the client encrypted is accepted; a plaintext one is refused (409). Without it a
+draft is filed as written. The draft request does not say that Encrypt is ticked, so a
+draft of a message meant to be encrypted can be readable there too: the web app saves
+it that way, while the Android app refuses to.
 
 ## Status
 

@@ -3,7 +3,6 @@ package mailbox
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -196,7 +195,6 @@ func (s *Store) compactOutboundShared(ctx context.Context, tx pgx.Tx, master []b
 func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id string) (int64, error) {
 	var sent int64
 	var pending *pendingBody
-	var notKept []byte
 	defer func() { s.release(ctx, pending) }()
 	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, filed, err := s.loadOutboundShared(ctx, tx, master, id)
@@ -211,42 +209,17 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 			return err
 		}
 		// Sealed on every filing attempt (FileOutboundSent); the digest stays the job's.
-		var held int64
-		if err := tx.QueryRow(ctx, `SELECT sent_bytes FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id).Scan(&held); err != nil {
+		var held, created int64
+		if err := tx.QueryRow(ctx, `SELECT sent_bytes, created_at FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id).Scan(&held, &created); err != nil {
 			return err
 		}
 		used, err := s.usageShared(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if !ownCopyDue(s.namespace, id) {
-			return ErrOwnCopyUnsealable
-		}
-		sealed, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(held, used.Bytes))
-		if errors.Is(err, ErrOwnCopyUnsealable) {
-			var created int64
-			if qerr := tx.QueryRow(ctx, `SELECT created_at FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id).Scan(&created); qerr != nil || !ownCopyGiveUp(s.namespace, id, created) {
-				return err
-			}
-			// Kept nowhere for a week: the copy ends here, the job keeps only its receipt.
-			dropped := job
-			dropped.Sent = nil
-			_, sealedJob, serr := s.sealOutbound(master, id, dropped)
-			if serr != nil {
-				return serr
-			}
-			if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4, sent_bytes = 0, sent_reserved = 0
- WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, sealedJob); err != nil {
-				return err
-			}
-			if err := s.compactOutboundShared(ctx, tx, master, id); err != nil {
-				return err
-			}
-			notKept = job.Sent
-			return nil
-		}
+		sealed, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used.Bytes))
 		if err != nil {
-			return err
+			return s.ownCopyFailed(id, created, err)
 		}
 		defer releaseKey()
 		headers, _, err := rawMetadata(copyRaw)
@@ -276,11 +249,27 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 	if err != nil {
 		return 0, err
 	}
-	if notKept != nil {
-		s.noticeCopyNotKept(ctx, notKept)
-		return 0, ErrOwnCopyNotKept
-	}
 	return sent, nil
+}
+
+// dropOutboundCopyShared is dropOutboundCopy on the shared layout.
+func (s *Store) dropOutboundCopyShared(ctx context.Context, master []byte, id string) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		job, _, sent, err := s.loadOutboundShared(ctx, tx, master, id)
+		if err != nil || sent > 0 || len(job.Sent) == 0 {
+			return err
+		}
+		job.Sent = nil
+		_, sealed, err := s.sealOutbound(master, id, job)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4, sent_bytes = 0, sent_reserved = 0
+ WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, sealed); err != nil {
+			return err
+		}
+		return s.compactOutboundShared(ctx, tx, master, id)
+	})
 }
 
 func (s *Store) queuedOutboundShared(ctx context.Context) ([]string, error) {

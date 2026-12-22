@@ -25,8 +25,8 @@ import (
 var messageRowWriters = map[string]string{
 	"append":                 "seals receipts and imports (sealIncoming) and Sent/Drafts own copies (sealOwnCopy) before the row",
 	"appendSharedTx":         "append's PostgreSQL half: append sealed the bytes first",
-	"FileOutboundSent":       "seals the job's Sent copy (sealOwnCopy) on every filing attempt",
-	"fileOutboundSentShared": "FileOutboundSent's PostgreSQL half, sealed the same way",
+	"fileOutboundSent":       "FileOutboundSent on the SQLite layout: seals the job's Sent copy (sealOwnCopy) on every filing attempt",
+	"fileOutboundSentShared": "FileOutboundSent on the shared PostgreSQL layout, sealed the same way",
 	"ReplaceIncoming":        "stores the ciphertext the incoming-encryption job made, in INBOX only",
 	"replaceIncomingShared":  "ReplaceIncoming's PostgreSQL half",
 	"insertMessageShared":    "the PostgreSQL insert helper itself; every caller is listed here",
@@ -253,7 +253,7 @@ func padTo(t *testing.T, n int) []byte {
 // stores it), stays byte for byte just below the limit. Inline PGP is sealed
 // again, so it is the one that may lose a file to fit.
 func TestSealOwnCopyDecidesBeforeLeavingOut(t *testing.T) {
-	const limit = 1 << 20
+	const limit = 12 << 20 // over largeSealBytes, where the size decides before sealing
 	near := padTo(t, limit-4096)
 	if OwnCopyFits(len(near), limit) {
 		t.Fatal("test setup: the copy should need fitting once sealed")
@@ -418,6 +418,13 @@ func TestUnsealableCopyEndsAfterAWeek(t *testing.T) {
 	_, err = s.db.Exec("UPDATE outbox SET created_at=created_at-8*86400")
 	must(t, err)
 	ownCopyRetries.Delete(s.namespace + "/" + outboxTestID)
+	// A notice that cannot be written ends nothing: the copy stays for the next try.
+	SetPoolCheck(func(context.Context, Owner, int64) error { return errors.New("pool unavailable") })
+	t.Cleanup(func() { SetPoolCheck(nil) })
+	if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); err == nil || errors.Is(err, ErrOwnCopyNotKept) {
+		t.Fatalf("ended without its notice: %v", err)
+	}
+	SetPoolCheck(nil)
 	if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); !errors.Is(err, ErrOwnCopyNotKept) {
 		t.Fatalf("after a week: %v", err)
 	}
@@ -475,4 +482,47 @@ func TestImportIntoSentOrDraftsSealedWhatever(t *testing.T) {
 	}
 	// Elsewhere the policy decides: an Archive import stays as received.
 	must(t, c.ImportMessage(ctx, "Archive", plain, ImportMeta{}))
+}
+
+// A copy that has no room, even for a note, ends like one without a key, and
+// filing never takes more than was held while the org's pool is full.
+func TestOwnCopyWithoutRoomStaysInThePoolAndEnds(t *testing.T) {
+	installRealSeal(t)
+	ctx := context.Background()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	full := true
+	var plainOnly int64
+	SetPoolCheck(func(_ context.Context, _ Owner, add int64) error {
+		if full && add > plainOnly {
+			return ErrPoolFull
+		}
+		return nil
+	})
+	t.Cleanup(func() { SetPoolCheck(nil) })
+	job := outboxTestJob()
+	job.Sent = []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nSubject: Short\r\n\r\nHi.\r\n")
+	_, sealed, err := s.sealOutbound(outboxMaster, outboxTestID, job)
+	must(t, err)
+	plainOnly = int64(len(sealed)+len(job.Sent)) + 64 // the plain copy fits, its sealed bound does not
+	must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, job))
+	_, claim, err := s.ClaimOutbound(ctx, outboxMaster, outboxTestID, 0, outboxGeneration)
+	must(t, err)
+	must(t, s.CompleteOutbound(ctx, outboxMaster, outboxTestID, 0, claim, nil))
+	plainOnly = 0
+	before := outboxUsage(t, s)
+	if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); !errors.Is(err, ErrSealTooLarge) {
+		t.Fatalf("filed past a full pool: %v", err)
+	}
+	if after := outboxUsage(t, s); after != before {
+		t.Fatalf("a refused filing changed usage: %d -> %d", before, after)
+	}
+	_, err = s.db.Exec("UPDATE outbox SET created_at=created_at-8*86400")
+	must(t, err)
+	ownCopyRetries.Delete(s.namespace + "/" + outboxTestID)
+	if _, err := s.FileOutboundSent(ctx, outboxMaster, outboxTestID); !errors.Is(err, ErrOwnCopyNotKept) {
+		t.Fatalf("a copy without room does not end: %v", err)
+	}
+	if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("still retried: %v %v", pending, err)
+	}
 }

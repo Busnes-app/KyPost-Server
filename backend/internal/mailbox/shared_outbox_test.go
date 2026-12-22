@@ -205,3 +205,49 @@ func TestSharedOutboxFeedback(t *testing.T) {
 	}
 	usageMatches(t, e, "mbxA")
 }
+
+// On the shared layout too, a Sent copy that cannot be sealed ends after a week:
+// the outbox keeps no copy or reservation, the Inbox has the notice, and the
+// counters still match a recount.
+func TestSharedUnsealableCopyEnds(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	t.Cleanup(mailbox.InstallSeal(func(ctx context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		if mailbox.IsOwnCopy(ctx) {
+			return nil, nil, nil, mailbox.ErrOwnCopyUnsealable
+		}
+		return raw, nil, func() {}, nil
+	}))
+	s := sharedStore(t, "mbxA") // its own pass-through seal is not installed over this one
+	master, id, gen := mailbox.OutboxMaster, mailbox.OutboxTestID, mailbox.OutboxGeneration
+	job := mailbox.OutboxTestJob()
+	job.Sent = []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nSubject: Secret plans\r\n\r\nThe plan is on.\r\n")
+	if err := s.QueueOutbound(ctx, master, id, job); err != nil {
+		t.Fatal(err)
+	}
+	_, claim, err := s.ClaimOutbound(ctx, master, id, 0, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteOutbound(ctx, master, id, 0, claim, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_mail.outbox SET created_at = created_at - 8 * 86400 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, org, "mbxA", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FileOutboundSent(ctx, master, id); !errors.Is(err, mailbox.ErrOwnCopyNotKept) {
+		t.Fatalf("after a week: %v", err)
+	}
+	if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("still retried: %v, %v", pending, err)
+	}
+	inbox, err := s.List(ctx, "INBOX", 0, 10)
+	if err != nil || len(inbox) != 1 {
+		t.Fatalf("Inbox = %+v, %v; want the notice", inbox, err)
+	}
+	notice, err := s.Raw(ctx, "INBOX", inbox[0].ID)
+	if err != nil || !bytes.Contains(notice, []byte("visible@outside.test")) || bytes.Contains(notice, []byte("Secret plans")) {
+		t.Fatalf("notice %q, %v", notice, err)
+	}
+	usageMatches(t, e, "mbxA")
+}

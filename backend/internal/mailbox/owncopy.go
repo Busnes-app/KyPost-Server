@@ -36,7 +36,11 @@ func OwnCopy(ctx context.Context) context.Context {
 // the job keeps only its receipt and the account gets a notice in its Inbox.
 var ErrOwnCopyNotKept = errors.New("the Sent copy could not be kept encrypted and was dropped")
 
-// ownCopyKeepFor is how long an unsealable Sent copy is retried before it ends.
+// errOwnCopyEnds tells FileOutboundSent that a failing copy is past ownCopyKeepFor.
+var errOwnCopyEnds = errors.New("the Sent copy is past its last retry")
+
+// ownCopyKeepFor is how long after queueing a Sent copy that cannot be kept sealed
+// (no usable key, or no room even for a note) is retried before it ends.
 const ownCopyKeepFor = 7 * 24 * time.Hour
 
 // ownCopyRetries spaces the retries of an unsealable Sent copy per job, doubling
@@ -54,41 +58,71 @@ func ownCopyDue(namespace, id string) bool {
 	return !ok || !time.Now().Before(r.(ownCopyRetry).next)
 }
 
-// ownCopyGiveUp records a failed seal and reports whether the job, created at
-// created (Unix seconds), is past ownCopyKeepFor.
-func ownCopyGiveUp(namespace, id string, created int64) bool {
-	key := namespace + "/" + id
-	if time.Since(time.Unix(created, 0)) >= ownCopyKeepFor {
-		ownCopyRetries.Delete(key)
-		return true
+// ownCopyFailed turns a failed seal of job id, queued at created (Unix seconds),
+// into its next step: errOwnCopyEnds past ownCopyKeepFor, else a longer pause. Any
+// other error (a store or key lookup that failed) is returned for the usual retry.
+func (s *Store) ownCopyFailed(id string, created int64, err error) error {
+	if !errors.Is(err, ErrOwnCopyUnsealable) && !errors.Is(err, ErrSealTooLarge) {
+		return err
 	}
-	wait := time.Minute
+	if time.Since(time.Unix(created, 0)) >= ownCopyKeepFor {
+		return errOwnCopyEnds
+	}
+	key, wait := s.namespace+"/"+id, time.Minute
 	if r, ok := ownCopyRetries.Load(key); ok {
 		wait = min(r.(ownCopyRetry).wait*2, 6*time.Hour)
 	}
 	ownCopyRetries.Store(key, ownCopyRetry{next: time.Now().Add(wait), wait: wait})
-	return false
+	return err
+}
+
+// endOwnCopy tells the account that its copy was not kept, then drops the copy from
+// the outbox. The notice comes first, so a crash in between repeats it rather than
+// losing it; only a mailbox too full for the notice drops the copy first, to make
+// room. Any failure leaves the job for the next attempt.
+func (s *Store) endOwnCopy(ctx context.Context, master []byte, id string) error {
+	job, _, _, err := s.ReadOutbound(ctx, master, id)
+	if err != nil {
+		return err
+	}
+	noticed := s.noticeCopyNotKept(ctx, job.Sent)
+	if noticed != nil && !errors.Is(noticed, ErrCapacity) {
+		return noticed
+	}
+	if err := s.dropOutboundCopy(ctx, master, id); err != nil {
+		return err
+	}
+	ownCopyRetries.Delete(s.namespace + "/" + id)
+	if noticed != nil {
+		noticed = s.noticeCopyNotKept(ctx, job.Sent)
+	}
+	return errors.Join(ErrOwnCopyNotKept, noticed)
 }
 
 // noticeCopyNotKept tells the account, in its Inbox, that its copy of a message it
 // sent was not kept: recipients and date only, no subject or content.
-func (s *Store) noticeCopyNotKept(ctx context.Context, sent []byte) {
-	to, date, from := "", "", ""
-	if msg, err := mail.ReadMessage(bytes.NewReader(sent)); err == nil {
-		from = msg.Header.Get("From")
-		to = strings.TrimSpace(strings.Join(slices.DeleteFunc([]string{msg.Header.Get("To"), msg.Header.Get("Cc")}, func(v string) bool { return v == "" }), ", "))
-		date = msg.Header.Get("Date")
+func (s *Store) noticeCopyNotKept(ctx context.Context, sent []byte) error {
+	msg, err := mail.ReadMessage(bytes.NewReader(sent))
+	if err != nil {
+		return err
+	}
+	from := msg.Header.Get("From")
+	to := strings.Join(slices.DeleteFunc([]string{msg.Header.Get("To"), msg.Header.Get("Cc")}, func(v string) bool { return v == "" }), ", ")
+	if plain, err := new(mime.WordDecoder).DecodeHeader(to); err == nil {
+		to = plain
 	}
 	if to == "" {
 		to = "your recipients"
 	}
+	date := msg.Header.Get("Date")
 	if date == "" {
 		date = "the day it was sent"
 	}
-	text := "Your copy of the message to " + to + " on " + date + " couldn't be kept, because your encryption key couldn't be used for seven days. The message itself was sent."
+	text := "Your copy of the message to " + to + " on " + date + " couldn't be kept encrypted, so it wasn't kept. The message itself was sent."
 	notice := "From: " + from + "\r\nTo: " + from + "\r\nSubject: A copy of a sent message couldn't be kept\r\nDate: " + time.Now().UTC().Format(time.RFC1123Z) +
 		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + qpEncode(text) + "\r\n"
-	_, _ = s.append(ctx, "INBOX", strings.NewReader(notice), "", "", "", false, nil)
+	_, err = s.append(ctx, "INBOX", strings.NewReader(notice), "", "", "", false, nil)
+	return err
 }
 
 // ownCopyFolder is a folder the account writes its own copies to.
@@ -126,7 +160,9 @@ func (s *Store) sealOwnCopy(ctx context.Context, raw []byte, limit int64) (seale
 	if pgpBody(raw) {
 		return false, raw, nil, noop, nil, nil
 	}
-	if OwnCopyFits(len(raw), limit) {
+	// A small copy is sealed and measured; only a large one is judged by its size
+	// first, so it is not sealed twice.
+	if len(raw) <= largeSealBytes || OwnCopyFits(len(raw), limit) {
 		sealed, out, members, release, err = SealFor(ctx, s.owner, raw)
 		if err != nil {
 			return false, nil, nil, noop, nil, err
@@ -157,7 +193,7 @@ func (s *Store) sealOwnCopy(ctx context.Context, raw []byte, limit int64) (seale
 		release()
 		// The estimate was short: leave out one more part and seal again.
 		smaller, more := fitOwnCopy(fitted, int64(len(fitted))*limit/int64(len(out))-(64<<10))
-		if len(more) == 0 && bytes.Equal(smaller, fitted) {
+		if len(smaller) >= len(fitted) { // already down to the note: it has no room
 			return false, nil, nil, noop, nil, ErrSealTooLarge
 		}
 		fitted, dropped = smaller, append(dropped, more...)

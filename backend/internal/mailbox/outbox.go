@@ -281,17 +281,34 @@ func (s *Store) outboundFits(ctx context.Context, used Usage, job OutboundJob, s
 	if len(job.Sent) > 0 {
 		reserved = 1
 	}
-	plain := int64(len(sealed) + len(job.Sent))
-	if used.Records+int64(1+len(job.Deliveries)+reserved) > int64(s.limits.Records) || plain > s.limits.PayloadBytes-used.Bytes {
+	n := int64(len(job.Sent))
+	free := s.limits.PayloadBytes - used.Bytes - int64(len(sealed))
+	if used.Records+int64(1+len(job.Deliveries)+reserved) > int64(s.limits.Records) || n > free {
 		return 0, 0, ErrCapacity
 	}
-	if err := s.checkReserve(plain, false); err != nil {
-		return 0, 0, err
+	// Hold the sealed upper bound where there is room for it. Without that room the
+	// plain size decides, so a send is refused only where a plain copy would be.
+	if room := min(s.sealedBound(len(job.Sent)), free); room > n && s.admitBytes(ctx, int64(len(sealed))+room) == nil {
+		return reserved, room, nil
 	}
-	if err := s.checkPool(ctx, plain, false); err != nil {
-		return 0, 0, err
+	return reserved, n, s.admitBytes(ctx, int64(len(sealed))+n)
+}
+
+// admitBytes asks the drive reserve and the org's pool for n more bytes.
+func (s *Store) admitBytes(ctx context.Context, n int64) error {
+	if err := s.checkReserve(n, false); err != nil {
+		return err
 	}
-	return reserved, s.sentReservation(ctx, used, job, sealed), nil
+	return s.checkPool(ctx, n, false)
+}
+
+// sealedBound is the most an n-byte Sent copy can take once filed: its sealed
+// upper bound within the message limit, never less than n; 0 without a copy.
+func (s *Store) sealedBound(n int) int64 {
+	if n == 0 {
+		return 0
+	}
+	return max(min(sealGrowth(n), s.limits.MessageBytes), int64(n))
 }
 
 // heldForSent reports whether held is a room sentReservation could have kept for
@@ -303,30 +320,15 @@ func heldForSent(held int64, n int) bool {
 	return held >= int64(n) && held <= max(sealGrowth(n), int64(n))
 }
 
-// copyRoom is how large a filed Sent copy may be: what its job held plus what is
-// free now, never more than the message limit, so filing never takes the mailbox
-// over its quota, even when the copy is sealed only now.
-func (s *Store) copyRoom(held, used int64) int64 {
-	return min(s.limits.MessageBytes, held+max(s.limits.PayloadBytes-used, 0))
-}
-
-// sentReservation is the room held for job's Sent copy: the sealed upper bound
-// (sealGrowth, never more than the message limit) when the mailbox, the drive
-// reserve and the pool have it, else as much of it as they have, never less than
-// the plain copy, which is refused or admitted exactly as before. FileOutboundSent
-// fits the copy into what was held and gives the rest back.
-func (s *Store) sentReservation(ctx context.Context, used Usage, job OutboundJob, sealed []byte) int64 {
-	n := int64(len(job.Sent))
-	if n == 0 {
-		return 0
+// copyRoom is how large the filed copy of an n-byte Sent may be: what its job
+// held, or up to its sealed bound where the mailbox, the drive reserve and the
+// org's pool have the difference now. Filing therefore never exceeds any of them.
+func (s *Store) copyRoom(ctx context.Context, n int, held, used int64) int64 {
+	room := min(s.sealedBound(n), held+max(s.limits.PayloadBytes-used, 0))
+	if room > held && s.admitBytes(ctx, room-held) == nil {
+		return room
 	}
-	bound := min(max(sealGrowth(len(job.Sent)), n), max(s.limits.MessageBytes, n))
-	free := s.limits.PayloadBytes - used.Bytes - int64(len(sealed))
-	r := max(min(bound, free), n)
-	if r > n && (s.checkReserve(int64(len(sealed))+r, false) != nil || s.checkPool(ctx, int64(len(sealed))+r, false) != nil) {
-		r = n
-	}
-	return r
+	return held
 }
 
 // outboxRow is one job as checkOutbound reads it, loaded by either layout:
@@ -640,11 +642,27 @@ func (s *Store) outboundReceipt(master []byte, id string, job OutboundJob, statu
 }
 
 // FileOutboundSent commits the reserved exact copy and receipt together. Retry
-// returns the original ID even after move/deletion and never submits SMTP.
+// returns the original ID even after move/deletion and never submits SMTP. A copy
+// that cannot be kept sealed is retried for ownCopyKeepFor, then ends (endOwnCopy).
 func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) (int64, error) {
-	if s.shared != nil {
-		return s.fileOutboundSentShared(ctx, master, id)
+	if !ownCopyDue(s.namespace, id) {
+		return 0, ErrOwnCopyUnsealable
 	}
+	file := s.fileOutboundSent
+	if s.shared != nil {
+		file = s.fileOutboundSentShared
+	}
+	sent, err := file(ctx, master, id)
+	switch {
+	case err == nil:
+		ownCopyRetries.Delete(s.namespace + "/" + id)
+	case errors.Is(err, errOwnCopyEnds):
+		return 0, s.endOwnCopy(ctx, master, id)
+	}
+	return sent, err
+}
+
+func (s *Store) fileOutboundSent(ctx context.Context, master []byte, id string) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -663,38 +681,13 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	}
 	// The copy is sealed here, on every filing attempt, so no stored row ever
 	// holds it readable; the digest stays the job's so a retry still matches.
-	var held, used int64
-	if err = tx.QueryRowContext(ctx, "SELECT o.sent_bytes,u.payload_bytes FROM outbox o, usage u WHERE o.id=? AND u.id=1", id).Scan(&held, &used); err != nil {
+	var held, used, created int64
+	if err = tx.QueryRowContext(ctx, "SELECT o.sent_bytes,u.payload_bytes,o.created_at FROM outbox o, usage u WHERE o.id=? AND u.id=1", id).Scan(&held, &used, &created); err != nil {
 		return 0, err
 	}
-	if !ownCopyDue(s.namespace, id) {
-		return 0, ErrOwnCopyUnsealable
-	}
-	_, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(held, used))
-	if errors.Is(err, ErrOwnCopyUnsealable) {
-		var created int64
-		if qerr := tx.QueryRowContext(ctx, "SELECT created_at FROM outbox WHERE id=?", id).Scan(&created); qerr != nil || !ownCopyGiveUp(s.namespace, id, created) {
-			return 0, err
-		}
-		// Kept nowhere for a week: the copy ends here, the job keeps only its receipt.
-		dropped := job
-		dropped.Sent = nil
-		_, sealedJob, serr := s.sealOutbound(master, id, dropped)
-		if serr != nil {
-			return 0, serr
-		}
-		if _, err = tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=?,sent_bytes=0,sent_reserved=0 WHERE id=?", sealedJob, id); err != nil {
-			return 0, err
-		}
-		s.compactOutbound(ctx, tx, master, id)
-		if err = tx.Commit(); err != nil {
-			return 0, err
-		}
-		s.noticeCopyNotKept(ctx, job.Sent)
-		return 0, ErrOwnCopyNotKept
-	}
+	_, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
 	if err != nil {
-		return 0, err
+		return 0, s.ownCopyFailed(id, created, err)
 	}
 	defer releaseKey()
 	headers, _, err := rawMetadata(copyRaw)
@@ -720,6 +713,33 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	}
 	s.compactOutbound(ctx, tx, master, id)
 	return sent, commitBody(tx, pending)
+}
+
+// dropOutboundCopy ends job id's unfiled Sent copy: the job keeps its deliveries'
+// receipt, and neither the copy nor its reservation.
+func (s *Store) dropOutboundCopy(ctx context.Context, master []byte, id string) error {
+	if s.shared != nil {
+		return s.dropOutboundCopyShared(ctx, master, id)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	job, _, sent, err := s.readOutbound(ctx, tx, master, id)
+	if err != nil || sent > 0 || len(job.Sent) == 0 {
+		return err
+	}
+	job.Sent = nil
+	_, sealed, err := s.sealOutbound(master, id, job)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=?,sent_bytes=0,sent_reserved=0 WHERE id=?", sealed, id); err != nil {
+		return err
+	}
+	s.compactOutbound(ctx, tx, master, id)
+	return tx.Commit()
 }
 
 // sentCopy checks that job's Sent copy may be filed (some delivery was
