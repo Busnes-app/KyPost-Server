@@ -2,9 +2,11 @@ package config
 
 import (
 	"errors"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/ky-primitives/s3"
@@ -44,11 +46,23 @@ func ObjectStorage() (*s3.Client, error) {
 	if get("KYPOST_S3_ENDPOINT") == "" || get("KYPOST_S3_BUCKET") == "" || get("KYPOST_S3_ACCESS_KEY") == "" || secret == "" {
 		return nil, errors.New("KYPOST_TENANCY=multi requires object storage: KYPOST_S3_ENDPOINT, KYPOST_S3_BUCKET, KYPOST_S3_ACCESS_KEY and KYPOST_S3_SECRET_KEY or KYPOST_S3_SECRET_KEY_FILE")
 	}
-	c, err := s3.New(s3.Config{Endpoint: get("KYPOST_S3_ENDPOINT"), Bucket: get("KYPOST_S3_BUCKET"), Region: get("KYPOST_S3_REGION"), AccessKey: get("KYPOST_S3_ACCESS_KEY"), SecretKey: secret})
+	c, err := s3.New(s3.Config{Endpoint: get("KYPOST_S3_ENDPOINT"), Bucket: get("KYPOST_S3_BUCKET"), Region: get("KYPOST_S3_REGION"), AccessKey: get("KYPOST_S3_ACCESS_KEY"), SecretKey: secret, HTTP: objectHTTP()})
 	if err != nil {
 		return nil, errors.New("KYPOST_S3_ENDPOINT must be an https URL without credentials, query or fragment, and KYPOST_S3_BUCKET a valid bucket name")
 	}
 	return c, nil
+}
+
+// objectHTTP is the bucket's own HTTP client. It keeps 16 idle connections (Go's default is
+// two per host), so a page's parallel reads do not each pay for a TLS handshake. HTTP/1.1
+// only: over HTTP/2 every request shares one connection, and the second try of a stalled
+// read (vol.Object.ReadBody) would wait on the connection that stalled the first.
+func objectHTTP() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConnsPerHost = 16
+	t.Protocols = new(http.Protocols)
+	t.Protocols.SetHTTP1(true)
+	return &http.Client{Transport: t, Timeout: 30 * time.Second}
 }
 
 // ObjectPrefix reads KYPOST_S3_PREFIX, the first segment of every object key, so the suite's

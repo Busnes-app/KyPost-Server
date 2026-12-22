@@ -91,10 +91,10 @@ func TestObjectBodiesOutliveAnOverlappingRelease(t *testing.T) {
 	}
 }
 
-// A threshold below the 64 KiB billing floor installs with one warning naming the floor and
+// A threshold below the 64 KiB billing floor installs with one info line naming the floor and
 // the request cap, every field surviving the production vocabulary filter; at the floor it
 // is silent; 0 refuses the install.
-func TestObjectThresholdStartupWarning(t *testing.T) {
+func TestObjectThresholdStartupNote(t *testing.T) {
 	client, err := s3.New(s3.Config{Endpoint: "https://s3.invalid", Bucket: "kypost-test", AccessKey: "k", SecretKey: "s"})
 	if err != nil {
 		t.Fatal(err)
@@ -132,6 +132,9 @@ func TestObjectThresholdStartupWarning(t *testing.T) {
 			if record[k] != v {
 				t.Errorf("%s = %v, want %s: %s", k, record[k], v, logs.String())
 			}
+		}
+		if record["severity"] != float64(6) { // syslog informational
+			t.Errorf("severity = %v: %s", record["severity"], logs.String())
 		}
 		if record["remedy"] == nil || record["dropped_fields"] != nil {
 			t.Errorf("fields dropped: %s", logs.String())
