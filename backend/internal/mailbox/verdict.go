@@ -13,9 +13,9 @@ import (
 )
 
 // Verdict is what the owner's rules and classifier decided about one received message,
-// in memory and before the seal (E2E_PGP.md, "Rules and sorting at import"). Results
-// only: no text of the message. It is applied in the same transaction that stores the
-// sealed copy, and only when the copy is sealed; plaintext mail is the poller's.
+// in memory and before storage (E2E_PGP.md, "Rules and sorting at import"). Results
+// only: no text of the message. Applied in the same transaction that stores sealed,
+// hosted, or same-cell local deliveries; other plaintext mail stays the poller's.
 type Verdict struct {
 	// Folder is where the message lands: "" for INBOX, "Junk", "Trash", "Archive" (the
 	// Archive/<year> subfolder) or a folder the mailbox already has.
@@ -24,7 +24,7 @@ type Verdict struct {
 	Labels []string
 	// Label and Detail are the decision the poller records for the message.
 	Label, Detail string
-	// Hosted distinguishes a verdict already made on an org-sealed copy from live polling.
+	// Hosted distinguishes a verdict already made on a hosted copy from live polling.
 	Hosted bool `json:",omitempty"`
 	// AutoReplyPeriod is a hosted grant valid only in the original out-of-office period.
 	AutoReplyPeriod string `json:",omitempty"`
@@ -38,7 +38,14 @@ type Verdict struct {
 // message to the poller. It runs outside every directory and users fence.
 type Sorter func(ctx context.Context, owner Owner, raw []byte) (v Verdict, ok bool)
 
-var sorter atomic.Pointer[Sorter]
+// LocalSortTimeout bounds in-process pre-sorting on the same-cell local delivery
+// path so a slow rule or fault never delays delivery. A var so tests can shrink it.
+var LocalSortTimeout = 2 * time.Second
+
+var (
+	sorter      atomic.Pointer[Sorter]
+	localSorter atomic.Pointer[Sorter]
+)
 
 // InstallSorter installs the process's import sorter, like InstallSeal. Only a process
 // that also polls installs one: it holds the owner's rules and the classifier.
@@ -50,6 +57,17 @@ func InstallSorter(f Sorter) (remove func()) {
 	return func() { sorter.CompareAndSwap(p, nil) }
 }
 
+// InstallLocalSorter installs the process's same-cell local delivery sorter, used by
+// both API server processes and daemon processes so local mail lands labelled without
+// waiting for a poll tick.
+func InstallLocalSorter(f Sorter) (remove func()) {
+	p := &f
+	if !localSorter.CompareAndSwap(nil, p) {
+		return func() {}
+	}
+	return func() { localSorter.CompareAndSwap(p, nil) }
+}
+
 // Sort runs the installed sorter, if any.
 func Sort(ctx context.Context, owner Owner, raw []byte) (Verdict, bool) {
 	f := sorter.Load()
@@ -57,6 +75,46 @@ func Sort(ctx context.Context, owner Owner, raw []byte) (Verdict, bool) {
 		return Verdict{}, false
 	}
 	return (*f)(ctx, owner, raw)
+}
+
+// SortLocal runs the installed local sorter (falling back to the general import sorter
+// when only that is installed) behind a tight timeout and panic barrier. Any panic,
+// timeout, or fault returns ok=false so delivery stores the message unlabelled for the
+// poller rather than failing, stalling, or duplicating.
+func SortLocal(ctx context.Context, owner Owner, raw []byte) (Verdict, bool) {
+	f := localSorter.Load()
+	if f == nil {
+		f = sorter.Load()
+	}
+	if f == nil {
+		return Verdict{}, false
+	}
+	sortCtx, cancel := context.WithTimeout(ctx, LocalSortTimeout)
+	defer cancel()
+	type sortResult struct {
+		v  Verdict
+		ok bool
+	}
+	done := make(chan sortResult, 1)
+	go func() {
+		defer func() {
+			if recover() != nil {
+				done <- sortResult{}
+			}
+		}()
+		v, ok := (*f)(sortCtx, owner, raw)
+		if sortCtx.Err() != nil {
+			done <- sortResult{}
+			return
+		}
+		done <- sortResult{v: v, ok: ok}
+	}()
+	select {
+	case res := <-done:
+		return res.v, res.ok
+	case <-sortCtx.Done():
+		return Verdict{}, false
+	}
 }
 
 type verdictsKey struct{}

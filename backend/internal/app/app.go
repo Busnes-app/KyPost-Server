@@ -557,6 +557,11 @@ func runDaemon(ctx context.Context, d runDeps) error {
 		return err
 	}
 	defer func() { restart(nil); <-importDone }()
+	_, stopLocalSorter, err := installLocalSorter(d, newClassifierClient(d.cfg))
+	if err != nil {
+		return err
+	}
+	defer stopLocalSorter()
 	waitMail := electMailRuntime(ctx, d)
 	waitDaemon := elect(ctx, d, worker.RoleDaemon, func(owned context.Context) {
 		if err := runDaemonRole(owned, d, &backups); err != nil {
@@ -592,6 +597,7 @@ func runDaemonRole(owned context.Context, d runDeps, backups *sync.WaitGroup) er
 		return err
 	}
 	// Receiving in this process sorts at import with this poller's rules and classifier.
+	// runDaemon already installed the process's local-delivery sorter before electMailRuntime.
 	defer mailbox.InstallSorter(poller.SortIncoming)()
 	poller.SetConfigPath(d.configPath)
 	poller.SetKyCalendar(d.kycal)
@@ -714,7 +720,17 @@ func runServer(ctx context.Context, d runDeps) error {
 		return err
 	}
 	defer release()
-	srv := newAPIServer(d, nil)
+	classifierClient := newClassifierClient(d.cfg)
+	localSorter, stopLocalSorter, err := installLocalSorter(d, classifierClient)
+	if err != nil {
+		return err
+	}
+	defer stopLocalSorter()
+	var onConfigUpdated func(config.Config)
+	if localSorter != nil {
+		onConfigUpdated = localSorter.UpdateConfig
+	}
+	srv := newAPIServer(d, onConfigUpdated)
 	stopComplaints, err := startComplaints(d, srv)
 	if err != nil {
 		return err
@@ -729,7 +745,7 @@ func runServer(ctx context.Context, d runDeps) error {
 	if instance != "" {
 		srv.SetReplicaInstance(instance, d.store.InstanceLive)
 	}
-	attachClassifier(srv, d, newClassifierClient(d.cfg))
+	attachClassifier(srv, d, classifierClient)
 
 	// Prepare constructs the *http.Server synchronously, before the Serve
 	// goroutine below is even launched, so a stop signal arriving essentially
@@ -855,6 +871,7 @@ func runAll(ctx context.Context, d runDeps) error {
 	}
 	// Receiving in this process sorts at import with this poller's rules and classifier.
 	defer mailbox.InstallSorter(poller.SortIncoming)()
+	defer mailbox.InstallLocalSorter(poller.SortLocalIncoming)()
 	poller.SetConfigPath(d.configPath)
 	srv := newAPIServer(d, poller.UpdateConfig)
 	stopComplaints, err := startComplaints(d, srv)
@@ -1206,6 +1223,34 @@ func startClassifier(ctx context.Context, d runDeps, client *classifier.HTTPClie
 		return nil, err
 	}
 	return warmupClassifierOnStartup(ctx, d.logger, client, poller), nil
+}
+
+// installLocalSorter builds a passive processor.Poller (never started) and registers
+// SortLocalIncoming as the process's local-delivery sorter so same-cell deliveries in
+// --mode server and --mode daemon land labelled without waiting for a poll tick.
+func installLocalSorter(d runDeps, classifierClient *classifier.HTTPClient) (*processor.Poller, func(), error) {
+	if !d.nativeMail {
+		return nil, func() {}, nil
+	}
+	p, err := processor.New(d.cfg, d.logger, d.store, d.users, d.stateDir, d.configDir, nil, classifierClient, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if d.aiSortingOffCause != "" {
+		p.DisableAISorting()
+	} else if err := configureSorter(d.logger, p); err != nil {
+		p.Stop()
+		return nil, nil, err
+	}
+	if d.tenancy != nil {
+		p.SetOrgGate(&tenancy.Gate{DB: d.tenancy, StaffOrg: d.staffOrg, Cells: d.cells})
+	}
+	p.EnableNativeMail()
+	remove := mailbox.InstallLocalSorter(p.SortLocalIncoming)
+	return p, func() {
+		remove()
+		p.Stop()
+	}, nil
 }
 
 // attachClassifier gives the API the classifier for the Ollama version monitor

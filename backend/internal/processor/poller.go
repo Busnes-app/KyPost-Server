@@ -1272,6 +1272,35 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
 			p.outOfOfficeReply(ctx, uc, msg, ownAddress)
 		}
+		// Messages already sorted at import (rules and labels applied in their
+		// storing transaction) skip header re-checks, embedding/LLM rate quota,
+		// and handleMessage's classification path: record once, notify once, drop.
+		if mail, ok := uc.mail.(importVerdicts); ok && !msg.ParseError {
+			id, _ := strconv.ParseInt(strings.TrimSpace(msg.ID), 10, 64)
+			v, found, verr := mail.ImportVerdict(ctx, id)
+			if verr != nil {
+				res.failed++
+				p.settleFailure(uc, msg, &retryableErr{err: verr}, &res)
+				continue
+			}
+			if found {
+				if err := ctx.Err(); err != nil {
+					p.log.Info("shutdown requested, deferring remaining emails", "user_id", uc.id)
+					res.deferFrom(messages[i:])
+					break
+				}
+				messageCtx, messageCancel := context.WithTimeout(ctx, perMessageTimeout)
+				err = p.recordImportVerdict(messageCtx, uc, mail, v, &msg, true)
+				messageCancel()
+				if err != nil {
+					res.failed++
+					p.settleFailure(uc, msg, err, &res)
+				} else {
+					res.processed++
+				}
+				continue
+			}
+		}
 		if headersErr != nil {
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
 			if res.ledgerErr == nil {
@@ -1725,15 +1754,15 @@ func (p *Poller) handleMessage(ctx context.Context, uc userCtx, msg imapadapter.
 	if msg.ParseError {
 		return imapadapter.ErrMalformedMIME
 	}
-	// Sorted at import, before the seal: record that verdict, and run nothing again.
-	if mail, ok := uc.mail.(importVerdicts); ok && (msg.PGPEncrypted || p.orgGate != nil) {
+	// Sorted at import: record that verdict, notify once, and run nothing again.
+	if mail, ok := uc.mail.(importVerdicts); ok {
 		id, _ := strconv.ParseInt(strings.TrimSpace(msg.ID), 10, 64)
 		v, found, err := mail.ImportVerdict(ctx, id)
 		if err != nil {
 			return &retryableErr{err: err}
 		}
 		if found {
-			return p.recordImportVerdict(ctx, uc, mail, v, true)
+			return p.recordImportVerdict(ctx, uc, mail, v, &msg, true)
 		}
 	}
 	if uc.encryptIncoming && !msg.PGPEncrypted && !msg.TooLarge {

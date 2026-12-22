@@ -608,13 +608,14 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 			return 0, err
 		}
 	}
-	// Only sealed deliveries carry a verdict. Hosted keyless deliveries can also
-	// carry one when their body and subject are stored under the org key.
+	// Apply an import-time verdict to sealed deliveries, hosted deliveries (keyed,
+	// keyless, or pre-encrypted), and same-cell local deliveries; other plaintext
+	// deliveries stay the poller's.
 	verdict, sorted := verdictFor(ctx, s.owner)
 	// A keyless owner's mail in multi mode: body to object storage whatever its size and
 	// the subject sealed, both under the org data key, so no row holds it in plaintext.
 	atRest := !sealed && s.objects != nil && (gateway != "" || imported != nil)
-	sorted = sorted && (sealed || atRest && verdict.Hosted) && gateway != "" && folder == "INBOX"
+	sorted = sorted && (sealed || verdict.Hosted || gateway == LocalDeliveryGateway) && gateway != "" && folder == "INBOX"
 	stored, pending, err := s.stash(ctx, raw, atRest)
 	if err != nil {
 		return 0, err

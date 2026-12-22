@@ -74,11 +74,12 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 
 	life := NewLifecycleStore(s.ConfigDir)
 
-	// Pre-seal sorting (rules/classifier) runs outside the authority fences so
-	// no network I/O runs while locks are held.
-	if previewAddr, _, aerr := life.NativeAddressFor(rcpt); aerr == nil && previewAddr.Mailbox != "" {
+	// Pre-delivery sorting (rules/classifier) runs outside the authority fences so
+	// no network I/O or slow rule runs while locks are held. Any fault, timeout, or
+	// panic returns ok=false so the message is stored unlabelled for the poller.
+	if previewAddr, _, aerr := life.NativeAddressForContext(deliverCtx, rcpt); aerr == nil && previewAddr.Mailbox != "" {
 		if preview, ok, merr := life.NativeMailboxAssignment(previewAddr.Mailbox); merr == nil && ok {
-			if v, sorted := mailbox.Sort(deliverCtx, preview.Owner, raw); sorted {
+			if v, sorted := mailbox.SortLocal(deliverCtx, preview.Owner, raw); sorted {
 				deliverCtx = mailbox.WithVerdicts(deliverCtx, map[mailbox.Owner]mailbox.Verdict{preview.Owner: v})
 			}
 		}

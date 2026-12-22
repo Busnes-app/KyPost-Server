@@ -1,0 +1,441 @@
+package processor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	classifier "github.com/Busnes-app/kypost-server/backend/internal/adapters/classifier"
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/rules"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
+)
+
+func pgpEncryptedRaw(from, to, subject, extraHeaders, ciphertextCanary string) []byte {
+	var b strings.Builder
+	b.WriteString("From: " + from + "\r\n")
+	b.WriteString("To: " + to + "\r\n")
+	b.WriteString("Subject: " + subject + "\r\n")
+	b.WriteString("Date: Tue, 01 Sep 2026 10:00:00 +0000\r\n")
+	b.WriteString("Message-ID: <enc-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "@example.com>\r\n")
+	if extraHeaders != "" {
+		b.WriteString(extraHeaders)
+	}
+	b.WriteString("MIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"encbound\"\r\n\r\n")
+	b.WriteString("--encbound\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n")
+	b.WriteString("--encbound\r\nContent-Type: application/octet-stream\r\n\r\n")
+	b.WriteString("-----BEGIN PGP MESSAGE-----\r\n\r\n" + ciphertextCanary + "\r\n-----END PGP MESSAGE-----\r\n")
+	b.WriteString("--encbound--\r\n")
+	return []byte(b.String())
+}
+
+// Encrypted mail sorted at import (both local and hosted MX) inspects ONLY outer headers:
+// no body access, no classifier/embedding calls, no new logs, no "Encrypted" keyword.
+func TestLocalAndHostedEncryptedPreSortOuterHeadersOnly(t *testing.T) {
+	p, uc, owner, _, _, _, calls, _ := importSortFixture(t)
+	var logBuf bytes.Buffer
+	quietLog, err := logging.NewWithOutput(&logBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.log = quietLog
+
+	rs, err := p.userRulesStore(uc.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Body rule matching the canary MUST NOT fire on encrypted mail.
+	const canary = "ciphertext-canary-9914"
+	if _, err := rs.Upsert(rules.Rule{
+		Name:    "body-canary",
+		Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "body", Comparator: "contains", Value: canary}}},
+		Actions: []rules.Action{{Type: "spam"}, {Type: "stop"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Outer header rule MUST fire on encrypted mail (Promotions is in the default allowlist).
+	if _, err := rs.Upsert(rules.Rule{
+		Name:    "header-promotions",
+		Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "header", Header: "X-Promo-Notice", Comparator: "equals", Value: "yes"}}},
+		Actions: []rules.Action{{Type: "keyword", Value: "Promotions"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	plainFallbackRaw := pgpEncryptedRaw("bob@example.com", "alice@example.com", pgpmail.OuterPlaceholderSubject, "", canary)
+	headerMatchRaw := pgpEncryptedRaw("bob@example.com", "alice@example.com", pgpmail.OuterPlaceholderSubject, "X-Promo-Notice: yes\r\n", canary)
+
+	for _, mode := range []struct {
+		name string
+		run  func(raw []byte) (mailbox.Verdict, bool)
+	}{
+		{"local", func(raw []byte) (mailbox.Verdict, bool) {
+			return p.SortLocalIncoming(t.Context(), owner, raw)
+		}},
+		{"hosted-mx", func(raw []byte) (mailbox.Verdict, bool) {
+			v, ok, err := p.SortHostedIncoming(t.Context(), t.Context(), owner, raw, "bob@example.com", []string{"alice@example.com"}, nil)
+			if err != nil {
+				t.Fatalf("SortHostedIncoming: %v", err)
+			}
+			return v, ok
+		}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			logBuf.Reset()
+			beforeCalls := calls.Load()
+
+			// 1) No matching header rule -> fallback Primary, body rule ignored.
+			v, ok := mode.run(plainFallbackRaw)
+			if !ok {
+				t.Fatal("expected encrypted mail to be pre-sorted")
+			}
+			if v.Folder != "" || v.Label != "Primary" || !slices.Equal(v.Labels, []string{"Primary"}) {
+				t.Fatalf("fallback verdict = %+v; want INBOX + Primary only", v)
+			}
+			if v.ForwardClean || v.AutoReplyPeriod != "" {
+				t.Fatalf("encrypted verdict must never mark forward-clean or auto-reply: %+v", v)
+			}
+
+			// 2) Matching outer-header rule -> keeps Promotions without stacking Primary, body rule ignored.
+			v, ok = mode.run(headerMatchRaw)
+			if !ok {
+				t.Fatal("expected header-matched encrypted mail to be pre-sorted")
+			}
+			if v.Folder != "" || v.Label != "Promotions" || !slices.Equal(v.Labels, []string{"Promotions"}) {
+				t.Fatalf("header-rule verdict = %+v; want INBOX + Promotions only", v)
+			}
+
+			if calls.Load() != beforeCalls {
+				t.Fatalf("classifier called %d times on encrypted mail; want 0", calls.Load()-beforeCalls)
+			}
+			if logBuf.Len() != 0 {
+				t.Fatalf("unexpected log output on encrypted pre-sort: %s", logBuf.String())
+			}
+		})
+	}
+}
+
+func TestLocalPreSortTimeoutAndCorruptRulesFallBackUnlabelled(t *testing.T) {
+	p, uc, owner, _, _, _, _, _ := importSortFixture(t)
+
+	// Cancelled/expired deadline -> returns ok=false (no partial rule outcome).
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if v, ok := p.SortLocalIncoming(expired, owner, importRaw("hello", "world")); ok {
+		t.Fatalf("expired context returned verdict=%+v; want ok=false", v)
+	}
+
+	// Corrupt rules.json -> returns ok=false so delivery stores unlabelled for the poller.
+	if err := os.WriteFile(filepath.Join(p.userStateDir(uc.id), "rules.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := p.SortLocalIncoming(t.Context(), owner, importRaw("hello", "world")); ok {
+		t.Fatalf("corrupt rules returned verdict=%+v; want ok=false", v)
+	}
+}
+
+type noopOrgGate struct{}
+
+func (noopOrgGate) Serve(context.Context, string) error { return nil }
+
+// Tests exact-once decision, push, unread count, and muted-thread rules across
+// self-hosted single-tenant (keyless plaintext & encrypted) and hosted multi-tenant
+// (keyless plaintext & encrypted), in both delivery/poll orders.
+func TestLocalPreSortPollerExactOnceSelfHostedHostedAndMuted(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hosted    bool
+		encrypted bool
+	}{
+		{"self-hosted-plaintext", false, false},
+		{"self-hosted-encrypted", false, true},
+		{"hosted-keyless-plaintext", true, false},
+		{"hosted-keyless-encrypted", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, uc, _ := incomingPollerForTest(t)
+			// Clear recipient's PGP key to test keyless owner / self-hosted single-tenant.
+			if _, err := p.users.ClearPGPIdentity(uc.id, nil); err != nil {
+				t.Fatal(err)
+			}
+			const issuer = "https://identity.example.test"
+			if err := p.users.LinkSSOIssuer(issuer, uc.id, "alice-sub", "alice", "alice@example.com"); err != nil {
+				t.Fatal(err)
+			}
+			owner := mailbox.Owner{Issuer: issuer, Subject: "alice-sub", Mailbox: uc.id}
+			if tc.hosted {
+				p.SetOrgGate(noopOrgGate{})
+				p.DisableAISorting()
+			}
+
+			// Count classifier calls: poller MUST NOT classify import-sorted mail again.
+			var classifyCalls atomic.Int32
+			llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload struct {
+					Format json.RawMessage `json:"format"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				if len(payload.Format) != 0 {
+					classifyCalls.Add(1)
+				}
+				_, _ = w.Write([]byte(`{"response":"Primary"}`))
+			}))
+			t.Cleanup(llm.Close)
+			p.classifier = classifier.NewHTTPClient(llm.URL, "", "", "", time.Second)
+			t.Cleanup(mailbox.InstallSeal(IncomingSeal(p.users, p.stateDir, p.globalStore, nil)))
+			t.Cleanup(mailbox.InstallLocalSorter(p.SortLocalIncoming))
+
+			// Configure recipient pull-mode device so push dispatches are recorded deterministically.
+			if err := uc.store.UpsertNativeDevice(state.NativeDevice{DeviceID: "phone", Platform: "android", PushToken: "synthetic"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := uc.store.SetNativeDeliveryMode(state.DeliveryModePull); err != nil {
+				t.Fatal(err)
+			}
+			uc.settings = config.UserNotificationSettings{Mode: "all"}
+
+			// Add a muted-thread rule: replies referencing <muted-thread@example.com> are
+			// archived with stop, producing 0 INBOX unread and 0 push.
+			rs, err := p.userRulesStore(uc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rs.Upsert(rules.Rule{
+				Name:    "mute-thread",
+				Enabled: true,
+				Match: rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{
+					{Field: "header", Header: "References", Comparator: "contains", Value: "<muted-thread@example.com>"},
+				}},
+				Actions: []rules.Action{{Type: "archive"}, {Type: "stop"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), owner, mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 8 << 20, Records: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			client, err := mailbox.NewClient(store, "alice@example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			uc.mail, uc.mailbox, uc.primary = client, uc.id, uc.store
+			uc.rules, _ = p.checkedRules(uc.id)
+
+			ctx := t.Context()
+			deliverLocalMsg := func(delivery, subject, extraHeaders, body string) int64 {
+				var raw []byte
+				if tc.encrypted {
+					raw = pgpEncryptedRaw("bob@example.com", "alice@example.com", pgpmail.OuterPlaceholderSubject, extraHeaders, body)
+				} else {
+					raw = []byte("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: " + subject + "\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\n" + extraHeaders + "\r\n" + body + "\r\n")
+				}
+				v, ok := mailbox.SortLocal(ctx, owner, raw)
+				if !ok {
+					t.Fatalf("SortLocal(%s) returned ok=false", delivery)
+				}
+				id, err := store.Import(
+					mailbox.WithVerdicts(ctx, map[mailbox.Owner]mailbox.Verdict{owner: v}),
+					mailbox.Receipt{
+						Gateway:    mailbox.LocalDeliveryGateway,
+						Delivery:   delivery,
+						Sender:     "bob@example.com",
+						Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}},
+					},
+					bytes.NewReader(raw),
+				)
+				if err != nil {
+					t.Fatalf("Import(%s): %v", delivery, err)
+				}
+				return id
+			}
+
+			// 1) Normal message delivered while daemon is stopped -> immediately labelled Primary & unread.
+			msg1 := deliverLocalMsg("d1:0", "hello-1", "", "body-one")
+			inbox, err := store.List(ctx, "INBOX", 0, 10)
+			if err != nil || len(inbox) != 1 || inbox[0].ID != msg1 || !slices.Contains(inbox[0].Labels, "Primary") || inbox[0].Seen {
+				t.Fatalf("before daemon: INBOX = %+v, err=%v; want 1 unread Primary message", inbox, err)
+			}
+
+			// 2) Muted-thread reply delivered while daemon is stopped -> archived immediately.
+			deliverLocalMsg("d-muted:0", "re: muted", "References: <muted-thread@example.com>\r\n", "muted-body")
+			if inbox, err = store.List(ctx, "INBOX", 0, 10); err != nil || len(inbox) != 1 {
+				t.Fatalf("muted reply leaked into INBOX: %+v, err=%v", inbox, err)
+			}
+			archived, err := store.List(ctx, "Archive/2026", 0, 10)
+			if err != nil || len(archived) != 1 {
+				t.Fatalf("muted reply not archived: %+v, err=%v", archived, err)
+			}
+
+			// 3) User reads a second message BEFORE the daemon starts -> must NOT push on daemon start.
+			msgReadEarly := deliverLocalMsg("d-read:0", "read-early", "", "body-read")
+			if err := client.ApplyInboxAction(ctx, strconv.FormatInt(msgReadEarly, 10), "read", "INBOX", ""); err != nil {
+				t.Fatal(err)
+			}
+
+			callsBeforePoller := classifyCalls.Load()
+			runPollerPass := func() {
+				unread, _, err := client.ListUnreadInbox(ctx, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				res := p.processBatch(ctx, uc, unread, nil, false, nil)
+				if res.failed != 0 || res.ledgerErr != nil {
+					t.Fatalf("processBatch failed: %+v", res)
+				}
+				p.recordFiledVerdicts(ctx, uc)
+			}
+
+			// Run two poller passes to prove idempotency (no second sort/count/push).
+			runPollerPass()
+			runPollerPass()
+
+			if classifyCalls.Load() != callsBeforePoller {
+				t.Fatalf("poller called classifier %d times for already-sorted mail; want 0", classifyCalls.Load()-callsBeforePoller)
+			}
+			decisions, err := uc.store.DecisionsStrict(0)
+			if err != nil || len(decisions) != 3 {
+				t.Fatalf("decisions = %d (%v), want 3 (msg1 + muted + read-early)", len(decisions), err)
+			}
+			if tc.hosted || tc.encrypted {
+				for _, d := range decisions {
+					if d.Subject != pgpmail.OuterPlaceholderSubject {
+						t.Fatalf("hosted/encrypted decision leaked subject %q", d.Subject)
+					}
+				}
+			}
+			// Exactly 1 push notification (only for msg1; 0 for muted, 0 for read-early).
+			queued, _, err := uc.store.PullNotificationsAfterStrict("phone", 0)
+			if err != nil || len(queued) != 1 {
+				t.Fatalf("push count = %d (err=%v); want 1", len(queued), err)
+			}
+			// Unread count in INBOX is still exactly 1 (msg1).
+			unreadAfter, _, err := client.ListUnreadInbox(ctx, "")
+			if err != nil || len(unreadAfter) != 1 || unreadAfter[0].ID != strconv.FormatInt(msg1, 10) {
+				t.Fatalf("unread INBOX after poller = %+v (err=%v); want only msg1", unreadAfter, err)
+			}
+			if left, err := client.FiledImportVerdicts(ctx); err != nil || len(left) != 0 {
+				t.Fatalf("stranded import verdicts: %d, err=%v", len(left), err)
+			}
+
+			// 4) Reverse order: deliver while daemon is running, run poller immediately, then run again.
+			deliverLocalMsg("d2:0", "hello-2", "", "body-two")
+			runPollerPass()
+			runPollerPass()
+			if queued, _, _ := uc.store.PullNotificationsAfterStrict("phone", 0); len(queued) != 2 {
+				t.Fatalf("push count after second delivery = %d; want 2 (1 per unread INBOX delivery)", len(queued))
+			}
+			if decisions, _ := uc.store.DecisionsStrict(0); len(decisions) != 4 {
+				t.Fatalf("decision count after second delivery = %d; want 4", len(decisions))
+			}
+		})
+	}
+}
+
+// Verifies snoozed messages pre-sorted at import never double-notify or lose Primary
+// in both orders: snoozed before daemon starts (future wake) and already due at daemon start.
+func TestLocalPreSortSnoozedThreadBothOrders(t *testing.T) {
+	for _, alreadyDue := range []bool{false, true} {
+		name := "future-wake"
+		if alreadyDue {
+			name = "due-on-daemon-start"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newSnoozeFixture(t)
+			ctx := t.Context()
+			raw := []byte("From: bob@example.com\r\nTo: one@example.test\r\nSubject: snoozed-local\r\nMessage-ID: <snz-" + name + "@example.com>\r\n\r\nbody\r\n")
+			verdict := mailbox.Verdict{Label: "Primary", Labels: []string{"Primary"}, Detail: "sorted at import"}
+			id, err := f.box.Import(
+				mailbox.WithVerdicts(ctx, map[mailbox.Owner]mailbox.Verdict{f.box.Owner(): verdict}),
+				mailbox.Receipt{Gateway: mailbox.LocalDeliveryGateway, Delivery: "snz-" + name, Sender: "bob@example.com", Recipients: []mailbox.Recipient{{Address: "one@example.test", Generation: 1}}},
+				bytes.NewReader(raw),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// User sees it in Primary while daemon is stopped, and snoozes it.
+			wakeAt := time.Now().Unix() + 3600
+			if alreadyDue {
+				wakeAt = time.Now().Unix() - 1
+			}
+			if err := f.st.Snooze("<snz-"+name+"@example.com>", wakeAt); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.uc.mail.ApplyInboxAction(ctx, strconv.FormatInt(id, 10), "move", "INBOX", imapadapter.SnoozedFolder); err != nil {
+				t.Fatal(err)
+			}
+
+			runTick := func() {
+				f.p.wakeSnoozed(ctx, f.uc)
+				unread, _, err := f.uc.mail.ListUnreadInbox(ctx, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				res := f.p.processBatch(ctx, f.uc, unread, nil, false, nil)
+				if res.failed != 0 || res.ledgerErr != nil {
+					t.Fatalf("processBatch: %+v", res)
+				}
+				f.p.recordFiledVerdicts(ctx, f.uc)
+			}
+
+			runTick()
+			runTick()
+
+			if alreadyDue {
+				// Woken on first tick: Primary preserved, 1 decision, 1 push (not 2!).
+				inbox, err := f.box.List(ctx, "INBOX", 0, 10)
+				if err != nil || len(inbox) != 1 || !slices.Contains(inbox[0].Labels, "Primary") || inbox[0].Seen {
+					t.Fatalf("due woken INBOX = %+v, err=%v; want unread Primary", inbox, err)
+				}
+				if queued, _, _ := f.st.PullNotificationsAfterStrict("one", 0); len(queued) != 1 {
+					t.Fatalf("due-on-start push count = %d; want 1", len(queued))
+				}
+				if decisions, _ := f.st.DecisionsStrict(0); len(decisions) != 1 {
+					t.Fatalf("due-on-start decisions = %d; want 1", len(decisions))
+				}
+				return
+			}
+
+			// Not due yet: decision recorded once with 0 arrival push while still in Snoozed.
+			if queued, _, _ := f.st.PullNotificationsAfterStrict("one", 0); len(queued) != 0 {
+				t.Fatalf("snoozed-before-daemon arrival push = %d; want 0", len(queued))
+			}
+			if decisions, _ := f.st.DecisionsStrict(0); len(decisions) != 1 {
+				t.Fatalf("snoozed-before-daemon decisions = %d; want 1", len(decisions))
+			}
+
+			// Now advance snooze to due and run two ticks -> returns to Primary with exactly 1 wake push.
+			if err := f.st.Snooze("<snz-"+name+"@example.com>", time.Now().Unix()-1); err != nil {
+				t.Fatal(err)
+			}
+			runTick()
+			runTick()
+			inbox, err := f.box.List(ctx, "INBOX", 0, 10)
+			if err != nil || len(inbox) != 1 || !slices.Contains(inbox[0].Labels, "Primary") || inbox[0].Seen {
+				t.Fatalf("later woken INBOX = %+v, err=%v; want unread Primary", inbox, err)
+			}
+			if queued, _, _ := f.st.PullNotificationsAfterStrict("one", 0); len(queued) != 1 {
+				t.Fatalf("later wake push count = %d; want 1", len(queued))
+			}
+		})
+	}
+}

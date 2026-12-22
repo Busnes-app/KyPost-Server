@@ -32,6 +32,12 @@ import (
 // multipart/encrypted Content-Type.
 const pgpMIMEProtocol = "application/pgp-encrypted"
 
+// IsPGPMIMERootContentType reports whether a raw Content-Type header value is
+// an RFC 3156 PGP/MIME envelope root, inspecting only the outer header value.
+func IsPGPMIMERootContentType(raw string) bool {
+	return isPGPMIMERootContentType(raw)
+}
+
 // isPGPMIMERootContentType reports whether a raw Content-Type header value is
 // an RFC 3156 PGP/MIME envelope root.
 //

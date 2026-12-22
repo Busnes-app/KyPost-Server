@@ -65,7 +65,7 @@ func (p *Poller) wakeSnoozed(ctx context.Context, uc userCtx) {
 			p.log.Error("snooze wake record failed", "user_id", uc.id, "error", err.Error())
 		}
 		woke = true
-		if native && !p.arrivalPending(uc, uid) {
+		if native && !p.arrivalPending(ctx, uc, uid) {
 			p.notifyWoken(ctx, uc, uid)
 		}
 	}
@@ -96,13 +96,22 @@ func (p *Poller) pinWoken(ctx context.Context, uc userCtx) {
 }
 
 // arrivalPending reports that a native message has not been processed yet
-// and sits above the checkpoint, so the poll that follows will notify for it.
-func (p *Poller) arrivalPending(uc userCtx, uid int) bool {
+// and sits above the checkpoint (or carries an unrecorded import verdict on a
+// mailbox with no checkpoint yet), so the poll that follows will notify for it.
+func (p *Poller) arrivalPending(ctx context.Context, uc userCtx, uid int) bool {
 	if seen, err := uc.store.Seen(strconv.Itoa(uid)); err != nil || seen {
 		return false
 	}
 	checkpoint, err := uc.store.Checkpoint()
 	if err != nil {
+		return false
+	}
+	if checkpoint == "" {
+		if mail, ok := uc.mail.(importVerdicts); ok {
+			if _, found, err := mail.ImportVerdict(ctx, int64(uid)); err == nil && found {
+				return true
+			}
+		}
 		return false
 	}
 	cp, err := strconv.Atoi(checkpoint)
