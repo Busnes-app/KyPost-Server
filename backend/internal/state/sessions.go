@@ -135,6 +135,27 @@ ON CONFLICT (user_id) DO UPDATE SET gen = excluded.gen`, userID, seq); err != ni
 	return seq, tx.Commit()
 }
 
+// UserSession is one stored session row of a user: its token hash and data.
+type UserSession struct{ Hash, Data string }
+
+// UserSessions lists userID's stored sessions, for a clean-up that keeps some.
+func (s *Store) UserSessions(ctx context.Context, userID string) ([]UserSession, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT token_hash, data FROM sessions WHERE user_id = ?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserSession
+	for rows.Next() {
+		var r UserSession
+		if err := rows.Scan(&r.Hash, &r.Data); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // RevocationSeq is the global revocation sequence: the fence a sign-in reads first.
 func (s *Store) RevocationSeq(ctx context.Context) (uint64, error) {
 	return metaUint(ctx, s.db, metaRevocationSeq)

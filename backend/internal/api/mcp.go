@@ -183,7 +183,8 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		// A revoked, idle or inactive token fails like a wrong secret: the answer
 		// never says which.
 		now := time.Now()
-		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && (standing == nil || temporary)
+		// A token from before a role change or deactivation is over, deleted or not.
+		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && tok.CredentialGeneration == user.CredentialGeneration && (standing == nil || temporary)
 		if ok && s.multiTenant() {
 			if tok.ExpiresAt == 0 {
 				if err := s.globalStore.BackfillAgentTokenExpiry(ctx, now.Unix(), int64(agentTokenMaxLifetime/time.Second), tok.UserID, tok.ID); err != nil {
@@ -720,6 +721,8 @@ func readForAgent(ctx context.Context, client imapadapter.Client, folder string,
 	switch {
 	case !ok:
 		return mcpMessage{}, errors.New(msgNoMessage)
+	case c.Unavailable:
+		return mcpMessage{}, errors.New(msgMailUnavailable)
 	case c.ParseError:
 		return mcpMessage{}, errors.New("this message cannot be parsed; the user can open it in KyPost")
 	case c.TooLarge:

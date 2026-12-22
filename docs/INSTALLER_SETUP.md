@@ -168,6 +168,8 @@ it fails if anything is absent or differs, without publishing configuration, aud
 creating application locks, migrating state or claiming a recovery code. `setup-status`
 uses the same existing read-only database and lock-free backup inspection. SQLite may
 maintain live WAL shared-memory companions; checks are advisory across independent files.
+Both commands work on settings kept in files and refuse an install that keeps its
+documents in PostgreSQL.
 
 Use top-level `clientSecretFile` beside `sso`, `pairingSecretFile` beside the retained
 pairing-secret witness, and `recovery.codeFile` instead of the corresponding inline

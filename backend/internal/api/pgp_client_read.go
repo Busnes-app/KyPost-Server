@@ -77,6 +77,11 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "message not found", http.StatusNotFound)
 		return
 	}
+	if content.Unavailable {
+		s.logger.Error("message body unavailable", "uid", strconv.Itoa(uid))
+		http.Error(w, "failed to fetch message", http.StatusBadGateway)
+		return
+	}
 	if content.TooLarge {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
 			"error": "message exceeds the maximum size this server will hold in memory",

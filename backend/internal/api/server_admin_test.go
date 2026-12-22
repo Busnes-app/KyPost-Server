@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
@@ -190,6 +191,55 @@ func TestStatusReportsPollFreshness(t *testing.T) {
 	}
 	if got := call(); got.CheckpointHeldSince != "" {
 		t.Fatalf("checkpointHeldSinceUtc = %q, want cleared once the checkpoint advanced", got.CheckpointHeldSince)
+	}
+}
+
+// An idle mailbox's stored tick is rewritten about hourly, so the page takes the
+// daemon's last poll cycle instead, but only when that vouches for this user.
+func TestStatusTakesThePollCycleOnlyForACurrentUser(t *testing.T) {
+	srv := newTestServer(t)
+	srv.health.MarkHealthy()
+	now := time.Now().UTC().Truncate(time.Second)
+	at := func(age time.Duration) string { return now.Add(-age).Format(time.RFC3339) }
+	cycle := at(time.Minute)
+	// One process for both (mode "all"): its own cycle must not stand in for a
+	// report that is stale or has none.
+	srv.health.SetPollCycle(now.Add(-time.Minute), nil, false)
+	for name, tc := range map[string]struct {
+		st     health.Status
+		report time.Time
+		tick   string
+		want   string
+	}{
+		"current":                  {health.Status{Healthy: true, PollCycleUTC: cycle}, now, at(65 * time.Minute), cycle},
+		"another user was missed":  {health.Status{Healthy: true, PollCycleUTC: cycle, PollMissed: []string{"other"}}, now, at(65 * time.Minute), cycle},
+		"this user was missed":     {health.Status{Healthy: true, PollCycleUTC: cycle, PollMissed: []string{"other", "me"}}, now, at(65 * time.Minute), at(65 * time.Minute)},
+		"the list was cut":         {health.Status{Healthy: true, PollCycleUTC: cycle, PollMissed: []string{"other"}, PollMissedMore: true}, now, at(65 * time.Minute), at(65 * time.Minute)},
+		"the daemon stopped":       {health.Status{Healthy: true, PollCycleUTC: cycle}, now.Add(-health.DaemonHeartbeatMaxAge - time.Minute), at(65 * time.Minute), at(65 * time.Minute)},
+		"a daemon without a cycle": {health.Status{Healthy: true}, now, at(65 * time.Minute), at(65 * time.Minute)},
+		"not polled any more":      {health.Status{Healthy: true, PollCycleUTC: cycle}, now, at(3 * time.Hour), at(3 * time.Hour)},
+		"the tick is newer":        {health.Status{Healthy: true, PollCycleUTC: cycle}, now, at(time.Second), at(time.Second)},
+	} {
+		raw, err := health.NewDaemonReport(tc.st, tc.report).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.globalStore.SetDaemonHealth(raw); err != nil {
+			t.Fatal(err)
+		}
+		if got := srv.currentPollTick("me", tc.tick); got != tc.want {
+			t.Errorf("%s: %s, want %s", name, got, tc.want)
+		}
+	}
+	// User IDs stay out of the health answer.
+	raw, _ := health.NewDaemonReport(health.Status{Healthy: true, PollCycleUTC: cycle, PollMissed: []string{"someone-missed"}}, now).Encode()
+	if err := srv.globalStore.SetDaemonHealth(raw); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	srv.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if strings.Contains(rec.Body.String(), "someone-missed") {
+		t.Fatalf("health names a missed user: %s", rec.Body.String())
 	}
 }
 

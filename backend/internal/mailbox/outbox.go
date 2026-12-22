@@ -606,6 +606,11 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	if s.shared != nil {
 		return s.fileOutboundSentShared(ctx, master, id)
 	}
+	pending, err := s.stashSent(ctx, master, id)
+	if err != nil {
+		return 0, err
+	}
+	defer s.release(ctx, pending)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -622,11 +627,10 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	if err != nil {
 		return 0, err
 	}
-	stored, pending, err := s.stash(ctx, job.Sent, false)
+	stored, err := pending.sentRaw(job.Sent)
 	if err != nil {
 		return 0, err
 	}
-	defer s.release(ctx, pending)
 	if err = tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES('Sent',?,?,?,?,?,?,?,?,1,0) RETURNING id`, stored, hashIncoming(job.Sent), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), headers.Get("Cc"), headers.Get("Bcc"), at.Format(time.RFC3339)).Scan(&sent); err != nil {
 		return 0, err
 	}
@@ -641,6 +645,36 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 	}
 	s.compactOutbound(ctx, tx, master, id)
 	return sent, commitBody(tx, pending)
+}
+
+// stashSent uploads a job's Sent copy that belongs in object storage before the
+// transaction that files it, so a slow bucket never holds the mailbox's lock or a
+// database connection. nil means the copy stays in the row, or is already filed.
+func (s *Store) stashSent(ctx context.Context, master []byte, id string) (*pendingBody, error) {
+	if s.objects == nil {
+		return nil, nil
+	}
+	job, statuses, sent, err := s.ReadOutbound(ctx, master, id)
+	if err != nil || sent > 0 {
+		return nil, err
+	}
+	if _, _, err := sentCopy(job, statuses); err != nil {
+		return nil, err
+	}
+	_, pending, err := s.stash(ctx, job.Sent, false)
+	return pending, err
+}
+
+// sentRaw is what the row keeps of the Sent copy the transaction read: the bytes, or
+// empty for an uploaded one, which must hold those same bytes.
+func (p *pendingBody) sentRaw(sent []byte) ([]byte, error) {
+	if p == nil {
+		return sent, nil
+	}
+	if p.sum != sha256.Sum256(sent) {
+		return nil, ErrOutbound
+	}
+	return []byte{}, nil
 }
 
 // sentCopy checks that job's Sent copy may be filed (some delivery was

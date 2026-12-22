@@ -96,6 +96,8 @@ var orgAdmitExempt = map[string]string{
 	"handleNativeRecoveryRepair": "platform route: whole-install native recovery, staff only (K7); it repairs the accounts the restored ledger names",
 	"handleUsersClearMFA":        "u is the record DisableTOTP returns for id, which staffTarget admitted",
 	"handleUsersDeactivate":      "u is the record Deactivate returns for id, which staffTarget admitted",
+	"handleUsersReactivate":      "u is the record Reactivate returns for id, which staffTarget admitted",
+	"handleUsersUpdate":          "u is the record SetRole returns for id, which staffTarget admitted",
 	"setNativeMailboxState":      "owner is the account of mailbox id, which staffMailboxAdmit admitted",
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
@@ -144,7 +145,7 @@ func TestAuthSnapshotPGParity(t *testing.T) {
 
 	// 3. A stale org cache answers 503 on both paths and keeps the session (matching
 	// TestOrgStatusOnEverySurface); it works again once the cache is fresh.
-	staleTime := time.Now().Add(-2 * time.Hour).Unix()
+	staleTime := time.Now().Add(-tenancy.StaleAfter - time.Hour).Unix()
 	if _, err := srv.tenancy.Exec(`UPDATE orgs SET polled_at = ? WHERE id = ?`, staleTime, orgA); err != nil {
 		t.Fatal(err)
 	}

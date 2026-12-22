@@ -22,11 +22,17 @@ import (
 // The org storage pool (K "Quotas"; KyIdentity tenancy spec "Org storage pool", S4).
 // KyPost reports its usage per org to POST /api/suite/storage and gets a headroom grant: a
 // ceiling on its own usage, kept in org_storage so every replica checks one figure. A
-// write that adds bytes fits only while the grant is unexpired and usage plus the write
-// stays within the ceiling.
+// write that adds bytes fits only while the grant is unexpired, or could not be renewed for
+// less than grantOutage, and usage plus the write stays within the ceiling.
 
-// GrantTTL bounds a grant's life whatever ttl_seconds says (KyIdentity answers 900).
+// GrantTTL is a grant's longest life (KyIdentity answers 900 seconds).
 const GrantTTL = 15 * time.Minute
+
+// grantOutage is how long past its expiry a grant that could not be renewed is still
+// spent, so that sending and storing outlast a KyIdentity outage as long as sign-ins do
+// (StaleAfter after the report at most, less by as much as ttl_seconds is under 900). The
+// ceiling still holds, and any answer replaces the grant at once.
+const grantOutage = StaleAfter - GrantTTL
 
 // MaxStorageReports is the most reports one request carries (KyIdentity's bound).
 const MaxStorageReports = 500
@@ -315,7 +321,7 @@ const (
 // org with no pool (KyIdentity has not reported one) gets the temporary answer and no
 // grace (K open question 15).
 func (g Grant) Mail(used, add int64, now time.Time) (answer PoolMail, firstOver, graceEnd time.Time) {
-	if now.Before(g.Expires) && used >= 0 && add >= 0 && used <= g.Ceiling && add <= g.Ceiling-used {
+	if now.Before(g.Expires.Add(grantOutage)) && used >= 0 && add >= 0 && used <= g.Ceiling && add <= g.Ceiling-used {
 		return PoolMailAccept, time.Time{}, time.Time{}
 	}
 	if g.PoolBytes <= 0 {
@@ -361,7 +367,7 @@ func ReserveStorage(ctx context.Context, db *sql.DB, org string, add int64, now 
 	res, err := db.ExecContext(storageOrgWriteCtx(ctx, org), `UPDATE org_storage SET used_bytes = used_bytes + ?, admitted_bytes = admitted_bytes + ?, dirty_gen = dirty_gen + 1
  WHERE org_id = ? AND expires_at > ? AND used_bytes >= 0 AND used_bytes <= ceiling_bytes
  AND ? <= ceiling_bytes - used_bytes AND admitted_bytes <= 9223372036854775807 - ?`,
-		add, add, org, now.Unix(), add, add)
+		add, add, org, now.Add(-grantOutage).Unix(), add, add)
 	if err != nil {
 		return false, err
 	}
@@ -606,21 +612,25 @@ func ReportStorage(ctx context.Context, dir suitedir.Client, reports []StorageRe
 	return matchResults(reports, answer.Results)
 }
 
+// ValidGrant reports whether an "ok" result grants the report with this seq: its seq is the
+// one sent, its bytes are in range and its lifetime is KyIdentity's 1 to 900 seconds. One
+// that is not is no answer for its org alone; the others in the batch stand.
+func (r StorageResult) ValidGrant(seq int64) bool {
+	bytes := func(n int64) bool { return n >= 0 && n <= maxBytes }
+	return r.Seq == seq && bytes(r.CeilingBytes) && bytes(r.PoolBytes) && bytes(r.OrgUsedBytes) &&
+		(r.OverSince == nil || *r.OverSince > 0) && r.TTLSeconds >= 1 && r.TTLSeconds <= int64(GrantTTL/time.Second)
+}
+
 // matchResults pairs each report with exactly one result for its org, refusing the whole
-// answer if any result is unknown, repeated, missing or out of range.
+// answer when that pairing is in doubt: a result missing, repeated, unknown or for another org.
+// The numbers of an "ok" are ValidGrant's.
 func matchResults(reports []StorageReport, results []StorageResult) ([]StorageResult, error) {
 	if len(results) != len(reports) {
 		return nil, ErrStorageAnswer
 	}
 	byOrg := make(map[string]StorageResult, len(results))
 	for _, r := range results {
-		_, seen := byOrg[r.OrgID]
-		switch {
-		case seen, r.Seq < 0, r.CeilingBytes < 0, r.CeilingBytes > maxBytes, r.TTLSeconds < 0,
-			r.PoolBytes < 0, r.PoolBytes > maxBytes, r.OrgUsedBytes < 0, r.OrgUsedBytes > maxBytes, r.OverSince != nil && *r.OverSince <= 0:
-			return nil, ErrStorageAnswer
-		case r.Result == "ok", r.Result == "stale", r.Result == "unknown_org":
-		default:
+		if _, seen := byOrg[r.OrgID]; seen || r.Result != "ok" && r.Result != "stale" && r.Result != "unknown_org" {
 			return nil, ErrStorageAnswer
 		}
 		byOrg[r.OrgID] = r
@@ -628,8 +638,7 @@ func matchResults(reports []StorageReport, results []StorageResult) ([]StorageRe
 	out := make([]StorageResult, len(reports))
 	for i, rep := range reports {
 		r, ok := byOrg[rep.OrgID]
-		// A grant answers this report only: its seq must be the one sent.
-		if !ok || r.Result == "ok" && r.Seq != rep.Seq {
+		if !ok {
 			return nil, ErrStorageAnswer
 		}
 		out[i] = r
