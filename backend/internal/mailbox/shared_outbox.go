@@ -194,9 +194,12 @@ func (s *Store) compactOutboundShared(ctx context.Context, tx pgx.Tx, master []b
 
 func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id string) (int64, error) {
 	var sent int64
-	var pending *pendingBody
-	defer func() { s.release(ctx, pending) }()
-	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+	pending, err := s.stashSent(ctx, master, id)
+	if err != nil {
+		return 0, err
+	}
+	defer s.release(ctx, pending)
+	err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, filed, err := s.loadOutboundShared(ctx, tx, master, id)
 		if err != nil {
 			return err
@@ -208,8 +211,8 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		if err != nil {
 			return err
 		}
-		var stored []byte
-		if stored, pending, err = s.stash(ctx, job.Sent, false); err != nil {
+		stored, err := pending.sentRaw(job.Sent)
+		if err != nil {
 			return err
 		}
 		if sent, err = s.insertMessageShared(ctx, tx, newMessage{folder: "Sent", raw: job.Sent, stored: stored, pending: pending,
