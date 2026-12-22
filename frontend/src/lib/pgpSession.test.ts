@@ -345,3 +345,50 @@ describe("complete-ring recovery slot confirmation", () => {
     },TIMEOUT);
   }
 });
+
+describe("the unlocked key belongs to one account", () => {
+  const load = async (fingerprint: string) => {
+    getPGPBootstrap.mockResolvedValue(bootstrapFixture({ fingerprint, wrappedPrivateKey: "{}" }));
+    await session.loadPGPSession();
+  };
+
+  it("counts as locked for another account or another identity, even when nothing cleared it", async () => {
+    const { bindSessionUser } = await import("../api/client");
+    const vault = await import("./keyVault");
+    bindSessionUser("ann");
+    await load("AA11");
+    session.acceptCommittedPGPKey(SECRET, { fingerprint: "aa11", pgpRevision: 1 });
+    expect(session.needsUnlock()).toBe(false);
+    expect(vault.requireUnlockedKeyMaterial()).toBe(SECRET);
+
+    await load("BB22"); // the same account, another identity
+    expect(session.needsUnlock()).toBe(true);
+    expect(() => vault.requireUnlockedKeyMaterial()).toThrow(vault.VaultLockedError);
+
+    await load("AA11");
+    expect(session.needsUnlock()).toBe(false);
+    bindSessionUser("");
+    bindSessionUser("bea"); // another account that happens to hold the same identity
+    expect(session.needsUnlock()).toBe(true);
+    expect(vault.isUnlocked()).toBe(false);
+    expect(() => vault.requireUnlockedKeyMaterial()).toThrow(vault.VaultLockedError);
+  });
+
+  it("tells subscribers about a committed key only once it counts as open", async () => {
+    await load("AA11");
+    const seen: boolean[] = [];
+    session.subscribePGPSession(() => seen.push(session.needsUnlock()));
+    session.acceptCommittedPGPKey(SECRET, { fingerprint: "AA11", pgpRevision: 1 });
+    expect(seen[seen.length - 1]).toBe(false);
+  });
+
+  it.each(["answers", "fails"])("ignores a key state that %s after the session was cleared", async (outcome) => {
+    let settle!: () => void;
+    getPGPBootstrap.mockImplementationOnce(() => new Promise((ok, no) => { settle = outcome === "answers" ? () => ok(bootstrapFixture()) : () => no(new Error("late")); }));
+    const loading = session.loadPGPSession();
+    session.clearPGPSession();
+    settle();
+    await loading;
+    expect(session.pgpSessionState()).toMatchObject({ loaded: false, bootstrap: null, error: "" });
+  });
+});

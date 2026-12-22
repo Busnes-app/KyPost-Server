@@ -23,6 +23,7 @@ vi.mock("./api/client", () => ({
   sessionMovedNow: () => false,
   subscribeSessionMoved: () => () => {},
   selectedMailboxId: () => "",
+  sessionUserId: () => "",
   onMailboxGone: () => {},
   mailboxHeaders: () => ({})
 }));
@@ -57,8 +58,8 @@ vi.mock("./lib/pgpClient", () => ({
 vi.mock("./components/PgpUnlockDialog", () => ({ PgpUnlockDialog: () => null }));
 
 import { App } from "./App";
-import { clearPGPSession, loadPGPSession } from "./lib/pgpSession";
-import { lock, unlockWithArmoredKey } from "./lib/keyVault";
+import { acceptCommittedPGPKey, clearPGPSession, loadPGPSession } from "./lib/pgpSession";
+import { lock } from "./lib/keyVault";
 import type { PGPBootstrap } from "./api/pgp";
 
 const bootstrap: PGPBootstrap = {
@@ -91,7 +92,7 @@ beforeEach(async () => {
   bootstrap.protection = "client";
   bootstrap.hasIdentity = true;
   clearPGPSession();
-  unlockWithArmoredKey("test private key — crypto builders are mocked in this UI test");
+  acceptCommittedPGPKey("test private key — crypto builders are mocked in this UI test", bootstrap);
   await loadPGPSession();
   vi.clearAllMocks();
   getJSON.mockImplementation(async (url: string) => {
@@ -141,7 +142,7 @@ describe("compose signing default", () => {
     expect(signChecked()).toBe(true);
     await user.click(screen.getByLabelText("Sign"));
     expect(screen.getByText("Unsigned")).toBeTruthy();
-    act(() => { lock(); unlockWithArmoredKey("test key"); });
+    act(() => { lock(); acceptCommittedPGPKey("test key", bootstrap); });
     expect(signChecked()).toBe(false);
     await user.click(screen.getByRole("button", { name: /^Trash$/ }));
     await user.click(await screen.findByRole("button", { name: "New email" }, { timeout: 15000 }));
@@ -153,7 +154,7 @@ describe("compose signing default", () => {
     await openComposer();
     expect(signChecked()).toBe(false);
     expect(screen.getByText("Unsigned")).toBeTruthy();
-    act(() => unlockWithArmoredKey("test key"));
+    act(() => acceptCommittedPGPKey("test key", bootstrap));
     expect(signChecked()).toBe(true);
     act(() => lock());
     expect(signChecked()).toBe(true);
@@ -164,7 +165,7 @@ describe("compose signing default", () => {
     const user = await openComposer();
     await user.click(screen.getByLabelText("Sign"));
     await user.click(screen.getByLabelText("Sign"));
-    act(() => unlockWithArmoredKey("test key"));
+    act(() => acceptCommittedPGPKey("test key", bootstrap));
     expect(signChecked()).toBe(false);
   });
 

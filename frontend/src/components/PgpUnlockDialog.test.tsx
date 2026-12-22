@@ -46,3 +46,16 @@ it("an unlock that is not cancelled reports success", async () => {
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Unlock" })); });
   expect(onUnlocked).toHaveBeenCalledTimes(1);
 });
+
+// The sign-in page replaced it: the next page may be another account's.
+it("an unlock that finishes after its page went away reports to nobody", async () => {
+  let finish!: () => void;
+  vi.mocked(unlockPGPSession).mockReturnValueOnce(new Promise<never>((resolve) => { finish = resolve as () => void; }));
+  const onUnlocked = vi.fn();
+  const { unmount } = render(<PgpUnlockDialog open reason="to send this message" onUnlocked={onUnlocked} onCancel={() => {}} />);
+  fireEvent.change(screen.getByLabelText("Account password"), { target: { value: "pw" } });
+  fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
+  unmount();
+  await act(async () => { finish(); });
+  expect(onUnlocked).not.toHaveBeenCalled();
+});

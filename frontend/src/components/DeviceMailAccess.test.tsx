@@ -12,6 +12,7 @@ import type { MailAccess } from "../pages/security/deviceJoin";
 import { deriveEnrollmentCode, bucketFor } from "../lib/deviceEnrollment";
 
 vi.mock("../api/client", () => ({
+  sessionUserId: () => "",
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback)
 }));
 

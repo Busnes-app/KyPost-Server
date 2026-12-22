@@ -134,7 +134,7 @@ export function useComposeDrive({
     try {
       picked = await pickFromDrive(origin, mode);
     } catch (e) {
-      setError(toErrorMessage(e, `${DRIVE_NAME} could not be opened.`));
+      if (gen === generation.current) setError(toErrorMessage(e, `${DRIVE_NAME} could not be opened.`));
       return;
     }
     if (gen !== generation.current) return;

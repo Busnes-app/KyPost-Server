@@ -328,6 +328,23 @@ export function parseEnvelope(raw: string): WrappedKeyEnvelope | null {
 // ---- in-memory vault ------------------------------------------------------
 
 let unlockedArmoredKey: string | null = null;
+// Bumped by every lock: work that began before one must not use its result.
+let lockCount = 0;
+// Whether the held key is the signed-in account's (set by pgpSession).
+let ownKey: () => boolean = () => true;
+
+/** Installs the check that the held key is the signed-in account's own; a key that fails it counts as locked. */
+export function setVaultOwnerCheck(check: () => boolean): void {
+  ownKey = check;
+}
+
+/** Call when work with the key starts; calling the answer throws if the vault was locked meanwhile. */
+export function keySession(): () => void {
+  const started = lockCount;
+  return () => {
+    if (started !== lockCount) throw new VaultLockedError();
+  };
+}
 const listeners = new Set<(unlocked: boolean) => void>();
 
 function notify() {
@@ -343,12 +360,15 @@ export function onVaultChange(listener: (unlocked: boolean) => void): () => void
 }
 
 export function isUnlocked(): boolean {
-  return unlockedArmoredKey !== null;
+  return unlockedArmoredKey !== null && ownKey();
 }
 
 /** Unwraps and holds the key in memory for this page's lifetime. */
 export async function unlock(envelope: WrappedKeyEnvelope, password: string): Promise<void> {
-  unlockedArmoredKey = await unwrapPrivateKey(envelope, password);
+  const stillOpen = keySession();
+  const key = await unwrapPrivateKey(envelope, password);
+  stillOpen();
+  unlockedArmoredKey = key;
   notify();
 }
 
@@ -365,7 +385,7 @@ export function unlockWithArmoredKey(armoredPrivateKey: string): void {
  * outlive lock() and defeat the point of being able to lock at all.
  */
 export function requireUnlockedKeyMaterial(): string {
-  if (unlockedArmoredKey === null) {
+  if (unlockedArmoredKey === null || !ownKey()) {
     throw new VaultLockedError();
   }
   return unlockedArmoredKey;
@@ -385,6 +405,7 @@ export function requireUnlockedKey(): string {
 
 /** Drops the in-memory key. Called on logout and on explicit lock. */
 export function lock(): void {
+  lockCount++;
   unlockedArmoredKey = null;
   notify();
 }
