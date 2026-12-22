@@ -125,7 +125,8 @@ An hourly check reads these bodies again. While any are lost it logs the error
 `lostMessageBodies` in `/api/status`; alert on it from one. To repair, bring the
 object back from the bucket's older versions (remove the delete marker or copy
 the version over the key). The message then opens again at once, and the next
-check takes it off the count. Rules are not run on it afterwards.
+check takes it off the count. A check that could not read every mailbox can raise
+the number but not lower it. Rules are not run on it afterwards.
 
 ## Updating KyPost
 

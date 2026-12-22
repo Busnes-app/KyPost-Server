@@ -15,7 +15,7 @@ func TestStatusExternalSendBudgetStaffOnly(t *testing.T) {
 	srv, u := newTestServerWithUser(t)
 	makeMultiTenant(t, srv)
 	srv.UseObjects(&vol.Object{})
-	srv.reportLostBodies(3)
+	srv.reportLostBodies(3, true)
 	for org, want := range map[string]bool{orgA: false, staffOrg: true} {
 		req := httptest.NewRequest("GET", "/api/status", nil)
 		rec := httptest.NewRecorder()
