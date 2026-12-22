@@ -93,6 +93,41 @@ func DirtyMailboxesShared(ctx context.Context, since int64, limit int) ([]DirtyM
 	return out, err
 }
 
+// UnsettledMailboxesShared lists up to limit mailboxes whose dirty_seq is
+// above their settled_seq (sys_unsettled_mailboxes), oldest first, after the
+// keyset after (its Seq, then org and mailbox; the zero value starts at the
+// first). Each Seq is what SettleDirtyShared may settle at once a pass that
+// began after this read is clean. An error is an error, never an empty list.
+func UnsettledMailboxesShared(ctx context.Context, after DirtyMailbox, limit int) ([]DirtyMailbox, error) {
+	var out []DirtyMailbox
+	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT org_id, mailbox_id, dirty_seq FROM kypost_mail.sys_unsettled_mailboxes($1, $2, $3, $4)`,
+			after.Seq, after.Org, after.Mailbox, limit)
+		if err != nil {
+			return err
+		}
+		var d DirtyMailbox
+		_, err = pgx.ForEachRow(rows, []any{&d.Org, &d.Mailbox, &d.Seq}, func() error {
+			out = append(out, d)
+			return nil
+		})
+		return err
+	})
+	return out, err
+}
+
+// SettleDirtyShared records that a clean pass over d.MailboxRef saw every
+// change up to d.Seq, under the mailbox's own capability. settled_seq only
+// grows and never passes dirty_seq, so a slower worker cannot undo a newer
+// one's settle and a write after the read keeps the mailbox due.
+func SettleDirtyShared(ctx context.Context, d DirtyMailbox) error {
+	return dbbackend.ScopedTx(ctx, mailboxScope(d.Org, d.Mailbox), dbbackend.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE kypost_mail.mailbox_dirty SET settled_seq = GREATEST(settled_seq, LEAST($3, dirty_seq))
+ WHERE org_id = $1 AND mailbox_id = $2`, d.Org, d.Mailbox, d.Seq)
+		return err
+	})
+}
+
 // DueBodyTombstonesShared lists up to limit mailboxes with an object-body
 // tombstone written before the body retention window, after the keyset
 // after, ordered by org and mailbox (sys_due_body_tombstones). The zero

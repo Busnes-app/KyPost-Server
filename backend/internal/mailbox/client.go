@@ -295,6 +295,31 @@ func (c *Client) ListUnreadMessages(ctx context.Context, folder string, limit in
 	}
 	return out, nil
 }
+
+// NotifyMessage is what a resent new-mail notification for message id shows,
+// and whether one is still due: false once the message left INBOX, was read
+// or is gone (KyPost database redesign Part B, a pending notification stores
+// no content).
+func (c *Client) NotifyMessage(ctx context.Context, id string) (imapadapter.Message, bool, error) {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return imapadapter.Message{}, false, err
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 {
+		return imapadapter.Message{}, false, nil
+	}
+	m, err := c.store.metadata(ctx, "INBOX", n)
+	if errors.Is(err, ErrNotFound) || err == nil && m.Seen {
+		return imapadapter.Message{}, false, nil
+	}
+	if err != nil {
+		return imapadapter.Message{}, false, err
+	}
+	o := nativeOverview(m)
+	return imapadapter.Message{ID: id, Sender: o.Sender, Subject: o.Subject, Keywords: o.Keywords, PGPEncrypted: m.PGP}, true, nil
+}
+
 func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imapadapter.Message, string, error) {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
