@@ -300,11 +300,12 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 			return err
 		}
 	}
-	refs, err := mail.MessagesAfter(ctx, cur.After, backlogBatch)
+	// One batch for both: half for those that are back, so neither keeps the other waiting.
+	back, err := returned(ctx, mail, cur.Lost, backlogBatch/2)
 	if err != nil {
 		return err
 	}
-	back, err := returned(ctx, mail, cur.Lost)
+	refs, err := mail.MessagesAfter(ctx, cur.After, backlogBatch-len(back))
 	if err != nil {
 		return err
 	}
@@ -379,12 +380,12 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	return saveBacklog(doc, cur)
 }
 
-// returned lists up to backlogBatch messages of lost whose body no longer counts as lost. A
+// returned lists up to limit messages of lost whose body no longer counts as lost. A
 // deleted one stays in lost and is not listed.
 //
 // ponytail: a deleted one costs a one-row read each tick; drop it from the cursor if a
 // mailbox ever loses many.
-func returned(ctx context.Context, mail backlogSealer, lost []int64) (out []mailbox.Ref, err error) {
+func returned(ctx context.Context, mail backlogSealer, lost []int64, limit int) (out []mailbox.Ref, err error) {
 	if len(lost) == 0 {
 		return nil, nil
 	}
@@ -393,7 +394,7 @@ func returned(ctx context.Context, mail backlogSealer, lost []int64) (out []mail
 		return nil, err
 	}
 	for _, id := range lost {
-		if slices.Contains(still, id) || len(out) == backlogBatch {
+		if slices.Contains(still, id) || len(out) == limit {
 			continue
 		}
 		refs, err := mail.MessagesAfter(ctx, id-1, 1)

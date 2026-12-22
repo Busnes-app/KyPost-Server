@@ -21,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // FingerprintSetting is the global meta key holding the shared-configuration record. It is
@@ -209,6 +210,9 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 		}
 		if name == tenancy.FeedbackDKIMSelectorEnv && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
 			v = "@off"
+		}
+		if name == "KYPOST_S3_PREFIX" && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
+			v = vol.DefaultAppPrefix // what an unset prefix means: setting or removing one is a change
 		}
 		if v != "" {
 			out[name] = sum(name, v)

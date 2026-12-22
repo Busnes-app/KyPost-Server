@@ -25,16 +25,16 @@ const (
 // lossRow is a body's row as a failed read finds it. older are a few of the mailbox's
 // earlier bodies, picked at random among those with no failed read.
 type lossRow struct {
-	object            string
+	body              storedBody
 	since, tries, now int64
 	older             []storedBody
 }
 
 // bodyLost reports whether message id's body, whose read failed with readErr, counts as lost,
 // after counting this try if one is due. An outage, a refusal or a key that will not open is
-// never a loss. A try counts only while an older body of the mailbox reads: a wrong bucket or
-// prefix makes every older body "missing" while anything written since, in this mailbox or
-// another, reads fine. Without that proof the first try is recorded again and again, so the
+// never a loss. Another bucket or prefix is refused at start (replica.CheckConfig). A try counts
+// only while an older body of the mailbox reads: where none does, anything written since, in
+// this mailbox or another, may still read fine. Without that proof the first try is recorded again and again, so the
 // hour starts when there is one and LostBodies can say that the mailbox waits.
 //
 // ponytail: a mailbox with no older body that reads waits for the operator, however long.
@@ -50,6 +50,10 @@ func (s *Store) bodyLost(ctx context.Context, id int64, readErr error) bool {
 		return true
 	}
 	if r.now < r.since+r.tries*int64(lostStep/time.Second) {
+		return false
+	}
+	// The body may have been replaced since the read that failed: the row's own object counts.
+	if _, err := s.readObject(ctx, r.body.object, r.body.size, r.body.sum); !bodyGone(err) {
 		return false
 	}
 	tries := r.tries + 1
@@ -79,7 +83,7 @@ func (s *Store) lossRow(ctx context.Context, id int64) (lossRow, error) {
 		return s.lossRowShared(ctx, id)
 	}
 	var r lossRow
-	if err := s.db.QueryRowContext(ctx, "SELECT object,missing_since,missing_tries,"+s.epoch()+" FROM bodies WHERE message_id=?", id).Scan(&r.object, &r.since, &r.tries, &r.now); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT object,size,sha256,missing_since,missing_tries,"+s.epoch()+" FROM bodies WHERE message_id=?", id).Scan(&r.body.object, &r.body.size, &r.body.sum, &r.since, &r.tries, &r.now); err != nil {
 		return r, err
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT object,size,sha256 FROM bodies WHERE message_id<? AND missing_tries=0 ORDER BY random() LIMIT 3", id)
@@ -103,7 +107,7 @@ func (s *Store) countLoss(ctx context.Context, id int64, r lossRow, tries int64)
 	if s.shared != nil {
 		return s.countLossShared(ctx, id, r, tries)
 	}
-	res, err := s.db.ExecContext(ctx, "UPDATE bodies SET missing_since=?,missing_tries=? WHERE message_id=? AND object=? AND missing_tries=?", r.since, tries, id, r.object, r.tries)
+	res, err := s.db.ExecContext(ctx, "UPDATE bodies SET missing_since=?,missing_tries=? WHERE message_id=? AND object=? AND missing_tries=?", r.since, tries, id, r.body.object, r.tries)
 	if err != nil {
 		return false, err
 	}
@@ -125,7 +129,7 @@ func (s *Store) LostBodies(ctx context.Context) (lost, waiting int, err error) {
 	for _, b := range missing {
 		_, err := s.readObject(ctx, b.object, b.size, b.sum)
 		if err == nil {
-			if err := s.clearLoss(ctx, b.id); err != nil {
+			if err := s.clearLoss(ctx, b); err != nil {
 				return lost, waiting, err
 			}
 			continue
@@ -184,10 +188,11 @@ func (s *Store) missingBodies(ctx context.Context) ([]missingBody, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) clearLoss(ctx context.Context, id int64) error {
+// clearLoss ends the count of b, which was read, unless the message's body was replaced since.
+func (s *Store) clearLoss(ctx context.Context, b missingBody) error {
 	if s.shared != nil {
-		return s.clearLossShared(ctx, id)
+		return s.clearLossShared(ctx, b)
 	}
-	_, err := s.db.ExecContext(ctx, "UPDATE bodies SET missing_since=0,missing_tries=0 WHERE message_id=?", id)
+	_, err := s.db.ExecContext(ctx, "UPDATE bodies SET missing_since=0,missing_tries=0 WHERE message_id=? AND object=? AND size=? AND sha256=?", b.id, b.object, b.size, b.sum)
 	return err
 }

@@ -108,12 +108,15 @@ incomplete, and the conversation view that needs it fails.
 A body that is gone from the bucket ("not found") or damaged there must not hold
 up its mailbox for ever. It counts as lost after seven failed reads ten minutes
 apart, so after about an hour, and a try counts only while an older body of the
-same mailbox can be read. An outage, a refused key or a wrong bucket or prefix
-therefore loses nothing.
+same mailbox can be read. An outage or a refused key therefore loses nothing.
+Another endpoint, bucket or prefix doesn't either: the API and the daemon refuse to
+start with one until you confirm it with
+[`accept-replica-config`](RUNNING.md). Before you confirm a move to another bucket,
+check that the copy is complete: a message missing from it counts as lost after
+about an hour. A lost message is not deleted; it opens again when its object is back.
 
 If the mailbox has no older body that can be read, nothing shows that KyPost looks
-in the right place: under a wrong prefix, everything written since reads fine, in
-every mailbox. Such a body never counts as lost by itself, and the mailbox's new
+in the right place. Such a body never counts as lost by itself, and the mailbox's new
 mail waits for you. Every hour the log has the error
 `stored message bodies are missing or damaged and hold up their mailbox` with the
 mailbox. Check the bucket and prefix, then bring the object back as below. If it is

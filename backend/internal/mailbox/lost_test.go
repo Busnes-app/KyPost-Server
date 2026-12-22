@@ -224,3 +224,28 @@ func TestOldInsertIntoBodies(t *testing.T) {
 		}
 	}
 }
+
+// What is recorded about a failed read, or about the body being back, is about the object that
+// was read: a body stored in its place in between keeps its own count.
+func TestReplacedBodyKeepsItsOwnCount(t *testing.T) {
+	ctx := context.Background()
+	for what, tries := range map[string]int{"a healthy body": 0, "a body with failed reads": 3} {
+		_, s, _, ids := lossMailbox(t, 3)
+		_, err := s.db.Exec("UPDATE bodies SET missing_since=1,missing_tries=2 WHERE message_id=?", ids[1])
+		must(t, err)
+		other := appendLoss(t, s, 9) // its object takes the message's place
+		must(t, s.ReplacedDuringLossCheckForTest(ctx, func() {
+			var b storedBody
+			must(t, s.db.QueryRow("SELECT object,size,sha256 FROM bodies WHERE message_id=?", other).Scan(&b.object, &b.size, &b.sum))
+			_, err := s.db.Exec("DELETE FROM bodies WHERE message_id=?", other)
+			must(t, err)
+			_, err = s.db.Exec("UPDATE bodies SET object=?,size=?,sha256=?,missing_since=?,missing_tries=? WHERE message_id=?", b.object, b.size, b.sum, tries, tries, ids[1])
+			must(t, err)
+		}))
+		var got int
+		must(t, s.db.QueryRow("SELECT missing_tries FROM bodies WHERE message_id=?", ids[1]).Scan(&got))
+		if got != tries {
+			t.Errorf("%s in its place: %d failed reads, want its own %d", what, got, tries)
+		}
+	}
+}

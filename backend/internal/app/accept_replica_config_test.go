@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -70,8 +71,22 @@ func TestAcceptReplicaConfig(t *testing.T) {
 	if !strings.Contains(out.String(), "SERVER_BASE_URL") || strings.Contains(out.String(), "new.example") || regexp.MustCompile(`[0-9a-f]{32}`).MatchString(out.String()) {
 		t.Fatalf("output names a value or a digest: %q", out.String())
 	}
+	if strings.Contains(out.String(), "copy is complete") {
+		t.Fatalf("a changed base URL warns about object storage: %q", out.String())
+	}
 	if err := replica.CheckConfig(ctx, st, key, nil); err != nil {
 		t.Fatalf("after accepting: %v", err)
+	}
+	for _, name := range []string{"KYPOST_S3_ENDPOINT", "KYPOST_S3_BUCKET", "KYPOST_S3_PREFIX"} {
+		t.Setenv(name, "before")
+		if err := runAcceptReplicaConfig(nil, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(name, "after")
+		out.Reset()
+		if err := runAcceptReplicaConfig(nil, &out); err != nil || !strings.Contains(out.String(), name) || !strings.Contains(out.String(), "check that the copy is complete") {
+			t.Fatalf("a changed %s: %q: %v", name, out.String(), err)
+		}
 	}
 	if err := os.WriteFile(key, []byte(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))), 0o600); err != nil {
 		t.Fatal(err)
