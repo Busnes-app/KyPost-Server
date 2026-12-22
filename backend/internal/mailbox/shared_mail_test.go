@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -252,4 +253,40 @@ func TestSharedUsageAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = n.Close()
+}
+
+// A resent new-mail notification reads what it shows from the message, and is
+// due only while the message is unread in INBOX (KyPost database redesign
+// Part B): read, moved or deleted mail is not notified again.
+func TestSharedNotifyMessage(t *testing.T) {
+	sharedv2test.Setup(t)
+	ctx := context.Background()
+	s := sharedStore(t, "mbxN")
+	c, err := mailbox.NewClient(s, "b@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := importMsg(t, s, "n1", "read", "x")
+	moved := importMsg(t, s, "n2", "moved", "x")
+	gone := importMsg(t, s, "n3", "gone", "x")
+	due := importMsg(t, s, "n4", "due now", "x")
+	if err := s.Update(ctx, "INBOX", read, true, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Move(ctx, "INBOX", moved, "Archive"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, "INBOX", gone); err != nil {
+		t.Fatal(err)
+	}
+	m, ok, err := c.NotifyMessage(ctx, strconv.FormatInt(due, 10))
+	if err != nil || !ok || m.Subject != "due now" || !strings.Contains(m.Sender, "a@example.org") || m.ID != strconv.FormatInt(due, 10) {
+		t.Fatalf("unread INBOX message: %+v, %v, %v", m, ok, err)
+	}
+	for name, id := range map[string]string{"read": strconv.FormatInt(read, 10), "moved": strconv.FormatInt(moved, 10),
+		"deleted": strconv.FormatInt(gone, 10), "unknown": "999999", "not a native ID": "x"} {
+		if m, ok, err := c.NotifyMessage(ctx, id); err != nil || ok {
+			t.Errorf("%s message still due: %+v, %v", name, m, err)
+		}
+	}
 }

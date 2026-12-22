@@ -157,7 +157,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     kypost_mail.outbox_feedback, kypost_mail.outbox_independent,
     kypost_user_state.scope_meta, kypost_user_state.decisions, kypost_user_state.processed,
     kypost_user_state.notifications, kypost_user_state.native_devices, kypost_user_state.pull_notifications,
-    kypost_user_state.deferrals, kypost_user_state.sorter_predictions, kypost_user_state.sorter_corrections,
+    kypost_user_state.pending_notifications, kypost_user_state.deferrals, kypost_user_state.sorter_predictions, kypost_user_state.sorter_corrections,
     kypost_user_state.snoozes, kypost_user_state.ooo_messages, kypost_user_state.ooo_senders
 TO kypost;
 GRANT SELECT, INSERT, UPDATE ON
