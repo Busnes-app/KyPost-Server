@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
@@ -80,7 +81,9 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 // It refuses PostgreSQL < 18 and a database that still holds legacy per-user
 // stores: moving those is migrate-shared-tables (PR 5). Re-running converges:
 // roles, grants, policies and functions are re-asserted, keys re-synced (keys
-// absent from the lists are deactivated).
+// absent from the lists are deactivated). The roles are cluster-wide while its
+// lock holds in one database, so provisioning two databases of a cluster at
+// once can lose a race for a role's row; that rolls back whole and runs again.
 func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
 	if len(scope) == 0 || len(purge) == 0 {
 		return errors.New("provisioning needs at least one scope key and one purge verify key")
@@ -97,6 +100,28 @@ func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 	if version < 180000 {
 		return errors.New("the shared_v2 layout needs PostgreSQL 18 or newer (transaction_timeout)")
 	}
+	var err error
+	for range provisionAttempts {
+		if err = provision(ctx, conn, scope, purge); !roleRaced(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("another database of this cluster kept changing the same roles; run provisioning again: %w", err)
+}
+
+// provisionAttempts bounds Provision's runs. No pause between them: the lost
+// race waited for the winner's commit, and the next one waits the same way.
+const provisionAttempts = 10
+
+// roleRaced reports the one error a concurrent change of a role's row gives.
+// XX000 covers every internal error, so the message must match too; PostgreSQL
+// never translates it.
+func roleRaced(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == "XX000" && pg.Message == "tuple concurrently updated"
+}
+
+func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock($1)`, provisionLock); err != nil {
 			return err
