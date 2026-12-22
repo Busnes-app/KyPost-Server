@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -325,22 +324,10 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 
 // bodySizes returns the stored size of each live message among ids in folder.
 func (s *Store) bodySizes(ctx context.Context, folder string, ids []int64) (map[int64]int64, error) {
-	sizes := make(map[int64]int64, len(ids))
 	if s.shared != nil {
-		return sizes, s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
-			rows, err := tx.Query(ctx, `SELECT id, size_bytes FROM kypost_mail.messages
- WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = ANY ($4) AND body_state > 0`, s.org(), s.mbx(), folder, ids)
-			if err != nil {
-				return err
-			}
-			var id, size int64
-			_, err = pgx.ForEachRow(rows, []any{&id, &size}, func() error {
-				sizes[id] = size
-				return nil
-			})
-			return err
-		})
+		return s.bodySizesShared(ctx, folder, ids)
 	}
+	sizes := make(map[int64]int64, len(ids))
 	if len(ids) == 0 {
 		return sizes, nil
 	}

@@ -1142,3 +1142,22 @@ func (s *Store) labelsShared(ctx context.Context) ([]string, error) {
 func (s *Store) ensureLabelTxShared(ctx context.Context, label string) error {
 	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error { return s.ensureLabelShared(ctx, tx, label) })
 }
+
+// bodySizesShared is bodySizes on the shared layout.
+func (s *Store) bodySizesShared(ctx context.Context, folder string, ids []int64) (map[int64]int64, error) {
+	sizes := make(map[int64]int64, len(ids))
+	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id, size_bytes FROM kypost_mail.messages
+ WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = ANY ($4) AND body_state > 0`, s.org(), s.mbx(), folder, ids)
+		if err != nil {
+			return err
+		}
+		var id, size int64
+		_, err = pgx.ForEachRow(rows, []any{&id, &size}, func() error {
+			sizes[id] = size
+			return nil
+		})
+		return err
+	})
+	return sizes, err
+}

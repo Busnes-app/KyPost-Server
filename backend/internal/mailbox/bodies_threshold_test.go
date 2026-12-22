@@ -20,13 +20,16 @@ import (
 )
 
 // watchedBucket is a bucket that can refuse every write, runs onPut during a write, and
-// holds reads until a second one is in flight (or 2 s), recording the most at once. It
-// answers 403 for a denied path.
+// answers 403 for a denied path. As its own client's transport it holds reads until want are
+// in flight together, or until their time limit ends, and records the most at once. It counts
+// on the client's side: there a read that is tried again has left before the next one starts.
 type watchedBucket struct {
 	mu             sync.Mutex
 	objects        map[string][]byte
 	refuse         bool
 	onPut          func()
+	http           http.RoundTripper
+	want           int
 	reading, peak  int
 	total          int
 	denied         map[string]bool
@@ -55,24 +58,8 @@ func (b *watchedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.mu.Lock()
-	b.reading++
-	b.total++
-	b.peak = max(b.peak, b.reading)
-	if b.reading == 2 && !b.togetherClosed {
-		close(b.together)
-		b.togetherClosed = true
-	}
-	wait := b.together
 	body, ok := b.objects[r.URL.Path]
 	denied := b.denied[r.URL.Path]
-	b.mu.Unlock()
-	select {
-	case <-wait:
-	case <-time.After(2 * time.Second):
-	}
-	time.Sleep(20 * time.Millisecond) // long enough for a fifth read to show in peak
-	b.mu.Lock()
-	b.reading--
 	b.mu.Unlock()
 	if denied {
 		w.WriteHeader(http.StatusForbidden)
@@ -86,11 +73,39 @@ func (b *watchedBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-// watch starts counting reads afresh.
-func (b *watchedBucket) watch() {
+func (b *watchedBucket) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodGet {
+		return b.http.RoundTrip(r)
+	}
+	b.mu.Lock()
+	b.reading++
+	b.total++
+	b.peak = max(b.peak, b.reading)
+	if b.reading == b.want && !b.togetherClosed {
+		close(b.together)
+		b.togetherClosed = true
+	}
+	wait := b.together
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.reading--
+		b.mu.Unlock()
+	}()
+	select {
+	case <-wait:
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+	time.Sleep(20 * time.Millisecond) // long enough for one read too many to show in peak
+	return b.http.RoundTrip(r)
+}
+
+// watch starts counting reads afresh; the first ones wait until want are in flight together.
+func (b *watchedBucket) watch(want int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.peak, b.total, b.together, b.togetherClosed = 0, 0, make(chan struct{}), false
+	b.want, b.peak, b.total, b.together, b.togetherClosed = want, 0, 0, make(chan struct{}), false
 }
 
 func (b *watchedBucket) set(refuse bool, onPut func()) {
@@ -102,10 +117,12 @@ func (b *watchedBucket) set(refuse bool, onPut func()) {
 // watchedBodies installs a watchedBucket at the lowest threshold a hosted install accepts.
 func watchedBodies(t *testing.T) *watchedBucket {
 	t.Helper()
-	b := &watchedBucket{objects: map[string][]byte{}, together: make(chan struct{})}
+	b := &watchedBucket{objects: map[string][]byte{}, want: 2, together: make(chan struct{})}
 	srv := httptest.NewTLSServer(b)
 	t.Cleanup(srv.Close)
-	c, err := s3.New(s3.Config{Endpoint: srv.URL, Bucket: "b", AccessKey: "a", SecretKey: "s", HTTP: srv.Client()})
+	client := srv.Client()
+	b.http, client.Transport = client.Transport, b
+	c, err := s3.New(s3.Config{Endpoint: srv.URL, Bucket: "b", AccessKey: "a", SecretKey: "s", HTTP: client})
 	must(t, err)
 	o, err := vol.NewObject(c, vol.DefaultAppPrefix, []string{"cell-a"}, objecttest.Key)
 	must(t, err)
@@ -129,8 +146,7 @@ func inRow(t *testing.T, s *Store, id int64) bool {
 func TestLowObjectThresholdRefusalLosesNothing(t *testing.T) {
 	ctx := context.Background()
 	b := watchedBodies(t)
-	close(b.together) // reads never wait here
-	b.togetherClosed = true
+	b.watchFree()
 	installTestSeal(t)
 	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
 	plain := sealTestRaw(400) // about 11 KiB: over 8 KiB, far under the default
@@ -272,7 +288,7 @@ func TestManyBodiesReadTogether(t *testing.T) {
 			return len(got), err
 		},
 	} {
-		b.watch()
+		b.watch(2)
 		if got, err := read(); err != nil || got != n {
 			t.Errorf("%s: %d of %d messages: %v", name, got, n, err)
 		}

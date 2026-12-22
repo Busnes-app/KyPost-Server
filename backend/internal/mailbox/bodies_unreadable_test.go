@@ -112,9 +112,10 @@ func TestLargeBodiesAreReadWithinBounds(t *testing.T) {
 	for range 6 {
 		large, small = append(large, add(3<<20)), append(small, add(64<<10))
 	}
-	peak := func(ids []int64, room int64) int {
+	// peak reads ids in order; the first reads wait until want are in flight together.
+	peak := func(ids []int64, room int64, want int) int {
 		t.Helper()
-		b.watchFree()
+		b.watch(want)
 		read := s.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes)
 		for i := range ids {
 			if raw, err := read(i, room); err != nil || len(raw) == 0 {
@@ -123,17 +124,17 @@ func TestLargeBodiesAreReadWithinBounds(t *testing.T) {
 		}
 		return b.peak
 	}
-	if got := peak(large, batchBytes); got != 2 {
+	if got := peak(large, batchBytes, 2); got != 2 {
 		t.Errorf("%d bodies of 3 MiB at once, want the 2 that fit in 8 MiB", got)
 	}
-	if got := peak(small, batchBytes); got != 4 {
+	if got := peak(small, batchBytes, 4); got != 4 {
 		t.Errorf("%d small bodies at once, want 4", got)
 	}
-	if got := peak(small, 150<<10); got != 2 {
+	if got := peak(small, 150<<10, 2); got != 2 {
 		t.Errorf("%d bodies of 64 KiB with 150 KiB of budget left, want 2", got)
 	}
 
-	b.watchFree()
+	b.watch(4)
 	var wg sync.WaitGroup
 	for _, id := range slices.Concat(large, large) {
 		wg.Go(func() {
@@ -143,8 +144,8 @@ func TestLargeBodiesAreReadWithinBounds(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if b.peak != cap(largeReads) {
-		t.Errorf("%d large reads at once in the process, want %d", b.peak, cap(largeReads))
+	if b.peak != 4 {
+		t.Errorf("%d large reads at once in the process, want 4", b.peak)
 	}
 }
 
@@ -158,10 +159,4 @@ func (b *watchedBucket) deny(path string) {
 }
 
 // watchFree is watch with no read waiting for another.
-func (b *watchedBucket) watchFree() {
-	b.watch()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	close(b.together)
-	b.togetherClosed = true
-}
+func (b *watchedBucket) watchFree() { b.watch(1) }
