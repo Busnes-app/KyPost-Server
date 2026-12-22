@@ -8,7 +8,10 @@ import (
 	"testing"
 )
 
-var wholeMsgID = regexp.MustCompile(`^` + msgIDPattern.String() + `$`)
+var (
+	wholeMsgID    = regexp.MustCompile(`^` + msgIDPattern.String() + `$`)
+	wholeThreadID = regexp.MustCompile(`^` + threadIDPattern.String() + `$`)
+)
 
 // FuzzReplyThreading feeds a received message's Message-ID, References and
 // In-Reply-To (all sender-controlled) through ReplyThreading into a reply. Only
@@ -59,6 +62,39 @@ func FuzzReplyThreading(f *testing.F) {
 		}
 		if got := msg.Header.Get("In-Reply-To"); got != irt {
 			t.Fatalf("In-Reply-To = %q, want %q", got, irt)
+		}
+	})
+}
+
+// FuzzThreadIDs: whatever the three sender-controlled values, only whole
+// msg-ids come out, at most 512 bytes each and maxThreadRefs parents, unique,
+// with no ASCII capital after their last "@".
+func FuzzThreadIDs(f *testing.F) {
+	f.Add("<a@X.test>", "<b@x.test>", "<a@x.test> <b@x.test>")
+	f.Add("(comment <c@x.test>) <d@x.test>", "", "<<>@>")
+	f.Add(strings.Repeat("<", 1000), strings.Repeat("@>", 1000), "\x00<\xff@x>")
+	f.Add("<"+strings.Repeat("é", 300)+"@x.test>", "<a@"+strings.Repeat("\xff", 400)+">", "<"+strings.Repeat("語", 170)+"@X.TEST>")
+	f.Add("<a@\xffX\xc3>", "<Ä@Ä.TEST>", strings.Repeat("<b@"+strings.Repeat("\xfe", 505)+">", 70))
+	f.Fuzz(func(t *testing.T, messageID, inReplyTo, references string) {
+		own, parents := ThreadIDs(messageID, inReplyTo, references)
+		if len(parents) > maxThreadRefs {
+			t.Fatalf("%d parents", len(parents))
+		}
+		seen := map[string]bool{}
+		for i, id := range append([]string{own}, parents...) {
+			if i == 0 && id == "" {
+				continue
+			}
+			at := strings.LastIndexByte(id, '@')
+			if !wholeThreadID.MatchString(id) || len(id) > 512 || at >= 0 && strings.ContainsAny(id[at:], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+				t.Fatalf("not a canonical msg-id: %q", id)
+			}
+			if i > 0 {
+				if seen[id] {
+					t.Fatalf("duplicate parent %q", id)
+				}
+				seen[id] = true
+			}
 		}
 	})
 }

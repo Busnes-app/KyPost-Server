@@ -650,6 +650,11 @@ woken to drain it. Signed newer
 revisions apply activity/roles before retention; storage retries leave local
 deactivation intact. Mailboxes get the [native limits](#mailbox-quotas); a
 reservation keeps its ledger limits, which `migrate-native` keeps current.
+Once a subject's repair has failed for 15 minutes, every worker pass logs
+`native mailbox provisioning stuck` with the number of such subjects
+(`deferred`) and the oldest one's wait in seconds (`unhealthy_for_seconds`),
+never who they are; the wait counts from the first failure the running
+process saw.
 
 Each worker pass reads lifecycle and mailbox preparation evidence once to find
 unfinished repairs. Already-applied revision/digest pairs with an existing account

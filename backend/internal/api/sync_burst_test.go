@@ -2,10 +2,16 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 func provisioned(t *testing.T, srv *Server, sub string) bool {
@@ -26,6 +32,21 @@ func pendingBody(t *testing.T, body []byte) (status, mailbox string) {
 	status, _ = resp["status"].(string)
 	mailbox, _ = resp["mailboxStatus"].(string)
 	return status, mailbox
+}
+
+// finishProvisioning does the worker's part for an event acknowledged as pending: its
+// inline provisioning ran out of budget (a loaded host does that) and no worker runs in
+// tests. Call it before directoryStatus, which drains the body.
+func finishProvisioning(t *testing.T, srv *Server, rec *httptest.ResponseRecorder, sub string) {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		return // directoryStatus reports it
+	}
+	if _, mailbox := pendingBody(t, rec.Body.Bytes()); mailbox == "pending" {
+		if err := srv.reconcileNativeSubject(t.Context(), srv.ssoStore.Load().IssuerURL, sub); err != nil {
+			t.Fatalf("%s: repair after a pending event: %v", sub, err)
+		}
+	}
 }
 
 // A burst of directory events is acknowledged without waiting for mailbox provisioning, and
@@ -76,9 +97,58 @@ func TestDirectoryEventBeyondItsBudgetIsDeferred(t *testing.T) {
 	if _, mailbox := pendingBody(t, rec.Body.Bytes()); rec.Code != 200 || mailbox != "pending" {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
+	if _, err := fx.srv.users.GetBySSOSub("slow"); !errors.Is(err, users.ErrNotFound) {
+		t.Fatalf("account before the worker ran: %v", err)
+	}
 	fx.srv.repairPass(t.Context(), fx.srv.ssoStore.Load().IssuerURL)
 	if !provisioned(t, fx.srv, "slow") {
 		t.Fatal("the worker did not finish it")
+	}
+	if u, err := fx.srv.users.GetBySSOSub("slow"); err != nil || u.OrgID != orgA {
+		t.Fatalf("account after the worker ran: %+v %v", u, err)
+	}
+}
+
+// A subject whose repair keeps failing is logged once it has failed for
+// stuckProvisioningAfter, as a count and an age without naming it, and no longer
+// once it is provisioned.
+func TestStuckProvisioningIsLogged(t *testing.T) {
+	fx, logs := newOrgFixture(t)
+	srv := fx.srv
+	old, prevNow := inlineProvisionBudget, repairNow
+	inlineProvisionBudget = time.Nanosecond
+	t.Cleanup(func() { inlineProvisionBudget, repairNow = old, prevNow })
+	settings := srv.ssoStore.Load()
+	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-waiting", 1, orgUser("waiting", orgA, true)))
+	off := settings
+	off.Enabled = false // every repair now fails
+	if err := srv.ssoStore.Save(off); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	pass := func(after time.Duration) string {
+		repairNow = func() time.Time { return start.Add(after) }
+		logs.take()
+		srv.repairPass(t.Context(), settings.IssuerURL)
+		return logs.take()
+	}
+	for _, after := range []time.Duration{0, 14 * time.Minute} {
+		if out := pass(after); strings.Contains(out, "provisioning stuck") {
+			t.Fatalf("logged after %v: %s", after, out)
+		}
+	}
+	// Backed off at 16 minutes, still counted from its first failure.
+	if out := pass(16 * time.Minute); !strings.Contains(out, `"deferred":"1"`) || !strings.Contains(out, `"unhealthy_for_seconds":"960"`) || strings.Contains(out, "waiting") {
+		t.Fatalf("stuck line: %s", out)
+	}
+	if err := srv.ssoStore.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	if out := pass(3 * time.Hour); strings.Contains(out, "provisioning stuck") {
+		t.Fatalf("logged after it was provisioned: %s", out)
+	}
+	if u, err := srv.users.GetBySSOSub("waiting"); err != nil || u.OrgID != orgA {
+		t.Fatalf("not provisioned: %+v %v", u, err)
 	}
 }
 

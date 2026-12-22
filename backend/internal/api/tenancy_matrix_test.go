@@ -522,7 +522,9 @@ func newOrgFixture(t *testing.T) (*orgFixture, *syncBuffer) {
 	fx := &orgFixture{t: t, srv: srv}
 	member := func(sub, org string) orgMember {
 		u := orgUser(sub, org, true)
-		directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-"+sub, 1, u))
+		resp := postDirectory(t, srv, testSyncKey, "user.created", "ev-"+sub, 1, u)
+		finishProvisioning(t, srv, resp, sub)
+		directoryStatus(t, resp)
 		rec, err := srv.users.GetBySSOSub(sub)
 		if err != nil || rec.OrgID != org {
 			t.Fatalf("%s: %+v %v", sub, rec, err)
