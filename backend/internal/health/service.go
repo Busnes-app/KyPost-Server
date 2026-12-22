@@ -133,6 +133,8 @@ func (s *Service) SetStatus(st Status) {
 	if s.unhealthySince != nil {
 		st.UnhealthyFor = int64(time.Since(*s.unhealthySince).Seconds())
 	}
+	// The poll cycle is SetPollCycle's alone.
+	st.PollCycleUTC, st.PollLagging, st.PollLaggingMore = s.status.PollCycleUTC, s.status.PollLagging, s.status.PollLaggingMore
 	s.status = st
 }
 

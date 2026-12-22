@@ -423,13 +423,25 @@ const PollTickRefresh = time.Hour
 
 // idle reports a tick that found and did nothing.
 func (t PollTick) idle() bool {
-	return t.Fetched == 0 && t.Processed == 0 && t.SkippedSeen == 0 && t.Failed == 0 && t.Deferred == 0 && !t.RateLimited && !t.CheckpointHeld
+	t.AtUTC = ""
+	return t == PollTick{}
+}
+
+// repeats reports whether t says nothing the stored tick does not: both idle,
+// and the stored one less than PollTickRefresh older.
+func (t PollTick) repeats(raw string) bool {
+	var last PollTick
+	if !t.idle() || json.Unmarshal([]byte(raw), &last) != nil || !last.idle() {
+		return false
+	}
+	now, err := time.Parse(time.RFC3339, t.AtUTC)
+	at, lerr := time.Parse(time.RFC3339, last.AtUTC)
+	return err == nil && lerr == nil && !now.Before(at) && now.Sub(at) < PollTickRefresh
 }
 
 // RecordPollTick stores the outcome of a completed tick, and maintains the
-// sticky "checkpoint held since" timestamp in the same transaction. It writes
-// only what changes: an idle tick after a stored idle one less than
-// PollTickRefresh old writes nothing, and the timestamp is cleared only when set.
+// sticky "checkpoint held since" timestamp in the same transaction. An idle
+// tick that repeats the stored one writes nothing (PollTickRefresh).
 //
 // Only COMPLETED ticks are recorded. A tick that aborts early (unreadable
 // checkpoint, failed IMAP fetch) deliberately leaves the previous record in
@@ -444,37 +456,29 @@ func (s *Store) RecordPollTick(t PollTick) error {
 	if err != nil {
 		return err
 	}
-	return s.metaTx(true, func(m metaRW) error {
-		held, err := m.get(metaCheckpointHeldSince)
-		if err != nil {
+	// Read outside the write transaction, so an idle tick takes no write lock. An
+	// idle stored tick was not held, so checkpoint_held_since is already clear.
+	if t.idle() {
+		if raw, err := s.metaGet(metaLastPollTick); err != nil || t.repeats(raw) {
 			return err
 		}
+	}
+	return s.metaTx(true, func(m metaRW) error {
 		// Sticky: set on the first tick that holds the checkpoint, cleared as
 		// soon as one doesn't. A single held tick is routine; one held for an
 		// hour is a classifier that never came back.
-		switch {
-		case t.CheckpointHeld && held == "":
-			if err := m.set(metaCheckpointHeldSince, t.AtUTC); err != nil {
-				return err
-			}
-		case !t.CheckpointHeld && held != "":
-			if err := m.set(metaCheckpointHeldSince, ""); err != nil {
-				return err
-			}
-		}
-		if t.idle() {
-			raw, err := m.get(metaLastPollTick)
+		if t.CheckpointHeld {
+			held, err := m.get(metaCheckpointHeldSince)
 			if err != nil {
 				return err
 			}
-			var last PollTick
-			if json.Unmarshal([]byte(raw), &last) == nil && last.idle() {
-				if at, err := time.Parse(time.RFC3339, last.AtUTC); err == nil {
-					if now, err := time.Parse(time.RFC3339, t.AtUTC); err == nil && now.Sub(at) < PollTickRefresh && !now.Before(at) {
-						return nil
-					}
+			if held == "" {
+				if err := m.set(metaCheckpointHeldSince, t.AtUTC); err != nil {
+					return err
 				}
 			}
+		} else if err := m.set(metaCheckpointHeldSince, ""); err != nil {
+			return err
 		}
 		return m.set(metaLastPollTick, string(blob))
 	})

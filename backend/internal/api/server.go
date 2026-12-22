@@ -1612,17 +1612,17 @@ func (s *Server) mergedHealthStatus() health.Status {
 
 // currentPollTick is the stored tick's time, or the daemon's last poll cycle
 // when that is later and vouches for userID: a fresh report, the user not
-// lagging, the lagging list complete, and the stored tick no older than
-// state.PollTickRefresh plus the lag threshold (an idle tick is rewritten at
-// least that often, so an older one is a poller that stopped for this user).
-func (s *Server) currentPollTick(userID, tickAt string, interval time.Duration) string {
+// lagging and the lagging list complete. A stored tick older than two refreshes
+// is left as it is: a polled mailbox's is rewritten about hourly
+// (state.PollTickRefresh plus the quiet recheck), so this user is not polled now.
+func (s *Server) currentPollTick(userID, tickAt string) string {
 	st := s.mergedHealthStatus()
 	if st.DaemonStale || st.PollCycleUTC == "" || st.PollLaggingMore || slices.Contains(st.PollLagging, userID) {
 		return tickAt
 	}
 	at, err := time.Parse(time.RFC3339, tickAt)
 	cycle, cerr := time.Parse(time.RFC3339, st.PollCycleUTC)
-	if err != nil || cerr != nil || !cycle.After(at) || time.Since(at) > state.PollTickRefresh+health.PollLagThreshold(interval) {
+	if err != nil || cerr != nil || !cycle.After(at) || time.Since(at) > 2*state.PollTickRefresh {
 		return tickAt
 	}
 	return st.PollCycleUTC
@@ -1668,7 +1668,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	} else {
 		if ok {
 			if ac, authed := authFromContext(r); authed {
-				tick.AtUTC = s.currentPollTick(ac.UserID, tick.AtUTC, time.Duration(cfg.Scan.IntervalSeconds)*time.Second)
+				tick.AtUTC = s.currentPollTick(ac.UserID, tick.AtUTC)
 			}
 			resp["lastPollTick"] = tick
 		}
