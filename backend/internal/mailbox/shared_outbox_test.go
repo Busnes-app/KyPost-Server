@@ -251,3 +251,44 @@ func TestSharedUnsealableCopyEnds(t *testing.T) {
 	}
 	usageMatches(t, e, "mbxA")
 }
+
+// The own-copy checks of owncopy_layouts_test.go on the shared layout. Each seal
+// has to be in place before sharedStore installs its pass-through one.
+func TestSharedOwnCopyLayouts(t *testing.T) {
+	setup := func(t *testing.T) (*sharedv2test.Env, *mailbox.Store) {
+		e := sharedv2test.Setup(t)
+		if err := mailbox.PrepareShared(context.Background(), org, owner("mbxA"), limits, true); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mailbox.OpenShared(context.Background(), org, owner("mbxA"), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return e, s
+	}
+	stored := func(t *testing.T, e *sharedv2test.Env) (n int64) {
+		if err := e.Super.QueryRow(context.Background(), `SELECT payload_bytes FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, "mbxA").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	t.Run("notice waits for room", func(t *testing.T) {
+		e, s := setup(t)
+		mailbox.CheckNoticeWaitsForRoom(t, s, func(days int) {
+			if _, err := e.Super.Exec(context.Background(), `UPDATE kypost_mail.outbox SET created_at = created_at - $3 WHERE org_id = $1 AND mailbox_id = $2`, org, "mbxA", days*86400); err != nil {
+				t.Fatal(err)
+			}
+		})
+		usageMatches(t, e, "mbxA")
+	})
+	t.Run("filing marks the pool dirty", func(t *testing.T) {
+		e, s := setup(t)
+		mailbox.CheckFilingMarksPoolDirty(t, s, func() int64 { return stored(t, e) })
+		usageMatches(t, e, "mbxA")
+	})
+	t.Run("members get no grant", func(t *testing.T) {
+		_, s := setup(t)
+		mailbox.CheckOwnCopiesGrantMembersNothing(t, s)
+	})
+}

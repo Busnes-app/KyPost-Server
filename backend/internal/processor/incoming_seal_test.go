@@ -903,3 +903,85 @@ func TestIncomingSealLeavesOutAMemberOfAnotherKeyVersion(t *testing.T) {
 		t.Fatalf("owner cannot decrypt: %v", err)
 	}
 }
+
+// An own copy needs the owner's key: a member's key alone would leave the owner a
+// copy it can never read. Without a usable one it is refused, so the retry and its
+// end start; received mail still goes to the member. A keyless owner's own copy
+// stays as it is.
+func TestOwnCopyNeedsTheOwnersKey(t *testing.T) {
+	p, _, _ := incomingPollerForTest(t)
+	const issuer = "https://identity.example.test"
+	add := func(name string) (users.User, *pgpmail.Identity) {
+		u, err := p.users.CreateSSOUserIssuer(issuer, name, users.RoleUser, name+"-sub", name, name+"@example.com", "org-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := pgpmailtest.GenerateIdentity(name, name+"@example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u, id
+	}
+	setKey := func(u users.User, armored, fingerprint, keyID string) {
+		t.Helper()
+		if _, err := p.users.SetPGPIdentityClientProtected(u.ID, fingerprint, keyID, armored, `{"v":1}`, "generated", "now", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, ownerKey := add("own-owner")
+	member, memberKey := add("own-member")
+	setKey(member, memberKey.ArmoredPublicKey, memberKey.Fingerprint, memberKey.KeyID)
+	sealFn := IncomingSeal(p.users, p.stateDir, p.globalStore, func(context.Context, string) ([]string, error) { return []string{member.ID}, nil })
+	box := mailbox.Owner{Issuer: issuer, Subject: "own-owner-sub", Mailbox: "mbx-shared"}
+	own := mailbox.OwnCopy(context.Background())
+	readable := func(sealed []byte, id *pgpmail.Identity) bool {
+		text := string(sealed)
+		i, j := strings.Index(text, "-----BEGIN PGP MESSAGE-----"), strings.Index(text, "-----END PGP MESSAGE-----")
+		if i < 0 || j < 0 {
+			return false
+		}
+		_, err := pgpmailtest.DecryptMIME(text[i:j+len("-----END PGP MESSAGE-----")], id, nil)
+		return err == nil
+	}
+
+	kept, _, release, err := sealFn(own, box, sealRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if string(kept) != string(sealRaw) {
+		t.Fatal("a keyless owner's own copy was sealed to a member alone")
+	}
+
+	signing, fingerprint, keyID := signingOnlyKey(t, "own-owner@example.com")
+	for name, set := range map[string]func(){
+		"key that does not parse": func() { setKey(owner, "-----BEGIN PGP PUBLIC KEY BLOCK-----", "FPR", "KEYID") },
+		"key that cannot encrypt": func() { setKey(owner, signing, fingerprint, keyID) },
+	} {
+		set()
+		if sealed, _, _, err := sealFn(own, box, sealRaw); !errors.Is(err, mailbox.ErrOwnCopyUnsealable) {
+			t.Fatalf("%s: own copy answered %v, readable by the member alone: %v", name, err, readable(sealed, memberKey))
+		}
+		if current, err := p.users.Get(owner.ID); err != nil || OwnCopyKey(current) == nil {
+			t.Fatalf("%s: OwnCopyKey accepts it (%v)", name, err)
+		}
+		received, _, release, err := sealFn(context.Background(), box, sealRaw)
+		if err != nil {
+			t.Fatalf("%s: received mail: %v", name, err)
+		}
+		release()
+		if !readable(received, memberKey) {
+			t.Fatalf("%s: received mail no longer reaches the member", name)
+		}
+	}
+
+	setKey(owner, ownerKey.ArmoredPublicKey, ownerKey.Fingerprint, ownerKey.KeyID)
+	sealed, _, release, err := sealFn(own, box, sealRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if !readable(sealed, ownerKey) || !readable(sealed, memberKey) {
+		t.Fatalf("with a usable owner key: owner reads %v, member reads %v", readable(sealed, ownerKey), readable(sealed, memberKey))
+	}
+}

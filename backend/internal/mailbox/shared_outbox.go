@@ -182,7 +182,7 @@ func (s *Store) compactOutboundShared(ctx context.Context, tx pgx.Tx, master []b
 		return err
 	}
 	job, statuses, sent, err := s.loadOutboundShared(ctx, tx, master, id)
-	if err != nil {
+	if err != nil || job.intent != nil {
 		return nil
 	}
 	if sealed := s.outboundReceipt(master, id, job, statuses, sent); sealed != nil {
@@ -195,6 +195,7 @@ func (s *Store) compactOutboundShared(ctx context.Context, tx pgx.Tx, master []b
 func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id string) (int64, error) {
 	var sent int64
 	var pending *pendingBody
+	grew, told := false, false
 	defer func() { s.release(ctx, pending) }()
 	err := s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, filed, err := s.loadOutboundShared(ctx, tx, master, id)
@@ -203,6 +204,10 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		}
 		if sent = filed; sent > 0 {
 			return nil
+		}
+		if job.Ended.reserves() == 1 {
+			told = true
+			return s.fileCopyNoticeShared(ctx, tx, master, id, job, statuses)
 		}
 		_, at, err := sentCopy(job, statuses)
 		if err != nil {
@@ -219,8 +224,9 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 		}
 		sealed, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used.Bytes))
 		if err != nil {
-			return s.ownCopyFailed(id, created, err)
+			return ownCopyFailed(created, err)
 		}
+		grew = int64(len(copyRaw)) > held
 		defer releaseKey()
 		headers, _, err := rawMetadata(copyRaw)
 		if err != nil {
@@ -249,22 +255,59 @@ func (s *Store) fileOutboundSentShared(ctx context.Context, master []byte, id st
 	if err != nil {
 		return 0, err
 	}
+	if grew || told {
+		s.notifyPoolCommit(ctx) // as in FileOutboundSent and fileCopyNotice
+	}
+	if told {
+		return 0, ErrOwnCopyNotKept
+	}
 	return sent, nil
 }
 
-// dropOutboundCopyShared is dropOutboundCopy on the shared layout.
-func (s *Store) dropOutboundCopyShared(ctx context.Context, master []byte, id string) error {
+// fileCopyNoticeShared is fileCopyNotice on the shared layout, inside the caller's
+// transaction.
+func (s *Store) fileCopyNoticeShared(ctx context.Context, tx pgx.Tx, master []byte, id string, job OutboundJob, statuses []OutboundStatus) error {
+	raw := job.Ended.notice(time.Now())
+	used, err := s.usageShared(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err := s.noticeFits(ctx, used.Bytes, raw); err != nil {
+		return err
+	}
+	headers, at, err := rawMetadata(raw)
+	if err != nil {
+		return ErrOutbound
+	}
+	message, err := s.insertMessageShared(ctx, tx, newMessage{folder: "INBOX", raw: raw, stored: raw, digest: hashIncoming(raw),
+		headers: headers, subject: headers.Get("Subject"), at: at.Format(time.RFC3339)})
+	if err != nil {
+		return err
+	}
+	if err := s.changeShared(ctx, tx, message, "INBOX", false); err != nil {
+		return err
+	}
+	sealed, err := s.settledJob(master, id, job, statuses)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4, sent_reserved = 0
+ WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, sealed)
+	return err
+}
+
+// endOwnCopyShared is endOwnCopy on the shared layout.
+func (s *Store) endOwnCopyShared(ctx context.Context, master []byte, id string, noRoom bool) error {
 	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		job, _, sent, err := s.loadOutboundShared(ctx, tx, master, id)
 		if err != nil || sent > 0 || len(job.Sent) == 0 {
 			return err
 		}
-		job.Sent = nil
-		_, sealed, err := s.sealOutbound(master, id, job)
+		sealed, err := s.endedJob(master, id, job, noRoom)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4, sent_bytes = 0, sent_reserved = 0
+		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4, sent_bytes = 0
  WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, sealed); err != nil {
 			return err
 		}

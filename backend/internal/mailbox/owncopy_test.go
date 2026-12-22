@@ -30,6 +30,8 @@ var messageRowWriters = map[string]string{
 	"appendSharedTx":         "append's PostgreSQL half: append sealed the bytes first",
 	"fileOutboundSent":       "FileOutboundSent on the SQLite layout: seals the job's Sent copy (sealOwnCopy) on every filing attempt",
 	"fileOutboundSentShared": "FileOutboundSent on the shared PostgreSQL layout, sealed the same way",
+	"fileCopyNotice":         "the notice about a copy that was given up: recipients and date, never the message, in INBOX only",
+	"fileCopyNoticeShared":   "fileCopyNotice on the shared PostgreSQL layout",
 	"ReplaceIncoming":        "stores the ciphertext the incoming-encryption job made, in INBOX only",
 	"replaceIncomingShared":  "ReplaceIncoming's PostgreSQL half",
 	"insertMessageShared":    "the PostgreSQL insert helper itself; every caller is listed here",

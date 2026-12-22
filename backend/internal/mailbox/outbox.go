@@ -54,6 +54,9 @@ type OutboundJob struct {
 	AutoReply bool `json:",omitempty"`
 	// System marks a server-generated suite notification for Feedback-ID.
 	System bool `json:",omitempty"`
+	// Ended is set once the Sent copy was given up (endOwnCopy): Sent is gone, and
+	// what the account must still be told is kept until it has been.
+	Ended *endedCopy `json:",omitempty"`
 	// intent is set only on a compacted job (see compactOutbound): the
 	// SHA-256 of its original intent. Such a job has no MIME, recipients,
 	// Sent copy or frozen authority left, and is never claimable.
@@ -71,6 +74,7 @@ type outboundReceipt struct {
 	Deliveries      int
 	Intent          []byte
 	Sent            string
+	Ended           *endedCopy `json:",omitempty"`
 }
 
 var outboundReceiptPrefix = []byte(`{"Receipt":1,`)
@@ -117,6 +121,9 @@ func (s *Store) outboundKey(master []byte, id string) ([]byte, error) {
 func (s *Store) validateOutbound(job OutboundJob) error {
 	from, err := mail.ParseAddress(job.From)
 	if err != nil || from.Address != job.From || strings.ContainsAny(job.From, "\r\n\x00") || !outboundID(job.RelayGeneration) || len(job.Deliveries) == 0 || len(job.Deliveries) > 100 || len(job.DeviceID) > 512 || len(job.DeviceWitness) > 64 || len(job.PGPFingerprint) > 128 || job.DirectoryRevision < 0 || job.FromGeneration < 0 || job.ExpiresAt < 0 || !strings.Contains(job.From, "@") {
+		return ErrOutbound
+	}
+	if job.Ended != nil && len(job.Sent) > 0 {
 		return ErrOutbound
 	}
 	total := len(job.Sent)
@@ -265,9 +272,13 @@ func (s *Store) sealOutbound(master []byte, id string, job OutboundJob) (plain, 
 // intent; a compacted prior keeps only its digest.
 func sameOutbound(prior OutboundJob, plain []byte) bool {
 	old, _ := json.Marshal(prior)
-	if prior.intent != nil {
+	digest := prior.intent
+	if digest == nil && prior.Ended != nil {
+		digest = prior.Ended.Intent
+	}
+	if digest != nil {
 		sum := sha256.Sum256(plain)
-		old, plain = prior.intent, sum[:]
+		old, plain = digest, sum[:]
 	}
 	return bytes.Equal(old, plain)
 }
@@ -405,18 +416,19 @@ func (s *Store) checkOutbound(key []byte, r outboxRow) (OutboundJob, []OutboundS
 			return OutboundJob{}, nil, 0, ErrOutbound
 		}
 		from, err := mail.ParseAddress(r.From)
-		// A receipt has no reservation left; it names its filed Sent copy, if any.
-		if r.Receipt != 1 || err != nil || from.Address != r.From || !strings.Contains(r.From, "@") || !outboundID(r.RelayGeneration) || r.Deliveries < 1 || r.Deliveries > 100 || len(r.Intent) != sha256.Size || sentBytes != 0 || sentReserved != 0 || sentID.Valid != (r.Sent != "") || (sentID.Valid && !filed(r.Sent)) {
+		// A receipt has no reservation left but an owed notice's record; it names its
+		// filed Sent copy, if any.
+		if r.Receipt != 1 || err != nil || from.Address != r.From || !strings.Contains(r.From, "@") || !outboundID(r.RelayGeneration) || r.Deliveries < 1 || r.Deliveries > 100 || len(r.Intent) != sha256.Size || sentBytes != 0 || sentReserved != r.Ended.reserves() || sentID.Valid != (r.Sent != "") || (sentID.Valid && !filed(r.Sent)) {
 			return OutboundJob{}, nil, 0, ErrOutbound
 		}
-		job = OutboundJob{Independent: r.Independent, From: r.From, RelayGeneration: r.RelayGeneration, Deliveries: make([]OutboundDelivery, r.Deliveries), intent: r.Intent}
+		job = OutboundJob{Independent: r.Independent, From: r.From, RelayGeneration: r.RelayGeneration, Deliveries: make([]OutboundDelivery, r.Deliveries), Ended: r.Ended, intent: r.Intent}
 	} else if json.Unmarshal(plain, &job) != nil || s.validateOutbound(job) != nil {
 		return OutboundJob{}, nil, 0, ErrOutbound
 	} else if sentID.Valid {
 		if sentBytes != 0 || sentReserved != 0 || len(job.Sent) == 0 || !filed(hashIncoming(job.Sent)) {
 			return OutboundJob{}, nil, 0, ErrOutbound
 		}
-	} else if !heldForSent(sentBytes, len(job.Sent)) || (len(job.Sent) > 0 && sentReserved != 1) || (len(job.Sent) == 0 && sentReserved != 0) {
+	} else if !heldForSent(sentBytes, len(job.Sent)) || (len(job.Sent) > 0 && sentReserved != 1) || (len(job.Sent) == 0 && sentReserved != job.Ended.reserves()) {
 		return OutboundJob{}, nil, 0, ErrOutbound
 	}
 	if job.Independent && r.independent != 1 {
@@ -597,7 +609,7 @@ func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, 
 		return
 	}
 	job, statuses, sent, err := s.readOutbound(ctx, tx, master, id)
-	if err != nil {
+	if err != nil || job.intent != nil {
 		return
 	}
 	if sealed := s.outboundReceipt(master, id, job, statuses, sent); sealed != nil {
@@ -608,7 +620,7 @@ func (s *Store) compactOutbound(ctx context.Context, tx *sql.Tx, master []byte, 
 // outboundReceipt seals the receipt that replaces a finished job's intent
 // (see compactOutbound), or returns nil while the job is not finished.
 func (s *Store) outboundReceipt(master []byte, id string, job OutboundJob, statuses []OutboundStatus, sent int64) []byte {
-	if job.intent != nil || (len(job.Sent) > 0 && sent == 0) {
+	if len(job.Sent) > 0 && sent == 0 {
 		return nil
 	}
 	for _, status := range statuses {
@@ -616,12 +628,21 @@ func (s *Store) outboundReceipt(master []byte, id string, job OutboundJob, statu
 			return nil
 		}
 	}
+	receipt := outboundReceipt{Receipt: 1, Independent: job.Independent, From: job.From, RelayGeneration: job.RelayGeneration, Deliveries: len(job.Deliveries), Intent: job.intent}
+	if receipt.Intent == nil && job.Ended != nil {
+		receipt.Intent = job.Ended.Intent
+	}
+	if job.Ended.reserves() == 1 {
+		receipt.Ended = job.Ended
+	}
 	plain, err := json.Marshal(job)
 	if err != nil {
 		return nil
 	}
-	intent := sha256.Sum256(plain)
-	receipt := outboundReceipt{Receipt: 1, Independent: job.Independent, From: job.From, RelayGeneration: job.RelayGeneration, Deliveries: len(job.Deliveries), Intent: intent[:]}
+	if receipt.Intent == nil {
+		intent := sha256.Sum256(plain)
+		receipt.Intent = intent[:]
+	}
 	if sent > 0 {
 		receipt.Sent = hashIncoming(job.Sent)
 	}
@@ -653,11 +674,17 @@ func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) 
 		file = s.fileOutboundSentShared
 	}
 	sent, err := file(ctx, master, id)
+	if errors.Is(err, errOwnCopyEnds) {
+		// The content goes now; the notice it leaves owed is tried at once.
+		if err = s.endOwnCopy(ctx, master, id, errors.Is(err, ErrSealTooLarge)); err == nil {
+			sent, err = file(ctx, master, id)
+		}
+	}
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, ErrOwnCopyNotKept):
 		ownCopyRetries.Delete(s.namespace + "/" + id)
-	case errors.Is(err, errOwnCopyEnds):
-		return 0, s.endOwnCopy(ctx, master, id, err)
+	case errors.Is(err, ErrOwnCopyUnsealable), errors.Is(err, ErrSealTooLarge), errors.Is(err, errNoticeOwed):
+		s.pauseOwnCopy(id)
 	}
 	return sent, err
 }
@@ -675,6 +702,9 @@ func (s *Store) fileOutboundSent(ctx context.Context, master []byte, id string) 
 	if sent > 0 {
 		return sent, tx.Commit()
 	}
+	if job.Ended.reserves() == 1 {
+		return 0, s.fileCopyNotice(ctx, tx, master, id, job, statuses)
+	}
 	_, at, err := sentCopy(job, statuses)
 	if err != nil {
 		return 0, err
@@ -687,7 +717,7 @@ func (s *Store) fileOutboundSent(ctx context.Context, master []byte, id string) 
 	}
 	_, copyRaw, _, releaseKey, _, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
 	if err != nil {
-		return 0, s.ownCopyFailed(id, created, err)
+		return 0, ownCopyFailed(created, err)
 	}
 	defer releaseKey()
 	headers, _, err := rawMetadata(copyRaw)
@@ -712,14 +742,61 @@ func (s *Store) fileOutboundSent(ctx context.Context, master []byte, id string) 
 		return 0, err
 	}
 	s.compactOutbound(ctx, tx, master, id)
-	return sent, commitBody(tx, pending)
+	if err = commitBody(tx, pending); err != nil {
+		return 0, err
+	}
+	if int64(len(copyRaw)) > held {
+		// Bytes the queueing did not count: a storage report taken since copyRoom
+		// asked the pool for them saw them in no table yet.
+		s.notifyPoolCommit(ctx)
+	}
+	return sent, nil
 }
 
-// dropOutboundCopy ends job id's unfiled Sent copy: the job keeps its deliveries'
-// receipt, and neither the copy nor its reservation.
-func (s *Store) dropOutboundCopy(ctx context.Context, master []byte, id string) error {
+// fileCopyNotice stores the notice an ended Sent copy left owed and settles the
+// debt in the same transaction, so it arrives once: never lost, never twice. It
+// answers ErrOwnCopyNotKept once stored, errNoticeOwed while there is no room.
+func (s *Store) fileCopyNotice(ctx context.Context, tx *sql.Tx, master []byte, id string, job OutboundJob, statuses []OutboundStatus) error {
+	raw := job.Ended.notice(time.Now())
+	var used int64
+	if err := tx.QueryRowContext(ctx, "SELECT payload_bytes FROM usage WHERE id=1").Scan(&used); err != nil {
+		return err
+	}
+	if err := s.noticeFits(ctx, used, raw); err != nil {
+		return err
+	}
+	headers, at, err := rawMetadata(raw)
+	if err != nil {
+		return ErrOutbound
+	}
+	var message int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO messages(folder,raw,digest,sender,subject,sent_to,cc,bcc,at_utc,seen,draft) VALUES('INBOX',?,?,?,?,?,'','',?,0,0) RETURNING id`,
+		raw, hashIncoming(raw), headers.Get("From"), headers.Get("Subject"), headers.Get("To"), at.Format(time.RFC3339)).Scan(&message); err != nil {
+		return err
+	}
+	if err := change(ctx, tx, message, "INBOX", false); err != nil {
+		return err
+	}
+	sealed, err := s.settledJob(master, id, job, statuses)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=?,sent_reserved=0 WHERE id=?", sealed, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyPoolCommit(ctx)
+	return ErrOwnCopyNotKept
+}
+
+// endOwnCopy gives up job id's unfiled Sent copy: its content and reservation go,
+// and with them everything else readable once the deliveries are done
+// (compactOutbound). What stays is the notice owed to the account.
+func (s *Store) endOwnCopy(ctx context.Context, master []byte, id string, noRoom bool) error {
 	if s.shared != nil {
-		return s.dropOutboundCopyShared(ctx, master, id)
+		return s.endOwnCopyShared(ctx, master, id, noRoom)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -730,12 +807,11 @@ func (s *Store) dropOutboundCopy(ctx context.Context, master []byte, id string) 
 	if err != nil || sent > 0 || len(job.Sent) == 0 {
 		return err
 	}
-	job.Sent = nil
-	_, sealed, err := s.sealOutbound(master, id, job)
+	sealed, err := s.endedJob(master, id, job, noRoom)
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=?,sent_bytes=0,sent_reserved=0 WHERE id=?", sealed, id); err != nil {
+	if _, err = tx.ExecContext(ctx, "UPDATE outbox SET ciphertext=?,sent_bytes=0 WHERE id=?", sealed, id); err != nil {
 		return err
 	}
 	s.compactOutbound(ctx, tx, master, id)

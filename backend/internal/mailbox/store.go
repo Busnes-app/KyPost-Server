@@ -618,7 +618,9 @@ func (s *Store) append(ctx context.Context, folder string, input io.Reader, gate
 		// The account's own Sent or Drafts copy: sealed like received mail, large
 		// files left out of the copy so it fits (sealOwnCopy).
 		var release func()
-		sealed, raw, members, release, _, err = s.sealOwnCopy(ctx, raw, limit)
+		// Members get no grant: they see no more of the owner's drafts and Sent
+		// copies than before, although their keys are in the seal.
+		sealed, raw, _, release, _, err = s.sealOwnCopy(ctx, raw, limit)
 		defer release()
 		if err != nil {
 			return 0, err

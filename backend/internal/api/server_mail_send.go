@@ -680,7 +680,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		// (mailbox.sealOwnCopy); without a usable one nothing goes out. A calendar
 		// reply still goes: the event records the answer, and its copy is kept
 		// only once it can be sealed.
-		if req.CalendarReply == nil && nativeUser.PGPProtection() == users.PGPProtectionClient && processor.UsableIncomingKey(nativeUser) != nil {
+		if req.CalendarReply == nil && nativeUser.PGPProtection() == users.PGPProtectionClient && processor.OwnCopyKey(nativeUser) != nil {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": ownCopyKeyMessage, "keyNeeded": true})
 			return
 		}

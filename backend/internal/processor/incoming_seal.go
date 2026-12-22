@@ -50,6 +50,17 @@ var errNoIncomingKey = errors.New("no usable key to encrypt incoming mail to")
 // recipient's stored key (the owner's, when the owner can read), and a member with neither
 // is left out, so no member's key can block the others' mail.
 func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id string) func() (*state.Store, error), members []users.User) ([]byte, []string, error) {
+	if mailbox.IsOwnCopy(ctx) {
+		// What the account wrote is for the account: without its own key nobody
+		// else's stands in, or it would hold a copy it can never read. Members are
+		// added to its key, never instead of it. An encrypted copy needs no key.
+		if parsed, err := imapadapter.ParseRawContent(raw); err == nil && parsed.Content.PGPEncrypted {
+			return nil, nil, nil
+		}
+		if OwnCopyKey(u) != nil {
+			return nil, nil, errNoIncomingKey
+		}
+	}
 	recipients := members
 	if usableIncomingKey(u) == nil && (len(members) == 0 || pgpmail.EncryptsStrongly(u.PGPPublicKey)) {
 		recipients = append([]users.User{u}, members...)

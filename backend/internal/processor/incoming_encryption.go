@@ -59,8 +59,17 @@ func (p *Poller) incomingJobPath(userID string) string {
 	return filepath.Join(p.userStateDir(userID), "incoming-encryption.json")
 }
 
-// UsableIncomingKey reports why u's mail cannot be encrypted to its key, or nil.
-func UsableIncomingKey(u users.User) error { return usableIncomingKey(u) }
+// OwnCopyKey reports why u's own Sent and Drafts copies cannot be encrypted to its
+// key, or nil: the key must be usable and strong enough to encrypt with now.
+func OwnCopyKey(u users.User) error {
+	if err := usableIncomingKey(u); err != nil {
+		return err
+	}
+	if !pgpmail.EncryptsStrongly(u.PGPPublicKey) {
+		return errors.New("own copies require a key that can encrypt; replace your key in Security")
+	}
+	return nil
+}
 
 func usableIncomingKey(u users.User) error {
 	if !u.Active || u.PGPProtection() != users.PGPProtectionClient || strings.TrimSpace(u.PGPPrivateKeyWrapped) == "" || u.PGPFingerprint == "" {

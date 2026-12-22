@@ -620,10 +620,14 @@ stored as it is. An account without its own key is unchanged.
   route answers 409 (`keyNeeded`) before anything goes out. A calendar reply and an
   auto-reply still go: their copy waits in the outbox under the server's key, retried
   with pauses from a minute up to six hours. So does a copy with no room, not even
-  for a note. Seven days after queueing it ends: the account gets a notice in its
-  Inbox naming the recipients and the date, not the subject, and the job keeps only
-  its receipt. Calendar invitations and pulse mail written straight
+  for a note. Seven days after queueing the copy goes, and the job keeps only its
+  receipt and, until it is delivered, a notice for the account: the recipients, the
+  date and the reason, not the subject. If the mailbox has no room for the notice
+  either, it waits with the same pauses and arrives once. Calendar invitations and pulse mail written straight
   to Sent go without a stored copy, and the server logs their IDs.
+- An own copy always needs the account's own key. In a shared mailbox the members'
+  keys are added to the owner's, never used instead of it, and members see no more of
+  the owner's drafts and Sent copies than before.
 - An import into Sent or Drafts is an own copy too and is sealed whatever the policy.
 - Whether a copy is sealed is decided first: a copy already encrypted (PGP/MIME) or
   one the seal leaves as it is (no key) is stored byte for byte. A copy that is sealed

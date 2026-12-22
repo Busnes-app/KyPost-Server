@@ -3,7 +3,9 @@ package mailbox
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,8 +37,11 @@ func OwnCopy(ctx context.Context) context.Context {
 }
 
 // ErrOwnCopyNotKept ends a Sent copy that could not be sealed for ownCopyKeepFor:
-// the job keeps only its receipt and the account gets a notice in its Inbox.
+// the copy is gone and the notice about it is in the account's Inbox.
 var ErrOwnCopyNotKept = errors.New("the Sent copy could not be kept encrypted and was dropped")
+
+// errNoticeOwed: the copy is gone, and there is no room yet to say so.
+var errNoticeOwed = errors.New("the notice about a Sent copy that was not kept has no room yet")
 
 // errOwnCopyEnds tells FileOutboundSent that a failing copy is past ownCopyKeepFor;
 // the failure it is joined with says why.
@@ -46,7 +51,7 @@ var errOwnCopyEnds = errors.New("the Sent copy is past its last retry")
 // (no usable key, or no room even for a note) is retried before it ends.
 const ownCopyKeepFor = 7 * 24 * time.Hour
 
-// ownCopyRetries spaces the retries of an unsealable Sent copy per job, doubling
+// ownCopyRetries spaces the retries of an unsealable Sent copy, then of its notice, doubling
 // from a minute to six hours; a restart starts the pauses over.
 var ownCopyRetries sync.Map // namespace/id -> ownCopyRetry
 
@@ -61,79 +66,111 @@ func ownCopyDue(namespace, id string) bool {
 	return !ok || !time.Now().Before(r.(ownCopyRetry).next)
 }
 
-// ownCopyFailed turns a failed seal of job id, queued at created (Unix seconds),
-// into its next step: errOwnCopyEnds past ownCopyKeepFor, else a longer pause. Any
-// other error (a store or key lookup that failed) is returned for the usual retry.
-func (s *Store) ownCopyFailed(id string, created int64, err error) error {
-	if !errors.Is(err, ErrOwnCopyUnsealable) && !errors.Is(err, ErrSealTooLarge) {
-		return err
-	}
-	if time.Since(time.Unix(created, 0)) >= ownCopyKeepFor {
-		return errors.Join(errOwnCopyEnds, err)
-	}
+// pauseOwnCopy lets the next attempt for job id wait twice as long as the last.
+func (s *Store) pauseOwnCopy(id string) {
 	key, wait := s.namespace+"/"+id, time.Minute
 	if r, ok := ownCopyRetries.Load(key); ok {
 		wait = min(r.(ownCopyRetry).wait*2, 6*time.Hour)
 	}
 	ownCopyRetries.Store(key, ownCopyRetry{next: time.Now().Add(wait), wait: wait})
+}
+
+// ownCopyFailed marks a copy that cannot be kept sealed, of a job queued at created
+// (Unix seconds), with errOwnCopyEnds past ownCopyKeepFor. Any other error (a store
+// or key lookup that failed) is returned for the usual retry.
+func ownCopyFailed(created int64, err error) error {
+	if (errors.Is(err, ErrOwnCopyUnsealable) || errors.Is(err, ErrSealTooLarge)) && time.Since(time.Unix(created, 0)) >= ownCopyKeepFor {
+		return errors.Join(errOwnCopyEnds, err)
+	}
 	return err
 }
 
-// endOwnCopy tells the account that its copy was not kept, then drops the copy from
-// the outbox. The notice comes first, so a crash in between repeats it rather than
-// losing it; only a mailbox too full for the notice drops the copy first, to make
-// room. Any failure leaves the job for the next attempt.
-func (s *Store) endOwnCopy(ctx context.Context, master []byte, id string, cause error) error {
-	job, _, _, err := s.ReadOutbound(ctx, master, id)
-	if err != nil {
-		return err
-	}
-	noticed := s.noticeCopyNotKept(ctx, job.Sent, cause)
-	if noticed != nil && !errors.Is(noticed, ErrCapacity) {
-		return noticed
-	}
-	if err := s.dropOutboundCopy(ctx, master, id); err != nil {
-		return err
-	}
-	ownCopyRetries.Delete(s.namespace + "/" + id)
-	if noticed != nil {
-		noticed = s.noticeCopyNotKept(ctx, job.Sent, cause)
-	}
-	return errors.Join(ErrOwnCopyNotKept, noticed)
+// endedCopy is what a job keeps of a Sent copy that was given up: enough to tell
+// the account, no subject and no content.
+type endedCopy struct {
+	Intent        []byte // SHA-256 of the job as queued, for its exact replay
+	Own, To, Date string `json:",omitempty"`
+	NoRoom        bool   `json:",omitempty"` // no room, rather than no usable key
+	Told          bool   `json:",omitempty"`
 }
 
-// noticeCopyNotKept tells the account, in its Inbox, that its copy of a message it
-// sent is gone, and why: recipients and date only, no subject or content.
-func (s *Store) noticeCopyNotKept(ctx context.Context, sent []byte, cause error) error {
-	msg, err := mail.ReadMessage(bytes.NewReader(sent))
-	if err != nil {
-		return err
+// reserves is the record an owed notice holds in outbox.sent_reserved, which also
+// keeps the job among the pending ones; 0 without one.
+func (e *endedCopy) reserves() int64 {
+	if e == nil || e.Told {
+		return 0
 	}
-	own := msg.Header.Get("From")
-	if a, err := mail.ParseAddress(own); err == nil {
-		own = a.Address
+	return 1
+}
+
+// NoticeOwed reports whether the job's Sent copy was given up and its account does
+// not know yet; FileOutboundSent tells it.
+func (j OutboundJob) NoticeOwed() bool { return j.Ended.reserves() == 1 }
+
+// endedJob is job sealed again without its Sent copy, the notice owed.
+func (s *Store) endedJob(master []byte, id string, job OutboundJob, noRoom bool) ([]byte, error) {
+	queued, err := json.Marshal(job)
+	if err != nil {
+		return nil, err
+	}
+	intent := sha256.Sum256(queued)
+	msg, err := mail.ReadMessage(bytes.NewReader(job.Sent))
+	if err != nil {
+		return nil, ErrOutbound
 	}
 	to := strings.Join(slices.DeleteFunc([]string{msg.Header.Get("To"), msg.Header.Get("Cc")}, func(v string) bool { return v == "" }), ", ")
 	if plain, err := new(mime.WordDecoder).DecodeHeader(to); err == nil {
 		to = plain
 	}
+	job.Sent = nil
+	job.Ended = &endedCopy{Intent: intent[:], Own: job.From, To: to, Date: msg.Header.Get("Date"), NoRoom: noRoom}
+	_, sealed, err := s.sealOutbound(master, id, job)
+	return sealed, err
+}
+
+// settledJob is job sealed again once its account was told: its receipt when the
+// deliveries are done, else the whole job for them.
+func (s *Store) settledJob(master []byte, id string, job OutboundJob, statuses []OutboundStatus) ([]byte, error) {
+	job.Ended = &endedCopy{Intent: job.Ended.Intent, Told: true}
+	if job.intent == nil {
+		_, sealed, err := s.sealOutbound(master, id, job)
+		return sealed, err
+	}
+	if sealed := s.outboundReceipt(master, id, job, statuses, 0); sealed != nil {
+		return sealed, nil
+	}
+	return nil, ErrOutbound
+}
+
+// noticeFits asks the mailbox, the drive reserve and the org's pool for the notice.
+func (s *Store) noticeFits(ctx context.Context, used int64, raw []byte) error {
+	err := error(ErrCapacity)
+	if used+int64(len(raw)) <= s.limits.PayloadBytes {
+		err = s.admitBytes(ctx, int64(len(raw)))
+	}
+	if errors.Is(err, ErrCapacity) {
+		return errors.Join(errNoticeOwed, err)
+	}
+	return err
+}
+
+// notice is the Inbox message that says the copy is gone, and why.
+func (e *endedCopy) notice(now time.Time) []byte {
+	to, date := e.To, e.Date
 	if to == "" {
 		to = "your recipients"
 	}
-	date := msg.Header.Get("Date")
 	if date == "" {
 		date = "the day it was sent"
 	}
 	why := "Your encryption key couldn't be used for seven days, and " + brand.Name() + " doesn't keep a copy that anyone else could read. " +
 		"To keep copies of the mail you send from now on, restore or update your key in Settings, Security."
-	if errors.Is(cause, ErrSealTooLarge) {
+	if e.NoRoom {
 		why = "There was no room for the encrypted copy for seven days. To keep copies of the mail you send from now on, free some space in your mailbox, or ask your administrator for more."
 	}
 	text := "Your message to " + to + " on " + date + " was sent, but your own copy of it is gone: it isn't in Sent and can't be recovered.\r\n\r\n" + why
-	notice := "From: " + brand.Name() + " <" + own + ">\r\nTo: " + own + "\r\nSubject: Your copy of a sent message is gone\r\nDate: " + time.Now().UTC().Format(time.RFC1123Z) +
-		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + qpEncode(text) + "\r\n"
-	_, err = s.append(ctx, "INBOX", strings.NewReader(notice), "", "", "", false, nil)
-	return err
+	return []byte("From: " + brand.Name() + " <" + e.Own + ">\r\nTo: " + e.Own + "\r\nSubject: Your copy of a sent message is gone\r\nDate: " + now.UTC().Format(time.RFC1123Z) +
+		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + qpEncode(text) + "\r\n")
 }
 
 // ownCopyFolder is a folder the account writes its own copies to.
