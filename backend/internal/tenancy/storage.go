@@ -25,7 +25,8 @@ import (
 // write that adds bytes fits only while the grant is unexpired, or could not be renewed for
 // less than grantOutage, and usage plus the write stays within the ceiling.
 
-// GrantTTL bounds a grant's life whatever ttl_seconds says (KyIdentity answers 900).
+// GrantTTL is a grant's longest life; an answer with a longer ttl_seconds is refused
+// (KyIdentity answers 900).
 const GrantTTL = 15 * time.Minute
 
 // grantOutage is how long past its expiry a grant that could not be renewed is still
@@ -625,7 +626,12 @@ func matchResults(reports []StorageReport, results []StorageResult) ([]StorageRe
 		case seen, r.Seq < 0, r.CeilingBytes < 0, r.CeilingBytes > maxBytes, r.TTLSeconds < 0,
 			r.PoolBytes < 0, r.PoolBytes > maxBytes, r.OrgUsedBytes < 0, r.OrgUsedBytes > maxBytes, r.OverSince != nil && *r.OverSince <= 0:
 			return nil, ErrStorageAnswer
-		case r.Result == "ok", r.Result == "stale", r.Result == "unknown_org":
+		case r.Result == "ok":
+			// KyIdentity's contract is 1 to 900 seconds; the 24 hours of an outage count from it.
+			if r.TTLSeconds < 1 || r.TTLSeconds > int64(GrantTTL/time.Second) {
+				return nil, ErrStorageAnswer
+			}
+		case r.Result == "stale", r.Result == "unknown_org":
 		default:
 			return nil, ErrStorageAnswer
 		}

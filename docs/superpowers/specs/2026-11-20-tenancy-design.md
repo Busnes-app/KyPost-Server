@@ -2194,7 +2194,7 @@ so only tests run any of this.
     - a result other than `ok`, `stale` or `unknown_org`;
     - an `ok` for another `seq`;
     - a ceiling below 0 or over 2^53;
-    - a negative TTL.
+    - an `ok` whose TTL is not 1 to 900 seconds, or any negative TTL.
 - **The grant** is a new `tenancy.db` table, `org_storage` (`tenancy/tenancy.go:87`, `:143`).
   Its columns are `org_id`, `seq`, `used_bytes`, `reported_bytes`, `admitted_bytes`, `ceiling_bytes` and `expires_at`. `used_bytes` includes new reservations; `reported_bytes` is the last measured usage; `admitted_bytes` is a monotonic reservation watermark.
   - It is platform class, like the `orgs` cache: byte counts keyed by org
@@ -2204,17 +2204,22 @@ so only tests run any of this.
     database with an upsert, so two replicas never send the same one.
   - `SetGrant` (`:74`) writes an answer only while its `seq` is still the org's latest. A late
     answer to an older report changes nothing.
-- **During a KyIdentity outage** the last grant is spent for up to 24 hours after its report
-  (`grantOutage`; owner decision 2026-12-22), so sending and storing last as long as sign-ins.
-  The ceiling still holds: an org that uses up the headroom of its last grant (at least 256 MiB)
-  gets the storage-full answer until a report succeeds. KyIdentity may have given unused headroom
-  to another app that still reaches it, so the pool can be exceeded by at most that headroom.
+- **During a KyIdentity outage** (the rule for every app; owner decision 2026-12-22,
+  `grantOutage`). Storage may keep growing for 24 hours after the last successful report, up to
+  the ceiling of that report's grant. A lower or withdrawn ceiling that has arrived applies at
+  once: any answer replaces the grant. After 24 hours, or at the ceiling, writes that add bytes
+  are refused until a report succeeds. KyIdentity may give an expired grant's unused headroom to
+  another app, so an organisation's pool can be exceeded by at most that headroom; this is
+  accepted.
+  - KyPost's headroom is at least 256 MiB, or twice the last growth.
+  - The 24 hours limit what people store themselves. Incoming mail keeps its own overage rule
+    during an outage too: 7 days' grace, up to the last known pool plus `max(10%, 2 GB)`.
 - **The report** runs about every 60 s on the `api-sweepers` owner, in `StartOrgPoller` after
   the poll, whether or not the poll succeeded (`api/tenancy_lifecycle.go:75`, `reportStorage`,
   `api/tenancy_storage.go:130`).
   - It covers every cached org that is not `deleted` and not the staff org. `want_bytes` is
     the larger of 256 MiB and twice the growth since the last accepted measurement (`n - last.Reported`, never the reservation-inflated `last.Used`).
-  - The expiry is the time the request was sent plus `min(ttl_seconds, 15 min)`.
+  - The expiry is the time the request was sent plus `ttl_seconds`.
   - `stale` keeps the current grant. `unknown_org` zeroes it.
   - A failed batch logs one line naming no org and is retried at the next poll. The grant
     stands until it expires.

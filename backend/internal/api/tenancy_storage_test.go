@@ -180,11 +180,14 @@ func TestOrgStoragePool(t *testing.T) {
 		t.Fatalf("org B reported %d bytes it does not hold", repB.UsedBytes)
 	}
 
-	// A grant never lives past 15 minutes, whatever ttl_seconds says.
+	// A grant never lives past 15 minutes: a longer ttl_seconds is no answer, and the last
+	// grant stands.
 	idp.set(func(idp *storageIdP) { idp.ttl = 1 << 62 })
-	check(fx, srv.reportStorage(ctx))
+	if err := srv.reportStorage(ctx); !errors.Is(err, tenancy.ErrStorageAnswer) {
+		t.Fatalf("a huge ttl: %v", err)
+	}
 	if g, _ := tenancy.StorageGrant(ctx, db, orgA); !g.Expires.After(time.Now()) || g.Expires.After(time.Now().Add(tenancy.GrantTTL)) {
-		t.Fatalf("grant expiry %v for a huge ttl", g.Expires)
+		t.Fatalf("grant expiry %v after a huge ttl", g.Expires)
 	}
 	idp.set(func(idp *storageIdP) { idp.ttl = 900 })
 
@@ -257,11 +260,25 @@ func TestOrgStoragePool(t *testing.T) {
 	if err := draft(boxA); !errors.Is(err, mailbox.ErrPoolFull) {
 		t.Fatalf("a write on an expired grant: %v", err)
 	}
-	// KyIdentity no longer knows the org: its grant is zeroed.
+	// KyIdentity no longer knows the org: its grant, live until now, ends at once, for writes
+	// and for incoming mail. The day an outage gives does not apply: this is an answer.
+	check(fx, draft(boxB))
+	mail := func() tenancy.PoolMail {
+		g, err := tenancy.StorageGrant(ctx, db, orgB)
+		check(fx, err)
+		answer, _, _ := g.Mail(g.Used, 1, time.Now())
+		return answer
+	}
+	if got := mail(); got != tenancy.PoolMailAccept {
+		t.Fatalf("mail on a live grant: %v", got)
+	}
 	idp.set(func(idp *storageIdP) { idp.result = "unknown_org" })
 	check(fx, srv.reportStorage(ctx))
 	if g, _ := tenancy.StorageGrant(ctx, db, orgB); g.Ceiling != 0 {
 		t.Fatalf("unknown org kept a grant: %+v", g)
+	}
+	if got := mail(); got != tenancy.PoolMailTemporary {
+		t.Fatalf("mail for an unknown org: %v, want temporary", got)
 	}
 	if err := draft(boxB); !errors.Is(err, mailbox.ErrPoolFull) {
 		t.Fatalf("a write for an unknown org: %v", err)

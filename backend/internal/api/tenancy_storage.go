@@ -305,7 +305,7 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 					continue
 				case "ok":
 					g.Ceiling = r.CeilingBytes
-					g.Expires = sent.Add(time.Duration(min(r.TTLSeconds, int64(tenancy.GrantTTL/time.Second))) * time.Second)
+					g.Expires = sent.Add(time.Duration(r.TTLSeconds) * time.Second)
 					g.PoolBytes, g.OrgUsed = r.PoolBytes, r.OrgUsedBytes
 					if r.OverSince != nil {
 						g.OverSince = time.Unix(*r.OverSince, 0)

@@ -184,6 +184,16 @@ func TestReportStorage(t *testing.T) {
 			g[0].TTLSeconds = -1
 			return g
 		},
+		"no ttl": func(r []StorageReport) []StorageResult {
+			g := grants(r)
+			g[0].TTLSeconds = 0
+			return g
+		},
+		"ttl over 15 minutes": func(r []StorageReport) []StorageResult {
+			g := grants(r)
+			g[0].TTLSeconds = 901
+			return g
+		},
 	}
 	for name, results := range malformed {
 		idp.answer = func(r []StorageReport) (int, any) { return 200, map[string]any{"results": results(r)} }
@@ -371,8 +381,6 @@ func TestStorageReportSnapshotRefreshesMembershipAndPreservesReservations(t *tes
 	read("added", 30)
 }
 
-// Reservations serialize per org, and a report answer never erases growth admitted
-// while it measured usage or waited for KyIdentity. Failed writes stay conservative.
 // While KyIdentity cannot be reached, the last grant is spent for a day after its report:
 // writes and incoming mail fit up to its ceiling, not past it, and no overrun starts.
 func TestStorageGrantOutlastsAnOutage(t *testing.T) {
@@ -407,6 +415,8 @@ func TestStorageGrantOutlastsAnOutage(t *testing.T) {
 	}
 }
 
+// Reservations serialize per org, and a report answer never erases growth admitted
+// while it measured usage or waited for KyIdentity. Failed writes stay conservative.
 func TestStorageReservationsSurviveReport(t *testing.T) {
 	ctx, db := context.Background(), openCache(t).DB
 	seq, _, err := NextStorageSeq(ctx, db, orgOne)
