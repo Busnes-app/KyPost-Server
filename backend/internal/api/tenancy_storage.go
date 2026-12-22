@@ -297,7 +297,7 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 				return err
 			}
 			var writes []tenancy.GrantWrite
-			badTTL := false
+			badGrant := false
 			for i, r := range results {
 				rep := batch[i]
 				g := used[rep.OrgID]
@@ -305,8 +305,8 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 				case "stale":
 					continue
 				case "ok":
-					if !r.ValidTTL() {
-						badTTL = true
+					if !r.ValidGrant(rep.Seq) {
+						badGrant = true
 						continue
 					}
 					g.Ceiling = r.CeilingBytes
@@ -318,8 +318,8 @@ func (s *Server) reportStorageOrgs(ctx context.Context, orgs []tenancy.StorageRe
 				}
 				writes = append(writes, tenancy.GrantWrite{Org: rep.OrgID, Seq: rep.Seq, Grant: g})
 			}
-			if badTTL {
-				s.logger.Error("storage report: an answer's ttl_seconds was not 1 to 900; that organisation keeps its last grant")
+			if badGrant {
+				s.logger.Error("storage report: a grant had another seq, bytes out of range or a lifetime not 1 to 900 seconds; that organisation keeps its last grant")
 			}
 			if err := tenancy.SetGrants(ctx, s.tenancy, writes); err != nil {
 				return err

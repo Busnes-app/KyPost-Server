@@ -2188,14 +2188,13 @@ so only tests run any of this.
     redirects. It sends 1 to 500 reports and accepts an answer of at most 1 MiB.
   - `ky-primitives` has no POST client, so this one lives in KyPost. Moving it into `suitedir`
     is the upgrade once S merges.
-  - `matchResults` (`:177`) refuses the whole answer when any of these hold, so nothing of it
-    is applied:
-    - an org is missing, repeated or not in the request;
-    - a result other than `ok`, `stale` or `unknown_org`;
-    - an `ok` for another `seq`;
-    - a ceiling below 0 or over 2^53.
-  - An `ok` whose TTL is not 1 to 900 seconds is no answer for its org alone: the org keeps its
-    last grant, and the rest of the answer is applied.
+  - `matchResults` refuses the whole answer, so nothing of it is applied, when an org is
+    missing, repeated or not in the request, or a result is not `ok`, `stale` or `unknown_org`.
+  - An `ok` with a wrong number is no answer for its org alone (`ValidGrant`): another `seq`, a
+    ceiling, pool or usage below 0 or over 2^53, an `over_since` of 0 or less, or a TTL that is
+    not 1 to 900 seconds. The org keeps its last grant, and the rest of the answer is applied.
+    Another `seq` belongs here because each grant names its own report: the others prove
+    themselves. The numbers of `unknown_org` mean nothing, so it always withdraws the grant.
 - **The grant** is a new `tenancy.db` table, `org_storage` (`tenancy/tenancy.go:87`, `:143`).
   Its columns are `org_id`, `seq`, `used_bytes`, `reported_bytes`, `admitted_bytes`, `ceiling_bytes` and `expires_at`. `used_bytes` includes new reservations; `reported_bytes` is the last measured usage; `admitted_bytes` is a monotonic reservation watermark.
   - It is platform class, like the `orgs` cache: byte counts keyed by org

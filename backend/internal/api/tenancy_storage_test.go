@@ -184,10 +184,25 @@ func TestOrgStoragePool(t *testing.T) {
 		t.Fatalf("org B reported %d bytes it does not hold", repB.UsedBytes)
 	}
 
-	// A lifetime outside 1 to 900 seconds is no answer for its org alone: org A's last grant
-	// stands, and org B, gone from KyIdentity in the same answer, loses its own.
+	// A grant with a wrong number is no answer for its org alone: org A's last grant stands,
+	// and org B, gone from KyIdentity in the same answer, loses its own.
 	last, _ := tenancy.StorageGrant(ctx, db, orgA)
-	for _, ttl := range []int64{-1, 0, 901, 1 << 62} {
+	zero := int64(0)
+	for name, spoil := range map[string]func(*tenancy.StorageResult){
+		"negative ttl":     func(r *tenancy.StorageResult) { r.TTLSeconds = -1 },
+		"zero ttl":         func(r *tenancy.StorageResult) { r.TTLSeconds = 0 },
+		"ttl 901":          func(r *tenancy.StorageResult) { r.TTLSeconds = 901 },
+		"huge ttl":         func(r *tenancy.StorageResult) { r.TTLSeconds = 1 << 62 },
+		"another seq":      func(r *tenancy.StorageResult) { r.Seq++ },
+		"negative seq":     func(r *tenancy.StorageResult) { r.Seq = -1 },
+		"negative ceiling": func(r *tenancy.StorageResult) { r.CeilingBytes = -1 },
+		"oversize ceiling": func(r *tenancy.StorageResult) { r.CeilingBytes = 1<<53 + 1 },
+		"negative pool":    func(r *tenancy.StorageResult) { r.PoolBytes = -1 },
+		"oversize pool":    func(r *tenancy.StorageResult) { r.PoolBytes = 1<<53 + 1 },
+		"negative usage":   func(r *tenancy.StorageResult) { r.OrgUsedBytes = -1 },
+		"oversize usage":   func(r *tenancy.StorageResult) { r.OrgUsedBytes = 1<<53 + 1 },
+		"zero over_since":  func(r *tenancy.StorageResult) { r.OverSince = &zero },
+	} {
 		check(fx, srv.reportStorage(ctx))
 		if g, _ := tenancy.StorageGrant(ctx, db, orgB); g.Ceiling == 0 {
 			t.Fatalf("org B has no grant to lose: %+v", g)
@@ -195,7 +210,8 @@ func TestOrgStoragePool(t *testing.T) {
 		idp.set(func(idp *storageIdP) {
 			idp.answer = func(r *tenancy.StorageResult) {
 				if r.OrgID == orgA {
-					r.TTLSeconds, r.CeilingBytes = ttl, 1
+					r.CeilingBytes = 1
+					spoil(r)
 				} else {
 					r.Result = "unknown_org"
 				}
@@ -204,10 +220,10 @@ func TestOrgStoragePool(t *testing.T) {
 		check(fx, srv.reportStorage(ctx))
 		idp.set(func(idp *storageIdP) { idp.answer = nil })
 		if g, _ := tenancy.StorageGrant(ctx, db, orgA); g.Ceiling != last.Ceiling || !g.Expires.After(time.Now()) || g.Expires.After(time.Now().Add(tenancy.GrantTTL)) {
-			t.Fatalf("ttl %d for org A: %+v, want the last grant %+v", ttl, g, last)
+			t.Fatalf("%s for org A: %+v, want the last grant %+v", name, g, last)
 		}
 		if g, _ := tenancy.StorageGrant(ctx, db, orgB); g.Ceiling != 0 || g.Expires.After(time.Now()) {
-			t.Fatalf("ttl %d for org A kept org B's grant: %+v", ttl, g)
+			t.Fatalf("%s for org A kept org B's grant: %+v", name, g)
 		}
 	}
 	check(fx, srv.reportStorage(ctx))

@@ -143,40 +143,9 @@ func TestReportStorage(t *testing.T) {
 			g[1] = g[0]
 			return g
 		},
-		"grant for another seq": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].Seq++
-			return g
-		},
 		"unknown result": func(r []StorageReport) []StorageResult {
 			g := grants(r)
 			g[0].Result = "granted"
-			return g
-		},
-		"negative ceiling": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].CeilingBytes = -1
-			return g
-		},
-		"oversize ceiling": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].CeilingBytes = 1<<53 + 1
-			return g
-		},
-		"negative pool": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].PoolBytes = -1
-			return g
-		},
-		"oversize org usage": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			g[0].OrgUsedBytes = 1<<53 + 1
-			return g
-		},
-		"zero over_since": func(r []StorageReport) []StorageResult {
-			g := grants(r)
-			zero := int64(0)
-			g[0].OverSince = &zero
 			return g
 		},
 	}
@@ -184,6 +153,30 @@ func TestReportStorage(t *testing.T) {
 		idp.answer = func(r []StorageReport) (int, any) { return 200, map[string]any{"results": results(r)} }
 		if _, err := ReportStorage(ctx, dir, reports); !errors.Is(err, ErrStorageAnswer) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A grant's wrong number is no answer for its org alone, so the others still come through.
+	zero := int64(0)
+	for name, spoil := range map[string]func(*StorageResult){
+		"another seq":      func(r *StorageResult) { r.Seq++ },
+		"negative seq":     func(r *StorageResult) { r.Seq = -1 },
+		"negative ceiling": func(r *StorageResult) { r.CeilingBytes = -1 },
+		"oversize ceiling": func(r *StorageResult) { r.CeilingBytes = 1<<53 + 1 },
+		"negative pool":    func(r *StorageResult) { r.PoolBytes = -1 },
+		"oversize pool":    func(r *StorageResult) { r.PoolBytes = 1<<53 + 1 },
+		"negative usage":   func(r *StorageResult) { r.OrgUsedBytes = -1 },
+		"oversize usage":   func(r *StorageResult) { r.OrgUsedBytes = 1<<53 + 1 },
+		"zero over_since":  func(r *StorageResult) { r.OverSince = &zero },
+		"zero ttl":         func(r *StorageResult) { r.TTLSeconds = 0 },
+		"oversize ttl":     func(r *StorageResult) { r.TTLSeconds = 901 },
+	} {
+		idp.answer = func(r []StorageReport) (int, any) {
+			g := grants(r)
+			spoil(&g[0])
+			return 200, map[string]any{"results": g}
+		}
+		if got, err := ReportStorage(ctx, dir, reports); err != nil || got[0].ValidGrant(reports[0].Seq) || !got[1].ValidGrant(reports[1].Seq) {
+			t.Errorf("%s: %+v %v", name, got, err)
 		}
 	}
 	// A stale report and an unknown org are answers, not errors.

@@ -612,27 +612,25 @@ func ReportStorage(ctx context.Context, dir suitedir.Client, reports []StorageRe
 	return matchResults(reports, answer.Results)
 }
 
-// ValidTTL reports whether an "ok" result's lifetime is in KyIdentity's contract, 1 to 900
-// seconds. One that is not is no answer for its org alone: the others in the batch stand.
-func (r StorageResult) ValidTTL() bool {
-	return r.TTLSeconds >= 1 && r.TTLSeconds <= int64(GrantTTL/time.Second)
+// ValidGrant reports whether an "ok" result grants the report with this seq: its seq is the
+// one sent, its bytes are in range and its lifetime is KyIdentity's 1 to 900 seconds. One
+// that is not is no answer for its org alone; the others in the batch stand.
+func (r StorageResult) ValidGrant(seq int64) bool {
+	bytes := func(n int64) bool { return n >= 0 && n <= maxBytes }
+	return r.Seq == seq && bytes(r.CeilingBytes) && bytes(r.PoolBytes) && bytes(r.OrgUsedBytes) &&
+		(r.OverSince == nil || *r.OverSince > 0) && r.TTLSeconds >= 1 && r.TTLSeconds <= int64(GrantTTL/time.Second)
 }
 
 // matchResults pairs each report with exactly one result for its org, refusing the whole
-// answer if any result is unknown, repeated, missing or out of range.
+// answer when that pairing is in doubt: a result missing, repeated, unknown or for another org.
+// The numbers of an "ok" are ValidGrant's.
 func matchResults(reports []StorageReport, results []StorageResult) ([]StorageResult, error) {
 	if len(results) != len(reports) {
 		return nil, ErrStorageAnswer
 	}
 	byOrg := make(map[string]StorageResult, len(results))
 	for _, r := range results {
-		_, seen := byOrg[r.OrgID]
-		switch {
-		case seen, r.Seq < 0, r.CeilingBytes < 0, r.CeilingBytes > maxBytes,
-			r.PoolBytes < 0, r.PoolBytes > maxBytes, r.OrgUsedBytes < 0, r.OrgUsedBytes > maxBytes, r.OverSince != nil && *r.OverSince <= 0:
-			return nil, ErrStorageAnswer
-		case r.Result == "ok", r.Result == "stale", r.Result == "unknown_org":
-		default:
+		if _, seen := byOrg[r.OrgID]; seen || r.Result != "ok" && r.Result != "stale" && r.Result != "unknown_org" {
 			return nil, ErrStorageAnswer
 		}
 		byOrg[r.OrgID] = r
@@ -640,8 +638,7 @@ func matchResults(reports []StorageReport, results []StorageResult) ([]StorageRe
 	out := make([]StorageResult, len(reports))
 	for i, rep := range reports {
 		r, ok := byOrg[rep.OrgID]
-		// A grant answers this report only: its seq must be the one sent.
-		if !ok || r.Result == "ok" && r.Seq != rep.Seq {
+		if !ok {
 			return nil, ErrStorageAnswer
 		}
 		out[i] = r
