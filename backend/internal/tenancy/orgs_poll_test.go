@@ -10,12 +10,12 @@ import (
 
 // A good poll writes one watermark row, and every cached org reads fresh through it.
 // Each row's own stamp still moves at most every legacyStampEvery, so a replica that
-// reads only the row never sees an org go stale. A restored watermark is as stale as
-// the rows it came with, and an org the cache dropped stays unknown.
+// reads only the row never sees an org go stale. A restore drops the watermark, and an
+// org the cache dropped stays unknown.
 func TestPollWatermark(t *testing.T) {
 	ctx := context.Background()
 	g := openCache(t)
-	t0 := time.Now().Add(-time.Hour)
+	t0 := time.Now().Add(-StaleAfter - time.Hour)
 	if err := apply(t, g, "active", 1, true, `{}`, t0); err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestPollWatermark(t *testing.T) {
 		}
 		return time.Unix(at, 0)
 	}
-	// Before any watermark the row's own stamp decides: an hour old is stale.
+	// Before any watermark the row's own stamp decides.
 	if o := lookup1(t, g); o.Fresh(time.Now()) || !o.PolledAt.Equal(time.Unix(t0.Unix(), 0)) {
 		t.Fatalf("no watermark: %+v", o)
 	}
@@ -65,18 +65,18 @@ func TestPollWatermark(t *testing.T) {
 		t.Fatalf("watermark moved back: %v", o.PolledAt)
 	}
 
-	// A restored backup: an old watermark and old rows serve nobody until a poll.
-	old := time.Now().Add(-2 * time.Hour).Unix()
-	if _, err := g.DB.ExecContext(ctx, `UPDATE org_poll SET polled_at = ?`, old); err != nil {
+	// A restored backup, however young: the restore fence drops the watermark with the
+	// orgs, so an org written back without a stamp of its own is not fresh until a poll.
+	now := time.Now()
+	if err := ForgetRestored(ctx, g.DB); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.DB.ExecContext(ctx, `UPDATE orgs SET polled_at = ?`, old); err != nil {
+	if err := apply(t, g, "active", 1, true, `{}`, time.Unix(0, 0)); err != nil {
 		t.Fatal(err)
 	}
-	if o := lookup1(t, g); o.Fresh(time.Now()) {
+	if o := lookup1(t, g); !o.Known || o.Fresh(now) {
 		t.Fatalf("restored cache fresh: %+v", o)
 	}
-	now := time.Now()
 	if err := MarkPolled(ctx, g.DB, now); err != nil {
 		t.Fatal(err)
 	}

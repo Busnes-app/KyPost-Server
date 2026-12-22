@@ -1567,6 +1567,9 @@ func (p *Poller) commitCheckpoint(uc userCtx, checkpoint, next string, deferredI
 			"user_id", uc.id, "deferred", strconv.Itoa(len(deferredIDs)),
 			"checkpoint", clamped, "fetched_through", next)
 	}
+	if clamped == checkpoint {
+		return held // an idle pass: PostgreSQL would write a new version of the same row
+	}
 	if err := uc.store.SetCheckpoint(clamped); err != nil {
 		p.log.Error("failed to persist checkpoint", "user_id", uc.id, "error", err.Error())
 	}
