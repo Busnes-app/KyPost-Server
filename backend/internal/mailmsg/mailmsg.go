@@ -166,45 +166,63 @@ func ReplyThreading(messageID, references, inReplyTo string) (string, []string) 
 }
 
 // Threading bounds (database redesign spec §4.3): the header bytes scanned for
-// one message, and the parents kept. msgIDPattern already bounds one id at 503
-// bytes, under the spec's 512.
+// one message, and the parents kept. threadIDPattern bounds one id at 512 bytes.
 const (
 	maxThreadHeaderBytes = 64 << 10
 	maxThreadRefs        = 64
 )
 
+// threadIDPattern is a msg-id as conversation grouping has always matched it
+// (anything but space and angle brackets between "<" and ">", with or without
+// "@"), at most 512 bytes. RE2: linear in its input, with no backtracking.
+var threadIDPattern = regexp.MustCompile(`<[^<>\s]{1,510}>`)
+
 // ThreadIDs canonicalises a message's threading headers for conversation
 // grouping: its own id (the first msg-id of Message-ID) and its parents (the
-// msg-ids of In-Reply-To, then References), each "<left@domain>" with the
-// domain lowercased, parents deduplicated in order and capped at
-// maxThreadRefs. At most maxThreadHeaderBytes of the three values are
-// scanned, in that order; anything that is not a msg-id is skipped, never an
-// error. msgIDPattern is RE2: linear in its input, with no backtracking.
-// ponytail: a msg-id inside an RFC 5322 comment still counts; a sender gains
-// nothing from it but joining its own messages.
+// msg-ids of In-Reply-To, then References), the part after an id's last "@"
+// lowercased, parents deduplicated and capped at maxThreadRefs. Message-ID and
+// In-Reply-To are read from their start and References from its end (oldest
+// first, so its newest ids and a reply's direct parent come last), sharing
+// maxThreadHeaderBytes; References' first id (the thread root) is also read
+// from its first 512 bytes. Past the cap, In-Reply-To and the root stay and
+// the newest References fill the rest. Anything that is not a msg-id is
+// skipped, never an error. ponytail: a msg-id inside an RFC 5322 comment
+// still counts, as it always has; a sender gains nothing from it but joining
+// its own messages.
 func ThreadIDs(messageID, inReplyTo, references string) (own string, parents []string) {
 	budget := maxThreadHeaderBytes
-	scan := func(value string, n int) []string {
-		value = value[:min(len(value), budget)]
-		budget -= len(value)
-		ids := msgIDPattern.FindAllString(value, n)
+	canon := func(value string, n int) []string {
+		ids := threadIDPattern.FindAllString(value, n)
 		for i, id := range ids {
-			at := strings.LastIndexByte(id, '@')
-			ids[i] = id[:at] + strings.ToLower(id[at:])
+			if at := strings.LastIndexByte(id, '@'); at >= 0 {
+				ids[i] = id[:at] + strings.ToLower(id[at:])
+			}
 		}
 		return ids
 	}
-	if ids := scan(messageID, 1); len(ids) == 1 {
+	head := func(value string, n int) []string {
+		value = value[:min(len(value), budget)]
+		budget -= len(value)
+		return canon(value, n)
+	}
+	if ids := head(messageID, 1); len(ids) == 1 {
 		own = ids[0]
 	}
 	seen := map[string]bool{}
-	for _, id := range append(scan(inReplyTo, -1), scan(references, -1)...) {
-		if !seen[id] && len(parents) < maxThreadRefs {
-			seen[id] = true
-			parents = append(parents, id)
+	unique := func(ids []string) (out []string) {
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
 		}
+		return out
 	}
-	return own, parents
+	parents = unique(head(inReplyTo, -1))
+	parents = append(parents, unique(canon(references[:min(len(references), 512)], 1))...)
+	parents = parents[:min(len(parents), maxThreadRefs)]
+	newest := unique(canon(references[len(references)-min(len(references), budget):], -1))
+	return own, append(parents, newest[max(0, len(newest)-(maxThreadRefs-len(parents))):]...)
 }
 
 // sanitizeHeaderValues sanitizes each element of a string slice.

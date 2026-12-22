@@ -8,7 +8,10 @@ import (
 	"testing"
 )
 
-var wholeMsgID = regexp.MustCompile(`^` + msgIDPattern.String() + `$`)
+var (
+	wholeMsgID    = regexp.MustCompile(`^` + msgIDPattern.String() + `$`)
+	wholeThreadID = regexp.MustCompile(`^` + threadIDPattern.String() + `$`)
+)
 
 // FuzzReplyThreading feeds a received message's Message-ID, References and
 // In-Reply-To (all sender-controlled) through ReplyThreading into a reply. Only
@@ -65,7 +68,7 @@ func FuzzReplyThreading(f *testing.F) {
 
 // FuzzThreadIDs: whatever the three sender-controlled values, only whole
 // msg-ids come out, at most 512 bytes each and maxThreadRefs parents, unique,
-// with lowercase domains.
+// lowercase after their last "@".
 func FuzzThreadIDs(f *testing.F) {
 	f.Add("<a@X.test>", "<b@x.test>", "<a@x.test> <b@x.test>")
 	f.Add("(comment <c@x.test>) <d@x.test>", "", "<<>@>")
@@ -81,7 +84,7 @@ func FuzzThreadIDs(f *testing.F) {
 				continue
 			}
 			at := strings.LastIndexByte(id, '@')
-			if !wholeMsgID.MatchString(id) || len(id) > 512 || at < 0 || id[at:] != strings.ToLower(id[at:]) {
+			if !wholeThreadID.MatchString(id) || len(id) > 512 || at >= 0 && id[at:] != strings.ToLower(id[at:]) {
 				t.Fatalf("not a canonical msg-id: %q", id)
 			}
 			if i > 0 {

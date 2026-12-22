@@ -26,8 +26,9 @@ const subjectFallbackWindow = 7 * 24 * time.Hour
 var threadHeaderFields = []string{"Message-ID", "In-Reply-To", "References"}
 
 // threadMember is one message considered for grouping. known is false when
-// its headers were not fetched (oversized or over the batch budget): unknown
-// is not absent, so such a message never takes part in the subject fallback.
+// its headers were not fetched (oversized, over the batch budget, not mail,
+// or its stored body lost): unknown is not absent, so such a message never
+// takes part in the subject fallback.
 type threadMember struct {
 	folder  string
 	ov      imapadapter.Overview
@@ -176,14 +177,29 @@ func groupThreads(ctx context.Context, members []threadMember) ([][]threadMember
 
 // threadIDSource is a mail source that keeps each message's threading ids
 // (the shared_v2 store's tokens, spec §4.3): it answers without reading
-// bodies where it can, and errors.ErrUnsupported where it keeps none.
+// bodies where it can, and errors.ErrUnsupported where it keeps none. One
+// request reads ThreadVersion once and lists every folder at it.
 type threadIDSource interface {
-	ThreadIDs(ctx context.Context, folder string, uids []int) (map[int]mailbox.ThreadIDs, error)
+	ThreadVersion(ctx context.Context) (int, error)
+	ThreadIDs(ctx context.Context, ver int, folder string, uids []int) (map[int]mailbox.ThreadIDs, error)
+}
+
+// threadVersion is the token version one request lists at, or -1 when the
+// client keeps no tokens (its listings read header lines).
+func threadVersion(ctx context.Context, client imapadapter.Client) (int, error) {
+	if source, ok := client.(threadIDSource); ok {
+		ver, err := source.ThreadVersion(ctx)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return ver, err
+		}
+	}
+	return -1, nil
 }
 
 // listThreadMembers lists the newest limit messages of folder with their
-// threading ids: the store's tokens, or header lines, never bodies.
-func listThreadMembers(ctx context.Context, client imapadapter.Client, folder string, limit int) ([]threadMember, error) {
+// threading ids: the store's tokens at ver (from threadVersion), or header
+// lines, never bodies.
+func listThreadMembers(ctx context.Context, client imapadapter.Client, ver int, folder string, limit int) ([]threadMember, error) {
 	overviews, err := client.ListOverviews(ctx, folder, limit)
 	if err != nil {
 		return nil, err
@@ -192,19 +208,17 @@ func listThreadMembers(ctx context.Context, client imapadapter.Client, folder st
 	for _, ov := range overviews {
 		uids = append(uids, ov.UID)
 	}
-	if source, ok := client.(threadIDSource); ok {
-		ids, err := source.ThreadIDs(ctx, folder, uids)
-		if err == nil {
-			out := make([]threadMember, 0, len(overviews))
-			for _, ov := range overviews {
-				got, known := ids[ov.UID]
-				out = append(out, threadMemberOf(folder, ov, got, known))
-			}
-			return out, nil
-		}
-		if !errors.Is(err, errors.ErrUnsupported) {
+	if source, ok := client.(threadIDSource); ok && ver >= 0 {
+		ids, err := source.ThreadIDs(ctx, ver, folder, uids)
+		if err != nil {
 			return nil, err
 		}
+		out := make([]threadMember, 0, len(overviews))
+		for _, ov := range overviews {
+			got, known := ids[ov.UID]
+			out = append(out, threadMemberOf(folder, ov, got, known))
+		}
+		return out, nil
 	}
 	lines, err := client.FetchHeaderFields(ctx, folder, uids, threadHeaderFields...)
 	if err != nil {
@@ -259,7 +273,12 @@ func (s *Server) handleInboxConversations(w http.ResponseWriter, r *http.Request
 		return
 	}
 	ctx := r.Context()
-	members, err := listThreadMembers(ctx, client, mailbox, limit)
+	ver, err := threadVersion(ctx, client)
+	if err != nil {
+		http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
+		return
+	}
+	members, err := listThreadMembers(ctx, client, ver, mailbox, limit)
 	if errors.Is(err, imapadapter.ErrUnsafeMailbox) {
 		writeMailboxError(w, err)
 		return
@@ -274,7 +293,7 @@ func (s *Server) handleInboxConversations(w http.ResponseWriter, r *http.Request
 	}
 	for _, sent := range sentFoldersBesides(ctx, client, folder) {
 		// A Sent folder that does not exist or will not list adds no replies.
-		if more, err := listThreadMembers(ctx, client, sent, limit); err == nil {
+		if more, err := listThreadMembers(ctx, client, ver, sent, limit); err == nil {
 			members = append(members, more...)
 		}
 	}

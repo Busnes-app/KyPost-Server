@@ -4,6 +4,11 @@ import (
 	"context"
 	"sync"
 	"testing"
+
+	"github.com/Busnes-app/ky-primitives/s3"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // Hooks for the external shared_v2 tests (shared_test.go), which import the
@@ -63,6 +68,30 @@ func PauseThreadVersionForTest(t *testing.T) (read <-chan struct{}, release func
 	t.Cleanup(func() { threadVersionHook = nil })
 	var once sync.Once
 	return r, func() { once.Do(func() { close(done) }) }
+}
+
+// FakeObjectBucketForTest is FakeObjectBodiesForTest that hands back the
+// bucket and its vol.Object, for tests that lose or damage a stored body.
+func FakeObjectBucketForTest(t *testing.T) (*vol.Object, *s3.Client) {
+	f := objectBodiesOnHetzner(t)
+	return f.o, f.c
+}
+
+// BodyKeyForTest is the bucket key of message id's object body.
+func (s *Store) BodyKeyForTest(ctx context.Context, id int64) (string, error) {
+	var object string
+	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT object FROM kypost_mail.bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
+			s.org(), s.mbx(), id).Scan(&object)
+	})
+	return s.bodyPrefix + object, err
+}
+
+// ThreadBackfillHookForTest runs fn right after the backfill reads each
+// row's body, with that row's id.
+func ThreadBackfillHookForTest(t *testing.T, fn func(id int64)) {
+	threadBackfillHook = fn
+	t.Cleanup(func() { threadBackfillHook = nil })
 }
 
 // SetThreadBackfillBatchForTest shrinks the backfill's read batch.

@@ -502,6 +502,15 @@ func scanBody(row pgx.Row) (storedBody, int64, error) {
 // rawShared reads one live message, refusing one over limit (its stamped
 // copy's limit for a received copy) before its bytes leave the database.
 func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) ([]byte, error) {
+	b, err := s.bodyRowShared(ctx, folder, id, limit)
+	if err != nil {
+		return nil, err
+	}
+	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
+}
+
+// bodyRowShared is rawShared's row read: where the body is, not its bytes.
+func (s *Store) bodyRowShared(ctx context.Context, folder string, id, limit int64) (storedBody, error) {
 	var b storedBody
 	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
 		var size int64
@@ -521,10 +530,7 @@ func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) (
 		}
 		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
+	return b, err
 }
 
 // rawManyShared reads the live messages among ids in folder in one query,

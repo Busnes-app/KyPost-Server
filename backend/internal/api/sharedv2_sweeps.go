@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
@@ -136,11 +137,17 @@ func (s *Server) withSharedMailbox(ctx context.Context, m mailbox.MailboxRef, fn
 // backfillThreadsShared brings the threading tokens of each mailbox that
 // sys_thread_backfill_mailboxes lists to its active version (spec §4.3),
 // each under its own capability, paging from *after as the body sweep does.
+// A mailbox that fails is logged and retried by a later pass; the others go
+// on. A body the backfill confirms lost is logged once, by ids only.
 func (s *Server) backfillThreadsShared(ctx context.Context, after *mailbox.MailboxRef) (rewritten int) {
 	err := mailboxPassShared(ctx, after, mailbox.ThreadBackfillDueShared, func(m mailbox.MailboxRef) {
 		err := s.withSharedMailbox(ctx, m, func(box *mailbox.Store) error {
-			n, err := box.BackfillThreadsShared(ctx)
-			rewritten += n
+			res, err := box.BackfillThreadsShared(ctx)
+			rewritten += res.Rewritten
+			for _, l := range res.Lost {
+				s.logger.Warn("stored message body is lost; its threading ids are unknown", "target", m.Mailbox,
+					"message_id", fmt.Sprint(l.ID), "reason", l.Reason, "remedy", "restore the body from a backup, or expunge the message")
+			}
 			return err
 		})
 		if err != nil {

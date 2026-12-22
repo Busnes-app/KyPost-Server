@@ -81,7 +81,7 @@ func TestReplyThreadingLongChainKeepsNewest(t *testing.T) {
 // domains lowercased, duplicates and garbage dropped, and every bound held.
 func TestThreadIDs(t *testing.T) {
 	own, parents := ThreadIDs("(c) <Root.Local@EXAMPLE.Test> <second@x.test>", "<P@X.TEST>", "<root.local@example.test> junk <no-at> <p@x.test>\r\n <q@y.test>")
-	if own != "<Root.Local@example.test>" || strings.Join(parents, " ") != "<P@x.test> <root.local@example.test> <p@x.test> <q@y.test>" {
+	if own != "<Root.Local@example.test>" || strings.Join(parents, " ") != "<P@x.test> <root.local@example.test> <no-at> <p@x.test> <q@y.test>" {
 		t.Fatalf("got %q %q", own, parents)
 	}
 	if own, parents := ThreadIDs("", "", ""); own != "" || parents != nil {
@@ -91,10 +91,28 @@ func TestThreadIDs(t *testing.T) {
 	for i := range 100 {
 		fmt.Fprintf(&many, "<r%d@x.test> ", i)
 	}
-	if _, parents := ThreadIDs("<a@x.test>", "", many.String()); len(parents) != maxThreadRefs || parents[0] != "<r0@x.test>" {
-		t.Fatalf("%d parents, first %q", len(parents), parents[0])
+	// Past the cap: In-Reply-To, the root, then the newest References.
+	if _, parents := ThreadIDs("<a@x.test>", "<irt@x.test>", many.String()); len(parents) != maxThreadRefs ||
+		parents[0] != "<irt@x.test>" || parents[1] != "<r0@x.test>" || parents[2] != "<r38@x.test>" || parents[63] != "<r99@x.test>" {
+		t.Fatalf("%d parents: %q", len(parents), parents)
 	}
-	// Past 64 KiB of header text nothing more is read, wherever it falls.
+	// An id without "@" is an id, as conversation grouping has always read it.
+	if own, parents := ThreadIDs("<Local-1>", "<local-0>", ""); own != "<Local-1>" || strings.Join(parents, " ") != "<local-0>" {
+		t.Fatalf("ids without @: %q %q", own, parents)
+	}
+	// References longer than the budget keep their root and their newest end.
+	var huge strings.Builder
+	huge.WriteString("<root@x.test> ")
+	for i := 0; huge.Len() < 2*maxThreadHeaderBytes; i++ {
+		fmt.Fprintf(&huge, "<filler%d@x.test>\r\n ", i)
+	}
+	huge.WriteString("<parent@x.test>")
+	if _, parents := ThreadIDs("<a@x.test>", "", huge.String()); len(parents) != maxThreadRefs ||
+		parents[0] != "<root@x.test>" || parents[63] != "<parent@x.test>" {
+		t.Fatalf("long References: %d parents, %q ... %q", len(parents), parents[0], parents[len(parents)-1])
+	}
+	// Past 64 KiB of header text nothing more is read from Message-ID or
+	// In-Reply-To.
 	long := strings.Repeat("x", maxThreadHeaderBytes-3) + "<late@x.test>"
 	if own, _ := ThreadIDs(long, "", ""); own != "" {
 		t.Fatalf("read past the bound: %q", own)
@@ -102,8 +120,8 @@ func TestThreadIDs(t *testing.T) {
 	if _, parents := ThreadIDs(strings.Repeat("x", maxThreadHeaderBytes), "<p@x.test>", ""); parents != nil {
 		t.Fatalf("parents read past the bound: %q", parents)
 	}
-	// One id over 503 bytes is not a msg-id.
-	if own, _ := ThreadIDs("<"+strings.Repeat("a", 251)+"@x.test>", "", ""); own != "" {
+	// One id over 512 bytes is not a msg-id.
+	if own, _ := ThreadIDs("<"+strings.Repeat("a", 505)+"@x.test>", "", ""); own != "" {
 		t.Fatalf("oversized id kept: %q", own)
 	}
 }
