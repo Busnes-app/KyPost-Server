@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HttpError, SessionExpiredError, getJSON, mailboxHeaders, onMailboxGone, postFormData, postJSON, selectMailbox } from "./client";
+import { HttpError, SessionExpiredError, bindSessionUser, deleteJSON, getJSON, mailboxHeaders, onMailboxGone, postFormData, postJSON, putJSON, selectMailbox, uploadWithProgress } from "./client";
 
 function fakeJSONResponse(status: number, body: unknown) {
   return {
@@ -130,6 +130,58 @@ describe("postFormData", () => {
     expect(reload).toHaveBeenCalled();
     expect(settled).toBe(true);
     expect(caught).toBeInstanceOf(SessionExpiredError);
+  });
+});
+
+describe("the account a write names", () => {
+  afterEach(() => {
+    bindSessionUser("");
+    vi.unstubAllGlobals();
+  });
+
+  async function userFor(call: () => Promise<unknown>): Promise<string | null> {
+    const fetchMock = vi.fn().mockResolvedValue(fakeJSONResponse(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    await call();
+    return (fetchMock.mock.calls[0][1].headers as Record<string, string>)["X-KyPost-User"] ?? null;
+  }
+
+  it("names this tab's account on every write, so the server refuses it after another tab signs in as someone else", async () => {
+    bindSessionUser("u1");
+    for (const call of [
+      () => postJSON("/api/mail/draft", {}),
+      () => postJSON("/api/inbox/actions", {}),
+      () => putJSON("/api/mail/signatures", {}),
+      () => deleteJSON("/api/contacts/c1", {})
+    ]) {
+      expect(await userFor(call)).toBe("u1");
+    }
+  });
+
+  it("leaves reads, the auth routes, signed-out tabs and a caller's own value alone", async () => {
+    bindSessionUser("u1");
+    expect(await userFor(() => getJSON("/api/inbox?limit=1"))).toBeNull();
+    expect(await userFor(() => postJSON("/api/auth/logout", {}))).toBeNull();
+    expect(await userFor(() => postJSON("/api/mail/send", {}, { "X-KyPost-User": "pressed-send-as" }))).toBe("pressed-send-as");
+    bindSessionUser("");
+    expect(await userFor(() => postJSON("/api/mail/draft", {}))).toBeNull();
+  });
+
+  it("names it on a progress upload too", async () => {
+    const set = vi.fn();
+    class FakeXHR {
+      upload = {};
+      status = 200;
+      responseText = "{}";
+      onload: () => void = () => {};
+      open() {}
+      setRequestHeader(name: string, value: string) { set(name, value); }
+      send() { this.onload(); }
+    }
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    bindSessionUser("u1");
+    await uploadWithProgress("/api/kydrive/upload", new Blob(["x"]), () => {});
+    expect(set).toHaveBeenCalledWith("X-KyPost-User", "u1");
   });
 });
 

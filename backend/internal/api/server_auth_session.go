@@ -1240,6 +1240,9 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing or invalid csrf token"})
 			return
 		}
+		if refuseOtherTabWrite(w, r, ac) {
+			return
+		}
 		// Enforce the first-login password change server-side: a user who still owes
 		// one (e.g. the bootstrap admin) gets a full session but may reach nothing
 		// except the change/logout endpoints. Without this the flag is merely advisory
@@ -1287,6 +1290,21 @@ func csrfCheckOK(r *http.Request, ac AuthContext) bool {
 	return header != "" && subtle.ConstantTimeCompare([]byte(header), []byte(ac.SessionCSRFToken)) == 1
 }
 
+// refuseOtherTabWrite answers 409 to a state-changing request whose
+// X-KyPost-User names an account other than the session's. The web client
+// sets that header on every write to the user its tab is signed in as, so a
+// tab whose cookie another tab replaced (a different sign-in in the same
+// browser) cannot save a draft, move mail or change settings in the new
+// account. Requests without the header (paired devices, CardDAV, the auth
+// routes the client leaves alone) are unaffected.
+func refuseOtherTabWrite(w http.ResponseWriter, r *http.Request, ac AuthContext) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	return refuseOtherSession(w, r, ac)
+}
+
 // withMailAuth gates endpoints mobile clients need to reach without a web
 // session — mail read/act-on (inbox, folders, actions, draft, send), contacts
 // dedupe/groups/photo-get, and the PGP QR token mint — for either a web session
@@ -1329,6 +1347,9 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if !csrfCheckOK(r, ac) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing or invalid csrf token"})
+			return
+		}
+		if refuseOtherTabWrite(w, r, ac) {
 			return
 		}
 		// Session users still owing a first-login password change are blocked

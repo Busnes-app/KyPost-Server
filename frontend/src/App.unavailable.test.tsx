@@ -28,6 +28,7 @@ vi.mock("./api/client", () => ({
   HttpError,
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),
   selectMailbox: () => {},
+  bindSessionUser: () => {},
   selectedMailboxId: () => "",
   onMailboxGone: () => {},
   mailboxHeaders: () => ({})

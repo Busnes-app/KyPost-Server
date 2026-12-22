@@ -21,6 +21,8 @@ version.
 
 ### Fixed
 
+- **A tab left open from an earlier sign-in no longer saves into another account.** When a second tab in the same browser signs in as someone else, the first tab's writes (Save Draft, moving or deleting mail, settings, contacts) are refused with "this tab is now signed in as a different account; nothing was sent or changed" instead of landing in the new account. Sending was already protected this way.
+
 - **Inbox loads no longer re-read every encrypted message.** On a client-protected account the server holds no plaintext for encrypted mail, and the inbox's full listing treated that empty body as "not fetched yet". Every full listing therefore fetched and parsed each encrypted message in the 500-message window again: every load of a hosted (native) mailbox, including the web app's 15-second refresh, and every first load of an IMAP one. With ~300 encrypted messages that took about 6.7 s. Classified encrypted mail now counts as already fetched, so only new mail is read.
 
 ### Changed

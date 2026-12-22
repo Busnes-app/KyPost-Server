@@ -1,0 +1,58 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// A web tab names the account it is signed in as on every write. After another
+// tab in the same browser signs in as someone else, the cookie is the new
+// account's: a write from the old tab must be refused before it lands there,
+// on withMailAuth routes (draft) and withAuth routes (settings) alike. Reads
+// and writes naming the session's own account go through.
+func TestWritesFromAnotherAccountsTabAreRefused(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	request := func(method, path, user string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		authRequestAs(f.srv, req, f.userID)
+		if user != "" {
+			req.Header.Set("X-KyPost-User", user)
+		}
+		rec := httptest.NewRecorder()
+		f.srv.routes().ServeHTTP(rec, req)
+		return rec
+	}
+	draft := map[string]any{"to": "bob@example.com", "subject": "s", "body": "b", "mode": "plain"}
+
+	for _, c := range []struct{ method, path string }{
+		{http.MethodPost, "/api/mail/draft"},
+		{http.MethodPut, "/api/mail/signatures"},
+		{http.MethodPost, "/api/inbox/actions"},
+	} {
+		rec := request(c.method, c.path, "someone-else", draft)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"sessionChanged":true`) {
+			t.Fatalf("%s %s from another account's tab: %d %s", c.method, c.path, rec.Code, rec.Body.String())
+		}
+	}
+	if n := len(f.fake.savedDrafts); n != 0 {
+		t.Fatalf("%d drafts saved from another account's tab", n)
+	}
+
+	if rec := request(http.MethodGet, "/api/mail/signatures", "someone-else", nil); rec.Code == http.StatusConflict {
+		t.Fatalf("a read was refused: %s", rec.Body.String())
+	}
+	for _, user := range []string{f.userID, ""} {
+		if rec := request(http.MethodPost, "/api/mail/draft", user, draft); rec.Code != http.StatusOK {
+			t.Fatalf("own draft (header %q): %d %s", user, rec.Code, rec.Body.String())
+		}
+	}
+	if n := len(f.fake.savedDrafts); n != 2 {
+		t.Fatalf("%d own drafts saved, want 2", n)
+	}
+}

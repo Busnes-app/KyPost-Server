@@ -74,6 +74,14 @@ const mailboxScoped = /^\/api\/(inbox(\/folders|\/actions|\/conversations)?|snoo
 let selectedMailbox = "";
 let mailboxGone: (id: string) => void = () => {};
 
+/** The account this tab is signed in as; every write names it (see requestResponse). */
+let sessionUser = "";
+
+/** Binds this tab's writes to an account, from /api/auth/me; "" when signed out. */
+export function bindSessionUser(id: string) {
+  sessionUser = id;
+}
+
 /** Selects the mailbox every scoped request follows; "" is the primary. */
 export function selectMailbox(id: string) {
   selectedMailbox = id;
@@ -105,6 +113,13 @@ async function requestResponse(path: string, init?: RequestInit, capturedCsrfTok
     const csrfToken = capturedCsrfToken ?? readCsrfToken();
     if (csrfToken) {
       headers["X-CSRF-Token"] = csrfToken;
+    }
+    // Names the account this tab is signed in as, so the server refuses the
+    // write (409) when another tab has since signed this browser in as someone
+    // else. A caller's own value (a send bound to who pressed Send) wins; the
+    // auth routes are how the account changes, so they are left alone.
+    if (sessionUser && !("X-KyPost-User" in headers) && !path.startsWith("/api/auth/")) {
+      headers["X-KyPost-User"] = sessionUser;
     }
   }
   const response = await fetch(path, {
@@ -252,7 +267,7 @@ export async function downloadFile(path: string, name: string): Promise<void> {
 }
 
 // uploadWithProgress POSTs a raw file through XMLHttpRequest, the one browser
-// API that reports upload progress, with the same CSRF header, credentials,
+// API that reports upload progress, with the same CSRF and account headers, credentials,
 // 401 recovery and HttpError as requestJSON. Aborting `signal` aborts it.
 export function uploadWithProgress<T>(path: string, body: Blob, onProgress: (loaded: number, total: number) => void, signal?: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -261,6 +276,7 @@ export function uploadWithProgress<T>(path: string, body: Blob, onProgress: (loa
     xhr.withCredentials = true;
     const csrfToken = readCsrfToken();
     if (csrfToken) xhr.setRequestHeader("X-CSRF-Token", csrfToken);
+    if (sessionUser) xhr.setRequestHeader("X-KyPost-User", sessionUser);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : body.size);
     xhr.onerror = () => reject(new Error("The upload failed; check your connection and try again."));

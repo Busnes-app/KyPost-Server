@@ -1,7 +1,7 @@
 import { LoginLoader } from "./LoginLoader";
 import { type DragEvent, type MouseEvent as ReactMouseEvent, type ReactElement, lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
-import { deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, toErrorMessage } from "./api/client";
+import { bindSessionUser, deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, toErrorMessage } from "./api/client";
 import { AuthContext, type AuthState } from "./auth";
 import { ExportOnlyPage } from "./pages/ExportOnlyPage";
 import { AppRail, loadSuiteApps, type SuiteApp } from "./components/AppRail";
@@ -191,6 +191,7 @@ export function App() {
       const restored = next.authenticated && next.userId ? loadMailboxSelection(next.userId) : "";
       selectMailbox(restored);
       setSelectedMailbox(restored);
+      bindSessionUser(next.authenticated && !next.exportOnly ? (next.userId ?? "") : "");
       setUnavailable(false);
       // An export-only session reaches nothing but the export: signed out everywhere else.
       setAuth(next.exportOnly ? { ...next, authenticated: false } : next);
@@ -205,6 +206,7 @@ export function App() {
       }
       setUnavailable(false);
       void forgetKeyring(); // a refused session (back-channel logout, revocation) takes its key with it
+      bindSessionUser("");
       setAuth({ authenticated: false });
       return false;
     }
@@ -423,6 +425,7 @@ export function App() {
       // A held send's copy for reopening is the same kind of buffer. The
       // server still holds and sends it.
       compose.resetHeldSends();
+      bindSessionUser("");
       setAuth({ authenticated: false, locallySignedOut: true });
     }
   }

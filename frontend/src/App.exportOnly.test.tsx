@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router";
 // Hosted mode, while the account's organisation is scheduled for deletion: an export-only
 // session sees only the export page, and the app asks the server for nothing but the export.
 
-const { getJSON } = vi.hoisted(() => ({ getJSON: vi.fn() }));
+const { getJSON, bound } = vi.hoisted(() => ({ getJSON: vi.fn(), bound: [] as string[] }));
 vi.mock("./api/client", () => ({
   getJSON: (url: string) => getJSON(url),
   postJSON: async () => ({}),
@@ -17,6 +17,7 @@ vi.mock("./api/client", () => ({
   },
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),
   selectMailbox: () => {},
+  bindSessionUser: (id: string) => bound.push(id),
   selectedMailboxId: () => "",
   onMailboxGone: () => {},
   mailboxHeaders: () => ({})
@@ -50,5 +51,7 @@ describe("App for an export-only session", () => {
     expect(await screen.findByRole("option", { name: "INBOX" })).toBeTruthy();
     const asked = new Set(getJSON.mock.calls.map(([u]) => u as string));
     expect([...asked].sort()).toEqual(["/api/auth/me", "/api/export/folders", "/api/mailboxes"]);
+    // Signed out everywhere else: its writes name no account.
+    expect(bound).toEqual([""]);
   });
 });
