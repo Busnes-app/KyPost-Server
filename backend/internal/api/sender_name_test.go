@@ -56,8 +56,8 @@ func TestSenderNameSetting(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &v)
 		return rec.Code, v
 	}
-	if code, v := call(http.MethodGet, ""); code != 200 || v.Name != nil || v.Effective != "" {
-		t.Fatalf("new account: %d %+v", code, v)
+	if code, v := call(http.MethodGet, ""); code != 200 || v.Name != nil || v.Effective != "" || v.Address != "" {
+		t.Fatalf("new account, no mail account: %d %+v", code, v)
 	}
 	srv.rememberIdentityName(u.ID, "Ada Lovelace")
 	if code, v := call(http.MethodGet, ""); code != 200 || v.Name != nil || v.IdentityName != "Ada Lovelace" || v.Effective != "Ada Lovelace" {
@@ -139,6 +139,14 @@ func TestSenderNameOnMailTheServerBuilds(t *testing.T) {
 			t.Fatalf("send: %d %s", rec.Code, rec.Body.String())
 		}
 	}
+	req := httptest.NewRequest(http.MethodGet, "/api/mail/sender-name", nil)
+	authRequestAs(f.srv, req, f.userID)
+	rec := httptest.NewRecorder()
+	f.srv.routes().ServeHTTP(rec, req)
+	var view senderNameView
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &view) != nil || view.Address != "alice@example.com" {
+		t.Fatalf("named address on a mail account: %d %s", rec.Code, rec.Body.String())
+	}
 	send()
 	if from := f.lastFrom(t); from.Name != "" || from.Address != "alice@example.com" {
 		t.Fatal("no name set, yet From is", from)
@@ -179,6 +187,10 @@ func TestSenderNameOnlyBesideTheOwnPrimary(t *testing.T) {
 	a, _, err := s.ssoLifecycle.NativeMailboxAssignment(u.ID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var view senderNameView
+	if w := call("GET", "/api/mail/sender-name", ""); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil || view.Address != a.Address || view.Effective != "Ada Lovelace" {
+		t.Fatal("named address on a hosted mailbox", w.Code, w.Body)
 	}
 	box, err := mailbox.OpenExisting(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
 	if err != nil {

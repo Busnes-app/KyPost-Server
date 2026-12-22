@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,10 +36,29 @@ type senderNameView struct {
 	IdentityName string  `json:"identityName"`
 	// Effective is what mail from the primary address carries now; "" is address only.
 	Effective string `json:"effective"`
+	// Address is the one From that carries it (personalFrom); "" when none.
+	Address string `json:"address"`
 }
 
-func newSenderNameView(st config.UserSettings) senderNameView {
-	return senderNameView{Name: st.SenderName, IdentityName: st.IdentityName, Effective: st.EffectiveSenderName()}
+func newSenderNameView(st config.UserSettings, address string) senderNameView {
+	return senderNameView{Name: st.SenderName, IdentityName: st.IdentityName, Effective: st.EffectiveSenderName(), Address: address}
+}
+
+// personalAddress is the From personalFrom accepts for userID: their own
+// hosted mailbox's address, else their mail account's; "" when neither. A
+// client names that From only, so it never sends a name the server refuses.
+func (s *Server) personalAddress(ctx context.Context, userID string) string {
+	if a, native, err := s.nativeMailAssignment(ctx, userID); err != nil || native {
+		if err != nil || a.Owner.Mailbox != userID {
+			return ""
+		}
+		return a.Address
+	}
+	payload, exists, err := s.outboundMailConfig(userID)
+	if err != nil || !exists {
+		return ""
+	}
+	return sanitizeHeaderValue(strings.TrimSpace(payload.Username))
 }
 
 // handleSenderName reads (session or paired device) and sets (session, behind
@@ -58,7 +78,7 @@ func (s *Server) handleSenderName(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed to read your sender name", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, newSenderNameView(st))
+		writeJSON(w, http.StatusOK, newSenderNameView(st, s.personalAddress(r.Context(), ac.UserID)))
 		return
 	}
 	var req struct {
@@ -103,7 +123,7 @@ func (s *Server) handleSenderName(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditNameDecision(decision, "sender_name", ac.UserID)
 	s.logger.Info("sender name saved", "user_id", ac.UserID)
-	writeJSON(w, http.StatusOK, newSenderNameView(saved))
+	writeJSON(w, http.StatusOK, newSenderNameView(saved, s.personalAddress(r.Context(), ac.UserID)))
 }
 
 func sameSenderName(a, b *string) bool {
