@@ -2,7 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router";
 import { App } from "./App";
-import { captureHandoffFragment } from "./lib/hostedKeyring";
+import { captureHandoffFragment, sweepExpiredSeeds } from "./lib/hostedKeyring";
 import { applyStoredTheme } from "./theme";
 import { watchForUpdate } from "./ky-ui/update.js";
 import { APP_NAME } from "./brand";
@@ -15,6 +15,7 @@ import "./ky-ui/appearance-themes.css";
 
 // Before the router mounts, so `#kh=` never reaches a route, a link or a log.
 captureHandoffFragment();
+void sweepExpiredSeeds();
 applyStoredTheme();
 watchForUpdate({ name: APP_NAME });
 

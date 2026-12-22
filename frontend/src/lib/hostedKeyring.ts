@@ -141,8 +141,23 @@ async function claimAndOpen(scope: KeyringScope, redirectUri: string): Promise<C
 
 // consumeHandoff wipes the seed it opened; with no binding there is no key to name, so every
 // seed goes (spec 1.2 binding_expired): this page load's sign-in is the only one in flight.
-async function wipeSeedByScan(): Promise<void> {
+// Sign-out wipes them too, whichever tab started the sign-in that left one.
+export async function wipeSeedByScan(): Promise<void> {
   await getStore().purgeSeeds(Number.MAX_SAFE_INTEGER).catch(() => {});
+}
+
+/**
+ * Run at every page start: drops the seeds of abandoned sign-ins once past
+ * their ten-minute TTL, so one never lingers until the next sign-in. A seed
+ * still inside its TTL may be a round trip in flight (this tab's return from
+ * KyIdentity, or another tab's), so it stays. Nothing is opened, or created,
+ * where no sign-in ever made the database (and where the browser cannot list
+ * databases: the next sign-in's start sweeps them instead).
+ */
+export async function sweepExpiredSeeds(): Promise<void> {
+  const dbs = await globalThis.indexedDB?.databases?.().catch(() => []);
+  if (!dbs?.some((d) => d.name === `ky-${APP}-keyring`)) return;
+  await getStore().purgeSeeds(Date.now()).catch(() => {});
 }
 
 /** Run once per page load, after /api/auth/me shows a hosted member's key scope. */

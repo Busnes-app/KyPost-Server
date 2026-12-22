@@ -284,6 +284,34 @@ describe("hosted keyring", () => {
     expect(kekRecord).toBeUndefined();
   });
 
+  it("wipes a held sign-in seed on sign-out", async () => {
+    const { startHostedSignIn, wipeSeedByScan } = await import("./hostedKeyring");
+    await startHostedSignIn("/read", ISSUER);
+    expect(seeds.size).toBe(1);
+    await wipeSeedByScan();
+    expect(seeds.size).toBe(0);
+  });
+
+  it("sweeps only expired seeds at start, so a sign-in in flight still completes, and creates no database to do it", async () => {
+    const databases = vi.fn(async () => [{ name: "ky-kypost-keyring", version: 1 }]);
+    vi.stubGlobal("indexedDB", { databases });
+    const old = { keyring_pk: "abandoned", seed: new Uint8Array(32).fill(7), expiresAt: Date.now() - 1 };
+    const { mod } = await handoff();
+    // Left by an abandoned sign-in after this one began (starting one sweeps them too).
+    seeds.set(old.keyring_pk, old);
+    await mod.sweepExpiredSeeds();
+    expect([...seeds.keys()]).toEqual([String(calls[0].body.keyring_pk)]);
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(kekRecord).toBeDefined();
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
+
+    // No keyring database in this browser: nothing is opened, so nothing is created.
+    databases.mockResolvedValueOnce([]);
+    seeds.set(old.keyring_pk, old);
+    await mod.sweepExpiredSeeds();
+    expect(seeds.has("abandoned")).toBe(true);
+  });
+
   it("aborts a sign-in whose authorize URL names another origin or key", async () => {
     const { postJSON } = await import("../api/client");
     const { startHostedSignIn } = await import("./hostedKeyring");

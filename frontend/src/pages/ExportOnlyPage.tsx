@@ -1,5 +1,6 @@
 import { AuthContext, type AuthState } from "../auth";
 import { postJSON } from "../api/client";
+import { forgetHostedKeyring, wipeSeedByScan } from "../lib/hostedKeyring";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
 import { LegalFooter } from "../components/LegalFooter";
@@ -14,6 +15,8 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
     try {
       await postJSON<{ ok: boolean }>("/api/auth/logout", {});
     } finally {
+      // The hosted key and any held sign-in seed go with the session, as on the main sign-out.
+      await Promise.all([forgetHostedKeyring(), wipeSeedByScan()]).catch(() => {});
       window.location.assign("/login");
     }
   }
