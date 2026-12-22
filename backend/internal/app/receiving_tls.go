@@ -371,6 +371,9 @@ func runReceivingServeTLS(address string, guard *restoreGuard) error {
 		return err
 	}
 	defer r.close()
+	if err := awaitRestoreRun(ctx, r.state); err != nil {
+		return err
+	}
 	stopSigner, err := r.startReceiptSigner(ctx)
 	if err != nil {
 		return err

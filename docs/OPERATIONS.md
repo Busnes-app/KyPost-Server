@@ -65,10 +65,11 @@ refuses a start without it in most cases, not in all.
    monitors and `psql` out of the database. PgBouncer may stay: the command waits
    10 seconds for what it or a stopped process leaves behind, so it needs a short
    `server_lifetime` for this database. That closes no session a running process
-   still holds. If one is left, the refusal names its user, application and age.
+   still holds. If one is left, the refusal names its user, its age and, if it is a
+   known one, its application. KyPost's servers have an empty one.
 2. With the cell's own environment, keys and image version, run
    `kypost-server fence-restored-database`. It changes nothing, prints a report
-   and exits non-zero. Keep the report: it holds lists the next step removes.
+   and exits non-zero. Keep the report: it lists the access the next step removes.
 3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
    names it. The reason and the report go to the audit log before the first
    change. If it stops, keep everything stopped and repeat the same command until
@@ -80,7 +81,8 @@ refuses a start without it in most cases, not in all.
    answered since the restore. Afterwards stop KyPost, remove the variable, run
    `kypost-server accept-replica-config` (it is a setting every replica must
    share) and start again.
-5. Add back what the report lists, and re-check what it says it does not cover.
+5. Go through the report's two lists of removed access, [as described below](#access-that-the-report-lists),
+   and re-check what it says it does not cover.
 
 Its last step, after every fence and the release's marker, lets KyPost start again
 on this database. A run that ends before that leaves every start refused.
@@ -102,12 +104,33 @@ The report (IDs, counts and public keys; no address, subject or secret):
 
 - `sharedMailboxes` (mailbox, members and who may report junk, member or not, as
   IDs, per organisation) and `gateways` (ID and key fingerprint): removed, because a member
-  or key may have been removed since the backup. Add them again.
+  or key may have been revoked since the backup. They are
+  [candidates to confirm](#access-that-the-report-lists), not a list to add back.
+- `changesMissingSince`: everything up to this time was restored; changes after it are
+  missing or may be. Empty if KyPost never set its mark in this database.
 - `missingBodies`: messages per mailbox whose content the bucket no longer holds.
 - `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the
   receipt signing keys and their restored state.
 - `notCovered`: read it every time. Above all, a single message deleted for good
   after the backup can appear again.
+
+##### Access that the report lists
+
+`sharedMailboxes` and `gateways` show who had access at the time of the backup. The
+restored database cannot know what was revoked after `changesMissingSince`, so adding
+an entry back unchecked could give someone access that was already taken away. Until
+an entry is added again, nobody has that access. For each one:
+
+- **Members and junk reporters:** send each organisation's administrator their own
+  entries only, with names instead of IDs, and ask who should have access today. Add
+  only those the administrator confirms. The administrator can also add them.
+- **Gateways:** add a key only if the host is still in service, the host holds that key
+  now (`openssl pkey -in mx.key -pubout -outform DER | openssl dgst -sha256 -r` prints its
+  fingerprint; OpenSSL 3.5 or newer), and your own record of
+  changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
+  these commands only in the output of the command itself. If anything is unclear, make a
+  new key on the host with `receiving gateway keygen` and add that one.
+- **Anything that nobody confirms stays out.** Note who confirmed what, and when.
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
 restore to mail received and sent and through PgBouncer, on a throwaway database.
@@ -119,7 +142,9 @@ which only goes up. Running processes check it every minute and raise it about
 every five minutes, first in the database and then in the bucket. A database whose
 mark is below the bucket's has lost what it had already stored: it was restored.
 Then `--mode server`, `--mode daemon` and `receiving serve` refuse to start before
-they open a store, and one that is already running stops within about a minute
+they open a store. A running process also reads the mark on every new database
+connection, before anything else uses it. PostgreSQL ends every connection when it is
+restored, so the process does nothing on the restored database and stops
 (`/readyz` turns 503 first). The log line says how far back the database is and
 names the command. Kubernetes starts the process again and again; it never becomes
 ready, and the line is also in the container's termination message.
@@ -131,7 +156,10 @@ What the check cannot detect:
 - a restore to a time before this version first ran, if the bucket never got a mark;
 - a mark that was deleted from the bucket, or a restored copy that is started with
   another bucket or prefix;
-- commands an operator runs by hand: they do not check.
+- commands an operator runs by hand: they do not check. `receiving bind` and
+  `receiving accept`, which the SMTP engine runs itself without a receiving server, do;
+- a dump loaded into the database without ending its connections: a running process
+  notices within about a minute.
 
 So run the command after every restore, also when KyPost would start.
 

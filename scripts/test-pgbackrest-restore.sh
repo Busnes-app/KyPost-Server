@@ -40,7 +40,7 @@ D
 	export KYPOST_PGBACKREST_CONTAINER=$name KYPOST_TEST_PGBACKREST=$here/test-pgbackrest-restore.sh
 	export KYPOST_TEST_DATABASE_URL="postgres://kypost:test@$port/kypost?sslmode=disable"
 	cd "$here/../backend"
-	go test -count=1 -p 1 -timeout 5m -v -run '^(TestHostedRestoreToMailAgain|TestFenceRestoredCommand)$' ./internal/api ./internal/app
+	go test -count=1 -p 1 -timeout 5m -v -run '^(TestHostedRestoreToMailAgain|TestFenceRestoredCommand|TestNothingActsOnADatabaseRestoredUnderneath)$' ./internal/api ./internal/app
 	;;
 *)
 	echo "usage: $0" >&2

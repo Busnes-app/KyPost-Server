@@ -14,14 +14,14 @@ import (
 // hold: the database's clock in seconds, which only goes up. It reaches the bucket after its
 // commit here, so a database below the bucket's mark has lost commits: it was restored.
 const (
-	metaRestoreMark = "restore_mark"
+	MetaRestoreMark = "restore_mark"
 	restoreMarkNow  = "CAST(EXTRACT(EPOCH FROM statement_timestamp()) AS BIGINT)"
 )
 
 // RestoreMark is the database's mark, 0 without one.
 func (s *Store) RestoreMark(ctx context.Context) (int64, error) {
 	var v string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, metaRestoreMark).Scan(&v)
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key=?`, MetaRestoreMark).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -42,14 +42,14 @@ func (s *Store) RaiseRestoreMark(ctx context.Context, bucket int64, age time.Dur
  SELECT value::bigint FROM up UNION ALL SELECT value::bigint FROM meta WHERE key=? AND NOT EXISTS(SELECT 1 FROM up)`
 	for {
 		var mark int64
-		err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), raise, metaRestoreMark, bucket, int64(age/time.Second), metaRestoreMark).Scan(&mark)
+		err := s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), raise, MetaRestoreMark, bucket, int64(age/time.Second), MetaRestoreMark).Scan(&mark)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return mark, err
 		}
 		if bucket > 0 {
 			return 0, nil
 		}
-		if _, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `INSERT INTO meta(key,value) VALUES(?,`+restoreMarkNow+`::text) ON CONFLICT(key) DO NOTHING`, metaRestoreMark); err != nil {
+		if _, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `INSERT INTO meta(key,value) VALUES(?,`+restoreMarkNow+`::text) ON CONFLICT(key) DO NOTHING`, MetaRestoreMark); err != nil {
 			return 0, err
 		}
 	}
@@ -59,6 +59,6 @@ func (s *Store) RaiseRestoreMark(ctx context.Context, bucket int64, age time.Dur
 // current one from now on. Only for a fenced database and one that was empty.
 func (s *Store) AcceptRestoreMark(ctx context.Context, bucket int64) (mark int64, err error) {
 	err = s.db.QueryRowContext(pgdialect.AtomicWrite(ctx), `INSERT INTO meta(key,value) VALUES(?,GREATEST(`+restoreMarkNow+`,?::bigint+1)::text)
- ON CONFLICT(key) DO UPDATE SET value=GREATEST(EXCLUDED.value::bigint, meta.value::bigint+1)::text RETURNING value::bigint`, metaRestoreMark, bucket).Scan(&mark)
+ ON CONFLICT(key) DO UPDATE SET value=GREATEST(EXCLUDED.value::bigint, meta.value::bigint+1)::text RETURNING value::bigint`, MetaRestoreMark, bucket).Scan(&mark)
 	return mark, err
 }

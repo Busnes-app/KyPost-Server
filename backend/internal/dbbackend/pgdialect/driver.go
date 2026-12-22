@@ -167,6 +167,10 @@ type PoolOptions struct {
 	MaxSchemasPerConn     int           // when > 0, retires a connection after touching this many distinct schemas
 }
 
+// OnConnect, when set, checks every connection a pool opens before its first use; an error
+// closes it and fails the borrow (dbbackend.CheckConnections).
+var OnConnect atomic.Pointer[func(context.Context, *pgx.Conn) error]
+
 // NewPool opens a process's shared pgxpool with bounded warm floor (MinConns),
 // burst ceiling (MaxConns), optional idle burst reclamation (MaxConnIdleTime),
 // optional connection lifetime recycling (MaxConnLifetime + jitter), and
@@ -222,7 +226,12 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 		}
 	}
 	maxSchemas := max(0, opts.MaxSchemasPerConn)
-	pc.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
+	pc.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		if check := OnConnect.Load(); check != nil {
+			if err := (*check)(ctx, c); err != nil {
+				return err
+			}
+		}
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID, Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
 		connStates.Store(c, &connState{maxSchemas: maxSchemas})
 		return nil
