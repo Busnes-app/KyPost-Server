@@ -608,8 +608,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   }
 
   function closeComposeWindow() {
-    // Closing keeps the text for next time, so the last second of it too. A
-    // sign-out has already dropped the PGP state, and then nothing is written.
+    // Closing keeps the text for next time, so the last second of it too.
+    // Sign-out clears the stored copy after this.
     if (autosavePending.current) autosaveNow();
     setComposeOpen(false);
     resetComposeForm();

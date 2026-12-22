@@ -499,17 +499,17 @@ export function App() {
     // signing back in as the SAME user within the window would have walked
     // straight past a gate whose whole subject is who is sitting here.
     clearReauth();
-    // Drop the autosaved compose buffer with the session, for the same
-    // reason: the next person at this browser must not read it.
-    if (userId) {
-      clearDraftSnapshot(userId);
-    }
     // A held send's copy for reopening is the same kind of buffer. The
     // server still holds and sends it.
     compose.resetHeldSends();
     // An open compose window and its attachments close before the binding
     // goes, so nothing can show or autosave them under the next account.
     compose.closeComposeWindow();
+    // Drop the autosaved compose buffer with the session: the next person at
+    // this browser must not read it. After the close, which stores the text.
+    if (userId) {
+      clearDraftSnapshot(userId);
+    }
     bindSessionUser("");
     setAuth({ authenticated: false, locallySignedOut: true });
     // The cached hosted key, and any sign-in seed still held here (an
