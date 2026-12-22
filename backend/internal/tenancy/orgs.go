@@ -333,13 +333,22 @@ func (g *Gate) ServedOrg(ctx context.Context, org string) (Org, error) {
 	if g.Now != nil {
 		now = g.Now
 	}
+	if err := o.serveErr(now()); err != nil {
+		return Org{}, err
+	}
+	return o, nil
+}
+
+// serveErr is nil when o is served at now, ErrStale when only the cache's age
+// stops it (its last known state is active and enabled), else ErrNotServed.
+func (o Org) serveErr(now time.Time) error {
 	switch {
-	case o.Served(now()):
-		return o, nil
+	case o.Served(now):
+		return nil
 	case o.Known && o.Status == suitedir.OrgActive && o.Enabled:
-		return Org{}, ErrStale
+		return ErrStale
 	default:
-		return Org{}, ErrNotServed
+		return ErrNotServed
 	}
 }
 

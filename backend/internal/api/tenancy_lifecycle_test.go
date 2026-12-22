@@ -144,6 +144,35 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 				t.Fatal(err)
 			}
 			got["send"] = err == nil
+			// A refused send, scheduling preflight or org sender block answers 503 "try
+			// again" for a stale cache, never "paused", "approval" or a payment refusal.
+			refusedSend := http.StatusForbidden
+			if c.retry {
+				refusedSend = http.StatusServiceUnavailable
+			}
+			if err != nil {
+				rec := httptest.NewRecorder()
+				fx.srv.writeSendRefusal(rec, fx.a.ID, 0, err)
+				if rec.Code != refusedSend || c.retry && rec.Header().Get("Retry-After") == "" {
+					t.Errorf("send refusal %d %q, want %d", rec.Code, rec.Body.String(), refusedSend)
+				}
+			}
+			preq := httptest.NewRequest(http.MethodPost, "/api/scheduled", nil)
+			preq = preq.WithContext(withAuthContext(preq.Context(), AuthContext{UserID: fx.a.ID, OrgID: orgA}))
+			prec := httptest.NewRecorder()
+			if ok := fx.srv.preflightHostedRecipients(prec, preq, []string{"r@example.org"}); !c.served && (ok || prec.Code != refusedSend) {
+				t.Errorf("scheduling preflight %v %d, want %d", ok, prec.Code, refusedSend)
+			}
+			if err := fx.srv.orgServe(ctx, orgA); err != nil {
+				rec := httptest.NewRecorder()
+				orgBlockReply(rec, err)
+				if rec.Code != refusedSend {
+					t.Errorf("org sender block %d, want %d", rec.Code, refusedSend)
+				}
+			}
+			if _, _, err := fx.srv.orgGate().CheckExternal(ctx, orgA, []string{"r@outside.example"}, nil, time.Now()); c.retry && !errors.Is(err, tenancy.ErrStale) {
+				t.Errorf("outside recipients under a stale cache: %v, want ErrStale", err)
+			}
 			got["queued send"] = fx.srv.orgGate().Serve(ctx, orgA) == nil
 			// A due scheduled send is held: retried with reasonHeld, which it keeps when it
 			// returns to Drafts past the retry window.
@@ -153,7 +182,11 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 			}
 			job := scheduledJob{ID: "org-scheduled-" + strconv.Itoa(i), UserID: u.ID, Job: mailbox.OutboundJob{NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision}}
 			next, reason := fx.srv.dispatchScheduled(ctx, job, time.Now)
-			got["scheduled send"] = next != state.ScheduledWaiting || reason != reasonHeld
+			wantReason := reasonHeld
+			if c.retry {
+				wantReason = "" // retried, never shown as paused
+			}
+			got["scheduled send"] = next != state.ScheduledWaiting || reason != wantReason
 
 			for surface, ok := range got {
 				if ok != c.served {

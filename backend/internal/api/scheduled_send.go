@@ -576,6 +576,8 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 		return retry, reasonQuota
 	case errors.Is(err, state.ErrSendTooLarge), errors.Is(err, state.ErrSendPaused), errors.As(err, new(*state.SuppressedError)):
 		return state.ScheduledReturning, err.Error()
+	case errors.Is(err, tenancy.ErrStale):
+		return retry, ""
 	case errors.Is(err, tenancy.ErrNotServed):
 		return retry, reasonHeld
 	case err != nil:

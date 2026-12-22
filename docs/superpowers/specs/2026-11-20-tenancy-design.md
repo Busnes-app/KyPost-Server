@@ -1801,8 +1801,13 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     timing.
   - **An unreadable or stale cache is "try again later", never a dead credential.** A
     stale cache whose last known state is served (for an export-only session,
-    `deletion_scheduled`) is `tenancy.ErrStale`, which is still `ErrNotServed` for sending.
-    Sign-in answers `503`. An org whose last known state is not served answers as before.
+    `deletion_scheduled`) is `tenancy.ErrStale`, which is still `ErrNotServed` for sending:
+    nothing is sent. Sign-in, an immediate send, the scheduling preflight and an org
+    sender-block request answer `503` with `Retry-After`, never "sending is paused", an
+    approval refusal or the payment text (`Gate.CheckExternal` returns `ErrStale` before
+    the payment check); a due scheduled send is retried with no reason shown, and an
+    out-of-office reply is skipped as `unavailable`. An org whose last known state is not
+    served answers as before.
     Device auth
     answers busy. CardDAV, after the password is verified, and
     MCP answer `503`. A `401` would make a client drop a working password or re-pair.

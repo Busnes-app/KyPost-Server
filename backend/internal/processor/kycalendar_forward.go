@@ -23,14 +23,24 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
-// Retry bounds for forwards KyCalendar did not take: a few later ticks, then
-// give up. ponytail: in memory, so a restart drops pending retries; the mail
-// itself stays an ordinary message with a working RSVP card.
+// Retry bounds for plaintext forwards KyCalendar did not take (unreachable, 429
+// or 5xx, as its 503 while its own account copy is out of date): pauses from 1 min
+// doubling to forwardRetryMax, retried at the user's next tick once due, until
+// forwardRetryFor after the first attempt. ponytail: in memory, at most
+// maxForwardPending across users, so a restart or a full queue drops pending
+// retries; the mail itself stays an ordinary message with a working RSVP card.
+// The upgrade is the sealed path's on-disk queue.
 const (
-	maxForwardAttempts = 3
-	maxForwardPending  = 256
-	forwardTimeout     = 15 * time.Second
+	forwardRetryFor   = 6 * time.Hour
+	forwardRetryMax   = 30 * time.Minute
+	maxForwardPending = 256
+	forwardTimeout    = 15 * time.Second
 )
+
+// forwardRetry is the pause after a forward's attempts-th failed attempt.
+func forwardRetry(attempts int) time.Duration {
+	return min(time.Minute<<min(max(attempts-1, 0), 10), forwardRetryMax)
+}
 
 // dkimAlignedFrom is the alignment check, a var so tests need no DNS.
 var dkimAlignedFrom = func(raw []byte) string { return imapadapter.DKIMAlignedFrom(raw, nil) }
@@ -51,6 +61,7 @@ type pendingForward struct {
 	userID, eventID string
 	body            map[string]any
 	attempts        int
+	first, next     time.Time // the first attempt; when the next is due
 }
 
 // SetKyCalendar pairs KyCalendar. Startup-only, before Start; nil or an
@@ -418,11 +429,18 @@ func (p *Poller) postForward(ctx context.Context, f pendingForward) {
 			"result", strconv.Itoa(status)+" "+kycalendar.Outcome(answer))
 		return
 	}
+	now := time.Now()
+	if f.first.IsZero() {
+		f.first = now
+	}
 	f.attempts++
 	p.log.Info("kycalendar invitation not taken", "user_id", f.userID, "event_id", f.eventID, "result", strconv.Itoa(status))
-	if f.attempts >= maxForwardAttempts {
+	if now.Sub(f.first) >= forwardRetryFor {
+		p.log.Error("kycalendar invitation not forwarded; retries ended", "user_id", f.userID, "event_id", f.eventID,
+			"attempts", strconv.Itoa(f.attempts), "remedy", "the invitation stays in the mailbox; add it to the calendar from there")
 		return
 	}
+	f.next = now.Add(forwardRetry(f.attempts))
 	p.itip.mu.Lock()
 	defer p.itip.mu.Unlock()
 	if len(p.itip.pending) < maxForwardPending {
@@ -430,13 +448,14 @@ func (p *Poller) postForward(ctx context.Context, f pendingForward) {
 	}
 }
 
-// retryForwards re-posts the user's queued forwards, once each per tick.
+// retryForwards re-posts the user's due queued forwards, once each per tick.
 func (p *Poller) retryForwards(ctx context.Context, userID string) {
+	now := time.Now()
 	p.itip.mu.Lock()
 	var mine []pendingForward
 	kept := p.itip.pending[:0]
 	for _, f := range p.itip.pending {
-		if f.userID == userID {
+		if f.userID == userID && !f.next.After(now) {
 			mine = append(mine, f)
 		} else {
 			kept = append(kept, f)

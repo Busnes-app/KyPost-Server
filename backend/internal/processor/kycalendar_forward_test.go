@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -177,27 +179,73 @@ func TestForwardInvitationCarriesTheOrg(t *testing.T) {
 	}
 }
 
-// KyCalendar failing is retried on later ticks under the same event ID, a
-// bounded number of times, and never touches the message.
+// A forward KyCalendar answers with 503 (as it does while its own account copy is
+// out of date) is kept and posted again, with the same event ID, once its growing
+// pause is due, and delivered when KyCalendar answers again; one that never gets
+// through is dropped forwardRetryFor after its first attempt.
 func TestForwardInvitationRetriesBounded(t *testing.T) {
 	stubAlignment(t, map[string]string{"From: alice@example.com": "alice@example.com"})
 	p, fake := newForwardPoller(t)
 	fake.status = http.StatusServiceUnavailable
 	uc := userCtx{id: "u1", kycalSub: "sub-1", kycalIssuer: "iss", mail: inviteMailClient{&noopMailClient{}, map[int][]byte{7: inviteMail("alice@example.com", forwardICS)}}}
 	p.forwardInvitation(t.Context(), uc, imapadapter.Message{ID: "7", HasAttachments: true})
-	for range 5 {
+	pending := func() []pendingForward {
+		p.itip.mu.Lock()
+		defer p.itip.mu.Unlock()
+		return slices.Clone(p.itip.pending)
+	}
+	// due moves every queued forward's pause (and, by back, its first attempt) into the past.
+	due := func(back time.Duration) {
+		p.itip.mu.Lock()
+		defer p.itip.mu.Unlock()
+		for i := range p.itip.pending {
+			p.itip.pending[i].next = time.Now().Add(-time.Second)
+			p.itip.pending[i].first = p.itip.pending[i].first.Add(-back)
+		}
+	}
+	for want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute} {
+		q := pending()
+		if len(q) != 1 {
+			t.Fatalf("attempt %d: %d pending", want+1, len(q))
+		}
+		if pause := time.Until(q[0].next); pause < time.Minute<<want-5*time.Second || pause > time.Minute<<want {
+			t.Fatalf("attempt %d: pause %v, want %v", want+1, pause, time.Minute<<want)
+		}
+		p.retryForwards(t.Context(), "u1") // not due yet: nothing posted
+		if len(fake.ids) != want+1 {
+			t.Fatalf("posted before its pause ended: %d", len(fake.ids))
+		}
+		due(0)
 		p.retryForwards(t.Context(), "u1")
 	}
-	if len(fake.ids) != maxForwardAttempts {
-		t.Fatalf("attempts = %d, want %d", len(fake.ids), maxForwardAttempts)
+	fake.mu.Lock()
+	fake.status = http.StatusOK
+	fake.mu.Unlock()
+	due(0)
+	p.retryForwards(t.Context(), "u1")
+	if len(fake.ids) != 5 || len(pending()) != 0 {
+		t.Fatalf("after KyCalendar recovered: %d posts, %d pending", len(fake.ids), len(pending()))
 	}
 	for _, id := range fake.ids {
 		if id != fake.ids[0] {
 			t.Fatalf("event ID changed across retries: %v", fake.ids)
 		}
 	}
-	if len(p.itip.pending) != 0 {
-		t.Fatalf("still pending after giving up: %d", len(p.itip.pending))
+
+	// Never taken: dropped once forwardRetryFor has passed since the first attempt.
+	fake.mu.Lock()
+	fake.status = http.StatusServiceUnavailable
+	fake.mu.Unlock()
+	p.forwardInvitation(t.Context(), uc, imapadapter.Message{ID: "7", HasAttachments: true})
+	due(forwardRetryFor - time.Minute)
+	p.retryForwards(t.Context(), "u1")
+	if len(pending()) != 1 {
+		t.Fatal("dropped before forwardRetryFor")
+	}
+	due(time.Minute)
+	p.retryForwards(t.Context(), "u1")
+	if len(pending()) != 0 {
+		t.Fatalf("still pending after forwardRetryFor: %d", len(pending()))
 	}
 }
 

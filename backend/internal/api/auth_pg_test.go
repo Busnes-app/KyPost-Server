@@ -250,15 +250,32 @@ func TestAuthSnapshotPGParity(t *testing.T) {
 	}
 	setOrg(t, srv.tenancy, orgA, suitedir.OrgActive, true, `{}`)
 
-	// 8. Deactivated user drops session immediately.
+	// 8. A deactivated user's session ends at once, on both paths, even while the
+	// org cache is stale: a confirmed state wins.
 	tokDeact := seedSharedSSOSession(t, srv, fx.other.User, false)
+	tokDeact2 := seedSharedSSOSession(t, srv, fx.other.User, false)
 	if _, err := srv.users.Deactivate(fx.other.ID); err != nil {
 		t.Fatal(err)
 	}
-	codeDeact, bodyDeact := callMeJSON(t, srv, tokDeact)
-	if codeDeact != http.StatusOK || bodyDeact["authenticated"] != false {
-		t.Fatalf("deactivated user: %d %#v, want authenticated=false", codeDeact, bodyDeact)
+	if _, err := srv.tenancy.Exec(`UPDATE orgs SET polled_at = ?`, staleTime); err != nil {
+		t.Fatal(err)
 	}
+	for i, tk := range []string{tokDeact, tokDeact2} {
+		srv.disableAuthBatchPG = i == 1
+		req := httptest.NewRequest(http.MethodGet, "/api/contacts", nil)
+		req.AddCookie(&http.Cookie{Name: "kypost_session", Value: tk})
+		rec := httptest.NewRecorder()
+		srv.withAuth(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("deactivated user, stale cache (unbatched %v): %d, want 401", i == 1, rec.Code)
+		}
+		if code, body := callMeJSON(t, srv, tk); code != http.StatusOK || body["authenticated"] != false {
+			t.Fatalf("deactivated user's session survived: %d %#v", code, body)
+		}
+	}
+	srv.disableAuthBatchPG = false
+	setOrg(t, srv.tenancy, orgA, suitedir.OrgActive, true, `{}`)
+	setOrg(t, srv.tenancy, orgB, suitedir.OrgActive, true, `{}`)
 
 	// 9. Staff org remains served via 42P01 fallback when tenancy.orgs is unavailable.
 	staffUser, err := srv.users.CreateSSOUserIssuer(srv.ssoStore.Load().IssuerURL, "staffop", users.RoleAdmin, "staff-sub-1", "staffop", "staff@example.test", staffOrg)
