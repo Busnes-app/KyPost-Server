@@ -387,10 +387,18 @@ func (p *Poller) recordImportVerdict(ctx context.Context, uc userCtx, mail impor
 	subject := pgpmail.OuterPlaceholderSubject
 	sentTo := ""
 	pgpEncrypted := true
-	if orig != nil && !orig.PGPEncrypted && p.orgGate == nil {
-		subject = orig.Subject
-		sentTo = orig.SentTo
-		pgpEncrypted = false
+	if p.orgGate == nil {
+		if orig != nil {
+			if !orig.PGPEncrypted {
+				subject = orig.Subject
+				sentTo = orig.SentTo
+				pgpEncrypted = false
+			}
+		} else if !v.PGPEncrypted {
+			subject = v.Subject
+			sentTo = v.SentTo
+			pgpEncrypted = false
+		}
 	}
 	msg := imapadapter.Message{ID: strconv.FormatInt(v.ID, 10), Sender: v.Sender, SentTo: sentTo, Subject: subject, PGPEncrypted: pgpEncrypted, Keywords: v.Labels}
 	if err := uc.record(state.Decision{MessageID: msg.ID, Sender: v.Sender, SentTo: sentTo, Subject: subject, Label: v.Label, Status: "applied", Detail: v.Detail}); err != nil {

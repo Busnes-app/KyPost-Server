@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/mail"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 )
 
 // Verdict is what the owner's rules and classifier decided about one received message,
@@ -215,6 +218,9 @@ type ImportVerdict struct {
 	ID            int64
 	Folder        string
 	Sender        string
+	SentTo        string
+	Subject       string
+	PGPEncrypted  bool
 	Label, Detail string
 	Labels        []string
 }
@@ -249,7 +255,12 @@ func (c *Client) importVerdicts(ctx context.Context, id int64) ([]ImportVerdict,
 	if id > 0 {
 		where, args = "WHERE v.message_id=?", []any{id}
 	}
-	rows, err := c.store.db.QueryContext(ctx, "SELECT v.message_id,m.folder,m.sender,v.label,v.detail,m.labels FROM import_verdicts v JOIN messages m ON m.id=v.message_id "+where, args...)
+	includePlainMeta := c.store.objects == nil && id == 0
+	query := "SELECT v.message_id,m.folder,m.sender,v.label,v.detail,m.labels FROM import_verdicts v JOIN messages m ON m.id=v.message_id " + where
+	if includePlainMeta {
+		query = "SELECT v.message_id,m.folder,m.sender,m.sent_to,m.subject,v.label,v.detail,m.labels,m.raw FROM import_verdicts v JOIN messages m ON m.id=v.message_id " + where
+	}
+	rows, err := c.store.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -258,8 +269,24 @@ func (c *Client) importVerdicts(ctx context.Context, id int64) ([]ImportVerdict,
 	for rows.Next() {
 		var v ImportVerdict
 		var labels string
-		if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &v.Label, &v.Detail, &labels); err != nil {
-			return nil, err
+		if includePlainMeta {
+			var rawSentTo, rawSubject string
+			var raw []byte
+			if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &rawSentTo, &rawSubject, &v.Label, &v.Detail, &labels, &raw); err != nil {
+				return nil, err
+			}
+			p, perr := imapadapter.ParseRawContent(raw)
+			v.PGPEncrypted = perr != nil || p.Content.PGPEncrypted
+			if !v.PGPEncrypted {
+				o := imapadapter.OverviewFromHeaders(int(v.ID), mail.Header{"Subject": {rawSubject}, "To": {rawSentTo}})
+				v.Subject = o.Subject
+				v.SentTo = o.SentTo
+			}
+		} else {
+			if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &v.Label, &v.Detail, &labels); err != nil {
+				return nil, err
+			}
+			v.PGPEncrypted = true
 		}
 		_ = json.Unmarshal([]byte(labels), &v.Labels)
 		out = append(out, v)

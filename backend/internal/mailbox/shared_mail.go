@@ -215,14 +215,21 @@ func (s *Store) importVerdictsShared(ctx context.Context, id int64) ([]ImportVer
 	if id > 0 {
 		where = ` AND v.message_id = $3`
 	}
+	includePlainMeta := s.objects == nil && id == 0
 	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
 		args := []any{s.org(), s.mbx()}
 		if id > 0 {
 			args = append(args, id)
 		}
-		rows, err := tx.Query(ctx, `SELECT v.message_id, m.folder, m.sender, v.label, v.detail, m.labels FROM kypost_mail.import_verdicts AS v
+		query := `SELECT v.message_id, m.folder, m.sender, v.label, v.detail, m.labels FROM kypost_mail.import_verdicts AS v
  JOIN kypost_mail.messages AS m ON m.org_id = v.org_id AND m.mailbox_id = v.mailbox_id AND m.id = v.message_id
- WHERE v.org_id = $1 AND v.mailbox_id = $2 AND m.mailbox_id = $2`+where, args...)
+ WHERE v.org_id = $1 AND v.mailbox_id = $2 AND m.mailbox_id = $2` + where
+		if includePlainMeta {
+			query = `SELECT v.message_id, m.folder, m.sender, m.sent_to, m.subject, m.is_pgp, v.label, v.detail, m.labels FROM kypost_mail.import_verdicts AS v
+ JOIN kypost_mail.messages AS m ON m.org_id = v.org_id AND m.mailbox_id = v.mailbox_id AND m.id = v.message_id
+ WHERE v.org_id = $1 AND v.mailbox_id = $2 AND m.mailbox_id = $2` + where
+		}
+		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -230,8 +237,21 @@ func (s *Store) importVerdictsShared(ctx context.Context, id int64) ([]ImportVer
 		for rows.Next() {
 			var v ImportVerdict
 			var labels string
-			if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &v.Label, &v.Detail, &labels); err != nil {
-				return err
+			if includePlainMeta {
+				var rawSentTo, rawSubject string
+				if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &rawSentTo, &rawSubject, &v.PGPEncrypted, &v.Label, &v.Detail, &labels); err != nil {
+					return err
+				}
+				if !v.PGPEncrypted {
+					o := imapadapter.OverviewFromHeaders(int(v.ID), mail.Header{"Subject": {rawSubject}, "To": {rawSentTo}})
+					v.Subject = o.Subject
+					v.SentTo = o.SentTo
+				}
+			} else {
+				if err := rows.Scan(&v.ID, &v.Folder, &v.Sender, &v.Label, &v.Detail, &labels); err != nil {
+					return err
+				}
+				v.PGPEncrypted = true
 			}
 			_ = json.Unmarshal([]byte(labels), &v.Labels)
 			out = append(out, v)

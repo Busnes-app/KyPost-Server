@@ -696,6 +696,19 @@ func TestLocalPreSortPollerExactOnceSelfHostedHostedAndMuted(t *testing.T) {
 						t.Fatalf("hosted/encrypted decision leaked subject %q", d.Subject)
 					}
 				}
+			} else {
+				subjects := map[string]bool{}
+				for _, d := range decisions {
+					if d.Subject == pgpmail.OuterPlaceholderSubject || d.Subject == "" || d.SentTo == "" {
+						t.Fatalf("self-hosted plaintext decision lost metadata: %+v", d)
+					}
+					subjects[d.Subject] = true
+				}
+				for _, want := range []string{"hello-1", "re: muted", "read-early"} {
+					if !subjects[want] {
+						t.Fatalf("self-hosted plaintext decisions missing subject %q: %+v", want, decisions)
+					}
+				}
 			}
 			// Exactly 1 push notification (only for msg1; 0 for muted, 0 for read-early).
 			queued, _, err := uc.store.PullNotificationsAfterStrict("phone", 0)
