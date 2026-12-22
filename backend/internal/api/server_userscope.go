@@ -1075,6 +1075,14 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 }
 
 func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool) error {
+	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, nil, nil)
+}
+
+// revokeUserCredentialsHeld is revokeUserCredentialsContext with two steps run
+// under the same pairing locks: guard, before anything is revoked (false
+// revokes nothing), and after, once everything was revoked without error. An
+// activation uses them so that its check, clean-up and write are one step.
+func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, guard func() (bool, error), after func() error) error {
 	deadline, bounded := vol.LockDeadline(ctx)
 	if bounded {
 		if err := ctx.Err(); err != nil {
@@ -1125,6 +1133,11 @@ func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User,
 		errs = append(errs, fmt.Errorf("pairing lock: %w", err))
 	} else {
 		defer release()
+	}
+	if guard != nil {
+		if proceed, err := guard(); err != nil || !proceed {
+			return err
+		}
 	}
 	if err := s.revokeUserSessions(u.ID, keepSessionToken); err != nil {
 		errs = append(errs, err)
@@ -1203,7 +1216,10 @@ func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User,
 		errs = append(errs, fmt.Errorf("revoke subscriber id: %w", err))
 	}
 
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil || after == nil {
+		return err
+	}
+	return after()
 }
 
 // revokeUserDevices removes every paired native device for userID from both

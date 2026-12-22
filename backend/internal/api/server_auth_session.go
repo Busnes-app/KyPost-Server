@@ -81,6 +81,14 @@ type Session struct {
 	// legacy (0) sessions whose ExpiresAt used the 24h idle window to the 8h
 	// idle deadline and 24h absolute cap.
 	CeilingVersion int `json:",omitempty"`
+	// CredentialGeneration is the account's users.User.CredentialGeneration as
+	// mintSession read it; the session is valid only while they are equal.
+	CredentialGeneration uint64 `json:",omitempty"`
+	// MovingUntil is set just before its own administrator's role change writes the
+	// role, and cleared when moveOwnSession has moved it. Until then a stale
+	// generation answers "unavailable" instead of ending the session; it never lets
+	// the session act.
+	MovingUntil time.Time `json:",omitzero"`
 	// revocations is Server.revocations+1 as read before a password sign-in
 	// checked the credential; zero skips the check.
 	revocations uint64
@@ -195,6 +203,10 @@ func (s *Server) sessionExpired(sess Session, now time.Time) bool {
 type AuthContext struct {
 	// Set only for a verified device credential with a grant for its current org.
 	bookSubject string
+	// CredentialGeneration is the authenticating session's (equal to the
+	// account's when it was checked); credentials minted from it carry it.
+	CredentialGeneration uint64
+
 	// Private witnesses for durable native sends, never client-supplied.
 	NativeSendEpoch uint64
 	DeviceWitness   string
@@ -666,6 +678,9 @@ func (s *Server) mintSession(w http.ResponseWriter, r *http.Request, sess Sessio
 	if !u.Active {
 		return errors.New("account is inactive")
 	}
+	// Read with the account, before the session is written: a role change after
+	// this read leaves the new session on the old generation, so it is refused.
+	sess.CredentialGeneration = u.CredentialGeneration
 	if err := s.requireAccountRestoreReleased(u); err != nil {
 		return err
 	}
@@ -1570,7 +1585,22 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 	// Only a definite refusal ends the session (accountStanding); a temporary
 	// one is 503, and the session stays.
 	temporary, standing := s.accountStanding(u, sess.SSO.Subject != "", orgErr, restoreErr)
-	if uErr != nil || ssoStale || standing != nil && !temporary {
+	over := uErr != nil || ssoStale || standing != nil && !temporary
+	// A session from before a role change or deactivation is over, deleted or not,
+	// whatever is temporarily unknown.
+	stale := uErr == nil && sess.CredentialGeneration != u.CredentialGeneration
+	if stale && !over {
+		// Read again: this request may have read the session before it was marked
+		// or moved, and the account after its role was written.
+		cur, ok, err := s.lookupSession(r.Context(), cookie.Value)
+		if err != nil {
+			return AuthContext{}, false, err
+		}
+		if ok && (cur.CredentialGeneration != sess.CredentialGeneration || now.Before(cur.MovingUntil)) {
+			return AuthContext{}, false, errSessionMoving
+		}
+	}
+	if over || stale {
 		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
 			return AuthContext{}, false, derr
 		}
@@ -1616,6 +1646,7 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 		// credential and csrfCheckOK must enforce the double submit.
 		SessionCSRFToken: sess.CSRFToken,
 	}
+	ac.CredentialGeneration = sess.CredentialGeneration
 	if detail != nil {
 		detail.user = u
 		detail.sess = sess

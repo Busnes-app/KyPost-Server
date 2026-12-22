@@ -71,8 +71,12 @@ func TestAdminStepUpKySignOnSession(t *testing.T) {
 	if _, err := srv.users.ClearMustChangePassword(admin.ID); err != nil {
 		t.Fatal(err)
 	}
+	current, err := srv.users.Get(admin.ID) // promoted by adminAndMember: a later generation
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv.sessMu.Lock()
-	srv.sessions["sso-admin"] = Session{UserID: admin.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "sso-csrf", SSOKySignOn: true}
+	srv.sessions["sso-admin"] = Session{UserID: admin.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "sso-csrf", SSOKySignOn: true, CredentialGeneration: current.CredentialGeneration}
 	srv.sessMu.Unlock()
 	call := func(path, challenge string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", path, strings.NewReader(`{}`))

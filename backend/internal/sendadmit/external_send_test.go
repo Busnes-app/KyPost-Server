@@ -68,7 +68,7 @@ func TestExternalSendAdmission(t *testing.T) {
 	if _, err := a.Admit(ctx, "member2", users.User{ID: "a2", OrgID: orgA}, []string{"x@elsewhere.test"}, install, now); err != nil {
 		t.Fatalf("other member remains locked: %v", err)
 	}
-	if _, err := db.Exec(`UPDATE orgs SET polled_at=polled_at-901 WHERE id=?`, orgA); err != nil {
+	if _, err := db.Exec(`UPDATE orgs SET polled_at=polled_at-? WHERE id=?`, int64(tenancy.StaleAfter/time.Second)+1, orgA); err != nil {
 		t.Fatal(err)
 	}
 	// An outage ages the shared poll stamp too; ageing the row alone leaves the org fresh.

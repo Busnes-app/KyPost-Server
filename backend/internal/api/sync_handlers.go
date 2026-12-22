@@ -451,19 +451,37 @@ func (s *Server) applyDirectoryUserContext(ctx context.Context, issuer string, u
 		// A demotion of the last active admin is refused, not swallowed: the
 		// fence stays at the prior revision, so the same event applies once
 		// the directory has promoted somebody else.
-		if _, err := s.users.SetRole(existing.ID, role); err != nil {
+		// Checked before changeRole ends anything, so a refused event, redelivered
+		// or not, does not sign the last administrator out.
+		if role != users.RoleAdmin {
+			if last, err := s.isLastActiveAdmin(existing.ID); err != nil {
+				return false, errors.New("failed to set role")
+			} else if last {
+				status, err := syncErrStatus(users.ErrLastActiveAdmin, "failed to set role")
+				return false, &syncRefusal{status, err}
+			}
+		}
+		updated, err := s.changeRole(ctx, existing, role, "")
+		if errors.Is(err, errCredentialsNotEnded) {
+			return false, &syncRefusal{http.StatusServiceUnavailable, errors.New("the user's sessions could not be ended, so the role is unchanged; retry later")}
+		}
+		if err != nil {
 			status, err := syncErrStatus(err, "failed to set role")
 			return false, &syncRefusal{status, err}
 		}
+		existing = updated
 		fence = true
-		if err := s.revokeUserSessions(existing.ID, ""); err != nil {
-			return false, err
-		}
-		s.revokeAgentTokens(existing.ID)
+		// The new credential generation already refuses them; this tidies up.
+		s.cleanUpCredentials(ctx, existing)
 	}
 	if !existing.Active {
-		if _, err := s.users.Reactivate(existing.ID); err != nil {
-			return false, errors.New("failed to reactivate user")
+		// The account stays inactive until activateAccount has ended every
+		// earlier credential; a failure is retried in full by redelivery.
+		if _, err := s.activateAccount(ctx, existing); err != nil {
+			if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return false, &syncRefusal{http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")}
+			}
+			return false, &syncRefusal{http.StatusInternalServerError, errors.New("failed to reactivate user")}
 		}
 	}
 	return fence, nil
@@ -518,7 +536,17 @@ func (s *Server) deactivateAndRevoke(ctx context.Context, userID string) (int, e
 	if err != nil {
 		return syncErrStatus(err, "failed to deactivate user")
 	}
-	if err := s.revokeAllUserCredentialsContext(ctx, deactivated); err != nil {
+	if status, err := s.revokeForSync(ctx, deactivated); err != nil {
+		return status, err
+	}
+	// Everything was just ended; a failure here only leaves it to the sweeper.
+	_ = s.users.ClearCredentialCleanup(deactivated.ID, deactivated.CredentialGeneration)
+	return 0, nil
+}
+
+// revokeForSync ends every credential u holds, within the sync deadline.
+func (s *Server) revokeForSync(ctx context.Context, u users.User) (int, error) {
+	if err := s.revokeAllUserCredentialsContext(ctx, u); err != nil {
 		if isSyncLockWait(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return http.StatusServiceUnavailable, errors.New("directory account authority is busy; retry later")
 		}

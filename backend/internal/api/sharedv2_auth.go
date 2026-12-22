@@ -124,7 +124,7 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		var b2 pgx.Batch
 		b2.Queue(`SELECT data FROM kypost_state.sessions
  WHERE token_hash = $1 AND user_id = $2 AND expires_at > floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint`, tokenHash, userID)
-		b2.Queue(`SELECT a.id, a.username, a.issuer, a.subject, a.record, o.status, o.enabled, `+tenancy.PolledAtSQL("kypost_tenancy.")+`,
+		b2.Queue(`SELECT a.id, a.username, a.issuer, a.subject, a.record, a.credential_generation, o.status, o.enabled, `+tenancy.PolledAtSQL("kypost_tenancy.")+`,
  (SELECT sc.subscriber_id FROM kypost_user_state.scopes AS sc WHERE sc.org_id = $2 AND sc.scope_id = a.id)
  FROM kypost_volumes.accounts AS a
  LEFT JOIN kypost_tenancy.orgs AS o ON o.id = (convert_from(a.record, 'UTF8')::jsonb->>'orgId')
@@ -153,14 +153,15 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 		var id, name string
 		var issuer, subject, orgStatus, subID sql.NullString
 		var record []byte
+		var generation int64
 		var orgEnabled, orgPolled sql.NullInt64
-		switch err := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &orgStatus, &orgEnabled, &orgPolled, &subID); {
+		switch err := br2.QueryRow().Scan(&id, &name, &issuer, &subject, &record, &generation, &orgStatus, &orgEnabled, &orgPolled, &subID); {
 		case errors.Is(err, pgx.ErrNoRows):
 			snap.userErr = users.ErrNotFound
 		case err != nil:
 			return err
 		default:
-			switch u, decErr := users.DecodeAccountRow(id, name, issuer, subject, record); {
+			switch u, decErr := users.DecodeAccountRowGeneration(id, name, issuer, subject, record, generation); {
 			case decErr != nil:
 				snap.userErr = decErr
 			case u.OrgID != org:
