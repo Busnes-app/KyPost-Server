@@ -426,14 +426,21 @@ func (p *Poller) recordImportVerdict(ctx context.Context, uc userCtx, mail impor
 		}
 	}
 	msg := imapadapter.Message{ID: strconv.FormatInt(v.ID, 10), Sender: v.Sender, SentTo: sentTo, Subject: subject, PGPEncrypted: pgpEncrypted, Keywords: v.Labels}
-	if err := uc.record(state.Decision{MessageID: msg.ID, Sender: v.Sender, SentTo: sentTo, Subject: subject, Label: v.Label, Status: "applied", Detail: v.Detail}); err != nil {
+	d := state.Decision{MessageID: msg.ID, Sender: v.Sender, SentTo: sentTo, Subject: subject, Label: v.Label, Status: "applied", Detail: v.Detail}
+	record := uc.record
+	if notify { // the decision and its pending notification commit together, then it is sent
+		record = func(d state.Decision) error { return p.recordNotifying(uc, d, msg, v.Label, v.Labels) }
+	}
+	if err := record(d); err != nil {
 		return &retryableErr{err: err}
 	}
-	if notify {
-		p.maybeSendPushNotification(uc, msg, v.Label, v.Labels)
-		p.maybeSendNativePushNotification(uc, msg, v.Label, v.Labels)
+	// Recorded and notified: failing the message now would record it as failed and
+	// notify again. A row left behind goes once the message is read or filed
+	// (recordFiledVerdicts finds it already recorded).
+	if err := mail.ClearImportVerdict(ctx, v.ID); err != nil {
+		p.log.Error("cannot clear a recorded import verdict", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
 	}
-	return mail.ClearImportVerdict(ctx, v.ID)
+	return nil
 }
 
 // importVerdicts is the native mailbox surface for verdicts recorded at import.
@@ -444,17 +451,18 @@ type importVerdicts interface {
 }
 
 // recordFiledVerdicts records verdicts for mail filed out of INBOX or marked read at
-// import, which the unread INBOX fetch never reaches. Best effort: a failure retries next
-// tick.
-func (p *Poller) recordFiledVerdicts(ctx context.Context, uc userCtx) {
+// import, which the unread INBOX fetch never reaches. A failure is logged and returned:
+// the shared layout's pass then ends unclean (passEnd), so the mailbox stays unsettled
+// and is passed again; today's layout retries it next tick.
+func (p *Poller) recordFiledVerdicts(ctx context.Context, uc userCtx) error {
 	mail, ok := uc.mail.(importVerdicts)
 	if !ok {
-		return
+		return nil
 	}
 	filed, err := mail.FiledImportVerdicts(ctx)
 	if err != nil {
 		p.log.Error("cannot list import verdicts", "user_id", uc.id, "error", err.Error())
-		return
+		return err
 	}
 	for _, v := range filed {
 		if seen, err := uc.store.Seen(strconv.FormatInt(v.ID, 10)); err == nil && seen {
@@ -463,7 +471,8 @@ func (p *Poller) recordFiledVerdicts(ctx context.Context, uc userCtx) {
 		}
 		if err := p.recordImportVerdict(ctx, uc, mail, v, nil, false); err != nil {
 			p.log.Error("cannot record import verdict", "user_id", uc.id, "error", err.Error())
-			return
+			return err
 		}
 	}
+	return nil
 }

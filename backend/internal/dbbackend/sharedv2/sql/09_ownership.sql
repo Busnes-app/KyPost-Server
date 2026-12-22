@@ -88,6 +88,7 @@ GRANT SELECT, DELETE ON
     kypost_mail.mailboxes,
     kypost_user_state.scopes, kypost_user_state.scope_meta, kypost_user_state.decisions, kypost_user_state.processed,
     kypost_user_state.notifications, kypost_user_state.native_devices, kypost_user_state.pull_notifications,
+    kypost_user_state.pending_notifications,
     kypost_user_state.deferrals, kypost_user_state.sorter_predictions, kypost_user_state.sorter_corrections,
     kypost_user_state.snoozes, kypost_user_state.ooo_messages, kypost_user_state.ooo_senders
 TO kypost_sysfn;
@@ -144,7 +145,8 @@ GRANT EXECUTE ON FUNCTION
     kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT, TEXT, BIGINT, TEXT),
     kypost_native_authority.sys_resolve_address(TEXT, TEXT),
     kypost_state.sys_resolve_relay_message(TEXT),
-    kypost_mail.sys_thread_backfill_mailboxes(TEXT, TEXT, INTEGER)
+    kypost_mail.sys_thread_backfill_mailboxes(TEXT, TEXT, INTEGER),
+    kypost_mail.sys_unsettled_mailboxes(BIGINT, TEXT, TEXT, INTEGER)
 TO kypost;
 -- The ingress prunes run from whichever workload drives receiving.
 GRANT EXECUTE ON FUNCTION

@@ -52,6 +52,11 @@ type NativePushMessage struct {
 	// Org is the account's org, for the direct FCM per-org limit; empty in single mode.
 	// It is never sent.
 	Org string
+	// Since marks a repeat (state.PullNotification.Since), and Keep, when set,
+	// is asked before each device after the first: false stops the fanout and
+	// leaves the rest open. Neither is sent.
+	Since time.Time
+	Keep  func() bool
 }
 
 // RelaySender forwards native push requests to the central Cloudflare Worker
