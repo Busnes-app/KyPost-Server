@@ -94,8 +94,19 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if err != nil {
 		return mailbox.Verdict{}, false, nil
 	}
-	uc, rulesComplete, err := p.importSortContext(ctx, u.ID, forward || hosted != nil || local, local)
+	o := imapadapter.OverviewFromHeaders(0, head.Header)
+	msg := imapadapter.Message{ID: "import", Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, PGPEncrypted: encrypted}
+	if !encrypted {
+		msg.Body = parsed.Text
+		msg.BodyHTML = parsed.HTML
+		msg.HasAttachments = parsed.Content.HasAttachments
+	}
+	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: head.Header}
+	uc, rulesComplete, err := p.importSortContext(ctx, u.ID, forward || hosted != nil || local, local, evalInput)
 	if err != nil {
+		if errors.Is(err, errInlineRuleBudget) {
+			return mailbox.Verdict{}, false, nil
+		}
 		if hosted == nil && !local {
 			p.log.Error("import sorting skipped; the poller files this message", "user_id", u.ID, "error", err.Error())
 		}
@@ -104,18 +115,7 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	uc.receiptOnly = hosted != nil || local
 	ctx, cancel := context.WithTimeout(ctx, perMessageTimeout)
 	defer cancel()
-	o := imapadapter.OverviewFromHeaders(0, head.Header)
-	msg := imapadapter.Message{ID: "import", Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, PGPEncrypted: encrypted}
-	if !encrypted {
-		msg.Body = parsed.Text
-		msg.BodyHTML = parsed.HTML
-		msg.HasAttachments = parsed.Content.HasAttachments
-	}
 	uc.headers = map[int]map[string][]string{0: head.Header}
-	evalInput := rules.EvalInput{MessageID: msg.ID, From: msg.Sender, To: msg.SentTo, CC: msg.CC, BCC: msg.BCC, Subject: msg.Subject, Body: msg.Body, Folder: "INBOX", Headers: uc.headers[0]}
-	if local && !rules.WithinInlineBudget(evalInput, uc.rules) {
-		return mailbox.Verdict{}, false, nil
-	}
 	outcome := rules.Evaluate(ctx, evalInput, uc.rules)
 	if err := ctx.Err(); err != nil {
 		return mailbox.Verdict{}, false, err
@@ -292,10 +292,12 @@ func unsafeForwardMediaType(media string) bool {
 	return false
 }
 
+var errInlineRuleBudget = errors.New("inline rule budget exceeded")
+
 // importSortContext loads what sorting one message needs, and nothing that touches the
 // mailbox: settings, runnable rules, known senders and (for non-local paths that may
 // classify) the per-user state store, tuning text and embedding head.
-func (p *Poller) importSortContext(ctx context.Context, userID string, readOnly, local bool) (userCtx, bool, error) {
+func (p *Poller) importSortContext(ctx context.Context, userID string, readOnly, local bool, evalInput rules.EvalInput) (userCtx, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return userCtx{}, false, err
 	}
@@ -322,7 +324,31 @@ func (p *Poller) importSortContext(ctx context.Context, userID string, readOnly,
 	if err := ctx.Err(); err != nil {
 		return userCtx{}, false, err
 	}
-	activeRules, rulesComplete := p.checkedRules(userID)
+	var (
+		activeRules   []rules.Rule
+		rulesComplete bool
+	)
+	if local {
+		// Check WithinInlineBudget BEFORE FilterRunnable so over-budget legal
+		// regex rule sets defer immediately without compiling hundreds/thousands
+		// of patterns on the synchronous send path.
+		rulesStore, rerr := p.userRulesStore(userID)
+		if rerr != nil {
+			return userCtx{}, false, rerr
+		}
+		rawRules, rerr := rulesStore.List()
+		if rerr != nil {
+			return userCtx{}, false, rerr
+		}
+		if !rules.WithinInlineBudget(evalInput, rawRules) {
+			return userCtx{}, false, errInlineRuleBudget
+		}
+		var rejected []string
+		activeRules, rejected = rules.FilterRunnable(rawRules)
+		rulesComplete = len(rejected) == 0
+	} else {
+		activeRules, rulesComplete = p.checkedRules(userID)
+	}
 	uc := userCtx{id: userID, store: primary, primary: primary, autoLabelEnabled: settings.Labels.AutoApplyEnabled && !p.aiSortingDisabled, ruleSort: settings.Labels.AutoApplyEnabled && p.aiSortingDisabled,
 		allowlist: settings.Labels.Allowlist, keywordMappings: settings.Labels.KeywordMappings, rules: activeRules, guesses: map[string]sortGuess{}}
 	if !local {

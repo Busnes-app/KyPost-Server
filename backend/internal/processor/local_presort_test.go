@@ -318,12 +318,16 @@ func TestLocalPreSortExpensiveLegalRuleSetDefersFast(t *testing.T) {
 		sendCtx := mailbox.WithLocalSortBudget(t.Context())
 		start := time.Now()
 		for i := range 50 {
+			rcptStart := time.Now()
 			if v, ok := mailbox.SortLocal(sendCtx, owner, raw); ok {
 				t.Fatalf("recipient %d: over-budget legal rule set unexpectedly sorted inline: %+v", i, v)
 			}
+			if rcptElapsed := time.Since(rcptStart); rcptElapsed >= 200*time.Millisecond {
+				t.Fatalf("recipient %d: over-budget pre-check took %s; want < 200ms", i, rcptElapsed)
+			}
 		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("50 recipients with expensive legal rules took %s; want fast pre-check deferral well under 1.5s", elapsed)
+		if elapsed := time.Since(start); elapsed > mailbox.LocalSortTimeout+250*time.Millisecond {
+			t.Fatalf("50 recipients with expensive legal rules took %s; want bounded by whole-send budget %s", elapsed, mailbox.LocalSortTimeout)
 		}
 		if calls.Load() != 0 {
 			t.Fatalf("classifier called %d times; want 0", calls.Load())
