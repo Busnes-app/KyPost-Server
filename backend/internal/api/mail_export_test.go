@@ -494,7 +494,7 @@ func (o *onFirstWrite) Unwrap() http.ResponseWriter { return o.ResponseWriter }
 func TestExportWriterDeadlines(t *testing.T) {
 	out := &signOutOnWrite{ResponseRecorder: httptest.NewRecorder(), end: func() {}}
 	until := time.Now().Add(10 * time.Second)
-	w := &exportWriter{w: out, rc: http.NewResponseController(out), checked: time.Now(), until: until, live: func() bool { return true }}
+	w := &exportWriter{w: out, deadline: out.SetWriteDeadline, checked: time.Now(), until: until, live: func() bool { return true }}
 	if n, err := w.Write(make([]byte, 2*exportChunk+1)); err != nil || n != 2*exportChunk+1 || w.n != int64(n) || out.writes != 3 {
 		t.Fatal("chunks", n, err, w.n, out.writes)
 	}

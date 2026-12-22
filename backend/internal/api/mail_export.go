@@ -253,7 +253,7 @@ func (s *Server) handleExportDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	s.auditExport(g, "started", 0, 0)
-	counted := &exportWriter{w: w, rc: http.NewResponseController(w), checked: time.Now(), until: time.Now().Add(exportWriteWindow(0)), live: func() bool {
+	counted := &exportWriter{w: w, deadline: http.NewResponseController(w).SetWriteDeadline, checked: time.Now(), until: time.Now().Add(exportWriteWindow(0)), live: func() bool {
 		_, live, err := s.currentUser(r)
 		return err == nil && live
 	}}
@@ -310,12 +310,12 @@ const exportChunk = 64 << 10
 // deactivation stops the export within a message too. A chunk that stalls ends the
 // export after its own window, and never later than until, the whole message's.
 type exportWriter struct {
-	w       io.Writer
-	rc      *http.ResponseController
-	live    func() bool
-	checked time.Time
-	until   time.Time
-	n       int64
+	w        io.Writer
+	deadline func(time.Time) error // the connection's, from the handler, whose route is a long one
+	live     func() bool
+	checked  time.Time
+	until    time.Time
+	n        int64
 }
 
 func (e *exportWriter) Write(p []byte) (int, error) {
@@ -328,12 +328,12 @@ func (e *exportWriter) Write(p []byte) (int, error) {
 			e.checked = time.Now()
 		}
 		chunk := p[:min(len(p), exportChunk)]
-		deadline := time.Now().Add(exportWriteWindow(len(chunk)))
-		if e.until.Before(deadline) {
-			deadline = e.until
+		end := time.Now().Add(exportWriteWindow(len(chunk)))
+		if e.until.Before(end) {
+			end = e.until
 		}
 		// Unsupported only on test writers; the server-wide timeout then applies.
-		_ = e.rc.SetWriteDeadline(deadline)
+		_ = e.deadline(end)
 		n, err := e.w.Write(chunk)
 		written += n
 		e.n += int64(n)
