@@ -3,6 +3,7 @@ package users
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -112,6 +113,9 @@ func TestCredentialGenerationSurvivesOlderReplicaWrite(t *testing.T) {
 	if got.CredentialGeneration != 1 {
 		t.Fatalf("after an older replica's write the generation reads %d, want 1", got.CredentialGeneration)
 	}
+	if owed, err := b.CredentialCleanupOwed(context.Background()); err != nil || len(owed) != 1 || owed[0].ID != u.ID || !owed[0].CredentialCleanupPending {
+		t.Fatalf("after an older replica's write the owed clean-up is lost: %+v, %v", owed, err)
+	}
 }
 
 // Releasing a restore hold raises the generation of every account it demotes or
@@ -141,4 +145,72 @@ func TestRestoreReleaseRaisesGeneration(t *testing.T) {
 			t.Fatalf("%s: generation %d pending %v", u.Username, u.CredentialGeneration, u.CredentialCleanupPending)
 		}
 	}
+}
+
+// The accounts that owe a clean-up are asked for alone. With none owed, table mode
+// decodes no account record (every record here is unreadable, so reading one would
+// fail) and PostgreSQL answers from the partial index, not the table.
+func TestCredentialCleanupOwedReadsNoOtherAccount(t *testing.T) {
+	check := func(t *testing.T, s *Store) User {
+		ctx := context.Background()
+		if _, err := s.CreateSSOUser("owed-other-admin", RoleAdmin, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		u, err := s.CreateSSOUser("owed", RoleUser, "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owed, err := s.CredentialCleanupOwed(ctx); err != nil || len(owed) != 0 {
+			t.Fatalf("nothing owed yet: %+v, %v", owed, err)
+		}
+		if u, err = s.SetRole(u.ID, RoleAdmin); err != nil {
+			t.Fatal(err)
+		}
+		owed, err := s.CredentialCleanupOwed(ctx)
+		if err != nil || len(owed) != 1 || owed[0].ID != u.ID || owed[0].CredentialGeneration != 1 {
+			t.Fatalf("owed after a promotion: %+v, %v", owed, err)
+		}
+		if err := s.ClearCredentialCleanup(u.ID, 1); err != nil {
+			t.Fatal(err)
+		}
+		if owed, err := s.CredentialCleanupOwed(ctx); err != nil || len(owed) != 0 {
+			t.Fatalf("still owed once cleared: %+v, %v", owed, err)
+		}
+		return u
+	}
+	t.Run("file mode", func(t *testing.T) { check(t, newTestStore(t)) })
+	t.Run("table mode", func(t *testing.T) {
+		a, b, db := accountStores(t)
+		check(t, a)
+		if _, err := db.Exec(`INSERT INTO accounts(id,username,record) SELECT 'bulk-'||g,'bulk-'||g,'x'::bytea FROM generate_series(1,3000) g`); err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{`UPDATE accounts SET record='x'::bytea`, `ANALYZE accounts`} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := b.List(); err == nil {
+			t.Fatal("test setup: the records should be unreadable")
+		}
+		if owed, err := b.CredentialCleanupOwed(context.Background()); err != nil || len(owed) != 0 {
+			t.Fatalf("with nothing owed a record was read: %+v, %v", owed, err)
+		}
+		rows, err := db.Query(`EXPLAIN SELECT id,username,issuer,subject,record,credential_generation,credential_cleanup_owed FROM accounts WHERE credential_cleanup_owed = 1 ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		plan := ""
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				t.Fatal(err)
+			}
+			plan += line + "\n"
+		}
+		if err := rows.Err(); err != nil || !strings.Contains(plan, "accounts_credential_cleanup") || strings.Contains(plan, "Seq Scan") {
+			t.Fatalf("the partial index is not used (%v):\n%s", err, plan)
+		}
+	})
 }

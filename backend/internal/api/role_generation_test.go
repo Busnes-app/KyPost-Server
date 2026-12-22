@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 // failCredentialCleanup makes every delete a role change attempts fail, as a
@@ -412,7 +414,9 @@ func TestCredentialCleanupRetriedAfterRestart(t *testing.T) {
 		t.Fatalf("test setup: pending %v, old session stored %v", owed.CredentialCleanupPending, sessionStored(a, old))
 	}
 	fresh := cookieValue(loginCookies(t, b, "retry-user", password), "kypost_session")
-	b.sweepCredentialCleanup(context.Background())
+	if err := b.sweepCredentialCleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if sessionStored(b, old) {
 		t.Fatal("the sweeper on the other process did not delete the old session")
 	}
@@ -556,7 +560,9 @@ func TestLateSweepKeepsNewerCredentials(t *testing.T) {
 			return nil
 		}
 		t.Cleanup(func() { credentialCleanupHook = nil })
-		srv.sweepCredentialCleanup(ctx)
+		if err := srv.sweepCredentialCleanup(ctx); err != nil {
+			t.Fatal(err)
+		}
 		if fresh == "" {
 			t.Fatal("test setup: the sweep did not reach the account")
 		}
@@ -693,5 +699,62 @@ func TestRefusedLastAdminDemotionKeepsSessions(t *testing.T) {
 	}
 	if ac, ok := cookieAlive(srv, sess); !ok || ac.Role != users.RoleAdmin {
 		t.Fatalf("the refused demotion ended the session: ok=%v role=%q", ok, ac.Role)
+	}
+}
+
+// Table mode, end to end: after a promotion whose clean-up failed, a replica on
+// the previous version rewrites the account without the new fields. The left-over
+// session stays refused, and the sweep still finds and finishes the clean-up. With
+// nothing owed the sweep then reads no account record: it succeeds although every
+// record is unreadable.
+func TestTableModeSweepAfterOlderReplicaWrite(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	srv := newTestServer(t)
+	mountServerDocuments(t, srv)
+	admin := srv.mustBootstrapUserID(t)
+	u, err := srv.users.CreateSSOUser("table-role", users.RoleUser, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old string
+	signInBeforeRoleWrite(t, func() { old, _ = mintSessionForTest(srv, u.ID) })
+	failCredentialCleanup(t)
+	if rec := putRole(srv, admin, u.ID, "admin"); rec.Code != http.StatusOK {
+		t.Fatalf("promotion: %d %s", rec.Code, rec.Body.String())
+	}
+	credentialCleanupHook = nil
+	accounts, err := volumes.OpenAccounts(srv.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accounts.Close()
+	if _, err := accounts.Exec(`UPDATE accounts SET record=convert_to((convert_from(record,'UTF8')::jsonb - 'credentialGeneration' - 'credentialCleanupPending')::text,'UTF8') WHERE id=?`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !sessionStored(srv, old) {
+		t.Fatal("test setup: the failed clean-up should have left the session stored")
+	}
+	if ac, ok := cookieAlive(srv, old); ok {
+		t.Fatalf("after an older replica's write the old session works with role %q", ac.Role)
+	}
+	// currentUser may drop a refused session itself; put it back for the sweep.
+	srv.sessMu.Lock()
+	srv.sessions[old] = Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	srv.sessMu.Unlock()
+	if err := srv.sweepCredentialCleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sessionStored(srv, old) {
+		t.Fatal("the sweep did not find the clean-up an older replica's write hid")
+	}
+
+	if _, err := accounts.Exec(`UPDATE accounts SET record='x'::bytea`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.users.List(); err == nil {
+		t.Fatal("test setup: the records should be unreadable")
+	}
+	if err := srv.sweepCredentialCleanup(context.Background()); err != nil {
+		t.Fatalf("with nothing owed the sweep reads account records: %v", err)
 	}
 }

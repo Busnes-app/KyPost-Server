@@ -582,7 +582,8 @@ func (s *Server) deleteStaleCredentials(ctx context.Context, userID string, gene
 }
 
 // StartCredentialCleanupSweeper retries, every minute, the clean-up of any account
-// that still owes one, so a failed delete or a restart cannot leave it undone.
+// that still owes one, so a failed delete or a restart cannot leave it undone. Only
+// the elected api-sweepers owner runs it.
 func (s *Server) StartCredentialCleanupSweeper(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -591,20 +592,24 @@ func (s *Server) StartCredentialCleanupSweeper(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.sweepCredentialCleanup(ctx)
+			if err := s.sweepCredentialCleanup(ctx); err != nil {
+				s.logger.Error("credential clean-up sweep could not read the accounts that owe one", "error", err.Error())
+			}
 		}
 	}
 }
 
-func (s *Server) sweepCredentialCleanup(ctx context.Context) {
-	all, err := s.users.List()
+// sweepCredentialCleanup finishes every owed clean-up. With none owed it reads no
+// account record (users.CredentialCleanupOwed).
+func (s *Server) sweepCredentialCleanup(ctx context.Context) error {
+	owed, err := s.users.CredentialCleanupOwed(ctx)
 	if err != nil {
-		s.logger.Error("credential clean-up sweep could not list accounts", "error", err.Error())
-		return
+		return err
 	}
-	for _, u := range all {
-		if u.CredentialCleanupPending && ctx.Err() == nil {
+	for _, u := range owed {
+		if ctx.Err() == nil {
 			s.cleanUpCredentials(ctx, u)
 		}
 	}
+	return nil
 }
