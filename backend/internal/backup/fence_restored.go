@@ -131,8 +131,9 @@ var restoreNotCovered = []string{
 type RestoredDatabase struct {
 	ConfigDir, StateDir, SecretDir string
 	Users                          *users.Store
-	Life                           *sso.LifecycleStore     // with Purged set
-	BeforeStep                     func(name string) error // tests: a crash there
+	Life                           *sso.LifecycleStore         // with Purged set
+	Accept                         func(context.Context) error // lets server processes start on this database
+	BeforeStep                     func(name string) error     // tests: a crash there
 	stores                         []dbbackend.Store
 }
 
@@ -445,6 +446,7 @@ func (r *RestoredDatabase) Fence(ctx context.Context, alone func(context.Context
 			}
 			return recordQualification(r.Life, r.StateDir, createdAt)
 		}},
+		{"accept", func() error { return r.Accept(ctx) }}, // last: until here every start is refused
 	} {
 		if r.BeforeStep != nil {
 			if err := r.BeforeStep(step.name); err != nil {

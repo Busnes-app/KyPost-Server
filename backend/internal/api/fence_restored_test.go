@@ -28,9 +28,11 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
 	"github.com/Busnes-app/kypost-server/backend/internal/worker"
 )
 
@@ -132,8 +134,9 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if _, err := cryptutil.LoadOrCreateKey(filepath.Join(secrets, "native-relay.key")); err != nil {
 		t.Fatal(err)
 	}
+	accepted := 0
 	database := func() *backup.RestoredDatabase {
-		return &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: life}
+		return &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: life, Accept: func(context.Context) error { accepted++; return nil }}
 	}
 	alone := func(context.Context) error { return nil }
 
@@ -206,12 +209,20 @@ func TestFenceRestoredDatabase(t *testing.T) {
 			t.Fatalf("qualified beside another process (%d)", seen)
 		}
 	}
+	if accepted != 0 {
+		t.Fatal("servers may start on a database that is not fenced")
+	}
 	r := database()
 	if _, err := r.Inspect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Fence(ctx, alone); err != nil {
-		t.Fatal(err)
+	r.Accept = func(context.Context) error {
+		_, err := life.CheckNativeRestoreQualification(srv.stateDir)
+		accepted++
+		return err
+	}
+	if err := r.Fence(ctx, alone); err != nil || accepted != 1 {
+		t.Fatal(accepted, err)
 	}
 	q, err := life.CheckNativeRestoreQualification(srv.stateDir)
 	if err != nil {
@@ -350,7 +361,30 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	seedDevice(fx, fx.b)
 	fx.message(fx.b)
 
+	bucket, _ := objecttest.NewFake(t, true, "test-1")
+	// mark raises the restore mark as a running server does and reports a database behind it.
+	mark := func(st *state.Store) (behind bool) {
+		t.Helper()
+		seen, err := bucket.RestoreMark(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mark, err := st.RaiseRestoreMark(ctx, seen, -time.Hour)
+		if err == nil && mark > seen {
+			err = bucket.SetRestoreMark(ctx, mark)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mark < seen
+	}
+	if mark(old.globalStore) {
+		t.Fatal("behind before any backup")
+	}
 	restore := dbbackend.BackupForTest(t)
+	if mark(old.globalStore) {
+		t.Fatal("behind after the backup")
+	}
 	if err := old.nativeOutbound().Recover(ctx, b.ID, queued); err != nil || len(sent) != 1 {
 		t.Fatalf("the queued mail before the restore: sent %d: %v", len(sent), err)
 	}
@@ -366,7 +400,17 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 		return []string{d.RecordValue()}, err
 	})
 	srv.useTenancy(old.tenancy, staffOrg)
-	restored := &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: srv.ssoLifecycle}
+	restored := &backup.RestoredDatabase{ConfigDir: srv.configDir, StateDir: srv.stateDir, SecretDir: secrets, Users: srv.users, Life: srv.ssoLifecycle, Accept: func(ctx context.Context) error {
+		seen, err := bucket.RestoreMark(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = srv.globalStore.AcceptRestoreMark(ctx, seen)
+		return err
+	}}
+	if !mark(srv.globalStore) {
+		t.Fatal("the restored database passes for a current one")
+	}
 	// Servers that start beside the run and want to send the restored queue: one comes and
 	// goes while the command waits for other sessions, which that wait cannot notice, and one
 	// starts during the inspection and stays. Neither may send.
@@ -396,6 +440,9 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if mark(srv.globalStore) {
+		t.Fatal("still behind after the fences")
 	}
 	select {
 	case <-tried: // only now, held

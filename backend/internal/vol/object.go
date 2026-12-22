@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -99,14 +100,14 @@ func (o *Object) scope(path string) (string, error) {
 	p := strings.Split(path, "/")
 	switch {
 	case len(p) == 7 && p[0] == o.app && p[1] == "cells" && p[3] == "bodies":
-	case len(p) == 5 && p[0] == o.app && p[1] == "cells" && p[3] == "probe":
+	case len(p) == 5 && p[0] == o.app && p[1] == "cells" && (p[3] == "probe" || p[3] == "restore"):
 	default:
 		return "", ErrPath
 	}
 	if !slices.Contains(o.cells, p[2]) {
 		return "", ErrCell
 	}
-	if p[3] == "probe" {
+	if p[3] != "bodies" {
 		return "", nil
 	}
 	return p[4], nil
@@ -233,7 +234,7 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if org == "" { // a probe is not sealed
+	if org == "" { // a probe or a restore mark is not sealed
 		return sealed, 1, nil
 	}
 	aead, err := o.aead(ctx, org)
@@ -460,6 +461,37 @@ func (o *Object) probe(ctx context.Context, path, id string) (err error) {
 	}
 	if _, _, err := o.Read(ctx, path); !errors.Is(err, s3.ErrNotFound) {
 		return errors.New("object storage probe: a deleted key still reads")
+	}
+	return nil
+}
+
+// restoreMarkPath is the one object that is written again and again; its old versions expire
+// with the bucket's other noncurrent ones. It lies outside bodies/, so no purge, orphan sweep
+// or body check meets it.
+// ponytail: the first cell's, since a cell has one deployment. Serving another cell first
+// starts a new mark.
+func (o *Object) restoreMarkPath() string { return o.app + "/cells/" + o.cells[0] + "/restore/mark" }
+
+// RestoreMark is the bucket's restore mark (state.RestoreMark), 0 without one.
+func (o *Object) RestoreMark(ctx context.Context) (int64, error) {
+	body, _, err := o.Read(ctx, o.restoreMarkPath())
+	if errors.Is(err, s3.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("reading the bucket's restore mark: %w", err)
+	}
+	mark, err := strconv.ParseInt(string(body), 10, 64)
+	if err != nil || mark < 1 {
+		return 0, errors.New("the bucket's restore mark is not a number")
+	}
+	return mark, nil
+}
+
+// SetRestoreMark writes the bucket's mark.
+func (o *Object) SetRestoreMark(ctx context.Context, mark int64) error {
+	if _, err := o.Write(ctx, o.restoreMarkPath(), []byte(strconv.FormatInt(mark, 10)), 0); err != nil {
+		return fmt.Errorf("writing the bucket's restore mark: %w", err)
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -75,6 +76,26 @@ func TestStartWaitsForARestoreRun(t *testing.T) {
 	}
 	if err := <-started; err != nil {
 		t.Fatal("no start after the run:", err)
+	}
+	// A run that dies has nobody to let the server go: its database session ends with it.
+	if _, err := d.store.WithLock(t.Context(), "role:"+worker.RoleRestore, func(context.Context) error {
+		db, err := sql.Open("pgx", os.Getenv(dbbackend.EnvURL))
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		var ended int
+		if err := db.QueryRow(`SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM (SELECT DISTINCT pid FROM pg_locks WHERE locktype='advisory' AND granted
+ AND database=(SELECT oid FROM pg_database WHERE datname=current_database())) l`).Scan(&ended); err != nil || ended == 0 {
+			return fmt.Errorf("ended %d sessions: %v", ended, err)
+		}
+		_, release, err := startReplica(t.Context(), d, "api")
+		if err == nil {
+			release()
+		}
+		return err
+	}); err != nil {
+		t.Fatal("no start after the run died:", err)
 	}
 }
 

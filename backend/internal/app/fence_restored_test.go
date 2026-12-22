@@ -3,9 +3,12 @@ package app
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -36,10 +39,12 @@ func TestFenceRestoredCommand(t *testing.T) {
 	}
 	env := replicaEnv(root, fresh)
 	for key, value := range map[string]string{"CONFIG_DIR": configDir, "STATE_DIR": stateDir, "SECRET_DIR": secretDir, "LOG_DIR": filepath.Join(root, "log"),
-		"KYPOST_TENANCY": config.TenancyMulti, "KYPOST_STAFF_ORG_ID": staffOrg, "KY_CELLS": "test-1",
-		// There is no mailbox here, so the bucket is never asked.
-		"KYPOST_S3_ENDPOINT": "https://127.0.0.1:1", "KYPOST_S3_BUCKET": "none", "KYPOST_S3_ACCESS_KEY": "none", "KYPOST_S3_SECRET_KEY": "none"} {
+		"KYPOST_TENANCY": config.TenancyMulti, "KYPOST_STAFF_ORG_ID": staffOrg, "KY_CELLS": "test-1"} {
 		t.Setenv(key, value)
+		env = append(env, key+"="+value)
+	}
+	bucket, _ := fakeBucketEnv(t)
+	for key, value := range bucket {
 		env = append(env, key+"="+value)
 	}
 	provisionTableKeys(t, secretDir)
@@ -97,7 +102,23 @@ func TestFenceRestoredCommand(t *testing.T) {
 		_, err := accounts.CreateSSOUserIssuer("https://idp.example", "member", users.RoleUser, "subject-1", "", "", "org-1")
 		return err
 	})
-	dbbackend.BackupForTest(t)()
+	restore := dbbackend.BackupForTest(t)
+	inside(func(_ *users.Store, st *state.Store, _ *sql.DB) error {
+		g, err := checkRestored(t.Context())
+		if err != nil {
+			return err
+		}
+		return g.tick(t.Context(), st, 0)
+	})
+	restore()
+	starts := func() error {
+		_, err := checkRestored(t.Context())
+		dbbackend.ResetPoolsForTest()
+		return err
+	}
+	if err := starts(); !errors.As(err, new(restoredError)) {
+		t.Fatal("a start on the restored database:", err)
+	}
 
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command(bin, append([]string{fenceRestoredCommand}, args...)...)
@@ -126,7 +147,7 @@ func TestFenceRestoredCommand(t *testing.T) {
 	if err := other.Ping(); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := run(confirmed...); err == nil || !strings.Contains(out, "1 other sessions are connected") {
+	if out, err := run(confirmed...); err == nil || !regexp.MustCompile(`1 other sessions are connected .*: \S+ '' since \d\d:\d\d:\d\d\)`).MatchString(out) {
 		t.Fatalf("beside another session: %v\n%s", err, out)
 	}
 	if err := other.Close(); err != nil {
@@ -134,6 +155,9 @@ func TestFenceRestoredCommand(t *testing.T) {
 	}
 	if held, started := held(); held || started != 0 {
 		t.Fatalf("a refused run changed something: held %v, %d runs audited", held, started)
+	}
+	if runtime.GOOS == "darwin" {
+		t.Skip("the command's own process cannot be told to trust the test bucket on macOS")
 	}
 	for attempt := 1; attempt <= 2; attempt++ {
 		out, err := run(confirmed...)
@@ -144,5 +168,8 @@ func TestFenceRestoredCommand(t *testing.T) {
 		if held, started := held(); !held || started != attempt {
 			t.Fatalf("attempt %d: held %v, %d runs audited", attempt, held, started)
 		}
+	}
+	if err := starts(); err != nil {
+		t.Fatal("a start on the fenced database:", err)
 	}
 }

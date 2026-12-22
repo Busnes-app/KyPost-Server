@@ -764,17 +764,19 @@ func OnlySession(ctx context.Context, name string) error {
 	}
 	for deadline := time.Now().Add(onlySessionWait); ; {
 		var others int
-		var roles string
+		var which string
 		// Background workers have no role; a pooler or a monitor counts as somebody else.
-		if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT usename::text, ', '), '') FROM pg_stat_activity
- WHERE datname = current_database() AND usesysid IS NOT NULL AND application_name IS DISTINCT FROM ?`, name).Scan(&others, &roles); err != nil {
+		// Name and age tell a running server from a login lookup that is about to go; a role that
+		// may not see them gets NULL and unknown.
+		if err := cat.QueryRowContext(ctx, `SELECT count(*), COALESCE(string_agg(DISTINCT format('%s %L since %s', usename, application_name, COALESCE(date_trunc('second', now() - backend_start)::text, 'unknown')), '; '), '') FROM pg_stat_activity
+ WHERE datname = current_database() AND usesysid IS NOT NULL AND application_name IS DISTINCT FROM ?`, name).Scan(&others, &which); err != nil {
 			return scrub(err, current().url)
 		}
 		if others == 0 {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%d other sessions are connected to this database (roles: %s); stop every KyPost process and close them first", others, roles)
+			return fmt.Errorf("%d other sessions are connected to this database (user, application and age: %s); stop every KyPost process and close them first", others, which)
 		}
 		select {
 		case <-ctx.Done():

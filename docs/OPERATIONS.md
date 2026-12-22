@@ -58,12 +58,14 @@ A hosted cell's PostgreSQL is restored by PostgreSQL's own backup (for example
 pgBackRest), which knows nothing about mail: every queued mail is queued again,
 and every device, session and permission removed since the backup is valid again.
 Run `kypost-server fence-restored-database` after **every** such restore, before
-any KyPost process starts. Nothing refuses a start without it yet.
+any KyPost process starts. The [start check](#the-start-check-for-a-restored-database)
+refuses a start without it in most cases, not in all.
 
 1. Keep every KyPost process stopped (servers, workers, MX hosts), and keep
    monitors and `psql` out of the database. PgBouncer may stay: the command waits
    10 seconds for what it or a stopped process leaves behind, so it needs a short
-   `server_lifetime` for this database.
+   `server_lifetime` for this database. That closes no session a running process
+   still holds. If one is left, the refusal names its user, application and age.
 2. With the cell's own environment, keys and image version, run
    `kypost-server fence-restored-database`. It changes nothing, prints a report
    and exits non-zero. Keep the report: it holds lists the next step removes.
@@ -79,6 +81,9 @@ any KyPost process starts. Nothing refuses a start without it yet.
    `kypost-server accept-replica-config` (it is a setting every replica must
    share) and start again.
 5. Add back what the report lists, and re-check what it says it does not cover.
+
+Its last step, after every fence and the release's marker, lets KyPost start again
+on this database. A run that ends before that leaves every start refused.
 
 It refuses, changing nothing, when another session is connected, when `--confirm`
 names another cell, and when the database holds a table or document this version
@@ -106,6 +111,47 @@ The report (IDs, counts and public keys; no address, subject or secret):
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
 restore to mail received and sent and through PgBouncer, on a throwaway database.
+
+#### The start check for a restored database
+
+The database and the bucket hold the same mark: the database's clock in seconds,
+which only goes up. Running processes check it every minute and raise it about
+every five minutes, first in the database and then in the bucket. A database whose
+mark is below the bucket's has lost what it had already stored: it was restored.
+Then `--mode server`, `--mode daemon` and `receiving serve` refuse to start before
+they open a store, and one that is already running stops within about a minute
+(`/readyz` turns 503 first). The log line says how far back the database is and
+names the command. Kubernetes starts the process again and again; it never becomes
+ready, and the line is also in the container's termination message.
+
+What the check cannot detect:
+
+- a restore that goes back less than about five minutes from the last moment
+  KyPost ran, or longer if the bucket could not be written in that time;
+- a restore to a time before this version first ran, if the bucket never got a mark;
+- a mark that was deleted from the bucket, or a restored copy that is started with
+  another bucket or prefix;
+- commands an operator runs by hand: they do not check.
+
+So run the command after every restore, also when KyPost would start.
+
+What does not trip it:
+
+- a failover to a synchronous standby, a rolling update, and several replicas
+  starting at once;
+- a bucket that does not answer: a start fails and is tried again, as before, and a
+  running process logs it and goes on;
+- an existing cell without a mark: it starts and creates one;
+- a new database beside an old bucket. New means that KyPost's catalog lists no store
+  at all; a database with any store and no mark is refused once the bucket has one.
+
+A failover that lost committed changes is refused too, as the small restore it is.
+Treat it as one: stop every KyPost process and run the command.
+
+The mark is one object, `<prefix>/cells/<cell>/restore/mark`, for the first cell in
+`KY_CELLS`. It is outside `bodies/`, so no purge, orphan check or storage report
+meets it. Its old versions, about 12,000 in 35 days, expire with the bucket's
+other noncurrent versions. Never expire the current one.
 
 ### Body size histogram
 

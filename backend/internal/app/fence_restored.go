@@ -79,7 +79,7 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, unplace, err := useObjectBodies(client, staffOrg, cells, stateDir)
+	objects, unplace, err := useObjectBodies(client, staffOrg, cells, stateDir)
 	if err != nil {
 		return err
 	}
@@ -133,6 +133,7 @@ func runFenceRestored(args []string, stdout io.Writer) error {
 			_ = st.Close()
 		}
 	}()
+	restored.Accept = func(ctx context.Context) error { return (&restoreGuard{objects}).accept(ctx, st) }
 	err = restored.Run(ctx, locks, alone, func(report *backup.RestoreReport) error {
 		if err := show(report); err != nil {
 			return err
