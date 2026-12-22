@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HttpError, SessionExpiredError, getJSON, mailboxHeaders, onMailboxGone, postFormData, postJSON, selectMailbox } from "./client";
+import { HttpError, SessionExpiredError, bindSessionUser, deleteJSON, getJSON, mailboxHeaders, onMailboxGone, postFormData, postJSON, postSignOut, putJSON, selectMailbox, uploadWithProgress } from "./client";
 
 function fakeJSONResponse(status: number, body: unknown) {
   return {
@@ -133,6 +133,69 @@ describe("postFormData", () => {
   });
 });
 
+describe("the account a write names", () => {
+  afterEach(() => {
+    bindSessionUser("");
+    vi.unstubAllGlobals();
+  });
+
+  async function userFor(call: () => Promise<unknown>): Promise<string | null> {
+    const fetchMock = vi.fn().mockResolvedValue(fakeJSONResponse(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    await call();
+    return (fetchMock.mock.calls[0][1].headers as Record<string, string>)["X-KyPost-User"] ?? null;
+  }
+
+  it("names this tab's account on every write, so the server refuses it after another tab signs in as someone else", async () => {
+    bindSessionUser("u1");
+    for (const call of [
+      () => postJSON("/api/mail/draft", {}),
+      () => postJSON("/api/inbox/actions", {}),
+      () => putJSON("/api/mail/signatures", {}),
+      () => deleteJSON("/api/contacts/c1", {})
+    ]) {
+      expect(await userFor(call)).toBe("u1");
+    }
+  });
+
+  it("names it on reads too, so a poll cannot show another account's mail", async () => {
+    bindSessionUser("u1");
+    expect(await userFor(() => getJSON("/api/inbox?limit=1"))).toBe("u1");
+  });
+
+  it("names it on sign-out and the other session routes, so an old tab cannot sign the new account out", async () => {
+    bindSessionUser("u1");
+    expect(await userFor(() => postJSON("/api/auth/logout", {}))).toBe("u1");
+    expect(await userFor(() => postJSON("/api/auth/step-up", {}))).toBe("u1");
+    expect(await userFor(() => getJSON("/api/auth/password"))).toBe("u1");
+  });
+
+  it("leaves /api/auth/me, signed-out tabs and a caller's own value alone", async () => {
+    bindSessionUser("u1");
+    expect(await userFor(() => getJSON("/api/auth/me"))).toBeNull();
+    expect(await userFor(() => postJSON("/api/mail/send", {}, { "X-KyPost-User": "pressed-send-as" }))).toBe("pressed-send-as");
+    bindSessionUser("");
+    expect(await userFor(() => postJSON("/api/mail/draft", {}))).toBeNull();
+  });
+
+  it("names it on a progress upload too", async () => {
+    const set = vi.fn();
+    class FakeXHR {
+      upload = {};
+      status = 200;
+      responseText = "{}";
+      onload: () => void = () => {};
+      open() {}
+      setRequestHeader(name: string, value: string) { set(name, value); }
+      send() { this.onload(); }
+    }
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    bindSessionUser("u1");
+    await uploadWithProgress("/api/kydrive/upload", new Blob(["x"]), () => {});
+    expect(set).toHaveBeenCalledWith("X-KyPost-User", "u1");
+  });
+});
+
 describe("mailbox selection", () => {
   const TEAM = "mbx-11111111-2222-4333-8444-555555555555";
   afterEach(() => {
@@ -202,5 +265,70 @@ describe("mailbox selection", () => {
     gone.mockClear();
     await expect(getJSON("/api/mail/body?messageId=1")).rejects.toBeInstanceOf(HttpError);
     expect(gone).not.toHaveBeenCalled();
+  });
+});
+
+describe("a tab whose sign-in another account took", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  // The binding is module state: each case is a fresh tab.
+  async function freshTab() {
+    vi.resetModules();
+    return import("./client");
+  }
+
+  it("is marked by the server's refusal, then requests nothing but who is signed in", async () => {
+    const tab = await freshTab();
+    const fetchMock = vi.fn().mockResolvedValueOnce(fakeJSONResponse(409, { error: "changed", sessionChanged: true })).mockResolvedValue(fakeJSONResponse(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    const moved = vi.fn();
+    tab.subscribeSessionMoved(moved);
+    tab.bindSessionUser("a");
+    expect(tab.isSessionChanged(await tab.postJSON("/api/mail/draft", {}).catch((e: unknown) => e))).toBe(true);
+    expect(moved).toHaveBeenCalledTimes(1);
+    for (const call of [() => tab.getJSON("/api/inbox"), () => tab.postJSON("/api/inbox/actions", {}), () => tab.uploadWithProgress("/api/kydrive/upload", new Blob(["x"]), () => {})]) {
+      expect(tab.isSessionChanged(await call().catch((e: unknown) => e))).toBe(true);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await tab.getJSON("/api/auth/me");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("never rebinds to another account, but binds again after signing out", async () => {
+    const tab = await freshTab();
+    expect(tab.bindSessionUser("a")).toBe(true);
+    expect(tab.bindSessionUser("a")).toBe(true);
+    expect(tab.sessionMovedNow()).toBe(false);
+    expect(tab.bindSessionUser("")).toBe(true);
+    expect(tab.bindSessionUser("b")).toBe(true);
+    expect(tab.sessionMovedNow()).toBe(false);
+    expect(tab.bindSessionUser("c")).toBe(false);
+    expect(tab.sessionMovedNow()).toBe(true);
+  });
+});
+
+describe("postSignOut", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.cookie = "csrf_token=; expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  });
+
+  it("names the session it ends, and survives a lost CSRF cookie by asking the session for its token", async () => {
+    const fetchMock = vi.fn(async (url: string) => fakeJSONResponse(200, url === "/api/auth/csrf" ? { csrfToken: "from-session" } : { ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    await postSignOut("ab12");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/auth/csrf", "/api/auth/logout"]);
+    const headers = (fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(headers["X-CSRF-Token"]).toBe("from-session");
+    expect(headers["X-KyPost-Session"]).toBe("ab12");
+
+    document.cookie = "csrf_token=tok-123";
+    fetchMock.mockClear();
+    await postSignOut("ab12");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/auth/logout"]);
+    expect(((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].headers as Record<string, string>)["X-CSRF-Token"]).toBe("tok-123");
   });
 });

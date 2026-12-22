@@ -9,6 +9,7 @@ import { MemoryRouter } from "react-router";
 import { App } from "./App";
 
 const getJSON = vi.fn();
+const bindSessionUser = vi.fn();
 
 vi.mock("./api/client", () => ({
   getJSON: (url: string) => getJSON(url),
@@ -21,6 +22,9 @@ vi.mock("./api/client", () => ({
   },
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),
   selectMailbox: () => {},
+  bindSessionUser: (id: string) => { bindSessionUser(id); return true; },
+  sessionMovedNow: () => false,
+  subscribeSessionMoved: () => () => {},
   selectedMailboxId: () => "",
   onMailboxGone: () => {},
   mailboxHeaders: () => ({})
@@ -64,6 +68,8 @@ describe("lazy loading", () => {
     // The route chunk loads under whatever load the rest of the suite puts on
     // the worker; the default 1 s wait was flaky there.
     expect(await screen.findByRole("heading", { level: 2, name: "Appearance" }, { timeout: 5000 })).toBeTruthy();
+    // Every write from this tab names the account it signed in as.
+    expect(bindSessionUser).toHaveBeenLastCalledWith("u1");
   });
 
   it("builds the compose editor once the Quill chunk arrives", async () => {

@@ -202,12 +202,22 @@ func decodeMailRequest(r *http.Request, limits ...int) (mailRequest, string, err
 	}, "", nil
 }
 
-// refuseOtherSession answers 409 when the web client names, in X-KyPost-User,
-// an account other than the session's: the tab started this send signed in as
-// someone else (another tab changed the cookie), so it must not go as this one.
+// sessionUserParam names the tab's account on a GET the browser makes by
+// itself (a link, an image, a download), which can carry no header.
+const sessionUserParam = "kypostUser"
+
+// refuseOtherSession answers 409 when the web client names, in X-KyPost-User
+// (or, on a GET or HEAD, the kypostUser query parameter), an account other
+// than the session's: the tab started this request signed in as someone else
+// (another tab changed the cookie), so it must not act as this one. Every
+// cookie-session request already passes it in withAuth and withMailAuth.
 func refuseOtherSession(w http.ResponseWriter, r *http.Request, ac AuthContext) bool {
-	if want := r.Header.Get("X-KyPost-User"); want != "" && want != ac.UserID {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "this tab is now signed in as a different account; nothing was sent", "sessionChanged": true})
+	want := r.Header.Get("X-KyPost-User")
+	if want == "" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		want = r.URL.Query().Get(sessionUserParam)
+	}
+	if want != "" && want != ac.UserID {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "this tab is now signed in as a different account; nothing was sent or changed", "sessionChanged": true})
 		return true
 	}
 	return false

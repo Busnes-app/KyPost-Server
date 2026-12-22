@@ -3,7 +3,7 @@ import { useEffect, useEffectEvent, useRef, useState, type ChangeEvent } from "r
 // puts it in the entry chunk, so the login page pays for it too. loadQuill
 // below fetches it when compose first opens.
 import type Quill from "quill";
-import { HttpError, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
+import { HttpError, isSessionChanged, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
 import { cancelScheduled, getSendDelay } from "../api/scheduled";
 import {
   checkPGPRecipients,
@@ -1102,7 +1102,10 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       setComposeNotice(`Sending canceled. Edit it and send again. ${drafts}`);
     } catch (e) {
       if (stale()) return;
-      if (e instanceof HttpError && e.status === 409) {
+      if (isSessionChanged(e)) {
+        // Not late: this tab's sign-in is another account's now, and only the sender may cancel.
+        updateHold(id, { canceling: false, error: "This tab is now signed in as a different account; only the account that sent this message can cancel it." });
+      } else if (e instanceof HttpError && e.status === 409) {
         updateHold(id, { canceling: false, late: true });
       } else {
         updateHold(id, { canceling: false, error: toErrorMessage(e, "could not cancel sending") });

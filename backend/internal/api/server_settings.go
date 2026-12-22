@@ -96,13 +96,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Lock()
 		revoked := s.cfg.OutOfOfficeRemote && !next.OutOfOfficeRemote
 		s.cfg, s.cfgStamp = next, fileIdentityOf(s.configPath)
+		s.cfgGen++
 		s.cfgMu.Unlock()
 		if revoked {
 			go s.resyncOOOCalendars()
 		}
-		if s.onConfigUpdated != nil {
-			s.onConfigUpdated(next)
-		}
+		s.notifyConfigUpdated()
 		s.logger.Info("config updated via api")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}

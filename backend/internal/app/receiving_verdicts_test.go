@@ -324,6 +324,107 @@ func TestHostedPresealVerdicts(t *testing.T) {
 			t.Fatalf("keyless edge verdict did not file the newly sealed copy: %v", err)
 		}
 	})
+	t.Run("encrypted-through-mx", func(t *testing.T) {
+		a := assignment(t, r, u)
+		const id, sender, encCanary = "enc-mx", "pgp-sender@outside.test", "ciphertext-opaque-8812"
+		// RFC 3156 PGP/MIME message carrying the body-rule keyword "junk-me" inside
+		// ciphertext only: outer headers have no matching rule, so it must NOT trigger
+		// the body rule and must land directly in INBOX labelled Primary at import.
+		raw := fmt.Sprintf(
+			"From: %s\r\nTo: %s\r\nSubject: Encrypted message\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"mxenc\"\r\n\r\n--mxenc\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--mxenc\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\njunk-me %s\r\n-----END PGP MESSAGE-----\r\n--mxenc--\r\n",
+			sender, a.Address, encCanary,
+		)
+		t.Setenv("KYPOST_RECEIVING_RSPAMD", "false")
+		if err := r.bind(ctx, id, sender, a.Address); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.accept(ctx, id, sender, strings.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+		d, err := r.holding.Get(ctx, receivingGateway, id)
+		c := d.Copies[a.Owner.Mailbox]
+		if err != nil || c.Verdict == nil || c.Verdict.Folder != "" || c.Verdict.Label != "Primary" || !slices.Equal(c.Verdict.Labels, []string{"Primary"}) {
+			t.Fatalf("encrypted MX verdict = %+v, err=%v; want INBOX + Primary", c.Verdict, err)
+		}
+		if c.Verdict.ForwardClean || c.Verdict.AutoReplyPeriod != "" {
+			t.Fatalf("encrypted MX verdict must never forward or auto-reply: %+v", c.Verdict)
+		}
+		if bytes.Contains(logBytes.Bytes(), []byte(encCanary)) {
+			t.Fatal("encrypted ciphertext canary appeared in logs")
+		}
+		r.importPass(ctx, "test-worker", nil, logger)
+		box, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer box.Close()
+		list, err := box.List(ctx, "INBOX", 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, m := range list {
+			if strings.Contains(m.Sender, sender) && slices.Contains(m.Labels, "Primary") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("encrypted MX message not immediately labelled Primary in INBOX: %+v", list)
+		}
+	})
+	t.Run("non-pgp-multipart-encrypted-runs-body-rules", func(t *testing.T) {
+		a := assignment(t, r, u)
+		const id, sender = "fake-enc-mx", "spoof-enc@outside.test"
+		raw := fmt.Sprintf(
+			"From: %s\r\nTo: %s\r\nSubject: Notice\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"fakeenc\"\r\n\r\n--fakeenc\r\nContent-Type: text/plain\r\n\r\njunk-me %s\r\n--fakeenc--\r\n",
+			sender, a.Address, marker,
+		)
+		t.Setenv("KYPOST_RECEIVING_RSPAMD", "false")
+		if err := r.bind(ctx, id, sender, a.Address); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.accept(ctx, id, sender, strings.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+		d, err := r.holding.Get(ctx, receivingGateway, id)
+		c := d.Copies[a.Owner.Mailbox]
+		if err != nil || c.Verdict == nil || c.Verdict.Folder != "Junk" {
+			t.Fatalf("non-PGP multipart/encrypted verdict = %+v, err=%v; want Folder=Junk", c.Verdict, err)
+		}
+		if c.Verdict.ForwardClean || c.Verdict.AutoReplyPeriod != "" {
+			t.Fatalf("non-PGP multipart/encrypted verdict must not forward or auto-reply: %+v", c.Verdict)
+		}
+		r.importPass(ctx, "test-worker", nil, logger)
+		box, err := mailbox.OpenExisting(filepath.Join(a.Dir(r.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer box.Close()
+		junkList, err := box.List(ctx, "Junk", 0, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundJunk := false
+		for _, m := range junkList {
+			if strings.Contains(m.Sender, sender) {
+				foundJunk = true
+				break
+			}
+		}
+		if !foundJunk {
+			t.Fatalf("non-PGP multipart/encrypted message did not land in Junk: %+v", junkList)
+		}
+		inboxList, err := box.List(ctx, "INBOX", 0, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range inboxList {
+			if strings.Contains(m.Sender, sender) {
+				t.Fatalf("non-PGP multipart/encrypted message unexpectedly landed in INBOX: %+v", m)
+			}
+		}
+	})
 	for _, root := range []string{r.stateDir, r.configDir} {
 		if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !d.Type().IsRegular() {
