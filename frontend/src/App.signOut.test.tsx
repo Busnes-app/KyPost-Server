@@ -102,7 +102,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   window.sessionStorage.clear();
-  document.cookie = "kypost_signout=; Path=/; Max-Age=0";
+  for (const m of signOutMarks()) document.cookie = `kypost_signout_${m}=; Path=/; Max-Age=0`;
   document.cookie = "csrf_token=; Path=/; Max-Age=0";
 });
 
@@ -111,7 +111,12 @@ async function renderApp() {
   render(<MemoryRouter initialEntries={["/read"]}><App /></MemoryRouter>);
 }
 
-const flag = () => /(?:^|; )kypost_signout=([0-9a-f.]+)/.exec(document.cookie)?.[1] ?? "";
+function signOutMarks() {
+  return [...document.cookie.matchAll(/(?:^|; )kypost_signout_([0-9a-f]+)=1/g)].map((m) => m[1]);
+}
+const flag = () => signOutMarks().join(".");
+// Another tab's unfinished sign-out, or this one's from before a reload.
+const setFlags = (...marks: string[]) => marks.forEach((m) => (document.cookie = `kypost_signout_${m}=1; Path=/`));
 const signOut = async () => userEvent.click((await screen.findAllByRole("button", { name: "Sign out", hidden: true }, { timeout: 5000 }))[0]);
 const logoutCalls = () => calls.filter((c) => c.url === "/api/auth/logout");
 const nothingSharedWiped = () => {
@@ -210,7 +215,7 @@ it("keeps B's key and seed when A's tab fails to sign out after B signed in else
 
 it("finishes an unfinished sign-out on reload, for that session only", async () => {
   const older = "d".repeat(32); // an earlier session's, listed first
-  document.cookie = `kypost_signout=${older}.${markA}; Path=/`;
+  setFlags(older, markA);
   await renderApp();
   expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
   expect(logoutCalls()).toHaveLength(1);
@@ -220,7 +225,7 @@ it("finishes an unfinished sign-out on reload, for that session only", async () 
 });
 
 it("never signs out a later sign-in, the same person's included: another mark drops the flag", async () => {
-  document.cookie = `kypost_signout=${markA}; Path=/`;
+  setFlags(markA);
   me = { ...asA, sessionMark: markA2 };
   await renderApp();
   expect(await screen.findByText("Mailbox open", {}, { timeout: 5000 })).toBeTruthy();
@@ -231,7 +236,7 @@ it("never signs out a later sign-in, the same person's included: another mark dr
 
 for (const [name, answer] of [["no answer", "down" as const], ["a 403 from something in front", 403 as const], ["a signed-in answer without a mark", { ...asA, sessionMark: undefined }]] as const) {
   it(`stays on "Not signed out yet" after a reload with ${name}`, async () => {
-    document.cookie = `kypost_signout=${markA}; Path=/`;
+    setFlags(markA);
     me = answer;
     await renderApp();
     expect(await screen.findByText("Not signed out yet.", {}, { timeout: 5000 })).toBeTruthy();
@@ -320,12 +325,12 @@ for (const [name, next, viaForm] of [
 it("closes another open tab of the session being signed out when it is shown", async () => {
   await renderApp();
   expect(await screen.findByText("Mailbox open", {}, { timeout: 5000 })).toBeTruthy();
-  document.cookie = `kypost_signout=${"b".repeat(32)}; Path=/`; // another session's: not this tab's
+  setFlags("b".repeat(32)); // another session's: not this tab's
   act(() => {
     window.dispatchEvent(new Event("focus"));
   });
   expect(screen.getByText("Mailbox open")).toBeTruthy();
-  document.cookie = `kypost_signout=${"b".repeat(32)}.${markA}; Path=/`; // and one of this tab's session, unfinished
+  setFlags(markA); // and one of this tab's session, unfinished
   act(() => {
     window.dispatchEvent(new Event("focus"));
   });
@@ -374,7 +379,7 @@ it("keeps another session's unfinished sign-out when a held answer comes back re
   await waitFor(() => expect(logoutCalls()).toHaveLength(1));
   // Meanwhile another tab signs in as B and starts signing B out, unfinished.
   me = asB;
-  document.cookie = `kypost_signout=${markA}.${markB}; Path=/`;
+  setFlags(markB);
   answer(json(409, { error: "another account", sessionChanged: true }));
   expect(await screen.findByText("Not signed out.")).toBeTruthy();
   expect(flag()).toBe(markB);
@@ -386,5 +391,37 @@ it("keeps another session's unfinished sign-out when a held answer comes back re
   expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
   expect(screen.queryByText("Mailbox open")).toBeNull();
   expect(logoutCalls()[1].headers["X-KyPost-Session"]).toBe(markB);
+  expect(flag()).toBe("");
+});
+
+// Two tabs sign out at once, the other one writing from what it read before
+// this one wrote: this tab's sign-out fails, and its reload still finishes it.
+it("finishes its own failed sign-out on reload after another tab's sign-out ran at the same time", async () => {
+  const markB = asB.sessionMark;
+  const before = document.cookie; // what the other tab read
+  await renderApp();
+  const flags = await import("./app/signOut");
+  logout = () => {
+    // This tab's mark is set now. The other tab, from its earlier read, starts and ends its own sign-out.
+    const read = vi.spyOn(document, "cookie", "get").mockReturnValue(before);
+    try {
+      flags.setSignOutFlag(markB);
+      flags.clearSignOutFlag(markB);
+    } finally {
+      read.mockRestore();
+    }
+    return json(503, { error: "unavailable" });
+  };
+  await signOut();
+  expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+  expect(flag()).toBe(markA);
+
+  cleanup();
+  vi.resetModules();
+  logout = () => json(200, { ok: true });
+  await renderApp();
+  expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
+  expect(screen.queryByText("Mailbox open")).toBeNull();
+  expect(logoutCalls()[1].headers["X-KyPost-Session"]).toBe(markA);
   expect(flag()).toBe("");
 });

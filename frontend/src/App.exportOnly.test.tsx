@@ -45,7 +45,7 @@ afterEach(() => {
   wipeForSignOut.mockReset().mockResolvedValue(undefined);
   forgetHostedKeyring.mockClear();
   clearDraftSnapshot.mockClear();
-  document.cookie = "kypost_signout=; Path=/; Max-Age=0";
+  for (const [, m] of document.cookie.matchAll(/(?:^|; )(kypost_signout_[0-9a-f]+)=/g)) document.cookie = `${m}=; Path=/; Max-Age=0`;
 });
 
 describe("App for an export-only session", () => {

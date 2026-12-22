@@ -6,46 +6,44 @@ import { getJSON, HttpError, isSessionChanged, postSignOut } from "../api/client
 // nothing shared (the cached hosted key, sign-in seeds, the draft snapshot) is
 // wiped and the tab never says signed out.
 //
-// While one is unfinished, a cookie set by the page holds the session's mark
+// While one is unfinished, a cookie set by the page names the session's mark
 // (from /api/auth/me; not a credential), so a reload or another tab shows
 // "Not signed out yet" and finishes it instead of opening the live mailbox. A
 // cookie, not localStorage: it works whenever the session cookie works, and
 // every tab sees it. The mark tells one sign-in from the next, the same
-// person's included, so the flag never signs out a later sign-in. It holds a
-// list: each sign-out adds its own mark and removes only that one, so a late
-// answer about one session never drops another's unfinished sign-out, which
-// another tab may have started meanwhile.
+// person's included, so the flag never signs out a later sign-in. Each mark
+// is its own cookie (kypost_signout_<mark>=1): a sign-out sets and clears only
+// its own, so tabs signing out at once never rewrite, or lose, each other's.
 // On HTTPS the name carries the __Host- prefix: only this origin, over HTTPS,
 // at Path=/, can set it, so a neighbouring subdomain cannot plant or shadow it.
-// ponytail: tabs read and rewrite the list without a lock; two sign-outs in
-// the same instant could drop one mark (that tab then opens on reload instead
-// of finishing). Web Locks around the rewrite would be the upgrade.
 // The longest a session lives (backend sessionMaxLifetime).
 const FLAG_MAX_AGE = 7 * 24 * 60 * 60;
+// More than this, and a new sign-out drops the others' (sessions long gone).
 const FLAG_MAX_MARKS = 8;
 const isMark = (m: string) => /^[0-9a-f]+$/.test(m);
-const flagName = () => (window.location.protocol === "https:" ? "__Host-kypost_signout" : "kypost_signout");
+const flagPrefix = () => (window.location.protocol === "https:" ? "__Host-kypost_signout_" : "kypost_signout_");
 
-/** The marks of this browser's unfinished sign-outs, oldest first. */
+/** The marks of this browser's unfinished sign-outs. */
 export function signOutFlags(): string[] {
-  const prefix = `${flagName()}=`;
-  const cookie = document.cookie.split("; ").find((c) => c.startsWith(prefix));
-  return cookie ? cookie.slice(prefix.length).split(".").filter(isMark) : [];
+  const prefix = flagPrefix();
+  return document.cookie.split("; ").filter((c) => c.startsWith(prefix)).map((c) => c.slice(prefix.length, c.indexOf("="))).filter(isMark);
 }
 
-function writeFlags(marks: string[]) {
+function writeFlag(mark: string, maxAge: number) {
   const secure = window.location.protocol === "https:" ? "; Secure" : "";
-  document.cookie = `${flagName()}=${marks.join(".")}; Path=/; Max-Age=${marks.length ? FLAG_MAX_AGE : 0}; SameSite=Strict${secure}`;
+  document.cookie = `${flagPrefix()}${mark}=1; Path=/; Max-Age=${maxAge}; SameSite=Strict${secure}`;
 }
 
 export function setSignOutFlag(mark: string) {
-  if (isMark(mark)) writeFlags([...signOutFlags().filter((m) => m !== mark), mark].slice(-FLAG_MAX_MARKS));
+  if (!isMark(mark)) return;
+  writeFlag(mark, FLAG_MAX_AGE);
+  const marks = signOutFlags();
+  if (marks.length > FLAG_MAX_MARKS) marks.filter((m) => m !== mark).forEach(clearSignOutFlag);
 }
 
 /** Drops mark only; another sign-out's mark stays. */
 export function clearSignOutFlag(mark: string) {
-  const marks = signOutFlags();
-  if (marks.includes(mark)) writeFlags(marks.filter((m) => m !== mark));
+  if (isMark(mark)) writeFlag(mark, 0);
 }
 
 export type SignOutResult = "signedOut" | "refused" | "notYet";
