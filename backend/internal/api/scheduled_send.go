@@ -549,8 +549,12 @@ func (s *Server) runScheduled(ctx context.Context, key []byte, row state.Schedul
 	}
 	if next == state.ScheduledWaiting {
 		// Another failure keeps an earlier quota or paused reason, never the
-		// stale one, so its longer window ends with the stale cache.
-		if reason == "" && row.Reason != reasonStale {
+		// stale one, so its longer window ends with the stale cache. A stale cache
+		// opens that window only for a send nothing else ever held up: not after a
+		// quota or paused reason, nor a retry without one (next_attempt past the
+		// send time).
+		staleOnly := row.Reason == reasonStale || row.Reason == "" && row.NextAttempt <= row.SendAt
+		if reason == "" && row.Reason != reasonStale || reason == reasonStale && !staleOnly {
 			reason = row.Reason
 		}
 		current, err := s.globalStore.ScheduledNow(ctx, now())

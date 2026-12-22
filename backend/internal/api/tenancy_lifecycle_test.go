@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -213,11 +214,12 @@ func TestOrgStatusOnEverySurface(t *testing.T) {
 
 // A due scheduled send waits out an out-of-date org cache for six hours past its
 // send time, then returns to Drafts unsent; a status confirmed meanwhile, or any
-// other failure, keeps the one-hour window.
+// other failure, before or after, keeps the one-hour window.
 func TestScheduledSendWaitsOutStaleOrg(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		outage   time.Duration
+		before   string // holds it up until ten minutes before the hour, when the cache is stale
 		then     string // half an hour in: "suspended" (confirmed) or "unreadable" (cache)
 		outbox   bool   // only the outbox, on its own clock, finds the cache stale
 		want     string
@@ -228,6 +230,9 @@ func TestScheduledSendWaitsOutStaleOrg(t *testing.T) {
 		{name: "2 hour outage seen by the outbox", outage: 2 * time.Hour, outbox: true, want: "queued", wantWhy: "handed to the outbox for delivery"},
 		{name: "7 hour outage", outage: 7 * time.Hour, want: "returned", wantWhy: reasonLateOrg, returned: scheduledStaleWindow},
 		{name: "confirmed suspended", outage: 2 * time.Hour, then: "suspended", want: "returned", wantWhy: reasonHeld, returned: scheduledRetryWindow},
+		{name: "quota first", outage: 2 * time.Hour, before: "quota", want: "returned", wantWhy: reasonQuota, returned: scheduledRetryWindow},
+		{name: "suspended first", outage: 2 * time.Hour, before: "suspended", want: "returned", wantWhy: reasonHeld, returned: scheduledRetryWindow},
+		{name: "unreadable first", outage: 2 * time.Hour, before: "unreadable", want: "returned", wantWhy: reasonLate, returned: scheduledRetryWindow},
 		{name: "then the cache unreadable", outage: 2 * time.Hour, then: "unreadable", want: "returned", wantWhy: reasonLate, returned: scheduledRetryWindow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -275,9 +280,29 @@ func TestScheduledSendWaitsOutStaleOrg(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			polled("active", at.Add(-tenancy.StaleAfter-time.Minute))
+			stale := at.Add(-tenancy.StaleAfter - time.Minute)
+			polled("active", stale)
+			switch tc.before {
+			case "quota": // the row a quota refusal leaves, due again at 50 minutes
+				if _, err := global.Exec(`UPDATE scheduled_sends SET reason = ?, next_attempt = ? WHERE id = ?`, reasonQuota, at.Add(50*time.Minute).Unix(), id); err != nil {
+					t.Fatal(err)
+				}
+			case "suspended":
+				polled("suspended", now)
+			case "unreadable":
+				if _, err := db.Exec(`ALTER TABLE orgs RENAME TO orgs_away`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			for d := time.Duration(0); d < tc.outage; d += scheduledRetryDelay {
 				switch {
+				case tc.before != "" && d == 50*time.Minute:
+					if tc.before == "unreadable" {
+						if _, err := db.Exec(`ALTER TABLE orgs_away RENAME TO orgs`); err != nil {
+							t.Fatal(err)
+						}
+					}
+					polled("active", stale)
 				case tc.then == "suspended" && d == 30*time.Minute:
 					polled("suspended", at.Add(d))
 				case tc.then == "unreadable" && d == 30*time.Minute:
@@ -299,6 +324,9 @@ func TestScheduledSendWaitsOutStaleOrg(t *testing.T) {
 				why := reasonStale
 				if d >= 30*time.Minute {
 					why = map[string]string{"": reasonStale, "suspended": reasonHeld, "unreadable": ""}[tc.then]
+				}
+				if tc.before != "" { // kept once the cache is stale
+					why = map[string]string{"quota": reasonQuota, "suspended": reasonHeld, "unreadable": ""}[tc.before]
 				}
 				if row.Status != state.ScheduledWaiting || row.Reason != why {
 					t.Fatalf("%v past send time: %s %q, want waiting %q", d, row.Status, row.Reason, why)
@@ -453,6 +481,127 @@ func TestAccountStandingRefusalsFirst(t *testing.T) {
 	}
 	if _, err := (&Server{}).accountStanding(users.User{Active: true}, true, nil, nil); err != nil {
 		t.Errorf("single mode refused an account without an org: %v", err)
+	}
+}
+
+// A paired device and an agent token get every known refusal at once, a stale or
+// unreadable org cache or not; the cache alone is "try again later".
+func TestDeviceAndAgentRefusalsBeforeStaleCache(t *testing.T) {
+	srv, idp, db := nativeMultiSSOServer(t)
+	alice := provisionMember(t, srv, db, "alice", orgA)
+	ex, rec := nativeStartAndExchange(t, srv, idp, hostedClaims(true), testKeyringPK(t), "198.51.100.90:1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exchange: %d %s", rec.Code, rec.Body)
+	}
+	plainID, plainSecret := pairNativeDevice(t, srv, alice.ID, "plain-device")
+	_, agentToken := seedAgentToken(t, srv, alice.ID, state.AgentScopeRead, time.Now())
+	store, err := srv.userStore(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssoDevice, ok, err := store.GetNativeDevice(ex.DeviceID)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	usersPath := filepath.Join(srv.configDir, "users.json")
+	usersFile, err := os.ReadFile(usersPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// account changes one field of alice's stored record.
+	account := func(field string, value any) func(*testing.T) {
+		return func(t *testing.T) {
+			var file map[string]any
+			if err := json.Unmarshal(usersFile, &file); err != nil {
+				t.Fatal(err)
+			}
+			for _, u := range file["users"].([]any) {
+				if u := u.(map[string]any); u["id"] == alice.ID {
+					u[field] = value
+				}
+			}
+			raw, err := json.Marshal(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(usersPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const live = time.Duration(1) // no refusal
+	for _, c := range []struct {
+		name       string
+		set        func(*testing.T)
+		sso, plain time.Duration
+		mcp        int
+	}{
+		{"none", func(*testing.T) {}, live, live, 0},
+		{"deactivated", account("active", false), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
+		{"no org", account("orgId", ""), retryAfterDeviceRevoked, 0, http.StatusUnauthorized},
+		{"link revoked", account("ssoLinkRevokedAt", 1), retryAfterDeviceRevoked, 0, 0},
+		{"password change owed", account("mustChangePassword", true), 0, 0, 0},
+		{"administrator", account("role", users.RoleAdmin), live, live, http.StatusForbidden},
+		{"sign-in expired", func(t *testing.T) {
+			d := ssoDevice
+			d.ExpiresAt = time.Now().Add(-time.Hour).Unix()
+			if err := store.UpsertNativeDeviceByID(d); err != nil {
+				t.Fatal(err)
+			}
+		}, retryAfterSessionExpired, live, 0},
+	} {
+		for _, cache := range []string{"fresh", "stale", "unreadable"} {
+			t.Run(c.name+"/"+cache, func(t *testing.T) {
+				setOrg(t, db, orgA, "active", true, `{}`)
+				t.Cleanup(func() {
+					if err := errors.Join(os.WriteFile(usersPath, usersFile, 0o600), store.UpsertNativeDeviceByID(ssoDevice)); err != nil {
+						t.Fatal(err)
+					}
+				})
+				c.set(t)
+				switch cache {
+				case "stale":
+					agePoll(t, db, orgA, tenancy.StaleAfter+time.Minute)
+				case "unreadable":
+					if _, err := db.Exec(`ALTER TABLE orgs RENAME TO orgs_away`); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						if _, err := db.Exec(`ALTER TABLE orgs_away RENAME TO orgs`); err != nil {
+							t.Fatal(err)
+						}
+					})
+				}
+				for _, d := range []struct {
+					name, id, secret string
+					want             time.Duration
+				}{{"SSO", ex.DeviceID, ex.DeviceSecret, c.sso}, {"plain", plainID, plainSecret, c.plain}} {
+					req := httptest.NewRequest(http.MethodGet, "/api/contacts", nil)
+					setDeviceHeaders(req, d.id, d.secret)
+					_, _, _, ok, retry := srv.deviceAuthSnapshot(req)
+					want, wantOK := d.want, d.want == live && cache == "fresh"
+					if d.want == live {
+						want = 0
+						if cache != "fresh" {
+							want = retryAfterKDFBusy
+						}
+					}
+					if ok != wantOK || retry != want {
+						t.Errorf("%s device: ok %v retry %v, want ok %v retry %v", d.name, ok, retry, wantOK, want)
+					}
+				}
+				want := c.mcp
+				if want == 0 {
+					want = http.StatusOK
+					if cache != "fresh" {
+						want = http.StatusServiceUnavailable
+					}
+				}
+				if w := rawMCP(t, srv, listToolsRPC, bearerHeader(agentToken)); w.Code != want {
+					t.Errorf("mcp: %d %s, want %d", w.Code, w.Body, want)
+				}
+			})
+		}
 	}
 }
 
