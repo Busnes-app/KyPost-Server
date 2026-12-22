@@ -51,7 +51,28 @@ export interface PgpEngine {
   dearmor(armored: string): Promise<Uint8Array>;
 }
 
+export class PgpEngineLoadError extends Error {
+  constructor() {
+    super("The encryption engine could not load. Check your connection and reload the page.");
+    this.name = "PgpEngineLoadError";
+  }
+}
+
+/**
+ * The engine's module, fetched on first use. Every dynamic import of it goes
+ * through here, so a fetch that fails (offline, or a tab older than the
+ * deploy whose chunk is gone) is the same error as a failed engine load. A
+ * failure is not remembered: the next call fetches again.
+ */
+export async function engineModule(): Promise<typeof import("./pgpEngineWasm")> {
+  try {
+    return await import("./pgpEngineWasm");
+  } catch {
+    throw new PgpEngineLoadError();
+  }
+}
+
 /** The browser's engine. Loads the module on first use, not before. */
 export async function pgpEngine(): Promise<PgpEngine> {
-  return (await import("./pgpEngineWasm")).wasmEngine;
+  return (await engineModule()).wasmEngine;
 }
