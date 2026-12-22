@@ -3,7 +3,6 @@ package mfa
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -119,11 +118,8 @@ func (s *Store) consumePushRow(id, secret string) (string, error) {
 	if !ok {
 		return "", ErrChallengeNotFound
 	}
-	if subtle.ConstantTimeCompare([]byte(secretDigest(secret)), []byte(ch.FinishSecret)) != 1 {
-		return "", ErrChallengeNotFound
-	}
-	if ch.PushStatus != PushApproved {
-		return "", ErrPushNotApproved
+	if _, err := pushApproval(ch, secretDigest(secret)); err != nil {
+		return "", err
 	}
 	if took, err := s.rows.TakeChallenge(ctx, rowKey(id), old); err != nil || !took {
 		return "", ErrChallengeNotFound

@@ -31,7 +31,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
-	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -545,10 +544,10 @@ func (s *Server) handleNativeOIDCExchange(w http.ResponseWriter, r *http.Request
 	}
 
 	user, err := s.resolveSSOUser(w, settings, claims, false)
-	if err != nil {
+	if err != nil && !errors.Is(err, errAccountInactive) {
 		return // resolveSSOUser wrote the response
 	}
-	if !user.Active {
+	if err != nil {
 		writeNativeError(w, http.StatusForbidden, "account_disabled")
 		return
 	}
@@ -826,26 +825,20 @@ func (s *Server) withNativeSetupAuth(nativeHandler, cookieHandler http.HandlerFu
 			writeUnavailable(w)
 			return
 		}
-		orgErr := error(nil)
+		// As currentUser: only a definite refusal ends the setup session; a
+		// temporary one is 503 with it kept.
+		temporary, standing := false, uerr
 		if uerr == nil {
-			orgErr = s.orgServe(r.Context(), u.OrgID)
+			temporary, standing = s.accountStanding(u, true, s.orgServe(r.Context(), u.OrgID), s.requireAccountRestoreReleased(u))
 		}
-		// As currentUser: an unknown org state (unreadable or stale cache) or an unreadable
-		// hold marker is temporary, 503 with the setup session kept; only a definite
-		// refusal ends it.
-		orgUnknown := orgErr != nil && (!errors.Is(orgErr, tenancy.ErrNotServed) || errors.Is(orgErr, tenancy.ErrStale))
-		var restoreErr error
-		if uerr == nil {
-			restoreErr = s.requireAccountRestoreReleased(u)
-		}
-		ssoStale := sess.SSO.Subject == "" || u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch
-		if uerr != nil || !u.Active || ssoStale || errors.Is(restoreErr, sso.ErrNativeRestoreHold) || u.OrgID == "" || orgErr != nil && !orgUnknown ||
+		ssoStale := sess.SSO.Subject == "" || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch
+		if uerr != nil || ssoStale || standing != nil && !temporary || u.OrgID == "" ||
 			sess.NativeSetupDeviceID == "" || sess.NativeSetupSecretHash == "" {
 			_ = s.dropSession(r.Context(), tok)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
-		if orgUnknown || restoreErr != nil {
+		if standing != nil {
 			writeUnavailable(w)
 			return
 		}

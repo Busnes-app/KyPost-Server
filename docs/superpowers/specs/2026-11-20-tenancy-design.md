@@ -1805,11 +1805,20 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     nothing is sent. Sign-in, an immediate send, the scheduling preflight and an org
     sender-block request answer `503` with `Retry-After`, never "sending is paused", an
     approval refusal or the payment text (`Gate.CheckExternal` returns `ErrStale` before
-    the payment check); a due scheduled send is retried with no reason shown, and an
-    out-of-office reply is skipped as `unavailable`. Sign-in answers the account's confirmed
-    refusals (a revoked link, a restore hold in place) before a stale cache, so a stale
-    cache never hides them; an unreadable hold marker is "try again" (`503`) at sign-in,
-    TOTP and push MFA, MCP and the PGP key link, and the session check. Password sign-in
+    the payment check). A due scheduled or held (Send delay) send waits, showing that
+    sending is temporarily unavailable, for up to six hours past its send time while the
+    stale cache is the only thing in its way (`scheduledStaleWindow`; any other failure
+    keeps the one-hour window), then returns to Drafts with the reason that it could not
+    be sent on time. An out-of-office reply is skipped as `unavailable`. One ruling,
+    `accountStanding` (`api/tenancy_lifecycle.go`), sorts the account at browser and device
+    sign-in, the second factor (TOTP, recovery code, push), and the session check (web,
+    export-only, native setup): everything known against it (deactivated, a restore hold
+    in place, a revoked link for an SSO credential, no org, an org known not served) is
+    answered before anything temporary (a stale or unreadable cache, an unreadable hold
+    marker), so a temporary state never hides a refusal (`TestAccountStandingRefusalsFirst`).
+    An unreadable hold marker is "try again" (`503`) at sign-in, TOTP and push MFA (the
+    approval is not used up, so the retry finishes), MCP and the PGP key link, and the
+    session check. Password sign-in
     keeps its uniform `401` there, so it stays no oracle for native accounts. Pickup links
     check no org status: a link holder reads a message already sent. An org whose last
     known state is not served answers as before.

@@ -434,13 +434,40 @@ func (s *Store) ConsumePushApproval(id, secret string) (string, error) {
 		delete(s.m, id)
 		return "", ErrChallengeNotFound
 	}
+	if _, err := pushApproval(ch, secret); err != nil {
+		return "", err
+	}
+	delete(s.m, id)
+	return ch.UserID, nil
+}
+
+// ApprovedPush is ConsumePushApproval's check alone: the challenge stays, so a
+// caller that cannot finish yet (try again later) can still redeem it.
+func (s *Store) ApprovedPush(id, secret string) (string, error) {
+	if s.rows != nil {
+		ctx, cancel := rowContext()
+		defer cancel()
+		ch, _, ok := s.loadRow(ctx, id)
+		if !ok {
+			return "", ErrChallengeNotFound
+		}
+		return pushApproval(ch, secretDigest(secret))
+	}
+	ch, ok := s.Get(id)
+	if !ok {
+		return "", ErrChallengeNotFound
+	}
+	return pushApproval(ch, secret)
+}
+
+// pushApproval is the user of an approved ch whose stored FinishSecret is secret.
+func pushApproval(ch Challenge, secret string) (string, error) {
 	if subtle.ConstantTimeCompare([]byte(secret), []byte(ch.FinishSecret)) != 1 {
 		return "", ErrChallengeNotFound
 	}
 	if ch.PushStatus != PushApproved {
 		return "", ErrPushNotApproved
 	}
-	delete(s.m, id)
 	return ch.UserID, nil
 }
 

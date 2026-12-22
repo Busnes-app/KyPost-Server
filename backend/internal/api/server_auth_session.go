@@ -27,7 +27,6 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
-	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -774,17 +773,13 @@ func (s *Server) handleMFATOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, err := s.users.Get(ch.UserID)
-	restoreErr := error(nil)
-	if err == nil && u.Active {
-		restoreErr = s.requireAccountRestoreReleased(u)
-	}
-	if err == nil && u.Active && restoreErr != nil && !errors.Is(restoreErr, sso.ErrNativeRestoreHold) {
-		s.mfaLockout.cancelAttempt(strike) // an unreadable hold marker: try again later
+	u, temporary, err := s.secondFactorStanding(r.Context(), ch.UserID)
+	if temporary {
+		s.mfaLockout.cancelAttempt(strike) // nothing is known against it yet: try again later
 		writeTryLater(w)
 		return
 	}
-	if err != nil || !u.Active || restoreErr != nil || !u.TOTPEnabled || u.TOTPSecretEnc == "" {
+	if err != nil || !u.TOTPEnabled || u.TOTPSecretEnc == "" {
 		// The account changed underneath the challenge; no code was offered,
 		// so the strike tryAttempt reserved goes back.
 		s.mfaLockout.cancelAttempt(strike)
@@ -868,17 +863,13 @@ func (s *Server) handleMFARecoveryCode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many attempts, try again later", http.StatusTooManyRequests)
 		return
 	}
-	u, err := s.users.Get(ch.UserID)
-	restoreErr := error(nil)
-	if err == nil && u.Active {
-		restoreErr = s.requireAccountRestoreReleased(u)
-	}
-	if err == nil && u.Active && restoreErr != nil && !errors.Is(restoreErr, sso.ErrNativeRestoreHold) {
-		s.mfaLockout.cancelAttempt(strike) // an unreadable hold marker: try again later
+	u, temporary, err := s.secondFactorStanding(r.Context(), ch.UserID)
+	if temporary {
+		s.mfaLockout.cancelAttempt(strike) // nothing is known against it yet: try again later
 		writeTryLater(w)
 		return
 	}
-	if err != nil || !u.Active || restoreErr != nil || !u.TOTPEnabled {
+	if err != nil || !u.TOTPEnabled {
 		s.mfaLockout.cancelAttempt(strike)
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
@@ -1536,24 +1527,18 @@ func (s *Server) currentUser(r *http.Request) (AuthContext, bool, error) {
 
 	// An SSO session lives only as long as the link and the trust settings it
 	// was minted under.
-	ssoStale := sess.SSO.Subject != "" && (u.SSOLinkRevoked() || u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
-	// Multi mode: the account's org must be served now (tenancy design "Org status"). Only
-	// a definite refusal ends the session: an org not served, or a restore hold in place.
-	// An org cache that cannot be read or is too old (tenancy.ErrStale), or a hold marker
-	// that cannot be read, is temporary: 503, and the session stays.
-	orgUnknown := orgErr != nil && (!errors.Is(orgErr, tenancy.ErrNotServed) || errors.Is(orgErr, tenancy.ErrStale))
-	held := errors.Is(restoreErr, sso.ErrNativeRestoreHold)
-	if uErr != nil || !u.Active || ssoStale || held || s.multiTenant() && u.OrgID == "" || orgErr != nil && !orgUnknown {
+	ssoStale := sess.SSO.Subject != "" && (u.SSOSub != sess.SSO.Subject || sess.SSOEpoch != epoch)
+	// Only a definite refusal ends the session (accountStanding); a temporary
+	// one is 503, and the session stays.
+	temporary, standing := s.accountStanding(u, sess.SSO.Subject != "", orgErr, restoreErr)
+	if uErr != nil || ssoStale || standing != nil && !temporary {
 		if derr := s.dropSession(r.Context(), cookie.Value); derr != nil {
 			return AuthContext{}, false, derr
 		}
 		return AuthContext{}, false, nil
 	}
-	if orgUnknown {
-		return AuthContext{}, false, orgErr
-	}
-	if restoreErr != nil {
-		return AuthContext{}, false, restoreErr
+	if standing != nil {
+		return AuthContext{}, false, standing
 	}
 
 	// Sliding idle window for active users; IssuedAt is deliberately carried

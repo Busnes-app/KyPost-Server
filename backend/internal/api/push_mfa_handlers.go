@@ -14,8 +14,8 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mfa"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
-	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 // approverDevices returns the devices the owner flagged MFAApprover. There is
@@ -369,25 +369,27 @@ func (s *Server) handlePushFinish(w http.ResponseWriter, r *http.Request) {
 	if ch, ok := s.mfaChallenges.Get(strings.TrimSpace(req.ChallengeID)); ok {
 		fence = ch.Fence
 	}
-	userID, err := s.mfaChallenges.ConsumePushApproval(strings.TrimSpace(req.ChallengeID), strings.TrimSpace(req.FinishSecret))
+	id, secret := strings.TrimSpace(req.ChallengeID), strings.TrimSpace(req.FinishSecret)
+	// The account is ruled on before the approval is used up, so a "try again
+	// later" leaves it for the retry; a refusal uses it up.
+	userID, err := s.mfaChallenges.ApprovedPush(id, secret)
+	var u users.User
+	if err == nil {
+		var temporary bool
+		var standing error
+		if u, temporary, standing = s.secondFactorStanding(r.Context(), userID); temporary {
+			writeTryLater(w)
+			return
+		}
+		if _, err = s.mfaChallenges.ConsumePushApproval(id, secret); err == nil {
+			err = standing
+		}
+	}
 	if err != nil {
 		if errors.Is(err, mfa.ErrPushNotApproved) {
 			http.Error(w, "challenge not approved", http.StatusConflict)
 			return
 		}
-		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
-		return
-	}
-	u, err := s.users.Get(userID)
-	if err == nil && u.Active {
-		if rerr := s.requireAccountRestoreReleased(u); rerr != nil && !errors.Is(rerr, sso.ErrNativeRestoreHold) {
-			writeTryLater(w) // an unreadable hold marker: try again later
-			return
-		} else if rerr != nil {
-			err = rerr
-		}
-	}
-	if err != nil || !u.Active {
 		http.Error(w, "invalid or expired challenge", http.StatusUnauthorized)
 		return
 	}

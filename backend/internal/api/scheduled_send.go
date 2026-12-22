@@ -36,6 +36,10 @@ const (
 	scheduledMinLead     = time.Minute
 	scheduledMaxLead     = 366 * 24 * time.Hour
 	scheduledRetryWindow = time.Hour
+	// While an out-of-date organisation cache is the only thing in the way, a
+	// due message waits this long instead: an outage of the org service is
+	// waited out, but mail half a day late often no longer fits.
+	scheduledStaleWindow = 6 * time.Hour
 	scheduledRetryDelay  = 5 * time.Minute
 	// Short enough that a Send delay ends close to its countdown.
 	scheduledSweepInterval = 5 * time.Second
@@ -68,6 +72,8 @@ const (
 	reasonFull     = "the mailbox is full"
 	reasonPoolFull = "your organisation's storage is full"
 	reasonLate     = "it could not be sent within an hour of its send time"
+	reasonStale    = "waiting: sending is temporarily unavailable; it returns to Drafts if it cannot be sent within six hours of its send time"
+	reasonLateOrg  = "it could not be sent on time: sending was temporarily unavailable for six hours after its send time"
 	reasonLost     = "the scheduled message could not be opened; nothing was sent"
 	reasonGone     = "the account was removed; nothing was sent"
 	reasonNoDraft  = "it could not be saved to Drafts for a week; nothing was sent"
@@ -514,33 +520,49 @@ func (s *Server) runScheduled(ctx context.Context, key []byte, row state.Schedul
 		move("failed", reasonLost, 0)
 		return
 	}
-	deadline := time.Unix(row.SendAt, 0).Add(scheduledRetryWindow)
-	// A row held for quota keeps saying so, through to its return.
-	late := reasonLate
-	if row.Reason == reasonQuota || row.Reason == reasonHeld {
-		late = row.Reason
+	// The waiting reason sets the window: six hours only while the last attempt
+	// found an out-of-date org cache and nothing else in the way.
+	deadline := func(reason string) time.Time {
+		if reason == reasonStale {
+			return time.Unix(row.SendAt, 0).Add(scheduledStaleWindow)
+		}
+		return time.Unix(row.SendAt, 0).Add(scheduledRetryWindow)
 	}
-	next, reason := state.ScheduledReturning, late
+	// A row held for quota keeps saying so, through to its return.
+	late := func(reason string) string {
+		switch reason {
+		case reasonQuota, reasonHeld:
+			return reason
+		case reasonStale:
+			return reasonLateOrg
+		}
+		return reasonLate
+	}
+	next, reason := state.ScheduledReturning, late(row.Reason)
 	current, err := s.globalStore.ScheduledNow(ctx, now())
 	if err != nil {
 		move(state.ScheduledWaiting, row.Reason, scheduledRetryDelay)
 		return
 	}
-	if !current.After(deadline) {
+	if !current.After(deadline(row.Reason)) {
 		next, reason = s.dispatchScheduled(ctx, j, now)
 	}
 	if next == state.ScheduledWaiting {
-		reason = cmp.Or(reason, row.Reason)
+		// Another failure keeps an earlier quota or paused reason, never the
+		// stale one, so its longer window ends with the stale cache.
+		if reason == "" && row.Reason != reasonStale {
+			reason = row.Reason
+		}
 		current, err := s.globalStore.ScheduledNow(ctx, now())
 		if err != nil {
 			move(state.ScheduledWaiting, reason, scheduledRetryDelay)
 			return
 		}
-		if retry := current.Add(scheduledRetryDelay); retry.Before(deadline) {
+		if retry := current.Add(scheduledRetryDelay); retry.Before(deadline(reason)) {
 			move(state.ScheduledWaiting, reason, scheduledRetryDelay)
 			return
 		}
-		next, reason = state.ScheduledReturning, cmp.Or(reason, reasonLate)
+		next, reason = state.ScheduledReturning, late(reason)
 	}
 	move(next, reason, 0)
 	if next == state.ScheduledReturning {
@@ -577,7 +599,7 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	case errors.Is(err, state.ErrSendTooLarge), errors.Is(err, state.ErrSendPaused), errors.As(err, new(*state.SuppressedError)):
 		return state.ScheduledReturning, err.Error()
 	case errors.Is(err, tenancy.ErrStale):
-		return retry, ""
+		return retry, reasonStale
 	case errors.Is(err, tenancy.ErrNotServed):
 		return retry, reasonHeld
 	case err != nil:
@@ -596,6 +618,10 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 			return "queued", "handed to the outbox for delivery"
 		case errors.Is(err, state.ErrSendQuota):
 			return retry, reasonQuota
+		case errors.Is(err, tenancy.ErrStale): // the outbox rechecks the org on its own clock
+			return retry, reasonStale
+		case errors.Is(err, tenancy.ErrNotServed):
+			return retry, reasonHeld
 		case sso.Refused(err), errors.Is(err, state.ErrSendTooLarge), errors.Is(err, state.ErrSendPaused), errors.As(err, new(*state.SuppressedError)):
 			return state.ScheduledReturning, err.Error()
 		case errors.Is(err, sso.ErrNativeOutboundStale):

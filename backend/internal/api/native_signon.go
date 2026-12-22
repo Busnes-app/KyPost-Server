@@ -89,10 +89,10 @@ func (s *Server) admitNativeSignOn(ctx context.Context, w http.ResponseWriter, c
 	} else if err == nil && s.nativeSignOnAfterAdmit != nil {
 		s.nativeSignOnAfterAdmit()
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errAccountInactive) {
 		return nil, "", sso.SessionIdentity{}, false // resolveSSOUser wrote the response
 	}
-	if !user.Active {
+	if err != nil {
 		http.Error(w, "Access denied: your "+brand.Name()+" account is deactivated.", http.StatusForbidden)
 		return nil, "", sso.SessionIdentity{}, false
 	}
