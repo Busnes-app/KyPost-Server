@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,9 +38,12 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 		}
 		return o, &asked
 	}
+	// A client that hangs up says so before its socket closes: a handler that then went on
+	// could still complete the answer, so a stalled one ends the connection instead.
 	stall := func(r *http.Request, d time.Duration) {
 		select {
 		case <-r.Context().Done():
+			panic(http.ErrAbortHandler)
 		case <-time.After(d):
 		}
 	}
@@ -96,5 +100,29 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 	defer cancel()
 	if _, err := o.ReadBody(gone, "kypost/cells/cell-a/probe/x", 12); !errors.Is(err, context.DeadlineExceeded) || asked.Load() != 1 {
 		t.Fatalf("a caller that left: asked %d times: %v", asked.Load(), err)
+	}
+
+	// The key service reports a time-out in its own words. That is asked again too, but not
+	// its refusal, nor a body that isn't authentic.
+	errKey := errors.New("key service: request failed")
+	sealed := BodyPrefix(DefaultAppPrefix, "cell-a", "0d6c8d5e-5f4e-4c1a-9a43-6f2b1c0e7a01", "box") + strings.Repeat("0", 32)
+	for name, tc := range map[string]struct {
+		stalls bool
+		asked  int32
+		fails  error
+	}{"the key stalls": {true, 2, errObject}, "the key is refused": {false, 1, errKey}} {
+		o, asked := bucket(t, func(_ int32, w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
+		o.key = func(ctx context.Context, _ string) ([]byte, error) {
+			if asked.Load() == 2 {
+				return make([]byte, 32), nil
+			}
+			if tc.stalls {
+				<-ctx.Done()
+			}
+			return nil, errKey
+		}
+		if _, err := o.ReadBody(context.Background(), sealed, int64(len(body))); !errors.Is(err, tc.fails) || asked.Load() != tc.asked {
+			t.Fatalf("%s: asked %d times: %v", name, asked.Load(), err)
+		}
 	}
 }
