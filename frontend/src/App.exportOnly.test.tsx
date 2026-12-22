@@ -5,16 +5,17 @@ import { MemoryRouter } from "react-router";
 // Hosted mode, while the account's organisation is scheduled for deletion: an export-only
 // session sees only the export page, and the app asks the server for nothing but the export.
 
-const { getJSON, bound } = vi.hoisted(() => ({ getJSON: vi.fn(), bound: [] as string[] }));
+const { getJSON, postJSON, bound } = vi.hoisted(() => ({ getJSON: vi.fn(), postJSON: vi.fn(async () => ({})), bound: [] as string[] }));
 vi.mock("./api/client", () => ({
   getJSON: (url: string) => getJSON(url),
-  postJSON: async () => ({}),
+  postJSON: () => postJSON(),
   putJSON: async () => ({}),
   deleteJSON: async () => ({}),
   HttpError: class HttpError extends Error {
     status = 0;
     body: unknown = null;
   },
+  isSessionChanged: (e: unknown) => (e as { sessionChanged?: boolean }).sessionChanged === true,
   toErrorMessage: (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback),
   selectMailbox: () => {},
   bindSessionUser: (id: string) => bound.push(id) > 0,
@@ -33,6 +34,10 @@ import { App } from "./App";
 afterEach(() => {
   cleanup();
   getJSON.mockReset();
+  postJSON.mockReset();
+  postJSON.mockImplementation(async () => ({}));
+  wipeSeedByScan.mockClear();
+  forgetHostedKeyring.mockClear();
 });
 
 describe("App for an export-only session", () => {
@@ -56,8 +61,8 @@ describe("App for an export-only session", () => {
     expect(await screen.findByRole("option", { name: "INBOX" })).toBeTruthy();
     const asked = new Set(getJSON.mock.calls.map(([u]) => u as string));
     expect([...asked].sort()).toEqual(["/api/auth/me", "/api/export/folders", "/api/mailboxes"]);
-    // Signed out everywhere else: its writes name no account.
-    expect(bound).toEqual([""]);
+    // Its requests name its account, so its sign-out cannot end another's session.
+    expect(bound).toEqual(["u1"]);
   });
 
   it("forgets the hosted key and wipes a held sign-in seed on sign-out", async () => {
@@ -77,6 +82,29 @@ describe("App for an export-only session", () => {
     await waitFor(() => expect(assign).toHaveBeenCalledWith("/login"));
     expect(wipeSeedByScan).toHaveBeenCalledTimes(1);
     expect(forgetHostedKeyring).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the other account's session, key and seed when its sign-out is refused", async () => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign });
+    getJSON.mockImplementation(async (url: string) => {
+      if (url === "/api/auth/me") return { authenticated: true, userId: "u1", role: "user", ssoSession: true, exportOnly: true };
+      if (url === "/api/mailboxes") return { mailboxes: [] };
+      return { folders: [] };
+    });
+    postJSON.mockImplementation(async () => { throw Object.assign(new Error("refused"), { sessionChanged: true }); });
+    render(
+      <MemoryRouter initialEntries={["/settings/account?tab=export"]}>
+        <App />
+      </MemoryRouter>
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(postJSON).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(assign).not.toHaveBeenCalled();
+    expect(wipeSeedByScan).not.toHaveBeenCalled();
+    expect(forgetHostedKeyring).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
   });
 });

@@ -1,5 +1,6 @@
 import { AuthContext, type AuthState } from "../auth";
-import { postJSON } from "../api/client";
+import { isSessionChanged, postJSON } from "../api/client";
+import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { forgetHostedKeyring, wipeSeedByScan } from "../lib/hostedKeyring";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
@@ -14,11 +15,14 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   async function signOut() {
     try {
       await postJSON<{ ok: boolean }>("/api/auth/logout", {});
-    } finally {
-      // The hosted key and any held sign-in seed go with the session, as on the main sign-out.
-      await Promise.all([forgetHostedKeyring(), wipeSeedByScan()]).catch(() => {});
-      window.location.assign("/login");
+    } catch (e) {
+      // Refused: another tab signed this browser in as someone else. Their
+      // session, key and sign-in seed stay; SessionMovedNotice offers Reload.
+      if (isSessionChanged(e)) return;
     }
+    // The hosted key and any held sign-in seed go with the session, as on the main sign-out.
+    await Promise.all([forgetHostedKeyring(), wipeSeedByScan()]).catch(() => {});
+    window.location.assign("/login");
   }
   return (
     <main className="ky-auth">
@@ -29,6 +33,7 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
           <h1>{APP_NAME}</h1>
         </div>
         <div className="ky-auth-card">
+          <SessionMovedNotice />
           <div role="status">
             <h2>This account is being deleted</h2>
             <p>Download a copy of your mail now. When the deletion completes, it cannot be recovered. Nothing else in {APP_NAME} is available.</p>

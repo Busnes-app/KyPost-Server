@@ -19,6 +19,9 @@ vi.mock("./lib/pgpSession", () => ({
 }));
 
 // Two of the places that read /api/auth/me again while the app is open.
+const { wipeSeedByScan } = vi.hoisted(() => ({ wipeSeedByScan: vi.fn(async () => {}) }));
+vi.mock("./lib/hostedKeyring", async (original) => ({ ...(await original<object>()), wipeSeedByScan }));
+
 vi.mock("./pages/EncryptionSetupPage", () => ({
   EncryptionSetupPage: ({ onRefresh }: { onRefresh: () => Promise<void> }) => <button type="button" onClick={() => void onRefresh()}>Finish setup</button>,
 }));
@@ -42,9 +45,12 @@ beforeEach(() => {
   vi.resetModules(); // the client's binding is module state; each test starts a fresh tab
   me = asA;
   calls = [];
+  wipeSeedByScan.mockClear();
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     calls.push({ url, method: init?.method ?? "GET", headers: (init?.headers ?? {}) as Record<string, string>, body: String(init?.body ?? "") });
     if (url === "/api/auth/me") return json(200, me);
+    const who = ((init?.headers ?? {}) as Record<string, string>)["X-KyPost-User"];
+    if (who && who !== me.userId) return json(409, { error: "another account", sessionChanged: true });
     if (url === "/api/mailboxes") return json(200, { mailboxes: [] });
     if (url.startsWith("/api/inbox/folders")) return json(200, { folders: [] });
     return json(200, {});
@@ -97,4 +103,17 @@ it("signs out and in again as another account in the same tab", async () => {
   const { postJSON } = await import("./api/client");
   await postJSON("/api/mail/draft", {});
   expect(calls[calls.length - 1].headers["X-KyPost-User"]).toBe("user-b");
+});
+
+it("does not sign out the account another tab signed in, and keeps its sign-in seed", async () => {
+  me = { ...asA, encryptionSetup: undefined };
+  await renderApp("/read");
+  const signOut = (await screen.findAllByRole("button", { name: "Sign out" }, { timeout: 5000 }))[0];
+  me = asB; // another tab signs in as B; this one has not noticed yet
+  await userEvent.click(signOut);
+  expect((await screen.findAllByText(moved)).length).toBeGreaterThan(0);
+  const logout = calls.filter((c) => c.url === "/api/auth/logout");
+  expect(logout.every((c) => c.headers["X-KyPost-User"] === "user-a")).toBe(true);
+  expect(wipeSeedByScan).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
 });

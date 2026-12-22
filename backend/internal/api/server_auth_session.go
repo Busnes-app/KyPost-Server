@@ -1256,7 +1256,7 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		// The web client names its tab's account (X-KyPost-User) on every
-		// request outside /api/auth/. A tab whose cookie another tab replaced
+		// request but GET /api/auth/me. A tab whose cookie another tab replaced
 		// (a different sign-in in the same browser) can then neither write into
 		// the new account nor read its mail. Requests without the header
 		// (paired devices, CardDAV, older tabs) are unaffected.

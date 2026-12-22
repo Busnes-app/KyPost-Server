@@ -11,9 +11,9 @@ import (
 
 // A web tab names the account it is signed in as on every request. After another
 // tab in the same browser signs in as someone else, the cookie is the new
-// account's: a request from the old tab must be refused before it lands there
-// or reads from there, on withMailAuth routes (draft) and withAuth routes
-// (settings) alike. Requests naming the session's own account, or none, go through.
+// account's: a request from the old tab must be refused before it lands there,
+// reads from there or signs it out, on withMailAuth routes (draft) and withAuth
+// routes (settings, sign-out) alike. Requests naming the session's own account, or none, go through.
 func TestRequestsFromAnotherAccountsTabAreRefused(t *testing.T) {
 	f := newScheduledFixture(t, "250 queued")
 	request := func(method, path, user string, body any) *httptest.ResponseRecorder {
@@ -47,6 +47,10 @@ func TestRequestsFromAnotherAccountsTabAreRefused(t *testing.T) {
 	// A read too: a poll from the old tab must not show it the new account's mail.
 	if rec := request(http.MethodGet, "/api/mail/signatures", "someone-else", nil); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"sessionChanged":true`) {
 		t.Fatalf("a read from another account's tab: %d %s", rec.Code, rec.Body.String())
+	}
+	// Nor may it sign the new account out.
+	if rec := request(http.MethodPost, "/api/auth/logout", "someone-else", nil); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"sessionChanged":true`) {
+		t.Fatalf("sign-out from another account's tab: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := request(http.MethodGet, "/api/mail/signatures", f.userID, nil); rec.Code != http.StatusOK {
 		t.Fatalf("own read: %d %s", rec.Code, rec.Body.String())

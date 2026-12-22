@@ -1,7 +1,7 @@
 import { LoginLoader } from "./LoginLoader";
 import { type DragEvent, type MouseEvent as ReactMouseEvent, type ReactElement, lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
-import { bindSessionUser, deleteJSON, getJSON, HttpError, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, sessionMovedNow, toErrorMessage } from "./api/client";
+import { bindSessionUser, deleteJSON, getJSON, HttpError, isSessionChanged, onMailboxGone, postJSON, putJSON, selectedMailboxId, selectMailbox, sessionMovedNow, toErrorMessage } from "./api/client";
 import { AuthContext, type AuthState } from "./auth";
 import { ExportOnlyPage } from "./pages/ExportOnlyPage";
 import { AppRail, loadSuiteApps, type SuiteApp } from "./components/AppRail";
@@ -192,7 +192,7 @@ export function App() {
       setUnavailable(false);
       // Another account in this tab's cookie leaves the tab as it is, refused
       // and showing SessionMovedNotice, until it is reloaded.
-      if (!bindSessionUser(next.authenticated && !next.exportOnly ? (next.userId ?? "") : "")) {
+      if (!bindSessionUser(next.authenticated ? (next.userId ?? "") : "")) {
         return false;
       }
       // Before the first render of a mail page, so its first request already follows the selection.
@@ -408,6 +408,7 @@ export function App() {
       window.location.reload();
       return;
     }
+    let refused = false;
     try {
       // Drop this browser's push subscription BEFORE the session goes away.
       // The DELETE route requires a live session, so doing it afterwards would
@@ -416,32 +417,41 @@ export function App() {
       // keep arriving on a shared browser indefinitely.
       await unsubscribeThisDevice();
       await postJSON<{ ok: boolean }>("/api/auth/logout", {});
+    } catch (e) {
+      // Refused (409): another tab has signed this browser in as someone else
+      // since this tab checked. Nothing is signed out or wiped, since that
+      // session and any sign-in seed it holds are the other account's; the
+      // tab is marked moved and shows SessionMovedNotice with Reload.
+      refused = isSessionChanged(e);
+      if (!refused) throw e;
     } finally {
-      chooseMailbox("");
-      setMailboxNotice("");
-      // Drop the unwrapped private key with the session. Leaving it in memory
-      // after logout would let the next person at this browser read mail.
-      clearPGPSession();
-      void forgetKeyring();
-      // A sign-in seed still held here (an abandoned or unfinished hosted
-      // sign-in) goes with the session too. Only on this explicit sign-out: a
-      // refused session can also be another tab mid sign-in, whose seed must last.
-      void wipeSeedByScan();
-      // Same reasoning for the security page's re-auth: it is keyed to the
-      // username, so a second sign-in as someone else could not inherit it, but
-      // signing back in as the SAME user within the window would have walked
-      // straight past a gate whose whole subject is who is sitting here.
-      clearReauth();
-      // Drop the autosaved compose buffer with the session, for the same
-      // reason: the next person at this browser must not read it.
-      if (auth?.userId) {
-        clearDraftSnapshot(auth.userId);
+      if (!refused) {
+        chooseMailbox("");
+        setMailboxNotice("");
+        // Drop the unwrapped private key with the session. Leaving it in memory
+        // after logout would let the next person at this browser read mail.
+        clearPGPSession();
+        void forgetKeyring();
+        // A sign-in seed still held here (an abandoned or unfinished hosted
+        // sign-in) goes with the session too. Only on this explicit sign-out: a
+        // refused session can also be another tab mid sign-in, whose seed must last.
+        void wipeSeedByScan();
+        // Same reasoning for the security page's re-auth: it is keyed to the
+        // username, so a second sign-in as someone else could not inherit it, but
+        // signing back in as the SAME user within the window would have walked
+        // straight past a gate whose whole subject is who is sitting here.
+        clearReauth();
+        // Drop the autosaved compose buffer with the session, for the same
+        // reason: the next person at this browser must not read it.
+        if (auth?.userId) {
+          clearDraftSnapshot(auth.userId);
+        }
+        // A held send's copy for reopening is the same kind of buffer. The
+        // server still holds and sends it.
+        compose.resetHeldSends();
+        bindSessionUser("");
+        setAuth({ authenticated: false, locallySignedOut: true });
       }
-      // A held send's copy for reopening is the same kind of buffer. The
-      // server still holds and sends it.
-      compose.resetHeldSends();
-      bindSessionUser("");
-      setAuth({ authenticated: false, locallySignedOut: true });
     }
   }
 

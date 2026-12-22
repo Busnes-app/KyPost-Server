@@ -162,9 +162,11 @@ async function requestResponse(path: string, init?: RequestInit, capturedCsrfTok
   // Names the account this tab is signed in as, so the server refuses the
   // request (409) when another tab has since signed this browser in as someone
   // else: no write lands in that account and no poll shows its mail here. A
-  // caller's own value (a send bound to who pressed Send) wins; the auth
-  // routes are how the account changes, so they are left alone.
-  if (sessionUser && !("X-KyPost-User" in headers) && !path.startsWith("/api/auth/")) {
+  // caller's own value (a send bound to who pressed Send) wins. Sign-out and
+  // the other /api/auth/ routes that act on the session carry it too, so an old
+  // tab cannot sign the new account out; the sign-in routes are public and
+  // ignore it, and /api/auth/me is how a tab learns who it is.
+  if (sessionUser && !("X-KyPost-User" in headers) && path !== "/api/auth/me") {
     headers["X-KyPost-User"] = sessionUser;
   }
   const response = await fetch(path, {

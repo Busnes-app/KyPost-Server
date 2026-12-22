@@ -163,9 +163,16 @@ describe("the account a write names", () => {
     expect(await userFor(() => getJSON("/api/inbox?limit=1"))).toBe("u1");
   });
 
-  it("leaves the auth routes, signed-out tabs and a caller's own value alone", async () => {
+  it("names it on sign-out and the other session routes, so an old tab cannot sign the new account out", async () => {
     bindSessionUser("u1");
-    expect(await userFor(() => postJSON("/api/auth/logout", {}))).toBeNull();
+    expect(await userFor(() => postJSON("/api/auth/logout", {}))).toBe("u1");
+    expect(await userFor(() => postJSON("/api/auth/step-up", {}))).toBe("u1");
+    expect(await userFor(() => getJSON("/api/auth/password"))).toBe("u1");
+  });
+
+  it("leaves /api/auth/me, signed-out tabs and a caller's own value alone", async () => {
+    bindSessionUser("u1");
+    expect(await userFor(() => getJSON("/api/auth/me"))).toBeNull();
     expect(await userFor(() => postJSON("/api/mail/send", {}, { "X-KyPost-User": "pressed-send-as" }))).toBe("pressed-send-as");
     bindSessionUser("");
     expect(await userFor(() => postJSON("/api/mail/draft", {}))).toBeNull();
