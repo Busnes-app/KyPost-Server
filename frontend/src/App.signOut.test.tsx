@@ -8,7 +8,8 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
-const { wipeForSignOut, finishSignOutWipe, forgetHostedKeyring, clearPGPSession, clearDraftSnapshot, compose, renders } = vi.hoisted(() => ({
+const { wipeForSignOut, finishSignOutWipe, forgetHostedKeyring, clearPGPSession, clearDraftSnapshot, compose, renders, custody } = vi.hoisted(() => ({
+  custody: { value: "other" },
   renders: [] as { userId?: string; subject: string; open: boolean }[], // what compose held in each App render
   compose: { current: null as null | ReturnType<typeof import("./hooks/useCompose").useCompose> },
   wipeForSignOut: vi.fn(async () => {}),
@@ -17,7 +18,7 @@ const { wipeForSignOut, finishSignOutWipe, forgetHostedKeyring, clearPGPSession,
   clearPGPSession: vi.fn(),
   clearDraftSnapshot: vi.fn((_userId: string) => {}),
 }));
-// Watched, and still clearing: closing compose stores the text, so the order counts.
+// Watched, and still clearing.
 vi.mock("./app/draftAutosave", async (original) => {
   const real = await original<typeof import("./app/draftAutosave")>();
   clearDraftSnapshot.mockImplementation(real.clearDraftSnapshot);
@@ -41,7 +42,7 @@ vi.mock("./lib/pgpSession", () => ({
   clearPGPSession,
   isClientProtected: () => false,
   isUnlocked: () => false,
-  pgpCustody: () => "other",
+  pgpCustody: () => custody.value,
   needsUnlock: () => false,
   accountAddress: () => "",
 }));
@@ -116,6 +117,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  custody.value = "other";
   cleanup();
   vi.unstubAllGlobals();
   window.sessionStorage.clear();
@@ -293,6 +295,20 @@ it("does not stay signed out over a live session: it reloads when the tab is sho
   });
   await waitFor(() => expect(reload).toHaveBeenCalled());
 });
+
+it("closes a message that can't be stored, without waiting or asking", async () => {
+  await renderApp();
+  expect(await screen.findByText("Mailbox open", {}, { timeout: 5000 })).toBeTruthy();
+  act(() => compose.current!.openComposeWindow());
+  act(() => compose.current!.setComposeSubject("Alice's unsent draft"));
+  custody.value = "unknown"; // the sign-out has just dropped the key
+  await act(() => compose.current!.closeComposeWindow());
+  expect(compose.current!.composeCloseBlocked).toBe("loading");
+  await signOut();
+  expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  expect(compose.current!.composeOpen).toBe(false);
+  expect(compose.current!.composeSubject).toBe("");
+}, 10000);
 
 const draftKeys = () => Object.keys(window.sessionStorage).filter((k) => /user-[ab]/.test(k));
 

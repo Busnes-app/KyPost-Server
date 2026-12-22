@@ -521,9 +521,10 @@ export function App() {
     compose.resetHeldSends();
     // An open compose window and its attachments close before the binding
     // goes, so nothing can show or autosave them under the next account.
-    compose.closeComposeWindow();
+    // Dropped, not closed: closing would wait for text it cannot store.
+    compose.trashComposeDraft();
     // Drop the autosaved compose buffer with the session: the next person at
-    // this browser must not read it. After the close, which stores the text.
+    // this browser must not read it.
     if (userId) {
       clearDraftSnapshot(userId);
     }

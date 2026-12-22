@@ -52,7 +52,8 @@ import {
   purgeExpiredDraftSnapshots,
   restoreNotice,
   saveDraftSnapshot,
-  sealStoredSnapshot
+  sealStoredSnapshot,
+  type DraftInput
 } from "../app/draftAutosave";
 import { useComposeDrive } from "./useComposeDrive";
 import { APP_NAME } from "../brand";
@@ -83,6 +84,20 @@ export type HeldSend = {
   late?: boolean;
   error?: string;
 };
+
+/** Why text could not be stored when Close was pressed. "kept": an earlier unsent draft holds the one place there is. */
+export type CloseBlocked = "loading" | "locked" | "failed" | "kept";
+
+/**
+ * The text of a message, for telling whether any was typed: the editor
+ * rewrites the markup and spacing of what it is given, so those don't count.
+ */
+function contentText({ to, cc, bcc, subject, body, attachments }: Omit<DraftInput, "mailbox" | "from" | "encrypt">): string {
+  const content = new DOMParser().parseFromString(body, "text/html").body;
+  return JSON.stringify([
+    to, cc, bcc, subject, content.textContent.replace(/\s+/g, ""), content.querySelectorAll("img").length, attachments.map((a) => [a.name, a.size])
+  ]);
+}
 
 /** A send started under a sign-in that has since changed; nothing was sent. */
 class SendSessionChanged extends Error {}
@@ -121,6 +136,14 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   const sendAfterUnlock = useRef<{ sendAt?: Date; driveChecked: boolean } | null>(null);
   // Set while this compose window leaves another mailbox's snapshot in place; autosave must not replace it.
   const composeSnapshotKept = useRef(false);
+  /**
+   * What the window held when it was opened, last stored, or saved to Drafts:
+   * closing loses nothing while it still holds that. encrypt is unset for a
+   * message as it was opened.
+   */
+  const composeSafe = useRef<{ text: string; encrypt?: boolean }>({ text: "" });
+  /** The newest close, and every reset: an older close still storing gives up. */
+  const closeRun = useRef(0);
   // composeOpen as of the last render, for callers holding an older closure.
   const composeOpenNow = useRef(false);
   // Opt-in: send keyless recipients a one-time pickup link rather than
@@ -137,6 +160,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   // Encrypt is ticked and Drafts would get a readable copy: what was refused.
   // Shown with "Set up a key" and "Turn off Encrypt" until one is done.
   const [composeEncryptBlocked, setComposeEncryptBlocked] = useState("");
+  // Close was pressed and the text could not be stored: why. The window stays
+  // open until it is stored or the user gives it up.
+  const [composeCloseBlocked, setComposeCloseBlocked] = useState<"" | CloseBlocked>("");
   const [composeSuccess, setComposeSuccess] = useState("");
   const [composeNotice, setComposeNotice] = useState("");
   const [composeAutosaveFailed, setComposeAutosaveFailed] = useState(false);
@@ -261,6 +287,10 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   }, [composeOpen, composeHtmlBody, quillCtor, quillHost]);
 
   function resetComposeForm() {
+    closeRun.current += 1;
+    autosaveRun.current += 1;
+    composeSafe.current = { text: "" };
+    setComposeCloseBlocked("");
     stopSignature();
     sendAfterUnlock.current = null;
     setComposeFrom("");
@@ -359,9 +389,9 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   // composeHtmlBody: the editor writes through onChange, so on a hard crash
   // the last keystrokes may not have reached React state yet — which is
   // precisely the moment this exists for.
-  function autosaveNow() {
+  async function autosaveNow(): Promise<"saved" | "skipped" | "failed"> {
     autosavePending.current = false;
-    if (!composeOpen || !userId || composeSnapshotKept.current) return;
+    if (!composeOpen || !userId || composeSnapshotKept.current) return "skipped";
     const run = ++autosaveRun.current;
     autosaveSkipped.current = !canStoreSnapshot();
     const fields = {
@@ -376,15 +406,21 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     // would offer a signature back as an "unsent draft" next time.
     const signature = signatureRef.current?.block;
     const blank = !hasContent({ ...fields, body: signature ? body.replace(signature, "") : body });
-    void saveDraftSnapshot(userId, {
+    const text = composeText();
+    const status = await saveDraftSnapshot(userId, {
       ...fields,
       body: blank ? "" : body,
       mailbox: composeMailbox,
       from: composeFrom,
       encrypt: composeEncrypt
-    }).then((status) => {
-      if (run === autosaveRun.current && status !== "skipped") setComposeAutosaveFailed(status === "failed");
     });
+    if (run !== autosaveRun.current) return "skipped";
+    if (status !== "skipped") setComposeAutosaveFailed(status === "failed");
+    if (status === "saved") {
+      composeSafe.current = { text, encrypt: composeEncrypt };
+      setComposeCloseBlocked("");
+    }
+    return status;
   }
 
   const autosaveEvent = useEffectEvent(autosaveNow);
@@ -394,10 +430,10 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     if (!composeOpen || !userId || composeSnapshotKept.current) {
       return;
     }
-    if (encryptChanged) autosaveEvent();
+    if (encryptChanged) void autosaveEvent();
     else autosavePending.current = true;
     const timer = setTimeout(() => {
-      if (autosavePending.current) autosaveEvent();
+      if (autosavePending.current) void autosaveEvent();
     }, 1000);
     return () => {
       autosavePending.current = false;
@@ -412,7 +448,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   const pgpChanged = useEffectEvent(() => {
     if (!userId) return;
     void sealStoredSnapshot(userId);
-    if (autosaveSkipped.current && canStoreSnapshot() && !composeIsBlank()) autosaveNow();
+    if (needsUnlock()) setComposeCloseBlocked((why) => (why === "loading" ? "locked" : why));
+    if (autosaveSkipped.current && canStoreSnapshot() && !composeIsBlank()) void autosaveNow();
   });
   useEffect(() => subscribePGPSession(() => pgpChanged()), [userId]);
 
@@ -528,16 +565,34 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     return composeFrom || accountAddress();
   }
 
-  /** True while the compose window holds nothing the user typed. */
-  function composeIsBlank(): boolean {
-    return !hasContent({
+  /** What the window holds now, without the signature compose inserted. */
+  function composeContent() {
+    return {
       to: serializeRecipientField(composeTo),
       cc: serializeRecipientField(composeCc),
       bcc: serializeRecipientField(composeBcc),
       subject: composeSubject,
       body: withoutInsertedSignature(quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody),
       attachments: composeAttachments
-    });
+    };
+  }
+
+  /** True while the compose window holds nothing the user typed. */
+  function composeIsBlank(): boolean {
+    return !hasContent(composeContent());
+  }
+  // The same for the newest render, for what waited while the user may have typed.
+  const blankNow = useRef(composeIsBlank);
+  useEffect(() => { blankNow.current = composeIsBlank; });
+
+  function composeText(): string {
+    return contentText(composeContent());
+  }
+
+  /** True when closing loses no text: none was typed since the window opened, or what it holds is stored. */
+  function composeIsSafe(): boolean {
+    const safe = composeSafe.current;
+    return composeIsBlank() || (composeText() === safe.text && (safe.encrypt === undefined || safe.encrypt === composeEncrypt));
   }
 
   /**
@@ -558,14 +613,14 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     }
     const snapshot = await loadDraftSnapshot(userId);
     if (session !== holdSession.current || run !== restoreRun.current) return;
-    if (snapshot === "locked") {
+    if (snapshot === "locked" && blankNow.current()) {
       composeSnapshotPending.current = true;
       setComposeNotice("An unsent draft is waiting. Unlock your PGP key to restore it.");
       setComposeUnlockOpen(true);
       return;
     }
     composeSnapshotPending.current = false;
-    if (snapshot && composeIsBlank()) {
+    if (snapshot && snapshot !== "locked" && blankNow.current()) {
       // A draft goes back to the mailbox it was written in, or stays stored until that mailbox is back.
       const box = mailboxOf(snapshot.mailbox);
       if (snapshot.mailbox && !box) {
@@ -590,6 +645,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       setComposeSubject(snapshot.subject);
       setComposeHtmlBody(snapshot.body);
       if (snapshot.encrypt) setComposeEncrypt(true);
+      composeSafe.current = { text: contentText({ ...snapshot, attachments: [] }), encrypt: snapshot.encrypt === true };
       setComposeNotice(snapshot.mailbox === selectedMailboxId() || !box ? restoreNotice(snapshot) : `${restoreNotice(snapshot)} It was written in ${mailboxName(box)} and sends from there.`);
     }
   }
@@ -617,8 +673,20 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     setComposeAttachments(payload.attachments ?? []);
     setComposeError("");
     setComposeEncryptBlocked("");
+    setComposeCloseBlocked("");
     setComposeBillingURL("");
     setComposeSuccess("");
+    closeRun.current += 1;
+    composeSafe.current = {
+      text: contentText({
+        to: serializeRecipientField(parseRecipientField(payload.sentTo ?? "")),
+        cc: serializeRecipientField(parseRecipientField(payload.cc ?? "")),
+        bcc: serializeRecipientField(parseRecipientField(payload.bcc ?? "")),
+        subject: payload.subject ?? "",
+        body: payload.body ?? "",
+        attachments: payload.attachments ?? []
+      })
+    };
     if (payload.keepSnapshot) setComposeNotice("Your earlier unsent draft is kept; this message is not saved automatically. Use Save Draft to keep it.");
     setComposeOpen(true);
     loadSendAsOptions();
@@ -650,10 +718,39 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     setComposeOpen(false);
   }
 
-  function closeComposeWindow() {
-    // Closing keeps the text for next time, so the last second of it too.
-    // Sign-out clears the stored copy after this.
-    if (autosavePending.current) autosaveNow();
+  /**
+   * The person closes the window, which keeps the text for next time. Text
+   * that cannot be stored keeps the window open instead, saying why, until it
+   * can be or they choose closeComposeAnyway. Sign-out, another account, Trash
+   * and a finished send do not come through here: they never wait or ask.
+   */
+  async function closeComposeWindow() {
+    const run = ++closeRun.current;
+    if (composeOpen && !composeIsSafe()) {
+      const status = await autosaveNow();
+      // Closed otherwise meanwhile, or closed again.
+      if (run !== closeRun.current) return;
+      if (status === "skipped" && userId && canStoreSnapshot() && !composeSnapshotKept.current) {
+        // Overtaken by an edit or another save: close what is there now.
+        await closeNow.current();
+        return;
+      }
+      if (status !== "saved") {
+        setComposeCloseBlocked(
+          composeSnapshotKept.current ? "kept" : status === "failed" ? "failed" : needsUnlock() ? "locked" : "loading"
+        );
+        return;
+      }
+    } else if (autosavePending.current) {
+      void autosaveNow();
+    }
+    closeComposeAnyway();
+  }
+  const closeNow = useRef(closeComposeWindow);
+  useEffect(() => { closeNow.current = closeComposeWindow; });
+
+  /** Closes without storing the text. An older stored copy stays as it is. */
+  function closeComposeAnyway() {
     setComposeOpen(false);
     resetComposeForm();
   }
@@ -1249,13 +1346,14 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       return;
     }
     // Kept in this browser before anything can refuse the save.
-    if (autosavePending.current) autosaveNow();
+    if (autosavePending.current) void autosaveNow();
     setComposeSavingDraft(true);
     setComposeError("");
     setComposeEncryptBlocked("");
     setComposeBillingURL("");
     setComposeSuccess("");
     const body = quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody;
+    const text = composeText();
     const session = holdSession.current;
     const moved = () => session !== holdSession.current; // another account signed in meanwhile
     try {
@@ -1321,6 +1419,8 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
       if (userId && !composeSnapshotKept.current) {
         clearDraftSnapshot(userId);
       }
+      composeSafe.current = { text, encrypt: composeEncrypt };
+      setComposeCloseBlocked("");
       setComposeSuccess("Draft saved.");
     } catch (e) {
       if (!moved()) setComposeError(`Draft not saved: ${toErrorMessage(e, "failed to save draft")}`);
@@ -1367,7 +1467,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
   }
 
   return {
-    composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked: composeEncrypt ? composeEncryptBlocked : "", turnOffComposeEncrypt, composeBillingURL, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
+    composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked: composeEncrypt ? composeEncryptBlocked : "", turnOffComposeEncrypt, composeBillingURL, composeCloseBlocked, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
@@ -1375,7 +1475,7 @@ export function useCompose({ userId, mailboxes, outboundFiles }: { userId?: stri
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef: setQuillHost, attachmentInputRef,
-    openComposeWindow, openDraftInCompose, bindComposeAccount, closeComposeWindow, trashComposeDraft, sendComposeEmail, saveComposeDraft,
+    openComposeWindow, openDraftInCompose, bindComposeAccount, closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft,
     composeHolds: composeHolds.filter((h) => h.userId === userId),
     cancelHeldSend, dismissHeldSend: (id: string) => updateHold(id, null), resetHeldSends,
     drive

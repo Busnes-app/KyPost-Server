@@ -40,6 +40,7 @@
 import type { ComposeAttachment } from "./types";
 import { needsUnlock, pgpCustody } from "../lib/pgpSession";
 import { openSealedToSelf, sealToSelf } from "../lib/pgpClient";
+import { keySession } from "../lib/keyVault";
 
 /** Bump when the stored shape changes; a mismatch discards rather than guesses. */
 const SNAPSHOT_VERSION = 2;
@@ -311,24 +312,31 @@ export function hasDraftSnapshot(userId: string): boolean {
 /**
  * loadDraftSnapshot returns the stored draft; "locked" when the account's own
  * key is not open, so the caller can ask for an unlock and try again (also for
- * one stored before that key existed); null if there is none, it is
- * unreadable, or another version wrote it.
+ * one stored before that key existed, or when it locks while the copy is being
+ * opened); null if there is none, it is unreadable, or another version wrote
+ * it. What cannot be restored is deleted, but only the copy that was read: a
+ * newer one may have been stored while the old one was being opened.
  */
 export async function loadDraftSnapshot(userId: string): Promise<DraftSnapshot | "locked" | null> {
   if (!userId) return null;
+  const stillOpen = keySession();
+  let raw: string | null = null;
+  const dropRead = () => {
+    if (draftStorage().getItem(storageKey(userId)) === raw) draftStorage().removeItem(storageKey(userId));
+  };
   try {
-    const raw = draftStorage().getItem(storageKey(userId));
+    raw = draftStorage().getItem(storageKey(userId));
     if (!raw) return null;
     const stored = JSON.parse(raw) as Partial<StoredSnapshot>;
     if (stored?.version !== SNAPSHOT_VERSION) {
-      draftStorage().removeItem(storageKey(userId));
+      dropRead();
       return null;
     }
     // Expire on read as well as on the startup sweep: this is the path that
     // must never hand back a stale draft, whatever the sweep did or didn't
     // catch (storage written by another tab since startup, a clock change).
     if (isExpired(stored.savedAt, Date.now())) {
-      draftStorage().removeItem(storageKey(userId));
+      dropRead();
       return null;
     }
     // A sealed copy is also locked before the PGP state has loaded, or it
@@ -339,7 +347,7 @@ export async function loadDraftSnapshot(userId: string): Promise<DraftSnapshot |
       fields = JSON.parse(await openSealedToSelf(stored.sealed)) as typeof fields;
     }
     if (!fields || typeof fields !== "object") {
-      draftStorage().removeItem(storageKey(userId));
+      dropRead();
       return null;
     }
     return {
@@ -358,10 +366,17 @@ export async function loadDraftSnapshot(userId: string): Promise<DraftSnapshot |
       savedAt: stored.savedAt ?? ""
     };
   } catch {
+    // The key locked meanwhile: that says nothing about the copy.
+    if (!canStoreSnapshot()) return "locked";
+    try {
+      stillOpen();
+    } catch {
+      return loadDraftSnapshot(userId); // and is open again
+    }
     // Unreadable, or sealed under a key this vault no longer holds. Either
     // way it cannot be restored, and it must not linger.
     try {
-      draftStorage().removeItem(storageKey(userId));
+      dropRead();
     } catch {
       // See saveDraftSnapshot.
     }

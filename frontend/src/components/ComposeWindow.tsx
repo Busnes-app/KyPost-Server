@@ -6,7 +6,8 @@ import { ScheduleDialog } from "./ScheduleDialog";
 import { SendHoldBar } from "./SendHoldBar";
 import { SessionMovedNotice } from "./SessionMovedNotice";
 import { useDialogOpen } from "../hooks/useDialogOpen";
-import type { Compose } from "../hooks/useCompose";
+import type { CloseBlocked, Compose } from "../hooks/useCompose";
+import { useAuth } from "../auth";
 import { contactToToken } from "../lib/recipients";
 import { isClientProtected } from "../lib/pgpSession";
 import { formatBytes } from "../app/compose";
@@ -16,10 +17,18 @@ import { openNewMeeting } from "../lib/meetingLink";
 import { ComposeDrive, DriveAttachMenu } from "./ComposeDrive";
 import { DRIVE_NAME } from "../brand";
 
+/** Said when Close was pressed and the text could not be stored. */
+const CLOSE_BLOCKED: Record<CloseBlocked, string> = {
+  loading: "This message isn't stored yet, because your mail key hasn't loaded. It is kept as soon as the key is ready; then close again. If you close now, the text is lost.",
+  locked: "This message isn't stored, because your PGP key is locked. Unlock the key to keep it, then close again. If you close now, the text is lost.",
+  failed: "This message couldn't be stored in this browser. Copy the text somewhere safe or use Save Draft. If you close now, the text is lost.",
+  kept: "This message isn't stored, because your earlier unsent draft is. Use Save Draft to keep it. If you close now, the text is lost."
+};
+
 /** The compose dialog. All state lives in useCompose, which App owns so pages can open it. */
 export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { compose: Compose; mailboxes: UserMailbox[]; calendarOrigin?: string }) {
   const {
-    composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked, turnOffComposeEncrypt, composeBillingURL, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
+    composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked, turnOffComposeEncrypt, composeBillingURL, composeCloseBlocked, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
     composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
@@ -27,12 +36,13 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
     composeSendLinkForKeyless, setComposeSendLinkForKeyless, composeRecipientTiers, composeRecipientKeyWarning, composeQuantumWarning,
     composeUnlockOpen, setComposeUnlockOpen, composeSnapshotPending, restoreComposeSnapshot, settleSendAfterUnlock,
     quillEditorRef, attachmentInputRef,
-    closeComposeWindow, trashComposeDraft, sendComposeEmail, saveComposeDraft, drive,
+    closeComposeWindow, closeComposeAnyway, trashComposeDraft, sendComposeEmail, saveComposeDraft, drive,
     composeHolds, cancelHeldSend, dismissHeldSend
   } = compose;
   const uploading = drive.driveUploads.length > 0;
   const [contactPickerOpen, setContactPickerOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const auth = useAuth();
   const composeDialogRef = useRef<HTMLDialogElement | null>(null);
   const saveDraftRef = useRef<HTMLButtonElement | null>(null);
   useDialogOpen(composeDialogRef, composeOpen);
@@ -44,15 +54,19 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
         className="compose-backdrop"
         aria-labelledby="compose-window-title"
         onCancel={(event) => {
-          if (composeSending || composeSavingDraft) {
-            event.preventDefault();
-            return;
-          }
-          closeComposeWindow();
+          // A dismissed file picker's cancel bubbles up to here.
+          if (event.target !== event.currentTarget) return;
+          // composeOpen closes it: the text may have to be stored first.
+          event.preventDefault();
+          if (composeSending || composeSavingDraft) return;
+          void closeComposeWindow();
         }}
+        // A browser may close it anyway, at a second Escape. The text is still
+        // in here, so it comes back.
+        onClose={() => { if (composeOpen) composeDialogRef.current?.showModal(); }}
         onClick={(event) => {
           if (event.target === composeDialogRef.current && !composeSending && !composeSavingDraft) {
-            closeComposeWindow();
+            void closeComposeWindow();
           }
         }}
       >
@@ -67,7 +81,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 className="compose-close btn-ghost icon-button"
                 aria-label="Close"
                 title="Close"
-                onClick={closeComposeWindow}
+                onClick={() => void closeComposeWindow()}
                 disabled={composeSending || composeSavingDraft}
               >
                 <CloseIcon />
@@ -94,9 +108,17 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
                 }}>Turn off Encrypt</button>
               </div>
             ) : null}
+            {composeCloseBlocked ? (
+              <div className="notice notice-error compose-encrypt-blocked" role="alert">
+                <span>{CLOSE_BLOCKED[composeCloseBlocked]}</span>
+                {/* A hosted member's key opens by itself, never from a prompt. */}
+                {composeCloseBlocked === "locked" && !auth.keyring ? <button type="button" onClick={() => setComposeUnlockOpen(true)}>Unlock key</button> : null}
+                <button type="button" onClick={closeComposeAnyway} disabled={composeSending || composeSavingDraft}>Close and lose the text</button>
+              </div>
+            ) : null}
             <PgpUnlockDialog
               open={composeUnlockOpen}
-              reason={composeSnapshotPending.current ? "to restore your unsent draft" : "to sign and encrypt this message"}
+              reason={composeSnapshotPending.current ? "to restore your unsent draft" : composeCloseBlocked === "locked" ? "to keep this message" : "to sign and encrypt this message"}
               onUnlocked={() => {
                 setComposeUnlockOpen(false);
                 if (composeSnapshotPending.current) {

@@ -37,7 +37,7 @@ vi.mock("../lib/pgpSession", () => ({
   pgpSessionState: () => ({ bootstrap: { keyring: { materialGeneration: 1 } } }),
   subscribePGPSession: () => () => {}
 }));
-vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true }));
+vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true, keySession: () => () => {} }));
 
 const buildEncryptedDeliveries = vi.fn(async (_envelope: { date?: Date }) => [{ recipients: ["bob@example.com"], ciphertext: "wire" }]);
 const buildEncryptedDraft = vi.fn(async (_envelope: { date?: Date }) => "draft-ciphertext");
@@ -91,7 +91,7 @@ describe("reply identity through draft recovery", () => {
     const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes }));
     act(() => result.current.openDraftInCompose({ from: null, sentTo: "bob@example.com", subject: "Re: hi", body: "<p>reply</p>", intent: "reply", mailbox: "" }));
     await waitFor(async () => expect(await loadDraftSnapshot("u1")).toMatchObject({ subject: "Re: hi", from: "" }), { timeout: 3000 });
-    act(() => result.current.closeComposeWindow());
+    await act(() => result.current.closeComposeWindow());
     act(() => result.current.openComposeWindow());
     await waitFor(() => expect(result.current.composeSubject).toBe("Re: hi"));
     expect(result.current.composeFrom).toBe("");

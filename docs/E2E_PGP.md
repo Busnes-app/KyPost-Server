@@ -1212,11 +1212,18 @@ cost) until the reader opens it. Sorting and server search still use the
 outer fields. The compose autosave snapshot in `sessionStorage`
 is sealed to the same key while the vault is unlocked; with the vault locked
 nothing is written until the unlock, which stores the open message at once,
-and after a reload the snapshot waits for an unlock before it is restored. Accounts with no PGP identity keep a plaintext
-snapshot, since there is no key to seal to. When such an account gets its own
+and after a reload the snapshot waits for an unlock before it is restored.
+Closing the window never drops text that cannot be stored (key locked or not
+loaded yet, a failed seal): the window stays open, says why, and offers to
+unlock the key or to close and lose the text.
+
+**Accounts with no key of their own keep a readable snapshot, also of a
+message marked Encrypt**, since there is no key to seal to. It is in that
+browser tab's `sessionStorage` only, never on the server, and goes when the
+message is sent, saved or discarded, when the tab closes, at sign-out, when
+another account signs in, or after 24 hours. When such an account gets its own
 key, that snapshot is sealed at the first unlock and is not restored before
-it; until then its text stays readable in that tab's storage, for at most the
-snapshot's 24 hours. Until the PGP bootstrap has
+it; until then its text stays readable there. Until the PGP bootstrap has
 answered, the browser neither saves a draft nor writes a snapshot: an
 unloaded or failed bootstrap must not read as "not client custody". The
 server backstops this: a plaintext draft from a client-custody account is

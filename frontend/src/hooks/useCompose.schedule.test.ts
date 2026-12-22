@@ -63,7 +63,7 @@ vi.mock("../lib/pgpSession", () => ({
     return () => pgpListeners.delete(call);
   }
 }));
-vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true }));
+vi.mock("../lib/keyVault", () => ({ isUnlocked: () => true, keySession: () => () => {} }));
 
 const buildEncryptedDeliveries = vi.fn(async (_envelope: { date?: Date }) => [{ recipients: ["bob@example.com"], ciphertext: "wire" }]);
 const buildEncryptedDraft = vi.fn(async (_envelope: { date?: Date }) => "draft-ciphertext");
@@ -613,7 +613,7 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     await act(() => result.current.saveComposeDraft());
     expect(await stored()).toMatchObject({ subject: "last words", encrypt: true });
     act(() => result.current.setComposeSubject("very last words"));
-    act(() => result.current.closeComposeWindow());
+    await act(() => result.current.closeComposeWindow());
     expect(await stored()).toMatchObject({ subject: "very last words", encrypt: true });
   });
 
@@ -623,7 +623,7 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     await act(() => result.current.saveComposeDraft());
     expect(drafts()).toHaveLength(1);
     await act(() => vi.advanceTimersByTimeAsync(5000));
-    act(() => result.current.closeComposeWindow());
+    await act(() => result.current.closeComposeWindow());
     expect(await stored()).toBeNull();
   });
 
@@ -733,6 +733,162 @@ describe("Encrypt ticked with no key to encrypt a draft to", () => {
     });
 });
 
+// Close keeps the text for next time. When it cannot, the window stays.
+describe("closing a message that cannot be stored", () => {
+  const key = "kypost-compose-draft:u1";
+  const TEXT = "private plans";
+  const tell = () => act(async () => pgpListeners.forEach((call) => call()));
+
+  function typed() {
+    session.clientProtected = true;
+    const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: [] }));
+    act(() => result.current.openComposeWindow());
+    act(() => result.current.setComposeSubject(TEXT));
+    return result;
+  }
+
+  it.each([
+    ["the PGP state is still loading", "loading", () => { session.custody = "unknown"; }],
+    ["the key is locked", "locked", () => { session.locked = true; }],
+    ["the seal fails", "failed", () => { sealToSelf.mockRejectedValueOnce(new Error("no engine")); }]
+  ] as const)("stays open and says why when %s, right after typing", async (_when, why, arrange) => {
+    arrange();
+    const result = typed();
+    await act(() => result.current.closeComposeWindow());
+    expect(result.current.composeOpen).toBe(true);
+    expect(result.current.composeSubject).toBe(TEXT);
+    expect(result.current.composeCloseBlocked).toBe(why);
+    expect(window.sessionStorage.getItem(key)).toBeNull();
+    // Stored as soon as it can be; then closing works and the text comes back.
+    session.custody = undefined;
+    session.locked = undefined;
+    await tell();
+    if (why === "failed") await act(() => result.current.closeComposeWindow());
+    else {
+      expect(result.current.composeCloseBlocked).toBe("");
+      expect(result.current.composeOpen).toBe(true);
+      await act(() => result.current.closeComposeWindow());
+    }
+    expect(result.current.composeOpen).toBe(false);
+    expect(result.current.composeSubject).toBe("");
+    expect(JSON.parse(sealToSelf.mock.lastCall![0])).toMatchObject({ subject: TEXT });
+    expect(window.sessionStorage.getItem(key)).toContain("sealed-test");
+  });
+
+  it("stays open until a slow seal has succeeded, and stays when that fails", async () => {
+    const seal = deferred<string>();
+    sealToSelf.mockImplementationOnce(() => seal.promise.then(() => { throw new Error("late refusal"); }));
+    const result = typed();
+    let closing!: Promise<void>;
+    act(() => { closing = result.current.closeComposeWindow(); });
+    expect(result.current.composeOpen).toBe(true);
+    await act(async () => { seal.resolve(""); await closing; });
+    expect(result.current.composeOpen).toBe(true);
+    expect(result.current.composeSubject).toBe(TEXT);
+    expect(result.current.composeCloseBlocked).toBe("failed");
+  });
+
+  it("stores what was typed while it was closing, too", async () => {
+    const seal = deferred<string>();
+    sealToSelf.mockImplementationOnce(() => seal.promise);
+    const result = typed();
+    let closing!: Promise<void>;
+    act(() => { closing = result.current.closeComposeWindow(); });
+    act(() => result.current.setComposeSubject(`${TEXT}, part two`));
+    await act(async () => { seal.resolve("sealed-old"); await closing; });
+    expect(result.current.composeOpen).toBe(false);
+    expect(JSON.parse(sealToSelf.mock.lastCall![0])).toMatchObject({ subject: `${TEXT}, part two` });
+    expect(window.sessionStorage.getItem(key)).toContain("sealed-test");
+  });
+
+  it("names the locked key once the PGP state has loaded", async () => {
+    session.custody = "unknown";
+    const result = typed();
+    await act(() => result.current.closeComposeWindow());
+    session.custody = undefined;
+    session.locked = true;
+    await tell();
+    expect(result.current.composeCloseBlocked).toBe("locked");
+  });
+
+  it("closes and loses the text only when that is chosen, leaving an older copy alone", async () => {
+    session.locked = true;
+    const waiting = JSON.stringify({ version: 2, savedAt: new Date().toISOString(), sealed: "earlier" });
+    window.sessionStorage.setItem(key, waiting);
+    const result = typed();
+    await act(() => result.current.closeComposeWindow());
+    expect(result.current.composeOpen).toBe(true);
+    act(() => result.current.closeComposeAnyway());
+    expect(result.current.composeOpen).toBe(false);
+    expect(result.current.composeSubject).toBe("");
+    expect(result.current.composeCloseBlocked).toBe("");
+    expect(window.sessionStorage.getItem(key)).toBe(waiting);
+  });
+
+  it.each([
+    ["Trash", (c: ReturnType<typeof useCompose>) => c.trashComposeDraft()],
+    ["another account's sign-in", (c: ReturnType<typeof useCompose>) => c.bindComposeAccount("u2")]
+  ])("never holds up %s, also while a close is waiting", async (_what, leave) => {
+    session.locked = true;
+    const blocked = typed();
+    await act(() => blocked.current.closeComposeWindow());
+    act(() => leave(blocked.current));
+    expect(blocked.current.composeOpen).toBe(false);
+    expect(blocked.current.composeSubject).toBe("");
+
+    session.locked = undefined;
+    const seal = deferred<string>();
+    sealToSelf.mockImplementationOnce(() => seal.promise.then(() => { throw new Error("late"); }));
+    const waiting = typed();
+    let closing!: Promise<void>;
+    act(() => { closing = waiting.current.closeComposeWindow(); });
+    act(() => leave(waiting.current));
+    act(() => waiting.current.openDraftInCompose({ sentTo: "", subject: "the next message", body: "" }));
+    await act(async () => { seal.resolve(""); await closing; });
+    expect(waiting.current.composeCloseBlocked).toBe("");
+    expect(window.sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it("asks nothing for a reply nobody typed in, and does once somebody has", async () => {
+    session.clientProtected = true;
+    session.locked = true;
+    const reply = { sentTo: "bob@example.com", subject: "Re: hi", body: "<blockquote>  earlier\n text </blockquote>", intent: "reply" as const };
+    const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: [] }));
+    act(() => result.current.openDraftInCompose(reply));
+    await act(() => result.current.closeComposeWindow());
+    expect(result.current.composeOpen).toBe(false);
+    act(() => result.current.openDraftInCompose(reply));
+    act(() => result.current.setComposeCc({ tokens: [], draft: "carol@example.com" }));
+    await act(() => result.current.closeComposeWindow());
+    expect(result.current.composeCloseBlocked).toBe("locked");
+    expect(result.current.composeOpen).toBe(true);
+  });
+
+  it("asks when an earlier draft holds the one place", async () => {
+    session.clientProtected = false;
+    const { result } = renderHook(() => useCompose({ userId: "u1", mailboxes: [] }));
+    act(() => result.current.openDraftInCompose({ sentTo: "bob@example.com", subject: "Re: hi", body: "", keepSnapshot: true }));
+    act(() => result.current.setComposeSubject("Re: hi there"));
+    await act(() => result.current.closeComposeWindow());
+    expect(result.current.composeCloseBlocked).toBe("kept");
+    expect(result.current.composeOpen).toBe(true);
+    // Save Draft keeps it, so closing has nothing left to lose.
+    await act(() => result.current.saveComposeDraft());
+    expect(result.current.composeCloseBlocked).toBe("");
+    await act(() => result.current.closeComposeWindow());
+    expect(result.current.composeOpen).toBe(false);
+  });
+
+  it("does not restore an old copy over text typed while it was being opened", async () => {
+    window.sessionStorage.setItem(key, JSON.stringify({ version: 2, savedAt: new Date().toISOString(), sealed: "earlier" }));
+    const open = deferred<string>();
+    openSealedToSelf.mockImplementationOnce(() => open.promise);
+    const result = typed();
+    await act(async () => { open.resolve(JSON.stringify({ subject: "the old draft", body: "" })); });
+    expect(result.current.composeSubject).toBe(TEXT);
+  });
+});
+
 describe("autosave failure notice", () => {
   it("warns on sealing failure and clears only after a successful save", async () => {
     vi.useFakeTimers();
@@ -759,7 +915,7 @@ describe("autosave failure notice", () => {
     expect(screen.queryByText(/Autosave unavailable/)).toBeNull();
   });
 
-  it("ignores a late failure after the compose window closes", async () => {
+  it("ignores a late failure after the message was dropped", async () => {
     vi.useFakeTimers();
     session.clientProtected = true;
     let fail: (reason: Error) => void = () => {};
@@ -770,7 +926,7 @@ describe("autosave failure notice", () => {
       result.current.setComposeSubject("Pending save");
     });
     await act(() => vi.advanceTimersByTimeAsync(1000));
-    act(() => result.current.closeComposeWindow());
+    act(() => result.current.trashComposeDraft());
     await act(async () => { fail(new Error("late refusal")); });
     expect(result.current.composeAutosaveFailed).toBe(false);
   });
@@ -870,7 +1026,7 @@ describe("an answer that arrives after another account signed in", () => {
     const { result, switchTo } = signedInAs("u1");
     act(() => result.current.openComposeWindow());
     await waitFor(() => expect(result.current.sendAsOptions).toHaveLength(1));
-    act(() => result.current.closeComposeWindow());
+    await act(() => result.current.closeComposeWindow());
     listSendAsAliases.mockImplementationOnce(() => late.promise);
     act(() => result.current.openComposeWindow());
     getPGPDiscoverySettings.mockImplementationOnce(() => new Promise(() => {}));

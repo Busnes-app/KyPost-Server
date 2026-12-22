@@ -3,6 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ComposeWindow } from "./ComposeWindow";
 import type { Compose } from "../hooks/useCompose";
+import { AuthContext } from "../auth";
 
 afterEach(cleanup);
 
@@ -13,7 +14,7 @@ const fake = (fields: Record<string, unknown>) => new Proxy(fields, {
 
 describe("ComposeWindow New meeting", () => {
   const compose = fake({
-    composeBillingURL: "", composeEncryptBlocked: "", composeHolds: [],
+    composeBillingURL: "", composeEncryptBlocked: "", composeCloseBlocked: "", composeHolds: [],
     composeOpen: true, composeSending: false, composeSavingDraft: false, composeFromChoices: [], sendAsOptions: [],
     composeTo: { tokens: [{ email: "bob@example.net", isCustom: true }], draft: "" },
     composeCc: { tokens: [{ email: "carol@example.org", isCustom: true }], draft: "" },
@@ -43,6 +44,49 @@ describe("ComposeWindow New meeting", () => {
     expect(link.getAttribute("href")).toBe("https://billing.krotri.app/billing");
     expect(link.getAttribute("target")).toBe("_blank");
     expect(link.getAttribute("rel")).toContain("noopener");
+  });
+
+  it("says why a message can't be closed, with the unlock only where a prompt can do it", async () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const closeComposeAnyway = vi.fn();
+    const setComposeUnlockOpen = vi.fn();
+    const blocked = (why: string) => fake({ ...compose, composeError: "", composeCloseBlocked: why, closeComposeAnyway, setComposeUnlockOpen });
+    const { rerender } = render(<ComposeWindow compose={blocked("locked")} mailboxes={[]} />);
+    expect(screen.getByRole("alert").textContent).toContain("your PGP key is locked");
+    await userEvent.click(screen.getByRole("button", { name: "Unlock key" }));
+    expect(setComposeUnlockOpen).toHaveBeenCalledWith(true);
+    expect(closeComposeAnyway).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Close and lose the text" }));
+    expect(closeComposeAnyway).toHaveBeenCalledTimes(1);
+    for (const [why, text] of [["loading", "hasn't loaded"], ["failed", "couldn't be stored"], ["kept", "your earlier unsent draft is"]]) {
+      rerender(<ComposeWindow compose={blocked(why)} mailboxes={[]} />);
+      expect(screen.getByRole("alert").textContent).toContain(text);
+      expect(screen.queryByRole("button", { name: "Unlock key" })).toBeNull();
+    }
+    rerender(
+      <AuthContext.Provider value={{ authenticated: true, keyring: {} as never }}>
+        <ComposeWindow compose={blocked("locked")} mailboxes={[]} />
+      </AuthContext.Provider>
+    );
+    expect(screen.queryByRole("button", { name: "Unlock key" })).toBeNull();
+  });
+
+  it("stays on screen until compose itself has closed", () => {
+    HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) { this.open = true; };
+    const closeComposeWindow = vi.fn();
+    const { container } = render(<ComposeWindow compose={fake({ ...compose, closeComposeWindow })} mailboxes={[]} />);
+    const dialog = container.querySelector("dialog.compose-backdrop") as HTMLDialogElement;
+    // Escape in a file picker is not Escape in the window.
+    container.querySelector("input[type=file]")!.dispatchEvent(new Event("cancel", { bubbles: true }));
+    expect(closeComposeWindow).not.toHaveBeenCalled();
+    const escape = new Event("cancel", { cancelable: true });
+    dialog.dispatchEvent(escape);
+    expect(escape.defaultPrevented).toBe(true);
+    expect(closeComposeWindow).toHaveBeenCalledTimes(1);
+    // The second Escape cannot be prevented: the browser closes the dialog.
+    dialog.open = false;
+    dialog.dispatchEvent(new Event("close"));
+    expect(dialog.open).toBe(true);
   });
 
   it("offers both ways out of a refused encrypted draft, the key page outside the draft tab", async () => {
