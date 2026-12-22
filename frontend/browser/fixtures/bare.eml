@@ -1,0 +1,30 @@
+Subject: Gallery night
+From: Quinn <quinn@example.test>
+To: lock-fixture@example.test
+Date: Wed, 2 Dec 2026 16:21:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=8ff33d5d7d18a122b8e58a89d010f5b4d52071a3fcff6484e34a6c911adf
+
+--8ff33d5d7d18a122b8e58a89d010f5b4d52071a3fcff6484e34a6c911adf
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--8ff33d5d7d18a122b8e58a89d010f5b4d52071a3fcff6484e34a6c911adf
+Content-Disposition: inline; filename="encrypted.asc"
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+wV4DsgOS2JeBt4MSAQdAc5PUaBPEF8eMxapfAH6kwuDgbHotZ5ACtC5LyA40
+Zz8wAzeHDPtIRa69GqypDlnBfDOj4GDOToOJap15Iz/GZzpvqLQ3RduKzVH/
+lK7U5DXk0sBZAZ+bhlfh5CBLPM7S4aJi/39SEV/VbhkNU5KMOrVE2oENez1X
+8DDTo9yZG3S7mKTHrMIEEywRD2ff7jc6mHwNRWeoHHZ/w3tseUd4GLJk1hGa
+bWDH5zllNi24d46t598by4XNWe/hjQqx0459koR1z1IId76xVIxXpfHwZhOH
+RSAKBc3nyDn5cXz2sLKaiqFl3DC7j/78sF8otack8vlzwhSabP3VyxG2Joi4
+40I4OXJQXyrQIBt4tPN4jOmFY91oJTaYcHAfLl5rRdJRxh7RBhzrWWFyipHI
+EUi7iIAIkySgksW2wSsPTbHBrHjqlyiouYMMJGGys15NBBylfaK2iS5SsBK5
+ZhvTwxTusPpWrg62A86ak6yf0no=
+=VDHw
+-----END PGP MESSAGE-----
+--8ff33d5d7d18a122b8e58a89d010f5b4d52071a3fcff6484e34a6c911adf--
