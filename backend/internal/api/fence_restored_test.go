@@ -303,6 +303,38 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal("release with a device the fence missed:", got)
 	}
 	exec(member, "state", `DELETE FROM native_devices`)
+	// Only a password or an authenticator that is on was there before: anybody may stage one
+	// while the hold stands, and the release still works.
+	for name, set := range map[string]func() error{
+		"password": func() error {
+			_, err := srv.users.SetPassword(ctx, b.ID, "a password from the backup", false, nil)
+			return err
+		},
+		"authenticator": func() error {
+			_, err := srv.users.EnableTOTP(b.ID, "sealed", time.Now().UTC().Format(time.RFC3339), nil)
+			return err
+		},
+	} {
+		if _, err := srv.users.SetPendingTOTPSecret(b.ID, "sealed"); err != nil {
+			t.Fatal(err)
+		}
+		if err := set(); err != nil {
+			t.Fatal(name, err)
+		}
+		if got := release(); !strings.Contains(got, "1 local passwords from before the restore") {
+			t.Errorf("release with an old %s: %s", name, got)
+		}
+		if err := srv.users.ClearRestoredCredentials(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The hold ends the sessions of people with a mailbox; staff have none and sign in.
+	if w := px.staffCall(staff, http.MethodPost, "/api/mfa/totp/setup", "", ""); w.Code != http.StatusOK {
+		t.Fatalf("staging an authenticator: %d %s", w.Code, w.Body)
+	}
+	if u, err := srv.users.Get(staff.ID); err != nil || u.TOTPSecretEnc == "" || u.TOTPEnabled {
+		t.Fatalf("staged authenticator: %+v %v", u, err)
+	}
 	if got := release(); strings.Contains(got, "from before the restore") || strings.Contains(got, "KyIdentity has not been read") {
 		t.Fatal("release still refused by the restore's gates:", got)
 	}

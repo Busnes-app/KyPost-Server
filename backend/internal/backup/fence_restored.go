@@ -499,8 +499,11 @@ var restoredProbes = map[string][]struct {
 	},
 	volumes.Kind: {
 		{"stored passwords for other servers", "ms", `SELECT count(*) FROM documents WHERE (` + restoredCredentials + `) AND updated_at < ?`},
+		// No date, and none is needed: nobody can set these while the hold stands. An authenticator
+		// that is only staged is not one, and everybody may stage one; switching it on needs the
+		// password the fence removed.
 		{"local passwords", "", `SELECT count(*) FROM (SELECT convert_from(record,'UTF8')::jsonb AS u FROM accounts) a
- WHERE u->>'passwordHash' <> '' OR u->>'totpSecretEnc' <> '' OR u->>'recoveryCodesHash' <> ''`},
+ WHERE u->>'passwordHash' <> '' OR u->>'totpEnabled' = 'true' OR u->>'recoveryCodesHash' <> ''`},
 	},
 }
 
