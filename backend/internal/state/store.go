@@ -416,8 +416,20 @@ type PollTick struct {
 	CheckpointHeld bool `json:"checkpointHeld"`
 }
 
+// PollTickRefresh is how old a stored idle tick may get before another idle
+// tick rewrites it. In between, an idle tick writes nothing: the daemon's poll
+// cycle (health.Status.PollCycleUTC) says the poller is current.
+const PollTickRefresh = time.Hour
+
+// idle reports a tick that found and did nothing.
+func (t PollTick) idle() bool {
+	return t.Fetched == 0 && t.Processed == 0 && t.SkippedSeen == 0 && t.Failed == 0 && t.Deferred == 0 && !t.RateLimited && !t.CheckpointHeld
+}
+
 // RecordPollTick stores the outcome of a completed tick, and maintains the
-// sticky "checkpoint held since" timestamp in the same transaction.
+// sticky "checkpoint held since" timestamp in the same transaction. It writes
+// only what changes: an idle tick after a stored idle one less than
+// PollTickRefresh old writes nothing, and the timestamp is cleared only when set.
 //
 // Only COMPLETED ticks are recorded. A tick that aborts early (unreadable
 // checkpoint, failed IMAP fetch) deliberately leaves the previous record in
@@ -433,21 +445,36 @@ func (s *Store) RecordPollTick(t PollTick) error {
 		return err
 	}
 	return s.metaTx(true, func(m metaRW) error {
+		held, err := m.get(metaCheckpointHeldSince)
+		if err != nil {
+			return err
+		}
 		// Sticky: set on the first tick that holds the checkpoint, cleared as
 		// soon as one doesn't. A single held tick is routine; one held for an
 		// hour is a classifier that never came back.
-		if t.CheckpointHeld {
-			held, err := m.get(metaCheckpointHeldSince)
+		switch {
+		case t.CheckpointHeld && held == "":
+			if err := m.set(metaCheckpointHeldSince, t.AtUTC); err != nil {
+				return err
+			}
+		case !t.CheckpointHeld && held != "":
+			if err := m.set(metaCheckpointHeldSince, ""); err != nil {
+				return err
+			}
+		}
+		if t.idle() {
+			raw, err := m.get(metaLastPollTick)
 			if err != nil {
 				return err
 			}
-			if held == "" {
-				if err := m.set(metaCheckpointHeldSince, t.AtUTC); err != nil {
-					return err
+			var last PollTick
+			if json.Unmarshal([]byte(raw), &last) == nil && last.idle() {
+				if at, err := time.Parse(time.RFC3339, last.AtUTC); err == nil {
+					if now, err := time.Parse(time.RFC3339, t.AtUTC); err == nil && now.Sub(at) < PollTickRefresh && !now.Before(at) {
+						return nil
+					}
 				}
 			}
-		} else if err := m.set(metaCheckpointHeldSince, ""); err != nil {
-			return err
 		}
 		return m.set(metaLastPollTick, string(blob))
 	})

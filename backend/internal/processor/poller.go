@@ -108,6 +108,14 @@ type Poller struct {
 	quietMu sync.Mutex
 	quiet   map[string]quietMailbox
 
+	// pollDone is when each mailbox (quietKey) was last passed: a completed
+	// tick or a quiet skip. In memory: an idle tick no longer writes its
+	// record (state.RecordPollTick), so this, published as the poll cycle,
+	// says the poller is current. A mailbox not seen yet counts from pollStart.
+	pollDoneMu sync.Mutex
+	pollDone   map[string]time.Time
+	pollStart  time.Time
+
 	userMu            sync.Mutex
 	ssoStore          *sso.Store
 	ssoLifecycle      *sso.LifecycleStore
@@ -785,6 +793,7 @@ func (p *Poller) tick() {
 	quiet := 0
 	extras := p.activeExtraMailboxes()
 	pgStamps := p.loadQuietStamps(p.lifetimeCtx())
+	var seen []polledMailbox
 
 	for _, u := range all {
 		if !u.Active {
@@ -800,8 +809,11 @@ func (p *Poller) tick() {
 			modTime = fi.ModTime()
 		}
 		for _, mailboxID := range append([]string{""}, extras[u.ID]...) {
-			if p.skipQuiet(quietKey(u.ID, mailboxID), pgStamps) {
+			key := quietKey(u.ID, mailboxID)
+			seen = append(seen, polledMailbox{u.ID, key})
+			if p.skipQuiet(key, pgStamps) {
 				quiet++
+				p.markPollDone(key)
 				continue
 			}
 			usersPolled++
@@ -822,6 +834,8 @@ func (p *Poller) tick() {
 					resMu.Lock()
 					usersFailed++
 					resMu.Unlock()
+				} else {
+					p.markPollDone(quietKey(u.ID, mailboxID))
 				}
 			}(u, mailboxID, modTime)
 		}
@@ -841,6 +855,19 @@ func (p *Poller) tick() {
 	}
 	p.log.Info("poll tick completed", tickFields...)
 
+	// The poll cycle: the users with a mailbox not passed within the lag
+	// threshold (health.PollLagThreshold), published with the tick's end.
+	now := time.Now()
+	p.pollDoneMu.Lock()
+	if p.pollStart.IsZero() {
+		p.pollStart = now
+	}
+	var lagging []string
+	var more bool
+	p.pollDone, lagging, more = pollLagging(seen, p.pollDone, p.pollStart, now, health.PollLagThreshold(p.scanInterval()))
+	p.pollDoneMu.Unlock()
+	p.health.SetPollCycle(now, lagging, more)
+
 	// Fault isolation: one broken mailbox must not restart the container.
 	// Only flip global health when every polled mailbox failed.
 	if usersPolled > 0 && usersFailed == usersPolled {
@@ -848,6 +875,52 @@ func (p *Poller) tick() {
 		return
 	}
 	p.health.MarkHealthy()
+}
+
+// polledMailbox is a mailbox a tick considered: its user and quietKey.
+type polledMailbox struct{ user, key string }
+
+// pollLagging returns the users with a mailbox in seen not passed within
+// threshold (a mailbox never passed counts from start), at most
+// health.MaxPollLagging of them, more when others were left out, and done
+// narrowed to seen, so a mailbox no longer polled is forgotten.
+func pollLagging(seen []polledMailbox, done map[string]time.Time, start, now time.Time, threshold time.Duration) (kept map[string]time.Time, lagging []string, more bool) {
+	kept = make(map[string]time.Time, len(seen))
+	for _, m := range seen {
+		last, ok := done[m.key]
+		if ok {
+			kept[m.key] = last
+		} else {
+			last = start
+		}
+		if now.Sub(last) <= threshold || slices.Contains(lagging, m.user) {
+			continue
+		}
+		if len(lagging) == health.MaxPollLagging {
+			more = true
+			continue
+		}
+		lagging = append(lagging, m.user)
+	}
+	return kept, lagging, more
+}
+
+// markPollDone records that the mailbox key was passed now.
+func (p *Poller) markPollDone(key string) {
+	p.pollDoneMu.Lock()
+	defer p.pollDoneMu.Unlock()
+	if p.pollDone == nil {
+		p.pollDone = map[string]time.Time{}
+	}
+	p.pollDone[key] = time.Now()
+}
+
+// scanInterval is the configured poll interval, 90 s when unset.
+func (p *Poller) scanInterval() time.Duration {
+	if d := time.Duration(p.currentConfig().Scan.IntervalSeconds) * time.Second; d > 0 {
+		return d
+	}
+	return 90 * time.Second
 }
 
 // mailCacheEntriesFromMessages converts freshly fetched UNSEEN messages into

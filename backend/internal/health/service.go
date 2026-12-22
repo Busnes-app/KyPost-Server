@@ -54,6 +54,24 @@ type Status struct {
 	// nothing this server exists to do happens without the poller.
 	DaemonHeartbeatUTC string `json:"daemonHeartbeatUtc,omitempty"`
 	DaemonStale        bool   `json:"daemonStale,omitempty"`
+
+	// The poll cycle, reaching the API through the DaemonReport: when the
+	// daemon's last tick ended, and the users with a mailbox not passed (a
+	// completed tick or a quiet skip) within PollLagThreshold; a list cut at
+	// MaxPollLagging says so (PollLaggingMore). Not served here (user IDs):
+	// /api/status reads it for its own user only.
+	PollCycleUTC    string   `json:"-"`
+	PollLagging     []string `json:"-"`
+	PollLaggingMore bool     `json:"-"`
+}
+
+// MaxPollLagging caps the lagging users a report lists.
+const MaxPollLagging = 200
+
+// PollLagThreshold is how long a mailbox may go without being passed before
+// its user counts as lagging: three poll intervals, at least five minutes.
+func PollLagThreshold(interval time.Duration) time.Duration {
+	return max(3*interval, 5*time.Minute)
 }
 
 type Service struct {
@@ -118,6 +136,14 @@ func (s *Service) SetStatus(st Status) {
 	s.status = st
 }
 
+// SetPollCycle records the end of a poll tick and the users lagging at it.
+func (s *Service) SetPollCycle(at time.Time, lagging []string, more bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status.PollCycleUTC = at.UTC().Format(time.RFC3339)
+	s.status.PollLagging, s.status.PollLaggingMore = slices.Clone(lagging), more
+}
+
 func (s *Service) MarkHealthy() {
 	s.SetStatus(Status{Healthy: true, FailureReason: nil})
 }
@@ -134,6 +160,7 @@ func (s *Service) GetStatus() Status {
 	// ever hold the same array. Fixed here rather than only at the one caller
 	// that appends, because every future caller inherits it.
 	st.FailureReason = slices.Clone(st.FailureReason)
+	st.PollLagging = slices.Clone(st.PollLagging)
 	if s.unhealthySince != nil {
 		st.UnhealthyFor = int64(time.Since(*s.unhealthySince).Seconds())
 	}
