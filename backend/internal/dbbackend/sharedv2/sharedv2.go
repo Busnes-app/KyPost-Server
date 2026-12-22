@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"errors"
@@ -139,11 +140,14 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err := dbbackend.ProvisionFixed(ctx, tx); err != nil {
 			return err
 		}
-		names, err := fs.Glob(sqlFiles, "sql/*.sql")
+		release, err := Release()
 		if err != nil {
 			return err
 		}
-		slices.Sort(names)
+		names, err := sqlNames()
+		if err != nil {
+			return err
+		}
 		for _, name := range names {
 			b, err := sqlFiles.ReadFile(name)
 			if err != nil {
@@ -156,10 +160,48 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err := syncKeys(ctx, tx, scope, purge); err != nil {
 			return err
 		}
+		// Releases provisioned after this one no longer find their definitions: this run may
+		// have put older functions and policies back.
+		if _, err := tx.Exec(ctx, `DELETE FROM kypost_catalog.releases AS r
+			USING kypost_catalog.releases AS mine WHERE mine.definitions = $1 AND r.n > mine.n`, release); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_catalog.releases (definitions) VALUES ($1) ON CONFLICT DO NOTHING`, release); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `INSERT INTO kypost_state.meta (key, value) VALUES ('storage_layout', 'shared_v2')
 			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 		return err
 	})
+}
+
+// Release identifies this build's table definitions: the fixed stores' DDL and the SQL files.
+// A release's servers open only a database provisioned with it (dbbackend.ServeSharedLayout).
+func Release() (string, error) {
+	fixed, err := dbbackend.FixedDefinitions()
+	if err != nil {
+		return "", err
+	}
+	names, err := sqlNames()
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, _ = io.WriteString(h, fixed)
+	for _, name := range names {
+		b, err := sqlFiles.ReadFile(name)
+		if err != nil {
+			return "", err
+		}
+		_, _ = fmt.Fprintf(h, "%s %x\n", name, sha256.Sum256(b))
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func sqlNames() ([]string, error) {
+	names, err := fs.Glob(sqlFiles, "sql/*.sql")
+	slices.Sort(names)
+	return names, err
 }
 
 func syncKeys(ctx context.Context, tx pgx.Tx, scope []dbbackend.ScopeKey, purge []PurgeKey) error {

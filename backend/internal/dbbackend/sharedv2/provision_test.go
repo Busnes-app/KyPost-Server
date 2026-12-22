@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -281,5 +283,78 @@ func TestProvisionRequiresUniqueLookupKeys(t *testing.T) {
 	err := sharedv2test.Provision(context.Background(), e.super, e.scopeKeys(t), []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}})
 	if err == nil || !strings.Contains(err.Error(), "kypost_volumes.accounts needs a unique key on (username)") {
 		t.Fatalf("provisioning without a unique username: %v", err)
+	}
+}
+
+// A server opens a shared_v2 database only when it was provisioned with the server's own
+// table definitions, creates and changes nothing in it, and has no per-account databases.
+func TestServingNeedsAProvisionedRelease(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	release, err := sharedv2.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(e.url)
+	u.User = url.User("kypost")
+	open := func(definitions string, path ...string) error {
+		t.Helper()
+		dbbackend.SetURLForTest(t, u.String())
+		dbbackend.ServeSharedLayout(definitions)
+		file := filepath.Join(append([]string{os.Getenv("STATE_DIR")}, path...)...)
+		db, err := dbbackend.Open(file, dbbackend.Options{Kind: state.Kind, DDL: `CREATE TABLE never (id INT)`, Create: true})
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		_, err = db.ExecContext(ctx, `INSERT INTO meta (key, value) VALUES ('probe', '1') ON CONFLICT (key) DO NOTHING`)
+		return err
+	}
+	t.Cleanup(func() { dbbackend.ServeSharedLayout("") })
+	stores := `SELECT pg_catalog.string_agg(s::text, ' ' ORDER BY s.path) FROM kypost_catalog.stores AS s`
+	var before, after string
+	if err := e.super.QueryRow(ctx, stores).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(release, "state.db"); err != nil {
+		t.Fatalf("opening a fixed store as the runtime role: %v", err)
+	}
+	if err := e.super.QueryRow(ctx, stores).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, e.super, `SELECT count(*) FROM pg_class WHERE relname = 'never'`); n != 0 || before != after {
+		t.Fatalf("opening a fixed store changed the database: %d tables created, catalogue %q, before %q", n, after, before)
+	}
+	if err := open(release, "users", "u1", "state.db"); err == nil || !strings.Contains(err.Error(), "shared_v2 layout") {
+		t.Fatalf("opening an account's own database: %v", err)
+	}
+	if err := open("other"); !errors.Is(err, dbbackend.ErrNotProvisioned) {
+		t.Fatalf("a release the database was not provisioned for: %v", err)
+	}
+	if err := open(""); !errors.Is(err, dbbackend.ErrSharedLayout) {
+		t.Fatalf("a build that does not serve the layout: %v", err)
+	}
+
+	// A rollout: the release before stays in the list. Going back to an older release's
+	// provisioning takes the later ones out.
+	if _, err := e.super.Exec(ctx, `DELETE FROM kypost_catalog.releases`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_catalog.releases (definitions) VALUES ('before')`); err != nil {
+		t.Fatal(err)
+	}
+	pub := e.purgePriv.Public().(ed25519.PublicKey)
+	e.provision(t, pub)
+	for _, r := range []string{"before", release} {
+		if err := open(r, "state.db"); err != nil {
+			t.Fatalf("release %q during a rollout: %v", r, err)
+		}
+	}
+	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_catalog.releases (definitions) VALUES ('later')`); err != nil {
+		t.Fatal(err)
+	}
+	e.provision(t, pub)
+	if err := open("later", "state.db"); !errors.Is(err, dbbackend.ErrNotProvisioned) {
+		t.Fatalf("a later release after an older one was provisioned again: %v", err)
 	}
 }
