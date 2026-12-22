@@ -2207,7 +2207,9 @@ so only tests run any of this.
     (`TestEveryStoreIsClassified`). A single install has no `tenancy.db`, so it never has
     this table.
   - `NextStorageSeq` (`tenancy/storage.go:63`) draws each report's `seq` from the shared
-    database with an upsert, so two replicas never send the same one.
+    database with an upsert, so two replicas never send the same one. An org's first number
+    is the current time in milliseconds: if a restore loses the row, the new one starts above
+    every number KyIdentity has seen.
   - `SetGrant` (`:74`) writes an answer only while its `seq` is still the org's latest. A late
     answer to an older report changes nothing.
 - **During a KyIdentity outage** (the rule for every app; owner decision 2026-12-22,
