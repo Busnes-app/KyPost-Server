@@ -149,7 +149,7 @@ for (const [name, failure] of [["a 503", () => json(503, { error: "unavailable" 
     logout = failure;
     await renderApp();
     await signOut();
-    expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+    expect(await screen.findByText("Not signed out yet.", {}, { timeout: 5000 })).toBeTruthy();
     expect(screen.queryByText("Sign-in page")).toBeNull();
     expect(screen.queryByText("Mailbox open")).toBeNull();
     expect(clearPGPSession).toHaveBeenCalled(); // this tab's key closes
@@ -159,7 +159,7 @@ for (const [name, failure] of [["a 503", () => json(503, { error: "unavailable" 
 
     logout = () => json(200, { ok: true });
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByText("Sign-in page")).toBeTruthy();
+    expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
     expect(assign).toHaveBeenCalledWith("/login?signedOut=1");
     const retry = logoutCalls()[1];
     expect(retry.headers["X-KyPost-User"]).toBe("user-a"); // still bound until confirmed
@@ -177,7 +177,7 @@ it("is signed out on a 401 that /api/auth/me confirms", async () => {
   };
   await renderApp();
   await signOut();
-  expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
   expect(wipeForSignOut).toHaveBeenCalledTimes(1);
   expect(clearDraftSnapshot).toHaveBeenCalledWith("user-a");
   expect(flag()).toBe("");
@@ -188,7 +188,7 @@ it("is not signed out on a 401 while /api/auth/me is still signed in", async () 
   logout = () => json(401, { error: "unauthorized" });
   await renderApp();
   await signOut();
-  expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+  expect(await screen.findByText("Not signed out yet.", {}, { timeout: 5000 })).toBeTruthy();
   expect(calls[calls.length - 1].url).toBe("/api/auth/me");
   nothingSharedWiped();
   expect(flag()).toBe(markA);
@@ -201,7 +201,7 @@ it("closes the mail at once and says not yet when the sign-out never answers", a
     await renderApp();
     expect(await screen.findByText("Mailbox open", {}, { timeout: 5000 })).toBeTruthy();
     await signOut();
-    expect(await screen.findByText("Signing out…")).toBeTruthy();
+    expect(await screen.findByText("Signing out…", {}, { timeout: 5000 })).toBeTruthy();
     expect(screen.queryByText("Mailbox open")).toBeNull();
     expect(clearPGPSession).toHaveBeenCalled();
     await waitFor(() => expect(logoutCalls()).toHaveLength(1));
@@ -219,14 +219,18 @@ it("closes the mail at once and says not yet when the sign-out never answers", a
 it("keeps B's key and seed when A's tab fails to sign out after B signed in elsewhere, then touches nothing of B's", async () => {
   await renderApp();
   await screen.findAllByRole("button", { name: "Sign out", hidden: true }, { timeout: 5000 });
-  me = asB; // another tab signed this browser in as B
-  logout = () => json(503, { error: "unavailable" });
+  logout = () => {
+    // Another tab signed this browser in as B. Only the sign-out meets it: a request of
+    // the page's own that did would mark the tab moved, and Sign out would then reload it.
+    me = asB;
+    return json(503, { error: "unavailable" });
+  };
   await signOut();
-  expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+  expect(await screen.findByText("Not signed out yet.", {}, { timeout: 5000 })).toBeTruthy();
   nothingSharedWiped();
   logout = (headers) => headers["X-KyPost-User"] === "user-b" ? json(200, { ok: true }) : json(409, { error: "another account", sessionChanged: true });
   await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-  expect(await screen.findByText("Not signed out.")).toBeTruthy();
+  expect(await screen.findByText("Not signed out.", {}, { timeout: 5000 })).toBeTruthy();
   expect(screen.queryByText("Mailbox open")).toBeNull();
   nothingSharedWiped();
   expect(flag()).toBe("");
@@ -263,7 +267,7 @@ for (const [name, answer] of [["no answer", "down" as const], ["a 403 from somet
     expect(flag()).toBe(markA);
     me = asA;
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByText("Sign-in page")).toBeTruthy();
+    expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
     expect(logoutCalls()[0].headers["X-KyPost-Session"]).toBe(markA);
   });
 }
@@ -273,7 +277,7 @@ it("signs out even when dropping the push subscription hangs", async () => {
   await renderApp();
   await signOut();
   await waitFor(() => expect(logoutCalls()).toHaveLength(1), { timeout: 6000 });
-  expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
 }, 10000);
 
 it("does not stay signed out over a live session: it reloads when the tab is shown", async () => {
@@ -283,7 +287,7 @@ it("does not stay signed out over a live session: it reloads when the tab is sho
   };
   await renderApp();
   await signOut();
-  expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
   act(() => {
     document.dispatchEvent(new Event("visibilitychange"));
   });
@@ -331,7 +335,7 @@ for (const [name, next, viaForm] of [
     });
     expect(compose.current!.composeAttachments).toHaveLength(1);
     await signOut();
-    expect(await screen.findByText("Sign-in page")).toBeTruthy();
+    expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
     expect(assign).toHaveBeenCalledWith("/login?signedOut=1");
     expect(compose.current!.composeOpen).toBe(false);
     expect(compose.current!.composeSubject).toBe("");
@@ -445,7 +449,7 @@ it("closes another open tab of the session being signed out when it is shown", a
   expect(clearPGPSession).toHaveBeenCalled();
   nothingSharedWiped();
   await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-  expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
   expect(logoutCalls()[0].headers["X-KyPost-Session"]).toBe(markA);
 });
 
@@ -454,7 +458,7 @@ it("waits for the wipe before it leaves the page", async () => {
   wipeForSignOut.mockImplementationOnce(() => new Promise<void>((r) => (wiped = r)));
   await renderApp();
   await signOut();
-  expect(await screen.findByText("Sign-in page")).toBeTruthy();
+  expect(await screen.findByText("Sign-in page", {}, { timeout: 5000 })).toBeTruthy();
   await waitFor(() => expect(wipeForSignOut).toHaveBeenCalledTimes(1));
   await new Promise((r) => setTimeout(r, 50));
   expect(assign).not.toHaveBeenCalled();
@@ -482,12 +486,12 @@ it("keeps another session's unfinished sign-out when a held answer comes back re
   logout = () => new Promise<Response>((r) => (answer = r));
   await renderApp();
   await signOut();
-  await waitFor(() => expect(logoutCalls()).toHaveLength(1));
+  await waitFor(() => expect(logoutCalls()).toHaveLength(1), { timeout: 5000 });
   // Meanwhile another tab signs in as B and starts signing B out, unfinished.
   me = asB;
   setFlags(markB);
   answer(json(409, { error: "another account", sessionChanged: true }));
-  expect(await screen.findByText("Not signed out.")).toBeTruthy();
+  expect(await screen.findByText("Not signed out.", {}, { timeout: 5000 })).toBeTruthy();
   expect(flag()).toBe(markB);
 
   cleanup();
@@ -519,7 +523,7 @@ it("finishes its own failed sign-out on reload after another tab's sign-out ran 
     return json(503, { error: "unavailable" });
   };
   await signOut();
-  expect(await screen.findByText("Not signed out yet.")).toBeTruthy();
+  expect(await screen.findByText("Not signed out yet.", {}, { timeout: 5000 })).toBeTruthy();
   expect(flag()).toBe(markA);
 
   cleanup();

@@ -291,19 +291,45 @@ jobs:
       # The sorter's parity test and the poller's hybrid-engine tests skip
       # without the real model, so CI fetches it. The pins are read from the
       # Dockerfile's ARG lines rather than copied here, so the image and the
-      # tests can never verify different files.
-      - name: fetch the pinned embedding model
+      # tests can never verify different files. They are also the cache key:
+      # Hugging Face answers 429 when every leg of every run downloads it.
+      - name: read the embedding model's pins
+        id: embed
         run: |
           set -eu
           pin() { sed -n "s/^ARG $1=//p" ../Dockerfile | tr -d '\r'; }
-          dir="$RUNNER_TEMP/potion-base-8M"
-          base="https://huggingface.co/minishlab/potion-base-8M/resolve/$(pin EMBED_MODEL_REVISION)"
+          {
+            echo "revision=$(pin EMBED_MODEL_REVISION)"
+            echo "model=$(pin EMBED_MODEL_SHA256)"
+            echo "tokenizer=$(pin EMBED_TOKENIZER_SHA256)"
+          } >> "$GITHUB_OUTPUT"
+      - name: cache the embedding model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kypost-potion-base-8M
+          key: potion-base-8M-${{ steps.embed.outputs.model }}-${{ steps.embed.outputs.tokenizer }}
+      # Verified after a cache hit too; a file that doesn't match is downloaded again.
+      - name: fetch the pinned embedding model
+        env:
+          REVISION: ${{ steps.embed.outputs.revision }}
+          MODEL_SHA256: ${{ steps.embed.outputs.model }}
+          TOKENIZER_SHA256: ${{ steps.embed.outputs.tokenizer }}
+        run: |
+          set -eu
+          dir="$HOME/.cache/kypost-potion-base-8M"
+          base="https://huggingface.co/minishlab/potion-base-8M/resolve/$REVISION"
+          verify() {
+            printf '%s  %s\n%s  %s\n' \
+              "$MODEL_SHA256" "$dir/model.safetensors" \
+              "$TOKENIZER_SHA256" "$dir/tokenizer.json" | sha256sum --strict -c -
+          }
           mkdir -p "$dir"
-          curl -fsSL -o "$dir/model.safetensors" "$base/model.safetensors"
-          curl -fsSL -o "$dir/tokenizer.json" "$base/tokenizer.json"
-          printf '%s  %s\n%s  %s\n' \
-            "$(pin EMBED_MODEL_SHA256)" "$dir/model.safetensors" \
-            "$(pin EMBED_TOKENIZER_SHA256)" "$dir/tokenizer.json" | sha256sum -c -
+          if ! verify; then
+            for f in model.safetensors tokenizer.json; do
+              curl -fsSL --retry 5 --retry-delay 15 --retry-max-time 300 -o "$dir/$f" "$base/$f"
+            done
+            verify
+          fi
           echo "EMBED_MODEL_DIR=$dir" >> "$GITHUB_ENV"
 
       # Mail bulk backup tests (internal/backup, outside listed) run the real
