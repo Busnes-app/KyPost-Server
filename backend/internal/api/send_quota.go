@@ -96,6 +96,8 @@ func (s *Server) writeSendRefusal(w http.ResponseWriter, userID string, wait tim
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "suppressed": suppressed.Addresses})
 	case errors.Is(err, users.ErrNotFound):
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+	case errors.Is(err, tenancy.ErrStale): // an out-of-date organisation cache: try again
+		writeUnavailable(w)
 	case errors.Is(err, tenancy.ErrNotServed):
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "sending is paused for this account"})
 	default:
@@ -123,7 +125,11 @@ func (s *Server) preflightHostedRecipients(w http.ResponseWriter, r *http.Reques
 		return false
 	}
 	if err := s.orgServe(r.Context(), ac.OrgID); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "sending is paused for this account"})
+		if errors.Is(err, tenancy.ErrNotServed) && !errors.Is(err, tenancy.ErrStale) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "sending is paused for this account"})
+		} else {
+			writeUnavailable(w)
+		}
 		return false
 	}
 	_, _, err := s.orgGate().CheckExternal(r.Context(), ac.OrgID, recipients, s.nativeDomains.InternalSendDomains(), time.Now())

@@ -766,14 +766,14 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		user, err = s.resolveSSOUser(w, settings, claims, true)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errAccountInactive) {
 		return // resolveSSOUser wrote the response
 	}
 	if s.ssoCallbackAfterResolve != nil {
 		s.ssoCallbackAfterResolve()
 	}
 
-	if !user.Active {
+	if err != nil {
 		http.Error(w, "Access denied: your "+brand.Name()+" account is deactivated.", http.StatusForbidden)
 		return
 	}
@@ -903,7 +903,9 @@ func (s *Server) checkDirectorySignIn(w http.ResponseWriter, issuer, sub string,
 // like a token without an org. Such a token needs the account's org in deletion_scheduled.
 // When allowProvision is false, a subject that would be auto-provisioned returns
 // errSSONeedsProvision without writing a response so the caller can upgrade to
-// the exclusive directory fence first.
+// the exclusive directory fence first. A deactivated account returns the user
+// with errAccountInactive, also unwritten: each caller answers it in its own form.
+// Every other error has been answered.
 func (s *Server) resolveSSOUser(w http.ResponseWriter, settings sso.SSOSettings, claims *sso.SSOTokenClaims, admitExport bool) (users.User, error) {
 	return s.resolveSSOUserMode(w, settings, claims, admitExport, true)
 }
@@ -928,35 +930,38 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 			orgErr = s.orgServe(context.Background(), org)
 		}
 	}
-	if errors.Is(orgErr, tenancy.ErrNotServed) {
-		s.orgRefused("sign_in_org_status", user.ID)
-		http.Error(w, "Access denied: this account is not available right now. Contact support.", http.StatusForbidden)
-		return users.User{}, orgErr
-	}
-	if orgErr != nil && !errors.Is(orgErr, tenancy.ErrOrgMismatch) && !errors.Is(orgErr, errTokenOrg) {
-		http.Error(w, "failed to look up SSO identity", http.StatusInternalServerError)
-		return users.User{}, orgErr
-	}
-	if orgErr != nil {
+	if errors.Is(orgErr, tenancy.ErrOrgMismatch) || errors.Is(orgErr, errTokenOrg) {
 		s.orgRefused("sign_in", user.ID)
 		err = users.ErrNativeAccountConflict
 	}
 	if err == nil {
-		if err := s.requireAccountRestoreReleased(user); err != nil {
+		// Everything known against the account is answered before anything
+		// temporary (accountStanding), so a stale cache never hides it.
+		temporary, standing := s.accountStanding(user, true, orgErr, s.requireAccountRestoreReleased(user))
+		switch {
+		case temporary:
+			writeTryLater(w)
+			return users.User{}, standing
+		case errors.Is(standing, errAccountInactive):
+			return user, standing
+		case errors.Is(standing, sso.ErrNativeRestoreHold):
 			http.Error(w, "Native account recovery is held; contact your administrator. Preserve the restore hold and storage.", http.StatusForbidden)
-			return users.User{}, err
-		}
-		// The account still knows this subject — that is how directory sync
-		// addresses it — but a revocation said it is no longer a credential.
-		// Refuse here rather than falling through to auto-provision, which
-		// would hand the same subject a second, empty account.
-		if user.SSOLinkRevoked() {
+			return users.User{}, standing
+		case errors.Is(standing, errLinkRevoked):
+			// The account still knows this subject — that is how directory sync
+			// addresses it — but a revocation said it is no longer a credential.
+			// Refuse here rather than falling through to auto-provision, which
+			// would hand the same subject a second, empty account.
 			remediation := "Sign in locally and link it again from Settings."
 			if user.NativeMailboxIssuer != "" || user.NativeMailboxSource != "" {
 				remediation = "Contact your administrator; native account reauthorization is not available yet."
 			}
 			http.Error(w, "Access denied: this SSO link was revoked. "+remediation, http.StatusForbidden)
-			return users.User{}, errors.New("sso link revoked")
+			return users.User{}, standing
+		case standing != nil:
+			s.orgRefused("sign_in_org_status", user.ID)
+			http.Error(w, "Access denied: this account is not available right now. Contact support.", http.StatusForbidden)
+			return users.User{}, standing
 		}
 		s.rememberIdentityName(user.ID, claims.Name)
 		return user, nil

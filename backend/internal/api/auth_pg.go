@@ -452,8 +452,11 @@ func (s *Server) evalOrgStatusPG(orgID string, o tenancy.Org, exportOnly bool, n
 		if orgID == s.staffOrg {
 			return tenancy.ErrNotServed
 		}
-		if !o.Fresh(now) || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
+		if !o.Known || o.Status != suitedir.OrgDeletionScheduled || !o.Enabled {
 			return tenancy.ErrNotServed
+		}
+		if !o.Fresh(now) {
+			return tenancy.ErrStale
 		}
 		return nil
 	}

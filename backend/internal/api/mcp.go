@@ -172,26 +172,19 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 				return
 			}
 		}
-		active := false
+		var temporary bool
+		var standing error
 		if secretOK {
 			user, userErr = s.users.Get(tok.UserID)
 			if userErr == nil {
-				var orgErr error
-				if active, orgErr = s.agentAccountActive(user); orgErr != nil {
-					s.mcpLockout.cancelAttempt(strike)
-					writeUnavailable(w)
-					return
-				}
+				temporary, standing = s.accountStanding(user, false, s.orgServe(ctx, user.OrgID), s.requireAccountRestoreReleased(user))
 			}
 		}
 		// A revoked, idle or inactive token fails like a wrong secret: the answer
 		// never says which.
 		now := time.Now()
-		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && active && (!s.multiTenant() || user.OrgID != "")
 		// A token from before a role change or deactivation is over, deleted or not.
-		if ok && tok.CredentialGeneration != user.CredentialGeneration {
-			ok = false
-		}
+		ok := secretOK && userErr == nil && state.IsAgentScope(tok.Scope) && tok.CredentialGeneration == user.CredentialGeneration && (standing == nil || temporary)
 		if ok && s.multiTenant() {
 			if tok.ExpiresAt == 0 {
 				if err := s.globalStore.BackfillAgentTokenExpiry(ctx, now.Unix(), int64(agentTokenMaxLifetime/time.Second), tok.UserID, tok.ID); err != nil {
@@ -236,6 +229,10 @@ func (s *Server) withMCPAuth(next http.Handler) http.Handler {
 		s.mcpLockout.cancelAttempt(strike)
 		if user.Role == users.RoleAdmin {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator accounts cannot use AI agents; use your everyday identity"})
+			return
+		}
+		if temporary { // last, so it hides no refusal above
+			writeUnavailable(w)
 			return
 		}
 		// The same mail admission withMailAuth applies.
@@ -1314,11 +1311,4 @@ func (t mcpTools) createDraft(ctx context.Context, _ *mcp.CallToolRequest, in dr
 	}
 	t.log("draft", "1", "0")
 	return nil, draftOut{Saved: true, Note: "Saved to Drafts. The user reviews and sends it from KyPost."}, nil
-}
-
-func (s *Server) agentAccountActive(u users.User) (bool, error) {
-	if !u.Active || s.requireAccountRestoreReleased(u) != nil {
-		return false, nil
-	}
-	return s.orgServed(context.Background(), u)
 }

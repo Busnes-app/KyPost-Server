@@ -491,3 +491,43 @@ func TestSealedPostFailureDueOnlyWhenTransient(t *testing.T) {
 		})
 	}
 }
+
+// An invitation KyCalendar answers with 503 (as it does while its own account copy
+// is out of date) stays held on disk, whether the inbox key or the sealed post got
+// the 503, and is delivered by a later sweep once KyCalendar answers again.
+func TestSealedInvitationDeliveredAfter503(t *testing.T) {
+	for _, stage := range []string{"inbox key", "sealed post"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newDeferFixture(t)
+			f.enrolled = true
+			down := true
+			enrolled := f.fake.inboxKey
+			f.fake.inboxKey = func() (int, string) {
+				if down && stage == "inbox key" {
+					return http.StatusServiceUnavailable, `{"error":"unavailable"}`
+				}
+				return enrolled()
+			}
+			f.fake.onPost = func() int {
+				if down {
+					return http.StatusServiceUnavailable
+				}
+				return http.StatusOK
+			}
+			f.forward(t) // answered 503: held and marked due (Pending would consume the mark)
+			d := f.p.deferred(f.uc)
+			f.fake.mu.Lock()
+			down = false
+			before := len(f.fake.bodies)
+			f.fake.mu.Unlock()
+			f.p.processDeferred(t.Context(), f.uc)
+			f.fake.mu.Lock()
+			posted := f.fake.bodies[before:]
+			f.fake.mu.Unlock()
+			if _, live, err := d.Pending(time.Now()); err != nil || len(live) != 0 || len(posted) != 1 {
+				t.Fatalf("after KyCalendar recovered: %d held, %d posted, %v", len(live), len(posted), err)
+			}
+			f.checkSealed(t, posted[0], f.fake.ids[len(f.fake.ids)-1])
+		})
+	}
+}
