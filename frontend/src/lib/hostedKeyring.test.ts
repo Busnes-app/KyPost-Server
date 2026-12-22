@@ -85,6 +85,7 @@ beforeEach(() => {
 });
 afterEach(() => { clearPGPSession(); vi.unstubAllGlobals(); });
 
+const WIPE = "kypost.signout-wipe";
 const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
@@ -284,12 +285,74 @@ describe("hosted keyring", () => {
     expect(kekRecord).toBeUndefined();
   });
 
-  it("wipes a held sign-in seed on sign-out", async () => {
-    const { startHostedSignIn, wipeSeedByScan } = await import("./hostedKeyring");
+  it("wipes the key and every held sign-in seed on sign-out, slow or not, before it returns", async () => {
+    const { startHostedSignIn, wipeForSignOut } = await import("./hostedKeyring");
     await startHostedSignIn("/read", ISSUER);
     expect(seeds.size).toBe(1);
-    await wipeSeedByScan();
+    kekRecord = {} as CachedKek;
+    let release = () => {};
+    const slow = vi.spyOn(memStore, "deleteKek").mockImplementationOnce(() => new Promise<void>((r) => (release = () => r(void (kekRecord = undefined)))));
+    let done = false;
+    const wiping = wipeForSignOut().then(() => (done = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(done).toBe(false); // waits for the slow wipe
+    release();
+    await wiping;
+    expect(kekRecord).toBeUndefined();
     expect(seeds.size).toBe(0);
+    expect(store.get(WIPE)).toBeUndefined(); // done: nothing left to retry
+    slow.mockRestore();
+  });
+
+  it("moves on after the limit when the wipe never ends, and the next signed-out page wipes what existed at sign-out only", async () => {
+    vi.useFakeTimers();
+    try {
+      const { wipeForSignOut, finishSignOutWipe, SIGN_OUT_WIPE_LIMIT_MS } = await import("./hostedKeyring");
+      const { SEED_TTL_MS } = await import("../ky-ui/keyring.js");
+      const signOutAt = Date.now();
+      seeds.set("held", { keyring_pk: "held", seed: new Uint8Array(32), expiresAt: signOutAt - 1000 + SEED_TTL_MS });
+      kekRecord = {} as CachedKek;
+      const stuck = vi.spyOn(memStore, "purgeSeeds").mockImplementationOnce(() => new Promise<void>(() => {}));
+      let done = false;
+      const wiping = wipeForSignOut().then(() => (done = true));
+      await vi.advanceTimersByTimeAsync(SIGN_OUT_WIPE_LIMIT_MS - 1);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await wiping;
+      expect(seeds.has("held")).toBe(true);
+      expect(store.get(WIPE)).toBe(String(signOutAt));
+      stuck.mockRestore();
+
+      // Another tab starts a sign-in after the sign-out: its seed must stay.
+      await vi.advanceTimersByTimeAsync(1000);
+      seeds.set("later", { keyring_pk: "later", seed: new Uint8Array(32), expiresAt: Date.now() + SEED_TTL_MS });
+      kekRecord = {} as CachedKek;
+      await finishSignOutWipe();
+      expect([...seeds.keys()]).toEqual(["later"]);
+      expect(kekRecord).toBeUndefined();
+      expect(store.get(WIPE)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a failed sign-out wipe marked, and the next signed-out page finishes it; with nothing marked it wipes nothing", async () => {
+    const { wipeForSignOut, finishSignOutWipe } = await import("./hostedKeyring");
+    kekRecord = {} as CachedKek;
+    const failing = vi.spyOn(memStore, "deleteKek").mockRejectedValueOnce(new Error("IndexedDB failed"));
+    await wipeForSignOut();
+    expect(kekRecord).toBeDefined();
+    expect(store.get(WIPE)).toBeTruthy();
+    failing.mockRestore();
+    await finishSignOutWipe();
+    expect(kekRecord).toBeUndefined();
+    expect(store.get(WIPE)).toBeUndefined();
+
+    kekRecord = {} as CachedKek;
+    seeds.set("in-flight", { keyring_pk: "in-flight", seed: new Uint8Array(32), expiresAt: 1 });
+    await finishSignOutWipe();
+    expect(kekRecord).toBeDefined();
+    expect(seeds.has("in-flight")).toBe(true);
   });
 
   it("sweeps only expired seeds at start, so a sign-in in flight still completes, and creates no database to do it", async () => {

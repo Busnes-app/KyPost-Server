@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router";
 import { AuthContext, type AuthState } from "../../auth";
 import { deriveCredential } from "../../api/auth";
 import { withSSOStepUp } from "../../api/stepup";
+import { bindSessionUser } from "../../api/client";
 import { MailExport } from "./MailExport";
 
 vi.mock("../../api/auth", async (original) => ({
@@ -41,7 +42,7 @@ beforeEach(() => {
   vi.mocked(withSSOStepUp).mockImplementation(run => run({}));
   document.cookie = "csrf_token=test-csrf";
 });
-afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllGlobals(); document.cookie = "csrf_token=; Max-Age=0"; });
+afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllGlobals(); bindSessionUser(""); document.cookie = "csrf_token=; Max-Age=0"; });
 
 it("exports the chosen mailbox, folder and format after step-up, then navigates to the download", async () => {
   view();
@@ -118,4 +119,17 @@ it("explains a refused download and retries a busy one with the kept link", asyn
   view(user, `/settings/account?tab=export&export=expired&retry=${token}`);
   expect((await screen.findByRole("alert")).textContent).toMatch(/expired or was already used/);
   expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("names the tab's account on the download, which the browser fetches without a header", async () => {
+  bindSessionUser("user-1");
+  view({ ...user, ssoSession: true });
+  await screen.findByRole("option", { name: "Work" });
+  fireEvent.click(screen.getByRole("button", { name: "Export mail" }));
+  await waitFor(() => expect(assign).toHaveBeenCalledWith(`/api/export/${token}?kypostUser=user-1`));
+  cleanup();
+  assign.mockClear();
+  view(user, `/settings/account?tab=export&export=busy&retry=${token}`);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(assign).toHaveBeenCalledWith(`/api/export/${token}?kypostUser=user-1`);
 });

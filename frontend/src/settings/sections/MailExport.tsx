@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useAuth } from "../../auth";
 import { credentialFields, deriveCredential } from "../../api/auth";
-import { getJSON, postJSON, toErrorMessage } from "../../api/client";
+import { apiURL, getJSON, postJSON, toErrorMessage } from "../../api/client";
 import { withSSOStepUp } from "../../api/stepup";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 
@@ -66,7 +66,7 @@ export function MailExport() {
       const { url, messages } = await withSSOStepUp(headers => postJSON<{ url: string; messages: number }>("/api/export", body, headers));
       if (!exportURL.test(url) || !Number.isSafeInteger(messages) || messages < 0) throw new Error("The server answered with an unexpected download link.");
       setNotice(`Starting download of ${messages} ${messages === 1 ? "message" : "messages"}…`);
-      window.location.assign(url);
+      window.location.assign(apiURL(url));
     } catch (e: unknown) {
       setError(toErrorMessage(e, "Export failed."));
     } finally {
@@ -80,7 +80,7 @@ export function MailExport() {
     {error && <p className="notice notice-error" role="alert">{error}</p>}
     {refusal && !notice && <p className="notice notice-error" role="alert">
       {refusals[refusal] ?? refusals.unavailable}
-      {retryURL && <> <button className="button secondary" onClick={() => window.location.assign(retryURL)}>Retry</button></>}
+      {retryURL && <> <button className="button secondary" onClick={() => window.location.assign(apiURL(retryURL))}>Retry</button></>}
     </p>}
     {notice && <p className="notice" role="status">{notice}</p>}
     {mailboxes.length === 0 ? <p>Export is available for mailboxes {APP_NAME} hosts. If your mail is with another provider, use that provider's export.</p> : <>

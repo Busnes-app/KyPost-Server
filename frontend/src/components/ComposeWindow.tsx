@@ -4,6 +4,7 @@ import { PgpUnlockDialog } from "./PgpUnlockDialog";
 import { RecipientField } from "./RecipientField";
 import { ScheduleDialog } from "./ScheduleDialog";
 import { SendHoldBar } from "./SendHoldBar";
+import { SessionMovedNotice } from "./SessionMovedNotice";
 import { useDialogOpen } from "../hooks/useDialogOpen";
 import type { Compose } from "../hooks/useCompose";
 import { contactToToken } from "../lib/recipients";
@@ -77,6 +78,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
               <p className="compose-pgp-warning">{composeRecipientKeyWarning}</p>
             ) : null}
 
+            <SessionMovedNotice />
             {composeError ? <p className="notice notice-error" role="alert" style={{ margin: 0 }}>
               {composeError}{composeBillingURL ? <> <a href={composeBillingURL} target="_blank" rel="noopener noreferrer">Open billing</a></> : null}
             </p> : null}
