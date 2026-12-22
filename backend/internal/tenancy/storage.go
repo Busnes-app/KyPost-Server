@@ -105,11 +105,15 @@ func storageOrgWriteCtx(ctx context.Context, orgs ...string) context.Context {
 
 // NextStorageSeq draws org's next report sequence number from the shared database, so
 // replicas never reuse one. It returns the org's last grant too, for sizing the request.
+//
+// A new row starts at the current time in milliseconds, not at 1: after a restore to before
+// the org's first report the row is gone, while KyIdentity still holds the higher number and
+// would answer every report below it as stale.
 func NextStorageSeq(ctx context.Context, db *sql.DB, org string) (int64, Grant, error) {
 	var seq, expires int64
 	var g Grant
-	err := db.QueryRowContext(storageOrgWriteCtx(ctx, org), `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES(?, 1, 0, 0, 0)
-ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, dirty_gen, grant_revision`, org).Scan(&seq, &g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.DirtyGen, &g.Revision)
+	err := db.QueryRowContext(storageOrgWriteCtx(ctx, org), `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES(?, ?, 0, 0, 0)
+ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, dirty_gen, grant_revision`, org, time.Now().UnixMilli()).Scan(&seq, &g.Used, &g.Ceiling, &expires, &g.Admitted, &g.Reported, &g.DirtyGen, &g.Revision)
 	g.Expires = time.Unix(expires, 0)
 	return seq, g, err
 }
@@ -120,11 +124,11 @@ func NextStorageSeqs(ctx context.Context, db *sql.DB, orgs []string) ([]int64, [
 	if len(orgs) == 0 {
 		return nil, nil, nil
 	}
-	args := make([]any, len(orgs))
-	for i, o := range orgs {
-		args[i] = o
+	args, first := make([]any, 0, 2*len(orgs)), time.Now().UnixMilli()
+	for _, o := range orgs {
+		args = append(args, o, first)
 	}
-	rows, err := db.QueryContext(storageOrgWriteCtx(ctx, orgs...), `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES `+strings.TrimSuffix(strings.Repeat("(?, 1, 0, 0, 0),", len(orgs)), ",")+`
+	rows, err := db.QueryContext(storageOrgWriteCtx(ctx, orgs...), `INSERT INTO org_storage(org_id, seq, used_bytes, ceiling_bytes, expires_at) VALUES `+strings.TrimSuffix(strings.Repeat("(?, ?, 0, 0, 0),", len(orgs)), ",")+`
 ON CONFLICT(org_id) DO UPDATE SET seq = org_storage.seq + 1 RETURNING org_id, seq, used_bytes, ceiling_bytes, expires_at, admitted_bytes, reported_bytes, dirty_gen, grant_revision`, args...)
 	if err != nil {
 		return nil, nil, err
