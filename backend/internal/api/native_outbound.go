@@ -49,7 +49,8 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	sender := s.nativeOutbound()
 	// The selected mailbox sends and files Sent; a primary's ID is its user's.
 	mailboxID := cmp.Or(ac.Mailbox, ac.UserID)
-	first, sendErr := sender.Send(r.Context(), mailboxID, id, job)
+	sendCtx := mailbox.WithLocalSortBudget(r.Context())
+	first, sendErr := sender.Send(sendCtx, mailboxID, id, job)
 	if sso.Refused(sendErr) {
 		writeSafetyRefusal(w, sendErr)
 		return
@@ -65,7 +66,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		return
 	}
 	if first.Independent {
-		s.finishNativeDirectSend(w, r, sender, mailboxID, id, first, len(sent) > 0, warning)
+		s.finishNativeDirectSend(w, r, sendCtx, sender, mailboxID, id, first, len(sent) > 0, warning)
 		return
 	}
 	if !first.Accepted {
@@ -107,7 +108,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	unconfirmed := 0
 	queued := false
 	for sequence := 1; sequence < first.Deliveries; sequence++ {
-		result, err := sender.Submit(r.Context(), mailboxID, id, sequence)
+		result, err := sender.Submit(sendCtx, mailboxID, id, sequence)
 		queued = queued || result.Queued
 		if !result.Accepted || err != nil {
 			unconfirmed++
@@ -134,16 +135,16 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 
 // Each direct recipient is attempted independently; an earlier refusal must
 // never suppress unrelated recipients or authorize retry of an accepted one.
-func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, sender sso.NativeOutbound, mailboxID, id string, first sso.NativeOutboundResult, hasSent bool, warning string) {
+func (s *Server) finishNativeDirectSend(w http.ResponseWriter, r *http.Request, sendCtx context.Context, sender sso.NativeOutbound, mailboxID, id string, first sso.NativeOutboundResult, hasSent bool, warning string) {
 	accepted := make([]bool, first.Deliveries)
 	accepted[0] = first.Accepted
 	saved := first.SentSaved
 	queued := false
 	for sequence := 1; sequence < first.Deliveries; sequence++ {
-		if r.Context().Err() != nil {
+		if sendCtx.Err() != nil {
 			break
 		}
-		result, _ := sender.Submit(r.Context(), mailboxID, id, sequence)
+		result, _ := sender.Submit(sendCtx, mailboxID, id, sequence)
 		accepted[sequence] = result.Accepted
 		queued = queued || result.Queued
 		saved = saved || result.SentSaved

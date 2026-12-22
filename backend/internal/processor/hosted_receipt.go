@@ -25,7 +25,7 @@ func (p *Poller) SortHostedIncoming(ctx, optional context.Context, owner mailbox
 	if lookupTXT == nil {
 		lookupTXT = net.DefaultResolver.LookupTXT
 	}
-	return p.sortIncoming(ctx, owner, raw, false, &hostedSort{optional: optional, autoReply: func(ctx context.Context, u users.User, uc userCtx, h mail.Header) string {
+	return p.sortIncoming(ctx, owner, raw, false, false, &hostedSort{optional: optional, autoReply: func(ctx context.Context, u users.User, uc userCtx, h mail.Header) string {
 		if u.ID != owner.Mailbox || u.OrgID == "" || usableIncomingKey(u) != nil || sender == "" || len(recipients) == 0 {
 			return ""
 		}

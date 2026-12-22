@@ -13,12 +13,13 @@ type fileIdentity struct {
 	revision int64
 	mod      time.Time
 	ino      uint64
+	table    bool
 	ok       bool
 }
 
 func fileIdentityOf(path string) fileIdentity {
 	if rev, table, err := vol.OpenDocument(path).Version(); table {
-		return fileIdentity{revision: rev, ok: err == nil}
+		return fileIdentity{revision: rev, table: true, ok: err == nil}
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
