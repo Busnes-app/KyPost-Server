@@ -6,8 +6,8 @@ Provisions PR 1 of the KyPost database redesign ([spec](../../../../docs/superpo
 
 ## Ownership
 
-- `sharedv2.go`: `Provision` (superuser connection, PG ≥ 18, one transaction under an advisory lock; applies `sql/*.sql` in name order, loads the keys, records `kypost_state.meta storage_layout = 'shared_v2'`), `ParsePurgeKeys` and `Check` (the runtime-role containment probe, run through `dbbackend.ScopedTx`).
-- `sharedv2test/`: test-only `Setup` (a fresh provisioned database, the runtime pool pointed at `kypost`) for other packages' shared-layout tests, and `Provision`, which every test provisions through: it holds a lock in the database `KYPOST_TEST_DATABASE_URL` names, because the roles are cluster-wide while `provisionLock` holds per database, and packages provisioning at once otherwise fail with `tuple concurrently updated`.
+- `sharedv2.go`: `Provision` (superuser connection, PG ≥ 18, one transaction under an advisory lock, run again up to 10 times when it loses a race for a cluster-wide role row to another database's provisioning (`TestProvisionRetriesALostRoleRace`); applies `sql/*.sql` in name order, loads the keys, records `kypost_state.meta storage_layout = 'shared_v2'`), `ParsePurgeKeys` and `Check` (the runtime-role containment probe, run through `dbbackend.ScopedTx`).
+- `sharedv2test/`: test-only `Setup` (a fresh provisioned database, the runtime pool pointed at `kypost`) for other packages' shared-layout tests, and `Provision`, which every test provisions through: it holds a lock in the database `KYPOST_TEST_DATABASE_URL` names (`LockRoles`), because the roles are cluster-wide while `provisionLock` holds per database, so packages provisioning at once take turns instead of racing.
 - `sql/01_roles.sql` … `sql/09_ownership.sql`: idempotent DDL. Every run must converge, so files use `IF NOT EXISTS` / `CREATE OR REPLACE` and `09` re-normalizes ownership and grants last.
 
 ## Local Contracts

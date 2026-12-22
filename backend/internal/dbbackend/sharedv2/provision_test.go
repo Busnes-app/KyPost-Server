@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
@@ -123,6 +125,45 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	err = sharedv2test.Provision(ctx, e.super, e.scopeKeys(t), purge)
 	if err == nil || !strings.Contains(err.Error(), "kypost_f_") {
 		t.Fatalf("provisioning over legacy schemas: %v", err)
+	}
+}
+
+// Another database's provisioning holds the cluster-wide role rows: this one
+// waits, loses the race for the row, rolls back whole and runs again.
+func TestProvisionRetriesALostRoleRace(t *testing.T) {
+	e := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	release, err := sharedv2test.LockRoles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	other, err := e.connect(t, "").Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Rollback(context.Background()) }()
+	if _, err := other.Exec(ctx, `ALTER ROLE kypost_owner NOLOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	conn := e.connect(t, "")
+	pid := conn.PgConn().PID()
+	purge := []sharedv2.PurgeKey{{ID: 1, Cell: "testcell", PublicKey: e.purgePriv.Public().(ed25519.PublicKey)}}
+	done := make(chan error, 1)
+	go func() { done <- sharedv2.Provision(ctx, conn, e.scopeKeys(t), purge) }()
+	for count(t, e.super, fmt.Sprintf(`SELECT count(*) FROM pg_stat_activity WHERE pid = %d AND wait_event_type = 'Lock'`, pid)) == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("provisioning did not wait for the role row: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := other.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("provisioning after a lost role race: %v", err)
 	}
 }
 
