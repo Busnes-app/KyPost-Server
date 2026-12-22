@@ -68,7 +68,7 @@ refuses a start without it in most cases, not in all.
    still holds. If one is left, the refusal names its user, application and age.
 2. With the cell's own environment, keys and image version, run
    `kypost-server fence-restored-database`. It changes nothing, prints a report
-   and exits non-zero. Keep the report: it holds lists the next step removes.
+   and exits non-zero. Keep the report: it lists the access the next step removes.
 3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
    names it. The reason and the report go to the audit log before the first
    change. If it stops, keep everything stopped and repeat the same command until
@@ -80,7 +80,8 @@ refuses a start without it in most cases, not in all.
    answered since the restore. Afterwards stop KyPost, remove the variable, run
    `kypost-server accept-replica-config` (it is a setting every replica must
    share) and start again.
-5. Add back what the report lists, and re-check what it says it does not cover.
+5. Go through the report's two lists of removed access, [as described below](#access-that-the-report-lists),
+   and re-check what it says it does not cover.
 
 Its last step, after every fence and the release's marker, lets KyPost start again
 on this database. A run that ends before that leaves every start refused.
@@ -102,12 +103,33 @@ The report (IDs, counts and public keys; no address, subject or secret):
 
 - `sharedMailboxes` (mailbox, members and who may report junk, member or not, as
   IDs, per organisation) and `gateways` (ID and key fingerprint): removed, because a member
-  or key may have been removed since the backup. Add them again.
+  or key may have been revoked since the backup. They are
+  [candidates to confirm](#access-that-the-report-lists), not a list to add back.
+- `changesMissingSince`: everything up to this time was restored; changes after it are
+  missing or may be. Empty if KyPost never set its mark in this database.
 - `missingBodies`: messages per mailbox whose content the bucket no longer holds.
 - `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the
   receipt signing keys and their restored state.
 - `notCovered`: read it every time. Above all, a single message deleted for good
   after the backup can appear again.
+
+##### Access that the report lists
+
+`sharedMailboxes` and `gateways` show who had access at the time of the backup. The
+restored database cannot know what was revoked after `changesMissingSince`, so adding
+an entry back unchecked could give someone access that was already taken away. Until
+an entry is added again, nobody has that access. For each one:
+
+- **Members and junk reporters:** send each organisation's administrator their own
+  entries only, with names instead of IDs, and ask who should have access today. Add
+  only those the administrator confirms. The administrator can also add them.
+- **Gateways:** add a key only if the host is still in service, the host holds that key
+  now (`openssl pkey -in mx.key -pubout -outform DER | openssl dgst -sha256 -r` prints its
+  fingerprint; OpenSSL 3.5 or newer), and your own record of
+  changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
+  these commands only in the output of the command itself. If anything is unclear, make a
+  new key on the host with `receiving gateway keygen` and add that one.
+- **Anything that nobody confirms stays out.** Note who confirmed what, and when.
 
 `scripts/test-pgbackrest-restore.sh` proves the whole path, from a real pgBackRest
 restore to mail received and sent and through PgBouncer, on a throwaway database.

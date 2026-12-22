@@ -140,7 +140,12 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 	alone := func(context.Context) error { return nil }
 
-	// The report: nothing is changed, and it names what people must add again.
+	// The report: nothing is changed, and it names the access that is removed, as candidates,
+	// with the time since when changes are missing.
+	mark, err := srv.globalStore.RaiseRestoreMark(ctx, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	first := database()
 	report, err := first.Inspect(ctx)
 	if err != nil {
@@ -148,6 +153,9 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 	if len(report.Refusals) != 0 {
 		t.Fatal("a database of this version was refused:", report.Refusals)
+	}
+	if at := report.ChangesMissingSince; at == nil || at.Unix() != mark || !strings.Contains(report.BeforeAddingAgain, "What nobody confirms stays out") {
+		t.Errorf("missing since %v, want %d; %q", at, mark, report.BeforeAddingAgain)
 	}
 	if s := report.Sending; s.Stopped != 1 || s.Uncertain != 1 || s.ScheduledReturned != 1 || s.ScheduledInterrupted != 1 {
 		t.Errorf("sending: %+v", s)

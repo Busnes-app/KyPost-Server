@@ -90,9 +90,13 @@ const restoredCredentials = `path LIKE '%/carddav-auth.json' OR path LIKE '%/car
 
 // RestoreReport is what the command prints before it changes anything. It holds IDs, counts
 // and public keys, never an address, a subject or a secret. SharedMailboxes and Gateways are
-// what people have to add again.
+// the access of the backup: candidates that people confirm before they add one again.
 type RestoreReport struct {
 	Mailboxes int `json:"mailboxes"`
+	// ChangesMissingSince is the last restore mark in the database (state.RaiseRestoreMark):
+	// everything up to it was restored, later changes are missing or may be. Nil without a mark.
+	ChangesMissingSince *time.Time `json:"changesMissingSince"`
+	BeforeAddingAgain   string     `json:"beforeAddingAgain"`
 	tenancy.RestoredLosses
 	Sending struct {
 		Stopped              int `json:"stopped"`              // queued mail, now or already in quarantine
@@ -119,10 +123,14 @@ type RestoredReceiptKey struct {
 	State string `json:"state"`
 }
 
+const beforeAddingAgain = "sharedMailboxes and gateways are the access at the time of the backup. Some of it may have been revoked since, so each entry is only a candidate. " +
+	"Add one again only after it was confirmed as valid today: a member or reporter by the organisation's administrator, a gateway by the key its host holds now and by the record of revoked keys. " +
+	"What nobody confirms stays out."
+
 var restoreNotCovered = []string{
 	"A single message that was deleted for good after the backup can appear again.",
 	"Changes made after the backup to sending pauses, blocked senders, address suppressions, masked addresses and settings are lost.",
-	"Do not pin a gateway key again if it was revoked after the backup, and revoke each receipt key again that was revoked after it.",
+	"Revoke each receipt key again that was revoked after the backup.",
 	"If KyIdentity was restored too, its answers are as old as this database: people, organisations and permissions removed since the backup are not detected here.",
 }
 
@@ -162,7 +170,7 @@ func (r *RestoredDatabase) each(kind string, work func(dbbackend.Store, *sql.DB)
 // Inspect reads the database and changes nothing. With any Refusals the database must not
 // be fenced by this version.
 func (r *RestoredDatabase) Inspect(ctx context.Context) (*RestoreReport, error) {
-	report := &RestoreReport{MissingBodies: map[string]int{}, MissingKeys: []string{}, ReceiptKeys: []RestoredReceiptKey{}, NotCovered: restoreNotCovered, Refusals: []string{}}
+	report := &RestoreReport{BeforeAddingAgain: beforeAddingAgain, MissingBodies: map[string]int{}, MissingKeys: []string{}, ReceiptKeys: []RestoredReceiptKey{}, NotCovered: restoreNotCovered, Refusals: []string{}}
 	all, err := dbbackend.Stores(ctx)
 	if err != nil {
 		return nil, err
@@ -290,7 +298,13 @@ func (r *RestoredDatabase) inspectStores(ctx context.Context, report *RestoreRep
 	}
 	if err := r.each(state.Kind, func(_ dbbackend.Store, db *sql.DB) error {
 		var returned, interrupted int
-		err := db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE status='scheduled'), count(*) FILTER (WHERE status IN ('sending','uncertain')) FROM scheduled_sends`).Scan(&returned, &interrupted)
+		var mark int64 // the install's own store has it, the mailboxes' have none
+		err := db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE status='scheduled'), count(*) FILTER (WHERE status IN ('sending','uncertain')),
+ COALESCE((SELECT value::bigint FROM meta WHERE key=?),0) FROM scheduled_sends`, state.MetaRestoreMark).Scan(&returned, &interrupted, &mark)
+		if mark != 0 {
+			at := time.Unix(mark, 0).UTC()
+			report.ChangesMissingSince = &at
+		}
 		report.Sending.ScheduledReturned += returned
 		report.Sending.ScheduledInterrupted += interrupted
 		return err

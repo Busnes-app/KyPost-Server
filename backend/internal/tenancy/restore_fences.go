@@ -93,7 +93,8 @@ func forgetRestored(ctx context.Context, db *sql.DB, pg bool) error {
 	return tx.Commit()
 }
 
-// RestoredLosses is what ForgetRestored removes and people must add again.
+// RestoredLosses is the access ForgetRestored removes. It is as old as the backup, so people
+// confirm each entry as valid today before they add it again.
 type RestoredLosses struct {
 	SharedMailboxes []RestoredMembers `json:"sharedMailboxes"`
 	Gateways        []RestoredGateway `json:"gateways"`
